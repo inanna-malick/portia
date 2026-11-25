@@ -1150,6 +1150,7 @@ class SequenceHarvest:
     opcode_margin_by_anchor: list[float | None]
     v41_lag4_cos_by_anchor: list[float | None]
     channel_by_anchor: list[str]
+    emitted_token_by_anchor: list[int | None] = ()  # type: ignore[assignment]
 
 
 def _parse_explicit_token_id_list(
@@ -1275,6 +1276,7 @@ def capture_sequence_48_visits_zero_hooks(
             opcode_margin_by_anchor=[],
             v41_lag4_cos_by_anchor=[],
             channel_by_anchor=[],
+            emitted_token_by_anchor=[],
         )
 
     for p in pos_list:
@@ -1433,11 +1435,13 @@ def capture_sequence_48_visits_zero_hooks(
                     as_by_anchor[a_i].append((v_step, h_id, skind, mass))
 
     channels: list[str] = []
+    emitted_tokens: list[int | None] = []
     for p_tok, top1_id in zip(pos_list, top1_ids):
         cur_tid = int(token_ids[p_tok])
         nxt_tid = int(token_ids[p_tok + 1]) if p_tok + 1 < s_len else int(top1_id)
         ch = _ID_TO_CHANNEL_NAME.get(cur_tid) or _ID_TO_CHANNEL_NAME.get(nxt_tid) or "content_text"
         channels.append(ch)
+        emitted_tokens.append(nxt_tid)
 
     return SequenceHarvest(
         mlp_in_anchors=mlp_in_stacked,
@@ -1448,6 +1452,7 @@ def capture_sequence_48_visits_zero_hooks(
         opcode_margin_by_anchor=margins,
         v41_lag4_cos_by_anchor=v41_cos_list,
         channel_by_anchor=channels,
+        emitted_token_by_anchor=emitted_tokens,
     )
 
 
@@ -1607,6 +1612,15 @@ def run_capture_spec(
             h0_val = bool(explicit_h0) if explicit_h0 is not None else (not rollout.cot_truncated)
             bounced_val = bool(item.get("bounced", False))
             preview = (rollout.decoded_assistant_text or (item.get("prompt_wire") or ""))[:160]
+            raw_repo_slug = item.get("repo_slug")
+            repo_slug_val = str(raw_repo_slug).strip() if raw_repo_slug else None
+            raw_traj_role = item.get("trajectory_role")
+            if raw_traj_role:
+                traj_role_val = str(raw_traj_role).strip()
+            elif parent_item_id is not None:
+                traj_role_val = f"cf_sibling:{item_idx}"
+            else:
+                traj_role_val = "primary"
 
             prev_aid_in_item: int | None = None
             for local_i, (akind, tok_pos) in enumerate(hinge_pairs):
@@ -1649,6 +1663,9 @@ def run_capture_spec(
                         h0_pass=h0_val,
                         payload_preview=preview,
                         obs_preview=str(item.get("obs_preview") or "")[:160],
+                        emitted_token_id=harvest.emitted_token_by_anchor[local_i],
+                        repo_slug=repo_slug_val,
+                        trajectory_role=traj_role_val,
                     )
                 )
                 for v_idx, l_idx, ids8, w8 in harvest.expert_fires_by_anchor[local_i]:

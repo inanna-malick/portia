@@ -14,12 +14,44 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
+import tempfile
 from typing import Any
 
 from safetensors import safe_open
-from safetensors.torch import save_file
 import torch
+
+SKELETON_STREAM_CHUNK_BYTES: int = 256 * 1024
+_SAFETENSORS_DTYPE_RANK: dict[str, int] = {
+    "BOOL": 0,
+    "U8": 1,
+    "I8": 2,
+    "F8_E5M2": 3,
+    "F8_E4M3": 4,
+    "I16": 5,
+    "U16": 6,
+    "F16": 7,
+    "BF16": 8,
+    "I32": 9,
+    "U32": 10,
+    "F32": 11,
+    "F64": 12,
+    "I64": 13,
+    "U64": 14,
+}
+_TORCH_TO_SAFETENSORS_DTYPE: dict[torch.dtype, str] = {
+    torch.bool: "BOOL",
+    torch.uint8: "U8",
+    torch.int8: "I8",
+    torch.int16: "I16",
+    torch.float16: "F16",
+    torch.bfloat16: "BF16",
+    torch.int32: "I32",
+    torch.float32: "F32",
+    torch.float64: "F64",
+    torch.int64: "I64",
+}
 
 PORTIA_INKLING_SKELETON_SCHEMA_V1: str = "portia-inkling-skeleton-v1"
 SUPPORTED_INKLING_SKELETON_SCHEMA_VERSIONS: frozenset[str] = frozenset(
@@ -477,6 +509,142 @@ def _decode_sparse_vocab_rows_to_bf16(
     return f32_rows.to(torch.bfloat16).contiguous()
 
 
+def _read_safetensors_shard_header(shard_path: Path) -> tuple[int, dict[str, dict[str, Any]]]:
+    """Read ONLY the 8-byte length prefix + JSON header of a `.safetensors` shard (`< 128 KB` RAM)."""
+    with shard_path.open("rb") as f:
+        len_raw = f.read(8)
+        if len(len_raw) != 8:
+            raise ValueError(f"Truncated safetensors header length in {shard_path}")
+        (hdr_len,) = struct.unpack("<Q", len_raw)
+        hdr_raw = f.read(hdr_len)
+        if len(hdr_raw) != hdr_len:
+            raise ValueError(f"Truncated safetensors JSON header in {shard_path}")
+    parsed = json.loads(hdr_raw.decode("utf-8"))
+    if not isinstance(parsed, Mapping):
+        raise ValueError(f"Invalid safetensors header object in {shard_path}")
+    tensors: dict[str, dict[str, Any]] = {}
+    for k, v in parsed.items():
+        if k == "__metadata__":
+            continue
+        if isinstance(v, Mapping):
+            tensors[str(k)] = dict(v)
+    return 8 + int(hdr_len), tensors
+
+
+def _tensor_to_raw_le_bytes(t: torch.Tensor) -> tuple[str, list[int], bytes]:
+    c = t.detach().cpu().contiguous()
+    dt_str = _TORCH_TO_SAFETENSORS_DTYPE.get(c.dtype)
+    if dt_str is None:
+        if hasattr(torch, "float8_e4m3fn") and c.dtype == torch.float8_e4m3fn:
+            dt_str = "F8_E4M3"
+        elif hasattr(torch, "float8_e5m2") and c.dtype == torch.float8_e5m2:
+            dt_str = "F8_E5M2"
+        else:
+            raise ValueError(f"Unsupported torch dtype {c.dtype} for skeleton safetensors")
+    raw = bytes(c.view(torch.uint8).reshape(-1).numpy())
+    return dt_str, [int(x) for x in c.shape], raw
+
+
+def _stream_planned_skeleton_safetensors(
+    planned: Mapping[str, dict[str, Any]],
+    metadata: Mapping[str, str],
+    out_path: Path,
+) -> None:
+    """2-pass `< 4 MiB` header-first `.safetensors` writer (`256 KiB` chunks + `fsync` + atomic `os.replace`)."""
+    ordered_items = sorted(
+        planned.items(),
+        key=lambda kv: (-_SAFETENSORS_DTYPE_RANK.get(str(kv[1]["dtype"]), -1), kv[0]),
+    )
+    sorted_meta = {str(k): str(v) for k, v in sorted(metadata.items())}
+    hdr_obj: dict[str, Any] = {"__metadata__": sorted_meta}
+
+    cursor = 0
+    for name, spec in ordered_items:
+        byte_len = int(spec["byte_len"])
+        shape = [int(d) for d in spec["shape"]]
+        dtype_str = str(spec["dtype"])
+        numel = 1
+        for dim in shape:
+            numel *= dim
+        expected_bytes = numel * _dtype_byte_width(dtype_str)
+        if expected_bytes != byte_len:
+            raise ValueError(
+                f"Byte length mismatch on {name} ({dtype_str} {shape}): expected {expected_bytes}, got {byte_len}"
+            )
+        next_cursor = cursor + byte_len
+        hdr_obj[name] = {
+            "dtype": dtype_str,
+            "shape": shape,
+            "data_offsets": [cursor, next_cursor],
+        }
+        cursor = next_cursor
+
+    hdr_bytes = json.dumps(hdr_obj, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(hdr_bytes) % 8)) % 8
+    if pad:
+        hdr_bytes += b" " * pad
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_f = tempfile.NamedTemporaryFile(
+        mode="wb",
+        buffering=SKELETON_STREAM_CHUNK_BYTES,
+        dir=str(out_path.parent),
+        prefix=f".{out_path.name}.tmp.",
+        delete=False,
+    )
+    tmp_name = Path(tmp_f.name)
+    cached_shard_path: Path | None = None
+    cached_shard_f: Any = None
+    try:
+        tmp_f.write(struct.pack("<Q", len(hdr_bytes)))
+        tmp_f.write(hdr_bytes)
+
+        for name, spec in ordered_items:
+            in_mem: bytes | None = spec.get("bytes")
+            if in_mem is not None:
+                tmp_f.write(in_mem)
+                continue
+
+            shard_path: Path = spec["shard_path"]
+            abs_off = int(spec["byte_offset"])
+            remaining = int(spec["byte_len"])
+            if cached_shard_path != shard_path:
+                if cached_shard_f is not None:
+                    cached_shard_f.close()
+                cached_shard_f = shard_path.open("rb")
+                cached_shard_path = shard_path
+
+            cached_shard_f.seek(abs_off)
+            while remaining > 0:
+                to_read = min(remaining, SKELETON_STREAM_CHUNK_BYTES)
+                chunk = cached_shard_f.read(to_read)
+                if len(chunk) != to_read:
+                    raise IOError(
+                        f"Unexpected EOF streaming {name} from {shard_path} at offset {abs_off}"
+                    )
+                tmp_f.write(chunk)
+                remaining -= to_read
+
+        tmp_f.flush()
+        os.fsync(tmp_f.fileno())
+        tmp_f.close()
+        os.replace(tmp_name, out_path)
+    except BaseException:
+        try:
+            tmp_f.close()
+        except Exception:
+            pass
+        try:
+            if tmp_name.exists():
+                tmp_name.unlink()
+        except Exception:
+            pass
+        raise
+    finally:
+        if cached_shard_f is not None:
+            cached_shard_f.close()
+
+
 def _resolve_portia_cli_binary() -> Path | None:
     """Locate a pre-built `portia-cli` binary via `PORTIA_CLI_BIN`, `CARGO_TARGET_DIR`, `<repo>/target/{release,debug}`, or `PATH`."""
     import shutil
@@ -596,14 +764,18 @@ def extract_inkling_skeleton(
         shards_to_inspect = shard_files
         layout_name, embed_key, lm_head_key = ("", "", "")
 
+    shard_headers: dict[Path, tuple[int, dict[str, dict[str, Any]]]] = {}
+    key_offsets: dict[str, tuple[int, int]] = {}
     for sname in shards_to_inspect:
         spath = ckpt_dir / sname
-        with safe_open(str(spath), framework="pt", device="cpu") as sf:
-            for k in sf.keys():
-                sl = sf.get_slice(k)
-                key_to_shard[k] = spath
-                key_shapes[k] = tuple(int(x) for x in sl.get_shape())
-                key_dtypes[k] = str(sl.get_dtype())
+        data_start, hdr_tensors = _read_safetensors_shard_header(spath)
+        shard_headers[spath] = (data_start, hdr_tensors)
+        for k, info in hdr_tensors.items():
+            key_to_shard[k] = spath
+            key_shapes[k] = tuple(int(x) for x in info.get("shape", ()))
+            key_dtypes[k] = str(info.get("dtype", ""))
+            offs = info.get("data_offsets", (0, 0))
+            key_offsets[k] = (int(offs[0]), int(offs[1]))
 
     opened_keys = set(key_to_shard.keys())
     if not wmap:
@@ -630,18 +802,43 @@ def extract_inkling_skeleton(
                     numel *= dim
                 skipped_bytes += numel * _dtype_byte_width(key_dtypes[raw_k])
 
-    extracted_tensors: dict[str, torch.Tensor] = {}
+    def _plan_in_memory(t: torch.Tensor) -> dict[str, Any]:
+        dt_s, shp_l, raw_b = _tensor_to_raw_le_bytes(t)
+        return {
+            "dtype": dt_s,
+            "shape": shp_l,
+            "byte_len": len(raw_b),
+            "bytes": raw_b,
+        }
+
+    planned_tensors: dict[str, dict[str, Any]] = {}
     for spath, pairs in by_shard.items():
-        with safe_open(str(spath), framework="pt", device="cpu") as sf:
-            for raw_k, canon_k in pairs:
-                if canon_k not in extracted_tensors:
-                    t = sf.get_tensor(raw_k)
-                    if canon_k.endswith(".conv1d.weight") and t.ndim == 2:
-                        t = t.unsqueeze(1)
-                    extracted_tensors[canon_k] = t.contiguous()
+        data_start, _ = shard_headers[spath]
+        for raw_k, canon_k in pairs:
+            if canon_k in planned_tensors:
+                continue
+            off_lo, off_hi = key_offsets[raw_k]
+            if off_hi < off_lo:
+                raise ValueError(f"Invalid data_offsets {(off_lo, off_hi)} on {raw_k} in {spath}")
+            raw_shape = list(key_shapes[raw_k])
+            if canon_k.endswith(".mlp.gate.weight") and len(raw_shape) == 2:
+                cfg["n_routed_experts"] = int(raw_shape[0])
+                cfg["hidden_size"] = int(raw_shape[1])
+            out_shape = (
+                [raw_shape[0], 1, raw_shape[1]]
+                if canon_k.endswith(".conv1d.weight") and len(raw_shape) == 2
+                else raw_shape
+            )
+            planned_tensors[canon_k] = {
+                "dtype": key_dtypes[raw_k],
+                "shape": out_shape,
+                "shard_path": spath,
+                "byte_offset": data_start + off_lo,
+                "byte_len": off_hi - off_lo,
+            }
 
     if (
-        "model.message_input.query" not in extracted_tensors
+        "model.message_input.query" not in planned_tensors
         and "queries" in cross_pass_sources
         and "kv_queries" in cross_pass_sources
     ):
@@ -651,7 +848,9 @@ def extract_inkling_skeleton(
             q_t = sf_q.get_tensor(q_rk)
         with safe_open(str(kv_sp), framework="pt", device="cpu") as sf_kv:
             kv_t = sf_kv.get_tensor(kv_rk)
-        extracted_tensors["model.message_input.query"] = _merge_tml_raw_message_queries(q_t, kv_t)
+        planned_tensors["model.message_input.query"] = _plan_in_memory(
+            _merge_tml_raw_message_queries(q_t, kv_t)
+        )
 
     # Extract `lm_head.weight` & `embed_tokens.weight` metadata + compact special-token ISA slice (`<= 60` rows):
     embed_shape = list(key_shapes[embed_key]) if embed_key in key_shapes else []
@@ -671,23 +870,33 @@ def extract_inkling_skeleton(
         hi = min(v_rows, unpadded_v) if v_rows >= unpadded_v else v_rows
         lo = 199_998 if hi >= 200_058 else max(0, hi - min(60, hi))
         if hi > lo:
-            extracted_tensors["vocab.special_token_ids"] = torch.arange(lo, hi, dtype=torch.int32)
+            planned_tensors["vocab.special_token_ids"] = _plan_in_memory(
+                torch.arange(lo, hi, dtype=torch.int32)
+            )
             e_sc_path = key_to_shard.get(f"{embed_key}_scale")
-            extracted_tensors["vocab.special_embed_rows"] = _decode_vocab_rows_to_bf16(
-                key_to_shard[embed_key], embed_key, lo, hi, scale_shard_path=e_sc_path
+            planned_tensors["vocab.special_embed_rows"] = _plan_in_memory(
+                _decode_vocab_rows_to_bf16(
+                    key_to_shard[embed_key], embed_key, lo, hi, scale_shard_path=e_sc_path
+                )
             )
             if lm_head_key in key_to_shard and len(raw_lm_shape) == 2 and int(raw_lm_shape[0]) >= hi:
                 u_sc_path = key_to_shard.get(f"{lm_head_key}_scale")
-                extracted_tensors["vocab.special_lm_head_rows"] = _decode_vocab_rows_to_bf16(
-                    key_to_shard[lm_head_key], lm_head_key, lo, hi, scale_shard_path=u_sc_path
+                planned_tensors["vocab.special_lm_head_rows"] = _plan_in_memory(
+                    _decode_vocab_rows_to_bf16(
+                        key_to_shard[lm_head_key], lm_head_key, lo, hi, scale_shard_path=u_sc_path
+                    )
                 )
 
         lex_ids = _select_canonical_lexical_token_ids(ckpt_dir, v_rows, lo)
         if lex_ids:
-            extracted_tensors["vocab.lexical_token_ids"] = torch.tensor(lex_ids, dtype=torch.int32)
+            planned_tensors["vocab.lexical_token_ids"] = _plan_in_memory(
+                torch.tensor(lex_ids, dtype=torch.int32)
+            )
             e_sc_path = key_to_shard.get(f"{embed_key}_scale")
-            extracted_tensors["vocab.lexical_embed_rows"] = _decode_sparse_vocab_rows_to_bf16(
-                key_to_shard[embed_key], embed_key, lex_ids, scale_shard_path=e_sc_path
+            planned_tensors["vocab.lexical_embed_rows"] = _plan_in_memory(
+                _decode_sparse_vocab_rows_to_bf16(
+                    key_to_shard[embed_key], embed_key, lex_ids, scale_shard_path=e_sc_path
+                )
             )
             max_lex = max(lex_ids)
             if (
@@ -697,23 +906,18 @@ def extract_inkling_skeleton(
                 and int(raw_lm_shape[1]) == int(embed_shape[1])
             ):
                 u_sc_path = key_to_shard.get(f"{lm_head_key}_scale")
-                extracted_tensors["vocab.lexical_lm_head_rows"] = _decode_sparse_vocab_rows_to_bf16(
-                    key_to_shard[lm_head_key], lm_head_key, lex_ids, scale_shard_path=u_sc_path
+                planned_tensors["vocab.lexical_lm_head_rows"] = _plan_in_memory(
+                    _decode_sparse_vocab_rows_to_bf16(
+                        key_to_shard[lm_head_key], lm_head_key, lex_ids, scale_shard_path=u_sc_path
+                    )
                 )
 
-    if not extracted_tensors:
+    if not planned_tensors:
         raise ValueError(f"Zero Inkling2Loop skeleton tensors discovered in {ckpt_dir}")
 
-    # Infer dimensions from router gate if config.json was absent:
-    for k, t in extracted_tensors.items():
-        if k.endswith(".mlp.gate.weight") and t.ndim == 2:
-            cfg["n_routed_experts"] = int(t.shape[0])
-            cfg["hidden_size"] = int(t.shape[1])
-            break
-
-    if "model.embed_tokens.embed_norm.weight" not in extracted_tensors and int(cfg["hidden_size"]) > 0:
-        extracted_tensors["model.embed_tokens.embed_norm.weight"] = torch.ones(
-            int(cfg["hidden_size"]), dtype=torch.bfloat16
+    if "model.embed_tokens.embed_norm.weight" not in planned_tensors and int(cfg["hidden_size"]) > 0:
+        planned_tensors["model.embed_tokens.embed_norm.weight"] = _plan_in_memory(
+            torch.ones(int(cfg["hidden_size"]), dtype=torch.bfloat16)
         )
 
     vocab_meta = {
@@ -731,13 +935,13 @@ def extract_inkling_skeleton(
         "config_json": json.dumps(cfg, sort_keys=True),
         "vocab_metadata_json": json.dumps(vocab_meta, sort_keys=True),
     }
-    save_file(extracted_tensors, str(out_path), metadata=metadata)
+    _stream_planned_skeleton_safetensors(planned_tensors, metadata, out_path)
 
     skeleton_bytes = int(out_path.stat().st_size)
-    router_layers = sum(1 for k in extracted_tensors if k.endswith(".mlp.gate.weight"))
+    router_layers = sum(1 for k in planned_tensors if k.endswith(".mlp.gate.weight"))
     sconv_kernels = sum(
         1
-        for k in extracted_tensors
+        for k in planned_tensors
         if k.endswith(
             (
                 ".post_attention_convolution.conv1d.weight",
@@ -747,7 +951,7 @@ def extract_inkling_skeleton(
     )
     return SkeletonExtractionReceipt(
         output_path=str(out_path),
-        tensors_extracted=len(extracted_tensors),
+        tensors_extracted=len(planned_tensors),
         tensors_skipped=skipped_cnt,
         expert_tensors_skipped=expert_skipped_cnt,
         skeleton_bytes=skeleton_bytes,

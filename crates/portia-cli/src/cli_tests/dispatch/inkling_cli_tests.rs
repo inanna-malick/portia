@@ -259,6 +259,8 @@ fn inkling_cli_subcommands_verify_isa_patch_tokenizer_compile_manifest_and_patch
             x_bg_rows,
             x_pos_other_passes_rows: None,
             pos_group_ids: Some(vec![0, 0, 1, 1, 2, 2]),
+            neg_group_ids: Some(vec![0, 0, 1, 1, 2, 2]),
+            bg_group_ids: Some(vec![0, 0, 1, 1, 2, 2, 0, 1]),
             pair_midpoints_rows: None,
             readout_w_down: w_down,
             dynamic_outlier_k: None,
@@ -531,7 +533,37 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
     assert!(cap_paths.states_safetensors.is_file());
 
     // 4. `portia-cli inkling compile-manifest` directly from the `lab-capture` bundle directory + skeleton!
+    // [witness M-2]: omitting `--allow-unverified-gate1` on the 2-item smoke bundle fails closed at Gate-1:
     let bundle_compiled_manifest_path = tmp.path().join("bundle_compiled_manifest.json");
+    if let Commands::Inkling { action } = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "compile-manifest",
+        "--bundle-dir",
+        cap_bundle_dir.to_str().expect("utf8"),
+        "--skeleton-safetensors",
+        skel_out.to_str().expect("utf8"),
+        "--target-bank",
+        "ExoPayload:edit",
+        "--target-visit-step",
+        "47",
+        "--out-json",
+        bundle_compiled_manifest_path.to_str().expect("utf8"),
+    ])
+    .expect("parse compile-manifest without allow-unverified-gate1")
+    .command
+    {
+        let gate1_err = inkling_subcommand(action)
+            .expect_err("2-item smoke bundle without >=2 disjoint repos per split must fail Gate-1");
+        let msg = format!("{gate1_err:#}");
+        assert!(
+            msg.contains("Gate-1") || msg.contains("allow-unverified-gate1"),
+            "expected Gate-1 fail-closed guidance, got: {msg}"
+        );
+    }
+    assert!(!bundle_compiled_manifest_path.exists());
+
+    // [control M-2]: explicit `--allow-unverified-gate1` smoke flag permits compiling the 2-item fixture:
     let cli_bundle_compile = Cli::try_parse_from([
         "portia-cli",
         "inkling",
@@ -544,6 +576,7 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
         "ExoPayload:edit",
         "--target-visit-step",
         "47",
+        "--allow-unverified-gate1",
         "--out-json",
         bundle_compiled_manifest_path.to_str().expect("utf8"),
     ])

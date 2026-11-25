@@ -965,6 +965,12 @@ pub struct MinedSiblingRollout {
     pub k_div_vs_baseline_fail: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_unforced_locus: Option<FirstUnforcedLocus>,
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        with = "portia_core::coords::keyed_by_site"
+    )]
+    pub captured_sites: portia_core::coords::SiteMap<portia_core::CapturedLayerState>,
 }
 
 /// Paired `Pass ⊥ Fail` `t - 1` counterfactual sibling bundle produced by `--mine-siblings`.
@@ -990,6 +996,12 @@ pub struct SiblingMiningReceipt {
     pub basis_safetensors_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis_spec_sha16: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        with = "portia_core::coords::keyed_by_site"
+    )]
+    pub baseline_captured_sites: portia_core::coords::SiteMap<portia_core::CapturedLayerState>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1022,6 +1034,7 @@ where
 {
     sandbox.rewind_to_op(pre_turn_jj_op_id).await?;
 
+    let captured_sites = span_out.captured_sites.clone();
     let completed = match InklingExoIsaProtocol::finalize_span_output(bank_policy, spec, span_out) {
         Ok(c) => c,
         Err(core_err) => {
@@ -1105,6 +1118,7 @@ where
         passed,
         k_div_vs_baseline_fail,
         first_unforced_locus,
+        captured_sites,
     })
 }
 
@@ -1206,6 +1220,7 @@ where
             max_pairwise_whitened_abs_cos: None,
             basis_safetensors_path: None,
             basis_spec_sha16: None,
+            baseline_captured_sites: std::collections::BTreeMap::new(),
         });
     }
 
@@ -1233,7 +1248,9 @@ where
 
     let mut base_turn = base_spec.clone();
     base_turn.sampling.seed = Some(base_seed);
-    base_turn.capture_sites = vec![v41_site];
+    if !base_turn.capture_sites.contains(&v41_site) {
+        base_turn.capture_sites.push(v41_site);
+    }
     base_turn.capture_residual = true;
 
     let whitener_spec = match base_turn.visit41_deflator.take() {
@@ -1388,6 +1405,7 @@ where
             max_pairwise_whitened_abs_cos: Some(reply.max_pairwise_whitened_abs_cos),
             basis_safetensors_path: persisted_basis_path.or(reply.basis_safetensors_path),
             basis_spec_sha16: persisted_spec_sha16,
+            baseline_captured_sites: std::collections::BTreeMap::new(),
         });
     }
 
@@ -1399,7 +1417,7 @@ where
     // turns reading `st.residual` (`resid_post`) strictly.
     let capture_req = CaptureRequest {
         layers: Vec::new(),
-        sites: vec![v41_site],
+        sites: base_turn.capture_sites.clone(),
         values: CaptureValues::PreMlpAndResidual,
     };
     let mut qr_basis: Vec<Vec<f32>> = Vec::new();
@@ -1419,7 +1437,7 @@ where
             .wrapping_add((u64::from(turn_id.0) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
             .wrapping_add(sib_idx as u64);
         spec.sampling.seed = Some(sib_seed);
-        spec.capture_sites = vec![v41_site];
+        spec.capture_sites.clone_from(&base_turn.capture_sites);
         spec.capture_residual = true;
         for branch in &mut spec.branches {
             if let Some(ref mut gear) = branch.plan_gear_shift {
@@ -1524,6 +1542,7 @@ where
         max_pairwise_whitened_abs_cos: None,
         basis_safetensors_path,
         basis_spec_sha16,
+        baseline_captured_sites: std::collections::BTreeMap::new(),
     })
 }
 
@@ -1715,14 +1734,15 @@ pub fn append_d1_bundle_rows_json(
     })
 }
 
-/// Atomically backfill `h0_pass` in `<bundle_dir>/anchors.parquet` in pure Rust (`S3 P1-3`).
+/// Atomically backfill `h0_pass` in `<bundle_dir>/anchors.parquet` in pure Rust (`S3 P1-3`,
+/// restricted to `TrajectoryRole::PrimaryEpisode` rows per `M-3`).
 pub fn backfill_episode_h0_pass_parquet(
     bundle_dir: &Path,
     task_id: Option<&str>,
     run_id: Option<&str>,
     h0_pass: bool,
 ) -> Result<usize, GymError> {
-    let bundle = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
+    let bundle = portia_compiler::inkling::resolve_d1_bundle_read_paths(bundle_dir);
     if !bundle.anchors_parquet.is_file() {
         return Ok(0);
     }
@@ -1751,6 +1771,7 @@ pub fn write_episode_anchors_parquet(
     episode_passed: Option<bool>,
 ) -> Result<PathBuf, GymError> {
     let canonical_arm = arm.as_str();
+    let repo_slug = portia_core::exo::RepoSlug::infer_from_task_id(task_id);
     let effective_kinds: Vec<ExoAnchorKind> = if anchor_kinds.is_empty() {
         vec![ExoAnchorKind::CotEndHandoff]
     } else {
@@ -1835,11 +1856,15 @@ pub fn write_episode_anchors_parquet(
                     }
                 }
             }
+            let emitted_tid = matches!(kind, ExoAnchorKind::CotEndHandoff)
+                .then(|| i64::from(rec.channel.token_id()));
             rows_json.push(serde_json::json!({
                 "anchor_id": aid,
                 "parent_anchor_id": serde_json::Value::Null,
                 "run_id": episode_id,
                 "task_id": task_id,
+                "repo_slug": repo_slug.as_str(),
+                "trajectory_role": portia_core::exo::TrajectoryRole::PrimaryEpisode.to_wire_string(),
                 "arm": canonical_arm,
                 "habitat": "swe",
                 "actor_id": actor_str,
@@ -1853,6 +1878,7 @@ pub fn write_episode_anchors_parquet(
                 "bounced": bounced,
                 "kv_tokens": i64::try_from(kv_tokens).unwrap_or(0),
                 "h0_pass": h0_pass,
+                "emitted_token_id": emitted_tid,
                 "v41_whitened_max_lag4_cos": rec.v41_whitened_max_lag4_cos.map(f64::from),
                 "obs_preview": obs_preview,
                 "payload_preview": format!("turn_id={} posture={}", rec.turn_id.0, posture_txt),
@@ -1873,9 +1899,76 @@ pub fn write_episode_anchors_parquet(
     Ok(bundle.anchors_parquet)
 }
 
-/// Append `(Sibling_Pass ⊥ Sibling_Fail)` `k_div` contrast rows from a [`SiblingMiningReceipt`]
-/// into a canonical `D1` Phenomenon Vault (`anchors.parquet` + `states.safetensors`), linking
-/// `parent_anchor_id` and tagging `phenomenon_tag` (`D1`).
+fn extract_captured_sites_row_f32(
+    captured_sites: &portia_core::coords::SiteMap<portia_core::CapturedLayerState>,
+    site_visits: &[i16],
+    hidden_size: usize,
+    vault_path: &Path,
+    label: &str,
+) -> Result<(Vec<f32>, Vec<f32>), GymError> {
+    use portia_core::coords::{RecurrentLoopTopology, VisitStepIndex};
+
+    if captured_sites.is_empty() {
+        return Err(GymError::ParquetBundleWrite {
+            path: vault_path.display().to_string(),
+            detail: format!(
+                "{label} has empty captured_sites; appending Phenomenon Vault rows without real [n_sites, D] states is forbidden"
+            ),
+        });
+    }
+    let mut mlp_row = Vec::with_capacity(site_visits.len() * hidden_size);
+    let mut res_row = Vec::with_capacity(site_visits.len() * hidden_size);
+    for &vs_i16 in site_visits {
+        let vs_usize = usize::try_from(vs_i16).map_err(|_| GymError::ParquetBundleWrite {
+            path: vault_path.display().to_string(),
+            detail: format!("negative site_visit={vs_i16} in Phenomenon Vault"),
+        })?;
+        let coord = RecurrentLoopTopology::INKLING_2_MINI_3PASS
+            .step_to_site(VisitStepIndex::new(vs_usize))
+            .ok_or_else(|| GymError::ParquetBundleWrite {
+                path: vault_path.display().to_string(),
+                detail: format!("invalid site_visit={vs_usize} for INKLING_2_MINI_3PASS"),
+            })?;
+        let st = captured_sites
+            .get(&coord)
+            .ok_or_else(|| GymError::ParquetBundleWrite {
+                path: vault_path.display().to_string(),
+                detail: format!("{label} missing captured_sites entry for site {coord} (step {vs_usize})"),
+            })?;
+        if st.pre_mlp.len() != hidden_size || st.pre_mlp.iter().any(|x| !x.is_finite()) {
+            return Err(GymError::ParquetBundleWrite {
+                path: vault_path.display().to_string(),
+                detail: format!(
+                    "{label} site {coord} pre_mlp length={} (expected {hidden_size}) or non-finite",
+                    st.pre_mlp.len()
+                ),
+            });
+        }
+        let Some(ref res_vec) = st.residual else {
+            return Err(GymError::ParquetBundleWrite {
+                path: vault_path.display().to_string(),
+                detail: format!("{label} site {coord} missing residual (`resid_post`) vector"),
+            });
+        };
+        if res_vec.len() != hidden_size || res_vec.iter().any(|x| !x.is_finite()) {
+            return Err(GymError::ParquetBundleWrite {
+                path: vault_path.display().to_string(),
+                detail: format!(
+                    "{label} site {coord} residual length={} (expected {hidden_size}) or non-finite",
+                    res_vec.len()
+                ),
+            });
+        }
+        mlp_row.extend(st.pre_mlp.iter().map(|&v| v as f32));
+        res_row.extend(res_vec.iter().map(|&v| v as f32));
+    }
+    Ok((mlp_row, res_row))
+}
+
+/// Append `(Sibling_Pass ⊥ Sibling_Fail)` `k_div_pre_cursor` + `k_div` contrast rows from a
+/// [`SiblingMiningReceipt`] into a canonical `D1` Phenomenon Vault (`anchors.parquet` +
+/// `states.safetensors`), stamping explicit [`portia_core::exo::TrajectoryRole`] and [`portia_core::exo::RepoSlug`],
+/// computing real `first_token_divergence` on `turn_tokens`, and requiring real `[n_sites, D]` state tensors (`M-3`, `M-4`).
 #[allow(clippy::too_many_arguments)]
 pub fn append_mined_siblings_to_phenomenon_vault(
     vault_dir: &Path,
@@ -1886,53 +1979,325 @@ pub fn append_mined_siblings_to_phenomenon_vault(
     phenomenon_tag: Option<&str>,
     mining: &SiblingMiningReceipt,
 ) -> Result<ParquetSafetensorsBundlePaths, GymError> {
+    use portia_compiler::inkling::{
+        first_token_divergence, resolve_d1_bundle_read_paths, D1StatesTensors,
+    };
+    use portia_core::coords::RecurrentLoopTopology;
+    use portia_core::exo::{RepoSlug, TrajectoryRole};
+
+    let read_paths = resolve_d1_bundle_read_paths(vault_dir);
+    let divergent_siblings: Vec<(&MinedSiblingRollout, usize)> = mining
+        .siblings
+        .iter()
+        .filter_map(|sib| {
+            let k_div = first_token_divergence(&sib.turn_tokens, &mining.baseline_fail_tokens)?;
+            (k_div < sib.turn_tokens.len() && k_div < mining.baseline_fail_tokens.len())
+                .then_some((sib, k_div))
+        })
+        .collect();
+
+    if divergent_siblings.is_empty() {
+        if read_paths.anchors_parquet.is_file() {
+            return Ok(ParquetSafetensorsBundlePaths::from_bundle_dir(vault_dir));
+        }
+        return Err(GymError::ParquetBundleWrite {
+            path: read_paths.anchors_parquet.display().to_string(),
+            detail: "no mined sibling diverged from baseline_fail_tokens (skipping synthetic k_div fabrication)"
+                .to_string(),
+        });
+    }
+
+    let existing_states = if read_paths.states_safetensors.is_file()
+        && std::fs::metadata(&read_paths.states_safetensors).is_ok_and(|m| m.len() > 0)
+    {
+        Some(
+            D1StatesTensors::read_from_safetensors_path(&read_paths.states_safetensors).map_err(
+                |e| GymError::ParquetBundleWrite {
+                    path: read_paths.states_safetensors.display().to_string(),
+                    detail: e.to_string(),
+                },
+            )?,
+        )
+    } else {
+        None
+    };
+
+    let (site_visits, hidden_size) = if let Some(ref st) = existing_states {
+        (st.site_visits.clone(), st.hidden_size)
+    } else {
+        let sample_map = if !mining.baseline_captured_sites.is_empty() {
+            &mining.baseline_captured_sites
+        } else {
+            &divergent_siblings[0].0.captured_sites
+        };
+        if sample_map.is_empty() {
+            return Err(GymError::ParquetBundleWrite {
+                path: read_paths.states_safetensors.display().to_string(),
+                detail: "cannot initialize Phenomenon Vault without captured_sites on mined siblings"
+                    .to_string(),
+            });
+        }
+        let mut sv = Vec::with_capacity(sample_map.len());
+        let mut d_opt = None;
+        for (&coord, st) in sample_map {
+            let step = RecurrentLoopTopology::INKLING_2_MINI_3PASS
+                .site_to_step(coord)
+                .ok_or_else(|| GymError::ParquetBundleWrite {
+                    path: read_paths.states_safetensors.display().to_string(),
+                    detail: format!("invalid site {coord} in captured_sites"),
+                })?;
+            sv.push(i16::try_from(step.get()).unwrap_or(41));
+            if d_opt.is_none() {
+                d_opt = Some(st.pre_mlp.len());
+            }
+        }
+        sv.sort_unstable();
+        let d = d_opt.filter(|&d| d > 0).ok_or_else(|| GymError::ParquetBundleWrite {
+            path: read_paths.states_safetensors.display().to_string(),
+            detail: "captured_sites pre_mlp has hidden_size == 0".to_string(),
+        })?;
+        (sv, d)
+    };
+
+    let stride = site_visits.len() * hidden_size;
+    let (base_mlp_row, base_res_row) = if !mining.baseline_captured_sites.is_empty() {
+        extract_captured_sites_row_f32(
+            &mining.baseline_captured_sites,
+            &site_visits,
+            hidden_size,
+            &read_paths.states_safetensors,
+            "baseline_captured_sites",
+        )?
+    } else if let (Some(pid), Some(st)) = (parent_anchor_id, existing_states.as_ref()) {
+        let pid_u = usize::try_from(pid).map_err(|_| GymError::ParquetBundleWrite {
+            path: read_paths.states_safetensors.display().to_string(),
+            detail: format!(
+                "parent_anchor_id={pid} must index an existing row in states.safetensors when baseline_captured_sites is empty"
+            ),
+        })?;
+        if pid_u >= st.n_anchors {
+            return Err(GymError::ParquetBundleWrite {
+                path: read_paths.states_safetensors.display().to_string(),
+                detail: format!(
+                    "parent_anchor_id={pid_u} >= existing states.n_anchors={} (missing baseline state vector)",
+                    st.n_anchors
+                ),
+            });
+        }
+        let lo = pid_u * stride;
+        let hi = lo + stride;
+        (
+            st.mlp_in_bf16[lo..hi].iter().map(|v| v.to_f32()).collect(),
+            st.resid_post_bf16[lo..hi]
+                .iter()
+                .map(|v| v.to_f32())
+                .collect(),
+        )
+    } else {
+        return Err(GymError::ParquetBundleWrite {
+            path: read_paths.states_safetensors.display().to_string(),
+            detail: "cannot append counterfactual baseline without captured states (provide mining.baseline_captured_sites or an existing parent_anchor_id in vault states.safetensors)"
+                .to_string(),
+        });
+    };
+
     let canonical_arm = arm.as_str();
-    let mut anchors_json = Vec::with_capacity(mining.siblings.len() + 1);
-    let parent_sentinel_id: i64 = parent_anchor_id.unwrap_or(-1);
+    let repo_slug_str = RepoSlug::infer_from_task_id(task_id).as_str().to_string();
+    let base_role_str = TrajectoryRole::CounterfactualBaseline.to_wire_string();
+    let base_k_div = divergent_siblings[0].1;
+
+    let (base_req_aid, branch_parent_json) = match parent_anchor_id {
+        Some(pid) if pid >= 0 => (serde_json::Value::Null, serde_json::json!(pid)),
+        _ => (serde_json::json!(-1_i64), serde_json::json!(-1_i64)),
+    };
+
+    let mut anchors_json = Vec::new();
+    let mut batch_mlp_f32 = Vec::new();
+    let mut batch_res_f32 = Vec::new();
+
+    if let Some(pre_k) = base_k_div.checked_sub(1) {
+        anchors_json.push(serde_json::json!({
+            "anchor_id": base_req_aid,
+            "parent_anchor_id": if base_req_aid.is_null() { branch_parent_json.clone() } else { serde_json::Value::Null },
+            "run_id": run_id,
+            "task_id": task_id,
+            "repo_slug": repo_slug_str,
+            "trajectory_role": base_role_str,
+            "arm": canonical_arm,
+            "habitat": "swe",
+            "actor_id": "root",
+            "actor_path": "/root",
+            "role_stance": "implementer",
+            "turn_seq": i64::from(mining.target_turn_id.0),
+            "anchor_kind": "k_div_pre_cursor",
+            "tok_idx": i64::try_from(mining.prefix_unchanged_tokens + pre_k).unwrap_or(0),
+            "channel": "content_text",
+            "mutated": false,
+            "bounced": true,
+            "kv_tokens": i64::try_from(mining.prefix_unchanged_tokens + mining.baseline_fail_tokens.len()).unwrap_or(0),
+            "h0_pass": false,
+            "emitted_token_id": i64::from(mining.baseline_fail_tokens[pre_k]),
+            "route_score_domain": "exo_isa_13",
+            "phenomenon_tag": phenomenon_tag,
+            "payload_preview": format!("baseline_fail pre_cursor turn_id={}", mining.target_turn_id.0),
+            "obs_preview": "baseline_fail_pre_cursor",
+        }));
+        batch_mlp_f32.extend_from_slice(&base_mlp_row);
+        batch_res_f32.extend_from_slice(&base_res_row);
+    }
+
     anchors_json.push(serde_json::json!({
-        "anchor_id": parent_sentinel_id,
-        "parent_anchor_id": serde_json::Value::Null,
+        "anchor_id": if base_k_div == 0 { base_req_aid.clone() } else { serde_json::Value::Null },
+        "parent_anchor_id": if base_k_div == 0 && !base_req_aid.is_null() { serde_json::Value::Null } else { branch_parent_json.clone() },
         "run_id": run_id,
         "task_id": task_id,
+        "repo_slug": repo_slug_str,
+        "trajectory_role": base_role_str,
         "arm": canonical_arm,
         "habitat": "swe",
         "actor_id": "root",
         "actor_path": "/root",
         "role_stance": "implementer",
         "turn_seq": i64::from(mining.target_turn_id.0),
-        "anchor_kind": "cot_end_handoff",
-        "tok_idx": i64::try_from(mining.prefix_unchanged_tokens).unwrap_or(0),
-        "channel": "edit",
+        "anchor_kind": "k_div",
+        "tok_idx": i64::try_from(mining.prefix_unchanged_tokens + base_k_div).unwrap_or(0),
+        "channel": "content_text",
         "mutated": false,
         "bounced": true,
         "kv_tokens": i64::try_from(mining.prefix_unchanged_tokens + mining.baseline_fail_tokens.len()).unwrap_or(0),
         "h0_pass": false,
-        "emitted_token_id": mining.baseline_fail_tokens.first().copied().map(i64::from),
+        "emitted_token_id": i64::from(mining.baseline_fail_tokens[base_k_div]),
         "route_score_domain": "exo_isa_13",
         "phenomenon_tag": phenomenon_tag,
-        "payload_preview": format!("baseline_fail turn_id={}", mining.target_turn_id.0),
-        "obs_preview": "baseline_fail_parent",
+        "payload_preview": format!("baseline_fail k_div={base_k_div} turn_id={}", mining.target_turn_id.0),
+        "obs_preview": "baseline_fail_k_div",
     }));
+    batch_mlp_f32.extend_from_slice(&base_mlp_row);
+    batch_res_f32.extend_from_slice(&base_res_row);
 
-    for sib in &mining.siblings {
-        let eff_k_div = sib
-            .k_div_vs_baseline_fail
-            .or_else(|| compute_k_div_first_diff(&sib.turn_tokens, &mining.baseline_fail_tokens));
-        let emitted_tid = eff_k_div
-            .and_then(|k| sib.turn_tokens.get(k).copied())
-            .or_else(|| sib.turn_tokens.first().copied())
-            .map(i64::from);
-        let tok_idx = sib
+    for (sib_ord, (sib, k_div)) in divergent_siblings.into_iter().enumerate() {
+        let (sib_mlp_row, sib_res_row) = extract_captured_sites_row_f32(
+            &sib.captured_sites,
+            &site_visits,
+            hidden_size,
+            &read_paths.states_safetensors,
+            &format!("sibling#{}", sib.sibling_index),
+        )?;
+        let sib_role_str = TrajectoryRole::CounterfactualSibling {
+            sibling_idx: u32::try_from(sib.sibling_index).unwrap_or(sib_ord as u32),
+        }
+        .to_wire_string();
+
+        // If a secondary sibling diverged at a different token index than `base_k_div`, emit a
+        // dedicated baseline chain anchored via negative sentinel so `(KDivPreCursor, KDiv)` step
+        // indices align `1:1` without cross-contaminating other siblings!
+        let sib_parent_json = if k_div == base_k_div {
+            branch_parent_json.clone()
+        } else {
+            let dedicated_sentinel = -100_i64 - (sib_ord as i64);
+            if let Some(pre_k) = k_div.checked_sub(1) {
+                anchors_json.push(serde_json::json!({
+                    "anchor_id": dedicated_sentinel,
+                    "parent_anchor_id": serde_json::Value::Null,
+                    "run_id": run_id,
+                    "task_id": task_id,
+                    "repo_slug": repo_slug_str,
+                    "trajectory_role": base_role_str,
+                    "arm": canonical_arm,
+                    "habitat": "swe",
+                    "actor_id": "root",
+                    "actor_path": "/root",
+                    "role_stance": "implementer",
+                    "turn_seq": i64::from(mining.target_turn_id.0),
+                    "anchor_kind": "k_div_pre_cursor",
+                    "tok_idx": i64::try_from(mining.prefix_unchanged_tokens + pre_k).unwrap_or(0),
+                    "channel": "content_text",
+                    "mutated": false,
+                    "bounced": true,
+                    "kv_tokens": i64::try_from(mining.prefix_unchanged_tokens + mining.baseline_fail_tokens.len()).unwrap_or(0),
+                    "h0_pass": false,
+                    "emitted_token_id": i64::from(mining.baseline_fail_tokens[pre_k]),
+                    "route_score_domain": "exo_isa_13",
+                    "phenomenon_tag": phenomenon_tag,
+                    "payload_preview": format!("baseline_fail pre_cursor k_div={k_div}"),
+                    "obs_preview": "baseline_fail_pre_cursor",
+                }));
+                batch_mlp_f32.extend_from_slice(&base_mlp_row);
+                batch_res_f32.extend_from_slice(&base_res_row);
+            }
+            anchors_json.push(serde_json::json!({
+                "anchor_id": if k_div == 0 { serde_json::json!(dedicated_sentinel) } else { serde_json::Value::Null },
+                "parent_anchor_id": if k_div == 0 { serde_json::Value::Null } else { serde_json::json!(dedicated_sentinel) },
+                "run_id": run_id,
+                "task_id": task_id,
+                "repo_slug": repo_slug_str,
+                "trajectory_role": base_role_str,
+                "arm": canonical_arm,
+                "habitat": "swe",
+                "actor_id": "root",
+                "actor_path": "/root",
+                "role_stance": "implementer",
+                "turn_seq": i64::from(mining.target_turn_id.0),
+                "anchor_kind": "k_div",
+                "tok_idx": i64::try_from(mining.prefix_unchanged_tokens + k_div).unwrap_or(0),
+                "channel": "content_text",
+                "mutated": false,
+                "bounced": true,
+                "kv_tokens": i64::try_from(mining.prefix_unchanged_tokens + mining.baseline_fail_tokens.len()).unwrap_or(0),
+                "h0_pass": false,
+                "emitted_token_id": i64::from(mining.baseline_fail_tokens[k_div]),
+                "route_score_domain": "exo_isa_13",
+                "phenomenon_tag": phenomenon_tag,
+                "payload_preview": format!("baseline_fail k_div={k_div}"),
+                "obs_preview": "baseline_fail_k_div",
+            }));
+            batch_mlp_f32.extend_from_slice(&base_mlp_row);
+            batch_res_f32.extend_from_slice(&base_res_row);
+            serde_json::json!(dedicated_sentinel)
+        };
+
+        if let Some(pre_k) = k_div.checked_sub(1) {
+            anchors_json.push(serde_json::json!({
+                "parent_anchor_id": sib_parent_json,
+                "run_id": run_id,
+                "task_id": task_id,
+                "repo_slug": repo_slug_str,
+                "trajectory_role": sib_role_str,
+                "arm": canonical_arm,
+                "habitat": "swe",
+                "actor_id": "root",
+                "actor_path": "/root",
+                "role_stance": "implementer",
+                "turn_seq": i64::from(mining.target_turn_id.0),
+                "anchor_kind": "k_div_pre_cursor",
+                "tok_idx": i64::try_from(mining.prefix_unchanged_tokens + pre_k).unwrap_or(0),
+                "channel": sib.channel.as_str(),
+                "mutated": sib.passed,
+                "bounced": !sib.passed,
+                "kv_tokens": i64::try_from(mining.prefix_unchanged_tokens + sib.turn_tokens.len()).unwrap_or(0),
+                "h0_pass": sib.passed,
+                "emitted_token_id": i64::from(sib.turn_tokens[pre_k]),
+                "route_score_domain": "exo_isa_13",
+                "phenomenon_tag": phenomenon_tag.or(Some("mech:k_div_pre_cursor")),
+                "payload_preview": sib.raw_payload.chars().take(120).collect::<String>(),
+                "obs_preview": format!("sib#{} pre_cursor k_div={k_div}", sib.sibling_index),
+            }));
+            batch_mlp_f32.extend_from_slice(&sib_mlp_row);
+            batch_res_f32.extend_from_slice(&sib_res_row);
+        }
+
+        let k_div_tok_idx = sib
             .first_unforced_locus
             .as_ref()
             .map(|loc| loc.locus_index)
-            .or(eff_k_div)
-            .unwrap_or(0)
+            .unwrap_or(k_div)
             .saturating_add(mining.prefix_unchanged_tokens);
         anchors_json.push(serde_json::json!({
-            "parent_anchor_id": parent_sentinel_id,
+            "parent_anchor_id": sib_parent_json,
             "run_id": run_id,
             "task_id": task_id,
+            "repo_slug": repo_slug_str,
+            "trajectory_role": sib_role_str,
             "arm": canonical_arm,
             "habitat": "swe",
             "actor_id": "root",
@@ -1940,13 +2305,13 @@ pub fn append_mined_siblings_to_phenomenon_vault(
             "role_stance": "implementer",
             "turn_seq": i64::from(mining.target_turn_id.0),
             "anchor_kind": "k_div",
-            "tok_idx": i64::try_from(tok_idx).unwrap_or(0),
+            "tok_idx": i64::try_from(k_div_tok_idx.max(mining.prefix_unchanged_tokens + k_div)).unwrap_or(0),
             "channel": sib.channel.as_str(),
             "mutated": sib.passed,
             "bounced": !sib.passed,
             "kv_tokens": i64::try_from(mining.prefix_unchanged_tokens + sib.turn_tokens.len()).unwrap_or(0),
             "h0_pass": sib.passed,
-            "emitted_token_id": emitted_tid,
+            "emitted_token_id": i64::from(sib.turn_tokens[k_div]),
             "route_score_domain": "exo_isa_13",
             "phenomenon_tag": phenomenon_tag.or(Some(if sib.passed {
                 "mech:k_div_sibling_pass"
@@ -1954,16 +2319,44 @@ pub fn append_mined_siblings_to_phenomenon_vault(
                 "mech:k_div_sibling_fail"
             })),
             "payload_preview": sib.raw_payload.chars().take(120).collect::<String>(),
-            "obs_preview": format!("sib#{} pass={} k_div={:?}", sib.sibling_index, sib.passed, eff_k_div),
+            "obs_preview": format!("sib#{} pass={} k_div={k_div}", sib.sibling_index, sib.passed),
         }));
+        batch_mlp_f32.extend_from_slice(&sib_mlp_row);
+        batch_res_f32.extend_from_slice(&sib_res_row);
     }
-    append_d1_bundle_rows_json(
-        vault_dir,
-        &serde_json::json!({
-            "anchors": anchors_json,
-            "upsert_existing_ids": true,
-        }),
+
+    let n_rows = anchors_json.len();
+    let incoming_states = D1StatesTensors::from_f32_slices(
+        site_visits,
+        n_rows,
+        hidden_size,
+        &batch_mlp_f32,
+        &batch_res_f32,
+        None,
     )
+    .map_err(|e| GymError::ParquetBundleWrite {
+        path: read_paths.states_safetensors.display().to_string(),
+        detail: e.to_string(),
+    })?;
+
+    let mut req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
+        "anchors": anchors_json,
+        "upsert_existing_ids": false,
+    }))
+    .map_err(|e| GymError::ParquetBundleWrite {
+        path: read_paths.anchors_parquet.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    req.states = Some(incoming_states);
+
+    let _guard = anchors_parquet_write_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    append_or_upsert_d1_bundle(vault_dir, &req).map_err(|e| GymError::ParquetBundleWrite {
+        path: read_paths.anchors_parquet.display().to_string(),
+        detail: e.to_string(),
+    })
 }
 
 /// Load [`ActorTurnStreamRecord`]s from a JSONL trace (`turns_stream.jsonl`, `<report>.episodes.jsonl`,

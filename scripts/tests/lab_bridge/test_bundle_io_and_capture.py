@@ -820,6 +820,277 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
                     resid_post=None,
                 )
 
+    def test_r8_m2_m3_generational_publication_zero_pad_ban_and_primary_only_backfill(self) -> None:
+        import hashlib
+        from inkling_lab import (
+            GENERATION_MANIFEST_FILENAME,
+            LEGACY_26_ANCHORS_ARROW_SCHEMA,
+            append_to_unified_bundle,
+            backfill_episode_h0_pass,
+            resolve_bundle_read_paths,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "gen_bundle"
+            g = torch.Generator(device="cpu").manual_seed(99)
+            init_mlp = torch.randn((1, 2, 16), generator=g, dtype=torch.float32)
+            init_res = torch.randn((1, 2, 16), generator=g, dtype=torch.float32)
+
+            # 1. Initial generational write stamps 28-col schema (`repo_slug`, `trajectory_role`),
+            #    seals `generations/gen_<uuid>/generation_manifest.json`, swaps `current`, and hardlinks root:
+            write_unified_bundle(
+                bdir,
+                anchors=[
+                    AnchorRecord(
+                        anchor_id=0,
+                        parent_anchor_id=None,
+                        run_id="r1",
+                        task_id="happy-dom-101",
+                        arm="stock",
+                        habitat="swe",
+                        anchor_kind="cot_end_handoff",
+                        h0_pass=None,
+                        repo_slug="happy-dom",
+                        trajectory_role="primary",
+                    )
+                ],
+                mlp_in=init_mlp,
+                resid_post=init_res,
+                site_visits=[41, 47],
+            )
+            cur_link = bdir / "current"
+            self.assertTrue(cur_link.is_symlink() and cur_link.is_dir())
+            read_p1 = resolve_bundle_read_paths(bdir)
+            self.assertEqual(read_p1.anchors_parquet.parent, cur_link)
+            gen1_dir = cur_link.resolve()
+            manifest1 = json.loads((gen1_dir / GENERATION_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(manifest1["n_anchors"], 1)
+            for fname, expected_sha in manifest1["files"].items():
+                actual_sha = hashlib.sha256((gen1_dir / fname).read_bytes()).hexdigest()
+                self.assertEqual(actual_sha, expected_sha)
+                self.assertEqual((bdir / fname).stat().st_ino, (gen1_dir / fname).stat().st_ino)
+
+            # 2. [M-3] Appending a new anchor row with `mlp_in=None` MUST fail closed (ban zero-padding!):
+            with self.assertRaisesRegex(ValueError, "zero-padding BF16 states is forbidden"):
+                append_to_unified_bundle(
+                    bdir,
+                    anchors=[
+                        AnchorRecord(
+                            anchor_id=1,
+                            parent_anchor_id=0,
+                            run_id="r1",
+                            task_id="happy-dom-101",
+                            arm="stock",
+                            habitat="swe",
+                            anchor_kind="k_div",
+                            trajectory_role="cf_sibling:0",
+                            h0_pass=True,
+                        )
+                    ],
+                    mlp_in=None,
+                    resid_post=None,
+                )
+
+            # Pure metadata upsert onto existing `anchor_id=0` with `mlp_in=None` MUST still succeed:
+            append_to_unified_bundle(
+                bdir,
+                anchors=[
+                    {
+                        "anchor_id": 0,
+                        "run_id": "r1",
+                        "task_id": "happy-dom-101",
+                        "arm": "stock",
+                        "actor_id": "root",
+                        "turn_seq": 0,
+                        "anchor_kind": "cot_end_handoff",
+                        "trajectory_role": "primary",
+                        "obs_preview": "upserted_meta",
+                    }
+                ],
+                mlp_in=None,
+                resid_post=None,
+            )
+
+            # 3. Append counterfactual baseline + sibling rows WITH real states:
+            sib_mlp = torch.randn((3, 2, 16), generator=g, dtype=torch.float32)
+            sib_res = torch.randn((3, 2, 16), generator=g, dtype=torch.float32)
+            append_to_unified_bundle(
+                bdir,
+                anchors=[
+                    AnchorRecord(
+                        anchor_id=1,
+                        parent_anchor_id=0,
+                        run_id="r1",
+                        task_id="happy-dom-101",
+                        arm="stock",
+                        habitat="swe",
+                        anchor_kind="k_div_pre_cursor",
+                        trajectory_role="cf_baseline",
+                        emitted_token_id=120,
+                        h0_pass=False,
+                    ),
+                    AnchorRecord(
+                        anchor_id=2,
+                        parent_anchor_id=1,
+                        run_id="r1",
+                        task_id="happy-dom-101",
+                        arm="stock",
+                        habitat="swe",
+                        anchor_kind="k_div",
+                        trajectory_role="cf_sibling:0",
+                        emitted_token_id=200050,
+                        h0_pass=True,
+                    ),
+                    AnchorRecord(
+                        anchor_id=3,
+                        parent_anchor_id=1,
+                        run_id="r1",
+                        task_id="happy-dom-101",
+                        arm="stock",
+                        habitat="swe",
+                        anchor_kind="k_div",
+                        trajectory_role="cf_sibling:1",
+                        emitted_token_id=200049,
+                        h0_pass=False,
+                    ),
+                ],
+                mlp_in=sib_mlp,
+                resid_post=sib_res,
+            )
+
+            # 4. [M-3] `backfill_episode_h0_pass` updates ONLY `trajectory_role == 'primary'`,
+            #    preserving counterfactual sibling `True` / `False` verdicts untouched:
+            updated = backfill_episode_h0_pass(
+                bdir, h0_pass=False, task_id="happy-dom-101", run_id="r1"
+            )
+            self.assertEqual(updated, 1)
+            con = open_bundle_duckdb(bdir)
+            try:
+                verdicts = con.execute(
+                    "SELECT anchor_id, trajectory_role, h0_pass, repo_slug FROM anchors ORDER BY anchor_id"
+                ).fetchall()
+                self.assertEqual(
+                    verdicts,
+                    [
+                        (0, "primary", False, "happy-dom"),
+                        (1, "cf_baseline", False, None),
+                        (2, "cf_sibling:0", True, None),
+                        (3, "cf_sibling:1", False, None),
+                    ],
+                )
+            finally:
+                con.close()
+
+            # 5. Legacy 26-column Parquet compatibility: reading/upserting upgrades `trajectory_role` -> `'primary'`:
+            leg_dir = Path(tmp) / "legacy26"
+            leg_dir.mkdir(parents=True, exist_ok=True)
+            leg_cols = {
+                f.name: [verdicts_val]
+                for f, verdicts_val in zip(
+                    LEGACY_26_ANCHORS_ARROW_SCHEMA,
+                    [
+                        0, None, "leg_r", "bandit-cache-1", "stock", "swe", "root", "implementer",
+                        0, "cot_end_handoff", 4, "edit", None, False, False, 32,
+                        None, None, None, None, "p", "o", None, None, None, None,
+                    ],
+                )
+            }
+            pq.write_table(
+                pa.Table.from_pydict(leg_cols, schema=LEGACY_26_ANCHORS_ARROW_SCHEMA),
+                leg_dir / "anchors.parquet",
+            )
+            pq.write_table(
+                pa.Table.from_pydict(
+                    {"anchor_id": [], "visit_idx": [], "layer": [], "top8_ids": [], "top8_weights": []},
+                    schema=EXPERT_FIRES_ARROW_SCHEMA,
+                ),
+                leg_dir / "expert_fires.parquet",
+            )
+            pq.write_table(
+                pa.Table.from_pydict(
+                    {"anchor_id": [], "visit_idx": [], "head_id": [], "span_kind": [], "attn_mass": []},
+                    schema=ATTN_SPANS_ARROW_SCHEMA,
+                ),
+                leg_dir / "attn_spans.parquet",
+            )
+            save_file(
+                {
+                    "mlp_in": init_mlp.to(torch.bfloat16).contiguous(),
+                    "resid_post": init_res.to(torch.bfloat16).contiguous(),
+                    "site_visits": torch.tensor([41, 47], dtype=torch.int16),
+                },
+                str(leg_dir / "states.safetensors"),
+                metadata={"schema_version": "portia-exo-bundle-v2.3", "n_anchors": "1", "n_sites": "2", "hidden_size": "16"},
+            )
+            self.assertEqual(validate_unified_bundle(leg_dir)["n_anchors"], 1)
+            self.assertEqual(backfill_episode_h0_pass(leg_dir, h0_pass=True), 1)
+
+    def test_q4c_python_two_pass_streaming_skeleton_byte_parity(self) -> None:
+        import struct
+        from safetensors import safe_open
+        from inkling_lab.skeleton import SKELETON_STREAM_CHUNK_BYTES, extract_inkling_skeleton
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_dir = Path(tmp) / "ckpt"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            d = 1536
+            n_exp = 128
+            (ckpt_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "inkling2_loop",
+                        "hidden_size": d,
+                        "num_hidden_layers": 2,
+                        "n_routed_experts": n_exp,
+                        "moe_intermediate_size": 768,
+                        "vocab_size": 128,
+                        "unpadded_vocab_size": 128,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            g = torch.Generator(device="cpu").manual_seed(7)
+            shard_tensors: dict[str, torch.Tensor] = {
+                "model.embed_tokens.weight": torch.randn((128, d), generator=g).to(torch.bfloat16),
+                "lm_head.weight": torch.randn((128, d), generator=g).to(torch.bfloat16),
+                "model.norm.weight": torch.ones(d, dtype=torch.bfloat16),
+                "model.final_input.query": torch.randn(d, generator=g, dtype=torch.float32),
+            }
+            for l_idx in range(2):
+                # 128 * 1536 * 2 = 393,216 B > 256 KiB chunk boundary:
+                shard_tensors[f"model.layers.{l_idx}.mlp.gate.weight"] = torch.randn(
+                    (n_exp, d), generator=g
+                ).to(torch.bfloat16)
+                shard_tensors[f"model.layers.{l_idx}.mlp.gate.e_score_correction_bias"] = torch.zeros(
+                    n_exp, dtype=torch.float32
+                )
+                shard_tensors[f"model.layers.{l_idx}.post_mlp_convolution.weight"] = torch.randn(
+                    (d, 4), generator=g
+                ).to(torch.bfloat16)
+                shard_tensors[f"model.layers.{l_idx}.mlp.experts.w13_weight"] = torch.randn(
+                    (4, 16, d), generator=g
+                ).to(torch.bfloat16)
+
+            save_file(shard_tensors, str(ckpt_dir / "model.safetensors"))
+            out_skel = Path(tmp) / "out" / "skeleton.safetensors"
+            rec = extract_inkling_skeleton(ckpt_dir, out_skel, _force_python=True)
+            self.assertGreater(rec.skeleton_bytes, SKELETON_STREAM_CHUNK_BYTES * 2)
+            self.assertEqual([p.name for p in out_skel.parent.iterdir()], ["skeleton.safetensors"])
+
+            streamed_raw = out_skel.read_bytes()
+            (s_hlen,) = struct.unpack("<Q", streamed_raw[:8])
+            self.assertEqual(s_hlen % 8, 0)
+
+            ref_path = Path(tmp) / "ref.safetensors"
+            with safe_open(str(out_skel), framework="pt", device="cpu") as sf:
+                meta = dict(sf.metadata() or {})
+                t_dict = {k: sf.get_tensor(k) for k in sf.keys()}
+            save_file(t_dict, str(ref_path), metadata=meta)
+            ref_raw = ref_path.read_bytes()
+            (r_hlen,) = struct.unpack("<Q", ref_raw[:8])
+            self.assertEqual(s_hlen, r_hlen)
+            self.assertEqual(streamed_raw[8 + s_hlen :], ref_raw[8 + r_hlen :])
+
 
 if __name__ == "__main__":
     unittest.main()

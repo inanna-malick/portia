@@ -2,8 +2,8 @@
 //! natural-key upserter, and `h0_pass` backfiller (`portia_compiler::inkling::d1_bundle`).
 //!
 //! Matches `scripts/inkling_lab/bundle_io.py` (`portia-exo-bundle-v2.3`) schema-for-schema:
-//! - `anchors.parquet`: 26-column `ANCHORS_ARROW_SCHEMA` (`0` float-vector columns; tolerates both
-//!   22-column base and 26-column Phenomenon Vault tables on read).
+//! - `anchors.parquet`: 28-column `ANCHORS_ARROW_SCHEMA` (`0` float-vector columns; tolerates
+//!   22-column base, 26-column Phenomenon Vault, and 28-column `RepoSlug`/`TrajectoryRole` tables on read).
 //! - `expert_fires.parquet`: `EXPERT_FIRES_ARROW_SCHEMA` (`FixedSizeList("item", UInt8, 8)` padded
 //!   with `255` and `FixedSizeList("item", Float32, 8)` padded with `0.0`).
 //! - `attn_spans.parquet`: `ATTN_SPANS_ARROW_SCHEMA`.
@@ -28,21 +28,30 @@ use parquet::file::properties::WriterProperties;
 use portia_core::coords::{RecurrentLoopTopology, VisitStepIndex};
 use portia_core::exo::{
     D1AnchorKind, D1ExperimentArm, EpisodeH0Verdict, ParquetSafetensorsBundlePaths,
-    ProcessExitState, RouteScoreDomain, WorkspaceMutationState,
+    ProcessExitState, RepoSlug, RouteScoreDomain, TrajectoryRole, WorkspaceMutationState,
 };
 use portia_core::{
     AnchorId, AnchorParent, ExoRoleStance, ExpertIndex, LayerIndex, TokenId, TokenOffset,
 };
 use safetensors::tensor::{serialize_to_file, Dtype, SafeTensors, TensorView};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Canonical `.safetensors` `__metadata__["schema_version"]` shared with `bundle_io.py`.
 pub const D1_BUNDLE_SCHEMA_VERSION: &str = "portia-exo-bundle-v2.3";
+
+/// Generational seal manifest filename inside `<bundle_dir>/generations/gen_<uuid>/` (`R-8`).
+pub const D1_GENERATION_MANIFEST_FILENAME: &str = "generation_manifest.json";
+const D1_LOCK_FILENAME: &str = ".d1.lock";
+const D1_GENERATIONS_DIRNAME: &str = "generations";
+const D1_CURRENT_SYMLINK_NAME: &str = "current";
 
 /// Fixed width for `expert_fires.parquet` router top-k arrays.
 pub const D1_TOP_K_EXPERTS_FIXED_WIDTH: usize = 8;
@@ -53,18 +62,223 @@ pub const D1_PAD_EXPERT_ID_U8: u8 = 255;
 /// Canonical `arm` values accepted in `anchors.parquet`.
 pub const D1_VALID_ARMS: [&str; 4] = ["stock", "sham", "patch", "exomonad"];
 
-/// Canonical `anchor_kind` values accepted in `anchors.parquet` (5 decision hinges + 2 Phenomenon Vault kinds).
-pub const D1_ALL_BUNDLE_ANCHOR_KINDS: [&str; 7] = [
+/// Canonical `anchor_kind` values accepted in `anchors.parquet` (5 decision hinges + 3 Phenomenon Vault kinds).
+pub const D1_ALL_BUNDLE_ANCHOR_KINDS: [&str; 8] = [
     "turn_open_think",
     "cot_mid_realization",
     "cot_end_handoff",
     "code_fence_hinge",
     "post_probe_digest",
     "opcode_cursor",
+    "k_div_pre_cursor",
     "k_div",
 ];
 
 static TMP_SEQ_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Per-generation seal manifest written to `<bundle_dir>/generations/gen_<uuid>/generation_manifest.json` (`R-8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct D1GenerationManifest {
+    pub schema_version: String,
+    pub generation_uuid: String,
+    pub n_anchors: usize,
+    pub files: BTreeMap<String, String>,
+}
+
+/// Resolve `<bundle_dir>/current/` first when sealed generational publication is present,
+/// falling back to `<bundle_dir>/` for legacy flat bundles (`R-8`).
+#[must_use]
+pub fn resolve_d1_bundle_read_paths(bundle_dir: &Path) -> ParquetSafetensorsBundlePaths {
+    let cur = bundle_dir.join(D1_CURRENT_SYMLINK_NAME);
+    if cur.is_dir() {
+        ParquetSafetensorsBundlePaths {
+            bundle_dir: bundle_dir.to_path_buf(),
+            anchors_parquet: cur.join(ParquetSafetensorsBundlePaths::ANCHORS_FILENAME),
+            expert_fires_parquet: cur.join(ParquetSafetensorsBundlePaths::EXPERT_FIRES_FILENAME),
+            attn_spans_parquet: cur.join(ParquetSafetensorsBundlePaths::ATTN_SPANS_FILENAME),
+            states_safetensors: cur.join(ParquetSafetensorsBundlePaths::STATES_FILENAME),
+        }
+    } else {
+        ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir)
+    }
+}
+
+fn inproc_d1_lock_table() -> &'static Mutex<HashMap<PathBuf, &'static Mutex<()>>> {
+    static TABLE: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+thread_local! {
+    static HELD_D1_LOCKS: RefCell<HashMap<PathBuf, usize>> = RefCell::new(HashMap::new());
+}
+
+struct D1BundleLockGuard {
+    lock_key: PathBuf,
+    _inproc_guard: Option<std::sync::MutexGuard<'static, ()>>,
+    lock_file: Option<File>,
+}
+
+impl Drop for D1BundleLockGuard {
+    fn drop(&mut self) {
+        let should_unlock = HELD_D1_LOCKS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(depth) = map.get_mut(&self.lock_key) {
+                if *depth > 1 {
+                    *depth -= 1;
+                    return false;
+                }
+            }
+            map.remove(&self.lock_key);
+            true
+        });
+        if should_unlock {
+            if let Some(ref f) = self.lock_file {
+                let _ = f.unlock();
+            }
+        }
+    }
+}
+
+fn acquire_d1_bundle_lock(bundle_dir: &Path) -> Result<D1BundleLockGuard, InklingCompilerError> {
+    std::fs::create_dir_all(bundle_dir).map_err(|e| bundle_io_err(bundle_dir, e.to_string()))?;
+    let raw_lock = bundle_dir.join(D1_LOCK_FILENAME);
+    if !raw_lock.exists() {
+        let _ = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&raw_lock);
+    }
+    let lock_key = std::fs::canonicalize(&raw_lock).unwrap_or(raw_lock.clone());
+
+    let already_held = HELD_D1_LOCKS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(d) = map.get_mut(&lock_key) {
+            *d += 1;
+            true
+        } else {
+            false
+        }
+    });
+    if already_held {
+        return Ok(D1BundleLockGuard {
+            lock_key,
+            _inproc_guard: None,
+            lock_file: None,
+        });
+    }
+
+    let static_mutex: &'static Mutex<()> = {
+        let mut tbl = inproc_d1_lock_table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tbl.entry(lock_key.clone())
+            .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+    };
+    let inproc_guard = static_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&raw_lock)
+        .map_err(|e| bundle_io_err(&raw_lock, format!("opening .d1.lock: {e}")))?;
+    lock_file
+        .lock()
+        .map_err(|e| bundle_io_err(&raw_lock, format!("acquiring flock on .d1.lock: {e}")))?;
+
+    HELD_D1_LOCKS.with(|cell| {
+        cell.borrow_mut().insert(lock_key.clone(), 1);
+    });
+
+    Ok(D1BundleLockGuard {
+        lock_key,
+        _inproc_guard: Some(inproc_guard),
+        lock_file: Some(lock_file),
+    })
+}
+
+fn generate_generation_uuid_hex() -> String {
+    let mut bytes = [0u8; 16];
+    let mut filled = false;
+    if let Ok(mut urandom) = File::open("/dev/urandom") {
+        if urandom.read_exact(&mut bytes).is_ok() {
+            filled = true;
+        }
+    }
+    if !filled {
+        let mut h = Sha256::new();
+        h.update(std::process::id().to_le_bytes());
+        h.update(TMP_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            h.update(dur.as_nanos().to_le_bytes());
+        }
+        let digest = h.finalize();
+        bytes.copy_from_slice(&digest[..16]);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn fsync_dir_best_effort(dir: &Path) {
+    if let Ok(f) = File::open(dir) {
+        let _ = f.sync_all();
+    }
+}
+
+fn sha256_hex_file(path: &Path) -> Result<String, InklingCompilerError> {
+    let mut f = File::open(path).map_err(|e| bundle_io_err(path, e.to_string()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| bundle_io_err(path, e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn hardlink_or_copy_atomic(src: &Path, dest: &Path) -> Result<(), InklingCompilerError> {
+    let tmp = sibling_tmp_path(dest);
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::hard_link(src, &tmp).is_err() {
+        std::fs::copy(src, &tmp).map_err(|e| {
+            bundle_io_err(
+                dest,
+                format!("copying {} -> {}: {e}", src.display(), tmp.display()),
+            )
+        })?;
+        if let Ok(f) = OpenOptions::new().write(true).open(&tmp) {
+            let _ = f.sync_all();
+        }
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        bundle_io_err(
+            dest,
+            format!("renaming {} -> {}: {e}", tmp.display(), dest.display()),
+        )
+    })
+}
 
 fn bundle_io_err(path: &Path, detail: impl Into<String>) -> InklingCompilerError {
     InklingCompilerError::SkeletonIo {
@@ -233,7 +447,7 @@ pub fn pad_or_trim_top8(
     Ok((ids, weights))
 }
 
-/// Canonical 26-column Arrow schema matching `ANCHORS_ARROW_SCHEMA` in `scripts/inkling_lab/bundle_io.py`.
+/// Canonical 28-column Arrow schema matching `ANCHORS_ARROW_SCHEMA` in `scripts/inkling_lab/bundle_io.py`.
 #[must_use]
 pub fn d1_anchors_arrow_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -263,6 +477,8 @@ pub fn d1_anchors_arrow_schema() -> SchemaRef {
         Field::new("route_score_domain", DataType::Utf8, true),
         Field::new("emitted_token_id", DataType::Int32, true),
         Field::new("phenomenon_tag", DataType::Utf8, true),
+        Field::new("repo_slug", DataType::Utf8, true),
+        Field::new("trajectory_role", DataType::Utf8, true),
     ]))
 }
 
@@ -701,6 +917,8 @@ pub struct D1IncomingAnchor {
     pub route_score_domain: Option<String>,
     pub emitted_token_id: Option<i32>,
     pub phenomenon_tag: Option<String>,
+    pub repo_slug: Option<String>,
+    pub trajectory_role: Option<String>,
 }
 
 impl TryFrom<&D1AnchorRecord> for D1IncomingAnchor {
@@ -760,6 +978,8 @@ impl TryFrom<&D1AnchorRecord> for D1IncomingAnchor {
                 .map(RouteScoreDomain::to_wire_string),
             emitted_token_id,
             phenomenon_tag: rec.phenomenon_tag.clone(),
+            repo_slug: rec.repo_slug.as_ref().map(|s| s.as_str().to_string()),
+            trajectory_role: Some(rec.trajectory_role.to_wire_string()),
         })
     }
 }
@@ -873,6 +1093,8 @@ impl D1IncomingAnchor {
             route_score_domain: get_nonempty_str("route_score_domain")?,
             emitted_token_id: get_i32("emitted_token_id")?,
             phenomenon_tag: get_nonempty_str("phenomenon_tag")?,
+            repo_slug: get_nonempty_str("repo_slug")?,
+            trajectory_role: get_nonempty_str("trajectory_role")?,
         })
     }
 
@@ -1020,6 +1242,26 @@ impl D1IncomingAnchor {
                 target.phenomenon_tag = Some(v.clone());
             }
         }
+        if let Some(ref v) = self.repo_slug {
+            if !v.trim().is_empty() {
+                target.repo_slug = Some(RepoSlug::try_new(v).map_err(|e| {
+                    InklingCompilerError::InvalidSpec {
+                        context: "D1IncomingAnchor::repo_slug",
+                        reason: e.to_string(),
+                    }
+                })?);
+            }
+        }
+        if let Some(ref v) = self.trajectory_role {
+            if !v.trim().is_empty() {
+                target.trajectory_role = v.parse::<TrajectoryRole>().map_err(|e| {
+                    InklingCompilerError::InvalidSpec {
+                        context: "D1IncomingAnchor::trajectory_role",
+                        reason: e.to_string(),
+                    }
+                })?;
+            }
+        }
         Ok(())
     }
 
@@ -1133,6 +1375,25 @@ impl D1IncomingAnchor {
             None => None,
         };
 
+        let repo_slug = match self.repo_slug.filter(|s| !s.trim().is_empty()) {
+            Some(raw_slug) => Some(RepoSlug::try_new(&raw_slug).map_err(|e| {
+                InklingCompilerError::InvalidSpec {
+                    context: "D1IncomingAnchor::repo_slug",
+                    reason: e.to_string(),
+                }
+            })?),
+            None => None,
+        };
+        let trajectory_role = match self.trajectory_role.filter(|s| !s.trim().is_empty()) {
+            Some(raw_role) => raw_role.parse::<TrajectoryRole>().map_err(|e| {
+                InklingCompilerError::InvalidSpec {
+                    context: "D1IncomingAnchor::trajectory_role",
+                    reason: e.to_string(),
+                }
+            })?,
+            None => TrajectoryRole::PrimaryEpisode,
+        };
+
         Ok(D1AnchorRecord {
             anchor_id: AnchorId::new(assigned_id as u64),
             parent_anchor_id,
@@ -1160,6 +1421,8 @@ impl D1IncomingAnchor {
             route_score_domain,
             emitted_token_id,
             phenomenon_tag: self.phenomenon_tag.filter(|s| !s.is_empty()),
+            repo_slug,
+            trajectory_role,
         })
     }
 }
@@ -1579,7 +1842,14 @@ fn write_states_safetensors_atomic(
             ));
         }
         serialize_to_file(views, Some(meta), &tmp)
-            .map_err(|e| bundle_io_err(&tmp, format!("serialize_to_file: {e}")))
+            .map_err(|e| bundle_io_err(&tmp, format!("serialize_to_file: {e}")))?;
+        let written_f = OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| bundle_io_err(&tmp, format!("reopening states tmp for fsync: {e}")))?;
+        written_f
+            .sync_all()
+            .map_err(|e| bundle_io_err(&tmp, format!("sync_all states tmp: {e}")))
     })();
     if let Err(err) = ser_res {
         let _ = std::fs::remove_file(&tmp);
@@ -1715,6 +1985,15 @@ fn build_anchors_record_batch(anchors: &[D1AnchorRecord]) -> Result<RecordBatch,
         .iter()
         .map(|r| r.phenomenon_tag.as_deref())
         .collect();
+    let repo_slugs: StringArray = anchors
+        .iter()
+        .map(|r| r.repo_slug.as_ref().map(RepoSlug::as_str))
+        .collect();
+    let role_wires: Vec<String> = anchors
+        .iter()
+        .map(|r| r.trajectory_role.to_wire_string())
+        .collect();
+    let trajectory_roles: StringArray = role_wires.iter().map(|s| Some(s.as_str())).collect();
 
     let columns: Vec<ArrayRef> = vec![
         Arc::new(anchor_ids),
@@ -1743,6 +2022,8 @@ fn build_anchors_record_batch(anchors: &[D1AnchorRecord]) -> Result<RecordBatch,
         Arc::new(route_domains),
         Arc::new(emitted_tids),
         Arc::new(phenom_tags),
+        Arc::new(repo_slugs),
+        Arc::new(trajectory_roles),
     ];
 
     RecordBatch::try_new(schema, columns).map_err(|e| InklingCompilerError::InvalidSpec {
@@ -2065,6 +2346,8 @@ pub fn read_d1_anchors_parquet(path: &Path) -> Result<Vec<D1AnchorRecord>, Inkli
         let c_rdom = batch.column_by_name("route_score_domain");
         let c_etok = batch.column_by_name("emitted_token_id");
         let c_ptag = batch.column_by_name("phenomenon_tag");
+        let c_rslug = batch.column_by_name("repo_slug");
+        let c_trole = batch.column_by_name("trajectory_role");
 
         for r in 0..batch.num_rows() {
             let expected_aid = out.len();
@@ -2197,6 +2480,31 @@ pub fn read_d1_anchors_parquet(path: &Path) -> Result<Vec<D1AnchorRecord>, Inkli
                     Some(c) => read_str_at(c.as_ref(), r, "phenomenon_tag", path)?
                         .filter(|s| !s.is_empty()),
                     None => None,
+                },
+                repo_slug: match c_rslug {
+                    Some(c) => match read_str_at(c.as_ref(), r, "repo_slug", path)?
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(raw_slug) => Some(RepoSlug::try_new(&raw_slug).map_err(|e| {
+                            bundle_io_err(path, format!("invalid repo_slug {raw_slug:?}: {e}"))
+                        })?),
+                        None => None,
+                    },
+                    None => None,
+                },
+                trajectory_role: match c_trole {
+                    Some(c) => match read_str_at(c.as_ref(), r, "trajectory_role", path)?
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(raw_role) => raw_role.parse::<TrajectoryRole>().map_err(|e| {
+                            bundle_io_err(
+                                path,
+                                format!("invalid trajectory_role {raw_role:?}: {e}"),
+                            )
+                        })?,
+                        None => TrajectoryRole::PrimaryEpisode,
+                    },
+                    None => TrajectoryRole::PrimaryEpisode,
                 },
             });
         }
@@ -2389,12 +2697,13 @@ pub fn read_d1_attn_spans_parquet(
 }
 
 /// Load a complete 4-file `D1` bundle (`anchors.parquet`, `expert_fires.parquet`, `attn_spans.parquet`,
-/// `states.safetensors`) in pure Rust (`0` Python subprocesses), validating schemas, `0` float-vector
-/// Parquet columns, and `0..N-1` `anchor_id` alignment.
+/// `states.safetensors`) in pure Rust (`0` Python subprocesses), resolving `<bundle_dir>/current/`
+/// first when present and validating schemas, `0` float-vector Parquet columns, `generation_manifest.json`,
+/// and `0..N-1` `n_anchors` parity across all 4 files (`R-8`).
 pub fn load_hydrated_d1_bundle(
     bundle_dir: &Path,
 ) -> Result<(Vec<D1AnchorRecord>, HydratedLabStatesBundle), InklingCompilerError> {
-    let paths = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
+    let paths = resolve_d1_bundle_read_paths(bundle_dir);
     for req in [
         &paths.anchors_parquet,
         &paths.expert_fires_parquet,
@@ -2437,6 +2746,24 @@ pub fn load_hydrated_d1_bundle(
         }
     }
 
+    if let Some(gen_parent) = paths.anchors_parquet.parent() {
+        let manifest_path = gen_parent.join(D1_GENERATION_MANIFEST_FILENAME);
+        if manifest_path.is_file() {
+            let raw_m = std::fs::read_to_string(&manifest_path)
+                .map_err(|e| bundle_io_err(&manifest_path, e.to_string()))?;
+            let manifest: D1GenerationManifest = serde_json::from_str(&raw_m).map_err(|e| {
+                bundle_io_err(&manifest_path, format!("invalid generation_manifest.json: {e}"))
+            })?;
+            if manifest.n_anchors != n_anchors {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "load_hydrated_d1_bundle::generation_manifest_n_anchors",
+                    expected: n_anchors,
+                    actual: manifest.n_anchors,
+                });
+            }
+        }
+    }
+
     let states = HydratedLabStatesBundle::from_safetensors_path(&paths.states_safetensors)?;
     if states.n_anchors != n_anchors {
         return Err(InklingCompilerError::DimensionMismatch {
@@ -2448,9 +2775,121 @@ pub fn load_hydrated_d1_bundle(
     Ok((anchors, states))
 }
 
-/// Atomically write all 4 `D1` bundle files (`anchors.parquet`, `expert_fires.parquet`,
-/// `attn_spans.parquet`, `states.safetensors`) with `zstd` Parquet compression and `BF16` states.
-pub fn write_d1_bundle(
+enum GenerationPayload<'a> {
+    Fresh {
+        ef_batch: &'a RecordBatch,
+        as_batch: &'a RecordBatch,
+        states: &'a D1StatesTensors,
+    },
+    ReuseExisting(&'a ParquetSafetensorsBundlePaths),
+}
+
+fn publish_d1_generation_unlocked(
+    root_dir: &Path,
+    n_anchors: usize,
+    anchors_batch: &RecordBatch,
+    payload: GenerationPayload<'_>,
+) -> Result<ParquetSafetensorsBundlePaths, InklingCompilerError> {
+    let gen_uuid = generate_generation_uuid_hex();
+    let gens_root = root_dir.join(D1_GENERATIONS_DIRNAME);
+    let gen_dir_name = format!("gen_{gen_uuid}");
+    let gen_dir = gens_root.join(&gen_dir_name);
+    std::fs::create_dir_all(&gen_dir).map_err(|e| bundle_io_err(&gen_dir, e.to_string()))?;
+
+    let gen_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(&gen_dir);
+    write_parquet_batch_atomic(anchors_batch, &gen_paths.anchors_parquet)?;
+
+    match payload {
+        GenerationPayload::Fresh {
+            ef_batch,
+            as_batch,
+            states,
+        } => {
+            write_parquet_batch_atomic(ef_batch, &gen_paths.expert_fires_parquet)?;
+            write_parquet_batch_atomic(as_batch, &gen_paths.attn_spans_parquet)?;
+            write_states_safetensors_atomic(states, &gen_paths.states_safetensors)?;
+        }
+        GenerationPayload::ReuseExisting(reuse) => {
+            hardlink_or_copy_atomic(&reuse.expert_fires_parquet, &gen_paths.expert_fires_parquet)?;
+            hardlink_or_copy_atomic(&reuse.attn_spans_parquet, &gen_paths.attn_spans_parquet)?;
+            hardlink_or_copy_atomic(&reuse.states_safetensors, &gen_paths.states_safetensors)?;
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        ParquetSafetensorsBundlePaths::ANCHORS_FILENAME.to_string(),
+        sha256_hex_file(&gen_paths.anchors_parquet)?,
+    );
+    files.insert(
+        ParquetSafetensorsBundlePaths::EXPERT_FIRES_FILENAME.to_string(),
+        sha256_hex_file(&gen_paths.expert_fires_parquet)?,
+    );
+    files.insert(
+        ParquetSafetensorsBundlePaths::ATTN_SPANS_FILENAME.to_string(),
+        sha256_hex_file(&gen_paths.attn_spans_parquet)?,
+    );
+    files.insert(
+        ParquetSafetensorsBundlePaths::STATES_FILENAME.to_string(),
+        sha256_hex_file(&gen_paths.states_safetensors)?,
+    );
+
+    let manifest = D1GenerationManifest {
+        schema_version: D1_BUNDLE_SCHEMA_VERSION.to_string(),
+        generation_uuid: gen_uuid.clone(),
+        n_anchors,
+        files,
+    };
+    let manifest_path = gen_dir.join(D1_GENERATION_MANIFEST_FILENAME);
+    let manifest_tmp = sibling_tmp_path(&manifest_path);
+    {
+        let mut mf = File::create(&manifest_tmp)
+            .map_err(|e| bundle_io_err(&manifest_tmp, e.to_string()))?;
+        let raw_json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| bundle_io_err(&manifest_tmp, e.to_string()))?;
+        mf.write_all(format!("{raw_json}\n").as_bytes())
+            .map_err(|e| bundle_io_err(&manifest_tmp, e.to_string()))?;
+        mf.sync_all()
+            .map_err(|e| bundle_io_err(&manifest_tmp, e.to_string()))?;
+    }
+    std::fs::rename(&manifest_tmp, &manifest_path)
+        .map_err(|e| bundle_io_err(&manifest_path, e.to_string()))?;
+    fsync_dir_best_effort(&gen_dir);
+    fsync_dir_best_effort(&gens_root);
+
+    let current_link = root_dir.join(D1_CURRENT_SYMLINK_NAME);
+    let tmp_link = root_dir.join(format!(
+        ".{D1_CURRENT_SYMLINK_NAME}.tmp.{}.{}",
+        std::process::id(),
+        &gen_uuid[..8]
+    ));
+    let _ = std::fs::remove_file(&tmp_link);
+    #[cfg(unix)]
+    {
+        let rel_target = Path::new(D1_GENERATIONS_DIRNAME).join(&gen_dir_name);
+        std::os::unix::fs::symlink(&rel_target, &tmp_link)
+            .map_err(|e| bundle_io_err(&tmp_link, format!("creating current symlink: {e}")))?;
+    }
+    std::fs::rename(&tmp_link, &current_link).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_link);
+        bundle_io_err(&current_link, format!("swapping current symlink: {e}"))
+    })?;
+    fsync_dir_best_effort(root_dir);
+
+    let top_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(root_dir);
+    hardlink_or_copy_atomic(&gen_paths.anchors_parquet, &top_paths.anchors_parquet)?;
+    hardlink_or_copy_atomic(
+        &gen_paths.expert_fires_parquet,
+        &top_paths.expert_fires_parquet,
+    )?;
+    hardlink_or_copy_atomic(&gen_paths.attn_spans_parquet, &top_paths.attn_spans_parquet)?;
+    hardlink_or_copy_atomic(&gen_paths.states_safetensors, &top_paths.states_safetensors)?;
+    fsync_dir_best_effort(root_dir);
+
+    Ok(top_paths)
+}
+
+fn write_d1_bundle_unlocked(
     bundle_dir: &Path,
     anchors: &[D1AnchorRecord],
     states: &D1StatesTensors,
@@ -2464,64 +2903,96 @@ pub fn write_d1_bundle(
             actual: states.n_anchors,
         });
     }
-    let paths = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
-    std::fs::create_dir_all(&paths.bundle_dir)
-        .map_err(|e| bundle_io_err(&paths.bundle_dir, e.to_string()))?;
-
     let anchors_batch = build_anchors_record_batch(anchors)?;
     let ef_batch = build_expert_fires_record_batch(expert_fires, anchors.len())?;
     let as_batch = build_attn_spans_record_batch(attn_spans, anchors.len())?;
 
-    write_parquet_batch_atomic(&anchors_batch, &paths.anchors_parquet)?;
-    write_parquet_batch_atomic(&ef_batch, &paths.expert_fires_parquet)?;
-    write_parquet_batch_atomic(&as_batch, &paths.attn_spans_parquet)?;
-    write_states_safetensors_atomic(states, &paths.states_safetensors)?;
+    publish_d1_generation_unlocked(
+        bundle_dir,
+        anchors.len(),
+        &anchors_batch,
+        GenerationPayload::Fresh {
+            ef_batch: &ef_batch,
+            as_batch: &as_batch,
+            states,
+        },
+    )
+}
 
-    Ok(paths)
+/// Atomically write all 4 `D1` bundle files (`anchors.parquet`, `expert_fires.parquet`,
+/// `attn_spans.parquet`, `states.safetensors`) + `generation_manifest.json` inside
+/// `<bundle_dir>/generations/gen_<uuid>/`, `fsync`, swap `<bundle_dir>/current`, and refresh
+/// top-level hardlinks under `.d1.lock` (`R-8`).
+pub fn write_d1_bundle(
+    bundle_dir: &Path,
+    anchors: &[D1AnchorRecord],
+    states: &D1StatesTensors,
+    expert_fires: &[D1ExpertFireRecord],
+    attn_spans: &[D1AttnSpanRecord],
+) -> Result<ParquetSafetensorsBundlePaths, InklingCompilerError> {
+    let _guard = acquire_d1_bundle_lock(bundle_dir)?;
+    write_d1_bundle_unlocked(bundle_dir, anchors, states, expert_fires, attn_spans)
 }
 
 /// Atomically append or upsert rows into a canonical 4-file `D1` bundle (`1:1` parity with
-/// `bundle_io.append_to_unified_bundle`: natural-key `(run_id, actor_id, turn_seq, anchor_kind)`
-/// upsert, `k_div` non-clobbering append, and `id_remap` propagation across `parent_anchor_id`,
-/// `expert_fires`, `attn_spans`, and `states.safetensors`).
+/// `bundle_io.append_to_unified_bundle`: natural-key `(run_id, actor_id, turn_seq, anchor_kind, trajectory_role)`
+/// upsert, `k_div` non-clobbering append, banning `bf16::ZERO` state fabrication on appended rows,
+/// and generational publication under `.d1.lock`).
 pub fn append_or_upsert_d1_bundle(
     bundle_dir: &Path,
     req: &D1AppendBundleRequest,
 ) -> Result<ParquetSafetensorsBundlePaths, InklingCompilerError> {
-    let paths = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
-    std::fs::create_dir_all(&paths.bundle_dir)
-        .map_err(|e| bundle_io_err(&paths.bundle_dir, e.to_string()))?;
+    let _guard = acquire_d1_bundle_lock(bundle_dir)?;
+    let top_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
+    let read_paths = resolve_d1_bundle_read_paths(bundle_dir);
 
-    let existing_anchors = if paths.anchors_parquet.is_file()
-        && std::fs::metadata(&paths.anchors_parquet).is_ok_and(|m| m.len() > 0)
+    let existing_anchors = if read_paths.anchors_parquet.is_file()
+        && std::fs::metadata(&read_paths.anchors_parquet).is_ok_and(|m| m.len() > 0)
     {
-        read_d1_anchors_parquet(&paths.anchors_parquet)?
+        read_d1_anchors_parquet(&read_paths.anchors_parquet)?
     } else {
         Vec::new()
     };
-    let existing_ef = if paths.expert_fires_parquet.is_file()
-        && std::fs::metadata(&paths.expert_fires_parquet).is_ok_and(|m| m.len() > 0)
+    let existing_ef = if read_paths.expert_fires_parquet.is_file()
+        && std::fs::metadata(&read_paths.expert_fires_parquet).is_ok_and(|m| m.len() > 0)
     {
-        read_d1_expert_fires_parquet(&paths.expert_fires_parquet)?
+        read_d1_expert_fires_parquet(&read_paths.expert_fires_parquet)?
     } else {
         Vec::new()
     };
-    let existing_as = if paths.attn_spans_parquet.is_file()
-        && std::fs::metadata(&paths.attn_spans_parquet).is_ok_and(|m| m.len() > 0)
+    let existing_as = if read_paths.attn_spans_parquet.is_file()
+        && std::fs::metadata(&read_paths.attn_spans_parquet).is_ok_and(|m| m.len() > 0)
     {
-        read_d1_attn_spans_parquet(&paths.attn_spans_parquet)?
+        read_d1_attn_spans_parquet(&read_paths.attn_spans_parquet)?
     } else {
         Vec::new()
     };
-    let existing_states = if paths.states_safetensors.is_file()
-        && std::fs::metadata(&paths.states_safetensors).is_ok_and(|m| m.len() > 0)
+
+    // Prefer pre-streamed top-level `states.safetensors` when `GymTraceDeck` / worker grew it ahead
+    // of `current/` prior to Parquet flush; otherwise read from `read_paths.states_safetensors`.
+    let mut existing_states = if read_paths.states_safetensors.is_file()
+        && std::fs::metadata(&read_paths.states_safetensors).is_ok_and(|m| m.len() > 0)
     {
         Some(D1StatesTensors::read_from_safetensors_path(
-            &paths.states_safetensors,
+            &read_paths.states_safetensors,
         )?)
     } else {
         None
     };
+    if req.states.is_none()
+        && top_paths.states_safetensors != read_paths.states_safetensors
+        && top_paths.states_safetensors.is_file()
+        && std::fs::metadata(&top_paths.states_safetensors).is_ok_and(|m| m.len() > 0)
+    {
+        if let Ok(top_st) = D1StatesTensors::read_from_safetensors_path(&top_paths.states_safetensors) {
+            if existing_states
+                .as_ref()
+                .is_none_or(|cur_st| top_st.n_anchors > cur_st.n_anchors)
+            {
+                existing_states = Some(top_st);
+            }
+        }
+    }
 
     let n_existing = existing_anchors.len();
     let (site_visits, eff_d, mut merged_meta, base_mlp, base_res, base_hf) = match existing_states {
@@ -2538,6 +3009,14 @@ pub fn append_or_upsert_d1_bundle(
             )
         }
         None => {
+            if n_existing > 0 {
+                return Err(InklingCompilerError::InvalidSpec {
+                    context: "append_or_upsert_d1_bundle::missing_existing_states",
+                    reason: format!(
+                        "existing bundle has {n_existing} anchor rows without states.safetensors; zero-padding BF16 states is forbidden"
+                    ),
+                });
+            }
             let sv = req
                 .states
                 .as_ref()
@@ -2554,35 +3033,33 @@ pub fn append_or_upsert_d1_bundle(
                 .states
                 .as_ref()
                 .map_or_else(|| req.hidden_size.max(1), |s| s.hidden_size.max(1));
-            let zero_len = n_existing * sv.len() * d;
-            (
-                sv,
-                d,
-                BTreeMap::new(),
-                vec![bf16::ZERO; zero_len],
-                vec![bf16::ZERO; zero_len],
-                None,
-            )
+            (sv, d, BTreeMap::new(), Vec::new(), Vec::new(), None)
         }
     };
 
     let n_sites = site_visits.len();
     let mut merged_rows = existing_anchors;
-    let mut natural_keys: HashMap<(String, String, u32, D1AnchorKind), usize> = merged_rows
-        .iter()
-        .enumerate()
-        .map(|(idx, r)| {
-            (
+    #[allow(clippy::type_complexity)]
+    let mut natural_keys: HashMap<(String, String, u32, D1AnchorKind, TrajectoryRole), usize> =
+        merged_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                !matches!(r.anchor_kind, D1AnchorKind::KDiv | D1AnchorKind::KDivPreCursor)
+            })
+            .map(|(idx, r)| {
                 (
-                    r.run_id.clone(),
-                    r.actor_id.clone(),
-                    r.turn_seq,
-                    r.anchor_kind,
-                ),
-                idx,
-            )
-        })
-        .collect();
+                    (
+                        r.run_id.clone(),
+                        r.actor_id.clone(),
+                        r.turn_seq,
+                        r.anchor_kind,
+                        r.trajectory_role,
+                    ),
+                    idx,
+                )
+            })
+            .collect();
 
     let mut appended_rows: Vec<D1AnchorRecord> = Vec::new();
     let mut id_remap: HashMap<i64, usize> = HashMap::new();
@@ -2606,18 +3083,37 @@ pub fn append_or_upsert_d1_bundle(
             })?;
         let in_kind =
             normalize_d1_anchor_kind(item.anchor_kind.as_deref().unwrap_or("cot_end_handoff"))?;
+        let in_role = match item.trajectory_role.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(raw_role) => raw_role.parse::<TrajectoryRole>().map_err(|e| {
+                InklingCompilerError::InvalidSpec {
+                    context: "append_or_upsert_d1_bundle::trajectory_role",
+                    reason: e.to_string(),
+                }
+            })?,
+            None => TrajectoryRole::PrimaryEpisode,
+        };
         let nat_key = (
             in_run_id.to_owned(),
             in_actor.to_owned(),
             in_turn,
             in_kind,
+            in_role,
         );
 
         let mut upsert_target_idx: Option<usize> = None;
-        if req.upsert_existing_ids && req.states.is_none() && in_kind != D1AnchorKind::KDiv {
+        if req.upsert_existing_ids
+            && req
+                .states
+                .as_ref()
+                .is_none_or(|s| s.n_anchors < req.anchors.len())
+            && !matches!(in_kind, D1AnchorKind::KDiv | D1AnchorKind::KDivPreCursor)
+        {
             if let Some(req_aid) = item.requested_anchor_id {
                 if let Ok(req_u) = usize::try_from(req_aid) {
-                    if req_u < n_existing && merged_rows[req_u].run_id == in_run_id {
+                    if req_u < n_existing
+                        && merged_rows[req_u].run_id == in_run_id
+                        && merged_rows[req_u].trajectory_role == in_role
+                    {
                         upsert_target_idx = Some(req_u);
                     }
                 }
@@ -2651,7 +3147,10 @@ pub fn append_or_upsert_d1_bundle(
                 id_remap.insert(req_aid, assigned_id);
             }
             let built = item.clone().into_record_with_id(assigned_id, &id_remap)?;
-            if built.anchor_kind != D1AnchorKind::KDiv {
+            if !matches!(
+                built.anchor_kind,
+                D1AnchorKind::KDiv | D1AnchorKind::KDivPreCursor
+            ) {
                 natural_keys.insert(nat_key, assigned_id);
             }
             appended_rows.push(built);
@@ -2705,8 +3204,8 @@ pub fn append_or_upsert_d1_bundle(
         }
     } else if total_mlp.len() == target_elems && total_res.len() == target_elems {
         // `states.safetensors` already holds all `total_anchors` rows (either an in-place
-        // metadata upsert with `n_appended == 0` or row-for-row pre-streamed `GymTraceDeck` states
-        // written turn-by-turn before `anchors.parquet` is flushed at episode end).
+        // metadata upsert onto existing `anchor_id`s with `n_appended == 0` or row-for-row
+        // pre-streamed `GymTraceDeck` states written turn-by-turn before `anchors.parquet` flush).
         if let Some(ref mut hf) = total_hf {
             let target_hf_elems = total_anchors * eff_d;
             if hf.len() < target_hf_elems {
@@ -2719,18 +3218,13 @@ pub fn append_or_upsert_d1_bundle(
                 });
             }
         }
-    } else if total_mlp.len() == existing_elems
-        && total_res.len() == existing_elems
-        && n_appended > 0
-    {
-        total_mlp.resize(target_elems, bf16::ZERO);
-        total_res.resize(target_elems, bf16::ZERO);
-        if let Some(ref mut hf) = total_hf {
-            hf.resize(total_anchors * eff_d, bf16::ZERO);
-        }
-        merged_meta
-            .entry("state_provenance".to_string())
-            .or_insert_with(|| "metadata_or_partial_states".to_string());
+    } else if n_appended > 0 {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "append_or_upsert_d1_bundle::missing_states",
+            reason: format!(
+                "cannot append {n_appended} new anchor rows with states=None (zero-padding BF16 states is forbidden; only metadata upserts onto existing anchor_ids or pre-streamed states may omit states)"
+            ),
+        });
     } else {
         return Err(InklingCompilerError::DimensionMismatch {
             context: "append_or_upsert_d1_bundle::states_alignment",
@@ -2807,8 +3301,8 @@ pub fn append_or_upsert_d1_bundle(
         extra_metadata: merged_meta,
     };
 
-    write_d1_bundle(
-        &paths.bundle_dir,
+    write_d1_bundle_unlocked(
+        &top_paths.bundle_dir,
         &merged_rows,
         &final_states,
         &total_ef,
@@ -2846,7 +3340,7 @@ pub fn merge_episode_d1_bundle_into_root(
     staging_dir: &Path,
     root_bundle_dir: &Path,
 ) -> Result<(ParquetSafetensorsBundlePaths, BTreeMap<i64, AnchorId>), InklingCompilerError> {
-    let staging_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(staging_dir);
+    let staging_paths = resolve_d1_bundle_read_paths(staging_dir);
     for req in [
         &staging_paths.anchors_parquet,
         &staging_paths.expert_fires_parquet,
@@ -2898,22 +3392,22 @@ pub fn merge_episode_d1_bundle_into_root(
         }
     }
 
-    let root_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(root_bundle_dir);
-    std::fs::create_dir_all(&root_paths.bundle_dir)
-        .map_err(|e| bundle_io_err(&root_paths.bundle_dir, e.to_string()))?;
+    let _guard = acquire_d1_bundle_lock(root_bundle_dir)?;
+    let root_top = ParquetSafetensorsBundlePaths::from_bundle_dir(root_bundle_dir);
+    let root_read = resolve_d1_bundle_read_paths(root_bundle_dir);
 
-    let has_root_anchors = root_paths.anchors_parquet.is_file()
-        && std::fs::metadata(&root_paths.anchors_parquet).is_ok_and(|m| m.len() > 0);
-    let has_root_states = root_paths.states_safetensors.is_file()
-        && std::fs::metadata(&root_paths.states_safetensors).is_ok_and(|m| m.len() > 0);
+    let has_root_anchors = root_read.anchors_parquet.is_file()
+        && std::fs::metadata(&root_read.anchors_parquet).is_ok_and(|m| m.len() > 0);
+    let has_root_states = root_read.states_safetensors.is_file()
+        && std::fs::metadata(&root_read.states_safetensors).is_ok_and(|m| m.len() > 0);
 
     if !has_root_anchors && !has_root_states {
         let mut id_remap = BTreeMap::new();
         for idx in 0..n_staged {
             id_remap.insert(idx as i64, AnchorId::new(idx as u64));
         }
-        let written = write_d1_bundle(
-            &root_paths.bundle_dir,
+        let written = write_d1_bundle_unlocked(
+            &root_top.bundle_dir,
             &staged_anchors,
             &staged_states,
             &staged_ef,
@@ -2924,31 +3418,31 @@ pub fn merge_episode_d1_bundle_into_root(
 
     if has_root_anchors != has_root_states {
         return Err(bundle_io_err(
-            &root_paths.bundle_dir,
+            &root_top.bundle_dir,
             format!(
                 "incomplete root D1 bundle at {}: anchors_exists={has_root_anchors}, states_exists={has_root_states}",
-                root_paths.bundle_dir.display()
+                root_top.bundle_dir.display()
             ),
         ));
     }
 
-    let mut merged_anchors = read_d1_anchors_parquet(&root_paths.anchors_parquet)?;
-    let mut merged_ef = if root_paths.expert_fires_parquet.is_file()
-        && std::fs::metadata(&root_paths.expert_fires_parquet).is_ok_and(|m| m.len() > 0)
+    let mut merged_anchors = read_d1_anchors_parquet(&root_read.anchors_parquet)?;
+    let mut merged_ef = if root_read.expert_fires_parquet.is_file()
+        && std::fs::metadata(&root_read.expert_fires_parquet).is_ok_and(|m| m.len() > 0)
     {
-        read_d1_expert_fires_parquet(&root_paths.expert_fires_parquet)?
+        read_d1_expert_fires_parquet(&root_read.expert_fires_parquet)?
     } else {
         Vec::new()
     };
-    let mut merged_as = if root_paths.attn_spans_parquet.is_file()
-        && std::fs::metadata(&root_paths.attn_spans_parquet).is_ok_and(|m| m.len() > 0)
+    let mut merged_as = if root_read.attn_spans_parquet.is_file()
+        && std::fs::metadata(&root_read.attn_spans_parquet).is_ok_and(|m| m.len() > 0)
     {
-        read_d1_attn_spans_parquet(&root_paths.attn_spans_parquet)?
+        read_d1_attn_spans_parquet(&root_read.attn_spans_parquet)?
     } else {
         Vec::new()
     };
     let existing_states =
-        D1StatesTensors::read_from_safetensors_path(&root_paths.states_safetensors)?;
+        D1StatesTensors::read_from_safetensors_path(&root_read.states_safetensors)?;
 
     let n_existing = merged_anchors.len();
     if existing_states.n_anchors != n_existing {
@@ -2960,7 +3454,7 @@ pub fn merge_episode_d1_bundle_into_root(
     }
 
     if n_staged == 0 {
-        return Ok((root_paths, BTreeMap::new()));
+        return Ok((root_top, BTreeMap::new()));
     }
 
     if n_existing == 0 {
@@ -2972,8 +3466,8 @@ pub fn merge_episode_d1_bundle_into_root(
         for (k, v) in existing_states.extra_metadata {
             adopted_states.extra_metadata.entry(k).or_insert(v);
         }
-        let written = write_d1_bundle(
-            &root_paths.bundle_dir,
+        let written = write_d1_bundle_unlocked(
+            &root_top.bundle_dir,
             &staged_anchors,
             &adopted_states,
             &staged_ef,
@@ -3061,8 +3555,8 @@ pub fn merge_episode_d1_bundle_into_root(
         extra_metadata: merged_meta,
     };
 
-    let written = write_d1_bundle(
-        &root_paths.bundle_dir,
+    let written = write_d1_bundle_unlocked(
+        &root_top.bundle_dir,
         &merged_anchors,
         &final_states,
         &merged_ef,
@@ -3071,23 +3565,31 @@ pub fn merge_episode_d1_bundle_into_root(
     Ok((written, id_remap))
 }
 
-/// Atomically backfill `h0_pass` in `<bundle_dir>/anchors.parquet` in pure Rust (`0` Python spawns).
+/// Atomically backfill `h0_pass` strictly onto `TrajectoryRole::PrimaryEpisode` rows in
+/// `<bundle_dir>` under `.d1.lock` (`M-3`, `R-8`, `0` Python spawns).
 pub fn backfill_d1_h0_pass_parquet(
     bundle_dir: &Path,
     task_id: Option<&str>,
     run_id: Option<&str>,
     h0_pass: bool,
 ) -> Result<usize, InklingCompilerError> {
-    let paths = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
-    if !paths.anchors_parquet.is_file() {
+    if !bundle_dir.exists() {
+        return Ok(0);
+    }
+    let _guard = acquire_d1_bundle_lock(bundle_dir)?;
+    let read_paths = resolve_d1_bundle_read_paths(bundle_dir);
+    if !read_paths.anchors_parquet.is_file() {
         return Ok(0);
     }
     let eff_task = task_id.filter(|s| !s.is_empty());
     let eff_run = run_id.filter(|s| !s.is_empty());
 
-    let mut rows = read_d1_anchors_parquet(&paths.anchors_parquet)?;
+    let mut rows = read_d1_anchors_parquet(&read_paths.anchors_parquet)?;
     let mut updated = 0usize;
     for row in &mut rows {
+        if !row.trajectory_role.is_primary_episode() {
+            continue;
+        }
         let match_task = eff_task.is_none_or(|t| row.task_id == t);
         let match_run = eff_run.is_none_or(|r| row.run_id == r);
         if match_task && match_run {
@@ -3097,7 +3599,20 @@ pub fn backfill_d1_h0_pass_parquet(
     }
     if updated > 0 {
         let batch = build_anchors_record_batch(&rows)?;
-        write_parquet_batch_atomic(&batch, &paths.anchors_parquet)?;
+        if read_paths.expert_fires_parquet.is_file()
+            && read_paths.attn_spans_parquet.is_file()
+            && read_paths.states_safetensors.is_file()
+        {
+            let _ = publish_d1_generation_unlocked(
+                bundle_dir,
+                rows.len(),
+                &batch,
+                GenerationPayload::ReuseExisting(&read_paths),
+            )?;
+        } else {
+            let top_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
+            write_parquet_batch_atomic(&batch, &top_paths.anchors_parquet)?;
+        }
     }
     Ok(updated)
 }
@@ -3111,14 +3626,17 @@ mod tests {
     fn d1_bundle_write_upsert_k_div_remap_backfill_and_zero_float_vec_guard() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let bdir = tmp.path().join("bundle");
+        let d = 16usize;
 
-        // 1. Append initial 2 turns via JSON request (metadata-only zero BF16 states):
-        let init_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
+        // 1. [witness M-3] Appending new turns without `states` fails closed (`0` BF16 zero-padding):
+        let mut init_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
             "anchors": [
                 {
                     "anchor_id": 0,
                     "run_id": "ep-1",
                     "task_id": "repo__task-1",
+                    "repo_slug": "org/repo",
+                    "trajectory_role": "primary",
                     "arm": "stock",
                     "habitat": "swe",
                     "actor_id": "root",
@@ -3135,6 +3653,8 @@ mod tests {
                     "anchor_id": 1,
                     "run_id": "ep-1",
                     "task_id": "repo__task-1",
+                    "repo_slug": "org/repo",
+                    "trajectory_role": "primary",
                     "arm": "patch",
                     "habitat": "swe",
                     "actor_id": "root",
@@ -3169,17 +3689,53 @@ mod tests {
                 }
             ],
             "site_visits": [41, 47],
-            "hidden_size": 16,
+            "hidden_size": d,
             "upsert_existing_ids": true
         }))
         .expect("parse init_req");
+        assert!(
+            append_or_upsert_d1_bundle(&bdir, &init_req).is_err(),
+            "appending new anchors without states must fail closed"
+        );
+
+        let init_mlp: Vec<f32> = (0..(2 * 2 * d)).map(|i| (i as f32) * 0.1 + 1.0).collect();
+        let init_res: Vec<f32> = (0..(2 * 2 * d)).map(|i| -((i as f32) * 0.1 + 1.0)).collect();
+        init_req.states = Some(
+            D1StatesTensors::from_f32_slices(vec![41, 47], 2, d, &init_mlp, &init_res, None)
+                .expect("init states"),
+        );
 
         let paths = append_or_upsert_d1_bundle(&bdir, &init_req).expect("initial write");
         assert!(paths.anchors_parquet.is_file());
         assert!(paths.states_safetensors.is_file());
 
-        // 2. Upsert existing turn 1 + append `k_div` Phenomenon Vault siblings referencing sentinel `-1` or `1`:
-        let vault_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
+        // [R-8] Verify generational seal (`current` symlink + `generation_manifest.json` + hardlink parity):
+        let cur_link = bdir.join("current");
+        assert!(
+            std::fs::symlink_metadata(&cur_link)
+                .expect("current symlink")
+                .file_type()
+                .is_symlink()
+        );
+        let resolved = resolve_d1_bundle_read_paths(&bdir);
+        assert!(resolved.anchors_parquet.starts_with(&cur_link));
+        let manifest_raw =
+            std::fs::read_to_string(cur_link.join(D1_GENERATION_MANIFEST_FILENAME)).expect("manifest");
+        let manifest: D1GenerationManifest = serde_json::from_str(&manifest_raw).expect("parse manifest");
+        assert_eq!(manifest.n_anchors, 2);
+        assert_eq!(manifest.files.len(), 4);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                std::fs::metadata(&paths.anchors_parquet).unwrap().ino(),
+                std::fs::metadata(&resolved.anchors_parquet).unwrap().ino()
+            );
+        }
+
+        // 2. [control M-3] Pure metadata upsert onto existing turn 1 with `states: None` succeeds,
+        //    whereas appending new `k_div_pre_cursor` / `k_div` rows with `states: None` fails closed:
+        let pure_upsert_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
             "anchors": [
                 {
                     "anchor_id": 1,
@@ -3190,11 +3746,31 @@ mod tests {
                     "turn_seq": 1,
                     "anchor_kind": "post_probe_digest",
                     "phenomenon_tag": "mech:copy_head"
+                }
+            ],
+            "upsert_existing_ids": true
+        }))
+        .expect("pure_upsert_req");
+        append_or_upsert_d1_bundle(&bdir, &pure_upsert_req).expect("pure metadata upsert");
+
+        let mut vault_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
+            "anchors": [
+                {
+                    "anchor_id": 1,
+                    "run_id": "ep-1",
+                    "task_id": "repo__task-1",
+                    "arm": "patch",
+                    "actor_id": "root",
+                    "turn_seq": 1,
+                    "anchor_kind": "post_probe_digest",
+                    "phenomenon_tag": "mech:copy_head_v2"
                 },
                 {
                     "parent_anchor_id": 1,
                     "run_id": "ep-1",
                     "task_id": "repo__task-1",
+                    "repo_slug": "org/repo",
+                    "trajectory_role": "cf_sibling:0",
                     "arm": "patch",
                     "actor_id": "root",
                     "turn_seq": 1,
@@ -3207,6 +3783,8 @@ mod tests {
                     "parent_anchor_id": 1,
                     "run_id": "ep-1",
                     "task_id": "repo__task-1",
+                    "repo_slug": "org/repo",
+                    "trajectory_role": "cf_baseline",
                     "arm": "patch",
                     "actor_id": "root",
                     "turn_seq": 1,
@@ -3219,15 +3797,30 @@ mod tests {
             "upsert_existing_ids": true
         }))
         .expect("parse vault_req");
+        assert!(
+            append_or_upsert_d1_bundle(&bdir, &vault_req).is_err(),
+            "appending k_div siblings without states must fail closed"
+        );
 
-        append_or_upsert_d1_bundle(&bdir, &vault_req).expect("upsert + k_div append");
+        let vault_mlp: Vec<f32> = (0..(2 * 2 * d)).map(|i| (i as f32) * 0.2 + 5.0).collect();
+        let vault_res: Vec<f32> = (0..(2 * 2 * d)).map(|i| -((i as f32) * 0.2 + 5.0)).collect();
+        vault_req.states = Some(
+            D1StatesTensors::from_f32_slices(vec![41, 47], 2, d, &vault_mlp, &vault_res, None)
+                .expect("vault states"),
+        );
+        append_or_upsert_d1_bundle(&bdir, &vault_req).expect("upsert + k_div append with states");
 
         let (loaded, states) = load_hydrated_d1_bundle(&bdir).expect("load_hydrated_d1_bundle");
         assert_eq!(loaded.len(), 4);
         assert_eq!(states.n_anchors, 4);
         assert_eq!(states.site_visits, vec![41, 47]);
-        assert_eq!(states.hidden_size, 16);
+        assert_eq!(states.hidden_size, d);
         assert_eq!(loaded[0].arm, D1ExperimentArm::Stock);
+        assert_eq!(
+            loaded[0].repo_slug,
+            Some(RepoSlug::try_new("org/repo").unwrap())
+        );
+        assert_eq!(loaded[0].trajectory_role, TrajectoryRole::PrimaryEpisode);
         assert_eq!(
             loaded[0].route_score_domain,
             Some(RouteScoreDomain::PostSigmoid128)
@@ -3247,13 +3840,21 @@ mod tests {
         assert_eq!(loaded[1].mutated(), Some(true));
         assert_eq!(loaded[1].episode_verdict, EpisodeH0Verdict::Pending);
         assert_eq!(loaded[1].effective_h0_pass(), None);
-        assert_eq!(loaded[1].phenomenon_tag.as_deref(), Some("mech:copy_head"));
+        assert_eq!(loaded[1].phenomenon_tag.as_deref(), Some("mech:copy_head_v2"));
         assert_eq!(loaded[2].anchor_kind, D1AnchorKind::KDiv);
+        assert_eq!(
+            loaded[2].trajectory_role,
+            TrajectoryRole::CounterfactualSibling { sibling_idx: 0 }
+        );
         assert_eq!(
             loaded[2].parent_anchor_id,
             AnchorParent::ChildOf(AnchorId::new(1))
         );
         assert_eq!(loaded[3].anchor_kind, D1AnchorKind::KDiv);
+        assert_eq!(
+            loaded[3].trajectory_role,
+            TrajectoryRole::CounterfactualBaseline
+        );
         assert_eq!(
             loaded[3].parent_anchor_id,
             AnchorParent::ChildOf(AnchorId::new(1))
@@ -3292,14 +3893,43 @@ mod tests {
             .to_vec();
         assert_eq!(raw_ids_u8, vec![4, 39, 255, 255, 255, 255, 255, 255]);
 
-        // 3. Backfill `h0_pass`:
+        // 3. [M-3] Backfill `h0_pass` updates ONLY `TrajectoryRole::PrimaryEpisode` rows (`0` and `1`),
+        //    preserving counterfactual sibling (`2`) and baseline (`3`) verdicts intact!
         let updated = backfill_d1_h0_pass_parquet(&bdir, Some("repo__task-1"), Some("ep-1"), true)
             .expect("backfill");
-        assert_eq!(updated, 4);
-        let after_bf = read_d1_anchors_parquet(&paths.anchors_parquet).expect("re-read");
-        assert!(after_bf.iter().all(|a| a.effective_h0_pass() == Some(true)));
+        assert_eq!(updated, 2);
+        let after_bf = read_d1_anchors_parquet(&resolve_d1_bundle_read_paths(&bdir).anchors_parquet)
+            .expect("re-read");
+        assert_eq!(after_bf[0].effective_h0_pass(), Some(true));
+        assert_eq!(after_bf[1].effective_h0_pass(), Some(true));
+        assert_eq!(after_bf[2].effective_h0_pass(), Some(true));
+        assert_eq!(
+            after_bf[3].effective_h0_pass(),
+            Some(false),
+            "cf_baseline h0_pass=false must not be clobbered by primary episode backfill"
+        );
 
-        // 4. Forbidden float-vector column must fail closed:
+        // 4. [M-2] Legacy 26-column `anchors.parquet` (missing `repo_slug` & `trajectory_role`) reads cleanly:
+        let full_batch = build_anchors_record_batch(&after_bf[..1]).expect("batch28");
+        let legacy26_fields: Vec<Arc<Field>> = full_batch
+            .schema()
+            .fields()
+            .iter()
+            .take(26)
+            .cloned()
+            .collect();
+        let legacy26_cols: Vec<ArrayRef> = full_batch.columns()[..26].to_vec();
+        let legacy26_batch =
+            RecordBatch::try_new(Arc::new(Schema::new(legacy26_fields)), legacy26_cols)
+                .expect("legacy26 batch");
+        let legacy26_path = tmp.path().join("legacy26_anchors.parquet");
+        write_parquet_batch_atomic(&legacy26_batch, &legacy26_path).expect("write legacy26");
+        let legacy_loaded = read_d1_anchors_parquet(&legacy26_path).expect("read legacy26");
+        assert_eq!(legacy_loaded.len(), 1);
+        assert_eq!(legacy_loaded[0].repo_slug, None);
+        assert_eq!(legacy_loaded[0].trajectory_role, TrajectoryRole::PrimaryEpisode);
+
+        // 5. Forbidden float-vector column must fail closed:
         let bad_schema = Schema::new(vec![
             Field::new("anchor_id", DataType::Int64, false),
             Field::new(
