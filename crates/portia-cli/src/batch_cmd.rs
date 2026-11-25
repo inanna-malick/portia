@@ -139,12 +139,11 @@ pub fn run_batch_command(
     out_jsonl: Option<&Path>,
     runtime: WorkerRuntimeArgs,
 ) -> Result<Vec<BatchTaskReceipt>> {
+    let default_write_policy = runtime.parse_write_policy()?;
     let specs = read_batch_task_specs(tasks_jsonl)?;
     if specs.is_empty() {
         bail!("batch tasks file {:?} contains 0 task lines", tasks_jsonl);
     }
-
-    let default_write_policy = runtime.parse_write_policy()?;
     let WorkerRuntimeArgs {
         model,
         isolate_copy: default_isolate_copy,

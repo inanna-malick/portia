@@ -30,14 +30,13 @@ pub use alcove::{
     MAX_L23_GEODESIC_ANGLE_DEG, MIN_L23_GEODESIC_ANGLE_DEG, UPSTREAM_QUIET_ALCOVES,
 };
 pub use d1_bundle::{
-    append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, coerce_d1_arm_name,
-    d1_anchors_arrow_schema, d1_attn_spans_arrow_schema, d1_expert_fires_arrow_schema,
-    load_hydrated_d1_bundle, normalize_d1_anchor_kind, normalize_d1_arm_name, pad_or_trim_top8,
-    read_d1_anchors_parquet, read_d1_attn_spans_parquet, read_d1_expert_fires_parquet,
-    validate_zero_float_vector_columns, write_d1_bundle, D1AppendBundleRequest, D1AttnSpanRecord,
-    D1ExpertFireRecord, D1IncomingAnchor, D1IncomingAttnSpan, D1IncomingExpertFire,
-    D1StatesTensors, D1_ALL_BUNDLE_ANCHOR_KINDS, D1_BUNDLE_SCHEMA_VERSION, D1_PAD_EXPERT_ID_U8,
-    D1_TOP_K_EXPERTS_FIXED_WIDTH, D1_VALID_ARMS,
+    append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, d1_anchors_arrow_schema,
+    d1_attn_spans_arrow_schema, d1_expert_fires_arrow_schema, load_hydrated_d1_bundle,
+    normalize_d1_anchor_kind, normalize_d1_arm_name, pad_or_trim_top8, read_d1_anchors_parquet,
+    read_d1_attn_spans_parquet, read_d1_expert_fires_parquet, validate_zero_float_vector_columns,
+    write_d1_bundle, D1AppendBundleRequest, D1AttnSpanRecord, D1ExpertFireRecord, D1IncomingAnchor,
+    D1IncomingAttnSpan, D1IncomingExpertFire, D1StatesTensors, D1_ALL_BUNDLE_ANCHOR_KINDS,
+    D1_BUNDLE_SCHEMA_VERSION, D1_PAD_EXPERT_ID_U8, D1_TOP_K_EXPERTS_FIXED_WIDTH, D1_VALID_ARMS,
 };
 pub use jacobian::{
     block_attn_res_forward, block_attn_res_jacobian, block_attn_res_multi_query_forward,

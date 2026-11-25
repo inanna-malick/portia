@@ -1678,7 +1678,7 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
                 tok_idx: TokenOffset::new(2),
                 channel: "content_text".into(),
                 kv_tokens: 512,
-                h0_pass: None,
+                episode_verdict: portia_core::EpisodeH0Verdict::Pending,
                 ..D1AnchorRecord::default()
             });
             anchors.push(D1AnchorRecord {
@@ -1692,7 +1692,7 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
                 tok_idx: TokenOffset::new(12),
                 channel: if rep % 2 == 0 { "edit" } else { "bash" }.into(),
                 kv_tokens: if repo_i == 1 { 9_000 } else { 1_024 },
-                h0_pass: Some(true),
+                episode_verdict: portia_core::EpisodeH0Verdict::Passed,
                 ..D1AnchorRecord::default()
             });
             // Deflated Fail sibling rollout linked via `parent_anchor_id = ChildOf(base_aid)`:
@@ -1707,7 +1707,7 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
                 tok_idx: TokenOffset::new(2),
                 channel: "content_text".into(),
                 kv_tokens: 512,
-                h0_pass: Some(false),
+                episode_verdict: portia_core::EpisodeH0Verdict::Failed,
                 ..D1AnchorRecord::default()
             });
             anchors.push(D1AnchorRecord {
@@ -1721,7 +1721,7 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
                 tok_idx: TokenOffset::new(12),
                 channel: "python".into(),
                 kv_tokens: 1_024,
-                h0_pass: Some(false),
+                episode_verdict: portia_core::EpisodeH0Verdict::Failed,
                 ..D1AnchorRecord::default()
             });
 

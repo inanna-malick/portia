@@ -303,7 +303,7 @@ fn headless_build_rejects_tui_subcommand_and_tui_flag_cleanly() {
         allow_cartridge_model_mismatch: false,
         max_turns: 4,
         trace_jsonl: None,
-        max_write_rows: 10,
+        max_write_rows: None,
         ask_reply: None,
         cartridge: None,
         worker_cmd: None,
@@ -480,6 +480,7 @@ fn cli_fingerprint_subcommand_parses_dtype_and_emits_compatibility_key_json() {
         match receipt {
             FingerprintReceipt::Cartridge(summary) => {
                 assert_eq!(summary.manifest_kind, CartridgeManifestTopologyKind::Site);
+                assert!(!summary.provenance.model_mismatch_override);
                 assert_eq!(summary.widened_slots, 1);
                 assert_eq!(summary.banks, vec!["ExoPayload:edit".to_string()]);
                 assert_eq!(summary.coordinates, vec!["17@2".to_string()]);
@@ -488,27 +489,64 @@ fn cli_fingerprint_subcommand_parses_dtype_and_emits_compatibility_key_json() {
         }
     }
 
+    // Mismatched `--model` must fail closed unless `--allow-cartridge-model-mismatch` is true:
+    assert!(run_fingerprint(
+        Some(Path::new("0.8b-base")),
+        Some(site_manifest_path.as_path()),
+        "bfloat16",
+        None,
+        false,
+    )
+    .is_err());
+    match run_fingerprint(
+        Some(Path::new("0.8b-base")),
+        Some(site_manifest_path.as_path()),
+        "bfloat16",
+        None,
+        true,
+    )
+    .expect("explicit mismatch override")
+    {
+        FingerprintReceipt::Cartridge(summary) => {
+            assert!(summary.provenance.model_mismatch_override);
+        }
+        other => panic!("expected Cartridge, got {other:?}"),
+    }
+
     let layer_manifest = portia_compiler::wire::WireCartridgeManifestJson {
         model_id: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
         base_intermediate_size: 3584,
-        widened_slots: 1,
+        widened_slots: 2,
         banks: std::collections::BTreeMap::from([(
             portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk),
-            std::collections::BTreeMap::from([(
-                portia_core::LayerIndex::new(22),
-                vec![portia_compiler::wire::WireSlotEntryJson {
-                    slot_lo: 3584,
-                    slot_hi: 3585,
-                    w_gate: vec![vec![0.25, -0.5]],
-                    w_up: vec![vec![0.1, 0.2]],
-                    w_down: vec![vec![0.3], vec![-0.1]],
-                    ..Default::default()
-                }],
-            )]),
+            std::collections::BTreeMap::from([
+                (
+                    portia_core::LayerIndex::new(2),
+                    vec![portia_compiler::wire::WireSlotEntryJson {
+                        slot_lo: 3584,
+                        slot_hi: 3585,
+                        w_gate: vec![vec![0.25, -0.5]],
+                        w_up: vec![vec![0.1, 0.2]],
+                        w_down: vec![vec![0.3], vec![-0.1]],
+                        ..Default::default()
+                    }],
+                ),
+                (
+                    portia_core::LayerIndex::new(10),
+                    vec![portia_compiler::wire::WireSlotEntryJson {
+                        slot_lo: 3585,
+                        slot_hi: 3586,
+                        w_gate: vec![vec![0.25, -0.5]],
+                        w_up: vec![vec![0.1, 0.2]],
+                        w_down: vec![vec![0.3], vec![-0.1]],
+                        ..Default::default()
+                    }],
+                ),
+            ]),
         )]),
         ..Default::default()
     };
-    let layer_manifest_path = dir.path().join("layer_22_cartridge.json");
+    let layer_manifest_path = dir.path().join("layer_2_10_cartridge.json");
     std::fs::write(
         &layer_manifest_path,
         layer_manifest.to_json_pretty().expect("serialize layer manifest"),
@@ -517,9 +555,149 @@ fn cli_fingerprint_subcommand_parses_dtype_and_emits_compatibility_key_json() {
     match run_fingerprint(None, Some(&layer_manifest_path), "bfloat16", None, false).unwrap() {
         FingerprintReceipt::Cartridge(summary) => {
             assert_eq!(summary.manifest_kind, CartridgeManifestTopologyKind::Layer);
+            assert!(!summary.provenance.model_mismatch_override);
             assert_eq!(summary.banks, vec!["OrientTrunk".to_string()]);
-            assert_eq!(summary.coordinates, vec!["22".to_string()]);
+            // Numeric coordinate order (`"2"` before `"10"`, NOT ASCII `"10"` before `"2"`):
+            assert_eq!(summary.coordinates, vec!["2".to_string(), "10".to_string()]);
         }
         other => panic!("expected FingerprintReceipt::Cartridge, got {other:?}"),
     }
+}
+
+#[test]
+fn cli_write_policy_doorway_and_inkling_input_source_fail_closed_invariants() {
+    use crate::cli_commands::{InklingCompileInputSource, InklingFullStackManifestSpec};
+    use portia_core::{CartridgeBank, LayerIndex, SessionPolicyError, WireBankKey};
+
+    // 1. `--read-only --max-write-rows 10` and `--max-write-rows 0` fail closed on `WorkerRuntimeArgs`:
+    let cli_ro_rows = Cli::try_parse_from([
+        "portia-cli",
+        "run",
+        "--db",
+        ":memory:",
+        "--prompt",
+        "SELECT 1",
+        "--read-only",
+        "--max-write-rows",
+        "10",
+    ])
+    .expect("clap parses individual flags");
+    match cli_ro_rows.command {
+        Commands::Run { runtime, .. } => {
+            assert_eq!(
+                runtime.parse_write_policy(),
+                Err(SessionPolicyError::MaxWriteRowsOnReadOnly)
+            );
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    let cli_zero_rows = Cli::try_parse_from([
+        "portia-cli",
+        "run",
+        "--db",
+        ":memory:",
+        "--prompt",
+        "SELECT 1",
+        "--max-write-rows",
+        "0",
+    ])
+    .expect("clap parses zero");
+    match cli_zero_rows.command {
+        Commands::Run { runtime, .. } => {
+            assert_eq!(
+                runtime.parse_write_policy(),
+                Err(SessionPolicyError::ZeroMaxWriteRows)
+            );
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // 2. `export-safetensors --include-bank` parses directly via `WireBankKey`'s `FromStr`:
+    let cli_export = Cli::try_parse_from([
+        "portia-cli",
+        "export-safetensors",
+        "--checkpoint-dir",
+        "/tmp/ckpt",
+        "--cartridge-json",
+        "/tmp/cart.json",
+        "--out-dir",
+        "/tmp/out",
+        "--include-bank",
+        "OrientTrunk",
+        "--include-bank",
+        "ExoPayload:edit",
+    ])
+    .expect("parse include-bank via WireBankKey::FromStr");
+    match cli_export.command {
+        Commands::ExportSafetensors { include_banks, .. } => {
+            assert_eq!(
+                include_banks,
+                vec![
+                    WireBankKey(CartridgeBank::OrientTrunk),
+                    WireBankKey(CartridgeBank::ExoPayload(
+                        portia_core::exo::ExoChannel::Edit
+                    )),
+                ]
+            );
+        }
+        other => panic!("expected ExportSafetensors, got {other:?}"),
+    }
+    assert!(Cli::try_parse_from([
+        "portia-cli",
+        "export-safetensors",
+        "--checkpoint-dir",
+        "/tmp/ckpt",
+        "--cartridge-json",
+        "/tmp/cart.json",
+        "--out-dir",
+        "/tmp/out",
+        "--include-bank",
+        "NotARealBank",
+    ])
+    .is_err());
+
+    // 3. `InklingCompileInputSource` enforces mutually exclusive `--spec-json` vs `--bundle-dir`:
+    assert!(InklingCompileInputSource::try_from_cli_flags(
+        "compile-manifest",
+        Some(PathBuf::from("a.json")),
+        Some(PathBuf::from("b_dir")),
+        true,
+    )
+    .is_err());
+    assert!(
+        InklingCompileInputSource::try_from_cli_flags("compile-manifest", None, None, true).is_err()
+    );
+    assert_eq!(
+        InklingCompileInputSource::try_from_cli_flags(
+            "compile-manifest",
+            Some(PathBuf::from("a.json")),
+            None,
+            false,
+        )
+        .unwrap(),
+        InklingCompileInputSource::SpecJson(PathBuf::from("a.json"))
+    );
+
+    // 4. `InklingFullStackManifestSpec::routers_by_layer` uses `LayerMap<...>` (`LayerIndex` keys):
+    let spec: InklingFullStackManifestSpec = serde_json::from_value(serde_json::json!({
+        "routers_by_layer": {
+            "23": {
+                "router_weight_rows": [[0.1, 0.2]],
+                "router_bias": [-1.0]
+            }
+        }
+    }))
+    .expect("parse LayerMap routers_by_layer");
+    assert!(spec.routers_by_layer.contains_key(&LayerIndex::new(23)));
+    // Non-canonical leading-zero key `"023"` is rejected by `keyed_by_layer`:
+    assert!(serde_json::from_value::<InklingFullStackManifestSpec>(serde_json::json!({
+        "routers_by_layer": {
+            "023": {
+                "router_weight_rows": [[0.1, 0.2]],
+                "router_bias": [-1.0]
+            }
+        }
+    }))
+    .is_err());
 }

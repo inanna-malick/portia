@@ -4,7 +4,8 @@ use super::{is_unpatched_base_cartridge_sentinel, resolve_model_family, ModelIde
 use crate::wire::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson};
 use anyhow::{Context, Result};
 use portia_core::{
-    ArtifactProvenanceRecord, CheckpointCompatibilityKey, ComputeDtype, ProvenanceError,
+    ArtifactKind, ArtifactProvenanceRecord, CheckpointCompatibilityKey, ComputeDtype,
+    ProvenanceError,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -285,6 +286,12 @@ pub fn inspect_cartridge(
         }
         if let Some(runtime_key) = result.compatibility_key.as_deref() {
             if let Some(record) = &cart_prov_rec {
+                if record.artifact_kind() != ArtifactKind::CompiledCartridge {
+                    anyhow::bail!(
+                        "cartridge provenance_record artifact_kind must be compiled_cartridge, got {}",
+                        record.artifact_kind().as_str()
+                    );
+                }
                 let cart_key = record
                     .attestation()
                     .require_compatibility()
@@ -292,7 +299,8 @@ pub fn inspect_cartridge(
                 cart_key
                     .verify_compatible_with(runtime_key)
                     .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
-            } else if let Some(cart_key) = &cart_compat {
+            }
+            if let Some(cart_key) = &cart_compat {
                 cart_key
                     .verify_compatible_with(runtime_key)
                     .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;

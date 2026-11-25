@@ -321,9 +321,18 @@ impl WireSlotEntryJson {
     }
 
     /// Evaluate exact `bf16`-quantized `(pre_silu_gates, post_swiglu_acts, delta_h)` on `x` (`&[f64]`).
+    ///
+    /// Fails closed if `self` carries MoE router gate weights/biases (`routed_slot_gate()?.is_some()`),
+    /// preventing routed expert slots from being silently evaluated as dense un-routed `SwiGLU` slots.
     pub fn eval_gates_acts_and_delta_h(&self, x: &[f64]) -> Result<SlotEvalBf16, V2CompilerError> {
         let d = x.len();
         self.verify_dimensions(d)?;
+        if self.routed_slot_gate()?.is_some() {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "eval_gates_acts_and_delta_h cannot evaluate routed MoE slot [{}, {}) as a dense SwiGLU slot",
+                self.slot_lo, self.slot_hi
+            )));
+        }
         let span = self.slot_span();
         let x_bf16 = quantize_slice_bf16_f64(x);
         let mut pre_silu_gates = Vec::with_capacity(span);

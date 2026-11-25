@@ -44,17 +44,16 @@ use crate::wire::{
 };
 use portia_core::coords::{VisitIndex, VisitStepIndex};
 use portia_core::exo::{
-    AnchorExecVerdict, D1AnchorKind, D1ExperimentArm, ExoAnchorKind, ExoChannel, RouteScoreDomain,
-    INKLING_UNPADDED_VOCAB_SIZE, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT,
+    D1AnchorKind, D1ExperimentArm, EpisodeH0Verdict, ExoAnchorKind, ExoChannel, ProcessExitState,
+    RouteScoreDomain, WorkspaceMutationState, INKLING_UNPADDED_VOCAB_SIZE, TOK_INVOKE_TOOL_JSON,
+    TOK_INVOKE_TOOL_TEXT,
 };
 use portia_core::{
-    AnchorId, AnchorParent, CartridgeBank, CoreProtocolError, ExoRoleStance, LayerIndex,
-    LoopSiteCoord, RecurrentLoopTopology, TokenId, TokenOffset, WireBankKey,
+    AnchorId, AnchorParent, CartridgeBank, ExoRoleStance, LayerIndex, LoopSiteCoord,
+    RecurrentLoopTopology, TokenId, TokenOffset, WireBankKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::str::FromStr;
 
 fn bundle_to_wire_slot_entry(
     bundle: &CompiledInklingSlotBundle,
@@ -1034,55 +1033,9 @@ pub fn compile_inkling_full_stack_exo_manifest(
     })
 }
 
-/// Closed logit-margin evaluation domain recorded in `anchors.parquet` (`route_score_domain`),
-/// extending [`RouteScoreDomain`] with `"post_sigmoid_128"` and coercing `"exo_isa_13"` -> `Core(RouteScoreDomain::Exo13)`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum D1RouteScoreDomain {
-    Core(RouteScoreDomain),
-    PostSigmoid128,
-}
-
-impl D1RouteScoreDomain {
-    #[must_use]
-    pub fn to_wire_string(&self) -> String {
-        match self {
-            Self::Core(dom) => dom.to_wire_string(),
-            Self::PostSigmoid128 => "post_sigmoid_128".to_string(),
-        }
-    }
-}
-
-impl FromStr for D1RouteScoreDomain {
-    type Err = CoreProtocolError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let trimmed = raw.trim();
-        match trimmed.to_ascii_lowercase().as_str() {
-            "post_sigmoid_128" => Ok(Self::PostSigmoid128),
-            "exo_isa_13" => Ok(Self::Core(RouteScoreDomain::Exo13)),
-            _ => trimmed.parse::<RouteScoreDomain>().map(Self::Core),
-        }
-    }
-}
-
-impl fmt::Display for D1RouteScoreDomain {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_wire_string())
-    }
-}
-
-impl Serialize for D1RouteScoreDomain {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_wire_string())
-    }
-}
-
-impl<'de> Deserialize<'de> for D1RouteScoreDomain {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        s.parse::<Self>().map_err(serde::de::Error::custom)
-    }
-}
+/// Canonical logit-margin evaluation domain recorded in `anchors.parquet` (`route_score_domain`),
+/// re-exported directly from [`portia_core::RouteScoreDomain`].
+pub use portia_core::RouteScoreDomain as D1RouteScoreDomain;
 
 #[derive(Serialize, Deserialize)]
 struct RawD1AnchorRecordWire {
@@ -1093,7 +1046,6 @@ struct RawD1AnchorRecordWire {
     run_id: String,
     #[serde(default)]
     task_id: String,
-    #[serde(default)]
     arm: String,
     #[serde(default)]
     habitat: String,
@@ -1132,7 +1084,7 @@ struct RawD1AnchorRecordWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     actor_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    route_score_domain: Option<String>,
+    route_score_domain: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     emitted_token_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1141,7 +1093,8 @@ struct RawD1AnchorRecordWire {
 
 /// Scalar `D1` (`anchors.parquet`) metadata row matching `ANCHORS_ARROW_SCHEMA` (`scripts/inkling_lab/bundle_io.py`),
 /// carrying positive domain types (`AnchorId`, `AnchorParent`, `D1ExperimentArm`, `D1AnchorKind`,
-/// `ExoRoleStance`, `TokenOffset`, `AnchorExecVerdict`, `D1RouteScoreDomain`, `TokenId`).
+/// `ExoRoleStance`, `TokenOffset`, `ProcessExitState`, `WorkspaceMutationState`, `EpisodeH0Verdict`,
+/// `RouteScoreDomain`, `TokenId`) in exact `1:1` bijection with nullable Parquet columns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct D1AnchorRecord {
     pub anchor_id: AnchorId,
@@ -1156,17 +1109,18 @@ pub struct D1AnchorRecord {
     pub anchor_kind: D1AnchorKind,
     pub tok_idx: TokenOffset,
     pub channel: String,
-    pub exec_verdict: AnchorExecVerdict,
+    pub process_exit: ProcessExitState,
+    pub tree_mutation: WorkspaceMutationState,
+    pub episode_verdict: EpisodeH0Verdict,
     pub bounced: bool,
     pub kv_tokens: u32,
     pub orient_entropy_nats: Option<f32>,
     pub opcode_margin_logits: Option<f32>,
     pub v41_whitened_max_lag4_cos: Option<f32>,
-    pub h0_pass: Option<bool>,
     pub payload_preview: String,
     pub obs_preview: String,
     pub actor_path: Option<String>,
-    pub route_score_domain: Option<D1RouteScoreDomain>,
+    pub route_score_domain: Option<RouteScoreDomain>,
     pub emitted_token_id: Option<TokenId>,
     pub phenomenon_tag: Option<String>,
 }
@@ -1186,13 +1140,14 @@ impl Default for D1AnchorRecord {
             anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink),
             tok_idx: TokenOffset::new(0),
             channel: "content_text".to_string(),
-            exec_verdict: AnchorExecVerdict::NotExecuted,
+            process_exit: ProcessExitState::NotSubprocess,
+            tree_mutation: WorkspaceMutationState::Unknown,
+            episode_verdict: EpisodeH0Verdict::Pending,
             bounced: false,
             kv_tokens: 0,
             orient_entropy_nats: None,
             opcode_margin_logits: None,
             v41_whitened_max_lag4_cos: None,
-            h0_pass: None,
             payload_preview: String::new(),
             obs_preview: String::new(),
             actor_path: None,
@@ -1205,12 +1160,6 @@ impl Default for D1AnchorRecord {
 
 impl Serialize for D1AnchorRecord {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (exit_code, mutated) = match self.exec_verdict {
-            AnchorExecVerdict::NotExecuted => (None, None),
-            AnchorExecVerdict::Executed {
-                exit_code, mutated, ..
-            } => (Some(exit_code), Some(mutated)),
-        };
         let wire = RawD1AnchorRecordWire {
             anchor_id: self.anchor_id.as_i64(),
             parent_anchor_id: self.parent_anchor_id.to_optional_i64(),
@@ -1224,8 +1173,8 @@ impl Serialize for D1AnchorRecord {
             anchor_kind: self.anchor_kind.as_str().to_string(),
             tok_idx: i64::from(self.tok_idx.get()),
             channel: self.channel.clone(),
-            exit_code,
-            mutated,
+            exit_code: self.exit_code(),
+            mutated: self.mutated(),
             bounced: self.bounced,
             kv_tokens: i64::from(self.kv_tokens),
             orient_entropy_nats: self.orient_entropy_nats,
@@ -1238,7 +1187,7 @@ impl Serialize for D1AnchorRecord {
             route_score_domain: self
                 .route_score_domain
                 .as_ref()
-                .map(D1RouteScoreDomain::to_wire_string),
+                .map(|d| serde_json::Value::String(d.to_wire_string())),
             emitted_token_id: self.emitted_token_id.map(|t| i64::from(t.get())),
             phenomenon_tag: self.phenomenon_tag.clone(),
         };
@@ -1252,11 +1201,10 @@ impl<'de> Deserialize<'de> for D1AnchorRecord {
         let anchor_id = AnchorId::try_from(raw.anchor_id).map_err(serde::de::Error::custom)?;
         let parent_anchor_id =
             AnchorParent::from_optional_i64(raw.parent_anchor_id).map_err(serde::de::Error::custom)?;
-        let arm = if raw.arm.trim().is_empty() {
-            D1ExperimentArm::Stock
-        } else {
-            super::d1_bundle::coerce_d1_arm_name(&raw.arm).map_err(serde::de::Error::custom)?
-        };
+        let arm = raw
+            .arm
+            .parse::<D1ExperimentArm>()
+            .map_err(serde::de::Error::custom)?;
         let role_stance = if raw.role_stance.trim().is_empty() {
             ExoRoleStance::Implementer
         } else {
@@ -1278,20 +1226,26 @@ impl<'de> Deserialize<'de> for D1AnchorRecord {
         let kv_tokens = u32::try_from(raw.kv_tokens).map_err(|_| {
             serde::de::Error::custom(format!("kv_tokens must be >= 0, got {}", raw.kv_tokens))
         })?;
-        let exec_verdict = match (raw.exit_code, raw.mutated) {
-            (None, None) => AnchorExecVerdict::NotExecuted,
-            (ec, mut_opt) => AnchorExecVerdict::Executed {
-                exit_code: ec.unwrap_or(0),
-                mutated: mut_opt.unwrap_or(false),
-                h0_pass: raw.h0_pass,
-            },
-        };
-        let route_score_domain = match raw.route_score_domain.filter(|s| !s.trim().is_empty()) {
-            Some(s) => Some(
-                s.parse::<D1RouteScoreDomain>()
+        for (fname, val) in [
+            ("orient_entropy_nats", raw.orient_entropy_nats),
+            ("opcode_margin_logits", raw.opcode_margin_logits),
+            ("v41_whitened_max_lag4_cos", raw.v41_whitened_max_lag4_cos),
+        ] {
+            if let Some(v) = val {
+                if !v.is_finite() {
+                    return Err(serde::de::Error::custom(format!(
+                        "non-finite {fname}={v} in D1AnchorRecord"
+                    )));
+                }
+            }
+        }
+        let route_score_domain = match raw.route_score_domain {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if s.trim().is_empty() => None,
+            Some(val) => Some(
+                serde_json::from_value::<RouteScoreDomain>(val)
                     .map_err(serde::de::Error::custom)?,
             ),
-            None => None,
         };
         let emitted_token_id = match raw.emitted_token_id {
             Some(tid) => {
@@ -1319,13 +1273,14 @@ impl<'de> Deserialize<'de> for D1AnchorRecord {
             } else {
                 raw.channel
             },
-            exec_verdict,
+            process_exit: ProcessExitState::from_optional_i32(raw.exit_code),
+            tree_mutation: WorkspaceMutationState::from_optional_bool(raw.mutated),
+            episode_verdict: EpisodeH0Verdict::from_optional_bool(raw.h0_pass),
             bounced: raw.bounced,
             kv_tokens,
             orient_entropy_nats: raw.orient_entropy_nats,
             opcode_margin_logits: raw.opcode_margin_logits,
             v41_whitened_max_lag4_cos: raw.v41_whitened_max_lag4_cos,
-            h0_pass: raw.h0_pass,
             payload_preview: raw.payload_preview,
             obs_preview: raw.obs_preview,
             actor_path: raw.actor_path.filter(|s| !s.is_empty()),
@@ -1337,25 +1292,31 @@ impl<'de> Deserialize<'de> for D1AnchorRecord {
 }
 
 impl D1AnchorRecord {
-    /// Effective `H = 0` pass/fail verdict (`h0_pass` synchronized with `exec_verdict`).
+    /// Subprocess exit code (`None` when [`ProcessExitState::NotSubprocess`], such as `Edit`/`Read`).
+    #[inline]
+    #[must_use]
+    pub const fn exit_code(&self) -> Option<i32> {
+        self.process_exit.to_optional_i32()
+    }
+
+    /// Tracked workspace mutation flag (`None` when [`WorkspaceMutationState::Unknown`]).
+    #[inline]
+    #[must_use]
+    pub const fn mutated(&self) -> Option<bool> {
+        self.tree_mutation.to_optional_bool()
+    }
+
+    /// Episode-level `H = 0` pass/fail verdict (`None` when [`EpisodeH0Verdict::Pending`]).
     #[inline]
     #[must_use]
     pub const fn effective_h0_pass(&self) -> Option<bool> {
-        match self.h0_pass {
-            Some(v) => Some(v),
-            None => match self.exec_verdict {
-                AnchorExecVerdict::Executed { h0_pass, .. } => h0_pass,
-                AnchorExecVerdict::NotExecuted => None,
-            },
-        }
+        self.episode_verdict.to_optional_bool()
     }
 
-    /// Update `h0_pass` across both the row-level rollout field and `AnchorExecVerdict::Executed`.
+    /// Update [`Self::episode_verdict`] from an optional boolean (`None` -> `Pending`).
+    #[inline]
     pub fn set_h0_pass(&mut self, verdict: Option<bool>) {
-        self.h0_pass = verdict;
-        if let AnchorExecVerdict::Executed { ref mut h0_pass, .. } = self.exec_verdict {
-            *h0_pass = verdict;
-        }
+        self.episode_verdict = EpisodeH0Verdict::from_optional_bool(verdict);
     }
 
     /// Map `(turn_seq, kv_tokens)` into the 4-bucket [`IsaDepthBucket`] (`>= 8,192` -> `BeyondLogScaleFloor`).

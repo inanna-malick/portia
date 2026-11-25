@@ -21,7 +21,7 @@ use portia_compiler::inkling::{
 use portia_compiler::model_identity::{resolve_default_worker_python, INKLING_2_MINI_MODEL_ID};
 use portia_compiler::numerics::StateMatrix;
 use portia_compiler::wire::{WireSiteCartridgeManifestJson, WireVocabChannelPatchJson};
-use portia_core::coords::{LoopSiteCoord, VisitStepIndex};
+use portia_core::coords::{LayerMap, LoopSiteCoord, VisitStepIndex};
 use portia_core::exo::{
     CaptureSpecManifest, D1ExperimentArm, HippocraticPreflightReport,
     ParquetSafetensorsBundlePaths, PatchEvalArmWeights, PatchEvalSpecManifest,
@@ -53,6 +53,38 @@ pub fn parse_inkling_visit_step(raw: &str) -> std::result::Result<VisitStepIndex
         ));
     }
     Ok(VisitStepIndex::new(step))
+}
+
+/// Mutually-exclusive compilation input source (`--spec-json <FILE>` vs `--bundle-dir <DIR>`),
+/// eliminating ad-hoc `(Option<PathBuf>, Option<PathBuf>)` branching across `patch-alcoves` and
+/// `compile-manifest` (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InklingCompileInputSource {
+    SpecJson(PathBuf),
+    D1BundleDir(PathBuf),
+}
+
+impl InklingCompileInputSource {
+    pub fn try_from_cli_flags(
+        command_name: &str,
+        spec_json: Option<PathBuf>,
+        bundle_dir: Option<PathBuf>,
+        allow_dir_as_spec_json: bool,
+    ) -> Result<Self> {
+        match (spec_json, bundle_dir) {
+            (Some(_), Some(_)) => bail!(
+                "conflicting `{command_name}` inputs: pass either `--spec-json <FILE>` or `--bundle-dir <DIR>`, not both"
+            ),
+            (None, None) => bail!(
+                "`{command_name}` requires either `--spec-json <FILE>` or `--bundle-dir <DIR>`"
+            ),
+            (None, Some(dir)) => Ok(Self::D1BundleDir(dir)),
+            (Some(path), None) if allow_dir_as_spec_json && path.is_dir() => {
+                Ok(Self::D1BundleDir(path))
+            }
+            (Some(path), None) => Ok(Self::SpecJson(path)),
+        }
+    }
 }
 
 /// Mutually-exclusive lab execution backend (`--worker-url <HTTP>` vs `--checkpoint-dir <DIR>`),
@@ -170,11 +202,11 @@ pub enum InklingSubcommand {
     /// Compile a two-tier `Inkling-2-Mini` `WireSiteCartridgeManifestJson` from a serialized `InklingFullStackManifestSpec` JSON file or a `D1` `lab-capture` bundle directory (`anchors.parquet` + `states.safetensors`).
     #[command(name = "compile-manifest")]
     CompileManifest {
-        /// Serialized `InklingFullStackManifestSpec` JSON file (or a `lab-capture` bundle directory).
-        #[arg(long)]
+        /// Serialized `InklingFullStackManifestSpec` JSON file (or a `lab-capture` bundle directory; mutually exclusive with `--bundle-dir`).
+        #[arg(long, required_unless_present = "bundle_dir", conflicts_with = "bundle_dir")]
         spec_json: Option<PathBuf>,
         /// Optional `lab-capture` bundle directory (`anchors.parquet` + `states.safetensors`) compiled directly via `compile_inkling_from_d1_bundle`.
-        #[arg(long)]
+        #[arg(long, required_unless_present = "spec_json")]
         bundle_dir: Option<PathBuf>,
         /// Optional `inkling_skeleton.safetensors` path used for `ShortConv`, causal `BlockAttnRes` reader nullspace, `TopKRouter` competition, and `15`-token `vocab_patches`.
         #[arg(long)]
@@ -355,8 +387,8 @@ pub struct InklingFullStackManifestSpec {
     pub obligations: Vec<InklingManifestObligationSpec>,
     #[serde(default)]
     pub vocab_patches: Vec<WireVocabChannelPatchJson>,
-    #[serde(default)]
-    pub routers_by_layer: BTreeMap<usize, InklingLayerRouterSpec>,
+    #[serde(default, with = "portia_core::coords::keyed_by_layer")]
+    pub routers_by_layer: LayerMap<InklingLayerRouterSpec>,
 }
 
 /// Build the canonical `14` zero-resize `SpecialTokenRewriteSpec` entries for the `15`-token
@@ -1135,14 +1167,14 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
             copy_unmodified_shards,
             patch_exo_tokenizer,
         } => {
-            match (spec_json, bundle_dir) {
-                (Some(_), Some(_)) => {
-                    bail!("pass either `--spec-json <FILE>` or `--bundle-dir <DIR>`, not both")
-                }
-                (None, None) => {
-                    bail!("`patch-alcoves` requires either `--spec-json <FILE>` or `--bundle-dir <DIR>`")
-                }
-                (Some(s_path), None) => {
+            let input_source = InklingCompileInputSource::try_from_cli_flags(
+                "patch-alcoves",
+                spec_json,
+                bundle_dir,
+                false,
+            )?;
+            match input_source {
+                InklingCompileInputSource::SpecJson(s_path) => {
                     let outcome = run_inkling_patch_alcoves(
                         &checkpoint_dir,
                         &s_path,
@@ -1160,7 +1192,7 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                         }))?
                     );
                 }
-                (None, Some(b_dir)) => {
+                InklingCompileInputSource::D1BundleDir(b_dir) => {
                     let outcome = run_inkling_patch_alcoves_from_d1_bundle(
                         &checkpoint_dir,
                         &b_dir,
@@ -1197,147 +1229,156 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
             out_json,
         } => {
             verify_exo_isa_in_bounds().context("Exo ISA bounds verification failed")?;
-            let resolved_bundle_dir = match (&spec_json, &bundle_dir) {
-                (Some(_), Some(_)) => {
-                    bail!("pass either `--spec-json <FILE_OR_BUNDLE_DIR>` or `--bundle-dir <DIR>`, not both")
-                }
-                (None, None) => {
-                    bail!("`compile-manifest` requires `--spec-json <PATH>` or `--bundle-dir <DIR>`")
-                }
-                (None, Some(bdir)) => Some(bdir.clone()),
-                (Some(s_path), None) if s_path.is_dir() => Some(s_path.clone()),
-                (Some(_), None) => None,
-            };
+            let input_source = InklingCompileInputSource::try_from_cli_flags(
+                "compile-manifest",
+                spec_json,
+                bundle_dir,
+                true,
+            )?;
 
-            if let Some(bdir) = resolved_bundle_dir {
-                let d1_out = run_inkling_compile_d1_bundle(
-                    &bdir,
-                    skeleton_safetensors.as_deref(),
-                    target_bank,
-                    target_visit_step,
-                    !no_vocab_isa,
-                    compile_role_obligations,
-                )?;
-                if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let manifest_json = serde_json::to_string_pretty(&d1_out.manifest)?;
-                std::fs::write(&out_json, format!("{manifest_json}\n"))?;
-                let bank_keys: Vec<String> = d1_out
-                    .manifest
-                    .banks
-                    .keys()
-                    .map(|k| k.0.wire_key().to_string())
-                    .collect();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "ok": true,
-                        "out_json": out_json,
-                        "widened_slots": d1_out.manifest.widened_slots,
-                        "banks": bank_keys,
-                        "vocab_patches_count": d1_out.manifest.vocab_patches.len(),
-                        "obligations_compiled": d1_out.slot_bundles.len(),
-                        "k_div_pairs_distilled": d1_out.k_div_pairs_distilled,
-                        "channel_separability": d1_out.channel_separability,
-                        "conformal_obligations_verified": d1_out.conformal_reports.len(),
-                        "skeleton_simulation_passed": d1_out.skeleton_simulation.as_ref().map(|s| s.passed),
-                    }))?
-                );
-                return Ok(());
-            }
-
-            let s_path = spec_json.expect("checked Some non-dir");
-            let raw = std::fs::read_to_string(&s_path)
-                .with_context(|| format!("failed reading {}", s_path.display()))?;
-            let spec: InklingFullStackManifestSpec = serde_json::from_str(&raw).with_context(|| {
-                format!(
-                    "invalid InklingFullStackManifestSpec JSON in {}",
-                    s_path.display()
-                )
-            })?;
-
-            let mut obligations = Vec::with_capacity(spec.obligations.len());
-            for ob in spec.obligations {
-                let x_pos = StateMatrix::from_rows("inkling_cli::x_pos", &ob.x_pos_rows)?;
-                let x_neg = StateMatrix::from_rows("inkling_cli::x_neg", &ob.x_neg_rows)?;
-                let x_bg = StateMatrix::from_rows("inkling_cli::x_bg", &ob.x_bg_rows)?;
-                let x_pos_other_passes = match ob.x_pos_other_passes_rows {
-                    Some(ref rows) => Some(StateMatrix::from_rows(
-                        "inkling_cli::x_pos_other_passes",
-                        rows,
-                    )?),
-                    None => None,
-                };
-                let pair_midpoints = match ob.pair_midpoints_rows {
-                    Some(ref rows) => {
-                        Some(StateMatrix::from_rows("inkling_cli::pair_midpoints", rows)?)
+            match input_source {
+                InklingCompileInputSource::D1BundleDir(bdir) => {
+                    let d1_out = run_inkling_compile_d1_bundle(
+                        &bdir,
+                        skeleton_safetensors.as_deref(),
+                        target_bank,
+                        target_visit_step,
+                        !no_vocab_isa,
+                        compile_role_obligations,
+                    )?;
+                    if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)?;
                     }
-                    None => None,
-                };
-                obligations.push(InklingFullStackSiteObligation {
-                    obligation_id: ob.obligation_id,
-                    bank: ob.bank,
-                    site: ob.site,
-                    disposition: ob.disposition,
-                    diode: ob.diode,
-                    x_pos,
-                    x_neg,
-                    x_bg,
-                    x_pos_other_passes,
-                    pos_group_ids: ob.pos_group_ids,
-                    pair_midpoints,
-                    readout_w_down: ob.readout_w_down,
-                    dynamic_outlier_k: ob.dynamic_outlier_k,
-                    post_conv_calibrated: ob.post_conv_calibrated,
-                });
-            }
+                    let manifest_json = serde_json::to_string_pretty(&d1_out.manifest)?;
+                    std::fs::write(&out_json, format!("{manifest_json}\n"))?;
+                    let bank_keys: Vec<String> = d1_out
+                        .manifest
+                        .banks
+                        .keys()
+                        .map(|k| k.0.wire_key().to_string())
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "out_json": out_json,
+                            "widened_slots": d1_out.manifest.widened_slots,
+                            "banks": bank_keys,
+                            "vocab_patches_count": d1_out.manifest.vocab_patches.len(),
+                            "obligations_compiled": d1_out.slot_bundles.len(),
+                            "k_div_pairs_distilled": d1_out.k_div_pairs_distilled,
+                            "channel_separability": d1_out.channel_separability,
+                            "conformal_obligations_verified": d1_out.conformal_reports.len(),
+                            "skeleton_simulation_passed": d1_out.skeleton_simulation.as_ref().map(|s| s.passed),
+                        }))?
+                    );
+                    Ok(())
+                }
+                InklingCompileInputSource::SpecJson(s_path) => {
+                    let raw = std::fs::read_to_string(&s_path)
+                        .with_context(|| format!("failed reading {}", s_path.display()))?;
+                    let spec: InklingFullStackManifestSpec =
+                        serde_json::from_str(&raw).with_context(|| {
+                            format!(
+                                "invalid InklingFullStackManifestSpec JSON in {}",
+                                s_path.display()
+                            )
+                        })?;
 
-            let mut routers_map: BTreeMap<usize, (StateMatrix, Vec<f64>)> = BTreeMap::new();
-            for (layer_idx, r_spec) in spec.routers_by_layer {
-                let rw = StateMatrix::from_rows(
-                    "inkling_cli::router_weight",
-                    &r_spec.router_weight_rows,
-                )?;
-                routers_map.insert(layer_idx, (rw, r_spec.router_bias));
-            }
+                    let mut obligations = Vec::with_capacity(spec.obligations.len());
+                    for ob in spec.obligations {
+                        let x_pos = StateMatrix::from_rows("inkling_cli::x_pos", &ob.x_pos_rows)?;
+                        let x_neg = StateMatrix::from_rows("inkling_cli::x_neg", &ob.x_neg_rows)?;
+                        let x_bg = StateMatrix::from_rows("inkling_cli::x_bg", &ob.x_bg_rows)?;
+                        let x_pos_other_passes = match ob.x_pos_other_passes_rows {
+                            Some(ref rows) => Some(StateMatrix::from_rows(
+                                "inkling_cli::x_pos_other_passes",
+                                rows,
+                            )?),
+                            None => None,
+                        };
+                        let pair_midpoints = match ob.pair_midpoints_rows {
+                            Some(ref rows) => {
+                                Some(StateMatrix::from_rows("inkling_cli::pair_midpoints", rows)?)
+                            }
+                            None => None,
+                        };
+                        obligations.push(InklingFullStackSiteObligation {
+                            obligation_id: ob.obligation_id,
+                            bank: ob.bank,
+                            site: ob.site,
+                            disposition: ob.disposition,
+                            diode: ob.diode,
+                            x_pos,
+                            x_neg,
+                            x_bg,
+                            x_pos_other_passes,
+                            pos_group_ids: ob.pos_group_ids,
+                            pair_midpoints,
+                            readout_w_down: ob.readout_w_down,
+                            dynamic_outlier_k: ob.dynamic_outlier_k,
+                            post_conv_calibrated: ob.post_conv_calibrated,
+                        });
+                    }
 
-            let mut recipe = InklingFullStackExoRecipe::new(
-                spec.hidden_size,
-                spec.moe_intermediate_size,
-                obligations,
-            );
-            recipe.model_id = spec.model_id;
+                    let max_layers =
+                        RecurrentLoopTopology::INKLING_2_MINI_3PASS.total_physical_layers();
+                    let mut routers_map: BTreeMap<usize, (StateMatrix, Vec<f64>)> = BTreeMap::new();
+                    for (layer_idx, r_spec) in spec.routers_by_layer {
+                        if layer_idx.get() >= max_layers {
+                            bail!(
+                                "routers_by_layer layer {} out of range 0..{max_layers}",
+                                layer_idx.get()
+                            );
+                        }
+                        let rw = StateMatrix::from_rows(
+                            "inkling_cli::router_weight",
+                            &r_spec.router_weight_rows,
+                        )?;
+                        routers_map.insert(layer_idx.get(), (rw, r_spec.router_bias));
+                    }
 
-            let routers_ref = (!routers_map.is_empty()).then_some(&routers_map);
-            let compiled =
-                compile_inkling_full_stack_exo_manifest(&recipe, spec.vocab_patches, routers_ref)
+                    let mut recipe = InklingFullStackExoRecipe::new(
+                        spec.hidden_size,
+                        spec.moe_intermediate_size,
+                        obligations,
+                    );
+                    recipe.model_id = spec.model_id;
+
+                    let routers_ref = (!routers_map.is_empty()).then_some(&routers_map);
+                    let compiled = compile_inkling_full_stack_exo_manifest(
+                        &recipe,
+                        spec.vocab_patches,
+                        routers_ref,
+                    )
                     .context("compile_inkling_full_stack_exo_manifest failed")?;
 
-            if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
-            }
-            let manifest_json = serde_json::to_string_pretty(&compiled.manifest)?;
-            std::fs::write(&out_json, format!("{manifest_json}\n"))?;
+                    if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let manifest_json = serde_json::to_string_pretty(&compiled.manifest)?;
+                    std::fs::write(&out_json, format!("{manifest_json}\n"))?;
 
-            let bank_keys: Vec<String> = compiled
-                .manifest
-                .banks
-                .keys()
-                .map(|k| k.0.wire_key().to_string())
-                .collect();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "ok": true,
-                    "out_json": out_json,
-                    "widened_slots": compiled.manifest.widened_slots,
-                    "banks": bank_keys,
-                    "vocab_patches_count": compiled.manifest.vocab_patches.len(),
-                    "obligations_compiled": compiled.slot_bundles.len(),
-                }))?
-            );
-            Ok(())
+                    let bank_keys: Vec<String> = compiled
+                        .manifest
+                        .banks
+                        .keys()
+                        .map(|k| k.0.wire_key().to_string())
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "out_json": out_json,
+                            "widened_slots": compiled.manifest.widened_slots,
+                            "banks": bank_keys,
+                            "vocab_patches_count": compiled.manifest.vocab_patches.len(),
+                            "obligations_compiled": compiled.slot_bundles.len(),
+                        }))?
+                    );
+                    Ok(())
+                }
+            }
         }
         InklingSubcommand::ExtractSkeleton {
             checkpoint_dir,

@@ -90,11 +90,19 @@ pub fn resolve_suspended_ask_input(
         SessionPolicyError::EmptyResumeAction => anyhow::anyhow!("empty session.resume action: {e}"),
         other => anyhow::Error::new(other),
     })?;
+    resolve_suspended_ask_action(suspended, action)
+}
 
+/// Resolve a pre-validated [`SessionResumeAction`] witness against the active [`SuspendedAskState`]
+/// without re-parsing raw JSON-RPC DTO strings.
+pub fn resolve_suspended_ask_action(
+    suspended: &SuspendedAskState,
+    action: SessionResumeAction,
+) -> Result<SuspendedAskResolution> {
     match (&suspended.interaction_mode, action) {
         (_, SessionResumeAction::CancelTurn) => Ok(SuspendedAskResolution::CancelTurn),
         (AskInteractionMode::WriteSqlConfirm { .. }, action) => {
-            resolve_write_sql_confirm_action(action, args.decision.as_deref())
+            resolve_write_sql_confirm_action(action)
         }
         (AskInteractionMode::ConversationalClarify, action) => {
             resolve_conversational_clarify_action(action)
@@ -139,16 +147,10 @@ fn parse_strict_choice_or_decision_label(raw_label: &str) -> Result<SessionInter
 
 fn resolve_write_sql_confirm_action(
     action: SessionResumeAction,
-    raw_decision_field: Option<&str>,
 ) -> Result<SuspendedAskResolution> {
     match action {
         SessionResumeAction::CancelTurn => Ok(SuspendedAskResolution::CancelTurn),
         SessionResumeAction::WriteConfirm(wc) => {
-            if let Some(raw_dec) = raw_decision_field {
-                return Ok(SuspendedAskResolution::SubmitReply(
-                    parse_strict_choice_or_decision_label(raw_dec)?,
-                ));
-            }
             let reply = match wc {
                 WriteConfirmReply::Approve => SessionInterruptReply::ApproveWrite,
                 WriteConfirmReply::Veto => SessionInterruptReply::VetoWrite,

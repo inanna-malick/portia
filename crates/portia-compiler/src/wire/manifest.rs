@@ -9,8 +9,8 @@ use crate::wire::{
     WireBisimulationReceipt, WireCartridgeHeader, WireSlotEntryJson, MAX_WIDENED_SLOTS,
 };
 use portia_core::{
-    ArtifactProvenanceRecord, CheckpointCompatibilityKey, GrammarCartridgeSpec, LayerIndex,
-    LoopSiteCoord, Mode, WireBankKey,
+    ArtifactKind, ArtifactProvenanceRecord, CheckpointCompatibilityKey, GrammarCartridgeSpec,
+    LayerIndex, LoopSiteCoord, Mode, WireBankKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -206,9 +206,33 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
                 .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
         }
         if let Some(prov) = &self.provenance_record {
+            if prov.artifact_kind() != ArtifactKind::CompiledCartridge {
+                return Err(V2CompilerError::WireIntegrity(format!(
+                    "manifest provenance_record artifact_kind must be compiled_cartridge, got {}",
+                    prov.artifact_kind().as_str()
+                )));
+            }
             prov.attestation()
                 .validate()
                 .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+            if let Some(compat) = &self.checkpoint_compatibility {
+                let prov_compat = prov
+                    .attestation()
+                    .require_compatibility()
+                    .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+                prov_compat
+                    .verify_compatible_with(compat)
+                    .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+                if let (Some(prov_git), Some(compat_git)) =
+                    (prov_compat.git_tree_digest(), compat.git_tree_digest())
+                {
+                    if prov_git != compat_git {
+                        return Err(V2CompilerError::WireIntegrity(format!(
+                            "manifest provenance_record git_tree_digest ({prov_git}) mismatches checkpoint_compatibility ({compat_git})"
+                        )));
+                    }
+                }
+            }
         }
         if let Some(sc) = &self.softcapped_swiglu {
             sc.verify()?;
@@ -438,5 +462,88 @@ mod tests {
         );
         assert_eq!(WireSiteCartridgeManifestJson::from(&parsed_l), parsed_s);
         let _: BTreeMap<WireBankKey, BTreeMap<LayerIndex, Vec<WireSlotEntryJson>>> = parsed_l.banks;
+    }
+
+    #[test]
+    fn manifest_provenance_crosscheck_and_routed_slot_dense_eval_guard() {
+        use portia_core::{
+            ArtifactKind, ArtifactProvenanceRecord, CheckpointCompatibilityKey, ComputeDtype,
+            ProvenanceAttestation,
+        };
+
+        let compat_a = CheckpointCompatibilityKey::new(
+            "Qwen/Qwen3.5-0.8B-Base",
+            &"a".repeat(64),
+            &"b".repeat(64),
+            ComputeDtype::Bfloat16,
+            Some("c".repeat(64)),
+        )
+        .expect("compat_a");
+        let compat_b = CheckpointCompatibilityKey::new(
+            "Qwen/Qwen3.5-0.8B-Base",
+            &"d".repeat(64),
+            &"b".repeat(64),
+            ComputeDtype::Bfloat16,
+            Some("c".repeat(64)),
+        )
+        .expect("compat_b");
+
+        let prov_ok = ArtifactProvenanceRecord::new(
+            ArtifactKind::CompiledCartridge,
+            Some(&"e".repeat(64)),
+            ProvenanceAttestation::RecordedAtRun {
+                recorded_at_utc: "2026-11-25T00:00:00Z".to_string(),
+                compatibility: compat_a.clone(),
+                runtime_bindings: BTreeMap::new(),
+            },
+        )
+        .expect("prov_ok");
+
+        // [control]: matching CompiledCartridge provenance + checkpoint_compatibility succeeds.
+        let mut manifest_ok = WireCartridgeManifestJson {
+            model_id: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
+            checkpoint_compatibility: Some(compat_a.clone()),
+            provenance_record: Some(prov_ok.clone()),
+            base_intermediate_size: 3584,
+            widened_slots: 8,
+            ..Default::default()
+        };
+        manifest_ok
+            .permanent_static
+            .insert(LayerIndex::new(22), vec![sample_slot(3584)]);
+        assert!(manifest_ok.verify_schema_integrity().is_ok());
+
+        // [witness 1]: wrong ArtifactKind (ActivationCapture instead of CompiledCartridge) fails closed.
+        let prov_wrong_kind = ArtifactProvenanceRecord::new(
+            ArtifactKind::ActivationCapture,
+            None,
+            ProvenanceAttestation::RecordedAtRun {
+                recorded_at_utc: "2026-11-25T00:00:00Z".to_string(),
+                compatibility: compat_a.clone(),
+                runtime_bindings: BTreeMap::new(),
+            },
+        )
+        .expect("prov_wrong_kind");
+        let mut bad_kind = manifest_ok.clone();
+        bad_kind.provenance_record = Some(prov_wrong_kind);
+        assert!(bad_kind.verify_schema_integrity().is_err());
+
+        // [witness 2]: provenance_record compatibility disagrees with checkpoint_compatibility.
+        let mut mismatch_compat = manifest_ok.clone();
+        mismatch_compat.checkpoint_compatibility = Some(compat_b);
+        assert!(mismatch_compat.verify_schema_integrity().is_err());
+
+        // [control] vs [witness]: dense slot evaluates cleanly; routed MoE slot fails closed in dense eval.
+        let dense_slot = sample_slot(3584);
+        let x = [0.25_f64; 8];
+        assert!(dense_slot.eval_gates_acts_and_delta_h(&x).is_ok());
+        assert!(dense_slot.eval_delta_h(&x).is_ok());
+
+        let mut routed_slot = dense_slot;
+        routed_slot.router_weights = Some(vec![vec![0.1_f32; 8]]);
+        routed_slot.router_biases = Some(vec![-1.5_f32]);
+        assert!(routed_slot.verify_dimensions(8).is_ok());
+        assert!(routed_slot.eval_gates_acts_and_delta_h(&x).is_err());
+        assert!(routed_slot.eval_delta_h(&x).is_err());
     }
 }

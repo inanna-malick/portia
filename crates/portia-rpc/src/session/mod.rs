@@ -19,7 +19,7 @@ use crate::types::{
     SessionRunState, SessionRunStatus,
 };
 use anyhow::Result;
-use portia_core::CartridgeRequestSpec;
+use portia_core::{CartridgeRequestSpec, SessionWritePolicy};
 use portia_runtime::resolve_default_cartridge_label_for_model;
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_sql::{LiveSqlSessionDriver, SqlQueryBudget};
@@ -59,6 +59,18 @@ impl ManagedSqlSession {
         worker_pool: &SharedWorkerPool,
     ) -> Result<(Self, SessionOpenReceipt)> {
         let write_policy = args.parse_write_policy()?;
+        Self::open_pooled_with_policy(session_id, args, write_policy, defaults, worker_pool)
+    }
+
+    /// Open a warm pooled worker slot + `LiveSqlSessionDriver` consuming a pre-validated
+    /// [`SessionWritePolicy`] witness without re-parsing raw DTO flags.
+    pub fn open_pooled_with_policy(
+        session_id: SessionId,
+        args: OpenSessionArgs,
+        write_policy: SessionWritePolicy,
+        defaults: &RpcServerCliArgs,
+        worker_pool: &SharedWorkerPool,
+    ) -> Result<(Self, SessionOpenReceipt)> {
         let read_only = write_policy.is_read_only();
         let yolo = write_policy.is_yolo();
         let isolate_copy = args.isolate_db_copy.unwrap_or(false);

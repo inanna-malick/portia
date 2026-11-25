@@ -9,9 +9,10 @@ use crate::protocol::{
 use crate::session::ManagedSqlSession;
 use crate::types::{
     InspectSessionArgs, OpenSessionArgs, PromptSessionArgs, QuerySessionArgs, ResumeSessionArgs,
-    SessionIdArgs,
+    SessionId, SessionIdArgs,
 };
 use anyhow::Result;
+use portia_core::{SessionResumeAction, SessionWritePolicy};
 use portia_runtime::StdioQwenWorkerClient;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,12 +23,21 @@ use std::sync::{Arc, Mutex, TryLockError, Weak};
 #[serde(deny_unknown_fields)]
 struct EmptyParamsWire {}
 
-/// Closed boundary sum type for validated `JSON-RPC 2.0` method calls (`|Type| == |ValidStates|`).
+/// Closed boundary sum type for validated `JSON-RPC 2.0` method calls (`|Type| == |ValidStates|`),
+/// carrying boundary-parsed [`SessionWritePolicy`] and [`SessionResumeAction`] witnesses so
+/// downstream handlers never re-parse raw DTO flags.
 pub(super) enum RpcMethodCall {
     Ping,
-    SessionOpen(OpenSessionArgs),
+    SessionOpen {
+        args: OpenSessionArgs,
+        write_policy: SessionWritePolicy,
+    },
     SessionPrompt(PromptSessionArgs),
-    SessionResume(ResumeSessionArgs),
+    SessionResume {
+        session_id: SessionId,
+        action: SessionResumeAction,
+        max_turns: Option<usize>,
+    },
     SessionInspect(InspectSessionArgs),
     SessionQuery(QuerySessionArgs),
     SessionList,
@@ -71,15 +81,15 @@ impl RpcMethodCall {
             "ping" => parse_empty_params(method, params).map(|()| Self::Ping),
             "session.open" => {
                 let args: OpenSessionArgs = parse_typed_params(method, params)?;
-                args.parse_write_policy().map_err(|e| {
+                let write_policy = args.parse_write_policy().map_err(|e| {
                     MethodParseError::InvalidParams(format!("invalid {method} params: {e}"))
                 })?;
-                Ok(Self::SessionOpen(args))
+                Ok(Self::SessionOpen { args, write_policy })
             }
             "session.prompt" => parse_typed_params(method, params).map(Self::SessionPrompt),
             "session.resume" => {
                 let args: ResumeSessionArgs = parse_typed_params(method, params)?;
-                args.parse_action().map_err(|e| {
+                let action = args.parse_action().map_err(|e| {
                     let detail = match e {
                         portia_core::SessionPolicyError::EmptyResumeAction => {
                             format!("empty resume action: {e}")
@@ -88,7 +98,11 @@ impl RpcMethodCall {
                     };
                     MethodParseError::InvalidParams(format!("invalid {method} params: {detail}"))
                 })?;
-                Ok(Self::SessionResume(args))
+                Ok(Self::SessionResume {
+                    session_id: args.session_id,
+                    action,
+                    max_turns: args.max_turns,
+                })
             }
             "session.inspect" => parse_typed_params(method, params).map(Self::SessionInspect),
             "session.query" => parse_typed_params(method, params).map(Self::SessionQuery),

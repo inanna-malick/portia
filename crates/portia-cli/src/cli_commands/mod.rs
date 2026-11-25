@@ -21,9 +21,9 @@ pub use inkling_cmd::{
     parse_inkling_visit_step, parse_skeleton_surgery_spec_file, run_inkling_compile_d1_bundle,
     run_inkling_extract_skeleton, run_inkling_patch_alcoves,
     run_inkling_patch_alcoves_from_d1_bundle, run_inkling_simulate_skeleton, AlcovePatchReceipt,
-    D1AlcovePatchReceipt, InklingAlcoveCliSpec, InklingFullStackManifestSpec, InklingLabBackend,
-    InklingLayerRouterSpec, InklingManifestObligationSpec, InklingSubcommand,
-    TokenizerPatchOutcome,
+    D1AlcovePatchReceipt, InklingAlcoveCliSpec, InklingCompileInputSource,
+    InklingFullStackManifestSpec, InklingLabBackend, InklingLayerRouterSpec,
+    InklingManifestObligationSpec, InklingSubcommand, TokenizerPatchOutcome,
 };
 pub use interactive::{
     parse_repl_command, read_interactive_ask_reply_from_reader,
@@ -80,8 +80,8 @@ pub struct WorkerRuntimeArgs {
     #[arg(long, help_heading = "Builder & Runtime Overrides")]
     pub trace_jsonl: Option<PathBuf>,
     /// Maximum rows a single `WRITE` statement may modify before automatic `SAVEPOINT` rollback.
-    #[arg(long, default_value_t = 100, help_heading = "Builder & Runtime Overrides")]
-    pub max_write_rows: usize,
+    #[arg(long, help_heading = "Builder & Runtime Overrides")]
+    pub max_write_rows: Option<usize>,
     /// Canned reply (`ALLOW`, `DENY`, `REVISE: <note>`, or clarification text) for non-interactive runs.
     #[arg(long, help_heading = "Builder & Runtime Overrides")]
     pub ask_reply: Option<String>,
@@ -94,14 +94,15 @@ pub struct WorkerRuntimeArgs {
 }
 
 impl WorkerRuntimeArgs {
-    /// Parse `(read_only, yolo, max_write_rows)` fail-closed into [`portia_core::SessionWritePolicy`].
+    /// Parse `(read_only, yolo, max_write_rows)` fail-closed into [`portia_core::SessionWritePolicy`],
+    /// rejecting `--read-only --max-write-rows <N>` and `--max-write-rows 0`.
     pub fn parse_write_policy(
         &self,
     ) -> std::result::Result<portia_core::SessionWritePolicy, portia_core::SessionPolicyError> {
         portia_core::SessionWritePolicy::try_from_dto_flags(
             self.read_only,
             self.yolo,
-            (!self.read_only).then_some(self.max_write_rows),
+            self.max_write_rows,
         )
     }
 }
@@ -205,7 +206,7 @@ pub enum Commands {
         cartridge_json: PathBuf,
         #[arg(long)]
         out_dir: PathBuf,
-        #[arg(long = "include-bank", value_parser = parse_wire_bank_key_cli)]
+        #[arg(long = "include-bank")]
         include_banks: Vec<portia_core::WireBankKey>,
         #[arg(long, default_value_t = false)]
         copy_unmodified_shards: bool,

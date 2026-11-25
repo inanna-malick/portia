@@ -218,14 +218,10 @@ pub struct ResumeSessionArgs {
 
 impl ResumeSessionArgs {
     /// Parse the 9 optional resume fields once at the RPC boundary via
-    /// [`SessionResumeAction::try_from_rpc_fields`], failing closed on empty or conflicting fields.
+    /// [`SessionResumeAction::try_from_rpc_fields`], failing closed on empty or conflicting fields
+    /// while tolerating empty companion DTO containers (`selected_indices: []`, `reply: ""`) when
+    /// a valid primary action (`index: 0`) is present.
     pub fn parse_action(&self) -> std::result::Result<SessionResumeAction, SessionPolicyError> {
-        if self.choice.as_deref().is_some_and(|c| c.trim().is_empty())
-            || self.selected_indices.as_ref().is_some_and(Vec::is_empty)
-            || self.selected_choices.as_ref().is_some_and(Vec::is_empty)
-        {
-            return Err(SessionPolicyError::EmptyResumeAction);
-        }
         SessionResumeAction::try_from_rpc_fields(
             self.cancel,
             self.decision.as_deref(),

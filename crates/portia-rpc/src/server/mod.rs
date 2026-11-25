@@ -19,6 +19,7 @@ use crate::session::ManagedSqlSession;
 use crate::types::{OpenSessionArgs, RpcServerCliArgs, SessionId};
 use anyhow::{bail, Result};
 use dispatch::{MethodParseError, RpcMethodCall, SessionSlotEntry};
+use portia_core::SessionWritePolicy;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -138,13 +139,17 @@ impl SessionFleetServer {
     fn execute_method(&self, call: RpcMethodCall) -> Result<Value> {
         match call {
             RpcMethodCall::Ping => Ok(json!({ "pong": true })),
-            RpcMethodCall::SessionOpen(args) => self.open_session_slot(args),
+            RpcMethodCall::SessionOpen { args, write_policy } => {
+                self.open_session_slot(args, write_policy)
+            }
             RpcMethodCall::SessionPrompt(args) => {
                 self.with_session_mut(&args.session_id.clone(), |s| s.prompt(args))
             }
-            RpcMethodCall::SessionResume(args) => {
-                self.with_session_mut(&args.session_id.clone(), |s| s.resume(args))
-            }
+            RpcMethodCall::SessionResume {
+                session_id,
+                action,
+                max_turns,
+            } => self.with_session_mut(&session_id, |s| s.resume_with_action(action, max_turns)),
             RpcMethodCall::SessionReset(args) => {
                 self.with_session_mut(&args.session_id, ManagedSqlSession::reset_session_context)
             }
@@ -190,7 +195,11 @@ impl SessionFleetServer {
         }
     }
 
-    fn open_session_slot(&self, args: OpenSessionArgs) -> Result<Value> {
+    fn open_session_slot(
+        &self,
+        args: OpenSessionArgs,
+        write_policy: SessionWritePolicy,
+    ) -> Result<Value> {
         let seq = {
             let mut st = self
                 .state
@@ -205,9 +214,10 @@ impl SessionFleetServer {
             seq
         };
         let session_id = SessionId::new(format!("s-{seq}"));
-        let opened = ManagedSqlSession::open_pooled(
+        let opened = ManagedSqlSession::open_pooled_with_policy(
             session_id.clone(),
             args,
+            write_policy,
             &self.defaults,
             &self.worker_pool,
         );

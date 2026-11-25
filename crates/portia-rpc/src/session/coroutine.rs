@@ -4,13 +4,13 @@
 //! Enforces strict typestate method separation: `prompt` is valid ONLY in `SessionRunState::Idle`,
 //! and `resume` is valid ONLY in `SessionRunState::AwaitingAskReply`.
 
-use super::breakpoint::{resolve_suspended_ask_input, SuspendedAskResolution};
+use super::breakpoint::{resolve_suspended_ask_action, SuspendedAskResolution};
 use super::ManagedSqlSession;
 use crate::types::{
     PendingOodaTask, PromptSessionArgs, ResumeSessionArgs, SessionRunState, SuspendedAskState,
 };
 use anyhow::{bail, Result};
-use portia_core::Mode;
+use portia_core::{Mode, SessionPolicyError, SessionResumeAction};
 use portia_runtime::{
     AskChitchatPolicy, CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeObservation,
     EpisodeStreamEvent, EpisodeYield, RunCompletionState, SessionResetPolicy,
@@ -43,6 +43,22 @@ impl ManagedSqlSession {
     /// Resolve or `Esc`-cancel a paused breakpoint (`session.resume`).
     /// Valid ONLY when `self.state` is `AwaitingAskReply`.
     pub fn resume(&mut self, args: ResumeSessionArgs) -> Result<Value> {
+        let action = args.parse_action().map_err(|e| match e {
+            SessionPolicyError::EmptyResumeAction => {
+                anyhow::anyhow!("empty session.resume action: {e}")
+            }
+            other => anyhow::Error::new(other),
+        })?;
+        self.resume_with_action(action, args.max_turns)
+    }
+
+    /// Resolve or `Esc`-cancel a paused breakpoint consuming a boundary-validated
+    /// [`SessionResumeAction`] witness directly (`0` raw DTO re-parsing).
+    pub fn resume_with_action(
+        &mut self,
+        action: SessionResumeAction,
+        max_turns: Option<usize>,
+    ) -> Result<Value> {
         let state = std::mem::take(&mut self.state);
         match state {
             SessionRunState::Idle => {
@@ -53,12 +69,12 @@ impl ManagedSqlSession {
                 );
             }
             SessionRunState::AwaitingAskReply(suspended) => {
-                match resolve_suspended_ask_input(&suspended, &args) {
+                match resolve_suspended_ask_action(&suspended, action) {
                     Ok(SuspendedAskResolution::CancelTurn) => {
                         self.cancel_suspended_ask_task(suspended)
                     }
                     Ok(SuspendedAskResolution::SubmitReply(wire_reply)) => {
-                        self.resume_suspended_ask_task(suspended, &wire_reply, args.max_turns)
+                        self.resume_suspended_ask_task(suspended, &wire_reply, max_turns)
                     }
                     Err(validation_err) => {
                         self.state = SessionRunState::AwaitingAskReply(suspended);

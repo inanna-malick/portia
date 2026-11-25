@@ -493,3 +493,32 @@ fn prior_read_state_transitions_and_session_write_policy_rejects_invalid_combina
     assert!(!driver.is_yolo());
     assert_eq!(driver.write_policy(), SessionWritePolicy::ReadOnly);
 }
+
+#[test]
+fn readonly_opened_session_is_monotonically_locked_and_cannot_escalate_via_set_read_only_false() {
+    let mut ro_session = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+         INSERT INTO items VALUES (1, 'anchor');",
+        SessionWritePolicy::ReadOnly,
+    )
+    .expect("open ReadOnly session from setup SQL");
+
+    assert!(ro_session.is_read_only());
+    assert!(ro_session.backend().is_read_only());
+    assert_eq!(ro_session.max_write_rows(), 0);
+
+    // Attempting to escalate a `ReadOnly`-opened session via `set_read_only(false)`,
+    // `set_write_policy`, or `set_max_write_rows` must fail closed while staying ReadOnly:
+    assert!(ro_session.set_read_only(false).is_err());
+    assert!(ro_session
+        .set_write_policy(SessionWritePolicy::ConfirmWrites {
+            max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
+        })
+        .is_err());
+    assert!(ro_session.set_max_write_rows(5).is_err());
+
+    assert!(ro_session.is_read_only());
+    assert!(ro_session.backend().is_read_only());
+    assert_eq!(ro_session.write_policy(), SessionWritePolicy::ReadOnly);
+    assert!(!ro_session.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+}

@@ -2,26 +2,26 @@
 
 use crate::compile::{compile_cartridge_for_target, TargetReadoutPolicy};
 use crate::model_identity::{
-    compute_snapshot_compatibility_key, inspect_cartridge, InspectedCartridge, RuntimeProvenance,
-    WorkerLaunchOptions,
+    compute_snapshot_compatibility_key, inspect_cartridge, is_unpatched_base_cartridge_sentinel,
+    InspectedCartridge, RuntimeProvenance, WorkerLaunchOptions,
 };
 use crate::{compile_garak, export_safetensors};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use portia_compiler::wire::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson};
 use portia_core::relay::{verify_single_pen_schedule, PenSpanRecord};
 use portia_core::{
-    CartridgeBank, CheckpointCompatibilityKey, ComputeDtype, WireBankKey,
+    CheckpointCompatibilityKey, ComputeDtype, LayerIndex, LoopSiteCoord, WireBankKey,
 };
 use portia_rpc::{run_rpc_stdio_server, serve_unix_socket, RpcServerCliArgs};
 use portia_sql::SessionMutability;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// Parse a CLI `--include-bank` argument into a validated [`WireBankKey`] at the `clap` door.
+/// Parse a CLI `--include-bank` argument via [`WireBankKey`]'s `FromStr` implementation.
 pub fn parse_wire_bank_key_cli(raw: &str) -> std::result::Result<WireBankKey, String> {
-    CartridgeBank::from_wire_key(raw)
-        .map(WireBankKey)
-        .ok_or_else(|| format!("invalid CartridgeBank wire key {raw:?}"))
+    raw.parse::<WireBankKey>().map_err(|e| e.to_string())
 }
 
 /// Mutually-exclusive bank-export mode for `portia-cli export-safetensors`
@@ -50,7 +50,7 @@ impl ExportBankSelection {
     pub fn try_from_raw_flags(static_only: bool, raw_include_banks: &[String]) -> Result<Self> {
         let parsed: Vec<WireBankKey> = raw_include_banks
             .iter()
-            .map(|s| parse_wire_bank_key_cli(s).map_err(|e| anyhow::anyhow!(e)))
+            .map(|s| s.parse::<WireBankKey>().map_err(anyhow::Error::from))
             .collect::<Result<_>>()?;
         Self::try_from_cli(static_only, &parsed)
     }
@@ -259,6 +259,54 @@ pub fn verify_schedule_subcommand(schedule_json: &Path) -> Result<()> {
     Ok(())
 }
 
+fn inspect_manifest_directly(
+    cart_path: &Path,
+    allow_cartridge_model_mismatch: bool,
+) -> Result<InspectedCartridge> {
+    let mut provenance = RuntimeProvenance {
+        model_mismatch_override: allow_cartridge_model_mismatch,
+        ..Default::default()
+    };
+    if is_unpatched_base_cartridge_sentinel(cart_path) {
+        return Ok(InspectedCartridge::UnpatchedBase { provenance });
+    }
+    let bytes = std::fs::read(cart_path)
+        .with_context(|| format!("reading cartridge {}", cart_path.display()))?;
+    let raw_str = std::str::from_utf8(&bytes)
+        .with_context(|| format!("cartridge {} is not valid UTF-8", cart_path.display()))?;
+    provenance.cartridge_path = Some(cart_path.display().to_string());
+    provenance.cartridge_sha256 = Some(hex::encode(Sha256::digest(&bytes)));
+
+    match WireCartridgeManifestJson::from_json_str(raw_str) {
+        Ok(manifest) => {
+            provenance.cartridge_model_family = manifest.model_family()?.map(str::to_string);
+            provenance.checkpoint_revision = manifest
+                .header
+                .as_ref()
+                .and_then(|h| h.checkpoint_revision.clone());
+            Ok(InspectedCartridge::Layer {
+                provenance,
+                manifest: Box::new(manifest),
+            })
+        }
+        Err(layer_err) => match WireSiteCartridgeManifestJson::from_json_str(raw_str) {
+            Ok(manifest) => {
+                provenance.cartridge_model_family = manifest.model_family()?.map(str::to_string);
+                provenance.checkpoint_revision = manifest
+                    .header
+                    .as_ref()
+                    .and_then(|h| h.checkpoint_revision.clone());
+                Ok(InspectedCartridge::Site {
+                    provenance,
+                    manifest: Box::new(manifest),
+                })
+            }
+            Err(_) => Err(layer_err)
+                .with_context(|| format!("invalid cartridge manifest at {}", cart_path.display())),
+        },
+    }
+}
+
 /// Inspect either a local model checkpoint directory ([`compute_snapshot_compatibility_key`]) or a
 /// 2D `Layer` / `"17@2"` `Site` cartridge manifest ([`inspect_cartridge`]).
 pub fn run_fingerprint(
@@ -280,22 +328,25 @@ pub fn run_fingerprint(
 
     if let Some(cart_path) = cartridge.or_else(|| model.filter(|_| model_looks_like_cartridge)) {
         let explicit_model = if cartridge.is_some() { model } else { None };
-        let (effective_model, effective_allow_mismatch) = match explicit_model {
-            Some(m) => (
-                m.to_string_lossy().into_owned(),
-                allow_cartridge_model_mismatch,
-            ),
-            None => (
-                model_family.unwrap_or_default().to_string(),
-                allow_cartridge_model_mismatch || model_family.is_none(),
-            ),
+        let inspected = match (explicit_model, model_family) {
+            (Some(m), fam) => {
+                let launch_opts = WorkerLaunchOptions {
+                    model_family: fam.map(str::to_string),
+                    allow_cartridge_model_mismatch,
+                    trace_jsonl: None,
+                };
+                inspect_cartridge(&m.to_string_lossy(), cart_path, &launch_opts)?
+            }
+            (None, Some(fam)) => {
+                let launch_opts = WorkerLaunchOptions {
+                    model_family: Some(fam.to_string()),
+                    allow_cartridge_model_mismatch,
+                    trace_jsonl: None,
+                };
+                inspect_cartridge(fam, cart_path, &launch_opts)?
+            }
+            (None, None) => inspect_manifest_directly(cart_path, allow_cartridge_model_mismatch)?,
         };
-        let launch_opts = WorkerLaunchOptions {
-            model_family: model_family.map(str::to_string),
-            allow_cartridge_model_mismatch: effective_allow_mismatch,
-            trace_jsonl: None,
-        };
-        let inspected = inspect_cartridge(&effective_model, cart_path, &launch_opts)?;
         let summary = match inspected {
             InspectedCartridge::UnpatchedBase { provenance } => CartridgeFingerprintSummary {
                 manifest_kind: CartridgeManifestTopologyKind::UnpatchedBase,
@@ -312,23 +363,23 @@ pub fn run_fingerprint(
                 provenance,
                 manifest,
             } => {
-                let mut coords = BTreeSet::new();
+                let banks: BTreeSet<WireBankKey> = manifest.banks.keys().copied().collect();
+                let mut coords: BTreeSet<LayerIndex> = BTreeSet::new();
                 for layer_map in manifest.banks.values() {
-                    for &l in layer_map.keys() {
-                        coords.insert(l.to_string());
-                    }
+                    coords.extend(layer_map.keys().copied());
                 }
+                let static_coords: BTreeSet<LayerIndex> =
+                    manifest.permanent_static.keys().copied().collect();
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Layer,
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,
                     widened_slots: manifest.widened_slots,
-                    banks: manifest.banks.keys().map(ToString::to_string).collect(),
-                    coordinates: coords.into_iter().collect(),
-                    permanent_static_coordinates: manifest
-                        .permanent_static
-                        .keys()
-                        .map(ToString::to_string)
+                    banks: banks.into_iter().map(|b| b.to_string()).collect(),
+                    coordinates: coords.into_iter().map(|l| l.to_string()).collect(),
+                    permanent_static_coordinates: static_coords
+                        .into_iter()
+                        .map(|l| l.to_string())
                         .collect(),
                     vocab_patches_count: manifest.vocab_patches.len(),
                     checkpoint_compatibility: manifest.checkpoint_compatibility,
@@ -338,23 +389,23 @@ pub fn run_fingerprint(
                 provenance,
                 manifest,
             } => {
-                let mut coords = BTreeSet::new();
+                let banks: BTreeSet<WireBankKey> = manifest.banks.keys().copied().collect();
+                let mut coords: BTreeSet<LoopSiteCoord> = BTreeSet::new();
                 for site_map in manifest.banks.values() {
-                    for &s in site_map.keys() {
-                        coords.insert(s.to_string());
-                    }
+                    coords.extend(site_map.keys().copied());
                 }
+                let static_coords: BTreeSet<LoopSiteCoord> =
+                    manifest.permanent_static.keys().copied().collect();
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Site,
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,
                     widened_slots: manifest.widened_slots,
-                    banks: manifest.banks.keys().map(ToString::to_string).collect(),
-                    coordinates: coords.into_iter().collect(),
-                    permanent_static_coordinates: manifest
-                        .permanent_static
-                        .keys()
-                        .map(ToString::to_string)
+                    banks: banks.into_iter().map(|b| b.to_string()).collect(),
+                    coordinates: coords.into_iter().map(|s| s.to_string()).collect(),
+                    permanent_static_coordinates: static_coords
+                        .into_iter()
+                        .map(|s| s.to_string())
                         .collect(),
                     vocab_patches_count: manifest.vocab_patches.len(),
                     checkpoint_compatibility: manifest.checkpoint_compatibility,

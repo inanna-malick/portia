@@ -203,12 +203,7 @@ impl LiveSqlSessionDriver {
                 if !backend.is_read_only() {
                     backend.set_read_only(true)?;
                 }
-                if backend.opened_read_only() {
-                    None
-                } else {
-                    NonZeroUsize::new(backend.configured_max_write_rows())
-                        .map(|max_write_rows| SessionWritePolicy::ConfirmWrites { max_write_rows })
-                }
+                None
             }
             SessionWritePolicy::ConfirmWrites { max_write_rows }
             | SessionWritePolicy::YoloWrites { max_write_rows } => {
@@ -263,6 +258,9 @@ impl LiveSqlSessionDriver {
             }
             SessionWritePolicy::ConfirmWrites { max_write_rows }
             | SessionWritePolicy::YoloWrites { max_write_rows } => {
+                if self.configured_writable_policy.is_none() {
+                    bail!("ReadOnlySession: cannot escalate a session opened with SessionWritePolicy::ReadOnly to a writable policy");
+                }
                 self.backend.set_max_write_rows(max_write_rows.get())?;
                 self.backend.set_read_only(false)?;
                 self.write_policy = policy;
@@ -292,13 +290,17 @@ impl LiveSqlSessionDriver {
 
     pub fn set_max_write_rows(&mut self, max_write_rows: usize) -> Result<()> {
         let nz = NonZeroUsize::new(max_write_rows).ok_or(SessionPolicyError::ZeroMaxWriteRows)?;
+        let Some(prev_writable) = self.configured_writable_policy else {
+            bail!("ReadOnlySession: cannot set max_write_rows on a session opened with SessionWritePolicy::ReadOnly");
+        };
         self.backend.set_max_write_rows(nz.get())?;
-        self.configured_writable_policy = Some(match self.configured_writable_policy {
-            Some(SessionWritePolicy::YoloWrites { .. }) => {
+        self.configured_writable_policy = Some(match prev_writable {
+            SessionWritePolicy::YoloWrites { .. } => {
                 SessionWritePolicy::YoloWrites { max_write_rows: nz }
             }
-            Some(SessionWritePolicy::ConfirmWrites { .. } | SessionWritePolicy::ReadOnly)
-            | None => SessionWritePolicy::ConfirmWrites { max_write_rows: nz },
+            SessionWritePolicy::ConfirmWrites { .. } | SessionWritePolicy::ReadOnly => {
+                SessionWritePolicy::ConfirmWrites { max_write_rows: nz }
+            }
         });
         match self.write_policy {
             SessionWritePolicy::ReadOnly => {}
@@ -379,8 +381,7 @@ impl LiveSqlSessionDriver {
             self.set_write_policy(SessionWritePolicy::ReadOnly)
         } else {
             let Some(writable) = self.configured_writable_policy else {
-                self.backend.set_read_only(false)?;
-                bail!("ReadOnlyBackend: cannot clear read_only on a handle opened read-only");
+                bail!("ReadOnlySession: cannot clear read_only on a session opened with SessionWritePolicy::ReadOnly");
             };
             self.set_write_policy(writable)
         }

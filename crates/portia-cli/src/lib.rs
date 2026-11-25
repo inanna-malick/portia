@@ -23,9 +23,10 @@ pub use cli_commands::{
     run_inkling_patch_alcoves_from_d1_bundle, run_inkling_simulate_skeleton, session_subcommand,
     spawn_configured_worker, AlcovePatchReceipt, CartridgeFingerprintSummary,
     CartridgeManifestTopologyKind, Cli, Commands, D1AlcovePatchReceipt, ExportBankSelection,
-    FingerprintReceipt, InklingAlcoveCliSpec, InklingFullStackManifestSpec, InklingLabBackend,
-    InklingLayerRouterSpec, InklingManifestObligationSpec, InklingSubcommand, LineInputFrontend,
-    ReplCommand, SessionSubcommand, TokenizerPatchOutcome, WorkerRuntimeArgs,
+    FingerprintReceipt, InklingAlcoveCliSpec, InklingCompileInputSource,
+    InklingFullStackManifestSpec, InklingLabBackend, InklingLayerRouterSpec,
+    InklingManifestObligationSpec, InklingSubcommand, LineInputFrontend, ReplCommand,
+    SessionSubcommand, TokenizerPatchOutcome, WorkerRuntimeArgs,
 };
 #[cfg(feature = "tui")]
 pub use cli_commands::{execute_session_command, SessionRenderMode};

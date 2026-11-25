@@ -340,12 +340,15 @@ fn rpc_door_rejects_contradictory_open_and_resume_params_and_normalizes_pool_key
         }
     }
 
-    // 2. Bug #3: `session.resume` fails closed at the JSON-RPC door (`-32602`) on conflicting or empty actions:
+    // 2. `session.resume` fails closed at the JSON-RPC door (`-32602`) on conflicting, empty,
+    //    or invalid decision labels (`[witness]`):
     for invalid_resume in [
         json!({ "session_id": "s-1", "cancel": true, "decision": "ALLOW" }),
         json!({ "session_id": "s-1", "revise": "x", "reply": "y" }),
         json!({ "session_id": "s-1", "decision": "ALLOW", "choice": "DENY" }),
         json!({ "session_id": "s-1" }),
+        json!({ "session_id": "s-1", "selected_indices": [] }),
+        json!({ "session_id": "s-1", "decision": "BOGUS" }),
     ] {
         let resp =
             server.dispatch_rpc_request(json!(2), "session.resume", Some(invalid_resume.clone()));
@@ -359,6 +362,75 @@ fn rpc_door_rejects_contradictory_open_and_resume_params_and_normalizes_pool_key
             JsonRpcOutcome::Result(val) => {
                 panic!("expected invalid-params rejection on {invalid_resume}, got {val}");
             }
+        }
+    }
+
+    // 2b. `[control]`: witness-carrying `RpcMethodCall::parse_wire` accepts `index: 0` alongside
+    //     empty companion DTO containers (`selected_indices: []`, `reply: ""`) as `SelectSingleIndex(0)`,
+    //     and `revise: "use WHERE id = 5"` as `WriteConfirm(Revise("use WHERE id = 5"))`:
+    match RpcMethodCall::parse_wire(
+        "session.resume",
+        Some(json!({
+            "session_id": "s-1",
+            "index": 0,
+            "selected_indices": [],
+            "reply": ""
+        })),
+    ) {
+        Ok(RpcMethodCall::SessionResume {
+            session_id,
+            action,
+            max_turns,
+        }) => {
+            assert_eq!(session_id.as_str(), "s-1");
+            assert_eq!(
+                action,
+                portia_core::SessionResumeAction::SelectSingleIndex(0)
+            );
+            assert_eq!(max_turns, None);
+        }
+        _ => panic!("expected SessionResume(SelectSingleIndex(0))"),
+    }
+
+    match RpcMethodCall::parse_wire(
+        "session.resume",
+        Some(json!({
+            "session_id": "s-1",
+            "revise": "use WHERE id = 5"
+        })),
+    ) {
+        Ok(RpcMethodCall::SessionResume {
+            session_id,
+            action,
+            ..
+        }) => {
+            assert_eq!(session_id.as_str(), "s-1");
+            assert_eq!(
+                action,
+                portia_core::SessionResumeAction::WriteConfirm(
+                    portia_core::WriteConfirmReply::Revise("use WHERE id = 5".to_string())
+                )
+            );
+        }
+        _ => panic!("expected SessionResume(WriteConfirm(Revise(...)))"),
+    }
+
+    // Over `dispatch_rpc_request`, both `[control]` payloads pass `-32602` wire validation cleanly
+    // and reach domain session lookup (`JSONRPC_DOMAIN_ERROR` because `s-1` is not open on `server`):
+    for valid_control in [
+        json!({ "session_id": "s-1", "index": 0, "selected_indices": [], "reply": "" }),
+        json!({ "session_id": "s-1", "revise": "use WHERE id = 5" }),
+    ] {
+        let resp =
+            server.dispatch_rpc_request(json!(3), "session.resume", Some(valid_control.clone()));
+        match resp.outcome {
+            JsonRpcOutcome::Error(err) => {
+                assert_eq!(
+                    err.code, JSONRPC_DOMAIN_ERROR,
+                    "expected valid control {valid_control} to clear -32602 and reach domain lookup: {err:?}"
+                );
+            }
+            other => panic!("expected domain error on unopened s-1, got {other:?}"),
         }
     }
 
