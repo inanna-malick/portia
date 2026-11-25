@@ -638,6 +638,7 @@ def _write_unified_bundle_unlocked(
     mlp_in: torch.Tensor,
     resid_post: torch.Tensor,
     site_visits: Sequence[int] | torch.Tensor,
+    h_final: torch.Tensor | None = None,
     expert_fires: Sequence[ExpertFireRecord | Mapping[str, Any]] = (),
     attn_spans: Sequence[AttnSpanRecord | Mapping[str, Any]] = (),
     extra_metadata: Mapping[str, str] | None = None,
@@ -687,6 +688,16 @@ def _write_unified_bundle_unlocked(
         not torch.isfinite(mlp_in.float()).all() or not torch.isfinite(resid_post.float()).all()
     ):
         raise ValueError("mlp_in and resid_post must contain strictly finite values")
+
+    hf_tensor: torch.Tensor | None = None
+    if h_final is not None:
+        if h_final.ndim != 2 or tuple(int(x) for x in h_final.shape) != (n_anchors, hidden_size):
+            raise ValueError(
+                f"h_final shape {tuple(h_final.shape)} incompatible with (n_anchors={n_anchors}, hidden_size={hidden_size})"
+            )
+        if n_anchors > 0 and not torch.isfinite(h_final.float()).all():
+            raise ValueError("h_final must contain strictly finite values")
+        hf_tensor = h_final.detach().cpu().to(torch.bfloat16).contiguous()
 
     anchors_cols = {
         field.name: [row[field.name] for row in norm_anchors]
@@ -782,17 +793,21 @@ def _write_unified_bundle_unlocked(
         for k, v in extra_metadata.items():
             meta[str(k)] = str(v)
 
+    states_tensors: dict[str, torch.Tensor] = {
+        "mlp_in": mlp_in.detach().cpu().to(torch.bfloat16).contiguous(),
+        "resid_post": resid_post.detach().cpu().to(torch.bfloat16).contiguous(),
+        "site_visits": sv_tensor,
+    }
+    if hf_tensor is not None:
+        states_tensors["h_final"] = hf_tensor
+
     published = _publish_generation_unlocked(
         root_dir,
         n_anchors=n_anchors,
         anchors_table=anchors_table,
         ef_table=ef_table,
         as_table=as_table,
-        states_tensors={
-            "mlp_in": mlp_in.detach().cpu().to(torch.bfloat16).contiguous(),
-            "resid_post": resid_post.detach().cpu().to(torch.bfloat16).contiguous(),
-            "site_visits": sv_tensor,
-        },
+        states_tensors=states_tensors,
         states_metadata=meta,
     )
     validate_unified_bundle(root_dir)
@@ -806,6 +821,7 @@ def write_unified_bundle(
     mlp_in: torch.Tensor,
     resid_post: torch.Tensor,
     site_visits: Sequence[int] | torch.Tensor,
+    h_final: torch.Tensor | None = None,
     expert_fires: Sequence[ExpertFireRecord | Mapping[str, Any]] = (),
     attn_spans: Sequence[AttnSpanRecord | Mapping[str, Any]] = (),
     extra_metadata: Mapping[str, str] | None = None,
@@ -820,6 +836,7 @@ def write_unified_bundle(
             mlp_in=mlp_in,
             resid_post=resid_post,
             site_visits=site_visits,
+            h_final=h_final,
             expert_fires=expert_fires,
             attn_spans=attn_spans,
             extra_metadata=extra_metadata,
@@ -833,6 +850,7 @@ def append_to_unified_bundle(
     mlp_in: torch.Tensor | None = None,
     resid_post: torch.Tensor | None = None,
     site_visits: Sequence[int] | torch.Tensor | None = None,
+    h_final: torch.Tensor | None = None,
     expert_fires: Sequence[ExpertFireRecord | Mapping[str, Any]] = (),
     attn_spans: Sequence[AttnSpanRecord | Mapping[str, Any]] = (),
     hidden_size: int = DEFAULT_INKLING_HIDDEN_SIZE,
@@ -852,6 +870,7 @@ def append_to_unified_bundle(
         existing_mlp: torch.Tensor | None = None
         existing_res: torch.Tensor | None = None
         existing_sv: torch.Tensor | None = None
+        existing_hf: torch.Tensor | None = None
         existing_meta: dict[str, str] = {}
 
         if read_paths.anchors_parquet.is_file() and read_paths.anchors_parquet.stat().st_size > 0:
@@ -894,10 +913,13 @@ def append_to_unified_bundle(
 
         if states_candidate.is_file() and states_candidate.stat().st_size > 0:
             with safe_open(str(states_candidate), framework="pt", device="cpu") as sf:
+                sf_keys = set(sf.keys())
                 existing_meta = dict(sf.metadata() or {})
                 existing_sv = sf.get_tensor("site_visits").to(torch.int16).contiguous()
                 existing_mlp = sf.get_tensor("mlp_in").to(torch.bfloat16).contiguous()
                 existing_res = sf.get_tensor("resid_post").to(torch.bfloat16).contiguous()
+                if "h_final" in sf_keys:
+                    existing_hf = sf.get_tensor("h_final").to(torch.bfloat16).contiguous()
 
         n_existing = len(existing_rows)
         if existing_sv is not None:
@@ -1095,12 +1117,53 @@ def append_to_unified_bundle(
             for k, v in extra_metadata.items():
                 merged_meta[str(k)] = str(v)
 
+        total_hf: torch.Tensor | None = None
+        if mlp_in is not None or resid_post is not None:
+            if h_final is not None:
+                if h_final.ndim != 2 or tuple(int(x) for x in h_final.shape) != (n_appended, eff_d):
+                    raise ValueError(
+                        f"h_final shape {tuple(h_final.shape)} != ({n_appended}, {eff_d})"
+                    )
+                if n_appended > 0 and not torch.isfinite(h_final.float()).all():
+                    raise ValueError("h_final must contain strictly finite values")
+                new_hf = h_final.detach().cpu().to(torch.bfloat16).contiguous()
+                if n_existing == 0:
+                    total_hf = new_hf
+                elif existing_hf is not None:
+                    if existing_hf.ndim != 2 or tuple(int(existing_hf.shape[i]) for i in range(2)) != (n_existing, eff_d):
+                        raise ValueError(
+                            f"Pre-existing h_final shape {tuple(existing_hf.shape)} != ({n_existing}, {eff_d})"
+                        )
+                    total_hf = torch.cat([existing_hf, new_hf], dim=0)
+                else:
+                    total_hf = None
+            elif n_appended == 0 and existing_hf is not None:
+                if existing_hf.ndim != 2 or tuple(int(existing_hf.shape[i]) for i in range(2)) != (total_anchors, eff_d):
+                    raise ValueError(
+                        f"Pre-existing h_final shape {tuple(existing_hf.shape)} != ({total_anchors}, {eff_d})"
+                    )
+                total_hf = existing_hf
+        elif existing_hf is not None:
+            if existing_hf.ndim != 2 or int(existing_hf.shape[1]) != eff_d:
+                raise ValueError(
+                    f"Pre-existing h_final shape {tuple(existing_hf.shape)} incompatible with hidden_size={eff_d}"
+                )
+            if int(existing_hf.shape[0]) == total_anchors:
+                total_hf = existing_hf
+            elif int(existing_hf.shape[0]) > total_anchors:
+                raise ValueError(
+                    f"Pre-existing h_final row count {int(existing_hf.shape[0])} > target anchor count {total_anchors}"
+                )
+            else:
+                total_hf = None
+
         return _write_unified_bundle_unlocked(
             top_paths.bundle_dir,
             anchors=all_rows,
             mlp_in=total_mlp,
             resid_post=total_res,
             site_visits=sv_tensor,
+            h_final=total_hf,
             expert_fires=remapped_ef,
             attn_spans=remapped_as,
             extra_metadata=merged_meta,
@@ -1262,6 +1325,15 @@ def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
                 f"states.safetensors shape {mlp_shape} != (n_anchors={n_anchors}, n_sites={n_sites}, D)"
             )
         hidden_size = mlp_shape[2]
+        if "h_final" in keys:
+            hf_sl = sf.get_slice("h_final")
+            if hf_sl.get_dtype() != "BF16":
+                raise ValueError(f"states.safetensors h_final must be BF16, got {hf_sl.get_dtype()}")
+            hf_shape = tuple(int(x) for x in hf_sl.get_shape())
+            if hf_shape != (n_anchors, hidden_size):
+                raise ValueError(
+                    f"states.safetensors h_final shape {hf_shape} != (n_anchors={n_anchors}, hidden_size={hidden_size})"
+                )
 
     return {
         "n_anchors": n_anchors,

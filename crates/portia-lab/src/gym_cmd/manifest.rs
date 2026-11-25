@@ -712,12 +712,6 @@ pub fn load_gym_manifest_json(path: &Path) -> Result<DeepSweTaskManifest, GymMan
             path: path.display().to_string(),
             detail: err.to_string(),
         })?;
-    if manifest.split_sha256 != FROZEN_DEEPSWE_DEV30_SHA256 {
-        return Err(GymManifestError::Dev30SplitDigestMismatch {
-            expected: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
-            actual: manifest.split_sha256,
-        });
-    }
     if manifest.tasks.is_empty() {
         return Err(GymManifestError::EmptySuiteSelection {
             filter: "manifest.tasks".to_string(),
@@ -737,9 +731,11 @@ pub fn load_gym_manifest_json(path: &Path) -> Result<DeepSweTaskManifest, GymMan
                 detail: "duplicate task_id in manifest".to_string(),
             });
         }
+        let in_canonical_113 = super::partition::ALL_DEEPSWE_113_TASK_IDS
+            .contains(&task.task_id.as_str());
         let in_dev = vault.dev_task_ids.contains(&task.task_id);
         let in_blind = vault.blind_vault_task_ids.contains(&task.task_id);
-        if !in_dev && !in_blind {
+        if !in_canonical_113 || (!in_dev && !in_blind) {
             return Err(GymManifestError::InvalidTaskContract {
                 task_id: task.task_id.clone(),
                 detail: "task_id is not a member of canonical DeepSWE-113 (Dev-30 ∪ Blind-83)"
@@ -752,22 +748,28 @@ pub fn load_gym_manifest_json(path: &Path) -> Result<DeepSweTaskManifest, GymMan
         all_ids.push(task.task_id.clone());
     }
 
-    if manifest.tasks.len() == 30 {
-        let recomputed = compute_dev_split_sha256(&all_ids);
-        if recomputed != FROZEN_DEEPSWE_DEV30_SHA256 {
-            return Err(GymManifestError::Dev30SplitDigestMismatch {
-                expected: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
-                actual: recomputed,
-            });
-        }
-    } else if manifest.tasks.len() > 30 {
-        let recomputed_dev = compute_dev_split_sha256(&dev_ids_in_manifest);
-        if recomputed_dev != FROZEN_DEEPSWE_DEV30_SHA256 {
-            return Err(GymManifestError::Dev30SplitDigestMismatch {
-                expected: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
-                actual: recomputed_dev,
-            });
-        }
+    let exact_tasks_sha = compute_dev_split_sha256(&all_ids);
+    let all_in_dev = dev_ids_in_manifest.len() == manifest.tasks.len();
+    let split_valid = if manifest.tasks.len() <= 30 {
+        (manifest.split_sha256 == FROZEN_DEEPSWE_DEV30_SHA256 && all_in_dev)
+            || manifest.split_sha256 == exact_tasks_sha
+    } else {
+        (manifest.split_sha256 == FROZEN_DEEPSWE_DEV30_SHA256
+            && compute_dev_split_sha256(&dev_ids_in_manifest) == FROZEN_DEEPSWE_DEV30_SHA256)
+            || manifest.split_sha256 == exact_tasks_sha
+    };
+    if !split_valid {
+        let expected = if manifest.split_sha256 == FROZEN_DEEPSWE_DEV30_SHA256
+            && manifest.tasks.len() > 30
+        {
+            FROZEN_DEEPSWE_DEV30_SHA256.to_string()
+        } else {
+            exact_tasks_sha
+        };
+        return Err(GymManifestError::Dev30SplitDigestMismatch {
+            expected,
+            actual: manifest.split_sha256,
+        });
     }
 
     Ok(manifest)

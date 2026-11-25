@@ -781,11 +781,11 @@ impl D1StatesTensors {
         let sv_view = st
             .tensor("site_visits")
             .map_err(|e| bundle_io_err(path, format!("missing `site_visits`: {e}")))?;
-        if sv_view.dtype() != Dtype::I16 || sv_view.shape().len() != 1 || sv_view.shape()[0] == 0 {
+        if sv_view.dtype() != Dtype::I16 || sv_view.shape().len() != 1 {
             return Err(bundle_io_err(
                 path,
                 format!(
-                    "expected 1D non-empty I16 `site_visits`, got {:?} {:?}",
+                    "expected 1D I16 `site_visits`, got {:?} {:?}",
                     sv_view.dtype(),
                     sv_view.shape()
                 ),
@@ -3196,16 +3196,15 @@ pub fn append_or_upsert_d1_bundle(
         }
         total_mlp.extend_from_slice(&incoming_states.mlp_in_bf16);
         total_res.extend_from_slice(&incoming_states.resid_post_bf16);
-        match (&mut total_hf, &incoming_states.h_final_bf16) {
-            (Some(existing_hf), Some(new_hf)) => existing_hf.extend_from_slice(new_hf),
-            (Some(existing_hf), None) => {
-                existing_hf.resize(total_anchors * eff_d, bf16::ZERO);
+        total_hf = match (total_hf.take(), &incoming_states.h_final_bf16) {
+            (Some(mut existing_hf), Some(new_hf)) => {
+                existing_hf.extend_from_slice(new_hf);
+                Some(existing_hf)
             }
-            (None, Some(new_hf)) if n_existing == 0 => {
-                total_hf = Some(new_hf.clone());
-            }
-            _ => {}
-        }
+            (Some(existing_hf), None) if n_appended == 0 => Some(existing_hf),
+            (None, Some(new_hf)) if n_existing == 0 => Some(new_hf.clone()),
+            _ => None,
+        };
         for (k, v) in &incoming_states.extra_metadata {
             merged_meta.insert(k.clone(), v.clone());
         }
@@ -3213,10 +3212,10 @@ pub fn append_or_upsert_d1_bundle(
         // `states.safetensors` already holds all `total_anchors` rows (either an in-place
         // metadata upsert onto existing `anchor_id`s with `n_appended == 0` or row-for-row
         // pre-streamed `GymTraceDeck` states written turn-by-turn before `anchors.parquet` flush).
-        if let Some(ref mut hf) = total_hf {
+        if let Some(ref hf) = total_hf {
             let target_hf_elems = total_anchors * eff_d;
             if hf.len() < target_hf_elems {
-                hf.resize(target_hf_elems, bf16::ZERO);
+                total_hf = None;
             } else if hf.len() > target_hf_elems {
                 return Err(InklingCompilerError::DimensionMismatch {
                     context: "append_or_upsert_d1_bundle::prepopulated_h_final",
@@ -3535,16 +3534,9 @@ pub fn merge_episode_d1_bundle_into_root(
             ex_hf.extend_from_slice(&st_hf);
             Some(ex_hf)
         }
-        (Some(mut ex_hf), None) => {
-            ex_hf.resize(total_anchors * d, bf16::ZERO);
-            Some(ex_hf)
-        }
-        (None, Some(st_hf)) => {
-            let mut padded = vec![bf16::ZERO; n_existing * d];
-            padded.extend_from_slice(&st_hf);
-            Some(padded)
-        }
-        (None, None) => None,
+        (Some(ex_hf), None) if staged_states.n_anchors == 0 => Some(ex_hf),
+        (None, Some(st_hf)) if n_existing == 0 => Some(st_hf),
+        _ => None,
     };
 
     let mut merged_meta = existing_states.extra_metadata;

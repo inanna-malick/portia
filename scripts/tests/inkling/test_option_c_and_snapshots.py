@@ -400,12 +400,30 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
         self.assertGreater(assert_all_snapshot_tensors_on_cpu(snap_t0), 48)
         assert_cache_ring_and_conv_bounds(self, slot.cache, swa_limit=8)
 
-        # Clone `"default"` -> `"child_fork"` and verify `0` parent snapshots were copied onto child:
-        handle_inkling_worker_request(engine, {"op": "clone_kv_slot", "src_kv_slot": "default", "dst_kv_slot": "child_fork"})
-        self.assertEqual(len(engine._kv_slots["child_fork"].snapshots), 0)
-        self.assertEqual(len(engine._kv_slots["child_fork"].auto_snapshots), 0)
+        # [P0-1]: Same-role `clone_kv_slot` / `clone_kv_slot_with_role` retains compatible prefix
+        # snapshots (`snap.seq_len <= len(fresh_child.session_token_ids)`) on CPU RAM while omitting
+        # incompatible future/diverged snapshots:
+        incompat_snap = slot.snapshots.capture_detached_snapshot(slot, omit_kv=True)
+        incompat_snap.snapshot_id = "snap_future_incompat"
+        incompat_snap.seq_len = len(p0) + 5
+        incompat_snap.session_token_ids = (*p0, 91, 92, 93, 94, 95)
+        incompat_snap.session_token_banks = tuple(["Base"] * (len(p0) + 5))
+        slot.snapshots._snapshots["snap_future_incompat"] = incompat_snap
 
-        # Advance 6 more turns saving `snap_turn_1 .. snap_turn_6` so `snap_turn_0` is evicted from `max_snapshots=4`:
+        handle_inkling_worker_request(
+            engine, {"op": "clone_kv_slot", "src_kv_slot": "default", "dst_kv_slot": "child_fork"}
+        )
+        self.assertIn("snap_turn_0", engine._kv_slots["child_fork"].snapshots)
+        self.assertNotIn("snap_future_incompat", engine._kv_slots["child_fork"].snapshots)
+        self.assertGreaterEqual(len(engine._kv_slots["child_fork"].auto_snapshots), 1)
+        self.assertGreater(
+            assert_all_snapshot_tensors_on_cpu(engine._kv_slots["child_fork"].snapshots.get("snap_turn_0")),
+            48,
+        )
+        del slot.snapshots._snapshots["snap_future_incompat"]
+
+        # Advance 6 more turns saving `snap_turn_1 .. snap_turn_6` so `snap_turn_0` is evicted from `max_snapshots=4` on parent,
+        # while `child_fork` STILL holds its warm `"snap_turn_0"` copy!
         for turn_i in range(1, 7):
             handle_inkling_worker_request(
                 engine,
@@ -415,6 +433,22 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
         self.assertLessEqual(len(slot.snapshots), 4)
         self.assertLessEqual(len(slot.auto_snapshots), 2)
         self.assertNotIn("snap_turn_0", slot.snapshots)
+        self.assertIn("snap_turn_0", engine._kv_slots["child_fork"].snapshots)
+        child_warm_rep = handle_inkling_worker_request(
+            engine,
+            {
+                "op": "replay_from_snapshot",
+                "kv_slot": "child_fork",
+                "snapshot_id": "snap_turn_0",
+                "prefix_unchanged_tokens": len(p0),
+                "suffix_spans": [],
+            },
+        )
+        self.assertEqual(child_warm_rep["prefix_unchanged_tokens"], len(p0))
+        self.assertLess(
+            float((engine._kv_slots["child_fork"].last_logits - ref_logits_t0).abs().max().item()),
+            1e-6,
+        )
 
         # [R-2b]: Unverified `replay_from_snapshot` to evicted `"snap_turn_0"` (no `expected_prefix_sha256`)
         # MUST raise `snapshot_evicted_or_prefix_diverged` rather than trusting `len(session_token_ids)` alone!

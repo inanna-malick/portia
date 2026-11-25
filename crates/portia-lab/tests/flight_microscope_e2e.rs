@@ -311,6 +311,102 @@ impl WorkerTransport for SurgicalMockWorker {
         _capture: &CaptureRequest,
     ) -> RuntimeResult<GeneratedSpanOutcome> {
         let planned = self.turns.pop_front().expect("queued mock turn");
+        let streamed_aid = match spec.states_safetensors_out.as_deref() {
+            Some(st_path) if !spec.capture_anchor_kinds.is_empty() => {
+                use portia_compiler::inkling::{
+                    resolve_d1_bundle_read_paths, write_d1_bundle, D1AnchorRecord, D1StatesTensors,
+                };
+                let d = 64usize;
+                let n_kinds = spec.capture_anchor_kinds.len();
+                let mut mlp_add = Vec::with_capacity(n_kinds * d);
+                let mut res_add = Vec::with_capacity(n_kinds * d);
+                for k_i in 0..n_kinds {
+                    for c in 0..d {
+                        let v = planned.v41_cos + ((k_i * 7 + c) as f32) * 0.01;
+                        mlp_add.push(v);
+                        res_add.push(-v);
+                    }
+                }
+                let bdir = st_path.parent().unwrap_or_else(|| Path::new("."));
+                let read_st = resolve_d1_bundle_read_paths(bdir).states_safetensors;
+                let existing_st = if st_path.is_file()
+                    && std::fs::metadata(st_path).is_ok_and(|m| m.len() > 0)
+                {
+                    Some(st_path.to_path_buf())
+                } else if read_st.is_file()
+                    && std::fs::metadata(&read_st).is_ok_and(|m| m.len() > 0)
+                {
+                    Some(read_st)
+                } else {
+                    None
+                };
+                let (base_aid, next_states) = if let Some(ref ex_p) = existing_st {
+                    let mut prev =
+                        D1StatesTensors::read_from_safetensors_path(ex_p).expect("read prev st");
+                    if prev.site_visits.is_empty() {
+                        (
+                            0_i64,
+                            D1StatesTensors::from_f32_slices(
+                                vec![41_i16],
+                                n_kinds,
+                                d,
+                                &mlp_add,
+                                &res_add,
+                                None,
+                            )
+                            .expect("init st"),
+                        )
+                    } else {
+                        let base = prev.n_anchors as i64;
+                        let appended_st = D1StatesTensors::from_f32_slices(
+                            vec![41_i16],
+                            n_kinds,
+                            d,
+                            &mlp_add,
+                            &res_add,
+                            None,
+                        )
+                        .expect("append st");
+                        prev.mlp_in_bf16.extend(appended_st.mlp_in_bf16);
+                        prev.resid_post_bf16.extend(appended_st.resid_post_bf16);
+                        prev.n_anchors += n_kinds;
+                        (base, prev)
+                    }
+                } else {
+                    (
+                        0_i64,
+                        D1StatesTensors::from_f32_slices(
+                            vec![41_i16],
+                            n_kinds,
+                            d,
+                            &mlp_add,
+                            &res_add,
+                            None,
+                        )
+                        .expect("first st"),
+                    )
+                };
+                let tmp_b = tempfile::tempdir().expect("tmp st");
+                let dummy: Vec<D1AnchorRecord> = (0..next_states.n_anchors)
+                    .map(|idx| D1AnchorRecord {
+                        anchor_id: portia_core::AnchorId::new(idx as u64),
+                        run_id: "tmp".to_string(),
+                        task_id: "tmp".to_string(),
+                        habitat: "swe".to_string(),
+                        actor_id: "root".to_string(),
+                        ..D1AnchorRecord::default()
+                    })
+                    .collect();
+                let written =
+                    write_d1_bundle(tmp_b.path(), &dummy, &next_states, &[], &[]).expect("tmp st");
+                if let Some(parent) = st_path.parent() {
+                    std::fs::create_dir_all(parent).expect("mkdir st parent");
+                }
+                std::fs::copy(&written.states_safetensors, st_path).expect("stage st_path");
+                Some(base_aid)
+            }
+            _ => None,
+        };
         let mut out = Self::build_turn_output(
             &spec,
             planned.channel,
@@ -318,7 +414,7 @@ impl WorkerTransport for SurgicalMockWorker {
             planned.raw_payload,
             planned.v41_cos,
             planned.clause_masses,
-            None,
+            streamed_aid,
         );
         if !self.next_opcode_logits_13.is_empty() {
             out.opcode_logits_13 = std::mem::take(&mut self.next_opcode_logits_13);
@@ -824,21 +920,36 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     );
     assert!(deflate_rec.vault_anchors_parquet.is_file());
 
-    // 6. `xray --at t1 --include-gate1`: verify `P3 §1.3` reset-clean `cap_slot` (`0` `L..2L` duplication!)
-    //    and all 5 `.png` plates (`Cards 1..5`):
+    // 6. `xray --at t1`: verify `[witness]` `--include-gate1` fails closed on an unpatched stock
+    //    flight without a compiled cartridge manifest, while `[control]` stock X-ray (`Cards 1..4`)
+    //    verifies `P3 §1.3` reset-clean `cap_slot` (`0` `L..2L` duplication!) and renders 4 `.png` plates:
+    let gate1_err = xray_flight_at_turn(
+        &session.state,
+        None::<&mut SurgicalMockWorker>,
+        &sel_t1,
+        None,
+        true,
+        Some(&tmp.path().join("xray_gate1_unpatched")),
+    )
+    .expect_err("xray --include-gate1 without a mounted cartridge manifest must fail closed");
+    assert!(
+        gate1_err.to_string().contains("cartridge_manifest"),
+        "expected missing cartridge_manifest error, got {gate1_err}"
+    );
+
     let xray_rec = xray_flight_at_turn(
         &session.state,
         Some(&mut worker),
         &sel_t1,
         None,
-        true,
+        false,
         None,
     )
     .expect("xray_flight_at_turn");
     assert_eq!(
         xray_rec.cards.len(),
-        5,
-        "xray --include-gate1 must render Cards 1..4 + Card 5 Gate-1 plate"
+        4,
+        "stock flight xray without --include-gate1 must render Cards 1..4"
     );
     for card_path in &xray_rec.cards {
         let bytes = std::fs::read(card_path).expect("read rendered card png");
@@ -917,13 +1028,15 @@ f_tbl = pq.read_table(flight_bundle / "anchors.parquet")
 assert all(v is True for v in f_tbl.column("h0_pass").to_pylist()), f_tbl.column("h0_pass").to_pylist()
 
 v_tbl = pq.read_table(vault_bundle / "anchors.parquet")
-assert v_tbl.num_rows == 5, v_tbl.num_rows
+assert v_tbl.num_rows == 4, v_tbl.num_rows
 kinds = v_tbl.column("anchor_kind").to_pylist()
 pids = v_tbl.column("parent_anchor_id").to_pylist()
-assert kinds[0] == "cot_end_handoff" and pids[0] is None
-assert kinds[1:] == ["k_div"] * 4 and pids[1:] == [0, 0, 0, 0]
+roles = v_tbl.column("trajectory_role").to_pylist()
+assert kinds == ["k_div"] * 4, kinds
+assert pids == [None, None, None, None], pids
+assert roles == ["cf_sibling:0", "cf_sibling:1", "cf_sibling:2", "cf_sibling:3"], roles
 assert set(v_tbl.column("phenomenon_tag").to_pylist()) == {"mech:copy_head_overwrite"}
-assert set(v_tbl.column("h0_pass").to_pylist()[1:]) == {True, False}
+assert set(v_tbl.column("h0_pass").to_pylist()) == {True, False}
 "#;
     let py_out = Command::new(&py_bin)
         .args([

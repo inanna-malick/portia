@@ -1081,10 +1081,35 @@ class LiveInkling2LoopEngine:
                 else (self._stock_sidecar_bank if src.use_stock_overlay else None)
             )
             fresh_child = self._new_slot_state()
+            cloned_token_ids = list(src.session_token_ids)
+            if resolved_dst == resolved_src:
+                child_ids_tup = tuple(cloned_token_ids)
+                child_banks_tup = tuple(cloned_banks)
+                for src_store, dst_store in (
+                    (src.snapshots, fresh_child.snapshots),
+                    (src.auto_snapshots, fresh_child.auto_snapshots),
+                ):
+                    cloned_store = src_store.clone_store()
+                    dst_store.target_device = self.device
+                    for sid, snap in cloned_store._snapshots.items():
+                        if (
+                            snap.seq_len <= len(cloned_token_ids)
+                            and (
+                                not snap.session_token_ids
+                                or snap.session_token_ids[: snap.seq_len]
+                                == child_ids_tup[: snap.seq_len]
+                            )
+                            and (
+                                not snap.session_token_banks
+                                or snap.session_token_banks[: snap.seq_len]
+                                == child_banks_tup[: snap.seq_len]
+                            )
+                        ):
+                            dst_store._snapshots[sid] = snap
             self._kv_slots[dst_id] = _InklingKvSlotState(
                 cache=cloned_cache,
                 last_logits=src.last_logits.detach().clone() if src.last_logits is not None else None,
-                session_token_ids=list(src.session_token_ids),
+                session_token_ids=cloned_token_ids,
                 session_token_banks=cloned_banks,
                 role_bank=resolved_dst,
                 visit41_turn_history=[v.detach().clone() for v in src.visit41_turn_history],

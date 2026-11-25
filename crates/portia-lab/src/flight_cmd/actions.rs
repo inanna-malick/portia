@@ -194,27 +194,29 @@ pub fn ensure_materialized_d1_bundle_for_flight(
             None,
         )?;
     } else if !bundle_dir.join("anchors.parquet").is_file() {
-        let _ = append_d1_bundle_rows_json(
-            &bundle_dir,
-            &serde_json::json!({
-                "anchors": [{
-                    "anchor_id": 0,
-                    "run_id": state.flight_id,
-                    "task_id": state.target.task_id(),
-                    "arm": state.arm.as_str(),
-                    "habitat": "swe",
-                    "actor_id": "root",
-                    "role_stance": "coordinator",
-                    "turn_seq": 0,
-                    "anchor_kind": "turn_open_think",
-                    "tok_idx": 0,
-                    "channel": "rg",
-                    "bounced": false,
-                    "kv_tokens": 16,
-                }],
-                "upsert_existing_ids": true,
-            }),
-        )?;
+        let existing_read = portia_compiler::inkling::resolve_d1_bundle_read_paths(&bundle_dir);
+        let mut payload = serde_json::json!({
+            "anchors": [{
+                "anchor_id": 0,
+                "run_id": state.flight_id,
+                "task_id": state.target.task_id(),
+                "arm": state.arm.as_str(),
+                "habitat": "swe",
+                "actor_id": "root",
+                "role_stance": "coordinator",
+                "turn_seq": 0,
+                "anchor_kind": "turn_open_think",
+                "tok_idx": 0,
+                "channel": "rg",
+                "bounced": false,
+                "kv_tokens": 16,
+            }],
+            "upsert_existing_ids": true,
+        });
+        if !existing_read.states_safetensors.is_file() {
+            payload["site_visits"] = serde_json::json!([]);
+        }
+        let _ = append_d1_bundle_rows_json(&bundle_dir, &payload)?;
     }
     Ok(bundle_dir)
 }
@@ -599,6 +601,10 @@ async fn fork_deepswe_container_at_op(
             &mem_str,
             "--tmpfs",
             "/tests:ro,size=64k",
+            "--tmpfs",
+            "/solution:ro,size=64k",
+            "--tmpfs",
+            "/logs:ro,size=64k",
             "-w",
             &task.workdir,
             "-v",
@@ -836,6 +842,20 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
         child_deck
             .record_turn(&child_state.flight_id, inherited_rec)
             .await?;
+    }
+    if !child_state.turn_records.is_empty() {
+        let parent_read =
+            portia_compiler::inkling::resolve_d1_bundle_read_paths(&state.bundle_dir());
+        if parent_read.states_safetensors.is_file() {
+            let child_bdir = child_state.bundle_dir();
+            std::fs::create_dir_all(&child_bdir)?;
+            let child_st = child_bdir.join("states.safetensors");
+            std::fs::copy(&parent_read.states_safetensors, &child_st)?;
+            let _ = portia_compiler::inkling::d1_bundle::truncate_d1_states_safetensors_to_anchors(
+                &child_st,
+                child_state.turn_records.len(),
+            );
+        }
     }
     let _ = ensure_materialized_d1_bundle_for_flight(&child_state)?;
     child_state.save_atomic()?;

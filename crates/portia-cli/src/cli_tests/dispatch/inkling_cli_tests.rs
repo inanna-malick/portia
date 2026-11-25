@@ -277,12 +277,41 @@ fn inkling_cli_subcommands_verify_isa_patch_tokenizer_compile_manifest_and_patch
     )
     .expect("write manifest_spec.json");
 
+    // [witness M-2]: omitting `--allow-unverified-gate1` on a synthetic `--spec-json` fixture
+    // whose conformal Gate-1 CV is not certified (`n_bg = 8 -> 1/9 > 0.005`) MUST fail closed:
+    if let Commands::Inkling { action } = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "compile-manifest",
+        "--spec-json",
+        manifest_spec_path.to_str().expect("utf8"),
+        "--out-json",
+        manifest_out_path.to_str().expect("utf8"),
+    ])
+    .expect("parse compile-manifest without allow-unverified-gate1")
+    .command
+    {
+        let gate1_err = inkling_subcommand(action)
+            .expect_err("synthetic --spec-json without certified Gate-1 CV must fail closed");
+        let msg = format!("{gate1_err:#}");
+        assert!(
+            msg.contains("Gate-1") && msg.contains("allow-unverified-gate1"),
+            "expected Gate-1 fail-closed guidance on --spec-json, got: {msg}"
+        );
+    }
+    assert!(
+        !manifest_out_path.exists(),
+        "failing closed at Gate-1 must not write partial output manifest"
+    );
+
+    // [control M-2]: passing `--allow-unverified-gate1` permits compiling the synthetic smoke spec:
     let cli_compile = Cli::try_parse_from([
         "portia-cli",
         "inkling",
         "compile-manifest",
         "--spec-json",
         manifest_spec_path.to_str().expect("utf8"),
+        "--allow-unverified-gate1",
         "--out-json",
         manifest_out_path.to_str().expect("utf8"),
     ])
