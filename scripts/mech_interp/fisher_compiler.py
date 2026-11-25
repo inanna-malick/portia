@@ -63,22 +63,25 @@ def _resolve_final_norm_scale(geom: Dict[str, Any], d: int) -> torch.Tensor:
 
 
 def _find_portia_cli_binary(repo_root: Optional[Path] = None) -> Optional[Path]:
+    import shutil
+    from worker_common.checkpoint import candidate_cargo_target_dirs
+
     env_bin = os.environ.get("PORTIA_CLI_BIN")
     if repo_root is None and env_bin and Path(env_bin).is_file():
         return Path(env_bin)
     root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
-    search_roots = [root / "target"]
-    if repo_root is None and (env_target := os.environ.get("CARGO_TARGET_DIR")):
-        search_roots.append(Path(env_target))
+    search_roots = [root / "target"] if repo_root is not None else candidate_cargo_target_dirs(root)
     candidates = [
         t_root / rel
         for t_root in search_roots
         for rel in ("release/portia-cli", "debug/portia-cli")
         if (t_root / rel).is_file()
     ]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda p: p.stat().st_mtime)
+    if candidates:
+        return max(candidates, key=lambda p: p.stat().st_mtime)
+    if repo_root is None and (which_hit := shutil.which("portia-cli")):
+        return Path(which_hit)
+    return None
 
 
 def resolve_lowered_circuit_plan(

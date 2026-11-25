@@ -2,7 +2,10 @@
 //! worker launcher (`spawn_default`, `spawn_default_with_options`, `spawn_configured_worker`).
 
 use super::http_client::{ConfiguredWorkerClient, HttpInklingWorkerClient};
-use super::mount_state::{is_unpatched_base_cartridge_sentinel, MountedCartridgeState};
+use super::mount_state::{
+    is_unpatched_base_or_stock_sentinel, parse_cli_cartridge_request_spec,
+    resolve_effective_cartridge_request_spec, MountedCartridgeState,
+};
 use super::pipes::apply_runtime_ld_library_path;
 use super::StdioQwenWorkerClient;
 use crate::error::{Result, RuntimeError};
@@ -116,7 +119,7 @@ fn candidate_asset_roots() -> Vec<PathBuf> {
 
 #[must_use]
 pub fn resolve_explicit_cartridge_against_roots(explicit: &Path) -> PathBuf {
-    if is_unpatched_base_cartridge_sentinel(explicit) || explicit.is_file() || explicit.is_absolute()
+    if is_unpatched_base_or_stock_sentinel(explicit) || explicit.is_file() || explicit.is_absolute()
     {
         return explicit.to_path_buf();
     }
@@ -162,49 +165,61 @@ fn resolve_worker_cartridge_path_with_roots(
     let norm_opts = normalize_launch_options_family(options);
     let family = resolve_model_family(&normalized_model, norm_opts.model_family.as_deref())
         .map_err(RuntimeError::from_env_error)?;
-    let explicit = cartridge.map(Path::to_path_buf).or_else(|| {
-        std::env::var("PORTIA_CARTRIDGE_JSON")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| PathBuf::from(s.trim()))
-    });
-    if let Some(exp) = explicit {
-        if is_unpatched_base_cartridge_sentinel(&exp) || exp.is_file() {
-            return Ok(exp);
+    let effective_spec =
+        resolve_effective_cartridge_request_spec(&parse_cli_cartridge_request_spec(cartridge));
+    match effective_spec {
+        CartridgeRequestSpec::UnpatchedBase => Ok(PathBuf::from("none")),
+        CartridgeRequestSpec::ExplicitFile(exp) => {
+            if is_unpatched_base_or_stock_sentinel(&exp) {
+                return Ok(PathBuf::from("none"));
+            }
+            if exp.is_file() {
+                return Ok(exp);
+            }
+            if exp.is_relative() {
+                if let Some(found) = roots.iter().map(|r| r.join(&exp)).find(|p| p.is_file()) {
+                    return Ok(found);
+                }
+            }
+            Err(ModelIdentityError::missing_cartridge(
+                normalized_model,
+                family.as_deref(),
+                Some(&exp),
+            )
+            .into())
         }
-        if exp.is_relative() {
-            if let Some(found) = roots.iter().map(|r| r.join(&exp)).find(|p| p.is_file()) {
+        CartridgeRequestSpec::AutoDefaultForModel => {
+            if let Some(found) = default_cartridge_filename(family.as_deref()).and_then(|name| {
+                roots
+                    .iter()
+                    .map(|r| r.join("artifacts").join(name))
+                    .find(|p| p.is_file())
+            }) {
                 return Ok(found);
             }
+            if is_inkling_model_identifier(&normalized_model)
+                || family.as_deref().is_some_and(is_inkling_model_identifier)
+                || is_local_inkling_checkpoint_dir(Path::new(&normalized_model))
+            {
+                return Ok(PathBuf::from("none"));
+            }
+            Err(ModelIdentityError::missing_cartridge(normalized_model, family.as_deref(), None)
+                .into())
         }
-        return Err(ModelIdentityError::missing_cartridge(normalized_model, family.as_deref(), Some(&exp)).into());
     }
-    if let Some(found) = default_cartridge_filename(family.as_deref())
-        .and_then(|name| roots.iter().map(|r| r.join("artifacts").join(name)).find(|p| p.is_file()))
-    {
-        return Ok(found);
-    }
-    if is_inkling_model_identifier(&normalized_model)
-        || family.as_deref().is_some_and(is_inkling_model_identifier)
-        || is_local_inkling_checkpoint_dir(Path::new(&normalized_model))
-    {
-        return Ok(PathBuf::from("none"));
-    }
-    Err(ModelIdentityError::missing_cartridge(normalized_model, family.as_deref(), None).into())
 }
 
 #[must_use]
 pub fn resolve_default_cartridge_label_for_model(model: &str, cartridge: Option<&Path>) -> String {
-    if let Some(p) = cartridge {
-        if is_unpatched_base_cartridge_sentinel(p) {
-            return "none (Base W_0)".to_string();
-        }
-        return p.display().to_string();
+    match parse_cli_cartridge_request_spec(cartridge) {
+        CartridgeRequestSpec::UnpatchedBase => return "none (Base W_0)".to_string(),
+        CartridgeRequestSpec::ExplicitFile(p) => return p.display().to_string(),
+        CartridgeRequestSpec::AutoDefaultForModel => {}
     }
     if let Ok(env_cart) = std::env::var("PORTIA_CARTRIDGE_JSON") {
         let trimmed = env_cart.trim();
         if !trimmed.is_empty() {
-            if is_unpatched_base_cartridge_sentinel(Path::new(trimmed)) {
+            if is_unpatched_base_or_stock_sentinel(Path::new(trimmed)) {
                 return "none (Base W_0, env)".to_string();
             }
             return format!("{trimmed} (env)");
@@ -362,19 +377,20 @@ impl StdioQwenWorkerClient {
         options: &WorkerLaunchOptions,
     ) -> Result<Self> {
         let roots = candidate_asset_roots();
+        let norm_opts = normalize_launch_options_family(options);
         let preflight_cart =
-            resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, options)?;
+            resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, &norm_opts)?;
         let (provenance, manifest_mode_grammars, manifest_available_banks) =
-            inspect_runtime_provenance_and_site_manifest(model, &preflight_cart, options)?;
+            inspect_runtime_provenance_and_site_manifest(model, &preflight_cart, &norm_opts)?;
         ensure_pinned_worker_venv_if_needed();
         let (python_bin, args) = build_worker_argv_with_resolved(
             &roots,
             normalize_model_identifier(model),
             provenance.resolved_model_family.as_deref(),
             &preflight_cart,
-            options,
+            &norm_opts,
         );
-        let unpatched_base_trunk = is_unpatched_base_cartridge_sentinel(&preflight_cart);
+        let unpatched_base_trunk = is_unpatched_base_or_stock_sentinel(&preflight_cart);
         let mounted_cartridge = if unpatched_base_trunk {
             MountedCartridgeState::UnpatchedBaseTrunk
         } else {
@@ -389,7 +405,7 @@ impl StdioQwenWorkerClient {
             manifest_mode_grammars,
             provenance,
         )?;
-        if let Some(path) = &options.trace_jsonl {
+        if let Some(path) = &norm_opts.trace_jsonl {
             worker.set_trace_jsonl(path)?;
         }
         worker.handshake_runtime_metadata(model)?;
@@ -476,14 +492,19 @@ pub fn connect_configured_http_worker(
         } else {
             let _ = client.try_handshake_runtime_metadata(model)?;
         }
-        match cartridge {
-            Some(cart_path) => {
-                client.sync_cartridge_over_http(model, cart_path)?;
+        let effective_spec =
+            resolve_effective_cartridge_request_spec(&parse_cli_cartridge_request_spec(cartridge));
+        match &effective_spec {
+            CartridgeRequestSpec::UnpatchedBase => {
+                client.sync_cartridge_spec_over_http(model, &CartridgeRequestSpec::UnpatchedBase)?;
             }
-            None if is_inkling => {
-                client.sync_cartridge_over_http(model, Path::new("none"))?;
+            CartridgeRequestSpec::ExplicitFile(_) => {
+                client.sync_cartridge_spec_over_http(model, &effective_spec)?;
             }
-            None => {}
+            CartridgeRequestSpec::AutoDefaultForModel if is_inkling => {
+                client.sync_cartridge_spec_over_http(model, &CartridgeRequestSpec::UnpatchedBase)?;
+            }
+            CartridgeRequestSpec::AutoDefaultForModel => {}
         }
         client.trace_record(serde_json::json!({"event": "worker_ready"}))?;
         Ok(client)
@@ -504,7 +525,8 @@ pub fn connect_worker_from_specs(
     read_only: bool,
     options: &WorkerLaunchOptions,
 ) -> Result<ConfiguredWorkerClient> {
-    let cartridge = cartridge_req.as_sentinel_or_path();
+    let normalized_spec = parse_cli_cartridge_request_spec(cartridge_req.as_sentinel_or_path());
+    let cartridge = normalized_spec.as_sentinel_or_path();
     match endpoint {
         WorkerEndpointSpec::ResidentHttp(url) => {
             let http = connect_configured_http_worker(
@@ -547,7 +569,7 @@ pub fn spawn_configured_worker_any(
     read_only: bool,
     options: &WorkerLaunchOptions,
 ) -> Result<ConfiguredWorkerClient> {
-    let cartridge_req = CartridgeRequestSpec::from_optional_cli_path(cartridge);
+    let cartridge_req = parse_cli_cartridge_request_spec(cartridge);
     let endpoint = WorkerEndpointSpec::try_from_cli(worker_url, worker_cmd)?;
     connect_worker_from_specs(
         model,
@@ -604,8 +626,17 @@ pub fn spawn_configured_worker(
             let is_inkling = is_inkling_worker_model(model, options)?;
             let mut worker = StdioQwenWorkerClient::spawn_shell(custom_cmd)?;
             worker.provenance = startup_provenance.clone();
-            if let Some(cart_path) = cartridge {
-                worker.load_manifest_from_cartridge_path(cart_path)?;
+            let effective_spec = resolve_effective_cartridge_request_spec(
+                &parse_cli_cartridge_request_spec(cartridge),
+            );
+            match &effective_spec {
+                CartridgeRequestSpec::UnpatchedBase => {
+                    worker.load_manifest_from_cartridge_path(Path::new("none"))?;
+                }
+                CartridgeRequestSpec::ExplicitFile(cart_path) => {
+                    worker.load_manifest_from_cartridge_path(cart_path)?;
+                }
+                CartridgeRequestSpec::AutoDefaultForModel => {}
             }
             if let Some(path) = &options.trace_jsonl {
                 worker.set_trace_jsonl(path)?;
@@ -628,4 +659,377 @@ pub fn spawn_configured_worker(
         startup_trace("worker_initialization_failed", Some(error.to_string()))?;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stdio_client::hash_local_file_sha256;
+    use crate::stdio_client::mount_state::resolve_cartridge_request_spec_with_env;
+    use std::io::{BufRead, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: Option<&str>) -> Self {
+            let prev = std::env::var(key).ok();
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn write_sample_inkling_cartridge(path: &Path) -> String {
+        let w_down_orient: Vec<Vec<f64>> = (0..64)
+            .map(|r| if r % 2 == 0 { vec![0.15, 0.15] } else { vec![0.0, 0.0] })
+            .collect();
+        let cart_json = serde_json::json!({
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "base_intermediate_size": 32,
+            "widened_slots": 2,
+            "banks": {
+                "OrientTrunk": {
+                    "12@1": [{
+                        "slot_lo": 32,
+                        "slot_hi": 34,
+                        "w_gate": [vec![0.2f64; 64], vec![-0.2f64; 64]],
+                        "w_up": [vec![0.3f64; 64], vec![0.3f64; 64]],
+                        "w_down": w_down_orient,
+                        "pass_scale": [1.0, 1.0, 0.0]
+                    }]
+                }
+            }
+        });
+        std::fs::write(path, serde_json::to_vec_pretty(&cart_json).unwrap()).unwrap();
+        hash_local_file_sha256(path).unwrap().0
+    }
+
+    struct MockHttpWorkerHandle {
+        url: String,
+        reloads: Arc<Mutex<Vec<Option<String>>>>,
+        addr: std::net::SocketAddr,
+        join_handle: std::thread::JoinHandle<()>,
+    }
+
+    fn spawn_mock_http_worker(initial_mounted: bool) -> MockHttpWorkerHandle {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reloads: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let reloads_srv = Arc::clone(&reloads);
+        let blobs: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let cur_sha: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let cur_mounted = Arc::new(Mutex::new(initial_mounted));
+
+        let handle = std::thread::spawn(move || {
+            for stream_res in listener.incoming() {
+                let Ok(mut stream) = stream_res else {
+                    break;
+                };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let method = parts[0].to_string();
+                let path = parts[1].to_string();
+                let mut content_len = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 && reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                if path == "/shutdown" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                    break;
+                }
+                if let Some(sha) = path.strip_prefix("/blobs/") {
+                    match method.as_str() {
+                        "HEAD" => {
+                            let has = blobs.lock().unwrap().contains_key(sha);
+                            let resp = if has {
+                                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            } else {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            };
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        "PUT" => {
+                            blobs.lock().unwrap().insert(sha.to_string(), body);
+                            let resp = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"stored\":true}";
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                let out_json = match op {
+                    "runtime_metadata" => {
+                        let sha_now = cur_sha.lock().unwrap().clone();
+                        let mounted_now = *cur_mounted.lock().unwrap();
+                        serde_json::json!({
+                            "status": "runtime_metadata",
+                            "provenance": {
+                                "requested_model": "thinkingmachines/Inkling-2-Mini",
+                                "cartridge_mounted": mounted_now,
+                                "cartridge_sha256": sha_now,
+                            },
+                            "available_banks": if sha_now.is_some() { vec!["OrientTrunk"] } else { Vec::<&str>::new() }
+                        })
+                    }
+                    "reload_cartridge_bundle" => {
+                        let req_blob = val
+                            .get("cartridge_blob_sha256")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned);
+                        reloads_srv.lock().unwrap().push(req_blob.clone());
+                        *cur_mounted.lock().unwrap() = req_blob.is_some();
+                        *cur_sha.lock().unwrap() = req_blob.clone();
+                        serde_json::json!({
+                            "status": "runtime_metadata",
+                            "provenance": {
+                                "requested_model": "thinkingmachines/Inkling-2-Mini",
+                                "cartridge_mounted": req_blob.is_some(),
+                                "cartridge_sha256": req_blob,
+                            },
+                            "available_banks": if req_blob.is_some() { vec!["OrientTrunk"] } else { Vec::<&str>::new() }
+                        })
+                    }
+                    _ => serde_json::json!({"status": "error", "message": "unexpected op"}),
+                };
+                let out_str = out_json.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    out_str.len(),
+                    out_str
+                );
+                let _ = stream.write_all(http_resp.as_bytes());
+            }
+        });
+
+        MockHttpWorkerHandle {
+            url: format!("http://{addr}/rpc"),
+            reloads,
+            addr,
+            join_handle: handle,
+        }
+    }
+
+    #[test]
+    fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_across_stdio_and_http(
+    ) {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let cart_path = tmp.path().join("parity_cart.json");
+        let expected_sha = write_sample_inkling_cartridge(&cart_path);
+
+        // Pure unit check on `resolve_cartridge_request_spec_with_env`:
+        assert_eq!(
+            resolve_cartridge_request_spec_with_env(
+                &CartridgeRequestSpec::AutoDefaultForModel,
+                Some("none")
+            ),
+            CartridgeRequestSpec::UnpatchedBase
+        );
+        assert_eq!(
+            resolve_cartridge_request_spec_with_env(
+                &CartridgeRequestSpec::AutoDefaultForModel,
+                Some("stock")
+            ),
+            CartridgeRequestSpec::UnpatchedBase
+        );
+        assert_eq!(
+            resolve_cartridge_request_spec_with_env(
+                &CartridgeRequestSpec::AutoDefaultForModel,
+                Some(cart_path.to_str().unwrap())
+            ),
+            CartridgeRequestSpec::ExplicitFile(cart_path.clone())
+        );
+
+        // Verify `resolve_worker_argv_with_options` / `spawn_default_with_options` normalizes
+        // `options.model_family` alias (`"2b-base"` -> `"Qwen/Qwen3.5-2B-Base"`):
+        let alias_opts = WorkerLaunchOptions {
+            model_family: Some("2b-base".to_string()),
+            allow_cartridge_model_mismatch: false,
+            trace_jsonl: None,
+        };
+        {
+            let _env = EnvVarGuard::set("PORTIA_CARTRIDGE_JSON", Some("none"));
+            let (_py, argv) = resolve_worker_argv_with_options(
+                "Qwen/Qwen3.5-2B-Base",
+                None,
+                &alias_opts,
+            )
+            .unwrap();
+            let fam_idx = argv.iter().position(|a| a == "--model-family").unwrap();
+            assert_eq!(argv[fam_idx + 1], "Qwen/Qwen3.5-2B-Base");
+            let cart_idx = argv.iter().position(|a| a == "--cartridge-json").unwrap();
+            assert_eq!(argv[cart_idx + 1], "none");
+        }
+
+        // Start mock HTTP worker with `initial_mounted = false` to prove `UnpatchedBase` ALWAYS
+        // sends `ReloadCartridgeBundle(None)` even when remote `cartridge_mounted` was already false!
+        let MockHttpWorkerHandle {
+            url,
+            reloads,
+            addr,
+            join_handle: handle,
+        } = spawn_mock_http_worker(false);
+        let inkling_opts = WorkerLaunchOptions {
+            model_family: Some("inkling".to_string()),
+            allow_cartridge_model_mismatch: false,
+            trace_jsonl: None,
+        };
+        let shell_cmd = "python3 -u -c 'import json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get(\"op\") == \"runtime_metadata\":\n        print(json.dumps({\"status\":\"runtime_metadata\",\"provenance\":{\"requested_model\":\"thinkingmachines/Inkling-2-Mini\",\"cartridge_mounted\":False},\"available_banks\":[]}), flush=True)\n    else:\n        print(json.dumps({\"status\":\"ok\"}), flush=True)\n'";
+
+        // 1. Explicit `UnpatchedBase` (`--cartridge none`) sends `ReloadCartridgeBundle(None)` unconditionally:
+        {
+            let _env = EnvVarGuard::set("PORTIA_CARTRIDGE_JSON", None);
+            let http_none = connect_configured_http_worker(
+                "thinkingmachines/Inkling-2-Mini",
+                Some(Path::new("none")),
+                &url,
+                "none",
+                false,
+                &inkling_opts,
+            )
+            .unwrap();
+            assert!(http_none.mounted_cartridge().is_unpatched_base_trunk());
+            assert_eq!(reloads.lock().unwrap().as_slice(), &[None]);
+        }
+
+        // 2. `PORTIA_CARTRIDGE_JSON=/path/to/cart.json` under `AutoDefaultForModel` (`cartridge: None`)
+        //    resolves identically across Default Stdio argv, CustomShellStdio, and ResidentHttp:
+        {
+            let _env = EnvVarGuard::set("PORTIA_CARTRIDGE_JSON", cart_path.to_str());
+            let (_py, stdio_argv) = resolve_worker_argv_with_options(
+                "thinkingmachines/Inkling-2-Mini",
+                None,
+                &inkling_opts,
+            )
+            .unwrap();
+            let c_idx = stdio_argv
+                .iter()
+                .position(|a| a == "--cartridge-json")
+                .unwrap();
+            assert_eq!(Path::new(&stdio_argv[c_idx + 1]), cart_path.as_path());
+
+            let shell_worker = spawn_configured_worker(
+                "thinkingmachines/Inkling-2-Mini",
+                None,
+                Some(shell_cmd),
+                "env-cart",
+                false,
+                &inkling_opts,
+            )
+            .unwrap();
+            let http_worker = connect_configured_http_worker(
+                "thinkingmachines/Inkling-2-Mini",
+                None,
+                &url,
+                "env-cart",
+                false,
+                &inkling_opts,
+            )
+            .unwrap();
+            assert_eq!(
+                shell_worker.mounted_cartridge(),
+                http_worker.mounted_cartridge()
+            );
+            assert!(shell_worker.has_manifest_bank(CartridgeBank::OrientTrunk));
+            assert_eq!(
+                reloads.lock().unwrap().as_slice(),
+                &[None, Some(expected_sha.clone())]
+            );
+        }
+
+        // 3. `PORTIA_CARTRIDGE_JSON=none` and `PORTIA_CARTRIDGE_JSON=stock` under `AutoDefaultForModel`
+        //    resolve identically across Default Stdio argv, CustomShellStdio, and ResidentHttp (sending `ReloadCartridgeBundle(None)`):
+        for sentinel in ["none", "stock"] {
+            let _env = EnvVarGuard::set("PORTIA_CARTRIDGE_JSON", Some(sentinel));
+            let (_py, stdio_argv) = resolve_worker_argv_with_options(
+                "thinkingmachines/Inkling-2-Mini",
+                None,
+                &inkling_opts,
+            )
+            .unwrap();
+            let c_idx = stdio_argv
+                .iter()
+                .position(|a| a == "--cartridge-json")
+                .unwrap();
+            assert_eq!(stdio_argv[c_idx + 1], "none");
+
+            let shell_worker = spawn_configured_worker(
+                "thinkingmachines/Inkling-2-Mini",
+                None,
+                Some(shell_cmd),
+                sentinel,
+                false,
+                &inkling_opts,
+            )
+            .unwrap();
+            let http_worker = connect_configured_http_worker(
+                "thinkingmachines/Inkling-2-Mini",
+                None,
+                &url,
+                sentinel,
+                false,
+                &inkling_opts,
+            )
+            .unwrap();
+            assert!(shell_worker.mounted_cartridge().is_unpatched_base_trunk());
+            assert_eq!(
+                shell_worker.mounted_cartridge(),
+                http_worker.mounted_cartridge()
+            );
+        }
+        assert_eq!(
+            reloads.lock().unwrap().as_slice(),
+            &[None, Some(expected_sha), None, None]
+        );
+
+        if let Ok(mut stop_sock) = std::net::TcpStream::connect(addr) {
+            let _ = stop_sock.write_all(
+                b"POST /shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            );
+        }
+        let _ = handle.join();
+    }
 }

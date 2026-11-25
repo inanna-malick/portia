@@ -4,8 +4,8 @@
 
 use super::breakpoints::{evaluate_turn_breakpoint, FlightPauseReason};
 use crate::gym_cmd::{
-    visit41_site_coord, write_episode_anchors_parquet, DeepSweTaskSpec, ExoEpisodeRow, GymError,
-    GymTraceDeck, DEFAULT_VAULT_SPLIT_SEED,
+    write_episode_anchors_parquet, DeepSweTaskSpec, ExoEpisodeRow, GymError, GymTraceDeck,
+    DEFAULT_VAULT_SPLIT_SEED,
 };
 use crate::lab_cli::write_json_atomic_persist;
 use portia_core::coords::{ContainerId, GitCommitSha, GlobalStep, JjOpId};
@@ -15,28 +15,21 @@ use portia_core::exo::{
     SnapshotId, TmlReasoningEffort, WorkerEndpointSpec,
 };
 use portia_core::hylo::RoseTree;
-use portia_core::relay::protocol::InklingExoIsaProtocol;
-use portia_core::relay::RelayPhase;
 use portia_core::{
-    CartridgeBank, CoalgebraDomainEnv, CoreProtocolError, EpisodeObservation, KvPrefillDisposition,
-    PenOwner, PrefillSegmentKind,
+    CartridgeBank, CoreProtocolError, EpisodeObservation, KvPrefillDisposition, PenOwner,
+    PrefillSegmentKind,
 };
-use portia_exo::dom::TurnRecordNode;
-use portia_exo::sandbox::{execute_exo_tool_call, SealedCheckpoint};
+use portia_exo::sandbox::SealedCheckpoint;
 use portia_exo::scheduler::{
-    ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord, PenSpanWindow,
-    SchedulerRunReceipt,
+    ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord, SchedulerRunReceipt,
 };
 use portia_exo::{
-    advance, flatten_token_tape, normalize_exo_wire_body, parse_channel_payload,
-    pen_spans_to_replay_spans, ActorId, BashRequest, CommitRequest, ContextNode, ContextTree,
-    EditRequest, EscalateRequest, ExoEpisodeState, ExoEpistemicState, ExoForkKind, ExoRoleStance,
-    ExoToolCall, ExoToolOutcome, ExoTransitionEvent, FoldRequest, ForkBootMode, ForkRequest,
-    GuestExecPort, JjSandbox, LineSpanSpec, MsgParentRequest, MsgSubagentRequest, NonEmptyVec,
-    OwnedPathSet, PlainBpeEncoder, PythonRequest, ReadRequest, RespondRequest, RewindRequest,
-    RgRequest, SingleFileEdit, SubtaskSpec, TurnId, WorkspaceRelPath, WorktreePosture,
+    advance, flatten_token_tape, is_explicit_bash_verification_cmd,
+    is_explicit_python_verification_source, normalize_exo_wire_body, ContextNode, ContextTree,
+    ExoEpisodeState, ExoEpistemicState, ExoRoleStance, ExoToolCall, ExoToolOutcome,
+    ExoTransitionEvent, GuestExecPort, JjSandbox, PlainBpeEncoder, TurnId, WorktreePosture,
 };
-use portia_runtime::{CaptureRequest, CaptureValues, WorkerFatalError, WorkerTransport};
+use portia_runtime::{WorkerFatalError, WorkerTransport};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -467,16 +460,36 @@ fn outcome_to_transition_event_local(
             ExoToolCall::Edit(_) => ExoTransitionEvent::EditApplied {
                 tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
             },
-            ExoToolCall::Bash(_) => ExoTransitionEvent::BashCompleted {
-                exit_ok: outcome.command_succeeded(),
-                tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-            },
-            ExoToolCall::Python(_) => ExoTransitionEvent::PythonCompleted {
-                exit_ok: outcome.command_succeeded(),
-                tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-            },
+            ExoToolCall::Bash(req) => {
+                if is_explicit_bash_verification_cmd(&req.cmd) {
+                    ExoTransitionEvent::BashCompleted {
+                        exit_ok: outcome.command_succeeded(),
+                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                    }
+                } else {
+                    ExoTransitionEvent::ExploratoryBashCompleted {
+                        exit_ok: outcome.command_succeeded(),
+                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                    }
+                }
+            }
+            ExoToolCall::Python(req) => {
+                if is_explicit_python_verification_source(&req.source) {
+                    ExoTransitionEvent::PythonCompleted {
+                        exit_ok: outcome.command_succeeded(),
+                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                    }
+                } else {
+                    ExoTransitionEvent::ExploratoryPythonCompleted {
+                        exit_ok: outcome.command_succeeded(),
+                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                    }
+                }
+            }
             ExoToolCall::Fold(_) => ExoTransitionEvent::FoldCompleted {
                 remaining_collapsible_turns: collapsible_turns,
             },
@@ -577,6 +590,40 @@ pub async fn step_scheduler_with_flight_policy<P, W>(
     deadline: Option<tokio::time::Instant>,
     trace_deck: Option<&GymTraceDeck>,
     live_bundle_dir: Option<&Path>,
+) -> Result<SteppedFlightSlice, GymError>
+where
+    P: GuestExecPort,
+    W: WorkerTransport + ?Sized,
+{
+    step_scheduler_with_flight_policy_and_history(
+        scheduler,
+        worker,
+        episode_id,
+        task_id,
+        arm,
+        policy,
+        step_limit,
+        deadline,
+        trace_deck,
+        live_bundle_dir,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn step_scheduler_with_flight_policy_and_history<P, W>(
+    scheduler: &mut ActorScheduler<P>,
+    worker: &mut W,
+    episode_id: &str,
+    task_id: &str,
+    arm: D1ExperimentArm,
+    policy: &FlightBreakpointPolicy,
+    step_limit: Option<u32>,
+    deadline: Option<tokio::time::Instant>,
+    trace_deck: Option<&GymTraceDeck>,
+    live_bundle_dir: Option<&Path>,
+    prior_turn_history: &[ActorTurnStreamRecord],
 ) -> Result<SteppedFlightSlice, GymError>
 where
     P: GuestExecPort,
@@ -729,20 +776,44 @@ where
                 });
 
                 if pause_reason.is_none() {
-                    pause_reason = evaluate_turn_breakpoint(policy, &all_turns[..idx], rec);
+                    if prior_turn_history.is_empty() {
+                        pause_reason = evaluate_turn_breakpoint(policy, &all_turns[..idx], rec);
+                    } else {
+                        let mut full_hist =
+                            Vec::with_capacity(prior_turn_history.len() + idx);
+                        full_hist.extend_from_slice(prior_turn_history);
+                        full_hist.extend_from_slice(&all_turns[..idx]);
+                        pause_reason = evaluate_turn_breakpoint(policy, &full_hist, rec);
+                    }
                 }
             }
 
             if let Some(b_dir) = live_bundle_dir {
-                let _ = write_episode_anchors_parquet(
-                    b_dir,
-                    episode_id,
-                    task_id,
-                    arm,
-                    &[ExoAnchorKind::CotEndHandoff],
-                    scheduler.turn_records(),
-                    None,
-                )?;
+                if prior_turn_history.is_empty() {
+                    let _ = write_episode_anchors_parquet(
+                        b_dir,
+                        episode_id,
+                        task_id,
+                        arm,
+                        &[ExoAnchorKind::CotEndHandoff],
+                        scheduler.turn_records(),
+                        None,
+                    )?;
+                } else {
+                    let mut combined =
+                        Vec::with_capacity(prior_turn_history.len() + all_turns.len());
+                    combined.extend_from_slice(prior_turn_history);
+                    combined.extend_from_slice(all_turns);
+                    let _ = write_episode_anchors_parquet(
+                        b_dir,
+                        episode_id,
+                        task_id,
+                        arm,
+                        &[ExoAnchorKind::CotEndHandoff],
+                        &combined,
+                        None,
+                    )?;
+                }
             }
         }
 
@@ -772,92 +843,13 @@ where
     })
 }
 
-fn placeholder_call_for_bad_payload(channel: ExoChannel, raw_payload: &str) -> ExoToolCall {
-    match channel {
-        ExoChannel::Read => ExoToolCall::Read(ReadRequest {
-            spans: NonEmptyVec::singleton(LineSpanSpec {
-                path: WorkspaceRelPath::root_dot(),
-                lo: None,
-                hi: None,
-            }),
-        }),
-        ExoChannel::Rg => ExoToolCall::Rg(RgRequest {
-            pat: raw_payload.to_string(),
-            path: WorkspaceRelPath::root_dot(),
-            max_hits: 20,
-            offset: 0,
-            glob: None,
-            case_insensitive: false,
-            context_lines: 0,
-        }),
-        ExoChannel::Edit => ExoToolCall::Edit(EditRequest {
-            edits: NonEmptyVec::singleton(SingleFileEdit {
-                path: WorkspaceRelPath::root_dot(),
-                old: String::new(),
-                new: String::new(),
-                replace_all: false,
-            }),
-        }),
-        ExoChannel::Bash => ExoToolCall::Bash(BashRequest {
-            cmd: raw_payload.to_string(),
-            timeout_ms: None,
-        }),
-        ExoChannel::Python => ExoToolCall::Python(PythonRequest {
-            source: raw_payload.to_string(),
-            timeout_ms: None,
-        }),
-        ExoChannel::Fold => ExoToolCall::Fold(FoldRequest {
-            script: raw_payload.to_string(),
-        }),
-        ExoChannel::Commit => ExoToolCall::Commit(CommitRequest {
-            message: raw_payload.to_string(),
-            verify_cmd: NonEmptyVec::singleton("true".to_string()),
-        }),
-        ExoChannel::Rewind => ExoToolCall::Rewind(RewindRequest {
-            to_turn: TurnId(0),
-            lesson: raw_payload.to_string(),
-        }),
-        ExoChannel::Fork => ExoToolCall::Fork(ForkRequest {
-            kind: ExoForkKind::Subtasks,
-            subtasks: NonEmptyVec::singleton(SubtaskSpec {
-                name: "invalid".to_string(),
-                role_stance: ExoRoleStance::Implementer,
-                boot_mode: ForkBootMode::DoorwayFresh,
-                owned_paths: OwnedPathSet::Unrestricted,
-                contract: raw_payload.to_string(),
-            }),
-        }),
-        ExoChannel::MsgSubagent => ExoToolCall::MsgSubagent(MsgSubagentRequest {
-            to: NonEmptyVec::singleton(ActorId::root()),
-            directive: raw_payload.to_string(),
-            grant_paths: Vec::new(),
-        }),
-        ExoChannel::MsgParent => ExoToolCall::MsgParent(MsgParentRequest {
-            intent: raw_payload.to_string(),
-            symbol: None,
-            sig: None,
-            blocking: false,
-        }),
-        ExoChannel::Escalate => ExoToolCall::Escalate(EscalateRequest {
-            blocker: raw_payload.to_string(),
-            options: NonEmptyVec::singleton("abort".to_string()),
-        }),
-        ExoChannel::Respond => ExoToolCall::Respond(RespondRequest {
-            summary: raw_payload.to_string(),
-            changed_paths: Vec::new(),
-        }),
-    }
-}
-
-/// Warm non-destructive `flight resume` stepping directly over persisted [`ExoEpisodeState`] +
-/// `root_kv_slot` (`0` synthetic `## Prior Flight Turns` prompt stuffing, stable `kv_slot_prefix`,
-/// continuous `GlobalStep` & `TurnId`, and `100%` pre-resume `ContextTree` + `turn_records` preservation).
-///
-/// Ready to swap in 5 lines to `ActorScheduler::resume_persisted_root` + `sandbox.restore_checkpoints`
-/// at OctoMerge with Sister L2.
+/// Warm non-destructive `flight resume` stepping directly via [`JjSandbox::restore_checkpoints`] +
+/// [`ActorScheduler::resume_persisted_root`] + [`step_scheduler_with_flight_policy`] (`SingleTree`:
+/// `0` synthetic `## Prior Flight Turns` prompt stuffing, stable `kv_slot_prefix`, continuous
+/// `GlobalStep` & `TurnId`, and `100%` pre-resume `ContextTree` + `turn_records` preservation).
 pub async fn resume_root_episode_slice<P, W>(
     state: &mut FlightSessionState,
-    mut sandbox: JjSandbox<P>,
+    sandbox: JjSandbox<P>,
     worker: &mut W,
     bpe_encoder: Arc<dyn PlainBpeEncoder>,
     step_limit: Option<u32>,
@@ -867,479 +859,18 @@ where
     P: GuestExecPort,
     W: WorkerTransport + ?Sized,
 {
-    state.status = FlightStatusKind::Running;
-    let root_slot = state.root_kv_slot();
-    worker.select_kv_slot(root_slot.as_str());
-
-    let mut ep_state = state.persisted_root_state.clone().unwrap_or_else(|| {
-        let mut s = ExoEpisodeState::new(state.root_epistemic.clone(), state.root_context_tree.clone());
-        s.effort = state.effort;
-        s.apply_resource_profile(&state.resource_profile);
-        s
-    });
-    ep_state.effort = state.effort;
-    ep_state.apply_resource_profile(&state.resource_profile);
-
-    let mut slot_is_warm = warm_kv_already_live;
-    if slot_is_warm {
-        if let Some(post_snap) = state
-            .turn_checkpoints
-            .last()
-            .and_then(|c| c.post_turn_snapshot_id.clone())
-        {
-            let expected_toks = flatten_token_tape(&ep_state.context_tree).total_tokens;
-            match worker.replay_from_snapshot(post_snap, expected_toks, Vec::new(), None) {
-                Ok(_) => {}
-                Err(err)
-                    if err.downcast_ref::<WorkerFatalError>().is_some_and(|wfe| {
-                        matches!(wfe, WorkerFatalError::UnsupportedSpanRpc { .. })
-                    }) => {}
-                Err(_) => {
-                    slot_is_warm = false;
-                }
-            }
-        }
-    }
-    if !slot_is_warm {
-        worker.reset_session()?;
-        prefill_context_tree_spans(worker, &ep_state.context_tree)?;
-    }
-
-    // Inject optional operator `--directive` as a clean `<|message_user|>` `ContextNode::UserGoal` node
-    // (`0` synthetic `## Prior Flight Turns` prompt stuffing!):
-    if let Some(raw_directive) = state.pending_operator_directive.take() {
-        let cleaned = normalize_exo_wire_body(raw_directive.trim());
-        if !cleaned.is_empty() {
-            let dir_bpe = bpe_encoder.encode_plain(&cleaned).map_err(|e| {
-                GymError::ExoHarness(portia_exo::HarnessInternalError::Tokenizer {
-                    detail: e.to_string(),
-                })
-            })?;
-            let dir_tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::User, &dir_bpe);
-            let dir_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
-            worker.prefill_token_batches(
-                dir_bank,
-                PenOwner::HarnessPen,
-                &[dir_tokens.as_slice().to_vec()],
-                KvPrefillDisposition::AppendIntraTurnKv,
-            )?;
-            ep_state.context_tree.children.push(RoseTree {
-                label: ContextNode::UserGoal {
-                    wire_text: cleaned,
-                    tokens: dir_tokens,
-                    bank: dir_bank,
-                    post_goal_snapshot: None,
-                },
-                children: Vec::new(),
-            });
-        }
-    }
-
-    let turns_jl = state.turns_jsonl_path();
-    let sqlite_db = state.sqlite_db_path();
-    let trace_deck = GymTraceDeck::open(Some(&turns_jl), Some(&sqlite_db)).await?;
-    let started_unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
-    trace_deck
-        .begin_episode(&ExoEpisodeRow {
-            episode_id: state.flight_id.clone(),
-            task_id: state.target.task_id().to_string(),
-            model: state.model.clone(),
-            suite: state.arm.as_str().to_string(),
-            base_git_rev: state.target.base_git_rev().to_string(),
-            base_seed: state.seed,
-            started_unix_ms,
-            turns_executed: u32::try_from(state.turn_records.len()).unwrap_or(0),
-            final_posture: None,
-            reward: None,
-            verdict: None,
-        })
-        .await?;
-    let bundle_dir = state.bundle_dir();
-    let task_id = state.target.task_id().to_string();
-    let ceiling = state
-        .max_turns
-        .min(state.resource_profile.breakpoints.catastrophe_max_turns.max(1));
-
-    let mut executed_in_slice = 0u32;
-    let mut pause_reason: Option<FlightPauseReason> = None;
-    let mut root_terminal = false;
-    let v41_site = visit41_site_coord();
-
-    while (state.turn_records.len() as u32) < ceiling {
-        if let Some(limit) = step_limit {
-            if executed_in_slice >= limit {
-                pause_reason = Some(FlightPauseReason::StepSliceCompleted {
-                    executed_steps: executed_in_slice,
-                });
-                break;
-            }
-        }
-
-        let global_step_u32 = u32::try_from(state.turn_records.len()).unwrap_or(u32::MAX);
-        let global_step = GlobalStep::new(global_step_u32);
-        let next_actor_turn_u32 = state
-            .turn_records
-            .iter()
-            .filter(|r| r.actor_id == ActorId::root())
-            .map(|r| r.turn_id.0.saturating_add(1))
-            .max()
-            .unwrap_or(ep_state.epistemic.turns_elapsed);
-        ep_state.epistemic.turns_elapsed = ep_state.epistemic.turns_elapsed.max(next_actor_turn_u32);
-        let turn_id = TurnId(ep_state.epistemic.turns_elapsed);
-        let turn_usize = usize::try_from(turn_id.0).unwrap_or(0);
-
-        let pre_turn_episode_state = ep_state.clone();
-        let pre_digest = sandbox.tracked_tree_digest().await?;
-        let pre_snap = SnapshotId::new(format!("{root_slot}_pre_t{}", turn_id.0));
-        let post_snap = SnapshotId::new(format!("{root_slot}_post_t{}", turn_id.0));
-
-        let mut spec =
-            CoalgebraDomainEnv::<InklingExoIsaProtocol>::open_turn_spec(&ep_state, turn_usize)
-                .map_err(|e| portia_exo::HarnessInternalError::SchemaLowering {
-                    detail: e.to_string(),
-                })?;
-        let turn_seed = state.seed.wrapping_add(u64::from(global_step_u32));
-        spec.kv_slot = Some(root_slot.clone());
-        spec.save_pre_turn_snapshot = Some(pre_snap.clone());
-        spec.save_post_turn_snapshot = Some(post_snap.clone());
-        spec.sampling.seed = Some(turn_seed);
-        spec.capture_sites = vec![v41_site];
-        spec.capture_residual = true;
-        spec.capture_anchor_kinds = vec![ExoAnchorKind::CotEndHandoff];
-
-        let prefix_lo = flatten_token_tape(&ep_state.context_tree).total_tokens;
-        let capture_req = CaptureRequest {
-            layers: Vec::new(),
-            sites: vec![v41_site],
-            values: CaptureValues::PreMlpAndResidual,
-        };
-        let span_out = worker.generate_span(spec.clone(), &capture_req)?;
-        let v41_cos = span_out.v41_whitened_max_lag4_cos;
-        let clause_mass = span_out.l23_clause_attn_mass.clone();
-        let anchor_id_opt = span_out.visit41_anchor_id;
-
-        let completed = InklingExoIsaProtocol::finalize_span_output(
-            &worker.bank_resolution_policy(),
-            &spec,
-            span_out,
-        )
-        .map_err(portia_exo::HarnessInternalError::CoreProtocol)?;
-
-        let mut cursor_tok = prefix_lo;
-        let mut bank_spans = Vec::with_capacity(completed.spans.len());
-        let mut raw_span_tokens = Vec::new();
-        for s in &completed.spans {
-            let hi = cursor_tok.saturating_add(s.token_ids.len());
-            bank_spans.push(PenSpanWindow {
-                step_index: s.step_index,
-                phase: s.phase,
-                pen: s.pen,
-                producer_bank: s.producer_bank,
-                consumer_bank: s.consumer_bank,
-                token_lo: cursor_tok,
-                token_hi: hi,
-            });
-            raw_span_tokens.extend_from_slice(&s.token_ids);
-            cursor_tok = hi;
-        }
-        let action_tokens = FramedWireTokens::try_from_validated(raw_span_tokens.clone())
-            .map_err(portia_exo::HarnessInternalError::TokenFraming)?;
-
-        let (call_for_node, tool_outcome) =
-            match parse_channel_payload(completed.mode, &completed.action.raw_payload) {
-                Ok(parsed_call) => {
-                    let exec_res = match &parsed_call {
-                        ExoToolCall::Rewind(rw)
-                            if !sandbox.checkpoints().contains_key(&rw.to_turn)
-                                && state.persisted_jj_checkpoints.contains_key(&rw.to_turn) =>
-                        {
-                            let sealed = state.persisted_jj_checkpoints[&rw.to_turn].clone();
-                            sandbox.rewind_to_op(&sealed.tree_digest.jj_op_id).await?;
-                            let dig = sandbox.tracked_tree_digest().await?;
-                            state
-                                .persisted_jj_checkpoints
-                                .retain(|&t, _| t <= rw.to_turn);
-                            Ok(Ok(ExoToolOutcome::Ok {
-                                channel: ExoChannel::Rewind,
-                                rendered_wire_body: format!(
-                                    "[rewound to t{} commit={}]\nlesson: {}",
-                                    rw.to_turn.0, sealed.tree_digest.jj_commit_id, rw.lesson
-                                ),
-                                exit_code: None,
-                                tracked_tree_mutated: dig.jj_op_id != pre_digest.jj_op_id,
-                                tracked_diff_nonempty_vs_base: dig.non_empty_vs_base,
-                                verification_passed: dig.non_empty_vs_base
-                                    && dig.diff_sha256 == sealed.tree_digest.diff_sha256,
-                                touched_paths: Vec::new(),
-                            }))
-                        }
-                        _ => execute_exo_tool_call(&mut sandbox, turn_id, &parsed_call).await,
-                    };
-                    match exec_res? {
-                        Ok(ok_out) => (parsed_call, ok_out),
-                        Err(model_err) => (
-                            parsed_call,
-                            ExoToolOutcome::ModelError {
-                                channel: completed.mode,
-                                error: model_err,
-                            },
-                        ),
-                    }
-                }
-                Err(schema_err) => (
-                    placeholder_call_for_bad_payload(
-                        completed.mode,
-                        &completed.action.raw_payload,
-                    ),
-                    ExoToolOutcome::ModelError {
-                        channel: completed.mode,
-                        error: portia_exo::ModelVisibleToolError::InvalidToolJson {
-                            detail: schema_err.to_string(),
-                        },
-                    },
-                ),
-            };
-
-        for (&k, v) in sandbox.checkpoints() {
-            state.persisted_jj_checkpoints.insert(k, v.clone());
-        }
-
-        let kv_seq_after_action = cursor_tok;
-        let plate24b_body = tool_outcome.format_plate24b_payload(turn_id, kv_seq_after_action);
-        let obs_bpe = bpe_encoder.encode_plain(&plate24b_body).map_err(|e| {
-            GymError::ExoHarness(portia_exo::HarnessInternalError::Tokenizer {
-                detail: e.to_string(),
-            })
-        })?;
-        let obs_tokens = match &tool_outcome {
-            ExoToolOutcome::Ok { .. } => {
-                FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &obs_bpe)
-            }
-            ExoToolOutcome::ModelError { .. } => FramedWireTokens::frame_tool_error(&obs_bpe),
-        };
-        let obs_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
-
-        let has_retained_thinking = completed.spans.iter().any(|s| {
-            matches!(
-                s.phase,
-                RelayPhase::ThinkingBody
-                    | RelayPhase::PostModePrefill
-                    | RelayPhase::PlanBody
-                    | RelayPhase::PostThinkingPrefill
-            )
-        });
-        let retained_thinking_md = if has_retained_thinking {
-            let span_cot: String = completed
-                .spans
-                .iter()
-                .filter(|s| {
-                    matches!(
-                        s.phase,
-                        RelayPhase::ThinkingBody
-                            | RelayPhase::PostModePrefill
-                            | RelayPhase::PlanBody
-                    )
-                })
-                .map(|s| s.text.strip_suffix("<|end_message|>").unwrap_or(&s.text))
-                .collect();
-            Some(if span_cot.is_empty() {
-                completed.plan.clone()
-            } else {
-                span_cot
-            })
-        } else {
-            None
-        };
-        let action_bank = completed
-            .spans
-            .iter()
-            .find(|s| s.phase == RelayPhase::PayloadBody)
-            .and_then(|s| s.producer_bank)
-            .unwrap_or(CartridgeBank::ExoPayload(completed.mode));
-
-        let turn_node = TurnRecordNode {
-            turn_id,
-            pre_turn_snapshot: Some(pre_snap.clone()),
-            post_turn_snapshot: Some(post_snap.clone()),
-            retained_thinking_md,
-            raw_payload: completed.action.raw_payload.clone(),
-            call: call_for_node.clone(),
-            action_wire_text: if completed.full_wire_text.is_empty() {
-                completed.payload.clone()
-            } else {
-                completed.full_wire_text.clone()
-            },
-            action_tokens,
-            action_bank,
-            action_pen: PenOwner::PayloadPen,
-            action_spans: pen_spans_to_replay_spans(&completed.spans),
-            outcome: tool_outcome.clone(),
-            obs_wire_text: plate24b_body,
-            obs_tokens: obs_tokens.clone(),
-            obs_bank,
-        };
-        ep_state.context_tree.children.push(RoseTree {
-            label: ContextNode::TurnRecord(Box::new(turn_node)),
-            children: Vec::new(),
-        });
-
-        let sealed_cnt = u32::try_from(state.persisted_jj_checkpoints.len()).unwrap_or(0);
-        let collapsible_cnt = if matches!(call_for_node, ExoToolCall::Fold(_)) && tool_outcome.is_ok()
-        {
-            0
-        } else {
-            ep_state.epistemic.collapsible_turns.saturating_add(1)
-        };
-        let trans_ev = outcome_to_transition_event_local(
-            &call_for_node,
-            &tool_outcome,
-            sealed_cnt,
-            collapsible_cnt,
-        );
-        if let Ok(next_ep) = advance(ep_state.epistemic.clone(), &trans_ev) {
-            ep_state.epistemic = next_ep;
-        } else {
-            ep_state.epistemic.turns_elapsed = ep_state.epistemic.turns_elapsed.saturating_add(1);
-        }
-        ep_state.last_v41_whitened_max_lag4_cos = v41_cos;
-
-        let is_terminal = matches!(completed.mode, ExoChannel::Respond | ExoChannel::Escalate)
-            && tool_outcome.is_ok();
-        if is_terminal {
-            root_terminal = true;
-        } else {
-            if let Some(splice_req) =
-                CoalgebraDomainEnv::<InklingExoIsaProtocol>::take_pending_kv_splice(
-                    &mut ep_state,
-                    &tool_outcome,
-                )
-            {
-                worker.splice_kv_slot(
-                    splice_req.splice,
-                    splice_req.replacement_spans,
-                    splice_req.save_post_splice_snapshot,
-                )?;
-            } else if let Some(replay_req) =
-                CoalgebraDomainEnv::<InklingExoIsaProtocol>::take_pending_snapshot_replay(
-                    &mut ep_state,
-                    &tool_outcome,
-                )
-            {
-                worker.replay_from_snapshot(
-                    replay_req.snapshot_id,
-                    replay_req.prefix_unchanged_tokens,
-                    replay_req.suffix_spans,
-                    replay_req.save_post_replay_snapshot,
-                )?;
-            }
-            worker.prefill_token_batches(
-                obs_bank,
-                PenOwner::HarnessPen,
-                &[obs_tokens.as_slice().to_vec()],
-                KvPrefillDisposition::AppendIntraTurnKv,
-            )?;
-        }
-
-        let post_digest = sandbox.tracked_tree_digest().await?;
-        let rec = ActorTurnStreamRecord {
-            global_step: global_step.get(),
-            actor_id: ActorId::root(),
-            parent_actor_id: None,
-            turn_id,
-            role_stance: ep_state.epistemic.role_stance,
-            channel: completed.mode,
-            bank_spans,
-            pre_turn_jj_op_id: pre_digest.jj_op_id.clone(),
-            jj_op_id: post_digest.jj_op_id.clone(),
-            jj_commit_id: post_digest.jj_commit_id.clone(),
-            rng_seed: turn_seed,
-            posture_after: ep_state.epistemic.posture,
-            outcome_ok: tool_outcome.is_ok(),
-            deflation_spec_sha16: spec
-                .visit41_deflator
-                .as_ref()
-                .and_then(|d| d.spec_sha16.clone()),
-            visit41_anchor_id: anchor_id_opt,
-            v41_whitened_max_lag4_cos: v41_cos,
-            l23_clause_attn_mass: clause_mass,
-        };
-
-        trace_deck.record_turn(&state.flight_id, &rec).await?;
-        let history_len = state.turn_records.len();
-        let bp_hit = evaluate_turn_breakpoint(
-            &state.resource_profile.breakpoints,
-            &state.turn_records[..history_len],
-            &rec,
-        );
-
-        state.turn_records.push(rec);
-        state.turn_checkpoints.push(FlightTurnCheckpoint {
-            global_step,
-            turn_id,
-            actor_id: ActorId::root().as_str().to_string(),
-            role_stance: ep_state.epistemic.role_stance,
-            channel: completed.mode,
-            pre_turn_jj_op_id: parse_jj_op_id_lossless(&pre_digest.jj_op_id),
-            post_turn_jj_op_id: parse_jj_op_id_lossless(&post_digest.jj_op_id),
-            post_turn_jj_commit_id: parse_git_sha_lossless(&post_digest.jj_commit_id),
-            pre_turn_snapshot_id: Some(pre_snap),
-            post_turn_snapshot_id: Some(post_snap),
-            pre_turn_episode_state: Some(pre_turn_episode_state),
-            emitted_tokens: raw_span_tokens,
-            top5_coda_logits: synthesize_top5_opcode_logits(completed.mode),
-        });
-
-        executed_in_slice = executed_in_slice.saturating_add(1);
-        let _ = write_episode_anchors_parquet(
-            &bundle_dir,
-            &state.flight_id,
-            &task_id,
-            state.arm,
-            &[ExoAnchorKind::CotEndHandoff],
-            &state.turn_records,
-            None,
-        )?;
-
-        if root_terminal {
-            pause_reason = Some(FlightPauseReason::RootCompleted {
-                global_step: GlobalStep::new(u32::try_from(state.turn_records.len()).unwrap_or(0)),
-            });
-            break;
-        }
-        if let Some(hit) = bp_hit {
-            pause_reason = Some(hit);
-            break;
-        }
-    }
-
-    let resolved_reason = pause_reason.unwrap_or_else(|| {
-        let total = u32::try_from(state.turn_records.len()).unwrap_or(0);
-        if root_terminal {
-            FlightPauseReason::RootCompleted {
-                global_step: GlobalStep::new(total),
-            }
-        } else {
-            FlightPauseReason::TurnCeilingReached {
-                global_step: GlobalStep::new(total),
-                ceiling,
-            }
-        }
-    });
-
-    state.root_epistemic = ep_state.epistemic.clone();
-    state.root_context_tree = ep_state.context_tree.clone();
-    state.persisted_root_state = Some(ep_state);
-    state.last_pause_reason = Some(resolved_reason);
-    state.status = if root_terminal && !state.keep_warm {
-        FlightStatusKind::Stopped
-    } else {
-        FlightStatusKind::Paused
-    };
-    state.save_atomic()?;
-
-    Ok((sandbox, root_terminal))
+    let mut session = FlightSession::resume(
+        state.clone(),
+        sandbox,
+        worker,
+        bpe_encoder,
+        warm_kv_already_live,
+    )
+    .await?;
+    session.step_until_pause(worker, step_limit).await?;
+    let root_terminal = session.scheduler.is_root_terminal();
+    *state = session.state;
+    Ok((session.scheduler.into_sandbox(), root_terminal))
 }
 
 /// In-memory surgical `FlightSession` controller parameterized over any [`GuestExecPort`],
@@ -1479,6 +1010,155 @@ impl<P: GuestExecPort> FlightSession<P> {
         })
     }
 
+    /// Rehydrate a [`FlightSession`] from persisted [`FlightSessionState`] via
+    /// [`JjSandbox::restore_checkpoints`] + [`ActorScheduler::resume_persisted_root`].
+    pub async fn resume<W: WorkerTransport + ?Sized>(
+        mut state: FlightSessionState,
+        mut sandbox: JjSandbox<P>,
+        worker: &mut W,
+        bpe_encoder: Arc<dyn PlainBpeEncoder>,
+        warm_kv_already_live: bool,
+    ) -> Result<Self, GymError> {
+        state.resource_profile.validate().map_err(|e| {
+            GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                e.to_string(),
+            ))
+        })?;
+        std::fs::create_dir_all(&state.run_dir)?;
+        std::fs::create_dir_all(state.bundle_dir())?;
+
+        sandbox.restore_checkpoints(state.persisted_jj_checkpoints.clone());
+
+        let mut ep_state = state.persisted_root_state.clone().unwrap_or_else(|| {
+            let mut s =
+                ExoEpisodeState::new(state.root_epistemic.clone(), state.root_context_tree.clone());
+            s.effort = state.effort;
+            s.apply_resource_profile(&state.resource_profile);
+            s
+        });
+        ep_state.effort = state.effort;
+        ep_state.apply_resource_profile(&state.resource_profile);
+
+        let root_slot = state.root_kv_slot();
+        let mut slot_is_warm = warm_kv_already_live;
+        if slot_is_warm {
+            worker.select_kv_slot(root_slot.as_str());
+            if let Some(post_snap) = state
+                .turn_checkpoints
+                .last()
+                .and_then(|c| c.post_turn_snapshot_id.clone())
+            {
+                let expected_toks = flatten_token_tape(&ep_state.context_tree).total_tokens;
+                match worker.replay_from_snapshot(post_snap, expected_toks, Vec::new(), None) {
+                    Ok(_) => {}
+                    Err(err)
+                        if err.downcast_ref::<WorkerFatalError>().is_some_and(|wfe| {
+                            matches!(wfe, WorkerFatalError::UnsupportedSpanRpc { .. })
+                        }) => {}
+                    Err(_) => {
+                        slot_is_warm = false;
+                    }
+                }
+            }
+        }
+
+        // Inject optional operator `--directive` as a clean `<|message_user|>` `ContextNode::UserGoal`
+        // (`0` synthetic `## Prior Flight Turns` prompt stuffing!):
+        if let Some(raw_directive) = state.pending_operator_directive.take() {
+            let cleaned = normalize_exo_wire_body(raw_directive.trim());
+            if !cleaned.is_empty() {
+                let dir_bpe = bpe_encoder.encode_plain(&cleaned).map_err(|e| {
+                    GymError::ExoHarness(portia_exo::HarnessInternalError::Tokenizer {
+                        detail: e.to_string(),
+                    })
+                })?;
+                let dir_tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::User, &dir_bpe);
+                let dir_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
+                if slot_is_warm {
+                    worker.select_kv_slot(root_slot.as_str());
+                    worker.prefill_token_batches(
+                        dir_bank,
+                        PenOwner::HarnessPen,
+                        &[dir_tokens.as_slice().to_vec()],
+                        KvPrefillDisposition::AppendIntraTurnKv,
+                    )?;
+                }
+                ep_state.context_tree.children.push(RoseTree {
+                    label: ContextNode::UserGoal {
+                        wire_text: cleaned,
+                        tokens: dir_tokens,
+                        bank: dir_bank,
+                        post_goal_snapshot: None,
+                    },
+                    children: Vec::new(),
+                });
+            }
+        }
+
+        let ceiling = state
+            .max_turns
+            .min(state.resource_profile.breakpoints.catastrophe_max_turns.max(1));
+        let sched_cfg = ActorSchedulerConfig {
+            max_total_turns: ceiling,
+            kv_slot_prefix: Some(state.kv_slot_prefix.clone()),
+            capture_bundle_dir: Some(state.bundle_dir()),
+            capture_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
+            ..ActorSchedulerConfig::from_resource_profile(state.resource_profile.clone())
+        };
+        let prior_turns_executed = u32::try_from(state.turn_records.len()).unwrap_or(u32::MAX);
+
+        let turns_jl = state.turns_jsonl_path();
+        let sqlite_db = state.sqlite_db_path();
+        let trace_deck = GymTraceDeck::open(Some(&turns_jl), Some(&sqlite_db)).await?;
+        let started_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+        trace_deck
+            .begin_episode(&ExoEpisodeRow {
+                episode_id: state.flight_id.clone(),
+                task_id: state.target.task_id().to_string(),
+                model: state.model.clone(),
+                suite: state.arm.as_str().to_string(),
+                base_git_rev: state.target.base_git_rev().to_string(),
+                base_seed: state.seed,
+                started_unix_ms,
+                turns_executed: prior_turns_executed,
+                final_posture: None,
+                reward: None,
+                verdict: None,
+            })
+            .await?;
+
+        let scheduler = ActorScheduler::resume_persisted_root(
+            worker,
+            sandbox,
+            ep_state,
+            prior_turns_executed,
+            sched_cfg,
+            state.seed,
+            bpe_encoder,
+            slot_is_warm,
+        )
+        .await?
+        .with_deflation_vault_dir(&state.run_dir);
+
+        if let Some(root_node) = scheduler.node(&ActorNodeId::root()) {
+            state.root_epistemic = root_node.episode.epistemic.clone();
+            state.root_context_tree = root_node.episode.context_tree.clone();
+            state.persisted_root_state = Some(root_node.episode.clone());
+        }
+        state.persisted_jj_checkpoints = scheduler.sandbox().checkpoints().clone();
+        state.status = FlightStatusKind::Paused;
+        state.save_atomic()?;
+
+        Ok(Self {
+            state,
+            scheduler,
+            trace_deck,
+        })
+    }
+
     /// Advance the flight until a [`FlightBreakpointPolicy`] trigger fires, `step_limit` turns
     /// execute, or the root actor finishes.
     pub async fn step_until_pause<W: WorkerTransport + ?Sized>(
@@ -1489,8 +1169,16 @@ impl<P: GuestExecPort> FlightSession<P> {
         self.state.status = FlightStatusKind::Running;
         let bundle_dir = self.state.bundle_dir();
         let task_id = self.state.target.task_id().to_string();
+        let prev_sched_turns = self.scheduler.turn_records().len();
+        let pre_scheduler_history_len = self
+            .state
+            .turn_records
+            .len()
+            .saturating_sub(prev_sched_turns);
+        let prior_history: Vec<ActorTurnStreamRecord> =
+            self.state.turn_records[..pre_scheduler_history_len].to_vec();
 
-        let slice = step_scheduler_with_flight_policy(
+        let slice = step_scheduler_with_flight_policy_and_history(
             &mut self.scheduler,
             worker,
             &self.state.flight_id,
@@ -1501,10 +1189,15 @@ impl<P: GuestExecPort> FlightSession<P> {
             None,
             Some(&self.trace_deck),
             Some(&bundle_dir),
+            &prior_history,
         )
         .await?;
 
-        self.state.turn_records = slice.receipt.turn_records;
+        if slice.receipt.turn_records.len() > prev_sched_turns {
+            self.state
+                .turn_records
+                .extend_from_slice(&slice.receipt.turn_records[prev_sched_turns..]);
+        }
         self.state
             .turn_checkpoints
             .extend(slice.newly_recorded_checkpoints);

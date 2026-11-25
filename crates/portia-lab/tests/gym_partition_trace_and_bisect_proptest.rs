@@ -518,11 +518,12 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         ..GymRunConfig::default()
     };
 
+    let agent_task = task.agent_visible_spec();
     let (mut sandbox, receipt) = run_actor_scheduler_gym_episode(
         &mut worker,
         sandbox,
         "ep-trace-001",
-        &task,
+        &agent_task,
         &cfg,
         Arc::new(BytePlusOneBpeEncoder),
         Some(&deck),

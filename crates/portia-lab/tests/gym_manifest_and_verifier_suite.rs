@@ -1195,3 +1195,64 @@ fn static_bins_resolver_honors_cargo_target_dir_and_refreshes_rebuilt_musl_guest
         "stale staged `exo-static-bins/portia-exo-guest` must be refreshed when musl binary changes"
     );
 }
+
+#[test]
+fn task_spec_split_separates_agent_visible_spec_from_held_out_verifier_spec() {
+    let task = DeepSweTaskSpec {
+        task_id: "bandit-incremental-cache-control".to_string(),
+        task_image: "public.ecr.aws/deepswe/bandit-incremental-cache-control:v1.1".to_string(),
+        verifier_image: Some(
+            "portia-deepswe-verifier:bandit-incremental-cache-control-0123456789abcdef".to_string(),
+        ),
+        workdir: "/app".to_string(),
+        base_git_rev: Some("deadbeef01234567".to_string()),
+        instruction_markdown: "Fix incremental cache invalidation in bandit.".to_string(),
+        agent_timeout_secs: 3600,
+        verifier_timeout_secs: 900,
+        cpus: 2,
+        memory_mb: 8192,
+    };
+
+    let (agent_spec, verifier_spec) = task.split_agent_and_verifier();
+    assert_eq!(agent_spec.task_id, task.task_id);
+    assert_eq!(agent_spec.repo, "bandit");
+    assert_eq!(agent_spec.base_commit.as_deref(), Some("deadbeef01234567"));
+    assert_eq!(agent_spec.agent_image, task.task_image);
+    assert_eq!(agent_spec.user_prompt, task.instruction_markdown);
+
+    let agent_json = serde_json::to_value(&agent_spec).expect("serialize AgentVisibleTaskSpec");
+    let agent_obj = agent_json.as_object().expect("JSON object");
+    for forbidden_key in [
+        "verifier_image",
+        "tests_dir_sha16",
+        "verifier_timeout_secs",
+        "fail_to_pass",
+        "pass_to_pass",
+    ] {
+        assert!(
+            !agent_obj.contains_key(forbidden_key),
+            "AgentVisibleTaskSpec must omit held-out verifier key {forbidden_key:?}: {agent_json}"
+        );
+    }
+
+    assert_eq!(verifier_spec.task_id, task.task_id);
+    assert_eq!(verifier_spec.base_task_image, task.task_image);
+    assert_eq!(
+        verifier_spec.verifier_image.as_deref(),
+        Some("portia-deepswe-verifier:bandit-incremental-cache-control-0123456789abcdef")
+    );
+    assert_eq!(
+        verifier_spec.tests_dir_sha16.as_deref(),
+        Some("0123456789abcdef")
+    );
+    assert_eq!(verifier_spec.verifier_timeout_secs, 900);
+    let verifier_json =
+        serde_json::to_value(&verifier_spec).expect("serialize HeldOutVerifierSpec");
+    assert!(
+        !verifier_json
+            .as_object()
+            .expect("JSON object")
+            .contains_key("user_prompt"),
+        "HeldOutVerifierSpec must omit user_prompt: {verifier_json}"
+    );
+}

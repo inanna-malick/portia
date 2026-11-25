@@ -15,11 +15,11 @@ pub use workspace::{
 use crate::inspect::SessionContextLedger;
 use crate::server::{canonicalize_pool_model_id, SharedWorkerPool};
 use crate::types::{
-    CartridgeSelection, OpenSessionArgs, RpcServerCliArgs, SessionId, SessionOpenReceipt,
+    CartridgeRequestSpec, OpenSessionArgs, RpcServerCliArgs, SessionId, SessionOpenReceipt,
     SessionRunState, SessionRunStatus,
 };
 use anyhow::Result;
-use portia_core::{CartridgeRequestSpec, SessionWritePolicy};
+use portia_core::SessionWritePolicy;
 use portia_runtime::resolve_default_cartridge_label_for_model;
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_sql::{LiveSqlSessionDriver, SqlQueryBudget};
@@ -37,7 +37,7 @@ pub struct ManagedSqlSession {
     pub default_max_turns: usize,
     pub task_count: usize,
     pub needs_session_reset: bool,
-    pub cartridge_selection: CartridgeSelection,
+    pub cartridge_spec: CartridgeRequestSpec,
 }
 
 impl ManagedSqlSession {
@@ -89,13 +89,6 @@ impl ManagedSqlSession {
             .or_else(|| defaults.default_cartridge.clone());
         let cartridge_spec =
             CartridgeRequestSpec::from_optional_cli_path(cartridge_path_buf.as_deref());
-        let cartridge_selection = match &cartridge_spec {
-            CartridgeRequestSpec::AutoDefaultForModel => CartridgeSelection::DefaultForModel,
-            CartridgeRequestSpec::UnpatchedBase => CartridgeSelection::UnpatchedBase,
-            CartridgeRequestSpec::ExplicitFile(path) => {
-                CartridgeSelection::ExplicitManifest(path.clone())
-            }
-        };
         let cart_label = resolve_default_cartridge_label_for_model(
             &normalized_model,
             cartridge_spec.as_sentinel_or_path(),
@@ -127,7 +120,7 @@ impl ManagedSqlSession {
         let mut worker = worker_pool.acquire_session_worker(
             &session_id,
             &normalized_model,
-            &cartridge_selection,
+            &cartridge_spec,
             &ledger.cartridge_label,
             read_only,
             &effective_defaults,
@@ -169,7 +162,7 @@ impl ManagedSqlSession {
             default_max_turns: max_turns,
             task_count: 0,
             needs_session_reset: true,
-            cartridge_selection,
+            cartridge_spec,
         };
         Ok((session, receipt))
     }

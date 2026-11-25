@@ -5,10 +5,10 @@
 //! crashed/broken-pipe workers automatically (`G_Fault`) and reaping the OS subprocess as soon as
 //! the last session sharing that pool key closes.
 
-use crate::types::{CartridgeSelection, RpcServerCliArgs, SessionId};
+use crate::types::{CartridgeRequestSpec, RpcServerCliArgs, SessionId};
 use anyhow::Result;
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
-use portia_core::{CartridgeRequestSpec, ModelFamily};
+use portia_core::ModelFamily;
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_runtime::{
     resolve_explicit_cartridge_against_roots, spawn_configured_worker, StdioQwenWorkerClient,
@@ -99,17 +99,10 @@ impl WorkerPoolKey {
     #[must_use]
     pub fn resolve(
         raw_model: &str,
-        selection: &CartridgeSelection,
+        request_spec: &CartridgeRequestSpec,
         effective_defaults: &RpcServerCliArgs,
     ) -> Self {
-        let spec = match selection {
-            CartridgeSelection::DefaultForModel => CartridgeRequestSpec::AutoDefaultForModel,
-            CartridgeSelection::UnpatchedBase => CartridgeRequestSpec::UnpatchedBase,
-            CartridgeSelection::ExplicitManifest(path) => {
-                CartridgeRequestSpec::ExplicitFile(path.clone())
-            }
-        };
-        Self::resolve_from_spec(raw_model, &spec, effective_defaults)
+        Self::resolve_from_spec(raw_model, request_spec, effective_defaults)
     }
 }
 
@@ -132,12 +125,12 @@ impl SharedWorkerPool {
         &self,
         session_id: &SessionId,
         normalized_model: &str,
-        cartridge_selection: &CartridgeSelection,
+        cartridge_spec: &CartridgeRequestSpec,
         cartridge_label: &str,
         read_only: bool,
         effective_defaults: &RpcServerCliArgs,
     ) -> Result<SharedStdioWorkerHandle> {
-        let key = WorkerPoolKey::resolve(normalized_model, cartridge_selection, effective_defaults);
+        let key = WorkerPoolKey::resolve_from_spec(normalized_model, cartridge_spec, effective_defaults);
         let key_slot = {
             let mut map = self
                 .slots
@@ -180,21 +173,21 @@ impl SharedWorkerPool {
         };
         let mut worker = spawn_configured_worker(
             normalized_model,
-            cartridge_selection.as_optional_path(),
+            cartridge_spec.as_sentinel_or_path(),
             effective_defaults.worker_cmd.as_deref(),
             cartridge_label,
             read_only,
             &launch_opts,
         )?;
         if effective_defaults.worker_cmd.is_some() {
-            match cartridge_selection {
-                CartridgeSelection::UnpatchedBase => {
+            match cartridge_spec {
+                CartridgeRequestSpec::UnpatchedBase => {
                     worker.load_manifest_from_cartridge_path(Path::new("none"))?;
                 }
-                CartridgeSelection::ExplicitManifest(cart_path) => {
+                CartridgeRequestSpec::ExplicitFile(cart_path) => {
                     worker.load_manifest_from_cartridge_path(cart_path)?;
                 }
-                CartridgeSelection::DefaultForModel => {}
+                CartridgeRequestSpec::AutoDefaultForModel => {}
             }
         }
 

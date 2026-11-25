@@ -1,5 +1,6 @@
-//! Cartridge selection (`CartridgeSelection`), runtime mount state (`MountedCartridgeState`),
-//! manifest validation, and worker handshake provenance (`RuntimeProvenance`).
+//! Cartridge request normalization (`CartridgeRequestSpec`), runtime mount state
+//! (`MountedCartridgeState`), manifest validation, and worker handshake provenance
+//! (`RuntimeProvenance`).
 
 use super::pipes::load_manifest_mode_grammars_and_banks;
 use crate::error::Result;
@@ -7,49 +8,62 @@ pub use portia_compiler::model_identity::{
     is_unpatched_base_cartridge_sentinel, RuntimeProvenance,
 };
 use portia_core::relay::BankResolutionPolicy;
-use portia_core::CartridgeBank;
+use portia_core::{CartridgeBank, CartridgeRequestSpec};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// Explicit cartridge selection policy (`|Type| == |ValidStates|`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CartridgeSelection {
-    UnpatchedBase,
-    DefaultForModel,
-    ExplicitManifest(PathBuf),
+/// Return `true` when `cartridge` is an unpatched-base sentinel (`"none"` or `"stock"`, case-insensitive).
+#[must_use]
+pub fn is_unpatched_base_or_stock_sentinel(cartridge: &Path) -> bool {
+    is_unpatched_base_cartridge_sentinel(cartridge)
+        || cartridge
+            .to_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("stock"))
 }
 
-impl CartridgeSelection {
-    #[must_use]
-    pub fn from_optional_path(cartridge: Option<&Path>) -> Self {
-        match cartridge {
-            None => Self::DefaultForModel,
-            Some(p) if is_unpatched_base_cartridge_sentinel(p) => Self::UnpatchedBase,
-            Some(p) => Self::ExplicitManifest(p.to_path_buf()),
+/// Normalize an optional CLI/API `--cartridge` path into [`CartridgeRequestSpec`], mapping both
+/// `"none"` and `"stock"` sentinels to [`CartridgeRequestSpec::UnpatchedBase`].
+#[must_use]
+pub fn parse_cli_cartridge_request_spec(cartridge: Option<&Path>) -> CartridgeRequestSpec {
+    match cartridge {
+        None => CartridgeRequestSpec::AutoDefaultForModel,
+        Some(p) if is_unpatched_base_or_stock_sentinel(p) => CartridgeRequestSpec::UnpatchedBase,
+        Some(p) => CartridgeRequestSpec::ExplicitFile(p.to_path_buf()),
+    }
+}
+
+/// Pure resolver applying `PORTIA_CARTRIDGE_JSON` when `cli_spec` is
+/// [`CartridgeRequestSpec::AutoDefaultForModel`] (`"none"` / `"stock"` -> `UnpatchedBase`,
+/// `<path>` -> `ExplicitFile`).
+#[must_use]
+pub fn resolve_cartridge_request_spec_with_env(
+    cli_spec: &CartridgeRequestSpec,
+    env_cartridge_json: Option<&str>,
+) -> CartridgeRequestSpec {
+    match cli_spec {
+        CartridgeRequestSpec::UnpatchedBase => CartridgeRequestSpec::UnpatchedBase,
+        CartridgeRequestSpec::ExplicitFile(p) if is_unpatched_base_or_stock_sentinel(p) => {
+            CartridgeRequestSpec::UnpatchedBase
+        }
+        CartridgeRequestSpec::ExplicitFile(p) => CartridgeRequestSpec::ExplicitFile(p.clone()),
+        CartridgeRequestSpec::AutoDefaultForModel => {
+            if let Some(trimmed) = env_cartridge_json.map(str::trim).filter(|s| !s.is_empty()) {
+                parse_cli_cartridge_request_spec(Some(Path::new(trimmed)))
+            } else {
+                CartridgeRequestSpec::AutoDefaultForModel
+            }
         }
     }
+}
 
-    #[must_use]
-    pub fn from_optional_str(raw: Option<&str>) -> Self {
-        match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            None => Self::DefaultForModel,
-            Some(s) => Self::from_optional_path(Some(Path::new(s))),
-        }
-    }
-
-    #[must_use]
-    pub fn as_optional_path(&self) -> Option<&Path> {
-        match self {
-            Self::DefaultForModel => None,
-            Self::UnpatchedBase => Some(Path::new("none")),
-            Self::ExplicitManifest(p) => Some(p.as_path()),
-        }
-    }
-
-    #[must_use]
-    pub const fn is_unpatched_base(&self) -> bool {
-        matches!(self, Self::UnpatchedBase)
-    }
+/// Resolve effective [`CartridgeRequestSpec`] against the process `PORTIA_CARTRIDGE_JSON`
+/// environment variable when `cli_spec` is [`CartridgeRequestSpec::AutoDefaultForModel`].
+#[must_use]
+pub fn resolve_effective_cartridge_request_spec(
+    cli_spec: &CartridgeRequestSpec,
+) -> CartridgeRequestSpec {
+    let env_val = std::env::var("PORTIA_CARTRIDGE_JSON").ok();
+    resolve_cartridge_request_spec_with_env(cli_spec, env_val.as_deref())
 }
 
 /// Runtime cartridge mount state (`|Type| == |ValidStates|`).

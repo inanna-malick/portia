@@ -6,12 +6,13 @@
 use crate::session::breakpoint::AskBreakpointView;
 pub use crate::session::workspace::redact_db_url_credentials;
 use portia_core::relay::{CompletedRelayTurn, WireModeLabel};
+pub use portia_core::CartridgeRequestSpec;
 use portia_core::{
     LayerIndex, Mode, PenOwner, RouteTag, SessionPolicyError, SessionResumeAction,
     SessionWritePolicy,
 };
 pub use portia_runtime::{
-    CartridgeSelection, EpisodeMachine, MountedCartridgeState, SessionEvent, TurnCycleDetector,
+    EpisodeMachine, MountedCartridgeState, SessionEvent, TurnCycleDetector,
 };
 use portia_runtime::{MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS};
 use portia_sql::{

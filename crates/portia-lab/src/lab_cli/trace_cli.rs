@@ -12,10 +12,11 @@ use clap::Subcommand;
 use portia_compiler::model_identity::resolve_default_worker_python;
 use portia_core::exo::ParquetSafetensorsBundlePaths;
 use portia_exo::sandbox::{
-    GuestBashRequest, GuestOp, GuestOpReply, InProcessGuestPort, JjSandbox,
+    list_local_jj_op_log_ids, GuestBashRequest, GuestOp, GuestOpReply, InProcessGuestPort,
+    JjSandbox,
 };
 use portia_exo::scheduler::{estimate_charter_tokens, ActorTurnStreamRecord};
-use portia_exo::WorkspaceLease;
+use portia_exo::{ActorId, TurnId, WorkspaceLease};
 use serde::Deserialize;
 use sqlx::Row;
 use std::path::{Path, PathBuf};
@@ -536,7 +537,21 @@ fn resolve_replay_archive_path(
 }
 
 fn fallback_milestones_from_jj_op_log(ws_root: &Path) -> Vec<JjMilestoneNode> {
-    crate::host_vcs::list_jj_op_log_milestones(ws_root)
+    list_local_jj_op_log_ids(ws_root)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, op_id)| {
+            let op_str = op_id.as_str().to_owned();
+            JjMilestoneNode {
+                milestone_index: idx,
+                global_step: u32::try_from(idx).unwrap_or(0),
+                actor_id: ActorId::root(),
+                turn_id: TurnId(u32::try_from(idx).unwrap_or(0)),
+                jj_op_id: op_str.clone(),
+                jj_commit_id: op_str,
+            }
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -81,6 +81,22 @@ pub fn count_turn_records_in_tree(tree: &ContextTree) -> u32 {
     })
 }
 
+/// Compute the maximum `turn_id.0 + 1` across all nodes of `tree` (including nested subtrees).
+#[must_use]
+pub fn max_next_turn_id_in_tree(tree: &ContextTree) -> u32 {
+    tree.collapse_frames(|RoseFrame { label, children }| {
+        let own = match label {
+            ContextNode::TurnRecord(rec) => rec.turn_id.0.saturating_add(1),
+            ContextNode::RootSession
+            | ContextNode::Byte0System { .. }
+            | ContextNode::UserGoal { .. }
+            | ContextNode::FoldedSection { .. }
+            | ContextNode::PinnedFileExcerpt { .. } => 0,
+        };
+        children.into_iter().fold(own, u32::max)
+    })
+}
+
 /// Estimate BPE token count conservatively (`max(whitespace_words * 4 / 3, utf8_bytes / 4)`).
 #[must_use]
 pub fn estimate_charter_tokens(text: &str) -> usize {

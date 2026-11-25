@@ -358,6 +358,7 @@ class _InklingKvSlotState:
     bitmask_slot_idx: int = 0
     overlay_key: str | None = None
     sidecar_override: VisitStepSidecarBank | None = None
+    use_stock_overlay: bool = False
 
 
 def _parse_site_coord_item(raw: Any) -> LoopSiteKey:
@@ -698,16 +699,21 @@ class LiveInkling2LoopEngine:
                 if target_slot is not None:
                     target_slot.overlay_key = "stock"
                     target_slot.sidecar_override = self._stock_sidecar_bank
+                    target_slot.use_stock_overlay = True
+                    self._sync_slot_overlay_pins()
                 return self._stock_sidecar_bank
             if low in ("", "default", "mounted"):
                 if target_slot is not None:
                     target_slot.overlay_key = None
                     target_slot.sidecar_override = None
+                    target_slot.use_stock_overlay = False
+                    self._sync_slot_overlay_pins()
                 return self.sidecar_bank
             overlay_bank = self._load_or_cache_overlay_sidecar_bank(key)
             if target_slot is not None:
                 target_slot.overlay_key = key
                 target_slot.sidecar_override = overlay_bank
+                target_slot.use_stock_overlay = False
                 self._sync_slot_overlay_pins()
             return overlay_bank
 
@@ -1048,6 +1054,7 @@ class LiveInkling2LoopEngine:
                 bitmask_slot_idx=fresh_child.bitmask_slot_idx,
                 overlay_key=src.overlay_key,
                 sidecar_override=src.sidecar_override,
+                use_stock_overlay=src.use_stock_overlay,
             )
             return {
                 "status": "kv_slot_cloned",
@@ -1264,6 +1271,10 @@ class LiveInkling2LoopEngine:
         eff_slot.auto_snapshots.clear()
         eff_slot._pre_thinking_rollback_snap = None
         eff_slot.is_paged_to_cpu = False
+        eff_slot.overlay_key = None
+        eff_slot.sidecar_override = None
+        eff_slot.use_stock_overlay = False
+        self._sync_slot_overlay_pins()
         self.reset_task_execution_state(slot=eff_slot, slot_id=eff_id)
         self.active_bank = BASE_BANK
 
@@ -1278,6 +1289,9 @@ class LiveInkling2LoopEngine:
             slot.cache = None
             slot.last_logits = None
             slot.active_ll_matcher = None
+            slot.overlay_key = None
+            slot.sidecar_override = None
+            slot.use_stock_overlay = False
             slot.snapshots.clear()
             slot.auto_snapshots.clear()
             slot._pre_thinking_rollback_snap = None

@@ -13,9 +13,10 @@ pub use self::read_rg::{
     MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES,
 };
 pub use self::standalone_vcs::{
-    archive_vcs_replay_tar_gz, export_clean_workspace_patch, list_local_jj_op_log_ids,
-    preinit_reset_workspace, restore_local_jj_op_and_checkout, restore_vcs_replay_tar_gz,
-    sanitize_unified_git_patch, try_run_guest_one_shot_cli, EXIT_CODE_MISSING_JJ_DIR,
+    archive_vcs_replay_tar_gz, copy_dir_recursive_preserving_symlinks,
+    export_clean_workspace_patch, list_local_jj_op_log_ids, preinit_reset_workspace,
+    restore_local_jj_op_and_checkout, restore_vcs_replay_tar_gz, sanitize_unified_git_patch,
+    try_run_guest_one_shot_cli, EXIT_CODE_MISSING_JJ_DIR,
 };
 
 use self::edit::exec_edit_op;

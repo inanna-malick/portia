@@ -1152,37 +1152,69 @@ class SequenceHarvest:
     channel_by_anchor: list[str]
 
 
+def _parse_explicit_token_id_list(
+    raw_items: Sequence[Any],
+    vocab_eff: int,
+    source_repr: Any,
+) -> list[int]:
+    if isinstance(raw_items, (str, bytes)):
+        raise ValueError(f"Unsupported explicit token list in route_score_domain {source_repr!r}")
+    parsed: list[int] = []
+    for raw_item in raw_items:
+        if isinstance(raw_item, bool):
+            raise ValueError(f"Boolean token ID rejected in route_score_domain {source_repr!r}")
+        tid = int(raw_item)
+        if not 0 <= tid < vocab_eff or tid == 200_054:
+            raise ValueError(
+                f"Token ID {tid} out of valid range 0..{vocab_eff} (excluding 200054) in route_score_domain {source_repr!r}"
+            )
+        parsed.append(tid)
+    cand = sorted(set(parsed))
+    if not cand:
+        raise ValueError(
+            f"route_score_domain explicit token_ids requires >= 1 valid ID in 0..{vocab_eff}, got {source_repr!r}"
+        )
+    return cand
+
+
 def _resolve_route_score_domain(
     route_score_domain: Any,
     vocab_eff: int,
 ) -> tuple[str, list[int] | None]:
-    """Resolve `route_score_domain` (`'exo_13'`, `'exo_13_and_text'`, `'ordinary_vocab'`, `'full_vocab'`,
-    or explicit `token_ids`) for top-2 logit margin computation."""
+    """Resolve `route_score_domain` (`'exo_13'` / `'exo_isa_13'`, `'exo_13_and_text'`, `'ordinary_vocab'`,
+    `'full_vocab'`, `'post_sigmoid_128'`, `'tokens:1,2,3'`, or `{'token_ids': [...]}`) `1:1` with Rust `RouteScoreDomain`."""
     if route_score_domain is None:
         domain_str = "exo_13"
     elif isinstance(route_score_domain, str):
         domain_str = route_score_domain.strip().lower()
+        if domain_str.startswith("tokens:"):
+            parts = [p.strip() for p in domain_str[len("tokens:") :].split(",") if p.strip()]
+            if not parts:
+                raise ValueError(f"Empty ExplicitTokens CSV in route_score_domain {route_score_domain!r}")
+            csv_ids: list[int] = []
+            for part in parts:
+                try:
+                    csv_ids.append(int(part, 10))
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid integer token ID {part!r} in route_score_domain {route_score_domain!r}"
+                    ) from exc
+            return ("token_ids", _parse_explicit_token_id_list(csv_ids, vocab_eff, route_score_domain))
     elif isinstance(route_score_domain, Mapping):
         raw_ids = route_score_domain.get("token_ids")
+        if raw_ids is None and "explicit_tokens" in route_score_domain:
+            raw_ids = route_score_domain.get("explicit_tokens")
         if raw_ids is not None:
-            cand = sorted({int(t) for t in raw_ids if 0 <= int(t) < vocab_eff and int(t) != 200_054})
-            if len(cand) < 2:
-                raise ValueError(
-                    f"route_score_domain token_ids requires >= 2 valid IDs in 0..{vocab_eff}, got {raw_ids!r}"
-                )
-            return ("token_ids", cand)
+            if not isinstance(raw_ids, Sequence):
+                raise ValueError(f"Expected sequence for token_ids in route_score_domain {route_score_domain!r}")
+            return ("token_ids", _parse_explicit_token_id_list(raw_ids, vocab_eff, route_score_domain))
         domain_str = str(route_score_domain.get("kind") or route_score_domain.get("domain") or "").strip().lower()
-    elif isinstance(route_score_domain, Sequence):
-        cand = sorted({int(t) for t in route_score_domain if 0 <= int(t) < vocab_eff and int(t) != 200_054})
-        if len(cand) < 2:
-            raise ValueError(
-                f"route_score_domain sequence requires >= 2 valid IDs in 0..{vocab_eff}, got {route_score_domain!r}"
-            )
-        return ("token_ids", cand)
+    elif isinstance(route_score_domain, Sequence) and not isinstance(route_score_domain, (bytes, bytearray)):
+        return ("token_ids", _parse_explicit_token_id_list(route_score_domain, vocab_eff, route_score_domain))
     else:
         raise ValueError(f"Unsupported route_score_domain {route_score_domain!r}")
 
-    if domain_str in ("exo_13", "exo_channels"):
+    if domain_str in ("exo_13", "exo_isa_13", "exo_channels"):
         return ("exo_13", sorted({int(tid) for tid in _ID_TO_EXO_OP if 0 <= int(tid) < vocab_eff}))
     if domain_str in ("exo_13_and_text", "model_open"):
         cands = sorted(
@@ -1197,9 +1229,12 @@ def _resolve_route_score_domain(
         return ("ordinary_vocab", None)
     if domain_str == "full_vocab":
         return ("full_vocab", None)
+    if domain_str in ("post_sigmoid_128", "post_sigmoid128"):
+        return ("post_sigmoid_128", None)
     raise ValueError(
         f"Unsupported route_score_domain {route_score_domain!r}; "
-        "expected 'exo_13', 'exo_13_and_text', 'ordinary_vocab', 'full_vocab', or explicit token_ids"
+        "expected 'exo_13'/'exo_isa_13', 'exo_13_and_text', 'ordinary_vocab', 'full_vocab', "
+        "'post_sigmoid_128', 'tokens:...', or {'token_ids': [...]}"
     )
 
 
@@ -1334,13 +1369,20 @@ def capture_sequence_48_visits_zero_hooks(
             [None] * len(pos_list) if anchor_kinds is None else list(anchor_kinds)
         )
         ordinary_eff = min(INKLING_NATURAL_VOCAB_LIMIT, vocab_eff)
-        for row_logits, raw_kind in zip(anchor_logits, kind_iter):
+        router_rw_last = step_router_top[ordered_steps[-1]][1] if ordered_steps else None
+        for a_idx, (row_logits, raw_kind) in enumerate(zip(anchor_logits, kind_iter)):
             is_handoff = (
                 raw_kind is None
                 or normalize_anchor_kind(raw_kind) == AnchorKind.COT_END_HANDOFF.value
             )
             if domain_mode in ("exo_13", "exo_13_and_text") and not is_handoff:
                 margins.append(None)
+            elif domain_mode == "post_sigmoid_128":
+                if router_rw_last is not None and int(router_rw_last.shape[-1]) >= 2:
+                    rw_vals = torch.topk(router_rw_last[a_idx], k=2).values
+                    margins.append(float((rw_vals[0] - rw_vals[1]).item()))
+                else:
+                    margins.append(0.0)
             elif domain_ids is not None:
                 if len(domain_ids) >= 2:
                     op_vals = torch.topk(row_logits[domain_ids], k=2).values

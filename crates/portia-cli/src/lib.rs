@@ -63,9 +63,9 @@ pub use worker::{
     run_headless_epistemic_turn_sequence_into,
     run_headless_epistemic_turn_sequence_with_widget_into, run_headless_worker_session,
     run_headless_worker_session_into, run_headless_worker_session_with_widget_into,
-    run_live_worker_session, summarize_session_outcome, CartridgeSelection, MountedCartridgeState,
-    SessionEvent, SessionOutcomeStatus, SessionSummaryReceipt, StdioQwenWorkerClient,
-    WorkerRequest, WorkerResponse,
+    run_live_worker_session, summarize_session_outcome, MountedCartridgeState, SessionEvent,
+    SessionOutcomeStatus, SessionSummaryReceipt, StdioQwenWorkerClient, WorkerRequest,
+    WorkerResponse,
 };
 #[cfg(feature = "tui")]
 pub use worker::{

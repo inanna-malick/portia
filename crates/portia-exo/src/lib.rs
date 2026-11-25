@@ -43,18 +43,18 @@ pub use portia_core::exo::{
 };
 pub use portia_core::{ExoRoleStance, GitCommitSha, JjOpId};
 pub use sandbox::{
-    archive_vcs_replay_tar_gz, compute_repo_hash16, exo_control_root_for_repo,
-    export_clean_workspace_patch, list_local_jj_op_log_ids, preinit_reset_workspace,
-    restore_local_jj_op_and_checkout, restore_vcs_replay_tar_gz, sanitize_unified_git_patch,
-    ContainerGuestClient, ExecOutput, ExoToolExecResult, GuestEnvelope, GuestExecPort, GuestOp,
-    GuestOpReply, GuestReplyEnvelope, InProcessGuestPort, JjSandbox, ObservationBudgeter,
-    PythonReplOutput, SealedCheckpoint, TrackedTreeDigest, EXIT_CODE_MISSING_JJ_DIR,
-    GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES, MAX_OBSERVATION_BYTES,
+    archive_vcs_replay_tar_gz, compute_repo_hash16, copy_dir_recursive_preserving_symlinks,
+    exo_control_root_for_repo, export_clean_workspace_patch, list_local_jj_op_log_ids,
+    preinit_reset_workspace, restore_local_jj_op_and_checkout, restore_vcs_replay_tar_gz,
+    sanitize_unified_git_patch, ContainerGuestClient, ExecOutput, ExoToolExecResult, GuestEnvelope,
+    GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope, InProcessGuestPort, JjSandbox,
+    ObservationBudgeter, PythonReplOutput, SealedCheckpoint, TrackedTreeDigest,
+    EXIT_CODE_MISSING_JJ_DIR, GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES, MAX_OBSERVATION_BYTES,
     MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES, TRACKED_GIT_EXCLUDE_PATTERNS,
 };
 pub use scheduler::{
     build_cross_role_reprefill_spans, build_deflation_wire_spec_safetensors,
-    build_subagent_charter_with_bpe, extract_clause_token_spans,
+    build_subagent_charter_with_bpe, extract_clause_token_spans, max_next_turn_id_in_tree,
     persist_deflation_basis_safetensors, resolve_tokenizer_json_for_model,
     resolve_tokenizer_json_in_cache_root, ActorNodeId, ActorNodeState, ActorRunStatus,
     ActorScheduler, ActorSchedulerConfig, ActorTurnOutcome, ActorTurnStreamRecord,

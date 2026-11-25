@@ -23,7 +23,9 @@ pub use launch::{
     resolve_explicit_cartridge_against_roots, spawn_configured_worker, spawn_configured_worker_any,
 };
 pub use mount_state::{
-    is_unpatched_base_cartridge_sentinel, validate_explicit_cartridge_path, CartridgeSelection,
+    is_unpatched_base_cartridge_sentinel, is_unpatched_base_or_stock_sentinel,
+    parse_cli_cartridge_request_spec, resolve_cartridge_request_spec_with_env,
+    resolve_effective_cartridge_request_spec, validate_explicit_cartridge_path,
     MountedCartridgeState, RuntimeProvenance,
 };
 pub use pipes::{

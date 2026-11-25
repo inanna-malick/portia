@@ -124,8 +124,10 @@ def normalize_anchor_kind(raw: str) -> str:
 
 
 def normalize_arm_name(raw: str) -> str:
-    """Validate `arm` string against canonical `stock | sham | patch | exomonad` taxonomy."""
+    """Validate `arm` string strictly against `stock | sham | patch | exomonad` (`1:1` with `D1ExperimentArm::from_str`)."""
     val = str(raw).strip().lower()
+    if val == "exo_monad":
+        return "exomonad"
     if val not in VALID_ARMS:
         raise ValueError(f"Invalid arm {raw!r}; expected one of {VALID_ARMS}")
     return val
@@ -356,9 +358,8 @@ def _coerce_anchor_dict(rec: AnchorRecord | Mapping[str, Any]) -> dict[str, Any]
     run_id_val = raw.get("run_id")
     if run_id_val is None or str(run_id_val) == "":
         run_id_val = raw.get("episode_id") or "default"
-    arm_raw = str(raw.get("arm") or "stock")
-    if arm_raw.strip().lower() not in VALID_ARMS:
-        arm_raw = "stock" if "stock" in arm_raw.lower() else ("sham" if "sham" in arm_raw.lower() else ("patch" if "patch" in arm_raw.lower() else ("exomonad" if "exo" in arm_raw.lower() else arm_raw)))
+    raw_arm = raw.get("arm")
+    arm_raw = "stock" if raw_arm is None or str(raw_arm).strip() == "" else str(raw_arm)
     return {
         "anchor_id": aid,
         "parent_anchor_id": pid,

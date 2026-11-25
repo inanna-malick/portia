@@ -30,7 +30,7 @@ use portia_lab::{
     FROZEN_DEEPSWE_DEV30_SHA256, MAX_FLIGHT_CARD_TOKENS,
 };
 use portia_runtime::{
-    CaptureRequest, ConsumeTokenOutcome, GeneratedSpanOutcome, PrefillOutcome,
+    CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome, GeneratedSpanOutcome, PrefillOutcome,
     ReplayedSnapshotOutcome, Result as RuntimeResult, SampledTokenOutcome, Visit48SidecarOutcome,
     WorkerTransport,
 };
@@ -203,7 +203,30 @@ impl WorkerTransport for SurgicalMockWorker {
         self.cloned_slots
             .push((src_slot.to_string(), dst_slot.to_string()));
         self.slot_events.push(format!("clone:{src_slot}->{dst_slot}"));
-        Ok(true)
+        let existed = self.prefills_by_slot.contains_key(src_slot);
+        if existed && src_slot != dst_slot {
+            let seq_len = self.prefills_by_slot.get(src_slot).copied().unwrap_or(0);
+            self.prefills_by_slot.insert(dst_slot.to_string(), seq_len);
+        }
+        Ok(existed)
+    }
+
+    fn clone_kv_slot_with_role(
+        &mut self,
+        src_slot: &str,
+        dst_slot: &str,
+        _dst_role_bank: Option<CartridgeBank>,
+        _reprefill_spans: Vec<ReplaySuffixSpan>,
+    ) -> RuntimeResult<ClonedKvSlotOutcome> {
+        let existed = self.clone_kv_slot(src_slot, dst_slot)?;
+        let seq_len = self.prefills_by_slot.get(src_slot).copied().unwrap_or(0);
+        Ok(ClonedKvSlotOutcome {
+            src_kv_slot: src_slot.to_string(),
+            dst_kv_slot: dst_slot.to_string(),
+            existed,
+            reprefilled: false,
+            seq_len,
+        })
     }
 
     fn drop_kv_slot(&mut self, slot_id: &str) -> RuntimeResult<bool> {
@@ -227,14 +250,15 @@ impl WorkerTransport for SurgicalMockWorker {
         _bank: CartridgeBank,
         _pen: PenOwner,
         chunk: LotlNormalizedWireChunk,
-        _kv_disposition: KvPrefillDisposition,
+        kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
     ) -> RuntimeResult<PrefillOutcome> {
         let toks = byte_bpe(chunk.as_str());
-        *self
-            .prefills_by_slot
-            .entry(self.active_slot.clone())
-            .or_insert(0) += toks.len();
+        let entry = self.prefills_by_slot.entry(self.active_slot.clone()).or_insert(0);
+        if matches!(kv_disposition, KvPrefillDisposition::ResetSessionKv) {
+            *entry = 0;
+        }
+        *entry += toks.len();
         Ok(PrefillOutcome {
             token_ids: toks,
             ..PrefillOutcome::default()
@@ -246,13 +270,14 @@ impl WorkerTransport for SurgicalMockWorker {
         _bank: CartridgeBank,
         _pen: PenOwner,
         batches: &[Vec<u32>],
-        _kv_disposition: KvPrefillDisposition,
+        kv_disposition: KvPrefillDisposition,
     ) -> RuntimeResult<()> {
         let count: usize = batches.iter().map(Vec::len).sum();
-        *self
-            .prefills_by_slot
-            .entry(self.active_slot.clone())
-            .or_insert(0) += count;
+        let entry = self.prefills_by_slot.entry(self.active_slot.clone()).or_insert(0);
+        if matches!(kv_disposition, KvPrefillDisposition::ResetSessionKv) {
+            *entry = 0;
+        }
+        *entry += count;
         Ok(())
     }
 
@@ -1090,8 +1115,9 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
         D1RouteScoreDomain, D1StatesTensors,
     };
     use portia_core::{
-        AnchorExecVerdict, AnchorId, AnchorParent, D1AnchorKind, D1ExperimentArm, ExoAnchorKind,
-        ExoRoleStance, ExpertIndex, LayerIndex, TokenId, TokenOffset, VisitStepIndex,
+        AnchorId, AnchorParent, D1AnchorKind, D1ExperimentArm, EpisodeH0Verdict, ExoAnchorKind,
+        ExoRoleStance, ExpertIndex, LayerIndex, ProcessExitState, TokenId, TokenOffset,
+        VisitStepIndex, WorkspaceMutationState,
     };
     use portia_lab::{render_trace_subcommand, restore_jj_replay_archive, TraceSubcommand};
 
@@ -1114,17 +1140,14 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
             anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink),
             tok_idx: TokenOffset::new(8),
             channel: "rg".to_string(),
-            exec_verdict: AnchorExecVerdict::Executed {
-                exit_code: 0,
-                mutated: false,
-                h0_pass: None,
-            },
+            process_exit: ProcessExitState::Exited(0),
+            tree_mutation: WorkspaceMutationState::Unchanged,
+            episode_verdict: EpisodeH0Verdict::Pending,
             bounced: false,
             kv_tokens: 96,
             orient_entropy_nats: Some(0.35),
             opcode_margin_logits: Some(2.75),
             v41_whitened_max_lag4_cos: Some(0.22),
-            h0_pass: None,
             payload_preview: "rg parse_port".to_string(),
             obs_preview: "src/lib.rs:1".to_string(),
             actor_path: Some("root".to_string()),
@@ -1145,17 +1168,14 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
             anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff),
             tok_idx: TokenOffset::new(42),
             channel: "edit".to_string(),
-            exec_verdict: AnchorExecVerdict::Executed {
-                exit_code: 0,
-                mutated: true,
-                h0_pass: None,
-            },
+            process_exit: ProcessExitState::NotSubprocess,
+            tree_mutation: WorkspaceMutationState::Mutated,
+            episode_verdict: EpisodeH0Verdict::Pending,
             bounced: false,
             kv_tokens: 224,
             orient_entropy_nats: Some(0.18),
             opcode_margin_logits: Some(4.125),
             v41_whitened_max_lag4_cos: Some(0.992),
-            h0_pass: None,
             payload_preview: "edit src/lib.rs".to_string(),
             obs_preview: "applied 1 edit".to_string(),
             actor_path: Some("root".to_string()),
@@ -1589,7 +1609,7 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
     })
     .expect("edit json");
     let bash_verify = serde_json::to_string(&BashRequest {
-        cmd: "grep -qx fixed src/val.txt".to_string(),
+        cmd: "python3 -c \"assert open('src/val.txt').read().strip() == 'fixed'\"".to_string(),
         timeout_ms: Some(5_000),
     })
     .expect("bash verify json");

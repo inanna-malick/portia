@@ -3098,10 +3098,9 @@ fn aliases_and_documented_scripts_octomerge_divergences_are_explicitly_pinned() 
         .is_err()
     );
 
-    // 2. TODO(L-2): `scripts/inkling_lab/capture_runner.py:1185-1200` (`_resolve_route_score_domain`)
-    //    currently omits `"exo_isa_13"`, `"post_sigmoid_128"`, and `"tokens:..."` CSV strings that
-    //    `portia-core::RouteScoreDomain` (`lab_bridge.rs`) and `portia-lab` (`trace_deck.rs`,
-    //    `flight_microscope_e2e.rs`) emit. Pin exact current behavior until `scripts/` unlocks at OctoMerge.
+    // 2. `scripts/inkling_lab/capture_runner.py` (`_resolve_route_score_domain`) accepts
+    //    `"exo_isa_13"` alongside `"exo_13"`, `"post_sigmoid_128"`, `{"token_ids": [...]}` dicts,
+    //    and `"tokens:..."` CSV strings (`1:1` parity with `portia-core::RouteScoreDomain`).
     assert_eq!(
         "exo_isa_13".parse::<RouteScoreDomain>().unwrap(),
         RouteScoreDomain::Exo13
@@ -3111,24 +3110,48 @@ fn aliases_and_documented_scripts_octomerge_divergences_are_explicitly_pinned() 
         RouteScoreDomain::PostSigmoid128
     );
     assert!(
-        python_roundtrip_json("raw_capture_runner_route_domain", r#""exo_isa_13""#).is_err(),
-        "TODO(L-2): flip assertion to is_ok() once capture_runner.py:1185 accepts 'exo_isa_13'"
+        python_roundtrip_json("raw_capture_runner_route_domain", r#""exo_isa_13""#).is_ok(),
+        "capture_runner._resolve_route_score_domain must accept 'exo_isa_13'"
     );
     assert!(
-        python_roundtrip_json("raw_capture_runner_route_domain", r#""post_sigmoid_128""#).is_err(),
-        "TODO(L-2): flip assertion to is_ok() once capture_runner.py:1199 accepts 'post_sigmoid_128'"
+        python_roundtrip_json("raw_capture_runner_route_domain", r#""post_sigmoid_128""#).is_ok(),
+        "capture_runner._resolve_route_score_domain must accept 'post_sigmoid_128'"
+    );
+    assert!(
+        python_roundtrip_json(
+            "raw_capture_runner_route_domain",
+            r#""tokens:200050,200051""#
+        )
+        .is_ok(),
+        "capture_runner._resolve_route_score_domain must accept 'tokens:...' CSV strings"
+    );
+    assert!(
+        python_roundtrip_json(
+            "raw_capture_runner_route_domain",
+            r#"{"token_ids":[200050,200051]}"#
+        )
+        .is_ok(),
+        "capture_runner._resolve_route_score_domain must accept token_ids dict wire form"
+    );
+    assert!(
+        python_roundtrip_json("raw_capture_runner_route_domain", r#""tokens:""#).is_err(),
+        "empty 'tokens:' CSV must fail closed"
     );
 
-    // 3. TODO(L-2): `scripts/inkling_lab/bundle_io.py:361` (`_coerce_anchor_dict`) currently
-    //    substring-coerces unrecognized strings containing `"stock"` / `"patch"` / `"exo"`
-    //    (e.g. `"stockpile"` -> `"stock"`) instead of delegating strictly to `normalize_arm_name`
-    //    (with exact `"exo_monad"` -> `"exomonad"` alias).
+    // 3. `scripts/inkling_lab/bundle_io.py` (`_coerce_anchor_dict` / `normalize_arm_name`) enforces
+    //    strict `{"stock", "sham", "patch", "exomonad"}` + `"exo_monad"` -> `"exomonad"` parity with
+    //    `D1ExperimentArm::from_str` and rejects substring traps (`"stockpile"`, `"non_stock"`, `"unpatched"`).
     assert!("stockpile".parse::<D1ExperimentArm>().is_err());
     assert!(python_roundtrip_json("d1_experiment_arm", r#""stockpile""#).is_err());
+    assert!(
+        python_roundtrip_json("raw_bundle_io_coerce_arm", r#""stockpile""#).is_err(),
+        "bundle_io._coerce_anchor_dict must reject 'stockpile' instead of substring-coercing to 'stock'"
+    );
+    assert!(python_roundtrip_json("raw_bundle_io_coerce_arm", r#""non_stock""#).is_err());
+    assert!(python_roundtrip_json("raw_bundle_io_coerce_arm", r#""unpatched""#).is_err());
     assert_eq!(
-        python_roundtrip_json("raw_bundle_io_coerce_arm", r#""stockpile""#).unwrap(),
-        r#""stock""#,
-        "TODO(L-2): flip to is_err() once bundle_io.py:361 drops substring arm coercion"
+        python_roundtrip_json("raw_bundle_io_coerce_arm", r#""exo_monad""#).unwrap(),
+        r#""exomonad""#
     );
 
     assert!(

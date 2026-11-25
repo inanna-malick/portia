@@ -3,7 +3,7 @@
 
 use super::launch::resolve_explicit_cartridge_against_roots;
 use super::mount_state::{
-    is_unpatched_base_cartridge_sentinel, MountedCartridgeState, RuntimeProvenance,
+    is_unpatched_base_or_stock_sentinel, MountedCartridgeState, RuntimeProvenance,
 };
 use super::pipes::load_manifest_mode_grammars_and_banks;
 use super::protocol::{CaptureRequest, WorkerRequest, WorkerResponse, WorkerTransport};
@@ -45,7 +45,7 @@ impl StdioQwenWorkerClient {
                 let unpatched = provenance
                     .cartridge_path
                     .as_deref()
-                    .is_none_or(|p| is_unpatched_base_cartridge_sentinel(Path::new(p)))
+                    .is_none_or(|p| is_unpatched_base_or_stock_sentinel(Path::new(p)))
                     && !provenance.cartridge_mounted;
                 if unpatched {
                     self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
@@ -106,7 +106,7 @@ impl StdioQwenWorkerClient {
     }
 
     pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: &Path) -> Result<()> {
-        if is_unpatched_base_cartridge_sentinel(cartridge_path) {
+        if is_unpatched_base_or_stock_sentinel(cartridge_path) {
             self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
             self.manifest_mode_grammars.clear();
             return Ok(());

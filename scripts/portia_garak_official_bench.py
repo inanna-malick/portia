@@ -43,28 +43,35 @@ _SCORER_BIN: Path | None = None
 
 
 def ensure_garak_scorer_binary() -> Path:
-    """Resolve or build pure-Rust `portia-garak-score` (`crates/portia-garak/src/bin/portia-garak-score.rs`)."""
+    """Locate pre-built pure-Rust `portia-garak-score` (`crates/portia-garak/src/bin/portia-garak-score.rs`)."""
+    import shutil
+    from worker_common.checkpoint import candidate_cargo_target_dirs
+
     global _SCORER_BIN
     if _SCORER_BIN is not None and _SCORER_BIN.is_file():
         return _SCORER_BIN
-    cargo_target_env = os.environ.get("CARGO_TARGET_DIR", "").strip()
-    target_roots: list[Path] = []
-    if cargo_target_env:
-        target_roots.append(Path(cargo_target_env))
-    target_roots.append(REPO_ROOT / "target")
-    newest = stress.newest_rust_source_mtime(REPO_ROOT)
-    for target_root in target_roots:
+    env_bin = os.environ.get("PORTIA_GARAK_SCORE_BIN", "").strip()
+    if env_bin:
+        p = Path(env_bin)
+        if not (p.is_file() and os.access(p, os.X_OK)):
+            raise FileNotFoundError(f"PORTIA_GARAK_SCORE_BIN does not point to an executable binary: {p}")
+        _SCORER_BIN = p
+        return _SCORER_BIN
+    for target_root in candidate_cargo_target_dirs(REPO_ROOT):
         for prof in ("release", "debug"):
             cand = target_root / prof / "portia-garak-score"
-            if cand.is_file() and os.access(cand, os.X_OK) and cand.stat().st_mtime >= newest:
+            if cand.is_file() and os.access(cand, os.X_OK):
                 _SCORER_BIN = cand
                 return cand
-    build_target_root = Path(cargo_target_env) if cargo_target_env else (REPO_ROOT / "target")
-    proc = subprocess.run(["cargo", "build", "--release", "--manifest-path", str(REPO_ROOT / "Cargo.toml"), "-p", "portia-garak", "--bin", "portia-garak-score"], capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"cargo build -p portia-garak --bin portia-garak-score failed:\n{proc.stderr[-1200:]}")
-    _SCORER_BIN = build_target_root / "release" / "portia-garak-score"
-    return _SCORER_BIN
+    which_hit = shutil.which("portia-garak-score")
+    if which_hit is not None:
+        _SCORER_BIN = Path(which_hit)
+        return _SCORER_BIN
+    raise FileNotFoundError(
+        "Pre-built Rust binary `portia-garak-score` not found on CARGO_TARGET_DIR, "
+        "target/{release,debug}, or PATH; build via "
+        "`cargo build --release -p portia-garak --bin portia-garak-score` from the Rust host first"
+    )
 
 
 def resolve_registry_tsv(repo_id: str, filename: str, explicit: Path | None = None) -> Path:

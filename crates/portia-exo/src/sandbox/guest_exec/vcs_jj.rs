@@ -476,12 +476,17 @@ async fn read_symlink_bytes_async(
     store: &Store,
     path: &RepoPath,
     id: &SymlinkId,
-) -> VcsResult<Vec<u8>> {
+    max_bytes: usize,
+) -> VcsResult<Option<Vec<u8>>> {
     let target = store
         .read_symlink(path, id)
         .await
         .map_err(|e| vcs_err(&format!("read symlink {}", path.as_internal_file_string()), e))?;
-    Ok(target.into_bytes())
+    let bytes = target.into_bytes();
+    if bytes.len() > max_bytes || bytes.contains(&0u8) {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 #[derive(Clone, Debug)]
@@ -544,7 +549,9 @@ async fn load_side_text_bytes(
         PatchSideKind::File(fid) => {
             read_file_bounded_async(store, path, fid, MAX_DIFF_BLOB_BYTES).await
         }
-        PatchSideKind::Symlink(sid) => read_symlink_bytes_async(store, path, sid).await.map(Some),
+        PatchSideKind::Symlink(sid) => {
+            read_symlink_bytes_async(store, path, sid, MAX_DIFF_BLOB_BYTES).await
+        }
         PatchSideKind::Unsupported => Ok(None),
     }
 }
@@ -1058,12 +1065,13 @@ fn op_list_untracked_workspace_files(
             // Unreadable `0000` directories are skipped cleanly without aborting the episode.
             continue;
         };
-        if !entry.file_type().is_file() {
+        if !(entry.file_type().is_file() || entry.file_type().is_symlink()) {
             continue;
         }
         let fname = entry.file_name().to_string_lossy();
         let fn_str = fname.as_ref();
-        if fn_str.ends_with(".pyc")
+        if matches!(fn_str, "node_modules" | ".venv" | "venv")
+            || fn_str.ends_with(".pyc")
             || fn_str.ends_with(".pyo")
             || fn_str.starts_with(".coverage")
             || fn_str == "coverage.out"
@@ -1876,42 +1884,82 @@ fn ensure_tracked_tree_files_materialized_on_disk(
             let Ok(merged_val) = val_res else {
                 continue;
             };
-            let Some(Some(TreeValue::File { id, executable, .. })) = merged_val.as_resolved()
-            else {
+            let Some(Some(tv)) = merged_val.as_resolved() else {
                 continue;
             };
             let rel_str = repo_path.as_internal_file_string();
-            // Always verify `.gitignore` or any missing/corrupted tracked file matches the finalized commit.
             let disk_path = repo_root.join(rel_str);
-            let needs_restore = if rel_str == ".gitignore" || rel_str.ends_with("/.gitignore") {
-                true
-            } else {
-                !disk_path.exists()
-            };
-            if needs_restore {
-                let mut reader = store
-                    .read_file(&repo_path, id)
-                    .await
-                    .map_err(|e| vcs_err("read finalized blob", e))?;
-                let mut bytes = Vec::new();
-                reader
-                    .read_to_end(&mut bytes)
-                    .await
-                    .map_err(|e| vcs_err("stream finalized blob", e))?;
-                let disk_matches = std::fs::read(&disk_path).is_ok_and(|cur| cur == bytes);
-                if !disk_matches {
-                    if let Some(parent) = disk_path.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| vcs_err("mkdir parent on finalize", e))?;
+            match tv {
+                TreeValue::File { id, executable, .. } => {
+                    // Always verify `.gitignore` or any missing/typechanged tracked file matches the finalized commit.
+                    let disk_meta = std::fs::symlink_metadata(&disk_path).ok();
+                    let is_regular_on_disk =
+                        disk_meta.as_ref().is_some_and(|m| m.file_type().is_file());
+                    let needs_restore = rel_str == ".gitignore"
+                        || rel_str.ends_with("/.gitignore")
+                        || !is_regular_on_disk;
+                    if needs_restore {
+                        let mut reader = store
+                            .read_file(&repo_path, id)
+                            .await
+                            .map_err(|e| vcs_err("read finalized blob", e))?;
+                        let mut bytes = Vec::new();
+                        reader
+                            .read_to_end(&mut bytes)
+                            .await
+                            .map_err(|e| vcs_err("stream finalized blob", e))?;
+                        let disk_matches = is_regular_on_disk
+                            && std::fs::read(&disk_path).is_ok_and(|cur| cur == bytes);
+                        if !disk_matches {
+                            if let Some(ref m) = disk_meta {
+                                if m.file_type().is_dir() {
+                                    let _ = std::fs::remove_dir_all(&disk_path);
+                                } else if !m.file_type().is_file() {
+                                    let _ = std::fs::remove_file(&disk_path);
+                                }
+                            }
+                            if let Some(parent) = disk_path.parent() {
+                                std::fs::create_dir_all(parent)
+                                    .map_err(|e| vcs_err("mkdir parent on finalize", e))?;
+                            }
+                            std::fs::write(&disk_path, &bytes)
+                                .map_err(|e| vcs_err("restore tracked file on finalize", e))?;
+                            let mode = if *executable { 0o755 } else { 0o644 };
+                            let _ = std::fs::set_permissions(
+                                &disk_path,
+                                std::fs::Permissions::from_mode(mode),
+                            );
+                        }
                     }
-                    std::fs::write(&disk_path, &bytes)
-                        .map_err(|e| vcs_err("restore tracked file on finalize", e))?;
-                    let mode = if *executable { 0o755 } else { 0o644 };
-                    let _ = std::fs::set_permissions(
-                        &disk_path,
-                        std::fs::Permissions::from_mode(mode),
-                    );
                 }
+                TreeValue::Symlink(id) => {
+                    let target = store
+                        .read_symlink(&repo_path, id)
+                        .await
+                        .map_err(|e| vcs_err("read finalized symlink", e))?;
+                    let disk_meta = std::fs::symlink_metadata(&disk_path).ok();
+                    let link_matches = disk_meta
+                        .as_ref()
+                        .is_some_and(|m| m.file_type().is_symlink())
+                        && std::fs::read_link(&disk_path)
+                            .is_ok_and(|cur| cur == Path::new(&target));
+                    if !link_matches {
+                        if let Some(ref m) = disk_meta {
+                            if m.file_type().is_dir() {
+                                let _ = std::fs::remove_dir_all(&disk_path);
+                            } else {
+                                let _ = std::fs::remove_file(&disk_path);
+                            }
+                        }
+                        if let Some(parent) = disk_path.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| vcs_err("mkdir symlink parent on finalize", e))?;
+                        }
+                        std::os::unix::fs::symlink(&target, &disk_path)
+                            .map_err(|e| vcs_err("restore tracked symlink on finalize", e))?;
+                    }
+                }
+                TreeValue::Tree(_) | TreeValue::GitSubmodule(_) => {}
             }
         }
         Ok(())
@@ -1928,57 +1976,27 @@ fn op_finalize_to_git_head(repo_root: &Path) -> VcsResult<VcsGuestReply> {
     let final_commit = effective_commit_for_wc(&repo, &wc_commit)?;
     let final_sha = final_commit.id().hex();
 
-    // Determine whether root `@` / `@-` has any tracked diff against `exo_base_rev` (or Git `HEAD`).
-    // When root is clean, preserve secondary `jj` workspaces and `/tmp/exo_ctl/<hash16>/ws/*` /
-    // `.exo_workspaces/*` on disk (snapshotting them first) so `export_clean_workspace_patch` can
-    // salvage unmerged child edits!
-    let base_rev_opt = open_git_repo_lenient(repo_root).ok().and_then(|git_repo| {
-        let saved = std::fs::read_to_string(git_repo.path().join("info/exo_base_rev"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()));
-        saved.or_else(|| git_repo.head_id().ok().map(|id| id.detach().to_hex().to_string()))
-    });
-    let root_has_diff = match base_rev_opt
-        .as_deref()
-        .and_then(|rev| load_commit_ensuring_imported(&repo, rev, "exo_base_rev").ok())
-    {
-        Some(base_c) => base_c.tree_id() != final_commit.tree_id(),
-        None => {
-            final_commit.id() != repo.store().root_commit_id()
-                && !final_commit.is_empty(repo.as_ref()).unwrap_or(true)
-        }
-    };
-
-    if !root_has_diff {
-        for parent_cand in [repo_root.join(".exo_workspaces"), ctl_root.join("ws")] {
-            if let Ok(rd) = std::fs::read_dir(&parent_cand) {
-                for entry in rd.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() && p.join(".jj").is_dir() {
-                        let _ = snapshot_workspace(repo_root, &p, &NothingMatcher, true);
-                    }
+    // Always snapshot and preserve any remaining unmerged secondary `jj` workspaces in
+    // `/tmp/exo_ctl/<hash16>/ws/*` and `.exo_workspaces/*` (even when `root_has_diff == true`,
+    // e.g. `@scaffold -> @spawn` runs where root holds `@scaffold` while unmerged children edited
+    // disjoint files) so `export_clean_workspace_patch` can salvage disjoint child deltas.
+    for parent_cand in [repo_root.join(".exo_workspaces"), ctl_root.join("ws")] {
+        if let Ok(rd) = std::fs::read_dir(&parent_cand) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join(".jj").is_dir() {
+                    let _ = snapshot_workspace(repo_root, &p, &NothingMatcher, true);
                 }
             }
         }
-        if let Ok(reloaded) = ws.repo_loader().load_at_head() {
-            repo = reloaded;
-            if let Ok(reloaded_wc) = workspace_wc_commit(&repo, WorkspaceName::DEFAULT) {
-                wc_commit = reloaded_wc;
-            }
+    }
+    if let Ok(reloaded) = ws.repo_loader().load_at_head() {
+        repo = reloaded;
+        if let Ok(reloaded_wc) = workspace_wc_commit(&repo, WorkspaceName::DEFAULT) {
+            wc_commit = reloaded_wc;
         }
     }
 
-    let secondary_workspaces: Vec<WorkspaceNameBuf> = if root_has_diff {
-        repo.view()
-            .wc_commit_ids()
-            .keys()
-            .filter(|name| name.as_str() != WorkspaceName::DEFAULT.as_str())
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
     let exo_bookmarks: Vec<String> = repo
         .view()
         .local_bookmarks()
@@ -1989,9 +2007,6 @@ fn op_finalize_to_git_head(repo_root: &Path) -> VcsResult<VcsGuestReply> {
         .collect();
 
     let mut tx = repo.start_transaction();
-    for ws_name in secondary_workspaces {
-        let _ = tx.repo_mut().remove_wc_commit(&ws_name);
-    }
     for bm in exo_bookmarks {
         tx.repo_mut()
             .set_local_bookmark_target(RefName::new(&bm), RefTarget::absent());
@@ -2049,11 +2064,6 @@ fn op_finalize_to_git_head(repo_root: &Path) -> VcsResult<VcsGuestReply> {
         .tree()
         .map_err(|e| vcs_err("load finalized tree", e))?;
     ensure_tracked_tree_files_materialized_on_disk(repo_root, &final_tree)?;
-
-    if root_has_diff {
-        let _ = std::fs::remove_dir_all(repo_root.join(".exo_workspaces"));
-        let _ = std::fs::remove_dir_all(ctl_root.join("ws"));
-    }
 
     Ok(VcsGuestReply::CommitSha(final_sha))
 }
