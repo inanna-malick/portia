@@ -9,15 +9,12 @@ use super::mount_state::{
 use super::pipes::load_manifest_mode_grammars_and_banks;
 use super::protocol::{CaptureRequest, WorkerRequest, WorkerResponse, WorkerTransport};
 use super::StdioQwenWorkerClient;
-use crate::env::EpisodeObservation;
 use crate::episode::drive_single_relay_turn;
-use crate::error::{Result, RuntimeError, WorkerLaunchError};
-use crate::wire::ObservationWireChunk;
+use crate::error::{Result, WorkerLaunchError};
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase, RelayStreamEvent};
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk,
-    PayloadGrammarAutomaton, PenOwner, PrefillSegmentKind, RouteTag,
+    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PayloadGrammarAutomaton, PenOwner,
 };
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -156,10 +153,6 @@ impl StdioQwenWorkerClient {
         Ok(())
     }
 
-    pub fn send_request(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
-        self.query_stdio_worker(req)
-    }
-
     #[must_use]
     pub fn bank_resolution_policy(&self) -> BankResolutionPolicy {
         <Self as WorkerTransport>::bank_resolution_policy(self)
@@ -167,10 +160,6 @@ impl StdioQwenWorkerClient {
 
     pub fn reset_session(&mut self) -> Result<()> {
         <Self as WorkerTransport>::reset_session(self)
-    }
-
-    pub fn begin_task(&mut self) -> Result<()> {
-        <Self as WorkerTransport>::reset_task_state(self)
     }
 
     /// Enable or disable default single-layer `pre_mlp` capture across prefill/consume RPCs.
@@ -193,24 +182,6 @@ impl StdioQwenWorkerClient {
             .collect()
     }
 
-    pub fn prefill_chunk_typed(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
-        kv_disposition: KvPrefillDisposition,
-    ) -> Result<Vec<u32>> {
-        let out = <Self as WorkerTransport>::prefill(
-            self,
-            bank,
-            pen,
-            chunk,
-            kv_disposition,
-            &CaptureRequest::none(),
-        )?;
-        Ok(out.token_ids)
-    }
-
     pub fn prefill_chunk(
         &mut self,
         bank: CartridgeBank,
@@ -227,80 +198,15 @@ impl StdioQwenWorkerClient {
             | CartridgeBank::PrefillSegment(_) => None,
         };
         let chunk = LotlNormalizedWireChunk::normalize(text, inferred_mode);
-        self.prefill_chunk_typed(bank, pen, chunk, KvPrefillDisposition::AppendIntraTurnKv)
-    }
-
-    pub fn sample_one_token_with_grammar(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        phase: RelayPhase,
-        allowed_token_ids: Option<Vec<u32>>,
-        grammar_spec: Option<GrammarCartridgeSpec>,
-    ) -> Result<(u32, String, Vec<u32>)> {
-        let out = <Self as WorkerTransport>::sample_token(
+        let out = <Self as WorkerTransport>::prefill(
             self,
             bank,
             pen,
-            phase,
-            allowed_token_ids,
-            grammar_spec,
-        )?;
-        Ok((out.token_id, out.token_piece, out.token_ids))
-    }
-
-    pub fn consume_sampled_token(
-        &mut self,
-        consume_bank: CartridgeBank,
-        pen: PenOwner,
-        token_id: u32,
-    ) -> Result<()> {
-        let _ = <Self as WorkerTransport>::consume_token(
-            self,
-            consume_bank,
-            pen,
-            token_id,
+            chunk,
+            KvPrefillDisposition::AppendIntraTurnKv,
             &CaptureRequest::none(),
         )?;
-        Ok(())
-    }
-
-    pub fn step_one_token_with_grammar(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        phase: RelayPhase,
-        allowed_token_ids: Option<Vec<u32>>,
-        grammar_spec: Option<GrammarCartridgeSpec>,
-    ) -> Result<(u32, String, Vec<u32>)> {
-        let (token_id, token_piece, resolved_ids) =
-            self.sample_one_token_with_grammar(bank, pen, phase, allowed_token_ids, grammar_spec)?;
-        for &tid in &resolved_ids {
-            self.consume_sampled_token(bank, pen, tid)?;
-        }
-        Ok((token_id, token_piece, resolved_ids))
-    }
-
-    pub fn step_one_token_full(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        phase: RelayPhase,
-        allowed_token_ids: Option<Vec<u32>>,
-    ) -> Result<(u32, String, Vec<u32>)> {
-        self.step_one_token_with_grammar(bank, pen, phase, allowed_token_ids, None)
-    }
-
-    pub fn step_one_token_masked(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        phase: RelayPhase,
-        allowed_token_ids: Option<Vec<u32>>,
-    ) -> Result<(u32, String)> {
-        let (token_id, token_piece, _) =
-            self.step_one_token_full(bank, pen, phase, allowed_token_ids)?;
-        Ok((token_id, token_piece))
+        Ok(out.token_ids)
     }
 
     pub fn step_one_token(
@@ -309,7 +215,17 @@ impl StdioQwenWorkerClient {
         pen: PenOwner,
         phase: RelayPhase,
     ) -> Result<(u32, String)> {
-        self.step_one_token_masked(bank, pen, phase, None)
+        let out = <Self as WorkerTransport>::sample_token(self, bank, pen, phase, None, None)?;
+        for &tid in &out.token_ids {
+            let _ = <Self as WorkerTransport>::consume_token(
+                self,
+                bank,
+                pen,
+                tid,
+                &CaptureRequest::none(),
+            )?;
+        }
+        Ok((out.token_id, out.token_piece))
     }
 
     pub fn generate_turn_streaming_with_grammar_cancellable<G: PayloadGrammarAutomaton + ?Sized>(
@@ -344,33 +260,5 @@ impl StdioQwenWorkerClient {
             None,
             on_event,
         )
-    }
-
-    pub fn prefill_observation_chunk(
-        &mut self,
-        obs_chunk: ObservationWireChunk,
-    ) -> Result<(CartridgeBank, Vec<u32>)> {
-        let bank =
-            self.resolve_runtime_bank(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
-        let capture = self.default_capture.clone();
-        let out = <Self as WorkerTransport>::prefill(
-            self,
-            bank,
-            PenOwner::HarnessPen,
-            obs_chunk.into_lotl(),
-            KvPrefillDisposition::AppendIntraTurnKv,
-            &capture,
-        )?;
-        Ok((bank, out.token_ids))
-    }
-
-    pub fn prefill_observation<Obs: EpisodeObservation>(
-        &mut self,
-        _route: RouteTag,
-        obs: &Obs,
-    ) -> Result<Vec<u32>> {
-        let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
-        let (_bank, tids) = self.prefill_observation_chunk(obs_chunk)?;
-        Ok(tids)
     }
 }

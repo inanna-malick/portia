@@ -29,13 +29,13 @@ use backon::Retryable;
 use cas_blobs::{
     clamp_timeout_to_deadline, classify_reqwest_err, idempotent_backoff_policy,
     is_transient_http_status, lock_unpoisoned, run_http_future, send_cancel_best_effort_async,
-    HttpAttemptError,
+    shared_http_runtime, HttpAttemptError,
 };
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
-    Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
-    Visit41DeflationWireSpec,
+    Collar4SpliceWireSpec, ExoAnchorKind, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan,
+    SnapshotId, Visit41DeflationWireSpec,
 };
 use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
@@ -46,10 +46,17 @@ use portia_core::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// Default periodic `POST /lease/heartbeat` interval (`60s`) keeping active HTTP worker leases
+/// warm during long Docker `Commit.verify_cmd` or separate-container verifier runs.
+pub const DEFAULT_HTTP_LEASE_HEARTBEAT_SECS: u64 = 60;
+const LEASE_HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Return `true` when `raw` uses an `http://` or `https://` worker endpoint scheme.
 #[must_use]
@@ -156,6 +163,370 @@ struct HttpWorkerSharedCore {
     active_endpoint: Mutex<String>,
     fallback_endpoint: Option<String>,
     trace_sink: Mutex<Option<(std::fs::File, u64)>>,
+    states_append_lock: Mutex<()>,
+    lease_id: String,
+    active_slots_registry: Mutex<BTreeSet<String>>,
+    heartbeat_interval_ms: AtomicU64,
+    heartbeat_notify: Arc<Notify>,
+    heartbeat_cancel: CancellationToken,
+}
+
+impl Drop for HttpWorkerSharedCore {
+    fn drop(&mut self) {
+        self.heartbeat_cancel.cancel();
+    }
+}
+
+async fn send_lease_heartbeat_async(core: &HttpWorkerSharedCore) -> bool {
+    let url = format!("{}/lease/heartbeat", core.blob_client.origin_url());
+    let slots: Vec<String> = lock_unpoisoned(&core.active_slots_registry)
+        .iter()
+        .cloned()
+        .collect();
+    let payload = serde_json::json!({
+        "lease_id": core.lease_id,
+        "active_slots": slots,
+    });
+    let Ok(body_str) = serde_json::to_string(&payload) else {
+        return false;
+    };
+    let req_id = Uuid::new_v4().to_string();
+    match core
+        .blob_client
+        .reqwest_client()
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", &req_id)
+        .header("X-Portia-Request-Id", &req_id)
+        .timeout(LEASE_HEARTBEAT_RPC_TIMEOUT)
+        .body(body_str)
+        .send()
+        .await
+    {
+        Ok(resp) => (200..300).contains(&resp.status().as_u16()),
+        Err(_) => false,
+    }
+}
+
+fn spawn_lease_heartbeat_keepalive(core: &Arc<HttpWorkerSharedCore>) {
+    let Ok(rt) = shared_http_runtime() else {
+        return;
+    };
+    let weak_core = Arc::downgrade(core);
+    let cancel_tok = core.heartbeat_cancel.clone();
+    let notify = Arc::clone(&core.heartbeat_notify);
+    rt.spawn(async move {
+        loop {
+            let Some(strong) = weak_core.upgrade() else {
+                break;
+            };
+            let interval_ms = strong.heartbeat_interval_ms.load(Ordering::Relaxed);
+            drop(strong);
+
+            if interval_ms == 0 {
+                tokio::select! {
+                    biased;
+                    () = cancel_tok.cancelled() => break,
+                    () = notify.notified() => continue,
+                }
+            }
+
+            let sleep_dur = Duration::from_millis(interval_ms);
+            tokio::select! {
+                biased;
+                () = cancel_tok.cancelled() => break,
+                () = notify.notified() => continue,
+                () = tokio::time::sleep(sleep_dur) => {}
+            }
+
+            let Some(strong) = weak_core.upgrade() else {
+                break;
+            };
+            let _ = send_lease_heartbeat_async(&strong).await;
+        }
+    });
+}
+
+#[derive(Debug, Clone)]
+struct ParsedStatesSlab<'a> {
+    dtype: String,
+    n_rows: usize,
+    n_sites: usize,
+    d_model: usize,
+    z_bytes: &'a [u8],
+    h_bytes: &'a [u8],
+    sv_dtype_and_shape: Option<(String, Vec<usize>, &'a [u8])>,
+    metadata: Option<serde_json::Value>,
+}
+
+fn parse_safetensors_tensor_entry<'a>(
+    hdr_map: &serde_json::Map<String, serde_json::Value>,
+    data: &'a [u8],
+    key: &str,
+) -> Result<(String, Vec<usize>, &'a [u8])> {
+    let obj = hdr_map
+        .get(key)
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            WorkerFatalError::ProtocolMismatch(format!(
+                "states.safetensors missing tensor {key:?}"
+            ))
+        })?;
+    let dtype = obj
+        .get("dtype")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            WorkerFatalError::ProtocolMismatch(format!(
+                "states.safetensors tensor {key:?} missing dtype"
+            ))
+        })?
+        .to_string();
+    let shape_arr = obj
+        .get("shape")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            WorkerFatalError::ProtocolMismatch(format!(
+                "states.safetensors tensor {key:?} missing shape"
+            ))
+        })?;
+    let mut shape = Vec::with_capacity(shape_arr.len());
+    for dim in shape_arr {
+        let d = dim
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| {
+                WorkerFatalError::ProtocolMismatch(format!(
+                    "states.safetensors tensor {key:?} invalid dimension {dim}"
+                ))
+            })?;
+        shape.push(d);
+    }
+    let offs = obj
+        .get("data_offsets")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            WorkerFatalError::ProtocolMismatch(format!(
+                "states.safetensors tensor {key:?} missing data_offsets"
+            ))
+        })?;
+    if offs.len() != 2 {
+        return Err(WorkerFatalError::ProtocolMismatch(format!(
+            "states.safetensors tensor {key:?} expected 2 data_offsets"
+        ))
+        .into());
+    }
+    let lo = offs[0]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| {
+            WorkerFatalError::ProtocolMismatch(format!(
+                "states.safetensors tensor {key:?} invalid start offset"
+            ))
+        })?;
+    let hi = offs[1]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| {
+            WorkerFatalError::ProtocolMismatch(format!(
+                "states.safetensors tensor {key:?} invalid end offset"
+            ))
+        })?;
+    if lo > hi || hi > data.len() {
+        return Err(WorkerFatalError::ProtocolMismatch(format!(
+            "states.safetensors tensor {key:?} out-of-bounds offsets [{lo}, {hi}] (data_len={})",
+            data.len()
+        ))
+        .into());
+    }
+    Ok((dtype, shape, &data[lo..hi]))
+}
+
+fn parse_states_safetensors_slab(raw: &[u8]) -> Result<ParsedStatesSlab<'_>> {
+    if raw.len() < 8 {
+        return Err(WorkerFatalError::ProtocolMismatch(
+            "states.safetensors truncated (< 8 bytes)".to_string(),
+        )
+        .into());
+    }
+    let mut len_bytes = [0u8; 8];
+    len_bytes.copy_from_slice(&raw[..8]);
+    let hdr_len = usize::try_from(u64::from_le_bytes(len_bytes)).map_err(|_| {
+        WorkerFatalError::ProtocolMismatch("states.safetensors header length overflow".to_string())
+    })?;
+    let data_start = 8usize.checked_add(hdr_len).ok_or_else(|| {
+        WorkerFatalError::ProtocolMismatch("states.safetensors header offset overflow".to_string())
+    })?;
+    if data_start > raw.len() {
+        return Err(WorkerFatalError::ProtocolMismatch(format!(
+            "states.safetensors header end {data_start} exceeds file len {}",
+            raw.len()
+        ))
+        .into());
+    }
+    let hdr_val: serde_json::Value = serde_json::from_slice(&raw[8..data_start]).map_err(|e| {
+        WorkerFatalError::ProtocolMismatch(format!("states.safetensors invalid JSON header: {e}"))
+    })?;
+    let hdr_map = hdr_val.as_object().ok_or_else(|| {
+        WorkerFatalError::ProtocolMismatch(
+            "states.safetensors header must be a JSON object".to_string(),
+        )
+    })?;
+    let data = &raw[data_start..];
+    let (z_dtype, z_shape, z_bytes) = parse_safetensors_tensor_entry(hdr_map, data, "mlp_in")?;
+    let (h_dtype, h_shape, h_bytes) = parse_safetensors_tensor_entry(hdr_map, data, "resid_post")?;
+    if z_shape.len() != 3 || h_shape != z_shape || z_dtype != h_dtype {
+        return Err(WorkerFatalError::ProtocolMismatch(format!(
+            "states.safetensors mismatched 3D tensors mlp_in=({z_dtype}, {z_shape:?}) vs resid_post=({h_dtype}, {h_shape:?})"
+        ))
+        .into());
+    }
+    if z_bytes.len() != h_bytes.len() {
+        return Err(WorkerFatalError::ProtocolMismatch(format!(
+            "states.safetensors byte length mismatch mlp_in={} vs resid_post={}",
+            z_bytes.len(),
+            h_bytes.len()
+        ))
+        .into());
+    }
+    let sv = if hdr_map.contains_key("site_visits") {
+        Some(parse_safetensors_tensor_entry(hdr_map, data, "site_visits")?)
+    } else {
+        None
+    };
+    Ok(ParsedStatesSlab {
+        dtype: z_dtype,
+        n_rows: z_shape[0],
+        n_sites: z_shape[1],
+        d_model: z_shape[2],
+        z_bytes,
+        h_bytes,
+        sv_dtype_and_shape: sv,
+        metadata: hdr_map.get("__metadata__").cloned(),
+    })
+}
+
+fn compute_v41_anchor_offset(kinds: &[ExoAnchorKind], k_rows: usize) -> usize {
+    if k_rows <= 1 {
+        return 0;
+    }
+    kinds
+        .iter()
+        .take(k_rows)
+        .position(|k| matches!(k, ExoAnchorKind::TurnOpenThink | ExoAnchorKind::CotEndHandoff))
+        .unwrap_or(0)
+}
+
+fn merge_and_persist_states_slab(dest_path: &Path, incoming_tmp_path: &Path) -> Result<(usize, usize)> {
+    let incoming_raw = std::fs::read(incoming_tmp_path)?;
+    let incoming = parse_states_safetensors_slab(&incoming_raw)?;
+
+    if !dest_path.is_file() {
+        let parent = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        std::fs::rename(incoming_tmp_path, dest_path)?;
+        return Ok((0, incoming.n_rows));
+    }
+
+    let existing_raw = std::fs::read(dest_path)?;
+    let existing = parse_states_safetensors_slab(&existing_raw)?;
+    if existing.dtype != incoming.dtype
+        || existing.n_sites != incoming.n_sites
+        || existing.d_model != incoming.d_model
+    {
+        return Err(WorkerFatalError::ProtocolMismatch(format!(
+            "existing states.safetensors ({}, [{}, {}, {}]) incompatible with incoming slab ({}, [{}, {}, {}])",
+            existing.dtype,
+            existing.n_rows,
+            existing.n_sites,
+            existing.d_model,
+            incoming.dtype,
+            incoming.n_rows,
+            incoming.n_sites,
+            incoming.d_model,
+        ))
+        .into());
+    }
+    if let (Some((ref dt_a, ref sh_a, sv_a)), Some((ref dt_b, ref sh_b, sv_b))) =
+        (&existing.sv_dtype_and_shape, &incoming.sv_dtype_and_shape)
+    {
+        if dt_a != dt_b || sh_a != sh_b || sv_a != sv_b {
+            return Err(WorkerFatalError::ProtocolMismatch(
+                "states.safetensors site_visits mismatch across multi-turn append".to_string(),
+            )
+            .into());
+        }
+    }
+
+    let base_row = existing.n_rows;
+    let total_rows = existing.n_rows.saturating_add(incoming.n_rows);
+    let z_len = existing.z_bytes.len().saturating_add(incoming.z_bytes.len());
+    let h_len = existing.h_bytes.len().saturating_add(incoming.h_bytes.len());
+    let z_end = z_len;
+    let h_end = z_end.saturating_add(h_len);
+
+    let mut hdr_map = serde_json::Map::new();
+    if let Some(meta) = existing.metadata.or(incoming.metadata) {
+        hdr_map.insert("__metadata__".to_string(), meta);
+    }
+    hdr_map.insert(
+        "mlp_in".to_string(),
+        serde_json::json!({
+            "dtype": existing.dtype,
+            "shape": [total_rows, existing.n_sites, existing.d_model],
+            "data_offsets": [0, z_end],
+        }),
+    );
+    hdr_map.insert(
+        "resid_post".to_string(),
+        serde_json::json!({
+            "dtype": existing.dtype,
+            "shape": [total_rows, existing.n_sites, existing.d_model],
+            "data_offsets": [z_end, h_end],
+        }),
+    );
+    let sv_chosen = existing
+        .sv_dtype_and_shape
+        .or(incoming.sv_dtype_and_shape);
+    if let Some((ref sv_dt, ref sv_sh, sv_bytes)) = sv_chosen {
+        let sv_end = h_end.saturating_add(sv_bytes.len());
+        hdr_map.insert(
+            "site_visits".to_string(),
+            serde_json::json!({
+                "dtype": sv_dt,
+                "shape": sv_sh,
+                "data_offsets": [h_end, sv_end],
+            }),
+        );
+    }
+
+    let hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(hdr_map))?;
+    let pad = (8 - (hdr_bytes.len() % 8)) % 8;
+    let padded_hdr_len = hdr_bytes.len() + pad;
+
+    let parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&(padded_hdr_len as u64).to_le_bytes())?;
+    tmp.write_all(&hdr_bytes)?;
+    for _ in 0..pad {
+        tmp.write_all(b" ")?;
+    }
+    tmp.write_all(existing.z_bytes)?;
+    tmp.write_all(incoming.z_bytes)?;
+    tmp.write_all(existing.h_bytes)?;
+    tmp.write_all(incoming.h_bytes)?;
+    if let Some((_, _, sv_bytes)) = sv_chosen {
+        tmp.write_all(sv_bytes)?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(dest_path).map_err(|e| e.error)?;
+    let _ = std::fs::remove_file(incoming_tmp_path);
+    Ok((base_row, incoming.n_rows))
 }
 
 fn parse_http_worker_response(body_str: &str, http_status: u16) -> Result<WorkerResponse> {
@@ -393,7 +764,14 @@ impl HttpInklingWorkerClient {
             active_endpoint: Mutex::new(primary),
             fallback_endpoint: fallback,
             trace_sink: Mutex::new(None),
+            states_append_lock: Mutex::new(()),
+            lease_id: Uuid::new_v4().to_string(),
+            active_slots_registry: Mutex::new(BTreeSet::new()),
+            heartbeat_interval_ms: AtomicU64::new(DEFAULT_HTTP_LEASE_HEARTBEAT_SECS * 1_000),
+            heartbeat_notify: Arc::new(Notify::new()),
+            heartbeat_cancel: CancellationToken::new(),
         });
+        spawn_lease_heartbeat_keepalive(&core);
 
         Ok(Self {
             core,
@@ -424,6 +802,7 @@ impl HttpInklingWorkerClient {
         };
         let mut owned = BTreeSet::new();
         owned.insert(resolved.clone());
+        lock_unpoisoned(&self.core.active_slots_registry).insert(resolved.clone());
         Self {
             core: Arc::clone(&self.core),
             rpc_timeout: self.rpc_timeout,
@@ -505,6 +884,28 @@ impl HttpInklingWorkerClient {
         self.default_capture = capture;
     }
 
+    /// Configure the background `POST /lease/heartbeat` keepalive interval (`Duration::ZERO` pauses
+    /// automatic ticks while handles stay live).
+    #[must_use]
+    pub fn with_lease_heartbeat_interval(self, interval: Duration) -> Self {
+        self.set_lease_heartbeat_interval(interval);
+        self
+    }
+
+    pub fn set_lease_heartbeat_interval(&self, interval: Duration) {
+        let ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+        self.core
+            .heartbeat_interval_ms
+            .store(ms, Ordering::Relaxed);
+        self.core.heartbeat_notify.notify_waiters();
+    }
+
+    /// Send an immediate `POST /lease/heartbeat` keepalive request (`true` on `2xx`).
+    pub fn send_lease_heartbeat_once(&self) -> Result<bool> {
+        let core = Arc::clone(&self.core);
+        run_http_future(async move { Ok(send_lease_heartbeat_async(&core).await) })
+    }
+
     /// Stream `local_path` to `<origin>/blobs/{sha256}` (with local hash memoization & `HEAD` dedup).
     pub fn ensure_blob_uploaded(&self, local_path: &Path) -> Result<String> {
         self.core.blob_client.ensure_blob_uploaded_with_context(
@@ -557,6 +958,16 @@ impl HttpInklingWorkerClient {
             })?;
         *lock_unpoisoned(&self.core.trace_sink) = Some((file, 0));
         Ok(())
+    }
+
+    pub fn clear_trace_jsonl(&mut self) {
+        *lock_unpoisoned(&self.core.trace_sink) = None;
+    }
+
+    pub fn advance_trace_task_id(&self) {
+        if let Some((_, ref mut task_id)) = *lock_unpoisoned(&self.core.trace_sink) {
+            *task_id += 1;
+        }
     }
 
     pub fn trace_record(&self, mut record: serde_json::Value) -> Result<()> {
@@ -751,6 +1162,44 @@ impl HttpInklingWorkerClient {
         Ok(())
     }
 
+    fn append_states_blob_to_path(
+        &self,
+        sha256: &str,
+        dest_path: &Path,
+        anchor_kinds: &[ExoAnchorKind],
+    ) -> Result<i64> {
+        let parent = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let stage_path = parent.join(format!(
+            ".{}.slab.{}.safetensors",
+            dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("states"),
+            Uuid::new_v4()
+        ));
+        if let Err(err) = self.download_blob_to_path(sha256, &stage_path, false) {
+            let _ = std::fs::remove_file(&stage_path);
+            return Err(err);
+        }
+        let append_res = {
+            let _guard = lock_unpoisoned(&self.core.states_append_lock);
+            merge_and_persist_states_slab(dest_path, &stage_path)
+        };
+        match append_res {
+            Ok((base_row, k_rows)) => {
+                let offset = compute_v41_anchor_offset(anchor_kinds, k_rows);
+                Ok(i64::try_from(base_row.saturating_add(offset)).unwrap_or(0))
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&stage_path);
+                Err(err)
+            }
+        }
+    }
     fn prepare_http_turn_spec(&self, spec: &mut ExoIsaTurnRequestSpec) -> Result<Option<PathBuf>> {
         if let Some(ref mut def) = spec.visit41_deflator {
             self.prepare_http_visit41_spec(def)?;
@@ -922,6 +1371,12 @@ impl HttpInklingWorkerClient {
             self.slot_closed = true;
             let slots: Vec<String> =
                 std::mem::take(&mut self.owned_kv_slots).into_iter().collect();
+            {
+                let mut reg = lock_unpoisoned(&self.core.active_slots_registry);
+                for s in &slots {
+                    reg.remove(s);
+                }
+            }
             if Arc::strong_count(&self.core) > 1 && !self.cancel_token.is_cancelled() {
                 let client = self.core.blob_client.reqwest_client().clone();
                 let url = self.endpoint_url();
@@ -998,6 +1453,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
             self.active_kv_slot = None;
         } else {
             self.owned_kv_slots.insert(trimmed.to_string());
+            lock_unpoisoned(&self.core.active_slots_registry).insert(trimmed.to_string());
             self.active_kv_slot = Some(trimmed.to_string());
             self.slot_closed = false;
         }
@@ -1028,6 +1484,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
             src_trimmed.to_string()
         };
         self.owned_kv_slots.insert(dst_trimmed.to_string());
+        lock_unpoisoned(&self.core.active_slots_registry).insert(dst_trimmed.to_string());
         self.slot_closed = false;
         let req = WorkerRequest::CloneKvSlot {
             src_kv_slot: resolved_src.clone(),
@@ -1079,6 +1536,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
             trimmed
         };
         self.owned_kv_slots.remove(target);
+        lock_unpoisoned(&self.core.active_slots_registry).remove(target);
         if self.active_kv_slot.as_deref() == Some(target) {
             self.active_kv_slot = None;
         }
@@ -1109,6 +1567,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
         for s in &matching_owned {
             self.owned_kv_slots.remove(s);
         }
+        lock_unpoisoned(&self.core.active_slots_registry).retain(|s| !s.starts_with(trimmed));
         if self
             .active_kv_slot
             .as_deref()
@@ -1399,15 +1858,17 @@ impl WorkerTransport for HttpInklingWorkerClient {
             spec.capture_sites = eff.sites.clone();
             spec.capture_residual = eff.values.includes_residual();
         }
+        let anchor_kinds = spec.capture_anchor_kinds.clone();
         let requested_states_out = self.prepare_http_turn_spec(&mut spec)?;
         let req = WorkerRequest::GenerateSpan { spec };
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
-            WorkerResponse::GeneratedSpan { output } => {
+            WorkerResponse::GeneratedSpan { mut output } => {
                 if let (Some(out_p), Some(ref sha)) =
                     (requested_states_out, &output.states_blob_sha256)
                 {
-                    self.download_blob_to_path(sha, &out_p, true)?;
+                    let local_aid = self.append_states_blob_to_path(sha, &out_p, &anchor_kinds)?;
+                    output.visit41_anchor_id = Some(local_aid);
                 }
                 Ok(output)
             }
@@ -1439,15 +1900,19 @@ impl WorkerTransport for HttpInklingWorkerClient {
         }
         let mut requested_states_outs = Vec::with_capacity(specs.len());
         for spec in &mut specs {
-            requested_states_outs.push(self.prepare_http_turn_spec(spec)?);
+            let kinds = spec.capture_anchor_kinds.clone();
+            requested_states_outs.push((self.prepare_http_turn_spec(spec)?, kinds));
         }
         let req = WorkerRequest::GenerateSpanBatch { specs };
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
-            WorkerResponse::GeneratedSpanBatch { outputs } => {
-                for (out_opt, output) in requested_states_outs.into_iter().zip(outputs.iter()) {
+            WorkerResponse::GeneratedSpanBatch { mut outputs } => {
+                for ((out_opt, kinds), output) in
+                    requested_states_outs.into_iter().zip(outputs.iter_mut())
+                {
                     if let (Some(out_p), Some(ref sha)) = (out_opt, &output.states_blob_sha256) {
-                        self.download_blob_to_path(sha, &out_p, true)?;
+                        let local_aid = self.append_states_blob_to_path(sha, &out_p, &kinds)?;
+                        output.visit41_anchor_id = Some(local_aid);
                     }
                 }
                 Ok(outputs)
@@ -1471,6 +1936,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
         if let Some(ref mut ws) = request.whitener_spec {
             self.prepare_http_visit41_spec(ws)?;
         }
+        let base_anchor_kinds = request.base_turn.capture_anchor_kinds.clone();
         let base_states_out = self.prepare_http_turn_spec(&mut request.base_turn)?;
         let requested_basis_out = request.basis_safetensors_out.take();
         if requested_basis_out.is_some() {
@@ -1485,7 +1951,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 reply.validate_against(&request)?;
                 if let Some(out_p) = requested_basis_out {
                     if let Some(ref sha) = reply.basis_blob_sha256 {
-                        self.download_blob_to_path(sha, &out_p, true)?;
+                        self.download_blob_to_path(sha, &out_p, false)?;
                         reply.basis_safetensors_path = Some(out_p);
                     } else if !reply.basis_vectors.is_empty() {
                         write_basis_vectors_safetensors_local(&out_p, &reply.basis_vectors)?;
@@ -1493,9 +1959,11 @@ impl WorkerTransport for HttpInklingWorkerClient {
                     }
                 }
                 if let Some(ref st_p) = base_states_out {
-                    for sib in &reply.siblings {
+                    for sib in &mut reply.siblings {
                         if let Some(ref sha) = sib.states_blob_sha256 {
-                            self.download_blob_to_path(sha, st_p, true)?;
+                            let local_aid =
+                                self.append_states_blob_to_path(sha, st_p, &base_anchor_kinds)?;
+                            sib.visit41_anchor_id = Some(local_aid);
                         }
                     }
                 }

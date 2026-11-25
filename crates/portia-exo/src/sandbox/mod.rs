@@ -14,9 +14,9 @@ pub use combinators::{
 };
 pub use guest_client::{ContainerGuestClient, PendingRequestCancelGuard};
 pub use guest_exec::{
-    execute_guest_op, run_guest_stdio_main, InProcessGuestPort, ObservationBudgeter,
-    EDIT_CONTEXT_RADIUS_LINES, MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES,
-    MAX_SINGLE_READ_LINE_BYTES,
+    compute_repo_hash16, execute_guest_op, exo_control_root_for_repo, run_guest_stdio_main,
+    InProcessGuestPort, ObservationBudgeter, EDIT_CONTEXT_RADIUS_LINES, MAX_OBSERVATION_BYTES,
+    MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES,
 };
 pub use guest_protocol::{
     ExecOutput, GuestBashRequest, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply,
@@ -31,9 +31,9 @@ pub use jj_dag::{
     SpawnedChildWorkspace, TrackedTreeDigest,
 };
 
-/// Scratch/cache patterns seeded into `.git/info/exclude` so `JjSandbox::tracked_tree_digest`
-/// measures strictly tracked/source modifications.
-pub const TRACKED_GIT_EXCLUDE_PATTERNS: [&str; 19] = [
+/// Scratch/cache patterns seeded into `.git/info/exclude` (`"/dist/"`, `"/build/"`, `"/target/"`
+/// strictly root-anchored so `pkg/build/` or `src/dist/` are never hidden!).
+pub const TRACKED_GIT_EXCLUDE_PATTERNS: [&str; 24] = [
     "/.jj/",
     ".exo_*",
     ".exo_spill/",
@@ -49,8 +49,13 @@ pub const TRACKED_GIT_EXCLUDE_PATTERNS: [&str; 19] = [
     ".nox/",
     "htmlcov/",
     "node_modules/",
-    "dist/",
-    "build/",
+    ".gocache/",
+    ".vulture-cache/",
+    ".vitest/",
+    ".turbo/",
+    "/target/",
+    "/dist/",
+    "/build/",
     "*.test",
     "*.pyc",
 ];

@@ -834,6 +834,103 @@ impl ExoToolSpec for FoldRequest {
     }
 }
 
+/// Return `true` when `argv` is a trivial no-op command (`true`, `:`, `echo`, `printf`, or
+/// `sh -c true` / `python -c pass`) that performs zero verification.
+#[must_use]
+pub fn is_trivial_verify_cmd(argv: &[String]) -> bool {
+    fn strip_env_assignments<'a>(mut tokens: &'a [&'a str]) -> &'a [&'a str] {
+        while let Some(&first) = tokens.first() {
+            if first == "env" {
+                tokens = &tokens[1..];
+                continue;
+            }
+            if let Some((lhs, _)) = first.split_once('=') {
+                if !lhs.is_empty()
+                    && lhs
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    tokens = &tokens[1..];
+                    continue;
+                }
+            }
+            break;
+        }
+        tokens
+    }
+
+    fn prog_basename(raw: &str) -> &str {
+        raw.rsplit('/').next().unwrap_or(raw)
+    }
+
+    fn is_trivial_shell_snippet(snippet: &str) -> bool {
+        let cleaned = snippet.trim().trim_end_matches(';').trim();
+        if cleaned.is_empty() {
+            return true;
+        }
+        if matches!(
+            cleaned,
+            ":" | "true" | "/bin/true" | "/usr/bin/true" | "exit 0" | "return 0"
+        ) {
+            return true;
+        }
+        // Reject bare single-command `echo ...` / `printf ...` with no compound `&&` / `;` / `|` pipeline.
+        if !cleaned.contains("&&")
+            && !cleaned.contains("||")
+            && !cleaned.contains(';')
+            && !cleaned.contains('|')
+        {
+            let first = cleaned.split_whitespace().next().unwrap_or("");
+            let base = prog_basename(first);
+            if matches!(base, "true" | ":" | "echo" | "printf") {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_trivial_python_snippet(snippet: &str) -> bool {
+        let cleaned = snippet.trim().trim_end_matches(';').trim();
+        matches!(
+            cleaned,
+            "" | "pass" | "True" | "0" | "None" | "..." | "exit(0)" | "sys.exit(0)" | "quit(0)"
+        )
+    }
+
+    let raw_refs: Vec<&str> = argv.iter().map(|s| s.trim()).collect();
+    let tokens = strip_env_assignments(&raw_refs);
+    let Some(&head) = tokens.first() else {
+        return true;
+    };
+    if head.is_empty() {
+        return true;
+    }
+    if tokens.len() == 1 && head.chars().any(char::is_whitespace) {
+        return is_trivial_shell_snippet(head);
+    }
+    let base = prog_basename(head);
+    if matches!(base, "true" | ":" | "echo" | "printf") {
+        return true;
+    }
+    if matches!(base, "sh" | "bash" | "dash" | "zsh") {
+        if let Some(pos) = tokens[1..].iter().position(|&t| t == "-c" || t == "-lc") {
+            if let Some(&script) = tokens.get(1 + pos + 1) {
+                return is_trivial_shell_snippet(script);
+            }
+            return true;
+        }
+    }
+    if matches!(base, "python" | "python3") || base.starts_with("python3.") {
+        if let Some(pos) = tokens[1..].iter().position(|&t| t == "-c") {
+            if let Some(&script) = tokens.get(1 + pos + 1) {
+                return is_trivial_python_snippet(script);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 impl ExoToolSpec for CommitRequest {
     const CHANNEL: ExoChannel = ExoChannel::Commit;
     const DESCRIPTION: &'static str = "Run verify_cmd and seal jj checkpoint.";
@@ -879,6 +976,12 @@ impl ExoToolSpec for CommitRequest {
             NonEmptyVec::try_new(argv).map_err(|_| ModelVisibleToolError::InvalidToolJson {
                 detail: "commit \"verify_cmd\" must contain at least one argv string".to_string(),
             })?;
+        if is_trivial_verify_cmd(verify_cmd.as_slice()) {
+            return Err(ModelVisibleToolError::CommitVerificationFailed {
+                exit_code: None,
+                output_preview: "trivial no-op verify_cmd (`true`, `:`, `echo`, `pass`) is forbidden in `commit`; pass an executable test, typecheck, or build command".to_string(),
+            });
+        }
         let message = decode_required_string(args, "message", true)?;
         Ok(Self {
             message,

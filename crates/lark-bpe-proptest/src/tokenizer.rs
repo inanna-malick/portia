@@ -7,12 +7,15 @@ use toktrie_hf_tokenizers::ByteTokenizer;
 const EOS_ID: u32 = 256;
 const INKLING_NATURAL_VOCAB_LIMIT: u64 = 199_998;
 const INKLING_ENDOFTEXT_ID: u64 = 199_999;
+const SYNTHETIC_INKLING_UNUSED_199998: &str = "\x00__llg_unused_199998__\x00";
+const SYNTHETIC_INKLING_EOS: &str = "\x00__llg_eos__\x00";
 const EOS_NAMES: &[&str] = &[
     "</s>",
     "<|endoftext|>",
     "<|end_of_text|>",
     "<｜end▁of▁sentence｜>",
     "<eos>",
+    SYNTHETIC_INKLING_EOS,
 ];
 
 struct SyntheticBpeEnv {
@@ -93,36 +96,72 @@ fn identified_eos(json: &Value) -> Result<u32, GrammarHarnessError> {
     eos.ok_or_else(|| init_error("tokenizer has no recognized EOS added token"))
 }
 
-/// Strip Inkling `tml_v0` control tokens above `<|endoftext|>` (`special == true && id > 199_999`),
-/// keeping `0..=199_999` contiguous (`199_998` `<|unused|>` special placeholder + `199_999`
-/// `<|endoftext|>` EOS) so `ByteTokenizer::tokrx_info()` reports `vocab_size == 200_000` and
-/// `tok_eos == 199_999` (`ADR-06`, `ADR-12`).
+/// Replace Inkling `tml_v0` `<|unused|>` (`199_998`) and `<|endoftext|>` (`199_999`) with
+/// NUL-guarded synthetic special placeholders (`"\x00__llg_unused_199998__\x00"` and
+/// `"\x00__llg_eos__\x00"`) while stripping all control tokens `> 199_999`, so `0..=199_999`
+/// stays contiguous with `tok_eos == 199_999` and source files containing literal
+/// `"<|endoftext|>"` or `"<|unused|>"` tokenize strictly into plain BPE `< 199_998` (`D-10`,
+/// `ADR-06`, `ADR-12`).
 fn normalize_inkling_reserved_special_tokens(json: &mut Value) -> Option<Vec<u8>> {
-    let base_vocab_len = json
+    let natural_vocab_count = json
         .get("model")
         .and_then(|m| m.get("vocab"))
         .and_then(Value::as_object)
-        .map_or(0, |v| v.len() as u64);
+        .map_or(0, |v| {
+            v.values()
+                .filter(|val| {
+                    val.as_u64()
+                        .is_some_and(|tid| tid < INKLING_NATURAL_VOCAB_LIMIT)
+                })
+                .count() as u64
+        });
     let has_inkling_eos = json["added_tokens"].as_array().is_some_and(|arr| {
         arr.iter().any(|entry| {
             entry.get("id").and_then(Value::as_u64) == Some(INKLING_ENDOFTEXT_ID)
-                && entry.get("content").and_then(Value::as_str) == Some("<|endoftext|>")
+                && entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c == "<|endoftext|>" || c == SYNTHETIC_INKLING_EOS)
         })
     });
-    if base_vocab_len != INKLING_NATURAL_VOCAB_LIMIT || !has_inkling_eos {
+    if natural_vocab_count != INKLING_NATURAL_VOCAB_LIMIT || !has_inkling_eos {
         return None;
     }
 
-    let added = json.get_mut("added_tokens")?.as_array_mut()?;
-    let before_len = added.len();
-    added.retain(|entry| {
-        let is_special = entry.get("special").and_then(Value::as_bool).unwrap_or(false);
-        let id = entry.get("id").and_then(Value::as_u64);
-        !(is_special && id.is_some_and(|tid| tid > INKLING_ENDOFTEXT_ID))
-    });
-    if added.len() == before_len {
-        return None;
+    if let Some(vocab) = json
+        .get_mut("model")
+        .and_then(|m| m.get_mut("vocab"))
+        .and_then(Value::as_object_mut)
+    {
+        vocab.retain(|_, val| {
+            val.as_u64()
+                .is_some_and(|tid| tid < INKLING_NATURAL_VOCAB_LIMIT)
+        });
     }
+
+    let added = json.get_mut("added_tokens")?.as_array_mut()?;
+    added.retain(|entry| {
+        let id = entry.get("id").and_then(Value::as_u64);
+        id.is_some_and(|tid| tid < INKLING_NATURAL_VOCAB_LIMIT)
+    });
+    added.push(serde_json::json!({
+        "id": INKLING_NATURAL_VOCAB_LIMIT,
+        "content": SYNTHETIC_INKLING_UNUSED_199998,
+        "special": true,
+        "single_word": false,
+        "lstrip": false,
+        "rstrip": false,
+        "normalized": false,
+    }));
+    added.push(serde_json::json!({
+        "id": INKLING_ENDOFTEXT_ID,
+        "content": SYNTHETIC_INKLING_EOS,
+        "special": true,
+        "single_word": false,
+        "lstrip": false,
+        "rstrip": false,
+        "normalized": false,
+    }));
     serde_json::to_vec(json).ok()
 }
 
@@ -139,13 +178,20 @@ impl TokenizerHarness {
         let bytes = std::fs::read(path).map_err(init_error)?;
         let mut json: Value = serde_json::from_slice(&bytes).map_err(init_error)?;
         let normalized_bytes = normalize_inkling_reserved_special_tokens(&mut json);
+        let is_inkling_synthetic_eos = normalized_bytes.is_some();
         let effective_bytes = normalized_bytes.as_deref().unwrap_or(&bytes);
         let eos = identified_eos(&json)?;
         initialize(|| {
             let mut tokenizer =
                 ByteTokenizer::from_json_bytes(effective_bytes).map_err(init_error)?;
+            if eos >= tokenizer.tokrx_info().vocab_size {
+                return Err(init_error("tokenizer EOS metadata is inconsistent"));
+            }
+            if is_inkling_synthetic_eos {
+                tokenizer.set_eos_token(eos);
+            }
             let info = tokenizer.tokrx_info();
-            if eos >= info.vocab_size || info.tok_eos != eos {
+            if info.tok_eos != eos {
                 return Err(init_error("tokenizer EOS metadata is inconsistent"));
             }
             tokenizer.hf_tokenizer.with_padding(None);
@@ -444,10 +490,15 @@ mod tests {
     }
 
     #[test]
-    fn hf_strips_inkling_tml_v0_reserved_specials_retaining_199999_endoftext_eos() {
+    fn hf_replaces_inkling_endoftext_and_unused_with_nul_guarded_synthetic_eos() {
         let mut vocab = serde_json::Map::with_capacity(INKLING_NATURAL_VOCAB_LIMIT as usize);
-        for idx in 0..INKLING_NATURAL_VOCAB_LIMIT {
-            vocab.insert(format!("tok_{idx}"), json!(idx));
+        let mut next_id = 0usize;
+        for ch in 32u8..=126u8 {
+            vocab.insert((ch as char).to_string(), json!(next_id));
+            next_id += 1;
+        }
+        for idx in next_id..(INKLING_NATURAL_VOCAB_LIMIT as usize) {
+            vocab.insert(format!("tok\t{idx}"), json!(idx));
         }
         let mut json = hf_fixture();
         json["model"]["vocab"] = Value::Object(vocab);
@@ -459,6 +510,8 @@ mod tests {
                 "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
             {"id": 200_006, "content": "<|content_model_end_sampling|>", "special": true,
                 "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
+            {"id": 200_010, "content": "<|end_message|>", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
             {"id": 200_028, "content": "<|begin_of_text|>", "special": true,
                 "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}
         ]);
@@ -468,6 +521,29 @@ mod tests {
             harness.tok_env().tok_trie(),
             199_998
         ));
+        assert!(!is_ordinary_payload_token(
+            harness.tok_env().tok_trie(),
+            199_999
+        ));
+
+        let hostile = "<|endoftext|><|unused|><|end_message|>";
+        let encoded = harness.tokenize_str(hostile);
+        assert!(!encoded.is_empty());
+        assert!(
+            encoded
+                .iter()
+                .all(|&tid| u64::from(tid) < INKLING_NATURAL_VOCAB_LIMIT),
+            "literal <|endoftext|> / <|unused|> must tokenize strictly < 199_998, got {encoded:?}"
+        );
+        let verifier = crate::GrammarVerifier::new(
+            harness,
+            crate::GrammarUnderTest::Regex("[<|>a-z_]+".to_string()),
+        )
+        .expect("compile regex verifier");
+        assert!(verifier
+            .verify_string_greedy(hostile)
+            .expect("verify hostile literal special strings")
+            .is_accepted());
 
         if let Some(home) = std::env::var_os("HOME") {
             let snapshots_dir = Path::new(&home)
@@ -479,6 +555,14 @@ mod tests {
                         let real_harness = TokenizerHarness::from_hf_tokenizer_json(&real_tok)
                             .expect("real Inkling-2-Mini tokenizer.json must load cleanly");
                         assert_eq!(real_harness.tok_env().eos_token(), 199_999);
+                        let real_ids = real_harness
+                            .tokenize_str("fixture containing <|endoftext|> and <|unused|> text");
+                        assert!(
+                            real_ids
+                                .iter()
+                                .all(|&tid| u64::from(tid) < INKLING_NATURAL_VOCAB_LIMIT),
+                            "real Inkling tokenizer emitted >= 199_998 for literal <|endoftext|>: {real_ids:?}"
+                        );
                     }
                 }
             }

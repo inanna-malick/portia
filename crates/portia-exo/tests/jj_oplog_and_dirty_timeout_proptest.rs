@@ -367,17 +367,22 @@ proptest! {
                         match out {
                             ExoToolOutcome::Ok {
                                 channel,
+                                exit_code,
                                 tracked_tree_mutated,
                                 tracked_diff_nonempty_vs_base,
                                 verification_passed,
                                 ..
                             } => {
                                 assert_eq!(channel, ExoChannel::Bash);
+                                assert_eq!(exit_code, Some(0));
                                 assert!(
                                     !tracked_tree_mutated,
                                     "untracked cache artifacts MUST NEVER spoof tracked_tree_mutated!"
                                 );
-                                assert!(verification_passed);
+                                assert!(
+                                    !verification_passed,
+                                    "exploratory cache-touching shell commands must not spoof verification_passed!"
+                                );
                                 assert_eq!(tracked_diff_nonempty_vs_base, shadow.has_diff_vs_base());
                             }
                             ExoToolOutcome::ModelError { error, .. } => {
@@ -684,12 +689,24 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
         .checkout_workspace(&sub_actor)
         .await
         .expect("checkout_workspace");
-    assert_eq!(ws_dir, ".exo_workspaces/tests+verifier");
+    assert!(
+        ws_dir.starts_with("/tmp/exo_ctl/") && ws_dir.ends_with("/ws/tests+verifier"),
+        "expected out-of-tree /tmp/exo_ctl/.../ws/tests+verifier, got {ws_dir}"
+    );
+    assert!(
+        !repo.join(".exo_workspaces").exists(),
+        "child workspaces must never be created inside primary repo!"
+    );
     assert!(!sandbox
         .tracked_tree_digest()
         .await
         .expect("digest")
         .non_empty_vs_base);
+    sandbox
+        .cleanup_child_workspace(&sub_actor, None)
+        .await
+        .expect("cleanup verifier workspace");
+    assert!(!Path::new(&ws_dir).exists());
 
     let resp_out = exec_respond(
         &sandbox,
@@ -723,6 +740,28 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
         py_out,
         ExoToolOutcome::Ok {
             channel: ExoChannel::Python,
+            exit_code: Some(0),
+            tracked_tree_mutated: false,
+            verification_passed: false,
+            ..
+        }
+    ));
+
+    let py_verify_out = exec_python(
+        &mut sandbox,
+        &PythonRequest {
+            source: "assert 6 * 7 == 42".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("python verify io")
+    .expect("python verify ok");
+    assert!(matches!(
+        py_verify_out,
+        ExoToolOutcome::Ok {
+            channel: ExoChannel::Python,
+            exit_code: Some(0),
             tracked_tree_mutated: false,
             verification_passed: true,
             ..
@@ -892,9 +931,14 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
     assert_eq!(spawned_spec.wired_env["GIT_CONFIG_KEY_0"], "safe.directory");
     assert_eq!(spawned_spec.wired_env["GIT_CONFIG_VALUE_0"], "*");
     assert!(spawned_spec.wired_env["PYTHONPATH"].contains("tests+spec"));
-    assert!(spawned_spec.wired_env["CARGO_TARGET_DIR"].starts_with("/tmp/exo-cargo-"));
+    assert!(
+        !spawned_spec.wired_env["PYTHONPATH"].ends_with("/src"),
+        "PYTHONPATH must never unconditionally inject <ws>/src: {}",
+        spawned_spec.wired_env["PYTHONPATH"]
+    );
+    assert!(spawned_spec.wired_env["CARGO_TARGET_DIR"].starts_with("/tmp/exo_ctl/"));
     assert_eq!(spawned_spec.wired_env["CUDA_VISIBLE_DEVICES"], "");
-    assert!(repo.join(&spawned_spec.workspace_rel_dir).join("node_modules").exists());
+    assert!(Path::new(&spawned_spec.workspace_rel_dir).join("node_modules").exists());
 
     // 3. Each child edits its owned path inside its isolated secondary workspace.
     sandbox.select_actor(&spec_actor).expect("select spec");
@@ -1085,14 +1129,30 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
         conflict_merge.conflicted_paths
     );
 
-    // Restore pre-conflict op and finalize clean Git `HEAD`.
-    sandbox
-        .rewind_to_op(&conflict_merge.pre_merge_op_id)
-        .await
-        .expect("rewind pre-conflict op");
+    // `octo_merge_children` already rolled back the conflict actor-locally, and global `rewind_to_op`
+    // is strictly forbidden while `actors.len() > 1`!
+    assert!(
+        sandbox
+            .rewind_to_op(&conflict_merge.pre_merge_op_id)
+            .await
+            .is_err(),
+        "global rewind_to_op must fail closed when sibling workspaces are active!"
+    );
+    for child in [&spec_actor, &impl_actor, &c1, &c2] {
+        sandbox
+            .cleanup_child_workspace(child, None)
+            .await
+            .expect("cleanup child workspace");
+    }
+    assert_eq!(sandbox.actor_count(), 1);
+    assert!(
+        !std::fs::read_to_string(repo.join("src/lib.rs"))
+            .expect("read lib after conflict rollback")
+            .contains("<<<<<<<")
+    );
 
     // 7. Mutating `verify_cmd` inside `Commit` (`digest_before != digest_after_verify`) MUST fail closed
-    //    with `CommitVerificationFailed` and roll back the side-effect via `jj op restore`!
+    //    with `CommitVerificationFailed` and roll back the side-effect via actor-local `jj restore`!
     let before_lib = std::fs::read_to_string(repo.join("src/lib.rs")).expect("read lib before");
     let mutating_commit = exec_commit(
         &mut sandbox,
@@ -1123,8 +1183,9 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
         "mutating verify_cmd side-effect must be rolled back"
     );
 
-    // 8. `> 1 MiB` (`2 MiB`) binary artifact created in `Bash` survives `jj` auto-snapshot (`64MiB` cap),
-    //    and `.exo_spill/` never spoofs `tracked_tree_mutated`!
+    // 8. Under `snapshot.auto-track = "none()"`, a `2 MiB` binary artifact created in `Bash` stays
+    //    `100%` untracked by construction (emitting `[untracked new files: ...]`), AND once explicitly
+    //    tracked via `track_workspace_paths` snapshots cleanly under `snapshot.max-new-file-size = "64MiB"`!
     let spill_and_bin = exec_bash(
         &mut sandbox,
         &BashRequest {
@@ -1144,8 +1205,10 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
         }
     ));
 
-    // Also verify a tracked `2 MiB` file created in `Bash` snapshots cleanly under `64MiB` limit, then rewind!
-    let pre_2mb_op = sandbox.tracked_tree_digest().await.expect("op").jj_op_id;
+    let pre_2mb_commit = sandbox
+        .actor_effective_commit(&ActorId::root())
+        .await
+        .expect("pre_2mb_commit");
     let create_2mb = exec_bash(
         &mut sandbox,
         &BashRequest {
@@ -1155,19 +1218,42 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
         },
     )
     .await
-    .expect("2 MiB jj snapshot must succeed under 64MiB limit")
+    .expect("2 MiB bash io")
     .expect("2 MiB bash ok");
-    assert!(matches!(
-        create_2mb,
+    match create_2mb {
         ExoToolOutcome::Ok {
-            tracked_tree_mutated: true,
+            rendered_wire_body,
+            tracked_tree_mutated,
             ..
+        } => {
+            assert!(
+                !tracked_tree_mutated,
+                "untracked Bash binary must NOT auto-track under snapshot.auto-track = none()!"
+            );
+            assert!(
+                rendered_wire_body.contains("[untracked new files: big_tool.bin"),
+                "expected untracked file hint in: {rendered_wire_body}"
+            );
         }
-    ));
+        other => panic!("unexpected 2 MiB bash outcome: {other:?}"),
+    }
+    let big_rel = WorkspaceRelPath::new("big_tool.bin").expect("rel");
     sandbox
-        .rewind_to_op(&pre_2mb_op)
+        .track_workspace_paths(std::slice::from_ref(&big_rel))
         .await
-        .expect("rewind 2 MiB file");
+        .expect("explicit track_workspace_paths under 64MiB cap");
+    assert!(
+        sandbox
+            .tracked_tree_digest()
+            .await
+            .expect("digest with 2MiB tracked")
+            .non_empty_vs_base
+    );
+    sandbox
+        .restore_active_workspace_to_commit(&pre_2mb_commit)
+        .await
+        .expect("restore_active_workspace_to_commit");
+    assert!(!repo.join("big_tool.bin").exists());
 
     let original_base = sandbox.base_git_rev().to_string();
     let final_head = sandbox
@@ -1196,4 +1282,480 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
         .await
         .expect("patch vs original base");
     assert!(!reattached_patch.trim().is_empty());
+}
+
+#[tokio::test]
+async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_model_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmpl = template_repo();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    copy_dir_recursive(&tmpl.git_only_path, &repo);
+
+    // Pre-populate `<repo>/target` (Boa warm target dir) and nested `*/*/node_modules`!
+    std::fs::create_dir_all(repo.join("target/release")).expect("mkdir target");
+    std::fs::create_dir_all(repo.join("frontend/node_modules/ui_kit")).expect("mkdir frontend nm");
+    std::fs::write(
+        repo.join("frontend/node_modules/ui_kit/index.js"),
+        b"export const BTN = 'ok';\n",
+    )
+    .expect("write frontend nm");
+    std::fs::create_dir_all(repo.join("packages/web/node_modules/dep")).expect("mkdir pkg nm");
+    std::fs::write(
+        repo.join("packages/web/node_modules/dep/mod.js"),
+        b"export const DEP_VER = 7;\n",
+    )
+    .expect("write pkg nm");
+
+    // Seed an editable Python package in `<repo>/editable_pkg` so we can verify PEP 660 redirect
+    // from `<repo>` -> `<child_ws>` AND `sys.modules` eviction across `Edit`!
+    std::fs::create_dir_all(repo.join("editable_pkg")).expect("mkdir editable_pkg");
+    std::fs::write(repo.join("editable_pkg/__init__.py"), b"").expect("init py");
+    std::fs::write(
+        repo.join("editable_pkg/calc.py"),
+        b"def val() -> int:\n    return 100\n",
+    )
+    .expect("calc py");
+    for args in [&["add", "editable_pkg"][..], &["commit", "-q", "-m", "add editable_pkg"][..]] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@local")
+            .status()
+            .expect("git commit editable_pkg");
+        assert!(st.success());
+    }
+
+    let mut sandbox =
+        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+            .await
+            .expect("init_or_attach");
+
+    // 1. `.jj/repo/config.toml` sets `auto-track = "none()"` + `max-new-file-size = "64MiB"`, and
+    //    `root` preserves warm `<repo>/target` instead of forcing cold `/tmp` rebuilds!
+    let jj_cfg = std::fs::read_to_string(repo.join(".jj/repo/config.toml")).expect("read jj cfg");
+    assert!(jj_cfg.contains("auto-track = \"none()\""));
+    assert!(jj_cfg.contains("max-new-file-size = \"64MiB\""));
+    assert_eq!(
+        sandbox.active_wired_env()["CARGO_TARGET_DIR"],
+        repo.join("target").display().to_string(),
+        "root must preserve pre-existing <repo>/target instead of redirecting to /tmp!"
+    );
+
+    // 2. `Edit` creating a new file in `pkg/build/helper.rs` sets mode `0o644` (not `0o600`!),
+    //    tracks it via `jj file track`, and root-anchored `/build/` does NOT hide `pkg/build/`!
+    exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("pkg/build/helper.rs").unwrap(),
+                old: String::new(),
+                new: "pub const NESTED_BUILD_MARKER: u32 = 777;\n".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("edit pkg/build/helper.rs io")
+    .expect("edit pkg/build/helper.rs ok");
+
+    let helper_mode = std::fs::metadata(repo.join("pkg/build/helper.rs"))
+        .expect("helper meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        helper_mode, 0o644,
+        "Edit new file mode must be 0o644 (not NamedTempFile 0o600), got {helper_mode:#o}"
+    );
+    let rg_nested = exec_rg(
+        &sandbox,
+        &RgRequest {
+            pat: "NESTED_BUILD_MARKER".to_string(),
+            path: WorkspaceRelPath::root_dot(),
+            max_hits: 10,
+            offset: 0,
+            glob: None,
+            case_insensitive: false,
+            context_lines: 0,
+        },
+    )
+    .await
+    .expect("rg io")
+    .expect("rg ok");
+    match rg_nested {
+        ExoToolOutcome::Ok {
+            rendered_wire_body, ..
+        } => assert!(
+            rendered_wire_body.contains("pkg/build/helper.rs"),
+            "root-anchored /build/ must NOT hide pkg/build/helper.rs in rg: {rendered_wire_body}"
+        ),
+        other => panic!("unexpected rg outcome: {other:?}"),
+    }
+
+    // Meanwhile root `build/out.o` created in `Bash` IS ignored (`0` untracked noise, `0` mutation):
+    let root_build_bash = exec_bash(
+        &mut sandbox,
+        &BashRequest {
+            cmd: "mkdir -p build .gocache .vulture-cache && echo bin > build/out.o && echo c > .gocache/x"
+                .to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("bash build io")
+    .expect("bash build ok");
+    match root_build_bash {
+        ExoToolOutcome::Ok {
+            rendered_wire_body,
+            tracked_tree_mutated,
+            ..
+        } => {
+            assert!(!tracked_tree_mutated);
+            assert!(!rendered_wire_body.contains("[untracked new files:"));
+        }
+        other => panic!("unexpected bash build outcome: {other:?}"),
+    }
+
+    // Seal root checkpoint t0 so child spawns with `pkg/build/helper.rs` & `editable_pkg/calc.py`.
+    exec_commit(
+        &mut sandbox,
+        TurnId(0),
+        &CommitRequest {
+            message: "seal root t0".to_string(),
+            verify_cmd: NonEmptyVec::from_head_tail(
+                "python3".to_string(),
+                ["-c".to_string(), "assert True".to_string()],
+            ),
+        },
+    )
+    .await
+    .expect("commit t0 io")
+    .expect("commit t0 ok");
+
+    // 3. Out-of-tree child workspace: nested `*/node_modules` & `*/*/node_modules` readable via
+    //    `Read`/`Rg`, PEP 660 finder redirect from `<repo>` -> `<child_ws>`, `sys.modules` eviction
+    //    on `Edit`, and actor-local `Rewind` + monotonic `rewind_floor`!
+    let child_a = ActorId::new("impl/alpha").unwrap();
+    let child_b = ActorId::new("impl/beta").unwrap();
+    let spawned_a = sandbox
+        .spawn_child_workspace(
+            &ActorId::root(),
+            &child_a,
+            WorkspaceLease {
+                actor_id: child_a.clone(),
+                owned_paths: OwnedPathSet::Unrestricted,
+                read_only: false,
+            },
+        )
+        .await
+        .expect("spawn child_a");
+    let _spawned_b = sandbox
+        .spawn_child_workspace(
+            &ActorId::root(),
+            &child_b,
+            WorkspaceLease {
+                actor_id: child_b.clone(),
+                owned_paths: OwnedPathSet::Unrestricted,
+                read_only: false,
+            },
+        )
+        .await
+        .expect("spawn child_b");
+    assert!(spawned_a.wired_env["CARGO_TARGET_DIR"].starts_with("/tmp/exo_ctl/"));
+
+    sandbox.select_actor(&child_a).expect("select child_a");
+    let nm_read = exec_read(
+        &sandbox,
+        &ReadRequest {
+            spans: NonEmptyVec::from_head_tail(
+                LineSpanSpec {
+                    path: WorkspaceRelPath::new("frontend/node_modules/ui_kit/index.js").unwrap(),
+                    lo: Some(1),
+                    hi: Some(5),
+                },
+                [LineSpanSpec {
+                    path: WorkspaceRelPath::new("packages/web/node_modules/dep/mod.js").unwrap(),
+                    lo: Some(1),
+                    hi: Some(5),
+                }],
+            ),
+        },
+    )
+    .await
+    .expect("nm read io")
+    .expect("nm read ok");
+    match nm_read {
+        ExoToolOutcome::Ok {
+            rendered_wire_body, ..
+        } => {
+            assert!(rendered_wire_body.contains("BTN = 'ok'"));
+            assert!(rendered_wire_body.contains("DEP_VER = 7"));
+        }
+        other => panic!("expected symlinked node_modules Read ok, got {other:?}"),
+    }
+
+    // Edit `editable_pkg/calc.py` in `child_a` to `200`, register a simulated PEP 660 meta_path
+    // finder hardcoded to `<repo>/editable_pkg` (re-running `sitecustomize`), and verify import
+    // resolves to `<child_a_ws>/editable_pkg/calc.py` (`200`), then after `Edit` -> `300` immediately
+    // reloads `300` (`sys.modules` eviction!) while `<repo>/editable_pkg/calc.py` stays `100`!
+    exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("editable_pkg/calc.py").unwrap(),
+                old: "return 100".to_string(),
+                new: "return 200".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("edit calc 200 io")
+    .expect("edit calc 200 ok");
+    exec_commit(
+        &mut sandbox,
+        TurnId(1),
+        &CommitRequest {
+            message: "child_a t1 = 200".to_string(),
+            verify_cmd: NonEmptyVec::from_head_tail(
+                "python3".to_string(),
+                ["-c".to_string(), "assert True".to_string()],
+            ),
+        },
+    )
+    .await
+    .expect("child_a commit t1 io")
+    .expect("child_a commit t1 ok");
+
+    let repo_canon_str = repo.canonicalize().unwrap().display().to_string();
+    let py_pep660 = exec_python(
+        &mut sandbox,
+        &PythonRequest {
+            source: format!(
+                concat!(
+                    "import importlib.machinery, importlib.util, os, sys, sitecustomize\n",
+                    "REPO = {repo:?}\n",
+                    "class Pep660RepoFinder:\n",
+                    "    @classmethod\n",
+                    "    def find_spec(cls, fullname, path=None, target=None):\n",
+                    "        if fullname == 'editable_pkg':\n",
+                    "            p = os.path.join(REPO, 'editable_pkg', '__init__.py')\n",
+                    "            return importlib.util.spec_from_file_location(fullname, p, submodule_search_locations=[os.path.join(REPO, 'editable_pkg')])\n",
+                    "        if fullname == 'editable_pkg.calc':\n",
+                    "            p = os.path.join(REPO, 'editable_pkg', 'calc.py')\n",
+                    "            return importlib.util.spec_from_file_location(fullname, p)\n",
+                    "        return None\n",
+                    "sys.meta_path.insert(0, Pep660RepoFinder)\n",
+                    "import importlib; importlib.reload(sitecustomize)\n",
+                    "import editable_pkg.calc as c\n",
+                    "assert c.val() == 200, f'got {{c.val()}} from {{c.__file__}}'\n",
+                    "print('PEP660_V1=', c.val())\n"
+                ),
+                repo = repo_canon_str
+            ),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("py pep660 io")
+    .expect("py pep660 ok");
+    match py_pep660 {
+        ExoToolOutcome::Ok {
+            rendered_wire_body,
+            exit_code,
+            ..
+        } => {
+            assert_eq!(exit_code, Some(0), "pep660 failed: {rendered_wire_body}");
+            assert!(rendered_wire_body.contains("PEP660_V1= 200"));
+        }
+        other => panic!("unexpected py_pep660: {other:?}"),
+    }
+
+    // Edit `editable_pkg/calc.py` -> `300`: next REPL turn MUST evict cached `editable_pkg.calc`!
+    exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("editable_pkg/calc.py").unwrap(),
+                old: "return 200".to_string(),
+                new: "return 300".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("edit calc 300 io")
+    .expect("edit calc 300 ok");
+
+    let py_evicted = exec_python(
+        &mut sandbox,
+        &PythonRequest {
+            source: "import editable_pkg.calc as c2\nassert c2.val() == 300\nprint('PEP660_V2=', c2.val())\n"
+                .to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("py evicted io")
+    .expect("py evicted ok");
+    match py_evicted {
+        ExoToolOutcome::Ok {
+            rendered_wire_body,
+            exit_code,
+            ..
+        } => {
+            assert_eq!(exit_code, Some(0), "eviction failed: {rendered_wire_body}");
+            assert!(rendered_wire_body.contains("PEP660_V2= 300"));
+        }
+        other => panic!("unexpected py_evicted: {other:?}"),
+    }
+    assert!(
+        std::fs::read_to_string(repo.join("editable_pkg/calc.py"))
+            .unwrap()
+            .contains("return 100"),
+        "primary <repo>/editable_pkg/calc.py must remain 100% untouched!"
+    );
+
+    // Mutate `child_b`, then actor-locally `Rewind` `child_a` to `TurnId(1)` (`200`): `child_b` MUST
+    // keep its edit untouched, and `advance_actor_rewind_floor(TurnId(2))` MUST block rewinding to `t1`!
+    sandbox.select_actor(&child_b).expect("select child_b");
+    exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/cancel.rs").unwrap(),
+                old: "\"initial\"".to_string(),
+                new: "\"sibling_beta_intact\"".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("child_b edit io")
+    .expect("child_b edit ok");
+
+    sandbox.select_actor(&child_a).expect("select child_a");
+    exec_rewind(
+        &mut sandbox,
+        &RewindRequest {
+            to_turn: TurnId(1),
+            lesson: "revert 300 -> 200 actor-locally".to_string(),
+        },
+    )
+    .await
+    .expect("actor-local rewind io")
+    .expect("actor-local rewind ok");
+
+    sandbox.select_actor(&child_b).expect("select child_b");
+    let beta_read = exec_read(
+        &sandbox,
+        &ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::new("src/cancel.rs").unwrap(),
+                lo: Some(1),
+                hi: Some(5),
+            }),
+        },
+    )
+    .await
+    .expect("beta read io")
+    .expect("beta read ok");
+    match beta_read {
+        ExoToolOutcome::Ok {
+            rendered_wire_body, ..
+        } => assert!(
+            rendered_wire_body.contains("sibling_beta_intact"),
+            "actor-local Rewind on child_a must NEVER wipe sibling child_b: {rendered_wire_body}"
+        ),
+        other => panic!("unexpected beta_read: {other:?}"),
+    }
+
+    sandbox.advance_actor_rewind_floor(&child_a, TurnId(2));
+    sandbox.select_actor(&child_a).expect("select child_a");
+    let below_floor = exec_rewind(
+        &mut sandbox,
+        &RewindRequest {
+            to_turn: TurnId(1),
+            lesson: "must fail below floor".to_string(),
+        },
+    )
+    .await
+    .expect("below_floor io");
+    assert!(
+        matches!(
+            below_floor,
+            Err(ModelVisibleToolError::SupervisionRejected { .. })
+        ),
+        "rewind below monotonic rewind_floor must return SupervisionRejected, got {below_floor:?}"
+    );
+
+    // 4. Root Approach B: POSIX user-space tool mistakes (`ENOENT` verify_cmd, `ENOTDIR` edit path,
+    //    `0000` chmod dir) return `ModelVisibleToolError`, NEVER `HarnessInternalError`!
+    sandbox.select_actor(&ActorId::root()).expect("select root");
+    let missing_verify = exec_commit(
+        &mut sandbox,
+        TurnId(5),
+        &CommitRequest {
+            message: "missing pytest".to_string(),
+            verify_cmd: NonEmptyVec::singleton("nonexistent_pytest_binary_xyz".to_string()),
+        },
+    )
+    .await
+    .expect("missing verify_cmd must NOT return HarnessInternalError!");
+    assert!(matches!(
+        missing_verify,
+        Err(ModelVisibleToolError::CommitVerificationFailed { .. })
+    ));
+
+    let enotdir_edit = exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/lib.rs/sub.rs").unwrap(),
+                old: String::new(),
+                new: "x\n".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("ENOTDIR edit must NOT return HarnessInternalError!");
+    assert!(matches!(
+        enotdir_edit,
+        Err(ModelVisibleToolError::ToolExecutionIo { .. } | ModelVisibleToolError::PathNotFound { .. })
+    ));
+
+    let locked_dir = repo.join("locked_sub");
+    std::fs::create_dir_all(&locked_dir).expect("mkdir locked_sub");
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 0000");
+    let chmod_bash_res = exec_bash(
+        &mut sandbox,
+        &BashRequest {
+            cmd: "echo ok".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await;
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("restore chmod 0755");
+    std::fs::remove_dir_all(&locked_dir).expect("rm locked_sub");
+    assert!(
+        chmod_bash_res.is_ok(),
+        "0000 directory during CaptureDirModes must never abort episode with HarnessInternalError: {chmod_bash_res:?}"
+    );
+
+    sandbox
+        .cleanup_child_workspace(&child_a, None)
+        .await
+        .expect("cleanup child_a");
+    sandbox
+        .cleanup_child_workspace(&child_b, None)
+        .await
+        .expect("cleanup child_b");
 }

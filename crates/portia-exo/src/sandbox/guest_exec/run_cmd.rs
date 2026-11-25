@@ -2,8 +2,9 @@
 //! `.exo_spill_*` large-output spill files) and directory-mode snapshot/restore (`ADR-09`).
 
 use super::{
-    build_augmented_path, lock_unpoisoned, os_error_reply, resolve_existing_in_workspace,
-    resolve_program_in_effective_path, split_display_lines,
+    build_augmented_path, exo_control_root_for_repo, lock_unpoisoned,
+    resolve_existing_in_workspace_with_repo, resolve_program_in_effective_path,
+    split_display_lines, user_fs_io_error_reply,
 };
 use crate::error::ModelVisibleToolError;
 use crate::sandbox::guest_protocol::{ExecOutput, GuestBashRequest, GuestOpReply};
@@ -306,6 +307,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn exec_run_command_op(
     ws_canon: &Path,
+    primary_repo_canon: Option<&Path>,
     bins_dir: Option<&Path>,
     seq: Option<u64>,
     registry: Option<&Arc<Mutex<ActiveRunRegistry>>>,
@@ -326,8 +328,16 @@ pub(super) fn exec_run_command_op(
             ws_canon.to_path_buf()
         } else if Path::new(trimmed).is_absolute() {
             let p = Path::new(trimmed);
+            let repo_c = primary_repo_canon.unwrap_or(ws_canon);
+            let ctl_ws = exo_control_root_for_repo(repo_c).join("ws");
             match p.canonicalize() {
-                Ok(c) if c.starts_with(ws_canon) => c,
+                Ok(c)
+                    if c.starts_with(ws_canon)
+                        || c.starts_with(repo_c)
+                        || ctl_ws.canonicalize().is_ok_and(|ctl_c| c.starts_with(&ctl_c)) =>
+                {
+                    c
+                }
                 _ => {
                     return GuestOpReply::ModelError(
                         ModelVisibleToolError::OutsideWorkspaceLease {
@@ -341,7 +351,7 @@ pub(super) fn exec_run_command_op(
                 Ok(r) => r,
                 Err(e) => return GuestOpReply::ModelError(ModelVisibleToolError::InvalidPath(e)),
             };
-            match resolve_existing_in_workspace(ws_canon, &rel) {
+            match resolve_existing_in_workspace_with_repo(ws_canon, primary_repo_canon, &rel) {
                 Ok(p) => p,
                 Err(e) => return GuestOpReply::ModelError(e),
             }
@@ -357,6 +367,15 @@ pub(super) fn exec_run_command_op(
     if root_nm_bin.is_dir() && root_nm_bin != actor_nm_bin {
         nm_prepend.push(root_nm_bin.display().to_string());
     }
+    if let Some(repo_c) = primary_repo_canon {
+        let primary_nm_bin = repo_c.join("node_modules").join(".bin");
+        if primary_nm_bin.is_dir()
+            && primary_nm_bin != actor_nm_bin
+            && primary_nm_bin != root_nm_bin
+        {
+            nm_prepend.push(primary_nm_bin.display().to_string());
+        }
+    }
     if let Some(wire_prepend) = env.get("EXO_PATH_PREPEND") {
         if !wire_prepend.trim().is_empty() {
             nm_prepend.push(wire_prepend.clone());
@@ -369,6 +388,10 @@ pub(super) fn exec_run_command_op(
         env.get("PATH").map(String::as_str),
     );
     let resolved_prog = resolve_program_in_effective_path(&program, bins_dir, &effective_path);
+
+    if let Some(tmpdir) = env.get("TMPDIR").map(String::as_str).filter(|s| !s.trim().is_empty()) {
+        let _ = std::fs::create_dir_all(tmpdir);
+    }
 
     let mut cmd = Command::new(&resolved_prog);
     cmd.args(&args)
@@ -401,7 +424,7 @@ pub(super) fn exec_run_command_op(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            return os_error_reply(
+            return user_fs_io_error_reply(
                 "spawn_command",
                 Some(resolved_prog.display().to_string()),
                 &err,
@@ -538,6 +561,7 @@ const MAX_BASH_INLINE_BYTES: usize = 30 * 1024;
 
 pub(super) fn exec_bash_command_op(
     ws_canon: &Path,
+    primary_repo_canon: Option<&Path>,
     bins_dir: Option<&Path>,
     seq: Option<u64>,
     registry: Option<&Arc<Mutex<ActiveRunRegistry>>>,
@@ -547,9 +571,17 @@ pub(super) fn exec_bash_command_op(
     let edge_lines = req.preview_edge_lines.max(1);
     let turn_index = req.turn_index;
     let req_cwd = req.cwd.clone();
+    let configured_spill_dir = req
+        .env
+        .get("EXO_SPILL_DIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
     let raw_reply = exec_run_command_op(
         ws_canon,
+        primary_repo_canon,
         bins_dir,
         seq,
         registry,
@@ -579,12 +611,16 @@ pub(super) fn exec_bash_command_op(
         return GuestOpReply::CommandDone(out);
     }
 
-    let base_spill_root = if req_cwd.trim().is_empty() || req_cwd.trim() == "." {
-        ws_canon.to_path_buf()
+    let spill_dir = if let Some(ext_spill) = configured_spill_dir {
+        ext_spill
     } else {
-        ws_canon.join(req_cwd.trim())
+        let base_spill_root = if req_cwd.trim().is_empty() || req_cwd.trim() == "." {
+            ws_canon.to_path_buf()
+        } else {
+            ws_canon.join(req_cwd.trim())
+        };
+        base_spill_root.join(".exo_spill")
     };
-    let spill_dir = base_spill_root.join(".exo_spill");
     let _ = std::fs::create_dir_all(&spill_dir);
     let spill_path_str = format!(".exo_spill/cmd_t{turn_index}.log");
     let spill_path = spill_dir.join(format!("cmd_t{turn_index}.log"));
@@ -692,8 +728,17 @@ fn collect_dir_modes_recursive(
     out.push((rel, meta.permissions().mode() & 0o7777));
 
     let mut children = Vec::new();
-    for entry_res in std::fs::read_dir(current_dir)? {
-        let entry = entry_res?;
+    let rd = match std::fs::read_dir(current_dir) {
+        Ok(r) => r,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry_res in rd {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            Err(err) => return Err(err),
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         if matches!(name.as_str(), ".git" | ".jj") {
             continue;
@@ -715,9 +760,9 @@ fn resolve_dir_modes_root(ws_canon: &Path, root: &str) -> Result<PathBuf, GuestO
         return Ok(ws_canon.to_path_buf());
     }
     if Path::new(trimmed).is_absolute() {
-        let canon = Path::new(trimmed)
-            .canonicalize()
-            .map_err(|err| os_error_reply("capture_dir_modes_root", Some(root.to_string()), &err))?;
+        let canon = Path::new(trimmed).canonicalize().map_err(|err| {
+            user_fs_io_error_reply("capture_dir_modes_root", Some(root.to_string()), &err)
+        })?;
         if !canon.starts_with(ws_canon) {
             return Err(GuestOpReply::ModelError(
                 ModelVisibleToolError::OutsideWorkspaceLease {
@@ -729,7 +774,7 @@ fn resolve_dir_modes_root(ws_canon: &Path, root: &str) -> Result<PathBuf, GuestO
     }
     let rel = WorkspaceRelPath::new(trimmed)
         .map_err(|e| GuestOpReply::ModelError(ModelVisibleToolError::InvalidPath(e)))?;
-    resolve_existing_in_workspace(ws_canon, &rel).map_err(GuestOpReply::ModelError)
+    resolve_existing_in_workspace_with_repo(ws_canon, None, &rel).map_err(GuestOpReply::ModelError)
 }
 
 pub(super) fn exec_capture_dir_modes(ws_canon: &Path, root: &str) -> GuestOpReply {
@@ -739,7 +784,7 @@ pub(super) fn exec_capture_dir_modes(ws_canon: &Path, root: &str) -> GuestOpRepl
     };
     let mut entries = Vec::new();
     if let Err(err) = collect_dir_modes_recursive(&base, &base, &mut entries) {
-        return os_error_reply("capture_dir_modes", Some(root.to_string()), &err);
+        return user_fs_io_error_reply("capture_dir_modes", Some(root.to_string()), &err);
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -761,12 +806,12 @@ pub(super) fn exec_restore_dir_modes(ws_canon: &Path, root: &str, digest: &str) 
     };
     let snapshot = lock_unpoisoned(dir_mode_store()).get(digest).cloned();
     let Some(entries) = snapshot else {
-        return GuestOpReply::OsError {
-            op: Cow::Borrowed("restore_dir_modes"),
-            errno: None,
+        return GuestOpReply::ModelError(ModelVisibleToolError::ToolExecutionIo {
+            op: "restore_dir_modes".to_string(),
             path: Some(root.to_string()),
-            message: format!("unknown directory-mode digest {digest:?}"),
-        };
+            errno: None,
+            detail: format!("unknown directory-mode digest {digest:?}"),
+        });
     };
     for (rel, mode) in entries {
         let dir_path = if rel == "." {
@@ -778,7 +823,7 @@ pub(super) fn exec_restore_dir_modes(ws_canon: &Path, root: &str, digest: &str) 
             if meta.is_dir() && !meta.file_type().is_symlink() {
                 let perms = std::fs::Permissions::from_mode(mode);
                 if let Err(err) = std::fs::set_permissions(&dir_path, perms) {
-                    return os_error_reply("restore_dir_modes_chmod", Some(rel), &err);
+                    return user_fs_io_error_reply("restore_dir_modes_chmod", Some(rel), &err);
                 }
             }
         }

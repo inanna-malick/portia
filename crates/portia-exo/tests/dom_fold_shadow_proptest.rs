@@ -1102,3 +1102,156 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
         "CachedClone charter and Parent IPC must stay in strict causal order across fold!"
     );
 }
+
+#[test]
+fn anti_self_amnesia_fold_retains_mutating_receipts_across_multi_fold_and_section_alias() {
+    use portia_exo::{BashRequest, CommitRequest};
+
+    let mut tree = initial_context_tree();
+
+    // t0: mutating Edit on `src/lib.rs`
+    let t0_edit = make_turn_node(
+        TurnId(0),
+        ExoToolCall::Edit(EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/lib.rs").unwrap(),
+                old: "old".to_string(),
+                new: "new".to_string(),
+                replace_all: false,
+            }),
+        }),
+        "applied 1 edit to src/lib.rs",
+        true,
+    );
+    // t1: non-mutating Read on `src/lib.rs` (must NOT emit a mutation receipt)
+    let t1_read = make_turn_node(
+        TurnId(1),
+        ExoToolCall::Read(ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::new("src/lib.rs").unwrap(),
+                lo: Some(1),
+                hi: Some(10),
+            }),
+        }),
+        "1: new",
+        false,
+    );
+    // t2: Commit sealing checkpoint
+    let mut t2_commit = make_turn_node(
+        TurnId(2),
+        ExoToolCall::Commit(CommitRequest {
+            message: "fix parser off-by-one".to_string(),
+            verify_cmd: NonEmptyVec::singleton("pytest".to_string()),
+        }),
+        "sealed checkpoint t2",
+        false,
+    );
+    if let ExoToolOutcome::Ok {
+        ref mut verification_passed,
+        ref mut tracked_diff_nonempty_vs_base,
+        ..
+    } = t2_commit.outcome
+    {
+        *verification_passed = true;
+        *tracked_diff_nonempty_vs_base = true;
+    }
+    // t3: mutating Bash touching `src/gen.rs`
+    let mut t3_bash = make_turn_node(
+        TurnId(3),
+        ExoToolCall::Bash(BashRequest {
+            cmd: "python3 gen.py > src/gen.rs".to_string(),
+            timeout_ms: None,
+        }),
+        "exit_code=Some(0)",
+        true,
+    );
+    if let ExoToolOutcome::Ok {
+        ref mut touched_paths,
+        ..
+    } = t3_bash.outcome
+    {
+        touched_paths.push(WorkspaceRelPath::new("src/gen.rs").unwrap());
+    }
+
+    for node in [t0_edit, t1_read, t2_commit, t3_bash] {
+        tree.children.push(RoseTree {
+            label: ContextNode::TurnRecord(Box::new(node)),
+            children: Vec::new(),
+        });
+    }
+
+    // Fold #1 via `.section(...)` alias pruning t0, t1, t2 while keeping t3:
+    let fold1 = parse_fold_program(
+        "ctx.keep_goal().section(\"Phase 1\", \"Parser patched\").keep_last_turns(1).build()",
+    )
+    .expect("parse .section(...) fold alias");
+    let tree_after_fold1 =
+        evaluate_fold_program(&tree, &fold1, synthetic_pin_resolver, synthetic_encode_plain)
+            .expect("eval fold 1");
+    assert_tree_wire_integrity(&tree_after_fold1);
+
+    let fold1_markdowns: String = tree_after_fold1
+        .children
+        .iter()
+        .filter_map(|c| match &c.label {
+            ContextNode::FoldedSection { wire_text, .. } => Some(wire_text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        fold1_markdowns.contains("[t0 edit receipt:") && fold1_markdowns.contains("src/lib.rs"),
+        "Fold #1 must retain indestructible t0 edit receipt, got:\n{fold1_markdowns}"
+    );
+    assert!(
+        fold1_markdowns.contains("[t2 commit receipt:")
+            && fold1_markdowns.contains("fix parser off-by-one"),
+        "Fold #1 must retain indestructible t2 commit receipt, got:\n{fold1_markdowns}"
+    );
+    assert!(
+        !fold1_markdowns.contains("[t1 read receipt:"),
+        "non-mutating Read turn t1 must NOT emit a mutation receipt!"
+    );
+
+    // Fold #2 via `del ctx.t3` AND a subsequent `RetentionChain`: prior t0/t2 receipts + newly
+    // pruned t3 mutating Bash receipt MUST survive both!
+    let fold2_del = parse_fold_program("del ctx.t3").expect("parse del ctx.t3");
+    let tree_after_del = evaluate_fold_program(
+        &tree_after_fold1,
+        &fold2_del,
+        synthetic_pin_resolver,
+        synthetic_encode_plain,
+    )
+    .expect("eval del ctx.t3");
+    assert_tree_wire_integrity(&tree_after_del);
+
+    let fold3_chain = parse_fold_program(
+        "ctx.keep_goal().h2(\"Phase 2\", \"All clean\").keep_last_turns(0).build()",
+    )
+    .expect("parse fold 3");
+    let tree_after_fold3 = evaluate_fold_program(
+        &tree_after_del,
+        &fold3_chain,
+        synthetic_pin_resolver,
+        synthetic_encode_plain,
+    )
+    .expect("eval fold 3");
+    assert_tree_wire_integrity(&tree_after_fold3);
+
+    let final_markdowns: String = tree_after_fold3
+        .children
+        .iter()
+        .filter_map(|c| match &c.label {
+            ContextNode::FoldedSection { wire_text, .. } => Some(wire_text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        final_markdowns.contains("[t0 edit receipt:")
+            && final_markdowns.contains("[t2 commit receipt:")
+            && final_markdowns.contains("[t3 bash receipt:")
+            && final_markdowns.contains("src/gen.rs"),
+        "All mutating turn receipts (t0, t2, t3) must survive multi-fold chains:\n{final_markdowns}"
+    );
+}

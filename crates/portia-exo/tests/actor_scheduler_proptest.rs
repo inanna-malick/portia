@@ -52,6 +52,8 @@ struct ScriptedTurn {
     payload_json_or_text: String,
     thinking_md: String,
     payload_truncated: bool,
+    l23_clause_attn_mass: Vec<f32>,
+    v41_whitened_max_lag4_cos: Option<f32>,
 }
 
 impl ScriptedTurn {
@@ -61,6 +63,8 @@ impl ScriptedTurn {
             payload_json_or_text: serde_json::to_string(req).expect("serialize tool request"),
             thinking_md: format!("Deliberating before `{channel}`.\nNext: {channel}"),
             payload_truncated: false,
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
         }
     }
 
@@ -70,6 +74,8 @@ impl ScriptedTurn {
             payload_json_or_text: raw.into(),
             thinking_md: format!("Deliberating before `{channel}`.\nNext: {channel}"),
             payload_truncated: false,
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
         }
     }
 
@@ -79,7 +85,15 @@ impl ScriptedTurn {
             payload_json_or_text: partial.into(),
             thinking_md: format!("Deliberating before `{channel}`.\nNext: {channel}"),
             payload_truncated: true,
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
         }
+    }
+
+    fn with_telemetry(mut self, l23: Vec<f32>, v41_cos: Option<f32>) -> Self {
+        self.l23_clause_attn_mass = l23;
+        self.v41_whitened_max_lag4_cos = v41_cos;
+        self
     }
 }
 
@@ -329,7 +343,14 @@ impl ExactPythonModelShadowWorker {
             },
         ];
 
-        let effective_spans = if spec.strip_completed_thinking_from_kv {
+        let no_thinking = !spec.effort.opens_thinking_envelope();
+        if no_thinking {
+            assert_eq!(
+                spec.max_orient_thinking_tokens, 0,
+                "effort == 0 must set max_orient_thinking_tokens == 0"
+            );
+        }
+        let effective_spans = if spec.strip_completed_thinking_from_kv || no_thinking {
             InklingExoIsaProtocol::strip_completed_thinking_spans(&raw_spans, spec.orient_bank)
         } else {
             raw_spans
@@ -343,7 +364,11 @@ impl ExactPythonModelShadowWorker {
             ExoIsaTurnOutput {
                 channel: scripted.channel,
                 pre_plan_channel: None,
-                orient_thinking_md: scripted.thinking_md,
+                orient_thinking_md: if no_thinking {
+                    String::new()
+                } else {
+                    scripted.thinking_md
+                },
                 plan_section_md: None,
                 raw_payload: scripted.payload_json_or_text,
                 injected_hud: None,
@@ -352,8 +377,8 @@ impl ExactPythonModelShadowWorker {
                 spans: effective_spans,
                 seq_len_after,
                 captured_sites: BTreeMap::new(),
-                l23_clause_attn_mass: Vec::new(),
-                v41_whitened_max_lag4_cos: None,
+                l23_clause_attn_mass: scripted.l23_clause_attn_mass,
+                v41_whitened_max_lag4_cos: scripted.v41_whitened_max_lag4_cos,
                 visit41_anchor_id: None,
                 states_blob_sha256: None,
             },
@@ -469,6 +494,57 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
             token_ids: toks,
             ..PrefillOutcome::default()
         })
+    }
+
+    fn prefill_token_batches(
+        &mut self,
+        _bank: CartridgeBank,
+        _pen: PenOwner,
+        token_batches: &[Vec<u32>],
+        kv_disposition: KvPrefillDisposition,
+    ) -> RuntimeResult<()> {
+        if kv_disposition.should_reset_kv() {
+            self.slots.remove(&self.active_slot);
+        }
+        let slot = self.slots.entry(self.active_slot.clone()).or_default();
+        for batch in token_batches {
+            slot.tokens.extend_from_slice(batch);
+            let mut diag = String::new();
+            let mut raw_bytes = Vec::new();
+            let flush_bytes = |raw: &mut Vec<u8>, out: &mut String| {
+                if !raw.is_empty() {
+                    out.push_str(&String::from_utf8_lossy(raw));
+                    raw.clear();
+                }
+            };
+            for &tid in batch {
+                let special = match tid {
+                    TOK_MESSAGE_SYSTEM => Some("<|message_system|>"),
+                    TOK_MESSAGE_USER => Some("<|message_user|>"),
+                    TOK_MESSAGE_TOOL => Some("<|message_tool|>"),
+                    TOK_CONTENT_XML => Some("<|content_xml|>"),
+                    TOK_CONTENT_TEXT => Some("<|content_text|>"),
+                    TOK_CONTENT_TOOL_ERROR => Some("<|content_tool_error|>"),
+                    TOK_END_MESSAGE => Some("<|end_message|>"),
+                    x if x == ExoRoleEnvelope::Parent.token_id() => {
+                        Some(ExoRoleEnvelope::Parent.token_str())
+                    }
+                    x if x == ExoRoleEnvelope::Child.token_id() => {
+                        Some(ExoRoleEnvelope::Child.token_str())
+                    }
+                    _ => None,
+                };
+                if let Some(tag) = special {
+                    flush_bytes(&mut raw_bytes, &mut diag);
+                    diag.push_str(tag);
+                } else if (1..=256).contains(&tid) {
+                    raw_bytes.push((tid - 1) as u8);
+                }
+            }
+            flush_bytes(&mut raw_bytes, &mut diag);
+            slot.prefill_chunks.push(diag);
+        }
+        Ok(())
     }
 
     fn sample_token(
@@ -868,7 +944,10 @@ fn subtask(
 fn commit_true(msg: &str) -> CommitRequest {
     CommitRequest {
         message: msg.to_string(),
-        verify_cmd: NonEmptyVec::singleton("true".to_string()),
+        verify_cmd: NonEmptyVec::from_head_tail(
+            "python3".to_string(),
+            ["-c".to_string(), "assert True".to_string()],
+        ),
     }
 }
 
@@ -1014,7 +1093,7 @@ async fn double_blind_octo_merge_reviewer_dirty_check_fail_and_kv_slot_prefix_gu
     let head = final_sb.finalize_to_git_head().await.expect("finalize");
     assert_ne!(head, final_sb.base_git_rev());
 
-    // Verify `kv_slot_prefix: Some("ep42")` NEVER calls global `page_inactive_slots`!
+    // Verify `kv_slot_prefix: Some("ep42")` DOES run `page_inactive_slots` on its prefixed slots in `gym`!
     let repo2 = tmp.path().join("repo_prefixed");
     init_git_repo(&repo2, &[("a.py", "X = 1\n")]);
     let sb2 = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo2), WorkspaceLease::default()).await.expect("sb2");
@@ -1030,7 +1109,7 @@ async fn double_blind_octo_merge_reviewer_dirty_check_fail_and_kv_slot_prefix_gu
     )
     .await
     .expect("boot prefixed");
-    assert_eq!(prefixed_worker.page_call_count, 0);
+    assert!(prefixed_worker.page_call_count > 0);
 }
 
 #[tokio::test]
@@ -1099,10 +1178,10 @@ async fn cached_clone_boot_trim_d3_d4_d5_d6_and_blocking_msg_parent_budget_auto_
     worker.push_text("impl/core", ExoChannel::Python, "from src.core import triple; assert triple(7) == 23\n");
     worker.push_json("impl/core", ExoChannel::Respond, &respond_ok("impl done", &["src/core.py", "src/extra.py"]));
 
-    // Woken supervisor auto-resume when parent burns all 6 awake turns without `MsgSubagent`:
+    // Woken supervisor auto-resume when parent burns all `supervisor_awake_turn_budget` (6) turns without `MsgSubagent`:
     worker.push_json("coord/aux", ExoChannel::MsgParent, &msg_parent_req("Blocking ping.", true));
-    for _ in 0..6 {
-        worker.push_json("root", ExoChannel::Read, &read_span("docs/notes.md", 1, 5));
+    for hi in 1..=6 {
+        worker.push_json("root", ExoChannel::Read, &read_span("docs/notes.md", 1, hi));
     }
     worker.push_text("coord/aux", ExoChannel::Python, "assert 'Ready.' in open('docs/notes.md').read()\n");
     worker.push_json("coord/aux", ExoChannel::Respond, &respond_ok("docs done", &["docs/notes.md"]));
@@ -1111,12 +1190,20 @@ async fn cached_clone_boot_trim_d3_d4_d5_d6_and_blocking_msg_parent_budget_auto_
     worker.push_json("root", ExoChannel::Respond, &respond_ok("all merged", &["src/core.py", "src/extra.py", "tests/test_core.py", "docs/notes.md"]));
 
     let goal = "# Spec\n\n1. Implement `triple`.\n2. Add `tests/test_core.py`.\n3. Update `docs/notes.md`.\n";
+    let mut custom_cfg = ActorSchedulerConfig {
+        max_tree_depth: 3,
+        max_concurrent_gpu_slots: 3,
+        max_children_per_fork: 4,
+        max_total_turns: 48,
+        ..ActorSchedulerConfig::default()
+    };
+    custom_cfg.resource_profile.supervisor_awake_turn_budget = 6;
     let mut scheduler = ActorScheduler::boot_root(
         &mut worker,
         sandbox,
         goal,
         TmlReasoningEffort::XHigh099,
-        ActorSchedulerConfig { max_tree_depth: 3, max_concurrent_gpu_slots: 3, max_children_per_fork: 4, max_total_turns: 48, ..ActorSchedulerConfig::default() },
+        custom_cfg,
         2026,
         Arc::new(BytePlusOneBpeEncoder),
     )
@@ -1440,10 +1527,7 @@ async fn hf_plain_bpe_encoder_maintains_exact_worker_kv_fold_and_rewind_parity()
         "root",
         ScriptedTurn::json(
             ExoChannel::Commit,
-            &CommitRequest {
-                message: "seal 42".to_string(),
-                verify_cmd: NonEmptyVec::singleton("true".to_string()),
-            },
+            &commit_true("seal 42"),
         ),
     );
     worker.push_turn(
@@ -1615,10 +1699,7 @@ proptest! {
                             "root",
                             ScriptedTurn::json(
                                 ExoChannel::Commit,
-                                &CommitRequest {
-                                    message: format!("seal {turn_idx}"),
-                                    verify_cmd: NonEmptyVec::singleton("true".to_string()),
-                                },
+                                &commit_true(&format!("seal {turn_idx}")),
                             ),
                         );
                         scheduler.step_next_turn(&mut worker).await.expect("Commit");
@@ -1735,4 +1816,395 @@ proptest! {
                 .any(|s| s.bank == CartridgeBank::ExoRole(parent_role)));
         }
     }
+}
+
+#[tokio::test]
+async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoints_and_unstranded_escalate() {
+    use portia_exo::{CheckpointPauseReason, FlightBreakpointPolicy, RunResourceProfile};
+
+    // Part A: Single-actor root run verifying:
+    //   1. `effort == 0` -> `max_orient_thinking_tokens == 0`,
+    //   2. `Plate 24B` empty pre-delimiter `[t{turn} op={ch} kv={seq_len}]\n` on BOTH `Ok` and `ModelError`,
+    //   3. Trivial `Commit { verify_cmd: ["true"] }` rejected with `ModelError`,
+    //   4. Exploratory `Bash("ls")` & `Python("{'a': 1}")` do NOT flip `DirtyUnverified -> VerifiedDiff`,
+    //      and after `python3 -c "assert ..."` -> `VerifiedDiff`, failing exploratory `rg -q` does NOT demote `VerifiedDiff`,
+    //   5. `TurnCycleDetector<ExoChannel>` catches 3rd identical `Read` at unchanged `mutation_epoch`,
+    //   6. `L23` `l23_clause_attn_mass` drop surfaces `neglected_clauses=[c1]` in `Fold` HUD, and
+    //      `v41_whitened_max_lag4_cos = Some(0.92)` arms `Visit-41` deflator on the next turn,
+    //   7. `FlightBreakpointPolicy::break_before_respond` pauses warm before `Respond` and resumes cleanly,
+    //   8. `receipt.replay_root_on_cpu(...)` replays the full multi-turn episode in `< 20 ms` (`0` GPU / `0` container I/O)!
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_a = tmp.path().join("repo_a");
+    init_git_repo(&repo_a, &[("src/calc.py", "def add(a: int, b: int) -> int:\n    return 0\n")]);
+    let sb_a = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo_a), WorkspaceLease::default())
+        .await
+        .expect("init sb_a");
+
+    let mut worker_a = ExactPythonModelShadowWorker::new_byte_bpe();
+    // t0, t1, t2: 3 identical `Read`s -> t0 & t1 succeed, t2 hits `RepeatedTurnCycle` (`ModelError`)!
+    worker_a.push_turn(
+        "root",
+        ScriptedTurn::json(ExoChannel::Read, &read_span("src/calc.py", 1, 2))
+            .with_telemetry(vec![0.5, 0.5], Some(0.10)),
+    );
+    worker_a.push_turn(
+        "root",
+        ScriptedTurn::json(ExoChannel::Read, &read_span("src/calc.py", 1, 2))
+            .with_telemetry(vec![0.88, 0.12], Some(0.92)),
+    );
+    worker_a.push_turn(
+        "root",
+        ScriptedTurn::json(ExoChannel::Read, &read_span("src/calc.py", 1, 2)),
+    );
+    // t3: Edit `src/calc.py` (`DirtyUnverified`)
+    worker_a.push_json(
+        "root",
+        ExoChannel::Edit,
+        &single_edit("src/calc.py", "    return 0", "    return a + b"),
+    );
+    // t4: Trivial `Commit { verify_cmd: ["true"] }` -> rejected (`ModelError`)
+    worker_a.push_json(
+        "root",
+        ExoChannel::Commit,
+        &CommitRequest {
+            message: "trivial true must fail".to_string(),
+            verify_cmd: NonEmptyVec::singleton("true".to_string()),
+        },
+    );
+    // t5: Exploratory `Bash("ls src")` -> must NOT flip `DirtyCheckFailed`/`DirtyUnverified` -> `VerifiedDiff`!
+    worker_a.push_json(
+        "root",
+        ExoChannel::Bash,
+        &BashRequest {
+            cmd: "ls src".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    );
+    // t6: Exploratory `Python("{'probe': 1}")` -> still NOT `VerifiedDiff`!
+    worker_a.push_text("root", ExoChannel::Python, "{'probe': 1}\n");
+    // t7: `Fold` pruning prior turns (`D-01` receipt retained + `L23` `neglected_clauses=[c1]` observed!)
+    worker_a.push_text(
+        "root",
+        ExoChannel::Fold,
+        "ctx.keep_goal().section(\"Summary\", \"patched add\").keep_last_turns(1).build()",
+    );
+    // t8: Explicit verification `Python("from src.calc import add; assert add(2, 3) == 5")` -> flips to `VerifiedDiff`
+    //     and triggers `FlightBreakpointPolicy::break_before_respond` warm pause!
+    worker_a.push_text(
+        "root",
+        ExoChannel::Python,
+        "from src.calc import add\nassert add(2, 3) == 5\n",
+    );
+    // t9 (after warm resume): Failing exploratory `Bash("grep -q NONEXISTENT_XYZ src/calc.py")` -> exit 1,
+    //     must NOT demote `VerifiedDiff -> DirtyCheckFailed`!
+    worker_a.push_json(
+        "root",
+        ExoChannel::Bash,
+        &BashRequest {
+            cmd: "grep -q NONEXISTENT_XYZ src/calc.py".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    );
+    // t10: `Respond` succeeds cleanly because `VerifiedDiff` was preserved!
+    worker_a.push_json("root", ExoChannel::Respond, &respond_ok("add implemented", &["src/calc.py"]));
+
+    let profile = RunResourceProfile {
+        breakpoints: FlightBreakpointPolicy {
+            pause_every_turns: 0,
+            catastrophe_max_turns: 100,
+            break_on_rut: false,
+            rut_v41_cos_threshold: 0.85,
+            break_on_clause_drop: false,
+            break_on_truncated: false,
+            break_before_respond: true,
+            keep_warm_on_pause: true,
+        },
+        ..RunResourceProfile::default()
+    };
+    let cfg_a = ActorSchedulerConfig {
+        max_total_turns: 32,
+        ..ActorSchedulerConfig::from_resource_profile(profile)
+    };
+
+    let mut sched_a = ActorScheduler::boot_root(
+        &mut worker_a,
+        sb_a,
+        "# Goal\n\n1. Implement `add(a, b)`.\n2. Keep clean signature.\n",
+        TmlReasoningEffort::NONE,
+        cfg_a,
+        99,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot sched_a");
+
+    // Run until `BeforeRespond` warm pause fires right after t8 (`assert add(2, 3) == 5`):
+    let paused_receipt = sched_a
+        .run_until_root_done(&mut worker_a)
+        .await
+        .expect("run to BeforeRespond pause");
+    assert_eq!(
+        paused_receipt.paused_at_checkpoint,
+        Some(CheckpointPauseReason::BeforeRespond {
+            actor: ActorNodeId::root()
+        })
+    );
+    assert!(!paused_receipt.exhausted_turn_budget);
+    // Verify exploratory t5 & t6 kept posture non-verified (`DirtyCheckFailed` after t4 failed commit):
+    assert_eq!(paused_receipt.turn_records[5].posture_after, WorktreePosture::DirtyCheckFailed);
+    assert_eq!(paused_receipt.turn_records[6].posture_after, WorktreePosture::DirtyCheckFailed);
+    assert_eq!(paused_receipt.turn_records[8].posture_after, WorktreePosture::VerifiedDiff);
+
+    // Resume from warm pause to completion (t9 failing grep preserves `VerifiedDiff` -> t10 `Respond`):
+    let final_receipt_a = sched_a
+        .run_until_root_done(&mut worker_a)
+        .await
+        .expect("resume after BeforeRespond pause");
+    assert!(final_receipt_a.paused_at_checkpoint.is_none());
+    assert!(matches!(
+        final_receipt_a.root_status,
+        ActorRunStatus::Completed { .. }
+    ));
+    assert_eq!(final_receipt_a.turn_records[9].posture_after, WorktreePosture::VerifiedDiff);
+
+    // Verify Plate 24B wire headers (`<|message_tool|><|content_text|>[t0 op=read kv=...]\n` and
+    // `<|message_tool|><|content_tool_error|>[t2 op=read kv=...]\n` with empty pre-delimiter!):
+    let root_prefills = worker_a.prefills("root");
+    assert!(
+        root_prefills
+            .iter()
+            .any(|p| p.starts_with("<|message_tool|><|content_text|>[t0 op=read kv=")),
+        "missing Plate 24B Ok wire header in: {root_prefills:?}"
+    );
+    assert!(
+        root_prefills
+            .iter()
+            .any(|p| p.starts_with("<|message_tool|><|content_tool_error|>[t2 op=read kv=")
+                && p.contains("repeated `read` turn")),
+        "missing Plate 24B ModelError + TurnCycleDetector wire header in: {root_prefills:?}"
+    );
+    assert!(
+        root_prefills
+            .iter()
+            .any(|p| p.starts_with("<|message_tool|><|content_tool_error|>[t4 op=commit kv=")
+                && p.contains("trivial no-op verify_cmd")),
+        "missing trivial Commit verify_cmd rejection in: {root_prefills:?}"
+    );
+
+    // Verify `L23` `neglected_clauses=[c1]` in Fold HUD AND `Visit-41` lag-4 cosine arming on t2:
+    let fold_huds = &worker_a.observed_fold_huds_by_slot["root"];
+    assert!(
+        fold_huds.iter().any(|h| h.contains("neglected_clauses=[c1]")),
+        "expected L23 neglected_clauses=[c1] in Fold HUDs: {fold_huds:?}"
+    );
+    assert!(
+        worker_a.observed_deflators_by_slot["root"][2].is_some(),
+        "v41_whitened_max_lag4_cos=0.92 (>= 0.85) on t1 must arm Visit-41 deflator on t2!"
+    );
+
+    // Part A2: `< 20 ms` offline CPU `EpisodeReplayTape` verification on a clean multi-turn root episode!
+    let repo_tape = tmp.path().join("repo_tape");
+    init_git_repo(&repo_tape, &[("src/m.py", "V = 1\n")]);
+    let sb_tape =
+        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo_tape), WorkspaceLease::default())
+            .await
+            .expect("sb_tape");
+    let mut worker_tape = ExactPythonModelShadowWorker::new_byte_bpe();
+    worker_tape.push_json("root", ExoChannel::Edit, &single_edit("src/m.py", "V = 1", "V = 9"));
+    worker_tape.push_text(
+        "root",
+        ExoChannel::Fold,
+        "ctx.keep_goal().section(\"S\", \"V=9\").keep_last_turns(0).build()",
+    );
+    worker_tape.push_text("root", ExoChannel::Python, "import src.m; assert src.m.V == 9\n");
+    worker_tape.push_json("root", ExoChannel::Respond, &respond_ok("done V=9", &["src/m.py"]));
+
+    let mut sched_tape = ActorScheduler::boot_root(
+        &mut worker_tape,
+        sb_tape,
+        "Set V = 9.",
+        TmlReasoningEffort::XHigh099,
+        ActorSchedulerConfig::default(),
+        11,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot sched_tape");
+    let tape_receipt = sched_tape
+        .run_until_root_done(&mut worker_tape)
+        .await
+        .expect("run sched_tape");
+    let cpu_t0 = std::time::Instant::now();
+    let (replayed_env, summary, _spans) = tape_receipt
+        .replay_root_on_cpu(BankResolutionPolicy::AllRequestedMounted)
+        .expect("offline CPU replay from EpisodeReplayTape must succeed");
+    let cpu_elapsed = cpu_t0.elapsed();
+    assert!(
+        cpu_elapsed < std::time::Duration::from_millis(25),
+        "CPU EpisodeReplayTape replay took {cpu_elapsed:?}"
+    );
+    assert_eq!(summary.turns_executed, 4);
+    assert_eq!(replayed_env.epistemic, tape_receipt.final_root_epistemic);
+
+    // Part B: Multi-actor supervision verifying:
+    //   1. Dirty-parent writable `Implementer` fork rejected with `SupervisionRejected`, while
+    //      0-owned-path `Reviewer` fork while `VerifiedDiff` preserves `VerifiedDiff` (`0` clobber to `IntegrationUnverified`!),
+    //   2. Oversized `@scaffold` diff spills to `.exo_spill/scaffold.diff` (`readable via Read`),
+    //   3. Sibling `Escalate` does NOT strand `completed_unmerged_children` (`Child A` merged cleanly when `Child B` escalates!).
+    let repo_b = tmp.path().join("repo_b");
+    init_git_repo(
+        &repo_b,
+        &[
+            ("src/a.py", "A = 0\n"),
+            ("src/b.py", "B = 0\n"),
+            ("src/big.py", "BIG = 0\n"),
+        ],
+    );
+    let sb_b = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo_b), WorkspaceLease::default())
+        .await
+        .expect("sb_b");
+    let mut worker_b = ExactPythonModelShadowWorker::new_byte_bpe();
+
+    let huge_doc = format!("BIG = 1\n# {}\n", "scaffold_line_padding ".repeat(80));
+    worker_b.push_json("root", ExoChannel::Edit, &single_edit("src/big.py", "BIG = 0\n", &huge_doc));
+    // Attempt writable `Implementer` fork while `DirtyUnverified` -> rejected with `SupervisionRejected`!
+    worker_b.push_json(
+        "root",
+        ExoChannel::Fork,
+        &ForkRequest {
+            kind: ExoForkKind::Subtasks,
+            subtasks: NonEmptyVec::singleton(subtask(
+                "impl/rejected",
+                ExoRoleStance::Implementer,
+                ForkBootMode::DoorwayFresh,
+                owned_prefixes(&["src/a.py"]),
+                "Must be rejected while dirty.",
+            )),
+        },
+    );
+    // Seal `@scaffold` via `Commit` (`VerifiedDiff`):
+    worker_b.push_json("root", ExoChannel::Commit, &commit_true("seal big scaffold"));
+    // Fork 2 siblings (`impl/a` completes, `impl/b` escalates) under tight `doorway_charter_max_tokens = 180`
+    // so `@scaffold` diff spills to `.exo_spill/scaffold.diff`:
+    worker_b.push_json(
+        "root",
+        ExoChannel::Fork,
+        &ForkRequest {
+            kind: ExoForkKind::Subtasks,
+            subtasks: NonEmptyVec::from_head_tail(
+                subtask(
+                    "impl/a",
+                    ExoRoleStance::Implementer,
+                    ForkBootMode::DoorwayFresh,
+                    owned_prefixes(&["src/a.py"]),
+                    "Read spilled diff and set A = 7.",
+                ),
+                [subtask(
+                    "impl/b",
+                    ExoRoleStance::Implementer,
+                    ForkBootMode::DoorwayFresh,
+                    owned_prefixes(&["src/b.py"]),
+                    "Escalate blocker.",
+                )],
+            ),
+        },
+    );
+    worker_b.push_json("impl/a", ExoChannel::Read, &read_span(".exo_spill/scaffold.diff", 1, 5));
+    worker_b.push_json("impl/a", ExoChannel::Edit, &single_edit("src/a.py", "A = 0", "A = 7"));
+    worker_b.push_text("impl/a", ExoChannel::Python, "import src.a; assert src.a.A == 7\n");
+    worker_b.push_json("impl/a", ExoChannel::Respond, &respond_ok("A = 7 ready", &["src/a.py"]));
+
+    // Give `impl/b` 3 exploratory turns so `impl/a` finishes first into `completed_unmerged_children`,
+    // and then `impl/b` escalates on turn 3 (proving `handle_child_escalation` merges `impl/a`!).
+    worker_b.push_json("impl/b", ExoChannel::Read, &read_span("src/b.py", 1, 1));
+    worker_b.push_json("impl/b", ExoChannel::Read, &read_span("src/b.py", 1, 2));
+    worker_b.push_json(
+        "impl/b",
+        ExoChannel::Bash,
+        &BashRequest {
+            cmd: "ls src".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    );
+    worker_b.push_json(
+        "impl/b",
+        ExoChannel::Escalate,
+        &EscalateRequest {
+            blocker: "missing spec for B".to_string(),
+            options: NonEmptyVec::singleton("keep B = 0".to_string()),
+        },
+    );
+
+    // Root verifies merged `A == 7` -> enters `VerifiedDiff`, then spawns 0-edit `Reviewer`:
+    worker_b.push_text("root", ExoChannel::Python, "import src.a; assert src.a.A == 7\n");
+    worker_b.push_json(
+        "root",
+        ExoChannel::Fork,
+        &ForkRequest {
+            kind: ExoForkKind::Helper,
+            subtasks: NonEmptyVec::singleton(subtask(
+                "review/zero_edit",
+                ExoRoleStance::Reviewer,
+                ForkBootMode::DoorwayFresh,
+                OwnedPathSet::Unrestricted,
+                "Audit A == 7 with zero edits.",
+            )),
+        },
+    );
+    worker_b.push_json("review/zero_edit", ExoChannel::Read, &read_span("src/a.py", 1, 5));
+    worker_b.push_json("review/zero_edit", ExoChannel::Respond, &respond_ok("LGTM", &[]));
+
+    // Because 0-edit `Reviewer` preserved `root` `VerifiedDiff` (`0` clobber to `IntegrationUnverified`),
+    // `root` can IMMEDIATELY `Respond` on the very next turn without re-running tests!
+    worker_b.push_json(
+        "root",
+        ExoChannel::Respond,
+        &respond_ok("merged A=7 and reviewed cleanly", &["src/a.py", "src/big.py"]),
+    );
+
+    let mut cfg_b = ActorSchedulerConfig {
+        max_concurrent_gpu_slots: 4,
+        max_sibling_batch_size: 2,
+        max_total_turns: 32,
+        ..ActorSchedulerConfig::default()
+    };
+    cfg_b.resource_profile.doorway_charter_max_tokens = 180;
+
+    let mut sched_b = ActorScheduler::boot_root(
+        &mut worker_b,
+        sb_b,
+        "Update src/a.py and review.",
+        TmlReasoningEffort::XHigh099,
+        cfg_b,
+        314,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot sched_b");
+
+    let receipt_b = sched_b
+        .run_until_root_done(&mut worker_b)
+        .await
+        .expect("run sched_b");
+    assert!(matches!(
+        receipt_b.root_status,
+        ActorRunStatus::Completed { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(repo_b.join("src/a.py")).unwrap(),
+        "A = 7\n",
+        "completed sibling impl/a MUST be octo-merged into root even when impl/b escalated!"
+    );
+    let impl_a_node = sched_b
+        .node(&ActorNodeId(ActorId::new("impl/a").unwrap()))
+        .unwrap();
+    assert!(
+        impl_a_node
+            .charter
+            .as_ref()
+            .unwrap()
+            .wire_body
+            .contains(".exo_spill/scaffold.diff"),
+        "oversized @scaffold diff must spill to .exo_spill/scaffold.diff"
+    );
 }

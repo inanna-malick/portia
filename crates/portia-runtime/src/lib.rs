@@ -51,7 +51,8 @@ pub use stdio_client::{
     MountedCartridgeState, PrefillOutcome, ReplayedSnapshotOutcome, RuntimeProvenance,
     SampledTokenOutcome, SharedStdioWorkerHandle, SplicedKvSlotOutcome, StdioQwenWorkerClient,
     Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
-    DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
+    DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS, DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS,
+    DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use wire::{
     allocate_unique_json_column_keys, build_lotl_followup_prompt, build_lotl_initial_prompt,

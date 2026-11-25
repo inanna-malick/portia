@@ -8,9 +8,10 @@ pub mod engine;
 
 pub use boot::{
     boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot,
-    build_cross_role_reprefill_spans, build_subagent_charter, count_turn_records_in_tree,
-    estimate_charter_tokens, extract_clause_token_spans, find_overlapping_owned_path,
-    resolve_fold_pin_cache, validate_disjoint_sibling_leases, DoorwayCharter,
+    build_cross_role_reprefill_spans, build_subagent_charter, build_subagent_charter_for_fork,
+    build_subagent_charter_with_bpe, count_turn_records_in_tree, estimate_charter_tokens,
+    extract_clause_token_spans, find_overlapping_owned_path, resolve_fold_pin_cache,
+    validate_disjoint_sibling_leases, BuiltSubagentCharter, DoorwayCharter,
     EXO_DOORWAY_CHARTER_MAX_TOKENS,
 };
 pub use bpe_encoder::{
@@ -20,15 +21,16 @@ pub use bpe_encoder::{
 pub use engine::{
     build_deflation_wire_spec_safetensors, derive_turn_rng_seed,
     persist_deflation_basis_safetensors, ActorNodeState, ActorRunStatus, ActorScheduler,
-    ActorTurnStreamRecord, PenSpanWindow, SchedulerRunReceipt,
+    ActorTurnStreamRecord, CheckpointPauseReason, PenSpanWindow, SchedulerRunReceipt,
 };
 
+use crate::automaton::WorktreePosture;
 use crate::error::HarnessInternalError;
 use crate::types::{
     ActorId, EscalateRequest, ForkRequest, MsgParentRequest, MsgSubagentRequest, RespondRequest,
     WorkspaceRelPath,
 };
-use portia_core::exo::{ExoAnchorKind, KvSlotId};
+use portia_core::exo::{ExoAnchorKind, KvSlotId, RunResourceProfile};
 use portia_runtime::RuntimeError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -153,19 +155,27 @@ const fn default_hard_fold_context_tokens() -> usize {
     DEFAULT_HARD_FOLD_CONTEXT_TOKENS
 }
 
+const fn default_max_sibling_batch_size() -> usize {
+    8
+}
+
 /// Bounds governing recursive `jj` `ActorScheduler` fanout, tree depth, VRAM KV-slot residency,
-/// context-pressure fold thresholds, shared-worker `kv_slot` prefixing, and per-episode `D1`
-/// capture bundle emission.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// decoupled sibling batch size, context-pressure fold thresholds, `RunResourceProfile` +
+/// `FlightBreakpointPolicy`, shared-worker `kv_slot` prefixing, and per-episode `D1` capture bundles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActorSchedulerConfig {
     pub max_tree_depth: u32,
     pub max_concurrent_gpu_slots: usize,
+    #[serde(default = "default_max_sibling_batch_size")]
+    pub max_sibling_batch_size: usize,
     pub max_children_per_fork: usize,
     pub max_total_turns: u32,
     #[serde(default = "default_soft_fold_context_tokens")]
     pub soft_fold_context_tokens: usize,
     #[serde(default = "default_hard_fold_context_tokens")]
     pub hard_fold_context_tokens: usize,
+    #[serde(default)]
+    pub resource_profile: RunResourceProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_slot_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,6 +185,25 @@ pub struct ActorSchedulerConfig {
 }
 
 impl ActorSchedulerConfig {
+    /// Construct an [`ActorSchedulerConfig`] directly from a hardware-scaled [`RunResourceProfile`],
+    /// decoupling `max_concurrent_gpu_slots` (`16` on H200) from `max_sibling_batch_size` (`8`).
+    #[must_use]
+    pub fn from_resource_profile(profile: RunResourceProfile) -> Self {
+        Self {
+            max_tree_depth: profile.max_tree_depth,
+            max_concurrent_gpu_slots: profile.max_concurrent_gpu_slots,
+            max_sibling_batch_size: profile.max_sibling_batch_size,
+            max_children_per_fork: profile.max_children_per_fork,
+            max_total_turns: profile.breakpoints.catastrophe_max_turns,
+            soft_fold_context_tokens: profile.soft_fold_context_tokens,
+            hard_fold_context_tokens: profile.hard_fold_context_tokens,
+            resource_profile: profile,
+            kv_slot_prefix: None,
+            capture_bundle_dir: None,
+            capture_anchor_kinds: Vec::new(),
+        }
+    }
+
     /// Resolve the isolated worker `KvSlotId` for `id`, prepending `kv_slot_prefix` (`job{slot}_{actor}`)
     /// when multiplexing concurrent episodes over a shared worker.
     #[must_use]
@@ -189,13 +218,18 @@ impl ActorSchedulerConfig {
 
 impl Default for ActorSchedulerConfig {
     fn default() -> Self {
+        let mut profile = RunResourceProfile::default();
+        // Periodic flight pauses are opt-in via `from_resource_profile` or explicit `breakpoints`.
+        profile.breakpoints.pause_every_turns = 0;
         Self {
             max_tree_depth: 3,
             max_concurrent_gpu_slots: 2,
+            max_sibling_batch_size: 8,
             max_children_per_fork: 6,
             max_total_turns: 96,
             soft_fold_context_tokens: DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
             hard_fold_context_tokens: DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
+            resource_profile: profile,
             kv_slot_prefix: None,
             capture_bundle_dir: None,
             capture_anchor_kinds: Vec::new(),
@@ -226,6 +260,8 @@ pub enum SchedulerError {
         requested_children: usize,
         max_children_per_fork: usize,
     },
+    #[error("parent workspace has unverified posture `{posture:?}`; verify or commit before forking writable subtasks, or fork a 0-owned-path `Reviewer`")]
+    DirtyParentWritableFork { posture: WorktreePosture },
     #[error("deadlocked actor tree: all {suspended_actors} active actors are waiting on mailboxes")]
     DeadlockedActors { suspended_actors: usize },
     #[error("jj merge conflict integrating child `{child}` into `{parent}`: {detail}")]

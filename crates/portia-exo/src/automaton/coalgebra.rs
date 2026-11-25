@@ -81,7 +81,7 @@ pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
             if state.has_writable_paths {
                 channels.push(ExoChannel::Edit);
                 channels.push(ExoChannel::Commit);
-                if !state.posture.is_dirty() && !state.has_suspended_children {
+                if !state.has_suspended_children {
                     channels.push(ExoChannel::Fork);
                 }
                 if can_rewind {
@@ -100,6 +100,7 @@ pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
 fn apply_shell_or_python_completion(
     mut state: ExoEpistemicState,
     channel: ExoChannel,
+    is_verification_cmd: bool,
     exit_ok: bool,
     tracked_tree_mutated_during_cmd: bool,
     tracked_diff_nonempty_vs_base: bool,
@@ -113,20 +114,47 @@ fn apply_shell_or_python_completion(
             ),
         });
     }
-    state.posture = if !tracked_diff_nonempty_vs_base {
-        WorktreePosture::Clean
-    } else if !exit_ok {
-        WorktreePosture::DirtyCheckFailed
+    if !tracked_diff_nonempty_vs_base {
+        state.posture = WorktreePosture::Clean;
+        if is_verification_cmd {
+            if exit_ok {
+                state.consecutive_check_failures = 0;
+            } else {
+                state.consecutive_check_failures =
+                    state.consecutive_check_failures.saturating_add(1);
+            }
+        }
     } else if tracked_tree_mutated_during_cmd {
-        WorktreePosture::DirtyUnverified
-    } else {
-        WorktreePosture::VerifiedDiff
-    };
-    if exit_ok {
-        state.consecutive_check_failures = 0;
-    } else {
-        state.consecutive_check_failures = state.consecutive_check_failures.saturating_add(1);
+        if is_verification_cmd {
+            state.posture = if exit_ok {
+                WorktreePosture::DirtyUnverified
+            } else {
+                WorktreePosture::DirtyCheckFailed
+            };
+            if exit_ok {
+                state.consecutive_check_failures = 0;
+            } else {
+                state.consecutive_check_failures =
+                    state.consecutive_check_failures.saturating_add(1);
+            }
+        } else {
+            state.posture = WorktreePosture::DirtyUnverified;
+        }
+    } else if is_verification_cmd {
+        state.posture = if exit_ok {
+            WorktreePosture::VerifiedDiff
+        } else {
+            WorktreePosture::DirtyCheckFailed
+        };
+        if exit_ok {
+            state.consecutive_check_failures = 0;
+        } else {
+            state.consecutive_check_failures = state.consecutive_check_failures.saturating_add(1);
+        }
+    } else if state.posture == WorktreePosture::Clean {
+        state.posture = WorktreePosture::DirtyUnverified;
     }
+
     if tracked_tree_mutated_during_cmd {
         state.mutation_epoch = state.mutation_epoch.saturating_add(1);
     }
@@ -182,6 +210,19 @@ pub fn advance(
         } => apply_shell_or_python_completion(
             state,
             ExoChannel::Bash,
+            true,
+            *exit_ok,
+            *tracked_tree_mutated_during_cmd,
+            *tracked_diff_nonempty_vs_base,
+        ),
+        ExoTransitionEvent::ExploratoryBashCompleted {
+            exit_ok,
+            tracked_tree_mutated_during_cmd,
+            tracked_diff_nonempty_vs_base,
+        } => apply_shell_or_python_completion(
+            state,
+            ExoChannel::Bash,
+            false,
             *exit_ok,
             *tracked_tree_mutated_during_cmd,
             *tracked_diff_nonempty_vs_base,
@@ -193,6 +234,19 @@ pub fn advance(
         } => apply_shell_or_python_completion(
             state,
             ExoChannel::Python,
+            true,
+            *exit_ok,
+            *tracked_tree_mutated_during_cmd,
+            *tracked_diff_nonempty_vs_base,
+        ),
+        ExoTransitionEvent::ExploratoryPythonCompleted {
+            exit_ok,
+            tracked_tree_mutated_during_cmd,
+            tracked_diff_nonempty_vs_base,
+        } => apply_shell_or_python_completion(
+            state,
+            ExoChannel::Python,
+            false,
             *exit_ok,
             *tracked_tree_mutated_during_cmd,
             *tracked_diff_nonempty_vs_base,

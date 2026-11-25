@@ -3,7 +3,8 @@
 //! (`Spec 01 §1`, `ADR-09`).
 
 use super::{
-    format_numbered_slice, os_error_reply, resolve_write_target_in_workspace, split_display_lines,
+    format_numbered_slice, resolve_write_target_in_workspace, split_display_lines,
+    user_fs_io_error_reply,
 };
 use crate::error::ModelVisibleToolError;
 use crate::sandbox::guest_protocol::GuestOpReply;
@@ -212,7 +213,11 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                     let bytes = match std::fs::read(&target_path) {
                         Ok(b) => b,
                         Err(err) => {
-                            return os_error_reply("edit_read", Some(edit.path.to_string()), &err);
+                            return user_fs_io_error_reply(
+                                "edit_read",
+                                Some(edit.path.to_string()),
+                                &err,
+                            );
                         }
                     };
                     staged.insert(
@@ -244,7 +249,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                     );
                 }
                 Err(err) => {
-                    return os_error_reply("edit_stat", Some(edit.path.to_string()), &err);
+                    return user_fs_io_error_reply("edit_stat", Some(edit.path.to_string()), &err);
                 }
             }
             touched_order.push(edit.path.clone());
@@ -358,25 +363,36 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
         };
         let parent_dir = entry.target_path.parent().unwrap_or(ws_canon);
         if let Err(err) = std::fs::create_dir_all(parent_dir) {
-            return os_error_reply("edit_mkdir_parent", Some(rel_path.to_string()), &err);
+            return user_fs_io_error_reply("edit_mkdir_parent", Some(rel_path.to_string()), &err);
         }
         let mut tmp = match tempfile::NamedTempFile::new_in(parent_dir) {
             Ok(t) => t,
-            Err(err) => return os_error_reply("edit_mktemp", Some(rel_path.to_string()), &err),
+            Err(err) => {
+                return user_fs_io_error_reply("edit_mktemp", Some(rel_path.to_string()), &err)
+            }
         };
         if let Some(perms) = &entry.existing_perms {
             if let Err(err) = tmp.as_file().set_permissions(perms.clone()) {
-                return os_error_reply("edit_chmod", Some(rel_path.to_string()), &err);
+                return user_fs_io_error_reply("edit_chmod", Some(rel_path.to_string()), &err);
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let default_perms = std::fs::Permissions::from_mode(0o644);
+                if let Err(err) = tmp.as_file().set_permissions(default_perms) {
+                    return user_fs_io_error_reply("edit_chmod", Some(rel_path.to_string()), &err);
+                }
             }
         }
         if let Err(err) = tmp.write_all(&entry.current_bytes) {
-            return os_error_reply("edit_write", Some(rel_path.to_string()), &err);
+            return user_fs_io_error_reply("edit_write", Some(rel_path.to_string()), &err);
         }
         if let Err(err) = tmp.flush() {
-            return os_error_reply("edit_flush", Some(rel_path.to_string()), &err);
+            return user_fs_io_error_reply("edit_flush", Some(rel_path.to_string()), &err);
         }
         if let Err(persist_err) = tmp.persist(&entry.target_path) {
-            return os_error_reply(
+            return user_fs_io_error_reply(
                 "edit_rename",
                 Some(rel_path.to_string()),
                 &persist_err.error,

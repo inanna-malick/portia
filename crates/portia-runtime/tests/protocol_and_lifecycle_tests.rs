@@ -678,11 +678,13 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
     use portia_compiler::model_identity::WorkerLaunchOptions;
     use portia_runtime::{
         connect_configured_http_worker, is_http_worker_url, is_remote_worker_target,
-        ConfiguredWorkerClient, HttpInklingWorkerClient, DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS,
+        ConfiguredWorkerClient, HttpInklingWorkerClient, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
+        DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS,
     };
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
+    assert_eq!(DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS, 900);
     assert_eq!(DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, 1_800);
     assert!(is_http_worker_url("http://127.0.0.1:18880"));
     assert!(is_http_worker_url("https://worker.internal:18880/rpc"));
@@ -1425,6 +1427,57 @@ mod http_cas_and_resilience_suite {
         ]
     }
 
+    fn build_mock_states_slab_bytes(fill_u16: u16, k_rows: usize) -> Vec<u8> {
+        let n_sites = 2usize;
+        let d_model = 4usize;
+        let elem_count = k_rows * n_sites * d_model;
+        let mut z_bytes = Vec::with_capacity(elem_count * 2);
+        let mut h_bytes = Vec::with_capacity(elem_count * 2);
+        for i in 0..elem_count {
+            z_bytes.extend_from_slice(&(fill_u16.wrapping_add(i as u16)).to_le_bytes());
+            h_bytes.extend_from_slice(&(fill_u16.wrapping_add(100 + i as u16)).to_le_bytes());
+        }
+        let sv_bytes: Vec<u8> = [5i16, 41i16]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let z_end = z_bytes.len();
+        let h_end = z_end + h_bytes.len();
+        let sv_end = h_end + sv_bytes.len();
+        let hdr = serde_json::json!({
+            "mlp_in": {"dtype": "BF16", "shape": [k_rows, n_sites, d_model], "data_offsets": [0, z_end]},
+            "resid_post": {"dtype": "BF16", "shape": [k_rows, n_sites, d_model], "data_offsets": [z_end, h_end]},
+            "site_visits": {"dtype": "I16", "shape": [n_sites], "data_offsets": [h_end, sv_end]},
+        })
+        .to_string();
+        let pad = (8 - (hdr.len() % 8)) % 8;
+        let mut out = Vec::with_capacity(8 + hdr.len() + pad + sv_end);
+        out.extend_from_slice(&((hdr.len() + pad) as u64).to_le_bytes());
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend(std::iter::repeat_n(b' ', pad));
+        out.extend_from_slice(&z_bytes);
+        out.extend_from_slice(&h_bytes);
+        out.extend_from_slice(&sv_bytes);
+        out
+    }
+
+    fn read_safetensors_mlp_in_shape_and_bytes(raw: &[u8]) -> (Vec<usize>, Vec<u8>) {
+        let mut lb = [0u8; 8];
+        lb.copy_from_slice(&raw[..8]);
+        let hlen = u64::from_le_bytes(lb) as usize;
+        let hdr: serde_json::Value = serde_json::from_slice(&raw[8..8 + hlen]).expect("hdr");
+        let shape: Vec<usize> = hdr["mlp_in"]["shape"]
+            .as_array()
+            .expect("shape")
+            .iter()
+            .map(|v| v.as_u64().unwrap() as usize)
+            .collect();
+        let offs = hdr["mlp_in"]["data_offsets"].as_array().expect("offs");
+        let lo = 8 + hlen + (offs[0].as_u64().unwrap() as usize);
+        let hi = 8 + hlen + (offs[1].as_u64().unwrap() as usize);
+        (shape, raw[lo..hi].to_vec())
+    }
+
     #[test]
     fn http_cas_blobs_head_dedup_atomic_download_sha256_verify_and_zero_path_rpcs() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1433,8 +1486,8 @@ mod http_cas_and_resilience_suite {
         std::fs::write(&v41_path, v41_bytes).expect("write v41");
         let (expected_v41_sha, _) = hash_local_file_sha256(&v41_path).expect("sha256");
 
-        let states_out_bytes = b"remote-generated-states-safetensors-blob";
-        let states_out_sha = hex::encode(Sha256::digest(states_out_bytes));
+        let states_out_bytes = build_mock_states_slab_bytes(10, 1);
+        let states_out_sha = hex::encode(Sha256::digest(&states_out_bytes));
         let basis_out_bytes = b"remote-generated-basis-safetensors-blob";
         let basis_out_sha = hex::encode(Sha256::digest(basis_out_bytes));
         let sidecar_out_bytes = b"remote-visit48-sidecar-safetensors-blob";
@@ -1442,7 +1495,7 @@ mod http_cas_and_resilience_suite {
         let corrupt_sha = "f".repeat(64);
 
         let blobs: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([
-            (states_out_sha.clone(), states_out_bytes.to_vec()),
+            (states_out_sha.clone(), states_out_bytes.clone()),
             (basis_out_sha.clone(), basis_out_bytes.to_vec()),
             (sidecar_out_sha.clone(), sidecar_out_bytes.to_vec()),
             (corrupt_sha.clone(), b"tampered-bytes-not-matching-fff".to_vec()),
@@ -1710,24 +1763,32 @@ mod http_cas_and_resilience_suite {
             ..ExoIsaTurnRequestSpec::default()
         };
 
-        // Turn 1: HEAD 404 -> PUT (1x) -> RPC -> GET states_blob + DELETE!
+        // Turn 1: HEAD 404 -> PUT (1x) -> RPC -> GET states_blob (row 0, 0 DELETE!):
         let states_dest = tmp.path().join("out_dir/turn1_states.safetensors");
-        let _out1 = client
+        let out1 = client
             .generate_span(make_turn_spec(Some(states_dest.clone())), &CaptureRequest::none())
             .expect("turn 1 generate_span");
+        assert_eq!(out1.visit41_anchor_id, Some(0));
         assert_eq!(head_count.load(Ordering::SeqCst), 1);
         assert_eq!(put_count.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            std::fs::read(&states_dest).expect("read states_dest"),
-            states_out_bytes
-        );
+        let (sh1, z1) =
+            read_safetensors_mlp_in_shape_and_bytes(&std::fs::read(&states_dest).expect("read t1"));
+        assert_eq!(sh1, vec![1, 2, 4]);
 
-        // Turn 2 (same client, same whitener file): `confirmed_remote_blobs` skips HEAD & PUT completely!
-        let _out2 = client
-            .generate_span(make_turn_spec(None), &CaptureRequest::none())
-            .expect("turn 2 generate_span");
+        // Turn 2 (same client, same whitener file, SAME states_dest & states_out_sha!):
+        // `confirmed_remote_blobs` skips HEAD & PUT, CAS blob was NOT deleted on Turn 1 (`S2-2C`),
+        // and `states_dest` appends `[1, 2, 4] -> [2, 2, 4]` instead of overwriting Turn 1!
+        let out2 = client
+            .generate_span(make_turn_spec(Some(states_dest.clone())), &CaptureRequest::none())
+            .expect("turn 2 generate_span append");
+        assert_eq!(out2.visit41_anchor_id, Some(1));
         assert_eq!(head_count.load(Ordering::SeqCst), 1);
         assert_eq!(put_count.load(Ordering::SeqCst), 1);
+        let (sh2, z2) =
+            read_safetensors_mlp_in_shape_and_bytes(&std::fs::read(&states_dest).expect("read t2"));
+        assert_eq!(sh2, vec![2, 2, 4]);
+        assert_eq!(&z2[..z1.len()], z1.as_slice());
+        assert_eq!(&z2[z1.len()..], z1.as_slice());
 
         // Turn 3 (fresh client against warm remote CAS): HEAD returns 200 -> 0 additional PUTs!
         let mut fresh_client = HttpInklingWorkerClient::new_unhandshaken(
@@ -1792,11 +1853,12 @@ mod http_cas_and_resilience_suite {
             .expect("drop_kv_slots_prefix");
         assert_eq!(dropped, vec!["job2_root", "job2_impl+probe"]);
 
-        // Verify all 3 downloaded ephemeral output blobs triggered remote `DELETE /blobs/{sha}`:
+        // Immutable CAS rule (`S2-2C`): client NEVER issues `DELETE /blobs/{sha}`!
         let deleted = delete_shas.lock().unwrap().clone();
-        assert!(deleted.contains(&states_out_sha));
-        assert!(deleted.contains(&basis_out_sha));
-        assert!(deleted.contains(&sidecar_out_sha));
+        assert!(
+            deleted.is_empty(),
+            "immutable CAS client must never DELETE /blobs/{{sha}}, got {deleted:?}"
+        );
 
         // Tampered blob download MUST fail SHA-256 verification and leave zero file at `corrupt_dest`:
         let corrupt_dest = tmp.path().join("out_dir/must_not_exist.safetensors");
@@ -2270,6 +2332,111 @@ mod http_cas_and_resilience_suite {
             reload_calls.lock().unwrap().as_slice(),
             &[Some(local_sha), None]
         );
+
+        rt.shutdown_background();
+    }
+
+    #[test]
+    fn http_lease_heartbeat_keepalive_and_configured_worker_trace_task_id_advance() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let listener = rt
+            .block_on(TokioTcpListener::bind("127.0.0.1:0"))
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let heartbeats: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let hb_srv = Arc::clone(&heartbeats);
+        rt.spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hb_vec = Arc::clone(&hb_srv);
+                tokio::spawn(async move {
+                    let Ok(Some(req)) = read_one_http_request(&mut stream).await else {
+                        return;
+                    };
+                    if req.method == "POST" && req.path == "/lease/heartbeat" {
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&req.body) {
+                            hb_vec.lock().unwrap().push(val);
+                        }
+                        write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            br#"{"ok":true}"#,
+                        )
+                        .await;
+                    } else {
+                        write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            br#"{"status":"kv_slot_dropped","kv_slot":"x","existed":false}"#,
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let trace_path = tmp.path().join("http_trace.jsonl");
+        let mut http_client = HttpInklingWorkerClient::new_unhandshaken(
+            &format!("http://{addr}/rpc"),
+            MountedCartridgeState::UnpatchedBaseTrunk,
+            BTreeMap::new(),
+            RuntimeProvenance::default(),
+        )
+        .expect("http client")
+        .with_lease_heartbeat_interval(Duration::from_millis(35));
+        WorkerTransport::select_kv_slot(&mut http_client, "job0_root");
+
+        std::thread::sleep(Duration::from_millis(120));
+        let count_live = {
+            let guard = heartbeats.lock().unwrap();
+            assert!(
+                guard.len() >= 2,
+                "expected >= 2 background POST /lease/heartbeat ticks, got {}",
+                guard.len()
+            );
+            assert_eq!(guard.last().unwrap()["active_slots"], serde_json::json!(["job0_root"]));
+            guard.len()
+        };
+
+        let mut configured = ConfiguredWorkerClient::Http(http_client);
+        configured.set_trace_jsonl(&trace_path).expect("set_trace_jsonl");
+        configured
+            .trace_record(serde_json::json!({"event": "t0"}))
+            .expect("trace t0");
+        configured.advance_trace_task_id();
+        configured
+            .trace_record(serde_json::json!({"event": "t1"}))
+            .expect("trace t1");
+        drop(configured);
+
+        // Once the last handle drops, background heartbeat task exits immediately:
+        std::thread::sleep(Duration::from_millis(100));
+        let count_after_drop = heartbeats.lock().unwrap().len();
+        assert!(
+            count_after_drop <= count_live + 1,
+            "heartbeat task must stop on handle drop (live={count_live}, after={count_after_drop})"
+        );
+
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace_path)
+            .expect("read trace")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json line"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["task_id"], 0);
+        assert_eq!(lines[1]["task_id"], 1);
 
         rt.shutdown_background();
     }

@@ -560,22 +560,25 @@ impl HttpBlobClient {
     }
 
     /// Stream `GET /blobs/{sha256}` to a sibling `tempfile::NamedTempFile` inside `dest_path.parent()`,
-    /// verify the SHA-256 digest on the fly before atomic `.persist(dest_path)`, and optionally
-    /// issue best-effort `DELETE /blobs/{sha256}` when `delete_remote == true`.
+    /// verify the SHA-256 digest on the fly, and atomically `.persist(dest_path)`.
+    ///
+    /// Remote CAS blobs are immutable (`SHA-256 -> bytes`) and evicted strictly by the worker's
+    /// server-side capacity budget (`0` client `DELETE /blobs/{sha256}` races; `_delete_remote`
+    /// is retained as an ignored compatibility parameter).
     pub fn download_blob_to_path(
         &self,
         sha256: &str,
         dest_path: &Path,
-        delete_remote: bool,
+        _delete_remote: bool,
     ) -> Result<()> {
-        self.download_blob_to_path_with_context(sha256, dest_path, delete_remote, None, None, None)
+        self.download_blob_to_path_with_context(sha256, dest_path, false, None, None, None)
     }
 
     pub(super) fn download_blob_to_path_with_context(
         &self,
         sha256: &str,
         dest_path: &Path,
-        delete_remote: bool,
+        _delete_remote: bool,
         cancel_token: Option<&CancellationToken>,
         episode_deadline: Option<Instant>,
         cancel_target: Option<&str>,
@@ -609,13 +612,6 @@ impl HttpBlobClient {
                 return Err(WorkerFatalError::Timeout(zero).into());
             }
         };
-
-        if delete_remote {
-            lock_unpoisoned(&self.inner.confirmed_remote_blobs).remove(&normalized_sha);
-        }
-
-        let url_for_delete = url.clone();
-        let client_for_delete = client.clone();
 
         run_http_future(async move {
             let dl_fut = (|| {
@@ -736,18 +732,11 @@ impl HttpBlobClient {
                 }
             }
 
-            if delete_remote {
-                let del_id = Uuid::new_v4().to_string();
-                let _ = client_for_delete
-                    .delete(&url_for_delete)
-                    .header("Idempotency-Key", &del_id)
-                    .header("X-Portia-Request-Id", &del_id)
-                    .timeout(Duration::from_secs(5))
-                    .send()
-                    .await;
-            }
             Ok(())
-        })
+        })?;
+
+        lock_unpoisoned(&self.inner.confirmed_remote_blobs).insert(normalized_sha);
+        Ok(())
     }
 
     /// Execute an idempotent JSON `POST` to `<origin>/lab/<endpoint>` with `backon` transient-error

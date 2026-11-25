@@ -7,9 +7,9 @@ pub mod exo_isa_wire;
 
 pub use coalgebra::{advance, legal_channels};
 pub use exo_isa_wire::{
-    build_exo_isa_branches, build_exo_isa_branches_with_hud, format_fold_kv_hud,
-    parse_channel_payload, FoldHudTelemetry, DEFAULT_MAX_PLAN_GEAR_TOKENS,
-    DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    build_exo_isa_branches, build_exo_isa_branches_with_budgets, build_exo_isa_branches_with_hud,
+    format_fold_kv_hud, format_fold_kv_hud_with_clauses, parse_channel_payload, FoldHudTelemetry,
+    DEFAULT_MAX_PLAN_GEAR_TOKENS, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 
 use crate::dom::snapshot_cursor::{
@@ -228,6 +228,66 @@ pub struct ExoEpisodeState {
     pub uncommitted_dirty_paths: Vec<WorkspaceRelPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_base_rev_short: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub neglected_clause_indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_v41_whitened_max_lag4_cos: Option<f32>,
+    #[serde(default = "default_rut_v41_cos_threshold")]
+    pub rut_v41_cos_threshold: f32,
+    #[serde(default = "default_max_orient_thinking_tokens")]
+    pub max_orient_thinking_tokens: usize,
+    #[serde(default = "default_max_plan_gear_tokens")]
+    pub max_plan_gear_tokens: usize,
+    #[serde(default = "default_max_tool_payload_tokens")]
+    pub max_tool_payload_tokens: usize,
+}
+
+const fn default_rut_v41_cos_threshold() -> f32 {
+    0.85
+}
+
+const fn default_max_orient_thinking_tokens() -> usize {
+    DEFAULT_EXO_MAX_TURN_TOKENS
+}
+
+const fn default_max_plan_gear_tokens() -> usize {
+    DEFAULT_MAX_PLAN_GEAR_TOKENS
+}
+
+const fn default_max_tool_payload_tokens() -> usize {
+    DEFAULT_MAX_TOOL_PAYLOAD_TOKENS
+}
+
+/// Identify 0-based goal-clause indices whose `L23` relative attention mass dropped sharply
+/// (`<= 0.45 * prev_mass` or `< 0.35 * (1 / N)` across `>= 2` clauses, `D5`).
+#[must_use]
+pub fn detect_neglected_clause_indices(
+    prev_mass: &[f32],
+    curr_mass: &[f32],
+) -> Vec<usize> {
+    if curr_mass.len() < 2 {
+        return Vec::new();
+    }
+    let total: f32 = curr_mass.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum();
+    if total <= 1e-6 {
+        return Vec::new();
+    }
+    let uniform = total / (curr_mass.len() as f32);
+    let mut neglected = Vec::new();
+    for (idx, &m) in curr_mass.iter().enumerate() {
+        if !m.is_finite() {
+            continue;
+        }
+        let sharp_drop = prev_mass
+            .get(idx)
+            .copied()
+            .filter(|p| p.is_finite() && *p > 0.05)
+            .is_some_and(|p| m <= 0.45 * p);
+        if sharp_drop || m < 0.35 * uniform {
+            neglected.push(idx);
+        }
+    }
+    neglected
 }
 
 impl ExoEpisodeState {
@@ -243,7 +303,22 @@ impl ExoEpisodeState {
             clause_token_spans: Vec::new(),
             uncommitted_dirty_paths: Vec::new(),
             dirty_base_rev_short: None,
+            neglected_clause_indices: Vec::new(),
+            last_v41_whitened_max_lag4_cos: None,
+            rut_v41_cos_threshold: default_rut_v41_cos_threshold(),
+            max_orient_thinking_tokens: DEFAULT_EXO_MAX_TURN_TOKENS,
+            max_plan_gear_tokens: DEFAULT_MAX_PLAN_GEAR_TOKENS,
+            max_tool_payload_tokens: DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
         }
+    }
+
+    /// Bind hardware-scaled per-span token budgets and `Visit-41` rut threshold from
+    /// [`portia_core::exo::RunResourceProfile`].
+    pub fn apply_resource_profile(&mut self, profile: &portia_core::exo::RunResourceProfile) {
+        self.rut_v41_cos_threshold = profile.breakpoints.rut_v41_cos_threshold;
+        self.max_orient_thinking_tokens = profile.max_orient_thinking_tokens.max(1);
+        self.max_plan_gear_tokens = profile.max_plan_gear_tokens.max(1);
+        self.max_tool_payload_tokens = profile.max_tool_payload_tokens.max(1);
     }
 
     /// Evaluate `program` against `self.context_tree`, compute the exact `4`-token `ShortConv`
@@ -389,9 +464,13 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
 
     fn open_turn_spec(&self, turn_index: usize) -> Result<ExoIsaTurnRequestSpec, BoxedEnvError> {
         let legal = legal_channels(&self.epistemic);
-        let arm_visit41 =
-            self.epistemic.consecutive_check_failures >= 2 || self.force_visit41_deflator;
-        let branches = build_exo_isa_branches_with_hud(
+        let v41_rut = self
+            .last_v41_whitened_max_lag4_cos
+            .is_some_and(|cos| cos.is_finite() && cos >= self.rut_v41_cos_threshold);
+        let arm_visit41 = self.epistemic.consecutive_check_failures >= 2
+            || self.force_visit41_deflator
+            || v41_rut;
+        let branches = build_exo_isa_branches_with_budgets(
             &legal,
             arm_visit41,
             Some(FoldHudTelemetry {
@@ -400,18 +479,31 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
                 collapsible_turns: self.epistemic.collapsible_turns,
                 uncommitted_dirty_paths: &self.uncommitted_dirty_paths,
                 dirty_base_rev_short: self.dirty_base_rev_short.as_deref(),
+                neglected_clause_indices: &self.neglected_clause_indices,
             }),
+            self.max_plan_gear_tokens,
+            self.max_tool_payload_tokens,
         )?;
         let visit41_deflator = arm_visit41.then(|| {
-            self.visit41_deflator_template
+            let mut spec = self
+                .visit41_deflator_template
                 .clone()
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if v41_rut && spec.rut_cosine_threshold.is_none_or(|t| t > f64::from(self.rut_v41_cos_threshold)) {
+                spec.rut_cosine_threshold = Some(f64::from(self.rut_v41_cos_threshold));
+            }
+            spec
         });
+        let max_orient_thinking_tokens = if self.effort.opens_thinking_envelope() {
+            self.max_orient_thinking_tokens.max(1)
+        } else {
+            0
+        };
         Ok(ExoIsaTurnRequestSpec {
             role_stance_bank: CartridgeBank::ExoRole(self.epistemic.role_stance),
             orient_bank: CartridgeBank::OrientTrunk,
             effort: self.effort,
-            max_orient_thinking_tokens: DEFAULT_EXO_MAX_TURN_TOKENS,
+            max_orient_thinking_tokens,
             strip_completed_thinking_from_kv: self.strip_completed_thinking_from_kv,
             branches,
             visit41_deflator,
@@ -515,7 +607,17 @@ pub enum ExoTransitionEvent {
         tracked_tree_mutated_during_cmd: bool,
         tracked_diff_nonempty_vs_base: bool,
     },
+    ExploratoryBashCompleted {
+        exit_ok: bool,
+        tracked_tree_mutated_during_cmd: bool,
+        tracked_diff_nonempty_vs_base: bool,
+    },
     PythonCompleted {
+        exit_ok: bool,
+        tracked_tree_mutated_during_cmd: bool,
+        tracked_diff_nonempty_vs_base: bool,
+    },
+    ExploratoryPythonCompleted {
         exit_ok: bool,
         tracked_tree_mutated_during_cmd: bool,
         tracked_diff_nonempty_vs_base: bool,
