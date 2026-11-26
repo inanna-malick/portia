@@ -15,6 +15,7 @@ pub fn build_right_context_window_lines(
     inner_width: usize,
 ) -> Vec<Vec<MixedTextContent>> {
     let scale = state.model_scale_spec();
+    let qwen35 = scale.architecture_profile == portia_rpc::ArchitectureProfileKind::Qwen35Hybrid;
     let sep_w = inner_width.saturating_sub(2).max(20);
     let safe_bundle = sanitize_terminal_single_line(&state.cartridge_label);
 
@@ -48,14 +49,12 @@ pub fn build_right_context_window_lines(
         return lines;
     }
 
-    for ep in &coalesce_cartridge_epochs_for_scale(&state.context_spans, &scale) {
+    for ep in &coalesce_cartridge_epochs_for_scale(&state.context_spans, scale) {
         let safe_reason = sanitize_terminal_single_line(&ep.mount_reason);
         let banner = match (ep.previous_bank, ep.bank) {
             (None, CartridgeBank::Base) => format!(
-                "──[>> LOADED Base W_0 ({} SwiGLU + {} DeltaNet + {} GQA) @ tok {:04}: {safe_reason}]──",
-                scale.base_intermediate_size,
-                scale.deltanet_layers,
-                scale.gqa_layers,
+                "──[>> LOADED Base W_0 ({}) @ tok {:04}: {safe_reason}]──",
+                scale.format_base_trunk_descriptor(false),
                 ep.token_start,
             ),
             (Some(from), CartridgeBank::OrientTrunk) => format!(
@@ -110,7 +109,7 @@ pub fn build_right_context_window_lines(
 
         let (mut epoch_text, mut router_note) = (String::new(), None);
         for span in &ep.spans {
-            if matches!(
+            if qwen35 && matches!(
                 span.kind,
                 ContextSpanKind::RelayPenSpan {
                     phase: RelayPhase::ModeLabel,
@@ -137,7 +136,7 @@ pub fn build_right_context_window_lines(
             if raw_line.is_empty() && !state.show_inline_token_ids {
                 continue;
             }
-            let mut spans = if state.show_inline_token_ids {
+            let mut spans = if state.show_inline_token_ids && qwen35 {
                 build_inline_control_token_line_spans("  ", raw_line, has_nl)
             } else {
                 vec![MixedTextContent::new(format!("  {raw_line}"))]

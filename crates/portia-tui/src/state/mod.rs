@@ -90,12 +90,14 @@ pub enum InteractionItem {
     },
 }
 
-/// Complete state of the Daily-Driver TUI session (`InteractionPane` ⋈ `SidebarMode`).
+/// Worker-owned session facts published as a single frame.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TwoPaneTuiState {
+pub struct TuiSessionSnapshot {
     pub db_path: String,
     pub model_name: String,
     pub cartridge_label: String,
+    #[serde(default)]
+    model_scale: TuiModelScaleSpec,
     pub tables: Vec<TableSchemaInfo>,
     pub interactions: Vec<InteractionItem>,
     pub context_spans: Vec<AnnotatedContextSpan>,
@@ -103,28 +105,45 @@ pub struct TwoPaneTuiState {
     pub cartridge_switch_count: usize,
     pub last_mounted_bank: Option<CartridgeBank>,
     #[serde(default)]
+    pub write_policy: SessionWritePolicy,
+    #[serde(default)]
+    pub session_preview_rows: Vec<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub is_streaming: bool,
+}
+
+/// The latest session frame together with the operator's local presentation preferences.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TwoPaneTuiState {
+    #[serde(flatten)]
+    pub session: TuiSessionSnapshot,
+    #[serde(skip)]
+    pub(crate) display_feedback: Option<String>,
+    #[serde(default)]
     pub left_viewport: PaneScrollViewport,
     #[serde(default)]
     pub right_viewport: PaneScrollViewport,
     pub show_inline_token_ids: bool,
-    /// Active right-drawer mode (`Hidden` or `RawTokenTrace`).
     #[serde(default)]
     pub sidebar_mode: SidebarMode,
-    /// Mutually-exclusive SQL write-execution policy (`ReadOnly | ConfirmWrites | YoloWrites`).
-    #[serde(default)]
-    pub write_policy: SessionWritePolicy,
-    /// Optional session-level candidate rows seeded from prior `Mode::Read` turns.
-    #[serde(default)]
-    pub session_preview_rows: Vec<Vec<serde_json::Value>>,
-    /// Whether `/x` (`psql`-style expanded vertical record cards) is active for SQL results.
     #[serde(default)]
     pub expanded_display: bool,
-    /// Maximum rows displayed per SQL observation (`Some(12)` default, `None` for `/rows all`).
     #[serde(default = "default_row_display_limit")]
     pub row_display_limit: Option<usize>,
-    /// Whether the background worker is actively streaming a turn.
-    #[serde(default)]
-    pub is_streaming: bool,
+}
+
+impl std::ops::Deref for TwoPaneTuiState {
+    type Target = TuiSessionSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+impl std::ops::DerefMut for TwoPaneTuiState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.session
+    }
 }
 
 impl TwoPaneTuiState {
@@ -140,32 +159,30 @@ impl TwoPaneTuiState {
         } else {
             raw_db
         };
+        let model_name = model_name.into();
+        let cartridge_label = cartridge_label.into();
+        let model_scale = TuiModelScaleSpec::resolve(&model_name, &cartridge_label);
         Self {
-            db_path: clean_db,
-            model_name: portia_rpc::sanitize_terminal_single_line(&model_name.into()),
-            cartridge_label: portia_rpc::sanitize_terminal_single_line(&cartridge_label.into()),
-            tables,
-            interactions: Vec::new(),
-            context_spans: Vec::new(),
-            total_context_tokens: 0,
-            cartridge_switch_count: 0,
-            last_mounted_bank: None,
+            session: TuiSessionSnapshot {
+                db_path: clean_db,
+                model_name: portia_rpc::sanitize_terminal_single_line(&model_name),
+                cartridge_label: portia_rpc::sanitize_terminal_single_line(&cartridge_label),
+                model_scale,
+                tables,
+                ..TuiSessionSnapshot::default()
+            },
             left_viewport: PaneScrollViewport::new_follow_tail(),
             right_viewport: PaneScrollViewport::new_follow_tail(),
             show_inline_token_ids: true,
-            sidebar_mode: SidebarMode::Hidden,
-            write_policy: SessionWritePolicy::default(),
-            session_preview_rows: Vec::new(),
-            expanded_display: false,
             row_display_limit: default_row_display_limit(),
-            is_streaming: false,
+            ..Self::default()
         }
     }
 
-    /// Resolve active `Qwen3.5` scale & widened SwiGLU rack geometry for this session.
+    /// Physical model geometry resolved when the session opened.
     #[must_use]
-    pub fn model_scale_spec(&self) -> TuiModelScaleSpec {
-        TuiModelScaleSpec::resolve(&self.model_name, &self.cartridge_label)
+    pub fn model_scale_spec(&self) -> &TuiModelScaleSpec {
+        &self.session.model_scale
     }
 
     #[must_use]
@@ -182,18 +199,18 @@ impl TwoPaneTuiState {
 
     #[must_use]
     pub const fn with_write_policy(mut self, write_policy: SessionWritePolicy) -> Self {
-        self.write_policy = write_policy;
+        self.session.write_policy = write_policy;
         self
     }
 
     #[must_use]
     pub const fn is_read_only(&self) -> bool {
-        self.write_policy.is_read_only()
+        self.session.write_policy.is_read_only()
     }
 
     #[must_use]
     pub const fn is_yolo(&self) -> bool {
-        self.write_policy.is_yolo()
+        self.session.write_policy.is_yolo()
     }
 
     #[must_use]
@@ -230,6 +247,7 @@ impl TwoPaneTuiState {
 
     /// Clear accumulated interaction turns, session candidate preview rows, and context-window spans.
     pub fn reset_conversation_context(&mut self) {
+        self.display_feedback = None;
         self.interactions.clear();
         self.session_preview_rows.clear();
         self.reset_kv_window_tracking();

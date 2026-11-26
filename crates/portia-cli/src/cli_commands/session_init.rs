@@ -106,8 +106,16 @@ pub(in crate::cli_commands) fn init_sql_worker_session(
         .map_err(|e| portia_sql::scrub_db_url_error(e, db))?;
     let tui_state = crate::tui::TwoPaneTuiState::new(
         base.redacted_db.as_str(),
-        &base.normalized_model,
-        base.cartridge_label,
+        base.worker
+            .provenance
+            .resolved_model_family
+            .as_deref()
+            .unwrap_or(&base.normalized_model),
+        base.worker
+            .provenance
+            .cartridge_path
+            .as_deref()
+            .unwrap_or(&base.cartridge_label),
         schema,
     )
     .with_write_policy(base.write_policy)

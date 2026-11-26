@@ -114,6 +114,151 @@ for line in sys.stdin:
 }
 
 #[test]
+fn session_inspect_uses_the_manifest_profile_pinned_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("cartridge.json");
+    std::fs::write(
+        &manifest,
+        json!({
+            "model_id": "Qwen/Qwen3.5-2B-Base",
+            "base_intermediate_size": 6144,
+            "widened_slots": 17
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mock_worker = dir.path().join("profile_worker.py");
+    std::fs::write(
+        &mock_worker,
+        r#"import hashlib, json, pathlib, sys
+sha = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+for line in sys.stdin:
+    op = json.loads(line)["op"]
+    if op == "runtime_metadata":
+        reply = {"status": "runtime_metadata", "provenance": {
+            "cartridge_mounted": False,
+            "cartridge_sha256": sha,
+            "cartridge_path": sys.argv[1],
+            "resolved_model_family": "Qwen/Qwen3.5-2B-Base"
+        }}
+    elif op == "drop_kv_slot":
+        reply = {"status": "kv_slot_dropped", "kv_slot": "s-1", "existed": True}
+    else:
+        reply = {"status": "prefilled", "token_ids": []}
+    print(json.dumps(reply), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let server = SessionFleetServer::new(RpcServerCliArgs {
+        default_model: "acme/custom-4b".to_owned(),
+        default_cartridge: None,
+        worker_cmd: Some(format!(
+            "python3 -u {} {}",
+            mock_worker.display(),
+            manifest.display()
+        )),
+        model_family: None,
+        allow_cartridge_model_mismatch: true,
+    });
+    let open = server.dispatch_rpc_request(
+        json!(1),
+        "session.open",
+        Some(json!({ "db": ":memory:", "cartridge": manifest })),
+    );
+    assert!(matches!(open.outcome, JsonRpcOutcome::Result(_)), "{open:?}");
+
+    std::fs::remove_file(&manifest).unwrap();
+    let inspect = server.dispatch_rpc_request(
+        json!(2),
+        "session.inspect",
+        Some(json!({ "session_id": "s-1" })),
+    );
+    let JsonRpcOutcome::Result(value) = inspect.outcome else {
+        panic!("expected inspect result: {inspect:?}");
+    };
+    let provenance = &value["runtime_provenance"];
+    assert_eq!(provenance["architecture_profile"], "Qwen35Hybrid");
+    assert_eq!(provenance["base_intermediate_size"], 6144);
+    assert_eq!(provenance["widened_slots"], 17);
+}
+
+#[test]
+fn epoch_mount_reason_only_labels_qwen35_newline_ids() {
+    use crate::inspect::{
+        describe_epoch_mount_trigger, ModelScaleSpec, RecordedContextSpan, SessionSpanKind,
+    };
+    use portia_core::relay::RelayPhase;
+    use portia_core::{CartridgeBank, Mode, PenOwner};
+
+    let bank = CartridgeBank::ModePayload(Mode::Read);
+    let span = RecordedContextSpan {
+        global_span_index: 0,
+        kind: SessionSpanKind::RelayPenSpan {
+            turn_index: 1,
+            span_index: 0,
+            phase: RelayPhase::PostModePrefill,
+        },
+        pen: PenOwner::HarnessPen,
+        producer_bank: None,
+        mounted_bank: bank,
+        phase_bank: bank,
+        token_start: 0,
+        token_end: 1,
+        token_ids: vec![portia_core::bpe::TOKEN_NEWLINE],
+        raw_text: "\n".into(),
+        captured_norms: Vec::new(),
+    };
+    for (model, show_token_id) in [
+        ("2b-base", true),
+        ("Qwen/Qwen3-32B", false),
+        ("thinkingmachines/Inkling-2-Mini", false),
+        ("acme-4b", false),
+    ] {
+        let scale = ModelScaleSpec::from_model_name(model);
+        let reason = describe_epoch_mount_trigger(&span, None, &scale);
+        assert_eq!(reason.contains("tid=198"), show_token_id, "{reason}");
+        assert!(reason.contains("Switched"), "{reason}");
+    }
+}
+
+#[test]
+fn model_scale_only_assigns_geometry_to_supported_families() {
+    use crate::inspect::{ArchitectureProfileKind, ModelScaleSpec};
+
+    for identity in [
+        "",
+        "acme-4b",
+        "acme/custom-4b",
+        "acme/Qwen3.5-4B",
+        "Qwen/Qwen3.5-5B",
+    ] {
+        let profile = ModelScaleSpec::from_model_name(identity);
+        assert_eq!(
+            profile.architecture_profile,
+            ArchitectureProfileKind::Unknown,
+            "{identity}"
+        );
+        assert_eq!(profile.num_layers, 0);
+        assert_eq!(profile.widened_slots, 0);
+        assert!(profile.orient_site_coord.is_none());
+        assert!(profile.payload_site_ranges.is_empty());
+    }
+
+    let hybrid = ModelScaleSpec::from_model_name("4b-base");
+    assert_eq!(
+        hybrid.architecture_profile,
+        ArchitectureProfileKind::Qwen35Hybrid
+    );
+    assert_eq!(hybrid.num_layers, 32);
+    let dense = ModelScaleSpec::from_model_name("Qwen/Qwen3-32B");
+    assert_eq!(dense.architecture_profile, ArchitectureProfileKind::Qwen3Dense);
+    assert_eq!(dense.deltanet_layers, 0);
+    assert_eq!(dense.gqa_layers, 64);
+}
+
+#[test]
 fn session_query_executes_readonly_ground_truth_and_rejects_mutations() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("items.sqlite");

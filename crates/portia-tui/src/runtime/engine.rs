@@ -8,8 +8,8 @@ use portia_core::relay::{CompletedRelayTurn, RelayStreamEvent};
 use portia_core::{CartridgeBank, Mode};
 use portia_runtime::{
     attach_session_error, emit_session_outcome_stderr, AskChitchatPolicy, AskWidgetKind,
-    CaptureRequest, EpistemicDomainEnv, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent,
-    EpisodeWireSpan, EpisodeYield, SessionOutcomeStatus, SessionResetPolicy, SessionRunError,
+    CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent, EpisodeWireSpan,
+    EpisodeYield, EpistemicDomainEnv, SessionResetPolicy, SessionRunError, SessionSummaryReceipt,
     StdioQwenWorkerClient, DEFAULT_MAX_TOKENS_PER_TURN,
 };
 use portia_sql::DriverObservation;
@@ -112,7 +112,7 @@ pub(super) fn run_epistemic_env_turn_sequence_with_hooks<E>(
     ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
     on_turn_tui_sync: impl FnMut(&E, Mode, &DriverObservation, &mut TwoPaneTuiState),
-) -> Result<()>
+) -> Result<SessionSummaryReceipt>
 where
     E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
 {
@@ -149,7 +149,7 @@ pub(super) fn run_epistemic_env_turn_sequence_with_policy_and_hooks<E>(
     mut ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
     mut on_tui_frame: impl FnMut(&TwoPaneTuiState),
     mut on_turn_tui_sync: impl FnMut(&E, Mode, &DriverObservation, &mut TwoPaneTuiState),
-) -> Result<()>
+) -> Result<SessionSummaryReceipt>
 where
     E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
 {
@@ -184,7 +184,7 @@ where
     let mut pending_turn_traces: Vec<serde_json::Value> = Vec::new();
     let mut synced_events = start_event_idx;
 
-    let inner_res = (|| -> Result<SessionOutcomeStatus> {
+    let inner_res = (|| -> Result<SessionSummaryReceipt> {
         if cancel_requested.is_some_and(|f| f.load(Ordering::SeqCst)) {
             env.begin_new_task();
             return Err(SessionRunError::Cancelled {
@@ -414,34 +414,39 @@ where
                         worker.trace_record(rec)?;
                     }
                 }
-                EpisodeYield::Finished { receipt } => return Ok(receipt.status),
+                EpisodeYield::Finished { receipt } => return Ok(*receipt),
             }
         }
     })();
 
-    let state_version_after = env.state_version();
-    let mut receipt = summarize_cli_session_outcome(
-        &transcript_events[start_event_idx..],
-        inner_res.is_err(),
-        state_version_before,
-        state_version_after,
-    );
-    attach_session_error(&mut receipt, inner_res.as_ref().err());
-    receipt.provenance = worker.provenance.clone();
+    let (receipt, error) = match inner_res {
+        Ok(receipt) => (receipt, None),
+        Err(error) => {
+            let mut receipt = summarize_cli_session_outcome(
+                &transcript_events[start_event_idx..],
+                true,
+                state_version_before,
+                env.state_version(),
+            );
+            attach_session_error(&mut receipt, Some(&error));
+            receipt.provenance = worker.provenance.clone();
+            (receipt, Some(error))
+        }
+    };
     let trace_result = worker.trace_record(serde_json::json!({
         "event": "task_end",
         "receipt": receipt,
-        "error": inner_res.as_ref().err().map(|e| format!("{e:#}")),
+        "error": error.as_ref().map(|e| format!("{e:#}")),
     }));
     if headless {
         emit_session_outcome_stderr(&receipt);
     }
-    match (inner_res, trace_result) {
-        (Err(error), Err(trace_error)) => {
-            Err(error.context(format!("also failed writing task-end trace: {trace_error:#}")))
-        }
-        (Ok(_), Err(trace_error)) => Err(trace_error.into()),
-        (Ok(_), Ok(())) => Ok(()),
-        (Err(error), Ok(())) => Err(error),
+    match (error, trace_result) {
+        (Some(error), Err(trace_error)) => Err(error.context(format!(
+            "also failed writing task-end trace: {trace_error:#}"
+        ))),
+        (None, Err(trace_error)) => Err(trace_error.into()),
+        (None, Ok(())) => Ok(receipt),
+        (Some(error), Ok(())) => Err(error),
     }
 }

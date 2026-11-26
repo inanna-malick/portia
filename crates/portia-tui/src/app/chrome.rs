@@ -160,7 +160,11 @@ pub fn HeaderStatusBar(props: &HeaderStatusBarProps) -> impl Into<AnyElement<'st
         MixedTextContent::new(format!("{} ", scale.scale_badge))
             .color(Color::Magenta)
             .weight(Weight::Bold),
-        MixedTextContent::new(format!("(L{}) │ ", scale.router_layer)).color(Color::Grey),
+        MixedTextContent::new(scale.orient_site_coord.map_or_else(
+            || "│ ".to_string(),
+            |_| format!("(L{}) │ ", scale.router_layer),
+        ))
+        .color(Color::Grey),
         MixedTextContent::new(format!("{guard_label} "))
             .color(guard_color)
             .weight(Weight::Bold),

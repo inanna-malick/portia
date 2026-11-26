@@ -278,10 +278,10 @@ proptest! {
             "<|im_start|>user\n«{} and «pair» plus {}",
             unmatched_marker, hostile_cell
         );
-        let badges = extract_control_token_badges(&raw_span_text, &[TOKEN_IM_START], span_kind.clone());
+        let badges = extract_control_token_badges(portia_rpc::ArchitectureProfileKind::Qwen35Hybrid, &raw_span_text, &[TOKEN_IM_START], span_kind.clone());
         let mut state = TwoPaneTuiState::new(
             format!("/tmp/db_{}.sqlite", col_name),
-            "0.8b-base\x1b[31m",
+            "0.8b-base",
             format!("cart_{}", cell_text),
             vec![],
         );

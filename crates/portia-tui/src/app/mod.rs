@@ -19,7 +19,9 @@ pub use workspace_view::{
     compute_pane_column_widths, PortiaWorkspaceSnapshot, PortiaWorkspaceSnapshotProps,
 };
 
-use crate::runtime::{SessionActorHandle, TurnCancelSignal, UiToWorkerMsg, WorkerToUiEvent};
+use crate::runtime::{
+    next_ui_event, SessionActorHandle, TurnCancelSignal, UiToWorkerMsg, WorkerToUiEvent,
+};
 use crate::state::{ComposerBuffer, PromptHistory, TwoPaneTuiState};
 use anyhow::{Context, Result};
 use chrome::build_prompt_bar_title;
@@ -76,16 +78,23 @@ pub fn PortiaTuiApp(
     let mut exit_bg = should_exit;
     hooks.use_future(async move {
         if let (Some(p), Some(tx)) = (init_prompt, boot_tx) {
-            let _ = tx.send(UiToWorkerMsg::SubmitInput(p));
+            if st_bg
+                .write()
+                .apply_display_command(&portia_rpc::parse_repl_command(&p))
+                .is_none()
+            {
+                let _ = tx.send(UiToWorkerMsg::SubmitInput(p));
+            }
         }
         let Some(mut rx) = rx_opt else {
             return;
         };
-        while let Some(ev) = rx.recv().await {
+        let mut pending = None;
+        while let Some(ev) = next_ui_event(&mut rx, &mut pending).await {
             match ev {
                 WorkerToUiEvent::StateSnapshot(snap) => {
                     let still_streaming = snap.is_streaming;
-                    st_bg.set(*snap);
+                    st_bg.write().session = *snap;
                     if !still_streaming {
                         hint_bg.set(None);
                         ask_bg.set(None);
@@ -165,7 +174,12 @@ pub fn PortiaTuiApp(
     let cur_hint = status_hint.read().clone();
 
     if inline_mode {
-        let prompt_title = build_prompt_bar_title(&cur_state, cur_hint.as_deref());
+        let prompt_title = build_prompt_bar_title(
+            &cur_state,
+            cur_hint
+                .as_deref()
+                .or(cur_state.display_feedback.as_deref()),
+        );
         let inline_spans = build_composer_spans(&cur_composer, composer_has_focus);
         return element! {
             View(width: term_w as u32, flex_direction: FlexDirection::Column) {

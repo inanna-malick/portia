@@ -9,7 +9,7 @@ use crate::state::TwoPaneTuiState;
 use anyhow::Result;
 use portia_core::Mode;
 use portia_runtime::{
-    summarize_session_outcome, AskWidgetKind, EpistemicDomainEnv, EpisodeObservation,
+    summarize_session_outcome, AskWidgetKind, EpisodeObservation, EpistemicDomainEnv,
     RunCompletionState, SessionResetPolicy, SessionSummaryReceipt, StdioQwenWorkerClient,
 };
 use portia_sql::{DriverObservation, LiveSqlSessionDriver};
@@ -121,7 +121,7 @@ pub fn run_live_worker_session_into(
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
     ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
-) -> Result<()> {
+) -> Result<SessionSummaryReceipt> {
     run_live_worker_turn_sequence_into(
         driver,
         worker,
@@ -169,7 +169,7 @@ pub fn run_live_worker_turn_sequence_into(
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
     ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
-) -> Result<()> {
+) -> Result<SessionSummaryReceipt> {
     run_live_worker_turn_sequence_streaming_into(
         driver,
         worker,
@@ -196,7 +196,7 @@ pub fn run_live_worker_turn_sequence_streaming_into(
     transcript_events: &mut Vec<SessionEvent>,
     ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
-) -> Result<()> {
+) -> Result<SessionSummaryReceipt> {
     run_live_worker_turn_sequence_streaming_cancellable_into(
         driver,
         worker,
@@ -224,7 +224,7 @@ pub fn run_live_worker_turn_sequence_streaming_cancellable_into(
     transcript_events: &mut Vec<SessionEvent>,
     mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
-) -> Result<()> {
+) -> Result<SessionSummaryReceipt> {
     run_live_worker_turn_sequence_with_widget_cancellable_into(
         driver,
         worker,
@@ -252,7 +252,7 @@ pub fn run_live_worker_turn_sequence_with_widget_cancellable_into(
     transcript_events: &mut Vec<SessionEvent>,
     ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
-) -> Result<()> {
+) -> Result<SessionSummaryReceipt> {
     if let Some(tui) = tui_state.as_deref_mut() {
         sync_sql_driver_to_tui_open(driver, tui);
     }
@@ -285,7 +285,7 @@ pub fn run_live_worker_turn_sequence_with_reset_policy_into(
     transcript_events: &mut Vec<SessionEvent>,
     ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
-) -> Result<()> {
+) -> Result<SessionSummaryReceipt> {
     if let Some(tui) = tui_state.as_deref_mut() {
         sync_sql_driver_to_tui_open(driver, tui);
     }
@@ -317,7 +317,7 @@ pub fn run_epistemic_env_turn_sequence_streaming_into<E>(
     transcript_events: &mut Vec<SessionEvent>,
     ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
-) -> Result<()>
+) -> Result<SessionSummaryReceipt>
 where
     E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
 {
@@ -348,7 +348,7 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<E>(
     transcript_events: &mut Vec<SessionEvent>,
     mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
-) -> Result<()>
+) -> Result<SessionSummaryReceipt>
 where
     E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
 {
