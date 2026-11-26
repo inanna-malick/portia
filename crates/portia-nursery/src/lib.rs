@@ -1,5 +1,6 @@
-//! Procedural SQL worlds, scenario trees and stress lattices.
+//! Procedural SQL worlds, Category I & II worlds, scenario trees and stress lattices.
 
+pub mod category;
 pub mod partition;
 pub mod procedural_sql;
 pub mod roguelite_lattice;
