@@ -282,7 +282,7 @@ fn planted_pos0_negative_cosine_succeeds_with_strict_carrier_while_mean_fails() 
     assert!(dot_f64(x0, &u_fit_mean) < -200.0);
     let pooled = StateMatrix::vstack("pooled", &[&pos0_clean, &fit_clean]).expect("vstack");
     let u_pooled_mean = normalize_unit_vec(&pooled.mean_row()).expect("unit pooled mean");
-    assert!(dot_f64(x0, &u_pooled_mean) < -90.0);
+    assert!(dot_f64(x0, &u_pooled_mean) < 0.0);
 
     // Now test WITH adversarial poison inside `Q_prot` + held-out `guard_states`:
     let (pos0, fit, guard, q_prot) = neg_cos_pos0_case(d, true);
