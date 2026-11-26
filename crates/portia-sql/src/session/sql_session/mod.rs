@@ -27,8 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use types::{
-    DatabaseSnapshot, DriverInterruptHandle, ReadPreviewSnapshot, SqlExecutionBudget,
-    SqlExecutionLimitHit, TaskEpistemicState,  DEFAULT_MAX_MATERIALIZED_BYTES,
+    DatabaseSnapshot, DriverInterruptHandle, ReadPreviewSnapshot, SessionDbWriteLedger,
+    SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState, DEFAULT_MAX_MATERIALIZED_BYTES,
     DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };
 use epoch_state::CachedCatalogMetadata;
@@ -44,6 +44,7 @@ pub struct LiveSqlSessionDriver {
     pub(super) event_counter: u64,
     pub(super) table_versions: BTreeMap<TableName, u64>,
     pub(super) task: TaskEpistemicState,
+    pub(super) write_ledger: SessionDbWriteLedger,
     pub(super) catalog_discovered: bool,
     pub(super) probed_table_names: BTreeSet<TableName>,
     pub(super) session_last_read: Option<ReadPreviewSnapshot>,
@@ -242,6 +243,7 @@ impl LiveSqlSessionDriver {
             event_counter: 0,
             table_versions,
             task: TaskEpistemicState::default(),
+            write_ledger: SessionDbWriteLedger::default(),
             catalog_discovered: false,
             probed_table_names: BTreeSet::new(),
             session_last_read: None,
@@ -346,6 +348,22 @@ impl LiveSqlSessionDriver {
     }
 
     #[must_use]
+    pub const fn write_ledger(&self) -> &SessionDbWriteLedger {
+        &self.write_ledger
+    }
+
+    #[must_use]
+    pub const fn session_writes_committed(&self) -> u64 {
+        self.write_ledger.session_writes_committed
+    }
+
+    #[must_use]
+    pub fn has_unverified_writes(&self) -> bool {
+        self.write_ledger.has_unverified_committed_write()
+            || !self.write_ledger.unverified_mutated_tables.is_empty()
+    }
+
+    #[must_use]
     pub const fn session_last_read(&self) -> Option<&ReadPreviewSnapshot> {
         self.session_last_read.as_ref()
     }
@@ -405,6 +423,7 @@ impl LiveSqlSessionDriver {
 
     pub fn reset_epistemic_session(&mut self) {
         self.clear_session_candidate_rows();
+        self.write_ledger = SessionDbWriteLedger::default();
     }
 
     #[must_use]

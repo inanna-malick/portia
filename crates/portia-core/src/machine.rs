@@ -185,6 +185,16 @@ pub trait EpisodeObservation<P: WireProtocol = QwenChatMlProtocol>:
     fn is_ok(&self) -> bool;
     fn error_message(&self) -> Option<&str>;
     fn rows_affected(&self) -> usize;
+    /// True iff this observation represents a durably committed domain mutation
+    /// (for SQL, backed by an explicit transaction commit receipt rather than `rows_affected > 0`).
+    fn write_committed(&self) -> bool {
+        self.is_ok() && self.rows_affected() > 0
+    }
+    /// True iff this observation represents a committed mutation by this session that net-advanced
+    /// domain state (`db_version_after > db_version_before` on SQL `WriteCommitReceipt`).
+    fn write_mutated_state(&self) -> bool {
+        self.write_committed()
+    }
     fn has_ask_reply(&self) -> bool;
     fn is_chat_continuation(&self) -> bool;
     fn format_wire_chunk(&self) -> Result<ObservationWireChunk, BoxedEnvError>;

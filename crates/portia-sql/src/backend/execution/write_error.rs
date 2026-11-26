@@ -33,6 +33,8 @@ pub enum GuardedWriteError {
         "NonTransactionalEngine: table `{table}` uses storage engine `{engine}` (transactional `InnoDB` required)"
     )]
     NonTransactionalEngine { table: String, engine: String },
+    #[error("UnverifiableWriteClosure: table `{table}`: {detail}")]
+    UnverifiableWriteClosure { table: String, detail: String },
     #[error(
         "WriteRowCapExceeded: affected {affected} rows exceeds max_write_rows={max_write_rows}"
     )]

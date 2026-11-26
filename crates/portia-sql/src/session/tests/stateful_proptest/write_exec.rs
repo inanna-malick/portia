@@ -293,6 +293,7 @@ pub(super) fn step_write_op(
         | DriverTestOp::SubmitAbstain
         | DriverTestOp::ExternalConcurrentMutateAccounts
         | DriverTestOp::BeginNewTask
+        | DriverTestOp::ClearSessionCandidateRows
         | DriverTestOp::ResetEpistemicSession => {
             unreachable!("non-write op routed to step_write_op")
         }

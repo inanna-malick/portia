@@ -115,6 +115,18 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
         prop_assert_eq!(driver.task_db_reads_executed(), shadow.task_reads_executed);
         prop_assert_eq!(driver.task_write_executed(), shadow.task_write_executed);
         prop_assert_eq!(
+            driver.session_writes_committed(),
+            shadow.session_writes_committed
+        );
+        prop_assert_eq!(
+            &driver.write_ledger().pending_write_verifications,
+            &shadow.pending_write_verifications
+        );
+        prop_assert_eq!(
+            &driver.write_ledger().unverified_mutated_tables,
+            &shadow.unverified_mutated_tables
+        );
+        prop_assert_eq!(
             driver.task_data_observed(),
             shadow.task_reads_executed > 0 || shadow.task_write_executed
         );
@@ -236,8 +248,7 @@ fn step_single_op(
             step_write_op(step_idx, op, driver, shadow)?;
         }
         DriverTestOp::SubmitResultAfterRead => {
-            let unverified_write =
-                shadow.task_write_executed && !shadow.pending_write_verifications.is_empty();
+            let unverified_write = !shadow.pending_write_verifications.is_empty();
             let expected_ok = if shadow.operator_vetoed {
                 shadow.task_write_executed && !unverified_write
             } else {
@@ -268,11 +279,13 @@ fn step_single_op(
             EpistemicDomainEnv::begin_new_task(driver);
             shadow.reset_task();
         }
+        DriverTestOp::ClearSessionCandidateRows => {
+            driver.clear_session_candidate_rows();
+            shadow.reset_candidate_rows_preserve_ledger();
+        }
         DriverTestOp::ResetEpistemicSession => {
             EpistemicDomainEnv::reset_epistemic_session(driver);
-            shadow.catalog_discovered = false;
-            shadow.probed_tables.clear();
-            shadow.reset_task();
+            shadow.reset_session();
         }
     }
     Ok(())

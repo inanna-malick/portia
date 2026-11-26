@@ -265,7 +265,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                     .unwrap_or("Interactive [MODE: ASK] reply rejected"),
             ));
         }
-        if completed.mode == Mode::Write && obs.is_ok() && obs.rows_affected() > 0 {
+        if completed.mode == Mode::Write && obs.write_committed() {
             self.cycles.allow_post_write_verification_reads();
         }
         if obs.has_ask_reply() {

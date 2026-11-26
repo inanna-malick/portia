@@ -1,13 +1,16 @@
 //! Public prompt-blind (`∀prompt`) OODA session entry points delegating to
 //! [`super::engine`] and [`portia_runtime::EpisodeMachine`].
 
-use super::engine::run_epistemic_env_turn_sequence_with_hooks;
+use super::engine::{
+    run_epistemic_env_turn_sequence_with_hooks,
+    run_epistemic_env_turn_sequence_with_policy_and_hooks,
+};
 use crate::state::TwoPaneTuiState;
 use anyhow::Result;
 use portia_core::Mode;
 use portia_runtime::{
-    summarize_session_outcome, AskWidgetKind, EpistemicDomainEnv, RunCompletionState,
-    SessionSummaryReceipt, StdioQwenWorkerClient,
+    summarize_session_outcome, AskWidgetKind, EpistemicDomainEnv, EpisodeObservation,
+    RunCompletionState, SessionResetPolicy, SessionSummaryReceipt, StdioQwenWorkerClient,
 };
 use portia_sql::{DriverObservation, LiveSqlSessionDriver};
 use std::sync::atomic::AtomicBool;
@@ -30,7 +33,7 @@ fn sync_sql_driver_to_tui_turn(
     if mode == Mode::Read && obs.ok && !obs.rows.is_empty() {
         tui.session_preview_rows = driver.session_last_read_rows().to_vec();
     }
-    if mode == Mode::Write && obs.ok && obs.rows_affected > 0 {
+    if mode == Mode::Write && EpisodeObservation::write_committed(obs) {
         if let Ok(fresh_tables) = driver.inspect_schema() {
             tui.tables = fresh_tables;
         }
@@ -57,6 +60,9 @@ pub fn summarize_cli_session_outcome(
 }
 
 /// Unified interactive session `/reset` helper shared across REPL and TUI actors.
+///
+/// Clears model KV context and candidate read/probe session state while preserving committed
+/// database state and [`portia_sql::SessionDbWriteLedger`] verification obligations.
 pub fn reset_interactive_sql_session(
     driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
@@ -65,8 +71,6 @@ pub fn reset_interactive_sql_session(
 ) -> Result<()> {
     *needs_session_reset = true;
     tui_state.reset_conversation_context();
-    driver.begin_new_task();
-    driver.reset_epistemic_session();
     driver.clear_session_candidate_rows();
     worker.reset_session()?;
     if let Ok(fresh_tables) = driver.inspect_schema() {
@@ -258,6 +262,39 @@ pub fn run_live_worker_turn_sequence_with_widget_cancellable_into(
         user_prompt,
         max_turns,
         reset_model_session,
+        cancel_requested,
+        tui_state,
+        transcript_events,
+        ask_callback,
+        on_tui_frame,
+        sync_sql_driver_to_tui_turn,
+    )
+}
+
+/// Cancel-aware SQL turn sequence runner accepting an explicit [`SessionResetPolicy`]
+/// (`ResetModelAndEnvSession` vs. `ResetKvPreserveDbSession` vs. `PreserveWarmSessionKv`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_live_worker_turn_sequence_with_reset_policy_into(
+    driver: &mut LiveSqlSessionDriver,
+    worker: &mut StdioQwenWorkerClient,
+    user_prompt: &str,
+    max_turns: usize,
+    reset_policy: SessionResetPolicy,
+    cancel_requested: Option<&AtomicBool>,
+    mut tui_state: Option<&mut TwoPaneTuiState>,
+    transcript_events: &mut Vec<SessionEvent>,
+    ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
+    on_tui_frame: impl FnMut(&TwoPaneTuiState),
+) -> Result<()> {
+    if let Some(tui) = tui_state.as_deref_mut() {
+        sync_sql_driver_to_tui_open(driver, tui);
+    }
+    run_epistemic_env_turn_sequence_with_policy_and_hooks(
+        driver,
+        worker,
+        user_prompt,
+        max_turns,
+        reset_policy,
         cancel_requested,
         tui_state,
         transcript_events,

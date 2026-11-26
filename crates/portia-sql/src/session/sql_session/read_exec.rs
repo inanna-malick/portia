@@ -111,7 +111,7 @@ impl LiveSqlSessionDriver {
                     ReadPurpose::ReadOnly
                 } else if phys_keys
                     .iter()
-                    .any(|key| self.task.unverified_mutated_tables.contains(key))
+                    .any(|key| self.write_ledger.unverified_mutated_tables.contains(key))
                 {
                     ReadPurpose::Verification
                 } else {
@@ -176,12 +176,7 @@ impl LiveSqlSessionDriver {
                     }
                 }
                 if limit_hit_obs.is_none() {
-                    self.task
-                        .pending_write_verifications
-                        .retain(|clause| clause.is_disjoint(&phys_keys));
-                    for key in &phys_keys {
-                        self.task.unverified_mutated_tables.remove(key);
-                    }
+                    self.write_ledger.discharge_verified_tables(&phys_keys);
                 }
 
                 let count = rows.len();

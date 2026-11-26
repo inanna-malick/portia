@@ -36,6 +36,10 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 env.begin_new_task();
                 env.reset_epistemic_session();
             }
+            SessionResetPolicy::ResetKvPreserveDbSession => {
+                worker.reset_session()?;
+                env.begin_new_task();
+            }
             SessionResetPolicy::PreserveWarmSessionKv => {
                 worker.reset_task_state()?;
                 env.begin_new_task();
@@ -206,7 +210,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 false,
             ),
         };
-        if completed.mode == Mode::Write && obs.is_ok() && obs.rows_affected() > 0 {
+        if completed.mode == Mode::Write && obs.write_committed() {
             self.cycles.allow_post_write_verification_reads();
         }
         let prefill_res = if prefill_obs {

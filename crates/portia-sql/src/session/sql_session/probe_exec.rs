@@ -84,7 +84,7 @@ impl LiveSqlSessionDriver {
             Mode::Write => self.exec_write(event_id, payload, &mut ask_callback),
             Mode::Ask => self.execute_ask_turn(event_id, payload, &mut ask_callback),
             Mode::Result => {
-                let phase = self.task.epistemic_phase();
+                let phase = self.task_epistemic_phase();
                 if phase.write_confirm.is_vetoed() {
                     if !phase.has_committed_write {
                         return self.fail_obs(

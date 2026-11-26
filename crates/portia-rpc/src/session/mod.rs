@@ -232,14 +232,13 @@ impl ManagedSqlSession {
         Ok(Value::Object(resp))
     }
 
-    /// Clear KV/DeltaNet conversation memory while keeping the worker warm and committed DB intact.
+    /// Clear KV/DeltaNet conversation memory while keeping the worker warm, committed DB state,
+    /// and [`portia_sql::SessionDbWriteLedger`] verification obligations intact.
     pub fn reset_session_context(&mut self) -> Result<Value> {
         let _ = std::mem::take(&mut self.state);
         self.needs_session_reset = true;
         self.clear_kv_tracking();
         self.task_count = 0;
-        self.driver.begin_new_task();
-        self.driver.reset_epistemic_session();
         self.driver.clear_session_candidate_rows();
         self.worker.reset_session()?;
         self.ledger.tables = self.driver.inspect_schema()?;

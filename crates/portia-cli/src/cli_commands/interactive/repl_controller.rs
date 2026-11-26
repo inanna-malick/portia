@@ -2,11 +2,11 @@
 
 use crate::cli_commands::{format_human_readable_session_events, LineInputFrontend, ReplCommand};
 use crate::driver::LiveSqlSessionDriver;
+use crate::tui::runtime::run_live_worker_turn_sequence_with_reset_policy_into;
 use crate::tui::{
     confirm_status_badge, db_basename, detect_terminal_size, export_observation_to_path,
     format_surfaced_error_ansi, format_surfaced_error_note, parse_row_display_limit_arg,
-    render_two_pane_tui_frame, run_live_worker_turn_sequence_with_widget_cancellable_into,
-    InteractionItem, TwoPaneTuiState,
+    render_two_pane_tui_frame, InteractionItem, TwoPaneTuiState,
 };
 use crate::worker::{reset_interactive_sql_session, StdioQwenWorkerClient};
 use anyhow::Result;
@@ -239,12 +239,17 @@ fn run_repl_task_prompt(
     let db_ver_before = driver.db_version();
     let mut events = Vec::new();
     let frontend_cell = std::cell::RefCell::new(&mut *input_frontend);
-    let res = run_live_worker_turn_sequence_with_widget_cancellable_into(
+    let reset_policy = if *needs_session_reset {
+        portia_runtime::SessionResetPolicy::ResetKvPreserveDbSession
+    } else {
+        portia_runtime::SessionResetPolicy::PreserveWarmSessionKv
+    };
+    let res = run_live_worker_turn_sequence_with_reset_policy_into(
         driver,
         worker,
         task_prompt,
         max_turns,
-        *needs_session_reset,
+        reset_policy,
         None,
         Some(tui_state),
         &mut events,
@@ -256,16 +261,14 @@ fn run_repl_task_prompt(
         |_| {},
     );
     let db_ver_after = driver.db_version();
-    let event_writes = events
+    let writes_committed = events
         .iter()
         .filter(|ev| {
             ev.mode == portia_core::Mode::Write
-                && ev.observation.ok
-                && ev.observation.rows_affected > 0
+                && portia_runtime::EpisodeObservation::write_committed(&ev.observation)
         })
         .count();
-    let writes_committed = event_writes.max(usize::from(db_ver_after > db_ver_before));
-    let has_unverified_writes = !driver.task().unverified_mutated_tables.is_empty();
+    let has_unverified_writes = driver.has_unverified_writes();
 
     if db_ver_after != db_ver_before || res.is_err() {
         if let Ok(fresh_schema) = driver.inspect_schema() {
@@ -282,7 +285,10 @@ fn run_repl_task_prompt(
     };
     if let Err(ref err) = res {
         let _ = worker.reset_session();
-        *needs_session_reset = !(writes_committed > 0 || has_unverified_writes);
+        if writes_committed == 0 && !has_unverified_writes {
+            driver.clear_session_candidate_rows();
+        }
+        *needs_session_reset = true;
         tui_state.rollback_streaming_turn();
         let (title, detail) = format_surfaced_error_note(err);
         let detail = match &durable_warning {
@@ -387,10 +393,10 @@ mod tests {
 
         assert_eq!(driver.db_version(), 1);
         assert!(
-            !needs_reset,
-            "needs_session_reset must stay false so unverified_mutated_tables survive into the next prompt"
+            needs_reset,
+            "needs_session_reset must be true so ResetKvPreserveDbSession resets wiped worker KV while preserving SessionDbWriteLedger"
         );
-        assert!(!driver.task().unverified_mutated_tables.is_empty());
+        assert!(!driver.write_ledger().unverified_mutated_tables.is_empty());
         let expected_warn = "Warning: turn interrupted after 1 committed write(s) (db_version 0 -> 1); committed changes remain durable.";
         assert!(
             tui_state.interactions.iter().any(|item| matches!(
@@ -430,6 +436,108 @@ mod tests {
         .unwrap();
         let rendered = render_two_pane_tui_frame(&tui_state, 160, 48, false);
         assert!(rendered.contains("Verified 750."));
+    }
+
+    #[test]
+    fn repl_reset_preserves_unverified_write_ledger_and_external_writer_emits_zero_false_warnings() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut driver = LiveSqlSessionDriver::open_with_policy(
+            tmp.path(),
+            SessionWritePolicy::YoloWrites {
+                max_write_rows: NonZeroUsize::new(5).unwrap(),
+            },
+        )
+        .unwrap();
+        driver
+            .execute_raw_setup(
+                "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+                 INSERT INTO orders VALUES (1, 'pending');",
+            )
+            .unwrap();
+        let mut tui_state = TwoPaneTuiState::new(
+            tmp.path().display().to_string(),
+            "Qwen/Qwen3.5-0.8B-Base",
+            "none",
+            driver.inspect_schema().unwrap(),
+        );
+
+        // 1. Concurrent external SQLite writer inserts row 2 while Portia's turn fails with 0 Portia writes:
+        let ext_db = crate::driver::LiveSqlSessionDriver::open(tmp.path(), 5).unwrap();
+        let mut fail_worker = spawn_test_stdio_worker_for_turns(&[]);
+        let mut needs_reset = true;
+        let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
+        ext_db
+            .backend()
+            .execute_raw_setup("INSERT INTO orders VALUES (2, 'external');")
+            .unwrap();
+
+        execute_session_command(
+            parse_repl_command("Inspect orders"),
+            &mut driver,
+            &mut fail_worker,
+            &mut tui_state,
+            &mut needs_reset,
+            4,
+            None,
+            SessionRenderMode::LiveTui,
+            &mut frontend,
+        )
+        .unwrap();
+        for item in &tui_state.interactions {
+            if let InteractionItem::HarnessNote { detail, .. } = item {
+                assert!(
+                    !detail.contains("committed changes remain durable"),
+                    "external SQLite write must NOT trigger durable-write warning: {detail}"
+                );
+            }
+        }
+
+        // 2. Portia commits `Mode::Write` on `orders`, fails before verifying, then user runs `/reset`:
+        let mut write_worker = spawn_test_stdio_worker_for_turns(&[
+            (Mode::Probe, "Show tables.", "SHOW TABLES;"),
+            (Mode::Probe, "Describe orders.", "DESCRIBE orders;"),
+            (Mode::Read, "Read orders.", "SELECT order_id, status FROM orders;"),
+            (
+                Mode::Write,
+                "Ship order 1.",
+                "UPDATE orders SET status = 'shipped' WHERE order_id = 1;",
+            ),
+        ]);
+        execute_session_command(
+            parse_repl_command("Ship order 1"),
+            &mut driver,
+            &mut write_worker,
+            &mut tui_state,
+            &mut needs_reset,
+            5,
+            None,
+            SessionRenderMode::LiveTui,
+            &mut frontend,
+        )
+        .unwrap();
+        assert!(driver.has_unverified_writes());
+
+        let mut reset_worker = spawn_test_stdio_worker_for_turns(&[]);
+        execute_session_command(
+            parse_repl_command("/reset"),
+            &mut driver,
+            &mut reset_worker,
+            &mut tui_state,
+            &mut needs_reset,
+            5,
+            None,
+            SessionRenderMode::LiveTui,
+            &mut frontend,
+        )
+        .unwrap();
+        assert!(
+            driver.has_unverified_writes(),
+            "/reset must preserve SessionDbWriteLedger"
+        );
+        driver.mark_all_tables_probed().unwrap();
+        let turn0_modes = driver.legal_modes().unwrap();
+        assert!(!turn0_modes.as_slice().contains(&Mode::Write));
+        assert!(!turn0_modes.as_slice().contains(&Mode::Result));
     }
 
     #[test]

@@ -85,14 +85,12 @@ impl ManagedSqlSession {
             .map(|(idx, ev)| SessionTurnTraceEntry::from_session_event(idx, ev))
             .collect();
 
-        let has_unverified_writes = !self.driver.task().unverified_mutated_tables.is_empty();
-        if !has_unverified_writes {
-            self.driver.begin_new_task();
-            self.driver.reset_epistemic_session();
+        let has_unverified_writes = self.driver.has_unverified_writes();
+        if !has_unverified_writes && receipt.writes_committed == 0 {
             self.driver.clear_session_candidate_rows();
         }
         self.clear_kv_tracking();
-        self.needs_session_reset = !has_unverified_writes;
+        self.needs_session_reset = true;
         self.state = SessionRunState::Idle;
         self.worker.reset_session()?;
         self.ledger.tables = self.driver.inspect_schema()?;
@@ -103,7 +101,7 @@ impl ManagedSqlSession {
         out.insert("state".into(), json!(self.state.status()));
         out.insert("db_version".into(), json!(db_ver_after));
         out.insert("writes_committed".into(), json!(receipt.writes_committed));
-        if receipt.writes_committed > 0 || db_ver_after > db_ver_before {
+        if receipt.writes_committed > 0 {
             out.insert("db_version_before".into(), json!(db_ver_before));
             out.insert("turns".into(), serde_json::to_value(turns)?);
         }
@@ -120,8 +118,7 @@ impl ManagedSqlSession {
         if let Ok(fresh_tables) = self.driver.inspect_schema() {
             self.ledger.tables = fresh_tables;
         }
-        let has_unverified_writes = !self.driver.task().unverified_mutated_tables.is_empty();
-        self.needs_session_reset = !has_unverified_writes;
+        self.needs_session_reset = true;
         self.state = SessionRunState::Idle;
 
         let db_ver_after = self.driver.db_version();
@@ -133,7 +130,10 @@ impl ManagedSqlSession {
             db_ver_after,
         );
         attach_session_error(&mut receipt, Some(&err));
-        if receipt.writes_committed > 0 || db_ver_after > task.db_version_before {
+        if !self.driver.has_unverified_writes() && receipt.writes_committed == 0 {
+            self.driver.clear_session_candidate_rows();
+        }
+        if receipt.writes_committed > 0 {
             let turns: Vec<SessionTurnTraceEntry> = events
                 .iter()
                 .enumerate()
@@ -141,7 +141,7 @@ impl ManagedSqlSession {
                 .collect();
             let err_msg = format!(
                 "task failed after {} committed write(s) (db_version {} -> {}; committed changes remain durable): {err:#}",
-                receipt.writes_committed.max(usize::from(db_ver_after > task.db_version_before)),
+                receipt.writes_committed,
                 task.db_version_before,
                 db_ver_after
             );

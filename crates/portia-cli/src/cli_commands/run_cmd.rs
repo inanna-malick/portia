@@ -78,11 +78,9 @@ pub fn run_subcommand(
             receipt.status,
             SessionOutcomeStatus::Completed | SessionOutcomeStatus::Abstained
         );
-    let writes_committed = receipt
-        .writes_committed
-        .max(usize::from(db_ver_after > db_ver_before));
+    let writes_committed = receipt.writes_committed;
     if (session_res.is_err() || non_terminal)
-        && (writes_committed > 0 || !session.driver.task().unverified_mutated_tables.is_empty())
+        && (writes_committed > 0 || session.driver.has_unverified_writes())
     {
         let _ = session.worker.reset_session();
         if writes_committed > 0 {
@@ -122,10 +120,8 @@ fn reconcile_tui_run_outcome(
 ) -> Option<String> {
     use crate::tui::{format_surfaced_error_note, InteractionItem};
 
-    let writes_committed = receipt
-        .writes_committed
-        .max(usize::from(db_ver_after > db_ver_before));
-    let has_unverified_writes = !driver.task().unverified_mutated_tables.is_empty();
+    let writes_committed = receipt.writes_committed;
+    let has_unverified_writes = driver.has_unverified_writes();
     let non_terminal = err.is_none()
         && !matches!(
             receipt.status,
@@ -299,8 +295,67 @@ mod tests {
         );
         let expected = "Warning: turn interrupted after 1 committed write(s) (db_version 0 -> 1); committed changes remain durable.";
         assert_eq!(warn.as_deref(), Some(expected));
-        assert!(!driver.task().unverified_mutated_tables.is_empty());
+        assert!(driver.has_unverified_writes());
         let rendered = render_two_pane_tui_frame(&tui_state, 160, 48, false);
         assert!(rendered.contains("committed changes remain durable"));
+    }
+
+    #[test]
+    fn run_tui_external_sqlite_writer_during_failed_read_reports_zero_committed_writes() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut driver = LiveSqlSessionDriver::open(tmp.path(), 5).unwrap();
+        driver
+            .execute_raw_setup(
+                "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+                 INSERT INTO orders VALUES (1, 'pending');",
+            )
+            .unwrap();
+        let mut tui_state = TwoPaneTuiState::new(
+            tmp.path().display().to_string(),
+            "Qwen/Qwen3.5-0.8B-Base",
+            "none",
+            driver.inspect_schema().unwrap(),
+        );
+        let mut worker = spawn_test_stdio_worker_for_turns(&[
+            (Mode::Probe, "Describe orders.", "DESCRIBE orders;"),
+            (Mode::Read, "Read orders.", "SELECT order_id, status FROM orders;"),
+        ]);
+        let db_ver_before = driver.db_version();
+        let mut events = Vec::new();
+        let res = run_live_worker_turn_sequence_with_widget_cancellable_into(
+            &mut driver,
+            &mut worker,
+            "Inspect orders",
+            5,
+            true,
+            None,
+            Some(&mut tui_state),
+            &mut events,
+            |_, _| unreachable!(),
+            |_| {},
+        );
+        assert!(res.is_err());
+
+        // Concurrent external connection commits an INSERT before outcome reconciliation:
+        let ext = LiveSqlSessionDriver::open(tmp.path(), 5).unwrap();
+        ext.backend()
+            .execute_raw_setup("INSERT INTO orders VALUES (2, 'external');")
+            .unwrap();
+
+        let db_ver_after = driver.db_version();
+        assert!(db_ver_after > db_ver_before);
+        let receipt = summarize_session_outcome(&events, true, db_ver_before, db_ver_after);
+        assert_eq!(receipt.writes_committed, 0);
+        assert_eq!(receipt.status, SessionOutcomeStatus::FailedNoChanges);
+        let warn = reconcile_tui_run_outcome(
+            &mut driver,
+            &mut worker,
+            &mut tui_state,
+            &receipt,
+            db_ver_before,
+            db_ver_after,
+            res.as_ref().err(),
+        );
+        assert_eq!(warn, None);
     }
 }

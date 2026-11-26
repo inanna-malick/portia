@@ -114,7 +114,8 @@ impl QwenCoalgebraEnv {
                 m.begin_new_task();
                 m.reset_epistemic_session();
             }
-            SessionResetPolicy::PreserveWarmSessionKv => {
+            SessionResetPolicy::ResetKvPreserveDbSession
+            | SessionResetPolicy::PreserveWarmSessionKv => {
                 m.begin_new_task();
             }
         }

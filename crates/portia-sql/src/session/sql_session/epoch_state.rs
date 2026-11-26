@@ -183,7 +183,8 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn task_epistemic_phase(&self) -> crate::EpistemicPhaseState {
-        self.task.epistemic_phase_at_version(self.db_version())
+        self.task
+            .epistemic_phase_with_ledger(Some(self.db_version()), &self.write_ledger)
     }
 
     #[must_use]
@@ -215,7 +216,9 @@ impl LiveSqlSessionDriver {
             dialect: self.backend.dialect(),
             all_table_names: &all_table_names,
             catalog,
-            phase: self.task.epistemic_phase_at_version(active_version),
+            phase: self
+                .task
+                .epistemic_phase_with_ledger(Some(active_version), &self.write_ledger),
             mutability: if self.is_read_only() {
                 SessionMutability::ReadOnly
             } else {

@@ -106,7 +106,11 @@ impl ManagedSqlSession {
             max_turns,
             max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
             reset_policy: if reset_kv {
-                SessionResetPolicy::ResetModelAndEnvSession
+                if self.task_count == 0 && !self.driver.has_unverified_writes() && self.driver.session_writes_committed() == 0 {
+                    SessionResetPolicy::ResetModelAndEnvSession
+                } else {
+                    SessionResetPolicy::ResetKvPreserveDbSession
+                }
             } else {
                 SessionResetPolicy::PreserveWarmSessionKv
             },
@@ -186,11 +190,12 @@ impl ManagedSqlSession {
                         || e.observation.is_chat_continuation()
                 });
                 if !terminated_cleanly || task.machine.events().len() > task.machine.max_turns() {
-                    self.needs_session_reset = self.driver.task().unverified_mutated_tables.is_empty();
-                    if !self.needs_session_reset {
-                        let _ = self.worker.reset_session();
-                        self.clear_kv_tracking();
+                    let _ = self.worker.reset_session();
+                    self.clear_kv_tracking();
+                    if !self.driver.has_unverified_writes() {
+                        self.driver.clear_session_candidate_rows();
                     }
+                    self.needs_session_reset = true;
                 }
                 self.finalize_completed_task(task, RunCompletionState::Clean, None)
             }

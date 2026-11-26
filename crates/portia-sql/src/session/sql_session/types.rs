@@ -82,6 +82,42 @@ impl Default for ReadPreviewSnapshot {
     }
 }
 
+/// Session-scoped database write obligation ledger owned directly by [`super::LiveSqlSessionDriver`]
+/// (`SessionDbWriteLedger ⊥ TaskEpistemicState`).
+///
+/// Preserved across `begin_new_task()`, mid-episode cancellations/errors, and `/reset`
+/// (`session.reset`), and cleared **only** on full `reset_epistemic_session()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionDbWriteLedger {
+    pub session_writes_committed: u64,
+    pub pending_write_verifications: Vec<BTreeSet<TableName>>,
+    pub unverified_mutated_tables: BTreeSet<TableName>,
+}
+
+impl SessionDbWriteLedger {
+    #[must_use]
+    pub const fn has_unverified_committed_write(&self) -> bool {
+        !self.pending_write_verifications.is_empty()
+    }
+
+    pub fn record_committed_write(&mut self, verification_clause: BTreeSet<TableName>) {
+        self.session_writes_committed += 1;
+        if !verification_clause.is_empty() {
+            self.unverified_mutated_tables
+                .extend(verification_clause.iter().cloned());
+            self.pending_write_verifications.push(verification_clause);
+        }
+    }
+
+    pub fn discharge_verified_tables(&mut self, phys_keys: &BTreeSet<TableName>) {
+        self.pending_write_verifications
+            .retain(|clause| clause.is_disjoint(phys_keys));
+        for key in phys_keys {
+            self.unverified_mutated_tables.remove(key);
+        }
+    }
+}
+
 /// Lifetime-partitioned per-task epistemic state reset atomically by [`super::LiveSqlSessionDriver::begin_new_task`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskEpistemicState {
@@ -93,8 +129,6 @@ pub struct TaskEpistemicState {
     pub prior_read: PriorReadState,
     pub last_read: Option<ReadPreviewSnapshot>,
     pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
-    pub pending_write_verifications: Vec<BTreeSet<TableName>>,
-    pub unverified_mutated_tables: BTreeSet<TableName>,
     pub seen_reads_at_version: Option<(u64, BTreeMap<String, [u8; 32]>)>,
     pub rejected_writes_at_version: Option<(u64, BTreeSet<String>)>,
     pub ask_clarified_in_task: bool,
@@ -149,15 +183,20 @@ impl TaskEpistemicState {
     #[must_use]
     pub fn epistemic_phase(&self) -> EpistemicPhaseState {
         let active_v = self.seen_reads_at_version.as_ref().map(|(v, _)| *v);
-        self.epistemic_phase_for_version(active_v)
+        self.epistemic_phase_with_ledger(active_v, &SessionDbWriteLedger::default())
     }
 
     #[must_use]
     pub fn epistemic_phase_at_version(&self, version: u64) -> EpistemicPhaseState {
-        self.epistemic_phase_for_version(Some(version))
+        self.epistemic_phase_with_ledger(Some(version), &SessionDbWriteLedger::default())
     }
 
-    fn epistemic_phase_for_version(&self, version: Option<u64>) -> EpistemicPhaseState {
+    #[must_use]
+    pub fn epistemic_phase_with_ledger(
+        &self,
+        version: Option<u64>,
+        write_ledger: &SessionDbWriteLedger,
+    ) -> EpistemicPhaseState {
         let discovery = match (self.data_observed(), self.task_probes_executed) {
             (true, _) => DiscoveryPhase::DataObserved,
             (false, 0) => DiscoveryPhase::TaskStart,
@@ -172,8 +211,7 @@ impl TaskEpistemicState {
             discovery,
             pending_write: self.pending_write,
             write_confirm: self.write_confirm,
-            unverified_committed_write: self.writes_committed > 0
-                && !self.pending_write_verifications.is_empty(),
+            unverified_committed_write: write_ledger.has_unverified_committed_write(),
             has_committed_write: self.writes_committed > 0,
             ask_answered_in_task: self.ask_clarified_in_task || self.ask_nudged_since_last_db_step,
             unchanged_repeat_read_exhausted,

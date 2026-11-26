@@ -13,18 +13,31 @@ use serde::{Deserialize, Serialize};
 /// Explicit KV + epistemic session reset policy at task entry (`|Type| == |ValidStates|`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionResetPolicy {
-    /// Batch / CLI / `--reset-session`: reset both PyTorch `past_key_values` and epistemic catalog state.
+    /// Batch / CLI / `--reset-session`: reset both PyTorch `past_key_values` and epistemic catalog/DB session state.
     #[default]
     ResetModelAndEnvSession,
-    /// Warm REPL / TUI / RPC follow-up task: preserve `past_key_values` & probed catalog, reset task counters.
+    /// Post-cancel / post-error / `/reset` follow-up prompt: reset PyTorch `past_key_values` (`ResetSessionKv`)
+    /// while preserving `SessionDbWriteLedger` (and `probed_table_names` unless explicitly cleared).
+    ResetKvPreserveDbSession,
+    /// Warm REPL / TUI / RPC follow-up task: preserve `past_key_values`, probed catalog, and `SessionDbWriteLedger`.
     PreserveWarmSessionKv,
 }
 
 impl SessionResetPolicy {
     #[must_use]
+    pub const fn resets_kv(self) -> bool {
+        match self {
+            Self::ResetModelAndEnvSession | Self::ResetKvPreserveDbSession => true,
+            Self::PreserveWarmSessionKv => false,
+        }
+    }
+
+    #[must_use]
     pub const fn initial_kv_disposition(self) -> KvPrefillDisposition {
         match self {
-            Self::ResetModelAndEnvSession => KvPrefillDisposition::ResetSessionKv,
+            Self::ResetModelAndEnvSession | Self::ResetKvPreserveDbSession => {
+                KvPrefillDisposition::ResetSessionKv
+            }
             Self::PreserveWarmSessionKv => KvPrefillDisposition::PreserveStatefulSessionKv,
         }
     }
