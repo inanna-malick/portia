@@ -69,7 +69,8 @@ fn execute_worker_prefill<W: WorkerTransport + ?Sized>(
 ) -> Result<PrefillReply> {
     if is_task_open {
         match reset_policy {
-            SessionResetPolicy::ResetModelAndEnvSession => worker.reset_session()?,
+            SessionResetPolicy::ResetModelAndEnvSession
+            | SessionResetPolicy::ResetKvPreserveDbSession => worker.reset_session()?,
             SessionResetPolicy::PreserveWarmSessionKv => worker.reset_task_state()?,
         }
     }

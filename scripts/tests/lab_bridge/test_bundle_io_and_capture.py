@@ -860,9 +860,16 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
             )
             cur_link = bdir / "current"
             self.assertTrue(cur_link.is_symlink() and cur_link.is_dir())
-            read_p1 = resolve_bundle_read_paths(bdir)
-            self.assertEqual(read_p1.anchors_parquet.parent, cur_link)
             gen1_dir = cur_link.resolve()
+            read_p1 = resolve_bundle_read_paths(bdir)
+            for p_member in (
+                read_p1.anchors_parquet,
+                read_p1.expert_fires_parquet,
+                read_p1.attn_spans_parquet,
+                read_p1.states_safetensors,
+            ):
+                self.assertNotIn("current", p_member.parts)
+                self.assertEqual(p_member.parent, gen1_dir)
             manifest1 = json.loads((gen1_dir / GENERATION_MANIFEST_FILENAME).read_text(encoding="utf-8"))
             self.assertEqual(manifest1["n_anchors"], 1)
             for fname, expected_sha in manifest1["files"].items():
@@ -1197,6 +1204,182 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
             st_path2 = resolve_bundle_read_paths(bdir).states_safetensors
             with safe_open(str(st_path2), framework="pt", device="cpu") as sf2:
                 self.assertNotIn("h_final", set(sf2.keys()))
+
+    def test_r2_15_pinned_generation_rotation_immunity_and_lock_table_evacuation(self) -> None:
+        from inkling_lab.bundle_io import (
+            _INPROC_LOCKS,
+            AnchorRecord,
+            AttnSpanRecord,
+            ExpertFireRecord,
+            load_bundle,
+            query_anchor_tensors,
+            resolve_bundle_paths,
+            validate_bundle_dir,
+            write_unified_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "rot_bundle"
+            d = 16
+
+            def _make_gen(h0_flag: bool, fill_val: float) -> tuple[list[AnchorRecord], torch.Tensor, torch.Tensor]:
+                rows = [
+                    AnchorRecord(
+                        anchor_id=i,
+                        parent_anchor_id=None if i == 0 else 0,
+                        run_id="rot_run",
+                        task_id=f"rot_task_{i}",
+                        arm="patch",
+                        habitat="swe",
+                        turn_seq=i,
+                        anchor_kind="cot_end_handoff",
+                        h0_pass=h0_flag,
+                    )
+                    for i in range(4)
+                ]
+                mlp = torch.full((4, 2, d), fill_val, dtype=torch.float32)
+                res = -mlp.clone()
+                return rows, mlp, res
+
+            a1, mlp1, res1 = _make_gen(False, 12.5)
+            write_unified_bundle(
+                bdir,
+                anchors=a1,
+                mlp_in=mlp1,
+                resid_post=res1,
+                site_visits=[41, 47],
+                expert_fires=[ExpertFireRecord(0, 47, 23, [4], [2.0])],
+                attn_spans=[AttnSpanRecord(0, 47, 0, "goal_clause_0", 0.5)],
+            )
+            pinned1 = resolve_bundle_paths(bdir)
+            for member in (
+                pinned1.anchors_parquet,
+                pinned1.expert_fires_parquet,
+                pinned1.attn_spans_parquet,
+                pinned1.states_safetensors,
+            ):
+                self.assertNotIn("current", member.parts)
+
+            # Rotate `current` to Generation 2 (`n_anchors = 4` with mutated `h0_pass` & `states`)
+            # BEFORE reading through pinned Generation-1 paths:
+            a2, mlp2, res2 = _make_gen(True, 88.0)
+            write_unified_bundle(
+                bdir,
+                anchors=a2,
+                mlp_in=mlp2,
+                resid_post=res2,
+                site_visits=[41, 47],
+                expert_fires=[ExpertFireRecord(0, 47, 23, [19], [4.5])],
+                attn_spans=[AttnSpanRecord(0, 47, 0, "goal_clause_0", 0.9)],
+            )
+
+            gen1_dir = pinned1.anchors_parquet.parent
+            validate_bundle_dir(gen1_dir)
+            loaded1 = load_bundle(gen1_dir)
+            self.assertEqual(loaded1.anchors_table.column("h0_pass").to_pylist(), [False] * 4)
+            self.assertTrue(
+                torch.allclose(loaded1.states["mlp_in"].float(), torch.full((4, 2, d), 12.5))
+            )
+            q1 = query_anchor_tensors(gen1_dir)
+            self.assertLess(q1.elapsed_ms, 20.0)
+            self.assertTrue(torch.allclose(q1.mlp_in.float(), torch.full((4, 2, d), 12.5)))
+
+            loaded2 = load_bundle(bdir)
+            self.assertEqual(loaded2.anchors_table.column("h0_pass").to_pylist(), [True] * 4)
+            self.assertTrue(
+                torch.allclose(loaded2.states["mlp_in"].float(), torch.full((4, 2, d), 88.0))
+            )
+
+            for i in range(30):
+                td = Path(tmp) / f"transient_lock_{i}"
+                write_unified_bundle(
+                    td,
+                    anchors=a1[:1],
+                    mlp_in=mlp1[:1],
+                    resid_post=res1[:1],
+                    site_visits=[41, 47],
+                )
+            self.assertEqual(len(_INPROC_LOCKS), 0)
+
+    def test_r2_15_tampered_member_sha256_and_equal_row_swap_fail_closed(self) -> None:
+        import shutil
+        from inkling_lab.bundle_io import (
+            GENERATION_MANIFEST_FILENAME,
+            AnchorRecord,
+            load_bundle,
+            query_anchor_tensors,
+            resolve_bundle_paths,
+            validate_bundle_dir,
+            write_unified_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = 16
+
+            def _write_three_rows(target: Path, tag: str, fill_val: float) -> None:
+                rows = [
+                    AnchorRecord(
+                        anchor_id=i,
+                        parent_anchor_id=None if i == 0 else 0,
+                        run_id=tag,
+                        task_id=f"{tag}_{i}",
+                        arm="stock",
+                        habitat="swe",
+                        turn_seq=i,
+                        anchor_kind="cot_end_handoff",
+                        h0_pass=(i % 2 == 0),
+                    )
+                    for i in range(3)
+                ]
+                mlp = torch.full((3, 1, d), fill_val, dtype=torch.float32)
+                write_unified_bundle(
+                    target,
+                    anchors=rows,
+                    mlp_in=mlp,
+                    resid_post=-mlp,
+                    site_visits=[41],
+                )
+
+            # 1. Flip 1 byte in `states.safetensors` without updating `generation_manifest.json`:
+            bdir_flip = Path(tmp) / "flip_bundle"
+            _write_three_rows(bdir_flip, "g_flip", 3.5)
+            p_flip = resolve_bundle_paths(bdir_flip)
+            raw_bytes = bytearray(p_flip.states_safetensors.read_bytes())
+            raw_bytes[-1] ^= 0x01
+            p_flip.states_safetensors.write_bytes(bytes(raw_bytes))
+
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                validate_bundle_dir(bdir_flip)
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                load_bundle(bdir_flip)
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                query_anchor_tensors(bdir_flip)
+
+            # 2. Swap `anchors.parquet` between two equal-row-count (`n_anchors = 3`) generations:
+            bdir_a = Path(tmp) / "swap_a"
+            bdir_b = Path(tmp) / "swap_b"
+            _write_three_rows(bdir_a, "gen_a", 1.0)
+            _write_three_rows(bdir_b, "gen_b", 2.0)
+            pa_paths = resolve_bundle_paths(bdir_a)
+            pb_paths = resolve_bundle_paths(bdir_b)
+            shutil.copyfile(pb_paths.anchors_parquet, pa_paths.anchors_parquet)
+
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                validate_bundle_dir(bdir_a)
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                load_bundle(bdir_a)
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                query_anchor_tensors(bdir_a)
+
+            # 3. Missing `generation_manifest.json` inside `generations/gen_<uuid>` fails closed:
+            bdir_no_man = Path(tmp) / "missing_manifest"
+            _write_three_rows(bdir_no_man, "gen_m", 5.0)
+            pm = resolve_bundle_paths(bdir_no_man)
+            (pm.anchors_parquet.parent / GENERATION_MANIFEST_FILENAME).unlink()
+            with self.assertRaisesRegex(ValueError, "CorruptBundleManifest"):
+                validate_bundle_dir(bdir_no_man)
+            with self.assertRaisesRegex(ValueError, "CorruptBundleManifest"):
+                load_bundle(bdir_no_man)
 
 
 if __name__ == "__main__":

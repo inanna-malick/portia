@@ -97,8 +97,6 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
             }
             ReplCommand::Reset => {
                 needs_reset = true;
-                session.driver.begin_new_task();
-                session.driver.reset_epistemic_session();
                 session.driver.clear_session_candidate_rows();
                 session.worker.reset_session()?;
                 eprintln!(

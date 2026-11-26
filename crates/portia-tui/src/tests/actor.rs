@@ -82,6 +82,12 @@ turns = [
         [2001, '{"rows": [], "summary": "Inserted step_one."}\n</result>'],
     ],
     [
+        [18104, " READ"],
+        [60, "]"],
+        [1001, "Verify step_one before second write.\n"],
+        [2001, "SELECT id, label FROM items ORDER BY id;\n</sql>"],
+    ],
+    [
         [45829, " WRITE"],
         [60, "]"],
         [1001, "Insert third item.\n"],
@@ -561,4 +567,257 @@ for line in sys.stdin:
 
     actor.shutdown();
     let _ = std::fs::remove_file(db_path);
+}
+
+#[test]
+fn session_actor_external_sqlite_writer_during_cancelled_turn_reports_zero_committed_writes() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let db_path = temp_test_path("ext_writer_cancel", "sqlite");
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+        .unwrap()
+        .execute_raw_setup(
+            "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+             INSERT INTO orders VALUES (1, 'pending');",
+        )
+        .unwrap();
+
+    let worker = spawn_python_mock_worker(
+        r#"import json, sys
+
+turns = [
+    [
+        [5140, " PRO"],
+        [11261, "BE"],
+        [60, "]"],
+        [1000, "Probe orders.\n"],
+        [2000, "DESCRIBE orders;\n</sql>"],
+    ],
+    [
+        [45829, " WRITE"],
+        [60, "]"],
+        [1001, "Propose shipping order 1.\n"],
+        [2001, "UPDATE orders SET status = 'shipped' WHERE order_id = 1;\n</sql>"],
+    ],
+]
+t_idx = 0
+tok_idx = 0
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op in ("reset_session", "begin_task"):
+        t_idx = 0
+        tok_idx = 0
+        resp = {"status": "prefilled", "token_ids": [1]}
+    elif op == "prefill":
+        resp = {"status": "prefilled", "token_ids": [1, 2]}
+    elif op == "sample_token":
+        tid, piece = turns[t_idx][tok_idx]
+        tok_idx += 1
+        if tok_idx >= len(turns[t_idx]):
+            t_idx += 1
+            tok_idx = 0
+        resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece}
+    elif op == "consume_token":
+        resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+    else:
+        resp = {"status": "unknown_op", "op": str(op)}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    );
+
+    let driver = LiveSqlSessionDriver::open(&db_path, 10).unwrap();
+    let initial_schema = driver.inspect_schema().unwrap();
+    let tui_state = TwoPaneTuiState::new(
+        db_path.display().to_string(),
+        "Qwen/Qwen3.5-0.8B-Base",
+        "none",
+        initial_schema,
+    );
+    let mut actor = spawn_session_actor(driver, worker, tui_state, 6, None);
+    let mut rx = actor.take_event_rx().unwrap();
+
+    actor
+        .cmd_tx
+        .send(UiToWorkerMsg::SubmitInput("Ship order 1".to_string()))
+        .unwrap();
+
+    let reply_tx = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if let WorkerToUiEvent::AskRequested { reply_tx, .. } = ev {
+                return reply_tx;
+            }
+        }
+        panic!("expected AskRequested breakpoint");
+    });
+
+    // External writer commits an INSERT on a second connection while Portia is paused:
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+        .unwrap()
+        .execute_raw_setup("INSERT INTO orders VALUES (2, 'external');")
+        .unwrap();
+
+    let _ = reply_tx.try_send(None);
+    let cancelled_snap = wait_until_idle_snapshot(&rt, &mut rx, |s| {
+        s.interactions.iter().any(|it| {
+            matches!(
+                it,
+                InteractionItem::HarnessNote { title, .. } if title == "Turn Cancelled"
+            )
+        })
+    });
+
+    for item in &cancelled_snap.interactions {
+        if let InteractionItem::HarnessNote { detail, .. } = item {
+            assert!(
+                !detail.contains("committed changes remain durable"),
+                "external writer must NOT trigger false durable-write banner: {detail}"
+            );
+        }
+    }
+
+    actor.shutdown();
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[test]
+fn session_actor_cancel_and_reset_after_committed_write_seal_write_and_result_on_next_prompt() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let db_path = temp_test_path("cancel_seal_next_prompt", "sqlite");
+    let mask_path = temp_test_path("actor_mode_masks", "jsonl");
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+        .unwrap()
+        .execute_raw_setup(
+            "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+             INSERT INTO orders VALUES (1, 'pending');",
+        )
+        .unwrap();
+
+    let worker = spawn_python_mock_worker(&format!(
+        r#"import json, pathlib, sys
+
+mask_log = pathlib.Path({mask_path:?})
+
+PROMPT_1 = [
+    [[5140, " PRO"], [11261, "BE"], [60, "]"], [1000, "List tables.\n"], [2000, "SHOW TABLES;\n</sql>"]],
+    [[5140, " PRO"], [11261, "BE"], [60, "]"], [1000, "Describe orders.\n"], [2000, "DESCRIBE orders;\n</sql>"]],
+    [[18104, " READ"], [60, "]"], [1000, "Read orders.\n"], [2000, "SELECT order_id, status FROM orders;\n</sql>"]],
+    [[37272, " WRITE"], [60, "]"], [1001, "Ship order 1.\n"], [2001, "UPDATE orders SET status = 'shipped' WHERE order_id = 1;\n</sql>"]],
+]
+PROMPT_2 = [
+    [[18104, " READ"], [60, "]"], [1002, "Verify orders.\n"], [2002, "SELECT order_id, status FROM orders WHERE order_id = 1;\n</sql>"]],
+    [[27604, " RESULT"], [60, "]"], [1003, "Report verified.\n"], [2003, '{{"rows":[{{"order_id":1,"status":"shipped"}}],"summary":"Verified shipped."}}\n</result>']],
+]
+
+active = PROMPT_1
+t_idx = 0
+tok_idx = 0
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    blob = json.dumps(req)
+    if "Verify shipped order" in blob:
+        active = PROMPT_2
+        t_idx = 0
+        tok_idx = 0
+    if op in ("reset_session", "begin_task"):
+        t_idx = 0
+        tok_idx = 0
+        resp = {{"status": "prefilled", "token_ids": [1]}}
+    elif op == "prefill":
+        resp = {{"status": "prefilled", "token_ids": [1, 2]}}
+    elif op == "sample_token":
+        if active is PROMPT_2 and t_idx == 0 and req.get("phase") in ("ModeLabel", "mode_label") and req.get("grammar_spec") is not None:
+            mask_log.open("a").write(json.dumps({{"grammar": req.get("grammar_spec")}}) + "\n")
+        if t_idx >= len(active):
+            resp = {{"status": "error", "message": "exhausted mock turns before verification"}}
+        else:
+            tid, piece = active[t_idx][tok_idx]
+            tok_idx += 1
+            if tok_idx >= len(active[t_idx]):
+                t_idx += 1
+                tok_idx = 0
+            resp = {{"status": "sampled_token", "token_id": tid, "token_piece": piece}}
+    elif op == "consume_token":
+        resp = {{"status": "consumed_token", "token_ids": [int(req["token_id"])]}}
+    else:
+        resp = {{"status": "unknown_op", "op": str(op)}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#
+    ));
+
+    let driver = LiveSqlSessionDriver::open_with_policy(
+        &db_path,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(10).unwrap(),
+        },
+    )
+    .unwrap();
+    let initial_schema = driver.inspect_schema().unwrap();
+    let tui_state = TwoPaneTuiState::new(
+        db_path.display().to_string(),
+        "Qwen/Qwen3.5-0.8B-Base",
+        "none",
+        initial_schema,
+    );
+    let mut actor = spawn_session_actor(driver, worker, tui_state, 6, None);
+    let mut rx = actor.take_event_rx().unwrap();
+
+    actor
+        .cmd_tx
+        .send(UiToWorkerMsg::SubmitInput("Ship order 1 now".to_string()))
+        .unwrap();
+    let _after_p1 = wait_until_idle_snapshot(&rt, &mut rx, |s| {
+        s.interactions.iter().any(|it| {
+            matches!(
+                it,
+                InteractionItem::HarnessNote { detail, .. }
+                if detail.contains("committed changes remain durable")
+            )
+        })
+    });
+
+    actor
+        .cmd_tx
+        .send(UiToWorkerMsg::SubmitInput("Verify shipped order".to_string()))
+        .unwrap();
+    let _after_p2 = wait_until_idle_snapshot(&rt, &mut rx, |s| {
+        s.interactions.iter().any(|it| {
+            matches!(
+                it,
+                InteractionItem::AssistantTurn { mode: portia_core::Mode::Result, .. }
+            )
+        })
+    });
+
+    let mask_line = std::fs::read_to_string(&mask_path).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(mask_line.lines().next().unwrap()).unwrap();
+    let turn0_grammar = parsed["grammar"].to_string();
+    assert!(
+        !turn0_grammar.contains("WRITE") && !turn0_grammar.contains("RESULT"),
+        "Turn 0 of Prompt 2 must seal Mode::Write and Mode::Result in mounted grammar: {turn0_grammar}"
+    );
+    assert!(
+        turn0_grammar.contains("READ"),
+        "Turn 0 of Prompt 2 must allow Mode::Read in mounted grammar: {turn0_grammar}"
+    );
+
+    actor.shutdown();
+    let _ = std::fs::remove_file(db_path);
+    let _ = std::fs::remove_file(mask_path);
 }

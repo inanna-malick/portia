@@ -788,7 +788,7 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
 
         let is_mutating_write = qwen_mode == Some(Mode::Write)
             || matches!(exo_channel, Some(ExoChannel::Edit | ExoChannel::Commit));
-        if is_mutating_write && obs.is_ok() && obs.rows_affected() > 0 {
+        if is_mutating_write && obs.write_committed() {
             ledger.cycles.allow_post_write_verification_reads_any();
         }
         if obs.has_ask_reply() {

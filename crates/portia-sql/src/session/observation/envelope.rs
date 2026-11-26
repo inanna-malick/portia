@@ -9,7 +9,7 @@ use super::wire::format_observation_wire_chunk;
 use portia_core::{Mode, WriteConfirmState};
 pub use portia_runtime::{EpistemicDomainEnv, EpisodeObservation, ObservationWireChunk};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Strip an optional surrounding Markdown fenced code block (` ```sqlite `, ` ```sql `, ` ```json `,
 /// ` ```JSON `, or bare ` ``` `) and trim outer whitespace.
@@ -57,6 +57,16 @@ pub struct RepeatedRead {
     pub unread_probed_tables: Vec<String>,
 }
 
+/// Proof-carrying commit receipt attached to [`DriverObservation`] **if and only if** a Portia
+/// `Mode::Write` transaction durably committed (`tx.commit()` succeeded with `committed == true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteCommitReceipt {
+    pub db_version_before: u64,
+    pub db_version_after: u64,
+    pub rows_affected: usize,
+    pub mutated_tables: BTreeSet<TableName>,
+}
+
 #[derive(Deserialize)]
 struct DriverObservationWire {
     event_id: String,
@@ -83,6 +93,8 @@ struct DriverObservationWire {
     read_completeness: Option<portia_core::ReadCompleteness>,
     #[serde(default)]
     repeated_read: Option<Box<RepeatedRead>>,
+    #[serde(default)]
+    write_commit_receipt: Option<Box<WriteCommitReceipt>>,
     #[serde(default)]
     foreign_keys: Vec<portia_core::domain::ForeignKeyEdge>,
     #[serde(default)]
@@ -117,6 +129,14 @@ impl TryFrom<DriverObservationWire> for DriverObservation {
             }
             (true, None) | (false, Some(_)) => {}
         }
+        if wire.write_commit_receipt.is_some()
+            && (!wire.ok || wire.mode != Mode::Write || wire.ask_reply.is_some())
+        {
+            return Err(
+                "invalid DriverObservation wire state: write_commit_receipt is only valid on committed ok=true Mode::Write observations"
+                    .to_string(),
+            );
+        }
         Ok(Self {
             event_id: wire.event_id,
             mode: wire.mode,
@@ -135,6 +155,7 @@ impl TryFrom<DriverObservationWire> for DriverObservation {
             execution_limit_hit: wire.execution_limit_hit,
             read_completeness: wire.read_completeness,
             repeated_read: wire.repeated_read,
+            write_commit_receipt: wire.write_commit_receipt,
             probe_constraints: (wire.relation_kind.is_some()
                 || !wire.foreign_keys.is_empty()
                 || !wire.referenced_by.is_empty()
@@ -188,6 +209,8 @@ pub struct DriverObservation {
     pub read_completeness: Option<portia_core::ReadCompleteness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeated_read: Option<Box<RepeatedRead>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_commit_receipt: Option<Box<WriteCommitReceipt>>,
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     pub probe_constraints: Option<Box<ProbeTableConstraints>>,
 }
@@ -218,6 +241,7 @@ impl DriverObservation {
             execution_limit_hit: None,
             read_completeness: None,
             repeated_read: None,
+            write_commit_receipt: None,
             probe_constraints: None,
         }
     }
@@ -263,9 +287,16 @@ impl DriverObservation {
         operation: Option<ObservationOperation>,
         write_confirm: WriteConfirmState,
     ) -> Self {
+        let default_receipt = (rows_affected > 0).then(|| WriteCommitReceipt {
+            db_version_before: db_version.saturating_sub(1),
+            db_version_after: db_version.max(1),
+            rows_affected,
+            mutated_tables: BTreeSet::new(),
+        });
         Self::base_ok(event_id, Mode::Write, db_version, table_versions, write_confirm)
             .with_rows_affected(rows_affected)
             .with_operation(operation)
+            .with_write_commit_receipt(default_receipt)
     }
 
     #[must_use]
@@ -436,6 +467,16 @@ impl DriverObservation {
     }
 
     #[must_use]
+    pub fn with_write_commit_receipt(mut self, receipt: Option<WriteCommitReceipt>) -> Self {
+        debug_assert!(
+            receipt.is_none() || (self.ok && self.mode == Mode::Write && self.ask_reply.is_none()),
+            "WriteCommitReceipt may only be attached to committed Mode::Write observations"
+        );
+        self.write_commit_receipt = receipt.map(Box::new);
+        self
+    }
+
+    #[must_use]
     pub fn with_probed_schema_metadata(mut self, schema: &portia_core::TableSchema) -> Self {
         self.probe_constraints = Some(Box::new(ProbeTableConstraints {
             relation_kind: schema.relation_kind,
@@ -456,6 +497,12 @@ impl EpisodeObservation for DriverObservation {
     fn is_ok(&self) -> bool { self.ok }
     fn error_message(&self) -> Option<&str> { self.error.as_deref() }
     fn rows_affected(&self) -> usize { self.rows_affected }
+    fn write_committed(&self) -> bool { self.write_commit_receipt.is_some() }
+    fn write_mutated_state(&self) -> bool {
+        self.write_commit_receipt
+            .as_deref()
+            .is_some_and(|r| r.db_version_after > r.db_version_before)
+    }
     fn has_ask_reply(&self) -> bool {
         self.ok
             && self.ask_reply.is_some()

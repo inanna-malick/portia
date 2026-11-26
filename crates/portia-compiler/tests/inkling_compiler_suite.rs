@@ -2363,3 +2363,99 @@ fn p0_2_single_row_kdiv_siblings_bg_precursor_dedup_and_zero_free_h_final_append
         "merge_episode_d1_bundle_into_root must never pad partial h_final with bf16::ZERO"
     );
 }
+
+#[test]
+fn d1_bundle_suite_pinned_generation_manifest_sha256_and_zero_leak_lock_table() {
+    use portia_compiler::inkling::d1_bundle::{
+        acquire_d1_bundle_lock, inproc_d1_lock_table_entries_under, inproc_d1_lock_table_live_len,
+        read_d1_anchors_parquet, read_d1_states_safetensors, validate_d1_bundle_dir,
+    };
+    use portia_compiler::inkling::{
+        load_hydrated_d1_bundle, resolve_d1_bundle_read_paths, write_d1_bundle, D1AnchorRecord,
+        D1StatesTensors,
+    };
+    use portia_core::exo::{D1AnchorKind, D1ExperimentArm, EpisodeH0Verdict, ExoAnchorKind};
+    use portia_core::{AnchorId, AnchorParent, ExoRoleStance};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bdir = tmp.path().join("suite_d1_gen_pin");
+    let d = 16usize;
+
+    let build_gen = |h0: bool, base: f32| {
+        let anchors: Vec<D1AnchorRecord> = (0..4usize)
+            .map(|i| D1AnchorRecord {
+                anchor_id: AnchorId::new(i as u64),
+                parent_anchor_id: if i == 0 {
+                    AnchorParent::Root
+                } else {
+                    AnchorParent::ChildOf(AnchorId::new(0))
+                },
+                run_id: "suite-run".into(),
+                task_id: format!("suite-task-{i}"),
+                arm: D1ExperimentArm::Patch,
+                habitat: "swe".into(),
+                actor_id: "root".into(),
+                role_stance: ExoRoleStance::Implementer,
+                turn_seq: i as u32,
+                anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff),
+                episode_verdict: if h0 {
+                    EpisodeH0Verdict::Passed
+                } else {
+                    EpisodeH0Verdict::Failed
+                },
+                ..D1AnchorRecord::default()
+            })
+            .collect();
+        let vals: Vec<f32> = (0..(4 * d)).map(|k| base + (k as f32) * 0.5).collect();
+        let st = D1StatesTensors::from_f32_slices(vec![41_i16], 4, d, &vals, &vals, None).unwrap();
+        (anchors, st)
+    };
+
+    let (a1, s1) = build_gen(false, 10.0);
+    write_d1_bundle(&bdir, &a1, &s1, &[], &[]).unwrap();
+    let pinned1 = resolve_d1_bundle_read_paths(&bdir);
+    assert!(
+        !pinned1
+            .anchors_parquet
+            .components()
+            .any(|c| c.as_os_str() == "current")
+    );
+
+    let (a2, s2) = build_gen(true, 90.0);
+    write_d1_bundle(&bdir, &a2, &s2, &[], &[]).unwrap();
+
+    // Reading pinned Gen-1 paths after Gen-2 rotation yields self-consistent Gen-1 data:
+    let g1_anchors = read_d1_anchors_parquet(&pinned1.anchors_parquet).unwrap();
+    let g1_states = read_d1_states_safetensors(&pinned1.states_safetensors).unwrap();
+    assert!(g1_anchors.iter().all(|r| r.effective_h0_pass() == Some(false)));
+    assert_eq!(g1_states.mlp_in_bf16, s1.mlp_in_bf16);
+
+    // Current bundle validates and hydrates Gen-2:
+    let rep2 = validate_d1_bundle_dir(&bdir).unwrap();
+    assert_eq!(rep2.n_anchors, 4);
+    let (g2_anchors, g2_hyd) = load_hydrated_d1_bundle(&bdir).unwrap();
+    assert!(g2_anchors.iter().all(|r| r.effective_h0_pass() == Some(true)));
+    assert!((g2_hyd.mlp_in_flat[0] - 90.0).abs() < 1e-2);
+
+    // Tampering 1 byte in Gen-2 `states.safetensors` fails closed on SHA-256 mismatch:
+    let pinned2 = resolve_d1_bundle_read_paths(&bdir);
+    let mut raw_bytes = std::fs::read(&pinned2.states_safetensors).unwrap();
+    let tail = raw_bytes.len() - 1;
+    raw_bytes[tail] ^= 0x80;
+    std::fs::write(&pinned2.states_safetensors, &raw_bytes).unwrap();
+    assert!(validate_d1_bundle_dir(&bdir).is_err());
+    assert!(load_hydrated_d1_bundle(&bdir).is_err());
+
+    // Zero-leak lock-table evacuation across 100 transient directories:
+    for i in 0..100usize {
+        let _g = acquire_d1_bundle_lock(&tmp.path().join(format!("lock_{i}"))).unwrap();
+    }
+    assert_eq!(inproc_d1_lock_table_entries_under(tmp.path()), 0);
+    for _ in 0..400 {
+        if inproc_d1_lock_table_live_len() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(inproc_d1_lock_table_live_len(), 0);
+}

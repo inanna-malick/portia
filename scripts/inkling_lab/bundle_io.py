@@ -43,6 +43,17 @@ GENERATION_MANIFEST_FILENAME: str = "generation_manifest.json"
 D1_LOCK_FILENAME: str = ".d1.lock"
 GENERATIONS_DIRNAME: str = "generations"
 CURRENT_SYMLINK_NAME: str = "current"
+REQUIRED_MEMBER_FILENAMES: tuple[str, ...] = (
+    ANCHORS_FILENAME,
+    ATTN_SPANS_FILENAME,
+    EXPERT_FIRES_FILENAME,
+    STATES_FILENAME,
+)
+MIN_RETAINED_GENERATIONS: int = 4
+MIN_GENERATION_PRUNE_AGE_SECS: float = 60.0
+_RESOLVE_CURRENT_MAX_ATTEMPTS: int = 3
+_UNCACHED_HASH_MAX_TOTAL_BYTES: int = 32 * 1024 * 1024
+_SHA256_STREAM_CHUNK_BYTES: int = 64 * 1024
 
 VALID_ARMS: tuple[str, ...] = ("stock", "sham", "patch", "exomonad")
 VALID_ANCHOR_KINDS: tuple[str, ...] = (
@@ -236,20 +247,108 @@ class BundlePaths:
         }
 
 
-def resolve_bundle_read_paths(bundle_dir: Path | str) -> BundlePaths:
-    """Resolve `<bundle_dir>/current/` first when sealed generational publication is present,
-    falling back to `<bundle_dir>/` for legacy flat bundles (`R-8`)."""
+@dataclass(frozen=True, slots=True)
+class _ResolvedReadPaths:
+    paths: BundlePaths
+    pinned_dir: Path
+    is_generational: bool
+
+
+def _path_looks_like_generation_dir(path: Path) -> bool:
+    return path.name.startswith("gen_") and path.parent.name == GENERATIONS_DIRNAME
+
+
+def _build_paths_in_pinned_dir(logical_bundle_dir: Path, pinned_dir: Path) -> BundlePaths:
+    return BundlePaths(
+        bundle_dir=logical_bundle_dir,
+        anchors_parquet=pinned_dir / ANCHORS_FILENAME,
+        expert_fires_parquet=pinned_dir / EXPERT_FIRES_FILENAME,
+        attn_spans_parquet=pinned_dir / ATTN_SPANS_FILENAME,
+        states_safetensors=pinned_dir / STATES_FILENAME,
+    )
+
+
+def _resolve_symlink_or_dir_once_with_retry(link_or_dir: Path, base_dir: Path) -> Path | None:
+    last_dangling: Path | None = None
+    for attempt in range(_RESOLVE_CURRENT_MAX_ATTEMPTS):
+        try:
+            st = os.lstat(link_or_dir)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return None
+
+        mode = st.st_mode
+        if os.path.samestat(st, st) and os.path.islink(link_or_dir):
+            try:
+                raw_target = Path(os.readlink(link_or_dir))
+            except OSError:
+                if attempt + 1 < _RESOLVE_CURRENT_MAX_ATTEMPTS:
+                    time.sleep(0)
+                    continue
+                return last_dangling
+            joined = (base_dir / raw_target) if not raw_target.is_absolute() else raw_target
+            try:
+                return joined.resolve(strict=True)
+            except FileNotFoundError:
+                last_dangling = joined
+                if attempt + 1 < _RESOLVE_CURRENT_MAX_ATTEMPTS:
+                    time.sleep(0)
+                    continue
+                return last_dangling
+            except OSError:
+                return joined
+        elif (mode & 0o170000) == 0o040000:
+            try:
+                return link_or_dir.resolve(strict=True)
+            except OSError:
+                return link_or_dir
+        else:
+            return None
+    return last_dangling
+
+
+def _resolve_bundle_read_paths_detailed(bundle_dir: Path | str) -> _ResolvedReadPaths:
     root = Path(bundle_dir)
+
+    # Case 1: Caller passed `<bundle_dir>/current` symlink directly as `bundle_dir`.
+    if root.name == CURRENT_SYMLINK_NAME and os.path.islink(root):
+        parent_base = root.parent if str(root.parent) else Path(".")
+        pinned = _resolve_symlink_or_dir_once_with_retry(root, parent_base)
+        if pinned is not None:
+            return _ResolvedReadPaths(
+                paths=_build_paths_in_pinned_dir(parent_base, pinned),
+                pinned_dir=pinned,
+                is_generational=True,
+            )
+
+    # Case 2: Standard generational bundle `<bundle_dir>/current -> generations/gen_<uuid>`.
     cur = root / CURRENT_SYMLINK_NAME
-    if cur.is_dir():
-        return BundlePaths(
-            bundle_dir=root,
-            anchors_parquet=cur / ANCHORS_FILENAME,
-            expert_fires_parquet=cur / EXPERT_FIRES_FILENAME,
-            attn_spans_parquet=cur / ATTN_SPANS_FILENAME,
-            states_safetensors=cur / STATES_FILENAME,
+    pinned = _resolve_symlink_or_dir_once_with_retry(cur, root)
+    if pinned is not None:
+        is_gen = (CURRENT_SYMLINK_NAME not in pinned.parts) or _path_looks_like_generation_dir(pinned)
+        return _ResolvedReadPaths(
+            paths=_build_paths_in_pinned_dir(root, pinned),
+            pinned_dir=pinned,
+            is_generational=is_gen,
         )
-    return BundlePaths.from_bundle_dir(root)
+
+    # Case 3: Caller passed `<bundle_dir>/generations/gen_<uuid>` directly or legacy flat `<bundle_dir>`.
+    return _ResolvedReadPaths(
+        paths=BundlePaths.from_bundle_dir(root),
+        pinned_dir=root,
+        is_generational=_path_looks_like_generation_dir(root),
+    )
+
+
+def resolve_bundle_read_paths(bundle_dir: Path | str) -> BundlePaths:
+    """Resolve `<bundle_dir>/current` **once** (with a bounded 3-attempt retry loop on concurrent
+    swap + cleanup) into concrete immutable paths inside `<bundle_dir>/generations/gen_<uuid>/`
+    (never containing `/current/`), falling back to `<bundle_dir>/` for legacy flat bundles (`[R2-15]`)."""
+    return _resolve_bundle_read_paths_detailed(bundle_dir).paths
+
+
+resolve_bundle_paths = resolve_bundle_read_paths
 
 
 @dataclass(slots=True)
@@ -338,9 +437,20 @@ class QueriedAnchorTensors:
         return self.tensors[key]
 
 
+class _RefCountedRLock:
+    __slots__ = ("rlock", "refs")
+
+    def __init__(self) -> None:
+        self.rlock = threading.RLock()
+        self.refs = 0
+
+
 _LOCK_TLS = threading.local()
+_QUERY_DUCKDB_TLS = threading.local()
 _INPROC_LOCK_GUARD = threading.Lock()
-_INPROC_LOCKS: dict[str, threading.RLock] = {}
+_INPROC_LOCKS: dict[str, _RefCountedRLock] = {}
+_VERIFIED_DIGEST_CACHE_LOCK = threading.Lock()
+_VERIFIED_DIGEST_CACHE: dict[tuple[str, int, int, int, int, str], bool] = {}
 
 
 def _tmp_sibling_path(dest: Path) -> Path:
@@ -362,50 +472,243 @@ def _fsync_path(path: Path) -> None:
         os.close(fd)
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
+def _sha256_open_handle(fh: Any) -> str:
+    fh.seek(0)
+    if hasattr(hashlib, "file_digest"):
+        digest_hex = hashlib.file_digest(fh, "sha256").hexdigest()
+    else:
+        h = hashlib.sha256()
         while True:
-            chunk = f.read(256 * 1024)
+            chunk = fh.read(_SHA256_STREAM_CHUNK_BYTES)
             if not chunk:
                 break
             h.update(chunk)
-    return h.hexdigest()
+        digest_hex = h.hexdigest()
+    fh.seek(0)
+    return digest_hex
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as f:
+        return _sha256_open_handle(f)
+
+
+def _is_safe_single_filename(name: str) -> bool:
+    if not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
+        return False
+    p = Path(name)
+    return len(p.parts) == 1 and p.parts[0] == name
+
+
+def _is_valid_sha256_hex(raw: Any) -> bool:
+    if not isinstance(raw, str) or len(raw) != 64:
+        return False
+    return all(ch in "0123456789abcdefABCDEF" for ch in raw)
+
+
+def _manifest_present_or_required(pinned_dir: Path, is_generational: bool) -> bool:
+    return is_generational or os.path.lexists(pinned_dir / GENERATION_MANIFEST_FILENAME)
+
+
+def verify_generation_manifest(
+    gen_dir: Path | str,
+    *,
+    expected_n_anchors: int | None = None,
+    actual_digests: Mapping[str, str] | None = None,
+    allow_large_file_stat_cache: bool = False,
+) -> dict[str, Any]:
+    """Verify `generation_manifest.json` (`schema_version`, `generation_uuid`, `n_anchors`, exact 4
+    member filenames, and streaming SHA-256 digests), failing closed with `ValueError` (`[R2-15]`)."""
+    gdir = Path(gen_dir)
+    manifest_path = gdir / GENERATION_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        raise ValueError(
+            f"CorruptBundleManifest at {manifest_path}: missing required {GENERATION_MANIFEST_FILENAME}"
+        )
+    try:
+        manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(
+            f"CorruptBundleManifest at {manifest_path}: invalid JSON ({exc})"
+        ) from exc
+    if not isinstance(manifest_obj, dict):
+        raise ValueError(f"CorruptBundleManifest at {manifest_path}: expected JSON object")
+
+    schema_ver = manifest_obj.get("schema_version")
+    if schema_ver != BUNDLE_SCHEMA_VERSION:
+        raise ValueError(
+            f"CorruptBundleManifest at {manifest_path}: schema_version={schema_ver!r} != {BUNDLE_SCHEMA_VERSION!r}"
+        )
+
+    gen_uuid = manifest_obj.get("generation_uuid")
+    if not isinstance(gen_uuid, str) or not _is_safe_single_filename(gen_uuid.strip()):
+        raise ValueError(
+            f"CorruptBundleManifest at {manifest_path}: invalid generation_uuid={gen_uuid!r}"
+        )
+
+    raw_n_anchors = manifest_obj.get("n_anchors")
+    if isinstance(raw_n_anchors, bool) or not isinstance(raw_n_anchors, int) or raw_n_anchors < 0:
+        raise ValueError(
+            f"CorruptBundleManifest at {manifest_path}: invalid n_anchors={raw_n_anchors!r}"
+        )
+    if expected_n_anchors is not None and raw_n_anchors != expected_n_anchors:
+        raise ValueError(
+            f"CorruptBundleManifest at {manifest_path}: n_anchors={raw_n_anchors} != actual {expected_n_anchors}"
+        )
+
+    files_map = manifest_obj.get("files")
+    if not isinstance(files_map, dict):
+        raise ValueError(f"CorruptBundleManifest at {manifest_path}: missing `files` object")
+
+    for raw_key in files_map:
+        if not isinstance(raw_key, str) or not _is_safe_single_filename(raw_key):
+            raise ValueError(
+                f"CorruptBundleManifest at {manifest_path}: invalid or path-traversal member {raw_key!r}"
+            )
+        if raw_key not in REQUIRED_MEMBER_FILENAMES:
+            raise ValueError(
+                f"CorruptBundleManifest at {manifest_path}: unexpected member {raw_key!r}"
+            )
+
+    total_disk_bytes = 0
+    member_stats: dict[str, os.stat_result] = {}
+    for req_name in REQUIRED_MEMBER_FILENAMES:
+        if req_name not in files_map:
+            raise ValueError(
+                f"CorruptBundleManifest at {manifest_path}: missing required member {req_name!r}"
+            )
+        if not _is_valid_sha256_hex(files_map[req_name]):
+            raise ValueError(
+                f"CorruptBundleManifest at {manifest_path}: malformed SHA-256 hex for {req_name!r}"
+            )
+        if actual_digests is None or req_name not in actual_digests:
+            mpath = gdir / req_name
+            if not mpath.is_file():
+                raise FileNotFoundError(f"Missing bundle member referenced by manifest: {mpath}")
+            st = mpath.stat()
+            member_stats[req_name] = st
+            total_disk_bytes += int(st.st_size)
+
+    use_stat_cache = allow_large_file_stat_cache and total_disk_bytes > _UNCACHED_HASH_MAX_TOTAL_BYTES
+
+    for req_name in REQUIRED_MEMBER_FILENAMES:
+        expected_sha = str(files_map[req_name]).lower()
+        if actual_digests is not None and req_name in actual_digests:
+            actual_sha = actual_digests[req_name].lower()
+        else:
+            mpath = gdir / req_name
+            st = member_stats[req_name]
+            cache_key = (
+                str(mpath),
+                int(st.st_dev),
+                int(st.st_ino),
+                int(st.st_mtime_ns),
+                int(st.st_size),
+                expected_sha,
+            )
+            if use_stat_cache:
+                with _VERIFIED_DIGEST_CACHE_LOCK:
+                    if _VERIFIED_DIGEST_CACHE.get(cache_key) is True:
+                        continue
+            actual_sha = _sha256_file(mpath)
+            if actual_sha == expected_sha and use_stat_cache:
+                with _VERIFIED_DIGEST_CACHE_LOCK:
+                    if len(_VERIFIED_DIGEST_CACHE) >= 512:
+                        _VERIFIED_DIGEST_CACHE.clear()
+                    _VERIFIED_DIGEST_CACHE[cache_key] = True
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"CorruptBundleManifest at {manifest_path}: SHA-256 mismatch on {req_name} "
+                f"(expected {expected_sha}, actual {actual_sha})"
+            )
+
+    return manifest_obj
+
+
+def _prune_stale_generations(root_dir: Path, active_gen_name: str) -> None:
+    gens_root = root_dir / GENERATIONS_DIRNAME
+    if not gens_root.is_dir():
+        return
+    cur_link = root_dir / CURRENT_SYMLINK_NAME
+    current_target_name: str | None = None
+    try:
+        current_target_name = Path(os.readlink(cur_link)).name
+    except OSError:
+        pass
+
+    now = time.time()
+    candidates: list[tuple[float, str, Path]] = []
+    try:
+        entries = list(gens_root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith("gen_"):
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        if (st.st_mode & 0o170000) != 0o040000:
+            continue
+        candidates.append((float(st.st_mtime), entry.name, entry))
+
+    if len(candidates) <= MIN_RETAINED_GENERATIONS:
+        return
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for idx, (mtime, name, path) in enumerate(candidates):
+        if idx < MIN_RETAINED_GENERATIONS:
+            continue
+        if name == active_gen_name or name == current_target_name:
+            continue
+        if (now - mtime) >= MIN_GENERATION_PRUNE_AGE_SECS:
+            shutil.rmtree(path, ignore_errors=True)
 
 
 @contextmanager
 def _acquire_d1_bundle_lock(bundle_dir: Path) -> Iterator[None]:
-    """Acquire both in-process `RLock` and cross-process `fcntl.flock(LOCK_EX)` on `<bundle_dir>/.d1.lock`."""
+    """Acquire both ref-counted in-process `RLock` (`0` table leak) and cross-process `fcntl.flock(LOCK_EX)`."""
     bundle_dir.mkdir(parents=True, exist_ok=True)
     lock_path = (bundle_dir / D1_LOCK_FILENAME).resolve()
     key = str(lock_path)
     with _INPROC_LOCK_GUARD:
-        rlock = _INPROC_LOCKS.setdefault(key, threading.RLock())
-    held_map: dict[str, int] = getattr(_LOCK_TLS, "held", None) or {}
-    _LOCK_TLS.held = held_map
-    with rlock:
-        depth = held_map.get(key, 0)
-        if depth > 0:
-            held_map[key] = depth + 1
-            try:
-                yield
-            finally:
-                held_map[key] = depth
-            return
-        lock_f = lock_path.open("a+b")
-        try:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-            held_map[key] = 1
-            try:
-                yield
-            finally:
-                held_map.pop(key, None)
+        entry = _INPROC_LOCKS.get(key)
+        if entry is None:
+            entry = _RefCountedRLock()
+            _INPROC_LOCKS[key] = entry
+        entry.refs += 1
+    try:
+        held_map: dict[str, int] = getattr(_LOCK_TLS, "held", None) or {}
+        _LOCK_TLS.held = held_map
+        with entry.rlock:
+            depth = held_map.get(key, 0)
+            if depth > 0:
+                held_map[key] = depth + 1
                 try:
-                    fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
-        finally:
-            lock_f.close()
+                    yield
+                finally:
+                    held_map[key] = depth
+                return
+            lock_f = lock_path.open("a+b")
+            try:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+                held_map[key] = 1
+                try:
+                    yield
+                finally:
+                    held_map.pop(key, None)
+                    try:
+                        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            finally:
+                lock_f.close()
+    finally:
+        with _INPROC_LOCK_GUARD:
+            entry.refs -= 1
+            if entry.refs <= 0 and _INPROC_LOCKS.get(key) is entry:
+                _INPROC_LOCKS.pop(key, None)
 
 
 def _write_parquet_atomic(table: pa.Table, dest: Path) -> None:
@@ -512,6 +815,7 @@ def _publish_generation_unlocked(
     _hardlink_or_copy_atomic(gen_paths.attn_spans_parquet, top_paths.attn_spans_parquet)
     _hardlink_or_copy_atomic(gen_paths.states_safetensors, top_paths.states_safetensors)
     _fsync_path(root_dir)
+    _prune_stale_generations(root_dir, gen_dir.name)
     return top_paths
 
 
@@ -862,7 +1166,10 @@ def append_to_unified_bundle(
     `states.safetensors`), rejecting zero-padded state fabrication on appended rows (`M-3`, `R-8`)."""
     top_paths = BundlePaths.from_bundle_dir(bundle_dir)
     with _acquire_d1_bundle_lock(top_paths.bundle_dir):
-        read_paths = resolve_bundle_read_paths(top_paths.bundle_dir)
+        resolved_read = _resolve_bundle_read_paths_detailed(top_paths.bundle_dir)
+        read_paths = resolved_read.paths
+        if _manifest_present_or_required(resolved_read.pinned_dir, resolved_read.is_generational):
+            verify_generation_manifest(resolved_read.pinned_dir)
 
         existing_rows: list[dict[str, Any]] = []
         existing_ef: list[dict[str, Any]] = []
@@ -1183,9 +1490,15 @@ def backfill_episode_h0_pass(
     if not root_dir.exists():
         return 0
     with _acquire_d1_bundle_lock(root_dir):
-        read_paths = resolve_bundle_read_paths(root_dir)
-        if not read_paths.anchors_parquet.is_file():
+        resolved_read = _resolve_bundle_read_paths_detailed(root_dir)
+        read_paths = resolved_read.paths
+        check_manifest = _manifest_present_or_required(
+            resolved_read.pinned_dir, resolved_read.is_generational
+        )
+        if not check_manifest and not read_paths.anchors_parquet.is_file():
             return 0
+        if check_manifest:
+            verify_generation_manifest(resolved_read.pinned_dir)
         tbl = pq.read_table(read_paths.anchors_parquet)
         rows = [_coerce_anchor_dict(r) for r in tbl.to_pylist()]
         updated = 0
@@ -1221,10 +1534,40 @@ def backfill_episode_h0_pass(
         return updated
 
 
-def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
-    """Validate strict PyArrow schemas, `0` float-vector Parquet columns, `0..N-1` `anchor_id`
-    bijection, `current/` generational parity, and `bfloat16` `states.safetensors` shapes."""
-    paths = resolve_bundle_read_paths(bundle_dir)
+@dataclass(frozen=True, slots=True)
+class LoadedUnifiedBundle:
+    """Validated in-memory snapshot returned by `load_bundle` (`[R2-15]`)."""
+
+    paths: BundlePaths
+    anchors_table: pa.Table
+    expert_fires_table: pa.Table
+    attn_spans_table: pa.Table
+    states: dict[str, torch.Tensor]
+    states_metadata: dict[str, str]
+    manifest: dict[str, Any] | None
+
+    def __getitem__(self, key: str) -> Any:
+        if key in ("paths",):
+            return self.paths
+        if key in ("anchors", "anchors_table"):
+            return self.anchors_table
+        if key in ("expert_fires", "expert_fires_table"):
+            return self.expert_fires_table
+        if key in ("attn_spans", "attn_spans_table"):
+            return self.attn_spans_table
+        if key in ("states",):
+            return self.states
+        if key in ("states_metadata", "metadata"):
+            return self.states_metadata
+        if key in ("manifest",):
+            return self.manifest
+        raise KeyError(key)
+
+
+def _open_read_and_validate_parquet_tables(
+    resolved: _ResolvedReadPaths,
+) -> tuple[pa.Table, pa.Table, pa.Table, dict[str, str], dict[str, Any] | None]:
+    paths = resolved.paths
     for required in (
         paths.anchors_parquet,
         paths.expert_fires_parquet,
@@ -1234,9 +1577,21 @@ def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
         if not required.is_file():
             raise FileNotFoundError(f"Missing bundle file: {required}")
 
-    anchors_tbl = pq.read_table(paths.anchors_parquet)
-    ef_tbl = pq.read_table(paths.expert_fires_parquet)
-    as_tbl = pq.read_table(paths.attn_spans_parquet)
+    with (
+        paths.anchors_parquet.open("rb") as f_anc,
+        paths.expert_fires_parquet.open("rb") as f_ef,
+        paths.attn_spans_parquet.open("rb") as f_as,
+        paths.states_safetensors.open("rb") as f_st,
+    ):
+        actual_digests = {
+            ANCHORS_FILENAME: _sha256_open_handle(f_anc),
+            EXPERT_FIRES_FILENAME: _sha256_open_handle(f_ef),
+            ATTN_SPANS_FILENAME: _sha256_open_handle(f_as),
+            STATES_FILENAME: _sha256_open_handle(f_st),
+        }
+        anchors_tbl = pq.read_table(f_anc)
+        ef_tbl = pq.read_table(f_ef)
+        as_tbl = pq.read_table(f_as)
 
     _assert_zero_float_vector_columns(anchors_tbl.schema, ANCHORS_FILENAME)
     _assert_zero_float_vector_columns(ef_tbl.schema, EXPERT_FIRES_FILENAME, allow_top8_weights=True)
@@ -1290,13 +1645,26 @@ def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
                 f"attn_spans.parquet anchor_id={as_aid} out of bounds 0..{n_anchors}"
             )
 
-    manifest_path = paths.anchors_parquet.parent / GENERATION_MANIFEST_FILENAME
-    if manifest_path.is_file():
-        manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if int(manifest_obj.get("n_anchors", -1)) != n_anchors:
-            raise ValueError(
-                f"generation_manifest.json n_anchors={manifest_obj.get('n_anchors')} != anchors.parquet rows={n_anchors}"
-            )
+    manifest_obj: dict[str, Any] | None = None
+    if _manifest_present_or_required(resolved.pinned_dir, resolved.is_generational):
+        manifest_obj = verify_generation_manifest(
+            resolved.pinned_dir,
+            expected_n_anchors=n_anchors,
+            actual_digests=actual_digests,
+            allow_large_file_stat_cache=False,
+        )
+
+    return anchors_tbl, ef_tbl, as_tbl, actual_digests, manifest_obj
+
+
+def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
+    """Validate strict PyArrow schemas, `0` float-vector Parquet columns, `0..N-1` `anchor_id`
+    bijection, pinned `generations/gen_<uuid>/` `generation_manifest.json` SHA-256 digests across
+    all 4 open files, and `bfloat16` `states.safetensors` shapes (`[R2-15]`)."""
+    resolved = _resolve_bundle_read_paths_detailed(bundle_dir)
+    paths = resolved.paths
+    anchors_tbl, ef_tbl, as_tbl, _, _ = _open_read_and_validate_parquet_tables(resolved)
+    n_anchors = anchors_tbl.num_rows
 
     with safe_open(str(paths.states_safetensors), framework="pt", device="cpu") as sf:
         keys = set(sf.keys())
@@ -1344,14 +1712,87 @@ def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
     }
 
 
+validate_bundle_dir = validate_unified_bundle
+append_or_upsert_bundle = append_to_unified_bundle
+
+
+def load_bundle(bundle_dir: Path | str) -> LoadedUnifiedBundle:
+    """Pin `<bundle_dir>/current` once to an immutable `generations/gen_<uuid>` snapshot, verify
+    `generation_manifest.json` member SHA-256 digests across all 4 open files, and load the
+    complete `Parquet + states.safetensors` bundle (`[R2-15]`).""""""
+    resolved = _resolve_bundle_read_paths_detailed(bundle_dir)
+    paths = resolved.paths
+    anchors_tbl, ef_tbl, as_tbl, _, manifest_obj = _open_read_and_validate_parquet_tables(resolved)
+    n_anchors = anchors_tbl.num_rows
+
+    states: dict[str, torch.Tensor] = {}
+    with safe_open(str(paths.states_safetensors), framework="pt", device="cpu") as sf:
+        keys = set(sf.keys())
+        for req_k in ("mlp_in", "resid_post", "site_visits"):
+            if req_k not in keys:
+                raise ValueError(f"states.safetensors missing tensor {req_k!r}")
+        states_meta = dict(sf.metadata() or {})
+        for k in sorted(keys):
+            states[k] = sf.get_tensor(k)
+
+    mlp_t = states["mlp_in"]
+    res_t = states["resid_post"]
+    sv_t = states["site_visits"]
+    if sv_t.ndim != 1:
+        raise ValueError(f"Invalid site_visits shape {tuple(sv_t.shape)}")
+    n_sites = int(sv_t.shape[0])
+    if mlp_t.ndim != 3 or tuple(mlp_t.shape) != tuple(res_t.shape):
+        raise ValueError(
+            f"Mismatched 3D state shapes: mlp_in={tuple(mlp_t.shape)}, resid_post={tuple(res_t.shape)}"
+        )
+    if int(mlp_t.shape[0]) != n_anchors or int(mlp_t.shape[1]) != n_sites:
+        raise ValueError(
+            f"states.safetensors shape {tuple(mlp_t.shape)} != (n_anchors={n_anchors}, n_sites={n_sites}, D)"
+        )
+    if "h_final" in states:
+        hf_t = states["h_final"]
+        if hf_t.ndim != 2 or tuple(hf_t.shape) != (n_anchors, int(mlp_t.shape[2])):
+            raise ValueError(
+                f"states.safetensors h_final shape {tuple(hf_t.shape)} != ({n_anchors}, {int(mlp_t.shape[2])})"
+            )
+
+    return LoadedUnifiedBundle(
+        paths=paths,
+        anchors_table=anchors_tbl,
+        expert_fires_table=ef_tbl,
+        attn_spans_table=as_tbl,
+        states=states,
+        states_metadata=states_meta,
+        manifest=manifest_obj,
+    )
+
+
 def _sql_quote_path(path: Path) -> str:
     escaped = str(path.resolve()).replace("'", "''")
     return f"'{escaped}'"
 
 
-def open_bundle_duckdb(bundle_dir: Path | str) -> duckdb.DuckDBPyConnection:
-    """Open an in-memory `DuckDB` connection with `anchors`, `expert_fires`, and `attn_spans` Parquet views."""
-    paths = resolve_bundle_read_paths(bundle_dir)
+def open_bundle_duckdb(
+    bundle_dir: Path | str,
+    *,
+    verify_hashes: bool = True,
+) -> duckdb.DuckDBPyConnection:
+    """Open an in-memory `DuckDB` connection with `anchors`, `expert_fires`, and `attn_spans`
+    Parquet views pinned to a single concrete `generations/gen_<uuid>` snapshot (`[R2-15]`)."""
+    resolved = _resolve_bundle_read_paths_detailed(bundle_dir)
+    paths = resolved.paths
+    if _manifest_present_or_required(resolved.pinned_dir, resolved.is_generational):
+        if verify_hashes:
+            verify_generation_manifest(
+                resolved.pinned_dir,
+                allow_large_file_stat_cache=True,
+            )
+        else:
+            manifest_path = resolved.pinned_dir / GENERATION_MANIFEST_FILENAME
+            if not manifest_path.is_file():
+                raise ValueError(
+                    f"CorruptBundleManifest at {manifest_path}: missing required {GENERATION_MANIFEST_FILENAME}"
+                )
     con = duckdb.connect(":memory:", config={"threads": 1})
     con.execute(
         f"CREATE VIEW anchors AS SELECT * FROM read_parquet({_sql_quote_path(paths.anchors_parquet)})"
@@ -1386,6 +1827,14 @@ def _slice_mmap_tensor_rows(tensor_slice: Any, ids_np: np.ndarray) -> torch.Tens
     return window.index_select(0, rel_ids)
 
 
+def _get_thread_local_query_duckdb() -> duckdb.DuckDBPyConnection:
+    con: duckdb.DuckDBPyConnection | None = getattr(_QUERY_DUCKDB_TLS, "con", None)
+    if con is None:
+        con = duckdb.connect(":memory:", config={"threads": 1})
+        _QUERY_DUCKDB_TLS.con = con
+    return con
+
+
 def query_anchor_tensors(
     bundle_dir: Path | str,
     sql_where: str | None = None,
@@ -1393,32 +1842,56 @@ def query_anchor_tensors(
     sql_query: str | None = None,
     tensor_keys: Sequence[str] = ("mlp_in", "resid_post"),
     einops_pattern: str = "n s d -> n s d",
+    verify_hashes: bool = True,
 ) -> QueriedAnchorTensors:
-    """Execute thread-safe per-call `DuckDB` SQL over `anchors.parquet` -> `safe_open(..., framework='pt')` -> `einops` slice (`< 20 ms`)."""
-    paths = resolve_bundle_read_paths(bundle_dir)
-    anchors_src = f"read_parquet({_sql_quote_path(paths.anchors_parquet)})"
-    con = duckdb.connect(":memory:", config={"threads": 1})
+    """Execute thread-safe per-call `DuckDB` SQL over pinned `gen_<uuid>/anchors.parquet` ->
+    `safe_open(..., framework='pt')` -> `einops` slice (`< 20 ms`, `[R2-15]`)."""
+    con = _get_thread_local_query_duckdb()
     t0 = time.perf_counter()
-    try:
-        if sql_query is not None:
-            con.execute(f"CREATE VIEW anchors AS SELECT * FROM {anchors_src}")
-            if "expert_fires" in sql_query:
-                con.execute(
-                    f"CREATE VIEW expert_fires AS SELECT * FROM read_parquet({_sql_quote_path(paths.expert_fires_parquet)})"
-                )
-            if "attn_spans" in sql_query:
-                con.execute(
-                    f"CREATE VIEW attn_spans AS SELECT * FROM read_parquet({_sql_quote_path(paths.attn_spans_parquet)})"
-                )
-            anchors_tbl = con.sql(sql_query).to_arrow_table()
-        elif sql_where is not None and sql_where.strip():
-            anchors_tbl = con.sql(
-                f"SELECT * FROM {anchors_src} WHERE {sql_where} ORDER BY anchor_id"
-            ).to_arrow_table()
+    resolved = _resolve_bundle_read_paths_detailed(bundle_dir)
+    paths = resolved.paths
+    manifest_obj: dict[str, Any] | None = None
+    if _manifest_present_or_required(resolved.pinned_dir, resolved.is_generational):
+        if verify_hashes:
+            manifest_obj = verify_generation_manifest(
+                resolved.pinned_dir,
+                allow_large_file_stat_cache=True,
+            )
         else:
-            anchors_tbl = con.sql(f"SELECT * FROM {anchors_src} ORDER BY anchor_id").to_arrow_table()
-    finally:
-        con.close()
+            manifest_path = resolved.pinned_dir / GENERATION_MANIFEST_FILENAME
+            if not manifest_path.is_file():
+                raise ValueError(
+                    f"CorruptBundleManifest at {manifest_path}: missing required {GENERATION_MANIFEST_FILENAME}"
+                )
+            manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest_obj.get("schema_version") != BUNDLE_SCHEMA_VERSION:
+                raise ValueError(
+                    f"CorruptBundleManifest at {manifest_path}: schema_version mismatch"
+                )
+            for req_name in REQUIRED_MEMBER_FILENAMES:
+                if not (resolved.pinned_dir / req_name).is_file():
+                    raise FileNotFoundError(f"Missing bundle member: {resolved.pinned_dir / req_name}")
+
+    anchors_src = f"read_parquet({_sql_quote_path(paths.anchors_parquet)})"
+    if sql_query is not None:
+        con.execute("DROP VIEW IF EXISTS expert_fires")
+        con.execute("DROP VIEW IF EXISTS attn_spans")
+        con.execute(f"CREATE OR REPLACE TEMP VIEW anchors AS SELECT * FROM {anchors_src}")
+        if "expert_fires" in sql_query:
+            con.execute(
+                f"CREATE OR REPLACE TEMP VIEW expert_fires AS SELECT * FROM read_parquet({_sql_quote_path(paths.expert_fires_parquet)})"
+            )
+        if "attn_spans" in sql_query:
+            con.execute(
+                f"CREATE OR REPLACE TEMP VIEW attn_spans AS SELECT * FROM read_parquet({_sql_quote_path(paths.attn_spans_parquet)})"
+            )
+        anchors_tbl = con.sql(sql_query).to_arrow_table()
+    elif sql_where is not None and sql_where.strip():
+        anchors_tbl = con.sql(
+            f"SELECT * FROM {anchors_src} WHERE {sql_where} ORDER BY anchor_id"
+        ).to_arrow_table()
+    else:
+        anchors_tbl = con.sql(f"SELECT * FROM {anchors_src} ORDER BY anchor_id").to_arrow_table()
 
     if "anchor_id" not in anchors_tbl.column_names:
         raise ValueError("SQL query passed to query_anchor_tensors must return an 'anchor_id' column")
@@ -1428,6 +1901,12 @@ def query_anchor_tensors(
 
     tensors_out: dict[str, torch.Tensor] = {}
     with safe_open(str(paths.states_safetensors), framework="pt", device="cpu") as sf:
+        if manifest_obj is not None and "mlp_in" in set(sf.keys()):
+            st_n_anchors = int(sf.get_slice("mlp_in").get_shape()[0])
+            if int(manifest_obj["n_anchors"]) != st_n_anchors:
+                raise ValueError(
+                    f"CorruptBundleManifest: manifest n_anchors={manifest_obj['n_anchors']} != states.safetensors rows={st_n_anchors}"
+                )
         site_visits = sf.get_tensor("site_visits")
         for key in tensor_keys:
             raw = _slice_mmap_tensor_rows(sf.get_slice(key), ids_np)

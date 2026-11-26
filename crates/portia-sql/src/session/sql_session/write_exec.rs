@@ -6,7 +6,7 @@ use super::LiveSqlSessionDriver;
 use crate::bound_sql::{bind_sql_for_dialect, BoundSqlStatement, SqlAstError};
 use crate::engine::EngineError;
 use crate::session::observation::{
-    strip_markdown_code_fence, DriverObservation, ObservationOperation,
+    strip_markdown_code_fence, DriverObservation, ObservationOperation, WriteCommitReceipt,
 };
 use crate::{GuardedWriteError, PendingWriteObligation, SqlDialectKind};
 use anyhow::Result;
@@ -225,7 +225,7 @@ impl LiveSqlSessionDriver {
                     }
                 }
 
-                if committed {
+                let commit_receipt = if committed {
                     if self.db_version == pre_db_version {
                         // Value-idempotent SQLite write (`affected > 0`, `sqlite_epoch_changed == false`):
                         // keep `db_version` unchanged so `TurnCycleDetector` keeps prior `Mode::Write`
@@ -241,18 +241,19 @@ impl LiveSqlSessionDriver {
                     }
                     verification_clause.extend(touched);
                     verification_clause.extend(active_mutated);
-                    if !verification_clause.is_empty() {
-                        self.task
-                            .unverified_mutated_tables
-                            .extend(verification_clause.iter().cloned());
-                        self.task
-                            .pending_write_verifications
-                            .push(verification_clause);
-                    }
+                    self.write_ledger
+                        .record_committed_write(verification_clause.clone());
+                    Some(WriteCommitReceipt {
+                        db_version_before: pre_db_version,
+                        db_version_after: self.db_version,
+                        rows_affected: affected,
+                        mutated_tables: verification_clause,
+                    })
                 } else {
                     self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
                     self.task.record_rejected_write(self.db_version, sql);
-                }
+                    None
+                };
                 if committed || self.db_version != pre_db_version {
                     self.task.unchanged_repeat_read_at_version = None;
                 }
@@ -264,6 +265,7 @@ impl LiveSqlSessionDriver {
                     Some(write_op),
                     self.task.write_confirm,
                 )
+                .with_write_commit_receipt(commit_receipt)
             }
             Err(e) => {
                 self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
@@ -311,6 +313,7 @@ impl LiveSqlSessionDriver {
                     }
                     GuardedWriteError::InvalidWriteSql(_)
                     | GuardedWriteError::NonTransactionalEngine { .. }
+                    | GuardedWriteError::UnverifiableWriteClosure { .. }
                     | GuardedWriteError::Database(_)
                     | GuardedWriteError::Internal(_) => {
                         format!("SQL write error (rolled back): {e}")

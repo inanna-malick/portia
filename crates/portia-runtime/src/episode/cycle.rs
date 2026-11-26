@@ -350,12 +350,16 @@ pub fn summarize_session_outcome<Obs: EpisodeObservation>(
     let turns_executed = events.len();
     let mut writes_attempted = 0usize;
     let mut writes_committed = 0usize;
+    let mut state_mutated = false;
 
     for ev in events {
         if ev.mode == Mode::Write {
             writes_attempted += 1;
-            if ev.observation.is_ok() && ev.observation.rows_affected() > 0 {
+            if ev.observation.write_committed() {
                 writes_committed += 1;
+            }
+            if ev.observation.write_mutated_state() {
+                state_mutated = true;
             }
         }
     }
@@ -366,7 +370,7 @@ pub fn summarize_session_outcome<Obs: EpisodeObservation>(
         .is_some_and(|ev| ev.mode == Mode::Result || ev.observation.is_chat_continuation());
     let is_abstain = last_event.is_some_and(|ev| ev.mode == Mode::Abstain);
     let reached_terminal = is_result || is_abstain;
-    let state_mutated = state_version_after > state_version_before;
+    let _ = (state_version_before, state_version_after);
 
     let status = if !had_error && is_result {
         SessionOutcomeStatus::Completed
@@ -419,6 +423,7 @@ pub(crate) fn summarize_protocol_session_outcome<P: WireProtocol, Obs: EpisodeOb
     let turns_executed = events.len();
     let mut writes_attempted = 0usize;
     let mut writes_committed = 0usize;
+    let mut state_mutated = false;
     let mut uses_exo_modes = false;
 
     for ev in events {
@@ -426,16 +431,22 @@ pub(crate) fn summarize_protocol_session_outcome<P: WireProtocol, Obs: EpisodeOb
         if let Some(&m) = mode_any.downcast_ref::<Mode>() {
             if m == Mode::Write {
                 writes_attempted += 1;
-                if ev.observation.is_ok() && ev.observation.rows_affected() > 0 {
+                if ev.observation.write_committed() {
                     writes_committed += 1;
+                }
+                if ev.observation.write_mutated_state() {
+                    state_mutated = true;
                 }
             }
         } else if let Some(&ch) = mode_any.downcast_ref::<ExoChannel>() {
             uses_exo_modes = true;
             if matches!(ch, ExoChannel::Edit | ExoChannel::Commit) {
                 writes_attempted += 1;
-                if ev.observation.is_ok() && ev.observation.rows_affected() > 0 {
+                if ev.observation.write_committed() {
                     writes_committed += 1;
+                }
+                if ev.observation.write_mutated_state() {
+                    state_mutated = true;
                 }
             }
         }
@@ -464,11 +475,7 @@ pub(crate) fn summarize_protocol_session_outcome<P: WireProtocol, Obs: EpisodeOb
         }
     };
     let reached_terminal = is_result || is_abstain;
-    let state_mutated = if uses_exo_modes {
-        writes_committed > 0
-    } else {
-        state_version_after > state_version_before
-    };
+    let _ = (uses_exo_modes, state_version_before, state_version_after);
 
     let status = if !had_error && is_result {
         SessionOutcomeStatus::Completed

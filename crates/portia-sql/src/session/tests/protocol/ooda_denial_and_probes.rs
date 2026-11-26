@@ -165,8 +165,28 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
         .as_slice()
         .contains(&Mode::Probe));
 
-    // Plain `notes` supports INSERT / UPDATE / DELETE on a clean task:
+    // Plain `notes` supports INSERT / UPDATE / DELETE once prior committed writes are verified via `Mode::Read`:
     driver.begin_new_task();
+    // `begin_new_task()` preserves `SessionDbWriteLedger`: `Mode::Write` remains sealed until `accounts` is verified!
+    assert!(!driver
+        .legal_modes()
+        .unwrap()
+        .as_slice()
+        .contains(&Mode::Write));
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Read,
+                "SELECT account_id, balance FROM accounts WHERE account_id = 101;",
+                |_| unreachable!()
+            )
+            .ok
+    );
+    assert!(driver
+        .legal_modes()
+        .unwrap()
+        .as_slice()
+        .contains(&Mode::Write));
     assert!(
         driver
             .execute_turn(
@@ -190,6 +210,15 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
             .execute_turn(Mode::Write, "DELETE FROM notes WHERE note_id = 1;", |_| Ok(
                 portia_core::SessionInterruptReply::ApproveWrite
             ))
+            .ok
+    );
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Read,
+                "SELECT note_id, body FROM notes ORDER BY note_id;",
+                |_| unreachable!()
+            )
             .ok
     );
 

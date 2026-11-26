@@ -67,8 +67,9 @@ pub use session::{
     AskInteractionMode, AskUserReply, AskWidgetKind, CachedTurnGrammar, ColumnSchemaInfo,
     CoroutineStepEffect, DatabaseSnapshot, DriverInterruptHandle, DriverObservation,
     EpisodeObservation, EpistemicDomainEnv, LiveSqlSessionDriver, ObservationOperation,
-    ObservationWireChunk, ReadPreviewSnapshot, ReadPurpose, SqlExecutionBudget,
-    SqlExecutionLimitHit, TableSchemaInfo, TaskEpistemicState, TurnStepDisposition,
-    DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
-    MAX_REPEATED_READ_INLINE_ROWS, MAX_SYNTHESIZED_PLAN_CHARS,
+    ObservationWireChunk, ReadPreviewSnapshot, ReadPurpose, SessionDbWriteLedger,
+    SqlExecutionBudget, SqlExecutionLimitHit, TableSchemaInfo, TaskEpistemicState,
+    TurnStepDisposition, WriteCommitReceipt, DEFAULT_MAX_MATERIALIZED_BYTES,
+    DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED, MAX_REPEATED_READ_INLINE_ROWS,
+    MAX_SYNTHESIZED_PLAN_CHARS,
 };

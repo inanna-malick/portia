@@ -37,6 +37,7 @@ pub(super) enum DriverTestOp {
     SubmitAbstain,
     ExternalConcurrentMutateAccounts,
     BeginNewTask,
+    ClearSessionCandidateRows,
     ResetEpistemicSession,
 }
 
@@ -82,6 +83,7 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
         Just(DriverTestOp::SubmitAbstain),
         Just(DriverTestOp::ExternalConcurrentMutateAccounts),
         Just(DriverTestOp::BeginNewTask),
+        Just(DriverTestOp::ClearSessionCandidateRows),
         Just(DriverTestOp::ResetEpistemicSession),
     ]
 }
@@ -97,6 +99,7 @@ pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) task_probes_executed: u64,
     pub(super) task_reads_executed: u64,
     pub(super) task_write_executed: bool,
+    pub(super) session_writes_committed: u64,
     pub(super) pending_write_verifications: Vec<BTreeSet<TableName>>,
     pub(super) unverified_mutated_tables: BTreeSet<TableName>,
     pub(super) read_tables: BTreeSet<TableName>,
@@ -126,6 +129,7 @@ impl Default for ShadowSqliteEpistemicModel {
             task_probes_executed: 0,
             task_reads_executed: 0,
             task_write_executed: false,
+            session_writes_committed: 0,
             pending_write_verifications: Vec::new(),
             unverified_mutated_tables: BTreeSet::new(),
             read_tables: BTreeSet::new(),
@@ -186,6 +190,7 @@ impl ShadowSqliteEpistemicModel {
         }
         self.unchanged_repeat_read_at_version = None;
         self.task_write_executed = true;
+        self.session_writes_committed += 1;
         self.pending_write = crate::PendingWriteObligation::None;
         let clause: BTreeSet<TableName> = tables.iter().copied().map(TableName::from).collect();
         if !clause.is_empty() {
@@ -258,8 +263,7 @@ impl ShadowSqliteEpistemicModel {
         let data_observed = self.task_reads_executed > 0 || self.task_write_executed;
         let pending = self.pending_write != crate::PendingWriteObligation::None;
         let task_start = self.task_probes_executed == 0 && !data_observed;
-        let unverified_write =
-            self.task_write_executed && !self.pending_write_verifications.is_empty();
+        let unverified_write = !self.pending_write_verifications.is_empty();
         // Even after OperatorVetoed, Probe and Read remain legal!
         let probe_ok = !self.catalog_discovered || !all_probed;
         let ask_ok = !self.operator_vetoed
@@ -347,8 +351,6 @@ impl ShadowSqliteEpistemicModel {
         self.task_probes_executed = 0;
         self.task_reads_executed = 0;
         self.task_write_executed = false;
-        self.pending_write_verifications.clear();
-        self.unverified_mutated_tables.clear();
         self.read_tables.clear();
         self.seen_reads_at_version = None;
         self.epoch_read_tables_at_version = None;
@@ -356,5 +358,18 @@ impl ShadowSqliteEpistemicModel {
         self.unchanged_repeat_read_at_version = None;
         self.ask_answered_in_task = false;
         self.pending_write = crate::PendingWriteObligation::None;
+    }
+
+    pub(super) fn reset_candidate_rows_preserve_ledger(&mut self) {
+        self.catalog_discovered = false;
+        self.probed_tables.clear();
+        self.reset_task();
+    }
+
+    pub(super) fn reset_session(&mut self) {
+        self.reset_candidate_rows_preserve_ledger();
+        self.session_writes_committed = 0;
+        self.pending_write_verifications.clear();
+        self.unverified_mutated_tables.clear();
     }
 }

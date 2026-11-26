@@ -16,8 +16,9 @@ pub use self::standalone_vcs::{
     archive_vcs_replay_tar_gz, copy_dir_recursive_preserving_symlinks,
     export_clean_workspace_patch, list_local_jj_op_log_ids, preinit_reset_workspace,
     restore_local_jj_op_and_checkout, restore_vcs_replay_tar_gz, sanitize_unified_git_patch,
-    try_run_guest_one_shot_cli, DisposableSandboxDir, FlightWorkspaceSource,
-    EXIT_CODE_MISSING_JJ_DIR, EXO_SANDBOX_SENTINEL_FILENAME,
+    try_run_guest_one_shot_cli, verify_sandbox_vcs_ownership, DisposableSandboxDir,
+    ExoSandboxSentinelV2, FlightWorkspaceSource, EXIT_CODE_MISSING_JJ_DIR,
+    EXO_SANDBOX_SENTINEL_FILENAME, EXO_SANDBOX_SENTINEL_SCHEMA_V2,
 };
 
 use self::edit::exec_edit_op;

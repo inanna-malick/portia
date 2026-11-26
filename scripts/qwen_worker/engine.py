@@ -37,6 +37,10 @@ from worker_common.utf8_stream import IncrementalUtf8Decoder
 from .kv_slot import _KvSlotState, _new_utf8_decoder
 from .mlp_banks import _MlpBankAndDeviceMixin
 
+_QWEN_PHASE_IDLE: str = "idle_committed"
+_QWEN_PHASE_LEASED: str = "leased"
+_QWEN_PHASE_POISONED: str = "poisoned"
+
 
 class LiveQwen35Engine(_MlpBankAndDeviceMixin):
     """Pure PyTorch + `llguidance` dumb-tensor & intra-layer SwiGLU weight-bank engine."""
@@ -158,6 +162,36 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             slots[active_id] = slot
         return slot
 
+    def _assert_slot_not_poisoned(self, slot: _KvSlotState, slot_id: str) -> None:
+        if getattr(slot, "phase", _QWEN_PHASE_IDLE) == _QWEN_PHASE_POISONED:
+            reason = getattr(slot, "poison_reason", None) or "failed or cancelled operation"
+            raise RuntimeError(
+                f"kv_slot '{slot_id}' is poisoned after failed/cancelled operation ({reason}); "
+                f"call reset_session or replay from clean snapshot"
+            )
+
+    def _poison_slot(self, slot: _KvSlotState, reason: str) -> None:
+        if getattr(slot, "phase", _QWEN_PHASE_IDLE) != _QWEN_PHASE_POISONED or not getattr(
+            slot, "poison_reason", None
+        ):
+            slot.poison_reason = (  # type: ignore[attr-defined]
+                str(reason).strip() if str(reason).strip() else "failed forward pass"
+            )
+        slot.phase = _QWEN_PHASE_POISONED  # type: ignore[attr-defined]
+        slot.past_key_values = None
+        slot.last_logits = None
+        slot.active_ll_matcher = None
+        slot.active_grammar_span_key = None
+        slot.needs_kv_rebuild = False
+        slot.rope_deltas = None
+        if getattr(slot, "utf8_decoder", None) is not None and hasattr(slot.utf8_decoder, "reset"):
+            slot.utf8_decoder.reset()
+        self._write_model_rope_deltas(None)
+
+    @staticmethod
+    def _record_forwarded_tokens(slot: _KvSlotState, ids: list[int]) -> None:
+        slot.session_token_ids.extend(ids)
+
     def _read_model_rope_deltas(self) -> tuple[Any, ...] | None:
         mdl = getattr(self, "model", None)
         inner = getattr(mdl, "model", None)
@@ -215,6 +249,10 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             return src_id in slots
         old_dst = slots.get(dst_id)
         src = slots.get(src_id)
+        if src is not None:
+            self._assert_slot_not_poisoned(src, src_id)
+        if old_dst is not None:
+            self._assert_slot_not_poisoned(old_dst, dst_id)
         if src is None:
             if old_dst is not None:
                 old_dst.past_key_values, old_dst.last_logits, old_dst.active_ll_matcher = None, None, None
@@ -407,6 +445,9 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         return dec.decode(raw_b, final=False)
 
     def reset_task_execution_state(self) -> None:
+        _, active_id = self._ensure_kv_slot_table()
+        slot = self._current_slot()
+        self._assert_slot_not_poisoned(slot, active_id)
         self._last_step_token_ids.clear()
         self._utf8_incremental_decoder().reset()
         self.active_ll_matcher, self._active_grammar_span_key = None, None
@@ -419,6 +460,8 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
     def reset_session(self) -> None:
         slot = self._current_slot()
         slot.past_key_values, slot.last_logits, slot.needs_kv_rebuild = None, None, False
+        slot.phase = _QWEN_PHASE_IDLE  # type: ignore[attr-defined]
+        slot.poison_reason = None  # type: ignore[attr-defined]
         slot.session_token_ids.clear()
         slot.last_captured_layers.clear()
         self._clear_model_transient_state()
@@ -511,33 +554,38 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
     def _forward_tokens(self, bank: Any, ids: list[int]) -> None:
         self._mount_bank(bank)
         slot = self._current_slot()
+        full_replay_ids = [*slot.session_token_ids, *ids]
         step_ids = (
-            list(slot.session_token_ids)
+            full_replay_ids
             if (slot.needs_kv_rebuild and slot.past_key_values is None and slot.session_token_ids)
             else list(ids)
         )
-        with self.torch.no_grad():
-            try:
-                out = self.model(
-                    input_ids=self.torch.tensor([step_ids], dtype=self.torch.long, device=self.device),
-                    past_key_values=slot.past_key_values,
-                    use_cache=True,
-                    logits_to_keep=1,
-                )
-            except (NotImplementedError, RuntimeError):
-                if getattr(self.device, "type", "cpu") != "mps":
-                    raise
-                self._fallback_mps_to_cpu()
-                self._mount_bank(bank)
-                replay_ids = list(slot.session_token_ids) if slot.session_token_ids else list(ids)
-                out = self.model(
-                    input_ids=self.torch.tensor([replay_ids], dtype=self.torch.long, device=self.device),
-                    past_key_values=None,
-                    use_cache=True,
-                    logits_to_keep=1,
-                )
-        slot.needs_kv_rebuild = False
-        slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
+        try:
+            with self.torch.no_grad():
+                try:
+                    out = self.model(
+                        input_ids=self.torch.tensor([step_ids], dtype=self.torch.long, device=self.device),
+                        past_key_values=slot.past_key_values,
+                        use_cache=True,
+                        logits_to_keep=1,
+                    )
+                except (NotImplementedError, RuntimeError):
+                    if getattr(self.device, "type", "cpu") != "mps":
+                        raise
+                    self._fallback_mps_to_cpu()
+                    self._mount_bank(bank)
+                    out = self.model(
+                        input_ids=self.torch.tensor([full_replay_ids], dtype=self.torch.long, device=self.device),
+                        past_key_values=None,
+                        use_cache=True,
+                        logits_to_keep=1,
+                    )
+            slot.needs_kv_rebuild = False
+            slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
+            self._record_forwarded_tokens(slot, ids)
+        except BaseException as exc:
+            self._poison_slot(slot, f"_forward_tokens failed: {exc}")
+            raise
 
     def prefill(
         self,
@@ -549,27 +597,42 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         token_batches: list[list[int]] | None = None,
     ) -> list[int]:
         del _pen
-        self.active_ll_matcher, self._active_grammar_span_key = None, None
-        self._utf8_incremental_decoder().reset()
-        self._mount_bank(bank)
-        if bool(reset_kv):
-            slot = self._current_slot()
-            slot.past_key_values, slot.last_logits, slot.needs_kv_rebuild = None, None, False
-            slot.session_token_ids.clear()
-            slot.last_step_token_ids.clear()
-            slot.last_captured_layers.clear()
-            self._clear_model_transient_state()
+        _, active_id = self._ensure_kv_slot_table()
+        slot = self._current_slot()
+        do_reset = bool(reset_kv)
+        if not do_reset:
+            self._assert_slot_not_poisoned(slot, active_id)
         batches = token_batches if token_batches is not None else [
             self.tokenizer.encode(text, add_special_tokens=False)
         ]
-        forwarded = []
-        for batch in batches:
-            ids = [int(t) for t in batch]
-            if ids:
-                self.session_token_ids.extend(ids)
-                self._forward_tokens(bank, ids)
-                forwarded.extend(ids)
-        return forwarded
+        self._mount_bank(bank)
+        slot.phase = _QWEN_PHASE_LEASED  # type: ignore[attr-defined]
+        try:
+            self.active_ll_matcher, self._active_grammar_span_key = None, None
+            self._utf8_incremental_decoder().reset()
+            if do_reset:
+                slot.past_key_values, slot.last_logits, slot.needs_kv_rebuild = None, None, False
+                slot.poison_reason = None  # type: ignore[attr-defined]
+                slot.session_token_ids.clear()
+                slot.last_step_token_ids.clear()
+                slot.last_captured_layers.clear()
+                self._clear_model_rope_on_reset(slot)
+            forwarded: list[int] = []
+            for batch in batches:
+                ids = [int(t) for t in batch]
+                if ids:
+                    self._forward_tokens(bank, ids)
+                    forwarded.extend(ids)
+            slot.phase = _QWEN_PHASE_IDLE  # type: ignore[attr-defined]
+            slot.poison_reason = None  # type: ignore[attr-defined]
+            return forwarded
+        except BaseException as exc:
+            self._poison_slot(slot, f"prefill failed: {exc}")
+            raise
+
+    def _clear_model_rope_on_reset(self, slot: _KvSlotState) -> None:
+        self._write_model_rope_deltas(None)
+        slot.rope_deltas = None
 
     def _ensure_bitmask_buffer(self, vocab_sz: int, dev: Any, natural_limit: int | None = None) -> PinnedGpuBitmaskBuffer:
         eff_limit = max(int(vocab_sz), int(natural_limit or vocab_sz))
@@ -620,7 +683,9 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         min_p: float | None = None,
     ) -> tuple[int, str]:
         del _pen
+        _, active_id = self._ensure_kv_slot_table()
         slot = self._current_slot()
+        self._assert_slot_not_poisoned(slot, active_id)
         if slot.last_logits is None:
             raise RuntimeError("sample_token called before any prefill")
         bank_key = normalize_bank_key(bank)
@@ -672,10 +737,19 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         return next_tid, piece
 
     def consume_token(self, bank: Any, token_id: int) -> None:
+        _, active_id = self._ensure_kv_slot_table()
+        slot = self._current_slot()
+        self._assert_slot_not_poisoned(slot, active_id)
         tid = int(token_id)
         self._mount_bank(bank)
-        self.session_token_ids.append(tid)
-        self._forward_tokens(bank, [tid])
+        slot.phase = _QWEN_PHASE_LEASED  # type: ignore[attr-defined]
+        try:
+            self._forward_tokens(bank, [tid])
+            slot.phase = _QWEN_PHASE_IDLE  # type: ignore[attr-defined]
+            slot.poison_reason = None  # type: ignore[attr-defined]
+        except BaseException as exc:
+            self._poison_slot(slot, f"consume_token failed: {exc}")
+            raise
 
 
 QwenStdioWorker = LiveQwen35Engine

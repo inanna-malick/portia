@@ -8,7 +8,7 @@ mod wire;
 pub use envelope::{
     strip_markdown_code_fence, ColumnSchemaInfo, DriverObservation, EpistemicDomainEnv,
     EpisodeObservation, ObservationOperation, ObservationWireChunk, ReadPurpose, RepeatedRead,
-    SqlExecutionLimitHit, TableName, TableSchemaInfo,
+    SqlExecutionLimitHit, TableName, TableSchemaInfo, WriteCommitReceipt,
 };
 pub use wire::{
     allocate_unique_json_column_keys, format_live_schema_summary, format_observation_wire_chunk,

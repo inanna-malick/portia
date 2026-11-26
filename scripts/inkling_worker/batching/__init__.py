@@ -30,6 +30,13 @@ from .radix_siblings import (
     SharedPrefixRadixBranchCache,
     combine_split_lse,
 )
+from .slot_leases import (
+    PrefixTombstone,
+    SlotLeaseTable,
+    SlotPhase,
+    format_poisoned_slot_error,
+    slot_matches_prefix,
+)
 from .step_batcher import (
     BatchStepCursor,
     BatchStepResult,
@@ -57,17 +64,22 @@ __all__ = [
     "GpuVisit41DeflationStepper",
     "InklingHttpDaemon",
     "MAX_HTTP_BODY_BYTES",
+    "PrefixTombstone",
     "SHA256_HEX_RE",
     "SharedPrefixRadixBranchCache",
+    "SlotLeaseTable",
+    "SlotPhase",
     "append_cgs2_orthonormal_column",
     "append_turn_anchor_states_safetensors",
     "clear_turn_anchor_states_cache",
     "combine_split_lse",
     "compute_l23_post_sink_clause_mass_step",
     "flush_turn_anchor_states_safetensors",
+    "format_poisoned_slot_error",
     "mount_lab_routes",
     "run_inkling_http_daemon",
     "save_deflation_basis_safetensors",
+    "slot_matches_prefix",
     "validate_sha256_hex",
     "write_turn_anchor_states_blob_file",
 ]

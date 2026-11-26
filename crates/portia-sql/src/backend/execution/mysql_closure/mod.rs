@@ -1,6 +1,13 @@
-//! MySQL transactional write-reachability closure (`T_reach`), pre-execution `InnoDB` engine
-//! enforcement, and session-isolated in-transaction secondary row-hash multiset delta
-//! computation (`0` server-global `Innodb_rows_*` counters, `0` implicit commits).
+//! MySQL transactional write-reachability closure (`T_reach`), `SHOW GRANTS` metadata-visibility
+//! proof, fail-closed `VIEW` -> base-table expansion, pre-execution `InnoDB` engine enforcement,
+//! and session-isolated in-transaction secondary row-hash multiset delta computation
+//! (`0` server-global `Innodb_rows_*` counters, `0` fail-open `continue` skips).
+
+mod grants;
+mod views;
+
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
@@ -12,6 +19,9 @@ use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer, Word};
 use sqlx::MySqlConnection;
+
+pub(crate) use grants::{parse_mysql_show_grants, MySqlSessionGrants};
+pub(crate) use views::{extract_mysql_view_backing_tables, wire_mysql_table_name};
 
 use super::write_error::GuardedWriteError;
 use crate::backend::SqlDialectKind;
@@ -31,7 +41,9 @@ pub(crate) struct MySqlCascadingFkEdge {
 pub(crate) struct MySqlTriggerDef {
     pub event_schema: String,
     pub event_table: String,
-    pub action_statement: String,
+    pub trigger_name: String,
+    /// `None` when MariaDB/MySQL redacts `ACTION_STATEMENT` due to missing `TRIGGER` privilege.
+    pub action_statement: Option<String>,
 }
 
 fn is_cascading_fk_rule(rule: &str) -> bool {
@@ -41,7 +53,7 @@ fn is_cascading_fk_rule(rule: &str) -> bool {
     )
 }
 
-fn resolve_mysql_obj_name(
+pub(crate) fn resolve_mysql_obj_name(
     default_schema: &str,
     name: &ObjectName,
 ) -> Result<(String, String), GuardedWriteError> {
@@ -254,19 +266,32 @@ pub(crate) fn extract_mysql_trigger_write_targets(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MySqlVerifiedWriteClosure {
-    /// Reflexive-transitive write-reachability closure $R^*(root)$ (every table verified `InnoDB`).
+    /// Reflexive-transitive write-reachability base-table closure $R^*(root)$ (every table verified `InnoDB`).
     pub reachable: BTreeSet<(String, String)>,
-    /// Non-empty-walk cascade/trigger targets $R^+(root)$ (`>= 1` cascading FK or trigger step).
+    /// Non-empty-walk cascade/trigger/view-expanded base-table targets $R^+(root)$.
     pub cascade_or_trigger_targets: BTreeSet<(String, String)>,
 }
 
-/// Pure transitive write-reachability BFS over cascading FKs and triggers starting at `root`,
-/// returning both $R^*(root)$ (`reachable`) and $R^+(root)$ (`cascade_or_trigger_targets`).
-pub(crate) fn compute_mysql_write_reachability_closure_full(
+/// Pure fail-closed verification and view-expanding BFS over `grants`, `table_meta`, `view_defs`,
+/// `fks`, and `triggers`:
+/// 1. Every visited base table requires schema-wide `SELECT + TRIGGER` (`ON sch.*` or `ON *.*`)
+///    AND table-level `SELECT + TRIGGER` so neither `information_schema.TRIGGERS` nor incoming
+///    child FKs in `information_schema.REFERENTIAL_CONSTRAINTS` can be filtered out by privileges.
+/// 2. Missing `(sch, tbl)` in `table_meta` fails closed with [`GuardedWriteError::UnverifiableWriteClosure`]
+///    (`0` `continue` skips).
+/// 3. Reachable `VIEW` targets require `SHOW VIEW + SELECT` and non-empty `VIEW_DEFINITION`,
+///    resolving all underlying relations into the BFS so their `InnoDB` engines, triggers, FKs,
+///    and row-hash deltas are verified.
+/// 4. Every resolved base table must use `ENGINE == 'InnoDB'`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_and_expand_mysql_write_closure(
     active_schema: &str,
     root: &QualifiedTableRef,
+    grants: &MySqlSessionGrants,
     fks: &[MySqlCascadingFkEdge],
     triggers: &[MySqlTriggerDef],
+    table_meta: &BTreeMap<(String, String), (String, Option<String>)>,
+    view_defs: &BTreeMap<(String, String), Option<String>>,
 ) -> Result<MySqlVerifiedWriteClosure, GuardedWriteError> {
     let root_schema = root
         .schema
@@ -276,89 +301,129 @@ pub(crate) fn compute_mysql_write_reachability_closure_full(
         .to_string();
     let root_pair = (root_schema, root.table.clone());
 
-    let mut visited = BTreeSet::new();
+    let mut reachable_base = BTreeSet::new();
     let mut cascade_or_trigger_targets = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(root_pair.clone());
-    queue.push_back(root_pair);
+    let mut visited_relations = BTreeSet::new();
+    let mut queue: VecDeque<((String, String), bool)> = VecDeque::new();
+    queue.push_back((root_pair, false));
 
-    while let Some((sch, tbl)) = queue.pop_front() {
-        for fk in fks {
-            if fk.parent_schema == sch
-                && fk.parent_table == tbl
-                && (is_cascading_fk_rule(&fk.update_rule) || is_cascading_fk_rule(&fk.delete_rule))
-            {
-                let next = (fk.child_schema.clone(), fk.child_table.clone());
-                cascade_or_trigger_targets.insert(next.clone());
-                if visited.insert(next.clone()) {
-                    queue.push_back(next);
-                }
-            }
-        }
-        for trig in triggers {
-            if trig.event_schema == sch && trig.event_table == tbl {
-                for next in
-                    extract_mysql_trigger_write_targets(&trig.event_schema, &trig.action_statement)?
-                {
-                    cascade_or_trigger_targets.insert(next.clone());
-                    if visited.insert(next.clone()) {
-                        queue.push_back(next);
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(MySqlVerifiedWriteClosure {
-        reachable: visited,
-        cascade_or_trigger_targets,
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn compute_mysql_write_reachability_closure(
-    active_schema: &str,
-    root: &QualifiedTableRef,
-    fks: &[MySqlCascadingFkEdge],
-    triggers: &[MySqlTriggerDef],
-) -> Result<BTreeSet<(String, String)>, GuardedWriteError> {
-    Ok(
-        compute_mysql_write_reachability_closure_full(active_schema, root, fks, triggers)?
-            .reachable,
-    )
-}
-
-/// Verify fail-closed that every non-view table in `closure` uses `ENGINE == 'InnoDB'`.
-pub(crate) fn verify_mysql_closure_engines(
-    active_schema: &str,
-    closure: &BTreeSet<(String, String)>,
-    table_meta: &BTreeMap<(String, String), (String, Option<String>)>,
-) -> Result<(), GuardedWriteError> {
-    for (sch, tbl) in closure {
+    while let Some(((sch, tbl), is_secondary)) = queue.pop_front() {
+        let wire_tbl = wire_mysql_table_name(active_schema, &sch, &tbl);
         let Some((table_type, engine_opt)) = table_meta.get(&(sch.clone(), tbl.clone())) else {
-            continue;
+            return Err(GuardedWriteError::UnverifiableWriteClosure {
+                table: wire_tbl,
+                detail: "relation missing from information_schema.TABLES (non-existent or hidden by insufficient privileges)"
+                    .to_string(),
+            });
         };
+
         if table_type.eq_ignore_ascii_case("VIEW") {
+            if !grants.has_show_view_and_select(&sch, &tbl) {
+                return Err(GuardedWriteError::UnverifiableWriteClosure {
+                    table: wire_tbl,
+                    detail: "session user lacks SHOW VIEW + SELECT privileges required to resolve view backing tables"
+                        .to_string(),
+                });
+            }
+            let view_sql = view_defs
+                .get(&(sch.clone(), tbl.clone()))
+                .and_then(|v| v.as_deref())
+                .unwrap_or("");
+            let backing = extract_mysql_view_backing_tables(active_schema, &sch, &tbl, view_sql)?;
+            if visited_relations.insert((sch.clone(), tbl.clone())) {
+                for next in backing {
+                    queue.push_back((next, true));
+                }
+            }
             continue;
         }
+
+        if !table_type.eq_ignore_ascii_case("BASE TABLE") {
+            return Err(GuardedWriteError::UnverifiableWriteClosure {
+                table: wire_tbl,
+                detail: format!(
+                    "unsupported MySQL relation TABLE_TYPE `{table_type}` in write closure"
+                ),
+            });
+        }
+
+        if !grants.has_table_select_and_trigger(&sch, &tbl) {
+            return Err(GuardedWriteError::UnverifiableWriteClosure {
+                table: wire_tbl,
+                detail: format!(
+                    "session user lacks provable SELECT + TRIGGER privileges on `{sch}`.`{tbl}`"
+                ),
+            });
+        }
+        if !grants.has_schema_select_and_trigger(&sch) {
+            return Err(GuardedWriteError::UnverifiableWriteClosure {
+                table: wire_tbl,
+                detail: format!(
+                    "session user lacks schema-wide SELECT + TRIGGER privileges on `{sch}`.* required to verify incoming foreign-key cascades and triggers"
+                ),
+            });
+        }
+
         let engine = engine_opt
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("UNKNOWN");
         if !engine.eq_ignore_ascii_case("InnoDB") {
-            let wire_table = if sch == active_schema {
-                tbl.clone()
-            } else {
-                format!("{sch}.{tbl}")
-            };
             return Err(GuardedWriteError::NonTransactionalEngine {
-                table: wire_table,
+                table: wire_tbl,
                 engine: engine.to_string(),
             });
         }
+
+        if is_secondary {
+            cascade_or_trigger_targets.insert((sch.clone(), tbl.clone()));
+        }
+        reachable_base.insert((sch.clone(), tbl.clone()));
+        if !visited_relations.insert((sch.clone(), tbl.clone())) {
+            continue;
+        }
+
+        for fk in fks {
+            if fk.parent_schema == sch
+                && fk.parent_table == tbl
+                && (is_cascading_fk_rule(&fk.update_rule) || is_cascading_fk_rule(&fk.delete_rule))
+            {
+                let next = (fk.child_schema.clone(), fk.child_table.clone());
+                queue.push_back((next, true));
+            }
+        }
+        for trig in triggers {
+            if trig.event_schema == sch && trig.event_table == tbl {
+                let Some(ref action_sql) = trig.action_statement else {
+                    return Err(GuardedWriteError::UnverifiableWriteClosure {
+                        table: wire_tbl,
+                        detail: format!(
+                            "information_schema.TRIGGERS returned NULL ACTION_STATEMENT for trigger `{}`",
+                            trig.trigger_name
+                        ),
+                    });
+                };
+                if action_sql.trim().is_empty() {
+                    return Err(GuardedWriteError::UnverifiableWriteClosure {
+                        table: wire_tbl,
+                        detail: format!(
+                            "information_schema.TRIGGERS returned empty ACTION_STATEMENT for trigger `{}`",
+                            trig.trigger_name
+                        ),
+                    });
+                }
+                for next in extract_mysql_trigger_write_targets(&trig.event_schema, action_sql)? {
+                    queue.push_back((next, true));
+                }
+            }
+        }
     }
-    Ok(())
+
+    Ok(MySqlVerifiedWriteClosure {
+        reachable: reachable_base,
+        cascade_or_trigger_targets,
+    })
 }
 
 pub(crate) const MYSQL_SECONDARY_HASH_MIN_CAP: usize = 16_384;
@@ -370,10 +435,22 @@ pub(crate) fn mysql_secondary_hash_cap(max_write_rows: usize) -> usize {
         .clamp(MYSQL_SECONDARY_HASH_MIN_CAP, MYSQL_SECONDARY_HASH_MAX_CAP)
 }
 
+pub(crate) async fn query_mysql_session_grants(
+    conn: &mut MySqlConnection,
+    active_schema: &str,
+) -> Result<MySqlSessionGrants, GuardedWriteError> {
+    let rows: Vec<(String,)> = sqlx::query_as("SHOW GRANTS")
+        .fetch_all(&mut *conn)
+        .await?;
+    let grant_lines: Vec<String> = rows.into_iter().map(|(line,)| line).collect();
+    Ok(parse_mysql_show_grants(active_schema, &grant_lines))
+}
+
 pub(crate) async fn discover_and_verify_mysql_write_closure(
     conn: &mut MySqlConnection,
     active_schema: &str,
     resolved: &QualifiedTableRef,
+    grants: &MySqlSessionGrants,
 ) -> Result<MySqlVerifiedWriteClosure, GuardedWriteError> {
     let fk_rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
         "SELECT UNIQUE_CONSTRAINT_SCHEMA, REFERENCED_TABLE_NAME, CONSTRAINT_SCHEMA, TABLE_NAME, UPDATE_RULE, DELETE_RULE \
@@ -398,8 +475,8 @@ pub(crate) async fn discover_and_verify_mysql_write_closure(
         )
         .collect();
 
-    let trig_rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT EVENT_OBJECT_SCHEMA, EVENT_OBJECT_TABLE, ACTION_STATEMENT \
+    let trig_rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT EVENT_OBJECT_SCHEMA, EVENT_OBJECT_TABLE, TRIGGER_NAME, ACTION_STATEMENT \
          FROM information_schema.TRIGGERS \
          WHERE EVENT_OBJECT_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')",
     )
@@ -407,32 +484,94 @@ pub(crate) async fn discover_and_verify_mysql_write_closure(
     .await?;
     let triggers: Vec<MySqlTriggerDef> = trig_rows
         .into_iter()
-        .map(|(event_schema, event_table, action_statement)| MySqlTriggerDef {
-            event_schema,
-            event_table,
-            action_statement,
-        })
+        .map(
+            |(event_schema, event_table, trigger_name, action_statement)| MySqlTriggerDef {
+                event_schema,
+                event_table,
+                trigger_name,
+                action_statement,
+            },
+        )
         .collect();
 
-    let closure =
-        compute_mysql_write_reachability_closure_full(active_schema, resolved, &fks, &triggers)?;
-    let schemas_in_closure: BTreeSet<&str> =
-        closure.reachable.iter().map(|(s, _)| s.as_str()).collect();
-    let mut table_meta: BTreeMap<(String, String), (String, Option<String>)> = BTreeMap::new();
-    for sch in schemas_in_closure {
-        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT TABLE_NAME, TABLE_TYPE, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
-        )
-        .bind(sch)
-        .fetch_all(&mut *conn)
-        .await?;
-        for (tbl, ttype, eng) in rows {
-            table_meta.insert((sch.to_string(), tbl), (ttype, eng));
+    // Collect metadata for all candidate schemas referenced by `root`, FKs, or trigger bodies,
+    // plus iterative discovery if a view in schema S1 points to a base table in schema S2:
+    let root_schema = resolved
+        .schema
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(active_schema)
+        .to_string();
+    let mut loaded_schemas = BTreeSet::new();
+    let mut pending_schemas = VecDeque::from([root_schema]);
+    for fk in &fks {
+        pending_schemas.push_back(fk.parent_schema.clone());
+        pending_schemas.push_back(fk.child_schema.clone());
+    }
+    for trig in &triggers {
+        pending_schemas.push_back(trig.event_schema.clone());
+        if let Some(ref sql) = trig.action_statement {
+            if let Ok(targets) = extract_mysql_trigger_write_targets(&trig.event_schema, sql) {
+                for (s, _) in targets {
+                    pending_schemas.push_back(s);
+                }
+            }
         }
     }
 
-    verify_mysql_closure_engines(active_schema, &closure.reachable, &table_meta)?;
-    Ok(closure)
+    let mut table_meta: BTreeMap<(String, String), (String, Option<String>)> = BTreeMap::new();
+    let mut view_defs: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+
+    while let Some(sch) = pending_schemas.pop_front() {
+        if sch.is_empty() || !loaded_schemas.insert(sch.clone()) {
+            continue;
+        }
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT TABLE_NAME, TABLE_TYPE, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
+        )
+        .bind(&sch)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut has_view = false;
+        for (tbl, ttype, eng) in rows {
+            if ttype.eq_ignore_ascii_case("VIEW") {
+                has_view = true;
+            }
+            table_meta.insert((sch.clone(), tbl), (ttype, eng));
+        }
+        if has_view {
+            let vrows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ?",
+            )
+            .bind(&sch)
+            .fetch_all(&mut *conn)
+            .await?;
+            for (vtbl, vdef) in vrows {
+                if let Some(ref def_sql) = vdef {
+                    if let Ok(backing) =
+                        extract_mysql_view_backing_tables(active_schema, &sch, &vtbl, def_sql)
+                    {
+                        for (bs, _) in backing {
+                            if !loaded_schemas.contains(&bs) {
+                                pending_schemas.push_back(bs);
+                            }
+                        }
+                    }
+                }
+                view_defs.insert((sch.clone(), vtbl), vdef);
+            }
+        }
+    }
+
+    verify_and_expand_mysql_write_closure(
+        active_schema,
+        resolved,
+        grants,
+        &fks,
+        &triggers,
+        &table_meta,
+        &view_defs,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -481,14 +620,6 @@ fn is_mysql_binary_data_type(data_type: &str) -> bool {
 }
 
 /// Compute exact changed-row count transforming row-hash multiset `pre` into `post`.
-///
-/// With $\Delta_- = \sum_h \max(0, c_{\text{pre}}(h) - c_{\text{post}}(h))$ and
-/// $\Delta_+ = \sum_h \max(0, c_{\text{post}}(h) - c_{\text{pre}}(h))$:
-/// - When $N_{\text{pre}} == N_{\text{post}}$ (`ON UPDATE CASCADE` / `ON DELETE SET NULL`),
-///   $\Delta_- == \Delta_+ == \frac{1}{2}\sum_h |c_{\text{post}}(h) - c_{\text{pre}}(h)|$.
-/// - When $N_{\text{pre}} \neq N_{\text{post}}$ (`ON DELETE CASCADE`, trigger `INSERT`/`DELETE`,
-///   or mixed cascade + trigger), $\max(\Delta_-, \Delta_+) == \frac{1}{2}(\sum_h |c_{\text{post}}(h) - c_{\text{pre}}(h)| + |N_{\text{post}} - N_{\text{pre}}|)$
-///   counts exact deleted, inserted, and updated rows without integer-halving loss.
 pub(crate) fn compute_mysql_multiset_changed_rows(
     pre: &BTreeMap<String, u64>,
     post: &BTreeMap<String, u64>,
@@ -516,12 +647,6 @@ pub(crate) fn compute_mysql_multiset_changed_rows(
     usize::try_from(removed.max(added)).unwrap_or(usize::MAX)
 }
 
-/// Pure session-local secondary-table delta evaluator:
-/// - Returns `Ok(0)` when `pre.digest == post_digest`.
-/// - Immediately returns `Err(WriteRowCapExceeded)` when `|post.count - pre.count| > max_write_rows`
-///   (or `prior_affected + |post.count - pre.count| > max_write_rows`), before materializing `post_hashes`.
-/// - Computes exact multiset changed rows when both `pre.row_hashes` and `post_hashes` are materialized,
-///   and fails closed whenever an oversized table (`> hash_cap`) mutates beyond provable `max_write_rows`.
 pub(crate) fn evaluate_mysql_snapshot_delta(
     pair: &(String, String),
     pre: &MySqlTableSnapshot,
@@ -600,7 +725,9 @@ async fn query_mysql_table_row_hashes(
          GROUP BY rh \
          LIMIT ?"
     );
-    let rows: Vec<(String, i64)> = sqlx::query_as(&hash_sql)
+    // `COLLATE ascii_bin` sets `ColumnFlags::BINARY` in the MySQL/MariaDB wire protocol, so
+    // `sqlx-mysql` types column 0 as binary (`Vec<u8>`) rather than text (`String`).
+    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(&hash_sql)
         .bind(limit)
         .fetch_all(&mut *conn)
         .await?;
@@ -610,7 +737,7 @@ async fn query_mysql_table_row_hashes(
     let mut map = BTreeMap::new();
     for (rh, cnt) in rows {
         if cnt > 0 {
-            map.insert(rh, cnt as u64);
+            map.insert(String::from_utf8_lossy(&rh).into_owned(), cnt as u64);
         }
     }
     Ok(Some(map))
@@ -618,6 +745,7 @@ async fn query_mysql_table_row_hashes(
 
 pub(crate) async fn snapshot_mysql_pre_write_probes(
     conn: &mut MySqlConnection,
+    active_schema: &str,
     targets: &BTreeSet<(String, String)>,
     max_write_rows: usize,
 ) -> Result<Vec<MySqlPreWriteTableProbe>, GuardedWriteError> {
@@ -633,7 +761,11 @@ pub(crate) async fn snapshot_mysql_pre_write_probes(
         .fetch_all(&mut *conn)
         .await?;
         if cols.is_empty() {
-            continue;
+            return Err(GuardedWriteError::UnverifiableWriteClosure {
+                table: wire_mysql_table_name(active_schema, &pair.0, &pair.1),
+                detail: "information_schema.COLUMNS returned 0 visible columns for reachable table"
+                    .to_string(),
+            });
         }
         let col_exprs: Vec<String> = cols
             .into_iter()
@@ -740,415 +872,4 @@ pub(crate) async fn evaluate_mysql_post_write_deltas(
     }
 
     Ok((root_affected.saturating_add(secondary_sum), mutated_secondary))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mysql_write_closure_walks_cascading_fks_and_compound_triggers_and_rejects_myisam() {
-        let root = QualifiedTableRef {
-            schema: None,
-            table: "orders".to_string(),
-        };
-        let fks = vec![
-            MySqlCascadingFkEdge {
-                parent_schema: "app".into(),
-                parent_table: "orders".into(),
-                child_schema: "app".into(),
-                child_table: "order_items".into(),
-                update_rule: "RESTRICT".into(),
-                delete_rule: "CASCADE".into(),
-            },
-            MySqlCascadingFkEdge {
-                parent_schema: "app".into(),
-                parent_table: "orders".into(),
-                child_schema: "app".into(),
-                child_table: "invoices_restrict".into(),
-                update_rule: "NO ACTION".into(),
-                delete_rule: "RESTRICT".into(),
-            },
-        ];
-        let triggers = vec![MySqlTriggerDef {
-            event_schema: "app".into(),
-            event_table: "order_items".into(),
-            action_statement:
-                "BEGIN IF OLD.qty > 0 THEN INSERT INTO audit_db.item_events(id) VALUES (OLD.id); UPDATE stock_summary SET n = n - 1 WHERE sku = OLD.sku; END IF; END"
-                    .into(),
-        }];
-
-        let closure =
-            compute_mysql_write_reachability_closure("app", &root, &fks, &triggers).unwrap();
-        assert_eq!(
-            closure,
-            BTreeSet::from([
-                ("app".to_string(), "orders".to_string()),
-                ("app".to_string(), "order_items".to_string()),
-                ("app".to_string(), "stock_summary".to_string()),
-                ("audit_db".to_string(), "item_events".to_string()),
-            ])
-        );
-
-        let mut engines = BTreeMap::new();
-        engines.insert(("app".into(), "orders".into()), ("BASE TABLE".into(), Some("InnoDB".into())));
-        engines.insert(("app".into(), "order_items".into()), ("BASE TABLE".into(), Some("InnoDB".into())));
-        engines.insert(("app".into(), "stock_summary".into()), ("BASE TABLE".into(), Some("InnoDB".into())));
-        engines.insert(("audit_db".into(), "item_events".into()), ("BASE TABLE".into(), Some("MyISAM".into())));
-
-        let err = verify_mysql_closure_engines("app", &closure, &engines).unwrap_err();
-        assert!(matches!(
-            err,
-            GuardedWriteError::NonTransactionalEngine { ref table, ref engine }
-                if table == "audit_db.item_events" && engine == "MyISAM"
-        ));
-    }
-
-    #[test]
-    fn mysql_multiset_delta_exact_across_cascade_delete_update_set_null_and_oversized_fast_fail() {
-        let pair = ("app".to_string(), "order_items".to_string());
-        let pre_hashes = BTreeMap::from([
-            ("h_row1".to_string(), 1),
-            ("h_row2".to_string(), 2),
-            ("h_row3".to_string(), 1),
-        ]);
-        let pre = MySqlTableSnapshot {
-            digest: MySqlTableMultisetDigest {
-                count: 4,
-                xor_hi: "111".to_string(),
-                sum_lo: "222".to_string(),
-            },
-            row_hashes: Some(pre_hashes.clone()),
-        };
-
-        // 1. Untouched secondary table (`pre.digest == post_digest`) -> 0 rows:
-        assert_eq!(
-            evaluate_mysql_snapshot_delta(&pair, &pre, &pre.digest, None, 2, 1).unwrap(),
-            0
-        );
-
-        // 2. ON UPDATE CASCADE / ON DELETE SET NULL (`pre.count == post.count == 4`, 2 rows updated):
-        let post_upd_hashes = BTreeMap::from([
-            ("h_row1".to_string(), 1),
-            ("h_row2_null".to_string(), 2),
-            ("h_row3".to_string(), 1),
-        ]);
-        let post_upd_digest = MySqlTableMultisetDigest {
-            count: 4,
-            xor_hi: "333".to_string(),
-            sum_lo: "444".to_string(),
-        };
-        assert_eq!(
-            compute_mysql_multiset_changed_rows(&pre_hashes, &post_upd_hashes),
-            2
-        );
-        assert_eq!(
-            evaluate_mysql_snapshot_delta(
-                &pair,
-                &pre,
-                &post_upd_digest,
-                Some(&post_upd_hashes),
-                5,
-                1,
-            )
-            .unwrap(),
-            2
-        );
-
-        // 3. Odd-count ON DELETE CASCADE (1 row deleted -> exact 1, never integer-halved to 0!):
-        let post_del1_hashes = BTreeMap::from([
-            ("h_row2".to_string(), 2),
-            ("h_row3".to_string(), 1),
-        ]);
-        let post_del1_digest = MySqlTableMultisetDigest {
-            count: 3,
-            xor_hi: "555".to_string(),
-            sum_lo: "666".to_string(),
-        };
-        assert_eq!(
-            evaluate_mysql_snapshot_delta(
-                &pair,
-                &pre,
-                &post_del1_digest,
-                Some(&post_del1_hashes),
-                5,
-                1,
-            )
-            .unwrap(),
-            1
-        );
-
-        // 4. Oversized unmaterialized secondary table (`row_hashes: None`) with `|post - pre| > max_write_rows`
-        //    fails closed immediately with `WriteRowCapExceeded`:
-        let big_pre = MySqlTableSnapshot {
-            digest: MySqlTableMultisetDigest {
-                count: 100_000,
-                xor_hi: "10".to_string(),
-                sum_lo: "20".to_string(),
-            },
-            row_hashes: None,
-        };
-        let big_post_del = MySqlTableMultisetDigest {
-            count: 99_995,
-            xor_hi: "30".to_string(),
-            sum_lo: "40".to_string(),
-        };
-        let err =
-            evaluate_mysql_snapshot_delta(&pair, &big_pre, &big_post_del, None, 3, 1).unwrap_err();
-        assert!(matches!(
-            err,
-            GuardedWriteError::WriteRowCapExceeded {
-                affected: 6,
-                max_write_rows: 3
-            }
-        ));
-
-        // 5. Oversized unmaterialized table mutating in-place (`count_diff == 0`) also fails closed:
-        let big_post_in_place = MySqlTableMultisetDigest {
-            count: 100_000,
-            xor_hi: "99".to_string(),
-            sum_lo: "88".to_string(),
-        };
-        assert!(
-            evaluate_mysql_snapshot_delta(&pair, &big_pre, &big_post_in_place, None, 3, 1)
-                .is_err()
-        );
-
-        // 6. Self-cascading root (`employees -> employees`) enters `cascade_or_trigger_targets`,
-        //    while non-cyclic `orders -> order_items` excludes `orders` from `cascade_or_trigger_targets`:
-        let emp_root = QualifiedTableRef {
-            schema: None,
-            table: "employees".to_string(),
-        };
-        let self_fk = [MySqlCascadingFkEdge {
-            parent_schema: "app".into(),
-            parent_table: "employees".into(),
-            child_schema: "app".into(),
-            child_table: "employees".into(),
-            update_rule: "NO ACTION".into(),
-            delete_rule: "SET NULL".into(),
-        }];
-        let self_closure =
-            compute_mysql_write_reachability_closure_full("app", &emp_root, &self_fk, &[]).unwrap();
-        assert!(self_closure
-            .cascade_or_trigger_targets
-            .contains(&("app".to_string(), "employees".to_string())));
-    }
-
-    mod proptests {
-        use super::*;
-        use proptest::prelude::*;
-
-        const TABLE_UNIVERSE: [(&str, &str); 6] = [
-            ("app", "t0"),
-            ("app", "t1"),
-            ("app", "t2"),
-            ("app", "t3"),
-            ("audit", "t4"),
-            ("audit", "t5"),
-        ];
-
-        #[derive(Debug, Clone)]
-        enum EdgeSpec {
-            Fk {
-                from: usize,
-                to: usize,
-                cascading: bool,
-            },
-            Trigger {
-                from: usize,
-                to: usize,
-                compound: bool,
-            },
-        }
-
-        fn arb_edge() -> impl Strategy<Value = EdgeSpec> {
-            prop_oneof![
-                (0usize..6, 0usize..6, any::<bool>()).prop_map(|(from, to, cascading)| {
-                    EdgeSpec::Fk {
-                        from,
-                        to,
-                        cascading,
-                    }
-                }),
-                (0usize..6, 0usize..6, any::<bool>()).prop_map(|(from, to, compound)| {
-                    EdgeSpec::Trigger { from, to, compound }
-                }),
-            ]
-        }
-
-        proptest! {
-            #[test]
-            fn mysql_closure_matches_boolean_matrix_reachability_and_fails_closed_on_non_innodb(
-                root_idx in 0usize..6,
-                edges in proptest::collection::vec(arb_edge(), 0..14),
-                non_innodb_mask in 0u8..64,
-            ) {
-                let mut adj = [[false; 6]; 6];
-                for (i, row) in adj.iter_mut().enumerate() {
-                    row[i] = true;
-                }
-                let mut fks = Vec::new();
-                let mut triggers = Vec::new();
-
-                for edge in edges {
-                    match edge {
-                        EdgeSpec::Fk { from, to, cascading } => {
-                            let (ps, pt) = TABLE_UNIVERSE[from];
-                            let (cs, ct) = TABLE_UNIVERSE[to];
-                            let rule = if cascading { "CASCADE" } else { "RESTRICT" };
-                            if cascading {
-                                adj[from][to] = true;
-                            }
-                            fks.push(MySqlCascadingFkEdge {
-                                parent_schema: ps.into(),
-                                parent_table: pt.into(),
-                                child_schema: cs.into(),
-                                child_table: ct.into(),
-                                update_rule: "NO ACTION".into(),
-                                delete_rule: rule.into(),
-                            });
-                        }
-                        EdgeSpec::Trigger { from, to, compound } => {
-                            adj[from][to] = true;
-                            let (es, et) = TABLE_UNIVERSE[from];
-                            let (ts, tt) = TABLE_UNIVERSE[to];
-                            let stmt = if compound {
-                                format!("BEGIN IF 1 = 1 THEN INSERT INTO `{ts}`.`{tt}` (id) VALUES (1); END IF; END")
-                            } else {
-                                format!("UPDATE `{ts}`.`{tt}` SET v = v + 1 WHERE id = NEW.id")
-                            };
-                            triggers.push(MySqlTriggerDef {
-                                event_schema: es.into(),
-                                event_table: et.into(),
-                                action_statement: stmt,
-                            });
-                        }
-                    }
-                }
-
-                // Independent Floyd-Warshall boolean reachability oracle:
-                for k in 0..6 {
-                    for i in 0..6 {
-                        for j in 0..6 {
-                            if adj[i][k] && adj[k][j] {
-                                adj[i][j] = true;
-                            }
-                        }
-                    }
-                }
-                let expected_closure: BTreeSet<(String, String)> = (0..6)
-                    .filter(|&j| adj[root_idx][j])
-                    .map(|j| (TABLE_UNIVERSE[j].0.to_string(), TABLE_UNIVERSE[j].1.to_string()))
-                    .collect();
-
-                let (rs, rt) = TABLE_UNIVERSE[root_idx];
-                let root_ref = QualifiedTableRef {
-                    schema: (rs != "app").then(|| rs.to_string()),
-                    table: rt.to_string(),
-                };
-                let actual_closure =
-                    compute_mysql_write_reachability_closure("app", &root_ref, &fks, &triggers)
-                        .unwrap();
-                prop_assert_eq!(&actual_closure, &expected_closure);
-
-                let mut meta = BTreeMap::new();
-                let mut any_reachable_bad = false;
-                for (idx, &(s, t)) in TABLE_UNIVERSE.iter().enumerate() {
-                    let is_bad = (non_innodb_mask & (1 << idx)) != 0;
-                    if is_bad && adj[root_idx][idx] {
-                        any_reachable_bad = true;
-                    }
-                    let eng = if is_bad { "MEMORY" } else { "InnoDB" };
-                    meta.insert(
-                        (s.to_string(), t.to_string()),
-                        ("BASE TABLE".to_string(), Some(eng.to_string())),
-                    );
-                }
-
-                let gate = verify_mysql_closure_engines("app", &actual_closure, &meta);
-                if any_reachable_bad {
-                    let is_memory_err = matches!(
-                        gate,
-                        Err(GuardedWriteError::NonTransactionalEngine { ref engine, .. })
-                            if engine == "MEMORY"
-                    );
-                    prop_assert!(is_memory_err, "unexpected closure engine result: {:?}", gate);
-                } else {
-                    prop_assert!(gate.is_ok());
-                }
-            }
-
-            #[test]
-            fn mysql_multiset_changed_rows_exact_under_pure_delete_insert_and_in_place_update(
-                initial in proptest::collection::vec(0u8..12, 0..32),
-                op_kind in 0u8..3,
-                k in 0usize..16,
-            ) {
-                let mut pre = BTreeMap::<String, u64>::new();
-                for (row_id, val) in initial.iter().enumerate() {
-                    // Keyed row `(row_id, val)` mirrors primary-keyed relational tuples:
-                    *pre.entry(format!("pk{row_id}_v{val}")).or_insert(0) += 1;
-                }
-                let mut post = pre.clone();
-                let actual_touched = match op_kind {
-                    // ON DELETE CASCADE of `min(k, initial.len())` rows:
-                    0 => {
-                        let del_n = k.min(initial.len());
-                        for (row_id, val) in initial.iter().enumerate().take(del_n) {
-                            let key = format!("pk{row_id}_v{val}");
-                            if let Some(c) = post.get_mut(&key) {
-                                *c -= 1;
-                                if *c == 0 {
-                                    post.remove(&key);
-                                }
-                            }
-                        }
-                        del_n
-                    }
-                    // Trigger INSERT of `k` new rows:
-                    1 => {
-                        for extra in 0..k {
-                            let key = format!("ins_{extra}");
-                            *post.entry(key).or_insert(0) += 1;
-                        }
-                        k
-                    }
-                    // ON UPDATE CASCADE / ON DELETE SET NULL of `min(k, initial.len())` rows (`pre.count == post.count`):
-                    _ => {
-                        let upd_n = k.min(initial.len());
-                        for (row_id, val) in initial.iter().enumerate().take(upd_n) {
-                            let old_key = format!("pk{row_id}_v{val}");
-                            if let Some(c) = post.get_mut(&old_key) {
-                                *c -= 1;
-                                if *c == 0 {
-                                    post.remove(&old_key);
-                                }
-                            }
-                            let new_key = format!("pk{row_id}_set_null");
-                            *post.entry(new_key).or_insert(0) += 1;
-                        }
-                        upd_n
-                    }
-                };
-                prop_assert_eq!(compute_mysql_multiset_changed_rows(&pre, &post), actual_touched);
-            }
-        }
-
-        #[test]
-        fn mysql_trigger_with_call_fails_closed_before_execution() {
-            let root = QualifiedTableRef {
-                schema: None,
-                table: "orders".to_string(),
-            };
-            let triggers = vec![MySqlTriggerDef {
-                event_schema: "app".into(),
-                event_table: "orders".into(),
-                action_statement: "BEGIN CALL sync_legacy_myisam(NEW.id); END".into(),
-            }];
-            let err =
-                compute_mysql_write_reachability_closure("app", &root, &[], &triggers).unwrap_err();
-            assert!(matches!(err, GuardedWriteError::InvalidWriteSql(_)));
-        }
-    }
 }

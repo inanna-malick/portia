@@ -454,6 +454,95 @@ class TraceQueriesUnifiedViewSuite(unittest.TestCase):
             )
             self.assertEqual(out["rows"], [["4"]])
 
+    def test_generational_bundle_pins_single_gen_uuid_across_all_duckdb_views(self) -> None:
+        import torch
+        from inkling_lab.bundle_io import (
+            AnchorRecord,
+            AttnSpanRecord,
+            ExpertFireRecord,
+            write_unified_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "gen_trace_bundle"
+            write_unified_bundle(
+                bdir,
+                anchors=[
+                    AnchorRecord(
+                        anchor_id=0,
+                        parent_anchor_id=None,
+                        run_id="r_gen1",
+                        task_id="task_gen1",
+                        arm="stock",
+                        habitat="swe",
+                        actor_id="root",
+                        role_stance="coordinator",
+                        turn_seq=0,
+                        anchor_kind="cot_end_handoff",
+                        channel="rg",
+                        h0_pass=False,
+                    )
+                ],
+                mlp_in=torch.ones((1, 1, 8), dtype=torch.float32),
+                resid_post=torch.ones((1, 1, 8), dtype=torch.float32),
+                site_visits=[47],
+                expert_fires=[ExpertFireRecord(0, 47, 23, [7], [1.5])],
+                attn_spans=[AttnSpanRecord(0, 47, 0, "goal_clause_0", 0.25)],
+            )
+
+            con = duckdb.connect(":memory:")
+            try:
+                # Mount via top-level `<bdir>/*.parquet` (matching `trace_cli.rs`) BEFORE rotating `current`:
+                flags = trace_queries.mount_trace_views(
+                    con,
+                    anchors_pq=bdir / "anchors.parquet",
+                    expert_pq=bdir / "expert_fires.parquet",
+                    attn_pq=bdir / "attn_spans.parquet",
+                )
+
+                # Now rotate `bdir` to Generation 2 (`task_gen2`, `h0_pass=True`, `expert=42`, `attn_mass=0.90`):
+                write_unified_bundle(
+                    bdir,
+                    anchors=[
+                        AnchorRecord(
+                            anchor_id=0,
+                            parent_anchor_id=None,
+                            run_id="r_gen2",
+                            task_id="task_gen2",
+                            arm="patch",
+                            habitat="swe",
+                            actor_id="root",
+                            role_stance="coordinator",
+                            turn_seq=0,
+                            anchor_kind="cot_end_handoff",
+                            channel="respond",
+                            h0_pass=True,
+                        )
+                    ],
+                    mlp_in=torch.full((1, 1, 8), 9.0, dtype=torch.float32),
+                    resid_post=torch.full((1, 1, 8), 9.0, dtype=torch.float32),
+                    site_visits=[47],
+                    expert_fires=[ExpertFireRecord(0, 47, 23, [42], [9.5])],
+                    attn_spans=[AttnSpanRecord(0, 47, 0, "goal_clause_0", 0.90)],
+                )
+
+                # Mounted DuckDB views MUST remain pinned to Generation 1 without straddling Generation 2:
+                joined = trace_queries.execute_trace_query(
+                    con,
+                    flags,
+                    "sql",
+                    arg1=(
+                        "SELECT a.task_id, e.top8_ids[1], ROUND(s.attn_mass, 2) "
+                        "FROM anchors_v a "
+                        "JOIN expert_fires_v e USING (anchor_id) "
+                        "JOIN attn_spans_v s USING (anchor_id)"
+                    ),
+                    arg2="4",
+                )
+                self.assertEqual(joined["rows"], [["task_gen1", "7", "0.250"]])
+            finally:
+                con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

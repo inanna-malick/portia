@@ -31,9 +31,11 @@ from worker_common.banks import _normalize_kv_slot_id
 
 from .blob_store import BlobDigestMismatchError, BlobNotFoundError, BlobStore, validate_sha256_hex
 from .lab_routes import mount_lab_routes
+from .slot_leases import SlotLeaseTable, slot_matches_prefix
 from .step_batcher import BatchStepCursor, BatchStepResult
 
 DEFAULT_INKLING_HTTP_PORT: int = 18880
+DEFAULT_CANCEL_WAIT_TIMEOUT_S: float = 10.0
 MAX_HTTP_BODY_BYTES: int = 16 * 1024 * 1024
 IDEMPOTENCY_TTL_SECS: float = 600.0
 IDEMPOTENCY_CACHE_MAXSIZE: int = 2048
@@ -286,18 +288,11 @@ class InklingHttpDaemon:
             self.blob_store = BlobStore()
         self.engine.blob_store = self.blob_store
 
-        self._sched_cond = threading.Condition()
-        self._pending_spans: deque[_QueuedSpanRequest] = deque()
-        self._active_slot_ids: set[str] = set()
-        self._cancelled_slot_ids: set[str] = set()
-        self._cancelled_prefixes: set[str] = set()
-        self._lab_active: bool = False
-        self._stop_scheduler = False
+        self.lease_table = SlotLeaseTable()
+        self._sched_cond = self.lease_table.cond
+        self.cancel_wait_timeout_s: float = DEFAULT_CANCEL_WAIT_TIMEOUT_S
         self._closed = False
         self._max_scheduler_batch_size = 0
-        self._active_decode_coro_count: int = 0
-        self._decode_tick_epoch: int = 0
-        self._prefill_yield_waiters: int = 0
         self.interleaved_prefill_yields: int = 0
 
         self._completed_replies: TTLCache[str, tuple[int, Any]] = TTLCache(
@@ -350,6 +345,78 @@ class InklingHttpDaemon:
         self._sched_thread.start()
 
     @property
+    def _pending_spans(self) -> deque[_QueuedSpanRequest]:
+        return self.lease_table.pending_spans
+
+    @property
+    def _active_slot_ids(self) -> set[str]:
+        return self.lease_table.active_slot_ids
+
+    @property
+    def _cancelled_slot_ids(self) -> set[str]:
+        return self.lease_table.cancelled_slot_ids
+
+    @property
+    def _cancelled_prefixes(self) -> set[str]:
+        return self.lease_table.cancelled_prefixes
+
+    @property
+    def _tombstoned_prefixes(self) -> dict[str, Any]:
+        return self.lease_table.tombstoned_prefixes
+
+    @property
+    def _lab_active(self) -> bool:
+        return self.lease_table.lab_active
+
+    @_lab_active.setter
+    def _lab_active(self, val: bool) -> None:
+        self.lease_table.lab_active = bool(val)
+
+    @property
+    def _paging_barrier(self) -> bool:
+        return self.lease_table.paging_barriers_active > 0
+
+    @property
+    def _paging_barriers_active(self) -> int:
+        return self.lease_table.paging_barriers_active
+
+    @_paging_barriers_active.setter
+    def _paging_barriers_active(self, val: int) -> None:
+        self.lease_table.paging_barriers_active = max(0, int(val))
+
+    @property
+    def _stop_scheduler(self) -> bool:
+        return self.lease_table.stop_scheduler
+
+    @_stop_scheduler.setter
+    def _stop_scheduler(self, val: bool) -> None:
+        self.lease_table.stop_scheduler = bool(val)
+
+    @property
+    def _active_decode_coro_count(self) -> int:
+        return self.lease_table.active_decode_coro_count
+
+    @_active_decode_coro_count.setter
+    def _active_decode_coro_count(self, val: int) -> None:
+        self.lease_table.active_decode_coro_count = max(0, int(val))
+
+    @property
+    def _decode_tick_epoch(self) -> int:
+        return self.lease_table.decode_tick_epoch
+
+    @_decode_tick_epoch.setter
+    def _decode_tick_epoch(self, val: int) -> None:
+        self.lease_table.decode_tick_epoch = int(val)
+
+    @property
+    def _prefill_yield_waiters(self) -> int:
+        return self.lease_table.prefill_yield_waiters
+
+    @_prefill_yield_waiters.setter
+    def _prefill_yield_waiters(self, val: int) -> None:
+        self.lease_table.prefill_yield_waiters = max(0, int(val))
+
+    @property
     def port(self) -> int:
         return int(self._bound_port)
 
@@ -382,8 +449,8 @@ class InklingHttpDaemon:
             "non_empty_kv_slots": len(self._non_empty_kv_slot_ids()),
         }
 
-    def _non_empty_kv_slot_ids(self) -> list[str]:
-        """Return slot IDs currently holding non-empty episode KV/token state."""
+    def _non_empty_kv_slot_ids_unlocked(self) -> list[str]:
+        """Inspect `engine._kv_slots` while the caller holds `self.lock`."""
         raw_slots = getattr(self.engine, "_kv_slots", {})
         if not isinstance(raw_slots, dict):
             return []
@@ -399,66 +466,94 @@ class InklingHttpDaemon:
                 non_empty.append(str(sid))
         return non_empty
 
+    def _non_empty_kv_slot_ids(self) -> list[str]:
+        """Return slot IDs currently holding non-empty episode KV/token state under `self.lock`."""
+        if self.lock.is_owned_by_current_thread():
+            return self._non_empty_kv_slot_ids_unlocked()
+        with self.lock:
+            return self._non_empty_kv_slot_ids_unlocked()
+
     def _has_non_empty_kv_slots(self) -> bool:
         return bool(self._non_empty_kv_slot_ids())
 
     def is_slot_cancelled(self, slot_id: str) -> bool:
+        if self.lock.is_owned_by_current_thread():
+            return self.lease_table.is_slot_blocked_fast(slot_id)
         with self._sched_cond:
-            if slot_id in self._cancelled_slot_ids:
-                return True
-            return any(slot_id.startswith(pfx) for pfx in self._cancelled_prefixes)
+            return self.lease_table.is_slot_blocked_locked(slot_id)
 
     def try_acquire_lab_exclusive(self, *, allow_warm_kv_slots: bool = False) -> bool:
         with self._sched_cond:
-            if self._active_slot_ids or self._pending_spans or self._lab_active:
-                return False
-            if not allow_warm_kv_slots and self._has_non_empty_kv_slots():
+            if (
+                self._active_slot_ids
+                or self._pending_spans
+                or self._lab_active
+                or self._paging_barriers_active > 0
+                or self._tombstoned_prefixes
+            ):
                 return False
             self._lab_active = True
-            return True
+            self.lease_table.refresh_snapshots_locked()
+        if not allow_warm_kv_slots:
+            try:
+                if self._has_non_empty_kv_slots():
+                    with self._sched_cond:
+                        self._lab_active = False
+                        self.lease_table.refresh_snapshots_locked()
+                        self._sched_cond.notify_all()
+                    return False
+            except BaseException:
+                with self._sched_cond:
+                    self._lab_active = False
+                    self.lease_table.refresh_snapshots_locked()
+                    self._sched_cond.notify_all()
+                raise
+        return True
 
     def release_lab_exclusive(self) -> None:
         with self._sched_cond:
             self._lab_active = False
+            self.lease_table.refresh_snapshots_locked()
             self._sched_cond.notify_all()
 
     def _yield_between_prefill_chunks(self, _slot_id: str) -> None:
         """Yield `self.lock` between `512`-token prefill chunks when admissible `StepBatcher` decode
-        work is queued or active on other slots, keeping `_slot_id` protected in `_active_slot_ids`."""
+        work is queued or active on other slots, keeping `_slot_id` protected in `_active_slot_ids`.
+
+        Releases `self.lock` BEFORE acquiring `_sched_cond` to preserve strict `_sched_cond -> self.lock`
+        lock hierarchy.
+        """
         if not self.lock.is_owned_by_current_thread():
             return
         if self._sched_thread is not None and threading.get_ident() == self._sched_thread.ident:
             return
-        with self._sched_cond:
-            has_admissible_decode = self._active_decode_coro_count > 0 or any(
-                q.slot_id not in self._active_slot_ids for q in self._pending_spans
-            )
-            if self._stop_scheduler or self._lab_active or not has_admissible_decode:
-                return
-            prev_epoch = self._decode_tick_epoch
-            self.interleaved_prefill_yields += 1
-            self._prefill_yield_waiters += 1
-            self._sched_cond.notify_all()
+        if (
+            self.lease_table.stop_scheduler
+            or self.lease_table.lab_active
+            or not self.lease_table._admissible_decode_hint
+        ):
+            return
 
         self.lock.release()
         try:
             with self._sched_cond:
+                if not self.lease_table.has_admissible_decode_locked():
+                    return
+                prev_epoch = self._decode_tick_epoch
+                self.interleaved_prefill_yields += 1
+                self._prefill_yield_waiters += 1
                 self._sched_cond.notify_all()
                 self._sched_cond.wait_for(
                     lambda: (
                         self._decode_tick_epoch > prev_epoch
                         or self._stop_scheduler
                         or self._lab_active
-                        or (
-                            self._active_decode_coro_count == 0
-                            and not any(q.slot_id not in self._active_slot_ids for q in self._pending_spans)
-                        )
+                        or not self.lease_table.has_admissible_decode_locked()
                     ),
                     timeout=0.05,
                 )
-        finally:
-            with self._sched_cond:
                 self._prefill_yield_waiters = max(0, self._prefill_yield_waiters - 1)
+        finally:
             self.lock.acquire()
 
     def _is_busy(self) -> bool:
@@ -502,7 +597,8 @@ class InklingHttpDaemon:
 
             reason = "max_wall_secs" if wall_expired else "idle_shutdown_secs"
             self.draining = True
-            has_warm_slots = self._has_non_empty_kv_slots()
+            non_empty_ids = await asyncio.to_thread(self._non_empty_kv_slot_ids)
+            has_warm_slots = bool(non_empty_ids)
             if busy or has_warm_slots:
                 if logged_draining_reason != reason:
                     logged_draining_reason = reason
@@ -512,7 +608,7 @@ class InklingHttpDaemon:
                         "reason": reason,
                         "uptime_secs": round(now - self._boot_monotonic, 3),
                         "idle_secs": round(now - self._last_activity_monotonic, 3),
-                        "non_empty_kv_slots": len(self._non_empty_kv_slot_ids()),
+                        "non_empty_kv_slots": len(non_empty_ids),
                     }
                     sys.stderr.write(json.dumps(drain_msg) + "\n")
                     sys.stderr.flush()
@@ -559,54 +655,69 @@ class InklingHttpDaemon:
             "blob_store_bytes": int(self.blob_store.total_bytes),
         }
 
+    def _execute_prefix_tombstone_drop(
+        self,
+        prefix: str,
+        *,
+        include_default: bool,
+        check_lab_busy: bool,
+    ) -> tuple[set[str], list[str]]:
+        """Atomically register a `PrefixTombstone` under `_sched_cond`, drain matching `_pending_spans`
+        and wait for `0` matching `_active_slot_ids`, then drop slots under `self.lock`.
+
+        If an active kernel is still stuck in `_active_slot_ids` after `self.cancel_wait_timeout_s`,
+        fails closed with `TimeoutError` while keeping the stuck slot marked for poison/drop on release
+        (never mutating `slot.cache` from another thread while the slot is leased).
+        """
+        pfx = prefix.strip()
+        if not pfx:
+            raise ValueError("slot_prefix must be non-empty")
+
+        with self._sched_cond:
+            if check_lab_busy and self._lab_active:
+                raise DaemonBusyError(
+                    "Cannot execute worker op 'drop_kv_slots_prefix' while an exclusive /lab/* GPU job is active"
+                )
+            aborted, stuck_active = self.lease_table.begin_prefix_tombstone_locked(
+                pfx,
+                include_default=include_default,
+                timeout_s=self.cancel_wait_timeout_s,
+            )
+            if stuck_active:
+                self.lease_table.finish_prefix_tombstone_locked(pfx, include_default=include_default)
+                raise TimeoutError(
+                    f"Timed out after {self.cancel_wait_timeout_s:.3f}s waiting for active kv_slots "
+                    f"{sorted(stuck_active)} matching prefix {pfx!r} to drain; slots marked for poison/drop on release"
+                )
+
+        dropped: list[str] = []
+        try:
+            with self.lock:
+                if include_default and pfx == "default" and hasattr(self.engine, "drop_kv_slot"):
+                    if self.engine.drop_kv_slot("default"):
+                        dropped.append("default")
+                if hasattr(self.engine, "drop_kv_slots_prefix"):
+                    for sid in self.engine.drop_kv_slots_prefix(pfx):
+                        if sid not in dropped:
+                            dropped.append(sid)
+        finally:
+            with self._sched_cond:
+                self.lease_table.finish_prefix_tombstone_locked(pfx, include_default=include_default)
+
+        return aborted, dropped
+
     def _cancel_prefix_sync(self, slot_prefix: str) -> list[str]:
         pfx = slot_prefix.strip()
         if not pfx:
             raise ValueError("slot_prefix must be non-empty")
-
-        aborted: set[str] = set()
-        with self._sched_cond:
-            kept: deque[_QueuedSpanRequest] = deque()
-            while self._pending_spans:
-                q_item = self._pending_spans.popleft()
-                if q_item.slot_id.startswith(pfx):
-                    if not q_item.future.done():
-                        q_item.future.set_exception(RuntimeError(f"Cancelled kv_slot {q_item.slot_id}"))
-                    aborted.add(q_item.slot_id)
-                else:
-                    kept.append(q_item)
-            self._pending_spans = kept
-
-            matching_active = {sid for sid in self._active_slot_ids if sid.startswith(pfx)}
-            if matching_active:
-                self._cancelled_slot_ids.update(matching_active)
-                self._cancelled_prefixes.add(pfx)
-                aborted.update(matching_active)
-                self._sched_cond.notify_all()
-
-                deadline = time.monotonic() + 10.0
-                while (
-                    any(sid.startswith(pfx) for sid in self._active_slot_ids)
-                    and not self._stop_scheduler
-                ):
-                    rem = deadline - time.monotonic()
-                    if rem <= 0.0:
-                        break
-                    self._sched_cond.wait(timeout=min(0.05, rem))
-
-        dropped: list[str] = []
-        with self.lock:
-            if hasattr(self.engine, "drop_kv_slots_prefix"):
-                dropped = list(self.engine.drop_kv_slots_prefix(pfx))
-
-        with self._sched_cond:
-            self._cancelled_prefixes.discard(pfx)
-            for sid in list(self._cancelled_slot_ids):
-                if sid.startswith(pfx):
-                    self._cancelled_slot_ids.discard(sid)
-            self._sched_cond.notify_all()
-
-        return sorted((aborted | set(dropped)) - {"default"} if pfx != "default" else (aborted | set(dropped)))
+        inc_default = pfx == "default"
+        aborted, dropped = self._execute_prefix_tombstone_drop(
+            pfx,
+            include_default=inc_default,
+            check_lab_busy=False,
+        )
+        merged = aborted | set(dropped)
+        return sorted(merged if inc_default else (merged - {"default"}))
 
     def _build_fastapi_app(self) -> FastAPI:
         daemon_ref = self
@@ -721,7 +832,14 @@ class InklingHttpDaemon:
                     {"status": "error", "message": "slot_prefix must be non-empty"},
                     status_code=int(HTTPStatus.BAD_REQUEST),
                 )
-            cancelled_slots = await asyncio.to_thread(daemon_ref._cancel_prefix_sync, slot_prefix)
+            try:
+                cancelled_slots = await asyncio.to_thread(daemon_ref._cancel_prefix_sync, slot_prefix)
+            except TimeoutError as exc:
+                daemon_ref.touch_activity()
+                return JSONResponse(
+                    {"status": "error", "message": str(exc)},
+                    status_code=int(HTTPStatus.GATEWAY_TIMEOUT),
+                )
             daemon_ref.touch_activity()
             return JSONResponse(
                 {
@@ -871,11 +989,10 @@ class InklingHttpDaemon:
                 raise RuntimeError("InklingHttpDaemon continuous-batching scheduler is shutting down")
             if self._lab_active:
                 raise DaemonBusyError("Cannot execute worker RPC while an exclusive /lab/* GPU job is active")
-            if slot_id in self._cancelled_slot_ids or any(
-                slot_id.startswith(pfx) for pfx in self._cancelled_prefixes
-            ):
+            if self.lease_table.is_slot_blocked_locked(slot_id):
                 raise RuntimeError(f"Cancelled kv_slot {slot_id}")
             self._pending_spans.append(_QueuedSpanRequest(req=dict(req), slot_id=slot_id, future=fut))
+            self.lease_table.refresh_snapshots_locked()
             self._sched_cond.notify_all()
         return fut
 
@@ -889,12 +1006,18 @@ class InklingHttpDaemon:
                     f"Cannot execute worker op {op!r} while an exclusive /lab/* GPU job is active"
                 )
             if op == "reload_cartridge_bundle":
-                if self._active_slot_ids or self._pending_spans:
+                if (
+                    self._active_slot_ids
+                    or self._pending_spans
+                    or self._paging_barriers_active > 0
+                    or self._tombstoned_prefixes
+                ):
                     raise DaemonBusyError(
                         "Cannot reload_cartridge_bundle while active decode spans or non-empty episode KV slots exist; "
                         "drop episode KV slots first or pass per-slot cartridge_blob_sha256 overlay"
                     )
                 self._lab_active = True
+                self.lease_table.refresh_snapshots_locked()
 
         if op == "reload_cartridge_bundle":
             try:
@@ -908,13 +1031,59 @@ class InklingHttpDaemon:
             finally:
                 with self._sched_cond:
                     self._lab_active = False
+                    self.lease_table.refresh_snapshots_locked()
+                    self._sched_cond.notify_all()
+
+        if op == "drop_kv_slots_prefix":
+            raw_pfx = req.get("prefix")
+            if not isinstance(raw_pfx, str) or not raw_pfx.strip():
+                raise ValueError("drop_kv_slots_prefix requires a non-empty string 'prefix'")
+            _, dropped = self._execute_prefix_tombstone_drop(
+                raw_pfx.strip(),
+                include_default=False,
+                check_lab_busy=True,
+            )
+            return {"status": "dropped_kv_slots", "dropped_slots": dropped}
+
+        if op == "page_inactive_slots":
+            raw_active = req.get("active_kv_slots") or []
+            if not isinstance(raw_active, list):
+                raise ValueError("page_inactive_slots requires a list of active_kv_slots")
+            req_active = {_normalize_kv_slot_id(s) for s in raw_active if str(s).strip()}
+            raw_protected = req.get("protected_kv_slots") or ()
+            req_protected = {_normalize_kv_slot_id(s) for s in raw_protected if str(s).strip()}
+            with self._sched_cond:
+                while self._paging_barriers_active > 0 and not self._stop_scheduler:
+                    self._sched_cond.wait(timeout=0.05)
+                if self._stop_scheduler:
+                    raise RuntimeError("InklingHttpDaemon continuous-batching scheduler is shutting down")
+                if self._lab_active:
+                    raise DaemonBusyError(
+                        "Cannot execute worker op 'page_inactive_slots' while an exclusive /lab/* GPU job is active"
+                    )
+                for act_sid in sorted(req_active):
+                    if self.lease_table.is_slot_blocked_locked(act_sid):
+                        raise RuntimeError(f"Cancelled kv_slot {act_sid}")
+                self._paging_barriers_active += 1
+                self.lease_table.refresh_snapshots_locked()
+                effective_req = dict(req)
+                protected_union = sorted(req_protected | set(self._active_slot_ids))
+                if protected_union:
+                    effective_req["protected_kv_slots"] = protected_union
+            try:
+                with self.lock:
+                    return self._handler_fn(self.engine, effective_req)
+            finally:
+                with self._sched_cond:
+                    self._paging_barriers_active = max(0, self._paging_barriers_active - 1)
+                    self.lease_table.refresh_snapshots_locked()
                     self._sched_cond.notify_all()
 
         if op == "generate_span" and self._can_schedule_continuously():
             return self._enqueue_span(req).result()
 
         if op == "generate_span_batch" and self._can_schedule_continuously():
-            specs = req.get("specs")
+            specs = req.get("specs") if req.get("specs") is not None else req.get("branches")
             default_slot = _normalize_kv_slot_id(req.get("kv_slot"))
             if not isinstance(specs, list):
                 raise ValueError("generate_span_batch requires a list of ExoIsaTurnRequestSpec objects")
@@ -940,7 +1109,11 @@ class InklingHttpDaemon:
                     raise DaemonBusyError(
                         "Cannot execute generate_span_batch while an exclusive /lab/* GPU job is active"
                     )
+                for qi in q_items:
+                    if self.lease_table.is_slot_blocked_locked(qi.slot_id):
+                        raise RuntimeError(f"Cancelled kv_slot {qi.slot_id}")
                 self._pending_spans.extend(q_items)
+                self.lease_table.refresh_snapshots_locked()
                 self._sched_cond.notify_all()
             outputs: list[dict[str, Any]] = []
             for qi in q_items:
@@ -951,17 +1124,25 @@ class InklingHttpDaemon:
         if op == "generate_deflated_siblings":
             sib_slot_id = _resolve_deflated_siblings_slot(req)
             with self._sched_cond:
-                while sib_slot_id in self._active_slot_ids and not self._stop_scheduler:
+                if self.lease_table.is_slot_blocked_locked(sib_slot_id):
+                    raise RuntimeError(f"Cancelled kv_slot {sib_slot_id}")
+                while (
+                    (sib_slot_id in self._active_slot_ids or self._paging_barriers_active > 0)
+                    and not self._stop_scheduler
+                ):
                     self._sched_cond.wait(timeout=0.05)
+                    if self.lease_table.is_slot_blocked_locked(sib_slot_id):
+                        raise RuntimeError(f"Cancelled kv_slot {sib_slot_id}")
+                if self._stop_scheduler:
+                    raise RuntimeError("InklingHttpDaemon continuous-batching scheduler is shutting down")
                 if self._lab_active:
                     raise DaemonBusyError(
                         "Cannot execute generate_deflated_siblings while an exclusive /lab/* GPU job is active"
                     )
-                if sib_slot_id in self._cancelled_slot_ids or any(
-                    sib_slot_id.startswith(pfx) for pfx in self._cancelled_prefixes
-                ):
+                if self.lease_table.is_slot_blocked_locked(sib_slot_id):
                     raise RuntimeError(f"Cancelled kv_slot {sib_slot_id}")
                 self._active_slot_ids.add(sib_slot_id)
+                self.lease_table.refresh_snapshots_locked()
             try:
                 with self.lock:
                     return self._handler_fn(self.engine, req)
@@ -969,78 +1150,120 @@ class InklingHttpDaemon:
                 self._release_slots([sib_slot_id])
 
         touched = _touched_slots_for_non_span_op(req)
-        effective_req = req
         with self._sched_cond:
-            if op == "drop_kv_slots_prefix":
-                raw_pfx = str(req.get("prefix") or "").strip()
-                if raw_pfx:
-                    while (
-                        any(sid != "default" and sid.startswith(raw_pfx) for sid in self._active_slot_ids)
-                        and not self._stop_scheduler
-                    ):
-                        self._sched_cond.wait(timeout=0.05)
-            while touched and (touched & self._active_slot_ids) and not self._stop_scheduler:
+            for t_sid in sorted(touched):
+                if self.lease_table.is_slot_blocked_locked(t_sid):
+                    raise RuntimeError(f"Cancelled kv_slot {t_sid}")
+            while (
+                touched
+                and ((touched & self._active_slot_ids) or self._paging_barriers_active > 0)
+                and not self._stop_scheduler
+            ):
                 self._sched_cond.wait(timeout=0.05)
+                for t_sid in sorted(touched):
+                    if self.lease_table.is_slot_blocked_locked(t_sid):
+                        raise RuntimeError(f"Cancelled kv_slot {t_sid}")
+            if self._stop_scheduler:
+                raise RuntimeError("InklingHttpDaemon continuous-batching scheduler is shutting down")
             if self._lab_active:
                 raise DaemonBusyError(
                     f"Cannot execute worker op {op!r} while an exclusive /lab/* GPU job is active"
                 )
-            for t_sid in touched:
-                if t_sid in self._cancelled_slot_ids or any(
-                    t_sid.startswith(pfx) for pfx in self._cancelled_prefixes
-                ):
+            for t_sid in sorted(touched):
+                if self.lease_table.is_slot_blocked_locked(t_sid):
                     raise RuntimeError(f"Cancelled kv_slot {t_sid}")
             if touched:
                 self._active_slot_ids.update(touched)
-            if op == "page_inactive_slots" and self._active_slot_ids:
-                other_active = sorted(self._active_slot_ids - touched)
-                if other_active:
-                    effective_req = dict(req)
-                    effective_req["protected_kv_slots"] = other_active
+                self.lease_table.refresh_snapshots_locked()
 
         try:
             with self.lock:
-                return self._handler_fn(self.engine, effective_req)
+                return self._handler_fn(self.engine, req)
         finally:
             if touched:
                 self._release_slots(sorted(touched))
 
     def _pop_admissible_pending_locked(self) -> list[_QueuedSpanRequest]:
         admitted: list[_QueuedSpanRequest] = []
-        deferred: deque[_QueuedSpanRequest] = deque()
+        deferred: list[_QueuedSpanRequest] = []
+        allow_new = self._paging_barriers_active == 0 and not self._lab_active
         while self._pending_spans:
             item = self._pending_spans.popleft()
-            if item.slot_id in self._cancelled_slot_ids or any(
-                item.slot_id.startswith(pfx) for pfx in self._cancelled_prefixes
-            ):
+            if self.lease_table.is_slot_blocked_locked(item.slot_id):
                 if not item.future.done():
                     item.future.set_exception(RuntimeError(f"Cancelled kv_slot {item.slot_id}"))
                 continue
-            if item.slot_id in self._active_slot_ids:
+            if not allow_new or item.slot_id in self._active_slot_ids:
                 deferred.append(item)
             else:
                 self._active_slot_ids.add(item.slot_id)
                 admitted.append(item)
-        self._pending_spans = deferred
+        self._pending_spans.extend(deferred)
+        self.lease_table.refresh_snapshots_locked()
         return admitted
 
-    def _release_slots(self, slot_ids: list[str]) -> None:
-        if not slot_ids:
+    def _release_slots(
+        self,
+        slot_ids: list[str],
+        *,
+        tick_decode: bool = False,
+        active_coros_len: int | None = None,
+    ) -> None:
+        """Release active slot leases under `_sched_cond` (MUST NOT be called while holding `self.lock`),
+        poisoning and dropping any timed-out `deferred_drop_slot_ids` safely in lock order."""
+        if not slot_ids and not tick_decode and active_coros_len is None:
             return
+        deferred_to_drop: list[str] = []
         with self._sched_cond:
+            if active_coros_len is not None:
+                self._active_decode_coro_count = active_coros_len
+            if tick_decode:
+                self._decode_tick_epoch += 1
             for sid in slot_ids:
-                self._active_slot_ids.discard(sid)
+                if sid in self.lease_table.deferred_drop_slot_ids:
+                    self.lease_table.deferred_drop_slot_ids.discard(sid)
+                    deferred_to_drop.append(sid)
+                else:
+                    self._active_slot_ids.discard(sid)
+                    if not any(
+                        tomb.matches(sid) for tomb in self._tombstoned_prefixes.values()
+                    ) and not any(
+                        slot_matches_prefix(sid, pfx, include_default=(pfx == "default"))
+                        for pfx in self._cancelled_prefixes
+                    ):
+                        self._cancelled_slot_ids.discard(sid)
+            self.lease_table.refresh_snapshots_locked()
             self._sched_cond.notify_all()
 
-    def _abort_cancelled_coros(
+        if deferred_to_drop:
+            try:
+                with self.lock:
+                    for sid in deferred_to_drop:
+                        if hasattr(self.engine, "_poison_slot_by_id"):
+                            self.engine._poison_slot_by_id(sid, "Timed-out prefix cancel/drop")
+                        if hasattr(self.engine, "drop_kv_slot"):
+                            self.engine.drop_kv_slot(sid)
+            finally:
+                with self._sched_cond:
+                    for sid in deferred_to_drop:
+                        self._active_slot_ids.discard(sid)
+                        self._cancelled_slot_ids.discard(sid)
+                    self.lease_table.refresh_snapshots_locked()
+                    self._sched_cond.notify_all()
+
+    def _abort_cancelled_coros_locked(
         self,
         active_coros: list[_ActiveSpanCoroutine],
-    ) -> list[_ActiveSpanCoroutine]:
+    ) -> tuple[list[_ActiveSpanCoroutine], list[str]]:
+        """Close and poison mid-turn cancelled coroutines while the caller holds `self.lock`."""
         surviving: list[_ActiveSpanCoroutine] = []
         cancelled_slots: list[str] = []
+        poison_by_id = getattr(self.engine, "_poison_slot_by_id", None)
         for ac in active_coros:
             sid = ac.item.slot_id
             if self.is_slot_cancelled(sid):
+                if callable(poison_by_id):
+                    poison_by_id(sid, f"Cancelled kv_slot {sid}")
                 with suppress(Exception):
                     ac.coro.close()
                 if not ac.item.future.done():
@@ -1048,26 +1271,28 @@ class InklingHttpDaemon:
                 cancelled_slots.append(sid)
             else:
                 surviving.append(ac)
-        if cancelled_slots:
-            self._release_slots(cancelled_slots)
-        return surviving
+        return surviving, cancelled_slots
 
     def _scheduler_loop(self) -> None:
         active_coros: list[_ActiveSpanCoroutine] = []
         while True:
             with self._sched_cond:
                 self._active_decode_coro_count = len(active_coros)
+                self.lease_table.refresh_snapshots_locked()
                 while (
-                    (not active_coros and (not self._pending_spans or self._lab_active))
+                    not active_coros
+                    and not self.lease_table.has_scheduler_work_locked()
                     and not self._stop_scheduler
                 ):
                     self._sched_cond.wait()
                 if self._stop_scheduler and not active_coros and not self._pending_spans:
                     self._active_decode_coro_count = 0
+                    self.lease_table.refresh_snapshots_locked()
                     break
                 if (
                     not active_coros
                     and self._prefill_yield_waiters == 0
+                    and self._paging_barriers_active == 0
                     and self.coalesce_window_s > 0.0
                     and 0 < len(self._pending_spans) < self.coalesce_target_batch
                     and not self._stop_scheduler
@@ -1076,6 +1301,7 @@ class InklingHttpDaemon:
                     while (
                         len(self._pending_spans) < self.coalesce_target_batch
                         and self._prefill_yield_waiters == 0
+                        and self._paging_barriers_active == 0
                         and not self._stop_scheduler
                     ):
                         rem = deadline - time.monotonic()
@@ -1084,37 +1310,46 @@ class InklingHttpDaemon:
                         self._sched_cond.wait(timeout=rem)
                 newly_admitted = self._pop_admissible_pending_locked()
 
-            if newly_admitted:
-                early_released: list[str] = []
-                with self.lock:
-                    sb = self.engine.step_batcher
-                    for item in newly_admitted:
-                        if self.is_slot_cancelled(item.slot_id):
-                            if not item.future.done():
-                                item.future.set_exception(RuntimeError(f"Cancelled kv_slot {item.slot_id}"))
-                            early_released.append(item.slot_id)
-                            continue
-                        try:
-                            coro = sb._drive_option_c_turn_coroutine(item.req, item.slot_id)
-                            first_demand = next(coro)
-                            active_coros.append(
-                                _ActiveSpanCoroutine(item=item, coro=coro, demand=first_demand)
-                            )
-                        except StopIteration as stop:
-                            item.future.set_result({"status": "generated_span", **stop.value})
-                            early_released.append(item.slot_id)
-                        except Exception as exc:  # noqa: BLE001
-                            item.future.set_exception(exc)
-                            early_released.append(item.slot_id)
-                self._release_slots(early_released)
+            pre_step_released: list[str] = []
+            with self.lock:
+                sb = self.engine.step_batcher
+                for item in newly_admitted:
+                    if self.is_slot_cancelled(item.slot_id):
+                        if not item.future.done():
+                            item.future.set_exception(RuntimeError(f"Cancelled kv_slot {item.slot_id}"))
+                        pre_step_released.append(item.slot_id)
+                        continue
+                    try:
+                        coro = sb._drive_option_c_turn_coroutine(item.req, item.slot_id)
+                        first_demand = next(coro)
+                        active_coros.append(
+                            _ActiveSpanCoroutine(item=item, coro=coro, demand=first_demand)
+                        )
+                    except StopIteration as stop:
+                        item.future.set_result({"status": "generated_span", **stop.value})
+                        pre_step_released.append(item.slot_id)
+                    except Exception as exc:  # noqa: BLE001
+                        item.future.set_exception(exc)
+                        pre_step_released.append(item.slot_id)
 
-            active_coros = self._abort_cancelled_coros(active_coros)
-            with self._sched_cond:
-                self._active_decode_coro_count = len(active_coros)
-                if not active_coros:
-                    self._decode_tick_epoch += 1
-                    self._sched_cond.notify_all()
-                    continue
+                if active_coros:
+                    active_coros, aborted_before_step = self._abort_cancelled_coros_locked(active_coros)
+                    pre_step_released.extend(aborted_before_step)
+
+            if not active_coros:
+                self._release_slots(
+                    pre_step_released,
+                    tick_decode=True,
+                    active_coros_len=0,
+                )
+                continue
+
+            if pre_step_released:
+                self._release_slots(pre_step_released, active_coros_len=len(active_coros))
+            else:
+                with self._sched_cond:
+                    self._active_decode_coro_count = len(active_coros)
+                    self.lease_table.refresh_snapshots_locked()
 
             b_cur = len(active_coros)
             if b_cur > self._max_scheduler_batch_size:
@@ -1122,52 +1357,63 @@ class InklingHttpDaemon:
 
             finished_slots: list[str] = []
             next_active: list[_ActiveSpanCoroutine] = []
+            batch_failed = False
             with self.lock:
                 sb = self.engine.step_batcher
-                demands = [ac.demand for ac in active_coros]
-                try:
-                    step_results = sb.step_decode_batch(demands)
-                except Exception as exc:  # noqa: BLE001
-                    for ac in active_coros:
-                        with suppress(Exception):
-                            ac.coro.close()
-                        if not ac.item.future.done():
-                            ac.item.future.set_exception(exc)
-                        finished_slots.append(ac.item.slot_id)
-                    active_coros = []
-                    with self._sched_cond:
-                        self._active_decode_coro_count = 0
-                        self._decode_tick_epoch += 1
-                        self._sched_cond.notify_all()
-                    self._release_slots(finished_slots)
-                    continue
-
-                for ac, step_res in zip(active_coros, step_results):
-                    if self.is_slot_cancelled(ac.item.slot_id):
-                        with suppress(Exception):
-                            ac.coro.close()
-                        if not ac.item.future.done():
-                            ac.item.future.set_exception(
-                                RuntimeError(f"Cancelled kv_slot {ac.item.slot_id}")
-                            )
-                        finished_slots.append(ac.item.slot_id)
-                        continue
+                poison_by_id = getattr(self.engine, "_poison_slot_by_id", None)
+                active_coros, aborted_at_lock = self._abort_cancelled_coros_locked(active_coros)
+                finished_slots.extend(aborted_at_lock)
+                if active_coros:
+                    demands = [ac.demand for ac in active_coros]
                     try:
-                        next_demand = ac.coro.send(step_res)
-                        ac.demand = next_demand
-                        next_active.append(ac)
-                    except StopIteration as stop:
-                        ac.item.future.set_result({"status": "generated_span", **stop.value})
-                        finished_slots.append(ac.item.slot_id)
+                        step_results = sb.step_decode_batch(demands)
                     except Exception as exc:  # noqa: BLE001
-                        ac.item.future.set_exception(exc)
-                        finished_slots.append(ac.item.slot_id)
-            active_coros = next_active
-            with self._sched_cond:
-                self._active_decode_coro_count = len(active_coros)
-                self._decode_tick_epoch += 1
-                self._sched_cond.notify_all()
-            self._release_slots(finished_slots)
+                        batch_failed = True
+                        reason = f"step_decode_batch failed: {exc}"
+                        for ac in active_coros:
+                            if callable(poison_by_id):
+                                poison_by_id(ac.item.slot_id, reason)
+                            with suppress(Exception):
+                                ac.coro.close()
+                            if not ac.item.future.done():
+                                ac.item.future.set_exception(exc)
+                            finished_slots.append(ac.item.slot_id)
+                        active_coros = []
+                    else:
+                        for ac, step_res in zip(active_coros, step_results):
+                            if self.is_slot_cancelled(ac.item.slot_id):
+                                if callable(poison_by_id):
+                                    poison_by_id(ac.item.slot_id, f"Cancelled kv_slot {ac.item.slot_id}")
+                                with suppress(Exception):
+                                    ac.coro.close()
+                                if not ac.item.future.done():
+                                    ac.item.future.set_exception(
+                                        RuntimeError(f"Cancelled kv_slot {ac.item.slot_id}")
+                                    )
+                                finished_slots.append(ac.item.slot_id)
+                                continue
+                            try:
+                                next_demand = ac.coro.send(step_res)
+                                ac.demand = next_demand
+                                next_active.append(ac)
+                            except StopIteration as stop:
+                                ac.item.future.set_result({"status": "generated_span", **stop.value})
+                                finished_slots.append(ac.item.slot_id)
+                            except Exception as exc:  # noqa: BLE001
+                                if callable(poison_by_id):
+                                    poison_by_id(ac.item.slot_id, f"generate_span failed: {exc}")
+                                with suppress(Exception):
+                                    ac.coro.close()
+                                ac.item.future.set_exception(exc)
+                                finished_slots.append(ac.item.slot_id)
+
+            if not batch_failed:
+                active_coros = next_active
+            self._release_slots(
+                finished_slots,
+                tick_decode=True,
+                active_coros_len=len(active_coros),
+            )
 
     def _run_uvicorn(self) -> None:
         self._uvicorn_server.run(sockets=[self._sock])
@@ -1213,8 +1459,9 @@ class InklingHttpDaemon:
                 abandoned = self._pending_spans.popleft()
                 if not abandoned.future.done():
                     abandoned.future.set_exception(RuntimeError("InklingHttpDaemon closed"))
+            self.lease_table.refresh_snapshots_locked()
             self._sched_cond.notify_all()
-        if self._sched_thread.is_alive():
+        if self._sched_thread is not None and self._sched_thread.is_alive():
             self._sched_thread.join(timeout=5.0)
 
     def shutdown(self) -> None:

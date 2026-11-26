@@ -25,7 +25,7 @@ pub use ask_protocol::{
 pub use observation::{
     format_live_schema_summary, format_observation_wire_chunk, strip_markdown_code_fence,
     wire_visible_read_rows, ColumnSchemaInfo, DriverObservation, EpistemicDomainEnv,
-    EpisodeObservation, ObservationOperation, ReadPurpose, TableSchemaInfo,
+    EpisodeObservation, ObservationOperation, ReadPurpose, TableSchemaInfo, WriteCommitReceipt,
     MAX_REPEATED_READ_INLINE_ROWS, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
 };
 pub use plan_synth::{synthesize_step_grounded_plan_line, MAX_SYNTHESIZED_PLAN_CHARS};
@@ -37,6 +37,6 @@ pub use portia_runtime::{
 };
 pub use sql_session::{
     DatabaseSnapshot, DriverInterruptHandle, LiveSqlSessionDriver, ReadPreviewSnapshot,
-    SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState,
+    SessionDbWriteLedger, SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState,
     DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };

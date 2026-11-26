@@ -107,6 +107,43 @@ pub(super) fn run_epistemic_env_turn_sequence_with_hooks<E>(
     max_turns: usize,
     reset_model_session: bool,
     cancel_requested: Option<&AtomicBool>,
+    tui_state: Option<&mut TwoPaneTuiState>,
+    transcript_events: &mut Vec<SessionEvent>,
+    ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
+    on_tui_frame: impl FnMut(&TwoPaneTuiState),
+    on_turn_tui_sync: impl FnMut(&E, Mode, &DriverObservation, &mut TwoPaneTuiState),
+) -> Result<()>
+where
+    E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
+{
+    let reset_policy = if reset_model_session {
+        SessionResetPolicy::ResetModelAndEnvSession
+    } else {
+        SessionResetPolicy::PreserveWarmSessionKv
+    };
+    run_epistemic_env_turn_sequence_with_policy_and_hooks(
+        env,
+        worker,
+        user_prompt,
+        max_turns,
+        reset_policy,
+        cancel_requested,
+        tui_state,
+        transcript_events,
+        ask_callback,
+        on_tui_frame,
+        on_turn_tui_sync,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_epistemic_env_turn_sequence_with_policy_and_hooks<E>(
+    env: &mut E,
+    worker: &mut StdioQwenWorkerClient,
+    user_prompt: &str,
+    max_turns: usize,
+    reset_policy: SessionResetPolicy,
+    cancel_requested: Option<&AtomicBool>,
     mut tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
     mut ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
@@ -116,6 +153,7 @@ pub(super) fn run_epistemic_env_turn_sequence_with_hooks<E>(
 where
     E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
 {
+    let reset_model_session = reset_policy.resets_kv();
     let state_version_before = env.state_version();
     let start_event_idx = transcript_events.len();
     worker.advance_trace_task_id();
@@ -130,11 +168,7 @@ where
     let config = EpisodeConfig {
         max_turns,
         max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
-        reset_policy: if reset_model_session {
-            SessionResetPolicy::ResetModelAndEnvSession
-        } else {
-            SessionResetPolicy::PreserveWarmSessionKv
-        },
+        reset_policy,
         ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
         capture: CaptureRequest::none(),
         base_ui_turn_index: compute_base_tui_turn_index(tui_state.as_deref()),

@@ -54,39 +54,6 @@ const GUEST_TEST_CMD_TIMEOUT_MS: u64 = 120_000;
 
 static FORK_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn copy_dir_recursive_preserving_symlinks(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry_res in std::fs::read_dir(src)? {
-        let entry = entry_res?;
-        let file_type = entry.file_type()?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if file_type.is_symlink() {
-            let link_target = std::fs::read_link(&src_path)?;
-            if dst_path.symlink_metadata().is_ok() {
-                let _ = std::fs::remove_file(&dst_path);
-            }
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&link_target, &dst_path)?;
-            }
-            #[cfg(not(unix))]
-            {
-                if src_path.is_dir() {
-                    copy_dir_recursive_preserving_symlinks(&src_path, &dst_path)?;
-                } else if src_path.is_file() {
-                    std::fs::copy(&src_path, &dst_path)?;
-                }
-            }
-        } else if file_type.is_dir() {
-            copy_dir_recursive_preserving_symlinks(&src_path, &dst_path)?;
-        } else if file_type.is_file() {
-            std::fs::copy(&src_path, &dst_path)?;
-        }
-    }
-    Ok(())
-}
-
 fn approx_token_count(text: &str) -> usize {
     text.split(|c: char| c.is_whitespace() || matches!(c, '|' | ',' | ';' | '(' | ')' | '[' | ']'))
         .filter(|tok| !tok.is_empty())
@@ -744,23 +711,22 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
             test_cmd,
         } => {
             let child_ws = branch_run_dir.join("workspace");
-            copy_dir_recursive_preserving_symlinks(workspace_root, &child_ws)?;
-            std::fs::write(
-                child_ws.join(portia_exo::EXO_SANDBOX_SENTINEL_FILENAME),
-                b"portia-exo-disposable-sandbox-v1\n",
-            )?;
-            if child_ws.join(".jj").is_dir() {
+            let child_disposable =
+                DisposableSandboxDir::fork_from_sandbox(workspace_root, &child_ws)
+                    .map_err(|e| GymError::Io(std::io::Error::other(e)))?;
+            let child_ws_path = child_disposable.into_path_buf();
+            if child_ws_path.join(".jj").is_dir() {
                 let target_op_id = JjOpId::try_new(&rec.pre_turn_jj_op_id).map_err(|e| {
                     GymError::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         e.to_string(),
                     ))
                 })?;
-                restore_local_jj_op_and_checkout(&child_ws, &target_op_id)
+                restore_local_jj_op_and_checkout(&child_ws_path, &target_op_id)
                     .map_err(|e| GymError::Io(std::io::Error::other(e)))?;
             }
             FlightTargetSpec::LocalWorkspace {
-                workspace_root: child_ws,
+                workspace_root: child_ws_path,
                 prompt: prompt.clone(),
                 base_git_rev: base_git_rev.clone(),
                 test_cmd: test_cmd.clone(),

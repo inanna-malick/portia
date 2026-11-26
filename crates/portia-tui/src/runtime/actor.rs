@@ -7,14 +7,14 @@ use super::commands::{
     UiToWorkerMsg, WorkerToUiEvent,
 };
 use super::runner::{
-    reset_interactive_sql_session, run_live_worker_turn_sequence_with_widget_cancellable_into,
+    reset_interactive_sql_session, run_live_worker_turn_sequence_with_reset_policy_into,
 };
 use crate::app::snapshot::{format_surfaced_error_note, render_two_pane_tui_frame};
 use crate::state::{InteractionItem, TwoPaneTuiState};
 use anyhow::bail;
 use portia_core::{SessionInterruptReply, WriteConfirmReply};
 use portia_rpc::{format_human_readable_session_events, parse_repl_command};
-use portia_runtime::{SessionRunError, StdioQwenWorkerClient};
+use portia_runtime::{EpisodeObservation, SessionResetPolicy, SessionRunError, StdioQwenWorkerClient};
 use portia_sql::{parse_clarification_reply, AskInteractionMode, LiveSqlSessionDriver};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -212,13 +212,18 @@ fn run_actor_task_turn(
 
     let db_ver_before = driver.db_version();
     let mut events = Vec::new();
+    let reset_policy = if *needs_session_reset {
+        SessionResetPolicy::ResetKvPreserveDbSession
+    } else {
+        SessionResetPolicy::PreserveWarmSessionKv
+    };
 
-    let res = run_live_worker_turn_sequence_with_widget_cancellable_into(
+    let res = run_live_worker_turn_sequence_with_reset_policy_into(
         driver,
         worker,
         task_prompt,
         max_turns,
-        *needs_session_reset,
+        reset_policy,
         Some(cancel_worker.atomic_flag().as_ref()),
         Some(tui_state),
         &mut events,
@@ -250,11 +255,13 @@ fn run_actor_task_turn(
     let db_ver_after = driver.db_version();
     let writes_committed = events
         .iter()
-        .filter(|ev| ev.mode == portia_core::Mode::Write && ev.observation.ok && ev.observation.rows_affected > 0)
+        .filter(|ev| {
+            ev.mode == portia_core::Mode::Write
+                && EpisodeObservation::write_committed(&ev.observation)
+        })
         .count();
-    let durable_writes_occurred = writes_committed > 0 || db_ver_after > db_ver_before;
-    let effective_writes = writes_committed.max(usize::from(db_ver_after > db_ver_before));
-    let has_unverified_writes = !driver.task().unverified_mutated_tables.is_empty();
+    let durable_writes_occurred = writes_committed > 0;
+    let has_unverified_writes = driver.has_unverified_writes();
 
     if db_ver_after != db_ver_before || was_cancelled {
         if let Ok(fresh_schema) = driver.inspect_schema() {
@@ -264,11 +271,14 @@ fn run_actor_task_turn(
 
     if was_cancelled {
         let _ = worker.reset_session();
-        *needs_session_reset = !has_unverified_writes;
+        if !durable_writes_occurred && !has_unverified_writes {
+            driver.clear_session_candidate_rows();
+        }
+        *needs_session_reset = true;
         tui_state.rollback_streaming_turn();
         if durable_writes_occurred {
             let banner = format!(
-                "Turn cancelled after {effective_writes} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable"
+                "Turn cancelled after {writes_committed} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable"
             );
             tui_state.interactions.push(InteractionItem::HarnessNote {
                 title: "Turn Cancelled".to_string(),
@@ -294,12 +304,15 @@ fn run_actor_task_turn(
         }
     } else if let Err(ref err) = res {
         let _ = worker.reset_session();
-        *needs_session_reset = !has_unverified_writes;
+        if !durable_writes_occurred && !has_unverified_writes {
+            driver.clear_session_candidate_rows();
+        }
+        *needs_session_reset = true;
         tui_state.rollback_streaming_turn();
         let (title, detail) = format_surfaced_error_note(err);
         if durable_writes_occurred {
             let banner = format!(
-                "Turn cancelled after {effective_writes} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable"
+                "Turn cancelled after {writes_committed} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable"
             );
             tui_state.interactions.push(InteractionItem::HarnessNote {
                 title: title.clone(),
