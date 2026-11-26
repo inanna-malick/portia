@@ -143,13 +143,22 @@ impl StdioQwenWorkerClient {
                             available_banks,
                         };
                     }
-                    self.provenance.cartridge_sha256 = reply.mounted_banks_sha256.clone();
+                    self.provenance.cartridge_sha256 = reply
+                        .cartridge_sha256
+                        .clone()
+                        .or_else(|| expected_sha256.map(str::to_owned));
+                    if let Some(ref mut mh) = self.provenance.measured_hello {
+                        mh.mounted_banks_sha256 = reply.mounted_banks_sha256.clone();
+                    }
                 } else {
                     if !matches!(self.mounted_cartridge, MountedCartridgeState::ShellWorkerAllBanks)
                     {
                         self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
                     }
                     self.provenance.cartridge_sha256 = None;
+                    if let Some(ref mut mh) = self.provenance.measured_hello {
+                        mh.mounted_banks_sha256 = None;
+                    }
                 }
                 Ok(reply)
             }

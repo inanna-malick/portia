@@ -800,6 +800,8 @@ pub struct ReloadCartridgeReply {
     pub worker_pid: u32,
     pub cartridge_mounted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cartridge_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mounted_banks_sha256: Option<String>,
     #[serde(default)]
     pub available_banks: Vec<String>,
@@ -1003,6 +1005,8 @@ pub struct InspectBf16ForwardReply {
     pub full_logits_linf: f64,
     #[serde(default)]
     pub argmax_token_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_dtype: Option<String>,
 }
 
 #[cfg(test)]
