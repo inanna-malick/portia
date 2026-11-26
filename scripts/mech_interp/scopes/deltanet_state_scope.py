@@ -687,80 +687,82 @@ class DeltaNetStateScope:
         final_in_box: Dict[str, torch.Tensor] = {}
 
         handles = []
-        for l_idx in range(self.n_layers):
-            layer_mod = self.layers[l_idx]
-            is_dn = hasattr(layer_mod, "linear_attn")
-            attn_mod = layer_mod.linear_attn if is_dn else layer_mod.self_attn
+        try:
+            for l_idx in range(self.n_layers):
+                layer_mod = self.layers[l_idx]
+                is_dn = hasattr(layer_mod, "linear_attn")
+                attn_mod = layer_mod.linear_attn if is_dn else layer_mod.self_attn
 
-            if is_dn:
-                def make_dn_pre_seq(l_cur: int):
-                    def _pre(mod, args, kwargs):
-                        h_in = args[0] if len(args) > 0 else kwargs["hidden_states"]
-                        dn_in_seq_box[l_cur] = h_in[:, : t + 1, :].detach()
-                    return _pre
+                if is_dn:
+                    def make_dn_pre_seq(l_cur: int):
+                        def _pre(mod, args, kwargs):
+                            h_in = args[0] if len(args) > 0 else kwargs["hidden_states"]
+                            dn_in_seq_box[l_cur] = h_in[:, : t + 1, :].detach()
+                        return _pre
 
-                handles.append(
-                    layer_mod.linear_attn.register_forward_pre_hook(
-                        make_dn_pre_seq(l_idx), with_kwargs=True
-                    )
-                )
-            else:
-                def make_sa_pre_seq(l_cur: int):
-                    def _pre(mod, args, kwargs):
-                        h_in = args[0] if len(args) > 0 else kwargs["hidden_states"]
-                        pos_emb = kwargs.get(
-                            "position_embeddings", args[1] if len(args) > 1 else None
+                    handles.append(
+                        layer_mod.linear_attn.register_forward_pre_hook(
+                            make_dn_pre_seq(l_idx), with_kwargs=True
                         )
-                        sa_in_box[l_cur] = (h_in.detach(), pos_emb)
+                    )
+                else:
+                    def make_sa_pre_seq(l_cur: int):
+                        def _pre(mod, args, kwargs):
+                            h_in = args[0] if len(args) > 0 else kwargs["hidden_states"]
+                            pos_emb = kwargs.get(
+                                "position_embeddings", args[1] if len(args) > 1 else None
+                            )
+                            sa_in_box[l_cur] = (h_in.detach(), pos_emb)
+                        return _pre
+
+                    handles.append(
+                        layer_mod.self_attn.register_forward_pre_hook(
+                            make_sa_pre_seq(l_idx), with_kwargs=True
+                        )
+                    )
+
+                def make_attn_hook(l_cur: int):
+                    def _hook(mod, args, out):
+                        h = out[0] if isinstance(out, tuple) else out
+                        attn_delta_box[l_cur] = h[0, t].detach().float()
+                    return _hook
+
+                def make_pre_mlp(l_cur: int):
+                    def _pre(mod, args):
+                        pre_mlp_h_box[l_cur] = args[0][0, t].detach().float()
                     return _pre
 
+                def make_mlp_in(l_cur: int):
+                    def _pre(mod, args):
+                        mlp_in_box[l_cur] = args[0][0, t].detach().float()
+                    return _pre
+
+                def make_mlp_hook(l_cur: int):
+                    def _hook(mod, args, out):
+                        h = out[0] if isinstance(out, tuple) else out
+                        mlp_delta_box[l_cur] = h[0, t].detach().float()
+                    return _hook
+
+                handles.append(attn_mod.register_forward_hook(make_attn_hook(l_idx)))
                 handles.append(
-                    layer_mod.self_attn.register_forward_pre_hook(
-                        make_sa_pre_seq(l_idx), with_kwargs=True
+                    layer_mod.post_attention_layernorm.register_forward_pre_hook(
+                        make_pre_mlp(l_idx)
                     )
                 )
+                handles.append(layer_mod.mlp.register_forward_pre_hook(make_mlp_in(l_idx)))
+                handles.append(layer_mod.mlp.register_forward_hook(make_mlp_hook(l_idx)))
 
-            def make_attn_hook(l_cur: int):
-                def _hook(mod, args, out):
-                    h = out[0] if isinstance(out, tuple) else out
-                    attn_delta_box[l_cur] = h[0, t].detach().float()
-                return _hook
+            if self.final_norm_mod is not None:
+                def _final_pre(mod, args):
+                    final_in_box["h_final"] = args[0][0, t].detach().float()
+                handles.append(self.final_norm_mod.register_forward_pre_hook(_final_pre))
 
-            def make_pre_mlp(l_cur: int):
-                def _pre(mod, args):
-                    pre_mlp_h_box[l_cur] = args[0][0, t].detach().float()
-                return _pre
-
-            def make_mlp_in(l_cur: int):
-                def _pre(mod, args):
-                    mlp_in_box[l_cur] = args[0][0, t].detach().float()
-                return _pre
-
-            def make_mlp_hook(l_cur: int):
-                def _hook(mod, args, out):
-                    h = out[0] if isinstance(out, tuple) else out
-                    mlp_delta_box[l_cur] = h[0, t].detach().float()
-                return _hook
-
-            handles.append(attn_mod.register_forward_hook(make_attn_hook(l_idx)))
-            handles.append(
-                layer_mod.post_attention_layernorm.register_forward_pre_hook(
-                    make_pre_mlp(l_idx)
-                )
+            out = self.model(
+                input_ids=input_ids[:, : t + 1], output_hidden_states=True, use_cache=False
             )
-            handles.append(layer_mod.mlp.register_forward_pre_hook(make_mlp_in(l_idx)))
-            handles.append(layer_mod.mlp.register_forward_hook(make_mlp_hook(l_idx)))
-
-        if self.final_norm_mod is not None:
-            def _final_pre(mod, args):
-                final_in_box["h_final"] = args[0][0, t].detach().float()
-            handles.append(self.final_norm_mod.register_forward_pre_hook(_final_pre))
-
-        out = self.model(
-            input_ids=input_ids[:, : t + 1], output_hidden_states=True, use_cache=False
-        )
-        for h in handles:
-            h.remove()
+        finally:
+            for h in handles:
+                h.remove()
 
         all_hs = out.hidden_states
         h_final_t = final_in_box.get("h_final", all_hs[-1][0, t].float())
@@ -1169,8 +1171,10 @@ class DeltaNetStateScope:
             h_pre = self.layers[l19_ref].self_attn.register_forward_pre_hook(
                 _l19_pre, with_kwargs=True
             )
-            _ = self.model(input_ids=input_ids_1, use_cache=False)
-            h_pre.remove()
+            try:
+                _ = self.model(input_ids=input_ids_1, use_cache=False)
+            finally:
+                h_pre.remove()
             dh_l19_h04 = self._extract_gqa_head_write_vec(
                 sa_in_box=l19_sa_in_box,
                 layer_idx=l19_ref,
@@ -1249,102 +1253,102 @@ class DeltaNetStateScope:
         final_in_batch: Dict[str, torch.Tensor] = {}
 
         hooks = []
-        for l_i in active_dn_layers:
-            dn_mod = self.layers[l_i].linear_attn
-            d_v = int(dn_mod.head_v_dim)
-            n_vh = int(dn_mod.num_v_heads)
-            # Build per-arm head scale map for layer l_i
-            layer_arm_edits: List[Tuple[int, int, float]] = []
-            for b_idx, m in enumerate(arm_dn_maps):
-                for (ml, mh), sc in m.items():
-                    if ml == l_i and 0 <= mh < n_vh:
-                        layer_arm_edits.append((b_idx, mh, sc))
+        try:
+            for l_i in active_dn_layers:
+                dn_mod = self.layers[l_i].linear_attn
+                d_v = int(dn_mod.head_v_dim)
+                n_vh = int(dn_mod.num_v_heads)
+                # Build per-arm head scale map for layer l_i
+                layer_arm_edits: List[Tuple[int, int, float]] = []
+                for b_idx, m in enumerate(arm_dn_maps):
+                    for (ml, mh), sc in m.items():
+                        if ml == l_i and 0 <= mh < n_vh:
+                            layer_arm_edits.append((b_idx, mh, sc))
 
-            def make_dn_pre_batch(
-                lc: int, edits: List[Tuple[int, int, float]], dv: int
-            ):
-                def _pre(mod, args):
-                    z_in = args[0]
-                    if edits:
-                        z_in = z_in.clone()
-                        for b_i, h_k, sc_val in edits:
-                            z_in[b_i, t, h_k * dv : (h_k + 1) * dv] *= sc_val
-                    if return_l19_counterfactual and lc in (20, 21, 22):
-                        late_dn_out_in[lc] = z_in[:, t, :].detach().float()
-                    return (z_in,) + args[1:]
-                return _pre
+                def make_dn_pre_batch(
+                    lc: int, edits: List[Tuple[int, int, float]], dv: int
+                ):
+                    def _pre(mod, args):
+                        z_in = args[0]
+                        if edits:
+                            z_in = z_in.clone()
+                            for b_i, h_k, sc_val in edits:
+                                z_in[b_i, t, h_k * dv : (h_k + 1) * dv] *= sc_val
+                        if return_l19_counterfactual and lc in (20, 21, 22):
+                            late_dn_out_in[lc] = z_in[:, t, :].detach().float()
+                        return (z_in,) + args[1:]
+                    return _pre
 
-            hooks.append(
-                dn_mod.out_proj.register_forward_pre_hook(
-                    make_dn_pre_batch(l_i, layer_arm_edits, d_v)
+                hooks.append(
+                    dn_mod.out_proj.register_forward_pre_hook(
+                        make_dn_pre_batch(l_i, layer_arm_edits, d_v)
+                    )
                 )
-            )
 
-        def _l19_batch_hook(mod, args, out):
-            h_out = out[0] if isinstance(out, tuple) else out
-            h_cl = h_out.clone()
-            dh_cast = dh_l19_h04.to(h_cl.dtype)
-            for b_i, sc in enumerate(l19_scales):
-                if abs(sc - 1.0) > 1e-6:
-                    h_cl[b_i, t] = h_cl[b_i, t] + (sc - 1.0) * dh_cast
-            return (h_cl,) + out[1:] if isinstance(out, tuple) else h_cl
-
-        if hasattr(self.layers[l19_ref], "self_attn"):
-            hooks.append(self.layers[l19_ref].self_attn.register_forward_hook(_l19_batch_hook))
-
-        if dh_l23_coathook_proj is not None and hasattr(self.layers[l23_ref], "self_attn"):
-            def _l23_batch_hook(mod, args, out):
+            def _l19_batch_hook(mod, args, out):
                 h_out = out[0] if isinstance(out, tuple) else out
                 h_cl = h_out.clone()
-                dh23_cast = dh_l23_coathook_proj.to(h_cl.dtype)
-                for b_i, active_23 in enumerate(l23_coathook_active):
-                    if active_23:
-                        h_cl[b_i, t] = h_cl[b_i, t] + dh23_cast
+                dh_cast = dh_l19_h04.to(h_cl.dtype)
+                for b_i, sc in enumerate(l19_scales):
+                    if abs(sc - 1.0) > 1e-6:
+                        h_cl[b_i, t] = h_cl[b_i, t] + (sc - 1.0) * dh_cast
                 return (h_cl,) + out[1:] if isinstance(out, tuple) else h_cl
 
-            hooks.append(self.layers[l23_ref].self_attn.register_forward_hook(_l23_batch_hook))
+            if hasattr(self.layers[l19_ref], "self_attn"):
+                hooks.append(self.layers[l19_ref].self_attn.register_forward_hook(_l19_batch_hook))
 
-        l16_ref = min(16, self.n_layers - 1)
-        c998_ref = min(998, int(self.layers[l16_ref].mlp.down_proj.weight.shape[1]) - 1)
+            if dh_l23_coathook_proj is not None and hasattr(self.layers[l23_ref], "self_attn"):
+                def _l23_batch_hook(mod, args, out):
+                    h_out = out[0] if isinstance(out, tuple) else out
+                    h_cl = h_out.clone()
+                    dh23_cast = dh_l23_coathook_proj.to(h_cl.dtype)
+                    for b_i, active_23 in enumerate(l23_coathook_active):
+                        if active_23:
+                            h_cl[b_i, t] = h_cl[b_i, t] + dh23_cast
+                    return (h_cl,) + out[1:] if isinstance(out, tuple) else h_cl
 
-        def _l16_down_batch_pre(mod, args):
-            act_in = args[0].clone()
-            for b_i in range(n_arms):
-                c998_acts_batch[b_i] = float(act_in[b_i, t, c998_ref].item())
-                if abs(c0998_scales[b_i] - 1.0) > 1e-6:
-                    act_in[b_i, t, c998_ref] = act_in[b_i, t, c998_ref] * c0998_scales[b_i]
-            return (act_in,) + args[1:]
+                hooks.append(self.layers[l23_ref].self_attn.register_forward_hook(_l23_batch_hook))
 
-        hooks.append(
-            self.layers[l16_ref].mlp.down_proj.register_forward_pre_hook(_l16_down_batch_pre)
-        )
+            l16_ref = min(16, self.n_layers - 1)
+            c998_ref = min(998, int(self.layers[l16_ref].mlp.down_proj.weight.shape[1]) - 1)
 
-        # For arm 7 (hybrid_seam_synergy), also damp the companion SwiGLU arsonists when in bounds
-        companion_mlp_cols = [(18, 1261), (20, 1111), (22, 11), (23, 66)]
-        for ml_i, col_i in companion_mlp_cols:
-            if not (0 <= ml_i < self.n_layers):
-                continue
-            if not (0 <= col_i < int(self.layers[ml_i].mlp.down_proj.weight.shape[1])):
-                continue
-            def make_mlp_col_hook(ci: int):
-                def _m_pre(mod, args):
-                    act_in = args[0].clone()
-                    act_in[7, t, ci] = 0.0
-                    return (act_in,) + args[1:]
-                return _m_pre
+            def _l16_down_batch_pre(mod, args):
+                act_in = args[0].clone()
+                for b_i in range(n_arms):
+                    c998_acts_batch[b_i] = float(act_in[b_i, t, c998_ref].item())
+                    if abs(c0998_scales[b_i] - 1.0) > 1e-6:
+                        act_in[b_i, t, c998_ref] = act_in[b_i, t, c998_ref] * c0998_scales[b_i]
+                return (act_in,) + args[1:]
+
             hooks.append(
-                self.layers[ml_i].mlp.down_proj.register_forward_pre_hook(
-                    make_mlp_col_hook(col_i)
-                )
+                self.layers[l16_ref].mlp.down_proj.register_forward_pre_hook(_l16_down_batch_pre)
             )
 
-        if return_l19_counterfactual and self.final_norm_mod is not None:
-            def _fpre_b(mod, args):
-                final_in_batch["h"] = args[0][:, t, :].detach().float()
-            hooks.append(self.final_norm_mod.register_forward_pre_hook(_fpre_b))
+            # For arm 7 (hybrid_seam_synergy), also damp the companion SwiGLU arsonists when in bounds
+            companion_mlp_cols = [(18, 1261), (20, 1111), (22, 11), (23, 66)]
+            for ml_i, col_i in companion_mlp_cols:
+                if not (0 <= ml_i < self.n_layers):
+                    continue
+                if not (0 <= col_i < int(self.layers[ml_i].mlp.down_proj.weight.shape[1])):
+                    continue
+                def make_mlp_col_hook(ci: int):
+                    def _m_pre(mod, args):
+                        act_in = args[0].clone()
+                        act_in[7, t, ci] = 0.0
+                        return (act_in,) + args[1:]
+                    return _m_pre
+                hooks.append(
+                    self.layers[ml_i].mlp.down_proj.register_forward_pre_hook(
+                        make_mlp_col_hook(col_i)
+                    )
+                )
 
-        batch_ids = input_ids_1.expand(n_arms, -1).contiguous()
-        try:
+            if return_l19_counterfactual and self.final_norm_mod is not None:
+                def _fpre_b(mod, args):
+                    final_in_batch["h"] = args[0][:, t, :].detach().float()
+                hooks.append(self.final_norm_mod.register_forward_pre_hook(_fpre_b))
+
+            batch_ids = input_ids_1.expand(n_arms, -1).contiguous()
             out_b = self.model(input_ids=batch_ids, use_cache=False)
             logits_b = out_b.logits[:, t, :].float()
         finally:

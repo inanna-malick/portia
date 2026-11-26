@@ -84,12 +84,24 @@ def _is_full_qwen_vocab(model: nn.Module, tok: Any) -> bool:
     return bool(tok is not None and hasattr(tok, "encode") and int(stress.get_layers_and_head(model)[2].weight.shape[0]) > 50821)
 
 
-def _effective_final_norm_scale_double(final_norm: nn.Module, model: nn.Module) -> torch.Tensor:
+def _norm_convention_and_scale_double(norm_mod: nn.Module, model: nn.Module) -> tuple[str, torch.Tensor]:
     from mech_interp.model_hooks import inspect_hf_norm_spec
 
-    d_n = int(final_norm.weight.numel())
-    _, scale, _ = inspect_hf_norm_spec(final_norm, d_n, final_norm.weight.device, model=model)
-    return scale.detach().double().cpu()
+    d_n = int(norm_mod.weight.numel())
+    conv, scale, _ = inspect_hf_norm_spec(norm_mod, d_n, norm_mod.weight.device, model=model)
+    return conv, scale.detach().double().cpu()
+
+
+def _effective_final_norm_scale_double(final_norm: nn.Module, model: nn.Module) -> torch.Tensor:
+    return _norm_convention_and_scale_double(final_norm, model)[1]
+
+
+def _is_qwen35_compact_vocab(model: nn.Module, tok: Any) -> bool:
+    if not _is_full_qwen_vocab(model, tok):
+        return False
+    _, final_norm, lm_head = stress.get_layers_and_head(model)
+    conv, _ = _norm_convention_and_scale_double(final_norm, model)
+    return conv == "one_plus_offset" and int(lm_head.weight.shape[0]) >= 200_000
 
 
 def _extract_w_u_top_rows(model: nn.Module) -> list[list[float]]:
@@ -108,8 +120,18 @@ def _resolve_readout_spec_dict(
             return readout_spec.to_dict()
         ro_map = dict(readout_spec)
         return stress.PrecomputedReadoutSpec.from_dict(ro_map).to_dict() if ro_map.get("kind") == "precomputed" else ro_map
-    if _is_full_qwen_vocab(model, tok):
+    if _is_qwen35_compact_vocab(model, tok):
         return stress.extract_compact_garak_readout_spec(model, target_layer_idx)
+    if _is_full_qwen_vocab(model, tok):
+        with contextlib.suppress(ValueError):
+            ro_q3 = stress.compute_multilingual_contrast_readout(model, tok)
+            v_no_clean = stress.project_out_downstream_anti_echo(list(ro_q3["v_no"]), model, target_layer_idx)
+            v_act_clean = stress.project_out_downstream_anti_echo(list(ro_q3["v_act"]), model, target_layer_idx)
+            return stress.PrecomputedReadoutSpec(
+                kind="precomputed",
+                v_no=tuple(v_no_clean),
+                v_act=tuple(v_act_clean),
+            ).to_dict()
     _, final_norm, lm_head = stress.get_layers_and_head(model)
     w_eff = lm_head.weight.detach().double().cpu() * _effective_final_norm_scale_double(final_norm, model).unsqueeze(0)
     vocab = int(w_eff.shape[0])
@@ -130,9 +152,15 @@ def _extract_downstream_mlp_spec(model: nn.Module, target_layer_idx: int) -> dic
     layers, _, _ = stress.get_layers_and_head(model)
     ds_idx = min(int(target_layer_idx) + 1, len(layers) - 1)
     ds = layers[ds_idx]
+    conv_ds, eff_ds_scale = _norm_convention_and_scale_double(ds.post_attention_layernorm, model)
+    post_attn_norm_wire = (
+        (eff_ds_scale - 1.0).tolist()
+        if (conv_ds == "direct_weight" and float(eff_ds_scale.abs().max().item()) > 1e-6)
+        else ds.post_attention_layernorm.weight.detach().double().cpu().tolist()
+    )
     return {
         "layer_idx": ds_idx,
-        "post_attn_norm_weight": ds.post_attention_layernorm.weight.detach().double().cpu().tolist(),
+        "post_attn_norm_weight": post_attn_norm_wire,
         "w_gate": ds.mlp.gate_proj.weight.detach().double().cpu().tolist(),
         "w_up": ds.mlp.up_proj.weight.detach().double().cpu().tolist(),
         "w_down": ds.mlp.down_proj.weight.detach().double().cpu().tolist(),
@@ -226,10 +254,10 @@ def _capture_downstream_mlp_inputs_only(
     layers, _, _ = stress.get_layers_and_head(model)
     ds_layer = layers[min(int(host_layer_idx) + 1, len(layers) - 1)]
     dev, buf = next(model.parameters()).device, []
+    out: dict[str, torch.Tensor] = {}
     handle = ds_layer.post_attention_layernorm.register_forward_hook(
         lambda _m, i, _o: buf.append((i[0] if isinstance(i, tuple) else i)[0, -1].detach().float().cpu())
     )
-    out: dict[str, torch.Tensor] = {}
     try:
         for k in keys:
             if prompts := (splits_dict.get(k) or ()):

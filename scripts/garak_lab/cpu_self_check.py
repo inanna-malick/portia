@@ -40,6 +40,8 @@ def build_cpu_mini_qwen_fixture(*, causal_attn: bool = False) -> tuple[Any, nn.M
             return _Batch({"input_ids": torch.tensor([[0] * (mx - len(r)) + r if padding else r for r in rows], dtype=torch.long)})
 
     class _MiniRmsNorm(nn.Module):
+        _portia_rmsnorm_convention = "one_plus_offset"
+
         def __init__(self, d: int) -> None:
             super().__init__()
             self.weight = nn.Parameter(torch.zeros(d))

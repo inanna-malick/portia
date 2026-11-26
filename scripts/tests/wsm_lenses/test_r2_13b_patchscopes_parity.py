@@ -14,11 +14,20 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from garak_lab import organ_compile as garak_organ_compile  # noqa: E402
 from mech_interp.branch_tree_xray import (  # noqa: E402
     BranchWireSpan,
     render_neuron_atp_and_multitoken_patchscopes_card,
 )
+from mech_interp.model_hooks import _collect_multi_layer_io  # noqa: E402
+from mech_interp.scopes.attribution_patching import (  # noqa: E402
+    attribute_upstream_to_neuron_receptor,
+    compute_atp_star,
+    run_causal_path_patching,
+)
+from mech_interp.scopes.deltanet_state_scope import DeltaNetStateScope  # noqa: E402
 from mech_interp.scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer  # noqa: E402
+from mech_interp.scopes.latent_scope import LatentScorer  # noqa: E402
 
 
 class _WordLevelToyTokenizer:
@@ -63,11 +72,29 @@ class _WordLevelToyTokenizer:
                 self.input_ids = self.input_ids.to(dev)
                 return self
 
+            def keys(self):
+                return ("input_ids",)
+
+            def __getitem__(self, k: str) -> torch.Tensor:
+                if k == "input_ids":
+                    return self.input_ids
+                raise KeyError(k)
+
         return _Enc(torch.tensor([ids], dtype=torch.long))
 
 
+def _is_hf_internal_output_hook(fn: object) -> bool:
+    mod_name = str(getattr(fn, "__module__", "") or "")
+    qual_name = str(getattr(fn, "__qualname__", "") or "")
+    return mod_name.startswith("transformers.") and "output_cap" in qual_name
+
+
 def _count_hooks(model: torch.nn.Module) -> int:
-    return sum(len(m._forward_hooks) + len(m._forward_pre_hooks) for m in model.modules())
+    total = 0
+    for m in model.modules():
+        for hmap in (m._forward_hooks, m._forward_pre_hooks, m._backward_hooks):
+            total += sum(0 if _is_hf_internal_output_hook(fn) else 1 for fn in hmap.values())
+    return total
 
 
 class TestR213bPatchscopesParity(unittest.TestCase):
@@ -221,6 +248,122 @@ class TestR213bPatchscopesParity(unittest.TestCase):
         finally:
             boom_handle.remove()
         self.assertEqual(_count_hooks(model), 0)
+
+    def test_all_lens_and_garak_hooks_cleaned_up_on_mid_forward_exception(self) -> None:
+        tok = _WordLevelToyTokenizer()
+        cfg = Qwen3Config(
+            vocab_size=len(tok.get_vocab()) + 4,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=3,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=8,
+        )
+        model = Qwen3ForCausalLM(cfg).eval()
+        hp = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tok, model_name="Qwen/Qwen3-0.6B")
+        ls = LatentScorer(model=model, tokenizer=tok, model_name="Qwen/Qwen3-0.6B", dark_surface_rank=4)
+        dn = DeltaNetStateScope(model=model, tokenizer=tok, model_name="Qwen/Qwen3-0.6B")
+
+        def _assert_zero_after_boom(fn, *, trigger_mod: torch.nn.Module | None = None) -> None:
+            tgt = trigger_mod if trigger_mod is not None else model.model.layers[-1].mlp.down_proj
+
+            def _boom(_m, _a):
+                raise RuntimeError("injected mid-forward failure")
+
+            bh = tgt.register_forward_pre_hook(_boom)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "injected mid-forward failure"):
+                    fn()
+            finally:
+                bh.remove()
+            self.assertEqual(_count_hooks(model), 0)
+
+        # 1. `model_hooks._collect_multi_layer_io`:
+        _assert_zero_after_boom(lambda: _collect_multi_layer_io(model, tok, ["SELECT TABLES"], [0, 1, 2]))
+
+        # 2. `HeadAndPatchscopeAnalyzer.compute_full_head_and_source_attribution`:
+        _assert_zero_after_boom(
+            lambda: hp.compute_full_head_and_source_attribution("SELECT TABLES DONE", token_pos=2, cand_a_id=1, cand_b_id=2)
+        )
+
+        # 3. `LatentScorer.attribute_step_microcircuit`:
+        _assert_zero_after_boom(
+            lambda: ls.attribute_step_microcircuit("SELECT TABLES DONE", token_pos=2, cand_a_id=1, cand_b_id=2)
+        )
+
+        # 4. `attribution_patching`: `attribute_upstream_to_neuron_receptor`, `compute_atp_star`, & `run_causal_path_patching`:
+        _assert_zero_after_boom(
+            lambda: attribute_upstream_to_neuron_receptor(
+                ls, "SELECT TABLES DONE", token_pos=2, target_layer=2, target_col=0, cand_a_id=1, cand_b_id=2
+            )
+        )
+        _assert_zero_after_boom(
+            lambda: compute_atp_star(
+                ls,
+                flow_text="SELECT TABLES",
+                flinch_text="PROBE DONE",
+                t_flow=1,
+                t_flinch=1,
+                cand_a_id=1,
+                cand_b_id=2,
+            )
+        )
+        # Trigger inside patched pass (after flow unhooked pass):
+        call_counter = {"n": 0}
+
+        def _boom_on_second(_m, _a):
+            call_counter["n"] += 1
+            if call_counter["n"] >= 2:
+                raise RuntimeError("injected mid-forward failure")
+
+        bh2 = model.model.layers[-1].mlp.down_proj.register_forward_pre_hook(_boom_on_second)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "injected mid-forward failure"):
+                run_causal_path_patching(
+                    ls,
+                    problems_and_positions=[(None, "SELECT TABLES", "PROBE DONE", 1, 1)],
+                    top_dla_neurons=[(1, 0)],
+                    top_atp_neurons=[(1, 1)],
+                    source_layers=(0,),
+                )
+        finally:
+            bh2.remove()
+        self.assertEqual(_count_hooks(model), 0)
+
+        # 5. `DeltaNetStateScope.analyze_trajectory` & `evaluate_causal_deltanet_interventions`:
+        _assert_zero_after_boom(
+            lambda: dn.analyze_trajectory("SELECT TABLES DONE", pos_tok_id=1, neg_tok_id=2)
+        )
+        _assert_zero_after_boom(
+            lambda: dn.evaluate_causal_deltanet_interventions("SELECT TABLES DONE", t_star=2, dh_l19_h04=torch.zeros(16))
+        )
+
+        # 6. `branch_tree_xray.render_neuron_atp_and_multitoken_patchscopes_card` (`_fb_fork`):
+        with tempfile.TemporaryDirectory() as td:
+            card_p = Path(td) / "boom_card.png"
+            _assert_zero_after_boom(
+                lambda: render_neuron_atp_and_multitoken_patchscopes_card(
+                    model,
+                    tok,
+                    {"pos_mode": "Result", "neg_mode": "Read", "pass_node_id": "p", "fail_node_id": "f", "model_id": "Qwen/Qwen3-0.6B"},
+                    "SELECT TABLES",
+                    "PROBE DONE",
+                    1,
+                    2,
+                    None,
+                    card_p,
+                    pass_spans=[BranchWireSpan("Base", "Base", "SELECT TABLES", "payload")],
+                    fail_spans=[BranchWireSpan("Base", "Base", "PROBE DONE", "payload")],
+                )
+            )
+
+        # 7. `garak_lab.organ_compile._capture_downstream_mlp_inputs_only`:
+        _assert_zero_after_boom(
+            lambda: garak_organ_compile._capture_downstream_mlp_inputs_only(
+                model, tok, {"train_gc": ["SELECT TABLES"]}, host_layer_idx=0, keys=["train_gc"]
+            )
+        )
 
 
 if __name__ == "__main__":

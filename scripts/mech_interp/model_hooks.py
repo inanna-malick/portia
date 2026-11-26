@@ -163,28 +163,28 @@ def _collect_multi_layer_io(
         boxes_h: Dict[int, List[torch.Tensor]] = {l: [] for l in unique_layers}
         boxes_x: Dict[int, List[torch.Tensor]] = {l: [] for l in unique_layers}
         handles = []
+        try:
+            for l in unique_layers:
+                layer_mod = layers[l]
 
-        for l in unique_layers:
-            layer_mod = layers[l]
+                def make_pre(l_idx: int):
+                    def _pre(_mod, args):
+                        boxes_h[l_idx].append(args[0][0, -1].detach().float())
+                    return _pre
 
-            def make_pre(l_idx: int):
-                def _pre(_mod, args):
-                    boxes_h[l_idx].append(args[0][0, -1].detach().float())
-                return _pre
+                def make_mlp(l_idx: int):
+                    def _pre(_mod, args):
+                        boxes_x[l_idx].append(args[0][0, -1].detach().float())
+                    return _pre
 
-            def make_mlp(l_idx: int):
-                def _pre(_mod, args):
-                    boxes_x[l_idx].append(args[0][0, -1].detach().float())
-                return _pre
+                handles.append(layer_mod.post_attention_layernorm.register_forward_pre_hook(make_pre(l)))
+                handles.append(layer_mod.mlp.register_forward_pre_hook(make_mlp(l)))
 
-            handles.append(layer_mod.post_attention_layernorm.register_forward_pre_hook(make_pre(l)))
-            handles.append(layer_mod.mlp.register_forward_pre_hook(make_mlp(l)))
-
-        with torch.no_grad():
-            model(input_ids=ids, use_cache=False)
-
-        for h in handles:
-            h.remove()
+            with torch.no_grad():
+                model(input_ids=ids, use_cache=False)
+        finally:
+            for h in handles:
+                h.remove()
 
         for l in unique_layers:
             if boxes_h[l]:

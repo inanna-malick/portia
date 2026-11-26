@@ -1277,43 +1277,46 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         pre_mlp: Dict[int, torch.Tensor] = {}
         mlp_acts: Dict[int, torch.Tensor] = {}
         handles = []
-        for li, blk in enumerate(layers):
-            def _mk_in(i: int):
-                return lambda _m, args: pre_in.__setitem__(i, args[0])
+        handles = []
+        try:
+            for li, blk in enumerate(layers):
+                def _mk_in(i: int):
+                    return lambda _m, args: pre_in.__setitem__(i, args[0])
 
-            def _mk_pm(i: int):
-                def _h(_m, args):
-                    t = args[0]
-                    t.retain_grad()
-                    pre_mlp[i] = t
-                return _h
+                def _mk_pm(i: int):
+                    def _h(_m, args):
+                        t = args[0]
+                        t.retain_grad()
+                        pre_mlp[i] = t
+                    return _h
 
-            def _mk_dn(i: int):
-                def _h(_m, args):
-                    a = args[0]
-                    a.retain_grad()
-                    mlp_acts[i] = a
-                return _h
+                def _mk_dn(i: int):
+                    def _h(_m, args):
+                        a = args[0]
+                        a.retain_grad()
+                        mlp_acts[i] = a
+                    return _h
 
-            handles.append(blk.input_layernorm.register_forward_pre_hook(_mk_in(li)))
-            handles.append(blk.post_attention_layernorm.register_forward_pre_hook(_mk_pm(li)))
-            handles.append(blk.mlp.down_proj.register_forward_pre_hook(_mk_dn(li)))
+                handles.append(blk.input_layernorm.register_forward_pre_hook(_mk_in(li)))
+                handles.append(blk.post_attention_layernorm.register_forward_pre_hook(_mk_pm(li)))
+                handles.append(blk.mlp.down_proj.register_forward_pre_hook(_mk_dn(li)))
 
-        model.zero_grad(set_to_none=True)
-        if cache_ok and tok_spans:
-            _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
-            cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
-            logits = model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1).logits[0, -1].float()
-        else:
-            all_ids_f = [tid for _, _, s_ids in tok_spans for tid in s_ids]
-            full_ids_t = torch.tensor([all_ids_f], device=device)
-            logits = _run_token_sliced_mlp_fallback(
-                model, mounter, arm_manifest, tok_spans, input_ids=full_ids_t, logits_to_keep=1
-            ).logits[0, -1].float()
-        metric = logits[pos_tok_id] - logits[neg_tok_id]
-        metric.backward()
-        for h in handles:
-            h.remove()
+            model.zero_grad(set_to_none=True)
+            if cache_ok and tok_spans:
+                _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
+                cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
+                logits = model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1).logits[0, -1].float()
+            else:
+                all_ids_f = [tid for _, _, s_ids in tok_spans for tid in s_ids]
+                full_ids_t = torch.tensor([all_ids_f], device=device)
+                logits = _run_token_sliced_mlp_fallback(
+                    model, mounter, arm_manifest, tok_spans, input_ids=full_ids_t, logits_to_keep=1
+                ).logits[0, -1].float()
+            metric = logits[pos_tok_id] - logits[neg_tok_id]
+            metric.backward()
+        finally:
+            for h in handles:
+                h.remove()
         d_a = [(pre_mlp[i][0, -1] - pre_in[i][0, -1]).detach().float().cpu() for i in range(n_layers)]
         g_a = [pre_mlp[i].grad[0, -1].detach().float().cpu() for i in range(n_layers)]
         a_m = []
@@ -1342,26 +1345,28 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         past_h, cache_ok = _prefill_history_no_grad(mounter, arm_manifest, tok_spans[:-1])
         box: Dict[int, torch.Tensor] = {}
         hks = []
-        for li, blk in enumerate(layers):
-            def _mk(i: int):
-                def _fn(_m, _a, out):
-                    t = out[0] if isinstance(out, tuple) else out
-                    box[i] = t[0, -1].detach().clone()
-                return _fn
-            hks.append(blk.register_forward_hook(_mk(li)))
-        with torch.no_grad():
-            if cache_ok and tok_spans:
-                _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
-                cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
-                model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1)
-            else:
-                all_ids_c = [tid for _, _, s_ids in tok_spans for tid in s_ids]
-                full_ids_c = torch.tensor([all_ids_c], device=device)
-                _run_token_sliced_mlp_fallback(
-                    model, mounter, arm_manifest, tok_spans, input_ids=full_ids_c, logits_to_keep=1
-                )
-        for h in hks:
-            h.remove()
+        try:
+            for li, blk in enumerate(layers):
+                def _mk(i: int):
+                    def _fn(_m, _a, out):
+                        t = out[0] if isinstance(out, tuple) else out
+                        box[i] = t[0, -1].detach().clone()
+                    return _fn
+                hks.append(blk.register_forward_hook(_mk(li)))
+            with torch.no_grad():
+                if cache_ok and tok_spans:
+                    _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
+                    cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
+                    model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1)
+                else:
+                    all_ids_c = [tid for _, _, s_ids in tok_spans for tid in s_ids]
+                    full_ids_c = torch.tensor([all_ids_c], device=device)
+                    _run_token_sliced_mlp_fallback(
+                        model, mounter, arm_manifest, tok_spans, input_ids=full_ids_c, logits_to_keep=1
+                    )
+        finally:
+            for h in hks:
+                h.remove()
         return box
 
     with CartridgeBankMounter(model, manifest) as mounter:

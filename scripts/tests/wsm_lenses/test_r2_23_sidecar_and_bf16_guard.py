@@ -95,6 +95,33 @@ class TestR223SidecarAndBf16Guard(unittest.TestCase):
                     ),
                 )
 
+            # Unbound preloaded_bundle OMITTING `activations_safetensors` AND `_opened_sidecar_bytes_sha256` must ALSO be rejected!
+            with self.assertRaisesRegex(ValueError, "_opened_sidecar_bytes_sha256"):
+                compile_fisher_cartridge_from_captures(
+                    cap_ok,
+                    preloaded_bundle=(
+                        {"model_family": "Qwen/Qwen3-1.7B"},
+                        tensors_ok,
+                    ),
+                )
+
+            # Forged/tampered preloaded_bundle where `tensors` was mutated in-memory after `load_capture_bundle` must be rejected!
+            tampered_tensors = {k: v.clone() for k, v in tensors_ok.items()}
+            tampered_tensors["activations.1"][0, 0] += 99.0
+            with self.assertRaisesRegex(ValueError, "digest|mismatch"):
+                compile_fisher_cartridge_from_captures(
+                    cap_ok,
+                    preloaded_bundle=(dict(meta_ok), tampered_tensors),
+                )
+
+            # Forged `_opened_sidecar_bytes_sha256` without `_opened_tensors_content_sha256` + tampered arrays must also fail against disk sidecar:
+            forged_meta = {"model_family": "Qwen/Qwen3-1.7B", "_opened_sidecar_bytes_sha256": true_sha}
+            with self.assertRaisesRegex(ValueError, "do not match|mismatch"):
+                compile_fisher_cartridge_from_captures(
+                    cap_ok,
+                    preloaded_bundle=(forged_meta, tampered_tensors),
+                )
+
     def test_full_column_bf16_guard_catches_second_column_leak_and_verifies_pos0_and_unhooked_model(self) -> None:
         d = 8
         X = torch.ones((3, d), dtype=torch.float32)
@@ -161,6 +188,85 @@ class TestR223SidecarAndBf16Guard(unittest.TestCase):
                 neg_indices_by_bank={"OrientTrunk": [0, 1, 2]},
                 max_neg_bf16_write_l2=1e-3,
             )
+
+        # `probe_token_ids=None` MUST NOT stamp `unhooked_forward_verified = True` even when `model` is passed:
+        receipt_no_probe = verify_deployed_bf16_bank_guard(
+            {"OrientTrunk": {"1": [entry_shut]}},
+            {"activations.1": X},
+            model=q3,
+            probe_token_ids=None,
+        )
+        self.assertFalse(receipt_no_probe["unhooked_forward_verified"])
+        self.assertFalse(receipt_no_probe["banks"]["OrientTrunk"]["1"]["pos0_checked"])
+
+        # Mounted check MUST genuinely mount `banks_out` onto `q3` (detecting `NaN` in `w_down` that unmounted `q3` would miss,
+        # and restoring `q3` MLP weights bit-exact on exit!):
+        orig_gate_w = q3.model.layers[1].mlp.gate_proj.weight.detach().clone()
+        entry_nan = {
+            "slot_lo": 16,
+            "slot_hi": 18,
+            "w_gate": [[5.0] * d, [5.0] * d],
+            "w_up": [[2.0] * d, [2.0] * d],
+            "w_down": [[float("nan"), 0.0] for _ in range(d)],
+        }
+        with self.assertRaisesRegex(ValueError, "Non-finite logits"):
+            verify_deployed_bf16_bank_guard(
+                {"OrientTrunk": {"1": [entry_nan]}},
+                {"activations.1": X},
+                model=q3,
+                probe_token_ids=[2, 4, 6],
+            )
+        self.assertEqual(tuple(q3.model.layers[1].mlp.gate_proj.weight.shape), tuple(orig_gate_w.shape))
+        self.assertTrue(torch.equal(q3.model.layers[1].mlp.gate_proj.weight, orig_gate_w))
+
+        # `effective_activations_by_bank` (`X_all_eff`) must be used for `OrientTrunk` instead of raw `activations.1`:
+        X_eff_override = -torch.ones((3, d), dtype=torch.float32)  # flips `wg_col0 = [-15]*d` to +120.0!
+        receipt_eff = verify_deployed_bf16_bank_guard(
+            {"OrientTrunk": {"1": [entry_shut]}},
+            {"activations.1": X},
+            effective_activations_by_bank={"OrientTrunk": {"1": X_eff_override}},
+        )
+        self.assertAlmostEqual(
+            receipt_eff["banks"]["OrientTrunk"]["1"]["all_rows"]["gate_min"],
+            120.0,
+            places=2,
+        )
+
+    def test_multi_subcone_k_ge_2_union_gate_min_and_intra_entry_column_min(self) -> None:
+        d = 4
+        # Sub-cone 0 fires along +e_0 and shuts along +e_1; sub-cone 1 fires along +e_1 and shuts along +e_0:
+        X_pos = torch.tensor(
+            [
+                [1.0, 0.0, 0.0, 0.0],  # belongs to sub-cone 0
+                [0.0, 1.0, 0.0, 0.0],  # belongs to sub-cone 1
+            ],
+            dtype=torch.float32,
+        )
+        sub0 = {
+            "slot_lo": 16,
+            "slot_hi": 18,
+            "w_gate": [[4.5, -7.5, 0.0, 0.0], [4.25, -7.5, 0.0, 0.0]],
+            "w_up": [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+            "w_down": [[0.5, 0.5] for _ in range(d)],
+        }
+        sub1 = {
+            "slot_lo": 18,
+            "slot_hi": 20,
+            "w_gate": [[-7.0, 4.75, 0.0, 0.0], [-7.0, 4.5, 0.0, 0.0]],
+            "w_up": [[0.0, 1.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
+            "w_down": [[0.5, 0.5] for _ in range(d)],
+        }
+        stats = evaluate_slot_entries_on_rows(X_pos, [sub0, sub1])
+        # Row 0: max(min(4.5, 4.25), min(-7.0, -7.0)) = 4.25
+        # Row 1: max(min(-7.5, -7.5), min(4.75, 4.5)) = 4.50
+        # Union min across rows = min(4.25, 4.50) = +4.25 (NOT -7.5!)
+        self.assertAlmostEqual(stats["gate_min"], 4.25, places=4)
+        self.assertAlmostEqual(stats["bf16_all_columns_gate_min"], 4.25, places=2)
+
+        # If column 1 of sub-cone 0 drops to -3.0, row 0's full-column active entry min drops to -3.0:
+        sub0_col1_weak = dict(sub0, w_gate=[[4.5, -7.5, 0.0, 0.0], [-3.0, -7.5, 0.0, 0.0]])
+        stats_weak = evaluate_slot_entries_on_rows(X_pos, [sub0_col1_weak, sub1])
+        self.assertAlmostEqual(stats_weak["gate_min"], -3.0, places=4)
 
     def test_family_norm_resolution_v2_plan_schema_and_sibling_pair_g_pair_helper(self) -> None:
         geom = {"norm_weight": [0.5, 1.5, 2.0, 0.25]}

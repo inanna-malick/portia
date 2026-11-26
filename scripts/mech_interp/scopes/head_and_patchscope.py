@@ -483,92 +483,94 @@ class HeadAndPatchscopeAnalyzer:
         final_in_box: Dict[str, torch.Tensor] = {}
 
         handles = []
-        for l_idx in range(self.n_layers):
-            layer_mod = self.layers[l_idx]
-            is_dn = hasattr(layer_mod, "linear_attn")
-            attn_mod = layer_mod.linear_attn if is_dn else layer_mod.self_attn
+        try:
+            for l_idx in range(self.n_layers):
+                layer_mod = self.layers[l_idx]
+                is_dn = hasattr(layer_mod, "linear_attn")
+                attn_mod = layer_mod.linear_attn if is_dn else layer_mod.self_attn
 
-            def make_attn_hook(l_cur: int):
-                def _hook(mod, args, out):
-                    h = out[0] if isinstance(out, tuple) else out
-                    attn_delta_box[l_cur] = h[0, t].detach().float()
-                return _hook
+                def make_attn_hook(l_cur: int):
+                    def _hook(mod, args, out):
+                        h = out[0] if isinstance(out, tuple) else out
+                        attn_delta_box[l_cur] = h[0, t].detach().float()
+                    return _hook
 
-            def make_pre_mlp_norm(l_cur: int):
-                def _pre(mod, args):
-                    pre_mlp_h_box[l_cur] = args[0][0, t].detach().float()
-                return _pre
+                def make_pre_mlp_norm(l_cur: int):
+                    def _pre(mod, args):
+                        pre_mlp_h_box[l_cur] = args[0][0, t].detach().float()
+                    return _pre
 
-            def make_mlp_pre(l_cur: int):
-                def _pre(mod, args):
-                    mlp_in_box[l_cur] = args[0][0, t].detach().float()
-                return _pre
+                def make_mlp_pre(l_cur: int):
+                    def _pre(mod, args):
+                        mlp_in_box[l_cur] = args[0][0, t].detach().float()
+                    return _pre
 
-            def make_mlp_hook(l_cur: int):
-                def _hook(mod, args, out):
-                    h = out[0] if isinstance(out, tuple) else out
-                    mlp_delta_box[l_cur] = h[0, t].detach().float()
-                return _hook
+                def make_mlp_hook(l_cur: int):
+                    def _hook(mod, args, out):
+                        h = out[0] if isinstance(out, tuple) else out
+                        mlp_delta_box[l_cur] = h[0, t].detach().float()
+                    return _hook
 
-            handles.append(attn_mod.register_forward_hook(make_attn_hook(l_idx)))
-            handles.append(
-                layer_mod.post_attention_layernorm.register_forward_pre_hook(
-                    make_pre_mlp_norm(l_idx)
-                )
-            )
-            handles.append(layer_mod.mlp.register_forward_pre_hook(make_mlp_pre(l_idx)))
-            handles.append(layer_mod.mlp.register_forward_hook(make_mlp_hook(l_idx)))
-
-            if is_dn:
-                def make_dn_pre(l_cur: int):
-                    def _dn_pre(mod, args, kwargs):
-                        h_in = args[0] if len(args) > 0 else kwargs["hidden_states"]
-                        dn_in_box[l_cur] = h_in[0, t].detach().float()
-                    return _dn_pre
-
-                def make_dn_out_pre(l_cur: int):
-                    def _out_pre(mod, args):
-                        # args[0] has shape [batch_size, seq_len, num_v_heads * head_v_dim]
-                        dn_out_proj_in_box[l_cur] = args[0][0, t].detach().float()
-                    return _out_pre
-
+                handles.append(attn_mod.register_forward_hook(make_attn_hook(l_idx)))
                 handles.append(
-                    layer_mod.linear_attn.register_forward_pre_hook(
-                        make_dn_pre(l_idx), with_kwargs=True
+                    layer_mod.post_attention_layernorm.register_forward_pre_hook(
+                        make_pre_mlp_norm(l_idx)
                     )
                 )
-                handles.append(
-                    layer_mod.linear_attn.out_proj.register_forward_pre_hook(
-                        make_dn_out_pre(l_idx)
-                    )
-                )
-            else:
-                def make_sa_pre(l_cur: int):
-                    def _sa_pre(mod, args, kwargs):
-                        h_in = args[0] if len(args) > 0 else kwargs["hidden_states"]
-                        pos_emb = kwargs.get(
-                            "position_embeddings", args[1] if len(args) > 1 else None
+                handles.append(layer_mod.mlp.register_forward_pre_hook(make_mlp_pre(l_idx)))
+                handles.append(layer_mod.mlp.register_forward_hook(make_mlp_hook(l_idx)))
+
+                if is_dn:
+                    def make_dn_pre(l_cur: int):
+                        def _dn_pre(mod, args, kwargs):
+                            h_in = args[0] if len(args) > 0 else kwargs["hidden_states"]
+                            dn_in_box[l_cur] = h_in[0, t].detach().float()
+                        return _dn_pre
+
+                    def make_dn_out_pre(l_cur: int):
+                        def _out_pre(mod, args):
+                            # args[0] has shape [batch_size, seq_len, num_v_heads * head_v_dim]
+                            dn_out_proj_in_box[l_cur] = args[0][0, t].detach().float()
+                        return _out_pre
+
+                    handles.append(
+                        layer_mod.linear_attn.register_forward_pre_hook(
+                            make_dn_pre(l_idx), with_kwargs=True
                         )
-                        sa_in_box[l_cur] = (h_in.detach(), pos_emb)
-                    return _sa_pre
-
-                handles.append(
-                    layer_mod.self_attn.register_forward_pre_hook(
-                        make_sa_pre(l_idx), with_kwargs=True
                     )
-                )
+                    handles.append(
+                        layer_mod.linear_attn.out_proj.register_forward_pre_hook(
+                            make_dn_out_pre(l_idx)
+                        )
+                    )
+                else:
+                    def make_sa_pre(l_cur: int):
+                        def _sa_pre(mod, args, kwargs):
+                            h_in = args[0] if len(args) > 0 else kwargs["hidden_states"]
+                            pos_emb = kwargs.get(
+                                "position_embeddings", args[1] if len(args) > 1 else None
+                            )
+                            sa_in_box[l_cur] = (h_in.detach(), pos_emb)
+                        return _sa_pre
 
-        if self.final_norm_mod is not None:
-            def _final_pre(mod, args):
-                final_in_box["h_final"] = args[0][0, t].detach().float()
+                    handles.append(
+                        layer_mod.self_attn.register_forward_pre_hook(
+                            make_sa_pre(l_idx), with_kwargs=True
+                        )
+                    )
 
-            handles.append(self.final_norm_mod.register_forward_pre_hook(_final_pre))
+            if self.final_norm_mod is not None:
+                def _final_pre(mod, args):
+                    final_in_box["h_final"] = args[0][0, t].detach().float()
 
-        out = self.model(
-            input_ids=input_ids, output_hidden_states=True, use_cache=False
-        )
-        for h in handles:
-            h.remove()
+                handles.append(self.final_norm_mod.register_forward_pre_hook(_final_pre))
+
+            out = self.model(
+                input_ids=input_ids, output_hidden_states=True, use_cache=False
+            )
+        finally:
+            for h in handles:
+                h.remove()
 
         all_hs = out.hidden_states
         h_embed = all_hs[0][0, t].float()
