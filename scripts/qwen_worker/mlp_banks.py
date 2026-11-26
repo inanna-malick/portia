@@ -1,6 +1,8 @@
-"""Intra-layer SwiGLU MLP slot widening, dynamic bank swapping, and MPS -> CPU fallback."""
+"""Intra-layer SwiGLU MLP slot widening, dynamic bank swapping, branchless register mux gating, and MPS -> CPU fallback."""
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
+import contextlib
 from typing import Any
 
 from worker_common.banks import (
@@ -18,6 +20,25 @@ from worker_common.banks import (
 )
 from worker_common.checkpoint import unwrap_text_backbone as _unwrap_language_model
 from worker_common.grammar import _is_unconstrained_grammar_spec
+
+BIG_MUX_GATE: float = float(2**40)
+
+
+def relu_bank_gate(
+    flag: Any,
+    v: Any,
+    *,
+    torch_mod: Any = None,
+    big: float = BIG_MUX_GATE,
+) -> Any:
+    """Branchless piecewise-linear bank gate `relu(v + BIG*(flag - 1)) - relu(-v + BIG*(flag - 1))` (`BIG = 2**40`)."""
+    t_mod = torch_mod
+    if t_mod is None:
+        import torch as t_mod
+    f_nn = t_mod.nn.functional
+    vf = v.float()
+    shift = float(big) * (flag.to(device=vf.device, dtype=t_mod.float32) - 1.0)
+    return (f_nn.relu(vf + shift) - f_nn.relu(-vf + shift)).to(dtype=v.dtype)
 
 
 class _MlpBankAndDeviceMixin:
@@ -72,26 +93,36 @@ class _MlpBankAndDeviceMixin:
             self._fallback_mps_to_cpu()
             self._widen_mlp_layers_once(base_m, added_slots)
 
-    def _load_and_widen_cartridge_bundle(self, raw_bundle: dict[str, Any]) -> None:
+    def _stage_validated_bundle_maps(
+        self, raw_bundle: dict[str, Any]
+    ) -> tuple[
+        dict[str, dict[str, list[dict[str, Any]]]],
+        dict[str, list[dict[str, Any]]],
+        dict[str, Any],
+        set[int],
+        int,
+    ]:
         validate_bundle_tensors(
             {**raw_bundle, "widened_slots": raw_bundle.get("widened_slots", 128)},
             d_model=self.d_model,
             base_m=self.base_intermediate_size,
             num_layers=len(_unwrap_language_model(self.model).layers),
         )
-        self.permanent_static_layers = getattr(self, "permanent_static_layers", {})
-        self.manifest_mode_grammars = getattr(self, "manifest_mode_grammars", {})
+        new_cartridges: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        new_perm_static: dict[str, list[dict[str, Any]]] = {}
+        new_mode_grammars: dict[str, Any] = {}
+        new_mod_layers: set[int] = set()
         max_hi = self.base_intermediate_size
         layer_items = [
-            (self.cartridges.setdefault(canonical_manifest_bank(b), {}), l, d)
+            (new_cartridges.setdefault(canonical_manifest_bank(b), {}), l, d)
             for b, l, d in self._iter_bundle_layers(raw_bundle)
         ] + [
-            (self.permanent_static_layers, l, d)
+            (new_perm_static, l, d)
             for l, d in raw_bundle.get("permanent_static", {}).items()
             if _is_canonical_layer_key(l)
         ]
         for target_map, lkey, slot_data in layer_items:
-            self.modified_layers.add(int(lkey))
+            new_mod_layers.add(int(lkey))
             entries = list(slot_data if isinstance(slot_data, list) else [slot_data])
             target_map.setdefault(str(int(lkey)), []).extend(entries)
             max_hi = max([max_hi] + [int(e["slot_hi"]) for e in entries if isinstance(e, dict) and "slot_hi" in e])
@@ -99,10 +130,25 @@ class _MlpBankAndDeviceMixin:
         if isinstance(mode_grammars, dict):
             for mkey, gspec in mode_grammars.items():
                 norm_bkey = normalize_bank_key(mkey)
-                self.manifest_mode_grammars[norm_bkey] = gspec
+                new_mode_grammars[norm_bkey] = gspec
                 short_key = norm_bkey.split(":", 1)[1] if norm_bkey.startswith("ModePayload:") else str(mkey).strip()
-                self.manifest_mode_grammars[short_key] = gspec
-        if max_hi > self.base_intermediate_size:
+                new_mode_grammars[short_key] = gspec
+        return new_cartridges, new_perm_static, new_mode_grammars, new_mod_layers, max_hi
+
+    def _load_and_widen_cartridge_bundle(self, raw_bundle: dict[str, Any]) -> None:
+        new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle)
+        self.cartridges = getattr(self, "cartridges", {})
+        self.permanent_static_layers = getattr(self, "permanent_static_layers", {})
+        self.manifest_mode_grammars = getattr(self, "manifest_mode_grammars", {})
+        for b_key, lmap in new_carts.items():
+            dst_lmap = self.cartridges.setdefault(b_key, {})
+            for l_str, ents in lmap.items():
+                dst_lmap.setdefault(l_str, []).extend(ents)
+        for l_str, ents in new_perm.items():
+            self.permanent_static_layers.setdefault(l_str, []).extend(ents)
+        self.manifest_mode_grammars.update(new_grams)
+        self.modified_layers.update(new_mods)
+        if max_hi > self.extended_intermediate_size:
             added = max(int(raw_bundle.get("widened_slots", 128)), max_hi - self.base_intermediate_size)
             self._widen_mlp_layers(self.base_intermediate_size, added)
         self._mounted_banks_sha256 = compute_mounted_qwen_banks_sha256(
@@ -201,3 +247,103 @@ class _MlpBankAndDeviceMixin:
         self.active_bank = "Uninitialized"
         self._apply_bank_weights(bank_key)
         self.active_bank = bank_key
+
+    def _stage_candidate_bank_projections(
+        self, mlp: Any, entries: Any
+    ) -> tuple[Any, Any, Any] | None:
+        gw = mlp.gate_proj.weight
+        dtype, dev = gw.dtype, gw.device
+        m_total, d_model = int(gw.shape[0]), int(gw.shape[1])
+        ent_list = entries if isinstance(entries, list) else [entries]
+        if not ent_list:
+            return None
+        max_hi = max(int(s["slot_hi"]) for s in ent_list)
+        if max_hi <= m_total:
+            staged = stage_qwen_mlp_slot_entries(mlp, ent_list, torch_mod=self.torch, cache_in_dict=True)
+            wg = self.torch.cat([item[2] for item in staged], dim=0)
+            wu = self.torch.cat([item[3] for item in staged], dim=0)
+            wd = self.torch.cat([item[4] for item in staged], dim=1)
+            return wg, wu, wd
+        wg_list, wu_list, wd_list = [], [], []
+        for s in ent_list:
+            span = int(s["slot_hi"]) - int(s["slot_lo"])
+            if span <= 0:
+                raise ValueError("Invalid non-positive slot span in candidate bank")
+            for k, exp_shape, acc in (
+                ("w_gate", (span, d_model), wg_list),
+                ("w_up", (span, d_model), wu_list),
+                ("w_down", (d_model, span), wd_list),
+            ):
+                v = s[k]
+                t = (
+                    v.detach().to(device=dev, dtype=dtype).contiguous()
+                    if isinstance(v, self.torch.Tensor)
+                    else self.torch.tensor(v, dtype=self.torch.float32, device="cpu").to(device=dev, dtype=dtype).contiguous()
+                )
+                if tuple(t.shape) != exp_shape or not bool(self.torch.isfinite(t).all().item()):
+                    raise ValueError(f"Invalid candidate mux tensor {k} shape {tuple(t.shape)} (expected {exp_shape})")
+                acc.append(t)
+        return (
+            self.torch.cat(wg_list, dim=0),
+            self.torch.cat(wu_list, dim=0),
+            self.torch.cat(wd_list, dim=1),
+        )
+
+    @contextlib.contextmanager
+    def mux_scope(self, banks: Sequence[str], flags: Any) -> Iterator[None]:
+        """Mount `Base` (retaining `permanent_static` only) and gate candidate bank MLP deltas via `relu_bank_gate`."""
+        self._mount_bank("Base")
+        layers = _unwrap_language_model(self.model).layers
+        per_layer_banks: dict[int, list[tuple[int, Any, Any, Any]]] = {}
+        for b_idx, b_name in enumerate(banks):
+            if b_name == "Base":
+                continue
+            lmap = self.cartridges.get(b_name)
+            if not isinstance(lmap, dict):
+                raise ValueError(f"register_mux bank {b_name!r} is not mounted on engine")
+            for l_str, entries in lmap.items():
+                l_idx = int(l_str)
+                if not 0 <= l_idx < len(layers):
+                    raise ValueError(f"register_mux bank {b_name!r} layer {l_idx} out of bounds")
+                projs = self._stage_candidate_bank_projections(layers[l_idx].mlp, entries)
+                if projs is not None:
+                    per_layer_banks.setdefault(l_idx, []).append((b_idx, projs[0], projs[1], projs[2]))
+
+        f_nn = self.torch.nn.functional
+        handles: list[Any] = []
+
+        def _make_mlp_mux_hook(bank_specs: list[tuple[int, Any, Any, Any]]) -> Any:
+            def _hook(_mod: Any, args: tuple[Any, ...], out: Any) -> Any:
+                if not args:
+                    return out
+                x_in = args[0]
+                out_t = out[0] if isinstance(out, tuple) else out
+                seq_len = int(x_in.shape[1]) if x_in.ndim >= 3 else 1
+                acc = out_t
+                for b_idx, wg, wu, wd in bank_specs:
+                    if flags.ndim == 1:
+                        flag_b = flags[b_idx].reshape(1, 1, 1)
+                    elif int(flags.shape[0]) == seq_len and x_in.ndim >= 3:
+                        flag_b = flags[:, b_idx].reshape(1, seq_len, 1)
+                    else:
+                        flag_b = flags[-1, b_idx].reshape(1, 1, 1)
+                    x_cast = x_in.to(dtype=wg.dtype)
+                    act = f_nn.silu(f_nn.linear(x_cast, wg)) * f_nn.linear(x_cast, wu)
+                    v_delta = f_nn.linear(act, wd).to(dtype=out_t.dtype)
+                    acc = acc + relu_bank_gate(flag_b, v_delta, torch_mod=self.torch)
+                return (acc,) + out[1:] if isinstance(out, tuple) else acc
+
+            return _hook
+
+        try:
+            for l_idx in sorted(per_layer_banks):
+                mlp_mod = layers[l_idx].mlp
+                if not hasattr(mlp_mod, "register_forward_hook"):
+                    raise RuntimeError(f"Layer {l_idx} mlp does not support register_forward_hook for register_mux")
+                handles.append(mlp_mod.register_forward_hook(_make_mlp_mux_hook(per_layer_banks[l_idx])))
+            yield
+        finally:
+            for h in handles:
+                h.remove()
+
+    branchless_mux_scope = mux_scope

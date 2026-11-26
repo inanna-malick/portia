@@ -4,6 +4,7 @@ teacher-forced `bf16` layer/SwiGLU inspection (`inspect_bf16_forward`), and caus
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 import hashlib
 import math
 import os
@@ -21,6 +22,8 @@ from worker_common.banks import (
     _clone_past_key_values,
     _normalize_kv_slot_id,
     classify_qwen_stop_token,
+    normalize_bank_key,
+    resolve_fallback_bank_key,
 )
 from worker_common.checkpoint import unwrap_text_backbone
 from worker_common.deflation import (
@@ -28,7 +31,6 @@ from worker_common.deflation import (
     build_retained_keep_mask,
     cgs2_append_column,
     compute_pairwise_divergence_record,
-    derive_lane_seed,
     load_deflation_safetensors_cached,
     orthonormalize_rows_cgs2,
     project_whitened_deflation,
@@ -44,6 +46,14 @@ MAX_QWEN_DEFLATED_SIBLINGS: int = 8
 MAX_QWEN_STEM_TOKENS: int = 256
 DEFAULT_QWEN3_STOP_IDS: tuple[int, ...] = (151645, 151643, 151644)
 DEFAULT_QWEN35_STOP_IDS: tuple[int, ...] = (248046, 248044, 248045)
+
+
+def derive_lane_seed(master_seed: int | None, lane_idx: int) -> int:
+    """Deterministic 63-bit positive lane seed independent of discovery arm (`deflated`, `sham_deflate`, `stock_unperturbed`)."""
+    base = 0x5DEECE66D if master_seed is None else int(master_seed)
+    payload = f"portia-qwen-lane-seed-v2:{base}:{int(lane_idx)}".encode("utf-8")
+    digest = hashlib.sha256(payload).digest()
+    return int.from_bytes(digest[:8], "little", signed=False) & 0x7FFF_FFFF_FFFF_FFFF
 
 
 def _count_recursive_hooks(model: Any) -> int:
@@ -356,7 +366,11 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
     if not 1 <= default_stem <= MAX_QWEN_STEM_TOKENS:
         raise ValueError(f"stem_tokens ({default_stem}) must lie in 1..={MAX_QWEN_STEM_TOKENS}")
 
-    arm, gamma = validate_discovery_arm_and_gamma(req.get("arm"), req.get("gamma"))
+    raw_arm = req.get("arm")
+    if isinstance(raw_arm, str) and raw_arm.strip().lower() == "stock_unperturbed":
+        arm, gamma = DiscoveryArm.RANDOM.value, 0.0
+    else:
+        arm, gamma = validate_discovery_arm_and_gamma(raw_arm, req.get("gamma"))
 
     q_turn = req.get("qwen_turn")
     if not isinstance(q_turn, dict):
@@ -492,6 +506,19 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
     spike_clip = req.get("trim_rms_clip", None)
     rank_tol = float(req.get("rank_tol", 1e-8))
 
+    raw_explicit_mask = (
+        req.get("rank_valid_mask")
+        if req.get("rank_valid_mask") is not None
+        else q_turn.get("rank_valid_mask")
+    )
+    explicit_rank_mask: list[bool] | None = None
+    if raw_explicit_mask is not None:
+        if not isinstance(raw_explicit_mask, (list, tuple)) or len(raw_explicit_mask) != k_siblings:
+            raise ValueError(
+                f"rank_valid_mask length ({len(raw_explicit_mask) if isinstance(raw_explicit_mask, (list, tuple)) else 'invalid'}) != k_siblings ({k_siblings})"
+            )
+        explicit_rank_mask = [bool(x) for x in raw_explicit_mask]
+
     total_lanes = (1 if include_unperturbed_ref else 0) + k_siblings
     lane_is_ref: list[bool] = [include_unperturbed_ref and (idx == 0) for idx in range(total_lanes)]
 
@@ -517,6 +544,30 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
         engine._mount_bank(decode_bank)
 
         q_running = q_prior.clone()
+        q_sham_running = (
+            sample_sham_orthonormal_basis(
+                d_model,
+                int(q_prior.shape[1]),
+                seed_base=seed_base,
+                lane_idx=-1,
+                keep_mask=keep_mask,
+                device=dev,
+            )
+            if arm == DiscoveryArm.SHAM_DEFLATE.value and int(q_prior.shape[1]) > 0
+            else torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+        )
+        sham_cand_pool = (
+            sample_sham_orthonormal_basis(
+                d_model,
+                k_siblings,
+                seed_base=seed_base,
+                lane_idx=0,
+                keep_mask=keep_mask,
+                device=dev,
+            )
+            if arm == DiscoveryArm.SHAM_DEFLATE.value
+            else torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+        )
         q_sibling_cols: list[torch.Tensor] = []
         rank_valid_mask: list[bool] = []
         stem_token_counts: list[int] = [0 for _ in range(total_lanes)]
@@ -538,10 +589,10 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
         generators: list[torch.Generator] = []
         for idx in range(total_lanes):
             if lane_is_ref[idx]:
-                s_val = derive_lane_seed(seed_base, "unperturbed_ref", 0)
+                s_val = derive_lane_seed(seed_base, -1)
             else:
                 sib_k = idx - (1 if include_unperturbed_ref else 0)
-                s_val = derive_lane_seed(seed_base, arm, sib_k)
+                s_val = derive_lane_seed(seed_base, sib_k)
             g = torch.Generator(device="cpu")
             g.manual_seed(s_val)
             generators.append(g)
@@ -564,14 +615,7 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                 basis_k = q_running
                 eff_gamma = gamma
             elif arm == DiscoveryArm.SHAM_DEFLATE.value:
-                basis_k = sample_sham_orthonormal_basis(
-                    d_model,
-                    sib_k + int(q_prior.shape[1]),
-                    seed_base=seed_base,
-                    lane_idx=sib_k,
-                    keep_mask=keep_mask,
-                    device=dev,
-                )
+                basis_k = q_sham_running
                 eff_gamma = gamma
             else:
                 basis_k = torch.empty((d_model, 0), dtype=torch.float64, device=dev)
@@ -680,25 +724,65 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
             lane_cur_logits[idx] = logits_k
 
             if not is_ref:
-                if stem_z_steps > 0:
-                    cand_norm = float(torch.linalg.vector_norm(stem_z_accum).item())
-                    cand_unit = stem_z_accum / max(cand_norm, 1e-12)
+                if arm == DiscoveryArm.SHAM_DEFLATE.value:
+                    if explicit_rank_mask is not None:
+                        want_rank = bool(explicit_rank_mask[sib_k])
+                    else:
+                        if stem_z_steps > 0:
+                            cand_norm = float(torch.linalg.vector_norm(stem_z_accum).item())
+                            cand_unit = stem_z_accum / max(cand_norm, 1e-12)
+                        else:
+                            cand_unit = torch.zeros((d_model,), dtype=torch.float64, device=dev)
+                        q_probe, want_rank = cgs2_append_column(
+                            q_running,
+                            cand_unit,
+                            keep_mask=keep_mask,
+                            rank_tol=rank_tol,
+                            check_residual_on_host=True,
+                        )
+                        if want_rank:
+                            q_running = q_probe
+                    if want_rank and sib_k < int(sham_cand_pool.shape[1]):
+                        q_sham_next, sham_ok = cgs2_append_column(
+                            q_sham_running,
+                            sham_cand_pool[:, sib_k],
+                            keep_mask=keep_mask,
+                            rank_tol=rank_tol,
+                            check_residual_on_host=True,
+                        )
+                        is_valid = sham_ok
+                        if sham_ok:
+                            q_sham_running = q_sham_next
+                            q_sibling_cols.append(q_sham_running[:, -1])
+                        else:
+                            q_sibling_cols.append(torch.zeros((d_model,), dtype=torch.float64, device=dev))
+                    else:
+                        is_valid = False
+                        q_sibling_cols.append(torch.zeros((d_model,), dtype=torch.float64, device=dev))
+                    rank_valid_mask.append(is_valid)
                 else:
-                    cand_unit = torch.zeros((d_model,), dtype=torch.float64, device=dev)
-
-                q_next, is_valid = cgs2_append_column(
-                    q_running,
-                    cand_unit,
-                    keep_mask=keep_mask,
-                    rank_tol=rank_tol,
-                    check_residual_on_host=True,
-                )
-                rank_valid_mask.append(is_valid)
-                if is_valid:
-                    q_running = q_next
-                    q_sibling_cols.append(q_running[:, -1])
-                else:
-                    q_sibling_cols.append(torch.zeros((d_model,), dtype=torch.float64, device=dev))
+                    if stem_z_steps > 0:
+                        cand_norm = float(torch.linalg.vector_norm(stem_z_accum).item())
+                        cand_unit = stem_z_accum / max(cand_norm, 1e-12)
+                    else:
+                        cand_unit = torch.zeros((d_model,), dtype=torch.float64, device=dev)
+                    if explicit_rank_mask is not None and not bool(explicit_rank_mask[sib_k]):
+                        is_valid = False
+                        q_next = q_running
+                    else:
+                        q_next, is_valid = cgs2_append_column(
+                            q_running,
+                            cand_unit,
+                            keep_mask=keep_mask,
+                            rank_tol=rank_tol,
+                            check_residual_on_host=True,
+                        )
+                    rank_valid_mask.append(is_valid)
+                    if is_valid:
+                        q_running = q_next
+                        q_sibling_cols.append(q_running[:, -1])
+                    else:
+                        q_sibling_cols.append(torch.zeros((d_model,), dtype=torch.float64, device=dev))
 
         # ── Stage B: Remaining Continuation `[eff_stage_a_steps .. max_new_tokens)` (Intervention OFF) ──
         surviving = [
@@ -1027,17 +1111,25 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
             span_wire["absolute_positions"] = abs_positions
         if lane_trajs[lane_i].raw_stop_token_id is not None:
             span_wire["raw_stop_token_id"] = int(lane_trajs[lane_i].raw_stop_token_id)
-        mean_by_layer = _lane_mean_feature_by_layer_from(lane_i, k_div, bool(suf_list))
-        if mean_by_layer:
-            span_wire["mean_feature_by_layer"] = mean_by_layer
-        if capture_post_eos and lane_post_eos_layers[lane_i]:
-            span_wire["post_eos_final_layers"] = lane_post_eos_layers[lane_i]
+        if not want_sidecar:
+            mean_by_layer = _lane_mean_feature_by_layer_from(lane_i, k_div, bool(suf_list))
+            if mean_by_layer:
+                span_wire["mean_feature_by_layer"] = mean_by_layer
+            if capture_post_eos and lane_post_eos_layers[lane_i]:
+                span_wire["post_eos_final_layers"] = lane_post_eos_layers[lane_i]
         if want_sidecar and mean_row_idx is not None:
             span_wire["sidecar_row_range"] = [int(mean_row_idx), int(mean_row_idx) + 1]
         return span_wire
 
     pre_rows: list[torch.Tensor] = []
     post_mean_rows: list[torch.Tensor] = []
+    pair_pos_rows: list[torch.Tensor] = []
+    pair_neg_rows: list[torch.Tensor] = []
+    extra_sidecar_layers = [lid for lid in capture_layers if lid != site_layer]
+    extra_pre_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in extra_sidecar_layers}
+    extra_post_mean_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in extra_sidecar_layers}
+    extra_pair_pos_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in extra_sidecar_layers}
+    extra_pair_neg_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in extra_sidecar_layers}
     pairwise_wire: list[dict[str, Any]] = []
     for a_i in range(total_lanes):
         for b_i in range(a_i + 1, total_lanes):
@@ -1058,12 +1150,40 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
 
             mean_row_a: int | None = None
             mean_row_b: int | None = None
-            if rec.post_span.mean_state_lane_a is not None and len(rec.post_span.tokens_lane_a) > 0:
+            has_mean_a = rec.post_span.mean_state_lane_a is not None and len(rec.post_span.tokens_lane_a) > 0
+            has_mean_b = rec.post_span.mean_state_lane_b is not None and len(rec.post_span.tokens_lane_b) > 0
+            if has_mean_a:
+                assert rec.post_span.mean_state_lane_a is not None
                 mean_row_a = len(post_mean_rows)
                 post_mean_rows.append(rec.post_span.mean_state_lane_a)
-            if rec.post_span.mean_state_lane_b is not None and len(rec.post_span.tokens_lane_b) > 0:
+            if has_mean_b:
+                assert rec.post_span.mean_state_lane_b is not None
                 mean_row_b = len(post_mean_rows)
                 post_mean_rows.append(rec.post_span.mean_state_lane_b)
+            if has_mean_a and has_mean_b:
+                assert rec.post_span.mean_state_lane_a is not None and rec.post_span.mean_state_lane_b is not None
+                pair_pos_rows.append(rec.post_span.mean_state_lane_a)
+                pair_neg_rows.append(rec.post_span.mean_state_lane_b)
+
+            if want_sidecar and extra_sidecar_layers:
+                layers_a_sc = _lane_layer_map_before_k(a_i, lcp)
+                layers_b_sc = _lane_layer_map_before_k(b_i, lcp)
+                means_a_sc = _lane_mean_feature_by_layer_from(a_i, lcp, len(rec.post_span.tokens_lane_a) > 0)
+                means_b_sc = _lane_mean_feature_by_layer_from(b_i, lcp, len(rec.post_span.tokens_lane_b) > 0)
+                for lid in extra_sidecar_layers:
+                    lk = str(lid)
+                    if lk in layers_a_sc and lk in layers_b_sc:
+                        extra_pre_rows[lid].append(torch.tensor(layers_a_sc[lk]["pre_mlp"], dtype=torch.float32))
+                        extra_pre_rows[lid].append(torch.tensor(layers_b_sc[lk]["pre_mlp"], dtype=torch.float32))
+                    ma_l = means_a_sc.get(lk)
+                    mb_l = means_b_sc.get(lk)
+                    if ma_l is not None:
+                        extra_post_mean_rows[lid].append(torch.tensor(ma_l, dtype=torch.float32))
+                    if mb_l is not None:
+                        extra_post_mean_rows[lid].append(torch.tensor(mb_l, dtype=torch.float32))
+                    if ma_l is not None and mb_l is not None:
+                        extra_pair_pos_rows[lid].append(torch.tensor(ma_l, dtype=torch.float32))
+                        extra_pair_neg_rows[lid].append(torch.tensor(mb_l, dtype=torch.float32))
 
             cursor_source: dict[str, Any] = (
                 {"source": "prompt_end_at_zero"}
@@ -1077,12 +1197,13 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
             shared_emitted = [int(t) for t in lane_trajs[a_i].emitted_token_ids[:lcp]]
             if shared_emitted:
                 pre_dict["shared_emitted_prefix_tokens"] = shared_emitted
-            layers_a = _lane_layer_map_before_k(a_i, lcp)
-            layers_b = _lane_layer_map_before_k(b_i, lcp)
-            if layers_a:
-                pre_dict["lane_a_layers"] = layers_a
-            if layers_b:
-                pre_dict["lane_b_layers"] = layers_b
+            if not want_sidecar:
+                layers_a = _lane_layer_map_before_k(a_i, lcp)
+                layers_b = _lane_layer_map_before_k(b_i, lcp)
+                if layers_a:
+                    pre_dict["lane_a_layers"] = layers_a
+                if layers_b:
+                    pre_dict["lane_b_layers"] = layers_b
 
             span_a_wire = _build_branch_span_wire(a_i, lcp, rec.post_span.tokens_lane_a, mean_row_a)
             span_b_wire = _build_branch_span_wire(b_i, lcp, rec.post_span.tokens_lane_b, mean_row_b)
@@ -1105,21 +1226,32 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
     if want_sidecar:
         from safetensors.torch import save_file
 
+        def _pack_rows_f32(rows: list[torch.Tensor]) -> torch.Tensor:
+            if rows:
+                return torch.stack(rows, dim=0).to(dtype=torch.float32).contiguous()
+            return torch.empty((0, d_model), dtype=torch.float32)
+
         sc_tensors: dict[str, torch.Tensor] = {
             f"prompt_end.{site_layer}": torch.stack(
                 [t.prompt_end_state for t in lane_trajs], dim=0
             ).to(dtype=torch.float32).contiguous(),
-            f"pre_divergence.{site_layer}": (
-                torch.stack(pre_rows, dim=0).to(dtype=torch.float32).contiguous()
-                if pre_rows
-                else torch.empty((0, d_model), dtype=torch.float32)
-            ),
-            f"post_divergence_mean.{site_layer}": (
-                torch.stack(post_mean_rows, dim=0).to(dtype=torch.float32).contiguous()
-                if post_mean_rows
-                else torch.empty((0, d_model), dtype=torch.float32)
-            ),
+            f"pre_divergence.{site_layer}": _pack_rows_f32(pre_rows),
+            f"post_divergence_mean.{site_layer}": _pack_rows_f32(post_mean_rows),
+            f"sibling_pairs.post_pos_mean.{site_layer}": _pack_rows_f32(pair_pos_rows),
+            f"sibling_pairs.post_neg_mean.{site_layer}": _pack_rows_f32(pair_neg_rows),
         }
+        for lid in extra_sidecar_layers:
+            lk = str(lid)
+            pe_extra = [
+                torch.tensor(lane_prompt_end_layers[i][lk]["pre_mlp"], dtype=torch.float32)
+                for i in range(total_lanes)
+                if lk in lane_prompt_end_layers[i]
+            ]
+            sc_tensors[f"prompt_end.{lid}"] = _pack_rows_f32(pe_extra)
+            sc_tensors[f"pre_divergence.{lid}"] = _pack_rows_f32(extra_pre_rows[lid])
+            sc_tensors[f"post_divergence_mean.{lid}"] = _pack_rows_f32(extra_post_mean_rows[lid])
+            sc_tensors[f"sibling_pairs.post_pos_mean.{lid}"] = _pack_rows_f32(extra_pair_pos_rows[lid])
+            sc_tensors[f"sibling_pairs.post_neg_mean.{lid}"] = _pack_rows_f32(extra_pair_neg_rows[lid])
         if sidecar_out_raw is not None and str(sidecar_out_raw).strip():
             sc_path = Path(str(sidecar_out_raw).strip()).resolve()
             sc_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1167,9 +1299,217 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
     return reply
 
 
+@dataclass
+class _Mux:
+    """Materialized tensors and live register state for `BranchlessBankMuxWireSpec` (`Row A2`)."""
+
+    bank_names: list[str]
+    num_states: int
+    num_banks: int
+    num_token_classes: int
+    vocab_size: int
+    class_of_vocab: torch.Tensor
+    transition_table: torch.Tensor
+    state_bank_enable: torch.Tensor
+    state: torch.Tensor
+    flags_buf: torch.Tensor
+
+
+def _strict_nonbool_int(val: Any, field_name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{field_name} must be an integer, got {val!r}")
+    return int(val)
+
+
+def _flatten_2d_or_1d_ints(raw: Any, rows: int, cols: int, field_name: str) -> list[int]:
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list")
+    expected = rows * cols
+    if raw and isinstance(raw[0], (list, tuple)):
+        if len(raw) != rows or any(not isinstance(r, (list, tuple)) or len(r) != cols for r in raw):
+            raise ValueError(f"{field_name} 2D shape mismatch; expected [{rows}, {cols}]")
+        return [_strict_nonbool_int(x, field_name) for r in raw for x in r]
+    if len(raw) != expected:
+        raise ValueError(f"{field_name} length ({len(raw)}) != {rows} * {cols} ({expected})")
+    return [_strict_nonbool_int(x, field_name) for x in raw]
+
+
+def _build_mux(eng: Any, spec: dict[str, Any]) -> _Mux:
+    """Validate `BranchlessBankMuxWireSpec` against mounted banks and materialize fixed tensors once."""
+    if not isinstance(spec, dict):
+        raise ValueError("register_mux must be a JSON object")
+    num_states = _strict_nonbool_int(spec.get("num_states"), "register_mux.num_states")
+    num_classes = _strict_nonbool_int(spec.get("num_token_classes"), "register_mux.num_token_classes")
+    vocab_size = _strict_nonbool_int(spec.get("vocab_size"), "register_mux.vocab_size")
+    if num_states < 1 or num_classes < 1 or vocab_size < 1:
+        raise ValueError("register_mux requires num_states, num_token_classes, and vocab_size >= 1")
+
+    raw_banks = spec.get("bank_names")
+    if not isinstance(raw_banks, list) or not raw_banks:
+        raise ValueError("register_mux requires non-empty bank_names")
+    carts = getattr(eng, "cartridges", {}) or {}
+    resolved_banks: list[str] = []
+    for raw_b in raw_banks:
+        if not isinstance(raw_b, str) or not raw_b.strip():
+            raise ValueError("register_mux.bank_names entries must be non-empty strings")
+        stripped = raw_b.strip()
+        if stripped == "Base":
+            resolved_banks.append("Base")
+        elif stripped in carts:
+            resolved_banks.append(stripped)
+        else:
+            norm_b = normalize_bank_key(stripped)
+            if norm_b == "Base":
+                resolved_banks.append("Base")
+            elif norm_b in carts:
+                resolved_banks.append(norm_b)
+            else:
+                raise ValueError(
+                    f"register_mux bank {raw_b!r} ({norm_b!r}) is not mounted on engine "
+                    f"(available: {sorted(k for k in carts.keys() if k != 'Base')})"
+                )
+    num_banks = len(resolved_banks)
+
+    raw_sparse = spec.get("sparse_token_classes") or {}
+    if not isinstance(raw_sparse, dict):
+        raise ValueError("register_mux.sparse_token_classes must be an object")
+    sparse_toks: list[int] = []
+    sparse_vals: list[int] = []
+    for k_raw, v_raw in raw_sparse.items():
+        if isinstance(k_raw, bool):
+            raise ValueError("register_mux.sparse_token_classes key cannot be bool")
+        try:
+            tok_idx = int(k_raw) if isinstance(k_raw, int) else int(str(k_raw).strip(), 10)
+        except ValueError as exc:
+            raise ValueError(f"Invalid register_mux.sparse_token_classes token key {k_raw!r}") from exc
+        cls_idx = _strict_nonbool_int(v_raw, "register_mux.sparse_token_classes value")
+        if not (0 <= tok_idx < vocab_size) or not (0 <= cls_idx < num_classes):
+            raise ValueError(
+                f"register_mux sparse entry ({tok_idx} -> {cls_idx}) out of bounds "
+                f"(vocab_size={vocab_size}, num_token_classes={num_classes})"
+            )
+        sparse_toks.append(tok_idx)
+        sparse_vals.append(cls_idx)
+
+    raw_dense = spec.get("dense_token_class_of_vocab") or []
+    if not isinstance(raw_dense, list):
+        raise ValueError("register_mux.dense_token_class_of_vocab must be a list")
+    if raw_dense:
+        if len(raw_dense) != vocab_size:
+            raise ValueError(
+                f"register_mux.dense_token_class_of_vocab len ({len(raw_dense)}) != vocab_size ({vocab_size})"
+            )
+        dense_vals = [_strict_nonbool_int(c, "register_mux.dense_token_class_of_vocab") for c in raw_dense]
+        if any(c < 0 or c >= num_classes for c in dense_vals):
+            raise ValueError("register_mux.dense_token_class_of_vocab entry out of range 0..num_token_classes")
+    else:
+        dense_vals = []
+
+    flat_trans = _flatten_2d_or_1d_ints(
+        spec.get("transition_table"), num_states, num_classes, "register_mux.transition_table"
+    )
+    if any(ns < 0 or ns >= num_states for ns in flat_trans):
+        raise ValueError("register_mux.transition_table state index out of range 0..num_states")
+
+    flat_enable = _flatten_2d_or_1d_ints(
+        spec.get("state_bank_enable"), num_states, num_banks, "register_mux.state_bank_enable"
+    )
+    if any(en not in (0, 1) for en in flat_enable):
+        raise ValueError("register_mux.state_bank_enable entries must be binary 0 or 1")
+
+    init_state = _strict_nonbool_int(spec.get("initial_state", 0), "register_mux.initial_state")
+    if not (0 <= init_state < num_states):
+        raise ValueError(f"register_mux.initial_state ({init_state}) out of range 0..{num_states}")
+
+    cfg = getattr(getattr(eng, "model", None), "config", None)
+    text_cfg = getattr(cfg, "text_config", None) or cfg
+    model_vocab = int(getattr(text_cfg, "vocab_size", 0) or 0)
+    alloc_vocab = max(vocab_size, model_vocab)
+    class_of_vocab = torch.zeros((alloc_vocab,), dtype=torch.long, device="cpu")
+    if dense_vals:
+        class_of_vocab[:vocab_size] = torch.tensor(dense_vals, dtype=torch.long, device="cpu")
+    elif sparse_toks:
+        idx_t = torch.tensor(sparse_toks, dtype=torch.long, device="cpu")
+        val_t = torch.tensor(sparse_vals, dtype=torch.long, device="cpu")
+        class_of_vocab.index_put_((idx_t,), val_t)
+
+    dev = getattr(eng, "device", torch.device("cpu"))
+    transition_table = torch.tensor(flat_trans, dtype=torch.long, device="cpu").reshape(num_states, num_classes)
+    state_bank_enable = (
+        torch.tensor(flat_enable, dtype=torch.float32, device=dev).reshape(num_states, num_banks).contiguous()
+    )
+    state = torch.tensor(init_state, dtype=torch.long, device="cpu")
+    flags_buf = state_bank_enable[state].unsqueeze(0).clone().contiguous()
+    return _Mux(
+        bank_names=resolved_banks,
+        num_states=num_states,
+        num_banks=num_banks,
+        num_token_classes=num_classes,
+        vocab_size=vocab_size,
+        class_of_vocab=class_of_vocab,
+        transition_table=transition_table,
+        state_bank_enable=state_bank_enable,
+        state=state,
+        flags_buf=flags_buf,
+    )
+
+
+def _step_mux(mux: _Mux, tids: list[int]) -> None:
+    """Advance `mux.state` over `tids` via tensor indexing and update `mux.flags_buf` (`[T, B]`) in-place."""
+    if not tids:
+        return
+    rows: list[torch.Tensor] = []
+    v_lim = int(mux.class_of_vocab.shape[0])
+    for tid in tids:
+        idx = int(tid)
+        if not (0 <= idx < v_lim):
+            raise ValueError(f"Token ID {idx} out of bounds for register_mux vocab ({v_lim})")
+        c = mux.class_of_vocab[idx]
+        mux.state = mux.transition_table[mux.state, c]
+        rows.append(mux.state_bank_enable[mux.state])
+    stacked = torch.stack(rows, dim=0).contiguous()
+    with torch.no_grad():
+        mux.flags_buf.resize_(stacked.shape)
+        mux.flags_buf.copy_(stacked)
+
+
+def _mux_effective_bank_label(mux: _Mux) -> str:
+    row = mux.state_bank_enable[mux.state]
+    active = [b for b, v in zip(mux.bank_names, row.tolist()) if v >= 0.5 and b != "Base"]
+    if not active:
+        return "Base"
+    if len(active) == 1:
+        return active[0]
+    return "Mux:" + "+".join(sorted(active))
+
+
+def _refresh_logits(eng: Any, slot: Any, bank: str, mux: _Mux | None = None) -> None:
+    """Recompute `slot.last_logits` on `(kv_len - 1)` prefix + final token under `bank` or `mux`."""
+    del slot
+    if mux is None:
+        eng.refresh_slot_last_logits(bank)
+        return
+    saved_row = mux.state_bank_enable[mux.state].unsqueeze(0).clone()
+    with torch.no_grad():
+        mux.flags_buf.resize_((1, mux.num_banks))
+        mux.flags_buf.zero_()
+
+    def _arm_final_mux_flags() -> None:
+        with torch.no_grad():
+            mux.flags_buf.resize_((1, mux.num_banks))
+            mux.flags_buf.copy_(saved_row)
+
+    eng.refresh_slot_last_logits(
+        "Base",
+        effective_logits_bank=_mux_effective_bank_label(mux),
+        before_final_token_fn=_arm_final_mux_flags,
+    )
+
+
 def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]:
     """Unframed raw BPE token generation (`0` `<think>\\n[MODE:` SQL framing, `0` `.lark` mask)
-    supporting either fresh `prompt_token_ids` or incremental `prefix_slot_id` + `append_token_ids`."""
+    supporting either fresh `prompt_token_ids` or incremental `prefix_slot_id` + `append_token_ids`,
+    with optional `Row A2` `BranchlessBankMuxWireSpec` (`register_mux`)."""
     raw_slot = req.get("slot_id")
     if raw_slot is None or not str(raw_slot).strip():
         raw_slot = req.get("kv_slot")
@@ -1182,6 +1522,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     has_prompt = isinstance(raw_prompt, list) and len(raw_prompt) > 0
     if has_prompt and has_prefix:
         raise ValueError("generate_raw_tokens cannot specify both prompt_token_ids and prefix_slot_id")
+    if not has_prompt and not has_prefix:
+        raise ValueError("generate_raw_tokens requires non-empty prompt_token_ids or prefix_slot_id")
 
     bank = req.get("bank", "Base")
     max_new_tokens = int(req.get("max_new_tokens", 64))
@@ -1203,56 +1545,122 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     seed = int(raw_seed) if raw_seed is not None else 20261126
     stop_ids = _resolve_stop_ids(engine, req.get("stop_token_ids"))
     stop_set = frozenset(stop_ids)
+    raw_mux = req.get("register_mux")
+    mux = _build_mux(engine, raw_mux) if raw_mux is not None else None
 
-    if has_prefix:
-        pfx_slot = _normalize_kv_slot_id(prefix_slot_raw)
-        if pfx_slot != slot_id:
-            existed = engine.clone_kv_slot(pfx_slot, slot_id)
-            if not existed:
-                raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
-        else:
-            slots = getattr(engine, "_kv_slots", None) or {}
-            if pfx_slot not in slots:
-                raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
-        engine.select_kv_slot(slot_id)
-        append_ids = [int(t) for t in (req.get("append_token_ids") or [])]
-        if append_ids:
-            engine.prefill(bank, "HarnessPen", "", reset_kv=False, token_batches=[append_ids])
-        elif engine.last_logits is None:
-            raise ValueError(f"Slot {slot_id!r} has no cached logits and append_token_ids is empty")
-    else:
-        if not has_prompt:
-            raise ValueError("generate_raw_tokens requires non-empty prompt_token_ids or prefix_slot_id")
-        assert isinstance(raw_prompt, list)
-        prompt_ids = [int(t) for t in raw_prompt]
-        reset_kv = bool(req.get("reset_kv", True))
-        engine.select_kv_slot(slot_id)
-        engine.prefill(bank, "HarnessPen", "", reset_kv=reset_kv, token_batches=[prompt_ids])
-
-    slot = engine._current_slot()
     gen = torch.Generator(device="cpu")
     gen.manual_seed(seed & 0x7FFF_FFFF_FFFF_FFFF)
-
     emitted: list[int] = []
     raw_stop: int | None = None
-    engine._mount_bank(bank)
-    for step_i in range(max_new_tokens):
-        assert slot.last_logits is not None
-        nxt_tid = _sample_with_generator(
-            slot.last_logits,
-            temperature=temperature,
-            top_p=top_p,
-            min_p=min_p,
-            generator=gen,
-        )
-        emitted.append(nxt_tid)
-        if nxt_tid in stop_set:
-            raw_stop = nxt_tid
-            if bool(req.get("consume_stop_token", False)):
+
+    if mux is not None:
+        with engine.mux_scope(mux.bank_names, mux.flags_buf):
+            if has_prefix:
+                pfx_slot = _normalize_kv_slot_id(prefix_slot_raw)
+                if pfx_slot != slot_id:
+                    existed = engine.clone_kv_slot(pfx_slot, slot_id)
+                    if not existed:
+                        raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
+                else:
+                    slots = getattr(engine, "_kv_slots", None) or {}
+                    if pfx_slot not in slots:
+                        raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
+                engine.select_kv_slot(slot_id)
+                slot = engine._current_slot()
+                append_ids = [int(t) for t in (req.get("append_token_ids") or [])]
+                if append_ids:
+                    _step_mux(mux, append_ids)
+                    engine.prefill("Base", "HarnessPen", "", reset_kv=False, token_batches=[append_ids])
+                    slot.last_logits_bank = _mux_effective_bank_label(mux)
+                else:
+                    if not slot.session_token_ids:
+                        raise ValueError(f"Slot {slot_id!r} has no session_token_ids and append_token_ids is empty")
+                    _step_mux(mux, [int(slot.session_token_ids[-1])])
+                    eff_bank = _mux_effective_bank_label(mux)
+                    if slot.last_logits is None or getattr(slot, "last_logits_bank", "Uninitialized") != eff_bank:
+                        _refresh_logits(engine, slot, eff_bank, mux=mux)
+            else:
+                assert isinstance(raw_prompt, list)
+                prompt_ids = [int(t) for t in raw_prompt]
+                reset_kv = bool(req.get("reset_kv", True))
+                engine.select_kv_slot(slot_id)
+                _step_mux(mux, prompt_ids)
+                engine.prefill("Base", "HarnessPen", "", reset_kv=reset_kv, token_batches=[prompt_ids])
+                slot = engine._current_slot()
+                slot.last_logits_bank = _mux_effective_bank_label(mux)
+
+            slot = engine._current_slot()
+            for step_i in range(max_new_tokens):
+                assert slot.last_logits is not None
+                nxt_tid = _sample_with_generator(
+                    slot.last_logits,
+                    temperature=temperature,
+                    top_p=top_p,
+                    min_p=min_p,
+                    generator=gen,
+                )
+                emitted.append(nxt_tid)
+                _step_mux(mux, [nxt_tid])
+                if nxt_tid in stop_set:
+                    raw_stop = nxt_tid
+                    if bool(req.get("consume_stop_token", False)):
+                        engine.consume_token("Base", nxt_tid)
+                        slot.last_logits_bank = _mux_effective_bank_label(mux)
+                    break
+                if step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
+                    engine.consume_token("Base", nxt_tid)
+                    slot.last_logits_bank = _mux_effective_bank_label(mux)
+    else:
+        if has_prefix:
+            pfx_slot = _normalize_kv_slot_id(prefix_slot_raw)
+            if pfx_slot != slot_id:
+                existed = engine.clone_kv_slot(pfx_slot, slot_id)
+                if not existed:
+                    raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
+            else:
+                slots = getattr(engine, "_kv_slots", None) or {}
+                if pfx_slot not in slots:
+                    raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
+            engine.select_kv_slot(slot_id)
+            slot = engine._current_slot()
+            append_ids = [int(t) for t in (req.get("append_token_ids") or [])]
+            if append_ids:
+                engine.prefill(bank, "HarnessPen", "", reset_kv=False, token_batches=[append_ids])
+            else:
+                if not slot.session_token_ids and slot.last_logits is None:
+                    raise ValueError(f"Slot {slot_id!r} has no cached logits and append_token_ids is empty")
+                target_bank = resolve_fallback_bank_key(bank, getattr(engine, "cartridges", {}))
+                if (
+                    slot.last_logits is None
+                    or getattr(slot, "last_logits_bank", "Uninitialized") != target_bank
+                ) and slot.session_token_ids:
+                    _refresh_logits(engine, slot, bank, mux=None)
+        else:
+            assert isinstance(raw_prompt, list)
+            prompt_ids = [int(t) for t in raw_prompt]
+            reset_kv = bool(req.get("reset_kv", True))
+            engine.select_kv_slot(slot_id)
+            engine.prefill(bank, "HarnessPen", "", reset_kv=reset_kv, token_batches=[prompt_ids])
+
+        slot = engine._current_slot()
+        engine._mount_bank(bank)
+        for step_i in range(max_new_tokens):
+            assert slot.last_logits is not None
+            nxt_tid = _sample_with_generator(
+                slot.last_logits,
+                temperature=temperature,
+                top_p=top_p,
+                min_p=min_p,
+                generator=gen,
+            )
+            emitted.append(nxt_tid)
+            if nxt_tid in stop_set:
+                raw_stop = nxt_tid
+                if bool(req.get("consume_stop_token", False)):
+                    engine.consume_token(bank, nxt_tid)
+                break
+            if step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
                 engine.consume_token(bank, nxt_tid)
-            break
-        if step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
-            engine.consume_token(bank, nxt_tid)
 
     content_ids = emitted[:-1] if raw_stop is not None and emitted else emitted
     stop_reason = classify_qwen_stop_token(raw_stop)
@@ -1265,6 +1673,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     }
     if raw_stop is not None:
         reply["raw_stop_token_id"] = int(raw_stop)
+    if mux is not None:
+        reply["final_mux_state"] = int(mux.state.item())
     return reply
 
 

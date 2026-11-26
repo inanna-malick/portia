@@ -47,6 +47,7 @@ _QWEN_CAPABILITIES: tuple[str, ...] = (
     "generate_deflated_siblings",
     "generate_raw_tokens",
     "inspect_bf16_forward",
+    "reload_cartridge",
 )
 
 
@@ -224,6 +225,171 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             if compat is not None and "compatibility_key" not in prov:
                 prov["compatibility_key"] = compat
         return hello
+
+    def reload_cartridge(
+        self,
+        cartridge_path: str | Path | None = None,
+        *,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Hot-reload or unmount SwiGLU cartridge banks in-place (`0` model reload, `os.getpid()` unchanged)."""
+        if getattr(self, "_worker_poisoned", False):
+            raise RuntimeError(
+                f"worker_poisoned: {getattr(self, '_worker_poison_reason', 'unrecoverable bank mount failure')}"
+            )
+        raw_path_str = "" if cartridge_path is None else str(cartridge_path).strip()
+        is_unmount = raw_path_str.lower() in ("", "none", "stock")
+
+        exp_sha: str | None = None
+        if expected_sha256 is not None and str(expected_sha256).strip():
+            cand_sha = str(expected_sha256).strip().lower()
+            if len(cand_sha) != 64 or any(c not in "0123456789abcdef" for c in cand_sha):
+                raise ValueError(f"expected_sha256 ({expected_sha256!r}) must be a 64-char hex digest")
+            if is_unmount:
+                raise ValueError("expected_sha256 cannot be verified when unmounting cartridge")
+            exp_sha = cand_sha
+
+        prov = self.runtime_provenance if isinstance(getattr(self, "runtime_provenance", None), dict) else {}
+        allow_mismatch = bool(prov.get("model_mismatch_override", False))
+
+        cpath: Path | None = None
+        manifest_sha: str | None = None
+        artifact_family: str | None = None
+        raw_bundle: dict[str, Any] | None = None
+
+        if not is_unmount:
+            cpath = _load_explicit_cartridge_file(raw_path_str)
+            assert cpath is not None
+            raw_bytes = cpath.read_bytes()
+            manifest_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if exp_sha is not None and manifest_sha != exp_sha:
+                raise ValueError(
+                    f"Cartridge manifest SHA-256 mismatch: expected {exp_sha}, got {manifest_sha}"
+                )
+            parsed = json.loads(raw_bytes)
+            if not isinstance(parsed, dict):
+                raise ValueError("Cartridge manifest must be a JSON object")
+            raw_bundle = parsed
+            hdr = raw_bundle.get("header") if isinstance(raw_bundle.get("header"), dict) else {}
+            manifest_base_m = raw_bundle.get("base_intermediate_size", hdr.get("base_intermediate_size"))
+            if (
+                isinstance(manifest_base_m, bool)
+                or not isinstance(manifest_base_m, int)
+                or manifest_base_m != int(self.base_intermediate_size)
+            ):
+                raise ValueError(
+                    f"Cartridge base_intermediate_size ({manifest_base_m!r}) != engine.base_intermediate_size ({self.base_intermediate_size})"
+                )
+            if "base_intermediate_size" in hdr and hdr["base_intermediate_size"] != int(self.base_intermediate_size):
+                raise ValueError("Cartridge header.base_intermediate_size != engine.base_intermediate_size")
+            artifact_family = cartridge_family(raw_bundle)
+            if getattr(self.model, "config", None) is not None:
+                compute_measured_worker_hello(
+                    model=self.model,
+                    tokenizer=getattr(self, "tokenizer", None),
+                    resolved_model_path=prov.get("resolved_model_path") or prov.get("resolved_local_path"),
+                    requested_model=str(prov.get("requested_model") or getattr(self, "requested_model", "") or ""),
+                    explicit_model_family=getattr(self, "model_family", None),
+                    cartridge_model_family=artifact_family,
+                    load_dtype=getattr(self, "load_dtype", None),
+                    base_intermediate_size_override=self.base_intermediate_size,
+                    extended_intermediate_size_override=self.extended_intermediate_size,
+                    mounted_banks_sha256=None,
+                    capabilities=_QWEN_CAPABILITIES,
+                    allow_mismatch=allow_mismatch,
+                )
+            new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle)
+            if max_hi > self.extended_intermediate_size:
+                added = max(int(raw_bundle.get("widened_slots", 128)), max_hi - self.base_intermediate_size)
+                self._widen_mlp_layers(self.base_intermediate_size, added)
+        else:
+            new_carts, new_perm, new_grams, new_mods = {}, {}, {}, set()
+
+        prev_carts = getattr(self, "cartridges", {})
+        prev_perm = getattr(self, "permanent_static_layers", {})
+        prev_grams = getattr(self, "manifest_mode_grammars", {})
+        prev_mods = set(getattr(self, "modified_layers", set()) or set())
+        prev_sha = getattr(self, "_mounted_banks_sha256", None)
+        prev_bank = getattr(self, "active_bank", "Base")
+
+        self.cartridges = new_carts
+        self.permanent_static_layers = new_perm
+        self.manifest_mode_grammars = new_grams
+        self.modified_layers = prev_mods | new_mods
+        self.active_bank = "Uninitialized"
+        try:
+            self._mount_bank("Base")
+        except BaseException:
+            if not getattr(self, "_worker_poisoned", False):
+                self.cartridges = prev_carts
+                self.permanent_static_layers = prev_perm
+                self.manifest_mode_grammars = prev_grams
+                self.modified_layers = prev_mods
+                self._mounted_banks_sha256 = prev_sha
+                self.active_bank = "Uninitialized"
+                try:
+                    self._mount_bank(prev_bank if prev_bank not in ("Uninitialized", "Poisoned") else "Base")
+                except BaseException:
+                    pass
+            raise
+        self.modified_layers = new_mods
+
+        self._mounted_banks_sha256 = compute_mounted_qwen_banks_sha256(
+            self.cartridges,
+            self.permanent_static_layers,
+            torch_mod=self.torch,
+            compute_dtype=getattr(self, "load_dtype", None),
+        )
+
+        slots, _ = self._ensure_kv_slot_table()
+        for slot in slots.values():
+            slot.last_logits = None
+            slot.last_logits_bank = "Uninitialized"
+            slot.active_ll_matcher = None
+            slot.active_grammar_span_key = None
+
+        available_banks = sorted(b for b in self.cartridges.keys() if b != "Base" and self.cartridges[b])
+        has_perm = any(bool(v) for v in self.permanent_static_layers.values())
+        mounted = bool(available_banks or has_perm)
+
+        prov["cartridge_model_family"] = artifact_family
+        prov["cartridge_sha256"] = manifest_sha
+        prov["cartridge_path"] = str(cpath.resolve()) if cpath is not None else None
+        prov["cartridge_mounted"] = mounted
+        if getattr(self.model, "config", None) is not None:
+            hello, compat = compute_measured_worker_hello(
+                model=self.model,
+                tokenizer=getattr(self, "tokenizer", None),
+                resolved_model_path=prov.get("resolved_model_path") or prov.get("resolved_local_path"),
+                requested_model=str(prov.get("requested_model") or getattr(self, "requested_model", "") or ""),
+                explicit_model_family=getattr(self, "model_family", None),
+                cartridge_model_family=artifact_family,
+                load_dtype=getattr(self, "load_dtype", None),
+                base_intermediate_size_override=self.base_intermediate_size,
+                extended_intermediate_size_override=self.extended_intermediate_size,
+                mounted_banks_sha256=self._mounted_banks_sha256,
+                capabilities=_QWEN_CAPABILITIES,
+                allow_mismatch=allow_mismatch,
+            )
+            prov["measured_hello"] = hello
+            if compat is not None:
+                prov["compatibility_key"] = compat
+        elif isinstance(prov.get("measured_hello"), dict):
+            if self._mounted_banks_sha256 is not None:
+                prov["measured_hello"]["mounted_banks_sha256"] = self._mounted_banks_sha256
+            else:
+                prov["measured_hello"].pop("mounted_banks_sha256", None)
+            prov["measured_hello"]["capabilities"] = sorted(_QWEN_CAPABILITIES)
+        self.runtime_provenance = prov
+
+        return {
+            "status": "reloaded_cartridge",
+            "worker_pid": int(os.getpid()),
+            "cartridge_mounted": mounted,
+            "mounted_banks_sha256": self._mounted_banks_sha256,
+            "available_banks": available_banks,
+            "has_permanent_static": has_perm,
+        }
 
     def _ensure_kv_slot_table(self) -> tuple[dict[str, _KvSlotState], str]:
         slots = self.__dict__.get("_kv_slots")
@@ -895,6 +1061,100 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         logits_cpu = logits.detach().to("cpu", dtype=self.torch.float32).clone()
         return buf.apply_matcher_mask_inplace(matcher, logits_cpu, legal_stop_token_ids=())
 
+    def refresh_slot_last_logits(
+        self,
+        bank: Any,
+        *,
+        effective_logits_bank: str | None = None,
+        before_final_token_fn: Any = None,
+    ) -> None:
+        """Recompute `slot.last_logits` on `(kv_len - 1)` prefix + final token for the active slot."""
+        _, active_id = self._ensure_kv_slot_table()
+        slot = self._current_slot()
+        self._assert_slot_not_poisoned(slot, active_id)
+        kv_len = len(slot.session_token_ids)
+        if kv_len < 1:
+            raise ValueError(f"Slot {active_id!r} has no session_token_ids to refresh last_logits")
+        prefix_ids = list(slot.session_token_ids[:-1])
+        final_tid = int(slot.session_token_ids[-1])
+        pkv = slot.past_key_values
+        can_crop_pure_gqa = (
+            kv_len == 1
+            or (
+                pkv is not None
+                and hasattr(pkv, "layers")
+                and len(pkv.layers) > 0
+                and all(
+                    not hasattr(lyr, "conv_states")
+                    and not hasattr(lyr, "recurrent_states")
+                    and isinstance(getattr(lyr, "keys", None), self.torch.Tensor)
+                    and isinstance(getattr(lyr, "values", None), self.torch.Tensor)
+                    and lyr.keys.ndim == 4
+                    and int(lyr.keys.shape[-2]) == kv_len
+                    and int(lyr.values.shape[-2]) == kv_len
+                    for lyr in pkv.layers
+                )
+            )
+        )
+        try:
+            if kv_len == 1:
+                pkv_prefix: Any = None
+                self._write_model_rope_deltas(None)
+            elif can_crop_pure_gqa:
+                pkv_prefix = _clone_past_key_values(pkv)
+                for lyr in pkv_prefix.layers:
+                    lyr.keys = lyr.keys[:, :, : kv_len - 1, :].contiguous()
+                    lyr.values = lyr.values[:, :, : kv_len - 1, :].contiguous()
+                if hasattr(pkv_prefix, "_seen_tokens"):
+                    pkv_prefix._seen_tokens = kv_len - 1
+                self._write_model_rope_deltas(slot.rope_deltas)
+            else:
+                old_banks = (
+                    list(slot.session_token_banks[:-1])
+                    if len(getattr(slot, "session_token_banks", ())) == kv_len
+                    else ["Base"] * (kv_len - 1)
+                )
+                coalesced: list[tuple[str, list[int]]] = []
+                for b_raw, tid in zip(old_banks, prefix_ids):
+                    eff_b = resolve_fallback_bank_key(b_raw, getattr(self, "cartridges", {}))
+                    if coalesced and coalesced[-1][0] == eff_b:
+                        coalesced[-1][1].append(int(tid))
+                    else:
+                        coalesced.append((eff_b, [int(tid)]))
+                self._write_model_rope_deltas(None)
+                pkv_prefix = None
+                for eff_b, chunk_ids in coalesced:
+                    self._mount_bank(eff_b)
+                    with self.torch.no_grad():
+                        pre_out = self.model(
+                            input_ids=self.torch.tensor([chunk_ids], dtype=self.torch.long, device=self.device),
+                            past_key_values=pkv_prefix,
+                            use_cache=True,
+                            logits_to_keep=1,
+                        )
+                    pkv_prefix = pre_out.past_key_values
+
+            self._mount_bank(bank)
+            if callable(before_final_token_fn):
+                before_final_token_fn()
+            with self.torch.no_grad():
+                out = self.model(
+                    input_ids=self.torch.tensor([[final_tid]], dtype=self.torch.long, device=self.device),
+                    past_key_values=pkv_prefix,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+            slot.past_key_values = out.past_key_values
+            slot.last_logits = out.logits[0, -1, :]
+            eff_label = effective_logits_bank if effective_logits_bank is not None else self.active_bank
+            slot.last_logits_bank = eff_label
+            slot.rope_deltas = self._read_model_rope_deltas()
+            if len(getattr(slot, "session_token_banks", ())) == kv_len:
+                slot.session_token_banks[-1] = eff_label
+        except BaseException as exc:
+            self._poison_slot(slot, f"refresh_slot_last_logits failed: {exc}")
+            raise
+
     def sample_token(
         self,
         bank: Any,
@@ -911,6 +1171,8 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         _, active_id = self._ensure_kv_slot_table()
         slot = self._current_slot()
         self._assert_slot_not_poisoned(slot, active_id)
+        if slot.last_logits is None and slot.session_token_ids:
+            self.refresh_slot_last_logits(bank)
         if slot.last_logits is None:
             raise RuntimeError("sample_token called before any prefill")
         bank_key = normalize_bank_key(bank)

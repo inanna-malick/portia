@@ -107,6 +107,11 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
         raise RuntimeError(
             f"worker_poisoned: {getattr(engine, '_worker_poison_reason', 'unrecoverable bank mount failure')}"
         )
+    if op == "reload_cartridge":
+        return engine.reload_cartridge(
+            req.get("cartridge_path"),
+            expected_sha256=req.get("expected_sha256"),
+        )
     if op == "generate_deflated_siblings":
         return generate_deflated_siblings_qwen(engine, req)
     if op == "generate_raw_tokens":
@@ -182,6 +187,8 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
             temperature=req.get("temperature"),
             top_p=req.get("top_p"),
         )
+        if not top_ids:
+            top_ids = top_fn(top_k)
         resp = {
             "status": "sampled_token",
             "token_id": int(tid),
