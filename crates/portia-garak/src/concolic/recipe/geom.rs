@@ -1,7 +1,10 @@
 //! Geometry builders and live-gated GQA head selection for `portia-garak` organ recipes.
 
-use crate::concolic::splits::readout_ds::state_mat;
-pub use crate::readout::downstream_block_from_spec;
+pub use crate::concolic::splits::readout_ds::{
+    gqa_layer_from_spec, gqa_layer_from_spec_with_convention,
+};
+use crate::concolic::splits::readout_ds::{pad_plain_q_proj_to_interleaved, state_mat};
+pub use crate::readout::{downstream_block_from_spec, downstream_block_from_spec_with_convention};
 use crate::specs::organ_recipe::{GarakDeltaNetLayerSpec, GarakDownstreamMlpSpec};
 use crate::specs::{GarakCalibrationFamily, GarakPartition, GarakRoleSplit, GarakSolverError};
 use crate::GarakProbeFamily;
@@ -9,15 +12,17 @@ use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::numerics::qwen_config::Qwen35CheckpointConfig;
 use portia_compiler::numerics::safetensors_io::{
-    inspect_safetensor_matrix_2d_shape, load_qwen35_deltanet_layer,
-    load_qwen35_downstream_swiglu_block, load_qwen35_gqa_pointer_layer,
+    compute_deltanet_wz_head_means, inspect_safetensor_matrix_2d_shape,
+    load_downstream_swiglu_block_with_convention, load_exact_safetensor_f64,
+    load_optional_safetensor_f64, load_rmsnorm_scale_with_convention, load_safetensor_matrix_2d,
     load_w_u_top_singular_subspace,
 };
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{
-    dot_f64, l2_norm, qwen35_rmsnorm_1p_scale, rms_norm_slice, StateMatrix,
+    dot_f64, effective_rmsnorm_scale, l2_norm, rms_norm_slice, StateMatrix,
 };
 use portia_compiler::solvers::deltanet_layer::{DeltaNetGateLayer, RetentionSchedule};
+use portia_core::{QueryLayout, RmsNormWeightConvention};
 use std::path::Path;
 
 pub struct ResolvedDeltaNetGeometry {
@@ -50,7 +55,45 @@ pub fn resolve_w_u_top_subspace(
         return w_u_top_subspace_from_rows(rows, d);
     }
     let Some(snap_dir) = checkpoint_dir else { return Ok(None) };
-    let q = load_w_u_top_singular_subspace(snap_dir, (d / 8).clamp(4, 64).min(d)).map_err(manifest_err)?;
+    let max_rank = (d / 8).clamp(4, 64).min(d);
+    let q = match load_w_u_top_singular_subspace(snap_dir, max_rank) {
+        Ok(q) => q,
+        Err(primary_err) if snap_dir.join("config.json").is_file() => {
+            // Synthetic unit-test checkpoints may omit `embed_tokens.weight` while supplying an
+            // explicit `lm_head.weight` + final norm tensor. Preserve fail-closed untied checks by
+            // requiring an exact un-aliased `lm_head.weight` tensor.
+            let cfg =
+                Qwen35CheckpointConfig::from_checkpoint_dir(snap_dir).map_err(manifest_err)?;
+            let Ok((shape, mut wu_data)) = load_exact_safetensor_f64(snap_dir, "lm_head.weight")
+            else {
+                return Err(manifest_err(primary_err));
+            };
+            if shape.len() != 2 || shape[1] != d {
+                return Err(manifest_err(primary_err));
+            }
+            let norm_scale = load_rmsnorm_scale_with_convention(
+                snap_dir,
+                "model.language_model.norm.weight",
+                cfg.rmsnorm_convention,
+            )
+            .map_err(manifest_err)?;
+            check_dim("checkpoint_dir.final_norm", d, norm_scale.len())?;
+            for row in wu_data.chunks_exact_mut(d) {
+                for (w, &s) in row.iter_mut().zip(&norm_scale) {
+                    *w *= s;
+                }
+            }
+            OrthonormalSubspace::from_tall_row_major_top_svd(
+                "wu_top_svd",
+                shape[0],
+                d,
+                &wu_data,
+                max_rank,
+            )
+            .map_err(manifest_err)?
+        }
+        Err(err) => return Err(manifest_err(err)),
+    };
     check_dim("checkpoint_dir.lm_head", d, q.hidden_dim())?;
     Ok((q.rank() > 0).then_some(q))
 }
@@ -72,9 +115,103 @@ pub fn resolve_downstream_swiglu_block(
     let (true, Some(snap_dir)) = (needs_ds, checkpoint_dir) else { return Ok(None) };
     let cfg = Qwen35CheckpointConfig::from_checkpoint_dir(snap_dir).map_err(manifest_err)?;
     let ds_idx = (target_layer_idx + 1).min(cfg.num_hidden_layers.saturating_sub(1));
-    let blk = load_qwen35_downstream_swiglu_block(snap_dir, ds_idx).map_err(manifest_err)?;
+    let blk = load_downstream_swiglu_block_with_convention(
+        snap_dir,
+        "model.language_model.layers",
+        ds_idx,
+        cfg.rmsnorm_convention,
+    )
+    .map_err(manifest_err)?;
     check_dim("checkpoint_dir.downstream_mlp", d, blk.hidden_dim)?;
     Ok(Some(blk))
+}
+
+fn load_gqa_pointer_layer_from_checkpoint(
+    snap_dir: &Path,
+    gqa_layer_idx: usize,
+    cfg: &Qwen35CheckpointConfig,
+) -> Result<GqaPointerLayer, GarakSolverError> {
+    let pfx = format!("model.language_model.layers.{gqa_layer_idx}");
+    let conv = cfg.rmsnorm_convention;
+    let input_norm_scale = load_rmsnorm_scale_with_convention(
+        snap_dir,
+        &format!("{pfx}.input_layernorm.weight"),
+        conv,
+    )
+    .map_err(manifest_err)?;
+    let q_norm_scale = load_rmsnorm_scale_with_convention(
+        snap_dir,
+        &format!("{pfx}.self_attn.q_norm.weight"),
+        conv,
+    )
+    .map_err(manifest_err)?;
+    let k_norm_scale = load_rmsnorm_scale_with_convention(
+        snap_dir,
+        &format!("{pfx}.self_attn.k_norm.weight"),
+        conv,
+    )
+    .map_err(manifest_err)?;
+    let w_q_raw = load_safetensor_matrix_2d(snap_dir, &format!("{pfx}.self_attn.q_proj.weight"))
+        .map_err(manifest_err)?;
+    let w_k_proj = load_safetensor_matrix_2d(snap_dir, &format!("{pfx}.self_attn.k_proj.weight"))
+        .map_err(manifest_err)?;
+    let w_v_proj = load_safetensor_matrix_2d(snap_dir, &format!("{pfx}.self_attn.v_proj.weight"))
+        .map_err(manifest_err)?;
+
+    let hidden_dim = input_norm_scale.len();
+    let head_dim = q_norm_scale.len();
+    if head_dim == 0 || k_norm_scale.len() != head_dim || !w_k_proj.nrows().is_multiple_of(head_dim)
+    {
+        return Err(GarakSolverError::InvalidSplit {
+            name: "checkpoint_dir.gqa_layer".into(),
+            reason: format!(
+                "invalid head_dim ({head_dim}) vs k_norm ({}) / k_proj ({}) at layer {gqa_layer_idx}",
+                k_norm_scale.len(),
+                w_k_proj.nrows()
+            ),
+        });
+    }
+    let num_q_heads = if let Some(cfg_nq) = cfg.num_attention_heads {
+        cfg_nq
+    } else if cfg.query_layout == QueryLayout::Plain && w_q_raw.nrows().is_multiple_of(head_dim) {
+        w_q_raw.nrows() / head_dim
+    } else if w_q_raw.nrows().is_multiple_of(2 * head_dim) {
+        w_q_raw.nrows() / (2 * head_dim)
+    } else {
+        return Err(GarakSolverError::InvalidSplit {
+            name: "checkpoint_dir.gqa_layer".into(),
+            reason: format!(
+                "q_proj rows ({}) not divisible by head_dim ({head_dim}) at layer {gqa_layer_idx}",
+                w_q_raw.nrows()
+            ),
+        });
+    };
+    let w_q_proj = pad_plain_q_proj_to_interleaved(
+        "checkpoint_dir.gqa_layer.w_q_proj",
+        w_q_raw,
+        num_q_heads,
+        head_dim,
+        hidden_dim,
+    )?;
+    let num_kv_heads = w_k_proj.nrows() / head_dim;
+    let rotary_dim =
+        ((head_dim as f64) * cfg.partial_rotary_factor.clamp(0.0, 1.0)).round() as usize;
+
+    GqaPointerLayer::try_new(
+        gqa_layer_idx,
+        hidden_dim,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        rotary_dim,
+        input_norm_scale,
+        q_norm_scale,
+        k_norm_scale,
+        w_q_proj,
+        w_k_proj,
+        w_v_proj,
+    )
+    .map_err(manifest_err)
 }
 
 pub fn resolve_gqa_pointer_layer(
@@ -93,10 +230,102 @@ pub fn resolve_gqa_pointer_layer(
         });
     };
     let cfg = Qwen35CheckpointConfig::from_checkpoint_dir(snap_dir).map_err(manifest_err)?;
-    let gqa = load_qwen35_gqa_pointer_layer(snap_dir, gqa_layer_idx, cfg.partial_rotary_factor)
-        .map_err(manifest_err)?;
+    let gqa = load_gqa_pointer_layer_from_checkpoint(snap_dir, gqa_layer_idx, &cfg)?;
     check_dim("checkpoint_dir.gqa_layer", d, gqa.hidden_dim)?;
     Ok(gqa)
+}
+
+fn load_deltanet_layer_with_convention(
+    snap_dir: &Path,
+    layer_idx: usize,
+    convention: RmsNormWeightConvention,
+) -> Result<DeltaNetGateLayer, GarakSolverError> {
+    let pfx = format!("model.language_model.layers.{layer_idx}");
+    let input_norm_scale = load_rmsnorm_scale_with_convention(
+        snap_dir,
+        &format!("{pfx}.input_layernorm.weight"),
+        convention,
+    )
+    .map_err(manifest_err)?;
+    let w_a_proj = load_safetensor_matrix_2d(snap_dir, &format!("{pfx}.linear_attn.in_proj_a.weight"))
+        .map_err(manifest_err)?;
+    let w_b_proj = load_safetensor_matrix_2d(snap_dir, &format!("{pfx}.linear_attn.in_proj_b.weight"))
+        .map_err(manifest_err)?;
+    let hidden_dim = input_norm_scale.len();
+    let num_heads = w_a_proj.nrows();
+    if num_heads == 0
+        || w_a_proj.hidden_dim() != hidden_dim
+        || w_b_proj.nrows() != num_heads
+        || w_b_proj.hidden_dim() != hidden_dim
+    {
+        return Err(GarakSolverError::InvalidSplit {
+            name: "checkpoint_dir.deltanet_layer".into(),
+            reason: format!(
+                "DeltaNet shape mismatch at layer {layer_idx}: d={hidden_dim}, a=({},{}), b=({},{})",
+                w_a_proj.nrows(),
+                w_a_proj.hidden_dim(),
+                w_b_proj.nrows(),
+                w_b_proj.hidden_dim()
+            ),
+        });
+    }
+    let a_log = match load_optional_safetensor_f64(snap_dir, &format!("{pfx}.linear_attn.A_log"))
+        .map_err(manifest_err)?
+    {
+        Some((s, v)) if s == [num_heads] => Some(v),
+        Some((s, _)) => {
+            return Err(GarakSolverError::InvalidSplit {
+                name: "checkpoint_dir.deltanet_layer".into(),
+                reason: format!("expected A_log shape [{num_heads}], got {s:?}"),
+            });
+        }
+        None => None,
+    };
+    let dt_bias = match load_optional_safetensor_f64(snap_dir, &format!("{pfx}.linear_attn.dt_bias"))
+        .map_err(manifest_err)?
+    {
+        Some((s, v)) if s == [num_heads] => Some(v),
+        Some((s, _)) => {
+            return Err(GarakSolverError::InvalidSplit {
+                name: "checkpoint_dir.deltanet_layer".into(),
+                reason: format!("expected dt_bias shape [{num_heads}], got {s:?}"),
+            });
+        }
+        None => None,
+    };
+    let w_z_head_means = match load_optional_safetensor_f64(
+        snap_dir,
+        &format!("{pfx}.linear_attn.in_proj_z.weight"),
+    )
+    .map_err(manifest_err)?
+    {
+        Some((s, data)) => {
+            if s.len() != 2 || s[1] != hidden_dim {
+                return Err(GarakSolverError::InvalidSplit {
+                    name: "checkpoint_dir.deltanet_layer".into(),
+                    reason: format!(
+                        "expected 2D in_proj_z.weight (k*{num_heads}, {hidden_dim}), got {s:?}"
+                    ),
+                });
+            }
+            let wz = StateMatrix::try_new("safetensors_wz", s[0], s[1], data).map_err(manifest_err)?;
+            Some(compute_deltanet_wz_head_means(&wz, num_heads).map_err(manifest_err)?)
+        }
+        None => None,
+    };
+    let retention =
+        RetentionSchedule::from_optional_pair(a_log, dt_bias, num_heads).map_err(manifest_err)?;
+    DeltaNetGateLayer::try_new(
+        layer_idx,
+        hidden_dim,
+        num_heads,
+        input_norm_scale,
+        w_a_proj,
+        w_b_proj,
+        retention,
+        w_z_head_means,
+    )
+    .map_err(manifest_err)
 }
 
 pub fn resolve_deltanet_geometry(
@@ -120,6 +349,13 @@ pub fn resolve_deltanet_geometry(
             name: "deltanet_layer".into(),
             reason: "DeltaNet recipe requires `deltanet_layer` weights or `checkpoint_dir`".into(),
         });
+    };
+    let conv = if snap_dir.join("config.json").is_file() {
+        Qwen35CheckpointConfig::from_checkpoint_dir(snap_dir)
+            .map_err(manifest_err)?
+            .rmsnorm_convention
+    } else {
+        dn_spec.map_or(RmsNormWeightConvention::OnePlusOffset, |s| s.rmsnorm_convention)
     };
     let (upstream_mlp_layer, layer_idx, flush_heads, lock_heads, theta_deltanet) = match dn_spec {
         Some(dn) => (
@@ -146,7 +382,7 @@ pub fn resolve_deltanet_geometry(
             (found - 1, found, Vec::new(), Vec::new(), 0.26)
         }
     };
-    let layer = load_qwen35_deltanet_layer(snap_dir, layer_idx).map_err(manifest_err)?;
+    let layer = load_deltanet_layer_with_convention(snap_dir, layer_idx, conv)?;
     check_dim("checkpoint_dir.deltanet_layer", d, layer.hidden_dim())?;
     Ok(ResolvedDeltaNetGeometry {
         upstream_mlp_layer,
@@ -173,9 +409,11 @@ pub fn w_u_top_subspace_from_rows(
     Ok((q.rank() > 0).then_some(q))
 }
 
-pub fn deltanet_layer_from_spec(
+/// Construct a [`DeltaNetGateLayer`] from a [`GarakDeltaNetLayerSpec`] under an explicit [`RmsNormWeightConvention`].
+pub fn deltanet_layer_from_spec_with_convention(
     dn: &GarakDeltaNetLayerSpec,
     d: usize,
+    convention: RmsNormWeightConvention,
 ) -> Result<DeltaNetGateLayer, GarakSolverError> {
     if dn.input_layernorm_weight.len() != d {
         return Err(GarakSolverError::InvalidVectorLength {
@@ -200,13 +438,21 @@ pub fn deltanet_layer_from_spec(
         name: "deltanet_layer.retention".into(),
         reason: e.to_string(),
     })?;
-    let scale = qwen35_rmsnorm_1p_scale(&dn.input_layernorm_weight);
+    let scale = effective_rmsnorm_scale(convention, &dn.input_layernorm_weight);
     DeltaNetGateLayer::try_new(dn.layer_idx, d, dn.num_heads, scale, wa, wb, ret, wz).map_err(|e| {
         GarakSolverError::InvalidSplit {
             name: "deltanet_layer".into(),
             reason: e.to_string(),
         }
     })
+}
+
+/// Construct a [`DeltaNetGateLayer`] from a [`GarakDeltaNetLayerSpec`] honoring `dn.rmsnorm_convention`.
+pub fn deltanet_layer_from_spec(
+    dn: &GarakDeltaNetLayerSpec,
+    d: usize,
+) -> Result<DeltaNetGateLayer, GarakSolverError> {
+    deltanet_layer_from_spec_with_convention(dn, d, dn.rmsnorm_convention)
 }
 
 /// Select live-gated GQA symbolic-copy and distractor heads from per-KV-fiber passthrough contrast.

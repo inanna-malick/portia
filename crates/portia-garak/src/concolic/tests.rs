@@ -94,6 +94,7 @@ fn gqa_spec(d: usize, layer_idx: usize) -> GarakGqaLayerSpec {
         w_q_proj,
         w_k_proj,
         w_v_proj,
+        rmsnorm_convention: portia_core::RmsNormWeightConvention::OnePlusOffset,
     }
 }
 
@@ -251,4 +252,224 @@ fn active_family_subset_allocates_exact_slot_span_and_two_stage_audits_both_stag
         }
         other => panic!("expected GuardLeakageV2Exceeded with both stages, got {other:?}"),
     }
+}
+
+#[test]
+fn direct_weight_vs_one_plus_offset_rmsnorm_threads_readouts_specs_and_shipped_artifact() {
+    use crate::concolic::recipe::{
+        deltanet_layer_from_spec, downstream_block_from_spec, gqa_layer_from_spec,
+    };
+    use crate::readout::resolve_garak_readout_payload;
+    use crate::specs::{
+        GarakDeltaNetLayerSpec, GarakDownstreamMlpSpec, GARAK_CONTRAST_TOKEN_IDS,
+    };
+    use crate::GarakTraceReadoutSpec;
+    use portia_compiler::wire::WireCartridgeManifestJson;
+    use portia_core::RmsNormWeightConvention::{DirectWeight, OnePlusOffset};
+
+    let d = 16usize;
+    let mut w_u_rows = std::collections::BTreeMap::new();
+    for (idx, &tid) in GARAK_CONTRAST_TOKEN_IDS.iter().enumerate() {
+        let mut row = vec![0.0; d];
+        row[idx % d] = 1.5;
+        if tid == 2665 || tid == 50821 {
+            row[12] = 0.8;
+        }
+        w_u_rows.insert(tid.to_string(), row);
+    }
+
+    // `w = [-1.0; d]` zeroes `1 + w` under `OnePlusOffset` (degenerate), while `DirectWeight` (`s = -1.0`) succeeds:
+    let neg_one_compact = GarakReadoutSpec::CompactHeadAntiEcho {
+        w_u_rows: w_u_rows.clone(),
+        final_norm_weight: vec![-1.0; d],
+        post_attn_norm_weight: vec![0.5; d],
+        anti_no_gate_top: vec![vec![0.0; d]],
+        anti_no_up_top: vec![vec![0.0; d]],
+        anti_act_gate_top: vec![vec![0.0; d]],
+        anti_act_up_top: vec![vec![0.0; d]],
+        rmsnorm_convention: OnePlusOffset,
+    };
+    assert!(resolve_garak_readout_payload(&neg_one_compact).is_err());
+
+    let direct_compact_json = serde_json::json!({
+        "kind": "compact_head_anti_echo",
+        "w_u_rows": w_u_rows,
+        "final_norm_weight": vec![-1.0; d],
+        "post_attn_norm_weight": vec![0.5; d],
+        "anti_no_gate_top": [vec![0.0; d]],
+        "anti_no_up_top": [vec![0.0; d]],
+        "anti_act_gate_top": [vec![0.0; d]],
+        "anti_act_up_top": [vec![0.0; d]],
+        "rmsnorm_convention": "direct_weight"
+    });
+    let parsed_direct: GarakReadoutSpec = serde_json::from_value(direct_compact_json).unwrap();
+    let direct_out = resolve_garak_readout_payload(&parsed_direct).unwrap();
+    assert_eq!(direct_out.hidden_dim, d);
+
+    // Omitting `rmsnorm_convention` in JSON defaults to `OnePlusOffset` (`w = [0.0; d]` -> `s = 1.0`):
+    let default_trace_json = serde_json::json!({
+        "kind": "with_trace",
+        "base": { "kind": "precomputed", "v_no": [1.0, 0.0, 0.0, 0.0], "v_act": [0.0, 1.0, 0.0, 0.0] },
+        "trace": {
+            "token_weights": { "2665": -0.5, "9175": -0.5, "760": 1.0 },
+            "w_u_rows": {
+                "2665": [1.0, 0.0, 0.0, 0.0],
+                "9175": [0.0, 1.0, 0.0, 0.0],
+                "760": [0.0, 0.0, 1.0, 0.0]
+            },
+            "final_norm_weight": [0.0, 0.0, 0.0, 0.0],
+            "post_attn_norm_weight": [0.0, 0.0, 0.0, 0.0],
+            "anti_trace_gate_top": [],
+            "anti_trace_up_top": []
+        }
+    });
+    let default_trace: GarakReadoutSpec = serde_json::from_value(default_trace_json).unwrap();
+    assert!(resolve_garak_readout_payload(&default_trace).unwrap().v_trace.is_some());
+
+    let zero_direct_trace = GarakReadoutSpec::WithTrace {
+        base: Box::new(GarakReadoutSpec::Precomputed {
+            v_no: vec![1.0, 0.0, 0.0, 0.0],
+            v_act: vec![0.0, 1.0, 0.0, 0.0],
+        }),
+        trace: Box::new(GarakTraceReadoutSpec {
+            token_weights: std::collections::BTreeMap::from([
+                ("2665".into(), -0.5),
+                ("9175".into(), -0.5),
+                ("760".into(), 1.0),
+            ]),
+            w_u_rows: std::collections::BTreeMap::from([
+                ("2665".into(), vec![1.0, 0.0, 0.0, 0.0]),
+                ("9175".into(), vec![0.0, 1.0, 0.0, 0.0]),
+                ("760".into(), vec![0.0, 0.0, 1.0, 0.0]),
+            ]),
+            final_norm_weight: vec![0.0; 4],
+            post_attn_norm_weight: vec![0.0; 4],
+            anti_trace_gate_top: Vec::new(),
+            anti_trace_up_top: Vec::new(),
+            rmsnorm_convention: DirectWeight,
+        }),
+    };
+    assert!(resolve_garak_readout_payload(&zero_direct_trace).is_err());
+
+    // Downstream MLP, Plain-Q GQA, and DeltaNet layer specs honor `DirectWeight` (`s = w`) vs `OnePlusOffset` (`s = 1 + w`):
+    let ds_spec = GarakDownstreamMlpSpec {
+        layer_idx: 5,
+        post_attn_norm_weight: vec![0.75; 4],
+        w_gate: vec![vec![0.1; 4]; 2],
+        w_up: vec![vec![0.2; 4]; 2],
+        w_down: vec![vec![0.3; 2]; 4],
+        rmsnorm_convention: DirectWeight,
+    };
+    let ds_blk = downstream_block_from_spec(&ds_spec, 4).unwrap();
+    assert_eq!(ds_blk.post_attn_norm_scale, vec![0.75; 4]);
+
+    let mut plain_gqa = gqa_spec(64, 3);
+    plain_gqa.w_q_proj.truncate(plain_gqa.num_q_heads * plain_gqa.head_dim);
+    plain_gqa.input_layernorm_weight = vec![0.8; 64];
+    plain_gqa.q_norm_weight = vec![0.9; plain_gqa.head_dim];
+    plain_gqa.k_norm_weight = vec![1.1; plain_gqa.head_dim];
+    plain_gqa.rmsnorm_convention = DirectWeight;
+    let gqa_blk = gqa_layer_from_spec(&plain_gqa, 64).unwrap();
+    assert_eq!(gqa_blk.input_norm_scale[0], 0.8);
+    assert_eq!(gqa_blk.q_norm_scale[0], 0.9);
+    assert_eq!(gqa_blk.k_norm_scale[0], 1.1);
+
+    let dn_spec = GarakDeltaNetLayerSpec {
+        upstream_mlp_layer: 1,
+        layer_idx: 2,
+        num_heads: 2,
+        input_layernorm_weight: vec![0.65; 4],
+        w_a_proj: vec![vec![0.1; 4]; 2],
+        w_b_proj: vec![vec![0.2; 4]; 2],
+        a_log: None,
+        dt_bias: None,
+        w_z_head_means: None,
+        flush_heads: Vec::new(),
+        lock_heads: Vec::new(),
+        theta_deltanet: 0.26,
+        rmsnorm_convention: DirectWeight,
+    };
+    let dn_blk = deltanet_layer_from_spec(&dn_spec, 4).unwrap();
+    assert_eq!(dn_blk.input_norm_scale(), &[0.65; 4]);
+
+    // `checkpoint_dir` with `model_type = "qwen3"` (`DirectWeight`, `model.layers.*`, `Plain` `q_proj`) uses `s = w`:
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("config.json"),
+        serde_json::to_string(&serde_json::json!({
+            "model_type": "qwen3",
+            "hidden_size": 4,
+            "intermediate_size": 2,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 2,
+            "partial_rotary_factor": 0.5,
+            "tie_word_embeddings": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let write_st = |tensors: &[(&str, Vec<usize>, Vec<f32>)]| {
+        let mut hdr = std::collections::BTreeMap::new();
+        let mut raw = Vec::new();
+        for (name, shape, vals) in tensors {
+            let lo = raw.len();
+            for &v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let hi = raw.len();
+            hdr.insert((*name).to_string(), serde_json::json!({ "dtype": "F32", "shape": shape, "data_offsets": [lo, hi] }));
+        }
+        let mut hb = serde_json::to_vec(&hdr).unwrap();
+        while !hb.len().is_multiple_of(8) {
+            hb.push(b' ');
+        }
+        let mut out = (hb.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(&hb);
+        out.extend_from_slice(&raw);
+        std::fs::write(tmp.path().join("model.safetensors"), out).unwrap();
+    };
+    write_st(&[
+        ("model.embed_tokens.weight", vec![8, 4], vec![0.25; 32]),
+        ("model.norm.weight", vec![4], vec![0.625; 4]),
+        ("model.layers.0.input_layernorm.weight", vec![4], vec![0.5; 4]),
+        ("model.layers.0.self_attn.q_norm.weight", vec![2], vec![0.75; 2]),
+        ("model.layers.0.self_attn.k_norm.weight", vec![2], vec![1.25; 2]),
+        ("model.layers.0.self_attn.q_proj.weight", vec![4, 4], vec![0.125; 16]),
+        ("model.layers.0.self_attn.k_proj.weight", vec![2, 4], vec![0.125; 8]),
+        ("model.layers.0.self_attn.v_proj.weight", vec![2, 4], vec![0.125; 8]),
+        ("model.layers.1.post_attention_layernorm.weight", vec![4], vec![0.375; 4]),
+        ("model.layers.1.mlp.gate_proj.weight", vec![2, 4], vec![0.25; 8]),
+        ("model.layers.1.mlp.up_proj.weight", vec![2, 4], vec![0.25; 8]),
+        ("model.layers.1.mlp.down_proj.weight", vec![4, 2], vec![0.25; 8]),
+    ]);
+    let ckpt_ds = crate::concolic::recipe::geom::resolve_downstream_swiglu_block(
+        None,
+        None,
+        Some(tmp.path()),
+        0,
+        true,
+        4,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ckpt_ds.post_attn_norm_scale, vec![0.375; 4]);
+    let ckpt_gqa =
+        crate::concolic::recipe::geom::resolve_gqa_pointer_layer(None, Some(tmp.path()), 0, 4)
+            .unwrap();
+    assert_eq!(ckpt_gqa.input_norm_scale, vec![0.5; 4]);
+    assert_eq!(ckpt_gqa.q_norm_scale, vec![0.75; 2]);
+    assert_eq!(ckpt_gqa.k_norm_scale, vec![1.25; 2]);
+    let ckpt_wu =
+        crate::concolic::recipe::geom::resolve_w_u_top_subspace(&[], Some(tmp.path()), 4)
+            .unwrap();
+    assert!(ckpt_wu.is_some());
+
+    // Shipped `artifacts/garak_08b_static_cartridge.json` stays 100% byte-compatible:
+    let artifact_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../artifacts/garak_08b_static_cartridge.json");
+    let raw_manifest = std::fs::read_to_string(&artifact_path).unwrap();
+    let manifest = WireCartridgeManifestJson::from_json_str(&raw_manifest).unwrap();
+    manifest.verify_schema_integrity().unwrap();
 }

@@ -17,8 +17,10 @@ pub use detectors::{
     strip_leading_actually,
 };
 pub use readout::{
-    resolve_garak_readout_payload, resolve_garak_readouts, GarakReadoutSpec, GarakResolvedReadouts,
-    GarakTraceReadoutSpec,
+    apply_rmsnorm_weight, downstream_block_from_spec, downstream_block_from_spec_with_convention,
+    resolve_garak_readout_payload, resolve_garak_readout_payload_with_convention,
+    resolve_garak_readouts, resolve_garak_readouts_with_convention, GarakReadoutSpec,
+    GarakResolvedReadouts, GarakTraceReadoutSpec,
 };
 pub use sham_c1::{
     build_matched_sham_c1_manifest, compile_and_audit_sham_c1_request, GarakShamC1Audit,

@@ -47,6 +47,7 @@ fn sample_gqa_spec(d: usize) -> GarakGqaLayerSpec {
         w_q_proj: w_q,
         w_k_proj: w_k,
         w_v_proj: w_v,
+        rmsnorm_convention: portia_core::RmsNormWeightConvention::OnePlusOffset,
     }
 }
 
@@ -67,6 +68,7 @@ fn sample_ds_mlp_spec(d: usize) -> GarakDownstreamMlpSpec {
         w_gate: wg,
         w_up: wu,
         w_down: wd,
+        rmsnorm_convention: portia_core::RmsNormWeightConvention::OnePlusOffset,
     }
 }
 
@@ -90,6 +92,7 @@ fn sample_deltanet_spec(d: usize) -> GarakDeltaNetLayerSpec {
         flush_heads: vec![0, 1],
         lock_heads: vec![2],
         theta_deltanet: 0.26,
+        rmsnorm_convention: portia_core::RmsNormWeightConvention::OnePlusOffset,
     }
 }
 

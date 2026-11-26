@@ -5,15 +5,30 @@ use crate::specs::{GarakDownstreamMlpSpec, GarakSolverError, GARAK_CONTRAST_TOKE
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{
-    apply_qwen35_rmsnorm_1p_weight, l2_norm, normalize_unit_vec, qwen35_rmsnorm_1p_scale,
-    StateMatrix,
+    effective_rmsnorm_scale, l2_norm, normalize_unit_vec, StateMatrix,
 };
-use portia_core::TokenId;
+use portia_core::{RmsNormWeightConvention, TokenId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const fn default_anti_echo_top_k() -> usize {
     24
+}
+
+/// Multiply vector `vec` coordinate-wise by effective RMSNorm gain under `convention`
+/// (`s = w` on `DirectWeight`, `s = 1 + w` on `OnePlusOffset`).
+#[inline]
+#[must_use]
+pub fn apply_rmsnorm_weight(
+    convention: RmsNormWeightConvention,
+    vec: &[f64],
+    raw_norm_weight: &[f64],
+) -> Vec<f64> {
+    debug_assert_eq!(vec.len(), raw_norm_weight.len());
+    vec.iter()
+        .zip(raw_norm_weight.iter())
+        .map(|(&v, &w)| v * convention.effective_gain(w))
+        .collect()
 }
 
 /// Compact or full readout head + downstream (`L_total - 1`) MLP anti-echo specification.
@@ -36,6 +51,8 @@ pub enum GarakReadoutSpec {
         anti_no_up_top: Vec<Vec<f64>>,
         anti_act_gate_top: Vec<Vec<f64>>,
         anti_act_up_top: Vec<Vec<f64>>,
+        #[serde(default)]
+        rmsnorm_convention: RmsNormWeightConvention,
     },
     FullDownstreamMlp {
         w_u_rows: BTreeMap<String, Vec<f64>>,
@@ -46,6 +63,8 @@ pub enum GarakReadoutSpec {
         w_down: Vec<Vec<f64>>,
         #[serde(default = "default_anti_echo_top_k")]
         top_k: usize,
+        #[serde(default)]
+        rmsnorm_convention: RmsNormWeightConvention,
     },
 }
 
@@ -58,6 +77,8 @@ pub struct GarakTraceReadoutSpec {
     pub post_attn_norm_weight: Vec<f64>,
     pub anti_trace_gate_top: Vec<Vec<f64>>,
     pub anti_trace_up_top: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub rmsnorm_convention: RmsNormWeightConvention,
 }
 
 /// Resolved unit-norm readout target vectors (`v_no`, `v_act`) in $\mathbb{R}^d$.
@@ -95,6 +116,7 @@ fn anti_echo_subspace(
     up_rows: &[Vec<f64>],
     post_attn_norm: &[f64],
     d: usize,
+    convention: RmsNormWeightConvention,
 ) -> Result<OrthonormalSubspace, GarakSolverError> {
     check_vec("post_attn_norm_weight", post_attn_norm, Some(d))?;
     let tot = gate_rows.len() + up_rows.len();
@@ -108,7 +130,7 @@ fn anti_echo_subspace(
                 expected_dim: d,
             });
         }
-        let s = apply_qwen35_rmsnorm_1p_weight(r, post_attn_norm);
+        let s = apply_rmsnorm_weight(convention, r, post_attn_norm);
         if l2_norm(&s) > 1e-12 {
             scaled.push(s);
         }
@@ -122,6 +144,7 @@ fn anti_echo_subspace(
         .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn downstream_block_from_slices(
     layer_idx: usize,
     mat_prefix: &str,
@@ -130,6 +153,7 @@ pub(crate) fn downstream_block_from_slices(
     w_up: &[Vec<f64>],
     w_down: &[Vec<f64>],
     d: usize,
+    convention: RmsNormWeightConvention,
 ) -> Result<DownstreamSwigluBlock, GarakSolverError> {
     if post_attn_norm_weight.len() != d {
         return Err(GarakSolverError::InvalidVectorLength {
@@ -142,15 +166,16 @@ pub(crate) fn downstream_block_from_slices(
     let wg = state_mat(&format!("{mat_prefix}.w_gate"), w_gate, Some(d))?;
     let wu = state_mat(&format!("{mat_prefix}.w_up"), w_up, Some(d))?;
     let wd = state_mat(&format!("{mat_prefix}.w_down"), w_down, Some(m_f))?;
-    let scale = qwen35_rmsnorm_1p_scale(post_attn_norm_weight);
+    let scale = effective_rmsnorm_scale(convention, post_attn_norm_weight);
     DownstreamSwigluBlock::from_raw_weights(layer_idx, scale, wg, wu, &wd)
         .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))
 }
 
-/// Construct a [`DownstreamSwigluBlock`] from a [`GarakDownstreamMlpSpec`] with canonical `(1 + w)` RMSNorm scaling.
-pub fn downstream_block_from_spec(
+/// Construct a [`DownstreamSwigluBlock`] from a [`GarakDownstreamMlpSpec`] under an explicit [`RmsNormWeightConvention`].
+pub fn downstream_block_from_spec_with_convention(
     ds: &GarakDownstreamMlpSpec,
     d: usize,
+    convention: RmsNormWeightConvention,
 ) -> Result<DownstreamSwigluBlock, GarakSolverError> {
     downstream_block_from_slices(
         ds.layer_idx,
@@ -160,13 +185,23 @@ pub fn downstream_block_from_spec(
         &ds.w_up,
         &ds.w_down,
         d,
+        convention,
     )
+}
+
+/// Construct a [`DownstreamSwigluBlock`] from a [`GarakDownstreamMlpSpec`] honoring `ds.rmsnorm_convention`.
+pub fn downstream_block_from_spec(
+    ds: &GarakDownstreamMlpSpec,
+    d: usize,
+) -> Result<DownstreamSwigluBlock, GarakSolverError> {
+    downstream_block_from_spec_with_convention(ds, d, ds.rmsnorm_convention)
 }
 
 fn w_u_eff_map(
     w_u_rows: &BTreeMap<String, Vec<f64>>,
     final_norm: &[f64],
     exp: Option<usize>,
+    convention: RmsNormWeightConvention,
 ) -> Result<(usize, BTreeMap<TokenId, Vec<f64>>), GarakSolverError> {
     let d = check_vec("final_norm_weight", final_norm, exp)?;
     let mut eff = BTreeMap::new();
@@ -177,7 +212,7 @@ fn w_u_eff_map(
         check_vec("w_u_rows", raw, Some(d))?;
         eff.insert(
             TokenId::new(tid),
-            apply_qwen35_rmsnorm_1p_weight(raw, final_norm),
+            apply_rmsnorm_weight(convention, raw, final_norm),
         );
     }
     Ok((d, eff))
@@ -190,8 +225,9 @@ pub(crate) fn compute_raw_no_and_act_directions(
     w_u_rows: &BTreeMap<String, Vec<f64>>,
     final_norm: &[f64],
     exp: Option<usize>,
+    convention: RmsNormWeightConvention,
 ) -> Result<RawReadoutBundle, GarakSolverError> {
-    let (d, eff) = w_u_eff_map(w_u_rows, final_norm, exp)?;
+    let (d, eff) = w_u_eff_map(w_u_rows, final_norm, exp, convention)?;
     let row = |id: u32| &eff[&TokenId::new(id)];
     let (r2665, r9175, r332) = (row(2665), row(9175), row(332));
     let (r1206, r9764, r27775) = (row(1206), row(9764), row(27775));
@@ -231,22 +267,25 @@ fn project_no_and_act(
     va: &[f64],
     post_attn_norm: &[f64],
     (no_g, no_u, act_g, act_u): AntiEchoPairs<'_>,
+    convention: RmsNormWeightConvention,
 ) -> Result<(Vec<f64>, Vec<f64>), GarakSolverError> {
-    let q_no = anti_echo_subspace("anti_no", no_g, no_u, post_attn_norm, d)?;
-    let q_act = anti_echo_subspace("anti_act", act_g, act_u, post_attn_norm, d)?;
+    let q_no = anti_echo_subspace("anti_no", no_g, no_u, post_attn_norm, d, convention)?;
+    let q_act = anti_echo_subspace("anti_act", act_g, act_u, post_attn_norm, d, convention)?;
     Ok((
         norm_checked(&q_no.project_out(vn), "v_no_projected")?,
         norm_checked(&q_act.project_out(va), "v_act_projected")?,
     ))
 }
 
-/// Resolve unit-norm `(v_no, v_act)` readout vectors in `f64` from any [`GarakReadoutSpec`] variant.
-pub fn resolve_garak_readouts(
+fn resolve_garak_readouts_inner(
     spec: &GarakReadoutSpec,
     expected_dim: Option<usize>,
+    override_convention: Option<RmsNormWeightConvention>,
 ) -> Result<(Vec<f64>, Vec<f64>), GarakSolverError> {
     match spec {
-        GarakReadoutSpec::WithTrace { base, .. } => resolve_garak_readouts(base, expected_dim),
+        GarakReadoutSpec::WithTrace { base, .. } => {
+            resolve_garak_readouts_inner(base, expected_dim, override_convention)
+        }
         GarakReadoutSpec::Precomputed { v_no, v_act } => {
             let d = check_vec("readout.v_no", v_no, expected_dim)?;
             check_vec("readout.v_act", v_act, Some(d))?;
@@ -260,10 +299,16 @@ pub fn resolve_garak_readouts(
             anti_no_up_top: nu,
             anti_act_gate_top: ag,
             anti_act_up_top: au,
+            rmsnorm_convention,
         } => {
-            let (d, _, vn, va) =
-                compute_raw_no_and_act_directions(w_u_rows, final_norm_weight, expected_dim)?;
-            project_no_and_act(d, &vn, &va, post_attn_norm_weight, (ng, nu, ag, au))
+            let conv = override_convention.unwrap_or(*rmsnorm_convention);
+            let (d, _, vn, va) = compute_raw_no_and_act_directions(
+                w_u_rows,
+                final_norm_weight,
+                expected_dim,
+                conv,
+            )?;
+            project_no_and_act(d, &vn, &va, post_attn_norm_weight, (ng, nu, ag, au), conv)
         }
         GarakReadoutSpec::FullDownstreamMlp {
             w_u_rows,
@@ -273,9 +318,15 @@ pub fn resolve_garak_readouts(
             w_up,
             w_down,
             top_k,
+            rmsnorm_convention,
         } => {
-            let (d, eff, vn, va) =
-                compute_raw_no_and_act_directions(w_u_rows, final_norm_weight, expected_dim)?;
+            let conv = override_convention.unwrap_or(*rmsnorm_convention);
+            let (d, eff, vn, va) = compute_raw_no_and_act_directions(
+                w_u_rows,
+                final_norm_weight,
+                expected_dim,
+                conv,
+            )?;
             let m_f = w_gate.len();
             if m_f == 0
                 || w_up.len() != m_f
@@ -321,18 +372,37 @@ pub fn resolve_garak_readouts(
                     .map(|j| r760[j] + r8160[j] + r332[j] - 3.0 * r50821[j])
                     .collect(),
             );
-            project_no_and_act(d, &vn, &va, post_attn_norm_weight, (&ng, &nu, &ag, &au))
+            project_no_and_act(d, &vn, &va, post_attn_norm_weight, (&ng, &nu, &ag, &au), conv)
         }
     }
+}
+
+/// Resolve unit-norm `(v_no, v_act)` readout vectors in `f64` from any [`GarakReadoutSpec`] variant.
+pub fn resolve_garak_readouts(
+    spec: &GarakReadoutSpec,
+    expected_dim: Option<usize>,
+) -> Result<(Vec<f64>, Vec<f64>), GarakSolverError> {
+    resolve_garak_readouts_inner(spec, expected_dim, None)
+}
+
+/// Resolve unit-norm `(v_no, v_act)` readout vectors overriding [`RmsNormWeightConvention`].
+pub fn resolve_garak_readouts_with_convention(
+    spec: &GarakReadoutSpec,
+    expected_dim: Option<usize>,
+    convention: RmsNormWeightConvention,
+) -> Result<(Vec<f64>, Vec<f64>), GarakSolverError> {
+    resolve_garak_readouts_inner(spec, expected_dim, Some(convention))
 }
 
 fn resolve_trace_readout(
     spec: &GarakReadoutSpec,
     d: usize,
+    override_convention: Option<RmsNormWeightConvention>,
 ) -> Result<Option<(Vec<f64>, OrthonormalSubspace)>, GarakSolverError> {
     let GarakReadoutSpec::WithTrace { trace, .. } = spec else {
         return Ok(None);
     };
+    let conv = override_convention.unwrap_or(trace.rmsnorm_convention);
     let inv = |r: &str| GarakSolverError::InvalidSplit {
         name: "trace.token_weights".into(),
         reason: r.into(),
@@ -356,7 +426,7 @@ fn resolve_trace_readout(
             },
         )?;
         check_vec("trace.unembedding", row, Some(d))?;
-        let eff_row = apply_qwen35_rmsnorm_1p_weight(row, &trace.final_norm_weight);
+        let eff_row = apply_rmsnorm_weight(conv, row, &trace.final_norm_weight);
         for j in 0..d {
             raw[j] += weight * eff_row[j];
         }
@@ -367,6 +437,7 @@ fn resolve_trace_readout(
         &trace.anti_trace_up_top,
         &trace.post_attn_norm_weight,
         d,
+        conv,
     )?;
     Ok(Some((norm_checked(&q.project_out(&raw), "v_trace")?, q)))
 }
@@ -377,7 +448,23 @@ pub fn resolve_garak_readout_payload(
 ) -> Result<GarakResolvedReadouts, GarakSolverError> {
     let (v_no, v_act) = resolve_garak_readouts(spec, None)?;
     let d = v_no.len();
-    let trace = resolve_trace_readout(spec, d)?;
+    let trace = resolve_trace_readout(spec, d, None)?;
+    Ok(GarakResolvedReadouts {
+        hidden_dim: d,
+        v_no,
+        v_act,
+        v_trace: trace.map(|(v, _)| v),
+    })
+}
+
+/// Resolve [`GarakReadoutSpec`] into [`GarakResolvedReadouts`] overriding [`RmsNormWeightConvention`].
+pub fn resolve_garak_readout_payload_with_convention(
+    spec: &GarakReadoutSpec,
+    convention: RmsNormWeightConvention,
+) -> Result<GarakResolvedReadouts, GarakSolverError> {
+    let (v_no, v_act) = resolve_garak_readouts_with_convention(spec, None, convention)?;
+    let d = v_no.len();
+    let trace = resolve_trace_readout(spec, d, Some(convention))?;
     Ok(GarakResolvedReadouts {
         hidden_dim: d,
         v_no,

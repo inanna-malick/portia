@@ -154,6 +154,7 @@ fn compact_full_downstream_and_trace_readouts_match_and_null_hostile_directions(
         w_up: w_up.clone(),
         w_down,
         top_k: 2,
+        rmsnorm_convention: portia_core::RmsNormWeightConvention::OnePlusOffset,
     };
     let (v_no_full, v_act_full) = resolve_garak_readouts(&full, Some(d)).unwrap();
 
@@ -165,6 +166,7 @@ fn compact_full_downstream_and_trace_readouts_match_and_null_hostile_directions(
         anti_no_up_top: vec![w_up[0].clone(), w_up[1].clone()],
         anti_act_gate_top: vec![w_gate[1].clone(), w_gate[0].clone()],
         anti_act_up_top: vec![w_up[1].clone(), w_up[0].clone()],
+        rmsnorm_convention: portia_core::RmsNormWeightConvention::OnePlusOffset,
     };
     let (v_no_comp, v_act_comp) = resolve_garak_readouts(&compact, Some(d)).unwrap();
 
@@ -207,6 +209,7 @@ fn compact_full_downstream_and_trace_readouts_match_and_null_hostile_directions(
             post_attn_norm_weight: vec![0.0; 4],
             anti_trace_gate_top: vec![axis(3)],
             anti_trace_up_top: vec![],
+            rmsnorm_convention: portia_core::RmsNormWeightConvention::OnePlusOffset,
         }),
     };
     let payload = resolve_garak_readout_payload(&trace_spec).unwrap();

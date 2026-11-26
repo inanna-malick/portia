@@ -217,6 +217,7 @@ pub fn synthetic_two_stage_gqa_spec(
         w_q_proj,
         w_k_proj,
         w_v_proj,
+        rmsnorm_convention: portia_core::RmsNormWeightConvention::OnePlusOffset,
     }
 }
 
