@@ -117,13 +117,35 @@ where
     )
 }
 
-/// Drive a prompt-blind (`∀prompt`) OODA turn sequence passing the exact [`AskWidgetKind`] witness on suspension.
+/// Drive a headless turn sequence. An explicit reset starts a fresh model and domain session.
 pub fn run_headless_epistemic_turn_sequence_with_widget_into<E>(
     env: &mut E,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
     reset_model_session: bool,
+    transcript_events: &mut Vec<SessionEvent>,
+    ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
+) -> Result<()>
+where
+    E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
+{
+    let reset_policy = if reset_model_session {
+        SessionResetPolicy::ResetModelAndEnvSession
+    } else {
+        SessionResetPolicy::PreserveWarmSessionKv
+    };
+    run_headless_turn_sequence_with_policy_into(
+        env, worker, user_prompt, max_turns, reset_policy, transcript_events, ask_callback,
+    )
+}
+
+pub(crate) fn run_headless_turn_sequence_with_policy_into<E>(
+    env: &mut E,
+    worker: &mut StdioQwenWorkerClient,
+    user_prompt: &str,
+    max_turns: usize,
+    reset_policy: SessionResetPolicy,
     transcript_events: &mut Vec<SessionEvent>,
     mut ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<()>
@@ -138,17 +160,13 @@ where
         "prompt": user_prompt,
         "state_version": state_version_before,
         "max_turns": max_turns,
-        "reset_model_session": reset_model_session,
+        "reset_model_session": reset_policy.resets_kv(),
     }))?;
 
     let config = EpisodeConfig {
         max_turns,
         max_tokens_per_turn: portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN,
-        reset_policy: if reset_model_session {
-            SessionResetPolicy::ResetKvPreserveDbSession
-        } else {
-            SessionResetPolicy::PreserveWarmSessionKv
-        },
+        reset_policy,
         ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
         capture: CaptureRequest::none(),
         base_ui_turn_index: 0,
