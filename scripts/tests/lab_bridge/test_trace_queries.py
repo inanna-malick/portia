@@ -173,7 +173,7 @@ def _write_sqlite_fixture(
             "INSERT INTO exo_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 ("ep-1", 0, "root", None, 0, "coordinator", "fork", "clean", 1, None, 0, 0.40, "[0.35]"),
-                ("ep-1", 1, "impl/core", "root", 1, "implementer", "bash", "clean", 1, None, 1, cos_val, mass_js),
+                ("ep-1", 1, "impl/core", "root", 0, "implementer", "bash", "clean", 1, None, 1, cos_val, mass_js),
                 (
                     "ep-1",
                     2,
@@ -289,6 +289,34 @@ class TraceQueriesUnifiedViewSuite(unittest.TestCase):
             finally:
                 con.close()
 
+    def test_verdicts_are_per_attempt_and_unobserved_runs_are_ungraded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            anchors = root / "anchors.parquet"
+            rows = [
+                {"anchor_id": i, "task_id": "shared-task", "run_id": run, "arm": "stock",
+                 "channel": "rg", "h0_pass": result, "trajectory_role": role}
+                for i, (run, result, role) in enumerate([
+                    ("first", False, "primary"), ("first", True, "cf_sibling:0"),
+                    ("second", True, "primary"), ("third", None, "primary"),
+                ])
+            ]
+            pq.write_table(pa.Table.from_pylist(rows), anchors)
+            jl = root / "turns_stream.jsonl"
+            jl.write_text(json.dumps({"episode_id": "fourth", "task_id": "shared-task", "arm": "stock",
+                                      "channel": "rg", "outcome_ok": True, "turn_id": 0}) + "\n")
+            with duckdb.connect(":memory:") as con:
+                flags = trace_queries.mount_trace_views(con, anchors_pq=anchors, jsonl_path=jl)
+                results = con.execute("SELECT episode_id, passed FROM episodes_v ORDER BY episode_id").fetchall()
+                self.assertEqual(results, [("first", False), ("fourth", None), ("second", True), ("third", None)])
+                result = trace_queries.execute_trace_query(con, flags, "status")
+                counts = dict(zip(result["columns"], result["rows"][0]))
+                self.assertEqual((counts["tasks"], counts["passed"], counts["ungraded"]), ("4", "1", "2"))
+                self.assertEqual(float(counts["pass_pct"]), 50.0)
+                output = root / "report.html"
+                trace_queries.render_trace_html_report(con, flags, out_html=output)
+                self.assertIn("UNGRADED", output.read_text())
+
     def test_sqlite_only_bundle_modes_and_raw_sql(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = _write_sqlite_fixture(Path(tmp) / "trace.sqlite")
@@ -391,13 +419,13 @@ class TraceQueriesUnifiedViewSuite(unittest.TestCase):
                 total_turns = con.execute("SELECT COUNT(*) FROM turns_v").fetchone()[0]
                 self.assertEqual(total_turns, 5)
 
-                # Verify SQLite `ep-1` turn 1 was enriched with Parquet `v41_whitened_max_lag4_cos` (0.991)
+                # The actor's local turn 0 is global step 1. Check its enrichment with Parquet `v41_whitened_max_lag4_cos` (0.991)
                 # and `attn_spans` `min_clause_mass` (0.015) without duplicating the turn!
                 enriched = con.execute(
                     """
                     SELECT v41_whitened_max_lag4_cos, min_clause_mass
                     FROM turns_v
-                    WHERE episode_id = 'ep-1' AND actor_id = 'impl/core' AND turn_id = 1
+                    WHERE episode_id = 'ep-1' AND actor_id = 'impl/core' AND turn_id = 0
                     """
                 ).fetchall()
                 self.assertEqual(len(enriched), 1)

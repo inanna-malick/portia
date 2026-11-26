@@ -794,7 +794,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         jj_commit_id: "c2".to_string(),
         rng_seed: 8,
         // Relative clause-attention drop (`0.40 -> 0.16`: >= 0.05 floor, but drop = 0.24 >= 0.15 and <= 0.45 * 0.40)
-        // AND stateful `WITH RECURSIVE` dirty_unverified mutation -> fold -> `unverified_merge`!
+        // Anchor metadata alone does not establish a change in verification posture.
         posture_after: WorktreePosture::Clean,
         outcome_ok: true,
         deflation_spec_sha16: None,
@@ -823,7 +823,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         .expect("backfill h0_pass=false");
     assert_eq!(updated, 2);
 
-    // 2. Verify relative `l23_drop` + stateful `unverified_merge` + `phenomena` + read-only `sql` sandbox + XSS-safe `html`:
+    // 2. Verify relative `l23_drop` and absence of inferred merge state + `phenomena` + read-only `sql` sandbox + XSS-safe `html`:
     let LabCommands::Trace { action: flares_act } = LabCli::try_parse_from([
         "portia-lab",
         "trace",
@@ -840,8 +840,8 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
     assert!(
         flares_md.contains("v41_rut=1")
             && flares_md.contains("l23_drop=1")
-            && flares_md.contains("unverified_merge=1"),
-        "expected relative drop + stateful unverified_merge in:\n{flares_md}"
+            && flares_md.contains("unverified_merge=0"),
+        "expected relative drop and no inferred merge in:\n{flares_md}"
     );
     assert!(estimate_charter_tokens(&flares_md) <= MAX_TRACE_CLI_TOKENS);
 

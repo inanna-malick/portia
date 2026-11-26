@@ -139,6 +139,8 @@ def synthesize_realistic_d1_bundle(bundle_dir: Path) -> BundlePaths:
                     ]
                 )
 
+    # One explicitly measured zero on head 2. Other sink cells have no observation.
+    attn_spans.append(AttnSpanRecord(0, 47, 2, "sink", 0.0))
     return write_unified_bundle(
         bundle_dir,
         anchors=anchors,
@@ -188,6 +190,16 @@ class InklingXRayD1BundleSuite(unittest.TestCase):
             self.assertTrue(bool((r_idx == -1).any().item()))
             self.assertFalse(bool((r_idx == 255).any().item()))
 
+            from mech_interp.inkling_xray.lenses import compute_block_attn_res_and_sink_lens
+
+            lens = compute_block_attn_res_and_sink_lens(from_dir)
+            self.assertIsNone(lens["l23_token_attn_mean"])
+            sink = torch.as_tensor(lens["l23_sink_by_head_token"])
+            self.assertEqual(float(sink[2, 0]), 0.0)
+            self.assertTrue(torch.isnan(sink[1]).all())
+            self.assertTrue(torch.isnan(torch.as_tensor(lens["l23_span_mean"][1:, 3])).all())
+            self.assertTrue(torch.isfinite(torch.as_tensor(lens["l23_span_mean"][:, :3])).all())
+
             # 2. Episode / turn / explicit `anchor_ids` slicing:
             pass_bundle = load_visit48_from_d1_bundle(bdir, episode_id="task-d1-pass")
             fail_bundle = load_visit48_from_d1_bundle(bdir, episode_id="task-d1-fail")
@@ -223,16 +235,21 @@ class InklingXRayD1BundleSuite(unittest.TestCase):
             bdir = tmp / "post_only_bundle"
             paths = synthesize_realistic_d1_bundle(bdir)
 
-            # Rewrite `states.safetensors` omitting `mlp_in` (simulating post-visit-only D1 capture):
+            # A historical flat capture has no generation manifest. Keep the sealed fixture intact.
+            import shutil
+            legacy_dir = tmp / "legacy_flat"
+            legacy_dir.mkdir()
+            for member in (paths.anchors_parquet, paths.expert_fires_parquet, paths.attn_spans_parquet):
+                shutil.copyfile(member, legacy_dir / member.name)
             from safetensors import safe_open
 
             with safe_open(str(paths.states_safetensors), framework="pt", device="cpu") as sf:
                 resid = sf.get_tensor("resid_post")
                 sv = sf.get_tensor("site_visits")
                 meta = dict(sf.metadata() or {})
-            save_file({"resid_post": resid, "site_visits": sv}, str(paths.states_safetensors), metadata=meta)
+            save_file({"resid_post": resid, "site_visits": sv}, str(legacy_dir / "states.safetensors"), metadata=meta)
 
-            loaded = load_visit48_sidecar(bdir)
+            loaded = load_visit48_sidecar(legacy_dir)
             self.assertEqual(loaded.metadata["z_pre_mlp_source"], "approximated_from_hidden_48")
             self.assertTrue(
                 torch.equal(loaded.tensors["z_pre_mlp_48"], loaded.tensors["hidden_48"])

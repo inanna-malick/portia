@@ -395,25 +395,40 @@ def render_visit48_four_card_suite(
     ax4b.set_title(f"Card 4B: Dynamic Top-{k_out} RMS Outlier Trajectories", fontsize=9.2, fontweight="bold")
     fig4.colorbar(im4b, ax=ax4b, fraction=0.032, pad=0.02)
 
-    im4c = ax4c.imshow(l4["l23_token_attn_mean"], aspect="auto", origin="lower", cmap="cividis", vmin=0.0, vmax=1.0)
-    ax4c.set_yticks(x_ticks)
-    ax4c.set_yticklabels([t_labels[i] for i in x_ticks], fontsize=7)
-    ax4c.set_xticks(x_ticks)
-    ax4c.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7)
-    ax4c.set_ylabel("Query Token", fontsize=8)
-    ax4c.set_xlabel("Key Token (Post-Sink Causal)", fontsize=8)
-    ax4c.set_title("Card 4C: L23 (v47) Post-Sink Clause Attention (Head Mean)", fontsize=9.2, fontweight="bold")
-    fig4.colorbar(im4c, ax=ax4c, fraction=0.032, pad=0.02)
+    token_map = l4["l23_token_attn_mean"]
+    span_map = l4["l23_span_mean"]
+    if token_map is not None or span_map is not None:
+        im4c = ax4c.imshow(token_map if token_map is not None else span_map,
+                           aspect="auto", origin="lower", cmap="cividis", vmin=0.0, vmax=1.0)
+        ax4c.set_yticks(x_ticks)
+        ax4c.set_yticklabels([t_labels[i] for i in x_ticks], fontsize=7)
+        if token_map is not None:
+            ax4c.set_xticks(x_ticks)
+            ax4c.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7)
+            ax4c.set_xlabel("Key token")
+            ax4c.set_title("Card 4C: L23 token attention")
+        else:
+            ax4c.set_xticks(range(4), ["Goal clause", "Previous edits", "Traceback", "Sink"], rotation=20)
+            ax4c.set_title("Card 4C: L23 recorded span masses")
+        fig4.colorbar(im4c, ax=ax4c, fraction=0.032, pad=0.02)
+    else:
+        ax4c.axis("off")
+        ax4c.text(0.5, 0.5, "L23 attention unavailable", ha="center", transform=ax4c.transAxes)
 
-    im4d = ax4d.imshow(l4["l23_sink_by_head_token"], aspect="auto", origin="lower", cmap="inferno", vmin=0.0, vmax=1.0)
-    n_heads = int(l4["l23_sink_by_head_token"].shape[0])
-    h_ticks = np.arange(0, n_heads, max(1, (n_heads + 15) // 16))
-    ax4d.set_yticks(h_ticks)
-    ax4d.set_yticklabels([f"H{h:02d}" for h in h_ticks], fontsize=7.5)
-    ax4d.set_xticks(x_ticks)
-    ax4d.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7)
-    ax4d.set_title("Card 4D: L23 (v47) Per-Head sink_proj Probability Mass", fontsize=9.2, fontweight="bold")
-    fig4.colorbar(im4d, ax=ax4d, fraction=0.032, pad=0.02)
+    sink_mass = l4["l23_sink_by_head_token"]
+    if sink_mass is not None:
+        im4d = ax4d.imshow(sink_mass, aspect="auto", origin="lower", cmap="inferno", vmin=0.0, vmax=1.0)
+        n_heads = sink_mass.shape[0]
+        h_ticks = np.arange(0, n_heads, max(1, (n_heads + 15) // 16))
+        ax4d.set_yticks(h_ticks)
+        ax4d.set_yticklabels([f"H{h:02d}" for h in h_ticks], fontsize=7.5)
+        ax4d.set_xticks(x_ticks)
+        ax4d.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7)
+        ax4d.set_title("Card 4D: L23 sink mass by head")
+        fig4.colorbar(im4d, ax=ax4d, fraction=0.032, pad=0.02)
+    else:
+        ax4d.axis("off")
+        ax4d.text(0.5, 0.5, "L23 sink mass unavailable", ha="center", transform=ax4d.transAxes)
     fig4.savefig(card4_path)
     plt.close(fig4)
 

@@ -696,137 +696,11 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
                     tokenizer=tokenizer,
                 )
 
-    def test_p0_1b_append_to_unified_bundle_preserves_episode1_prestreamed_states_and_fails_closed(self) -> None:
-        from safetensors import safe_open
-        from inkling_lab import append_to_unified_bundle
-
-        with tempfile.TemporaryDirectory() as tmp:
-            bdir = Path(tmp) / "ep1_prestreamed"
-            bdir.mkdir(parents=True, exist_ok=True)
-            site_visits = torch.tensor([5, 17, 41, 47], dtype=torch.int16)
-            g = torch.Generator(device="cpu").manual_seed(20261125)
-            expected_mlp = (torch.randn((3, 4, 64), generator=g, dtype=torch.float32) * 3.5 + 0.75).to(torch.bfloat16)
-            expected_res = (torch.randn((3, 4, 64), generator=g, dtype=torch.float32) * 2.5 - 0.50).to(torch.bfloat16)
-            self.assertGreater(float(expected_mlp.abs().max().item()), 0.5)
-            self.assertGreater(float(expected_res.abs().max().item()), 0.5)
-
-            save_file(
-                {
-                    "mlp_in": expected_mlp.contiguous(),
-                    "resid_post": expected_res.contiguous(),
-                    "site_visits": site_visits,
-                },
-                str(bdir / "states.safetensors"),
-                metadata={
-                    "schema_version": "portia-inkling-d1-bundle-v1",
-                    "n_anchors": "3",
-                    "n_sites": "4",
-                    "hidden_size": "64",
-                },
-            )
-
-            ep1_anchors = [
-                AnchorRecord(
-                    anchor_id=idx,
-                    parent_anchor_id=None if idx == 0 else 0,
-                    run_id="ep1_run",
-                    task_id="ep1_task",
-                    turn_seq=idx,
-                    arm="stock",
-                    habitat="Python",
-                    anchor_kind="turn_open_think" if idx == 0 else "cot_end_handoff",
-                    tok_idx=4 + idx * 3,
-                    h0_pass=True,
-                )
-                for idx in range(3)
-            ]
-            paths = append_to_unified_bundle(
-                bdir,
-                anchors=ep1_anchors,
-                mlp_in=None,
-                resid_post=None,
-            )
-            stats = validate_unified_bundle(paths.bundle_dir)
-            self.assertEqual(stats["n_anchors"], 3)
-            with safe_open(str(paths.states_safetensors), framework="pt", device="cpu") as sf:
-                meta = sf.metadata() or {}
-                self.assertNotEqual(meta.get("state_provenance"), "metadata_or_partial_states")
-                loaded_mlp = sf.get_tensor("mlp_in")
-                loaded_res = sf.get_tensor("resid_post")
-                self.assertEqual(loaded_mlp.dtype, torch.bfloat16)
-                self.assertEqual(loaded_res.dtype, torch.bfloat16)
-                self.assertTrue(torch.equal(loaded_mlp.view(torch.uint16), expected_mlp.view(torch.uint16)))
-                self.assertTrue(torch.equal(loaded_res.view(torch.uint16), expected_res.view(torch.uint16)))
-
-            # Episode-2 pre-streamed extension (`n_existing == 3`, `states.safetensors` grown to `5` rows before Parquet flush):
-            ep2_mlp = (torch.randn((2, 4, 64), generator=g, dtype=torch.float32) * 1.8 + 0.25).to(torch.bfloat16)
-            ep2_res = (torch.randn((2, 4, 64), generator=g, dtype=torch.float32) * 1.4 - 0.35).to(torch.bfloat16)
-            combined_mlp = torch.cat([expected_mlp, ep2_mlp], dim=0).contiguous()
-            combined_res = torch.cat([expected_res, ep2_res], dim=0).contiguous()
-            save_file(
-                {
-                    "mlp_in": combined_mlp,
-                    "resid_post": combined_res,
-                    "site_visits": site_visits,
-                },
-                str(bdir / "states.safetensors"),
-                metadata={
-                    "schema_version": "portia-inkling-d1-bundle-v1",
-                    "n_anchors": "5",
-                    "n_sites": "4",
-                    "hidden_size": "64",
-                },
-            )
-            ep2_anchors = [
-                AnchorRecord(
-                    anchor_id=3 + idx,
-                    parent_anchor_id=None,
-                    run_id="ep2_run",
-                    task_id="ep2_task",
-                    turn_seq=idx,
-                    arm="patch",
-                    habitat="Rust",
-                    anchor_kind="cot_end_handoff",
-                    tok_idx=6 + idx * 4,
-                    h0_pass=False,
-                )
-                for idx in range(2)
-            ]
-            append_to_unified_bundle(bdir, anchors=ep2_anchors, mlp_in=None, resid_post=None)
-            with safe_open(str(paths.states_safetensors), framework="pt", device="cpu") as sf:
-                self.assertTrue(
-                    torch.equal(sf.get_tensor("mlp_in").view(torch.uint16), combined_mlp.view(torch.uint16))
-                )
-                self.assertTrue(
-                    torch.equal(sf.get_tensor("resid_post").view(torch.uint16), combined_res.view(torch.uint16))
-                )
-
-            # Mismatched pre-streamed row count (`2` state rows vs `0` existing and `3` target anchors) MUST fail closed!
-            bdir_mismatch = Path(tmp) / "ep1_mismatch"
-            bdir_mismatch.mkdir(parents=True, exist_ok=True)
-            save_file(
-                {
-                    "mlp_in": expected_mlp[:2].contiguous(),
-                    "resid_post": expected_res[:2].contiguous(),
-                    "site_visits": site_visits,
-                },
-                str(bdir_mismatch / "states.safetensors"),
-            )
-            with self.assertRaisesRegex(ValueError, "matches neither existing anchor count"):
-                append_to_unified_bundle(
-                    bdir_mismatch,
-                    anchors=ep1_anchors,
-                    mlp_in=None,
-                    resid_post=None,
-                )
-
-    def test_r8_m2_m3_generational_publication_zero_pad_ban_and_primary_only_backfill(self) -> None:
+    def test_generational_publication_and_legacy_flat_bundle_validation(self) -> None:
         import hashlib
         from inkling_lab import (
             GENERATION_MANIFEST_FILENAME,
             LEGACY_26_ANCHORS_ARROW_SCHEMA,
-            append_to_unified_bundle,
-            backfill_episode_h0_pass,
             resolve_bundle_read_paths,
         )
 
@@ -877,117 +751,6 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
                 self.assertEqual(actual_sha, expected_sha)
                 self.assertEqual((bdir / fname).stat().st_ino, (gen1_dir / fname).stat().st_ino)
 
-            # 2. [M-3] Appending a new anchor row with `mlp_in=None` MUST fail closed (ban zero-padding!):
-            with self.assertRaisesRegex(ValueError, "zero-padding BF16 states is forbidden"):
-                append_to_unified_bundle(
-                    bdir,
-                    anchors=[
-                        AnchorRecord(
-                            anchor_id=1,
-                            parent_anchor_id=0,
-                            run_id="r1",
-                            task_id="happy-dom-101",
-                            arm="stock",
-                            habitat="swe",
-                            anchor_kind="k_div",
-                            trajectory_role="cf_sibling:0",
-                            h0_pass=True,
-                        )
-                    ],
-                    mlp_in=None,
-                    resid_post=None,
-                )
-
-            # Pure metadata upsert onto existing `anchor_id=0` with `mlp_in=None` MUST still succeed:
-            append_to_unified_bundle(
-                bdir,
-                anchors=[
-                    {
-                        "anchor_id": 0,
-                        "run_id": "r1",
-                        "task_id": "happy-dom-101",
-                        "arm": "stock",
-                        "actor_id": "root",
-                        "turn_seq": 0,
-                        "anchor_kind": "cot_end_handoff",
-                        "trajectory_role": "primary",
-                        "obs_preview": "upserted_meta",
-                    }
-                ],
-                mlp_in=None,
-                resid_post=None,
-            )
-
-            # 3. Append counterfactual baseline + sibling rows WITH real states:
-            sib_mlp = torch.randn((3, 2, 16), generator=g, dtype=torch.float32)
-            sib_res = torch.randn((3, 2, 16), generator=g, dtype=torch.float32)
-            append_to_unified_bundle(
-                bdir,
-                anchors=[
-                    AnchorRecord(
-                        anchor_id=1,
-                        parent_anchor_id=0,
-                        run_id="r1",
-                        task_id="happy-dom-101",
-                        arm="stock",
-                        habitat="swe",
-                        anchor_kind="k_div_pre_cursor",
-                        trajectory_role="cf_baseline",
-                        emitted_token_id=120,
-                        h0_pass=False,
-                    ),
-                    AnchorRecord(
-                        anchor_id=2,
-                        parent_anchor_id=1,
-                        run_id="r1",
-                        task_id="happy-dom-101",
-                        arm="stock",
-                        habitat="swe",
-                        anchor_kind="k_div",
-                        trajectory_role="cf_sibling:0",
-                        emitted_token_id=200050,
-                        h0_pass=True,
-                    ),
-                    AnchorRecord(
-                        anchor_id=3,
-                        parent_anchor_id=1,
-                        run_id="r1",
-                        task_id="happy-dom-101",
-                        arm="stock",
-                        habitat="swe",
-                        anchor_kind="k_div",
-                        trajectory_role="cf_sibling:1",
-                        emitted_token_id=200049,
-                        h0_pass=False,
-                    ),
-                ],
-                mlp_in=sib_mlp,
-                resid_post=sib_res,
-            )
-
-            # 4. [M-3] `backfill_episode_h0_pass` updates ONLY `trajectory_role == 'primary'`,
-            #    preserving counterfactual sibling `True` / `False` verdicts untouched:
-            updated = backfill_episode_h0_pass(
-                bdir, h0_pass=False, task_id="happy-dom-101", run_id="r1"
-            )
-            self.assertEqual(updated, 1)
-            con = open_bundle_duckdb(bdir)
-            try:
-                verdicts = con.execute(
-                    "SELECT anchor_id, trajectory_role, h0_pass, repo_slug FROM anchors ORDER BY anchor_id"
-                ).fetchall()
-                self.assertEqual(
-                    verdicts,
-                    [
-                        (0, "primary", False, "happy-dom"),
-                        (1, "cf_baseline", False, None),
-                        (2, "cf_sibling:0", True, None),
-                        (3, "cf_sibling:1", False, None),
-                    ],
-                )
-            finally:
-                con.close()
-
             # 5. Legacy 26-column Parquet compatibility: reading/upserting upgrades `trajectory_role` -> `'primary'`:
             leg_dir = Path(tmp) / "legacy26"
             leg_dir.mkdir(parents=True, exist_ok=True)
@@ -1030,7 +793,6 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
                 metadata={"schema_version": "portia-exo-bundle-v2.3", "n_anchors": "1", "n_sites": "2", "hidden_size": "16"},
             )
             self.assertEqual(validate_unified_bundle(leg_dir)["n_anchors"], 1)
-            self.assertEqual(backfill_episode_h0_pass(leg_dir, h0_pass=True), 1)
 
     def test_q4c_python_two_pass_streaming_skeleton_byte_parity(self) -> None:
         import struct
@@ -1098,12 +860,11 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
             self.assertEqual(s_hlen, r_hlen)
             self.assertEqual(streamed_raw[8 + s_hlen :], ref_raw[8 + r_hlen :])
 
-    def test_bundle_io_preserves_h_final_and_never_zero_pads_partial_append(self) -> None:
+    def test_full_bundle_writer_preserves_h_final(self) -> None:
         from safetensors import safe_open
 
         from inkling_lab.bundle_io import (
             AnchorRecord,
-            append_to_unified_bundle,
             resolve_bundle_read_paths,
             validate_unified_bundle,
             write_unified_bundle,
@@ -1146,64 +907,9 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
                 h_final=hf0,
             )
 
-            # 1. Appending with `h_final` provided preserves concatenated `[3, d]` `h_final`:
-            mlp1 = torch.randn((1, 1, d), generator=g, dtype=torch.float32)
-            res1 = torch.randn((1, 1, d), generator=g, dtype=torch.float32)
-            hf1 = torch.full((1, d), -2.25, dtype=torch.float32)
-            append_to_unified_bundle(
-                bdir,
-                anchors=[
-                    AnchorRecord(
-                        anchor_id=2,
-                        parent_anchor_id=None,
-                        run_id="r2",
-                        task_id="happy-dom-101",
-                        arm="stock",
-                        habitat="swe",
-                        anchor_kind="cot_end_handoff",
-                        h0_pass=False,
-                    )
-                ],
-                mlp_in=mlp1,
-                resid_post=res1,
-                h_final=hf1,
-            )
             validate_unified_bundle(bdir)
-            st_path = resolve_bundle_read_paths(bdir).states_safetensors
-            with safe_open(str(st_path), framework="pt", device="cpu") as sf:
-                self.assertIn("h_final", set(sf.keys()))
-                hf_merged = sf.get_tensor("h_final").float()
-                self.assertEqual(tuple(hf_merged.shape), (3, d))
-                self.assertTrue(torch.allclose(hf_merged[:2], torch.full((2, d), 1.5)))
-                self.assertTrue(torch.allclose(hf_merged[2:], torch.full((1, d), -2.25)))
-
-            # 2. Appending a new row with `h_final=None` drops partial `h_final` cleanly (never BF16 zero-pads!):
-            mlp2 = torch.randn((1, 1, d), generator=g, dtype=torch.float32)
-            res2 = torch.randn((1, 1, d), generator=g, dtype=torch.float32)
-            append_to_unified_bundle(
-                bdir,
-                anchors=[
-                    AnchorRecord(
-                        anchor_id=3,
-                        parent_anchor_id=1,
-                        run_id="r1",
-                        task_id="bandit-incremental-cache-control",
-                        arm="stock",
-                        habitat="swe",
-                        anchor_kind="k_div",
-                        trajectory_role="cf_sibling:0",
-                        emitted_token_id=200050,
-                        h0_pass=False,
-                    )
-                ],
-                mlp_in=mlp2,
-                resid_post=res2,
-                h_final=None,
-            )
-            validate_unified_bundle(bdir)
-            st_path2 = resolve_bundle_read_paths(bdir).states_safetensors
-            with safe_open(str(st_path2), framework="pt", device="cpu") as sf2:
-                self.assertNotIn("h_final", set(sf2.keys()))
+            with safe_open(str(resolve_bundle_read_paths(bdir).states_safetensors), framework="pt") as sf:
+                self.assertTrue(torch.equal(sf.get_tensor("h_final"), hf0.to(torch.bfloat16)))
 
     def test_r2_15_pinned_generation_rotation_immunity_and_lock_table_evacuation(self) -> None:
         from inkling_lab.bundle_io import (

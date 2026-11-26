@@ -367,8 +367,11 @@ def render_card5_gate1_diode_router_wake(
     n_bundle_anchors = 0
     if bundle_dir is not None and str(bundle_dir).strip():
         b_root = Path(bundle_dir)
-        anchors_p = b_root / "anchors.parquet"
-        states_p = b_root / "states.safetensors"
+        from inkling_lab.bundle_io import resolve_bundle_read_paths
+
+        paths = resolve_bundle_read_paths(b_root, verify=True)
+        anchors_p = paths.anchors_parquet
+        states_p = paths.states_safetensors
         if not anchors_p.is_file() or not states_p.is_file():
             raise FileNotFoundError(
                 f"bundle_dir {b_root} must contain both anchors.parquet and states.safetensors"
