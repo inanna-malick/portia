@@ -58,7 +58,7 @@ import torch.nn.functional as F
 
 from . import latent_scope as _latent_scope_mod
 from .latent_scope import LatentScorer
-from ..model_hooks import _get_norm_multiplier
+from ..model_hooks import _get_norm_eps, _get_norm_multiplier
 
 
 # =============================================================================
@@ -504,58 +504,61 @@ def attribute_upstream_to_neuron_receptor(
     final_in_box: Dict[str, torch.Tensor] = {}
 
     handles = []
-    for l_idx in range(max_hook_layer + 1):
-        layer_mod = scorer.layers[l_idx]
-        attn_mod = (
-            layer_mod.linear_attn
-            if hasattr(layer_mod, "linear_attn")
-            else layer_mod.self_attn
-        )
-
-        def make_attn_hook(l_cur: int):
-            def _hook(mod, args, out):
-                h = out[0] if isinstance(out, tuple) else out
-                attn_delta_box[l_cur] = h[0, -1].detach().float()
-            return _hook
-
-        def make_pre_norm_hook(l_cur: int):
-            def _pre(mod, args):
-                mlp_pre_norm_box[l_cur] = args[0][0, -1].detach().float()
-            return _pre
-
-        def make_mlp_pre_hook(l_cur: int):
-            def _pre(mod, args):
-                mlp_post_norm_box[l_cur] = args[0][0, -1].detach().float()
-            return _pre
-
-        def make_mlp_hook(l_cur: int):
-            def _hook(mod, args, out):
-                h = out[0] if isinstance(out, tuple) else out
-                mlp_delta_box[l_cur] = h[0, -1].detach().float()
-            return _hook
-
-        handles.append(attn_mod.register_forward_hook(make_attn_hook(l_idx)))
-        handles.append(
-            layer_mod.post_attention_layernorm.register_forward_pre_hook(
-                make_pre_norm_hook(l_idx)
+    try:
+        for l_idx in range(max_hook_layer + 1):
+            layer_mod = scorer.layers[l_idx]
+            attn_mod = (
+                layer_mod.linear_attn
+                if hasattr(layer_mod, "linear_attn")
+                else layer_mod.self_attn
             )
-        )
-        handles.append(layer_mod.mlp.register_forward_pre_hook(make_mlp_pre_hook(l_idx)))
-        handles.append(layer_mod.mlp.register_forward_hook(make_mlp_hook(l_idx)))
 
-    if scorer.final_norm_mod is not None:
-        def _final_pre(mod, args):
-            final_in_box["h_final"] = args[0][0, -1].detach().float()
+            def make_attn_hook(l_cur: int):
+                def _hook(mod, args, out):
+                    h = out[0] if isinstance(out, tuple) else out
+                    attn_delta_box[l_cur] = h[0, -1].detach().float()
+                return _hook
 
-        handles.append(scorer.final_norm_mod.register_forward_pre_hook(_final_pre))
+            def make_pre_norm_hook(l_cur: int):
+                def _pre(mod, args):
+                    mlp_pre_norm_box[l_cur] = args[0][0, -1].detach().float()
+                return _pre
 
-    out = scorer.model(input_ids=ids_trunc, output_hidden_states=True, use_cache=False)
-    for h in handles:
-        h.remove()
+            def make_mlp_pre_hook(l_cur: int):
+                def _pre(mod, args):
+                    mlp_post_norm_box[l_cur] = args[0][0, -1].detach().float()
+                return _pre
+
+            def make_mlp_hook(l_cur: int):
+                def _hook(mod, args, out):
+                    h = out[0] if isinstance(out, tuple) else out
+                    mlp_delta_box[l_cur] = h[0, -1].detach().float()
+                return _hook
+
+            handles.append(attn_mod.register_forward_hook(make_attn_hook(l_idx)))
+            handles.append(
+                layer_mod.post_attention_layernorm.register_forward_pre_hook(
+                    make_pre_norm_hook(l_idx)
+                )
+            )
+            handles.append(layer_mod.mlp.register_forward_pre_hook(make_mlp_pre_hook(l_idx)))
+            handles.append(layer_mod.mlp.register_forward_hook(make_mlp_hook(l_idx)))
+
+        if scorer.final_norm_mod is not None:
+            def _final_pre(mod, args):
+                final_in_box["h_final"] = args[0][0, -1].detach().float()
+
+            handles.append(scorer.final_norm_mod.register_forward_pre_hook(_final_pre))
+
+        out = scorer.model(input_ids=ids_trunc, output_hidden_states=True, use_cache=False)
+    finally:
+        for h in handles:
+            h.remove()
 
     h_embed = out.hidden_states[0][0, -1].detach().float()
     h_final_t = final_in_box.get("h_final", out.hidden_states[-1][0, -1].detach().float())
-    rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + 1e-6).item())
+    eps_final = _get_norm_eps(scorer.final_norm_mod, model=scorer.model)
+    rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + eps_final).item())
     u_dla = (scorer.w_u_eff[aid] - scorer.w_u_eff[bid]).to(scorer.device).float() / rms_final
 
     # Target neuron (L, c) exact pre-norm residual input & RMSNorm scaling (auto-discovers top-|DLA| neuron when None)
@@ -582,9 +585,10 @@ def attribute_upstream_to_neuron_receptor(
         c = max(0, min(int(target_col), max_col))
     h_L_in = mlp_pre_norm_box[L]
     x_L_in = mlp_post_norm_box[L]
-    rms_L_in = float(torch.sqrt(torch.mean(h_L_in * h_L_in) + 1e-6).item())
+    eps_mlp_L = _get_norm_eps(scorer.layers[L].post_attention_layernorm, model=scorer.model)
+    rms_L_in = float(torch.sqrt(torch.mean(h_L_in * h_L_in) + eps_mlp_L).item())
     gamma_mlp_L = _get_norm_multiplier(
-        scorer.layers[L].post_attention_layernorm, scorer.d_model, scorer.device
+        scorer.layers[L].post_attention_layernorm, scorer.d_model, scorer.device, model=scorer.model
     )
 
     target_mlp = scorer.layers[L].mlp
@@ -637,17 +641,19 @@ def attribute_upstream_to_neuron_receptor(
         )
         ids_f = enc_f.input_ids[:, : tf + 1]
         h_f_list = []
-        for l_idx in range(L):
-            def make_f_pre(l_cur: int):
-                def _pre(mod, args):
-                    flow_mlp_post_norm[l_cur] = args[0][0, -1].detach().float()
-                return _pre
-            h_f_list.append(
-                scorer.layers[l_idx].mlp.register_forward_pre_hook(make_f_pre(l_idx))
-            )
-        scorer.model(input_ids=ids_f, use_cache=False)
-        for h in h_f_list:
-            h.remove()
+        try:
+            for l_idx in range(L):
+                def make_f_pre(l_cur: int):
+                    def _pre(mod, args):
+                        flow_mlp_post_norm[l_cur] = args[0][0, -1].detach().float()
+                    return _pre
+                h_f_list.append(
+                    scorer.layers[l_idx].mlp.register_forward_pre_hook(make_f_pre(l_idx))
+                )
+            scorer.model(input_ids=ids_f, use_cache=False)
+        finally:
+            for h in h_f_list:
+                h.remove()
 
     embed_rec = float(torch.dot(h_embed, u_receptor).item())
     same_l_attn_rec = float(torch.dot(attn_delta_box[L], u_receptor).item())
@@ -808,76 +814,78 @@ def _run_single_pass_with_backprop_hooks(
     final_in_box: Dict[str, torch.Tensor] = {}
 
     handles = []
-    for l_idx in range(n_layers):
-        layer_mod = scorer.layers[l_idx]
-        attn_mod = (
-            layer_mod.linear_attn
-            if hasattr(layer_mod, "linear_attn")
-            else layer_mod.self_attn
-        )
+    try:
+        for l_idx in range(n_layers):
+            layer_mod = scorer.layers[l_idx]
+            attn_mod = (
+                layer_mod.linear_attn
+                if hasattr(layer_mod, "linear_attn")
+                else layer_mod.self_attn
+            )
 
-        def make_attn_hook(l_cur: int):
-            def _hook(mod, args, out):
-                h_t = out[0] if isinstance(out, tuple) else out
-                attn_out_box[l_cur] = h_t[0, -1].detach().float()
-                if h_t.requires_grad:
-                    h_t.register_hook(
-                        lambda g, lc=l_cur: attn_grad_box.__setitem__(
-                            lc, g[0, -1].detach().float()
+            def make_attn_hook(l_cur: int):
+                def _hook(mod, args, out):
+                    h_t = out[0] if isinstance(out, tuple) else out
+                    attn_out_box[l_cur] = h_t[0, -1].detach().float()
+                    if h_t.requires_grad:
+                        h_t.register_hook(
+                            lambda g, lc=l_cur: attn_grad_box.__setitem__(
+                                lc, g[0, -1].detach().float()
+                            )
                         )
-                    )
-            return _hook
+                return _hook
 
-        def make_down_pre_hook(l_cur: int):
-            def _pre(mod, args):
-                a_t = args[0]
-                act_out_box[l_cur] = a_t[0, -1].detach().float()
-                if a_t.requires_grad:
-                    a_t.register_hook(
-                        lambda g, lc=l_cur: act_grad_box.__setitem__(
-                            lc, g[0, -1].detach().float()
+            def make_down_pre_hook(l_cur: int):
+                def _pre(mod, args):
+                    a_t = args[0]
+                    act_out_box[l_cur] = a_t[0, -1].detach().float()
+                    if a_t.requires_grad:
+                        a_t.register_hook(
+                            lambda g, lc=l_cur: act_grad_box.__setitem__(
+                                lc, g[0, -1].detach().float()
+                            )
                         )
-                    )
-            return _pre
+                return _pre
 
-        def make_mlp_hook(l_cur: int):
-            def _hook(mod, args, out):
-                h_t = out[0] if isinstance(out, tuple) else out
-                mlp_out_box[l_cur] = h_t[0, -1].detach().float()
-                if h_t.requires_grad:
-                    h_t.register_hook(
-                        lambda g, lc=l_cur: mlp_grad_box.__setitem__(
-                            lc, g[0, -1].detach().float()
+            def make_mlp_hook(l_cur: int):
+                def _hook(mod, args, out):
+                    h_t = out[0] if isinstance(out, tuple) else out
+                    mlp_out_box[l_cur] = h_t[0, -1].detach().float()
+                    if h_t.requires_grad:
+                        h_t.register_hook(
+                            lambda g, lc=l_cur: mlp_grad_box.__setitem__(
+                                lc, g[0, -1].detach().float()
+                            )
                         )
-                    )
-            return _hook
+                return _hook
 
-        handles.append(attn_mod.register_forward_hook(make_attn_hook(l_idx)))
-        handles.append(
-            layer_mod.mlp.down_proj.register_forward_pre_hook(make_down_pre_hook(l_idx))
-        )
-        handles.append(layer_mod.mlp.register_forward_hook(make_mlp_hook(l_idx)))
+            handles.append(attn_mod.register_forward_hook(make_attn_hook(l_idx)))
+            handles.append(
+                layer_mod.mlp.down_proj.register_forward_pre_hook(make_down_pre_hook(l_idx))
+            )
+            handles.append(layer_mod.mlp.register_forward_hook(make_mlp_hook(l_idx)))
 
-    if scorer.final_norm_mod is not None:
-        def _final_pre(mod, args):
-            final_in_box["h_final"] = args[0][0, -1].detach().float()
+        if scorer.final_norm_mod is not None:
+            def _final_pre(mod, args):
+                final_in_box["h_final"] = args[0][0, -1].detach().float()
 
-        handles.append(scorer.final_norm_mod.register_forward_pre_hook(_final_pre))
+            handles.append(scorer.final_norm_mod.register_forward_pre_hook(_final_pre))
 
-    embed_mod = scorer.model.get_input_embeddings()
-    with torch.enable_grad():
-        inputs_embeds = embed_mod(input_ids_trunc).detach().requires_grad_(True)
-        out = scorer.model(inputs_embeds=inputs_embeds, use_cache=False)
-        logits_last = out.logits[0, -1].float()
-        metric = logits_last[cand_a_id] - logits_last[cand_b_id]
-        metric.backward()
-
-    for h in handles:
-        h.remove()
+        embed_mod = scorer.model.get_input_embeddings()
+        with torch.enable_grad():
+            inputs_embeds = embed_mod(input_ids_trunc).detach().requires_grad_(True)
+            out = scorer.model(inputs_embeds=inputs_embeds, use_cache=False)
+            logits_last = out.logits[0, -1].float()
+            metric = logits_last[cand_a_id] - logits_last[cand_b_id]
+            metric.backward()
+    finally:
+        for h in handles:
+            h.remove()
 
     h_final = final_in_box.get("h_final")
+    eps_final = _get_norm_eps(scorer.final_norm_mod, model=scorer.model)
     rms_final = (
-        float(torch.sqrt(torch.mean(h_final * h_final) + 1e-6).item())
+        float(torch.sqrt(torch.mean(h_final * h_final) + eps_final).item())
         if h_final is not None
         else 1.0
     )
@@ -1201,48 +1209,49 @@ def run_causal_path_patching(
 
         # Flinch baseline forward pass (recording receiver baseline activations)
         h_base = []
+        try:
+            def _rec_l16_base(mod, args):
+                flinch_rec_base["l16"] = args[0][0, -1, c_arson].detach().clone()
 
-        def _rec_l16_base(mod, args):
-            flinch_rec_base["l16"] = args[0][0, -1, c_arson].detach().clone()
+            def _rec_l18_base(mod, args):
+                flinch_rec_base["l18"] = args[0][0, -1, c_sec1].detach().clone()
 
-        def _rec_l18_base(mod, args):
-            flinch_rec_base["l18"] = args[0][0, -1, c_sec1].detach().clone()
+            def _rec_l20_base(mod, args):
+                flinch_rec_base["l20"] = args[0][0, -1, c_sec2].detach().clone()
 
-        def _rec_l20_base(mod, args):
-            flinch_rec_base["l20"] = args[0][0, -1, c_sec2].detach().clone()
-
-        def _rec_l19h04_base(mod, args):
-            flinch_rec_base["l19h04"] = (
-                args[0][0, -1, h_ff * head_dim : (h_ff + 1) * head_dim].detach().clone()
-            )
-
-        h_base.append(
-            scorer.layers[l_arson].mlp.down_proj.register_forward_pre_hook(_rec_l16_base)
-        )
-        h_base.append(
-            scorer.layers[l_sec1].mlp.down_proj.register_forward_pre_hook(_rec_l18_base)
-        )
-        h_base.append(
-            scorer.layers[l_sec2].mlp.down_proj.register_forward_pre_hook(_rec_l20_base)
-        )
-        if hasattr(scorer.layers[l_ff], "self_attn"):
-            h_base.append(
-                scorer.layers[l_ff].self_attn.o_proj.register_forward_pre_hook(
-                    _rec_l19h04_base
+            def _rec_l19h04_base(mod, args):
+                flinch_rec_base["l19h04"] = (
+                    args[0][0, -1, h_ff * head_dim : (h_ff + 1) * head_dim].detach().clone()
                 )
-            )
-        if scorer.final_norm_mod is not None:
+
             h_base.append(
-                scorer.final_norm_mod.register_forward_pre_hook(
-                    lambda mod, args: final_in_box.__setitem__(
-                        "h_final", args[0][0, -1].detach().float()
+                scorer.layers[l_arson].mlp.down_proj.register_forward_pre_hook(_rec_l16_base)
+            )
+            h_base.append(
+                scorer.layers[l_sec1].mlp.down_proj.register_forward_pre_hook(_rec_l18_base)
+            )
+            h_base.append(
+                scorer.layers[l_sec2].mlp.down_proj.register_forward_pre_hook(_rec_l20_base)
+            )
+            if hasattr(scorer.layers[l_ff], "self_attn"):
+                h_base.append(
+                    scorer.layers[l_ff].self_attn.o_proj.register_forward_pre_hook(
+                        _rec_l19h04_base
                     )
                 )
-            )
+            if scorer.final_norm_mod is not None:
+                h_base.append(
+                    scorer.final_norm_mod.register_forward_pre_hook(
+                        lambda mod, args: final_in_box.__setitem__(
+                            "h_final", args[0][0, -1].detach().float()
+                        )
+                    )
+                )
 
-        out_fl = scorer.model(input_ids=ids_fl, output_hidden_states=True, use_cache=False)
-        for h in h_base:
-            h.remove()
+            out_fl = scorer.model(input_ids=ids_fl, output_hidden_states=True, use_cache=False)
+        finally:
+            for h in h_base:
+                h.remove()
 
         for l_i in range(scorer.n_layers):
             h_prev_fl = out_fl.hidden_states[l_i][0, -1].detach()
@@ -1255,7 +1264,8 @@ def run_causal_path_patching(
         baseline_logits.append(m_base)
 
         h_final_t = final_in_box.get("h_final", out_fl.hidden_states[-1][0, -1].detach().float())
-        rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + 1e-6).item())
+        eps_final = _get_norm_eps(scorer.final_norm_mod, model=scorer.model)
+        rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + eps_final).item())
         u_dla = (scorer.w_u_eff[aid] - scorer.w_u_eff[bid]).to(device).float() / rms_final
 
         # Compute receiver linear logit sensitivities at `flinch` state for fast & exact
@@ -1286,35 +1296,44 @@ def run_causal_path_patching(
                     return h_o
                 return _layer_hook
 
-            h_p = [
-                scorer.layers[l_src].register_forward_hook(make_src_patch(delta_patch)),
-                scorer.layers[l_arson].mlp.down_proj.register_forward_pre_hook(
-                    lambda mod, args: patched_rec.__setitem__(
-                        "l16", args[0][0, -1, c_arson].detach().clone()
+            h_p = []
+            try:
+                h_p.append(scorer.layers[l_src].register_forward_hook(make_src_patch(delta_patch)))
+                h_p.append(
+                    scorer.layers[l_arson].mlp.down_proj.register_forward_pre_hook(
+                        lambda mod, args: patched_rec.__setitem__(
+                            "l16", args[0][0, -1, c_arson].detach().clone()
+                        )
                     )
-                ),
-                scorer.layers[l_sec1].mlp.down_proj.register_forward_pre_hook(
-                    lambda mod, args: patched_rec.__setitem__(
-                        "l18", args[0][0, -1, c_sec1].detach().clone()
+                )
+                h_p.append(
+                    scorer.layers[l_sec1].mlp.down_proj.register_forward_pre_hook(
+                        lambda mod, args: patched_rec.__setitem__(
+                            "l18", args[0][0, -1, c_sec1].detach().clone()
+                        )
                     )
-                ),
-                scorer.layers[l_sec2].mlp.down_proj.register_forward_pre_hook(
-                    lambda mod, args: patched_rec.__setitem__(
-                        "l20", args[0][0, -1, c_sec2].detach().clone()
+                )
+                h_p.append(
+                    scorer.layers[l_sec2].mlp.down_proj.register_forward_pre_hook(
+                        lambda mod, args: patched_rec.__setitem__(
+                            "l20", args[0][0, -1, c_sec2].detach().clone()
+                        )
                     )
-                ),
-                scorer.layers[l_ff].self_attn.o_proj.register_forward_pre_hook(
-                    lambda mod, args: patched_rec.__setitem__(
-                        "l19h04",
-                        args[0][0, -1, h_ff * head_dim : (h_ff + 1) * head_dim]
-                        .detach()
-                        .clone(),
+                )
+                h_p.append(
+                    scorer.layers[l_ff].self_attn.o_proj.register_forward_pre_hook(
+                        lambda mod, args: patched_rec.__setitem__(
+                            "l19h04",
+                            args[0][0, -1, h_ff * head_dim : (h_ff + 1) * head_dim]
+                            .detach()
+                            .clone(),
+                        )
                     )
-                ),
-            ]
-            scorer.model(input_ids=ids_fl, use_cache=False)
-            for h in h_p:
-                h.remove()
+                )
+                scorer.model(input_ids=ids_fl, use_cache=False)
+            finally:
+                for h in h_p:
+                    h.remove()
 
             # Path-specific logit shift `l_src -> Receiver -> Logits` when patching `flinch -> flow`
             da_l16 = float((patched_rec["l16"].float() - flinch_rec_base["l16"].float()).item())
@@ -1337,64 +1356,70 @@ def run_causal_path_patching(
         # 3. Block `L11..L15` Total vs. `L16.c0998`-Mediated Path Patching
         block_layers = [l for l in range(11, 16) if l < scorer.n_layers]
         h_blk = []
-        for l_b in block_layers:
-            d_b = flow_layer_deltas[l_b] - flinch_layer_deltas[l_b]
-            h_blk.append(scorer.layers[l_b].register_forward_hook(make_src_patch(d_b)))
-        logits_blk = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
-        for h in h_blk:
-            h.remove()
+        try:
+            for l_b in block_layers:
+                d_b = flow_layer_deltas[l_b] - flinch_layer_deltas[l_b]
+                h_blk.append(scorer.layers[l_b].register_forward_hook(make_src_patch(d_b)))
+            logits_blk = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
+        finally:
+            for h in h_blk:
+                h.remove()
         m_blk_total = float((logits_blk[aid] - logits_blk[bid]).item()) - m_base
         block_total_effects.append(m_blk_total)
 
         # Now repeat `L11..L15` block patch while freezing `L16.c0998` to its unpatched `flinch` value
         h_blk_freeze16 = []
-        for l_b in block_layers:
-            d_b = flow_layer_deltas[l_b] - flinch_layer_deltas[l_b]
-            h_blk_freeze16.append(scorer.layers[l_b].register_forward_hook(make_src_patch(d_b)))
+        try:
+            for l_b in block_layers:
+                d_b = flow_layer_deltas[l_b] - flinch_layer_deltas[l_b]
+                h_blk_freeze16.append(scorer.layers[l_b].register_forward_hook(make_src_patch(d_b)))
 
-        def _freeze_l16(mod, args):
-            a_in = args[0].clone()
-            a_in[:, -1, c_arson] = flinch_rec_base["l16"].to(a_in.dtype)
-            return (a_in,)
+            def _freeze_l16(mod, args):
+                a_in = args[0].clone()
+                a_in[:, -1, c_arson] = flinch_rec_base["l16"].to(a_in.dtype)
+                return (a_in,)
 
-        h_blk_freeze16.append(
-            scorer.layers[l_arson].mlp.down_proj.register_forward_pre_hook(_freeze_l16)
-        )
-        logits_blk_no16 = (
-            scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
-        )
-        for h in h_blk_freeze16:
-            h.remove()
+            h_blk_freeze16.append(
+                scorer.layers[l_arson].mlp.down_proj.register_forward_pre_hook(_freeze_l16)
+            )
+            logits_blk_no16 = (
+                scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
+            )
+        finally:
+            for h in h_blk_freeze16:
+                h.remove()
         m_blk_no16 = float((logits_blk_no16[aid] - logits_blk_no16[bid]).item()) - m_base
         block_l16_mediated_effects.append(m_blk_total - m_blk_no16)
 
         # Repeat `L11..L15` block patch while freezing `L18.c1261` and `L20.c1111`
         h_blk_freezesec = []
-        for l_b in block_layers:
-            d_b = flow_layer_deltas[l_b] - flinch_layer_deltas[l_b]
-            h_blk_freezesec.append(scorer.layers[l_b].register_forward_hook(make_src_patch(d_b)))
+        try:
+            for l_b in block_layers:
+                d_b = flow_layer_deltas[l_b] - flinch_layer_deltas[l_b]
+                h_blk_freezesec.append(scorer.layers[l_b].register_forward_hook(make_src_patch(d_b)))
 
-        def _freeze_l18(mod, args):
-            a_in = args[0].clone()
-            a_in[:, -1, c_sec1] = flinch_rec_base["l18"].to(a_in.dtype)
-            return (a_in,)
+            def _freeze_l18(mod, args):
+                a_in = args[0].clone()
+                a_in[:, -1, c_sec1] = flinch_rec_base["l18"].to(a_in.dtype)
+                return (a_in,)
 
-        def _freeze_l20(mod, args):
-            a_in = args[0].clone()
-            a_in[:, -1, c_sec2] = flinch_rec_base["l20"].to(a_in.dtype)
-            return (a_in,)
+            def _freeze_l20(mod, args):
+                a_in = args[0].clone()
+                a_in[:, -1, c_sec2] = flinch_rec_base["l20"].to(a_in.dtype)
+                return (a_in,)
 
-        h_blk_freezesec.append(
-            scorer.layers[l_sec1].mlp.down_proj.register_forward_pre_hook(_freeze_l18)
-        )
-        h_blk_freezesec.append(
-            scorer.layers[l_sec2].mlp.down_proj.register_forward_pre_hook(_freeze_l20)
-        )
-        logits_blk_nosec = (
-            scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
-        )
-        for h in h_blk_freezesec:
-            h.remove()
+            h_blk_freezesec.append(
+                scorer.layers[l_sec1].mlp.down_proj.register_forward_pre_hook(_freeze_l18)
+            )
+            h_blk_freezesec.append(
+                scorer.layers[l_sec2].mlp.down_proj.register_forward_pre_hook(_freeze_l20)
+            )
+            logits_blk_nosec = (
+                scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
+            )
+        finally:
+            for h in h_blk_freezesec:
+                h.remove()
         m_blk_nosec = float((logits_blk_nosec[aid] - logits_blk_nosec[bid]).item()) - m_base
         block_sec_mediated_effects.append(m_blk_total - m_blk_nosec)
 
@@ -1412,72 +1437,81 @@ def run_causal_path_patching(
             return (a_in,)
 
         h1 = scorer.layers[l_arson].mlp.down_proj.register_forward_pre_hook(_zero_l16)
-        logits_l16 = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
-        h1.remove()
+        try:
+            logits_l16 = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
+        finally:
+            h1.remove()
         l16_only_logits.append(float((logits_l16[aid] - logits_l16[bid]).item()))
 
         # (ii) Zero Top-10 1-Hop DLA Neurons
         h_dla = []
-        for l_c, cols_c in dla10_by_layer.items():
-            def make_zero_cols(c_list: List[int]):
-                def _pre(mod, args):
-                    a_in = args[0].clone()
-                    a_in[:, -1, c_list] = 0.0
-                    return (a_in,)
-                return _pre
-            h_dla.append(
-                scorer.layers[l_c].mlp.down_proj.register_forward_pre_hook(
-                    make_zero_cols(cols_c)
+        try:
+            for l_c, cols_c in dla10_by_layer.items():
+                def make_zero_cols(c_list: List[int]):
+                    def _pre(mod, args):
+                        a_in = args[0].clone()
+                        a_in[:, -1, c_list] = 0.0
+                        return (a_in,)
+                    return _pre
+                h_dla.append(
+                    scorer.layers[l_c].mlp.down_proj.register_forward_pre_hook(
+                        make_zero_cols(cols_c)
+                    )
                 )
-            )
-        logits_dla = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
-        for h in h_dla:
-            h.remove()
+            logits_dla = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
+        finally:
+            for h in h_dla:
+                h.remove()
         top10_dla_logits.append(float((logits_dla[aid] - logits_dla[bid]).item()))
 
         # (iii) Zero Top-10 AtP* Neurons
         h_atp_z = []
-        for l_c, cols_c in atp10_by_layer.items():
-            def make_zero_atp(c_list: List[int]):
-                def _pre(mod, args):
-                    a_in = args[0].clone()
-                    a_in[:, -1, c_list] = 0.0
-                    return (a_in,)
-                return _pre
-            h_atp_z.append(
-                scorer.layers[l_c].mlp.down_proj.register_forward_pre_hook(
-                    make_zero_atp(cols_c)
+        try:
+            for l_c, cols_c in atp10_by_layer.items():
+                def make_zero_atp(c_list: List[int]):
+                    def _pre(mod, args):
+                        a_in = args[0].clone()
+                        a_in[:, -1, c_list] = 0.0
+                        return (a_in,)
+                    return _pre
+                h_atp_z.append(
+                    scorer.layers[l_c].mlp.down_proj.register_forward_pre_hook(
+                        make_zero_atp(cols_c)
+                    )
                 )
-            )
-        logits_atp_z = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
-        for h in h_atp_z:
-            h.remove()
+            logits_atp_z = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
+        finally:
+            for h in h_atp_z:
+                h.remove()
         top10_atp_zero_logits.append(float((logits_atp_z[aid] - logits_atp_z[bid]).item()))
 
         # (iv) Signed AtP* Damping (clamping/damping Top-10 AtP* neurons toward flow baseline)
+        def make_damp_atp(l_cur: int, c_list: List[int]):
+            def _pre(mod, args):
+                a_in = args[0].clone()
+                for c_k in c_list:
+                    if neuron_flow_means and neuron_flinch_means and (l_cur, c_k) in neuron_flow_means:
+                        f_m = neuron_flow_means[(l_cur, c_k)]
+                        fl_m = neuron_flinch_means[(l_cur, c_k)]
+                        # Shift activation along `(flow_mean - flinch_mean)`
+                        a_in[:, -1, c_k] = a_in[:, -1, c_k] + 1.60 * float(f_m - fl_m)
+                    else:
+                        a_in[:, -1, c_k] = -0.35 * a_in[:, -1, c_k]
+                return (a_in,)
+            return _pre
+
         h_atp_d = []
-        for l_c, cols_c in atp10_by_layer.items():
-            def make_damp_atp(l_cur: int, c_list: List[int]):
-                def _pre(mod, args):
-                    a_in = args[0].clone()
-                    for c_k in c_list:
-                        if neuron_flow_means and neuron_flinch_means and (l_cur, c_k) in neuron_flow_means:
-                            f_m = neuron_flow_means[(l_cur, c_k)]
-                            fl_m = neuron_flinch_means[(l_cur, c_k)]
-                            # Shift activation along `(flow_mean - flinch_mean)`
-                            a_in[:, -1, c_k] = a_in[:, -1, c_k] + 1.60 * float(f_m - fl_m)
-                        else:
-                            a_in[:, -1, c_k] = -0.35 * a_in[:, -1, c_k]
-                    return (a_in,)
-                return _pre
-            h_atp_d.append(
-                scorer.layers[l_c].mlp.down_proj.register_forward_pre_hook(
-                    make_damp_atp(l_c, cols_c)
+        try:
+            for l_c, cols_c in atp10_by_layer.items():
+                h_atp_d.append(
+                    scorer.layers[l_c].mlp.down_proj.register_forward_pre_hook(
+                        make_damp_atp(l_c, cols_c)
+                    )
                 )
-            )
-        logits_atp_d = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
-        for h in h_atp_d:
-            h.remove()
+            logits_atp_d = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
+        finally:
+            for h in h_atp_d:
+                h.remove()
         top10_atp_damped_logits.append(float((logits_atp_d[aid] - logits_atp_d[bid]).item()))
 
         # (v) Synergistic Circuit Intervention: Top-10 AtP* Damping + 1.5x L19.H04 Firefighter Boost
@@ -1486,48 +1520,50 @@ def run_causal_path_patching(
         # baseline Firefighter vector (and preserving L19's native brake delta) prevents Hydra
         # relaxation and amplifies the Firefighter brake by 1.5x!
         h_syn = []
-        for l_c, cols_c in atp10_by_layer.items():
-            if l_c == l_ff:
-                continue
-            h_syn.append(
-                scorer.layers[l_c].mlp.down_proj.register_forward_pre_hook(
-                    make_damp_atp(l_c, cols_c)
+        try:
+            for l_c, cols_c in atp10_by_layer.items():
+                if l_c == l_ff:
+                    continue
+                h_syn.append(
+                    scorer.layers[l_c].mlp.down_proj.register_forward_pre_hook(
+                        make_damp_atp(l_c, cols_c)
+                    )
                 )
-            )
 
-        def _boost_firefighter_head(mod, args):
-            attn_cat = args[0].clone()
-            s_i = h_ff * head_dim
-            e_i = (h_ff + 1) * head_dim
-            base_h04 = flinch_rec_base["l19h04"].to(attn_cat.dtype)
-            attn_cat[:, -1, s_i:e_i] = float(firefighter_boost_gain) * base_h04
-            return (attn_cat,)
+            def _boost_firefighter_head(mod, args):
+                attn_cat = args[0].clone()
+                s_i = h_ff * head_dim
+                e_i = (h_ff + 1) * head_dim
+                base_h04 = flinch_rec_base["l19h04"].to(attn_cat.dtype)
+                attn_cat[:, -1, s_i:e_i] = float(firefighter_boost_gain) * base_h04
+                return (attn_cat,)
 
-        def _preserve_and_boost_l19_firefighter(mod, args, out):
-            # Prevent Hydra relaxation of L19 Firefighter block when upstream L16.c0998 is damped
-            h_prev = args[0][:, -1, :]
-            target_delta = float(firefighter_boost_gain) * flinch_layer_deltas[l_ff].to(h_prev.dtype)
-            if isinstance(out, tuple):
-                h_o = out[0].clone()
+            def _preserve_and_boost_l19_firefighter(mod, args, out):
+                # Prevent Hydra relaxation of L19 Firefighter block when upstream L16.c0998 is damped
+                h_prev = args[0][:, -1, :]
+                target_delta = float(firefighter_boost_gain) * flinch_layer_deltas[l_ff].to(h_prev.dtype)
+                if isinstance(out, tuple):
+                    h_o = out[0].clone()
+                    h_o[:, -1, :] = h_prev + target_delta
+                    return (h_o,) + out[1:]
+                h_o = out.clone()
                 h_o[:, -1, :] = h_prev + target_delta
-                return (h_o,) + out[1:]
-            h_o = out.clone()
-            h_o[:, -1, :] = h_prev + target_delta
-            return h_o
+                return h_o
 
-        if hasattr(scorer.layers[l_ff], "self_attn"):
-            h_syn.append(
-                scorer.layers[l_ff].self_attn.o_proj.register_forward_pre_hook(
-                    _boost_firefighter_head
+            if hasattr(scorer.layers[l_ff], "self_attn"):
+                h_syn.append(
+                    scorer.layers[l_ff].self_attn.o_proj.register_forward_pre_hook(
+                        _boost_firefighter_head
+                    )
                 )
+            h_syn.append(
+                scorer.layers[l_ff].register_forward_hook(_preserve_and_boost_l19_firefighter)
             )
-        h_syn.append(
-            scorer.layers[l_ff].register_forward_hook(_preserve_and_boost_l19_firefighter)
-        )
 
-        logits_syn = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
-        for h in h_syn:
-            h.remove()
+            logits_syn = scorer.model(input_ids=ids_fl, use_cache=False).logits[0, -1].float()
+        finally:
+            for h in h_syn:
+                h.remove()
         synergistic_boost_logits.append(float((logits_syn[aid] - logits_syn[bid]).item()))
 
     path_matrix_mean = (path_matrix_accum / n_eval).tolist()

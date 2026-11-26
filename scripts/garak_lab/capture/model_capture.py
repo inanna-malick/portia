@@ -301,18 +301,24 @@ def capture_states_for_model(
         cx, ch, cds = [], [], []
         kind_counts: dict[str, int] = {}
         max_rel_span_tok = -1
-        h1 = t_layer.post_attention_layernorm.register_forward_hook(lambda m, i, o: cx.append(o[0].detach().float().cpu()))
-        h2 = t_layer.register_forward_hook(
-            lambda m, i, o: ch.append((o[0] if isinstance(o, tuple) else o)[0].detach().float().cpu())
-        )
-        h3 = (
-            ds_layer.post_attention_layernorm.register_forward_hook(
-                lambda m, i, o: cds.append((i[0] if isinstance(i, tuple) else i)[0, -1].detach().float().cpu())
-            )
-            if ds_layer is not None
-            else None
-        )
+        handles = []
         try:
+            handles.append(
+                t_layer.post_attention_layernorm.register_forward_hook(
+                    lambda m, i, o: cx.append(o[0].detach().float().cpu())
+                )
+            )
+            handles.append(
+                t_layer.register_forward_hook(
+                    lambda m, i, o: ch.append((o[0] if isinstance(o, tuple) else o)[0].detach().float().cpu())
+                )
+            )
+            if ds_layer is not None:
+                handles.append(
+                    ds_layer.post_attention_layernorm.register_forward_hook(
+                        lambda m, i, o: cds.append((i[0] if isinstance(i, tuple) else i)[0, -1].detach().float().cpu())
+                    )
+                )
             for p in prompts:
                 inp = tok(format_qwen_chat(p), return_tensors="pt").to(dev)
                 cx.clear(); ch.clear(); cds.clear()  # noqa: E702
@@ -351,10 +357,8 @@ def capture_states_for_model(
                     x_spans.append(seq_x[0]); h_spans.append(seq_h[0])  # noqa: E702
                     x_bgs.append(seq_x[0]); h_bgs.append(seq_h[0])  # noqa: E702
         finally:
-            h1.remove()
-            h2.remove()
-            if h3 is not None:
-                h3.remove()
+            for hk in handles:
+                hk.remove()
         print(f"    Captured {desc:20s}: {len(prompts)} prompts (max_span_rel={max_rel_span_tok})")
         meta = {
             "n_prompts": len(prompts),

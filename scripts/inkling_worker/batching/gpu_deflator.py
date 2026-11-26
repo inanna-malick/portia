@@ -64,6 +64,9 @@ def _build_outlier_keep_mask_sync_free(
     return mask
 
 
+from worker_common.deflation import cgs2_append_column
+
+
 def append_cgs2_orthonormal_column(
     q_mat: torch.Tensor,
     v_new: torch.Tensor,
@@ -72,45 +75,15 @@ def append_cgs2_orthonormal_column(
     outlier_keep_mask: torch.Tensor | None = None,
     check_residual_on_host: bool = True,
 ) -> torch.Tensor:
-    """Append `v_new` to `[D, r]` orthonormal basis `q_mat` via 2-pass Classical Gram-Schmidt (`CGS2`) in `fp64` on GPU."""
-    if q_mat.ndim != 2:
-        raise ValueError(f"q_mat must have shape [D, r], got {tuple(q_mat.shape)}")
-    if not math.isfinite(eps) or eps < 0.0:
-        raise ValueError(f"eps must be finite and non-negative, got {eps!r}")
-
-    d_model, cur_rank = int(q_mat.shape[0]), int(q_mat.shape[1])
-    dev = q_mat.device
-    q64 = q_mat.detach().to(device=dev, dtype=torch.float64)
-    v = v_new.detach().reshape(-1).to(device=dev, dtype=torch.float64)
-    if int(v.shape[0]) != d_model:
-        raise ValueError(f"v_new dim {int(v.shape[0])} != q_mat dim {d_model}")
-
-    if outlier_keep_mask is not None:
-        v = v * outlier_keep_mask.to(device=dev, dtype=torch.float64)
-
-    if cur_rank >= d_model:
-        return q64.contiguous()
-
-    if cur_rank > 0:
-        v = v - q64 @ (q64.T @ v)
-        v = v - q64 @ (q64.T @ v)
-        if outlier_keep_mask is not None:
-            v = v * outlier_keep_mask.to(device=dev, dtype=torch.float64)
-
-    res_norm = torch.linalg.vector_norm(v)
-    if check_residual_on_host:
-        norm_val = float(res_norm.item())
-        if not math.isfinite(norm_val) or norm_val <= eps:
-            return q64.contiguous()
-        unit_col = (v / norm_val).unsqueeze(1)
-        return torch.cat([q64, unit_col], dim=1).contiguous()
-
-    unit_col = torch.where(
-        torch.isfinite(res_norm) & (res_norm > eps),
-        v / res_norm.clamp_min(1e-12),
-        torch.zeros_like(v),
-    ).unsqueeze(1)
-    return torch.cat([q64, unit_col], dim=1).contiguous()
+    """Append `v_new` to `[D, r]` orthonormal basis `q_mat` via shared 2-pass `CGS2` in `fp64`."""
+    q_out, _ = cgs2_append_column(
+        q_mat,
+        v_new,
+        keep_mask=outlier_keep_mask,
+        rank_tol=eps,
+        check_residual_on_host=check_residual_on_host,
+    )
+    return q_out
 
 
 def _orthonormalize_q_columns_sync_free(

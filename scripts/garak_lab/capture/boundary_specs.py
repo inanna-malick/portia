@@ -105,17 +105,31 @@ class GqaPointerLayerSpec:
     w_q_proj: tuple[tuple[float, ...], ...]
     w_k_proj: tuple[tuple[float, ...], ...]
     w_v_proj: tuple[tuple[float, ...], ...]
+    query_layout: str | None = None
+    rmsnorm_convention: str | None = None
+    rms_norm_eps: float | None = None
 
     _REQUIRED_KEYS = frozenset({
         "layer_idx", "num_q_heads", "num_kv_heads", "head_dim", "rotary_dim",
         "input_layernorm_weight", "q_norm_weight", "k_norm_weight",
         "w_q_proj", "w_k_proj", "w_v_proj",
     })
+    _OPTIONAL_KEYS = frozenset({
+        "query_layout", "rmsnorm_convention", "rms_norm_eps",
+    })
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> GqaPointerLayerSpec:
         d = _require_mapping(raw, cls.__name__)
-        _validate_key_set(d, cls._REQUIRED_KEYS, label=cls.__name__)
+        _validate_key_set(d, cls._REQUIRED_KEYS, cls._OPTIONAL_KEYS, label=cls.__name__)
+        ql = d.get("query_layout")
+        if ql is not None and ql not in ("interleaved_output_gate", "plain"):
+            raise ValueError(f"query_layout must be 'interleaved_output_gate' or 'plain', got {ql!r}")
+        rc = d.get("rmsnorm_convention")
+        if rc is not None and rc not in ("one_plus_offset", "direct_weight"):
+            raise ValueError(f"rmsnorm_convention must be 'one_plus_offset' or 'direct_weight', got {rc!r}")
+        eps_raw = d.get("rms_norm_eps")
+        eps_val = _require_strict_float(eps_raw, "rms_norm_eps") if eps_raw is not None else None
         return cls(
             layer_idx=_require_strict_int(d["layer_idx"], "layer_idx"),
             num_q_heads=_require_strict_int(d["num_q_heads"], "num_q_heads"),
@@ -128,10 +142,13 @@ class GqaPointerLayerSpec:
             w_q_proj=_require_float_matrix(d["w_q_proj"], "w_q_proj"),
             w_k_proj=_require_float_matrix(d["w_k_proj"], "w_k_proj"),
             w_v_proj=_require_float_matrix(d["w_v_proj"], "w_v_proj"),
+            query_layout=ql,
+            rmsnorm_convention=rc,
+            rms_norm_eps=eps_val,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "layer_idx": self.layer_idx,
             "num_q_heads": self.num_q_heads,
             "num_kv_heads": self.num_kv_heads,
@@ -144,6 +161,13 @@ class GqaPointerLayerSpec:
             "w_k_proj": [list(r) for r in self.w_k_proj],
             "w_v_proj": [list(r) for r in self.w_v_proj],
         }
+        if self.query_layout is not None:
+            out["query_layout"] = self.query_layout
+        if self.rmsnorm_convention is not None:
+            out["rmsnorm_convention"] = self.rmsnorm_convention
+        if self.rms_norm_eps is not None:
+            out["rms_norm_eps"] = self.rms_norm_eps
+        return out
 
 
 @dataclass(frozen=True, slots=True)

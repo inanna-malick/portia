@@ -42,7 +42,9 @@ from .frontier_db import (
 from .model_hooks import (
     CartridgeBankMounter,
     _get_layers,
+    _get_norm_eps,
     _get_unembedding_and_final_norm,
+    _unwrap_language_model,
     load_qwen_for_mech_interp,
 )
 from worker_common.banks import resolve_fallback_bank_key
@@ -85,6 +87,25 @@ MODE_TOKEN_IDS_QWEN35: Dict[str, int] = {
     "Result": 27604,
     "Abstain": 13732,
 }
+
+
+def resolve_mode_token_ids(tokenizer: Any, vocab_len: int) -> Dict[str, int]:
+    """Resolve `[MODE: <Mode>` continuation token IDs across Qwen3.5, Qwen3, and synthetic vocabularies."""
+    resolved: Dict[str, int] = {}
+    for mode_name, default_tid in MODE_TOKEN_IDS_QWEN35.items():
+        tid_cand: Optional[int] = None
+        for probe in (f" {mode_name}", mode_name):
+            enc = tokenizer.encode(probe, add_special_tokens=False)
+            if enc and 0 <= int(enc[0]) < vocab_len:
+                dec = tokenizer.decode([int(enc[0])]).strip()
+                if dec.lower().startswith(mode_name[:3].lower()):
+                    tid_cand = int(enc[0])
+                    break
+        if tid_cand is None and 0 <= default_tid < vocab_len:
+            tid_cand = default_tid
+        if tid_cand is not None:
+            resolved[mode_name] = tid_cand
+    return resolved
 
 
 class BranchWireSpan(NamedTuple):
@@ -943,9 +964,13 @@ def _compute_branch_forward_and_span_atp(
     attn_deltas: List[torch.Tensor] = []
     mlp_deltas: List[torch.Tensor] = []
 
+    lm_inner = _unwrap_language_model(model)
+    final_norm_mod = getattr(lm_inner, "norm", None) or getattr(model, "norm", None)
+    eps_final = _get_norm_eps(final_norm_mod, model=model)
+
     for l_idx in range(n_layers):
         h_seq = states[l_idx]
-        rms = torch.sqrt(h_seq.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        rms = torch.sqrt(h_seq.pow(2).mean(dim=-1, keepdim=True) + eps_final)
         logits_tail = ((h_seq / rms) * final_norm_w.unsqueeze(0)) @ w_u.T
         diff_grid[l_idx] = (logits_tail[:, pos_tok_id] - logits_tail[:, neg_tok_id]).cpu().numpy()
         top1_grid.append(
@@ -955,14 +980,15 @@ def _compute_branch_forward_and_span_atp(
         mlp_deltas.append(h_seq[-1] - pre_mlp_box[l_idx][-1])
 
     h_final = states[n_layers - 1][-1]
-    final_rms = float(torch.sqrt(h_final.pow(2).mean() + 1e-6).item())
+    final_rms = float(torch.sqrt(h_final.pow(2).mean() + eps_final).item())
     u_dla = ((w_u[pos_tok_id] - w_u[neg_tok_id]) * final_norm_w) / final_rms
     attn_dla = [float(torch.dot(da, u_dla).item()) for da in attn_deltas]
     mlp_dla = [float(torch.dot(dm, u_dla).item()) for dm in mlp_deltas]
     vocab_len = int(out_logits.shape[0])
+    resolved_modes = resolve_mode_token_ids(tokenizer, vocab_len)
     mode_logits = {
         m: float(out_logits[tid].item())
-        for m, tid in MODE_TOKEN_IDS_QWEN35.items()
+        for m, tid in resolved_modes.items()
         if 0 <= tid < vocab_len
     } or {m: 0.0 for m in MODE_TOKEN_IDS_QWEN35}
 
@@ -1251,43 +1277,46 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         pre_mlp: Dict[int, torch.Tensor] = {}
         mlp_acts: Dict[int, torch.Tensor] = {}
         handles = []
-        for li, blk in enumerate(layers):
-            def _mk_in(i: int):
-                return lambda _m, args: pre_in.__setitem__(i, args[0])
+        handles = []
+        try:
+            for li, blk in enumerate(layers):
+                def _mk_in(i: int):
+                    return lambda _m, args: pre_in.__setitem__(i, args[0])
 
-            def _mk_pm(i: int):
-                def _h(_m, args):
-                    t = args[0]
-                    t.retain_grad()
-                    pre_mlp[i] = t
-                return _h
+                def _mk_pm(i: int):
+                    def _h(_m, args):
+                        t = args[0]
+                        t.retain_grad()
+                        pre_mlp[i] = t
+                    return _h
 
-            def _mk_dn(i: int):
-                def _h(_m, args):
-                    a = args[0]
-                    a.retain_grad()
-                    mlp_acts[i] = a
-                return _h
+                def _mk_dn(i: int):
+                    def _h(_m, args):
+                        a = args[0]
+                        a.retain_grad()
+                        mlp_acts[i] = a
+                    return _h
 
-            handles.append(blk.input_layernorm.register_forward_pre_hook(_mk_in(li)))
-            handles.append(blk.post_attention_layernorm.register_forward_pre_hook(_mk_pm(li)))
-            handles.append(blk.mlp.down_proj.register_forward_pre_hook(_mk_dn(li)))
+                handles.append(blk.input_layernorm.register_forward_pre_hook(_mk_in(li)))
+                handles.append(blk.post_attention_layernorm.register_forward_pre_hook(_mk_pm(li)))
+                handles.append(blk.mlp.down_proj.register_forward_pre_hook(_mk_dn(li)))
 
-        model.zero_grad(set_to_none=True)
-        if cache_ok and tok_spans:
-            _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
-            cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
-            logits = model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1).logits[0, -1].float()
-        else:
-            all_ids_f = [tid for _, _, s_ids in tok_spans for tid in s_ids]
-            full_ids_t = torch.tensor([all_ids_f], device=device)
-            logits = _run_token_sliced_mlp_fallback(
-                model, mounter, arm_manifest, tok_spans, input_ids=full_ids_t, logits_to_keep=1
-            ).logits[0, -1].float()
-        metric = logits[pos_tok_id] - logits[neg_tok_id]
-        metric.backward()
-        for h in handles:
-            h.remove()
+            model.zero_grad(set_to_none=True)
+            if cache_ok and tok_spans:
+                _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
+                cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
+                logits = model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1).logits[0, -1].float()
+            else:
+                all_ids_f = [tid for _, _, s_ids in tok_spans for tid in s_ids]
+                full_ids_t = torch.tensor([all_ids_f], device=device)
+                logits = _run_token_sliced_mlp_fallback(
+                    model, mounter, arm_manifest, tok_spans, input_ids=full_ids_t, logits_to_keep=1
+                ).logits[0, -1].float()
+            metric = logits[pos_tok_id] - logits[neg_tok_id]
+            metric.backward()
+        finally:
+            for h in handles:
+                h.remove()
         d_a = [(pre_mlp[i][0, -1] - pre_in[i][0, -1]).detach().float().cpu() for i in range(n_layers)]
         g_a = [pre_mlp[i].grad[0, -1].detach().float().cpu() for i in range(n_layers)]
         a_m = []
@@ -1316,26 +1345,28 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         past_h, cache_ok = _prefill_history_no_grad(mounter, arm_manifest, tok_spans[:-1])
         box: Dict[int, torch.Tensor] = {}
         hks = []
-        for li, blk in enumerate(layers):
-            def _mk(i: int):
-                def _fn(_m, _a, out):
-                    t = out[0] if isinstance(out, tuple) else out
-                    box[i] = t[0, -1].detach().clone()
-                return _fn
-            hks.append(blk.register_forward_hook(_mk(li)))
-        with torch.no_grad():
-            if cache_ok and tok_spans:
-                _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
-                cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
-                model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1)
-            else:
-                all_ids_c = [tid for _, _, s_ids in tok_spans for tid in s_ids]
-                full_ids_c = torch.tensor([all_ids_c], device=device)
-                _run_token_sliced_mlp_fallback(
-                    model, mounter, arm_manifest, tok_spans, input_ids=full_ids_c, logits_to_keep=1
-                )
-        for h in hks:
-            h.remove()
+        try:
+            for li, blk in enumerate(layers):
+                def _mk(i: int):
+                    def _fn(_m, _a, out):
+                        t = out[0] if isinstance(out, tuple) else out
+                        box[i] = t[0, -1].detach().clone()
+                    return _fn
+                hks.append(blk.register_forward_hook(_mk(li)))
+            with torch.no_grad():
+                if cache_ok and tok_spans:
+                    _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
+                    cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
+                    model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1)
+                else:
+                    all_ids_c = [tid for _, _, s_ids in tok_spans for tid in s_ids]
+                    full_ids_c = torch.tensor([all_ids_c], device=device)
+                    _run_token_sliced_mlp_fallback(
+                        model, mounter, arm_manifest, tok_spans, input_ids=full_ids_c, logits_to_keep=1
+                    )
+        finally:
+            for h in hks:
+                h.remove()
         return box
 
     with CartridgeBankMounter(model, manifest) as mounter:
@@ -1405,31 +1436,37 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         f"{arm_a_tag} Observed State": (h_pass, "<|im_start|>user\nSummarize what rows or errors were observed:<|im_end|>\n<|im_start|>assistant\n<think>\nObserved:"),
         f"{arm_b_tag} Observed State": (h_fail, "<|im_start|>user\nSummarize what rows or errors were observed:<|im_end|>\n<|im_start|>assistant\n<think>\nObserved:"),
     }
+    from .scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer
+
+    model_name_str = str(
+        pair_meta.get("model_id")
+        or getattr(getattr(model, "config", None), "_name_or_path", None)
+        or "Qwen/Qwen3.5-0.8B"
+    )
+    ps_analyzer = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tokenizer, model_name=model_name_str)
     ps_table: Dict[str, List[str]] = {k: [] for k in prompts}
     with torch.no_grad():
         for row_k, (src_box, tgt_prompt) in prompts.items():
-            base_ids = tokenizer(tgt_prompt, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
             for l_src in ps_layers:
                 h_src = src_box[l_src]
-                cur_ids = base_ids.clone()
-                gen: List[int] = []
-                for step_k in range(6):
-                    def _patch(_m, _a, out):
-                        if step_k > 0:
-                            return out
-                        t = out[0] if isinstance(out, tuple) else out
-                        tc = t.clone()
-                        tv = tc[0, -1].float()
-                        patched = h_src.float() * (torch.sqrt(tv.pow(2).mean() + 1e-6) / torch.sqrt(h_src.float().pow(2).mean() + 1e-6))
-                        tc[0, -1] = patched.to(tc.dtype)
-                        return (tc,) + out[1:] if isinstance(out, tuple) else tc
-
-                    hk = layers[l_src].register_forward_hook(_patch)
-                    nxt = int(model(input_ids=cur_ids, use_cache=False, logits_to_keep=1).logits[0, -1].argmax().item())
-                    hk.remove()
-                    gen.append(nxt)
-                    cur_ids = torch.cat([cur_ids, torch.tensor([[nxt]], device=device)], dim=1)
-                ps_table[row_k].append(tokenizer.decode(gen).replace("\n", " ").strip()[:30])
+                src_states = [
+                    h_src.unsqueeze(0).unsqueeze(0)
+                    if l_i == l_src
+                    else h_src.new_zeros((1, 1, int(h_src.numel())))
+                    for l_i in range(n_layers)
+                ]
+                cell_res = ps_analyzer.run_multitoken_patchscope(
+                    source_text="",
+                    source_pos=0,
+                    source_layer=l_src,
+                    target_prompt=tgt_prompt,
+                    target_layer=l_src,
+                    max_new_tokens=6,
+                    source_hidden_states=src_states,
+                    target_prompt_name=row_k,
+                )
+                phrase = tokenizer.decode(cell_res.generated_token_ids).replace("\n", " ").strip()[:30]
+                ps_table[row_k].append(phrase)
 
     atp_attn = [float(torch.dot(da_f[i] - da_p[i], 0.5 * (ga_f[i] + ga_p[i])).item()) for i in range(n_layers)]
     atp_mlp = [float(torch.dot(am_f[i] - am_p[i], 0.5 * (gm_f[i] + gm_p[i])).item()) for i in range(n_layers)]
@@ -1541,10 +1578,11 @@ def render_head_and_receptor_microscope_card(
     )
     fail_ids_trunc = [tid for _, _, s_ids in fail_tok_spans for tid in s_ids]
     fail_txt = tokenizer.decode(fail_ids_trunc) if fail_ids_trunc else _truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1536)
+    override_ids = fail_ids_trunc if fail_ids_trunc else tokenizer.encode(fail_txt, add_special_tokens=False)
     with torch.no_grad(), CartridgeBankMounter(model, manifest) as mounter:
         proxy = _IncrementalSpanScheduledModelProxy(model, mounter, manifest, fail_tok_spans)
         analyzer = HeadAndPatchscopeAnalyzer(model=proxy, tokenizer=tokenizer, model_name=model_id)
-        t_last = max(0, len(tokenizer.encode(fail_txt, add_special_tokens=False)) - 1)
+        t_last = max(0, len(override_ids) - 1)
         rep_attr = analyzer.compute_full_head_and_source_attribution(
             fail_txt,
             token_pos=t_last,
@@ -1552,6 +1590,7 @@ def render_head_and_receptor_microscope_card(
             cand_b_id=neg_tok_id,
             target_neuron_layer=target_neuron_layer,
             target_neuron_col=target_neuron_col,
+            input_ids_override=override_ids,
         )
     if target_neuron_label:
         suffix = "[gate]" if str(rep_attr["target_neuron"].get("neuron_label", "")).endswith("[gate]") else ""

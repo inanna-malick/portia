@@ -42,7 +42,11 @@ import torch.nn.functional as F
 
 from ..model_hooks import (
     _get_layers,
+    _get_norm_eps,
     _get_unembedding_and_final_norm,
+    _resolve_language_config,
+    _unwrap_language_model,
+    reconstruct_gqa_layer_head_writes,
 )
 from .subspace import (
     Subspace,
@@ -271,7 +275,8 @@ class LatentScorer:
         self.model_name = model_name
         self.layers = _get_layers(model)
         self.n_layers = len(self.layers)
-        self.d_model = int(model.config.hidden_size)
+        cfg_lang = _resolve_language_config(model)
+        self.d_model = int(cfg_lang.hidden_size)
         self.device = next(model.parameters()).device
 
         self.layer_types: List[str] = []
@@ -293,10 +298,11 @@ class LatentScorer:
         if len(self.full_gqa_layers) <= 8:
             self.pointer_gqa_layers = list(self.full_gqa_layers)
         else:
-            cand = [3, 7, 11, 15, 19, 23, self.n_layers - 1]
+            cand = [0, 3, 7, 11, 15, 19, 23, self.n_layers - 1]
             self.pointer_gqa_layers = sorted({l for l in cand if l in self.full_gqa_layers})
 
-        self.final_norm_mod = getattr(model.model, "norm", None) or getattr(
+        lm_inner = _unwrap_language_model(model)
+        self.final_norm_mod = getattr(lm_inner, "norm", None) or getattr(
             model, "norm", None
         )
         self.w_u, self.gamma_final = _get_unembedding_and_final_norm(model)
@@ -983,65 +989,68 @@ class LatentScorer:
         final_in_box: Dict[str, torch.Tensor] = {}
 
         handles = []
-        for l_idx in range(self.n_layers):
-            layer_mod = self.layers[l_idx]
-            attn_mod = (
-                layer_mod.linear_attn
-                if hasattr(layer_mod, "linear_attn")
-                else layer_mod.self_attn
-            )
-
-            def make_attn_hook(l_cur: int):
-                def _hook(mod, args, out):
-                    h = out[0] if isinstance(out, tuple) else out
-                    attn_delta_box[l_cur] = h[0, t].detach().float()
-                return _hook
-
-            def make_mlp_pre(l_cur: int):
-                def _pre(mod, args):
-                    mlp_in_box[l_cur] = args[0][0, t].detach().float()
-                return _pre
-
-            def make_mlp_hook(l_cur: int):
-                def _hook(mod, args, out):
-                    h = out[0] if isinstance(out, tuple) else out
-                    mlp_delta_box[l_cur] = h[0, t].detach().float()
-                return _hook
-
-            handles.append(attn_mod.register_forward_hook(make_attn_hook(l_idx)))
-            handles.append(layer_mod.mlp.register_forward_pre_hook(make_mlp_pre(l_idx)))
-            handles.append(layer_mod.mlp.register_forward_hook(make_mlp_hook(l_idx)))
-
-            if l_idx in self.pointer_gqa_layers and hasattr(layer_mod, "self_attn"):
-                def make_sa_pre(l_cur: int):
-                    def _sa_pre(mod, args, kwargs):
-                        h_in = args[0] if len(args) > 0 else kwargs["hidden_states"]
-                        pos_emb = kwargs.get(
-                            "position_embeddings", args[1] if len(args) > 1 else None
-                        )
-                        sa_in_box[l_cur] = (h_in.detach(), pos_emb)
-                    return _sa_pre
-
-                handles.append(
-                    layer_mod.self_attn.register_forward_pre_hook(
-                        make_sa_pre(l_idx), with_kwargs=True
-                    )
+        try:
+            for l_idx in range(self.n_layers):
+                layer_mod = self.layers[l_idx]
+                attn_mod = (
+                    layer_mod.linear_attn
+                    if hasattr(layer_mod, "linear_attn")
+                    else layer_mod.self_attn
                 )
 
-        if self.final_norm_mod is not None:
-            def _final_pre(mod, args):
-                final_in_box["h_final"] = args[0][0, t].detach().float()
+                def make_attn_hook(l_cur: int):
+                    def _hook(mod, args, out):
+                        h = out[0] if isinstance(out, tuple) else out
+                        attn_delta_box[l_cur] = h[0, t].detach().float()
+                    return _hook
 
-            handles.append(self.final_norm_mod.register_forward_pre_hook(_final_pre))
+                def make_mlp_pre(l_cur: int):
+                    def _pre(mod, args):
+                        mlp_in_box[l_cur] = args[0][0, t].detach().float()
+                    return _pre
 
-        out = self.model(input_ids=input_ids, output_hidden_states=True, use_cache=False)
-        for h in handles:
-            h.remove()
+                def make_mlp_hook(l_cur: int):
+                    def _hook(mod, args, out):
+                        h = out[0] if isinstance(out, tuple) else out
+                        mlp_delta_box[l_cur] = h[0, t].detach().float()
+                    return _hook
+
+                handles.append(attn_mod.register_forward_hook(make_attn_hook(l_idx)))
+                handles.append(layer_mod.mlp.register_forward_pre_hook(make_mlp_pre(l_idx)))
+                handles.append(layer_mod.mlp.register_forward_hook(make_mlp_hook(l_idx)))
+
+                if l_idx in self.pointer_gqa_layers and hasattr(layer_mod, "self_attn"):
+                    def make_sa_pre(l_cur: int):
+                        def _sa_pre(mod, args, kwargs):
+                            h_in = args[0] if len(args) > 0 else kwargs["hidden_states"]
+                            pos_emb = kwargs.get(
+                                "position_embeddings", args[1] if len(args) > 1 else None
+                            )
+                            sa_in_box[l_cur] = (h_in.detach(), pos_emb)
+                        return _sa_pre
+
+                    handles.append(
+                        layer_mod.self_attn.register_forward_pre_hook(
+                            make_sa_pre(l_idx), with_kwargs=True
+                        )
+                    )
+
+            if self.final_norm_mod is not None:
+                def _final_pre(mod, args):
+                    final_in_box["h_final"] = args[0][0, t].detach().float()
+
+                handles.append(self.final_norm_mod.register_forward_pre_hook(_final_pre))
+
+            out = self.model(input_ids=input_ids, output_hidden_states=True, use_cache=False)
+        finally:
+            for h in handles:
+                h.remove()
 
         all_hs = out.hidden_states
         h_embed = all_hs[0][0, t].float()
         h_final_t = final_in_box.get("h_final", all_hs[-1][0, t].float())
-        rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + 1e-6).item())
+        eps_final = _get_norm_eps(self.final_norm_mod, model=self.model)
+        rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + eps_final).item())
 
         # Exact TransformerLens Direct Logit Attribution readout direction:
         # `u_dla = (gamma_final * (W_U[aid] - W_U[bid])) / rms_final`
@@ -1164,59 +1173,35 @@ class LatentScorer:
             self.tokenizer.decode([tid]).replace("\n", "\\n") for tid in tok_id_list
         ]
 
-        cfg = self.model.config
+        cfg = _resolve_language_config(self.model)
         n_heads = int(cfg.num_attention_heads)
         n_kv_heads = int(cfg.num_key_value_heads)
         head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // n_heads))
-        kv_groups = n_heads // n_kv_heads
+        kv_groups = max(1, n_heads // n_kv_heads)
 
         for l_idx in self.pointer_gqa_layers:
             if l_idx not in sa_in_box:
                 continue
             sa = self.layers[l_idx].self_attn
             x_sa_in, pos_emb = sa_in_box[l_idx]
-            s_len = int(x_sa_in.shape[1])
-            hidden_shape = (1, s_len, -1, head_dim)
-            x_f = x_sa_in.float()
-
-            w_q = sa.q_proj.weight.detach().float()
-            w_k = sa.k_proj.weight.detach().float()
-            w_v = sa.v_proj.weight.detach().float()
-            w_o = sa.o_proj.weight.detach().float()
-
-            is_qwen35 = w_q.shape[0] == n_heads * head_dim * 2
-            if is_qwen35 and apply_rope_qwen35 is not None:
-                q_and_gate = (x_f @ w_q.T).view(1, s_len, n_heads, head_dim * 2)
-                q_raw, gate_raw = torch.chunk(q_and_gate, 2, dim=-1)
-                gate_sig = torch.sigmoid(gate_raw[0, t])
-                q_normed = sa.q_norm(q_raw.to(x_sa_in.dtype)).transpose(1, 2).float()
-                k_normed = sa.k_norm((x_f @ w_k.T).view(hidden_shape).to(x_sa_in.dtype)).transpose(1, 2).float()
-                cos, sin = pos_emb
-                q_rot, k_rot = apply_rope_qwen35(q_normed, k_normed, cos.float(), sin.float())
-            else:
-                q_raw = (x_f @ w_q.T).view(hidden_shape)
-                gate_sig = torch.ones((n_heads, head_dim), device=self.device, dtype=torch.float32)
-                q_normed = sa.q_norm(q_raw.to(x_sa_in.dtype)).transpose(1, 2).float()
-                k_normed = sa.k_norm((x_f @ w_k.T).view(hidden_shape).to(x_sa_in.dtype)).transpose(1, 2).float()
-                cos, sin = pos_emb
-                if apply_rope_qwen3 is not None:
-                    q_rot, k_rot = apply_rope_qwen3(q_normed, k_normed, cos.float(), sin.float())
-                else:
-                    q_rot, k_rot = q_normed, k_normed
-
-            v_states = (x_f @ w_v.T).view(1, s_len, n_kv_heads, head_dim)[0, : t + 1]
+            gqa_layer = reconstruct_gqa_layer_head_writes(
+                sa,
+                x_sa_in,
+                pos_emb,
+                n_heads=n_heads,
+                n_kv_heads=n_kv_heads,
+                head_dim=head_dim,
+                t=t,
+                device=self.device,
+            )
+            probs_per_head = gqa_layer["probs_per_head"]
+            gate_sig = gqa_layer["gate_sig"]
+            dh_per_head = gqa_layer["dh_per_head"]
 
             for h in range(n_heads):
                 h_kv = h // kv_groups
-                q_t_h = q_rot[0, h, t, :]
-                k_all_h = k_rot[0, h_kv, : t + 1, :]
-                scores_h = (k_all_h @ q_t_h) * (head_dim**-0.5)
-                probs_h = F.softmax(scores_h, dim=-1)
-
-                attn_v_h = probs_h @ v_states[:, h_kv, :]
-                gated_v_h = gate_sig[h] * attn_v_h
-                w_o_h = w_o[:, h * head_dim : (h + 1) * head_dim]
-                dh_head = w_o_h @ gated_v_h
+                probs_h = probs_per_head[h]
+                dh_head = dh_per_head[h]
 
                 h_dla = float(torch.dot(dh_head, u_dla).item())
                 h_write_norm = float(torch.linalg.norm(dh_head).item())

@@ -3,11 +3,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import sys
 from typing import Any
+
+from .banks import (
+    LayerAttentionKind,
+    OutputHeadBinding,
+    QueryLayout,
+    RmsNormWeightConvention,
+)
 
 _EXPECTED_VLM_AUX_PREFIXES = ("mtp.", "model.mtp.", "visual.", "model.visual.", "vision_tower.", "model.vision_tower.")
 
@@ -224,6 +233,136 @@ def _load_checkpoint_local_first(
     raise RuntimeError(f"unreachable checkpoint resolution state for {requested_model!r}")
 
 
+_SHARD_SAMPLE_WINDOW_BYTES: int = 64 * 1024
+
+_QWEN3_GEOM_TO_SCALE: dict[tuple[int, int, int, int], str] = {
+    (28, 1024, 3072, 16): "0.6B",
+    (28, 2048, 6144, 16): "1.7B",
+    (36, 2560, 9728, 32): "4B",
+    (36, 4096, 12288, 32): "8B",
+    (40, 5120, 17408, 40): "14B",
+    (64, 5120, 25600, 64): "32B",
+}
+
+_QWEN35_GEOM_TO_SCALE: dict[tuple[int, int, int], str] = {
+    (24, 1024, 3584): "0.8B",
+    (24, 2048, 6144): "2B",
+    (32, 2560, 9216): "4B",
+    (32, 4096, 12288): "9B",
+    (64, 5120, 17408): "27B",
+}
+
+
+def _read_validated_safetensors_header_bytes(path: Path) -> tuple[int, bytes]:
+    with path.open("rb") as fh:
+        prefix = fh.read(8)
+        if len(prefix) != 8:
+            raise ValueError(f"Truncated safetensors header length in {path}")
+        (hdr_len,) = struct.unpack("<Q", prefix)
+        if hdr_len == 0 or hdr_len > 100 * 1024 * 1024:
+            raise ValueError(f"Invalid safetensors header length {hdr_len} in {path}")
+        hdr_bytes = fh.read(hdr_len)
+        if len(hdr_bytes) != hdr_len:
+            raise ValueError(f"Truncated safetensors header payload in {path}")
+    parsed = json.loads(hdr_bytes.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Safetensors header must be a JSON object in {path}")
+    return 8 + int(hdr_len), hdr_bytes
+
+
+def _hash_safetensors_payload_window(hasher: Any, shard_name: str, path: Path) -> None:
+    payload_offset, hdr = _read_validated_safetensors_header_bytes(path)
+    file_len = int(path.stat().st_size)
+    sample_len = min(max(0, file_len - payload_offset), _SHARD_SAMPLE_WINDOW_BYTES)
+    with path.open("rb") as fh:
+        fh.seek(payload_offset)
+        head_buf = fh.read(sample_len)
+        fh.seek(max(0, file_len - sample_len))
+        tail_buf = fh.read(sample_len)
+    if len(head_buf) != sample_len or len(tail_buf) != sample_len:
+        raise ValueError(f"Short read while sampling safetensors shard {path}")
+    hasher.update(b"\0shard_sample\0")
+    hasher.update(shard_name.encode("utf-8"))
+    hasher.update(b"\0")
+    hasher.update(file_len.to_bytes(8, "little", signed=False))
+    hasher.update(hdr)
+    hasher.update(head_buf)
+    hasher.update(tail_buf)
+
+
+def compute_config_json_sha256(snapshot_dir: Path | str | None) -> str:
+    """Raw lowercase hex SHA-256 of `config.json` bytes (`phase2_coupler_lock.md` §2.1)."""
+    if snapshot_dir is None:
+        return ""
+    cfg_path = Path(snapshot_dir) / "config.json"
+    if not cfg_path.is_file():
+        return ""
+    return hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+
+
+def compute_framed_tokenizer_sha256(snapshot_dir: Path | str | None) -> str:
+    """Lowercase hex SHA-256 over framed `<filename>\\0<raw_bytes>\\0` across
+    `["tokenizer.json", "tokenizer_config.json"]` (`shard_hash.rs` parity)."""
+    if snapshot_dir is None:
+        return ""
+    sdir = Path(snapshot_dir)
+    if not sdir.is_dir():
+        return ""
+    tok_hasher = hashlib.sha256()
+    found_tok = False
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        p = sdir / name
+        if p.is_file():
+            found_tok = True
+            tok_hasher.update(name.encode("utf-8"))
+            tok_hasher.update(b"\0")
+            tok_hasher.update(p.read_bytes())
+            tok_hasher.update(b"\0")
+    return tok_hasher.hexdigest() if found_tok else ""
+
+
+def compute_rust_parity_checkpoint_config_sha256(snapshot_dir: Path | str | None) -> str:
+    """Exact byte-for-byte parity with Rust `shard_hash.rs::compute_snapshot_compatibility_key`."""
+    if snapshot_dir is None:
+        return ""
+    sdir = Path(snapshot_dir)
+    cfg_path = sdir / "config.json"
+    if not sdir.is_dir() or not cfg_path.is_file():
+        return ""
+    cfg_hasher = hashlib.sha256()
+    cfg_hasher.update(b"config.json\0")
+    cfg_hasher.update(cfg_path.read_bytes())
+
+    index_path = sdir / "model.safetensors.index.json"
+    single_shard = sdir / "model.safetensors"
+    required_shards: set[str] = set()
+    if index_path.is_file():
+        index_bytes = index_path.read_bytes()
+        parsed_idx = json.loads(index_bytes.decode("utf-8"))
+        weight_map = parsed_idx.get("weight_map") if isinstance(parsed_idx, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(f"Invalid or empty weight_map in {index_path}")
+        for shard_str in sorted(set(str(v) for v in weight_map.values())):
+            if not (sdir / shard_str).is_file():
+                raise FileNotFoundError(f"Missing safetensors weight shard {shard_str!r} referenced by {index_path}")
+            required_shards.add(shard_str)
+        cfg_hasher.update(b"\0model.safetensors.index.json\0")
+        cfg_hasher.update(index_bytes)
+    elif single_shard.is_file():
+        _, hdr_bytes = _read_validated_safetensors_header_bytes(single_shard)
+        cfg_hasher.update(b"\0model.safetensors:header\0")
+        cfg_hasher.update(hdr_bytes)
+    else:
+        return ""
+
+    shard_names = sorted(
+        {p.name for p in sdir.iterdir() if p.is_file() and p.name.endswith(".safetensors")} | required_shards
+    )
+    for shard_name in shard_names:
+        _hash_safetensors_payload_window(cfg_hasher, shard_name, sdir / shard_name)
+    return cfg_hasher.hexdigest()
+
+
 def _hash_file_bounded(path: Path, max_bytes: int = 4 * 1024 * 1024) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -239,31 +378,378 @@ def _hash_file_bounded(path: Path, max_bytes: int = 4 * 1024 * 1024) -> str:
 
 
 def _compute_dir_digests(resolved_dir: Path) -> tuple[str, str]:
-    ckpt_hasher = hashlib.sha256()
-    found_ckpt = False
-    for name in ("config.json", "model.safetensors.index.json", "model.safetensors"):
-        cand = resolved_dir / name
-        if cand.is_file():
-            ckpt_hasher.update(name.encode("utf-8"))
-            ckpt_hasher.update(_hash_file_bounded(cand).encode("ascii"))
-            found_ckpt = True
-    if not found_ckpt:
-        for shard in sorted(resolved_dir.glob("*.safetensors")):
-            ckpt_hasher.update(shard.name.encode("utf-8"))
-            ckpt_hasher.update(_hash_file_bounded(shard, max_bytes=65536).encode("ascii"))
-            found_ckpt = True
-    ckpt_sha = ckpt_hasher.hexdigest() if found_ckpt else ""
-
-    tok_hasher = hashlib.sha256()
-    found_tok = False
-    for name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
-        cand = resolved_dir / name
-        if cand.is_file():
-            tok_hasher.update(name.encode("utf-8"))
-            tok_hasher.update(_hash_file_bounded(cand).encode("ascii"))
-            found_tok = True
-    tok_sha = tok_hasher.hexdigest() if found_tok else ""
+    try:
+        ckpt_sha = compute_rust_parity_checkpoint_config_sha256(resolved_dir)
+    except Exception:
+        ckpt_sha = ""
+    if not ckpt_sha:
+        ckpt_sha = compute_config_json_sha256(resolved_dir)
+    tok_sha = compute_framed_tokenizer_sha256(resolved_dir)
     return ckpt_sha, tok_sha
+
+
+def _parse_requested_family_hint(raw: str | None) -> str | None:
+    """Canonicalize explicit model-family hints matching `phase2_coupler_lock.md` §1.1 (`0.8b-base` -> `Qwen3.5`)."""
+    if raw is None or not str(raw).strip():
+        return None
+    s = str(raw).strip()
+    low = s.lower()
+    for p in Path(s).parts:
+        pl = p.lower()
+        if pl.startswith("models--") and "--" in pl[8:]:
+            org, name = p[8:].split("--", 1)
+            s = f"{org}/{name}"
+            low = s.lower()
+            break
+    if low in (
+        "thinkingmachines/inkling-2-mini",
+        "thinkingmachines/inkling2-mini",
+        "thinkingmachines/inkling_2_mini",
+        "inkling-2-mini",
+        "inkling2-mini",
+        "inkling",
+    ):
+        return "thinkingmachines/Inkling-2-Mini"
+    for pfx, canon_family in (
+        ("qwen/qwen3.5-", "Qwen3.5"),
+        ("qwen3.5-", "Qwen3.5"),
+        ("qwen/qwen3-", "Qwen3"),
+        ("qwen3-", "Qwen3"),
+    ):
+        if low.startswith(pfx):
+            rem = low[len(pfx) :]
+            is_base = rem.endswith("-base") or rem.endswith("_base")
+            sz_raw = rem[:-5] if is_base else rem
+            sz_map = {
+                "0.6b": "0.6B",
+                "06b": "0.6B",
+                "0.8b": "0.8B",
+                "08b": "0.8B",
+                "1.7b": "1.7B",
+                "17b": "1.7B",
+                "2b": "2B",
+                "4b": "4B",
+                "8b": "8B",
+                "9b": "9B",
+                "14b": "14B",
+                "27b": "27B",
+                "32b": "32B",
+            }
+            if sz_raw in sz_map:
+                return f"Qwen/{canon_family}-{sz_map[sz_raw]}{'-Base' if is_base else ''}"
+    # Unprefixed SQL shorthands ("0.8b-base", "2b-base", "4b-base", "9b-base", "27b-base") resolve to Qwen3.5:
+    rem_short = low[5:] if low.startswith("qwen-") else low
+    is_base_s = rem_short.endswith("-base") or rem_short.endswith("_base")
+    sz_s = rem_short[:-5] if is_base_s else rem_short
+    q35_short = {"0.8b": "0.8B", "08b": "0.8B", "2b": "2B", "4b": "4B", "9b": "9B", "27b": "27B"}
+    if sz_s in q35_short:
+        return f"Qwen/Qwen3.5-{q35_short[sz_s]}{'-Base' if is_base_s else ''}"
+    if "/" in s and not Path(s).exists() and len(s.split("/")) == 2:
+        return s
+    return None
+
+
+def _extract_eos_ids(cfg: Any, text_cfg: Any, tokenizer: Any = None) -> list[int]:
+    ids: list[int] = []
+    for src in (text_cfg, cfg, tokenizer):
+        if src is None:
+            continue
+        raw = getattr(src, "eos_token_id", None)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            if raw not in ids:
+                ids.append(raw)
+        elif isinstance(raw, (list, tuple)):
+            for x in raw:
+                if isinstance(x, int) and not isinstance(x, bool) and x not in ids:
+                    ids.append(x)
+    return ids
+
+
+def _infer_measured_canonical_family(
+    *,
+    model_type: str,
+    num_layers: int,
+    hidden_size: int,
+    base_intermediate_size: int,
+    num_q_heads: int,
+    eos_ids: list[int],
+    cfg_name_or_path: str,
+    resolved_dir: Path | None,
+) -> str | None:
+    mt = model_type.strip().lower()
+    if mt in ("inkling2", "inkling2_loop", "inkling2_loop_text"):
+        return "thinkingmachines/Inkling-2-Mini"
+    path_hints = " ".join(
+        s for s in (cfg_name_or_path, str(resolved_dir) if resolved_dir is not None else "") if s
+    ).lower()
+    explicit_path_base = "-base" in path_hints or "_base" in path_hints
+    explicit_path_chat = "-instruct" in path_hints or "-chat" in path_hints
+    if mt == "qwen3":
+        scale = _QWEN3_GEOM_TO_SCALE.get((num_layers, hidden_size, base_intermediate_size, num_q_heads))
+        if scale is None:
+            return None
+        # Qwen3 Base declares EOS 151643, whereas Chat declares 151645:
+        if 151645 in eos_ids and not explicit_path_base:
+            is_base = False
+        elif 151643 in eos_ids and 151645 not in eos_ids:
+            is_base = True
+        elif explicit_path_base and not explicit_path_chat:
+            is_base = True
+        else:
+            is_base = False
+        return f"Qwen/Qwen3-{scale}{'-Base' if is_base else ''}"
+    if mt in ("qwen3_5", "qwen3_5_text"):
+        scale = _QWEN35_GEOM_TO_SCALE.get((num_layers, hidden_size, base_intermediate_size))
+        if scale is None:
+            return None
+        if 248046 in eos_ids and not explicit_path_base:
+            is_base = False
+        elif 248044 in eos_ids and 248046 not in eos_ids:
+            is_base = True
+        elif explicit_path_base and not explicit_path_chat:
+            is_base = True
+        else:
+            is_base = False
+        return f"Qwen/Qwen3.5-{scale}{'-Base' if is_base else ''}"
+    return None
+
+
+def compute_measured_worker_hello(
+    *,
+    model: Any,
+    tokenizer: Any = None,
+    resolved_model_path: str | Path | None = None,
+    requested_model: str = "",
+    explicit_model_family: str | None = None,
+    cartridge_model_family: str | None = None,
+    load_dtype: Any = None,
+    base_intermediate_size_override: int | None = None,
+    extended_intermediate_size_override: int | None = None,
+    mounted_banks_sha256: str | None = None,
+    allow_mismatch: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Build `(measured_hello, compatibility_key_or_none)` strictly from loaded model/config/tokenizer state (`R2-19`)."""
+    import torch
+
+    lm = unwrap_text_backbone(model)
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", None) or cfg
+    layers = list(getattr(lm, "layers", None) or ())
+    num_layers = len(layers) if layers else int(getattr(text_cfg, "num_hidden_layers", 0) or 0)
+
+    first_mlp = getattr(layers[0], "mlp", None) if layers else None
+    gate_w = getattr(getattr(first_mlp, "gate_proj", None), "weight", None)
+    if gate_w is not None and hasattr(gate_w, "shape") and len(gate_w.shape) == 2:
+        ext_inter = int(gate_w.shape[0])
+        hidden_size = int(gate_w.shape[1])
+    else:
+        hidden_size = int(getattr(text_cfg, "hidden_size", 0) or 0)
+        ext_inter = int(getattr(text_cfg, "intermediate_size", 0) or 0)
+    base_inter = int(base_intermediate_size_override) if base_intermediate_size_override is not None else (
+        int(getattr(text_cfg, "intermediate_size", 0) or ext_inter)
+    )
+    if extended_intermediate_size_override is not None:
+        ext_inter = int(extended_intermediate_size_override)
+
+    model_type = str(
+        getattr(text_cfg, "model_type", None)
+        or getattr(cfg, "model_type", None)
+        or type(model).__name__
+    )
+    mt_low = model_type.strip().lower()
+
+    norm_mod = (
+        getattr(lm, "norm", None)
+        or (getattr(layers[0], "post_attention_layernorm", None) if layers else None)
+        or getattr(model, "norm", None)
+    )
+    norm_cls = type(norm_mod).__name__ if norm_mod is not None else ""
+    if "Qwen3_5" in norm_cls or mt_low in ("qwen3_5", "qwen3_5_text"):
+        rmsnorm_conv = RmsNormWeightConvention.ONE_PLUS_OFFSET.value
+    else:
+        rmsnorm_conv = RmsNormWeightConvention.DIRECT_WEIGHT.value
+
+    rms_eps = float(
+        getattr(norm_mod, "eps", None)
+        or getattr(norm_mod, "variance_epsilon", None)
+        or getattr(text_cfg, "rms_norm_eps", None)
+        or 1e-6
+    )
+
+    layer_attn_kinds: list[str] = []
+    first_gqa_attn = None
+    for lyr in layers:
+        if hasattr(lyr, "linear_attn"):
+            layer_attn_kinds.append(LayerAttentionKind.GATED_DELTANET.value)
+        else:
+            layer_attn_kinds.append(LayerAttentionKind.FULL_GQA.value)
+            if first_gqa_attn is None and hasattr(lyr, "self_attn"):
+                first_gqa_attn = lyr.self_attn
+
+    num_q_heads = int(getattr(text_cfg, "num_attention_heads", 0) or 0)
+    num_kv_heads = int(getattr(text_cfg, "num_key_value_heads", 0) or num_q_heads)
+    head_dim = int(getattr(text_cfg, "head_dim", 0) or (hidden_size // num_q_heads if num_q_heads > 0 else 0))
+
+    wq = getattr(getattr(first_gqa_attn, "q_proj", None), "weight", None) if first_gqa_attn is not None else None
+    if isinstance(wq, torch.Tensor) and wq.ndim == 2:
+        q_rows = int(wq.shape[0])
+        q_norm_w = getattr(getattr(first_gqa_attn, "q_norm", None), "weight", None)
+        if head_dim <= 0 and isinstance(q_norm_w, torch.Tensor):
+            head_dim = int(q_norm_w.shape[0])
+        wk = getattr(getattr(first_gqa_attn, "k_proj", None), "weight", None)
+        if num_kv_heads <= 0 and isinstance(wk, torch.Tensor) and head_dim > 0:
+            num_kv_heads = int(wk.shape[0] // head_dim)
+        if num_q_heads > 0 and head_dim > 0 and q_rows == 2 * num_q_heads * head_dim:
+            query_layout = QueryLayout.INTERLEAVED_OUTPUT_GATE.value
+        else:
+            query_layout = QueryLayout.PLAIN.value
+            if num_q_heads <= 0 and head_dim > 0:
+                num_q_heads = q_rows // head_dim
+    else:
+        query_layout = (
+            QueryLayout.INTERLEAVED_OUTPUT_GATE.value
+            if mt_low in ("qwen3_5", "qwen3_5_text")
+            else QueryLayout.PLAIN.value
+        )
+
+    embed_mod = getattr(lm, "embed_tokens", None) or getattr(model, "embed_tokens", None)
+    lm_head_mod = (
+        getattr(model, "lm_head", None)
+        or getattr(getattr(model, "language_model", None), "lm_head", None)
+        or getattr(lm, "lm_head", None)
+    )
+    embed_w = getattr(embed_mod, "weight", None)
+    head_w = getattr(lm_head_mod, "weight", None)
+    declared_tie = getattr(text_cfg, "tie_word_embeddings", None)
+    if declared_tie is None:
+        declared_tie = getattr(cfg, "tie_word_embeddings", None)
+
+    if isinstance(embed_w, torch.Tensor) and isinstance(head_w, torch.Tensor):
+        physical_tied = (
+            embed_w.data_ptr() == head_w.data_ptr()
+            or (embed_w.shape == head_w.shape and bool(torch.equal(embed_w.detach(), head_w.detach())))
+        )
+        if declared_tie is True and not physical_tied and not allow_mismatch:
+            raise RuntimeError(
+                "Checkpoint config declares tie_word_embeddings=true, but loaded lm_head.weight differs from embed_tokens.weight"
+            )
+        tie_word_embeddings = bool(declared_tie) if declared_tie is not None else physical_tied
+    else:
+        if declared_tie is False and head_w is None and embed_w is not None and not allow_mismatch:
+            raise RuntimeError("Checkpoint config declares tie_word_embeddings=false, but lm_head.weight is missing")
+        tie_word_embeddings = bool(declared_tie) if declared_tie is not None else False
+        physical_tied = tie_word_embeddings
+
+    output_binding = (
+        OutputHeadBinding.TIED_TO_EMBED.value if physical_tied else OutputHeadBinding.UNTIED.value
+    )
+    vocab_size = int(
+        head_w.shape[0]
+        if isinstance(head_w, torch.Tensor)
+        else (
+            embed_w.shape[0]
+            if isinstance(embed_w, torch.Tensor)
+            else (getattr(text_cfg, "vocab_size", 0) or (len(tokenizer) if tokenizer is not None and hasattr(tokenizer, "__len__") else 0))
+        )
+    )
+
+    sdir: Path | None = None
+    if resolved_model_path is not None and str(resolved_model_path).strip():
+        cand = Path(str(resolved_model_path).strip())
+        if cand.is_dir():
+            sdir = cand
+        elif cand.is_file():
+            sdir = cand.parent
+    config_sha = compute_config_json_sha256(sdir)
+    tok_sha = compute_framed_tokenizer_sha256(sdir)
+    try:
+        ckpt_compat_sha = compute_rust_parity_checkpoint_config_sha256(sdir)
+    except Exception:
+        ckpt_compat_sha = ""
+
+    eos_ids = _extract_eos_ids(cfg, text_cfg, tokenizer)
+    cfg_name = str(getattr(cfg, "_name_or_path", "") or getattr(text_cfg, "_name_or_path", "") or "")
+    measured_family = _infer_measured_canonical_family(
+        model_type=model_type,
+        num_layers=num_layers,
+        hidden_size=hidden_size,
+        base_intermediate_size=base_inter,
+        num_q_heads=num_q_heads,
+        eos_ids=eos_ids,
+        cfg_name_or_path=cfg_name,
+        resolved_dir=sdir,
+    )
+
+    explicit_hint = _parse_requested_family_hint(explicit_model_family)
+    req_hint = _parse_requested_family_hint(requested_model)
+    cart_hint = _parse_requested_family_hint(cartridge_model_family)
+
+    # R2-19: Never echo a requested family when measured model_type / geometry disagrees!
+    if measured_family is not None:
+        for src_label, hint in (
+            ("--model-family", explicit_hint),
+            ("--model-path", req_hint),
+            ("cartridge", cart_hint),
+        ):
+            if hint is not None and hint != measured_family and not allow_mismatch:
+                raise ValueError(
+                    f"ModelFamilyConflict ({src_label}): declared {hint!r} contradicts measured loaded model {measured_family!r}"
+                )
+        canonical_family = measured_family
+    else:
+        # Non-catalog / synthetic test model: still reject explicit Qwen3 <-> Qwen3.5 or Inkling architecture mismatches!
+        for src_label, hint in (("--model-family", explicit_hint), ("cartridge", cart_hint)):
+            if hint is not None and not allow_mismatch:
+                if hint.startswith("Qwen/Qwen3-") and mt_low in ("qwen3_5", "qwen3_5_text", "inkling2", "inkling2_loop"):
+                    raise ValueError(f"ModelFamilyConflict ({src_label}): {hint!r} vs loaded model_type={model_type!r}")
+                if hint.startswith("Qwen/Qwen3.5-") and mt_low in ("qwen3", "inkling2", "inkling2_loop"):
+                    raise ValueError(f"ModelFamilyConflict ({src_label}): {hint!r} vs loaded model_type={model_type!r}")
+        canonical_family = (
+            explicit_hint
+            or cart_hint
+            or req_hint
+            or _parse_requested_family_hint(str(sdir) if sdir is not None else None)
+            or f"custom/{mt_low or 'unknown'}"
+        )
+
+    if load_dtype == torch.float16:
+        dtype_str = "float16"
+    elif load_dtype == torch.float32:
+        dtype_str = "float32"
+    else:
+        dtype_str = "bfloat16"
+
+    measured_hello: dict[str, Any] = {
+        "canonical_model_family": canonical_family,
+        "config_sha256": config_sha,
+        "tokenizer_sha256": tok_sha,
+        "compute_dtype": dtype_str,
+        "rmsnorm_convention": rmsnorm_conv,
+        "rms_norm_eps": rms_eps,
+        "query_layout": query_layout,
+        "tie_word_embeddings": tie_word_embeddings,
+        "output_head_binding": output_binding,
+        "layer_attention_kinds": layer_attn_kinds,
+        "hidden_size": hidden_size,
+        "intermediate_size": base_inter,
+        "extended_intermediate_size": ext_inter,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": num_q_heads,
+        "num_key_value_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "vocab_size": vocab_size,
+        "eos_token_ids": eos_ids,
+        "mounted_banks_sha256": mounted_banks_sha256,
+    }
+    compat_key: dict[str, Any] | None = None
+    if len(ckpt_compat_sha) == 64 and len(tok_sha) == 64 and "/" in canonical_family:
+        compat_key = {
+            "canonical_model_family": canonical_family,
+            "checkpoint_config_sha256": ckpt_compat_sha,
+            "tokenizer_sha256": tok_sha,
+            "compute_dtype": dtype_str,
+        }
+    return measured_hello, compat_key
 
 
 def _dtype_canonical_name(raw_dtype: str | None = None) -> str:

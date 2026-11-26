@@ -5,6 +5,12 @@ from typing import Any
 
 from .engine import LiveQwen35Engine
 from .kv_slot import _normalize_kv_slot_id
+from .siblings import (
+    generate_deflated_siblings_qwen,
+    generate_raw_tokens_qwen,
+    inspect_bf16_forward_qwen,
+    verify_causal_fork_swap_qwen,
+)
 
 
 def _resolve_capture_layers(req: dict[str, Any]) -> tuple[list[int], int | None, bool]:
@@ -32,12 +38,32 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
     top_k = int(req.get("top_k_competitors", 4 if plan_fork else 2))
     slot_id = _normalize_kv_slot_id(req.get("kv_slot"))
     top_fn = getattr(engine, "top_competitor_token_ids", lambda _k: [])
-    if op == "runtime_metadata":
+    if op in ("runtime_metadata", "hello"):
+        hello_fn = getattr(engine, "ensure_measured_hello", None)
+        prov = dict(getattr(engine, "runtime_provenance", {}) or {})
+        hello_payload = hello_fn() if callable(hello_fn) else prov.get("measured_hello")
+        if hello_payload is not None and "measured_hello" not in prov:
+            prov["measured_hello"] = hello_payload
+        exec_ready = bool(not getattr(engine, "_worker_poisoned", False) and prov.get("actual_model_loaded", True))
         return {
             "status": "runtime_metadata",
-            "provenance": engine.runtime_provenance,
+            "executable_ready": exec_ready,
+            "provenance": prov,
+            **({"measured_hello": hello_payload} if hello_payload is not None else {}),
             "available_banks": sorted(b for b in getattr(engine, "cartridges", {}).keys() if b != "Base"),
         }
+    if getattr(engine, "_worker_poisoned", False):
+        raise RuntimeError(
+            f"worker_poisoned: {getattr(engine, '_worker_poison_reason', 'unrecoverable bank mount failure')}"
+        )
+    if op == "generate_deflated_siblings":
+        return generate_deflated_siblings_qwen(engine, req)
+    if op == "generate_raw_tokens":
+        return generate_raw_tokens_qwen(engine, req)
+    if op == "inspect_bf16_forward":
+        return inspect_bf16_forward_qwen(engine, req)
+    if op == "verify_causal_fork_swap":
+        return verify_causal_fork_swap_qwen(engine, req)
     if op == "clone_kv_slot":
         raw_dst = req.get("dst_kv_slot")
         if raw_dst is None or not str(raw_dst).strip():

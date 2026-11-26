@@ -29,6 +29,9 @@ class _KvSlotState:
     active_grammar_span_key: tuple[str, str] | None = None
     utf8_decoder: IncrementalUtf8Decoder = dataclasses.field(default_factory=_new_utf8_decoder)
     rope_deltas: tuple[Any, ...] | None = None
+    last_logits_bank: str = "Base"
+    phase: str = "idle_committed"
+    poison_reason: str | None = None
 
 
 __all__ = [

@@ -27,12 +27,22 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from safetensors import safe_open
+from safetensors.numpy import load as safetensors_load_bytes
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .model_hooks import _get_layers, _get_norm_multiplier, _get_unembedding_and_final_norm
+from .model_hooks import (
+    CartridgeBankMounter,
+    _get_layers,
+    _get_norm_eps,
+    _get_norm_multiplier,
+    _get_unembedding_and_final_norm,
+    _resolve_language_config,
+    inspect_hf_norm_spec,
+)
 from worker_common.checkpoint import try_resolve_portia_cli_binary
+from worker_common.deflation import compute_sibling_pair_midpoint_gram
 
 
 MODE_FIRST_BPE_NAME: Dict[str, str] = {
@@ -51,14 +61,103 @@ EPISODE_START_RULES = frozenset({
 })
 
 
-def _resolve_final_norm_scale(geom: Dict[str, Any], d: int) -> torch.Tensor:
-    """
-    `Qwen3_5RMSNorm` stores zero-centered `weight = gamma - 1.0` (`apply_qwen35_rmsnorm_1p_weight`
-    multiplies by `1.0 + norm_weight`).
-    """
+SUPPORTED_CIRCUIT_PLAN_SCHEMAS = frozenset({
+    "portia-sql-circuit-plan-v1",
+    "portia-circuit-plan-v2",
+})
+
+
+def _resolve_rmsnorm_convention_and_eps(
+    meta: Optional[Dict[str, Any]] = None,
+    geom: Optional[Dict[str, Any]] = None,
+    model: Optional[nn.Module] = None,
+) -> Tuple[str, float]:
+    """Resolve `('direct_weight' | 'one_plus_offset', rms_norm_eps)` across `Qwen3` (`s = w`) and `Qwen3.5` (`s = 1 + w`)."""
+    g = geom or ((meta or {}).get("compiler_weight_geometry") if isinstance(meta, dict) else None) or {}
+    m = meta or {}
+    prov_hello = ((m.get("provenance") or {}).get("measured_hello") or {}) if isinstance(m, dict) else {}
+
+    eps_cand = (
+        g.get("rms_norm_eps")
+        or m.get("rms_norm_eps")
+        or prov_hello.get("rms_norm_eps")
+    )
+    if model is not None:
+        lm_layers = _get_layers(model)
+        norm_ref = lm_layers[0].post_attention_layernorm if len(lm_layers) > 0 else None
+        lang_cfg = _resolve_language_config(model)
+        raw_norm_w = getattr(norm_ref, "weight", None)
+        d_m = (
+            int(raw_norm_w.numel())
+            if isinstance(raw_norm_w, torch.Tensor) and int(raw_norm_w.numel()) > 0
+            else int(getattr(lang_cfg, "hidden_size", 0) or 1)
+        )
+        conv_m, _, eps_m = inspect_hf_norm_spec(
+            norm_ref,
+            d_m,
+            next(model.parameters()).device,
+            model=model,
+        )
+        return conv_m, float(eps_cand) if isinstance(eps_cand, (int, float)) and float(eps_cand) > 0.0 else eps_m
+
+    explicit_conv = (
+        g.get("rmsnorm_convention")
+        or m.get("rmsnorm_convention")
+        or prov_hello.get("rmsnorm_convention")
+    )
+    if explicit_conv in ("direct_weight", "one_plus_offset"):
+        conv = str(explicit_conv)
+    else:
+        fam_str = str(
+            m.get("canonical_model_family")
+            or m.get("model_family")
+            or g.get("canonical_model_family")
+            or g.get("model_family")
+            or prov_hello.get("canonical_model_family")
+            or prov_hello.get("model_family")
+            or ""
+        ).strip()
+        fam_low = fam_str.lower()
+        mt_str = str(m.get("model_type") or g.get("model_type") or prov_hello.get("hf_model_type") or "").strip().lower()
+        if (
+            mt_str in ("qwen3", "qwen3_text")
+            or fam_low in ("qwen3", "qwen/qwen3")
+            or fam_low.startswith("qwen/qwen3-")
+            or fam_low.startswith("qwen3-")
+        ):
+            conv = "direct_weight"
+        else:
+            conv = "one_plus_offset"
+
+    eps = float(eps_cand) if isinstance(eps_cand, (int, float)) and float(eps_cand) > 0.0 else 1e-6
+    return conv, eps
+
+
+def _scale_raw_norm_weight(raw_w: Sequence[float], d: int, convention: str) -> torch.Tensor:
+    t_w = torch.tensor(raw_w, dtype=torch.float32)
+    if convention == "direct_weight":
+        return t_w
+    return (1.0 + t_w).clamp_min(1e-4)
+
+
+def _resolve_final_norm_scale(
+    geom: Dict[str, Any],
+    d: int,
+    meta: Optional[Dict[str, Any]] = None,
+    model: Optional[nn.Module] = None,
+) -> torch.Tensor:
+    """Resolve final RMSNorm scale (`s = w` on `Qwen3` `direct_weight`; `s = 1 + w` on `Qwen3.5` `one_plus_offset`)."""
     nw = geom.get("norm_weight")
     if nw and len(nw) == d:
-        return (1.0 + torch.tensor(nw, dtype=torch.float32)).clamp_min(1e-4)
+        conv, _ = _resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
+        return _scale_raw_norm_weight(nw, d, conv)
+    if model is not None:
+        try:
+            _, fn_w = _get_unembedding_and_final_norm(model)
+            if int(fn_w.numel()) == d:
+                return fn_w.detach().float().cpu()
+        except (AttributeError, RuntimeError):
+            pass
     return torch.ones(d, dtype=torch.float32)
 
 
@@ -70,7 +169,7 @@ def resolve_lowered_circuit_plan(
     prefer_fresh_rust_plan: bool = False,
 ) -> Dict[str, Any]:
     """
-    Load the authoritative Rust `LoweredSqlCircuitPlan` (`portia-sql-circuit-plan-v1`) from:
+    Load the authoritative Rust lowered circuit plan (`portia-sql-circuit-plan-v1` or `portia-circuit-plan-v2`) from:
       1. explicit `circuit_plan_path` JSON,
       2. fresh `portia-cli compile --emit-circuit-plan` when `prefer_fresh_rust_plan=True` (so cached
          sidecars pick up newly compiled `scale_recipe.rs` edits immediately),
@@ -105,7 +204,7 @@ def resolve_lowered_circuit_plan(
             tmp_out.unlink(missing_ok=True)
 
     embedded = meta.get("lowered_circuit_plan")
-    if isinstance(embedded, dict) and embedded.get("schema_version") == "portia-sql-circuit-plan-v1":
+    if isinstance(embedded, dict) and embedded.get("schema_version") in SUPPORTED_CIRCUIT_PLAN_SCHEMAS:
         return embedded
 
     if cli_bin is not None:
@@ -137,24 +236,180 @@ def resolve_lowered_circuit_plan(
     )
 
 
+def _compute_tensors_content_sha256(tensors: Dict[str, torch.Tensor]) -> str:
+    """Deterministic SHA-256 over sorted `(key, shape, float32_le_bytes)` entries of `tensors`."""
+    h = hashlib.sha256()
+    for k in sorted(tensors.keys()):
+        t = tensors[k].detach().to(device="cpu", dtype=torch.float32).contiguous()
+        h.update(k.encode("utf-8") + b"\x00")
+        h.update(str(tuple(t.shape)).encode("utf-8") + b"\x00")
+        h.update(t.numpy().tobytes())
+    return h.hexdigest()
+
+
+def _is_valid_sha256_hex(val: Any) -> bool:
+    if not isinstance(val, str) or len(val.strip()) != 64:
+        return False
+    return all(c in "0123456789abcdefABCDEF" for c in val.strip())
+
+
 def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor]]:
+    """Load capture metadata + `.safetensors` sidecar (`R2-23` fail-closed on declared sidecar + raw SHA-256 witness)."""
     cpath = Path(capture_json_path)
     meta = json.loads(cpath.read_text(encoding="utf-8"))
     st_rel = meta.get("activations_safetensors")
-    st_path = (cpath.parent / st_rel) if st_rel else Path(str(cpath) + ".activations.safetensors")
-    if not st_path.is_file():
-        st_path = Path(str(cpath) + ".activations.safetensors")
+    explicit_sidecar_declared = isinstance(st_rel, str) and bool(st_rel.strip())
+    expected_sha = (
+        meta.get("activations_safetensors_sha256")
+        or meta.get("sidecar_bytes_sha256")
+        or (meta.get("lowered_circuit_plan") or {}).get("activations_safetensors_sha256")
+    )
+
+    st_path: Optional[Path] = None
+    if explicit_sidecar_declared:
+        rel_p = Path(str(st_rel))
+        st_path = rel_p if rel_p.is_absolute() else (cpath.parent / rel_p)
+        if not st_path.is_file():
+            raise FileNotFoundError(
+                f"Capture bundle {cpath} explicitly declares activations_safetensors={st_rel!r}, "
+                f"but sidecar file {st_path} does not exist (refusing silent fallback)."
+            )
+    else:
+        default_st = Path(str(cpath) + ".activations.safetensors")
+        if default_st.is_file():
+            st_path = default_st
+        elif expected_sha:
+            raise FileNotFoundError(
+                f"Capture bundle {cpath} declares sidecar SHA-256 {expected_sha!r} without a `.safetensors` file "
+                f"at {default_st} (refusing silent inline fallback)."
+            )
+
     tensors: Dict[str, torch.Tensor] = {}
-    if st_path.is_file():
-        with safe_open(str(st_path), framework="numpy") as f:
-            for k in f.keys():
-                tensors[k] = torch.from_numpy(np.array(f.get_tensor(k), dtype=np.float32))
+    if st_path is not None:
+        raw_st_bytes = st_path.read_bytes()
+        opened_sha256 = hashlib.sha256(raw_st_bytes).hexdigest()
+        if expected_sha and str(expected_sha).strip().lower() != opened_sha256.lower():
+            raise ValueError(
+                f"Sidecar SHA-256 mismatch for {st_path}: expected {expected_sha}, got {opened_sha256}"
+            )
+        np_map = safetensors_load_bytes(raw_st_bytes)
+        for k, arr in np_map.items():
+            tensors[k] = torch.from_numpy(np.array(arr, dtype=np.float32))
+        meta["_opened_sidecar_bytes_sha256"] = opened_sha256
+        meta["_opened_sidecar_path"] = str(st_path.resolve())
+        meta["_opened_tensors_content_sha256"] = _compute_tensors_content_sha256(tensors)
     else:
         for l_str, rows in (meta.get("activations") or {}).items():
             tensors[f"activations.{l_str}"] = torch.tensor(rows, dtype=torch.float32)
         for l_str, rows in (meta.get("residuals") or {}).items():
             tensors[f"residuals.{l_str}"] = torch.tensor(rows, dtype=torch.float32)
     return meta, tensors
+
+
+def _verify_preloaded_bundle_provenance(
+    cpath: Path,
+    meta: Dict[str, Any],
+    tensors: Dict[str, torch.Tensor],
+) -> str:
+    """Fail-closed `R2-23` provenance check on `preloaded_bundle=(meta, tensors)`:
+    requires a valid `_opened_sidecar_bytes_sha256` AND verifies `tensors` against the raw sidecar."""
+    raw_opened_sha = meta.get("_opened_sidecar_bytes_sha256")
+    if not _is_valid_sha256_hex(raw_opened_sha):
+        raise ValueError(
+            "preloaded_bundle lacks verified `_opened_sidecar_bytes_sha256`; "
+            "load via `load_capture_bundle` from a `.safetensors` sidecar so raw SHA-256 provenance is bound."
+        )
+    opened_sha = str(raw_opened_sha).strip().lower()
+
+    st_cand: Optional[Path] = None
+    if isinstance(meta.get("_opened_sidecar_path"), str) and meta["_opened_sidecar_path"].strip():
+        st_cand = Path(meta["_opened_sidecar_path"])
+    elif isinstance(meta.get("activations_safetensors"), str) and meta["activations_safetensors"].strip():
+        rel_p = Path(str(meta["activations_safetensors"]))
+        st_cand = rel_p if rel_p.is_absolute() else (cpath.parent / rel_p)
+    else:
+        default_st = Path(str(cpath) + ".activations.safetensors")
+        if default_st.is_file():
+            st_cand = default_st
+
+    if cpath.is_file():
+        disk_meta = json.loads(cpath.read_text(encoding="utf-8"))
+        disk_expected = (
+            disk_meta.get("activations_safetensors_sha256")
+            or disk_meta.get("sidecar_bytes_sha256")
+            or (disk_meta.get("lowered_circuit_plan") or {}).get("activations_safetensors_sha256")
+        )
+        if disk_expected and str(disk_expected).strip().lower() != opened_sha:
+            raise ValueError(
+                f"preloaded_bundle `_opened_sidecar_bytes_sha256` ({opened_sha}) mismatches "
+                f"on-disk capture SHA-256 ({disk_expected})."
+            )
+        if st_cand is None and isinstance(disk_meta.get("activations_safetensors"), str) and disk_meta["activations_safetensors"].strip():
+            rel_d = Path(str(disk_meta["activations_safetensors"]))
+            st_cand = rel_d if rel_d.is_absolute() else (cpath.parent / rel_d)
+
+    actual_tensors_sha = _compute_tensors_content_sha256(tensors)
+    recorded_tensors_sha = meta.get("_opened_tensors_content_sha256")
+    if isinstance(recorded_tensors_sha, str) and _is_valid_sha256_hex(recorded_tensors_sha):
+        if actual_tensors_sha != recorded_tensors_sha.strip().lower():
+            raise ValueError(
+                "preloaded_bundle `tensors` content digest does not match `_opened_tensors_content_sha256` "
+                "from `load_capture_bundle` (in-memory tensor mutation detected)."
+            )
+        if st_cand is not None and st_cand.is_file():
+            disk_sha = hashlib.sha256(st_cand.read_bytes()).hexdigest().lower()
+            if disk_sha != opened_sha:
+                raise ValueError(
+                    f"preloaded_bundle sidecar SHA-256 mismatch vs {st_cand}: expected {opened_sha}, got {disk_sha}"
+                )
+        return opened_sha
+
+    if st_cand is None or not st_cand.is_file():
+        raise ValueError(
+            "preloaded_bundle lacks `_opened_tensors_content_sha256` and no on-disk `.safetensors` sidecar "
+            "was found to verify `tensors` against `_opened_sidecar_bytes_sha256`."
+        )
+    raw_st_bytes = st_cand.read_bytes()
+    disk_sha = hashlib.sha256(raw_st_bytes).hexdigest().lower()
+    if disk_sha != opened_sha:
+        raise ValueError(
+            f"preloaded_bundle sidecar SHA-256 mismatch vs {st_cand}: expected {opened_sha}, got {disk_sha}"
+        )
+    np_map = safetensors_load_bytes(raw_st_bytes)
+    disk_tensors = {k: torch.from_numpy(np.array(arr, dtype=np.float32)) for k, arr in np_map.items()}
+    if actual_tensors_sha != _compute_tensors_content_sha256(disk_tensors):
+        raise ValueError(
+            f"preloaded_bundle `tensors` do not match deserialized `.safetensors` sidecar {st_cand} (unbound/tampered arrays)."
+        )
+    return opened_sha
+
+
+def fit_sibling_pair_g_pair_whitener(
+    tensors: Dict[str, torch.Tensor],
+    layer: int,
+    d: int,
+) -> Tuple[Optional[torch.Tensor], int]:
+    """Compute `G_pair = sum_p w_p d_p d_p^T` from `sibling_pairs.post_pos_mean.<L>` & `post_neg_mean.<L>` sidecar keys."""
+    pos_k = f"sibling_pairs.post_pos_mean.{layer}"
+    neg_k = f"sibling_pairs.post_neg_mean.{layer}"
+    if pos_k not in tensors or neg_k not in tensors:
+        return None, 0
+    pos_m = tensors[pos_k].float()
+    neg_m = tensors[neg_k].float()
+    if pos_m.ndim != 2 or neg_m.shape != pos_m.shape or int(pos_m.shape[1]) != int(d):
+        raise ValueError(
+            f"Malformed sibling_pairs midpoint tensors for layer {layer}: pos={tuple(pos_m.shape)}, neg={tuple(neg_m.shape)}, d={d}"
+        )
+    n_pairs = int(pos_m.shape[0])
+    if n_pairs == 0:
+        return torch.zeros((d, d), dtype=torch.float32), 0
+    w_t = tensors.get("sibling_pairs.world_weights")
+    g_res = compute_sibling_pair_midpoint_gram(
+        pos_m,
+        neg_m,
+        world_weights=w_t.float() if w_t is not None else None,
+    )
+    return g_res["g_pair"].to(dtype=torch.float32), n_pairs
 
 
 def segment_capture_trajectories(meta: Dict[str, Any], n_rows: int) -> List[int]:
@@ -745,8 +1000,11 @@ def _resolve_gamma_dst(
     if model is not None:
         layers = _get_layers(model)
         dev = next(model.parameters()).device
-        return _get_norm_multiplier(layers[dst_layer].post_attention_layernorm, d, dev).float().cpu()
+        return _get_norm_multiplier(
+            layers[dst_layer].post_attention_layernorm, d, dev, model=model
+        ).float().cpu()
     geom = meta.get("compiler_weight_geometry") or {}
+    conv, _ = _resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
     target_ln_w = geom.get("target_post_attention_layernorm_weight")
     target_layer = (meta.get("lowered_circuit_plan") or {}).get("target_layer")
     if target_layer is None and meta.get("obligations"):
@@ -756,13 +1014,13 @@ def _resolve_gamma_dst(
         and len(target_ln_w) == d
         and (target_layer is None or int(target_layer) == int(dst_layer))
     ):
-        return (1.0 + torch.tensor(target_ln_w, dtype=torch.float32)).clamp_min(1e-4)
+        return _scale_raw_norm_weight(target_ln_w, d, conv)
     qk_map = geom.get("qk_layer_vectors") or {}
     for lk in (str(dst_layer), str(dst_layer + 1), str(dst_layer - 1)):
         ln_g = (qk_map.get(lk) or {}).get("ln_gamma")
         if ln_g and len(ln_g) == d:
-            return (1.0 + torch.tensor(ln_g, dtype=torch.float32)).clamp_min(1e-4)
-    return _resolve_final_norm_scale(geom, d)
+            return _scale_raw_norm_weight(ln_g, d, conv)
+    return _resolve_final_norm_scale(geom, d, meta=meta, model=model)
 
 
 def _extract_top_vocab_basis(
@@ -770,6 +1028,8 @@ def _extract_top_vocab_basis(
     tensors: Dict[str, torch.Tensor],
     d: int,
     top_k: int = 96,
+    *,
+    model: Optional[nn.Module] = None,
 ) -> torch.Tensor:
     if "geometry.vocab_top_k_eigvecs" in tensors:
         V = tensors["geometry.vocab_top_k_eigvecs"].float()
@@ -780,7 +1040,7 @@ def _extract_top_vocab_basis(
         V = torch.tensor(inline_v, dtype=torch.float32)
         return V[: min(top_k, V.shape[0])]
     named = geom.get("named_token_unembeddings") or {}
-    norm_w = _resolve_final_norm_scale(geom, d)
+    norm_w = _resolve_final_norm_scale(geom, d, meta=meta, model=model)
     if named:
         mat = torch.stack([torch.tensor(v, dtype=torch.float32) * norm_w for v in named.values()], dim=0)
         _, _, Vh = torch.linalg.svd(mat, full_matrices=False)
@@ -802,6 +1062,7 @@ def compile_l15_to_l22_ribbon_from_captures(
     slot_lo: int,
     fit_trajs: Optional[set[int]] = None,
     gamma_dst: Optional[torch.Tensor] = None,
+    model: Optional[nn.Module] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     act_key = f"activations.{src_layer}"
     wires_spec = ribbon_plan.get("wires") or []
@@ -812,8 +1073,8 @@ def compile_l15_to_l22_ribbon_from_captures(
     R_15 = tensors.get(f"residuals.{src_layer}")
     d = int(X_15.shape[1])
     top_k = int(ribbon_plan.get("top_vocab_nullspace_k", 96))
-    V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=top_k)
-    g_dst = gamma_dst if gamma_dst is not None else _resolve_gamma_dst(meta, dst_layer, d)
+    V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=top_k, model=model)
+    g_dst = gamma_dst if gamma_dst is not None else _resolve_gamma_dst(meta, dst_layer, d, model=model)
 
     seeds = []
     for k_i in range(len(wires_spec)):
@@ -1023,14 +1284,19 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     X_src = tensors[act_key]
     d = int(X_src.shape[1])
     dev = next(model.parameters()).device
-    gamma_in = _get_norm_multiplier(layers[gqa_layer].input_layernorm, d, dev).float().cpu()
+    gamma_in = _get_norm_multiplier(
+        layers[gqa_layer].input_layernorm, d, dev, model=model
+    ).float().cpu()
 
     wq = attn.q_proj.weight.detach().float().cpu()
     wv = attn.v_proj.weight.detach().float().cpu()
     wo = attn.o_proj.weight.detach().float().cpu()
     o_cols = int(wo.shape[1])
     if int(wq.shape[0]) != 2 * o_cols:
-        return [], {}
+        return [], {
+            "skipped_reason": "absent_output_gate_plain_query_layout",
+            "query_layout": "plain" if int(wq.shape[0]) == o_cols else "unsupported",
+        }
 
     q_norm_mod = getattr(attn, "q_norm", None)
     hd = (
@@ -1062,7 +1328,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
 
     geom = meta.get("compiler_weight_geometry") or {}
     named = geom.get("named_token_unembeddings") or {}
-    norm_w = _resolve_final_norm_scale(geom, d)
+    norm_w = _resolve_final_norm_scale(geom, d, meta=meta, model=model)
     if not all(m in named for m in ("Probe", "Read", "Write", "Result", "Abstain")):
         return [], {}
 
@@ -1123,7 +1389,9 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
         attn_t = layers[li_target].self_attn
         if not all(hasattr(attn_t, attr) for attr in ("q_proj", "v_proj", "o_proj")):
             return [], [], {}, []
-        gamma_t = _get_norm_multiplier(layers[li_target].input_layernorm, d, dev).float().cpu()
+        gamma_t = _get_norm_multiplier(
+            layers[li_target].input_layernorm, d, dev, model=model
+        ).float().cpu()
         wq_t = attn_t.q_proj.weight.detach().float().cpu()
         wv_t = attn_t.v_proj.weight.detach().float().cpu()
         wo_t = attn_t.o_proj.weight.detach().float().cpu()
@@ -1196,7 +1464,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
 
     # Build orthonormal forbidden subspace `V_top_96 ⊕ B_dark ⊕ helpful_head_gates`:
     forb_vecs: List[torch.Tensor] = []
-    V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=96)
+    V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model)
     if V_top.shape[0] > 0:
         forb_vecs.extend([V_top[i] for i in range(V_top.shape[0])])
     if b_dark is not None and b_dark.numel() > 0:
@@ -1342,7 +1610,9 @@ def _extract_anti_echo_block(
         if dst_layer + 1 < len(layers):
             nxt = layers[dst_layer + 1]
             dev = next(model.parameters()).device
-            p_scale = _get_norm_multiplier(nxt.post_attention_layernorm, d, dev).float().cpu()
+            p_scale = _get_norm_multiplier(
+                nxt.post_attention_layernorm, d, dev, model=model
+            ).float().cpu()
             wg = nxt.mlp.gate_proj.weight.detach().float().cpu()
             wu = nxt.mlp.up_proj.weight.detach().float().cpu()
             wd_cols = nxt.mlp.down_proj.weight.detach().float().cpu().T.contiguous()
@@ -1355,7 +1625,8 @@ def _extract_anti_echo_block(
     p_raw = ae.get("post_attn_norm_weight")
     if not p_raw or len(p_raw) != d:
         return None
-    p_scale = (1.0 + torch.tensor(p_raw, dtype=torch.float32)).clamp_min(1e-4)
+    conv, _ = _resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
+    p_scale = _scale_raw_norm_weight(p_raw, d, conv)
 
     wg_t = tensors.get("geometry.downstream_mlp_anti_echo.w_gate")
     wu_t = tensors.get("geometry.downstream_mlp_anti_echo.w_up")
@@ -1381,6 +1652,7 @@ def project_out_downstream_anti_echo(
     step_frac: float = 0.28,
     max_suppressors: int = 24,
     passes: int = 2,
+    rms_norm_eps: float = 1e-6,
 ) -> torch.Tensor:
     u_cur = u_raw / u_raw.norm().clamp_min(1e-8)
     if anti_echo_block is None or pos_residuals is None or pos_residuals.shape[0] == 0:
@@ -1394,7 +1666,7 @@ def project_out_downstream_anti_echo(
         H0 = pos_residuals.float()
 
     def _rmsnorm(H: torch.Tensor) -> torch.Tensor:
-        rms = H.pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+        rms = H.pow(2).mean(dim=-1, keepdim=True).add(float(rms_norm_eps)).sqrt()
         return (H / rms) * p_scale.unsqueeze(0)
 
     X0 = _rmsnorm(H0)
@@ -1434,10 +1706,12 @@ def resolve_obligation_readout_unit(
     *,
     traj_ids: Optional[Sequence[int]] = None,
     fit_trajs: Optional[set[int]] = None,
+    meta: Optional[Dict[str, Any]] = None,
+    model: Optional[nn.Module] = None,
 ) -> torch.Tensor:
     named = geom["named_token_unembeddings"]
     d_dim = len(geom.get("norm_weight") or next(iter(named.values())))
-    norm_w = _resolve_final_norm_scale(geom, d_dim)
+    norm_w = _resolve_final_norm_scale(geom, d_dim, meta=meta, model=model)
 
     def _eff_vec(key: str) -> torch.Tensor:
         return torch.tensor(named[key], dtype=torch.float32) * norm_w
@@ -1506,30 +1780,237 @@ def resolve_obligation_readout_unit(
     raise ValueError(f"Cannot resolve readout vector for obligation {ob.get('obligation_id')!r}")
 
 
-def evaluate_slot_entries_on_rows(X: torch.Tensor, entries: Sequence[Dict[str, Any]]) -> Dict[str, float]:
+def _is_hf_internal_output_capturing_hook(fn: Any) -> bool:
+    mod_name = str(getattr(fn, "__module__", "") or "")
+    qual_name = str(getattr(fn, "__qualname__", "") or "")
+    return mod_name.startswith("transformers.") and "output_cap" in qual_name
+
+
+def _count_recursive_hooks(model: nn.Module) -> int:
+    total = 0
+    for m in model.modules():
+        for hmap in (m._forward_hooks, m._forward_pre_hooks, m._backward_hooks):
+            total += sum(0 if _is_hf_internal_output_capturing_hook(fn) else 1 for fn in hmap.values())
+    return total
+
+
+def evaluate_slot_entries_on_rows(
+    X: torch.Tensor,
+    entries: Sequence[Dict[str, Any]],
+    *,
+    pos0_indices: Optional[Sequence[int]] = None,
+) -> Dict[str, float]:
+    """Evaluate all serialized columns `0..(slot_hi - slot_lo)` in both `fp32` and deployed `torch.bfloat16` (`R2-23`).
+
+    For multi-subcone (`k >= 2`) slot unions, `gate_min` and `bf16_all_columns_gate_min` compute the exact
+    per-row sub-cone union over full-entry column minima: `min_{row} max_{entry} min_{col in entry} g`.
+    """
     if X is None or X.shape[0] == 0 or not entries:
-        return {"count": 0, "gate_min": 0.0, "gate_mean": 0.0, "gate_max": 0.0, "write_l2_mean": 0.0, "write_l2_max": 0.0}
-    with torch.no_grad():
-        g_per_sub: List[torch.Tensor] = []
-        dh_total = torch.zeros_like(X)
-        for e in entries:
-            wg = torch.tensor(e["w_gate"], dtype=torch.float32)
-            wu = torch.tensor(e["w_up"], dtype=torch.float32)
-            wd = torch.tensor(e["w_down"], dtype=torch.float32)
-            g = X @ wg.T
-            u = X @ wu.T
-            dh_total = dh_total + (F.silu(g) * u) @ wd.T
-            g_per_sub.append(g[:, 0])
-        g_union = torch.stack(g_per_sub, dim=1).max(dim=1).values
-        w_l2 = dh_total.norm(dim=-1)
         return {
-            "count": int(X.shape[0]),
-            "gate_min": float(g_union.min().item()),
-            "gate_mean": float(g_union.mean().item()),
-            "gate_max": float(g_union.max().item()),
-            "write_l2_mean": float(w_l2.mean().item()),
-            "write_l2_max": float(w_l2.max().item()),
+            "count": 0,
+            "num_columns_checked": 0,
+            "gate_min": 0.0,
+            "gate_mean": 0.0,
+            "gate_max": 0.0,
+            "write_l2_mean": 0.0,
+            "write_l2_max": 0.0,
+            "bf16_all_columns_gate_min": 0.0,
+            "bf16_all_columns_gate_max": 0.0,
+            "bf16_exact_zero_fraction": 1.0,
+            "bf16_write_l2_mean": 0.0,
+            "bf16_write_l2_max": 0.0,
+            "pos0_gate_max": 0.0,
+            "pos0_bf16_write_l2": 0.0,
         }
+    with torch.no_grad():
+        x_f32 = X.float()
+        x_bf16 = x_f32.to(torch.bfloat16)
+        g_cols_f32: List[torch.Tensor] = []
+        g_cols_bf16: List[torch.Tensor] = []
+        entry_min_f32: List[torch.Tensor] = []
+        entry_min_bf16: List[torch.Tensor] = []
+        silu_cols_bf16: List[torch.Tensor] = []
+        dh_total_f32 = torch.zeros_like(x_f32)
+        dh_total_bf16 = torch.zeros_like(x_f32)
+        total_cols = 0
+
+        for e in entries:
+            wg = torch.tensor(e["w_gate"], dtype=torch.float32, device=x_f32.device)
+            wu = torch.tensor(e["w_up"], dtype=torch.float32, device=x_f32.device)
+            wd = torch.tensor(e["w_down"], dtype=torch.float32, device=x_f32.device)
+            n_c = int(wg.shape[0])
+            total_cols += n_c
+
+            g_f = F.linear(x_f32, wg)
+            u_f = F.linear(x_f32, wu)
+            dh_total_f32 = dh_total_f32 + F.linear(F.silu(g_f) * u_f, wd)
+            g_cols_f32.append(g_f)
+            entry_min_f32.append(g_f.min(dim=1).values)
+
+            wg_b = wg.to(torch.bfloat16)
+            wu_b = wu.to(torch.bfloat16)
+            wd_b = wd.to(torch.bfloat16)
+            g_b = F.linear(x_bf16, wg_b)
+            u_b = F.linear(x_bf16, wu_b)
+            silu_b = F.silu(g_b)
+            dh_b = F.linear(silu_b * u_b, wd_b).float()
+            dh_total_bf16 = dh_total_bf16 + dh_b
+            g_b_f32 = g_b.float()
+            g_cols_bf16.append(g_b_f32)
+            entry_min_bf16.append(g_b_f32.min(dim=1).values)
+            silu_cols_bf16.append(silu_b)
+
+        g_mat_f32 = torch.cat(g_cols_f32, dim=1)
+        g_mat_bf16 = torch.cat(g_cols_bf16, dim=1)
+        silu_mat_bf16 = torch.cat(silu_cols_bf16, dim=1)
+
+        union_row_gate_f32 = torch.stack(entry_min_f32, dim=1).max(dim=1).values
+        union_row_gate_bf16 = torch.stack(entry_min_bf16, dim=1).max(dim=1).values
+        w_l2_f32 = dh_total_f32.norm(dim=-1)
+        w_l2_bf16 = dh_total_bf16.norm(dim=-1)
+        bf16_zero_frac = float((silu_mat_bf16 == 0).float().mean().item())
+
+        if pos0_indices is not None:
+            valid_p0 = [int(i) for i in pos0_indices if 0 <= int(i) < int(x_f32.shape[0])]
+            if valid_p0:
+                p0_gmax = float(g_mat_bf16[valid_p0].max().item())
+                p0_wl2 = float(w_l2_bf16[valid_p0].max().item())
+            else:
+                p0_gmax = 0.0
+                p0_wl2 = 0.0
+        else:
+            p0_gmax = float(g_mat_bf16[0].max().item())
+            p0_wl2 = float(w_l2_bf16[0].item())
+
+        return {
+            "count": int(x_f32.shape[0]),
+            "num_columns_checked": int(total_cols),
+            "gate_min": float(union_row_gate_f32.min().item()),
+            "gate_mean": float(union_row_gate_f32.mean().item()),
+            "gate_max": float(g_mat_f32.max().item()),
+            "write_l2_mean": float(w_l2_f32.mean().item()),
+            "write_l2_max": float(w_l2_f32.max().item()),
+            "bf16_all_columns_gate_min": float(union_row_gate_bf16.min().item()),
+            "bf16_all_columns_gate_max": float(g_mat_bf16.max().item()),
+            "bf16_exact_zero_fraction": bf16_zero_frac,
+            "bf16_write_l2_mean": float(w_l2_bf16.mean().item()),
+            "bf16_write_l2_max": float(w_l2_bf16.max().item()),
+            "pos0_gate_max": p0_gmax,
+            "pos0_bf16_write_l2": p0_wl2,
+        }
+
+
+def verify_deployed_bf16_bank_guard(
+    banks_out: Dict[str, Dict[str, List[Dict[str, Any]]]],
+    tensors: Dict[str, torch.Tensor],
+    *,
+    neg_indices_by_bank: Optional[Dict[str, Sequence[int]]] = None,
+    max_neg_bf16_write_l2: Optional[float] = None,
+    effective_activations_by_bank: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
+    pos0_indices_by_bank: Optional[Dict[str, Sequence[int]]] = None,
+    model: Optional[nn.Module] = None,
+    probe_token_ids: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Run full-column `torch.bfloat16` SwiGLU guard across all compiled `(bank, layer)` entries (`R2-23`).
+
+    `unhooked_forward_verified` is ONLY stamped `True` when `model` and non-empty `probe_token_ids` are provided
+    and `banks_out` is genuinely mounted via `CartridgeBankMounter` and executed with `0` PyTorch hooks.
+    """
+    bank_receipts: Dict[str, Dict[str, Any]] = {}
+    total_cols_checked = 0
+    all_entries_flat: List[Dict[str, Any]] = []
+    for bank_name, layer_map in sorted((banks_out or {}).items()):
+        bank_receipts[bank_name] = {}
+        eff_layer_map = (effective_activations_by_bank or {}).get(bank_name) or {}
+        p0_bank_seq = (pos0_indices_by_bank or {}).get(bank_name) if pos0_indices_by_bank is not None else None
+        for l_str, entries in sorted((layer_map or {}).items()):
+            if not entries:
+                continue
+            all_entries_flat.extend(entries)
+            if l_str in eff_layer_map:
+                X_layer = eff_layer_map[l_str]
+            elif f"activations.{l_str}" in tensors:
+                X_layer = tensors[f"activations.{l_str}"]
+            else:
+                continue
+            valid_p0 = (
+                [int(i) for i in p0_bank_seq if 0 <= int(i) < int(X_layer.shape[0])]
+                if p0_bank_seq is not None
+                else None
+            )
+            all_stats = evaluate_slot_entries_on_rows(X_layer, entries, pos0_indices=valid_p0)
+            total_cols_checked += int(all_stats["num_columns_checked"])
+            cell: Dict[str, Any] = {
+                "all_rows": all_stats,
+                "pos0_checked": bool(valid_p0),
+            }
+            if neg_indices_by_bank and bank_name in neg_indices_by_bank:
+                neg_idx = [int(i) for i in neg_indices_by_bank[bank_name] if 0 <= int(i) < int(X_layer.shape[0])]
+                if neg_idx:
+                    neg_stats = evaluate_slot_entries_on_rows(X_layer[neg_idx], entries)
+                    cell["neg_rows"] = neg_stats
+                    if max_neg_bf16_write_l2 is not None and float(neg_stats["bf16_write_l2_max"]) > float(max_neg_bf16_write_l2):
+                        raise ValueError(
+                            f"Deployed bf16 guard leak on bank={bank_name!r} layer={l_str}: "
+                            f"bf16_write_l2_max={neg_stats['bf16_write_l2_max']:.6f} > {max_neg_bf16_write_l2:.6f}"
+                        )
+            bank_receipts[bank_name][l_str] = cell
+
+    unhooked_forward_verified = False
+    hook_count_after = 0
+    if model is not None:
+        hook_count_before = _count_recursive_hooks(model)
+        if hook_count_before != 0:
+            raise RuntimeError(f"Expected 0 hooks before unhooked deployed bf16 check, found {hook_count_before}")
+        if probe_token_ids and len(probe_token_ids) > 0 and all_entries_flat:
+            dev = next(model.parameters()).device
+            ids_t = torch.tensor([[int(t) for t in probe_token_ids]], dtype=torch.long, device=dev)
+            lm_layers = _get_layers(model)
+            base_m_live = int(lm_layers[0].mlp.gate_proj.weight.shape[0])
+            max_slot_hi_live = max(int(e["slot_hi"]) for e in all_entries_flat)
+            widened_live = max(2, max_slot_hi_live - base_m_live)
+            temp_cart = {"widened_slots": widened_live, "banks": banks_out}
+            with torch.no_grad(), CartridgeBankMounter(model, temp_cart) as mounter:
+                mounter.mount("Base")
+                if _count_recursive_hooks(model) != 0:
+                    raise RuntimeError("CartridgeBankMounter('Base') registered unexpected PyTorch hooks")
+                base_out = model(input_ids=ids_t, use_cache=False)
+                if not bool(torch.isfinite(base_out.logits).all().item()):
+                    raise ValueError("Non-finite logits during unhooked Base forward check")
+                base_pos0_logits = base_out.logits[0, 0].detach().float()
+                for bank_name, layer_map in sorted((banks_out or {}).items()):
+                    if not any(layer_map.values()):
+                        continue
+                    mounter.mount(bank_name)
+                    if _count_recursive_hooks(model) != 0:
+                        raise RuntimeError(f"CartridgeBankMounter({bank_name!r}) registered unexpected PyTorch hooks")
+                    bank_out = model(input_ids=ids_t, use_cache=False)
+                    if not bool(torch.isfinite(bank_out.logits).all().item()):
+                        raise ValueError(
+                            f"Non-finite logits during mounted unhooked bf16 check on bank={bank_name!r}"
+                        )
+                    p0_logit_linf = float(
+                        (bank_out.logits[0, 0].detach().float() - base_pos0_logits).abs().max().item()
+                    )
+                    for cell in bank_receipts.get(bank_name, {}).values():
+                        cell["pos0_live_logit_max_diff"] = p0_logit_linf
+                        cell["pos0_checked"] = True
+            hook_count_after = _count_recursive_hooks(model)
+            if hook_count_after != 0:
+                raise RuntimeError(f"Lingering hooks after deployed bf16 check: {hook_count_after}")
+            unhooked_forward_verified = True
+        else:
+            hook_count_after = _count_recursive_hooks(model)
+            if hook_count_after != 0:
+                raise RuntimeError(f"Lingering hooks after deployed bf16 check: {hook_count_after}")
+
+    return {
+        "dtype": "bfloat16",
+        "total_columns_checked": int(total_cols_checked),
+        "unhooked_forward_verified": unhooked_forward_verified,
+        "recursive_hook_count_after": int(hook_count_after),
+        "banks": bank_receipts,
+    }
 
 
 def compile_fisher_cartridge_from_captures(
@@ -1560,16 +2041,33 @@ def compile_fisher_cartridge_from_captures(
     fit_trajs: Optional[set[int]] = None,
     guard_trajs: Optional[set[int]] = None,
     train_domain_indices: Optional[Sequence[int]] = None,
+    max_neg_bf16_write_l2: Optional[float] = None,
+    probe_token_ids: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
     del train_domain_indices
     cpath = Path(capture_json_path)
     capture_sha256 = hashlib.sha256(cpath.read_bytes()).hexdigest()
-    meta, tensors = preloaded_bundle if preloaded_bundle is not None else load_capture_bundle(cpath)
+    if preloaded_bundle is not None:
+        meta, tensors = preloaded_bundle
+        opened_sidecar_sha: Optional[str] = _verify_preloaded_bundle_provenance(cpath, meta, tensors)
+    else:
+        meta, tensors = load_capture_bundle(cpath)
+        opened_sidecar_sha = meta.get("_opened_sidecar_bytes_sha256")
     plan = resolve_lowered_circuit_plan(
         cpath,
         meta,
         circuit_plan_path=circuit_plan_path,
         prefer_fresh_rust_plan=prefer_fresh_rust_plan,
+    )
+    plan_expected_sidecar_sha = plan.get("activations_safetensors_sha256") or meta.get("activations_safetensors_sha256")
+    if plan_expected_sidecar_sha and (opened_sidecar_sha or "").lower() != str(plan_expected_sidecar_sha).strip().lower():
+        raise ValueError(
+            f"Plan/capture sidecar SHA-256 mismatch: expected {plan_expected_sidecar_sha}, opened {opened_sidecar_sha}"
+        )
+    rmsnorm_conv, rms_norm_eps = _resolve_rmsnorm_convention_and_eps(
+        meta=meta,
+        geom=meta.get("compiler_weight_geometry"),
+        model=model,
     )
 
     for obligation in meta["obligations"]:
@@ -1619,6 +2117,10 @@ def compile_fisher_cartridge_from_captures(
     )
     protected_pairs = router_plan.get("protected_contrast_pairs") or []
     G_pair, n_stage_pairs = compute_trajectory_pair_midpoint_gram(traj_means_fit, d, protected_pairs)
+    g_sib_pair, n_sib_pairs = fit_sibling_pair_g_pair_whitener(tensors, layer, d)
+    if g_sib_pair is not None and n_sib_pairs > 0:
+        G_pair = G_pair + g_sib_pair
+        n_stage_pairs += n_sib_pairs
 
     l15_entries: List[Dict[str, Any]] = []
     coaxial_metrics: Dict[str, Any] = {}
@@ -1636,6 +2138,7 @@ def compile_fisher_cartridge_from_captures(
             slot_lo=base_m,
             fit_trajs=fit_trajs,
             gamma_dst=gamma_l22_cpu,
+            model=model,
         )
         b_dark_mat = coaxial_metrics.pop("b_dark_matrix", None)
         n_ribbon_l15 = len(l15_entries)
@@ -1687,7 +2190,7 @@ def compile_fisher_cartridge_from_captures(
                 xa_ch = X_aux_src[ch_lo:ch_hi].float()
                 dh_ch = (F.silu(xa_ch @ wg15_cat.T) * (xa_ch @ wu15_cat.T)) @ wd15_cat.T
                 h22_ch = R_all[ch_lo:ch_hi].float() + dh_ch
-                rms_ch = h22_ch.pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+                rms_ch = h22_ch.pow(2).mean(dim=-1, keepdim=True).add(rms_norm_eps).sqrt()
                 eff_chunks.append((h22_ch / rms_ch) * gamma_l22_cpu.unsqueeze(0))
             X_all_eff = torch.cat(eff_chunks, dim=0)
 
@@ -1702,7 +2205,7 @@ def compile_fisher_cartridge_from_captures(
                     xa_ch = X_aux_src[ch_lo:ch_hi].float()
                     dh_ey = (F.silu(xa_ch @ wg_ey.T) * (xa_ch @ wu_ey.T)) @ wd_ey.T
                     h22_ey = R_all[ch_lo:ch_hi].float() + dh_ey
-                    rms_ey = h22_ey.pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+                    rms_ey = h22_ey.pow(2).mean(dim=-1, keepdim=True).add(rms_norm_eps).sqrt()
                     eye_chunks.append((h22_ey / rms_ey) * gamma_l22_cpu.unsqueeze(0))
                 X_eyelid_only = torch.cat(eye_chunks, dim=0)
 
@@ -1716,9 +2219,10 @@ def compile_fisher_cartridge_from_captures(
         if X_eyelid_only is not X_all
         else (raw_fit, traj_means_fit, X_bg_fit)
     )
+    X_bg_eff_sample = X_bg_eff_fit[::2] if X_bg_eff_fit.shape[0] > 256 else X_bg_eff_fit
     X_bg_combined = (
-        torch.cat([X_bg_fit, X_bg_eff_fit[::2]], dim=0)
-        if (X_all_eff is not X_all and X_bg_eff_fit.shape[0] > 0)
+        torch.cat([X_bg_fit, X_bg_eff_sample], dim=0)
+        if (X_all_eff is not X_all and X_bg_eff_sample.shape[0] > 0)
         else X_bg_fit
     )
 
@@ -1871,9 +2375,18 @@ def compile_fisher_cartridge_from_captures(
         pos_idx_for_ae = [i for i in ob["positive_prompt_indices"] if fit_trajs is None or traj_ids[i] in fit_trajs]
         pos_res_r = R_all[pos_idx_for_ae] if (R_all is not None and pos_idx_for_ae) else None
         d_unit = project_out_downstream_anti_echo(
-            resolve_obligation_readout_unit(ob, geom, mode_readout_mixes, traj_ids=traj_ids, fit_trajs=fit_trajs),
+            resolve_obligation_readout_unit(
+                ob,
+                geom,
+                mode_readout_mixes,
+                traj_ids=traj_ids,
+                fit_trajs=fit_trajs,
+                meta=meta,
+                model=model,
+            ),
             pos_res_r,
             anti_echo_blk,
+            rms_norm_eps=rms_norm_eps,
         )
         eff_beta = eff_orient_base_beta * eff_scale * float(mode_prior_betas.get(str(my_mode), 1.0))
         net_wd = eff_beta * d_unit
@@ -2102,7 +2615,9 @@ def compile_fisher_cartridge_from_captures(
         return cur_lo
 
     named_u = geom.get("named_token_unembeddings") or {}
-    norm_w_t = _resolve_final_norm_scale(geom, d)
+    norm_w_t = _resolve_final_norm_scale(geom, d, meta=meta, model=model)
+    compiled_pos_rows_by_bank: Dict[str, set[int]] = {}
+    compiled_neg_rows_by_bank: Dict[str, set[int]] = {}
     live_w_u: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
     if model is not None:
         try:
@@ -2198,8 +2713,11 @@ def compile_fisher_cartridge_from_captures(
                 d_raw_l / d_raw_l.norm().clamp_min(1e-8),
                 R_all[pos_l] if R_all is not None else None,
                 anti_echo_blk,
+                rms_norm_eps=rms_norm_eps,
             )
             wd_l = float(ledge["base_amp"]) * wd_pou_gain * eff_scale * d_l
+            compiled_pos_rows_by_bank.setdefault(bname_l, set()).update(pos_l)
+            compiled_neg_rows_by_bank.setdefault(bname_l, set()).update(neg_l)
             for wg_l, wu_l in ledge_pairs:
                 cur_lo = _alloc_payload_slot_pair(bname_l)
                 banks_out.setdefault(bname_l, {}).setdefault(str(layer), []).append({
@@ -2402,8 +2920,13 @@ def compile_fisher_cartridge_from_captures(
                 d_raw_res / d_raw_res.norm().clamp_min(1e-8),
                 R_all[pos_res] if R_all is not None else None,
                 anti_echo_blk,
+                rms_norm_eps=rms_norm_eps,
             )
             wd_res = float(res_diode.get("base_amp", 2.25)) * wd_pou_gain * eff_scale * d_res
+            compiled_pos_rows_by_bank.setdefault("ModePayload:Result", set()).update(pos_res)
+            compiled_neg_rows_by_bank.setdefault("ModePayload:Result", set()).update(
+                neg_r10_pos2 + neg_res_pos0 + neg_res_pos1 + neg_res_int3
+            )
             for wg_res, wu_res in res_pairs:
                 cur_lo_res = _alloc_payload_slot_pair("ModePayload:Result")
                 banks_out.setdefault("ModePayload:Result", {}).setdefault(str(layer), []).append({
@@ -2505,8 +3028,13 @@ def compile_fisher_cartridge_from_captures(
                     d_raw_pr4 / d_raw_pr4.norm().clamp_min(1e-8),
                     R_all[pos_plan_r4] if R_all is not None else None,
                     anti_echo_blk,
+                    rms_norm_eps=rms_norm_eps,
                 )
                 wd_pr4 = float(plan_r4_spec.get("base_amp", 2.35)) * wd_pou_gain * eff_scale * d_pr4
+                compiled_pos_rows_by_bank.setdefault("ModePlan:Result", set()).update(pos_plan_r4)
+                compiled_neg_rows_by_bank.setdefault("ModePlan:Result", set()).update(
+                    neg_plan_r10_pos0 + neg_plan_int
+                )
                 for wg_pr4, wu_pr4 in pr4_pairs:
                     cur_lo_pr4 = _alloc_payload_slot_pair("ModePlan:Result")
                     banks_out.setdefault("ModePlan:Result", {}).setdefault(str(layer), []).append({
@@ -2600,7 +3128,7 @@ def compile_fisher_cartridge_from_captures(
             clean_w = []
             for idx_w in pf_w:
                 h_w = R_all[idx_w].float()
-                h_wn = h_w / h_w.pow(2).mean().add(1e-6).sqrt()
+                h_wn = h_w / h_w.pow(2).mean().add(rms_norm_eps).sqrt()
                 my_sc = float((h_wn @ write_opener_u_by_id[wid]).item())
                 oth_sc = max(
                     float((h_wn @ u_oth).item())
@@ -2663,11 +3191,22 @@ def compile_fisher_cartridge_from_captures(
                     lam_up=150.0 if Xp_pl.shape[0] >= 8 else 50.0,
                 )
                 d_pl = project_out_downstream_anti_echo(
-                    resolve_obligation_readout_unit(ob, geom, mode_readout_mixes, traj_ids=traj_ids, fit_trajs=fit_trajs),
+                    resolve_obligation_readout_unit(
+                        ob,
+                        geom,
+                        mode_readout_mixes,
+                        traj_ids=traj_ids,
+                        fit_trajs=fit_trajs,
+                        meta=meta,
+                        model=model,
+                    ),
                     R_all[pos_idx] if R_all is not None else None,
                     anti_echo_blk,
+                    rms_norm_eps=rms_norm_eps,
                 )
                 wd_pl = float(sp_cfg["base_amp"]) * wd_pou_gain * eff_scale * d_pl
+                compiled_pos_rows_by_bank.setdefault(bank_name, set()).update(pos_idx)
+                compiled_neg_rows_by_bank.setdefault(bank_name, set()).update(neg_idx)
                 for wg_pl, wu_pl in pl_pairs:
                     cur_lo = _alloc_payload_slot_pair(bank_name)
                     banks_out.setdefault(bank_name, {}).setdefault(str(layer), []).append({
@@ -2745,8 +3284,11 @@ def compile_fisher_cartridge_from_captures(
                     step_frac=0.32,
                     max_suppressors=32,
                     passes=3,
+                    rms_norm_eps=rms_norm_eps,
                 )
                 wd_dot = period_base_amp * wd_pou_gain * eff_scale * d_dot
+                compiled_pos_rows_by_bank.setdefault(bank_name, set()).update(pos_idx)
+                compiled_neg_rows_by_bank.setdefault(bank_name, set()).update(neg_idx)
                 for wg_dot, wu_dot in dot_pairs:
                     cur_lo = _alloc_payload_slot_pair(bank_name)
                     banks_out.setdefault(bank_name, {}).setdefault(str(layer), []).append({
@@ -2771,9 +3313,18 @@ def compile_fisher_cartridge_from_captures(
             continue
 
         d_unit = project_out_downstream_anti_echo(
-            resolve_obligation_readout_unit(ob, geom, mode_readout_mixes, traj_ids=traj_ids, fit_trajs=fit_trajs),
+            resolve_obligation_readout_unit(
+                ob,
+                geom,
+                mode_readout_mixes,
+                traj_ids=traj_ids,
+                fit_trajs=fit_trajs,
+                meta=meta,
+                model=model,
+            ),
             R_all[pos_idx] if R_all is not None else None,
             anti_echo_blk,
+            rms_norm_eps=rms_norm_eps,
         )
 
         if rid in write_opener_fit_by_id and neg_idx:
@@ -2880,6 +3431,8 @@ def compile_fisher_cartridge_from_captures(
             )
 
         net_wd = eff_payload_base_beta * wd_pou_gain * eff_scale * d_unit
+        compiled_pos_rows_by_bank.setdefault(bank_name, set()).update(pos_idx)
+        compiled_neg_rows_by_bank.setdefault(bank_name, set()).update(neg_idx + bg_idx)
         for wg, wu in pay_pairs:
             cur_lo = _alloc_payload_slot_pair(bank_name)
             banks_out.setdefault(bank_name, {}).setdefault(str(layer), []).append({
@@ -2890,12 +3443,93 @@ def compile_fisher_cartridge_from_captures(
                 "w_down": torch.stack([0.5 * net_wd, 0.5 * net_wd], dim=1).tolist(),
             })
 
-    manifest: Dict[str, Any] = {
-        "header": {
-            "model_family": meta["model_family"],
-            "checkpoint_revision": meta.get("checkpoint_revision"),
-            "capture_sha256": capture_sha256,
+    orient_pos_fit_all = {
+        int(i)
+        for ob in orient_obs
+        for i in ob.get("positive_prompt_indices", [])
+        if fit_trajs is None or traj_ids[int(i)] in fit_trajs
+    }
+    orient_bg_fit_all = sorted(
+        {
+            int(i)
+            for ob in orient_obs
+            for i in ob.get("background_prompt_indices", [])
+            if fit_trajs is None or traj_ids[int(i)] in fit_trajs
+        }
+        - orient_pos_fit_all
+    )
+    neg_indices_by_bank_compile: Dict[str, List[int]] = {}
+    pos0_indices_by_bank_compile: Dict[str, List[int]] = {}
+    if "OrientTrunk" in banks_out:
+        if orient_bg_fit_all:
+            neg_indices_by_bank_compile["OrientTrunk"] = orient_bg_fit_all
+            pos0_indices_by_bank_compile["OrientTrunk"] = [orient_bg_fit_all[0]]
+        else:
+            pos0_indices_by_bank_compile["OrientTrunk"] = []
+    for bname_g in sorted(banks_out.keys()):
+        if bname_g == "OrientTrunk":
+            continue
+        pure_negs_g = sorted(
+            compiled_neg_rows_by_bank.get(bname_g, set()) - compiled_pos_rows_by_bank.get(bname_g, set())
+        )
+        if pure_negs_g:
+            neg_indices_by_bank_compile[bname_g] = pure_negs_g
+        pos0_indices_by_bank_compile[bname_g] = [orient_bg_fit_all[0]] if orient_bg_fit_all else []
+
+    eff_neg_ceiling = (
+        float(max_neg_bf16_write_l2)
+        if max_neg_bf16_write_l2 is not None
+        else 0.65 * max(1.0, float(eff_scale), float(eff_aux_scale))
+    )
+    resolved_probe_ids: Optional[List[int]] = None
+    if probe_token_ids is not None:
+        resolved_probe_ids = [int(t) for t in probe_token_ids]
+    elif model is not None:
+        lang_cfg_m = _resolve_language_config(model)
+        v_sz = int(getattr(lang_cfg_m, "vocab_size", 0) or 16)
+        if tokenizer is not None and hasattr(tokenizer, "encode"):
+            try:
+                enc_p = tokenizer.encode(
+                    "<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:",
+                    add_special_tokens=False,
+                )
+                if enc_p:
+                    resolved_probe_ids = [int(t) % max(1, v_sz) for t in enc_p[:16]]
+            except Exception:
+                resolved_probe_ids = None
+        if not resolved_probe_ids:
+            row_tids = meta.get("capture_row_token_ids") or meta.get("row_token_ids") or []
+            cand_tids = [int(t) for t in row_tids[:8] if 0 <= int(t) < v_sz]
+            resolved_probe_ids = cand_tids if cand_tids else [min(1, v_sz - 1), min(2, v_sz - 1), min(3, v_sz - 1)]
+
+    bf16_guard_receipt = verify_deployed_bf16_bank_guard(
+        banks_out,
+        tensors,
+        neg_indices_by_bank=neg_indices_by_bank_compile,
+        max_neg_bf16_write_l2=eff_neg_ceiling,
+        effective_activations_by_bank={"OrientTrunk": {str(layer): X_all_eff}},
+        pos0_indices_by_bank=pos0_indices_by_bank_compile,
+        model=model,
+        probe_token_ids=resolved_probe_ids,
+    )
+
+    manifest_header: Dict[str, Any] = {
+        "model_family": meta["model_family"],
+        "checkpoint_revision": meta.get("checkpoint_revision"),
+        "capture_sha256": capture_sha256,
+        "rmsnorm_convention": rmsnorm_conv,
+        "rms_norm_eps": rms_norm_eps,
+        "sidecar_bytes_sha256": opened_sidecar_sha,
+        "bf16_guard_receipt": {
+            "dtype": bf16_guard_receipt["dtype"],
+            "total_columns_checked": bf16_guard_receipt["total_columns_checked"],
+            "unhooked_forward_verified": bf16_guard_receipt["unhooked_forward_verified"],
+            "recursive_hook_count_after": bf16_guard_receipt["recursive_hook_count_after"],
         },
+    }
+
+    manifest: Dict[str, Any] = {
+        "header": manifest_header,
         "model_id": meta["model_family"],
         "base_intermediate_size": base_m,
         "widened_slots": widened_cap,
@@ -2909,6 +3543,8 @@ def compile_fisher_cartridge_from_captures(
 
     return {
         "manifest": manifest,
+        "bf16_guard_receipt": bf16_guard_receipt,
+        "sidecar_bytes_sha256": opened_sidecar_sha,
         "scale_tier": plan.get("scale_tier"),
         "width_scale": width_scale,
         "diagnostics": rule_diagnostics,
@@ -2986,12 +3622,13 @@ def evaluate_existing_cartridge_on_split(
                         dh_total[ch_lo:ch_hi] += (F.silu(xa_ch @ wg_a.T) * (xa_ch @ wu_a.T)) @ wd_a.T
                     applied_any = True
                 if applied_any:
+                    _, eval_eps = _resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
                     gamma_dst = _resolve_gamma_dst(meta, target_layer, d, model=model)
                     eff_chunks: List[torch.Tensor] = []
                     for ch_lo in range(0, n_rows, 16384):
                         ch_hi = min(n_rows, ch_lo + 16384)
                         h_ch = R_dst[ch_lo:ch_hi].float() + dh_total[ch_lo:ch_hi]
-                        rms_ch = h_ch.pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+                        rms_ch = h_ch.pow(2).mean(dim=-1, keepdim=True).add(eval_eps).sqrt()
                         eff_chunks.append((h_ch / rms_ch) * gamma_dst.unsqueeze(0))
                     X_orient_eval = torch.cat(eff_chunks, dim=0)
 
@@ -3003,6 +3640,8 @@ def evaluate_existing_cartridge_on_split(
                 mode_readout_mixes,
                 traj_ids=traj_ids,
                 fit_trajs=fit_ref_trajs if fit_ref_trajs else None,
+                meta=meta,
+                model=model,
             )
         except Exception:
             return None
