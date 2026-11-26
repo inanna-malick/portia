@@ -63,11 +63,11 @@ fn neg_cos_pos0_case(
     // pairs so `mean(x_{t>0})` aligns strictly with `+e_4`.
     let alpha = 0.04_f64;
     let (ca, sa) = (alpha.cos(), alpha.sin());
-    let mut fit_rows = Vec::with_capacity(16);
-    for r in 0..16 {
+    let mut fit_rows = Vec::with_capacity(64);
+    for r in 0..64 {
         let mut x = vec![0.0; d];
         let sign = if r % 2 == 0 { 1.0 } else { -1.0 };
-        let orth_col = 6 + (r / 2);
+        let orth_col = 6 + ((r / 2) % 8);
         x[4] = 123.0 * ca;
         x[orth_col] = 123.0 * sign * sa;
         if inject_protected_poison {
@@ -282,7 +282,7 @@ fn planted_pos0_negative_cosine_succeeds_with_strict_carrier_while_mean_fails() 
     assert!(dot_f64(x0, &u_fit_mean) < -200.0);
     let pooled = StateMatrix::vstack("pooled", &[&pos0_clean, &fit_clean]).expect("vstack");
     let u_pooled_mean = normalize_unit_vec(&pooled.mean_row()).expect("unit pooled mean");
-    assert!(dot_f64(x0, &u_pooled_mean) < 0.0);
+    assert!(dot_f64(x0, &u_pooled_mean) < -90.0);
 
     // Now test WITH adversarial poison inside `Q_prot` + held-out `guard_states`:
     let (pos0, fit, guard, q_prot) = neg_cos_pos0_case(d, true);
