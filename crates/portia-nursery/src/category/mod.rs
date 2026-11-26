@@ -35,12 +35,12 @@ pub use morphism::{
     ReductionTwinKind, ScaleMorphism, TwinMorphism, TwinPair,
 };
 pub use oracle::{
-    extract_selected_option_label, CategoryGrader, CategoryVerdict, ContentFailureKind,
-    ContentVerdict, ContractVerdict, ExpectedRoute, ModelObservation, ObservedRoute,
-    ObservedStopReason, RouteVerdict, Scoreability, StandardCategoryGrader, TerminationVerdict,
-    ToolCreditPolicy, TwinOutcomeClass, TwinPairVerdict, QWEN3_ENDOFTEXT_TOKEN_ID,
-    QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID, QWEN3_TOOL_CALL_CLOSE_TOKEN_ID,
-    QWEN3_TOOL_CALL_OPEN_TOKEN_ID,
+    extract_selected_option_label, grade_continuation_after_cue, CategoryGrader, CategoryVerdict,
+    ContentFailureKind, ContentVerdict, ContractVerdict, ExpectedRoute, ModelObservation,
+    ObservedRoute, ObservedStopReason, RouteVerdict, Scoreability, StandardCategoryGrader,
+    TerminationVerdict, ToolCreditPolicy, TwinOutcomeClass, TwinPairVerdict,
+    QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
+    QWEN3_TOOL_CALL_CLOSE_TOKEN_ID, QWEN3_TOOL_CALL_OPEN_TOKEN_ID,
 };
 pub use reduction::{
     arb_reduction_twin_pair, arb_reduction_world_spec, generate_reduction_twin_pair,
