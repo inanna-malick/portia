@@ -7,9 +7,7 @@
 //!    episodes with `1` `GenerateSpan` call per turn (`0` `SampleToken`/`ConsumeToken` calls),
 //!    enforces `strip_completed_thinking` span retention + `ReplayFromSnapshot` (`ADR-08`),
 //!    round-trips `EpisodeReplayTape` through JSON, and replays identically in `< 2 ms` on CPU.
-//! 3. Guardrail regressions: `TokenBudgetExceeded`, polymorphic `TurnCycleDetector<ExoChannel>`
-//!    (`2` `Read`/`Rg` occurrences allowed vs. `3rd` `RepeatedExoTurn` rejection), `max_turns`
-//!    `IncompleteTurnLimit`, and fail-closed replay tape validation.
+//! 3. Token and turn budgets, live/replay parity for repeated Exo actions, and replay tape integrity.
 
 mod common;
 
@@ -1204,7 +1202,7 @@ proptest! {
 }
 
 #[test]
-fn coalgebra_enforces_token_budget_exo_cycle_detector_turn_limit_and_tape_integrity() {
+fn coalgebra_enforces_token_and_turn_budgets_and_replays_repeated_exo_actions() {
     let body = PlainBpeTokens::try_new(vec![401, 402]).expect("plain");
     let boot = FramedWireTokens::frame_role_text(portia_core::ExoRoleEnvelope::User, &body);
     let init_prefill = PrefillDemand {
@@ -1259,52 +1257,43 @@ fn coalgebra_enforces_token_budget_exo_cycle_detector_turn_limit_and_tape_integr
         Some(SessionRunError::TokenBudgetExceeded { token_budget: 5, .. })
     ));
 
-    // 2. TurnCycleDetector<ExoChannel>: Read allowed twice at same state_version, rejected on 3rd;
-    //    Bash rejected on 2nd at same state_version.
-    let mut w_cycle = MockInklingWorker::new();
-    for _ in 0..3 {
-        w_cycle.push_tool_turn(
-            ExoChannel::Read,
-            serde_json::json!({"path": "same.py"}),
-            vec![10],
-            vec![20],
-            SiteMap::new(),
-        );
+    // Identical tools may run repeatedly in an unchanged Exo workspace.
+    for (channel, payload) in [
+        (ExoChannel::Bash, serde_json::json!({"cmd": "pytest"})),
+        (ExoChannel::Read, serde_json::json!({"path": "same.py"})),
+    ] {
+        let mut worker = MockInklingWorker::new();
+        for _ in 0..3 {
+            worker.push_tool_turn(channel, payload.clone(), vec![10], vec![20], SiteMap::new());
+        }
+        let step = EpisodeStep::<InklingExoIsaProtocol, _, _>::begin(
+            base_env.clone(),
+            init_prefill.clone(),
+            EpisodeConfig {
+                max_turns: 3,
+                max_tokens_per_turn: 64,
+                ..EpisodeConfig::default()
+            },
+        )
+        .expect("begin");
+        let mut tape = EpisodeReplayTape::default();
+        let live = drive_episode_sync(
+            step.clone(),
+            &mut worker,
+            |env, req| {
+                let epoch = env.turns_elapsed;
+                let (mut next, obs) = env.exec_action(req)?;
+                next.turns_elapsed = epoch;
+                Ok((next, obs))
+            },
+            |_, _| Err(RuntimeError::invalid_transition("no ask")),
+            Some(&mut tape),
+        )
+        .expect("three identical Exo actions should execute");
+        assert_eq!(live.1.turns_executed, 3);
+        assert_eq!(live.1.status, SessionOutcomeStatus::IncompleteTurnLimit);
+        assert_eq!(replay_episode_from_tape(step, &tape).expect("replay"), live);
     }
-    let step_cycle = EpisodeStep::<InklingExoIsaProtocol, _, _>::begin(
-        base_env.clone(),
-        init_prefill.clone(),
-        EpisodeConfig {
-            max_turns: 6,
-            max_tokens_per_turn: 64,
-            ..EpisodeConfig::default()
-        },
-    )
-    .expect("begin");
-    // Keep `turns_elapsed` fixed at 0 so all 3 Reads occur in the same state_version epoch!
-    let cycle_err = drive_episode_sync(
-        step_cycle,
-        &mut w_cycle,
-        |mut env, req| {
-            let saved_ver = env.turns_elapsed;
-            let (mut next, obs) = env.exec_action(req)?;
-            next.turns_elapsed = saved_ver;
-            env = next;
-            Ok((env, obs))
-        },
-        |_, _| Err(RuntimeError::invalid_transition("no ask")),
-        None,
-    )
-    .expect_err("3rd identical Read in same epoch must trigger RepeatedExoTurn");
-    assert!(matches!(
-        cycle_err.downcast_ref::<SessionRunError>(),
-        Some(SessionRunError::RepeatedExoTurn {
-            first_turn: 0,
-            repeated_turn: 2,
-            channel: ExoChannel::Read,
-            ..
-        })
-    ));
 
     // 3. max_turns IncompleteTurnLimit + truncated/mismatched EpisodeReplayTape rejection.
     let mut w_limit = MockInklingWorker::new();

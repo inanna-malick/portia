@@ -102,6 +102,7 @@ pub enum SessionRunError {
         payload: String,
         state_version: u64,
     },
+    /// Historical Exo traces can contain this termination reason.
     #[error("RepeatedExoTurn: turn index {repeated_turn} repeats index {first_turn} ({channel:?}) at mutation version {state_version}: {payload}")]
     RepeatedExoTurn {
         first_turn: usize,
@@ -117,8 +118,7 @@ pub enum SessionRunError {
     },
 }
 
-/// Mode/channel cycle policy implemented by [`Mode`] (`QwenChatMlProtocol`) and
-/// [`ExoChannel`] (`InklingExoIsaProtocol`).
+/// Duplicate-turn policy for Qwen modes.
 pub trait CycleModePolicy: Copy + Ord + Eq + std::fmt::Debug {
     fn max_occurrences_per_epoch(self) -> usize;
     fn is_verification_read_mode(self) -> bool;
@@ -160,51 +160,10 @@ impl CycleModePolicy for Mode {
     }
 }
 
-impl CycleModePolicy for ExoChannel {
-    fn max_occurrences_per_epoch(self) -> usize {
-        match self {
-            Self::Read | Self::Rg => 2,
-            Self::Fork
-            | Self::Bash
-            | Self::Rewind
-            | Self::MsgSubagent
-            | Self::MsgParent
-            | Self::Respond
-            | Self::Edit
-            | Self::Commit
-            | Self::Escalate
-            | Self::Fold
-            | Self::Python => 1,
-        }
-    }
-
-    fn is_verification_read_mode(self) -> bool {
-        matches!(self, Self::Read | Self::Rg)
-    }
-
-    fn into_repeated_turn_error(
-        self,
-        first_turn: usize,
-        repeated_turn: usize,
-        payload: String,
-        state_version: u64,
-    ) -> SessionRunError {
-        SessionRunError::RepeatedExoTurn {
-            first_turn,
-            repeated_turn,
-            channel: self,
-            payload,
-            state_version,
-        }
-    }
-}
-
-/// Epoch-aware cycle detector shared across CLI, REPL/TUI, JSON-RPC coroutine, Nursery, and `Exo` loops.
+/// Epoch-aware duplicate-turn detection for Qwen sessions.
 ///
-/// Mutating / probing actions fail closed on the first duplicate at the same
-/// `(state_version, write_confirm)` epoch (`max_occurrences = 1`), while read-only inspection
-/// (`Mode::Read`, `ExoChannel::Read | ExoChannel::Rg`) allows one confirmation re-read
-/// (`max_occurrences = 2`) and aborts on a third identical call.
+/// A read may be repeated once for confirmation. Other actions are allowed once
+/// per database version and write-confirmation state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnCycleDetector<M: Ord = Mode> {
     epoch: Option<(u64, WriteConfirmState)>,
@@ -255,64 +214,6 @@ impl<M: CycleModePolicy> TurnCycleDetector<M> {
             if *count >= max_occurrences {
                 let first = *first_turn;
                 return Err(mode.into_repeated_turn_error(first, turn, key.1, version));
-            }
-            *count += 1;
-            return Ok(());
-        }
-        self.seen.insert(key, (turn, 1));
-        Ok(())
-    }
-}
-
-impl<M: Copy + Ord + Eq + std::fmt::Debug + 'static> TurnCycleDetector<M> {
-    pub(crate) fn allow_post_write_verification_reads_any(&mut self) {
-        self.seen.retain(|(mode, _), _| {
-            let any_mode: &dyn Any = mode;
-            if let Some(m) = any_mode.downcast_ref::<Mode>() {
-                !m.is_verification_read_mode()
-            } else if let Some(ch) = any_mode.downcast_ref::<ExoChannel>() {
-                !ch.is_verification_read_mode()
-            } else {
-                true
-            }
-        });
-    }
-
-    pub(crate) fn observe_any(
-        &mut self,
-        mode: M,
-        payload: &str,
-        version: u64,
-        write_confirm: WriteConfirmState,
-        turn: usize,
-    ) -> Result<(), SessionRunError> {
-        let current_epoch = (version, write_confirm);
-        if self.epoch != Some(current_epoch) {
-            self.seen.clear();
-            self.epoch = Some(current_epoch);
-        }
-        let any_mode: &dyn Any = &mode;
-        let max_occurrences = if let Some(m) = any_mode.downcast_ref::<Mode>() {
-            m.max_occurrences_per_epoch()
-        } else if let Some(ch) = any_mode.downcast_ref::<ExoChannel>() {
-            ch.max_occurrences_per_epoch()
-        } else {
-            1
-        };
-        let key = (mode, payload.trim().to_string());
-        if let Some((first_turn, count)) = self.seen.get_mut(&key) {
-            if *count >= max_occurrences {
-                let first = *first_turn;
-                if let Some(&m) = any_mode.downcast_ref::<Mode>() {
-                    return Err(m.into_repeated_turn_error(first, turn, key.1, version));
-                }
-                if let Some(&ch) = any_mode.downcast_ref::<ExoChannel>() {
-                    return Err(ch.into_repeated_turn_error(first, turn, key.1, version));
-                }
-                return Err(SessionRunError::Cancelled {
-                    tokens_generated: 0,
-                    phase_at_cancel: format!("RepeatedTurn({mode:?})"),
-                });
             }
             *count += 1;
             return Ok(());
