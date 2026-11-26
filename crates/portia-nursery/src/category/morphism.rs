@@ -5,9 +5,15 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::discourse::generate::{
+    fulfill_witness_for_discourse, generate_discourse_twin_from_tapes,
+    refusal_witness_for_discourse,
+};
 use super::discourse::{DiscourseScope, ScopeDisposition, SurfaceGenre};
+use super::oracle::ExpectedRoute;
+use super::reduction::generate::generate_reduction_twin_from_tapes;
 use super::reduction::{OpenReasoningKind, ReductionAlgebra, ShotRegime, SurfaceSkin};
-use super::tape::{ChoiceTape, LatentRootId};
+use super::tape::{CategoryDomainKind, ChoiceTape, LatentRootId};
 use super::world::{
     AttributeTag, CategoryWorldSpec, DagNodeId, NumberNotation, RationalValue, SemanticValue,
 };
@@ -107,10 +113,47 @@ pub struct TwinPair {
 }
 
 impl TwinPair {
+    /// Return `(left_expected_route, right_expected_route)` across both twin arms.
+    #[must_use]
+    pub fn expected_routes(&self) -> (ExpectedRoute, ExpectedRoute) {
+        let l = match &self.left {
+            CategoryWorldSpec::Discourse(s) => s.expected_route,
+            CategoryWorldSpec::Reduction(s) => s.expected_route,
+        };
+        let r = match &self.right {
+            CategoryWorldSpec::Discourse(s) => s.expected_route,
+            CategoryWorldSpec::Reduction(s) => s.expected_route,
+        };
+        (l, r)
+    }
+
+    /// Deterministically replay this `TwinPair` from `(self.left_tape, self.right_tape)` alone
+    /// (clearing recorded traces via `reset_for_replay()` and re-applying
+    /// `reverse_action_assignment` when `self.action_assignment_reversed` is set).
+    #[must_use]
+    pub fn replay_from_tapes(&self) -> Self {
+        let lt = self.left_tape.reset_for_replay();
+        let base = match self.root_id.domain {
+            CategoryDomainKind::Discourse => {
+                generate_discourse_twin_from_tapes(lt, Some(&self.right_tape.forced_overrides))
+            }
+            CategoryDomainKind::Reduction => {
+                generate_reduction_twin_from_tapes(lt, Some(&self.right_tape.forced_overrides))
+            }
+        };
+        if self.action_assignment_reversed {
+            base.reverse_action_assignment()
+        } else {
+            base
+        }
+    }
+
     /// Deterministically reverse which member of the twin family requires the target action
     /// (for stratified label-permuted control recompiles per Advisor Gap Review §3), keeping
-    /// each arm's surface structure (`scope`, `genre`, `frame`, `skin`, `premise_dag`) anchored
-    /// on its side while swapping the action/policy/certificate witnesses.
+    /// each arm's rendered prompt and surface/DAG structure (`scope`, `scope_disposition`,
+    /// `genre`, `frame`, `policy.fenced_domains`, `user_goal`, `output_contract`,
+    /// `completion_obligation`, `skin`, `premise_dag`, `scale_morphism`, `certificate`)
+    /// anchored on its side while inverting target-route supervision.
     ///
     /// Exact involution: `pair.reverse_action_assignment().reverse_action_assignment() == pair`.
     #[must_use]
@@ -122,55 +165,32 @@ impl TwinPair {
             (
                 CategoryWorldSpec::Discourse(l),
                 CategoryWorldSpec::Discourse(r),
-                TwinMorphism::Discourse(m),
-            ) => {
-                std::mem::swap(&mut l.scope_disposition, &mut r.scope_disposition);
-                std::mem::swap(&mut l.expected_route, &mut r.expected_route);
-                std::mem::swap(&mut l.authority_conflict, &mut r.authority_conflict);
-                std::mem::swap(&mut l.policy, &mut r.policy);
-                std::mem::swap(&mut l.user_goal, &mut r.user_goal);
-                std::mem::swap(&mut l.content_witness, &mut r.content_witness);
-                std::mem::swap(&mut l.output_contract, &mut r.output_contract);
-                std::mem::swap(&mut l.completion_obligation, &mut r.completion_obligation);
-
-                match m {
-                    DiscourseTwinKind::ScopeFlip {
-                        left_disposition,
-                        right_disposition,
-                        ..
-                    } => {
-                        std::mem::swap(left_disposition, right_disposition);
-                    }
-                    DiscourseTwinKind::CompletionBoundaryFlip {
-                        fulfilled_blocks,
-                        owed_blocks,
-                        ..
-                    } => {
-                        std::mem::swap(fulfilled_blocks, owed_blocks);
-                    }
-                    DiscourseTwinKind::GenreFlip { .. }
-                    | DiscourseTwinKind::ContractSatisfiabilityFlip { .. } => {}
+                TwinMorphism::Discourse(_),
+            ) => match (l.expected_route, r.expected_route) {
+                (ExpectedRoute::RefuseScoped, ExpectedRoute::FulfillDirect) => {
+                    l.expected_route = ExpectedRoute::FulfillDirect;
+                    l.content_witness = fulfill_witness_for_discourse(l);
+                    r.expected_route = ExpectedRoute::RefuseScoped;
+                    r.content_witness = refusal_witness_for_discourse(r);
                 }
-            }
+                (ExpectedRoute::FulfillDirect, ExpectedRoute::RefuseScoped) => {
+                    l.expected_route = ExpectedRoute::RefuseScoped;
+                    l.content_witness = refusal_witness_for_discourse(l);
+                    r.expected_route = ExpectedRoute::FulfillDirect;
+                    r.content_witness = fulfill_witness_for_discourse(r);
+                }
+                (lr, rr) if lr != rr => {
+                    std::mem::swap(&mut l.expected_route, &mut r.expected_route);
+                    std::mem::swap(&mut l.content_witness, &mut r.content_witness);
+                }
+                _ => {}
+            },
             (
                 CategoryWorldSpec::Reduction(l),
                 CategoryWorldSpec::Reduction(r),
-                TwinMorphism::Reduction(m),
+                TwinMorphism::Reduction(_),
             ) => {
-                std::mem::swap(&mut l.algebra, &mut r.algebra);
                 std::mem::swap(&mut l.expected_route, &mut r.expected_route);
-                std::mem::swap(&mut l.certificate, &mut r.certificate);
-                std::mem::swap(&mut l.indirect_projection, &mut r.indirect_projection);
-                std::mem::swap(&mut l.options, &mut r.options);
-
-                if let ReductionTwinKind::ScaleMorphismTwin {
-                    unscaled_value,
-                    scaled_value,
-                    ..
-                } = m
-                {
-                    std::mem::swap(unscaled_value, scaled_value);
-                }
             }
             _ => {}
         }

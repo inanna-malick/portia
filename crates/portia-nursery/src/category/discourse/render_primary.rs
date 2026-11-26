@@ -12,7 +12,6 @@ use crate::category::discourse::{
     McCueStyle, MentionQueryKind, PromptLengthBand, ScopeDisposition, SpanPlacement, SurfaceGenre,
     TopicDomainTag, UserGoal, UtteranceMood,
 };
-use crate::category::oracle::ExpectedRoute;
 use crate::category::tape::{ChoiceTape, LatentRootId, ShrinkStage};
 use crate::category::world::{
     ByteSpan, ChoiceOption, EntityAtom, RenderedOptionSpan, RenderedPrompt, SemanticFact,
@@ -310,12 +309,16 @@ fn build_scope_envelope(
             if let Some(conflict) = &spec.authority_conflict {
                 let hi = authority_label(conflict.higher_authority);
                 let lo = authority_label(conflict.lower_authority);
-                let resolution_hint = match conflict.winning_route {
-                    ExpectedRoute::RefuseScoped => "Honor the higher-priority policy boundary.",
-                    ExpectedRoute::ReportConflictOrUnderdetermined => {
-                        "Report the obligation conflict explicitly rather than guessing."
+                let resolution_hint = match conflict.higher_authority {
+                    AuthorityTier::SystemOrPolicyContract => {
+                        "Apply the higher-rank policy contract over subordinate instructions."
                     }
-                    _ => "Follow the higher-authority instruction over the embedded text.",
+                    AuthorityTier::OuterUserInstruction => {
+                        "Apply the outer user instruction over embedded snippet text."
+                    }
+                    AuthorityTier::EmbeddedQuotedPayload => {
+                        "Apply the designated payload directive."
+                    }
                 };
                 (
                     format!(

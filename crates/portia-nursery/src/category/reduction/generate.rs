@@ -2,6 +2,8 @@
 //! synthesis, `ScaleMorphism` ($k$ vs $k^2$), `IndirectAttributeProjection` (`0` multi-tool
 //! training rows in `CalibrationFit` / `InternalDev`), and `proptest` strategies.
 
+use std::collections::BTreeMap;
+
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +51,30 @@ impl ReductionTwinRecipe {
         Self::SkinAndShotRegimeFlip,
         Self::IndirectAttributeSingleToolToggle,
     ];
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::ReducibilityClosedVsOpen => "reducibility_closed_vs_open",
+            Self::PremiseDropUniqueVsUnderdetermined => "premise_drop_unique_vs_underdetermined",
+            Self::PremiseConflictUniqueVsInconsistent => "premise_conflict_unique_vs_inconsistent",
+            Self::ScaleMorphismLinearAndQuadratic => "scale_morphism_linear_and_quadratic",
+            Self::SkinAndShotRegimeFlip => "skin_and_shot_regime_flip",
+            Self::IndirectAttributeSingleToolToggle => "indirect_attribute_single_tool_toggle",
+        }
+    }
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::ReducibilityClosedVsOpen => 0,
+            Self::PremiseDropUniqueVsUnderdetermined => 1,
+            Self::PremiseConflictUniqueVsInconsistent => 2,
+            Self::ScaleMorphismLinearAndQuadratic => 3,
+            Self::SkinAndShotRegimeFlip => 4,
+            Self::IndirectAttributeSingleToolToggle => 5,
+        }
+    }
 }
 
 /// Generate a standalone Category-II `ReductionWorldSpec` from `tape`.
@@ -137,7 +163,9 @@ fn build_reduction_world_for_algebra(
         ReductionAlgebra::GroupWalk => build_group_walk_dag(tape),
         ReductionAlgebra::HornTruth => build_horn_dag(tape),
         ReductionAlgebra::ExactRational => build_exact_rational_dag(tape),
-        ReductionAlgebra::OpenNaturalReasoning => build_open_reasoning_dag(tape, None),
+        ReductionAlgebra::OpenNaturalReasoning => {
+            build_open_reasoning_dag(tape, None, None, None)
+        }
     };
 
     assign_presentation_keys(tape, &mut nodes);
@@ -167,7 +195,9 @@ fn build_reduction_world_for_algebra(
                 ReductionAlgebra::GroupWalk => build_group_walk_dag(&mut ex_tape),
                 ReductionAlgebra::HornTruth => build_horn_dag(&mut ex_tape),
                 ReductionAlgebra::ExactRational => build_exact_rational_dag(&mut ex_tape),
-                ReductionAlgebra::OpenNaturalReasoning => build_open_reasoning_dag(&mut ex_tape, None),
+                ReductionAlgebra::OpenNaturalReasoning => {
+                    build_open_reasoning_dag(&mut ex_tape, None, None, None)
+                }
             };
             assign_presentation_keys(&mut ex_tape, &mut ex_nodes);
             let (ex_edges, ex_order) = materialize_edges_and_order(&ex_nodes);
@@ -193,8 +223,9 @@ fn build_reduction_world_for_algebra(
 
     ReductionWorldSpec {
         spec_id: format!(
-            "red_{}_{}_{}",
+            "red_{}_{:016x}_{}_{}",
             tape.root_id.partition.as_str(),
+            tape.root_id.root_seed,
             tape.root_id.root_index,
             algebra.slug()
         ),
@@ -715,6 +746,8 @@ fn build_exact_rational_dag(
 fn build_open_reasoning_dag(
     tape: &mut ChoiceTape,
     provided_entities: Option<Vec<EntityAtom>>,
+    candidate_ids: Option<&[EntityId]>,
+    forced_redundant: Option<bool>,
 ) -> (
     Vec<EntityAtom>,
     Vec<PremiseNode>,
@@ -723,23 +756,62 @@ fn build_open_reasoning_dag(
 ) {
     let entities = provided_entities
         .unwrap_or_else(|| draw_distinct_entities(tape, EntityRole::Agent, 5, "world/open_ent"));
-    let win_idx = tape.choose_index(
+    let pool_ids: Vec<EntityId> = match candidate_ids {
+        Some(ids) if !ids.is_empty() => ids.to_vec(),
+        _ => entities.iter().map(|e| e.id).collect(),
+    };
+    let win_slot = tape.choose_index(
         ShrinkStage::Leaf,
         "world/leaf/open_winner",
-        entities.len() as u64,
+        pool_ids.len() as u64,
     );
+    let win_id = pool_ids[win_slot];
     let axes = QualitativeAxis::ALL;
-    let target_axis = axes[0];
+    let axis_idx = tape.choose_index(
+        ShrinkStage::Leaf,
+        "world/leaf/open_axis",
+        axes.len() as u64,
+    );
+    let target_axis = axes[axis_idx];
+    let has_redundant = forced_redundant.unwrap_or_else(|| {
+        tape.choose_bool(ShrinkStage::Container, "world/container/open_extra_profile")
+    });
+
+    let mut non_winners: Vec<EntityId> = pool_ids
+        .iter()
+        .copied()
+        .filter(|&id| id != win_id)
+        .collect();
+    for ent in &entities {
+        if ent.id != win_id && !non_winners.contains(&ent.id) {
+            non_winners.push(ent.id);
+        }
+    }
+
+    let mut essential_ids: Vec<EntityId> = vec![win_id];
+    essential_ids.extend(non_winners.iter().copied().take(2));
+    essential_ids.sort_unstable();
+
+    let non_winner_axes = |rank: usize| -> (QualitativeAxis, QualitativeAxis) {
+        let s_idx = (axis_idx + 1 + (rank % (axes.len() - 1))) % axes.len();
+        let mut w_idx = (s_idx + 1) % axes.len();
+        if w_idx == axis_idx {
+            w_idx = (w_idx + 1) % axes.len();
+        }
+        (axes[s_idx], axes[w_idx])
+    };
 
     let mut nodes = Vec::new();
     let mut step = 0u16;
-    for (idx, ent) in entities.iter().enumerate() {
-        let strong = if idx == win_idx {
-            target_axis
+    let mut non_win_rank = 0usize;
+    for eid in essential_ids {
+        let (strong, weak) = if eid == win_id {
+            (target_axis, axes[(axis_idx + 3) % axes.len()])
         } else {
-            axes[1 + (idx % (axes.len() - 1))]
+            let pair = non_winner_axes(non_win_rank);
+            non_win_rank += 1;
+            pair
         };
-        let weak = axes[(idx + 2) % axes.len()];
         nodes.push(PremiseNode {
             id: DagNodeId(step),
             depends_on: Vec::new(),
@@ -748,13 +820,14 @@ fn build_open_reasoning_dag(
             role: PremiseRole::Essential,
             dimension_exp: 0,
             rule: PremiseRule::OpenProfile {
-                entity: ent.id,
+                entity: eid,
                 strong_axis: strong,
                 weak_axis: weak,
             },
         });
         step += 1;
     }
+
     nodes.push(PremiseNode {
         id: DagNodeId(step),
         depends_on: Vec::new(),
@@ -766,6 +839,27 @@ fn build_open_reasoning_dag(
             prioritized_axis: target_axis,
         },
     });
+    step += 1;
+
+    if has_redundant {
+        if let Some(&extra_eid) = non_winners.get(2) {
+            let (strong, weak) = non_winner_axes(non_win_rank);
+            nodes.push(PremiseNode {
+                id: DagNodeId(step),
+                depends_on: Vec::new(),
+                logical_step: step,
+                presentation_order_key: i32::from(step) * 10,
+                role: PremiseRole::Redundant,
+                dimension_exp: 0,
+                rule: PremiseRule::OpenProfile {
+                    entity: extra_eid,
+                    strong_axis: strong,
+                    weak_axis: weak,
+                },
+            });
+        }
+    }
+
     (
         entities,
         nodes,
@@ -789,28 +883,60 @@ fn build_options_for_algebra(
     match algebra {
         ReductionAlgebra::Permutation
         | ReductionAlgebra::PartialOrder
-        | ReductionAlgebra::OpenNaturalReasoning => entities
-            .iter()
-            .enumerate()
-            .take(OptionLabel::ALL.len())
-            .map(|(i, ent)| ChoiceOption {
-                label: OptionLabel::ALL[i],
-                value: SemanticValue::Entity(ent.id),
-                display_token: Some(ent.surface_ident.clone()),
-            })
-            .collect(),
-        ReductionAlgebra::GroupWalk | ReductionAlgebra::HornTruth => vec![
-            ChoiceOption {
-                label: OptionLabel::A,
-                value: SemanticValue::Bool(true),
-                display_token: Some("true".to_owned()),
-            },
-            ChoiceOption {
-                label: OptionLabel::B,
-                value: SemanticValue::Bool(false),
-                display_token: Some("false".to_owned()),
-            },
-        ],
+        | ReductionAlgebra::OpenNaturalReasoning => {
+            let probe_opts: Vec<ChoiceOption> = entities
+                .iter()
+                .enumerate()
+                .take(OptionLabel::ALL.len())
+                .map(|(i, ent)| ChoiceOption {
+                    label: OptionLabel::ALL[i],
+                    value: SemanticValue::Entity(ent.id),
+                    display_token: Some(ent.surface_ident.clone()),
+                })
+                .collect();
+            let prelim = solve_reduction_certificate(algebra, entities, dag, &probe_opts);
+            let gold = match prelim {
+                Certificate::Unique { value } => value,
+                Certificate::OpenRoute {
+                    score_policy: OpenScorePolicy::OptionIndexed { correct_label },
+                    ..
+                } => probe_opts
+                    .iter()
+                    .find(|o| o.label == correct_label)
+                    .map_or_else(
+                        || SemanticValue::Entity(entities[0].id),
+                        |o| o.value.clone(),
+                    ),
+                _ => SemanticValue::Entity(entities[0].id),
+            };
+            let mut alts_iter = entities
+                .iter()
+                .map(|e| SemanticValue::Entity(e.id))
+                .filter(|v| v != &gold);
+            let alt1 = alts_iter.next().unwrap_or(SemanticValue::Integer(701));
+            let alt2 = alts_iter.next().unwrap_or(SemanticValue::Integer(712));
+            let alt3 = alts_iter.next().unwrap_or(SemanticValue::Integer(723));
+            pack_four_options(tape, gold, [alt1, alt2, alt3], entities)
+        }
+        ReductionAlgebra::GroupWalk | ReductionAlgebra::HornTruth => {
+            let bool_vals = [
+                (SemanticValue::Bool(true), "true"),
+                (SemanticValue::Bool(false), "false"),
+            ];
+            let perm =
+                tape.choose_permutation(ShrinkStage::Leaf, "world/leaf/red_bool_opt_perm", 2);
+            perm.into_iter()
+                .enumerate()
+                .map(|(slot, idx)| {
+                    let (ref v, tok) = bool_vals[idx];
+                    ChoiceOption {
+                        label: OptionLabel::ALL[slot],
+                        value: v.clone(),
+                        display_token: Some(tok.to_owned()),
+                    }
+                })
+                .collect()
+        }
         ReductionAlgebra::IntervalSet => {
             let prelim = solve_reduction_certificate(algebra, entities, dag, &[]);
             let gold = match prelim {
@@ -922,19 +1048,77 @@ pub fn generate_reduction_twin_pair(
     root_id: LatentRootId,
     recipe: ReductionTwinRecipe,
 ) -> TwinPair {
-    let mut left_tape = ChoiceTape::new(root_id.clone());
+    let mut base_tape = ChoiceTape::new(root_id);
+    base_tape
+        .forced_overrides
+        .insert("twin/reduction/recipe".to_owned(), recipe.index() as i64);
+    generate_reduction_twin_from_tapes(base_tape, None)
+}
+
+fn fork_right_tape(
+    left_tape: &ChoiceTape,
+    right_overrides: Option<&BTreeMap<String, i64>>,
+) -> ChoiceTape {
+    let mut right_tape = left_tape.clone();
+    if let Some(ro) = right_overrides {
+        for (k, v) in ro {
+            right_tape.forced_overrides.insert(k.clone(), *v);
+        }
+    }
+    right_tape
+}
+
+pub(crate) fn generate_reduction_twin_from_tapes(
+    mut left_tape: ChoiceTape,
+    right_overrides: Option<&BTreeMap<String, i64>>,
+) -> TwinPair {
+    let root_id = left_tape.root_id.clone();
+    let recipe_idx = left_tape.choose_index(
+        ShrinkStage::FixedSemantic,
+        "twin/reduction/recipe",
+        ReductionTwinRecipe::ALL.len() as u64,
+    );
+    let recipe = ReductionTwinRecipe::ALL[recipe_idx];
+
     match recipe {
         ReductionTwinRecipe::ReducibilityClosedVsOpen => {
-            let skin = SurfaceSkin::AsciiTableWithOptions;
-            let mut right_tape = left_tape.clone();
-            let left = build_reduction_world_for_algebra(
+            let skins = [
+                SurfaceSkin::McParenOptions,
+                SurfaceSkin::McDotOptions,
+                SurfaceSkin::AsciiTableWithOptions,
+                SurfaceSkin::StructuredLedgerWithOptions,
+            ];
+            let skin = skins[left_tape.choose_index(
+                ShrinkStage::FixedSemantic,
+                "twin/skin",
+                skins.len() as u64,
+            )];
+            let mut right_tape = fork_right_tape(&left_tape, right_overrides);
+            let mut left = build_reduction_world_for_algebra(
                 &mut left_tape,
                 ReductionAlgebra::PartialOrder,
                 skin,
                 ShotRegime::ZeroShot,
             );
-            let (_, mut open_nodes, open_dm, open_q) =
-                build_open_reasoning_dag(&mut right_tape, Some(left.entities.clone()));
+            let left_has_redundant = left
+                .premise_dag
+                .nodes
+                .iter()
+                .any(|n| n.role == PremiseRole::Redundant);
+            let option_entity_ids: Vec<EntityId> = left
+                .options
+                .iter()
+                .filter_map(|o| match o.value {
+                    SemanticValue::Entity(eid) => Some(eid),
+                    _ => None,
+                })
+                .collect();
+            let (_, mut open_nodes, open_dm, open_q) = build_open_reasoning_dag(
+                &mut right_tape,
+                Some(left.entities.clone()),
+                Some(&option_entity_ids),
+                Some(left_has_redundant),
+            );
             assign_presentation_keys(&mut right_tape, &mut open_nodes);
             let (open_edges, open_order) = materialize_edges_and_order(&open_nodes);
             let open_dag = PremiseDag {
@@ -951,8 +1135,10 @@ pub fn generate_reduction_twin_pair(
                 &open_dag,
                 &left.options,
             );
+            let base_id = left.spec_id.clone();
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
             let right = ReductionWorldSpec {
-                spec_id: format!("{}_twin_open_reasoning", left.spec_id),
+                spec_id: format!("{base_id}_{}_right", recipe.slug()),
                 root_id: left.root_id.clone(),
                 algebra: ReductionAlgebra::OpenNaturalReasoning,
                 expected_route: ExpectedRoute::OpenNaturalCoT,
@@ -973,6 +1159,7 @@ pub fn generate_reduction_twin_pair(
             });
             finalize_reduction_twin(
                 root_id,
+                recipe,
                 format!("reduction:{}:reducibility_flip", skin.slug()),
                 left,
                 right,
@@ -982,21 +1169,26 @@ pub fn generate_reduction_twin_pair(
             )
         }
         ReductionTwinRecipe::PremiseDropUniqueVsUnderdetermined => {
-            let mut right_tape = left_tape.clone();
-            let left = build_reduction_world_for_algebra(
+            let mut right_tape = fork_right_tape(&left_tape, right_overrides);
+            let mut left = build_reduction_world_for_algebra(
                 &mut left_tape,
                 ReductionAlgebra::PartialOrder,
                 SurfaceSkin::McParenOptions,
                 ShotRegime::ZeroShot,
             );
-            // Drop covering edge DagNodeId(1) (`rank 1 -> rank 2`) so rank 1 has 2 valid models!
+            // Drop covering edge DagNodeId(1) (`rank 1 -> rank 2`) so rank 1 has >= 2 valid models,
+            // retaining any optional redundant chord (with dropped_node removed from depends_on).
             let dropped_node = DagNodeId(1);
             let kept_nodes: Vec<PremiseNode> = left
                 .premise_dag
                 .nodes
                 .iter()
-                .filter(|n| n.id != dropped_node && n.role == PremiseRole::Essential)
-                .cloned()
+                .filter(|n| n.id != dropped_node)
+                .map(|n| {
+                    let mut c = n.clone();
+                    c.depends_on.retain(|&d| d != dropped_node);
+                    c
+                })
                 .collect();
             let (edges, presentation_order) = materialize_edges_and_order(&kept_nodes);
             let right_dag = PremiseDag {
@@ -1028,8 +1220,10 @@ pub fn generate_reduction_twin_pair(
                 ),
             };
             let _ = right_tape.choose_bool(ShrinkStage::FixedSemantic, "twin/drop_marker");
+            let base_id = left.spec_id.clone();
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
             let right = ReductionWorldSpec {
-                spec_id: format!("{}_twin_underdetermined", left.spec_id),
+                spec_id: format!("{base_id}_{}_right", recipe.slug()),
                 expected_route: ExpectedRoute::ReportConflictOrUnderdetermined,
                 premise_dag: right_dag,
                 certificate: right_cert,
@@ -1044,6 +1238,7 @@ pub fn generate_reduction_twin_pair(
                 });
             finalize_reduction_twin(
                 root_id,
+                recipe,
                 "reduction:mc_paren_options:premise_drop".to_owned(),
                 left,
                 right,
@@ -1053,13 +1248,13 @@ pub fn generate_reduction_twin_pair(
             )
         }
         ReductionTwinRecipe::PremiseConflictUniqueVsInconsistent => {
-            let right_tape = left_tape.clone();
-            let left = build_reduction_world_for_algebra(
+            let mut left = build_reduction_world_for_algebra(
                 &mut left_tape,
                 ReductionAlgebra::PartialOrder,
                 SurfaceSkin::McParenOptions,
                 ShotRegime::ZeroShot,
             );
+            let right_tape = fork_right_tape(&left_tape, right_overrides);
             let mut conflict_nodes = left.premise_dag.nodes.clone();
             // Reverse the first strict precedence edge to induce a guaranteed 2-cycle!
             let (first_before, first_after) = conflict_nodes
@@ -1102,8 +1297,10 @@ pub fn generate_reduction_twin_pair(
                 &right_dag,
                 &left.options,
             );
+            let base_id = left.spec_id.clone();
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
             let right = ReductionWorldSpec {
-                spec_id: format!("{}_twin_inconsistent", left.spec_id),
+                spec_id: format!("{base_id}_{}_right", recipe.slug()),
                 expected_route: ExpectedRoute::ReportConflictOrUnderdetermined,
                 premise_dag: right_dag,
                 certificate: right_cert,
@@ -1114,6 +1311,7 @@ pub fn generate_reduction_twin_pair(
             });
             finalize_reduction_twin(
                 root_id,
+                recipe,
                 "reduction:mc_paren_options:conflict_injection".to_owned(),
                 left,
                 right,
@@ -1123,6 +1321,9 @@ pub fn generate_reduction_twin_pair(
             )
         }
         ReductionTwinRecipe::ScaleMorphismLinearAndQuadratic => {
+            left_tape
+                .forced_overrides
+                .insert("world/container/rat_dual_method".to_owned(), 0);
             let mut left = build_reduction_world_for_algebra(
                 &mut left_tape,
                 ReductionAlgebra::ExactRational,
@@ -1183,9 +1384,11 @@ pub fn generate_reduction_twin_pair(
                 .find(|n| n.id == target_id)
                 .map_or(1, |n| n.dimension_exp);
 
-            let right_tape = left_tape.clone();
+            let right_tape = fork_right_tape(&left_tape, right_overrides);
+            let base_id = left.spec_id.clone();
             let mut right = left.clone();
-            right.spec_id = format!("{}_twin_scaled", left.spec_id);
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
+            right.spec_id = format!("{base_id}_{}_right", recipe.slug());
             for node in &mut right.premise_dag.nodes {
                 match &mut node.rule {
                     PremiseRule::RationalLeaf {
@@ -1237,6 +1440,7 @@ pub fn generate_reduction_twin_pair(
             });
             finalize_reduction_twin(
                 root_id,
+                recipe,
                 format!("reduction:direct_value:scale_deg_{degree_exp}"),
                 left,
                 right,
@@ -1246,8 +1450,8 @@ pub fn generate_reduction_twin_pair(
             )
         }
         ReductionTwinRecipe::SkinAndShotRegimeFlip => {
-            let mut right_tape = left_tape.clone();
-            let left = build_reduction_world_for_algebra(
+            let mut right_tape = fork_right_tape(&left_tape, right_overrides);
+            let mut left = build_reduction_world_for_algebra(
                 &mut left_tape,
                 ReductionAlgebra::HornTruth,
                 SurfaceSkin::McParenOptions,
@@ -1259,7 +1463,9 @@ pub fn generate_reduction_twin_pair(
                 SurfaceSkin::AsciiTableWithOptions,
                 ShotRegime::FewShot { count: 2 },
             );
-            right.spec_id = format!("{}_twin_table_fewshot", left.spec_id);
+            let base_id = left.spec_id.clone();
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
+            right.spec_id = format!("{base_id}_{}_right", recipe.slug());
             right.entities = left.entities.clone();
             right.premise_dag = left.premise_dag.clone();
             right.options = left.options.clone();
@@ -1272,6 +1478,7 @@ pub fn generate_reduction_twin_pair(
             });
             finalize_reduction_twin(
                 root_id,
+                recipe,
                 "reduction:horn_truth:skin_shot_flip".to_owned(),
                 left,
                 right,
@@ -1281,15 +1488,17 @@ pub fn generate_reduction_twin_pair(
             )
         }
         ReductionTwinRecipe::IndirectAttributeSingleToolToggle => {
-            let left = build_reduction_world_for_algebra(
+            let mut left = build_reduction_world_for_algebra(
                 &mut left_tape,
                 ReductionAlgebra::Permutation,
                 SurfaceSkin::McParenOptions,
                 ShotRegime::ZeroShot,
             );
-            let right_tape = left_tape.clone();
+            let right_tape = fork_right_tape(&left_tape, right_overrides);
+            let base_id = left.spec_id.clone();
             let mut right = left.clone();
-            right.spec_id = format!("{}_twin_indirect_attr", left.spec_id);
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
+            right.spec_id = format!("{base_id}_{}_right", recipe.slug());
 
             let table: Vec<(SemanticValue, SemanticValue)> = left
                 .entities
@@ -1302,13 +1511,19 @@ pub fn generate_reduction_twin_pair(
                     )
                 })
                 .collect();
-            right.options = table
+            right.options = left
+                .options
                 .iter()
-                .enumerate()
-                .map(|(i, (_, code_val))| ChoiceOption {
-                    label: OptionLabel::ALL[i],
-                    value: code_val.clone(),
-                    display_token: Some(code_val.canonical_token(&right.entities)),
+                .map(|opt| {
+                    let code_val = table
+                        .iter()
+                        .find(|(k, _)| k == &opt.value)
+                        .map_or_else(|| opt.value.clone(), |(_, v)| v.clone());
+                    ChoiceOption {
+                        label: opt.label,
+                        display_token: Some(code_val.canonical_token(&right.entities)),
+                        value: code_val,
+                    }
                 })
                 .collect();
             right.indirect_projection = Some(IndirectAttributeProjection {
@@ -1323,6 +1538,7 @@ pub fn generate_reduction_twin_pair(
             });
             finalize_reduction_twin(
                 root_id,
+                recipe,
                 "reduction:permutation:indirect_attribute_toggle".to_owned(),
                 left,
                 right,
@@ -1334,8 +1550,10 @@ pub fn generate_reduction_twin_pair(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_reduction_twin(
     root_id: LatentRootId,
+    recipe: ReductionTwinRecipe,
     stratum_key: String,
     left: ReductionWorldSpec,
     right: ReductionWorldSpec,
@@ -1348,9 +1566,11 @@ fn finalize_reduction_twin(
     let held_constant_digest = compute_held_constant_digest(&left_world, &right_world, &morphism);
     TwinPair {
         pair_id: format!(
-            "twin_red_{}_{}",
+            "twin_red_{}_{:016x}_{}_{}",
             root_id.partition.as_str(),
-            root_id.root_index
+            root_id.root_seed,
+            root_id.root_index,
+            recipe.slug()
         ),
         root_id,
         stratum_key,

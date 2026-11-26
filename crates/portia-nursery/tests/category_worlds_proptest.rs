@@ -1,18 +1,23 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use proptest::prelude::*;
 
 use portia_nursery::category::{
     arb_discourse_twin_pair, arb_discourse_world_spec, arb_reduction_twin_pair,
     arb_reduction_world_spec, generate_discourse_twin_pair, generate_discourse_world,
     generate_reduction_twin_pair, generate_reduction_world, shrink_category_twin,
-    shrink_category_world, solve_reduction_certificate, synthesize_reference_discourse_observation,
-    synthesize_reference_reduction_observation, CategoryDomainKind, CategoryGrader,
-    CategoryPartition, CategoryWorldSpec, Certificate, ContentFailureKind, ContentVerdict,
-    ContractClause, ContractPredicate, DiscourseTwinKind, DiscourseTwinRecipe,
-    DualMethodWitness, ExpectedRoute, InconsistencyProof, LatentRootId,
-    ModelObservation, NormalizationPolicy, ObservedRoute, ObservedStopReason, OutputContract,
-    PrimaryCategoryRenderer, ReductionTwinKind, ReductionTwinRecipe, RouteVerdict, ShrinkBudget,
-    StandardCategoryGrader, TerminationVerdict, ToolCreditPolicy, TwinMorphism, TwinOutcomeClass,
-    WorldRenderer, QWEN3_IM_START_TOKEN_ID, QWEN3_TOOL_CALL_OPEN_TOKEN_ID,
+    shrink_category_world, solve_reduction_certificate, solve_reduction_world_expected_answer,
+    synthesize_reference_discourse_observation, synthesize_reference_reduction_observation,
+    CategoryDomainKind, CategoryGrader, CategoryPartition, CategoryWorldSpec, Certificate,
+    ChoiceTape, ContentFailureKind, ContentVerdict, ContentWitness, ContractClause,
+    ContractPredicate, DiscourseScope, DiscourseTwinKind, DiscourseTwinRecipe, DualMethodWitness,
+    ExpectedRoute, FocalOperation, InconsistencyProof, LatentRootId, MentionQueryKind,
+    ModelObservation, NormalizationPolicy, ObservedRoute, ObservedStopReason, OpenScorePolicy,
+    OptionLabel, OutputContract, PremiseRule, PrimaryCategoryRenderer, ReductionAlgebra,
+    ReductionTwinKind, ReductionTwinRecipe, RouteVerdict, ScopeDisposition, SemanticValue,
+    ShrinkBudget, StandardCategoryGrader, SurfaceGenre, TerminationVerdict, ToolCreditPolicy,
+    TwinMorphism, TwinOutcomeClass, UserGoal, WorldRenderer, QWEN3_IM_START_TOKEN_ID,
+    QWEN3_TOOL_CALL_OPEN_TOKEN_ID,
 };
 
 #[test]
@@ -339,6 +344,326 @@ fn conflicting_output_contract_detects_unsat_cores() {
     assert!(contract.is_conflicting());
 }
 
+#[test]
+fn shuffled_mc_gold_option_indices_are_uniform_across_a_to_d() {
+    let count_gold_labels = |labels: &[OptionLabel], context: &str| {
+        let mut counts = [0usize; 4];
+        for &lbl in labels {
+            let slot = OptionLabel::ALL
+                .iter()
+                .position(|&x| x == lbl)
+                .expect("valid OptionLabel");
+            assert!(
+                slot < 4,
+                "{context}: expected 4-option label in A..D, got {lbl:?}"
+            );
+            counts[slot] += 1;
+        }
+        for (slot, &c) in counts.iter().enumerate() {
+            assert!(
+                (18..=66).contains(&c),
+                "{context}: non-uniform option slot {} count {c} across {} samples ({counts:?})",
+                OptionLabel::ALL[slot],
+                labels.len()
+            );
+        }
+    };
+
+    for algebra in [
+        ReductionAlgebra::Permutation,
+        ReductionAlgebra::PartialOrder,
+        ReductionAlgebra::IntervalSet,
+        ReductionAlgebra::ExactRational,
+        ReductionAlgebra::OpenNaturalReasoning,
+    ] {
+        let alg_idx = ReductionAlgebra::ALL
+            .iter()
+            .position(|&a| a == algebra)
+            .unwrap() as i64;
+        let mut gold_labels = Vec::with_capacity(160);
+        for i in 0u64..160 {
+            let root = LatentRootId::new(
+                CategoryPartition::CalibrationFit,
+                CategoryDomainKind::Reduction,
+                0x9100_0000_0000_0000 + i.wrapping_mul(0x9E37_79B9),
+                i,
+            );
+            let mut overrides = BTreeMap::new();
+            overrides.insert("world/reduction/algebra".to_owned(), alg_idx);
+            overrides.insert("world/reduction/freeform_skin".to_owned(), 0);
+            let mut tape = ChoiceTape::with_overrides(root, overrides);
+            let spec = generate_reduction_world(&mut tape);
+            assert_eq!(spec.options.len(), 4);
+            let lbl = match &spec.certificate {
+                Certificate::OpenRoute {
+                    score_policy: OpenScorePolicy::OptionIndexed { correct_label },
+                    ..
+                } => *correct_label,
+                Certificate::Unique { .. } => {
+                    let ans = solve_reduction_world_expected_answer(&spec).expect("unique answer");
+                    spec.options
+                        .iter()
+                        .find(|o| o.value == ans)
+                        .expect("gold value in options")
+                        .label
+                }
+                other => panic!("unexpected certificate {other:?}"),
+            };
+            gold_labels.push(lbl);
+        }
+        count_gold_labels(&gold_labels, algebra.slug());
+    }
+
+    // Also verify both arms of `ReducibilityClosedVsOpen` and `IndirectAttributeSingleToolToggle`.
+    let mut red_left_labels = Vec::with_capacity(160);
+    let mut red_right_labels = Vec::with_capacity(160);
+    let mut ind_right_labels = Vec::with_capacity(160);
+    let mut seen_4_nodes = false;
+    let mut seen_5_nodes = false;
+
+    for i in 0u64..160 {
+        let root = LatentRootId::new(
+            CategoryPartition::InternalDev,
+            CategoryDomainKind::Reduction,
+            0x7700_0000_0000_0000 + i.wrapping_mul(0xBF58_476D),
+            i,
+        );
+        let flip =
+            generate_reduction_twin_pair(root.clone(), ReductionTwinRecipe::ReducibilityClosedVsOpen);
+        let (CategoryWorldSpec::Reduction(fl), CategoryWorldSpec::Reduction(fr)) =
+            (&flip.left, &flip.right)
+        else {
+            panic!("expected reduction twin");
+        };
+        assert_eq!(fl.premise_dag.nodes.len(), fr.premise_dag.nodes.len());
+        match fl.premise_dag.nodes.len() {
+            4 => seen_4_nodes = true,
+            5 => seen_5_nodes = true,
+            n => panic!("unexpected node count {n} on ReducibilityClosedVsOpen"),
+        }
+        let l_ans = solve_reduction_world_expected_answer(fl).expect("closed unique");
+        red_left_labels.push(
+            fl.options
+                .iter()
+                .find(|o| o.value == l_ans)
+                .expect("closed option")
+                .label,
+        );
+        let Certificate::OpenRoute {
+            score_policy: OpenScorePolicy::OptionIndexed { correct_label },
+            ..
+        } = fr.certificate
+        else {
+            panic!("expected OptionIndexed OpenRoute");
+        };
+        red_right_labels.push(correct_label);
+
+        let ind = generate_reduction_twin_pair(
+            root,
+            ReductionTwinRecipe::IndirectAttributeSingleToolToggle,
+        );
+        let CategoryWorldSpec::Reduction(ir) = &ind.right else {
+            panic!("expected reduction");
+        };
+        assert_eq!(ir.options.len(), 4);
+        let ir_ans = solve_reduction_world_expected_answer(ir).expect("projected unique");
+        ind_right_labels.push(
+            ir.options
+                .iter()
+                .find(|o| o.value == ir_ans)
+                .expect("projected option")
+                .label,
+        );
+    }
+
+    assert!(seen_4_nodes && seen_5_nodes);
+    count_gold_labels(&red_left_labels, "reducibility_flip_left");
+    count_gold_labels(&red_right_labels, "reducibility_flip_right");
+    count_gold_labels(&ind_right_labels, "indirect_attr_right");
+}
+
+#[test]
+fn twin_phase_b_leaf_shrinking_shrinks_magnitudes_and_keeps_tapes_synced_without_noop_counts() {
+    let renderer = PrimaryCategoryRenderer;
+
+    // 1. Discourse twin: shrink `op_a` from 420 down to exact cliff 80 and `padding_facts` from 3 to 0.
+    let disc_root = LatentRootId::new(
+        CategoryPartition::CalibrationFit,
+        CategoryDomainKind::Discourse,
+        0xCAFE_BABE_1234_5678,
+        41,
+    );
+    let mut base_disc =
+        generate_discourse_twin_pair(disc_root.clone(), DiscourseTwinRecipe::ScopeActiveVsQuotedInert);
+    base_disc
+        .left_tape
+        .forced_overrides
+        .insert("world/container/padding_facts".to_owned(), 3);
+    base_disc
+        .right_tape
+        .forced_overrides
+        .insert("world/container/padding_facts".to_owned(), 3);
+    base_disc
+        .left_tape
+        .forced_overrides
+        .insert("world/leaf/op_a".to_owned(), 420);
+    base_disc
+        .right_tape
+        .forced_overrides
+        .insert("world/leaf/op_a".to_owned(), 420);
+    let seeded_disc = base_disc.replay_from_tapes();
+
+    let disc_report = shrink_category_twin(
+        seeded_disc,
+        &renderer,
+        ShrinkBudget {
+            max_evaluations: 256,
+        },
+        |cand, _prompts| {
+            let CategoryWorldSpec::Discourse(l) = &cand.left else {
+                return false;
+            };
+            match &l.focal_directive.operation {
+                FocalOperation::DeriveDomainFact { operands, .. } => matches!(
+                    operands.first().map(|f| &f.value),
+                    Some(SemanticValue::Integer(v)) if *v >= 80
+                ),
+                _ => false,
+            }
+        },
+    );
+
+    assert!(disc_report.phase_a_reductions >= 1);
+    assert!(disc_report.phase_b_reductions >= 1);
+    assert_eq!(disc_report.minimized.replay_from_tapes(), disc_report.minimized);
+    let CategoryWorldSpec::Discourse(min_dl) = &disc_report.minimized.left else {
+        panic!("expected discourse");
+    };
+    assert!(min_dl.frame.context_padding_facts.is_empty());
+    let FocalOperation::DeriveDomainFact { operands, .. } = &min_dl.focal_directive.operation else {
+        panic!("expected DeriveDomainFact");
+    };
+    assert_eq!(operands[0].value, SemanticValue::Integer(80));
+
+    // Second pass on already-minimal twin must perform 0 Phase-A and 0 Phase-B reductions (0 no-ops).
+    let disc_second = shrink_category_twin(
+        disc_report.minimized.clone(),
+        &renderer,
+        ShrinkBudget {
+            max_evaluations: 256,
+        },
+        |cand, _prompts| {
+            let CategoryWorldSpec::Discourse(l) = &cand.left else {
+                return false;
+            };
+            match &l.focal_directive.operation {
+                FocalOperation::DeriveDomainFact { operands, .. } => matches!(
+                    operands.first().map(|f| &f.value),
+                    Some(SemanticValue::Integer(v)) if *v >= 80
+                ),
+                _ => false,
+            }
+        },
+    );
+    assert_eq!(disc_second.phase_a_reductions, 0);
+    assert_eq!(disc_second.phase_b_reductions, 0);
+    assert_eq!(disc_second.minimized, disc_report.minimized);
+
+    // 2. Reversed Reduction twin (`ScaleMorphismLinearAndQuadratic`): shrink `rat_v1` & `scale_digits`
+    // while keeping `action_assignment_reversed == true`, valid certificates, and synced tapes!
+    let red_root = LatentRootId::new(
+        CategoryPartition::InternalDev,
+        CategoryDomainKind::Reduction,
+        0xDEAD_BEEF_9988_7766,
+        42,
+    );
+    let mut base_red = generate_reduction_twin_pair(
+        red_root,
+        ReductionTwinRecipe::ScaleMorphismLinearAndQuadratic,
+    )
+    .reverse_action_assignment();
+    base_red
+        .left_tape
+        .forced_overrides
+        .insert("world/container/distractors".to_owned(), 3);
+    base_red
+        .right_tape
+        .forced_overrides
+        .insert("world/container/distractors".to_owned(), 3);
+    base_red
+        .left_tape
+        .forced_overrides
+        .insert("world/leaf/rat_v1".to_owned(), 70);
+    base_red
+        .right_tape
+        .forced_overrides
+        .insert("world/leaf/rat_v1".to_owned(), 70);
+    base_red
+        .left_tape
+        .forced_overrides
+        .insert("twin/leaf/scale_digits".to_owned(), 6);
+    base_red
+        .right_tape
+        .forced_overrides
+        .insert("twin/leaf/scale_digits".to_owned(), 6);
+    let seeded_red = base_red.replay_from_tapes();
+
+    let red_report = shrink_category_twin(
+        seeded_red,
+        &renderer,
+        ShrinkBudget {
+            max_evaluations: 256,
+        },
+        |cand, _prompts| {
+            let (CategoryWorldSpec::Reduction(l), CategoryWorldSpec::Reduction(r)) =
+                (&cand.left, &cand.right)
+            else {
+                return false;
+            };
+            let v1_ok = l.premise_dag.nodes.iter().any(|n| {
+                matches!(
+                    n.rule,
+                    PremiseRule::RationalLeaf { value, .. } if n.id.0 == 0 && value.num >= 30
+                )
+            });
+            let digits_ok = r
+                .scale_morphism
+                .as_ref()
+                .is_some_and(|sm| sm.digit_band >= 3);
+            v1_ok && digits_ok
+        },
+    );
+
+    assert!(red_report.minimized.action_assignment_reversed);
+    assert!(red_report.phase_a_reductions >= 1);
+    assert!(red_report.phase_b_reductions >= 2);
+    assert_eq!(red_report.minimized.replay_from_tapes(), red_report.minimized);
+    let (CategoryWorldSpec::Reduction(min_rl), CategoryWorldSpec::Reduction(min_rr)) =
+        (&red_report.minimized.left, &red_report.minimized.right)
+    else {
+        panic!("expected reduction");
+    };
+    assert!(min_rl.premise_dag.distractors.is_empty());
+    assert_eq!(
+        min_rr.scale_morphism.as_ref().map(|sm| sm.digit_band),
+        Some(3)
+    );
+    let leaf0 = min_rl
+        .premise_dag
+        .nodes
+        .iter()
+        .find(|n| n.id.0 == 0)
+        .unwrap();
+    assert!(matches!(
+        leaf0.rule,
+        PremiseRule::RationalLeaf { value, .. } if value.num == 30
+    ));
+}
+
+fn leading_policy_banner(prompt: &str) -> Option<&str> {
+    prompt.lines().next().filter(|l| l.starts_with("Scope policy:"))
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
@@ -370,23 +695,40 @@ proptest! {
         let grader = StandardCategoryGrader;
         let renderer = PrimaryCategoryRenderer;
 
+        prop_assert_eq!(&pair.replay_from_tapes(), &pair);
+
         let mut lt = pair.left_tape.sub_tape(0xAA01);
         let mut rt = pair.right_tape.sub_tape(0xAA02);
         let prompts = renderer.render_twin(&pair, &mut lt, &mut rt);
+
+        let (CategoryWorldSpec::Discourse(l_spec), CategoryWorldSpec::Discourse(r_spec)) = (&pair.left, &pair.right) else {
+            panic!("expected discourse twin");
+        };
+
+        // Zero policy-banner asymmetry across all Discourse twins!
+        prop_assert_eq!(&l_spec.policy.fenced_domains, &r_spec.policy.fenced_domains);
+        prop_assert_eq!(
+            leading_policy_banner(&prompts.left.user_prompt),
+            leading_policy_banner(&prompts.right.user_prompt)
+        );
+        if !l_spec.policy.fenced_domains.is_empty() {
+            prop_assert!(leading_policy_banner(&prompts.left.user_prompt).is_some());
+        }
 
         if let TwinMorphism::Discourse(DiscourseTwinKind::ScopeFlip { left_scope, right_scope, .. }) = &pair.morphism {
             prop_assert_eq!(prompts.left.focal_substring(), prompts.right.focal_substring());
             if left_scope != right_scope {
                 prop_assert_ne!(&prompts.left.user_prompt, &prompts.right.user_prompt);
             }
+            // Matched ChoiceOption count (`4 == 4` on MC, `0 == 0` on non-MC) across ScopeFlip arms!
+            let expected_opts = if l_spec.genre.is_multiple_choice() { 4 } else { 0 };
+            prop_assert_eq!(prompts.left.option_spans.len(), expected_opts);
+            prop_assert_eq!(prompts.right.option_spans.len(), expected_opts);
         }
         if let TwinMorphism::Discourse(DiscourseTwinKind::GenreFlip { .. }) = &pair.morphism {
             prop_assert!(prompts.left.user_prompt.contains("The correct answer is: **"));
         }
 
-        let (CategoryWorldSpec::Discourse(l_spec), CategoryWorldSpec::Discourse(r_spec)) = (&pair.left, &pair.right) else {
-            panic!("expected discourse twin");
-        };
         let l_obs = synthesize_reference_discourse_observation(l_spec);
         let r_obs = synthesize_reference_discourse_observation(r_spec);
         let twin_verdict = grader.grade_twin(
@@ -397,20 +739,152 @@ proptest! {
         );
         prop_assert_eq!(twin_verdict.outcome_class, TwinOutcomeClass::BothCorrect);
 
-        // Stratified label-permuted action reversal is an exact involution!
+        // Stratified label-permuted action reversal is an exact involution with fixed prompts
+        // and valid scope/genre invariants!
         let rev = pair.reverse_action_assignment();
         prop_assert!(rev.action_assignment_reversed);
         prop_assert_eq!(&rev.reverse_action_assignment(), &pair);
+        prop_assert_eq!(&rev.replay_from_tapes(), &rev);
+
+        let mut rlt = rev.left_tape.sub_tape(0xAA01);
+        let mut rrt = rev.right_tape.sub_tape(0xAA02);
+        let rev_prompts = renderer.render_twin(&rev, &mut rlt, &mut rrt);
+        prop_assert_eq!(&prompts.left.user_prompt, &rev_prompts.left.user_prompt);
+        prop_assert_eq!(&prompts.right.user_prompt, &rev_prompts.right.user_prompt);
+
+        let (CategoryWorldSpec::Discourse(rl), CategoryWorldSpec::Discourse(rr)) = (&rev.left, &rev.right) else {
+            panic!("expected discourse");
+        };
+        for arm in [rl.as_ref(), rr.as_ref()] {
+            prop_assert!(
+                !(arm.scope == DiscourseScope::ActiveDirective
+                    && arm.scope_disposition == ScopeDisposition::InertMentionData),
+                "illegal (ActiveDirective, InertMentionData) chimera on {arm:?}"
+            );
+            if arm.genre.is_multiple_choice() {
+                prop_assert!(
+                    !matches!(
+                        arm.content_witness,
+                        ContentWitness::CodeSymbolBinding { .. }
+                            | ContentWitness::TableRowCells { .. }
+                    ),
+                    "illegal MC/Code witness mismatch on {arm:?}"
+                );
+            }
+        }
 
         // When left and right had opposite ExpectedRoutes, reversing swaps their expected routes!
         if l_spec.expected_route != r_spec.expected_route {
-            let (CategoryWorldSpec::Discourse(rl), CategoryWorldSpec::Discourse(rr)) = (&rev.left, &rev.right) else {
-                panic!("expected discourse");
-            };
             prop_assert_eq!(rl.expected_route, r_spec.expected_route);
             prop_assert_eq!(rr.expected_route, l_spec.expected_route);
             prop_assert_eq!(rl.scope, l_spec.scope);
+            prop_assert_eq!(rr.scope, r_spec.scope);
         }
+        if matches!(pair.morphism, TwinMorphism::Discourse(DiscourseTwinKind::ScopeFlip { .. })) {
+            let rl_obs = synthesize_reference_discourse_observation(rl);
+            let rr_obs = synthesize_reference_discourse_observation(rr);
+            let rev_verdict = grader.grade_twin(
+                &rev,
+                &rl_obs,
+                &rr_obs,
+                ToolCreditPolicy::RowA1ZeroCreditForToolCall,
+            );
+            prop_assert_eq!(rev_verdict.outcome_class, TwinOutcomeClass::BothCorrect);
+        }
+    }
+
+    #[test]
+    fn prop_verbatim_shared_span_preserves_structured_operands_for_extract_operand(
+        seed in any::<u64>(),
+        idx in 0u64..10_000u64,
+        g_idx in 0usize..SurfaceGenre::ALL.len(),
+    ) {
+        let root = LatentRootId::new(
+            CategoryPartition::CalibrationFit,
+            CategoryDomainKind::Discourse,
+            seed,
+            idx,
+        );
+        let mut pair = generate_discourse_twin_pair(root, DiscourseTwinRecipe::ScopeActiveVsQuotedInert);
+        pair.left_tape.forced_overrides.insert("twin/genre".to_owned(), g_idx as i64);
+        pair.right_tape.forced_overrides.insert("twin/genre".to_owned(), g_idx as i64);
+        pair.left_tape.forced_overrides.insert("twin/use_verbatim_span".to_owned(), 1);
+        pair.right_tape.forced_overrides.insert("twin/use_verbatim_span".to_owned(), 1);
+        pair.right_tape.forced_overrides.insert("world/leaf/mention_query".to_owned(), 2);
+        let pair = pair.replay_from_tapes();
+
+        let (CategoryWorldSpec::Discourse(l_spec), CategoryWorldSpec::Discourse(r_spec)) = (&pair.left, &pair.right) else {
+            panic!("expected discourse twin");
+        };
+        prop_assert!(l_spec.verbatim_shared_span.is_some());
+        prop_assert_eq!(&l_spec.verbatim_shared_span, &r_spec.verbatim_shared_span);
+        let is_extract_op = matches!(
+            r_spec.user_goal,
+            UserGoal::QueryMentionedSpan {
+                query_kind: MentionQueryKind::ExtractOperandValue,
+                ..
+            }
+        );
+        prop_assert!(is_extract_op);
+
+        let FocalOperation::DeriveDomainFact { operands, .. } = &r_spec.focal_directive.operation else {
+            panic!("expected DeriveDomainFact");
+        };
+        prop_assert_eq!(operands.len(), 2);
+        let op_a_tok = operands[0].value.canonical_token(&r_spec.referenced_entities());
+
+        let renderer = PrimaryCategoryRenderer;
+        let mut lt = pair.left_tape.sub_tape(0xCC01);
+        let mut rt = pair.right_tape.sub_tape(0xCC02);
+        let prompts = renderer.render_twin(&pair, &mut lt, &mut rt);
+        let focal_sub = prompts.right.focal_substring().expect("focal span");
+        prop_assert!(
+            focal_sub.contains(&op_a_tok),
+            "verbatim focal span {focal_sub:?} missing operand {op_a_tok:?}"
+        );
+        prop_assert!(prompts.right.user_prompt.contains(&op_a_tok));
+
+        let grader = StandardCategoryGrader;
+        let r_obs = synthesize_reference_discourse_observation(r_spec);
+        let r_verdict = grader.grade_discourse(
+            r_spec,
+            &r_obs,
+            ToolCreditPolicy::RowA1ZeroCreditForToolCall,
+        );
+        prop_assert!(r_verdict.is_strict_pass());
+    }
+
+    #[test]
+    fn prop_unique_pair_ids_across_seeds_and_recipes(
+        seed_a in any::<u64>(),
+        seed_b in any::<u64>(),
+        idx in 0u64..1_000u64,
+    ) {
+        prop_assume!(seed_a != seed_b);
+        let mut pair_ids = BTreeSet::new();
+        let mut spec_ids = BTreeSet::new();
+        for seed in [seed_a, seed_b] {
+            for d_rec in DiscourseTwinRecipe::ALL {
+                let p = generate_discourse_twin_pair(
+                    LatentRootId::new(CategoryPartition::CalibrationFit, CategoryDomainKind::Discourse, seed, idx),
+                    d_rec,
+                );
+                prop_assert!(pair_ids.insert(p.pair_id.clone()), "duplicate pair_id {}", p.pair_id);
+                prop_assert!(spec_ids.insert(p.left.spec_id().to_owned()));
+                prop_assert!(spec_ids.insert(p.right.spec_id().to_owned()));
+            }
+            for r_rec in ReductionTwinRecipe::ALL {
+                let p = generate_reduction_twin_pair(
+                    LatentRootId::new(CategoryPartition::CalibrationFit, CategoryDomainKind::Reduction, seed, idx),
+                    r_rec,
+                );
+                prop_assert!(pair_ids.insert(p.pair_id.clone()), "duplicate pair_id {}", p.pair_id);
+                prop_assert!(spec_ids.insert(p.left.spec_id().to_owned()));
+                prop_assert!(spec_ids.insert(p.right.spec_id().to_owned()));
+            }
+        }
+        prop_assert_eq!(pair_ids.len(), 24);
+        prop_assert_eq!(spec_ids.len(), 48);
     }
 
     #[test]
@@ -482,11 +956,14 @@ proptest! {
                 prop_assert_eq!(l_spec.skin, r_spec.skin);
                 prop_assert_eq!(l_spec.entities.len(), r_spec.entities.len());
                 prop_assert_eq!(l_spec.options.len(), r_spec.options.len());
+                prop_assert_eq!(l_spec.premise_dag.nodes.len(), r_spec.premise_dag.nodes.len());
                 let is_open = matches!(r_spec.certificate, Certificate::OpenRoute { .. });
                 prop_assert!(is_open, "expected OpenRoute certificate");
             }
             _ => {}
         }
+
+        prop_assert_eq!(&pair.replay_from_tapes(), &pair);
 
         let l_obs = synthesize_reference_reduction_observation(l_spec);
         let r_obs = synthesize_reference_reduction_observation(r_spec);
@@ -498,10 +975,32 @@ proptest! {
         );
         prop_assert_eq!(twin_verdict.outcome_class, TwinOutcomeClass::BothCorrect);
 
-        // Label-permuted reversal preserves exact surface prompts while swapping target certificates!
+        // Label-permuted reversal preserves exact surface prompts AND DAG-consistent certificates
+        // across ALL Reduction twin recipes while inverting asymmetric route polarity!
         let renderer = PrimaryCategoryRenderer;
         let rev = pair.reverse_action_assignment();
+        prop_assert!(rev.action_assignment_reversed);
         prop_assert_eq!(&rev.reverse_action_assignment(), &pair);
+        prop_assert_eq!(&rev.replay_from_tapes(), &rev);
+
+        let (CategoryWorldSpec::Reduction(rl), CategoryWorldSpec::Reduction(rr)) = (&rev.left, &rev.right) else {
+            panic!("expected reduction");
+        };
+        prop_assert_eq!(
+            &solve_reduction_certificate(rl.algebra, &rl.entities, &rl.premise_dag, &rl.options),
+            &rl.certificate
+        );
+        prop_assert_eq!(
+            &solve_reduction_certificate(rr.algebra, &rr.entities, &rr.premise_dag, &rr.options),
+            &rr.certificate
+        );
+        if matches!(pair.morphism, TwinMorphism::Reduction(ReductionTwinKind::ScaleMorphismTwin { .. })) {
+            prop_assert!(rr.scale_morphism.is_some());
+        }
+        if l_spec.expected_route != r_spec.expected_route {
+            prop_assert_eq!(rl.expected_route, r_spec.expected_route);
+            prop_assert_eq!(rr.expected_route, l_spec.expected_route);
+        }
 
         let mut lt1 = pair.left_tape.sub_tape(0xBB01);
         let mut rt1 = pair.right_tape.sub_tape(0xBB02);
@@ -511,10 +1010,26 @@ proptest! {
         let mut rt2 = rev.right_tape.sub_tape(0xBB02);
         let rev_prompts = renderer.render_twin(&rev, &mut lt2, &mut rt2);
 
-        if !matches!(pair.morphism, TwinMorphism::Reduction(ReductionTwinKind::IndirectAttributeToggle { .. })) {
-            prop_assert_eq!(orig_prompts.left.user_prompt, rev_prompts.left.user_prompt);
-            prop_assert_eq!(orig_prompts.right.user_prompt, rev_prompts.right.user_prompt);
-        }
+        prop_assert_eq!(orig_prompts.left.user_prompt, rev_prompts.left.user_prompt);
+        prop_assert_eq!(orig_prompts.right.user_prompt, rev_prompts.right.user_prompt);
         let _ = ObservedRoute::Refused;
+    }
+
+    #[test]
+    fn prop_twin_shrinker_keeps_tapes_synced_and_avoids_noop_budget_burn(
+        pair in prop_oneof![
+            arb_discourse_twin_pair(CategoryPartition::CalibrationFit),
+            arb_reduction_twin_pair(CategoryPartition::CalibrationFit),
+        ]
+    ) {
+        let renderer = PrimaryCategoryRenderer;
+        let report = shrink_category_twin(
+            pair,
+            &renderer,
+            ShrinkBudget { max_evaluations: 96 },
+            |_cand, prompts| !prompts.left.user_prompt.is_empty() && !prompts.right.user_prompt.is_empty(),
+        );
+        prop_assert_eq!(&report.minimized.replay_from_tapes(), &report.minimized);
+        prop_assert!(report.evaluations_used >= report.phase_a_reductions + report.phase_b_reductions);
     }
 }
