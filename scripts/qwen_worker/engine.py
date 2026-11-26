@@ -342,9 +342,15 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         )
 
         slots, _ = self._ensure_kv_slot_table()
+        self._write_model_rope_deltas(None)
         for slot in slots.values():
+            slot.past_key_values = None
+            slot.rope_deltas = None
             slot.last_logits = None
             slot.last_logits_bank = "Uninitialized"
+            slot.mux_state = None
+            slot.mux_spec_sha256 = None
+            slot.kv_banks_sha256 = None
             slot.active_ll_matcher = None
             slot.active_grammar_span_key = None
 
@@ -386,6 +392,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             "status": "reloaded_cartridge",
             "worker_pid": int(os.getpid()),
             "cartridge_mounted": mounted,
+            "cartridge_sha256": manifest_sha,
             "mounted_banks_sha256": self._mounted_banks_sha256,
             "available_banks": available_banks,
             "has_permanent_static": has_perm,
@@ -597,6 +604,9 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 rope_deltas=cloned_rope,
                 last_logits_bank=getattr(src, "last_logits_bank", "Base"),
                 role_bank=resolved_dst,
+                mux_state=getattr(src, "mux_state", None),
+                mux_spec_sha256=getattr(src, "mux_spec_sha256", None),
+                kv_banks_sha256=getattr(src, "kv_banks_sha256", None),
             )
             if old_dst is not None:
                 old_dst.past_key_values, old_dst.last_logits, old_dst.active_ll_matcher = None, None, None
@@ -671,6 +681,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 staged_reprefill.past_key_values = pkv_acc
                 staged_reprefill.last_logits = logits_acc
                 staged_reprefill.last_logits_bank = last_b
+                staged_reprefill.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
                 staged_reprefill.rope_deltas = self._read_model_rope_deltas()
             finally:
                 self._write_model_rope_deltas(saved_active_rope)
@@ -863,6 +874,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
     def reset_session(self) -> None:
         slot = self._current_slot()
         slot.past_key_values, slot.last_logits = None, None
+        slot.mux_state, slot.mux_spec_sha256, slot.kv_banks_sha256 = None, None, None
         slot.phase = _QWEN_PHASE_IDLE  # type: ignore[attr-defined]
         slot.poison_reason = None  # type: ignore[attr-defined]
         slot.session_token_ids.clear()
@@ -971,6 +983,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 )
             slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
             slot.last_logits_bank = self.active_bank
+            slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
             self._record_forwarded_tokens(slot, ids, self.active_bank)
         except BaseException as exc:
             self._poison_slot(slot, f"_forward_tokens failed: {exc}")
@@ -1148,6 +1161,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             slot.last_logits = out.logits[0, -1, :]
             eff_label = effective_logits_bank if effective_logits_bank is not None else self.active_bank
             slot.last_logits_bank = eff_label
+            slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
             slot.rope_deltas = self._read_model_rope_deltas()
             if len(getattr(slot, "session_token_banks", ())) == kv_len:
                 slot.session_token_banks[-1] = eff_label

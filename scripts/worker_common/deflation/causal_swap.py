@@ -198,6 +198,8 @@ def run_single_direction_donor_swap(
     temperature: float = 0.0,
     seed: int = 20261126,
     alpha: float = 1.0,
+    precaptured_opposite_donor_seq: Any = None,
+    precaptured_same_donor_seq: Any = None,
 ) -> DirectionalDonorSwapSummary:
     """Execute the 5-arm donor-swap test on a fixed recipient prefix (`stock`, `opposite_action_donor`,
     `same_action_donor`, `filler_window_swap`, `equal_norm_random`)."""
@@ -214,8 +216,16 @@ def run_single_direction_donor_swap(
     rec_seq_2, _, _ = _capture_layer_sequence(model, rec_ids, layer_idx, device=dev)
     repeat_diff = float((rec_seq_1.float() - rec_seq_2.float()).abs().max().item())
 
-    opp_seq, _, _ = _capture_layer_sequence(model, opp_ids, layer_idx, device=dev)
-    same_seq, _, _ = _capture_layer_sequence(model, same_ids, layer_idx, device=dev)
+    opp_seq = (
+        precaptured_opposite_donor_seq
+        if precaptured_opposite_donor_seq is not None
+        else _capture_layer_sequence(model, opp_ids, layer_idx, device=dev)[0]
+    )
+    same_seq = (
+        precaptured_same_donor_seq
+        if precaptured_same_donor_seq is not None
+        else _capture_layer_sequence(model, same_ids, layer_idx, device=dev)[0]
+    )
 
     rec_len = len(rec_ids)
     w_len = max(1, min(int(action_window_len), rec_len, len(opp_ids), len(same_ids)))
@@ -363,8 +373,11 @@ def run_single_direction_donor_swap(
         arms["filler_window_swap"].margin_shift_vs_stock,
         arms["equal_norm_random"].margin_shift_vs_stock,
     )
+    has_distinct_donor = (rec_ids != opp_ids) or (precaptured_opposite_donor_seq is not None)
     selectivity = (
-        opp_res.next_action_margin > 0.0
+        has_distinct_donor
+        and stock_margin < 0.0
+        and opp_res.next_action_margin > 0.0
         and opp_res.margin_shift_vs_stock > 0.0
         and opp_res.margin_shift_vs_stock > ctrl_max_shift + 1e-4
     )
@@ -397,6 +410,10 @@ def run_bidirectional_donor_swap_verification(
     temperature: float = 0.0,
     seed: int = 20261126,
     alpha: float = 1.0,
+    precaptured_donor_a_seq: Any = None,
+    precaptured_donor_b_seq: Any = None,
+    precaptured_same_as_a_seq: Any = None,
+    precaptured_same_as_b_seq: Any = None,
 ) -> dict[str, Any]:
     """Run bidirectional (`A <- B` and `B <- A`) 5-arm causal fork verification (`Advisor Gap Review` §2)."""
     a_from_b = run_single_direction_donor_swap(
@@ -415,6 +432,8 @@ def run_bidirectional_donor_swap_verification(
         temperature=temperature,
         seed=seed,
         alpha=alpha,
+        precaptured_opposite_donor_seq=precaptured_donor_b_seq,
+        precaptured_same_donor_seq=precaptured_same_as_a_seq,
     )
     b_from_a = run_single_direction_donor_swap(
         model,
@@ -432,6 +451,8 @@ def run_bidirectional_donor_swap_verification(
         temperature=temperature,
         seed=seed + 1,
         alpha=alpha,
+        precaptured_opposite_donor_seq=precaptured_donor_a_seq,
+        precaptured_same_donor_seq=precaptured_same_as_b_seq,
     )
     verified = bool(a_from_b.causal_selectivity_passed and b_from_a.causal_selectivity_passed)
     return {

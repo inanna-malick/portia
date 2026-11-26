@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -119,9 +120,9 @@ def _sample_with_generator(
     generator: torch.Generator,
 ) -> int:
     temp = 0.0 if temperature is None else float(temperature)
-    vec = logits_1d.detach().to(device="cpu", dtype=torch.float32)
     if temp <= 1e-8:
-        return int(torch.argmax(vec).item())
+        return int(torch.argmax(logits_1d.detach()).item())
+    vec = logits_1d.detach().to(device="cpu", dtype=torch.float32)
     scaled = vec / temp
     if min_p is not None and float(min_p) > 0.0:
         mp = float(min_p)
@@ -1069,10 +1070,9 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
             return lane_consumed_layers[lane_i][step_i]
         if lane_post_eos_layers[lane_i] and step_i == len(lane_consumed_layers[lane_i]):
             return lane_post_eos_layers[lane_i]
-        return (
-            lane_consumed_layers[lane_i][-1]
-            if lane_consumed_layers[lane_i]
-            else lane_prompt_end_layers[lane_i]
+        raise ValueError(
+            f"Missing captured hook activation at k_idx={k_idx} (step_i={step_i}) on lane {lane_i} "
+            f"(captured_steps={len(lane_consumed_layers[lane_i])})"
         )
 
     def _lane_mean_feature_by_layer_from(lane_i: int, k_div: int, suffix_nonempty: bool) -> dict[str, list[float]]:
@@ -1547,6 +1547,12 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     stop_set = frozenset(stop_ids)
     raw_mux = req.get("register_mux")
     mux = _build_mux(engine, raw_mux) if raw_mux is not None else None
+    mux_spec_sha = (
+        hashlib.sha256(json.dumps(raw_mux, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        if raw_mux is not None
+        else None
+    )
+    cur_banks_sha = getattr(engine, "_mounted_banks_sha256", None)
 
     gen = torch.Generator(device="cpu")
     gen.manual_seed(seed & 0x7FFF_FFFF_FFFF_FFFF)
@@ -1568,25 +1574,64 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                 engine.select_kv_slot(slot_id)
                 slot = engine._current_slot()
                 append_ids = [int(t) for t in (req.get("append_token_ids") or [])]
-                if append_ids:
-                    _step_mux(mux, append_ids)
-                    engine.prefill("Base", "HarnessPen", "", reset_kv=False, token_batches=[append_ids])
-                    slot.last_logits_bank = _mux_effective_bank_label(mux)
+                mux_matches = (
+                    slot.past_key_values is not None
+                    and getattr(slot, "mux_state", None) is not None
+                    and getattr(slot, "mux_spec_sha256", None) == mux_spec_sha
+                    and getattr(slot, "kv_banks_sha256", None) == cur_banks_sha
+                )
+                if mux_matches:
+                    mux.state = torch.tensor(int(slot.mux_state), dtype=torch.long, device="cpu")
+                    with torch.no_grad():
+                        row0 = mux.state_bank_enable[mux.state].unsqueeze(0)
+                        mux.flags_buf.resize_(row0.shape)
+                        mux.flags_buf.copy_(row0)
+                    if append_ids:
+                        _step_mux(mux, append_ids)
+                        engine.prefill("Base", "HarnessPen", "", reset_kv=False, token_batches=[append_ids])
+                    else:
+                        if not slot.session_token_ids:
+                            raise ValueError(f"Slot {slot_id!r} has no session_token_ids and append_token_ids is empty")
+                        eff_bank = _mux_effective_bank_label(mux)
+                        if slot.last_logits is None or getattr(slot, "last_logits_bank", "Uninitialized") != eff_bank:
+                            _refresh_logits(engine, slot, eff_bank, mux=mux)
                 else:
-                    if not slot.session_token_ids:
+                    full_ids = [int(t) for t in slot.session_token_ids] + append_ids
+                    if not full_ids:
                         raise ValueError(f"Slot {slot_id!r} has no session_token_ids and append_token_ids is empty")
-                    _step_mux(mux, [int(slot.session_token_ids[-1])])
-                    eff_bank = _mux_effective_bank_label(mux)
-                    if slot.last_logits is None or getattr(slot, "last_logits_bank", "Uninitialized") != eff_bank:
-                        _refresh_logits(engine, slot, eff_bank, mux=mux)
+                    _step_mux(mux, full_ids)
+                    engine.prefill("Base", "HarnessPen", "", reset_kv=True, token_batches=[full_ids])
+                slot.mux_state = int(mux.state.item())
+                slot.mux_spec_sha256 = mux_spec_sha
+                slot.kv_banks_sha256 = cur_banks_sha
+                slot.last_logits_bank = _mux_effective_bank_label(mux)
             else:
                 assert isinstance(raw_prompt, list)
                 prompt_ids = [int(t) for t in raw_prompt]
                 reset_kv = bool(req.get("reset_kv", True))
                 engine.select_kv_slot(slot_id)
-                _step_mux(mux, prompt_ids)
-                engine.prefill("Base", "HarnessPen", "", reset_kv=reset_kv, token_batches=[prompt_ids])
                 slot = engine._current_slot()
+                if (
+                    not reset_kv
+                    and slot.past_key_values is not None
+                    and getattr(slot, "mux_state", None) is not None
+                    and getattr(slot, "mux_spec_sha256", None) == mux_spec_sha
+                    and getattr(slot, "kv_banks_sha256", None) == cur_banks_sha
+                ):
+                    mux.state = torch.tensor(int(slot.mux_state), dtype=torch.long, device="cpu")
+                    _step_mux(mux, prompt_ids)
+                    engine.prefill("Base", "HarnessPen", "", reset_kv=False, token_batches=[prompt_ids])
+                elif not reset_kv and slot.session_token_ids:
+                    full_ids = [int(t) for t in slot.session_token_ids] + prompt_ids
+                    _step_mux(mux, full_ids)
+                    engine.prefill("Base", "HarnessPen", "", reset_kv=True, token_batches=[full_ids])
+                else:
+                    _step_mux(mux, prompt_ids)
+                    engine.prefill("Base", "HarnessPen", "", reset_kv=True, token_batches=[prompt_ids])
+                slot = engine._current_slot()
+                slot.mux_state = int(mux.state.item())
+                slot.mux_spec_sha256 = mux_spec_sha
+                slot.kv_banks_sha256 = cur_banks_sha
                 slot.last_logits_bank = _mux_effective_bank_label(mux)
 
             slot = engine._current_slot()
@@ -1600,15 +1645,22 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                     generator=gen,
                 )
                 emitted.append(nxt_tid)
-                _step_mux(mux, [nxt_tid])
                 if nxt_tid in stop_set:
                     raw_stop = nxt_tid
                     if bool(req.get("consume_stop_token", False)):
+                        _step_mux(mux, [nxt_tid])
                         engine.consume_token("Base", nxt_tid)
+                        slot.mux_state = int(mux.state.item())
+                        slot.mux_spec_sha256 = mux_spec_sha
+                        slot.kv_banks_sha256 = cur_banks_sha
                         slot.last_logits_bank = _mux_effective_bank_label(mux)
                     break
                 if step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
+                    _step_mux(mux, [nxt_tid])
                     engine.consume_token("Base", nxt_tid)
+                    slot.mux_state = int(mux.state.item())
+                    slot.mux_spec_sha256 = mux_spec_sha
+                    slot.kv_banks_sha256 = cur_banks_sha
                     slot.last_logits_bank = _mux_effective_bank_label(mux)
     else:
         if has_prefix:
@@ -1624,12 +1676,25 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
             engine.select_kv_slot(slot_id)
             slot = engine._current_slot()
             append_ids = [int(t) for t in (req.get("append_token_ids") or [])]
-            if append_ids:
+            target_bank = resolve_fallback_bank_key(bank, getattr(engine, "cartridges", {}))
+            needs_full_reprefill = (
+                slot.past_key_values is None
+                or getattr(slot, "mux_spec_sha256", None) is not None
+                or getattr(slot, "kv_banks_sha256", None) != cur_banks_sha
+            )
+            if needs_full_reprefill:
+                full_ids = [int(t) for t in slot.session_token_ids] + append_ids
+                if not full_ids:
+                    raise ValueError(f"Slot {slot_id!r} has no session_token_ids and append_token_ids is empty")
+                engine.prefill(bank, "HarnessPen", "", reset_kv=True, token_batches=[full_ids])
+                slot.mux_state = None
+                slot.mux_spec_sha256 = None
+                slot.kv_banks_sha256 = cur_banks_sha
+            elif append_ids:
                 engine.prefill(bank, "HarnessPen", "", reset_kv=False, token_batches=[append_ids])
             else:
                 if not slot.session_token_ids and slot.last_logits is None:
                     raise ValueError(f"Slot {slot_id!r} has no cached logits and append_token_ids is empty")
-                target_bank = resolve_fallback_bank_key(bank, getattr(engine, "cartridges", {}))
                 if (
                     slot.last_logits is None
                     or getattr(slot, "last_logits_bank", "Uninitialized") != target_bank
@@ -1641,6 +1706,10 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
             reset_kv = bool(req.get("reset_kv", True))
             engine.select_kv_slot(slot_id)
             engine.prefill(bank, "HarnessPen", "", reset_kv=reset_kv, token_batches=[prompt_ids])
+            slot = engine._current_slot()
+            slot.mux_state = None
+            slot.mux_spec_sha256 = None
+            slot.kv_banks_sha256 = cur_banks_sha
 
         slot = engine._current_slot()
         engine._mount_bank(bank)
@@ -1907,6 +1976,13 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
             for val, tid in zip(top_vals.tolist(), top_idxs.tolist(), strict=True)
         ]
 
+    raw_dt = getattr(engine, "load_dtype", None)
+    if raw_dt is None:
+        try:
+            raw_dt = next(engine.model.parameters()).dtype
+        except StopIteration:
+            raw_dt = torch.bfloat16
+    dt_str = str(raw_dt).replace("torch.", "")
     return {
         "status": "inspected_bf16_forward",
         "layers": layers_wire,
@@ -1914,16 +1990,31 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
         "full_logits_sha256": full_logits_sha,
         "full_logits_linf": full_logits_linf,
         "argmax_token_id": int(torch.argmax(last_logits).item()),
+        "compute_dtype": dt_str,
     }
 
 
 def verify_causal_fork_swap_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]:
     """JSON-RPC entrypoint wrapping `run_bidirectional_donor_swap_verification` on `engine.model`."""
     bank = req.get("bank", "Base")
-    engine._mount_bank(bank)
+    donor_bank = req.get("donor_bank", bank)
     stop_ids = _resolve_stop_ids(engine, req.get("stop_token_ids"))
     raw_seed = req.get("seed")
     seed = int(raw_seed) if raw_seed is not None else 20261126
+
+    def _capture_with_bank(b_name: Any, ids: Sequence[int]) -> torch.Tensor:
+        engine._mount_bank(b_name)
+        from worker_common.deflation.causal_swap import _capture_layer_sequence
+
+        dev = next(engine.model.parameters()).device
+        seq, _, _ = _capture_layer_sequence(engine.model, ids, int(req["layer_idx"]), device=dev)
+        return seq
+
+    donor_a_seq = _capture_with_bank(donor_bank, req["prefix_a_ids"]) if donor_bank != bank else None
+    donor_b_seq = _capture_with_bank(donor_bank, req["prefix_b_ids"]) if donor_bank != bank else None
+    donor_same_a = _capture_with_bank(donor_bank, req["same_as_a_donor_ids"]) if donor_bank != bank else None
+    donor_same_b = _capture_with_bank(donor_bank, req["same_as_b_donor_ids"]) if donor_bank != bank else None
+    engine._mount_bank(bank)
     return run_bidirectional_donor_swap_verification(
         engine.model,
         layer_idx=int(req["layer_idx"]),
@@ -1941,4 +2032,8 @@ def verify_causal_fork_swap_qwen(engine: Any, req: dict[str, Any]) -> dict[str, 
         temperature=float(req.get("temperature", 0.0)),
         seed=seed,
         alpha=float(req.get("alpha", 1.0)),
+        precaptured_donor_a_seq=donor_a_seq,
+        precaptured_donor_b_seq=donor_b_seq,
+        precaptured_same_as_a_seq=donor_same_a,
+        precaptured_same_as_b_seq=donor_same_b,
     )

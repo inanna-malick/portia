@@ -32,6 +32,9 @@ class _KvSlotState:
     rope_deltas: tuple[Any, ...] | None = None
     last_logits_bank: str = "Base"
     role_bank: str = "Base"
+    mux_state: int | None = None
+    mux_spec_sha256: str | None = None
+    kv_banks_sha256: str | None = None
     phase: str = "idle_committed"
     poison_reason: str | None = None
 
