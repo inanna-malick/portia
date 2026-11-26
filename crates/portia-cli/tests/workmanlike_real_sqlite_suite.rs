@@ -227,7 +227,8 @@ fn big_2500_rows_32kb_utf8_and_8kb_blob_stay_bounded_in_rpc_context_window() {
     assert_eq!(read_obs["total_rows_matched"], json!(2500));
     assert_eq!(read_obs["returned_rows"], json!(50));
     assert_eq!(read_obs["rows_truncated"], json!(true));
-    assert!(read_obs["hint"].as_str().unwrap().contains("Showing first 50 of 2500 rows"));
+    assert_eq!(read_obs["completeness"], json!("truncated_after_rows"));
+    assert!(read_obs.get("hint").is_none());
 
     let rows = read_obs["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 50);
