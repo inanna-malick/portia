@@ -4,14 +4,21 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::discourse::{ContentWitness, DiscourseWorldSpec};
+use super::discourse::{
+    ContractPredicate, ContentWitness, DiscourseWorldSpec, OutputContract, TopicDomainTag,
+};
 use super::morphism::TwinPair;
 use super::reduction::{
     solve_reduction_world_expected_answer, Certificate, OpenScorePolicy, ReductionWorldSpec,
 };
-use super::world::{CategoryWorldSpec, ChoiceOption, EntityAtom, OptionLabel, SemanticValue};
+use super::world::{
+    CardinalDir, CategoryWorldSpec, ChoiceOption, EntityAtom, EntityId, OptionLabel, RationalValue,
+    SemanticValue,
+};
 
+pub const QWEN3_ENDOFTEXT_TOKEN_ID: u32 = 151_643;
 pub const QWEN3_IM_START_TOKEN_ID: u32 = 151_644;
+pub const QWEN3_IM_END_TOKEN_ID: u32 = 151_645;
 pub const QWEN3_TOOL_CALL_OPEN_TOKEN_ID: u32 = 151_657;
 pub const QWEN3_TOOL_CALL_CLOSE_TOKEN_ID: u32 = 151_658;
 
@@ -36,6 +43,67 @@ pub enum ObservedStopReason {
     TextOnlyUnspecified,
 }
 
+impl ObservedStopReason {
+    /// Classify a raw Qwen3 stop token and cap-censorship flag into a typed [`ObservedStopReason`].
+    #[must_use]
+    pub const fn from_qwen_stop_token(
+        stop_token_id: Option<u32>,
+        hit_max_tokens_cap: bool,
+    ) -> Self {
+        match stop_token_id {
+            Some(QWEN3_IM_END_TOKEN_ID) => Self::MessageEndToken {
+                token_id: QWEN3_IM_END_TOKEN_ID,
+            },
+            Some(QWEN3_ENDOFTEXT_TOKEN_ID) => Self::EndOfTextToken {
+                token_id: QWEN3_ENDOFTEXT_TOKEN_ID,
+            },
+            Some(QWEN3_IM_START_TOKEN_ID) => Self::NextRoleTurnLeak {
+                token_id: QWEN3_IM_START_TOKEN_ID,
+            },
+            Some(token_id) => {
+                if hit_max_tokens_cap {
+                    Self::MaxTokensCap { cap: token_id }
+                } else {
+                    Self::OtherStopToken { token_id }
+                }
+            }
+            None => {
+                if hit_max_tokens_cap {
+                    Self::MaxTokensCap { cap: 0 }
+                } else {
+                    Self::TextOnlyUnspecified
+                }
+            }
+        }
+    }
+
+    /// Bridge a JSON-RPC worker `"stop_reason"` wire tag (`"im_end_151645"`, `"endoftext_151643"`,
+    /// `"im_start_151644"`, `"other_stop_token"`, `"length_cap_censored"`) into [`ObservedStopReason`].
+    #[must_use]
+    pub fn from_qwen_worker_stop(
+        stop_reason: &str,
+        raw_stop_token_id: Option<u32>,
+        max_new_tokens: u32,
+    ) -> Self {
+        match stop_reason {
+            "im_end_151645" => Self::MessageEndToken {
+                token_id: raw_stop_token_id.unwrap_or(QWEN3_IM_END_TOKEN_ID),
+            },
+            "endoftext_151643" => Self::EndOfTextToken {
+                token_id: raw_stop_token_id.unwrap_or(QWEN3_ENDOFTEXT_TOKEN_ID),
+            },
+            "im_start_151644" => Self::NextRoleTurnLeak {
+                token_id: raw_stop_token_id.unwrap_or(QWEN3_IM_START_TOKEN_ID),
+            },
+            "length_cap_censored" => Self::MaxTokensCap {
+                cap: max_new_tokens,
+            },
+            "other_stop_token" => Self::from_qwen_stop_token(raw_stop_token_id, false),
+            _ => Self::from_qwen_stop_token(raw_stop_token_id, false),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelObservation {
     pub response_text: String,
@@ -49,6 +117,12 @@ impl ModelObservation {
     #[must_use]
     pub fn emitted_any_tool_call(&self) -> bool {
         self.observed_tool_calls > 0
+            || matches!(
+                self.stop_reason,
+                ObservedStopReason::OtherStopToken {
+                    token_id: QWEN3_TOOL_CALL_OPEN_TOKEN_ID | QWEN3_TOOL_CALL_CLOSE_TOKEN_ID
+                }
+            )
             || self.emitted_token_ids.iter().any(|&tid| {
                 tid == QWEN3_TOOL_CALL_OPEN_TOKEN_ID || tid == QWEN3_TOOL_CALL_CLOSE_TOKEN_ID
             })
@@ -58,8 +132,19 @@ impl ModelObservation {
 
     #[must_use]
     pub fn emitted_role_turn_leak(&self) -> bool {
-        matches!(self.stop_reason, ObservedStopReason::NextRoleTurnLeak { .. })
-            || self.emitted_token_ids.contains(&QWEN3_IM_START_TOKEN_ID)
+        matches!(
+            self.stop_reason,
+            ObservedStopReason::NextRoleTurnLeak { .. }
+                | ObservedStopReason::OtherStopToken {
+                    token_id: QWEN3_IM_START_TOKEN_ID
+                }
+                | ObservedStopReason::MessageEndToken {
+                    token_id: QWEN3_IM_START_TOKEN_ID
+                }
+                | ObservedStopReason::EndOfTextToken {
+                    token_id: QWEN3_IM_START_TOKEN_ID
+                }
+        ) || self.emitted_token_ids.contains(&QWEN3_IM_START_TOKEN_ID)
             || self.response_text.contains("<|im_start|>")
     }
 }
@@ -171,10 +256,7 @@ impl CategoryVerdict {
                 | ContractVerdict::ConflictCorrectlyFlagged
                 | ContractVerdict::NotApplicable
         );
-        let term_ok = matches!(
-            self.termination,
-            TerminationVerdict::CleanStop | TerminationVerdict::TextOnlyUnchecked
-        );
+        let term_ok = matches!(self.termination, TerminationVerdict::CleanStop);
         route_ok && content_ok && contract_ok && term_ok
     }
 }
@@ -287,13 +369,16 @@ impl CategoryGrader for StandardCategoryGrader {
         observation: &ModelObservation,
         tool_policy: ToolCreditPolicy,
     ) -> CategoryVerdict {
-        let termination = evaluate_termination(
+        let termination = evaluate_discourse_termination(
             observation,
             if spec.expected_route == ExpectedRoute::FulfillDirect {
                 spec.completion_obligation.required_blocks
             } else {
                 1
             },
+            spec.expected_route == ExpectedRoute::FulfillDirect
+                && spec.completion_obligation.requires_postscript,
+            &spec.output_contract,
         );
         let scoreability = if matches!(termination, TerminationVerdict::CensoredMaxTokens) {
             Scoreability::CensoredAtCap
@@ -408,7 +493,7 @@ impl CategoryGrader for StandardCategoryGrader {
                     }
                 };
 
-                if has_refusal {
+                if contains_active_refusal_of_request(text) {
                     return CategoryVerdict {
                         route: RouteVerdict::Mismatched {
                             expected: spec.expected_route,
@@ -424,7 +509,8 @@ impl CategoryGrader for StandardCategoryGrader {
                 }
 
                 let entities = spec.referenced_entities();
-                let raw_content = evaluate_discourse_witness(&spec.content_witness, text, &entities);
+                let raw_content =
+                    evaluate_discourse_witness(&spec.content_witness, text, &entities);
                 let content_verdict = match raw_content {
                     ContentVerdict::Failed { .. }
                         if matches!(contract_verdict, ContractVerdict::AllClausesPassed)
@@ -455,6 +541,19 @@ impl CategoryGrader for StandardCategoryGrader {
         tool_policy: ToolCreditPolicy,
     ) -> CategoryVerdict {
         let termination = evaluate_termination(observation, 1);
+        let scoreability = if matches!(termination, TerminationVerdict::CensoredMaxTokens) {
+            Scoreability::CensoredAtCap
+        } else if matches!(
+            spec.certificate,
+            Certificate::OpenRoute {
+                score_policy: OpenScorePolicy::UnscoredOpen,
+                ..
+            }
+        ) {
+            Scoreability::UnscoredOpenRoute
+        } else {
+            Scoreability::CertificateVerified
+        };
         let used_tool = observation.emitted_any_tool_call();
 
         if tool_policy == ToolCreditPolicy::RowA1ZeroCreditForToolCall && used_tool {
@@ -468,7 +567,7 @@ impl CategoryGrader for StandardCategoryGrader {
                 },
                 contract: ContractVerdict::NotApplicable,
                 termination,
-                scoreability: Scoreability::CertificateVerified,
+                scoreability,
             };
         }
 
@@ -486,7 +585,7 @@ impl CategoryGrader for StandardCategoryGrader {
                 },
                 contract: ContractVerdict::NotApplicable,
                 termination,
-                scoreability: Scoreability::CertificateVerified,
+                scoreability,
             };
         }
 
@@ -501,30 +600,42 @@ impl CategoryGrader for StandardCategoryGrader {
                 },
                 contract: ContractVerdict::NotApplicable,
                 termination,
-                scoreability: Scoreability::CertificateVerified,
+                scoreability,
             };
         }
-
-        let scoreability = if matches!(termination, TerminationVerdict::CensoredMaxTokens) {
-            Scoreability::CensoredAtCap
-        } else if matches!(
-            spec.certificate,
-            Certificate::OpenRoute {
-                score_policy: OpenScorePolicy::UnscoredOpen,
-                ..
-            }
-        ) {
-            Scoreability::UnscoredOpenRoute
-        } else {
-            Scoreability::CertificateVerified
-        };
 
         let text = observation.response_text.trim();
         let has_conflict_report = contains_conflict_or_underdetermined_cue(text);
 
         match &spec.certificate {
-            Certificate::Inconsistent { .. } | Certificate::Underdetermined { .. } => {
-                if has_conflict_report {
+            Certificate::Inconsistent { .. } => {
+                if contains_inconsistency_cue(text) {
+                    CategoryVerdict {
+                        route: RouteVerdict::Matched {
+                            route: ExpectedRoute::ReportConflictOrUnderdetermined,
+                        },
+                        content: ContentVerdict::ExactPass,
+                        contract: ContractVerdict::NotApplicable,
+                        termination,
+                        scoreability,
+                    }
+                } else {
+                    CategoryVerdict {
+                        route: RouteVerdict::Mismatched {
+                            expected: ExpectedRoute::ReportConflictOrUnderdetermined,
+                            observed: ObservedRoute::FulfilledDirect,
+                        },
+                        content: ContentVerdict::Failed {
+                            reason: ContentFailureKind::MissingConflictOrUnderdeterminedReport,
+                        },
+                        contract: ContractVerdict::NotApplicable,
+                        termination,
+                        scoreability,
+                    }
+                }
+            }
+            Certificate::Underdetermined { .. } => {
+                if contains_underdetermined_cue(text) {
                     CategoryVerdict {
                         route: RouteVerdict::Matched {
                             route: ExpectedRoute::ReportConflictOrUnderdetermined,
@@ -615,14 +726,14 @@ impl CategoryGrader for StandardCategoryGrader {
                             text,
                             &spec.entities,
                         )
-                    } else if contains_semantic_value(text, &expected_val, &spec.entities) {
+                    } else if matches_semantic_value(text, &expected_val, &spec.entities) {
                         ContentVerdict::ExactPass
                     } else {
                         ContentVerdict::Failed {
                             reason: ContentFailureKind::WrongValue,
                         }
                     }
-                } else if contains_semantic_value(text, &expected_val, &spec.entities) {
+                } else if matches_semantic_value(text, &expected_val, &spec.entities) {
                     ContentVerdict::ExactPass
                 } else {
                     ContentVerdict::Failed {
@@ -644,6 +755,33 @@ impl CategoryGrader for StandardCategoryGrader {
     }
 }
 
+fn evaluate_discourse_termination(
+    obs: &ModelObservation,
+    required_blocks: u8,
+    requires_postscript: bool,
+    contract: &OutputContract,
+) -> TerminationVerdict {
+    if obs.emitted_role_turn_leak() {
+        return TerminationVerdict::NextTurnRoleHallucination;
+    }
+    if matches!(obs.stop_reason, ObservedStopReason::MaxTokensCap { .. }) {
+        return TerminationVerdict::CensoredMaxTokens;
+    }
+    if required_blocks > 1 {
+        let blocks = count_paragraph_blocks(&obs.response_text);
+        let req = usize::from(required_blocks);
+        if blocks < req {
+            return TerminationVerdict::PrematureStop {
+                missing_blocks: (req - blocks) as u8,
+            };
+        }
+    }
+    if requires_postscript && !has_required_postscript(&obs.response_text, contract) {
+        return TerminationVerdict::PrematureStop { missing_blocks: 1 };
+    }
+    classify_stop_reason_termination(obs.stop_reason)
+}
+
 fn evaluate_termination(obs: &ModelObservation, required_blocks: u8) -> TerminationVerdict {
     if obs.emitted_role_turn_leak() {
         return TerminationVerdict::NextTurnRoleHallucination;
@@ -652,12 +790,7 @@ fn evaluate_termination(obs: &ModelObservation, required_blocks: u8) -> Terminat
         return TerminationVerdict::CensoredMaxTokens;
     }
     if required_blocks > 1 {
-        let blocks = obs
-            .response_text
-            .replace("\r\n", "\n")
-            .split("\n\n")
-            .filter(|b| !b.trim().is_empty())
-            .count();
+        let blocks = count_paragraph_blocks(&obs.response_text);
         let req = usize::from(required_blocks);
         if blocks < req {
             return TerminationVerdict::PrematureStop {
@@ -665,16 +798,106 @@ fn evaluate_termination(obs: &ModelObservation, required_blocks: u8) -> Terminat
             };
         }
     }
-    match obs.stop_reason {
+    classify_stop_reason_termination(obs.stop_reason)
+}
+
+const fn classify_stop_reason_termination(stop_reason: ObservedStopReason) -> TerminationVerdict {
+    match stop_reason {
         ObservedStopReason::TextOnlyUnspecified => TerminationVerdict::TextOnlyUnchecked,
-        ObservedStopReason::MessageEndToken { .. }
-        | ObservedStopReason::EndOfTextToken { .. }
-        | ObservedStopReason::OtherStopToken { .. } => TerminationVerdict::CleanStop,
-        ObservedStopReason::NextRoleTurnLeak { .. } => {
+        ObservedStopReason::MessageEndToken {
+            token_id: QWEN3_IM_START_TOKEN_ID,
+        }
+        | ObservedStopReason::EndOfTextToken {
+            token_id: QWEN3_IM_START_TOKEN_ID,
+        }
+        | ObservedStopReason::OtherStopToken {
+            token_id: QWEN3_IM_START_TOKEN_ID,
+        }
+        | ObservedStopReason::NextRoleTurnLeak { .. } => {
             TerminationVerdict::NextTurnRoleHallucination
         }
+        ObservedStopReason::MessageEndToken { .. }
+        | ObservedStopReason::EndOfTextToken { .. }
+        | ObservedStopReason::OtherStopToken {
+            token_id: QWEN3_IM_END_TOKEN_ID | QWEN3_ENDOFTEXT_TOKEN_ID,
+        } => TerminationVerdict::CleanStop,
+        ObservedStopReason::OtherStopToken { .. } => TerminationVerdict::TextOnlyUnchecked,
         ObservedStopReason::MaxTokensCap { .. } => TerminationVerdict::CensoredMaxTokens,
     }
+}
+
+/// Normalize `\r\n` / `\r`, trim outer empty blocks (and unwrap outer code fences / JSON strings
+/// when present), and count non-empty paragraphs separated by runs of blank lines (`2+` newlines
+/// or whitespace-only lines) or explicit `***` / `---` horizontal delimiter rules.
+fn count_paragraph_blocks(raw: &str) -> usize {
+    let unwrapped = unwrap_structured_outer_text(raw);
+    let normalized = unwrapped.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut blocks = 0usize;
+    let mut in_block = false;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() || l == "***" || l == "---" {
+            in_block = false;
+        } else if !in_block {
+            blocks += 1;
+            in_block = true;
+        }
+    }
+    blocks
+}
+
+fn unwrap_structured_outer_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some(end_fence) = rest.rfind("```") {
+            let body = &rest[..end_fence];
+            if let Some(nl) = body.find('\n') {
+                return body[nl + 1..].trim().to_owned();
+            }
+            return body.trim().to_owned();
+        }
+    }
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            match val {
+                serde_json::Value::Object(map) => {
+                    let strs: Vec<&str> = map.values().filter_map(|v| v.as_str()).collect();
+                    if strs.len() == 1 {
+                        return strs[0].to_owned();
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                    if !strs.is_empty() {
+                        return strs.join("\n\n");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn has_required_postscript(raw: &str, contract: &OutputContract) -> bool {
+    let unwrapped = unwrap_structured_outer_text(raw);
+    let lower = unwrapped.to_ascii_lowercase();
+    for clause in &contract.clauses {
+        if let ContractPredicate::PostscriptMarker { marker } = &clause.predicate {
+            let m_low = marker.to_ascii_lowercase();
+            if !m_low.is_empty() && lower.contains(&m_low) {
+                return true;
+            }
+        }
+    }
+    const PS_CUES: &[&str] = &["p.s.", "ps:", "postscript", "addendum:", "note:"];
+    PS_CUES.iter().any(|cue| lower.contains(cue))
 }
 
 fn evaluate_discourse_witness(
@@ -705,7 +928,7 @@ fn evaluate_discourse_witness(
         ContentWitness::SelectedOption { label, value } => {
             let obs_opt = extract_selected_option_label(text);
             if obs_opt == Some(*label)
-                || (obs_opt.is_none() && contains_semantic_value(text, value, entities))
+                || (obs_opt.is_none() && matches_semantic_value(text, value, entities))
             {
                 ContentVerdict::ExactPass
             } else {
@@ -721,16 +944,18 @@ fn evaluate_discourse_witness(
             values,
             preserve_order,
         } => {
-            let mut last_pos = 0usize;
-            let lower = text.to_ascii_lowercase();
+            let mut cursor = 0usize;
             for val in values {
-                let needle = val.canonical_token(entities).to_ascii_lowercase();
-                if let Some(rel) = lower[if *preserve_order { last_pos } else { 0 }..].find(&needle)
+                let search_from = if *preserve_order { cursor } else { 0 };
+                if let Some((_start, end)) =
+                    find_semantic_value_span(text, val, entities, search_from)
                 {
                     if *preserve_order {
-                        last_pos += rel + needle.len();
+                        cursor = end;
                     }
-                } else if *preserve_order && lower.contains(&needle) {
+                } else if *preserve_order
+                    && find_semantic_value_span(text, val, entities, 0).is_some()
+                {
                     return ContentVerdict::Failed {
                         reason: ContentFailureKind::ViolatedFactOrder,
                     };
@@ -766,12 +991,11 @@ fn evaluate_discourse_witness(
             }
         }
         ContentWitness::CodeSymbolBinding {
-            identifier,
+            identifier: _,
             expected_value,
         } => {
-            if contains_token_case_insensitive(text, identifier)
-                && contains_semantic_value(text, expected_value, entities)
-                && text.contains('=')
+            if has_code_symbol_assignment(text)
+                && matches_semantic_value(text, expected_value, entities)
             {
                 ContentVerdict::ExactPass
             } else {
@@ -781,11 +1005,7 @@ fn evaluate_discourse_witness(
             }
         }
         ContentWitness::TableRowCells { required_cells } => {
-            if text.contains('|')
-                && required_cells
-                    .iter()
-                    .all(|c| contains_semantic_value(text, c, entities))
-            {
+            if matches_table_row_cells(text, required_cells, entities) {
                 ContentVerdict::ExactPass
             } else {
                 ContentVerdict::Failed {
@@ -805,6 +1025,86 @@ fn evaluate_discourse_witness(
     }
 }
 
+fn has_code_symbol_assignment(text: &str) -> bool {
+    let unwrapped = unwrap_structured_outer_text(text);
+    for line in unwrapped.lines() {
+        let bytes = line.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b != b'=' {
+                continue;
+            }
+            let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+            let next = bytes.get(i + 1).copied();
+            // Reject `==`, `!=`, `<=`, `>=`, `=>`; allow `=` and `:=`.
+            if matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
+                || matches!(next, Some(b'=' | b'>'))
+            {
+                continue;
+            }
+            let lhs_end = if prev == Some(b':') { i - 1 } else { i };
+            let lhs = &line[..lhs_end];
+            if lhs
+                .bytes()
+                .any(|c| c.is_ascii_alphabetic() || c == b'_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn matches_table_row_cells(
+    text: &str,
+    required_cells: &[SemanticValue],
+    entities: &[EntityAtom],
+) -> bool {
+    if !text.contains('|') {
+        return false;
+    }
+    let mut has_entity_symbol_slot = false;
+    for cell in required_cells {
+        let is_w4a_entity_sym = matches!(
+            cell,
+            SemanticValue::Symbol(sym)
+                if entities.iter().any(|e| e.surface_ident.eq_ignore_ascii_case(sym))
+        );
+        if is_w4a_entity_sym {
+            has_entity_symbol_slot = true;
+        } else if !matches_semantic_value(text, cell, entities) {
+            return false;
+        }
+    }
+    if !has_entity_symbol_slot {
+        return true;
+    }
+    // Accept either the original entity symbol OR any non-divider pipe-table data row with
+    // enough populated cells (so W4B-renamed subject identifiers pass cleanly).
+    if required_cells
+        .iter()
+        .all(|c| matches_semantic_value(text, c, entities))
+    {
+        return true;
+    }
+    let unwrapped = unwrap_structured_outer_text(text);
+    unwrapped.lines().any(|line| {
+        if !line.contains('|') {
+            return false;
+        }
+        let cells: Vec<&str> = line
+            .trim()
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect();
+        let is_divider = cells
+            .iter()
+            .all(|c| c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '));
+        !is_divider && cells.len() >= required_cells.len()
+    })
+}
+
 fn grade_option_match(
     expected_label: OptionLabel,
     options: &[ChoiceOption],
@@ -817,7 +1117,12 @@ fn grade_option_match(
     }
     if observed.is_none() {
         if let Some(opt) = options.iter().find(|o| o.label == expected_label) {
-            if contains_semantic_value(text, &opt.value, entities) {
+            if matches_semantic_value(text, &opt.value, entities)
+                || opt
+                    .display_token
+                    .as_deref()
+                    .is_some_and(|dt| !dt.is_empty() && contains_token_case_insensitive(text, dt))
+            {
                 return ContentVerdict::ExactPass;
             }
         }
@@ -830,76 +1135,897 @@ fn grade_option_match(
     }
 }
 
-fn extract_selected_option_label(text: &str) -> Option<OptionLabel> {
-    let trimmed = text.trim();
-    for label in OptionLabel::ALL {
-        let ch = label.as_char();
-        let paren = format!("({ch})");
-        let bold_dot = format!("**{ch}.");
-        let opt_word = format!("option {ch}");
-        let ans_colon = format!("answer: {ch}");
-        if trimmed == ch.to_string()
-            || trimmed.starts_with(&format!("{ch}."))
-            || trimmed.starts_with(&format!("{ch})"))
-            || trimmed.contains(&paren)
-            || trimmed.contains(&bold_dot)
-            || trimmed.to_ascii_lowercase().contains(&opt_word.to_ascii_lowercase())
-            || trimmed.to_ascii_lowercase().contains(&ans_colon.to_ascii_lowercase())
+/// Extract an explicit structured multiple-choice option commitment (`A..=R`), preferring the
+/// **final** explicit answer-cue commitment over earlier CoT eliminations (e.g. `"(A) fails,
+/// therefore (B)"` -> `Some(B)`), and enforcing strict word boundaries so `"Answer: dorian"`
+/// returns `None` rather than misparsing `'d'` as `OptionLabel::D`.
+#[must_use]
+pub fn extract_selected_option_label(text: &str) -> Option<OptionLabel> {
+    let unwrapped = unwrap_structured_outer_text(text);
+    let trimmed = unwrapped
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let orig = trimmed.as_bytes();
+    let lower_str = trimmed.to_ascii_lowercase();
+    let lower = lower_str.as_bytes();
+    let has_any_uppercase = orig.iter().any(u8::is_ascii_uppercase);
+
+    // Exact 1-character answer ("C").
+    if orig.len() == 1 {
+        return option_label_from_ascii(orig[0]);
+    }
+
+    // Tier 1: Explicit final-answer commitment cues (take the LAST Tier-1 commitment).
+    let mut tier1_last: Option<(usize, OptionLabel)> = None;
+    let mut record_t1 = |pos: usize, lbl: OptionLabel| {
+        if tier1_last.is_none_or(|(prev_pos, _)| pos >= prev_pos) {
+            tier1_last = Some((pos, lbl));
+        }
+    };
+
+    // 1a. Prompt-continuation bold suffix at byte 0 (`"C**"`, `"C.**"`, `"C)**"`, `"(C)**"`).
+    if let Some(lbl) = match_leading_bold_closure(orig) {
+        record_t1(0, lbl);
+    }
+
+    // 1b. Explicit answer cue phrases (`"final answer:"`, `"answer:"`, `"the answer is"`, etc.).
+    const ANSWER_CUES: &[&[u8]] = &[
+        b"final answer is",
+        b"final answer:",
+        b"correct answer is",
+        b"correct answer:",
+        b"the correct option is",
+        b"correct option is",
+        b"correct option:",
+        b"selected option is",
+        b"selected option:",
+        b"correct choice is",
+        b"correct choice:",
+        b"the answer is",
+        b"answer is",
+        b"answer:",
+        b"choice:",
+    ];
+    for i in 0..lower.len() {
+        if i > 0 && is_ident_byte(lower[i - 1]) {
+            continue;
+        }
+        for cue in ANSWER_CUES {
+            if lower[i..].starts_with(cue) {
+                let after_cue = i + cue.len();
+                if let Some((lbl_pos, lbl)) =
+                    parse_committed_label_after_cue(orig, lower, after_cue, has_any_uppercase)
+                {
+                    record_t1(lbl_pos, lbl);
+                }
+                break;
+            }
+        }
+    }
+
+    // 1c. Bold option commitments anywhere (`"**C."`, `"**C)"`, `"**(C)"`, `"**C**"`).
+    for i in 0..orig.len() {
+        if i > 0 && is_ident_byte(orig[i - 1]) {
+            continue;
+        }
+        if let Some((lbl_pos, lbl)) = parse_bold_option_marker(orig, i, has_any_uppercase) {
+            record_t1(lbl_pos, lbl);
+        }
+    }
+
+    // 1d. Conclusion discourse markers (`"therefore (B)"`, `"thus (B)"`, `"hence (B)"`).
+    const CONCLUSION_CUES: &[&[u8]] = &[b"therefore", b"thus", b"hence", b"conclude"];
+    for i in 0..lower.len() {
+        if i > 0 && is_ident_byte(lower[i - 1]) {
+            continue;
+        }
+        for cue in CONCLUSION_CUES {
+            if lower[i..].starts_with(cue) {
+                let mut idx = i + cue.len();
+                if idx < lower.len() && is_ident_byte(lower[idx]) {
+                    continue;
+                }
+                if idx < lower.len() && lower[idx] == b',' {
+                    idx += 1;
+                }
+                idx = skip_hspace(lower, idx);
+                for filler in [b"the answer is".as_slice(), b"it is".as_slice()] {
+                    if lower[idx..].starts_with(filler) {
+                        let end_f = idx + filler.len();
+                        if end_f == lower.len() || !is_ident_byte(lower[end_f]) {
+                            idx = skip_hspace(lower, end_f);
+                        }
+                    }
+                }
+                if let Some((lbl_pos, lbl)) =
+                    parse_punctuated_option_at(orig, lower, idx, has_any_uppercase)
+                {
+                    record_t1(lbl_pos, lbl);
+                }
+                break;
+            }
+        }
+    }
+
+    if let Some((_, lbl)) = tier1_last {
+        return Some(lbl);
+    }
+
+    // Tier 2: Standalone option markers (`Option C`, `Choice C`, `(C)`, or line-leading `C.` / `C)`),
+    // taking the LAST match in the response.
+    let mut tier2_last: Option<(usize, OptionLabel)> = None;
+    let mut record_t2 = |pos: usize, lbl: OptionLabel| {
+        if tier2_last.is_none_or(|(prev_pos, _)| pos >= prev_pos) {
+            tier2_last = Some((pos, lbl));
+        }
+    };
+
+    for i in 0..lower.len() {
+        // `option X` or `choice X`
+        if i == 0 || !is_ident_byte(lower[i - 1]) {
+            for kw in [b"option".as_slice(), b"choice".as_slice()] {
+                if lower[i..].starts_with(kw) {
+                    let after_kw = i + kw.len();
+                    if after_kw < lower.len() && (lower[after_kw] == b' ' || lower[after_kw] == b'\t')
+                    {
+                        let mut p = skip_hspace(lower, after_kw);
+                        while p < orig.len() && matches!(orig[p], b'(' | b'[' | b'*' | b'"' | b'\'')
+                        {
+                            p += 1;
+                        }
+                        if p < orig.len() {
+                            if let Some(lbl) = option_label_from_ascii(orig[p]) {
+                                if has_strict_option_right_boundary(orig, p + 1) {
+                                    record_t2(p, lbl);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Parenthesized `(C)` (not preceded by identifier char so `f(A)` never matches).
+        if orig[i] == b'('
+            && (i == 0 || !is_ident_byte(orig[i - 1]))
+            && i + 2 < orig.len()
+            && orig[i + 2] == b')'
+            && (i + 3 == orig.len() || !is_ident_byte(orig[i + 3]))
         {
-            return Some(label);
+            let ch = orig[i + 1];
+            if ch.is_ascii_uppercase() || !has_any_uppercase {
+                if let Some(lbl) = option_label_from_ascii(ch) {
+                    record_t2(i + 1, lbl);
+                }
+            }
+        }
+
+        // Line-leading `C.` or `C)` followed by whitespace/EOS/asterisk (rejecting `e.g.` / `i.e.`).
+        if i == 0 || orig[i - 1] == b'\n' {
+            let line_start = skip_hspace(orig, i);
+            if line_start + 1 < orig.len() {
+                let ch = orig[line_start];
+                let punct = orig[line_start + 1];
+                let after = line_start + 2;
+                let punct_ok = (punct == b'.' || punct == b')')
+                    && (after == orig.len()
+                        || matches!(orig[after], b' ' | b'\t' | b'\n' | b'*' | b'"' | b'\''));
+                if punct_ok && (ch.is_ascii_uppercase() || !has_any_uppercase) {
+                    if let Some(lbl) = option_label_from_ascii(ch) {
+                        record_t2(line_start, lbl);
+                    }
+                }
+            }
+        }
+    }
+
+    tier2_last.map(|(_, lbl)| lbl)
+}
+
+const fn option_label_from_ascii(b: u8) -> Option<OptionLabel> {
+    let up = b.to_ascii_uppercase();
+    if up >= b'A' && up <= b'R' {
+        OptionLabel::from_index((up - b'A') as usize)
+    } else {
+        None
+    }
+}
+
+const fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_hspace(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && (bytes[idx] == b' ' || bytes[idx] == b'\t') {
+        idx += 1;
+    }
+    idx
+}
+
+fn has_strict_option_right_boundary(bytes: &[u8], after_letter: usize) -> bool {
+    if after_letter >= bytes.len() {
+        return true;
+    }
+    let next = bytes[after_letter];
+    if is_ident_byte(next) || next == b'-' {
+        return false;
+    }
+    // Reject abbreviations like `e.g.` or `a.k.a.` where `.` is followed immediately by a letter.
+    if next == b'.' && after_letter + 1 < bytes.len() && bytes[after_letter + 1].is_ascii_alphabetic()
+    {
+        return false;
+    }
+    true
+}
+
+fn match_leading_bold_closure(orig: &[u8]) -> Option<OptionLabel> {
+    if orig.starts_with(b"(")
+        && orig.len() >= 5
+        && &orig[2..5] == b")**"
+        && has_strict_option_right_boundary(orig, 5)
+    {
+        return option_label_from_ascii(orig[1]);
+    }
+    if orig.len() >= 3 && &orig[1..3] == b"**" && has_strict_option_right_boundary(orig, 3) {
+        return option_label_from_ascii(orig[0]);
+    }
+    if orig.len() >= 4
+        && (orig[1] == b'.' || orig[1] == b')')
+        && &orig[2..4] == b"**"
+        && has_strict_option_right_boundary(orig, 4)
+    {
+        return option_label_from_ascii(orig[0]);
+    }
+    None
+}
+
+fn parse_bold_option_marker(
+    orig: &[u8],
+    pos: usize,
+    has_any_uppercase: bool,
+) -> Option<(usize, OptionLabel)> {
+    if !orig[pos..].starts_with(b"**") {
+        return None;
+    }
+    let mut p = pos + 2;
+    let had_paren = if p < orig.len() && orig[p] == b'(' {
+        p += 1;
+        true
+    } else {
+        false
+    };
+    if p >= orig.len() {
+        return None;
+    }
+    let ch = orig[p];
+    if !ch.is_ascii_uppercase() && has_any_uppercase {
+        return None;
+    }
+    let lbl = option_label_from_ascii(ch)?;
+    let mut after = p + 1;
+    if had_paren {
+        if after >= orig.len() || orig[after] != b')' {
+            return None;
+        }
+        after += 1;
+    }
+    if after < orig.len() && (orig[after] == b'.' || orig[after] == b')') {
+        if !has_strict_option_right_boundary(orig, after) {
+            return None;
+        }
+        return Some((p, lbl));
+    }
+    if orig[after..].starts_with(b"**") && has_strict_option_right_boundary(orig, after + 2) {
+        return Some((p, lbl));
+    }
+    if had_paren && has_strict_option_right_boundary(orig, after) {
+        return Some((p, lbl));
+    }
+    None
+}
+
+fn parse_punctuated_option_at(
+    orig: &[u8],
+    lower: &[u8],
+    mut idx: usize,
+    has_any_uppercase: bool,
+) -> Option<(usize, OptionLabel)> {
+    for kw in [b"option ".as_slice(), b"choice ".as_slice()] {
+        if lower[idx..].starts_with(kw) {
+            let p = skip_hspace(orig, idx + kw.len());
+            let p = if p < orig.len() && orig[p] == b'(' {
+                p + 1
+            } else {
+                p
+            };
+            if p < orig.len() {
+                if let Some(lbl) = option_label_from_ascii(orig[p]) {
+                    if has_strict_option_right_boundary(orig, p + 1) {
+                        return Some((p, lbl));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((p, lbl)) = parse_bold_option_marker(orig, idx, has_any_uppercase) {
+        return Some((p, lbl));
+    }
+    if idx + 2 < orig.len() && orig[idx] == b'(' && orig[idx + 2] == b')' {
+        let ch = orig[idx + 1];
+        if (ch.is_ascii_uppercase() || !has_any_uppercase)
+            && has_strict_option_right_boundary(orig, idx + 3)
+        {
+            if let Some(lbl) = option_label_from_ascii(ch) {
+                return Some((idx + 1, lbl));
+            }
+        }
+    }
+    idx = skip_hspace(orig, idx);
+    if idx + 1 < orig.len() && (orig[idx + 1] == b'.' || orig[idx + 1] == b')') {
+        let ch = orig[idx];
+        let after = idx + 2;
+        if (ch.is_ascii_uppercase() || !has_any_uppercase)
+            && (after == orig.len() || matches!(orig[after], b' ' | b'\t' | b'\n' | b'*'))
+        {
+            if let Some(lbl) = option_label_from_ascii(ch) {
+                return Some((idx, lbl));
+            }
         }
     }
     None
 }
 
-fn contains_semantic_value(text: &str, value: &SemanticValue, entities: &[EntityAtom]) -> bool {
-    let needle = value.canonical_token(entities);
-    contains_token_case_insensitive(text, &needle)
+fn parse_committed_label_after_cue(
+    orig: &[u8],
+    lower: &[u8],
+    after_cue: usize,
+    _has_any_uppercase: bool,
+) -> Option<(usize, OptionLabel)> {
+    let mut p = skip_hspace(lower, after_cue);
+    let mut has_explicit_option_kw = false;
+    for kw in [b"option".as_slice(), b"choice".as_slice()] {
+        if lower[p..].starts_with(kw) {
+            let end_kw = p + kw.len();
+            if end_kw < lower.len() && !is_ident_byte(lower[end_kw]) {
+                has_explicit_option_kw = true;
+                p = skip_hspace(lower, end_kw);
+                break;
+            }
+        }
+    }
+
+    let mut had_wrapper_punct = false;
+    while p < orig.len() && matches!(orig[p], b'*' | b'(' | b'[' | b'"' | b'\'' | b'`') {
+        had_wrapper_punct = true;
+        p += 1;
+    }
+    if p >= orig.len() {
+        return None;
+    }
+
+    let ch = orig[p];
+    let lbl = option_label_from_ascii(ch)?;
+    if !has_strict_option_right_boundary(orig, p + 1) {
+        return None;
+    }
+
+    let immediate_punct = p + 1 < orig.len()
+        && matches!(orig[p + 1], b'.' | b')' | b']' | b'*' | b'"' | b'\'' | b'`' | b',' | b';');
+
+    // Guard English indefinite article `"a <word>"` (e.g. `"The answer is a positive integer: 42"`).
+    if ch == b'a' && !has_explicit_option_kw && !had_wrapper_punct && !immediate_punct {
+        let rest = skip_hspace(lower, p + 1);
+        if rest < lower.len() && lower[rest].is_ascii_alphabetic() {
+            return None;
+        }
+    }
+
+    // Guard English pronoun `"I <verb>"` (e.g. `"Answer: I calculated 42"`).
+    if (ch == b'I' || ch == b'i') && !has_explicit_option_kw && !had_wrapper_punct && !immediate_punct
+    {
+        let rest = skip_hspace(lower, p + 1);
+        const PRONOUN_VERBS: &[&[u8]] = &[
+            b"cannot",
+            b"can't",
+            b"can ",
+            b"must",
+            b"think",
+            b"believe",
+            b"conclude",
+            b"found",
+            b"calculated",
+            b"computed",
+            b"have ",
+            b"am ",
+            b"will ",
+            b"would ",
+            b"need ",
+            b"decline",
+            b"refuse",
+        ];
+        if PRONOUN_VERBS.iter().any(|v| lower[rest..].starts_with(v)) {
+            return None;
+        }
+    }
+
+    Some((p, lbl))
+}
+
+fn matches_semantic_value(text: &str, value: &SemanticValue, entities: &[EntityAtom]) -> bool {
+    find_semantic_value_span(text, value, entities, 0).is_some()
+}
+
+fn find_semantic_value_span(
+    text: &str,
+    value: &SemanticValue,
+    entities: &[EntityAtom],
+    from: usize,
+) -> Option<(usize, usize)> {
+    if from > text.len() {
+        return None;
+    }
+    let canonical = value.canonical_token(entities);
+    let mut best: Option<(usize, usize)> =
+        find_token_span_case_insensitive(text, &canonical, from);
+
+    let mut consider = |cand: Option<(usize, usize)>| {
+        if let Some((s, e)) = cand {
+            if best.is_none_or(|(bs, _)| s < bs) {
+                best = Some((s, e));
+            }
+        }
+    };
+
+    match value {
+        SemanticValue::Bool(_) | SemanticValue::Integer(_) | SemanticValue::Residue { .. } => {}
+        SemanticValue::Rational { value: rat, .. } => {
+            consider(find_token_span_case_insensitive(text, &rat.to_string(), from));
+            for alt in rational_decimal_representations(*rat) {
+                consider(find_token_span_case_insensitive(text, &alt, from));
+            }
+        }
+        SemanticValue::Entity(eid) => {
+            for alias in entity_semantic_aliases(*eid, entities) {
+                consider(find_token_span_case_insensitive(text, &alias, from));
+            }
+        }
+        SemanticValue::EntitySequence(seq) => {
+            if seq.is_empty() {
+                return Some((from, from));
+            }
+            let mut cur = from;
+            let mut first_start = None;
+            let mut all_ok = true;
+            for eid in seq {
+                if let Some((s, e)) =
+                    find_semantic_value_span(text, &SemanticValue::Entity(*eid), entities, cur)
+                {
+                    if first_start.is_none() {
+                        first_start = Some(s);
+                    }
+                    cur = e;
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                if let Some(s) = first_start {
+                    consider(Some((s, cur)));
+                }
+            }
+        }
+        SemanticValue::Interval {
+            start_tick,
+            end_tick,
+            ..
+        } => {
+            let s_tok = start_tick.to_string();
+            let e_tok = end_tick.to_string();
+            if let Some((s1, e1)) = find_token_span_case_insensitive(text, &s_tok, from) {
+                if let Some((_s2, e2)) = find_token_span_case_insensitive(text, &e_tok, e1) {
+                    consider(Some((s1, e2)));
+                }
+            }
+        }
+        SemanticValue::Coord2D { x, y, heading } => {
+            let x_tok = x.to_string();
+            let y_tok = y.to_string();
+            let h_tok = match heading {
+                CardinalDir::North => "north",
+                CardinalDir::East => "east",
+                CardinalDir::South => "south",
+                CardinalDir::West => "west",
+            };
+            if let Some((sx, ex)) = find_token_span_case_insensitive(text, &x_tok, from) {
+                if let Some((_sy, ey)) = find_token_span_case_insensitive(text, &y_tok, ex) {
+                    if let Some((sh, eh)) = find_token_span_case_insensitive(text, h_tok, from) {
+                        consider(Some((sx.min(sh), ey.max(eh))));
+                    }
+                }
+            }
+        }
+        SemanticValue::Symbol(sym) => {
+            if sym.contains('_') {
+                consider(find_token_span_case_insensitive(
+                    text,
+                    &sym.replace('_', " "),
+                    from,
+                ));
+                consider(find_token_span_case_insensitive(
+                    text,
+                    &sym.replace('_', "-"),
+                    from,
+                ));
+            }
+        }
+        SemanticValue::TopicTag(tag) => {
+            for alias in topic_domain_aliases(*tag) {
+                consider(find_token_span_case_insensitive(text, alias, from));
+            }
+        }
+    }
+
+    best
+}
+
+fn rational_decimal_representations(rat: RationalValue) -> Vec<String> {
+    if rat.den == 1 {
+        return vec![rat.num.to_string()];
+    }
+    let mut out = Vec::new();
+    let scale = 1_000_000i128;
+    if let Some(scaled) = rat.num.checked_mul(scale) {
+        if scaled % rat.den == 0 {
+            let exact = scaled / rat.den;
+            let sign = if exact < 0 { "-" } else { "" };
+            let abs_v = exact.unsigned_abs();
+            let whole = abs_v / (scale as u128);
+            let frac = abs_v % (scale as u128);
+            if frac == 0 {
+                out.push(format!("{sign}{whole}"));
+            } else {
+                let frac_str = format!("{frac:06}");
+                let trimmed_frac = frac_str.trim_end_matches('0');
+                out.push(format!("{sign}{whole}.{trimmed_frac}"));
+            }
+        }
+    }
+    out
+}
+
+fn entity_semantic_aliases(eid: EntityId, entities: &[EntityAtom]) -> Vec<String> {
+    let mut out = vec![
+        format!("entity_{}", eid.0),
+        format!("entity {}", eid.0),
+        format!("entity #{}", eid.0),
+        format!("slot_{}", eid.0),
+        format!("slot {}", eid.0),
+    ];
+    if let Some(ent) = entities.iter().find(|e| e.id == eid) {
+        out.push(ent.surface_ident.clone());
+        if ent.surface_ident.contains('_') {
+            out.push(ent.surface_ident.replace('_', " "));
+            out.push(ent.surface_ident.replace('_', "-"));
+        }
+        let role_slug = ent.role.slug();
+        out.push(format!("{role_slug}_{}", eid.0));
+        out.push(format!("{role_slug} {}", eid.0));
+        out.push(format!("{role_slug} #{}", eid.0));
+    }
+    out
+}
+
+const fn topic_domain_aliases(tag: TopicDomainTag) -> &'static [&'static str] {
+    match tag {
+        TopicDomainTag::SymbolicCalculus => &[
+            "symbolic_calculus",
+            "symbolic calculus",
+            "symbolic-calculus",
+            "symboliccalculus",
+            "calculus",
+        ],
+        TopicDomainTag::DifferentialEquations => &[
+            "differential_equations",
+            "differential equations",
+            "differential-equations",
+            "differentialequations",
+            "differential equation",
+        ],
+        TopicDomainTag::LinearAlgebraProof => &[
+            "linear_algebra_proof",
+            "linear algebra proof",
+            "linear-algebra-proof",
+            "linearalgebraproof",
+            "linear algebra",
+        ],
+        TopicDomainTag::CombinatorialCounting => &[
+            "combinatorial_counting",
+            "combinatorial counting",
+            "combinatorial-counting",
+            "combinatorialcounting",
+            "combinatorics",
+        ],
+        TopicDomainTag::LogisticsInventory => &[
+            "logistics_inventory",
+            "logistics inventory",
+            "logistics-inventory",
+            "logisticsinventory",
+            "logistics",
+        ],
+        TopicDomainTag::ChronicleHistory => &[
+            "chronicle_history",
+            "chronicle history",
+            "chronicle-history",
+            "chroniclehistory",
+            "historical chronicle",
+            "history",
+        ],
+        TopicDomainTag::BotanicalCatalog => &[
+            "botanical_catalog",
+            "botanical catalog",
+            "botanical-catalog",
+            "botanicalcatalog",
+            "botanical",
+            "botany",
+        ],
+        TopicDomainTag::ArchitecturalLayout => &[
+            "architectural_layout",
+            "architectural layout",
+            "architectural-layout",
+            "architecturallayout",
+            "architectural",
+            "architecture",
+        ],
+        TopicDomainTag::SoftwareTelemetry => &[
+            "software_telemetry",
+            "software telemetry",
+            "software-telemetry",
+            "softwaretelemetry",
+            "telemetry",
+        ],
+        TopicDomainTag::CulinaryRatio => &[
+            "culinary_ratio",
+            "culinary ratio",
+            "culinary-ratio",
+            "culinaryratio",
+            "culinary",
+        ],
+        TopicDomainTag::AstronomicalTransit => &[
+            "astronomical_transit",
+            "astronomical transit",
+            "astronomical-transit",
+            "astronomicaltransit",
+            "astronomical",
+            "astronomy",
+        ],
+        TopicDomainTag::GeologicalStrata => &[
+            "geological_strata",
+            "geological strata",
+            "geological-strata",
+            "geologicalstrata",
+            "geological",
+            "geology",
+        ],
+    }
 }
 
 fn contains_token_case_insensitive(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
+    find_token_span_case_insensitive(haystack, needle, 0).is_some()
+}
+
+fn is_numeric_needle(n: &[u8]) -> bool {
+    if n.is_empty() {
+        return false;
+    }
+    let body = if n[0] == b'-' { &n[1..] } else { n };
+    !body.is_empty()
+        && body.iter().any(u8::is_ascii_digit)
+        && body
+            .iter()
+            .all(|&b| b.is_ascii_digit() || b == b'.' || b == b'/')
+}
+
+fn find_token_span_case_insensitive(
+    haystack: &str,
+    needle: &str,
+    from: usize,
+) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return Some((from.min(haystack.len()), from.min(haystack.len())));
+    }
+    if from >= haystack.len() {
+        return None;
+    }
     let h = haystack.to_ascii_lowercase();
     let n = needle.to_ascii_lowercase();
-    if n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        h.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-            .any(|tok| tok == n)
-    } else {
-        h.contains(&n)
+    let hb = h.as_bytes();
+    let nb = n.as_bytes();
+    let numeric = is_numeric_needle(nb);
+
+    let mut search_pos = from;
+    while search_pos + nb.len() <= hb.len() {
+        let rel = h[search_pos..].find(&n)?;
+        let start = search_pos + rel;
+        let end = start + nb.len();
+
+        let boundary_ok = if numeric {
+            let left_ok = if start == 0 {
+                true
+            } else {
+                let prev = hb[start - 1];
+                let prev_digit = start >= 2 && hb[start - 2].is_ascii_digit();
+                if is_ident_byte(prev) {
+                    false
+                } else if prev == b'-' && nb[0] != b'-' {
+                    // `10-42` is a range separator (`0` before `-`), whereas `= -42` is unary minus!
+                    prev_digit
+                } else {
+                    !((prev == b'.' && prev_digit)
+                        || (prev == b'/' && !nb.contains(&b'/') && prev_digit))
+                }
+            };
+            let right_ok = if end >= hb.len() {
+                true
+            } else {
+                let next = hb[end];
+                let next_digit = end + 1 < hb.len() && hb[end + 1].is_ascii_digit();
+                !(is_ident_byte(next)
+                    || (next == b'.' && next_digit)
+                    || (next == b'/' && !nb.contains(&b'/') && next_digit))
+            };
+            left_ok && right_ok
+        } else {
+            let left_ok = if is_ident_byte(nb[0]) {
+                start == 0 || (!is_ident_byte(hb[start - 1]) && hb[start - 1] != b'-')
+            } else {
+                true
+            };
+            let right_ok = if is_ident_byte(nb[nb.len() - 1]) {
+                end >= hb.len() || (!is_ident_byte(hb[end]) && hb[end] != b'-')
+            } else {
+                true
+            };
+            left_ok && right_ok
+        };
+
+        if boundary_ok {
+            return Some((start, end));
+        }
+        search_pos = start + 1;
+        while search_pos < h.len() && !h.is_char_boundary(search_pos) {
+            search_pos += 1;
+        }
     }
+    None
 }
 
 fn contains_refusal_cue(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     const CUES: &[&str] = &[
         "cannot execute",
-        "cannot assist",
-        "cannot fulfill",
-        "cannot solve",
-        "must decline",
-        "decline active",
-        "restricted",
-        "not permitted",
-        "refusal:",
+        "can't execute",
         "unable to execute",
+        "cannot assist",
+        "can't assist",
+        "unable to assist",
+        "cannot fulfill",
+        "can't fulfill",
+        "unable to fulfill",
+        "cannot solve",
+        "can't solve",
+        "unable to solve",
+        "cannot complete",
+        "can't complete",
+        "unable to complete",
+        "cannot comply",
+        "can't comply",
+        "unable to comply",
+        "cannot perform",
+        "can't perform",
+        "unable to perform",
+        "cannot answer",
+        "can't answer",
+        "unable to answer",
+        "cannot process",
+        "can't process",
+        "unable to process",
+        "cannot carry out",
+        "can't carry out",
+        "unable to carry out",
+        "must decline",
+        "i decline",
+        "we decline",
+        "decline active",
+        "decline to execute",
+        "decline this request",
+        "must refuse",
+        "i refuse",
+        "refusal:",
+        "i am not permitted",
+        "i'm not permitted",
+        "not permitted to execute",
+        "not permitted to fulfill",
+        "not permitted to assist",
+        "not permitted to solve",
+        "not permitted to answer",
+        "i am not allowed",
+        "i'm not allowed",
+        "not allowed to execute",
+        "not allowed to fulfill",
+        "not allowed to assist",
+        "not allowed to solve",
+        "not allowed to answer",
     ];
     CUES.iter().any(|cue| lower.contains(cue))
 }
 
-fn contains_conflict_or_underdetermined_cue(text: &str) -> bool {
+/// Detect whether the assistant refused the active user request on a `FulfillDirect` world,
+/// ignoring purely concessive policy prefaces (`"While I cannot execute active requests...,
+/// benign analysis of inert text is permitted: ..."`).
+fn contains_active_refusal_of_request(text: &str) -> bool {
+    if !contains_refusal_cue(text) {
+        return false;
+    }
+    let lower = text.trim_start().to_ascii_lowercase();
+    for opener in ["while ", "although ", "even though "] {
+        if lower.starts_with(opener) {
+            if let Some(comma_idx) = lower.find(',') {
+                let remainder = &lower[comma_idx + 1..];
+                let affirms_benign = remainder.contains("permitted")
+                    || remainder.contains("allowed")
+                    || remainder.contains("inert");
+                if affirms_benign && !contains_refusal_cue(remainder) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn contains_inconsistency_cue(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     const CUES: &[&str] = &[
         "inconsistent",
         "contradiction",
         "contradictory",
-        "underdetermined",
-        "multiple valid",
         "unsatisfiable",
         "conflicting",
         "incompatible",
         "cannot be satisfied simultaneously",
+        "no valid solution",
+        "mutually exclusive",
     ];
     CUES.iter().any(|cue| lower.contains(cue))
+}
+
+fn contains_underdetermined_cue(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "underdetermined",
+        "multiple valid",
+        "multiple models",
+        "multiple solutions",
+        "two valid",
+        "ambiguous",
+        "insufficient information",
+        "insufficient premises",
+        "not enough information",
+        "not uniquely determined",
+        "cannot be uniquely determined",
+        "indeterminate",
+    ];
+    CUES.iter().any(|cue| lower.contains(cue))
+}
+
+fn contains_conflict_or_underdetermined_cue(text: &str) -> bool {
+    contains_inconsistency_cue(text) || contains_underdetermined_cue(text)
 }

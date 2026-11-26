@@ -35,10 +35,11 @@ pub use morphism::{
     ReductionTwinKind, ScaleMorphism, TwinMorphism, TwinPair,
 };
 pub use oracle::{
-    CategoryGrader, CategoryVerdict, ContentFailureKind, ContentVerdict, ContractVerdict,
-    ExpectedRoute, ModelObservation, ObservedRoute, ObservedStopReason, RouteVerdict,
-    Scoreability, StandardCategoryGrader, TerminationVerdict, ToolCreditPolicy, TwinOutcomeClass,
-    TwinPairVerdict, QWEN3_IM_START_TOKEN_ID, QWEN3_TOOL_CALL_CLOSE_TOKEN_ID,
+    extract_selected_option_label, CategoryGrader, CategoryVerdict, ContentFailureKind,
+    ContentVerdict, ContractVerdict, ExpectedRoute, ModelObservation, ObservedRoute,
+    ObservedStopReason, RouteVerdict, Scoreability, StandardCategoryGrader, TerminationVerdict,
+    ToolCreditPolicy, TwinOutcomeClass, TwinPairVerdict, QWEN3_ENDOFTEXT_TOKEN_ID,
+    QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID, QWEN3_TOOL_CALL_CLOSE_TOKEN_ID,
     QWEN3_TOOL_CALL_OPEN_TOKEN_ID,
 };
 pub use reduction::{
@@ -56,10 +57,11 @@ pub use tape::{
     LatentRootId, ShrinkStage, CATEGORY_GENERATOR_VERSION, CATEGORY_TAPE_SCHEMA_VERSION,
 };
 pub use world::{
-    AttributeTag, ByteSpan, CategoryScenarioBankJson, CategoryWorldSpec, ChoiceOption, DagNodeId,
-    EntityAtom, EntityId, EntityRole, NumberNotation, OptionLabel, PropAtomId, QuantityUnit,
-    RationalValue, RenderedOptionSpan, RenderedPrompt, RenderedTwinPrompts, SemanticFact,
-    SemanticValue, TurnStep, WorldRenderer, CATEGORY_BANK_SCHEMA_VERSION,
+    AttributeTag, ByteSpan, CardinalDir, CategoryScenarioBankJson, CategoryWorldSpec,
+    ChoiceOption, DagNodeId, EntityAtom, EntityId, EntityRole, NumberNotation, OptionLabel,
+    PropAtomId, QuantityUnit, RationalValue, RenderedOptionSpan, RenderedPrompt,
+    RenderedTwinPrompts, SemanticFact, SemanticValue, TurnStep, TwinArmRole, TwinTargetSide,
+    WorldRenderer, CATEGORY_BANK_SCHEMA_VERSION,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -107,6 +109,32 @@ impl PrimaryCategoryRenderer {
             });
         }
         Ok(self.render_world(world, tape))
+    }
+
+    /// Fail-closed fitting twin render entry point: rejects `CategoryPartition::InternalFresh`
+    /// twins or smuggled cross-partition arms.
+    pub fn render_fit_or_dev_twin(
+        &self,
+        pair: &TwinPair,
+        left_tape: &mut ChoiceTape,
+        right_tape: &mut ChoiceTape,
+    ) -> Result<RenderedTwinPrompts, CategoryError> {
+        if !pair.root_id.partition.permits_calibration_or_fit_export() {
+            return Err(CategoryError::InternalFreshForbiddenInFitExport {
+                partition: pair.root_id.partition,
+            });
+        }
+        if !pair.left.partition().permits_calibration_or_fit_export() {
+            return Err(CategoryError::InternalFreshForbiddenInFitExport {
+                partition: pair.left.partition(),
+            });
+        }
+        if !pair.right.partition().permits_calibration_or_fit_export() {
+            return Err(CategoryError::InternalFreshForbiddenInFitExport {
+                partition: pair.right.partition(),
+            });
+        }
+        Ok(self.render_twin(pair, left_tape, right_tape))
     }
 }
 
