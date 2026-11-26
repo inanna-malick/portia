@@ -695,15 +695,26 @@ fn test_1_live_qwen3_runtime_metadata_and_measured_worker_hello_r2_19() {
         .validate()
         .expect("MeasuredWorkerHello::validate must succeed");
 
+    let (expected_raw_cfg_sha, expected_framed_tok_sha) =
+        portia_compiler::model_identity::compute_raw_config_and_tokenizer_digests(
+            &env.checkpoint_dir,
+        )
+        .expect("compute_raw_config_and_tokenizer_digests");
+
     assert_eq!(startup_hello.canonical_model_family, SYNTH_MODEL_FAMILY);
     assert_eq!(
+        worker.provenance.compatibility_key.as_ref(),
+        Some(&expected_compat),
+        "worker RuntimeProvenance.compatibility_key must match compute_snapshot_compatibility_key"
+    );
+    assert_eq!(
         startup_hello.config_sha256,
-        expected_compat.checkpoint_config_sha256(),
-        "MeasuredWorkerHello.config_sha256 must match config.json SHA-256"
+        expected_raw_cfg_sha,
+        "MeasuredWorkerHello.config_sha256 must match raw config.json SHA-256"
     );
     assert_eq!(
         startup_hello.tokenizer_sha256,
-        expected_compat.tokenizer_sha256(),
+        expected_framed_tok_sha,
         "MeasuredWorkerHello.tokenizer_sha256 must match framed multi-file tokenizer SHA-256"
     );
     assert_ne!(
