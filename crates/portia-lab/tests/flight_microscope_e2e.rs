@@ -2756,29 +2756,40 @@ async fn flight_start_and_fork_over_linked_git_worktree_preserve_host_worktree_i
         "X = 10\n"
     );
 
-    // Attempting to `fork` again into a non-empty `branch_dir/workspace` MUST fail closed!
-    let nonempty_branch_dir = tmp.path().join("nonempty_branch");
-    std::fs::create_dir_all(nonempty_branch_dir.join("workspace")).unwrap();
-    std::fs::write(
-        nonempty_branch_dir.join("workspace/existing.txt"),
-        "do not clobber\n",
-    )
-    .unwrap();
-    assert!(
-        fork_flight_branch_at_turn(
+    let original_child_state =
+        std::fs::read(fork_rec.branch_run_dir.join("flight_state.json")).unwrap();
+    let nonempty_branch_dir = tmp.path().join("previous-capture");
+    let generation_dir = nonempty_branch_dir.join("bundle/generations/gen_previous");
+    std::fs::create_dir_all(&generation_dir).unwrap();
+    let tensor = generation_dir.join("states.safetensors");
+    std::fs::write(&tensor, b"previously published states").unwrap();
+    std::fs::hard_link(&tensor, nonempty_branch_dir.join("bundle/states.safetensors")).unwrap();
+
+    let slot_events = worker.slot_events.clone();
+    for dest in [&fork_rec.branch_run_dir, &nonempty_branch_dir] {
+        let err = fork_flight_branch_at_turn(
             &mut session.state,
             &FlightTurnSelector::GlobalStep(GlobalStep::new(0)),
             Some("wt-child-collision"),
-            Some(&nonempty_branch_dir),
+            Some(dest),
             Some(&mut worker),
         )
         .await
-        .is_err(),
-        "fork_flight_branch_at_turn into non-empty workspace must fail closed"
-    );
+        .expect_err("occupied branch directory");
+        assert!(
+            matches!(err, portia_lab::GymError::Io(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+    }
+    assert_eq!(worker.slot_events, slot_events);
+    assert_eq!(session.state.branches.len(), 1);
     assert_eq!(
-        std::fs::read_to_string(nonempty_branch_dir.join("workspace/existing.txt")).unwrap(),
-        "do not clobber\n"
+        std::fs::read(&tensor).unwrap(),
+        b"previously published states"
+    );
+    assert!(!nonempty_branch_dir.join("workspace").exists());
+    assert_eq!(
+        std::fs::read(fork_rec.branch_run_dir.join("flight_state.json")).unwrap(),
+        original_child_state,
     );
 
     let _pkt = stop_flight_session(&mut session.state, None, Some(&mut worker), true, None, None)
