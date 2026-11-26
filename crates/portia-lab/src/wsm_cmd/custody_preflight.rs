@@ -229,47 +229,13 @@ fn resolve_wsm_git_head(wsm_repo_dir: &Path) -> Result<String> {
         }
         bail!("invalid .git file pointer at {}", dot_git.display());
     }
-    if wsm_repo_dir.join("HEAD").is_file() {
+    if wsm_repo_dir.join("HEAD").is_file() && wsm_repo_dir.join("objects").is_dir() {
         return resolve_gitdir_head_hex(wsm_repo_dir);
     }
-    compute_untracked_wsm_script_tree_digest(wsm_repo_dir)
-}
-
-fn compute_untracked_wsm_script_tree_digest(wsm_repo_dir: &Path) -> Result<String> {
-    let mut hasher = Sha256::new();
-    hasher.update(b"portia-wsm-script-tree-v1\0");
-    let mut scripts: Vec<(String, PathBuf)> = Vec::new();
-    for entry in WalkDir::new(wsm_repo_dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            name != "data" && name != "results" && name != "out" && name != "__pycache__"
-        })
-    {
-        let entry = entry?;
-        if entry.file_type().is_file() {
-            let ext = entry.path().extension().and_then(|s| s.to_str()).unwrap_or("");
-            if matches!(ext, "py" | "sh" | "md") {
-                let rel = entry
-                    .path()
-                    .strip_prefix(wsm_repo_dir)
-                    .unwrap_or(entry.path())
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                scripts.push((rel, entry.into_path()));
-            }
-        }
-    }
-    scripts.sort_by(|a, b| a.0.cmp(&b.0));
-    for (rel, path) in &scripts {
-        let (len, digest) = hash_file_stream_sha256(path)?;
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(len.to_le_bytes());
-        hasher.update(digest);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    bail!(
+        "wsm_repo_dir {} is not a git repository (missing .git)",
+        wsm_repo_dir.display()
+    )
 }
 
 fn hash_file_stream_sha256(path: &Path) -> Result<(u64, [u8; 32])> {
