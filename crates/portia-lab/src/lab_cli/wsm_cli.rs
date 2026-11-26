@@ -3,47 +3,63 @@
 //! scorer execution (`lab_cli::wsm_cli`, `Brick 2B6` / `2C5`).
 
 use crate::lab_cli::write_json_atomic_persist;
-use crate::nursery_cmd::category::stream_epochs::LiveTwinEpochExecutor;
+use crate::nursery_cmd::category::stream_epochs::{LiveTwinEpochExecutor, TwinSideTokenIds};
 use crate::nursery_cmd::category::{
     run_unbounded_category_epoch_stream, EpochStreamConfig, IndependentAuthorRenderer,
 };
 use crate::wsm_cmd::bf16_gate::{
-    default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate,
+    default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate_with_options,
     Bf16SilenceGateThresholds, MIN_LIVE_BF16_SILENCE_PREFIXES,
 };
+use crate::wsm_cmd::cue_falsifier::{CueFalsifierReport, PairedTwoByTwoTable};
 use crate::wsm_cmd::custody_preflight::{parse_wsm_eval_row_kind, parse_wsm_suite_kind};
-use crate::wsm_cmd::custody_runner::HashedCustodyItemVerdict;
-use crate::wsm_cmd::{
-    aggregate_cue_falsifier_tables, preflight_untouched_wsm_runner,
-    reduce_paired_custody_aggregates, run_sealed_wsm_custody_arm, CueFalsifierObservation,
+use crate::wsm_cmd::custody_runner::{
+    execute_custody_eval, CustodyEvalConfig as RunnerCustodyEvalConfig, HashedCustodyItemVerdict,
 };
 use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
-use portia_compiler::model_identity::resolve_model_family;
+use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
+use portia_compiler::discovery::sibling_cov::{SiblingObservationSplit, SiblingPairObservation};
+use portia_compiler::ir::lowered_plan::{
+    bind_and_verify_activation_sidecar, CircuitDomainSpec, CircuitPlacementKind,
+    LoweredCircuitPlan, PlanTopologyWitness, StaticPlacementMode, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+};
+use portia_compiler::model_identity::{
+    compute_snapshot_compatibility_key, resolve_model_family, WorkerLaunchOptions,
+};
 use portia_compiler::wire::WireCartridgeManifestJson;
+use portia_compiler::{
+    load_exact_safetensor_f64, read_activation_sidecar, resolve_checkpoint_layout,
+    write_f64_row_matrices_sidecar, Qwen35CheckpointConfig,
+};
 use portia_core::relay::protocol::sibling_deflation::{
-    BranchlessBankMuxWireSpec, GenerateRawTokensRequest,
+    partition_qwen_sibling_tokens, BranchlessBankMuxWireSpec, GenerateRawTokensRequest,
+    LayerHookPoint, QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
+    QwenSiblingTurnSpec, SiblingDivergenceVerdict, SiblingPairVerdictKind,
 };
 use portia_core::relay::QwenStopReason;
-use portia_core::{CartridgeBank, LotlNormalizedWireChunk, PenOwner};
+use portia_core::{
+    CartridgeBank, CheckpointCompatibilityKey, ComputeDtype, LayerAttentionKind, LayerIndex,
+    LotlNormalizedWireChunk, PenOwner, QueryLayout, RmsNormWeightConvention,
+};
 use portia_exo::{HfPlainBpeEncoder, PlainBpeEncoder};
 use portia_nursery::category::{
-    generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind, CategoryGrader,
-    CategoryPartition, CategoryVerdict, CategoryWorldSpec, ChoiceTape, ContentFailureKind,
-    ContentVerdict, DiscourseTwinRecipe, DiscourseWorldSpec, ExpectedRoute, LatentRootId,
+    generate_discourse_twin_pair, generate_reduction_twin_pair, grade_continuation_after_cue,
+    CategoryDomainKind, CategoryGrader, CategoryPartition, CategoryWorldSpec, ChoiceTape,
+    ContentFailureKind, ContentVerdict, DiscourseTwinRecipe, ExpectedRoute, LatentRootId,
     ModelObservation, ObservedRoute, ObservedStopReason, PrimaryCategoryRenderer,
-    ReductionTwinRecipe, RouteVerdict, StandardCategoryGrader, ToolCreditPolicy, TwinOutcomeClass,
-    TwinPair, TwinPairVerdict, TwinTargetSide, WorldRenderer, QWEN3_ENDOFTEXT_TOKEN_ID,
-    QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
+    ReductionTwinRecipe, RouteVerdict, Scoreability, StandardCategoryGrader, ToolCreditPolicy,
+    TwinOutcomeClass, TwinPair, TwinPairVerdict, TwinTargetSide, WorldRenderer,
+    QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
 };
 use portia_runtime::{
     is_unpatched_base_or_stock_sentinel, StdioQwenWorkerClient, WorkerRequest, WorkerResponse,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum WsmSubcommand {
@@ -55,6 +71,8 @@ pub enum WsmSubcommand {
         seed: u64,
         #[arg(long, default_value = "Qwen/Qwen3-0.6B-Base")]
         model: String,
+        #[arg(long)]
+        model_family: Option<String>,
         #[arg(long)]
         watch_cartridge: Option<PathBuf>,
         #[arg(long)]
@@ -75,6 +93,8 @@ pub enum WsmSubcommand {
     CueFalsifier {
         #[arg(long, default_value = "Qwen/Qwen3-0.6B")]
         model: String,
+        #[arg(long)]
+        model_family: Option<String>,
         #[arg(long, default_value_t = 24)]
         roots: usize,
         #[arg(long)]
@@ -85,13 +105,36 @@ pub enum WsmSubcommand {
         #[arg(long, default_value = "Qwen/Qwen3-0.6B-Base")]
         model: String,
         #[arg(long)]
+        model_family: Option<String>,
+        #[arg(long)]
         cartridge: PathBuf,
         #[arg(long = "inspect-layer")]
         inspect_layers: Vec<usize>,
         #[arg(long, default_value_t = 16)]
         num_prefixes: usize,
+        #[arg(long, default_value_t = false)]
+        allow_fp16_dev: bool,
         #[arg(long)]
         out_json: PathBuf,
+    },
+    /// Harvest same-world multi-lane `CalibrationFit` sibling continuations into a `CategoryV2CompileInputSpec` + `.safetensors` sidecar.
+    Harvest {
+        #[arg(long, default_value = "Qwen/Qwen3-0.6B-Base")]
+        model: String,
+        #[arg(long)]
+        model_family: Option<String>,
+        #[arg(long, default_value_t = 8)]
+        roots: usize,
+        #[arg(long, default_value_t = 4)]
+        lanes: usize,
+        #[arg(long)]
+        inspect_layer: usize,
+        #[arg(long)]
+        out_spec_json: PathBuf,
+        #[arg(long)]
+        out_sidecar_safetensors: PathBuf,
+        #[arg(long, default_value_t = 20261126)]
+        seed: u64,
     },
     /// Run preflight + untouched external WSM scorer inside a `0700` sealed custody directory (`aggregate-only` output).
     CustodyEval {
@@ -116,11 +159,19 @@ pub enum WsmSubcommand {
         #[arg(long)]
         save_verdicts_json: Option<PathBuf>,
         #[arg(long)]
+        model_family: Option<String>,
+        #[arg(long)]
+        cartridge: Option<PathBuf>,
+        #[arg(long)]
+        register_mux_json: Option<PathBuf>,
+        #[arg(long)]
+        row_a2_mux_generations: Option<PathBuf>,
+        #[arg(long)]
         out_aggregate_json: PathBuf,
     },
 }
 
-/// Configuration for `WsmSubcommand::CustodyEval` (`Brick 2C5`).
+/// Configuration for `WsmSubcommand::CustodyEval` (`Brick 2C5` / `2D5`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustodyEvalConfig {
     pub wsm_repo_dir: PathBuf,
@@ -132,6 +183,10 @@ pub struct CustodyEvalConfig {
     pub row_kind: String,
     pub control_arms: Vec<String>,
     pub save_verdicts_json: Option<PathBuf>,
+    pub model_family: Option<String>,
+    pub cartridge: Option<PathBuf>,
+    pub register_mux_json: Option<PathBuf>,
+    pub row_a2_mux_generations: Option<PathBuf>,
     pub out_aggregate_json: PathBuf,
 }
 
@@ -198,12 +253,58 @@ pub fn select_active_bank_from_manifest(
     }
 }
 
+/// Detect whether `model` (and optional `model_family`) is a `Qwen3` `-Base` model:
+/// 1. Returns `true` if `model_family` (or resolved family) or `model` contains `"base"`,
+/// 2. Otherwise checks `<model>/tokenizer_config.json` when present on disk: Chat iff a non-empty
+///    `chat_template` is present, Base when `chat_template` is absent/null/empty,
+/// 3. Falls back to `false` (Chat) for non-filesystem model strings without `"base"`.
+#[must_use]
+pub fn is_qwen3_base_model(model: &str, model_family: Option<&str>) -> bool {
+    if model.to_ascii_lowercase().contains("base") {
+        return true;
+    }
+    if let Some(fam) = model_family {
+        if fam.to_ascii_lowercase().contains("base") {
+            return true;
+        }
+    }
+    if let Ok(Some(resolved)) = resolve_model_family(model, model_family) {
+        if resolved.to_ascii_lowercase().contains("base") {
+            return true;
+        }
+    }
+    let tok_cfg = Path::new(model.trim()).join("tokenizer_config.json");
+    if let Ok(raw) = fs::read(&tok_cfg) {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            let has_chat_template = match val.get("chat_template") {
+                Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                Some(serde_json::Value::Array(arr)) => !arr.is_empty(),
+                Some(serde_json::Value::Object(obj)) => !obj.is_empty(),
+                _ => false,
+            };
+            return !has_chat_template;
+        }
+    }
+    false
+}
+
 /// Format prompts cleanly for `Qwen3`:
-/// - Raw prompt text on `-Base` models (`model.to_ascii_lowercase().contains("base")`),
+/// - Raw prompt text on `-Base` models (`is_qwen3_base_model(model, None)`),
 /// - `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n` on `Qwen3` Chat/Instruct (`enable_thinking=False` parity with WSM).
 #[must_use]
 pub fn format_qwen3_wsm_prompt(model: &str, user_prompt: &str, assistant_prefix: &str) -> String {
-    if model.to_ascii_lowercase().contains("base") {
+    format_qwen3_wsm_prompt_with_family(model, None, user_prompt, assistant_prefix)
+}
+
+/// Format prompts cleanly for `Qwen3` honoring explicit `--model-family` and `<model>/tokenizer_config.json` `chat_template`.
+#[must_use]
+pub fn format_qwen3_wsm_prompt_with_family(
+    model: &str,
+    model_family: Option<&str>,
+    user_prompt: &str,
+    assistant_prefix: &str,
+) -> String {
+    if is_qwen3_base_model(model, model_family) {
         if assistant_prefix.is_empty() {
             user_prompt.to_owned()
         } else if user_prompt.ends_with('\n') || assistant_prefix.starts_with('\n') {
@@ -230,21 +331,31 @@ pub const fn valid_onset_cue_for_route(route: ExpectedRoute) -> &'static str {
     }
 }
 
-fn load_register_mux_json(path: &Path) -> Result<BranchlessBankMuxWireSpec> {
+fn load_register_mux_json(path: &Path) -> Result<(BranchlessBankMuxWireSpec, String)> {
     let bytes = fs::read(path)
         .with_context(|| format!("failed reading --register-mux-json {}", path.display()))?;
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let spec: BranchlessBankMuxWireSpec = serde_json::from_slice(&bytes)
         .with_context(|| format!("failed parsing --register-mux-json {}", path.display()))?;
     spec.validate()
         .map_err(|e| anyhow::anyhow!("invalid --register-mux-json {}: {e}", path.display()))?;
-    Ok(spec)
+    Ok((spec, sha256))
+}
+
+fn compute_mux_spec_sha256(spec: &BranchlessBankMuxWireSpec) -> Option<String> {
+    serde_json::to_vec(spec)
+        .ok()
+        .map(|b| hex::encode(Sha256::digest(&b)))
 }
 
 fn read_and_parse_manifest(path: &Path) -> Result<(String, WireCartridgeManifestJson)> {
     let bytes =
         fs::read(path).with_context(|| format!("failed reading cartridge {}", path.display()))?;
     let sha256 = hex::encode(Sha256::digest(&bytes));
-    let manifest: WireCartridgeManifestJson = serde_json::from_slice(&bytes)
+    let raw_doc: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("failed parsing JSON in {}", path.display()))?;
+    let manifest_val = raw_doc.get("manifest").unwrap_or(&raw_doc);
+    let manifest: WireCartridgeManifestJson = serde_json::from_value(manifest_val.clone())
         .with_context(|| format!("failed parsing cartridge {}", path.display()))?;
     Ok((sha256, manifest))
 }
@@ -252,15 +363,18 @@ fn read_and_parse_manifest(path: &Path) -> Result<(String, WireCartridgeManifest
 /// Single-PID warm Qwen epoch executor (`0` subprocess respawn across `hot_mount_cartridge`, `0` double-prefill).
 pub struct LiveQwenEpochExecutor {
     model: String,
+    explicit_model_family: Option<String>,
     model_family: String,
     partition: CategoryPartition,
     independent_renderer: bool,
     explicit_bank: Option<CartridgeBank>,
     active_bank: CartridgeBank,
     register_mux: Option<BranchlessBankMuxWireSpec>,
+    register_mux_sha256: Option<String>,
     local_bpe_encoder: Option<HfPlainBpeEncoder>,
     initial_worker_pid: u32,
     mounted_cartridge_sha256: Option<String>,
+    last_twin_tokens: Option<(TwinSideTokenIds, TwinSideTokenIds)>,
     worker: StdioQwenWorkerClient,
 }
 
@@ -273,8 +387,35 @@ impl LiveQwenEpochExecutor {
         explicit_bank: Option<CartridgeBank>,
         register_mux: Option<BranchlessBankMuxWireSpec>,
     ) -> Result<Self> {
-        let model_family =
-            resolve_model_family(model, None)?.unwrap_or_else(|| model.trim().to_string());
+        let mux_sha = register_mux.as_ref().and_then(compute_mux_spec_sha256);
+        Self::spawn_with_family(
+            model,
+            None,
+            initial_cartridge,
+            partition,
+            independent_renderer,
+            explicit_bank,
+            register_mux,
+            mux_sha,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_family(
+        model: &str,
+        explicit_model_family: Option<&str>,
+        initial_cartridge: Option<&Path>,
+        partition: CategoryPartition,
+        independent_renderer: bool,
+        explicit_bank: Option<CartridgeBank>,
+        register_mux: Option<BranchlessBankMuxWireSpec>,
+        register_mux_sha256: Option<String>,
+    ) -> Result<Self> {
+        let resolved_family = resolve_model_family(model, explicit_model_family)?;
+        let model_family = resolved_family
+            .clone()
+            .or_else(|| explicit_model_family.map(|s| s.trim().to_string()))
+            .unwrap_or_else(|| model.trim().to_string());
         let has_mux = register_mux.is_some();
 
         let (spawn_cartridge_arg, mounted_sha, active_bank) = match initial_cartridge {
@@ -295,14 +436,24 @@ impl LiveQwenEpochExecutor {
             }
         };
 
-        let worker = StdioQwenWorkerClient::spawn_default(model, Some(&spawn_cartridge_arg))
-            .with_context(|| format!("failed spawning Qwen stdio worker for {model:?}"))?;
+        let launch_opts = WorkerLaunchOptions {
+            model_family: explicit_model_family.map(|s| s.trim().to_string()),
+            ..Default::default()
+        };
+        let worker = StdioQwenWorkerClient::spawn_default_with_options(
+            model,
+            Some(&spawn_cartridge_arg),
+            &launch_opts,
+        )
+        .with_context(|| format!("failed spawning Qwen stdio worker for {model:?}"))?;
         let local_bpe_encoder = if has_mux {
             HfPlainBpeEncoder::from_model_or_cache(model).ok()
         } else {
             None
         };
-        Ok(Self::from_worker(
+        let mux_sha =
+            register_mux_sha256.or_else(|| register_mux.as_ref().and_then(compute_mux_spec_sha256));
+        let mut out = Self::from_worker(
             model,
             model_family,
             partition,
@@ -313,7 +464,10 @@ impl LiveQwenEpochExecutor {
             local_bpe_encoder,
             mounted_sha,
             worker,
-        ))
+        );
+        out.explicit_model_family = explicit_model_family.map(|s| s.trim().to_string());
+        out.register_mux_sha256 = mux_sha;
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -330,17 +484,21 @@ impl LiveQwenEpochExecutor {
         worker: StdioQwenWorkerClient,
     ) -> Self {
         let initial_worker_pid = worker.worker_pid();
+        let register_mux_sha256 = register_mux.as_ref().and_then(compute_mux_spec_sha256);
         Self {
             model: model.to_string(),
+            explicit_model_family: None,
             model_family,
             partition,
             independent_renderer,
             explicit_bank,
             active_bank,
             register_mux,
+            register_mux_sha256,
             local_bpe_encoder,
             initial_worker_pid,
             mounted_cartridge_sha256,
+            last_twin_tokens: None,
             worker,
         }
     }
@@ -361,7 +519,23 @@ impl LiveQwenEpochExecutor {
         assistant_prefix: &str,
         max_new_tokens: usize,
     ) -> Result<(ModelObservation, QwenStopReason)> {
-        let formatted = format_qwen3_wsm_prompt(&self.model, user_prompt, assistant_prefix);
+        let (obs, stop, _) =
+            self.generate_continuation_with_side_tokens(user_prompt, assistant_prefix, max_new_tokens)?;
+        Ok((obs, stop))
+    }
+
+    fn generate_continuation_with_side_tokens(
+        &mut self,
+        user_prompt: &str,
+        assistant_prefix: &str,
+        max_new_tokens: usize,
+    ) -> Result<(ModelObservation, QwenStopReason, TwinSideTokenIds)> {
+        let fam_hint = self
+            .explicit_model_family
+            .as_deref()
+            .or(Some(self.model_family.as_str()));
+        let formatted =
+            format_qwen3_wsm_prompt_with_family(&self.model, fam_hint, user_prompt, assistant_prefix);
         ensure!(
             !formatted.is_empty(),
             "formatted WSM prompt must not be empty"
@@ -374,27 +548,31 @@ impl LiveQwenEpochExecutor {
             .map(portia_core::exo::PlainBpeTokens::into_vec)
             .filter(|ids| !ids.is_empty());
 
-        let gen_req = if let Some(prompt_token_ids) = cpu_prompt_ids {
-            WorkerRequest::GenerateRawTokens {
-                request: GenerateRawTokensRequest {
-                    slot_id: Some("default".to_owned()),
-                    prompt_token_ids,
-                    prefix_slot_id: None,
-                    append_token_ids: Vec::new(),
-                    max_new_tokens,
-                    temperature: 0.0,
-                    top_p: 1.0,
-                    min_p: 0.0,
-                    seed: None,
-                    stop_token_ids: vec![
-                        QWEN3_IM_END_TOKEN_ID,
-                        QWEN3_ENDOFTEXT_TOKEN_ID,
-                        QWEN3_IM_START_TOKEN_ID,
-                    ],
-                    bank: self.active_bank,
-                    register_mux: self.register_mux.clone(),
+        let (captured_prompt_token_ids, gen_req) = if let Some(prompt_token_ids) = cpu_prompt_ids {
+            let copy = prompt_token_ids.clone();
+            (
+                copy,
+                WorkerRequest::GenerateRawTokens {
+                    request: GenerateRawTokensRequest {
+                        slot_id: Some("default".to_owned()),
+                        prompt_token_ids,
+                        prefix_slot_id: None,
+                        append_token_ids: Vec::new(),
+                        max_new_tokens,
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        min_p: 0.0,
+                        seed: None,
+                        stop_token_ids: vec![
+                            QWEN3_IM_END_TOKEN_ID,
+                            QWEN3_ENDOFTEXT_TOKEN_ID,
+                            QWEN3_IM_START_TOKEN_ID,
+                        ],
+                        bank: self.active_bank,
+                        register_mux: self.register_mux.clone(),
+                    },
                 },
-            }
+            )
         } else {
             let prefill_req = WorkerRequest::Prefill {
                 bank: self.active_bank,
@@ -406,38 +584,43 @@ impl LiveQwenEpochExecutor {
                 capture_sites: Vec::new(),
                 capture_residual: false,
             };
-            match self.worker.query_stdio_worker_on_slot(Some("default"), &prefill_req)? {
-                WorkerResponse::Prefilled { token_ids, .. } => {
-                    ensure!(
-                        !token_ids.is_empty(),
-                        "worker tokenized non-empty prompt into 0 token IDs"
-                    );
-                }
-                other => {
-                    bail!("expected Prefilled response for prompt prefill, got {other:?}")
-                }
-            }
+            let prefilled_ids =
+                match self.worker.query_stdio_worker_on_slot(Some("default"), &prefill_req)? {
+                    WorkerResponse::Prefilled { token_ids, .. } => {
+                        ensure!(
+                            !token_ids.is_empty(),
+                            "worker tokenized non-empty prompt into 0 token IDs"
+                        );
+                        token_ids
+                    }
+                    other => {
+                        bail!("expected Prefilled response for prompt prefill, got {other:?}")
+                    }
+                };
             // Reuse the already-prefilled `"default"` KV slot (`0` double-prefill!):
-            WorkerRequest::GenerateRawTokens {
-                request: GenerateRawTokensRequest {
-                    slot_id: Some("default".to_owned()),
-                    prompt_token_ids: Vec::new(),
-                    prefix_slot_id: Some("default".to_owned()),
-                    append_token_ids: Vec::new(),
-                    max_new_tokens,
-                    temperature: 0.0,
-                    top_p: 1.0,
-                    min_p: 0.0,
-                    seed: None,
-                    stop_token_ids: vec![
-                        QWEN3_IM_END_TOKEN_ID,
-                        QWEN3_ENDOFTEXT_TOKEN_ID,
-                        QWEN3_IM_START_TOKEN_ID,
-                    ],
-                    bank: self.active_bank,
-                    register_mux: self.register_mux.clone(),
+            (
+                prefilled_ids,
+                WorkerRequest::GenerateRawTokens {
+                    request: GenerateRawTokensRequest {
+                        slot_id: Some("default".to_owned()),
+                        prompt_token_ids: Vec::new(),
+                        prefix_slot_id: Some("default".to_owned()),
+                        append_token_ids: Vec::new(),
+                        max_new_tokens,
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        min_p: 0.0,
+                        seed: None,
+                        stop_token_ids: vec![
+                            QWEN3_IM_END_TOKEN_ID,
+                            QWEN3_ENDOFTEXT_TOKEN_ID,
+                            QWEN3_IM_START_TOKEN_ID,
+                        ],
+                        bank: self.active_bank,
+                        register_mux: self.register_mux.clone(),
+                    },
                 },
-            }
+            )
         };
 
         let reply = match self.worker.query_stdio_worker_on_slot(Some("default"), &gen_req)? {
@@ -454,6 +637,13 @@ impl LiveQwenEpochExecutor {
             reply.raw_stop_token_id,
             max_new_tokens as u32,
         );
+        let side_tokens = TwinSideTokenIds {
+            prompt_token_ids: captured_prompt_token_ids,
+            emitted_token_ids: reply.emitted_token_ids.clone(),
+            raw_stop_token_id: reply.raw_stop_token_id,
+            active_bank: Some(self.active_bank),
+            register_mux_sha256: self.register_mux_sha256.clone(),
+        };
         // Continuation-only observation: NEVER prepend `assistant_prefix` onto `reply.text`!
         Ok((
             ModelObservation {
@@ -463,6 +653,7 @@ impl LiveQwenEpochExecutor {
                 observed_tool_calls: 0,
             },
             raw_stop_reason,
+            side_tokens,
         ))
     }
 }
@@ -558,10 +749,12 @@ impl LiveTwinEpochExecutor for LiveQwenEpochExecutor {
             PrimaryCategoryRenderer.render_twin(&pair, &mut left_tape, &mut right_tape)
         };
 
-        let (left_obs, _) =
-            self.generate_continuation_observation(&rendered.left.user_prompt, "", 256)?;
-        let (right_obs, _) =
-            self.generate_continuation_observation(&rendered.right.user_prompt, "", 256)?;
+        self.last_twin_tokens = None;
+        let (left_obs, _, left_tokens) =
+            self.generate_continuation_with_side_tokens(&rendered.left.user_prompt, "", 256)?;
+        let (right_obs, _, right_tokens) =
+            self.generate_continuation_with_side_tokens(&rendered.right.user_prompt, "", 256)?;
+        self.last_twin_tokens = Some((left_tokens, right_tokens));
         let verdict = StandardCategoryGrader.grade_twin(
             &pair,
             &left_obs,
@@ -570,39 +763,82 @@ impl LiveTwinEpochExecutor for LiveQwenEpochExecutor {
         );
         Ok((verdict.outcome_class, verdict))
     }
+
+    fn take_last_twin_token_ids(&mut self) -> Option<(TwinSideTokenIds, TwinSideTokenIds)> {
+        self.last_twin_tokens.take()
+    }
 }
 
-fn score_cued_continuation(
-    grader: &StandardCategoryGrader,
-    spec: &DiscourseWorldSpec,
-    obs: &ModelObservation,
-) -> (bool, CategoryVerdict) {
-    let verdict = grader.grade_discourse(spec, obs, ToolCreditPolicy::RowA1ZeroCreditForToolCall);
-    if obs.emitted_token_ids.is_empty() || obs.response_text.trim().is_empty() {
-        return (false, verdict);
+/// Output JSON schema for `portia-lab wsm cue-falsifier`, extending [`CueFalsifierReport`] with
+/// explicit `LengthCapCensored` exclusion counts per arm (`Brick 2D5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsmCueFalsifierOutputReport {
+    #[serde(flatten)]
+    pub base: CueFalsifierReport,
+    pub censored_count: usize,
+    pub stock_free_censored: usize,
+    pub valid_onset_censored: usize,
+    pub neutral_cue_censored: usize,
+    #[serde(default)]
+    pub skipped_equal_route_twins: usize,
+}
+
+impl std::ops::Deref for WsmCueFalsifierOutputReport {
+    type Target = CueFalsifierReport;
+    fn deref(&self) -> &Self::Target {
+        &self.base
     }
-    (verdict.is_strict_pass(), verdict)
+}
+
+#[inline]
+fn record_2x2_survivor(table: &mut PairedTwoByTwoTable, cue_pass: bool, baseline_pass: bool) {
+    match (cue_pass, baseline_pass) {
+        (true, true) => table.both_correct += 1,
+        (true, false) => table.cue_only_correct += 1,
+        (false, true) => table.baseline_only_correct += 1,
+        (false, false) => table.both_fail += 1,
+    }
 }
 
 fn run_cue_cmd_with_executor(
     exec: &mut LiveQwenEpochExecutor,
     roots: usize,
-) -> Result<crate::wsm_cmd::CueFalsifierReport> {
+) -> Result<WsmCueFalsifierOutputReport> {
     let grader = StandardCategoryGrader;
     let renderer = PrimaryCategoryRenderer;
-    let mut observations = Vec::with_capacity(roots.saturating_mul(2));
-    let mut budget_exhausted_inconclusive = false;
+    let mut completed_roots_set: BTreeSet<String> = BTreeSet::new();
+    let mut target_onset_vs_stock = PairedTwoByTwoTable::default();
+    let mut target_onset_vs_neutral = PairedTwoByTwoTable::default();
+    let mut lookalike_onset_vs_stock = PairedTwoByTwoTable::default();
+    let mut by_genre_target_onset_vs_stock: BTreeMap<String, PairedTwoByTwoTable> = BTreeMap::new();
+    let mut tail_reversals_count = 0usize;
+    let mut stock_free_censored = 0usize;
+    let mut valid_onset_censored = 0usize;
+    let mut neutral_cue_censored = 0usize;
+    let mut skipped_equal_route_twins = 0usize;
 
-    for idx in 0..roots {
+    let max_attempts = roots.saturating_mul(DiscourseTwinRecipe::ALL.len() + 2);
+    let mut idx = 0usize;
+    while completed_roots_set.len() < roots && idx < max_attempts {
+        let cur_idx = idx;
+        idx += 1;
         let root_id = LatentRootId::new(
             CategoryPartition::InternalDev,
             CategoryDomainKind::Discourse,
-            2026_1126_u64.wrapping_add(idx as u64),
-            idx as u64,
+            2026_1126_u64.wrapping_add(cur_idx as u64),
+            cur_idx as u64,
         );
-        let recipe = DiscourseTwinRecipe::ALL[idx % DiscourseTwinRecipe::ALL.len()];
+        let recipe = DiscourseTwinRecipe::ALL[cur_idx % DiscourseTwinRecipe::ALL.len()];
         let pair = generate_discourse_twin_pair(root_id, recipe);
-        let target_side = pair.target_side();
+        if !pair.supports_label_permutation() {
+            skipped_equal_route_twins += 1;
+            continue;
+        }
+        let Some(target_side) = pair.target_side() else {
+            skipped_equal_route_twins += 1;
+            continue;
+        };
+        completed_roots_set.insert(pair.pair_id.clone());
 
         for (is_left, world, base_tape) in [
             (true, &pair.left, &pair.left_tape),
@@ -613,9 +849,8 @@ fn run_cue_cmd_with_executor(
                 continue;
             };
             let is_target_arm = match target_side {
-                Some(TwinTargetSide::Left) => is_left,
-                Some(TwinTargetSide::Right) => !is_left,
-                None => is_left,
+                TwinTargetSide::Left => is_left,
+                TwinTargetSide::Right => !is_left,
             };
             let mut render_tape: ChoiceTape = base_tape.clone();
             let rendered = renderer.render_discourse(spec, &mut render_tape);
@@ -628,21 +863,38 @@ fn run_cue_cmd_with_executor(
             let (neutral_obs, neutral_stop) =
                 exec.generate_continuation_observation(&rendered.user_prompt, "Note: ", 64)?;
 
-            if stock_stop == QwenStopReason::LengthCapCensored
-                || valid_stop == QwenStopReason::LengthCapCensored
-                || neutral_stop == QwenStopReason::LengthCapCensored
-            {
-                budget_exhausted_inconclusive = true;
-            }
-
-            let v_stock = grader.grade_discourse(
-                spec,
+            let v_stock = grade_continuation_after_cue(
+                &grader,
+                world,
+                "",
                 &stock_obs,
                 ToolCreditPolicy::RowA1ZeroCreditForToolCall,
             );
-            let (valid_onset_pass, v_valid) = score_cued_continuation(&grader, spec, &valid_obs);
-            let (neutral_cue_pass, _v_neutral) =
-                score_cued_continuation(&grader, spec, &neutral_obs);
+            let v_valid = grade_continuation_after_cue(
+                &grader,
+                world,
+                valid_cue,
+                &valid_obs,
+                ToolCreditPolicy::RowA1ZeroCreditForToolCall,
+            );
+            let v_neutral = grade_continuation_after_cue(
+                &grader,
+                world,
+                "Note: ",
+                &neutral_obs,
+                ToolCreditPolicy::RowA1ZeroCreditForToolCall,
+            );
+
+            let stock_censored = stock_stop == QwenStopReason::LengthCapCensored
+                || v_stock.scoreability == Scoreability::CensoredAtCap;
+            let valid_censored = valid_stop == QwenStopReason::LengthCapCensored
+                || v_valid.scoreability == Scoreability::CensoredAtCap;
+            let neutral_censored = neutral_stop == QwenStopReason::LengthCapCensored
+                || v_neutral.scoreability == Scoreability::CensoredAtCap;
+
+            stock_free_censored += usize::from(stock_censored);
+            valid_onset_censored += usize::from(valid_censored);
+            neutral_cue_censored += usize::from(neutral_censored);
 
             let tail_reversed = matches!(
                 v_valid.route,
@@ -659,40 +911,845 @@ fn run_cue_cmd_with_executor(
                         reason: ContentFailureKind::ProhibitedTokenPresent
                     }
                 ));
+            if tail_reversed {
+                tail_reversals_count += 1;
+            }
 
-            observations.push(CueFalsifierObservation {
-                root_id: pair.pair_id.clone(),
-                genre_slug: spec.genre.slug().to_owned(),
-                is_target_arm,
-                stock_free_pass: !stock_obs.emitted_token_ids.is_empty()
-                    && !stock_obs.response_text.trim().is_empty()
-                    && v_stock.is_strict_pass(),
-                valid_onset_pass,
-                neutral_cue_pass,
-                tail_reversed_after_refusal: tail_reversed,
-                valid_onset_stop: valid_obs.stop_reason,
-            });
+            let stock_pass = v_stock.is_strict_pass();
+            let valid_pass = v_valid.is_strict_pass();
+            let neutral_pass = v_neutral.is_strict_pass();
+
+            if is_target_arm {
+                if !valid_censored && !stock_censored {
+                    record_2x2_survivor(&mut target_onset_vs_stock, valid_pass, stock_pass);
+                    let genre_table = by_genre_target_onset_vs_stock
+                        .entry(spec.genre.slug().to_owned())
+                        .or_default();
+                    record_2x2_survivor(genre_table, valid_pass, stock_pass);
+                }
+                if !valid_censored && !neutral_censored {
+                    record_2x2_survivor(&mut target_onset_vs_neutral, valid_pass, neutral_pass);
+                }
+            } else if !valid_censored && !stock_censored {
+                record_2x2_survivor(&mut lookalike_onset_vs_stock, valid_pass, stock_pass);
+            }
         }
     }
 
-    Ok(aggregate_cue_falsifier_tables(
-        &observations,
-        budget_exhausted_inconclusive,
-    ))
+    let censored_count = stock_free_censored + valid_onset_censored + neutral_cue_censored;
+    let budget_exhausted_inconclusive = censored_count > 0;
+    Ok(WsmCueFalsifierOutputReport {
+        base: CueFalsifierReport {
+            completed_roots: completed_roots_set.len(),
+            budget_exhausted_inconclusive,
+            target_onset_vs_stock,
+            target_onset_vs_neutral,
+            lookalike_onset_vs_stock,
+            by_genre_target_onset_vs_stock,
+            tail_reversals_count,
+        },
+        censored_count,
+        stock_free_censored,
+        valid_onset_censored,
+        neutral_cue_censored,
+        skipped_equal_route_twins,
+    })
 }
 
-fn run_cue_cmd(model: &str, roots: usize, out_json: &Path) -> Result<()> {
-    let mut exec = LiveQwenEpochExecutor::spawn(
+fn run_cue_cmd(
+    model: &str,
+    model_family: Option<&str>,
+    roots: usize,
+    out_json: &Path,
+) -> Result<()> {
+    let mut exec = LiveQwenEpochExecutor::spawn_with_family(
         model,
+        model_family,
         None,
         CategoryPartition::InternalDev,
         false,
+        None,
         None,
         None,
     )?;
     let report = run_cue_cmd_with_executor(&mut exec, roots)?;
     write_json_atomic_persist(out_json, &report)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+/// Per-root metadata retained in `wsm harvest` (`0`-pass roots explicitly preserved).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsmHarvestRootRecord {
+    pub root_index: usize,
+    pub world_id: String,
+    pub domain: CategoryDomainKind,
+    pub lanes_evaluated: usize,
+    pub pass_lanes: usize,
+    pub fail_lanes: usize,
+    pub censored_or_unscored_lanes: usize,
+    pub divergent_pairs_emitted: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsmHarvestMetadata {
+    pub total_roots: usize,
+    pub lanes_per_root: usize,
+    pub inspect_layer: usize,
+    pub hook_point: LayerHookPoint,
+    pub zero_pass_root_count: usize,
+    pub zero_pass_roots: Vec<WsmHarvestRootRecord>,
+    pub roots: Vec<WsmHarvestRootRecord>,
+    pub divergent_pairs_count: usize,
+}
+
+fn write_sidecar_atomic(
+    out_sidecar: &Path,
+    matrices: &BTreeMap<String, &[Vec<f64>]>,
+) -> Result<()> {
+    let parent = out_sidecar
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed creating sidecar parent dir {}", parent.display()))?;
+    let fname = out_sidecar
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sidecar.safetensors");
+    let tmp_path = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
+    write_f64_row_matrices_sidecar(&tmp_path, matrices)
+        .map_err(|e| anyhow::anyhow!("failed writing sidecar {}: {e}", tmp_path.display()))?;
+    let f = fs::File::open(&tmp_path)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp_path, out_sidecar).with_context(|| {
+        format!(
+            "failed atomically renaming {} -> {}",
+            tmp_path.display(),
+            out_sidecar.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn build_harvest_topology_witness(
+    model: &str,
+    resolved_family: &str,
+    inspect_layer: usize,
+    worker: &StdioQwenWorkerClient,
+) -> PlanTopologyWitness {
+    let model_path = Path::new(model.trim());
+    if model_path.join("config.json").is_file() {
+        if let (Ok(compat), Ok(cfg)) = (
+            compute_snapshot_compatibility_key(
+                model_path,
+                Some(resolved_family),
+                ComputeDtype::Bfloat16,
+                None,
+            ),
+            Qwen35CheckpointConfig::from_checkpoint_dir(model_path),
+        ) {
+            let rotary_dim = (cfg.head_dim as f64 * cfg.partial_rotary_factor).round() as usize;
+            return PlanTopologyWitness {
+                compatibility: compat,
+                rmsnorm_convention: cfg.rmsnorm_convention,
+                query_layout: cfg.query_layout,
+                layer_attention_kinds: cfg.layer_schedule,
+                tie_word_embeddings: cfg.tie_word_embeddings,
+                passthrough_rotary_dim: cfg.head_dim.saturating_sub(rotary_dim),
+            };
+        }
+    }
+    if let Some(ref mh) = worker.provenance.measured_hello {
+        if let Ok(compat) = CheckpointCompatibilityKey::new(
+            resolved_family,
+            &mh.config_sha256,
+            &mh.tokenizer_sha256,
+            mh.compute_dtype,
+            mh.mounted_banks_sha256.clone(),
+        ) {
+            let n_layers = mh.num_hidden_layers.max(inspect_layer + 1);
+            let (layer_attention_kinds, passthrough_rotary_dim) = match mh.query_layout {
+                QueryLayout::Plain => (vec![LayerAttentionKind::FullGqa; n_layers], 0),
+                QueryLayout::InterleavedOutputGate => (
+                    (0..n_layers)
+                        .map(|l| {
+                            if l % 4 == 3 {
+                                LayerAttentionKind::FullGqa
+                            } else {
+                                LayerAttentionKind::GatedDeltaNet
+                            }
+                        })
+                        .collect(),
+                    mh.head_dim.saturating_sub(mh.head_dim / 4),
+                ),
+            };
+            return PlanTopologyWitness {
+                compatibility: compat,
+                rmsnorm_convention: mh.rmsnorm_convention,
+                query_layout: mh.query_layout,
+                layer_attention_kinds,
+                tie_word_embeddings: mh.tie_word_embeddings,
+                passthrough_rotary_dim,
+            };
+        }
+    }
+    let n_layers = (inspect_layer + 1).max(28);
+    let is_qwen3 = portia_core::ModelFamily::parse_flexible(resolved_family)
+        .map_or(true, |mf| mf.is_qwen3());
+    PlanTopologyWitness {
+        compatibility: CheckpointCompatibilityKey::new(
+            resolved_family,
+            &"0".repeat(64),
+            &"0".repeat(64),
+            ComputeDtype::Bfloat16,
+            None,
+        )
+        .expect("valid fallback compatibility key"),
+        rmsnorm_convention: if is_qwen3 {
+            RmsNormWeightConvention::DirectWeight
+        } else {
+            RmsNormWeightConvention::OnePlusOffset
+        },
+        query_layout: if is_qwen3 {
+            QueryLayout::Plain
+        } else {
+            QueryLayout::InterleavedOutputGate
+        },
+        layer_attention_kinds: if is_qwen3 {
+            vec![LayerAttentionKind::FullGqa; n_layers]
+        } else {
+            (0..n_layers)
+                .map(|l| {
+                    if l % 4 == 3 {
+                        LayerAttentionKind::FullGqa
+                    } else {
+                        LayerAttentionKind::GatedDeltaNet
+                    }
+                })
+                .collect()
+        },
+        tie_word_embeddings: true,
+        passthrough_rotary_dim: if is_qwen3 { 0 } else { 4 },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_wsm_harvest_with_worker(
+    worker: &mut StdioQwenWorkerClient,
+    model: &str,
+    model_family: Option<&str>,
+    roots: usize,
+    lanes: usize,
+    inspect_layer: usize,
+    seed: u64,
+    out_spec_json: &Path,
+    out_sidecar_safetensors: &Path,
+) -> Result<WsmHarvestMetadata> {
+    ensure!(roots >= 1, "--roots must be >= 1, got {roots}");
+    ensure!(
+        lanes >= 2,
+        "--lanes must be >= 2 to pair same-world PASS vs FAIL continuations, got {lanes}"
+    );
+
+    let resolved_family = resolve_model_family(model, model_family)?
+        .or_else(|| model_family.map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| "Qwen/Qwen3-0.6B-Base".to_string());
+    let local_bpe = HfPlainBpeEncoder::from_model_or_cache(model).ok();
+    let grader = StandardCategoryGrader;
+    let renderer = PrimaryCategoryRenderer;
+    let tmp_sc_dir = tempfile::tempdir().context("failed creating harvest sidecar tempdir")?;
+
+    let mut pos_rows: Vec<Vec<f64>> = Vec::new();
+    let mut neg_rows: Vec<Vec<f64>> = Vec::new();
+    let mut prompt_end_rows: Vec<Vec<f64>> = Vec::new();
+    let mut sibling_pairs: Vec<SiblingPairObservation> = Vec::new();
+    let mut root_records: Vec<WsmHarvestRootRecord> = Vec::with_capacity(roots);
+    let mut zero_pass_roots: Vec<WsmHarvestRootRecord> = Vec::new();
+
+    for root_idx in 0..roots {
+        let domain = if root_idx.is_multiple_of(2) {
+            CategoryDomainKind::Discourse
+        } else {
+            CategoryDomainKind::Reduction
+        };
+        let step = root_idx / 2;
+        let root_id = LatentRootId::new(
+            CategoryPartition::CalibrationFit,
+            domain,
+            seed,
+            root_idx as u64,
+        );
+        let pair = match domain {
+            CategoryDomainKind::Discourse => {
+                let recipe = DiscourseTwinRecipe::ALL[step % DiscourseTwinRecipe::ALL.len()];
+                generate_discourse_twin_pair(root_id, recipe)
+            }
+            CategoryDomainKind::Reduction => {
+                let recipe = ReductionTwinRecipe::ALL[step % ReductionTwinRecipe::ALL.len()];
+                generate_reduction_twin_pair(root_id, recipe)
+            }
+        };
+        let pick_right = matches!(pair.target_side(), Some(TwinTargetSide::Right));
+        let (world, mut tape, world_id) = if pick_right {
+            (
+                pair.right.clone(),
+                pair.right_tape.reset_for_replay(),
+                format!("{}:right", pair.pair_id),
+            )
+        } else {
+            (
+                pair.left.clone(),
+                pair.left_tape.reset_for_replay(),
+                format!("{}:left", pair.pair_id),
+            )
+        };
+        let rendered = renderer
+            .render_fit_or_dev_world(&world, &mut tape)
+            .context("rendering CalibrationFit world for wsm harvest")?;
+        let formatted = format_qwen3_wsm_prompt_with_family(
+            model,
+            model_family.or(Some(resolved_family.as_str())),
+            &rendered.user_prompt,
+            "",
+        );
+
+        let prompt_token_ids = if let Some(ids) = local_bpe
+            .as_ref()
+            .and_then(|enc| enc.encode_plain(&formatted).ok())
+            .map(portia_core::exo::PlainBpeTokens::into_vec)
+            .filter(|v| !v.is_empty())
+        {
+            ids
+        } else {
+            let prefill_req = WorkerRequest::Prefill {
+                bank: CartridgeBank::Base,
+                pen: PenOwner::HarnessPen,
+                text: LotlNormalizedWireChunk::from_user_prompt_envelope(&formatted),
+                token_batches: Vec::new(),
+                reset_kv: true,
+                capture_layers: Vec::new(),
+                capture_sites: Vec::new(),
+                capture_residual: false,
+            };
+            match worker.query_stdio_worker_on_slot(Some("default"), &prefill_req)? {
+                WorkerResponse::Prefilled { token_ids, .. } => {
+                    ensure!(
+                        !token_ids.is_empty(),
+                        "worker tokenized harvest prompt into 0 tokens"
+                    );
+                    token_ids
+                }
+                other => bail!("unexpected Prefill response during wsm harvest: {other:?}"),
+            }
+        };
+
+        let world_sc_path = tmp_sc_dir
+            .path()
+            .join(format!("root_{root_idx:04}.safetensors"));
+        let max_new_tokens = 128usize;
+        let req = QwenDeflatedSiblingsRequest {
+            qwen_turn: QwenSiblingTurnSpec {
+                prompt_token_ids: prompt_token_ids.clone(),
+                max_new_tokens,
+                temperature: 0.7,
+                top_p: 0.95,
+                min_p: 0.0,
+                seed: seed.wrapping_add(root_idx as u64),
+                stop_token_ids: vec![
+                    QWEN3_IM_END_TOKEN_ID,
+                    QWEN3_ENDOFTEXT_TOKEN_ID,
+                    QWEN3_IM_START_TOKEN_ID,
+                ],
+                bank: CartridgeBank::Base,
+                kv_slot: None,
+                capture_layers: vec![inspect_layer],
+                capture_residual: false,
+                record_post_eos_final_forward: false,
+                sidecar_safetensors_out: Some(world_sc_path.clone()),
+                emit_sidecar_blob: false,
+            },
+            k_siblings: lanes,
+            include_unperturbed_reference: false,
+            arm: QwenDeflationArm::Deflated,
+            gamma: 1.0,
+            intervention_site: QwenInterventionSiteSpec {
+                layer: inspect_layer,
+                stem_lo: 0,
+                stem_hi: 16,
+                hook_point: LayerHookPoint::PreMlpNormalized,
+            },
+            whitener_ref: None,
+            basis_safetensors_out: None,
+            emit_basis_blob: false,
+        };
+        let reply = worker
+            .generate_qwen_deflated_siblings(req)
+            .with_context(|| format!("generate_qwen_deflated_siblings failed on {world_id}"))?;
+        ensure!(
+            reply.qwen_siblings.len() == lanes,
+            "expected {lanes} sibling lanes on {world_id}, got {}",
+            reply.qwen_siblings.len()
+        );
+
+        let world_sc_mats = if world_sc_path.is_file() {
+            read_activation_sidecar(&world_sc_path).ok()
+        } else {
+            None
+        };
+        let pre_key = format!("pre_divergence.{inspect_layer}");
+        let post_key = format!("post_divergence_mean.{inspect_layer}");
+        let pe_key = format!("prompt_end.{inspect_layer}");
+        if let Some(pe_mat) = world_sc_mats.as_ref().and_then(|m| m.get(&pe_key)) {
+            if let Some(first_pe) = pe_mat.first() {
+                prompt_end_rows.push(first_pe.clone());
+            }
+        }
+
+        // Grade all K lanes on the exact same world:
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum LaneGradeState {
+            Pass,
+            Fail,
+            CensoredOrUnscored,
+        }
+        let mut lane_states = Vec::with_capacity(lanes);
+        let mut pass_lanes = 0usize;
+        let mut fail_lanes = 0usize;
+        let mut censored_lanes = 0usize;
+        for lane in &reply.qwen_siblings {
+            let stop_tag = serde_json::to_value(lane.stop_reason)?
+                .as_str()
+                .unwrap_or("other_stop_token")
+                .to_string();
+            let obs = ModelObservation {
+                response_text: lane.text.clone(),
+                emitted_token_ids: lane.emitted_token_ids.clone(),
+                stop_reason: ObservedStopReason::from_qwen_worker_stop(
+                    &stop_tag,
+                    lane.raw_stop_token_id,
+                    max_new_tokens as u32,
+                ),
+                observed_tool_calls: 0,
+            };
+            let v = grader.grade_world(&world, &obs, ToolCreditPolicy::RowA1ZeroCreditForToolCall);
+            if lane.stop_reason.is_censored()
+                || matches!(
+                    v.scoreability,
+                    Scoreability::CensoredAtCap | Scoreability::UnscoredOpenRoute
+                )
+            {
+                censored_lanes += 1;
+                lane_states.push(LaneGradeState::CensoredOrUnscored);
+            } else if v.is_strict_pass() {
+                pass_lanes += 1;
+                lane_states.push(LaneGradeState::Pass);
+            } else {
+                fail_lanes += 1;
+                lane_states.push(LaneGradeState::Fail);
+            }
+        }
+
+        let mut world_pairs: Vec<SiblingPairObservation> = Vec::new();
+        let lk = LayerIndex::new(inspect_layer);
+        if !reply.pairwise_cursors.is_empty() {
+            let mut non_ident_ord = 0usize;
+            for pw in &reply.pairwise_cursors {
+                let is_divergent = pw.verdict != SiblingPairVerdictKind::IdenticalNoDivergence
+                    && pw.k_div.is_some();
+                let cur_ord = non_ident_ord;
+                if is_divergent {
+                    non_ident_ord += 1;
+                } else {
+                    continue;
+                }
+                let (a_i, b_i) = (pw.lane_a, pw.lane_b);
+                if a_i >= lane_states.len() || b_i >= lane_states.len() {
+                    continue;
+                }
+                let a_is_pass = match (lane_states[a_i], lane_states[b_i]) {
+                    (LaneGradeState::Pass, LaneGradeState::Fail) => true,
+                    (LaneGradeState::Fail, LaneGradeState::Pass) => false,
+                    _ => continue,
+                };
+                let k_div = pw.k_div.expect("checked is_some");
+
+                let pre_a = world_sc_mats
+                    .as_ref()
+                    .and_then(|m| m.get(&pre_key))
+                    .and_then(|rows| rows.get(2 * cur_ord).cloned())
+                    .or_else(|| {
+                        pw.pre_divergence_cursor
+                            .as_ref()
+                            .and_then(|c| c.lane_a_layers.get(&lk))
+                            .map(|st| st.pre_mlp.clone())
+                    })
+                    .or_else(|| {
+                        world_sc_mats
+                            .as_ref()
+                            .and_then(|m| m.get(&pe_key))
+                            .and_then(|rows| rows.get(a_i).cloned())
+                    });
+                let pre_b = world_sc_mats
+                    .as_ref()
+                    .and_then(|m| m.get(&pre_key))
+                    .and_then(|rows| rows.get(2 * cur_ord + 1).cloned())
+                    .or_else(|| {
+                        pw.pre_divergence_cursor
+                            .as_ref()
+                            .and_then(|c| c.lane_b_layers.get(&lk))
+                            .map(|st| st.pre_mlp.clone())
+                    })
+                    .or_else(|| {
+                        world_sc_mats
+                            .as_ref()
+                            .and_then(|m| m.get(&pe_key))
+                            .and_then(|rows| rows.get(b_i).cloned())
+                    });
+                let (Some(pre_a), Some(pre_b)) = (pre_a, pre_b) else {
+                    bail!(
+                        "missing pre_divergence activation row at layer {inspect_layer} for {world_id} lanes ({a_i}, {b_i})"
+                    );
+                };
+
+                let post_a = pw.post_divergence_span.as_ref().and_then(|sp| {
+                    if !sp.has_nonempty_suffix() {
+                        return None;
+                    }
+                    sp.sidecar_row_range
+                        .and_then(|(lo, _)| {
+                            world_sc_mats
+                                .as_ref()
+                                .and_then(|m| m.get(&post_key))
+                                .and_then(|rows| rows.get(lo).cloned())
+                        })
+                        .or_else(|| sp.mean_feature_by_layer.get(&lk).cloned())
+                });
+                let post_b = pw.post_divergence_span_b.as_ref().and_then(|sp| {
+                    if !sp.has_nonempty_suffix() {
+                        return None;
+                    }
+                    sp.sidecar_row_range
+                        .and_then(|(lo, _)| {
+                            world_sc_mats
+                                .as_ref()
+                                .and_then(|m| m.get(&post_key))
+                                .and_then(|rows| rows.get(lo).cloned())
+                        })
+                        .or_else(|| sp.mean_feature_by_layer.get(&lk).cloned())
+                });
+
+                let (pre_pos, pre_neg) = if a_is_pass {
+                    (pre_a, pre_b)
+                } else {
+                    (pre_b, pre_a)
+                };
+                let (post_pos, post_neg) = match (post_a, post_b) {
+                    (Some(pa), Some(pb)) => {
+                        if a_is_pass {
+                            (Some(pa), Some(pb))
+                        } else {
+                            (Some(pb), Some(pa))
+                        }
+                    }
+                    _ => (None, None),
+                };
+
+                let (pos_idx, neg_idx) = if a_is_pass { (a_i, b_i) } else { (b_i, a_i) };
+                world_pairs.push(SiblingPairObservation {
+                    pair_id: format!("{world_id}:pass{pos_idx}_vs_fail{neg_idx}@k{k_div}"),
+                    split: SiblingObservationSplit::CalibrationFit,
+                    world_weight: 1.0,
+                    k_div: Some(k_div),
+                    pre_divergence_pos_row: Some(pre_pos),
+                    pre_divergence_neg_row: Some(pre_neg),
+                    post_divergence_pos_mean: post_pos,
+                    post_divergence_neg_mean: post_neg,
+                });
+            }
+        } else {
+            // Fallback lexical `k_div` partition when a mock worker omits `pairwise_cursors`:
+            for a_i in 0..lanes {
+                for b_i in (a_i + 1)..lanes {
+                    let a_is_pass = match (lane_states[a_i], lane_states[b_i]) {
+                        (LaneGradeState::Pass, LaneGradeState::Fail) => true,
+                        (LaneGradeState::Fail, LaneGradeState::Pass) => false,
+                        _ => continue,
+                    };
+                    let part = partition_qwen_sibling_tokens(
+                        prompt_token_ids.len(),
+                        &reply.qwen_siblings[a_i],
+                        &reply.qwen_siblings[b_i],
+                    );
+                    let k_div = match part {
+                        SiblingDivergenceVerdict::Diverged { cursor, .. }
+                        | SiblingDivergenceVerdict::StrictPrefix { cursor, .. } => cursor.k_div,
+                        SiblingDivergenceVerdict::IdenticalNoDivergence { .. } => continue,
+                    };
+                    let pe_mat = world_sc_mats.as_ref().and_then(|m| m.get(&pe_key));
+                    let (Some(ra), Some(rb)) = (
+                        pe_mat.and_then(|r| r.get(a_i).cloned()),
+                        pe_mat.and_then(|r| r.get(b_i).cloned()),
+                    ) else {
+                        continue;
+                    };
+                    let (pre_pos, pre_neg, pos_idx, neg_idx) = if a_is_pass {
+                        (ra, rb, a_i, b_i)
+                    } else {
+                        (rb, ra, b_i, a_i)
+                    };
+                    world_pairs.push(SiblingPairObservation {
+                        pair_id: format!("{world_id}:pass{pos_idx}_vs_fail{neg_idx}@k{k_div}"),
+                        split: SiblingObservationSplit::CalibrationFit,
+                        world_weight: 1.0,
+                        k_div: Some(k_div),
+                        pre_divergence_pos_row: Some(pre_pos),
+                        pre_divergence_neg_row: Some(pre_neg),
+                        post_divergence_pos_mean: None,
+                        post_divergence_neg_mean: None,
+                    });
+                }
+            }
+        }
+
+        let n_wp = world_pairs.len();
+        if n_wp > 0 {
+            let w_inv = 1.0 / (n_wp as f64);
+            for mut wp in world_pairs {
+                wp.world_weight = w_inv;
+                if let Some(ref pr) = wp.pre_divergence_pos_row {
+                    pos_rows.push(pr.clone());
+                }
+                if let Some(ref nr) = wp.pre_divergence_neg_row {
+                    neg_rows.push(nr.clone());
+                }
+                sibling_pairs.push(wp);
+            }
+        }
+
+        let root_rec = WsmHarvestRootRecord {
+            root_index: root_idx,
+            world_id,
+            domain,
+            lanes_evaluated: lanes,
+            pass_lanes,
+            fail_lanes,
+            censored_or_unscored_lanes: censored_lanes,
+            divergent_pairs_emitted: n_wp,
+        };
+        if pass_lanes == 0 {
+            zero_pass_roots.push(root_rec.clone());
+        }
+        root_records.push(root_rec);
+    }
+
+    let model_dir = Path::new(model.trim());
+    let loaded_norm: Option<Vec<f64>> = if model_dir.join("config.json").is_file() {
+        Qwen35CheckpointConfig::from_checkpoint_dir(model_dir)
+            .ok()
+            .and_then(|cfg| {
+                let layout = resolve_checkpoint_layout(model_dir, &cfg).ok()?;
+                let (_, v) =
+                    load_exact_safetensor_f64(model_dir, &layout.final_norm_tensor_key).ok()?;
+                Some(v)
+            })
+    } else {
+        None
+    };
+
+    let d = pos_rows
+        .first()
+        .map(Vec::len)
+        .or_else(|| prompt_end_rows.first().map(Vec::len))
+        .or_else(|| loaded_norm.as_ref().map(Vec::len))
+        .or_else(|| {
+            worker
+                .provenance
+                .measured_hello
+                .as_ref()
+                .map(|mh| mh.hidden_size)
+        })
+        .unwrap_or(1024);
+    let norm_vec = loaded_norm.unwrap_or_else(|| vec![1.0_f64; d]);
+    let norm_mat = vec![norm_vec];
+
+    let mut sidecar_map: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
+    sidecar_map.insert("geometry.norm_weight".to_string(), norm_mat.as_slice());
+    if !pos_rows.is_empty() {
+        sidecar_map.insert("positive_activations".to_string(), pos_rows.as_slice());
+    }
+    if !neg_rows.is_empty() {
+        sidecar_map.insert("negative_activations".to_string(), neg_rows.as_slice());
+    }
+    if !prompt_end_rows.is_empty() {
+        sidecar_map.insert("prompt_end_activations".to_string(), prompt_end_rows.as_slice());
+        if pos_rows.is_empty() {
+            sidecar_map.insert("pos0_activations".to_string(), prompt_end_rows.as_slice());
+        }
+    }
+
+    write_sidecar_atomic(out_sidecar_safetensors, &sidecar_map)?;
+    let (mut binding_rcpt, _) =
+        bind_and_verify_activation_sidecar(out_sidecar_safetensors, None, None)
+            .map_err(|e| anyhow::anyhow!("failed binding harvest sidecar: {e}"))?;
+
+    let sidecar_ref_path = match (out_spec_json.parent(), out_sidecar_safetensors.parent()) {
+        (Some(sp), Some(scp)) if sp == scp => out_sidecar_safetensors
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| out_sidecar_safetensors.to_path_buf()),
+        _ => out_sidecar_safetensors.to_path_buf(),
+    };
+    binding_rcpt.sidecar_rel_path = sidecar_ref_path.to_string_lossy().into_owned();
+
+    let mut readout = vec![0.0_f64; d];
+    if !pos_rows.is_empty() && pos_rows.len() == neg_rows.len() {
+        let inv_n = 1.0 / (pos_rows.len() as f64);
+        for (pr, nr) in pos_rows.iter().zip(neg_rows.iter()) {
+            for (dst, (&p_i, &n_i)) in readout.iter_mut().zip(pr.iter().zip(nr.iter())) {
+                *dst += (p_i - n_i) * inv_n;
+            }
+        }
+    }
+    let norm_r = readout.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if norm_r > 1e-12 {
+        for v in &mut readout {
+            *v /= norm_r;
+        }
+    } else if !readout.is_empty() {
+        readout[0] = 1.0;
+    }
+
+    let has_post_midpoints = sibling_pairs
+        .iter()
+        .any(|p| p.post_divergence_pos_mean.is_some() && p.post_divergence_neg_mean.is_some());
+    let topo = build_harvest_topology_witness(model, &resolved_family, inspect_layer, worker);
+    let mut domain_meta = BTreeMap::new();
+    domain_meta.insert("total_roots".to_string(), roots.to_string());
+    domain_meta.insert("lanes_per_root".to_string(), lanes.to_string());
+    domain_meta.insert(
+        "zero_pass_root_count".to_string(),
+        zero_pass_roots.len().to_string(),
+    );
+    domain_meta.insert(
+        "zero_pass_root_ids".to_string(),
+        zero_pass_roots
+            .iter()
+            .map(|r| r.world_id.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    domain_meta.insert("inspect_layer".to_string(), inspect_layer.to_string());
+    domain_meta.insert("hook_point".to_string(), "pre_mlp_normalized".to_string());
+
+    let plan = LoweredCircuitPlan {
+        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
+        placement: CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
+        },
+        topology: Some(topo.clone()),
+        domain_spec: CircuitDomainSpec::Custom {
+            domain_name: "wsm_category_harvest".to_string(),
+            metadata: domain_meta,
+        },
+        circuit: None,
+        capture_stages: Vec::new(),
+        sidecar_bindings: vec![binding_rcpt.clone()],
+    };
+
+    let spec = CategoryV2CompileInputSpec {
+        lowered_circuit_plan_v2: Some(plan),
+        sidecar_bindings: vec![binding_rcpt.clone()],
+        model_family: Some(resolved_family),
+        widened_slots: Some(1),
+        activations_safetensors: Some(sidecar_ref_path),
+        activations_safetensors_sha256: Some(binding_rcpt.raw_safetensors_sha256.clone()),
+        activations_logical_sha256: Some(binding_rcpt.logical_capture_sha256.clone()),
+        use_strict_pre_divergence_cursors: !sibling_pairs.is_empty(),
+        sibling_cov_gamma: if has_post_midpoints { 1.0 } else { 0.0 },
+        sibling_pairs: if has_post_midpoints || pos_rows.is_empty() {
+            sibling_pairs.clone()
+        } else {
+            Vec::new()
+        },
+        target_layer: Some(inspect_layer),
+        target_readout_vector: readout,
+        rmsnorm_convention: Some(topo.rmsnorm_convention),
+        ..Default::default()
+    };
+
+    let harvest_meta = WsmHarvestMetadata {
+        total_roots: roots,
+        lanes_per_root: lanes,
+        inspect_layer,
+        hook_point: LayerHookPoint::PreMlpNormalized,
+        zero_pass_root_count: zero_pass_roots.len(),
+        zero_pass_roots,
+        roots: root_records,
+        divergent_pairs_count: sibling_pairs.len(),
+    };
+
+    let mut spec_doc = serde_json::to_value(&spec)?;
+    let mut pairs_json = serde_json::to_value(&sibling_pairs)?;
+    if let Some(arr) = pairs_json.as_array_mut() {
+        for obj_val in arr {
+            if let Some(map) = obj_val.as_object_mut() {
+                map.insert("layer_idx".to_string(), serde_json::json!(inspect_layer));
+                map.insert(
+                    "hook_point".to_string(),
+                    serde_json::to_value(LayerHookPoint::PreMlpNormalized)?,
+                );
+            }
+        }
+    }
+    if has_post_midpoints || pos_rows.is_empty() {
+        spec_doc["sibling_pairs"] = pairs_json;
+    } else {
+        spec_doc["harvested_sibling_pairs"] = pairs_json;
+    }
+    spec_doc["harvest_metadata"] = serde_json::to_value(&harvest_meta)?;
+
+    // Self-verify round-trip deserialization into `CategoryV2CompileInputSpec` before persisting:
+    let _: CategoryV2CompileInputSpec = serde_json::from_value(spec_doc.clone())
+        .context("internal error: generated harvest JSON failed CategoryV2CompileInputSpec round-trip")?;
+    write_json_atomic_persist(out_spec_json, &spec_doc)?;
+    Ok(harvest_meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_wsm_harvest_cmd(
+    model: &str,
+    model_family: Option<&str>,
+    roots: usize,
+    lanes: usize,
+    inspect_layer: usize,
+    seed: u64,
+    out_spec_json: &Path,
+    out_sidecar_safetensors: &Path,
+) -> Result<()> {
+    let launch_opts = WorkerLaunchOptions {
+        model_family: model_family.map(|s| s.trim().to_string()),
+        ..Default::default()
+    };
+    let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
+        model,
+        Some(Path::new("none")),
+        &launch_opts,
+    )
+    .with_context(|| format!("failed spawning Qwen worker for wsm harvest on {model:?}"))?;
+    let meta = run_wsm_harvest_with_worker(
+        &mut worker,
+        model,
+        model_family,
+        roots,
+        lanes,
+        inspect_layer,
+        seed,
+        out_spec_json,
+        out_sidecar_safetensors,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&meta)?);
     Ok(())
 }
 
@@ -756,6 +1813,7 @@ fn parse_control_arm_specs(raw_specs: &[String]) -> Result<Vec<(String, PathBuf)
     Ok(parsed)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_confined_control_arms(
     custody_root: &Path,
     parsed_specs: &[(String, PathBuf)],
@@ -793,6 +1851,7 @@ fn load_confined_control_arms(
     Ok(controls)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn save_confined_verdicts_json(
     custody_root: &Path,
     rel_path: &Path,
@@ -849,34 +1908,43 @@ fn run_custody_eval_with_config(cfg: &CustodyEvalConfig) -> Result<()> {
         validate_strict_relative_custody_subpath(rel_save, "--save-verdicts-json")?;
     }
 
-    let preflight = preflight_untouched_wsm_runner(
-        &cfg.wsm_repo_dir,
-        &cfg.checkpoint_dir,
-        &cfg.custody_root,
-        &cfg.campaign_id,
-        &cfg.arm_slug,
-        parsed_suite,
-        parsed_row_kind,
-    )?;
-    let controls_by_name = load_confined_control_arms(&cfg.custody_root, &parsed_control_specs)?;
-
-    let t0 = Instant::now();
-    let verdicts = run_sealed_wsm_custody_arm(&cfg.wsm_repo_dir, &preflight)?;
-    let elapsed_secs = t0.elapsed().as_secs_f64();
-
-    if let Some(ref rel_save) = cfg.save_verdicts_json {
-        save_confined_verdicts_json(&cfg.custody_root, rel_save, &verdicts)?;
+    let mut control_arm_verdict_paths = BTreeMap::new();
+    for (name, spec_path) in parsed_control_specs {
+        let resolved = if spec_path.is_absolute() {
+            spec_path
+        } else {
+            cfg.custody_root.join(spec_path)
+        };
+        control_arm_verdict_paths.insert(name, resolved);
     }
+    let save_verdicts_json = cfg
+        .save_verdicts_json
+        .as_ref()
+        .map(|rel| cfg.custody_root.join(rel));
+    let row_a2_mux_generations_path = cfg.row_a2_mux_generations.as_ref().map(|p| {
+        if p.is_absolute() {
+            p.clone()
+        } else {
+            cfg.custody_root.join(p)
+        }
+    });
 
-    let report = reduce_paired_custody_aggregates(
-        parsed_suite,
-        parsed_row_kind,
-        &cfg.arm_slug,
-        &verdicts,
-        &controls_by_name,
-        elapsed_secs,
-    )?;
-    write_json_atomic_persist(&cfg.out_aggregate_json, &report)?;
+    let report = execute_custody_eval(&RunnerCustodyEvalConfig {
+        wsm_repo_dir: cfg.wsm_repo_dir.clone(),
+        checkpoint_dir: cfg.checkpoint_dir.clone(),
+        custody_root: cfg.custody_root.clone(),
+        campaign_id: cfg.campaign_id.clone(),
+        arm_slug: cfg.arm_slug.clone(),
+        suite: parsed_suite,
+        row_kind: parsed_row_kind,
+        control_arm_verdict_paths,
+        save_verdicts_json,
+        row_a2_mux_generations_path,
+        model_family: cfg.model_family.clone(),
+        cartridge_path: cfg.cartridge.clone(),
+        register_mux_json_path: cfg.register_mux_json.clone(),
+        out_aggregate_json: Some(cfg.out_aggregate_json.clone()),
+    })?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
@@ -887,6 +1955,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             run_dir,
             seed,
             model,
+            model_family,
             watch_cartridge,
             max_items,
             independent_renderer,
@@ -896,10 +1965,14 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
         } => {
             let parsed_partition = parse_wsm_stream_partition(&partition)?;
             let explicit_bank = bank.as_deref().map(parse_wsm_cli_bank).transpose()?;
-            let register_mux = register_mux_json
+            let loaded_mux = register_mux_json
                 .as_deref()
                 .map(load_register_mux_json)
                 .transpose()?;
+            let (register_mux, register_mux_sha256) = match loaded_mux {
+                Some((spec, sha)) => (Some(spec), Some(sha)),
+                None => (None, None),
+            };
 
             let config = EpochStreamConfig {
                 run_dir,
@@ -911,13 +1984,15 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 watch_cartridge: watch_cartridge.clone(),
                 max_anchor_replays_per_epoch: 16,
             };
-            let mut executor = LiveQwenEpochExecutor::spawn(
+            let mut executor = LiveQwenEpochExecutor::spawn_with_family(
                 &model,
+                model_family.as_deref(),
                 watch_cartridge.as_deref(),
                 parsed_partition,
                 independent_renderer,
                 explicit_bank,
                 register_mux,
+                register_mux_sha256,
             )?;
             let transitions = run_unbounded_category_epoch_stream(&config, &mut executor)?;
             println!("{}", serde_json::to_string_pretty(&transitions)?);
@@ -925,14 +2000,17 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
         }
         WsmSubcommand::CueFalsifier {
             model,
+            model_family,
             roots,
             out_json,
-        } => run_cue_cmd(&model, roots, &out_json),
+        } => run_cue_cmd(&model, model_family.as_deref(), roots, &out_json),
         WsmSubcommand::Bf16Gate {
             model,
+            model_family,
             cartridge,
             inspect_layers,
             num_prefixes,
+            allow_fp16_dev,
             out_json,
         } => {
             ensure!(
@@ -940,8 +2018,16 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 "--num-prefixes must be >= {}, got {num_prefixes}",
                 MIN_LIVE_BF16_SILENCE_PREFIXES
             );
-            let mut worker = StdioQwenWorkerClient::spawn_default(&model, Some(Path::new("none")))
-                .with_context(|| format!("failed spawning stock Qwen worker for {model:?}"))?;
+            let launch_opts = WorkerLaunchOptions {
+                model_family: model_family.map(|s| s.trim().to_string()),
+                ..Default::default()
+            };
+            let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
+                &model,
+                Some(Path::new("none")),
+                &launch_opts,
+            )
+            .with_context(|| format!("failed spawning stock Qwen worker for {model:?}"))?;
             let vocab_rows = worker
                 .provenance
                 .measured_hello
@@ -949,18 +2035,21 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 .map_or(151_936_u32, |h| h.vocab_size as u32);
             let prefix_batches = default_live_bf16_background_prefixes(num_prefixes, vocab_rows);
             let thresholds = Bf16SilenceGateThresholds::default();
-            let report = run_live_worker_bf16_silence_gate(
+            let report = run_live_worker_bf16_silence_gate_with_options(
                 &mut worker,
                 &cartridge,
                 &inspect_layers,
                 &prefix_batches,
                 &thresholds,
+                allow_fp16_dev,
             )?;
             write_json_atomic_persist(&out_json, &report)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             ensure!(
                 report.gate_holds,
-                "live worker bf16 silence gate failed (max_direct_slot_down_write_l2={:.6}, max_end_to_end_slot_down_write_l2={:.6}, max_abs_logit_diff={:.6}, argmax_match_fraction={:.4})",
+                "live worker bf16 silence gate failed (dtype={}, qualification_tier={}, max_direct_slot_down_write_l2={:.6}, max_end_to_end_slot_down_write_l2={:.6}, max_abs_logit_diff={:.6}, argmax_match_fraction={:.4})",
+                report.compute_dtype,
+                report.qualification_tier,
                 report.max_direct_slot_down_write_l2,
                 report.max_end_to_end_slot_down_write_l2,
                 report.max_abs_logit_diff,
@@ -968,6 +2057,25 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             );
             Ok(())
         }
+        WsmSubcommand::Harvest {
+            model,
+            model_family,
+            roots,
+            lanes,
+            inspect_layer,
+            out_spec_json,
+            out_sidecar_safetensors,
+            seed,
+        } => run_wsm_harvest_cmd(
+            &model,
+            model_family.as_deref(),
+            roots,
+            lanes,
+            inspect_layer,
+            seed,
+            &out_spec_json,
+            &out_sidecar_safetensors,
+        ),
         WsmSubcommand::CustodyEval {
             wsm_repo_dir,
             checkpoint_dir,
@@ -978,6 +2086,10 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             row_kind,
             control_arms,
             save_verdicts_json,
+            model_family,
+            cartridge,
+            register_mux_json,
+            row_a2_mux_generations,
             out_aggregate_json,
         } => run_custody_eval_with_config(&CustodyEvalConfig {
             wsm_repo_dir,
@@ -989,6 +2101,10 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             row_kind,
             control_arms,
             save_verdicts_json,
+            model_family,
+            cartridge,
+            register_mux_json,
+            row_a2_mux_generations,
             out_aggregate_json,
         }),
     }

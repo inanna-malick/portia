@@ -313,6 +313,9 @@ fn ref_ci95(
         delta_pp,
         ci95_lo_pp: delta_pp - Z_95_NORMAL * se_pp,
         ci95_hi_pp: delta_pp + Z_95_NORMAL * se_pp,
+        item_micro_delta_pp: None,
+        item_micro_ci95_lo_pp: None,
+        item_micro_ci95_hi_pp: None,
         exact_response_hash_match_fraction: exact_hash_matches as f64 / n_f,
     }
 }
@@ -1267,6 +1270,10 @@ fn wsm_cli_custody_eval_parses_flags_and_fails_closed_on_invalid_suite_row_or_ho
         row_kind: "row_a1_static_checkpoint".to_string(),
         control_arms: Vec::new(),
         save_verdicts_json: None,
+        model_family: None,
+        cartridge: None,
+        register_mux_json: None,
+        row_a2_mux_generations: None,
         out_aggregate_json: out_agg.clone(),
     })
     .is_err());
@@ -1283,6 +1290,10 @@ fn wsm_cli_custody_eval_parses_flags_and_fails_closed_on_invalid_suite_row_or_ho
         row_kind: "pooled_a1_and_b".to_string(),
         control_arms: Vec::new(),
         save_verdicts_json: None,
+        model_family: None,
+        cartridge: None,
+        register_mux_json: None,
+        row_a2_mux_generations: None,
         out_aggregate_json: out_agg.clone(),
     })
     .is_err());
@@ -1299,6 +1310,10 @@ fn wsm_cli_custody_eval_parses_flags_and_fails_closed_on_invalid_suite_row_or_ho
         row_kind: "row_a1_static_checkpoint".to_string(),
         control_arms: Vec::new(),
         save_verdicts_json: None,
+        model_family: None,
+        cartridge: None,
+        register_mux_json: None,
+        row_a2_mux_generations: None,
         out_aggregate_json: out_agg.clone(),
     })
     .is_err());

@@ -2,7 +2,8 @@
 //! into immutable per-epoch time-capsule directories (`epochs/epoch_NNNN_<sha8>/`, `Brick 2B5` / `2C4`).
 
 use crate::nursery_cmd::category::IndependentAuthorRenderer;
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use portia_core::CartridgeBank;
 use portia_nursery::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind,
     CategoryPartition, CategoryWorldSpec, ChoiceTape, DiscourseTwinRecipe, LatentRootId,
@@ -51,6 +52,12 @@ pub struct EpochManifest {
     pub schema_version: String,
     pub epoch_index: usize,
     pub epoch_dir_name: String,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub partition: Option<CategoryPartition>,
+    #[serde(default)]
+    pub renderer_id: Option<String>,
     pub cartridge_sha256: Option<String>,
     pub lowered_plan_sha256: Option<String>,
     pub model_compatibility_family: String,
@@ -84,6 +91,12 @@ pub struct TwinSideTokenIds {
     pub prompt_token_ids: Vec<u32>,
     #[serde(default)]
     pub emitted_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub raw_stop_token_id: Option<u32>,
+    #[serde(default)]
+    pub active_bank: Option<CartridgeBank>,
+    #[serde(default)]
+    pub register_mux_sha256: Option<String>,
 }
 
 /// Persisted as `1` JSONL row per failed `TwinPair` inside `<epoch_dir>/failures.jsonl`.
@@ -104,16 +117,34 @@ pub struct StreamedTwinFailureRecord {
     pub prompt_token_ids: Vec<u32>,
     #[serde(default)]
     pub emitted_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub raw_stop_token_id: Option<u32>,
+    #[serde(default)]
+    pub active_bank: Option<CartridgeBank>,
+    #[serde(default)]
+    pub register_mux_sha256: Option<String>,
     pub left_user_prompt: String,
     #[serde(default)]
     pub left_prompt_token_ids: Vec<u32>,
     #[serde(default)]
     pub left_emitted_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub left_raw_stop_token_id: Option<u32>,
+    #[serde(default)]
+    pub left_active_bank: Option<CartridgeBank>,
+    #[serde(default)]
+    pub left_register_mux_sha256: Option<String>,
     pub right_user_prompt: String,
     #[serde(default)]
     pub right_prompt_token_ids: Vec<u32>,
     #[serde(default)]
     pub right_emitted_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub right_raw_stop_token_id: Option<u32>,
+    #[serde(default)]
+    pub right_active_bank: Option<CartridgeBank>,
+    #[serde(default)]
+    pub right_register_mux_sha256: Option<String>,
     pub verdict: TwinPairVerdict,
 }
 
@@ -193,7 +224,7 @@ impl EpochStreamDriver {
         let epochs_dir = config.run_dir.join("epochs");
         fs::create_dir_all(&epochs_dir)
             .with_context(|| format!("failed to create {}", epochs_dir.display()))?;
-        let resume = scan_existing_epochs(&epochs_dir)?;
+        let resume = scan_existing_epochs(&epochs_dir, &config)?;
         let git_sha = resolve_head_git_sha(&config.run_dir);
         let stream_index_file = OpenOptions::new()
             .create(true)
@@ -319,7 +350,6 @@ impl EpochStreamDriver {
                 outcome_class,
                 verdict: verdict.clone(),
             };
-            append_jsonl_unbuffered(&mut active.results_file, &row, "results")?;
 
             if !matches!(
                 outcome_class,
@@ -331,13 +361,23 @@ impl EpochStreamDriver {
                 );
                 let (left_toks, right_toks) = captured_tokens.unwrap_or_default();
                 let left_failed = !verdict.left.is_strict_pass();
-                let (failed_side, user_prompt, prompt_token_ids, emitted_token_ids) = if left_failed
-                {
+                let (
+                    failed_side,
+                    user_prompt,
+                    prompt_token_ids,
+                    emitted_token_ids,
+                    raw_stop_token_id,
+                    active_bank,
+                    register_mux_sha256,
+                ) = if left_failed {
                     (
                         "left",
                         rendered.left.user_prompt.clone(),
                         left_toks.prompt_token_ids.clone(),
                         left_toks.emitted_token_ids.clone(),
+                        left_toks.raw_stop_token_id,
+                        left_toks.active_bank,
+                        left_toks.register_mux_sha256.clone(),
                     )
                 } else {
                     (
@@ -345,6 +385,9 @@ impl EpochStreamDriver {
                         rendered.right.user_prompt.clone(),
                         right_toks.prompt_token_ids.clone(),
                         right_toks.emitted_token_ids.clone(),
+                        right_toks.raw_stop_token_id,
+                        right_toks.active_bank,
+                        right_toks.register_mux_sha256.clone(),
                     )
                 };
                 let failure_row = StreamedTwinFailureRecord {
@@ -361,16 +404,29 @@ impl EpochStreamDriver {
                     user_prompt,
                     prompt_token_ids,
                     emitted_token_ids,
+                    raw_stop_token_id,
+                    active_bank,
+                    register_mux_sha256,
                     left_user_prompt: rendered.left.user_prompt,
                     left_prompt_token_ids: left_toks.prompt_token_ids,
                     left_emitted_token_ids: left_toks.emitted_token_ids,
+                    left_raw_stop_token_id: left_toks.raw_stop_token_id,
+                    left_active_bank: left_toks.active_bank,
+                    left_register_mux_sha256: left_toks.register_mux_sha256,
                     right_user_prompt: rendered.right.user_prompt,
                     right_prompt_token_ids: right_toks.prompt_token_ids,
                     right_emitted_token_ids: right_toks.emitted_token_ids,
+                    right_raw_stop_token_id: right_toks.raw_stop_token_id,
+                    right_active_bank: right_toks.active_bank,
+                    right_register_mux_sha256: right_toks.register_mux_sha256,
                     verdict,
                 };
-                append_jsonl_unbuffered(&mut active.failures_file, &failure_row, "failures")?;
+                // Persist and fsync `failures.jsonl` BEFORE `results.jsonl` so crash-recovery
+                // never advances `results.jsonl` past an unrecorded failed pair.
+                append_jsonl_synced(&mut active.failures_file, &failure_row, "failures")?;
             }
+
+            append_jsonl_synced(&mut active.results_file, &row, "results")?;
         }
 
         let final_epoch_index = active.epoch_index;
@@ -419,6 +475,12 @@ struct StreamedTwinResultRecord<'a> {
 struct StoredResultMinimal {
     pair_idx: usize,
     outcome_class: TwinOutcomeClass,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    partition: Option<CategoryPartition>,
+    #[serde(default)]
+    renderer_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -553,7 +615,7 @@ fn parse_epoch_dir_index(dir_name: &str) -> Option<usize> {
     digits.parse::<usize>().ok()
 }
 
-fn scan_existing_epochs(epochs_dir: &Path) -> Result<ResumeScanState> {
+fn scan_existing_epochs(epochs_dir: &Path, config: &EpochStreamConfig) -> Result<ResumeScanState> {
     let mut epoch_dirs: Vec<(usize, PathBuf)> = Vec::new();
     if epochs_dir.is_dir() {
         for entry in fs::read_dir(epochs_dir)
@@ -583,12 +645,70 @@ fn scan_existing_epochs(epochs_dir: &Path) -> Result<ResumeScanState> {
         });
     };
 
+    let expected_renderer_id = active_renderer_id(config.use_independent_renderer);
     let mut max_seen_pair_idx: Option<usize> = None;
     for (_, dir_path) in &epoch_dirs {
+        let manifest_path = dir_path.join("epoch_manifest.json");
+        if manifest_path.is_file() {
+            let raw_manifest = fs::read(&manifest_path)
+                .with_context(|| format!("failed reading {}", manifest_path.display()))?;
+            let prior_manifest: EpochManifest = serde_json::from_slice(&raw_manifest)
+                .with_context(|| format!("invalid JSON in {}", manifest_path.display()))?;
+            if let Some(prior_seed) = prior_manifest.seed {
+                if prior_seed != config.seed {
+                    bail!(
+                        "resume mismatch on {}: prior epoch_manifest.json has seed={prior_seed}, requested seed={}",
+                        manifest_path.display(),
+                        config.seed
+                    );
+                }
+            }
+            if let Some(prior_partition) = prior_manifest.partition {
+                if prior_partition != config.partition {
+                    bail!(
+                        "resume mismatch on {}: prior epoch_manifest.json has partition={prior_partition}, requested partition={}",
+                        manifest_path.display(),
+                        config.partition
+                    );
+                }
+            }
+            if let Some(ref prior_renderer) = prior_manifest.renderer_id {
+                if prior_renderer != expected_renderer_id {
+                    bail!(
+                        "resume mismatch on {}: prior epoch_manifest.json has renderer_id={prior_renderer:?}, requested renderer_id={expected_renderer_id:?}",
+                        manifest_path.display()
+                    );
+                }
+            }
+        }
+
         let res_path = dir_path.join("results.jsonl");
         if let Ok(f) = File::open(&res_path) {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
                 if let Ok(rec) = serde_json::from_str::<StoredResultMinimal>(&line) {
+                    if let Some(s) = rec.seed {
+                        ensure!(
+                            s == config.seed,
+                            "resume seed mismatch in {}: found {s}, requested {}",
+                            res_path.display(),
+                            config.seed
+                        );
+                    }
+                    if let Some(p) = rec.partition {
+                        ensure!(
+                            p == config.partition,
+                            "resume partition mismatch in {}: found {p}, requested {}",
+                            res_path.display(),
+                            config.partition
+                        );
+                    }
+                    if let Some(ref r) = rec.renderer_id {
+                        ensure!(
+                            r == expected_renderer_id,
+                            "resume renderer_id mismatch in {}: found {r:?}, requested {expected_renderer_id:?}",
+                            res_path.display()
+                        );
+                    }
                     max_seen_pair_idx =
                         Some(max_seen_pair_idx.map_or(rec.pair_idx, |m| m.max(rec.pair_idx)));
                 }
@@ -679,6 +799,13 @@ fn append_jsonl_unbuffered<T: Serialize>(file: &mut File, record: &T, label: &st
     writeln!(file, "{line}").with_context(|| format!("failed to write {label} JSONL line"))?;
     file.flush()
         .with_context(|| format!("failed to flush {label} JSONL line"))?;
+    Ok(())
+}
+
+fn append_jsonl_synced<T: Serialize>(file: &mut File, record: &T, label: &str) -> Result<()> {
+    append_jsonl_unbuffered(file, record, label)?;
+    file.sync_all()
+        .with_context(|| format!("failed to fsync {label} JSONL line"))?;
     Ok(())
 }
 
@@ -918,6 +1045,9 @@ fn open_epoch<E: LiveTwinEpochExecutor>(
             schema_version: EPOCH_MANIFEST_SCHEMA_VERSION.to_owned(),
             epoch_index,
             epoch_dir_name: epoch_dir_name.clone(),
+            seed: Some(config.seed),
+            partition: Some(config.partition),
+            renderer_id: Some(active_renderer_id(config.use_independent_renderer).to_owned()),
             cartridge_sha256: cartridge_sha256.clone(),
             lowered_plan_sha256,
             model_compatibility_family: executor.model_family_id().to_owned(),
@@ -1080,10 +1210,16 @@ mod tests {
                 TwinSideTokenIds {
                     prompt_token_ids: vec![10, 20, pair_idx as u32],
                     emitted_token_ids: vec![100, 151_645],
+                    raw_stop_token_id: Some(151_645),
+                    active_bank: Some(CartridgeBank::Base),
+                    register_mux_sha256: None,
                 },
                 TwinSideTokenIds {
                     prompt_token_ids: vec![30, 40, pair_idx as u32],
                     emitted_token_ids: vec![200, 151_645],
+                    raw_stop_token_id: Some(151_645),
+                    active_bank: Some(CartridgeBank::Base),
+                    register_mux_sha256: None,
                 },
             ));
             let res = if pair_idx == 2 {
