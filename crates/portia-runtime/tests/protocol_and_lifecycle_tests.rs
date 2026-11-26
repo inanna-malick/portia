@@ -1972,6 +1972,35 @@ mod http_cas_and_resilience_suite {
         assert_eq!(sc_out.output_safetensors_path, sidecar_dest);
         assert_eq!(std::fs::read(&sidecar_dest).expect("read sidecar"), sidecar_out_bytes);
 
+        // A checked download remains locally recoverable when its visit order cannot be appended.
+        use portia_compiler::inkling::d1_bundle::states_io::{
+            append_d1_states_safetensors, write_states_safetensors_atomic, D1StatesTensors,
+        };
+        let recovery_dir = tmp.path().join("retained");
+        let incompatible = recovery_dir.join("states.safetensors");
+        let reversed = D1StatesTensors::zeros(vec![41, 5], 1, 4).unwrap();
+        write_states_safetensors_atomic(&reversed, &incompatible).unwrap();
+        let before = std::fs::read(&incompatible).unwrap();
+        let error = client
+            .generate_span(
+                make_turn_spec(Some(incompatible.clone())),
+                &CaptureRequest::none(),
+            )
+            .expect_err("mismatched tensor visit order")
+            .to_string();
+        assert_eq!(std::fs::read(&incompatible).unwrap(), before);
+        let retained = std::fs::read_dir(&recovery_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| {
+                p.file_name().unwrap().to_string_lossy().starts_with(".states.safetensors.slab.")
+            })
+            .expect("retained verified download");
+        assert!(error.contains(retained.to_str().unwrap()), "{error}");
+        assert_eq!(std::fs::read(&retained).unwrap(), states_out_bytes);
+        let retried = append_d1_states_safetensors(&recovery_dir.join("retry.safetensors"), &retained);
+        assert_eq!(retried.unwrap(), (0, 1));
+
         // Prefix KV drop RPC:
         let dropped = fresh_client
             .drop_kv_slots_prefix("job2_")
