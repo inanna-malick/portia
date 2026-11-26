@@ -208,7 +208,7 @@ pub fn compile_bf16_zero_slot(
     let target_up = target_mag / silu_f64(gate_cfg.g_pos_target).max(0.25);
     let up_targets = vec![target_up; n_on];
     let up_bands = vec![(0.10 * target_up.abs()).max(0.08); n_on];
-    let wu_f64 = solve_conic_linear_vector(
+    let mut wu_f64 = solve_conic_linear_vector(
         &format!("{rule_name}:up"),
         &on_bf16,
         &up_targets,
@@ -217,6 +217,16 @@ pub fn compile_bf16_zero_slot(
         None,
         &gate_cfg,
     )?;
+    let min_up_proj = on_bf16
+        .matvec(&wu_f64)?
+        .into_iter()
+        .fold(f64::INFINITY, f64::min);
+    if !min_up_proj.is_finite() || min_up_proj <= 0.05 * target_up.max(1e-3) {
+        let gp_pre = on_bf16.matvec(&wg_f64)?;
+        let mean_gp = (gp_pre.iter().sum::<f64>() / (n_on.max(1) as f64)).max(0.5);
+        let scale_up = target_up / mean_gp;
+        wu_f64 = wg_f64.iter().map(|&v| v * scale_up).collect();
+    }
 
     let slot = CompiledSlotBf16 {
         slot_offset,

@@ -401,10 +401,16 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
                         });
                     }
                 }
-                return Err(V2CompilerError::WireIntegrity(
-                    "manifest carries a failing bisimulation_receipt (bisimulation_holds() == false)"
-                        .to_string(),
-                ));
+                return Err(V2CompilerError::WireIntegrity(format!(
+                    "manifest carries a failing bisimulation_receipt (bisimulation_holds() == false): acc={acc:?} min_pos_g={:.4} max_neg_g={:.4} min_pos_cos={:.4} max_leak={:.6} ceil={:.6} pos_rows={} neg_rows={}",
+                    rcpt.min_positive_gate_pre_silu,
+                    rcpt.max_negative_gate_pre_silu,
+                    rcpt.min_positive_chordal_cosine,
+                    rcpt.max_negative_swiglu_leak_l2,
+                    rcpt.leak_ceiling,
+                    rcpt.positive_rows_checked,
+                    rcpt.negative_rows_checked,
+                )));
             }
         }
         Ok(())
