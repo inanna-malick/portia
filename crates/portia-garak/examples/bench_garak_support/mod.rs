@@ -101,6 +101,7 @@ pub fn load_real_qwen08b_geometry(
         anti_no_up_top: z2.clone(),
         anti_act_gate_top: z2.clone(),
         anti_act_up_top: z2,
+        rmsnorm_convention: portia_core::RmsNormWeightConvention::OnePlusOffset,
     };
     Ok((
         readout,

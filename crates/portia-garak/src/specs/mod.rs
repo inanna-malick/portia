@@ -260,6 +260,8 @@ pub struct GarakGqaLayerSpec {
     pub w_q_proj: Vec<Vec<f64>>,
     pub w_k_proj: Vec<Vec<f64>>,
     pub w_v_proj: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub rmsnorm_convention: portia_core::RmsNormWeightConvention,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -45,9 +45,11 @@ fn sample_gqa_and_ds(d: usize) -> (GarakGqaLayerSpec, GarakDownstreamMlpSpec) {
             layer_idx: 3, num_q_heads: nq, num_kv_heads: nkv, head_dim: hd, rotary_dim: rot,
             input_layernorm_weight: vec![0.0625; d], q_norm_weight: vec![0.0625; hd], k_norm_weight: vec![0.0625; hd],
             w_q_proj: w_q, w_k_proj: w_k, w_v_proj: w_v,
+            rmsnorm_convention: portia_core::RmsNormWeightConvention::OnePlusOffset,
         },
         GarakDownstreamMlpSpec {
             layer_idx: 5, post_attn_norm_weight: vec![0.0625; d], w_gate: wg, w_up: wu, w_down: wd,
+            rmsnorm_convention: portia_core::RmsNormWeightConvention::OnePlusOffset,
         },
     )
 }

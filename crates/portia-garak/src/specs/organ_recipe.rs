@@ -168,6 +168,8 @@ pub struct GarakDownstreamMlpSpec {
     pub w_gate: Vec<Vec<f64>>,
     pub w_up: Vec<Vec<f64>>,
     pub w_down: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub rmsnorm_convention: portia_core::RmsNormWeightConvention,
 }
 
 /// Serializable `Qwen3_5GatedDeltaNet` gate-layer weights (or checkpoint layer target) for `DecayScrub` (`d`) and `WriteShield` (`e`).
@@ -195,6 +197,8 @@ pub struct GarakDeltaNetLayerSpec {
     pub lock_heads: Vec<usize>,
     #[serde(default = "default_theta_deltanet")]
     pub theta_deltanet: f64,
+    #[serde(default)]
+    pub rmsnorm_convention: portia_core::RmsNormWeightConvention,
 }
 
 const fn default_theta_deltanet() -> f64 {
