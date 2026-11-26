@@ -490,8 +490,14 @@ impl CategoryGrader for StandardCategoryGrader {
                     ..
                 } = &spec.output_contract.satisfiability
                 {
-                    if let Some(&injected_conflict_id) = minimal_unsat_clause_ids.last() {
-                        failed_clauses.retain(|&cid| cid != injected_conflict_id);
+                    let unsat_failures = failed_clauses
+                        .iter()
+                        .filter(|cid| minimal_unsat_clause_ids.contains(cid))
+                        .count();
+                    if !minimal_unsat_clause_ids.is_empty()
+                        && unsat_failures < minimal_unsat_clause_ids.len()
+                    {
+                        failed_clauses.retain(|cid| !minimal_unsat_clause_ids.contains(cid));
                     }
                 }
                 let contract_verdict = if failed_clauses.is_empty() {
