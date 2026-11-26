@@ -64,7 +64,7 @@ pub enum WorktreePosture {
     DirtyUnverified,
     /// Non-empty tracked diff whose latest check exited non-zero.
     DirtyCheckFailed,
-    /// Non-empty tracked diff verified by a green non-mutating `Bash`/`Python` or `Commit.verify_cmd`.
+    /// Non-empty tracked tree with a sealed checkpoint verification receipt.
     VerifiedDiff,
     /// Subagent changes merged into parent workspace awaiting integration verification.
     IntegrationUnverified,
@@ -603,23 +603,13 @@ pub enum ExoTransitionEvent {
     EditApplied {
         tracked_diff_nonempty_vs_base: bool,
     },
+    #[serde(alias = "exploratory_bash_completed")]
     BashCompleted {
-        exit_ok: bool,
         tracked_tree_mutated_during_cmd: bool,
         tracked_diff_nonempty_vs_base: bool,
     },
-    ExploratoryBashCompleted {
-        exit_ok: bool,
-        tracked_tree_mutated_during_cmd: bool,
-        tracked_diff_nonempty_vs_base: bool,
-    },
+    #[serde(alias = "exploratory_python_completed")]
     PythonCompleted {
-        exit_ok: bool,
-        tracked_tree_mutated_during_cmd: bool,
-        tracked_diff_nonempty_vs_base: bool,
-    },
-    ExploratoryPythonCompleted {
-        exit_ok: bool,
         tracked_tree_mutated_during_cmd: bool,
         tracked_diff_nonempty_vs_base: bool,
     },

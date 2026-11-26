@@ -164,7 +164,7 @@ fn apply_turn_thinking_lens(
     let rendered_cot = crate::types::normalize_exo_wire_body(&updated_doc.render());
     let safe_payload = crate::types::normalize_exo_wire_body(&rec.raw_payload);
     let payload_bpe = encode_plain(&safe_payload)?;
-    let ch = rec.call.channel();
+    let ch = rec.outcome.channel();
 
     if rendered_cot.trim().is_empty() {
         rec.retained_thinking_md = None;
@@ -310,7 +310,7 @@ fn format_mutating_turn_receipt(rec: &TurnRecordNode) -> Option<String> {
     else {
         return None;
     };
-    let raw = match &rec.call {
+    let raw = match rec.call.as_ref()? {
         ExoToolCall::Edit(req) => {
             let paths: Vec<WorkspaceRelPath> = if touched_paths.is_empty() {
                 req.edits.as_slice().iter().map(|e| e.path.clone()).collect()
@@ -648,7 +648,7 @@ pub fn evaluate_fold_program(
                                 lo: Some(*lo),
                                 hi: Some(*hi),
                             })?;
-                            let ch = rec.call.channel().as_str();
+                            let ch = rec.outcome.channel().as_str();
                             let sliced_wire = crate::types::normalize_exo_wire_body(&format!(
                                 "[{} op={ch} kv=sliced]\n[sliced {}:{}-{} (of {})]\n{}",
                                 rec.turn_id,

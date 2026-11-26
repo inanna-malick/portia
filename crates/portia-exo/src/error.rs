@@ -39,7 +39,12 @@ pub enum ModelVisibleToolError {
     #[error("unknown or sealed tool {tool:?}: {detail}")]
     IllegalToolCall { tool: String, detail: String },
     #[error("{tool} rejected: {detail}")]
-    SupervisionRejected { tool: String, detail: String },
+    #[serde(alias = "repeated_turn_cycle")]
+    SupervisionRejected {
+        #[serde(alias = "channel")]
+        tool: String,
+        detail: String,
+    },
     #[error("path {path:?} lies outside actor workspace lease")]
     OutsideWorkspaceLease { path: String },
     #[error("invalid relative path: {0}")]
@@ -70,14 +75,6 @@ pub enum ModelVisibleToolError {
         path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         errno: Option<i32>,
-        detail: String,
-    },
-    #[error("repeated `{channel}` turn (turn {repeated_turn} duplicates turn {first_turn} at workspace version {state_version}): {detail}")]
-    RepeatedTurnCycle {
-        channel: String,
-        first_turn: usize,
-        repeated_turn: usize,
-        state_version: u64,
         detail: String,
     },
     #[error("plain BPE encoding failure: {detail}")]

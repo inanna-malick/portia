@@ -126,37 +126,17 @@ fn arb_transition_event() -> BoxedStrategy<ExoTransitionEvent> {
         3 => any::<bool>().prop_map(|tracked_diff_nonempty_vs_base| ExoTransitionEvent::EditApplied {
             tracked_diff_nonempty_vs_base,
         }),
-        3 => (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
-            |(exit_ok, tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base)| {
+        3 => (any::<bool>(), any::<bool>()).prop_map(
+            |(tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base)| {
                 ExoTransitionEvent::BashCompleted {
-                    exit_ok,
                     tracked_tree_mutated_during_cmd,
                     tracked_diff_nonempty_vs_base,
                 }
             }
         ),
-        2 => (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
-            |(exit_ok, tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base)| {
-                ExoTransitionEvent::ExploratoryBashCompleted {
-                    exit_ok,
-                    tracked_tree_mutated_during_cmd,
-                    tracked_diff_nonempty_vs_base,
-                }
-            }
-        ),
-        3 => (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
-            |(exit_ok, tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base)| {
+        3 => (any::<bool>(), any::<bool>()).prop_map(
+            |(tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base)| {
                 ExoTransitionEvent::PythonCompleted {
-                    exit_ok,
-                    tracked_tree_mutated_during_cmd,
-                    tracked_diff_nonempty_vs_base,
-                }
-            }
-        ),
-        2 => (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
-            |(exit_ok, tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base)| {
-                ExoTransitionEvent::ExploratoryPythonCompleted {
-                    exit_ok,
                     tracked_tree_mutated_during_cmd,
                     tracked_diff_nonempty_vs_base,
                 }
@@ -377,13 +357,13 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
                 post_turn_snapshot: Some(SnapshotId::new("post_t0")),
                 retained_thinking_md: None,
                 raw_payload: "{\"path\":\"a.py\"}".to_string(),
-                call: portia_exo::ExoToolCall::Read(portia_exo::ReadRequest {
+                call: Some(portia_exo::ExoToolCall::Read(portia_exo::ReadRequest {
                     spans: portia_exo::NonEmptyVec::singleton(portia_exo::LineSpanSpec {
                         path: portia_exo::WorkspaceRelPath::new("a.py").unwrap(),
                         lo: Some(1),
                         hi: Some(5),
                     }),
-                }),
+                })),
                 action_wire_text: "{\"path\":\"a.py\"}".to_string(),
                 action_tokens: FramedWireTokens::frame_exo_channel_invoke(
                     true,
@@ -529,14 +509,14 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
                     post_turn_snapshot: Some(SnapshotId::new("snap_1")),
                     retained_thinking_md: None,
                     raw_payload: "{\"edits\":[]}".to_string(),
-                    call: ExoToolCall::Edit(EditRequest {
+                    call: Some(ExoToolCall::Edit(EditRequest {
                         edits: NonEmptyVec::singleton(SingleFileEdit {
                             path: WorkspaceRelPath::new("src/parser.rs").expect("path"),
                             old: "a".to_string(),
                             new: "b".to_string(),
                             replace_all: false,
                         }),
-                    }),
+                    })),
                     action_wire_text: String::new(),
                     action_tokens: FramedWireTokens::frame_exo_channel_invoke(
                         true,
@@ -962,65 +942,23 @@ proptest! {
                     }
                 }
                 ExoTransitionEvent::BashCompleted {
-                    exit_ok,
                     tracked_tree_mutated_during_cmd,
                     tracked_diff_nonempty_vs_base,
                 }
                 | ExoTransitionEvent::PythonCompleted {
-                    exit_ok,
                     tracked_tree_mutated_during_cmd,
                     tracked_diff_nonempty_vs_base,
                 } => {
                     if shadow.access_mode == SessionAccessMode::ReadOnly {
                         prop_assert!(res.is_err());
                     } else {
-                        let next = res.expect("Bash/Python legal in ReadWrite");
-                        shadow.posture = if !*tracked_diff_nonempty_vs_base {
-                            WorktreePosture::Clean
-                        } else if !*exit_ok {
-                            WorktreePosture::DirtyCheckFailed
-                        } else if *tracked_tree_mutated_during_cmd {
-                            WorktreePosture::DirtyUnverified
-                        } else {
-                            WorktreePosture::VerifiedDiff
-                        };
-                        if *exit_ok {
-                            shadow.consecutive_check_failures = 0;
-                        } else {
-                            shadow.consecutive_check_failures += 1;
-                        }
+                        let next = res.expect("ordinary command legal in ReadWrite");
                         if *tracked_tree_mutated_during_cmd {
-                            shadow.mutation_epoch += 1;
-                        }
-                        shadow.turns_elapsed += 1;
-                        shadow.collapsible_turns += 1;
-                        shadow.consecutive_folds = 0;
-                        shadow.pending_kv_rollback = false;
-                        state = next;
-                    }
-                }
-                ExoTransitionEvent::ExploratoryBashCompleted {
-                    tracked_tree_mutated_during_cmd,
-                    tracked_diff_nonempty_vs_base,
-                    ..
-                }
-                | ExoTransitionEvent::ExploratoryPythonCompleted {
-                    tracked_tree_mutated_during_cmd,
-                    tracked_diff_nonempty_vs_base,
-                    ..
-                } => {
-                    if shadow.access_mode == SessionAccessMode::ReadOnly {
-                        prop_assert!(res.is_err());
-                    } else {
-                        let next = res.expect("Exploratory Bash/Python legal in ReadWrite");
-                        if !*tracked_diff_nonempty_vs_base {
-                            shadow.posture = WorktreePosture::Clean;
-                        } else if *tracked_tree_mutated_during_cmd
-                            || shadow.posture == WorktreePosture::Clean
-                        {
-                            shadow.posture = WorktreePosture::DirtyUnverified;
-                        }
-                        if *tracked_tree_mutated_during_cmd {
+                            shadow.posture = if *tracked_diff_nonempty_vs_base {
+                                WorktreePosture::DirtyUnverified
+                            } else {
+                                WorktreePosture::Clean
+                            };
                             shadow.mutation_epoch += 1;
                         }
                         shadow.turns_elapsed += 1;
@@ -1078,8 +1016,7 @@ proptest! {
                 } => {
                     let bad_posture = matches!(
                         restored_posture,
-                        WorktreePosture::DirtyUnverified
-                            | WorktreePosture::DirtyCheckFailed
+                        WorktreePosture::DirtyCheckFailed
                             | WorktreePosture::IntegrationUnverified
                     );
                     if !shadow.expected_can_rewind() || bad_posture {
@@ -1171,10 +1108,7 @@ proptest! {
                     if pre_posture == WorktreePosture::Clean {
                         prop_assert_eq!(next.posture, WorktreePosture::Clean);
                     }
-                    if matches!(
-                        channel,
-                        ExoChannel::Commit | ExoChannel::Bash | ExoChannel::Python
-                    ) {
+                    if *channel == ExoChannel::Commit {
                         shadow.consecutive_check_failures += 1;
                         if shadow.access_mode == SessionAccessMode::ReadWrite
                             && shadow.posture != WorktreePosture::Clean
