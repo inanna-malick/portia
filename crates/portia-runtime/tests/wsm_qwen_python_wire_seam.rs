@@ -40,7 +40,7 @@ const SYNTH_NUM_Q_HEADS: usize = 2;
 const SYNTH_NUM_KV_HEADS: usize = 1;
 const SYNTH_HEAD_DIM: usize = 128;
 const SYNTH_RMS_NORM_EPS: f64 = 1e-6;
-const SYNTH_MODEL_FAMILY: &str = "Qwen/Qwen3-0.6B-Base";
+const SYNTH_MODEL_FAMILY: &str = "portia-test/tiny-qwen3-cpu";
 
 const QWEN3_TOOL_CALL_OPEN: usize = 151_657;
 const QWEN3_TOOL_CALL_CLOSE: usize = 151_658;
@@ -520,7 +520,7 @@ impl SharedQwen3WorkerEnv {
         let temp_dir = tempfile::tempdir().expect("create temp dir for synthetic Qwen3");
         let checkpoint_dir = temp_dir
             .path()
-            .join("models--Qwen--Qwen3-0.6B-Base")
+            .join("models--portia-test--tiny-qwen3-cpu")
             .join("snapshots")
             .join("0123456789abcdef0123456789abcdef01234567");
         std::fs::create_dir_all(&checkpoint_dir).expect("create snapshot dir");
@@ -635,6 +635,21 @@ fn test_1_live_qwen3_runtime_metadata_and_measured_worker_hello_r2_19() {
     let mut env = shared_env()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // R2-19 negative guard: claiming a 2-layer synthetic checkpoint is `Qwen/Qwen3-0.6B-Base` (28 layers) MUST fail closed!
+    let spoof_err = StdioQwenWorkerClient::spawn_default_with_options(
+        env.checkpoint_dir.to_str().expect("utf-8"),
+        Some(Path::new("none")),
+        &WorkerLaunchOptions {
+            model_family: Some("Qwen/Qwen3-0.6B-Base".to_string()),
+            allow_cartridge_model_mismatch: false,
+            trace_jsonl: None,
+        },
+    )
+    .expect_err("R2-19 must reject 2-layer checkpoint masquerading as Qwen/Qwen3-0.6B-Base");
+    assert!(
+        format!("{spoof_err:#}").contains("measured_hello"),
+        "unexpected R2-19 spoof error: {spoof_err:#}"
+    );
     let expected_compat = compute_snapshot_compatibility_key(
         &env.checkpoint_dir,
         Some(SYNTH_MODEL_FAMILY),
