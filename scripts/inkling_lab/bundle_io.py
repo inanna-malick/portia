@@ -1719,7 +1719,7 @@ append_or_upsert_bundle = append_to_unified_bundle
 def load_bundle(bundle_dir: Path | str) -> LoadedUnifiedBundle:
     """Pin `<bundle_dir>/current` once to an immutable `generations/gen_<uuid>` snapshot, verify
     `generation_manifest.json` member SHA-256 digests across all 4 open files, and load the
-    complete `Parquet + states.safetensors` bundle (`[R2-15]`).""""""
+    complete `Parquet + states.safetensors` bundle (`[R2-15]`)."""
     resolved = _resolve_bundle_read_paths_detailed(bundle_dir)
     paths = resolved.paths
     anchors_tbl, ef_tbl, as_tbl, _, manifest_obj = _open_read_and_validate_parquet_tables(resolved)
