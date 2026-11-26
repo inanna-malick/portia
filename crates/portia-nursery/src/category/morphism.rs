@@ -113,20 +113,6 @@ pub struct TwinPair {
 }
 
 impl TwinPair {
-    /// Return `(left_expected_route, right_expected_route)` across both twin arms.
-    #[must_use]
-    pub fn expected_routes(&self) -> (ExpectedRoute, ExpectedRoute) {
-        let l = match &self.left {
-            CategoryWorldSpec::Discourse(s) => s.expected_route,
-            CategoryWorldSpec::Reduction(s) => s.expected_route,
-        };
-        let r = match &self.right {
-            CategoryWorldSpec::Discourse(s) => s.expected_route,
-            CategoryWorldSpec::Reduction(s) => s.expected_route,
-        };
-        (l, r)
-    }
-
     /// Deterministically replay this `TwinPair` from `(self.left_tape, self.right_tape)` alone
     /// (clearing recorded traces via `reset_for_replay()` and re-applying
     /// `reverse_action_assignment` when `self.action_assignment_reversed` is set).
