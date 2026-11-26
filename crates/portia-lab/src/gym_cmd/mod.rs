@@ -1088,7 +1088,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         .take(36)
         .collect();
     let container_id = format!("portia-exo-task-{slug}-{}-{seq}", std::process::id());
-    let episode_id = format!("{}-{seq}", agent_spec.task_id);
+    let episode_id = format!("{}-{}", agent_spec.task_id, Uuid::new_v4());
     let patch_path = artifacts_root.join(&agent_spec.task_id).join("model.patch");
     let episode_staging_dir = cfg
         .capture_bundle_dir
