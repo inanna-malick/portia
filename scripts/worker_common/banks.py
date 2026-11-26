@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from enum import StrEnum
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -42,6 +43,66 @@ class SpliceRegime(StrEnum):
 
     TIP_OF_PHASE_EXACT = "tip_of_phase_exact"
     INTERIOR_COLLARED_SPLICE = "interior_collared_splice"
+
+
+class RmsNormWeightConvention(StrEnum):
+    """Canonical RMSNorm learned-scale convention shared with Rust `portia_core::RmsNormWeightConvention`."""
+
+    DIRECT_WEIGHT = "direct_weight"
+    ONE_PLUS_OFFSET = "one_plus_offset"
+
+
+class QueryLayout(StrEnum):
+    """Canonical GQA query projection layout shared with Rust `portia_core::QueryLayout`."""
+
+    PLAIN = "plain"
+    INTERLEAVED_OUTPUT_GATE = "interleaved_output_gate"
+
+
+class LayerAttentionKind(StrEnum):
+    """Per-layer attention operator class shared with Rust `portia_core::LayerAttentionKind`."""
+
+    FULL_GQA = "full_gqa"
+    GATED_DELTANET = "gated_deltanet"
+
+
+class OutputHeadBinding(StrEnum):
+    """Physical `lm_head` tying state shared with Rust `portia_core::OutputHeadBinding`."""
+
+    TIED_TO_EMBED = "tied_to_embed"
+    UNTIED = "untied"
+
+
+class DiscoveryArm(StrEnum):
+    """Three-arm sibling discovery & denominator-retention control modes (`Deflated@K`, `Random@K`, `ShamDeflate@K`)."""
+
+    DEFLATED = "deflated"
+    RANDOM = "random"
+    SHAM_DEFLATE = "sham_deflate"
+
+
+class QwenStopReason(StrEnum):
+    """Exact Qwen3 / Qwen3.5 decode termination classification (`151645`, `151643`, `151644`, other stop, length cap)."""
+
+    IM_END_151645 = "im_end_151645"
+    ENDOFTEXT_151643 = "endoftext_151643"
+    IM_START_151644 = "im_start_151644"
+    OTHER_STOP_TOKEN = "other_stop_token"
+    LENGTH_CAP_CENSORED = "length_cap_censored"
+
+
+def classify_qwen_stop_token(stop_tid: int | None) -> str:
+    """Classify an emitted stop token ID (or `None` when capped at `max_new_tokens`) into `QwenStopReason`."""
+    if stop_tid is None:
+        return QwenStopReason.LENGTH_CAP_CENSORED.value
+    tid = int(stop_tid)
+    if tid == 151645:
+        return QwenStopReason.IM_END_151645.value
+    if tid == 151643:
+        return QwenStopReason.ENDOFTEXT_151643.value
+    if tid == 151644:
+        return QwenStopReason.IM_START_151644.value
+    return QwenStopReason.OTHER_STOP_TOKEN.value
 
 
 _SIMPLE_BANKS: dict[str, str] = {BASE_BANK: BASE_BANK, ORIENT_TRUNK_BANK: ORIENT_TRUNK_BANK}
@@ -599,4 +660,133 @@ def copy_qwen_mlp_slot_entries(
         mlp.gate_proj.weight[lo:hi].copy_(resolved["w_gate"])
         mlp.up_proj.weight[lo:hi].copy_(resolved["w_up"])
         mlp.down_proj.weight[:, lo:hi].copy_(resolved["w_down"])
+
+
+def stage_qwen_mlp_slot_entries(
+    mlp: Any,
+    slot_entries: Any,
+    *,
+    torch_mod: Any,
+    cache_in_dict: bool = False,
+) -> list[tuple[int, int, Any, Any, Any]]:
+    """Pre-convert and validate all `(lo, hi, w_gate, w_up, w_down)` tensors on target device/dtype
+    before mutating any physical MLP parameter slice (`R2-19` staged bank installation)."""
+    gw = mlp.gate_proj.weight
+    dtype, dev = gw.dtype, gw.device
+    m_total, d_model = int(gw.shape[0]), int(gw.shape[1])
+    staged: list[tuple[int, int, Any, Any, Any]] = []
+    for s in slot_entries if isinstance(slot_entries, list) else [slot_entries]:
+        lo, hi = int(s["slot_lo"]), int(s["slot_hi"])
+        if not 0 <= lo < hi <= m_total:
+            raise ValueError(f"Slot range [{lo}, {hi}) out of bounds for MLP width {m_total}")
+        span = hi - lo
+        resolved: dict[str, Any] = {}
+        for k, exp_shape in (("w_gate", (span, d_model)), ("w_up", (span, d_model)), ("w_down", (d_model, span))):
+            v = s[k]
+            if isinstance(v, torch_mod.Tensor):
+                t = (
+                    v.detach().to(device=dev, dtype=dtype).contiguous()
+                    if (v.device != dev or v.dtype != dtype or not v.is_contiguous())
+                    else v
+                )
+            else:
+                t = (
+                    torch_mod.tensor(v, dtype=torch_mod.float32, device="cpu")
+                    .to(dtype=dtype)
+                    .to(device=dev)
+                    .contiguous()
+                )
+            if tuple(t.shape) != exp_shape:
+                raise ValueError(f"Staged {k} shape {tuple(t.shape)} != expected {exp_shape}")
+            if not bool(torch_mod.isfinite(t).all().item()):
+                raise ValueError(f"Staged {k} contains non-finite values")
+            if cache_in_dict:
+                s[k] = t
+            resolved[k] = t
+        staged.append((lo, hi, resolved["w_gate"], resolved["w_up"], resolved["w_down"]))
+    return staged
+
+
+def snapshot_qwen_mlp_tail_slices(
+    layers: Any,
+    layer_indices: Any,
+    lo: int,
+    hi: int,
+) -> dict[int, tuple[Any, Any, Any]]:
+    """Snapshot `[lo:hi]` `(gate, up, down)` weight slices before an in-place bank mount for rollback."""
+    snap: dict[int, tuple[Any, Any, Any]] = {}
+    if hi <= lo:
+        return snap
+    for raw_idx in sorted(int(i) for i in layer_indices):
+        if 0 <= raw_idx < len(layers):
+            mlp = layers[raw_idx].mlp
+            if int(mlp.gate_proj.weight.shape[0]) >= hi:
+                snap[raw_idx] = (
+                    mlp.gate_proj.weight[lo:hi].detach().clone(),
+                    mlp.up_proj.weight[lo:hi].detach().clone(),
+                    mlp.down_proj.weight[:, lo:hi].detach().clone(),
+                )
+    return snap
+
+
+def restore_qwen_mlp_tail_slices(
+    layers: Any,
+    snapshot: dict[int, tuple[Any, Any, Any]],
+    lo: int,
+    hi: int,
+    *,
+    torch_mod: Any,
+) -> None:
+    """Restore snapshotted `[lo:hi]` `(gate, up, down)` slices under `torch.no_grad()`."""
+    if hi <= lo or not snapshot:
+        return
+    with torch_mod.no_grad():
+        for l_idx, (g_bak, u_bak, d_bak) in snapshot.items():
+            mlp = layers[l_idx].mlp
+            mlp.gate_proj.weight[lo:hi].copy_(g_bak)
+            mlp.up_proj.weight[lo:hi].copy_(u_bak)
+            mlp.down_proj.weight[:, lo:hi].copy_(d_bak)
+
+
+def compute_mounted_qwen_banks_sha256(
+    cartridges: dict[str, Any],
+    permanent_static_layers: dict[str, Any],
+    *,
+    torch_mod: Any,
+    compute_dtype: Any = None,
+) -> str | None:
+    """Compute a deterministic SHA-256 over all mounted dynamic & permanent-static SwiGLU slot banks (`R2-19`)."""
+    if not cartridges and not permanent_static_layers:
+        return None
+    dt = compute_dtype if compute_dtype is not None else torch_mod.bfloat16
+    hasher = hashlib.sha256()
+    hasher.update(b"portia-mounted-qwen-banks-v1\0")
+
+    def _hash_layer_map(tag: str, lmap: dict[str, Any]) -> None:
+        hasher.update(tag.encode("utf-8") + b"\0")
+        for lkey in sorted(lmap.keys(), key=lambda s: int(s) if str(s).isdigit() else -1):
+            entries = lmap[lkey]
+            ent_list = entries if isinstance(entries, list) else [entries]
+            hasher.update(f"L{lkey}:{len(ent_list)}\0".encode("utf-8"))
+            for ent in sorted(ent_list, key=lambda e: (int(e["slot_lo"]), int(e["slot_hi"]))):
+                lo, hi = int(ent["slot_lo"]), int(ent["slot_hi"])
+                hasher.update(lo.to_bytes(4, "little", signed=False))
+                hasher.update(hi.to_bytes(4, "little", signed=False))
+                for wname in ("w_gate", "w_up", "w_down"):
+                    v = ent[wname]
+                    t = (
+                        v.detach().to(device="cpu", dtype=dt)
+                        if isinstance(v, torch_mod.Tensor)
+                        else torch_mod.tensor(v, dtype=torch_mod.float32, device="cpu").to(dtype=dt)
+                    )
+                    # Canonicalize IEEE-754f32 view for numpy byte stability across torch versions:
+                    tf = t.to(dtype=torch_mod.float32).contiguous()
+                    tf = torch_mod.where(tf == 0.0, torch_mod.zeros_like(tf), tf)
+                    hasher.update(tf.numpy().tobytes())
+
+    _hash_layer_map("__permanent_static__", permanent_static_layers)
+    for bkey in sorted(k for k in cartridges.keys() if k != BASE_BANK):
+        if isinstance(cartridges[bkey], dict):
+            _hash_layer_map(bkey, cartridges[bkey])
+    return hasher.hexdigest()
 

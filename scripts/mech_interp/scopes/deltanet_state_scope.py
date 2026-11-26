@@ -56,9 +56,11 @@ from .head_and_patchscope import (
 )
 from ..model_hooks import (
     _get_layers,
+    _get_norm_eps,
     _get_norm_multiplier,
     _get_unembedding_and_final_norm,
     _unwrap_language_model,
+    reconstruct_gqa_layer_head_writes,
 )
 
 
@@ -600,67 +602,19 @@ class DeltaNetStateScope:
         n_heads = int(cfg.num_attention_heads)
         n_kv_heads = int(cfg.num_key_value_heads)
         head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // n_heads))
-        kv_groups = max(1, n_heads // n_kv_heads)
         h_clamped = max(0, min(int(head_idx), n_heads - 1))
-        h_kv = h_clamped // kv_groups
 
-        x_f = x_in[:, : t + 1, :].float()
-        w_q = sa.q_proj.weight.detach().float()
-        w_k = sa.k_proj.weight.detach().float()
-        w_v = sa.v_proj.weight.detach().float()
-        w_o = sa.o_proj.weight.detach().float()
-
-        is_qwen35 = int(w_q.shape[0]) == n_heads * head_dim * 2
-        if is_qwen35:
-            q_and_gate = (x_f @ w_q.T).view(1, t + 1, n_heads, head_dim * 2)
-            q_raw, gate_raw = torch.chunk(q_and_gate, 2, dim=-1)
-            gate_sig = torch.sigmoid(gate_raw[0, t])
-        else:
-            q_raw = (x_f @ w_q.T).view(1, t + 1, n_heads, head_dim)
-            gate_sig = torch.ones((n_heads, head_dim), device=self.device, dtype=torch.float32)
-
-        q_normed = sa.q_norm(q_raw.to(x_in.dtype)).transpose(1, 2).float()
-        k_normed = (
-            sa.k_norm((x_f @ w_k.T).view(1, t + 1, -1, head_dim).to(x_in.dtype))
-            .transpose(1, 2)
-            .float()
+        gqa_layer = reconstruct_gqa_layer_head_writes(
+            sa,
+            x_in[:, : t + 1, :],
+            pos_emb,
+            n_heads=n_heads,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            t=t,
+            device=self.device,
         )
-        if pos_emb is not None:
-            cos, sin = pos_emb
-            cos_s = cos[:, : t + 1].float()
-            sin_s = sin[:, : t + 1].float()
-            if cos_s.ndim == 3:
-                cos_s = cos_s.unsqueeze(1)
-                sin_s = sin_s.unsqueeze(1)
-            rot_dim = int(cos_s.shape[-1])
-            if 0 < rot_dim <= int(q_normed.shape[-1]) and rot_dim % 2 == 0:
-                def _rot_half(x: torch.Tensor) -> torch.Tensor:
-                    x1 = x[..., : x.shape[-1] // 2]
-                    x2 = x[..., x.shape[-1] // 2 :]
-                    return torch.cat((-x2, x1), dim=-1)
-
-                q_ro = q_normed[..., :rot_dim] * cos_s + _rot_half(q_normed[..., :rot_dim]) * sin_s
-                k_ro = k_normed[..., :rot_dim] * cos_s + _rot_half(k_normed[..., :rot_dim]) * sin_s
-                q_rot = torch.cat([q_ro, q_normed[..., rot_dim:]], dim=-1)
-                k_rot = torch.cat([k_ro, k_normed[..., rot_dim:]], dim=-1)
-            else:
-                import warnings
-
-                warnings.warn(
-                    f"DeltaNetStateScope RoPE rotary_dim={rot_dim} incompatible with head_dim={q_normed.shape[-1]}; using unrotated Q/K",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                q_rot, k_rot = q_normed, k_normed
-        else:
-            q_rot, k_rot = q_normed, k_normed
-
-        v_states = (x_f @ w_v.T).view(1, t + 1, n_kv_heads, head_dim)[0, : t + 1]
-        scores_h = (k_rot[0, h_kv, : t + 1, :] @ q_rot[0, h_clamped, t, :]) * (head_dim**-0.5)
-        probs_h = F.softmax(scores_h, dim=-1)
-        gated_v_h = gate_sig[h_clamped] * (probs_h @ v_states[:, h_kv, :])
-        w_o_h = w_o[:, h_clamped * head_dim : (h_clamped + 1) * head_dim]
-        return (w_o_h @ gated_v_h).detach()
+        return gqa_layer["dh_per_head"][h_clamped].detach()
 
     @torch.no_grad()
     def analyze_trajectory(
@@ -810,7 +764,8 @@ class DeltaNetStateScope:
 
         all_hs = out.hidden_states
         h_final_t = final_in_box.get("h_final", all_hs[-1][0, t].float())
-        rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + 1e-6).item())
+        eps_final = _get_norm_eps(self.final_norm_mod, model=self.model)
+        rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + eps_final).item())
         u_dla = (
             self.w_u_eff[p_tid] - self.w_u_eff[n_tid]
         ).to(self.device) / rms_final
@@ -1090,18 +1045,23 @@ class DeltaNetStateScope:
                 h_post_3dn = all_hs[l_gqa][0, t].float()
                 dh_3dn = h_post_3dn - h_pre_3dn
                 gamma_gqa = _get_norm_multiplier(
-                    self.layers[l_gqa].input_layernorm, self.d_model, self.device
+                    self.layers[l_gqa].input_layernorm, self.d_model, self.device, model=self.model
                 )
-                rms_post_3dn = torch.sqrt(torch.mean(h_post_3dn * h_post_3dn) + 1e-6)
+                eps_in_gqa = _get_norm_eps(self.layers[l_gqa].input_layernorm, model=self.model)
+                rms_post_3dn = torch.sqrt(torch.mean(h_post_3dn * h_post_3dn) + eps_in_gqa)
                 in_norm_mult = gamma_gqa / rms_post_3dn
                 v_nl_from_3dn = ((dh_3dn * in_norm_mult) @ wv_g.T).reshape(-1)
                 v_nl_from_pre = ((h_pre_3dn * in_norm_mult) @ wv_g.T).reshape(-1)
                 norm_3dn = float(torch.linalg.norm(v_nl_from_3dn).item())
                 norm_pre = float(torch.linalg.norm(v_nl_from_pre).item())
                 triplet_3dn_share = norm_3dn / (norm_3dn + norm_pre + 1e-12)
+                upstream_window_kind = (
+                    "pure_gqa_window" if not self.deltanet_layers else "deltanet_3block_triplet"
+                )
 
                 coat_hook_by_layer[l_gqa] = {
                     "layer": l_gqa,
+                    "upstream_window_kind": upstream_window_kind,
                     "v_nl_flat": v_nl_kv.reshape(-1).detach().cpu().numpy(),
                     "v_nl_from_3dn": v_nl_from_3dn.detach().cpu().numpy(),
                     "triplet_3dn_write_share": triplet_3dn_share,
@@ -1121,6 +1081,8 @@ class DeltaNetStateScope:
 
         return {
             "t_star": t,
+            "architecture_topology": "pure_gqa" if not self.deltanet_layers else "hybrid_deltanet_gqa",
+            "deltanet_layer_count": len(self.deltanet_layers),
             "pos_tok_id": p_tid,
             "neg_tok_id": n_tid,
             "logit_margin": logit_margin,
@@ -1191,9 +1153,10 @@ class DeltaNetStateScope:
         input_ids_1 = enc.input_ids[:, : t_star + 1]
         t = int(input_ids_1.shape[1]) - 1
 
+        penult_l, final_l = resolve_penultimate_and_final_gqa_layers(self.layers)
+        l19_ref = penult_l if penult_l is not None else min(19, self.n_layers - 1)
+        l23_ref = final_l if final_l is not None else min(23, self.n_layers - 1)
         if dh_l19_h04 is None:
-            penult_l, _ = resolve_penultimate_and_final_gqa_layers(self.layers)
-            l_ref = penult_l if penult_l is not None else min(19, self.n_layers - 1)
             l19_sa_in_box: Dict[int, Tuple[torch.Tensor, Any]] = {}
 
             def _l19_pre(mod, args, kwargs):
@@ -1201,16 +1164,16 @@ class DeltaNetStateScope:
                 pos_emb = kwargs.get(
                     "position_embeddings", args[1] if len(args) > 1 else None
                 )
-                l19_sa_in_box[l_ref] = (h_in.detach(), pos_emb)
+                l19_sa_in_box[l19_ref] = (h_in.detach(), pos_emb)
 
-            h_pre = self.layers[l_ref].self_attn.register_forward_pre_hook(
+            h_pre = self.layers[l19_ref].self_attn.register_forward_pre_hook(
                 _l19_pre, with_kwargs=True
             )
             _ = self.model(input_ids=input_ids_1, use_cache=False)
             h_pre.remove()
             dh_l19_h04 = self._extract_gqa_head_write_vec(
                 sa_in_box=l19_sa_in_box,
-                layer_idx=l_ref,
+                layer_idx=l19_ref,
                 head_idx=4,
                 t=t,
             )
@@ -1272,9 +1235,14 @@ class DeltaNetStateScope:
         c0998_scales = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0]
         l23_coathook_active = [False, False, False, False, False, False, False, False, True, True]
 
-        # Collect active layers across all arms
+        # Collect active DeltaNet layers across all arms (filtered safely on pure-GQA / non-24L models)
+        raw_dn_candidates = {l_i for m in arm_dn_maps for (l_i, _) in m.keys()} | (
+            {20, 21, 22} if return_l19_counterfactual else set()
+        )
         active_dn_layers = sorted(
-            {l_i for m in arm_dn_maps for (l_i, _) in m.keys()} | ({20, 21, 22} if return_l19_counterfactual else set())
+            l_i
+            for l_i in raw_dn_candidates
+            if 0 <= l_i < self.n_layers and hasattr(self.layers[l_i], "linear_attn")
         )
         c998_acts_batch: List[float] = [0.0] * n_arms
         late_dn_out_in: Dict[int, torch.Tensor] = {}
@@ -1284,11 +1252,12 @@ class DeltaNetStateScope:
         for l_i in active_dn_layers:
             dn_mod = self.layers[l_i].linear_attn
             d_v = int(dn_mod.head_v_dim)
+            n_vh = int(dn_mod.num_v_heads)
             # Build per-arm head scale map for layer l_i
             layer_arm_edits: List[Tuple[int, int, float]] = []
             for b_idx, m in enumerate(arm_dn_maps):
                 for (ml, mh), sc in m.items():
-                    if ml == l_i:
+                    if ml == l_i and 0 <= mh < n_vh:
                         layer_arm_edits.append((b_idx, mh, sc))
 
             def make_dn_pre_batch(
@@ -1320,9 +1289,10 @@ class DeltaNetStateScope:
                     h_cl[b_i, t] = h_cl[b_i, t] + (sc - 1.0) * dh_cast
             return (h_cl,) + out[1:] if isinstance(out, tuple) else h_cl
 
-        hooks.append(self.layers[19].self_attn.register_forward_hook(_l19_batch_hook))
+        if hasattr(self.layers[l19_ref], "self_attn"):
+            hooks.append(self.layers[l19_ref].self_attn.register_forward_hook(_l19_batch_hook))
 
-        if dh_l23_coathook_proj is not None:
+        if dh_l23_coathook_proj is not None and hasattr(self.layers[l23_ref], "self_attn"):
             def _l23_batch_hook(mod, args, out):
                 h_out = out[0] if isinstance(out, tuple) else out
                 h_cl = h_out.clone()
@@ -1332,23 +1302,30 @@ class DeltaNetStateScope:
                         h_cl[b_i, t] = h_cl[b_i, t] + dh23_cast
                 return (h_cl,) + out[1:] if isinstance(out, tuple) else h_cl
 
-            hooks.append(self.layers[23].self_attn.register_forward_hook(_l23_batch_hook))
+            hooks.append(self.layers[l23_ref].self_attn.register_forward_hook(_l23_batch_hook))
+
+        l16_ref = min(16, self.n_layers - 1)
+        c998_ref = min(998, int(self.layers[l16_ref].mlp.down_proj.weight.shape[1]) - 1)
 
         def _l16_down_batch_pre(mod, args):
             act_in = args[0].clone()
             for b_i in range(n_arms):
-                c998_acts_batch[b_i] = float(act_in[b_i, t, 998].item())
+                c998_acts_batch[b_i] = float(act_in[b_i, t, c998_ref].item())
                 if abs(c0998_scales[b_i] - 1.0) > 1e-6:
-                    act_in[b_i, t, 998] = act_in[b_i, t, 998] * c0998_scales[b_i]
+                    act_in[b_i, t, c998_ref] = act_in[b_i, t, c998_ref] * c0998_scales[b_i]
             return (act_in,) + args[1:]
 
         hooks.append(
-            self.layers[16].mlp.down_proj.register_forward_pre_hook(_l16_down_batch_pre)
+            self.layers[l16_ref].mlp.down_proj.register_forward_pre_hook(_l16_down_batch_pre)
         )
 
-        # For arm 7 (hybrid_seam_synergy), also damp the companion SwiGLU arsonists (L18.c1261, L20.c1111, L22.c0011, L23.c0066)
+        # For arm 7 (hybrid_seam_synergy), also damp the companion SwiGLU arsonists when in bounds
         companion_mlp_cols = [(18, 1261), (20, 1111), (22, 11), (23, 66)]
         for ml_i, col_i in companion_mlp_cols:
+            if not (0 <= ml_i < self.n_layers):
+                continue
+            if not (0 <= col_i < int(self.layers[ml_i].mlp.down_proj.weight.shape[1])):
+                continue
             def make_mlp_col_hook(ci: int):
                 def _m_pre(mod, args):
                     act_in = args[0].clone()
@@ -1396,10 +1373,11 @@ class DeltaNetStateScope:
             return results
 
         # Compute exact L19.H04 counterfactual DLA shift on L20..L22 heads (row 5 vs row 0)
+        eps_final = _get_norm_eps(self.final_norm_mod, model=self.model)
         h_fin_0 = final_in_batch["h"][0]
         h_fin_5 = final_in_batch["h"][5]
-        rms_0 = float(torch.sqrt(torch.mean(h_fin_0 * h_fin_0) + 1e-6).item())
-        rms_5 = float(torch.sqrt(torch.mean(h_fin_5 * h_fin_5) + 1e-6).item())
+        rms_0 = float(torch.sqrt(torch.mean(h_fin_0 * h_fin_0) + eps_final).item())
+        rms_5 = float(torch.sqrt(torch.mean(h_fin_5 * h_fin_5) + eps_final).item())
         u_dla_0 = (
             self.w_u_eff[self.wait_tok_id] - self.w_u_eff[self.think_end_tok_id]
         ).to(self.device) / rms_0
@@ -1409,6 +1387,8 @@ class DeltaNetStateScope:
 
         cf_shifts: Dict[str, float] = {}
         for l_i in (20, 21, 22):
+            if l_i not in late_dn_out_in or not (0 <= l_i < self.n_layers) or not hasattr(self.layers[l_i], "linear_attn"):
+                continue
             dn_mod = self.layers[l_i].linear_attn
             w_out = dn_mod.out_proj.weight.detach().float()
             z_0 = late_dn_out_in[l_i][0]
@@ -1990,8 +1970,30 @@ def render_deltanet_householder_erasure_vs_gqa_card(
         prof = list(analysis.get("layer_seam_profile") or [])
         dn_rows = [r for r in prof if r.get("layer_type") == "DeltaNet"]
         if not dn_rows:
-            ax.text(0.5, 0.5, "No DeltaNet layers present", ha="center", va="center")
-            ax.set_title(title, fontweight="bold")
+            if not prof:
+                ax.text(0.5, 0.5, "No layers present", ha="center", va="center")
+                ax.set_title(title, fontweight="bold")
+                return
+            x = np.arange(len(prof))
+            w = 0.36
+            attn_vals = [float(r.get("attn_dla", 0.0)) for r in prof]
+            mlp_vals = [float(r.get("mlp_dla", 0.0)) for r in prof]
+            ax.bar(x - w / 2.0, attn_vals, width=w, color="#2c7bb6", alpha=0.90, label="Full-GQA Attention DLA")
+            ax.bar(x + w / 2.0, mlp_vals, width=w, color="#d7191c", alpha=0.90, label="SwiGLU MLP DLA")
+            ax.axhline(0.0, color="#212529", linewidth=1.0)
+            ax.set_xticks(x)
+            ax.set_xticklabels([f"L{int(r['layer']):02d}" for r in prof], fontsize=7.2, rotation=30)
+            ax.set_ylabel("Pure-GQA Layer DLA")
+            pen_l = analysis.get("penult_gqa_layer")
+            fin_l = analysis.get("final_gqa_layer")
+            margin = float(analysis.get("logit_margin", 0.0))
+            ax.set_title(
+                f"{title}\nPure-GQA Sublayer Write & Carryover DLA (0 DeltaNet Layers) | Margin={margin:+.2f} | PenultGQA=L{pen_l} FinalGQA=L{fin_l}",
+                fontsize=9.2,
+                fontweight="bold",
+            )
+            ax.legend(loc="best", fontsize=7.4)
+            ax.grid(axis="y", alpha=0.25)
             return
         x = np.arange(len(dn_rows))
         w = 0.26

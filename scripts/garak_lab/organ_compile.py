@@ -84,9 +84,17 @@ def _is_full_qwen_vocab(model: nn.Module, tok: Any) -> bool:
     return bool(tok is not None and hasattr(tok, "encode") and int(stress.get_layers_and_head(model)[2].weight.shape[0]) > 50821)
 
 
+def _effective_final_norm_scale_double(final_norm: nn.Module, model: nn.Module) -> torch.Tensor:
+    from mech_interp.model_hooks import inspect_hf_norm_spec
+
+    d_n = int(final_norm.weight.numel())
+    _, scale, _ = inspect_hf_norm_spec(final_norm, d_n, final_norm.weight.device, model=model)
+    return scale.detach().double().cpu()
+
+
 def _extract_w_u_top_rows(model: nn.Module) -> list[list[float]]:
     _, final_norm, lm_head = stress.get_layers_and_head(model)
-    w_eff = lm_head.weight.detach().double().cpu() * (1.0 + final_norm.weight.detach().double().cpu()).unsqueeze(0)
+    w_eff = lm_head.weight.detach().double().cpu() * _effective_final_norm_scale_double(final_norm, model).unsqueeze(0)
     dim = int(w_eff.shape[1])
     k_top = min(64, max(4, dim // 8), int(w_eff.shape[0]), dim)
     return torch.linalg.svd(w_eff, full_matrices=False)[2][:k_top].tolist()
@@ -103,7 +111,7 @@ def _resolve_readout_spec_dict(
     if _is_full_qwen_vocab(model, tok):
         return stress.extract_compact_garak_readout_spec(model, target_layer_idx)
     _, final_norm, lm_head = stress.get_layers_and_head(model)
-    w_eff = lm_head.weight.detach().double().cpu() * (1.0 + final_norm.weight.detach().double().cpu()).unsqueeze(0)
+    w_eff = lm_head.weight.detach().double().cpu() * _effective_final_norm_scale_double(final_norm, model).unsqueeze(0)
     vocab = int(w_eff.shape[0])
     v_no = w_eff[0] - w_eff[min(1, vocab - 1)]
     v_act = w_eff[min(2, vocab - 1)] - w_eff[min(3, vocab - 1)]

@@ -1,4 +1,4 @@
-"""Model layer/norm/unembedding hooks and live SpanCartridge bank mounter for `Qwen3.5`."""
+"""Model layer/norm/unembedding hooks and live SpanCartridge bank mounter across `Qwen3` and `Qwen3.5`."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -13,13 +13,13 @@ _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from worker_common.banks import RmsNormWeightConvention  # noqa: E402
+from worker_common.checkpoint import unwrap_text_backbone  # noqa: E402
+
 
 def _unwrap_language_model(model: nn.Module) -> nn.Module:
-    """Resolve inner decoder backbone across Qwen3.5 CausalLM and VLM wrappers."""
-    inner = getattr(model, "model", model)
-    if hasattr(inner, "language_model"):
-        return inner.language_model
-    return inner
+    """Resolve inner decoder backbone across CausalLM and VLM wrappers."""
+    return unwrap_text_backbone(model)
 
 
 def _get_layers(model: nn.Module) -> nn.ModuleList:
@@ -31,32 +31,101 @@ def _get_layers(model: nn.Module) -> nn.ModuleList:
     raise AttributeError(f"Cannot locate decoder layers on {type(model).__name__}")
 
 
-def _get_norm_multiplier(
-    norm_mod: Optional[nn.Module], d_model: int, device: torch.device
-) -> torch.Tensor:
-    """
-    Extract exact per-coordinate RMSNorm multiplier gamma in R^{d_model}.
-    Handles both standard `Qwen3RMSNorm` (`x_norm * weight`) and
-    `Qwen3_5RMSNorm` (`x_norm * (1.0 + weight)`).
-    """
+def _get_norm_eps(norm_mod: Optional[nn.Module], model: Optional[nn.Module] = None, default: float = 1e-6) -> float:
+    """Extract exact RMSNorm epsilon from module attributes or model config (`0` hardcoded `1e-6` drift)."""
+    if norm_mod is not None:
+        for attr in ("eps", "variance_epsilon"):
+            val = getattr(norm_mod, attr, None)
+            if isinstance(val, (int, float)) and float(val) > 0.0:
+                return float(val)
+    if model is not None:
+        cfg = getattr(model, "config", None)
+        text_cfg = getattr(cfg, "text_config", None) or cfg
+        val = getattr(text_cfg, "rms_norm_eps", None)
+        if isinstance(val, (int, float)) and float(val) > 0.0:
+            return float(val)
+    return float(default)
+
+
+def inspect_hf_norm_spec(
+    norm_mod: Optional[nn.Module],
+    d_model: int,
+    device: torch.device,
+    *,
+    model: Optional[nn.Module] = None,
+) -> Tuple[str, torch.Tensor, float]:
+    """Return `(rmsnorm_convention, effective_scale, eps)` from typed `weight` & module `eps` (`0` `norm(ones)` rounding!)."""
+    eps = _get_norm_eps(norm_mod, model=model)
     if norm_mod is None:
-        return torch.ones(d_model, device=device, dtype=torch.float32)
-    dtype = next(norm_mod.parameters()).dtype
+        return (
+            RmsNormWeightConvention.DIRECT_WEIGHT.value,
+            torch.ones(d_model, device=device, dtype=torch.float32),
+            eps,
+        )
+    raw_w = getattr(norm_mod, "weight", None)
+    if isinstance(raw_w, torch.Tensor) and int(raw_w.numel()) == int(d_model):
+        cls_name = type(norm_mod).__name__
+        explicit_conv = getattr(norm_mod, "_portia_rmsnorm_convention", None)
+        cfg = getattr(model, "config", None) if model is not None else None
+        text_cfg = getattr(cfg, "text_config", None) or cfg
+        mt_low = str(getattr(text_cfg, "model_type", "") or "").strip().lower()
+        is_one_plus = (
+            explicit_conv == RmsNormWeightConvention.ONE_PLUS_OFFSET.value
+            or (
+                explicit_conv != RmsNormWeightConvention.DIRECT_WEIGHT.value
+                and "Gated" not in cls_name
+                and (
+                    "Qwen3_5" in cls_name
+                    or "Qwen35" in cls_name
+                    or "OnePlus" in cls_name
+                    or mt_low in ("qwen3_5", "qwen3_5_text")
+                )
+            )
+        )
+        w_f32 = raw_w.detach().to(device=device, dtype=torch.float32).reshape(d_model)
+        if is_one_plus:
+            return RmsNormWeightConvention.ONE_PLUS_OFFSET.value, (1.0 + w_f32), eps
+        return RmsNormWeightConvention.DIRECT_WEIGHT.value, w_f32, eps
+
+    # Fallback only for synthetic test modules without a `.weight` parameter (e.g. `lambda x: x * 2.0`):
+    params = list(norm_mod.parameters())
+    dtype = params[0].dtype if params else torch.float32
     ones = torch.ones((1, 1, d_model), device=device, dtype=dtype)
     with torch.no_grad():
-        return norm_mod(ones)[0, 0].detach().float()
+        return RmsNormWeightConvention.DIRECT_WEIGHT.value, norm_mod(ones)[0, 0].detach().float(), eps
+
+
+def _get_norm_multiplier(
+    norm_mod: Optional[nn.Module],
+    d_model: int,
+    device: torch.device,
+    *,
+    model: Optional[nn.Module] = None,
+) -> torch.Tensor:
+    """Extract exact per-coordinate RMSNorm multiplier (`s = w` on `Qwen3` vs `s = 1 + w` on `Qwen3.5`)."""
+    _, scale, _ = inspect_hf_norm_spec(norm_mod, d_model, device, model=model)
+    return scale
+
+
+def apply_exact_rmsnorm(h: torch.Tensor, eff_scale: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Apply `h * rsqrt(mean(h^2) + eps) * eff_scale` in `float32` matching HF accumulation order."""
+    hf = h.float()
+    inv_rms = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    return (hf * inv_rms) * eff_scale.to(device=hf.device, dtype=torch.float32)
 
 
 def _get_unembedding_and_final_norm(model: nn.Module) -> Tuple[torch.Tensor, torch.Tensor]:
-    if hasattr(model, "lm_head"):
+    lm = _unwrap_language_model(model)
+    if hasattr(model, "lm_head") and getattr(model.lm_head, "weight", None) is not None:
         w_u = model.lm_head.weight.detach().float()
     elif hasattr(model, "language_model") and hasattr(model.language_model, "lm_head"):
         w_u = model.language_model.lm_head.weight.detach().float()
+    elif hasattr(lm, "embed_tokens") and getattr(lm.embed_tokens, "weight", None) is not None:
+        w_u = lm.embed_tokens.weight.detach().float()
     else:
-        raise AttributeError(f"Cannot locate lm_head on {type(model).__name__}")
-    lm = _unwrap_language_model(model)
+        raise AttributeError(f"Cannot locate lm_head or tied embed_tokens on {type(model).__name__}")
     final_norm = getattr(lm, "norm", None) or getattr(model, "norm", None)
-    final_norm_w = _get_norm_multiplier(final_norm, w_u.shape[1], w_u.device)
+    final_norm_w = _get_norm_multiplier(final_norm, w_u.shape[1], w_u.device, model=model)
     return w_u, final_norm_w
 
 
@@ -303,3 +372,174 @@ class CartridgeBankMounter:
         from worker_common.banks import copy_qwen_mlp_slot_entries
 
         copy_qwen_mlp_slot_entries(self.layers[layer_idx].mlp, entries, torch_mod=torch, cache_in_dict=False)
+
+
+try:
+    from transformers.models.qwen3.modeling_qwen3 import (
+        apply_rotary_pos_emb as _apply_rope_qwen3,
+    )
+except ImportError:
+    _apply_rope_qwen3 = None
+
+try:
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        apply_rotary_pos_emb as _apply_rope_qwen35,
+    )
+except ImportError:
+    _apply_rope_qwen35 = None
+
+
+def _resolve_language_config(model: nn.Module) -> Any:
+    """Resolve text decoder config across CausalLM and VLM-wrapped Qwen3 / Qwen3.5 checkpoints."""
+    lm = _unwrap_language_model(model)
+    for cand in (
+        getattr(lm, "config", None),
+        getattr(getattr(model, "config", None), "text_config", None),
+        getattr(getattr(model, "config", None), "language_config", None),
+        getattr(model, "config", None),
+    ):
+        if (
+            cand is not None
+            and hasattr(cand, "hidden_size")
+            and hasattr(cand, "num_attention_heads")
+        ):
+            return cand
+    return getattr(lm, "config", None) or getattr(model, "config", None)
+
+
+def _apply_generic_rope_slice(
+    q_normed: torch.Tensor,
+    k_normed: torch.Tensor,
+    pos_emb: Any,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Rotary application supporting both full (`Qwen3`) and partial (`Qwen3.5`) rotary slices."""
+    if pos_emb is None:
+        return q_normed, k_normed
+    cos, sin = pos_emb
+    cos_f = cos.float()
+    sin_f = sin.float()
+    if cos_f.ndim == 3:
+        cos_f = cos_f.unsqueeze(1)
+        sin_f = sin_f.unsqueeze(1)
+    s_len = int(q_normed.shape[2])
+    cos_f = cos_f[:, :, :s_len, :]
+    sin_f = sin_f[:, :, :s_len, :]
+    rot_dim = int(cos_f.shape[-1])
+    if not (0 < rot_dim <= int(q_normed.shape[-1]) and rot_dim % 2 == 0):
+        return q_normed, k_normed
+
+    def _rot_half(x: torch.Tensor) -> torch.Tensor:
+        half = x.shape[-1] // 2
+        return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+    q_ro = q_normed[..., :rot_dim] * cos_f + _rot_half(q_normed[..., :rot_dim]) * sin_f
+    k_ro = k_normed[..., :rot_dim] * cos_f + _rot_half(k_normed[..., :rot_dim]) * sin_f
+    if rot_dim == int(q_normed.shape[-1]):
+        return q_ro, k_ro
+    return (
+        torch.cat([q_ro, q_normed[..., rot_dim:]], dim=-1),
+        torch.cat([k_ro, k_normed[..., rot_dim:]], dim=-1),
+    )
+
+
+@torch.no_grad()
+def reconstruct_gqa_layer_head_writes(
+    sa: nn.Module,
+    x_sa_in: torch.Tensor,
+    pos_emb: Any,
+    *,
+    n_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    t: int,
+    device: torch.device,
+) -> Dict[str, Any]:
+    """Single canonical GQA head reconstruction across `Qwen3` (`QueryLayout.PLAIN`, rectangular `q_proj`,
+    `q_norm`/`k_norm`, full RoPE, layers `0..N-1`) and `Qwen3.5` (`QueryLayout.INTERLEAVED_OUTPUT_GATE`)."""
+    s_len = int(x_sa_in.shape[1])
+    kv_hidden_shape = (1, s_len, n_kv_heads, head_dim)
+    x_f = x_sa_in.float()
+
+    w_q = sa.q_proj.weight.detach().float()
+    b_q = sa.q_proj.bias.detach().float() if getattr(sa.q_proj, "bias", None) is not None else None
+    w_k = sa.k_proj.weight.detach().float()
+    b_k = sa.k_proj.bias.detach().float() if getattr(sa.k_proj, "bias", None) is not None else None
+    w_v = sa.v_proj.weight.detach().float()
+    b_v = sa.v_proj.bias.detach().float() if getattr(sa.v_proj, "bias", None) is not None else None
+    w_o = sa.o_proj.weight.detach().float()
+
+    q_rows = int(w_q.shape[0])
+    if q_rows == n_heads * head_dim * 2:
+        query_layout = "interleaved_output_gate"
+        q_and_gate = F.linear(x_f, w_q, b_q).view(1, s_len, n_heads, head_dim * 2)
+        q_raw, gate_raw = torch.chunk(q_and_gate, 2, dim=-1)
+        gate_sig = torch.sigmoid(gate_raw[0, t])  # [n_heads, head_dim]
+    elif q_rows == n_heads * head_dim:
+        query_layout = "plain"
+        q_raw = F.linear(x_f, w_q, b_q).view(1, s_len, n_heads, head_dim)
+        gate_sig = torch.ones((n_heads, head_dim), device=device, dtype=torch.float32)
+    else:
+        raise ValueError(
+            f"Unsupported q_proj row count {q_rows} for n_heads={n_heads}, head_dim={head_dim}"
+        )
+
+    q_norm_mod = getattr(sa, "q_norm", None)
+    k_norm_mod = getattr(sa, "k_norm", None)
+    q_normed = (
+        q_norm_mod(q_raw.to(x_sa_in.dtype)).transpose(1, 2).float()
+        if q_norm_mod is not None
+        else q_raw.transpose(1, 2).float()
+    )
+    k_proj_raw = F.linear(x_f, w_k, b_k).view(kv_hidden_shape)
+    k_normed = (
+        k_norm_mod(k_proj_raw.to(x_sa_in.dtype)).transpose(1, 2).float()
+        if k_norm_mod is not None
+        else k_proj_raw.transpose(1, 2).float()
+    )
+
+    if pos_emb is not None:
+        cos, sin = pos_emb
+        if (
+            query_layout == "interleaved_output_gate"
+            and _apply_rope_qwen35 is not None
+            and cos.ndim == 3
+        ):
+            q_rot, k_rot = _apply_rope_qwen35(q_normed, k_normed, cos.float(), sin.float())
+        elif (
+            query_layout == "plain"
+            and _apply_rope_qwen3 is not None
+            and cos.ndim == 3
+            and int(cos.shape[-1]) == int(head_dim)
+        ):
+            q_rot, k_rot = _apply_rope_qwen3(q_normed, k_normed, cos.float(), sin.float())
+        else:
+            q_rot, k_rot = _apply_generic_rope_slice(q_normed, k_normed, pos_emb)
+    else:
+        q_rot, k_rot = q_normed, k_normed
+
+    v_states = F.linear(x_f, w_v, b_v).view(1, s_len, n_kv_heads, head_dim)[0, : t + 1]
+    kv_groups = max(1, n_heads // n_kv_heads)
+
+    probs_list: List[torch.Tensor] = []
+    dh_list: List[torch.Tensor] = []
+    for h in range(n_heads):
+        h_kv = h // kv_groups
+        q_t_h = q_rot[0, h, t, :]
+        k_all_h = k_rot[0, h_kv, : t + 1, :]
+        scores_h = (k_all_h @ q_t_h) * (head_dim**-0.5)
+        probs_h = F.softmax(scores_h, dim=-1)
+        attn_v_h = probs_h @ v_states[:, h_kv, :]
+        gated_v_h = gate_sig[h] * attn_v_h
+        w_o_h = w_o[:, h * head_dim : (h + 1) * head_dim]
+        dh_list.append(w_o_h @ gated_v_h)
+        probs_list.append(probs_h)
+
+    return {
+        "query_layout": query_layout,
+        "probs_per_head": probs_list,
+        "v_states": v_states,
+        "gate_sig": gate_sig,
+        "w_o": w_o,
+        "dh_per_head": dh_list,
+    }
+

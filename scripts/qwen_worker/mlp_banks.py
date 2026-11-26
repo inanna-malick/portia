@@ -6,9 +6,13 @@ from typing import Any
 from worker_common.banks import (
     _is_canonical_layer_key,
     canonical_manifest_bank,
+    compute_mounted_qwen_banks_sha256,
     copy_qwen_mlp_slot_entries,
     normalize_bank_key,
     resolve_fallback_bank_key,
+    restore_qwen_mlp_tail_slices,
+    snapshot_qwen_mlp_tail_slices,
+    stage_qwen_mlp_slot_entries,
     validate_mlp_bundle_tensors as validate_bundle_tensors,
     widen_qwen_mlp_projections,
 )
@@ -101,6 +105,16 @@ class _MlpBankAndDeviceMixin:
         if max_hi > self.base_intermediate_size:
             added = max(int(raw_bundle.get("widened_slots", 128)), max_hi - self.base_intermediate_size)
             self._widen_mlp_layers(self.base_intermediate_size, added)
+        self._mounted_banks_sha256 = compute_mounted_qwen_banks_sha256(
+            self.cartridges,
+            self.permanent_static_layers,
+            torch_mod=self.torch,
+            compute_dtype=getattr(self, "load_dtype", None),
+        )
+        prov = getattr(self, "runtime_provenance", None)
+        if isinstance(prov, dict) and isinstance(prov.get("measured_hello"), dict):
+            prov["measured_hello"]["mounted_banks_sha256"] = self._mounted_banks_sha256
+            prov["measured_hello"]["extended_intermediate_size"] = self.extended_intermediate_size
         self.active_bank = "Uninitialized"
 
     def resolve_manifest_grammar(self, bank: Any) -> Any | None:
@@ -130,26 +144,58 @@ class _MlpBankAndDeviceMixin:
 
     def _apply_bank_weights(self, bank_key: str) -> None:
         lo, hi = self.base_intermediate_size, self.extended_intermediate_size
-        with self.torch.no_grad():
-            if hi > lo:
-                layers = _unwrap_language_model(self.model).layers
-                for l_idx in self.modified_layers or range(len(layers)):
-                    mlp = layers[int(l_idx)].mlp
-                    if int(mlp.gate_proj.weight.shape[0]) >= hi:
-                        mlp.gate_proj.weight[lo:hi].zero_()
-                        mlp.up_proj.weight[lo:hi].zero_()
-                        mlp.down_proj.weight[:, lo:hi].zero_()
-            for l_str, entries in getattr(self, "permanent_static_layers", {}).items():
-                self._copy_slot_entries(int(l_str), entries)
-            if bank_key != "Base":
-                for l_str, entries in self.cartridges.get(bank_key, {}).items():
-                    self._copy_slot_entries(int(l_str), entries)
+        layers = _unwrap_language_model(self.model).layers
+        perm_map = getattr(self, "permanent_static_layers", {}) or {}
+        dyn_map = (self.cartridges.get(bank_key, {}) if bank_key != "Base" else {}) or {}
+
+        # Stage and validate all incoming tensors BEFORE mutating any MLP slice (`R2-19`):
+        staged_layers: list[tuple[int, Any]] = []
+        for l_str, entries in perm_map.items():
+            l_idx = int(l_str)
+            stage_qwen_mlp_slot_entries(layers[l_idx].mlp, entries, torch_mod=self.torch, cache_in_dict=True)
+            staged_layers.append((l_idx, entries))
+        for l_str, entries in dyn_map.items():
+            l_idx = int(l_str)
+            stage_qwen_mlp_slot_entries(layers[l_idx].mlp, entries, torch_mod=self.torch, cache_in_dict=True)
+            staged_layers.append((l_idx, entries))
+
+        affected_layers = set(int(i) for i in (self.modified_layers or range(len(layers))))
+        for l_idx, _ in staged_layers:
+            affected_layers.add(l_idx)
+        backup = snapshot_qwen_mlp_tail_slices(layers, affected_layers, lo, hi)
+
+        try:
+            with self.torch.no_grad():
+                if hi > lo:
+                    for l_idx in sorted(affected_layers):
+                        if 0 <= l_idx < len(layers):
+                            mlp = layers[l_idx].mlp
+                            if int(mlp.gate_proj.weight.shape[0]) >= hi:
+                                mlp.gate_proj.weight[lo:hi].zero_()
+                                mlp.up_proj.weight[lo:hi].zero_()
+                                mlp.down_proj.weight[:, lo:hi].zero_()
+                for l_idx, entries in staged_layers:
+                    self._copy_slot_entries(l_idx, entries)
+        except BaseException as exc:
+            try:
+                restore_qwen_mlp_tail_slices(layers, backup, lo, hi, torch_mod=self.torch)
+            except BaseException as restore_exc:
+                self._worker_poisoned = True  # type: ignore[attr-defined]
+                self._worker_poison_reason = (  # type: ignore[attr-defined]
+                    f"Worker poisoned: bank mount failed ({exc}) and slice rollback failed ({restore_exc})"
+                )
+                self.active_bank = "Poisoned"
+                raise RuntimeError(self._worker_poison_reason) from restore_exc
+            raise
 
     def _mount_bank(self, bank: Any) -> None:
+        if getattr(self, "_worker_poisoned", False):
+            raise RuntimeError(
+                f"worker_poisoned: {getattr(self, '_worker_poison_reason', 'unrecoverable bank mount failure')}"
+            )
         bank_key = resolve_fallback_bank_key(bank, self.cartridges)
         if bank_key == self.active_bank:
             return
-        # The mount mutates shared layers in place. A failed copy invalidates the old name.
         self.active_bank = "Uninitialized"
         self._apply_bank_weights(bank_key)
         self.active_bank = bank_key

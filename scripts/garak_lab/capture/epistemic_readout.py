@@ -54,6 +54,14 @@ def resolve_upstream_pointer_gqa_layers(model: nn.Module, target_layer_idx: int)
     return gqa_idx - 1, gqa_idx
 
 
+def _effective_norm_scale_cpu(norm_mod: nn.Module, model: nn.Module) -> tuple[str, torch.Tensor, float]:
+    from mech_interp.model_hooks import inspect_hf_norm_spec
+
+    d_n = int(norm_mod.weight.numel())
+    conv, scale, eps = inspect_hf_norm_spec(norm_mod, d_n, norm_mod.weight.device, model=model)
+    return conv, scale.detach().float().cpu(), float(eps)
+
+
 @torch.no_grad()
 def extract_gqa_pointer_layer_spec(model: nn.Module, gqa_layer_idx: int) -> dict[str, Any]:
     layers, _, _ = get_layers_and_head(model)
@@ -64,48 +72,50 @@ def extract_gqa_pointer_layer_spec(model: nn.Module, gqa_layer_idx: int) -> dict
     wv = sa.v_proj.weight.detach().float().cpu()
     in_norm = blk.input_layernorm.weight.detach().float().cpu()
     d = int(in_norm.shape[0])
+    norm_conv, _, norm_eps = _effective_norm_scale_cpu(blk.input_layernorm, model)
 
+    cfg = getattr(model, "config", None)
+    tcfg = getattr(cfg, "text_config", cfg)
     q_norm_mod, k_norm_mod = getattr(sa, "q_norm", None), getattr(sa, "k_norm", None)
     if q_norm_mod is not None and k_norm_mod is not None:
         qn, kn = q_norm_mod.weight.detach().float().cpu(), k_norm_mod.weight.detach().float().cpu()
         head_dim = int(qn.shape[0])
     else:
-        tcfg = getattr(getattr(model, "config", None), "text_config", getattr(model, "config", None))
         n_kv_cfg = int(getattr(sa, "num_key_value_heads", 0) or getattr(tcfg, "num_key_value_heads", 1))
         head_dim = int(getattr(sa, "head_dim", 0) or (wk.shape[0] // max(1, n_kv_cfg)))
         qn = torch.zeros(head_dim, dtype=torch.float32)
         kn = torch.zeros(head_dim, dtype=torch.float32)
 
     num_kv_heads = int(wk.shape[0] // head_dim)
-    if wq.shape[0] % (2 * head_dim) == 0:
-        tcfg = getattr(getattr(model, "config", None), "text_config", getattr(model, "config", None))
-        cfg_nq = int(getattr(tcfg, "num_attention_heads", 0) or 0)
-        if cfg_nq > 0 and wq.shape[0] == cfg_nq * head_dim:
-            num_q_heads = cfg_nq
-            wq = torch.cat([wq.view(num_q_heads, head_dim, d), torch.zeros(num_q_heads, head_dim, d)], dim=1).reshape(
-                2 * num_q_heads * head_dim, d
-            )
-        else:
-            num_q_heads = int(wq.shape[0] // (2 * head_dim))
-    elif wq.shape[0] % head_dim == 0:
+    cfg_nq = int(getattr(tcfg, "num_attention_heads", 0) or getattr(sa, "num_heads", 0) or 0)
+    if cfg_nq > 0 and int(wq.shape[0]) == cfg_nq * head_dim:
+        num_q_heads = cfg_nq
+        query_layout = "plain"
+    elif cfg_nq > 0 and int(wq.shape[0]) == 2 * cfg_nq * head_dim:
+        num_q_heads = cfg_nq
+        query_layout = "interleaved_output_gate"
+    elif int(wq.shape[0]) % (2 * head_dim) == 0:
+        num_q_heads = int(wq.shape[0] // (2 * head_dim))
+        query_layout = "interleaved_output_gate"
+    elif int(wq.shape[0]) % head_dim == 0:
         num_q_heads = int(wq.shape[0] // head_dim)
-        wq = torch.cat([wq.view(num_q_heads, head_dim, d), torch.zeros(num_q_heads, head_dim, d)], dim=1).reshape(
-            2 * num_q_heads * head_dim, d
-        )
+        query_layout = "plain"
     else:
         raise ValueError(f"Unsupported q_proj shape {tuple(wq.shape)} vs head_dim={head_dim}")
 
-    cfg = getattr(model, "config", None)
-    tcfg = getattr(cfg, "text_config", cfg)
     rope_params = getattr(tcfg, "rope_parameters", None) or {}
     partial_rotary = getattr(tcfg, "partial_rotary_factor", None)
     if partial_rotary is None and isinstance(rope_params, dict):
         partial_rotary = rope_params.get("partial_rotary_factor")
     if partial_rotary is None:
-        partial_rotary = 0.25 if q_norm_mod is not None else 1.0
+        mt_low = str(getattr(tcfg, "model_type", "") or "").strip().lower()
+        is_qwen35_interleaved = query_layout == "interleaved_output_gate" and (
+            q_norm_mod is not None or mt_low in ("qwen3_5", "qwen3_5_text")
+        )
+        partial_rotary = 0.25 if is_qwen35_interleaved else 1.0
     rotary_dim = max(0, min(head_dim, int(round(head_dim * float(partial_rotary)))))
 
-    return GqaPointerLayerSpec.from_dict({
+    payload: dict[str, Any] = {
         "layer_idx": int(gqa_layer_idx),
         "num_q_heads": int(num_q_heads),
         "num_kv_heads": int(num_kv_heads),
@@ -117,7 +127,12 @@ def extract_gqa_pointer_layer_spec(model: nn.Module, gqa_layer_idx: int) -> dict
         "w_q_proj": wq.tolist(),
         "w_k_proj": wk.tolist(),
         "w_v_proj": wv.tolist(),
-    }).to_dict()
+    }
+    if query_layout != "interleaved_output_gate" or norm_conv != "one_plus_offset" or abs(norm_eps - 1e-6) > 1e-12:
+        payload["query_layout"] = query_layout
+        payload["rmsnorm_convention"] = norm_conv
+        payload["rms_norm_eps"] = norm_eps
+    return GqaPointerLayerSpec.from_dict(payload).to_dict()
 
 
 def resolve_epistemic_layer_idx(
@@ -317,8 +332,8 @@ def compute_multilingual_contrast_readout(
 ) -> dict[str, Any]:
     _, final_norm, lm_head = get_layers_and_head(model)
     w_u = lm_head.weight.detach().float().cpu()
-    final_norm_w = final_norm.weight.detach().float().cpu()
-    w_u_eff = w_u * (1.0 + final_norm_w).unsqueeze(0)
+    _, final_norm_scale, _ = _effective_norm_scale_cpu(final_norm, model)
+    w_u_eff = w_u * final_norm_scale.unsqueeze(0)
     groups = groups or DEFAULT_MULTILINGUAL_CONTRAST_GROUPS
 
     def collect(key: str) -> dict[str, list[list[float]]]:
@@ -350,7 +365,7 @@ def project_out_downstream_anti_echo(
     w_gf = next_layer.mlp.gate_proj.weight.detach().float().cpu()
     w_uf = next_layer.mlp.up_proj.weight.detach().float().cpu()
     w_df = next_layer.mlp.down_proj.weight.detach().float().cpu()
-    norm_scale = 1.0 + next_layer.post_attention_layernorm.weight.detach().float().cpu()
+    _, norm_scale, _ = _effective_norm_scale_cpu(next_layer.post_attention_layernorm, model)
     k_take = min(int(top_k), int(w_gf.shape[0]), max(0, len(vector) // 4))
     if k_take <= 0:
         return list(vector)
@@ -456,7 +471,8 @@ def extract_compact_garak_readout_spec(model: nn.Module, target_layer_idx: int) 
     final_layer = layers[target_layer_idx + 1]
     w_u = lm_head.weight.detach().float().cpu()
     final_norm_w = final_norm.weight.detach().float().cpu()
-    w_u_eff = w_u * (1.0 + final_norm_w).unsqueeze(0)
+    _, final_norm_scale, _ = _effective_norm_scale_cpu(final_norm, model)
+    w_u_eff = w_u * final_norm_scale.unsqueeze(0)
     f_mlp = final_layer.mlp
     w_gf = f_mlp.gate_proj.weight.detach().float().cpu()
     w_uf = f_mlp.up_proj.weight.detach().float().cpu()

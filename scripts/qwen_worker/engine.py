@@ -15,12 +15,14 @@ from worker_common.banks import (
     _load_explicit_cartridge_file,
     _normalize_kv_slot_id,
     cartridge_family,
+    compute_mounted_qwen_banks_sha256,
     normalize_bank_key,
     validate_mlp_bundle_tensors as validate_bundle_tensors,
 )
 from worker_common.checkpoint import (
     _load_checkpoint_local_first,
     _resolve_startup_load_dtype,
+    compute_measured_worker_hello,
     try_resolve_cached_snapshot_dir,
     unwrap_text_backbone as _unwrap_language_model,
 )
@@ -93,6 +95,9 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         self.reserved_slots, self.extended_intermediate_size = 128, self.base_intermediate_size
         self.modified_layers, self.cartridges, self.permanent_static_layers, self.manifest_mode_grammars = set(), {}, {}, {}
         self.active_bank = "Uninitialized"
+        self._worker_poisoned = False
+        self._worker_poison_reason: str | None = None
+        self._mounted_banks_sha256: str | None = None
         self._kv_slots: dict[str, _KvSlotState] = {"default": _KvSlotState()}
         self._active_kv_slot_id: str = "default"
         self._cached_ll_bitmasks = None
@@ -115,6 +120,21 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             self._fallback_mps_to_cpu()
             self.model.eval()
 
+        # Verify measured model identity BEFORE mounting cartridge so family/geometry mismatches fail closed (`R2-19`):
+        pre_hello, _ = compute_measured_worker_hello(
+            model=self.model,
+            tokenizer=self.tokenizer,
+            resolved_model_path=resolved,
+            requested_model=requested_model,
+            explicit_model_family=model_family,
+            cartridge_model_family=artifact_family,
+            load_dtype=self.load_dtype,
+            base_intermediate_size_override=self.base_intermediate_size,
+            extended_intermediate_size_override=self.extended_intermediate_size,
+            mounted_banks_sha256=None,
+            allow_mismatch=bool(allow_cartridge_model_mismatch),
+        )
+
         if raw_bundle is not None:
             validate_bundle_tensors(
                 raw_bundle,
@@ -123,10 +143,27 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 num_layers=len(decoder_layers),
             )
             self._load_and_widen_cartridge_bundle(raw_bundle)
+            # Perform initial mount to `Base` (installing permanent_static if any) before reporting executable_ready:
+            self._mount_bank("Base")
+        else:
+            self._mounted_banks_sha256 = None
+            self.active_bank = "Base"
 
-        resolved_family = model_family or artifact_family or (
-            requested_model if "/" in requested_model and not Path(requested_model).exists() else None
+        measured_hello, compat_key = compute_measured_worker_hello(
+            model=self.model,
+            tokenizer=self.tokenizer,
+            resolved_model_path=resolved,
+            requested_model=requested_model,
+            explicit_model_family=model_family,
+            cartridge_model_family=artifact_family,
+            load_dtype=self.load_dtype,
+            base_intermediate_size_override=self.base_intermediate_size,
+            extended_intermediate_size_override=self.extended_intermediate_size,
+            mounted_banks_sha256=self._mounted_banks_sha256,
+            allow_mismatch=bool(allow_cartridge_model_mismatch),
         )
+        del pre_hello
+        resolved_family = measured_hello["canonical_model_family"]
         self.runtime_provenance = {
             "requested_model": requested_model,
             "resolved_model_family": resolved_family,
@@ -140,7 +177,53 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             "resolved_model_path": str(resolved),
             "device": str(self.device),
             "dtype": str(self.load_dtype),
+            "measured_hello": measured_hello,
+            **({"compatibility_key": compat_key} if compat_key is not None else {}),
         }
+
+    def ensure_measured_hello(self) -> dict[str, Any]:
+        """Return or synthesize `measured_hello` (even on test stubs built via `__new__`)."""
+        prov = getattr(self, "runtime_provenance", None)
+        if isinstance(prov, dict) and isinstance(prov.get("measured_hello"), dict):
+            return prov["measured_hello"]
+        mdl = getattr(self, "model", None)
+        if mdl is None:
+            return {
+                "canonical_model_family": str((prov or {}).get("resolved_model_family") or (prov or {}).get("requested_model") or "custom/stub"),
+                "config_sha256": "",
+                "tokenizer_sha256": "",
+                "compute_dtype": "bfloat16",
+                "rmsnorm_convention": "one_plus_offset",
+                "rms_norm_eps": 1e-6,
+                "query_layout": "interleaved_output_gate",
+                "tie_word_embeddings": True,
+                "hidden_size": int(getattr(self, "d_model", 0)),
+                "intermediate_size": int(getattr(self, "base_intermediate_size", 0)),
+                "num_hidden_layers": 0,
+                "num_attention_heads": 0,
+                "num_key_value_heads": 0,
+                "head_dim": 0,
+                "vocab_size": 0,
+                "mounted_banks_sha256": getattr(self, "_mounted_banks_sha256", None),
+            }
+        hello, compat = compute_measured_worker_hello(
+            model=mdl,
+            tokenizer=getattr(self, "tokenizer", None),
+            resolved_model_path=(prov or {}).get("resolved_model_path"),
+            requested_model=str((prov or {}).get("requested_model", "")),
+            explicit_model_family=None,
+            cartridge_model_family=(prov or {}).get("cartridge_model_family"),
+            load_dtype=getattr(self, "load_dtype", None),
+            base_intermediate_size_override=getattr(self, "base_intermediate_size", None),
+            extended_intermediate_size_override=getattr(self, "extended_intermediate_size", None),
+            mounted_banks_sha256=getattr(self, "_mounted_banks_sha256", None),
+            allow_mismatch=True,
+        )
+        if isinstance(prov, dict):
+            prov["measured_hello"] = hello
+            if compat is not None and "compatibility_key" not in prov:
+                prov["compatibility_key"] = compat
+        return hello
 
     def _ensure_kv_slot_table(self) -> tuple[dict[str, _KvSlotState], str]:
         slots = self.__dict__.get("_kv_slots")
@@ -259,6 +342,8 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             if active_id == dst_id:
                 self._write_model_rope_deltas(None)
             return False
+        # Stage all cloned tensors/decoders BEFORE mutating `old_dst` or `slots[dst_id]` (`R2-19` atomicity):
+        cloned_pkv = _clone_past_key_values(src.past_key_values)
         if (
             src.last_logits is not None
             and callable(getattr(src.last_logits, "detach", None))
@@ -276,21 +361,24 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             decoder = _new_utf8_decoder()
             if src_dec is not None and hasattr(src_dec, "getstate"):
                 decoder.setstate(src_dec.getstate())
-        if old_dst is not None:
-            old_dst.past_key_values, old_dst.last_logits, old_dst.active_ll_matcher = None, None, None
-            old_dst.rope_deltas = None
         cloned_rope = _clone_past_key_values(src.rope_deltas)
-        slots[dst_id] = _KvSlotState(
-            past_key_values=_clone_past_key_values(src.past_key_values),
+        cloned_captured = copy.deepcopy(src.last_captured_layers)
+        staged_dst = _KvSlotState(
+            past_key_values=cloned_pkv,
             last_logits=cloned_logits,
             session_token_ids=list(src.session_token_ids),
             last_step_token_ids=list(src.last_step_token_ids),
-            last_captured_layers=copy.deepcopy(src.last_captured_layers),
+            last_captured_layers=cloned_captured,
             active_ll_matcher=None,
             active_grammar_span_key=None,
             utf8_decoder=decoder,
             rope_deltas=cloned_rope,
+            last_logits_bank=getattr(src, "last_logits_bank", "Base"),
         )
+        if old_dst is not None:
+            old_dst.past_key_values, old_dst.last_logits, old_dst.active_ll_matcher = None, None, None
+            old_dst.rope_deltas = None
+        slots[dst_id] = staged_dst
         if active_id == dst_id:
             self._write_model_rope_deltas(cloned_rope)
         return True
@@ -551,6 +639,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                     logits_to_keep=1,
                 )
             slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
+            slot.last_logits_bank = self.active_bank
             self._record_forwarded_tokens(slot, ids)
         except BaseException as exc:
             self._poison_slot(slot, f"_forward_tokens failed: {exc}")
