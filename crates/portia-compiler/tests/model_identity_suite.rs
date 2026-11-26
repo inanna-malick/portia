@@ -393,7 +393,87 @@ fn qwen3_family_resolution_model_type_conflict_and_r2_19_measured_hello_witness(
     bad_tie.tie_word_embeddings = false;
     assert!(verify_measured_worker_hello(&bad_tie, &expected_prov, Some(dir.path())).is_err());
 
-    let mut stale_sha = hello;
+    let mut stale_sha = hello.clone();
     stale_sha.config_sha256 = "f".repeat(64);
     assert!(verify_measured_worker_hello(&stale_sha, &expected_prov, Some(dir.path())).is_err());
+
+    // 4. W1A regressions: HF snapshot paths & config `_name_or_path` with invalid cross-family Qwen
+    //    scales (`Qwen3-0.8B`), unprefixed Qwen3-only scales (`0.6b-base`, `8b-base`), Windows `\`
+    //    snapshot separators, and fail-closed `verify_measured_worker_hello` on invalid family / corrupt config:
+    for bad_input in [
+        "/cache/models--Qwen--Qwen3-0.8B/snapshots/0123456789abcdef0123456789abcdef01234567",
+        r"C:\cache\models--Qwen--Qwen3-0.8B\snapshots\0123456789abcdef0123456789abcdef01234567",
+        "/cache/models--Qwen--Qwen3.5-0.6B-Base/snapshots/abc",
+        "0.6b-base",
+        "8b-base",
+        "32b",
+    ] {
+        let err = resolve_model_family(bad_input, None).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<ModelIdentityError>(),
+                Some(ModelIdentityError::InvalidModelFamily(_))
+            ),
+            "expected InvalidModelFamily for {bad_input:?}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        resolve_model_family(
+            r"C:\cache\models--Qwen--Qwen3.5-0.8B-Base\snapshots\abcdef",
+            None
+        )
+        .unwrap()
+        .as_deref(),
+        Some("Qwen/Qwen3.5-0.8B-Base")
+    );
+
+    let bad_cfg_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        bad_cfg_dir.path().join("config.json"),
+        r#"{"_name_or_path":"/cache/models--Qwen--Qwen3-0.8B/snapshots/abc"}"#,
+    )
+    .unwrap();
+    let cfg_err = resolve_model_family(bad_cfg_dir.path().to_str().unwrap(), None).unwrap_err();
+    assert!(matches!(
+        cfg_err.downcast_ref::<ModelIdentityError>(),
+        Some(ModelIdentityError::InvalidModelFamily(_))
+    ));
+
+    // `verify_measured_worker_hello` must reject `Qwen/Qwen3-0.8B` even under `model_mismatch_override`:
+    let mut bad_fam_hello = hello.clone();
+    bad_fam_hello.canonical_model_family = "Qwen/Qwen3-0.8B".into();
+    let override_prov = RuntimeProvenance {
+        model_mismatch_override: true,
+        ..expected_prov.clone()
+    };
+    assert!(verify_measured_worker_hello(&bad_fam_hello, &override_prov, None).is_err());
+
+    // `CustomRepo` measured_hello must check `head_dim` / `num_attention_heads` / `vocab_size` against local `config.json`:
+    let mut custom_hello = hello.clone();
+    custom_hello.canonical_model_family = "acme/qwen3-06b-custom".into();
+    custom_hello.head_dim = 64;
+    let custom_prov = RuntimeProvenance {
+        requested_model: dir.path().display().to_string(),
+        resolved_model_family: Some("acme/qwen3-06b-custom".into()),
+        ..Default::default()
+    };
+    assert!(verify_measured_worker_hello(&custom_hello, &custom_prov, Some(dir.path())).is_err());
+
+    // Corrupt / missing-`model_type` `config.json` fails closed in `verify_measured_worker_hello`:
+    let missing_mt_dir = tempfile::tempdir().unwrap();
+    let no_mt_cfg = r#"{"hidden_size":1024,"intermediate_size":3072,"num_hidden_layers":28,"head_dim":128,"vocab_size":151936}"#;
+    std::fs::write(missing_mt_dir.path().join("config.json"), no_mt_cfg).unwrap();
+    std::fs::write(missing_mt_dir.path().join("tokenizer.json"), r#"{"version":"1.0"}"#).unwrap();
+    let (no_mt_sha, no_mt_tok_sha) =
+        compute_raw_config_and_tokenizer_digests(missing_mt_dir.path()).unwrap();
+    let mut custom_no_mt_hello = hello;
+    custom_no_mt_hello.canonical_model_family = "acme/qwen3-06b-custom".into();
+    custom_no_mt_hello.config_sha256 = no_mt_sha;
+    custom_no_mt_hello.tokenizer_sha256 = no_mt_tok_sha;
+    assert!(verify_measured_worker_hello(
+        &custom_no_mt_hello,
+        &custom_prov,
+        Some(missing_mt_dir.path())
+    )
+    .is_err());
 }

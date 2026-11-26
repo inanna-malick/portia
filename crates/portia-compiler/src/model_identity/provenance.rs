@@ -477,66 +477,70 @@ pub fn verify_measured_worker_hello(
         }
     }
 
-    if let Ok(parsed_family) = ModelFamily::parse_flexible(&hello_family_norm) {
-        match parsed_family {
-            ModelFamily::Qwen3 { scale, .. } => {
-                if hello.rmsnorm_convention != RmsNormWeightConvention::DirectWeight {
-                    bail!(
-                        "R2-19 Qwen3 measured_hello requires rmsnorm_convention=direct_weight, got {:?}",
-                        hello.rmsnorm_convention
-                    );
-                }
-                if hello.query_layout != QueryLayout::Plain {
-                    bail!(
-                        "R2-19 Qwen3 measured_hello requires query_layout=plain, got {:?}",
-                        hello.query_layout
-                    );
-                }
-                if !expected.model_mismatch_override {
-                    if let Some((exp_l, exp_d, exp_ff, exp_hq, exp_hkv, exp_hd, exp_tie)) =
-                        expected_qwen3_reference_geometry(scale)
+    let parsed_family = ModelFamily::parse_flexible(&hello_family_norm).map_err(|e| {
+        anyhow::anyhow!(
+            "R2-19 invalid measured_hello canonical_model_family {:?}: {e}",
+            hello.canonical_model_family
+        )
+    })?;
+    match &parsed_family {
+        ModelFamily::Qwen3 { scale, .. } => {
+            if hello.rmsnorm_convention != RmsNormWeightConvention::DirectWeight {
+                bail!(
+                    "R2-19 Qwen3 measured_hello requires rmsnorm_convention=direct_weight, got {:?}",
+                    hello.rmsnorm_convention
+                );
+            }
+            if hello.query_layout != QueryLayout::Plain {
+                bail!(
+                    "R2-19 Qwen3 measured_hello requires query_layout=plain, got {:?}",
+                    hello.query_layout
+                );
+            }
+            if !expected.model_mismatch_override {
+                if let Some((exp_l, exp_d, exp_ff, exp_hq, exp_hkv, exp_hd, exp_tie)) =
+                    expected_qwen3_reference_geometry(*scale)
+                {
+                    if hello.num_hidden_layers != exp_l
+                        || hello.hidden_size != exp_d
+                        || hello.intermediate_size < exp_ff
+                        || hello.num_attention_heads != exp_hq
+                        || hello.num_key_value_heads != exp_hkv
+                        || hello.head_dim != exp_hd
+                        || hello.tie_word_embeddings != exp_tie
+                        || hello.vocab_size != QWEN3_VOCAB_SIZE
                     {
-                        if hello.num_hidden_layers != exp_l
-                            || hello.hidden_size != exp_d
-                            || hello.intermediate_size < exp_ff
-                            || hello.num_attention_heads != exp_hq
-                            || hello.num_key_value_heads != exp_hkv
-                            || hello.head_dim != exp_hd
-                            || hello.tie_word_embeddings != exp_tie
-                            || hello.vocab_size != QWEN3_VOCAB_SIZE
-                        {
-                            bail!(
-                                "R2-19 Qwen3-{} measured_hello geometry mismatch: got (L={}, d={}, ff={}, hq={}, hkv={}, hd={}, V={}, tied={}), expected (L={exp_l}, d={exp_d}, ff>={exp_ff}, hq={exp_hq}, hkv={exp_hkv}, hd={exp_hd}, V={QWEN3_VOCAB_SIZE}, tied={exp_tie})",
-                                scale.as_str(),
-                                hello.num_hidden_layers,
-                                hello.hidden_size,
-                                hello.intermediate_size,
-                                hello.num_attention_heads,
-                                hello.num_key_value_heads,
-                                hello.head_dim,
-                                hello.vocab_size,
-                                hello.tie_word_embeddings,
-                            );
-                        }
+                        bail!(
+                            "R2-19 Qwen3-{} measured_hello geometry mismatch: got (L={}, d={}, ff={}, hq={}, hkv={}, hd={}, V={}, tied={}), expected (L={exp_l}, d={exp_d}, ff>={exp_ff}, hq={exp_hq}, hkv={exp_hkv}, hd={exp_hd}, V={QWEN3_VOCAB_SIZE}, tied={exp_tie})",
+                            scale.as_str(),
+                            hello.num_hidden_layers,
+                            hello.hidden_size,
+                            hello.intermediate_size,
+                            hello.num_attention_heads,
+                            hello.num_key_value_heads,
+                            hello.head_dim,
+                            hello.vocab_size,
+                            hello.tie_word_embeddings,
+                        );
                     }
                 }
             }
-            ModelFamily::Qwen3_5 { .. } => {
-                if hello.rmsnorm_convention != RmsNormWeightConvention::OnePlusOffset {
-                    bail!(
-                        "R2-19 Qwen3.5 measured_hello requires rmsnorm_convention=one_plus_offset, got {:?}",
-                        hello.rmsnorm_convention
-                    );
-                }
-                if hello.query_layout != QueryLayout::InterleavedOutputGate {
-                    bail!(
-                        "R2-19 Qwen3.5 measured_hello requires query_layout=interleaved_output_gate, got {:?}",
-                        hello.query_layout
-                    );
-                }
-            }
-            ModelFamily::Inkling2Mini | ModelFamily::CustomRepo(_) => {}
         }
+        ModelFamily::Qwen3_5 { .. } => {
+            if hello.rmsnorm_convention != RmsNormWeightConvention::OnePlusOffset {
+                bail!(
+                    "R2-19 Qwen3.5 measured_hello requires rmsnorm_convention=one_plus_offset, got {:?}",
+                    hello.rmsnorm_convention
+                );
+            }
+            if hello.query_layout != QueryLayout::InterleavedOutputGate {
+                bail!(
+                    "R2-19 Qwen3.5 measured_hello requires query_layout=interleaved_output_gate, got {:?}",
+                    hello.query_layout
+                );
+            }
+        }
+        ModelFamily::Inkling2Mini | ModelFamily::CustomRepo(_) => {}
     }
 
     if !expected.model_mismatch_override {
@@ -562,18 +566,48 @@ pub fn verify_measured_worker_hello(
                     dir.display()
                 );
             }
-            if let Ok(cfg) = Qwen35CheckpointConfig::from_checkpoint_dir(dir) {
-                let is_inkling = cfg
-                    .model_type
-                    .as_deref()
-                    .is_some_and(is_inkling2_model_type);
-                if !is_inkling
-                    && (hello.hidden_size != cfg.d_model
-                        || hello.intermediate_size != cfg.base_intermediate_size
-                        || hello.num_hidden_layers != cfg.num_hidden_layers
-                        || hello.tie_word_embeddings != cfg.tie_word_embeddings
-                        || hello.rmsnorm_convention != cfg.rmsnorm_convention
-                        || hello.query_layout != cfg.query_layout)
+            let cfg_path = dir.join("config.json");
+            let raw_cfg_bytes = std::fs::read(&cfg_path)
+                .with_context(|| format!("R2-19 reading {}", cfg_path.display()))?;
+            let raw_cfg_val: serde_json::Value = serde_json::from_slice(&raw_cfg_bytes)
+                .with_context(|| format!("R2-19 invalid JSON in {}", cfg_path.display()))?;
+            let cfg_model_types = extract_raw_config_model_types(&raw_cfg_val);
+            for mt in &cfg_model_types {
+                verify_config_model_type_compatible_with_family(mt, &hello_family_norm)?;
+            }
+            let is_inkling = parsed_family.is_inkling()
+                || cfg_model_types.iter().any(|mt| is_inkling2_model_type(mt));
+            if is_inkling {
+                let icfg = crate::inkling::InklingCheckpointConfig::from_checkpoint_dir(dir)
+                    .with_context(|| {
+                        format!("R2-19 invalid Inkling config.json in {}", dir.display())
+                    })?;
+                if hello.hidden_size != icfg.hidden_size
+                    || hello.num_hidden_layers != icfg.num_hidden_layers
+                {
+                    bail!(
+                        "R2-19 measured_hello disagrees with local Inkling config.json in {}",
+                        dir.display()
+                    );
+                }
+            } else {
+                let cfg = Qwen35CheckpointConfig::from_checkpoint_dir(dir).with_context(|| {
+                    format!("R2-19 invalid Qwen config.json in {}", dir.display())
+                })?;
+                if hello.hidden_size != cfg.d_model
+                    || hello.intermediate_size != cfg.base_intermediate_size
+                    || hello.num_hidden_layers != cfg.num_hidden_layers
+                    || hello.head_dim != cfg.head_dim
+                    || cfg
+                        .num_attention_heads
+                        .is_some_and(|hq| hello.num_attention_heads != hq)
+                    || cfg
+                        .num_key_value_heads
+                        .is_some_and(|hkv| hello.num_key_value_heads != hkv)
+                    || cfg.vocab_size.is_some_and(|v| hello.vocab_size != v)
+                    || hello.tie_word_embeddings != cfg.tie_word_embeddings
+                    || hello.rmsnorm_convention != cfg.rmsnorm_convention
+                    || hello.query_layout != cfg.query_layout
                 {
                     bail!(
                         "R2-19 measured_hello disagrees with local config.json in {}",

@@ -1004,5 +1004,247 @@ fn qwen3_direct_weight_rectangular_gqa_untied_guard_tool_tokens_and_r2_16_export
     let untied_cfg = QwenCheckpointConfig::from_checkpoint_dir(&untied_bad).unwrap();
     assert!(resolve_checkpoint_layout(&untied_bad, &untied_cfg).is_err());
     assert!(load_safetensor_f64(&untied_bad, "lm_head.weight").is_err());
+    assert!(portia_compiler::inspect_safetensor_matrix_2d_shape(&untied_bad, "lm_head.weight").is_err());
+    assert!(portia_compiler::load_selective_bf16_rows(&untied_bad, "lm_head.weight", &[0]).is_err());
+    assert!(portia_compiler::stream_safetensor_2d_chunks_f64(
+        &untied_bad,
+        "lm_head.weight",
+        Some(2),
+        2,
+        |_, _, _, _| Ok(())
+    )
+    .is_err());
+    assert!(load_w_u_top_singular_subspace(&untied_bad, 4).is_err());
     assert!(extract_compiler_weight_geometry_from_checkpoint(&untied_bad, None, &[]).is_err());
+
+    // 5. W1A regressions: Qwen3 omitted `head_dim` -> `128`, invalid `rope_theta` / `layer_types` /
+    //    missing `model_type`, `OrthonormalSubspace` serde validation, `tool_tokens` collision guard,
+    //    `include_banks` + `static_only` / `NativeSlotReplace` validation, rank-0 `dim == cols`,
+    //    `projected_dense_edits` FIM protection, and duplicate `vocab_patches` rejection:
+    let cfg_check_dir = tmp.path().join("qwen3_cfg_checks");
+    std::fs::create_dir_all(&cfg_check_dir).unwrap();
+    // Qwen3-4B rectangular geometry (`d=2560, h_q=32`) with omitted `head_dim` defaults to `128`:
+    std::fs::write(
+        cfg_check_dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "qwen3",
+            "hidden_size": 2560,
+            "intermediate_size": 9728,
+            "num_hidden_layers": 36,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let rect_cfg = QwenCheckpointConfig::from_checkpoint_dir(&cfg_check_dir).unwrap();
+    assert_eq!(rect_cfg.head_dim, 128);
+    assert!(!rect_cfg.tie_word_embeddings);
+
+    for bad_cfg in [
+        json!({"hidden_size": 1024, "intermediate_size": 3072, "num_hidden_layers": 2}),
+        json!({"model_type": "qwen3", "hidden_size": 1024, "intermediate_size": 3072, "num_hidden_layers": 2, "rope_theta": 0.0}),
+        json!({"model_type": "qwen3", "hidden_size": 1024, "intermediate_size": 3072, "num_hidden_layers": 2, "rope_theta": -5.0}),
+        json!({"model_type": "qwen3", "hidden_size": 1024, "intermediate_size": 3072, "num_hidden_layers": 2, "rms_norm_eps": 0.0}),
+        json!({"model_type": "qwen3", "hidden_size": 1024, "intermediate_size": 3072, "num_hidden_layers": 2, "layer_types": ["full_attention"]}),
+        json!({"model_type": "qwen3", "hidden_size": 1024, "intermediate_size": 3072, "num_hidden_layers": 2, "layer_types": ["full_attention", 42]}),
+    ] {
+        std::fs::write(
+            cfg_check_dir.join("config.json"),
+            serde_json::to_vec(&bad_cfg).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            QwenCheckpointConfig::from_checkpoint_dir(&cfg_check_dir).is_err(),
+            "expected InvalidConfig for {bad_cfg}"
+        );
+    }
+    // `load_w_u_top_singular_subspace` propagates `config.json` parse errors instead of swallowing:
+    std::fs::copy(
+        tied_dir.join("model.safetensors"),
+        cfg_check_dir.join("model.safetensors"),
+    )
+    .unwrap();
+    assert!(load_w_u_top_singular_subspace(&cfg_check_dir, 4).is_err());
+
+    // `OrthonormalSubspace` serde validation:
+    let valid_q = OrthonormalSubspace::from_row_space_svd(
+        "valid_q",
+        &StateMatrix::from_rows("valid_q", &[vec![0.0, 1.0, 0.0, 0.0]]).unwrap(),
+        1e-9,
+        1,
+    )
+    .unwrap();
+    let roundtrip_q: OrthonormalSubspace =
+        serde_json::from_str(&serde_json::to_string(&valid_q).unwrap()).unwrap();
+    assert_eq!(roundtrip_q, valid_q);
+    assert!(serde_json::from_value::<OrthonormalSubspace>(json!({
+        "hidden_dim": 4,
+        "rank": 1,
+        "col_major": [1.0, 0.0],
+        "singular_values": [1.0]
+    }))
+    .is_err());
+    assert!(serde_json::from_value::<OrthonormalSubspace>(json!({
+        "hidden_dim": 4,
+        "rank": 1,
+        "col_major": [2.0, 0.0, 0.0, 0.0],
+        "singular_values": [1.0]
+    }))
+    .is_err());
+
+    // `verify_qwen3_tool_and_stop_tokens` rejects vocab <-> added_tokens string collisions:
+    let tok_collide_dir = tmp.path().join("qwen3_tok_collide");
+    std::fs::create_dir_all(&tok_collide_dir).unwrap();
+    std::fs::copy(
+        tied_dir.join("model.safetensors"),
+        tok_collide_dir.join("model.safetensors"),
+    )
+    .unwrap();
+    std::fs::write(
+        tok_collide_dir.join("tokenizer.json"),
+        serde_json::to_vec(&json!({
+            "version": "1.0",
+            "model": { "vocab": { "<|fim_prefix|>": 42 } },
+            "added_tokens": [
+                { "id": 151643, "content": "<|endoftext|>", "special": true },
+                { "id": 151644, "content": "<|im_start|>", "special": true },
+                { "id": 151645, "content": "<|im_end|>", "special": true },
+                { "id": 151657, "content": "<tool_call>", "special": false },
+                { "id": 151658, "content": "</tool_call>", "special": false },
+                { "id": 151659, "content": "<|fim_prefix|>", "special": true },
+                { "id": 151660, "content": "<|fim_middle|>", "special": true },
+                { "id": 151661, "content": "<|fim_suffix|>", "special": true },
+                { "id": 151662, "content": "<|fim_pad|>", "special": true },
+                { "id": 151663, "content": "<|repo_name|>", "special": true },
+                { "id": 151664, "content": "<|file_sep|>", "special": true },
+                { "id": 151665, "content": "<tool_response>", "special": false },
+                { "id": 151666, "content": "</tool_response>", "special": false }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(verify_qwen3_tool_and_stop_tokens(&tok_collide_dir, &layout).is_err());
+
+    // `static_only == true` with non-empty `include_banks` & `NativeSlotReplace` with `include_banks` fail closed:
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &tied_dir,
+        &native_cart_path,
+        &tmp.path().join("out_bad_static_inc"),
+        &["OrientTrunk".to_string()],
+        true,
+        &ExportSafetensorsOptions {
+            static_only: true,
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &tied_dir,
+        &native_cart_path,
+        &tmp.path().join("out_bad_native_inc"),
+        &["nonexistent_bank".to_string()],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            ..Default::default()
+        },
+    )
+    .is_err());
+
+    // Rank-0 `OrthonormalSubspace::empty(wrong_dim)` in `ProjectedDenseEditSpec` fails closed (`dim != cols`):
+    let empty_cart = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3-4B-Base".into()),
+        base_intermediate_size: m,
+        widened_slots: 0,
+        ..Default::default()
+    };
+    let empty_cart_path = tmp.path().join("empty_cart.json");
+    std::fs::write(&empty_cart_path, empty_cart.to_json_compact().unwrap()).unwrap();
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &tied_dir,
+        &empty_cart_path,
+        &tmp.path().join("out_bad_rank0_dim"),
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            projected_dense_edits: vec![ProjectedDenseEditSpec {
+                tensor_name: "model.layers.1.mlp.down_proj.weight".into(),
+                rows: d,
+                cols: m,
+                source: DenseDeltaSource2D::MaterializedRowMajor(vec![0.0; d * m]),
+                protected_input_subspace: OrthonormalSubspace::empty(d), // wrong: d != m
+            }],
+            ..Default::default()
+        },
+    )
+    .is_err());
+
+    // `projected_dense_edits` mutating Qwen3 FIM row `151660` (with empty `vocab_patches`) fails closed:
+    let mut fim_dense_left = vec![0.0_f32; vocab];
+    fim_dense_left[151_660] = 1.0;
+    let out_fim_dense = tmp.path().join("out_fim_dense_bad");
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &tied_dir,
+        &empty_cart_path,
+        &out_fim_dense,
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            projected_dense_edits: vec![ProjectedDenseEditSpec {
+                tensor_name: "model.embed_tokens.weight".into(),
+                rows: vocab,
+                cols: d,
+                source: DenseDeltaSource2D::LowRankFactors {
+                    rank: NonZeroUsize::new(1).unwrap(),
+                    left_rows_by_rank: fim_dense_left,
+                    right_rank_by_cols: vec![0.5; d],
+                },
+                protected_input_subspace: OrthonormalSubspace::empty(d),
+            }],
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(!out_fim_dense.exists());
+
+    // Duplicate `token_id` in 2D `vocab_patches` fails closed:
+    let dup_vp_cart = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3-4B-Base".into()),
+        base_intermediate_size: m,
+        widened_slots: 0,
+        vocab_patches: vec![
+            WireVocabChannelPatchJson {
+                label: "tc_a".into(),
+                token_id: 151_657,
+                token_str: "<tool_call>".into(),
+                donor_token_id: 12,
+                embed_row: vec![0.25; d],
+                unembed_row: None,
+            },
+            WireVocabChannelPatchJson {
+                label: "tc_b".into(),
+                token_id: 151_657,
+                token_str: "<tool_call>".into(),
+                donor_token_id: 12,
+                embed_row: vec![0.5; d],
+                unembed_row: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let dup_vp_path = tmp.path().join("dup_vp.json");
+    std::fs::write(&dup_vp_path, dup_vp_cart.to_json_compact().unwrap()).unwrap();
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &tied_dir,
+        &dup_vp_path,
+        &tmp.path().join("out_dup_vp"),
+        &[],
+        true,
+        &ExportSafetensorsOptions::default(),
+    )
+    .is_err());
 }

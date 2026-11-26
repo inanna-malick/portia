@@ -111,6 +111,15 @@ fn is_invalid_qwen_family_alias(raw: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
+    let size_part = lower
+        .strip_suffix("-base")
+        .or_else(|| lower.strip_suffix("_base"))
+        .unwrap_or(&lower);
+    if portia_core::QwenScaleBand::parse_flexible(size_part)
+        .is_some_and(|scale| !scale.is_qwen3_5_scale())
+    {
+        return true;
+    }
     let looks_qwen = lower.starts_with("qwen/qwen3-")
         || lower.starts_with("qwen3-")
         || lower.starts_with("qwen/qwen3.5-")
@@ -131,40 +140,59 @@ fn canonical_repo_id(s: &str) -> bool {
         })
 }
 
-fn extract_hf_snapshot_repo_id(raw_path: &str) -> Option<String> {
-    let components: Vec<_> = Path::new(raw_path)
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
+fn validate_hf_models_component(
+    component: &str,
+    original: &str,
+) -> std::result::Result<Option<String>, ModelIdentityError> {
+    let Some(repo) = component.strip_prefix("models--") else {
+        return Ok(None);
+    };
+    let Some((org, name)) = repo.split_once("--") else {
+        return Ok(None);
+    };
+    let raw_repo = format!("{org}/{name}");
+    if is_invalid_qwen_family_alias(&raw_repo) {
+        return Err(ModelIdentityError::InvalidModelFamily(
+            original.trim().to_string(),
+        ));
+    }
+    let family = normalize_model_identifier(&raw_repo);
+    if canonical_repo_id(&family) {
+        return Ok(Some(family));
+    }
+    Ok(None)
+}
+
+fn extract_hf_snapshot_repo_id(
+    raw_path: &str,
+) -> std::result::Result<Option<String>, ModelIdentityError> {
+    let components: Vec<&str> = raw_path
+        .trim()
+        .split(['/', '\\'])
+        .filter(|c| !c.is_empty())
         .collect();
     for window in components.windows(3) {
         if window[1] == "snapshots" {
-            if let Some(repo) = window[0].strip_prefix("models--") {
-                if let Some((org, name)) = repo.split_once("--") {
-                    let family = normalize_model_identifier(&format!("{org}/{name}"));
-                    if canonical_repo_id(&family) {
-                        return Some(family);
-                    }
-                }
+            if let Some(family) = validate_hf_models_component(window[0], raw_path)? {
+                return Ok(Some(family));
             }
         }
     }
     for comp in &components {
-        if let Some(repo) = comp.strip_prefix("models--") {
-            if let Some((org, name)) = repo.split_once("--") {
-                let family = normalize_model_identifier(&format!("{org}/{name}"));
-                if canonical_repo_id(&family) {
-                    return Some(family);
-                }
-            }
+        if let Some(family) = validate_hf_models_component(comp, raw_path)? {
+            return Ok(Some(family));
         }
     }
-    None
+    Ok(None)
 }
 
 pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Option<String>> {
     let declared = if let Some(family) = explicit {
         if is_invalid_qwen_family_alias(family) {
             return Err(ModelIdentityError::InvalidModelFamily(family.trim().to_string()).into());
+        }
+        if let Some(snapshot_family) = extract_hf_snapshot_repo_id(family)? {
+            let _ = snapshot_family;
         }
         let family = normalize_model_identifier(family);
         if !canonical_repo_id(&family) {
@@ -184,7 +212,7 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
     if !path.exists() && canonical_repo_id(&model) {
         identities.push(model.clone());
     }
-    if let Some(snapshot_family) = extract_hf_snapshot_repo_id(&model) {
+    if let Some(snapshot_family) = extract_hf_snapshot_repo_id(&model)? {
         identities.push(snapshot_family);
     }
     for (file, key) in [
@@ -202,7 +230,7 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
                 let normalized_val = normalize_model_identifier(val_str);
                 if canonical_repo_id(&normalized_val) {
                     identities.push(normalized_val);
-                } else if let Some(snapshot_family) = extract_hf_snapshot_repo_id(val_str) {
+                } else if let Some(snapshot_family) = extract_hf_snapshot_repo_id(val_str)? {
                     identities.push(snapshot_family);
                 }
             }

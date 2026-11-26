@@ -220,18 +220,31 @@ pub fn project_dense_delta_right_orthogonal_f64(
     Ok(out)
 }
 
-fn decode_elem_f64(dtype: Dtype, bytes: &[u8]) -> Result<f64, SurgeonError> {
+fn decode_elem_f64(
+    tensor_name: &str,
+    row: usize,
+    col: usize,
+    dtype: Dtype,
+    bytes: &[u8],
+) -> Result<f64, SurgeonError> {
     let v = match dtype {
         Dtype::BF16 => bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f64(),
         Dtype::F16 => f16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f64(),
         Dtype::F32 => f64::from(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
         other => {
             return Err(SurgeonError::UnsupportedDtype {
-                name: "<leak-audit>".to_owned(),
+                name: tensor_name.to_owned(),
                 dtype: other,
             })
         }
     };
+    if !v.is_finite() {
+        return Err(SurgeonError::NonFiniteResult {
+            name: tensor_name.to_owned(),
+            row,
+            col,
+        });
+    }
     Ok(v)
 }
 
@@ -267,7 +280,7 @@ pub fn compute_post_quant_input_subspace_leak_frob(
         });
     }
     validate_orthonormal_basis_rows(tensor_name, cols, q_rank, q_rows)?;
-    if q_rank == 0 || rows == 0 || cols == 0 {
+    if rows == 0 || cols == 0 {
         return Ok(0.0);
     }
 
@@ -295,8 +308,20 @@ pub fn compute_post_quant_input_subspace_leak_frob(
         in_reader.read_exact(in_base + (r * cols * in_size) as u64, &mut in_buf)?;
         out_reader.read_exact(out_base + (r * cols * out_size) as u64, &mut out_buf)?;
         for c in 0..cols {
-            let w0 = decode_elem_f64(in_info.dtype, &in_buf[c * in_size..(c + 1) * in_size])?;
-            let w1 = decode_elem_f64(out_info.dtype, &out_buf[c * out_size..(c + 1) * out_size])?;
+            let w0 = decode_elem_f64(
+                tensor_name,
+                r,
+                c,
+                in_info.dtype,
+                &in_buf[c * in_size..(c + 1) * in_size],
+            )?;
+            let w1 = decode_elem_f64(
+                tensor_name,
+                r,
+                c,
+                out_info.dtype,
+                &out_buf[c * out_size..(c + 1) * out_size],
+            )?;
             row_diff[c] = w1 - w0;
         }
         for k in 0..q_rank {
@@ -305,5 +330,66 @@ pub fn compute_post_quant_input_subspace_leak_frob(
             total_sq += leak * leak;
         }
     }
-    Ok(total_sq.sqrt())
+    let frob = total_sq.sqrt();
+    if !frob.is_finite() {
+        return Err(SurgeonError::NonFiniteResult {
+            name: tensor_name.to_owned(),
+            row: 0,
+            col: 0,
+        });
+    }
+    Ok(frob)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safetensors::tensor::TensorView;
+
+    #[test]
+    fn post_quant_leak_audit_rejects_nan_and_inf_shard_cells_instead_of_failing_open() {
+        let in_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let finite_bytes: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let nan_bytes: Vec<u8> = [1.0_f32, f32::NAN, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        std::fs::write(
+            in_dir.path().join("model.safetensors"),
+            safetensors::serialize(
+                [("w", TensorView::new(Dtype::F32, vec![2, 2], &finite_bytes).unwrap())],
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            out_dir.path().join("model.safetensors"),
+            safetensors::serialize(
+                [("w", TensorView::new(Dtype::F32, vec![2, 2], &nan_bytes).unwrap())],
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            compute_post_quant_input_subspace_leak_frob(
+                in_dir.path(),
+                out_dir.path(),
+                "w",
+                &[1.0, 0.0],
+                1,
+            ),
+            Err(SurgeonError::NonFiniteResult { row: 0, col: 1, .. })
+        ));
+        assert!(matches!(
+            compute_post_quant_input_subspace_leak_frob(in_dir.path(), out_dir.path(), "w", &[], 0),
+            Err(SurgeonError::NonFiniteResult { row: 0, col: 1, .. })
+        ));
+    }
 }

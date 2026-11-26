@@ -135,9 +135,16 @@ fn write_export_receipt_in_stage(
     stage_dir: &Path,
     receipt: &ExportSafetensorsReceipt,
 ) -> Result<()> {
+    use std::io::Write;
     let path = stage_dir.join("portia_export_receipt.json");
-    std::fs::write(&path, serde_json::to_string_pretty(receipt)?)
-        .with_context(|| format!("failed to write {}", path.display()))
+    let payload = serde_json::to_vec_pretty(receipt)?;
+    let mut file = std::fs::File::create(&path)
+        .with_context(|| format!("failed to create {}", path.display()))?;
+    file.write_all(&payload)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("failed to fsync {}", path.display()))?;
+    Ok(())
 }
 
 /// Export a pure `M -> M + widened_slots` zero-padded identity checkpoint (`zero-widen` control)
@@ -291,6 +298,25 @@ fn export_inkling_3d_cartridge(
     hf: &HfMlpConfigSummary,
     prov: &RuntimeProvenance,
 ) -> Result<ExportSafetensorsReceipt> {
+    if let Some(ref p) = options.placement {
+        bail!(
+            "QwenExportPlacement ({}) applies to 2D Qwen checkpoints, not 3D Inkling MoE",
+            p.as_str()
+        );
+    }
+    if !options.projected_dense_edits.is_empty() {
+        bail!("projected_dense_edits are not supported on 3D Inkling MoE exports");
+    }
+    if !options.native_slot_edits.is_empty() {
+        bail!("native_slot_edits apply to 2D Qwen checkpoints, not 3D Inkling MoE");
+    }
+    if options.static_only && !include_banks.is_empty() {
+        bail!(
+            "cannot specify --include-bank {:?} when static_only=true",
+            include_banks
+        );
+    }
+
     let is_vocab_only = cart.widened_slots == 0
         && cart.banks.is_empty()
         && cart.permanent_static.is_empty()
@@ -304,6 +330,17 @@ fn export_inkling_3d_cartridge(
     }
     validate_checkpoint_identity(cart, hf)?;
 
+    let mut seen_inkling_vocab = std::collections::BTreeSet::new();
+    for vp in &cart.vocab_patches {
+        if !seen_inkling_vocab.insert(vp.token_id) {
+            bail!(
+                "duplicate vocab_patches token_id={} (entry {:?}) in cartridge manifest",
+                vp.token_id,
+                vp.label
+            );
+        }
+    }
+
     if !cart.banks.is_empty() && include_banks.is_empty() && !options.static_only {
         let available: Vec<String> = cart
             .banks
@@ -316,6 +353,9 @@ fn export_inkling_3d_cartridge(
     }
 
     let mut emitted_banks = Vec::new();
+    if cart.permanent_static.values().any(|v| !v.is_empty()) {
+        emitted_banks.push("permanent_static".to_string());
+    }
     if !options.static_only {
         for raw_bank in include_banks {
             let bank = portia_core::CartridgeBank::from_wire_key(raw_bank)
@@ -332,6 +372,9 @@ fn export_inkling_3d_cartridge(
                 emitted_banks.push(canonical);
             }
         }
+    }
+    if !cart.vocab_patches.is_empty() {
+        emitted_banks.push("vocab_patches".to_string());
     }
 
     let include_filter = (!include_banks.is_empty()).then_some(include_banks);
@@ -514,6 +557,27 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         );
     }
 
+    if options.static_only && !include_banks.is_empty() {
+        bail!(
+            "cannot specify --include-bank {:?} when static_only=true",
+            include_banks
+        );
+    }
+
+    let mut validated_banks = Vec::with_capacity(include_banks.len());
+    for raw_bank in include_banks {
+        let bank = portia_core::CartridgeBank::from_wire_key(raw_bank)
+            .map(portia_core::WireBankKey)
+            .ok_or_else(|| anyhow::anyhow!("invalid --include-bank wire key {raw_bank:?}"))?;
+        let bank_map = cart.banks.get(&bank).ok_or_else(|| {
+            anyhow::anyhow!("requested --include-bank {raw_bank:?} not found in cartridge")
+        })?;
+        if bank_map.values().all(Vec::is_empty) {
+            bail!("requested --include-bank {raw_bank:?} contains zero slot entries (R2-16)");
+        }
+        validated_banks.push((bank, bank_map));
+    }
+
     let placement = options.placement.clone().unwrap_or(
         if !options.native_slot_edits.is_empty() {
             QwenExportPlacement::NativeSlotReplace
@@ -523,6 +587,14 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             }
         },
     );
+    if !options.native_slot_edits.is_empty()
+        && !matches!(placement, QwenExportPlacement::NativeSlotReplace)
+    {
+        bail!(
+            "native_slot_edits requires QwenExportPlacement::NativeSlotReplace, got {}",
+            placement.as_str()
+        );
+    }
 
     let strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
@@ -552,20 +624,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             emitted_banks.push("permanent_static".to_string());
         }
         if !options.static_only {
-            for raw_bank in include_banks {
-                let bank = portia_core::CartridgeBank::from_wire_key(raw_bank)
-                    .map(portia_core::WireBankKey)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("invalid --include-bank wire key {raw_bank:?}")
-                    })?;
-                let bank_map = cart.banks.get(&bank).ok_or_else(|| {
-                    anyhow::anyhow!("requested --include-bank {raw_bank:?} not found in cartridge")
-                })?;
-                if bank_map.values().all(Vec::is_empty) {
-                    bail!(
-                        "requested --include-bank {raw_bank:?} contains zero slot entries (R2-16)"
-                    );
-                }
+            for (bank, bank_map) in validated_banks {
                 for (lk, entries) in bank_map {
                     if !entries.is_empty() {
                         by_layer.entry(lk.get()).or_default().extend(entries.iter());
@@ -576,6 +635,31 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                     emitted_banks.push(canonical);
                 }
             }
+        }
+    } else {
+        if !include_banks.is_empty() {
+            bail!(
+                "--include-bank {:?} cannot be emitted under placement `{}`",
+                include_banks,
+                placement.as_str()
+            );
+        }
+        if !cart.banks.is_empty() && !options.static_only {
+            let available: Vec<String> = cart
+                .banks
+                .keys()
+                .map(|k| k.0.wire_key().to_string())
+                .collect();
+            bail!(
+                "cartridge declares dynamic banks {available:?} which cannot be emitted under placement `{}`; set static_only=true or use ActiveWiden",
+                placement.as_str()
+            );
+        }
+        if cart.permanent_static.values().any(|v| !v.is_empty()) {
+            bail!(
+                "cartridge declares permanent_static widened slot entries which cannot be emitted under placement `{}`",
+                placement.as_str()
+            );
         }
     }
 
@@ -672,9 +756,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     };
 
     for proj in &options.projected_dense_edits {
-        if proj.protected_input_subspace.rank() > 0
-            && proj.protected_input_subspace.hidden_dim() != proj.cols
-        {
+        if proj.protected_input_subspace.hidden_dim() != proj.cols {
             bail!(
                 "ProjectedDenseEditSpec on {:?}: protected_input_subspace dim ({}) != cols ({})",
                 proj.tensor_name,
@@ -698,14 +780,26 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         .with_context(|| format!("scheduling projected dense edit on {:?}", proj.tensor_name))?;
     }
 
+    let dense_targets_vocab = options.projected_dense_edits.iter().any(|p| {
+        let t = p.tensor_name.as_str();
+        t == "lm_head.weight"
+            || t.ends_with(".lm_head.weight")
+            || t.ends_with("embed_tokens.weight")
+    });
+    let is_qwen3_export = hf
+        .model_type
+        .as_deref()
+        .is_some_and(crate::numerics::checkpoint::qwen_config::is_qwen3_dense_model_type);
+
     let mut qwen3_vocab_layout_and_fim_before = None;
-    if !cart.vocab_patches.is_empty() {
+    if !cart.vocab_patches.is_empty()
+        || dense_targets_vocab
+        || (is_qwen3_export && !options.projected_dense_edits.is_empty())
+    {
         let qwen_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(checkpoint_dir)
-            .context("parsing Qwen config.json for vocab_patches export")?;
+            .context("parsing Qwen config.json for vocab/FIM verification")?;
         let layout = resolve_checkpoint_layout(checkpoint_dir, &qwen_cfg)
-            .context("resolving checkpoint head binding for vocab_patches export")?;
-        let headers = load_checkpoint_headers(checkpoint_dir)
-            .context("loading checkpoint headers for vocab_patches export")?;
+            .context("resolving checkpoint head binding for vocab/FIM verification")?;
 
         if qwen_cfg.is_qwen3_dense() {
             for vp in &cart.vocab_patches {
@@ -722,71 +816,83 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             qwen3_vocab_layout_and_fim_before = Some((layout.clone(), fim_before));
         }
 
-        let mut embed_rows = BTreeMap::new();
-        let mut untied_head_rows = BTreeMap::new();
-        for vp in &cart.vocab_patches {
-            let row_idx = vp.token_id as usize;
+        if !cart.vocab_patches.is_empty() {
+            let headers = load_checkpoint_headers(checkpoint_dir)
+                .context("loading checkpoint headers for vocab_patches export")?;
+            let mut seen_patch_tokens = std::collections::BTreeSet::new();
+            let mut embed_rows = BTreeMap::new();
+            let mut untied_head_rows = BTreeMap::new();
+            for vp in &cart.vocab_patches {
+                if !seen_patch_tokens.insert(vp.token_id) {
+                    bail!(
+                        "duplicate vocab_patches token_id={} (entry {:?}) in cartridge manifest",
+                        vp.token_id,
+                        vp.label
+                    );
+                }
+                let row_idx = vp.token_id as usize;
+                match layout.output_head_binding {
+                    OutputHeadBinding::TiedToEmbed => {
+                        if let Some(ref u_row) = vp.unembed_row {
+                            if u_row != &vp.embed_row {
+                                bail!(
+                                    "vocab_patches entry {:?} (token_id={}) specifies distinct embed_row vs unembed_row on a tie_word_embeddings=true checkpoint",
+                                    vp.label,
+                                    vp.token_id
+                                );
+                            }
+                        }
+                        embed_rows.insert(row_idx, vp.embed_row.clone());
+                    }
+                    OutputHeadBinding::Untied => {
+                        embed_rows.insert(row_idx, vp.embed_row.clone());
+                        let head_vec = vp
+                            .unembed_row
+                            .clone()
+                            .unwrap_or_else(|| vp.embed_row.clone());
+                        untied_head_rows.insert(row_idx, head_vec);
+                    }
+                }
+            }
+
+            plan.insert_edit(
+                layout.embed_tensor_key.clone(),
+                TensorEdit::ReplaceRows2D {
+                    rows_by_index: embed_rows.clone(),
+                },
+            )
+            .context("scheduling embed_tokens vocab_patches")?;
+
             match layout.output_head_binding {
                 OutputHeadBinding::TiedToEmbed => {
-                    if let Some(ref u_row) = vp.unembed_row {
-                        if u_row != &vp.embed_row {
-                            bail!(
-                                "vocab_patches entry {:?} (token_id={}) specifies distinct embed_row vs unembed_row on a tie_word_embeddings=true checkpoint",
-                                vp.label,
-                                vp.token_id
-                            );
+                    for dup_key in [
+                        "lm_head.weight",
+                        "model.language_model.lm_head.weight",
+                        "model.lm_head.weight",
+                    ] {
+                        if dup_key != layout.embed_tensor_key && headers.contains_key(dup_key) {
+                            plan.insert_edit(
+                                dup_key.to_string(),
+                                TensorEdit::ReplaceRows2D {
+                                    rows_by_index: embed_rows.clone(),
+                                },
+                            )
+                            .context("mirroring tied vocab_patches onto duplicate lm_head.weight")?;
                         }
                     }
-                    embed_rows.insert(row_idx, vp.embed_row.clone());
                 }
                 OutputHeadBinding::Untied => {
-                    embed_rows.insert(row_idx, vp.embed_row.clone());
-                    let head_vec = vp
-                        .unembed_row
-                        .clone()
-                        .unwrap_or_else(|| vp.embed_row.clone());
-                    untied_head_rows.insert(row_idx, head_vec);
+                    plan.insert_edit(
+                        layout.output_head_tensor_key.clone(),
+                        TensorEdit::ReplaceRows2D {
+                            rows_by_index: untied_head_rows,
+                        },
+                    )
+                    .context("scheduling untied lm_head vocab_patches")?;
                 }
             }
+            emitted_banks.push("vocab_patches".to_string());
         }
-
-        plan.insert_edit(
-            layout.embed_tensor_key.clone(),
-            TensorEdit::ReplaceRows2D {
-                rows_by_index: embed_rows.clone(),
-            },
-        )
-        .context("scheduling embed_tokens vocab_patches")?;
-
-        match layout.output_head_binding {
-            OutputHeadBinding::TiedToEmbed => {
-                for dup_key in [
-                    "lm_head.weight",
-                    "model.language_model.lm_head.weight",
-                    "model.lm_head.weight",
-                ] {
-                    if dup_key != layout.embed_tensor_key && headers.contains_key(dup_key) {
-                        plan.insert_edit(
-                            dup_key.to_string(),
-                            TensorEdit::ReplaceRows2D {
-                                rows_by_index: embed_rows.clone(),
-                            },
-                        )
-                        .context("mirroring tied vocab_patches onto duplicate lm_head.weight")?;
-                    }
-                }
-            }
-            OutputHeadBinding::Untied => {
-                plan.insert_edit(
-                    layout.output_head_tensor_key.clone(),
-                    TensorEdit::ReplaceRows2D {
-                        rows_by_index: untied_head_rows,
-                    },
-                )
-                .context("scheduling untied lm_head vocab_patches")?;
-            }
-        }
-        emitted_banks.push("vocab_patches".to_string());
     }
 
     let physical_targets = collect_physical_targets(&plan);

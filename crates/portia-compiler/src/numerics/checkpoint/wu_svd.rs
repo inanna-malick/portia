@@ -235,15 +235,14 @@ pub fn load_w_u_top_singular_subspace(
     max_rank: usize,
 ) -> Result<OrthonormalSubspace, V2CompilerError> {
     if snapshot_dir.join("config.json").is_file() {
-        if let Ok(cfg) = Qwen35CheckpointConfig::from_checkpoint_dir(snapshot_dir) {
-            let layout = resolve_checkpoint_layout(snapshot_dir, &cfg)?;
-            return load_w_u_top_singular_subspace_with_layout(
-                snapshot_dir,
-                max_rank,
-                &layout,
-                cfg.rmsnorm_convention,
-            );
-        }
+        let cfg = Qwen35CheckpointConfig::from_checkpoint_dir(snapshot_dir)?;
+        let layout = resolve_checkpoint_layout(snapshot_dir, &cfg)?;
+        return load_w_u_top_singular_subspace_with_layout(
+            snapshot_dir,
+            max_rank,
+            &layout,
+            cfg.rmsnorm_convention,
+        );
     }
     let Ok((vocab_rows, d)) = inspect_safetensor_matrix_2d_shape(snapshot_dir, "lm_head.weight")
     else {

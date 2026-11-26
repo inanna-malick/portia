@@ -103,25 +103,109 @@ pub fn verify_qwen3_tool_and_stop_tokens(
         .and_then(Value::as_object)
     {
         for (tok_str, id_val) in vocab_obj {
-            if let Some(id_u64) = id_val.as_u64() {
-                if let Ok(id_u32) = u32::try_from(id_u64) {
-                    id_to_str.insert(id_u32, tok_str.clone());
-                    str_to_id.insert(tok_str.clone(), id_u32);
+            let Some(id_u64) = id_val.as_u64() else {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "verify_qwen3_tool_and_stop_tokens",
+                    reason: format!(
+                        "non-integer token ID for {tok_str:?} in model.vocab of {}",
+                        tok_path.display()
+                    ),
+                });
+            };
+            let Ok(id_u32) = u32::try_from(id_u64) else {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "verify_qwen3_tool_and_stop_tokens",
+                    reason: format!(
+                        "token ID {id_u64} overflows u32 for {tok_str:?} in {}",
+                        tok_path.display()
+                    ),
+                });
+            };
+            if let Some(prev_str) = id_to_str.insert(id_u32, tok_str.clone()) {
+                if &prev_str != tok_str {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: "verify_qwen3_tool_and_stop_tokens",
+                        reason: format!(
+                            "duplicate token ID {id_u32} in model.vocab ({prev_str:?} vs {tok_str:?}) in {}",
+                            tok_path.display()
+                        ),
+                    });
                 }
             }
+            str_to_id.insert(tok_str.clone(), id_u32);
         }
     }
     if let Some(added_arr) = doc.get("added_tokens").and_then(Value::as_array) {
-        for entry in added_arr {
+        let mut seen_added_ids = BTreeSet::new();
+        let mut seen_added_strs = BTreeSet::new();
+        for (idx, entry) in added_arr.iter().enumerate() {
             let Some(id_u64) = entry.get("id").and_then(Value::as_u64) else {
-                continue;
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "verify_qwen3_tool_and_stop_tokens",
+                    reason: format!(
+                        "missing integer `id` on added_tokens[{idx}] in {}",
+                        tok_path.display()
+                    ),
+                });
             };
             let Some(content) = entry.get("content").and_then(Value::as_str) else {
-                continue;
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "verify_qwen3_tool_and_stop_tokens",
+                    reason: format!(
+                        "missing string `content` on added_tokens[{idx}] in {}",
+                        tok_path.display()
+                    ),
+                });
             };
             let Ok(id_u32) = u32::try_from(id_u64) else {
-                continue;
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "verify_qwen3_tool_and_stop_tokens",
+                    reason: format!(
+                        "added_tokens[{idx}] id {id_u64} overflows u32 in {}",
+                        tok_path.display()
+                    ),
+                });
             };
+            if !seen_added_ids.insert(id_u32) {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "verify_qwen3_tool_and_stop_tokens",
+                    reason: format!(
+                        "duplicate added_tokens id {id_u32} ({content:?}) in {}",
+                        tok_path.display()
+                    ),
+                });
+            }
+            if !seen_added_strs.insert(content.to_string()) {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "verify_qwen3_tool_and_stop_tokens",
+                    reason: format!(
+                        "duplicate added_tokens content {content:?} (id={id_u32}) in {}",
+                        tok_path.display()
+                    ),
+                });
+            }
+            if let Some(prev_str) = id_to_str.get(&id_u32) {
+                if prev_str != content {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: "verify_qwen3_tool_and_stop_tokens",
+                        reason: format!(
+                            "token ID collision on {id_u32} ({prev_str:?} vs {content:?}) in {}",
+                            tok_path.display()
+                        ),
+                    });
+                }
+            }
+            if let Some(&prev_id) = str_to_id.get(content) {
+                if prev_id != id_u32 {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: "verify_qwen3_tool_and_stop_tokens",
+                        reason: format!(
+                            "token string collision on {content:?} (id {prev_id} vs {id_u32}) in {}",
+                            tok_path.display()
+                        ),
+                    });
+                }
+            }
             id_to_str.insert(id_u32, content.to_string());
             str_to_id.insert(content.to_string(), id_u32);
         }

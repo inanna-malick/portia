@@ -113,6 +113,63 @@ fn link_or_copy(
 ) -> Result<ShardDisposition, SurgeonError> {
     link_with(source, dest, strategy, |a, b| fs::hard_link(a, b))
 }
+fn sync_staged_file(path: &Path) -> Result<(), SurgeonError> {
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .or_else(|_| File::open(path))
+        .map_err(|e| io_error(path, e))?;
+    f.sync_all().map_err(|e| io_error(path, e))
+}
+
+fn read_metadata_from_open_reader(
+    reader: &mut mmap::Reader<'_>,
+    file_len: u64,
+    path: &Path,
+) -> Result<(u64, safetensors::tensor::Metadata), SurgeonError> {
+    const MAX_HEADER_BYTES: u64 = 100_000_000;
+    if file_len < 8 {
+        return Err(SurgeonError::OpenFdVerificationFailed {
+            path: path.to_path_buf(),
+            detail: "staged shard is shorter than 8-byte header prefix".to_owned(),
+        });
+    }
+    let mut prefix = [0u8; 8];
+    reader.read_exact(0, &mut prefix)?;
+    let header_len_u64 = u64::from_le_bytes(prefix);
+    if header_len_u64 > MAX_HEADER_BYTES {
+        return Err(SurgeonError::OpenFdVerificationFailed {
+            path: path.to_path_buf(),
+            detail: format!("staged safetensors header ({header_len_u64}) exceeds 100,000,000 bytes"),
+        });
+    }
+    let data_start = header_len_u64.saturating_add(8);
+    if data_start > file_len {
+        return Err(SurgeonError::OpenFdVerificationFailed {
+            path: path.to_path_buf(),
+            detail: format!("header data_start ({data_start}) exceeds file_len ({file_len})"),
+        });
+    }
+    let header_len = usize::try_from(header_len_u64).map_err(|_| format_error(path))?;
+    let mut header_bytes = vec![0u8; header_len];
+    reader.read_exact(8, &mut header_bytes)?;
+    let meta: safetensors::tensor::Metadata =
+        serde_json::from_slice(&header_bytes).map_err(|e| SurgeonError::OpenFdVerificationFailed {
+            path: path.to_path_buf(),
+            detail: format!("invalid safetensors header JSON: {e}"),
+        })?;
+    let data_len = u64::try_from(meta.data_len()).map_err(|_| format_error(path))?;
+    if data_start.checked_add(data_len) != Some(file_len) {
+        return Err(SurgeonError::OpenFdVerificationFailed {
+            path: path.to_path_buf(),
+            detail: format!(
+                "header data_start ({data_start}) + data_len ({data_len}) != file_len ({file_len})"
+            ),
+        });
+    }
+    Ok((data_start, meta))
+}
+
 fn link_with(
     source: &Path,
     dest: &Path,
@@ -131,6 +188,7 @@ fn link_with(
         OutputStrategy::CopyUnmodifiedShards => {}
     }
     fs::copy(source, dest).map_err(|e| io_error(dest, e))?;
+    sync_staged_file(dest)?;
     Ok(ShardDisposition::UnmodifiedCopied)
 }
 fn json_file(path: &Path, value: &serde_json::Value) -> Result<(), SurgeonError> {
@@ -188,6 +246,7 @@ fn stage_all(
     for (name, source) in &pre.auxiliaries {
         let dest = stage.path().join(name);
         fs::copy(source, &dest).map_err(|e| io_error(&dest, e))?;
+        sync_staged_file(&dest)?;
     }
     if let Some(config) = &pre.config {
         json_file(&stage.path().join("config.json"), config)?;
@@ -277,6 +336,7 @@ impl StagedCheckpointPublication {
         for shard_rec in &self.receipt.shards {
             let shard_path = self.stage_dir.path().join(&shard_rec.filename);
             let file = File::open(&shard_path).map_err(|e| io_error(&shard_path, e))?;
+            file.sync_all().map_err(|e| io_error(&shard_path, e))?;
             let file_len = file.metadata().map_err(|e| io_error(&shard_path, e))?.len();
             if file_len != shard_rec.bytes {
                 return Err(SurgeonError::OpenFdVerificationFailed {
@@ -307,7 +367,8 @@ impl StagedCheckpointPublication {
                     ),
                 });
             }
-            let (data_start, meta) = mmap::read_metadata(&shard_path)?;
+            let (data_start, meta) =
+                read_metadata_from_open_reader(&mut reader, file_len, &shard_path)?;
             let mut shard_payload_bytes = 0u64;
             for (t_name, info) in meta.tensors() {
                 if info.data_offsets.1 < info.data_offsets.0 {
@@ -360,9 +421,17 @@ impl StagedCheckpointPublication {
             });
         }
 
-        for json_name in ["config.json", "tokenizer.json", "portia_model_provenance.json", "portia_export_receipt.json"] {
+        for json_name in [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "portia_model_provenance.json",
+            "portia_export_receipt.json",
+        ] {
             let p = self.stage_dir.path().join(json_name);
             if exists(&p)? {
+                sync_staged_file(&p)?;
                 let f = File::open(&p).map_err(|e| io_error(&p, e))?;
                 let val: serde_json::Value =
                     serde_json::from_reader(f).map_err(|source| SurgeonError::Json {
@@ -382,6 +451,9 @@ impl StagedCheckpointPublication {
 
     /// Publish the staged directory to `output_dir` via a single no-clobber directory rename (`R2-16`).
     pub fn publish_no_clobber(self) -> Result<PatchReceipt, SurgeonError> {
+        if let Ok(stage_fd) = File::open(self.stage_dir.path()) {
+            let _ = stage_fd.sync_all();
+        }
         rename_dir_no_clobber(self.stage_dir.path(), &self.output_dir)?;
         let _ = self.stage_dir.keep();
         if let Some(parent) = self.output_dir.parent() {
@@ -658,5 +730,52 @@ mod tests {
                 format!("aux:{name}")
             );
         }
+    }
+
+    #[test]
+    fn open_fd_verification_reloads_headers_and_validates_staged_tokenizer_config_json() {
+        use crate::{stage_checkpoint_patch_no_clobber, TensorEdit};
+        use safetensors::{tensor::TensorView, Dtype};
+        let input = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("staged_out");
+        let raw = [1.0_f32, 2.0_f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let view_a = TensorView::new(Dtype::F32, vec![2, 1], &raw).unwrap();
+        fs::write(
+            input.path().join("model.safetensors"),
+            safetensors::serialize([("a", view_a)], None).unwrap(),
+        )
+        .unwrap();
+
+        let mut plan = CheckpointPatchPlan::default();
+        plan.insert_edit(
+            "a",
+            TensorEdit::ReplaceRows2D {
+                rows_by_index: BTreeMap::from([(0, vec![9.0_f32])]),
+            },
+        )
+        .unwrap();
+
+        let staged = stage_checkpoint_patch_no_clobber(input.path(), &dest, &plan).unwrap();
+        fs::write(
+            staged.stage_dir().join("tokenizer_config.json"),
+            b"[1, 2, 3]",
+        )
+        .unwrap();
+        assert!(matches!(
+            staged.verify_open_fds_and_reload_headers(),
+            Err(SurgeonError::OpenFdVerificationFailed { .. })
+        ));
+        fs::write(
+            staged.stage_dir().join("tokenizer_config.json"),
+            br#"{"tokenizer_class":"PreTrainedTokenizerFast"}"#,
+        )
+        .unwrap();
+        staged.verify_open_fds_and_reload_headers().unwrap();
+        let published = staged.publish_no_clobber().unwrap();
+        assert_eq!(published.tensors_modified, 1);
     }
 }

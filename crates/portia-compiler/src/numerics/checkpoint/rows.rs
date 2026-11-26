@@ -5,7 +5,8 @@
 //! path-traversal protection, `BF16` / `F16` / `F32` decoding, and closed-world `NaN`/`Inf` rejection.
 
 use crate::error::V2CompilerError;
-use crate::numerics::checkpoint::io::candidate_tensor_names;
+use crate::numerics::checkpoint::io::{candidate_tensor_names, candidate_tensor_names_for_dir};
+use crate::numerics::checkpoint::qwen_config::Qwen35CheckpointConfig;
 use half::{bf16, f16};
 use memmap2::{Mmap, MmapOptions};
 use safetensors::tensor::{Dtype, SafeTensors, TensorView};
@@ -67,7 +68,22 @@ fn mmap_checkpoint_shard(
     snapshot_dir: &Path,
     tensor_name: &str,
 ) -> Result<(PathBuf, Vec<String>, Mmap), V2CompilerError> {
-    let candidates = candidate_tensor_names(tensor_name);
+    let candidates = if snapshot_dir.join("config.json").is_file() {
+        let cfg = Qwen35CheckpointConfig::from_checkpoint_dir(snapshot_dir)?;
+        if cfg.tie_word_embeddings {
+            candidate_tensor_names(tensor_name)
+        } else {
+            let mut out = candidate_tensor_names_for_dir(snapshot_dir, tensor_name);
+            if tensor_name == "lm_head.weight" || tensor_name.ends_with(".lm_head.weight") {
+                out.retain(|c| !c.ends_with("embed_tokens.weight"));
+            } else if tensor_name.ends_with("embed_tokens.weight") {
+                out.retain(|c| !c.ends_with("lm_head.weight"));
+            }
+            out
+        }
+    } else {
+        candidate_tensor_names(tensor_name)
+    };
     mmap_checkpoint_shard_with_candidates(snapshot_dir, &candidates)
 }
 

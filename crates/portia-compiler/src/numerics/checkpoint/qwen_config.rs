@@ -96,71 +96,164 @@ impl Qwen35CheckpointConfig {
                 })
         };
 
-        let model_type = root
-            .get("model_type")
-            .or_else(|| sec.get("model_type"))
+        let raw_model_type = root.get("model_type").or_else(|| sec.get("model_type"));
+        let Some(mt_str) = raw_model_type
             .and_then(Value::as_str)
-            .map(str::to_string);
-        let is_qwen3 = model_type.as_deref().is_some_and(is_qwen3_dense_model_type);
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "Qwen35CheckpointConfig::model_type",
+                reason: format!(
+                    "missing required string `model_type` in {}",
+                    cfg_path.display()
+                ),
+            });
+        };
+        let is_qwen3 = is_qwen3_dense_model_type(mt_str);
+        if !is_qwen3 && !is_qwen35_hybrid_model_type(mt_str) {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "Qwen35CheckpointConfig::model_type",
+                reason: format!(
+                    "unsupported `model_type` {mt_str:?} in {} (expected `qwen3` or `qwen3_5*`)",
+                    cfg_path.display()
+                ),
+            });
+        }
+        if let Some(archs) = root
+            .get("architectures")
+            .or_else(|| sec.get("architectures"))
+            .and_then(Value::as_array)
+        {
+            for arch in archs.iter().filter_map(Value::as_str) {
+                let lower_arch = arch.trim().to_ascii_lowercase();
+                if lower_arch.starts_with("qwen3_") && is_qwen3 {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: "Qwen35CheckpointConfig::architectures",
+                        reason: format!(
+                            "architecture {arch:?} conflicts with model_type={mt_str:?} in {}",
+                            cfg_path.display()
+                        ),
+                    });
+                }
+                if lower_arch == "qwen3forcausallm" && !is_qwen3 {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: "Qwen35CheckpointConfig::architectures",
+                        reason: format!(
+                            "architecture {arch:?} conflicts with model_type={mt_str:?} in {}",
+                            cfg_path.display()
+                        ),
+                    });
+                }
+            }
+        }
+        let model_type = Some(mt_str.to_string());
 
         let d_model = req_usize("hidden_size")?;
         let base_intermediate_size = req_usize("intermediate_size")?;
         let num_hidden_layers = req_usize("num_hidden_layers")?;
-        let num_attention_heads = sec
-            .get("num_attention_heads")
-            .or_else(|| root.get("num_attention_heads"))
-            .and_then(Value::as_u64)
-            .map(|v| v as usize);
-        let num_key_value_heads = sec
-            .get("num_key_value_heads")
-            .or_else(|| root.get("num_key_value_heads"))
-            .and_then(Value::as_u64)
-            .map(|v| v as usize);
-
-        let default_head_dim = if is_qwen3 {
-            num_attention_heads
-                .filter(|&h| h > 0 && d_model.is_multiple_of(h))
-                .map_or(128, |h| d_model / h)
-        } else {
-            256
+        let opt_pos_usize = |key: &str| -> Result<Option<usize>, V2CompilerError> {
+            match sec.get(key).or_else(|| root.get(key)) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_u64()
+                    .map(|n| n as usize)
+                    .filter(|&n| n > 0)
+                    .map(Some)
+                    .ok_or_else(|| V2CompilerError::InvalidConfig {
+                        context: "Qwen35CheckpointConfig",
+                        reason: format!(
+                            "`{key}` must be a positive integer in {}",
+                            cfg_path.display()
+                        ),
+                    }),
+            }
         };
-        let head_dim = sec
-            .get("head_dim")
-            .or_else(|| root.get("head_dim"))
-            .and_then(Value::as_u64)
-            .map_or(default_head_dim, |v| v as usize);
-        if head_dim == 0 {
-            return Err(V2CompilerError::InvalidConfig {
-                context: "Qwen35CheckpointConfig",
-                reason: format!("head_dim must be > 0 in {}", cfg_path.display()),
-            });
-        }
+        let num_attention_heads = opt_pos_usize("num_attention_heads")?;
+        let num_key_value_heads = opt_pos_usize("num_key_value_heads")?;
+
+        let default_head_dim = if is_qwen3 { 128 } else { 256 };
+        let head_dim = opt_pos_usize("head_dim")?.unwrap_or(default_head_dim);
 
         let rope_params = sec.get("rope_parameters").or_else(|| sec.get("rope_scaling"));
         let default_rope_theta = if is_qwen3 { 1_000_000.0 } else { 10_000_000.0 };
         let default_partial_rotary = if is_qwen3 { 1.0 } else { 0.25 };
-        let rope_theta = rope_params
+        let rope_theta = match rope_params
             .and_then(|rp| rp.get("rope_theta"))
             .or_else(|| sec.get("rope_theta"))
             .or_else(|| root.get("rope_theta"))
-            .and_then(Value::as_f64)
-            .unwrap_or(default_rope_theta);
-        let partial_rotary_factor = rope_params
+        {
+            None | Some(Value::Null) => default_rope_theta,
+            Some(v) => v
+                .as_f64()
+                .filter(|&x| x.is_finite() && x > 0.0)
+                .ok_or_else(|| V2CompilerError::InvalidConfig {
+                    context: "Qwen35CheckpointConfig::rope_theta",
+                    reason: format!(
+                        "`rope_theta` must be a finite float > 0.0 in {}",
+                        cfg_path.display()
+                    ),
+                })?,
+        };
+        let partial_rotary_factor = match rope_params
             .and_then(|rp| rp.get("partial_rotary_factor"))
             .or_else(|| sec.get("partial_rotary_factor"))
             .or_else(|| root.get("partial_rotary_factor"))
-            .and_then(Value::as_f64)
-            .unwrap_or(default_partial_rotary);
+        {
+            None | Some(Value::Null) => default_partial_rotary,
+            Some(v) => v
+                .as_f64()
+                .filter(|&x| x.is_finite() && x > 0.0 && x <= 1.0)
+                .ok_or_else(|| V2CompilerError::InvalidConfig {
+                    context: "Qwen35CheckpointConfig::partial_rotary_factor",
+                    reason: format!(
+                        "`partial_rotary_factor` must be in (0.0, 1.0] in {}",
+                        cfg_path.display()
+                    ),
+                })?,
+        };
 
-        let layer_types: Vec<String> = sec
+        let layer_types: Vec<String> = match sec
             .get("layer_types")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .or_else(|| root.get("layer_types"))
+        {
+            None | Some(Value::Null) => Vec::new(),
+            Some(lt_val) => {
+                let Some(arr) = lt_val.as_array() else {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: "Qwen35CheckpointConfig::layer_types",
+                        reason: format!(
+                            "`layer_types` must be an array of strings in {}",
+                            cfg_path.display()
+                        ),
+                    });
+                };
+                if arr.len() != num_hidden_layers {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: "Qwen35CheckpointConfig::layer_types",
+                        reason: format!(
+                            "`layer_types` length ({}) != `num_hidden_layers` ({num_hidden_layers}) in {}",
+                            arr.len(),
+                            cfg_path.display()
+                        ),
+                    });
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let Some(s) = item.as_str() else {
+                        return Err(V2CompilerError::InvalidConfig {
+                            context: "Qwen35CheckpointConfig::layer_types",
+                            reason: format!(
+                                "`layer_types[{idx}]` must be a string in {}",
+                                cfg_path.display()
+                            ),
+                        });
+                    };
+                    out.push(s.to_string());
+                }
+                out
+            }
+        };
 
         let rmsnorm_convention = if is_qwen3 {
             RmsNormWeightConvention::DirectWeight
@@ -173,7 +266,7 @@ impl Qwen35CheckpointConfig {
             QueryLayout::InterleavedOutputGate
         };
 
-        let layer_schedule = if layer_types.len() == num_hidden_layers {
+        let layer_schedule = if !layer_types.is_empty() {
             let mut sched = Vec::with_capacity(num_hidden_layers);
             for (idx, raw_lt) in layer_types.iter().enumerate() {
                 let Some(kind) = LayerAttentionKind::from_config_str(raw_lt) else {
@@ -194,27 +287,35 @@ impl Qwen35CheckpointConfig {
             Vec::new()
         };
 
+        let rms_norm_eps = match sec
+            .get("rms_norm_eps")
+            .or_else(|| root.get("rms_norm_eps"))
+        {
+            None | Some(Value::Null) => 1e-6,
+            Some(v) => v
+                .as_f64()
+                .filter(|&x| x.is_finite() && x > 0.0)
+                .ok_or_else(|| V2CompilerError::InvalidConfig {
+                    context: "Qwen35CheckpointConfig::rms_norm_eps",
+                    reason: format!(
+                        "`rms_norm_eps` must be a finite float > 0.0 in {}",
+                        cfg_path.display()
+                    ),
+                })?,
+        };
+        let vocab_size = opt_pos_usize("vocab_size")?;
         let default_tie = !is_qwen3;
         Ok(Self {
             d_model,
             base_intermediate_size,
             num_hidden_layers,
-            vocab_size: sec
-                .get("vocab_size")
-                .or_else(|| root.get("vocab_size"))
-                .and_then(Value::as_u64)
-                .map(|v| v as usize),
+            vocab_size,
             num_attention_heads,
             num_key_value_heads,
             head_dim,
             rope_theta,
             partial_rotary_factor,
-            rms_norm_eps: sec
-                .get("rms_norm_eps")
-                .or_else(|| root.get("rms_norm_eps"))
-                .and_then(Value::as_f64)
-                .filter(|&v| v.is_finite() && v > 0.0)
-                .unwrap_or(1e-6),
+            rms_norm_eps,
             tie_word_embeddings: sec
                 .get("tie_word_embeddings")
                 .or_else(|| root.get("tie_word_embeddings"))

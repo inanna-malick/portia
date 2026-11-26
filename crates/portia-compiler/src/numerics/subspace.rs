@@ -6,9 +6,22 @@ use crate::numerics::{dot_f64, l2_norm, StateMatrix};
 use faer::Mat;
 use serde::{Deserialize, Serialize};
 
+const ORTHONORMAL_DESERIALIZE_FROB_TOL: f64 = 1e-5;
+
+#[derive(Deserialize)]
+struct RawOrthonormalSubspace {
+    hidden_dim: usize,
+    rank: usize,
+    col_major: Vec<f64>,
+    singular_values: Vec<f64>,
+    #[serde(default)]
+    priority_cols: usize,
+}
+
 /// Orthonormal column basis $\mathbf{Q} \in \mathbb{R}^{d \times r}$ ($\mathbf{Q}^\top \mathbf{Q} = \mathbf{I}_r$)
 /// stored in column-major layout (`col_major.len() == r * d`) for cache-local dot-product projections.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawOrthonormalSubspace")]
 pub struct OrthonormalSubspace {
     hidden_dim: usize,
     rank: usize,
@@ -17,6 +30,80 @@ pub struct OrthonormalSubspace {
     /// Number of leading basis columns carrying `10×` priority weight during 1-ULP `bf16` lattice polish.
     #[serde(default)]
     priority_cols: usize,
+}
+
+impl TryFrom<RawOrthonormalSubspace> for OrthonormalSubspace {
+    type Error = String;
+
+    fn try_from(raw: RawOrthonormalSubspace) -> Result<Self, Self::Error> {
+        if raw.rank > raw.hidden_dim {
+            return Err(format!(
+                "OrthonormalSubspace rank ({}) exceeds hidden_dim ({})",
+                raw.rank, raw.hidden_dim
+            ));
+        }
+        let expected_len = raw
+            .rank
+            .checked_mul(raw.hidden_dim)
+            .ok_or_else(|| "OrthonormalSubspace rank * hidden_dim overflow".to_string())?;
+        if raw.col_major.len() != expected_len {
+            return Err(format!(
+                "OrthonormalSubspace col_major length ({}) != rank * hidden_dim ({expected_len})",
+                raw.col_major.len()
+            ));
+        }
+        if raw.singular_values.len() != raw.rank {
+            return Err(format!(
+                "OrthonormalSubspace singular_values length ({}) != rank ({})",
+                raw.singular_values.len(),
+                raw.rank
+            ));
+        }
+        if raw.priority_cols > raw.rank {
+            return Err(format!(
+                "OrthonormalSubspace priority_cols ({}) exceeds rank ({})",
+                raw.priority_cols, raw.rank
+            ));
+        }
+        if raw.col_major.iter().any(|v| !v.is_finite()) {
+            return Err("OrthonormalSubspace col_major contains non-finite element".to_string());
+        }
+        if raw
+            .singular_values
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0)
+        {
+            return Err(
+                "OrthonormalSubspace singular_values must be finite and >= 0.0".to_string(),
+            );
+        }
+        if raw.rank > 0 && raw.hidden_dim > 0 {
+            let d = raw.hidden_dim;
+            let mut err_sq = 0.0_f64;
+            for i in 0..raw.rank {
+                let qi = &raw.col_major[i * d..(i + 1) * d];
+                for j in 0..raw.rank {
+                    let qj = &raw.col_major[j * d..(j + 1) * d];
+                    let target = if i == j { 1.0 } else { 0.0 };
+                    let delta = dot_f64(qi, qj) - target;
+                    err_sq += delta * delta;
+                }
+            }
+            let frob = err_sq.sqrt();
+            if !frob.is_finite() || frob > ORTHONORMAL_DESERIALIZE_FROB_TOL {
+                return Err(format!(
+                    "OrthonormalSubspace basis is not orthonormal: ||Q^T Q - I||_F = {frob:.3e} > {ORTHONORMAL_DESERIALIZE_FROB_TOL:.1e}"
+                ));
+            }
+        }
+        Ok(Self {
+            hidden_dim: raw.hidden_dim,
+            rank: raw.rank,
+            col_major: raw.col_major,
+            singular_values: raw.singular_values,
+            priority_cols: raw.priority_cols,
+        })
+    }
 }
 
 impl OrthonormalSubspace {
