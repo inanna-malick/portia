@@ -3,7 +3,6 @@ use super::*;
 use portia_core::{Mode, SessionWritePolicy, WriteConfirmState};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroUsize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WriteDecisionSpec {
@@ -31,7 +30,7 @@ pub(super) enum DriverTestOp {
     WriteUpdatePlainNote { decision: WriteDecisionSpec },
     WriteIdempotentPlainNote { decision: WriteDecisionSpec },
     WriteDeletePlainNote { decision: WriteDecisionSpec },
-    WriteExceedRowBudget { decision: WriteDecisionSpec },
+    WriteMultipleAccounts { decision: WriteDecisionSpec },
     WriteForeignKeyViolation { decision: WriteDecisionSpec },
     SubmitResultAfterRead,
     SubmitAbstain,
@@ -63,12 +62,8 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
         Just(DriverTestOp::AskClarifyQuestion),
         prop_oneof![
             Just(SessionWritePolicy::ReadOnly),
-            Just(SessionWritePolicy::ConfirmWrites {
-                max_write_rows: NonZeroUsize::new(2).unwrap(),
-            }),
-            Just(SessionWritePolicy::YoloWrites {
-                max_write_rows: NonZeroUsize::new(2).unwrap(),
-            }),
+            Just(SessionWritePolicy::ConfirmWrites),
+            Just(SessionWritePolicy::YoloWrites),
         ]
         .prop_map(DriverTestOp::SetWritePolicy),
         arb_decision().prop_map(|decision| DriverTestOp::WriteUpdateAccount101 { decision }),
@@ -77,7 +72,7 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
         arb_decision().prop_map(|decision| DriverTestOp::WriteUpdatePlainNote { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteIdempotentPlainNote { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteDeletePlainNote { decision }),
-        arb_decision().prop_map(|decision| DriverTestOp::WriteExceedRowBudget { decision }),
+        arb_decision().prop_map(|decision| DriverTestOp::WriteMultipleAccounts { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteForeignKeyViolation { decision }),
         Just(DriverTestOp::SubmitResultAfterRead),
         Just(DriverTestOp::SubmitAbstain),
@@ -123,9 +118,7 @@ impl Default for ShadowSqliteEpistemicModel {
             catalog_discovered: false,
             probed_tables: BTreeSet::new(),
             operator_vetoed: false,
-            write_policy: SessionWritePolicy::ConfirmWrites {
-                max_write_rows: NonZeroUsize::new(2).unwrap(),
-            },
+            write_policy: SessionWritePolicy::ConfirmWrites,
             task_probes_executed: 0,
             task_reads_executed: 0,
             task_write_executed: false,

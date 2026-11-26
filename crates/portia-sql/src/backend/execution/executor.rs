@@ -416,7 +416,6 @@ impl SqlxMultiDbBackend {
         sql: &str,
         target_table: &str,
         write_op: SqlWriteOp,
-        max_write_rows: usize,
         write_confirm: WriteConfirmState,
         cancel_flag: Option<&AtomicBool>,
     ) -> std::result::Result<GuardedWriteOutcome, GuardedWriteError> {
@@ -425,7 +424,6 @@ impl SqlxMultiDbBackend {
             sql,
             &expected_ref,
             write_op,
-            max_write_rows,
             write_confirm,
             cancel_flag,
         )
@@ -436,14 +434,12 @@ impl SqlxMultiDbBackend {
         sql: &str,
         expected_ref: &QualifiedTableRef,
         write_op: SqlWriteOp,
-        max_write_rows: usize,
         write_confirm: WriteConfirmState,
         cancel_flag: Option<&AtomicBool>,
     ) -> std::result::Result<GuardedWriteOutcome, GuardedWriteError> {
         if self.is_read_only() {
             return Err(GuardedWriteError::ReadOnlyBackend);
         }
-        let max_write_rows = max_write_rows.min(self.access_mode.max_write_rows());
         if write_confirm.is_vetoed() {
             return Err(GuardedWriteError::OperatorVetoed);
         }
@@ -456,8 +452,6 @@ impl SqlxMultiDbBackend {
             sql,
             stmt_ref: &stmt_ref,
             expected_ref,
-            max_write_rows,
-            cancel_flag,
         };
         self.runtime.block_on(async {
             let target_wire = stmt_ref.to_wire_target();
@@ -469,7 +463,7 @@ impl SqlxMultiDbBackend {
                     sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA query_only = OFF;")
                         .execute(&mut *tx)
                         .await?;
-                    match run_sqlite_write(&mut tx, &args).await {
+                    match ensure_write_can_commit(run_sqlite_write(&mut tx, &args).await, cancel_flag) {
                         Ok((n, mutated, epoch_delta)) => {
                             tx.commit().await?;
                             (n, mutated, Some(epoch_delta))
@@ -482,7 +476,7 @@ impl SqlxMultiDbBackend {
                 }
                 LiveSqlxPool::Postgres(p) => {
                     let mut tx = p.begin().await?;
-                    match run_postgres_write(&mut tx, &args).await {
+                    match ensure_write_can_commit(run_postgres_write(&mut tx, &args).await, cancel_flag) {
                         Ok((n, mutated)) => {
                             tx.commit().await?;
                             (n, mutated, None)
@@ -495,7 +489,7 @@ impl SqlxMultiDbBackend {
                 }
                 LiveSqlxPool::MySql(p) => {
                     let mut tx = p.begin().await?;
-                    match run_mysql_write(&mut tx, &args).await {
+                    match ensure_write_can_commit(run_mysql_write(&mut tx, &args).await, cancel_flag) {
                         Ok((n, mutated)) => {
                             tx.commit().await?;
                             (n, mutated, None)
@@ -515,5 +509,18 @@ impl SqlxMultiDbBackend {
                 sqlite_epoch_delta,
             })
         })
+    }
+}
+
+/// Sample cancellation after DML and receipt collection, while rollback is still possible.
+fn ensure_write_can_commit<T>(
+    outcome: Result<T, GuardedWriteError>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<T, GuardedWriteError> {
+    let value = outcome?;
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        Err(GuardedWriteError::QueryCancelled)
+    } else {
+        Ok(value)
     }
 }

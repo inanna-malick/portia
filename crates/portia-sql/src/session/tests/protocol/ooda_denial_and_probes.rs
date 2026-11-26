@@ -33,7 +33,7 @@ fn probe_write_confirm_external_mutation_and_session_reset_enforce_fail_closed_g
         )
         .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 2).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
 
     let probe_obs = driver.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!());
     assert!(probe_obs.ok);
@@ -128,8 +128,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
             body TEXT NOT NULL
          );
          INSERT INTO accounts VALUES (101, 'MATTERHORN-7', 500), (102, 'CHAMONIX-3', 900);
-         INSERT INTO notes VALUES (1, 'initial-note');",
-        4,
+         INSERT INTO notes VALUES (1, 'initial-note');"
     )
     .unwrap();
 
@@ -293,9 +292,7 @@ fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_t
             VALUES (NEW.record_id, 'soft_archive');
          END;
          INSERT INTO primary_records VALUES (10, 'ARCHIVE-ME', NULL), (11, 'KEEP-LIVE', NULL);",
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(4).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
 

@@ -8,8 +8,7 @@ use portia_core::{Mode, WriteConfirmState};
 fn discovered_empty_tables_allow_insert_and_zero_row_updates_without_reads() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
-         CREATE TABLE hidden (id INTEGER PRIMARY KEY);",
-        1,
+         CREATE TABLE hidden (id INTEGER PRIMARY KEY);"
     )
     .unwrap();
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
@@ -55,13 +54,13 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
     for in_memory in [true, false] {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut driver = if in_memory {
-            LiveSqlSessionDriver::from_setup_sql(seed_sql, 5).unwrap()
+            LiveSqlSessionDriver::from_setup_sql(seed_sql).unwrap()
         } else {
             SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(file.path().to_path_buf()), false)
                 .unwrap()
                 .execute_raw_setup(seed_sql)
                 .unwrap();
-            LiveSqlSessionDriver::open(file.path(), 5).unwrap()
+            LiveSqlSessionDriver::open(file.path()).unwrap()
         };
         for _ in 0..2 {
             let unchanged = driver.execute_turn(
@@ -122,8 +121,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
          INSERT INTO counters VALUES (1, 0);
          CREATE TRIGGER count_updates AFTER UPDATE ON entries BEGIN
              UPDATE counters SET value = value + 1 WHERE id = 1;
-         END;",
-        2,
+         END;"
     )
     .unwrap();
     for epoch in 1..=2 {
@@ -138,21 +136,11 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
         assert_eq!(write.table_versions[&TableName::from("entries")], 0);
         assert_eq!(write.table_versions[&TableName::from("counters")], epoch);
     }
-    driver.set_max_write_rows(1).unwrap();
-    let rollback = driver.execute_turn(
-        Mode::Write,
-        "UPDATE entries SET value = 10 WHERE id = 1;",
-        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
-    );
-    assert!(!rollback.ok);
-    assert_eq!(driver.db_version(), 2);
-
     let mut blob_drv = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE tokens (key TEXT PRIMARY KEY, payload BLOB) WITHOUT ROWID;
          INSERT INTO tokens VALUES ('a', X'0001');
          CREATE TABLE auto_t (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT UNIQUE);
-         INSERT INTO auto_t (value) VALUES ('same');",
-        2,
+         INSERT INTO auto_t (value) VALUES ('same');"
     )
     .unwrap();
     assert!(blob_drv
@@ -185,8 +173,7 @@ fn read_only_verification_purposes_and_revise_then_approve_follow_observed_versi
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
          CREATE TABLE unrelated (id INTEGER PRIMARY KEY);
-         INSERT INTO entries VALUES (1, 10);",
-        1,
+         INSERT INTO entries VALUES (1, 10);"
     )
     .unwrap();
     driver.execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!());
@@ -248,7 +235,7 @@ fn opened_read_only_refuses_unlock_and_invalid_sql_returns_observations() {
     let mut ro = LiveSqlSessionDriver::open_read_only(tmp.path()).unwrap();
     assert!(ro.set_read_only(false).is_err());
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 1).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
     for sql in [
         "UPDATE entries SET missing = 1;",
         "INSERT INTO entries VALUES (1, 20);",

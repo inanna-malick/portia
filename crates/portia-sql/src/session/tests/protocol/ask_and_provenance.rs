@@ -49,8 +49,7 @@ fn clarification_reply_parser_preserves_unicode_and_json_envelopes() {
 fn driver_formats_conversational_ask_payloads_and_extracts_clarification() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE campaigns (campaign_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, status TEXT NOT NULL);
-         INSERT INTO campaigns VALUES (101, 'MATTERHORN-STARTER-7', 'ACTIVE'), (102, 'ZERMATT-RYE-4', 'ACTIVE');",
-        5,
+         INSERT INTO campaigns VALUES (101, 'MATTERHORN-STARTER-7', 'ACTIVE'), (102, 'ZERMATT-RYE-4', 'ACTIVE');"
     )
     .unwrap();
 
@@ -86,8 +85,7 @@ fn driver_tracks_insert_update_delete_operations_and_authorizer_provenance_on_un
         "CREATE TABLE accounts (id INTEGER PRIMARY KEY, holder TEXT NOT NULL, balance INT NOT NULL);
          CREATE TABLE audit_flags (account_id INTEGER PRIMARY KEY, flagged INT NOT NULL);
          INSERT INTO accounts VALUES (1, 'Inanna', 500);
-         INSERT INTO audit_flags VALUES (1, 0);",
-        5,
+         INSERT INTO audit_flags VALUES (1, 0);"
     )
     .unwrap();
 
@@ -132,7 +130,7 @@ fn driver_tracks_insert_update_delete_operations_and_authorizer_provenance_on_un
 }
 
 #[test]
-fn write_budget_counts_after_update_trigger_side_effects_and_rolls_back_savepoint() {
+fn approved_write_commits_and_counts_trigger_side_effects() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (id INTEGER PRIMARY KEY, balance INT NOT NULL);
          CREATE TABLE shadow_ledger (id INTEGER PRIMARY KEY, wallet_id INT NOT NULL, delta INT NOT NULL);
@@ -141,8 +139,7 @@ fn write_budget_counts_after_update_trigger_side_effects_and_rolls_back_savepoin
          CREATE TRIGGER trg_fanout_after_update AFTER UPDATE ON wallets
          BEGIN
              UPDATE shadow_ledger SET delta = NEW.balance - OLD.balance WHERE wallet_id = NEW.id;
-         END;",
-        1,
+         END;"
     )
     .unwrap();
 
@@ -160,27 +157,18 @@ fn write_budget_counts_after_update_trigger_side_effects_and_rolls_back_savepoin
         "UPDATE wallets SET balance = 250 WHERE id = 1",
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
-    assert!(
-        !write_obs.ok,
-        "expected trigger fanout to exceed max_write_rows=1"
-    );
-    assert_eq!(write_obs.db_version, 0);
-    assert!(write_obs
-        .error
-        .as_deref()
-        .unwrap_or("")
-        .contains("MaxWriteRowsExceeded"));
-
-    // Verify SAVEPOINT rolled back both `wallets` and `shadow_ledger`:
+    assert!(write_obs.ok);
+    assert_eq!(write_obs.rows_affected, 4);
+    assert_eq!(write_obs.db_version, 1);
     let verify_read = driver.execute_turn(
         Mode::Read,
         "SELECT balance FROM wallets WHERE id = 1",
         |_| unreachable!(),
     );
-    assert_eq!(verify_read.rows[0][0], serde_json::json!(100));
+    assert_eq!(verify_read.rows[0][0], serde_json::json!(250));
     assert_eq!(
         verify_read.operation,
-        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
 }
 
@@ -194,8 +182,7 @@ fn begin_new_task_resets_read_purpose_and_trigger_touched_versions_advance() {
          CREATE TRIGGER trg_a_updates_b AFTER UPDATE ON a
          BEGIN
              UPDATE b SET val = NEW.val WHERE id = NEW.id;
-         END;",
-        5,
+         END;"
     )
     .unwrap();
 

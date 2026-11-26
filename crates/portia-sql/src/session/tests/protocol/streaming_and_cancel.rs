@@ -9,9 +9,7 @@ fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly(
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE seeds (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
          INSERT INTO seeds VALUES (1, 'alpha');",
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(10).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap()
     .with_execution_budget(SqlExecutionBudget {
@@ -141,9 +139,7 @@ fn read_authorizer_denies_fk_pragma_and_progress_handler_enforces_zero_row_deadl
          );
          INSERT INTO parents VALUES (1);
          INSERT INTO children VALUES (10, 1), (11, 1), (12, 1);",
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(10).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
     driver.mark_all_tables_probed().unwrap();

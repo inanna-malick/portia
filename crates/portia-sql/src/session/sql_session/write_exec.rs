@@ -83,8 +83,8 @@ impl LiveSqlSessionDriver {
                 };
                 return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), None);
             }
-            SessionWritePolicy::YoloWrites { .. } => {}
-            SessionWritePolicy::ConfirmWrites { .. } => {
+            SessionWritePolicy::YoloWrites => {}
+            SessionWritePolicy::ConfirmWrites => {
                 let raw_reply = match ask_callback(sql) {
                     Ok(r) => r,
                     Err(e) => {
@@ -140,14 +140,12 @@ impl LiveSqlSessionDriver {
         }
 
         let pre_db_version = self.db_version;
-        let max_write_rows = self.max_write_rows();
         let write_res = {
             let cancel_ref = self.active_cancel_flag();
             self.backend.execute_guarded_write_qualified(
                 sql,
                 &target_ref,
                 sql_write_op,
-                max_write_rows,
                 self.task.write_confirm,
                 Some(cancel_ref),
             )
@@ -275,21 +273,6 @@ impl LiveSqlSessionDriver {
                     SqlDialectKind::Postgres | SqlDialectKind::MySql => "DB_WRITE_INTERRUPTED",
                 };
                 let err_msg = match e {
-                    GuardedWriteError::WriteRowCapExceeded {
-                        affected,
-                        max_write_rows,
-                    } => {
-                        let detail = GuardedWriteError::WriteRowCapExceeded {
-                            affected,
-                            max_write_rows,
-                        };
-                        EngineError::MaxWriteRowsExceeded {
-                            rows_affected: affected,
-                            max_write_rows,
-                            sql: format!("{sql} (rolled back SAVEPOINT: {detail})"),
-                        }
-                        .to_string()
-                    }
                     GuardedWriteError::OperatorVetoed => {
                         "WriteConfirmationVetoed: operator vetoed [MODE: WRITE] for current task; WRITE blocked"
                             .to_string()
@@ -312,8 +295,6 @@ impl LiveSqlSessionDriver {
                         .to_string()
                     }
                     GuardedWriteError::InvalidWriteSql(_)
-                    | GuardedWriteError::NonTransactionalEngine { .. }
-                    | GuardedWriteError::UnverifiableWriteClosure { .. }
                     | GuardedWriteError::Database(_)
                     | GuardedWriteError::Internal(_) => {
                         format!("SQL write error (rolled back): {e}")

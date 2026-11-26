@@ -148,8 +148,7 @@ impl ReadonlyQueryOutcome {
     }
 }
 
-/// Exact in-transaction SQLite net table-content and `sqlite_sequence` delta bounded to
-/// `<= max_write_rows` touched rows (`O(affected_rows)` memory; zero full-table scans).
+/// In-transaction SQLite table-content and `sqlite_sequence` delta.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SqliteWriteEpochDelta {
     pub net_changed_tables: BTreeSet<QualifiedTableRef>,
@@ -161,6 +160,8 @@ pub(crate) struct SqliteWriteEpochDelta {
 pub struct GuardedWriteOutcome {
     pub target_table: String,
     pub write_op: SqlWriteOp,
+    /// SQLite includes trigger effects; PostgreSQL includes observed transaction counter deltas.
+    /// MySQL reports direct statement rows and the direct target only.
     pub rows_affected: usize,
     pub mutated_tables: BTreeSet<QualifiedTableRef>,
     pub(crate) sqlite_epoch_delta: Option<SqliteWriteEpochDelta>,

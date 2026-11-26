@@ -242,7 +242,9 @@ impl LiveSqlSessionDriver {
 
     /// Construct [`EpistemicSqlGrammarCartridge`] once for the active turn and compile both
     /// `legal_modes` and every legal mode's [`portia_core::GrammarCartridgeSpec`] in a single pass.
-    pub fn prepare_all_legal_mode_grammars(&self) -> Result<portia_runtime::CachedTurnGrammar> {
+    pub(super) fn prepare_all_legal_mode_grammars(
+        &self,
+    ) -> Result<(LegalModeSet, BTreeMap<Mode, portia_core::GrammarCartridgeSpec>)> {
         self.with_epistemic_cartridge(|cart| {
             let legal_modes =
                 LegalModeSet::new(portia_core::PayloadGrammarAutomaton::legal_modes(cart));
@@ -251,10 +253,7 @@ impl LiveSqlSessionDriver {
                 let spec = compile_epistemic_span_grammar(cart, mode)?;
                 specs_by_mode.insert(mode, spec);
             }
-            Ok(portia_runtime::CachedTurnGrammar::from_parts(
-                legal_modes,
-                specs_by_mode,
-            ))
+            Ok((legal_modes, specs_by_mode))
         })?
     }
 

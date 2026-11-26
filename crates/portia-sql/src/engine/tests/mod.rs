@@ -53,16 +53,16 @@ fn vdbe_authorizer_probe_commands_and_raw_pragma_rejection_work_on_backend() {
     )
     .is_err());
 
-    assert!(db
+    let update = db
         .execute_guarded_write(
             "UPDATE alpine_levain_campaigns SET poster_altitude_m = 9999",
             "alpine_levain_campaigns",
             SqlWriteOp::Update,
-            1,
             WriteConfirmState::Ready,
             None,
         )
-        .is_err());
+        .unwrap();
+    assert_eq!(update.rows_affected, 3);
     let check = db
         .query_readonly(
             "SELECT poster_altitude_m FROM alpine_levain_campaigns WHERE campaign_id = 101",
@@ -70,7 +70,7 @@ fn vdbe_authorizer_probe_commands_and_raw_pragma_rejection_work_on_backend() {
             None,
         )
         .unwrap();
-    assert_eq!(check.rows, vec![vec![serde_json::json!(1800)]]);
+    assert_eq!(check.rows, vec![vec![serde_json::json!(9999)]]);
 }
 
 #[test]
@@ -94,7 +94,6 @@ fn composite_primary_keys_and_row_multiplicity_are_preserved_in_shadow_diff() {
         "UPDATE composite_items SET val = 'z' WHERE a = 1 AND b = 1",
         "composite_items",
         SqlWriteOp::Update,
-        5,
         WriteConfirmState::Ready,
         None,
     )
@@ -235,7 +234,6 @@ fn sqlx_backend_enforces_fk_and_read_only_across_live_shadow_and_session_handles
             "INSERT INTO children VALUES (10, 999)",
             "children",
             SqlWriteOp::Insert,
-            5,
             WriteConfirmState::Ready,
             None,
         )
@@ -247,7 +245,6 @@ fn sqlx_backend_enforces_fk_and_read_only_across_live_shadow_and_session_handles
             "INSERT INTO children VALUES (10, 999)",
             "children",
             SqlWriteOp::Insert,
-            5,
             WriteConfirmState::Ready,
             None,
         )
@@ -265,7 +262,6 @@ fn sqlx_backend_enforces_fk_and_read_only_across_live_shadow_and_session_handles
             "INSERT INTO parents VALUES (2)",
             "parents",
             SqlWriteOp::Insert,
-            5,
             WriteConfirmState::Ready,
             None,
         )

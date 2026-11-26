@@ -1,6 +1,5 @@
 //! Lightweight SQLite schema/file-change epoch queries and convenience setup/backup helpers
-//! over [`SqlxMultiDbBackend`] (`0` full-table scans; per-statement row deltas run inside
-//! `execution::sqlite_write_delta` bounded strictly to `<= max_write_rows`).
+//! over [`SqlxMultiDbBackend`]. Per-statement deltas live in `execution::sqlite_write_delta`.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;

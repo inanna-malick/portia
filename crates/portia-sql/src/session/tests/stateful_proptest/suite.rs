@@ -19,12 +19,10 @@ proptest! {
         middle in proptest::collection::vec(arb_driver_test_op(), 0..=6),
         suffix in proptest::collection::vec(arb_driver_test_op(), 0..=8),
     ) {
-        let confirm_2 = portia_core::SessionWritePolicy::ConfirmWrites {
-            max_write_rows: std::num::NonZeroUsize::new(2).unwrap(),
-        };
+        let confirm = portia_core::SessionWritePolicy::ConfirmWrites;
         let mut ops = prefix;
         ops.extend([
-            DriverTestOp::SetWritePolicy(confirm_2),
+            DriverTestOp::SetWritePolicy(confirm),
             DriverTestOp::BeginNewTask,
             DriverTestOp::ProbeTableAccounts,
             DriverTestOp::ReadSingleRow101,
@@ -35,7 +33,7 @@ proptest! {
         ]);
         ops.extend(middle);
         ops.extend([
-            DriverTestOp::SetWritePolicy(confirm_2),
+            DriverTestOp::SetWritePolicy(confirm),
             DriverTestOp::BeginNewTask,
             DriverTestOp::ProbeTableAccounts,
             // Veto latches OperatorVetoed -> Write, Ask, Result sealed; Probe, Read, Abstain remain legal!
@@ -58,12 +56,10 @@ proptest! {
         prefix in proptest::collection::vec(arb_driver_test_op(), 0..=8),
         suffix in proptest::collection::vec(arb_driver_test_op(), 0..=8),
     ) {
-        let yolo_2 = portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(2).unwrap(),
-        };
+        let yolo = portia_core::SessionWritePolicy::YoloWrites;
         let mut ops = prefix;
         ops.extend([
-            DriverTestOp::SetWritePolicy(yolo_2),
+            DriverTestOp::SetWritePolicy(yolo),
             DriverTestOp::BeginNewTask,
             DriverTestOp::ProbeTableAccounts,
             DriverTestOp::ProbeTableAudit,

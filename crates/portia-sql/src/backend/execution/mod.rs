@@ -2,7 +2,6 @@
 //! lossless cell decoding, and transaction-guarded write enforcement (`SqlxMultiDbBackend`).
 
 pub(crate) mod executor;
-pub(crate) mod mysql_closure;
 pub(crate) mod row_decode;
 pub(crate) mod sqlite_read;
 pub(crate) mod sqlite_write_delta;
