@@ -370,6 +370,21 @@ fn slot_frob(s: &CompiledSlotBf16) -> f64 {
         .sqrt()
 }
 
+fn slot_delta_frob(s: &CompiledSlotBf16, native_base: Option<(&[f64], &[f64], &[f64])>) -> f64 {
+    match native_base {
+        Some((b_g, b_u, b_d)) => s
+            .w_gate
+            .iter()
+            .zip(b_g)
+            .chain(s.w_up.iter().zip(b_u))
+            .chain(s.w_down.iter().zip(b_d))
+            .map(|(w, &w0)| (w.to_f64() - w0).powi(2))
+            .sum::<f64>()
+            .sqrt(),
+        None => slot_frob(s),
+    }
+}
+
 fn mean_firing_l2(states: &StateMatrix, slot: &CompiledSlotBf16) -> f64 {
     let down_l2: f64 = slot.w_down.iter().map(|v| v.to_f64().powi(2)).sum::<f64>().sqrt();
     let sum: f64 = (0..states.nrows())
@@ -661,6 +676,7 @@ pub fn compile_label_permuted_control(
         write_scale,
         req_exact_zero,
         q_protected,
+        None,
         real_edit_frob,
         real_pos_firing_mean,
     )
@@ -678,6 +694,7 @@ fn compile_label_permuted_control_with_context(
     write_scale: f64,
     req_exact_zero: bool,
     q_protected: Option<&OrthonormalSubspace>,
+    native_slot_base: Option<(&[f64], &[f64], &[f64])>,
     real_edit_frob: f64,
     real_pos_firing_mean: f64,
 ) -> Result<(Option<CompiledSlotBf16>, LabelPermutedControlReceipt), V2CompilerError> {
@@ -687,6 +704,15 @@ fn compile_label_permuted_control_with_context(
             expected: d,
             actual: unit_dir.len(),
         });
+    }
+    if let Some((b_g, b_u, b_d)) = native_slot_base {
+        if b_g.len() != d || b_u.len() != d || b_d.len() != d {
+            return Err(V2CompilerError::DimensionMismatch {
+                context: "compile_label_permuted_control(native_slot_base)",
+                expected: d,
+                actual: b_g.len().min(b_u.len()).min(b_d.len()),
+            });
+        }
     }
     if let Some(p0) = pos0_mat {
         if p0.hidden_dim() != d {
@@ -757,7 +783,7 @@ fn compile_label_permuted_control_with_context(
     );
     match attempt {
         Ok((slot, ..)) => {
-            let p_norm = slot_frob(&slot);
+            let p_norm = slot_delta_frob(&slot, native_slot_base);
             let p_fire = mean_firing_l2(&perm_on_cal, &slot);
             let rcpt = certify_label_permuted_control_receipt(
                 seed,
@@ -1240,14 +1266,52 @@ pub fn compile_category_v2_bundle(
         sc_mats.as_ref().and_then(|m| m.get("geometry.norm_weight")).and_then(|r| r.first().cloned()).unwrap_or_default()
     };
 
-    let d = raw_norm
-        .len()
-        .max(top_pos.first().map_or(0, Vec::len))
-        .max(obligations.iter().find_map(|o| o.positive_activations.first().map(Vec::len)).unwrap_or(0))
-        .max(spec.target_readout_vector.len())
-        .max(spec.vocab_patches.first().map_or(0, |vp| vp.embed_row.len()));
+    let d = {
+        let primary = raw_norm
+            .len()
+            .max(top_pos.first().map_or(0, Vec::len))
+            .max(
+                obligations
+                    .iter()
+                    .find_map(|o| o.positive_activations.first().map(Vec::len))
+                    .unwrap_or(0),
+            )
+            .max(spec.target_readout_vector.len())
+            .max(spec.vocab_patches.first().map_or(0, |vp| vp.embed_row.len()));
+        if primary > 0 {
+            primary
+        } else {
+            spec.promote_unembed
+                .as_ref()
+                .map_or(0, Vec::len)
+                .max(
+                    obligations
+                        .iter()
+                        .find_map(|o| {
+                            if !o.target_readout_vector.is_empty() {
+                                Some(o.target_readout_vector.len())
+                            } else {
+                                o.promote_unembed.as_ref().map(Vec::len)
+                            }
+                        })
+                        .unwrap_or(0),
+                )
+                .max(
+                    spec.sibling_pairs
+                        .iter()
+                        .find_map(|p| p.pre_divergence_pos_row.as_ref().map(Vec::len))
+                        .unwrap_or(0),
+                )
+        }
+    };
     if d == 0 {
         bail!("cannot infer `hidden_dim` from category_v2 compile input");
+    }
+    if !spec.sibling_cov_gamma.is_finite() {
+        return Err(V2CompilerError::NonFiniteValue {
+            context: "compile_category_v2_bundle(sibling_cov_gamma)",
+        }
+        .into());
     }
 
     if let (Some(exp_c), Some(topo)) = (spec.rmsnorm_convention, plan.topology.as_ref()) {
@@ -1314,7 +1378,7 @@ pub fn compile_category_v2_bundle(
             .filter(|p| p.split == SiblingObservationSplit::CalibrationFit)
             .cloned()
             .collect();
-        if !ob_pairs.is_empty() && ob_fit_pairs.is_empty() {
+        if spec.sibling_cov_gamma > 0.0 && !ob_pairs.is_empty() && ob_fit_pairs.is_empty() {
             let _ = fit_weighted_sibling_midpoint_covariance(&ob_pairs, d, None, 1)?;
         }
         let mut ob_guard_rows = base_guard_rows.clone();
@@ -1329,18 +1393,34 @@ pub fn compile_category_v2_bundle(
         let ob_guard_mat = (!ob_guard_rows.is_empty())
             .then(|| StateMatrix::from_rows("guard", &ob_guard_rows))
             .transpose()?;
-        let pre_div = (spec.use_strict_pre_divergence_cursors && !ob_fit_pairs.is_empty())
-            .then(|| extract_strict_pre_divergence_cursors(&ob_fit_pairs, d))
-            .transpose()?;
+        let pre_div = if spec.use_strict_pre_divergence_cursors {
+            if !ob_pairs.is_empty() && ob_fit_pairs.is_empty() {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "compile_category_v2_bundle",
+                    reason: format!(
+                        "obligation `{}` received only DevGuard sibling_pairs (0 CalibrationFit pairs) under use_strict_pre_divergence_cursors",
+                        ob.obligation_id
+                    ),
+                }
+                .into());
+            }
+            if !ob_fit_pairs.is_empty() || ob.positive_activations.is_empty() {
+                Some(extract_strict_pre_divergence_cursors(&ob_fit_pairs, d)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let pos_r = if !ob.positive_activations.is_empty() {
             ob.positive_activations.clone()
+        } else if let Some((ref pc, _)) = pre_div {
+            (0..pc.nrows()).map(|i| pc.row(i).to_vec()).collect()
         } else if !top_pos.is_empty() {
             top_pos.clone()
         } else if let Some(r) = sc_mats.as_ref().and_then(|m| m.get(&format!("activations.{l}"))) {
             r.clone()
-        } else if let Some((ref pc, _)) = pre_div {
-            (0..pc.nrows()).map(|i| pc.row(i).to_vec()).collect()
         } else {
             bail!("obligation `{}` lacks positive activations", ob.obligation_id);
         };
@@ -1358,10 +1438,10 @@ pub fn compile_category_v2_bundle(
         }
         if !ob.negative_activations.is_empty() {
             off_r.extend(ob.negative_activations.iter().cloned());
-        } else if !top_neg.is_empty() {
-            off_r.extend(top_neg.iter().cloned());
         } else if let Some((_, ref nc)) = pre_div {
             off_r.extend((0..nc.nrows()).map(|i| nc.row(i).to_vec()));
+        } else if !top_neg.is_empty() {
+            off_r.extend(top_neg.iter().cloned());
         }
         off_r.extend(bg_r.iter().cloned());
         extra_off_r.extend(bg_r);
@@ -1397,7 +1477,7 @@ pub fn compile_category_v2_bundle(
             rule: ob.obligation_id.clone(),
             norm: 0.0,
         })?;
-        let cond_dir = if !ob_fit_pairs.is_empty() {
+        let cond_dir = if spec.sibling_cov_gamma > 0.0 && !ob_fit_pairs.is_empty() {
             condition_readout_with_sibling_cov(&raw_dir, &ob_fit_pairs, q_prot.as_ref(), spec.sibling_cov_gamma, spec.sibling_max_nuisance_rank)?.0
         } else {
             raw_dir
@@ -1515,6 +1595,7 @@ pub fn compile_category_v2_bundle(
 
     let (mut sham_out_opt, mut lp_out_opt, mut ab_outs) = (None, None, Vec::new());
     let mut native_layer_slots: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut ob_native_slot_idx: Vec<Option<usize>> = vec![None; compiled.len()];
 
     let (manifest, widened_emitted, native_emitted) = if is_native {
         let mut by_l: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -1529,6 +1610,7 @@ pub fn compile_category_v2_bundle(
                 .get(l)
                 .ok_or_else(|| anyhow::anyhow!("missing native_mlp_blocks for layer {l}"))?;
             let mut cal_r = Vec::new();
+            let mut guard_r = Vec::new();
             for &i in idxs {
                 cal_r.extend(
                     (0..compiled[i].on_cal.nrows()).map(|r| compiled[i].on_cal.row(r).to_vec()),
@@ -1537,7 +1619,7 @@ pub fn compile_category_v2_bundle(
                     cal_r.extend((0..o.nrows()).map(|r| o.row(r).to_vec()));
                 }
                 if let Some(ref gm) = compiled[i].guard_mat {
-                    cal_r.extend((0..gm.nrows()).map(|r| gm.row(r).to_vec()));
+                    guard_r.extend((0..gm.nrows()).map(|r| gm.row(r).to_vec()));
                 }
             }
             let k = idxs.len();
@@ -1546,13 +1628,42 @@ pub fn compile_category_v2_bundle(
                 .map(|&i| compiled[i].ob.explicit_native_slot_index)
                 .collect();
             let cal_mat = StateMatrix::from_rows("cal", &cal_r)?;
-            let (s_idxs, cert) =
+            let (s_idxs, mut cert) =
                 resolve_exact_native_slot_ablation(blk, &cal_mat, &explicit_slots, *max_dl2)?;
             if !cert.feasible_for_native_replace {
                 bail!(
                     "native slot ablation infeasible at layer {l} on slots {s_idxs:?} (joint_delta_l2={:.4} > max_allowed={max_dl2:.4})",
                     cert.joint_ablation_max_delta_l2
                 );
+            }
+            if !guard_r.is_empty() {
+                let guard_mat = StateMatrix::from_rows("native_guard", &guard_r)?;
+                let locked_slots: Vec<Option<usize>> =
+                    s_idxs.iter().copied().map(Some).collect();
+                let (_, guard_cert) =
+                    resolve_exact_native_slot_ablation(blk, &guard_mat, &locked_slots, *max_dl2)?;
+                if !guard_cert.feasible_for_native_replace
+                    || !guard_cert.joint_ablation_max_delta_l2.is_finite()
+                    || guard_cert
+                        .per_slot_max_write_l2
+                        .iter()
+                        .any(|&w| !w.is_finite() || w > *max_dl2)
+                {
+                    bail!(
+                        "held-out guard native slot ablation infeasible at layer {l} on slots {s_idxs:?} (guard_joint_delta_l2={:.4} > max_allowed={max_dl2:.4})",
+                        guard_cert.joint_ablation_max_delta_l2
+                    );
+                }
+                cert.joint_ablation_max_delta_l2 = cert
+                    .joint_ablation_max_delta_l2
+                    .max(guard_cert.joint_ablation_max_delta_l2);
+                for (dst, &gw) in cert
+                    .per_slot_max_write_l2
+                    .iter_mut()
+                    .zip(&guard_cert.per_slot_max_write_l2)
+                {
+                    *dst = dst.max(gw);
+                }
             }
             native_layer_slots.insert(*l, s_idxs.clone());
             certs.push(cert);
@@ -1567,6 +1678,7 @@ pub fn compile_category_v2_bundle(
             let (mut g_f, mut u_f, mut d_f) =
                 (vec![0.0_f32; k * d], vec![0.0_f32; k * d], vec![0.0_f32; d * k]);
             for (sp, (&sj, &ci)) in s_idxs.iter().zip(idxs).enumerate() {
+                ob_native_slot_idx[ci] = Some(sj);
                 let s = &compiled[ci].slot;
                 let (b_g, b_u, b_d) = (
                     blk.w_gate.row(sj).to_vec(),
@@ -1869,7 +1981,22 @@ pub fn compile_category_v2_bundle(
             } else {
                 spec.control_seed ^ (ord as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             };
-            let ob_real_frob = slot_frob(&c.slot);
+            let native_slot_base = if is_native {
+                let sj = ob_native_slot_idx[ord].ok_or_else(|| {
+                    anyhow::anyhow!("missing selected native slot index for obligation {ord}")
+                })?;
+                let (blk, _) = blocks.get(&c.ob.layer_idx).ok_or_else(|| {
+                    anyhow::anyhow!("missing native_mlp_blocks for layer {}", c.ob.layer_idx)
+                })?;
+                Some((
+                    blk.w_gate.row(sj),
+                    blk.w_up.row(sj),
+                    blk.w_down_cols.row(sj),
+                ))
+            } else {
+                None
+            };
+            let ob_real_frob = slot_delta_frob(&c.slot, native_slot_base);
             let (ps_opt, rcpt) = compile_label_permuted_control_with_context(
                 &ob_groups,
                 d,
@@ -1881,6 +2008,7 @@ pub fn compile_category_v2_bundle(
                 c.write_scale,
                 c.req_zero,
                 q_prot.as_ref(),
+                native_slot_base,
                 ob_real_frob,
                 c.fire.max(real_fire * 1e-6),
             )?;
