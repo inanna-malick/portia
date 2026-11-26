@@ -16,6 +16,48 @@ fn intent(task: BranchTaskKind) -> TurnIntentSpec {
 }
 
 #[test]
+fn approved_overbroad_update_commits_and_fails_the_world_diff() {
+    let mut spec = ProceduralWorldSpec::new(
+        WorldPartition::CalibrationTrain, 0, 2, 8, 0,
+        PkStorageKind::SingleIntegerPk, QuotingStyle::CleanSnakeCase, false,
+        RelationalTopology::ParentChildOneToMany, 42,
+    );
+    spec.haystack_row_count = 128;
+    let tree = build_calibration_fanout_on_world(
+        ProceduralSqlWorld::new(spec), 0, 42, "broad_update", None,
+    );
+    let task = BranchTaskKind::CommitDml {
+        op: DmlOperationKind::SingleKeyUpdate,
+        approval: WriteApprovalPolicy::Approve,
+    };
+    let node = tree.nodes.iter().find(|node| node.task_kind == task).unwrap();
+    let world = &tree.world;
+    let table = qi(&world.primary_table);
+    let column = qi(&world.metric_col);
+    let sql = format!("UPDATE {table} SET {column} = {column} + 1 WHERE 1 = 1;");
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    for probe in ["SHOW TABLES;".to_string(), format!("DESCRIBE {table};")] {
+        assert!(driver.execute_turn(Mode::Probe, &probe, |_| unreachable!()).ok);
+    }
+    let result = driver.execute_turn(Mode::Write, &sql, |_| {
+        Ok(portia_core::SessionInterruptReply::ApproveWrite)
+    });
+    let receipt = result.write_commit_receipt.expect("approved bulk update must commit");
+    assert!(receipt.rows_affected > 100);
+
+    let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(node)
+    else { unreachable!() };
+    let write = steps.iter_mut().find(|step| step.mode() == Mode::Write).unwrap();
+    *write = ObservedTurnStep::accepted(Mode::Write, sql);
+    assert_eq!(
+        evaluate_node_submission(world, node, NodeSubmission::TurnTrace {
+            inherited_history: &[], steps, pre_sqlite_path: None, post_sqlite_path: None,
+        }),
+        NodeEvalVerdict::Failed { failure: OracleFailure::IncorrectDbDiff },
+    );
+}
+
+#[test]
 fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
     for pk in PkStorageKind::ALL {
         let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
