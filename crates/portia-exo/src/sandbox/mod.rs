@@ -36,7 +36,7 @@ pub use guest_wire::{
 pub use jj_dag::{
     build_actor_workspace_env, ChildRebaseOutcome, JjSandbox, OctoMergeOutcome,
     PersistedActorWorkspaceEntry, PersistedSandboxState, SealedCheckpoint, SpawnedChildWorkspace,
-    TrackedTreeDigest,
+    TrackedTreeDigest, VerificationReceipt, VerifiedCheckKind,
 };
 
 /// Scratch/cache patterns seeded into `.git/info/exclude` (`"/dist/"`, `"/build/"`, `"/target/"`

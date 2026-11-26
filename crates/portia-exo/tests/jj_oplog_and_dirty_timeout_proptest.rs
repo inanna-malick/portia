@@ -33,6 +33,21 @@ struct PristineTemplateRepo {
     base_files: BTreeMap<String, Vec<u8>>,
 }
 
+const CHECK_SOURCE: &str = r#"import pathlib
+import unittest
+
+class CandidateTests(unittest.TestCase):
+    def test_candidate_tree(self):
+        self.assertTrue(any(pathlib.Path("src").iterdir()))
+"#;
+
+fn checkpoint_check() -> NonEmptyVec<String> {
+    NonEmptyVec::from_head_tail(
+        "python3".to_string(),
+        ["-m", "unittest", "test_candidate"].map(str::to_string),
+    )
+}
+
 fn template_repo() -> &'static PristineTemplateRepo {
     static TEMPLATE: OnceLock<PristineTemplateRepo> = OnceLock::new();
     TEMPLATE.get_or_init(|| {
@@ -41,6 +56,10 @@ fn template_repo() -> &'static PristineTemplateRepo {
         std::fs::create_dir_all(git_only_path.join("src")).expect("mkdir src");
 
         let mut base_files = BTreeMap::new();
+        base_files.insert(
+            "test_candidate.py".to_string(),
+            CHECK_SOURCE.as_bytes().to_vec(),
+        );
         base_files.insert(
             "src/lib.rs".to_string(),
             b"pub fn compute() -> i32 {\n    1\n}\n".to_vec(),
@@ -400,18 +419,16 @@ proptest! {
                             turn_id,
                             &CommitRequest {
                                 message: label,
-                                verify_cmd: NonEmptyVec::from_head_tail(
-                                    "sh".to_string(),
-                                    [
-                                        "-c".to_string(),
-                                        "mkdir -p .pytest_cache && echo pass > .coverage".to_string(),
-                                    ],
-                                ),
+                                verify_cmd: checkpoint_check(),
                             },
                         )
                         .await
-                        .expect("exec_commit io")
-                        .expect("commit verify passed");
+                        .expect("exec_commit io");
+                        if !shadow.has_diff_vs_base() {
+                            assert!(matches!(out, Err(ModelVisibleToolError::CommitVerificationFailed { .. })));
+                            continue;
+                        }
+                        let out = out.expect("commit verify passed");
                         shadow.sealed.insert(turn_id, shadow.files.clone());
                         match out {
                             ExoToolOutcome::Ok {
@@ -772,7 +789,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
             channel: ExoChannel::Python,
             exit_code: Some(0),
             tracked_tree_mutated: false,
-            verification_passed: true,
+            verification_passed: false,
             ..
         }
     ));
@@ -799,7 +816,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
         TurnId(0),
         &CommitRequest {
             message: "- fix bullet-prefixed message".to_string(),
-            verify_cmd: NonEmptyVec::singleton("true".to_string()),
+            verify_cmd: checkpoint_check(),
         },
     )
     .await
@@ -812,6 +829,66 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
             ..
         }
     ));
+
+    let checkpoint = sandbox.checkpoints()[&TurnId(0)].clone();
+    let receipt = checkpoint
+        .verification
+        .as_ref()
+        .expect("exact check receipt");
+    assert_eq!(
+        receipt.recognized_check,
+        portia_exo::sandbox::VerifiedCheckKind::Unittest
+    );
+    assert_eq!(receipt.argv, checkpoint_check());
+    let expected = Command::new("git")
+        .args([
+            "rev-parse",
+            &format!("{}^{{tree}}", checkpoint.sealed_commit_id),
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("resolve sealed tree");
+    assert!(expected.status.success());
+    assert_eq!(
+        serde_json::to_value(&receipt.candidate_tree_digest).unwrap(),
+        String::from_utf8(expected.stdout).unwrap().trim(),
+    );
+    for args in [
+        vec!["pytest", "--collect-only"],
+        vec!["cargo", "test", "--no-run"],
+        vec!["pytest", "--version"],
+        vec!["pytest --help"],
+        vec!["python3", "-c", "assert True"],
+    ] {
+        let request = NonEmptyVec::try_new(args.into_iter().map(str::to_string).collect()).unwrap();
+        assert!(matches!(
+            sandbox
+                .seal_checkpoint(TurnId(1), "invalid check", &request)
+                .await
+                .unwrap(),
+            Err(ModelVisibleToolError::CommitVerificationFailed {
+                exit_code: None,
+                ..
+            })
+        ));
+    }
+    // Older flights have checkpoint identities but no evidence that a check ran on this tree.
+    let mut historical = serde_json::to_value(checkpoint).unwrap();
+    historical.as_object_mut().unwrap().remove("verification");
+    historical["tree_digest"]
+        .as_object_mut()
+        .unwrap()
+        .remove("git_tree_sha");
+    sandbox.restore_checkpoints(BTreeMap::from([(
+        TurnId(0),
+        serde_json::from_value(historical).unwrap(),
+    )]));
+    assert!(!sandbox
+        .rewind_workspace(TurnId(0))
+        .await
+        .unwrap()
+        .unwrap()
+        .verifies_current_tree());
 }
 
 #[tokio::test]
@@ -853,7 +930,7 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
         TurnId(0),
         &CommitRequest {
             message: "scaffold v1".to_string(),
-            verify_cmd: NonEmptyVec::singleton("true".to_string()),
+            verify_cmd: checkpoint_check(),
         },
     )
     .await
@@ -1008,7 +1085,7 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
         TurnId(1),
         &CommitRequest {
             message: "scaffold v2".to_string(),
-            verify_cmd: NonEmptyVec::singleton("true".to_string()),
+            verify_cmd: checkpoint_check(),
         },
     )
     .await
@@ -1168,18 +1245,21 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
     // 7. Mutating `verify_cmd` inside `Commit` (`digest_before != digest_after_verify`) MUST fail closed
     //    with `CommitVerificationFailed` and roll back the side-effect via actor-local `jj restore`!
     let before_lib = std::fs::read_to_string(repo.join("src/lib.rs")).expect("read lib before");
+    let mutating_argv = NonEmptyVec::from_head_tail(
+        "python3".to_string(),
+        [
+            "-c",
+            "from pathlib import Path; Path('src/lib.rs').write_text('//verify-side-effect')",
+        ]
+        .map(str::to_string),
+    );
+    sandbox.set_configured_verification_argv(Some(mutating_argv.clone()));
     let mutating_commit = exec_commit(
         &mut sandbox,
         TurnId(90),
         &CommitRequest {
             message: "mutating verify_cmd must not seal".to_string(),
-            verify_cmd: NonEmptyVec::from_head_tail(
-                "sh".to_string(),
-                [
-                    "-c".to_string(),
-                    "echo '//verify-side-effect' >> src/lib.rs".to_string(),
-                ],
-            ),
+            verify_cmd: mutating_argv,
         },
     )
     .await
@@ -1448,10 +1528,7 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
         TurnId(0),
         &CommitRequest {
             message: "seal root t0".to_string(),
-            verify_cmd: NonEmptyVec::from_head_tail(
-                "python3".to_string(),
-                ["-c".to_string(), "assert True".to_string()],
-            ),
+            verify_cmd: checkpoint_check(),
         },
     )
     .await
@@ -1543,10 +1620,7 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
         TurnId(1),
         &CommitRequest {
             message: "child_a t1 = 200".to_string(),
-            verify_cmd: NonEmptyVec::from_head_tail(
-                "python3".to_string(),
-                ["-c".to_string(), "assert True".to_string()],
-            ),
+            verify_cmd: checkpoint_check(),
         },
     )
     .await
@@ -2014,7 +2088,8 @@ async fn chmod_0000_unreadable_dir_resilience_and_finalize_to_git_head_restores_
     };
 
     run_git(&["init", "-q"]);
-    run_git(&["add", ".gitignore", "src/app.py"]);
+    std::fs::write(repo.join("test_candidate.py"), CHECK_SOURCE).expect("write candidate check");
+    run_git(&["add", ".gitignore", "src/app.py", "test_candidate.py"]);
     run_git(&["commit", "-q", "-m", "initial commit with gitignore"]);
     let base_rev = run_git(&["rev-parse", "HEAD"]);
 
@@ -2142,10 +2217,7 @@ async fn chmod_0000_unreadable_dir_resilience_and_finalize_to_git_head_restores_
         TurnId(1),
         &CommitRequest {
             message: "bump VALUE to 99".to_string(),
-            verify_cmd: NonEmptyVec::from_head_tail(
-                "python3".to_string(),
-                ["-c".to_string(), "import sys; sys.exit(0)".to_string()],
-            ),
+            verify_cmd: checkpoint_check(),
         },
     )
     .await

@@ -22,6 +22,81 @@ use std::path::{Path, PathBuf};
 const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 1_800_000;
 const VERIFY_SPILL_LIMIT_BYTES: usize = 32 * 1024;
 
+/// Root Git tree object ID, independent of the jj change, commit and operation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GitTreeSha(pub(super) String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifiedCheckKind {
+    Configured,
+    Pytest,
+    Unittest,
+    CargoTest,
+    GoTest,
+    NpmTest,
+}
+
+impl VerifiedCheckKind {
+    fn from_argv(
+        argv: &NonEmptyVec<String>,
+        configured: Option<&NonEmptyVec<String>>,
+    ) -> Option<Self> {
+        let (program, args) = argv.as_slice().split_first()?;
+        const NON_EXECUTING_FLAGS: &[&str] = &[
+            "--version", "-V", "--help", "-h", "--collect-only", "--collectonly", "--co",
+            "--no-run", "--dry-run", "--list", "-list", "--fixtures", "--fixtures-per-test",
+            "--markers", "--setup-plan", "--setup-only", "--if-present",
+        ];
+        if args.iter().any(|arg| {
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            NON_EXECUTING_FLAGS.contains(&flag)
+        }) {
+            return None;
+        }
+        if configured == Some(argv) {
+            return Some(Self::Configured);
+        }
+        match (program.as_str(), args) {
+            ("pytest", _) => Some(Self::Pytest),
+            ("python" | "python3", [flag, module, ..]) if flag == "-m" => match module.as_str() {
+                "pytest" => Some(Self::Pytest),
+                "unittest" => Some(Self::Unittest),
+                _ => None,
+            },
+            ("cargo", [cmd, ..]) if cmd == "test" => Some(Self::CargoTest),
+            ("go", [cmd, rest @ ..])
+                if cmd == "test" && !rest.iter().any(|a| matches!(a.as_str(), "-c" | "-n")) =>
+            {
+                Some(Self::GoTest)
+            }
+            ("npm", [cmd, ..]) if cmd == "test" => Some(Self::NpmTest),
+            _ => None,
+        }
+    }
+}
+
+/// A completed direct-argv check bound to the exact tree on which it executed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationReceipt {
+    pub candidate_tree_digest: GitTreeSha,
+    pub recognized_check: VerifiedCheckKind,
+    pub argv: NonEmptyVec<String>,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub stdout_preview: String,
+    pub stderr_preview: String,
+}
+
+impl VerificationReceipt {
+    fn matches(&self, digest: &TrackedTreeDigest) -> bool {
+        self.exit_code == 0
+            && digest.non_empty_vs_base
+            && digest.git_tree_sha.as_ref() == Some(&self.candidate_tree_digest)
+    }
+}
+
 /// Deterministic digest of tracked/non-ignored `jj` workspace files relative to comparison base (`ADR-07`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TrackedTreeDigest {
@@ -30,6 +105,8 @@ pub struct TrackedTreeDigest {
     pub jj_op_id: String,
     pub non_empty_vs_base: bool,
     pub diff_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_tree_sha: Option<GitTreeSha>,
 }
 
 /// Verified checkpoint entry stored in [`JjSandbox`]'s per-actor turn ledger.
@@ -40,6 +117,17 @@ pub struct SealedCheckpoint {
     #[serde(default)]
     pub sealed_commit_id: String,
     pub tree_digest: TrackedTreeDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationReceipt>,
+}
+
+impl SealedCheckpoint {
+    #[must_use]
+    pub fn verifies_current_tree(&self) -> bool {
+        self.verification
+            .as_ref()
+            .is_some_and(|receipt| receipt.matches(&self.tree_digest))
+    }
 }
 
 /// Receipt returned by [`JjSandbox::spawn_child_workspace`].
@@ -118,6 +206,7 @@ type ActorWorkspaceEntry = PersistedActorWorkspaceEntry;
 #[derive(Debug)]
 pub struct JjSandbox<P: GuestExecPort> {
     port: P,
+    configured_verification_argv: Option<NonEmptyVec<String>>,
     base_git_rev: String,
     preserve_root_target_dir: bool,
     active_actor: ActorId,
@@ -332,6 +421,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     ) -> Result<Self, HarnessInternalError> {
         let initial_actor = lease.actor_id.clone();
         let sandbox_probe = Self {
+            configured_verification_argv: None,
             port,
             base_git_rev: String::new(),
             preserve_root_target_dir: false,
@@ -419,6 +509,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
 
         Ok(Self {
             port: sandbox_probe.port,
+            configured_verification_argv: None,
             base_git_rev,
             preserve_root_target_dir,
             active_actor,
@@ -437,6 +528,11 @@ impl<P: GuestExecPort> JjSandbox<P> {
     #[must_use]
     pub fn into_port(self) -> P {
         self.port
+    }
+
+    /// Authorize the host's exact direct-argv check in addition to standard test runners.
+    pub fn set_configured_verification_argv(&mut self, argv: Option<NonEmptyVec<String>>) {
+        self.configured_verification_argv = argv;
     }
 
     #[must_use]
@@ -485,6 +581,19 @@ impl<P: GuestExecPort> JjSandbox<P> {
     #[must_use]
     pub fn checkpoints(&self) -> &BTreeMap<TurnId, SealedCheckpoint> {
         &self.checkpoints
+    }
+
+    /// Whether this actor has sealed a successful check for the exact current tree.
+    pub fn has_verification_for(&self, digest: &TrackedTreeDigest) -> bool {
+        self.verified_receipt_for(digest).is_some()
+    }
+
+    fn verified_receipt_for(&self, digest: &TrackedTreeDigest) -> Option<&VerificationReceipt> {
+        self.checkpoints
+            .values()
+            .filter(|checkpoint| checkpoint.verifies_current_tree())
+            .filter_map(|checkpoint| checkpoint.verification.as_ref())
+            .find(|receipt| receipt.matches(digest))
     }
 
     /// Restore persisted per-turn [`SealedCheckpoint`] entries onto the active actor workspace.
@@ -988,25 +1097,33 @@ impl<P: GuestExecPort> JjSandbox<P> {
         message: &str,
         verify_cmd: &NonEmptyVec<String>,
     ) -> Result<Result<SealedCheckpoint, ModelVisibleToolError>, HarnessInternalError> {
+        let Some(recognized_check) =
+            VerifiedCheckKind::from_argv(verify_cmd, self.configured_verification_argv.as_ref())
+        else {
+            return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+                exit_code: None,
+                output_preview: "verify_cmd must run a supported test runner or the configured check as direct argv".to_string(),
+            }));
+        };
         let digest_before = self.tracked_tree_digest().await?;
+        let Some(candidate_tree) = digest_before
+            .git_tree_sha
+            .as_ref()
+            .filter(|_| digest_before.non_empty_vs_base)
+        else {
+            return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+                exit_code: None,
+                output_preview:
+                    "verification requires a resolved tree with changes against the base"
+                        .to_string(),
+            }));
+        };
         let untracked_before = self.list_untracked_workspace_files().await?;
         let slice = verify_cmd.as_slice();
-        let (program, args) = if slice.len() == 1
-            && slice[0].chars().any(|c| {
-                c.is_whitespace() || matches!(c, ';' | '|' | '&' | '>' | '<' | '$' | '(' | ')')
-            })
-        {
-            ("sh".to_string(), vec!["-c".to_string(), slice[0].clone()])
-        } else {
-            let first = slice.first().cloned().unwrap_or_default();
-            let rest = slice.get(1..).map(<[String]>::to_vec).unwrap_or_default();
-            (first, rest)
-        };
-
         let verify_reply = self
             .exec_active_guest_op(GuestOp::RunCommand {
-                program,
-                args,
+                program: slice[0].clone(),
+                args: slice[1..].to_vec(),
                 cwd: ".".to_string(),
                 env: self.active_wired_env(),
                 timeout_ms: DEFAULT_VERIFY_TIMEOUT_MS,
@@ -1041,7 +1158,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
 
         if verify_out.timed_out {
             let post_timeout = self.tracked_tree_digest().await?;
-            if post_timeout.diff_sha256 != digest_before.diff_sha256 {
+            if post_timeout.git_tree_sha != digest_before.git_tree_sha {
                 self.restore_active_workspace_to_commit(&digest_before.jj_commit_id)
                     .await?;
             }
@@ -1057,7 +1174,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         }
 
         let digest_after_verify = self.tracked_tree_digest().await?;
-        let verify_mutated_tracked = digest_after_verify.diff_sha256 != digest_before.diff_sha256;
+        let verify_mutated_tracked = digest_after_verify.git_tree_sha != digest_before.git_tree_sha;
         if verify_mutated_tracked {
             self.restore_active_workspace_to_commit(&digest_before.jj_commit_id)
                 .await?;
@@ -1099,6 +1216,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
                     ws_dir: active_dir,
                     message: message.to_string(),
                     bookmark,
+                    expected_tree: candidate_tree.clone(),
                 },
             )
             .await?;
@@ -1119,6 +1237,13 @@ impl<P: GuestExecPort> JjSandbox<P> {
         };
 
         let tree_digest = self.tracked_tree_digest().await?;
+        if tree_digest.git_tree_sha.as_ref() != Some(candidate_tree) {
+            return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+                exit_code: verify_out.exit_code,
+                output_preview: "the worktree changed while sealing the verified checkpoint"
+                    .to_string(),
+            }));
+        }
         let sealed = SealedCheckpoint {
             id: CheckpointId {
                 turn_id,
@@ -1127,6 +1252,15 @@ impl<P: GuestExecPort> JjSandbox<P> {
             },
             message: message.to_string(),
             sealed_commit_id,
+            verification: Some(VerificationReceipt {
+                candidate_tree_digest: candidate_tree.clone(),
+                recognized_check,
+                argv: verify_cmd.clone(),
+                exit_code: 0,
+                duration_ms: verify_out.duration_ms,
+                stdout_preview: truncate_preview(&verify_out.stdout, 1024),
+                stderr_preview: truncate_preview(&verify_out.stderr, 1024),
+            }),
             tree_digest,
         };
         self.checkpoints.insert(turn_id, sealed.clone());
@@ -1177,6 +1311,9 @@ impl<P: GuestExecPort> JjSandbox<P> {
         target.id.jj_change_id = refreshed_digest.jj_change_id.clone();
         target.id.jj_op_id = refreshed_digest.jj_op_id.clone();
         target.tree_digest = refreshed_digest;
+        if !target.verifies_current_tree() {
+            target.verification = self.verified_receipt_for(&target.tree_digest).cloned();
+        }
 
         self.checkpoints.retain(|&turn, _| turn <= to_turn);
         self.checkpoints.insert(to_turn, target.clone());

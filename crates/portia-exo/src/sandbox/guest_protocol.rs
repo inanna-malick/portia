@@ -1,6 +1,6 @@
 //! Typed end-to-end guest RPC sum types (`0` `serde_json::Value` maps across `GuestExecPort`, `ADR-09`).
 
-use super::jj_dag::{ChildRebaseOutcome, TrackedTreeDigest};
+use super::jj_dag::{ChildRebaseOutcome, GitTreeSha, TrackedTreeDigest};
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::types::{
     ActorId, EditRequest, FileSpanExcerpt, NonEmptyVec, OwnedPathSet, PythonRequest,
@@ -13,7 +13,7 @@ use std::future::Future;
 use std::path::Path;
 
 /// Wire version negotiated during `GuestOp::Handshake`.
-pub const GUEST_PROTOCOL_VERSION: u32 = 1;
+pub const GUEST_PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum serialized byte length of a `4`-byte BE length-prefixed guest frame (`8 MiB`).
 pub const MAX_GUEST_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -178,6 +178,7 @@ pub enum VcsGuestOp {
         ws_dir: String,
     },
     SealCheckpointCommit {
+        expected_tree: GitTreeSha,
         ws_dir: String,
         message: String,
         bookmark: String,

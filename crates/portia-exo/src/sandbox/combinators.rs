@@ -9,11 +9,9 @@ use super::guest_protocol::{
 };
 use super::jj_dag::JjSandbox;
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
-use crate::schema::is_trivial_verify_cmd;
 use crate::types::{
-    is_explicit_bash_verification_cmd, is_explicit_python_verification_source, BashRequest,
-    CommitRequest, EditRequest, ExoToolCall, ExoToolOutcome, OwnedPathSet, PythonRequest,
-    ReadRequest, RespondRequest, RewindRequest, RgRequest, TurnId, WorkspaceRelPath,
+    BashRequest, CommitRequest, EditRequest, ExoToolCall, ExoToolOutcome, OwnedPathSet,
+    PythonRequest, ReadRequest, RespondRequest, RewindRequest, RgRequest, TurnId, WorkspaceRelPath,
 };
 use portia_core::exo::ExoChannel;
 
@@ -64,15 +62,7 @@ pub async fn execute_exo_tool_call<P: GuestExecPort>(
         ExoToolCall::Edit(req) => exec_edit(sandbox, req).await,
         ExoToolCall::Bash(req) => exec_bash_at_turn(sandbox, turn_id, req).await,
         ExoToolCall::Python(req) => exec_python(sandbox, req).await,
-        ExoToolCall::Commit(req) => {
-            if is_trivial_verify_cmd(req.verify_cmd.as_slice()) {
-                return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
-                    exit_code: None,
-                    output_preview: "trivial verify_cmd (`true`, `echo`, `:`, `pass`) is forbidden; pass a real test, build, or syntax verification command".to_string(),
-                }));
-            }
-            exec_commit(sandbox, turn_id, req).await
-        }
+        ExoToolCall::Commit(req) => exec_commit(sandbox, turn_id, req).await,
         ExoToolCall::Rewind(req) => exec_rewind(sandbox, req).await,
         ExoToolCall::Respond(req) => exec_respond(sandbox, req).await,
         ExoToolCall::Fold(_) => Err(HarnessInternalError::InvalidStateTransition {
@@ -296,7 +286,7 @@ pub async fn exec_edit<P: GuestExecPort>(
     }))
 }
 
-const MUTATING_CHECK_POSTURE_NOTE: &str = "\n[note: command modified tracked workspace files -> posture=dirty_unverified; run an explicit non-mutating test command (e.g. pytest, cargo test, go test) or commit verify_cmd before respond]";
+const MUTATING_CHECK_POSTURE_NOTE: &str = "\n[note: command modified tracked workspace files -> posture=dirty_unverified; use commit with a non-mutating verification command before respond]";
 
 async fn rollback_timed_out_workspace_and_python<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
@@ -432,7 +422,6 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
     }
 
     let exit_ok = exec_out.exit_code == Some(0);
-    let is_verif = is_explicit_bash_verification_cmd(&req.cmd);
     let mut rendered = format!(
         "exit_code={:?} duration_ms={}",
         exec_out.exit_code, exec_out.duration_ms
@@ -462,7 +451,7 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
         exit_code: exec_out.exit_code,
         tracked_tree_mutated,
         tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
-        verification_passed: exit_ok && !tracked_tree_mutated && is_verif,
+        verification_passed: false,
         touched_paths,
     }))
 }
@@ -568,7 +557,6 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
     }
 
     let exit_ok = py_out.exit_code == Some(0);
-    let is_verif = is_explicit_python_verification_source(&req.source);
     let mut rendered = format!(
         "exit_code={:?} duration_ms={}",
         py_out.exit_code, py_out.duration_ms
@@ -598,7 +586,7 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
         exit_code: py_out.exit_code,
         tracked_tree_mutated,
         tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
-        verification_passed: exit_ok && !tracked_tree_mutated && is_verif,
+        verification_passed: false,
         touched_paths,
     }))
 }
@@ -635,7 +623,7 @@ pub async fn exec_commit<P: GuestExecPort>(
                 exit_code: None,
                 tracked_tree_mutated: false,
                 tracked_diff_nonempty_vs_base: sealed.tree_digest.non_empty_vs_base,
-                verification_passed: true,
+                verification_passed: sealed.verifies_current_tree(),
                 touched_paths: Vec::new(),
             }))
         }
@@ -680,7 +668,7 @@ pub async fn exec_rewind<P: GuestExecPort>(
                 exit_code: None,
                 tracked_tree_mutated: digest_before.diff_sha256 != restored.tree_digest.diff_sha256,
                 tracked_diff_nonempty_vs_base: restored.tree_digest.non_empty_vs_base,
-                verification_passed: restored.tree_digest.non_empty_vs_base,
+                verification_passed: restored.verifies_current_tree(),
                 touched_paths: Vec::new(),
             }))
         }
