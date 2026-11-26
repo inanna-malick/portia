@@ -31,6 +31,7 @@ use cas_blobs::{
     is_transient_http_status, lock_unpoisoned, run_http_future, send_cancel_best_effort_async,
     shared_http_runtime, HttpAttemptError,
 };
+use portia_compiler::inkling::d1_bundle::states_io::append_d1_states_safetensors;
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
@@ -163,7 +164,6 @@ struct HttpWorkerSharedCore {
     active_endpoint: Mutex<String>,
     fallback_endpoint: Option<String>,
     trace_sink: Mutex<Option<(std::fs::File, u64)>>,
-    states_append_lock: Mutex<()>,
     lease_id: String,
     active_slots_registry: Mutex<BTreeSet<String>>,
     heartbeat_interval_ms: AtomicU64,
@@ -247,164 +247,6 @@ fn spawn_lease_heartbeat_keepalive(core: &Arc<HttpWorkerSharedCore>) {
     });
 }
 
-#[derive(Debug, Clone)]
-struct ParsedStatesSlab<'a> {
-    dtype: String,
-    n_rows: usize,
-    n_sites: usize,
-    d_model: usize,
-    z_bytes: &'a [u8],
-    h_bytes: &'a [u8],
-    sv_dtype_and_shape: Option<(String, Vec<usize>, &'a [u8])>,
-    metadata: Option<serde_json::Value>,
-}
-
-fn parse_safetensors_tensor_entry<'a>(
-    hdr_map: &serde_json::Map<String, serde_json::Value>,
-    data: &'a [u8],
-    key: &str,
-) -> Result<(String, Vec<usize>, &'a [u8])> {
-    let obj = hdr_map
-        .get(key)
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| {
-            WorkerFatalError::ProtocolMismatch(format!(
-                "states.safetensors missing tensor {key:?}"
-            ))
-        })?;
-    let dtype = obj
-        .get("dtype")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            WorkerFatalError::ProtocolMismatch(format!(
-                "states.safetensors tensor {key:?} missing dtype"
-            ))
-        })?
-        .to_string();
-    let shape_arr = obj
-        .get("shape")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            WorkerFatalError::ProtocolMismatch(format!(
-                "states.safetensors tensor {key:?} missing shape"
-            ))
-        })?;
-    let mut shape = Vec::with_capacity(shape_arr.len());
-    for dim in shape_arr {
-        let d = dim
-            .as_u64()
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(|| {
-                WorkerFatalError::ProtocolMismatch(format!(
-                    "states.safetensors tensor {key:?} invalid dimension {dim}"
-                ))
-            })?;
-        shape.push(d);
-    }
-    let offs = obj
-        .get("data_offsets")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            WorkerFatalError::ProtocolMismatch(format!(
-                "states.safetensors tensor {key:?} missing data_offsets"
-            ))
-        })?;
-    if offs.len() != 2 {
-        return Err(WorkerFatalError::ProtocolMismatch(format!(
-            "states.safetensors tensor {key:?} expected 2 data_offsets"
-        ))
-        .into());
-    }
-    let lo = offs[0]
-        .as_u64()
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or_else(|| {
-            WorkerFatalError::ProtocolMismatch(format!(
-                "states.safetensors tensor {key:?} invalid start offset"
-            ))
-        })?;
-    let hi = offs[1]
-        .as_u64()
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or_else(|| {
-            WorkerFatalError::ProtocolMismatch(format!(
-                "states.safetensors tensor {key:?} invalid end offset"
-            ))
-        })?;
-    if lo > hi || hi > data.len() {
-        return Err(WorkerFatalError::ProtocolMismatch(format!(
-            "states.safetensors tensor {key:?} out-of-bounds offsets [{lo}, {hi}] (data_len={})",
-            data.len()
-        ))
-        .into());
-    }
-    Ok((dtype, shape, &data[lo..hi]))
-}
-
-fn parse_states_safetensors_slab(raw: &[u8]) -> Result<ParsedStatesSlab<'_>> {
-    if raw.len() < 8 {
-        return Err(WorkerFatalError::ProtocolMismatch(
-            "states.safetensors truncated (< 8 bytes)".to_string(),
-        )
-        .into());
-    }
-    let mut len_bytes = [0u8; 8];
-    len_bytes.copy_from_slice(&raw[..8]);
-    let hdr_len = usize::try_from(u64::from_le_bytes(len_bytes)).map_err(|_| {
-        WorkerFatalError::ProtocolMismatch("states.safetensors header length overflow".to_string())
-    })?;
-    let data_start = 8usize.checked_add(hdr_len).ok_or_else(|| {
-        WorkerFatalError::ProtocolMismatch("states.safetensors header offset overflow".to_string())
-    })?;
-    if data_start > raw.len() {
-        return Err(WorkerFatalError::ProtocolMismatch(format!(
-            "states.safetensors header end {data_start} exceeds file len {}",
-            raw.len()
-        ))
-        .into());
-    }
-    let hdr_val: serde_json::Value = serde_json::from_slice(&raw[8..data_start]).map_err(|e| {
-        WorkerFatalError::ProtocolMismatch(format!("states.safetensors invalid JSON header: {e}"))
-    })?;
-    let hdr_map = hdr_val.as_object().ok_or_else(|| {
-        WorkerFatalError::ProtocolMismatch(
-            "states.safetensors header must be a JSON object".to_string(),
-        )
-    })?;
-    let data = &raw[data_start..];
-    let (z_dtype, z_shape, z_bytes) = parse_safetensors_tensor_entry(hdr_map, data, "mlp_in")?;
-    let (h_dtype, h_shape, h_bytes) = parse_safetensors_tensor_entry(hdr_map, data, "resid_post")?;
-    if z_shape.len() != 3 || h_shape != z_shape || z_dtype != h_dtype {
-        return Err(WorkerFatalError::ProtocolMismatch(format!(
-            "states.safetensors mismatched 3D tensors mlp_in=({z_dtype}, {z_shape:?}) vs resid_post=({h_dtype}, {h_shape:?})"
-        ))
-        .into());
-    }
-    if z_bytes.len() != h_bytes.len() {
-        return Err(WorkerFatalError::ProtocolMismatch(format!(
-            "states.safetensors byte length mismatch mlp_in={} vs resid_post={}",
-            z_bytes.len(),
-            h_bytes.len()
-        ))
-        .into());
-    }
-    let sv = if hdr_map.contains_key("site_visits") {
-        Some(parse_safetensors_tensor_entry(hdr_map, data, "site_visits")?)
-    } else {
-        None
-    };
-    Ok(ParsedStatesSlab {
-        dtype: z_dtype,
-        n_rows: z_shape[0],
-        n_sites: z_shape[1],
-        d_model: z_shape[2],
-        z_bytes,
-        h_bytes,
-        sv_dtype_and_shape: sv,
-        metadata: hdr_map.get("__metadata__").cloned(),
-    })
-}
-
 fn compute_v41_anchor_offset(kinds: &[ExoAnchorKind], k_rows: usize) -> usize {
     if k_rows <= 1 {
         return 0;
@@ -414,119 +256,6 @@ fn compute_v41_anchor_offset(kinds: &[ExoAnchorKind], k_rows: usize) -> usize {
         .take(k_rows)
         .position(|k| matches!(k, ExoAnchorKind::TurnOpenThink | ExoAnchorKind::CotEndHandoff))
         .unwrap_or(0)
-}
-
-fn merge_and_persist_states_slab(dest_path: &Path, incoming_tmp_path: &Path) -> Result<(usize, usize)> {
-    let incoming_raw = std::fs::read(incoming_tmp_path)?;
-    let incoming = parse_states_safetensors_slab(&incoming_raw)?;
-
-    if !dest_path.is_file() {
-        let parent = dest_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        std::fs::rename(incoming_tmp_path, dest_path)?;
-        return Ok((0, incoming.n_rows));
-    }
-
-    let existing_raw = std::fs::read(dest_path)?;
-    let existing = parse_states_safetensors_slab(&existing_raw)?;
-    if existing.dtype != incoming.dtype
-        || existing.n_sites != incoming.n_sites
-        || existing.d_model != incoming.d_model
-    {
-        return Err(WorkerFatalError::ProtocolMismatch(format!(
-            "existing states.safetensors ({}, [{}, {}, {}]) incompatible with incoming slab ({}, [{}, {}, {}])",
-            existing.dtype,
-            existing.n_rows,
-            existing.n_sites,
-            existing.d_model,
-            incoming.dtype,
-            incoming.n_rows,
-            incoming.n_sites,
-            incoming.d_model,
-        ))
-        .into());
-    }
-    if let (Some((ref dt_a, ref sh_a, sv_a)), Some((ref dt_b, ref sh_b, sv_b))) =
-        (&existing.sv_dtype_and_shape, &incoming.sv_dtype_and_shape)
-    {
-        if dt_a != dt_b || sh_a != sh_b || sv_a != sv_b {
-            return Err(WorkerFatalError::ProtocolMismatch(
-                "states.safetensors site_visits mismatch across multi-turn append".to_string(),
-            )
-            .into());
-        }
-    }
-
-    let base_row = existing.n_rows;
-    let total_rows = existing.n_rows.saturating_add(incoming.n_rows);
-    let z_len = existing.z_bytes.len().saturating_add(incoming.z_bytes.len());
-    let h_len = existing.h_bytes.len().saturating_add(incoming.h_bytes.len());
-    let z_end = z_len;
-    let h_end = z_end.saturating_add(h_len);
-
-    let mut hdr_map = serde_json::Map::new();
-    if let Some(meta) = existing.metadata.or(incoming.metadata) {
-        hdr_map.insert("__metadata__".to_string(), meta);
-    }
-    hdr_map.insert(
-        "mlp_in".to_string(),
-        serde_json::json!({
-            "dtype": existing.dtype,
-            "shape": [total_rows, existing.n_sites, existing.d_model],
-            "data_offsets": [0, z_end],
-        }),
-    );
-    hdr_map.insert(
-        "resid_post".to_string(),
-        serde_json::json!({
-            "dtype": existing.dtype,
-            "shape": [total_rows, existing.n_sites, existing.d_model],
-            "data_offsets": [z_end, h_end],
-        }),
-    );
-    let sv_chosen = existing
-        .sv_dtype_and_shape
-        .or(incoming.sv_dtype_and_shape);
-    if let Some((ref sv_dt, ref sv_sh, sv_bytes)) = sv_chosen {
-        let sv_end = h_end.saturating_add(sv_bytes.len());
-        hdr_map.insert(
-            "site_visits".to_string(),
-            serde_json::json!({
-                "dtype": sv_dt,
-                "shape": sv_sh,
-                "data_offsets": [h_end, sv_end],
-            }),
-        );
-    }
-
-    let hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(hdr_map))?;
-    let pad = (8 - (hdr_bytes.len() % 8)) % 8;
-    let padded_hdr_len = hdr_bytes.len() + pad;
-
-    let parent = dest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(&(padded_hdr_len as u64).to_le_bytes())?;
-    tmp.write_all(&hdr_bytes)?;
-    for _ in 0..pad {
-        tmp.write_all(b" ")?;
-    }
-    tmp.write_all(existing.z_bytes)?;
-    tmp.write_all(incoming.z_bytes)?;
-    tmp.write_all(existing.h_bytes)?;
-    tmp.write_all(incoming.h_bytes)?;
-    if let Some((_, _, sv_bytes)) = sv_chosen {
-        tmp.write_all(sv_bytes)?;
-    }
-    tmp.as_file().sync_all()?;
-    tmp.persist(dest_path).map_err(|e| e.error)?;
-    let _ = std::fs::remove_file(incoming_tmp_path);
-    Ok((base_row, incoming.n_rows))
 }
 
 fn parse_http_worker_response(body_str: &str, http_status: u16) -> Result<WorkerResponse> {
@@ -637,54 +366,35 @@ fn infer_cancel_target_for_request(kv_slot: Option<&str>, req: &WorkerRequest) -
     }
 }
 
-fn write_basis_vectors_safetensors_local(path: &Path, rows: &[Vec<f32>]) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+fn persist_inline_basis(path: &Path, rows: &[Vec<f32>]) -> Result<()> {
+    use safetensors::tensor::{Dtype, TensorView};
+
+    let width = rows.first().map_or(0, Vec::len);
+    if let Some(row) = rows.iter().find(|row| row.len() != width) {
+        return Err(WorkerFatalError::ProtocolMismatch(format!(
+            "ragged basis_vectors row len {} != {width}",
+            row.len()
+        ))
+        .into());
     }
-    let k = rows.len();
-    let d = rows.first().map_or(0, Vec::len);
-    let mut data = Vec::with_capacity(k * d * 4);
-    for row in rows {
-        if row.len() != d {
-            return Err(WorkerFatalError::ProtocolMismatch(format!(
-                "ragged basis_vectors row len {} != {d}",
-                row.len()
-            ))
-            .into());
-        }
-        for &val in row {
-            data.extend_from_slice(&val.to_le_bytes());
-        }
-    }
-    let hdr = serde_json::json!({
-        "basis": {
-            "dtype": "F32",
-            "shape": [k, d],
-            "data_offsets": [0, data.len()],
-        }
-    })
-    .to_string();
-    let hdr_bytes = hdr.as_bytes();
-    let pad = (8 - (hdr_bytes.len() % 8)) % 8;
-    let padded_hdr_len = hdr_bytes.len() + pad;
+    let data: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+    let basis = TensorView::new(Dtype::F32, vec![rows.len(), width], &data)
+        .map_err(|e| WorkerFatalError::ProtocolMismatch(format!("invalid inline basis: {e}")))?;
 
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(&(padded_hdr_len as u64).to_le_bytes())?;
-    tmp.write_all(hdr_bytes)?;
-    for _ in 0..pad {
-        tmp.write_all(b" ")?;
-    }
-    tmp.write_all(&data)?;
-    tmp.as_file().sync_all()?;
+    std::fs::create_dir_all(parent)?;
+    let tmp = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    safetensors::serialize_to_file([("basis", basis)], None, &tmp).map_err(std::io::Error::other)?;
+    // The serializer replaces its output inode. Sync the completed file before publishing it.
+    std::fs::File::open(&tmp)?.sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
-/// HTTP dumb-tensor / JSON-RPC client implementing [`WorkerTransport`] over `:18880`
+/// HTTP worker client implementing [`WorkerTransport`] over `:18880`
 /// (`/rpc` or `/v1/rpc`) with isolated per-handle `kv_slot` tracking, content-addressable
 /// `/blobs/{sha256}` streaming, `backon` retries, and `CancellationToken` abort.
 pub struct HttpInklingWorkerClient {
@@ -742,7 +452,6 @@ impl HttpInklingWorkerClient {
             active_endpoint: Mutex::new(primary),
             fallback_endpoint: fallback,
             trace_sink: Mutex::new(None),
-            states_append_lock: Mutex::new(()),
             lease_id: Uuid::new_v4().to_string(),
             active_slots_registry: Mutex::new(BTreeSet::new()),
             heartbeat_interval_ms: AtomicU64::new(DEFAULT_HTTP_LEASE_HEARTBEAT_SECS * 1_000),
@@ -1188,20 +897,17 @@ impl HttpInklingWorkerClient {
             let _ = std::fs::remove_file(&stage_path);
             return Err(err);
         }
-        let append_res = {
-            let _guard = lock_unpoisoned(&self.core.states_append_lock);
-            merge_and_persist_states_slab(dest_path, &stage_path)
-        };
-        match append_res {
-            Ok((base_row, k_rows)) => {
-                let offset = compute_v41_anchor_offset(anchor_kinds, k_rows);
-                Ok(i64::try_from(base_row.saturating_add(offset)).unwrap_or(0))
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&stage_path);
-                Err(err)
-            }
-        }
+        let (base_row, k_rows) = append_d1_states_safetensors(dest_path, &stage_path).map_err(|err| {
+            WorkerFatalError::ProtocolMismatch(format!(
+                "appending states to {} failed: {err}. Staged slab retained at {}",
+                dest_path.display(),
+                stage_path.display()
+            ))
+        })?;
+        let _ = std::fs::remove_file(stage_path);
+        let offset = compute_v41_anchor_offset(anchor_kinds, k_rows);
+        i64::try_from(base_row + offset)
+            .map_err(|_| WorkerFatalError::ProtocolMismatch("anchor ID exceeds i64".into()).into())
     }
     fn prepare_http_turn_spec(&self, spec: &mut ExoIsaTurnRequestSpec) -> Result<Option<PathBuf>> {
         if let Some(ref mut def) = spec.visit41_deflator {
@@ -1957,7 +1663,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
                         self.download_blob_to_path(sha, &out_p, false)?;
                         reply.basis_safetensors_path = Some(out_p);
                     } else if !reply.basis_vectors.is_empty() {
-                        write_basis_vectors_safetensors_local(&out_p, &reply.basis_vectors)?;
+                        persist_inline_basis(&out_p, &reply.basis_vectors)?;
                         reply.basis_safetensors_path = Some(out_p);
                     }
                 }
