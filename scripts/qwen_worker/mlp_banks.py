@@ -12,7 +12,7 @@ from worker_common.banks import (
     validate_mlp_bundle_tensors as validate_bundle_tensors,
     widen_qwen_mlp_projections,
 )
-from worker_common.checkpoint import _resolve_startup_load_dtype, unwrap_text_backbone as _unwrap_language_model
+from worker_common.checkpoint import unwrap_text_backbone as _unwrap_language_model
 from worker_common.grammar import _is_unconstrained_grammar_spec
 
 
@@ -50,11 +50,11 @@ class _MlpBankAndDeviceMixin:
 
     def _widen_mlp_layers_once(self, base_m: int, added_slots: int) -> None:
         layers = _unwrap_language_model(self.model).layers
-        cur_m = int(layers[0].mlp.gate_proj.weight.shape[0])
-        if cur_m >= base_m + added_slots:
-            self.base_intermediate_size, self.reserved_slots, self.extended_intermediate_size = base_m, added_slots, cur_m
-            return
-        m_ext = widen_qwen_mlp_projections(layers, base_m, added_slots, torch_mod=self.torch)
+        # An interrupted startup pass can have installed only some widened layers.
+        m_ext = base_m + added_slots
+        pending = [layer for layer in layers if int(layer.mlp.gate_proj.weight.shape[0]) < m_ext]
+        if pending:
+            widen_qwen_mlp_projections(pending, base_m, added_slots, torch_mod=self.torch)
         self.base_intermediate_size, self.reserved_slots, self.extended_intermediate_size = base_m, m_ext - base_m, m_ext
         if getattr(self.device, "type", "cpu") in ("mps", "cuda"):
             self._release_accelerator_cache()  # type: ignore[attr-defined]
@@ -111,72 +111,15 @@ class _MlpBankAndDeviceMixin:
             cands.extend([s, s.upper(), s.lower()])
         return next((grammars[k] for k in cands if k in grammars and not _is_unconstrained_grammar_spec(grammars[k])), None)
 
-    def _infer_current_load_dtype(self) -> Any:
-        if (dt := getattr(self, "load_dtype", None)) is not None:
-            return dt
-        layers = getattr(_unwrap_language_model(getattr(self, "model", None)), "layers", None)
-        if layers:
-            gw = getattr(getattr(layers[0], "mlp", None), "gate_proj", None)
-            if gw is not None and hasattr(gw, "weight") and hasattr(gw.weight, "dtype"):
-                return gw.weight.dtype
-        return _resolve_startup_load_dtype(self.torch)
-
-    def _iter_all_slot_entry_dicts(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for entries in (getattr(self, "permanent_static_layers", None) or {}).values():
-            for s in entries if isinstance(entries, list) else [entries]:
-                if isinstance(s, dict):
-                    out.append(s)
-        for layer_map in (getattr(self, "cartridges", None) or {}).values():
-            if not isinstance(layer_map, dict):
-                continue
-            for entries in layer_map.values():
-                for s in entries if isinstance(entries, list) else [entries]:
-                    if isinstance(s, dict):
-                        out.append(s)
-        return out
-
-    def _sync_cached_cartridge_tensors(self, dev: Any, dtype: Any) -> None:
-        for s in self._iter_all_slot_entry_dicts():
-            for k in ("w_gate", "w_up", "w_down"):
-                v = s.get(k)
-                if isinstance(v, self.torch.Tensor) and (v.device != dev or v.dtype != dtype or not v.is_contiguous()):
-                    s[k] = v.detach().to(device=dev, dtype=dtype).contiguous()
-
     def _fallback_mps_to_cpu(self) -> None:
-        cpu_dev = self.torch.device("cpu")
-        preferred_dtype = self._infer_current_load_dtype()
-        target_dtype = preferred_dtype
-        if hasattr(self.model, "to"):
-            try:
-                self.model.to(cpu_dev, dtype=target_dtype)
-            except (NotImplementedError, RuntimeError, TypeError):
-                target_dtype = self.torch.float32
-                self.model.to(cpu_dev, dtype=target_dtype)
-        self.device = cpu_dev
-        self.load_dtype = target_dtype
-        self.active_bank = "Uninitialized"
-        self._cached_ll_bitmasks = None
-        self._bitmask_buffer = None
-        self._sync_cached_cartridge_tensors(cpu_dev, target_dtype)
-        slots, _ = self._ensure_kv_slot_table()  # type: ignore[attr-defined]
-        for st in slots.values():
-            had_kv_or_tokens = st.past_key_values is not None or bool(st.session_token_ids)
-            st.past_key_values = None
-            st.needs_kv_rebuild = bool(had_kv_or_tokens and st.session_token_ids)
-            if st.last_logits is not None and hasattr(st.last_logits, "detach"):
-                logit_dt = (
-                    st.last_logits.dtype
-                    if getattr(st.last_logits, "dtype", None) in (target_dtype, self.torch.float32)
-                    else self.torch.float32
-                )
-                try:
-                    st.last_logits = st.last_logits.detach().to(cpu_dev, dtype=logit_dt)
-                except (NotImplementedError, RuntimeError, TypeError):
-                    st.last_logits = st.last_logits.detach().to(cpu_dev, dtype=self.torch.float32)
-        if isinstance(prov := getattr(self, "runtime_provenance", None), dict):
-            prov["device"] = str(cpu_dev)
-            prov["dtype"] = str(target_dtype)
+        """Move the model to CPU during startup, before the worker accepts any requests."""
+        cpu = self.torch.device("cpu")
+        try:
+            self.model.to(cpu, dtype=self.load_dtype)
+        except (NotImplementedError, RuntimeError, TypeError):
+            self.model.to(cpu, dtype=self.torch.float32)
+            self.load_dtype = self.torch.float32
+        self.device = cpu
         self._release_accelerator_cache()  # type: ignore[attr-defined]
 
     def _copy_slot_entries(self, layer_idx: int, slot_entries: Any) -> None:
@@ -206,11 +149,7 @@ class _MlpBankAndDeviceMixin:
         bank_key = resolve_fallback_bank_key(bank, self.cartridges)
         if bank_key == self.active_bank:
             return
-        try:
-            self._apply_bank_weights(bank_key)
-        except (NotImplementedError, RuntimeError):
-            if getattr(self.device, "type", "cpu") != "mps":
-                raise
-            self._fallback_mps_to_cpu()
-            self._apply_bank_weights(bank_key)
+        # The mount mutates shared layers in place. A failed copy invalidates the old name.
+        self.active_bank = "Uninitialized"
+        self._apply_bank_weights(bank_key)
         self.active_bank = bank_key

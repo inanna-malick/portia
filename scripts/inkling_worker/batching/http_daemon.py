@@ -1,4 +1,4 @@
-"""Resident `FastAPI` + `uvicorn` HTTP JSON-RPC 2.0, content-addressable `/blobs/{sha256}` CAS,
+"""Resident `FastAPI` + `uvicorn` HTTP worker RPC, content-addressable `/blobs/{sha256}` CAS,
 `Idempotency-Key` in-flight coalescing, `/cancel/{slot_prefix}` mid-decode abort, `/lab/*` GPU routes,
 cross-episode `[B, 1, D]` continuous batching, and dead-man idle/wall watchdog."""
 from __future__ import annotations
@@ -139,114 +139,6 @@ def _touched_slots_for_non_span_op(req: dict[str, Any]) -> set[str]:
     ):
         return {_normalize_kv_slot_id(req.get("kv_slot"))}
     return set()
-
-
-def _is_error_worker_reply(status_code: int, resp_obj: Any) -> bool:
-    if not (200 <= status_code < 300):
-        return True
-    if isinstance(resp_obj, dict):
-        if resp_obj.get("status") == "error":
-            return True
-        if "error" in resp_obj and resp_obj.get("jsonrpc") == "2.0":
-            return True
-    return False
-
-
-def _dispatch_jsonrpc_or_worker_payload(
-    engine: Any,
-    lock: Any,
-    handler_fn: Any,
-    payload: Any,
-    *,
-    daemon: InklingHttpDaemon | None = None,
-) -> tuple[int, Any]:
-    """Dispatch either a JSON-RPC 2.0 envelope/batch or a direct dumb-tensor `{op: ...}` object."""
-    if isinstance(payload, list):
-        if not payload:
-            return int(HTTPStatus.BAD_REQUEST), {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32600, "message": "Empty JSON-RPC batch"},
-            }
-        batch_out = []
-        for entry in payload:
-            _, item_resp = _dispatch_jsonrpc_or_worker_payload(
-                engine, lock, handler_fn, entry, daemon=daemon
-            )
-            if item_resp is not None:
-                batch_out.append(item_resp)
-        return int(HTTPStatus.OK), batch_out
-
-    if not isinstance(payload, dict):
-        return int(HTTPStatus.BAD_REQUEST), {
-            "jsonrpc": "2.0",
-            "id": None,
-            "error": {"code": -32600, "message": "Request body must be a JSON object"},
-        }
-
-    is_jsonrpc = ("jsonrpc" in payload) or ("method" in payload and "op" not in payload)
-    if is_jsonrpc:
-        req_id = payload.get("id")
-        method = str(payload.get("method", "")).strip()
-        if not method:
-            return int(HTTPStatus.OK), {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32600, "message": "Missing JSON-RPC 'method'"},
-            }
-        raw_params = payload.get("params")
-        if raw_params is None:
-            worker_req: dict[str, Any] = {}
-        elif isinstance(raw_params, dict):
-            worker_req = dict(raw_params)
-        else:
-            return int(HTTPStatus.OK), {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32602, "message": "JSON-RPC 'params' must be an object"},
-            }
-        if "op" not in worker_req and method not in ("rpc", "worker.rpc", "inkling.rpc"):
-            worker_req["op"] = method
-
-        try:
-            if daemon is not None:
-                result = daemon.execute_worker_request(worker_req)
-            else:
-                with lock:
-                    result = handler_fn(engine, worker_req)
-        except DaemonBusyError as exc:
-            return int(HTTPStatus.OK), {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32009, "message": str(exc)},
-            }
-        except Exception as exc:  # noqa: BLE001
-            return int(HTTPStatus.OK), {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32000, "message": str(exc)},
-            }
-        if "id" not in payload:
-            return int(HTTPStatus.NO_CONTENT), None
-        return int(HTTPStatus.OK), {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": result,
-        }
-
-    try:
-        if daemon is not None:
-            resp = daemon.execute_worker_request(payload)
-        else:
-            with lock:
-                resp = handler_fn(engine, payload)
-    except DaemonBusyError as exc:
-        return int(HTTPStatus.CONFLICT), {"status": "error", "message": str(exc)}
-    except BlobNotFoundError as exc:
-        return int(HTTPStatus.NOT_FOUND), {"status": "error", "message": str(exc)}
-    except Exception as exc:  # noqa: BLE001
-        resp = {"status": "error", "message": str(exc)}
-    return int(HTTPStatus.OK), resp
 
 
 class InklingHttpDaemon:
@@ -850,10 +742,8 @@ class InklingHttpDaemon:
                 status_code=int(HTTPStatus.OK),
             )
 
-        @app.post("/")
         @app.post("/rpc")
         @app.post("/v1/rpc")
-        @app.post("/jsonrpc")
         async def post_rpc(request: Request) -> Response:
             daemon_ref.touch_activity()
             raw_cl = request.headers.get("content-length")
@@ -905,15 +795,16 @@ class InklingHttpDaemon:
             raw_body = b"".join(chunks)
 
             try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-            except Exception as exc:  # noqa: BLE001
+                parsed = json.loads(raw_body)
+            except ValueError as exc:
                 return JSONResponse(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": f"Parse error: {exc}"},
-                    },
-                    status_code=int(HTTPStatus.BAD_REQUEST),
+                    {"status": "error", "message": f"Invalid worker JSON: {exc}"},
+                    status_code=HTTPStatus.BAD_REQUEST,
+                )
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("op"), str) or not parsed["op"]:
+                return JSONResponse(
+                    {"status": "error", "message": "Expected a worker object with a non-empty op string"},
+                    status_code=HTTPStatus.BAD_REQUEST,
                 )
 
             req_key = (
@@ -924,15 +815,11 @@ class InklingHttpDaemon:
 
             if req_key and req_key in daemon_ref._completed_replies:
                 cached_code, cached_obj = daemon_ref._completed_replies[req_key]
-                if cached_obj is None:
-                    return Response(status_code=cached_code)
                 return JSONResponse(cached_obj, status_code=cached_code)
 
             if req_key and req_key in daemon_ref._inflight_requests:
                 inflight_fut = daemon_ref._inflight_requests[req_key]
                 code, resp_obj = await asyncio.shield(inflight_fut)
-                if resp_obj is None:
-                    return Response(status_code=code)
                 return JSONResponse(resp_obj, status_code=code)
 
             loop = asyncio.get_running_loop()
@@ -943,15 +830,8 @@ class InklingHttpDaemon:
 
             daemon_ref._http_inflight_count += 1
             try:
-                code, resp_obj = await asyncio.to_thread(
-                    _dispatch_jsonrpc_or_worker_payload,
-                    daemon_ref.engine,
-                    daemon_ref.lock,
-                    daemon_ref._handler_fn,
-                    parsed,
-                    daemon=daemon_ref,
-                )
-                if req_key and not _is_error_worker_reply(code, resp_obj):
+                code, resp_obj = await asyncio.to_thread(daemon_ref._dispatch_worker_http, parsed)
+                if req_key and code == HTTPStatus.OK and resp_obj.get("status") != "error":
                     daemon_ref._completed_replies[req_key] = (code, resp_obj)
                 if own_fut is not None and not own_fut.done():
                     own_fut.set_result((code, resp_obj))
@@ -965,12 +845,20 @@ class InklingHttpDaemon:
                     daemon_ref._inflight_requests.pop(req_key, None)
                 daemon_ref.touch_activity()
 
-            if resp_obj is None:
-                return Response(status_code=code)
             return JSONResponse(resp_obj, status_code=code)
 
         mount_lab_routes(app, self)
         return app
+
+    def _dispatch_worker_http(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            return HTTPStatus.OK, self.execute_worker_request(payload)
+        except DaemonBusyError as exc:
+            return HTTPStatus.CONFLICT, {"status": "error", "message": str(exc)}
+        except BlobNotFoundError as exc:
+            return HTTPStatus.NOT_FOUND, {"status": "error", "message": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            return HTTPStatus.OK, {"status": "error", "message": str(exc)}
 
     def _can_schedule_continuously(self) -> bool:
         sb = getattr(self.engine, "step_batcher", None)

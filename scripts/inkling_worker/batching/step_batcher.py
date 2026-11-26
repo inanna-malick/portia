@@ -14,7 +14,6 @@ from collections.abc import Generator, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 import itertools
-import json
 import math
 import os
 from pathlib import Path
@@ -75,7 +74,6 @@ class _StatesStreamBuffer:
     n_sites: int
     d_model: int
     site_visits_i16: torch.Tensor
-    sv_bytes: bytes
     z_bytes: bytearray
     h_bytes: bytearray
     dirty: bool = False
@@ -552,41 +550,31 @@ def _tensor_raw_bytes(t_cpu: torch.Tensor) -> bytes:
     return t_cpu.contiguous().view(torch.uint8).numpy().tobytes()
 
 
-def _write_states_buffer_to_disk(out_path: Path, buf: _StatesStreamBuffer) -> None:
-    z_end = len(buf.z_bytes)
-    h_end = z_end + len(buf.h_bytes)
-    sv_end = h_end + len(buf.sv_bytes)
-    header_obj = {
-        "mlp_in": {
-            "dtype": "BF16",
-            "shape": [buf.n_rows, buf.n_sites, buf.d_model],
-            "data_offsets": [0, z_end],
-        },
-        "resid_post": {
-            "dtype": "BF16",
-            "shape": [buf.n_rows, buf.n_sites, buf.d_model],
-            "data_offsets": [z_end, h_end],
-        },
-        "site_visits": {
-            "dtype": "I16",
-            "shape": [int(buf.site_visits_i16.numel())],
-            "data_offsets": [h_end, sv_end],
-        },
-    }
-    header_bytes = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
-    pad = (8 - (len(header_bytes) % 8)) % 8
-    if pad:
-        header_bytes = header_bytes + (b" " * pad)
+def _save_turn_state_tensors(out_path: Path, tensors: dict[str, torch.Tensor]) -> None:
+    from safetensors.torch import save_file
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-    with tmp_path.open("wb") as fh:
-        fh.write(len(header_bytes).to_bytes(8, "little", signed=False))
-        fh.write(header_bytes)
-        fh.write(buf.z_bytes)
-        fh.write(buf.h_bytes)
-        fh.write(buf.sv_bytes)
-    os.replace(tmp_path, out_path)
+    try:
+        save_file(tensors, str(tmp_path))
+        os.replace(tmp_path, out_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _write_states_buffer_to_disk(out_path: Path, buf: _StatesStreamBuffer) -> None:
+    shape = (buf.n_rows, buf.n_sites, buf.d_model)
+
+    def tensor_view(raw: bytearray) -> torch.Tensor:
+        if not raw:
+            return torch.empty(shape, dtype=torch.bfloat16)
+        return torch.frombuffer(raw, dtype=torch.bfloat16).reshape(shape)
+
+    _save_turn_state_tensors(out_path, {
+        "mlp_in": tensor_view(buf.z_bytes),
+        "resid_post": tensor_view(buf.h_bytes),
+        "site_visits": buf.site_visits_i16,
+    })
     buf.dirty = False
     buf.file_sig = _stat_file_sig(out_path)
 
@@ -614,7 +602,6 @@ def _load_states_buffer_from_disk(out_path: Path, fallback_sv: torch.Tensor) -> 
         n_sites=int(old_z.shape[1]),
         d_model=int(old_z.shape[2]),
         site_visits_i16=sv_t,
-        sv_bytes=_tensor_raw_bytes(sv_t),
         z_bytes=bytearray(_tensor_raw_bytes(old_z)),
         h_bytes=bytearray(_tensor_raw_bytes(old_h)),
         dirty=False,
@@ -701,6 +688,8 @@ def append_turn_anchor_states_safetensors(
     if new_z.ndim != 3 or new_h.shape != new_z.shape:
         raise ValueError(f"Invalid anchor tensor shapes mlp_in={tuple(new_z.shape)} resid_post={tuple(new_h.shape)}")
     k_new, n_sites, d_model = int(new_z.shape[0]), int(new_z.shape[1]), int(new_z.shape[2])
+    if n_sites != len(site_steps):
+        raise ValueError("site_steps must describe every captured site")
     site_visits_t = torch.tensor([int(s) for s in site_steps], dtype=torch.int16).contiguous()
     new_z_bytes = _tensor_raw_bytes(new_z)
     new_h_bytes = _tensor_raw_bytes(new_h)
@@ -722,7 +711,6 @@ def append_turn_anchor_states_safetensors(
                     n_sites=n_sites,
                     d_model=d_model,
                     site_visits_i16=site_visits_t,
-                    sv_bytes=_tensor_raw_bytes(site_visits_t),
                     z_bytes=bytearray(),
                     h_bytes=bytearray(),
                     dirty=False,
@@ -734,6 +722,9 @@ def append_turn_anchor_states_safetensors(
                 f"Existing states.safetensors shape ({buf.n_rows}, {buf.n_sites}, {buf.d_model}) "
                 f"incompatible with append {tuple(new_z.shape)}"
             )
+
+        if not torch.equal(site_visits_t, buf.site_visits_i16):
+            raise ValueError("site_visits order differs from existing states.safetensors")
 
         base_id = buf.n_rows
         buf.z_bytes.extend(new_z_bytes)
@@ -767,20 +758,13 @@ def write_turn_anchor_states_blob_file(
     new_h = torch.stack([t.detach().to(device="cpu", dtype=torch.bfloat16) for t in resid_post_rows], dim=0).contiguous()
     if new_z.ndim != 3 or new_h.shape != new_z.shape:
         raise ValueError(f"Invalid anchor tensor shapes mlp_in={tuple(new_z.shape)} resid_post={tuple(new_h.shape)}")
-    k_new, n_sites, d_model = int(new_z.shape[0]), int(new_z.shape[1]), int(new_z.shape[2])
-    site_visits_t = torch.tensor([int(s) for s in site_steps], dtype=torch.int16).contiguous()
-    buf = _StatesStreamBuffer(
-        n_rows=k_new,
-        n_sites=n_sites,
-        d_model=d_model,
-        site_visits_i16=site_visits_t,
-        sv_bytes=_tensor_raw_bytes(site_visits_t),
-        z_bytes=bytearray(_tensor_raw_bytes(new_z)),
-        h_bytes=bytearray(_tensor_raw_bytes(new_h)),
-        dirty=True,
-        file_sig=None,
-    )
-    _write_states_buffer_to_disk(Path(out_path), buf)
+    if new_z.shape[1] != len(site_steps):
+        raise ValueError("site_steps must describe every captured site")
+    _save_turn_state_tensors(Path(out_path), {
+        "mlp_in": new_z,
+        "resid_post": new_h,
+        "site_visits": torch.tensor(site_steps, dtype=torch.int16),
+    })
     return Path(out_path)
 
 
