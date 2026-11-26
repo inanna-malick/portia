@@ -1550,6 +1550,7 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
             let cli_res = Command::new(&cli_bin)
                 .args([
                     "compile",
+                    "--input-json",
                     spec_json.to_str().expect("utf-8"),
                     "--allow-synthetic-fixture-targets",
                     "--out-json",
