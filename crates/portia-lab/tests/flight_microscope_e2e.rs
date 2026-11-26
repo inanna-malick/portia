@@ -59,6 +59,26 @@ fn run_git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+fn seed_file_check(repo: &Path, path: &str, expected: &str) {
+    let path = serde_json::to_string(path).expect("path literal");
+    let expected = serde_json::to_string(expected).expect("expected literal");
+    std::fs::write(
+        repo.join("test_workspace.py"),
+        format!("import unittest\nfrom pathlib import Path\n\nclass Workspace(unittest.TestCase):\n    def test_contents(self):\n        self.assertEqual(Path({path}).read_text(), {expected})\n"),
+    )
+    .expect("write workspace verification test");
+}
+
+fn verify_file_commit(message: &str) -> String {
+    serde_json::to_string(&portia_exo::CommitRequest {
+        message: message.to_string(),
+        verify_cmd: NonEmptyVec::from_head_tail(
+            "python3".into(), ["-m".into(), "unittest".into(), "test_workspace".into()],
+        ),
+    })
+    .expect("serialize verification commit")
+}
+
 fn byte_bpe(s: &str) -> Vec<u32> {
     s.as_bytes().iter().map(|&b| u32::from(b) + 1).collect()
 }
@@ -786,6 +806,9 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     )
     .await
     .expect("boot FlightSession");
+
+    assert!(render_flight_ekg(&session.state, None, None).is_err());
+    assert!(!run_dir.join("bundle/anchors.parquet").exists());
 
     // 1. Step until anomaly breakpoint trips warm:
     let pause = session
@@ -1823,6 +1846,7 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
     std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
     std::fs::write(ws.join("src/val.txt"), "initial\n").expect("write val.txt");
     run_git(&ws, &["init", "-q"]);
+    seed_file_check(&ws, "src/val.txt", "fixed\n");
     run_git(&ws, &["add", "."]);
     run_git(&ws, &["commit", "-q", "-m", "base"]);
     let base_rev = GitCommitSha::try_new(run_git(&ws, &["rev-parse", "HEAD"])).expect("sha");
@@ -1850,11 +1874,6 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
         }),
     })
     .expect("edit json");
-    let bash_verify = serde_json::to_string(&BashRequest {
-        cmd: "python3 -c \"assert open('src/val.txt').read().strip() == 'fixed'\"".to_string(),
-        timeout_ms: Some(5_000),
-    })
-    .expect("bash verify json");
     let respond_done = serde_json::to_string(&RespondRequest {
         summary: "Updated src/val.txt to fixed.".to_string(),
         changed_paths: vec![WorkspaceRelPath::new("src/val.txt").expect("relpath")],
@@ -1877,9 +1896,9 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
         clause_masses: vec![0.42],
     });
     worker.turns.push_back(PlannedTurn {
-        channel: ExoChannel::Bash,
+        channel: ExoChannel::Commit,
         thinking_md: "Verify val.txt before responding.".to_string(),
-        raw_payload: bash_verify,
+        raw_payload: verify_file_commit("verify val.txt"),
         v41_cos: 0.12,
         clause_masses: vec![0.46],
     });
@@ -2252,7 +2271,7 @@ async fn disposable_flight_clone_measured_opcode_logits_fork_pause_resume_and_ca
     use clap::Parser;
     use portia_core::exo::ExoForkKind;
     use portia_exo::{
-        CommitRequest, DisposableSandboxDir, FlightWorkspaceSource, ForkBootMode, ForkRequest,
+        DisposableSandboxDir, FlightWorkspaceSource, ForkBootMode, ForkRequest,
         OwnedPathSet, SubtaskSpec, EXO_SANDBOX_SENTINEL_FILENAME,
     };
     use portia_lab::{FlightSubcommand, LabCli, LabCommands};
@@ -2283,6 +2302,7 @@ async fn disposable_flight_clone_measured_opcode_logits_fork_pause_resume_and_ca
     std::fs::create_dir_all(operator_repo.join("src")).unwrap();
     std::fs::write(operator_repo.join("src/val.py"), "VAL = 1\n").unwrap();
     run_git(&operator_repo, &["init", "-q"]);
+    seed_file_check(&operator_repo, "src/val.py", "VAL = 42\n");
     run_git(&operator_repo, &["add", "."]);
     run_git(&operator_repo, &["commit", "-q", "-m", "c1"]);
     let stale_c1 = run_git(&operator_repo, &["rev-parse", "HEAD"]);
@@ -2368,14 +2388,7 @@ async fn disposable_flight_clone_measured_opcode_logits_fork_pause_resume_and_ca
     worker.turns.push_back(PlannedTurn {
         channel: ExoChannel::Commit,
         thinking_md: "Commit child edit.".to_string(),
-        raw_payload: serde_json::to_string(&CommitRequest {
-            message: "set VAL = 42".to_string(),
-            verify_cmd: NonEmptyVec::from_head_tail(
-                "python3".to_string(),
-                ["-c".to_string(), "assert True".to_string()],
-            ),
-        })
-        .unwrap(),
+        raw_payload: verify_file_commit("set VAL = 42"),
         v41_cos: 0.15,
         clause_masses: vec![0.44],
     });
@@ -2391,9 +2404,9 @@ async fn disposable_flight_clone_measured_opcode_logits_fork_pause_resume_and_ca
         clause_masses: vec![0.46],
     });
     worker.turns.push_back(PlannedTurn {
-        channel: ExoChannel::Python,
+        channel: ExoChannel::Commit,
         thinking_md: "Verify integrated child commit.".to_string(),
-        raw_payload: "assert 'VAL = 42' in open('src/val.py').read()\n".to_string(),
+        raw_payload: verify_file_commit("verify merged value"),
         v41_cos: 0.10,
         clause_masses: vec![0.50],
     });
@@ -2568,7 +2581,7 @@ async fn flight_start_and_fork_over_linked_git_worktree_preserve_host_worktree_i
         verify_sandbox_vcs_ownership, ExoSandboxSentinelV2, EXO_SANDBOX_SENTINEL_FILENAME,
         EXO_SANDBOX_SENTINEL_SCHEMA_V2,
     };
-    use portia_exo::{CommitRequest, DisposableSandboxDir, FlightWorkspaceSource};
+    use portia_exo::{DisposableSandboxDir, FlightWorkspaceSource};
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let main_repo = tmp.path().join("main_repo");
@@ -2576,6 +2589,7 @@ async fn flight_start_and_fork_over_linked_git_worktree_preserve_host_worktree_i
     run_git(&main_repo, &["init", "-q", "-b", "main"]);
     std::fs::write(main_repo.join(".gitignore"), "/target/\n").unwrap();
     std::fs::write(main_repo.join("src/calc.py"), "X = 1\n").unwrap();
+    seed_file_check(&main_repo, "src/calc.py", "X = 50\n");
     run_git(&main_repo, &["add", "."]);
     run_git(&main_repo, &["commit", "-q", "-m", "c1 main"]);
     let main_c1 = run_git(&main_repo, &["rev-parse", "HEAD"]);
@@ -2683,14 +2697,7 @@ async fn flight_start_and_fork_over_linked_git_worktree_preserve_host_worktree_i
     worker.turns.push_back(PlannedTurn {
         channel: ExoChannel::Commit,
         thinking_md: "Commit X = 50.".to_string(),
-        raw_payload: serde_json::to_string(&CommitRequest {
-            message: "set X = 50".to_string(),
-            verify_cmd: NonEmptyVec::from_head_tail(
-                "python3".to_string(),
-                ["-c".to_string(), "assert True".to_string()],
-            ),
-        })
-        .unwrap(),
+        raw_payload: verify_file_commit("set X = 50"),
         v41_cos: 0.10,
         clause_masses: vec![0.50],
     });

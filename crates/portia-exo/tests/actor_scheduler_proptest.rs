@@ -1446,7 +1446,8 @@ async fn live_rewind_payload_truncated_context_pressure_and_octo_merge_conflict_
     .expect("init jj");
 
     let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
-    worker.push_turn("root", ScriptedTurn::truncated(ExoChannel::Edit, "{\"edits\":[{\"path\":\"src/shared.py\""));
+    let partial_edit = r#"{"edits":[{"path":"src/shared.py""#;
+    worker.push_turn("root", ScriptedTurn::truncated(ExoChannel::Edit, partial_edit));
     worker.push_json("root", ExoChannel::Edit, &single_edit("src/shared.py", "X = 0", "X = 10"));
     worker.push_json("root", ExoChannel::Commit, &commit_check("checkpoint t2", "source_syntax"));
     worker.push_json("root", ExoChannel::Read, &read_span("docs/notes.md", 1, 300));
@@ -1496,6 +1497,23 @@ async fn live_rewind_payload_truncated_context_pressure_and_octo_merge_conflict_
     )
     .await
     .expect("boot_root");
+
+    scheduler.step_next_turn(&mut worker).await.expect("truncated edit");
+    let root_tree = &scheduler.node(scheduler.root_id()).unwrap().episode.context_tree;
+    let portia_exo::ContextNode::TurnRecord(record) =
+        &root_tree.children.last().expect("first tool observation").label
+    else {
+        panic!("expected a turn for the truncated edit");
+    };
+    assert_eq!(record.raw_payload, partial_edit);
+    assert!(record.call.is_none());
+    assert!(matches!(
+        &record.outcome,
+        portia_exo::ExoToolOutcome::ModelError {
+            channel: ExoChannel::Edit,
+            error: portia_exo::ModelVisibleToolError::PayloadTruncated { .. },
+        }
+    ));
 
     let mut saw_hard_fold = false;
     while !scheduler.is_root_terminal() {
