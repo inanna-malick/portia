@@ -299,7 +299,9 @@ impl WorkerTransport for GymMockWorker {
             self.turns.pop_front().expect("queued turn");
         let streamed_aid = if self.stream_d1_states {
             if let Some(ref st_path) = spec.states_safetensors_out {
-                use portia_compiler::inkling::{write_d1_bundle, D1StatesTensors};
+                use portia_compiler::inkling::d1_bundle::states_io::{
+                    write_states_safetensors_atomic, D1StatesTensors,
+                };
                 let d = v41_vec.len().max(1);
                 let next_states = if st_path.is_file()
                     && std::fs::metadata(st_path).is_ok_and(|m| m.len() > 0)
@@ -320,51 +322,7 @@ impl WorkerTransport for GymMockWorker {
                         .expect("first states.safetensors row")
                 };
                 let assigned_aid = (next_states.n_anchors - 1) as i64;
-                // Write `states.safetensors` ONLY (ahead of `anchors.parquet`!), matching the real worker!
-                let stage = st_path.parent().expect("stage directory");
-                std::fs::create_dir_all(stage).expect("mkdir states parent");
-                let tmp_b = tempfile::tempdir_in(stage).expect("stage tempdir");
-                let dummy_anchors: Vec<portia_compiler::inkling::D1AnchorRecord> = (0..next_states.n_anchors)
-                    .map(|idx| portia_compiler::inkling::D1AnchorRecord {
-                        anchor_id: portia_core::AnchorId::new(idx as u64),
-                        parent_anchor_id: portia_core::AnchorParent::Root,
-                        run_id: "tmp".to_string(),
-                        task_id: "tmp".to_string(),
-                        arm: portia_core::exo::D1ExperimentArm::Stock,
-                        habitat: "swe".to_string(),
-                        actor_id: "root".to_string(),
-                        role_stance: portia_core::ExoRoleStance::Coordinator,
-                        turn_seq: idx as u32,
-                        anchor_kind: portia_core::exo::D1AnchorKind::Hinge(
-                            portia_core::exo::ExoAnchorKind::CotEndHandoff,
-                        ),
-                        tok_idx: portia_core::TokenOffset::new(0),
-                        channel: "rg".to_string(),
-                        process_exit: portia_core::exo::ProcessExitState::NotSubprocess,
-                        tree_mutation: portia_core::exo::WorkspaceMutationState::from_optional_bool(
-                            Some(false),
-                        ),
-                        episode_verdict: portia_core::exo::EpisodeH0Verdict::Pending,
-                        bounced: false,
-                        kv_tokens: 16,
-                        orient_entropy_nats: None,
-                        opcode_margin_logits: None,
-                        v41_whitened_max_lag4_cos: None,
-                        payload_preview: String::new(),
-                        obs_preview: String::new(),
-                        actor_path: None,
-                        route_score_domain: None,
-                        emitted_token_id: None,
-                        phenomenon_tag: None,
-                        repo_slug: None,
-                        trajectory_role: portia_core::exo::TrajectoryRole::PrimaryEpisode,
-                    })
-                    .collect();
-                let tmp_written =
-                    write_d1_bundle(tmp_b.path(), &dummy_anchors, &next_states, &[], &[])
-                        .expect("write tmp bundle");
-                // The worker publishes by replacing the link, preserving previous generations.
-                std::fs::rename(&tmp_written.states_safetensors, st_path)
+                write_states_safetensors_atomic(&next_states, st_path)
                     .expect("stream states.safetensors ahead of anchors.parquet");
                 Some(assigned_aid)
             } else {
