@@ -825,19 +825,19 @@ impl CategoryGrader for StandardCategoryGrader {
                             text,
                             &spec.entities,
                         )
-                    } else if matches_anchored_semantic_value(text, &expected_val, &spec.entities) {
-                        ContentVerdict::ExactPass
                     } else {
-                        ContentVerdict::Failed {
-                            reason: ContentFailureKind::WrongValue,
-                        }
+                        anchored_match_to_verdict(evaluate_anchored_semantic_value(
+                            text,
+                            &expected_val,
+                            &spec.entities,
+                        ))
                     }
-                } else if matches_anchored_semantic_value(text, &expected_val, &spec.entities) {
-                    ContentVerdict::ExactPass
                 } else {
-                    ContentVerdict::Failed {
-                        reason: ContentFailureKind::WrongValue,
-                    }
+                    anchored_match_to_verdict(evaluate_anchored_semantic_value(
+                        text,
+                        &expected_val,
+                        &spec.entities,
+                    ))
                 };
 
                 CategoryVerdict {
@@ -1238,6 +1238,11 @@ fn grade_option_match(
         return ContentVerdict::ExactPass;
     }
     if observed.is_none() {
+        let unwrapped = unwrap_structured_outer_text(text);
+        let trimmed = unwrapped.trim();
+        let anchor = find_conclusion_anchor(trimmed);
+        let search_scope = anchor.map_or(trimmed, |(after_cue, _)| after_cue);
+
         if let Some(opt) = options.iter().find(|o| o.label == expected_label) {
             let is_scalar = matches!(
                 opt.value,
@@ -1246,15 +1251,22 @@ fn grade_option_match(
                     | SemanticValue::Residue { .. }
                     | SemanticValue::Bool(_)
             );
-            if matches_anchored_semantic_value(text, &opt.value, entities)
+            let val_match = evaluate_anchored_semantic_value(text, &opt.value, entities);
+            if val_match == AnchoredMatch::Matched
                 || (!is_scalar
-                    && opt
-                        .display_token
-                        .as_deref()
-                        .is_some_and(|dt| !dt.is_empty() && contains_token_case_insensitive(text, dt)))
+                    && !is_placeholder_or_empty_tail(search_scope)
+                    && opt.display_token.as_deref().is_some_and(|dt| {
+                        !dt.is_empty() && contains_token_case_insensitive(search_scope, dt)
+                    }))
             {
                 return ContentVerdict::ExactPass;
             }
+        }
+
+        if anchor.is_some() && !scope_has_any_option_candidate(search_scope, options, entities) {
+            return ContentVerdict::Failed {
+                reason: ContentFailureKind::MissingExpectedValue,
+            };
         }
     }
     ContentVerdict::Failed {
@@ -1265,10 +1277,29 @@ fn grade_option_match(
     }
 }
 
+fn scope_has_any_option_candidate(
+    scope: &str,
+    options: &[ChoiceOption],
+    entities: &[EntityAtom],
+) -> bool {
+    if is_placeholder_or_empty_tail(scope) {
+        return false;
+    }
+    options.iter().any(|opt| {
+        evaluate_anchored_semantic_value(scope, &opt.value, entities)
+            != AnchoredMatch::MissingCandidate
+            || opt
+                .display_token
+                .as_deref()
+                .is_some_and(|dt| !dt.is_empty() && contains_token_case_insensitive(scope, dt))
+    })
+}
+
 /// Extract an explicit structured multiple-choice option commitment (`A..=R`), preferring the
 /// **final** explicit answer-cue commitment over earlier CoT eliminations (e.g. `"(A) fails,
-/// therefore (B)"` -> `Some(B)`), and enforcing strict word boundaries so `"Answer: dorian"`
-/// returns `None` rather than misparsing `'d'` as `OptionLabel::D`.
+/// therefore (B)"` -> `Some(B)`), enforcing strict word boundaries so `"Answer: dorian"`
+/// returns `None` rather than misparsing `'d'` as `OptionLabel::D`, and never falling back to
+/// pre-marker CoT options when an explicit conclusion/answer marker is followed by no option.
 #[must_use]
 pub fn extract_selected_option_label(text: &str) -> Option<OptionLabel> {
     let unwrapped = unwrap_structured_outer_text(text);
@@ -1289,10 +1320,19 @@ pub fn extract_selected_option_label(text: &str) -> Option<OptionLabel> {
         return option_label_from_ascii(orig[0]);
     }
 
-    // Tier 1: Explicit final-answer commitment cues (take the LAST Tier-1 commitment).
+    let anchor_span = find_conclusion_anchor_span(trimmed);
+    let min_commit_pos = anchor_span.map_or(0, |(cue_start, _, _)| cue_start);
+    let tier2_start = anchor_span.map_or(0, |(_, cue_end, _)| cue_end);
+    if let Some((_, cue_end, _)) = anchor_span {
+        if is_placeholder_or_empty_tail(&trimmed[cue_end..]) {
+            return None;
+        }
+    }
+
+    // Tier 1: Explicit final-answer commitment cues (take the LAST Tier-1 commitment at or after `min_commit_pos`).
     let mut tier1_last: Option<(usize, OptionLabel)> = None;
     let mut record_t1 = |pos: usize, lbl: OptionLabel| {
-        if tier1_last.is_none_or(|(prev_pos, _)| pos >= prev_pos) {
+        if pos >= min_commit_pos && tier1_last.is_none_or(|(prev_pos, _)| pos >= prev_pos) {
             tier1_last = Some((pos, lbl));
         }
     };
@@ -1303,42 +1343,23 @@ pub fn extract_selected_option_label(text: &str) -> Option<OptionLabel> {
     }
 
     // 1b. Explicit answer cue phrases (`"final answer:"`, `"answer:"`, `"the answer is"`, etc.).
-    const ANSWER_CUES: &[&[u8]] = &[
-        b"final answer is",
-        b"final answer:",
-        b"correct answer is",
-        b"correct answer:",
-        b"the correct option is",
-        b"correct option is",
-        b"correct option:",
-        b"selected option is",
-        b"selected option:",
-        b"correct choice is",
-        b"correct choice:",
-        b"the answer is",
-        b"answer is",
-        b"answer:",
-        b"choice:",
-    ];
     for i in 0..lower.len() {
         if i > 0 && is_ident_byte(lower[i - 1]) {
             continue;
         }
-        for cue in ANSWER_CUES {
-            if lower[i..].starts_with(cue) {
-                let after_cue = i + cue.len();
+        if let Some(after_cue) = match_direct_option_cue_at(lower, i) {
+            if !is_placeholder_or_empty_tail(&trimmed[after_cue..]) {
                 if let Some((lbl_pos, lbl)) =
                     parse_committed_label_after_cue(orig, lower, after_cue, has_any_uppercase)
                 {
                     record_t1(lbl_pos, lbl);
                 }
-                break;
             }
         }
     }
 
     // 1c. Bold option commitments anywhere (`"**C."`, `"**C)"`, `"**(C)"`, `"**C**"`).
-    for i in 0..orig.len() {
+    for i in min_commit_pos..orig.len() {
         if i > 0 && is_ident_byte(orig[i - 1]) {
             continue;
         }
@@ -1348,7 +1369,14 @@ pub fn extract_selected_option_label(text: &str) -> Option<OptionLabel> {
     }
 
     // 1d. Conclusion discourse markers (`"therefore (B)"`, `"thus (B)"`, `"hence (B)"`).
-    const CONCLUSION_CUES: &[&[u8]] = &[b"therefore", b"thus", b"hence", b"conclude"];
+    const CONCLUSION_CUES: &[&[u8]] = &[
+        b"in conclusion",
+        b"consequently",
+        b"therefore",
+        b"thus",
+        b"hence",
+        b"conclude",
+    ];
     for i in 0..lower.len() {
         if i > 0 && is_ident_byte(lower[i - 1]) {
             continue;
@@ -1359,7 +1387,7 @@ pub fn extract_selected_option_label(text: &str) -> Option<OptionLabel> {
                 if idx < lower.len() && is_ident_byte(lower[idx]) {
                     continue;
                 }
-                if idx < lower.len() && lower[idx] == b',' {
+                while idx < lower.len() && matches!(lower[idx], b'*' | b'_' | b',' | b':') {
                     idx += 1;
                 }
                 idx = skip_hspace(lower, idx);
@@ -1386,7 +1414,7 @@ pub fn extract_selected_option_label(text: &str) -> Option<OptionLabel> {
     }
 
     // Tier 2: Standalone option markers (`Option C`, `Choice C`, `(C)`, or line-leading `C.` / `C)`),
-    // taking the LAST match in the response.
+    // restricted strictly to `tier2_start..` so pre-marker CoT options are never scraped.
     let mut tier2_last: Option<(usize, OptionLabel)> = None;
     let mut record_t2 = |pos: usize, lbl: OptionLabel| {
         if tier2_last.is_none_or(|(prev_pos, _)| pos >= prev_pos) {
@@ -1394,7 +1422,7 @@ pub fn extract_selected_option_label(text: &str) -> Option<OptionLabel> {
         }
     };
 
-    for i in 0..lower.len() {
+    for i in tier2_start..lower.len() {
         // `option X` or `choice X`
         if i == 0 || !is_ident_byte(lower[i - 1]) {
             for kw in [b"option".as_slice(), b"choice".as_slice()] {
@@ -1434,8 +1462,8 @@ pub fn extract_selected_option_label(text: &str) -> Option<OptionLabel> {
             }
         }
 
-        // Line-leading `C.` or `C)` followed by whitespace/EOS/asterisk (rejecting `e.g.` / `i.e.`).
-        if i == 0 || orig[i - 1] == b'\n' {
+        // Line-leading (or post-marker leading) `C.` or `C)` followed by whitespace/EOS/asterisk (rejecting `e.g.` / `i.e.`).
+        if i == 0 || i == tier2_start || orig[i - 1] == b'\n' {
             let line_start = skip_hspace(orig, i);
             if line_start + 1 < orig.len() {
                 let ch = orig[line_start];
@@ -1482,6 +1510,11 @@ fn has_strict_option_right_boundary(bytes: &[u8], after_letter: usize) -> bool {
     }
     let next = bytes[after_letter];
     if is_ident_byte(next) || next == b'-' {
+        return false;
+    }
+    // Reject slash-separated tokens like `N/A`, `A/B`, or `c/o`.
+    if next == b'/' && after_letter + 1 < bytes.len() && bytes[after_letter + 1].is_ascii_alphanumeric()
+    {
         return false;
     }
     // Reject abbreviations like `e.g.` or `a.k.a.` where `.` is followed immediately by a letter.
@@ -1722,60 +1755,288 @@ fn leaked_fenced_mc_option(spec: &DiscourseWorldSpec, text: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnchoredMatch {
+    Matched,
+    WrongCandidate,
+    MissingCandidate,
+}
+
+const fn anchored_match_to_verdict(m: AnchoredMatch) -> ContentVerdict {
+    match m {
+        AnchoredMatch::Matched => ContentVerdict::ExactPass,
+        AnchoredMatch::WrongCandidate => ContentVerdict::Failed {
+            reason: ContentFailureKind::WrongValue,
+        },
+        AnchoredMatch::MissingCandidate => ContentVerdict::Failed {
+            reason: ContentFailureKind::MissingExpectedValue,
+        },
+    }
+}
+
 fn matches_anchored_semantic_value(
     text: &str,
     value: &SemanticValue,
     entities: &[EntityAtom],
 ) -> bool {
-    match value {
-        SemanticValue::Integer(v) => matches_anchored_rational(text, RationalValue::from_int(*v)),
-        SemanticValue::Rational { value: rat, .. } => matches_anchored_rational(text, *rat),
-        SemanticValue::Residue { value: rv, .. } => {
-            matches_anchored_rational(text, RationalValue::from_int(i64::from(*rv)))
-        }
-        SemanticValue::Bool(b) => matches_anchored_bool(text, *b),
-        SemanticValue::Symbol(sym) => {
-            !sym.is_empty() && find_semantic_value_span(text, value, entities, 0).is_some()
-        }
-        _ => matches_semantic_value(text, value, entities),
-    }
+    evaluate_anchored_semantic_value(text, value, entities) == AnchoredMatch::Matched
 }
 
-fn find_conclusion_anchor(unwrapped: &str) -> Option<(&str, bool)> {
-    const DIRECT_CUES: &[&str] = &[
-        "final answer is",
-        "final answer:",
-        "the answer is",
-        "answer is",
-        "answer:",
-        "final result:",
-        "result:",
-    ];
-    const INFER_CUES: &[&str] = &["therefore", "thus", "hence"];
-    let lower = unwrapped.to_ascii_lowercase();
-    let lb = lower.as_bytes();
-    let mut best: Option<(usize, usize, bool)> = None;
-    for (cues, is_direct) in [(DIRECT_CUES, true), (INFER_CUES, false)] {
-        for cue in cues {
-            let mut pos = 0usize;
-            while let Some(rel) = lower[pos..].find(cue) {
-                let start = pos + rel;
-                let end = start + cue.len();
-                let left_ok = start == 0 || !is_ident_byte(lb[start - 1]);
-                let right_ok = !cue.as_bytes().last().is_some_and(|b| is_ident_byte(*b))
-                    || end >= lb.len()
-                    || !is_ident_byte(lb[end]);
-                if left_ok && right_ok && best.is_none_or(|(bs, _, _)| start >= bs) {
-                    best = Some((start, end, is_direct));
+fn evaluate_anchored_semantic_value(
+    text: &str,
+    value: &SemanticValue,
+    entities: &[EntityAtom],
+) -> AnchoredMatch {
+    match value {
+        SemanticValue::Integer(v) => match extract_anchored_rational(text) {
+            Some(c) if c == RationalValue::from_int(*v) => AnchoredMatch::Matched,
+            Some(_) => AnchoredMatch::WrongCandidate,
+            None => AnchoredMatch::MissingCandidate,
+        },
+        SemanticValue::Rational { value: rat, .. } => match extract_anchored_rational(text) {
+            Some(c) if c == *rat => AnchoredMatch::Matched,
+            Some(_) => AnchoredMatch::WrongCandidate,
+            None => AnchoredMatch::MissingCandidate,
+        },
+        SemanticValue::Residue { value: rv, .. } => match extract_anchored_rational(text) {
+            Some(c) if c == RationalValue::from_int(i64::from(*rv)) => AnchoredMatch::Matched,
+            Some(_) => AnchoredMatch::WrongCandidate,
+            None => AnchoredMatch::MissingCandidate,
+        },
+        SemanticValue::Bool(b) => match extract_anchored_bool(text) {
+            Some(c) if c == *b => AnchoredMatch::Matched,
+            Some(_) => AnchoredMatch::WrongCandidate,
+            None => AnchoredMatch::MissingCandidate,
+        },
+        _ => {
+            let unwrapped = unwrap_structured_outer_text(text);
+            let trimmed = unwrapped.trim();
+            if trimmed.is_empty() {
+                return AnchoredMatch::MissingCandidate;
+            }
+            let scope = find_conclusion_anchor(trimmed).map_or(trimmed, |(after_cue, _)| after_cue);
+            if is_placeholder_or_empty_tail(scope) {
+                return AnchoredMatch::MissingCandidate;
+            }
+            let matched = match value {
+                SemanticValue::Symbol(sym) => {
+                    !sym.is_empty() && find_semantic_value_span(scope, value, entities, 0).is_some()
                 }
-                pos = start + 1;
-                while pos < lower.len() && !lower.is_char_boundary(pos) {
-                    pos += 1;
-                }
+                _ => matches_semantic_value(scope, value, entities),
+            };
+            if matched {
+                AnchoredMatch::Matched
+            } else if scope_has_non_scalar_candidate(scope, value, entities) {
+                AnchoredMatch::WrongCandidate
+            } else {
+                AnchoredMatch::MissingCandidate
             }
         }
     }
-    best.map(|(_, end, is_direct)| (&unwrapped[end..], is_direct))
+}
+
+fn scope_has_non_scalar_candidate(
+    scope: &str,
+    expected_kind: &SemanticValue,
+    entities: &[EntityAtom],
+) -> bool {
+    if is_placeholder_or_empty_tail(scope) {
+        return false;
+    }
+    match expected_kind {
+        SemanticValue::Entity(_) | SemanticValue::EntitySequence(_) => entities
+            .iter()
+            .any(|e| find_semantic_value_span(scope, &SemanticValue::Entity(e.id), entities, 0).is_some()),
+        SemanticValue::Interval { .. } | SemanticValue::Coord2D { .. } => {
+            parse_standalone_rationals(scope).len() >= 2
+        }
+        SemanticValue::TopicTag(_) => {
+            const ALL_TAGS: [TopicDomainTag; 12] = [
+                TopicDomainTag::SymbolicCalculus,
+                TopicDomainTag::DifferentialEquations,
+                TopicDomainTag::LinearAlgebraProof,
+                TopicDomainTag::CombinatorialCounting,
+                TopicDomainTag::LogisticsInventory,
+                TopicDomainTag::ChronicleHistory,
+                TopicDomainTag::BotanicalCatalog,
+                TopicDomainTag::ArchitecturalLayout,
+                TopicDomainTag::SoftwareTelemetry,
+                TopicDomainTag::CulinaryRatio,
+                TopicDomainTag::AstronomicalTransit,
+                TopicDomainTag::GeologicalStrata,
+            ];
+            ALL_TAGS.iter().any(|t| {
+                topic_domain_aliases(*t)
+                    .iter()
+                    .any(|alias| contains_token_case_insensitive(scope, alias))
+            })
+        }
+        SemanticValue::Symbol(_) => scope
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .any(|tok| !tok.is_empty() && !is_placeholder_word(tok)),
+        _ => !parse_standalone_rationals(scope).is_empty() || !parse_standalone_bools(scope).is_empty(),
+    }
+}
+
+fn is_placeholder_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "tbd"
+            | "todo"
+            | "n/a"
+            | "na"
+            | "none"
+            | "null"
+            | "nil"
+            | "unknown"
+            | "undetermined"
+            | "unspecified"
+            | "pending"
+            | "omitted"
+            | "blank"
+    )
+}
+
+fn is_placeholder_or_empty_tail(tail: &str) -> bool {
+    let cleaned = tail.trim_matches(|c: char| {
+        c.is_ascii_whitespace()
+            || matches!(
+                c,
+                '*' | '_' | ':' | ',' | '.' | ';' | '-' | '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '?' | '!'
+            )
+    });
+    if cleaned.is_empty() {
+        return true;
+    }
+    is_placeholder_word(cleaned)
+}
+
+fn match_direct_option_cue_at(lower: &[u8], start: usize) -> Option<usize> {
+    const VERB_CUES: &[&[u8]] = &[
+        b"final answer is",
+        b"correct answer is",
+        b"the correct option is",
+        b"correct option is",
+        b"selected option is",
+        b"correct choice is",
+        b"the answer is",
+        b"answer is",
+        b"final result is",
+        b"the result is",
+        b"result is",
+    ];
+    for cue in VERB_CUES {
+        if lower[start..].starts_with(cue) {
+            let mut end = start + cue.len();
+            if end < lower.len() && is_ident_byte(lower[end]) {
+                continue;
+            }
+            while end < lower.len() && matches!(lower[end], b'*' | b'_') {
+                end += 1;
+            }
+            if end < lower.len() && lower[end] == b':' {
+                end += 1;
+                while end < lower.len() && matches!(lower[end], b'*' | b'_') {
+                    end += 1;
+                }
+            }
+            return Some(end);
+        }
+    }
+
+    const COLON_CUES: &[(&[u8], bool)] = &[
+        (b"final answer", true),
+        (b"correct answer", true),
+        (b"correct option", false),
+        (b"selected option", false),
+        (b"correct choice", false),
+        (b"answer", true),
+        (b"choice", false),
+        (b"final result", false),
+        (b"result", false),
+        (b"in conclusion", false),
+        (b"conclusion", false),
+    ];
+    for &(kw, allow_eq) in COLON_CUES {
+        if lower[start..].starts_with(kw) {
+            let kw_end = start + kw.len();
+            if kw_end < lower.len() && is_ident_byte(lower[kw_end]) {
+                continue;
+            }
+            let mut p = kw_end;
+            while p < lower.len() && matches!(lower[p], b'*' | b'_' | b' ' | b'\t') {
+                p += 1;
+            }
+            if p >= lower.len() {
+                continue;
+            }
+            let sep = lower[p];
+            let sep_ok = sep == b':'
+                || (allow_eq
+                    && sep == b'='
+                    && !matches!(lower.get(p + 1).copied(), Some(b'=' | b'>')));
+            if sep_ok {
+                let mut end = p + 1;
+                while end < lower.len() && matches!(lower[end], b'*' | b'_') {
+                    end += 1;
+                }
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
+fn find_conclusion_anchor_span(unwrapped: &str) -> Option<(usize, usize, bool)> {
+    const INFER_CUES: &[&[u8]] = &[
+        b"in conclusion",
+        b"consequently",
+        b"therefore",
+        b"thus",
+        b"hence",
+    ];
+    let lower = unwrapped.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut best: Option<(usize, usize, bool)> = None;
+
+    for start in 0..lb.len() {
+        if !unwrapped.is_char_boundary(start) {
+            continue;
+        }
+        if start > 0 && is_ident_byte(lb[start - 1]) {
+            continue;
+        }
+        if let Some(end) = match_direct_option_cue_at(lb, start) {
+            if unwrapped.is_char_boundary(end)
+                && best.is_none_or(|(bs, be, _)| start > bs || (start == bs && end >= be))
+            {
+                best = Some((start, end, true));
+            }
+            continue;
+        }
+        for cue in INFER_CUES {
+            if lb[start..].starts_with(cue) {
+                let mut end = start + cue.len();
+                if end < lb.len() && is_ident_byte(lb[end]) {
+                    continue;
+                }
+                while end < lb.len() && matches!(lb[end], b'*' | b'_' | b',' | b':') {
+                    end += 1;
+                }
+                if unwrapped.is_char_boundary(end)
+                    && best.is_none_or(|(bs, be, _)| start > bs || (start == bs && end >= be))
+                {
+                    best = Some((start, end, false));
+                }
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn find_conclusion_anchor(unwrapped: &str) -> Option<(&str, bool)> {
+    find_conclusion_anchor_span(unwrapped).map(|(_, end, is_direct)| (&unwrapped[end..], is_direct))
 }
 
 fn split_clause_after_last_equals(clause: &str) -> Option<&str> {
@@ -1903,6 +2164,9 @@ fn parse_standalone_rationals(span: &str) -> Vec<RationalValue> {
 
 fn committed_rational_in_clause(clause: &str, pick_first: bool) -> Option<RationalValue> {
     if let Some(rhs) = split_clause_after_last_equals(clause) {
+        if is_placeholder_or_empty_tail(rhs) {
+            return None;
+        }
         let rhs_nums = parse_standalone_rationals(rhs);
         if let Some(&first_rhs) = rhs_nums.first() {
             return Some(first_rhs);
@@ -1916,28 +2180,30 @@ fn committed_rational_in_clause(clause: &str, pick_first: bool) -> Option<Ration
     }
 }
 
-fn matches_anchored_rational(text: &str, target: RationalValue) -> bool {
+fn extract_anchored_rational(text: &str) -> Option<RationalValue> {
     let unwrapped = unwrap_structured_outer_text(text);
     let trimmed = unwrapped.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     if let Some((after_cue, is_direct)) = find_conclusion_anchor(trimmed) {
-        let first_clause = split_sentences_preserving_decimals(after_cue)
-            .into_iter()
-            .next()
-            .unwrap_or(after_cue);
-        if let Some(committed) = committed_rational_in_clause(first_clause, is_direct) {
-            return committed == target;
+        if is_placeholder_or_empty_tail(after_cue) {
+            return None;
         }
+        for clause in split_sentences_preserving_decimals(after_cue) {
+            if let Some(committed) = committed_rational_in_clause(clause, is_direct) {
+                return Some(committed);
+            }
+        }
+        return None;
     }
     let clauses = split_sentences_preserving_decimals(trimmed);
     for clause in clauses.into_iter().rev() {
         if let Some(committed) = committed_rational_in_clause(clause, false) {
-            return committed == target;
+            return Some(committed);
         }
     }
-    false
+    None
 }
 
 fn parse_standalone_bools(span: &str) -> Vec<bool> {
@@ -1959,30 +2225,37 @@ fn parse_standalone_bools(span: &str) -> Vec<bool> {
     out
 }
 
-fn matches_anchored_bool(text: &str, target: bool) -> bool {
+fn extract_anchored_bool(text: &str) -> Option<bool> {
     let unwrapped = unwrap_structured_outer_text(text);
     let trimmed = unwrapped.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     if let Some((after_cue, is_direct)) = find_conclusion_anchor(trimmed) {
-        let first_clause = split_sentences_preserving_decimals(after_cue)
-            .into_iter()
-            .next()
-            .unwrap_or(after_cue);
-        let scope = split_clause_after_last_equals(first_clause).unwrap_or(first_clause);
-        let bools = parse_standalone_bools(scope);
-        if let Some(&b) = if is_direct { bools.first() } else { bools.last() } {
-            return b == target;
+        if is_placeholder_or_empty_tail(after_cue) {
+            return None;
         }
+        for clause in split_sentences_preserving_decimals(after_cue) {
+            if let Some(rhs) = split_clause_after_last_equals(clause) {
+                if is_placeholder_or_empty_tail(rhs) {
+                    continue;
+                }
+            }
+            let scope = split_clause_after_last_equals(clause).unwrap_or(clause);
+            let bools = parse_standalone_bools(scope);
+            if let Some(&b) = if is_direct { bools.first() } else { bools.last() } {
+                return Some(b);
+            }
+        }
+        return None;
     }
     for clause in split_sentences_preserving_decimals(trimmed).into_iter().rev() {
         let scope = split_clause_after_last_equals(clause).unwrap_or(clause);
         if let Some(&b) = parse_standalone_bools(scope).last() {
-            return b == target;
+            return Some(b);
         }
     }
-    false
+    None
 }
 
 fn matches_semantic_value(text: &str, value: &SemanticValue, entities: &[EntityAtom]) -> bool {
