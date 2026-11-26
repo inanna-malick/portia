@@ -1267,11 +1267,15 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
             f"prompt_end.{site_layer}": torch.stack(
                 [t.prompt_end_state for t in lane_trajs], dim=0
             ).to(dtype=torch.float32).contiguous(),
-            f"pre_divergence.{site_layer}": _pack_rows_f32(pre_rows),
-            f"post_divergence_mean.{site_layer}": _pack_rows_f32(post_mean_rows),
-            f"sibling_pairs.post_pos_mean.{site_layer}": _pack_rows_f32(pair_pos_rows),
-            f"sibling_pairs.post_neg_mean.{site_layer}": _pack_rows_f32(pair_neg_rows),
         }
+        if pre_rows:
+            sc_tensors[f"pre_divergence.{site_layer}"] = _pack_rows_f32(pre_rows)
+        if post_mean_rows:
+            sc_tensors[f"post_divergence_mean.{site_layer}"] = _pack_rows_f32(post_mean_rows)
+        if pair_pos_rows:
+            sc_tensors[f"sibling_pairs.post_pos_mean.{site_layer}"] = _pack_rows_f32(pair_pos_rows)
+        if pair_neg_rows:
+            sc_tensors[f"sibling_pairs.post_neg_mean.{site_layer}"] = _pack_rows_f32(pair_neg_rows)
         for lid in extra_sidecar_layers:
             lk = str(lid)
             pe_extra = [
@@ -1279,11 +1283,16 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                 for i in range(total_lanes)
                 if lk in lane_prompt_end_layers[i]
             ]
-            sc_tensors[f"prompt_end.{lid}"] = _pack_rows_f32(pe_extra)
-            sc_tensors[f"pre_divergence.{lid}"] = _pack_rows_f32(extra_pre_rows[lid])
-            sc_tensors[f"post_divergence_mean.{lid}"] = _pack_rows_f32(extra_post_mean_rows[lid])
-            sc_tensors[f"sibling_pairs.post_pos_mean.{lid}"] = _pack_rows_f32(extra_pair_pos_rows[lid])
-            sc_tensors[f"sibling_pairs.post_neg_mean.{lid}"] = _pack_rows_f32(extra_pair_neg_rows[lid])
+            if pe_extra:
+                sc_tensors[f"prompt_end.{lid}"] = _pack_rows_f32(pe_extra)
+            if extra_pre_rows[lid]:
+                sc_tensors[f"pre_divergence.{lid}"] = _pack_rows_f32(extra_pre_rows[lid])
+            if extra_post_mean_rows[lid]:
+                sc_tensors[f"post_divergence_mean.{lid}"] = _pack_rows_f32(extra_post_mean_rows[lid])
+            if extra_pair_pos_rows[lid]:
+                sc_tensors[f"sibling_pairs.post_pos_mean.{lid}"] = _pack_rows_f32(extra_pair_pos_rows[lid])
+            if extra_pair_neg_rows[lid]:
+                sc_tensors[f"sibling_pairs.post_neg_mean.{lid}"] = _pack_rows_f32(extra_pair_neg_rows[lid])
         if sidecar_out_raw is not None and str(sidecar_out_raw).strip():
             sc_path = Path(str(sidecar_out_raw).strip()).resolve()
             sc_path.parent.mkdir(parents=True, exist_ok=True)
