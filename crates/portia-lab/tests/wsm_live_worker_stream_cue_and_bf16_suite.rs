@@ -610,18 +610,39 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) {
     fs::rename(&tmp, path).expect("atomic rename");
 }
 
-fn is_non_zombie_proc(pid: u32) -> bool {
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some((_comm_prefix, after_comm)) = stat.rsplit_once(") ") else {
-        return false;
-    };
-    !after_comm.starts_with('Z')
+fn read_proc_state_and_ppid(pid: u32) -> Option<(char, u32)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_comm_prefix, after_comm) = stat.rsplit_once(") ")?;
+    let mut parts = after_comm.split_whitespace();
+    let state = parts.next()?.chars().next()?;
+    let ppid = parts.next()?.parse::<u32>().ok()?;
+    Some((state, ppid))
 }
 
-/// Discover live (non-zombie) `portia_qwen_stdio_worker.py` OS process IDs serving `ckpt_dir`.
-fn live_qwen_worker_pids_for_checkpoint(ckpt_dir: &Path) -> Vec<u32> {
+fn is_non_zombie_descendant_of(pid: u32, ancestor_pid: u32) -> bool {
+    let Some((state, mut cur_ppid)) = read_proc_state_and_ppid(pid) else {
+        return false;
+    };
+    if state == 'Z' {
+        return false;
+    }
+    for _ in 0..16 {
+        if cur_ppid == ancestor_pid {
+            return true;
+        }
+        if cur_ppid <= 1 {
+            return false;
+        }
+        let Some((_, next_ppid)) = read_proc_state_and_ppid(cur_ppid) else {
+            return false;
+        };
+        cur_ppid = next_ppid;
+    }
+    false
+}
+
+/// Discover live (non-zombie) `portia_qwen_stdio_worker.py` OS process IDs spawned under `parent_pid`.
+fn live_qwen_worker_pids_for_checkpoint(parent_pid: u32, ckpt_dir: &Path) -> Vec<u32> {
     let ckpt_str = ckpt_dir.to_str().expect("utf-8 checkpoint dir");
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
@@ -634,7 +655,7 @@ fn live_qwen_worker_pids_for_checkpoint(ckpt_dir: &Path) -> Vec<u32> {
         let Ok(pid) = name.parse::<u32>() else {
             continue;
         };
-        if !is_non_zombie_proc(pid) {
+        if !is_non_zombie_descendant_of(pid, parent_pid) {
             continue;
         }
         let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
@@ -681,15 +702,16 @@ fn wait_for_epoch_first_result_and_sample_pid(
     timeout: Duration,
 ) -> u32 {
     let deadline = Instant::now() + timeout;
+    let parent_pid = child.id();
     loop {
-        for pid in live_qwen_worker_pids_for_checkpoint(ckpt_dir) {
+        for pid in live_qwen_worker_pids_for_checkpoint(parent_pid, ckpt_dir) {
             seen_pids.insert(pid);
         }
         if let Some(dir_name) = current_epoch_dir_name(run_dir) {
             if dir_name.starts_with(expected_epoch_prefix) {
                 let results_path = run_dir.join("epochs").join(&dir_name).join("results.jsonl");
                 if count_complete_jsonl_lines(&results_path) >= 1 {
-                    let live = live_qwen_worker_pids_for_checkpoint(ckpt_dir);
+                    let live = live_qwen_worker_pids_for_checkpoint(parent_pid, ckpt_dir);
                     for &pid in &live {
                         seen_pids.insert(pid);
                     }
