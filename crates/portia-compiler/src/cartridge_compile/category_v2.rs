@@ -536,7 +536,7 @@ fn compile_one_category_slot(
         let z_cfg = if req_exact_zero {
             ExactBf16ZeroConfig::default()
         } else {
-            ExactBf16ZeroConfig { z_neg_max: -8.0, require_exact_bf16_zero: false }
+            ExactBf16ZeroConfig { z_neg_max: -8.5, require_exact_bf16_zero: false }
         };
         let initial_slot = solve_bf16_diode(&on_mat, off, z_cfg)?;
         if let Some(gm) = guard_mat {
