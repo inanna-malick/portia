@@ -230,7 +230,6 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
                     sql,
                     stmt_ref: &stmt_ref,
                     expected_ref: &parsed_exp,
-                    cancel_flag: None,
                 };
                 let resolved = verify_resolved_target(dialect, default_sch, &args).unwrap();
                 assert_eq!(
@@ -248,7 +247,6 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
             sql: "UPDATE \"Items\" SET v = 1",
             stmt_ref: &stmt_ref,
             expected_ref: &wrong_case,
-            cancel_flag: None,
         };
         assert!(matches!(
             verify_resolved_target(dialect, default_sch, &mismatch),
@@ -287,7 +285,6 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
             "UPDATE \"Items\" SET v = 20 WHERE id = 1",
             &qref,
             op,
-            8,
             WriteConfirmState::Ready,
             None,
         )
