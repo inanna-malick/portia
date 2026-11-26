@@ -1,6 +1,7 @@
 use super::ui::temp_test_path;
 use crate::{
-    spawn_session_actor, InteractionItem, TwoPaneTuiState, UiToWorkerMsg, WorkerToUiEvent,
+    spawn_session_actor, InteractionItem, TuiSessionSnapshot, TwoPaneTuiState, UiToWorkerMsg,
+    WorkerToUiEvent,
 };
 use portia_runtime::StdioQwenWorkerClient;
 use portia_sql::backend::SqlQueryBudget;
@@ -18,10 +19,10 @@ fn spawn_python_mock_worker(py_body: &str) -> StdioQwenWorkerClient {
 fn wait_until_idle_snapshot(
     rt: &tokio::runtime::Runtime,
     rx: &mut mpsc::UnboundedReceiver<WorkerToUiEvent>,
-    predicate: impl Fn(&TwoPaneTuiState) -> bool,
-) -> TwoPaneTuiState {
+    predicate: impl Fn(&TuiSessionSnapshot) -> bool,
+) -> TuiSessionSnapshot {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    let mut last_state: Option<TwoPaneTuiState> = None;
+    let mut last_state: Option<TuiSessionSnapshot> = None;
     rt.block_on(async {
         while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
             match ev {
@@ -511,7 +512,7 @@ for line in sys.stdin:
     let (inline_receipt, final_snap) = rt.block_on(async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut inline_msg: Option<String> = None;
-        let mut idle_snap: Option<TwoPaneTuiState> = None;
+        let mut idle_snap: Option<TuiSessionSnapshot> = None;
         while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
             match ev {
                 WorkerToUiEvent::InlineTurnCompleted(block) => {
@@ -812,4 +813,108 @@ for line in sys.stdin:
     actor.shutdown();
     let _ = std::fs::remove_file(db_path);
     let _ = std::fs::remove_file(mask_path);
+}
+
+#[test]
+fn session_actor_preserves_terminal_status_in_inline_events_and_snapshots() {
+    use portia_runtime::SessionOutcomeStatus;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let worker_script = r#"import json, sys
+
+tokens = iter([
+    [5140, " PROBE"], [60, "]"], [1000, "Probe.\n"], [2000, "DESCRIBE items;\n</sql>"],
+    [45829, " WRITE"], [60, "]"], [1001, "Insert.\n"], [2001, "INSERT INTO items VALUES (2, 'new');\n</sql>"],
+])
+
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    if op in ("reset_session", "begin_task", "prefill"):
+        resp = {"status": "prefilled", "token_ids": [1]}
+    elif op == "consume_token":
+        resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+    elif op == "sample_token" and not fail_before_probe:
+        tid, piece = next(tokens)
+        resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece}
+    else:
+        resp = {"status": "error", "message": "worker failed before any changes"}
+    print(json.dumps(resp), flush=True)
+"#;
+
+    for (max_turns, status, detail) in [
+        (
+            1,
+            SessionOutcomeStatus::IncompleteTurnLimit,
+            "Reached the 1-turn limit.",
+        ),
+        (
+            2,
+            SessionOutcomeStatus::FailedAfterChanges,
+            "committed changes remain durable",
+        ),
+        (
+            2,
+            SessionOutcomeStatus::FailedNoChanges,
+            "Turn failed without changes.",
+        ),
+    ] {
+        let fail_before_probe = if status == SessionOutcomeStatus::FailedNoChanges {
+            "True"
+        } else {
+            "False"
+        };
+        let worker = spawn_python_mock_worker(&format!(
+            "fail_before_probe = {fail_before_probe}\n{worker_script}"
+        ));
+        let driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);
+             INSERT INTO items VALUES (1, 'seed');",
+            portia_core::SessionWritePolicy::YoloWrites,
+        )
+        .unwrap();
+        let state = TwoPaneTuiState::new(
+            "test",
+            "Qwen/Qwen3.5-0.8B-Base",
+            "none",
+            driver.inspect_schema().unwrap(),
+        );
+        let mut actor = spawn_session_actor(driver, worker, state, max_turns, None);
+        let mut rx = actor.take_event_rx().unwrap();
+        actor
+            .cmd_tx
+            .send(UiToWorkerMsg::SubmitInput("Insert a row".to_string()))
+            .unwrap();
+
+        let inline = rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            while let Ok(Some(event)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+                if let WorkerToUiEvent::InlineTurnCompleted(body) = event {
+                    return body;
+                }
+            }
+            panic!("no inline completion for {status}");
+        });
+        assert!(inline.contains(status.as_str()), "{inline}");
+        assert!(inline.contains(detail), "{inline}");
+        let snapshot = wait_until_idle_snapshot(&rt, &mut rx, |state| {
+            state.interactions.iter().any(|item| {
+                matches!(
+                    item,
+                    InteractionItem::HarnessNote { title, detail: note }
+                        if title == status.as_str() && note.contains(detail)
+                )
+            })
+        });
+        let expected_row_count = if status == SessionOutcomeStatus::FailedAfterChanges {
+            2
+        } else {
+            1
+        };
+        assert_eq!(snapshot.tables[0].row_count, expected_row_count);
+        actor.shutdown();
+    }
 }

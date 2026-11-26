@@ -3,18 +3,22 @@
 //! `tokio::select!` for zero-polling ask-breakpoint suspension and immediate `Esc` / `Ctrl+C` wakeups.
 
 use super::commands::{
-    apply_local_repl_command, ActorNextStep, SessionActorHandle, TurnCancelSignal, UiLocalMutation,
+    apply_session_command, ActorNextStep, SessionActorHandle, TurnCancelSignal,
     UiToWorkerMsg, WorkerToUiEvent,
 };
 use super::runner::{
     reset_interactive_sql_session, run_live_worker_turn_sequence_with_reset_policy_into,
+    summarize_cli_session_outcome,
 };
 use crate::app::snapshot::{format_surfaced_error_note, render_two_pane_tui_frame};
 use crate::state::{InteractionItem, TwoPaneTuiState};
 use anyhow::bail;
 use portia_core::{SessionInterruptReply, WriteConfirmReply};
 use portia_rpc::{format_human_readable_session_events, parse_repl_command};
-use portia_runtime::{EpisodeObservation, SessionResetPolicy, SessionRunError, StdioQwenWorkerClient};
+use portia_runtime::{
+    EpisodeObservation, SessionOutcomeStatus, SessionResetPolicy, SessionRunError,
+    StdioQwenWorkerClient,
+};
 use portia_sql::{parse_clarification_reply, AskInteractionMode, LiveSqlSessionDriver};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -113,7 +117,9 @@ pub fn spawn_session_actor(
                 .expect("build portia-tui-worker tokio wait runtime");
             let mut needs_session_reset = true;
             let push_snap = |state: &TwoPaneTuiState| {
-                let _ = event_tx.send(WorkerToUiEvent::StateSnapshot(Box::new(state.clone())));
+                let _ = event_tx.send(WorkerToUiEvent::StateSnapshot(Box::new(
+                    state.session.clone(),
+                )));
             };
 
             while let Some(msg) = wait_rt.block_on(cmd_rx.recv()) {
@@ -122,22 +128,8 @@ pub fn spawn_session_actor(
                         let _ = event_tx.send(WorkerToUiEvent::ExitRequested);
                         break;
                     }
-                    UiToWorkerMsg::UiMutation(m) => {
-                        match m {
-                            UiLocalMutation::SetSidebarMode(mode) => {
-                                tui_state.set_sidebar_mode(mode)
-                            }
-                            UiLocalMutation::ToggleRawTokenTrace => {
-                                tui_state.toggle_raw_token_trace()
-                            }
-                            UiLocalMutation::ToggleInlineTokens => {
-                                tui_state.show_inline_token_ids = !tui_state.show_inline_token_ids;
-                            }
-                        }
-                        push_snap(&tui_state);
-                    }
                     UiToWorkerMsg::SubmitInput(raw_line) => {
-                        match apply_local_repl_command(
+                        match apply_session_command(
                             parse_repl_command(&raw_line),
                             &mut tui_state,
                         ) {
@@ -237,11 +229,7 @@ fn run_actor_task_turn(
                 cancel_worker,
             )
         },
-        |state| {
-            let mut streaming_clone = state.clone();
-            streaming_clone.is_streaming = true;
-            push_snap(&streaming_clone);
-        },
+        push_snap,
     );
 
     tui_state.is_streaming = false;
@@ -302,56 +290,60 @@ fn run_actor_task_turn(
                 detail: "Interrupted active turn and reset worker KV.".to_string(),
             });
         }
-    } else if let Err(ref err) = res {
-        let _ = worker.reset_session();
-        if !durable_writes_occurred && !has_unverified_writes {
-            driver.clear_session_candidate_rows();
+    } else {
+        let status = match &res {
+            Ok(receipt) => receipt.status,
+            Err(_) => {
+                summarize_cli_session_outcome(&events, true, db_ver_before, db_ver_after).status
+            }
+        };
+
+        *needs_session_reset = res.is_err();
+        if *needs_session_reset {
+            let _ = worker.reset_session();
+            if !durable_writes_occurred && !has_unverified_writes {
+                driver.clear_session_candidate_rows();
+            }
+            tui_state.rollback_streaming_turn();
         }
-        *needs_session_reset = true;
-        tui_state.rollback_streaming_turn();
-        let (title, detail) = format_surfaced_error_note(err);
-        if durable_writes_occurred {
-            let banner = format!(
-                "Turn cancelled after {writes_committed} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable"
-            );
+
+        let outcome_note = match status {
+            SessionOutcomeStatus::Completed | SessionOutcomeStatus::Abstained => None,
+            SessionOutcomeStatus::IncompleteTurnLimit => {
+                Some(format!("Reached the {max_turns}-turn limit."))
+            }
+            SessionOutcomeStatus::FailedAfterChanges => {
+                Some("Turn ended after changing the database.".to_string())
+            }
+            SessionOutcomeStatus::FailedNoChanges => {
+                Some("Turn failed without changes.".to_string())
+            }
+        };
+        let mut body = format_human_readable_session_events(&events);
+        if let Some(mut detail) = outcome_note {
+            if durable_writes_occurred {
+                detail.push_str(&format!(
+                    "\n{writes_committed} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable"
+                ));
+            }
+            if let Err(err) = &res {
+                let (title, error_detail) = format_surfaced_error_note(err);
+                detail.push_str(&format!("\n{title}: {error_detail}"));
+            }
             tui_state.interactions.push(InteractionItem::HarnessNote {
-                title: title.clone(),
-                detail: format!("{banner}\n{detail}"),
+                title: status.to_string(),
+                detail: detail.clone(),
             });
-            let body = if events.is_empty() {
-                format!("⚠ {banner}\n✗ {title}: {detail}")
-            } else {
-                format!(
-                    "{}\n⚠ {banner}\n✗ {title}: {detail}",
-                    format_human_readable_session_events(&events)
-                )
-            };
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(&format!("⚠ {status}: {detail}"));
+        }
+        if !body.is_empty() {
             let _ = event_tx.send(WorkerToUiEvent::InlineTurnCompleted(format!(
                 "❯ {}\n{body}",
                 task_prompt.trim()
             )));
-        } else {
-            tui_state
-                .interactions
-                .push(InteractionItem::HarnessNote { title, detail });
-            if !events.is_empty() {
-                let formatted = format!(
-                    "❯ {}\n{}",
-                    task_prompt.trim(),
-                    format_human_readable_session_events(&events)
-                );
-                let _ = event_tx.send(WorkerToUiEvent::InlineTurnCompleted(formatted));
-            }
-        }
-    } else {
-        *needs_session_reset = false;
-        if !events.is_empty() {
-            let formatted = format!(
-                "❯ {}\n{}",
-                task_prompt.trim(),
-                format_human_readable_session_events(&events)
-            );
-            let _ = event_tx.send(WorkerToUiEvent::InlineTurnCompleted(formatted));
         }
     }
 

@@ -165,7 +165,8 @@ fn multi_scale_header_banner_and_raw_token_trace_eliminate_08b_hardcodings() {
         state.set_sidebar_mode(SidebarMode::RawTokenTrace);
         let rack = summarize_loaded_cartridge_rack(&state);
         assert_eq!(rack.len(), 3);
-        let epochs = coalesce_cartridge_epochs_for_scale(&state.context_spans, &spec);
+        let spec = state.model_scale_spec();
+        let epochs = coalesce_cartridge_epochs_for_scale(&state.context_spans, spec);
         assert_eq!(epochs.len(), 3);
 
         let trace_text: String = build_right_context_window_lines(&state, 84)
@@ -257,7 +258,8 @@ fn on_disk_wire_cartridge_manifest_probe_overlays_exact_layer_and_slot_ranges() 
     )
     .expect("write manifest");
 
-    let matched = TuiModelScaleSpec::resolve("4b-base", &manifest_path.display().to_string());
+    let pinned = TwoPaneTuiState::new("db", "4b-base", manifest_path.display().to_string(), vec![]);
+    let matched = pinned.model_scale_spec();
     assert!(matched.inspected_from_cartridge);
     assert_eq!(matched.router_layer, 30);
     assert_eq!(matched.orient_slot_range, (9216, 9244));
@@ -277,4 +279,60 @@ fn on_disk_wire_cartridge_manifest_probe_overlays_exact_layer_and_slot_ranges() 
     assert_eq!(mismatched.base_intermediate_size, 6144);
     assert_eq!(mismatched.orient_slot_range, (6144, 6144 + 40));
     assert_eq!(mismatched.payload_layer_ranges, vec![(22, 6144 + 40, 6144 + 128)]);
+
+    std::fs::write(&manifest_path, b"{}").unwrap();
+    assert!(pinned.model_scale_spec().inspected_from_cartridge);
+    assert_eq!(
+        pinned.model_scale_spec().format_orient_slots(),
+        "L30[9216..9244)"
+    );
+    let new_session =
+        TwoPaneTuiState::new("db", "4b-base", manifest_path.display().to_string(), vec![]);
+    assert_ne!(
+        new_session.model_scale_spec().orient_slot_range,
+        matched.orient_slot_range
+    );
+
+    let mut old_frame = serde_json::to_value(pinned).unwrap();
+    old_frame.as_object_mut().unwrap().remove("model_scale");
+    let restored: TwoPaneTuiState = serde_json::from_value(old_frame).unwrap();
+    assert_eq!(
+        restored.model_scale_spec().architecture_profile,
+        portia_rpc::ArchitectureProfileKind::Unknown
+    );
+}
+
+#[test]
+fn non_qwen35_models_keep_raw_spans_without_qwen_token_badges() {
+    for model in [
+        "thinkingmachines/Inkling-2-Mini",
+        "acme/unknown-4b",
+        "Qwen3-14B",
+        "0.8b-base\x1b[31m",
+    ] {
+        let mut state = TwoPaneTuiState::new("db", model, "none", vec![]);
+        attach_relay_spans(&mut state);
+        assert!(
+            state
+                .context_spans
+                .iter()
+                .all(|span| span.control_badges.is_empty()),
+            "{model}"
+        );
+        let text: String = build_right_context_window_lines(&state, 120)
+            .into_iter()
+            .flatten()
+            .map(|item| item.text)
+            .collect();
+        assert!(text.contains("<|im_start|>user") && text.contains("READ"));
+        assert!(
+            !text.contains("first_tok=") && !text.contains(&TOKEN_IM_START.to_string()),
+            "{model}: {text}"
+        );
+        assert!(!text.contains("tid=198"), "{model}: {text}");
+        assert!(state
+            .context_spans
+            .iter()
+            .any(|span| span.token_ids.contains(&TOKEN_IM_START)));
+    }
 }

@@ -79,10 +79,16 @@ pub fn build_left_interaction_lines(
     state: &TwoPaneTuiState,
     inner_width: usize,
 ) -> Vec<TranscriptLine> {
-    match state.effective_sidebar_mode() {
+    let mut lines = match state.effective_sidebar_mode() {
         SidebarMode::RawTokenTrace => build_ooda_trace_lines(state, inner_width),
         SidebarMode::Hidden => build_clean_workspace_lines(state, inner_width),
+    };
+    if let Some(feedback) = &state.display_feedback {
+        lines.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
+            portia_rpc::sanitize_terminal_single_line(feedback),
+        )]));
     }
+    lines
 }
 
 /// Props for [`LeftTranscriptPane`].

@@ -41,10 +41,14 @@ pub(crate) fn estimate_token_count(text: &str) -> usize {
 /// Extract known `Qwen3.5` BPE control tokens and mode decision registers from a context span.
 #[must_use]
 pub fn extract_control_token_badges(
+    profile: portia_rpc::ArchitectureProfileKind,
     raw_text: &str,
     token_ids: &[u32],
     kind: ContextSpanKind,
 ) -> Vec<ControlTokenBadge> {
+    if profile != portia_rpc::ArchitectureProfileKind::Qwen35Hybrid {
+        return Vec::new();
+    }
     let mut badges = Vec::new();
 
     for &tid in token_ids {

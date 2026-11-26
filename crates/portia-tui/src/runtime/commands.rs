@@ -1,7 +1,6 @@
-//! Message types, `tokio` cancellation signal, actor handle, and local slash-command handlers
-//! (`/x`, `/rows`, `/export`, `/status`, `/help`, `/trace`, `/tokens`) for [`super::actor::spawn_session_actor`].
+//! Session actor messages, cancellation, and the operator's local display commands.
 
-use crate::state::{InteractionItem, SidebarMode, TwoPaneTuiState};
+use crate::state::{InteractionItem, TuiSessionSnapshot, TwoPaneTuiState};
 use crate::transcript::export::{export_observation_to_path, parse_row_display_limit_arg};
 use portia_core::SessionInterruptReply;
 use portia_rpc::ReplCommand;
@@ -61,24 +60,15 @@ impl TurnCancelSignal {
     }
 }
 
-/// Instant UI-side toggle synchronized to the actor's canonical [`TwoPaneTuiState`].
-#[derive(Debug, Clone, Copy)]
-pub enum UiLocalMutation {
-    SetSidebarMode(SidebarMode),
-    ToggleRawTokenTrace,
-    ToggleInlineTokens,
-}
-
 /// Commands sent non-blockingly from the `iocraft` UI thread to the background worker thread.
 pub enum UiToWorkerMsg {
     SubmitInput(String),
-    UiMutation(UiLocalMutation),
     Shutdown,
 }
 
 /// Events streamed asynchronously from the background worker thread to the `iocraft` UI.
 pub enum WorkerToUiEvent {
-    StateSnapshot(Box<TwoPaneTuiState>),
+    StateSnapshot(Box<TuiSessionSnapshot>),
     AskRequested {
         question: String,
         ask_mode: AskInteractionMode,
@@ -86,6 +76,28 @@ pub enum WorkerToUiEvent {
     },
     InlineTurnCompleted(String),
     ExitRequested,
+}
+
+/// Keep the last frame before the next control event. The saved control event starts the next receive.
+pub(crate) async fn next_ui_event(
+    rx: &mut mpsc::UnboundedReceiver<WorkerToUiEvent>,
+    pending: &mut Option<WorkerToUiEvent>,
+) -> Option<WorkerToUiEvent> {
+    let mut event = match pending.take() {
+        Some(event) => event,
+        None => rx.recv().await?,
+    };
+    if matches!(event, WorkerToUiEvent::StateSnapshot(_)) {
+        while let Ok(next) = rx.try_recv() {
+            if matches!(next, WorkerToUiEvent::StateSnapshot(_)) {
+                event = next;
+            } else {
+                *pending = Some(next);
+                break;
+            }
+        }
+    }
+    Some(event)
 }
 
 /// Handle held by `PortiaTuiApp` (and unit tests) to drive and observe the background session actor.
@@ -124,17 +136,73 @@ impl Drop for SessionActorHandle {
     }
 }
 
-pub(super) fn format_status_detail(state: &TwoPaneTuiState) -> String {
+impl TwoPaneTuiState {
+    /// Apply a display command to the operator's view and return its immediate feedback.
+    pub fn apply_display_command(&mut self, command: &ReplCommand) -> Option<&str> {
+        let feedback = match command {
+            ReplCommand::ToggleExpandedDisplay => {
+                self.expanded_display = !self.expanded_display;
+                format!(
+                    "Expanded display: {}",
+                    if self.expanded_display { "on" } else { "off" }
+                )
+            }
+            ReplCommand::SetRowLimit(raw) => match parse_row_display_limit_arg(raw) {
+                Ok(limit) => {
+                    self.row_display_limit = limit;
+                    format!(
+                        "Row display limit: {}",
+                        limit.map_or_else(|| "all".to_string(), |n| n.to_string())
+                    )
+                }
+                Err(err) => format!("Invalid /rows argument: {err}"),
+            },
+            ReplCommand::DebugSidebar => {
+                self.toggle_raw_token_trace();
+                format!(
+                    "Raw token trace: {}",
+                    if self.sidebar_mode.is_visible() {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                )
+            }
+            ReplCommand::Tokens => {
+                self.show_inline_token_ids = !self.show_inline_token_ids;
+                format!(
+                    "Inline token IDs: {}",
+                    if self.show_inline_token_ids {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                )
+            }
+            ReplCommand::Status => format_status_detail(self),
+            _ => {
+                self.display_feedback = None;
+                return None;
+            }
+        };
+        self.display_feedback = Some(feedback);
+        self.display_feedback.as_deref()
+    }
+}
+
+fn format_status_detail(state: &TwoPaneTuiState) -> String {
     let spec = state.model_scale_spec();
     let row_cap = match state.row_display_limit {
         Some(n) => format!("{n}"),
         None => "all".to_string(),
     };
     format!(
-        "Model: {} ({} · {}) | Cartridge: {} | DB: {} ({} tables, read_only={}, yolo={}) | Display: expanded={}, rows={} | Context: {} tok, {} swaps",
+        "Model: {} ({} · {}) | Orient: {} · Payload: {} | Cartridge: {} | DB: {} ({} tables, read_only={}, yolo={}) | Display: expanded={}, rows={} | Context: {} tok, {} swaps",
         spec.canonical_family,
         spec.scale_badge,
         spec.format_architecture_summary(),
+        spec.format_orient_slots(),
+        spec.format_payload_slots(),
         state.cartridge_label,
         state.db_path,
         state.tables.len(),
@@ -147,7 +215,7 @@ pub(super) fn format_status_detail(state: &TwoPaneTuiState) -> String {
     )
 }
 
-/// Dispatches non-worker local [`ReplCommand`] variants, returning the next actor action.
+/// Actions requiring the session actor.
 pub(super) enum ActorNextStep {
     NoOp,
     PushSnapshot,
@@ -156,7 +224,7 @@ pub(super) enum ActorNextStep {
     RunTask(String),
 }
 
-pub(super) fn apply_local_repl_command(
+pub(super) fn apply_session_command(
     cmd: ReplCommand,
     tui_state: &mut TwoPaneTuiState,
 ) -> ActorNextStep {
@@ -175,51 +243,6 @@ pub(super) fn apply_local_repl_command(
                 )
                 .to_string(),
             });
-            ActorNextStep::PushSnapshot
-        }
-        ReplCommand::Status => {
-            tui_state.interactions.push(InteractionItem::HarnessNote {
-                title: format!(
-                    "Session Status · {}",
-                    tui_state.model_scale_spec().scale_badge
-                ),
-                detail: format_status_detail(tui_state),
-            });
-            ActorNextStep::PushSnapshot
-        }
-        ReplCommand::ToggleExpandedDisplay => {
-            tui_state.expanded_display = !tui_state.expanded_display;
-            let mode_lbl = if tui_state.expanded_display {
-                "ON (psql vertical ─[ RECORD k ]─ cards; untruncated values)"
-            } else {
-                "OFF (compact aligned Unicode box grid)"
-            };
-            tui_state.interactions.push(InteractionItem::HarnessNote {
-                title: format!("Expanded Display (/x): {mode_lbl}"),
-                detail: "Applies immediately to all SQL result observations.".to_string(),
-            });
-            ActorNextStep::PushSnapshot
-        }
-        ReplCommand::SetRowLimit(raw_arg) => {
-            match parse_row_display_limit_arg(&raw_arg) {
-                Ok(limit) => {
-                    tui_state.row_display_limit = limit;
-                    let desc = match limit {
-                        Some(n) => format!("{n} rows per table"),
-                        None => "all rows (unlimited)".to_string(),
-                    };
-                    tui_state.interactions.push(InteractionItem::HarnessNote {
-                        title: format!("Row Display Limit -> {desc}"),
-                        detail: "Updated result table row cap.".to_string(),
-                    });
-                }
-                Err(err) => {
-                    tui_state.interactions.push(InteractionItem::HarnessNote {
-                        title: "Invalid /rows Argument".to_string(),
-                        detail: err.to_string(),
-                    });
-                }
-            }
             ActorNextStep::PushSnapshot
         }
         ReplCommand::ExportResults(path) => {
@@ -242,14 +265,11 @@ pub(super) fn apply_local_repl_command(
             tui_state.interactions.push(note);
             ActorNextStep::PushSnapshot
         }
-        ReplCommand::DebugSidebar => {
-            tui_state.toggle_raw_token_trace();
-            ActorNextStep::PushSnapshot
-        }
-        ReplCommand::Tokens => {
-            tui_state.show_inline_token_ids = !tui_state.show_inline_token_ids;
-            ActorNextStep::PushSnapshot
-        }
+        ReplCommand::DebugSidebar
+        | ReplCommand::Tokens
+        | ReplCommand::ToggleExpandedDisplay
+        | ReplCommand::SetRowLimit(_)
+        | ReplCommand::Status => ActorNextStep::NoOp,
         ReplCommand::TuiSnapshot => ActorNextStep::PushSnapshot,
         ReplCommand::Reset => ActorNextStep::ResetWorker,
         ReplCommand::TaskPrompt(prompt) => ActorNextStep::RunTask(prompt),

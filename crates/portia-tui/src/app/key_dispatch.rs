@@ -1,7 +1,7 @@
 //! Terminal keyboard & bracketed-paste event dispatch for [`super::PortiaTuiApp`].
 
 use super::confirm_dock::{ActiveAskKind, ActiveAskSession};
-use crate::runtime::{TurnCancelSignal, UiLocalMutation, UiToWorkerMsg};
+use crate::runtime::{TurnCancelSignal, UiToWorkerMsg};
 use crate::state::{ComposerBuffer, PromptHistory, SidebarMode, TwoPaneTuiState};
 use iocraft::prelude::*;
 use portia_rpc::{parse_repl_command, ReplCommand};
@@ -128,7 +128,6 @@ fn handle_key_press(
             history,
             active_ask,
             status_hint,
-            cmd_tx,
             cancel,
         );
         return;
@@ -138,11 +137,6 @@ fn handle_key_press(
     }
     if ctrl && matches!(code, KeyCode::Char('t' | 'T')) {
         state.write().toggle_raw_token_trace();
-        if let Some(tx) = cmd_tx {
-            let _ = tx.send(UiToWorkerMsg::UiMutation(
-                UiLocalMutation::ToggleRawTokenTrace,
-            ));
-        }
         return;
     }
     match code {
@@ -293,13 +287,21 @@ fn submit_composer_enter(
             return;
         }
     }
+    let command = parse_repl_command(&trimmed);
+    if state.write().apply_display_command(&command).is_some() {
+        history.write().push(&trimmed);
+        composer.write().clear();
+        left_scroll.write().scroll_to_bottom();
+        status_hint.set(None);
+        return;
+    }
     if state.read().is_streaming {
         status_hint.set(Some(
             "Turn in progress — press Esc or Ctrl+C to cancel first".to_string(),
         ));
         return;
     }
-    let is_quit = matches!(parse_repl_command(&trimmed), ReplCommand::Quit);
+    let is_quit = matches!(command, ReplCommand::Quit);
     if let Some(tx) = cmd_tx {
         match tx.send(UiToWorkerMsg::SubmitInput(trimmed.clone())) {
             Ok(()) => {
@@ -333,7 +335,6 @@ fn handle_escape_key(
     history: &mut State<PromptHistory>,
     active_ask: &mut State<Option<ActiveAskSession>>,
     status_hint: &mut State<Option<String>>,
-    cmd_tx: Option<&mpsc::UnboundedSender<UiToWorkerMsg>>,
     cancel: Option<&TurnCancelSignal>,
 ) {
     let mut ask_guard = active_ask.write();
@@ -367,11 +368,6 @@ fn handle_escape_key(
         status_hint.set(None);
     } else if state.read().effective_sidebar_mode() != SidebarMode::Hidden {
         state.write().set_sidebar_mode(SidebarMode::Hidden);
-        if let Some(tx) = cmd_tx {
-            let _ = tx.send(UiToWorkerMsg::UiMutation(UiLocalMutation::SetSidebarMode(
-                SidebarMode::Hidden,
-            )));
-        }
     } else {
         status_hint.set(Some(
             "Esc never exits — use /quit or Ctrl+D on empty input".to_string(),

@@ -106,7 +106,6 @@ fn non_lethal_esc_hierarchy_clears_draft_closes_drawer_and_never_exits_tui() {
         match msg {
             UiToWorkerMsg::SubmitInput(line) => submitted.push(line),
             UiToWorkerMsg::Shutdown => saw_shutdown = true,
-            UiToWorkerMsg::UiMutation(_) => {}
         }
     }
     assert_eq!(submitted, vec!["Count active campaigns".to_string()]);
@@ -378,4 +377,66 @@ fn interactive_confirm_dock_keyboard_navigation_resolves_write_confirm_deny_and_
             operator_note: "Scope DELETE to entry_id = 7".to_string(),
         })
     );
+}
+
+#[test]
+fn queued_snapshots_coalesce_between_control_events_and_preserve_display_settings() {
+    let mut view = TwoPaneTuiState::new("db", "2b-base", "none", vec![]);
+    let frame = |count| {
+        let mut snapshot = view.session.clone();
+        snapshot.total_context_tokens = count;
+        WorkerToUiEvent::StateSnapshot(Box::new(snapshot))
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (reply_tx, _reply_rx) = mpsc::channel(1);
+    for event in [
+        frame(1),
+        frame(2),
+        WorkerToUiEvent::AskRequested {
+            question: "Approve?".into(),
+            ask_mode: AskInteractionMode::WriteSqlConfirm {
+                sql: "UPDATE t SET x=1".into(),
+            },
+            reply_tx,
+        },
+        frame(3),
+        frame(4),
+        WorkerToUiEvent::InlineTurnCompleted("receipt".into()),
+        frame(5),
+        WorkerToUiEvent::ExitRequested,
+    ] {
+        tx.send(event).unwrap();
+    }
+    drop(tx);
+    for command in ["/trace", "/x", "/tokens", "/rows 7"] {
+        assert!(view
+            .apply_display_command(&parse_repl_command(command))
+            .is_some());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut pending = None;
+    let mut events = Vec::new();
+    rt.block_on(async {
+        while let Some(event) = crate::runtime::next_ui_event(&mut rx, &mut pending).await {
+            match event {
+                WorkerToUiEvent::StateSnapshot(snap) => {
+                    view.session = *snap;
+                    events.push(view.total_context_tokens.to_string());
+                }
+                WorkerToUiEvent::AskRequested { question, .. } => events.push(question),
+                WorkerToUiEvent::InlineTurnCompleted(receipt) => events.push(receipt),
+                WorkerToUiEvent::ExitRequested => events.push("exit".into()),
+            }
+        }
+    });
+    assert_eq!(events, ["2", "Approve?", "4", "receipt", "5", "exit"]);
+    assert_eq!(view.effective_sidebar_mode(), SidebarMode::RawTokenTrace);
+    assert!(view.expanded_display && !view.show_inline_token_ids);
+    assert_eq!(view.row_display_limit, Some(7));
+    assert!(view
+        .apply_display_command(&ReplCommand::Status)
+        .unwrap()
+        .contains("expanded=true, rows=7"));
 }

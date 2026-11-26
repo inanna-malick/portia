@@ -48,7 +48,12 @@ impl TwoPaneTuiState {
         let token_end = token_start + token_count;
         self.total_context_tokens = token_end;
 
-        let control_badges = extract_control_token_badges(&raw_text, &token_ids, kind.clone());
+        let control_badges = extract_control_token_badges(
+            self.model_scale_spec().architecture_profile,
+            &raw_text,
+            &token_ids,
+            kind.clone(),
+        );
         let global_span_index = self.context_spans.len();
         self.context_spans.push(AnnotatedContextSpan {
             global_span_index,

@@ -7,8 +7,9 @@ mod engine;
 pub mod runner;
 
 pub use actor::spawn_session_actor;
+pub(crate) use commands::next_ui_event;
 pub use commands::{
-    SessionActorHandle, TurnCancelSignal, UiLocalMutation, UiToWorkerMsg, WorkerToUiEvent,
+    SessionActorHandle, TurnCancelSignal, UiToWorkerMsg, WorkerToUiEvent,
 };
 pub use runner::{
     reset_interactive_sql_session, run_epistemic_env_turn_sequence_streaming_cancellable_into,

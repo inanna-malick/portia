@@ -1,6 +1,6 @@
 use crate::{
     render_two_pane_tui_frame, ContextSpanKind, InteractionItem, PenScheduleVerification,
-    PortiaTuiApp, SidebarMode, TwoPaneTuiState, UiLocalMutation, UiToWorkerMsg,
+    PortiaTuiApp, SidebarMode, TwoPaneTuiState, UiToWorkerMsg,
 };
 use futures::stream::{self, StreamExt};
 use iocraft::prelude::*;
@@ -55,15 +55,10 @@ pub(super) fn simulate_iocraft_keys_and_render(
     });
 
     while let Ok(msg) = cmd_rx.try_recv() {
-        if let UiToWorkerMsg::UiMutation(m) = msg {
-            match m {
-                UiLocalMutation::SetSidebarMode(mode) => state.set_sidebar_mode(mode),
-                UiLocalMutation::ToggleRawTokenTrace => state.toggle_raw_token_trace(),
-                UiLocalMutation::ToggleInlineTokens => {
-                    state.show_inline_token_ids = !state.show_inline_token_ids;
-                }
-            }
-        }
+        assert!(
+            matches!(msg, UiToWorkerMsg::Shutdown),
+            "view hotkeys must stay local"
+        );
     }
 
     canvases

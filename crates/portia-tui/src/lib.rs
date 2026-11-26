@@ -36,13 +36,13 @@ pub use runtime::{
     run_live_worker_turn_sequence_streaming_into,
     run_live_worker_turn_sequence_with_widget_cancellable_into, spawn_session_actor,
     summarize_cli_session_outcome, CachedTurnGrammar, SessionActorHandle, SessionEvent,
-    TurnCancelSignal, UiLocalMutation, UiToWorkerMsg, WorkerToUiEvent,
+    TurnCancelSignal, UiToWorkerMsg, WorkerToUiEvent,
 };
 pub use state::{
     delete_prev_word, delete_to_line_start, format_cartridge_bank_badge,
     format_cartridge_bank_badge_for_scale, is_grapheme_boundary, AnnotatedContextSpan,
     ComposerBuffer, ContextSpanKind, InteractionItem, PaneScrollViewport, PenScheduleVerification,
-    PromptHistory, SidebarMode, TuiModelScaleSpec, TwoPaneTuiState,
+    PromptHistory, SidebarMode, TuiModelScaleSpec, TuiSessionSnapshot, TwoPaneTuiState,
 };
 pub use trace::{
     build_right_context_window_lines, build_right_drawer_lines, coalesce_cartridge_epochs,

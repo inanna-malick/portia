@@ -89,7 +89,7 @@ pub fn coalesce_cartridge_epochs(spans: &[AnnotatedContextSpan]) -> Vec<Cartridg
 pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCartridgeBankCard> {
     let scale = state.model_scale_spec();
     let (mut b_m, mut b_t, mut o_m, mut o_t, mut p_m, mut p_t) = (0, 0, 0, 0, 0, 0);
-    for ep in coalesce_span_epochs(&state.context_spans, &scale) {
+    for ep in coalesce_span_epochs(&state.context_spans, scale) {
         let n_tok = ep.token_end.saturating_sub(ep.token_start);
         match ep.bank {
             CartridgeBank::Base | CartridgeBank::PrefillSegment(_) => {
@@ -126,11 +126,15 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
         },
         LoadedCartridgeBankCard {
             bank_name: "BANK 1 · OrientTrunk (Pointer-ISA Epistemic Mode Router)".to_string(),
-            physical_slots: format!(
-                "{} (Stiefel SO(d={}) coupled diodes -> BPE Mode Toks)",
-                scale.format_orient_slots(),
-                scale.hidden_dim
-            ),
+            physical_slots: if scale.hidden_dim == 0 {
+                scale.format_orient_slots()
+            } else {
+                format!(
+                    "{} (Stiefel SO(d={}) coupled diodes -> BPE Mode Toks)",
+                    scale.format_orient_slots(),
+                    scale.hidden_dim
+                )
+            },
             mechanism: "Mounted at '[MODE:' -> routes PROBE/READ/ASK/WRITE/RESULT/ABSTAIN"
                 .to_string(),
             is_currently_mounted: last == Some(CartridgeBank::OrientTrunk),
@@ -139,14 +143,24 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
         },
         LoadedCartridgeBankCard {
             bank_name: "BANK 2 · ModePayload (SQL / ModePayload(Ask -> Base W_0))".to_string(),
-            physical_slots: format!(
-                "{} (M: {} -> {}, Pointer-ISA Payload & Anti-Echo)",
-                scale.format_payload_slots(),
-                scale.base_intermediate_size,
-                scale.widened_intermediate_size()
-            ),
-            mechanism: "Mounted at '\\n' (tid=198) -> detaches at '</sql>'/'</to_user>'"
-                .to_string(),
+            physical_slots: if scale.base_intermediate_size == 0 {
+                scale.format_payload_slots()
+            } else {
+                format!(
+                    "{} (M: {} -> {}, Pointer-ISA Payload & Anti-Echo)",
+                    scale.format_payload_slots(),
+                    scale.base_intermediate_size,
+                    scale.widened_intermediate_size()
+                )
+            },
+            mechanism: if scale.architecture_profile
+                == portia_rpc::ArchitectureProfileKind::Qwen35Hybrid
+            {
+                "Mounted at the newline token (tid=198), then detached at the payload delimiter"
+                    .to_string()
+            } else {
+                "Mounted for the generated payload".to_string()
+            },
             is_currently_mounted: matches!(
                 last,
                 Some(
