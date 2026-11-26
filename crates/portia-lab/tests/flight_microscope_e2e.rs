@@ -333,9 +333,8 @@ impl WorkerTransport for SurgicalMockWorker {
         let planned = self.turns.pop_front().expect("queued mock turn");
         let streamed_aid = match spec.states_safetensors_out.as_deref() {
             Some(st_path) if !spec.capture_anchor_kinds.is_empty() => {
-                use portia_compiler::inkling::{
-                    resolve_d1_bundle_read_paths, write_d1_bundle, D1AnchorRecord, D1StatesTensors,
-                };
+                use portia_compiler::inkling::d1_bundle::states_io::write_states_safetensors_atomic;
+                use portia_compiler::inkling::{resolve_d1_bundle_read_paths, D1StatesTensors};
                 let d = 64usize;
                 let n_kinds = spec.capture_anchor_kinds.len();
                 let mut mlp_add = Vec::with_capacity(n_kinds * d);
@@ -406,23 +405,7 @@ impl WorkerTransport for SurgicalMockWorker {
                         .expect("first st"),
                     )
                 };
-                let tmp_b = tempfile::tempdir().expect("tmp st");
-                let dummy: Vec<D1AnchorRecord> = (0..next_states.n_anchors)
-                    .map(|idx| D1AnchorRecord {
-                        anchor_id: portia_core::AnchorId::new(idx as u64),
-                        run_id: "tmp".to_string(),
-                        task_id: "tmp".to_string(),
-                        habitat: "swe".to_string(),
-                        actor_id: "root".to_string(),
-                        ..D1AnchorRecord::default()
-                    })
-                    .collect();
-                let written =
-                    write_d1_bundle(tmp_b.path(), &dummy, &next_states, &[], &[]).expect("tmp st");
-                if let Some(parent) = st_path.parent() {
-                    std::fs::create_dir_all(parent).expect("mkdir st parent");
-                }
-                std::fs::copy(&written.states_safetensors, st_path).expect("stage st_path");
+                write_states_safetensors_atomic(&next_states, st_path).expect("stream states");
                 Some(base_aid)
             }
             _ => None,

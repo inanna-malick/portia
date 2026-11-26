@@ -421,7 +421,8 @@ pub(crate) fn hydrate_lab_states_from_open_file(
     })
 }
 
-pub(crate) fn write_states_safetensors_atomic(
+/// Publish a complete activation tensor by atomically replacing the destination file.
+pub fn write_states_safetensors_atomic(
     states: &D1StatesTensors,
     dest: &Path,
 ) -> Result<(), InklingCompilerError> {
