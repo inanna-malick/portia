@@ -4,7 +4,7 @@
 
 use super::{exo_control_root_for_repo, PEP660_SITECUSTOMIZE_PY};
 use crate::sandbox::guest_protocol::{VcsChildRebaseSpec, VcsGuestOp, VcsGuestReply};
-use crate::sandbox::jj_dag::{ChildRebaseOutcome, TrackedTreeDigest};
+use crate::sandbox::jj_dag::{ChildRebaseOutcome, GitTreeSha, TrackedTreeDigest};
 use crate::sandbox::TRACKED_GIT_EXCLUDE_PATTERNS;
 use crate::types::{OwnedPathSet, WorkspaceRelPath};
 use futures::StreamExt as _;
@@ -1196,6 +1196,11 @@ fn op_tracked_tree_digest(
     let (non_empty_vs_base, diff_sha256) = compute_tree_diff_digest(&base_tree, &wc_tree)?;
 
     Ok(VcsGuestReply::TreeDigest(TrackedTreeDigest {
+        git_tree_sha: wc_commit
+            .tree_id()
+            .as_merge()
+            .as_resolved()
+            .map(|id| GitTreeSha(id.hex())),
         jj_change_id: wc_commit.change_id().reverse_hex(),
         jj_commit_id: wc_commit.id().hex(),
         jj_op_id: repo.op_id().hex(),
@@ -1272,10 +1277,19 @@ fn op_seal_checkpoint_commit(
     ws_dir: &str,
     message: &str,
     bookmark: &str,
+    expected_tree: &GitTreeSha,
 ) -> VcsResult<VcsGuestReply> {
     let ws_path = resolve_ws_dir_path(repo_root, ws_dir);
     let (mut ws, repo, wc_commit) =
         snapshot_workspace(repo_root, &ws_path, &NothingMatcher, false)?;
+    if !wc_commit
+        .tree_id()
+        .as_merge()
+        .as_resolved()
+        .is_some_and(|id| id.hex() == expected_tree.0)
+    {
+        return Err("the candidate tree changed before sealing the checkpoint".to_string());
+    }
     let ws_name = ws.workspace_name().to_owned();
 
     let mut tx = repo.start_transaction();
@@ -1997,35 +2011,13 @@ fn ensure_tracked_tree_files_materialized_on_disk(
 }
 
 fn op_finalize_to_git_head(repo_root: &Path) -> VcsResult<VcsGuestReply> {
-    let ctl_root = exo_control_root_for_repo(repo_root);
-    let (mut ws, mut repo, mut wc_commit) =
+    let (mut ws, repo, wc_commit) =
         snapshot_workspace(repo_root, repo_root, &NothingMatcher, true)?;
     if wc_commit.has_conflict() {
         return Err("cannot finalize_to_git_head with conflicted root working copy".to_string());
     }
     let final_commit = effective_commit_for_wc(&repo, &wc_commit)?;
     let final_sha = final_commit.id().hex();
-
-    // Always snapshot and preserve any remaining unmerged secondary `jj` workspaces in
-    // `/tmp/exo_ctl/<hash16>/ws/*` and `.exo_workspaces/*` (even when `root_has_diff == true`,
-    // e.g. `@scaffold -> @spawn` runs where root holds `@scaffold` while unmerged children edited
-    // disjoint files) so `export_clean_workspace_patch` can salvage disjoint child deltas.
-    for parent_cand in [repo_root.join(".exo_workspaces"), ctl_root.join("ws")] {
-        if let Ok(rd) = std::fs::read_dir(&parent_cand) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_dir() && p.join(".jj").is_dir() {
-                    let _ = snapshot_workspace(repo_root, &p, &NothingMatcher, true);
-                }
-            }
-        }
-    }
-    if let Ok(reloaded) = ws.repo_loader().load_at_head() {
-        repo = reloaded;
-        if let Ok(reloaded_wc) = workspace_wc_commit(&repo, WorkspaceName::DEFAULT) {
-            wc_commit = reloaded_wc;
-        }
-    }
 
     let exo_bookmarks: Vec<String> = repo
         .view()
@@ -2305,7 +2297,8 @@ pub(super) fn exec_vcs_op(repo_root: &Path, op: VcsGuestOp) -> VcsGuestReply {
             ws_dir,
             message,
             bookmark,
-        } => op_seal_checkpoint_commit(repo_root, &ws_dir, &message, &bookmark),
+            expected_tree,
+        } => op_seal_checkpoint_commit(repo_root, &ws_dir, &message, &bookmark, &expected_tree),
         VcsGuestOp::RewindWorkspace {
             ws_dir,
             target_commit_id,

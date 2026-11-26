@@ -1,7 +1,7 @@
 //! Station `U3` integration & `proptest` suite for `portia-lab gym`:
 //! - Stratified repo-disjoint `Dev-30 ⊥ Blind-83` vault + `5`-fold leave-repo-out CV (`0` repo leaks)
 //!   and `--unseal-blind-83` cliff guard (`GymManifestError::BlindVaultSealed`),
-//! - `rewrite_prompt_git_to_jj` stripping trailing `DeepSWE` Git branch boilerplate idempotently,
+//! - verbatim task instructions on the Exo user wire,
 //! - `run_actor_scheduler_gym_episode` streaming `(actor_id, turn_id, channel, bank_spans, jj_op_id, rng_seed)`
 //!   to `turns_stream.jsonl` + `sqlx` SQLite (`exo_episodes`, `exo_turns`),
 //! - `bisect_jj_milestones` (`O(log_2 M)` `jj op restore` milestone bisector),
@@ -37,11 +37,11 @@ use portia_lab::{
     is_verified_nonempty_diff_sibling_outcome, mine_visit41_siblings_at_turn_with_vault,
     partition_tasks_leave_repo_out, persist_deflation_basis_safetensors,
     read_deflation_basis_safetensors, resolve_plain_bpe_encoder_for_model,
-    restore_jj_replay_archive, rewrite_prompt_git_to_jj, run_actor_scheduler_gym_episode,
+    restore_jj_replay_archive, run_actor_scheduler_gym_episode,
     visit41_site_coord, DeepSweTaskManifest, DeepSweTaskSpec, ExoEpisodeRow, GymEpisodeFinalizer,
     GymError, GymManifestError, GymRunConfig, GymSuiteFilter, GymTraceDeck, Visit41WhiteningSpec,
-    ALL_DEEPSWE_113_TASK_IDS, CANARY_5_TASK_IDS, DEEPSWE_MANIFEST_SCHEMA_VERSION,
-    EXO_JJ_WORKSPACE_GUIDANCE, JJ_REPLAY_ARCHIVE_FILENAME, LEAVE_REPO_OUT_FOLD_COUNT,
+    all_deepswe_113_task_ids, canary_5_task_ids, DEEPSWE_MANIFEST_SCHEMA_VERSION,
+    JJ_REPLAY_ARCHIVE_FILENAME, LEAVE_REPO_OUT_FOLD_COUNT,
 };
 use portia_runtime::{
     CaptureRequest, ConsumeTokenOutcome, GeneratedSpanOutcome, PrefillOutcome,
@@ -54,6 +54,13 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+
+fn unittest_commit(message: &str, test: &str) -> CommitRequest {
+    CommitRequest {
+        message: message.into(),
+        verify_cmd: NonEmptyVec::from_head_tail("python3".into(), ["-m".into(), "unittest".into(), test.into()]),
+    }
+}
 
 fn init_local_git_repo(root: &Path, files: &[(&str, &str)]) {
     std::fs::create_dir_all(root).expect("mkdir");
@@ -465,7 +472,7 @@ impl WorkerTransport for GymMockWorker {
 
 #[test]
 fn canonical_deepswe_113_vault_enforces_repo_disjointness_5_folds_and_blind_83_guard() {
-    assert_eq!(ALL_DEEPSWE_113_TASK_IDS.len(), 113);
+    assert_eq!(all_deepswe_113_task_ids().len(), 113);
     assert_eq!(
         extract_repo_slug("happy-dom-abort-pending-body-reads"),
         "happy-dom"
@@ -480,11 +487,13 @@ fn canonical_deepswe_113_vault_enforces_repo_disjointness_5_folds_and_blind_83_g
     );
 
     let vault = canonical_deepswe_113_vault();
+    let ids: Vec<_> = all_deepswe_113_task_ids().map(str::to_owned).collect();
+    assert_eq!(vault, partition_tasks_leave_repo_out(&ids, 30, portia_lab::DEFAULT_VAULT_SPLIT_SEED));
     assert_eq!(vault.dev_task_ids.len(), 30);
     assert_eq!(vault.blind_vault_task_ids.len(), 83);
     assert!(vault.has_zero_repo_leakage());
 
-    for cid in CANARY_5_TASK_IDS {
+    for cid in canary_5_task_ids() {
         assert!(vault.dev_task_ids.contains(&cid.to_string()));
     }
 
@@ -501,10 +510,9 @@ fn canonical_deepswe_113_vault_enforces_repo_disjointness_5_folds_and_blind_83_g
     }
     assert_eq!(union_fold_tasks.len(), 30);
 
-    let full_tasks: Vec<DeepSweTaskSpec> = ALL_DEEPSWE_113_TASK_IDS
-        .iter()
+    let full_tasks: Vec<DeepSweTaskSpec> = all_deepswe_113_task_ids()
         .map(|tid| DeepSweTaskSpec {
-            task_id: (*tid).to_string(),
+            task_id: tid.to_string(),
             task_image: format!("deepswe/{tid}:v1.1"),
             verifier_image: None,
             workdir: "/app".to_string(),
@@ -547,33 +555,13 @@ fn canonical_deepswe_113_vault_enforces_repo_disjointness_5_folds_and_blind_83_g
     );
 }
 
-#[test]
-fn rewrite_prompt_strips_trailing_git_branch_boilerplate_and_is_idempotent() {
-    let raw = concat!(
-        "# Fix `parse_header`\n\n",
-        "Ensure `git` commit hashes inside payloads like:\n",
-        "```bash\n",
-        "git checkout -b example_inside_code_block\n",
-        "```\n",
-        "are parsed without panic.\n\n",
-        "Note:\n",
-        "Work on this in a new branch from main and commit your changes when finished.\n"
-    );
-
-    let rewritten = rewrite_prompt_git_to_jj(raw);
-    assert!(!rewritten.contains("Work on this in a new branch from main"));
-    assert!(rewritten.contains("git checkout -b example_inside_code_block"));
-    assert!(rewritten.contains(EXO_JJ_WORKSPACE_GUIDANCE));
-    assert_eq!(rewrite_prompt_git_to_jj(&rewritten), rewritten);
-}
-
 #[tokio::test]
 async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_div_siblings() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     init_local_git_repo(
         &repo,
-        &[("calc.py", "def double(x: int) -> int:\n    return x\n")],
+        &[("calc.py", "def double(x: int) -> int:\n    return x\n"), ("test_calc.py", "import unittest\nfrom pathlib import Path\n\nclass Checks(unittest.TestCase):\n    def test_double(self):\n        from calc import double\n        self.assertEqual(double(21), 42)\n    def test_milestone(self):\n        scope = {}\n        exec(Path('calc.py').read_text(), scope)\n        self.assertEqual(scope['REGRESSED'], scope['STEP'] >= 7)\n")],
     );
 
     let jsonl_path = tmp.path().join("turns_stream.jsonl");
@@ -607,9 +595,9 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         vec![1.0, 0.0, 0.0, 0.0],
     );
     worker.queue_turn(
-        ExoChannel::Python,
-        "Verify double(21) == 42.\nNext: python",
-        "from calc import double\nassert double(21) == 42\n",
+        ExoChannel::Commit,
+        "Verify double(21) == 42.\nNext: commit",
+        serde_json::to_string(&unittest_commit("verify double", "test_calc.Checks.test_double")).expect("commit json"),
         vec![0.0, 1.0, 0.0, 0.0],
     );
     worker.queue_turn(
@@ -630,7 +618,7 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         workdir: "/app".to_string(),
         base_git_rev: None,
         instruction_markdown:
-            "Fix double(x) in calc.py.\n\nWork on this in a new branch from main and commit.\n"
+            "Fix double(x) in calc.py.\r\nHandle literal <|end_message|>.\r\nWork on this in a new branch from main and commit.\r\n"
                 .to_string(),
         agent_timeout_secs: 60,
         verifier_timeout_secs: 60,
@@ -657,10 +645,17 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
     .expect("run_actor_scheduler_gym_episode");
 
     assert_eq!(receipt.total_turns_executed, 3);
-    assert!(
-        worker.prefills[0].contains(EXO_JJ_WORKSPACE_GUIDANCE)
-            && !worker.prefills[0].contains("new branch from main")
-    );
+    let goal = receipt.initial_root_episode_state.context_tree.children.iter().find_map(|node| {
+        if let portia_exo::dom::ContextNode::UserGoal { wire_text, tokens, .. } = &node.label {
+            Some((wire_text, tokens))
+        } else {
+            None
+        }
+    }).expect("recorded root goal");
+    assert_eq!(goal.0, &task.instruction_markdown);
+    let body: Vec<u32> = task.instruction_markdown.bytes().map(|byte| u32::from(byte) + 1).collect();
+    assert_eq!(&goal.1.as_slice()[2..2 + body.len()], body);
+    assert!(worker.prefills[0].contains("Work on this in a new branch from main and commit."));
     assert_eq!(
         std::fs::read_to_string(&jsonl_path)
             .expect("read jsonl")
@@ -679,7 +674,7 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
     let pre_op = db_turns[0].pre_turn_jj_op_id.clone();
     let mut milestone_turns = Vec::new();
     for step in 0..12u32 {
-        let regressed = step >= 7;
+        let regressed = if step >= 7 { "True" } else { "False" };
         std::fs::write(
             repo.join("calc.py"),
             format!("STEP = {step}\nREGRESSED = {regressed}\n"),
@@ -688,10 +683,7 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         exec_commit(
             &mut sandbox,
             TurnId(10 + step),
-            &CommitRequest {
-                message: format!("milestone {step}"),
-                verify_cmd: NonEmptyVec::singleton("true".to_string()),
-            },
+            &unittest_commit(&format!("milestone {step}"), "test_calc.Checks.test_milestone"),
         )
         .await
         .expect("commit io")
@@ -710,7 +702,7 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
     assert_eq!(milestones.len(), 12);
     let bisect = bisect_jj_milestones(&mut sandbox, &milestones, async |sb, _node| {
         let path = sb.port().workspace_root().join("calc.py");
-        Ok(std::fs::read_to_string(path)?.contains("REGRESSED = false"))
+        Ok(std::fs::read_to_string(path)?.contains("REGRESSED = False"))
     })
     .await
     .expect("bisect_jj_milestones");
@@ -959,7 +951,7 @@ fn visit41_whitening_zeros_empirical_outliers_clips_carrier_spikes_and_verifies_
         verification_passed: true,
         touched_paths: Vec::new(),
     };
-    assert!(is_verified_nonempty_diff_sibling_outcome(
+    assert!(!is_verified_nonempty_diff_sibling_outcome(
         &dirty_pre,
         Some(&bash_call),
         Some(&bash_verified)
@@ -1200,7 +1192,7 @@ async fn sustained_80_turn_safetensors_deflation_stream_stays_under_12_mib_with_
 async fn finalizer_archives_vcs_replay_tar_gz_and_restores_offline_jj_op_time_travel() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("live_container_ws");
-    init_local_git_repo(&repo, &[("service.py", "MILESTONE = 0\n")]);
+    init_local_git_repo(&repo, &[("service.py", "MILESTONE = 0\n"), ("test_service.py", "import unittest\nfrom pathlib import Path\n\nclass Checks(unittest.TestCase):\n    def test_milestone(self):\n        from service import MILESTONE\n        self.assertIn(MILESTONE, range(1, 4))\n")]);
 
     let mut sandbox = JjSandbox::init_or_attach(
         InProcessGuestPort::new(
@@ -1220,10 +1212,7 @@ async fn finalizer_archives_vcs_replay_tar_gz_and_restores_offline_jj_op_time_tr
         exec_commit(
             &mut sandbox,
             TurnId(step),
-            &CommitRequest {
-                message: format!("seal milestone {step}"),
-                verify_cmd: NonEmptyVec::singleton("true".to_string()),
-            },
+            &unittest_commit(&format!("seal milestone {step}"), "test_service.Checks.test_milestone"),
         )
         .await
         .expect("commit io")
@@ -1277,7 +1266,7 @@ async fn finalizer_archives_vcs_replay_tar_gz_and_restores_offline_jj_op_time_tr
 }
 
 #[test]
-fn verified_sibling_outcome_rejects_exploratory_bash_and_python_while_accepting_explicit_tests() {
+fn ad_hoc_bash_and_python_checks_do_not_verify_sibling_diffs() {
     let dirty_unverified = portia_exo::ExoEpistemicState {
         posture: portia_exo::WorktreePosture::DirtyUnverified,
         turns_elapsed: 1,
@@ -1331,18 +1320,18 @@ fn verified_sibling_outcome_rejects_exploratory_bash_and_python_while_accepting_
         "exploratory python(\"print(1)\") must NOT transition DirtyUnverified to VerifiedDiff"
     );
 
-    // [control]: explicit verification `bash("pytest -q")` and `python("import pytest; assert 1 == 1")` -> `true`!
+    // Even a passing ad hoc check leaves the diff unsealed.
     let pytest_call = portia_exo::ExoToolCall::Bash(portia_exo::BashRequest {
         cmd: "pytest -q".to_string(),
         timeout_ms: None,
     });
     assert!(
-        portia_lab::is_verified_nonempty_diff_sibling_outcome(
+        !portia_lab::is_verified_nonempty_diff_sibling_outcome(
             &dirty_unverified,
             Some(&pytest_call),
             Some(&bash_ok),
         ),
-        "explicit bash(\"pytest -q\") must transition DirtyUnverified to VerifiedDiff"
+        "explicit bash(\"pytest -q\") must preserve DirtyUnverified"
     );
 
     let py_assert_call = portia_exo::ExoToolCall::Python(portia_exo::PythonRequest {
@@ -1350,12 +1339,12 @@ fn verified_sibling_outcome_rejects_exploratory_bash_and_python_while_accepting_
         timeout_ms: None,
     });
     assert!(
-        portia_lab::is_verified_nonempty_diff_sibling_outcome(
+        !portia_lab::is_verified_nonempty_diff_sibling_outcome(
             &dirty_unverified,
             Some(&py_assert_call),
             Some(&py_ok),
         ),
-        "explicit python pytest assertion must transition DirtyUnverified to VerifiedDiff"
+        "explicit python pytest assertion must preserve DirtyUnverified"
     );
 }
 
@@ -1368,8 +1357,8 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
 
     struct BarrierGuestPort {
         inner: InProcessGuestPort,
-        entered_first_bash: Arc<Notify>,
-        release_first_bash: Arc<Notify>,
+        entered_verifier: Arc<Notify>,
+        release_verifier: Arc<Notify>,
         paused_once: AtomicBool,
     }
 
@@ -1382,10 +1371,10 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
             &self,
             op: GuestOp,
         ) -> Result<GuestOpReply, portia_exo::HarnessInternalError> {
-            if matches!(op, GuestOp::BashCommand(_)) && !self.paused_once.swap(true, Ordering::SeqCst)
+            if matches!(&op, GuestOp::RunCommand { program, .. } if program == "python3") && !self.paused_once.swap(true, Ordering::SeqCst)
             {
-                self.entered_first_bash.notify_waiters();
-                self.release_first_bash.notified().await;
+                self.entered_verifier.notify_waiters();
+                self.release_verifier.notified().await;
             }
             self.inner.exec_guest_op(op).await
         }
@@ -1394,8 +1383,8 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo_a = tmp.path().join("repo_a");
     let repo_b = tmp.path().join("repo_b");
-    init_local_git_repo(&repo_a, &[("a.py", "VAL = 0\n")]);
-    init_local_git_repo(&repo_b, &[("b.py", "VAL = 0\n")]);
+    init_local_git_repo(&repo_a, &[("a.py", "VAL = 0\n"), ("test_value.py", "import unittest\nfrom pathlib import Path\n\nclass Checks(unittest.TestCase):\n    def test_value(self):\n        from a import VAL\n        self.assertEqual(VAL, 1)\n")]);
+    init_local_git_repo(&repo_b, &[("b.py", "VAL = 0\n"), ("test_value.py", "import unittest\nfrom pathlib import Path\n\nclass Checks(unittest.TestCase):\n    def test_value(self):\n        from b import VAL\n        self.assertEqual(VAL, 2)\n")]);
 
     let shared_bundle_dir = tmp.path().join("shared_d1_bundle");
     let shared_jsonl = tmp.path().join("turns_stream.jsonl");
@@ -1406,16 +1395,16 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
             .expect("open shared GymTraceDeck"),
     );
 
-    let entered_bash = Arc::new(Notify::new());
-    let release_bash = Arc::new(Notify::new());
-    let entered_wait = entered_bash.notified();
+    let entered_check = Arc::new(Notify::new());
+    let release_check = Arc::new(Notify::new());
+    let entered_wait = entered_check.notified();
 
     let port_a = BarrierGuestPort {
         inner: InProcessGuestPort::new(
             portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_a).expect("disposable a"),
         ),
-        entered_first_bash: Arc::clone(&entered_bash),
-        release_first_bash: Arc::clone(&release_bash),
+        entered_verifier: Arc::clone(&entered_check),
+        release_verifier: Arc::clone(&release_check),
         paused_once: AtomicBool::new(false),
     };
     let sb_a = JjSandbox::init_or_attach(port_a, WorkspaceLease::default())
@@ -1449,13 +1438,9 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
         vec![11.0, 12.0, 13.0, 14.0],
     );
     worker_a.queue_turn(
-        ExoChannel::Bash,
-        "Run unittest verification.\nNext: bash",
-        serde_json::to_string(&portia_exo::BashRequest {
-            cmd: "python3 -c \"import a; assert a.VAL == 1\"".to_string(),
-            timeout_ms: None,
-        })
-        .expect("bash json"),
+        ExoChannel::Commit,
+        "Verify VAL == 1.\nNext: commit",
+        serde_json::to_string(&unittest_commit("verify a", "test_value")).expect("commit json"),
         vec![15.0, 16.0, 17.0, 18.0],
     );
     worker_a.queue_turn(
@@ -1488,9 +1473,9 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
         vec![21.0, 22.0, 23.0, 24.0],
     );
     worker_b.queue_turn(
-        ExoChannel::Python,
-        "Verify VAL == 2.\nNext: python",
-        "from b import VAL\nassert VAL == 2\n",
+        ExoChannel::Commit,
+        "Verify VAL == 2.\nNext: commit",
+        serde_json::to_string(&unittest_commit("verify b", "test_value")).expect("commit json"),
         vec![25.0, 26.0, 27.0, 28.0],
     );
     worker_b.queue_turn(
@@ -1548,7 +1533,7 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
 
     let deck_a = Arc::clone(&deck);
     let deck_b = Arc::clone(&deck);
-    let release_for_b = Arc::clone(&release_bash);
+    let release_for_b = Arc::clone(&release_check);
 
     let fut_a = async move {
         run_actor_scheduler_gym_episode(
@@ -1618,6 +1603,29 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
     assert_eq!(row_f32(3), vec![11.0, 12.0, 13.0, 14.0]);
     assert_eq!(row_f32(4), vec![15.0, 16.0, 17.0, 18.0]);
     assert_eq!(row_f32(5), vec![19.0, 20.0, 21.0, 22.0]);
+
+    // A pre-publication failure at the destination must leave a recoverable staged capture.
+    let recovery = tmp.path().join("recovery");
+    let staged = portia_lab::episode_staging_bundle_dir(&recovery, "retained");
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::copy(
+        shared_bundle_dir.join("states.safetensors"),
+        staged.join("states.safetensors"),
+    ).unwrap();
+    let bad_root = tmp.path().join("occupied");
+    std::fs::write(&bad_root, b"not a directory").unwrap();
+    let mut local_turns = receipt_b.turn_records.clone();
+    let mut publish = |root: &Path| {
+        portia_lab::finalize_and_merge_staged_episode_d1_bundle(
+            &staged, root, "retained", "task-b",
+            portia_core::exo::D1ExperimentArm::Stock, &[], &mut local_turns, Some(false),
+        )
+    };
+    assert!(publish(&bad_root).is_err());
+    assert_eq!(load_hydrated_d1_bundle(&staged).unwrap().0.len(), 3);
+    publish(&recovery).expect("recover and publish retained capture");
+    assert_eq!(load_hydrated_d1_bundle(&recovery).unwrap().0.len(), 3);
+    assert!(!staged.exists());
 
     // Verify `receipt.turn_records` AND `exo_turns` SQLite rows carry rebased global `visit41_anchor_id`s:
     assert_eq!(

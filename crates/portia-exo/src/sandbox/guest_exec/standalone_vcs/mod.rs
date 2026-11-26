@@ -152,54 +152,52 @@ pub(super) fn snapshot_and_export_local_jj(
         .load_at_head()
         .map_err(|e| format!("load_at_head: {e}"))?;
 
-    if let Ok(mut locked_ws) = ws.start_working_copy_mutation() {
-        let snap_opts = SnapshotOptions {
-            base_ignores,
-            progress: None,
-            start_tracking_matcher: matcher,
-            max_new_file_size: SNAPSHOT_MAX_NEW_FILE_BYTES,
-        };
-        if let Ok((new_tree_id, _stats)) = locked_ws.locked_wc().snapshot(&snap_opts).block_on() {
-            let wc_cid_opt = repo.view().get_wc_commit_id(&ws_name).cloned();
-            if let Some(wc_cid) = wc_cid_opt {
-                if let Ok(wc_commit) = repo.store().get_commit(&wc_cid) {
-                    if &new_tree_id != wc_commit.tree_id() {
-                        let mut tx = repo.start_transaction();
-                        if let Ok(rewritten) = tx
-                            .repo_mut()
-                            .rewrite_commit(&wc_commit)
-                            .set_tree_id(new_tree_id)
-                            .write()
-                        {
-                            let _ = tx
-                                .repo_mut()
-                                .set_wc_commit(ws_name, rewritten.id().clone());
-                            let _ = tx.repo_mut().rebase_descendants();
-                            if primary_canon.join(".git").exists() {
-                                let _ = jj_lib::git::export_refs(tx.repo_mut());
-                            }
-                            if let Ok(committed) = tx.commit("snapshot working copy") {
-                                repo = committed;
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = locked_ws.finish(repo.op_id().clone());
-        }
-    }
-
-    let ws_canon = ws_dir
-        .canonicalize()
-        .unwrap_or_else(|_| ws_dir.to_path_buf());
-    if ws_canon == primary_canon && primary_canon.join(".git").exists() {
+    let mut locked_ws = ws
+        .start_working_copy_mutation()
+        .map_err(|e| format!("lock working copy: {e}"))?;
+    let snap_opts = SnapshotOptions {
+        base_ignores,
+        progress: None,
+        start_tracking_matcher: matcher,
+        max_new_file_size: SNAPSHOT_MAX_NEW_FILE_BYTES,
+    };
+    let (new_tree_id, _) = locked_ws
+        .locked_wc()
+        .snapshot(&snap_opts)
+        .block_on()
+        .map_err(|e| format!("snapshot working copy: {e}"))?;
+    let wc_id = repo
+        .view()
+        .get_wc_commit_id(&ws_name)
+        .ok_or_else(|| format!("no working-copy commit for {}", ws_name.as_str()))?;
+    let wc = repo
+        .store()
+        .get_commit(wc_id)
+        .map_err(|e| format!("load working-copy commit: {e}"))?;
+    if &new_tree_id != wc.tree_id() {
         let mut tx = repo.start_transaction();
-        let _ = jj_lib::git::export_refs(tx.repo_mut());
-        // Drop `tx` without committing a synthetic `"export git refs"` operation when the
-        // working-copy tree is already clean so `.jj/repo/op_heads` stays pinned at the
-        // exact `TrackedTreeDigest.jj_op_id` recorded by `JjSandbox`.
+        let rewritten = tx
+            .repo_mut()
+            .rewrite_commit(&wc)
+            .set_tree_id(new_tree_id)
+            .write()
+            .map_err(|e| format!("rewrite working-copy commit: {e}"))?;
+        tx.repo_mut()
+            .set_wc_commit(ws_name, rewritten.id().clone())
+            .map_err(|e| format!("set working-copy commit: {e}"))?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .map_err(|e| format!("rebase working-copy descendants: {e}"))?;
+        if primary_canon.join(".git").exists() {
+            jj_lib::git::export_refs(tx.repo_mut()).map_err(|e| format!("export Git refs: {e}"))?;
+        }
+        repo = tx
+            .commit("snapshot working copy")
+            .map_err(|e| format!("commit working copy: {e}"))?;
     }
-
+    locked_ws
+        .finish(repo.op_id().clone())
+        .map_err(|e| format!("finish working copy: {e}"))?;
     Ok(repo)
 }
 

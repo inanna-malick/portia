@@ -19,6 +19,7 @@ from inkling_lab import (
     PORTIA_INKLING_SKELETON_SCHEMA_V1,
     audit_deepswe_113_firewall,
     build_canonical_10_habitat_prompts,
+    extract_deepswe_repo_slug,
     extract_inkling_skeleton,
     load_inkling_skeleton,
     run_hippocratic_preflight,
@@ -116,6 +117,10 @@ class SkeletonAndHippocraticSuite(unittest.TestCase):
 
     def test_deepswe_113_firewall_exhaustively_blocks_all_113_tasks_and_all_repo_slugs(self) -> None:
         self.assertEqual(len(ALL_DEEPSWE_113_TASK_IDS), 113)
+        self.assertEqual(extract_deepswe_repo_slug("go-git-worktree-merge-conflicts"), "go-git")
+        self.assertEqual(set(ALL_DEEPSWE_REPO_SLUGS), {
+            extract_deepswe_repo_slug(task_id) for task_id in ALL_DEEPSWE_113_TASK_IDS
+        })
         suite = build_canonical_10_habitat_prompts(prompts_per_habitat=3)
         self.assertEqual(tuple(suite.keys()), CANONICAL_10_HABITAT_NAMES)
         self.assertTrue(

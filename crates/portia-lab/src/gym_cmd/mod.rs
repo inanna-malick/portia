@@ -18,13 +18,14 @@ pub use forensics::{build_gym_forensic_packet, GymEpisodeForensicPacket};
 pub use manifest::{
     compute_dev_split_sha256, compute_tests_dir_sha16, import_deepswe_manifest,
     load_gym_manifest_json, resolve_deepswe_task_tests_dir, AgentVisibleTaskSpec,
-    DeepSweTaskManifest, DeepSweTaskSpec, GymSuiteFilter, HeldOutVerifierSpec, CANARY_5_TASK_IDS,
-    DEEPSWE_MANIFEST_SCHEMA_VERSION, FROZEN_DEEPSWE_DEV30_SHA256,
+    DeepSweTaskManifest, DeepSweTaskSpec, GymSuiteFilter, HeldOutVerifierSpec,
+    DEEPSWE_MANIFEST_SCHEMA_VERSION,
 };
 pub use partition::{
-    canonical_deepswe_113_vault, classify_repo_ecosystem, extract_repo_slug,
-    partition_tasks_leave_repo_out, rewrite_prompt_git_to_jj, RepoDisjointVaultPartition,
-    RepoEcosystem, ALL_DEEPSWE_113_TASK_IDS, DEFAULT_VAULT_SPLIT_SEED, EXO_JJ_WORKSPACE_GUIDANCE,
+    all_deepswe_113_task_ids, canary_5_task_ids, canonical_deepswe_113_vault,
+    classify_repo_ecosystem, extract_repo_slug, frozen_deepswe_dev30_sha256,
+    partition_tasks_leave_repo_out, RepoDisjointVaultPartition,
+    RepoEcosystem, DEFAULT_VAULT_SPLIT_SEED,
     LEAVE_REPO_OUT_FOLD_COUNT,
 };
 pub use trace_deck::{
@@ -803,8 +804,29 @@ where
     P: GuestExecPort,
     W: WorkerTransport + ?Sized,
 {
-    let rewritten_goal = rewrite_prompt_git_to_jj(&task.user_prompt);
     let base_rev = sandbox.base_git_rev().to_string();
+
+    let episode_staging_dir = if let Some(root) = &cfg.capture_bundle_dir {
+        let stage = episode_staging_bundle_dir(root, episode_id);
+        let parent = root.join(".episodes_staging");
+        loop {
+            std::fs::create_dir_all(&parent)?;
+            match std::fs::create_dir(&stage) {
+                Ok(()) => break,
+                // The last concurrent merge may have removed the empty parent.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(std::io::Error::new(
+                        err.kind(),
+                        format!("cannot acquire episode capture {}: {err}", stage.display()),
+                    ).into());
+                }
+            }
+        }
+        Some(stage)
+    } else {
+        None
+    };
 
     if let Some(deck) = trace_deck {
         deck.begin_episode(&ExoEpisodeRow {
@@ -822,23 +844,6 @@ where
         })
         .await?;
     }
-
-    let episode_staging_dir = match cfg.capture_bundle_dir.as_deref() {
-        Some(root_bdir) => {
-            let stage_dir = episode_staging_bundle_dir(root_bdir, episode_id);
-            if stage_dir.exists() {
-                let _ = std::fs::remove_dir_all(&stage_dir);
-            }
-            std::fs::create_dir_all(&stage_dir)?;
-            Some(stage_dir)
-        }
-        None => None,
-    };
-    let mut stage_cleanup_guard = scopeguard::guard(episode_staging_dir.clone(), |opt_dir| {
-        if let Some(dir) = opt_dir {
-            cleanup_episode_staging_bundle_dir(&dir);
-        }
-    });
 
     let max_total_turns = u32::try_from(cfg.max_turns.max(1)).unwrap_or(u32::MAX);
     let sched_cfg = ActorSchedulerConfig {
@@ -860,7 +865,7 @@ where
     let mut scheduler = match ActorScheduler::boot_root(
         worker,
         sandbox,
-        &rewritten_goal,
+        &task.user_prompt,
         cfg.effort,
         sched_cfg.clone(),
         cfg.seed,
@@ -955,27 +960,22 @@ where
         return Err(err);
     }
 
-    if let (Some(stage_dir), Some(root_bdir)) =
-        (episode_staging_dir.as_deref(), cfg.capture_bundle_dir.as_deref())
-    {
-        if exec_opts.defer_staged_bundle_merge {
-            *stage_cleanup_guard = None;
-        } else {
-            let (_merged_paths, id_remap) = finalize_and_merge_staged_episode_d1_bundle(
-                stage_dir,
-                root_bdir,
-                episode_id,
-                &task.task_id,
-                cfg.arm,
-                &[ExoAnchorKind::CotEndHandoff],
-                &mut receipt.turn_records,
-                None,
-            )?;
-            *stage_cleanup_guard = None;
-            if let Some(deck) = trace_deck {
-                deck.remap_episode_visit41_anchor_ids(episode_id, &id_remap)
-                    .await?;
-            }
+    if let (Some(stage_dir), Some(root_bdir)) = (
+        episode_staging_dir.as_deref().filter(|_| !exec_opts.defer_staged_bundle_merge),
+        cfg.capture_bundle_dir.as_deref(),
+    ) {
+        let (_merged_paths, id_remap) = finalize_and_merge_staged_episode_d1_bundle(
+            stage_dir,
+            root_bdir,
+            episode_id,
+            &task.task_id,
+            cfg.arm,
+            &[ExoAnchorKind::CotEndHandoff],
+            &mut receipt.turn_records,
+            None,
+        )?;
+        if let Some(deck) = trace_deck {
+            deck.remap_episode_visit41_anchor_ids(episode_id, &id_remap).await?;
         }
     }
 
@@ -983,7 +983,7 @@ where
 }
 
 /// Drive a multi-actor `Exo` coding episode via [`ActorScheduler`] over any [`GuestExecPort`] and
-/// [`WorkerTransport`], rewriting trailing Git instructions to `jj` and streaming every turn to
+/// [`WorkerTransport`], passing the task prompt verbatim and streaming every turn to
 /// `turns_stream.jsonl` + SQLite (`exo_episodes`, `exo_turns`).
 pub async fn run_actor_scheduler_gym_episode<P, W>(
     worker: &mut W,
@@ -1094,13 +1094,6 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         .capture_bundle_dir
         .as_deref()
         .map(|root| episode_staging_bundle_dir(root, &episode_id));
-    let mut outer_stage_cleanup_guard =
-        scopeguard::guard(episode_staging_dir.clone(), |opt_dir| {
-            if let Some(dir) = opt_dir {
-                cleanup_episode_staging_bundle_dir(&dir);
-            }
-        });
-
     let cpus_str = agent_spec.cpus.max(1).to_string();
     let mem_str = format!("{}m", agent_spec.memory_mb.max(256));
     let eff_sweep_id = cfg
@@ -1477,7 +1470,6 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             &mut receipt.turn_records,
             episode_passed,
         )?;
-        *outer_stage_cleanup_guard = None;
         if let Some(deck) = trace_deck {
             deck.remap_episode_visit41_anchor_ids(&episode_id, &id_remap)
                 .await?;
@@ -1492,9 +1484,8 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         verifier_receipt,
         visit48_sidecar_path,
     );
+    packet.episode_id = Some(episode_id);
     packet.initial_root_episode_state = Some(receipt.initial_root_episode_state);
-    packet.replay_tape = Some(receipt.root_replay_tape.clone());
-    packet.root_replay_tape = Some(receipt.root_replay_tape);
     packet.episode_replay_tapes = receipt.episode_replay_tapes;
     packet.actor_turn_records = receipt.turn_records;
     packet.sibling_mining = sibling_mining;

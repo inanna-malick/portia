@@ -43,7 +43,8 @@ pub struct TurnRecordNode {
     pub retained_thinking_md: Option<String>,
     #[serde(default)]
     pub raw_payload: String,
-    pub call: ExoToolCall,
+    /// Absent when the worker selected a channel but its invocation could not be decoded.
+    pub call: Option<ExoToolCall>,
     pub action_wire_text: String,
     pub action_tokens: FramedWireTokens,
     pub action_bank: CartridgeBank,

@@ -1650,11 +1650,6 @@ where
     .await
 }
 
-fn anchors_parquet_write_lock() -> &'static std::sync::Mutex<()> {
-    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
-}
-
 /// Resolve the isolated per-episode `D1` staging directory `<root_bundle_dir>/.episodes_staging/<sanitized_episode_id>`
 /// used by `portia-lab gym` so concurrent `--jobs >= 2` workers never interleave `states.safetensors`
 /// rows ahead of `anchors.parquet`.
@@ -1691,8 +1686,7 @@ pub fn cleanup_episode_staging_bundle_dir(staging_dir: &Path) {
 }
 
 /// Finalize a per-episode staged `D1` bundle (`truncating any orphaned trailing state rows from a
-/// timed-out turn`, flushing `anchors.parquet` + `h0_pass`, acquiring the process-wide `D1` write
-/// mutex, atomically merging & rebasing `(anchors, states, expert_fires, attn_spans)` into
+/// timed-out turn`, flushing `anchors.parquet` + `h0_pass`, atomically merging and rebasing `(anchors, states, expert_fires, attn_spans)` into
 /// `root_bundle_dir`, rebasing `turn_records[*].visit41_anchor_id` in-place, and removing
 /// `staging_dir`).
 #[allow(clippy::too_many_arguments)]
@@ -1747,19 +1741,14 @@ pub fn finalize_and_merge_staged_episode_d1_bundle(
     }
 
     let root_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(root_bundle_dir);
-    let merge_res = {
-        let _guard = anchors_parquet_write_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (merged_paths, id_remap) =
         merge_episode_d1_bundle_into_root(staging_dir, root_bundle_dir).map_err(|e| {
             GymError::ParquetBundleWrite {
                 path: root_paths.anchors_parquet.display().to_string(),
-                detail: e.to_string(),
+                detail: format!("{e}; retained episode capture at {}", staging_dir.display()),
             }
-        })
-    };
+        })?;
     cleanup_episode_staging_bundle_dir(staging_dir);
-    let (merged_paths, id_remap) = merge_res?;
 
     for rec in turn_records.iter_mut() {
         if let Some(local_aid) = rec.visit41_anchor_id {
@@ -1786,10 +1775,6 @@ pub fn append_d1_bundle_rows_json(
         }
     })?;
 
-    let _guard = anchors_parquet_write_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
     append_or_upsert_d1_bundle(bundle_dir, &req).map_err(|e| GymError::ParquetBundleWrite {
         path: bundle.anchors_parquet.display().to_string(),
         detail: e.to_string(),
@@ -1808,10 +1793,6 @@ pub fn backfill_episode_h0_pass_parquet(
     if !bundle.anchors_parquet.is_file() {
         return Ok(0);
     }
-
-    let _guard = anchors_parquet_write_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     backfill_d1_h0_pass_parquet(bundle_dir, task_id, run_id, h0_pass).map_err(|e| {
         GymError::ParquetBundleWrite {
@@ -2340,10 +2321,6 @@ pub fn append_mined_siblings_to_phenomenon_vault(
         detail: e.to_string(),
     })?;
     req.states = Some(incoming_states);
-
-    let _guard = anchors_parquet_write_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     append_or_upsert_d1_bundle(vault_dir, &req).map_err(|e| GymError::ParquetBundleWrite {
         path: read_paths.anchors_parquet.display().to_string(),

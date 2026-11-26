@@ -6,10 +6,7 @@ use super::{
     SessionAccessMode, WorktreePosture,
 };
 use crate::error::HarnessInternalError;
-use crate::types::{
-    is_explicit_bash_verification_cmd, is_explicit_python_verification_source, ExoToolCall,
-    ExoToolOutcome,
-};
+use crate::types::{ExoToolCall, ExoToolOutcome};
 use portia_core::exo::ExoChannel;
 
 /// Compute the admissible [`ExoChannel`] opcodes for `state`:
@@ -104,8 +101,6 @@ pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
 fn apply_shell_or_python_completion(
     mut state: ExoEpistemicState,
     channel: ExoChannel,
-    is_verification_cmd: bool,
-    exit_ok: bool,
     tracked_tree_mutated_during_cmd: bool,
     tracked_diff_nonempty_vs_base: bool,
 ) -> Result<ExoEpistemicState, HarnessInternalError> {
@@ -118,49 +113,13 @@ fn apply_shell_or_python_completion(
             ),
         });
     }
-    if !tracked_diff_nonempty_vs_base {
-        state.posture = WorktreePosture::Clean;
-        if is_verification_cmd {
-            if exit_ok {
-                state.consecutive_check_failures = 0;
-            } else {
-                state.consecutive_check_failures =
-                    state.consecutive_check_failures.saturating_add(1);
-            }
-        }
-    } else if tracked_tree_mutated_during_cmd {
-        if is_verification_cmd {
-            state.posture = if exit_ok {
-                WorktreePosture::DirtyUnverified
-            } else {
-                WorktreePosture::DirtyCheckFailed
-            };
-            if exit_ok {
-                state.consecutive_check_failures = 0;
-            } else {
-                state.consecutive_check_failures =
-                    state.consecutive_check_failures.saturating_add(1);
-            }
-        } else {
-            state.posture = WorktreePosture::DirtyUnverified;
-        }
-    } else if is_verification_cmd {
-        state.posture = if exit_ok {
-            WorktreePosture::VerifiedDiff
-        } else {
-            WorktreePosture::DirtyCheckFailed
-        };
-        if exit_ok {
-            state.consecutive_check_failures = 0;
-        } else {
-            state.consecutive_check_failures = state.consecutive_check_failures.saturating_add(1);
-        }
-    } else if state.posture == WorktreePosture::Clean {
-        state.posture = WorktreePosture::DirtyUnverified;
-    }
-
     if tracked_tree_mutated_during_cmd {
         state.mutation_epoch = state.mutation_epoch.saturating_add(1);
+        state.posture = if tracked_diff_nonempty_vs_base {
+            WorktreePosture::DirtyUnverified
+        } else {
+            WorktreePosture::Clean
+        };
     }
     state.turns_elapsed = state.turns_elapsed.saturating_add(1);
     state.collapsible_turns = state.collapsible_turns.saturating_add(1);
@@ -208,50 +167,20 @@ pub fn advance(
             Ok(state)
         }
         ExoTransitionEvent::BashCompleted {
-            exit_ok,
             tracked_tree_mutated_during_cmd,
             tracked_diff_nonempty_vs_base,
         } => apply_shell_or_python_completion(
             state,
             ExoChannel::Bash,
-            true,
-            *exit_ok,
-            *tracked_tree_mutated_during_cmd,
-            *tracked_diff_nonempty_vs_base,
-        ),
-        ExoTransitionEvent::ExploratoryBashCompleted {
-            exit_ok,
-            tracked_tree_mutated_during_cmd,
-            tracked_diff_nonempty_vs_base,
-        } => apply_shell_or_python_completion(
-            state,
-            ExoChannel::Bash,
-            false,
-            *exit_ok,
             *tracked_tree_mutated_during_cmd,
             *tracked_diff_nonempty_vs_base,
         ),
         ExoTransitionEvent::PythonCompleted {
-            exit_ok,
             tracked_tree_mutated_during_cmd,
             tracked_diff_nonempty_vs_base,
         } => apply_shell_or_python_completion(
             state,
             ExoChannel::Python,
-            true,
-            *exit_ok,
-            *tracked_tree_mutated_during_cmd,
-            *tracked_diff_nonempty_vs_base,
-        ),
-        ExoTransitionEvent::ExploratoryPythonCompleted {
-            exit_ok,
-            tracked_tree_mutated_during_cmd,
-            tracked_diff_nonempty_vs_base,
-        } => apply_shell_or_python_completion(
-            state,
-            ExoChannel::Python,
-            false,
-            *exit_ok,
             *tracked_tree_mutated_during_cmd,
             *tracked_diff_nonempty_vs_base,
         ),
@@ -320,9 +249,7 @@ pub fn advance(
             }
             if matches!(
                 restored_posture,
-                WorktreePosture::DirtyUnverified
-                    | WorktreePosture::DirtyCheckFailed
-                    | WorktreePosture::IntegrationUnverified
+                WorktreePosture::DirtyCheckFailed | WorktreePosture::IntegrationUnverified
             ) {
                 return Err(HarnessInternalError::InvalidStateTransition {
                     detail: format!(
@@ -424,20 +351,14 @@ pub fn advance(
                 state.consecutive_folds = 0;
             }
             state.pending_kv_rollback = false;
-            if matches!(
-                channel,
-                ExoChannel::Commit | ExoChannel::Bash | ExoChannel::Python
-            ) {
+            if *channel == ExoChannel::Commit {
                 state.consecutive_check_failures =
                     state.consecutive_check_failures.saturating_add(1);
             }
             // Clean-posture preservation: `Clean` (and `ReadOnly`) never transitions to `Dirty*` on error.
             if state.access_mode == SessionAccessMode::ReadWrite
                 && state.posture != WorktreePosture::Clean
-                && matches!(
-                    channel,
-                    ExoChannel::Commit | ExoChannel::Bash | ExoChannel::Python
-                )
+                && *channel == ExoChannel::Commit
             {
                 state.posture = WorktreePosture::DirtyCheckFailed;
             }
@@ -447,9 +368,7 @@ pub fn advance(
 }
 
 /// Convert a parsed [`ExoToolCall`] (or `None` when payload parsing bounced) and its execution
-/// [`ExoToolOutcome`] into the canonical [`ExoTransitionEvent`], gating `Bash` and `Python`
-/// strictly behind [`is_explicit_bash_verification_cmd`] and
-/// [`is_explicit_python_verification_source`].
+/// [`ExoToolOutcome`] into the canonical [`ExoTransitionEvent`].
 #[must_use]
 pub fn outcome_to_transition_event(
     call: Option<&ExoToolCall>,
@@ -478,39 +397,20 @@ pub fn outcome_to_transition_event(
             ExoToolCall::Edit(_) => ExoTransitionEvent::EditApplied {
                 tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
             },
-            ExoToolCall::Bash(req) => {
-                if is_explicit_bash_verification_cmd(&req.cmd) {
-                    ExoTransitionEvent::BashCompleted {
-                        exit_ok: outcome.command_succeeded(),
-                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                    }
-                } else {
-                    ExoTransitionEvent::ExploratoryBashCompleted {
-                        exit_ok: outcome.command_succeeded(),
-                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                    }
-                }
-            }
-            ExoToolCall::Python(req) => {
-                if is_explicit_python_verification_source(&req.source) {
-                    ExoTransitionEvent::PythonCompleted {
-                        exit_ok: outcome.command_succeeded(),
-                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                    }
-                } else {
-                    ExoTransitionEvent::ExploratoryPythonCompleted {
-                        exit_ok: outcome.command_succeeded(),
-                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                    }
-                }
-            }
+            ExoToolCall::Bash(_) => ExoTransitionEvent::BashCompleted {
+                tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+            },
+            ExoToolCall::Python(_) => ExoTransitionEvent::PythonCompleted {
+                tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+            },
             ExoToolCall::Fold(_) => ExoTransitionEvent::FoldCompleted {
                 remaining_collapsible_turns: collapsible_turns,
             },
+            ExoToolCall::Commit(_) if !*verification_passed => {
+                ExoTransitionEvent::ModelVisibleError { channel: ExoChannel::Commit }
+            }
             ExoToolCall::Commit(_) => ExoTransitionEvent::CommitSealed {
                 tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
                 sealed_checkpoints_available: sealed_checkpoints,

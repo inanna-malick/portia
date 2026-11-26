@@ -61,7 +61,7 @@ enum EpisodePhase<P: WireProtocol = QwenChatMlProtocol> {
 pub struct EpisodeMachine<Obs, P: WireProtocol = QwenChatMlProtocol> {
     config: EpisodeConfig,
     phase: EpisodePhase<P>,
-    cycles: TurnCycleDetector<P::ModeId>,
+    cycles: TurnCycleDetector,
     events: Vec<SessionEvent<Obs, P>>,
     spans: Vec<EpisodeWireSpan>,
     state_version_before: Option<u64>,
@@ -98,10 +98,6 @@ impl<Obs: EpisodeObservation<P>, P: WireProtocol> EpisodeMachine<Obs, P> {
         self.config.max_turns = max_turns.max(1);
     }
     #[must_use]
-    pub const fn cycle_detector(&self) -> &TurnCycleDetector<P::ModeId> {
-        &self.cycles
-    }
-    #[must_use]
     pub const fn is_awaiting_ask(&self) -> bool {
         matches!(self.phase, EpisodePhase::SuspendedAsk { .. })
     }
@@ -111,6 +107,11 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
     #[must_use]
     pub fn new(user_prompt: impl Into<String>, config: EpisodeConfig) -> Self {
         Self::new_for_protocol(user_prompt, config)
+    }
+
+    #[must_use]
+    pub const fn cycle_detector(&self) -> &TurnCycleDetector {
+        &self.cycles
     }
 
     /// Calibration harvester entry point delegating to [`drive_teacher_forced_or_on_policy_capture_turn`].

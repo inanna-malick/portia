@@ -12,7 +12,7 @@ use crate::flight_cmd::{
 use crate::gym_cmd::{
     cleanup_episode_kv_slots, load_gym_manifest_json, preflight_gym_containers,
     reset_container_workspace_to_base_rev, reset_local_git_workspace_to_base_rev,
-    resolve_and_verify_exo_static_bins_dir, resolve_plain_bpe_encoder, rewrite_prompt_git_to_jj,
+    resolve_and_verify_exo_static_bins_dir, resolve_plain_bpe_encoder,
     GymError, GymSuiteFilter, DEFAULT_VAULT_SPLIT_SEED,
 };
 use crate::worker_pool::run_on_lab_runtime;
@@ -600,7 +600,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     agent_spec.base_commit = Some(resolved_base.clone());
                     let mut task_with_rev = task;
                     task_with_rev.base_git_rev = Some(resolved_base);
-                    let goal_md = rewrite_prompt_git_to_jj(&agent_spec.user_prompt);
+                    let goal_md = agent_spec.user_prompt;
                     let target = FlightTargetSpec::DeepSweContainer {
                         manifest_json: Some(manifest_path),
                         task: task_with_rev,
@@ -1027,7 +1027,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     "patch_receipt": pkt.patch_receipt,
                     "verifier_receipt": pkt.verifier_receipt,
                     "visit48_sidecar_path": pkt.visit48_sidecar_path,
-                    "replay_tape_events": pkt.replay_tape.as_ref().map_or(0, |t| t.0.len()),
+                    "replay_tape_events": pkt.root_tape().map_or(0, |t| t.0.len()),
                     "forensic_packet_json": eff_out_json,
                 }))?
             );

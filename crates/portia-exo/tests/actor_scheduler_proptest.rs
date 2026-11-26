@@ -907,7 +907,32 @@ fn assert_live_slots_match_dom<P: portia_exo::sandbox::GuestExecPort>(
 }
 
 fn init_git_repo(root: &Path, files: &[(&str, &str)]) {
+    init_git_repo_with_checks(root, files, &[]);
+}
+
+fn init_git_repo_with_checks(root: &Path, files: &[(&str, &str)], checks: &[(&str, &str)]) {
     std::fs::create_dir_all(root).expect("mkdir repo");
+    let mut suite = String::from(
+        r#"import ast
+import unittest
+from pathlib import Path
+
+class Checks(unittest.TestCase):
+    def test_source_syntax(self):
+        sources = sorted(Path("src").rglob("*.py"))
+        self.assertTrue(sources)
+        for path in sources:
+            ast.parse(path.read_text(), filename=str(path))
+
+"#,
+    );
+    for (name, body) in checks {
+        suite.push_str(&format!("    def test_{name}(self):\n"));
+        for line in body.lines() {
+            suite.push_str(&format!("        {line}\n"));
+        }
+    }
+    std::fs::write(root.join("test_workspace.py"), suite).expect("write verification tests");
     for (rel, content) in files {
         let full = root.join(rel);
         if let Some(p) = full.parent() {
@@ -989,12 +1014,12 @@ fn subtask(
     }
 }
 
-fn commit_true(msg: &str) -> CommitRequest {
+fn commit_check(msg: &str, check: &str) -> CommitRequest {
     CommitRequest {
         message: msg.to_string(),
         verify_cmd: NonEmptyVec::from_head_tail(
             "python3".to_string(),
-            ["-c".to_string(), "assert True".to_string()],
+            ["-m".into(), "unittest".into(), format!("test_workspace.Checks.test_{check}")],
         ),
     }
 }
@@ -1012,12 +1037,17 @@ fn msg_parent_req(intent: &str, blocking: bool) -> MsgParentRequest {
 async fn double_blind_octo_merge_reviewer_dirty_check_fail_and_kv_slot_prefix_guard() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
-    init_git_repo(
+    init_git_repo_with_checks(
         &repo,
         &[
             ("src/__init__.py", ""),
             ("src/api.py", "def weighted_sum(items: list[int]) -> int:\n    return 0\n"),
             ("tests/__init__.py", ""),
+        ],
+        &[
+            ("integrated", "from tests.test_api import run_assertions; run_assertions()"),
+            ("impl_is_blind", "import pathlib, src.api\nassert not pathlib.Path('tests/test_api.py').exists()\nassert src.api.weighted_sum([0, 5]) == 5"),
+            ("spec_is_blind", "import py_compile, src.api\npy_compile.compile('tests/test_api.py', doraise=True)\ntry:\n    src.api.weighted_sum([1])\n    raise AssertionError('not blind')\nexcept NotImplementedError:\n    pass"),
         ],
     );
     let sandbox =
@@ -1043,13 +1073,7 @@ async fn double_blind_octo_merge_reviewer_dirty_check_fail_and_kv_slot_prefix_gu
     worker.push_json(
         "root",
         ExoChannel::Commit,
-        &CommitRequest {
-            message: "@scaffold contract".to_string(),
-            verify_cmd: NonEmptyVec::from_head_tail(
-                "python3".to_string(),
-                ["-m".into(), "py_compile".into(), "src/api.py".into()],
-            ),
-        },
+        &commit_check("@scaffold contract", "source_syntax"),
     );
     worker.push_json(
         "root",
@@ -1072,16 +1096,12 @@ async fn double_blind_octo_merge_reviewer_dirty_check_fail_and_kv_slot_prefix_gu
             "from src.api import weighted_sum\ndef run_assertions():\n    assert weighted_sum([]) == 0\n    assert weighted_sum([2, 3, 5]) == 23\n",
         ),
     );
-    worker.push_text(
-        "tests/spec",
-        ExoChannel::Python,
-        "import py_compile, src.api\npy_compile.compile('tests/test_api.py', doraise=True)\ntry:\n    src.api.weighted_sum([1])\n    raise AssertionError('not blind')\nexcept NotImplementedError:\n    pass\n",
-    );
+    worker.push_json("tests/spec", ExoChannel::Commit, &commit_check("spec_is_blind", "spec_is_blind"));
     worker.push_json("tests/spec", ExoChannel::Respond, &respond_ok("spec ready", &["tests/test_api.py"]));
 
-    // Intentionally leave off-by-one (`i * x`) so `Reviewer` catches it via `DirtyCheckFailed`!
+    // The reviewer sees a failing merged test for the off-by-one implementation.
     worker.push_json("impl/api", ExoChannel::Edit, &single_edit("src/api.py", "    raise NotImplementedError", "    return sum(i * x for i, x in enumerate(items))"));
-    worker.push_text("impl/api", ExoChannel::Python, "import pathlib, src.api\nassert not pathlib.Path('tests/test_api.py').exists()\nassert src.api.weighted_sum([0, 5]) == 5\n");
+    worker.push_json("impl/api", ExoChannel::Commit, &commit_check("impl_is_blind", "impl_is_blind"));
     worker.push_json("impl/api", ExoChannel::Respond, &respond_ok("impl v1", &["src/api.py"]));
 
     worker.push_json(
@@ -1100,7 +1120,7 @@ async fn double_blind_octo_merge_reviewer_dirty_check_fail_and_kv_slot_prefix_gu
     worker.push_json("review/audit", ExoChannel::Respond, &respond_ok("caught off-by-one", &[]));
 
     worker.push_json("root", ExoChannel::Edit, &single_edit("src/api.py", "    return sum(i * x for i, x in enumerate(items))", "    return sum((i + 1) * x for i, x in enumerate(items))"));
-    worker.push_json("root", ExoChannel::Bash, &run_merged_cmd);
+    worker.push_json("root", ExoChannel::Commit, &commit_check("verify merge", "integrated"));
     worker.push_json("root", ExoChannel::Respond, &respond_ok("fixed and verified", &["src/api.py", "tests/test_api.py"]));
 
     let mut scheduler = ActorScheduler::boot_root(
@@ -1176,7 +1196,7 @@ async fn double_blind_octo_merge_reviewer_dirty_check_fail_and_kv_slot_prefix_gu
 async fn cached_clone_boot_trim_d3_d4_d5_d6_and_blocking_msg_parent_budget_auto_resume() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
-    init_git_repo(
+    init_git_repo_with_checks(
         &repo,
         &[
             ("src/__init__.py", ""),
@@ -1184,6 +1204,12 @@ async fn cached_clone_boot_trim_d3_d4_d5_d6_and_blocking_msg_parent_budget_auto_
             ("src/extra.py", "BONUS = 0\n"),
             ("tests/__init__.py", ""),
             ("docs/notes.md", "# Notes\n"),
+        ],
+        &[
+            ("integrated", "from tests.test_core import check; check()"),
+            ("docs_ready", "assert 'Ready.' in open('docs/notes.md').read()"),
+            ("implementation", "from src.core import triple; assert triple(7) == 23"),
+            ("spec_syntax", "import py_compile; py_compile.compile('tests/test_core.py', doraise=True)"),
         ],
     );
     let sandbox = JjSandbox::init_or_attach(
@@ -1198,7 +1224,7 @@ async fn cached_clone_boot_trim_d3_d4_d5_d6_and_blocking_msg_parent_budget_auto_
     let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
     worker.push_json("root", ExoChannel::Edit, &single_edit("docs/notes.md", "# Notes", "# Notes\nInit."));
     worker.push_text("root", ExoChannel::Fold, "ctx.keep_goal().h2(\"Setup\", \"notes initialized\").keep_last_turns(0).build()");
-    worker.push_json("root", ExoChannel::Commit, &commit_true("@scaffold notes"));
+    worker.push_json("root", ExoChannel::Commit, &commit_check("@scaffold notes", "source_syntax"));
     worker.push_json("root", ExoChannel::Read, &read_span("src/core.py", 1, 5));
     worker.push_json(
         "root",
@@ -1229,7 +1255,7 @@ async fn cached_clone_boot_trim_d3_d4_d5_d6_and_blocking_msg_parent_budget_auto_
         },
     );
 
-    worker.push_text("tests/spec", ExoChannel::Python, "import py_compile; py_compile.compile('tests/test_core.py', doraise=True)\n");
+    worker.push_json("tests/spec", ExoChannel::Commit, &commit_check("spec_syntax", "spec_syntax"));
     worker.push_json("tests/spec", ExoChannel::Respond, &respond_ok("spec done", &["tests/test_core.py"]));
 
     worker.push_json(
@@ -1242,7 +1268,7 @@ async fn cached_clone_boot_trim_d3_d4_d5_d6_and_blocking_msg_parent_budget_auto_
             ),
         },
     );
-    worker.push_text("impl/core", ExoChannel::Python, "from src.core import triple; assert triple(7) == 23\n");
+    worker.push_json("impl/core", ExoChannel::Commit, &commit_check("implementation", "implementation"));
     worker.push_json("impl/core", ExoChannel::Respond, &respond_ok("impl done", &["src/core.py", "src/extra.py"]));
 
     // Woken supervisor auto-resume when parent burns all `supervisor_awake_turn_budget` (6) turns without `MsgSubagent`:
@@ -1250,10 +1276,10 @@ async fn cached_clone_boot_trim_d3_d4_d5_d6_and_blocking_msg_parent_budget_auto_
     for hi in 1..=6 {
         worker.push_json("root", ExoChannel::Read, &read_span("docs/notes.md", 1, hi));
     }
-    worker.push_text("coord/aux", ExoChannel::Python, "assert 'Ready.' in open('docs/notes.md').read()\n");
+    worker.push_json("coord/aux", ExoChannel::Commit, &commit_check("docs_ready", "docs_ready"));
     worker.push_json("coord/aux", ExoChannel::Respond, &respond_ok("docs done", &["docs/notes.md"]));
 
-    worker.push_text("root", ExoChannel::Python, "from tests.test_core import check; check()\n");
+    worker.push_json("root", ExoChannel::Commit, &commit_check("integrated", "integrated"));
     worker.push_json("root", ExoChannel::Respond, &respond_ok("all merged", &["src/core.py", "src/extra.py", "tests/test_core.py", "docs/notes.md"]));
 
     let goal = "# Spec\n\n1. Implement `triple`.\n2. Add `tests/test_core.py`.\n3. Update `docs/notes.md`.\n";
@@ -1314,7 +1340,11 @@ async fn speculative_fork_deflated_siblings_safetensors_vault_and_escalate_casca
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     let vault_dir = tmp.path().join("vault");
-    init_git_repo(&repo, &[("src/sol.py", "ANS = 0\n")]);
+    init_git_repo_with_checks(&repo, &[("src/sol.py", "ANS = 0\n")],
+        &[
+            ("solution", "import src.sol; assert src.sol.ANS == 42"),
+        ],
+    );
     let sandbox = JjSandbox::init_or_attach(
         InProcessGuestPort::new(
             portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
@@ -1343,14 +1373,14 @@ async fn speculative_fork_deflated_siblings_safetensors_vault_and_escalate_casca
     for cand in ["cand/a", "cand/b", "cand/c"] {
         worker.push_json(cand, ExoChannel::Edit, &single_edit("src/sol.py", "ANS = 0", "ANS = 42"));
     }
-    worker.push_text("cand/a", ExoChannel::Python, "import src.sol; assert src.sol.ANS == 42\n");
+    worker.push_json("cand/a", ExoChannel::Commit, &commit_check("solution", "solution"));
     worker.push_json("cand/b", ExoChannel::Read, &read_span("src/sol.py", 1, 5));
     worker.push_json("cand/c", ExoChannel::Read, &read_span("src/sol.py", 1, 5));
     worker.push_json("cand/a", ExoChannel::Respond, &respond_ok("cand/a won", &["src/sol.py"]));
     worker.push_json("cand/b", ExoChannel::Read, &read_span("src/sol.py", 1, 5));
     worker.push_json("cand/c", ExoChannel::Read, &read_span("src/sol.py", 1, 5));
 
-    worker.push_text("root", ExoChannel::Python, "import src.sol; assert src.sol.ANS == 42\n");
+    worker.push_json("root", ExoChannel::Commit, &commit_check("solution", "solution"));
     worker.push_json("root", ExoChannel::Fork, &ForkRequest { kind: ExoForkKind::Helper, subtasks: NonEmptyVec::singleton(subtask("sub/coord", ExoRoleStance::Coordinator, ForkBootMode::DoorwayFresh, owned_prefixes(&["docs"]), "Docs.")) });
     worker.push_json("sub/coord", ExoChannel::Fork, &ForkRequest { kind: ExoForkKind::Helper, subtasks: NonEmptyVec::singleton(subtask("leaf", ExoRoleStance::Implementer, ForkBootMode::DoorwayFresh, owned_prefixes(&["docs"]), "Leaf.")) });
     worker.push_json("sub/coord/leaf", ExoChannel::MsgParent, &msg_parent_req("Blocked.", true));
@@ -1395,12 +1425,15 @@ async fn live_rewind_payload_truncated_context_pressure_and_octo_merge_conflict_
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     let notes_blob = "note line for pressure\n".repeat(300);
-    init_git_repo(
+    init_git_repo_with_checks(
         &repo,
         &[
             ("src/shared.py", "X = 0\n"),
             ("src/child.py", "Y = 1\n"),
             ("docs/notes.md", &notes_blob),
+        ],
+        &[
+            ("solution", "import src.shared; assert src.shared.X == 50"),
         ],
     );
     let sandbox = JjSandbox::init_or_attach(
@@ -1413,9 +1446,10 @@ async fn live_rewind_payload_truncated_context_pressure_and_octo_merge_conflict_
     .expect("init jj");
 
     let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
-    worker.push_turn("root", ScriptedTurn::truncated(ExoChannel::Edit, "{\"edits\":[{\"path\":\"src/shared.py\""));
+    let partial_edit = r#"{"edits":[{"path":"src/shared.py""#;
+    worker.push_turn("root", ScriptedTurn::truncated(ExoChannel::Edit, partial_edit));
     worker.push_json("root", ExoChannel::Edit, &single_edit("src/shared.py", "X = 0", "X = 10"));
-    worker.push_json("root", ExoChannel::Commit, &commit_true("checkpoint t2"));
+    worker.push_json("root", ExoChannel::Commit, &commit_check("checkpoint t2", "source_syntax"));
     worker.push_json("root", ExoChannel::Read, &read_span("docs/notes.md", 1, 300));
     worker.push_text("root", ExoChannel::Fold, "ctx.keep_goal().h2(\"Compacted\", \"sealed t2\").keep_last_turns(0).build()");
     worker.push_json("root", ExoChannel::Edit, &single_edit("src/shared.py", "X = 10", "X = 999"));
@@ -1429,19 +1463,19 @@ async fn live_rewind_payload_truncated_context_pressure_and_octo_merge_conflict_
         },
     );
     worker.push_json("impl/ch", ExoChannel::Edit, &single_edit("src/shared.py", "X = 10", "X = 20"));
-    worker.push_json("impl/ch", ExoChannel::Commit, &commit_true("child t1"));
+    worker.push_json("impl/ch", ExoChannel::Commit, &commit_check("child t1", "source_syntax"));
     worker.push_json("impl/ch", ExoChannel::Edit, &single_edit("src/child.py", "Y = 1", "Y = 888"));
     worker.push_json("impl/ch", ExoChannel::Rewind, &RewindRequest { to_turn: TurnId(1), lesson: "revert child.py".into() });
     worker.push_json("impl/ch", ExoChannel::MsgParent, &msg_parent_req("Ping parent.", false));
 
     worker.push_json("root", ExoChannel::Edit, &single_edit("src/shared.py", "X = 10", "X = 30"));
-    worker.push_json("root", ExoChannel::Commit, &commit_true("parent X = 30"));
+    worker.push_json("root", ExoChannel::Commit, &commit_check("parent X = 30", "source_syntax"));
     worker.push_json("root", ExoChannel::MsgSubagent, &MsgSubagentRequest { to: NonEmptyVec::singleton(ActorId::new("impl/ch").unwrap()), directive: "finish".into(), grant_paths: Vec::new() });
     worker.push_json("impl/ch", ExoChannel::Respond, &respond_ok("child X = 20", &["src/shared.py"]));
 
     worker.push_text("root", ExoChannel::Fold, "ctx.keep_goal().h2(\"Merge\", \"resolving conflict\").keep_last_turns(0).build()");
     worker.push_json("root", ExoChannel::Edit, &single_edit("src/shared.py", "X = 30", "X = 50"));
-    worker.push_text("root", ExoChannel::Python, "import src.shared; assert src.shared.X == 50\n");
+    worker.push_json("root", ExoChannel::Commit, &commit_check("solution", "solution"));
     worker.push_json("root", ExoChannel::Respond, &respond_ok("resolved X = 50", &["src/shared.py"]));
 
     let soft_threshold =
@@ -1463,6 +1497,23 @@ async fn live_rewind_payload_truncated_context_pressure_and_octo_merge_conflict_
     )
     .await
     .expect("boot_root");
+
+    scheduler.step_next_turn(&mut worker).await.expect("truncated edit");
+    let root_tree = &scheduler.node(scheduler.root_id()).unwrap().episode.context_tree;
+    let portia_exo::ContextNode::TurnRecord(record) =
+        &root_tree.children.last().expect("first tool observation").label
+    else {
+        panic!("expected a turn for the truncated edit");
+    };
+    assert_eq!(record.raw_payload, partial_edit);
+    assert!(record.call.is_none());
+    assert!(matches!(
+        &record.outcome,
+        portia_exo::ExoToolOutcome::ModelError {
+            channel: ExoChannel::Edit,
+            error: portia_exo::ModelVisibleToolError::PayloadTruncated { .. },
+        }
+    ));
 
     let mut saw_hard_fold = false;
     while !scheduler.is_root_terminal() {
@@ -1613,7 +1664,7 @@ async fn hf_plain_bpe_encoder_maintains_exact_worker_kv_fold_and_rewind_parity()
         "root",
         ScriptedTurn::json(
             ExoChannel::Commit,
-            &commit_true("seal 42"),
+            &commit_check("seal 42", "source_syntax"),
         ),
     );
     worker.push_turn(
@@ -1782,12 +1833,12 @@ proptest! {
                             .await
                             .expect("TruncatedEdit");
                     }
-                    SchedPropOp::CommitA if legal.contains(ExoChannel::Commit) => {
+                    SchedPropOp::CommitA if legal.contains(ExoChannel::Commit) && cur_val != 0 => {
                         worker.push_turn(
                             "root",
                             ScriptedTurn::json(
                                 ExoChannel::Commit,
-                                &commit_true(&format!("seal {turn_idx}")),
+                                &commit_check(&format!("seal {turn_idx}"), "source_syntax"),
                             ),
                         );
                         scheduler.step_next_turn(&mut worker).await.expect("Commit");
@@ -1915,15 +1966,19 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
     //   2. `Plate 24B` empty pre-delimiter `[t{turn} op={ch} kv={seq_len}]\n` on BOTH `Ok` and `ModelError`,
     //   3. Trivial `Commit { verify_cmd: ["true"] }` rejected with `ModelError`,
     //   4. Exploratory `Bash("ls")` & `Python("{'a': 1}")` do NOT flip `DirtyUnverified -> VerifiedDiff`,
-    //      and after `python3 -c "assert ..."` -> `VerifiedDiff`, failing exploratory `rg -q` does NOT demote `VerifiedDiff`,
-    //   5. `TurnCycleDetector<ExoChannel>` catches 3rd identical `Read` at unchanged `mutation_epoch`,
+    //      and a failed exploratory command preserves a successfully sealed Commit,
+    //   5. `Exo` executes the 3rd identical `Read` at unchanged `mutation_epoch`,
     //   6. `L23` `l23_clause_attn_mass` drop surfaces `neglected_clauses=[c1]` in `Fold` HUD, and
     //      `v41_whitened_max_lag4_cos = Some(0.92)` arms `Visit-41` deflator on the next turn,
     //   7. `FlightBreakpointPolicy::break_before_respond` pauses warm before `Respond` and resumes cleanly,
     //   8. `receipt.replay_root_on_cpu(...)` replays the full multi-turn episode in `< 20 ms` (`0` GPU / `0` container I/O)!
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo_a = tmp.path().join("repo_a");
-    init_git_repo(&repo_a, &[("src/calc.py", "def add(a: int, b: int) -> int:\n    return 0\n")]);
+    init_git_repo_with_checks(&repo_a, &[("src/calc.py", "def add(a: int, b: int) -> int:\n    return 0\n")],
+        &[
+            ("add", "from src.calc import add\nself.assertEqual(add(2, 3), 5)"),
+        ],
+    );
     let sb_a = JjSandbox::init_or_attach(
         InProcessGuestPort::new(
             portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_a).expect("sandbox"),
@@ -1934,7 +1989,7 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
         .expect("init sb_a");
 
     let mut worker_a = ExactPythonModelShadowWorker::new_byte_bpe();
-    // t0, t1, t2: 3 identical `Read`s -> t0 & t1 succeed, t2 hits `RepeatedTurnCycle` (`ModelError`)!
+    // t0, t1, t2: three identical reads succeed in the same epoch.
     worker_a.push_turn(
         "root",
         ScriptedTurn::json(ExoChannel::Read, &read_span("src/calc.py", 1, 2))
@@ -1981,13 +2036,9 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
         ExoChannel::Fold,
         "ctx.keep_goal().section(\"Summary\", \"patched add\").keep_last_turns(1).build()",
     );
-    // t8: Explicit verification `Python("from src.calc import add; assert add(2, 3) == 5")` -> flips to `VerifiedDiff`
+    // t8: Commit a passing unittest for add(2, 3) -> flips to `VerifiedDiff`
     //     and triggers `FlightBreakpointPolicy::break_before_respond` warm pause!
-    worker_a.push_text(
-        "root",
-        ExoChannel::Python,
-        "from src.calc import add\nassert add(2, 3) == 5\n",
-    );
+    worker_a.push_json("root", ExoChannel::Commit, &commit_check("add", "add"));
     // t9 (after warm resume): Failing exploratory `Bash("grep -q NONEXISTENT_XYZ src/calc.py")` -> exit 1,
     //     must NOT demote `VerifiedDiff -> DirtyCheckFailed`!
     worker_a.push_json(
@@ -2061,7 +2112,7 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
     assert_eq!(final_receipt_a.turn_records[9].posture_after, WorktreePosture::VerifiedDiff);
 
     // Verify Plate 24B wire headers (`<|message_tool|><|content_text|>[t0 op=read kv=...]\n` and
-    // `<|message_tool|><|content_tool_error|>[t2 op=read kv=...]\n` with empty pre-delimiter!):
+    // `<|message_tool|><|content_tool_error|>[t4 op=commit kv=...]\n` with empty pre-delimiter!):
     let root_prefills = worker_a.prefills("root");
     assert!(
         root_prefills
@@ -2069,13 +2120,7 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
             .any(|p| p.starts_with("<|message_tool|><|content_text|>[t0 op=read kv=")),
         "missing Plate 24B Ok wire header in: {root_prefills:?}"
     );
-    assert!(
-        root_prefills
-            .iter()
-            .any(|p| p.starts_with("<|message_tool|><|content_tool_error|>[t2 op=read kv=")
-                && p.contains("repeated `read` turn")),
-        "missing Plate 24B ModelError + TurnCycleDetector wire header in: {root_prefills:?}"
-    );
+    assert!(final_receipt_a.turn_records[..3].iter().all(|turn| turn.outcome_ok));
     assert!(
         root_prefills
             .iter()
@@ -2097,7 +2142,11 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
 
     // Part A2: `< 20 ms` offline CPU `EpisodeReplayTape` verification on a clean multi-turn root episode!
     let repo_tape = tmp.path().join("repo_tape");
-    init_git_repo(&repo_tape, &[("src/m.py", "V = 1\n")]);
+    init_git_repo_with_checks(&repo_tape, &[("src/m.py", "V = 1\n")],
+        &[
+            ("value", "from src.m import V\nself.assertEqual(V, 9)"),
+        ],
+    );
     let sb_tape = JjSandbox::init_or_attach(
         InProcessGuestPort::new(
             portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_tape).expect("sandbox"),
@@ -2113,7 +2162,7 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
         ExoChannel::Fold,
         "ctx.keep_goal().section(\"S\", \"V=9\").keep_last_turns(0).build()",
     );
-    worker_tape.push_text("root", ExoChannel::Python, "import src.m; assert src.m.V == 9\n");
+    worker_tape.push_json("root", ExoChannel::Commit, &commit_check("value", "value"));
     worker_tape.push_json("root", ExoChannel::Respond, &respond_ok("done V=9", &["src/m.py"]));
 
     let mut sched_tape = ActorScheduler::boot_root(
@@ -2149,12 +2198,15 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
     //   2. Oversized `@scaffold` diff spills to `.exo_spill/scaffold.diff` (`readable via Read`),
     //   3. Sibling `Escalate` does NOT strand `completed_unmerged_children` (`Child A` merged cleanly when `Child B` escalates!).
     let repo_b = tmp.path().join("repo_b");
-    init_git_repo(
+    init_git_repo_with_checks(
         &repo_b,
         &[
             ("src/a.py", "A = 0\n"),
             ("src/b.py", "B = 0\n"),
             ("src/big.py", "BIG = 0\n"),
+        ],
+        &[
+            ("merged", "from src.a import A\nself.assertEqual(A, 7)"),
         ],
     );
     let sb_b = JjSandbox::init_or_attach(
@@ -2185,7 +2237,7 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
         },
     );
     // Seal `@scaffold` via `Commit` (`VerifiedDiff`):
-    worker_b.push_json("root", ExoChannel::Commit, &commit_true("seal big scaffold"));
+    worker_b.push_json("root", ExoChannel::Commit, &commit_check("seal big scaffold", "source_syntax"));
     // Fork 2 siblings (`impl/a` completes, `impl/b` escalates) under tight `doorway_charter_max_tokens = 180`
     // so `@scaffold` diff spills to `.exo_spill/scaffold.diff`:
     worker_b.push_json(
@@ -2213,7 +2265,7 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
     );
     worker_b.push_json("impl/a", ExoChannel::Read, &read_span(".exo_spill/scaffold.diff", 1, 5));
     worker_b.push_json("impl/a", ExoChannel::Edit, &single_edit("src/a.py", "A = 0", "A = 7"));
-    worker_b.push_text("impl/a", ExoChannel::Python, "import src.a; assert src.a.A == 7\n");
+    worker_b.push_json("impl/a", ExoChannel::Commit, &commit_check("merged", "merged"));
     worker_b.push_json("impl/a", ExoChannel::Respond, &respond_ok("A = 7 ready", &["src/a.py"]));
 
     // Give `impl/b` 3 exploratory turns so `impl/a` finishes first into `completed_unmerged_children`,
@@ -2238,7 +2290,7 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
     );
 
     // Root verifies merged `A == 7` -> enters `VerifiedDiff`, then spawns 0-edit `Reviewer`:
-    worker_b.push_text("root", ExoChannel::Python, "import src.a; assert src.a.A == 7\n");
+    worker_b.push_json("root", ExoChannel::Commit, &commit_check("merged", "merged"));
     worker_b.push_json(
         "root",
         ExoChannel::Fork,
@@ -2314,7 +2366,11 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
 #[tokio::test]
 async fn resume_persisted_root_preserves_context_tree_monotonic_turn_id_and_warm_vs_cold_kv() {
     let dir = tempfile::tempdir().expect("tempdir");
-    init_git_repo(dir.path(), &[("src/val.py", "VAL = 1\n")]);
+    init_git_repo_with_checks(dir.path(), &[("src/val.py", "VAL = 1\n")],
+        &[
+            ("val", "import src.val; assert src.val.VAL == 3"),
+        ],
+    );
 
     let sb_initial = JjSandbox::init_or_attach(
         InProcessGuestPort::new(
@@ -2331,7 +2387,7 @@ async fn resume_persisted_root_preserves_context_tree_monotonic_turn_id_and_warm
         ExoChannel::Edit,
         &single_edit("src/val.py", "VAL = 1", "VAL = 2"),
     );
-    worker.push_json("root", ExoChannel::Commit, &commit_true("set VAL = 2"));
+    worker.push_json("root", ExoChannel::Commit, &commit_check("set VAL = 2", "source_syntax"));
 
     let mut pause_cfg = ActorSchedulerConfig {
         max_total_turns: 16,
@@ -2455,11 +2511,7 @@ async fn resume_persisted_root_preserves_context_tree_monotonic_turn_id_and_warm
     fresh_sb.restore_checkpoints(saved_checkpoints);
 
     let mut cold_worker = ExactPythonModelShadowWorker::new_byte_bpe();
-    cold_worker.push_text(
-        "root",
-        ExoChannel::Python,
-        "import src.val; assert src.val.VAL == 3\n",
-    );
+    cold_worker.push_json("root", ExoChannel::Commit, &commit_check("val", "val"));
     cold_worker.push_json(
         "root",
         ExoChannel::Respond,
@@ -2532,11 +2584,14 @@ async fn lease_attenuation_enforces_subset_across_fork_kinds_and_msg_subagent_gr
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("attenuation_repo");
-    init_git_repo(
+    init_git_repo_with_checks(
         &repo,
         &[
             ("src/sub/mod.py", "SUB = 1\n"),
             ("src/other/mod.py", "OTHER = 1\n"),
+        ],
+        &[
+            ("submodule", "from src.sub.mod import SUB\nself.assertEqual(SUB, 2)"),
         ],
     );
     let sandbox = JjSandbox::init_or_attach(
@@ -2629,7 +2684,7 @@ async fn lease_attenuation_enforces_subset_across_fork_kinds_and_msg_subagent_gr
         ExoChannel::Edit,
         &single_edit("src/sub/mod.py", "SUB = 1", "SUB = 2"),
     );
-    worker.push_json("impl+sub", ExoChannel::Commit, &commit_true("set SUB=2"));
+    worker.push_json("impl+sub", ExoChannel::Commit, &commit_check("set SUB=2", "source_syntax"));
     worker.push_json(
         "impl+sub",
         ExoChannel::Respond,
@@ -2678,7 +2733,7 @@ async fn lease_attenuation_enforces_subset_across_fork_kinds_and_msg_subagent_gr
         ExoChannel::Respond,
         &respond_ok("audit complete", &[]),
     );
-    worker.push_text("root", ExoChannel::Python, "assert True\n");
+    worker.push_json("root", ExoChannel::Commit, &commit_check("submodule", "submodule"));
     worker.push_json("root", ExoChannel::Respond, &respond_ok("done", &[]));
 
     let mut sched = ActorScheduler::boot_root(
@@ -2761,9 +2816,12 @@ async fn persisted_scheduler_tree_resumes_cleanly_across_fork_pause_with_live_ch
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("fork_resume_repo");
-    init_git_repo(
+    init_git_repo_with_checks(
         &repo,
         &[("src/a.py", "A = 0\n"), ("src/b.py", "B = 0\n")],
+        &[
+            ("merged", "assert open('src/a.py').read() == 'A = 1\\n'\nassert open('src/b.py').read() == 'B = 2\\n'"),
+        ],
     );
     let sandbox = JjSandbox::init_or_attach(
         InProcessGuestPort::new(
@@ -2852,7 +2910,7 @@ async fn persisted_scheduler_tree_resumes_cleanly_across_fork_pause_with_live_ch
         ExoChannel::Edit,
         &single_edit("src/a.py", "A = 0", "A = 1"),
     );
-    cold_worker.push_json("impl+wa", ExoChannel::Commit, &commit_true("set A=1"));
+    cold_worker.push_json("impl+wa", ExoChannel::Commit, &commit_check("set A=1", "source_syntax"));
     cold_worker.push_json(
         "impl+wa",
         ExoChannel::Respond,
@@ -2863,17 +2921,13 @@ async fn persisted_scheduler_tree_resumes_cleanly_across_fork_pause_with_live_ch
         ExoChannel::Edit,
         &single_edit("src/b.py", "B = 0", "B = 2"),
     );
-    cold_worker.push_json("impl+wb", ExoChannel::Commit, &commit_true("set B=2"));
+    cold_worker.push_json("impl+wb", ExoChannel::Commit, &commit_check("set B=2", "source_syntax"));
     cold_worker.push_json(
         "impl+wb",
         ExoChannel::Respond,
         &respond_ok("B=2", &["src/b.py"]),
     );
-    cold_worker.push_text(
-        "root",
-        ExoChannel::Python,
-        "assert open('src/a.py').read() == 'A = 1\\n'\nassert open('src/b.py').read() == 'B = 2\\n'\n",
-    );
+    cold_worker.push_json("root", ExoChannel::Commit, &commit_check("merged", "merged"));
     cold_worker.push_json(
         "root",
         ExoChannel::Respond,

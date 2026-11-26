@@ -43,7 +43,7 @@ pub use gym_cmd::{
     read_deflation_basis_safetensors, reset_container_workspace_to_base_rev,
     reset_local_git_workspace_to_base_rev, resolve_and_verify_exo_static_bins_dir,
     resolve_and_verify_exo_static_bins_dir_with_env, resolve_deepswe_task_tests_dir, resolve_effective_deepswe_tasks_dir, resolve_plain_bpe_encoder,
-    resolve_plain_bpe_encoder_for_model, restore_jj_replay_archive, rewrite_prompt_git_to_jj,
+    resolve_plain_bpe_encoder_for_model, restore_jj_replay_archive,
     run_actor_scheduler_gym_episode, run_actor_scheduler_gym_episode_with_options, run_gym_command,
     run_separate_verifier_container, run_separate_verifier_container_with_tasks_dir,
     run_single_gym_task_with_worker, sanitize_unified_git_patch, stage_static_exo_bins_dir,
@@ -55,9 +55,9 @@ pub use gym_cmd::{
     GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, HeldOutVerifierSpec,
     JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout, RepoDisjointVaultPartition,
     RepoEcosystem, SiblingMiningReceipt, SweepLeaseId, Visit41WhiteningSpec,
-    ALL_DEEPSWE_113_TASK_IDS, CANARY_5_TASK_IDS, DEEPSWE_MANIFEST_SCHEMA_VERSION,
-    DEFAULT_GYM_MAX_TURNS, DEFAULT_VAULT_SPLIT_SEED, EXO_JJ_WORKSPACE_GUIDANCE,
-    FROZEN_DEEPSWE_DEV30_SHA256, GYM_SWEEP_REPORT_SCHEMA_VERSION, JJ_REPLAY_ARCHIVE_FILENAME,
+    all_deepswe_113_task_ids, canary_5_task_ids, DEEPSWE_MANIFEST_SCHEMA_VERSION,
+    DEFAULT_GYM_MAX_TURNS, DEFAULT_VAULT_SPLIT_SEED,
+    frozen_deepswe_dev30_sha256, GYM_SWEEP_REPORT_SCHEMA_VERSION, JJ_REPLAY_ARCHIVE_FILENAME,
     LEAVE_REPO_OUT_FOLD_COUNT, MAX_PATCH_FILE_BYTES, REQUIRED_EXO_STATIC_BINS,
 };
 

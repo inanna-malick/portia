@@ -917,7 +917,6 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     access_mode: SessionAccessMode,
     bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<ExoEpisodeState, SchedulerError> {
-    let safe_goal = normalize_exo_wire_body(goal_markdown);
     let effort_wire = ExoEpisodeState::format_effort_system_wire(effort);
     let sys_wire = format!("{EXO_TOOL_DECLARE_XML}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
     let sys_tokens = FramedWireTokens::frame_system_xml(
@@ -935,7 +934,7 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     ));
     let goal_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::User,
-        &encode_plain_internal(bpe_encoder, &safe_goal)?,
+        &encode_plain_internal(bpe_encoder, goal_markdown)?,
     );
     let boot_tokens = sys_tokens.clone().concat_framed(&goal_tokens);
 
@@ -953,7 +952,7 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
             },
             RoseTree {
                 label: ContextNode::UserGoal {
-                    wire_text: safe_goal.clone(),
+                    wire_text: goal_markdown.to_owned(),
                     tokens: goal_tokens,
                     bank: CartridgeBank::Base,
                     post_goal_snapshot: None,
@@ -972,13 +971,16 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     let mut state = ExoEpisodeState::new(epistemic, context_tree);
     state.effort = effort;
     state.clause_token_spans =
-        extract_clause_token_spans(goal_body_offset, &safe_goal, bpe_encoder);
+        extract_clause_token_spans(goal_body_offset, goal_markdown, bpe_encoder);
 
+    // Only the text-only mock fallback needs escaped delimiters. The production
+    // worker receives the verbatim goal as sealed natural-vocabulary tokens.
+    let fallback_goal = goal_markdown.replace("<|", "<\u{200b}|");
     let initial_wire = format!(
         "<|message_system|>tool_declare<|content_xml|>{EXO_TOOL_DECLARE_XML}<|end_message|>\
          <|message_system|>exo_kernel<|content_text|>{DEFAULT_EXO_KERNEL_CARD}<|end_message|>\
          {effort_wire}\
-         <|message_user|><|content_text|>{safe_goal}<|end_message|>"
+         <|message_user|><|content_text|>{fallback_goal}<|end_message|>"
     );
     worker.select_kv_slot(root_slot.as_str());
     prefill_framed_tokens_or_fallback(

@@ -27,7 +27,7 @@ use portia_core::relay::protocol::{
 };
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase};
 use portia_core::{
-    CartridgeBank, ExoChannel, KvPrefillDisposition, Mode, PenOwner, PostExecYieldPolicy,
+    CartridgeBank, KvPrefillDisposition, Mode, PenOwner, PostExecYieldPolicy,
     PrefillSegmentKind, SessionInterruptReply, WriteConfirmState, TOK_END_MESSAGE,
 };
 use serde::{Deserialize, Serialize};
@@ -136,7 +136,7 @@ pub struct EpisodeLedger<P: WireProtocol = QwenChatMlProtocol, Obs = ()> {
     pub state_version_before: Option<u64>,
     pub events: Vec<SessionEvent<Obs, P>>,
     pub spans: Vec<EpisodeWireSpan>,
-    pub cycles: TurnCycleDetector<P::ModeId>,
+    pub cycles: TurnCycleDetector,
 }
 
 impl<P: WireProtocol, Obs> EpisodeLedger<P, Obs> {
@@ -328,17 +328,20 @@ fn finish_completed_turn<
     mut ledger: EpisodeLedger<P, Obs>,
     completed: CompletedRelayTurn<P>,
 ) -> Result<EpisodeStep<P, Obs, EnvState>, RuntimeError> {
-    ledger.cycles.observe_any(
-        completed.mode,
-        &completed.payload,
-        env_state.state_version(),
-        env_state.write_confirm_state(),
-        ledger.turn_index,
-    )?;
+    let qwen_mode = P::mode_as_qwen_mode(completed.mode);
+    if let Some(mode) = qwen_mode {
+        ledger.cycles.observe(
+            mode,
+            &completed.payload,
+            env_state.state_version(),
+            env_state.write_confirm_state(),
+            ledger.turn_index,
+        )?;
+    }
 
     let ui_turn_idx = ledger.config.base_ui_turn_index + ledger.turn_index;
     let disp = env_state.classify_completed_turn(&completed, &ledger);
-    let is_qwen_ask = P::mode_as_qwen_mode(completed.mode) == Some(Mode::Ask);
+    let is_qwen_ask = qwen_mode == Some(Mode::Ask);
 
     let suspend_widget = match (&disp, ledger.config.ask_chitchat_policy) {
         (TurnStepDisposition::SuspendForAsk { widget, .. }, _) => Some(widget.clone()),
@@ -777,7 +780,6 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
         let turn_idx = ledger.turn_index;
         let ui_turn_idx = ledger.config.base_ui_turn_index + turn_idx;
         let qwen_mode = P::mode_as_qwen_mode(completed.mode);
-        let exo_channel = (&completed.mode as &dyn Any).downcast_ref::<ExoChannel>().copied();
 
         if self.ask_widget.is_some() && qwen_mode == Some(Mode::Ask) && !obs.is_ok() {
             return Err(RuntimeError::action_rejected(
@@ -786,10 +788,8 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
             ));
         }
 
-        let is_mutating_write = qwen_mode == Some(Mode::Write)
-            || matches!(exo_channel, Some(ExoChannel::Edit | ExoChannel::Commit));
-        if is_mutating_write && obs.write_committed() {
-            ledger.cycles.allow_post_write_verification_reads_any();
+        if qwen_mode == Some(Mode::Write) && obs.write_committed() {
+            ledger.cycles.allow_post_write_verification_reads();
         }
         if obs.has_ask_reply() {
             ledger.cycles.new_input();

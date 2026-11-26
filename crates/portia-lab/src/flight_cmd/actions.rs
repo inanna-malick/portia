@@ -9,7 +9,7 @@ use super::session::{
     FlightStatusKind, FlightTargetSpec,
 };
 use crate::gym_cmd::{
-    append_d1_bundle_rows_json, append_mined_siblings_to_phenomenon_vault,
+    append_mined_siblings_to_phenomenon_vault,
     backfill_episode_h0_pass_parquet, bisect_jj_milestones, build_gym_forensic_packet,
     cleanup_episode_kv_slots, extract_jj_milestones_from_turns,
     is_verified_nonempty_diff_sibling_outcome, mine_visit41_siblings_at_turn_with_vault,
@@ -20,14 +20,10 @@ use crate::gym_cmd::{
 };
 use crate::lab_cli::write_json_atomic_persist;
 use lark_bpe_proptest::TokenizerHarness;
-use portia_compiler::inkling::{
-    read_d1_anchors_parquet, weighted_rms_norm, D1StatesTensors, HydratedInklingSkeleton,
-    INKLING_LOGIT_SOFTCAP, INKLING_RMS_EPS,
-};
 use portia_compiler::model_identity::resolve_default_worker_python;
 use portia_core::coords::{ContainerId, GlobalStep, JjOpId, VisitStepIndex};
 use portia_core::exo::{
-    DeflateSelector, DeflateTurnResolution, ExoAnchorKind, ExoChannel, FlightTurnSelector,
+    DeflateSelector, DeflateTurnResolution, ExoAnchorKind, FlightTurnSelector,
     SnapshotId,
 };
 use portia_core::relay::{PenSpanRecord, RelayPhase};
@@ -149,9 +145,16 @@ pub fn ensure_materialized_d1_bundle_for_flight(
     state: &FlightSessionState,
 ) -> Result<PathBuf, GymError> {
     let bundle_dir = state.bundle_dir();
-    std::fs::create_dir_all(&bundle_dir)?;
-    if !state.turn_records.is_empty() {
-        let _ = write_episode_anchors_parquet(
+    if state.turn_records.is_empty() {
+        let paths = portia_compiler::inkling::resolve_d1_bundle_read_paths(&bundle_dir);
+        if !paths.anchors_parquet.is_file() {
+            return Err(GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no completed turns or recorded D1 capture",
+            )));
+        }
+    } else {
+        write_episode_anchors_parquet(
             &bundle_dir,
             &state.flight_id,
             state.target.task_id(),
@@ -160,30 +163,6 @@ pub fn ensure_materialized_d1_bundle_for_flight(
             &state.turn_records,
             None,
         )?;
-    } else if !bundle_dir.join("anchors.parquet").is_file() {
-        let existing_read = portia_compiler::inkling::resolve_d1_bundle_read_paths(&bundle_dir);
-        let mut payload = serde_json::json!({
-            "anchors": [{
-                "anchor_id": 0,
-                "run_id": state.flight_id,
-                "task_id": state.target.task_id(),
-                "arm": state.arm.as_str(),
-                "habitat": "swe",
-                "actor_id": "root",
-                "role_stance": "coordinator",
-                "turn_seq": 0,
-                "anchor_kind": "turn_open_think",
-                "tok_idx": 0,
-                "channel": "rg",
-                "bounced": false,
-                "kv_tokens": 16,
-            }],
-            "upsert_existing_ids": true,
-        });
-        if !existing_read.states_safetensors.is_file() {
-            payload["site_visits"] = serde_json::json!([]);
-        }
-        let _ = append_d1_bundle_rows_json(&bundle_dir, &payload)?;
     }
     Ok(bundle_dir)
 }
@@ -242,125 +221,23 @@ pub fn render_flight_status_card(state: &FlightSessionState) -> String {
 
 /// Pure-Rust `D1` `anchors.parquet` (+ optional `states.safetensors` ⋈ `inkling_skeleton.safetensors`)
 /// top-5 `13`-opcode coda logit reader (`0` `python -c` subprocesses!).
-fn query_live_bundle_top5_opcode_logits(
-    state: &FlightSessionState,
-    turn_seq: u32,
-) -> Option<Vec<(String, f32)>> {
-    let bdir = state.bundle_dir();
-    let anchors_path = bdir.join("anchors.parquet");
-    if !anchors_path.is_file() {
-        return None;
-    }
-    let anchors = read_d1_anchors_parquet(&anchors_path).ok()?;
-    let anchor = anchors
-        .iter()
-        .rev()
-        .find(|a| a.turn_seq == turn_seq && a.run_id == state.flight_id)
-        .or_else(|| anchors.iter().rev().find(|a| a.turn_seq == turn_seq))?;
-    let anchor_row_idx = usize::try_from(anchor.anchor_id.get()).ok()?;
-
-    let states_path = bdir.join("states.safetensors");
-    if let Some(sk_path) = state.skeleton_path.as_deref().filter(|p| p.is_file()) {
-        if states_path.is_file() {
-            if let (Ok(states), Ok(skel)) = (
-                D1StatesTensors::read_from_safetensors_path(&states_path),
-                HydratedInklingSkeleton::from_safetensors_path(sk_path),
-            ) {
-                let d = states.hidden_size;
-                if anchor_row_idx < states.n_anchors
-                    && d == skel.final_norm_weight.len()
-                    && d > 0
-                {
-                    let h_vec: Vec<f64> = if let Some(ref hf) = states.h_final_bf16 {
-                        let base = anchor_row_idx * d;
-                        hf[base..base + d].iter().map(|v| v.to_f64()).collect()
-                    } else {
-                        let last_site = states.site_visits.len().saturating_sub(1);
-                        let base = (anchor_row_idx * states.site_visits.len() + last_site) * d;
-                        states.resid_post_bf16[base..base + d]
-                            .iter()
-                            .map(|v| v.to_f64())
-                            .collect()
-                    };
-
-                    if h_vec.iter().any(|&v| v.abs() > 1e-12) {
-                        if let Some(ref lm_mat) = skel.special_lm_head_rows {
-                            if let Ok(h_norm) =
-                                weighted_rms_norm(&h_vec, &skel.final_norm_weight, INKLING_RMS_EPS)
-                            {
-                                let mut scored: Vec<(String, f32)> = Vec::with_capacity(13);
-                                for ch in ExoChannel::ALL {
-                                    let tid = ch.token_id();
-                                    if let Some(row_i) =
-                                        skel.special_token_ids.iter().position(|&t| t == tid)
-                                    {
-                                        if row_i < lm_mat.nrows() && lm_mat.hidden_dim() == d {
-                                            let row = lm_mat.row(row_i);
-                                            let raw_z: f64 = h_norm
-                                                .iter()
-                                                .zip(row.iter())
-                                                .map(|(&a, &b)| a * b)
-                                                .sum();
-                                            let z_cap = INKLING_LOGIT_SOFTCAP
-                                                * (raw_z / INKLING_LOGIT_SOFTCAP).tanh();
-                                            let rounded = ((z_cap as f32) * 1000.0).round() / 1000.0;
-                                            scored.push((ch.as_str().to_string(), rounded));
-                                        }
-                                    }
-                                }
-                                if scored.len() >= 5 {
-                                    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-                                    scored.truncate(5);
-                                    return Some(scored);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    None
-}
-
 /// Render a `< 180`-token single-turn zoom card including top-5 competing `13`-opcode coda logits
-/// (`portia-lab flight turn <selector>`). Renders `[unavailable]` when neither live worker
-/// `opcode_logits_13` nor skeleton-hydrated `D1` states are available (`M-5a`).
+/// (`portia-lab flight turn <selector>`). Renders `[unavailable]` when worker
+/// `opcode_logits_13` are unavailable (`M-5a`).
 pub fn render_flight_turn_zoom_card(
     state: &FlightSessionState,
     selector: &FlightTurnSelector,
 ) -> Result<String, GymError> {
     let rec = resolve_flight_turn_selector(state, selector)?;
 
-    let ckpt = state
-        .turn_checkpoints
-        .iter()
-        .find(|c| c.global_step.get() == rec.global_step);
-
-    let measured_from_rec: Option<Vec<(String, f32)>> = if rec.opcode_logits_13.is_empty() {
-        None
+    let top5 = top5_opcode_logits_from_map(&rec.opcode_logits_13);
+    let coda_str = if top5.is_empty() {
+        "unavailable".to_string()
     } else {
-        Some(
-            top5_opcode_logits_from_map(&rec.opcode_logits_13)
-                .into_iter()
-                .map(|(ch, v)| (ch.as_str().to_string(), v))
-                .collect(),
-        )
-    };
-
-    let top5_opt = measured_from_rec
-        .or_else(|| query_live_bundle_top5_opcode_logits(state, rec.global_step))
-        .or_else(|| ckpt.map(|c| c.top5_coda_logits.clone()).filter(|v| !v.is_empty()));
-
-    let coda_str = match top5_opt {
-        Some(top5) if !top5.is_empty() => top5
-            .iter()
-            .take(5)
-            .map(|(op, lg)| format!("{op}:{lg:+.2}"))
+        top5.iter()
+            .map(|(op, lg)| format!("{}:{lg:+.2}", op.as_str()))
             .collect::<Vec<_>>()
-            .join(", "),
-        _ => "unavailable".to_string(),
+            .join(", ")
     };
 
     let pre_short: String = rec.pre_turn_jj_op_id.chars().take(10).collect();
@@ -822,8 +699,8 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
                 child_state.turn_records.len(),
             );
         }
+        ensure_materialized_d1_bundle_for_flight(&child_state)?;
     }
-    let _ = ensure_materialized_d1_bundle_for_flight(&child_state)?;
     child_state.save_atomic()?;
 
     if let Some(mut guard) = container_guard_opt {
@@ -1197,7 +1074,11 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
         }
     }
 
-    let bundle_dir = ensure_materialized_d1_bundle_for_flight(state)?;
+    let bundle_dir = if state.turn_records.is_empty() {
+        None
+    } else {
+        Some(ensure_materialized_d1_bundle_for_flight(state)?)
+    };
     let patch_path = state.model_patch_path();
 
     let mut ephemeral_fork_image_to_rm: Option<String> = None;
@@ -1369,10 +1250,10 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
         )
         .await?;
 
-    if let Some(ref vr) = verifier_receipt {
+    if let (Some(bundle_dir), Some(vr)) = (&bundle_dir, &verifier_receipt) {
         let h0_pass = vr.verdict == GymVerifierVerdict::Passed;
         let _ = backfill_episode_h0_pass_parquet(
-            &bundle_dir,
+            bundle_dir,
             Some(state.target.task_id()),
             Some(&state.flight_id),
             h0_pass,
@@ -1387,15 +1268,12 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
         verifier_receipt,
         None,
     );
+    packet.episode_id = Some(state.flight_id.clone());
     if let Some(ref ps) = state.persisted_scheduler_state {
         packet.initial_root_episode_state = Some(ps.initial_root_episode_state.clone());
         let mut tapes = std::collections::BTreeMap::new();
         for (nid, pn) in &ps.nodes {
             tapes.insert(nid.actor_id().clone(), pn.replay_tape.clone());
-        }
-        if let Some(rt) = tapes.get(ps.root_id.actor_id()).cloned() {
-            packet.replay_tape = Some(rt.clone());
-            packet.root_replay_tape = Some(rt);
         }
         packet.episode_replay_tapes = tapes;
     }

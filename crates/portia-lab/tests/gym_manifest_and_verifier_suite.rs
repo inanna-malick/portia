@@ -1,13 +1,13 @@
 //! Offline `< 2s` `proptest` & contract suite for `portia-lab gym` (`ADR-04`):
 //! - `parse_verifier_reward_strict` (`reward.txt = -1` crash sentinel, `0`-byte `reward.json`,
 //!   `apply_failed`, fractional vs. binary rewards) & `extract_ctrf_failed_tests`,
-//! - `DeepSweTaskManifest` offline import, `FROZEN_DEEPSWE_DEV30_SHA256`, `resolve_deepswe_task_tests_dir`
+//! - `DeepSweTaskManifest` offline import, `frozen_deepswe_dev30_sha256()`, `resolve_deepswe_task_tests_dir`
 //!   (`<root>` vs `<root>/tasks`), recursive `compute_tests_dir_sha16`, and Episode-0 preflight
 //!   failing closed before worker spawn,
 //! - CLI `portia-lab gym` defaults (`--effort xhigh`, `--max-turns 200`, `--agent-timeout-secs`,
 //!   `--deepswe-tasks-dir`, `--tokenizer-json`) & fail-closed `TokenizerHarness` loading,
 //! - `GymEpisodeFinalizer` dirty-`HEAD` reset to `base_git_rev`, `2 MiB` binary exclusion,
-//!   unmerged `.exo_workspaces/*` child salvage at timeout, and post-snapshot `vcs_replay.jj.tar.gz`.
+//!   unmerged child isolation at timeout, and post-snapshot `vcs_replay.jj.tar.gz`.
 
 use clap::Parser;
 use portia_core::exo::ExoChannel;
@@ -30,8 +30,8 @@ use portia_lab::{
     DeepSweTaskManifest, DeepSweTaskSpec, FinalizedPatchReceipt, GymEpisodeFinalizer,
     GymEpisodeLedgerRecord, GymError, GymManifestError, GymRunConfig, GymSuiteFilter,
     GymSweepReport, GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, LabCli,
-    CANARY_5_TASK_IDS, DEEPSWE_MANIFEST_SCHEMA_VERSION, DEFAULT_GYM_MAX_TURNS,
-    FROZEN_DEEPSWE_DEV30_SHA256, REQUIRED_EXO_STATIC_BINS,
+    canary_5_task_ids, DEEPSWE_MANIFEST_SCHEMA_VERSION, DEFAULT_GYM_MAX_TURNS,
+    frozen_deepswe_dev30_sha256, REQUIRED_EXO_STATIC_BINS,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,48 +39,16 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-const DEV_30_TASK_IDS: [&str; 30] = [
-    "abs-module-cache-flags",
-    "abs-stepped-slices",
-    "aiomonitor-task-snapshots-diff",
-    "bandit-incremental-cache-control",
-    "bandit-interprocedural-taint-checks",
-    "bandit-structured-nosec-directives",
-    "boa-hierarchical-evaluation-cancellation",
-    "cliffy-config-file-parsing",
-    "dateutil-rfc5545-timezone-interop",
-    "etree-xml-diff-patch",
-    "fd-deterministic-multi-key-sorting",
-    "geo-shapeindex-serialization",
-    "go-critic-doc-link-checker",
-    "ipython-session-bundle-replay",
-    "katex-multicolumn-array-spans",
-    "langchain-request-coalescing",
-    "mashumaro-flattened-dataclass-fields",
-    "oxvg-structural-selector-preservation",
-    "participle-grammar-conflict-analysis",
-    "pest-character-class-coalescing",
-    "query-persist-restored-query-state",
-    "skrub-duration-encoding",
-    "sqlfmt-create-table-ddl-formatting",
-    "sqlite-utils-safe-import-checkpoints",
-    "superjson-error-stack-serialization",
-    "true-myth-iterable-collection-combinators",
-    "updo-policy-alerting",
-    "valibot-recursive-schema-composition",
-    "wasmi-trap-coredumps",
-    "wazero-multi-module-snapshots",
-];
-
 fn write_synthetic_deepswe_tree(
     root: &Path,
     agent_network_mode: &str,
     workdir_override: Option<&str>,
 ) {
+    let dev = portia_lab::canonical_deepswe_113_vault().dev_task_ids;
     let splits = serde_json::json!({
         "benchmark": "deepswe-v1.1",
         "seed": 42,
-        "dev_task_ids": DEV_30_TASK_IDS,
+        "dev_task_ids": dev,
     });
     std::fs::write(
         root.join("splits.json"),
@@ -89,7 +57,7 @@ fn write_synthetic_deepswe_tree(
     .expect("write splits.json");
 
     let tasks_dir = root.join("tasks");
-    for (idx, task_id) in DEV_30_TASK_IDS.iter().enumerate() {
+    for (idx, task_id) in dev.iter().enumerate() {
         let t_dir = tasks_dir.join(task_id);
         let tests_dir = t_dir.join("tests");
         std::fs::create_dir_all(&tests_dir).expect("mkdir tests");
@@ -263,8 +231,9 @@ fn ctrf_json_extracts_failed_and_skipped_tests_accurately() {
 
 #[test]
 fn deepswe_manifest_importer_verifies_frozen_sha256_contracts_and_canary5_filter() {
-    let ids_vec: Vec<String> = DEV_30_TASK_IDS.iter().map(|s| (*s).to_string()).collect();
-    assert_eq!(compute_dev_split_sha256(&ids_vec), FROZEN_DEEPSWE_DEV30_SHA256);
+    let ids_vec: Vec<String> = portia_lab::canonical_deepswe_113_vault().dev_task_ids;
+    assert_eq!(compute_dev_split_sha256(&ids_vec), frozen_deepswe_dev30_sha256());
+    assert_eq!(frozen_deepswe_dev30_sha256(), "02bbdc756141b29f1f2e86cbd8aa86b8e67bdda47f258c28f7a63e6b25641497");
 
     let tmp = tempfile::tempdir().expect("tempdir");
     write_synthetic_deepswe_tree(tmp.path(), "no-network", None);
@@ -281,7 +250,7 @@ fn deepswe_manifest_importer_verifies_frozen_sha256_contracts_and_canary5_filter
     assert_eq!(report.total_tasks, 5);
 
     let reloaded = load_gym_manifest_json(&manifest_out).expect("load_gym_manifest_json");
-    assert_eq!(reloaded.split_sha256, FROZEN_DEEPSWE_DEV30_SHA256);
+    assert_eq!(reloaded.split_sha256, frozen_deepswe_dev30_sha256());
     assert_eq!(reloaded.tasks.len(), 30);
     assert!(reloaded.tasks.iter().all(|t| {
         t.workdir == "/app"
@@ -294,7 +263,7 @@ fn deepswe_manifest_importer_verifies_frozen_sha256_contracts_and_canary5_filter
         .select_tasks(&GymSuiteFilter::Canary5)
         .expect("select Canary5");
     let canary_ids: Vec<&str> = canary5.iter().map(|t| t.task_id.as_str()).collect();
-    assert_eq!(canary_ids, CANARY_5_TASK_IDS);
+    assert_eq!(canary_ids, canary_5_task_ids());
     assert!(matches!(
         reloaded.select_tasks(&GymSuiteFilter::SingleTask("nonexistent-task".to_string())),
         Err(GymManifestError::EmptySuiteSelection { .. })
@@ -728,7 +697,7 @@ async fn deepswe_tests_dir_resolver_recursive_sha16_and_episode0_preflight_fail_
     };
     let manifest = DeepSweTaskManifest {
         schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
-        split_sha256: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+        split_sha256: frozen_deepswe_dev30_sha256().to_string(),
         tasks: vec![missing_spec.clone()],
     };
     std::fs::write(
@@ -890,7 +859,7 @@ fn gym_cli_defaults_to_xhigh_200_turns_and_wires_timeout_tasks_dir_and_explicit_
 }
 
 #[tokio::test]
-async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_child_and_applies_cleanly_to_base_rev()
+async fn finalizer_exports_only_root_changes_against_base_and_skips_binary_files()
 {
     let tmp = tempfile::tempdir().expect("tempdir");
 
@@ -965,7 +934,7 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
     std::fs::write(repo.join("compiled_daemon_bin"), &two_mib_elf).expect("write 2 MiB binary");
     std::fs::write(
         repo.join("src/conflicted_leftover.rs"),
-        "<<<<<<< Side #1\npub fn bad() {}\n>>>>>>> Side #2\n",
+        "<<<<<<< Side #1\npub fn bad() {}\n=======\npub fn other() {}\n>>>>>>> Side #2\n",
     )
     .expect("write conflict file");
 
@@ -1026,6 +995,10 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
         "pub fn parse_port(raw: &str) -> Option<u16> {\n    None\n}\n",
     )
     .expect("write base parse_port");
+    std::fs::write(
+        child_repo.join("test_parse.py"),
+        "import unittest\nfrom pathlib import Path\nclass ParseTest(unittest.TestCase):\n    def test_parse(self):\n        self.assertIn('raw.trim().parse()', Path('src/lib.rs').read_text())\n",
+    ).unwrap();
     run_git(&child_repo, &["init", "-q"]);
     run_git(&child_repo, &["add", "."]);
     run_git(&child_repo, &["commit", "-q", "-m", "base"]);
@@ -1056,7 +1029,7 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
         TurnId(1),
         &CommitRequest {
             message: "@impl parse_port".to_string(),
-            verify_cmd: NonEmptyVec::singleton("true".to_string()),
+            verify_cmd: NonEmptyVec::from_head_tail("python3".to_string(), ["-m", "unittest", "test_parse"].map(String::from)),
         },
     )
     .await
@@ -1078,28 +1051,9 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
         .with_local_workspace(&child_repo)
         .finalize_shielded()
         .await
-        .expect("finalize_shielded unmerged child salvage");
-    assert!(receipt_c.salvaged_via_fallback);
-    assert!(receipt_c.patch_bytes > 0);
-
-    let clean_check_c = tmp.path().join("clean_apply_c");
-    run_git(
-        tmp.path(),
-        &[
-            "clone",
-            "--quiet",
-            child_repo.to_str().unwrap(),
-            clean_check_c.to_str().unwrap(),
-        ],
-    );
-    run_git(&clean_check_c, &["checkout", "-f", &child_base_rev]);
-    run_git(&clean_check_c, &["clean", "-fdx"]);
-    run_git(&clean_check_c, &["apply", "--check", patch_c.to_str().unwrap()]);
-    run_git(&clean_check_c, &["apply", patch_c.to_str().unwrap()]);
-    assert_eq!(
-        std::fs::read_to_string(clean_check_c.join("src/lib.rs")).expect("salvaged lib.rs"),
-        "pub fn parse_port(raw: &str) -> Option<u16> {\n    raw.trim().parse().ok()\n}\n"
-    );
+        .expect("finalize untouched root");
+    assert_eq!(receipt_c.patch_bytes, 0);
+    assert!(std::fs::read(&patch_c).expect("read root patch").is_empty());
 
     // ── Case (d): Post-verifier `--mine-siblings` subagent `kv_slot` guard ──
     let mk_turn = |actor_id: ActorId, channel: ExoChannel| ActorTurnStreamRecord {
@@ -1274,26 +1228,19 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
 {
     use portia_lab::{
         canonical_deepswe_113_vault, extract_repo_slug, run_separate_verifier_container_with_tasks_dir,
-        SweepLeaseId, ALL_DEEPSWE_113_TASK_IDS,
+        SweepLeaseId, all_deepswe_113_task_ids,
     };
 
-    // 1. `M-1`: `DEV_30_TASK_IDS` & `FROZEN_DEEPSWE_DEV30_SHA256` match `canonical_deepswe_113_vault()` 30/30 (`0` repo leak):
+    // 1. `M-1`: `frozen_deepswe_dev30_sha256()` match `canonical_deepswe_113_vault()` 30/30 (`0` repo leak):
     let vault = canonical_deepswe_113_vault();
     assert!(vault.has_zero_repo_leakage());
     assert_eq!(vault.dev_task_ids.len(), 30);
     assert_eq!(vault.blind_vault_task_ids.len(), 83);
     assert_eq!(
-        vault.dev_task_ids,
-        DEV_30_TASK_IDS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
         compute_dev_split_sha256(&vault.dev_task_ids),
-        FROZEN_DEEPSWE_DEV30_SHA256
+        frozen_deepswe_dev30_sha256()
     );
-    for tid in ALL_DEEPSWE_113_TASK_IDS {
+    for tid in all_deepswe_113_task_ids() {
         assert_eq!(
             extract_repo_slug(tid),
             portia_core::RepoSlug::infer_from_task_id(tid).as_str()
@@ -1304,7 +1251,7 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
     let tmp = tempfile::tempdir().expect("tempdir");
     let full_113_dir = tmp.path().join("deepswe_113");
     std::fs::create_dir_all(&full_113_dir).unwrap();
-    for tid in ALL_DEEPSWE_113_TASK_IDS {
+    for tid in all_deepswe_113_task_ids() {
         let tdir = full_113_dir.join("tasks").join(tid);
         std::fs::create_dir_all(tdir.join("tests")).unwrap();
         std::fs::write(
@@ -1339,7 +1286,7 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
         83
     );
 
-    // Forged 30-task manifest keeping `split_sha256 = FROZEN_DEEPSWE_DEV30_SHA256` while swapping 1 task for a Blind-83 task:
+    // Forged 30-task manifest keeping `split_sha256 = frozen_deepswe_dev30_sha256()` while swapping 1 task for a Blind-83 task:
     let dev30_only = imported_113
         .select_tasks(&GymSuiteFilter::Dev30)
         .expect("dev30");
@@ -1351,7 +1298,7 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
     forged_tasks[0] = blind_sample.clone();
     let forged_manifest = DeepSweTaskManifest {
         schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
-        split_sha256: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+        split_sha256: frozen_deepswe_dev30_sha256().to_string(),
         tasks: forged_tasks,
     };
     let forged_path = tmp.path().join("forged_dev30.json");
@@ -1371,7 +1318,7 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
     // Focused 1-task manifest containing a `Blind-83` task must still require `unseal_blind_83 = true`:
     let single_blind_manifest = DeepSweTaskManifest {
         schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
-        split_sha256: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+        split_sha256: frozen_deepswe_dev30_sha256().to_string(),
         tasks: vec![blind_sample.clone()],
     };
     assert!(
@@ -1463,10 +1410,10 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
         .expect("Canary5");
     assert_eq!(canary_tasks.len(), 5);
 
-    // 6a. 5-task pure `Dev-30` manifest with `FROZEN_DEEPSWE_DEV30_SHA256` passes:
+    // 6a. 5-task pure `Dev-30` manifest with `frozen_deepswe_dev30_sha256()` passes:
     let canary_dev_manifest = DeepSweTaskManifest {
         schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
-        split_sha256: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+        split_sha256: frozen_deepswe_dev30_sha256().to_string(),
         tasks: canary_tasks.clone(),
     };
     let canary_dev_path = tmp.path().join("canary5_dev.json");
@@ -1483,7 +1430,7 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
         5
     );
 
-    // 6b. [witness M-1]: 5-task manifest sneaking a `Blind-83` task under `FROZEN_DEEPSWE_DEV30_SHA256` MUST fail closed!
+    // 6b. [witness M-1]: 5-task manifest sneaking a `Blind-83` task under `frozen_deepswe_dev30_sha256()` MUST fail closed!
     let blind_task_for_sub30 = imported_113
         .select_tasks_with_vault_guard(&GymSuiteFilter::Blind83, true)
         .expect("blind83")[0]
@@ -1493,7 +1440,7 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
     snuck_tasks[4] = blind_task_for_sub30;
     let snuck_manifest = DeepSweTaskManifest {
         schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
-        split_sha256: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+        split_sha256: frozen_deepswe_dev30_sha256().to_string(),
         tasks: snuck_tasks.clone(),
     };
     let snuck_path = tmp.path().join("snuck_blind_sub30.json");
@@ -1503,7 +1450,7 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
             load_gym_manifest_json(&snuck_path),
             Err(GymManifestError::Dev30SplitDigestMismatch { .. })
         ),
-        "<30 task manifest sneaking a Blind-83 task under FROZEN_DEEPSWE_DEV30_SHA256 must be rejected"
+        "<30 task manifest sneaking a Blind-83 task under frozen_deepswe_dev30_sha256() must be rejected"
     );
 
     // 6c. [control M-1]: `< 30` manifest stamped with exact SHA-256 computed over `manifest.tasks` loads cleanly

@@ -27,6 +27,16 @@ fn git_cmd(repo: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+fn add_test_for_source(root: &Path, relative_source: &str) {
+    std::fs::write(root.join("test_workspace.py"), format!(
+        "import unittest\nfrom pathlib import Path\nclass SourceTests(unittest.TestCase):\n    def test_source(self):\n        self.assertIn('pub fn', Path('{relative_source}').read_text())\n"
+    )).unwrap();
+}
+
+fn unittest_argv() -> NonEmptyVec<String> {
+    NonEmptyVec::from_head_tail("python3".to_string(), ["-m", "unittest", "test_workspace"].map(String::from))
+}
+
 fn snapshot_tree_bytes(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     if !root.exists() {
@@ -78,28 +88,22 @@ fn sanitize_unified_git_patch_allows_rst_context_underline_and_rejects_added_con
     let kept = sanitize_unified_git_patch(control_patch.as_bytes());
     assert_eq!(String::from_utf8_lossy(&kept), control_patch);
 
-    for bad_added_line in ["+<<<<<<< HEAD\n", "+=======\n", "+>>>>>>> branch\n"] {
-        let witness_patch = format!(
-            concat!(
-                "diff --git a/src/lib.rs b/src/lib.rs\n",
-                "index 1111111..2222222 100644\n",
-                "--- a/src/lib.rs\n",
-                "+++ b/src/lib.rs\n",
-                "@@ -1,2 +1,3 @@\n",
-                " pub fn ok() {{}}\n",
-                "{}"
-            ),
-            bad_added_line
-        );
-        assert!(
-            sanitize_unified_git_patch(witness_patch.as_bytes()).is_empty(),
-            "expected added conflict marker {bad_added_line:?} to be rejected"
-        );
+    for (added, reject) in [
+        ("+=======\n", false),
+        ("+<<<<<<< HEAD\n", false),
+        ("+>>>>>>> branch\n", false),
+        ("+<<<<<<< HEAD\n+local\n+=======\n+remote\n+>>>>>>> branch\n", true),
+        ("+<<<<<<< Conflict 1 of 1\n+%%%%%%% Changes from base to side #1\n++++++++ Contents of side #2\n+>>>>>>> Conflict 1 of 1 ends\n", true),
+        ("+<<<<<<< HEAD\n@@ -22,0 +22,2 @@\n+=======\n+>>>>>>> branch\n", false),
+    ] {
+        let patch = format!("diff --git a/doc b/doc\n--- a/doc\n+++ b/doc\n@@ -0,0 +1,3 @@\n{added}");
+        assert_eq!(sanitize_unified_git_patch(patch.as_bytes()).is_empty(), reject, "{added}");
     }
+
 }
 
 #[tokio::test]
-async fn disjoint_child_salvages_onto_nonempty_root_scaffold_and_skips_conflicts() {
+async fn grading_nonempty_root_excludes_all_unmerged_child_edits() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -107,6 +111,7 @@ async fn disjoint_child_salvages_onto_nonempty_root_scaffold_and_skips_conflicts
     std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
     std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
     std::fs::write(repo.join("src/c.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
+    add_test_for_source(&repo, "src/a.rs");
     git_cmd(&repo, &["add", "."]);
     git_cmd(&repo, &["commit", "-m", "base"]);
     let base_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
@@ -126,7 +131,7 @@ async fn disjoint_child_salvages_onto_nonempty_root_scaffold_and_skips_conflicts
         .seal_checkpoint(
             TurnId(0),
             "@scaffold a.rs",
-            &NonEmptyVec::singleton("true".to_string()),
+            &unittest_argv(),
         )
         .await
         .unwrap();
@@ -184,7 +189,7 @@ async fn disjoint_child_salvages_onto_nonempty_root_scaffold_and_skips_conflicts
     let exported = export_clean_workspace_patch(&repo, Some(&base_sha)).unwrap();
     assert_eq!(
         exported.origin,
-        PatchExportOrigin::UnmergedChildSalvage { child_count: 2 }
+        PatchExportOrigin::FinalizedRootCommit
     );
     let diff_str = String::from_utf8(exported.unified_diff.clone()).unwrap();
     assert!(diff_str.contains("+pub fn a() -> i32 { 10 }"));
@@ -192,14 +197,14 @@ async fn disjoint_child_salvages_onto_nonempty_root_scaffold_and_skips_conflicts
         !diff_str.contains("999"),
         "conflicting child edit on root-modified src/a.rs must be skipped"
     );
-    assert!(diff_str.contains("+pub fn b() -> i32 { 20 }"));
-    assert!(diff_str.contains("+pub fn c() -> i32 { 30 }"));
+    assert!(!diff_str.contains("+pub fn b() -> i32 { 20 }"));
+    assert!(!diff_str.contains("+pub fn c() -> i32 { 30 }"));
 
     let verify_dir = tmp.path().join("verify_apply");
     copy_dir_recursive_preserving_symlinks(&repo, &verify_dir).unwrap();
     let verify_sb = DisposableSandboxDir::in_tempdir(&tmp, &verify_dir).unwrap();
     preinit_reset_workspace(&verify_sb, Some(&base_sha)).unwrap();
-    let patch_path = tmp.path().join("salvaged.patch");
+    let patch_path = tmp.path().join("root.patch");
     std::fs::write(&patch_path, &exported.unified_diff).unwrap();
     git_cmd(&verify_dir, &["apply", patch_path.to_str().unwrap()]);
     assert_eq!(
@@ -208,11 +213,11 @@ async fn disjoint_child_salvages_onto_nonempty_root_scaffold_and_skips_conflicts
     );
     assert_eq!(
         std::fs::read_to_string(verify_dir.join("src/b.rs")).unwrap(),
-        "pub fn b() -> i32 { 20 }\n"
+        "pub fn b() -> i32 { 2 }\n"
     );
     assert_eq!(
         std::fs::read_to_string(verify_dir.join("src/c.rs")).unwrap(),
-        "pub fn c() -> i32 { 30 }\n"
+        "pub fn c() -> i32 { 3 }\n"
     );
 
     let _ = remove_path_or_dir_writable(&exo_control_root_for_repo(&repo));
@@ -460,6 +465,7 @@ async fn linked_git_worktree_clone_reset_jj_finalize_and_fork_preserve_host_work
     )
     .unwrap();
     std::os::unix::fs::symlink("lib.rs", main_repo.join("src/rel_link.rs")).unwrap();
+    add_test_for_source(&main_repo, "src/lib.rs");
     git_cmd(&main_repo, &["add", "."]);
     git_cmd(&main_repo, &["commit", "-m", "c1 base on main"]);
     let main_base_sha = git_cmd(&main_repo, &["rev-parse", "HEAD"]);
@@ -476,6 +482,8 @@ async fn linked_git_worktree_clone_reset_jj_finalize_and_fork_preserve_host_work
             linked_wt.to_str().unwrap(),
         ],
     );
+    std::fs::create_dir_all(linked_wt.join(".venv/bin")).unwrap();
+    std::os::unix::fs::symlink(tmp.path(), linked_wt.join(".venv/bin/python")).unwrap();
     let dot_git_meta = std::fs::symlink_metadata(linked_wt.join(".git")).unwrap();
     assert!(
         dot_git_meta.file_type().is_file() && !dot_git_meta.file_type().is_symlink(),
@@ -546,6 +554,7 @@ async fn linked_git_worktree_clone_reset_jj_finalize_and_fork_preserve_host_work
     assert!(!sandbox_ws.join(".git/commondir").exists());
     assert!(!sandbox_ws.join(".git/objects/info/alternates").exists());
     assert!(!sandbox_ws.join("target/huge_dummy.bin").exists());
+    assert!(!sandbox_ws.join(".venv").exists());
     assert!(
         sandbox_ws.join("src/target/nested_src.rs").is_file(),
         "nested non-root src/target must still be copied"
@@ -589,7 +598,7 @@ async fn linked_git_worktree_clone_reset_jj_finalize_and_fork_preserve_host_work
         .seal_checkpoint(
             TurnId(0),
             "set answer to 42",
-            &NonEmptyVec::singleton("true".to_string()),
+            &unittest_argv(),
         )
         .await
         .unwrap();
@@ -605,7 +614,7 @@ async fn linked_git_worktree_clone_reset_jj_finalize_and_fork_preserve_host_work
         .seal_checkpoint(
             TurnId(1),
             "set answer to 99",
-            &NonEmptyVec::singleton("true".to_string()),
+            &unittest_argv(),
         )
         .await
         .unwrap();
@@ -623,10 +632,12 @@ async fn linked_git_worktree_clone_reset_jj_finalize_and_fork_preserve_host_work
     .unwrap();
     verify_sandbox_vcs_ownership(&sandbox_ws).expect("absolute self-git_target valid on parent");
 
+    std::fs::create_dir_all(sandbox_ws.join("target")).unwrap();
     let child_ws = tmp.path().join("fork_child_ws");
     let _child_sb = DisposableSandboxDir::fork_from_sandbox(&sandbox_ws, &child_ws)
         .expect("fork_from_sandbox");
     verify_sandbox_vcs_ownership(&child_ws).expect("child ownership verified");
+    assert!(!child_ws.join("target").exists());
     assert_eq!(
         std::fs::read(child_ws.join(".jj/repo/store/git_target")).unwrap(),
         b"../../../.git"

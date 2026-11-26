@@ -2,27 +2,13 @@
 //! and `--import-from-deepswe` importer (`ADR-04`).
 
 use super::error::GymManifestError;
-use super::partition::{canonical_deepswe_113_vault, extract_repo_slug};
+use super::partition::{canary_5_task_ids, canonical_deepswe_113_vault, extract_repo_slug, frozen_deepswe_dev30_sha256};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// Schema version tag written into imported [`DeepSweTaskManifest`] JSON files.
 pub const DEEPSWE_MANIFEST_SCHEMA_VERSION: &str = "portia-deepswe-manifest-v1";
-
-/// Frozen SHA-256 of `"\n".join(sorted(dev_task_ids))` for the repo-disjoint 30-task
-/// `DeepSWE v1.1` dev split (`canonical_deepswe_113_vault()`, `seed = 42`, `0` repo leakage).
-pub const FROZEN_DEEPSWE_DEV30_SHA256: &str =
-    "02bbdc756141b29f1f2e86cbd8aa86b8e67bdda47f258c28f7a63e6b25641497";
-
-/// Canonical 5-task canary subset covering Python, Rust/TS, and XML repositories (`ADR-04`).
-pub const CANARY_5_TASK_IDS: [&str; 5] = [
-    "boa-hierarchical-evaluation-cancellation",
-    "bandit-incremental-cache-control",
-    "mashumaro-flattened-dataclass-fields",
-    "aiomonitor-task-snapshots-diff",
-    "etree-xml-diff-patch",
-];
 
 /// Suite filter passed via `portia-lab gym --suite <filter>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,7 +237,7 @@ impl DeepSweTaskManifest {
     ) -> Result<Vec<DeepSweTaskSpec>, GymManifestError> {
         let vault = canonical_deepswe_113_vault();
         let selected: Vec<DeepSweTaskSpec> = match suite {
-            GymSuiteFilter::Canary5 => CANARY_5_TASK_IDS
+            GymSuiteFilter::Canary5 => canary_5_task_ids()
                 .iter()
                 .filter_map(|&cid| self.tasks.iter().find(|t| t.task_id == cid).cloned())
                 .collect(),
@@ -493,9 +479,9 @@ pub fn import_deepswe_manifest(
             })?;
 
         let digest = compute_dev_split_sha256(&parsed_splits.dev_task_ids);
-        if digest != FROZEN_DEEPSWE_DEV30_SHA256 {
+        if digest != frozen_deepswe_dev30_sha256() {
             return Err(GymManifestError::Dev30SplitDigestMismatch {
-                expected: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+                expected: frozen_deepswe_dev30_sha256().to_string(),
                 actual: digest,
             });
         }
@@ -731,11 +717,9 @@ pub fn load_gym_manifest_json(path: &Path) -> Result<DeepSweTaskManifest, GymMan
                 detail: "duplicate task_id in manifest".to_string(),
             });
         }
-        let in_canonical_113 = super::partition::ALL_DEEPSWE_113_TASK_IDS
-            .contains(&task.task_id.as_str());
         let in_dev = vault.dev_task_ids.contains(&task.task_id);
         let in_blind = vault.blind_vault_task_ids.contains(&task.task_id);
-        if !in_canonical_113 || (!in_dev && !in_blind) {
+        if !in_dev && !in_blind {
             return Err(GymManifestError::InvalidTaskContract {
                 task_id: task.task_id.clone(),
                 detail: "task_id is not a member of canonical DeepSWE-113 (Dev-30 ∪ Blind-83)"
@@ -751,18 +735,18 @@ pub fn load_gym_manifest_json(path: &Path) -> Result<DeepSweTaskManifest, GymMan
     let exact_tasks_sha = compute_dev_split_sha256(&all_ids);
     let all_in_dev = dev_ids_in_manifest.len() == manifest.tasks.len();
     let split_valid = if manifest.tasks.len() <= 30 {
-        (manifest.split_sha256 == FROZEN_DEEPSWE_DEV30_SHA256 && all_in_dev)
+        (manifest.split_sha256 == frozen_deepswe_dev30_sha256() && all_in_dev)
             || manifest.split_sha256 == exact_tasks_sha
     } else {
-        (manifest.split_sha256 == FROZEN_DEEPSWE_DEV30_SHA256
-            && compute_dev_split_sha256(&dev_ids_in_manifest) == FROZEN_DEEPSWE_DEV30_SHA256)
+        (manifest.split_sha256 == frozen_deepswe_dev30_sha256()
+            && compute_dev_split_sha256(&dev_ids_in_manifest) == frozen_deepswe_dev30_sha256())
             || manifest.split_sha256 == exact_tasks_sha
     };
     if !split_valid {
-        let expected = if manifest.split_sha256 == FROZEN_DEEPSWE_DEV30_SHA256
+        let expected = if manifest.split_sha256 == frozen_deepswe_dev30_sha256()
             && manifest.tasks.len() > 30
         {
-            FROZEN_DEEPSWE_DEV30_SHA256.to_string()
+            frozen_deepswe_dev30_sha256().to_string()
         } else {
             exact_tasks_sha
         };

@@ -1,5 +1,5 @@
 //! Shielded two-tier `GymEpisodeFinalizer` guaranteeing clean, non-binary `model.patch` export
-//! (including unmerged `.exo_workspaces/*` child salvage on timeout/`max_turns`), pre-episode
+//! from the root workspace on timeout or turn limit, pre-episode
 //! dirty `HEAD` reset to `base_git_rev`, post-snapshot `vcs_replay.jj.tar.gz` archiving, and
 //! strict `docker rm -f -v` container cleanup (`0` `docker rmi`, `ADR-04`).
 
@@ -18,10 +18,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
-const TIER1_PATCH_EXPORT_TIMEOUT: Duration = Duration::from_secs(20);
+const ROOT_FINALIZE_TIMEOUT: Duration = Duration::from_secs(20);
 const JJ_REPLAY_ARCHIVE_TIMEOUT: Duration = Duration::from_secs(45);
 const GUEST_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-const TIER2_SALVAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTAINER_PATCH_EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTAINER_PREINIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTAINER_RM_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTAINER_GUEST_BIN: &str = "/opt/exo/bin/portia-exo-guest";
@@ -160,15 +160,11 @@ pub(crate) fn export_clean_local_patch(
 ) -> Result<ExportedWorkspacePatch, GymFinalizerError> {
     let trimmed = base_git_rev.trim();
     let opt_rev = (!trimmed.is_empty()).then_some(trimmed);
-    let exported = export_clean_workspace_patch(workspace_root, opt_rev).map_err(|detail| {
+    export_clean_workspace_patch(workspace_root, opt_rev).map_err(|detail| {
         GymFinalizerError::PatchExportFailed {
             container_id: workspace_root.display().to_string(),
             detail,
         }
-    })?;
-    Ok(ExportedWorkspacePatch {
-        unified_diff: sanitize_unified_git_patch(&exported.unified_diff),
-        origin: exported.origin,
     })
 }
 
@@ -191,7 +187,7 @@ pub(crate) async fn export_clean_container_patch(
         .stderr(Stdio::piped())
         .output();
 
-    let out = match tokio::time::timeout(TIER2_SALVAGE_TIMEOUT, fut).await {
+    let out = match tokio::time::timeout(CONTAINER_PATCH_EXPORT_TIMEOUT, fut).await {
         Ok(Ok(o)) => o,
         Ok(Err(err)) => {
             return Err(GymFinalizerError::PatchExportFailed {
@@ -206,7 +202,7 @@ pub(crate) async fn export_clean_container_patch(
                 container_id: container_id.to_string(),
                 detail: format!(
                     "`{CONTAINER_GUEST_BIN} export-clean-patch` timed out after {}s",
-                    TIER2_SALVAGE_TIMEOUT.as_secs()
+                    CONTAINER_PATCH_EXPORT_TIMEOUT.as_secs()
                 ),
             });
         }
@@ -434,10 +430,8 @@ fn write_patch_atomic(
 
 /// Episode container lifecycle & timeout-proof `model.patch` finalizer (`ADR-04`).
 ///
-/// Runs `sb.extract_git_patch_against_base()` FIRST so final-turn `@` working-copy edits are
-/// snapshotted and exported to `.git`, then applies clean non-binary / child-salvage extraction
-/// and archives `vcs_replay.jj.tar.gz` BEFORE shutting down the guest and removing the container
-/// (`0` `docker rmi`).
+/// Writes the root working-copy patch against the base revision, records the JJ replay archive,
+/// and then shuts down the guest and removes the task container.
 #[derive(Debug)]
 pub struct GymEpisodeFinalizer {
     task_id: String,
@@ -541,109 +535,43 @@ impl GymEpisodeFinalizer {
 
         let container_id_backstop = container_id.clone();
         let join_res = tokio::spawn(async move {
-            let mut tier1_err: Option<String> = None;
-            let mut tier1_sanitized_patch: Option<Vec<u8>> = None;
-
-            // 1. Finalize `@` working-copy edits to Git HEAD and snapshot before streaming `vcs_replay.jj.tar.gz`!
-            if let Some(ref mut sb_arc) = sandbox {
-                if let Some(sb_mut) = Arc::get_mut(sb_arc) {
-                    let _ = tokio::time::timeout(
-                        TIER1_PATCH_EXPORT_TIMEOUT,
-                        sb_mut.finalize_to_git_head(),
-                    )
+            // Keep the archive's Git HEAD synchronized with the root JJ snapshot.
+            if let Some(sb) = sandbox.as_mut().and_then(Arc::get_mut) {
+                let _ = tokio::time::timeout(ROOT_FINALIZE_TIMEOUT, sb.finalize_to_git_head())
                     .await;
-                }
-                match tokio::time::timeout(
-                    TIER1_PATCH_EXPORT_TIMEOUT,
-                    sb_arc.extract_git_patch_against_base(),
-                )
-                .await
-                {
-                    Ok(Ok(raw_patch)) => {
-                        tier1_sanitized_patch =
-                            Some(sanitize_unified_git_patch(raw_patch.as_bytes()));
-                    }
-                    Ok(Err(err)) => {
-                        tier1_err = Some(err.to_string());
-                    }
-                    Err(_) => {
-                        tier1_err = Some(format!(
-                            "extract_git_patch_against_base timed out after {}s",
-                            TIER1_PATCH_EXPORT_TIMEOUT.as_secs()
-                        ));
-                    }
-                }
             }
 
-            // 2. Run clean non-binary + unmerged `.exo_workspaces/*` child salvage export on local or Docker workspace:
-            let mut salvaged_via_fallback = tier1_err.is_some();
-            let exported_patch: Option<Vec<u8>> = if let Some(ref local_ws) = local_workspace_root {
-                match export_clean_local_patch(local_ws, &base_git_rev) {
-                    Ok(exported) => {
-                        if exported.origin.salvaged_via_fallback() {
-                            salvaged_via_fallback = true;
-                        }
-                        Some(exported.unified_diff)
-                    }
-                    Err(local_err) => {
-                        if let Some(t1) = tier1_sanitized_patch.take() {
-                            Some(t1)
-                        } else {
-                            return Err(local_err);
-                        }
-                    }
-                }
+            // The one-shot exporter runs the same root-tree diff locally and in a container.
+            let exported = if let Some(local_ws) = &local_workspace_root {
+                export_clean_local_patch(local_ws, &base_git_rev)
             } else if !container_id.trim().is_empty() {
-                match export_clean_container_patch(&container_id, &workdir, &base_git_rev).await {
-                    Ok(exported) => {
-                        if exported.origin.salvaged_via_fallback() {
-                            salvaged_via_fallback = true;
-                        }
-                        Some(exported.unified_diff)
-                    }
-                    Err(tier2_err) => {
-                        if let Some(t1) = tier1_sanitized_patch.take() {
-                            Some(t1)
-                        } else {
-                            if let Some(ref sb) = sandbox {
-                                let _ =
-                                    tokio::time::timeout(GUEST_SHUTDOWN_TIMEOUT, sb.port().shutdown())
-                                        .await;
-                            }
-                            drop(sandbox);
-                            let _ = remove_container_strict(&container_id).await;
-                            return Err(match tier1_err {
-                                Some(t1_msg) => GymFinalizerError::PatchExportFailed {
-                                    container_id,
-                                    detail: format!("tier1={t1_msg}; tier2={tier2_err}"),
-                                },
-                                None => tier2_err,
-                            });
-                        }
-                    }
-                }
+                export_clean_container_patch(&container_id, &workdir, &base_git_rev).await
             } else {
-                tier1_sanitized_patch
+                Err(GymFinalizerError::PatchExportFailed {
+                    container_id: container_id.clone(),
+                    detail: "missing root workspace or container for patch export".to_string(),
+                })
+            };
+            let patch = exported.and_then(|patch| {
+                write_patch_atomic(&container_id, &patch_output_path, &patch.unified_diff)?;
+                Ok(patch)
+            });
+            let patch = match patch {
+                Ok(patch) => patch,
+                Err(err) => {
+                    if let Some(sb) = &sandbox {
+                        let _ = tokio::time::timeout(GUEST_SHUTDOWN_TIMEOUT, sb.port().shutdown())
+                            .await;
+                    }
+                    drop(sandbox);
+                    if !container_id.trim().is_empty() {
+                        let _ = remove_container_strict(&container_id).await;
+                    }
+                    return Err(err);
+                }
             };
 
-            // 3. Persist `model.patch` atomically BEFORE `vcs_replay.jj.tar.gz` archiving so a replay
-            // archive failure never discards a valid salvaged `model.patch` (`R-7`)!
-            let patch_bytes = exported_patch.unwrap_or_default();
-            if let Err(write_err) =
-                write_patch_atomic(&container_id, &patch_output_path, &patch_bytes)
-            {
-                if let Some(ref sb) = sandbox {
-                    let _ =
-                        tokio::time::timeout(GUEST_SHUTDOWN_TIMEOUT, sb.port().shutdown()).await;
-                }
-                drop(sandbox);
-                if !container_id.trim().is_empty() {
-                    let _ = remove_container_strict(&container_id).await;
-                }
-                return Err(write_err);
-            }
-
-            // 4. Stream `vcs_replay.jj.tar.gz` AFTER `model.patch` is safely on disk, degrading
+            // Stream `vcs_replay.jj.tar.gz` AFTER `model.patch` is safely on disk, degrading
             // archive failures to `jj_replay_archive_warning` (`R-7`).
             let archive_target = patch_output_path
                 .parent()
@@ -692,8 +620,8 @@ impl GymEpisodeFinalizer {
                 task_id,
                 container_id,
                 patch_path: patch_output_path,
-                patch_bytes: patch_bytes.len(),
-                salvaged_via_fallback,
+                patch_bytes: patch.unified_diff.len(),
+                salvaged_via_fallback: patch.origin.salvaged_via_fallback(),
                 container_removed,
                 jj_replay_archive_path,
                 jj_replay_archive_warning,

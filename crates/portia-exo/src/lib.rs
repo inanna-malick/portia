@@ -77,7 +77,6 @@ pub use schema::{
     ToolSchemaDef, UnorderedJsonObjectLark, EXO_TOOL_DECLARE_JSON,
 };
 pub use types::{
-    is_explicit_bash_verification_cmd, is_explicit_python_verification_source,
     normalize_exo_wire_body, ActorId, BashRequest, CheckpointId, CommitRequest, EditRequest,
     EscalateRequest, ExoToolCall, ExoToolOutcome, FileSpanExcerpt, FoldRequest, ForkBootMode,
     ForkRequest, LineSpanSpec, MsgParentRequest, MsgSubagentRequest, NonEmptyVec, OwnedPathSet,

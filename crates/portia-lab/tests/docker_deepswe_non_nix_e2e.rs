@@ -639,7 +639,7 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
         ScriptedDockerTurn::json(
             ExoChannel::Edit,
             &EditRequest {
-                edits: NonEmptyVec::singleton(SingleFileEdit {
+                edits: NonEmptyVec::from_head_tail(SingleFileEdit {
                     path: WorkspaceRelPath::new("httpx/_exo_non_nix_probe.py").expect("path"),
                     old: String::new(),
                     new: concat!(
@@ -649,7 +649,19 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
                     )
                     .to_string(),
                     replace_all: false,
-                }),
+                }, [SingleFileEdit {
+                    path: WorkspaceRelPath::new("tests/test_exo_probe_contract.py").expect("path"),
+                    old: String::new(),
+                    new: concat!(
+                        "from inspect import signature\n",
+                        "from httpx._exo_non_nix_probe import parse_boundary_params\n\n",
+                        "def test_signature():\n",
+                        "    assert list(signature(parse_boundary_params).parameters) == ['header_value']\n\n",
+                        "def test_single_boundary():\n",
+                        "    assert parse_boundary_params('multipart/form-data; boundary=xyz') == {'boundary': 'xyz'}\n",
+                    ).to_string(),
+                    replace_all: false,
+                }]),
             },
         ),
     );
@@ -662,12 +674,8 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
             &CommitRequest {
                 message: "@scaffold parse_boundary_params contract".to_string(),
                 verify_cmd: NonEmptyVec::from_head_tail(
-                    "python3".to_string(),
-                    [
-                        "-m".to_string(),
-                        "py_compile".to_string(),
-                        "httpx/_exo_non_nix_probe.py".to_string(),
-                    ],
+                    "pytest".into(),
+                    ["-q".into(), "tests/test_exo_probe_contract.py::test_signature".into()],
                 ),
             },
         ),
@@ -713,6 +721,9 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
                     old: String::new(),
                     new: concat!(
                         "from httpx._exo_non_nix_probe import parse_boundary_params\n\n",
+                        "def test_callable_contract() -> None:\n",
+                        "    from inspect import signature\n",
+                        "    assert list(signature(parse_boundary_params).parameters) == ['header_value']\n\n",
                         "def test_empty_and_plain_media_type() -> None:\n",
                         "    assert parse_boundary_params('') == {}\n",
                         "    assert parse_boundary_params('multipart/form-data') == {}\n\n",
@@ -743,12 +754,8 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
             &CommitRequest {
                 message: "@spec unit tests for parse_boundary_params".to_string(),
                 verify_cmd: NonEmptyVec::from_head_tail(
-                    "python3".to_string(),
-                    [
-                        "-m".to_string(),
-                        "py_compile".to_string(),
-                        "tests/test_exo_non_nix_probe.py".to_string(),
-                    ],
+                    "pytest".into(),
+                    ["-q".into(), "tests/test_exo_non_nix_probe.py::test_callable_contract".into()],
                 ),
             },
         ),
@@ -813,12 +820,8 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
             &CommitRequest {
                 message: "@impl parse_boundary_params implementation".to_string(),
                 verify_cmd: NonEmptyVec::from_head_tail(
-                    "python3".to_string(),
-                    [
-                        "-m".to_string(),
-                        "py_compile".to_string(),
-                        "httpx/_exo_non_nix_probe.py".to_string(),
-                    ],
+                    "pytest".into(),
+                    ["-q".into(), "tests/test_exo_probe_contract.py::test_single_boundary".into()],
                 ),
             },
         ),

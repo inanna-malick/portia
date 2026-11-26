@@ -912,6 +912,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
     let fail_dir = tmp.path().join("gym_fail_dir");
     std::fs::create_dir_all(&fail_dir).unwrap();
     let fail_pkt = GymEpisodeForensicPacket {
+        episode_id: None,
         task_id: "task-xss-<script>".to_string(),
         turns_executed: 2,
         final_epistemic_state: ExoEpistemicState::default(),
@@ -936,8 +937,6 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         }),
         visit48_sidecar_path: None,
         initial_root_episode_state: None,
-        root_replay_tape: None,
-        replay_tape: None,
         episode_replay_tapes: Default::default(),
         actor_turn_records: vec![turn0, turn1],
         sibling_mining: None,

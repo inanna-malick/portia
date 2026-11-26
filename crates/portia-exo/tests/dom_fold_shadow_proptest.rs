@@ -236,7 +236,7 @@ fn make_turn_node(turn_id: TurnId, call: ExoToolCall, obs_body: &str, mutated: b
         post_turn_snapshot: Some(SnapshotId::new(format!("post_{turn_id}"))),
         retained_thinking_md: Some(cot_md),
         raw_payload: action_json,
-        call,
+        call: Some(call),
         action_wire_text,
         action_tokens,
         action_bank: CartridgeBank::ExoPayload(channel),

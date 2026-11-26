@@ -22,6 +22,7 @@ portia-rust-ast = { path = "../portia-rust-ast" }
 safetensors.workspace = true
 scopeguard.workspace = true
 sha2.workspace = true
+shell-words = "1.1"
 similar.workspace = true
 tar.workspace = true
 uuid.workspace = true
