@@ -51,10 +51,15 @@ pub(crate) fn render_reduction_primary(
             stage1.upstream_spec.skin,
             &stage1.upstream_spec.entities,
             &stage1.upstream_spec.premise_dag,
-            None,
+            stage1.upstream_spec.indirect_projection.as_ref(),
             &[],
             &mut dummy_spans,
             0,
+        ));
+        out.push_str("\n\n");
+        out.push_str(&super::describe_stage_injection_target(
+            spec,
+            stage1.injected_leaf_node,
         ));
         out.push_str("\n\nStage-2 problem:\n");
     }
@@ -104,8 +109,9 @@ fn render_single_instance(
             buf.push_str("| step_key | premise |\n| --- | --- |\n");
             for node in &ordered_nodes {
                 buf.push_str(&format!(
-                    "| {} | {} |\n",
+                    "| {} | [N{}] {} |\n",
                     node.presentation_order_key,
+                    node.id.0,
                     describe_premise_node(node, entities)
                 ));
             }
@@ -122,8 +128,9 @@ fn render_single_instance(
             buf.push_str("Premise ledger:\n");
             for node in &ordered_nodes {
                 buf.push_str(&format!(
-                    "- [t={}] {}\n",
+                    "- [t={}] [N{}] {}\n",
                     node.presentation_order_key,
+                    node.id.0,
                     describe_premise_node(node, entities)
                 ));
             }
@@ -138,8 +145,11 @@ fn render_single_instance(
         }
         _ => {
             for node in &ordered_nodes {
-                buf.push_str(&describe_premise_node(node, entities));
-                buf.push_str(". ");
+                buf.push_str(&format!(
+                    "[N{}] {}. ",
+                    node.id.0,
+                    describe_premise_node(node, entities)
+                ));
             }
             for dist in &dag.distractors {
                 buf.push_str(&format!(
