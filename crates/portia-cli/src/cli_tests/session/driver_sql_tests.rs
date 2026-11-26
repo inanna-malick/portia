@@ -86,12 +86,12 @@ fn headless_worker_reset_preserves_unverified_writes() {
     );
     assert!(write.ok);
     let mut worker = super::spawn_test_stdio_worker_for_turns(&[]);
-    let result = crate::worker::run_headless_epistemic_turn_sequence_with_widget_into(
+    let result = crate::worker::run_headless_turn_sequence_with_policy_into(
         &mut driver,
         &mut worker,
         "Continue after resetting the worker.",
         1,
-        true,
+        portia_runtime::SessionResetPolicy::ResetKvPreserveDbSession,
         &mut Vec::new(),
         |_, _| unreachable!("worker has no scripted turns"),
     );

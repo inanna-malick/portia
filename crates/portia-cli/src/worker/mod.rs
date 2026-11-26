@@ -100,6 +100,9 @@ pub fn resolve_default_worker_command(
     Ok(parts.join(" "))
 }
 
+#[cfg(any(not(feature = "tui"), test))]
+pub(crate) use headless_loop::run_headless_turn_sequence_with_policy_into;
+
 pub use headless_loop::{
     run_headless_epistemic_turn_sequence_into,
     run_headless_epistemic_turn_sequence_with_widget_into, run_headless_worker_session,

@@ -59,7 +59,8 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
     use crate::cli_commands::run_cmd::MISSING_TUI_FEATURE_MSG;
     use crate::cli_commands::session_init::init_headless_sql_worker_session;
     use crate::cli_commands::{format_human_readable_session_events, parse_repl_command, LineInputFrontend, ReplCommand};
-    use crate::worker::run_headless_epistemic_turn_sequence_with_widget_into;
+    use crate::worker::run_headless_turn_sequence_with_policy_into;
+    use portia_runtime::SessionResetPolicy;
 
     if tui {
         bail!("{MISSING_TUI_FEATURE_MSG}");
@@ -74,7 +75,7 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
         session.write_policy.is_yolo(),
         session.max_turns
     );
-    let mut needs_reset = true;
+    let mut reset_policy = SessionResetPolicy::ResetKvPreserveDbSession;
     let mut frontend = LineInputFrontend::new_repl_stdio();
     while let Some(line) = frontend.read_command_line("portia> ")? {
         match parse_repl_command(&line) {
@@ -96,7 +97,7 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
                 );
             }
             ReplCommand::Reset => {
-                needs_reset = true;
+                reset_policy = SessionResetPolicy::ResetKvPreserveDbSession;
                 session.driver.clear_session_candidate_rows();
                 session.worker.reset_session()?;
                 eprintln!(
@@ -114,12 +115,12 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
             ReplCommand::TaskPrompt(task_prompt) => {
                 let mut events = Vec::new();
                 let fe_cell = std::cell::RefCell::new(&mut frontend);
-                let res = run_headless_epistemic_turn_sequence_with_widget_into(
+                let res = run_headless_turn_sequence_with_policy_into(
                     &mut session.driver,
                     &mut session.worker,
                     &task_prompt,
                     session.max_turns,
-                    needs_reset,
+                    reset_policy,
                     &mut events,
                     |widget, q| {
                         fe_cell
@@ -127,10 +128,12 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
                             .read_ask_reply(q, ask_reply_str, &widget)
                     },
                 );
-                needs_reset = res.is_err();
-                if res.is_err() {
+                reset_policy = if res.is_err() {
                     let _ = session.worker.reset_session();
-                }
+                    SessionResetPolicy::ResetKvPreserveDbSession
+                } else {
+                    SessionResetPolicy::PreserveWarmSessionKv
+                };
                 if !events.is_empty() {
                     println!("{}", format_human_readable_session_events(&events));
                 }
