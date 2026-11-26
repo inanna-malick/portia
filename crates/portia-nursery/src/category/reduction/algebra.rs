@@ -362,13 +362,8 @@ fn inject_stage_value_into_dag(
             }
         }
         PremiseRule::GroupOriginMod { modulus, residue } => {
-            if let SemanticValue::Residue {
-                modulus: sm,
-                value: sv,
-            } = upstream_val
-            {
-                let m = (*sm).max(1);
-                *modulus = m;
+            if let SemanticValue::Residue { value: sv, .. } = upstream_val {
+                let m = (*modulus).max(1);
                 *residue = *sv % m;
             } else if let Some(k) = as_int {
                 let m = i64::from((*modulus).max(1));

@@ -1154,19 +1154,29 @@ fn build_options_for_algebra(
                     _ => (0, 0, CardinalDir::North),
                 };
                 let gold = SemanticValue::Coord2D { x, y, heading };
+                let dx = if tape.choose_index(ShrinkStage::Leaf, "leaf/opt/coord_dx_sign", 2) == 0 {
+                    2
+                } else {
+                    -2
+                };
+                let dy = if tape.choose_index(ShrinkStage::Leaf, "leaf/opt/coord_dy_sign", 2) == 0 {
+                    2
+                } else {
+                    -2
+                };
                 let alt1 = SemanticValue::Coord2D {
-                    x: x + 2,
+                    x: x + dx,
                     y,
                     heading: heading.apply_turn(TurnStep::TurnRight90),
                 };
                 let alt2 = SemanticValue::Coord2D {
                     x,
-                    y: y - 2,
+                    y: y + dy,
                     heading: heading.apply_turn(TurnStep::TurnLeft90),
                 };
                 let alt3 = SemanticValue::Coord2D {
-                    x: x + 2,
-                    y: y - 2,
+                    x: x + dx,
+                    y: y + dy,
                     heading: heading.apply_turn(TurnStep::TurnAround180),
                 };
                 pack_four_options(tape, gold, [alt1, alt2, alt3], entities)
@@ -1905,7 +1915,8 @@ pub(crate) fn generate_reduction_twin_from_tapes(
                     .first()
                     .map_or(SemanticValue::Integer(0), |o| o.value.clone()),
             };
-            let right_raw_alts = distractor_values_for_gold(&right_raw_gold, &right.entities);
+            let right_raw_alts =
+                distractor_values_for_gold(&mut right_tape, &right_raw_gold, &right.entities);
 
             let mut domain_keys: Vec<SemanticValue> = if ind_algebra == ReductionAlgebra::Permutation
             {
@@ -1935,16 +1946,19 @@ pub(crate) fn generate_reduction_twin_from_tapes(
                     domain_keys.push(alt.clone());
                 }
             }
-            let table: Vec<(SemanticValue, SemanticValue)> = domain_keys
-                .into_iter()
-                .enumerate()
-                .map(|(i, key_val)| {
-                    (
-                        key_val,
-                        SemanticValue::Symbol(format!("tier_code_{}", 100 + i * 7)),
-                    )
-                })
+            let mut code_symbols: Vec<SemanticValue> = (0..domain_keys.len())
+                .map(|i| SemanticValue::Symbol(format!("tier_code_{}", 100 + i * 7)))
                 .collect();
+            for i in (1..code_symbols.len()).rev() {
+                let j = right_tape.choose_index(
+                    ShrinkStage::Leaf,
+                    &format!("twin/leaf/code_perm/{i}"),
+                    (i + 1) as u64,
+                );
+                code_symbols.swap(i, j);
+            }
+            let table: Vec<(SemanticValue, SemanticValue)> =
+                domain_keys.into_iter().zip(code_symbols).collect();
 
             let map_to_code = |raw: &SemanticValue| -> SemanticValue {
                 table
@@ -2000,6 +2014,7 @@ fn gold_option_label_for_world(spec: &ReductionWorldSpec) -> Option<OptionLabel>
 }
 
 fn distractor_values_for_gold(
+    tape: &mut ChoiceTape,
     gold: &SemanticValue,
     entities: &[EntityAtom],
 ) -> Vec<SemanticValue> {
@@ -2029,23 +2044,35 @@ fn distractor_values_for_gold(
                 },
             ]
         }
-        SemanticValue::Coord2D { x, y, heading } => vec![
-            SemanticValue::Coord2D {
-                x: *x + 2,
-                y: *y,
-                heading: heading.apply_turn(TurnStep::TurnRight90),
-            },
-            SemanticValue::Coord2D {
-                x: *x,
-                y: *y - 2,
-                heading: heading.apply_turn(TurnStep::TurnLeft90),
-            },
-            SemanticValue::Coord2D {
-                x: *x + 2,
-                y: *y - 2,
-                heading: heading.apply_turn(TurnStep::TurnAround180),
-            },
-        ],
+        SemanticValue::Coord2D { x, y, heading } => {
+            let dx = if tape.choose_index(ShrinkStage::Leaf, "distractor/coord_dx_sign", 2) == 0 {
+                2
+            } else {
+                -2
+            };
+            let dy = if tape.choose_index(ShrinkStage::Leaf, "distractor/coord_dy_sign", 2) == 0 {
+                2
+            } else {
+                -2
+            };
+            vec![
+                SemanticValue::Coord2D {
+                    x: *x + dx,
+                    y: *y,
+                    heading: heading.apply_turn(TurnStep::TurnRight90),
+                },
+                SemanticValue::Coord2D {
+                    x: *x,
+                    y: *y + dy,
+                    heading: heading.apply_turn(TurnStep::TurnLeft90),
+                },
+                SemanticValue::Coord2D {
+                    x: *x + dx,
+                    y: *y + dy,
+                    heading: heading.apply_turn(TurnStep::TurnAround180),
+                },
+            ]
+        }
         SemanticValue::Integer(cnt) => vec![
             SemanticValue::Integer(*cnt + 1),
             SemanticValue::Integer(if *cnt > 0 { *cnt - 1 } else { *cnt + 4 }),
@@ -2252,7 +2279,7 @@ fn attach_fresh_upstream_stage(
                 }
             }
             let s1_gold = SemanticValue::Bool(desired_bool);
-            let s1_alts = distractor_values_for_gold(&s1_gold, &s1_ents);
+            let s1_alts = distractor_values_for_gold(tape, &s1_gold, &s1_ents);
             let s1_opts = pack_options_avoiding_labels(
                 tape,
                 s1_gold,
@@ -2439,7 +2466,7 @@ fn attach_fresh_upstream_stage(
                     avoid.push(s1_lbl);
                 }
             }
-            let alts = distractor_values_for_gold(gold_v, &spec.entities);
+            let alts = distractor_values_for_gold(tape, gold_v, &spec.entities);
             spec.options = pack_options_avoiding_labels(
                 tape,
                 gold_v.clone(),
@@ -2531,7 +2558,7 @@ fn build_integer_stage1_world(
             modulus,
             value: target_k as u32,
         };
-        let alts = distractor_values_for_gold(&gold, &s1_ents);
+        let alts = distractor_values_for_gold(tape, &gold, &s1_ents);
         let options = pack_options_avoiding_labels(
             tape,
             gold,
@@ -2646,7 +2673,7 @@ fn build_integer_stage1_world(
             notation: NumberNotation::Integer,
             unit: QuantityUnit::Items,
         };
-        let alts = distractor_values_for_gold(&gold, &s1_ents);
+        let alts = distractor_values_for_gold(tape, &gold, &s1_ents);
         let options = pack_options_avoiding_labels(
             tape,
             gold,
