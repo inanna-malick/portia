@@ -85,7 +85,7 @@ def extract_deepswe_repo_slug(task_id: str) -> str:
     return head if sep and head else task_id
 
 
-# Canonical 10-habitat prompt suite crafted with literal 0/113 task-ID and 0/88 repo-slug substring overlap:
+# Canonical 10-habitat prompt suite crafted with no task-ID or repository-slug overlap:
 CANONICAL_10_HABITAT_SUITE: dict[str, tuple[str, ...]] = {
     "WarmConv": (
         "My neighbor gave us a basket of tart autumn apples this afternoon. Suggest two cozy weekend bakes we could share over hot cider.",
@@ -205,7 +205,7 @@ _COMPILED_SLUG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _compile_repo
 
 @dataclass(frozen=True, slots=True)
 class FirewallAuditResult:
-    """Result of scanning habitat prompts against all `113` `DeepSWE v1.1` task IDs and `88` repo slugs."""
+    """Result of scanning habitat prompts against all `113` `DeepSWE v1.1` task IDs and their upstream repository slugs."""
 
     clean: bool
     matched_task_ids: tuple[str, ...]
@@ -213,7 +213,7 @@ class FirewallAuditResult:
 
 
 def audit_deepswe_113_firewall(texts: Sequence[str]) -> FirewallAuditResult:
-    """Verify strict `0/113` word-boundary task-ID and `0/88` anchored repo-path/package disjointness."""
+    """Verify strict `0/113` word-boundary task-ID and anchored repo-path/package disjointness."""
     if len(ALL_DEEPSWE_113_TASK_IDS) != 113:
         raise RuntimeError(f"Expected 113 DeepSWE task IDs, found {len(ALL_DEEPSWE_113_TASK_IDS)}")
 

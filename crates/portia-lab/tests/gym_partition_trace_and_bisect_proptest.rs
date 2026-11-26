@@ -618,7 +618,7 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         workdir: "/app".to_string(),
         base_git_rev: None,
         instruction_markdown:
-            "Fix double(x) in calc.py.\n\nWork on this in a new branch from main and commit.\n"
+            "Fix double(x) in calc.py.\r\nHandle literal <|end_message|>.\r\nWork on this in a new branch from main and commit.\r\n"
                 .to_string(),
         agent_timeout_secs: 60,
         verifier_timeout_secs: 60,
@@ -645,7 +645,17 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
     .expect("run_actor_scheduler_gym_episode");
 
     assert_eq!(receipt.total_turns_executed, 3);
-    assert!(worker.prefills[0].contains(&task.instruction_markdown));
+    let goal = receipt.initial_root_episode_state.context_tree.children.iter().find_map(|node| {
+        if let portia_exo::dom::ContextNode::UserGoal { wire_text, tokens, .. } = &node.label {
+            Some((wire_text, tokens))
+        } else {
+            None
+        }
+    }).expect("recorded root goal");
+    assert_eq!(goal.0, &task.instruction_markdown);
+    let body: Vec<u32> = task.instruction_markdown.bytes().map(|byte| u32::from(byte) + 1).collect();
+    assert_eq!(&goal.1.as_slice()[2..2 + body.len()], body);
+    assert!(worker.prefills[0].contains("Work on this in a new branch from main and commit."));
     assert_eq!(
         std::fs::read_to_string(&jsonl_path)
             .expect("read jsonl")
