@@ -321,7 +321,9 @@ impl WorkerTransport for GymMockWorker {
                 };
                 let assigned_aid = (next_states.n_anchors - 1) as i64;
                 // Write `states.safetensors` ONLY (ahead of `anchors.parquet`!), matching the real worker!
-                let tmp_b = tempfile::tempdir().expect("tmp st dir");
+                let stage = st_path.parent().expect("stage directory");
+                std::fs::create_dir_all(stage).expect("mkdir states parent");
+                let tmp_b = tempfile::tempdir_in(stage).expect("stage tempdir");
                 let dummy_anchors: Vec<portia_compiler::inkling::D1AnchorRecord> = (0..next_states.n_anchors)
                     .map(|idx| portia_compiler::inkling::D1AnchorRecord {
                         anchor_id: portia_core::AnchorId::new(idx as u64),
@@ -361,10 +363,8 @@ impl WorkerTransport for GymMockWorker {
                 let tmp_written =
                     write_d1_bundle(tmp_b.path(), &dummy_anchors, &next_states, &[], &[])
                         .expect("write tmp bundle");
-                if let Some(parent) = st_path.parent() {
-                    std::fs::create_dir_all(parent).expect("mkdir states parent");
-                }
-                std::fs::copy(&tmp_written.states_safetensors, st_path)
+                // The worker publishes by replacing the link, preserving previous generations.
+                std::fs::rename(&tmp_written.states_safetensors, st_path)
                     .expect("stream states.safetensors ahead of anchors.parquet");
                 Some(assigned_aid)
             } else {
