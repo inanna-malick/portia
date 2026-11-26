@@ -8,6 +8,7 @@ Verifies `status`, `tree`, `flares`, and `sql` across:
 """
 from __future__ import annotations
 
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -350,6 +351,106 @@ class TraceQueriesUnifiedViewSuite(unittest.TestCase):
                 self.assertEqual(raw_sql["rows"], [["ep-1", "failed"], ["ep-2", "passed"]])
             finally:
                 con.close()
+
+    def test_mixed_historical_reports_only_reconcile_unambiguous_attempts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = _write_sqlite_fixture(root / "trace.sqlite")
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute(
+                    "UPDATE exo_episodes SET episode_id = 'task-alpha-0', reward = NULL, verdict = NULL "
+                    "WHERE episode_id = 'ep-1'"
+                )
+                db.execute("UPDATE exo_turns SET episode_id = 'task-alpha-0' WHERE episode_id = 'ep-1'")
+                db.execute("UPDATE exo_episodes SET episode_id = 'task-gamma-1' WHERE episode_id = 'ep-2'")
+                db.execute("UPDATE exo_turns SET episode_id = 'task-gamma-1' WHERE episode_id = 'ep-2'")
+                db.execute(
+                    """
+                    INSERT INTO exo_episodes
+                    SELECT 'task-gamma-2', task_id, model, suite, 0, 'clean', 0.0, 'failed'
+                    FROM exo_episodes WHERE episode_id = 'task-gamma-1'
+                    """
+                )
+                db.executemany(
+                    "INSERT INTO exo_episodes VALUES (?, 'org/repo-task', 'Inkling-2-Mini', 'canary5', 1, 'clean', NULL, NULL)",
+                    [("org/repo-task-3",), ("org/repo-task-4",), ("org/repo-task-5",)],
+                )
+            records = [
+                {
+                    "status": "completed",
+                    "task_id": task_id,
+                    "episode": {
+                        "task_id": task_id,
+                        "patch_receipt": {"container_id": container_id},
+                        "verifier_receipt": {"verdict": verdict},
+                        "actor_turn_records": [
+                            {"global_step": 0, "actor_id": "root", "turn_id": 0, "channel": channel},
+                        ],
+                    },
+                }
+                for task_id, container_id, verdict, channel in [
+                    ("task-alpha", "legacy-alpha", "failed", "fork"),
+                    ("task-gamma", "legacy-gamma", "passed", "respond"),
+                    ("org/repo-task", "portia-exo-task-org-repo-task-123-3", "passed", "respond"),
+                    ("org/repo-task", "portia-exo-task-org-repo-task-123-4", "failed", "respond"),
+                    ("org/repo-task", "portia-exo-task-org-repo-task-123-5", "passed", "respond"),
+                    ("org/repo-task", "portia-exo-task-org-repo-task-456-5", "failed", "respond"),
+                ]
+            ]
+            report = root / "report.episodes.jsonl"
+            report.write_text("".join(json.dumps(rec) + "\n" for rec in records), encoding="utf-8")
+            with duckdb.connect(":memory:") as con:
+                trace_queries.mount_trace_views(con, sqlite_path=db_path)
+                self.assertEqual(
+                    con.execute("SELECT episode_id, passed FROM episodes_v ORDER BY episode_id").fetchall(),
+                    [
+                        ("legacy-gamma", True),
+                        ("org/repo-task-3", True),
+                        ("org/repo-task-4", False),
+                        ("org/repo-task-5", None),
+                        ("portia-exo-task-org-repo-task-123-5", True),
+                        ("portia-exo-task-org-repo-task-456-5", False),
+                        ("task-alpha-0", False),
+                        ("task-gamma-1", True),
+                        ("task-gamma-2", False),
+                    ],
+                )
+                self.assertEqual(
+                    con.execute("SELECT global_step FROM turns_v WHERE episode_id = 'task-alpha-0' ORDER BY global_step").fetchall(),
+                    [(0,), (1,), (2,)],
+                )
+
+    def test_posture_before_uses_previous_global_step_for_same_actor_and_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            records = [
+                ("first", "root", 3, 0, "verified"),
+                ("second", "root", 4, 0, "clean"),
+                ("first", "worker", 2, 1, "clean"),
+                ("first", "root", 0, 0, "dirty_unverified"),
+            ]
+            stream = Path(tmp) / "turns_stream.jsonl"
+            stream.write_text(
+                "".join(
+                    json.dumps(dict(episode_id=episode, actor_id=actor, global_step=step,
+                                    turn_id=turn, posture_after=posture)) + "\n"
+                    for episode, actor, step, turn, posture in records
+                ),
+                encoding="utf-8",
+            )
+            with duckdb.connect(":memory:") as con:
+                trace_queries.mount_trace_views(con, jsonl_path=stream)
+                rows = con.execute(
+                    """
+                    SELECT episode_id, actor_id, global_step, posture_before, posture_after
+                    FROM turns_v ORDER BY episode_id, global_step
+                    """
+                ).fetchall()
+                self.assertEqual(rows, [
+                    ("first", "root", 0, None, "dirty_unverified"),
+                    ("first", "worker", 2, None, "clean"),
+                    ("first", "root", 3, "dirty_unverified", "verified"),
+                    ("second", "root", 4, None, "clean"),
+                ])
 
     def test_jsonl_only_bundle_modes_and_cli_entrypoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

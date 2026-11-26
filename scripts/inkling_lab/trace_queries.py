@@ -9,6 +9,8 @@ Mounts whichever raw trace artifacts exist in a run directory:
 All raw table/view names remain directly queryable under read-only sandboxed `portia-lab trace sql`,
 while `status`, `tree`, `flares`, `phenomena`, and `html` execute canonical queries over normalized
 `turns_v` and `episodes_v` views.
+`turns_v.posture_before` is the preceding recorded posture for the same episode and actor.
+The first turn has no preceding posture.
 """
 from __future__ import annotations
 
@@ -34,6 +36,7 @@ TURNS_V_COLUMNS: tuple[str, ...] = (
     "turn_id",
     "role_stance",
     "channel",
+    "posture_before",
     "posture_after",
     "outcome_ok",
     "v41_whitened_max_lag4_cos",
@@ -289,6 +292,35 @@ def _discover_sibling_episode_jsonls(base_dir: Path) -> list[Path]:
     return out
 
 
+def _legacy_packet_episode_ids(
+    task_id: str, packet_ids: set[str], episode_ids: set[str], claimed_ids: set[str],
+) -> dict[str, str]:
+    # The old gym emitter used the same sequence in the container and SQLite IDs.
+    slug = re.sub(r"[^a-zA-Z0-9-]", "-", task_id)[:36]
+    container_id = re.compile(rf"portia-exo-task-{re.escape(slug)}-[0-9]+-([0-9]+)")
+    by_episode: dict[str, list[str]] = {}
+    unknown_packets: list[str] = []
+    for packet_id in packet_ids - claimed_ids:
+        match = container_id.fullmatch(packet_id)
+        if match:
+            by_episode.setdefault(f"{task_id}-{match[1]}", []).append(packet_id)
+        else:
+            unknown_packets.append(packet_id)
+    available = episode_ids - claimed_ids
+    mapping = {
+        ids[0]: episode_id
+        for episode_id, ids in by_episode.items()
+        if len(ids) == 1 and episode_id in available
+    }
+    # A report with no sequence is usable only if neither side has another candidate.
+    remaining = available - by_episode.keys()
+    if len(unknown_packets) == len(remaining) == 1:
+        episode_id = next(iter(remaining))
+        if re.fullmatch(rf"{re.escape(task_id)}-[0-9]+", episode_id):
+            mapping[unknown_packets[0]] = episode_id
+    return mapping
+
+
 def _parse_jsonl_paths_spec(jsonl_path: str | Path | Sequence[str | Path] | None) -> list[Path]:
     """Parse explicit JSONL path(s) without `os.pathsep` (`:`) splitting so colon-containing paths
     (`ISO` timestamps, `ExoPayload:edit`) never drop trace files."""
@@ -498,6 +530,8 @@ def mount_trace_views(
         )
         jsonl_files.extend(_discover_sibling_episode_jsonls(ref_parent))
 
+    sqlite_episodes: dict[str, set[str]] = {}
+    sqlite_dir = Path(sqlite_path).resolve().parent if sqlite_path else None
     if sqlite_path and os.path.isfile(sqlite_path):
         scon = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
         scon.row_factory = sqlite3.Row
@@ -510,6 +544,9 @@ def mount_trace_views(
             }
             if "exo_episodes" in tables:
                 ep_rows = [dict(r) for r in scon.execute("SELECT * FROM exo_episodes").fetchall()]
+                for row in ep_rows:
+                    if row.get("task_id") and row.get("episode_id"):
+                        sqlite_episodes.setdefault(str(row["task_id"]), set()).add(str(row["episode_id"]))
                 if ep_rows:
                     con.register("exo_episodes", pa.Table.from_pylist(ep_rows))
                 else:
@@ -904,6 +941,8 @@ def mount_trace_views(
     # 3. Normalize `turns_jsonl` (`turns_stream.jsonl` AND `.episodes.jsonl` / `failures.jsonl`):
     norm_j_rows: list[dict[str, Any]] = []
     norm_j_ep_rows: list[dict[str, Any]] = []
+    legacy_packets: dict[str, set[str]] = {}
+    explicit_episode_ids: set[str] = set()
     if jsonl_files:
         primary_jl = jsonl_files[0]
         jsonl_label = primary_jl.name
@@ -912,6 +951,7 @@ def mount_trace_views(
         )
         has_jsonl = True
         for jl_file in jsonl_files:
+            same_run_dir = jl_file.resolve().parent == sqlite_dir
             is_failures_file = "failure" in jl_file.name.lower()
             default_group = "gym" if (jl_file.name.endswith(".episodes.jsonl") or is_failures_file) else "jsonl"
             with jl_file.open("r", encoding="utf-8") as fh:
@@ -922,26 +962,17 @@ def mount_trace_views(
                     rec = json.loads(txt)
                     if not isinstance(rec, dict):
                         continue
-                    # Old forensic packets carry a container identity but sometimes lack an episode ID.
-                    packet = rec.get("episode") if isinstance(rec.get("episode"), dict) else rec
-                    receipt = packet.get("patch_receipt") or {}
-                    fallback_id = str(rec.get("attempt_id") or rec.get("episode_id") or rec.get("run_id")
-                                      or receipt.get("container_id") or f"{jl_file}#{idx + 1}")
+                    explicit_id = rec.get("attempt_id") or rec.get("episode_id") or rec.get("run_id")
+                    packet = None
                     # Shape A: `GymEpisodeLedgerRecord` (`<out_json>.episodes.jsonl`)
                     if "status" in rec and ("episode" in rec or "error" in rec):
                         st = str(rec.get("status") or "").strip().lower()
                         if st == "completed" and isinstance(rec.get("episode"), dict):
-                            _extract_forensic_packet_rows(
-                                rec["episode"],
-                                default_group=default_group,
-                                fallback_id=fallback_id,
-                                norm_j_rows=norm_j_rows,
-                                norm_ep_rows=norm_j_ep_rows,
-                            )
+                            packet = rec["episode"]
                         else:
                             tid = str(rec.get("task_id") or f"err_{idx}")
                             norm_ep_rows_item = {
-                                "episode_id": str(rec.get("attempt_id") or rec.get("episode_id") or rec.get("run_id") or fallback_id),
+                                "episode_id": str(explicit_id or f"{jl_file}#{idx + 1}"),
                                 "task_id": tid,
                                 "group_key": default_group,
                                 "passed": None,
@@ -949,21 +980,33 @@ def mount_trace_views(
                                 "explicit_posture": "errored",
                             }
                             norm_j_ep_rows.append(norm_ep_rows_item)
-                        continue
+                            if explicit_id:
+                                explicit_episode_ids.add(str(explicit_id))
+                            continue
                     # Shape B: `GymEpisodeForensicPacket` (`failures.jsonl` or forensic dump)
-                    if (
+                    elif (
                         "patch_receipt" in rec
                         or "verifier_receipt" in rec
                         or "actor_turn_records" in rec
                         or "final_epistemic_state" in rec
                     ):
+                        packet = rec
+                    if packet is not None:
+                        explicit_id = (packet.get("attempt_id") or packet.get("episode_id")
+                                       or packet.get("run_id") or explicit_id)
+                        receipt = packet.get("patch_receipt") or {}
+                        fallback_id = str(explicit_id or receipt.get("container_id") or f"{jl_file}#{idx + 1}")
                         _extract_forensic_packet_rows(
-                            rec,
+                            packet,
                             default_group=default_group,
                             fallback_id=fallback_id,
                             norm_j_rows=norm_j_rows,
                             norm_ep_rows=norm_j_ep_rows,
                         )
+                        if explicit_id:
+                            explicit_episode_ids.add(str(explicit_id))
+                        elif same_run_dir and packet.get("task_id"):
+                            legacy_packets.setdefault(str(packet["task_id"]), set()).add(fallback_id)
                         continue
                     # Shape C: `ActorTurnStreamRecord` (`turns_stream.jsonl`)
                     eid = str(rec.get("attempt_id") or rec.get("episode_id") or rec.get("run_id") or rec.get("task_id") or "default")
@@ -1019,6 +1062,19 @@ def mount_trace_views(
                             "l23_clause_attn_mass_json": norm_js,
                         }
                     )
+
+    # Reconcile old gym reports with the SQLite trace in the same run directory.
+    legacy_ids: dict[tuple[str, str], str] = {}
+    for task_id, packet_ids in legacy_packets.items():
+        episode_ids = sqlite_episodes.get(task_id, set())
+        for packet_id, episode_id in _legacy_packet_episode_ids(
+            task_id, packet_ids, episode_ids, explicit_episode_ids,
+        ).items():
+            legacy_ids[task_id, packet_id] = episode_id
+    for rows, task_key in ((norm_j_rows, "raw_task_id"), (norm_j_ep_rows, "task_id")):
+        for row in rows:
+            episode_id = row["episode_id"]
+            row["episode_id"] = legacy_ids.get((row[task_key], episode_id), episode_id)
 
     if norm_j_rows:
         # Deduplicate if both `turns_stream.jsonl` and `.episodes.jsonl` reported the same `(episode_id, global_step)`:
@@ -1120,6 +1176,9 @@ def mount_trace_views(
             turn_id,
             role_stance,
             channel,
+            LAG(posture_after) OVER (
+                PARTITION BY episode_id, actor_id ORDER BY global_step, turn_id
+            ) AS posture_before,
             posture_after,
             outcome_ok,
             v41_whitened_max_lag4_cos,
