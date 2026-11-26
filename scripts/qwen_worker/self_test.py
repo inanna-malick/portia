@@ -217,8 +217,23 @@ def run_self_test() -> dict[str, Any]:
     c_b = handle_worker_request(
         qw, {"op": "clone_kv_slot", "src_kv_slot": "trunk", "dst_kv_slot": "branch_b"}
     )
-    assert c_a == {"status": "kv_slot_cloned", "src_kv_slot": "trunk", "dst_kv_slot": "branch_a", "existed": True}
-    assert c_b == {"status": "kv_slot_cloned", "src_kv_slot": "trunk", "dst_kv_slot": "branch_b", "existed": True}
+    expected_trunk_len = len(qw._kv_slots["trunk"].session_token_ids)
+    assert c_a == {
+        "status": "kv_slot_cloned",
+        "src_kv_slot": "trunk",
+        "dst_kv_slot": "branch_a",
+        "existed": True,
+        "reprefilled": False,
+        "seq_len": expected_trunk_len,
+    }
+    assert c_b == {
+        "status": "kv_slot_cloned",
+        "src_kv_slot": "trunk",
+        "dst_kv_slot": "branch_b",
+        "existed": True,
+        "reprefilled": False,
+        "seq_len": expected_trunk_len,
+    }
     assert _clone_past_key_values(None) is None
 
     # Mutate `branch_a` via both prefill and single-token `consume_token` (hits in-place `conv_states` / `recurrent_states`):

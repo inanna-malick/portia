@@ -127,7 +127,9 @@ class TestCgs2WhiteningAndArms(unittest.TestCase):
     def test_validate_discovery_arm_allows_zero_gamma_only_on_random(self) -> None:
         self.assertEqual(validate_discovery_arm_and_gamma("random", None), ("random", 0.0))
         self.assertEqual(validate_discovery_arm_and_gamma("random", 0.0), ("random", 0.0))
+        self.assertEqual(validate_discovery_arm_and_gamma("random", 3.5), ("random", 3.5))
         self.assertEqual(validate_discovery_arm_and_gamma("deflated", None), ("deflated", 1.0))
+        self.assertEqual(validate_discovery_arm_and_gamma("deflated", 4.25), ("deflated", 4.25))
         self.assertEqual(validate_discovery_arm_and_gamma("sham_deflate", 1.0), ("sham_deflate", 1.0))
         with self.assertRaises(ValueError):
             validate_discovery_arm_and_gamma("deflated", 0.0)
@@ -197,6 +199,18 @@ class TestCgs2WhiteningAndArms(unittest.TestCase):
         self.assertTrue(torch.allclose(rec.pre_cursor.lane_a_state, s0))
         # Censored lane_b must disable certified two-mean midpoint:
         self.assertFalse(rec.post_span.has_two_mean_midpoint)
+
+        lane_prefix = LaneTrajectoryCapture(
+            lane_idx=2,
+            emitted_token_ids=(10,),
+            stop_reason=QwenStopReason.IM_END_151645.value,
+            raw_stop_token_id=151645,
+            prompt_end_state=p0,
+            consumed_step_states=(s0,),
+        )
+        rec_pfx = compute_pairwise_divergence_record(lane_prefix, lane_b)
+        self.assertEqual(rec_pfx.k_div, 1)
+        self.assertEqual(rec_pfx.verdict, "strict_prefix")
 
         # 0/K root denominator record must retain failed/identical roots:
         root_zero = summarize_discovery_root(

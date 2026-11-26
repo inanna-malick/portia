@@ -255,11 +255,7 @@ impl WorkerRequest {
                 if request
                     .slot_id
                     .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-                    || request
-                        .prefix_slot_id
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty()) =>
+                    .is_some_and(|s| !s.trim().is_empty()) =>
             {
                 None
             }

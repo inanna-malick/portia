@@ -742,6 +742,13 @@ impl HttpInklingWorkerClient {
         {
             return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
         }
+        if provenance.measured_hello.is_some() && !executable_ready {
+            self.executable_ready = false;
+            return Err(WorkerLaunchError::MeasuredHelloMismatch {
+                detail: "HTTP worker reported executable_ready=false".to_string(),
+            }
+            .into());
+        }
         self.verify_measured_hello_if_present(requested_model, &provenance)?;
         provenance.requested_model = requested_model.to_string();
         let was_shell_temp = matches!(
@@ -826,7 +833,14 @@ impl HttpInklingWorkerClient {
                 available_banks,
                 executable_ready,
             } => {
-                self.verify_measured_hello_if_present(requested_model, &provenance)?;
+                if provenance.measured_hello.is_some() && !executable_ready {
+            self.executable_ready = false;
+            return Err(WorkerLaunchError::MeasuredHelloMismatch {
+                detail: "HTTP worker reported executable_ready=false".to_string(),
+            }
+            .into());
+        }
+        self.verify_measured_hello_if_present(requested_model, &provenance)?;
                 provenance.requested_model = requested_model.to_string();
                 if cartridge_blob_sha256.is_none() {
                     if provenance.cartridge_mounted {

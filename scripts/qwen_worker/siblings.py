@@ -8,6 +8,7 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import tempfile
 import threading
 from typing import Any
 
@@ -16,6 +17,7 @@ import torch.nn.functional as F
 
 from worker_common.banks import (
     DiscoveryArm,
+    LayerHookPoint,
     _clone_past_key_values,
     _normalize_kv_slot_id,
     classify_qwen_stop_token,
@@ -33,7 +35,6 @@ from worker_common.deflation import (
     run_bidirectional_donor_swap_verification,
     sample_sham_orthonormal_basis,
     save_deflation_safetensors_with_metadata,
-    summarize_discovery_root,
     validate_discovery_arm_and_gamma,
     whiten_retained_vector,
 )
@@ -42,6 +43,7 @@ from worker_common.sampling import sample_next_token
 MAX_QWEN_DEFLATED_SIBLINGS: int = 8
 MAX_QWEN_STEM_TOKENS: int = 256
 DEFAULT_QWEN3_STOP_IDS: tuple[int, ...] = (151645, 151643, 151644)
+DEFAULT_QWEN35_STOP_IDS: tuple[int, ...] = (248046, 248044, 248045)
 
 
 def _count_recursive_hooks(model: Any) -> int:
@@ -54,15 +56,43 @@ def _count_recursive_hooks(model: Any) -> int:
     return total
 
 
-def _resolve_stop_ids(engine: Any, raw_stop_ids: Any) -> tuple[int, ...]:
+def _is_qwen35_full_vocab_model(engine: Any) -> bool:
+    cfg = getattr(getattr(engine, "model", None), "config", None)
+    text_cfg = getattr(cfg, "text_config", None) or cfg
+    mt_low = str(
+        getattr(text_cfg, "model_type", None) or getattr(cfg, "model_type", None) or ""
+    ).strip().lower()
+    vocab_sz = int(getattr(text_cfg, "vocab_size", 0) or 0)
+    return mt_low in ("qwen3_5", "qwen3_5_text") and vocab_sz >= 248047
+
+
+def _resolve_stop_ids(
+    engine: Any,
+    raw_stop_ids: Any,
+    *,
+    translate_default_qwen3_on_qwen35: bool = False,
+) -> tuple[int, ...]:
     if raw_stop_ids is not None:
-        return tuple(dict.fromkeys(int(x) for x in raw_stop_ids))
+        deduped = tuple(dict.fromkeys(int(x) for x in raw_stop_ids))
+        if not deduped:
+            return ()
+        if (
+            translate_default_qwen3_on_qwen35
+            and deduped == (151645, 151643)
+            and _is_qwen35_full_vocab_model(engine)
+        ):
+            return (248046, 248044)
+        return deduped
     cfg = getattr(getattr(engine, "model", None), "config", None)
     text_cfg = getattr(cfg, "text_config", None) or cfg
     vocab_sz = int(getattr(text_cfg, "vocab_size", 0) or 0)
-    if vocab_sz >= 151646 and vocab_sz < 200000:
+    if 151646 <= vocab_sz < 200000:
         return DEFAULT_QWEN3_STOP_IDS
-    eos = getattr(text_cfg, "eos_token_id", None) or getattr(getattr(engine, "tokenizer", None), "eos_token_id", None)
+    if _is_qwen35_full_vocab_model(engine):
+        return DEFAULT_QWEN35_STOP_IDS
+    eos = getattr(text_cfg, "eos_token_id", None)
+    if eos is None:
+        eos = getattr(getattr(engine, "tokenizer", None), "eos_token_id", None)
     if isinstance(eos, int) and not isinstance(eos, bool):
         return (eos,)
     if isinstance(eos, (list, tuple)):
@@ -104,37 +134,160 @@ def _sample_with_generator(
     return int(torch.multinomial(probs, num_samples=1, generator=generator).item())
 
 
+def _canonicalize_hook_point(raw_hook: Any) -> str:
+    s = str(raw_hook).strip().lower()
+    if s in (LayerHookPoint.PRE_MLP_NORMALIZED.value, "pre_mlp"):
+        return LayerHookPoint.PRE_MLP_NORMALIZED.value
+    if s == LayerHookPoint.RESID_PRE.value:
+        return LayerHookPoint.RESID_PRE.value
+    if s in (LayerHookPoint.RESID_POST.value, "post_mlp_residual"):
+        return LayerHookPoint.RESID_POST.value
+    raise ValueError(
+        f"Unsupported hook_point {raw_hook!r}; expected 'pre_mlp_normalized', 'resid_pre', or 'resid_post'"
+    )
+
+
 def _parse_intervention_site(
     raw_site: Any,
     *,
     default_stem_tokens: int,
     num_layers: int,
+    req_hook_override: Any = None,
 ) -> tuple[int, int, int, str]:
-    """Parse `intervention_site` into `(layer_idx, stem_lo, stem_hi, feature_tap)`."""
+    """Parse `intervention_site` into `(layer_idx, stem_lo, stem_hi, hook_point)` with half-open `[stem_lo, stem_hi)`."""
     if isinstance(raw_site, dict):
         layer_idx = int(raw_site["layer"])
-        stem_lo = int(raw_site.get("stem_lo", 0))
-        stem_hi = int(raw_site.get("stem_hi", default_stem_tokens))
-        tap = str(raw_site.get("feature_tap", "resid_post")).strip().lower()
+        stem_lo = int(raw_site.get("stem_lo", raw_site.get("c_lo", 0)))
+        stem_hi = int(raw_site.get("stem_hi", raw_site.get("c_hi", default_stem_tokens)))
+        if "hook_point" in raw_site and raw_site["hook_point"] is not None:
+            raw_hook = raw_site["hook_point"]
+        elif "feature_tap" in raw_site and raw_site["feature_tap"] is not None:
+            raw_hook = raw_site["feature_tap"]
+        else:
+            raw_hook = LayerHookPoint.PRE_MLP_NORMALIZED.value
     elif raw_site is None:
         layer_idx = max(0, (num_layers * 2) // 3)
         stem_lo, stem_hi = 0, default_stem_tokens
-        tap = "resid_post"
+        raw_hook = LayerHookPoint.PRE_MLP_NORMALIZED.value
     else:
         s = str(raw_site).strip()
         if "@" in s:
             s = s.split("@", 1)[0]
         layer_idx = int(s)
         stem_lo, stem_hi = 0, default_stem_tokens
-        tap = "resid_post"
+        raw_hook = LayerHookPoint.PRE_MLP_NORMALIZED.value
+
+    if req_hook_override is not None:
+        raw_hook = req_hook_override
+    hook_point = _canonicalize_hook_point(raw_hook)
 
     if not 0 <= layer_idx < num_layers:
         raise ValueError(f"intervention_site.layer ({layer_idx}) out of range 0..{num_layers}")
-    if stem_lo < 0 or stem_hi < stem_lo or (stem_hi - stem_lo) > MAX_QWEN_STEM_TOKENS:
-        raise ValueError(f"Invalid stem window [{stem_lo}, {stem_hi})")
-    if tap not in ("resid_post", "pre_mlp"):
-        raise ValueError(f"Unsupported feature_tap {tap!r}; expected 'resid_post' or 'pre_mlp'")
-    return layer_idx, stem_lo, stem_hi, tap
+    if stem_lo < 0 or stem_lo >= stem_hi or (stem_hi - stem_lo) > MAX_QWEN_STEM_TOKENS:
+        raise ValueError(
+            f"Invalid half-open stem window [{stem_lo}, {stem_hi}); require 0 <= stem_lo < stem_hi and span <= {MAX_QWEN_STEM_TOKENS}"
+        )
+    return layer_idx, stem_lo, stem_hi, hook_point
+
+
+def _register_site_hook(
+    layer_mod: Any,
+    hook_point: str,
+    transform_last_token_fn: Any,
+) -> Any:
+    """Attach a forward or pre-forward hook on `layer_mod` according to `hook_point`."""
+    if hook_point == LayerHookPoint.PRE_MLP_NORMALIZED.value:
+        norm_mod = layer_mod.post_attention_layernorm
+
+        def _norm_hook(_mod: Any, _inp: Any, out: Any) -> Any:
+            t = out[0] if isinstance(out, tuple) else out
+            tc = transform_last_token_fn(t)
+            if tc is t:
+                return out
+            return (tc,) + out[1:] if isinstance(out, tuple) else tc
+
+        return norm_mod.register_forward_hook(_norm_hook)
+
+    if hook_point == LayerHookPoint.RESID_PRE.value:
+        def _pre_hook(_mod: Any, args: tuple[Any, ...]) -> tuple[Any, ...] | None:
+            if not args:
+                return None
+            t = args[0]
+            tc = transform_last_token_fn(t)
+            if tc is t:
+                return None
+            return (tc,) + args[1:]
+
+        return layer_mod.register_forward_pre_hook(_pre_hook)
+
+    def _post_hook(_mod: Any, _inp: Any, out: Any) -> Any:
+        t = out[0] if isinstance(out, tuple) else out
+        tc = transform_last_token_fn(t)
+        if tc is t:
+            return out
+        return (tc,) + out[1:] if isinstance(out, tuple) else tc
+
+    return layer_mod.register_forward_hook(_post_hook)
+
+
+def _register_multi_layer_capture_hooks(
+    layers: Any,
+    capture_layers: Sequence[int],
+    capture_residual: bool,
+    sink: dict[int, dict[str, torch.Tensor]],
+) -> list[Any]:
+    """Attach read-only `post_attention_layernorm` hooks storing `[B, D]` fp32 CPU snapshots per layer."""
+    handles: list[Any] = []
+    if not capture_layers:
+        return handles
+
+    def _make_cap(lid: int) -> Any:
+        def _cap(_mod: Any, inp: Any, *rest: Any) -> None:
+            if len(rest) == 2:
+                kwargs, out = rest
+            else:
+                kwargs, out = {}, rest[0]
+            x_out = out[0] if isinstance(out, tuple) else out
+            rec: dict[str, torch.Tensor] = {
+                "pre_mlp": x_out[:, -1, :].detach().to(device="cpu", dtype=torch.float32)
+            }
+            if capture_residual:
+                x_in = (
+                    inp[0]
+                    if (isinstance(inp, tuple) and inp)
+                    else (kwargs.get("hidden_states", kwargs.get("x")) if isinstance(kwargs, dict) else None)
+                )
+                if x_in is not None:
+                    rec["residual"] = x_in[:, -1, :].detach().to(device="cpu", dtype=torch.float32)
+            sink[lid] = rec
+
+        return _cap
+
+    for lid in capture_layers:
+        norm_mod = getattr(layers[lid], "post_attention_layernorm", None)
+        if norm_mod is not None and hasattr(norm_mod, "register_forward_hook"):
+            fn = _make_cap(lid)
+            try:
+                handles.append(norm_mod.register_forward_hook(fn, with_kwargs=True))
+            except TypeError:
+                handles.append(norm_mod.register_forward_hook(fn))
+    return handles
+
+
+def _extract_batch_row_layer_map(
+    sink: dict[int, dict[str, torch.Tensor]],
+    row_idx: int,
+) -> dict[str, dict[str, list[float]]]:
+    out: dict[str, dict[str, list[float]]] = {}
+    for lid in sorted(sink.keys()):
+        rec = sink[lid]
+        entry: dict[str, list[float]] = {
+            "pre_mlp": [float(v) for v in rec["pre_mlp"][row_idx].tolist()]
+        }
+        if "residual" in rec:
+            entry["residual"] = [float(v) for v in rec["residual"][row_idx].tolist()]
+        out[str(lid)] = entry
+    return out
 
 
 def _can_stack_pure_gqa_dynamic_caches(caches: Sequence[Any]) -> bool:
@@ -195,9 +348,10 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
     d_model = int(engine.d_model)
     dev = engine.device
 
-    k_siblings = int(req.get("k_siblings", 4))
+    k_siblings = int(req.get("k_siblings", req.get("num_siblings", 4)))
     if not 1 <= k_siblings <= MAX_QWEN_DEFLATED_SIBLINGS:
         raise ValueError(f"k_siblings ({k_siblings}) must lie in 1..={MAX_QWEN_DEFLATED_SIBLINGS}")
+    include_unperturbed_ref = bool(req.get("include_unperturbed_reference", False))
     default_stem = int(req.get("stem_tokens", 32))
     if not 1 <= default_stem <= MAX_QWEN_STEM_TOKENS:
         raise ValueError(f"stem_tokens ({default_stem}) must lie in 1..={MAX_QWEN_STEM_TOKENS}")
@@ -208,6 +362,13 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
     if not isinstance(q_turn, dict):
         raise ValueError("Qwen generate_deflated_siblings requires a 'qwen_turn' object")
 
+    raw_kv_slot = q_turn.get("kv_slot", req.get("kv_slot"))
+    if raw_kv_slot is not None and str(raw_kv_slot).strip():
+        norm_slot = _normalize_kv_slot_id(raw_kv_slot)
+        slots = getattr(engine, "_kv_slots", None) or {}
+        if norm_slot in slots and hasattr(engine, "_assert_slot_not_poisoned"):
+            engine._assert_slot_not_poisoned(slots[norm_slot], norm_slot)
+
     raw_prompt_ids = q_turn.get("prompt_token_ids")
     if raw_prompt_ids is None and "prompt_text" in q_turn:
         raw_prompt_ids = engine.tokenizer.encode(str(q_turn["prompt_text"]), add_special_tokens=False)
@@ -215,33 +376,67 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
         raise ValueError("qwen_turn.prompt_token_ids must be a non-empty list of token IDs")
     prompt_ids = [int(t) for t in raw_prompt_ids]
 
-    max_new_tokens = int(q_turn.get("max_new_tokens", 192))
+    max_new_tokens = int(q_turn.get("max_new_tokens", req.get("max_tokens", 192)))
     if max_new_tokens < 1:
         raise ValueError(f"qwen_turn.max_new_tokens ({max_new_tokens}) must be >= 1")
-    temperature = float(q_turn.get("temperature", 0.7))
+    temperature = float(q_turn.get("temperature", req.get("temperature", 0.0)))
     if not math.isfinite(temperature) or temperature < 0.0:
         raise ValueError(f"qwen_turn.temperature ({temperature}) must be finite and >= 0.0")
-    top_p = q_turn.get("top_p")
-    min_p = q_turn.get("min_p", 0.0)
-    seed_base = req.get("seed_base", q_turn.get("seed", 20261126))
-    stop_ids = _resolve_stop_ids(engine, q_turn.get("stop_token_ids"))
+    raw_top_p = q_turn.get("top_p", req.get("top_p", 1.0))
+    top_p = 1.0 if raw_top_p is None else float(raw_top_p)
+    if not math.isfinite(top_p) or not (0.0 < top_p <= 1.0):
+        raise ValueError(f"qwen_turn.top_p ({top_p}) must be finite and in (0.0, 1.0]")
+    raw_min_p = q_turn.get("min_p", req.get("min_p", 0.0))
+    min_p = 0.0 if raw_min_p is None else float(raw_min_p)
+    if not math.isfinite(min_p) or not (0.0 <= min_p <= 1.0):
+        raise ValueError(f"qwen_turn.min_p ({min_p}) must be finite and in [0.0, 1.0]")
+
+    if req.get("seed_base") is not None:
+        seed_base = int(req["seed_base"])
+    elif q_turn.get("seed") is not None:
+        seed_base = int(q_turn["seed"])
+    elif q_turn.get("seed_base") is not None:
+        seed_base = int(q_turn["seed_base"])
+    elif req.get("seed") is not None:
+        seed_base = int(req["seed"])
+    else:
+        seed_base = 20261126
+
+    stop_ids = _resolve_stop_ids(
+        engine,
+        q_turn.get("stop_token_ids"),
+        translate_default_qwen3_on_qwen35=True,
+    )
     stop_set = frozenset(stop_ids)
-    prefill_bank = q_turn.get("prefill_bank", "Base")
-    decode_bank = q_turn.get("decode_bank", "Base")
-    capture_post_eos = bool(q_turn.get("capture_post_eos_forward", False))
-    execution_mode = str(q_turn.get("execution_mode", "batched")).strip().lower()
+    turn_bank = q_turn.get("bank", "Base")
+    prefill_bank = q_turn.get("prefill_bank", turn_bank)
+    decode_bank = q_turn.get("decode_bank", turn_bank)
+
+    capture_layers = sorted(dict.fromkeys(int(l) for l in (q_turn.get("capture_layers") or [])))
+    for lid in capture_layers:
+        if not 0 <= lid < num_layers:
+            raise ValueError(f"qwen_turn.capture_layers index ({lid}) out of range 0..{num_layers}")
+    capture_residual = bool(q_turn.get("capture_residual", False))
+    capture_post_eos = bool(
+        q_turn.get(
+            "record_post_eos_final_forward",
+            q_turn.get("capture_post_eos_forward", q_turn.get("capture_post_eos", False)),
+        )
+    )
+    execution_mode = str(q_turn.get("execution_mode", req.get("execution_mode", "batched"))).strip().lower()
     if execution_mode not in ("batched", "serial"):
         raise ValueError(f"Unsupported execution_mode {execution_mode!r}; expected 'batched' or 'serial'")
 
+    req_hook_override = req.get("hook_point") if "hook_point" in req else req.get("feature_tap")
     site_raw = req.get("intervention_site", q_turn.get("intervention_site"))
-    site_layer, stem_lo, stem_hi, feature_tap_override = _parse_intervention_site(
-        site_raw, default_stem_tokens=default_stem, num_layers=num_layers
+    site_layer, stem_lo, stem_hi, hook_point = _parse_intervention_site(
+        site_raw,
+        default_stem_tokens=default_stem,
+        num_layers=num_layers,
+        req_hook_override=req_hook_override,
     )
-    feature_tap = str(req.get("feature_tap", feature_tap_override)).strip().lower()
-    if feature_tap not in ("resid_post", "pre_mlp"):
-        raise ValueError(f"Unsupported feature_tap {feature_tap!r}")
 
-    # Resolve optional whitener / prior basis reference by path/SHA (never requiring inline arrays):
+    # Resolve optional whitener / prior basis reference by path or CAS blob SHA (never inline float arrays):
     w_ref = req.get("whitener_ref") or req.get("whitener_spec")
     mu_bg = torch.zeros((d_model,), dtype=torch.float64, device=dev)
     sigma_inv_sqrt: torch.Tensor | None = None
@@ -252,7 +447,13 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
 
     if isinstance(w_ref, dict):
         st_path = w_ref.get("safetensors_path")
-        exp_sha = w_ref.get("sha256") or w_ref.get("artifact_sha256")
+        blob_sha = w_ref.get("blob_sha256")
+        if (st_path is None or not str(st_path).strip()) and blob_sha is not None and str(blob_sha).strip():
+            blob_store = getattr(engine, "blob_store", None)
+            if blob_store is None:
+                raise ValueError("whitener_ref.blob_sha256 requires an active BlobStore when safetensors_path is omitted")
+            st_path = blob_store.require_path(str(blob_sha).strip())
+        exp_sha = w_ref.get("sha256") or w_ref.get("artifact_sha256") or blob_sha
         spec_sha16 = w_ref.get("spec_sha16")
         if st_path is not None and str(st_path).strip():
             cached = load_deflation_safetensors_cached(
@@ -291,7 +492,9 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
     spike_clip = req.get("trim_rms_clip", None)
     rank_tol = float(req.get("rank_tol", 1e-8))
 
-    # 1. Shared immutable prefix prefill ending strictly BEFORE `prompt_ids[-1]`:
+    total_lanes = (1 if include_unperturbed_ref else 0) + k_siblings
+    lane_is_ref: list[bool] = [include_unperturbed_ref and (idx == 0) for idx in range(total_lanes)]
+
     saved_rope = engine._read_model_rope_deltas()
     try:
         engine._write_model_rope_deltas(None)
@@ -316,75 +519,85 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
         q_running = q_prior.clone()
         q_sibling_cols: list[torch.Tensor] = []
         rank_valid_mask: list[bool] = []
-        stem_unit_vecs: list[torch.Tensor] = []
-        stem_token_counts: list[int] = [0 for _ in range(k_siblings)]
-        steps_intervened_per_lane: list[int] = [0 for _ in range(k_siblings)]
+        stem_token_counts: list[int] = [0 for _ in range(total_lanes)]
 
-        lane_pkvs: list[Any] = [None for _ in range(k_siblings)]
-        lane_ropes: list[Any] = [None for _ in range(k_siblings)]
-        lane_cur_logits: list[torch.Tensor | None] = [None for _ in range(k_siblings)]
-        lane_emitted: list[list[int]] = [[] for _ in range(k_siblings)]
-        lane_raw_stop: list[int | None] = [None for _ in range(k_siblings)]
-        lane_done: list[bool] = [False for _ in range(k_siblings)]
-        lane_prompt_end_state: list[torch.Tensor | None] = [None for _ in range(k_siblings)]
-        lane_consumed_states: list[list[torch.Tensor]] = [[] for _ in range(k_siblings)]
-        lane_post_eos_state: list[torch.Tensor | None] = [None for _ in range(k_siblings)]
-        lane_seeds: list[int] = [derive_lane_seed(seed_base, arm, k) for k in range(k_siblings)]
+        lane_pkvs: list[Any] = [None for _ in range(total_lanes)]
+        lane_ropes: list[Any] = [None for _ in range(total_lanes)]
+        lane_cur_logits: list[torch.Tensor | None] = [None for _ in range(total_lanes)]
+        lane_emitted: list[list[int]] = [[] for _ in range(total_lanes)]
+        lane_raw_stop: list[int | None] = [None for _ in range(total_lanes)]
+        lane_done: list[bool] = [False for _ in range(total_lanes)]
+        lane_prompt_end_state: list[torch.Tensor | None] = [None for _ in range(total_lanes)]
+        lane_consumed_states: list[list[torch.Tensor]] = [[] for _ in range(total_lanes)]
+        lane_post_eos_state: list[torch.Tensor | None] = [None for _ in range(total_lanes)]
+
+        lane_prompt_end_layers: list[dict[str, dict[str, list[float]]]] = [{} for _ in range(total_lanes)]
+        lane_consumed_layers: list[list[dict[str, dict[str, list[float]]]]] = [[] for _ in range(total_lanes)]
+        lane_post_eos_layers: list[dict[str, dict[str, list[float]]]] = [{} for _ in range(total_lanes)]
+
         generators: list[torch.Generator] = []
-        for s_val in lane_seeds:
+        for idx in range(total_lanes):
+            if lane_is_ref[idx]:
+                s_val = derive_lane_seed(seed_base, "unperturbed_ref", 0)
+            else:
+                sib_k = idx - (1 if include_unperturbed_ref else 0)
+                s_val = derive_lane_seed(seed_base, arm, sib_k)
             g = torch.Generator(device="cpu")
             g.manual_seed(s_val)
             generators.append(g)
 
-        target_mod = (
-            layers[site_layer].post_attention_layernorm
-            if feature_tap == "pre_mlp"
-            else layers[site_layer]
-        )
+        layer_mod = layers[site_layer]
 
-        # ── Stage A: Per-Lane Last-Prompt-Token Forward + Sequential Stem Harvesting `[0..stem_hi)` ──
+        # ── Stage A: Per-Lane Last-Prompt-Token Forward + Half-Open Stem Harvesting `[stem_lo, stem_hi)` ──
         eff_stage_a_steps = min(stem_hi, max_new_tokens)
-        for k in range(k_siblings):
+        for idx in range(total_lanes):
+            is_ref = lane_is_ref[idx]
+            sib_k = idx - (1 if include_unperturbed_ref else 0)
             pkv_k = _clone_past_key_values(shared_prefix_pkv)
             rope_k = _clone_past_key_values(shared_prefix_rope)
             engine._write_model_rope_deltas(rope_k)
 
-            if arm == DiscoveryArm.DEFLATED.value:
+            if is_ref:
+                basis_k = torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+                eff_gamma = 0.0
+            elif arm == DiscoveryArm.DEFLATED.value:
                 basis_k = q_running
+                eff_gamma = gamma
             elif arm == DiscoveryArm.SHAM_DEFLATE.value:
                 basis_k = sample_sham_orthonormal_basis(
                     d_model,
-                    k + int(q_prior.shape[1]),
+                    sib_k + int(q_prior.shape[1]),
                     seed_base=seed_base,
-                    lane_idx=k,
+                    lane_idx=sib_k,
                     keep_mask=keep_mask,
                     device=dev,
                 )
+                eff_gamma = gamma
             else:
                 basis_k = torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+                eff_gamma = gamma
 
             stem_z_accum = torch.zeros((d_model,), dtype=torch.float64, device=dev)
             stem_z_steps = 0
             last_captured_vec: list[torch.Tensor] = []
+            step_box = [0]
 
-            def _make_stage_a_hook(step_idx_box: list[int], q_b: torch.Tensor) -> Any:
-                def _hook(_mod: Any, _inp: Any, out: Any) -> Any:
-                    cur_step = step_idx_box[0]
-                    t = out[0] if isinstance(out, tuple) else out
-                    in_window = stem_lo <= cur_step <= stem_hi
-                    if in_window and int(q_b.shape[1]) > 0 and gamma > 0.0:
+            def _make_stage_a_transform(s_box: list[int], q_b: torch.Tensor, g_val: float) -> Any:
+                def _transform(t: torch.Tensor) -> torch.Tensor:
+                    cur_step = s_box[0]
+                    in_window = stem_lo <= cur_step < stem_hi
+                    if in_window and int(q_b.shape[1]) > 0 and g_val > 0.0:
                         tc = t.clone()
                         tc[:, -1, :] = project_whitened_deflation(
                             tc[:, -1, :],
                             mu_bg,
                             q_b,
-                            gamma=gamma,
+                            gamma=g_val,
                             sigma_inv_sqrt=sigma_inv_sqrt,
                             sigma_sqrt=sigma_sqrt,
                             sigma_inv_is_identity=sigma_inv_is_identity,
                             keep_mask=keep_mask,
                         )
-                        steps_intervened_per_lane[k] += 1
                     else:
                         tc = t
                     row_post = tc[0, -1, :].detach()
@@ -403,17 +616,19 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                             nonlocal stem_z_accum, stem_z_steps
                             stem_z_accum = stem_z_accum + z_unit
                             stem_z_steps += 1
-                    if tc is t:
-                        return out
-                    return (tc,) + out[1:] if isinstance(out, tuple) else tc
+                    return tc
 
-                return _hook
+                return _transform
 
-            step_box = [0]
-            h_handle = target_mod.register_forward_hook(_make_stage_a_hook(step_box, basis_k))
+            cap_sink_a: dict[int, dict[str, torch.Tensor]] = {}
+            h_handle = _register_site_hook(
+                layer_mod, hook_point, _make_stage_a_transform(step_box, basis_k, eff_gamma)
+            )
+            cap_handles_a = _register_multi_layer_capture_hooks(
+                layers, capture_layers, capture_residual, cap_sink_a
+            )
             try:
                 with torch.no_grad():
-                    # Step 0: evaluate `last_prompt_tid` per-lane under `basis_k` before sampling token 0!
                     out0 = engine.model(
                         input_ids=torch.tensor([[last_prompt_tid]], dtype=torch.long, device=dev),
                         past_key_values=pkv_k,
@@ -422,7 +637,9 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                     )
                     pkv_k = out0.past_key_values
                     logits_k = out0.logits[0, -1].detach().float().clone()
-                    lane_prompt_end_state[k] = last_captured_vec[-1]
+                    lane_prompt_end_state[idx] = last_captured_vec[-1]
+                    if capture_layers:
+                        lane_prompt_end_layers[idx] = _extract_batch_row_layer_map(cap_sink_a, 0)
 
                     for s_i in range(eff_stage_a_steps):
                         nxt_tid = _sample_with_generator(
@@ -430,18 +647,18 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                             temperature=temperature,
                             top_p=top_p,
                             min_p=min_p,
-                            generator=generators[k],
+                            generator=generators[idx],
                         )
-                        lane_emitted[k].append(nxt_tid)
+                        lane_emitted[idx].append(nxt_tid)
                         if nxt_tid in stop_set:
-                            lane_raw_stop[k] = nxt_tid
-                            lane_done[k] = True
+                            lane_raw_stop[idx] = nxt_tid
+                            lane_done[idx] = True
                             break
-                        stem_token_counts[k] += 1
+                        if stem_lo <= s_i < stem_hi:
+                            stem_token_counts[idx] += 1
                         step_box[0] = s_i + 1
-                        # On step `eff_stage_a_steps - 1`, if `eff_stage_a_steps == max_new_tokens`, we still
-                        # consume it only if more tokens remain OR to record its state consistently:
                         if s_i + 1 < max_new_tokens:
+                            cap_sink_a.clear()
                             out_s = engine.model(
                                 input_ids=torch.tensor([[nxt_tid]], dtype=torch.long, device=dev),
                                 past_key_values=pkv_k,
@@ -450,79 +667,87 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                             )
                             pkv_k = out_s.past_key_values
                             logits_k = out_s.logits[0, -1].detach().float().clone()
-                            lane_consumed_states[k].append(last_captured_vec[-1])
+                            lane_consumed_states[idx].append(last_captured_vec[-1])
+                            if capture_layers:
+                                lane_consumed_layers[idx].append(_extract_batch_row_layer_map(cap_sink_a, 0))
             finally:
+                for ch in cap_handles_a:
+                    ch.remove()
                 h_handle.remove()
 
-            lane_pkvs[k] = pkv_k
-            lane_ropes[k] = engine._read_model_rope_deltas()
-            lane_cur_logits[k] = logits_k
+            lane_pkvs[idx] = pkv_k
+            lane_ropes[idx] = engine._read_model_rope_deltas()
+            lane_cur_logits[idx] = logits_k
 
-            # Harvest stem direction and update CGS2 basis:
-            if stem_z_steps > 0:
-                cand_norm = float(torch.linalg.vector_norm(stem_z_accum).item())
-                cand_unit = stem_z_accum / max(cand_norm, 1e-12)
-            else:
-                cand_unit = torch.zeros((d_model,), dtype=torch.float64, device=dev)
-            stem_unit_vecs.append(cand_unit)
+            if not is_ref:
+                if stem_z_steps > 0:
+                    cand_norm = float(torch.linalg.vector_norm(stem_z_accum).item())
+                    cand_unit = stem_z_accum / max(cand_norm, 1e-12)
+                else:
+                    cand_unit = torch.zeros((d_model,), dtype=torch.float64, device=dev)
 
-            q_next, is_valid = cgs2_append_column(
-                q_running,
-                cand_unit,
-                keep_mask=keep_mask,
-                rank_tol=rank_tol,
-                check_residual_on_host=True,
-            )
-            rank_valid_mask.append(is_valid)
-            if is_valid:
-                q_running = q_next
-                q_sibling_cols.append(q_running[:, -1])
-            else:
-                q_sibling_cols.append(torch.zeros((d_model,), dtype=torch.float64, device=dev))
+                q_next, is_valid = cgs2_append_column(
+                    q_running,
+                    cand_unit,
+                    keep_mask=keep_mask,
+                    rank_tol=rank_tol,
+                    check_residual_on_host=True,
+                )
+                rank_valid_mask.append(is_valid)
+                if is_valid:
+                    q_running = q_next
+                    q_sibling_cols.append(q_running[:, -1])
+                else:
+                    q_sibling_cols.append(torch.zeros((d_model,), dtype=torch.float64, device=dev))
 
-        # ── Stage B: Remaining Continuation `[eff_stage_a_steps .. max_new_tokens)` (Hooks OFF) ──
-        surviving = [k for k in range(k_siblings) if not lane_done[k] and len(lane_emitted[k]) < max_new_tokens]
+        # ── Stage B: Remaining Continuation `[eff_stage_a_steps .. max_new_tokens)` (Intervention OFF) ──
+        surviving = [
+            idx for idx in range(total_lanes) if not lane_done[idx] and len(lane_emitted[idx]) < max_new_tokens
+        ]
         if surviving:
             use_batched_gqa = (
                 execution_mode == "batched"
                 and len(surviving) > 1
-                and _can_stack_pure_gqa_dynamic_caches([lane_pkvs[k] for k in surviving])
+                and _can_stack_pure_gqa_dynamic_caches([lane_pkvs[idx] for idx in surviving])
             )
             if use_batched_gqa:
                 active_lanes = list(surviving)
-                batched_pkv = _stack_pure_gqa_dynamic_caches([lane_pkvs[k] for k in active_lanes])
+                batched_pkv = _stack_pure_gqa_dynamic_caches([lane_pkvs[idx] for idx in active_lanes])
                 engine._write_model_rope_deltas(None)
                 cap_batch_box: list[torch.Tensor] = []
+                cap_sink_b: dict[int, dict[str, torch.Tensor]] = {}
 
-                def _batch_cap_hook(_mod: Any, _inp: Any, out: Any) -> Any:
-                    t = out[0] if isinstance(out, tuple) else out
+                def _batch_read_only(t: torch.Tensor) -> torch.Tensor:
                     cap_batch_box.clear()
                     cap_batch_box.append(t[:, -1, :].detach().float().cpu())
-                    return out
+                    return t
 
-                bh = target_mod.register_forward_hook(_batch_cap_hook)
+                bh = _register_site_hook(layer_mod, hook_point, _batch_read_only)
+                cap_handles_b = _register_multi_layer_capture_hooks(
+                    layers, capture_layers, capture_residual, cap_sink_b
+                )
                 try:
                     with torch.no_grad():
                         for step_b in range(eff_stage_a_steps, max_new_tokens):
                             still_running_local: list[int] = []
                             next_running_lanes: list[int] = []
                             fwd_tokens: list[int] = []
-                            for loc_i, k in enumerate(active_lanes):
-                                assert lane_cur_logits[k] is not None
+                            for loc_i, idx in enumerate(active_lanes):
+                                assert lane_cur_logits[idx] is not None
                                 nxt_tid = _sample_with_generator(
-                                    lane_cur_logits[k],  # type: ignore[arg-type]
+                                    lane_cur_logits[idx],  # type: ignore[arg-type]
                                     temperature=temperature,
                                     top_p=top_p,
                                     min_p=min_p,
-                                    generator=generators[k],
+                                    generator=generators[idx],
                                 )
-                                lane_emitted[k].append(nxt_tid)
+                                lane_emitted[idx].append(nxt_tid)
                                 if nxt_tid in stop_set:
-                                    lane_raw_stop[k] = nxt_tid
-                                    lane_done[k] = True
+                                    lane_raw_stop[idx] = nxt_tid
+                                    lane_done[idx] = True
                                 elif step_b + 1 < max_new_tokens:
                                     still_running_local.append(loc_i)
-                                    next_running_lanes.append(k)
+                                    next_running_lanes.append(idx)
                                     fwd_tokens.append(nxt_tid)
                             if not fwd_tokens:
                                 break
@@ -530,6 +755,7 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                                 batched_pkv = _slice_pure_gqa_dynamic_cache_rows(batched_pkv, still_running_local)
                             active_lanes = next_running_lanes
                             inp_b = torch.tensor([[t] for t in fwd_tokens], dtype=torch.long, device=dev)
+                            cap_sink_b.clear()
                             out_b = engine.model(
                                 input_ids=inp_b,
                                 past_key_values=batched_pkv,
@@ -538,29 +764,36 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                             )
                             batched_pkv = out_b.past_key_values
                             rows_cap = cap_batch_box[-1]
-                            for new_i, k in enumerate(active_lanes):
-                                lane_cur_logits[k] = out_b.logits[new_i, -1].detach().float().clone()
-                                lane_consumed_states[k].append(rows_cap[new_i])
+                            for new_i, idx in enumerate(active_lanes):
+                                lane_cur_logits[idx] = out_b.logits[new_i, -1].detach().float().clone()
+                                lane_consumed_states[idx].append(rows_cap[new_i])
+                                if capture_layers:
+                                    lane_consumed_layers[idx].append(
+                                        _extract_batch_row_layer_map(cap_sink_b, new_i)
+                                    )
                 finally:
+                    for ch in cap_handles_b:
+                        ch.remove()
                     bh.remove()
             else:
-                # Independent per-lane continuation (supports Qwen3.5 DeltaNet `conv_states`/`recurrent_states`
-                # and serial parity checks with zero cross-lane interference):
                 cap_single_box: list[torch.Tensor] = []
+                cap_sink_s: dict[int, dict[str, torch.Tensor]] = {}
 
-                def _single_cap_hook(_mod: Any, _inp: Any, out: Any) -> Any:
-                    t = out[0] if isinstance(out, tuple) else out
+                def _single_read_only(t: torch.Tensor) -> torch.Tensor:
                     cap_single_box.clear()
                     cap_single_box.append(t[0, -1, :].detach().float().cpu())
-                    return out
+                    return t
 
-                sh = target_mod.register_forward_hook(_single_cap_hook)
+                sh = _register_site_hook(layer_mod, hook_point, _single_read_only)
+                cap_handles_s = _register_multi_layer_capture_hooks(
+                    layers, capture_layers, capture_residual, cap_sink_s
+                )
                 try:
                     with torch.no_grad():
-                        for k in surviving:
-                            pkv_k = lane_pkvs[k]
-                            engine._write_model_rope_deltas(lane_ropes[k])
-                            logits_k = lane_cur_logits[k]
+                        for idx in surviving:
+                            pkv_k = lane_pkvs[idx]
+                            engine._write_model_rope_deltas(lane_ropes[idx])
+                            logits_k = lane_cur_logits[idx]
                             assert logits_k is not None
                             for step_b in range(eff_stage_a_steps, max_new_tokens):
                                 nxt_tid = _sample_with_generator(
@@ -568,14 +801,15 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                                     temperature=temperature,
                                     top_p=top_p,
                                     min_p=min_p,
-                                    generator=generators[k],
+                                    generator=generators[idx],
                                 )
-                                lane_emitted[k].append(nxt_tid)
+                                lane_emitted[idx].append(nxt_tid)
                                 if nxt_tid in stop_set:
-                                    lane_raw_stop[k] = nxt_tid
-                                    lane_done[k] = True
+                                    lane_raw_stop[idx] = nxt_tid
+                                    lane_done[idx] = True
                                     break
                                 if step_b + 1 < max_new_tokens:
+                                    cap_sink_s.clear()
                                     out_s = engine.model(
                                         input_ids=torch.tensor([[nxt_tid]], dtype=torch.long, device=dev),
                                         past_key_values=pkv_k,
@@ -584,77 +818,87 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                                     )
                                     pkv_k = out_s.past_key_values
                                     logits_k = out_s.logits[0, -1].detach().float().clone()
-                                    lane_consumed_states[k].append(cap_single_box[-1])
-                            lane_pkvs[k] = pkv_k
-                            lane_ropes[k] = engine._read_model_rope_deltas()
-                            lane_cur_logits[k] = logits_k
+                                    lane_consumed_states[idx].append(cap_single_box[-1])
+                                    if capture_layers:
+                                        lane_consumed_layers[idx].append(
+                                            _extract_batch_row_layer_map(cap_sink_s, 0)
+                                        )
+                            lane_pkvs[idx] = pkv_k
+                            lane_ropes[idx] = engine._read_model_rope_deltas()
+                            lane_cur_logits[idx] = logits_k
                 finally:
+                    for ch in cap_handles_s:
+                        ch.remove()
                     sh.remove()
 
-        # Optional post-consumption EOS forward capture (`ASTRA_QWEN_WSM_ARCHITECTURE_REPORT.md` §4):
+        # Optional post-consumption EOS final forward capture:
         if capture_post_eos:
             eos_box: list[torch.Tensor] = []
+            cap_sink_eos: dict[int, dict[str, torch.Tensor]] = {}
 
-            def _eos_hook(_mod: Any, _inp: Any, out: Any) -> Any:
-                t = out[0] if isinstance(out, tuple) else out
+            def _eos_read_only(t: torch.Tensor) -> torch.Tensor:
                 eos_box.clear()
                 eos_box.append(t[0, -1, :].detach().float().cpu())
-                return out
+                return t
 
-            eh = target_mod.register_forward_hook(_eos_hook)
+            eh = _register_site_hook(layer_mod, hook_point, _eos_read_only)
+            cap_handles_eos = _register_multi_layer_capture_hooks(
+                layers, capture_layers, capture_residual, cap_sink_eos
+            )
             try:
                 with torch.no_grad():
-                    for k in range(k_siblings):
-                        if lane_raw_stop[k] is not None:
-                            # Replay exact prompt + emitted tokens if batched Stage B replaced `lane_pkvs[k]`:
-                            full_seq = prompt_ids + lane_emitted[k]
+                    for idx in range(total_lanes):
+                        if lane_raw_stop[idx] is not None:
+                            full_seq = prompt_ids + lane_emitted[idx]
                             engine._write_model_rope_deltas(None)
+                            cap_sink_eos.clear()
                             _ = engine.model(
                                 input_ids=torch.tensor([full_seq], dtype=torch.long, device=dev),
                                 use_cache=False,
                                 logits_to_keep=1,
                             )
-                            lane_post_eos_state[k] = eos_box[-1]
+                            lane_post_eos_state[idx] = eos_box[-1]
+                            if capture_layers:
+                                lane_post_eos_layers[idx] = _extract_batch_row_layer_map(cap_sink_eos, 0)
             finally:
+                for ch in cap_handles_eos:
+                    ch.remove()
                 eh.remove()
 
     finally:
         engine._write_model_rope_deltas(saved_rope)
 
-    # Build trajectory captures, pairwise cursors, and pairwise whitened cosine diagnostics:
     lane_trajs: list[LaneTrajectoryCapture] = []
     qwen_siblings_wire: list[dict[str, Any]] = []
-    for k in range(k_siblings):
-        stop_r = classify_qwen_stop_token(lane_raw_stop[k])
-        p_end = lane_prompt_end_state[k]
+    for idx in range(total_lanes):
+        stop_r = classify_qwen_stop_token(lane_raw_stop[idx])
+        p_end = lane_prompt_end_state[idx]
         assert p_end is not None
         traj = LaneTrajectoryCapture(
-            lane_idx=k,
-            emitted_token_ids=tuple(lane_emitted[k]),
+            lane_idx=idx,
+            emitted_token_ids=tuple(lane_emitted[idx]),
             stop_reason=stop_r,
-            raw_stop_token_id=lane_raw_stop[k],
+            raw_stop_token_id=lane_raw_stop[idx],
             prompt_end_state=p_end,
-            consumed_step_states=tuple(lane_consumed_states[k]),
-            post_eos_state=lane_post_eos_state[k],
+            consumed_step_states=tuple(lane_consumed_states[idx]),
+            post_eos_state=lane_post_eos_state[idx],
         )
         lane_trajs.append(traj)
         content_ids = (
-            lane_emitted[k][:-1] if lane_raw_stop[k] is not None and lane_emitted[k] else lane_emitted[k]
+            lane_emitted[idx][:-1] if lane_raw_stop[idx] is not None and lane_emitted[idx] else lane_emitted[idx]
         )
-        qwen_siblings_wire.append(
-            {
-                "lane_idx": k,
-                "seed": lane_seeds[k],
-                "emitted_token_ids": list(lane_emitted[k]),
-                "content_token_ids": list(content_ids),
-                "text": engine._decode_token_ids(content_ids),
-                "raw_text": engine._decode_token_ids(lane_emitted[k]),
-                "stop_reason": stop_r,
-                "raw_stop_token_id": lane_raw_stop[k],
-                "steps_intervened": steps_intervened_per_lane[k],
-                "stem_token_count": stem_token_counts[k],
-            }
-        )
+        lane_entry: dict[str, Any] = {
+            "lane_index": idx,
+            "emitted_token_ids": list(lane_emitted[idx]),
+            "text": engine._decode_token_ids(content_ids),
+            "stop_reason": stop_r,
+            "stem_token_count": stem_token_counts[idx],
+        }
+        if lane_is_ref[idx]:
+            lane_entry["is_unperturbed_reference"] = True
+        if lane_raw_stop[idx] is not None:
+            lane_entry["raw_stop_token_id"] = int(lane_raw_stop[idx])
+        qwen_siblings_wire.append(lane_entry)
 
     valid_q_cols = [col for col, ok in zip(q_sibling_cols, rank_valid_mask, strict=True) if ok]
     basis_rank = len(valid_q_cols)
@@ -672,86 +916,195 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
     )
 
     basis_out_raw = req.get("basis_safetensors_out")
+    emit_basis_blob = bool(req.get("emit_basis_blob", False))
     basis_out_path: str | None = None
     basis_sha256: str | None = None
-    if basis_out_raw is not None and str(basis_out_raw).strip():
-        b_path = Path(str(basis_out_raw).strip()).resolve()
-        hello_fam = str((engine.runtime_provenance.get("measured_hello") or {}).get("canonical_model_family", ""))
-        _, basis_sha256 = save_deflation_safetensors_with_metadata(
-            b_path,
-            padded_basis_rows,
-            d_model=d_model,
-            mu_bg=mu_bg if not bool((mu_bg == 0.0).all().item()) else None,
-            sigma_inv_sqrt=sigma_inv_sqrt,
-            sigma_sqrt=sigma_sqrt,
-            rank_valid_mask=rank_valid_mask,
-            retained_mask=keep_mask,
-            metadata={
-                "canonical_model_family": hello_fam,
-                "site": str(site_layer),
-                "feature_tap": feature_tap,
-                "arm": arm,
-            },
-        )
-        basis_out_path = str(b_path)
+    basis_blob_sha256: str | None = None
+    if (basis_out_raw is not None and str(basis_out_raw).strip()) or emit_basis_blob:
+        hello_fam = str(((getattr(engine, "runtime_provenance", {}) or {}).get("measured_hello") or {}).get("canonical_model_family", ""))
+        if basis_out_raw is not None and str(basis_out_raw).strip():
+            b_path = Path(str(basis_out_raw).strip()).resolve()
+            _, basis_sha256 = save_deflation_safetensors_with_metadata(
+                b_path,
+                padded_basis_rows,
+                d_model=d_model,
+                mu_bg=mu_bg if not bool((mu_bg == 0.0).all().item()) else None,
+                sigma_inv_sqrt=sigma_inv_sqrt,
+                sigma_sqrt=sigma_sqrt,
+                rank_valid_mask=rank_valid_mask,
+                retained_mask=keep_mask,
+                metadata={
+                    "canonical_model_family": hello_fam,
+                    "site": str(site_layer),
+                    "hook_point": hook_point,
+                    "arm": arm,
+                },
+            )
+            basis_out_path = str(b_path)
+            if emit_basis_blob and getattr(engine, "blob_store", None) is not None:
+                basis_blob_sha256, _ = engine.blob_store.put_bytes(b_path.read_bytes())
+        elif emit_basis_blob:
+            blob_store = getattr(engine, "blob_store", None)
+            if blob_store is None:
+                raise RuntimeError("emit_basis_blob requires an active BlobStore on engine")
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_b = Path(tmp_dir) / "basis.safetensors"
+                _, basis_sha256 = save_deflation_safetensors_with_metadata(
+                    tmp_b,
+                    padded_basis_rows,
+                    d_model=d_model,
+                    mu_bg=mu_bg if not bool((mu_bg == 0.0).all().item()) else None,
+                    sigma_inv_sqrt=sigma_inv_sqrt,
+                    sigma_sqrt=sigma_sqrt,
+                    rank_valid_mask=rank_valid_mask,
+                    retained_mask=keep_mask,
+                    metadata={
+                        "canonical_model_family": hello_fam,
+                        "site": str(site_layer),
+                        "hook_point": hook_point,
+                        "arm": arm,
+                    },
+                )
+                basis_blob_sha256, _ = blob_store.put_bytes(tmp_b.read_bytes())
 
-    # Pairwise cursors + optional `.safetensors` capture sidecar:
+    sidecar_out_raw = (
+        q_turn.get("sidecar_safetensors_out")
+        or req.get("sidecar_safetensors_out")
+        or req.get("sidecar_captures_out")
+    )
+    emit_sidecar_blob = bool(q_turn.get("emit_sidecar_blob", req.get("emit_sidecar_blob", False)))
+    want_sidecar = (sidecar_out_raw is not None and str(sidecar_out_raw).strip() != "") or emit_sidecar_blob
+
+    def _lane_layer_map_before_k(lane_i: int, k_idx: int) -> dict[str, dict[str, list[float]]]:
+        if not capture_layers:
+            return {}
+        if k_idx <= 0:
+            return lane_prompt_end_layers[lane_i]
+        step_i = k_idx - 1
+        if step_i < len(lane_consumed_layers[lane_i]):
+            return lane_consumed_layers[lane_i][step_i]
+        if lane_post_eos_layers[lane_i] and step_i == len(lane_consumed_layers[lane_i]):
+            return lane_post_eos_layers[lane_i]
+        return (
+            lane_consumed_layers[lane_i][-1]
+            if lane_consumed_layers[lane_i]
+            else lane_prompt_end_layers[lane_i]
+        )
+
+    def _lane_mean_feature_by_layer_from(lane_i: int, k_div: int, suffix_nonempty: bool) -> dict[str, list[float]]:
+        if not suffix_nonempty or not capture_layers:
+            return {}
+        steps = list(lane_consumed_layers[lane_i][k_div:])
+        if lane_post_eos_layers[lane_i] and len(lane_emitted[lane_i]) > k_div:
+            steps.append(lane_post_eos_layers[lane_i])
+        if not steps:
+            return {}
+        means: dict[str, list[float]] = {}
+        for lid in capture_layers:
+            lk = str(lid)
+            vecs = [st[lk]["pre_mlp"] for st in steps if lk in st]
+            if vecs:
+                t_mat = torch.tensor(vecs, dtype=torch.float64)
+                means[lk] = [float(x) for x in t_mat.mean(dim=0).tolist()]
+        return means
+
+    def _build_branch_span_wire(
+        lane_i: int,
+        k_div: int,
+        suffix_tokens: tuple[int, ...],
+        mean_row_idx: int | None,
+    ) -> dict[str, Any]:
+        toks_full = lane_trajs[lane_i].emitted_token_ids
+        suf_list = [int(t) for t in suffix_tokens]
+        abs_positions = list(range(len(prompt_ids) + k_div, len(prompt_ids) + len(toks_full)))
+        span_wire: dict[str, Any] = {
+            "lane_index": lane_i,
+            "start_emitted_offset": k_div,
+            "token_ids": suf_list,
+            "stop_reason": lane_trajs[lane_i].stop_reason,
+        }
+        if abs_positions:
+            span_wire["absolute_positions"] = abs_positions
+        if lane_trajs[lane_i].raw_stop_token_id is not None:
+            span_wire["raw_stop_token_id"] = int(lane_trajs[lane_i].raw_stop_token_id)
+        mean_by_layer = _lane_mean_feature_by_layer_from(lane_i, k_div, bool(suf_list))
+        if mean_by_layer:
+            span_wire["mean_feature_by_layer"] = mean_by_layer
+        if capture_post_eos and lane_post_eos_layers[lane_i]:
+            span_wire["post_eos_final_layers"] = lane_post_eos_layers[lane_i]
+        if want_sidecar and mean_row_idx is not None:
+            span_wire["sidecar_row_range"] = [int(mean_row_idx), int(mean_row_idx) + 1]
+        return span_wire
+
     pre_rows: list[torch.Tensor] = []
     post_mean_rows: list[torch.Tensor] = []
     pairwise_wire: list[dict[str, Any]] = []
-    for a_i in range(k_siblings):
-        for b_i in range(a_i + 1, k_siblings):
+    for a_i in range(total_lanes):
+        for b_i in range(a_i + 1, total_lanes):
             rec = compute_pairwise_divergence_record(lane_trajs[a_i], lane_trajs[b_i])
-            pre_dict: dict[str, Any] | None = None
-            if rec.pre_cursor is not None:
-                row_a_idx = len(pre_rows)
-                pre_rows.append(rec.pre_cursor.lane_a_state)
-                row_b_idx = len(pre_rows)
-                pre_rows.append(rec.pre_cursor.lane_b_state)
-                pre_dict = {
-                    "decision_step_offset": rec.pre_cursor.decision_step_offset,
-                    "sidecar_row_lane_a": row_a_idx,
-                    "sidecar_row_lane_b": row_b_idx,
-                }
+            if rec.verdict == "identical_no_divergence" or rec.k_div is None or rec.pre_cursor is None:
+                pairwise_wire.append(
+                    {
+                        "lane_a": rec.lane_a,
+                        "lane_b": rec.lane_b,
+                        "verdict": "identical_no_divergence",
+                    }
+                )
+                continue
+
+            lcp = int(rec.k_div)
+            pre_rows.append(rec.pre_cursor.lane_a_state)
+            pre_rows.append(rec.pre_cursor.lane_b_state)
+
             mean_row_a: int | None = None
             mean_row_b: int | None = None
-            if rec.post_span.mean_state_lane_a is not None:
+            if rec.post_span.mean_state_lane_a is not None and len(rec.post_span.tokens_lane_a) > 0:
                 mean_row_a = len(post_mean_rows)
                 post_mean_rows.append(rec.post_span.mean_state_lane_a)
-            if rec.post_span.mean_state_lane_b is not None:
+            if rec.post_span.mean_state_lane_b is not None and len(rec.post_span.tokens_lane_b) > 0:
                 mean_row_b = len(post_mean_rows)
                 post_mean_rows.append(rec.post_span.mean_state_lane_b)
+
+            cursor_source: dict[str, Any] = (
+                {"source": "prompt_end_at_zero"}
+                if lcp == 0
+                else {"source": "after_consumed_emitted_token", "emitted_index": lcp - 1}
+            )
+            pre_dict: dict[str, Any] = {
+                "k_div": lcp,
+                "cursor_source": cursor_source,
+            }
+            shared_emitted = [int(t) for t in lane_trajs[a_i].emitted_token_ids[:lcp]]
+            if shared_emitted:
+                pre_dict["shared_emitted_prefix_tokens"] = shared_emitted
+            layers_a = _lane_layer_map_before_k(a_i, lcp)
+            layers_b = _lane_layer_map_before_k(b_i, lcp)
+            if layers_a:
+                pre_dict["lane_a_layers"] = layers_a
+            if layers_b:
+                pre_dict["lane_b_layers"] = layers_b
+
+            span_a_wire = _build_branch_span_wire(a_i, lcp, rec.post_span.tokens_lane_a, mean_row_a)
+            span_b_wire = _build_branch_span_wire(b_i, lcp, rec.post_span.tokens_lane_b, mean_row_b)
 
             pairwise_wire.append(
                 {
                     "lane_a": rec.lane_a,
                     "lane_b": rec.lane_b,
-                    "k_div": rec.k_div,
+                    "k_div": lcp,
                     "verdict": rec.verdict,
                     "pre_divergence_cursor": pre_dict,
-                    "post_divergence_span": {
-                        "start_offset": rec.post_span.start_offset,
-                        "len_lane_a": len(rec.post_span.tokens_lane_a),
-                        "len_lane_b": len(rec.post_span.tokens_lane_b),
-                        "stop_reason_a": rec.post_span.stop_reason_a,
-                        "stop_reason_b": rec.post_span.stop_reason_b,
-                        "censored_a": rec.post_span.censored_a,
-                        "censored_b": rec.post_span.censored_b,
-                        "has_two_mean_midpoint": rec.post_span.has_two_mean_midpoint,
-                        "sidecar_mean_row_lane_a": mean_row_a,
-                        "sidecar_mean_row_lane_b": mean_row_b,
-                    },
+                    "post_divergence_span": span_a_wire,
+                    "post_divergence_span_b": span_b_wire,
                 }
             )
 
-    sidecar_out_raw = req.get("sidecar_captures_out")
     sidecar_out_path: str | None = None
     sidecar_sha256: str | None = None
-    if sidecar_out_raw is not None and str(sidecar_out_raw).strip():
+    sidecar_blob_sha256: str | None = None
+    if want_sidecar:
         from safetensors.torch import save_file
 
-        sc_path = Path(str(sidecar_out_raw).strip()).resolve()
-        sc_path.parent.mkdir(parents=True, exist_ok=True)
         sc_tensors: dict[str, torch.Tensor] = {
             f"prompt_end.{site_layer}": torch.stack(
                 [t.prompt_end_state for t in lane_trajs], dim=0
@@ -767,60 +1120,99 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                 else torch.empty((0, d_model), dtype=torch.float32)
             ),
         }
-        tmp_sc = sc_path.with_name(f".{sc_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        save_file(sc_tensors, str(tmp_sc), metadata={"schema_version": "portia-qwen-siblings-sidecar-v1"})
-        os.replace(tmp_sc, sc_path)
-        sidecar_out_path = str(sc_path)
-        sidecar_sha256 = hashlib.sha256(sc_path.read_bytes()).hexdigest()
+        if sidecar_out_raw is not None and str(sidecar_out_raw).strip():
+            sc_path = Path(str(sidecar_out_raw).strip()).resolve()
+            sc_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_sc = sc_path.with_name(f".{sc_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            save_file(sc_tensors, str(tmp_sc), metadata={"schema_version": "portia-qwen-siblings-sidecar-v1"})
+            os.replace(tmp_sc, sc_path)
+            sc_bytes = sc_path.read_bytes()
+            sidecar_out_path = str(sc_path)
+            sidecar_sha256 = hashlib.sha256(sc_bytes).hexdigest()
+            if emit_sidecar_blob and getattr(engine, "blob_store", None) is not None:
+                sidecar_blob_sha256, _ = engine.blob_store.put_bytes(sc_bytes)
+        elif emit_sidecar_blob:
+            blob_store = getattr(engine, "blob_store", None)
+            if blob_store is None:
+                raise RuntimeError("emit_sidecar_blob requires an active BlobStore on engine")
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_sc = Path(tmp_dir) / "sidecar.safetensors"
+                save_file(sc_tensors, str(tmp_sc), metadata={"schema_version": "portia-qwen-siblings-sidecar-v1"})
+                sc_bytes = tmp_sc.read_bytes()
+                sidecar_sha256 = hashlib.sha256(sc_bytes).hexdigest()
+                sidecar_blob_sha256, _ = blob_store.put_bytes(sc_bytes)
 
-    root_summary = summarize_discovery_root(
-        arm=arm,
-        lanes=lane_trajs,
-        basis_rank=basis_rank,
-        rank_valid_mask=rank_valid_mask,
-    )
-
-    return {
-        "status": "deflated_siblings_generated",
-        "arm": arm,
-        "k_siblings": k_siblings,
-        "shared_prefix_seq_len": len(shared_prefix_ids),
-        "stem_token_counts": stem_token_counts,
-        "basis_rank": basis_rank,
-        "rank_valid_mask": rank_valid_mask,
-        "max_pairwise_whitened_abs_cos": max_pw_cos,
-        "basis_safetensors_path": basis_out_path,
-        "basis_sha256": basis_sha256,
-        "basis_artifact_sha256": basis_sha256,
-        "sidecar_captures_path": sidecar_out_path,
-        "sidecar_captures_sha256": sidecar_sha256,
+    reply: dict[str, Any] = {
+        "status": "generated_deflated_siblings",
         "qwen_siblings": qwen_siblings_wire,
-        "pairwise_cursors": pairwise_wire,
-        "root_denominator_record": root_summary.to_wire_dict(),
+        "rank_valid_mask": rank_valid_mask,
+        "basis_rank": basis_rank,
+        "shared_prefix_seq_len": len(shared_prefix_ids),
+        "max_pairwise_whitened_abs_cos": max_pw_cos,
     }
+    if pairwise_wire:
+        reply["pairwise_cursors"] = pairwise_wire
+    if sidecar_out_path is not None:
+        reply["sidecar_safetensors_path"] = sidecar_out_path
+    if sidecar_sha256 is not None:
+        reply["sidecar_sha256"] = sidecar_sha256
+    if sidecar_blob_sha256 is not None:
+        reply["sidecar_blob_sha256"] = sidecar_blob_sha256
+    if basis_out_path is not None:
+        reply["basis_safetensors_path"] = basis_out_path
+    if basis_sha256 is not None:
+        reply["basis_sha256"] = basis_sha256
+    if basis_blob_sha256 is not None:
+        reply["basis_blob_sha256"] = basis_blob_sha256
+    return reply
 
 
 def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]:
     """Unframed raw BPE token generation (`0` `<think>\\n[MODE:` SQL framing, `0` `.lark` mask)
-    supporting both fresh `prompt_token_ids` and incremental `prefix_slot_id` + `append_token_ids`."""
-    slot_id = _normalize_kv_slot_id(req.get("slot_id", req.get("kv_slot")))
+    supporting either fresh `prompt_token_ids` or incremental `prefix_slot_id` + `append_token_ids`."""
+    raw_slot = req.get("slot_id")
+    if raw_slot is None or not str(raw_slot).strip():
+        raw_slot = req.get("kv_slot")
+    slot_id = _normalize_kv_slot_id(raw_slot)
     prefix_slot_raw = req.get("prefix_slot_id")
+    has_prefix = prefix_slot_raw is not None and bool(str(prefix_slot_raw).strip())
+    raw_prompt = req.get("prompt_token_ids")
+    if raw_prompt is None and "prompt_text" in req:
+        raw_prompt = engine.tokenizer.encode(str(req["prompt_text"]), add_special_tokens=False)
+    has_prompt = isinstance(raw_prompt, list) and len(raw_prompt) > 0
+    if has_prompt and has_prefix:
+        raise ValueError("generate_raw_tokens cannot specify both prompt_token_ids and prefix_slot_id")
+
     bank = req.get("bank", "Base")
     max_new_tokens = int(req.get("max_new_tokens", 64))
     if max_new_tokens < 0:
         raise ValueError(f"max_new_tokens ({max_new_tokens}) must be >= 0")
     temperature = float(req.get("temperature", 0.0))
-    top_p = req.get("top_p")
-    min_p = req.get("min_p")
-    seed = int(req.get("seed", 20261126) or 20261126)
+    if not math.isfinite(temperature) or temperature < 0.0:
+        raise ValueError(f"temperature ({temperature}) must be finite and >= 0.0")
+    raw_top_p = req.get("top_p")
+    top_p = None if raw_top_p is None else float(raw_top_p)
+    if top_p is not None and (not math.isfinite(top_p) or not (0.0 < top_p <= 1.0)):
+        raise ValueError(f"top_p ({top_p}) must be finite and in (0.0, 1.0]")
+    raw_min_p = req.get("min_p")
+    min_p = None if raw_min_p is None else float(raw_min_p)
+    if min_p is not None and (not math.isfinite(min_p) or not (0.0 <= min_p <= 1.0)):
+        raise ValueError(f"min_p ({min_p}) must be finite and in [0.0, 1.0]")
+
+    raw_seed = req.get("seed")
+    seed = int(raw_seed) if raw_seed is not None else 20261126
     stop_ids = _resolve_stop_ids(engine, req.get("stop_token_ids"))
     stop_set = frozenset(stop_ids)
 
-    if prefix_slot_raw is not None and str(prefix_slot_raw).strip():
+    if has_prefix:
         pfx_slot = _normalize_kv_slot_id(prefix_slot_raw)
         if pfx_slot != slot_id:
             existed = engine.clone_kv_slot(pfx_slot, slot_id)
             if not existed:
+                raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
+        else:
+            slots = getattr(engine, "_kv_slots", None) or {}
+            if pfx_slot not in slots:
                 raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
         engine.select_kv_slot(slot_id)
         append_ids = [int(t) for t in (req.get("append_token_ids") or [])]
@@ -829,18 +1221,15 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
         elif engine.last_logits is None:
             raise ValueError(f"Slot {slot_id!r} has no cached logits and append_token_ids is empty")
     else:
-        raw_prompt = req.get("prompt_token_ids")
-        if raw_prompt is None and "prompt_text" in req:
-            raw_prompt = engine.tokenizer.encode(str(req["prompt_text"]), add_special_tokens=False)
-        if not isinstance(raw_prompt, list) or not raw_prompt:
+        if not has_prompt:
             raise ValueError("generate_raw_tokens requires non-empty prompt_token_ids or prefix_slot_id")
+        assert isinstance(raw_prompt, list)
         prompt_ids = [int(t) for t in raw_prompt]
         reset_kv = bool(req.get("reset_kv", True))
         engine.select_kv_slot(slot_id)
         engine.prefill(bank, "HarnessPen", "", reset_kv=reset_kv, token_batches=[prompt_ids])
 
     slot = engine._current_slot()
-    prompt_seq_len = len(slot.session_token_ids)
     gen = torch.Generator(device="cpu")
     gen.manual_seed(seed & 0x7FFF_FFFF_FFFF_FFFF)
 
@@ -866,19 +1255,17 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
             engine.consume_token(bank, nxt_tid)
 
     content_ids = emitted[:-1] if raw_stop is not None and emitted else emitted
-    stop_reason = classify_qwen_stop_token(raw_stop) if max_new_tokens > 0 else "zero_budget"
-    return {
-        "status": "raw_tokens_generated",
-        "slot_id": slot_id,
-        "prompt_seq_len": prompt_seq_len,
+    stop_reason = classify_qwen_stop_token(raw_stop)
+    reply: dict[str, Any] = {
+        "status": "generated_raw_tokens",
         "emitted_token_ids": emitted,
-        "content_token_ids": content_ids,
         "text": engine._decode_token_ids(content_ids),
-        "raw_text": engine._decode_token_ids(emitted),
         "stop_reason": stop_reason,
-        "raw_stop_token_id": raw_stop,
         "seq_len_after": len(slot.session_token_ids),
     }
+    if raw_stop is not None:
+        reply["raw_stop_token_id"] = int(raw_stop)
+    return reply
 
 
 def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]:
@@ -893,8 +1280,10 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
     num_layers = len(layers)
     dev = engine.device
 
-    raw_inspect = req.get("inspect_layers")
-    if isinstance(raw_inspect, list) and raw_inspect:
+    if "inspect_layers" in req and req["inspect_layers"] is not None:
+        raw_inspect = req["inspect_layers"]
+        if not isinstance(raw_inspect, list):
+            raise ValueError("inspect_layers must be a list of layer indices")
         inspect_layers = sorted(dict.fromkeys(int(l) for l in raw_inspect))
     elif getattr(engine, "modified_layers", None):
         inspect_layers = sorted(int(l) for l in engine.modified_layers)
@@ -904,34 +1293,58 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
         if not 0 <= l_idx < num_layers:
             raise ValueError(f"inspect_layers index {l_idx} out of range 0..{num_layers}")
 
+    base_m = int(getattr(engine, "base_intermediate_size", 0) or 0)
     raw_slot_range = req.get("slot_range")
+    explicit_slot_range: tuple[int, int] | None = None
     if isinstance(raw_slot_range, (list, tuple)) and len(raw_slot_range) == 2:
-        default_lo, default_hi = int(raw_slot_range[0]), int(raw_slot_range[1])
-    elif int(engine.extended_intermediate_size) > int(engine.base_intermediate_size):
-        default_lo, default_hi = int(engine.base_intermediate_size), int(engine.extended_intermediate_size)
-    else:
-        default_lo, default_hi = 0, int(engine.base_intermediate_size)
+        explicit_slot_range = (int(raw_slot_range[0]), int(raw_slot_range[1]))
 
     restore_map: dict[int, torch.Tensor] = {}
     raw_restore_inline = req.get("restore_layer_inputs")
     if isinstance(raw_restore_inline, dict):
         for lk, mat in raw_restore_inline.items():
-            restore_map[int(lk)] = torch.tensor(mat, dtype=torch.bfloat16, device=dev)
-    restore_st_path = req.get("restore_layer_inputs_safetensors")
+            lid = int(lk)
+            if not 0 <= lid < num_layers:
+                raise ValueError(f"restore_layer_inputs layer ({lid}) out of range 0..{num_layers}")
+            if not isinstance(mat, list) or len(mat) != len(token_ids):
+                raise ValueError(
+                    f"restore_layer_inputs[{lk}] row count ({len(mat) if isinstance(mat, list) else 'non-list'}) != token_ids.len() ({len(token_ids)})"
+                )
+            t_mat = torch.tensor(mat, dtype=torch.float32)
+            if not bool(torch.isfinite(t_mat).all().item()):
+                raise ValueError(f"restore_layer_inputs[{lk}] contains non-finite float")
+            restore_map[lid] = t_mat.to(device=dev, dtype=torch.bfloat16)
+
+    restore_st_path = req.get("restore_sidecar_path") or req.get("restore_layer_inputs_safetensors")
     if restore_st_path is not None and str(restore_st_path).strip():
         from safetensors.torch import load_file
 
-        loaded_st = load_file(str(restore_st_path), device="cpu")
+        loaded_st = load_file(str(restore_st_path).strip(), device="cpu")
         for key, ten in loaded_st.items():
+            lid_opt: int | None = None
             if key.startswith("mlp_input."):
-                lk_int = int(key.split(".", 1)[1])
-                if lk_int not in restore_map:
-                    restore_map[lk_int] = ten.to(device=dev, dtype=torch.bfloat16)
+                lid_opt = int(key.split(".", 1)[1])
+            elif key.startswith("layer_input."):
+                lid_opt = int(key.split(".", 1)[1])
+            elif key.isdigit():
+                lid_opt = int(key)
+            if lid_opt is not None and 0 <= lid_opt < num_layers and lid_opt not in restore_map:
+                if int(ten.shape[0]) != len(token_ids):
+                    raise ValueError(
+                        f"restore_sidecar_path tensor {key!r} row count ({int(ten.shape[0])}) != token_ids.len() ({len(token_ids)})"
+                    )
+                restore_map[lid_opt] = ten.to(device=dev, dtype=torch.bfloat16)
+
+    record_sidecar_path = req.get("record_sidecar_out") or req.get("export_layer_inputs_safetensors")
+    want_record_sidecar = record_sidecar_path is not None and bool(str(record_sidecar_path).strip())
+    return_inputs_inline = bool(req.get("return_layer_inputs_inline", False))
 
     target_layers = sorted(set(inspect_layers) | set(restore_map.keys()))
+    if want_record_sidecar and not target_layers:
+        target_layers = list(range(num_layers))
+
     observed_x1_bf16: dict[int, torch.Tensor] = {}
     used_x_bf16: dict[int, torch.Tensor] = {}
-    full_mlp_out_bf16: dict[int, torch.Tensor] = {}
     handles: list[Any] = []
 
     engine._mount_bank(bank)
@@ -958,16 +1371,7 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
 
                 return _pre
 
-            def _make_mlp_post(lid: int) -> Any:
-                def _post(_mod: Any, _args: Any, out: Any) -> Any:
-                    t = out[0] if isinstance(out, tuple) else out
-                    full_mlp_out_bf16[lid] = t[0].detach().to(dtype=torch.bfloat16)
-                    return out
-
-                return _post
-
             handles.append(mlp_mod.register_forward_pre_hook(_make_mlp_pre(l_idx)))
-            handles.append(mlp_mod.register_forward_hook(_make_mlp_post(l_idx)))
 
         with torch.no_grad():
             inp = torch.tensor([token_ids], dtype=torch.long, device=dev)
@@ -978,18 +1382,19 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
             h.remove()
         engine._write_model_rope_deltas(saved_rope)
 
-    hook_count_after = _count_recursive_hooks(engine.model)
-
-    export_inputs_path = req.get("export_layer_inputs_safetensors")
-    if export_inputs_path is not None and str(export_inputs_path).strip():
+    if want_record_sidecar:
         from safetensors.torch import save_file
 
-        ei_p = Path(str(export_inputs_path).strip()).resolve()
+        ei_p = Path(str(record_sidecar_path).strip()).resolve()
         ei_p.parent.mkdir(parents=True, exist_ok=True)
-        save_file(
-            {f"mlp_input.{lid}": observed_x1_bf16[lid].cpu().contiguous() for lid in sorted(observed_x1_bf16)},
-            str(ei_p),
-        )
+        tmp_ei = ei_p.with_name(f".{ei_p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        st_out: dict[str, torch.Tensor] = {
+            f"mlp_input.{lid}": observed_x1_bf16[lid].cpu().contiguous()
+            for lid in sorted(observed_x1_bf16)
+        }
+        st_out["logits"] = logits_seq.to(dtype=torch.bfloat16).cpu().contiguous()
+        save_file(st_out, str(tmp_ei), metadata={"schema_version": "portia-bf16-inspect-sidecar-v1"})
+        os.replace(tmp_ei, ei_p)
 
     export_logits_path = req.get("export_logits_safetensors")
     if export_logits_path is not None and str(export_logits_path).strip():
@@ -1000,102 +1405,105 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
         save_file({"logits": logits_seq.to(dtype=torch.bfloat16).cpu().contiguous()}, str(el_p))
 
     per_layer_ranges = req.get("per_layer_slot_ranges") or {}
-    layer_stats: dict[str, dict[str, Any]] = {}
+    layers_wire: dict[str, dict[str, Any]] = {}
     with torch.no_grad():
         for l_idx in inspect_layers:
             mlp_mod = layers[l_idx].mlp
             m_width = int(mlp_mod.gate_proj.weight.shape[0])
-            if str(l_idx) in per_layer_ranges:
-                lo, hi = int(per_layer_ranges[str(l_idx)][0]), int(per_layer_ranges[str(l_idx)][1])
-            else:
-                lo, hi = min(default_lo, m_width), min(default_hi, m_width)
-
             x_eval = used_x_bf16[l_idx]  # [T, D] in bf16
-            x_obs = observed_x1_bf16[l_idx]
-            drift_l2 = float((x_obs.float() - x_eval.float()).norm(dim=-1).max().item())
+
+            if str(l_idx) in per_layer_ranges:
+                lo = max(0, min(int(per_layer_ranges[str(l_idx)][0]), m_width))
+                hi = max(lo, min(int(per_layer_ranges[str(l_idx)][1]), m_width))
+            elif explicit_slot_range is not None:
+                lo = max(0, min(explicit_slot_range[0], m_width))
+                hi = max(lo, min(explicit_slot_range[1], m_width))
+            else:
+                lo, hi = 0, m_width
 
             if hi > lo:
                 wg_bf16 = mlp_mod.gate_proj.weight[lo:hi].detach().to(device=x_eval.device, dtype=torch.bfloat16)
                 wu_bf16 = mlp_mod.up_proj.weight[lo:hi].detach().to(device=x_eval.device, dtype=torch.bfloat16)
                 wd_bf16 = mlp_mod.down_proj.weight[:, lo:hi].detach().to(device=x_eval.device, dtype=torch.bfloat16)
 
-                gate_bf16 = F.linear(x_eval, wg_bf16)  # [T, hi - lo]
+                gate_bf16 = F.linear(x_eval, wg_bf16)
                 up_bf16 = F.linear(x_eval, wu_bf16)
                 silu_g_bf16 = F.silu(gate_bf16)
                 act_bf16 = silu_g_bf16 * up_bf16
-                down_write_bf16 = F.linear(act_bf16, wd_bf16)  # [T, D]
+                down_write_bf16 = F.linear(act_bf16, wd_bf16)
 
                 is_zero = silu_g_bf16 == 0.0
                 is_neg_zero = is_zero & torch.signbit(silu_g_bf16)
                 write_l2_seq = down_write_bf16.float().norm(dim=-1)
 
-                layer_stats[str(l_idx)] = {
-                    "slot_lo": lo,
-                    "slot_hi": hi,
-                    "num_slots_inspected": hi - lo,
+                entry: dict[str, Any] = {
                     "gate_max": float(gate_bf16.float().max().item()),
                     "gate_min": float(gate_bf16.float().min().item()),
-                    "pos0_gate_max": float(gate_bf16[0].float().max().item()),
-                    "silu_act_max_abs": float(act_bf16.float().abs().max().item()),
-                    "exact_zero_fraction": float(is_zero.float().mean().item()),
-                    "neg_zero_fraction": float(is_neg_zero.float().mean().item()),
                     "up_l2": float(up_bf16.float().norm(dim=-1).mean().item()),
-                    "down_write_l2_max": float(write_l2_seq.max().item()),
-                    "down_write_l2_mean": float(write_l2_seq.mean().item()),
-                    "pos0_down_write_l2": float(write_l2_seq[0].item()),
-                    "full_mlp_out_l2_mean": float(full_mlp_out_bf16[l_idx].float().norm(dim=-1).mean().item()),
-                    "input_drift_l2_max": drift_l2,
-                    "restored_stock_input": l_idx in restore_map,
+                    "down_write_l2": float(write_l2_seq.max().item()),
+                    "exact_zero_fraction": float(is_zero.float().mean().item()),
+                    "signed_neg_zero_fraction": float(is_neg_zero.float().mean().item()),
                 }
             else:
-                layer_stats[str(l_idx)] = {
-                    "slot_lo": lo,
-                    "slot_hi": hi,
-                    "num_slots_inspected": 0,
+                entry = {
                     "gate_max": 0.0,
                     "gate_min": 0.0,
-                    "pos0_gate_max": 0.0,
-                    "silu_act_max_abs": 0.0,
-                    "exact_zero_fraction": 1.0,
-                    "neg_zero_fraction": 0.0,
                     "up_l2": 0.0,
-                    "down_write_l2_max": 0.0,
-                    "down_write_l2_mean": 0.0,
-                    "pos0_down_write_l2": 0.0,
-                    "full_mlp_out_l2_mean": float(full_mlp_out_bf16[l_idx].float().norm(dim=-1).mean().item()),
-                    "input_drift_l2_max": drift_l2,
-                    "restored_stock_input": l_idx in restore_map,
+                    "down_write_l2": 0.0,
+                    "exact_zero_fraction": 1.0,
+                    "signed_neg_zero_fraction": 0.0,
                 }
+
+            app_lo: int | None = None
+            app_hi: int | None = None
+            if str(l_idx) in per_layer_ranges:
+                app_lo, app_hi = lo, hi
+            elif explicit_slot_range is not None:
+                app_lo, app_hi = lo, hi
+            elif base_m > 0 and m_width > base_m:
+                app_lo, app_hi = base_m, m_width
+
+            if app_lo is not None and app_hi is not None and app_hi > app_lo:
+                wg_app = mlp_mod.gate_proj.weight[app_lo:app_hi].detach().to(device=x_eval.device, dtype=torch.bfloat16)
+                wu_app = mlp_mod.up_proj.weight[app_lo:app_hi].detach().to(device=x_eval.device, dtype=torch.bfloat16)
+                wd_app = mlp_mod.down_proj.weight[:, app_lo:app_hi].detach().to(device=x_eval.device, dtype=torch.bfloat16)
+                gate_app = F.linear(x_eval, wg_app)
+                up_app = F.linear(x_eval, wu_app)
+                act_app = F.silu(gate_app) * up_app
+                down_app = F.linear(act_app, wd_app)
+                entry["appended_slot_gate_max"] = float(gate_app.float().max().item())
+                entry["appended_slot_down_write_l2"] = float(down_app.float().norm(dim=-1).max().item())
+
+            if return_inputs_inline:
+                x_inline = observed_x1_bf16[l_idx].detach().to(device="cpu", dtype=torch.float32)
+                entry["layer_inputs_f32"] = [[float(v) for v in row] for row in x_inline.tolist()]
+
+            layers_wire[str(l_idx)] = entry
 
     logits_f32 = logits_seq.to(device="cpu", dtype=torch.float32).contiguous()
     logits_canon = torch.where(logits_f32 == 0.0, torch.zeros_like(logits_f32), logits_f32)
-    logits_sha = hashlib.sha256(logits_canon.numpy().tobytes()).hexdigest()
+    full_logits_sha = hashlib.sha256(logits_canon.numpy().tobytes()).hexdigest()
+    full_logits_linf = float(logits_canon.abs().max().item())
 
-    last_logits = logits_f32[-1]
-    top_k = max(1, min(int(req.get("top_k_logits", 16)), int(last_logits.shape[0])))
-    top_vals, top_idxs = torch.topk(last_logits, k=top_k)
-
-    dtype_name = (
-        "bfloat16"
-        if getattr(engine, "load_dtype", torch.bfloat16) == torch.bfloat16
-        else str(getattr(engine, "load_dtype", "bfloat16")).replace("torch.", "")
-    )
-    return {
-        "status": "bf16_forward_inspected",
-        "seq_len": len(token_ids),
-        "dtype": dtype_name,
-        "recursive_hook_count_after": hook_count_after,
-        "layer_stats": layer_stats,
-        "next_token_argmax_id": int(torch.argmax(last_logits).item()),
-        "pos0_argmax_id": int(torch.argmax(logits_f32[0]).item()),
-        "per_pos_argmax_ids": [int(x) for x in logits_f32.argmax(dim=-1).tolist()],
-        "next_token_top_logits": [
+    last_logits = logits_canon[-1]
+    raw_top_k = int(req.get("top_k_logits", 16))
+    if raw_top_k <= 0:
+        top_logits_wire: list[dict[str, Any]] = []
+    else:
+        top_k = min(raw_top_k, int(last_logits.shape[0]))
+        top_vals, top_idxs = torch.topk(last_logits, k=top_k)
+        top_logits_wire = [
             {"token_id": int(tid), "logit": float(val)}
             for val, tid in zip(top_vals.tolist(), top_idxs.tolist(), strict=True)
-        ],
-        "logits_linf_norm": float(last_logits.abs().max().item()),
-        "logits_l2_norm": float(last_logits.norm().item()),
-        "logits_fp32_sha256": logits_sha,
+        ]
+
+    return {
+        "status": "inspected_bf16_forward",
+        "layers": layers_wire,
+        "next_token_top_logits": top_logits_wire,
+        "full_logits_sha256": full_logits_sha,
+        "full_logits_linf": full_logits_linf,
+        "argmax_token_id": int(torch.argmax(last_logits).item()),
     }
 
 
@@ -1104,6 +1512,8 @@ def verify_causal_fork_swap_qwen(engine: Any, req: dict[str, Any]) -> dict[str, 
     bank = req.get("bank", "Base")
     engine._mount_bank(bank)
     stop_ids = _resolve_stop_ids(engine, req.get("stop_token_ids"))
+    raw_seed = req.get("seed")
+    seed = int(raw_seed) if raw_seed is not None else 20261126
     return run_bidirectional_donor_swap_verification(
         engine.model,
         layer_idx=int(req["layer_idx"]),
@@ -1119,6 +1529,6 @@ def verify_causal_fork_swap_qwen(engine: Any, req: dict[str, Any]) -> dict[str, 
         max_continuation_tokens=int(req.get("max_continuation_tokens", 16)),
         stop_token_ids=stop_ids,
         temperature=float(req.get("temperature", 0.0)),
-        seed=int(req.get("seed", 20261126)),
+        seed=seed,
         alpha=float(req.get("alpha", 1.0)),
     )

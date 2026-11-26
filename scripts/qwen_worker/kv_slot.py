@@ -23,6 +23,7 @@ class _KvSlotState:
     past_key_values: Any = None
     last_logits: Any = None
     session_token_ids: list[int] = dataclasses.field(default_factory=list)
+    session_token_banks: list[str] = dataclasses.field(default_factory=list)
     last_step_token_ids: list[int] = dataclasses.field(default_factory=list)
     last_captured_layers: dict[str, dict[str, list[float]]] = dataclasses.field(default_factory=dict)
     active_ll_matcher: Any = None
@@ -30,6 +31,7 @@ class _KvSlotState:
     utf8_decoder: IncrementalUtf8Decoder = dataclasses.field(default_factory=_new_utf8_decoder)
     rope_deltas: tuple[Any, ...] | None = None
     last_logits_bank: str = "Base"
+    role_bank: str = "Base"
     phase: str = "idle_committed"
     poison_reason: str | None = None
 

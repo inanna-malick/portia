@@ -58,6 +58,44 @@ impl StdioQwenWorkerClient {
                 return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
             }
         }
+        if self.last_explicit_executable_ready() == Some(false)
+            || (provenance.measured_hello.is_some() && !executable_ready)
+        {
+            self.mark_unhealthy_poisoned();
+            return Err(WorkerLaunchError::MeasuredHelloMismatch {
+                detail: "worker reported executable_ready=false".to_string(),
+            }
+            .into());
+        }
+        if !self.provenance.model_mismatch_override && !provenance.model_mismatch_override {
+            if let (Some(ref exp_ck), Some(ref act_ck)) = (
+                &self.provenance.compatibility_key,
+                &provenance.compatibility_key,
+            ) {
+                let env_dt = std::env::var("PORTIA_DTYPE")
+                    .ok()
+                    .and_then(|raw| portia_core::ComputeDtype::parse_canonical(&raw).ok());
+                let adjusted_exp = match env_dt {
+                    Some(dt) if dt != exp_ck.compute_dtype() => {
+                        portia_core::CheckpointCompatibilityKey::new(
+                            exp_ck.canonical_model_family(),
+                            exp_ck.checkpoint_config_sha256(),
+                            exp_ck.tokenizer_sha256(),
+                            dt,
+                            exp_ck.git_tree_digest().map(str::to_owned),
+                        )
+                        .ok()
+                    }
+                    _ => None,
+                };
+                let eff_exp = adjusted_exp.as_ref().unwrap_or(exp_ck);
+                eff_exp.verify_compatible_with(act_ck).map_err(|err| {
+                    WorkerLaunchError::MeasuredHelloMismatch {
+                        detail: format!("compatibility_key mismatch: {err:#}"),
+                    }
+                })?;
+            }
+        }
         if let Some(ref hello) = provenance.measured_hello {
             let mut expected = self.provenance.clone();
             if expected.resolved_model_family.is_none() && !requested_model.trim().is_empty() {

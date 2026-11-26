@@ -63,7 +63,15 @@ class LayerAttentionKind(StrEnum):
     """Per-layer attention operator class shared with Rust `portia_core::LayerAttentionKind`."""
 
     FULL_GQA = "full_gqa"
-    GATED_DELTANET = "gated_deltanet"
+    GATED_DELTANET = "gated_delta_net"
+
+
+class LayerHookPoint(StrEnum):
+    """Sublayer activation hook site shared with Rust `portia_core::LayerHookPoint`."""
+
+    PRE_MLP_NORMALIZED = "pre_mlp_normalized"
+    RESID_PRE = "resid_pre"
+    RESID_POST = "resid_post"
 
 
 class OutputHeadBinding(StrEnum):
@@ -756,7 +764,9 @@ def compute_mounted_qwen_banks_sha256(
     compute_dtype: Any = None,
 ) -> str | None:
     """Compute a deterministic SHA-256 over all mounted dynamic & permanent-static SwiGLU slot banks (`R2-19`)."""
-    if not cartridges and not permanent_static_layers:
+    non_base_keys = sorted(k for k in cartridges.keys() if k != BASE_BANK and cartridges[k])
+    has_perm = any(bool(v) for v in (permanent_static_layers or {}).values())
+    if not non_base_keys and not has_perm:
         return None
     dt = compute_dtype if compute_dtype is not None else torch_mod.bfloat16
     hasher = hashlib.sha256()

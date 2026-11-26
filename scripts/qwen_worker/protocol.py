@@ -31,6 +31,59 @@ def _attach_capture_fields(
         resp["captured_pre_mlp"] = captured[str(legacy_single)]["pre_mlp"]
 
 
+_CANONICAL_PROVENANCE_SCALAR_DEFAULTS: tuple[tuple[str, Any], ...] = (
+    ("requested_model", ""),
+    ("resolved_model_family", None),
+    ("cartridge_model_family", None),
+    ("cartridge_sha256", None),
+    ("cartridge_path", None),
+    ("model_mismatch_override", False),
+    ("cartridge_mounted", False),
+    ("actual_model_loaded", True),
+    ("checkpoint_revision", None),
+    ("resolved_model_path", None),
+    ("device", None),
+    ("dtype", None),
+)
+
+
+def _sanitize_wire_provenance(engine: Any, raw_prov: dict[str, Any], hello_payload: dict[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, default in _CANONICAL_PROVENANCE_SCALAR_DEFAULTS:
+        if key in raw_prov:
+            out[key] = raw_prov[key]
+        else:
+            out[key] = default
+    if not out["requested_model"]:
+        out["requested_model"] = str(
+            raw_prov.get("requested_model_id")
+            or getattr(engine, "requested_model", "")
+            or ""
+        )
+    if out["resolved_model_family"] is None:
+        out["resolved_model_family"] = (
+            (hello_payload or {}).get("canonical_model_family")
+            or raw_prov.get("resolved_model_id")
+            or getattr(engine, "model_family", None)
+        )
+    if out["resolved_model_path"] is None and raw_prov.get("resolved_local_path") is not None:
+        out["resolved_model_path"] = str(raw_prov["resolved_local_path"])
+    if out["device"] is None and getattr(engine, "device", None) is not None:
+        out["device"] = str(engine.device)
+    if out["dtype"] is None and getattr(engine, "load_dtype", None) is not None:
+        out["dtype"] = str(engine.load_dtype)
+    out["requested_model"] = str(out["requested_model"])
+    out["model_mismatch_override"] = bool(out["model_mismatch_override"])
+    out["cartridge_mounted"] = bool(out["cartridge_mounted"])
+    out["actual_model_loaded"] = bool(out["actual_model_loaded"])
+    compat = raw_prov.get("compatibility_key")
+    if isinstance(compat, dict):
+        out["compatibility_key"] = compat
+    if isinstance(hello_payload, dict):
+        out["measured_hello"] = hello_payload
+    return out
+
+
 def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict[str, Any]:
     op = req.get("op")
     # Three newline-family candidates can outrank the first sentence continuation.
@@ -40,16 +93,14 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
     top_fn = getattr(engine, "top_competitor_token_ids", lambda _k: [])
     if op in ("runtime_metadata", "hello"):
         hello_fn = getattr(engine, "ensure_measured_hello", None)
-        prov = dict(getattr(engine, "runtime_provenance", {}) or {})
-        hello_payload = hello_fn() if callable(hello_fn) else prov.get("measured_hello")
-        if hello_payload is not None and "measured_hello" not in prov:
-            prov["measured_hello"] = hello_payload
+        raw_prov = dict(getattr(engine, "runtime_provenance", {}) or {})
+        hello_payload = hello_fn() if callable(hello_fn) else raw_prov.get("measured_hello")
+        prov = _sanitize_wire_provenance(engine, raw_prov, hello_payload)
         exec_ready = bool(not getattr(engine, "_worker_poisoned", False) and prov.get("actual_model_loaded", True))
         return {
             "status": "runtime_metadata",
             "executable_ready": exec_ready,
             "provenance": prov,
-            **({"measured_hello": hello_payload} if hello_payload is not None else {}),
             "available_banks": sorted(b for b in getattr(engine, "cartridges", {}).keys() if b != "Base"),
         }
     if getattr(engine, "_worker_poisoned", False):
@@ -70,6 +121,14 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
             raise ValueError("clone_kv_slot requires a non-empty dst_kv_slot")
         src_id = _normalize_kv_slot_id(req.get("src_kv_slot"))
         dst_id = _normalize_kv_slot_id(raw_dst)
+        clone_role_fn = getattr(engine, "clone_kv_slot_with_role", None)
+        if callable(clone_role_fn):
+            return clone_role_fn(
+                src_id,
+                dst_id,
+                dst_role_bank=req.get("dst_role_bank"),
+                reprefill_spans=req.get("reprefill_spans"),
+            )
         clone_fn = getattr(engine, "clone_kv_slot", None)
         existed = bool(clone_fn(src_id, dst_id)) if callable(clone_fn) else False
         return {
@@ -77,6 +136,8 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
             "src_kv_slot": src_id,
             "dst_kv_slot": dst_id,
             "existed": existed,
+            "reprefilled": False,
+            "seq_len": 0,
         }
     if op == "drop_kv_slot":
         drop_fn = getattr(engine, "drop_kv_slot", None)

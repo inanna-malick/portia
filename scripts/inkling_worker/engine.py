@@ -498,6 +498,7 @@ class LiveInkling2LoopEngine:
             ll_tokenizer=None,
             cartridge_bundle=raw_bundle,
             provenance=provenance,
+            explicit_model_family=model_family,
             natural_vocab_limit=INKLING_NATURAL_VOCAB_LIMIT,
             use_compile=resolved_compile,
             allow_unpatched_exo_isa=_resolve_allow_unpatched_exo_isa(allow_unpatched_exo_isa),
@@ -513,6 +514,8 @@ class LiveInkling2LoopEngine:
         ll_tokenizer: Any = None,
         cartridge_bundle: dict[str, Any] | None = None,
         requested_model: str = "thinkingmachines/Inkling-2-Mini",
+        model_family: str | None = None,
+        allow_cartridge_model_mismatch: bool = False,
         natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
         use_compile: bool = True,
         allow_unpatched_exo_isa: bool | None = None,
@@ -528,13 +531,20 @@ class LiveInkling2LoopEngine:
         inst.load_dtype = param.dtype
         model.eval()
         artifact_family = cartridge_family(cartridge_bundle) if cartridge_bundle is not None else None
+        bundle_sha = (
+            hashlib.sha256(
+                json.dumps(cartridge_bundle, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+            ).hexdigest()
+            if cartridge_bundle is not None
+            else None
+        )
         provenance = {
             "requested_model": requested_model,
-            "resolved_model_family": artifact_family or requested_model,
+            "resolved_model_family": model_family or artifact_family or requested_model,
             "cartridge_model_family": artifact_family,
-            "cartridge_sha256": None,
+            "cartridge_sha256": bundle_sha,
             "cartridge_path": None,
-            "model_mismatch_override": False,
+            "model_mismatch_override": bool(allow_cartridge_model_mismatch),
             "cartridge_mounted": False,
             "actual_model_loaded": True,
             "checkpoint_revision": None,
@@ -548,6 +558,7 @@ class LiveInkling2LoopEngine:
             ll_tokenizer=ll_tokenizer,
             cartridge_bundle=cartridge_bundle,
             provenance=provenance,
+            explicit_model_family=model_family,
             natural_vocab_limit=natural_vocab_limit,
             use_compile=use_compile,
             allow_unpatched_exo_isa=_resolve_allow_unpatched_exo_isa(allow_unpatched_exo_isa),
@@ -563,6 +574,7 @@ class LiveInkling2LoopEngine:
         ll_tokenizer: Any,
         cartridge_bundle: dict[str, Any] | None,
         provenance: dict[str, Any],
+        explicit_model_family: str | None = None,
         natural_vocab_limit: int,
         use_compile: bool,
         allow_unpatched_exo_isa: bool = False,
@@ -652,7 +664,57 @@ class LiveInkling2LoopEngine:
                 self.blob_store.set_category_pins("active_cartridge", [init_sha])
             except ValueError:
                 pass
+        self._explicit_model_family: str | None = explicit_model_family
         self.runtime_provenance = provenance
+        self._refresh_measured_hello_and_provenance()
+
+    def _refresh_measured_hello_and_provenance(self, *, cartridge_family_override: str | None = None) -> dict[str, Any]:
+        from worker_common.checkpoint import compute_measured_worker_hello
+
+        prov = self.runtime_provenance
+        mounted_sha: str | None = None
+        if getattr(self, "sidecar_bank", None) is not None and bool(self.sidecar_bank.is_mounted):
+            raw_csha = prov.get("cartridge_sha256")
+            if isinstance(raw_csha, str) and len(raw_csha) == 64:
+                mounted_sha = raw_csha.lower()
+            else:
+                h_sb = hashlib.sha256(b"portia-mounted-inkling-sidecar-v1\0")
+                for b_name in sorted(self.available_banks):
+                    h_sb.update(b_name.encode("utf-8") + b"\0")
+                mounted_sha = h_sb.hexdigest()
+
+        eff_cart_fam = (
+            cartridge_family_override
+            if cartridge_family_override is not None
+            else prov.get("cartridge_model_family")
+        )
+        hello, compat = compute_measured_worker_hello(
+            model=self.model,
+            tokenizer=self.tokenizer,
+            resolved_model_path=prov.get("resolved_model_path"),
+            requested_model=str(prov.get("requested_model", "")),
+            explicit_model_family=getattr(self, "_explicit_model_family", None),
+            cartridge_model_family=eff_cart_fam,
+            load_dtype=self.load_dtype,
+            base_intermediate_size_override=self.base_intermediate_size,
+            mounted_banks_sha256=mounted_sha,
+            capabilities=(
+                "capture_visit48_sidecar",
+                "clone_kv_slot",
+                "generate_deflated_siblings",
+                "generate_span",
+                "generate_span_batch",
+                "reload_cartridge_bundle",
+                "replay_from_snapshot",
+                "splice_kv_slot",
+            ),
+            allow_mismatch=bool(prov.get("model_mismatch_override", False)),
+        )
+        prov["resolved_model_family"] = hello["canonical_model_family"]
+        prov["measured_hello"] = hello
+        if compat is not None:
+            prov["compatibility_key"] = compat
+        return hello
 
     def _effective_sidecar_bank_for_slot(
         self, slot: _InklingKvSlotState | None
@@ -867,12 +929,13 @@ class LiveInkling2LoopEngine:
     def reload_cartridge_bundle(self, cartridge_blob_sha256: str | None) -> dict[str, Any]:
         """Hot-swap or unmount the active `VisitStepSidecarBank` from `BlobStore` (`cartridge_blob_sha256`),
         restoring base `embed_tokens` / `lm_head` rows, clearing KV slots, and refreshing `StepBatcher`."""
+        from worker_common.checkpoint import compute_measured_worker_hello
+
         gate_cap = float(getattr(self.text_config, "mlp_gate_softcap", 4.0))
         up_cap = float(getattr(self.text_config, "mlp_up_softcap", 25.0))
 
-        self.sidecar_bank.unbind_model()
-
         if cartridge_blob_sha256 is None:
+            self.sidecar_bank.unbind_model()
             self.sidecar_bank = VisitStepSidecarBank(
                 topology=self.topology,
                 gate_cap=gate_cap,
@@ -885,43 +948,63 @@ class LiveInkling2LoopEngine:
             self.runtime_provenance["cartridge_sha256"] = None
             self.runtime_provenance["cartridge_path"] = None
             self.runtime_provenance["cartridge_model_family"] = None
+            self._refresh_measured_hello_and_provenance()
             if getattr(self, "step_batcher", None) is not None:
                 self.step_batcher.refresh_layer_wrappers()
             return {
                 "status": "runtime_metadata",
+                "executable_ready": bool(self.runtime_provenance.get("actual_model_loaded", True)),
                 "provenance": self.runtime_provenance,
                 "available_banks": sorted(b for b in self.available_banks if b != "Base"),
             }
 
-        sha = str(cartridge_blob_sha256).strip()
+        sha = validate_sha256_hex(str(cartridge_blob_sha256).strip())
+        blob_path = self.blob_store.require_path(sha)
+        raw_bundle = json.loads(blob_path.read_bytes())
+        incoming_family = cartridge_family(raw_bundle)
+        # Validate incoming cartridge family against measured model BEFORE unbinding or clearing slots (`R2-19`):
+        _ = compute_measured_worker_hello(
+            model=self.model,
+            tokenizer=self.tokenizer,
+            resolved_model_path=self.runtime_provenance.get("resolved_model_path"),
+            requested_model=str(self.runtime_provenance.get("requested_model", "")),
+            explicit_model_family=getattr(self, "_explicit_model_family", None),
+            cartridge_model_family=incoming_family,
+            load_dtype=self.load_dtype,
+            base_intermediate_size_override=self.base_intermediate_size,
+            mounted_banks_sha256=sha,
+            allow_mismatch=bool(self.runtime_provenance.get("model_mismatch_override", False)),
+        )
+        new_bank = VisitStepSidecarBank.from_cartridge_manifest(
+            raw_bundle,
+            d_model=self.d_model,
+            base_m=self.base_intermediate_size,
+            topology=self.topology,
+            gate_cap=gate_cap,
+            up_cap=up_cap,
+            device=self.device,
+        )
+
+        self.sidecar_bank.unbind_model()
         try:
-            blob_path = self.blob_store.require_path(sha)
-            raw_bundle = json.loads(blob_path.read_bytes())
-            new_bank = VisitStepSidecarBank.from_cartridge_manifest(
-                raw_bundle,
-                d_model=self.d_model,
-                base_m=self.base_intermediate_size,
-                topology=self.topology,
-                gate_cap=gate_cap,
-                up_cap=up_cap,
-                device=self.device,
-            )
+            self.sidecar_bank = new_bank
+            self.sidecar_bank.bind_model(self.model, self.text_model)
         except Exception:
             self.sidecar_bank.bind_model(self.model, self.text_model)
             raise
 
-        self.sidecar_bank = new_bank
-        self.sidecar_bank.bind_model(self.model, self.text_model)
         self.blob_store.set_category_pins("active_cartridge", [sha])
         self._clear_all_kv_slots_to_default()
-        self.runtime_provenance["cartridge_mounted"] = True
+        self.runtime_provenance["cartridge_mounted"] = bool(self.sidecar_bank.is_mounted)
         self.runtime_provenance["cartridge_sha256"] = sha
         self.runtime_provenance["cartridge_path"] = str(blob_path)
-        self.runtime_provenance["cartridge_model_family"] = cartridge_family(raw_bundle)
+        self.runtime_provenance["cartridge_model_family"] = incoming_family
+        self._refresh_measured_hello_and_provenance()
         if getattr(self, "step_batcher", None) is not None:
             self.step_batcher.refresh_layer_wrappers()
         return {
             "status": "runtime_metadata",
+            "executable_ready": bool(self.runtime_provenance.get("actual_model_loaded", True)),
             "provenance": self.runtime_provenance,
             "available_banks": sorted(b for b in self.available_banks if b != "Base"),
         }
@@ -1116,6 +1199,17 @@ class LiveInkling2LoopEngine:
 
         prev_dst_override = prev_dst.sidecar_override if (prev_dst is not None and src_id != dst_id) else None
 
+        # S4-1: Check missing `src` slot BEFORE mutating or wiping `dst`!
+        if src is None and not reprefill_spans:
+            return {
+                "status": "kv_slot_cloned",
+                "src_kv_slot": src_id,
+                "dst_kv_slot": dst_id,
+                "existed": False,
+                "reprefilled": False,
+                "seq_len": 0,
+            }
+
         if can_fast_clone:
             if src_id == dst_id:
                 existed = src is not None
@@ -1124,28 +1218,13 @@ class LiveInkling2LoopEngine:
                     src.role_bank = resolved_dst
                 return {
                     "status": "kv_slot_cloned",
-                    "kv_slot": dst_id,
                     "src_kv_slot": src_id,
                     "dst_kv_slot": dst_id,
                     "existed": existed,
                     "reprefilled": False,
                     "seq_len": seq_len,
                 }
-            if src is None:
-                fresh_empty = self._new_slot_state()
-                fresh_empty.role_bank = resolved_dst
-                self._kv_slots[dst_id] = fresh_empty
-                self._unbind_unreferenced_overlay(prev_dst_override)
-                self._sync_slot_overlay_pins()
-                return {
-                    "status": "kv_slot_cloned",
-                    "kv_slot": dst_id,
-                    "src_kv_slot": src_id,
-                    "dst_kv_slot": dst_id,
-                    "existed": False,
-                    "reprefilled": False,
-                    "seq_len": 0,
-                }
+            assert src is not None
             self._ensure_slot_resident(src)
             cloned_cache = copy.deepcopy(src.cache) if src.cache is not None else None
             if cloned_cache is not None:
@@ -1222,7 +1301,6 @@ class LiveInkling2LoopEngine:
             self._sync_slot_overlay_pins()
             return {
                 "status": "kv_slot_cloned",
-                "kv_slot": dst_id,
                 "src_kv_slot": src_id,
                 "dst_kv_slot": dst_id,
                 "existed": True,
@@ -1279,7 +1357,6 @@ class LiveInkling2LoopEngine:
             self._sync_slot_overlay_pins()
             return {
                 "status": "kv_slot_cloned",
-                "kv_slot": dst_id,
                 "src_kv_slot": src_id,
                 "dst_kv_slot": dst_id,
                 "existed": existed,
@@ -1310,7 +1387,6 @@ class LiveInkling2LoopEngine:
         seq_len = int(dst.cache.get_seq_length())
         return {
             "status": "kv_slot_cloned",
-            "kv_slot": dst_id,
             "src_kv_slot": src_id,
             "dst_kv_slot": dst_id,
             "existed": existed,
@@ -2545,24 +2621,45 @@ def handle_inkling_worker_request(engine: LiveInkling2LoopEngine, req: dict[str,
         prov = dict(getattr(engine, "runtime_provenance", {}) or {})
         hello_payload = prov.get("measured_hello")
         if not isinstance(hello_payload, dict) and getattr(engine, "model", None) is not None:
-            hello_payload, compat = compute_measured_worker_hello(
-                model=engine.model,
-                tokenizer=getattr(engine, "tokenizer", None),
-                resolved_model_path=prov.get("resolved_model_path"),
-                requested_model=str(prov.get("requested_model", "")),
-                cartridge_model_family=prov.get("cartridge_model_family"),
-                load_dtype=getattr(engine, "load_dtype", None),
-                mounted_banks_sha256=prov.get("cartridge_sha256"),
-                allow_mismatch=True,
-            )
-            prov["measured_hello"] = hello_payload
-            if compat is not None and "compatibility_key" not in prov:
-                prov["compatibility_key"] = compat
+            refresh_fn = getattr(engine, "_refresh_measured_hello_and_provenance", None)
+            if callable(refresh_fn):
+                hello_payload = refresh_fn()
+                prov = dict(getattr(engine, "runtime_provenance", {}) or {})
+            else:
+                mounted_sha = (
+                    prov.get("cartridge_sha256")
+                    if bool(prov.get("cartridge_mounted", False))
+                    else None
+                )
+                hello_payload, compat = compute_measured_worker_hello(
+                    model=engine.model,
+                    tokenizer=getattr(engine, "tokenizer", None),
+                    resolved_model_path=prov.get("resolved_model_path"),
+                    requested_model=str(prov.get("requested_model", "")),
+                    explicit_model_family=getattr(engine, "_explicit_model_family", None),
+                    cartridge_model_family=prov.get("cartridge_model_family"),
+                    load_dtype=getattr(engine, "load_dtype", None),
+                    base_intermediate_size_override=getattr(engine, "base_intermediate_size", None),
+                    mounted_banks_sha256=mounted_sha,
+                    capabilities=(
+                        "capture_visit48_sidecar",
+                        "clone_kv_slot",
+                        "generate_deflated_siblings",
+                        "generate_span",
+                        "generate_span_batch",
+                        "reload_cartridge_bundle",
+                        "replay_from_snapshot",
+                        "splice_kv_slot",
+                    ),
+                    allow_mismatch=bool(prov.get("model_mismatch_override", False)),
+                )
+                prov["measured_hello"] = hello_payload
+                if compat is not None and "compatibility_key" not in prov:
+                    prov["compatibility_key"] = compat
         return {
             "status": "runtime_metadata",
             "executable_ready": bool(prov.get("actual_model_loaded", True)),
             "provenance": prov,
-            **({"measured_hello": hello_payload} if hello_payload is not None else {}),
             "available_banks": sorted(b for b in getattr(engine, "available_banks", []) if b != "Base"),
         }
 

@@ -17,6 +17,7 @@ from worker_common.banks import (
     cartridge_family,
     compute_mounted_qwen_banks_sha256,
     normalize_bank_key,
+    resolve_fallback_bank_key,
     validate_mlp_bundle_tensors as validate_bundle_tensors,
 )
 from worker_common.checkpoint import (
@@ -41,6 +42,12 @@ from .mlp_banks import _MlpBankAndDeviceMixin
 _QWEN_PHASE_IDLE: str = "idle_committed"
 _QWEN_PHASE_LEASED: str = "leased"
 _QWEN_PHASE_POISONED: str = "poisoned"
+_QWEN_CAPABILITIES: tuple[str, ...] = (
+    "clone_kv_slot",
+    "generate_deflated_siblings",
+    "generate_raw_tokens",
+    "inspect_bf16_forward",
+)
 
 
 class LiveQwen35Engine(_MlpBankAndDeviceMixin):
@@ -132,6 +139,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             base_intermediate_size_override=self.base_intermediate_size,
             extended_intermediate_size_override=self.extended_intermediate_size,
             mounted_banks_sha256=None,
+            capabilities=_QWEN_CAPABILITIES,
             allow_mismatch=bool(allow_cartridge_model_mismatch),
         )
 
@@ -160,6 +168,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             base_intermediate_size_override=self.base_intermediate_size,
             extended_intermediate_size_override=self.extended_intermediate_size,
             mounted_banks_sha256=self._mounted_banks_sha256,
+            capabilities=_QWEN_CAPABILITIES,
             allow_mismatch=bool(allow_cartridge_model_mismatch),
         )
         del pre_hello
@@ -181,43 +190,34 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             **({"compatibility_key": compat_key} if compat_key is not None else {}),
         }
 
-    def ensure_measured_hello(self) -> dict[str, Any]:
-        """Return or synthesize `measured_hello` (even on test stubs built via `__new__`)."""
+    def ensure_measured_hello(self) -> dict[str, Any] | None:
+        """Return or synthesize `measured_hello` strictly from a loaded `model` (`None` when unloaded)."""
         prov = getattr(self, "runtime_provenance", None)
         if isinstance(prov, dict) and isinstance(prov.get("measured_hello"), dict):
             return prov["measured_hello"]
         mdl = getattr(self, "model", None)
         if mdl is None:
-            return {
-                "canonical_model_family": str((prov or {}).get("resolved_model_family") or (prov or {}).get("requested_model") or "custom/stub"),
-                "config_sha256": "",
-                "tokenizer_sha256": "",
-                "compute_dtype": "bfloat16",
-                "rmsnorm_convention": "one_plus_offset",
-                "rms_norm_eps": 1e-6,
-                "query_layout": "interleaved_output_gate",
-                "tie_word_embeddings": True,
-                "hidden_size": int(getattr(self, "d_model", 0)),
-                "intermediate_size": int(getattr(self, "base_intermediate_size", 0)),
-                "num_hidden_layers": 0,
-                "num_attention_heads": 0,
-                "num_key_value_heads": 0,
-                "head_dim": 0,
-                "vocab_size": 0,
-                "mounted_banks_sha256": getattr(self, "_mounted_banks_sha256", None),
-            }
+            return None
+        req_model = str(
+            (prov or {}).get("requested_model")
+            or (prov or {}).get("requested_model_id")
+            or getattr(self, "requested_model", "")
+            or ""
+        )
+        res_path = (prov or {}).get("resolved_model_path") or (prov or {}).get("resolved_local_path")
         hello, compat = compute_measured_worker_hello(
             model=mdl,
             tokenizer=getattr(self, "tokenizer", None),
-            resolved_model_path=(prov or {}).get("resolved_model_path"),
-            requested_model=str((prov or {}).get("requested_model", "")),
-            explicit_model_family=None,
+            resolved_model_path=res_path,
+            requested_model=req_model,
+            explicit_model_family=getattr(self, "model_family", None),
             cartridge_model_family=(prov or {}).get("cartridge_model_family"),
             load_dtype=getattr(self, "load_dtype", None),
             base_intermediate_size_override=getattr(self, "base_intermediate_size", None),
             extended_intermediate_size_override=getattr(self, "extended_intermediate_size", None),
             mounted_banks_sha256=getattr(self, "_mounted_banks_sha256", None),
-            allow_mismatch=True,
+            capabilities=_QWEN_CAPABILITIES,
+            allow_mismatch=bool((prov or {}).get("model_mismatch_override", True)),
         )
         if isinstance(prov, dict):
             prov["measured_hello"] = hello
@@ -270,8 +270,10 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         self._write_model_rope_deltas(None)
 
     @staticmethod
-    def _record_forwarded_tokens(slot: _KvSlotState, ids: list[int]) -> None:
+    def _record_forwarded_tokens(slot: _KvSlotState, ids: list[int], bank_key: str = "Base") -> None:
         slot.session_token_ids.extend(ids)
+        if hasattr(slot, "session_token_banks"):
+            slot.session_token_banks.extend([bank_key] * len(ids))
 
     def _read_model_rope_deltas(self) -> tuple[Any, ...] | None:
         mdl = getattr(self, "model", None)
@@ -320,68 +322,229 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         self._write_model_rope_deltas(slots[slot_id].rope_deltas)
         return slot_id
 
-    def clone_kv_slot(self, src_slot: Any, dst_slot: Any) -> bool:
+    def clone_kv_slot_with_role(
+        self,
+        src_slot: Any,
+        dst_slot: Any,
+        *,
+        dst_role_bank: Any = None,
+        reprefill_spans: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         slots, active_id = self._ensure_kv_slot_table()
         if (cur := slots.get(active_id)) is not None:
             cur.rope_deltas = self._read_model_rope_deltas()
         src_id = _normalize_kv_slot_id(src_slot)
         dst_id = _normalize_kv_slot_id(dst_slot)
-        if src_id == dst_id:
-            return src_id in slots
-        old_dst = slots.get(dst_id)
         src = slots.get(src_id)
+        old_dst = slots.get(dst_id)
         if src is not None:
             self._assert_slot_not_poisoned(src, src_id)
         if old_dst is not None:
             self._assert_slot_not_poisoned(old_dst, dst_id)
-        if src is None:
+
+        # S4-1: Check missing `src` slot BEFORE mutating or wiping `dst`!
+        if src is None and not reprefill_spans:
+            return {
+                "status": "kv_slot_cloned",
+                "src_kv_slot": src_id,
+                "dst_kv_slot": dst_id,
+                "existed": False,
+                "reprefilled": False,
+                "seq_len": 0,
+            }
+
+        resolved_src = getattr(src, "role_bank", "Base") if src is not None else "Base"
+        resolved_dst = (
+            resolved_src
+            if dst_role_bank is None
+            else resolve_fallback_bank_key(dst_role_bank, getattr(self, "cartridges", {}))
+        )
+
+        reprefill_flat_ids: list[int] | None = None
+        if reprefill_spans:
+            reprefill_flat_ids = [
+                int(tid)
+                for sp in reprefill_spans
+                for tid in (
+                    (sp.get("token_ids") if isinstance(sp, dict) else getattr(sp, "token_ids", ()))
+                    or ()
+                )
+            ]
+
+        same_effective_weights = dst_role_bank is None or resolved_dst == resolved_src
+        can_fast_clone = same_effective_weights and (
+            not reprefill_spans
+            or (src is not None and reprefill_flat_ids == src.session_token_ids)
+        )
+
+        if can_fast_clone:
+            assert src is not None
+            if src_id == dst_id:
+                if dst_role_bank is not None:
+                    src.role_bank = resolved_dst
+                return {
+                    "status": "kv_slot_cloned",
+                    "src_kv_slot": src_id,
+                    "dst_kv_slot": dst_id,
+                    "existed": True,
+                    "reprefilled": False,
+                    "seq_len": len(src.session_token_ids),
+                }
+            # Stage all cloned tensors/decoders/matchers BEFORE mutating `old_dst` or `slots[dst_id]` (`R2-19` atomicity):
+            cloned_pkv = _clone_past_key_values(src.past_key_values)
+            if (
+                src.last_logits is not None
+                and callable(getattr(src.last_logits, "detach", None))
+                and callable(getattr(src.last_logits, "clone", None))
+            ):
+                cloned_logits: Any = src.last_logits.detach().clone()
+            elif hasattr(src.last_logits, "clone") and callable(src.last_logits.clone):
+                cloned_logits = src.last_logits.clone()
+            else:
+                cloned_logits = copy.deepcopy(src.last_logits)
+            src_dec = getattr(src, "utf8_decoder", None)
+            if isinstance(src_dec, IncrementalUtf8Decoder):
+                decoder = src_dec.clone()
+            else:
+                decoder = _new_utf8_decoder()
+                if src_dec is not None and hasattr(src_dec, "getstate"):
+                    decoder.setstate(src_dec.getstate())
+            src_matcher = getattr(src, "active_ll_matcher", None)
+            if src_matcher is not None and callable(getattr(src_matcher, "deep_copy", None)):
+                cloned_matcher = src_matcher.deep_copy()
+            else:
+                cloned_matcher = copy.deepcopy(src_matcher)
+            cloned_rope = _clone_past_key_values(src.rope_deltas)
+            cloned_captured = copy.deepcopy(src.last_captured_layers)
+            cloned_toks = list(src.session_token_ids)
+            cloned_banks = (
+                list(src.session_token_banks)
+                if len(getattr(src, "session_token_banks", ())) == len(cloned_toks)
+                else [resolved_dst] * len(cloned_toks)
+            )
+            staged_dst = _KvSlotState(
+                past_key_values=cloned_pkv,
+                last_logits=cloned_logits,
+                session_token_ids=cloned_toks,
+                session_token_banks=cloned_banks,
+                last_step_token_ids=list(src.last_step_token_ids),
+                last_captured_layers=cloned_captured,
+                active_ll_matcher=cloned_matcher,
+                active_grammar_span_key=getattr(src, "active_grammar_span_key", None),
+                utf8_decoder=decoder,
+                rope_deltas=cloned_rope,
+                last_logits_bank=getattr(src, "last_logits_bank", "Base"),
+                role_bank=resolved_dst,
+            )
             if old_dst is not None:
                 old_dst.past_key_values, old_dst.last_logits, old_dst.active_ll_matcher = None, None, None
                 old_dst.rope_deltas = None
-            slots[dst_id] = _KvSlotState()
+            slots[dst_id] = staged_dst
             if active_id == dst_id:
+                self._write_model_rope_deltas(cloned_rope)
+            return {
+                "status": "kv_slot_cloned",
+                "src_kv_slot": src_id,
+                "dst_kv_slot": dst_id,
+                "existed": True,
+                "reprefilled": False,
+                "seq_len": len(cloned_toks),
+            }
+
+        # Cross-role switch or explicit `reprefill_spans` rebuild staged atomically BEFORE touching `slots[dst_id]`:
+        pairs: list[tuple[str, int]] = []
+        carts = getattr(self, "cartridges", {})
+        if reprefill_spans:
+            for sp in reprefill_spans:
+                raw_b = sp.get("bank", "Base") if isinstance(sp, dict) else getattr(sp, "bank", "Base")
+                raw_tids = sp.get("token_ids") if isinstance(sp, dict) else getattr(sp, "token_ids", ())
+                norm_b = normalize_bank_key(raw_b)
+                eff_b = resolved_dst if norm_b.startswith("ExoRole:") else resolve_fallback_bank_key(norm_b, carts)
+                for tid in raw_tids or ():
+                    pairs.append((eff_b, int(tid)))
+        elif src is not None and src.session_token_ids:
+            old_len = len(src.session_token_ids)
+            old_banks = (
+                list(src.session_token_banks)
+                if len(getattr(src, "session_token_banks", ())) == old_len
+                else [resolved_src] * old_len
+            )
+            for old_b, tid in zip(old_banks, src.session_token_ids):
+                norm_b = normalize_bank_key(old_b)
+                eff_b = (
+                    resolved_dst
+                    if (norm_b.startswith("ExoRole:") or (resolved_src != "Base" and old_b == resolved_src))
+                    else resolve_fallback_bank_key(norm_b, carts)
+                )
+                pairs.append((eff_b, int(tid)))
+
+        staged_reprefill = _KvSlotState(role_bank=resolved_dst)
+        if pairs:
+            coalesced: list[tuple[str, list[int]]] = []
+            for b_key, tid in pairs:
+                if coalesced and coalesced[-1][0] == b_key:
+                    coalesced[-1][1].append(tid)
+                else:
+                    coalesced.append((b_key, [tid]))
+            saved_active_rope = self._read_model_rope_deltas()
+            try:
                 self._write_model_rope_deltas(None)
-            return False
-        # Stage all cloned tensors/decoders BEFORE mutating `old_dst` or `slots[dst_id]` (`R2-19` atomicity):
-        cloned_pkv = _clone_past_key_values(src.past_key_values)
-        if (
-            src.last_logits is not None
-            and callable(getattr(src.last_logits, "detach", None))
-            and callable(getattr(src.last_logits, "clone", None))
-        ):
-            cloned_logits: Any = src.last_logits.detach().clone()
-        elif hasattr(src.last_logits, "clone") and callable(src.last_logits.clone):
-            cloned_logits = src.last_logits.clone()
-        else:
-            cloned_logits = copy.deepcopy(src.last_logits)
-        src_dec = getattr(src, "utf8_decoder", None)
-        if isinstance(src_dec, IncrementalUtf8Decoder):
-            decoder = src_dec.clone()
-        else:
-            decoder = _new_utf8_decoder()
-            if src_dec is not None and hasattr(src_dec, "getstate"):
-                decoder.setstate(src_dec.getstate())
-        cloned_rope = _clone_past_key_values(src.rope_deltas)
-        cloned_captured = copy.deepcopy(src.last_captured_layers)
-        staged_dst = _KvSlotState(
-            past_key_values=cloned_pkv,
-            last_logits=cloned_logits,
-            session_token_ids=list(src.session_token_ids),
-            last_step_token_ids=list(src.last_step_token_ids),
-            last_captured_layers=cloned_captured,
-            active_ll_matcher=None,
-            active_grammar_span_key=None,
-            utf8_decoder=decoder,
-            rope_deltas=cloned_rope,
-            last_logits_bank=getattr(src, "last_logits_bank", "Base"),
-        )
+                pkv_acc: Any = None
+                logits_acc: Any = None
+                last_b = "Base"
+                for b_key, chunk_ids in coalesced:
+                    self._mount_bank(b_key)
+                    with self.torch.no_grad():
+                        out = self.model(
+                            input_ids=self.torch.tensor([chunk_ids], dtype=self.torch.long, device=self.device),
+                            past_key_values=pkv_acc,
+                            use_cache=True,
+                            logits_to_keep=1,
+                        )
+                    pkv_acc = out.past_key_values
+                    logits_acc = out.logits[0, -1, :]
+                    last_b = self.active_bank
+                    staged_reprefill.session_token_ids.extend(chunk_ids)
+                    staged_reprefill.session_token_banks.extend([b_key] * len(chunk_ids))
+                staged_reprefill.past_key_values = pkv_acc
+                staged_reprefill.last_logits = logits_acc
+                staged_reprefill.last_logits_bank = last_b
+                staged_reprefill.rope_deltas = self._read_model_rope_deltas()
+            finally:
+                self._write_model_rope_deltas(saved_active_rope)
+
         if old_dst is not None:
             old_dst.past_key_values, old_dst.last_logits, old_dst.active_ll_matcher = None, None, None
             old_dst.rope_deltas = None
-        slots[dst_id] = staged_dst
+        slots[dst_id] = staged_reprefill
         if active_id == dst_id:
-            self._write_model_rope_deltas(cloned_rope)
-        return True
+            self._write_model_rope_deltas(staged_reprefill.rope_deltas)
+        return {
+            "status": "kv_slot_cloned",
+            "src_kv_slot": src_id,
+            "dst_kv_slot": dst_id,
+            "existed": (src is not None) or bool(reprefill_spans),
+            "reprefilled": bool(pairs),
+            "seq_len": len(staged_reprefill.session_token_ids),
+        }
+
+    def clone_kv_slot(
+        self,
+        src_slot: Any,
+        dst_slot: Any,
+        *,
+        dst_role_bank: Any = None,
+        reprefill_spans: list[dict[str, Any]] | None = None,
+    ) -> Any:
+        outcome = self.clone_kv_slot_with_role(
+            src_slot,
+            dst_slot,
+            dst_role_bank=dst_role_bank,
+            reprefill_spans=reprefill_spans,
+        )
+        if dst_role_bank is None and reprefill_spans is None:
+            return bool(outcome["existed"])
+        return outcome
 
     def drop_kv_slot(self, raw_slot: Any) -> bool:
         slots, active_id = self._ensure_kv_slot_table()
@@ -395,6 +558,8 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             removed.past_key_values, removed.last_logits, removed.active_ll_matcher = None, None, None
             removed.rope_deltas = None
             removed.session_token_ids.clear()
+            if hasattr(removed, "session_token_banks"):
+                removed.session_token_banks.clear()
             removed.last_step_token_ids.clear()
             removed.last_captured_layers.clear()
             return True
@@ -539,6 +704,8 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         slot.phase = _QWEN_PHASE_IDLE  # type: ignore[attr-defined]
         slot.poison_reason = None  # type: ignore[attr-defined]
         slot.session_token_ids.clear()
+        if hasattr(slot, "session_token_banks"):
+            slot.session_token_banks.clear()
         slot.last_captured_layers.clear()
         self._clear_model_transient_state()
         self.reset_task_execution_state()
@@ -549,6 +716,8 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         for slot in slots.values():
             slot.past_key_values, slot.last_logits, slot.active_ll_matcher = None, None, None
             slot.session_token_ids.clear()
+            if hasattr(slot, "session_token_banks"):
+                slot.session_token_banks.clear()
             slot.last_step_token_ids.clear()
             slot.last_captured_layers.clear()
         slots.clear()
@@ -640,7 +809,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 )
             slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
             slot.last_logits_bank = self.active_bank
-            self._record_forwarded_tokens(slot, ids)
+            self._record_forwarded_tokens(slot, ids, self.active_bank)
         except BaseException as exc:
             self._poison_slot(slot, f"_forward_tokens failed: {exc}")
             raise
@@ -672,6 +841,8 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 slot.past_key_values, slot.last_logits = None, None
                 slot.poison_reason = None  # type: ignore[attr-defined]
                 slot.session_token_ids.clear()
+                if hasattr(slot, "session_token_banks"):
+                    slot.session_token_banks.clear()
                 slot.last_step_token_ids.clear()
                 slot.last_captured_layers.clear()
                 self._clear_model_rope_on_reset(slot)
