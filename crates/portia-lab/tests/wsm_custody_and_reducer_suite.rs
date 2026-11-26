@@ -25,10 +25,10 @@ const Z_95_NORMAL: f64 = 1.959_963_984_540_054;
 
 const BBH_TOOL_12: [&str; 12] = [
     "boolean_expressions",
-    "date_understanding",
     "logical_deduction_three_objects",
     "logical_deduction_five_objects",
     "logical_deduction_seven_objects",
+    "multistep_arithmetic_two",
     "navigate",
     "object_counting",
     "temporal_sequences",
@@ -40,13 +40,13 @@ const BBH_TOOL_12: [&str; 12] = [
 
 const BBH_NON_TOOL_15: [&str; 15] = [
     "causal_judgement",
+    "date_understanding",
     "disambiguation_qa",
     "dyck_languages",
     "formal_fallacies",
     "geometric_shapes",
     "hyperbaton",
     "movie_recommendation",
-    "multistep_arithmetic_two",
     "penguins_in_a_table",
     "reasoning_about_colored_objects",
     "ruin_names",
