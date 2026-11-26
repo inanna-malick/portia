@@ -672,7 +672,7 @@ fn live_qwen_worker_pids_for_checkpoint(parent_pid: u32, ckpt_dir: &Path) -> Vec
         let has_worker_script = args
             .iter()
             .any(|a| a.ends_with("portia_qwen_stdio_worker.py"));
-        let has_ckpt = args.iter().any(|a| *a == ckpt_str);
+        let has_ckpt = args.contains(&ckpt_str);
         if has_worker_script && has_ckpt {
             pids.push(pid);
         }
