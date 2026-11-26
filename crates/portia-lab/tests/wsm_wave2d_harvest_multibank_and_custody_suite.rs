@@ -654,7 +654,7 @@ fn shared_fixtures() -> &'static SharedWave2dFixtures {
         write_synthetic_qwen3_checkpoint(
             &tagged_row_a2_ckpt,
             SynthModelBehavior::DeflationDivergentRefusal,
-            Some("Qwen/Qwen3-0.6B-Base"),
+            Some("custom/qwen3-base"),
             false,
         );
 
@@ -891,7 +891,7 @@ fn test_1_wsm_stream_failure_token_handoff_model_family_chat_template_and_resume
     let fx = shared_fixtures();
     let work = tempfile::tempdir().expect("create stream tempdir");
 
-    let (cart_bytes, mux_spec) = build_row_a2_compose_mux_cartridge_and_spec("Qwen/Qwen3-0.6B");
+    let (cart_bytes, mux_spec) = build_row_a2_compose_mux_cartridge_and_spec("custom/qwen3");
     let cart_path = work.path().join("stream_mux_cart.json");
     fs::write(&cart_path, &cart_bytes).expect("write stream_mux_cart.json");
     let mux_bytes = serde_json::to_vec_pretty(&mux_spec).expect("serialize mux_spec");
@@ -915,7 +915,7 @@ fn test_1_wsm_stream_failure_token_handoff_model_family_chat_template_and_resume
             "--model",
             fx.plain_copied_chat_ckpt.to_str().expect("utf-8"),
             "--model-family",
-            "Qwen/Qwen3-0.6B",
+            "custom/qwen3",
             "--watch-cartridge",
             cart_path.to_str().expect("utf-8"),
             "--register-mux-json",
@@ -997,7 +997,7 @@ fn test_1_wsm_stream_failure_token_handoff_model_family_chat_template_and_resume
             "--model",
             fx.plain_copied_raw_ckpt.to_str().expect("utf-8"),
             "--model-family",
-            "Qwen/Qwen3-0.6B",
+            "custom/qwen3",
             "--max-items",
             "1",
         ])
@@ -1043,7 +1043,7 @@ fn test_1_wsm_stream_failure_token_handoff_model_family_chat_template_and_resume
             "--model",
             fx.plain_copied_raw_ckpt.to_str().expect("utf-8"),
             "--model-family",
-            "Qwen/Qwen3-0.6B",
+            "custom/qwen3",
             "--max-items",
             "1",
         ]);
@@ -1071,7 +1071,7 @@ fn test_1_wsm_stream_failure_token_handoff_model_family_chat_template_and_resume
             "--model",
             fx.plain_copied_raw_ckpt.to_str().expect("utf-8"),
             "--model-family",
-            "Qwen/Qwen3-0.6B",
+            "custom/qwen3",
             "--max-items",
             "1",
         ])
@@ -1107,14 +1107,14 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
     let silent_multibank_path = work.path().join("silent_2bank_native.json");
     fs::write(
         &silent_multibank_path,
-        build_multibank_and_native_replace_cartridge_bytes("Qwen/Qwen3-0.6B", false),
+        build_multibank_and_native_replace_cartridge_bytes("custom/qwen3", false),
     )
     .expect("write silent_2bank_native.json");
 
     let bank2_leaky_path = work.path().join("bank2_layer1_leaky.json");
     fs::write(
         &bank2_leaky_path,
-        build_multibank_and_native_replace_cartridge_bytes("Qwen/Qwen3-0.6B", true),
+        build_multibank_and_native_replace_cartridge_bytes("custom/qwen3", true),
     )
     .expect("write bank2_layer1_leaky.json");
 
@@ -1130,7 +1130,7 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
             "--model",
             fx.plain_copied_raw_ckpt.to_str().expect("utf-8"),
             "--model-family",
-            "Qwen/Qwen3-0.6B",
+            "custom/qwen3",
             "--cartridge",
             silent_multibank_path.to_str().expect("utf-8"),
             "--num-prefixes",
@@ -1184,7 +1184,7 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
             "--model",
             fx.plain_copied_raw_ckpt.to_str().expect("utf-8"),
             "--model-family",
-            "Qwen/Qwen3-0.6B",
+            "custom/qwen3",
             "--cartridge",
             bank2_leaky_path.to_str().expect("utf-8"),
             "--num-prefixes",
@@ -1216,7 +1216,7 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
             "--model",
             fx.plain_copied_raw_ckpt.to_str().expect("utf-8"),
             "--model-family",
-            "Qwen/Qwen3-0.6B",
+            "custom/qwen3",
             "--cartridge",
             silent_multibank_path.to_str().expect("utf-8"),
             "--num-prefixes",
@@ -1251,7 +1251,7 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
             "--model",
             fx.plain_copied_raw_ckpt.to_str().expect("utf-8"),
             "--model-family",
-            "Qwen/Qwen3-0.6B",
+            "custom/qwen3",
             "--cartridge",
             silent_multibank_path.to_str().expect("utf-8"),
             "--num-prefixes",
@@ -1326,7 +1326,7 @@ fn test_3_wsm_cue_falsifier_censored_exclusion_and_equal_route_twin_skip() {
             "--model",
             fx.plain_copied_loop_ckpt.to_str().expect("utf-8"),
             "--model-family",
-            "Qwen/Qwen3-0.6B",
+            "custom/qwen3",
             "--roots",
             "6",
             "--out-json",
@@ -1389,7 +1389,7 @@ fn test_3_wsm_cue_falsifier_censored_exclusion_and_equal_route_twin_skip() {
             "--model",
             fx.plain_copied_chat_ckpt.to_str().expect("utf-8"),
             "--model-family",
-            "Qwen/Qwen3-0.6B",
+            "custom/qwen3",
             "--roots",
             "6",
             "--out-json",
@@ -1437,7 +1437,7 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
             "--model",
             fx.plain_copied_chat_ckpt.to_str().expect("utf-8"),
             "--model-family",
-            "Qwen/Qwen3-0.6B",
+            "custom/qwen3",
             "--roots",
             "6",
             "--lanes",
@@ -2058,7 +2058,7 @@ fn test_5_wsm_custody_s6_judge_polarity_bbh27_macro_paired_ci_task_gold_and_live
     // Generates sealed `Row A2` mux predictions (`"The answer is 18."` -> matches `30 / 45` items in
     // `bbh_generic/integrate/data/compose.jsonl`) directly into `<arm_dir>` inside `<custody_root>`!
     let (a2_cart_bytes, a2_mux_spec) =
-        build_row_a2_compose_mux_cartridge_and_spec("Qwen/Qwen3-0.6B-Base");
+        build_row_a2_compose_mux_cartridge_and_spec("custom/qwen3-base");
     let a2_cart_path = tmp.path().join("row_a2_compose_cart.json");
     fs::write(&a2_cart_path, &a2_cart_bytes).unwrap();
     let a2_mux_path = tmp.path().join("row_a2_compose_mux.json");
