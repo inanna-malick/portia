@@ -523,8 +523,8 @@ fn build_single_named_bank_role_flip_cartridge_bytes(ckpt_dir: &Path) -> Vec<u8>
     let mut up_row = vec![0.0_f32; d];
     up_row[39] = 3.0;
     let mut w_down = vec![vec![0.0_f32; 2]; d];
-    w_down[14] = vec![10.0, 2.0];
-    w_down[12] = vec![-10.0, -2.0];
+    w_down[14] = vec![20.0, 20.0];
+    w_down[12] = vec![-20.0, -20.0];
 
     let bank_key: WireBankKey =
         serde_json::from_value(serde_json::json!("ModePayload:Result")).expect("parse WireBankKey");
@@ -536,7 +536,7 @@ fn build_single_named_bank_role_flip_cartridge_bytes(ckpt_dir: &Path) -> Vec<u8>
         banks: BTreeMap::from([(
             bank_key,
             BTreeMap::from([(
-                LayerIndex::new(1),
+                LayerIndex::new(0),
                 vec![WireSlotEntryJson {
                     slot_lo: SYNTH_INTERMEDIATE_SIZE,
                     slot_hi: SYNTH_INTERMEDIATE_SIZE + 2,

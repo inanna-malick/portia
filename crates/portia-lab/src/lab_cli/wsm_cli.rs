@@ -538,7 +538,7 @@ impl LiveTwinEpochExecutor for LiveQwenEpochExecutor {
                 pair_idx as u64,
             );
             let recipes = DiscourseTwinRecipe::ALL;
-            generate_discourse_twin_pair(root, recipes[pair_idx % recipes.len()])
+            generate_discourse_twin_pair(root, recipes[(pair_idx / 2) % recipes.len()])
         } else {
             let root = LatentRootId::new(
                 partition,
@@ -547,7 +547,7 @@ impl LiveTwinEpochExecutor for LiveQwenEpochExecutor {
                 pair_idx as u64,
             );
             let recipes = ReductionTwinRecipe::ALL;
-            generate_reduction_twin_pair(root, recipes[pair_idx % recipes.len()])
+            generate_reduction_twin_pair(root, recipes[(pair_idx / 2) % recipes.len()])
         };
 
         let mut left_tape = pair.left_tape.clone();
