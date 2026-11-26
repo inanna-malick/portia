@@ -25,7 +25,7 @@ pub use flight_cmd::{
     FLIGHT_SESSION_SCHEMA_VERSION, GYM_PATCH_EVAL_SCHEMA_VERSION, MAX_FLIGHT_CARD_TOKENS,
 };
 pub use gym_cmd::{
-    append_d1_bundle_rows_json, append_mined_siblings_to_phenomenon_vault,
+    append_mined_siblings_to_phenomenon_vault,
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
     archive_local_jj_replay, backfill_episode_h0_pass_parquet, bisect_jj_milestones,
     build_deflation_wire_spec_safetensors, build_gym_forensic_packet,

@@ -29,7 +29,7 @@ pub use partition::{
     LEAVE_REPO_OUT_FOLD_COUNT,
 };
 pub use trace_deck::{
-    append_d1_bundle_rows_json, append_mined_siblings_to_phenomenon_vault,
+    append_mined_siblings_to_phenomenon_vault,
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
     backfill_episode_h0_pass_parquet, bisect_jj_milestones, build_deflation_wire_spec_safetensors,
     cleanup_episode_staging_bundle_dir, compute_k_div_first_diff, detect_turn_first_unforced_locus,

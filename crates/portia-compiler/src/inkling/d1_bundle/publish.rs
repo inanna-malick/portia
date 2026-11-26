@@ -344,10 +344,9 @@ pub fn write_d1_bundle(
     write_d1_bundle_unlocked(bundle_dir, anchors, states, expert_fires, attn_spans)
 }
 
-/// Atomically append or upsert rows into a canonical 4-file `D1` bundle (`1:1` parity with
-/// `bundle_io.append_to_unified_bundle`: natural-key `(run_id, actor_id, turn_seq, anchor_kind, trajectory_role)`
-/// upsert, `k_div` non-clobbering append, banning `bf16::ZERO` state fabrication on appended rows,
-/// manifest SHA-256 verification of prior generations, and generational publication under `.d1.lock`).
+/// Upsert episode anchors by `(run_id, actor_id, turn_seq, anchor_kind, trajectory_role)`
+/// and append divergence rows with their captured states. Verify the prior generation's
+/// manifest and publish the updated bundle under `.d1.lock`.
 pub fn append_or_upsert_d1_bundle(
     bundle_dir: &Path,
     req: &D1AppendBundleRequest,

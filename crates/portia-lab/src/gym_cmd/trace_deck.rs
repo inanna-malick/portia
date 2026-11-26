@@ -9,9 +9,10 @@ use portia_compiler::inkling::d1_bundle::{
 };
 use portia_compiler::inkling::{
     append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, empirical_outlier_coords_for_dim,
-    read_visit41_basis_safetensors, D1AppendBundleRequest, InklingCompilerError, OutlierMaskPolicy,
+    read_visit41_basis_safetensors, D1AppendBundleRequest, D1IncomingAnchor, D1IncomingAttnSpan,
+    InklingCompilerError, OutlierMaskPolicy,
 };
-use portia_core::coords::{LoopSiteCoord, VisitIndex};
+use portia_core::coords::{LoopSiteCoord, VisitIndex, VisitStepIndex};
 use portia_core::exo::{
     D1ExperimentArm, ExoAnchorKind, ExoChannel, ExoDeflatedSiblingsRequest, ExoIsaBranchSpec,
     ParquetSafetensorsBundlePaths, SnapshotId, Visit41DeflationWireSpec,
@@ -1761,26 +1762,6 @@ pub fn finalize_and_merge_staged_episode_d1_bundle(
     Ok((merged_paths, id_remap))
 }
 
-/// Atomically append or upsert `D1` bundle rows (`anchors.parquet`, `expert_fires.parquet`,
-/// `attn_spans.parquet`, `states.safetensors`) via pure-Rust `portia_compiler::inkling::d1_bundle`.
-pub fn append_d1_bundle_rows_json(
-    bundle_dir: &Path,
-    payload: &serde_json::Value,
-) -> Result<ParquetSafetensorsBundlePaths, GymError> {
-    let bundle = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
-    let req = D1AppendBundleRequest::from_json_value(payload).map_err(|e| {
-        GymError::ParquetBundleWrite {
-            path: bundle.anchors_parquet.display().to_string(),
-            detail: e.to_string(),
-        }
-    })?;
-
-    append_or_upsert_d1_bundle(bundle_dir, &req).map_err(|e| GymError::ParquetBundleWrite {
-        path: bundle.anchors_parquet.display().to_string(),
-        detail: e.to_string(),
-    })
-}
-
 /// Atomically backfill `h0_pass` in `<bundle_dir>/anchors.parquet` in pure Rust (`S3 P1-3`,
 /// restricted to `TrajectoryRole::PrimaryEpisode` rows per `M-3`).
 pub fn backfill_episode_h0_pass_parquet(
@@ -1802,6 +1783,17 @@ pub fn backfill_episode_h0_pass_parquet(
     })
 }
 
+fn d1_int32(
+    bundle_dir: &Path,
+    field: &str,
+    value: impl TryInto<i32> + std::fmt::Display + Copy,
+) -> Result<i32, GymError> {
+    value.try_into().map_err(|_| GymError::ParquetBundleWrite {
+        path: bundle_dir.display().to_string(),
+        detail: format!("{field} value {value} exceeds the D1 Int32 column range"),
+    })
+}
+
 /// Write or atomically append episode turn anchor metadata into the canonical 4-file `D1` bundle
 /// (`anchors.parquet`, `expert_fires.parquet`, `attn_spans.parquet`, `states.safetensors`) in pure Rust.
 pub fn write_episode_anchors_parquet(
@@ -1813,25 +1805,18 @@ pub fn write_episode_anchors_parquet(
     turn_records: &[ActorTurnStreamRecord],
     episode_passed: Option<bool>,
 ) -> Result<PathBuf, GymError> {
-    let canonical_arm = arm.as_str();
     let repo_slug = portia_core::exo::RepoSlug::infer_from_task_id(task_id);
-    let effective_kinds: Vec<ExoAnchorKind> = if anchor_kinds.is_empty() {
-        vec![ExoAnchorKind::CotEndHandoff]
+    let effective_kinds = if anchor_kinds.is_empty() {
+        &[ExoAnchorKind::CotEndHandoff][..]
     } else {
-        anchor_kinds.to_vec()
+        anchor_kinds
     };
 
-    let mut rows_json = Vec::with_capacity(turn_records.len() * effective_kinds.len());
-    let mut attn_spans_json = Vec::new();
+    let mut anchors = Vec::with_capacity(turn_records.len() * effective_kinds.len());
+    let mut attn_spans = Vec::new();
     for (idx, rec) in turn_records.iter().enumerate() {
-        let role_txt = serde_json::to_value(rec.role_stance)?
-            .as_str()
-            .unwrap_or("implementer")
-            .to_string();
-        let posture_txt = serde_json::to_value(rec.posture_after)?
-            .as_str()
-            .unwrap_or("clean")
-            .to_string();
+        let posture = serde_json::to_value(rec.posture_after)?;
+        let posture_txt = posture.as_str().unwrap_or("clean");
         let actor_str = rec.actor_id.as_str();
         let actor_path = if actor_str == "root" {
             "/root".to_string()
@@ -1851,7 +1836,10 @@ pub fn write_episode_anchors_parquet(
                 || rec.bank_spans.last().map_or(0, |s| s.token_hi),
                 |s| s.token_lo,
             );
-        let kv_tokens = rec.bank_spans.last().map_or(handoff_tok_idx, |s| s.token_hi);
+        let kv_tokens = rec
+            .bank_spans
+            .last()
+            .map_or(handoff_tok_idx, |s| s.token_hi);
         let mutated = rec.outcome_ok
             && matches!(
                 rec.channel,
@@ -1859,14 +1847,13 @@ pub fn write_episode_anchors_parquet(
             )
             && rec.jj_op_id != rec.pre_turn_jj_op_id;
         let bounced = !rec.outcome_ok;
-        let h0_pass = episode_passed;
         let obs_preview =
             if !rec.outcome_ok && rec.posture_after == WorktreePosture::IntegrationUnverified {
                 "integration_unverified".to_string()
             } else if rec.outcome_ok {
-                format!("ok:{}", rec.posture_after_slug(&posture_txt))
+                format!("ok:{posture_txt}")
             } else {
-                format!("err:{}", rec.posture_after_slug(&posture_txt))
+                format!("err:{posture_txt}")
             };
         let phenom_tag = if !rec.outcome_ok && rec.channel == ExoChannel::Respond {
             Some("mech:premature_respond_bounce")
@@ -1876,71 +1863,80 @@ pub fn write_episode_anchors_parquet(
             None
         };
 
-        let base_aid_opt = rec.visit41_anchor_id;
-        let kinds_count = if base_aid_opt.is_some() {
-            effective_kinds.len()
+        let kinds = if rec.visit41_anchor_id.is_some() {
+            effective_kinds
         } else {
-            1
+            &effective_kinds[..1]
         };
-        for (k_offset, kind) in effective_kinds.iter().take(kinds_count).enumerate() {
-            let aid = base_aid_opt
-                .map(|b| b + i64::try_from(k_offset).unwrap_or(0))
-                .or_else(|| i64::try_from(idx).ok());
-            if let Some(aid_val) = aid {
-                for (clause_i, &mass) in rec.l23_clause_attn_mass.iter().enumerate() {
-                    if mass.is_finite() {
-                        attn_spans_json.push(serde_json::json!({
-                            "anchor_id": aid_val,
-                            "visit_idx": 47,
-                            "head_id": 0,
-                            "span_kind": format!("goal_clause_{clause_i}"),
-                            "attn_mass": mass,
-                        }));
-                    }
+        for (k_offset, kind) in kinds.iter().enumerate() {
+            let aid = match rec.visit41_anchor_id {
+                Some(base) => i64::try_from(k_offset)
+                    .ok()
+                    .and_then(|offset| base.checked_add(offset)),
+                None => i64::try_from(idx).ok(),
+            }
+            .ok_or_else(|| GymError::ParquetBundleWrite {
+                path: bundle_dir.display().to_string(),
+                detail: "episode anchor ID exceeds the D1 Int64 column range".to_owned(),
+            })?;
+            for (clause_i, &mass) in rec.l23_clause_attn_mass.iter().enumerate() {
+                if mass.is_finite() {
+                    attn_spans.push(D1IncomingAttnSpan {
+                        anchor_id: aid,
+                        visit_idx: VisitStepIndex::new(47),
+                        head_id: 0,
+                        span_kind: format!("goal_clause_{clause_i}"),
+                        attn_mass: mass,
+                    });
                 }
             }
-            let emitted_tid = matches!(kind, ExoAnchorKind::CotEndHandoff)
-                .then(|| i64::from(rec.channel.token_id()));
-            rows_json.push(serde_json::json!({
-                "anchor_id": aid,
-                "parent_anchor_id": serde_json::Value::Null,
-                "run_id": episode_id,
-                "task_id": task_id,
-                "repo_slug": repo_slug.as_str(),
-                "trajectory_role": portia_core::exo::TrajectoryRole::PrimaryEpisode.to_wire_string(),
-                "arm": canonical_arm,
-                "habitat": "swe",
-                "actor_id": actor_str,
-                "actor_path": actor_path,
-                "role_stance": role_txt,
-                "turn_seq": i64::from(rec.global_step),
-                "anchor_kind": kind.as_str(),
-                "tok_idx": i64::try_from(handoff_tok_idx).unwrap_or(0),
-                "channel": rec.channel.as_str(),
-                "mutated": mutated,
-                "bounced": bounced,
-                "kv_tokens": i64::try_from(kv_tokens).unwrap_or(0),
-                "h0_pass": h0_pass,
-                "emitted_token_id": emitted_tid,
-                "v41_whitened_max_lag4_cos": rec.v41_whitened_max_lag4_cos.map(f64::from),
-                "obs_preview": obs_preview,
-                "payload_preview": format!("turn_id={} posture={}", rec.turn_id.0, posture_txt),
-                "route_score_domain": "exo_isa_13",
-                "phenomenon_tag": phenom_tag,
-            }));
+            let emitted_token_id = matches!(kind, ExoAnchorKind::CotEndHandoff)
+                .then(|| d1_int32(bundle_dir, "emitted_token_id", rec.channel.token_id()))
+                .transpose()?;
+            anchors.push(D1IncomingAnchor {
+                requested_anchor_id: Some(aid),
+                run_id: Some(episode_id.to_owned()),
+                task_id: Some(task_id.to_owned()),
+                repo_slug: Some(repo_slug.as_str().to_owned()),
+                trajectory_role: Some(
+                    portia_core::exo::TrajectoryRole::PrimaryEpisode.to_wire_string(),
+                ),
+                arm: Some(arm.as_str().to_owned()),
+                habitat: Some("swe".to_owned()),
+                actor_id: Some(actor_str.to_owned()),
+                actor_path: Some(actor_path.clone()),
+                role_stance: Some(rec.role_stance.as_str().to_owned()),
+                turn_seq: Some(d1_int32(bundle_dir, "turn_seq", rec.global_step)?),
+                anchor_kind: Some(kind.as_str().to_owned()),
+                tok_idx: Some(d1_int32(bundle_dir, "tok_idx", handoff_tok_idx)?),
+                channel: Some(rec.channel.as_str().to_owned()),
+                mutated: Some(mutated),
+                bounced: Some(bounced),
+                kv_tokens: Some(d1_int32(bundle_dir, "kv_tokens", kv_tokens)?),
+                h0_pass: episode_passed,
+                emitted_token_id,
+                v41_whitened_max_lag4_cos: rec.v41_whitened_max_lag4_cos,
+                obs_preview: Some(obs_preview.clone()),
+                payload_preview: Some(format!("turn_id={} posture={posture_txt}", rec.turn_id.0)),
+                route_score_domain: Some("exo_isa_13".to_owned()),
+                phenomenon_tag: phenom_tag.map(str::to_owned),
+                ..D1IncomingAnchor::default()
+            });
         }
     }
 
-    let existing_read = portia_compiler::inkling::resolve_d1_bundle_read_paths(bundle_dir);
-    let mut payload = serde_json::json!({
-        "anchors": rows_json,
-        "attn_spans": attn_spans_json,
-        "upsert_existing_ids": true,
-    });
-    if !existing_read.states_safetensors.is_file() {
-        payload["site_visits"] = serde_json::json!([]);
-    }
-    let bundle = append_d1_bundle_rows_json(bundle_dir, &payload)?;
+    let existing = portia_compiler::inkling::resolve_d1_bundle_read_paths(bundle_dir);
+    let req = D1AppendBundleRequest {
+        anchors,
+        attn_spans,
+        site_visits: (!existing.states_safetensors.is_file()).then(Vec::new),
+        ..D1AppendBundleRequest::default()
+    };
+    let bundle =
+        append_or_upsert_d1_bundle(bundle_dir, &req).map_err(|e| GymError::ParquetBundleWrite {
+            path: existing.anchors_parquet.display().to_string(),
+            detail: e.to_string(),
+        })?;
     Ok(bundle.anchors_parquet)
 }
 
@@ -2157,59 +2153,74 @@ pub fn append_mined_siblings_to_phenomenon_vault(
         });
     };
 
-    let canonical_arm = arm.as_str();
-    let repo_slug_str = RepoSlug::infer_from_task_id(task_id).as_str().to_string();
-    let base_role_str = TrajectoryRole::CounterfactualBaseline.to_wire_string();
-    let base_k_div = divergent_siblings[0].1;
+    let shared = D1IncomingAnchor {
+        run_id: Some(run_id.to_owned()),
+        task_id: Some(task_id.to_owned()),
+        repo_slug: Some(RepoSlug::infer_from_task_id(task_id).as_str().to_owned()),
+        arm: Some(arm.as_str().to_owned()),
+        habitat: Some("swe".to_owned()),
+        actor_id: Some("root".to_owned()),
+        actor_path: Some("/root".to_owned()),
+        role_stance: Some("implementer".to_owned()),
+        turn_seq: Some(d1_int32(vault_dir, "turn_seq", mining.target_turn_id.0)?),
+        anchor_kind: Some("k_div".to_owned()),
+        route_score_domain: Some("exo_isa_13".to_owned()),
+        phenomenon_tag: phenomenon_tag.map(str::to_owned),
+        ..D1IncomingAnchor::default()
+    };
+    let token_position = |field, offset| {
+        d1_int32(
+            vault_dir,
+            field,
+            mining.prefix_unchanged_tokens.saturating_add(offset),
+        )
+    };
+    let baseline = |k_div: usize, requested_anchor_id, parent_anchor_id, payload_preview| {
+        Ok::<_, GymError>(D1IncomingAnchor {
+            requested_anchor_id,
+            parent_anchor_id,
+            trajectory_role: Some(TrajectoryRole::CounterfactualBaseline.to_wire_string()),
+            tok_idx: Some(token_position("tok_idx", k_div)?),
+            channel: Some("content_text".to_owned()),
+            mutated: Some(false),
+            bounced: Some(true),
+            kv_tokens: Some(token_position(
+                "kv_tokens",
+                mining.baseline_fail_tokens.len(),
+            )?),
+            h0_pass: Some(false),
+            emitted_token_id: Some(d1_int32(
+                vault_dir,
+                "emitted_token_id",
+                mining.baseline_fail_tokens[k_div],
+            )?),
+            payload_preview: Some(payload_preview),
+            obs_preview: Some("baseline_fail_k_div".to_owned()),
+            ..shared.clone()
+        })
+    };
 
-    let mut anchors_json = Vec::new();
+    let base_k_div = divergent_siblings[0].1;
+    let mut anchors = Vec::new();
     let mut batch_mlp_f32 = Vec::new();
     let mut batch_res_f32 = Vec::new();
-
-    let branch_parent_json = if let Some((ref base_mlp_row, ref base_res_row)) = baseline_rows_opt {
-        let (base_req_aid, base_parent_json, shared_parent_json) = match parent_anchor_id {
-            Some(pid) if parent_exists_in_vault => (
-                serde_json::Value::Null,
-                serde_json::json!(pid),
-                serde_json::json!(pid),
+    let branch_parent = if let Some((base_mlp, base_res)) = &baseline_rows_opt {
+        let existing_parent = parent_anchor_id.filter(|_| parent_exists_in_vault);
+        let requested_anchor_id = existing_parent.is_none().then_some(-1);
+        anchors.push(baseline(
+            base_k_div,
+            requested_anchor_id,
+            existing_parent,
+            format!(
+                "baseline_fail k_div={base_k_div} turn_id={}",
+                mining.target_turn_id.0
             ),
-            _ => (
-                serde_json::json!(-1_i64),
-                serde_json::Value::Null,
-                serde_json::json!(-1_i64),
-            ),
-        };
-        anchors_json.push(serde_json::json!({
-            "anchor_id": base_req_aid,
-            "parent_anchor_id": base_parent_json,
-            "run_id": run_id,
-            "task_id": task_id,
-            "repo_slug": repo_slug_str,
-            "trajectory_role": base_role_str,
-            "arm": canonical_arm,
-            "habitat": "swe",
-            "actor_id": "root",
-            "actor_path": "/root",
-            "role_stance": "implementer",
-            "turn_seq": i64::from(mining.target_turn_id.0),
-            "anchor_kind": "k_div",
-            "tok_idx": i64::try_from(mining.prefix_unchanged_tokens + base_k_div).unwrap_or(0),
-            "channel": "content_text",
-            "mutated": false,
-            "bounced": true,
-            "kv_tokens": i64::try_from(mining.prefix_unchanged_tokens + mining.baseline_fail_tokens.len()).unwrap_or(0),
-            "h0_pass": false,
-            "emitted_token_id": i64::from(mining.baseline_fail_tokens[base_k_div]),
-            "route_score_domain": "exo_isa_13",
-            "phenomenon_tag": phenomenon_tag,
-            "payload_preview": format!("baseline_fail k_div={base_k_div} turn_id={}", mining.target_turn_id.0),
-            "obs_preview": "baseline_fail_k_div",
-        }));
-        batch_mlp_f32.extend_from_slice(base_mlp_row);
-        batch_res_f32.extend_from_slice(base_res_row);
-        shared_parent_json
+        )?);
+        batch_mlp_f32.extend_from_slice(base_mlp);
+        batch_res_f32.extend_from_slice(base_res);
+        existing_parent.or(requested_anchor_id)
     } else {
-        serde_json::Value::Null
+        None
     };
 
     for (sib_ord, (sib, k_div)) in divergent_siblings.into_iter().enumerate() {
@@ -2220,88 +2231,72 @@ pub fn append_mined_siblings_to_phenomenon_vault(
             &read_paths.states_safetensors,
             &format!("sibling#{}", sib.sibling_index),
         )?;
-        let sib_role_str = TrajectoryRole::CounterfactualSibling {
-            sibling_idx: u32::try_from(sib.sibling_index).unwrap_or(sib_ord as u32),
-        }
-        .to_wire_string();
-
-        let sib_parent_json = if let Some((ref base_mlp_row, ref base_res_row)) = baseline_rows_opt
-        {
-            if k_div == base_k_div {
-                branch_parent_json.clone()
-            } else {
-                let dedicated_sentinel = -100_i64 - (sib_ord as i64);
-                anchors_json.push(serde_json::json!({
-                    "anchor_id": dedicated_sentinel,
-                    "parent_anchor_id": serde_json::Value::Null,
-                    "run_id": run_id,
-                    "task_id": task_id,
-                    "repo_slug": repo_slug_str,
-                    "trajectory_role": base_role_str,
-                    "arm": canonical_arm,
-                    "habitat": "swe",
-                    "actor_id": "root",
-                    "actor_path": "/root",
-                    "role_stance": "implementer",
-                    "turn_seq": i64::from(mining.target_turn_id.0),
-                    "anchor_kind": "k_div",
-                    "tok_idx": i64::try_from(mining.prefix_unchanged_tokens + k_div).unwrap_or(0),
-                    "channel": "content_text",
-                    "mutated": false,
-                    "bounced": true,
-                    "kv_tokens": i64::try_from(mining.prefix_unchanged_tokens + mining.baseline_fail_tokens.len()).unwrap_or(0),
-                    "h0_pass": false,
-                    "emitted_token_id": i64::from(mining.baseline_fail_tokens[k_div]),
-                    "route_score_domain": "exo_isa_13",
-                    "phenomenon_tag": phenomenon_tag,
-                    "payload_preview": format!("baseline_fail k_div={k_div}"),
-                    "obs_preview": "baseline_fail_k_div",
-                }));
-                batch_mlp_f32.extend_from_slice(base_mlp_row);
-                batch_res_f32.extend_from_slice(base_res_row);
-                serde_json::json!(dedicated_sentinel)
-            }
-        } else {
-            serde_json::Value::Null
+        let role = TrajectoryRole::CounterfactualSibling {
+            sibling_idx: u32::try_from(sib.sibling_index).map_err(|_| {
+                GymError::ParquetBundleWrite {
+                    path: vault_dir.display().to_string(),
+                    detail: format!("sibling index {} exceeds u32", sib.sibling_index),
+                }
+            })?,
         };
-
-        anchors_json.push(serde_json::json!({
-            "parent_anchor_id": sib_parent_json,
-            "run_id": run_id,
-            "task_id": task_id,
-            "repo_slug": repo_slug_str,
-            "trajectory_role": sib_role_str,
-            "arm": canonical_arm,
-            "habitat": "swe",
-            "actor_id": "root",
-            "actor_path": "/root",
-            "role_stance": "implementer",
-            "turn_seq": i64::from(mining.target_turn_id.0),
-            "anchor_kind": "k_div",
-            "tok_idx": i64::try_from(mining.prefix_unchanged_tokens + k_div).unwrap_or(0),
-            "channel": sib.channel.as_str(),
-            "mutated": sib.passed,
-            "bounced": !sib.passed,
-            "kv_tokens": i64::try_from(mining.prefix_unchanged_tokens + sib.turn_tokens.len()).unwrap_or(0),
-            "h0_pass": sib.passed,
-            "emitted_token_id": i64::from(sib.turn_tokens[k_div]),
-            "route_score_domain": "exo_isa_13",
-            "phenomenon_tag": phenomenon_tag.or(Some(if sib.passed {
-                "mech:k_div_sibling_pass"
-            } else {
-                "mech:k_div_sibling_fail"
-            })),
-            "payload_preview": sib.raw_payload.chars().take(120).collect::<String>(),
-            "obs_preview": format!("sib#{} pass={} k_div={k_div}", sib.sibling_index, sib.passed),
-        }));
+        let mut parent = branch_parent;
+        if let Some((base_mlp, base_res)) =
+            baseline_rows_opt.as_ref().filter(|_| k_div != base_k_div)
+        {
+            let sentinel = i64::try_from(sib_ord)
+                .ok()
+                .and_then(|ord| (-100_i64).checked_sub(ord))
+                .ok_or_else(|| GymError::ParquetBundleWrite {
+                    path: vault_dir.display().to_string(),
+                    detail: "sibling ordinal exceeds the D1 temporary anchor ID range".to_owned(),
+                })?;
+            parent = Some(sentinel);
+            anchors.push(baseline(
+                k_div,
+                parent,
+                None,
+                format!("baseline_fail k_div={k_div}"),
+            )?);
+            batch_mlp_f32.extend_from_slice(base_mlp);
+            batch_res_f32.extend_from_slice(base_res);
+        }
+        anchors.push(D1IncomingAnchor {
+            parent_anchor_id: parent,
+            trajectory_role: Some(role.to_wire_string()),
+            tok_idx: Some(token_position("tok_idx", k_div)?),
+            channel: Some(sib.channel.as_str().to_owned()),
+            mutated: Some(sib.passed),
+            bounced: Some(!sib.passed),
+            kv_tokens: Some(token_position("kv_tokens", sib.turn_tokens.len())?),
+            h0_pass: Some(sib.passed),
+            emitted_token_id: Some(d1_int32(
+                vault_dir,
+                "emitted_token_id",
+                sib.turn_tokens[k_div],
+            )?),
+            phenomenon_tag: Some(
+                phenomenon_tag
+                    .unwrap_or(if sib.passed {
+                        "mech:k_div_sibling_pass"
+                    } else {
+                        "mech:k_div_sibling_fail"
+                    })
+                    .to_owned(),
+            ),
+            payload_preview: Some(sib.raw_payload.chars().take(120).collect()),
+            obs_preview: Some(format!(
+                "sib#{} pass={} k_div={k_div}",
+                sib.sibling_index, sib.passed
+            )),
+            ..shared.clone()
+        });
         batch_mlp_f32.extend_from_slice(&sib_mlp_row);
         batch_res_f32.extend_from_slice(&sib_res_row);
     }
 
-    let n_rows = anchors_json.len();
     let incoming_states = D1StatesTensors::from_f32_slices(
         site_visits,
-        n_rows,
+        anchors.len(),
         hidden_size,
         &batch_mlp_f32,
         &batch_res_f32,
@@ -2312,16 +2307,12 @@ pub fn append_mined_siblings_to_phenomenon_vault(
         detail: e.to_string(),
     })?;
 
-    let mut req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-        "anchors": anchors_json,
-        "upsert_existing_ids": false,
-    }))
-    .map_err(|e| GymError::ParquetBundleWrite {
-        path: read_paths.anchors_parquet.display().to_string(),
-        detail: e.to_string(),
-    })?;
-    req.states = Some(incoming_states);
-
+    let req = D1AppendBundleRequest {
+        anchors,
+        states: Some(incoming_states),
+        upsert_existing_ids: false,
+        ..D1AppendBundleRequest::default()
+    };
     append_or_upsert_d1_bundle(vault_dir, &req).map_err(|e| GymError::ParquetBundleWrite {
         path: read_paths.anchors_parquet.display().to_string(),
         detail: e.to_string(),
@@ -2386,11 +2377,3 @@ pub fn load_turn_records_from_jsonl_file(
     out.sort_by_key(|r| r.global_step);
     Ok(out)
 }
-
-trait TurnStreamPostureSlug {
-    fn posture_after_slug<'a>(&self, fallback: &'a str) -> &'a str {
-        fallback
-    }
-}
-
-impl TurnStreamPostureSlug for ActorTurnStreamRecord {}
