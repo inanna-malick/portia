@@ -563,6 +563,7 @@ pq.write_table(attn, os.path.join(d, "attn_spans.parquet"))
     };
     let status_md = render_trace_subcommand(&status_act).expect("render status");
     assert!(status_md.contains("base") && status_md.contains("patched"));
+    assert!(status_md.contains("ungraded") && status_md.contains("bounced"));
     assert!(
         estimate_charter_tokens(&status_md) <= MAX_TRACE_CLI_TOKENS,
         "trace status exceeded 200 tokens ({}):\n{status_md}",
