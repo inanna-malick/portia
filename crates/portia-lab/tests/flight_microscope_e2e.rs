@@ -1326,7 +1326,7 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
         append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, load_hydrated_d1_bundle,
         read_d1_attn_spans_parquet, read_d1_expert_fires_parquet, write_d1_bundle,
         D1AnchorRecord, D1AppendBundleRequest, D1AttnSpanRecord, D1ExpertFireRecord,
-        D1RouteScoreDomain, D1StatesTensors,
+        D1IncomingAnchor, D1RouteScoreDomain, D1StatesTensors,
     };
     use portia_core::{
         AnchorId, AnchorParent, D1AnchorKind, D1ExperimentArm, EpisodeH0Verdict, ExoAnchorKind,
@@ -1447,69 +1447,72 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
         .expect("write_d1_bundle");
 
     // Upsert natural key `(run-interop-1, root, 1, cot_end_handoff)` + append 2 `k_div` siblings:
-    let mut upsert_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-        "anchors": [
-            {
-                "anchor_id": 1,
-                "parent_anchor_id": 0,
-                "run_id": "run-interop-1",
-                "task_id": "repo__task-interop",
-                "arm": "patch",
-                "habitat": "swe",
-                "actor_id": "root",
-                "role_stance": "implementer",
-                "turn_seq": 1,
-                "anchor_kind": "cot_end_handoff",
-                "tok_idx": 42,
-                "channel": "edit",
-                "mutated": true,
-                "bounced": false,
-                "kv_tokens": 224,
-                "v41_whitened_max_lag4_cos": 0.992,
-                "phenomenon_tag": "mech:rut_loop"
+    let mut upsert_req = D1AppendBundleRequest {
+        anchors: vec![
+            D1IncomingAnchor {
+                requested_anchor_id: Some(1),
+                parent_anchor_id: Some(0),
+                run_id: Some("run-interop-1".into()),
+                task_id: Some("repo__task-interop".into()),
+                arm: Some("patch".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                role_stance: Some("implementer".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("cot_end_handoff".into()),
+                tok_idx: Some(42),
+                channel: Some("edit".into()),
+                mutated: Some(true),
+                bounced: Some(false),
+                kv_tokens: Some(224),
+                v41_whitened_max_lag4_cos: Some(0.992),
+                phenomenon_tag: Some("mech:rut_loop".into()),
+                ..D1IncomingAnchor::default()
             },
-            {
-                "parent_anchor_id": 1,
-                "run_id": "run-interop-1",
-                "task_id": "repo__task-interop",
-                "trajectory_role": "cf_sibling:0",
-                "h0_pass": true,
-                "arm": "patch",
-                "habitat": "swe",
-                "actor_id": "root",
-                "role_stance": "implementer",
-                "turn_seq": 1,
-                "anchor_kind": "k_div",
-                "tok_idx": 44,
-                "channel": "edit",
-                "bounced": false,
-                "kv_tokens": 226,
-                "emitted_token_id": 200011,
-                "phenomenon_tag": "mech:rut_loop"
+            D1IncomingAnchor {
+                parent_anchor_id: Some(1),
+                run_id: Some("run-interop-1".into()),
+                task_id: Some("repo__task-interop".into()),
+                trajectory_role: Some("cf_sibling:0".into()),
+                h0_pass: Some(true),
+                arm: Some("patch".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                role_stance: Some("implementer".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("k_div".into()),
+                tok_idx: Some(44),
+                channel: Some("edit".into()),
+                bounced: Some(false),
+                kv_tokens: Some(226),
+                emitted_token_id: Some(200011),
+                phenomenon_tag: Some("mech:rut_loop".into()),
+                ..D1IncomingAnchor::default()
             },
-            {
-                "parent_anchor_id": 1,
-                "run_id": "run-interop-1",
-                "task_id": "repo__task-interop",
-                "trajectory_role": "cf_sibling:1",
-                "h0_pass": false,
-                "arm": "patch",
-                "habitat": "swe",
-                "actor_id": "root",
-                "role_stance": "implementer",
-                "turn_seq": 1,
-                "anchor_kind": "k_div",
-                "tok_idx": 44,
-                "channel": "bash",
-                "bounced": true,
-                "kv_tokens": 226,
-                "emitted_token_id": 200012,
-                "phenomenon_tag": "mech:rut_loop"
-            }
+            D1IncomingAnchor {
+                parent_anchor_id: Some(1),
+                run_id: Some("run-interop-1".into()),
+                task_id: Some("repo__task-interop".into()),
+                trajectory_role: Some("cf_sibling:1".into()),
+                h0_pass: Some(false),
+                arm: Some("patch".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                role_stance: Some("implementer".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("k_div".into()),
+                tok_idx: Some(44),
+                channel: Some("bash".into()),
+                bounced: Some(true),
+                kv_tokens: Some(226),
+                emitted_token_id: Some(200012),
+                phenomenon_tag: Some("mech:rut_loop".into()),
+                ..D1IncomingAnchor::default()
+            },
         ],
-        "upsert_existing_ids": true
-    }))
-    .expect("upsert_req");
+        upsert_existing_ids: true,
+        ..D1AppendBundleRequest::default()
+    };
     let sib_mlp: Vec<f32> = (0..(2 * n_sites * d))
         .map(|i| 0.5 + (i as f32) * 0.03125)
         .collect();
