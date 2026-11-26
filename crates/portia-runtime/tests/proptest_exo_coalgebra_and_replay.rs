@@ -1146,12 +1146,12 @@ proptest! {
             .count();
         prop_assert_eq!(recorded_splices, usize::from(include_fold));
 
-        // ADR-01 / ADR-08: Verify thinking strip vs retention on EpisodeWireSpans.
+        // ADR-08: Verify the wire trace retains sampled thinking.
         let has_thinking_wire = live_spans.iter().any(|s| {
             matches!(
                 s.kind,
                 EpisodeSpanKind::AssistantRelaySpan {
-                    phase: RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill,
+                    phase: RelayPhase::ThinkingBody,
                     ..
                 }
             )

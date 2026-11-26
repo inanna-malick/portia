@@ -141,6 +141,7 @@ fn reconstruct_span_reply_from_wire(
     let mut saw_hud = false;
     let mut observed_channel: Option<ExoChannel> = None;
     let mut observed_plan_channel: Option<ExoChannel> = None;
+    let mut plan_header = None;
     let mut payload_plain_tokens = 0usize;
     let mut raw_payload = String::new();
     let mut captured_sites = BTreeMap::new();
@@ -179,21 +180,9 @@ fn reconstruct_span_reply_from_wire(
                     observed_plan_channel = Some(channel);
                 } else if let Some(CartridgeBank::ExoPlan(channel)) = ws.producer_bank {
                     observed_plan_channel = Some(channel);
-                } else if phase == RelayPhase::PostModePrefill {
-                    // A Base-only run still has the exact harness-authored plan header.
-                    let mut matches = req.branches.iter().filter(|branch| {
-                        branch.plan_gear_shift.as_ref().is_some_and(|gear| {
-                            gear.section_header_markdown == ws.text
-                        })
-                    });
-                    if let (Some(branch), None) = (matches.next(), matches.next()) {
-                        observed_plan_channel = Some(branch.channel);
-                    }
                 }
-                if observed_plan_channel.is_none() {
-                    if let CartridgeBank::ExoPlan(channel) = ws.requested_bank {
-                        observed_plan_channel = Some(channel);
-                    }
+                if phase == RelayPhase::PostModePrefill {
+                    plan_header = Some(ws.text.as_str());
                 }
                 let body_str = if ws.token_ids.last() == Some(&TOK_END_MESSAGE) {
                     ws.text.strip_suffix("<|end_message|>").unwrap_or(&ws.text)
@@ -229,7 +218,9 @@ fn reconstruct_span_reply_from_wire(
                     raw_payload.push_str(&ws.text);
                 }
             }
-            RelayPhase::TurnOpenPrefill | RelayPhase::PostThinkingPrefill | RelayPhase::TurnComplete => {}
+            RelayPhase::TurnOpenPrefill
+            | RelayPhase::PostThinkingPrefill
+            | RelayPhase::TurnComplete => {}
         }
         spans.push(PenSpanRecord {
             step_index: idx,
@@ -257,6 +248,23 @@ fn reconstruct_span_reply_from_wire(
             ))
         })?;
 
+    // Historical pivot records label the requested plan bank with the final opcode. When
+    // the mounted bank was Base, the harness-authored header identifies the executed gear.
+    if let (None, Some(header)) = (observed_plan_channel, plan_header) {
+        let mut matches = req.branches.iter().filter(|b| {
+            b.plan_gear_shift
+                .as_ref()
+                .is_some_and(|g| g.section_header_markdown == header)
+        });
+        if let Some(first) = matches.next() {
+            if matches.next().is_some() {
+                return Err(RuntimeError::invalid_transition(
+                    "recorded Base plan header matches multiple branch gears",
+                ));
+            }
+            observed_plan_channel = Some(first.channel);
+        }
+    }
     let pre_plan_channel = observed_plan_channel.filter(|&pre_ch| pre_ch != channel);
     let effective_payload = if saw_hud && !hud_buf.is_empty() && raw_payload.starts_with(&hud_buf) {
         &raw_payload[hud_buf.len()..]
@@ -285,7 +293,9 @@ fn reconstruct_span_reply_from_wire(
         sampled >= budget
     };
     let plan_channel = observed_plan_channel.unwrap_or(channel);
-    let plan_gear = req.branches.iter()
+    let plan_gear = req
+        .branches
+        .iter()
         .find(|b| b.channel == plan_channel)
         .and_then(|b| b.plan_gear_shift.as_ref());
     let thinking_truncated = exhausted(RelayPhase::ThinkingBody, req.max_orient_thinking_tokens)
@@ -1060,7 +1070,11 @@ mod tests {
         assert_eq!(reply.raw_payload, r#"{"summary":"done"}"#);
         assert!(reply.thinking_truncated);
         req.max_orient_thinking_tokens = 3;
-        assert!(!reconstruct_span_reply_from_wire(&req, &turn_spans).unwrap().thinking_truncated);
+        assert!(
+            !reconstruct_span_reply_from_wire(&req, &turn_spans)
+                .unwrap()
+                .thinking_truncated
+        );
 
         // Edit planned on an unmounted bank before the final Respond opcode was chosen.
         let mut edit = req.branches[0].clone();
@@ -1071,16 +1085,35 @@ mod tests {
             max_plan_tokens: 2,
             arm_visit41_deflator: false,
         });
+        req.branches[0].plan_gear_shift = Some(portia_core::exo::ExoPlanGearShiftSpec {
+            plan_bank: CartridgeBank::ExoPlan(ExoChannel::Respond),
+            section_header_markdown: "## Respond Plan\n".to_string(),
+            max_plan_tokens: 5,
+            arm_visit41_deflator: false,
+        });
         req.branches.push(edit);
         let mut pivot = turn_spans;
-        let header = mk_span(
-            2, RelayPhase::PostModePrefill, PenOwner::HarnessPen, None,
-            CartridgeBank::Base, "## Edit Plan\n", vec![301, 302, 303],
+        let mut header = mk_span(
+            2,
+            RelayPhase::PostModePrefill,
+            PenOwner::HarnessPen,
+            None,
+            CartridgeBank::Base,
+            "## Edit Plan\n",
+            vec![301, 302, 303],
         );
-        let body = mk_span(
-            3, RelayPhase::PlanBody, PenOwner::PayloadPen, Some(CartridgeBank::Base),
-            CartridgeBank::Base, "plan", vec![401],
+        let mut body = mk_span(
+            3,
+            RelayPhase::PlanBody,
+            PenOwner::PayloadPen,
+            Some(CartridgeBank::Base),
+            CartridgeBank::Base,
+            "plan",
+            vec![401],
         );
+        let recorded_request = CartridgeBank::ExoPlan(ExoChannel::Respond);
+        header.requested_bank = recorded_request;
+        body.requested_bank = recorded_request;
         pivot.splice(2..2, [header, body]);
         for (idx, span) in pivot.iter_mut().enumerate() {
             if let EpisodeSpanKind::AssistantRelaySpan { span_index, .. } = &mut span.kind {
@@ -1091,9 +1124,24 @@ mod tests {
         assert_eq!(reply.pre_plan_channel, Some(ExoChannel::Edit));
         assert!(!reply.thinking_truncated);
         pivot[3].token_ids.push(402);
-        assert!(reconstruct_span_reply_from_wire(&req, &pivot).unwrap().thinking_truncated);
+        assert!(
+            reconstruct_span_reply_from_wire(&req, &pivot)
+                .unwrap()
+                .thinking_truncated
+        );
         pivot[3].token_ids.push(TOK_END_MESSAGE);
         pivot[3].text.push_str("<|end_message|>");
-        assert!(!reconstruct_span_reply_from_wire(&req, &pivot).unwrap().thinking_truncated);
+        assert!(
+            !reconstruct_span_reply_from_wire(&req, &pivot)
+                .unwrap()
+                .thinking_truncated
+        );
+
+        req.branches[0]
+            .plan_gear_shift
+            .as_mut()
+            .unwrap()
+            .section_header_markdown = "## Edit Plan\n".to_string();
+        assert!(reconstruct_span_reply_from_wire(&req, &pivot).is_err());
     }
 }
