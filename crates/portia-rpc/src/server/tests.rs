@@ -137,7 +137,10 @@ for line in sys.stdin:
     op = json.loads(line)["op"]
     if op == "runtime_metadata":
         reply = {"status": "runtime_metadata", "provenance": {
-            "cartridge_mounted": False, "cartridge_sha256": sha
+            "cartridge_mounted": False,
+            "cartridge_sha256": sha,
+            "cartridge_path": sys.argv[1],
+            "resolved_model_family": "Qwen/Qwen3.5-2B-Base"
         }}
     elif op == "drop_kv_slot":
         reply = {"status": "kv_slot_dropped", "kv_slot": "s-1", "existed": True}
@@ -149,7 +152,7 @@ for line in sys.stdin:
     .unwrap();
 
     let server = SessionFleetServer::new(RpcServerCliArgs {
-        default_model: "2b-base".to_owned(),
+        default_model: "acme/custom-4b".to_owned(),
         default_cartridge: None,
         worker_cmd: Some(format!(
             "python3 -u {} {}",
@@ -157,7 +160,7 @@ for line in sys.stdin:
             manifest.display()
         )),
         model_family: None,
-        allow_cartridge_model_mismatch: false,
+        allow_cartridge_model_mismatch: true,
     });
     let open = server.dispatch_rpc_request(
         json!(1),
@@ -179,6 +182,45 @@ for line in sys.stdin:
     assert_eq!(provenance["architecture_profile"], "Qwen35Hybrid");
     assert_eq!(provenance["base_intermediate_size"], 6144);
     assert_eq!(provenance["widened_slots"], 17);
+}
+
+#[test]
+fn epoch_mount_reason_only_labels_qwen35_newline_ids() {
+    use crate::inspect::{
+        describe_epoch_mount_trigger, ModelScaleSpec, RecordedContextSpan, SessionSpanKind,
+    };
+    use portia_core::relay::RelayPhase;
+    use portia_core::{CartridgeBank, Mode, PenOwner};
+
+    let bank = CartridgeBank::ModePayload(Mode::Read);
+    let span = RecordedContextSpan {
+        global_span_index: 0,
+        kind: SessionSpanKind::RelayPenSpan {
+            turn_index: 1,
+            span_index: 0,
+            phase: RelayPhase::PostModePrefill,
+        },
+        pen: PenOwner::HarnessPen,
+        producer_bank: None,
+        mounted_bank: bank,
+        phase_bank: bank,
+        token_start: 0,
+        token_end: 1,
+        token_ids: vec![portia_core::bpe::TOKEN_NEWLINE],
+        raw_text: "\n".into(),
+        captured_norms: Vec::new(),
+    };
+    for (model, show_token_id) in [
+        ("2b-base", true),
+        ("Qwen/Qwen3-32B", false),
+        ("thinkingmachines/Inkling-2-Mini", false),
+        ("acme-4b", false),
+    ] {
+        let scale = ModelScaleSpec::from_model_name(model);
+        let reason = describe_epoch_mount_trigger(&span, None, &scale);
+        assert_eq!(reason.contains("tid=198"), show_token_id, "{reason}");
+        assert!(reason.contains("Switched"), "{reason}");
+    }
 }
 
 #[test]

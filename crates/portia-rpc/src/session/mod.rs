@@ -113,7 +113,6 @@ impl ManagedSqlSession {
             &worker_model_id,
             cartridge_spec.as_sentinel_or_path(),
         );
-        let model_scale = ModelScaleSpec::resolve(&worker_model_id, &cart_label);
         let tables = driver.inspect_schema()?;
         let source_db_display = driver.backend().source_db_display().clone();
         let working_db_display = driver.backend().working_db_display().clone();
@@ -148,6 +147,18 @@ impl ManagedSqlSession {
         if let Some(layer) = args.capture_layer {
             worker.set_capture_layer(Some(layer.get()));
         }
+        let model_scale = ModelScaleSpec::resolve(
+            worker
+                .provenance
+                .resolved_model_family
+                .as_deref()
+                .unwrap_or(&worker_model_id),
+            worker
+                .provenance
+                .cartridge_path
+                .as_deref()
+                .unwrap_or(&cart_label),
+        );
 
         let label = args
             .label

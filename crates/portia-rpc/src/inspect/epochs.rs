@@ -2,8 +2,9 @@
 //! (`session.inspect` over `&RecordedContextSpan`) and `portia-tui` (`RawTokenTrace` over
 //! `AnnotatedContextSpan`) with zero duplicate state machines.
 
-use super::scale_profile::ModelScaleSpec;
+use super::scale_profile::{ArchitectureProfileKind, ModelScaleSpec};
 use super::span_ledger::{RecordedContextSpan, SessionSpanKind};
+use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::relay::RelayPhase;
 use portia_core::CartridgeBank;
 use serde::{Deserialize, Serialize};
@@ -149,10 +150,11 @@ pub fn describe_epoch_mount_trigger<S: EpochCoalesceableSpan>(
     prev_bank: Option<CartridgeBank>,
     scale: &ModelScaleSpec,
 ) -> String {
-    let ctx_bus = if scale.is_inkling2_loop() {
-        "KV/SWA"
-    } else {
-        "KV/DeltaNet"
+    let ctx_bus = match scale.architecture_profile {
+        ArchitectureProfileKind::Qwen35Hybrid => "KV/DeltaNet",
+        ArchitectureProfileKind::Inkling2Loop => "KV/SWA",
+        ArchitectureProfileKind::Qwen3Dense => "KV",
+        ArchitectureProfileKind::Unknown => "context",
     };
     match (first_span.origin(), first_span.active_bank()) {
         (EpochSpanOrigin::UserPromptEnvelope { turn_index }, CartridgeBank::Base) => {
@@ -193,13 +195,20 @@ pub fn describe_epoch_mount_trigger<S: EpochCoalesceableSpan>(
                 phase: RelayPhase::PostModePrefill,
             },
             CartridgeBank::ModePayload(mode),
-        ) => format!(
-            "Turn {turn_index} @ '\\n' (tid=198 after '{}]'): Switched {:?} -> ModePayload({}) ({})",
-            mode.as_str(),
-            prev_bank.unwrap_or(CartridgeBank::OrientTrunk),
-            mode.as_str(),
-            scale.format_payload_slots()
-        ),
+        ) => {
+            let mode_label = mode.as_str();
+            let boundary = if scale.architecture_profile == ArchitectureProfileKind::Qwen35Hybrid {
+                format!("tid={TOKEN_NEWLINE} after '{mode_label}]'")
+            } else {
+                format!("after '{mode_label}]'")
+            };
+            format!(
+                "Turn {turn_index} @ '\\n' ({boundary}): Switched {:?} -> ModePayload({}) ({})",
+                prev_bank.unwrap_or(CartridgeBank::OrientTrunk),
+                mode_label,
+                scale.format_payload_slots()
+            )
+        }
         (
             EpochSpanOrigin::RelayPenSpan {
                 turn_index,
