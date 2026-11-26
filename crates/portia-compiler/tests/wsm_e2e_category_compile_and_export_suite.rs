@@ -695,7 +695,17 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 2 },
         },
-        topology: Some(qwen3_topo(2)),
+        topology: Some(PlanTopologyWitness {
+            compatibility: portia_compiler::model_identity::compute_snapshot_compatibility_key(
+                &ckpt_dir,
+                Some("Qwen/Qwen3-4B-Base"),
+                ComputeDtype::Bfloat16,
+                None,
+            )
+            .expect("real checkpoint compatibility key"),
+            tie_word_embeddings: false,
+            ..qwen3_topo(2)
+        }),
         domain_spec: CircuitDomainSpec::CategoryDiscourse {
             stratum_filter: None,
             require_exact_bf16_zero: true,
@@ -995,7 +1005,17 @@ fn e2e_native_slot_replace_additive_sham_and_safetensors_export() {
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::NativeSlotReplace,
         },
-        topology: Some(qwen3_topo(2)),
+        topology: Some(PlanTopologyWitness {
+            compatibility: portia_compiler::model_identity::compute_snapshot_compatibility_key(
+                &ckpt_dir,
+                Some("Qwen/Qwen3-4B-Base"),
+                ComputeDtype::Bfloat16,
+                None,
+            )
+            .expect("real checkpoint compatibility key"),
+            tie_word_embeddings: false,
+            ..qwen3_topo(2)
+        }),
         domain_spec: CircuitDomainSpec::CategoryDiscourse {
             stratum_filter: None,
             require_exact_bf16_zero: true,
