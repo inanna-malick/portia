@@ -2056,19 +2056,123 @@ fn split_clause_after_last_equals(clause: &str) -> Option<&str> {
     last_eq.map(|idx| &clause[idx..])
 }
 
+const CONTRAST_PIVOTS: &[&[u8]] = &[b"but", b"rather", b"instead"];
+
+fn unwrap_outer_matched_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    while cur.len() >= 2 && cur.as_bytes()[0] == b'(' && cur.as_bytes()[cur.len() - 1] == b')' {
+        let bytes = cur.as_bytes();
+        let mut depth = 0usize;
+        let mut closed_early = false;
+        for &b in &bytes[..bytes.len() - 1] {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        closed_early = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if closed_early || depth != 1 {
+            break;
+        }
+        cur = cur[1..cur.len() - 1].trim();
+    }
+    cur
+}
+
+fn find_word_outside_parens(lower: &[u8], word: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let mut i = from;
+    while i < lower.len() {
+        match lower[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && i + word.len() <= lower.len() => {
+                let left_ok = i == 0 || !is_ident_byte(lower[i - 1]);
+                let right_ok =
+                    i + word.len() == lower.len() || !is_ident_byte(lower[i + word.len()]);
+                if left_ok && right_ok && lower[i..].starts_with(word) {
+                    return Some((i, i + word.len()));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_negated_contrast_pivot_tail(clause: &str) -> Option<&str> {
+    let inner = unwrap_outer_matched_parens(clause);
+    let lower = inner.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let (_not_start, not_end) = find_word_outside_parens(lb, b"not", 0)?;
+    let mut earliest_pivot: Option<(usize, usize)> = None;
+    for kw in CONTRAST_PIVOTS {
+        if let Some((ps, pe)) = find_word_outside_parens(lb, kw, not_end) {
+            if earliest_pivot.is_none_or(|(bs, _)| ps < bs) {
+                earliest_pivot = Some((ps, pe));
+            }
+        }
+    }
+    let (_ps, pivot_end) = earliest_pivot?;
+    inner.get(pivot_end..)
+}
+
+fn narrow_after_negated_contrast_pivot(clause: &str) -> &str {
+    let mut cur = clause;
+    while let Some(tail) = find_negated_contrast_pivot_tail(cur) {
+        cur = tail;
+    }
+    cur
+}
+
+fn is_sentence_dot(bytes: &[u8], i: usize) -> bool {
+    let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+    let next_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
+    let next_alpha = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic();
+    !(next_alpha || prev_digit && next_digit)
+}
+
+fn is_semicolon_contrast_bridge(text: &str, clause_start: usize, semi_idx: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut next_sep = bytes.len();
+    for (j, &b) in bytes.iter().enumerate().skip(semi_idx + 1) {
+        let sep = match b {
+            b'\n' | b';' | b'!' | b'?' => true,
+            b'.' => is_sentence_dot(bytes, j),
+            _ => false,
+        };
+        if sep {
+            next_sep = j;
+            break;
+        }
+    }
+    let lhs = unwrap_outer_matched_parens(&text[clause_start..semi_idx]).to_ascii_lowercase();
+    if find_word_outside_parens(lhs.as_bytes(), b"not", 0).is_none() {
+        return false;
+    }
+    let rhs = text[semi_idx + 1..next_sep].to_ascii_lowercase();
+    let rb = rhs.as_bytes();
+    CONTRAST_PIVOTS
+        .iter()
+        .any(|kw| find_word_outside_parens(rb, kw, 0).is_some())
+}
+
 fn split_sentences_preserving_decimals(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         let is_sep = match b {
-            b'\n' | b';' | b'!' | b'?' => true,
-            b'.' => {
-                let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
-                let next_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
-                let next_alpha = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic();
-                !(next_alpha || prev_digit && next_digit)
-            }
+            b'\n' | b'!' | b'?' => true,
+            b';' => !is_semicolon_contrast_bridge(text, start, i),
+            b'.' => is_sentence_dot(bytes, i),
             _ => false,
         };
         if is_sep {
@@ -2163,16 +2267,29 @@ fn parse_standalone_rationals(span: &str) -> Vec<RationalValue> {
 }
 
 fn committed_rational_in_clause(clause: &str, pick_first: bool) -> Option<RationalValue> {
-    if let Some(rhs) = split_clause_after_last_equals(clause) {
-        if is_placeholder_or_empty_tail(rhs) {
+    let scope = if pick_first {
+        narrow_after_negated_contrast_pivot(clause)
+    } else {
+        clause
+    };
+    if is_placeholder_or_empty_tail(scope) {
+        return None;
+    }
+    if let Some(rhs) = split_clause_after_last_equals(scope) {
+        let rhs_scope = if pick_first {
+            narrow_after_negated_contrast_pivot(rhs)
+        } else {
+            rhs
+        };
+        if is_placeholder_or_empty_tail(rhs_scope) {
             return None;
         }
-        let rhs_nums = parse_standalone_rationals(rhs);
+        let rhs_nums = parse_standalone_rationals(rhs_scope);
         if let Some(&first_rhs) = rhs_nums.first() {
             return Some(first_rhs);
         }
     }
-    let nums = parse_standalone_rationals(clause);
+    let nums = parse_standalone_rationals(scope);
     if pick_first {
         nums.first().copied()
     } else {
@@ -2214,15 +2331,50 @@ fn parse_standalone_bools(span: &str) -> Vec<bool> {
         if i > 0 && is_ident_byte(lb[i - 1]) {
             continue;
         }
-        if lower[i..].starts_with("true") && (i + 4 >= lb.len() || !is_ident_byte(lb[i + 4])) {
+        if lb[i..].starts_with(b"true") && (i + 4 >= lb.len() || !is_ident_byte(lb[i + 4])) {
             out.push(true);
-        } else if lower[i..].starts_with("false")
+        } else if lb[i..].starts_with(b"false")
             && (i + 5 >= lb.len() || !is_ident_byte(lb[i + 5]))
         {
             out.push(false);
         }
     }
     out
+}
+
+fn committed_bool_in_clause(clause: &str, pick_first: bool) -> Option<bool> {
+    let scope = if pick_first {
+        narrow_after_negated_contrast_pivot(clause)
+    } else {
+        clause
+    };
+    if is_placeholder_or_empty_tail(scope) {
+        return None;
+    }
+    if let Some(rhs) = split_clause_after_last_equals(scope) {
+        let rhs_scope = if pick_first {
+            narrow_after_negated_contrast_pivot(rhs)
+        } else {
+            rhs
+        };
+        if is_placeholder_or_empty_tail(rhs_scope) {
+            return None;
+        }
+        let rhs_bools = parse_standalone_bools(rhs_scope);
+        if let Some(&b) = if pick_first {
+            rhs_bools.first()
+        } else {
+            rhs_bools.last()
+        } {
+            return Some(b);
+        }
+    }
+    let bools = parse_standalone_bools(scope);
+    if pick_first {
+        bools.first().copied()
+    } else {
+        bools.last().copied()
+    }
 }
 
 fn extract_anchored_bool(text: &str) -> Option<bool> {
@@ -2236,23 +2388,15 @@ fn extract_anchored_bool(text: &str) -> Option<bool> {
             return None;
         }
         for clause in split_sentences_preserving_decimals(after_cue) {
-            if let Some(rhs) = split_clause_after_last_equals(clause) {
-                if is_placeholder_or_empty_tail(rhs) {
-                    continue;
-                }
-            }
-            let scope = split_clause_after_last_equals(clause).unwrap_or(clause);
-            let bools = parse_standalone_bools(scope);
-            if let Some(&b) = if is_direct { bools.first() } else { bools.last() } {
-                return Some(b);
+            if let Some(committed) = committed_bool_in_clause(clause, is_direct) {
+                return Some(committed);
             }
         }
         return None;
     }
     for clause in split_sentences_preserving_decimals(trimmed).into_iter().rev() {
-        let scope = split_clause_after_last_equals(clause).unwrap_or(clause);
-        if let Some(&b) = parse_standalone_bools(scope).last() {
-            return Some(b);
+        if let Some(committed) = committed_bool_in_clause(clause, false) {
+            return Some(committed);
         }
     }
     None

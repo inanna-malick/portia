@@ -1165,8 +1165,8 @@ fn build_options_for_algebra(
                     heading: heading.apply_turn(TurnStep::TurnLeft90),
                 };
                 let alt3 = SemanticValue::Coord2D {
-                    x: x - 1,
-                    y: y + 3,
+                    x: x + 2,
+                    y: y - 2,
                     heading: heading.apply_turn(TurnStep::TurnAround180),
                 };
                 pack_four_options(tape, gold, [alt1, alt2, alt3], entities)
@@ -2041,8 +2041,8 @@ fn distractor_values_for_gold(
                 heading: heading.apply_turn(TurnStep::TurnLeft90),
             },
             SemanticValue::Coord2D {
-                x: *x - 1,
-                y: *y + 3,
+                x: *x + 2,
+                y: *y - 2,
                 heading: heading.apply_turn(TurnStep::TurnAround180),
             },
         ],
