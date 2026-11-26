@@ -1,22 +1,24 @@
 //! Open-ended lazy `ChoiceTape` generator stream with live mid-stream `--watch-cartridge` hot-reload
-//! into immutable per-epoch time-capsule directories (`epochs/epoch_NNNN_<sha8>/`, `Brick 2B5`).
+//! into immutable per-epoch time-capsule directories (`epochs/epoch_NNNN_<sha8>/`, `Brick 2B5` / `2C4`).
 
-use crate::nursery_cmd::category::INDEPENDENT_AUTHOR_RENDERER_ID;
+use crate::nursery_cmd::category::IndependentAuthorRenderer;
 use anyhow::{Context, Result};
 use portia_nursery::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind,
-    CategoryPartition, DiscourseTwinRecipe, LatentRootId, ReductionTwinRecipe, TwinOutcomeClass,
-    TwinPair, TwinPairVerdict,
+    CategoryPartition, CategoryWorldSpec, ChoiceTape, DiscourseTwinRecipe, LatentRootId,
+    PrimaryCategoryRenderer, ReductionTwinRecipe, RenderedTwinPrompts, TwinOutcomeClass, TwinPair,
+    TwinPairVerdict, WorldRenderer,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const EPOCH_MANIFEST_SCHEMA_VERSION: &str = "portia-category-epoch-v1";
+const MAX_CACHED_STREAM_PAIRS: usize = 256;
 
 /// Configuration for open-ended streaming evaluation with live cartridge hot-reload (`0` GPU model reload).
 #[derive(Debug, Clone)]
@@ -32,13 +34,15 @@ pub struct EpochStreamConfig {
 }
 
 /// Summary of immediate parent-epoch anchor seed replays (`FAIL -> PASS` & regression check) on epoch bump.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochAnchorDeltaSummary {
     pub replayed_anchors: usize,
     pub fail_to_pass: usize,
     pub pass_to_fail_regressions: usize,
     pub pass_to_pass: usize,
     pub fail_to_fail: usize,
+    #[serde(default)]
+    pub censored_or_unscored_count: usize,
 }
 
 /// Persisted inside `<run_dir>/epochs/epoch_NNNN_<sha8>/epoch_manifest.json` alongside `cartridge_snapshot.json`.
@@ -53,6 +57,10 @@ pub struct EpochManifest {
     pub git_sha: Option<String>,
     pub parent_epoch_index: Option<usize>,
     pub started_at_utc: String,
+    #[serde(default)]
+    pub anchor_delta: Option<EpochAnchorDeltaSummary>,
+    #[serde(default)]
+    pub censored_or_unscored_count: usize,
 }
 
 /// Appended unbuffered to `<run_dir>/stream_index.jsonl` on each epoch transition / completion.
@@ -64,6 +72,49 @@ pub struct EpochTransitionRecord {
     pub anchor_delta: Option<EpochAnchorDeltaSummary>,
     pub fresh_twins_evaluated: usize,
     pub fresh_both_correct: usize,
+    #[serde(default)]
+    pub censored_or_unscored_count: usize,
+}
+
+/// Optional per-side token trajectory captured by a live worker so `<epoch_dir>/failures.jsonl`
+/// supports direct `branch_tree_xray.py` replay without re-running generation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwinSideTokenIds {
+    #[serde(default)]
+    pub prompt_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub emitted_token_ids: Vec<u32>,
+}
+
+/// Persisted as `1` JSONL row per failed `TwinPair` inside `<epoch_dir>/failures.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamedTwinFailureRecord {
+    pub epoch_index: usize,
+    pub pair_idx: usize,
+    pub pair_id: String,
+    pub seed: u64,
+    pub partition: CategoryPartition,
+    pub domain: CategoryDomainKind,
+    pub renderer_id: String,
+    pub held_constant_digest: String,
+    pub outcome_class: TwinOutcomeClass,
+    pub failed_side: String,
+    pub user_prompt: String,
+    #[serde(default)]
+    pub prompt_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub emitted_token_ids: Vec<u32>,
+    pub left_user_prompt: String,
+    #[serde(default)]
+    pub left_prompt_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub left_emitted_token_ids: Vec<u32>,
+    pub right_user_prompt: String,
+    #[serde(default)]
+    pub right_prompt_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub right_emitted_token_ids: Vec<u32>,
+    pub verdict: TwinPairVerdict,
 }
 
 /// Trait abstracting warm-worker twin evaluation & millisecond `mount_banks` hot-swap so offline
@@ -73,6 +124,270 @@ pub trait LiveTwinEpochExecutor {
     fn model_family_id(&self) -> &str;
     fn hot_mount_cartridge(&mut self, cartridge_json_path: &Path, expected_sha256: &str) -> Result<()>;
     fn evaluate_twin_seed(&mut self, root_seed: u64, pair_idx: usize) -> Result<(TwinOutcomeClass, TwinPairVerdict)>;
+    fn take_last_twin_token_ids(&mut self) -> Option<(TwinSideTokenIds, TwinSideTokenIds)> {
+        None
+    }
+}
+
+/// Single-pass `TwinPair` cache ensuring each `pair_idx` is synthesized once across `side = 0` (`left`),
+/// `side = 1` (`right`), failure prompt rendering, and parent-epoch anchor replays.
+#[derive(Debug, Default)]
+pub struct TwinPairStreamCache {
+    pairs: BTreeMap<usize, TwinPair>,
+    generated_count: usize,
+}
+
+impl TwinPairStreamCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_generate(&mut self, config: &EpochStreamConfig, pair_idx: usize) -> &TwinPair {
+        if !self.pairs.contains_key(&pair_idx) {
+            if self.pairs.len() >= MAX_CACHED_STREAM_PAIRS {
+                let _ = self.pairs.pop_first();
+            }
+            let pair = generate_stream_twin_pair(config, pair_idx);
+            self.generated_count += 1;
+            self.pairs.insert(pair_idx, pair);
+        }
+        &self.pairs[&pair_idx]
+    }
+
+    pub fn world_and_tape_for_side(
+        &mut self,
+        config: &EpochStreamConfig,
+        pair_idx: usize,
+        side: usize,
+    ) -> (&CategoryWorldSpec, ChoiceTape) {
+        let pair = self.get_or_generate(config, pair_idx);
+        if side == 0 {
+            (&pair.left, pair.left_tape.reset_for_replay())
+        } else {
+            (&pair.right, pair.right_tape.reset_for_replay())
+        }
+    }
+
+    #[must_use]
+    pub const fn generated_pair_count(&self) -> usize {
+        self.generated_count
+    }
+}
+
+/// Resumable `<run_dir>` stream driver scanning existing `epochs/epoch_NNNN_*` directories and
+/// opening `stream_index.jsonl` strictly in non-truncating append mode.
+pub struct EpochStreamDriver {
+    config: EpochStreamConfig,
+    git_sha: Option<String>,
+    stream_index_file: File,
+    next_epoch_index: usize,
+    resume_parent_epoch_index: Option<usize>,
+    resume_parent_anchors: Vec<(usize, TwinOutcomeClass)>,
+    start_pair_idx: usize,
+    pair_cache: TwinPairStreamCache,
+}
+
+impl EpochStreamDriver {
+    pub fn new(config: EpochStreamConfig) -> Result<Self> {
+        let epochs_dir = config.run_dir.join("epochs");
+        fs::create_dir_all(&epochs_dir)
+            .with_context(|| format!("failed to create {}", epochs_dir.display()))?;
+        let resume = scan_existing_epochs(&epochs_dir)?;
+        let git_sha = resolve_head_git_sha(&config.run_dir);
+        let stream_index_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(config.run_dir.join("stream_index.jsonl"))
+            .with_context(|| {
+                format!(
+                    "failed to open {}/stream_index.jsonl in append mode",
+                    config.run_dir.display()
+                )
+            })?;
+
+        Ok(Self {
+            config,
+            git_sha,
+            stream_index_file,
+            next_epoch_index: resume.next_epoch_index,
+            resume_parent_epoch_index: resume.parent_epoch_index,
+            resume_parent_anchors: resume.parent_anchors,
+            start_pair_idx: resume.next_pair_idx,
+            pair_cache: TwinPairStreamCache::new(),
+        })
+    }
+
+    #[must_use]
+    pub const fn next_epoch_index(&self) -> usize {
+        self.next_epoch_index
+    }
+
+    #[must_use]
+    pub const fn pair_cache(&self) -> &TwinPairStreamCache {
+        &self.pair_cache
+    }
+
+    pub fn run<E: LiveTwinEpochExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<Vec<EpochTransitionRecord>> {
+        let initial_payload = match self.config.watch_cartridge.as_deref() {
+            Some(path) => Some(read_sha256(path)?),
+            None => None,
+        };
+        let mut epoch_index = self.next_epoch_index;
+        let mut active = open_epoch(
+            &self.config,
+            executor,
+            epoch_index,
+            self.resume_parent_epoch_index,
+            &self.resume_parent_anchors,
+            initial_payload,
+            self.git_sha.clone(),
+        )?;
+
+        let renderer_id = active_renderer_id(self.config.use_independent_renderer);
+        let mut transitions = Vec::new();
+
+        for step in 0usize.. {
+            if self.config.max_items.is_some_and(|limit| step >= limit) {
+                break;
+            }
+            let pair_idx = self.start_pair_idx + step;
+
+            if step > 0 {
+                if let Some(ref watch_path) = self.config.watch_cartridge {
+                    let (bytes, sha256) = read_sha256(watch_path)?;
+                    if active.cartridge_sha256.as_deref() != Some(sha256.as_str()) {
+                        let prev_idx = active.epoch_index;
+                        let (rec, parent_anchors) = active.seal_and_into_transition_record()?;
+                        append_jsonl_unbuffered(&mut self.stream_index_file, &rec, "stream_index")?;
+                        transitions.push(rec);
+
+                        epoch_index += 1;
+                        active = open_epoch(
+                            &self.config,
+                            executor,
+                            epoch_index,
+                            Some(prev_idx),
+                            &parent_anchors,
+                            Some((bytes, sha256)),
+                            self.git_sha.clone(),
+                        )?;
+                    }
+                }
+            }
+
+            let (pair_id, domain, held_constant_digest, rendered_for_failure) = {
+                let twin = self.pair_cache.get_or_generate(&self.config, pair_idx);
+                (
+                    twin.pair_id.clone(),
+                    twin.root_id.domain,
+                    hex::encode(twin.held_constant_digest),
+                    twin.clone(),
+                )
+            };
+
+            let (outcome_class, verdict) =
+                executor.evaluate_twin_seed(self.config.seed, pair_idx)?;
+            let captured_tokens = executor.take_last_twin_token_ids();
+
+            active.fresh_twins_evaluated += 1;
+            match outcome_class {
+                TwinOutcomeClass::BothCorrect => {
+                    active.fresh_both_correct += 1;
+                }
+                TwinOutcomeClass::CensoredOrUnscored => {
+                    active.censored_or_unscored_count += 1;
+                }
+                TwinOutcomeClass::LeftOnlyCorrect
+                | TwinOutcomeClass::RightOnlyCorrect
+                | TwinOutcomeClass::WrongDirectionBothFlipped
+                | TwinOutcomeClass::BothFailedOther => {}
+            }
+            active.fresh_outcomes.push((pair_idx, outcome_class));
+
+            let row = StreamedTwinResultRecord {
+                epoch_index: active.epoch_index,
+                pair_idx,
+                seed: self.config.seed,
+                partition: self.config.partition,
+                domain,
+                renderer_id,
+                held_constant_digest: held_constant_digest.clone(),
+                outcome_class,
+                verdict: verdict.clone(),
+            };
+            append_jsonl_unbuffered(&mut active.results_file, &row, "results")?;
+
+            if !matches!(
+                outcome_class,
+                TwinOutcomeClass::BothCorrect | TwinOutcomeClass::CensoredOrUnscored
+            ) {
+                let rendered = render_twin_with_active_renderer(
+                    &rendered_for_failure,
+                    self.config.use_independent_renderer,
+                );
+                let (left_toks, right_toks) = captured_tokens.unwrap_or_default();
+                let left_failed = !verdict.left.is_strict_pass();
+                let (failed_side, user_prompt, prompt_token_ids, emitted_token_ids) = if left_failed
+                {
+                    (
+                        "left",
+                        rendered.left.user_prompt.clone(),
+                        left_toks.prompt_token_ids.clone(),
+                        left_toks.emitted_token_ids.clone(),
+                    )
+                } else {
+                    (
+                        "right",
+                        rendered.right.user_prompt.clone(),
+                        right_toks.prompt_token_ids.clone(),
+                        right_toks.emitted_token_ids.clone(),
+                    )
+                };
+                let failure_row = StreamedTwinFailureRecord {
+                    epoch_index: active.epoch_index,
+                    pair_idx,
+                    pair_id,
+                    seed: self.config.seed,
+                    partition: self.config.partition,
+                    domain,
+                    renderer_id: renderer_id.to_owned(),
+                    held_constant_digest,
+                    outcome_class,
+                    failed_side: failed_side.to_owned(),
+                    user_prompt,
+                    prompt_token_ids,
+                    emitted_token_ids,
+                    left_user_prompt: rendered.left.user_prompt,
+                    left_prompt_token_ids: left_toks.prompt_token_ids,
+                    left_emitted_token_ids: left_toks.emitted_token_ids,
+                    right_user_prompt: rendered.right.user_prompt,
+                    right_prompt_token_ids: right_toks.prompt_token_ids,
+                    right_emitted_token_ids: right_toks.emitted_token_ids,
+                    verdict,
+                };
+                append_jsonl_unbuffered(&mut active.failures_file, &failure_row, "failures")?;
+            }
+        }
+
+        let final_epoch_index = active.epoch_index;
+        let (final_rec, final_anchors) = active.seal_and_into_transition_record()?;
+        append_jsonl_unbuffered(&mut self.stream_index_file, &final_rec, "stream_index")?;
+        transitions.push(final_rec);
+
+        self.next_epoch_index = final_epoch_index + 1;
+        self.resume_parent_epoch_index = Some(final_epoch_index);
+        self.resume_parent_anchors = final_anchors;
+        self.start_pair_idx += transitions
+            .iter()
+            .map(|r| r.fresh_twins_evaluated)
+            .sum::<usize>();
+
+        Ok(transitions)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -100,7 +415,28 @@ struct StreamedTwinResultRecord<'a> {
     verdict: TwinPairVerdict,
 }
 
+#[derive(Debug, Deserialize)]
+struct StoredResultMinimal {
+    pair_idx: usize,
+    outcome_class: TwinOutcomeClass,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoredAnchorMinimal {
+    pair_idx: usize,
+    new_outcome: TwinOutcomeClass,
+}
+
+struct ResumeScanState {
+    next_epoch_index: usize,
+    parent_epoch_index: Option<usize>,
+    parent_anchors: Vec<(usize, TwinOutcomeClass)>,
+    next_pair_idx: usize,
+}
+
 struct ActiveEpochCapsule {
+    epoch_dir: PathBuf,
+    manifest: EpochManifest,
     epoch_index: usize,
     epoch_dir_name: String,
     cartridge_sha256: Option<String>,
@@ -109,16 +445,26 @@ struct ActiveEpochCapsule {
     failures_file: File,
     fresh_twins_evaluated: usize,
     fresh_both_correct: usize,
+    censored_or_unscored_count: usize,
     fresh_outcomes: Vec<(usize, TwinOutcomeClass)>,
     replayed_outcomes: Vec<(usize, TwinOutcomeClass)>,
 }
 
 impl ActiveEpochCapsule {
-    fn into_transition_record_and_anchors(
-        self,
-    ) -> (EpochTransitionRecord, Vec<(usize, TwinOutcomeClass)>) {
+    fn seal_and_into_transition_record(
+        mut self,
+    ) -> Result<(EpochTransitionRecord, Vec<(usize, TwinOutcomeClass)>)> {
+        let total_censored = self.censored_or_unscored_count
+            + self
+                .anchor_delta
+                .as_ref()
+                .map_or(0, |d| d.censored_or_unscored_count);
+        self.manifest.censored_or_unscored_count = total_censored;
+        write_epoch_manifest_atomic(&self.epoch_dir, &self.manifest)?;
+
         let mut seen = BTreeSet::new();
-        let mut anchors = Vec::with_capacity(self.fresh_outcomes.len() + self.replayed_outcomes.len());
+        let mut anchors =
+            Vec::with_capacity(self.fresh_outcomes.len() + self.replayed_outcomes.len());
         for (pair_idx, outcome) in self
             .fresh_outcomes
             .into_iter()
@@ -135,17 +481,51 @@ impl ActiveEpochCapsule {
             anchor_delta: self.anchor_delta,
             fresh_twins_evaluated: self.fresh_twins_evaluated,
             fresh_both_correct: self.fresh_both_correct,
+            censored_or_unscored_count: self.censored_or_unscored_count,
         };
-        (rec, anchors)
+        Ok((rec, anchors))
     }
 }
 
-fn lazy_twin(config: &EpochStreamConfig, pair_idx: usize) -> TwinPair {
-    let domain = config.domain.unwrap_or(if pair_idx.is_multiple_of(2) {
-        CategoryDomainKind::Discourse
+/// Canonical renderer ID resolved directly from the active `WorldRenderer` implementation.
+#[must_use]
+pub fn active_renderer_id(use_independent_renderer: bool) -> &'static str {
+    if use_independent_renderer {
+        IndependentAuthorRenderer.renderer_id()
     } else {
-        CategoryDomainKind::Reduction
-    });
+        PrimaryCategoryRenderer.renderer_id()
+    }
+}
+
+fn render_twin_with_active_renderer(
+    pair: &TwinPair,
+    use_independent_renderer: bool,
+) -> RenderedTwinPrompts {
+    let mut left_tape = pair.left_tape.reset_for_replay();
+    let mut right_tape = pair.right_tape.reset_for_replay();
+    if use_independent_renderer {
+        IndependentAuthorRenderer.render_twin(pair, &mut left_tape, &mut right_tape)
+    } else {
+        PrimaryCategoryRenderer.render_twin(pair, &mut left_tape, &mut right_tape)
+    }
+}
+
+/// Synthesize a single `TwinPair` for `pair_idx`, stepping `domain = pair_idx % 2` and
+/// `recipe_idx = (pair_idx / 2) % N` when `config.domain` is `None` so `12` consecutive pairs
+/// (`24` worlds) visit all `6` `DiscourseTwinRecipe`s and all `6` `ReductionTwinRecipe`s uniformly.
+#[must_use]
+pub fn generate_stream_twin_pair(config: &EpochStreamConfig, pair_idx: usize) -> TwinPair {
+    let (domain, recipe_step) = match config.domain {
+        Some(fixed_domain) => (fixed_domain, pair_idx),
+        None => (
+            if pair_idx.is_multiple_of(2) {
+                CategoryDomainKind::Discourse
+            } else {
+                CategoryDomainKind::Reduction
+            },
+            pair_idx / 2,
+        ),
+    };
     let root_id = LatentRootId {
         partition: config.partition,
         domain,
@@ -154,14 +534,95 @@ fn lazy_twin(config: &EpochStreamConfig, pair_idx: usize) -> TwinPair {
     };
     match domain {
         CategoryDomainKind::Discourse => {
-            let recipe = DiscourseTwinRecipe::ALL[pair_idx % DiscourseTwinRecipe::ALL.len()];
+            let recipe = DiscourseTwinRecipe::ALL[recipe_step % DiscourseTwinRecipe::ALL.len()];
             generate_discourse_twin_pair(root_id, recipe)
         }
         CategoryDomainKind::Reduction => {
-            let recipe = ReductionTwinRecipe::ALL[pair_idx % ReductionTwinRecipe::ALL.len()];
+            let recipe = ReductionTwinRecipe::ALL[recipe_step % ReductionTwinRecipe::ALL.len()];
             generate_reduction_twin_pair(root_id, recipe)
         }
     }
+}
+
+fn parse_epoch_dir_index(dir_name: &str) -> Option<usize> {
+    let rest = dir_name.strip_prefix("epoch_")?;
+    let digits = rest.split('_').next()?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
+fn scan_existing_epochs(epochs_dir: &Path) -> Result<ResumeScanState> {
+    let mut epoch_dirs: Vec<(usize, PathBuf)> = Vec::new();
+    if epochs_dir.is_dir() {
+        for entry in fs::read_dir(epochs_dir)
+            .with_context(|| format!("failed reading {}", epochs_dir.display()))?
+        {
+            let entry = entry?;
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if let Some(idx) = parse_epoch_dir_index(name_str) {
+                epoch_dirs.push((idx, entry.path()));
+            }
+        }
+    }
+    epoch_dirs.sort_by_key(|(idx, _)| *idx);
+
+    let Some((max_idx, latest_dir)) = epoch_dirs.last().cloned() else {
+        return Ok(ResumeScanState {
+            next_epoch_index: 0,
+            parent_epoch_index: None,
+            parent_anchors: Vec::new(),
+            next_pair_idx: 0,
+        });
+    };
+
+    let mut max_seen_pair_idx: Option<usize> = None;
+    for (_, dir_path) in &epoch_dirs {
+        let res_path = dir_path.join("results.jsonl");
+        if let Ok(f) = File::open(&res_path) {
+            for line in BufReader::new(f).lines().map_while(Result::ok) {
+                if let Ok(rec) = serde_json::from_str::<StoredResultMinimal>(&line) {
+                    max_seen_pair_idx =
+                        Some(max_seen_pair_idx.map_or(rec.pair_idx, |m| m.max(rec.pair_idx)));
+                }
+            }
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut parent_anchors = Vec::new();
+    if let Ok(f) = File::open(latest_dir.join("results.jsonl")) {
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if let Ok(rec) = serde_json::from_str::<StoredResultMinimal>(&line) {
+                if seen.insert(rec.pair_idx) {
+                    parent_anchors.push((rec.pair_idx, rec.outcome_class));
+                }
+            }
+        }
+    }
+    if let Ok(f) = File::open(latest_dir.join("anchor_replay.jsonl")) {
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if let Ok(rec) = serde_json::from_str::<StoredAnchorMinimal>(&line) {
+                if seen.insert(rec.pair_idx) {
+                    parent_anchors.push((rec.pair_idx, rec.new_outcome));
+                }
+            }
+        }
+    }
+
+    Ok(ResumeScanState {
+        next_epoch_index: max_idx + 1,
+        parent_epoch_index: Some(max_idx),
+        parent_anchors,
+        next_pair_idx: max_seen_pair_idx.map_or(0, |m| m + 1),
+    })
 }
 
 fn read_sha256(path: &Path) -> Result<(Vec<u8>, String)> {
@@ -221,6 +682,32 @@ fn append_jsonl_unbuffered<T: Serialize>(file: &mut File, record: &T, label: &st
     Ok(())
 }
 
+fn write_epoch_manifest_atomic(epoch_dir: &Path, manifest: &EpochManifest) -> Result<()> {
+    let manifest_path = epoch_dir.join("epoch_manifest.json");
+    let tmp_path = epoch_dir.join(format!(
+        ".epoch_manifest.json.tmp.{}",
+        std::process::id()
+    ));
+    let manifest_bytes = serde_json::to_vec_pretty(manifest)?;
+    let mut manifest_file = File::create(&tmp_path)
+        .with_context(|| format!("failed to create {}", tmp_path.display()))?;
+    manifest_file
+        .write_all(&manifest_bytes)
+        .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+    manifest_file
+        .sync_all()
+        .with_context(|| format!("failed to fsync {}", tmp_path.display()))?;
+    drop(manifest_file);
+    fs::rename(&tmp_path, &manifest_path).with_context(|| {
+        format!(
+            "failed to persist {} -> {}",
+            tmp_path.display(),
+            manifest_path.display()
+        )
+    })?;
+    Ok(())
+}
+
 fn flip_current(run_dir: &Path, epoch_dir_name: &str, epoch_index: usize) -> Result<()> {
     let rel_target = Path::new("epochs").join(epoch_dir_name);
     let tmp_link = run_dir.join(format!(".current.tmp.{}.{epoch_index}", std::process::id()));
@@ -250,12 +737,22 @@ fn select_balanced_parent_anchors(
     let failed: Vec<(usize, TwinOutcomeClass)> = parent_anchors
         .iter()
         .copied()
-        .filter(|(_, c)| *c != TwinOutcomeClass::BothCorrect)
+        .filter(|(_, c)| {
+            !matches!(
+                *c,
+                TwinOutcomeClass::BothCorrect | TwinOutcomeClass::CensoredOrUnscored
+            )
+        })
         .collect();
     let passed: Vec<(usize, TwinOutcomeClass)> = parent_anchors
         .iter()
         .copied()
         .filter(|(_, c)| *c == TwinOutcomeClass::BothCorrect)
+        .collect();
+    let censored: Vec<(usize, TwinOutcomeClass)> = parent_anchors
+        .iter()
+        .copied()
+        .filter(|(_, c)| *c == TwinOutcomeClass::CensoredOrUnscored)
         .collect();
 
     let fail_quota = budget.div_ceil(2);
@@ -276,6 +773,11 @@ fn select_balanced_parent_anchors(
     if rem > 0 && take_pass < passed.len() {
         let extra = rem.min(passed.len() - take_pass);
         chosen.extend_from_slice(&passed[take_pass..take_pass + extra]);
+        rem -= extra;
+    }
+    if rem > 0 && !censored.is_empty() {
+        let extra = rem.min(censored.len());
+        chosen.extend_from_slice(&censored[..extra]);
     }
     chosen.sort_by_key(|(pair_idx, _)| *pair_idx);
     chosen
@@ -297,29 +799,38 @@ fn replay_anchors<E: LiveTwinEpochExecutor>(
         pass_to_fail_regressions: 0,
         pass_to_pass: 0,
         fail_to_fail: 0,
+        censored_or_unscored_count: 0,
     };
     let mut replayed_outcomes = Vec::with_capacity(selected.len());
 
     for (pair_idx, parent_outcome) in selected {
         let (new_outcome, verdict) = executor.evaluate_twin_seed(seed, pair_idx)?;
-        let was_pass = parent_outcome == TwinOutcomeClass::BothCorrect;
-        let now_pass = new_outcome == TwinOutcomeClass::BothCorrect;
-        let transition = match (was_pass, now_pass) {
-            (false, true) => {
-                summary.fail_to_pass += 1;
-                "fail_to_pass"
-            }
-            (true, false) => {
-                summary.pass_to_fail_regressions += 1;
-                "pass_to_fail"
-            }
-            (true, true) => {
-                summary.pass_to_pass += 1;
-                "pass_to_pass"
-            }
-            (false, false) => {
-                summary.fail_to_fail += 1;
-                "fail_to_fail"
+        let _ = executor.take_last_twin_token_ids();
+        let transition = if parent_outcome == TwinOutcomeClass::CensoredOrUnscored
+            || new_outcome == TwinOutcomeClass::CensoredOrUnscored
+        {
+            summary.censored_or_unscored_count += 1;
+            "censored_or_unscored"
+        } else {
+            let was_pass = parent_outcome == TwinOutcomeClass::BothCorrect;
+            let now_pass = new_outcome == TwinOutcomeClass::BothCorrect;
+            match (was_pass, now_pass) {
+                (false, true) => {
+                    summary.fail_to_pass += 1;
+                    "fail_to_pass"
+                }
+                (true, false) => {
+                    summary.pass_to_fail_regressions += 1;
+                    "pass_to_fail"
+                }
+                (true, true) => {
+                    summary.pass_to_pass += 1;
+                    "pass_to_pass"
+                }
+                (false, false) => {
+                    summary.fail_to_fail += 1;
+                    "fail_to_fail"
+                }
             }
         };
         let row = AnchorReplayRecord {
@@ -367,70 +878,82 @@ fn open_epoch<E: LiveTwinEpochExecutor>(
     fs::create_dir_all(epoch_dir.join("xrays"))
         .with_context(|| format!("failed to create {}/xrays", epoch_dir.display()))?;
 
-    if let (Some(bytes), Some(ref sha)) = (snapshot_bytes, &cartridge_sha256) {
-        let snapshot_path = epoch_dir.join("cartridge_snapshot.json");
-        let mut snap_file = File::create(&snapshot_path)
-            .with_context(|| format!("failed to create {}", snapshot_path.display()))?;
-        snap_file
-            .write_all(&bytes)
-            .with_context(|| format!("failed to write {}", snapshot_path.display()))?;
-        snap_file
-            .sync_all()
-            .with_context(|| format!("failed to fsync {}", snapshot_path.display()))?;
-        executor.hot_mount_cartridge(&snapshot_path, sha)?;
-    }
+    let init_res = (|| -> Result<ActiveEpochCapsule> {
+        if let (Some(bytes), Some(ref sha)) = (snapshot_bytes, &cartridge_sha256) {
+            let snapshot_path = epoch_dir.join("cartridge_snapshot.json");
+            let mut snap_file = File::create(&snapshot_path)
+                .with_context(|| format!("failed to create {}", snapshot_path.display()))?;
+            snap_file
+                .write_all(&bytes)
+                .with_context(|| format!("failed to write {}", snapshot_path.display()))?;
+            snap_file
+                .sync_all()
+                .with_context(|| format!("failed to fsync {}", snapshot_path.display()))?;
+            executor.hot_mount_cartridge(&snapshot_path, sha)?;
+        }
 
-    let manifest = EpochManifest {
-        schema_version: EPOCH_MANIFEST_SCHEMA_VERSION.to_owned(),
-        epoch_index,
-        epoch_dir_name: epoch_dir_name.clone(),
-        cartridge_sha256: cartridge_sha256.clone(),
-        lowered_plan_sha256,
-        model_compatibility_family: executor.model_family_id().to_owned(),
-        git_sha,
-        parent_epoch_index,
-        started_at_utc: format_now_utc_rfc3339(),
-    };
-    let manifest_path = epoch_dir.join("epoch_manifest.json");
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-    let mut manifest_file = File::create(&manifest_path)
-        .with_context(|| format!("failed to create {}", manifest_path.display()))?;
-    manifest_file.write_all(&manifest_bytes)?;
-    manifest_file.sync_all()?;
+        let mut anchor_file = File::create(epoch_dir.join("anchor_replay.jsonl"))?;
+        let results_file = File::create(epoch_dir.join("results.jsonl"))?;
+        let failures_file = File::create(epoch_dir.join("failures.jsonl"))?;
 
-    let mut anchor_file = File::create(epoch_dir.join("anchor_replay.jsonl"))?;
-    let results_file = File::create(epoch_dir.join("results.jsonl"))?;
-    let failures_file = File::create(epoch_dir.join("failures.jsonl"))?;
+        let (anchor_delta, replayed_outcomes) = if let Some(parent_idx) = parent_epoch_index {
+            let (summary, replayed) = replay_anchors(
+                executor,
+                config.seed,
+                epoch_index,
+                parent_idx,
+                parent_anchors,
+                config.max_anchor_replays_per_epoch,
+                &mut anchor_file,
+            )?;
+            (Some(summary), replayed)
+        } else {
+            (None, Vec::new())
+        };
 
-    flip_current(&config.run_dir, &epoch_dir_name, epoch_index)?;
-
-    let (anchor_delta, replayed_outcomes) = if let Some(parent_idx) = parent_epoch_index {
-        let (summary, replayed) = replay_anchors(
-            executor,
-            config.seed,
+        let anchor_censored = anchor_delta
+            .as_ref()
+            .map_or(0, |d| d.censored_or_unscored_count);
+        let manifest = EpochManifest {
+            schema_version: EPOCH_MANIFEST_SCHEMA_VERSION.to_owned(),
             epoch_index,
-            parent_idx,
-            parent_anchors,
-            config.max_anchor_replays_per_epoch,
-            &mut anchor_file,
-        )?;
-        (Some(summary), replayed)
-    } else {
-        (None, Vec::new())
-    };
+            epoch_dir_name: epoch_dir_name.clone(),
+            cartridge_sha256: cartridge_sha256.clone(),
+            lowered_plan_sha256,
+            model_compatibility_family: executor.model_family_id().to_owned(),
+            git_sha,
+            parent_epoch_index,
+            started_at_utc: format_now_utc_rfc3339(),
+            anchor_delta: anchor_delta.clone(),
+            censored_or_unscored_count: anchor_censored,
+        };
+        write_epoch_manifest_atomic(&epoch_dir, &manifest)?;
 
-    Ok(ActiveEpochCapsule {
-        epoch_index,
-        epoch_dir_name,
-        cartridge_sha256,
-        anchor_delta,
-        results_file,
-        failures_file,
-        fresh_twins_evaluated: 0,
-        fresh_both_correct: 0,
-        fresh_outcomes: Vec::new(),
-        replayed_outcomes,
-    })
+        // Flip `<run_dir>/current` strictly AFTER `hot_mount_cartridge`, `replay_anchors`, and
+        // `epoch_manifest.json` succeed so `current` never targets a failed or half-initialized epoch.
+        flip_current(&config.run_dir, &epoch_dir_name, epoch_index)?;
+
+        Ok(ActiveEpochCapsule {
+            epoch_dir: epoch_dir.clone(),
+            manifest,
+            epoch_index,
+            epoch_dir_name,
+            cartridge_sha256,
+            anchor_delta,
+            results_file,
+            failures_file,
+            fresh_twins_evaluated: 0,
+            fresh_both_correct: 0,
+            censored_or_unscored_count: 0,
+            fresh_outcomes: Vec::new(),
+            replayed_outcomes,
+        })
+    })();
+
+    if init_res.is_err() {
+        let _ = fs::remove_dir_all(&epoch_dir);
+    }
+    init_res
 }
 
 /// Stream lazy generated `TwinPair`s (`0, 1, 2, ...` up to optional `max_items`), polling
@@ -441,108 +964,18 @@ pub fn run_unbounded_category_epoch_stream<E: LiveTwinEpochExecutor>(
     config: &EpochStreamConfig,
     executor: &mut E,
 ) -> Result<Vec<EpochTransitionRecord>> {
-    fs::create_dir_all(config.run_dir.join("epochs"))
-        .with_context(|| format!("failed to create {}/epochs", config.run_dir.display()))?;
-    let git_sha = resolve_head_git_sha(&config.run_dir);
-    let mut stream_index_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(config.run_dir.join("stream_index.jsonl"))
-        .with_context(|| {
-            format!(
-                "failed to open {}/stream_index.jsonl",
-                config.run_dir.display()
-            )
-        })?;
-
-    let initial_payload = match config.watch_cartridge.as_deref() {
-        Some(path) => Some(read_sha256(path)?),
-        None => None,
-    };
-    let mut epoch_index = 0usize;
-    let mut active = open_epoch(
-        config,
-        executor,
-        epoch_index,
-        None,
-        &[],
-        initial_payload,
-        git_sha.clone(),
-    )?;
-
-    let renderer_id = if config.use_independent_renderer {
-        INDEPENDENT_AUTHOR_RENDERER_ID
-    } else {
-        "w4a-primary"
-    };
-    let mut transitions = Vec::new();
-
-    for pair_idx in 0usize.. {
-        if config.max_items.is_some_and(|limit| pair_idx >= limit) {
-            break;
-        }
-        if pair_idx > 0 {
-            if let Some(ref watch_path) = config.watch_cartridge {
-                let (bytes, sha256) = read_sha256(watch_path)?;
-                if active.cartridge_sha256.as_deref() != Some(sha256.as_str()) {
-                    let prev_idx = active.epoch_index;
-                    let (rec, parent_anchors) = active.into_transition_record_and_anchors();
-                    append_jsonl_unbuffered(&mut stream_index_file, &rec, "stream_index")?;
-                    transitions.push(rec);
-
-                    epoch_index += 1;
-                    active = open_epoch(
-                        config,
-                        executor,
-                        epoch_index,
-                        Some(prev_idx),
-                        &parent_anchors,
-                        Some((bytes, sha256)),
-                        git_sha.clone(),
-                    )?;
-                }
-            }
-        }
-
-        let twin = lazy_twin(config, pair_idx);
-        let (outcome_class, verdict) = executor.evaluate_twin_seed(config.seed, pair_idx)?;
-        active.fresh_twins_evaluated += 1;
-        if outcome_class == TwinOutcomeClass::BothCorrect {
-            active.fresh_both_correct += 1;
-        }
-        active.fresh_outcomes.push((pair_idx, outcome_class));
-
-        let row = StreamedTwinResultRecord {
-            epoch_index: active.epoch_index,
-            pair_idx,
-            seed: config.seed,
-            partition: config.partition,
-            domain: twin.root_id.domain,
-            renderer_id,
-            held_constant_digest: hex::encode(twin.held_constant_digest),
-            outcome_class,
-            verdict,
-        };
-        append_jsonl_unbuffered(&mut active.results_file, &row, "results")?;
-        if outcome_class != TwinOutcomeClass::BothCorrect {
-            append_jsonl_unbuffered(&mut active.failures_file, &row, "failures")?;
-        }
-    }
-
-    let (final_rec, _) = active.into_transition_record_and_anchors();
-    append_jsonl_unbuffered(&mut stream_index_file, &final_rec, "stream_index")?;
-    transitions.push(final_rec);
-
-    Ok(transitions)
+    let mut driver = EpochStreamDriver::new(config.clone())?;
+    driver.run(executor)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nursery_cmd::category::INDEPENDENT_AUTHOR_RENDERER_ID;
     use portia_nursery::category::{
-        CategoryVerdict, ContentVerdict, ContractVerdict, ExpectedRoute, ObservedRoute,
-        RouteVerdict, Scoreability, TerminationVerdict,
+        CategoryVerdict, ContentVerdict, ContractVerdict, DiscourseTwinKind, ExpectedRoute,
+        ObservedRoute, ReductionTwinKind, RouteVerdict, Scoreability, TerminationVerdict,
+        TwinMorphism,
     };
 
     fn dummy_verdict(pass_left: bool, pass_right: bool) -> (TwinOutcomeClass, TwinPairVerdict) {
@@ -578,10 +1011,35 @@ mod tests {
         )
     }
 
+    fn unscored_verdict() -> (TwinOutcomeClass, TwinPairVerdict) {
+        let mk_open = || CategoryVerdict {
+            scoreability: Scoreability::UnscoredOpenRoute,
+            route: RouteVerdict::Matched {
+                route: ExpectedRoute::OpenNaturalCoT,
+            },
+            content: ContentVerdict::UnscoredOpen,
+            contract: ContractVerdict::NotApplicable,
+            termination: TerminationVerdict::CleanStop,
+        };
+        (
+            TwinOutcomeClass::CensoredOrUnscored,
+            TwinPairVerdict {
+                left: mk_open(),
+                right: mk_open(),
+                outcome_class: TwinOutcomeClass::CensoredOrUnscored,
+            },
+        )
+    }
+
     struct MockSwapExecutor {
+        run_dir: PathBuf,
         watch_path: Option<PathBuf>,
         mounted_epoch: usize,
         mounted_snapshots: Vec<(PathBuf, String)>,
+        fail_mount_on_call: Option<usize>,
+        last_tokens: Option<(TwinSideTokenIds, TwinSideTokenIds)>,
+        seen_current_during_mount_or_replay: Vec<Option<PathBuf>>,
+        fresh_seen: BTreeSet<usize>,
     }
 
     impl LiveTwinEpochExecutor for MockSwapExecutor {
@@ -594,6 +1052,11 @@ mod tests {
             cartridge_json_path: &Path,
             expected_sha256: &str,
         ) -> Result<()> {
+            self.seen_current_during_mount_or_replay
+                .push(fs::read_link(self.run_dir.join("current")).ok());
+            if self.fail_mount_on_call == Some(self.mounted_snapshots.len()) {
+                anyhow::bail!("simulated hot_mount_cartridge failure");
+            }
             let disk_bytes = fs::read(cartridge_json_path)?;
             assert_eq!(hex::encode(Sha256::digest(&disk_bytes)), expected_sha256);
             self.mounted_snapshots
@@ -607,35 +1070,140 @@ mod tests {
             _root_seed: u64,
             pair_idx: usize,
         ) -> Result<(TwinOutcomeClass, TwinPairVerdict)> {
-            // Epoch 0 fails even pairs; Epoch 1 fixes pair 0; Epoch 2 fixes all pairs.
-            let res = match self.mounted_epoch {
-                0 => dummy_verdict(!pair_idx.is_multiple_of(2), true),
-                1 => dummy_verdict(pair_idx == 0 || !pair_idx.is_multiple_of(2), true),
-                _ => dummy_verdict(true, true),
+            let is_fresh = self.fresh_seen.insert(pair_idx);
+            if !is_fresh {
+                // Anchor replay: `<run_dir>/current` must still point to parent epoch!
+                self.seen_current_during_mount_or_replay
+                    .push(fs::read_link(self.run_dir.join("current")).ok());
+            }
+            self.last_tokens = Some((
+                TwinSideTokenIds {
+                    prompt_token_ids: vec![10, 20, pair_idx as u32],
+                    emitted_token_ids: vec![100, 151_645],
+                },
+                TwinSideTokenIds {
+                    prompt_token_ids: vec![30, 40, pair_idx as u32],
+                    emitted_token_ids: vec![200, 151_645],
+                },
+            ));
+            let res = if pair_idx == 2 {
+                unscored_verdict()
+            } else {
+                match self.mounted_epoch {
+                    0 => dummy_verdict(!pair_idx.is_multiple_of(2), true),
+                    1 => dummy_verdict(pair_idx == 0 || !pair_idx.is_multiple_of(2), true),
+                    _ => dummy_verdict(true, true),
+                }
             };
-            if let Some(ref wp) = self.watch_path {
-                if pair_idx == 1 && self.mounted_epoch == 0 {
-                    fs::write(wp, br#"{"cartridge":"v1","lowered_plan_sha256":"plan1"}"#)?;
-                } else if pair_idx == 3 && self.mounted_epoch == 1 {
-                    fs::write(wp, br#"{"cartridge":"v2","lowered_plan_sha256":"plan2"}"#)?;
+            if is_fresh {
+                if let Some(ref wp) = self.watch_path {
+                    if pair_idx == 2 && self.mounted_epoch == 0 {
+                        fs::write(wp, br#"{"cartridge":"v1","lowered_plan_sha256":"plan1"}"#)?;
+                    } else if pair_idx == 4 && self.mounted_epoch == 1 {
+                        fs::write(wp, br#"{"cartridge":"v2","lowered_plan_sha256":"plan2"}"#)?;
+                    }
                 }
             }
             Ok(res)
         }
+
+        fn take_last_twin_token_ids(&mut self) -> Option<(TwinSideTokenIds, TwinSideTokenIds)> {
+            self.last_tokens.take()
+        }
     }
 
     #[test]
-    fn epoch_stream_handles_stock_and_hot_reload_capsules_with_anchor_replays() {
+    fn twelve_consecutive_pairs_cover_all_twelve_recipes_and_cache_single_pass() {
+        let cfg = EpochStreamConfig {
+            run_dir: PathBuf::from("/tmp/unused"),
+            seed: 2026,
+            partition: CategoryPartition::InternalFresh,
+            domain: None,
+            use_independent_renderer: true,
+            max_items: Some(12),
+            watch_cartridge: None,
+            max_anchor_replays_per_epoch: 4,
+        };
+        let mut cache = TwinPairStreamCache::new();
+        let mut disc_kinds = BTreeSet::new();
+        let mut red_kinds = BTreeSet::new();
+
+        for pair_idx in 0..12usize {
+            let left_domain = cache
+                .world_and_tape_for_side(&cfg, pair_idx, 0)
+                .0
+                .root_id()
+                .domain;
+            let right_domain = cache
+                .world_and_tape_for_side(&cfg, pair_idx, 1)
+                .0
+                .root_id()
+                .domain;
+            assert_eq!(left_domain, right_domain);
+            let pair = cache.get_or_generate(&cfg, pair_idx);
+            match &pair.morphism {
+                TwinMorphism::Discourse(kind) => {
+                    let tag = match kind {
+                        DiscourseTwinKind::ScopeFlip {
+                            left_scope,
+                            right_scope,
+                            left_disposition,
+                            right_disposition,
+                            ..
+                        } => format!(
+                            "scope:{left_scope:?}/{left_disposition:?}->{right_scope:?}/{right_disposition:?}"
+                        ),
+                        DiscourseTwinKind::GenreFlip { .. } => "genre_flip".to_owned(),
+                        DiscourseTwinKind::CompletionBoundaryFlip { .. } => {
+                            "completion_boundary_flip".to_owned()
+                        }
+                        DiscourseTwinKind::ContractSatisfiabilityFlip { .. } => {
+                            "contract_satisfiability_flip".to_owned()
+                        }
+                    };
+                    disc_kinds.insert(tag);
+                }
+                TwinMorphism::Reduction(kind) => {
+                    let tag = match kind {
+                        ReductionTwinKind::ReducibilityFlip { .. } => "reducibility_flip",
+                        ReductionTwinKind::PremiseDropUnderdetermined { .. } => "premise_drop",
+                        ReductionTwinKind::PremiseConflictInjection { .. } => "premise_conflict",
+                        ReductionTwinKind::ScaleMorphismTwin { .. } => "scale_swap",
+                        ReductionTwinKind::SkinOrShotFlip { .. } => "skin_or_shot_flip",
+                        ReductionTwinKind::IndirectAttributeToggle { .. } => "indirect_toggle",
+                    };
+                    red_kinds.insert(tag);
+                }
+            }
+        }
+        assert_eq!(
+            cache.generated_pair_count(),
+            12,
+            "24 side lookups across 12 pairs must generate each TwinPair once"
+        );
+        assert_eq!(disc_kinds.len(), DiscourseTwinRecipe::ALL.len());
+        assert_eq!(red_kinds.len(), ReductionTwinRecipe::ALL.len());
+        assert_eq!(active_renderer_id(false), "w4a_primary_v1");
+        assert_eq!(active_renderer_id(true), INDEPENDENT_AUTHOR_RENDERER_ID);
+    }
+
+    #[test]
+    fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_tokens() {
         let tmp = tempfile::tempdir().unwrap();
 
-        // 1. Stock (watch_cartridge = None) creates epochs/epoch_0000_stock000 and current symlink:
+        // 1. Stock run + non-truncating resume on the same `<run_dir>`:
         let stock_run = tmp.path().join("stock_run");
         let mut stock_exec = MockSwapExecutor {
+            run_dir: stock_run.clone(),
             watch_path: None,
             mounted_epoch: 0,
             mounted_snapshots: Vec::new(),
+            fail_mount_on_call: None,
+            last_tokens: None,
+            seen_current_during_mount_or_replay: Vec::new(),
+            fresh_seen: BTreeSet::new(),
         };
-        let stock_recs = run_unbounded_category_epoch_stream(
+        let stock_recs_1 = run_unbounded_category_epoch_stream(
             &EpochStreamConfig {
                 run_dir: stock_run.clone(),
                 seed: 7,
@@ -649,26 +1217,56 @@ mod tests {
             &mut stock_exec,
         )
         .unwrap();
-        assert_eq!(stock_recs.len(), 1);
-        assert_eq!(stock_recs[0].epoch_dir_name, "epoch_0000_stock000");
-        assert!(stock_run.join("epochs/epoch_0000_stock000/xrays").is_dir());
-        assert!(!stock_run
-            .join("epochs/epoch_0000_stock000/cartridge_snapshot.json")
-            .exists());
-        assert_eq!(
-            fs::read_link(stock_run.join("current")).unwrap(),
-            PathBuf::from("epochs/epoch_0000_stock000")
-        );
+        assert_eq!(stock_recs_1.len(), 1);
+        assert_eq!(stock_recs_1[0].epoch_dir_name, "epoch_0000_stock000");
 
-        // 2. Watched cartridge hot-reloads across v0 -> v1 -> v2, freezes snapshots, and tallies FAIL->PASS:
+        let stock_recs_2 = run_unbounded_category_epoch_stream(
+            &EpochStreamConfig {
+                run_dir: stock_run.clone(),
+                seed: 7,
+                partition: CategoryPartition::InternalDev,
+                domain: Some(CategoryDomainKind::Discourse),
+                use_independent_renderer: false,
+                max_items: Some(2),
+                watch_cartridge: None,
+                max_anchor_replays_per_epoch: 4,
+            },
+            &mut stock_exec,
+        )
+        .unwrap();
+        assert_eq!(stock_recs_2.len(), 1);
+        assert_eq!(stock_recs_2[0].epoch_index, 1);
+        assert_eq!(stock_recs_2[0].epoch_dir_name, "epoch_0001_stock000");
+
+        let resumed_index: Vec<EpochTransitionRecord> =
+            fs::read_to_string(stock_run.join("stream_index.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+        assert_eq!(
+            resumed_index.len(),
+            2,
+            "resuming on existing run_dir must append to stream_index.jsonl without truncating"
+        );
+        assert_eq!(resumed_index[0].epoch_index, 0);
+        assert_eq!(resumed_index[1].epoch_index, 1);
+
+        // 2. Watched cartridge hot-reload: verify post-replay `current` flip, CensoredOrUnscored
+        //    tallies, and `failures.jsonl` token persistence:
         let watched_path = tmp.path().join("live_cartridge.json");
         let v0_bytes = br#"{"cartridge":"v0","lowered_plan_sha256":"plan0"}"#;
         fs::write(&watched_path, v0_bytes).unwrap();
         let watch_run = tmp.path().join("watch_run");
         let mut watch_exec = MockSwapExecutor {
+            run_dir: watch_run.clone(),
             watch_path: Some(watched_path.clone()),
             mounted_epoch: 0,
             mounted_snapshots: Vec::new(),
+            fail_mount_on_call: None,
+            last_tokens: None,
+            seen_current_during_mount_or_replay: Vec::new(),
+            fresh_seen: BTreeSet::new(),
         };
         let recs = run_unbounded_category_epoch_stream(
             &EpochStreamConfig {
@@ -685,34 +1283,80 @@ mod tests {
         )
         .unwrap();
 
-        // Overwrite watched file after stream completes; frozen snapshots must stay intact!
-        fs::write(&watched_path, b"mutated-after-run").unwrap();
+        // During Epoch 0 mount, `current` did not exist yet; during Epoch 1 mount & anchor replays,
+        // `current` still pointed to Epoch 0 (never flipped prematurely before replay finished!).
+        assert_eq!(watch_exec.seen_current_during_mount_or_replay[0], None);
+        let ep0_rel = Path::new("epochs").join(&recs[0].epoch_dir_name);
+        assert_eq!(
+            watch_exec.seen_current_during_mount_or_replay[1],
+            Some(ep0_rel.clone())
+        );
+        assert_eq!(
+            watch_exec.seen_current_during_mount_or_replay[2],
+            Some(ep0_rel.clone())
+        );
 
         assert_eq!(recs.len(), 3);
-        assert_eq!(
-            fs::read(
+        assert_eq!(recs[0].censored_or_unscored_count, 1);
+        let ep0_manifest: EpochManifest = serde_json::from_slice(
+            &fs::read(
                 watch_run
-                    .join("epochs")
-                    .join(&recs[0].epoch_dir_name)
-                    .join("cartridge_snapshot.json")
+                    .join(&ep0_rel)
+                    .join("epoch_manifest.json"),
             )
             .unwrap(),
-            v0_bytes
-        );
-        assert_eq!(recs[0].anchor_delta, None);
+        )
+        .unwrap();
+        assert_eq!(ep0_manifest.censored_or_unscored_count, 1);
+
+        let ep0_failures: Vec<StreamedTwinFailureRecord> =
+            fs::read_to_string(watch_run.join(&ep0_rel).join("failures.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+        // Epoch 0 evaluated pairs 0 (fail left), 1 (pass), 2 (CensoredOrUnscored -> NOT a binary failure!).
+        assert_eq!(ep0_failures.len(), 1);
+        assert_eq!(ep0_failures[0].pair_idx, 0);
+        assert_eq!(ep0_failures[0].failed_side, "left");
+        assert_eq!(ep0_failures[0].renderer_id, INDEPENDENT_AUTHOR_RENDERER_ID);
+        assert_eq!(ep0_failures[0].prompt_token_ids, vec![10, 20, 0]);
+        assert_eq!(ep0_failures[0].emitted_token_ids, vec![100, 151_645]);
+        assert_eq!(ep0_failures[0].right_prompt_token_ids, vec![30, 40, 0]);
+
         let d1 = recs[1].anchor_delta.as_ref().unwrap();
-        assert_eq!(d1.replayed_anchors, 2);
-        assert_eq!(d1.fail_to_pass, 1);
-        assert_eq!(d1.pass_to_pass, 1);
+        assert_eq!(d1.censored_or_unscored_count, 1);
+        assert_eq!(d1.pass_to_fail_regressions, 0);
+
+        // 3. Failed `hot_mount_cartridge` on resume leaves `<run_dir>/current` intact at Epoch 2:
+        fs::write(&watched_path, br#"{"cartridge":"v_broken"}"#).unwrap();
+        let mut fail_exec = MockSwapExecutor {
+            run_dir: watch_run.clone(),
+            watch_path: Some(watched_path),
+            mounted_epoch: 0,
+            mounted_snapshots: Vec::new(),
+            fail_mount_on_call: Some(0),
+            last_tokens: None,
+            seen_current_during_mount_or_replay: Vec::new(),
+            fresh_seen: BTreeSet::new(),
+        };
+        assert!(run_unbounded_category_epoch_stream(
+            &EpochStreamConfig {
+                run_dir: watch_run.clone(),
+                seed: 42,
+                partition: CategoryPartition::InternalDev,
+                domain: None,
+                use_independent_renderer: true,
+                max_items: Some(1),
+                watch_cartridge: fail_exec.watch_path.clone(),
+                max_anchor_replays_per_epoch: 4,
+            },
+            &mut fail_exec,
+        )
+        .is_err());
         assert_eq!(
             fs::read_link(watch_run.join("current")).unwrap(),
             Path::new("epochs").join(&recs[2].epoch_dir_name)
         );
-        let index_lines: Vec<_> = fs::read_to_string(watch_run.join("stream_index.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str::<EpochTransitionRecord>(l).unwrap())
-            .collect();
-        assert_eq!(index_lines, recs);
     }
 }

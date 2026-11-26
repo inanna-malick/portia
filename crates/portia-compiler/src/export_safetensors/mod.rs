@@ -29,26 +29,29 @@ use crate::inkling::{
 };
 use crate::model_identity::{
     compute_snapshot_compatibility_key, inspect_cartridge, is_inkling2_model_type,
-    InspectedCartridge, RuntimeProvenance, WorkerLaunchOptions,
+    is_unpatched_base_cartridge_sentinel, resolve_model_family, InspectedCartridge,
+    ModelIdentityError, RuntimeProvenance, SnapshotProvenanceError, WorkerLaunchOptions,
 };
 use crate::numerics::checkpoint::io::resolve_checkpoint_layout;
 use crate::numerics::checkpoint::qwen_config::Qwen35CheckpointConfig;
 use crate::numerics::checkpoint::tool_tokens::compute_qwen3_fim_rows_sha256;
 use crate::numerics::StateMatrix;
-use crate::wire::{WireSiteCartridgeManifestJson, WireSlotEntryJson};
+use crate::wire::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson, WireSlotEntryJson};
 use anyhow::{bail, Context, Result};
 use hf_config::{
     inspect_hf_config, stamp_entry_into_layer_buffers, validate_checkpoint_identity,
     write_exported_model_provenance, HfMlpConfigSummary, LayerAppendBuffers,
 };
 use portia_core::bpe::QWEN3_FIM_PROTECTED_IDS;
-use portia_core::{ComputeDtype, OutputHeadBinding};
+use portia_core::{ArtifactKind, ComputeDtype, OutputHeadBinding};
 use safetensors_surgeon::inkling::patch_inkling_tokenizer_dir;
 use safetensors_surgeon::{
     load_checkpoint_headers, read_checkpoint_tensor_f64, stage_checkpoint_patch_no_clobber,
     CheckpointPatchPlan, LayerMlpAppendSpec, LayerNativeMlpReplaceSpec, MlpWidenPlan,
     NativeMlpSlotReplacePlan, OutputStrategy, PatchReceipt, TensorEdit,
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -103,6 +106,183 @@ pub struct ExportSafetensorsOptions {
     pub projected_dense_edits: Vec<ProjectedDenseEditSpec>,
     /// Optional native-width (`tensor_byte_delta == 0`) SwiGLU slot replacements for `QwenExportPlacement::NativeSlotReplace`.
     pub native_slot_edits: Vec<LayerNativeMlpReplaceSpec>,
+}
+
+/// Serde wire representation of [`LayerNativeMlpReplaceSpec`] serialized under
+/// `"native_slot_replacements"` in native-width category v2 cartridge manifests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireNativeMlpReplaceSpecJson {
+    #[serde(alias = "layer_idx")]
+    pub layer_index: usize,
+    pub slot_indices: Vec<usize>,
+    /// Shape `[slot_indices.len(), hidden_size]` row-major.
+    pub gate_rows: Vec<f32>,
+    /// Shape `[slot_indices.len(), hidden_size]` row-major.
+    pub up_rows: Vec<f32>,
+    /// Shape `[hidden_size, slot_indices.len()]` row-major.
+    pub down_cols: Vec<f32>,
+}
+
+impl From<WireNativeMlpReplaceSpecJson> for LayerNativeMlpReplaceSpec {
+    fn from(wire: WireNativeMlpReplaceSpecJson) -> Self {
+        Self {
+            layer_index: wire.layer_index,
+            slot_indices: wire.slot_indices,
+            gate_rows: wire.gate_rows,
+            up_rows: wire.up_rows,
+            down_cols: wire.down_cols,
+        }
+    }
+}
+
+impl From<&LayerNativeMlpReplaceSpec> for WireNativeMlpReplaceSpecJson {
+    fn from(spec: &LayerNativeMlpReplaceSpec) -> Self {
+        Self {
+            layer_index: spec.layer_index,
+            slot_indices: spec.slot_indices.clone(),
+            gate_rows: spec.gate_rows.clone(),
+            up_rows: spec.up_rows.clone(),
+            down_cols: spec.down_cols.clone(),
+        }
+    }
+}
+
+fn infer_local_snapshot_revision(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?.file_name()?.to_str()?;
+    (parent == "snapshots" && name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| name.to_ascii_lowercase())
+}
+
+fn inspect_native_slot_manifest_pre_widen_guard(
+    checkpoint_dir: &Path,
+    cartridge_json: &Path,
+    raw_bytes: &[u8],
+    raw_str: &str,
+    launch_options: &WorkerLaunchOptions,
+) -> Result<(RuntimeProvenance, WireCartridgeManifestJson)> {
+    let model_str = checkpoint_dir.to_string_lossy();
+    let family = resolve_model_family(&model_str, launch_options.model_family.as_deref())?;
+    let local_revision = infer_local_snapshot_revision(checkpoint_dir);
+    let compat_res = checkpoint_dir.is_dir().then(|| {
+        compute_snapshot_compatibility_key(
+            checkpoint_dir,
+            family.as_deref(),
+            ComputeDtype::Bfloat16,
+            None,
+        )
+    });
+
+    let manifest: WireCartridgeManifestJson = serde_json::from_str(raw_str)
+        .with_context(|| format!("invalid cartridge JSON at {}", cartridge_json.display()))?;
+    // Validate full schema integrity while relaxing `widened_slots == 0 && vocab_patches.is_empty()`
+    // because native-slot replacements carry zero widened slots (`tensor_byte_delta == 0`).
+    let mut schema_probe = manifest.clone();
+    if schema_probe.widened_slots == 0 {
+        schema_probe.widened_slots = 1;
+    }
+    schema_probe
+        .verify_schema_integrity_allowing_identity()
+        .with_context(|| format!("invalid cartridge manifest at {}", cartridge_json.display()))?;
+
+    let artifact_family = manifest.model_family()?.map(str::to_string);
+    let cart_compat = manifest.checkpoint_compatibility.clone();
+    let cart_prov_rec = manifest.provenance_record.clone();
+    let cart_rev_opt = manifest
+        .header
+        .as_ref()
+        .and_then(|h| h.checkpoint_revision.clone());
+
+    let mut result = RuntimeProvenance {
+        requested_model: model_str.into_owned(),
+        resolved_model_family: family.clone(),
+        model_mismatch_override: launch_options.allow_cartridge_model_mismatch,
+        checkpoint_revision: local_revision.clone(),
+        resolved_model_path: checkpoint_dir
+            .is_dir()
+            .then(|| checkpoint_dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+
+    let has_compat_attestation = cart_prov_rec.is_some() || cart_compat.is_some();
+    result.compatibility_key = match compat_res {
+        Some(Ok(key)) => Some(Box::new(key)),
+        Some(Err(err))
+            if !launch_options.allow_cartridge_model_mismatch && has_compat_attestation =>
+        {
+            return Err(err);
+        }
+        Some(Err(err))
+            if !launch_options.allow_cartridge_model_mismatch
+                && matches!(
+                    err.downcast_ref::<SnapshotProvenanceError>(),
+                    Some(
+                        SnapshotProvenanceError::InvalidSafetensorsHeader { .. }
+                            | SnapshotProvenanceError::InvalidWeightIndex { .. }
+                            | SnapshotProvenanceError::MissingWeightShard { .. }
+                    )
+                ) =>
+        {
+            return Err(err);
+        }
+        Some(Err(_)) | None => None,
+    };
+
+    if !launch_options.allow_cartridge_model_mismatch {
+        if family.is_none() {
+            return Err(ModelIdentityError::UnknownModelFamily {
+                model: checkpoint_dir.to_string_lossy().into_owned(),
+            }
+            .into());
+        }
+        if artifact_family != family {
+            return Err(ModelIdentityError::CartridgeModelMismatch {
+                requested: family,
+                cartridge: artifact_family,
+                path: cartridge_json.display().to_string(),
+            }
+            .into());
+        }
+        if let (Some(runtime_rev), Some(cart_rev)) =
+            (local_revision.as_deref(), cart_rev_opt.as_deref())
+        {
+            if !cart_rev.trim().is_empty() && !runtime_rev.eq_ignore_ascii_case(cart_rev.trim()) {
+                return Err(SnapshotProvenanceError::CartridgeRevisionMismatch {
+                    runtime_rev: runtime_rev.to_string(),
+                    cartridge_rev: cart_rev.to_string(),
+                    path: cartridge_json.display().to_string(),
+                }
+                .into());
+            }
+        }
+        if let Some(runtime_key) = result.compatibility_key.as_deref() {
+            if let Some(record) = &cart_prov_rec {
+                if record.artifact_kind() != ArtifactKind::CompiledCartridge {
+                    bail!(
+                        "cartridge provenance_record artifact_kind must be compiled_cartridge, got {}",
+                        record.artifact_kind().as_str()
+                    );
+                }
+                let cart_key = record
+                    .attestation()
+                    .require_compatibility()
+                    .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
+                cart_key
+                    .verify_compatible_with(runtime_key)
+                    .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
+            }
+            if let Some(cart_key) = &cart_compat {
+                cart_key
+                    .verify_compatible_with(runtime_key)
+                    .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
+            }
+        }
+    }
+
+    result.cartridge_path = Some(cartridge_json.display().to_string());
+    result.cartridge_sha256 = Some(format!("{:x}", Sha256::digest(raw_bytes)));
+    result.cartridge_model_family = artifact_family;
+    Ok((result, manifest))
 }
 
 fn describe_tensor_edit(edit: &TensorEdit) -> &'static str {
@@ -521,15 +701,64 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     copy_unmodified_shards: bool,
     options: &ExportSafetensorsOptions,
 ) -> Result<ExportSafetensorsReceipt> {
-    let inspected = inspect_cartridge(
-        &checkpoint_dir.to_string_lossy(),
-        cartridge_json,
-        &options.launch_options,
-    )
-    .context("checkpoint <-> cartridge provenance verification failed before safetensors export")?;
     let hf = inspect_hf_config(checkpoint_dir)?;
+    let is_inkling_ckpt = hf.model_type.as_deref().is_some_and(is_inkling2_model_type);
 
-    if hf.model_type.as_deref().is_some_and(is_inkling2_model_type) {
+    let mut manifest_native_slot_edits: Vec<LayerNativeMlpReplaceSpec> = Vec::new();
+    let mut pre_inspected_native: Option<(RuntimeProvenance, WireCartridgeManifestJson)> = None;
+
+    if !is_inkling_ckpt && !is_unpatched_base_cartridge_sentinel(cartridge_json) {
+        if let Ok(raw_bytes) = std::fs::read(cartridge_json) {
+            if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
+                if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(raw_str) {
+                    if let Some(ns_val) = raw_val
+                        .get("native_slot_replacements")
+                        .filter(|v| !v.is_null())
+                    {
+                        let parsed_wire: Vec<WireNativeMlpReplaceSpecJson> =
+                            serde_json::from_value(ns_val.clone()).with_context(|| {
+                                format!(
+                                    "invalid `native_slot_replacements` in {}",
+                                    cartridge_json.display()
+                                )
+                            })?;
+                        manifest_native_slot_edits = parsed_wire
+                            .into_iter()
+                            .map(LayerNativeMlpReplaceSpec::from)
+                            .collect();
+                    }
+                }
+                let is_native_placement = matches!(
+                    options.placement,
+                    Some(QwenExportPlacement::NativeSlotReplace)
+                );
+                if is_native_placement
+                    && (!manifest_native_slot_edits.is_empty()
+                        || !options.native_slot_edits.is_empty())
+                {
+                    let (prov, cart) = inspect_native_slot_manifest_pre_widen_guard(
+                        checkpoint_dir,
+                        cartridge_json,
+                        &raw_bytes,
+                        raw_str,
+                        &options.launch_options,
+                    )
+                    .context(
+                        "checkpoint <-> native-slot cartridge provenance verification failed before safetensors export",
+                    )?;
+                    pre_inspected_native = Some((prov, cart));
+                }
+            }
+        }
+    }
+
+    if is_inkling_ckpt {
+        let inspected = inspect_cartridge(
+            &checkpoint_dir.to_string_lossy(),
+            cartridge_json,
+            &options.launch_options,
+        )
+        .context("checkpoint <-> cartridge provenance verification failed before safetensors export")?;
         let (prov, site_cart) = match inspected {
             InspectedCartridge::UnpatchedBase { .. } => {
                 bail!("cannot export unpatched base sentinel `none` to safetensors")
@@ -555,20 +784,32 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         );
     }
 
-    let (prov, cart) = match inspected {
-        InspectedCartridge::UnpatchedBase { .. } => {
-            bail!("cannot export unpatched base sentinel `none` to safetensors")
+    let (prov, cart) = if let Some(pair) = pre_inspected_native {
+        pair
+    } else {
+        let inspected = inspect_cartridge(
+            &checkpoint_dir.to_string_lossy(),
+            cartridge_json,
+            &options.launch_options,
+        )
+        .context(
+            "checkpoint <-> cartridge provenance verification failed before safetensors export",
+        )?;
+        match inspected {
+            InspectedCartridge::UnpatchedBase { .. } => {
+                bail!("cannot export unpatched base sentinel `none` to safetensors")
+            }
+            InspectedCartridge::Site { .. } => {
+                bail!(
+                    "recurrent loop-visit WireSiteCartridgeManifestJson in {} cannot export onto a 2D feed-forward checkpoint",
+                    cartridge_json.display()
+                )
+            }
+            InspectedCartridge::Layer {
+                provenance,
+                manifest,
+            } => (provenance, *manifest),
         }
-        InspectedCartridge::Site { .. } => {
-            bail!(
-                "recurrent loop-visit WireSiteCartridgeManifestJson in {} cannot export onto a 2D feed-forward checkpoint",
-                cartridge_json.display()
-            )
-        }
-        InspectedCartridge::Layer {
-            provenance,
-            manifest,
-        } => (provenance, *manifest),
     };
 
     validate_checkpoint_identity(&cart, &hf)?;
@@ -686,10 +927,36 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         }
     }
 
+    let resolved_native_slot_edits: Vec<LayerNativeMlpReplaceSpec> =
+        if !options.native_slot_edits.is_empty() {
+            options.native_slot_edits.clone()
+        } else if matches!(placement, QwenExportPlacement::NativeSlotReplace) {
+            manifest_native_slot_edits.clone()
+        } else {
+            Vec::new()
+        };
+
     let has_aux_edits =
         !options.projected_dense_edits.is_empty() || !cart.vocab_patches.is_empty();
     let (mut plan, exported_widened_slots) = match &placement {
         QwenExportPlacement::ZeroWidenIdentity { widened_slots } => {
+            if !cart.vocab_patches.is_empty() {
+                bail!(
+                    "ZeroWidenIdentity forbids vocab_patches ({} present); zero-widen identity control must have strictly 0 delta",
+                    cart.vocab_patches.len()
+                );
+            }
+            if !options.projected_dense_edits.is_empty() {
+                bail!(
+                    "ZeroWidenIdentity forbids projected_dense_edits ({} present); zero-widen identity control must have strictly 0 delta",
+                    options.projected_dense_edits.len()
+                );
+            }
+            if !manifest_native_slot_edits.is_empty() {
+                bail!(
+                    "ZeroWidenIdentity forbids native_slot_replacements; zero-widen identity control must have strictly 0 delta"
+                );
+            }
             let Some(added_nz) = NonZeroUsize::new(*widened_slots) else {
                 bail!("ZeroWidenIdentity widened_slots must be > 0");
             };
@@ -706,12 +973,12 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             (p, *widened_slots)
         }
         QwenExportPlacement::NativeSlotReplace => {
-            if options.native_slot_edits.is_empty() && !has_aux_edits {
+            if resolved_native_slot_edits.is_empty() && !has_aux_edits {
                 bail!(
-                    "NativeSlotReplace requires non-empty native_slot_edits, projected_dense_edits, or vocab_patches"
+                    "NativeSlotReplace requires non-empty native_slot_edits (`native_slot_replacements`), projected_dense_edits, or vocab_patches"
                 );
             }
-            let p = if options.native_slot_edits.is_empty() {
+            let p = if resolved_native_slot_edits.is_empty() {
                 let mut empty_p = CheckpointPatchPlan::default();
                 empty_p.output_strategy = strategy;
                 empty_p
@@ -721,7 +988,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                     num_layers: hf.num_layers,
                     hidden_size: hf.hidden_size,
                     base_intermediate_size: hf.intermediate_size,
-                    target_layers: options.native_slot_edits.clone(),
+                    target_layers: resolved_native_slot_edits,
                     output_strategy: strategy,
                 }
                 .into_patch_plan()
@@ -961,4 +1228,234 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         .publish_no_clobber()
         .context("R2-16 no-clobber publication failed")?;
     Ok(export_receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::numerics::subspace::OrthonormalSubspace;
+    use crate::wire::WireVocabChannelPatchJson;
+    use half::bf16;
+    use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
+    use safetensors_surgeon::DenseDeltaSource2D;
+    use serde_json::json;
+
+    fn write_tiny_qwen3_ckpt(dir: &Path, d: usize, m: usize, vocab: usize) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&json!({
+                "_name_or_path": "Qwen/Qwen3-0.6B-Base",
+                "model_type": "qwen3",
+                "hidden_size": d,
+                "intermediate_size": m,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 4,
+                "vocab_size": vocab,
+                "tie_word_embeddings": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let enc = |v: f32, n: usize| -> Vec<u8> {
+            vec![bf16::from_f32(v); n]
+                .into_iter()
+                .flat_map(|x| x.to_bits().to_le_bytes())
+                .collect()
+        };
+        let embed = enc(0.125, vocab * d);
+        let gate = enc(0.5, m * d);
+        let up = enc(-0.5, m * d);
+        let down = enc(0.25, d * m);
+        let norm = enc(1.0, d);
+        let tensors = vec![
+            (
+                "model.embed_tokens.weight",
+                TensorView::new(Dtype::BF16, vec![vocab, d], &embed).unwrap(),
+            ),
+            (
+                "model.norm.weight",
+                TensorView::new(Dtype::BF16, vec![d], &norm).unwrap(),
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.weight",
+                TensorView::new(Dtype::BF16, vec![m, d], &gate).unwrap(),
+            ),
+            (
+                "model.layers.0.mlp.up_proj.weight",
+                TensorView::new(Dtype::BF16, vec![m, d], &up).unwrap(),
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                TensorView::new(Dtype::BF16, vec![d, m], &down).unwrap(),
+            ),
+            (
+                "model.layers.1.mlp.gate_proj.weight",
+                TensorView::new(Dtype::BF16, vec![m, d], &gate).unwrap(),
+            ),
+            (
+                "model.layers.1.mlp.up_proj.weight",
+                TensorView::new(Dtype::BF16, vec![m, d], &up).unwrap(),
+            ),
+            (
+                "model.layers.1.mlp.down_proj.weight",
+                TensorView::new(Dtype::BF16, vec![d, m], &down).unwrap(),
+            ),
+        ];
+        serialize_to_file(tensors, None, &dir.join("model.safetensors")).unwrap();
+    }
+
+    #[test]
+    fn manifest_driven_native_slot_replace_without_vocab_patches_and_strict_zero_widen_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d, m, vocab) = (4usize, 6usize, 32usize);
+        let ckpt_dir = tmp.path().join("ckpt");
+        write_tiny_qwen3_ckpt(&ckpt_dir, d, m, vocab);
+
+        // 1. NativeSlotReplace manifest with `widened_slots == 0` and empty `vocab_patches`:
+        let native_json = json!({
+            "model_id": "Qwen/Qwen3-0.6B-Base",
+            "base_intermediate_size": m,
+            "widened_slots": 0,
+            "banks": {},
+            "native_slot_replacements": [{
+                "layer_index": 1,
+                "slot_indices": [2, 4],
+                "gate_rows": [-100.0, -100.0, -100.0, -100.0, 3.0, 3.0, 3.0, 3.0],
+                "up_rows": [1.5, 1.5, 1.5, 1.5, -2.0, -2.0, -2.0, -2.0],
+                "down_cols": [0.75, -0.25, 0.75, -0.25, 0.75, -0.25, 0.75, -0.25]
+            }]
+        });
+        let native_manifest_path = tmp.path().join("native_bundle.json");
+        std::fs::write(
+            &native_manifest_path,
+            serde_json::to_vec_pretty(&native_json).unwrap(),
+        )
+        .unwrap();
+
+        let out_native = tmp.path().join("out_native");
+        let rec = export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &native_manifest_path,
+            &out_native,
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::NativeSlotReplace),
+                ..Default::default()
+            },
+        )
+        .expect("manifest-driven native_slot_replacements must succeed without dummy vocab_patches");
+        assert_eq!(rec.placement_kind, "native_slot_replace");
+        assert_eq!(rec.patch_receipt.tensor_byte_delta, 0);
+
+        let (_, g1) =
+            read_checkpoint_tensor_f64(&out_native, &["model.layers.1.mlp.gate_proj.weight"])
+                .unwrap();
+        let (_, d1) =
+            read_checkpoint_tensor_f64(&out_native, &["model.layers.1.mlp.down_proj.weight"])
+                .unwrap();
+        assert_eq!(&g1[2 * d..3 * d], &[-100.0; 4]);
+        assert_eq!(&g1[4 * d..5 * d], &[3.0; 4]);
+        assert_eq!(g1[0], 0.5);
+        assert_eq!(d1[2], 0.75);
+        assert_eq!(d1[4], -0.25);
+
+        // Wrong model family still fails closed when mismatch override is false:
+        let bad_fam_json = json!({
+            "model_id": "Qwen/Qwen3.5-0.8B-Base",
+            "base_intermediate_size": m,
+            "widened_slots": 0,
+            "banks": {},
+            "native_slot_replacements": native_json["native_slot_replacements"]
+        });
+        let bad_fam_path = tmp.path().join("bad_fam_native.json");
+        std::fs::write(&bad_fam_path, serde_json::to_vec(&bad_fam_json).unwrap()).unwrap();
+        assert!(export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &bad_fam_path,
+            &tmp.path().join("out_bad_fam"),
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::NativeSlotReplace),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // 2. ZeroWidenIdentity rejects vocab_patches and projected_dense_edits:
+        let vp_cart = WireCartridgeManifestJson {
+            model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
+            base_intermediate_size: m,
+            widened_slots: 4,
+            vocab_patches: vec![WireVocabChannelPatchJson {
+                label: "tok_5".into(),
+                token_id: 5,
+                token_str: "tok5".into(),
+                donor_token_id: 1,
+                embed_row: vec![0.25; d],
+                unembed_row: None,
+            }],
+            ..Default::default()
+        };
+        let vp_path = tmp.path().join("zw_with_vp.json");
+        std::fs::write(&vp_path, vp_cart.to_json_compact().unwrap()).unwrap();
+        assert!(export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &vp_path,
+            &tmp.path().join("out_zw_vp"),
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 4 }),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        let clean_zw_cart = WireCartridgeManifestJson {
+            model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
+            base_intermediate_size: m,
+            widened_slots: 4,
+            ..Default::default()
+        };
+        let clean_zw_path = tmp.path().join("zw_clean.json");
+        std::fs::write(&clean_zw_path, clean_zw_cart.to_json_compact().unwrap()).unwrap();
+        assert!(export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &clean_zw_path,
+            &tmp.path().join("out_zw_proj"),
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 4 }),
+                projected_dense_edits: vec![ProjectedDenseEditSpec {
+                    tensor_name: "model.layers.0.mlp.down_proj.weight".into(),
+                    rows: d,
+                    cols: m,
+                    source: DenseDeltaSource2D::MaterializedRowMajor(vec![0.1; d * m]),
+                    protected_input_subspace: OrthonormalSubspace::empty(m),
+                }],
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        let ok_zw = export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &clean_zw_path,
+            &tmp.path().join("out_zw_ok"),
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 4 }),
+                ..Default::default()
+            },
+        )
+        .expect("clean ZeroWidenIdentity manifest must succeed");
+        assert_eq!(ok_zw.placement_kind, "zero_widen_identity");
+    }
 }

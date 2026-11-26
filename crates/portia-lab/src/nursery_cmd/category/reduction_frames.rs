@@ -10,9 +10,9 @@ use portia_nursery::category::{
     ChoiceOption, ChoiceTape, DagNodeId, DualMethodWitness, EntityAtom, EntityId,
     IndirectAttributeProjection, NumberNotation, OpenReasoningKind, OpenScorePolicy, PremiseDag,
     PremiseNode, PremiseRule, PropPredicateTag, QualitativeAxis, QuantityUnit, RationalValue,
-    ReductionAlgebra, ReductionExemplarSpec, ReductionQuery, ReductionWorldSpec,
-    RenderedOptionSpan, RenderedPrompt, ScaleMorphism, SemanticFact, SemanticValue, ShotRegime,
-    ShrinkStage, SurfaceSkin, TurnStep, TypedStageLink,
+    ReductionExemplarSpec, ReductionQuery, ReductionWorldSpec, RenderedOptionSpan, RenderedPrompt,
+    ScaleMorphism, SemanticFact, SemanticValue, ShotRegime, ShrinkStage, SurfaceSkin, TurnStep,
+    TypedStageLink,
 };
 
 use super::INDEPENDENT_AUTHOR_RENDERER_ID;
@@ -34,13 +34,12 @@ pub fn render_independent_reduction(
 
     if matches!(spec.shot_regime, ShotRegime::FewShot { .. }) && !spec.few_shot_exemplars.is_empty()
     {
-        let ex_block =
-            render_exemplars_section(spec.algebra, spec.skin, &spec.few_shot_exemplars, tape);
+        let ex_block = render_exemplars_section(spec.skin, &spec.few_shot_exemplars, tape);
         prompt.push_str(&ex_block);
         prompt.push_str("\n\n");
     }
 
-    prompt.push_str(algebra_dossier_banner(spec.algebra, frame_pick));
+    prompt.push_str(skin_dossier_banner(spec.skin, frame_pick));
     prompt.push('\n');
     if !spec.entities.is_empty() {
         let roster = spec
@@ -574,7 +573,6 @@ fn render_upstream_stage(upstream: Option<&TypedStageLink>, tape: &ChoiceTape) -
 }
 
 fn render_exemplars_section(
-    algebra: ReductionAlgebra,
     skin: SurfaceSkin,
     exemplars: &[ReductionExemplarSpec],
     tape: &ChoiceTape,
@@ -589,13 +587,7 @@ fn render_exemplars_section(
         let mut ex_tape = tape.sub_tape(mix64(fnv1a64("w4b/reduction/exemplar"), idx as u64));
         let premises = order_and_weave_premises(&ex.premise_dag, &ex.entities, &mut ex_tape);
         let q_line = describe_query(&ex.premise_dag.query, None, &ex.entities);
-        let mut ex_buf = format!(
-            "Example #{} ({}):\n{}\nQuestion: {}",
-            idx + 1,
-            algebra.slug(),
-            premises,
-            q_line
-        );
+        let mut ex_buf = format!("Example #{}:\n{}\nQuestion: {}", idx + 1, premises, q_line);
         if skin.has_options() && !ex.options.is_empty() {
             let mut dummy_spans = Vec::new();
             ex_buf.push('\n');
@@ -896,27 +888,39 @@ fn format_node_id_list(ids: &[DagNodeId]) -> String {
         .join(", ")
 }
 
-const fn algebra_dossier_banner(algebra: ReductionAlgebra, pick: usize) -> &'static str {
-    match algebra {
-        ReductionAlgebra::Permutation => {
-            if pick.is_multiple_of(2) {
-                "=== Slot-Lineup Dispatch Log ==="
-            } else {
-                "=== Positional Reassignment Ledger ==="
-            }
-        }
-        ReductionAlgebra::PartialOrder => {
-            if pick.is_multiple_of(2) {
-                "=== Precedence & Standing Brief ==="
-            } else {
-                "=== Comparative Rank Constraints ==="
-            }
-        }
-        ReductionAlgebra::IntervalSet => "=== Window Feasibility Schedule ===",
-        ReductionAlgebra::GroupWalk => "=== Navigation & Dial Walk Log ===",
-        ReductionAlgebra::HornTruth => "=== Propositional Clearance Rules ===",
-        ReductionAlgebra::ExactRational => "=== Quantitative Register Sheet ===",
-        ReductionAlgebra::OpenNaturalReasoning => "=== Operational Tradeoff & Analogy Brief ===",
+const fn skin_dossier_banner(skin: SurfaceSkin, pick: usize) -> &'static str {
+    let slot = pick % 4;
+    match skin {
+        SurfaceSkin::McParenOptions => match slot {
+            0 => "=== Field Dispatch Brief ===",
+            1 => "=== Operational Review Packet ===",
+            2 => "=== Station Reconciliation File ===",
+            _ => "=== Situation Assessment Dossier ===",
+        },
+        SurfaceSkin::McDotOptions => match slot {
+            0 => "=== Duty Chronicle Memorandum ===",
+            1 => "=== Shift Handoff Record ===",
+            2 => "=== Case Evaluation Digest ===",
+            _ => "=== Field Observation Summary ===",
+        },
+        SurfaceSkin::AsciiTableWithOptions => match slot {
+            0 => "=== Tabular Inspection Sheet ===",
+            1 => "=== Cross-Reference Matrix Log ===",
+            2 => "=== Bench Comparison Schedule ===",
+            _ => "=== Structured Option Register ===",
+        },
+        SurfaceSkin::StructuredLedgerWithOptions => match slot {
+            0 => "=== Indexed Entry Ledger ===",
+            1 => "=== Audit Verification Folio ===",
+            2 => "=== Station Entry Manifest ===",
+            _ => "=== Consolidated Record Sheet ===",
+        },
+        SurfaceSkin::DirectValueFreeform => match slot {
+            0 => "=== Direct Determination Worksheet ===",
+            1 => "=== Field Log Entry ===",
+            2 => "=== Bench Calculation Note ===",
+            _ => "=== Recorded Observation Sheet ===",
+        },
     }
 }
 
@@ -993,8 +997,8 @@ mod tests {
     use portia_nursery::category::{
         generate_reduction_twin_pair, generate_reduction_world,
         synthesize_reference_reduction_observation, CategoryDomainKind, CategoryGrader,
-        CategoryPartition, CategoryWorldSpec, LatentRootId, ReductionTwinRecipe,
-        StandardCategoryGrader, ToolCreditPolicy, WorldRenderer,
+        CategoryPartition, CategoryWorldSpec, LatentRootId, OptionLabel, ReductionAlgebra,
+        ReductionTwinRecipe, StandardCategoryGrader, ToolCreditPolicy, WorldRenderer,
     };
 
     #[test]
@@ -1145,5 +1149,84 @@ mod tests {
         assert!(staged_prompt
             .user_prompt
             .contains("Upstream Stage Context (feeds downstream leaf [N0])"));
+    }
+
+    #[test]
+    fn byte_zero_dossier_banner_depends_strictly_on_skin_and_frame_pick_without_policy_leak() {
+        let renderer = IndependentAuthorRenderer::new();
+        for (skin_idx, &skin) in SurfaceSkin::ALL.iter().enumerate() {
+            if skin == SurfaceSkin::DirectValueFreeform {
+                continue;
+            }
+            let render_root = LatentRootId::new(
+                CategoryPartition::InternalFresh,
+                CategoryDomainKind::Reduction,
+                0xB411_0000 + skin_idx as u64,
+                skin_idx as u64,
+            );
+            let mut observed_headers = Vec::new();
+            for (alg_idx, &algebra) in ReductionAlgebra::ALL.iter().enumerate() {
+                let mut gen_tape = ChoiceTape::new(render_root.clone());
+                gen_tape
+                    .forced_overrides
+                    .insert("world/reduction/algebra".to_owned(), alg_idx as i64);
+                gen_tape
+                    .forced_overrides
+                    .insert("world/reduction/freeform_skin".to_owned(), 0);
+                gen_tape
+                    .forced_overrides
+                    .insert("world/reduction/skin".to_owned(), skin_idx as i64);
+                gen_tape
+                    .forced_overrides
+                    .insert("world/container/shots".to_owned(), 0);
+                let mut spec = generate_reduction_world(&mut gen_tape);
+                assert_eq!(spec.algebra, algebra);
+                assert_eq!(spec.skin, skin);
+
+                let first_line = renderer
+                    .render_reduction(&spec, &mut ChoiceTape::new(render_root.clone()))
+                    .user_prompt
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                observed_headers.push(first_line.clone());
+
+                if algebra == ReductionAlgebra::OpenNaturalReasoning {
+                    spec.certificate = Certificate::OpenRoute {
+                        kind: OpenReasoningKind::ContextualTradeoff,
+                        score_policy: OpenScorePolicy::UnscoredOpen,
+                    };
+                    let unscored_hdr = renderer
+                        .render_reduction(&spec, &mut ChoiceTape::new(render_root.clone()))
+                        .user_prompt
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_owned();
+                    spec.certificate = Certificate::OpenRoute {
+                        kind: OpenReasoningKind::ContextualTradeoff,
+                        score_policy: OpenScorePolicy::OptionIndexed {
+                            correct_label: OptionLabel::A,
+                        },
+                    };
+                    let indexed_hdr = renderer
+                        .render_reduction(&spec, &mut ChoiceTape::new(render_root.clone()))
+                        .user_prompt
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_owned();
+                    assert_eq!(unscored_hdr, first_line);
+                    assert_eq!(indexed_hdr, first_line);
+                }
+            }
+            for hdr in &observed_headers {
+                assert_eq!(
+                    hdr, &observed_headers[0],
+                    "byte-0 dossier banner leaked algebra/policy on skin {skin:?}"
+                );
+            }
+        }
     }
 }

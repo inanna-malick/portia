@@ -426,6 +426,90 @@ impl LoweredCircuitPlan {
         }
         Ok(())
     }
+
+    /// Strict `v2` lowered-plan check requiring `topology` and `circuit` on non-`ZeroWidenIdentity`
+    /// plans under production readout rules (`allow_synthetic_fixture_targets == false`).
+    pub fn validate_v2(&self) -> Result<(), V2CompilerError> {
+        self.validate_v2_for_compile(false, false)
+    }
+
+    /// Validate a `portia-circuit-plan-v2` plan for compilation:
+    /// - Enforces all organ/mount/topology invariants via [`Self::validate_topology_and_placement`],
+    /// - Rejects `widened_slots == 0` on `WidenedMlp` and `ZeroWidenIdentity`, and
+    /// - On non-`ZeroWidenIdentity` plans, requires `self.topology.is_some()` (unless
+    ///   `allow_synthetic_fixture_targets` is set) and `self.circuit.is_some()` (or explicit
+    ///   category slot obligations / legacy `Sql` circuit).
+    pub fn validate_v2_for_compile(
+        &self,
+        allow_synthetic_fixture_targets: bool,
+        has_explicit_obligations: bool,
+    ) -> Result<(), V2CompilerError> {
+        const CTX: &str = "LoweredCircuitPlan::validate_v2";
+        self.validate_topology_and_placement()?;
+
+        let is_zero_widen = match &self.placement {
+            CircuitPlacementKind::StaticHfSafetensors {
+                static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots },
+            } => {
+                if *widened_slots == 0 {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: CTX,
+                        reason: "ZeroWidenIdentity widened_slots must be > 0".to_string(),
+                    });
+                }
+                true
+            }
+            CircuitPlacementKind::StaticHfSafetensors {
+                static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
+            } => {
+                if *widened_slots == 0 {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: CTX,
+                        reason: "WidenedMlp widened_slots must be > 0".to_string(),
+                    });
+                }
+                false
+            }
+            CircuitPlacementKind::FixedTensorExecutor {
+                executor_id,
+                max_state_registers,
+            } => {
+                if executor_id.trim().is_empty() || *max_state_registers == 0 {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: CTX,
+                        reason: "FixedTensorExecutor requires non-empty executor_id and max_state_registers > 0"
+                            .to_string(),
+                    });
+                }
+                false
+            }
+            CircuitPlacementKind::StaticHfSafetensors {
+                static_mode:
+                    StaticPlacementMode::NativeSlotReplace
+                    | StaticPlacementMode::ProjectedDenseAndVocab,
+            }
+            | CircuitPlacementKind::DynamicRuntimeSpan => false,
+        };
+
+        if !is_zero_widen {
+            if !allow_synthetic_fixture_targets && self.topology.is_none() {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: CTX,
+                    reason: "non-ZeroWidenIdentity v2 plan requires `topology` unless allow_synthetic_fixture_targets=true"
+                        .to_string(),
+                });
+            }
+            let has_sql_circuit = matches!(self.domain_spec, CircuitDomainSpec::Sql { .. });
+            if self.circuit.is_none() && !has_explicit_obligations && !has_sql_circuit {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: CTX,
+                    reason: "non-ZeroWidenIdentity v2 plan requires `circuit` or explicit category slot obligations"
+                        .to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Row-major `f64` matrices keyed by tensor name hydrated from an activation `.safetensors` sidecar.
@@ -719,5 +803,76 @@ mod tests {
             ),
             Err(V2CompilerError::SidecarBindingMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn validate_v2_enforces_topology_and_circuit_on_non_zero_widen_plans() {
+        let angle = ChordalAngleRad::try_new(0.35).unwrap();
+        let rot = Locus::new().drives(Organ::ResidualRotation {
+            layer: LayerIndex::new(2),
+            target_dir: vec![1.0, 0.0, 0.0, 0.0],
+            angle,
+        });
+
+        // [control]: ZeroWidenIdentity (> 0) succeeds without topology or circuit.
+        let zw_ok = LoweredCircuitPlan {
+            schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
+            placement: CircuitPlacementKind::StaticHfSafetensors {
+                static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots: 8 },
+            },
+            topology: None,
+            domain_spec: CircuitDomainSpec::CategoryDiscourse {
+                stratum_filter: None,
+                require_exact_bf16_zero: false,
+            },
+            circuit: None,
+            capture_stages: Vec::new(),
+            sidecar_bindings: Vec::new(),
+        };
+        zw_ok.validate_v2().unwrap();
+
+        let mut zw_zero = zw_ok.clone();
+        zw_zero.placement = CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots: 0 },
+        };
+        assert!(matches!(
+            zw_zero.validate_v2(),
+            Err(V2CompilerError::InvalidConfig { .. })
+        ));
+
+        // [witness 1]: Non-ZeroWidenIdentity without topology fails closed unless allow_synth=true.
+        let no_topo = LoweredCircuitPlan {
+            schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
+            placement: CircuitPlacementKind::StaticHfSafetensors {
+                static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 4 },
+            },
+            topology: None,
+            domain_spec: CircuitDomainSpec::CategoryDiscourse {
+                stratum_filter: None,
+                require_exact_bf16_zero: true,
+            },
+            circuit: Some(rot),
+            capture_stages: Vec::new(),
+            sidecar_bindings: Vec::new(),
+        };
+        assert!(matches!(
+            no_topo.validate_v2(),
+            Err(V2CompilerError::InvalidConfig { .. })
+        ));
+        no_topo.validate_v2_for_compile(true, false).unwrap();
+
+        // [witness 2]: Non-ZeroWidenIdentity with topology but missing both circuit & obligations fails.
+        let mut no_circuit = no_topo;
+        no_circuit.topology = Some(qwen3_dense_topology(8, 0));
+        no_circuit.circuit = None;
+        assert!(matches!(
+            no_circuit.validate_v2(),
+            Err(V2CompilerError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            no_circuit.validate_v2_for_compile(false, false),
+            Err(V2CompilerError::InvalidConfig { .. })
+        ));
+        no_circuit.validate_v2_for_compile(false, true).unwrap();
     }
 }

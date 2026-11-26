@@ -66,6 +66,95 @@ SUPPORTED_CIRCUIT_PLAN_SCHEMAS = frozenset({
     "portia-circuit-plan-v2",
 })
 
+V2_CATEGORY_PLAN_VALUE_ERROR = (
+    "portia-circuit-plan-v2 category plans compile via "
+    "`portia-cli compile <plan_v2.json> --out-json <cart.json>`; "
+    "fisher_compiler.py targets SQL v1 ribbon plans"
+)
+
+
+def _reject_explicit_non_sql_v2_domain(plan: Dict[str, Any]) -> None:
+    """Raise `ValueError` immediately when a `portia-circuit-plan-v2` plan declares a non-SQL domain."""
+    if not isinstance(plan, dict) or plan.get("schema_version") != "portia-circuit-plan-v2":
+        return
+    for key in ("domain_spec", "domain"):
+        dom = plan.get(key)
+        if isinstance(dom, dict):
+            dom_tag = str(dom.get("domain") or "").strip().lower()
+            if dom_tag and dom_tag != "sql":
+                raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+            if dom_tag == "sql" and not isinstance(dom.get("legacy_sql_plan"), dict) and "ribbon_bridge" not in plan:
+                raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+        elif isinstance(dom, str) and dom.strip().lower() not in ("", "sql"):
+            raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+
+
+def _unwrap_sql_circuit_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Unwrap `portia-circuit-plan-v2` SQL plans (`domain.legacy_sql_plan` / `domain_spec.legacy_sql_plan`
+    when `domain == 'sql'`) into the v1 SQL ribbon dictionary, and fail closed with an actionable
+    `ValueError` on `portia-circuit-plan-v2` category plans lacking `legacy_sql_plan` / `ribbon_bridge`.
+    """
+    if not isinstance(plan, dict):
+        raise ValueError(f"Expected lowered circuit plan dict, got {type(plan).__name__}")
+    schema_ver = plan.get("schema_version")
+    if schema_ver is not None and schema_ver not in SUPPORTED_CIRCUIT_PLAN_SCHEMAS:
+        raise ValueError(
+            f"Unsupported circuit plan schema_version={schema_ver!r}; "
+            f"supported={sorted(SUPPORTED_CIRCUIT_PLAN_SCHEMAS)}"
+        )
+    _reject_explicit_non_sql_v2_domain(plan)
+    if schema_ver != "portia-circuit-plan-v2":
+        if "ribbon_bridge" not in plan:
+            raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+        return plan
+
+    legacy_sql: Optional[Dict[str, Any]] = None
+    for key in ("domain_spec", "domain"):
+        dom = plan.get(key)
+        if isinstance(dom, dict):
+            if str(dom.get("domain") or "").strip().lower() != "sql":
+                raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+            cand = dom.get("legacy_sql_plan")
+            if isinstance(cand, dict):
+                legacy_sql = dict(cand)
+                break
+            raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+    if legacy_sql is None and isinstance(plan.get("legacy_sql_plan"), dict):
+        if str(plan.get("domain") or "sql").strip().lower() != "sql":
+            raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+        legacy_sql = dict(plan["legacy_sql_plan"])
+
+    if legacy_sql is not None:
+        if not legacy_sql.get("activations_safetensors_sha256"):
+            outer_sha = plan.get("activations_safetensors_sha256")
+            if not outer_sha:
+                bindings = plan.get("sidecar_bindings") or []
+                if isinstance(bindings, list) and bindings and isinstance(bindings[0], dict):
+                    outer_sha = bindings[0].get("raw_safetensors_sha256")
+            if outer_sha:
+                legacy_sql["activations_safetensors_sha256"] = outer_sha
+        if "ribbon_bridge" not in legacy_sql:
+            raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+        return legacy_sql
+
+    if "ribbon_bridge" in plan and "orient_router" in plan:
+        return plan
+    raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+
+
+def _try_peek_sql_circuit_plan(plan: Any) -> Dict[str, Any]:
+    if not isinstance(plan, dict):
+        return {}
+    for key in ("domain_spec", "domain"):
+        dom = plan.get(key)
+        if isinstance(dom, dict) and str(dom.get("domain") or "").strip().lower() == "sql":
+            if isinstance(dom.get("legacy_sql_plan"), dict):
+                return dom["legacy_sql_plan"]
+    if isinstance(plan.get("legacy_sql_plan"), dict):
+        return plan["legacy_sql_plan"]
+    return plan
+
 
 def _resolve_rmsnorm_convention_and_eps(
     meta: Optional[Dict[str, Any]] = None,
@@ -178,7 +267,9 @@ def resolve_lowered_circuit_plan(
     Zero fallback DSL definitions live in Python.
     """
     if circuit_plan_path is not None:
-        return json.loads(Path(circuit_plan_path).read_text(encoding="utf-8"))
+        loaded_plan = json.loads(Path(circuit_plan_path).read_text(encoding="utf-8"))
+        _reject_explicit_non_sql_v2_domain(loaded_plan)
+        return loaded_plan
 
     cli_bin = try_resolve_portia_cli_binary()
     if prefer_fresh_rust_plan and cli_bin is not None:
@@ -199,12 +290,15 @@ def resolve_lowered_circuit_plan(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
-            return json.loads(tmp_out.read_text(encoding="utf-8"))
+            fresh_plan = json.loads(tmp_out.read_text(encoding="utf-8"))
+            _reject_explicit_non_sql_v2_domain(fresh_plan)
+            return fresh_plan
         finally:
             tmp_out.unlink(missing_ok=True)
 
     embedded = meta.get("lowered_circuit_plan")
     if isinstance(embedded, dict) and embedded.get("schema_version") in SUPPORTED_CIRCUIT_PLAN_SCHEMAS:
+        _reject_explicit_non_sql_v2_domain(embedded)
         return embedded
 
     if cli_bin is not None:
@@ -1006,7 +1100,7 @@ def _resolve_gamma_dst(
     geom = meta.get("compiler_weight_geometry") or {}
     conv, _ = _resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
     target_ln_w = geom.get("target_post_attention_layernorm_weight")
-    target_layer = (meta.get("lowered_circuit_plan") or {}).get("target_layer")
+    target_layer = _try_peek_sql_circuit_plan(meta.get("lowered_circuit_plan")).get("target_layer")
     if target_layer is None and meta.get("obligations"):
         target_layer = meta["obligations"][0].get("layer")
     if (
@@ -1969,7 +2063,11 @@ def verify_deployed_bf16_bank_guard(
             base_m_live = int(lm_layers[0].mlp.gate_proj.weight.shape[0])
             max_slot_hi_live = max(int(e["slot_hi"]) for e in all_entries_flat)
             widened_live = max(2, max_slot_hi_live - base_m_live)
-            temp_cart = {"widened_slots": widened_live, "banks": banks_out}
+            temp_cart = {
+                "base_intermediate_size": base_m_live,
+                "widened_slots": widened_live,
+                "banks": banks_out,
+            }
             with torch.no_grad(), CartridgeBankMounter(model, temp_cart) as mounter:
                 mounter.mount("Base")
                 if _count_recursive_hooks(model) != 0:
@@ -2053,12 +2151,13 @@ def compile_fisher_cartridge_from_captures(
     else:
         meta, tensors = load_capture_bundle(cpath)
         opened_sidecar_sha = meta.get("_opened_sidecar_bytes_sha256")
-    plan = resolve_lowered_circuit_plan(
+    raw_plan = resolve_lowered_circuit_plan(
         cpath,
         meta,
         circuit_plan_path=circuit_plan_path,
         prefer_fresh_rust_plan=prefer_fresh_rust_plan,
     )
+    plan = _unwrap_sql_circuit_plan(raw_plan)
     plan_expected_sidecar_sha = plan.get("activations_safetensors_sha256") or meta.get("activations_safetensors_sha256")
     if plan_expected_sidecar_sha and (opened_sidecar_sha or "").lower() != str(plan_expected_sidecar_sha).strip().lower():
         raise ValueError(
@@ -2240,11 +2339,16 @@ def compile_fisher_cartridge_from_captures(
         if len(raw_plan_arcs) >= 3
         else [float(a) for a in raw_plan_arcs]
     )
-    G_pair_eff, _ = (
-        compute_trajectory_pair_midpoint_gram(traj_means_eff_fit, d, protected_pairs)
-        if X_all_eff is not X_all
-        else (G_pair, n_stage_pairs)
-    )
+    if X_all_eff is not X_all:
+        G_pair_eff, n_eff_stage_pairs = compute_trajectory_pair_midpoint_gram(
+            traj_means_eff_fit, d, protected_pairs
+        )
+        if g_sib_pair is not None and n_sib_pairs > 0:
+            G_pair_eff = G_pair_eff + g_sib_pair.to(dtype=G_pair_eff.dtype)
+            n_eff_stage_pairs += n_sib_pairs
+        n_stage_pairs = n_eff_stage_pairs
+    else:
+        G_pair_eff = G_pair
 
     def _build_ribbon_geodesic_arc(rid_key: str, base_anchor: torch.Tensor) -> Optional[torch.Tensor]:
         if rid_key not in carrier_by_rule or base_anchor.shape[0] == 0:
@@ -3575,7 +3679,7 @@ def evaluate_existing_cartridge_on_split(
     n_rows, d = int(X_all.shape[0]), int(X_all.shape[1])
     geom = meta.get("compiler_weight_geometry") or {}
     mode_readout_mixes = (
-        (meta.get("lowered_circuit_plan") or {})
+        _try_peek_sql_circuit_plan(meta.get("lowered_circuit_plan"))
         .get("orient_router", {})
         .get("mode_readout_mixes")
         or {}

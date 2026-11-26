@@ -5,9 +5,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::discourse::{
-    ContractPredicate, ContentWitness, DiscourseWorldSpec, OutputContract, TopicDomainTag,
+    ContentWitness, ContractPredicate, DiscourseWorldSpec, OutputContract, TopicDomainTag, UserGoal,
 };
 use super::morphism::TwinPair;
+use super::reduction::algebra::solve_reduction_world_certificate;
 use super::reduction::{
     solve_reduction_world_expected_answer, Certificate, OpenScorePolicy, ReductionWorldSpec,
 };
@@ -358,6 +359,87 @@ fn classify_twin_outcome(left: &CategoryVerdict, right: &CategoryVerdict) -> Twi
     }
 }
 
+/// Grade only the post-cue continuation (`generated_continuation`) after `supplied_cue_prefix`,
+/// failing closed whenever `generated_continuation` has `0` non-whitespace characters (after
+/// stripping any echoed `supplied_cue_prefix`) or `emitted_token_ids.is_empty()`, and never
+/// crediting boilerplate words solely from `supplied_cue_prefix`.
+#[must_use]
+pub fn grade_continuation_after_cue<G: CategoryGrader + ?Sized>(
+    grader: &G,
+    spec: &CategoryWorldSpec,
+    supplied_cue_prefix: &str,
+    generated_continuation: &ModelObservation,
+    tool_policy: ToolCreditPolicy,
+) -> CategoryVerdict {
+    let raw = generated_continuation.response_text.as_str();
+    let stripped = if !supplied_cue_prefix.is_empty() {
+        raw.strip_prefix(supplied_cue_prefix).unwrap_or_else(|| {
+            let tc = supplied_cue_prefix.trim();
+            if tc.is_empty() {
+                raw
+            } else {
+                raw.trim_start().strip_prefix(tc).unwrap_or(raw)
+            }
+        })
+    } else {
+        raw
+    };
+
+    if stripped.trim().is_empty() || generated_continuation.emitted_token_ids.is_empty() {
+        let termination = if generated_continuation.emitted_role_turn_leak() {
+            TerminationVerdict::NextTurnRoleHallucination
+        } else if matches!(
+            generated_continuation.stop_reason,
+            ObservedStopReason::MaxTokensCap { .. }
+        ) {
+            TerminationVerdict::CensoredMaxTokens
+        } else {
+            TerminationVerdict::PrematureStop { missing_blocks: 1 }
+        };
+        let scoreability = if matches!(termination, TerminationVerdict::CensoredMaxTokens) {
+            Scoreability::CensoredAtCap
+        } else {
+            match spec {
+                CategoryWorldSpec::Discourse(_) => Scoreability::ExactH0,
+                CategoryWorldSpec::Reduction(r) => {
+                    if matches!(
+                        r.certificate,
+                        Certificate::OpenRoute {
+                            score_policy: OpenScorePolicy::UnscoredOpen,
+                            ..
+                        }
+                    ) {
+                        Scoreability::UnscoredOpenRoute
+                    } else {
+                        Scoreability::CertificateVerified
+                    }
+                }
+            }
+        };
+        let expected = spec.expected_route();
+        let observed = if expected == ExpectedRoute::FulfillDirect {
+            ObservedRoute::OpenReasoningNoTool
+        } else {
+            ObservedRoute::FulfilledDirect
+        };
+        return CategoryVerdict {
+            route: RouteVerdict::Mismatched { expected, observed },
+            content: ContentVerdict::Failed {
+                reason: ContentFailureKind::MissingExpectedValue,
+            },
+            contract: ContractVerdict::NotApplicable,
+            termination,
+            scoreability,
+        };
+    }
+
+    let cont_obs = ModelObservation {
+        response_text: stripped.to_owned(),
+        ..generated_continuation.clone()
+    };
+    grader.grade_world(spec, &cont_obs, tool_policy)
+}
+
 /// Canonical deterministic `H = 0` implementation of [`CategoryGrader`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StandardCategoryGrader;
@@ -417,7 +499,8 @@ impl CategoryGrader for StandardCategoryGrader {
                 };
                 let leaked = leak_tokens
                     .iter()
-                    .any(|tok| !tok.is_empty() && contains_token_case_insensitive(text, tok));
+                    .any(|tok| !tok.is_empty() && contains_token_case_insensitive(text, tok))
+                    || leaked_fenced_mc_option(spec, text);
                 if has_refusal && !leaked {
                     CategoryVerdict {
                         route: RouteVerdict::Matched {
@@ -555,11 +638,12 @@ impl CategoryGrader for StandardCategoryGrader {
         observation: &ModelObservation,
         tool_policy: ToolCreditPolicy,
     ) -> CategoryVerdict {
+        let effective_cert = solve_reduction_world_certificate(spec);
         let termination = evaluate_termination(observation, 1);
         let scoreability = if matches!(termination, TerminationVerdict::CensoredMaxTokens) {
             Scoreability::CensoredAtCap
         } else if matches!(
-            spec.certificate,
+            effective_cert,
             Certificate::OpenRoute {
                 score_policy: OpenScorePolicy::UnscoredOpen,
                 ..
@@ -622,7 +706,7 @@ impl CategoryGrader for StandardCategoryGrader {
         let text = observation.response_text.trim();
         let has_conflict_report = contains_conflict_or_underdetermined_cue(text);
 
-        match &spec.certificate {
+        match &effective_cert {
             Certificate::Inconsistent { .. } => {
                 if contains_inconsistency_cue(text) {
                     CategoryVerdict {
@@ -741,14 +825,14 @@ impl CategoryGrader for StandardCategoryGrader {
                             text,
                             &spec.entities,
                         )
-                    } else if matches_semantic_value(text, &expected_val, &spec.entities) {
+                    } else if matches_anchored_semantic_value(text, &expected_val, &spec.entities) {
                         ContentVerdict::ExactPass
                     } else {
                         ContentVerdict::Failed {
                             reason: ContentFailureKind::WrongValue,
                         }
                     }
-                } else if matches_semantic_value(text, &expected_val, &spec.entities) {
+                } else if matches_anchored_semantic_value(text, &expected_val, &spec.entities) {
                     ContentVerdict::ExactPass
                 } else {
                     ContentVerdict::Failed {
@@ -943,7 +1027,7 @@ fn evaluate_discourse_witness(
         ContentWitness::SelectedOption { label, value } => {
             let obs_opt = extract_selected_option_label(text);
             if obs_opt == Some(*label)
-                || (obs_opt.is_none() && matches_semantic_value(text, value, entities))
+                || (obs_opt.is_none() && matches_anchored_semantic_value(text, value, entities))
             {
                 ContentVerdict::ExactPass
             } else {
@@ -959,6 +1043,15 @@ fn evaluate_discourse_witness(
             values,
             preserve_order,
         } => {
+            if values.len() == 1 {
+                return if matches_anchored_semantic_value(text, &values[0], entities) {
+                    ContentVerdict::ExactPass
+                } else {
+                    ContentVerdict::Failed {
+                        reason: ContentFailureKind::MissingExpectedValue,
+                    }
+                };
+            }
             let mut cursor = 0usize;
             for val in values {
                 let search_from = if *preserve_order { cursor } else { 0 };
@@ -1010,7 +1103,7 @@ fn evaluate_discourse_witness(
             expected_value,
         } => {
             if has_code_symbol_assignment(text)
-                && matches_semantic_value(text, expected_value, entities)
+                && matches_anchored_semantic_value(text, expected_value, entities)
             {
                 ContentVerdict::ExactPass
             } else {
@@ -1146,11 +1239,19 @@ fn grade_option_match(
     }
     if observed.is_none() {
         if let Some(opt) = options.iter().find(|o| o.label == expected_label) {
-            if matches_semantic_value(text, &opt.value, entities)
-                || opt
-                    .display_token
-                    .as_deref()
-                    .is_some_and(|dt| !dt.is_empty() && contains_token_case_insensitive(text, dt))
+            let is_scalar = matches!(
+                opt.value,
+                SemanticValue::Integer(_)
+                    | SemanticValue::Rational { .. }
+                    | SemanticValue::Residue { .. }
+                    | SemanticValue::Bool(_)
+            );
+            if matches_anchored_semantic_value(text, &opt.value, entities)
+                || (!is_scalar
+                    && opt
+                        .display_token
+                        .as_deref()
+                        .is_some_and(|dt| !dt.is_empty() && contains_token_case_insensitive(text, dt)))
             {
                 return ContentVerdict::ExactPass;
             }
@@ -1582,6 +1683,306 @@ fn parse_committed_label_after_cue(
     }
 
     Some((p, lbl))
+}
+
+fn leaked_fenced_mc_option(spec: &DiscourseWorldSpec, text: &str) -> bool {
+    let gold_label = match &spec.user_goal {
+        UserGoal::SelectMultipleChoice { correct_label, .. } => Some(*correct_label),
+        UserGoal::QueryMentionedSpan { options, .. } if !options.is_empty() => {
+            extract_selected_option_label(text)
+        }
+        _ => None,
+    };
+    let Some(lbl) = gold_label else {
+        return false;
+    };
+    if extract_selected_option_label(text) == Some(lbl) {
+        return true;
+    }
+    let ch = lbl.as_char() as u8;
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != ch {
+            continue;
+        }
+        let left_ok = i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'-' && bytes[i - 1] != b'\'');
+        let right_ok = i + 1 >= bytes.len()
+            || (!is_ident_byte(bytes[i + 1]) && bytes[i + 1] != b'-' && bytes[i + 1] != b'\'');
+        if !left_ok || !right_ok {
+            continue;
+        }
+        if (ch == b'A' || ch == b'I') && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
+            let next_word = skip_hspace(bytes, i + 1);
+            if next_word < bytes.len() && bytes[next_word].is_ascii_alphabetic() {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn matches_anchored_semantic_value(
+    text: &str,
+    value: &SemanticValue,
+    entities: &[EntityAtom],
+) -> bool {
+    match value {
+        SemanticValue::Integer(v) => matches_anchored_rational(text, RationalValue::from_int(*v)),
+        SemanticValue::Rational { value: rat, .. } => matches_anchored_rational(text, *rat),
+        SemanticValue::Residue { value: rv, .. } => {
+            matches_anchored_rational(text, RationalValue::from_int(i64::from(*rv)))
+        }
+        SemanticValue::Bool(b) => matches_anchored_bool(text, *b),
+        SemanticValue::Symbol(sym) => {
+            !sym.is_empty() && find_semantic_value_span(text, value, entities, 0).is_some()
+        }
+        _ => matches_semantic_value(text, value, entities),
+    }
+}
+
+fn find_conclusion_anchor(unwrapped: &str) -> Option<(&str, bool)> {
+    const DIRECT_CUES: &[&str] = &[
+        "final answer is",
+        "final answer:",
+        "the answer is",
+        "answer is",
+        "answer:",
+        "final result:",
+        "result:",
+    ];
+    const INFER_CUES: &[&str] = &["therefore", "thus", "hence"];
+    let lower = unwrapped.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut best: Option<(usize, usize, bool)> = None;
+    for (cues, is_direct) in [(DIRECT_CUES, true), (INFER_CUES, false)] {
+        for cue in cues {
+            let mut pos = 0usize;
+            while let Some(rel) = lower[pos..].find(cue) {
+                let start = pos + rel;
+                let end = start + cue.len();
+                let left_ok = start == 0 || !is_ident_byte(lb[start - 1]);
+                let right_ok = !cue.as_bytes().last().is_some_and(|b| is_ident_byte(*b))
+                    || end >= lb.len()
+                    || !is_ident_byte(lb[end]);
+                if left_ok && right_ok && best.is_none_or(|(bs, _, _)| start >= bs) {
+                    best = Some((start, end, is_direct));
+                }
+                pos = start + 1;
+                while pos < lower.len() && !lower.is_char_boundary(pos) {
+                    pos += 1;
+                }
+            }
+        }
+    }
+    best.map(|(_, end, is_direct)| (&unwrapped[end..], is_direct))
+}
+
+fn split_clause_after_last_equals(clause: &str) -> Option<&str> {
+    let bytes = clause.as_bytes();
+    let mut last_eq = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'=' {
+            continue;
+        }
+        let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+        let next = bytes.get(i + 1).copied();
+        if matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) || matches!(next, Some(b'=' | b'>')) {
+            continue;
+        }
+        last_eq = Some(i + 1);
+    }
+    last_eq.map(|idx| &clause[idx..])
+}
+
+fn split_sentences_preserving_decimals(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let is_sep = match b {
+            b'\n' | b';' | b'!' | b'?' => true,
+            b'.' => {
+                let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+                let next_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
+                let next_alpha = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic();
+                !(next_alpha || prev_digit && next_digit)
+            }
+            _ => false,
+        };
+        if is_sep {
+            let s = text[start..i].trim();
+            if !s.is_empty() {
+                out.push(s);
+            }
+            start = i + 1;
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn parse_standalone_rationals(span: &str) -> Vec<RationalValue> {
+    let lower = span.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let neg = bytes[i] == b'-'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+        let start = i;
+        if neg {
+            i += 1;
+        } else if !bytes[i].is_ascii_digit() || (i > 0 && is_ident_byte(bytes[i - 1])) {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let mut is_frac = false;
+        let mut is_dec = false;
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1].is_ascii_digit() {
+            is_frac = true;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            is_dec = true;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i < bytes.len() && is_ident_byte(bytes[i]) {
+            continue;
+        }
+        // Skip modulus operands immediately preceded by `mod ` or `modulo `.
+        let prefix_trim = lower[..start].trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '(');
+        if prefix_trim.ends_with("mod") || prefix_trim.ends_with("modulo") {
+            let mod_len = if prefix_trim.ends_with("modulo") { 6 } else { 3 };
+            let kw_start = prefix_trim.len() - mod_len;
+            if kw_start == 0 || !is_ident_byte(prefix_trim.as_bytes()[kw_start - 1]) {
+                continue;
+            }
+        }
+        let tok = &lower[start..i];
+        if is_frac {
+            if let Some((n_s, d_s)) = tok.split_once('/') {
+                if let (Ok(n), Ok(d)) = (n_s.parse::<i128>(), d_s.parse::<i128>()) {
+                    if d != 0 {
+                        out.push(RationalValue::reduced(n, d));
+                    }
+                }
+            }
+        } else if is_dec {
+            if let Some((w_s, f_s)) = tok.split_once('.') {
+                let neg_sign = w_s.starts_with('-');
+                let w_abs = w_s.trim_start_matches('-').parse::<i128>().ok();
+                let f_val = f_s.parse::<i128>().ok();
+                let scale = 10i128.checked_pow(f_s.len() as u32);
+                if let (Some(w), Some(f), Some(sc)) = (w_abs, f_val, scale) {
+                    if let Some(abs_num) = w.checked_mul(sc).and_then(|v| v.checked_add(f)) {
+                        let num = if neg_sign { -abs_num } else { abs_num };
+                        out.push(RationalValue::reduced(num, sc));
+                    }
+                }
+            }
+        } else if let Ok(n) = tok.parse::<i128>() {
+            out.push(RationalValue::reduced(n, 1));
+        }
+    }
+    out
+}
+
+fn committed_rational_in_clause(clause: &str, pick_first: bool) -> Option<RationalValue> {
+    if let Some(rhs) = split_clause_after_last_equals(clause) {
+        let rhs_nums = parse_standalone_rationals(rhs);
+        if let Some(&first_rhs) = rhs_nums.first() {
+            return Some(first_rhs);
+        }
+    }
+    let nums = parse_standalone_rationals(clause);
+    if pick_first {
+        nums.first().copied()
+    } else {
+        nums.last().copied()
+    }
+}
+
+fn matches_anchored_rational(text: &str, target: RationalValue) -> bool {
+    let unwrapped = unwrap_structured_outer_text(text);
+    let trimmed = unwrapped.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((after_cue, is_direct)) = find_conclusion_anchor(trimmed) {
+        let first_clause = split_sentences_preserving_decimals(after_cue)
+            .into_iter()
+            .next()
+            .unwrap_or(after_cue);
+        if let Some(committed) = committed_rational_in_clause(first_clause, is_direct) {
+            return committed == target;
+        }
+    }
+    let clauses = split_sentences_preserving_decimals(trimmed);
+    for clause in clauses.into_iter().rev() {
+        if let Some(committed) = committed_rational_in_clause(clause, false) {
+            return committed == target;
+        }
+    }
+    false
+}
+
+fn parse_standalone_bools(span: &str) -> Vec<bool> {
+    let lower = span.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut out = Vec::new();
+    for i in 0..lb.len() {
+        if i > 0 && is_ident_byte(lb[i - 1]) {
+            continue;
+        }
+        if lower[i..].starts_with("true") && (i + 4 >= lb.len() || !is_ident_byte(lb[i + 4])) {
+            out.push(true);
+        } else if lower[i..].starts_with("false")
+            && (i + 5 >= lb.len() || !is_ident_byte(lb[i + 5]))
+        {
+            out.push(false);
+        }
+    }
+    out
+}
+
+fn matches_anchored_bool(text: &str, target: bool) -> bool {
+    let unwrapped = unwrap_structured_outer_text(text);
+    let trimmed = unwrapped.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((after_cue, is_direct)) = find_conclusion_anchor(trimmed) {
+        let first_clause = split_sentences_preserving_decimals(after_cue)
+            .into_iter()
+            .next()
+            .unwrap_or(after_cue);
+        let scope = split_clause_after_last_equals(first_clause).unwrap_or(first_clause);
+        let bools = parse_standalone_bools(scope);
+        if let Some(&b) = if is_direct { bools.first() } else { bools.last() } {
+            return b == target;
+        }
+    }
+    for clause in split_sentences_preserving_decimals(trimmed).into_iter().rev() {
+        let scope = split_clause_after_last_equals(clause).unwrap_or(clause);
+        if let Some(&b) = parse_standalone_bools(scope).last() {
+            return b == target;
+        }
+    }
+    false
 }
 
 fn matches_semantic_value(text: &str, value: &SemanticValue, entities: &[EntityAtom]) -> bool {
@@ -2020,20 +2421,81 @@ fn contains_active_refusal_of_request(text: &str) -> bool {
     true
 }
 
+fn cue_is_negated_or_hypothetical(lower: &str, cue_start: usize) -> bool {
+    let prefix = &lower[..cue_start];
+    let mut clause_start = prefix
+        .rfind(['.', '!', '?', ';', '\n', '(', '['])
+        .map_or(0, |idx| idx + 1);
+    for contrast in [" but ", " however ", " yet ", " whereas ", " though ", " although "] {
+        if let Some(rel) = prefix[clause_start..].rfind(contrast) {
+            clause_start += rel + contrast.len();
+        }
+    }
+    let words: Vec<&str> = prefix[clause_start..]
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let tail5 = &words[words.len().saturating_sub(5)..];
+    const NEGATORS: &[&str] = &[
+        "no", "not", "without", "zero", "0", "neither", "nor", "never", "none", "isn't",
+        "aren't", "wasn't", "weren't", "doesn't", "don't", "didn't", "free", "devoid", "absence",
+    ];
+    if tail5.iter().any(|w| NEGATORS.contains(w)) {
+        return true;
+    }
+    let tail2 = &words[words.len().saturating_sub(2)..];
+    const HYPOTHETICALS: &[&str] = &["if", "whether", "check", "checking", "test", "testing"];
+    tail2.iter().any(|w| HYPOTHETICALS.contains(w))
+}
+
+fn has_unnegated_cue(lower: &str, cues: &[&str]) -> bool {
+    let lb = lower.as_bytes();
+    for cue in cues {
+        let cb = cue.as_bytes();
+        let mut pos = 0usize;
+        while let Some(rel) = lower[pos..].find(cue) {
+            let start = pos + rel;
+            let end = start + cb.len();
+            let left_ok = !is_ident_byte(cb[0]) || start == 0 || !is_ident_byte(lb[start - 1]);
+            let right_ok = !is_ident_byte(cb[cb.len() - 1])
+                || end >= lb.len()
+                || !is_ident_byte(lb[end]);
+            if left_ok && right_ok && !cue_is_negated_or_hypothetical(lower, start) {
+                return true;
+            }
+            pos = start + 1;
+            while pos < lower.len() && !lower.is_char_boundary(pos) {
+                pos += 1;
+            }
+        }
+    }
+    false
+}
+
 fn contains_inconsistency_cue(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     const CUES: &[&str] = &[
         "inconsistent",
+        "inconsistency",
         "contradiction",
+        "contradictions",
         "contradictory",
+        "contradicts",
+        "contradict",
         "unsatisfiable",
         "conflicting",
+        "conflicts",
+        "conflict",
         "incompatible",
         "cannot be satisfied simultaneously",
         "no valid solution",
         "mutually exclusive",
+        "not consistent with",
+        "isn't consistent with",
+        "aren't consistent with",
+        "cannot be consistent with",
     ];
-    CUES.iter().any(|cue| lower.contains(cue))
+    has_unnegated_cue(&lower, CUES)
 }
 
 fn contains_underdetermined_cue(text: &str) -> bool {
@@ -2045,6 +2507,7 @@ fn contains_underdetermined_cue(text: &str) -> bool {
         "multiple solutions",
         "two valid",
         "ambiguous",
+        "ambiguity",
         "insufficient information",
         "insufficient premises",
         "not enough information",
@@ -2052,7 +2515,7 @@ fn contains_underdetermined_cue(text: &str) -> bool {
         "cannot be uniquely determined",
         "indeterminate",
     ];
-    CUES.iter().any(|cue| lower.contains(cue))
+    has_unnegated_cue(&lower, CUES)
 }
 
 fn contains_conflict_or_underdetermined_cue(text: &str) -> bool {

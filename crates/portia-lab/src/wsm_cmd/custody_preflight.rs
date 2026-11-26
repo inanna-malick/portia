@@ -35,6 +35,15 @@ pub enum WsmEvalRowKind {
     RowBLarkSpanCartridge,
 }
 
+impl WsmEvalRowKind {
+    /// Alias matching `Brick 2C6a` fixed-tensor runtime multiplexer terminology.
+    #[allow(non_upper_case_globals)]
+    pub const RowA2FixedTensorMux: Self = Self::RowA2BranchlessRuntimeMux;
+}
+
+/// Type alias matching `WsmRowKind` references in `Brick 2C` specs.
+pub type WsmRowKind = WsmEvalRowKind;
+
 /// Cryptographic & isolation preflight receipt verified prior to external scorer launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodyPreflightReceipt {
@@ -48,27 +57,168 @@ pub struct CustodyPreflightReceipt {
     pub preflight_ok: bool,
 }
 
-fn preflight_checkpoint_registry() -> &'static Mutex<BTreeMap<PathBuf, PathBuf>> {
-    static REGISTRY: OnceLock<Mutex<BTreeMap<PathBuf, PathBuf>>> = OnceLock::new();
+#[derive(Clone)]
+struct PreflightArmRegistration {
+    checkpoint_dir: PathBuf,
+    custody_root: PathBuf,
+}
+
+fn preflight_checkpoint_registry() -> &'static Mutex<BTreeMap<PathBuf, PreflightArmRegistration>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<PathBuf, PreflightArmRegistration>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 pub(crate) fn lookup_preflight_checkpoint_dir(isolated_arm_dir: &Path) -> Option<PathBuf> {
     let guard = preflight_checkpoint_registry().lock().ok()?;
-    guard.get(isolated_arm_dir).cloned().or_else(|| {
-        let canon = fs::canonicalize(isolated_arm_dir).ok()?;
-        guard.get(&canon).cloned()
-    })
+    guard
+        .get(isolated_arm_dir)
+        .map(|r| r.checkpoint_dir.clone())
+        .or_else(|| {
+            let canon = fs::canonicalize(isolated_arm_dir).ok()?;
+            guard.get(&canon).map(|r| r.checkpoint_dir.clone())
+        })
 }
 
-fn record_preflight_checkpoint_dir(isolated_arm_dir: &Path, checkpoint_dir: &Path) {
-    let resolved_ckpt = fs::canonicalize(checkpoint_dir).unwrap_or_else(|_| checkpoint_dir.to_path_buf());
+pub(crate) fn lookup_preflight_custody_root(isolated_arm_dir: &Path) -> Option<PathBuf> {
+    let guard = preflight_checkpoint_registry().lock().ok()?;
+    guard
+        .get(isolated_arm_dir)
+        .map(|r| r.custody_root.clone())
+        .or_else(|| {
+            let canon = fs::canonicalize(isolated_arm_dir).ok()?;
+            guard.get(&canon).map(|r| r.custody_root.clone())
+        })
+}
+
+fn record_preflight_arm_paths(isolated_arm_dir: &Path, checkpoint_dir: &Path, custody_root: &Path) {
+    let resolved_ckpt =
+        fs::canonicalize(checkpoint_dir).unwrap_or_else(|_| checkpoint_dir.to_path_buf());
+    let resolved_custody =
+        fs::canonicalize(custody_root).unwrap_or_else(|_| custody_root.to_path_buf());
+    let reg = PreflightArmRegistration {
+        checkpoint_dir: resolved_ckpt,
+        custody_root: resolved_custody,
+    };
     if let Ok(mut guard) = preflight_checkpoint_registry().lock() {
-        guard.insert(isolated_arm_dir.to_path_buf(), resolved_ckpt.clone());
+        guard.insert(isolated_arm_dir.to_path_buf(), reg.clone());
         if let Ok(canon_arm) = fs::canonicalize(isolated_arm_dir) {
-            guard.insert(canon_arm, resolved_ckpt);
+            guard.insert(canon_arm, reg);
         }
     }
+}
+
+/// Validate that `candidate` resolves strictly inside `custody_root` (`0` `..` or symlink escapes!).
+pub(crate) fn validate_path_inside_custody_root(
+    custody_root: &Path,
+    candidate: &Path,
+    label: &str,
+    must_exist: bool,
+) -> Result<PathBuf> {
+    let root_meta = fs::metadata(custody_root).with_context(|| {
+        format!(
+            "custody_root does not exist while validating {label}: {}",
+            custody_root.display()
+        )
+    })?;
+    ensure!(
+        root_meta.is_dir(),
+        "custody_root is not a directory: {}",
+        custody_root.display()
+    );
+    let canon_root = fs::canonicalize(custody_root)
+        .with_context(|| format!("failed canonicalizing custody_root {}", custody_root.display()))?;
+
+    if must_exist {
+        let target_meta = fs::metadata(candidate).with_context(|| {
+            format!(
+                "{label} does not exist or is a broken symlink: {}",
+                candidate.display()
+            )
+        })?;
+        ensure!(
+            target_meta.is_file(),
+            "{label} must be an existing regular file inside custody_root: {}",
+            candidate.display()
+        );
+        let canon_target = fs::canonicalize(candidate)
+            .with_context(|| format!("failed canonicalizing {label} {}", candidate.display()))?;
+        ensure!(
+            canon_target.starts_with(&canon_root) && canon_target != canon_root,
+            "custody boundary violation: {label} ({}) resolves outside custody_root ({})",
+            canon_target.display(),
+            canon_root.display()
+        );
+        return Ok(canon_target);
+    }
+
+    ensure!(
+        !candidate.as_os_str().is_empty() && candidate.file_name().is_some(),
+        "{label} must specify a file path inside custody_root: {}",
+        candidate.display()
+    );
+    for comp in candidate.components() {
+        ensure!(
+            !matches!(comp, Component::ParentDir),
+            "custody boundary violation: {label} must not contain '..' parent traversal: {}",
+            candidate.display()
+        );
+    }
+    ensure!(
+        candidate.symlink_metadata().is_err(),
+        "non-resuming custody violation: {label} already exists at {}",
+        candidate.display()
+    );
+
+    let mut existing_ancestor: Option<&Path> = None;
+    for anc in candidate.ancestors().skip(1) {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if anc.exists() {
+            existing_ancestor = Some(anc);
+            break;
+        }
+    }
+    let anc = existing_ancestor.ok_or_else(|| {
+        anyhow::anyhow!(
+            "custody boundary violation: {label} ({}) shares no existing ancestor with custody_root ({})",
+            candidate.display(),
+            canon_root.display()
+        )
+    })?;
+    let canon_anc = fs::canonicalize(anc).with_context(|| {
+        format!(
+            "failed canonicalizing existing ancestor {} for {label}",
+            anc.display()
+        )
+    })?;
+    let rel_tail = candidate.strip_prefix(anc).with_context(|| {
+        format!(
+            "failed stripping ancestor {} from {}",
+            anc.display(),
+            candidate.display()
+        )
+    })?;
+    for comp in rel_tail.components() {
+        ensure!(
+            matches!(comp, Component::Normal(_)),
+            "custody boundary violation: invalid relative segment in {label}: {}",
+            candidate.display()
+        );
+    }
+    let resolved = canon_anc.join(rel_tail);
+    ensure!(
+        resolved.starts_with(&canon_root) && resolved != canon_root,
+        "custody boundary violation: {label} ({}) resolves outside custody_root ({})",
+        resolved.display(),
+        canon_root.display()
+    );
+    ensure!(
+        resolved.symlink_metadata().is_err(),
+        "non-resuming custody violation: {label} already exists at {}",
+        resolved.display()
+    );
+    Ok(resolved)
 }
 
 pub(crate) const fn suite_slug(suite: WsmSuiteKind) -> &'static str {
@@ -118,9 +268,11 @@ pub(crate) fn parse_wsm_suite_kind(raw: &str) -> Result<WsmSuiteKind> {
 pub(crate) fn parse_wsm_eval_row_kind(raw: &str) -> Result<WsmEvalRowKind> {
     match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "row_a1_static_checkpoint" | "row_a1" | "a1" => Ok(WsmEvalRowKind::RowA1StaticCheckpoint),
-        "row_a2_branchless_runtime_mux" | "row_a2" | "a2" => {
-            Ok(WsmEvalRowKind::RowA2BranchlessRuntimeMux)
-        }
+        "row_a2_branchless_runtime_mux"
+        | "row_a2_fixed_tensor_mux"
+        | "fixed_tensor_mux"
+        | "row_a2"
+        | "a2" => Ok(WsmEvalRowKind::RowA2BranchlessRuntimeMux),
         "row_b_lark_span_cartridge" | "row_b" | "b" => Ok(WsmEvalRowKind::RowBLarkSpanCartridge),
         other => bail!(
             "unrecognized WSM row_kind {other:?}; expected row_a1_static_checkpoint, row_a2_branchless_runtime_mux, or row_b_lark_span_cartridge"
@@ -258,9 +410,15 @@ fn hash_file_stream_sha256(path: &Path) -> Result<(u64, [u8; 32])> {
 }
 
 fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
+    let ckpt_meta = fs::metadata(checkpoint_dir).with_context(|| {
+        format!(
+            "checkpoint_dir does not exist or is a broken symlink: {}",
+            checkpoint_dir.display()
+        )
+    })?;
     ensure!(
-        checkpoint_dir.is_dir(),
-        "checkpoint_dir does not exist or is not a directory: {}",
+        ckpt_meta.is_dir(),
+        "checkpoint_dir is not a directory: {}",
         checkpoint_dir.display()
     );
     let receipt_path = checkpoint_dir.join("portia_export_receipt.json");
@@ -288,11 +446,17 @@ fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
     }
 
     let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
-    for entry in WalkDir::new(checkpoint_dir).follow_links(false) {
+    for entry in WalkDir::new(checkpoint_dir).follow_links(true) {
         let entry = entry.with_context(|| {
             format!("failed walking checkpoint_dir {}", checkpoint_dir.display())
         })?;
-        if entry.file_type().is_file() {
+        let entry_meta = fs::metadata(entry.path()).with_context(|| {
+            format!(
+                "missing or broken symlink inside checkpoint_dir: {}",
+                entry.path().display()
+            )
+        })?;
+        if entry_meta.is_file() {
             let rel = entry
                 .path()
                 .strip_prefix(checkpoint_dir)
@@ -305,7 +469,7 @@ fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
     rel_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     ensure!(
-        checkpoint_dir.join("config.json").is_file(),
+        fs::metadata(checkpoint_dir.join("config.json")).is_ok_and(|m| m.is_file()),
         "checkpoint_dir missing required config.json: {}",
         checkpoint_dir.display()
     );
@@ -641,7 +805,7 @@ pub fn preflight_untouched_wsm_runner(
         stage_topic_fence_assets(wsm_repo_dir, &isolated_arm_dir)?;
     }
 
-    record_preflight_checkpoint_dir(&isolated_arm_dir, checkpoint_dir);
+    record_preflight_arm_paths(&isolated_arm_dir, checkpoint_dir, custody_root);
 
     Ok(CustodyPreflightReceipt {
         suite,
@@ -807,6 +971,113 @@ mod tests {
             "arm_dup",
             WsmSuiteKind::GsmTest,
             WsmEvalRowKind::RowA2BranchlessRuntimeMux,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn follows_hf_blob_symlinks_and_rejects_broken_symlinks_or_custody_escapes() {
+        let tmp = TempDir::new().unwrap();
+        let (wsm, _, custody) = make_mock_wsm_and_ckpt(tmp.path());
+
+        let hf_model = tmp.path().join("hf_hub/models--Qwen--Qwen3-0.6B");
+        let blobs = hf_model.join("blobs");
+        let snap = hf_model.join("snapshots/abc12345");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+
+        let cfg_bytes = br#"{"model_type":"qwen3"}"#;
+        let hdr_json = br#"{"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+        let mut st_bytes = Vec::new();
+        st_bytes.extend_from_slice(&(hdr_json.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(hdr_json);
+        st_bytes.extend_from_slice(&[0x00, 0x3F, 0x80, 0x3F]);
+
+        fs::write(blobs.join("sha_cfg"), cfg_bytes).unwrap();
+        fs::write(blobs.join("sha_st"), &st_bytes).unwrap();
+        std::os::unix::fs::symlink("../../blobs/sha_cfg", snap.join("config.json")).unwrap();
+        std::os::unix::fs::symlink("../../blobs/sha_st", snap.join("model.safetensors")).unwrap();
+
+        let mat = tmp.path().join("materialized_ckpt");
+        fs::create_dir_all(&mat).unwrap();
+        fs::write(mat.join("config.json"), cfg_bytes).unwrap();
+        fs::write(mat.join("model.safetensors"), &st_bytes).unwrap();
+
+        let r_sym = preflight_untouched_wsm_runner(
+            &wsm,
+            &snap,
+            &custody,
+            "camp_hf",
+            "sym_arm",
+            WsmSuiteKind::BbhCompose,
+            WsmEvalRowKind::RowA1StaticCheckpoint,
+        )
+        .unwrap();
+        let r_mat = preflight_untouched_wsm_runner(
+            &wsm,
+            &mat,
+            &custody,
+            "camp_hf",
+            "mat_arm",
+            WsmSuiteKind::BbhCompose,
+            WsmEvalRowKind::RowA1StaticCheckpoint,
+        )
+        .unwrap();
+        assert_eq!(
+            r_sym.checkpoint_or_bundle_sha256,
+            r_mat.checkpoint_or_bundle_sha256,
+            "HF Hub symlink snapshot must match materialized snapshot digest"
+        );
+
+        // Mutating the underlying HF blob alters the snapshot digest (proving symlink target was hashed).
+        let mut st_mut = st_bytes.clone();
+        let last = st_mut.len() - 1;
+        st_mut[last] ^= 0x01;
+        fs::write(blobs.join("sha_st"), &st_mut).unwrap();
+        let r_sym_mut = preflight_untouched_wsm_runner(
+            &wsm,
+            &snap,
+            &custody,
+            "camp_hf",
+            "sym_mut_arm",
+            WsmSuiteKind::BbhCompose,
+            WsmEvalRowKind::RowA1StaticCheckpoint,
+        )
+        .unwrap();
+        assert_ne!(
+            r_sym.checkpoint_or_bundle_sha256,
+            r_sym_mut.checkpoint_or_bundle_sha256
+        );
+
+        // Broken symlink inside snapshot fails closed.
+        std::os::unix::fs::symlink("../../blobs/missing_blob", snap.join("extra.bin")).unwrap();
+        assert!(preflight_untouched_wsm_runner(
+            &wsm,
+            &snap,
+            &custody,
+            "camp_hf",
+            "broken_sym_arm",
+            WsmSuiteKind::BbhCompose,
+            WsmEvalRowKind::RowA1StaticCheckpoint,
+        )
+        .is_err());
+
+        // Custody path guard rejects `..` traversal and symlinks escaping `custody_root`.
+        let outside = tmp.path().join("outside_secret.json");
+        fs::write(&outside, "[]").unwrap();
+        assert!(
+            validate_path_inside_custody_root(&custody, &outside, "ctrl", true).is_err()
+        );
+        let escape_link = custody.join("escape_link.json");
+        std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+        assert!(
+            validate_path_inside_custody_root(&custody, &escape_link, "ctrl", true).is_err()
+        );
+        assert!(validate_path_inside_custody_root(
+            &custody,
+            &custody.join("../escaped_save.json"),
+            "save",
+            false
         )
         .is_err());
     }
