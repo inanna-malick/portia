@@ -544,31 +544,9 @@ fn parse_http_worker_response(body_str: &str, http_status: u16) -> Result<Worker
         }
     })?;
 
-    if let Some(obj) = val.as_object() {
-        if obj.contains_key("jsonrpc") {
-            if let Some(err_obj) = obj.get("error").filter(|v| !v.is_null()) {
-                let msg = err_obj
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| err_obj.to_string());
-                return Err(WorkerFatalError::RemoteWorkerError { message: msg }.into());
-            }
-            if let Some(res_val) = obj.get("result") {
-                return serde_json::from_value(res_val.clone()).map_err(|e| {
-                    WorkerFatalError::InvalidWireJson {
-                        raw: res_val.to_string(),
-                        detail: e.to_string(),
-                    }
-                    .into()
-                });
-            }
-        }
-    }
-
     if !(200..300).contains(&http_status) {
         if let Ok(WorkerResponse::Error { message }) =
-            serde_json::from_value::<WorkerResponse>(val.clone())
+            serde_json::from_value::<WorkerResponse>(val)
         {
             return Err(WorkerFatalError::RemoteWorkerError { message }.into());
         }

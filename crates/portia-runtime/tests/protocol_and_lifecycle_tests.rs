@@ -842,27 +842,19 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
                         })
                     } else {
                         serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": 1,
-                            "result": {
-                                "status": "runtime_metadata",
-                                "provenance": { "requested_model": "thinkingmachines/Inkling-2-Mini" },
-                                "available_banks": ["OrientTrunk", "ExoPayload:rg"]
-                            }
+                            "status": "runtime_metadata",
+                            "provenance": { "requested_model": "thinkingmachines/Inkling-2-Mini" },
+                            "available_banks": ["OrientTrunk", "ExoPayload:rg"]
                         })
                     }
                 }
                 "reload_cartridge_bundle" => serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "status": "runtime_metadata",
-                        "provenance": {
-                            "requested_model": "thinkingmachines/Inkling-2-Mini",
-                            "cartridge_mounted": false
-                        },
-                        "available_banks": []
-                    }
+                    "status": "runtime_metadata",
+                    "provenance": {
+                        "requested_model": "thinkingmachines/Inkling-2-Mini",
+                        "cartridge_mounted": false
+                    },
+                    "available_banks": []
                 }),
                 "drop_kv_slot" => serde_json::json!({
                     "status": "kv_slot_dropped",
@@ -1841,17 +1833,13 @@ mod http_cas_and_resilience_suite {
                             .expect("ser")
                         }
                         "reload_cartridge_bundle" => serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "status": "runtime_metadata",
-                        "provenance": {
-                            "requested_model": "thinkingmachines/Inkling-2-Mini",
-                            "cartridge_mounted": false
-                        },
-                        "available_banks": []
-                    }
-                }),
+                            "status": "runtime_metadata",
+                            "provenance": {
+                                "requested_model": "thinkingmachines/Inkling-2-Mini",
+                                "cartridge_mounted": false
+                            },
+                            "available_banks": []
+                        }),
                 "drop_kv_slot" => serde_json::json!({
                             "status": "kv_slot_dropped",
                             "kv_slot": val["kv_slot"],
