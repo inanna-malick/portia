@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Option-C 4-beat ISA, non-fatal `payload_truncated` `2x2x2` conservation, Beat-3 post-plan opcode
+"""Option-C 4-beat ISA, thinking/payload truncation and token conservation, Beat-3 post-plan opcode
 re-sample (`pre_plan_channel`), `TurnBoundarySnapshotStore` (`pin_memory=False`, `4`/`2` caps, evicted
 replay fallback), causal-SWA `splice_kv_slot`, cross-role `clone_kv_slot`, and job-scoped `page_inactive_slots`."""
 from __future__ import annotations
@@ -33,7 +33,6 @@ from inkling_worker.engine import (  # noqa: E402
     TOK_MODEL_END_SAMPLING,
     LiveInkling2LoopEngine,
     handle_inkling_worker_request,
-    strip_completed_thinking_spans,
     tokenize_tml_v0_wire_text,
 )
 from inkling_worker.kv_snapshots import (  # noqa: E402
@@ -148,11 +147,8 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
         self.assertFalse(ff_resp["payload_truncated"])
         wrapped_matcher.consume_tokens.assert_called_once_with(real_ff)
 
-    def test_root_cause_1_payload_truncated_2x2x2_conservation_and_alpha3_orient_truncation(self) -> None:
-        """Root Cause 1 + Alpha #3: Exhaustively verify all `2 x 2 x 2` combinations of
-        `(strip_completed_thinking_from_kv, thinking_truncated, payload_truncated)` under a strict `.lark`
-        grammar, proving `0` `RuntimeError` on payload truncation, exact KV/span token conservation,
-        and preservation of Beat-1 `thinking_truncated` across Beat-3 completion."""
+    def test_thinking_and_payload_truncation_preserve_turn_tokens(self) -> None:
+        """Exercise all four truncation combinations and the orient limit across a completed plan."""
         model, _, engine = fresh_mini_engine()
         prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, 44, TOK_END_MESSAGE]
         long_lark = r'start: "{\"alpha\":\"abcdefghij\",\"beta\":\"klmnopqrst\"}"'
@@ -160,74 +156,73 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
         orig_end_row = model.lm_head.weight[TOK_END_MESSAGE].detach().clone()
         orig_tok_row = model.lm_head.weight[65].detach().clone()
         try:
-            for strip_thinking in (False, True):
-                for force_think_trunc in (False, True):
-                    for force_pay_trunc in (False, True):
-                        with self.subTest(
-                            strip_thinking=strip_thinking,
-                            thinking_truncated=force_think_trunc,
-                            payload_truncated=force_pay_trunc,
-                        ):
-                            handle_inkling_worker_request(
-                                engine,
-                                {
-                                    "op": "prefill",
-                                    "kv_slot": "rc1_slot",
-                                    "bank": "Base",
-                                    "token_batches": [prompt_ids],
-                                    "reset_kv": True,
-                                },
+            for force_think_trunc in (False, True):
+                for force_pay_trunc in (False, True):
+                    with self.subTest(
+                        thinking_truncated=force_think_trunc,
+                        payload_truncated=force_pay_trunc,
+                    ):
+                        handle_inkling_worker_request(
+                            engine,
+                            {
+                                "op": "prefill",
+                                "kv_slot": "rc1_slot",
+                                "bank": "Base",
+                                "token_batches": [prompt_ids],
+                                "reset_kv": True,
+                            },
+                        )
+                        seq_before = int(engine._kv_slots["rc1_slot"].cache.get_seq_length())
+                        with torch.no_grad():
+                            if force_think_trunc:
+                                model.lm_head.weight[TOK_END_MESSAGE].fill_(-100.0)
+                                model.lm_head.weight[65].fill_(50.0)
+                            else:
+                                model.lm_head.weight[TOK_END_MESSAGE].fill_(50.0)
+                                model.lm_head.weight[65].copy_(orig_tok_row)
+
+                        out = handle_inkling_worker_request(
+                            engine,
+                            {
+                                "op": "generate_span",
+                                "kv_slot": "rc1_slot",
+                                "role_stance_bank": "Base",
+                                "orient_bank": "OrientTrunk",
+                                "open_thinking_envelope": True,
+                                "max_orient_thinking_tokens": 3,
+                                "sampling": {"temperature": 0.0, "seed": 11},
+                                "branches": [
+                                    {
+                                        "channel": "rg",
+                                        "plan_gear_shift": None,
+                                        "payload_bank": "ExoPayload:rg",
+                                        "payload_grammar": {"kind": "lark_grammar", "spec": long_lark},
+                                        "max_payload_tokens": 2 if force_pay_trunc else 64,
+                                    }
+                                ],
+                            },
+                        )
+                        self.assertEqual(out["status"], "generated_span")
+                        self.assertEqual(out["thinking_truncated"], force_think_trunc)
+                        self.assertEqual(out["payload_truncated"], force_pay_trunc)
+                        verify_option_c_pen_schedule(out["spans"])
+
+                        slot = engine._kv_slots["rc1_slot"]
+                        turn_ids = [tid for sp in out["spans"] for tid in sp["token_ids"]]
+                        self.assertEqual(out["seq_len_after"] - seq_before, len(turn_ids))
+                        self.assertEqual(slot.session_token_ids, prompt_ids + turn_ids)
+                        self.assertEqual(out["spans"][0]["token_ids"], [TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING])
+                        thinking_spans = [sp for sp in out["spans"] if sp["phase"] == "ThinkingBody"]
+                        self.assertEqual("".join(sp["text"] for sp in thinking_spans), out["orient_thinking_md"])
+                        thinking_width = sum(len(sp["token_ids"]) for sp in thinking_spans)
+                        self.assertEqual(thinking_width == 3, force_think_trunc)
+                        if force_pay_trunc:
+                            self.assertEqual(
+                                out["spans"][-1]["token_ids"],
+                                [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
                             )
-                            seq_before = int(engine._kv_slots["rc1_slot"].cache.get_seq_length())
-                            with torch.no_grad():
-                                if force_think_trunc:
-                                    model.lm_head.weight[TOK_END_MESSAGE].fill_(-100.0)
-                                    model.lm_head.weight[65].fill_(50.0)
-                                else:
-                                    model.lm_head.weight[TOK_END_MESSAGE].fill_(50.0)
-                                    model.lm_head.weight[65].copy_(orig_tok_row)
 
-                            out = handle_inkling_worker_request(
-                                engine,
-                                {
-                                    "op": "generate_span",
-                                    "kv_slot": "rc1_slot",
-                                    "role_stance_bank": "Base",
-                                    "orient_bank": "OrientTrunk",
-                                    "open_thinking_envelope": True,
-                                    "max_orient_thinking_tokens": 3,
-                                    "strip_completed_thinking_from_kv": strip_thinking,
-                                    "sampling": {"temperature": 0.0, "seed": 11},
-                                    "branches": [
-                                        {
-                                            "channel": "rg",
-                                            "plan_gear_shift": None,
-                                            "payload_bank": "ExoPayload:rg",
-                                            "payload_grammar": {"kind": "lark_grammar", "spec": long_lark},
-                                            "max_payload_tokens": 2 if force_pay_trunc else 64,
-                                        }
-                                    ],
-                                },
-                            )
-                            self.assertEqual(out["status"], "generated_span")
-                            self.assertEqual(out["thinking_truncated"], force_think_trunc)
-                            self.assertEqual(out["payload_truncated"], force_pay_trunc)
-                            verify_option_c_pen_schedule(out["spans"])
-
-                            slot = engine._kv_slots["rc1_slot"]
-                            span_tok_sum = sum(len(sp["token_ids"]) for sp in out["spans"])
-                            self.assertEqual(out["seq_len_after"] - seq_before, span_tok_sum)
-                            self.assertEqual(len(slot.session_token_ids), out["seq_len_after"])
-                            if strip_thinking and not force_think_trunc:
-                                self.assertFalse(any(sp["phase"] == "ThinkingBody" for sp in out["spans"]))
-                            if force_pay_trunc:
-                                self.assertEqual(
-                                    out["spans"][-1]["token_ids"],
-                                    [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
-                                )
-
-            # Alpha #3: Beat-1 `orient_truncated=True` + Beat-3 `plan` completing early (`saw_end_plan=True`)
-            # must STILL report `thinking_truncated == True` (and therefore NOT strip truncated CoT)!
+            # Reaching the orient budget still counts as truncated when the plan closes early.
             handle_inkling_worker_request(
                 engine,
                 {"op": "prefill", "kv_slot": "alpha3_slot", "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True},
@@ -257,7 +252,6 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                         "kv_slot": "alpha3_slot",
                         "open_thinking_envelope": True,
                         "max_orient_thinking_tokens": 2,
-                        "strip_completed_thinking_from_kv": True,
                         "sampling": {"temperature": 0.0, "seed": 7},
                         "branches": [
                             {
@@ -276,7 +270,10 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                     },
                 )
             self.assertTrue(out_a3["thinking_truncated"])
-            self.assertTrue(any(sp["phase"] == "ThinkingBody" for sp in out_a3["spans"]))
+            self.assertEqual(
+                [sp["token_ids"] for sp in out_a3["spans"] if sp["phase"] == "ThinkingBody"],
+                [[65, 65]],
+            )
         finally:
             with torch.no_grad():
                 model.lm_head.weight[TOK_END_MESSAGE].copy_(orig_end_row)
@@ -329,7 +326,6 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                     "orient_bank": "OrientTrunk",
                     "open_thinking_envelope": True,
                     "max_orient_thinking_tokens": 2,
-                    "strip_completed_thinking_from_kv": False,
                     "sampling": {"temperature": 0.0, "seed": 29},
                     "branches": [
                         {
@@ -383,7 +379,7 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
 
     def test_alpha1_snapshot_caps_pageable_cpu_and_beta1_evicted_replay_fallback(self) -> None:
         """Alpha #1 + Beta #1 + Oracle 4: Verify `pin_memory=False` (`0` pinned tensors), `max_snapshots=4` /
-        `auto_snapshots=2`, `0` child snapshot cloning, `< 1e-6` thinking-strip replay parity, and graceful
+        `auto_snapshots=2`, `0` child snapshot cloning, `< 1e-6` snapshot replay parity, and graceful
         `replay_from_snapshot` prefix-recompute fallback when an older snapshot was LRU-evicted after `> 6` turns."""
         _, _, engine = fresh_mini_engine()
         slot = engine._kv_slots["default"]
@@ -504,7 +500,6 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
             },
         )
         self.assertLess(float((slot.last_logits - ref_logits_t0).abs().max().item()), 1e-6)
-        self.assertEqual(len(strip_completed_thinking_spans([], "OrientTrunk")), 0)
 
     @settings(max_examples=6, deadline=None, phases=(Phase.explicit, Phase.reuse, Phase.generate))
     @given(

@@ -284,7 +284,6 @@ class SharedPrefixRadixBranchCache:
         self.global_slots: dict[int, _GlobalHubSlot] = {}
         self.swa_slots: dict[int, _SwaSlot] = {}
         self.conv_states: list[list[torch.Tensor]] = []
-        self._initial_prefix_convs: list[list[torch.Tensor]] = []
         self._conv_crop_ring: list[list[torch.Tensor]] = []
         self._sibling_crop_cursor: list[int] = [0 for _ in range(self.k_siblings)]
         self._sibling_crop_depth: list[int] = [0 for _ in range(self.k_siblings)]
@@ -368,14 +367,8 @@ class SharedPrefixRadixBranchCache:
 
             conv_dims = (c_kv_dim, c_kv_dim, self.d_model, self.d_model)
             slot_convs: list[torch.Tensor] = []
-            slot_init_convs: list[torch.Tensor] = []
             slot_rings: list[torch.Tensor] = []
             for s_idx, c_dim in enumerate(conv_dims):
-                init_single = torch.zeros(
-                    (1, c_dim, self.conv_kernel_size),
-                    dtype=torch.float32,
-                    device=self.device,
-                )
                 buf = torch.zeros(
                     (self.k_siblings, c_dim, self.conv_kernel_size),
                     dtype=torch.float32,
@@ -389,14 +382,10 @@ class SharedPrefixRadixBranchCache:
                     src_c = src_layer.conv_states[s_idx].detach().to(device=self.device, dtype=torch.float32)
                     src_len = int(src_c.shape[-1])
                     keep = min(src_len, self.conv_kernel_size)
-                    init_single[:, :, self.conv_kernel_size - keep :].copy_(
-                        src_c[:, :, src_len - keep :]
-                    )
                     buf[:, :, self.conv_kernel_size - keep :].copy_(
                         src_c[:, :, src_len - keep :].expand(self.k_siblings, -1, -1)
                     )
                 slot_convs.append(buf)
-                slot_init_convs.append(init_single)
                 slot_rings.append(
                     torch.zeros(
                         (self.max_crop_history, self.k_siblings, c_dim, self.conv_kernel_size),
@@ -405,7 +394,6 @@ class SharedPrefixRadixBranchCache:
                     )
                 )
             self.conv_states.append(slot_convs)
-            self._initial_prefix_convs.append(slot_init_convs)
             self._conv_crop_ring.append(slot_rings)
 
         self._mode_single_idx: int | None = None
@@ -585,20 +573,6 @@ class SharedPrefixRadixBranchCache:
         self.delta_lens[k : k + 1].sub_(n)
         self._max_delta_used = max(self._delta_lens_py, default=0)
         return self._delta_lens_py[k]
-
-    def reset_sibling_to_prefix(self, k_idx: int) -> None:
-        """Reset sibling `k_idx`'s delta length and `192` `ShortConv` states cleanly back to the shared prefix."""
-        k = int(k_idx)
-        if not 0 <= k < self.k_siblings:
-            raise ValueError(f"k_idx {k} out of range 0..{self.k_siblings}")
-        for c_idx in range(self.total_visits):
-            for s_idx in range(4):
-                self.conv_states[c_idx][s_idx][k : k + 1].copy_(self._initial_prefix_convs[c_idx][s_idx])
-        self._sibling_crop_cursor[k] = 0
-        self._sibling_crop_depth[k] = 0
-        self._delta_lens_py[k] = 0
-        self.delta_lens[k : k + 1].zero_()
-        self._max_delta_used = max(self._delta_lens_py, default=0)
 
     def _ensure_delta_capacity(self, required_delta_len: int) -> None:
         if required_delta_len <= self._allocated_delta_cap:

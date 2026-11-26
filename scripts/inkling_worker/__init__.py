@@ -60,7 +60,6 @@ from .engine import (
     InklingStdioWorker,
     LiveInkling2LoopEngine,
     handle_inkling_worker_request,
-    strip_completed_thinking_spans,
     tokenize_tml_v0_wire_text,
 )
 from .kv_snapshots import (
@@ -156,7 +155,6 @@ __all__ = [
     "save_deflation_safetensors",
     "shannon_entropy_weighted_kl",
     "softcapped_gate_zener",
-    "strip_completed_thinking_spans",
     "tokenize_tml_v0_wire_text",
     "validate_sha256_hex",
     "whiten_visit41_vector",

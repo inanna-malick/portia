@@ -18,6 +18,7 @@ from .engine import (
     EXO_CHANNEL_TOKEN_IDS,
     EXO_CHANNEL_TOKEN_STRINGS,
     TOK_CONTENT_TEXT,
+    TOK_CONTENT_THINKING,
     TOK_CONTENT_XML,
     TOK_END_MESSAGE,
     TOK_IMAGE_PLACEHOLDER,
@@ -30,7 +31,6 @@ from .engine import (
     TOK_MODEL_END_SAMPLING,
     LiveInkling2LoopEngine,
     handle_inkling_worker_request,
-    strip_completed_thinking_spans,
     tokenize_tml_v0_wire_text,
 )
 from .kv_snapshots import INKLING_COLLAR_TOKENS, create_inkling_loop_cache
@@ -360,7 +360,7 @@ def _run_self_test_ieee_fp32() -> dict[str, Any]:
     assert "base_ctrl" in paged["paged_to_cpu_slots"]
     handle_inkling_worker_request(engine, {"op": "drop_kv_slot", "kv_slot": "base_ctrl"})
 
-    # 3. Verify Option-C Workhorse `generate_span` (`plan_gear_shift = None`) + thinking strip parity:
+    # 3. Replay a completed, non-empty thinking turn from its recorded spans.
     with torch.no_grad():
         saved_end_row = model.lm_head.weight[TOK_END_MESSAGE].detach().clone()
         saved_a_row = model.lm_head.weight[65].detach().clone()
@@ -383,7 +383,6 @@ def _run_self_test_ieee_fp32() -> dict[str, Any]:
                     "orient_bank": "OrientTrunk",
                     "open_thinking_envelope": True,
                     "max_orient_thinking_tokens": 5,
-                    "strip_completed_thinking_from_kv": True,
                     "sampling": {"temperature": 1.0, "min_p": 0.02, "seed": seed_try},
                     "branches": [
                         {
@@ -412,32 +411,25 @@ def _run_self_test_ieee_fp32() -> dict[str, Any]:
         assert gen["payload_truncated"] is False
         assert gen["raw_payload"] == '{"pattern":"foo"}'
         assert bool(gen["orient_thinking_md"])
-        assert not any(sp["phase"] == "ThinkingBody" for sp in gen["spans"])
+        assert gen["spans"][0]["token_ids"] == [TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING]
+        thinking_spans = [sp for sp in gen["spans"] if sp["phase"] == "ThinkingBody"]
+        assert len(thinking_spans) == 1 and thinking_spans[0]["text"] == gen["orient_thinking_md"]
         assert gen["seq_len_after"] - len(seq) == sum(len(sp["token_ids"]) for sp in gen["spans"])
         mode_spans = [sp for sp in gen["spans"] if sp["phase"] == "ModeLabel"]
         assert len(mode_spans) == 1 and mode_spans[0]["token_ids"] == [EXO_CHANNEL_TOKEN_IDS["rg"]]
         assert "12@1" in gen["captured_sites"] and "17@2" in gen["captured_sites"]
         post_turn_logits = engine._current_slot().last_logits.clone()
 
-        stripped_turn_spans = strip_completed_thinking_spans(gen["spans"], "OrientTrunk")
-        assert stripped_turn_spans == gen["spans"]
-        stripped_spans = [
-            {"bank": "Base", "pen": "HarnessPen", "token_ids": seq},
-            *[
-                {"bank": sp["consumer_bank"], "pen": sp["pen"], "token_ids": sp["token_ids"]}
-                for sp in stripped_turn_spans
-            ],
-        ]
-        engine.select_kv_slot("fresh_check")
-        engine.reset_session()
-        for sp in stripped_spans:
+        handle_inkling_worker_request(
+            engine, {"op": "prefill", "kv_slot": "fresh_check", "bank": "Base", "token_batches": [seq], "reset_kv": True}
+        )
+        for sp in gen["spans"]:
             handle_inkling_worker_request(
-                engine,
-                {"op": "prefill", "kv_slot": "fresh_check", "bank": sp["bank"], "token_batches": [sp["token_ids"]]},
+                engine, {"op": "prefill", "kv_slot": "fresh_check", "bank": sp["consumer_bank"], "token_batches": [sp["token_ids"]]}
             )
         fresh_logits = engine._kv_slots["fresh_check"].last_logits
-        strip_diff = float((post_turn_logits - fresh_logits).abs().max().item())
-        assert strip_diff < 1e-5, f"Expected thinking-strip parity < 1e-5, got {strip_diff}"
+        replay_diff = float((post_turn_logits - fresh_logits).abs().max().item())
+        assert replay_diff < 1e-5, f"Retained turn replay logit difference: {replay_diff}"
         handle_inkling_worker_request(engine, {"op": "drop_kv_slot", "kv_slot": "fresh_check"})
     finally:
         with torch.no_grad():
@@ -455,7 +447,6 @@ def _run_self_test_ieee_fp32() -> dict[str, Any]:
             "orient_bank": "OrientTrunk",
             "open_thinking_envelope": True,
             "max_orient_thinking_tokens": 2,
-            "strip_completed_thinking_from_kv": False,
             "sampling": {"temperature": 1.0, "min_p": 0.02, "seed": 11},
             "branches": [
                 {
@@ -607,7 +598,7 @@ def _run_self_test_ieee_fp32() -> dict[str, Any]:
         "max_split_lse_fp32_diff": max_step_diff,
         "max_step_batcher_fp32_diff": max_batch_diff,
         "conv3_bleed": conv3_bleed,
-        "thinking_strip_diff": strip_diff,
+        "retained_turn_replay_diff": replay_diff,
         "workhorse_payload": gen["raw_payload"],
         "gear_shift_channel": gen_fork["channel"],
     }

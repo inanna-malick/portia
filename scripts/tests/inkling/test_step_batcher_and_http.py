@@ -209,7 +209,6 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     "role_stance_bank": "Base",
                     "orient_bank": "OrientTrunk",
                     "max_orient_thinking_tokens": 4,
-                    "strip_completed_thinking_from_kv": True,
                     "sampling": {"temperature": 1.0, "min_p": 0.02, "seed": 303},
                     "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}, "max_payload_tokens": 20}],
                 },

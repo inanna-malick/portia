@@ -164,6 +164,7 @@ class InklingVisit48AndStdioWireTests(unittest.TestCase):
         st_json = json.loads(st_proc.stdout.strip())
         self.assertEqual(st_json["status"], "OK")
         self.assertEqual(st_json["conv3_bleed"], 0.0)
+        self.assertLess(st_json["retained_turn_replay_diff"], 1e-5)
         self.assertLess(st_json["max_split_lse_fp32_diff"], 1e-5)
 
         _, hf_tok, _ = build_miniature_inkling_components()
@@ -219,7 +220,6 @@ class InklingVisit48AndStdioWireTests(unittest.TestCase):
                         "orient_bank": "OrientTrunk",
                         "open_thinking_envelope": True,
                         "max_orient_thinking_tokens": 0,
-                        "strip_completed_thinking_from_kv": True,
                         "sampling": {"temperature": 0.0, "seed": 19},
                         "branches": [{"channel": "rg", "payload_bank": "ExoPayload:rg", "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"pat\":\"bug\"}"'}, "max_payload_tokens": 24}],
                         "save_pre_turn_snapshot": "pre0",

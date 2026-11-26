@@ -174,7 +174,6 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
                     "op": "generate_span",
                     "kv_slot": "lru_a",
                     "max_orient_thinking_tokens": 38,
-                    "strip_completed_thinking_from_kv": True,
                     "sampling": {"temperature": 0.0, "seed": 7},
                     "visit41_deflator": {"gamma": 1.0, "safetensors_path": str(st_basis), "spec_sha16": "cafebabe12345678", "rut_cosine_threshold": None},
                     "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}, "max_payload_tokens": 16}],
@@ -190,7 +189,6 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
                     "op": "generate_span",
                     "kv_slot": "lru_b",
                     "max_orient_thinking_tokens": 38,
-                    "strip_completed_thinking_from_kv": True,
                     "sampling": {"temperature": 0.0, "seed": 7},
                     "visit41_deflator": {"gamma": 1.0, "safetensors_path": str(st_basis), "spec_sha16": "cafebabe12345678", "rut_cosine_threshold": None},
                     "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}, "max_payload_tokens": 16}],
@@ -350,7 +348,6 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
                             "role_stance_bank": "Base",
                             "orient_bank": "OrientTrunk",
                             "max_orient_thinking_tokens": 5,
-                            "strip_completed_thinking_from_kv": True,
                             "sampling": {"temperature": 1.0, "min_p": 0.02},
                             "capture_sites": ["17@2"],
                             "capture_residual": True,
@@ -416,8 +413,11 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
                     span_sum,
                     f"sibling {idx_s} violated KV/span conservation",
                 )
-                if not sib["thinking_truncated"]:
-                    self.assertFalse(any(sp["phase"] == "ThinkingBody" for sp in sib["spans"]))
+                self.assertEqual(sib["spans"][0]["token_ids"], [TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING])
+                self.assertEqual(
+                    "".join(sp["text"] for sp in sib["spans"] if sp["phase"] == "ThinkingBody"),
+                    sib["orient_thinking_md"],
+                )
                 self.assertGreater(sib["l23_clause_attn_mass"][0], 0.0)
 
     def test_unified_cuda_sync_debug_mode_error_zero_host_stalls(self) -> None:
