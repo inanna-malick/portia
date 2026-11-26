@@ -135,7 +135,9 @@ pub(crate) fn validate(
     let overflow = || invalid(path, name, "dimension or byte-length arithmetic overflow");
     match edit {
         TensorEdit::AddDense2D { .. }
+        | TensorEdit::AddProjectedDense2D { .. }
         | TensorEdit::ReplaceRows2D { .. }
+        | TensorEdit::ReplaceCols2D { .. }
         | TensorEdit::AppendRows2D { .. }
         | TensorEdit::AppendCols2D { .. } => {
             let [rows, cols] = info.shape.as_slice() else {
@@ -172,6 +174,29 @@ pub(crate) fn validate(
                     }
                     (rows, cols)
                 }
+                TensorEdit::AddProjectedDense2D {
+                    rows: expected_rows,
+                    cols: expected_cols,
+                    source,
+                    protected_input_basis_rows,
+                    q_rank,
+                } => {
+                    if (rows, cols) != (*expected_rows, *expected_cols) {
+                        return Err(SurgeonError::DimensionMismatch {
+                            name: name.to_owned(),
+                            expected: (*expected_rows, *expected_cols),
+                            actual: (rows, cols),
+                        });
+                    }
+                    crate::projection::validate_dense_source(name, rows, cols, source)?;
+                    crate::projection::validate_orthonormal_basis_rows(
+                        name,
+                        cols,
+                        *q_rank,
+                        protected_input_basis_rows,
+                    )?;
+                    (rows, cols)
+                }
                 TensorEdit::ReplaceRows2D { rows_by_index } => {
                     for (&row_index, row_values) in rows_by_index {
                         if row_index >= rows {
@@ -184,6 +209,22 @@ pub(crate) fn validate(
                         buffer_length(name, cols, row_values.len())?;
                         for (col, &value) in row_values.iter().enumerate() {
                             encoded_finite(name, info.dtype, value, row_index, col)?;
+                        }
+                    }
+                    (rows, cols)
+                }
+                TensorEdit::ReplaceCols2D { cols_by_index } => {
+                    for (&col_index, col_values) in cols_by_index {
+                        if col_index >= cols {
+                            return Err(SurgeonError::ColIndexOutOfBounds {
+                                name: name.to_owned(),
+                                col_index,
+                                num_cols: cols,
+                            });
+                        }
+                        buffer_length(name, rows, col_values.len())?;
+                        for (row, &value) in col_values.iter().enumerate() {
+                            encoded_finite(name, info.dtype, value, row, col_index)?;
                         }
                     }
                     (rows, cols)
@@ -580,60 +621,179 @@ pub(crate) fn write(
         .checked_add(info.data_offsets.0 as u64)
         .ok_or_else(|| invalid(path, name, "input data offset overflow"))?;
     match edit {
-        TensorEdit::AddDense2D {
-            delta_row_major, ..
-        } => {
-            let (rows, cols) = (info.shape[0], info.shape[1]);
-            if rows == 0 || cols == 0 {
-                return Ok(());
-            }
-            for row in 0..rows {
-                let mut col = 0;
-                while col < cols {
-                    let count = (cols - col).min(buffer.len() / size);
-                    let index = row * cols + col;
-                    reader
-                        .read_exact(start + (index * size) as u64, &mut buffer[..count * size])?;
-                    for (index_in_chunk, bytes) in
-                        buffer[..count * size].chunks_exact_mut(size).enumerate()
-                    {
-                        let value =
-                            decode(info.dtype, bytes) + delta_row_major[index + index_in_chunk];
-                        let encoded =
-                            encoded_finite(name, info.dtype, value, row, col + index_in_chunk)?;
-                        bytes.copy_from_slice(&encoded[..size]);
+                TensorEdit::AddDense2D {
+                    delta_row_major, ..
+                } => {
+                    let (rows, cols) = (info.shape[0], info.shape[1]);
+                    if rows == 0 || cols == 0 {
+                        return Ok(());
                     }
-                    output(writer, &buffer[..count * size], path)?;
-                    col += count;
+                    for row in 0..rows {
+                        let mut col = 0;
+                        while col < cols {
+                            let count = (cols - col).min(buffer.len() / size);
+                            let index = row * cols + col;
+                            reader
+                                .read_exact(start + (index * size) as u64, &mut buffer[..count * size])?;
+                            for (index_in_chunk, bytes) in
+                                buffer[..count * size].chunks_exact_mut(size).enumerate()
+                            {
+                                let value =
+                                    decode(info.dtype, bytes) + delta_row_major[index + index_in_chunk];
+                                let encoded =
+                                    encoded_finite(name, info.dtype, value, row, col + index_in_chunk)?;
+                                bytes.copy_from_slice(&encoded[..size]);
+                            }
+                            output(writer, &buffer[..count * size], path)?;
+                            col += count;
+                        }
+                    }
                 }
-            }
-        }
-        TensorEdit::ReplaceRows2D { rows_by_index } => {
-            let (rows, cols) = (info.shape[0], info.shape[1]);
-            if rows == 0 || cols == 0 {
-                return Ok(());
-            }
-            let row_bytes = cols * size;
-            let mut cursor_row = 0usize;
-            for (&row_index, row_values) in rows_by_index {
-                if row_index > cursor_row {
-                    reader.copy_range(
-                        start + (cursor_row * row_bytes) as u64,
-                        (row_index - cursor_row) * row_bytes,
-                        writer,
-                    )?;
+                TensorEdit::AddProjectedDense2D {
+                    source,
+                    protected_input_basis_rows,
+                    q_rank,
+                    ..
+                } => {
+                    let (rows, cols) = (info.shape[0], info.shape[1]);
+                    if rows == 0 || cols == 0 {
+                        return Ok(());
+                    }
+                    let preprojected_right = match source {
+                        crate::DenseDeltaSource2D::MaterializedRowMajor(_) => None,
+                        crate::DenseDeltaSource2D::LowRankFactors {
+                            rank,
+                            right_rank_by_cols,
+                            ..
+                        } => Some(crate::projection::preproject_low_rank_right_rows(
+                            cols,
+                            rank.get(),
+                            right_rank_by_cols,
+                            protected_input_basis_rows,
+                            *q_rank,
+                        )),
+                    };
+                    let mut delta_row = vec![0.0_f64; cols];
+                    for row in 0..rows {
+                        match (source, &preprojected_right) {
+                            (crate::DenseDeltaSource2D::MaterializedRowMajor(raw), _) => {
+                                for (c, &v) in raw[row * cols..(row + 1) * cols].iter().enumerate() {
+                                    delta_row[c] = f64::from(v);
+                                }
+                                crate::projection::project_row_orthogonal_in_place(
+                                    &mut delta_row,
+                                    cols,
+                                    *q_rank,
+                                    protected_input_basis_rows,
+                                );
+                            }
+                            (
+                                crate::DenseDeltaSource2D::LowRankFactors {
+                                    rank,
+                                    left_rows_by_rank,
+                                    ..
+                                },
+                                Some(r_perp),
+                            ) => {
+                                delta_row.fill(0.0);
+                                let r_dim = rank.get();
+                                for r_idx in 0..r_dim {
+                                    let l_val = f64::from(left_rows_by_rank[row * r_dim + r_idx]);
+                                    if l_val == 0.0 {
+                                        continue;
+                                    }
+                                    let right_slice = &r_perp[r_idx * cols..(r_idx + 1) * cols];
+                                    for (d_c, &r_c) in delta_row.iter_mut().zip(right_slice) {
+                                        *d_c += l_val * r_c;
+                                    }
+                                }
+                            }
+                            _ => unreachable!("preprojected_right matches LowRankFactors"),
+                        }
+                        let mut col = 0;
+                        while col < cols {
+                            let count = (cols - col).min(buffer.len() / size);
+                            let index = row * cols + col;
+                            reader
+                                .read_exact(start + (index * size) as u64, &mut buffer[..count * size])?;
+                            for (index_in_chunk, bytes) in
+                                buffer[..count * size].chunks_exact_mut(size).enumerate()
+                            {
+                                let value = (f64::from(decode(info.dtype, bytes))
+                                    + delta_row[col + index_in_chunk])
+                                    as f32;
+                                let encoded =
+                                    encoded_finite(name, info.dtype, value, row, col + index_in_chunk)?;
+                                bytes.copy_from_slice(&encoded[..size]);
+                            }
+                            output(writer, &buffer[..count * size], path)?;
+                            col += count;
+                        }
+                    }
                 }
-                values(info.dtype, row_values, buffer, writer, path)?;
-                cursor_row = row_index + 1;
-            }
-            if cursor_row < rows {
-                reader.copy_range(
-                    start + (cursor_row * row_bytes) as u64,
-                    (rows - cursor_row) * row_bytes,
-                    writer,
-                )?;
-            }
-        }
+                TensorEdit::ReplaceRows2D { rows_by_index } => {
+                    let (rows, cols) = (info.shape[0], info.shape[1]);
+                    if rows == 0 || cols == 0 {
+                        return Ok(());
+                    }
+                    let row_bytes = cols * size;
+                    let mut cursor_row = 0usize;
+                    for (&row_index, row_values) in rows_by_index {
+                        if row_index > cursor_row {
+                            reader.copy_range(
+                                start + (cursor_row * row_bytes) as u64,
+                                (row_index - cursor_row) * row_bytes,
+                                writer,
+                            )?;
+                        }
+                        values(info.dtype, row_values, buffer, writer, path)?;
+                        cursor_row = row_index + 1;
+                    }
+                    if cursor_row < rows {
+                        reader.copy_range(
+                            start + (cursor_row * row_bytes) as u64,
+                            (rows - cursor_row) * row_bytes,
+                            writer,
+                        )?;
+                    }
+                }
+                TensorEdit::ReplaceCols2D { cols_by_index } => {
+                    let (rows, cols) = (info.shape[0], info.shape[1]);
+                    if rows == 0 || cols == 0 {
+                        return Ok(());
+                    }
+                    if cols_by_index.is_empty() {
+                        reader.copy_range(
+                            start,
+                            info.data_offsets.1 - info.data_offsets.0,
+                            writer,
+                        )?;
+                        return Ok(());
+                    }
+                    let row_bytes = cols * size;
+                    for row in 0..rows {
+                        let row_start = start + (row * row_bytes) as u64;
+                        let mut cursor_col = 0usize;
+                        for (&col_index, col_values) in cols_by_index {
+                            if col_index > cursor_col {
+                                reader.copy_range(
+                                    row_start + (cursor_col * size) as u64,
+                                    (col_index - cursor_col) * size,
+                                    writer,
+                                )?;
+                            }
+                            values(info.dtype, &[col_values[row]], buffer, writer, path)?;
+                            cursor_col = col_index + 1;
+                        }
+                        if cursor_col < cols {
+                            reader.copy_range(
+                                row_start + (cursor_col * size) as u64,
+                                (cols - cursor_col) * size,
+                                writer,
+                            )?;
+                        }
+                    }
+                }
         TensorEdit::ReplaceMatrix2D { data_bytes, .. } => {
             output(writer, data_bytes, path)?;
         }

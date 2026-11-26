@@ -3,6 +3,7 @@
 
 pub mod inkling_exo_isa;
 pub mod qwen_chatml;
+pub mod sibling_deflation;
 
 pub use inkling_exo_isa::{
     ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest, ExoIsaTurnAction, ExoIsaTurnOutput,
@@ -10,6 +11,16 @@ pub use inkling_exo_isa::{
     DEFAULT_DEFLATED_SIBLING_GAMMA, DEFAULT_DEFLATED_SIBLING_STEM_TOKENS, MAX_DEFLATED_SIBLINGS,
 };
 pub use qwen_chatml::{QwenChatMlProtocol, QwenTurnGrammarSpec};
+pub use sibling_deflation::{
+    partition_qwen_sibling_tokens, Bf16LayerForwardInspection, DeflatedSiblingsWireReply,
+    DeflatedSiblingsWireRequest, GenerateRawTokensReply, GenerateRawTokensRequest,
+    InspectBf16ForwardReply, InspectBf16ForwardRequest, LayerHookPoint, PostDivergenceBranchSpan,
+    PreDivergenceCursor, PreDivergenceCursorSource, QwenDeflatedSiblingsReply,
+    QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
+    QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec, QwenStopReason,
+    SiblingDivergenceVerdict, SiblingPairVerdictKind, TopTokenLogit, WhitenerArtifactRef,
+    MAX_QWEN_DEFLATION_STEM_SPAN,
+};
 
 use super::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use crate::machine::{

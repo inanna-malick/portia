@@ -15,8 +15,14 @@ pub mod inkling;
 mod mmap;
 mod output;
 mod plan;
+mod projection;
 mod read;
 mod tensor;
+
+pub use output::StagedCheckpointPublication;
+pub use projection::{
+    compute_post_quant_input_subspace_leak_frob, project_dense_delta_right_orthogonal_f64,
+};
 
 pub use inkling::{
     decode_f8_e4m3fn, dequantize_mxfp8_1x32, detect_inkling_key_layout, encode_f8_e4m3fn,
@@ -90,6 +96,22 @@ pub enum SurgeonError {
         row_index: usize,
         num_rows: usize,
     },
+
+    #[error("column index {col_index} out of bounds for tensor {name:?} with {num_cols} columns")]
+    ColIndexOutOfBounds {
+        name: String,
+        col_index: usize,
+        num_cols: usize,
+    },
+
+    #[error("destination directory already exists (no-clobber policy): {path}")]
+    DestinationAlreadyExists { path: PathBuf },
+
+    #[error("invalid protected subspace basis on tensor {name:?}: {detail}")]
+    InvalidSubspaceBasis { name: String, detail: String },
+
+    #[error("staged open-FD verification failed at {path}: {detail}")]
+    OpenFdVerificationFailed { path: PathBuf, detail: String },
 
     #[error("dimension mismatch on tensor {name:?}: expected {expected:?}, got {actual:?}")]
     DimensionMismatch {
@@ -182,6 +204,20 @@ impl RawSliceFill {
     }
 }
 
+/// Source representation for a 2D additive delta before right-orthogonal subspace projection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DenseDeltaSource2D {
+    /// Materialized row-major `[rows, cols]` `f32` buffer.
+    MaterializedRowMajor(Vec<f32>),
+    /// Factored low-rank `L * R` delta (`left_rows_by_rank: [rows, rank]`, `right_rank_by_cols: [rank, cols]`),
+    /// avoiding `O(rows * cols)` RAM on `14B`/`32B` checkpoints.
+    LowRankFactors {
+        rank: NonZeroUsize,
+        left_rows_by_rank: Vec<f32>,
+        right_rank_by_cols: Vec<f32>,
+    },
+}
+
 /// A single tensor transformation applied during streaming shard rewrite.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TensorEdit {
@@ -191,9 +227,24 @@ pub enum TensorEdit {
         cols: usize,
         delta_row_major: Vec<f32>,
     },
+    /// Shape-preserving right-orthogonal subspace-projected additive delta:
+    /// `W' = round_dtype(W + Delta)` where `Delta = Delta_raw - (Delta_raw Q) Q^T` for an
+    /// orthonormal protected input basis `Q` (`protected_input_basis_rows: [q_rank, cols]`).
+    AddProjectedDense2D {
+        rows: usize,
+        cols: usize,
+        source: DenseDeltaSource2D,
+        protected_input_basis_rows: Vec<f64>,
+        q_rank: usize,
+    },
     /// Shape-preserving 2D row replacement: copies unmodified rows verbatim from mmap and encodes only `rows_by_index`.
     ReplaceRows2D {
         rows_by_index: BTreeMap<usize, Vec<f32>>,
+    },
+    /// Shape-preserving 2D column replacement: copies unmodified column spans per row verbatim from mmap
+    /// and encodes only `cols_by_index` (`col_idx -> [rows]`).
+    ReplaceCols2D {
+        cols_by_index: BTreeMap<usize, Vec<f32>>,
     },
     /// Shape-preserving 2D full-matrix raw-byte replacement (`BF16`, `F16`, `F32`, `F8_E4M3`, or `U8`).
     ReplaceMatrix2D {
@@ -379,9 +430,63 @@ pub struct MlpWidenPlan {
 }
 
 impl MlpWidenPlan {
+    /// Construct a uniform `M -> M + K` zero-padded identity widening plan (`zero-widen` control).
+    #[must_use]
+    pub fn zero_widen_identity(
+        layer_prefix: impl Into<String>,
+        num_layers: usize,
+        hidden_size: usize,
+        base_intermediate_size: usize,
+        added_slots: NonZeroUsize,
+        output_strategy: OutputStrategy,
+    ) -> Self {
+        Self {
+            layer_prefix: layer_prefix.into(),
+            num_layers,
+            hidden_size,
+            base_intermediate_size,
+            added_slots: added_slots.get(),
+            target_layers: Vec::new(),
+            layer_scope: MlpWideningScope::UniformAllLayers,
+            output_strategy,
+        }
+    }
+
     /// Lower this MLP widening specification into a validated [`CheckpointPatchPlan`].
     pub fn into_patch_plan(self) -> Result<CheckpointPatchPlan, SurgeonError> {
         plan::lower(self)
+    }
+}
+
+/// Explicit per-layer native-width MLP slot replacement (`gate_proj`/`up_proj` rows + `down_proj` columns).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerNativeMlpReplaceSpec {
+    pub layer_index: usize,
+    /// Strictly in-bounds `< base_intermediate_size` physical neuron indices.
+    pub slot_indices: Vec<usize>,
+    /// Shape `[slot_indices.len(), hidden_size]` row-major.
+    pub gate_rows: Vec<f32>,
+    /// Shape `[slot_indices.len(), hidden_size]` row-major.
+    pub up_rows: Vec<f32>,
+    /// Shape `[hidden_size, slot_indices.len()]` row-major.
+    pub down_cols: Vec<f32>,
+}
+
+/// High-level builder for zero-widening (`tensor_byte_delta == 0`) native SwiGLU slot replacement.
+#[derive(Debug, Clone)]
+pub struct NativeMlpSlotReplacePlan {
+    pub layer_prefix: String,
+    pub num_layers: usize,
+    pub hidden_size: usize,
+    pub base_intermediate_size: usize,
+    pub target_layers: Vec<LayerNativeMlpReplaceSpec>,
+    pub output_strategy: OutputStrategy,
+}
+
+impl NativeMlpSlotReplacePlan {
+    /// Lower this native-width MLP slot replacement specification into a validated [`CheckpointPatchPlan`].
+    pub fn into_patch_plan(self) -> Result<CheckpointPatchPlan, SurgeonError> {
+        plan::lower_native_replace(self)
     }
 }
 
@@ -466,4 +571,20 @@ pub fn apply_checkpoint_patch(
     plan: &CheckpointPatchPlan,
 ) -> Result<PatchReceipt, SurgeonError> {
     checkpoint::apply(input_dir, output_dir, plan)
+}
+
+/// Stage `plan` against `input_dir` into a sibling staging directory beside `output_dir` under a
+/// strict no-clobber destination contract (`R2-16`).
+///
+/// Fails closed with [`SurgeonError::DestinationAlreadyExists`] before writing any bytes if
+/// `output_dir` already exists. Callers may write additional metadata or tokenizer rewrites inside
+/// [`StagedCheckpointPublication::stage_dir`], invoke
+/// [`StagedCheckpointPublication::verify_open_fds_and_reload_headers`], and commit atomically via
+/// [`StagedCheckpointPublication::publish_no_clobber`].
+pub fn stage_checkpoint_patch_no_clobber(
+    input_dir: &Path,
+    output_dir: &Path,
+    plan: &CheckpointPatchPlan,
+) -> Result<StagedCheckpointPublication, SurgeonError> {
+    checkpoint::stage_no_clobber(input_dir, output_dir, plan)
 }

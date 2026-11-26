@@ -55,9 +55,16 @@ pub fn format_assistant_turn_payload_framing(
 
 pub use machine::RelayMachine;
 pub use protocol::{
-    verify_protocol_pen_schedule, CompletedQwenRelayTurn, ExoIsaTurnAction, ExoIsaTurnOutput,
-    ExoIsaTurnRequestSpec, InklingExoIsaProtocol, InklingExoRelayState, QwenChatMlProtocol,
-    RelayDispatchStyle, WireProtocol,
+    partition_qwen_sibling_tokens, verify_protocol_pen_schedule, Bf16LayerForwardInspection,
+    CompletedQwenRelayTurn, DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest,
+    ExoIsaTurnAction, ExoIsaTurnOutput, ExoIsaTurnRequestSpec, GenerateRawTokensReply,
+    GenerateRawTokensRequest, InklingExoIsaProtocol, InklingExoRelayState, InspectBf16ForwardReply,
+    InspectBf16ForwardRequest, LayerHookPoint, PostDivergenceBranchSpan, PreDivergenceCursor,
+    PreDivergenceCursorSource, QwenChatMlProtocol, QwenDeflatedSiblingsReply,
+    QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
+    QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec, QwenStopReason,
+    RelayDispatchStyle, SiblingDivergenceVerdict, SiblingPairVerdictKind, TopTokenLogit,
+    WhitenerArtifactRef, WireProtocol, MAX_QWEN_DEFLATION_STEM_SPAN,
 };
 pub use scanners::{
     has_completed_close_tag_outside_literals, json_has_unclosed_string, normalize_lotl_wire_chunk,

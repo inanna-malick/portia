@@ -16,11 +16,15 @@ pub use eval::deltanet as deltanet_eval;
 
 use crate::error::V2CompilerError;
 pub use crate::numerics::activation_sidecar::{
-    canonicalize_zero_f64, read_activation_sidecar, write_f64_row_matrices_sidecar,
+    canonicalize_zero_f64, read_activation_sidecar, read_activation_sidecar_with_sha256,
+    write_f64_row_matrices_sidecar,
 };
 pub use crate::numerics::subspace::OrthonormalSubspace;
 use faer::Mat;
 use half::bf16;
+pub use portia_core::{
+    LayerAttentionKind, OutputHeadBinding, QueryLayout, RmsNormWeightConvention,
+};
 use serde::{Deserialize, Serialize};
 
 /// Validated non-empty `(n_samples, hidden_dim)` row-major matrix of Transformer activations.
@@ -271,6 +275,87 @@ pub fn rms_norm_slice(x: &[f64], scale: &[f64], eps: f64) -> Vec<f64> {
 pub fn rms_norm_qwen35_1p(x: &[f64], raw_norm_weight: &[f64], eps: f64) -> Vec<f64> {
     let scale = qwen35_rmsnorm_1p_scale(raw_norm_weight);
     rms_norm_slice(x, &scale, eps)
+}
+
+/// Map raw checkpoint RMSNorm weights `w` to effective multipliers `s` under `convention`
+/// (`s = w` on `DirectWeight` `Qwen3`, `s = 1.0 + w` on `OnePlusOffset` `Qwen3.5`).
+#[inline]
+#[must_use]
+pub fn effective_rmsnorm_scale(
+    convention: RmsNormWeightConvention,
+    raw_norm_weight: &[f64],
+) -> Vec<f64> {
+    raw_norm_weight
+        .iter()
+        .map(|&w| convention.effective_gain(w))
+        .collect()
+}
+
+/// Invert effective RMSNorm multipliers `s` back to raw checkpoint weights `w` under `convention`.
+#[inline]
+#[must_use]
+pub fn raw_from_effective_rmsnorm_scale(
+    convention: RmsNormWeightConvention,
+    effective_scale: &[f64],
+) -> Vec<f64> {
+    effective_scale
+        .iter()
+        .map(|&s| convention.raw_from_effective_gain(s))
+        .collect()
+}
+
+/// Evaluate `RMSNorm` in `f64` from raw checkpoint weights `w` under `convention`.
+#[must_use]
+pub fn rms_norm_with_convention(
+    convention: RmsNormWeightConvention,
+    x: &[f64],
+    raw_norm_weight: &[f64],
+    eps: f64,
+) -> Vec<f64> {
+    let scale = effective_rmsnorm_scale(convention, raw_norm_weight);
+    rms_norm_slice(x, &scale, eps)
+}
+
+/// Exact HuggingFace `bfloat16` cast-order `RMSNorm` reference evaluator:
+/// - `DirectWeight` (`Qwen3RMSNorm`): `f32` variance + `rsqrt`, cast normalized hidden state to `bf16`,
+///   then multiply elementwise by `bf16` `weight`.
+/// - `OnePlusOffset` (`Qwen3_5RMSNorm`): `f32` variance + `rsqrt`, multiply in `f32` by `(1.0 + weight.float())`,
+///   then cast to `bf16`.
+#[must_use]
+pub fn rms_norm_bf16_ref(
+    convention: RmsNormWeightConvention,
+    x_bf16: &[bf16],
+    raw_norm_weight_bf16: &[bf16],
+    eps_f32: f32,
+) -> Vec<bf16> {
+    debug_assert_eq!(x_bf16.len(), raw_norm_weight_bf16.len());
+    let d = x_bf16.len().max(1) as f32;
+    let sum_sq: f32 = x_bf16
+        .iter()
+        .map(|&xi| {
+            let xf = xi.to_f32();
+            xf * xf
+        })
+        .sum();
+    let inv_rms = 1.0_f32 / (sum_sq / d + eps_f32).sqrt();
+    match convention {
+        RmsNormWeightConvention::DirectWeight => x_bf16
+            .iter()
+            .zip(raw_norm_weight_bf16.iter())
+            .map(|(&xi, &wi)| {
+                let normed_bf16 = bf16::from_f32(xi.to_f32() * inv_rms);
+                bf16::from_f32(wi.to_f32() * normed_bf16.to_f32())
+            })
+            .collect(),
+        RmsNormWeightConvention::OnePlusOffset => x_bf16
+            .iter()
+            .zip(raw_norm_weight_bf16.iter())
+            .map(|(&xi, &wi)| {
+                let normed_f32 = xi.to_f32() * inv_rms;
+                bf16::from_f32(normed_f32 * (1.0_f32 + wi.to_f32()))
+            })
+            .collect(),
+    }
 }
 
 /// Exact norm-preserving `SO(d)` chordal rotation:

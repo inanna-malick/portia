@@ -1,17 +1,27 @@
 //! Local HF snapshot provenance & 3-way compatibility checks (`capture <-> cartridge <-> runtime`).
 
-use super::{is_unpatched_base_cartridge_sentinel, resolve_model_family, ModelIdentityError};
+use super::{
+    is_unpatched_base_cartridge_sentinel, normalize_model_identifier, resolve_model_family,
+    ModelIdentityError,
+};
+use crate::numerics::checkpoint::qwen_config::{
+    is_qwen35_hybrid_model_type, is_qwen3_dense_model_type, Qwen35CheckpointConfig,
+    QWEN3_VOCAB_SIZE,
+};
 use crate::wire::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use portia_core::{
     ArtifactKind, ArtifactProvenanceRecord, CheckpointCompatibilityKey, ComputeDtype,
-    ProvenanceError,
+    MeasuredWorkerHello, ModelFamily, ProvenanceError, QueryLayout, QwenScaleBand,
+    RmsNormWeightConvention,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-pub use super::shard_hash::compute_snapshot_compatibility_key;
+pub use super::shard_hash::{
+    compute_raw_config_and_tokenizer_digests, compute_snapshot_compatibility_key,
+};
 use super::INKLING_2_MINI_MODEL_ID;
 
 /// Return `true` when `model_type` denotes an `Inkling-2-Mini` / `Inkling2Loop` architecture
@@ -30,8 +40,7 @@ pub fn canonical_family_for_model_type(raw: &str) -> Option<&'static str> {
     is_inkling2_model_type(raw).then_some(INKLING_2_MINI_MODEL_ID)
 }
 
-/// Extract canonical model family from `config.json` `model_type` (checking both top-level and `text_config`).
-pub(crate) fn extract_config_model_type_families(raw: &serde_json::Value) -> Vec<String> {
+pub(crate) fn extract_raw_config_model_types(raw: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
     for val in [
         raw.get("model_type"),
@@ -40,7 +49,60 @@ pub(crate) fn extract_config_model_type_families(raw: &serde_json::Value) -> Vec
     .into_iter()
     .flatten()
     {
-        if let Some(mt) = val.as_str().and_then(canonical_family_for_model_type) {
+        if let Some(mt) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let s = mt.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn verify_config_model_type_compatible_with_family(
+    model_type: &str,
+    canonical_family: &str,
+) -> Result<()> {
+    let parsed_fam = ModelFamily::parse_flexible(canonical_family).ok();
+    if is_inkling2_model_type(model_type) {
+        if !parsed_fam.as_ref().is_some_and(ModelFamily::is_inkling) {
+            return Err(ModelIdentityError::ModelFamilyConflict {
+                declared: canonical_family.to_string(),
+                discovered: INKLING_2_MINI_MODEL_ID.to_string(),
+            }
+            .into());
+        }
+    } else if is_qwen3_dense_model_type(model_type) {
+        if matches!(
+            parsed_fam,
+            Some(ModelFamily::Qwen3_5 { .. } | ModelFamily::Inkling2Mini)
+        ) {
+            return Err(ModelIdentityError::ModelFamilyConflict {
+                declared: canonical_family.to_string(),
+                discovered: format!("model_type={model_type}"),
+            }
+            .into());
+        }
+    } else if is_qwen35_hybrid_model_type(model_type)
+        && matches!(
+            parsed_fam,
+            Some(ModelFamily::Qwen3 { .. } | ModelFamily::Inkling2Mini)
+        )
+    {
+        return Err(ModelIdentityError::ModelFamilyConflict {
+            declared: canonical_family.to_string(),
+            discovered: format!("model_type={model_type}"),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Extract canonical model family from `config.json` `model_type` (checking both top-level and `text_config`).
+pub(crate) fn extract_config_model_type_families(raw: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for mt_str in extract_raw_config_model_types(raw) {
+        if let Some(mt) = canonical_family_for_model_type(&mt_str) {
             let s = mt.to_string();
             if !out.contains(&s) {
                 out.push(s);
@@ -67,6 +129,12 @@ pub struct RuntimeProvenance {
     pub dtype: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compatibility_key: Option<Box<CheckpointCompatibilityKey>>,
+    #[serde(
+        default,
+        alias = "measured_witness",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub measured_hello: Option<MeasuredWorkerHello>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -365,4 +433,164 @@ pub fn verify_provenance_records_compatible(
         cartridge.attestation().require_compatibility()?,
         runtime,
     )?)
+}
+
+/// Reference `(num_layers, hidden_size, base_intermediate_size, num_q_heads, num_kv_heads, head_dim, tie_word_embeddings)`
+/// for published `Qwen3` (`0.6B..32B`) checkpoints (`ASTRA_QWEN_WSM_ARCHITECTURE_REPORT.md` §1).
+const fn expected_qwen3_reference_geometry(
+    scale: QwenScaleBand,
+) -> Option<(usize, usize, usize, usize, usize, usize, bool)> {
+    match scale {
+        QwenScaleBand::B0_6 => Some((28, 1024, 3072, 16, 8, 128, true)),
+        QwenScaleBand::B1_7 => Some((28, 2048, 6144, 16, 8, 128, true)),
+        QwenScaleBand::B4 => Some((36, 2560, 9728, 32, 8, 128, true)),
+        QwenScaleBand::B8 => Some((36, 4096, 12288, 32, 8, 128, false)),
+        QwenScaleBand::B14 => Some((40, 5120, 17408, 40, 8, 128, false)),
+        QwenScaleBand::B32 => Some((64, 5120, 25600, 64, 8, 128, false)),
+        QwenScaleBand::B0_8 | QwenScaleBand::B2 | QwenScaleBand::B9 | QwenScaleBand::B27 => None,
+    }
+}
+
+/// Fail-closed `R2-19` verification of a worker's measured loaded-checkpoint witness (`MeasuredWorkerHello`)
+/// against expected `RuntimeProvenance` and (when local on disk) `config.json` + tokenizer digests.
+pub fn verify_measured_worker_hello(
+    hello: &MeasuredWorkerHello,
+    expected: &RuntimeProvenance,
+    local_checkpoint_dir: Option<&Path>,
+) -> Result<()> {
+    hello
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid measured_hello witness: {e}"))?;
+
+    let hello_family_norm = normalize_model_identifier(&hello.canonical_model_family);
+    if !expected.model_mismatch_override {
+        if let Some(ref exp_fam) = expected.resolved_model_family {
+            let exp_norm = normalize_model_identifier(exp_fam);
+            if hello_family_norm != exp_norm {
+                bail!(
+                    "R2-19 measured_hello canonical_model_family {:?} (normalized {:?}) != expected {:?}",
+                    hello.canonical_model_family,
+                    hello_family_norm,
+                    exp_norm
+                );
+            }
+        }
+    }
+
+    if let Ok(parsed_family) = ModelFamily::parse_flexible(&hello_family_norm) {
+        match parsed_family {
+            ModelFamily::Qwen3 { scale, .. } => {
+                if hello.rmsnorm_convention != RmsNormWeightConvention::DirectWeight {
+                    bail!(
+                        "R2-19 Qwen3 measured_hello requires rmsnorm_convention=direct_weight, got {:?}",
+                        hello.rmsnorm_convention
+                    );
+                }
+                if hello.query_layout != QueryLayout::Plain {
+                    bail!(
+                        "R2-19 Qwen3 measured_hello requires query_layout=plain, got {:?}",
+                        hello.query_layout
+                    );
+                }
+                if !expected.model_mismatch_override {
+                    if let Some((exp_l, exp_d, exp_ff, exp_hq, exp_hkv, exp_hd, exp_tie)) =
+                        expected_qwen3_reference_geometry(scale)
+                    {
+                        if hello.num_hidden_layers != exp_l
+                            || hello.hidden_size != exp_d
+                            || hello.intermediate_size < exp_ff
+                            || hello.num_attention_heads != exp_hq
+                            || hello.num_key_value_heads != exp_hkv
+                            || hello.head_dim != exp_hd
+                            || hello.tie_word_embeddings != exp_tie
+                            || hello.vocab_size != QWEN3_VOCAB_SIZE
+                        {
+                            bail!(
+                                "R2-19 Qwen3-{} measured_hello geometry mismatch: got (L={}, d={}, ff={}, hq={}, hkv={}, hd={}, V={}, tied={}), expected (L={exp_l}, d={exp_d}, ff>={exp_ff}, hq={exp_hq}, hkv={exp_hkv}, hd={exp_hd}, V={QWEN3_VOCAB_SIZE}, tied={exp_tie})",
+                                scale.as_str(),
+                                hello.num_hidden_layers,
+                                hello.hidden_size,
+                                hello.intermediate_size,
+                                hello.num_attention_heads,
+                                hello.num_key_value_heads,
+                                hello.head_dim,
+                                hello.vocab_size,
+                                hello.tie_word_embeddings,
+                            );
+                        }
+                    }
+                }
+            }
+            ModelFamily::Qwen3_5 { .. } => {
+                if hello.rmsnorm_convention != RmsNormWeightConvention::OnePlusOffset {
+                    bail!(
+                        "R2-19 Qwen3.5 measured_hello requires rmsnorm_convention=one_plus_offset, got {:?}",
+                        hello.rmsnorm_convention
+                    );
+                }
+                if hello.query_layout != QueryLayout::InterleavedOutputGate {
+                    bail!(
+                        "R2-19 Qwen3.5 measured_hello requires query_layout=interleaved_output_gate, got {:?}",
+                        hello.query_layout
+                    );
+                }
+            }
+            ModelFamily::Inkling2Mini | ModelFamily::CustomRepo(_) => {}
+        }
+    }
+
+    if !expected.model_mismatch_override {
+        if let Some(dir) = local_checkpoint_dir.filter(|p| p.is_dir()) {
+            let (exp_cfg_sha, exp_tok_sha) = compute_raw_config_and_tokenizer_digests(dir)
+                .with_context(|| {
+                    format!(
+                        "computing local checkpoint config/tokenizer SHA-256 in {}",
+                        dir.display()
+                    )
+                })?;
+            if hello.config_sha256 != exp_cfg_sha {
+                bail!(
+                    "R2-19 measured_hello.config_sha256 ({}) != local config.json SHA-256 ({exp_cfg_sha}) in {}",
+                    hello.config_sha256,
+                    dir.display()
+                );
+            }
+            if hello.tokenizer_sha256 != exp_tok_sha {
+                bail!(
+                    "R2-19 measured_hello.tokenizer_sha256 ({}) != local tokenizer SHA-256 ({exp_tok_sha}) in {}",
+                    hello.tokenizer_sha256,
+                    dir.display()
+                );
+            }
+            if let Ok(cfg) = Qwen35CheckpointConfig::from_checkpoint_dir(dir) {
+                let is_inkling = cfg
+                    .model_type
+                    .as_deref()
+                    .is_some_and(is_inkling2_model_type);
+                if !is_inkling
+                    && (hello.hidden_size != cfg.d_model
+                        || hello.intermediate_size != cfg.base_intermediate_size
+                        || hello.num_hidden_layers != cfg.num_hidden_layers
+                        || hello.tie_word_embeddings != cfg.tie_word_embeddings
+                        || hello.rmsnorm_convention != cfg.rmsnorm_convention
+                        || hello.query_layout != cfg.query_layout)
+                {
+                    bail!(
+                        "R2-19 measured_hello disagrees with local config.json in {}",
+                        dir.display()
+                    );
+                }
+            }
+        }
+        if let Some(ref compat) = expected.compatibility_key {
+            if hello.tokenizer_sha256 != compat.tokenizer_sha256() {
+                bail!(
+                    "R2-19 measured_hello.tokenizer_sha256 ({}) != expected compatibility_key.tokenizer_sha256 ({})",
+                    hello.tokenizer_sha256,
+                    compat.tokenizer_sha256()
+                );
+            }
+        }
+    }
+    Ok(())
 }

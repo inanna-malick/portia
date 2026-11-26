@@ -32,7 +32,18 @@ use portia_core::exo::{
     SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec, INKLING_NATURAL_VOCAB_LIMIT,
     INKLING_UNPADDED_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER,
 };
-use portia_core::provenance::{CheckpointCompatibilityKey, ComputeDtype};
+use portia_core::provenance::{
+    CheckpointCompatibilityKey, ComputeDtype, MeasuredWorkerHello, QueryLayout,
+    RmsNormWeightConvention,
+};
+use portia_core::relay::protocol::{
+    Bf16LayerForwardInspection, DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest,
+    GenerateRawTokensReply, GenerateRawTokensRequest, InspectBf16ForwardReply,
+    InspectBf16ForwardRequest, LayerHookPoint, QwenDeflatedSiblingsReply,
+    QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
+    QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec, QwenStopReason,
+    SiblingPairVerdictKind, TopTokenLogit, WhitenerArtifactRef,
+};
 use portia_core::relay::{GrammarCartridgeSpec, NonEmptyLiterals, RelayPhase};
 use portia_core::{
     CartridgeBank, ExoRoleStance, ExoSpliceRegime, LotlNormalizedWireChunk, Mode,
@@ -867,14 +878,99 @@ class ReqGenerateSpanBatch(StrictBase):
         return out
 
 
+class WhitenerArtifactRefModel(StrictBase):
+    safetensors_path: StrictStr | None = None
+    sha256: StrictStr
+    blob_sha256: StrictStr | None = None
+    canonical_model_family: StrictStr | None = None
+    fit_split_id: StrictStr | None = None
+    rank_cutoff_tau: JsonNum | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"sha256": blob_store.validate_sha256_hex(self.sha256)}
+        if self.safetensors_path is not None:
+            out["safetensors_path"] = str(self.safetensors_path)
+        if self.blob_sha256 is not None:
+            out["blob_sha256"] = blob_store.validate_sha256_hex(self.blob_sha256)
+        if self.canonical_model_family is not None:
+            out["canonical_model_family"] = str(self.canonical_model_family)
+        if self.fit_split_id is not None:
+            out["fit_split_id"] = str(self.fit_split_id)
+        if self.rank_cutoff_tau is not None:
+            out["rank_cutoff_tau"] = float(self.rank_cutoff_tau)
+        return out
+
+
+class QwenInterventionSiteSpecModel(StrictBase):
+    layer: StrictInt
+    stem_lo: StrictInt
+    stem_hi: StrictInt
+    hook_point: Literal["pre_mlp_normalized", "post_mlp_residual"] = "pre_mlp_normalized"
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "layer": int(self.layer),
+            "stem_lo": int(self.stem_lo),
+            "stem_hi": int(self.stem_hi),
+            "hook_point": str(self.hook_point),
+        }
+
+
+class QwenSiblingTurnSpecModel(StrictBase):
+    prompt_token_ids: list[StrictInt]
+    max_new_tokens: StrictInt
+    temperature: JsonNum = 0.0
+    top_p: JsonNum = 1.0
+    min_p: JsonNum = 0.0
+    seed: StrictInt = 0
+    stop_token_ids: list[StrictInt] = Field(default_factory=list)
+    bank: StrictStr = "Base"
+    kv_slot: StrictStr | None = None
+    capture_layers: list[StrictInt] = Field(default_factory=list)
+    capture_residual: StrictBool = False
+    record_post_eos_final_forward: StrictBool = False
+    sidecar_safetensors_out: StrictStr | None = None
+    emit_sidecar_blob: StrictBool = False
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "prompt_token_ids": [int(t) for t in self.prompt_token_ids],
+            "max_new_tokens": int(self.max_new_tokens),
+            "temperature": float(self.temperature),
+            "top_p": float(self.top_p),
+            "min_p": float(self.min_p),
+            "seed": int(self.seed),
+            "stop_token_ids": [int(t) for t in self.stop_token_ids],
+            "bank": _parse_and_reemit_bank(self.bank),
+        }
+        if self.kv_slot is not None:
+            out["kv_slot"] = banks._normalize_kv_slot_id(self.kv_slot)
+        if self.capture_layers:
+            out["capture_layers"] = [int(x) for x in self.capture_layers]
+        if self.capture_residual:
+            out["capture_residual"] = True
+        if self.record_post_eos_final_forward:
+            out["record_post_eos_final_forward"] = True
+        if self.sidecar_safetensors_out is not None:
+            out["sidecar_safetensors_out"] = str(self.sidecar_safetensors_out)
+        if self.emit_sidecar_blob:
+            out["emit_sidecar_blob"] = True
+        return out
+
+
 class ReqGenerateDeflatedSiblings(StrictBase):
     op: Literal["generate_deflated_siblings"]
     kv_slot: StrictStr | None = None
-    base_turn: ExoIsaTurnRequestSpecModel
+    base_turn: ExoIsaTurnRequestSpecModel | None = None
+    qwen_turn: QwenSiblingTurnSpecModel | None = None
     k_siblings: StrictInt
     stem_tokens: StrictInt = 32
+    include_unperturbed_reference: StrictBool = False
+    arm: Literal["deflated", "random", "sham_deflate"] = "deflated"
     gamma: JsonNum = 1.0
+    intervention_site: QwenInterventionSiteSpecModel | None = None
     whitener_spec: Visit41DeflationWireSpecModel | None = None
+    whitener_ref: WhitenerArtifactRefModel | None = None
     basis_safetensors_out: StrictStr | None = None
     emit_basis_blob: StrictBool = False
     seed_base: StrictInt | None = None
@@ -882,12 +978,39 @@ class ReqGenerateDeflatedSiblings(StrictBase):
     def to_wire(self) -> dict[str, Any]:
         if not (1 <= self.k_siblings <= step_batcher.MAX_DEFLATED_SIBLINGS):
             raise ValueError(f"k_siblings {self.k_siblings} out of range")
+        if (self.base_turn is None) == (self.qwen_turn is None):
+            raise ValueError("generate_deflated_siblings requires exactly one of base_turn or qwen_turn")
+        g = float(self.gamma)
+        if self.qwen_turn is not None:
+            if self.intervention_site is None:
+                raise ValueError("qwen_turn requires intervention_site")
+            if not math.isfinite(g) or g < 0.0 or (self.arm != "random" and g == 0.0):
+                raise ValueError(f"invalid qwen gamma {g} for arm {self.arm}")
+            out: dict[str, Any] = {
+                "op": "generate_deflated_siblings",
+                "qwen_turn": self.qwen_turn.to_wire(),
+                "k_siblings": int(self.k_siblings),
+                "arm": str(self.arm),
+                "gamma": g,
+                "intervention_site": self.intervention_site.to_wire(),
+            }
+            if self.kv_slot is not None:
+                out["kv_slot"] = banks._normalize_kv_slot_id(self.kv_slot)
+            if self.include_unperturbed_reference:
+                out["include_unperturbed_reference"] = True
+            if self.whitener_ref is not None:
+                out["whitener_ref"] = self.whitener_ref.to_wire()
+            if self.basis_safetensors_out is not None:
+                out["basis_safetensors_out"] = str(self.basis_safetensors_out)
+            if self.emit_basis_blob:
+                out["emit_basis_blob"] = True
+            return out
+        assert self.base_turn is not None
         if not (1 <= self.stem_tokens <= step_batcher.MAX_DEFLATED_SIBLING_STEM_TOKENS):
             raise ValueError(f"stem_tokens {self.stem_tokens} out of range")
-        g = float(self.gamma)
         if not math.isfinite(g) or g <= 0.0:
             raise ValueError(f"gamma {g} must be finite and > 0")
-        out: dict[str, Any] = {
+        out = {
             "op": "generate_deflated_siblings",
             "base_turn": self.base_turn.to_wire(),
             "k_siblings": int(self.k_siblings),
@@ -904,6 +1027,82 @@ class ReqGenerateDeflatedSiblings(StrictBase):
             out["emit_basis_blob"] = True
         if self.seed_base is not None:
             out["seed_base"] = int(self.seed_base)
+        return out
+
+
+class ReqGenerateRawTokens(StrictBase):
+    op: Literal["generate_raw_tokens"]
+    kv_slot: StrictStr | None = None
+    slot_id: StrictStr | None = None
+    prompt_token_ids: list[StrictInt] = Field(default_factory=list)
+    prefix_slot_id: StrictStr | None = None
+    append_token_ids: list[StrictInt] = Field(default_factory=list)
+    max_new_tokens: StrictInt
+    temperature: JsonNum = 0.0
+    top_p: JsonNum = 1.0
+    min_p: JsonNum = 0.0
+    seed: StrictInt | None = None
+    stop_token_ids: list[StrictInt] = Field(default_factory=list)
+    bank: StrictStr = "Base"
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "op": "generate_raw_tokens",
+            "max_new_tokens": int(self.max_new_tokens),
+            "temperature": float(self.temperature),
+            "top_p": float(self.top_p),
+            "min_p": float(self.min_p),
+            "stop_token_ids": [int(t) for t in self.stop_token_ids],
+            "bank": _parse_and_reemit_bank(self.bank),
+        }
+        if self.kv_slot is not None:
+            out["kv_slot"] = banks._normalize_kv_slot_id(self.kv_slot)
+        if self.slot_id is not None:
+            out["slot_id"] = str(self.slot_id)
+        if self.prompt_token_ids:
+            out["prompt_token_ids"] = [int(t) for t in self.prompt_token_ids]
+        if self.prefix_slot_id is not None:
+            out["prefix_slot_id"] = str(self.prefix_slot_id)
+        if self.append_token_ids:
+            out["append_token_ids"] = [int(t) for t in self.append_token_ids]
+        if self.seed is not None:
+            out["seed"] = int(self.seed)
+        return out
+
+
+class ReqInspectBf16Forward(StrictBase):
+    op: Literal["inspect_bf16_forward"]
+    kv_slot: StrictStr | None = None
+    token_ids: list[StrictInt]
+    inspect_layers: list[StrictInt]
+    bank: StrictStr = "Base"
+    restore_layer_inputs: dict[StrictStr, list[list[JsonNum]]] = Field(default_factory=dict)
+    restore_sidecar_path: StrictStr | None = None
+    record_sidecar_out: StrictStr | None = None
+    return_layer_inputs_inline: StrictBool = False
+    top_k_logits: StrictInt = 16
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "op": "inspect_bf16_forward",
+            "token_ids": [int(t) for t in self.token_ids],
+            "inspect_layers": [int(x) for x in self.inspect_layers],
+            "bank": _parse_and_reemit_bank(self.bank),
+            "top_k_logits": int(self.top_k_logits),
+        }
+        if self.restore_layer_inputs:
+            restored: dict[str, Any] = {}
+            for k, mat in self.restore_layer_inputs.items():
+                if not banks._is_canonical_layer_key(k):
+                    raise ValueError(f"Non-canonical layer key {k!r}")
+                restored[str(int(k))] = [[float(v) for v in row] for row in mat]
+            out["restore_layer_inputs"] = restored
+        if self.restore_sidecar_path is not None:
+            out["restore_sidecar_path"] = str(self.restore_sidecar_path)
+        if self.record_sidecar_out is not None:
+            out["record_sidecar_out"] = str(self.record_sidecar_out)
+        if self.return_layer_inputs_inline:
+            out["return_layer_inputs_inline"] = True
         return out
 
 
@@ -1056,6 +1255,8 @@ WorkerRequestAdapter = TypeAdapter(
             ReqGenerateSpan,
             ReqGenerateSpanBatch,
             ReqGenerateDeflatedSiblings,
+            ReqGenerateRawTokens,
+            ReqInspectBf16Forward,
             ReqReplayFromSnapshot,
             ReqSpliceKvSlot,
             ReqCaptureVisit48Sidecar,
@@ -1091,6 +1292,53 @@ class CheckpointCompatibilityKeyModel(StrictBase):
         return out
 
 
+class MeasuredWorkerHelloModel(StrictBase):
+    canonical_model_family: StrictStr
+    config_sha256: StrictStr
+    tokenizer_sha256: StrictStr
+    compute_dtype: Literal["bfloat16", "float16", "float32"]
+    rmsnorm_convention: Literal["direct_weight", "one_plus_offset"]
+    rms_norm_eps: JsonNum
+    query_layout: Literal["plain", "interleaved_output_gate"]
+    tie_word_embeddings: StrictBool
+    hidden_size: StrictInt
+    intermediate_size: StrictInt
+    num_hidden_layers: StrictInt
+    num_attention_heads: StrictInt
+    num_key_value_heads: StrictInt
+    head_dim: StrictInt
+    vocab_size: StrictInt
+    mounted_banks_sha256: StrictStr | None = None
+    eos_token_ids: list[StrictInt] = Field(default_factory=list)
+    capabilities: list[StrictStr] = Field(default_factory=list)
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "canonical_model_family": str(self.canonical_model_family),
+            "config_sha256": blob_store.validate_sha256_hex(self.config_sha256),
+            "tokenizer_sha256": blob_store.validate_sha256_hex(self.tokenizer_sha256),
+            "compute_dtype": str(self.compute_dtype),
+            "rmsnorm_convention": str(self.rmsnorm_convention),
+            "rms_norm_eps": float(self.rms_norm_eps),
+            "query_layout": str(self.query_layout),
+            "tie_word_embeddings": bool(self.tie_word_embeddings),
+            "hidden_size": int(self.hidden_size),
+            "intermediate_size": int(self.intermediate_size),
+            "num_hidden_layers": int(self.num_hidden_layers),
+            "num_attention_heads": int(self.num_attention_heads),
+            "num_key_value_heads": int(self.num_key_value_heads),
+            "head_dim": int(self.head_dim),
+            "vocab_size": int(self.vocab_size),
+        }
+        if self.mounted_banks_sha256 is not None:
+            out["mounted_banks_sha256"] = blob_store.validate_sha256_hex(self.mounted_banks_sha256)
+        if self.eos_token_ids:
+            out["eos_token_ids"] = [int(t) for t in self.eos_token_ids]
+        if self.capabilities:
+            out["capabilities"] = sorted({str(c) for c in self.capabilities})
+        return out
+
+
 class RuntimeProvenanceModel(StrictBase):
     requested_model: StrictStr = ""
     resolved_model_family: StrictStr | None = None
@@ -1105,6 +1353,7 @@ class RuntimeProvenanceModel(StrictBase):
     device: StrictStr | None = None
     dtype: StrictStr | None = None
     compatibility_key: CheckpointCompatibilityKeyModel | None = None
+    measured_hello: MeasuredWorkerHelloModel | None = None
 
     def to_wire(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -1127,6 +1376,8 @@ class RuntimeProvenanceModel(StrictBase):
         }
         if self.compatibility_key is not None:
             out["compatibility_key"] = self.compatibility_key.to_wire()
+        if self.measured_hello is not None:
+            out["measured_hello"] = self.measured_hello.to_wire()
         return out
 
 
@@ -1278,6 +1529,7 @@ class RespRuntimeMetadata(StrictBase):
     status: Literal["runtime_metadata"]
     provenance: RuntimeProvenanceModel
     available_banks: list[StrictStr] = Field(default_factory=list)
+    executable_ready: StrictBool = False
 
     def to_wire(self) -> dict[str, Any]:
         banks_out = sorted(
@@ -1289,6 +1541,8 @@ class RespRuntimeMetadata(StrictBase):
         }
         if banks_out:
             out["available_banks"] = banks_out
+        if self.executable_ready:
+            out["executable_ready"] = True
         return out
 
 
@@ -1377,11 +1631,199 @@ class RespGeneratedSpanBatch(StrictBase):
         }
 
 
-class RespGeneratedDeflatedSiblings(ExoDeflatedSiblingsReplyModel):
-    status: Literal["generated_deflated_siblings"]
+class QwenSiblingOutcomeModel(StrictBase):
+    lane_index: StrictInt = 0
+    is_unperturbed_reference: StrictBool = False
+    emitted_token_ids: list[StrictInt]
+    text: StrictStr = ""
+    stop_reason: Literal[
+        "im_end_151645",
+        "endoftext_151643",
+        "im_start_151644",
+        "other_stop_token",
+        "length_cap_censored",
+    ]
+    raw_stop_token_id: StrictInt | None = None
+    stem_token_count: StrictInt = 0
 
     def to_wire(self) -> dict[str, Any]:
-        return {"status": "generated_deflated_siblings", **super().to_wire()}
+        out: dict[str, Any] = {
+            "lane_index": int(self.lane_index),
+            "emitted_token_ids": [int(t) for t in self.emitted_token_ids],
+            "text": str(self.text),
+            "stop_reason": str(self.stop_reason),
+            "stem_token_count": int(self.stem_token_count),
+        }
+        if self.is_unperturbed_reference:
+            out["is_unperturbed_reference"] = True
+        if self.raw_stop_token_id is not None:
+            out["raw_stop_token_id"] = int(self.raw_stop_token_id)
+        return out
+
+
+class PairwiseSiblingDivergenceModel(StrictBase):
+    lane_a: StrictInt
+    lane_b: StrictInt
+    k_div: StrictInt | None = None
+    verdict: Literal["diverged", "strict_prefix", "identical_no_divergence"]
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "lane_a": int(self.lane_a),
+            "lane_b": int(self.lane_b),
+            "verdict": str(self.verdict),
+        }
+        if self.k_div is not None:
+            out["k_div"] = int(self.k_div)
+        return out
+
+
+class RespGeneratedDeflatedSiblings(StrictBase):
+    status: Literal["generated_deflated_siblings"]
+    siblings: list[ExoIsaTurnOutputModel] | None = None
+    qwen_siblings: list[QwenSiblingOutcomeModel] | None = None
+    stem_token_counts: list[StrictInt] = Field(default_factory=list)
+    rank_valid_mask: list[StrictBool] = Field(default_factory=list)
+    pairwise_cursors: list[PairwiseSiblingDivergenceModel] = Field(default_factory=list)
+    basis_rank: StrictInt
+    shared_prefix_seq_len: StrictInt
+    max_pairwise_whitened_abs_cos: JsonNum
+    basis_safetensors_path: StrictStr | None = None
+    basis_sha256: StrictStr | None = None
+    basis_vectors: list[list[JsonNum]] = Field(default_factory=list)
+    basis_blob_sha256: StrictStr | None = None
+    sidecar_safetensors_path: StrictStr | None = None
+    sidecar_sha256: StrictStr | None = None
+    sidecar_blob_sha256: StrictStr | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        if (self.siblings is None) == (self.qwen_siblings is None):
+            raise ValueError("generated_deflated_siblings requires exactly one of siblings or qwen_siblings")
+        if self.qwen_siblings is not None:
+            out: dict[str, Any] = {
+                "status": "generated_deflated_siblings",
+                "qwen_siblings": [s.to_wire() for s in self.qwen_siblings],
+                "rank_valid_mask": [bool(v) for v in self.rank_valid_mask],
+                "basis_rank": int(self.basis_rank),
+                "shared_prefix_seq_len": int(self.shared_prefix_seq_len),
+                "max_pairwise_whitened_abs_cos": float(self.max_pairwise_whitened_abs_cos),
+            }
+            if self.pairwise_cursors:
+                out["pairwise_cursors"] = [p.to_wire() for p in self.pairwise_cursors]
+            if self.basis_safetensors_path is not None:
+                out["basis_safetensors_path"] = str(self.basis_safetensors_path)
+            if self.basis_sha256 is not None:
+                out["basis_sha256"] = blob_store.validate_sha256_hex(self.basis_sha256)
+            if self.basis_blob_sha256 is not None:
+                out["basis_blob_sha256"] = blob_store.validate_sha256_hex(self.basis_blob_sha256)
+            if self.sidecar_safetensors_path is not None:
+                out["sidecar_safetensors_path"] = str(self.sidecar_safetensors_path)
+            if self.sidecar_sha256 is not None:
+                out["sidecar_sha256"] = blob_store.validate_sha256_hex(self.sidecar_sha256)
+            if self.sidecar_blob_sha256 is not None:
+                out["sidecar_blob_sha256"] = blob_store.validate_sha256_hex(self.sidecar_blob_sha256)
+            return out
+        assert self.siblings is not None
+        exo = ExoDeflatedSiblingsReplyModel(
+            siblings=self.siblings,
+            stem_token_counts=self.stem_token_counts,
+            basis_rank=self.basis_rank,
+            shared_prefix_seq_len=self.shared_prefix_seq_len,
+            max_pairwise_whitened_abs_cos=self.max_pairwise_whitened_abs_cos,
+            basis_safetensors_path=self.basis_safetensors_path,
+            basis_vectors=self.basis_vectors,
+            basis_blob_sha256=self.basis_blob_sha256,
+        )
+        return {"status": "generated_deflated_siblings", **exo.to_wire()}
+
+
+class RespGeneratedRawTokens(StrictBase):
+    status: Literal["generated_raw_tokens"]
+    emitted_token_ids: list[StrictInt]
+    text: StrictStr = ""
+    stop_reason: Literal[
+        "im_end_151645",
+        "endoftext_151643",
+        "im_start_151644",
+        "other_stop_token",
+        "length_cap_censored",
+    ]
+    raw_stop_token_id: StrictInt | None = None
+    seq_len_after: StrictInt = 0
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "status": "generated_raw_tokens",
+            "emitted_token_ids": [int(t) for t in self.emitted_token_ids],
+            "text": str(self.text),
+            "stop_reason": str(self.stop_reason),
+            "seq_len_after": int(self.seq_len_after),
+        }
+        if self.raw_stop_token_id is not None:
+            out["raw_stop_token_id"] = int(self.raw_stop_token_id)
+        return out
+
+
+class Bf16LayerForwardInspectionModel(StrictBase):
+    gate_max: JsonNum
+    gate_min: JsonNum
+    up_l2: JsonNum
+    down_write_l2: JsonNum
+    exact_zero_fraction: JsonNum
+    signed_neg_zero_fraction: JsonNum | None = None
+    appended_slot_gate_max: JsonNum | None = None
+    appended_slot_down_write_l2: JsonNum | None = None
+    layer_inputs_f32: list[list[JsonNum]] = Field(default_factory=list)
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "gate_max": float(self.gate_max),
+            "gate_min": float(self.gate_min),
+            "up_l2": float(self.up_l2),
+            "down_write_l2": float(self.down_write_l2),
+            "exact_zero_fraction": float(self.exact_zero_fraction),
+        }
+        if self.signed_neg_zero_fraction is not None:
+            out["signed_neg_zero_fraction"] = float(self.signed_neg_zero_fraction)
+        if self.appended_slot_gate_max is not None:
+            out["appended_slot_gate_max"] = float(self.appended_slot_gate_max)
+        if self.appended_slot_down_write_l2 is not None:
+            out["appended_slot_down_write_l2"] = float(self.appended_slot_down_write_l2)
+        if self.layer_inputs_f32:
+            out["layer_inputs_f32"] = [[float(v) for v in row] for row in self.layer_inputs_f32]
+        return out
+
+
+class TopTokenLogitModel(StrictBase):
+    token_id: StrictInt
+    logit: JsonNum
+
+    def to_wire(self) -> dict[str, Any]:
+        return {"token_id": int(self.token_id), "logit": float(self.logit)}
+
+
+class RespInspectedBf16Forward(StrictBase):
+    status: Literal["inspected_bf16_forward"]
+    layers: dict[StrictStr, Bf16LayerForwardInspectionModel] = Field(default_factory=dict)
+    next_token_top_logits: list[TopTokenLogitModel] = Field(default_factory=list)
+    full_logits_sha256: StrictStr = ""
+    full_logits_linf: JsonNum = 0.0
+    argmax_token_id: StrictInt = 0
+
+    def to_wire(self) -> dict[str, Any]:
+        layers_out: dict[str, Any] = {}
+        for k, v in self.layers.items():
+            if not banks._is_canonical_layer_key(k):
+                raise ValueError(f"Non-canonical layer key {k!r}")
+            layers_out[str(int(k))] = v.to_wire()
+        return {
+            "status": "inspected_bf16_forward",
+            "layers": layers_out,
+            "next_token_top_logits": [x.to_wire() for x in self.next_token_top_logits],
+            "full_logits_sha256": str(self.full_logits_sha256),
+            "full_logits_linf": float(self.full_logits_linf),
+            "argmax_token_id": int(self.argmax_token_id),
+        }
 
 
 class RespReplayedFromSnapshot(StrictBase):
@@ -1530,6 +1972,8 @@ WorkerResponseAdapter = TypeAdapter(
             RespGeneratedSpan,
             RespGeneratedSpanBatch,
             RespGeneratedDeflatedSiblings,
+            RespGeneratedRawTokens,
+            RespInspectedBf16Forward,
             RespReplayedFromSnapshot,
             RespKvSlotSpliced,
             RespCapturedVisit48Sidecar,
@@ -2246,8 +2690,94 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
         arb_exo_isa_turn_request_spec().prop_map(|spec| WorkerRequest::GenerateSpan { spec });
     let gen_batch = proptest::collection::vec(arb_exo_isa_turn_request_spec(), 1..=3)
         .prop_map(|specs| WorkerRequest::GenerateSpanBatch { specs });
-    let gen_sibs = arb_exo_deflated_siblings_request()
-        .prop_map(|request| WorkerRequest::GenerateDeflatedSiblings { request });
+    let gen_sibs = arb_exo_deflated_siblings_request().prop_map(|request| {
+        WorkerRequest::GenerateDeflatedSiblings {
+            request: DeflatedSiblingsWireRequest::Inkling(request),
+        }
+    });
+    let gen_qwen_sibs = (
+        proptest::collection::vec(0u32..151_936, 2..=6),
+        1usize..=4,
+        prop_oneof![
+            (Just(QwenDeflationArm::Deflated), (1u32..=8).prop_map(|k| f64::from(k) * 0.25)),
+            (Just(QwenDeflationArm::Random), Just(0.0)),
+            (Just(QwenDeflationArm::ShamDeflate), Just(1.0)),
+        ],
+        arb_sha256_hex(),
+    )
+        .prop_map(|(prompt_token_ids, k_siblings, (arm, gamma), sha)| {
+            WorkerRequest::GenerateDeflatedSiblings {
+                request: DeflatedSiblingsWireRequest::Qwen(QwenDeflatedSiblingsRequest {
+                    qwen_turn: QwenSiblingTurnSpec {
+                        prompt_token_ids,
+                        max_new_tokens: 16,
+                        temperature: 0.5,
+                        top_p: 1.0,
+                        min_p: 0.0,
+                        seed: 7,
+                        stop_token_ids: vec![151_645, 151_643],
+                        bank: CartridgeBank::Base,
+                        kv_slot: Some(KvSlotId::new("qwen_root")),
+                        capture_layers: vec![12],
+                        capture_residual: false,
+                        record_post_eos_final_forward: false,
+                        sidecar_safetensors_out: None,
+                        emit_sidecar_blob: false,
+                    },
+                    k_siblings,
+                    include_unperturbed_reference: false,
+                    arm,
+                    gamma,
+                    intervention_site: QwenInterventionSiteSpec {
+                        layer: 12,
+                        stem_lo: 0,
+                        stem_hi: 8,
+                        hook_point: LayerHookPoint::PreMlpNormalized,
+                    },
+                    whitener_ref: Some(WhitenerArtifactRef {
+                        safetensors_path: Some(PathBuf::from("whitener.safetensors")),
+                        sha256: sha,
+                        blob_sha256: None,
+                        canonical_model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
+                        fit_split_id: None,
+                        rank_cutoff_tau: None,
+                    }),
+                    basis_safetensors_out: None,
+                    emit_basis_blob: false,
+                }),
+            }
+        });
+    let gen_raw = proptest::collection::vec(0u32..151_936, 1..=5).prop_map(|prompt_token_ids| {
+        WorkerRequest::GenerateRawTokens {
+            request: GenerateRawTokensRequest {
+                slot_id: None,
+                prompt_token_ids,
+                prefix_slot_id: None,
+                append_token_ids: Vec::new(),
+                max_new_tokens: 16,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: Some(11),
+                stop_token_ids: vec![151_645],
+                bank: CartridgeBank::Base,
+            },
+        }
+    });
+    let inspect_bf16 = proptest::collection::vec(0u32..151_936, 1..=4).prop_map(|token_ids| {
+        WorkerRequest::InspectBf16Forward {
+            request: InspectBf16ForwardRequest {
+                token_ids,
+                inspect_layers: vec![0, 12],
+                bank: CartridgeBank::Base,
+                restore_layer_inputs: LayerMap::new(),
+                restore_sidecar_path: None,
+                record_sidecar_out: None,
+                return_layer_inputs_inline: false,
+                top_k_logits: 8,
+            },
+        }
+    });
 
     let replay = (
         arb_trimmed_slot().prop_map(SnapshotId::new),
@@ -2355,6 +2885,9 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
         gen_span,
         gen_batch,
         gen_sibs,
+        gen_qwen_sibs,
+        gen_raw,
+        inspect_bf16,
         replay,
         splice,
         visit48,
@@ -2419,6 +2952,29 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
             }),
     );
 
+    let hello = prop::option::of((arb_sha256_hex(), arb_sha256_hex()).prop_map(
+        |(cfg_sha, tok_sha)| MeasuredWorkerHello {
+            canonical_model_family: "Qwen/Qwen3-0.6B-Base".to_string(),
+            config_sha256: cfg_sha,
+            tokenizer_sha256: tok_sha,
+            compute_dtype: ComputeDtype::Bfloat16,
+            rmsnorm_convention: RmsNormWeightConvention::DirectWeight,
+            rms_norm_eps: 1e-6,
+            query_layout: QueryLayout::Plain,
+            tie_word_embeddings: true,
+            hidden_size: 1024,
+            intermediate_size: 3072,
+            num_hidden_layers: 28,
+            num_attention_heads: 16,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            vocab_size: 151_936,
+            mounted_banks_sha256: None,
+            eos_token_ids: vec![151_645, 151_643],
+            capabilities: BTreeSet::new(),
+        },
+    ));
+
     (
         (
             arb_trimmed_slot(),
@@ -2436,6 +2992,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
             prop::option::of(Just("cpu".to_string())),
             prop::option::of(Just("torch.bfloat16".to_string())),
             compat,
+            hello,
         ),
     )
         .prop_map(
@@ -2456,6 +3013,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
                     device,
                     dtype,
                     compatibility_key,
+                    measured_hello,
                 ),
             )| RuntimeProvenance {
                 requested_model,
@@ -2471,6 +3029,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
                 device,
                 dtype,
                 compatibility_key,
+                measured_hello,
             },
         )
         .boxed()
@@ -2483,13 +3042,17 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
             arb_non_base_cartridge_bank().prop_map(CartridgeBank::from),
             0..=5,
         ),
+        any::<bool>(),
     )
-        .prop_map(|(provenance, available_banks): (_, BTreeSet<CartridgeBank>)| {
-            WorkerResponse::RuntimeMetadata {
-                provenance,
-                available_banks,
-            }
-        });
+        .prop_map(
+            |(provenance, available_banks, executable_ready): (_, BTreeSet<CartridgeBank>, bool)| {
+                WorkerResponse::RuntimeMetadata {
+                    provenance,
+                    available_banks,
+                    executable_ready,
+                }
+            },
+        );
 
     let prefilled = (
         proptest::collection::vec(0u32..200_058, 0..=6),
@@ -2548,8 +3111,106 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         arb_exo_isa_turn_output().prop_map(|output| WorkerResponse::GeneratedSpan { output });
     let gen_batch = proptest::collection::vec(arb_exo_isa_turn_output(), 1..=3)
         .prop_map(|outputs| WorkerResponse::GeneratedSpanBatch { outputs });
-    let gen_sibs = arb_exo_deflated_siblings_reply()
-        .prop_map(|reply| WorkerResponse::GeneratedDeflatedSiblings { reply });
+    let gen_sibs = arb_exo_deflated_siblings_reply().prop_map(|reply| {
+        WorkerResponse::GeneratedDeflatedSiblings {
+            reply: DeflatedSiblingsWireReply::Inkling(reply),
+        }
+    });
+    let gen_qwen_sibs = (
+        proptest::collection::vec(1u32..151_600, 2..=5),
+        proptest::collection::vec(1u32..151_600, 2..=5),
+    )
+        .prop_map(|(toks_a, toks_b)| {
+            let verdict = if toks_a == toks_b {
+                SiblingPairVerdictKind::IdenticalNoDivergence
+            } else {
+                SiblingPairVerdictKind::Diverged
+            };
+            let p = QwenPairwiseCursorRecord {
+                lane_a: 0,
+                lane_b: 1,
+                k_div: (toks_a != toks_b).then_some(0),
+                verdict,
+                pre_divergence_cursor: None,
+                post_divergence_span: None,
+                post_divergence_span_b: None,
+            };
+            WorkerResponse::GeneratedDeflatedSiblings {
+                reply: DeflatedSiblingsWireReply::Qwen(QwenDeflatedSiblingsReply {
+                    qwen_siblings: vec![
+                        QwenSiblingLaneOutput {
+                            lane_index: 0,
+                            is_unperturbed_reference: false,
+                            emitted_token_ids: toks_a,
+                            text: "a".to_string(),
+                            stop_reason: QwenStopReason::ImEnd151645,
+                            raw_stop_token_id: Some(151_645),
+                            stem_token_count: 2,
+                        },
+                        QwenSiblingLaneOutput {
+                            lane_index: 1,
+                            is_unperturbed_reference: false,
+                            emitted_token_ids: toks_b,
+                            text: "b".to_string(),
+                            stop_reason: QwenStopReason::LengthCapCensored,
+                            raw_stop_token_id: None,
+                            stem_token_count: 2,
+                        },
+                    ],
+                    rank_valid_mask: vec![true, false],
+                    pairwise_cursors: vec![p],
+                    basis_rank: 1,
+                    shared_prefix_seq_len: 5,
+                    max_pairwise_whitened_abs_cos: 0.25,
+                    basis_safetensors_path: None,
+                    basis_sha256: None,
+                    basis_blob_sha256: None,
+                    sidecar_safetensors_path: None,
+                    sidecar_sha256: None,
+                    sidecar_blob_sha256: None,
+                }),
+            }
+        });
+    let gen_raw_resp = proptest::collection::vec(1u32..151_600, 1..=5).prop_map(|toks| {
+        WorkerResponse::GeneratedRawTokens {
+            reply: GenerateRawTokensReply {
+                emitted_token_ids: toks,
+                text: "raw".to_string(),
+                stop_reason: QwenStopReason::ImEnd151645,
+                raw_stop_token_id: Some(151_645),
+                seq_len_after: 12,
+            },
+        }
+    });
+    let inspected_bf16_resp = arb_sha256_hex().prop_map(|sha| {
+        let mut layers = LayerMap::new();
+        layers.insert(
+            LayerIndex(12),
+            Bf16LayerForwardInspection {
+                gate_max: 2.5,
+                gate_min: -8.0,
+                up_l2: 1.25,
+                down_write_l2: 0.5,
+                exact_zero_fraction: 0.75,
+                signed_neg_zero_fraction: Some(0.5),
+                appended_slot_gate_max: Some(-8.0),
+                appended_slot_down_write_l2: Some(0.0),
+                layer_inputs_f32: Vec::new(),
+            },
+        );
+        WorkerResponse::InspectedBf16Forward {
+            reply: InspectBf16ForwardReply {
+                layers,
+                next_token_top_logits: vec![TopTokenLogit {
+                    token_id: 42,
+                    logit: 12.5,
+                }],
+                full_logits_sha256: sha,
+                full_logits_linf: 12.5,
+                argmax_token_id: 42,
+            },
+        }
+    });
 
     let replayed = (
         arb_trimmed_slot().prop_map(SnapshotId::new),
@@ -2672,6 +3333,9 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         gen_span,
         gen_batch,
         gen_sibs,
+        gen_qwen_sibs,
+        gen_raw_resp,
+        inspected_bf16_resp,
         replayed,
         spliced,
         visit48,

@@ -10,7 +10,9 @@
   - `CheckpointPatchPlan` (`insert_edit` fails closed with `SurgeonError::DuplicateTensorTarget` on duplicate tensor names), `OutputStrategy` (`CopyUnmodifiedShards`, `HardlinkUnmodifiedShards`), `ConfigIntermediateSizeUpdate`, and `ConfigNumExpertsUpdate`.
   - `TensorEdit`:
     - `AddDense2D` (`[R, C] -> [R, C]` shape-preserving float delta)
+    - `AddProjectedDense2D { rows, cols, source: DenseDeltaSource2D, protected_input_basis_rows, q_rank }` (`[R, C] -> [R, C]` streaming right-orthogonal subspace-projected additive delta `Delta = Delta_raw - (Delta_raw Q) Q^T` supporting `MaterializedRowMajor` and `O((R + C) * rank)` `LowRankFactors`, paired with `project_dense_delta_right_orthogonal_f64` and `compute_post_quant_input_subspace_leak_frob`)
     - `ReplaceRows2D { rows_by_index: BTreeMap<usize, Vec<f32>> }` (`[R, C] -> [R, C]` streaming sparse row replacement over `BF16` / `F16` / `F32`, preserving untouched rows verbatim from the `8 MiB` mmap window)
+    - `ReplaceCols2D { cols_by_index: BTreeMap<usize, Vec<f32>> }` (`[R, C] -> [R, C]` streaming sparse column replacement over `BF16` / `F16` / `F32`, preserving untouched column spans per row verbatim from the `8 MiB` mmap window)
     - `ReplaceMatrix2D { rows, cols, data_bytes }` (`[R, C] -> [R, C]` raw-byte 2D replacement over `BF16`, `F16`, `F32`, `F8_E4M3`, and `U8` for `HfSplit` 2D per-expert weights and `MXFP8` scales)
     - `ReplaceVec1D { values_by_index: BTreeMap<usize, f32> }` (`[N] -> [N]` streaming sparse 1D element replacement for post-sigmoid `router_bias` / `amax`)
     - `ReplaceExperts3D { slices_by_index: BTreeMap<usize, Vec<u8>> }` (`[E, D1, D2] -> [E, D1, D2]` zero-widening sparse 3D expert slice replacement over `BF16`, `F16`, `F32`, `F8_E4M3`, and `U8`)
@@ -18,8 +20,9 @@
     - `AppendCols2D { fill: ColFill }` (`[R, C] -> [R, C + K]`)
     - `AppendVec1D { fill: RowFill }` (`[N] -> [N + K]` 1D vector widening for post-sigmoid router biases and per-expert `amax` / `global_scale`)
     - `AppendExperts3D { fill: RawSliceFill }` (`[E, D1, D2] -> [E + K, D1, D2]` axis-0 expert widening over `BF16`, `F16`, `F32`, `F8_E4M3`, and `U8`, with zero-allocation `RawSliceFill::Zeros` and `RawSliceFill::RepeatedByte` variants)
-- **2D SwiGLU MLP Widening (`MlpWidenPlan`):**
-  - `MlpWidenPlan`, `LayerMlpAppendSpec`, and `MlpWideningScope` (`UniformAllLayers` vs. `TargetLayersOnly`), lowered via `MlpWidenPlan::into_patch_plan()` (`src/plan.rs`).
+- **2D SwiGLU MLP Widening & Native Slot Replacement (`MlpWidenPlan`, `NativeMlpSlotReplacePlan`):**
+  - `MlpWidenPlan` (including `MlpWidenPlan::zero_widen_identity` for `+64` / `+128` uniform zero-padded controls), `LayerMlpAppendSpec`, and `MlpWideningScope` (`UniformAllLayers` vs. `TargetLayersOnly`), lowered via `MlpWidenPlan::into_patch_plan()` (`src/plan.rs`).
+  - `NativeMlpSlotReplacePlan` and `LayerNativeMlpReplaceSpec` (`tensor_byte_delta == 0` paired `gate_proj`/`up_proj` `ReplaceRows2D` + `down_proj` `ReplaceCols2D`), lowered via `NativeMlpSlotReplacePlan::into_patch_plan()` (`src/plan.rs`).
 - **3D `Inkling-2-Mini` (`Inkling2Loop`) MoE Widening, Dormant Alcove Surgery, Modula Projection, `MXFP8` Codec, & Zero-Resize Tokenizer (`src/inkling/`):**
   - `LayerIndex`, `ExpertIndex` (`< 255`), and `ExoPatchableTokenId` (`< 200_058` and `!= 200_054` `INKLING_IMAGE_TOKEN_ID` enforced at construction and serde boundaries).
   - `quantize_mxfp8_1x32`, `quantize_mxfp8_1x32_into`, `dequantize_mxfp8_1x32`, `encode_f8_e4m3fn`, `decode_f8_e4m3fn`, and `e8m0_to_f32` (`OCP MXFP8` `E4M3` max `448.0`, `1x32` trailing-axis blocks, `E8M0` `2^(scale - 127)`, neutral `scale = 127` / `0x00` on zero blocks).
@@ -27,15 +30,17 @@
   - `VerifiedQuietAlcove` (`L18.e4`, `L18.e78`, `L20.e33`, `L21.e8`, `L22.e113`, and `L23.{4, 39, 56, 122}`), `L23_LAW7_QUARTET_ALCOVES`, `UPSTREAM_QUIET_ALCOVES`, `InklingAlcovePayload` (`SingleSlot`, `MultiSlice`), `InklingDormantAlcoveSpec` (typed over `LayerIndex` and `ExpertIndex`), `L23AttentionGeodesicPatchSpec` (`CW-2` `L23` `self_attn.{sink_proj, o_proj.gate_proj}` / `TmlRaw` `attn.{attn_sink_proj, gate_attn}` geodesic row replacement across `BF16`/`F16`/`F32` and `MXFP8 1x32`), `AlcoveRouterBiasGate` ($-1.0 < b_e < b_{(8),\text{untouched}} - \varepsilon_{\text{bg}}$), and `InklingAlcovePatchPlan::into_patch_plan(checkpoint_dir)` (`tensor_byte_delta == 0` across `Stacked3D`, `HfSplitFused2D`, and `HfSplitSeparate2D` in `MXFP8` and `BF16`/`F16`/`F32`).
   - `InklingKeyLayout` (`TmlRaw`, `HfConditionalGen`, `HfCausalLm`), `detect_inkling_key_layout`, `GateUpPacking` (`AutoFromCheckpoint`, `ConcatenatedHalves`, `InterleavedPairs`), `VocabRowPatchSpec` (typed over `ExoPatchableTokenId`), `InklingExpertPayload` (`SingleSlotPerExpert`, `MultiSlicePerExpert`), `InklingLayerExpertSpec`, and `InklingMoEWidenPlan::into_patch_plan(checkpoint_dir)` (supporting optional `l23_attention_patch` alongside `128 -> 128 + K` 3D expert widening and vocab-only `added_experts == 0` plans).
   - `patch_inkling_tokenizer_dir(input_dir, output_dir, specs: &[SpecialTokenRewriteSpec]) -> Result<RewrittenSpecialTokens, SurgeonError>` — zero-resize special-token rewriter for `tokenizer.json`, `tokenizer_config.json`, and optional `special_tokens_map.json` (`14` rewritten unused special tokens in the `15`-token Parent-Hub ISA typed over `ExoPatchableTokenId`; rejecting `INKLING_IMAGE_TOKEN_ID = 200_054`, `>= INKLING_UNPADDED_VOCAB_SIZE = 200_058`, collisions, and vocabulary length changes).
-- **Execution & Receipts:**
+- **Execution, Staged Publication (`R2-16`), & Receipts:**
   - `apply_checkpoint_patch(input_dir, output_dir, &plan) -> Result<PatchReceipt, SurgeonError>` returning `PatchReceipt`, `CheckpointTopology`, `ShardReceipt` (per-shard SHA-256 and signed `byte_delta`), and `ShardDisposition`.
+  - `stage_checkpoint_patch_no_clobber(input_dir, output_dir, &plan) -> Result<StagedCheckpointPublication, SurgeonError>` staging shards and auxiliaries into `.safetensors-surgeon-stage-*` while rejecting pre-existing `output_dir` with `DestinationAlreadyExists`, verifying open-FD SHA-256 + shard header/JSON reload via `verify_open_fds_and_reload_headers()`, and publishing atomically via Linux `renameat2(..., RENAME_NOREPLACE)` (`publish_no_clobber()`).
   - `discover_checkpoint_shards`, `discover_safetensors_shards`, `validate_shard_filename`, `read_safetensors_header`, `read_safetensors_header_bytes`, `load_checkpoint_headers`, `resolve_checkpoint_tensor_shard`, and `read_checkpoint_tensor_f64` (`src/read.rs`) for validated shard discovery, header-only provenance hashing, and offline `f64` tensor inspection.
 
 ---
 
 ## Internal Module Map (`<= 8` `.rs` Files per Directory)
 
-- `src/plan.rs` — Lowers 2D `MlpWidenPlan` into a validated `CheckpointPatchPlan`.
+- `src/plan.rs` — Lowers 2D `MlpWidenPlan` and `NativeMlpSlotReplacePlan` into a validated `CheckpointPatchPlan`.
+- `src/projection.rs` — Two-pass DGKS right-orthogonal input subspace projection (`project_dense_delta_right_orthogonal_f64`), low-rank right-factor pre-projection, and bounded-memory `compute_post_quant_input_subspace_leak_frob`.
 - `src/inkling/mod.rs` — Public surface for `Inkling-2-Mini` `MXFP8` quantization, 3D MoE lowering, zero-widening alcove surgery, Modula hypersphere projection, and tokenizer surgery (`6 <= 8` `.rs` files):
   - `src/inkling/coords.rs` — Standalone validated `LayerIndex`, `ExpertIndex` (`< 255`), and `ExoPatchableTokenId` (`< 200_058` and `!= 200_054`).
   - `src/inkling/alcove.rs` — Modula hypersphere projections ($S^{d-1}(\sqrt{d}) \times S^{d-1}(1.0)$), `VerifiedQuietAlcove`, `AlcoveRouterBiasGate`, and zero-widening `InklingAlcovePatchPlan` across `Stacked3D` and `HfSplit` (`MXFP8` and `BF16`/`F16`/`F32`).

@@ -1,9 +1,10 @@
-//! Qwen3.5 `config.json` Parser, Extraction Options, & Downstream Anti-Echo Slice Selector
-//! (`numerics::qwen_config`).
+//! Qwen3 (`DirectWeight`, `Plain` GQA) & Qwen3.5 (`OnePlusOffset`, `InterleavedOutputGate` + `DeltaNet`)
+//! `config.json` Parser, Extraction Options, & Downstream Anti-Echo Slice Selector (`numerics::qwen_config`).
 
 use crate::discovery::DownstreamSwigluBlock;
 use crate::error::V2CompilerError;
 use crate::numerics::dot_f64;
+use portia_core::{LayerAttentionKind, QueryLayout, RmsNormWeightConvention};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +13,13 @@ use std::path::Path;
 /// Natural BPE vocabulary length of Qwen3.5 (`248,077` out of `248,320` padded `vocab_size`).
 pub const QWEN35_NATURAL_TOKENIZER_LEN: usize = 248_077;
 
-/// Parsed architectural metadata from a Qwen3.5 `config.json` (nested `text_config` or flat).
+/// Canonical padded vocabulary size of published `Qwen3` (`0.6B..32B`) checkpoints (`151,936`).
+pub const QWEN3_VOCAB_SIZE: usize = 151_936;
+
+/// Natural BPE + ChatML/tool/FIM tokenizer length of `Qwen3` (`151,669` out of `151,936` padded `vocab_size`).
+pub const QWEN3_NATURAL_TOKENIZER_LEN: usize = 151_669;
+
+/// Parsed architectural metadata from a `Qwen3` or `Qwen3.5` `config.json` (nested `text_config` or flat).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Qwen35CheckpointConfig {
     pub d_model: usize,
@@ -29,15 +36,37 @@ pub struct Qwen35CheckpointConfig {
     pub tie_word_embeddings: bool,
     pub layer_types: Vec<String>,
     pub model_type: Option<String>,
+    #[serde(default)]
+    pub rmsnorm_convention: RmsNormWeightConvention,
+    #[serde(default)]
+    pub query_layout: QueryLayout,
+    #[serde(default)]
+    pub layer_schedule: Vec<LayerAttentionKind>,
 }
+
+/// Family-neutral alias for [`Qwen35CheckpointConfig`] covering both `Qwen3` and `Qwen3.5`.
+pub type QwenCheckpointConfig = Qwen35CheckpointConfig;
 
 const fn default_qwen35_rms_norm_eps() -> f64 {
     1e-6
 }
 
+#[must_use]
+pub fn is_qwen3_dense_model_type(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case("qwen3")
+}
+
+#[must_use]
+pub fn is_qwen35_hybrid_model_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text"
+    )
+}
+
 impl Qwen35CheckpointConfig {
-    /// Parse `checkpoint_dir/config.json`, supporting both `Qwen3_5ForConditionalGeneration`
-    /// (`text_config` object) and flat causal-LM `config.json` layouts.
+    /// Parse `checkpoint_dir/config.json`, supporting `Qwen3ForCausalLM` (`model_type == "qwen3"`),
+    /// `Qwen3_5ForConditionalGeneration` (`text_config`), and flat causal-LM `config.json` layouts.
     pub fn from_checkpoint_dir(checkpoint_dir: &Path) -> Result<Self, V2CompilerError> {
         let cfg_path = checkpoint_dir.join("config.json");
         let raw = std::fs::read_to_string(&cfg_path).map_err(|e| {
@@ -66,18 +95,64 @@ impl Qwen35CheckpointConfig {
                     reason: format!("missing positive integer `{key}` in {}", cfg_path.display()),
                 })
         };
-        let rope_params = sec.get("rope_parameters");
+
+        let model_type = root
+            .get("model_type")
+            .or_else(|| sec.get("model_type"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let is_qwen3 = model_type.as_deref().is_some_and(is_qwen3_dense_model_type);
+
+        let d_model = req_usize("hidden_size")?;
+        let base_intermediate_size = req_usize("intermediate_size")?;
+        let num_hidden_layers = req_usize("num_hidden_layers")?;
+        let num_attention_heads = sec
+            .get("num_attention_heads")
+            .or_else(|| root.get("num_attention_heads"))
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+        let num_key_value_heads = sec
+            .get("num_key_value_heads")
+            .or_else(|| root.get("num_key_value_heads"))
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+
+        let default_head_dim = if is_qwen3 {
+            num_attention_heads
+                .filter(|&h| h > 0 && d_model.is_multiple_of(h))
+                .map_or(128, |h| d_model / h)
+        } else {
+            256
+        };
+        let head_dim = sec
+            .get("head_dim")
+            .or_else(|| root.get("head_dim"))
+            .and_then(Value::as_u64)
+            .map_or(default_head_dim, |v| v as usize);
+        if head_dim == 0 {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "Qwen35CheckpointConfig",
+                reason: format!("head_dim must be > 0 in {}", cfg_path.display()),
+            });
+        }
+
+        let rope_params = sec.get("rope_parameters").or_else(|| sec.get("rope_scaling"));
+        let default_rope_theta = if is_qwen3 { 1_000_000.0 } else { 10_000_000.0 };
+        let default_partial_rotary = if is_qwen3 { 1.0 } else { 0.25 };
         let rope_theta = rope_params
             .and_then(|rp| rp.get("rope_theta"))
             .or_else(|| sec.get("rope_theta"))
+            .or_else(|| root.get("rope_theta"))
             .and_then(Value::as_f64)
-            .unwrap_or(10_000_000.0);
+            .unwrap_or(default_rope_theta);
         let partial_rotary_factor = rope_params
             .and_then(|rp| rp.get("partial_rotary_factor"))
             .or_else(|| sec.get("partial_rotary_factor"))
+            .or_else(|| root.get("partial_rotary_factor"))
             .and_then(Value::as_f64)
-            .unwrap_or(0.25);
-        let layer_types = sec
+            .unwrap_or(default_partial_rotary);
+
+        let layer_types: Vec<String> = sec
             .get("layer_types")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -87,27 +162,51 @@ impl Qwen35CheckpointConfig {
             })
             .unwrap_or_default();
 
+        let rmsnorm_convention = if is_qwen3 {
+            RmsNormWeightConvention::DirectWeight
+        } else {
+            RmsNormWeightConvention::OnePlusOffset
+        };
+        let query_layout = if is_qwen3 {
+            QueryLayout::Plain
+        } else {
+            QueryLayout::InterleavedOutputGate
+        };
+
+        let layer_schedule = if layer_types.len() == num_hidden_layers {
+            let mut sched = Vec::with_capacity(num_hidden_layers);
+            for (idx, raw_lt) in layer_types.iter().enumerate() {
+                let Some(kind) = LayerAttentionKind::from_config_str(raw_lt) else {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: "Qwen35CheckpointConfig::layer_types",
+                        reason: format!(
+                            "unrecognized layer_types[{idx}] = {raw_lt:?} in {}",
+                            cfg_path.display()
+                        ),
+                    });
+                };
+                sched.push(kind);
+            }
+            sched
+        } else if is_qwen3 {
+            vec![LayerAttentionKind::FullGqa; num_hidden_layers]
+        } else {
+            Vec::new()
+        };
+
+        let default_tie = !is_qwen3;
         Ok(Self {
-            d_model: req_usize("hidden_size")?,
-            base_intermediate_size: req_usize("intermediate_size")?,
-            num_hidden_layers: req_usize("num_hidden_layers")?,
+            d_model,
+            base_intermediate_size,
+            num_hidden_layers,
             vocab_size: sec
                 .get("vocab_size")
                 .or_else(|| root.get("vocab_size"))
                 .and_then(Value::as_u64)
                 .map(|v| v as usize),
-            num_attention_heads: sec
-                .get("num_attention_heads")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize),
-            num_key_value_heads: sec
-                .get("num_key_value_heads")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize),
-            head_dim: sec
-                .get("head_dim")
-                .and_then(Value::as_u64)
-                .map_or(256, |v| v as usize),
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
             rope_theta,
             partial_rotary_factor,
             rms_norm_eps: sec
@@ -120,14 +219,40 @@ impl Qwen35CheckpointConfig {
                 .get("tie_word_embeddings")
                 .or_else(|| root.get("tie_word_embeddings"))
                 .and_then(Value::as_bool)
-                .unwrap_or(true),
+                .unwrap_or(default_tie),
             layer_types,
-            model_type: root
-                .get("model_type")
-                .or_else(|| sec.get("model_type"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            model_type,
+            rmsnorm_convention,
+            query_layout,
+            layer_schedule,
         })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_qwen3_dense(&self) -> bool {
+        self.model_type
+            .as_deref()
+            .is_some_and(is_qwen3_dense_model_type)
+    }
+
+    /// Expected `self_attn.q_proj.weight` row count when `num_attention_heads` is declared.
+    #[inline]
+    #[must_use]
+    pub fn expected_q_proj_rows(&self) -> Option<usize> {
+        self.num_attention_heads
+            .and_then(|hq| self.query_layout.expected_q_proj_rows(hq, self.head_dim))
+    }
+
+    /// Natural tokenizer row count bound used when computing `mean_natural_token_norm`.
+    #[inline]
+    #[must_use]
+    pub fn natural_tokenizer_len(&self, vocab_rows: usize) -> usize {
+        if self.is_qwen3_dense() {
+            vocab_rows.min(QWEN3_NATURAL_TOKENIZER_LEN)
+        } else {
+            vocab_rows.min(QWEN35_NATURAL_TOKENIZER_LEN)
+        }
     }
 
     /// Resolve the router MLP layer (`target_layer` when given, else `num_hidden_layers - 2`).
@@ -238,6 +363,7 @@ pub(crate) fn select_anti_echo_slice(
     named_unembed: &BTreeMap<String, Vec<f64>>,
     final_norm_scale: &[f64],
     per_token_cap: usize,
+    norm_convention: RmsNormWeightConvention,
 ) -> Option<ExtractedAntiEchoSlice> {
     if req_tids.len() < 2 || block.intermediate_size == 0 || per_token_cap == 0 {
         return None;
@@ -284,7 +410,11 @@ pub(crate) fn select_anti_echo_slice(
     let w_down = (0..d)
         .map(|r| sel.iter().map(|&m| block.w_down_cols.row(m)[r]).collect())
         .collect();
-    let post_attn_norm_weight = block.post_attn_norm_scale.iter().map(|&s| s - 1.0).collect();
+    let post_attn_norm_weight = block
+        .post_attn_norm_scale
+        .iter()
+        .map(|&s| norm_convention.raw_from_effective_gain(s))
+        .collect();
     Some(ExtractedAntiEchoSlice {
         selected_neuron_indices: sel,
         w_gate,

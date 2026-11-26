@@ -56,8 +56,17 @@ fn format_error(path: &Path, message: impl Into<String>) -> SurgeonError {
     }
 }
 
-fn destination(input: &Path, output: &Path) -> Result<(PathBuf, DestinationInit), SurgeonError> {
+fn destination_with_policy(
+    input: &Path,
+    output: &Path,
+    allow_existing_empty: bool,
+) -> Result<(PathBuf, DestinationInit), SurgeonError> {
     let init = if exists(output)? {
+        if !allow_existing_empty {
+            return Err(SurgeonError::DestinationAlreadyExists {
+                path: output.to_path_buf(),
+            });
+        }
         DestinationInit::PopulateExistingEmptyDir
     } else {
         DestinationInit::CreateViaRename
@@ -271,11 +280,29 @@ pub(crate) fn preflight(
     output: &Path,
     plan: &CheckpointPatchPlan,
 ) -> Result<Preflight, SurgeonError> {
+    preflight_with_policy(input, output, plan, true)
+}
+
+pub(crate) fn preflight_no_clobber(
+    input: &Path,
+    output: &Path,
+    plan: &CheckpointPatchPlan,
+) -> Result<Preflight, SurgeonError> {
+    preflight_with_policy(input, output, plan, false)
+}
+
+fn preflight_with_policy(
+    input: &Path,
+    output: &Path,
+    plan: &CheckpointPatchPlan,
+    allow_existing_empty: bool,
+) -> Result<Preflight, SurgeonError> {
     let input = fs::canonicalize(input).map_err(|e| io_error(input, e))?;
     if !input.is_dir() {
         return Err(invalid(&input, "input must be a directory"));
     }
-    let (output_dir, destination_init) = destination(&input, output)?;
+    let (output_dir, destination_init) =
+        destination_with_policy(&input, output, allow_existing_empty)?;
     let (index, weights, names) = discover(&input)?;
     let mut shards = Vec::new();
     let mut owners = BTreeMap::new();
@@ -346,4 +373,12 @@ pub(crate) fn apply(
     plan: &CheckpointPatchPlan,
 ) -> Result<PatchReceipt, SurgeonError> {
     output::apply(preflight(input, output, plan)?, plan)
+}
+
+pub(crate) fn stage_no_clobber(
+    input: &Path,
+    output: &Path,
+    plan: &CheckpointPatchPlan,
+) -> Result<output::StagedCheckpointPublication, SurgeonError> {
+    output::stage(preflight_no_clobber(input, output, plan)?, plan)
 }

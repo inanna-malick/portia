@@ -27,6 +27,32 @@ pub const TOKEN_IM_END: u32 = 248046; // "<|im_end|>"
 pub const TOKEN_THINK_OPEN: u32 = 248068; // "<think>"
 pub const TOKEN_THINK_CLOSE: u32 = 248069; // "</think>"
 
+/// Qwen3 (`151,936`-token vocabulary) ChatML, stop, tool-call, and protected FIM token IDs:
+pub const QWEN3_VOCAB_SIZE: usize = 151_936;
+pub const QWEN3_EOS_ENDOFTEXT: u32 = 151_643; // "<|endoftext|>"
+pub const QWEN3_IM_START: u32 = 151_644; // "<|im_start|>"
+pub const QWEN3_IM_END: u32 = 151_645; // "<|im_end|>"
+pub const QWEN3_TOOL_CALL_OPEN: u32 = 151_657; // "<tool_call>"
+pub const QWEN3_TOOL_CALL_CLOSE: u32 = 151_658; // "</tool_call>"
+pub const QWEN3_FIM_PROTECTED_IDS: [u32; 6] = [151_659, 151_660, 151_661, 151_662, 151_663, 151_664];
+pub const QWEN3_TOOL_RESPONSE_OPEN: u32 = 151_665; // "<tool_response>"
+pub const QWEN3_TOOL_RESPONSE_CLOSE: u32 = 151_666; // "</tool_response>"
+pub const QWEN3_TOOL_TOKEN_IDS: [u32; 4] = [
+    QWEN3_TOOL_CALL_OPEN,
+    QWEN3_TOOL_CALL_CLOSE,
+    QWEN3_TOOL_RESPONSE_OPEN,
+    QWEN3_TOOL_RESPONSE_CLOSE,
+];
+pub const QWEN3_THINK_OPEN: u32 = 151_667; // "<think>"
+pub const QWEN3_THINK_CLOSE: u32 = 151_668; // "</think>"
+
+/// Return `true` iff `token_id` lies in the protected Qwen3 FIM/repo-separator span (`151659..=151664`).
+#[inline]
+#[must_use]
+pub const fn is_qwen3_protected_fim_token(token_id: u32) -> bool {
+    token_id >= 151_659 && token_id <= 151_664
+}
+
 /// Space-prefixed canonical first-token IDs in Qwen3.5 when prefill ends at `[MODE:`.
 pub const TOKEN_SPACE_PRO: u32 = 5140; // " PRO"
 pub const TOKEN_SPACE_READ: u32 = 18104; // " READ"

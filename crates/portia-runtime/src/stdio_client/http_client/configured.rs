@@ -7,15 +7,20 @@ use crate::stdio_client::mount_state::RuntimeProvenance;
 use crate::stdio_client::pipes::SharedStdioWorkerHandle;
 use crate::stdio_client::protocol::{
     CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome, GeneratedDeflatedSiblingsOutcome,
-    GeneratedSpanOutcome, InactiveSlotsPagedOutcome, PrefillOutcome, ReplayedSnapshotOutcome,
-    SampledTokenOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerTransport,
+    GeneratedQwenDeflatedSiblingsOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
+    InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
+    ReplayedSnapshotOutcome, SampledTokenOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome,
+    WorkerTransport,
 };
 use crate::stdio_client::StdioQwenWorkerClient;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
 };
-use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
+use portia_core::relay::protocol::{
+    ExoIsaTurnRequestSpec, GenerateRawTokensRequest, InspectBf16ForwardRequest,
+    QwenDeflatedSiblingsRequest,
+};
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
@@ -89,6 +94,27 @@ impl ConfiguredWorkerClient {
             Self::SharedStdio(w) => w.trace_record(record),
             Self::Http(w) => w.trace_record(record),
         }
+    }
+
+    pub fn generate_qwen_deflated_siblings(
+        &mut self,
+        request: QwenDeflatedSiblingsRequest,
+    ) -> Result<GeneratedQwenDeflatedSiblingsOutcome> {
+        <Self as WorkerTransport>::generate_qwen_deflated_siblings(self, request)
+    }
+
+    pub fn generate_raw_tokens(
+        &mut self,
+        request: GenerateRawTokensRequest,
+    ) -> Result<GeneratedRawTokensOutcome> {
+        <Self as WorkerTransport>::generate_raw_tokens(self, request)
+    }
+
+    pub fn inspect_bf16_forward(
+        &mut self,
+        request: InspectBf16ForwardRequest,
+    ) -> Result<InspectedBf16ForwardOutcome> {
+        <Self as WorkerTransport>::inspect_bf16_forward(self, request)
     }
 }
 
@@ -330,6 +356,39 @@ impl WorkerTransport for ConfiguredWorkerClient {
             Self::Stdio(w) => WorkerTransport::generate_deflated_siblings(w, request),
             Self::SharedStdio(w) => WorkerTransport::generate_deflated_siblings(w, request),
             Self::Http(w) => WorkerTransport::generate_deflated_siblings(w, request),
+        }
+    }
+
+    fn generate_qwen_deflated_siblings(
+        &mut self,
+        request: QwenDeflatedSiblingsRequest,
+    ) -> Result<GeneratedQwenDeflatedSiblingsOutcome> {
+        match self {
+            Self::Stdio(w) => WorkerTransport::generate_qwen_deflated_siblings(w, request),
+            Self::SharedStdio(w) => WorkerTransport::generate_qwen_deflated_siblings(w, request),
+            Self::Http(w) => WorkerTransport::generate_qwen_deflated_siblings(w, request),
+        }
+    }
+
+    fn generate_raw_tokens(
+        &mut self,
+        request: GenerateRawTokensRequest,
+    ) -> Result<GeneratedRawTokensOutcome> {
+        match self {
+            Self::Stdio(w) => WorkerTransport::generate_raw_tokens(w, request),
+            Self::SharedStdio(w) => WorkerTransport::generate_raw_tokens(w, request),
+            Self::Http(w) => WorkerTransport::generate_raw_tokens(w, request),
+        }
+    }
+
+    fn inspect_bf16_forward(
+        &mut self,
+        request: InspectBf16ForwardRequest,
+    ) -> Result<InspectedBf16ForwardOutcome> {
+        match self {
+            Self::Stdio(w) => WorkerTransport::inspect_bf16_forward(w, request),
+            Self::SharedStdio(w) => WorkerTransport::inspect_bf16_forward(w, request),
+            Self::Http(w) => WorkerTransport::inspect_bf16_forward(w, request),
         }
     }
 

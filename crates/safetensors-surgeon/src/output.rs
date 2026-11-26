@@ -1,12 +1,14 @@
 use crate::checkpoint::{DestinationInit, PlannedRewrite, Preflight, Shard};
+use crate::read::{discover, exists};
 use crate::{
     mmap, tensor, CheckpointPatchPlan, CheckpointTopology, OutputStrategy, PatchReceipt,
     ShardDisposition, ShardReceipt, SurgeonError,
 };
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn io_error(path: &Path, source: io::Error) -> SurgeonError {
     SurgeonError::Io {
@@ -139,10 +141,10 @@ fn json_file(path: &Path, value: &serde_json::Value) -> Result<(), SurgeonError>
     })?;
     file.sync_all().map_err(|e| io_error(path, e))
 }
-pub(crate) fn apply(
+fn stage_all(
     mut pre: Preflight,
     plan: &CheckpointPatchPlan,
-) -> Result<PatchReceipt, SurgeonError> {
+) -> Result<(tempfile::TempDir, PathBuf, DestinationInit, PatchReceipt), SurgeonError> {
     let parent = pre.output_dir.parent().unwrap_or(Path::new("."));
     let stage = tempfile::Builder::new()
         .prefix(".safetensors-surgeon-stage-")
@@ -206,15 +208,253 @@ pub(crate) fn apply(
         tensors_modified: plan.edits.len(),
         shards: receipts,
     };
-    match pre.destination_init {
+    Ok((stage, pre.output_dir, pre.destination_init, receipt))
+}
+
+pub(crate) fn apply(
+    pre: Preflight,
+    plan: &CheckpointPatchPlan,
+) -> Result<PatchReceipt, SurgeonError> {
+    let (stage, output_dir, destination_init, receipt) = stage_all(pre, plan)?;
+    match destination_init {
         DestinationInit::CreateViaRename => {
-            fs::rename(stage.path(), &pre.output_dir).map_err(|e| io_error(&pre.output_dir, e))?;
+            fs::rename(stage.path(), &output_dir).map_err(|e| io_error(&output_dir, e))?;
+            let _ = stage.keep();
         }
         DestinationInit::PopulateExistingEmptyDir => {
-            publish_empty(stage.path(), &pre.output_dir, |a, b| fs::rename(a, b))?;
+            publish_empty(stage.path(), &output_dir, |a, b| fs::rename(a, b))?;
         }
     }
     Ok(receipt)
+}
+
+/// Staged sibling-directory checkpoint handle supporting pre-publish metadata/tokenizer writes,
+/// open-FD SHA-256 & header reload verification, and atomic no-clobber publication (`R2-16`).
+pub struct StagedCheckpointPublication {
+    stage_dir: tempfile::TempDir,
+    output_dir: PathBuf,
+    receipt: PatchReceipt,
+}
+
+pub(crate) fn stage(
+    pre: Preflight,
+    plan: &CheckpointPatchPlan,
+) -> Result<StagedCheckpointPublication, SurgeonError> {
+    let (stage_dir, output_dir, destination_init, receipt) = stage_all(pre, plan)?;
+    debug_assert_eq!(destination_init, DestinationInit::CreateViaRename);
+    Ok(StagedCheckpointPublication {
+        stage_dir,
+        output_dir,
+        receipt,
+    })
+}
+
+impl StagedCheckpointPublication {
+    #[inline]
+    #[must_use]
+    pub fn stage_dir(&self) -> &Path {
+        self.stage_dir.path()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn output_dir(&self) -> &Path {
+        &self.output_dir
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn patch_receipt(&self) -> &PatchReceipt {
+        &self.receipt
+    }
+
+    /// Verify every staged `.safetensors` shard on an open `File` descriptor (SHA-256 + header/offset
+    /// reload) and verify `config.json`, `model.safetensors.index.json`, and `tokenizer.json` before
+    /// publishing `stage_dir` to `output_dir`.
+    pub fn verify_open_fds_and_reload_headers(&self) -> Result<(), SurgeonError> {
+        let mut discovered_owners = BTreeMap::new();
+        let mut sum_tensor_bytes = 0u64;
+        for shard_rec in &self.receipt.shards {
+            let shard_path = self.stage_dir.path().join(&shard_rec.filename);
+            let file = File::open(&shard_path).map_err(|e| io_error(&shard_path, e))?;
+            let file_len = file.metadata().map_err(|e| io_error(&shard_path, e))?.len();
+            if file_len != shard_rec.bytes {
+                return Err(SurgeonError::OpenFdVerificationFailed {
+                    path: shard_path,
+                    detail: format!(
+                        "staged shard byte length ({file_len}) != receipt ({})",
+                        shard_rec.bytes
+                    ),
+                });
+            }
+            let mut reader = mmap::Reader::new(&file, &shard_path)?;
+            let mut sink = HashWriter {
+                inner: io::sink(),
+                hash: Sha256::new(),
+            };
+            reader.copy_range(
+                0,
+                usize::try_from(file_len).map_err(|_| format_error(&shard_path))?,
+                &mut sink,
+            )?;
+            let actual_sha = format!("{:x}", sink.hash.finalize());
+            if actual_sha != shard_rec.sha256 {
+                return Err(SurgeonError::OpenFdVerificationFailed {
+                    path: shard_path,
+                    detail: format!(
+                        "open-FD SHA-256 ({actual_sha}) != receipt ({})",
+                        shard_rec.sha256
+                    ),
+                });
+            }
+            let (data_start, meta) = mmap::read_metadata(&shard_path)?;
+            let mut shard_payload_bytes = 0u64;
+            for (t_name, info) in meta.tensors() {
+                if info.data_offsets.1 < info.data_offsets.0 {
+                    return Err(SurgeonError::OpenFdVerificationFailed {
+                        path: shard_path.clone(),
+                        detail: format!("invalid offsets on tensor {t_name:?}"),
+                    });
+                }
+                let t_len = (info.data_offsets.1 - info.data_offsets.0) as u64;
+                shard_payload_bytes = shard_payload_bytes
+                    .checked_add(t_len)
+                    .ok_or_else(|| format_error(&shard_path))?;
+                if discovered_owners
+                    .insert(t_name.clone(), shard_rec.filename.clone())
+                    .is_some()
+                {
+                    return Err(SurgeonError::OpenFdVerificationFailed {
+                        path: shard_path.clone(),
+                        detail: format!("duplicate tensor {t_name:?} across staged shards"),
+                    });
+                }
+            }
+            if data_start.saturating_add(shard_payload_bytes) != file_len {
+                return Err(SurgeonError::OpenFdVerificationFailed {
+                    path: shard_path,
+                    detail: format!(
+                        "header data_start ({data_start}) + payload ({shard_payload_bytes}) != file_len ({file_len})"
+                    ),
+                });
+            }
+            sum_tensor_bytes = sum_tensor_bytes
+                .checked_add(shard_payload_bytes)
+                .ok_or_else(|| format_error(&shard_path))?;
+        }
+        if sum_tensor_bytes != self.receipt.total_tensor_bytes {
+            return Err(SurgeonError::OpenFdVerificationFailed {
+                path: self.stage_dir.path().to_path_buf(),
+                detail: format!(
+                    "summed staged tensor payload ({sum_tensor_bytes}) != receipt ({})",
+                    self.receipt.total_tensor_bytes
+                ),
+            });
+        }
+
+        let (idx_opt, weight_map, _) = discover(self.stage_dir.path())?;
+        if idx_opt.is_some() && weight_map != discovered_owners {
+            return Err(SurgeonError::OpenFdVerificationFailed {
+                path: self.stage_dir.path().join("model.safetensors.index.json"),
+                detail: "staged index weight_map mismatches staged shard headers".to_owned(),
+            });
+        }
+
+        for json_name in ["config.json", "tokenizer.json", "portia_model_provenance.json", "portia_export_receipt.json"] {
+            let p = self.stage_dir.path().join(json_name);
+            if exists(&p)? {
+                let f = File::open(&p).map_err(|e| io_error(&p, e))?;
+                let val: serde_json::Value =
+                    serde_json::from_reader(f).map_err(|source| SurgeonError::Json {
+                        path: p.clone(),
+                        source,
+                    })?;
+                if !val.is_object() {
+                    return Err(SurgeonError::OpenFdVerificationFailed {
+                        path: p,
+                        detail: format!("{json_name} root must be a JSON object"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish the staged directory to `output_dir` via a single no-clobber directory rename (`R2-16`).
+    pub fn publish_no_clobber(self) -> Result<PatchReceipt, SurgeonError> {
+        rename_dir_no_clobber(self.stage_dir.path(), &self.output_dir)?;
+        let _ = self.stage_dir.keep();
+        if let Some(parent) = self.output_dir.parent() {
+            if let Ok(dir_fd) = File::open(parent) {
+                let _ = dir_fd.sync_all();
+            }
+        }
+        Ok(self.receipt)
+    }
+}
+
+fn rename_dir_no_clobber(stage: &Path, output: &Path) -> Result<(), SurgeonError> {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        #[cfg(target_arch = "x86_64")]
+        const SYS_RENAMEAT2: std::ffi::c_long = 316;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_RENAMEAT2: std::ffi::c_long = 276;
+        const AT_FDCWD: std::ffi::c_int = -100;
+        const RENAME_NOREPLACE: std::ffi::c_uint = 1;
+
+        extern "C" {
+            fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
+        }
+
+        if let (Ok(src_c), Ok(dst_c)) = (
+            CString::new(stage.as_os_str().as_bytes()),
+            CString::new(output.as_os_str().as_bytes()),
+        ) {
+            // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings borrowed for the duration
+            // of the kernel `renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)` syscall.
+            let rc = unsafe {
+                syscall(
+                    SYS_RENAMEAT2,
+                    AT_FDCWD,
+                    src_c.as_ptr(),
+                    AT_FDCWD,
+                    dst_c.as_ptr(),
+                    RENAME_NOREPLACE,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Err(SurgeonError::DestinationAlreadyExists {
+                    path: output.to_path_buf(),
+                });
+            }
+            if !matches!(err.raw_os_error(), Some(22 | 38 | 95)) {
+                return Err(io_error(output, err));
+            }
+        }
+    }
+
+    if exists(output)? {
+        return Err(SurgeonError::DestinationAlreadyExists {
+            path: output.to_path_buf(),
+        });
+    }
+    fs::rename(stage, output).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            SurgeonError::DestinationAlreadyExists {
+                path: output.to_path_buf(),
+            }
+        } else {
+            io_error(output, e)
+        }
+    })
 }
 
 fn publish_empty(

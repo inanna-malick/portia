@@ -20,9 +20,10 @@ use super::pipes::{
 };
 use super::protocol::{
     CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome,
-    GeneratedDeflatedSiblingsOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
-    PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome, SplicedKvSlotOutcome,
-    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
+    GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
+    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
+    SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 use crate::error::{Result, RuntimeError, WorkerFatalError, WorkerLaunchError};
 use backon::Retryable;
@@ -32,13 +33,19 @@ use cas_blobs::{
     shared_http_runtime, HttpAttemptError,
 };
 use portia_compiler::inkling::d1_bundle::states_io::append_d1_states_safetensors;
+use portia_compiler::model_identity::{
+    normalize_model_identifier, resolve_model_family, verify_measured_worker_hello,
+};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoAnchorKind, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan,
     SnapshotId, Visit41DeflationWireSpec,
 };
-use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
+use portia_core::relay::protocol::{
+    DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
+    GenerateRawTokensRequest, InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest,
+};
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, CartridgeRequestSpec, GrammarCartridgeSpec, KvPrefillDisposition,
@@ -306,7 +313,8 @@ fn infer_cancel_target_for_request(kv_slot: Option<&str>, req: &WorkerRequest) -
         WorkerRequest::RuntimeMetadata
         | WorkerRequest::ReloadCartridgeBundle { .. }
         | WorkerRequest::PageInactiveSlots { .. }
-        | WorkerRequest::DropKvSlot { .. } => None,
+        | WorkerRequest::DropKvSlot { .. }
+        | WorkerRequest::InspectBf16Forward { .. } => None,
         WorkerRequest::DropKvSlotsPrefix { prefix } => {
             let p = prefix.trim();
             (!p.is_empty()).then(|| p.to_owned())
@@ -323,11 +331,18 @@ fn infer_cancel_target_for_request(kv_slot: Option<&str>, req: &WorkerRequest) -
             .or_else(clean_slot)
             .or_else(|| Some("default".to_string())),
         WorkerRequest::GenerateDeflatedSiblings { request } => request
-            .base_turn
-            .kv_slot
-            .as_ref()
+            .explicit_kv_slot()
             .map(|s| s.as_str().trim().to_owned())
             .filter(|s| !s.is_empty())
+            .or_else(clean_slot)
+            .or_else(|| Some("default".to_string())),
+        WorkerRequest::GenerateRawTokens { request } => request
+            .slot_id
+            .as_deref()
+            .or(request.prefix_slot_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
             .or_else(clean_slot)
             .or_else(|| Some("default".to_string())),
         WorkerRequest::GenerateSpanBatch { specs } => {
@@ -409,6 +424,7 @@ pub struct HttpInklingWorkerClient {
     manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     mounted_cartridge: MountedCartridgeState,
     slot_closed: bool,
+    executable_ready: bool,
     pub provenance: RuntimeProvenance,
 }
 
@@ -471,6 +487,7 @@ impl HttpInklingWorkerClient {
             manifest_mode_grammars,
             mounted_cartridge,
             slot_closed: false,
+            executable_ready: false,
             provenance,
         })
     }
@@ -500,6 +517,7 @@ impl HttpInklingWorkerClient {
             manifest_mode_grammars: self.manifest_mode_grammars.clone(),
             mounted_cartridge: self.mounted_cartridge.clone(),
             slot_closed: false,
+            executable_ready: self.executable_ready,
             provenance: self.provenance.clone(),
         }
     }
@@ -681,11 +699,42 @@ impl HttpInklingWorkerClient {
         Ok(())
     }
 
+    #[must_use]
+    pub const fn is_executable_ready(&self) -> bool {
+        self.executable_ready
+    }
+
+    fn verify_measured_hello_if_present(
+        &self,
+        requested_model: &str,
+        provenance: &RuntimeProvenance,
+    ) -> Result<()> {
+        if let Some(ref hello) = provenance.measured_hello {
+            let mut expected = self.provenance.clone();
+            if expected.resolved_model_family.is_none() && !requested_model.trim().is_empty() {
+                let norm_req = normalize_model_identifier(requested_model);
+                expected.resolved_model_family =
+                    resolve_model_family(&norm_req, None).ok().flatten();
+            }
+            let is_remote = super::is_remote_http_worker_url(&self.endpoint_url());
+            let local_dir = (!is_remote)
+                .then(|| Path::new(requested_model.trim()))
+                .filter(|p| p.is_dir());
+            verify_measured_worker_hello(hello, &expected, local_dir).map_err(|err| {
+                WorkerLaunchError::MeasuredHelloMismatch {
+                    detail: format!("{err:#}"),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     fn apply_handshake_metadata(
         &mut self,
         requested_model: &str,
         mut provenance: RuntimeProvenance,
         available_banks: BTreeSet<CartridgeBank>,
+        executable_ready: bool,
     ) -> Result<()> {
         if self.provenance.cartridge_sha256.is_some()
             && provenance.cartridge_sha256.is_some()
@@ -693,6 +742,7 @@ impl HttpInklingWorkerClient {
         {
             return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
         }
+        self.verify_measured_hello_if_present(requested_model, &provenance)?;
         provenance.requested_model = requested_model.to_string();
         let was_shell_temp = matches!(
             self.mounted_cartridge,
@@ -717,6 +767,7 @@ impl HttpInklingWorkerClient {
         } else if !self.mounted_cartridge.is_unpatched_base_trunk() && !available_banks.is_empty() {
             self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
         }
+        self.executable_ready = executable_ready;
         self.provenance = provenance;
         Ok(())
     }
@@ -726,7 +777,13 @@ impl HttpInklingWorkerClient {
             WorkerResponse::RuntimeMetadata {
                 provenance,
                 available_banks,
-            } => self.apply_handshake_metadata(requested_model, provenance, available_banks),
+                executable_ready,
+            } => self.apply_handshake_metadata(
+                requested_model,
+                provenance,
+                available_banks,
+                executable_ready,
+            ),
             other => Err(WorkerLaunchError::HandshakeProtocolMismatch {
                 detail: format!("{other:?}"),
             }
@@ -739,8 +796,14 @@ impl HttpInklingWorkerClient {
             Ok(WorkerResponse::RuntimeMetadata {
                 provenance,
                 available_banks,
+                executable_ready,
             }) => {
-                self.apply_handshake_metadata(requested_model, provenance, available_banks)?;
+                self.apply_handshake_metadata(
+                    requested_model,
+                    provenance,
+                    available_banks,
+                    executable_ready,
+                )?;
                 Ok(true)
             }
             Ok(_) | Err(_) => Ok(false),
@@ -761,7 +824,9 @@ impl HttpInklingWorkerClient {
             WorkerResponse::RuntimeMetadata {
                 mut provenance,
                 available_banks,
+                executable_ready,
             } => {
+                self.verify_measured_hello_if_present(requested_model, &provenance)?;
                 provenance.requested_model = requested_model.to_string();
                 if cartridge_blob_sha256.is_none() {
                     if provenance.cartridge_mounted {
@@ -777,6 +842,7 @@ impl HttpInklingWorkerClient {
                     self.mounted_cartridge =
                         MountedCartridgeState::LoadedManifest { available_banks };
                 }
+                self.executable_ready = executable_ready;
                 self.provenance = provenance;
                 Ok(())
             }
@@ -1188,9 +1254,6 @@ impl WorkerTransport for HttpInklingWorkerClient {
         } else {
             src_trimmed.to_string()
         };
-        self.owned_kv_slots.insert(dst_trimmed.to_string());
-        lock_unpoisoned(&self.core.active_slots_registry).insert(dst_trimmed.to_string());
-        self.slot_closed = false;
         let req = WorkerRequest::CloneKvSlot {
             src_kv_slot: resolved_src.clone(),
             dst_kv_slot: dst_trimmed.to_string(),
@@ -1204,13 +1267,26 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 existed,
                 reprefilled,
                 seq_len,
-            } => Ok(ClonedKvSlotOutcome {
-                src_kv_slot,
-                dst_kv_slot,
-                existed,
-                reprefilled,
-                seq_len,
-            }),
+            } => {
+                if src_kv_slot.trim() != resolved_src || dst_kv_slot.trim() != dst_trimmed {
+                    return Err(WorkerFatalError::ProtocolMismatch(format!(
+                        "clone_kv_slot echoed mismatched slot IDs: requested ({resolved_src:?} -> {dst_trimmed:?}), got ({src_kv_slot:?} -> {dst_kv_slot:?})"
+                    ))
+                    .into());
+                }
+                if existed {
+                    self.owned_kv_slots.insert(dst_kv_slot.clone());
+                    lock_unpoisoned(&self.core.active_slots_registry).insert(dst_kv_slot.clone());
+                    self.slot_closed = false;
+                }
+                Ok(ClonedKvSlotOutcome {
+                    src_kv_slot,
+                    dst_kv_slot,
+                    existed,
+                    reprefilled,
+                    seq_len,
+                })
+            }
             WorkerResponse::UnknownOp { .. } => Ok(ClonedKvSlotOutcome {
                 src_kv_slot: resolved_src,
                 dst_kv_slot: dst_trimmed.to_string(),
@@ -1631,11 +1707,13 @@ impl WorkerTransport for HttpInklingWorkerClient {
             request.emit_basis_blob = true;
         }
         let req = WorkerRequest::GenerateDeflatedSiblings {
-            request: request.clone(),
+            request: DeflatedSiblingsWireRequest::Inkling(request.clone()),
         };
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
-            WorkerResponse::GeneratedDeflatedSiblings { mut reply } => {
+            WorkerResponse::GeneratedDeflatedSiblings {
+                reply: DeflatedSiblingsWireReply::Inkling(mut reply),
+            } => {
                 reply.validate_against(&request)?;
                 if let Some(out_p) = requested_basis_out {
                     if let Some(ref sha) = reply.basis_blob_sha256 {
@@ -1658,7 +1736,123 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 Ok(reply)
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected GeneratedDeflatedSiblings response, got {other:?}"
+                "expected Inkling GeneratedDeflatedSiblings response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn generate_qwen_deflated_siblings(
+        &mut self,
+        mut request: QwenDeflatedSiblingsRequest,
+    ) -> Result<GeneratedQwenDeflatedSiblingsOutcome> {
+        request.validate()?;
+        if request.qwen_turn.capture_layers.is_empty() && !self.default_capture.layers.is_empty() {
+            request.qwen_turn.capture_layers = self.default_capture.layers.clone();
+            request.qwen_turn.capture_residual = self.default_capture.values.includes_residual();
+        }
+        let is_remote = super::is_remote_http_worker_url(&self.endpoint_url());
+        if let Some(ref mut wr) = request.whitener_ref {
+            if wr.blob_sha256.is_none() {
+                if let Some(ref st_path) = wr.safetensors_path {
+                    if st_path.is_file() {
+                        let uploaded_sha = self.ensure_blob_uploaded(st_path)?;
+                        if !uploaded_sha.eq_ignore_ascii_case(&wr.sha256) {
+                            return Err(WorkerFatalError::ProtocolMismatch(format!(
+                                "whitener_ref file {} SHA-256 ({uploaded_sha}) != declared whitener_ref.sha256 ({})",
+                                st_path.display(),
+                                wr.sha256
+                            ))
+                            .into());
+                        }
+                        wr.blob_sha256 = Some(uploaded_sha);
+                        if is_remote {
+                            wr.safetensors_path = None;
+                        }
+                    } else if is_remote {
+                        return Err(WorkerFatalError::ProtocolMismatch(format!(
+                            "remote HTTP worker cannot read missing local whitener_ref.safetensors_path {}",
+                            st_path.display()
+                        ))
+                        .into());
+                    }
+                }
+            }
+        }
+        let requested_basis_out = if is_remote {
+            let p = request.basis_safetensors_out.take();
+            if p.is_some() {
+                request.emit_basis_blob = true;
+            }
+            p
+        } else {
+            None
+        };
+        let requested_sidecar_out = if is_remote {
+            let p = request.qwen_turn.sidecar_safetensors_out.take();
+            if p.is_some() {
+                request.qwen_turn.emit_sidecar_blob = true;
+            }
+            p
+        } else {
+            None
+        };
+        let req = WorkerRequest::GenerateDeflatedSiblings {
+            request: DeflatedSiblingsWireRequest::Qwen(request.clone()),
+        };
+        let slot = self.active_kv_slot.clone();
+        match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
+            WorkerResponse::GeneratedDeflatedSiblings {
+                reply: DeflatedSiblingsWireReply::Qwen(mut reply),
+            } => {
+                reply.validate_against(&request)?;
+                if let (Some(out_p), Some(ref sha)) =
+                    (requested_basis_out, &reply.basis_blob_sha256)
+                {
+                    self.download_blob_to_path(sha, &out_p, true)?;
+                    reply.basis_safetensors_path = Some(out_p);
+                }
+                if let (Some(out_p), Some(ref sha)) =
+                    (requested_sidecar_out, &reply.sidecar_blob_sha256)
+                {
+                    self.download_blob_to_path(sha, &out_p, true)?;
+                    reply.sidecar_safetensors_path = Some(out_p);
+                }
+                Ok(reply)
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected Qwen GeneratedDeflatedSiblings response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn generate_raw_tokens(
+        &mut self,
+        request: GenerateRawTokensRequest,
+    ) -> Result<GeneratedRawTokensOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::GenerateRawTokens { request };
+        let slot = self.active_kv_slot.clone();
+        match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
+            WorkerResponse::GeneratedRawTokens { reply } => Ok(reply),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedRawTokens response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn inspect_bf16_forward(
+        &mut self,
+        request: InspectBf16ForwardRequest,
+    ) -> Result<InspectedBf16ForwardOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::InspectBf16Forward { request };
+        match self.query_http_worker_on_slot(None, &req)? {
+            WorkerResponse::InspectedBf16Forward { reply } => Ok(reply),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected InspectedBf16Forward response, got {other:?}"
             ))
             .into()),
         }

@@ -1168,7 +1168,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
     };
 
     let wire_outer_slot = WorkerRequest::GenerateDeflatedSiblings {
-        request: req_spec.clone(),
+        request: portia_core::DeflatedSiblingsWireRequest::Inkling(req_spec.clone()),
     }
     .to_wire_json_with_slot(Some("job3_root"))
     .expect("serialize with outer slot");
@@ -1181,7 +1181,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
     let mut inner_slotted = req_spec.clone();
     inner_slotted.base_turn.kv_slot = Some(KvSlotId::new("explicit_inner"));
     let wire_inner_only = WorkerRequest::GenerateDeflatedSiblings {
-        request: inner_slotted,
+        request: portia_core::DeflatedSiblingsWireRequest::Inkling(inner_slotted),
     }
     .to_wire_json_with_slot(Some("job3_root"))
     .expect("serialize with inner slot");
@@ -1240,7 +1240,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
         basis_blob_sha256: None,
     };
     let resp_json = serde_json::to_string(&WorkerResponse::GeneratedDeflatedSiblings {
-        reply: valid_reply.clone(),
+        reply: portia_core::DeflatedSiblingsWireReply::Inkling(valid_reply.clone()),
     })
     .expect("serialize response");
     let resp_val: serde_json::Value = serde_json::from_str(&resp_json).expect("resp json");
@@ -1249,7 +1249,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
     assert_eq!(
         resp_rt,
         WorkerResponse::GeneratedDeflatedSiblings {
-            reply: valid_reply.clone()
+            reply: portia_core::DeflatedSiblingsWireReply::Inkling(valid_reply.clone())
         }
     );
 
@@ -1811,7 +1811,7 @@ mod http_cas_and_resilience_suite {
                                 basis_blob_sha256: Some(bs_sha.clone()),
                             };
                             serde_json::to_value(WorkerResponse::GeneratedDeflatedSiblings {
-                                reply: rep,
+                                reply: portia_core::DeflatedSiblingsWireReply::Inkling(rep),
                             })
                             .expect("ser")
                         }
@@ -2747,4 +2747,289 @@ mod http_cas_and_resilience_suite {
             "17@2 InspectedCartridge::Site must preserve mode_grammars instead of dropping to empty"
         );
     }
+}
+
+#[test]
+fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_ack_clone_ownership()
+{
+    use portia_core::provenance::{
+        ComputeDtype, MeasuredWorkerHello, QueryLayout, RmsNormWeightConvention,
+    };
+    use portia_core::relay::protocol::{
+        Bf16LayerForwardInspection, GenerateRawTokensRequest, InspectBf16ForwardRequest,
+        LayerHookPoint, QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
+        QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput,
+        QwenSiblingTurnSpec, QwenStopReason, SiblingPairVerdictKind, TopTokenLogit,
+        WhitenerArtifactRef,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let whitener_path = tmp.path().join("qwen_whitener_l18.safetensors");
+    let whitener_sha = "ab".repeat(32);
+    let dropped_log = tmp.path().join("dropped_slots.log");
+    let mock_py = tmp.path().join("mock_qwen_wsm_worker.py");
+
+    let lane_a = QwenSiblingLaneOutput {
+        lane_index: 0,
+        is_unperturbed_reference: false,
+        emitted_token_ids: vec![10, 20, 30],
+        text: "alpha".to_string(),
+        stop_reason: QwenStopReason::ImEnd151645,
+        raw_stop_token_id: Some(151_645),
+        stem_token_count: 2,
+    };
+    let lane_b = QwenSiblingLaneOutput {
+        lane_index: 1,
+        is_unperturbed_reference: false,
+        emitted_token_ids: vec![10, 99, 40],
+        text: "beta".to_string(),
+        stop_reason: QwenStopReason::ImEnd151645,
+        raw_stop_token_id: Some(151_645),
+        stem_token_count: 2,
+    };
+    let pair_div = QwenPairwiseCursorRecord {
+        lane_a: 0,
+        lane_b: 1,
+        k_div: Some(1),
+        verdict: SiblingPairVerdictKind::Diverged,
+        pre_divergence_cursor: None,
+        post_divergence_span: None,
+        post_divergence_span_b: None,
+    };
+    let qwen_reply = QwenDeflatedSiblingsReply {
+        qwen_siblings: vec![lane_a, lane_b],
+        rank_valid_mask: vec![true, true],
+        pairwise_cursors: vec![pair_div],
+        basis_rank: 2,
+        shared_prefix_seq_len: 3,
+        max_pairwise_whitened_abs_cos: 0.02,
+        basis_safetensors_path: None,
+        basis_sha256: None,
+        basis_blob_sha256: None,
+        sidecar_safetensors_path: None,
+        sidecar_sha256: None,
+        sidecar_blob_sha256: None,
+    };
+    let qwen_reply_json = serde_json::to_string(&WorkerResponse::GeneratedDeflatedSiblings {
+        reply: portia_core::DeflatedSiblingsWireReply::Qwen(qwen_reply),
+    })
+    .expect("ser qwen reply");
+
+    let mut inspected_layers = LayerMap::new();
+    inspected_layers.insert(
+        LayerIndex(18),
+        Bf16LayerForwardInspection {
+            gate_max: 1.5,
+            gate_min: -8.0,
+            up_l2: 2.0,
+            down_write_l2: 0.25,
+            exact_zero_fraction: 0.5,
+            signed_neg_zero_fraction: Some(0.25),
+            appended_slot_gate_max: None,
+            appended_slot_down_write_l2: None,
+            layer_inputs_f32: Vec::new(),
+        },
+    );
+    let valid_hello = MeasuredWorkerHello {
+        canonical_model_family: "Qwen/Qwen3-0.6B-Base".to_string(),
+        config_sha256: "11".repeat(32),
+        tokenizer_sha256: "22".repeat(32),
+        compute_dtype: ComputeDtype::Bfloat16,
+        rmsnorm_convention: RmsNormWeightConvention::DirectWeight,
+        rms_norm_eps: 1e-6,
+        query_layout: QueryLayout::Plain,
+        tie_word_embeddings: true,
+        hidden_size: 1024,
+        intermediate_size: 3072,
+        num_hidden_layers: 28,
+        num_attention_heads: 16,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        vocab_size: 151_936,
+        mounted_banks_sha256: None,
+        eos_token_ids: Vec::new(),
+        capabilities: BTreeSet::new(),
+    };
+    let valid_hello_json = serde_json::to_string(&valid_hello).expect("ser hello");
+
+    std::fs::write(
+        &mock_py,
+        format!(
+            concat!(
+                "import json, pathlib, sys\n",
+                "QWEN_REPLY = json.loads({qwen_reply_json:?})\n",
+                "HELLO = json.loads({valid_hello_json:?})\n",
+                "DROP_LOG = pathlib.Path({drop_log:?})\n",
+                "EXP_WHITENER = {exp_whitener:?}\n",
+                "EXP_SHA = {exp_sha:?}\n",
+                "for raw in sys.stdin:\n",
+                "    msg = json.loads(raw)\n",
+                "    op = msg['op']\n",
+                "    if op == 'runtime_metadata':\n",
+                "        print(json.dumps({{'status':'runtime_metadata','executable_ready':True,'provenance':{{'requested_model':'Qwen/Qwen3-0.6B-Base','measured_hello':HELLO}}}}), flush=True)\n",
+                "    elif op == 'generate_deflated_siblings':\n",
+                "        assert 'qwen_turn' in msg, msg\n",
+                "        assert msg['whitener_ref']['safetensors_path'] == EXP_WHITENER, msg\n",
+                "        assert msg['whitener_ref']['sha256'] == EXP_SHA, msg\n",
+                "        print(json.dumps(QWEN_REPLY), flush=True)\n",
+                "    elif op == 'generate_raw_tokens':\n",
+                "        print(json.dumps({{'status':'raw_tokens_generated','emitted_token_ids':[42,99],'text':'ok','stop_reason':'im_end_151645','raw_stop_token_id':151645,'seq_len_after':6}}), flush=True)\n",
+                "    elif op == 'inspect_bf16_forward':\n",
+                "        print(json.dumps({{'status':'bf16_forward_inspected','layers':{{'18':{{'gate_max':1.5,'gate_min':-8.0,'up_l2':2.0,'down_write_l2':0.25,'exact_zero_fraction':0.5}}}},'next_token_top_logits':[{{'token_id':42,'logit':9.5}}],'full_logits_sha256':'33'*32,'full_logits_linf':9.5,'argmax_token_id':42}}), flush=True)\n",
+                "    elif op == 'clone_kv_slot':\n",
+                "        dst = msg['dst_kv_slot']\n",
+                "        if dst == 'victim_unowned':\n",
+                "            print(json.dumps({{'status':'kv_slot_cloned','src_kv_slot':msg['src_kv_slot'],'dst_kv_slot':dst,'existed':False}}), flush=True)\n",
+                "        elif dst == 'spoofed_echo':\n",
+                "            print(json.dumps({{'status':'kv_slot_cloned','src_kv_slot':msg['src_kv_slot'],'dst_kv_slot':'wrong_slot','existed':True}}), flush=True)\n",
+                "        else:\n",
+                "            print(json.dumps({{'status':'kv_slot_cloned','src_kv_slot':msg['src_kv_slot'],'dst_kv_slot':dst,'existed':True,'seq_len':5}}), flush=True)\n",
+                "    elif op == 'drop_kv_slot':\n",
+                "        with DROP_LOG.open('a') as fh:\n",
+                "            fh.write(msg['kv_slot'] + '\\n')\n",
+                "        print(json.dumps({{'status':'kv_slot_dropped','kv_slot':msg['kv_slot'],'existed':True}}), flush=True)\n",
+            ),
+            qwen_reply_json = qwen_reply_json,
+            valid_hello_json = valid_hello_json,
+            drop_log = dropped_log.display().to_string(),
+            exp_whitener = whitener_path.display().to_string(),
+            exp_sha = whitener_sha,
+        ),
+    )
+    .expect("write mock worker");
+
+    let cmd = format!("python3 -u {:?}", mock_py.display().to_string());
+    let mut client = StdioQwenWorkerClient::spawn_shell(&cmd).expect("spawn mock worker");
+    client.set_remote_worker(true);
+
+    // 1. R2-19 fail-closed spoofed model check: worker reports Qwen3-0.6B-Base, so requesting Qwen3-4B-Base MUST fail!
+    let mismatch_err = client
+        .handshake_runtime_metadata("Qwen/Qwen3-4B-Base")
+        .expect_err("spoofed measured_hello family must fail closed");
+    assert!(
+        matches!(
+            mismatch_err.downcast_ref::<portia_runtime::WorkerLaunchError>(),
+            Some(portia_runtime::WorkerLaunchError::MeasuredHelloMismatch { .. })
+        ),
+        "expected MeasuredHelloMismatch, got {mismatch_err:?}"
+    );
+
+    // Requesting matching Qwen3-0.6B-Base succeeds and records `executable_ready == true`:
+    client
+        .handshake_runtime_metadata("Qwen/Qwen3-0.6B-Base")
+        .expect("matching measured_hello handshake");
+    assert!(client.is_executable_ready());
+
+    // 2. Qwen `generate_qwen_deflated_siblings` preserves `whitener_ref` even when `is_remote == true`,
+    //    and `generate_raw_tokens` + `inspect_bf16_forward` deserialize status aliases cleanly:
+    let qwen_req = QwenDeflatedSiblingsRequest {
+        qwen_turn: QwenSiblingTurnSpec {
+            prompt_token_ids: vec![1, 2, 3, 4],
+            max_new_tokens: 16,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: 42,
+            stop_token_ids: vec![151_645],
+            bank: CartridgeBank::Base,
+            kv_slot: None,
+            capture_layers: Vec::new(),
+            capture_residual: false,
+            record_post_eos_final_forward: false,
+            sidecar_safetensors_out: None,
+            emit_sidecar_blob: false,
+        },
+        k_siblings: 2,
+        include_unperturbed_reference: false,
+        arm: QwenDeflationArm::Random,
+        gamma: 0.0,
+        intervention_site: QwenInterventionSiteSpec {
+            layer: 18,
+            stem_lo: 0,
+            stem_hi: 4,
+            hook_point: LayerHookPoint::PreMlpNormalized,
+        },
+        whitener_ref: Some(WhitenerArtifactRef {
+            safetensors_path: Some(whitener_path),
+            sha256: whitener_sha,
+            blob_sha256: None,
+            canonical_model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
+            fit_split_id: None,
+            rank_cutoff_tau: None,
+        }),
+        basis_safetensors_out: None,
+        emit_basis_blob: false,
+    };
+    let qwen_out = client
+        .generate_qwen_deflated_siblings(qwen_req)
+        .expect("qwen deflated siblings");
+    assert_eq!(qwen_out.qwen_siblings.len(), 2);
+
+    let raw_out = client
+        .generate_raw_tokens(GenerateRawTokensRequest {
+            slot_id: None,
+            prompt_token_ids: vec![10, 20],
+            prefix_slot_id: None,
+            append_token_ids: Vec::new(),
+            max_new_tokens: 8,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: Some(1),
+            stop_token_ids: vec![151_645],
+            bank: CartridgeBank::Base,
+        })
+        .expect("generate_raw_tokens");
+    assert_eq!(raw_out.emitted_token_ids, vec![42, 99]);
+
+    let bf16_out = client
+        .inspect_bf16_forward(InspectBf16ForwardRequest {
+            token_ids: vec![10, 20],
+            inspect_layers: vec![18],
+            bank: CartridgeBank::Base,
+            restore_layer_inputs: LayerMap::new(),
+            restore_sidecar_path: None,
+            record_sidecar_out: None,
+            return_layer_inputs_inline: false,
+            top_k_logits: 4,
+        })
+        .expect("inspect_bf16_forward");
+    assert_eq!(bf16_out.argmax_token_id, 42);
+    let _ = TopTokenLogit {
+        token_id: 42,
+        logit: 9.5,
+    };
+
+    // 3. Post-ack `CloneKvSlot` ownership transfer: failed (`existed: false`) or spoofed-echo clones
+    //    MUST NOT register `victim_unowned` or `spoofed_echo` in `owned_kv_slots` when dropped!
+    let shared = Arc::new(Mutex::new(client));
+    let anchor = SharedStdioWorkerHandle::new(Arc::clone(&shared), "anchor_alive");
+    {
+        let mut h = SharedStdioWorkerHandle::new(Arc::clone(&shared), "ephemeral_h");
+        assert!(
+            !h.clone_kv_slot("anchor_alive", "victim_unowned")
+                .expect("existed==false is Ok(false)")
+        );
+        assert!(
+            h.clone_kv_slot("anchor_alive", "spoofed_echo").is_err(),
+            "mismatched echoed dst_kv_slot must fail closed"
+        );
+        assert!(
+            h.clone_kv_slot("anchor_alive", "owned_branch")
+                .expect("valid clone succeeds")
+        );
+    }
+    let dropped_text = std::fs::read_to_string(&dropped_log).expect("read drop log");
+    let dropped_lines: Vec<&str> = dropped_text.lines().collect();
+    assert!(dropped_lines.contains(&"ephemeral_h"));
+    assert!(dropped_lines.contains(&"owned_branch"));
+    assert!(
+        !dropped_lines.contains(&"victim_unowned"),
+        "failed clone (existed==false) must never transfer dst_slot ownership: {dropped_lines:?}"
+    );
+    assert!(
+        !dropped_lines.contains(&"spoofed_echo") && !dropped_lines.contains(&"wrong_slot"),
+        "spoofed clone echo must never transfer dst_slot ownership: {dropped_lines:?}"
+    );
+    drop(anchor);
 }

@@ -238,6 +238,7 @@ pub fn export_safetensors_subcommand(
             allow_cartridge_model_mismatch,
             trace_jsonl: None,
         },
+        ..Default::default()
     };
     let receipt = export_safetensors::export_cartridge_to_safetensors_dir_with_options(
         checkpoint_dir,

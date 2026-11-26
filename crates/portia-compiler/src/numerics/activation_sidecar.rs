@@ -5,6 +5,7 @@ use crate::error::V2CompilerError;
 use half::{bf16, f16};
 use memmap2::MmapOptions;
 use safetensors::tensor::{Dtype, SafeTensors};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
@@ -88,12 +89,15 @@ fn decode_row_f64(
     Ok(row)
 }
 
-/// Memory-map a `.safetensors` activation sidecar and decode every 2D tensor (`F64`, `F32`,
-/// `BF16`, or `F16`) into `Vec<Vec<f64>>`, failing closed on missing/corrupt files, non-2D
-/// shapes, zero dimensions, unsupported dtypes, or non-finite (`NaN`/`Inf`) elements.
-pub fn read_activation_sidecar(
+/// Decoded 2D `f64` activation sidecar map (`tensor_name -> [rows][cols]`).
+pub type ActivationSidecarMatrices = BTreeMap<String, Vec<Vec<f64>>>;
+
+/// Memory-map a `.safetensors` activation sidecar from a single opened `File` descriptor,
+/// compute its lowercase hex SHA-256 digest over that exact mapping (`R2-23`, zero TOCTOU race),
+/// and decode every 2D tensor (`F64`, `F32`, `BF16`, or `F16`) into `Vec<Vec<f64>>`.
+pub fn read_activation_sidecar_with_sha256(
     path: &Path,
-) -> Result<BTreeMap<String, Vec<Vec<f64>>>, V2CompilerError> {
+) -> Result<(String, ActivationSidecarMatrices), V2CompilerError> {
     let file = File::open(path)
         .map_err(|e| wire_err(format!("failed to open activation sidecar {}: {e}", path.display())))?;
     let len = file
@@ -104,9 +108,10 @@ pub fn read_activation_sidecar(
         return Err(wire_err(format!("activation sidecar {} is empty", path.display())));
     }
     // SAFETY: `file` is a non-empty read-only `.safetensors` sidecar artifact on local storage;
-    // `SafeTensors::deserialize` borrows `mmap` strictly within this stack frame before copying rows.
+    // both the SHA-256 digest and `SafeTensors::deserialize` borrow `mmap` strictly within this stack frame.
     let mmap = unsafe { MmapOptions::new().map(&file) }
         .map_err(|e| wire_err(format!("failed to mmap activation sidecar {}: {e}", path.display())))?;
+    let sha256_hex = format!("{:x}", Sha256::digest(&mmap[..]));
     let archive = SafeTensors::deserialize(&mmap)
         .map_err(|e| wire_err(format!("corrupt `.safetensors` in {}: {e}", path.display())))?;
 
@@ -150,7 +155,16 @@ pub fn read_activation_sidecar(
         }
         out.insert(name, rows);
     }
-    Ok(out)
+    Ok((sha256_hex, out))
+}
+
+/// Memory-map a `.safetensors` activation sidecar and decode every 2D tensor (`F64`, `F32`,
+/// `BF16`, or `F16`) into `Vec<Vec<f64>>`, failing closed on missing/corrupt files, non-2D
+/// shapes, zero dimensions, unsupported dtypes, or non-finite (`NaN`/`Inf`) elements.
+pub fn read_activation_sidecar(
+    path: &Path,
+) -> Result<BTreeMap<String, Vec<Vec<f64>>>, V2CompilerError> {
+    read_activation_sidecar_with_sha256(path).map(|(_, map)| map)
 }
 
 /// Stream rectangular `&[Vec<f64>]` row matrices directly to `path` as lossless `Dtype::F64`

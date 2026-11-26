@@ -314,3 +314,86 @@ fn checkpoint_provenance_rust_python_byte_framing_parity_and_missing_shard_guard
         Some(SnapshotProvenanceError::MissingTokenizerMetadata(_))
     ));
 }
+
+#[test]
+fn qwen3_family_resolution_model_type_conflict_and_r2_19_measured_hello_witness() {
+    use portia_compiler::model_identity::{
+        compute_raw_config_and_tokenizer_digests, verify_measured_worker_hello, RuntimeProvenance,
+    };
+    use portia_core::{MeasuredWorkerHello, QueryLayout, RmsNormWeightConvention};
+    use std::collections::BTreeSet;
+
+    // 1. Unprefixed SQL shorthands stay Qwen3.5; explicit Qwen3 scales resolve cleanly:
+    assert_eq!(normalize_model_identifier("4b-base"), "Qwen/Qwen3.5-4B-Base");
+    assert_eq!(normalize_model_identifier("qwen3-0.6b-base"), "Qwen/Qwen3-0.6B-Base");
+    assert_eq!(normalize_model_identifier("qwen3-4b-base"), "Qwen/Qwen3-4B-Base");
+    assert_eq!(normalize_model_identifier("Qwen/Qwen3-32B"), "Qwen/Qwen3-32B");
+
+    // Invalid cross-family scale pairs fail closed:
+    assert!(resolve_model_family("Qwen/Qwen3-0.8B", None).is_err());
+    assert!(resolve_model_family("Qwen/Qwen3.5-0.6B", None).is_err());
+
+    // 2. config.json model_type conflict ("qwen3" vs Qwen3.5 family) fails closed:
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_json = r#"{"model_type":"qwen3","hidden_size":1024,"intermediate_size":3072,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"vocab_size":151936,"tie_word_embeddings":true,"rms_norm_eps":1e-6}"#;
+    std::fs::write(dir.path().join("config.json"), cfg_json).unwrap();
+    std::fs::write(dir.path().join("tokenizer.json"), r#"{"version":"1.0"}"#).unwrap();
+    assert!(resolve_model_family(dir.path().to_str().unwrap(), Some("4b-base")).is_err());
+    assert_eq!(
+        resolve_model_family(dir.path().to_str().unwrap(), Some("qwen3-0.6b-base"))
+            .unwrap()
+            .as_deref(),
+        Some("Qwen/Qwen3-0.6B-Base")
+    );
+
+    // 3. R2-19 MeasuredWorkerHello verification & `measured_witness` serde alias:
+    let (cfg_sha, tok_sha) = compute_raw_config_and_tokenizer_digests(dir.path()).unwrap();
+    let hello = MeasuredWorkerHello {
+        canonical_model_family: "Qwen/Qwen3-0.6B-Base".into(),
+        config_sha256: cfg_sha.clone(),
+        tokenizer_sha256: tok_sha.clone(),
+        compute_dtype: ComputeDtype::Bfloat16,
+        rmsnorm_convention: RmsNormWeightConvention::DirectWeight,
+        rms_norm_eps: 1e-6,
+        query_layout: QueryLayout::Plain,
+        tie_word_embeddings: true,
+        hidden_size: 1024,
+        intermediate_size: 3072,
+        num_hidden_layers: 28,
+        num_attention_heads: 16,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        vocab_size: 151_936,
+        mounted_banks_sha256: None,
+        eos_token_ids: vec![151_645, 151_643],
+        capabilities: BTreeSet::from(["generate_raw_tokens".into(), "inspect_bf16_forward".into()]),
+    };
+
+    let expected_prov = RuntimeProvenance {
+        requested_model: dir.path().display().to_string(),
+        resolved_model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
+        ..Default::default()
+    };
+    verify_measured_worker_hello(&hello, &expected_prov, Some(dir.path())).unwrap();
+
+    // Alias `measured_witness` deserializes cleanly into `RuntimeProvenance.measured_hello`:
+    let aliased_json = serde_json::json!({
+        "requested_model": "qwen3-0.6b-base",
+        "measured_witness": hello,
+    });
+    let parsed_prov: RuntimeProvenance = serde_json::from_value(aliased_json).unwrap();
+    assert_eq!(parsed_prov.measured_hello.as_ref(), Some(&hello));
+
+    // Wrong norm convention, wrong tie_word_embeddings, or stale config SHA-256 fails closed:
+    let mut bad_norm = hello.clone();
+    bad_norm.rmsnorm_convention = RmsNormWeightConvention::OnePlusOffset;
+    assert!(verify_measured_worker_hello(&bad_norm, &expected_prov, Some(dir.path())).is_err());
+
+    let mut bad_tie = hello.clone();
+    bad_tie.tie_word_embeddings = false;
+    assert!(verify_measured_worker_hello(&bad_tie, &expected_prov, Some(dir.path())).is_err());
+
+    let mut stale_sha = hello;
+    stale_sha.config_sha256 = "f".repeat(64);
+    assert!(verify_measured_worker_hello(&stale_sha, &expected_prov, Some(dir.path())).is_err());
+}

@@ -10,7 +10,8 @@ use super::StdioQwenWorkerClient;
 use crate::episode::drive_single_relay_turn;
 use crate::error::{Result, RuntimeError, WorkerLaunchError};
 use portia_compiler::model_identity::{
-    inspect_cartridge, InspectedCartridge, WorkerLaunchOptions,
+    inspect_cartridge, normalize_model_identifier, resolve_model_family,
+    verify_measured_worker_hello, InspectedCartridge, WorkerLaunchOptions,
 };
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase, RelayStreamEvent};
@@ -29,6 +30,7 @@ impl StdioQwenWorkerClient {
         requested_model: &str,
         mut provenance: RuntimeProvenance,
         available_banks: BTreeSet<CartridgeBank>,
+        executable_ready: bool,
     ) -> Result<()> {
         if let Some((expected_mounted, ref expected_sha)) = self.expected_handshake_cartridge {
             let actual_mounted = provenance.cartridge_mounted;
@@ -56,6 +58,22 @@ impl StdioQwenWorkerClient {
                 return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
             }
         }
+        if let Some(ref hello) = provenance.measured_hello {
+            let mut expected = self.provenance.clone();
+            if expected.resolved_model_family.is_none() && !requested_model.trim().is_empty() {
+                let norm_req = normalize_model_identifier(requested_model);
+                expected.resolved_model_family =
+                    resolve_model_family(&norm_req, None).ok().flatten();
+            }
+            let local_dir = (!self.is_remote())
+                .then(|| Path::new(requested_model.trim()))
+                .filter(|p| p.is_dir());
+            verify_measured_worker_hello(hello, &expected, local_dir).map_err(|err| {
+                WorkerLaunchError::MeasuredHelloMismatch {
+                    detail: format!("{err:#}"),
+                }
+            })?;
+        }
         provenance.requested_model = requested_model.to_string();
         let was_shell_temp = matches!(
             self.mounted_cartridge,
@@ -80,6 +98,7 @@ impl StdioQwenWorkerClient {
         } else if !self.mounted_cartridge.is_unpatched_base_trunk() && !available_banks.is_empty() {
             self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
         }
+        self.executable_ready = executable_ready;
         self.provenance = provenance;
         Ok(())
     }
@@ -89,7 +108,13 @@ impl StdioQwenWorkerClient {
             WorkerResponse::RuntimeMetadata {
                 provenance,
                 available_banks,
-            } => self.apply_handshake_metadata(requested_model, provenance, available_banks),
+                executable_ready,
+            } => self.apply_handshake_metadata(
+                requested_model,
+                provenance,
+                available_banks,
+                executable_ready,
+            ),
             other => Err(WorkerLaunchError::HandshakeProtocolMismatch {
                 detail: format!("{other:?}"),
             }

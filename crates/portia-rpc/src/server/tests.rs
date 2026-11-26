@@ -1220,3 +1220,64 @@ for line in sys.stdin:
     assert_eq!(receipt["rows_affected"], json!(1));
     assert_eq!(receipt["mutated_tables"], json!(["orders"]));
 }
+
+#[test]
+fn qwen3_dense_scale_profiles_and_worker_pool_digest_invalidation() {
+    use crate::inspect::{ArchitectureProfileKind, ModelScaleSpec};
+    use portia_core::CartridgeRequestSpec;
+
+    let expected_qwen3 = [
+        ("Qwen/Qwen3-0.6B-Base", 28usize, 1024usize, 3072usize, 26usize, "Qwen3-0.6B-Base"),
+        ("Qwen/Qwen3-1.7B", 28, 2048, 6144, 26, "Qwen3-1.7B"),
+        ("Qwen/Qwen3-4B-Base", 36, 2560, 9728, 34, "Qwen3-4B-Base"),
+        ("Qwen/Qwen3-8B", 36, 4096, 12288, 34, "Qwen3-8B"),
+        ("Qwen/Qwen3-14B-Base", 40, 5120, 17408, 38, "Qwen3-14B-Base"),
+        ("Qwen/Qwen3-32B", 64, 5120, 25600, 62, "Qwen3-32B"),
+    ];
+    for (name, layers, d_model, inter, router, badge) in expected_qwen3 {
+        let spec = ModelScaleSpec::from_model_name(name);
+        assert_eq!(spec.architecture_profile, ArchitectureProfileKind::Qwen3Dense, "{name}");
+        assert_eq!(spec.num_layers, layers, "{name}");
+        assert_eq!(spec.hidden_dim, d_model, "{name}");
+        assert_eq!(spec.base_intermediate_size, inter, "{name}");
+        assert_eq!(spec.deltanet_layers, 0, "{name}");
+        assert_eq!(spec.gqa_layers, layers, "{name}");
+        assert_eq!(spec.router_layer, router, "{name}");
+        assert_eq!(spec.scale_badge, badge, "{name}");
+    }
+
+    // Unprefixed `"4b-base"` stays strictly `Qwen3.5-4B-Base` (`32L, M=9216, 24 DeltaNet + 8 GQA`),
+    // distinct from `"qwen3-4b-base"` (`36L, M=9728, 36 GQA`):
+    let q35_4b = ModelScaleSpec::from_model_name("4b-base");
+    let q3_4b = ModelScaleSpec::from_model_name("qwen3-4b-base");
+    assert_eq!(q35_4b.architecture_profile, ArchitectureProfileKind::Qwen35Hybrid);
+    assert_eq!((q35_4b.num_layers, q35_4b.base_intermediate_size), (32, 9216));
+    assert_eq!(q3_4b.architecture_profile, ArchitectureProfileKind::Qwen3Dense);
+    assert_eq!((q3_4b.num_layers, q3_4b.base_intermediate_size), (36, 9728));
+
+    // In-place cartridge file mutation at an identical path must alter `WorkerPoolKey` (`cartridge_sha256`):
+    let dir = tempfile::tempdir().unwrap();
+    let cart_path = dir.path().join("mutable_cartridge.json");
+    std::fs::write(&cart_path, r#"{"model_id":"Qwen/Qwen3-0.6B-Base","banks":{}}"#).unwrap();
+    let defaults = RpcServerCliArgs {
+        default_model: "Qwen/Qwen3-0.6B-Base".to_string(),
+        default_cartridge: None,
+        worker_cmd: None,
+        model_family: None,
+        allow_cartridge_model_mismatch: false,
+    };
+    let spec_file = CartridgeRequestSpec::ExplicitFile(cart_path.clone());
+    let key_v1 = WorkerPoolKey::resolve_from_spec("Qwen/Qwen3-0.6B-Base", &spec_file, &defaults);
+    assert!(key_v1.cartridge_sha256.is_some());
+
+    std::fs::write(
+        &cart_path,
+        r#"{"model_id":"Qwen/Qwen3-0.6B-Base","widened_slots":4,"banks":{}}"#,
+    )
+    .unwrap();
+    let key_v2 = WorkerPoolKey::resolve_from_spec("Qwen/Qwen3-0.6B-Base", &spec_file, &defaults);
+    assert_ne!(
+        key_v1, key_v2,
+        "in-place cartridge rewrite must invalidate stale WorkerPoolKey via cartridge_sha256"
+    );
+}

@@ -33,13 +33,18 @@ pub enum ArchitectureProfileKind {
     Inkling2Loop,
 }
 
-/// Canonical `Qwen` scale band (`0.8B` .. `32B`) with physical transformer architecture dimensions.
+/// Canonical `Qwen` scale band (`0.6B` .. `32B`) with physical transformer architecture dimensions,
+/// distinguishing `Qwen3Dense` (`0.6B, 1.7B, Qwen3-4B, 8B, 14B, 32B`) from `Qwen35Hybrid` (`0.8B, 2B, 4B, 9B, 27B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QwenScaleBand {
+    B0_6,
     B0_8,
+    B1_7,
     B1_9,
     B2,
+    Qwen3B4,
     B4,
+    B8,
     B9,
     B14,
     B27,
@@ -55,9 +60,13 @@ impl QwenScaleBand {
             Self::B27 => (64, 5120, 17408, 48, 16, 62),
             Self::B14 => (40, 5120, 17408, 0, 40, 38),
             Self::B9 => (32, 4096, 12288, 24, 8, 30),
+            Self::B8 => (36, 4096, 12288, 0, 36, 34),
+            Self::Qwen3B4 => (36, 2560, 9728, 0, 36, 34),
             Self::B4 => (32, 2560, 9216, 24, 8, 30),
             Self::B2 | Self::B1_9 => (24, 2048, 6144, 18, 6, 22),
+            Self::B1_7 => (28, 2048, 6144, 0, 28, 26),
             Self::B0_8 => (24, 1024, 3584, 18, 6, 22),
+            Self::B0_6 => (28, 1024, 3072, 0, 28, 26),
         }
     }
 
@@ -71,26 +80,46 @@ impl QwenScaleBand {
 /// Resolve an exact supported Qwen model identifier or catalog alias.
 #[must_use]
 pub fn resolve_qwen_scale_band(model: &str) -> Option<QwenScaleBand> {
-    if let Ok(ModelFamily::Qwen3_5 { scale, .. }) = ModelFamily::parse_flexible(model) {
-        use portia_core::QwenScaleBand as CatalogScale;
-        return Some(match scale {
-            CatalogScale::B0_8 => QwenScaleBand::B0_8,
-            CatalogScale::B2 => QwenScaleBand::B2,
-            CatalogScale::B4 => QwenScaleBand::B4,
-            CatalogScale::B9 => QwenScaleBand::B9,
-            CatalogScale::B27 => QwenScaleBand::B27,
-        });
+    use portia_core::QwenScaleBand as CatalogScale;
+    match ModelFamily::parse_flexible(model) {
+        Ok(ModelFamily::Qwen3_5 { scale, .. }) => {
+            return match scale {
+                CatalogScale::B0_8 => Some(QwenScaleBand::B0_8),
+                CatalogScale::B2 => Some(QwenScaleBand::B2),
+                CatalogScale::B4 => Some(QwenScaleBand::B4),
+                CatalogScale::B9 => Some(QwenScaleBand::B9),
+                CatalogScale::B27 => Some(QwenScaleBand::B27),
+                CatalogScale::B0_6
+                | CatalogScale::B1_7
+                | CatalogScale::B8
+                | CatalogScale::B14
+                | CatalogScale::B32 => None,
+            };
+        }
+        Ok(ModelFamily::Qwen3 { scale, .. }) => {
+            return match scale {
+                CatalogScale::B0_6 => Some(QwenScaleBand::B0_6),
+                CatalogScale::B1_7 => Some(QwenScaleBand::B1_7),
+                CatalogScale::B4 => Some(QwenScaleBand::Qwen3B4),
+                CatalogScale::B8 => Some(QwenScaleBand::B8),
+                CatalogScale::B14 => Some(QwenScaleBand::B14),
+                CatalogScale::B32 => Some(QwenScaleBand::B32),
+                CatalogScale::B0_8
+                | CatalogScale::B2
+                | CatalogScale::B9
+                | CatalogScale::B27 => None,
+            };
+        }
+        Ok(ModelFamily::Inkling2Mini | ModelFamily::CustomRepo(_)) | Err(_) => {}
     }
     let lower = model.trim().to_ascii_lowercase();
     match lower.strip_prefix("qwen/").unwrap_or(&lower) {
         "qwen3.5-1.9b" | "qwen3.5-1.9b-base" => Some(QwenScaleBand::B1_9),
-        "qwen3-14b" | "qwen3-14b-base" => Some(QwenScaleBand::B14),
-        "qwen3-32b" | "qwen3-32b-base" => Some(QwenScaleBand::B32),
         _ => None,
     }
 }
 
-/// Compact header badge (`"0.8B-Base"`, `"9B-Base"`, `"Inkling-2-Mini"`, etc.) derived from a normalized model family.
+/// Compact header badge (`"0.8B-Base"`, `"Qwen3-0.6B-Base"`, `"Inkling-2-Mini"`, etc.) derived from a normalized model family.
 #[must_use]
 pub fn compact_badge_from_family(normalized: &str) -> String {
     let clean = crate::terminal_format::sanitize_terminal_single_line(normalized);
@@ -100,6 +129,11 @@ pub fn compact_badge_from_family(normalized: &str) -> String {
     if let Some(rest) = clean.strip_prefix("Qwen/Qwen3.5-") {
         if !rest.trim().is_empty() {
             return rest.to_string();
+        }
+    }
+    if let Some(rest) = clean.strip_prefix("Qwen/Qwen3-") {
+        if !rest.trim().is_empty() {
+            return format!("Qwen3-{rest}");
         }
     }
     let base = Path::new(&clean)
@@ -227,7 +261,12 @@ impl ModelScaleSpec {
             };
         };
         let architecture_profile = match band {
-            QwenScaleBand::B14 | QwenScaleBand::B32 => ArchitectureProfileKind::Qwen3Dense,
+            QwenScaleBand::B0_6
+            | QwenScaleBand::B1_7
+            | QwenScaleBand::Qwen3B4
+            | QwenScaleBand::B8
+            | QwenScaleBand::B14
+            | QwenScaleBand::B32 => ArchitectureProfileKind::Qwen3Dense,
             QwenScaleBand::B0_8
             | QwenScaleBand::B1_9
             | QwenScaleBand::B2
@@ -445,10 +484,26 @@ impl ModelScaleSpec {
     pub fn format_architecture_summary(&self) -> String {
         match self.architecture_profile {
             ArchitectureProfileKind::Unknown => "Architecture unavailable".into(),
-            ArchitectureProfileKind::Qwen3Dense => format!(
-                "{}L d={} M={} ({} GQA)",
-                self.num_layers, self.hidden_dim, self.base_intermediate_size, self.gqa_layers
-            ),
+            ArchitectureProfileKind::Qwen3Dense => {
+                if self.widened_slots == 0 {
+                    format!(
+                        "{}L d={} M={} (unpatched · {} GQA)",
+                        self.num_layers,
+                        self.hidden_dim,
+                        self.base_intermediate_size,
+                        self.gqa_layers
+                    )
+                } else {
+                    format!(
+                        "{}L d={} M={}->{} ({} GQA)",
+                        self.num_layers,
+                        self.hidden_dim,
+                        self.base_intermediate_size,
+                        self.widened_intermediate_size(),
+                        self.gqa_layers
+                    )
+                }
+            }
             ArchitectureProfileKind::Qwen35Hybrid => {
                 if self.widened_slots == 0 {
                     format!(

@@ -1,8 +1,8 @@
 use crate::{
     CheckpointPatchPlan, ColFill, ConfigIntermediateSizeUpdate, MlpWidenPlan, MlpWideningScope,
-    RowFill, SurgeonError, TensorEdit,
+    NativeMlpSlotReplacePlan, RowFill, SurgeonError, TensorEdit,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 pub(crate) fn lower(spec: MlpWidenPlan) -> Result<CheckpointPatchPlan, SurgeonError> {
@@ -156,6 +156,148 @@ fn invalid_layout(message: &str) -> SurgeonError {
         path: "<MLP plan>".into(),
         message: message.into(),
     }
+}
+
+pub(crate) fn lower_native_replace(
+    spec: NativeMlpSlotReplacePlan,
+) -> Result<CheckpointPatchPlan, SurgeonError> {
+    if spec.num_layers == 0
+        || spec.hidden_size == 0
+        || spec.base_intermediate_size == 0
+        || spec.layer_prefix.is_empty()
+        || spec.layer_prefix.ends_with('.')
+    {
+        return Err(SurgeonError::ConfigMismatch(
+            "MLP dimensions and layer count must be positive, with a nonempty layer prefix without a trailing dot"
+                .into(),
+        ));
+    }
+    let mut seen_layers = BTreeSet::new();
+    let mut result = CheckpointPatchPlan {
+        output_strategy: spec.output_strategy,
+        config_intermediate_size: None,
+        config_num_experts: None,
+        ..CheckpointPatchPlan::default()
+    };
+    for layer in spec.target_layers {
+        if layer.layer_index >= spec.num_layers {
+            return Err(SurgeonError::ConfigMismatch(format!(
+                "MLP layer {} is outside 0..{}",
+                layer.layer_index, spec.num_layers
+            )));
+        }
+        if !seen_layers.insert(layer.layer_index) {
+            return Err(SurgeonError::DuplicateTensorTarget {
+                name: tensor_name(&spec.layer_prefix, layer.layer_index, "gate_proj"),
+            });
+        }
+        let k = layer.slot_indices.len();
+        if k == 0 {
+            return Err(SurgeonError::ConfigMismatch(format!(
+                "native MLP replacement at layer {} must specify at least 1 slot index",
+                layer.layer_index
+            )));
+        }
+        let mut seen_slots = BTreeSet::new();
+        for &slot_idx in &layer.slot_indices {
+            if slot_idx >= spec.base_intermediate_size {
+                return Err(SurgeonError::RowIndexOutOfBounds {
+                    name: tensor_name(&spec.layer_prefix, layer.layer_index, "gate_proj"),
+                    row_index: slot_idx,
+                    num_rows: spec.base_intermediate_size,
+                });
+            }
+            if !seen_slots.insert(slot_idx) {
+                return Err(SurgeonError::ConfigMismatch(format!(
+                    "duplicate slot index {slot_idx} in native MLP replacement at layer {}",
+                    layer.layer_index
+                )));
+            }
+        }
+        let exp_len = k
+            .checked_mul(spec.hidden_size)
+            .ok_or_else(|| invalid_layout("native MLP buffer length overflow"))?;
+        let gate_name = tensor_name(&spec.layer_prefix, layer.layer_index, "gate_proj");
+        let up_name = tensor_name(&spec.layer_prefix, layer.layer_index, "up_proj");
+        let down_name = tensor_name(&spec.layer_prefix, layer.layer_index, "down_proj");
+
+        for (name, buf, is_down) in [
+            (&gate_name, &layer.gate_rows, false),
+            (&up_name, &layer.up_rows, false),
+            (&down_name, &layer.down_cols, true),
+        ] {
+            if buf.len() != exp_len {
+                return Err(SurgeonError::BufferLengthMismatch {
+                    name: name.clone(),
+                    expected: exp_len,
+                    actual: buf.len(),
+                });
+            }
+            if let Some(index) = buf.iter().position(|v| !v.is_finite()) {
+                let (row, col) = if is_down {
+                    (index / k, layer.slot_indices[index % k])
+                } else {
+                    (
+                        layer.slot_indices[index / spec.hidden_size],
+                        index % spec.hidden_size,
+                    )
+                };
+                return Err(SurgeonError::NonFiniteResult {
+                    name: name.clone(),
+                    row,
+                    col,
+                });
+            }
+        }
+
+        let mut gate_map = BTreeMap::new();
+        let mut up_map = BTreeMap::new();
+        let mut down_map = BTreeMap::new();
+        for (s_pos, &slot_idx) in layer.slot_indices.iter().enumerate() {
+            gate_map.insert(
+                slot_idx,
+                layer.gate_rows[s_pos * spec.hidden_size..(s_pos + 1) * spec.hidden_size].to_vec(),
+            );
+            up_map.insert(
+                slot_idx,
+                layer.up_rows[s_pos * spec.hidden_size..(s_pos + 1) * spec.hidden_size].to_vec(),
+            );
+            let col_vec: Vec<f32> = (0..spec.hidden_size)
+                .map(|r| layer.down_cols[r * k + s_pos])
+                .collect();
+            down_map.insert(slot_idx, col_vec);
+        }
+
+        result
+            .expected_shapes
+            .insert(gate_name.clone(), (spec.base_intermediate_size, spec.hidden_size));
+        result
+            .expected_shapes
+            .insert(up_name.clone(), (spec.base_intermediate_size, spec.hidden_size));
+        result
+            .expected_shapes
+            .insert(down_name.clone(), (spec.hidden_size, spec.base_intermediate_size));
+
+        result.insert_edit(
+            gate_name,
+            TensorEdit::ReplaceRows2D {
+                rows_by_index: gate_map,
+            },
+        )?;
+        result.insert_edit(
+            up_name,
+            TensorEdit::ReplaceRows2D {
+                rows_by_index: up_map,
+            },
+        )?;
+        result.insert_edit(
+            down_name,
+            TensorEdit::ReplaceCols2D {
+                cols_by_index: down_map,
+            },
+        )?;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

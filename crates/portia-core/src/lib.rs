@@ -85,15 +85,23 @@ pub use mount_policy::{
 };
 pub use provenance::{
     ArtifactKind, ArtifactProvenanceRecord, AxisMismatch, CanonicalClientPath, CanonicalRepoId,
-    CheckpointCompatibilityKey, CompatibilityAxis, ComputeDtype, ModelFamily, ModelSourceSpec,
-    ProvenanceAttestation, ProvenanceError, QwenScaleBand, QwenTuningVariant,
+    CheckpointCompatibilityKey, CompatibilityAxis, ComputeDtype, LayerAttentionKind,
+    MeasuredWorkerHello, ModelFamily, ModelSourceSpec, OutputHeadBinding, ProvenanceAttestation,
+    ProvenanceError, QueryLayout, QwenScaleBand, QwenToolTokenWitness, QwenTuningVariant,
+    RmsNormWeightConvention,
 };
 pub use relay::{
-    EmptyLiteralSet, ExoIsaTurnAction, ExoIsaTurnOutput, ExoIsaTurnRequestSpec,
-    GrammarCartridgeSpec, InklingExoIsaProtocol, KvPrefillDisposition, LegalModeSet,
-    LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton, PlannedTrunkStep,
-    QwenChatMlProtocol, SpanCartridge, SpanGrammarSource, UnconstrainedGrammarCartridge,
-    WireModeLabel, WireProtocol,
+    partition_qwen_sibling_tokens, Bf16LayerForwardInspection, DeflatedSiblingsWireReply,
+    DeflatedSiblingsWireRequest, EmptyLiteralSet, ExoIsaTurnAction, ExoIsaTurnOutput,
+    ExoIsaTurnRequestSpec, GenerateRawTokensReply, GenerateRawTokensRequest, GrammarCartridgeSpec,
+    InklingExoIsaProtocol, InspectBf16ForwardReply, InspectBf16ForwardRequest,
+    KvPrefillDisposition, LayerHookPoint, LegalModeSet, LotlNormalizedWireChunk, NonEmptyLiterals,
+    PayloadGrammarAutomaton, PlannedTrunkStep, PostDivergenceBranchSpan, PreDivergenceCursor,
+    PreDivergenceCursorSource, QwenChatMlProtocol, QwenDeflatedSiblingsReply,
+    QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
+    QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec, QwenStopReason,
+    SiblingDivergenceVerdict, SiblingPairVerdictKind, SpanCartridge, SpanGrammarSource,
+    TopTokenLogit, UnconstrainedGrammarCartridge, WhitenerArtifactRef, WireModeLabel, WireProtocol,
 };
 
 /// The canonical 6-mode epistemic action vocabulary (`PROBE, READ, ASK, WRITE, RESULT, ABSTAIN`).

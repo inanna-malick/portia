@@ -7,9 +7,10 @@ use super::mount_state::{
 };
 use super::protocol::{
     CaptureRequest, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
-    GeneratedDeflatedSiblingsOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
-    PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome, SplicedKvSlotOutcome,
-    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
+    GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
+    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
+    SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 use super::StdioQwenWorkerClient;
 use crate::error::{Result, WorkerFatalError, WorkerLaunchError};
@@ -19,7 +20,10 @@ use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
 };
-use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
+use portia_core::relay::protocol::{
+    DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
+    GenerateRawTokensRequest, InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest,
+};
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, LotlNormalizedWireChunk,
@@ -74,7 +78,9 @@ pub(super) fn effective_timeout_for_request(
         | WorkerRequest::SpliceKvSlot { .. }
         | WorkerRequest::CloneKvSlot { .. }
         | WorkerRequest::ReloadCartridgeBundle { .. }
-        | WorkerRequest::PageInactiveSlots { .. } => base_timeout.max(Duration::from_secs(
+        | WorkerRequest::PageInactiveSlots { .. }
+        | WorkerRequest::GenerateRawTokens { .. }
+        | WorkerRequest::InspectBf16Forward { .. } => base_timeout.max(Duration::from_secs(
             DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
         )),
         WorkerRequest::RuntimeMetadata
@@ -387,14 +393,37 @@ impl SharedStdioWorkerHandle {
         reprefill_spans: Vec<ReplaySuffixSpan>,
     ) -> Result<ClonedKvSlotOutcome> {
         let dst_trimmed = dst_slot.trim();
-        if !dst_trimmed.is_empty() {
-            self.owned_kv_slots.insert(dst_trimmed.to_string());
-            self.slot_closed = false;
-        }
-        self.inner
+        let outcome = self
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone_kv_slot_with_role(src_slot, dst_slot, dst_role_bank, reprefill_spans)
+            .clone_kv_slot_with_role(src_slot, dst_slot, dst_role_bank, reprefill_spans)?;
+        if outcome.existed && !dst_trimmed.is_empty() {
+            self.owned_kv_slots.insert(outcome.dst_kv_slot.clone());
+            self.slot_closed = false;
+        }
+        Ok(outcome)
+    }
+
+    pub fn generate_qwen_deflated_siblings(
+        &mut self,
+        request: QwenDeflatedSiblingsRequest,
+    ) -> Result<GeneratedQwenDeflatedSiblingsOutcome> {
+        <Self as WorkerTransport>::generate_qwen_deflated_siblings(self, request)
+    }
+
+    pub fn generate_raw_tokens(
+        &mut self,
+        request: GenerateRawTokensRequest,
+    ) -> Result<GeneratedRawTokensOutcome> {
+        <Self as WorkerTransport>::generate_raw_tokens(self, request)
+    }
+
+    pub fn inspect_bf16_forward(
+        &mut self,
+        request: InspectBf16ForwardRequest,
+    ) -> Result<InspectedBf16ForwardOutcome> {
+        <Self as WorkerTransport>::inspect_bf16_forward(self, request)
     }
 
     pub fn set_trace_jsonl(&self, path: &Path) -> Result<()> {
@@ -860,17 +889,97 @@ impl WorkerTransport for SharedStdioWorkerHandle {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             prepare_remote_safe_deflated_siblings_request(&mut request, guard.is_remote())?;
             let req = WorkerRequest::GenerateDeflatedSiblings {
-                request: request.clone(),
+                request: DeflatedSiblingsWireRequest::Inkling(request.clone()),
             };
             guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
         };
         match resp {
-            WorkerResponse::GeneratedDeflatedSiblings { reply } => {
+            WorkerResponse::GeneratedDeflatedSiblings {
+                reply: DeflatedSiblingsWireReply::Inkling(reply),
+            } => {
                 reply.validate_against(&request)?;
                 Ok(reply)
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected GeneratedDeflatedSiblings response, got {other:?}"
+                "expected Inkling GeneratedDeflatedSiblings response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn generate_qwen_deflated_siblings(
+        &mut self,
+        mut request: QwenDeflatedSiblingsRequest,
+    ) -> Result<GeneratedQwenDeflatedSiblingsOutcome> {
+        request.validate()?;
+        if request.qwen_turn.capture_layers.is_empty() && !self.default_capture.layers.is_empty() {
+            request.qwen_turn.capture_layers = self.default_capture.layers.clone();
+            request.qwen_turn.capture_residual = self.default_capture.values.includes_residual();
+        }
+        // Preserve `whitener_ref` (`safetensors_path` + `sha256`) verbatim; never expand inline JSON float arrays.
+        let req = WorkerRequest::GenerateDeflatedSiblings {
+            request: DeflatedSiblingsWireRequest::Qwen(request.clone()),
+        };
+        let resp = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+        };
+        match resp {
+            WorkerResponse::GeneratedDeflatedSiblings {
+                reply: DeflatedSiblingsWireReply::Qwen(reply),
+            } => {
+                reply.validate_against(&request)?;
+                Ok(reply)
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected Qwen GeneratedDeflatedSiblings response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn generate_raw_tokens(
+        &mut self,
+        request: GenerateRawTokensRequest,
+    ) -> Result<GeneratedRawTokensOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::GenerateRawTokens { request };
+        let resp = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+        };
+        match resp {
+            WorkerResponse::GeneratedRawTokens { reply } => Ok(reply),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedRawTokens response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn inspect_bf16_forward(
+        &mut self,
+        request: InspectBf16ForwardRequest,
+    ) -> Result<InspectedBf16ForwardOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::InspectBf16Forward { request };
+        let resp = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.query_stdio_worker_on_slot(None, &req)?
+        };
+        match resp {
+            WorkerResponse::InspectedBf16Forward { reply } => Ok(reply),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected InspectedBf16Forward response, got {other:?}"
             ))
             .into()),
         }

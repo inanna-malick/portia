@@ -2,9 +2,12 @@
 //! slot-buffer stamping for `export_safetensors` (`export_safetensors::hf_config`).
 
 use crate::model_identity::RuntimeProvenance;
+use crate::numerics::checkpoint::qwen_config::{
+    is_qwen35_hybrid_model_type, is_qwen3_dense_model_type,
+};
 use crate::wire::{ManifestCoordKey, WireCartridgeManifest, WireSlotEntryJson};
 use anyhow::{bail, Context, Result};
-use portia_core::{BaseIntermediateSize, PhysicalSlotIndex};
+use portia_core::{BaseIntermediateSize, ModelFamily, PhysicalSlotIndex};
 use serde_json::Value;
 use std::path::Path;
 
@@ -14,7 +17,7 @@ pub(super) struct HfMlpConfigSummary {
     pub num_layers: usize,
     pub hidden_size: usize,
     pub intermediate_size: usize,
-    /// Top-level `model_type` from `config.json` (absent on some checkpoints).
+    /// Top-level or `text_config` `model_type` from `config.json` (absent on some checkpoints).
     pub model_type: Option<String>,
 }
 
@@ -89,6 +92,21 @@ fn normalize_identity(raw: &str) -> String {
         .collect()
 }
 
+fn model_type_matches_family(model_type: &str, family: &str) -> bool {
+    if crate::model_identity::is_inkling2_model_type(model_type) {
+        return crate::model_identity::normalize_model_identifier(family)
+            == crate::model_identity::INKLING_2_MINI_MODEL_ID;
+    }
+    if is_qwen3_dense_model_type(model_type) {
+        return ModelFamily::parse_flexible(family).is_ok_and(|f| f.is_qwen3());
+    }
+    if is_qwen35_hybrid_model_type(model_type) {
+        return ModelFamily::parse_flexible(family).is_ok_and(|f| f.is_qwen3_5());
+    }
+    let (nt, nf) = (normalize_identity(model_type), normalize_identity(family));
+    nt.is_empty() || nf.is_empty() || nf.contains(&nt) || nt.contains(&nf)
+}
+
 /// Reject a checkpoint whose declared architecture/width does not match the cartridge.
 pub(super) fn validate_checkpoint_identity<K: ManifestCoordKey>(
     cart: &WireCartridgeManifest<K>,
@@ -119,11 +137,7 @@ pub(super) fn validate_checkpoint_identity<K: ManifestCoordKey>(
         }
     }
     if let (Some(model_type), Some(family)) = (hf.model_type.as_deref(), cart.model_family()?) {
-        let inkling_match = crate::model_identity::is_inkling2_model_type(model_type)
-            && crate::model_identity::normalize_model_identifier(family)
-                == crate::model_identity::INKLING_2_MINI_MODEL_ID;
-        let (nt, nf) = (normalize_identity(model_type), normalize_identity(family));
-        if !inkling_match && !nt.is_empty() && !nf.is_empty() && !nf.contains(&nt) && !nt.contains(&nf) {
+        if !model_type_matches_family(model_type, family) {
             bail!(
                 "cartridge model family ({family}) does not match checkpoint model_type ({model_type})"
             );

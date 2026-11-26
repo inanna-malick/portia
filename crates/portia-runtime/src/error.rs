@@ -77,6 +77,8 @@ pub enum WorkerLaunchError {
     },
     #[error("expected runtime_metadata handshake, got {detail}")]
     HandshakeProtocolMismatch { detail: String },
+    #[error("worker runtime_metadata measured_hello mismatch: {detail}")]
+    MeasuredHelloMismatch { detail: String },
     #[error("failed opening session trace {path:?}: {source}")]
     TraceOpenFailed {
         path: PathBuf,

@@ -7,8 +7,9 @@ pub mod provenance;
 mod shard_hash;
 
 pub use provenance::{
-    canonical_family_for_model_type, compute_snapshot_compatibility_key, inspect_cartridge,
-    inspect_runtime_provenance, inspect_runtime_provenance_and_manifest, is_inkling2_model_type,
+    canonical_family_for_model_type, compute_raw_config_and_tokenizer_digests,
+    compute_snapshot_compatibility_key, inspect_cartridge, inspect_runtime_provenance,
+    inspect_runtime_provenance_and_manifest, is_inkling2_model_type, verify_measured_worker_hello,
     verify_capture_cartridge_runtime_compatibility, verify_provenance_records_compatible,
     InspectedCartridge, RuntimeProvenance, SnapshotProvenanceError,
 };
@@ -95,41 +96,27 @@ pub fn is_inkling_model_identifier(raw: &str) -> bool {
 #[must_use]
 pub fn normalize_model_identifier(raw: &str) -> String {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "thinkingmachines/inkling-2-mini"
-            | "thinkingmachines/inkling2-mini"
-            | "thinkingmachines/inkling_2_mini"
-            | "thinkingmachines/inkling2_mini"
-            | "inkling-2-mini"
-            | "inkling2-mini"
-            | "inkling_2_mini"
-            | "inkling2_mini"
-    ) {
-        return INKLING_2_MINI_MODEL_ID.to_string();
+    if portia_core::ModelSourceSpec::looks_like_filesystem_path(trimmed) {
+        return trimmed.to_string();
     }
-    let short = lower
-        .strip_prefix("qwen/qwen3.5-")
-        .or_else(|| lower.strip_prefix("qwen3.5-"))
-        .or_else(|| lower.strip_prefix("qwen-"))
-        .unwrap_or(&lower);
-    let (size, base) = short
-        .strip_suffix("-base")
-        .or_else(|| short.strip_suffix("_base"))
-        .map_or((short, false), |s| (s, true));
-    let canonical_size = match size {
-        "0.8b" | "08b" => Some("0.8B"),
-        "2b" => Some("2B"),
-        "4b" => Some("4B"),
-        "9b" => Some("9B"),
-        "27b" => Some("27B"),
-        _ => None,
-    };
-    canonical_size.map_or_else(
-        || trimmed.to_string(),
-        |size| format!("Qwen/Qwen3.5-{size}{}", if base { "-Base" } else { "" }),
-    )
+    match portia_core::ModelFamily::parse_flexible(trimmed) {
+        Ok(portia_core::ModelFamily::CustomRepo(_)) | Err(_) => trimmed.to_string(),
+        Ok(known) => known.canonical_id(),
+    }
+}
+
+fn is_invalid_qwen_family_alias(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if portia_core::ModelSourceSpec::looks_like_filesystem_path(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_qwen = lower.starts_with("qwen/qwen3-")
+        || lower.starts_with("qwen3-")
+        || lower.starts_with("qwen/qwen3.5-")
+        || lower.starts_with("qwen3.5-")
+        || lower.starts_with("qwen-");
+    looks_qwen && portia_core::ModelFamily::parse_flexible(trimmed).is_err()
 }
 
 fn canonical_repo_id(s: &str) -> bool {
@@ -176,6 +163,9 @@ fn extract_hf_snapshot_repo_id(raw_path: &str) -> Option<String> {
 
 pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Option<String>> {
     let declared = if let Some(family) = explicit {
+        if is_invalid_qwen_family_alias(family) {
+            return Err(ModelIdentityError::InvalidModelFamily(family.trim().to_string()).into());
+        }
         let family = normalize_model_identifier(family);
         if !canonical_repo_id(&family) {
             return Err(ModelIdentityError::InvalidModelFamily(family).into());
@@ -184,9 +174,13 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
     } else {
         None
     };
+    if is_invalid_qwen_family_alias(model) {
+        return Err(ModelIdentityError::InvalidModelFamily(model.trim().to_string()).into());
+    }
     let model = normalize_model_identifier(model);
     let path = Path::new(&model);
     let mut identities = Vec::new();
+    let mut config_model_types: Vec<String> = Vec::new();
     if !path.exists() && canonical_repo_id(&model) {
         identities.push(model.clone());
     }
@@ -202,6 +196,9 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
             let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&source)?)
                 .with_context(|| format!("invalid model provenance {}", source.display()))?;
             if let Some(val_str) = raw.get(key).and_then(serde_json::Value::as_str) {
+                if is_invalid_qwen_family_alias(val_str) {
+                    return Err(ModelIdentityError::InvalidModelFamily(val_str.to_string()).into());
+                }
                 let normalized_val = normalize_model_identifier(val_str);
                 if canonical_repo_id(&normalized_val) {
                     identities.push(normalized_val);
@@ -211,6 +208,7 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
             }
             if file == "config.json" {
                 identities.extend(provenance::extract_config_model_type_families(&raw));
+                config_model_types.extend(provenance::extract_raw_config_model_types(&raw));
             }
         }
     }
@@ -237,7 +235,13 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
             .into());
         }
     }
-    Ok(inferred.or(declared))
+    let final_family = inferred.or(declared);
+    if let Some(ref fam_str) = final_family {
+        for mt in &config_model_types {
+            provenance::verify_config_model_type_compatible_with_family(mt, fam_str)?;
+        }
+    }
+    Ok(final_family)
 }
 
 #[must_use]

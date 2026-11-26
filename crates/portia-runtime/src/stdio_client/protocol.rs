@@ -12,7 +12,12 @@ use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest, ExoSpliceReceipt,
     KvSlotId, ReplaySuffixSpan, SnapshotId,
 };
-use portia_core::relay::protocol::{ExoIsaTurnOutput, ExoIsaTurnRequestSpec};
+use portia_core::relay::protocol::{
+    DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnOutput,
+    ExoIsaTurnRequestSpec, GenerateRawTokensReply, GenerateRawTokensRequest,
+    InspectBf16ForwardReply, InspectBf16ForwardRequest, QwenDeflatedSiblingsReply,
+    QwenDeflatedSiblingsRequest,
+};
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
@@ -148,10 +153,23 @@ pub enum WorkerRequest {
     GenerateSpanBatch {
         specs: Vec<ExoIsaTurnRequestSpec>,
     },
-    /// Two-stage 1-RTT `Inkling` `Visit-41` (`17@2` `resid_post`) QR-deflated sibling turn fanout.
+    /// Two-stage 1-RTT sibling turn fanout supporting both `Inkling` (`"base_turn"`, `Visit-41`
+    /// `17@2` `resid_post` QR deflation) and `Qwen` (`"qwen_turn"`, `PreMlpNormalized` /
+    /// `PostMlpResidual` deflation with preserved `whitener_ref`).
     GenerateDeflatedSiblings {
         #[serde(flatten)]
-        request: ExoDeflatedSiblingsRequest,
+        request: DeflatedSiblingsWireRequest,
+    },
+    /// Raw unframed Qwen generation (`"op": "generate_raw_tokens"` — zero `<think>\n[MODE:` SQL
+    /// framing, zero `.lark` grammar mask).
+    GenerateRawTokens {
+        #[serde(flatten)]
+        request: GenerateRawTokensRequest,
+    },
+    /// Teacher-forced real-kernel `bf16` forward layer inspection (`"op": "inspect_bf16_forward"`).
+    InspectBf16Forward {
+        #[serde(flatten)]
+        request: InspectBf16ForwardRequest,
     },
     /// Exact `TurnBoundarySnapshot` rollback + chunked suffix prefill (`ADR-08`).
     ReplayFromSnapshot {
@@ -227,9 +245,22 @@ impl WorkerRequest {
             | Self::CloneKvSlot { .. }
             | Self::DropKvSlot { .. }
             | Self::DropKvSlotsPrefix { .. }
-            | Self::PageInactiveSlots { .. } => None,
+            | Self::PageInactiveSlots { .. }
+            | Self::InspectBf16Forward { .. } => None,
             Self::GenerateSpan { spec } if spec.kv_slot.is_some() => None,
-            Self::GenerateDeflatedSiblings { request } if request.base_turn.kv_slot.is_some() => {
+            Self::GenerateDeflatedSiblings { request } if request.explicit_kv_slot().is_some() => {
+                None
+            }
+            Self::GenerateRawTokens { request }
+                if request
+                    .slot_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || request
+                        .prefix_slot_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()) =>
+            {
                 None
             }
             Self::GenerateSpanBatch { specs }
@@ -245,6 +276,7 @@ impl WorkerRequest {
             | Self::GenerateSpan { .. }
             | Self::GenerateSpanBatch { .. }
             | Self::GenerateDeflatedSiblings { .. }
+            | Self::GenerateRawTokens { .. }
             | Self::ReplayFromSnapshot { .. }
             | Self::SpliceKvSlot { .. }
             | Self::CaptureVisit48Sidecar { .. } => {
@@ -314,6 +346,8 @@ pub enum WorkerResponse {
             with = "available_banks_wire_serde"
         )]
         available_banks: BTreeSet<CartridgeBank>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        executable_ready: bool,
     },
     Prefilled {
         token_ids: Vec<u32>,
@@ -371,7 +405,17 @@ pub enum WorkerResponse {
     },
     GeneratedDeflatedSiblings {
         #[serde(flatten)]
-        reply: ExoDeflatedSiblingsReply,
+        reply: DeflatedSiblingsWireReply,
+    },
+    #[serde(alias = "raw_tokens_generated", alias = "generate_raw_tokens")]
+    GeneratedRawTokens {
+        #[serde(flatten)]
+        reply: GenerateRawTokensReply,
+    },
+    #[serde(alias = "bf16_forward_inspected", alias = "inspect_bf16_forward")]
+    InspectedBf16Forward {
+        #[serde(flatten)]
+        reply: InspectBf16ForwardReply,
     },
     ReplayedFromSnapshot {
         snapshot_id: SnapshotId,
@@ -457,6 +501,15 @@ pub type GeneratedSpanOutcome = ExoIsaTurnOutput;
 
 /// Outcome of `WorkerRequest::GenerateDeflatedSiblings` (`ExoDeflatedSiblingsReply`).
 pub type GeneratedDeflatedSiblingsOutcome = ExoDeflatedSiblingsReply;
+
+/// Outcome of Qwen `WorkerRequest::GenerateDeflatedSiblings` (`QwenDeflatedSiblingsReply`).
+pub type GeneratedQwenDeflatedSiblingsOutcome = QwenDeflatedSiblingsReply;
+
+/// Outcome of `WorkerRequest::GenerateRawTokens` (`GenerateRawTokensReply`).
+pub type GeneratedRawTokensOutcome = GenerateRawTokensReply;
+
+/// Outcome of `WorkerRequest::InspectBf16Forward` (`InspectBf16ForwardReply`).
+pub type InspectedBf16ForwardOutcome = InspectBf16ForwardReply;
 
 /// Outcome of `WorkerRequest::ReplayFromSnapshot` (`ADR-08`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,6 +696,41 @@ pub trait WorkerTransport {
         request.validate()?;
         Err(WorkerFatalError::UnknownOp {
             op: "generate_deflated_siblings".to_string(),
+        }
+        .into())
+    }
+    /// Execute a Qwen `GenerateDeflatedSiblings` RPC (`"qwen_turn"` wire branch with preserved
+    /// `whitener_ref`, returning exact LCP divergence cursors and stop-token censorship taxonomy).
+    fn generate_qwen_deflated_siblings(
+        &mut self,
+        request: QwenDeflatedSiblingsRequest,
+    ) -> Result<QwenDeflatedSiblingsReply> {
+        request.validate()?;
+        Err(WorkerFatalError::UnknownOp {
+            op: "generate_deflated_siblings".to_string(),
+        }
+        .into())
+    }
+    /// Execute raw unframed Qwen token generation (`"op": "generate_raw_tokens"` — zero
+    /// `<think>\n[MODE:` framing, zero `.lark` grammar mask).
+    fn generate_raw_tokens(
+        &mut self,
+        request: GenerateRawTokensRequest,
+    ) -> Result<GenerateRawTokensReply> {
+        request.validate()?;
+        Err(WorkerFatalError::UnknownOp {
+            op: "generate_raw_tokens".to_string(),
+        }
+        .into())
+    }
+    /// Execute teacher-forced real-kernel `bf16` layer inspection (`"op": "inspect_bf16_forward"`).
+    fn inspect_bf16_forward(
+        &mut self,
+        request: InspectBf16ForwardRequest,
+    ) -> Result<InspectBf16ForwardReply> {
+        request.validate()?;
+        Err(WorkerFatalError::UnknownOp {
+            op: "inspect_bf16_forward".to_string(),
         }
         .into())
     }

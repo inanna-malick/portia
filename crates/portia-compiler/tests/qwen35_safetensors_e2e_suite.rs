@@ -614,3 +614,395 @@ fn three_act_220n_archive_verifies_shipped_2b_and_4b_cartridge_sha256_and_verdic
     }
     assert_eq!(doc["per_node_verdicts"].as_array().map(Vec::len), Some(220));
 }
+
+#[test]
+fn qwen3_direct_weight_rectangular_gqa_untied_guard_tool_tokens_and_r2_16_export() {
+    use half::bf16;
+    use portia_compiler::export_safetensors::{
+        export_cartridge_to_safetensors_dir_with_receipt, export_zero_widen_checkpoint,
+        ExportSafetensorsOptions, ProjectedDenseEditSpec, QwenExportPlacement,
+    };
+    use portia_compiler::numerics::subspace::OrthonormalSubspace;
+    use portia_compiler::wire::{WireSlotEntryJson, WireVocabChannelPatchJson};
+    use portia_compiler::{
+        extract_compiler_weight_geometry_from_checkpoint,
+        extract_compiler_weight_geometry_with_options, load_qwen_gqa_eval_block,
+        load_safetensor_f64, read_activation_sidecar_with_sha256, resolve_checkpoint_layout,
+        rms_norm_bf16_ref, rms_norm_with_convention, verify_qwen3_tool_and_stop_tokens,
+        write_f64_row_matrices_sidecar, CheckpointGeometryOptions, OutputHeadBinding, QueryLayout,
+        QwenCheckpointConfig, RmsNormWeightConvention,
+    };
+    use portia_core::{CartridgeBank, WireBankKey};
+    use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
+    use safetensors_surgeon::{
+        compute_post_quant_input_subspace_leak_frob, DenseDeltaSource2D, LayerNativeMlpReplaceSpec,
+    };
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
+
+    // 1. R2-23 single-FD `read_activation_sidecar_with_sha256` & DirectWeight vs OnePlusOffset RMSNorm:
+    let tmp = tempfile::tempdir().unwrap();
+    let sidecar_path = tmp.path().join("acts.safetensors");
+    let rows_a = vec![vec![1.25_f64, -0.5, 0.0, 2.0], vec![-1.0, 0.75, 0.25, -0.5]];
+    let mut sidecar_in: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
+    sidecar_in.insert("layer_0".into(), rows_a.as_slice());
+    write_f64_row_matrices_sidecar(&sidecar_path, &sidecar_in).unwrap();
+    let expected_sha = format!("{:x}", Sha256::digest(std::fs::read(&sidecar_path).unwrap()));
+    let (actual_sha, decoded_map) = read_activation_sidecar_with_sha256(&sidecar_path).unwrap();
+    assert_eq!(actual_sha, expected_sha);
+    assert_eq!(decoded_map["layer_0"], rows_a);
+
+    let x_vec = vec![1.0_f64, -2.0, 0.5, 1.5];
+    let w_vec = vec![0.5_f64, 0.5, 0.5, 0.5];
+    let y_direct = rms_norm_with_convention(RmsNormWeightConvention::DirectWeight, &x_vec, &w_vec, 1e-6);
+    let y_1p = rms_norm_with_convention(RmsNormWeightConvention::OnePlusOffset, &x_vec, &w_vec, 1e-6);
+    for (yd, y1) in y_direct.iter().zip(&y_1p) {
+        assert!((y1 - 3.0 * yd).abs() < 1e-12, "1+0.5=1.5 vs 0.5 should differ by 3x");
+    }
+    let xb: Vec<bf16> = x_vec.iter().map(|&v| bf16::from_f64(v)).collect();
+    let wb: Vec<bf16> = w_vec.iter().map(|&v| bf16::from_f64(v)).collect();
+    let yb_dir = rms_norm_bf16_ref(RmsNormWeightConvention::DirectWeight, &xb, &wb, 1e-6);
+    assert_eq!(yb_dir.len(), 4);
+
+    // 2. Tied Qwen3 checkpoint with rectangular `Plain` q_proj (`[16, 8]` = 4 heads * hd=4 on d=8),
+    //    Full-GQA starting at layer 0, 2-class tool rows (`151657` != `{151658, 151665, 151666}`),
+    //    and protected FIM rows `151659..=151664`:
+    let tied_dir = tmp.path().join("qwen3_tied");
+    std::fs::create_dir_all(&tied_dir).unwrap();
+    let (d, m, n_layers, hq, hkv, hd, vocab) = (8usize, 12usize, 2usize, 4usize, 2usize, 4usize, 151_670usize);
+    std::fs::write(
+        tied_dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "_name_or_path": "Qwen/Qwen3-4B-Base",
+            "model_type": "qwen3",
+            "hidden_size": d,
+            "intermediate_size": m,
+            "num_hidden_layers": n_layers,
+            "num_attention_heads": hq,
+            "num_key_value_heads": hkv,
+            "head_dim": hd,
+            "vocab_size": vocab,
+            "tie_word_embeddings": true,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // `special: false` on tool tokens to ensure verification never assumes `special == true`:
+    std::fs::write(
+        tied_dir.join("tokenizer.json"),
+        serde_json::to_vec(&json!({
+            "version": "1.0",
+            "model": { "vocab": {} },
+            "added_tokens": [
+                { "id": 151643, "content": "<|endoftext|>", "special": true },
+                { "id": 151644, "content": "<|im_start|>", "special": true },
+                { "id": 151645, "content": "<|im_end|>", "special": true },
+                { "id": 151657, "content": "<tool_call>", "special": false },
+                { "id": 151658, "content": "</tool_call>", "special": false },
+                { "id": 151659, "content": "<|fim_prefix|>", "special": true },
+                { "id": 151660, "content": "<|fim_middle|>", "special": true },
+                { "id": 151661, "content": "<|fim_suffix|>", "special": true },
+                { "id": 151662, "content": "<|fim_pad|>", "special": true },
+                { "id": 151663, "content": "<|repo_name|>", "special": true },
+                { "id": 151664, "content": "<|file_sep|>", "special": true },
+                { "id": 151665, "content": "<tool_response>", "special": false },
+                { "id": 151666, "content": "</tool_response>", "special": false }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let encode_bf16 = |vals: &[f64]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| bf16::from_f64(v).to_bits().to_le_bytes())
+            .collect()
+    };
+    let mut embed_bytes = vec![0u8; vocab * d * 2];
+    for r in 0..128usize {
+        let row_bytes = encode_bf16(&(0..d).map(|c| ((r + c + 1) as f64) * 0.02).collect::<Vec<_>>());
+        embed_bytes[r * d * 2..(r + 1) * d * 2].copy_from_slice(&row_bytes);
+    }
+    // 4B-Base style 2-entry split: 151657 distinct from {151658, 151665, 151666}, plus non-zero FIM rows:
+    let row_tc_open = encode_bf16(&vec![0.125; d]);
+    let row_tc_rest = encode_bf16(&vec![-0.25; d]);
+    embed_bytes[151_657 * d * 2..151_658 * d * 2].copy_from_slice(&row_tc_open);
+    for id in [151_658usize, 151_665, 151_666] {
+        embed_bytes[id * d * 2..(id + 1) * d * 2].copy_from_slice(&row_tc_rest);
+    }
+    for fim_id in 151_659usize..=151_664 {
+        let fim_row = encode_bf16(&vec![(fim_id - 151_658) as f64 * 0.1; d]);
+        embed_bytes[fim_id * d * 2..(fim_id + 1) * d * 2].copy_from_slice(&fim_row);
+    }
+
+    let det = |len: usize, seed: usize| -> Vec<u8> {
+        let vals: Vec<f64> = (0..len)
+            .map(|i| ((((i * 13 + seed * 29 + 3) % 41) as f64) - 20.0) * 0.03)
+            .collect();
+        encode_bf16(&vals)
+    };
+    let norm_d = encode_bf16(&vec![0.75; d]);
+    let norm_hd = encode_bf16(&vec![1.0; hd]);
+    let mut raw_tensors: Vec<(String, Vec<usize>, Vec<u8>)> = vec![
+        ("model.embed_tokens.weight".into(), vec![vocab, d], embed_bytes),
+        ("model.norm.weight".into(), vec![d], norm_d.clone()),
+    ];
+    for l in 0..n_layers {
+        let pfx = format!("model.layers.{l}");
+        raw_tensors.push((format!("{pfx}.input_layernorm.weight"), vec![d], norm_d.clone()));
+        raw_tensors.push((format!("{pfx}.post_attention_layernorm.weight"), vec![d], norm_d.clone()));
+        raw_tensors.push((format!("{pfx}.self_attn.q_norm.weight"), vec![hd], norm_hd.clone()));
+        raw_tensors.push((format!("{pfx}.self_attn.k_norm.weight"), vec![hd], norm_hd.clone()));
+        // Rectangular Plain q_proj: [hq * hd = 16, d = 8], o_proj: [d = 8, 16]:
+        raw_tensors.push((format!("{pfx}.self_attn.q_proj.weight"), vec![hq * hd, d], det(hq * hd * d, 10 + l)));
+        raw_tensors.push((format!("{pfx}.self_attn.k_proj.weight"), vec![hkv * hd, d], det(hkv * hd * d, 20 + l)));
+        raw_tensors.push((format!("{pfx}.self_attn.v_proj.weight"), vec![hkv * hd, d], det(hkv * hd * d, 30 + l)));
+        raw_tensors.push((format!("{pfx}.self_attn.o_proj.weight"), vec![d, hq * hd], det(d * hq * hd, 40 + l)));
+        raw_tensors.push((format!("{pfx}.mlp.gate_proj.weight"), vec![m, d], det(m * d, 50 + l)));
+        raw_tensors.push((format!("{pfx}.mlp.up_proj.weight"), vec![m, d], det(m * d, 60 + l)));
+        raw_tensors.push((format!("{pfx}.mlp.down_proj.weight"), vec![d, m], det(d * m, 70 + l)));
+    }
+    let views: Vec<(&str, TensorView<'_>)> = raw_tensors
+        .iter()
+        .map(|(k, sh, b)| (k.as_str(), TensorView::new(Dtype::BF16, sh.clone(), b).unwrap()))
+        .collect();
+    serialize_to_file(views, None, &tied_dir.join("model.safetensors")).unwrap();
+
+    let cfg = QwenCheckpointConfig::from_checkpoint_dir(&tied_dir).unwrap();
+    assert_eq!(cfg.rmsnorm_convention, RmsNormWeightConvention::DirectWeight);
+    assert_eq!(cfg.query_layout, QueryLayout::Plain);
+    assert_eq!(cfg.expected_q_proj_rows(), Some(16));
+    let layout = resolve_checkpoint_layout(&tied_dir, &cfg).unwrap();
+    assert_eq!(layout.output_head_binding, OutputHeadBinding::TiedToEmbed);
+
+    let witness = verify_qwen3_tool_and_stop_tokens(&tied_dir, &layout).unwrap();
+    assert_eq!(witness.distinct_tool_row_classes, 2);
+
+    let geom = extract_compiler_weight_geometry_with_options(
+        &tied_dir,
+        &CheckpointGeometryOptions::new(None, &[151_645, 151_657]).with_all_schedule_layers(),
+    )
+    .unwrap();
+    assert_eq!(geom.final_norm_scale, geom.norm_weight);
+    assert_eq!(geom.qwen_attention_layers.keys().copied().collect::<Vec<_>>(), vec![0, 1]);
+    assert!(geom.gqa_layers.is_empty(), "Plain Qwen3 must not populate gated GqaPointerLayer");
+
+    let gqa0 = load_qwen_gqa_eval_block(&tied_dir, 0, None).unwrap();
+    let fwd0 = gqa0.eval_multi_candidate_forward(
+        &vec![0.25; d],
+        3,
+        &[(0, vec![0.1; d]), (1, vec![-0.2; d])],
+        &[0, 1],
+        &[&geom.named_token_unembeddings["151657"]],
+    );
+    assert!((fwd0.mean_all_head_attn.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+
+    // 3. R2-16 Exporter checks: substring collision rejection, empty-bank rejection, FIM guard,
+    //    ZeroWidenIdentity (+64), NativeSlotReplace + ProjectedDense + tool-token vocab_patches:
+    let zw_rec = export_zero_widen_checkpoint(
+        &tied_dir,
+        &tmp.path().join("qwen3_zw64"),
+        NonZeroUsize::new(64).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(zw_rec.placement_kind, "zero_widen_identity");
+    assert!(tmp.path().join("qwen3_zw64/portia_export_receipt.json").is_file());
+
+    // Qwen3.5 cartridge against `model_type: "qwen3"` must fail closed even under mismatch override:
+    let wrong_fam_cart = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3.5-4B-Base".into()),
+        base_intermediate_size: m,
+        widened_slots: 2,
+        permanent_static: BTreeMap::from([(
+            LayerIndex::new(0),
+            vec![WireSlotEntryJson {
+                slot_lo: m,
+                slot_hi: m + 2,
+                w_gate: vec![vec![1.0; d]; 2],
+                w_up: vec![vec![0.5; d]; 2],
+                w_down: vec![vec![0.25; 2]; d],
+                ..Default::default()
+            }],
+        )]),
+        ..Default::default()
+    };
+    let wrong_fam_path = tmp.path().join("wrong_fam.json");
+    std::fs::write(&wrong_fam_path, wrong_fam_cart.to_json_compact().unwrap()).unwrap();
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &tied_dir,
+        &wrong_fam_path,
+        &tmp.path().join("out_wrong_fam"),
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            launch_options: portia_compiler::model_identity::WorkerLaunchOptions {
+                allow_cartridge_model_mismatch: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .is_err());
+
+    // Empty named bank in `--include-bank` fails closed (R2-16):
+    let mut empty_bank_cart = wrong_fam_cart.clone();
+    empty_bank_cart.model_id = Some("Qwen/Qwen3-4B-Base".into());
+    empty_bank_cart
+        .banks
+        .insert(WireBankKey(CartridgeBank::OrientTrunk), BTreeMap::new());
+    let empty_bank_path = tmp.path().join("empty_bank.json");
+    std::fs::write(&empty_bank_path, empty_bank_cart.to_json_compact().unwrap()).unwrap();
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &tied_dir,
+        &empty_bank_path,
+        &tmp.path().join("out_empty_bank"),
+        &["OrientTrunk".to_string()],
+        true,
+        &ExportSafetensorsOptions::default(),
+    )
+    .is_err());
+
+    // FIM token `151660` in `vocab_patches` fails closed before creating output_dir:
+    let fim_bad_cart = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3-4B-Base".into()),
+        base_intermediate_size: m,
+        widened_slots: 0,
+        vocab_patches: vec![WireVocabChannelPatchJson {
+            label: "bad_fim".into(),
+            token_id: 151_660,
+            token_str: "<|fim_middle|>".into(),
+            donor_token_id: 10,
+            embed_row: vec![0.5; d],
+            unembed_row: None,
+        }],
+        ..Default::default()
+    };
+    let fim_bad_path = tmp.path().join("fim_bad.json");
+    std::fs::write(&fim_bad_path, fim_bad_cart.to_json_compact().unwrap()).unwrap();
+    let out_fim_bad = tmp.path().join("out_fim_bad");
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &tied_dir,
+        &fim_bad_path,
+        &out_fim_bad,
+        &[],
+        true,
+        &ExportSafetensorsOptions::default(),
+    )
+    .is_err());
+    assert!(!out_fim_bad.exists());
+
+    // Valid NativeSlotReplace + ProjectedDense + tool-token `151657` vocab_patch preserves FIM rows:
+    let q_prot = OrthonormalSubspace::from_row_space_svd(
+        "q_prot",
+        &StateMatrix::from_rows("q_prot", &[vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]).unwrap(),
+        1e-9,
+        1,
+    )
+    .unwrap();
+    let native_cart = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3-4B-Base".into()),
+        base_intermediate_size: m,
+        widened_slots: 0,
+        vocab_patches: vec![WireVocabChannelPatchJson {
+            label: "tool_call_open".into(),
+            token_id: 151_657,
+            token_str: "<tool_call>".into(),
+            donor_token_id: 12,
+            embed_row: vec![0.375; d],
+            unembed_row: None,
+        }],
+        ..Default::default()
+    };
+    let native_cart_path = tmp.path().join("native_cart.json");
+    std::fs::write(&native_cart_path, native_cart.to_json_compact().unwrap()).unwrap();
+    let out_native = tmp.path().join("out_qwen3_native");
+    let native_rec = export_cartridge_to_safetensors_dir_with_receipt(
+        &tied_dir,
+        &native_cart_path,
+        &out_native,
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            native_slot_edits: vec![LayerNativeMlpReplaceSpec {
+                layer_index: 0,
+                slot_indices: vec![2, 5],
+                gate_rows: vec![-8.0; 2 * d],
+                up_rows: vec![0.5; 2 * d],
+                down_cols: vec![0.25; d * 2],
+            }],
+            projected_dense_edits: vec![ProjectedDenseEditSpec {
+                tensor_name: "model.layers.1.self_attn.o_proj.weight".into(),
+                rows: d,
+                cols: hq * hd,
+                source: DenseDeltaSource2D::LowRankFactors {
+                    rank: NonZeroUsize::new(1).unwrap(),
+                    left_rows_by_rank: vec![0.5; d],
+                    right_rank_by_cols: vec![0.25; hq * hd],
+                },
+                protected_input_subspace: OrthonormalSubspace::from_row_space_svd(
+                    "q_o",
+                    &StateMatrix::from_rows("q_o", &[vec![1.0_f64].into_iter().chain(vec![0.0; hq * hd - 1]).collect()]).unwrap(),
+                    1e-9,
+                    1,
+                )
+                .unwrap(),
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _ = q_prot;
+    assert_eq!(native_rec.patch_receipt.tensor_byte_delta, 0);
+    assert_eq!(
+        native_rec.qwen3_fim_rows_sha256_before.as_deref(),
+        Some(witness.fim_rows_sha256.as_str())
+    );
+    assert_eq!(
+        native_rec.qwen3_fim_rows_sha256_after.as_deref(),
+        Some(witness.fim_rows_sha256.as_str())
+    );
+    let q_o_basis: Vec<f64> = std::iter::once(1.0).chain(vec![0.0; hq * hd - 1]).collect();
+    let leak = compute_post_quant_input_subspace_leak_frob(
+        &tied_dir,
+        &out_native,
+        "model.layers.1.self_attn.o_proj.weight",
+        &q_o_basis,
+        1,
+    )
+    .unwrap();
+    assert!(leak < 1e-6, "projected dense edit on col 0 must have ~0 leak, got {leak}");
+
+    // 4. Untied Qwen3 checkpoint missing `lm_head.weight` fails closed instead of aliasing embed_tokens:
+    let untied_bad = tmp.path().join("qwen3_untied_missing_head");
+    std::fs::create_dir_all(&untied_bad).unwrap();
+    std::fs::copy(tied_dir.join("model.safetensors"), untied_bad.join("model.safetensors")).unwrap();
+    std::fs::copy(tied_dir.join("tokenizer.json"), untied_bad.join("tokenizer.json")).unwrap();
+    std::fs::write(
+        untied_bad.join("config.json"),
+        serde_json::to_vec(&json!({
+            "_name_or_path": "Qwen/Qwen3-8B-Base",
+            "model_type": "qwen3",
+            "hidden_size": d,
+            "intermediate_size": m,
+            "num_hidden_layers": n_layers,
+            "num_attention_heads": hq,
+            "num_key_value_heads": hkv,
+            "head_dim": hd,
+            "vocab_size": vocab,
+            "tie_word_embeddings": false
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let untied_cfg = QwenCheckpointConfig::from_checkpoint_dir(&untied_bad).unwrap();
+    assert!(resolve_checkpoint_layout(&untied_bad, &untied_cfg).is_err());
+    assert!(load_safetensor_f64(&untied_bad, "lm_head.weight").is_err());
+    assert!(extract_compiler_weight_geometry_from_checkpoint(&untied_bad, None, &[]).is_err());
+}

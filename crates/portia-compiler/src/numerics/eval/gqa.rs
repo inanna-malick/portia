@@ -4,10 +4,14 @@
 use crate::discovery::gqa_bus::GqaPointerLayer;
 use crate::error::V2CompilerError;
 use crate::numerics::checkpoint::io::{
-    load_qwen35_gqa_pointer_layer, load_qwen35_rmsnorm_scale_1p, load_safetensor_matrix_2d,
+    load_exact_safetensor_f64, load_qwen35_gqa_pointer_layer, load_qwen35_rmsnorm_scale_1p,
+    load_qwen_attention_layer, load_safetensor_matrix_2d, resolve_checkpoint_layout,
+    QwenAttentionLayerWeights,
 };
+use crate::numerics::checkpoint::qwen_config::Qwen35CheckpointConfig;
 pub use crate::numerics::rotate_chordal_submerged;
-use crate::numerics::{dot_f64, l2_norm, rms_norm_slice, StateMatrix};
+use crate::numerics::{dot_f64, effective_rmsnorm_scale, l2_norm, rms_norm_slice, StateMatrix};
+use portia_core::QueryLayout;
 use std::path::Path;
 
 /// Full single-layer Qwen3.5 GQA evaluation block (`GqaPointerLayer` + `o_proj` + `final_norm`).
@@ -334,6 +338,154 @@ impl Qwen35GqaEvalBlock {
             *hp += dot_f64(self.w_o_proj.row(c), &concat_heads);
         }
         let h_final = rms_norm_slice(&h_post, &self.final_norm_scale, 1e-6);
+        let candidate_logits = unembed_candidates
+            .iter()
+            .map(|u| dot_f64(&h_final, u))
+            .collect();
+
+        GqaCandidateForwardResult {
+            candidate_logits,
+            mean_all_head_attn,
+            mean_copy_head_attn,
+        }
+    }
+}
+
+/// Family-general single-layer GQA reference evaluator supporting both `QueryLayout::Plain`
+/// (`Qwen3`, layer `0..N`, rectangular `q_proj` `[num_q_heads * head_dim, hidden_dim]`, per-head
+/// `q_norm`/`k_norm`, full RoPE) and `QueryLayout::InterleavedOutputGate` (`Qwen3.5`).
+#[derive(Debug, Clone)]
+pub struct QwenGqaEvalBlock {
+    pub attn: QwenAttentionLayerWeights,
+    pub final_norm_scale: Vec<f64>,
+    pub rope_theta: f64,
+}
+
+/// Load a [`QwenGqaEvalBlock`] directly from `config.json` + `.safetensors` (`layer >= 0`).
+pub fn load_qwen_gqa_eval_block(
+    snap: &Path,
+    layer: usize,
+    rope_theta_override: Option<f64>,
+) -> Result<QwenGqaEvalBlock, V2CompilerError> {
+    let cfg = Qwen35CheckpointConfig::from_checkpoint_dir(snap)?;
+    let layout = resolve_checkpoint_layout(snap, &cfg)?;
+    let attn = load_qwen_attention_layer(snap, layer, &cfg, &layout)?;
+    let (norm_shape, norm_raw) = load_exact_safetensor_f64(snap, &layout.final_norm_tensor_key)?;
+    if norm_shape != [cfg.d_model] {
+        return Err(V2CompilerError::DimensionMismatch {
+            context: "load_qwen_gqa_eval_block(final_norm)",
+            expected: cfg.d_model,
+            actual: norm_shape.first().copied().unwrap_or(0),
+        });
+    }
+    let final_norm_scale = effective_rmsnorm_scale(cfg.rmsnorm_convention, &norm_raw);
+    Ok(QwenGqaEvalBlock {
+        attn,
+        final_norm_scale,
+        rope_theta: rope_theta_override.unwrap_or(cfg.rope_theta),
+    })
+}
+
+impl QwenGqaEvalBlock {
+    /// Evaluate `RMSNorm -> q/k/v -> optional q_norm/k_norm -> RoPE -> GQA softmax -> optional sigmoid gate -> o_proj -> final_norm -> W_U`.
+    #[must_use]
+    pub fn eval_multi_candidate_forward(
+        &self,
+        query_h: &[f64],
+        query_pos: usize,
+        context_keys: &[(usize, Vec<f64>)],
+        copy_heads: &[usize],
+        unembed_candidates: &[&[f64]],
+    ) -> GqaCandidateForwardResult {
+        let d = self.attn.hidden_dim;
+        let hd = self.attn.head_dim;
+        let n_q = self.attn.num_q_heads;
+        let n_kv = self.attn.num_kv_heads;
+        let grp = self.attn.kv_group_size();
+        let n_keys = context_keys.len();
+        let eps = self.attn.rms_norm_eps;
+        let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
+        let q_in = rms_norm_slice(query_h, &self.attn.input_norm_scale, eps);
+
+        let mut k_cache = vec![vec![vec![0.0_f64; hd]; n_kv]; n_keys];
+        let mut v_cache = vec![vec![vec![0.0_f64; hd]; n_kv]; n_keys];
+        for (j, (pos_j, key_h)) in context_keys.iter().enumerate() {
+            let k_in = rms_norm_slice(key_h, &self.attn.input_norm_scale, eps);
+            for g in 0..n_kv {
+                let r0 = g * hd;
+                let mut k_vec: Vec<f64> = (0..hd)
+                    .map(|i| dot_f64(self.attn.w_k_proj.row(r0 + i), &k_in))
+                    .collect();
+                if let Some(ref kn) = self.attn.k_norm_scale {
+                    k_vec = rms_norm_slice(&k_vec, kn, eps);
+                }
+                apply_partial_rope_in_place(&mut k_vec, self.attn.rotary_dim, *pos_j, self.rope_theta);
+                k_cache[j][g] = k_vec;
+                v_cache[j][g] = (0..hd)
+                    .map(|i| dot_f64(self.attn.w_v_proj.row(r0 + i), &k_in))
+                    .collect();
+            }
+        }
+
+        let mut concat_heads = vec![0.0_f64; n_q * hd];
+        let mut mean_all_head_attn = vec![0.0_f64; n_keys];
+        let mut mean_copy_head_attn = vec![0.0_f64; n_keys];
+        let copy_denom = (copy_heads.len().max(1)) as f64;
+
+        for h in 0..n_q {
+            let g = h / grp;
+            let q_r0 = self.attn.query_layout.head_query_row_offset(h, hd);
+            let mut q_vec: Vec<f64> = (0..hd)
+                .map(|i| dot_f64(self.attn.w_q_proj.row(q_r0 + i), &q_in))
+                .collect();
+            if let Some(ref qn) = self.attn.q_norm_scale {
+                q_vec = rms_norm_slice(&q_vec, qn, eps);
+            }
+            apply_partial_rope_in_place(&mut q_vec, self.attn.rotary_dim, query_pos, self.rope_theta);
+
+            let logits: Vec<f64> = (0..n_keys)
+                .map(|j| dot_f64(&q_vec, &k_cache[j][g]) * inv_sqrt_hd)
+                .collect();
+            let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = logits.iter().map(|&z| (z - max_l).exp()).collect();
+            let sum_e: f64 = exps.iter().sum::<f64>().max(1e-30);
+            let probs: Vec<f64> = exps.into_iter().map(|e| e / sum_e).collect();
+
+            let is_copy = copy_heads.contains(&h);
+            for j in 0..n_keys {
+                mean_all_head_attn[j] += probs[j] / (n_q as f64);
+                if is_copy {
+                    mean_copy_head_attn[j] += probs[j] / copy_denom;
+                }
+            }
+
+            let mut head_val = vec![0.0_f64; hd];
+            for (j, &p) in probs.iter().enumerate() {
+                for i in 0..hd {
+                    head_val[i] += p * v_cache[j][g][i];
+                }
+            }
+
+            match self.attn.query_layout {
+                QueryLayout::Plain => {
+                    concat_heads[h * hd..(h + 1) * hd].copy_from_slice(&head_val);
+                }
+                QueryLayout::InterleavedOutputGate => {
+                    let gate_r0 = q_r0 + hd;
+                    for i in 0..hd {
+                        let z_gate = dot_f64(self.attn.w_q_proj.row(gate_r0 + i), &q_in);
+                        let sig = 1.0 / (1.0 + (-z_gate).exp());
+                        concat_heads[h * hd + i] = sig * head_val[i];
+                    }
+                }
+            }
+        }
+
+        let mut h_post = query_h.to_vec();
+        for (c, hp) in h_post.iter_mut().enumerate().take(d) {
+            *hp += dot_f64(self.attn.w_o_proj.row(c), &concat_heads);
+        }
+        let h_final = rms_norm_slice(&h_post, &self.final_norm_scale, eps);
         let candidate_logits = unembed_candidates
             .iter()
             .map(|u| dot_f64(&h_final, u))

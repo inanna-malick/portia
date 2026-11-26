@@ -49,6 +49,44 @@ pub(crate) fn hash_safetensors_payload_window(
     Ok(())
 }
 
+/// Compute raw `config_sha256` (`sha256(config.json)`) and framed `tokenizer_sha256`
+/// (`sha256` over `<filename>\0<raw_bytes>\0` for present `["tokenizer.json", "tokenizer_config.json"]`),
+/// matching `MeasuredWorkerHello` (`R2-19`) byte-for-byte across Rust and Python workers.
+pub fn compute_raw_config_and_tokenizer_digests(snapshot_dir: &Path) -> Result<(String, String)> {
+    if !snapshot_dir.is_dir() {
+        return Err(SnapshotProvenanceError::MissingSnapshotDir(snapshot_dir.to_path_buf()).into());
+    }
+    let config_path = snapshot_dir.join("config.json");
+    if !config_path.is_file() {
+        return Err(SnapshotProvenanceError::MissingConfigJson(snapshot_dir.to_path_buf()).into());
+    }
+    let config_bytes = std::fs::read(&config_path)?;
+    let config_sha256 = format!("{:x}", Sha256::digest(&config_bytes));
+    let tokenizer_sha256 = compute_framed_tokenizer_sha256(snapshot_dir)?;
+    Ok((config_sha256, tokenizer_sha256))
+}
+
+fn compute_framed_tokenizer_sha256(snapshot_dir: &Path) -> Result<String> {
+    let mut tok_hasher = Sha256::new();
+    let mut found_tok = false;
+    for name in ["tokenizer.json", "tokenizer_config.json"] {
+        let p = snapshot_dir.join(name);
+        if p.is_file() {
+            found_tok = true;
+            tok_hasher.update(name.as_bytes());
+            tok_hasher.update(b"\0");
+            tok_hasher.update(std::fs::read(&p)?);
+            tok_hasher.update(b"\0");
+        }
+    }
+    if !found_tok {
+        return Err(
+            SnapshotProvenanceError::MissingTokenizerMetadata(snapshot_dir.to_path_buf()).into(),
+        );
+    }
+    Ok(format!("{:x}", tok_hasher.finalize()))
+}
+
 /// Compute [`CheckpointCompatibilityKey`] from a local HF snapshot directory (`< 1 ms` bounded I/O).
 pub fn compute_snapshot_compatibility_key(
     snapshot_dir: &Path,
@@ -129,28 +167,11 @@ pub fn compute_snapshot_compatibility_key(
         )?;
     }
     let checkpoint_config_sha256 = format!("{:x}", cfg_hasher.finalize());
-
-    let mut tok_hasher = Sha256::new();
-    let mut found_tok = false;
-    for name in ["tokenizer.json", "tokenizer_config.json"] {
-        let p = snapshot_dir.join(name);
-        if p.is_file() {
-            found_tok = true;
-            tok_hasher.update(name.as_bytes());
-            tok_hasher.update(b"\0");
-            tok_hasher.update(std::fs::read(&p)?);
-            tok_hasher.update(b"\0");
-        }
-    }
-    if !found_tok {
-        return Err(
-            SnapshotProvenanceError::MissingTokenizerMetadata(snapshot_dir.to_path_buf()).into(),
-        );
-    }
+    let tokenizer_sha256 = compute_framed_tokenizer_sha256(snapshot_dir)?;
     Ok(CheckpointCompatibilityKey::new(
         canonical_family,
         &checkpoint_config_sha256,
-        &format!("{:x}", tok_hasher.finalize()),
+        &tokenizer_sha256,
         compute_dtype,
         git_tree_digest,
     )?)

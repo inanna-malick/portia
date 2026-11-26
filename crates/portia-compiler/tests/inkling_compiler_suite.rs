@@ -1957,6 +1957,7 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
             skeleton_safetensors: Some(skel_path),
             pad_experts_to_multiple: Some(4),
             launch_options: Default::default(),
+            ..Default::default()
         },
     ).unwrap();
     assert!(export_rec.tensors_modified >= 24 * 4);
