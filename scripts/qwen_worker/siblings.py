@@ -1258,7 +1258,7 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     stop_reason = classify_qwen_stop_token(raw_stop)
     reply: dict[str, Any] = {
         "status": "generated_raw_tokens",
-        "emitted_token_ids": emitted,
+        "emitted_token_ids": content_ids,
         "text": engine._decode_token_ids(content_ids),
         "stop_reason": stop_reason,
         "seq_len_after": len(slot.session_token_ids),

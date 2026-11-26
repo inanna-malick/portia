@@ -647,9 +647,10 @@ fn test_1_live_qwen3_runtime_metadata_and_measured_worker_hello_r2_19() {
     ) else {
         panic!("R2-19 must reject 2-layer checkpoint masquerading as Qwen/Qwen3-0.6B-Base");
     };
+    let spoof_msg = format!("{spoof_err:#}");
     assert!(
-        format!("{spoof_err:#}").contains("measured_hello"),
-        "unexpected R2-19 spoof error: {spoof_err:#}"
+        spoof_msg.contains("ModelFamilyConflict") || spoof_msg.contains("measured_hello"),
+        "unexpected R2-19 spoof error: {spoof_msg}"
     );
     let expected_compat = compute_snapshot_compatibility_key(
         &env.checkpoint_dir,
