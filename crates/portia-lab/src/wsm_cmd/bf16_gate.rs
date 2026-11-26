@@ -995,9 +995,20 @@ fn normalize_worker_compute_dtype(raw: &str) -> String {
     }
 }
 
-fn classify_dtype_qualification(compute_dtype: &str, allow_fp16_dev: bool) -> (bool, String) {
+fn classify_dtype_qualification(
+    observed_dtype: Option<&str>,
+    observed_native_bf16: Option<bool>,
+    allow_fp16_dev: bool,
+) -> (bool, String) {
+    let Some(compute_dtype) = observed_dtype.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (false, "unqualified_missing_dtype".to_string());
+    };
     match compute_dtype {
-        "bfloat16" => (true, "qualified_bf16".to_string()),
+        "bfloat16" => match observed_native_bf16 {
+            Some(false) if allow_fp16_dev => (true, "diagnostic_emulated_bf16".to_string()),
+            Some(false) => (false, "unqualified_emulated_bf16".to_string()),
+            Some(true) | None => (true, "qualified_bf16".to_string()),
+        },
         "float16" if allow_fp16_dev => (true, "diagnostic_fp16".to_string()),
         "float16" => (false, "unqualified_fp16".to_string()),
         other => (false, format!("unqualified_{other}")),
@@ -1116,6 +1127,7 @@ pub fn run_live_worker_bf16_silence_gate_with_options(
             ComputeDtype::Float16 => "float16".to_string(),
             ComputeDtype::Float32 => "float32".to_string(),
         });
+    let mut observed_native_bf16: Option<bool> = None;
 
     let initial_pid = worker.worker_pid();
     let stock_reload = worker
@@ -1155,6 +1167,9 @@ pub fn run_live_worker_bf16_silence_gate_with_options(
             if !dt.trim().is_empty() {
                 observed_dtype = Some(normalize_worker_compute_dtype(dt));
             }
+        }
+        if let Some(nat) = reply.native_bf16_supported {
+            observed_native_bf16 = Some(observed_native_bf16.map_or(nat, |prev| prev && nat));
         }
         for &layer in &effective_layers {
             let lk = LayerIndex::new(layer);
@@ -1253,6 +1268,9 @@ pub fn run_live_worker_bf16_silence_gate_with_options(
                     observed_dtype = Some(normalize_worker_compute_dtype(dt));
                 }
             }
+            if let Some(nat) = restored_reply.native_bf16_supported {
+                observed_native_bf16 = Some(observed_native_bf16.map_or(nat, |prev| prev && nat));
+            }
 
             let active_reply = WorkerTransport::inspect_bf16_forward(
                 worker,
@@ -1278,6 +1296,9 @@ pub fn run_live_worker_bf16_silence_gate_with_options(
                     observed_dtype = Some(normalize_worker_compute_dtype(dt));
                 }
             }
+            if let Some(nat) = active_reply.native_bf16_supported {
+                observed_native_bf16 = Some(observed_native_bf16.map_or(nat, |prev| prev && nat));
+            }
 
             if active_reply.argmax_token_id == stock_reply.argmax_token_id {
                 bank_argmax_matches += 1;
@@ -1288,10 +1309,17 @@ pub fn run_live_worker_bf16_silence_gate_with_options(
                 bank_sha_matches += 1;
             }
 
-            let prefix_logit_diff = if let Some(exact_diff) =
-                sidecar_bf16_max_abs_diff(stock_sidecar, &active_sidecar, "logits")
-            {
-                exact_diff
+            let prefix_logit_diff = if stock_sidecar.exists() || active_sidecar.exists() {
+                sidecar_bf16_max_abs_diff(stock_sidecar, &active_sidecar, "logits").ok_or_else(
+                    || {
+                        anyhow::anyhow!(
+                            "failed computing exact bf16 `logits` max_abs_diff between sidecars {} and {} on bank {} prefix {idx}",
+                            stock_sidecar.display(),
+                            active_sidecar.display(),
+                            bank.wire_key()
+                        )
+                    },
+                )?
             } else {
                 let mut diff = (active_reply.full_logits_linf - stock_reply.full_logits_linf).abs();
                 for st_top in &stock_reply.next_token_top_logits {
@@ -1396,9 +1424,12 @@ pub fn run_live_worker_bf16_silence_gate_with_options(
         });
     }
 
-    let compute_dtype = observed_dtype.unwrap_or_else(|| "bfloat16".to_string());
-    let (dtype_ok, qualification_tier) =
-        classify_dtype_qualification(&compute_dtype, allow_fp16_dev);
+    let (dtype_ok, qualification_tier) = classify_dtype_qualification(
+        observed_dtype.as_deref(),
+        observed_native_bf16,
+        allow_fp16_dev,
+    );
+    let compute_dtype = observed_dtype.unwrap_or_else(|| "missing".to_string());
     let active_bank = per_bank
         .iter()
         .find(|b| !b.bank_holds)
@@ -1659,7 +1690,7 @@ mod tests {
         let mock_py = tmp.path().join("mock_worker.py");
         fs::write(
             &mock_py,
-            r#"import json, os, pathlib, sys
+            r#"import json, os, pathlib, struct, sys
 mounted = None
 for line in sys.stdin:
     req = json.loads(line)
@@ -1677,13 +1708,16 @@ for line in sys.stdin:
             "has_permanent_static": is_mounted,
         }
     elif op == "inspect_bf16_forward":
+        leaky = mounted and "leaky" in str(mounted)
         rec = req.get("record_sidecar_out")
         res = req.get("restore_sidecar_path")
         if rec:
-            pathlib.Path(rec).write_bytes(b"mock_sidecar")
+            val_bf16 = struct.pack("<f", 8.0 if leaky else 5.0)[2:4]
+            hdr = json.dumps({"logits": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}}).encode("utf-8")
+            hdr += b" " * ((8 - len(hdr) % 8) % 8)
+            pathlib.Path(rec).write_bytes(struct.pack("<Q", len(hdr)) + hdr + val_bf16)
         if res:
             assert pathlib.Path(res).is_file(), f"missing sidecar {res}"
-        leaky = mounted and "leaky" in str(mounted)
         layers = {}
         for lid in req.get("inspect_layers", [0]):
             layers[str(lid)] = {
@@ -1697,6 +1731,8 @@ for line in sys.stdin:
             }
         resp = {
             "status": "inspected_bf16_forward",
+            "compute_dtype": "bfloat16",
+            "native_bf16_supported": True,
             "layers": layers,
             "next_token_top_logits": [{"token_id": 42, "logit": 5.0 if not leaky else 8.0}],
             "full_logits_sha256": "f" * 64 if not leaky else "e" * 64,

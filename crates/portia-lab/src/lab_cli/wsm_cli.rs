@@ -1029,14 +1029,90 @@ fn write_sidecar_atomic(
     Ok(())
 }
 
-fn build_harvest_topology_witness(
+fn resolve_effective_harvest_ckpt_dir(
+    worker: &StdioQwenWorkerClient,
     model: &str,
+) -> Option<PathBuf> {
+    worker
+        .provenance
+        .resolved_model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.join("config.json").is_file())
+        .or_else(|| {
+            let fallback = Path::new(model.trim());
+            fallback
+                .join("config.json")
+                .is_file()
+                .then(|| fallback.to_path_buf())
+        })
+}
+
+fn infer_snapshot_revision_from_dir(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?.file_name()?.to_str()?;
+    (parent == "snapshots" && name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| name.to_ascii_lowercase())
+}
+
+#[inline]
+fn rows_l2_distinct(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            > 1e-6
+}
+
+fn verify_and_load_world_sidecar(
+    world_sc_path: &Path,
+    expected_sha256: Option<&str>,
+    world_id: &str,
+) -> Result<Option<BTreeMap<String, Vec<Vec<f64>>>>> {
+    if let Some(exp_sha) = expected_sha256 {
+        ensure!(
+            world_sc_path.is_file(),
+            "worker reported sidecar_sha256={exp_sha} on {world_id}, but sidecar file {} is missing",
+            world_sc_path.display()
+        );
+        let disk_bytes = fs::read(world_sc_path).with_context(|| {
+            format!(
+                "failed reading harvest sidecar {} for SHA-256 verification",
+                world_sc_path.display()
+            )
+        })?;
+        let disk_sha = hex::encode(Sha256::digest(&disk_bytes));
+        ensure!(
+            disk_sha.eq_ignore_ascii_case(exp_sha.trim()),
+            "harvest sidecar SHA-256 mismatch on {world_id} at {}: worker reported {}, disk has {disk_sha}",
+            world_sc_path.display(),
+            exp_sha.trim()
+        );
+    }
+    if world_sc_path.is_file() {
+        let mats = read_activation_sidecar(world_sc_path).with_context(|| {
+            format!(
+                "failed reading harvest activation sidecar {} on {world_id}",
+                world_sc_path.display()
+            )
+        })?;
+        Ok(Some(mats))
+    } else {
+        Ok(None)
+    }
+}
+
+fn build_harvest_topology_witness(
+    effective_ckpt_dir: Option<&Path>,
     resolved_family: &str,
     inspect_layer: usize,
     worker: &StdioQwenWorkerClient,
 ) -> PlanTopologyWitness {
-    let model_path = Path::new(model.trim());
-    if model_path.join("config.json").is_file() {
+    if let Some(model_path) = effective_ckpt_dir {
         if let (Ok(compat), Ok(cfg)) = (
             compute_snapshot_compatibility_key(
                 model_path,
@@ -1149,10 +1225,38 @@ pub fn run_wsm_harvest_with_worker(
         "--lanes must be >= 2 to pair same-world PASS vs FAIL continuations, got {lanes}"
     );
 
+    let effective_ckpt_dir = resolve_effective_harvest_ckpt_dir(worker, model);
     let resolved_family = resolve_model_family(model, model_family)?
+        .or_else(|| {
+            effective_ckpt_dir
+                .as_deref()
+                .and_then(|d| d.to_str())
+                .and_then(|s| resolve_model_family(s, model_family).ok().flatten())
+        })
+        .or_else(|| {
+            worker
+                .provenance
+                .resolved_model_family
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        })
         .or_else(|| model_family.map(|s| s.trim().to_string()))
         .unwrap_or_else(|| "Qwen/Qwen3-0.6B-Base".to_string());
-    let local_bpe = HfPlainBpeEncoder::from_model_or_cache(model).ok();
+    let checkpoint_revision = worker
+        .provenance
+        .checkpoint_revision
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            effective_ckpt_dir
+                .as_deref()
+                .and_then(infer_snapshot_revision_from_dir)
+        });
+    let local_bpe = effective_ckpt_dir
+        .as_deref()
+        .and_then(|d| d.to_str())
+        .and_then(|s| HfPlainBpeEncoder::from_model_or_cache(s).ok())
+        .or_else(|| HfPlainBpeEncoder::from_model_or_cache(model).ok());
     let grader = StandardCategoryGrader;
     let renderer = PrimaryCategoryRenderer;
     let tmp_sc_dir = tempfile::tempdir().context("failed creating harvest sidecar tempdir")?;
@@ -1163,6 +1267,8 @@ pub fn run_wsm_harvest_with_worker(
     let mut sibling_pairs: Vec<SiblingPairObservation> = Vec::new();
     let mut root_records: Vec<WsmHarvestRootRecord> = Vec::with_capacity(roots);
     let mut zero_pass_roots: Vec<WsmHarvestRootRecord> = Vec::new();
+    let mut twin_fallback_candidates: Vec<(usize, TwinPair, bool, Option<Vec<f64>>)> =
+        Vec::with_capacity(roots);
 
     for root_idx in 0..roots {
         let domain = if root_idx.is_multiple_of(2) {
@@ -1289,18 +1395,30 @@ pub fn run_wsm_harvest_with_worker(
             reply.qwen_siblings.len()
         );
 
-        let world_sc_mats = if world_sc_path.is_file() {
-            read_activation_sidecar(&world_sc_path).ok()
-        } else {
-            None
-        };
+        let world_sc_mats = verify_and_load_world_sidecar(
+            &world_sc_path,
+            reply.sidecar_sha256.as_deref(),
+            &world_id,
+        )?;
         let pre_key = format!("pre_divergence.{inspect_layer}");
         let post_key = format!("post_divergence_mean.{inspect_layer}");
         let pe_key = format!("prompt_end.{inspect_layer}");
+        let lk = LayerIndex::new(inspect_layer);
+        let mut target_pe_opt: Option<Vec<f64>> = None;
         if let Some(pe_mat) = world_sc_mats.as_ref().and_then(|m| m.get(&pe_key)) {
             if let Some(first_pe) = pe_mat.first() {
                 prompt_end_rows.push(first_pe.clone());
+                target_pe_opt = Some(first_pe.clone());
             }
+        }
+        if target_pe_opt.is_none() {
+            target_pe_opt = reply.pairwise_cursors.iter().find_map(|pw| {
+                pw.pre_divergence_cursor
+                    .as_ref()
+                    .filter(|c| c.k_div == 0)
+                    .and_then(|c| c.lane_a_layers.get(&lk).or_else(|| c.lane_b_layers.get(&lk)))
+                    .map(|st| st.pre_mlp.clone())
+            });
         }
 
         // Grade all K lanes on the exact same world:
@@ -1348,7 +1466,6 @@ pub fn run_wsm_harvest_with_worker(
         }
 
         let mut world_pairs: Vec<SiblingPairObservation> = Vec::new();
-        let lk = LayerIndex::new(inspect_layer);
         if !reply.pairwise_cursors.is_empty() {
             let mut non_ident_ord = 0usize;
             for pw in &reply.pairwise_cursors {
@@ -1519,42 +1636,16 @@ pub fn run_wsm_harvest_with_worker(
             for mut wp in world_pairs {
                 wp.world_weight = w_inv;
                 let pre_distinct = match (&wp.pre_divergence_pos_row, &wp.pre_divergence_neg_row) {
-                    (Some(a), Some(b)) if a.len() == b.len() => {
-                        a.iter()
-                            .zip(b.iter())
-                            .map(|(x, y)| (x - y).powi(2))
-                            .sum::<f64>()
-                            .sqrt()
-                            > 1e-6
-                    }
+                    (Some(a), Some(b)) => rows_l2_distinct(a, b),
                     _ => false,
                 };
                 if pre_distinct {
-                    if let Some(ref pr) = wp.pre_divergence_pos_row {
+                    if let (Some(ref pr), Some(ref nr)) =
+                        (&wp.pre_divergence_pos_row, &wp.pre_divergence_neg_row)
+                    {
                         pos_rows.push(pr.clone());
-                    }
-                    if let Some(ref nr) = wp.pre_divergence_neg_row {
                         neg_rows.push(nr.clone());
                     }
-                } else if let (Some(ref pa), Some(ref pb)) =
-                    (&wp.post_divergence_pos_mean, &wp.post_divergence_neg_mean)
-                {
-                    let post_distinct = pa.len() == pb.len()
-                        && pa
-                            .iter()
-                            .zip(pb.iter())
-                            .map(|(x, y)| (x - y).powi(2))
-                            .sum::<f64>()
-                            .sqrt()
-                            > 1e-6;
-                    if post_distinct {
-                        pos_rows.push(pa.clone());
-                        neg_rows.push(pb.clone());
-                    } else if let Some(ref pr) = wp.pre_divergence_pos_row {
-                        pos_rows.push(pr.clone());
-                    }
-                } else if let Some(ref pr) = wp.pre_divergence_pos_row {
-                    pos_rows.push(pr.clone());
                 }
                 sibling_pairs.push(wp);
             }
@@ -1574,25 +1665,211 @@ pub fn run_wsm_harvest_with_worker(
             zero_pass_roots.push(root_rec.clone());
         }
         root_records.push(root_rec);
+        twin_fallback_candidates.push((root_idx, pair, pick_right, target_pe_opt));
     }
 
-    let model_dir = Path::new(model.trim());
-    let loaded_norm: Option<Vec<f64>> = if model_dir.join("config.json").is_file() {
-        Qwen35CheckpointConfig::from_checkpoint_dir(model_dir)
+    if pos_rows.is_empty() {
+        let lk = LayerIndex::new(inspect_layer);
+        let pre_key = format!("pre_divergence.{inspect_layer}");
+        let pe_key = format!("prompt_end.{inspect_layer}");
+        let mut capture_side_pe = |side_world: &CategoryWorldSpec,
+                                   mut side_tape: ChoiceTape,
+                                   side_id: &str,
+                                   sc_tag: &str,
+                                   call_seed: u64|
+         -> Result<Option<Vec<f64>>> {
+            let side_rendered = renderer
+                .render_fit_or_dev_world(side_world, &mut side_tape)
+                .with_context(|| format!("rendering twin fallback world {side_id}"))?;
+            let side_formatted = format_qwen3_wsm_prompt_with_family(
+                model,
+                model_family.or(Some(resolved_family.as_str())),
+                &side_rendered.user_prompt,
+                "",
+            );
+            let cpu_ids = local_bpe
+                .as_ref()
+                .and_then(|enc| enc.encode_plain(&side_formatted).ok())
+                .map(portia_core::exo::PlainBpeTokens::into_vec)
+                .filter(|v| !v.is_empty());
+
+            let (side_prompt_ids, prefill_pe) = if let Some(ids) = cpu_ids {
+                (ids, None)
+            } else {
+                let prefill_req = WorkerRequest::Prefill {
+                    bank: CartridgeBank::Base,
+                    pen: PenOwner::HarnessPen,
+                    text: LotlNormalizedWireChunk::from_user_prompt_envelope(&side_formatted),
+                    token_batches: Vec::new(),
+                    reset_kv: true,
+                    capture_layers: vec![inspect_layer],
+                    capture_sites: Vec::new(),
+                    capture_residual: false,
+                };
+                match worker.query_stdio_worker_on_slot(Some("default"), &prefill_req)? {
+                    WorkerResponse::Prefilled {
+                        token_ids,
+                        captured_layers,
+                        captured_pre_mlp,
+                        ..
+                    } => {
+                        ensure!(
+                            !token_ids.is_empty(),
+                            "worker tokenized twin fallback prompt on {side_id} into 0 tokens"
+                        );
+                        let cap_pe = captured_layers
+                            .get(&lk)
+                            .map(|st| st.pre_mlp.clone())
+                            .or_else(|| {
+                                captured_pre_mlp.map(|v| v.into_iter().map(f64::from).collect())
+                            });
+                        (token_ids, cap_pe)
+                    }
+                    other => bail!("unexpected Prefill response on twin {side_id}: {other:?}"),
+                }
+            };
+            if let Some(pe) = prefill_pe {
+                return Ok(Some(pe));
+            }
+
+            let side_sc_path = tmp_sc_dir.path().join(format!("{sc_tag}.safetensors"));
+            let twin_req = QwenDeflatedSiblingsRequest {
+                qwen_turn: QwenSiblingTurnSpec {
+                    prompt_token_ids: side_prompt_ids,
+                    max_new_tokens: 1,
+                    temperature: 0.7,
+                    top_p: 0.95,
+                    min_p: 0.0,
+                    seed: call_seed,
+                    stop_token_ids: vec![
+                        QWEN3_IM_END_TOKEN_ID,
+                        QWEN3_ENDOFTEXT_TOKEN_ID,
+                        QWEN3_IM_START_TOKEN_ID,
+                    ],
+                    bank: CartridgeBank::Base,
+                    kv_slot: None,
+                    capture_layers: vec![inspect_layer],
+                    capture_residual: false,
+                    record_post_eos_final_forward: false,
+                    sidecar_safetensors_out: Some(side_sc_path.clone()),
+                    emit_sidecar_blob: false,
+                },
+                k_siblings: lanes,
+                include_unperturbed_reference: false,
+                arm: QwenDeflationArm::Deflated,
+                gamma: 1.0,
+                intervention_site: QwenInterventionSiteSpec {
+                    layer: inspect_layer,
+                    stem_lo: 0,
+                    stem_hi: 16,
+                    hook_point: LayerHookPoint::PreMlpNormalized,
+                },
+                whitener_ref: None,
+                basis_safetensors_out: None,
+                emit_basis_blob: false,
+            };
+            let twin_reply = worker
+                .generate_qwen_deflated_siblings(twin_req)
+                .with_context(|| {
+                    format!("generate_qwen_deflated_siblings failed on twin {side_id}")
+                })?;
+            let twin_mats = verify_and_load_world_sidecar(
+                &side_sc_path,
+                twin_reply.sidecar_sha256.as_deref(),
+                side_id,
+            )?;
+            let from_sc = twin_mats
+                .as_ref()
+                .and_then(|m| m.get(&pe_key).or_else(|| m.get(&pre_key)))
+                .and_then(|rows| rows.first().cloned());
+            if from_sc.is_some() {
+                return Ok(from_sc);
+            }
+            Ok(twin_reply.pairwise_cursors.iter().find_map(|pw| {
+                pw.pre_divergence_cursor
+                    .as_ref()
+                    .and_then(|c| c.lane_a_layers.get(&lk).or_else(|| c.lane_b_layers.get(&lk)))
+                    .map(|st| st.pre_mlp.clone())
+            }))
+        };
+
+        for (root_idx, pair, pick_right, target_pe_opt) in twin_fallback_candidates {
+            if !pair.supports_label_permutation() {
+                continue;
+            }
+            let target_pe = match target_pe_opt {
+                Some(pe) => Some(pe),
+                None => {
+                    let (tw, tt, tid) = if pick_right {
+                        (
+                            &pair.right,
+                            pair.right_tape.reset_for_replay(),
+                            format!("{}:right", pair.pair_id),
+                        )
+                    } else {
+                        (
+                            &pair.left,
+                            pair.left_tape.reset_for_replay(),
+                            format!("{}:left", pair.pair_id),
+                        )
+                    };
+                    capture_side_pe(
+                        tw,
+                        tt,
+                        &tid,
+                        &format!("twin_target_{root_idx:04}"),
+                        seed.wrapping_add(10_000 + root_idx as u64),
+                    )?
+                }
+            };
+            let (look_world, look_tape, look_id) = if pick_right {
+                (
+                    &pair.left,
+                    pair.left_tape.reset_for_replay(),
+                    format!("{}:left", pair.pair_id),
+                )
+            } else {
+                (
+                    &pair.right,
+                    pair.right_tape.reset_for_replay(),
+                    format!("{}:right", pair.pair_id),
+                )
+            };
+            let lookalike_pe = capture_side_pe(
+                look_world,
+                look_tape,
+                &look_id,
+                &format!("twin_lookalike_{root_idx:04}"),
+                seed.wrapping_add(20_000 + root_idx as u64),
+            )?;
+            if let (Some(tp), Some(lp)) = (target_pe, lookalike_pe) {
+                if rows_l2_distinct(&tp, &lp) {
+                    pos_rows.push(tp);
+                    neg_rows.push(lp);
+                }
+            }
+        }
+    }
+
+    let loaded_norm: Option<Vec<f64>> = effective_ckpt_dir.as_deref().and_then(|ckpt_dir| {
+        if let Ok(cfg) = Qwen35CheckpointConfig::from_checkpoint_dir(ckpt_dir) {
+            if let Ok(layout) = resolve_checkpoint_layout(ckpt_dir, &cfg) {
+                if let Ok((_, v)) = load_exact_safetensor_f64(ckpt_dir, &layout.final_norm_tensor_key)
+                {
+                    return Some(v);
+                }
+            }
+        }
+        load_exact_safetensor_f64(ckpt_dir, "model.norm.weight")
+            .or_else(|_| load_exact_safetensor_f64(ckpt_dir, "model.language_model.norm.weight"))
+            .map(|(_, v)| v)
             .ok()
-            .and_then(|cfg| {
-                let layout = resolve_checkpoint_layout(model_dir, &cfg).ok()?;
-                let (_, v) =
-                    load_exact_safetensor_f64(model_dir, &layout.final_norm_tensor_key).ok()?;
-                Some(v)
-            })
-    } else {
-        None
-    };
+    });
 
     let d = pos_rows
         .first()
         .map(Vec::len)
+        .or_else(|| neg_rows.first().map(Vec::len))
         .or_else(|| prompt_end_rows.first().map(Vec::len))
         .or_else(|| loaded_norm.as_ref().map(Vec::len))
         .or_else(|| {
@@ -1602,7 +1879,14 @@ pub fn run_wsm_harvest_with_worker(
                 .as_ref()
                 .map(|mh| mh.hidden_size)
         })
+        .or_else(|| {
+            effective_ckpt_dir
+                .as_deref()
+                .and_then(|dir| Qwen35CheckpointConfig::from_checkpoint_dir(dir).ok())
+                .map(|cfg| cfg.d_model)
+        })
         .unwrap_or(1024);
+    let inline_norm_weight = loaded_norm.clone().unwrap_or_default();
     let norm_vec = loaded_norm.unwrap_or_else(|| vec![1.0_f64; d]);
     let norm_mat = vec![norm_vec];
 
@@ -1626,37 +1910,47 @@ pub fn run_wsm_harvest_with_worker(
         bind_and_verify_activation_sidecar(out_sidecar_safetensors, None, None)
             .map_err(|e| anyhow::anyhow!("failed binding harvest sidecar: {e}"))?;
 
-    let sidecar_ref_path = match (out_spec_json.parent(), out_sidecar_safetensors.parent()) {
-        (Some(sp), Some(scp)) if sp == scp => out_sidecar_safetensors
+    let sidecar_ref_path = if out_spec_json.parent() == out_sidecar_safetensors.parent() {
+        out_sidecar_safetensors
             .file_name()
             .map(PathBuf::from)
-            .unwrap_or_else(|| out_sidecar_safetensors.to_path_buf()),
-        _ => out_sidecar_safetensors.to_path_buf(),
+            .unwrap_or_else(|| out_sidecar_safetensors.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .context("failed resolving current_dir for sidecar_ref_path")?
+            .join(out_sidecar_safetensors)
     };
     binding_rcpt.sidecar_rel_path = sidecar_ref_path.to_string_lossy().into_owned();
 
+    ensure!(
+        !pos_rows.is_empty() && pos_rows.len() == neg_rows.len(),
+        "wsm harvest found no distinct pre-decision (positive, negative) activation pairs across {roots} root(s)"
+    );
     let mut readout = vec![0.0_f64; d];
-    if !pos_rows.is_empty() && pos_rows.len() == neg_rows.len() {
-        let inv_n = 1.0 / (pos_rows.len() as f64);
-        for (pr, nr) in pos_rows.iter().zip(neg_rows.iter()) {
-            for (dst, (&p_i, &n_i)) in readout.iter_mut().zip(pr.iter().zip(nr.iter())) {
-                *dst += (p_i - n_i) * inv_n;
-            }
+    let inv_n = 1.0 / (pos_rows.len() as f64);
+    for (pr, nr) in pos_rows.iter().zip(neg_rows.iter()) {
+        for (dst, (&p_i, &n_i)) in readout.iter_mut().zip(pr.iter().zip(nr.iter())) {
+            *dst += (p_i - n_i) * inv_n;
         }
     }
     let norm_r = readout.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if norm_r > 1e-12 {
-        for v in &mut readout {
-            *v /= norm_r;
-        }
-    } else if !readout.is_empty() {
-        readout[0] = 1.0;
+    ensure!(
+        norm_r > 1e-12 && norm_r.is_finite(),
+        "wsm harvest produced degenerate zero/near-zero pre-decision readout vector (norm={norm_r:.3e})"
+    );
+    for v in &mut readout {
+        *v /= norm_r;
     }
 
     let has_post_midpoints = sibling_pairs
         .iter()
         .any(|p| p.post_divergence_pos_mean.is_some() && p.post_divergence_neg_mean.is_some());
-    let topo = build_harvest_topology_witness(model, &resolved_family, inspect_layer, worker);
+    let topo = build_harvest_topology_witness(
+        effective_ckpt_dir.as_deref(),
+        &resolved_family,
+        inspect_layer,
+        worker,
+    );
     let mut domain_meta = BTreeMap::new();
     domain_meta.insert("total_roots".to_string(), roots.to_string());
     domain_meta.insert("lanes_per_root".to_string(), lanes.to_string());
@@ -1697,48 +1991,51 @@ pub fn run_wsm_harvest_with_worker(
         .map(|mh| mh.intermediate_size)
         .filter(|&m| m > 0)
         .or_else(|| {
-            let cfg_bytes = fs::read(Path::new(model).join("config.json")).ok()?;
-            let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes).ok()?;
-            cfg_val
-                .get("intermediate_size")
-                .and_then(serde_json::Value::as_u64)
-                .map(|v| v as usize)
+            let ckpt_dir = effective_ckpt_dir.as_deref()?;
+            Qwen35CheckpointConfig::from_checkpoint_dir(ckpt_dir)
+                .ok()
+                .map(|c| c.base_intermediate_size)
                 .filter(|&m| m > 0)
+                .or_else(|| {
+                    let cfg_bytes = fs::read(ckpt_dir.join("config.json")).ok()?;
+                    let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes).ok()?;
+                    cfg_val
+                        .get("intermediate_size")
+                        .or_else(|| {
+                            cfg_val
+                                .get("text_config")
+                                .and_then(|tc| tc.get("intermediate_size"))
+                        })
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|v| v as usize)
+                        .filter(|&m| m > 0)
+                })
         });
 
     let all_pre_distinct = !sibling_pairs.is_empty()
-        && sibling_pairs.iter().all(|p| {
-            match (&p.pre_divergence_pos_row, &p.pre_divergence_neg_row) {
-                (Some(a), Some(b)) if a.len() == b.len() => {
-                    a.iter()
-                        .zip(b.iter())
-                        .map(|(x, y)| (x - y).powi(2))
-                        .sum::<f64>()
-                        .sqrt()
-                        > 1e-6
-                }
+        && sibling_pairs
+            .iter()
+            .all(|p| match (&p.pre_divergence_pos_row, &p.pre_divergence_neg_row) {
+                (Some(a), Some(b)) => rows_l2_distinct(a, b),
                 _ => false,
-            }
-        });
+            });
 
     let spec = CategoryV2CompileInputSpec {
         lowered_circuit_plan_v2: Some(plan),
         sidecar_bindings: vec![binding_rcpt.clone()],
         model_family: Some(resolved_family),
+        checkpoint_revision,
         base_intermediate_size: base_inter,
         widened_slots: Some(1),
         activations_safetensors: Some(sidecar_ref_path),
         activations_safetensors_sha256: Some(binding_rcpt.raw_safetensors_sha256.clone()),
         activations_logical_sha256: Some(binding_rcpt.logical_capture_sha256.clone()),
-        use_strict_pre_divergence_cursors: all_pre_distinct && pos_rows.is_empty(),
+        use_strict_pre_divergence_cursors: all_pre_distinct,
         sibling_cov_gamma: if has_post_midpoints { 1.0 } else { 0.0 },
-        sibling_pairs: if has_post_midpoints || pos_rows.is_empty() {
-            sibling_pairs.clone()
-        } else {
-            Vec::new()
-        },
+        sibling_pairs: sibling_pairs.clone(),
         target_layer: Some(inspect_layer),
         target_readout_vector: readout,
+        norm_weight: inline_norm_weight,
         write_scale: 0.25,
         rmsnorm_convention: Some(topo.rmsnorm_convention),
         ..Default::default()
@@ -1768,7 +2065,7 @@ pub fn run_wsm_harvest_with_worker(
             }
         }
     }
-    if has_post_midpoints || pos_rows.is_empty() {
+    if !sibling_pairs.is_empty() {
         spec_doc["sibling_pairs"] = pairs_json;
     } else {
         spec_doc["harvested_sibling_pairs"] = pairs_json;
