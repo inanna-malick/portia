@@ -817,11 +817,7 @@ fn run_cue_cmd_with_executor(
     let mut neutral_cue_censored = 0usize;
     let mut skipped_equal_route_twins = 0usize;
 
-    let max_attempts = roots.saturating_mul(DiscourseTwinRecipe::ALL.len() + 2);
-    let mut idx = 0usize;
-    while completed_roots_set.len() < roots && idx < max_attempts {
-        let cur_idx = idx;
-        idx += 1;
+    for cur_idx in 0..roots {
         let root_id = LatentRootId::new(
             CategoryPartition::InternalDev,
             CategoryDomainKind::Discourse,
@@ -830,6 +826,7 @@ fn run_cue_cmd_with_executor(
         );
         let recipe = DiscourseTwinRecipe::ALL[cur_idx % DiscourseTwinRecipe::ALL.len()];
         let pair = generate_discourse_twin_pair(root_id, recipe);
+        completed_roots_set.insert(pair.pair_id.clone());
         if !pair.supports_label_permutation() {
             skipped_equal_route_twins += 1;
             continue;
@@ -838,7 +835,6 @@ fn run_cue_cmd_with_executor(
             skipped_equal_route_twins += 1;
             continue;
         };
-        completed_roots_set.insert(pair.pair_id.clone());
 
         for (is_left, world, base_tape) in [
             (true, &pair.left, &pair.left_tape),
@@ -1662,10 +1658,27 @@ pub fn run_wsm_harvest_with_worker(
         sidecar_bindings: vec![binding_rcpt.clone()],
     };
 
+    let base_inter = worker
+        .provenance
+        .measured_hello
+        .as_ref()
+        .map(|mh| mh.intermediate_size)
+        .filter(|&m| m > 0)
+        .or_else(|| {
+            let cfg_bytes = fs::read(Path::new(model).join("config.json")).ok()?;
+            let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes).ok()?;
+            cfg_val
+                .get("intermediate_size")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v as usize)
+                .filter(|&m| m > 0)
+        });
+
     let spec = CategoryV2CompileInputSpec {
         lowered_circuit_plan_v2: Some(plan),
         sidecar_bindings: vec![binding_rcpt.clone()],
         model_family: Some(resolved_family),
+        base_intermediate_size: base_inter,
         widened_slots: Some(1),
         activations_safetensors: Some(sidecar_ref_path),
         activations_safetensors_sha256: Some(binding_rcpt.raw_safetensors_sha256.clone()),
