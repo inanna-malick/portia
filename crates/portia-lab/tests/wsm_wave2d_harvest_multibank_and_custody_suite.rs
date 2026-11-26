@@ -1135,11 +1135,12 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
             silent_multibank_path.to_str().expect("utf-8"),
             "--num-prefixes",
             "16",
+            "--allow-fp16-dev",
             "--out-json",
             bf16_ok_json.to_str().expect("utf-8"),
         ])
         .output()
-        .expect("run bf16-gate qualified_bf16");
+        .expect("run bf16-gate diagnostic_unverified_bf16");
     assert!(
         bf16_ok.status.success(),
         "silent 2-bank bf16-gate failed:\nstdout:\n{}\nstderr:\n{}",
@@ -1153,7 +1154,7 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
     assert_eq!(bf16_rep["compute_dtype"].as_str(), Some("bfloat16"));
     assert_eq!(
         bf16_rep["qualification_tier"].as_str(),
-        Some("qualified_bf16")
+        Some("diagnostic_unverified_bf16")
     );
     let layers: Vec<u64> = bf16_rep["inspect_layers"]
         .as_array()

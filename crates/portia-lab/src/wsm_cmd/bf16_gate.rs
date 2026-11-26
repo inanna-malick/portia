@@ -4,27 +4,30 @@ use anyhow::{bail, ensure, Context, Result};
 use half::bf16;
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::export_safetensors::{
-    ExportSafetensorsReceipt, PORTIA_EXPORT_RECEIPT_SCHEMA_V1,
+    export_cartridge_to_safetensors_dir_with_receipt, export_zero_widen_checkpoint_with_family,
+    ExportSafetensorsOptions, ExportSafetensorsReceipt, PORTIA_EXPORT_RECEIPT_SCHEMA_V1,
 };
+use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::numerics::StateMatrix;
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_compiler::{
-    apply_partial_rope_in_place, effective_rmsnorm_scale, inspect_exact_safetensor_matrix_2d_shape,
-    load_downstream_swiglu_block_with_convention, load_exact_safetensor_f64,
-    load_exact_selective_bf16_rows, load_qwen_attention_layer, resolve_checkpoint_layout,
-    LayerAttentionKind, QueryLayout, Qwen35CheckpointConfig, Qwen35GatedDeltaNetLayer,
-    QwenAttentionLayerWeights, ResolvedCheckpointLayout,
+    apply_partial_rope_in_place, effective_rmsnorm_scale, find_latest_hf_snapshot,
+    inspect_exact_safetensor_matrix_2d_shape, load_downstream_swiglu_block_with_convention,
+    load_exact_safetensor_f64, load_exact_selective_bf16_rows, load_qwen_attention_layer,
+    resolve_checkpoint_layout, LayerAttentionKind, QueryLayout, Qwen35CheckpointConfig,
+    Qwen35GatedDeltaNetLayer, QwenAttentionLayerWeights, ResolvedCheckpointLayout,
 };
 use portia_core::bpe::QWEN3_IM_START;
-use portia_core::relay::protocol::InspectBf16ForwardRequest;
-use portia_core::{CartridgeBank, ComputeDtype, LayerIndex};
+use portia_core::relay::protocol::{InspectBf16ForwardReply, InspectBf16ForwardRequest};
+use portia_core::{CartridgeBank, LayerIndex};
 use portia_runtime::{StdioQwenWorkerClient, WorkerTransport};
 use safetensors::tensor::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
 pub const MIN_LIVE_BF16_SILENCE_PREFIXES: usize = 16;
 const DEFAULT_LIVE_SILENT_PREFIX_LEN: usize = 8;
@@ -516,7 +519,7 @@ fn eval_bf16_arm(
     ctrl_layout: &ResolvedCheckpointLayout,
     arm_dir: &Path,
     prefixes: &[Vec<usize>],
-) -> Result<Bf16PhysicalGateArmReceipt> {
+) -> Result<(Bf16PhysicalGateArmReceipt, f64)> {
     let arm_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(arm_dir)?;
     let arm_layout = resolve_checkpoint_layout(arm_dir, &arm_cfg)?;
     if arm_cfg.d_model != ctrl_cfg.d_model || arm_cfg.num_hidden_layers != ctrl_cfg.num_hidden_layers
@@ -715,23 +718,41 @@ fn eval_bf16_arm(
         1.0
     };
 
-    Ok(Bf16PhysicalGateArmReceipt {
-        arm_name: arm_name.to_owned(),
-        max_abs_logit_diff_vs_control,
-        argmax_match_fraction,
-        pos0_exact_zero_fraction,
-        max_protected_proj_frob,
-        restored_input_direct_delta_l2,
-        upstream_drift_mediated_l2,
-    })
+    let mut pos_cursor = 0usize;
+    let mut exact_prefix_sha_matches = 0usize;
+    for p_seq in prefixes {
+        let end = pos_cursor + p_seq.len();
+        if pos_max_diff[pos_cursor..end].iter().all(|&d| d == 0.0) {
+            exact_prefix_sha_matches += 1;
+        }
+        pos_cursor = end;
+    }
+    let exact_sha_match_fraction = if !prefixes.is_empty() {
+        (exact_prefix_sha_matches as f64) / (prefixes.len() as f64)
+    } else {
+        1.0
+    };
+
+    Ok((
+        Bf16PhysicalGateArmReceipt {
+            arm_name: arm_name.to_owned(),
+            max_abs_logit_diff_vs_control,
+            argmax_match_fraction,
+            pos0_exact_zero_fraction,
+            max_protected_proj_frob,
+            restored_input_direct_delta_l2,
+            upstream_drift_mediated_l2,
+        },
+        exact_sha_match_fraction,
+    ))
 }
 
-pub fn run_bf16_physical_gate(
+fn run_bf16_physical_gate_with_sha_fraction(
     stock_dir: &Path,
     zero_widen_dir: &Path,
     active_dir: &Path,
     sham_dir: Option<&Path>,
-) -> Result<Bf16PhysicalGateReport> {
+) -> Result<(Bf16PhysicalGateReport, f64)> {
     verify_optional_export_receipt(stock_dir, None)?;
     verify_optional_export_receipt(zero_widen_dir, Some("zero_widen"))?;
     verify_optional_export_receipt(active_dir, None)?;
@@ -748,7 +769,7 @@ pub fn run_bf16_physical_gate(
     let zw_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(zero_widen_dir)?;
     let zw_layout = resolve_checkpoint_layout(zero_widen_dir, &zw_cfg)?;
 
-    let zero_widen_vs_stock = eval_bf16_arm(
+    let (zero_widen_vs_stock, zw_sha_frac) = eval_bf16_arm(
         "zero_widen_vs_stock",
         stock_dir,
         &stock_cfg,
@@ -756,7 +777,7 @@ pub fn run_bf16_physical_gate(
         zero_widen_dir,
         &prefixes,
     )?;
-    let active_vs_zero_widen = eval_bf16_arm(
+    let (active_vs_zero_widen, active_sha_frac) = eval_bf16_arm(
         "active_vs_zero_widen",
         zero_widen_dir,
         &zw_cfg,
@@ -765,14 +786,17 @@ pub fn run_bf16_physical_gate(
         &prefixes,
     )?;
     let sham_vs_zero_widen = match sham_dir {
-        Some(sd) => Some(eval_bf16_arm(
-            "sham_vs_zero_widen",
-            zero_widen_dir,
-            &zw_cfg,
-            &zw_layout,
-            sd,
-            &prefixes,
-        )?),
+        Some(sd) => Some(
+            eval_bf16_arm(
+                "sham_vs_zero_widen",
+                zero_widen_dir,
+                &zw_cfg,
+                &zw_layout,
+                sd,
+                &prefixes,
+            )?
+            .0,
+        ),
         None => None,
     };
 
@@ -791,13 +815,26 @@ pub fn run_bf16_physical_gate(
             && s.max_protected_proj_frob <= PROTECTED_PROJ_FROB_TOL
     });
 
-    Ok(Bf16PhysicalGateReport {
-        prefixes_checked: prefixes.len(),
-        zero_widen_vs_stock,
-        active_vs_zero_widen,
-        sham_vs_zero_widen,
-        gate_holds: zw_ok && active_ok && sham_ok,
-    })
+    Ok((
+        Bf16PhysicalGateReport {
+            prefixes_checked: prefixes.len(),
+            zero_widen_vs_stock,
+            active_vs_zero_widen,
+            sham_vs_zero_widen,
+            gate_holds: zw_ok && active_ok && sham_ok,
+        },
+        active_sha_frac.min(zw_sha_frac),
+    ))
+}
+
+pub fn run_bf16_physical_gate(
+    stock_dir: &Path,
+    zero_widen_dir: &Path,
+    active_dir: &Path,
+    sham_dir: Option<&Path>,
+) -> Result<Bf16PhysicalGateReport> {
+    run_bf16_physical_gate_with_sha_fraction(stock_dir, zero_widen_dir, active_dir, sham_dir)
+        .map(|(rep, _)| rep)
 }
 
 /// Physical silence tolerances for [`run_live_worker_bf16_silence_gate`].
@@ -940,9 +977,50 @@ fn extract_native_replacement_layers(raw_doc: &serde_json::Value, path: &Path) -
     Ok(layers)
 }
 
-fn infer_manifest_layers_and_banks(
-    cartridge_path: &Path,
-) -> Result<(String, Vec<usize>, Vec<CartridgeBank>)> {
+struct ParsedGateManifest {
+    sha256: String,
+    raw_doc: serde_json::Value,
+    manifest: WireCartridgeManifestJson,
+    layers: Vec<usize>,
+    swept_banks: Vec<CartridgeBank>,
+    has_widened_mlp_slots: bool,
+    has_native_slot_replacements: bool,
+    has_vocab_patches: bool,
+    has_projected_dense_edits: bool,
+}
+
+impl ParsedGateManifest {
+    fn needs_static_physical_gate(&self) -> bool {
+        self.manifest.widened_slots == 0
+            || self.has_native_slot_replacements
+            || self.has_vocab_patches
+            || self.has_projected_dense_edits
+    }
+}
+
+fn extract_json_array_non_empty(raw_doc: &serde_json::Value, key: &str, path: &Path) -> Result<bool> {
+    let mut non_empty = false;
+    for candidate in [
+        raw_doc.get(key),
+        raw_doc.get("manifest").and_then(|m| m.get(key)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if candidate.is_null() {
+            continue;
+        }
+        let arr = candidate.as_array().ok_or_else(|| {
+            anyhow::anyhow!("`{key}` in {} must be a JSON array", path.display())
+        })?;
+        if !arr.is_empty() {
+            non_empty = true;
+        }
+    }
+    Ok(non_empty)
+}
+
+fn parse_gate_manifest(cartridge_path: &Path) -> Result<ParsedGateManifest> {
     let bytes = fs::read(cartridge_path)
         .with_context(|| format!("failed reading cartridge {}", cartridge_path.display()))?;
     let sha256 = hex::encode(Sha256::digest(&bytes));
@@ -957,6 +1035,10 @@ fn infer_manifest_layers_and_banks(
         layers.insert(lk.get());
     }
     let native_layers = extract_native_replacement_layers(&raw_doc, cartridge_path)?;
+    let has_native_slot_replacements =
+        extract_json_array_non_empty(&raw_doc, "native_slot_replacements", cartridge_path)?;
+    let has_projected_dense_edits =
+        extract_json_array_non_empty(&raw_doc, "projected_dense_edits", cartridge_path)?;
     layers.extend(native_layers.iter().copied());
 
     let mut has_explicit_base_bank = false;
@@ -973,17 +1055,36 @@ fn infer_manifest_layers_and_banks(
         }
     }
 
-    let has_base_edits = !manifest.permanent_static.is_empty()
-        || !native_layers.is_empty()
-        || !manifest.vocab_patches.is_empty()
-        || has_explicit_base_bank;
-    let mut target_banks = Vec::new();
-    if has_base_edits || named_banks.is_empty() {
-        target_banks.push(CartridgeBank::Base);
-    }
-    target_banks.extend(named_banks);
+    let has_vocab_patches = !manifest.vocab_patches.is_empty();
+    let has_widened_mlp_slots = manifest.widened_slots > 0
+        && (manifest.permanent_static.values().any(|v| !v.is_empty())
+            || manifest
+                .banks
+                .values()
+                .any(|m| m.values().any(|v| !v.is_empty())));
 
-    Ok((sha256, layers.into_iter().collect(), target_banks))
+    let has_base_edits = !manifest.permanent_static.is_empty()
+        || has_native_slot_replacements
+        || has_vocab_patches
+        || has_projected_dense_edits
+        || has_explicit_base_bank;
+    let mut swept_banks = Vec::new();
+    if has_base_edits || named_banks.is_empty() {
+        swept_banks.push(CartridgeBank::Base);
+    }
+    swept_banks.extend(named_banks);
+
+    Ok(ParsedGateManifest {
+        sha256,
+        raw_doc,
+        manifest,
+        layers: layers.into_iter().collect(),
+        swept_banks,
+        has_widened_mlp_slots,
+        has_native_slot_replacements,
+        has_vocab_patches,
+        has_projected_dense_edits,
+    })
 }
 
 fn normalize_worker_compute_dtype(raw: &str) -> String {
@@ -992,6 +1093,80 @@ fn normalize_worker_compute_dtype(raw: &str) -> String {
         "float16" | "torch.float16" | "fp16" | "half" | "torch.half" => "float16".to_string(),
         "float32" | "torch.float32" | "fp32" | "float" => "float32".to_string(),
         other => other.to_string(),
+    }
+}
+
+struct ReplyDtypeAccumulator {
+    saw_reply: bool,
+    any_missing_dtype: bool,
+    consistent_dtype: Option<String>,
+    dtype_conflict: bool,
+    all_native_true: bool,
+    any_native_false: bool,
+}
+
+impl ReplyDtypeAccumulator {
+    const fn new() -> Self {
+        Self {
+            saw_reply: false,
+            any_missing_dtype: false,
+            consistent_dtype: None,
+            dtype_conflict: false,
+            all_native_true: true,
+            any_native_false: false,
+        }
+    }
+
+    fn observe(&mut self, reply: &InspectBf16ForwardReply) {
+        self.saw_reply = true;
+        match reply
+            .compute_dtype
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_dt) => {
+                let norm = normalize_worker_compute_dtype(raw_dt);
+                match &self.consistent_dtype {
+                    None => self.consistent_dtype = Some(norm),
+                    Some(prev) if prev != &norm => self.dtype_conflict = true,
+                    Some(_) => {}
+                }
+            }
+            None => {
+                self.any_missing_dtype = true;
+            }
+        }
+        match reply.native_bf16_supported {
+            Some(true) => {}
+            Some(false) => {
+                self.all_native_true = false;
+                self.any_native_false = true;
+            }
+            None => {
+                self.all_native_true = false;
+            }
+        }
+    }
+
+    fn finish(&self) -> (Option<String>, Option<bool>) {
+        let eff_dtype = if !self.saw_reply || self.any_missing_dtype {
+            None
+        } else if self.dtype_conflict {
+            Some("inconsistent_dtype".to_string())
+        } else {
+            self.consistent_dtype.clone()
+        };
+        let eff_native = if !self.saw_reply {
+            None
+        } else if self.any_native_false {
+            Some(false)
+        } else if self.all_native_true {
+            Some(true)
+        } else {
+            None
+        };
+        (eff_dtype, eff_native)
     }
 }
 
@@ -1005,9 +1180,11 @@ fn classify_dtype_qualification(
     };
     match compute_dtype {
         "bfloat16" => match observed_native_bf16 {
+            Some(true) => (true, "qualified_bf16".to_string()),
+            None if allow_fp16_dev => (true, "diagnostic_unverified_bf16".to_string()),
+            None => (false, "unqualified_unverified_bf16".to_string()),
             Some(false) if allow_fp16_dev => (true, "diagnostic_emulated_bf16".to_string()),
             Some(false) => (false, "unqualified_emulated_bf16".to_string()),
-            Some(true) | None => (true, "qualified_bf16".to_string()),
         },
         "float16" if allow_fp16_dev => (true, "diagnostic_fp16".to_string()),
         "float16" => (false, "unqualified_fp16".to_string()),
@@ -1022,14 +1199,31 @@ fn sidecar_bf16_max_abs_diff(path_a: &Path, path_b: &Path, tensor_name: &str) ->
     let st_b = SafeTensors::deserialize(&bytes_b).ok()?;
     let ta = st_a.tensor(tensor_name).ok()?;
     let tb = st_b.tensor(tensor_name).ok()?;
-    if ta.dtype() != Dtype::BF16 || tb.dtype() != Dtype::BF16 || ta.shape() != tb.shape() {
+    if ta.dtype() != Dtype::BF16
+        || tb.dtype() != Dtype::BF16
+        || ta.shape() != tb.shape()
+        || ta.shape().len() != 2
+        || ta.shape()[0] == 0
+        || ta.shape()[1] == 0
+    {
+        return None;
+    }
+    let expected_bytes = ta.shape()[0].checked_mul(ta.shape()[1])?.checked_mul(2)?;
+    if ta.data().len() != expected_bytes || tb.data().len() != expected_bytes {
         return None;
     }
     let mut max_diff = 0.0_f64;
     for (ca, cb) in ta.data().chunks_exact(2).zip(tb.data().chunks_exact(2)) {
         let va = bf16::from_le_bytes([ca[0], ca[1]]).to_f64();
         let vb = bf16::from_le_bytes([cb[0], cb[1]]).to_f64();
-        max_diff = max_diff.max((va - vb).abs());
+        if !va.is_finite() || !vb.is_finite() {
+            return None;
+        }
+        let diff = (va - vb).abs();
+        if !diff.is_finite() {
+            return None;
+        }
+        max_diff = max_diff.max(diff);
     }
     Some(max_diff)
 }
@@ -1045,11 +1239,17 @@ fn sidecar_bf16_max_row_l2_diff(path_a: &Path, path_b: &Path, tensor_name: &str)
         || tb.dtype() != Dtype::BF16
         || ta.shape() != tb.shape()
         || ta.shape().len() != 2
+        || ta.shape()[0] == 0
+        || ta.shape()[1] == 0
     {
         return None;
     }
-    let cols = ta.shape()[1].max(1);
-    let row_bytes = cols * 2;
+    let cols = ta.shape()[1];
+    let row_bytes = cols.checked_mul(2)?;
+    let expected_bytes = ta.shape()[0].checked_mul(row_bytes)?;
+    if ta.data().len() != expected_bytes || tb.data().len() != expected_bytes {
+        return None;
+    }
     let mut max_l2 = 0.0_f64;
     for (ra, rb) in ta
         .data()
@@ -1058,13 +1258,191 @@ fn sidecar_bf16_max_row_l2_diff(path_a: &Path, path_b: &Path, tensor_name: &str)
     {
         let mut sum_sq = 0.0_f64;
         for (ca, cb) in ra.chunks_exact(2).zip(rb.chunks_exact(2)) {
-            let d = bf16::from_le_bytes([ca[0], ca[1]]).to_f64()
-                - bf16::from_le_bytes([cb[0], cb[1]]).to_f64();
+            let va = bf16::from_le_bytes([ca[0], ca[1]]).to_f64();
+            let vb = bf16::from_le_bytes([cb[0], cb[1]]).to_f64();
+            if !va.is_finite() || !vb.is_finite() {
+                return None;
+            }
+            let d = va - vb;
             sum_sq += d * d;
         }
-        max_l2 = max_l2.max(sum_sq.sqrt());
+        let row_l2 = sum_sq.sqrt();
+        if !row_l2.is_finite() {
+            return None;
+        }
+        max_l2 = max_l2.max(row_l2);
     }
     Some(max_l2)
+}
+
+fn verified_optional_mlp_input_row_l2_diff(
+    stock_sidecar: &Path,
+    active_sidecar: &Path,
+    tensor_name: &str,
+) -> Result<Option<f64>> {
+    let bytes_a = fs::read(stock_sidecar)
+        .with_context(|| format!("failed reading stock sidecar {}", stock_sidecar.display()))?;
+    let bytes_b = fs::read(active_sidecar)
+        .with_context(|| format!("failed reading active sidecar {}", active_sidecar.display()))?;
+    let st_a = SafeTensors::deserialize(&bytes_a)
+        .map_err(|e| anyhow::anyhow!("corrupt stock sidecar {}: {e}", stock_sidecar.display()))?;
+    let st_b = SafeTensors::deserialize(&bytes_b)
+        .map_err(|e| anyhow::anyhow!("corrupt active sidecar {}: {e}", active_sidecar.display()))?;
+    let has_a = st_a.names().contains(&tensor_name);
+    let has_b = st_b.names().contains(&tensor_name);
+    if !has_a && !has_b {
+        return Ok(None);
+    }
+    let l2 = sidecar_bf16_max_row_l2_diff(stock_sidecar, active_sidecar, tensor_name).ok_or_else(
+        || {
+            anyhow::anyhow!(
+                "invalid, shape-mismatched, or non-finite `{tensor_name}` bf16 tensor between {} and {}",
+                stock_sidecar.display(),
+                active_sidecar.display()
+            )
+        },
+    )?;
+    Ok(Some(l2))
+}
+
+fn resolve_bf16_gate_checkpoint_dir(
+    worker: &StdioQwenWorkerClient,
+    model_hint: Option<&str>,
+    manifest: &WireCartridgeManifestJson,
+) -> Result<PathBuf> {
+    if let Some(raw_resolved) = worker
+        .provenance
+        .resolved_model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(raw_resolved);
+        ensure!(
+            p.join("config.json").is_file(),
+            "worker resolved_model_path {} is missing config.json",
+            p.display()
+        );
+        return Ok(p);
+    }
+    for cand in [model_hint, Some(worker.provenance.requested_model.as_str())]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = Path::new(cand);
+        if p.join("config.json").is_file() {
+            return Ok(p.to_path_buf());
+        }
+        if let Some(snap) = find_latest_hf_snapshot(cand) {
+            return Ok(snap);
+        }
+    }
+    if let Ok(Some(fam)) = manifest.model_family() {
+        if let Some(snap) = find_latest_hf_snapshot(fam) {
+            return Ok(snap);
+        }
+    }
+    bail!("bf16-gate requires a resolvable local checkpoint directory (`config.json` + `.safetensors`) to physically verify static/native/vocab cartridge edits")
+}
+
+fn run_static_export_physical_gate_for_manifest(
+    stock_ckpt_dir: &Path,
+    cartridge_path: &Path,
+    parsed: &ParsedGateManifest,
+    model_family_hint: Option<&str>,
+) -> Result<(Bf16PhysicalGateReport, f64)> {
+    let export_tmp = tempfile::tempdir().context("failed creating bf16 physical export tempdir")?;
+    let zw_dir = export_tmp.path().join("zero_widen_ref");
+    let active_dir = export_tmp.path().join("active_static_export");
+
+    let zw_slots = NonZeroUsize::new(parsed.manifest.widened_slots.max(1)).expect("non-zero");
+    export_zero_widen_checkpoint_with_family(
+        stock_ckpt_dir,
+        &zw_dir,
+        zw_slots,
+        true,
+        model_family_hint,
+    )
+    .with_context(|| {
+        format!(
+            "failed exporting zero-widen reference checkpoint from {}",
+            stock_ckpt_dir.display()
+        )
+    })?;
+
+    let effective_cart_json = if parsed.has_widened_mlp_slots && parsed.has_native_slot_replacements
+    {
+        // Dynamic widened MLP slots are verified on the live worker; isolate the non-widened
+        // native/vocab/projected-dense slice so `NativeSlotReplace` export can verify it cleanly.
+        let mut base_obj = parsed
+            .raw_doc
+            .get("manifest")
+            .unwrap_or(&parsed.raw_doc)
+            .clone();
+        let obj = base_obj.as_object_mut().ok_or_else(|| {
+            anyhow::anyhow!("cartridge manifest in {} must be a JSON object", cartridge_path.display())
+        })?;
+        obj.insert("widened_slots".to_string(), serde_json::json!(0));
+        obj.insert("banks".to_string(), serde_json::json!({}));
+        obj.insert("permanent_static".to_string(), serde_json::json!({}));
+        for top_key in ["native_slot_replacements", "projected_dense_edits"] {
+            if !obj.contains_key(top_key) {
+                if let Some(v) = parsed.raw_doc.get(top_key) {
+                    obj.insert(top_key.to_string(), v.clone());
+                }
+            }
+        }
+        let slice_path = export_tmp.path().join("static_native_vocab_slice.json");
+        fs::write(&slice_path, serde_json::to_vec(&base_obj)?)
+            .context("failed writing static native/vocab slice cartridge JSON")?;
+        slice_path
+    } else if parsed.raw_doc.get("manifest").is_some() {
+        let mut base_obj = parsed.raw_doc["manifest"].clone();
+        if let Some(obj) = base_obj.as_object_mut() {
+            for top_key in ["native_slot_replacements", "projected_dense_edits"] {
+                if !obj.contains_key(top_key) {
+                    if let Some(v) = parsed.raw_doc.get(top_key) {
+                        obj.insert(top_key.to_string(), v.clone());
+                    }
+                }
+            }
+        }
+        let unwrapped_path = export_tmp.path().join("unwrapped_manifest.json");
+        fs::write(&unwrapped_path, serde_json::to_vec(&base_obj)?)
+            .context("failed writing unwrapped cartridge JSON")?;
+        unwrapped_path
+    } else {
+        cartridge_path.to_path_buf()
+    };
+
+    let export_opts = ExportSafetensorsOptions {
+        static_only: true,
+        launch_options: WorkerLaunchOptions {
+            model_family: model_family_hint.map(str::to_owned),
+            allow_cartridge_model_mismatch: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    export_cartridge_to_safetensors_dir_with_receipt(
+        stock_ckpt_dir,
+        &effective_cart_json,
+        &active_dir,
+        &[],
+        true,
+        &export_opts,
+    )
+    .with_context(|| {
+        format!(
+            "failed exporting static/native/vocab cartridge {} onto {}",
+            cartridge_path.display(),
+            stock_ckpt_dir.display()
+        )
+    })?;
+
+    run_bf16_physical_gate_with_sha_fraction(stock_ckpt_dir, &zw_dir, &active_dir, None)
 }
 
 /// Run the live-worker `bf16` silent-prefix & restored-input (`record_sidecar_out` ->
@@ -1098,6 +1476,29 @@ pub fn run_live_worker_bf16_silence_gate_with_options(
     thresholds: &Bf16SilenceGateThresholds,
     allow_fp16_dev: bool,
 ) -> Result<Bf16SilenceGateReport> {
+    run_live_worker_bf16_silence_gate_with_model_and_options(
+        worker,
+        cartridge_path,
+        inspect_layers,
+        prefix_token_batches,
+        thresholds,
+        allow_fp16_dev,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
+    worker: &mut StdioQwenWorkerClient,
+    cartridge_path: &Path,
+    inspect_layers: &[usize],
+    prefix_token_batches: &[Vec<u32>],
+    thresholds: &Bf16SilenceGateThresholds,
+    allow_fp16_dev: bool,
+    model_hint: Option<&str>,
+    model_family_hint: Option<&str>,
+) -> Result<Bf16SilenceGateReport> {
     ensure!(
         prefix_token_batches.len() >= MIN_LIVE_BF16_SILENCE_PREFIXES,
         "run_live_worker_bf16_silence_gate requires >= {} background token prefixes, got {}",
@@ -1109,25 +1510,17 @@ pub fn run_live_worker_bf16_silence_gate_with_options(
         "run_live_worker_bf16_silence_gate requires non-empty token prefix batches"
     );
 
-    let (cartridge_sha256, manifest_layers, swept_banks) =
-        infer_manifest_layers_and_banks(cartridge_path)?;
-    let mut layer_union: BTreeSet<usize> = manifest_layers.into_iter().collect();
+    let parsed = parse_gate_manifest(cartridge_path)?;
+    let cartridge_sha256 = parsed.sha256.clone();
+    let swept_banks = parsed.swept_banks.clone();
+    let mut layer_union: BTreeSet<usize> = parsed.layers.iter().copied().collect();
     layer_union.extend(inspect_layers.iter().copied());
     if layer_union.is_empty() {
         layer_union.insert(0);
     }
     let effective_layers: Vec<usize> = layer_union.into_iter().collect();
 
-    let mut observed_dtype: Option<String> = worker
-        .provenance
-        .measured_hello
-        .as_ref()
-        .map(|mh| match mh.compute_dtype {
-            ComputeDtype::Bfloat16 => "bfloat16".to_string(),
-            ComputeDtype::Float16 => "float16".to_string(),
-            ComputeDtype::Float32 => "float32".to_string(),
-        });
-    let mut observed_native_bf16: Option<bool> = None;
+    let mut dtype_acc = ReplyDtypeAccumulator::new();
 
     let initial_pid = worker.worker_pid();
     let stock_reload = worker
@@ -1163,38 +1556,40 @@ pub fn run_live_worker_bf16_silence_gate_with_options(
             },
         )
         .with_context(|| format!("stock inspect_bf16_forward failed on prefix {idx}"))?;
-        if let Some(ref dt) = reply.compute_dtype {
-            if !dt.trim().is_empty() {
-                observed_dtype = Some(normalize_worker_compute_dtype(dt));
-            }
-        }
-        if let Some(nat) = reply.native_bf16_supported {
-            observed_native_bf16 = Some(observed_native_bf16.map_or(nat, |prev| prev && nat));
-        }
+        dtype_acc.observe(&reply);
+        ensure!(
+            sidecar_path.is_file(),
+            "stock inspect_bf16_forward did not emit required sidecar file {} on prefix {idx}",
+            sidecar_path.display()
+        );
+        let _ = sidecar_bf16_max_abs_diff(&sidecar_path, &sidecar_path, "logits").ok_or_else(
+            || {
+                anyhow::anyhow!(
+                    "stock bf16 `logits` sidecar {} is invalid, non-2D, or contains non-finite values on prefix {idx}",
+                    sidecar_path.display()
+                )
+            },
+        )?;
         for &layer in &effective_layers {
             let lk = LayerIndex::new(layer);
+            let stock_l = reply.layers.get(&lk).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "stock inspect_bf16_forward reply missing required edited/inspected layer {layer} on prefix {idx}"
+                )
+            })?;
             ensure!(
-                reply.layers.contains_key(&lk),
-                "stock inspect_bf16_forward reply missing required edited/inspected layer {layer} on prefix {idx}"
+                stock_l.down_write_l2.is_finite() && stock_l.exact_zero_fraction.is_finite(),
+                "non-finite stock layer inspection telemetry at layer {layer} on prefix {idx}"
             );
+            let _ = verified_optional_mlp_input_row_l2_diff(
+                &sidecar_path,
+                &sidecar_path,
+                &format!("mlp_input.{layer}"),
+            )?;
         }
         stock_replies.push(reply);
         stock_sidecars.push(sidecar_path);
     }
-
-    let active_reload = worker
-        .reload_cartridge_in_place(Some(cartridge_path), Some(&cartridge_sha256))
-        .with_context(|| {
-            format!(
-                "failed mounting cartridge {} in place",
-                cartridge_path.display()
-            )
-        })?;
-    ensure!(
-        active_reload.worker_pid == initial_pid,
-        "worker PID changed during cartridge in-place reload: expected {initial_pid}, got {}",
-        active_reload.worker_pid
-    );
 
     let new_layer_map = || -> BTreeMap<usize, Bf16SilenceLayerSummary> {
         effective_layers
@@ -1227,203 +1622,326 @@ pub fn run_live_worker_bf16_silence_gate_with_options(
     let mut all_banks_hold = true;
     let mut per_bank = Vec::with_capacity(swept_banks.len());
 
-    let n_f64 = prefix_token_batches.len() as f64;
-    for (bank_ord, &bank) in swept_banks.iter().enumerate() {
-        let mut bank_layer_acc = new_layer_map();
-        let mut bank_direct_l2 = 0.0_f64;
-        let mut bank_e2e_l2 = 0.0_f64;
-        let mut bank_drift_l2 = 0.0_f64;
-        let mut bank_logit_diff = 0.0_f64;
-        let mut bank_argmax_matches = 0usize;
-        let mut bank_sha_matches = 0usize;
-
-        for (idx, batch) in prefix_token_batches.iter().enumerate() {
-            let stock_reply = &stock_replies[idx];
-            let stock_sidecar = &stock_sidecars[idx];
-            let active_sidecar = sidecar_tmp
-                .path()
-                .join(format!("active_b{bank_ord:02}_p{idx:04}.safetensors"));
-
-            let restored_reply = WorkerTransport::inspect_bf16_forward(
-                worker,
-                InspectBf16ForwardRequest {
-                    token_ids: batch.clone(),
-                    inspect_layers: effective_layers.clone(),
-                    bank,
-                    restore_layer_inputs: BTreeMap::new(),
-                    restore_sidecar_path: Some(stock_sidecar.clone()),
-                    record_sidecar_out: None,
-                    return_layer_inputs_inline: false,
-                    top_k_logits: 16,
-                },
-            )
+    if parsed.has_widened_mlp_slots {
+        let active_reload = worker
+            .reload_cartridge_in_place(Some(cartridge_path), Some(&cartridge_sha256))
             .with_context(|| {
                 format!(
-                    "restored-input inspect_bf16_forward failed on bank {} prefix {idx}",
-                    bank.wire_key()
+                    "failed mounting cartridge {} in place",
+                    cartridge_path.display()
                 )
             })?;
-            if let Some(ref dt) = restored_reply.compute_dtype {
-                if !dt.trim().is_empty() {
-                    observed_dtype = Some(normalize_worker_compute_dtype(dt));
-                }
-            }
-            if let Some(nat) = restored_reply.native_bf16_supported {
-                observed_native_bf16 = Some(observed_native_bf16.map_or(nat, |prev| prev && nat));
-            }
+        ensure!(
+            active_reload.worker_pid == initial_pid,
+            "worker PID changed during cartridge in-place reload: expected {initial_pid}, got {}",
+            active_reload.worker_pid
+        );
 
-            let active_reply = WorkerTransport::inspect_bf16_forward(
-                worker,
-                InspectBf16ForwardRequest {
-                    token_ids: batch.clone(),
-                    inspect_layers: effective_layers.clone(),
-                    bank,
-                    restore_layer_inputs: BTreeMap::new(),
-                    restore_sidecar_path: None,
-                    record_sidecar_out: Some(active_sidecar.clone()),
-                    return_layer_inputs_inline: false,
-                    top_k_logits: 16,
-                },
-            )
-            .with_context(|| {
-                format!(
-                    "active inspect_bf16_forward failed on bank {} prefix {idx}",
-                    bank.wire_key()
+        let n_f64 = prefix_token_batches.len() as f64;
+        for (bank_ord, &bank) in swept_banks.iter().enumerate() {
+            let mut bank_layer_acc = new_layer_map();
+            let mut bank_direct_l2 = 0.0_f64;
+            let mut bank_e2e_l2 = 0.0_f64;
+            let mut bank_drift_l2 = 0.0_f64;
+            let mut bank_logit_diff = 0.0_f64;
+            let mut bank_argmax_matches = 0usize;
+            let mut bank_sha_matches = 0usize;
+
+            for (idx, batch) in prefix_token_batches.iter().enumerate() {
+                let stock_reply = &stock_replies[idx];
+                let stock_sidecar = &stock_sidecars[idx];
+                let active_sidecar = sidecar_tmp
+                    .path()
+                    .join(format!("active_b{bank_ord:02}_p{idx:04}.safetensors"));
+
+                let restored_reply = WorkerTransport::inspect_bf16_forward(
+                    worker,
+                    InspectBf16ForwardRequest {
+                        token_ids: batch.clone(),
+                        inspect_layers: effective_layers.clone(),
+                        bank,
+                        restore_layer_inputs: BTreeMap::new(),
+                        restore_sidecar_path: Some(stock_sidecar.clone()),
+                        record_sidecar_out: None,
+                        return_layer_inputs_inline: false,
+                        top_k_logits: 16,
+                    },
                 )
-            })?;
-            if let Some(ref dt) = active_reply.compute_dtype {
-                if !dt.trim().is_empty() {
-                    observed_dtype = Some(normalize_worker_compute_dtype(dt));
+                .with_context(|| {
+                    format!(
+                        "restored-input inspect_bf16_forward failed on bank {} prefix {idx}",
+                        bank.wire_key()
+                    )
+                })?;
+                dtype_acc.observe(&restored_reply);
+
+                let active_reply = WorkerTransport::inspect_bf16_forward(
+                    worker,
+                    InspectBf16ForwardRequest {
+                        token_ids: batch.clone(),
+                        inspect_layers: effective_layers.clone(),
+                        bank,
+                        restore_layer_inputs: BTreeMap::new(),
+                        restore_sidecar_path: None,
+                        record_sidecar_out: Some(active_sidecar.clone()),
+                        return_layer_inputs_inline: false,
+                        top_k_logits: 16,
+                    },
+                )
+                .with_context(|| {
+                    format!(
+                        "active inspect_bf16_forward failed on bank {} prefix {idx}",
+                        bank.wire_key()
+                    )
+                })?;
+                dtype_acc.observe(&active_reply);
+
+                ensure!(
+                    stock_sidecar.is_file() && active_sidecar.is_file(),
+                    "missing required bf16 sidecar file(s) on bank {} prefix {idx}: stock={} (is_file={}), active={} (is_file={})",
+                    bank.wire_key(),
+                    stock_sidecar.display(),
+                    stock_sidecar.is_file(),
+                    active_sidecar.display(),
+                    active_sidecar.is_file()
+                );
+
+                if active_reply.argmax_token_id == stock_reply.argmax_token_id {
+                    bank_argmax_matches += 1;
                 }
-            }
-            if let Some(nat) = active_reply.native_bf16_supported {
-                observed_native_bf16 = Some(observed_native_bf16.map_or(nat, |prev| prev && nat));
-            }
+                if !stock_reply.full_logits_sha256.is_empty()
+                    && active_reply.full_logits_sha256 == stock_reply.full_logits_sha256
+                {
+                    bank_sha_matches += 1;
+                }
 
-            if active_reply.argmax_token_id == stock_reply.argmax_token_id {
-                bank_argmax_matches += 1;
-            }
-            if !stock_reply.full_logits_sha256.is_empty()
-                && active_reply.full_logits_sha256 == stock_reply.full_logits_sha256
-            {
-                bank_sha_matches += 1;
-            }
+                let prefix_logit_diff =
+                    sidecar_bf16_max_abs_diff(stock_sidecar, &active_sidecar, "logits")
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "failed computing exact finite 2D `[seq, vocab]` bf16 `logits` max_abs_diff between sidecars {} and {} on bank {} prefix {idx}",
+                                stock_sidecar.display(),
+                                active_sidecar.display(),
+                                bank.wire_key()
+                            )
+                        })?;
+                bank_logit_diff = bank_logit_diff.max(prefix_logit_diff);
 
-            let prefix_logit_diff = if stock_sidecar.exists() || active_sidecar.exists() {
-                sidecar_bf16_max_abs_diff(stock_sidecar, &active_sidecar, "logits").ok_or_else(
-                    || {
+                for &layer in &effective_layers {
+                    let lk = LayerIndex::new(layer);
+                    let stock_l = stock_reply.layers.get(&lk).ok_or_else(|| {
                         anyhow::anyhow!(
-                            "failed computing exact bf16 `logits` max_abs_diff between sidecars {} and {} on bank {} prefix {idx}",
-                            stock_sidecar.display(),
-                            active_sidecar.display(),
+                            "stock inspect_bf16_forward reply missing required layer {layer} on prefix {idx}"
+                        )
+                    })?;
+                    let restored_l = restored_reply.layers.get(&lk).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "restored inspect_bf16_forward reply missing required layer {layer} on bank {} prefix {idx}",
                             bank.wire_key()
                         )
-                    },
-                )?
-            } else {
-                let mut diff = (active_reply.full_logits_linf - stock_reply.full_logits_linf).abs();
-                for st_top in &stock_reply.next_token_top_logits {
-                    if let Some(ac_top) = active_reply
-                        .next_token_top_logits
-                        .iter()
-                        .find(|t| t.token_id == st_top.token_id)
-                    {
-                        diff = diff.max((ac_top.logit - st_top.logit).abs());
-                    }
-                }
-                diff
-            };
-            bank_logit_diff = bank_logit_diff.max(prefix_logit_diff);
-
-            for &layer in &effective_layers {
-                let lk = LayerIndex::new(layer);
-                let stock_l = stock_reply.layers.get(&lk).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "stock inspect_bf16_forward reply missing required layer {layer} on prefix {idx}"
-                    )
-                })?;
-                let restored_l = restored_reply.layers.get(&lk).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "restored inspect_bf16_forward reply missing required layer {layer} on bank {} prefix {idx}",
+                    })?;
+                    let active_l = active_reply.layers.get(&lk).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "active inspect_bf16_forward reply missing required layer {layer} on bank {} prefix {idx}",
+                            bank.wire_key()
+                        )
+                    })?;
+                    ensure!(
+                        restored_l.down_write_l2.is_finite()
+                            && active_l.down_write_l2.is_finite()
+                            && active_l.exact_zero_fraction.is_finite()
+                            && restored_l
+                                .appended_slot_down_write_l2
+                                .is_none_or(f64::is_finite)
+                            && active_l
+                                .appended_slot_down_write_l2
+                                .is_none_or(f64::is_finite)
+                            && active_l.appended_slot_gate_max.is_none_or(f64::is_finite),
+                        "non-finite bf16 layer inspection scalar on bank {} layer {layer} prefix {idx}",
                         bank.wire_key()
-                    )
-                })?;
-                let active_l = active_reply.layers.get(&lk).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "active inspect_bf16_forward reply missing required layer {layer} on bank {} prefix {idx}",
-                        bank.wire_key()
-                    )
-                })?;
+                    );
 
-                let stock_write = stock_l.down_write_l2;
-                let direct_write = restored_l
-                    .appended_slot_down_write_l2
-                    .unwrap_or(0.0)
-                    .max((restored_l.down_write_l2 - stock_write).abs());
-                let end_to_end_write = active_l
-                    .appended_slot_down_write_l2
-                    .unwrap_or(0.0)
-                    .max((active_l.down_write_l2 - stock_write).abs());
-                let mediated_drift = sidecar_bf16_max_row_l2_diff(
-                    stock_sidecar,
-                    &active_sidecar,
-                    &format!("mlp_input.{layer}"),
-                )
-                .unwrap_or_else(|| (end_to_end_write - direct_write).abs())
-                .max((end_to_end_write - direct_write).abs());
+                    let stock_write = stock_l.down_write_l2;
+                    let direct_write = restored_l
+                        .appended_slot_down_write_l2
+                        .unwrap_or(0.0)
+                        .max((restored_l.down_write_l2 - stock_write).abs());
+                    let end_to_end_write = active_l
+                        .appended_slot_down_write_l2
+                        .unwrap_or(0.0)
+                        .max((active_l.down_write_l2 - stock_write).abs());
+                    let sidecar_drift_opt = verified_optional_mlp_input_row_l2_diff(
+                        stock_sidecar,
+                        &active_sidecar,
+                        &format!("mlp_input.{layer}"),
+                    )?;
+                    let mediated_drift = sidecar_drift_opt
+                        .unwrap_or_else(|| (end_to_end_write - direct_write).abs())
+                        .max((end_to_end_write - direct_write).abs());
 
-                bank_direct_l2 = bank_direct_l2.max(direct_write);
-                bank_e2e_l2 = bank_e2e_l2.max(end_to_end_write);
-                bank_drift_l2 = bank_drift_l2.max(mediated_drift);
+                    bank_direct_l2 = bank_direct_l2.max(direct_write);
+                    bank_e2e_l2 = bank_e2e_l2.max(end_to_end_write);
+                    bank_drift_l2 = bank_drift_l2.max(mediated_drift);
 
-                for acc_map in [&mut bank_layer_acc, &mut global_layer_acc] {
-                    if let Some(acc) = acc_map.get_mut(&layer) {
-                        acc.max_stock_down_write_l2 = acc.max_stock_down_write_l2.max(stock_write);
-                        acc.max_restored_direct_slot_down_write_l2 =
-                            acc.max_restored_direct_slot_down_write_l2.max(direct_write);
-                        acc.max_end_to_end_slot_down_write_l2 =
-                            acc.max_end_to_end_slot_down_write_l2.max(end_to_end_write);
-                        acc.max_upstream_mediated_drift_l2 =
-                            acc.max_upstream_mediated_drift_l2.max(mediated_drift);
-                        acc.min_exact_zero_fraction =
-                            acc.min_exact_zero_fraction.min(active_l.exact_zero_fraction);
-                        if let Some(g) = active_l.appended_slot_gate_max {
-                            acc.max_appended_slot_gate =
-                                Some(acc.max_appended_slot_gate.map_or(g, |prev| prev.max(g)));
+                    for acc_map in [&mut bank_layer_acc, &mut global_layer_acc] {
+                        if let Some(acc) = acc_map.get_mut(&layer) {
+                            acc.max_stock_down_write_l2 =
+                                acc.max_stock_down_write_l2.max(stock_write);
+                            acc.max_restored_direct_slot_down_write_l2 =
+                                acc.max_restored_direct_slot_down_write_l2.max(direct_write);
+                            acc.max_end_to_end_slot_down_write_l2 =
+                                acc.max_end_to_end_slot_down_write_l2.max(end_to_end_write);
+                            acc.max_upstream_mediated_drift_l2 =
+                                acc.max_upstream_mediated_drift_l2.max(mediated_drift);
+                            acc.min_exact_zero_fraction =
+                                acc.min_exact_zero_fraction.min(active_l.exact_zero_fraction);
+                            if let Some(g) = active_l.appended_slot_gate_max {
+                                acc.max_appended_slot_gate =
+                                    Some(acc.max_appended_slot_gate.map_or(g, |prev| prev.max(g)));
+                            }
                         }
                     }
                 }
             }
+
+            let bank_argmax_frac = (bank_argmax_matches as f64) / n_f64;
+            let bank_sha_frac = (bank_sha_matches as f64) / n_f64;
+            let bank_holds = bank_direct_l2 <= thresholds.max_direct_slot_down_write_l2
+                && bank_e2e_l2 <= thresholds.max_end_to_end_slot_down_write_l2
+                && bank_logit_diff <= thresholds.max_abs_logit_diff
+                && bank_argmax_frac >= thresholds.min_argmax_match_fraction;
+
+            max_direct_slot_down_write_l2 = max_direct_slot_down_write_l2.max(bank_direct_l2);
+            max_end_to_end_slot_down_write_l2 =
+                max_end_to_end_slot_down_write_l2.max(bank_e2e_l2);
+            max_upstream_mediated_drift_l2 = max_upstream_mediated_drift_l2.max(bank_drift_l2);
+            max_abs_logit_diff = max_abs_logit_diff.max(bank_logit_diff);
+            min_argmax_match_fraction = min_argmax_match_fraction.min(bank_argmax_frac);
+            min_sha_match_fraction = min_sha_match_fraction.min(bank_sha_frac);
+            all_banks_hold &= bank_holds;
+
+            per_bank.push(Bf16SilenceBankSummary {
+                bank,
+                max_direct_slot_down_write_l2: bank_direct_l2,
+                max_end_to_end_slot_down_write_l2: bank_e2e_l2,
+                max_upstream_mediated_drift_l2: bank_drift_l2,
+                max_abs_logit_diff: bank_logit_diff,
+                argmax_match_fraction: bank_argmax_frac,
+                exact_logits_sha256_match_fraction: bank_sha_frac,
+                per_layer: bank_layer_acc.into_values().collect(),
+                bank_holds,
+            });
         }
-
-        let bank_argmax_frac = (bank_argmax_matches as f64) / n_f64;
-        let bank_sha_frac = (bank_sha_matches as f64) / n_f64;
-        let bank_holds = bank_direct_l2 <= thresholds.max_direct_slot_down_write_l2
-            && bank_e2e_l2 <= thresholds.max_end_to_end_slot_down_write_l2
-            && bank_logit_diff <= thresholds.max_abs_logit_diff
-            && bank_argmax_frac >= thresholds.min_argmax_match_fraction;
-
-        max_direct_slot_down_write_l2 = max_direct_slot_down_write_l2.max(bank_direct_l2);
-        max_end_to_end_slot_down_write_l2 = max_end_to_end_slot_down_write_l2.max(bank_e2e_l2);
-        max_upstream_mediated_drift_l2 = max_upstream_mediated_drift_l2.max(bank_drift_l2);
-        max_abs_logit_diff = max_abs_logit_diff.max(bank_logit_diff);
-        min_argmax_match_fraction = min_argmax_match_fraction.min(bank_argmax_frac);
-        min_sha_match_fraction = min_sha_match_fraction.min(bank_sha_frac);
-        all_banks_hold &= bank_holds;
-
-        per_bank.push(Bf16SilenceBankSummary {
-            bank,
-            max_direct_slot_down_write_l2: bank_direct_l2,
-            max_end_to_end_slot_down_write_l2: bank_e2e_l2,
-            max_upstream_mediated_drift_l2: bank_drift_l2,
-            max_abs_logit_diff: bank_logit_diff,
-            argmax_match_fraction: bank_argmax_frac,
-            exact_logits_sha256_match_fraction: bank_sha_frac,
-            per_layer: bank_layer_acc.into_values().collect(),
-            bank_holds,
-        });
+    } else {
+        for stock_reply in &stock_replies {
+            for &layer in &effective_layers {
+                if let Some(stock_l) = stock_reply.layers.get(&LayerIndex::new(layer)) {
+                    if let Some(acc) = global_layer_acc.get_mut(&layer) {
+                        acc.max_stock_down_write_l2 =
+                            acc.max_stock_down_write_l2.max(stock_l.down_write_l2);
+                    }
+                }
+            }
+        }
     }
 
+    if parsed.needs_static_physical_gate() {
+        let stock_ckpt_dir =
+            resolve_bf16_gate_checkpoint_dir(worker, model_hint, &parsed.manifest)?;
+        let (phys_rep, phys_sha_frac) = run_static_export_physical_gate_for_manifest(
+            &stock_ckpt_dir,
+            cartridge_path,
+            &parsed,
+            model_family_hint,
+        )?;
+
+        let phys_direct_l2 = phys_rep
+            .active_vs_zero_widen
+            .restored_input_direct_delta_l2
+            .max(phys_rep.zero_widen_vs_stock.restored_input_direct_delta_l2);
+        let phys_drift_l2 = phys_rep
+            .active_vs_zero_widen
+            .upstream_drift_mediated_l2
+            .max(phys_rep.zero_widen_vs_stock.upstream_drift_mediated_l2);
+        let phys_e2e_l2 = phys_direct_l2.max(phys_drift_l2);
+        let phys_logit_diff = phys_rep
+            .active_vs_zero_widen
+            .max_abs_logit_diff_vs_control
+            .max(phys_rep.zero_widen_vs_stock.max_abs_logit_diff_vs_control);
+        let phys_argmax_frac = phys_rep
+            .active_vs_zero_widen
+            .argmax_match_fraction
+            .min(phys_rep.zero_widen_vs_stock.argmax_match_fraction);
+        let phys_pos0_zero_frac = phys_rep
+            .active_vs_zero_widen
+            .pos0_exact_zero_fraction
+            .min(phys_rep.zero_widen_vs_stock.pos0_exact_zero_fraction);
+
+        let phys_thresholds_ok = phys_rep.gate_holds
+            && phys_direct_l2 <= thresholds.max_direct_slot_down_write_l2
+            && phys_e2e_l2 <= thresholds.max_end_to_end_slot_down_write_l2
+            && phys_logit_diff <= thresholds.max_abs_logit_diff
+            && phys_argmax_frac >= thresholds.min_argmax_match_fraction;
+
+        max_direct_slot_down_write_l2 = max_direct_slot_down_write_l2.max(phys_direct_l2);
+        max_end_to_end_slot_down_write_l2 = max_end_to_end_slot_down_write_l2.max(phys_e2e_l2);
+        max_upstream_mediated_drift_l2 = max_upstream_mediated_drift_l2.max(phys_drift_l2);
+        max_abs_logit_diff = max_abs_logit_diff.max(phys_logit_diff);
+        min_argmax_match_fraction = min_argmax_match_fraction.min(phys_argmax_frac);
+        min_sha_match_fraction = min_sha_match_fraction.min(phys_sha_frac);
+        all_banks_hold &= phys_thresholds_ok;
+
+        for acc in global_layer_acc.values_mut() {
+            acc.max_restored_direct_slot_down_write_l2 =
+                acc.max_restored_direct_slot_down_write_l2.max(phys_direct_l2);
+            acc.max_end_to_end_slot_down_write_l2 =
+                acc.max_end_to_end_slot_down_write_l2.max(phys_e2e_l2);
+            acc.max_upstream_mediated_drift_l2 =
+                acc.max_upstream_mediated_drift_l2.max(phys_drift_l2);
+            acc.min_exact_zero_fraction = acc.min_exact_zero_fraction.min(phys_pos0_zero_frac);
+        }
+
+        if per_bank.is_empty() {
+            for &bank in &swept_banks {
+                per_bank.push(Bf16SilenceBankSummary {
+                    bank,
+                    max_direct_slot_down_write_l2: phys_direct_l2,
+                    max_end_to_end_slot_down_write_l2: phys_e2e_l2,
+                    max_upstream_mediated_drift_l2: phys_drift_l2,
+                    max_abs_logit_diff: phys_logit_diff,
+                    argmax_match_fraction: phys_argmax_frac,
+                    exact_logits_sha256_match_fraction: phys_sha_frac,
+                    per_layer: global_layer_acc.values().cloned().collect(),
+                    bank_holds: phys_thresholds_ok,
+                });
+            }
+        } else {
+            for b in &mut per_bank {
+                b.max_direct_slot_down_write_l2 = b.max_direct_slot_down_write_l2.max(phys_direct_l2);
+                b.max_end_to_end_slot_down_write_l2 =
+                    b.max_end_to_end_slot_down_write_l2.max(phys_e2e_l2);
+                b.max_upstream_mediated_drift_l2 =
+                    b.max_upstream_mediated_drift_l2.max(phys_drift_l2);
+                b.max_abs_logit_diff = b.max_abs_logit_diff.max(phys_logit_diff);
+                b.argmax_match_fraction = b.argmax_match_fraction.min(phys_argmax_frac);
+                b.exact_logits_sha256_match_fraction =
+                    b.exact_logits_sha256_match_fraction.min(phys_sha_frac);
+                for acc in &mut b.per_layer {
+                    acc.max_restored_direct_slot_down_write_l2 =
+                        acc.max_restored_direct_slot_down_write_l2.max(phys_direct_l2);
+                    acc.max_end_to_end_slot_down_write_l2 =
+                        acc.max_end_to_end_slot_down_write_l2.max(phys_e2e_l2);
+                    acc.max_upstream_mediated_drift_l2 =
+                        acc.max_upstream_mediated_drift_l2.max(phys_drift_l2);
+                    acc.min_exact_zero_fraction =
+                        acc.min_exact_zero_fraction.min(phys_pos0_zero_frac);
+                }
+                b.bank_holds &= phys_thresholds_ok;
+            }
+        }
+    }
+
+    let (observed_dtype, observed_native_bf16) = dtype_acc.finish();
     let (dtype_ok, qualification_tier) = classify_dtype_qualification(
         observed_dtype.as_deref(),
         observed_native_bf16,
@@ -1712,8 +2230,9 @@ for line in sys.stdin:
         rec = req.get("record_sidecar_out")
         res = req.get("restore_sidecar_path")
         if rec:
-            val_bf16 = struct.pack("<f", 8.0 if leaky else 5.0)[2:4]
-            hdr = json.dumps({"logits": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}}).encode("utf-8")
+            seq_len = max(1, len(req.get("token_ids", [1])))
+            val_bf16 = struct.pack("<f", 8.0 if leaky else 5.0)[2:4] * seq_len
+            hdr = json.dumps({"logits": {"dtype": "BF16", "shape": [seq_len, 1], "data_offsets": [0, len(val_bf16)]}}).encode("utf-8")
             hdr += b" " * ((8 - len(hdr) % 8) % 8)
             pathlib.Path(rec).write_bytes(struct.pack("<Q", len(hdr)) + hdr + val_bf16)
         if res:
