@@ -467,7 +467,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         CalibrationHistoryEntry::AssistantTurn { mode: Mode::Probe, plan: "Probe.".into(), payload: "SHOW TABLES;".into() },
         CalibrationHistoryEntry::ToolObs(ObservationWireChunk::from_tool_response_json(Mode::Probe, "{\"tables\":[\"t\"]}")),
     ];
-    let _ = drive_teacher_forced_or_on_policy_capture_turn(
+    let captured = drive_teacher_forced_or_on_policy_capture_turn(
         &mut live_client,
         1,
         &multi_turn_hist,
@@ -482,5 +482,15 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         },
         &CaptureRequest::pre_mlp([22]),
     ).unwrap();
-    assert_eq!(live_client.take_captured_layer_trace().len(), 10);
+    let layer = LayerIndex(22);
+    assert_eq!(captured.router_decision_layers[&layer].pre_mlp, [1.0, 2.0]);
+    assert!(!captured.router_background.is_empty());
+    assert_eq!(captured.plan_rows.len(), 2);
+    assert!(!captured.payload_rows.is_empty());
+    for layers in captured.router_background.iter().map(|row| &row.captured_layers)
+        .chain(captured.plan_rows.iter().map(|row| &row.preceding_layers))
+        .chain(captured.payload_rows.iter().map(|row| &row.captured_layers))
+    {
+        assert_eq!(layers[&layer].pre_mlp, [1.0, 2.0]);
+    }
 }

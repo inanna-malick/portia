@@ -486,8 +486,14 @@ fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cart
         KvPrefillDisposition::AppendIntraTurnKv, &CaptureRequest::none(),
     ).unwrap();
     assert_eq!(out1.token_ids, vec![100]);
-    assert_eq!(s1.take_captured_layer_trace().len(), 1);
-    assert!(s2.take_captured_layer_trace().is_empty());
+    assert_eq!(out1.captured_layers[&LayerIndex(22)].pre_mlp, [100.0]);
+    let out2 = s2.prefill(
+        CartridgeBank::Base, PenOwner::HarnessPen,
+        LotlNormalizedWireChunk::normalize("beta", None),
+        KvPrefillDisposition::AppendIntraTurnKv, &CaptureRequest::none(),
+    ).unwrap();
+    assert_eq!(out2.token_ids, vec![100]);
+    assert!(out2.captured_layers.is_empty());
     s1.prefill_token_batches(
         CartridgeBank::Base, PenOwner::PayloadPen, &batches, KvPrefillDisposition::AppendIntraTurnKv,
     ).unwrap();

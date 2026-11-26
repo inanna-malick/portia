@@ -19,7 +19,7 @@ use super::pipes::{
     default_worker_rpc_timeout_with_flag, effective_timeout_for_request, merge_legacy_capture,
 };
 use super::protocol::{
-    CaptureRequest, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
+    CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome,
     GeneratedDeflatedSiblingsOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
     PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome, SplicedKvSlotOutcome,
     Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
@@ -406,7 +406,6 @@ pub struct HttpInklingWorkerClient {
     active_kv_slot: Option<String>,
     owned_kv_slots: BTreeSet<String>,
     default_capture: CaptureRequest,
-    captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
     manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     mounted_cartridge: MountedCartridgeState,
     slot_closed: bool,
@@ -469,7 +468,6 @@ impl HttpInklingWorkerClient {
             active_kv_slot: None,
             owned_kv_slots: BTreeSet::new(),
             default_capture: CaptureRequest::none(),
-            captured_layer_trace: Vec::new(),
             manifest_mode_grammars,
             mounted_cartridge,
             slot_closed: false,
@@ -499,7 +497,6 @@ impl HttpInklingWorkerClient {
             active_kv_slot: Some(resolved),
             owned_kv_slots: owned,
             default_capture: self.default_capture.clone(),
-            captured_layer_trace: Vec::new(),
             manifest_mode_grammars: self.manifest_mode_grammars.clone(),
             mounted_cartridge: self.mounted_cartridge.clone(),
             slot_closed: false,
@@ -1138,7 +1135,6 @@ impl WorkerTransport for HttpInklingWorkerClient {
     fn reset_session(&mut self) -> Result<()> {
         let slot = self.active_kv_slot.clone();
         let _ = self.query_http_worker_on_slot(slot.as_deref(), &WorkerRequest::ResetSession)?;
-        self.captured_layer_trace.clear();
         Ok(())
     }
 
@@ -1208,18 +1204,13 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 existed,
                 reprefilled,
                 seq_len,
-            } => {
-                if existed && dst_trimmed == self.active_kv_slot.as_deref().unwrap_or("default") {
-                    self.captured_layer_trace.clear();
-                }
-                Ok(ClonedKvSlotOutcome {
-                    src_kv_slot,
-                    dst_kv_slot,
-                    existed,
-                    reprefilled,
-                    seq_len,
-                })
-            }
+            } => Ok(ClonedKvSlotOutcome {
+                src_kv_slot,
+                dst_kv_slot,
+                existed,
+                reprefilled,
+                seq_len,
+            }),
             WorkerResponse::UnknownOp { .. } => Ok(ClonedKvSlotOutcome {
                 src_kv_slot: resolved_src,
                 dst_kv_slot: dst_trimmed.to_string(),
@@ -1374,18 +1365,12 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 captured_sites,
                 captured_pre_mlp,
                 top_token_ids,
-            } => {
-                let merged = merge_legacy_capture(captured_layers, captured_pre_mlp, fb);
-                if !merged.is_empty() {
-                    self.captured_layer_trace.push(merged.clone());
-                }
-                Ok(PrefillOutcome {
-                    token_ids,
-                    captured_layers: merged,
-                    captured_sites,
-                    top_token_ids,
-                })
-            }
+            } => Ok(PrefillOutcome {
+                token_ids,
+                captured_layers: merge_legacy_capture(captured_layers, captured_pre_mlp, fb),
+                captured_sites,
+                top_token_ids,
+            }),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected Prefilled response, got {other:?}"
             ))
@@ -1538,18 +1523,12 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 captured_sites,
                 captured_pre_mlp,
                 top_token_ids,
-            } => {
-                let merged = merge_legacy_capture(captured_layers, captured_pre_mlp, fb);
-                if !merged.is_empty() {
-                    self.captured_layer_trace.push(merged.clone());
-                }
-                Ok(ConsumeTokenOutcome {
-                    token_ids,
-                    captured_layers: merged,
-                    captured_sites,
-                    top_token_ids,
-                })
-            }
+            } => Ok(ConsumeTokenOutcome {
+                token_ids,
+                captured_layers: merge_legacy_capture(captured_layers, captured_pre_mlp, fb),
+                captured_sites,
+                top_token_ids,
+            }),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected ConsumedToken response, got {other:?}"
             ))
