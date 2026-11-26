@@ -304,7 +304,20 @@ fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
     }
     rel_files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    ensure!(
+        checkpoint_dir.join("config.json").is_file(),
+        "checkpoint_dir missing required config.json: {}",
+        checkpoint_dir.display()
+    );
     for (rel, full_path) in &rel_files {
+        if full_path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+            safetensors_surgeon::read_safetensors_header_bytes(full_path).map_err(|e| {
+                anyhow::anyhow!(
+                    "corrupt .safetensors shard {} in checkpoint_dir: {e}",
+                    full_path.display()
+                )
+            })?;
+        }
         let (byte_len, file_digest) = hash_file_stream_sha256(full_path)?;
         root_hasher.update(rel.as_bytes());
         root_hasher.update(b"\0");
