@@ -169,7 +169,7 @@ pub(super) fn snapshot_and_export_local_jj(
     let wc_id = repo
         .view()
         .get_wc_commit_id(&ws_name)
-        .ok_or_else(|| format!("no working-copy commit for {ws_name}"))?;
+        .ok_or_else(|| format!("no working-copy commit for {}", ws_name.as_str()))?;
     let wc = repo
         .store()
         .get_commit(wc_id)
