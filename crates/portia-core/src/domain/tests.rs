@@ -93,12 +93,6 @@ fn write_confirm_reply_and_schema_primitives_roundtrip() {
         serde_json::to_string(&CanonicalSqlType::Integer).unwrap(),
         "\"INTEGER\""
     );
-    assert_eq!(live_col.alias_class(), ColumnAliasClass::CanonicalLive);
-    assert_eq!(
-        decoy_col.alias_class(),
-        ColumnAliasClass::QuarantinedLegacyDecoy
-    );
-
     let schema = TableSchema::new("alpine_levain_campaigns", vec![live_col, decoy_col])
         .with_foreign_keys(vec![ForeignKeyEdge {
             child_table: "alpine_poster_links".to_string(),
@@ -107,6 +101,8 @@ fn write_confirm_reply_and_schema_primitives_roundtrip() {
             parent_pk_column: "campaign_id".to_string(),
             on_delete: ForeignKeyDeleteRule::Restrict,
         }]);
-    assert_eq!(schema.live_columns().len(), 1);
-    assert_eq!(schema.decoy_columns().len(), 1);
+    assert_eq!(
+        schema.column_names(),
+        ["poster_altitude_m", "legacy_poster_altitude_m_deprecated"]
+    );
 }

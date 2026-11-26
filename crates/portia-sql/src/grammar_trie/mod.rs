@@ -1,15 +1,13 @@
-//! Prompt-blind `llguidance` Lark SQL grammar cartridges, top-level clause scanning,
+//! Prompt-blind `llguidance` Lark SQL grammar cartridges
 //! and canonical multi-DB catalog discovery / `bound_sql` validation doorways.
 //!
 //! Organized into:
 //! - [`cartridge`]: `EpistemicSqlGrammarCartridge`, `CatalogDiscovery`, & causal `Mode` gating
 //! - [`lark`]: Portable ANSI SQL Lark specialization, 3-dialect reserved keywords, & per-table DML rules
-//! - `clause_scan`: Lexer-aware top-level SQL clause shape scanner (`TopLevelSqlClauseSummary`)
 //! - `catalog_bridge`: Thin doorways onto `SqlxMultiDbBackend` discovery & `bind_sql_for_dialect`
 
 mod cartridge;
 mod catalog_bridge;
-mod clause_scan;
 mod lark;
 
 #[cfg(test)]
@@ -23,12 +21,8 @@ pub use cartridge::{
     SessionMutability,
 };
 pub use catalog_bridge::{
-    inspect_all_table_schemas, inspect_table_schema, is_quarantined_grammar_trie_decoy_column,
+    inspect_all_table_schemas, inspect_table_schema,
     validate_completed_sql_against_schemas, validate_completed_sql_against_schemas_for_dialect,
-};
-pub use clause_scan::{
-    inspect_top_level_sql_clauses, SqlJoinClauseShape, SqlQuoteBalance, SqlSelectProjectionShape,
-    SqlStatementVerb, SqlWhereClauseShape, TopLevelSqlClauseSummary,
 };
 pub(crate) use lark::quote_sqlite_ident_if_needed;
 pub use lark::{

@@ -98,9 +98,6 @@ impl ManagedSqlSession {
         }
         let base_ui_turn_index = self.next_interaction_turn_index();
         self.ledger.next_turn_index = base_ui_turn_index + 1;
-        if let Ok(fresh_tables) = self.driver.inspect_schema() {
-            self.ledger.tables = fresh_tables;
-        }
 
         let config = EpisodeConfig {
             max_turns,
@@ -122,7 +119,6 @@ impl ManagedSqlSession {
             machine: EpisodeMachine::new(user_prompt, config),
             db_version_before,
             recorded_span_cursor: 0,
-            synced_event_cursor: 0,
             task_mounted_banks: Vec::new(),
         };
         self.needs_session_reset = false;

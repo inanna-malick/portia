@@ -208,8 +208,7 @@ impl ProceduralSqlWorld {
         yolo: bool,
         additional_dml: &[String],
     ) -> Result<LiveSqlSessionDriver> {
-        let max_rows = (!read_only).then_some(DEFAULT_DRIVER_MAX_WRITE_ROWS);
-        let policy = portia_core::SessionWritePolicy::try_from_dto_flags(read_only, yolo, max_rows)?;
+        let policy = portia_core::SessionWritePolicy::try_from_dto_flags(read_only, yolo)?;
         self.open_session_driver_with_policy(policy, additional_dml)
     }
 }

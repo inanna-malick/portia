@@ -43,7 +43,7 @@
    - Enforce $|\text{ActivePen}(t)| = 1$ (`HarnessPen`, `RouterPen`, `PayloadPen`) across both `QwenChatMlProtocol` and `InklingExoIsaProtocol`.
    - Specialize SQL `.lark` grammars in `< 2 ms` per turn strictly from `sea-schema`-discovered `TableSchema` state (`0` prompt-string access).
 2. **Monotonic Write Guards & Session Fleet:**
-   - Enforce monotonic `SessionWritePolicy::ReadOnly` locking, row-count write ceilings (`DEFAULT_MAX_WRITE_ROWS = 50`), disposable-clone `Revise` dry-run validation, and weak-ref shared-trunk worker pooling (`SharedWorkerPool`) over stdio or Unix domain sockets (`portia-rpc`, `0%` MCP protocol).
+   - Enforce monotonic `SessionWritePolicy::ReadOnly` locking, disposable-clone `Revise` dry-run validation, and weak-ref shared-trunk worker pooling (`SharedWorkerPool`) over stdio or Unix domain sockets (`portia-rpc`, `0%` MCP protocol).
 
 ### 3.3 `Exo` Coding VM & Pure-Rust Container Sandbox (`portia-exo`)
 1. **`13`-Opcode `ExoToolSpec` & Coalgebraic Supervision:**

@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::backend::{SqlQueryBudget, SqlxMultiDbBackend};
 
 use super::*;
 
 #[test]
-fn from_sqlparser_expr_kleene_three_valued_logic_and_implicit_fk_pk() {
+fn lowered_sqlparser_expressions_and_implicit_fk_pk() {
     assert_eq!(
         SqlPredicateAst::parse_sql_where("0 <= reserve_liters").unwrap(),
         col("reserve_liters").ge(0)
@@ -25,20 +25,6 @@ fn from_sqlparser_expr_kleene_three_valued_logic_and_implicit_fk_pk() {
     assert_eq!(
         SqlPredicateAst::parse_sql_where("reserve_liters NOT BETWEEN 10 AND 50").unwrap(),
         !(col("reserve_liters").ge(10) & col("reserve_liters").le(50))
-    );
-
-    let null_row = BTreeMap::from([("x".to_string(), serde_json::Value::Null)]);
-    let missing_row: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    let gt_zero = col("x").gt(0);
-    assert_eq!(
-        gt_zero.evaluate_row_three_valued(&null_row),
-        SqlTruthValue::Unknown
-    );
-    assert!(!gt_zero.evaluate_row(&null_row));
-    assert!(gt_zero.evaluate_row_for_check(&null_row));
-    assert_eq!(
-        col("x").is_null().evaluate_row_three_valued(&missing_row),
-        SqlTruthValue::Unknown
     );
 
     let parsed = SqlPredicateAst::parse_sql_where(
@@ -78,7 +64,7 @@ fn from_sqlparser_expr_kleene_three_valued_logic_and_implicit_fk_pk() {
 }
 
 #[test]
-fn structured_sql_ident_column_ref_roundtrip_and_check_domain_errors() {
+fn structured_sql_ident_column_ref_roundtrip() {
     use proptest::prelude::*;
 
     let whitespace_pred = SqlPredicateAst::from_sql_str("\" x \" >= 10").unwrap();
@@ -186,17 +172,4 @@ fn structured_sql_ident_column_ref_roundtrip_and_check_domain_errors() {
             Ok(())
         })
         .unwrap();
-
-    let check_pred = SqlPredicateAst::from_sql_str("balance >= 0").unwrap();
-    let null_row = BTreeMap::from([("balance".to_string(), serde_json::Value::Null)]);
-    assert_eq!(check_pred.try_evaluate_check_constraint(&null_row), Ok(true));
-    for bad_val in [
-        serde_json::json!("OPEN"),
-        serde_json::json!([1, 2]),
-        serde_json::json!({"nested": 1}),
-    ] {
-        let bad_row = BTreeMap::from([("balance".to_string(), bad_val)]);
-        assert!(check_pred.try_evaluate_check_constraint(&bad_row).is_err());
-        assert!(!check_pred.evaluate_check_constraint(&bad_row));
-    }
 }

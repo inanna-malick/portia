@@ -13,11 +13,11 @@ use super::redaction::{scrub_db_url_error, RedactedDbDisplay};
 use crate::backend::LiveSqlxPool;
 use super::target::DbTarget;
 
-/// Session mutability and per-statement write-row ceiling (`|Type| == |ValidStates|`).
+/// Database access granted when opening a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DbAccessMode {
     ReadOnly,
-    ReadWrite { max_write_rows: usize },
+    ReadWrite,
 }
 
 impl DbAccessMode {
@@ -25,11 +25,6 @@ impl DbAccessMode {
     #[must_use]
     pub const fn is_read_only(self) -> bool { matches!(self, Self::ReadOnly) }
 
-    #[inline]
-    #[must_use]
-    pub const fn max_write_rows(self) -> usize {
-        match self { Self::ReadOnly => 0, Self::ReadWrite { max_write_rows } => max_write_rows }
-    }
 }
 
 fn prepare_vacuum_into_sql(dst: &Path) -> Result<String> {
@@ -124,12 +119,12 @@ impl SqlxMultiDbBackend {
     pub fn open(target: DbTarget) -> Result<Self> { Self::open_with_mode(target, false) }
 
     pub fn open_with_mode(target: DbTarget, read_only: bool) -> Result<Self> {
-        let access = if read_only { DbAccessMode::ReadOnly } else { DbAccessMode::ReadWrite { max_write_rows: usize::MAX } };
+        let access = if read_only { DbAccessMode::ReadOnly } else { DbAccessMode::ReadWrite };
         Self::open_target_with_access(target, access)
     }
 
     pub fn parse_and_open(raw: &str, read_only: bool) -> Result<Self> {
-        let access = if read_only { DbAccessMode::ReadOnly } else { DbAccessMode::ReadWrite { max_write_rows: usize::MAX } };
+        let access = if read_only { DbAccessMode::ReadOnly } else { DbAccessMode::ReadWrite };
         Self::open_session(raw, false, access)
     }
 
@@ -140,24 +135,11 @@ impl SqlxMultiDbBackend {
     #[must_use]
     pub const fn access_mode(&self) -> DbAccessMode { self.access_mode }
     #[must_use]
-    pub const fn configured_max_write_rows(&self) -> usize { self.initial_access_mode.max_write_rows() }
-    #[must_use]
     pub const fn source_db_display(&self) -> &RedactedDbDisplay { &self.source_display }
     #[must_use]
     pub const fn working_db_display(&self) -> &RedactedDbDisplay { &self.working_display }
     #[must_use]
     pub fn is_isolated_copy(&self) -> bool { self.isolated_sandbox.is_some() }
-
-    pub fn set_max_write_rows(&mut self, max_write_rows: usize) -> Result<()> {
-        if self.initial_access_mode.is_read_only() {
-            bail!("ReadOnlyBackend: cannot set max_write_rows on a handle opened read-only");
-        }
-        self.initial_access_mode = DbAccessMode::ReadWrite { max_write_rows };
-        if !self.access_mode.is_read_only() {
-            self.access_mode = DbAccessMode::ReadWrite { max_write_rows };
-        }
-        Ok(())
-    }
 
     pub fn set_read_only(&mut self, read_only: bool) -> Result<()> {
         match (read_only, self.initial_access_mode) {
@@ -167,8 +149,8 @@ impl SqlxMultiDbBackend {
             (true, _) => {
                 self.access_mode = DbAccessMode::ReadOnly;
             }
-            (false, DbAccessMode::ReadWrite { max_write_rows }) => {
-                self.access_mode = DbAccessMode::ReadWrite { max_write_rows };
+            (false, DbAccessMode::ReadWrite) => {
+                self.access_mode = DbAccessMode::ReadWrite;
             }
         }
         if !read_only {
@@ -271,7 +253,7 @@ impl SqlxMultiDbBackend {
             .context("failed to create temporary directory for SQLite clone")?;
         let working_path = sandbox_dir.path().join("cloned.sqlite");
         self.clone_sqlite_to_path(&working_path)?;
-        let rw = DbAccessMode::ReadWrite { max_write_rows: usize::MAX };
+        let rw = DbAccessMode::ReadWrite;
         let mut cloned = Self::open_target_with_access(DbTarget::SqliteFile(working_path.clone()), rw)?;
         cloned.source_display = self.source_display.clone();
         cloned.working_display = RedactedDbDisplay::from_safe_string(working_path.display().to_string());

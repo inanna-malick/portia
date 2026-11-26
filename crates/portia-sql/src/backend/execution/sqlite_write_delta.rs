@@ -1,92 +1,82 @@
-//! Bounded `O(max_write_rows)` SQLite transactional write-delta tracking via
-//! `libsqlite3_sys::sqlite3_update_hook` + `SAVEPOINT` pre/post row-slice comparison
+//! SQLite transactional write-delta tracking via
+//! sqlx’s SQLite update hook + `SAVEPOINT` pre/post row-slice comparison
 //! (plus `TEMP TRIGGER` coverage for `WITHOUT ROWID` tables and `sqlite_sequence` tracking).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::sync::{Arc, Mutex};
 
-use libsqlite3_sys as sqlite;
-use sqlx::sqlite::SqliteRow;
+use sqlx::sqlite::{SqliteOperation, SqliteRow, UpdateHookResult};
 use sqlx::{Row, SqliteConnection, TypeInfo, ValueRef};
 
 use super::write_error::GuardedWriteError;
-use super::write_tx::{finish_write_checks, reject_view, verify_resolved_target, WriteTxArgs};
+use super::write_tx::{reject_view, verify_resolved_target, WriteTxArgs};
 use crate::backend::{SqlDialectKind, SqliteWriteEpochDelta};
 use crate::engine::QualifiedTableRef;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 struct RowidOpTrace {
-    first_op: c_int,
-    last_op: c_int,
+    first_op: SqliteOperation,
+    last_op: SqliteOperation,
 }
 
 impl RowidOpTrace {
-    const fn record(mut self, op: c_int) -> Self {
-        self.last_op = op;
-        self
+    fn is_net_inserted(&self) -> bool {
+        self.first_op == SqliteOperation::Insert && self.last_op != SqliteOperation::Delete
     }
 
-    const fn is_net_inserted(self) -> bool {
-        self.first_op == sqlite::SQLITE_INSERT && self.last_op != sqlite::SQLITE_DELETE
+    fn is_net_deleted(&self) -> bool {
+        self.first_op != SqliteOperation::Insert && self.last_op == SqliteOperation::Delete
     }
 
-    const fn is_net_deleted(self) -> bool {
-        self.first_op != sqlite::SQLITE_INSERT && self.last_op == sqlite::SQLITE_DELETE
-    }
-
-    const fn needs_cell_comparison(self) -> bool {
-        self.first_op != sqlite::SQLITE_INSERT && self.last_op != sqlite::SQLITE_DELETE
+    fn needs_cell_comparison(&self) -> bool {
+        self.first_op != SqliteOperation::Insert && self.last_op != SqliteOperation::Delete
     }
 }
+
+// This is an in-memory observation budget. Large writes still commit and compare inside SQLite.
+const ROWID_SAMPLE_SIZE: usize = 256;
 
 #[derive(Default)]
 struct HookCollector {
-    max_keys: usize,
     total_ops: usize,
-    overflowed: bool,
+    sampled_all_rows: bool,
+    tables: BTreeSet<(String, String)>,
+    ignored_logs: BTreeSet<String>,
     touched: BTreeMap<(String, String, i64), RowidOpTrace>,
 }
 
-unsafe extern "C" fn sqlite_update_hook_trampoline(
-    ctx: *mut c_void,
-    op: c_int,
-    db_name: *const c_char,
-    tbl_name: *const c_char,
-    rowid: sqlite::sqlite3_int64,
-) {
-    if ctx.is_null() || db_name.is_null() || tbl_name.is_null() {
-        return;
+impl HookCollector {
+    fn record(&mut self, update: UpdateHookResult<'_>) {
+        if update.table.starts_with("sqlite_")
+            || (update.database == "temp" && self.ignored_logs.contains(update.table))
+        {
+            return;
+        }
+        self.total_ops += 1;
+        self.tables
+            .insert((update.database.to_owned(), update.table.to_owned()));
+        if !self.sampled_all_rows {
+            return;
+        }
+        let key = (
+            update.database.to_owned(),
+            update.table.to_owned(),
+            update.rowid,
+        );
+        if let Some(existing) = self.touched.get_mut(&key) {
+            existing.last_op = update.operation;
+        } else if self.touched.len() == ROWID_SAMPLE_SIZE {
+            self.sampled_all_rows = false;
+        } else {
+            self.touched.insert(
+                key,
+                RowidOpTrace {
+                    first_op: update.operation.clone(),
+                    last_op: update.operation,
+                },
+            );
+        }
     }
-    // SAFETY: `ctx` points to a pinned `HookCollector` alive for the duration of `execute` while
-    // the connection is exclusively borrowed; `db_name` and `tbl_name` are valid C strings owned
-    // by SQLite for the callback invocation.
-    let collector = unsafe { &mut *(ctx as *mut HookCollector) };
-    let db = unsafe { CStr::from_ptr(db_name) }
-        .to_string_lossy()
-        .into_owned();
-    let tbl = unsafe { CStr::from_ptr(tbl_name) }
-        .to_string_lossy()
-        .into_owned();
-    if tbl.starts_with("sqlite_") || tbl.starts_with("_portia_wr_") {
-        return;
-    }
-    collector.total_ops = collector.total_ops.saturating_add(1);
-    let key = (db, tbl, rowid);
-    if let Some(existing) = collector.touched.get_mut(&key) {
-        *existing = existing.record(op);
-        return;
-    }
-    if collector.touched.len() >= collector.max_keys {
-        collector.overflowed = true;
-        return;
-    }
-    collector.touched.insert(
-        key,
-        RowidOpTrace {
-            first_op: op,
-            last_op: op,
-        },
-    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +88,9 @@ enum SqliteCellExact {
     Blob(Vec<u8>),
 }
 
-fn decode_exact_sqlite_row(row: &SqliteRow) -> Result<(i64, Vec<SqliteCellExact>), GuardedWriteError> {
+fn decode_exact_sqlite_row(
+    row: &SqliteRow,
+) -> Result<(i64, Vec<SqliteCellExact>), GuardedWriteError> {
     let rowid: i64 = row.try_get(0)?;
     let ncols = row.columns().len();
     let mut cells = Vec::with_capacity(ncols.saturating_sub(1));
@@ -112,7 +104,11 @@ fn decode_exact_sqlite_row(row: &SqliteRow) -> Result<(i64, Vec<SqliteCellExact>
             "INTEGER" => cells.push(SqliteCellExact::Int(row.try_get::<i64, _>(idx)?)),
             "REAL" => {
                 let v: f64 = row.try_get(idx)?;
-                let canon_bits = if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
+                let canon_bits = if v == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    v.to_bits()
+                };
                 cells.push(SqliteCellExact::RealBits(canon_bits));
             }
             "TEXT" => cells.push(SqliteCellExact::Text(row.try_get::<String, _>(idx)?)),
@@ -133,6 +129,7 @@ async fn fetch_rowid_slices(
     conn: &mut SqliteConnection,
     schema: &str,
     table: &str,
+    physical_id: &str,
     rowids: &[i64],
 ) -> Result<BTreeMap<i64, Vec<SqliteCellExact>>, GuardedWriteError> {
     if rowids.is_empty() {
@@ -145,7 +142,8 @@ async fn fetch_rowid_slices(
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!("SELECT \"rowid\", * FROM {q_sch}.{q_tbl} WHERE \"rowid\" IN ({id_list})");
+    let id = SqlDialectKind::Sqlite.quote_ident(physical_id);
+    let sql = format!("SELECT {id}, * FROM {q_sch}.{q_tbl} WHERE {id} IN ({id_list})");
     let rows = sqlx::query(&sql).fetch_all(&mut *conn).await?;
     let mut out = BTreeMap::new();
     for r in rows {
@@ -153,6 +151,107 @@ async fn fetch_rowid_slices(
         out.insert(rid, cells);
     }
     Ok(out)
+}
+
+/// Record OLD and NEW row images in a connection-local SQLite temp table. This handles
+/// WITHOUT ROWID tables, fully shadowed rowids, and writes too large for the small rowid
+/// sample. Only touched rows go through the temp store. Opposite images cancel, even if
+/// user triggers update a row several times. The outer transaction also owns the temp DDL.
+struct RowJournal {
+    log: String,
+    key: Vec<String>,
+}
+
+impl RowJournal {
+    async fn install(
+        conn: &mut SqliteConnection,
+        schema: &str,
+        table: &str,
+        without_rowid: bool,
+    ) -> Result<Self, GuardedWriteError> {
+        let quote = |name: &str| SqlDialectKind::Sqlite.quote_ident(name);
+        let mut columns = table_columns(conn, schema, table).await?;
+        if !without_rowid {
+            if let Some(id) = physical_rowid(&columns) {
+                columns.push(id.to_owned());
+            }
+        }
+        let log: String = sqlx::query_scalar("SELECT '_portia_delta_' || hex(randomblob(16))")
+            .fetch_one(&mut *conn)
+            .await?;
+        let key: Vec<_> = (0..columns.len()).map(|i| format!("c{i}")).collect();
+        let source = format!("{}.{}", quote(schema), quote(table));
+        let old = columns
+            .iter()
+            .map(|col| format!("OLD.{}", quote(col)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let new = columns
+            .iter()
+            .map(|col| format!("NEW.{}", quote(col)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let ddl = format!(
+            "CREATE TEMP TABLE {log} (direction INTEGER, {});
+             CREATE TEMP TRIGGER {log}_i AFTER INSERT ON {source} BEGIN
+                 INSERT INTO {log} VALUES (1,{new}); END;
+             CREATE TEMP TRIGGER {log}_d AFTER DELETE ON {source} BEGIN
+                 INSERT INTO {log} VALUES (-1,{old}); END;
+             CREATE TEMP TRIGGER {log}_u AFTER UPDATE ON {source} BEGIN
+                 INSERT INTO {log} VALUES (-1,{old}), (1,{new}); END;",
+            key.join(",")
+        );
+        sqlx::raw_sql(&ddl).execute(&mut *conn).await?;
+        Ok(Self { log, key })
+    }
+
+    async fn finish(self, conn: &mut SqliteConnection) -> Result<(i64, bool), GuardedWriteError> {
+        // SQLite groups equal integers and reals together. Tag integers and text separately
+        // so a storage-class change is observable, preserving original real and blob values.
+        let group = self
+            .key
+            .iter()
+            .map(|col| {
+                format!(
+                    "CASE typeof({col}) WHEN 'integer' THEN 'i' || {col}
+             WHEN 'text' THEN 't' || {col} ELSE {col} END COLLATE BINARY"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let log = self.log;
+        let summary = sqlx::query_as(&format!(
+            "SELECT (SELECT COUNT(*) FROM temp.{log}), EXISTS(
+             SELECT 1 FROM temp.{log} GROUP BY {group} HAVING SUM(direction) != 0)"
+        ))
+        .fetch_one(&mut *conn)
+        .await?;
+        sqlx::raw_sql(&format!(
+            "DROP TRIGGER temp.{log}_u; DROP TRIGGER temp.{log}_d;
+             DROP TRIGGER temp.{log}_i; DROP TABLE temp.{log};"
+        ))
+        .execute(&mut *conn)
+        .await?;
+        Ok(summary)
+    }
+}
+
+async fn table_columns(
+    conn: &mut SqliteConnection,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM pragma_table_xinfo(?, ?) WHERE hidden != 1 ORDER BY cid")
+        .bind(table)
+        .bind(schema)
+        .fetch_all(&mut *conn)
+        .await
+}
+
+fn physical_rowid(columns: &[String]) -> Option<&'static str> {
+    ["rowid", "_rowid_", "oid"]
+        .into_iter()
+        .find(|alias| !columns.iter().any(|col| col.eq_ignore_ascii_case(alias)))
 }
 
 async fn sample_sqlite_sequences(
@@ -173,63 +272,29 @@ async fn sample_sqlite_sequences(
     Ok(rows.into_iter().collect())
 }
 
-async fn list_main_without_rowid_tables(
-    conn: &mut SqliteConnection,
-) -> Result<Vec<String>, GuardedWriteError> {
-    let rows = sqlx::query("PRAGMA table_list").fetch_all(&mut *conn).await?;
-    let mut out = Vec::new();
-    for r in rows {
-        let schema: String = r.try_get(0)?;
-        let name: String = r.try_get(1)?;
-        let kind: String = r.try_get(2)?;
-        let wr: i64 = r.try_get(4)?;
-        if schema.eq_ignore_ascii_case("main")
-            && kind.eq_ignore_ascii_case("table")
-            && !name.starts_with("sqlite_")
-            && wr != 0
-        {
-            out.push(name);
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
 async fn execute_with_rowid_hook(
     conn: &mut SqliteConnection,
     sql: &str,
-    max_write_rows: usize,
+    ignored_logs: BTreeSet<String>,
 ) -> Result<(u64, HookCollector), GuardedWriteError> {
-    let mut collector = Box::new(HookCollector {
-        max_keys: max_write_rows.saturating_add(1),
-        total_ops: 0,
-        overflowed: false,
-        touched: BTreeMap::new(),
+    let collector = Arc::new(Mutex::new(HookCollector {
+        ignored_logs,
+        sampled_all_rows: true,
+        ..Default::default()
+    }));
+    let hook = Arc::clone(&collector);
+    conn.lock_handle().await?.set_update_hook(move |update| {
+        hook.lock()
+            .expect("SQLite update hook is the only writer")
+            .record(update);
     });
-    let collector_ptr: *mut HookCollector = &mut *collector;
-    {
-        let mut handle = conn.lock_handle().await?;
-        let raw = handle.as_raw_handle().as_ptr();
-        // SAFETY: `raw` is locked via `lock_handle()`, and `collector_ptr` remains valid on the
-        // heap until we unconditionally clear `sqlite3_update_hook` below before dropping `collector`.
-        unsafe {
-            sqlite::sqlite3_update_hook(
-                raw,
-                Some(sqlite_update_hook_trampoline),
-                collector_ptr as *mut c_void,
-            );
-        }
-    }
-    let exec_res = sqlx::query(sql).execute(&mut *conn).await;
-    if let Ok(mut handle) = conn.lock_handle().await {
-        let raw = handle.as_raw_handle().as_ptr();
-        // SAFETY: Clears the temporary update hook before `collector` leaves scope.
-        unsafe {
-            sqlite::sqlite3_update_hook(raw, None, std::ptr::null_mut());
-        }
-    }
-    let done = exec_res?;
-    Ok((done.rows_affected(), *collector))
+    let result = sqlx::query(sql).execute(&mut *conn).await;
+    conn.lock_handle().await?.remove_update_hook();
+    let collector = Arc::into_inner(collector)
+        .expect("SQLite released the update hook")
+        .into_inner()
+        .expect("SQLite update hook finished");
+    Ok((result?.rows_affected(), collector))
 }
 
 fn to_qualified_sqlite_ref(schema: &str, table: &str) -> QualifiedTableRef {
@@ -238,73 +303,6 @@ fn to_qualified_sqlite_ref(schema: &str, table: &str) -> QualifiedTableRef {
             .then(|| schema.to_string()),
         table: table.to_string(),
     }
-}
-
-async fn install_without_rowid_temp_triggers(
-    conn: &mut SqliteConnection,
-    wr_tables: &[String],
-) -> Result<Vec<String>, GuardedWriteError> {
-    sqlx::raw_sql(
-        "DROP TABLE IF EXISTS temp._portia_wr_delta; \
-         CREATE TEMP TABLE _portia_wr_delta (tbl TEXT NOT NULL, changed INTEGER NOT NULL);",
-    )
-    .execute(&mut *conn)
-    .await?;
-
-    let mut trigger_names = Vec::with_capacity(wr_tables.len() * 3);
-    for (idx, tbl) in wr_tables.iter().enumerate() {
-        let q_tbl = SqlDialectKind::Sqlite.quote_ident(tbl);
-        let col_rows = sqlx::query(&format!("PRAGMA main.table_xinfo({q_tbl})"))
-            .fetch_all(&mut *conn)
-            .await?;
-        let mut cols = Vec::new();
-        for r in col_rows {
-            let hidden: i64 = r.try_get(6)?;
-            if hidden == 0 {
-                cols.push(r.try_get::<String, _>(1)?);
-            }
-        }
-        let eq_conjuncts = if cols.is_empty() {
-            "1".to_string()
-        } else {
-            cols.iter()
-                .map(|c| {
-                    let qc = SqlDialectKind::Sqlite.quote_ident(c);
-                    format!("(typeof(OLD.{qc}) = typeof(NEW.{qc}) AND OLD.{qc} IS NEW.{qc})")
-                })
-                .collect::<Vec<_>>()
-                .join(" AND ")
-        };
-        let escaped_tbl = tbl.replace('\'', "''");
-        let t_ins = format!("_portia_wr_t_{idx}_i");
-        let t_del = format!("_portia_wr_t_{idx}_d");
-        let t_upd = format!("_portia_wr_t_{idx}_u");
-        let ddl = format!(
-            "CREATE TEMP TRIGGER {t_ins} AFTER INSERT ON main.{q_tbl} BEGIN \
-                 INSERT INTO _portia_wr_delta VALUES ('{escaped_tbl}', 1); \
-             END; \
-             CREATE TEMP TRIGGER {t_del} AFTER DELETE ON main.{q_tbl} BEGIN \
-                 INSERT INTO _portia_wr_delta VALUES ('{escaped_tbl}', 1); \
-             END; \
-             CREATE TEMP TRIGGER {t_upd} AFTER UPDATE ON main.{q_tbl} BEGIN \
-                 INSERT INTO _portia_wr_delta VALUES ('{escaped_tbl}', NOT ({eq_conjuncts})); \
-             END;"
-        );
-        sqlx::raw_sql(&ddl).execute(&mut *conn).await?;
-        trigger_names.extend([t_ins, t_del, t_upd]);
-    }
-    Ok(trigger_names)
-}
-
-async fn cleanup_without_rowid_temp_triggers(conn: &mut SqliteConnection, trigger_names: &[String]) {
-    for t in trigger_names {
-        let _ = sqlx::raw_sql(&format!("DROP TRIGGER IF EXISTS temp.{t};"))
-            .execute(&mut *conn)
-            .await;
-    }
-    let _ = sqlx::raw_sql("DROP TABLE IF EXISTS temp._portia_wr_delta;")
-        .execute(&mut *conn)
-        .await;
 }
 
 pub(crate) async fn execute_sqlite_write_with_delta(
@@ -334,7 +332,7 @@ pub(crate) async fn execute_sqlite_write_with_delta(
         .fetch_one(&mut *conn)
         .await?;
     let (drv_affected, probe_hook) =
-        execute_with_rowid_hook(&mut *conn, args.sql, args.max_write_rows).await?;
+        execute_with_rowid_hook(&mut *conn, args.sql, BTreeSet::new()).await?;
     let t1: i64 = sqlx::query_scalar("SELECT total_changes()")
         .fetch_one(&mut *conn)
         .await?;
@@ -342,10 +340,9 @@ pub(crate) async fn execute_sqlite_write_with_delta(
     let probe_affected = usize::try_from(drv_affected)
         .unwrap_or(usize::MAX)
         .max(probe_tc_delta);
-    finish_write_checks(probe_affected, args)?;
 
     let has_without_rowid_ops = probe_tc_delta > probe_hook.total_ops;
-    let needs_rowid_cell_cmp = probe_hook.overflowed
+    let needs_rowid_cell_cmp = !probe_hook.sampled_all_rows
         || probe_hook
             .touched
             .values()
@@ -383,120 +380,113 @@ pub(crate) async fn execute_sqlite_write_with_delta(
 
     // Roll back the probe savepoint so pre-write row slices reflect exact pre-DML values, then
     // execute `args.sql` once for real.
-    sqlx::raw_sql("ROLLBACK TO SAVEPOINT _portia_write_probe; RELEASE SAVEPOINT _portia_write_probe;")
-        .execute(&mut *conn)
-        .await?;
+    sqlx::raw_sql(
+        "ROLLBACK TO SAVEPOINT _portia_write_probe; RELEASE SAVEPOINT _portia_write_probe;",
+    )
+    .execute(&mut *conn)
+    .await?;
 
-    let mut rowids_by_table: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
-    for ((sch, tbl, rowid), trace) in &probe_hook.touched {
+    let mut samples = BTreeMap::new();
+    for ((schema, table, rowid), trace) in &probe_hook.touched {
         if trace.needs_cell_comparison() {
-            rowids_by_table
-                .entry((sch.clone(), tbl.clone()))
-                .or_default()
+            samples
+                .entry((schema.clone(), table.clone()))
+                .or_insert_with(Vec::new)
                 .push(*rowid);
         }
     }
-    let mut pre_slices: BTreeMap<(String, String), BTreeMap<i64, Vec<SqliteCellExact>>> =
-        BTreeMap::new();
-    for ((sch, tbl), rids) in &rowids_by_table {
-        pre_slices.insert(
-            (sch.clone(), tbl.clone()),
-            fetch_rowid_slices(&mut *conn, sch, tbl, rids).await?,
-        );
-    }
-
-    let wr_triggers = if has_without_rowid_ops {
-        let wr_tables = list_main_without_rowid_tables(&mut *conn).await?;
-        install_without_rowid_temp_triggers(&mut *conn, &wr_tables).await?
-    } else {
-        Vec::new()
-    };
-
-    struct SqliteCommitStep {
-        affected: usize,
-        hook: HookCollector,
-        wr_rows: Vec<(String, i64)>,
-    }
-
-    let commit_step: Result<SqliteCommitStep, GuardedWriteError> =
-        async {
-            let ct0: i64 = sqlx::query_scalar("SELECT total_changes()")
-                .fetch_one(&mut *conn)
-                .await?;
-            let (c_drv_affected, c_hook) =
-                execute_with_rowid_hook(&mut *conn, args.sql, args.max_write_rows).await?;
-            let ct1: i64 = sqlx::query_scalar("SELECT total_changes()")
-                .fetch_one(&mut *conn)
-                .await?;
-            let wr_rows: Vec<(String, i64)> = if !wr_triggers.is_empty() {
-                sqlx::query_as("SELECT tbl, changed FROM temp._portia_wr_delta")
-                    .fetch_all(&mut *conn)
-                    .await?
-            } else {
-                Vec::new()
-            };
-            let raw_tc_delta = usize::try_from(ct1.saturating_sub(ct0)).unwrap_or(usize::MAX);
-            let user_tc_delta = raw_tc_delta.saturating_sub(wr_rows.len());
-            let affected = usize::try_from(c_drv_affected)
-                .unwrap_or(usize::MAX)
-                .max(user_tc_delta);
-            finish_write_checks(affected, args)?;
-            Ok(SqliteCommitStep {
-                affected,
-                hook: c_hook,
-                wr_rows,
-            })
+    let mut before = BTreeMap::new();
+    let mut journals = BTreeMap::new();
+    for (schema, table) in &probe_hook.tables {
+        let key = (schema.clone(), table.clone());
+        let ids = samples.get(&key);
+        if probe_hook.sampled_all_rows && ids.is_none() {
+            continue;
         }
-        .await;
-
-    if !wr_triggers.is_empty() {
-        cleanup_without_rowid_temp_triggers(&mut *conn, &wr_triggers).await;
+        let cols = table_columns(conn, schema, table).await?;
+        let physical_id = physical_rowid(&cols);
+        if let (true, Some(id), Some(rowids)) = (probe_hook.sampled_all_rows, physical_id, ids) {
+            let rows = fetch_rowid_slices(conn, schema, table, id, rowids).await?;
+            before.insert(key, (id, rows));
+        } else {
+            // If a user has shadowed all three rowid spellings, the hook's physical integer
+            // cannot be looked up by an arbitrary user PK. Compare the observable row multiset.
+            let journal = RowJournal::install(conn, schema, table, false).await?;
+            journals.insert(key, journal);
+        }
     }
-    let SqliteCommitStep {
-        affected,
-        hook: commit_hook,
-        wr_rows,
-    } = commit_step?;
+
+    if has_without_rowid_ops {
+        let tables: Vec<(String, String)> = sqlx::query_as(
+            "SELECT schema, name FROM pragma_table_list WHERE type='table' AND wr != 0",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        for (schema, table) in tables {
+            let journal = RowJournal::install(conn, &schema, &table, true).await?;
+            journals.insert((schema, table), journal);
+        }
+    }
+    let journal_names = journals.values().map(|j| j.log.clone()).collect();
+    let ct0: i64 = sqlx::query_scalar("SELECT total_changes()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let (c_drv_affected, commit_hook) =
+        execute_with_rowid_hook(conn, args.sql, journal_names).await?;
+    let ct1: i64 = sqlx::query_scalar("SELECT total_changes()")
+        .fetch_one(&mut *conn)
+        .await?;
 
     let mut mutated_tables = BTreeSet::new();
     let mut net_changed_tables = BTreeSet::new();
 
-    let mut post_compare_rowids: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
-    for ((sch, tbl, rowid), trace) in &commit_hook.touched {
-        let qref = to_qualified_sqlite_ref(sch, tbl);
-        mutated_tables.insert(qref.clone());
+    for (schema, table) in &commit_hook.tables {
+        mutated_tables.insert(to_qualified_sqlite_ref(schema, table));
+    }
+    let mut post_compare_rowids: BTreeMap<_, Vec<i64>> = BTreeMap::new();
+    for ((schema, table, rowid), trace) in &commit_hook.touched {
+        let key = (schema.clone(), table.clone());
+        if journals.contains_key(&key) {
+            continue;
+        }
         if trace.is_net_inserted() || trace.is_net_deleted() {
-            net_changed_tables.insert(qref);
+            net_changed_tables.insert(to_qualified_sqlite_ref(schema, table));
         } else if trace.needs_cell_comparison() {
-            post_compare_rowids
-                .entry((sch.clone(), tbl.clone()))
-                .or_default()
-                .push(*rowid);
+            post_compare_rowids.entry(key).or_default().push(*rowid);
         }
     }
-
-    for ((sch, tbl), rids) in post_compare_rowids {
-        let qref = to_qualified_sqlite_ref(&sch, &tbl);
+    for (key, ids) in post_compare_rowids {
+        let (schema, table) = &key;
+        let qref = to_qualified_sqlite_ref(schema, table);
         if net_changed_tables.contains(&qref) {
             continue;
         }
-        let post_map = fetch_rowid_slices(&mut *conn, &sch, &tbl, &rids).await?;
-        let pre_map = pre_slices.get(&(sch, tbl));
-        let any_diff = rids
-            .iter()
-            .any(|rid| pre_map.and_then(|m| m.get(rid)) != post_map.get(rid));
-        if any_diff {
+        if let Some((physical_id, pre)) = before.get(&key) {
+            let post = fetch_rowid_slices(conn, schema, table, physical_id, &ids).await?;
+            if ids.iter().any(|id| pre.get(id) != post.get(id)) {
+                net_changed_tables.insert(qref);
+            }
+        } else {
+            // A nondeterministic effect reached a table unseen by the initial sample.
             net_changed_tables.insert(qref);
         }
     }
-
-    for (wr_tbl, changed) in wr_rows {
-        let qref = to_qualified_sqlite_ref("main", &wr_tbl);
-        mutated_tables.insert(qref.clone());
-        if changed != 0 {
+    let mut logged_rows = 0;
+    for ((schema, table), journal) in journals {
+        let (count, changed) = journal.finish(conn).await?;
+        logged_rows += count;
+        let qref = to_qualified_sqlite_ref(&schema, &table);
+        if count > 0 {
+            mutated_tables.insert(qref.clone());
+        }
+        if changed {
             net_changed_tables.insert(qref);
         }
     }
+    let user_changes = usize::try_from(ct1 - ct0 - logged_rows).unwrap_or(usize::MAX);
+    let affected = usize::try_from(c_drv_affected)
+        .unwrap_or(usize::MAX)
+        .max(user_changes);
 
     if affected > 0 && mutated_tables.is_empty() {
         mutated_tables.insert(to_qualified_sqlite_ref(
@@ -514,4 +504,87 @@ pub(crate) async fn execute_sqlite_write_with_delta(
             sequence_changed: seq_before != seq_after,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SqlWriteOp, SqlxMultiDbBackend, WriteConfirmState};
+
+    fn update(db: &SqlxMultiDbBackend, sql: &str) -> crate::backend::GuardedWriteOutcome {
+        db.execute_guarded_write(
+            sql,
+            "items",
+            SqlWriteOp::Update,
+            WriteConfirmState::Ready,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn observes_shadowed_rowids_without_assuming_the_user_pk_is_an_integer() {
+        for columns in [
+            "rowid TEXT",
+            "rowid TEXT, _ROWID_ TEXT",
+            "rowid TEXT, _ROWID_ TEXT, OID TEXT",
+            "rowid TEXT, _ROWID_ TEXT, OID TEXT, a TEXT, b TEXT, PRIMARY KEY (a, b)",
+        ] {
+            let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+            db.execute_raw_setup(&format!(
+                "CREATE TABLE items (value TEXT COLLATE NOCASE, {columns});
+                 INSERT INTO items (rowid, value) VALUES ('opaque', 'a'), ('opaque', 'a');"
+            ))
+            .unwrap();
+            let item = to_qualified_sqlite_ref("main", "items");
+            let write = update(&db, "UPDATE items SET value='A' WHERE rowid='opaque'");
+            assert_eq!(write.rows_affected, 2);
+            assert!(write
+                .sqlite_epoch_delta
+                .unwrap()
+                .net_changed_tables
+                .contains(&item));
+            let same = update(&db, "UPDATE items SET value='A' WHERE rowid='opaque'");
+            assert_eq!(same.rows_affected, 2);
+            assert!(same
+                .sqlite_epoch_delta
+                .unwrap()
+                .net_changed_tables
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn a_broad_write_commits_and_preserves_exact_secondary_table_epochs() {
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        let count = ROWID_SAMPLE_SIZE + 41;
+        db.execute_raw_setup(&format!(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, value);
+             CREATE TABLE audit (id INTEGER PRIMARY KEY, value);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < {count})
+             INSERT INTO items SELECT i, 1 FROM n;
+             INSERT INTO audit SELECT * FROM items;
+             CREATE TRIGGER log_change AFTER UPDATE ON items BEGIN
+                 UPDATE audit SET value=NEW.value WHERE id=NEW.id;
+             END;"
+        ))
+        .unwrap();
+        // INTEGER -> REAL is a storage-class change even when SQLite considers the values equal.
+        let write = update(&db, "UPDATE items SET value=1.0 WHERE id >= 1");
+        let tables = BTreeSet::from([
+            to_qualified_sqlite_ref("main", "items"),
+            to_qualified_sqlite_ref("main", "audit"),
+        ]);
+        assert_eq!(write.rows_affected, 2 * count);
+        assert_eq!(write.mutated_tables, tables);
+        assert_eq!(write.sqlite_epoch_delta.unwrap().net_changed_tables, tables);
+        let same = update(&db, "UPDATE items SET value=1.0 WHERE id >= 1");
+        assert_eq!(same.rows_affected, 2 * count);
+        assert_eq!(same.mutated_tables, tables);
+        assert!(same
+            .sqlite_epoch_delta
+            .unwrap()
+            .net_changed_tables
+            .is_empty());
+    }
 }

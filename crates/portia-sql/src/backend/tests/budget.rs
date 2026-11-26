@@ -1,4 +1,4 @@
-//! Streaming budget limits, cooperative cancellation, transactional `max_write_rows` /
+//! Streaming budget limits, cooperative cancellation, transactional
 //! `WriteConfirmState` guards, and Postgres xact delta / view schema helpers ().
 
 use std::collections::BTreeSet;
@@ -35,7 +35,7 @@ fn unique_temp_sqlite_path(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn streaming_budgets_max_write_rows_operator_veto_and_wal_backup_clone() {
+fn streaming_budgets_bulk_write_operator_veto_and_wal_backup_clone() {
     let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
     db.execute_raw_setup(
         "CREATE TABLE logs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
@@ -109,7 +109,6 @@ fn streaming_budgets_max_write_rows_operator_veto_and_wal_backup_clone() {
             "INSERT INTO logs VALUES (101, 'x')",
             "logs",
             SqlWriteOp::Insert,
-            5,
             WriteConfirmState::Ready,
             Some(&cancel),
         ),
@@ -121,7 +120,6 @@ fn streaming_budgets_max_write_rows_operator_veto_and_wal_backup_clone() {
             "INSERT INTO logs VALUES (101, 'x')",
             "logs",
             SqlWriteOp::Insert,
-            5,
             WriteConfirmState::OperatorVetoed,
             None,
         ),
@@ -132,7 +130,7 @@ fn streaming_budgets_max_write_rows_operator_veto_and_wal_backup_clone() {
     let dst_path = unique_temp_sqlite_path("dst_clone");
     let mut wal_db = SqlxMultiDbBackend::open_target_with_access(
         DbTarget::SqliteFile(src_path.clone()),
-        DbAccessMode::ReadWrite { max_write_rows: 1 },
+        DbAccessMode::ReadWrite,
     )
     .unwrap();
     wal_db
@@ -144,27 +142,22 @@ fn streaming_budgets_max_write_rows_operator_veto_and_wal_backup_clone() {
         .unwrap();
     wal_db.set_read_only(true).unwrap();
     wal_db.set_read_only(false).unwrap();
-    assert_eq!(wal_db.access_mode().max_write_rows(), 1);
-    assert!(matches!(
+    assert_eq!(wal_db.access_mode(), DbAccessMode::ReadWrite);
+    assert_eq!(
         wal_db.execute_guarded_write(
             "UPDATE incidents SET status = 'bulk'",
             "incidents",
             SqlWriteOp::Update,
-            usize::MAX,
             WriteConfirmState::Ready,
             None,
-        ),
-        Err(GuardedWriteError::WriteRowCapExceeded {
-            affected: 2,
-            max_write_rows: 1
-        })
-    ));
+        ).unwrap().rows_affected,
+        2
+    );
     wal_db
         .execute_guarded_write(
             "UPDATE incidents SET status = 'resolved' WHERE id = 1",
             "incidents",
             SqlWriteOp::Update,
-            5,
             WriteConfirmState::Ready,
             None,
         )
@@ -177,7 +170,6 @@ fn streaming_budgets_max_write_rows_operator_veto_and_wal_backup_clone() {
             "DELETE FROM incidents WHERE id = 1",
             "incidents",
             SqlWriteOp::Delete,
-            5,
             WriteConfirmState::Ready,
             None,
         ),

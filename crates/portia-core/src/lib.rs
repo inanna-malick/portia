@@ -49,7 +49,6 @@ pub use domain::{
     ResultPayload, ResultPayloadError, ResultRowObject, ResultRowPresence, SessionInterruptReply,
     SessionPolicyError, SessionResumeAction, SessionWritePolicy, SqlScalar, TableSchema,
     TypedRelation, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
-    DEFAULT_MAX_WRITE_ROWS,
 };
 pub use exo::{
     decode_strict_json_object, validate_framed_wire, AnchorExecVerdict, CaptureSpecItem,

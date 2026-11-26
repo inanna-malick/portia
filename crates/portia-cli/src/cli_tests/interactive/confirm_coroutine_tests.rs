@@ -13,7 +13,7 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
 
-    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path()).unwrap();
     assert!(!driver.is_yolo());
     assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
 
@@ -105,9 +105,7 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
     assert_eq!(driver.db_version(), 1);
 
     // Enabling `--yolo` transitions Mode::Write to AutoContinueDb:
-    let yolo_policy = portia_core::SessionWritePolicy::YoloWrites {
-        max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
-    };
+    let yolo_policy = portia_core::SessionWritePolicy::YoloWrites;
     driver.set_write_policy(yolo_policy).unwrap();
     let tui_yolo = tui_state.with_write_policy(yolo_policy);
     assert_eq!(
@@ -138,7 +136,7 @@ fn boyd_ooda_coroutine_loop_effects_and_write_confirm_trace_rendering() {
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
 
-    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path()).unwrap();
     driver.begin_new_task();
 
     let mut tui_gui = TwoPaneTuiState::new(

@@ -347,7 +347,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     )
     .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 5).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
     let harness = TokenizerHarness::synthetic_byte_bpe(
         &[b"SELECT ".to_vec(), b" FROM ".to_vec(), b" WHERE ".to_vec()],
         b"<eos>",
@@ -451,9 +451,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     //    - Post-write `Verification` `SELECT * FROM items;` is unblocked!
     //    - Once verified (`pending_write == None`, `!vetoed`), `Mode::Abstain` is sealed!
     driver
-        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
-        })
+        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites)
         .unwrap();
     let w_ok = driver.execute_turn(
         Mode::Write,
@@ -521,9 +519,7 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
 
     let mut driver = LiveSqlSessionDriver::open_with_policy(
         tmp.path(),
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
     let harness = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
@@ -652,7 +648,7 @@ fn fk_neighbor_insert_rollback_seals_abstain_and_partial_commit_veto_keeps_resul
     )
     .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 5).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     let desc_orders = driver.execute_turn(Mode::Probe, "DESCRIBE orders;", |_| unreachable!());
     assert!(desc_orders.ok);

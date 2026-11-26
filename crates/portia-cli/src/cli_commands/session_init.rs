@@ -38,7 +38,6 @@ pub(in crate::cli_commands) fn init_headless_sql_worker_session(
         cartridge,
         worker_cmd,
         max_turns,
-        max_write_rows: _,
         ask_reply,
         trace_jsonl,
     } = runtime;

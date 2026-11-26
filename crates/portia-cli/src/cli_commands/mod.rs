@@ -79,9 +79,6 @@ pub struct WorkerRuntimeArgs {
     /// Append complete task/turn/diagnostic receipts as JSON Lines.
     #[arg(long, help_heading = "Builder & Runtime Overrides")]
     pub trace_jsonl: Option<PathBuf>,
-    /// Maximum rows a single `WRITE` statement may modify before automatic `SAVEPOINT` rollback.
-    #[arg(long, help_heading = "Builder & Runtime Overrides")]
-    pub max_write_rows: Option<usize>,
     /// Canned reply (`ALLOW`, `DENY`, `REVISE: <note>`, or clarification text) for non-interactive runs.
     #[arg(long, help_heading = "Builder & Runtime Overrides")]
     pub ask_reply: Option<String>,
@@ -94,16 +91,11 @@ pub struct WorkerRuntimeArgs {
 }
 
 impl WorkerRuntimeArgs {
-    /// Parse `(read_only, yolo, max_write_rows)` fail-closed into [`portia_core::SessionWritePolicy`],
-    /// rejecting `--read-only --max-write-rows <N>` and `--max-write-rows 0`.
+    /// Reject conflicting read-only and pre-authorized write flags.
     pub fn parse_write_policy(
         &self,
     ) -> std::result::Result<portia_core::SessionWritePolicy, portia_core::SessionPolicyError> {
-        portia_core::SessionWritePolicy::try_from_dto_flags(
-            self.read_only,
-            self.yolo,
-            self.max_write_rows,
-        )
+        portia_core::SessionWritePolicy::try_from_dto_flags(self.read_only, self.yolo)
     }
 }
 

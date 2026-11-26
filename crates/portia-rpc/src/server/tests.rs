@@ -345,22 +345,17 @@ fn rpc_door_rejects_contradictory_open_and_resume_params_and_normalizes_pool_key
     });
 
     // 1. Bug #2: `session.open` fails closed at the JSON-RPC door (`-32602`) on contradictory write policy flags:
-    for invalid_open in [
-        json!({ "db": ":memory:", "read_only": true, "yolo": true }),
-        json!({ "db": ":memory:", "read_only": true, "max_write_rows": 10 }),
-        json!({ "db": ":memory:", "max_write_rows": 0 }),
-    ] {
-        let resp = server.dispatch_rpc_request(json!(1), "session.open", Some(invalid_open.clone()));
-        match resp.outcome {
-            JsonRpcOutcome::Error(err) => {
-                assert_eq!(
-                    err.code, JSONRPC_INVALID_PARAMS,
-                    "expected -32602 on {invalid_open}: {err:?}"
-                );
-            }
-            JsonRpcOutcome::Result(val) => {
-                panic!("expected invalid-params rejection on {invalid_open}, got {val}");
-            }
+    let invalid_open = json!({ "db": ":memory:", "read_only": true, "yolo": true });
+    let resp = server.dispatch_rpc_request(json!(1), "session.open", Some(invalid_open.clone()));
+    match resp.outcome {
+        JsonRpcOutcome::Error(err) => {
+            assert_eq!(
+                err.code, JSONRPC_INVALID_PARAMS,
+                "expected -32602 on {invalid_open}: {err:?}"
+            );
+        }
+        JsonRpcOutcome::Result(val) => {
+            panic!("expected invalid-params rejection on {invalid_open}, got {val}");
         }
     }
 
@@ -852,6 +847,14 @@ SCRIPTS = {{
         turn(37272, "WRITE", "Ship order 1.", "UPDATE orders SET status = 'shipped' WHERE order_id = 1;", "</sql>"),
         turn(5574, "ASK", "Ask follow-up before verification.", "Should order 2 stay pending?", "</to_user>"),
     ],
+    "two_writes": [
+        turn(5140, "PROBE", "Show tables.", "SHOW TABLES;", "</sql>"),
+        turn(5140, "PROBE", "Describe orders.", "DESCRIBE orders;", "</sql>"),
+        turn(18104, "READ", "Read orders.", "SELECT order_id, status FROM orders;", "</sql>"),
+        turn(37272, "WRITE", "Ship order 2.", "UPDATE orders SET status = 'shipped' WHERE order_id = 2;", "</sql>"),
+        turn(18104, "READ", "Verify order 2.", "SELECT order_id, status FROM orders WHERE order_id = 2;", "</sql>"),
+        turn(37272, "WRITE", "Return order 2.", "UPDATE orders SET status = 'returned' WHERE order_id = 2;", "</sql>"),
+    ],
     "verify_after_cancel": [
         turn(18104, "READ", "Verify orders after cancel.", "SELECT order_id, status FROM orders WHERE order_id = 1;", "</sql>"),
         turn(27604, "RESULT", "Return verified order.", '{{"rows":[{{"order_id":1,"status":"shipped"}}],"summary":"Verified shipped."}}', "</result>"),
@@ -876,6 +879,8 @@ for line in sys.stdin:
             tok_idx = 0
     if op == "runtime_metadata":
         resp = {{"status": "runtime_metadata", "provenance": {{"cartridge_mounted": False, "cartridge_sha256": None}}}}
+    elif op == "reset_session" and ops_log.with_suffix(".fail_reset").exists():
+        resp = {{"status": "error", "message": "reset failed"}}
     elif op in ("reset_session", "begin_task"):
         t_idx = 0
         tok_idx = 0
@@ -1038,4 +1043,35 @@ for line in sys.stdin:
         turn0_grammar.contains("READ"),
         "Turn 0 of Prompt 2 must allow Mode::Read in mounted grammar: {turn0_grammar}"
     );
+
+    // Once one write has committed, a failure resetting the worker on cancellation must
+    // preserve its receipt in error.data, even though the second write never executes.
+    let first = server.dispatch_rpc_request(
+        json!(30),
+        "session.prompt",
+        Some(json!({ "session_id": sid_confirm, "prompt": "two_writes" })),
+    );
+    assert!(matches!(first.outcome, JsonRpcOutcome::Result(ref v) if v["status"] == "awaiting_ask_reply"), "{first:?}");
+    let second = server.dispatch_rpc_request(
+        json!(31),
+        "session.resume",
+        Some(json!({ "session_id": sid_confirm, "decision": "ALLOW" })),
+    );
+    assert!(matches!(second.outcome, JsonRpcOutcome::Result(ref v) if v["status"] == "awaiting_ask_reply"), "{second:?}");
+    std::fs::write(worker_ops_log.with_extension("fail_reset"), "").unwrap();
+    let cancelled = server.dispatch_rpc_request(
+        json!(32),
+        "session.resume",
+        Some(json!({ "session_id": sid_confirm, "cancel": true })),
+    );
+    let JsonRpcOutcome::Error(err) = cancelled.outcome else {
+        panic!("expected cleanup error: {cancelled:?}");
+    };
+    let data = err.data.expect("cleanup error carries cancellation receipt");
+    assert_eq!(data["writes_committed"], json!(1));
+    let receipt = data["turns"].as_array().unwrap().iter()
+        .find_map(|turn| turn.get("write_commit_receipt"))
+        .expect("approved write carries its typed receipt");
+    assert_eq!(receipt["rows_affected"], json!(1));
+    assert_eq!(receipt["mutated_tables"], json!(["orders"]));
 }

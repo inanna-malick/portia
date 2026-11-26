@@ -303,7 +303,6 @@ fn headless_build_rejects_tui_subcommand_and_tui_flag_cleanly() {
         allow_cartridge_model_mismatch: false,
         max_turns: 4,
         trace_jsonl: None,
-        max_write_rows: None,
         ask_reply: None,
         cartridge: None,
         worker_cmd: None,
@@ -567,53 +566,9 @@ fn cli_fingerprint_subcommand_parses_dtype_and_emits_compatibility_key_json() {
 #[test]
 fn cli_write_policy_doorway_and_inkling_input_source_fail_closed_invariants() {
     use crate::cli_commands::{InklingCompileInputSource, InklingFullStackManifestSpec};
-    use portia_core::{CartridgeBank, LayerIndex, SessionPolicyError, WireBankKey};
+    use portia_core::{CartridgeBank, LayerIndex, WireBankKey};
 
-    // 1. `--read-only --max-write-rows 10` and `--max-write-rows 0` fail closed on `WorkerRuntimeArgs`:
-    let cli_ro_rows = Cli::try_parse_from([
-        "portia-cli",
-        "run",
-        "--db",
-        ":memory:",
-        "--prompt",
-        "SELECT 1",
-        "--read-only",
-        "--max-write-rows",
-        "10",
-    ])
-    .expect("clap parses individual flags");
-    match cli_ro_rows.command {
-        Commands::Run { runtime, .. } => {
-            assert_eq!(
-                runtime.parse_write_policy(),
-                Err(SessionPolicyError::MaxWriteRowsOnReadOnly)
-            );
-        }
-        other => panic!("expected Run, got {other:?}"),
-    }
-
-    let cli_zero_rows = Cli::try_parse_from([
-        "portia-cli",
-        "run",
-        "--db",
-        ":memory:",
-        "--prompt",
-        "SELECT 1",
-        "--max-write-rows",
-        "0",
-    ])
-    .expect("clap parses zero");
-    match cli_zero_rows.command {
-        Commands::Run { runtime, .. } => {
-            assert_eq!(
-                runtime.parse_write_policy(),
-                Err(SessionPolicyError::ZeroMaxWriteRows)
-            );
-        }
-        other => panic!("expected Run, got {other:?}"),
-    }
-
-    // 2. `export-safetensors --include-bank` parses directly via `WireBankKey`'s `FromStr`:
+    // `export-safetensors --include-bank` parses directly via `WireBankKey`'s `FromStr`:
     let cli_export = Cli::try_parse_from([
         "portia-cli",
         "export-safetensors",

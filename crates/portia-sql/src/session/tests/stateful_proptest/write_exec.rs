@@ -226,7 +226,7 @@ pub(super) fn step_write_op(
                 shadow.observe_rejected_write(crate::SqlWriteOp::Delete, "notes");
             }
         }
-        DriverTestOp::WriteExceedRowBudget { decision } => {
+        DriverTestOp::WriteMultipleAccounts { decision } => {
             let reply = reply_for(decision, step_idx);
             let obs = driver.execute_turn(
                 Mode::Write,
@@ -245,12 +245,11 @@ pub(super) fn step_write_op(
                 return Ok(());
             }
             prop_assert!(
-                !obs.ok && obs.rows_affected == 0,
+                obs.ok && obs.rows_affected == 6,
                 "step {step_idx}: {obs:?}"
             );
-            prop_assert_eq!(before_snap, after_snap);
-            shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-            shadow.observe_rejected_write(crate::SqlWriteOp::Update, "accounts");
+            prop_assert_ne!(before_snap, after_snap);
+            shadow.observe_committed_write(&["accounts", "audit_log"], true);
         }
         DriverTestOp::WriteForeignKeyViolation { decision } => {
             let reply = reply_for(decision, step_idx);

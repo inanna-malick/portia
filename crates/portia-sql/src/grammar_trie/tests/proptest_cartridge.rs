@@ -6,32 +6,25 @@ use super::{cart_probed, col_new, *};
 
 proptest! {
     #[test]
-    fn prop_completed_sql_clauses_decoys_and_schema_cartridge_commute(
+    fn prop_completed_sql_and_cartridge_share_the_discovered_columns(
         t1_name in "t1_[a-z]{4,9}",
         t2_name in "t2_[a-z]{4,9}",
         pk_col in "id_[a-z]{3,7}",
         text_col in "code_[a-z]{3,7}",
         int_col in "val_[a-z]{3,7}",
         t2_col in "cap_[a-z]{3,7}",
-        decoy_col in "legacy_[a-z]{3,6}_deprecated",
+        unknown_col in "unknown_[a-z]{3,6}",
         row_id in 1i64..1000i64,
         int_val in 0i64..5000i64,
     ) {
-        prop_assume!([&pk_col, &text_col, &int_col, &t2_col]
-            .iter()
-            .all(|name| !is_quarantined_grammar_trie_decoy_column(name)));
         let s1 = TableSchema::new(
             t1_name.clone(),
             vec![
                 col_new(pk_col.clone(), "INTEGER", true),
                 col_new(text_col.clone(), "TEXT", false),
                 col_new(int_col.clone(), "INTEGER", false),
-                col_new(decoy_col.clone(), "TEXT", false),
             ],
-        )
-        .without_quarantined_decoys();
-        prop_assert!(is_quarantined_grammar_trie_decoy_column(&decoy_col));
-        prop_assert!(!s1.column_name_set().contains(&decoy_col));
+        );
 
         let s2 = TableSchema::new(
             t2_name.clone(),
@@ -64,7 +57,7 @@ proptest! {
             format!("PRAGMA table_info({t1_name});"),
             format!("PRAGMA table_info(unknown_{t1_name});"),
             format!("SELECT * FROM unknown_{t1_name} WHERE {pk_col} = {row_id};"),
-            format!("SELECT {decoy_col} FROM {t1_name} WHERE {pk_col} = {row_id};"),
+            format!("SELECT {unknown_col} FROM {t1_name} WHERE {pk_col} = {row_id};"),
             format!("SELECT {pk_col} FROM {t1_name} UNION SELECT bogus_col FROM {t1_name};"),
             format!("SELECT * FROM {t1_name} WHERE {pk_col} = {row_id}; DROP TABLE {t1_name};"),
             format!("UPDATE {t1_name} SET bogus_col = {int_val} WHERE {pk_col} = {row_id};"),
@@ -77,15 +70,6 @@ proptest! {
             }
         }
 
-        let summary = inspect_top_level_sql_clauses(
-            &format!("SELECT * FROM {t1_name} WHERE {text_col} = 'LEFT JOIN {t2_name} ON x = y GROUP BY z ORDER BY w LIMIT 9';"),
-            &schemas,
-        );
-        prop_assert_eq!(summary.primary_table.as_deref(), Some(t1_name.as_str()));
-        prop_assert_eq!(summary.projection_shape, SqlSelectProjectionShape::LeadingWildcard);
-        prop_assert_eq!(summary.where_shape, SqlWhereClauseShape::EqualityOnly);
-        prop_assert!(!summary.join_shape.has_join() && !summary.has_group_by_clause && !summary.has_order_by_clause && !summary.has_limit_keyword);
-
         let cartridge = cart_probed(&[], &schemas);
         let read_spec = cartridge.grammar_cartridge_spec(Mode::Read);
         prop_assert!(matches!(
@@ -95,7 +79,7 @@ proptest! {
                     && lark.contains(&t2_name)
                     && lark.contains(&pk_col)
                     && lark.contains(&t2_col)
-                    && !lark.contains(&decoy_col)
+                    && !lark.contains(&unknown_col)
         ));
     }
 
@@ -382,8 +366,5 @@ proptest! {
         for dialect in crate::backend::SqlDialectKind::ALL {
             prop_assert!(validate_completed_sql_against_schemas_for_dialect(dialect, &adv_select, &schemas).is_ok());
         }
-        let clause = inspect_top_level_sql_clauses(&adv_select, &schemas);
-        prop_assert_eq!(clause.primary_table.as_deref(), Some(first_tbl.as_str()));
-        prop_assert!(clause.where_shape.is_present() && clause.has_order_by_clause && clause.has_limit_keyword);
     }
 }

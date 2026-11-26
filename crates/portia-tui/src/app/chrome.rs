@@ -55,16 +55,16 @@ pub fn active_turn_mode_status(state: &TwoPaneTuiState) -> (usize, Option<Mode>)
 pub fn confirm_status_badge(state: &TwoPaneTuiState) -> (String, Color) {
     match state.write_policy {
         portia_core::SessionWritePolicy::ReadOnly => ("READ-ONLY".to_string(), Color::Cyan),
-        portia_core::SessionWritePolicy::ConfirmWrites { .. }
-        | portia_core::SessionWritePolicy::YoloWrites { .. }
+        portia_core::SessionWritePolicy::ConfirmWrites
+        | portia_core::SessionWritePolicy::YoloWrites
             if state.latest_write_confirm_state().is_vetoed() =>
         {
             ("WRITE: VETOED".to_string(), Color::Red)
         }
-        portia_core::SessionWritePolicy::YoloWrites { .. } => {
+        portia_core::SessionWritePolicy::YoloWrites => {
             ("WRITE: YOLO".to_string(), Color::Yellow)
         }
-        portia_core::SessionWritePolicy::ConfirmWrites { .. } => {
+        portia_core::SessionWritePolicy::ConfirmWrites => {
             ("WRITE: CONFIRM".to_string(), Color::Green)
         }
     }

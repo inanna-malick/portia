@@ -8,7 +8,7 @@
 
 - `src/main.rs`, `src/lib.rs` — Binary entrypoint and re-exported daily-driver library facade.
 - `src/cli_commands/` (`6` files + `interactive/`) — `clap` subcommand definitions and dispatch:
-  - `mod.rs` — `Cli`, `Commands`, per-subcommand `--db`, and shared `WorkerRuntimeArgs` (`--model`, `--isolate-copy`, `--read-only`, `--yolo`, `--model-family`, `--allow-cartridge-model-mismatch`, `--max-turns`, `--trace-jsonl`, `--max-write-rows: Option<usize>` failing closed on `--read-only --max-write-rows` and `--max-write-rows 0`, `--ask-reply`, `--cartridge`, `--worker-cmd`).
+  - `mod.rs` — `Cli`, `Commands`, per-subcommand `--db`, and shared `WorkerRuntimeArgs` (`--model`, `--isolate-copy`, `--read-only`, `--yolo`, `--model-family`, `--allow-cartridge-model-mismatch`, `--max-turns`, `--trace-jsonl`, `--ask-reply`, `--cartridge`, `--worker-cmd`).
   - `run_cmd.rs` — `portia-cli run` (`--summary-only`, `--tui`) and `portia-cli inspect` (read-only schema JSON dump).
   - `interactive/` — `repl_tui.rs` (`portia-cli repl` and `portia-cli tui --inline/--width/--height/--prompt` entrypoints), `repl_controller.rs` (shared slash-command executor), and `line_input.rs` (`rustyline` prompt reader).
   - `session_cmd.rs` — `portia-cli session {open,prompt,resume,inspect,query,list,reset,close,shutdown-daemon}` (`--socket`) Unix-socket client commands talking to `portia-rpc` (anchoring client `--db`, `--cartridge`, and local `--model` paths against `std::env::current_dir()` before `DaemonSpawnConfig` / `session.open`).

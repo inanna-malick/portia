@@ -6,7 +6,6 @@
 //! - `[Q-4b]` `> 10,000`-row SQLite exact `O(affected_rows)` write delta + `(epoch, schema_version)` catalog cache
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use lark_bpe_proptest::{GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
@@ -23,10 +22,22 @@ use portia_sql::session::{
     SqlExecutionBudget,
 };
 use portia_sql::{
-    DbTarget, GuardedWriteError, QualifiedTableRef, SqlDialectKind, SqlWriteOp, SqlxMultiDbBackend,
+    DbTarget, QualifiedTableRef, SqlDialectKind, SqlWriteOp, SqlxMultiDbBackend,
     TableName,
 };
 use proptest::prelude::*;
+
+fn assert_turn_grammar_matches_independent_mode_queries(driver: &LiveSqlSessionDriver) {
+    let prepared = CachedTurnGrammar::new(driver).unwrap();
+    let expected_modes = driver.legal_modes().unwrap();
+    assert_eq!(prepared.legal_modes, expected_modes);
+    for &mode in expected_modes.as_slice() {
+        assert_eq!(
+            prepared.grammar_cartridge_spec(mode),
+            driver.payload_grammar_spec(mode).unwrap(),
+        );
+    }
+}
 
 fn synthetic_tokenizer() -> TokenizerHarness {
     let merges: Vec<Vec<u8>> = [
@@ -50,7 +61,7 @@ fn parse_wire_json(wire: &str) -> serde_json::Value {
 }
 
 #[test]
-fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification_and_row_caps() {
+fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE routers (router_id INTEGER PRIMARY KEY, hostname TEXT NOT NULL);
          CREATE TABLE flap_events (
@@ -72,24 +83,12 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification_and_row_caps(
          INSERT INTO routers VALUES (1, 'edge-01'), (2, 'edge-02');
          INSERT INTO flap_events VALUES (10, 1, 3), (11, 1, 5);
          INSERT INTO untouched_children VALUES (99, 2);",
-        SessionWritePolicy::YoloWrites {
-            max_write_rows: NonZeroUsize::new(2).unwrap(),
-        },
+        SessionWritePolicy::YoloWrites,
     )
     .unwrap();
     driver.mark_all_tables_probed().unwrap();
     driver.execute_turn(Mode::Read, "SELECT * FROM routers;", |_| unreachable!());
 
-    // 1 router + 2 cascaded flap_events + 2 triggered flap_audit = 5 affected rows > max_write_rows=2:
-    let capped = driver.execute_turn(
-        Mode::Write,
-        "DELETE FROM routers WHERE router_id = 1;",
-        |_| unreachable!(),
-    );
-    assert!(!capped.ok);
-    assert_eq!(driver.db_version(), 0);
-
-    driver.set_max_write_rows(10).unwrap();
     let ok_del = driver.execute_turn(
         Mode::Write,
         "DELETE FROM routers WHERE router_id = 1;",
@@ -106,6 +105,8 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification_and_row_caps(
         0,
         "un-mutated cascade neighbor with 0 matching rows must remain at table_version 0"
     );
+
+    assert_turn_grammar_matches_independent_mode_queries(&driver);
 
     // Reading `untouched_children` is Candidate, while reading `flap_events` AND `flap_audit` are Verification:
     let cand = driver.execute_turn(
@@ -146,7 +147,6 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification_and_row_caps(
             "DELETE FROM p WHERE id = 1",
             "p",
             SqlWriteOp::Delete,
-            10,
             WriteConfirmState::Ready,
             None,
         )
@@ -164,7 +164,7 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification_and_row_caps(
             },
         ])
     );
-    // `ON UPDATE CASCADE` + `ON DELETE SET NULL` (`pre.count == post.count`) also count toward `max_write_rows`
+    // `ON UPDATE CASCADE` + `ON DELETE SET NULL` (`pre.count == post.count`) also affect the receipt count
     // and populate `mutated_tables`:
     let set_null_db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
     set_null_db
@@ -178,29 +178,11 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification_and_row_caps(
              INSERT INTO members VALUES (10, 1), (11, 1);",
         )
         .unwrap();
-    let cap_err = set_null_db
-        .execute_guarded_write(
-            "DELETE FROM teams WHERE id = 1",
-            "teams",
-            SqlWriteOp::Delete,
-            2,
-            WriteConfirmState::Ready,
-            None,
-        )
-        .unwrap_err();
-    assert!(matches!(
-        cap_err,
-        GuardedWriteError::WriteRowCapExceeded {
-            affected: 3,
-            max_write_rows: 2
-        }
-    ));
     let ok_set_null = set_null_db
         .execute_guarded_write(
             "DELETE FROM teams WHERE id = 1",
             "teams",
             SqlWriteOp::Delete,
-            3,
             WriteConfirmState::Ready,
             None,
         )
@@ -220,23 +202,14 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification_and_row_caps(
         ])
     );
 
-    assert!(matches!(
-        GuardedWriteError::NonTransactionalEngine {
-            table: "legacy".into(),
-            engine: "MyISAM".into()
-        }
-        .to_string()
-        .as_str(),
-        s if s.contains("NonTransactionalEngine") && s.contains("MyISAM")
-    ));
+
 }
 
 #[test]
 fn s4a_and_q3a_incomplete_reads_seal_result_preserve_prior_witness_and_emit_clean_wire() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE logs (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-         INSERT INTO logs VALUES (1, printf('%0256d', 1)), (2, printf('%0256d', 2));",
-        5,
+         INSERT INTO logs VALUES (1, printf('%0256d', 1)), (2, printf('%0256d', 2));"
     )
     .unwrap();
     driver.mark_all_tables_probed().unwrap();
@@ -480,14 +453,13 @@ fn q4b_above_10k_rows_sqlite_delta_has_zero_cliff_and_turn_catalog_cache_runs_on
 
     let mut driver = LiveSqlSessionDriver::open_with_policy(
         tmp.path(),
-        SessionWritePolicy::YoloWrites {
-            max_write_rows: NonZeroUsize::new(10).unwrap(),
-        },
+        SessionWritePolicy::YoloWrites,
     )
     .unwrap();
     // Constructor discovered catalog once (`1` call) and populated the `(epoch, schema_version)` cache:
     assert_eq!(driver.backend().catalog_discovery_calls(), 1);
 
+    assert_turn_grammar_matches_independent_mode_queries(&driver);
     driver.mark_all_tables_probed().unwrap();
     assert_eq!(
         driver.backend().catalog_discovery_calls(),
@@ -495,28 +467,11 @@ fn q4b_above_10k_rows_sqlite_delta_has_zero_cliff_and_turn_catalog_cache_runs_on
         "mark_all_tables_probed must hit the warm catalog cache"
     );
 
-    // `prepare_all_legal_mode_grammars` AND `CachedTurnGrammar::new(&driver)` (`legal_modes` + 6 modes)
-    // must match identically and perform `0` additional catalog queries!
-    let single_pass = driver.prepare_all_legal_mode_grammars().unwrap();
-    let multi_call = CachedTurnGrammar::new(&driver).unwrap();
-    assert_eq!(single_pass, multi_call);
-    for mode in [
-        Mode::Probe,
-        Mode::Read,
-        Mode::Write,
-        Mode::Ask,
-        Mode::Result,
-        Mode::Abstain,
-    ] {
-        assert_eq!(
-            single_pass.grammar_cartridge_spec(mode),
-            multi_call.grammar_cartridge_spec(mode)
-        );
-    }
+    assert_turn_grammar_matches_independent_mode_queries(&driver);
     assert_eq!(
         driver.backend().catalog_discovery_calls(),
         1,
-        "7-call turn grammar preparation must execute 0 extra catalog queries on warm cache"
+        "Turn grammar preparation must execute 0 extra catalog queries on warm cache"
     );
 
     // Value-idempotent `UPDATE` on a 15,000-row table (`> 10,000` old cliff!) preserves `db_version == 0`:
@@ -606,8 +561,7 @@ proptest! {
     ) {
         let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
-             INSERT INTO items VALUES (1, printf('%0128d', 1)), (2, printf('%0128d', 2));",
-            5,
+             INSERT INTO items VALUES (1, printf('%0128d', 1)), (2, printf('%0128d', 2));"
         )
         .unwrap();
         driver.mark_all_tables_probed().unwrap();
@@ -681,9 +635,7 @@ proptest! {
         };
         let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
             ddl,
-            SessionWritePolicy::YoloWrites {
-                max_write_rows: NonZeroUsize::new(10).unwrap(),
-            },
+            SessionWritePolicy::YoloWrites,
         )
         .unwrap();
         driver.mark_all_tables_probed().unwrap();

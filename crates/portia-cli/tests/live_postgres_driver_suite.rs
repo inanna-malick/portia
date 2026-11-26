@@ -47,7 +47,7 @@ fn live_postgres_17_driver_cascade_mixed_case_identifiers_and_cte_shadow() {
     let mut direct_pg = portia_cli::LiveSqlSessionDriver::open_session(
         &pg_url,
         false,
-        portia_sql::DbAccessMode::ReadWrite { max_write_rows: 5 },
+        portia_sql::DbAccessMode::ReadWrite,
     )
     .expect("open direct LiveSqlSessionDriver on PostgreSQL");
     // Verify out-of-context WriteSqlConfirm revise + yolo toggle on live PostgreSQL 17:
@@ -59,9 +59,7 @@ fn live_postgres_17_driver_cascade_mixed_case_identifiers_and_cte_shadow() {
     assert!(rev_obs.ok);
     assert_eq!(rev_obs.rows_affected, 0);
     direct_pg
-        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
-        })
+        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites)
         .unwrap();
     let routers_key =
         portia_cli::TableName::for_dialect("bgp_routers", portia_sql::SqlDialectKind::Postgres);

@@ -91,14 +91,6 @@ pub enum EngineError {
     #[error("GrammarTrieValidationError on generated SQL {sql:?}: {detail}")]
     GrammarTrieValidationError { sql: String, detail: String },
     #[error(
-        "MaxWriteRowsExceeded: statement modified {rows_affected} rows (> limit {max_write_rows}) on `{sql}`, rolled back transaction"
-    )]
-    MaxWriteRowsExceeded {
-        rows_affected: usize,
-        max_write_rows: usize,
-        sql: String,
-    },
-    #[error(
         "TransactionFinalizationError: failed to finalize transaction {savepoint}: {error} ({rollback_note})"
     )]
     TransactionFinalizationError {
@@ -137,14 +129,6 @@ impl From<crate::backend::GuardedWriteError> for EngineError {
     fn from(err: crate::backend::GuardedWriteError) -> Self {
         match err {
             crate::backend::GuardedWriteError::Database(sx) => Self::Sqlx(sx),
-            crate::backend::GuardedWriteError::WriteRowCapExceeded {
-                affected,
-                max_write_rows,
-            } => Self::MaxWriteRowsExceeded {
-                rows_affected: affected,
-                max_write_rows,
-                sql: "<guarded_write>".to_string(),
-            },
             other => Self::Backend(other.to_string()),
         }
     }
@@ -171,7 +155,6 @@ impl EngineError {
             Self::AuthorizerDenied { .. } => "AuthorizerDenied",
             Self::ReadOnlySessionViolation { .. } => "ReadOnlySessionViolation",
             Self::GrammarTrieValidationError { .. } => "GrammarTrieValidationError",
-            Self::MaxWriteRowsExceeded { .. } => "MaxWriteRowsExceeded",
             Self::TransactionFinalizationError { .. } => "TransactionFinalizationError",
             Self::ExecutionError { .. } => "ExecutionError",
             Self::SchemaIntrospection { .. } => "SchemaIntrospection",

@@ -8,17 +8,10 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use thiserror::Error;
 
-/// Default maximum rows permitted in a single SQL `UPDATE`/`DELETE` write (`50`).
-pub const DEFAULT_MAX_WRITE_ROWS: usize = 50;
-
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SessionPolicyError {
     #[error("contradictory session write flags: `read_only` and `yolo` cannot both be true")]
     ContradictoryReadOnlyAndYolo,
-    #[error("`max_write_rows` cannot be set when `read_only` is true")]
-    MaxWriteRowsOnReadOnly,
-    #[error("`max_write_rows` must be >= 1, got 0")]
-    ZeroMaxWriteRows,
     #[error("session resume request provided no action (expected cancel, decision/approve/deny, revise, index/choice, or reply/message)")]
     EmptyResumeAction,
     #[error("contradictory session resume fields ({first} conflicts with {second})")]
@@ -30,81 +23,34 @@ pub enum SessionPolicyError {
     InvalidWriteConfirm(#[from] WriteConfirmParseError),
 }
 
-/// Mutually exclusive SQL session write-execution policy (`|Type| == |ValidStates|`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Whether a session can write and whether each write needs approval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SessionWritePolicy {
-    /// Strict read-only transactions (`Mode::Write` sealed at `H = 0`).
     ReadOnly,
-    /// Out-of-context operator approval required before committing writes up to `max_write_rows`.
-    ConfirmWrites { max_write_rows: NonZeroUsize },
-    /// Pre-authorized writes up to `max_write_rows` without interactive operator pause.
-    YoloWrites { max_write_rows: NonZeroUsize },
-}
-
-impl Default for SessionWritePolicy {
-    fn default() -> Self {
-        Self::ConfirmWrites {
-            max_write_rows: NonZeroUsize::new(DEFAULT_MAX_WRITE_ROWS)
-                .unwrap_or(NonZeroUsize::MIN),
-        }
-    }
+    #[default]
+    ConfirmWrites,
+    YoloWrites,
 }
 
 impl SessionWritePolicy {
-    /// Parse `(read_only, yolo, max_write_rows)` CLI/RPC DTO flags into a total [`SessionWritePolicy`],
-    /// failing closed on `(read_only: true, yolo: true)`, `(read_only: true, max_write_rows: Some(_))`,
-    /// or `max_write_rows == Some(0)`.
-    pub fn try_from_dto_flags(
-        read_only: bool,
-        yolo: bool,
-        max_write_rows: Option<usize>,
-    ) -> Result<Self, SessionPolicyError> {
-        if read_only && yolo {
-            return Err(SessionPolicyError::ContradictoryReadOnlyAndYolo);
-        }
-        if read_only {
-            if max_write_rows.is_some() {
-                return Err(SessionPolicyError::MaxWriteRowsOnReadOnly);
-            }
-            return Ok(Self::ReadOnly);
-        }
-        let eff_max = match max_write_rows {
-            None => NonZeroUsize::new(DEFAULT_MAX_WRITE_ROWS).unwrap_or(NonZeroUsize::MIN),
-            Some(n) => NonZeroUsize::new(n).ok_or(SessionPolicyError::ZeroMaxWriteRows)?,
-        };
-        if yolo {
-            Ok(Self::YoloWrites {
-                max_write_rows: eff_max,
-            })
-        } else {
-            Ok(Self::ConfirmWrites {
-                max_write_rows: eff_max,
-            })
+    pub fn try_from_dto_flags(read_only: bool, yolo: bool) -> Result<Self, SessionPolicyError> {
+        match (read_only, yolo) {
+            (true, true) => Err(SessionPolicyError::ContradictoryReadOnlyAndYolo),
+            (true, false) => Ok(Self::ReadOnly),
+            (false, true) => Ok(Self::YoloWrites),
+            (false, false) => Ok(Self::ConfirmWrites),
         }
     }
 
-    #[inline]
     #[must_use]
     pub const fn is_read_only(self) -> bool {
         matches!(self, Self::ReadOnly)
     }
 
-    #[inline]
     #[must_use]
     pub const fn is_yolo(self) -> bool {
-        matches!(self, Self::YoloWrites { .. })
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn max_write_rows(self) -> Option<NonZeroUsize> {
-        match self {
-            Self::ReadOnly => None,
-            Self::ConfirmWrites { max_write_rows } | Self::YoloWrites { max_write_rows } => {
-                Some(max_write_rows)
-            }
-        }
+        matches!(self, Self::YoloWrites)
     }
 }
 

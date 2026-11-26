@@ -75,7 +75,7 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
             .unwrap();
     }
 
-    let mut driver = LiveSqlSessionDriver::open(&db_path, 10).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(&db_path).unwrap();
     driver.mark_all_tables_probed().unwrap();
     assert!(driver
         .probed_table_names()
@@ -179,7 +179,7 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
         });
     });
     lock_ready.wait();
-    let mut concurrent_drv = LiveSqlSessionDriver::open(&db_path, 5).unwrap();
+    let mut concurrent_drv = LiveSqlSessionDriver::open(&db_path).unwrap();
     concurrent_drv.mark_all_tables_probed().unwrap();
     let w2 = concurrent_drv.execute_turn(
         Mode::Write,
@@ -207,9 +207,7 @@ fn unified_fk_enforcement_matches_across_from_setup_sql_open_with_mode_and_clone
         .execute_raw_setup(seed_sql)
         .unwrap();
 
-    let yolo_5 = portia_core::SessionWritePolicy::YoloWrites {
-        max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
-    };
+    let yolo_5 = portia_core::SessionWritePolicy::YoloWrites;
     let mut mem_drv = LiveSqlSessionDriver::from_setup_sql_with_policy(seed_sql, yolo_5).unwrap();
     mem_drv.mark_all_tables_probed().unwrap();
     let obs_mem = mem_drv.execute_turn(
@@ -274,7 +272,7 @@ fn wide_30_row_text_read_truncates_cleanly_within_16kib_and_preserves_at_least_o
     }
     setup.push_str("COMMIT;");
 
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup, 10).unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
     driver.mark_all_tables_probed().unwrap();
 
     let obs = driver.execute_turn(

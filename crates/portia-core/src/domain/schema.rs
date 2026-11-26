@@ -1,7 +1,6 @@
 //! Canonical relational schema descriptors (`CanonicalSqlType`, `ColumnConstraint`, `ColumnSchema`,
 //! `TableSchema`, `ForeignKeyDeleteRule`, `ForeignKeyEdge`).
 
-use super::benchmark_decoys::{is_quarantined_decoy_column_name, ColumnAliasClass};
 use super::foreign_key::ForeignKeyEdge;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -316,12 +315,6 @@ impl ColumnSchema {
     pub const fn nullable(&self) -> bool {
         self.constraint.is_nullable()
     }
-
-    /// Synthetic nursery test-oracle decoy classification (`benchmark_decoys::ColumnAliasClass`).
-    #[must_use]
-    pub fn alias_class(&self) -> ColumnAliasClass {
-        ColumnAliasClass::classify_column_name(&self.name)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,46 +429,5 @@ impl TableSchema {
             .iter()
             .find(|c| c.is_primary_key())
             .map(|c| c.name.as_str())
-    }
-
-    /// Filter non-decoy columns for opt-in synthetic nursery test-oracle checks.
-    #[must_use]
-    pub fn live_columns(&self) -> Vec<&ColumnSchema> {
-        self.columns
-            .iter()
-            .filter(|c| !is_quarantined_decoy_column_name(&c.name))
-            .collect()
-    }
-
-    /// Filter synthetic decoy columns for opt-in nursery test-oracle checks.
-    #[must_use]
-    pub fn decoy_columns(&self) -> Vec<&ColumnSchema> {
-        self.columns
-            .iter()
-            .filter(|c| is_quarantined_decoy_column_name(&c.name))
-            .collect()
-    }
-
-    /// Return a copy omitting synthetic benchmark decoy columns (`benchmark_decoys`).
-    #[must_use]
-    pub fn without_quarantined_decoys(&self) -> Self {
-        let columns = self
-            .columns
-            .iter()
-            .filter(|c| c.is_primary_key() || !is_quarantined_decoy_column_name(&c.name))
-            .cloned()
-            .collect();
-        Self {
-            relation_kind: self.relation_kind,
-            table_name: self.table_name.clone(),
-            columns,
-            row_count: self.row_count,
-            foreign_keys: self.foreign_keys.clone(),
-            referenced_by: self.referenced_by.clone(),
-            check_constraints: self.check_constraints.clone(),
-            unique_constraints: self.unique_constraints.clone(),
-            triggers: self.triggers.clone(),
-            view_definition: self.view_definition.clone(),
-        }
     }
 }

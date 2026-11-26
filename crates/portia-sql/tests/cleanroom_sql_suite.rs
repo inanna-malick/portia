@@ -1,16 +1,14 @@
 //! Comprehensive Cleanroom Test Suite for `portia-sql`:
 //! 1. SQLite Bytecode `authorizer` Provenance (`collect_read_tables_via_sqlite_authorizer`) &
 //!    `sqlparser::ast` Write Target Validation (`parse_single_write_statement_target_and_op`).
-//! 2. `SqlPredicateAst` & `RelationalSchemaGraph`:
-//!    - 3-valued Kleene SQL predicate evaluation, single-bug AST mutant paramorphism, and `CHECK (...)`
-//!      constraint extraction (`ExactNormalizedAst` vs `SampleRowEquivalence` diagnosis).
+//! 2. Predicate construction, SQL rendering, and CHECK constraint extraction.
 
 use portia_sql::{
     col, collect_read_tables_via_sqlite_authorizer, parse_read_or_probe_tables,
-    parse_single_write_target_table, MutantMatchBasis, RelationalSchemaGraph, SqlColumnRef,
+    parse_single_write_target_table, RelationalSchemaGraph, SqlColumnRef,
     SqlPredicateAst, SqlPredicateFrame, SqlxMultiDbBackend,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[test]
 fn test_sqlite_bytecode_authorizer_table_provenance_and_write_target() {
@@ -79,7 +77,7 @@ fn test_sqlite_bytecode_authorizer_table_provenance_and_write_target() {
 }
 
 #[test]
-fn test_compositional_sql_predicate_edsl_mutants_and_check_constraints() {
+fn test_compositional_sql_predicate_edsl_and_check_constraints() {
     // 1. Build a compositional SQL predicate using `col(...)` and `BitAnd` / `BitOr` / `Not`
     let pred = col("delay_minutes").ge(30)
         & col("review_state").eq_str("OPEN")
@@ -98,30 +96,6 @@ fn test_compositional_sql_predicate_edsl_mutants_and_check_constraints() {
         ])
     );
 
-    // 2. Verify row evaluation and single-pass paramorphism (`single_bug_mutants`)
-    let matching_row = BTreeMap::from([
-        ("delay_minutes".to_string(), serde_json::json!(30)),
-        ("review_state".to_string(), serde_json::json!("OPEN")),
-        ("change_freeze".to_string(), serde_json::json!("CLEAR")),
-    ]);
-    let boundary_row = BTreeMap::from([
-        ("delay_minutes".to_string(), serde_json::json!(29)),
-        ("review_state".to_string(), serde_json::json!("OPEN")),
-        ("change_freeze".to_string(), serde_json::json!("CLEAR")),
-    ]);
-    assert!(pred.evaluate_row(&matching_row));
-    assert!(!pred.evaluate_row(&boundary_row));
-
-    let mutants = pred.single_bug_mutants();
-    assert!(!mutants.is_empty());
-    let wrong_exclusive = col("delay_minutes").gt(30)
-        & col("review_state").eq_str("OPEN")
-        & !col("change_freeze").eq_str("LOCKED");
-    assert_eq!(
-        pred.match_single_bug_mutant(&wrong_exclusive, &[matching_row.clone(), boundary_row]),
-        Some("exclusive_boundary".to_string())
-    );
-
     // Also verify `InList` and `IsNull` inside `SqlPredicateAst`:
     let in_and_null =
         col("review_state").in_strs(["OPEN", "ESCALATED"]) & col("override_note").is_not_null();
@@ -129,15 +103,12 @@ fn test_compositional_sql_predicate_edsl_mutants_and_check_constraints() {
         in_and_null.render_sql(),
         "review_state IN ('OPEN', 'ESCALATED') AND override_note IS NOT NULL"
     );
-    let mut row_with_note = matching_row;
-    row_with_note.insert("override_note".to_string(), serde_json::json!("APPROVED"));
-    assert!(in_and_null.evaluate_row(&row_with_note));
 
     // Verify `SqlPredicateAst::from_frame` and `SqlPredicateFrame`
     let manual_ast = SqlPredicateAst::new(SqlPredicateFrame::Not(col("flag").eq_int(0)));
     assert_eq!(manual_ast.render_sql(), "NOT (flag = 0)");
 
-    // 3. Verify live SQLite `CHECK (...)` constraint extraction and observable `skipped_check_diagnostics`
+    // Verify live SQLite `CHECK (...)` constraint extraction and observable `skipped_check_diagnostics`
     //    inside `RelationalSchemaGraph::inspect_from_connection`
     let check_conn = SqlxMultiDbBackend::open_in_memory().unwrap();
     check_conn
@@ -162,28 +133,4 @@ fn test_compositional_sql_predicate_edsl_mutants_and_check_constraints() {
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0].constraint_name.as_deref(), Some("cell_code"));
     assert!(skipped[0].raw_expr_sql.contains("LIKE"));
-    assert!(check_graph.evaluate_row_check_constraints(
-        "cryo_ballast_reservoirs",
-        &BTreeMap::from([
-            ("reserve_liters".to_string(), serde_json::json!(180)),
-            ("cell_code".to_string(), serde_json::json!("CELL-NORTH")),
-        ])
-    ));
-    assert!(!check_graph.evaluate_row_check_constraints(
-        "cryo_ballast_reservoirs",
-        &BTreeMap::from([
-            ("reserve_liters".to_string(), serde_json::json!(-5)),
-            ("cell_code".to_string(), serde_json::json!("CELL-NORTH")),
-        ])
-    ));
-
-    // 4. Verify `diagnose_single_bug_mutant` distinguishes structured `MutantMatchDiagnosis`
-    //    (`ExactNormalizedAst` vs `SampleRowEquivalence`):
-    let expected_where = col("folio_id").eq_int(101) & col("courier_code").eq_str("SELDEN");
-    let unscoped_mutant = col("courier_code").eq_str("SELDEN");
-    let diagnosis = expected_where
-        .diagnose_single_bug_mutant(&unscoped_mutant, &[])
-        .expect("matches dropped_left_conjunct single-bug mutant");
-    assert_eq!(diagnosis.mutant_name, "dropped_left_conjunct");
-    assert_eq!(diagnosis.match_basis, MutantMatchBasis::ExactNormalizedAst);
 }

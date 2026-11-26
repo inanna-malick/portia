@@ -128,9 +128,7 @@ for line in sys.stdin:
 
     let driver = LiveSqlSessionDriver::open_with_policy(
         &db_path,
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(100).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
     let initial_schema = driver.inspect_schema().unwrap();
@@ -255,9 +253,7 @@ for line in sys.stdin:
 
     let driver = LiveSqlSessionDriver::open_with_policy(
         &db_path,
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(100).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
     let schema = driver.inspect_schema().unwrap();
@@ -361,7 +357,7 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqlSessionDriver::open(&db_path, 100).unwrap();
+    let driver = LiveSqlSessionDriver::open(&db_path).unwrap();
     let schema = driver.inspect_schema().unwrap();
     let tui_state = TwoPaneTuiState::new(
         db_path.display().to_string(),
@@ -470,9 +466,7 @@ for line in sys.stdin:
 
     let driver = LiveSqlSessionDriver::open_with_policy(
         &db_path,
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(100).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
     let schema = driver.inspect_schema().unwrap();
@@ -632,7 +626,7 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqlSessionDriver::open(&db_path, 10).unwrap();
+    let driver = LiveSqlSessionDriver::open(&db_path).unwrap();
     let initial_schema = driver.inspect_schema().unwrap();
     let tui_state = TwoPaneTuiState::new(
         db_path.display().to_string(),
@@ -762,9 +756,7 @@ for line in sys.stdin:
 
     let driver = LiveSqlSessionDriver::open_with_policy(
         &db_path,
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(10).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
     let initial_schema = driver.inspect_schema().unwrap();

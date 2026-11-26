@@ -81,7 +81,7 @@ fn open_rpc_session_driver_rejects_missing_local_sqlite_file_without_creating_em
 
     for access in [
         DbAccessMode::ReadOnly,
-        DbAccessMode::ReadWrite { max_write_rows: 10 },
+        DbAccessMode::ReadWrite,
     ] {
         let err = match open_rpc_session_driver(&missing.display().to_string(), false, access) {
             Ok(_) => panic!("expected missing SQLite file to fail closed"),

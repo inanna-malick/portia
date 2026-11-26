@@ -16,7 +16,6 @@ use anyhow::Result;
 pub enum SessionRenderMode {
     JsonStdout,
     SnapshotTui { width: usize, height: usize },
-    LiveTui,
 }
 
 fn format_session_status_detail(state: &TwoPaneTuiState) -> String {
@@ -60,28 +59,14 @@ pub fn execute_session_command(
         ReplCommand::Quit => Ok(false),
         ReplCommand::Help => {
             let help_msg = "Commands: /x, /rows <N|all>, /export <path.csv|path.json>, /status, /trace (/debug, Ctrl+T), /clear (/reset), /tokens, /tui, /quit (Ctrl+D)";
-            if render_mode == SessionRenderMode::LiveTui {
-                tui_state.interactions.push(InteractionItem::HarnessNote {
-                    title: "REPL/TUI Command Help".to_string(),
-                    detail: help_msg.to_string(),
-                });
-            } else {
-                eprintln!("[portia-cli] {help_msg}");
-                emit_snapshot_if_needed(tui_state);
-            }
+            eprintln!("[portia-cli] {help_msg}");
+            emit_snapshot_if_needed(tui_state);
             Ok(true)
         }
         ReplCommand::Status => {
             let detail = format_session_status_detail(tui_state);
-            if render_mode == SessionRenderMode::LiveTui {
-                tui_state.interactions.push(InteractionItem::HarnessNote {
-                    title: format!("Session Status · {}", tui_state.model_scale_spec().scale_badge),
-                    detail,
-                });
-            } else {
-                eprintln!("[portia-cli] {detail}");
-                emit_snapshot_if_needed(tui_state);
-            }
+            eprintln!("[portia-cli] {detail}");
+            emit_snapshot_if_needed(tui_state);
             Ok(true)
         }
         ReplCommand::ToggleExpandedDisplay => {
@@ -95,19 +80,17 @@ pub fn execute_session_command(
                 title: format!("Expanded Display (/x): {state_lbl}"),
                 detail: "Applies immediately to all SQL result observations.".to_string(),
             });
-            if render_mode != SessionRenderMode::LiveTui {
-                eprintln!("[portia-cli] expanded_display={state_lbl}");
-                emit_snapshot_if_needed(tui_state);
-            }
+            eprintln!("[portia-cli] expanded_display={state_lbl}");
+            emit_snapshot_if_needed(tui_state);
             Ok(true)
         }
         ReplCommand::SetRowLimit(raw_arg) => {
-            handle_set_row_limit(&raw_arg, tui_state, render_mode);
+            handle_set_row_limit(&raw_arg, tui_state);
             emit_snapshot_if_needed(tui_state);
             Ok(true)
         }
         ReplCommand::ExportResults(path) => {
-            handle_export_results(&path, tui_state, render_mode);
+            handle_export_results(&path, tui_state);
             emit_snapshot_if_needed(tui_state);
             Ok(true)
         }
@@ -118,19 +101,17 @@ pub fn execute_session_command(
         }
         ReplCommand::Reset => {
             reset_interactive_sql_session(driver, worker, tui_state, needs_session_reset)?;
-            if render_mode != SessionRenderMode::LiveTui {
-                eprintln!("[portia-cli] status=session_reset (model conversation context cleared; database state preserved)");
-            }
+            eprintln!("[portia-cli] status=session_reset (model conversation context cleared; database state preserved)");
             emit_snapshot_if_needed(tui_state);
             Ok(true)
         }
         ReplCommand::Tokens => {
             tui_state.show_inline_token_ids = !tui_state.show_inline_token_ids;
-            print_snapshot_unless_live(tui_state, render_mode);
+            print_snapshot(tui_state, render_mode);
             Ok(true)
         }
         ReplCommand::TuiSnapshot => {
-            print_snapshot_unless_live(tui_state, render_mode);
+            print_snapshot(tui_state, render_mode);
             Ok(true)
         }
         ReplCommand::TaskPrompt(task_prompt) => {
@@ -150,7 +131,7 @@ pub fn execute_session_command(
     }
 }
 
-fn print_snapshot_unless_live(tui_state: &TwoPaneTuiState, render_mode: SessionRenderMode) {
+fn print_snapshot(tui_state: &TwoPaneTuiState, render_mode: SessionRenderMode) {
     match render_mode {
         SessionRenderMode::JsonStdout => {
             let (w, h) = detect_terminal_size();
@@ -159,11 +140,10 @@ fn print_snapshot_unless_live(tui_state: &TwoPaneTuiState, render_mode: SessionR
         SessionRenderMode::SnapshotTui { width, height } => {
             println!("{}", render_two_pane_tui_frame(tui_state, width, height, true));
         }
-        SessionRenderMode::LiveTui => {}
     }
 }
 
-fn handle_set_row_limit(raw_arg: &str, tui_state: &mut TwoPaneTuiState, render_mode: SessionRenderMode) {
+fn handle_set_row_limit(raw_arg: &str, tui_state: &mut TwoPaneTuiState) {
     match parse_row_display_limit_arg(raw_arg) {
         Ok(limit) => {
             tui_state.row_display_limit = limit;
@@ -172,23 +152,19 @@ fn handle_set_row_limit(raw_arg: &str, tui_state: &mut TwoPaneTuiState, render_m
                 title: format!("Row Display Limit -> {desc}"),
                 detail: "Updated result table row cap.".to_string(),
             });
-            if render_mode != SessionRenderMode::LiveTui {
-                eprintln!("[portia-cli] row_display_limit={desc}");
-            }
+            eprintln!("[portia-cli] row_display_limit={desc}");
         }
         Err(err) => {
             tui_state.interactions.push(InteractionItem::HarnessNote {
                 title: "Invalid /rows Argument".to_string(),
                 detail: err.to_string(),
             });
-            if render_mode != SessionRenderMode::LiveTui {
-                eprintln!("{}", format_surfaced_error_ansi(&err));
-            }
+            eprintln!("{}", format_surfaced_error_ansi(&err));
         }
     }
 }
 
-fn handle_export_results(path: &std::path::Path, tui_state: &mut TwoPaneTuiState, render_mode: SessionRenderMode) {
+fn handle_export_results(path: &std::path::Path, tui_state: &mut TwoPaneTuiState) {
     match tui_state.latest_tabular_observation() {
         Some(obs) => match export_observation_to_path(obs, path) {
             Ok((fmt, n_rows, n_cols)) => {
@@ -197,18 +173,14 @@ fn handle_export_results(path: &std::path::Path, tui_state: &mut TwoPaneTuiState
                     title: format!("Exported {}", fmt.label()),
                     detail: detail.clone(),
                 });
-                if render_mode != SessionRenderMode::LiveTui {
-                    eprintln!("[portia-cli] {detail}");
-                }
+                eprintln!("[portia-cli] {detail}");
             }
             Err(err) => {
                 tui_state.interactions.push(InteractionItem::HarnessNote {
                     title: "Export Failed".to_string(),
                     detail: err.to_string(),
                 });
-                if render_mode != SessionRenderMode::LiveTui {
-                    eprintln!("{}", format_surfaced_error_ansi(&err));
-                }
+                eprintln!("{}", format_surfaced_error_ansi(&err));
             }
         },
         None => {
@@ -217,9 +189,7 @@ fn handle_export_results(path: &std::path::Path, tui_state: &mut TwoPaneTuiState
                 title: "Nothing to Export".to_string(),
                 detail: msg.to_string(),
             });
-            if render_mode != SessionRenderMode::LiveTui {
-                eprintln!("[portia-cli] {msg}");
-            }
+            eprintln!("[portia-cli] {msg}");
         }
     }
 }
@@ -315,23 +285,16 @@ fn run_repl_task_prompt(
             if !events.is_empty() {
                 println!("{}", format_human_readable_session_events(&events));
             }
-            if let Some(ref warn) = durable_warning {
-                eprintln!("[portia-cli] {warn}");
-            }
-            if let Err(ref err) = res {
-                eprintln!("{}", format_surfaced_error_ansi(err));
-            }
         }
         SessionRenderMode::SnapshotTui { width, height } => {
             println!("{}", render_two_pane_tui_frame(tui_state, width, height, true));
-            if let Some(ref warn) = durable_warning {
-                eprintln!("[portia-cli] {warn}");
-            }
-            if let Err(ref err) = res {
-                eprintln!("{}", format_surfaced_error_ansi(err));
-            }
         }
-        SessionRenderMode::LiveTui => {}
+    }
+    if let Some(warn) = durable_warning {
+        eprintln!("[portia-cli] {warn}");
+    }
+    if let Err(err) = res {
+        eprintln!("{}", format_surfaced_error_ansi(&err));
     }
     Ok(())
 }
@@ -343,16 +306,13 @@ mod tests {
     use crate::cli_tests::spawn_test_stdio_worker_for_turns;
     use portia_core::{Mode, SessionWritePolicy};
     use std::io;
-    use std::num::NonZeroUsize;
 
     #[test]
     fn repl_interrupted_turn_after_committed_write_preserves_unverified_tables_and_warns() {
         let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
             "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 500);",
-            SessionWritePolicy::YoloWrites {
-                max_write_rows: NonZeroUsize::new(5).unwrap(),
-            },
+            SessionWritePolicy::YoloWrites,
         )
         .unwrap();
         let mut tui_state = TwoPaneTuiState::new(
@@ -386,7 +346,7 @@ mod tests {
             &mut needs_reset,
             5,
             None,
-            SessionRenderMode::LiveTui,
+            SessionRenderMode::JsonStdout,
             &mut frontend,
         )
         .unwrap();
@@ -430,7 +390,7 @@ mod tests {
             &mut needs_reset,
             4,
             None,
-            SessionRenderMode::LiveTui,
+            SessionRenderMode::JsonStdout,
             &mut frontend,
         )
         .unwrap();
@@ -443,9 +403,7 @@ mod tests {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let mut driver = LiveSqlSessionDriver::open_with_policy(
             tmp.path(),
-            SessionWritePolicy::YoloWrites {
-                max_write_rows: NonZeroUsize::new(5).unwrap(),
-            },
+            SessionWritePolicy::YoloWrites,
         )
         .unwrap();
         driver
@@ -462,7 +420,7 @@ mod tests {
         );
 
         // 1. Concurrent external SQLite writer inserts row 2 while Portia's turn fails with 0 Portia writes:
-        let ext_db = crate::driver::LiveSqlSessionDriver::open(tmp.path(), 5).unwrap();
+        let ext_db = crate::driver::LiveSqlSessionDriver::open(tmp.path()).unwrap();
         let mut fail_worker = spawn_test_stdio_worker_for_turns(&[]);
         let mut needs_reset = true;
         let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
@@ -479,7 +437,7 @@ mod tests {
             &mut needs_reset,
             4,
             None,
-            SessionRenderMode::LiveTui,
+            SessionRenderMode::JsonStdout,
             &mut frontend,
         )
         .unwrap();
@@ -511,7 +469,7 @@ mod tests {
             &mut needs_reset,
             5,
             None,
-            SessionRenderMode::LiveTui,
+            SessionRenderMode::JsonStdout,
             &mut frontend,
         )
         .unwrap();
@@ -526,7 +484,7 @@ mod tests {
             &mut needs_reset,
             5,
             None,
-            SessionRenderMode::LiveTui,
+            SessionRenderMode::JsonStdout,
             &mut frontend,
         )
         .unwrap();
@@ -544,7 +502,6 @@ mod tests {
     fn repl_interrupted_turn_without_writes_sets_needs_session_reset() {
         let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, credits INT NOT NULL);",
-            5,
         )
         .unwrap();
         let mut tui_state = TwoPaneTuiState::new(
@@ -565,7 +522,7 @@ mod tests {
             &mut needs_reset,
             4,
             None,
-            SessionRenderMode::LiveTui,
+            SessionRenderMode::JsonStdout,
             &mut frontend,
         )
         .unwrap();

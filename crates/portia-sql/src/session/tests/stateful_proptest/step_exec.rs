@@ -47,7 +47,7 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
         )
         .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 2).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
     let mut shadow = ShadowSqliteEpistemicModel::default();
 
     for (step_idx, op) in ops.iter().enumerate() {
@@ -82,7 +82,7 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
             Mode::Write,
             "UPDATE notes SET body = 'chk' WHERE note_id = 1;",
         );
-        if matches!(shadow.write_policy, portia_core::SessionWritePolicy::ConfirmWrites { .. }) {
+        if matches!(shadow.write_policy, portia_core::SessionWritePolicy::ConfirmWrites) {
             prop_assert_eq!(
                 write_disp,
                 TurnStepDisposition::SuspendForAsk {
@@ -243,7 +243,7 @@ fn step_single_op(
         | DriverTestOp::WriteUpdatePlainNote { .. }
         | DriverTestOp::WriteIdempotentPlainNote { .. }
         | DriverTestOp::WriteDeletePlainNote { .. }
-        | DriverTestOp::WriteExceedRowBudget { .. }
+        | DriverTestOp::WriteMultipleAccounts { .. }
         | DriverTestOp::WriteForeignKeyViolation { .. } => {
             step_write_op(step_idx, op, driver, shadow)?;
         }

@@ -9,8 +9,7 @@ fn causal_epistemic_schema_discovery_and_write_confirm_step_classification() {
         "CREATE TABLE workspace_accounts (account_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, tier TEXT NOT NULL);
          CREATE TABLE api_rate_limits (limit_id INTEGER PRIMARY KEY, name TEXT NOT NULL, rpm INT NOT NULL);
          INSERT INTO workspace_accounts VALUES (101, 'CHAMONIX-RYE', 'ENTERPRISE'), (102, 'ZERMATT-STARTER', 'PRO');
-         INSERT INTO api_rate_limits VALUES (1, 'DEFAULT-TIER', 60);",
-        5,
+         INSERT INTO api_rate_limits VALUES (1, 'DEFAULT-TIER', 60);"
     )
     .unwrap();
 
@@ -67,20 +66,15 @@ fn causal_epistemic_schema_discovery_and_write_confirm_step_classification() {
             },
         }
     );
-    let max_rows = std::num::NonZeroUsize::new(driver.max_write_rows()).unwrap();
     driver
-        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: max_rows,
-        })
+        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites)
         .unwrap();
     assert_eq!(
         driver.classify_coroutine_step_effect(Mode::Write, dml),
         CoroutineStepEffect::AutoContinueDb
     );
     driver
-        .set_write_policy(portia_core::SessionWritePolicy::ConfirmWrites {
-            max_write_rows: max_rows,
-        })
+        .set_write_policy(portia_core::SessionWritePolicy::ConfirmWrites)
         .unwrap();
 
     driver.clear_session_candidate_rows();
@@ -96,8 +90,7 @@ fn writable_check_diagnostic_abstention_requires_data_observed_not_describe_alon
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE notes (id INTEGER PRIMARY KEY);
          CREATE TABLE limits (id INTEGER PRIMARY KEY, amount INTEGER CHECK (amount >= 0));
-         INSERT INTO limits VALUES (1, 10);",
-        5,
+         INSERT INTO limits VALUES (1, 10);"
     )
     .unwrap();
 
@@ -155,8 +148,7 @@ fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_que
             (1, 101, 300),
             (2, 101, 200),
             (3, 102, 400),
-            (4, 103, 100);",
-        5,
+            (4, 103, 100);"
     )
     .unwrap();
 

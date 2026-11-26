@@ -190,7 +190,6 @@ fn generate_turn_records_multi_token_ids_and_followup_turn_indices_increase_mono
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
-        5,
     )
     .unwrap();
     let mut tui_state = TwoPaneTuiState::new(

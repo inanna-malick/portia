@@ -5,13 +5,12 @@ use portia_core::{Mode, WriteConfirmState};
 #[test]
 fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_backend() {
     let mem_driver =
-        LiveSqlSessionDriver::open_target(crate::DbTarget::SqliteMemory, 5, false).unwrap();
+        LiveSqlSessionDriver::open_target(crate::DbTarget::SqliteMemory, false).unwrap();
     assert_eq!(mem_driver.dialect(), crate::SqlDialectKind::Sqlite);
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
          CREATE VIEW v_pops AS SELECT facility_id, pop_code FROM pop_facilities;
-         INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');",
-        5,
+         INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');"
     )
     .unwrap();
     assert!(!driver.catalog_discovered());
@@ -75,9 +74,7 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
          INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');",
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(1).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
 
@@ -119,12 +116,12 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
 
     // A later successful commit resolves a rollback. Starting a task resets both axes.
     assert_eq!(driver.task_epistemic_phase().pending_write, PendingWriteObligation::None);
-    let over_cap = driver.execute_turn(
+    let duplicate_key = driver.execute_turn(
         Mode::Write,
-        "UPDATE pop_facilities SET pop_code = 'NRT-99';",
+        "UPDATE pop_facilities SET facility_id = 1 WHERE facility_id = 2;",
         |_| unreachable!(),
     );
-    assert!(!over_cap.ok);
+    assert!(!duplicate_key.ok);
     assert_eq!(
         driver.task_epistemic_phase().pending_write,
         PendingWriteObligation::UnresolvedRollback
@@ -147,7 +144,7 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
 }
 
 #[test]
-fn readonly_toggle_restores_max_write_rows_and_reserved_keyword_table_tracks_clean_epoch() {
+fn readonly_toggle_restores_yolo_policy_and_reserved_keyword_table_tracks_clean_epoch() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE wallets (id INTEGER PRIMARY KEY, balance INT NOT NULL, tier TEXT NOT NULL);
          CREATE TABLE products (id INTEGER PRIMARY KEY, price INT NOT NULL, tier TEXT NOT NULL);
@@ -155,9 +152,7 @@ fn readonly_toggle_restores_max_write_rows_and_reserved_keyword_table_tracks_cle
          INSERT INTO wallets VALUES (1, 100, 'VIP'), (2, 200, 'HOLD');
          INSERT INTO products VALUES (10, 50, 'STD'), (20, 75, 'HOLD');
          INSERT INTO \"order\" VALUES (1, 'initial');",
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(1).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
 
@@ -175,23 +170,21 @@ fn readonly_toggle_restores_max_write_rows_and_reserved_keyword_table_tracks_cle
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
 
-    // Restore ReadWrite: `max_write_rows` must still be `1` (not `usize::MAX`!):
     driver.set_read_only(false).unwrap();
-    assert_eq!(driver.max_write_rows(), 1);
+    assert!(driver.is_yolo());
     driver.mark_all_tables_probed().unwrap();
     driver.begin_new_task();
 
-    let cap_obs = driver.execute_turn(
+    let update = driver.execute_turn(
         Mode::Write,
         "UPDATE products SET price = 99;",
         |_| unreachable!(),
     );
-    assert!(!cap_obs.ok, "2-row update on products must fail max_write_rows=1");
-    assert!(cap_obs
-        .error
-        .as_deref()
-        .unwrap_or_default()
-        .contains("MaxWriteRowsExceeded"));
+    assert!(update.ok);
+    assert_eq!(update.rows_affected, 2);
+    let verified = driver.execute_turn(Mode::Read, "SELECT * FROM products;", |_| unreachable!());
+    assert!(verified.ok);
+    assert!(!driver.has_unverified_writes());
 
     // Reserved-keyword table `"order"` updates `table_versions` and `pending_write_verifications`
     // under canonical unquoted `TableName("order")` (zero `"\"order\""` quote pollution):
@@ -229,9 +222,7 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
          CREATE TABLE crews(id INTEGER PRIMARY KEY);
          CREATE VIEW site_report AS SELECT id, capacity FROM sites;
          INSERT INTO sites VALUES(1, 12);",
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(1).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
     let desc = driver.execute_turn(Mode::Probe, "DESCRIBE site_report;", |_| unreachable!());
@@ -321,9 +312,7 @@ fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_me
         .collect();
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         &format!("CREATE TABLE metrics(id INTEGER PRIMARY KEY, val INTEGER); {inserts}"),
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(1).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
     driver.mark_all_tables_probed().unwrap();
@@ -364,9 +353,7 @@ fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_s
          END;
          INSERT INTO routers VALUES (1, 'up');
          INSERT INTO notes VALUES (10, 'init');",
-        portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
-        },
+        portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
     driver.mark_all_tables_probed().unwrap();
@@ -431,19 +418,12 @@ fn prior_read_state_transitions_and_session_write_policy_rejects_invalid_combina
     use portia_core::{PriorReadState, ResultRowPresence, SessionPolicyError, SessionWritePolicy};
 
     assert_eq!(
-        SessionWritePolicy::try_from_dto_flags(true, true, None),
+        SessionWritePolicy::try_from_dto_flags(true, true),
         Err(SessionPolicyError::ContradictoryReadOnlyAndYolo)
     );
-    assert_eq!(
-        SessionWritePolicy::try_from_dto_flags(false, false, Some(0)),
-        Err(SessionPolicyError::ZeroMaxWriteRows)
-    );
-    assert!(LiveSqlSessionDriver::from_setup_sql("CREATE TABLE t (id INT PRIMARY KEY);", 0).is_err());
-
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE sensors (id INTEGER PRIMARY KEY, reading INTEGER NOT NULL);
-         INSERT INTO sensors VALUES (1, 42), (2, 84);",
-        5,
+         INSERT INTO sensors VALUES (1, 42), (2, 84);"
     )
     .unwrap();
     driver.mark_all_tables_probed().unwrap();
@@ -505,17 +485,13 @@ fn readonly_opened_session_is_monotonically_locked_and_cannot_escalate_via_set_r
 
     assert!(ro_session.is_read_only());
     assert!(ro_session.backend().is_read_only());
-    assert_eq!(ro_session.max_write_rows(), 0);
 
     // Attempting to escalate a `ReadOnly`-opened session via `set_read_only(false)`,
-    // `set_write_policy`, or `set_max_write_rows` must fail closed while staying ReadOnly:
+    // or an explicit writable policy must leave the session read-only:
     assert!(ro_session.set_read_only(false).is_err());
     assert!(ro_session
-        .set_write_policy(SessionWritePolicy::ConfirmWrites {
-            max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
-        })
+        .set_write_policy(SessionWritePolicy::ConfirmWrites)
         .is_err());
-    assert!(ro_session.set_max_write_rows(5).is_err());
 
     assert!(ro_session.is_read_only());
     assert!(ro_session.backend().is_read_only());

@@ -13,7 +13,6 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
             );
             INSERT INTO alpine_levain_batches VALUES
                 (1, 'chamonix-2026', 2450);",
-        5,
     )
     .unwrap();
     let mut tui_state = TwoPaneTuiState::new(

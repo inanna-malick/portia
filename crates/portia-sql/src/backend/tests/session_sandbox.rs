@@ -74,12 +74,11 @@ fn open_session_isolates_wal_sqlite_via_vacuum_into_and_never_falls_back_from_re
     let session = SqlxMultiDbBackend::open_session(
         src_path.to_str().unwrap(),
         true,
-        DbAccessMode::ReadWrite { max_write_rows: 1 },
+        DbAccessMode::ReadWrite,
     )
     .unwrap();
     assert!(session.is_isolated_copy());
     assert!(!session.access_mode().is_read_only());
-    assert_eq!(session.access_mode().max_write_rows(), 1);
     assert_eq!(
         session.source_db_display().as_str(),
         src_path.display().to_string()
@@ -94,21 +93,19 @@ fn open_session_isolates_wal_sqlite_via_vacuum_into_and_never_falls_back_from_re
             "INSERT INTO vault VALUES (2, 'sandbox_only')",
             "vault",
             SqlWriteOp::Insert,
-            10,
             WriteConfirmState::Ready,
             None,
         )
         .unwrap();
-    assert!(session
+    assert_eq!(session
         .execute_guarded_write(
             "UPDATE vault SET label = 'bulk'",
             "vault",
             SqlWriteOp::Update,
-            10,
             WriteConfirmState::Ready,
             None,
         )
-        .is_err());
+        .unwrap().rows_affected, 2);
     assert_eq!(
         writer
             .query_readonly("SELECT COUNT(*) FROM vault", SqlQueryBudget::default(), None)
@@ -133,7 +130,6 @@ fn open_session_isolates_wal_sqlite_via_vacuum_into_and_never_falls_back_from_re
     )
     .unwrap();
     assert!(reopened.is_read_only());
-    assert_eq!(reopened.access_mode().max_write_rows(), 0);
     assert_eq!(
         reopened
             .query_readonly("SELECT k FROM mem_t", SqlQueryBudget::default(), None)
@@ -234,8 +230,6 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
                     sql,
                     stmt_ref: &stmt_ref,
                     expected_ref: &parsed_exp,
-                    max_write_rows: 8,
-                    cancel_flag: None,
                 };
                 let resolved = verify_resolved_target(dialect, default_sch, &args).unwrap();
                 assert_eq!(
@@ -253,8 +247,6 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
             sql: "UPDATE \"Items\" SET v = 1",
             stmt_ref: &stmt_ref,
             expected_ref: &wrong_case,
-            max_write_rows: 8,
-            cancel_flag: None,
         };
         assert!(matches!(
             verify_resolved_target(dialect, default_sch, &mismatch),
@@ -293,7 +285,6 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
             "UPDATE \"Items\" SET v = 20 WHERE id = 1",
             &qref,
             op,
-            8,
             WriteConfirmState::Ready,
             None,
         )

@@ -6,7 +6,6 @@ fn stateful_multi_prompt_turn_sequence_preserves_model_context_until_explicit_re
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
-        5,
     )
     .unwrap();
     let mut tui_state = TwoPaneTuiState::new(

@@ -20,7 +20,7 @@ pub enum ReadonlyQueryError {
     Internal(String),
 }
 
-/// Closed error algebra for transaction-level write execution and `max_write_rows` enforcement.
+/// Closed error algebra for transaction-level write execution.
 #[derive(Debug, thiserror::Error)]
 pub enum GuardedWriteError {
     #[error("ReadOnlyBackend: write refused on read-only database")]
@@ -29,19 +29,6 @@ pub enum GuardedWriteError {
     OperatorVetoed,
     #[error("InvalidWriteSQL: {0}")]
     InvalidWriteSql(String),
-    #[error(
-        "NonTransactionalEngine: table `{table}` uses storage engine `{engine}` (transactional `InnoDB` required)"
-    )]
-    NonTransactionalEngine { table: String, engine: String },
-    #[error("UnverifiableWriteClosure: table `{table}`: {detail}")]
-    UnverifiableWriteClosure { table: String, detail: String },
-    #[error(
-        "WriteRowCapExceeded: affected {affected} rows exceeds max_write_rows={max_write_rows}"
-    )]
-    WriteRowCapExceeded {
-        affected: usize,
-        max_write_rows: usize,
-    },
     #[error("SQLQueryCancelled: interrupted by cancel_flag")]
     QueryCancelled,
     #[error("database error: {0}")]

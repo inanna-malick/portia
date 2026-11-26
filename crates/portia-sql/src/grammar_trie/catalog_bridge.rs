@@ -7,13 +7,6 @@ use crate::backend::{SqlDialectKind, SqlxMultiDbBackend};
 use crate::bound_sql::bind_sql_for_dialect;
 use crate::engine::EngineError;
 
-/// Return `true` if `name` matches an opt-in synthetic benchmark decoy column (`legacy_*`, `old_*`, `archive_*`, etc.).
-#[inline]
-#[must_use]
-pub fn is_quarantined_grammar_trie_decoy_column(name: &str) -> bool {
-    portia_core::domain::is_quarantined_decoy_column_name(name)
-}
-
 /// Inspect a single table or view's [`TableSchema`] from `db` via canonical discovery.
 #[inline]
 pub fn inspect_table_schema(
