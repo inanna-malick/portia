@@ -180,7 +180,7 @@ fn make_seeded_driver(path: &std::path::Path) -> LiveSqlSessionDriver {
             INSERT INTO audit_log (account_id, note) VALUES (101, 'seed');",
         )
         .unwrap();
-    LiveSqlSessionDriver::open(path, 2).unwrap()
+    LiveSqlSessionDriver::open(path).unwrap()
 }
 
 proptest! {
@@ -333,9 +333,7 @@ fn duplicate_read_trips_cycle_detector_while_post_write_verification_read_succee
     let tmp_partial = tempfile::NamedTempFile::new().unwrap();
     let mut drv_partial = make_seeded_driver(tmp_partial.path());
     drv_partial
-        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(2).unwrap(),
-        })
+        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites)
         .unwrap();
     assert!(drv_partial.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!()).ok);
     assert!(drv_partial.execute_turn(Mode::Read, "SELECT account_id FROM accounts WHERE account_id = 101;", |_| unreachable!()).ok);

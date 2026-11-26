@@ -229,7 +229,6 @@ fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
             "INSERT INTO ledger_entries VALUES (99, 999, 1.0, NULL)",
             "ledger_entries",
             SqlWriteOp::Insert,
-            10,
             WriteConfirmState::Ready,
             None,
         )
@@ -319,7 +318,7 @@ fn guarded_backend_rejects_an_updatable_view_before_any_trigger_runs() {
     for relation in ["public_crews", "main.public_crews"] {
         let error = db.execute_guarded_write(
             &format!("INSERT INTO {relation}(id) VALUES (1)"), relation, SqlWriteOp::Insert,
-            1, WriteConfirmState::Ready, None,
+            WriteConfirmState::Ready, None,
         ).unwrap_err();
         assert!(matches!(error, crate::GuardedWriteError::InvalidWriteSql(_)));
     }
