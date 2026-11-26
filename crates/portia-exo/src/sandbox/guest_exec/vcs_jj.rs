@@ -1195,7 +1195,7 @@ fn op_tracked_tree_digest(
         .map_err(|e| vcs_err("load working copy tree", e))?;
     let (non_empty_vs_base, diff_sha256) = compute_tree_diff_digest(&base_tree, &wc_tree)?;
 
-    Ok(VcsGuestReply::TreeDigest(TrackedTreeDigest {
+    Ok(VcsGuestReply::TreeDigest(Box::new(TrackedTreeDigest {
         git_tree_sha: wc_commit
             .tree_id()
             .as_merge()
@@ -1206,7 +1206,7 @@ fn op_tracked_tree_digest(
         jj_op_id: repo.op_id().hex(),
         non_empty_vs_base,
         diff_sha256,
-    }))
+    })))
 }
 
 fn collect_changed_paths_between_trees(
@@ -1282,11 +1282,11 @@ fn op_seal_checkpoint_commit(
     let ws_path = resolve_ws_dir_path(repo_root, ws_dir);
     let (mut ws, repo, wc_commit) =
         snapshot_workspace(repo_root, &ws_path, &NothingMatcher, false)?;
-    if !wc_commit
+    if wc_commit
         .tree_id()
         .as_merge()
         .as_resolved()
-        .is_some_and(|id| id.hex() == expected_tree.0)
+        .is_none_or(|id| id.hex() != expected_tree.0)
     {
         return Err("the candidate tree changed before sealing the checkpoint".to_string());
     }

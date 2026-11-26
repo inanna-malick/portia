@@ -246,7 +246,7 @@ pub enum VcsGuestReply {
         preserve_root_target_dir: bool,
     },
     Paths(Vec<WorkspaceRelPath>),
-    TreeDigest(TrackedTreeDigest),
+    TreeDigest(Box<TrackedTreeDigest>),
     CommitSha(String),
     ChildSpawned {
         scaffold_commit_id: String,

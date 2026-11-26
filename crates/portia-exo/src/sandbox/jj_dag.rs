@@ -975,7 +975,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
             )
             .await?;
         match reply {
-            VcsGuestReply::TreeDigest(digest) => Ok(digest),
+            VcsGuestReply::TreeDigest(digest) => Ok(*digest),
             other @ (VcsGuestReply::Unit
             | VcsGuestReply::Initialized { .. }
             | VcsGuestReply::Paths(_)
