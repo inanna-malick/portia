@@ -1997,35 +1997,13 @@ fn ensure_tracked_tree_files_materialized_on_disk(
 }
 
 fn op_finalize_to_git_head(repo_root: &Path) -> VcsResult<VcsGuestReply> {
-    let ctl_root = exo_control_root_for_repo(repo_root);
-    let (mut ws, mut repo, mut wc_commit) =
+    let (mut ws, repo, wc_commit) =
         snapshot_workspace(repo_root, repo_root, &NothingMatcher, true)?;
     if wc_commit.has_conflict() {
         return Err("cannot finalize_to_git_head with conflicted root working copy".to_string());
     }
     let final_commit = effective_commit_for_wc(&repo, &wc_commit)?;
     let final_sha = final_commit.id().hex();
-
-    // Always snapshot and preserve any remaining unmerged secondary `jj` workspaces in
-    // `/tmp/exo_ctl/<hash16>/ws/*` and `.exo_workspaces/*` (even when `root_has_diff == true`,
-    // e.g. `@scaffold -> @spawn` runs where root holds `@scaffold` while unmerged children edited
-    // disjoint files) so `export_clean_workspace_patch` can salvage disjoint child deltas.
-    for parent_cand in [repo_root.join(".exo_workspaces"), ctl_root.join("ws")] {
-        if let Ok(rd) = std::fs::read_dir(&parent_cand) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_dir() && p.join(".jj").is_dir() {
-                    let _ = snapshot_workspace(repo_root, &p, &NothingMatcher, true);
-                }
-            }
-        }
-    }
-    if let Ok(reloaded) = ws.repo_loader().load_at_head() {
-        repo = reloaded;
-        if let Ok(reloaded_wc) = workspace_wc_commit(&repo, WorkspaceName::DEFAULT) {
-            wc_commit = reloaded_wc;
-        }
-    }
 
     let exo_bookmarks: Vec<String> = repo
         .view()
