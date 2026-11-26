@@ -145,7 +145,7 @@ where
         max_turns,
         max_tokens_per_turn: portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN,
         reset_policy: if reset_model_session {
-            SessionResetPolicy::ResetModelAndEnvSession
+            SessionResetPolicy::ResetKvPreserveDbSession
         } else {
             SessionResetPolicy::PreserveWarmSessionKv
         },

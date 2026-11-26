@@ -165,9 +165,7 @@ pub fn open_rpc_session_driver(
 ) -> Result<LiveSqlSessionDriver> {
     let policy = match access {
         DbAccessMode::ReadOnly => SessionWritePolicy::ReadOnly,
-        DbAccessMode::ReadWrite { max_write_rows } => {
-            SessionWritePolicy::try_from_dto_flags(false, false, Some(max_write_rows))?
-        }
+        DbAccessMode::ReadWrite => SessionWritePolicy::ConfirmWrites,
     };
     open_rpc_session_driver_with_policy(raw_db, isolate_copy, policy)
 }

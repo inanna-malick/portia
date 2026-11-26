@@ -4,9 +4,8 @@
 use crate::session::ManagedSqlSession;
 use crate::types::PendingOodaTask;
 use portia_core::relay::RelayPhase;
-use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
+use portia_core::{CartridgeBank, PenOwner, RouteTag};
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan};
-use portia_sql::TableSchemaInfo;
 
 /// Semantic role of a recorded wire span in a session's live KV/DeltaNet context window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +58,6 @@ pub struct RecordedContextSpan {
 pub struct SessionContextLedger {
     pub model_name: String,
     pub cartridge_label: String,
-    pub tables: Vec<TableSchemaInfo>,
     pub spans: Vec<RecordedContextSpan>,
     pub total_context_tokens: usize,
     pub cartridge_switch_count: usize,
@@ -72,12 +70,10 @@ impl SessionContextLedger {
     pub fn new(
         model_name: impl Into<String>,
         cartridge_label: impl Into<String>,
-        tables: Vec<TableSchemaInfo>,
     ) -> Self {
         Self {
             model_name: model_name.into(),
             cartridge_label: cartridge_label.into(),
-            tables,
             spans: Vec::new(),
             total_context_tokens: 0,
             cartridge_switch_count: 0,
@@ -172,7 +168,7 @@ impl ManagedSqlSession {
         self.ledger.next_turn_index
     }
 
-    /// Flush newly appended [`EpisodeMachine`] wire spans & executed observations into `ledger`.
+    /// Record newly appended episode wire spans in the session ledger.
     pub(crate) fn sync_episode_progress(&mut self, task: &mut PendingOodaTask) {
         let spans = task.machine.spans();
         for span in &spans[task.recorded_span_cursor..] {
@@ -223,15 +219,5 @@ impl ManagedSqlSession {
             );
         }
         task.recorded_span_cursor = spans.len();
-
-        let events = task.machine.events();
-        for ev in &events[task.synced_event_cursor..] {
-            if ev.mode == Mode::Write && ev.observation.ok {
-                if let Ok(fresh) = self.driver.inspect_schema() {
-                    self.ledger.tables = fresh;
-                }
-            }
-        }
-        task.synced_event_cursor = events.len();
     }
 }

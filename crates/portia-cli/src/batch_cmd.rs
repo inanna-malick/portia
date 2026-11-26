@@ -19,7 +19,6 @@ use portia_rpc::open_local_session_driver_with_policy;
 use portia_sql::scrub_db_url_error;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 /// One task line read from `--tasks-jsonl` in `portia-cli batch`.
@@ -39,21 +38,16 @@ pub struct BatchTaskSpec {
     pub ask_reply: Option<String>,
     #[serde(default)]
     pub max_turns: Option<usize>,
-    #[serde(default)]
-    pub max_write_rows: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_jsonl: Option<PathBuf>,
 }
 
 impl BatchTaskSpec {
-    /// Validate this task record's own `(read_only, yolo, max_write_rows)` flags fail-closed,
-    /// rejecting `(read_only: true, yolo: true)`, `(read_only: true, max_write_rows: Some(_))`,
-    /// or `max_write_rows == Some(0)`.
+    /// Reject conflicting read-only and pre-authorized write flags.
     pub fn validate_write_policy(&self) -> std::result::Result<SessionWritePolicy, SessionPolicyError> {
         SessionWritePolicy::try_from_dto_flags(
             self.read_only.unwrap_or(false),
             self.yolo.unwrap_or(false),
-            self.max_write_rows,
         )
     }
 
@@ -70,16 +64,7 @@ impl BatchTaskSpec {
             None if eff_read_only => false,
             None => default_policy.is_yolo(),
         };
-        let eff_max_rows = match self.max_write_rows {
-            Some(n) => Some(n),
-            None if eff_read_only => None,
-            None => Some(
-                default_policy
-                    .max_write_rows()
-                    .map_or(portia_core::DEFAULT_MAX_WRITE_ROWS, NonZeroUsize::get),
-            ),
-        };
-        SessionWritePolicy::try_from_dto_flags(eff_read_only, eff_yolo, eff_max_rows)
+        SessionWritePolicy::try_from_dto_flags(eff_read_only, eff_yolo)
     }
 }
 
@@ -154,7 +139,6 @@ pub fn run_batch_command(
         allow_cartridge_model_mismatch,
         max_turns: default_max_turns,
         trace_jsonl: default_trace_jsonl,
-        max_write_rows: _,
         ask_reply: default_ask_reply,
         cartridge,
         worker_cmd,

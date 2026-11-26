@@ -37,7 +37,7 @@ use portia_core::KvPrefillDisposition;
 use portia_nursery::procedural_sql::{
     evaluate_node_submission, write_node_pre_state_sqlite_file, NodeEvalVerdict, NodeSubmission,
     ObservedTurnStep, OracleFailure, ProceduralSqlWorld, PublicRoomEvidence, ScenarioBranchNode,
-    ScenarioBranchTree, DEFAULT_DRIVER_MAX_WRITE_ROWS,
+    ScenarioBranchTree,
 };
 use portia_runtime::{
     replay_wire_spans_into_worker, AskChitchatPolicy, AskWidgetKind, CaptureRequest, EpisodeConfig,
@@ -265,7 +265,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let effective_parent_wire = inherited.wire_history;
     let effective_parent_probes = inherited.ancestor_probes;
     let inherited_history = inherited.inherited_history;
-    let mut driver = LiveSqlSessionDriver::open(&child_sqlite_path, DEFAULT_DRIVER_MAX_WRITE_ROWS)?;
+    let mut driver = LiveSqlSessionDriver::open(&child_sqlite_path)?;
     warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
 
     let is_live = worker.is_some();

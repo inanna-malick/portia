@@ -256,8 +256,7 @@ fn rpc_breakpoint_views_write_confirm_revise_deny_allow_cancel_and_sql_grids() {
         "session.open",
         json!({
             "db": tickets_db.display().to_string(),
-            "label": "confirm-tickets",
-            "max_write_rows": 5
+            "label": "confirm-tickets"
         }),
     );
     assert_eq!(opened["session_id"], json!("s-2"));

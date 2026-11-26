@@ -9,7 +9,6 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
              CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, total INT NOT NULL);
              INSERT INTO customers VALUES (1, 'Inanna', 'gold'), (2, 'Mira', 'silver');
              INSERT INTO orders VALUES (101, 1, 250), (102, 1, 150), (103, 2, 80);",
-        1,
     )
     .unwrap();
     let schema = driver.inspect_schema().unwrap();
@@ -42,24 +41,18 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
     );
     assert_eq!(complex_read.rows.len(), 2);
 
-    // 3. Attempting a mass UPDATE exceeding `max_write_rows = 1` automatically rolls back SAVEPOINT:
+    // 3. Operator approval applies to all rows matched by the submitted SQL.
     let mass_write = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET total = 999 WHERE customer_id = 1",
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
-    assert!(!mass_write.ok);
-    assert!(mass_write
-        .error
-        .as_deref()
-        .unwrap()
-        .contains("MaxWriteRowsExceeded"));
+    assert!(mass_write.ok);
+    assert_eq!(mass_write.rows_affected, 2);
 
     // 4. With `--yolo`, bounded single-row UPDATE executes without invoking the confirmation callback:
     driver
-        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites {
-            max_write_rows: std::num::NonZeroUsize::new(1).unwrap(),
-        })
+        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites)
         .unwrap();
     let single_write = driver.execute_turn(
         Mode::Write,
@@ -80,6 +73,33 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
 }
 
 #[test]
+fn headless_worker_reset_preserves_unverified_writes() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE stock (id INTEGER PRIMARY KEY, qty INTEGER);
+         INSERT INTO stock VALUES (1, 5);",
+    )
+    .unwrap();
+    let write = driver.execute_turn(
+        Mode::Write,
+        "UPDATE stock SET qty = 7 WHERE id = 1",
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
+    );
+    assert!(write.ok);
+    let mut worker = super::spawn_test_stdio_worker_for_turns(&[]);
+    let result = crate::worker::run_headless_epistemic_turn_sequence_with_widget_into(
+        &mut driver,
+        &mut worker,
+        "Continue after resetting the worker.",
+        1,
+        true,
+        &mut Vec::new(),
+        |_, _| unreachable!("worker has no scripted turns"),
+    );
+    assert!(result.is_err());
+    assert!(driver.has_unverified_writes());
+}
+
+#[test]
 fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eof_guards() {
     let tmp_dir = tempfile::tempdir().unwrap();
     let missing_path = tmp_dir.path().join("does_not_exist.sqlite");
@@ -94,7 +114,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
         .contains("SQLite database file not found"));
     assert!(!missing_path.exists());
 
-    let err_rw = LiveSqlSessionDriver::open(&missing_path, 10).err().unwrap();
+    let err_rw = LiveSqlSessionDriver::open(&missing_path).err().unwrap();
     assert!(err_rw
         .to_string()
         .contains("SQLite database file not found"));
@@ -104,7 +124,6 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     let mut ro_driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, val INT NOT NULL);
              INSERT INTO items VALUES (1, 10);",
-        10,
     )
     .unwrap();
     ro_driver.set_read_only(true).unwrap();
@@ -159,7 +178,6 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
         let mut rw_driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE items (id INTEGER PRIMARY KEY, val INT NOT NULL);
              INSERT INTO items VALUES (1, 10);",
-            10,
         )
         .unwrap();
         let mut neg_reader = io::Cursor::new(neg.as_bytes());
@@ -188,7 +206,6 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     let mut rev_driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, val INT NOT NULL);
          INSERT INTO items VALUES (1, 10);",
-        10,
     )
     .unwrap();
     let mut rev_reader = io::Cursor::new(&b"REVISE: keep val at 25 instead\n"[..]);

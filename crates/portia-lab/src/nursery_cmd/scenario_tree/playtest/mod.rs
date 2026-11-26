@@ -15,7 +15,6 @@ use portia_core::Mode;
 use portia_nursery::procedural_sql::{
     evaluate_node_submission, write_node_pre_state_sqlite_file, InteractionChannel, NodeSubmission,
     ObservedTurnStep, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
-    DEFAULT_DRIVER_MAX_WRITE_ROWS,
 };
 use portia_runtime::TurnCycleDetector;
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
@@ -101,7 +100,7 @@ fn open_rehydrated_driver_and_cycles(
         })?;
     }
 
-    let mut driver = LiveSqlSessionDriver::open(sqlite_path, DEFAULT_DRIVER_MAX_WRITE_ROWS)?;
+    let mut driver = LiveSqlSessionDriver::open(sqlite_path)?;
     warm_driver_for_node(&mut driver, node, ancestor_probes)
         .context("playtest ancestor probe replay failed")?;
 

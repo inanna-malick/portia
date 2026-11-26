@@ -117,7 +117,7 @@ impl ManagedSqlSession {
         let working_db_display = driver.backend().working_db_display().clone();
         let is_isolated_copy = driver.backend().is_isolated_copy();
         let ledger =
-            SessionContextLedger::new(&worker_model_id, cart_label.clone(), tables.clone());
+            SessionContextLedger::new(&worker_model_id, cart_label.clone());
 
         let effective_defaults = RpcServerCliArgs {
             default_model: defaults.default_model.clone(),
@@ -241,7 +241,6 @@ impl ManagedSqlSession {
         self.task_count = 0;
         self.driver.clear_session_candidate_rows();
         self.worker.reset_session()?;
-        self.ledger.tables = self.driver.inspect_schema()?;
 
         Ok(json!({
             "session_id": self.session_id,

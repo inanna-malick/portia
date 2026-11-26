@@ -240,16 +240,13 @@ mod tests {
         TwoPaneTuiState,
     };
     use portia_core::{Mode, SessionWritePolicy};
-    use std::num::NonZeroUsize;
 
     #[test]
     fn run_tui_interrupted_after_committed_write_preserves_unverified_tables_and_emits_warning() {
         let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
             "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
              INSERT INTO orders VALUES (1, 'pending');",
-            SessionWritePolicy::YoloWrites {
-                max_write_rows: NonZeroUsize::new(5).unwrap(),
-            },
+            SessionWritePolicy::YoloWrites,
         )
         .unwrap();
         let mut tui_state = TwoPaneTuiState::new(
@@ -303,7 +300,7 @@ mod tests {
     #[test]
     fn run_tui_external_sqlite_writer_during_failed_read_reports_zero_committed_writes() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        let mut driver = LiveSqlSessionDriver::open(tmp.path(), 5).unwrap();
+        let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
         driver
             .execute_raw_setup(
                 "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
@@ -337,7 +334,7 @@ mod tests {
         assert!(res.is_err());
 
         // Concurrent external connection commits an INSERT before outcome reconciliation:
-        let ext = LiveSqlSessionDriver::open(tmp.path(), 5).unwrap();
+        let ext = LiveSqlSessionDriver::open(tmp.path()).unwrap();
         ext.backend()
             .execute_raw_setup("INSERT INTO orders VALUES (2, 'external');")
             .unwrap();

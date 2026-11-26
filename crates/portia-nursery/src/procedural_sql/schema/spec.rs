@@ -13,7 +13,6 @@ pub const MIN_PROCEDURAL_COLUMNS: usize = 5;
 pub const MAX_PROCEDURAL_COLUMNS: usize = 100;
 pub const MAX_PROCEDURAL_DECOYS: usize = 25;
 pub const MAX_PROCEDURAL_HAYSTACK_ROWS: usize = 1_000;
-pub const DEFAULT_DRIVER_MAX_WRITE_ROWS: usize = 100;
 
 /// Seed-slot identifier for focal rows in [`super::ProceduralSqlWorld::primary_rows`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -36,8 +36,6 @@ pub enum SessionSubcommand {
         #[arg(long, help_heading = "Builder & Runtime Overrides")]
         max_turns: Option<usize>,
         #[arg(long, help_heading = "Builder & Runtime Overrides")]
-        max_write_rows: Option<usize>,
-        #[arg(long, help_heading = "Builder & Runtime Overrides")]
         capture_layer: Option<portia_core::LayerIndex>,
         #[arg(long, help_heading = "Builder & Runtime Overrides")]
         worker_cmd: Option<String>,
@@ -138,7 +136,6 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
             label,
             cartridge,
             max_turns,
-            max_write_rows,
             capture_layer,
             worker_cmd,
             model_family,
@@ -173,7 +170,6 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
                 yolo: yolo.then_some(true),
                 isolate_db_copy: isolate_copy.then_some(true),
                 max_turns,
-                max_write_rows,
                 capture_layer,
                 worker_cmd: worker_cmd.clone(),
                 model_family: model_family.clone(),

@@ -92,8 +92,7 @@ impl ManagedSqlSession {
         self.clear_kv_tracking();
         self.needs_session_reset = true;
         self.state = SessionRunState::Idle;
-        self.worker.reset_session()?;
-        self.ledger.tables = self.driver.inspect_schema()?;
+        let reset_result = self.worker.reset_session();
 
         let mut out = serde_json::Map::new();
         out.insert("session_id".into(), json!(self.session_id));
@@ -105,6 +104,13 @@ impl ManagedSqlSession {
             out.insert("db_version_before".into(), json!(db_ver_before));
             out.insert("turns".into(), serde_json::to_value(turns)?);
         }
+        if let Err(error) = reset_result {
+            return Err(RpcDomainErrorWithData {
+                message: format!("cancelled task but worker reset failed: {error}"),
+                data: Value::Object(out),
+            }
+            .into());
+        }
         Ok(Value::Object(out))
     }
 
@@ -115,9 +121,6 @@ impl ManagedSqlSession {
     ) -> Result<Value> {
         let _ = self.worker.reset_session();
         self.clear_kv_tracking();
-        if let Ok(fresh_tables) = self.driver.inspect_schema() {
-            self.ledger.tables = fresh_tables;
-        }
         self.needs_session_reset = true;
         self.state = SessionRunState::Idle;
 
@@ -172,11 +175,6 @@ impl ManagedSqlSession {
         completion: RunCompletionState,
         err_ref: Option<&anyhow::Error>,
     ) -> Result<Value> {
-        if self.driver.db_version() != task.db_version_before {
-            if let Ok(fresh_tables) = self.driver.inspect_schema() {
-                self.ledger.tables = fresh_tables;
-            }
-        }
         let events = task.machine.events();
         let mut receipt = summarize_session_outcome(
             events,

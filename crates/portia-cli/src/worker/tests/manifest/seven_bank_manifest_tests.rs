@@ -12,7 +12,6 @@ use std::time::Duration;
 fn seven_bank_manifest_routes_prefill_segments_and_mode_plan_with_per_mode_fallback() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
-        5,
     )
     .unwrap();
 

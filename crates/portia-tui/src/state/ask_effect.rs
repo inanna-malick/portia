@@ -36,10 +36,10 @@ impl TwoPaneTuiState {
         match mode {
             Mode::Probe | Mode::Read => CoroutineStepEffect::AutoContinueDb,
             Mode::Write => match self.write_policy {
-                SessionWritePolicy::ReadOnly | SessionWritePolicy::YoloWrites { .. } => {
+                SessionWritePolicy::ReadOnly | SessionWritePolicy::YoloWrites => {
                     CoroutineStepEffect::AutoContinueDb
                 }
-                SessionWritePolicy::ConfirmWrites { .. } => {
+                SessionWritePolicy::ConfirmWrites => {
                     CoroutineStepEffect::SuspendForGuiChoice {
                         lead_in_prose: String::new(),
                         gui_mode: AskInteractionMode::WriteSqlConfirm {

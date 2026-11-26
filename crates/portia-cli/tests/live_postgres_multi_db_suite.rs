@@ -1,6 +1,6 @@
 //! Live-fire PostgreSQL 17 end-to-end integration suite verifying
 //! `SqlxMultiDbBackend` + `sea-schema` discovery + `portia-cli rpc --stdio` out-of-context
-//! `[MODE: WRITE]` confirmation (`ALLOW`, `DENY`, `REVISE`) and `MaxWriteRowsExceeded` rollback
+//! `[MODE: WRITE]` confirmation (`ALLOW`, `DENY`, `REVISE`) and multi-row commits
 //! over a real local PostgreSQL server (`initdb` + `pg_ctl`). Skips cleanly when absent.
 
 mod pg_support;
@@ -38,10 +38,13 @@ OPERATOR_VETO_TASK = [
     turn(13732, "ABSTAIN", 1102, "Respect operator DENY on flap_id=20.", 2102, "Operator denied update on flap_id=20.", "</to_user>"),
 ]
 
-ROW_CAP_ROLLBACK_TASK = [
-    turn(37272, "WRITE", 1201, "Attempt multi-row update exceeding max_write_rows=1.", 2201,
+BULK_UPDATE_TASK = [
+    turn(37272, "WRITE", 1201, "Apply the approved multi-row update.", 2201,
          "UPDATE bgp_routers SET hostname = 'bulk-overwrite'", "</sql>"),
-    turn(13732, "ABSTAIN", 1202, "Report row-cap rollback.", 2202, "Bulk update exceeded max_write_rows=1 and rolled back.", "</to_user>"),
+    turn(18104, "READ", 1202, "Verify both hostnames.", 2202,
+         "SELECT hostname FROM bgp_routers ORDER BY router_id", "</sql>"),
+    turn(27604, "RESULT", 1203, "Report updated hostnames.", 2203,
+         '{"rows":[{"hostname":"bulk-overwrite"},{"hostname":"bulk-overwrite"}],"summary":"Verified."}', "</result>"),
 ]
 
 active_script = CONFIRM_ALLOW_TASK
@@ -53,7 +56,7 @@ for line in sys.stdin:
     op, blob = req.get("op"), json.dumps(req)
     if "pg_confirm_allow_task" in blob: active_script = CONFIRM_ALLOW_TASK
     elif "pg_operator_veto_task" in blob: active_script = OPERATOR_VETO_TASK
-    elif "pg_row_cap_task" in blob: active_script = ROW_CAP_ROLLBACK_TASK
+    elif "pg_bulk_update_task" in blob: active_script = BULK_UPDATE_TASK
     if op == "runtime_metadata":
         import hashlib, pathlib
         csha = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
@@ -154,7 +157,7 @@ impl Drop for LivePgRpcClient {
 }
 
 #[test]
-fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
+fn live_postgres_17_rpc_discovery_ooda_write_confirmation_end_to_end() {
     let Some(cluster) = PostgresTestCluster::try_start() else {
         eprintln!("SKIP live_postgres_multi_db_suite: `initdb`/`pg_ctl` not on PATH");
         return;
@@ -202,7 +205,7 @@ fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
 
     let opened = client.call_ok(
         "session.open",
-        json!({ "db": pg_url, "label": "pg17-live", "max_write_rows": 1 }),
+        json!({ "db": pg_url, "label": "pg17-live" }),
     );
     let sid = opened["session_id"].as_str().unwrap().to_string();
     assert_eq!(opened["db_path"], json!(expected_redacted));
@@ -293,14 +296,14 @@ fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
     assert_eq!(veto_res["status"], json!("abstained"));
     assert_eq!(veto_res["writes_committed"], json!(0));
 
-    // 3. Approved multi-row write exceeding `max_write_rows=1` rolls back cleanly via PG SAVEPOINT:
-    let cap_pause = client.call_ok("session.prompt", json!({ "session_id": sid, "prompt": "Run pg_row_cap_task" }));
-    assert_eq!(cap_pause["status"], json!("awaiting_ask_reply"));
-    let cap_res = client.call_ok("session.resume", json!({ "session_id": sid, "decision": "ALLOW" }));
-    assert_eq!(cap_res["status"], json!("abstained"));
-    assert_eq!(cap_res["writes_committed"], json!(0));
-    assert_eq!(cap_res["turns"][0]["ok"], json!(false));
-    assert!(cap_res["turns"][0]["error"].as_str().unwrap_or_default().contains("MaxWriteRowsExceeded"));
+    // 3. Approved multi-row update commits to PostgreSQL.
+    let bulk_pause = client.call_ok("session.prompt", json!({ "session_id": sid, "prompt": "Run pg_bulk_update_task" }));
+    assert_eq!(bulk_pause["status"], json!("awaiting_ask_reply"));
+    let bulk_res = client.call_ok("session.resume", json!({ "session_id": sid, "decision": "ALLOW" }));
+    assert_eq!(bulk_res["status"], json!("completed"));
+    assert_eq!(bulk_res["writes_committed"], json!(1));
+    assert_eq!(bulk_res["turns"][0]["ok"], json!(true));
+    assert_eq!(bulk_res["turns"][0]["rows_affected"], json!(2));
 
     let (veto_note, hosts): (String, Vec<String>) = rt.block_on(async {
         let note = sqlx::query_scalar("SELECT mitigation_note FROM bgp_flap_events WHERE flap_id = 20")
@@ -314,7 +317,7 @@ fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
         (note, hosts)
     });
     assert_eq!(veto_note, "untouched-veto");
-    assert_eq!(hosts, vec!["edge-nrt-01".to_string(), "edge-fra-02".to_string()]);
+    assert_eq!(hosts, vec!["bulk-overwrite", "bulk-overwrite"]);
 
     let _ = client.call_ok("session.close", json!({ "session_id": sid }));
     rt.block_on(async {

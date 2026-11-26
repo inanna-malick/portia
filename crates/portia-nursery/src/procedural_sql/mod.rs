@@ -64,7 +64,7 @@ pub use schema::{
     PrimaryEntityId, PrimaryKeyColumns, PrimaryKeyValue, PrimaryReferrer, ProceduralSqlWorld,
     ProceduralWorldSpec, QuotedKeywordExtraColumns, QuotingStyle, RelationalTopology,
     SeededPrimaryRow, StarChainSchema, TableBlueprint, ViewBlueprint, WorldCatalog,
-    DEFAULT_DRIVER_MAX_WRITE_ROWS, MAX_PROCEDURAL_COLUMNS, MAX_PROCEDURAL_DECOYS,
+    MAX_PROCEDURAL_COLUMNS, MAX_PROCEDURAL_DECOYS,
     MAX_PROCEDURAL_HAYSTACK_ROWS, MAX_PROCEDURAL_TABLES, MIN_PROCEDURAL_COLUMNS,
     MIN_PROCEDURAL_TABLES,
 };

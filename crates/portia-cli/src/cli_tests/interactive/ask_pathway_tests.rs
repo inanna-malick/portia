@@ -42,9 +42,7 @@ fn extract_ask_interaction_mode_distinguishes_clarification_from_write_sql_confi
     assert_eq!(
         tui_state
             .clone()
-            .with_write_policy(portia_core::SessionWritePolicy::YoloWrites {
-                max_write_rows: std::num::NonZeroUsize::new(50).unwrap(),
-            })
+            .with_write_policy(portia_core::SessionWritePolicy::YoloWrites)
             .classify_coroutine_step_effect(
                 1,
                 Mode::Write,

@@ -69,7 +69,6 @@ pub struct PendingOodaTask {
     pub machine: EpisodeMachine<DriverObservation>,
     pub db_version_before: u64,
     pub recorded_span_cursor: usize,
-    pub synced_event_cursor: usize,
     pub task_mounted_banks: Vec<String>,
 }
 
@@ -158,8 +157,6 @@ pub struct OpenSessionArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_write_rows: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_layer: Option<LayerIndex>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_cmd: Option<String>,
@@ -170,14 +167,11 @@ pub struct OpenSessionArgs {
 }
 
 impl OpenSessionArgs {
-    /// Parse `(read_only, yolo, max_write_rows)` fail-closed into [`SessionWritePolicy`],
-    /// rejecting `(read_only: true, yolo: true)`, `(read_only: true, max_write_rows: Some(_))`,
-    /// and `max_write_rows == Some(0)`.
+    /// Reject conflicting read-only and pre-authorized write flags.
     pub fn parse_write_policy(&self) -> std::result::Result<SessionWritePolicy, SessionPolicyError> {
         SessionWritePolicy::try_from_dto_flags(
             self.read_only.unwrap_or(false),
             self.yolo.unwrap_or(false),
-            self.max_write_rows,
         )
     }
 }
@@ -282,6 +276,8 @@ pub struct SessionTurnTraceEntry {
     pub ok: bool,
     pub db_version: u64,
     pub rows_affected: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_commit_receipt: Option<Box<portia_sql::WriteCommitReceipt>>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Value>>,
     pub truncated: bool,
@@ -324,6 +320,7 @@ impl SessionTurnTraceEntry {
             ok: ev.observation.ok,
             db_version: ev.observation.db_version,
             rows_affected: ev.observation.rows_affected,
+            write_commit_receipt: ev.observation.write_commit_receipt.clone(),
             columns: ev.observation.columns.clone(),
             rows,
             truncated,

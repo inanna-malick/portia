@@ -253,38 +253,15 @@ with open(rpc_path, "a") as rf:
 #[test]
 fn batch_task_specs_fail_closed_on_contradictory_write_policies() {
     let dir = tempfile::tempdir().unwrap();
-    for (idx, bad_task) in [
-        serde_json::json!({
-            "case_id": "contradictory-ro-yolo",
-            "db": ":memory:",
-            "prompt": "SELECT 1;",
-            "read_only": true,
-            "yolo": true,
-        }),
-        serde_json::json!({
-            "case_id": "contradictory-ro-max-rows",
-            "db": ":memory:",
-            "prompt": "SELECT 1;",
-            "read_only": true,
-            "max_write_rows": 10,
-        }),
-        serde_json::json!({
-            "case_id": "zero-max-write-rows",
-            "db": ":memory:",
-            "prompt": "SELECT 1;",
-            "max_write_rows": 0,
-        }),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let p = dir.path().join(format!("bad_batch_{idx}.jsonl"));
-        std::fs::write(&p, format!("{bad_task}\n")).unwrap();
-        let err = crate::batch_cmd::read_batch_task_specs(&p)
-            .expect_err("contradictory BatchTaskSpec write policy must fail closed");
-        assert!(
-            err.to_string().contains("invalid write policy"),
-            "unexpected error for {bad_task}: {err}"
-        );
-    }
+    let bad_task = serde_json::json!({
+        "db": ":memory:",
+        "prompt": "SELECT 1;",
+        "read_only": true,
+        "yolo": true,
+    });
+    let path = dir.path().join("bad_batch.jsonl");
+    std::fs::write(&path, format!("{bad_task}\n")).unwrap();
+    let err = crate::batch_cmd::read_batch_task_specs(&path)
+        .expect_err("contradictory write policy must fail");
+    assert!(err.to_string().contains("invalid write policy"), "{err}");
 }

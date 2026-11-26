@@ -10,7 +10,6 @@ fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_bef
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
-        5,
     )
     .unwrap();
     let mut ask_worker = spawn_test_stdio_worker_for_turns(&[
@@ -48,7 +47,6 @@ fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_bef
     let mut driver2 = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
                  INSERT INTO wallets VALUES (101, 'Inanna', 500);",
-        5,
     )
     .unwrap();
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
