@@ -1093,6 +1093,7 @@ fn test_3_wsm_bf16_gate_live_worker_silent_pass_and_leaky_nonzero_exit() {
             "0",
             "--inspect-layer",
             "1",
+            "--allow-fp16-dev",
             "--out-json",
             silent_out_json.to_str().expect("utf-8"),
         ])
@@ -1151,6 +1152,7 @@ fn test_3_wsm_bf16_gate_live_worker_silent_pass_and_leaky_nonzero_exit() {
             "1",
             "--num-prefixes",
             "16",
+            "--allow-fp16-dev",
             "--out-json",
             leaky_out_json.to_str().expect("utf-8"),
         ])

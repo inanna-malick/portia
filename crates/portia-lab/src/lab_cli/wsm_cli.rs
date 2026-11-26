@@ -8,8 +8,9 @@ use crate::nursery_cmd::category::{
     run_unbounded_category_epoch_stream, EpochStreamConfig, IndependentAuthorRenderer,
 };
 use crate::wsm_cmd::bf16_gate::{
-    default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate_with_options,
-    Bf16SilenceGateThresholds, MIN_LIVE_BF16_SILENCE_PREFIXES,
+    default_live_bf16_background_prefixes,
+    run_live_worker_bf16_silence_gate_with_model_and_options, Bf16SilenceGateThresholds,
+    MIN_LIVE_BF16_SILENCE_PREFIXES,
 };
 use crate::wsm_cmd::cue_falsifier::{CueFalsifierReport, PairedTwoByTwoTable};
 use crate::wsm_cmd::custody_preflight::{parse_wsm_eval_row_kind, parse_wsm_suite_kind};
@@ -38,10 +39,7 @@ use portia_core::relay::protocol::sibling_deflation::{
     QwenSiblingTurnSpec, SiblingDivergenceVerdict, SiblingPairVerdictKind,
 };
 use portia_core::relay::QwenStopReason;
-use portia_core::{
-    CartridgeBank, CheckpointCompatibilityKey, ComputeDtype, LayerAttentionKind, LayerIndex,
-    LotlNormalizedWireChunk, PenOwner, QueryLayout, RmsNormWeightConvention,
-};
+use portia_core::{CartridgeBank, ComputeDtype, LayerIndex, LotlNormalizedWireChunk, PenOwner};
 use portia_exo::{HfPlainBpeEncoder, PlainBpeEncoder};
 use portia_nursery::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, grade_continuation_after_cue,
@@ -164,7 +162,7 @@ pub enum WsmSubcommand {
         cartridge: Option<PathBuf>,
         #[arg(long)]
         register_mux_json: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, alias = "candidate-mux-predictions")]
         row_a2_mux_generations: Option<PathBuf>,
         #[arg(long)]
         out_aggregate_json: PathBuf,
@@ -997,6 +995,14 @@ pub struct WsmHarvestMetadata {
     pub zero_pass_roots: Vec<WsmHarvestRootRecord>,
     pub roots: Vec<WsmHarvestRootRecord>,
     pub divergent_pairs_count: usize,
+    #[serde(default)]
+    pub measured_capture_dtype: String,
+    #[serde(default)]
+    pub supervision_source: String,
+}
+
+fn parse_dtype(raw: &str) -> Option<ComputeDtype> {
+    ComputeDtype::parse_canonical(raw).ok()
 }
 
 fn write_sidecar_atomic(
@@ -1107,104 +1113,71 @@ fn verify_and_load_world_sidecar(
 }
 
 fn build_harvest_topology_witness(
-    effective_ckpt_dir: Option<&Path>,
+    ckpt_dir: &Path,
     resolved_family: &str,
-    inspect_layer: usize,
-    worker: &StdioQwenWorkerClient,
-) -> PlanTopologyWitness {
-    if let Some(model_path) = effective_ckpt_dir {
-        if let (Ok(compat), Ok(cfg)) = (
-            compute_snapshot_compatibility_key(
-                model_path,
-                Some(resolved_family),
-                ComputeDtype::Bfloat16,
-                None,
-            ),
-            Qwen35CheckpointConfig::from_checkpoint_dir(model_path),
-        ) {
-            let rotary_dim = (cfg.head_dim as f64 * cfg.partial_rotary_factor).round() as usize;
-            return PlanTopologyWitness {
-                compatibility: compat,
-                rmsnorm_convention: cfg.rmsnorm_convention,
-                query_layout: cfg.query_layout,
-                layer_attention_kinds: cfg.layer_schedule,
-                tie_word_embeddings: cfg.tie_word_embeddings,
-                passthrough_rotary_dim: cfg.head_dim.saturating_sub(rotary_dim),
-            };
-        }
-    }
-    if let Some(ref mh) = worker.provenance.measured_hello {
-        if let Ok(compat) = CheckpointCompatibilityKey::new(
-            resolved_family,
-            &mh.config_sha256,
-            &mh.tokenizer_sha256,
-            mh.compute_dtype,
-            mh.mounted_banks_sha256.clone(),
-        ) {
-            let n_layers = mh.num_hidden_layers.max(inspect_layer + 1);
-            let (layer_attention_kinds, passthrough_rotary_dim) = match mh.query_layout {
-                QueryLayout::Plain => (vec![LayerAttentionKind::FullGqa; n_layers], 0),
-                QueryLayout::InterleavedOutputGate => (
-                    (0..n_layers)
-                        .map(|l| {
-                            if l % 4 == 3 {
-                                LayerAttentionKind::FullGqa
-                            } else {
-                                LayerAttentionKind::GatedDeltaNet
-                            }
-                        })
-                        .collect(),
-                    mh.head_dim.saturating_sub(mh.head_dim / 4),
-                ),
-            };
-            return PlanTopologyWitness {
-                compatibility: compat,
-                rmsnorm_convention: mh.rmsnorm_convention,
-                query_layout: mh.query_layout,
-                layer_attention_kinds,
-                tie_word_embeddings: mh.tie_word_embeddings,
-                passthrough_rotary_dim,
-            };
-        }
-    }
-    let n_layers = (inspect_layer + 1).max(28);
-    let is_qwen3 = portia_core::ModelFamily::parse_flexible(resolved_family)
-        .map_or(true, |mf| mf.is_qwen3());
-    PlanTopologyWitness {
-        compatibility: CheckpointCompatibilityKey::new(
-            resolved_family,
-            &"0".repeat(64),
-            &"0".repeat(64),
-            ComputeDtype::Bfloat16,
-            None,
+    effective_dtype: ComputeDtype,
+) -> Result<PlanTopologyWitness> {
+    let compat = compute_snapshot_compatibility_key(
+        ckpt_dir,
+        Some(resolved_family),
+        effective_dtype,
+        None,
+    )
+    .with_context(|| {
+        format!(
+            "failed computing snapshot-framed compatibility key from harvest checkpoint {}",
+            ckpt_dir.display()
         )
-        .expect("valid fallback compatibility key"),
-        rmsnorm_convention: if is_qwen3 {
-            RmsNormWeightConvention::DirectWeight
-        } else {
-            RmsNormWeightConvention::OnePlusOffset
-        },
-        query_layout: if is_qwen3 {
-            QueryLayout::Plain
-        } else {
-            QueryLayout::InterleavedOutputGate
-        },
-        layer_attention_kinds: if is_qwen3 {
-            vec![LayerAttentionKind::FullGqa; n_layers]
-        } else {
-            (0..n_layers)
-                .map(|l| {
-                    if l % 4 == 3 {
-                        LayerAttentionKind::FullGqa
-                    } else {
-                        LayerAttentionKind::GatedDeltaNet
-                    }
-                })
-                .collect()
-        },
-        tie_word_embeddings: true,
-        passthrough_rotary_dim: if is_qwen3 { 0 } else { 4 },
+    })?;
+    let cfg = Qwen35CheckpointConfig::from_checkpoint_dir(ckpt_dir).with_context(|| {
+        format!(
+            "failed reading Qwen checkpoint config from {}",
+            ckpt_dir.display()
+        )
+    })?;
+    let rotary_dim = (cfg.head_dim as f64 * cfg.partial_rotary_factor).round() as usize;
+    Ok(PlanTopologyWitness {
+        compatibility: compat,
+        rmsnorm_convention: cfg.rmsnorm_convention,
+        query_layout: cfg.query_layout,
+        layer_attention_kinds: cfg.layer_schedule,
+        tie_word_embeddings: cfg.tie_word_embeddings,
+        passthrough_rotary_dim: cfg.head_dim.saturating_sub(rotary_dim),
+    })
+}
+
+fn load_required_harvest_norm_weight(ckpt_dir: &Path) -> Result<Vec<f64>> {
+    let cfg = Qwen35CheckpointConfig::from_checkpoint_dir(ckpt_dir).with_context(|| {
+        format!(
+            "failed reading checkpoint config for final RMSNorm weight in {}",
+            ckpt_dir.display()
+        )
+    })?;
+    let norm_vec = if let Ok(layout) = resolve_checkpoint_layout(ckpt_dir, &cfg) {
+        load_exact_safetensor_f64(ckpt_dir, &layout.final_norm_tensor_key)
+            .map(|(_, v)| v)
+            .ok()
+    } else {
+        None
     }
+    .or_else(|| {
+        load_exact_safetensor_f64(ckpt_dir, "model.norm.weight")
+            .or_else(|_| load_exact_safetensor_f64(ckpt_dir, "model.language_model.norm.weight"))
+            .map(|(_, v)| v)
+            .ok()
+    })
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing required final RMSNorm weight tensor (`model.norm.weight`) in harvest checkpoint {}",
+            ckpt_dir.display()
+        )
+    })?;
+    ensure!(
+        !norm_vec.is_empty() && norm_vec.iter().all(|v| v.is_finite()),
+        "invalid or non-finite final RMSNorm weight tensor in {}",
+        ckpt_dir.display()
+    );
+    Ok(norm_vec)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1225,12 +1198,23 @@ pub fn run_wsm_harvest_with_worker(
         "--lanes must be >= 2 to pair same-world PASS vs FAIL continuations, got {lanes}"
     );
 
+    let effective_dtype = worker
+        .provenance
+        .measured_hello
+        .as_ref()
+        .map(|mh| mh.compute_dtype)
+        .or_else(|| worker.provenance.dtype.as_deref().and_then(parse_dtype))
+        .unwrap_or(ComputeDtype::Bfloat16);
     let effective_ckpt_dir = resolve_effective_harvest_ckpt_dir(worker, model);
+    let ckpt_dir = effective_ckpt_dir.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "wsm harvest requires a real local checkpoint snapshot directory (`resolved_model_path` or local `--model` with config.json) for {model:?}"
+        )
+    })?;
     let resolved_family = resolve_model_family(model, model_family)?
         .or_else(|| {
-            effective_ckpt_dir
-                .as_deref()
-                .and_then(|d| d.to_str())
+            ckpt_dir
+                .to_str()
                 .and_then(|s| resolve_model_family(s, model_family).ok().flatten())
         })
         .or_else(|| {
@@ -1242,19 +1226,16 @@ pub fn run_wsm_harvest_with_worker(
         })
         .or_else(|| model_family.map(|s| s.trim().to_string()))
         .unwrap_or_else(|| "Qwen/Qwen3-0.6B-Base".to_string());
+    let topo = build_harvest_topology_witness(ckpt_dir, &resolved_family, effective_dtype)?;
+    let norm_vec = load_required_harvest_norm_weight(ckpt_dir)?;
     let checkpoint_revision = worker
         .provenance
         .checkpoint_revision
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            effective_ckpt_dir
-                .as_deref()
-                .and_then(infer_snapshot_revision_from_dir)
-        });
-    let local_bpe = effective_ckpt_dir
-        .as_deref()
-        .and_then(|d| d.to_str())
+        .or_else(|| infer_snapshot_revision_from_dir(ckpt_dir));
+    let local_bpe = ckpt_dir
+        .to_str()
         .and_then(|s| HfPlainBpeEncoder::from_model_or_cache(s).ok())
         .or_else(|| HfPlainBpeEncoder::from_model_or_cache(model).ok());
     let grader = StandardCategoryGrader;
@@ -1495,14 +1476,19 @@ pub fn run_wsm_harvest_with_worker(
                     .or_else(|| {
                         pw.pre_divergence_cursor
                             .as_ref()
+                            .filter(|c| c.k_div == k_div)
                             .and_then(|c| c.lane_a_layers.get(&lk))
                             .map(|st| st.pre_mlp.clone())
                     })
                     .or_else(|| {
-                        world_sc_mats
-                            .as_ref()
-                            .and_then(|m| m.get(&pe_key))
-                            .and_then(|rows| rows.get(a_i).cloned())
+                        if k_div == 0 {
+                            world_sc_mats
+                                .as_ref()
+                                .and_then(|m| m.get(&pe_key))
+                                .and_then(|rows| rows.get(a_i).cloned())
+                        } else {
+                            None
+                        }
                     });
                 let pre_b = world_sc_mats
                     .as_ref()
@@ -1511,18 +1497,23 @@ pub fn run_wsm_harvest_with_worker(
                     .or_else(|| {
                         pw.pre_divergence_cursor
                             .as_ref()
+                            .filter(|c| c.k_div == k_div)
                             .and_then(|c| c.lane_b_layers.get(&lk))
                             .map(|st| st.pre_mlp.clone())
                     })
                     .or_else(|| {
-                        world_sc_mats
-                            .as_ref()
-                            .and_then(|m| m.get(&pe_key))
-                            .and_then(|rows| rows.get(b_i).cloned())
+                        if k_div == 0 {
+                            world_sc_mats
+                                .as_ref()
+                                .and_then(|m| m.get(&pe_key))
+                                .and_then(|rows| rows.get(b_i).cloned())
+                        } else {
+                            None
+                        }
                     });
                 let (Some(pre_a), Some(pre_b)) = (pre_a, pre_b) else {
                     bail!(
-                        "missing pre_divergence activation row at layer {inspect_layer} for {world_id} lanes ({a_i}, {b_i})"
+                        "missing pre_divergence activation row at layer {inspect_layer} for {world_id} lanes ({a_i}, {b_i}) at k_div={k_div}"
                     );
                 };
 
@@ -1602,7 +1593,14 @@ pub fn run_wsm_harvest_with_worker(
                         | SiblingDivergenceVerdict::StrictPrefix { cursor, .. } => cursor.k_div,
                         SiblingDivergenceVerdict::IdenticalNoDivergence { .. } => continue,
                     };
-                    let pe_mat = world_sc_mats.as_ref().and_then(|m| m.get(&pe_key));
+                    if k_div > 0 {
+                        bail!(
+                            "missing pre_divergence activation row at layer {inspect_layer} for {world_id} lanes ({a_i}, {b_i}) at k_div={k_div}"
+                        );
+                    }
+                    let pe_mat = (k_div == 0)
+                        .then(|| world_sc_mats.as_ref().and_then(|m| m.get(&pe_key)))
+                        .flatten();
                     let (Some(ra), Some(rb)) = (
                         pe_mat.and_then(|r| r.get(a_i).cloned()),
                         pe_mat.and_then(|r| r.get(b_i).cloned()),
@@ -1668,7 +1666,9 @@ pub fn run_wsm_harvest_with_worker(
         twin_fallback_candidates.push((root_idx, pair, pick_right, target_pe_opt));
     }
 
+    let mut supervision_source = "same_world_pre_divergence";
     if pos_rows.is_empty() {
+        supervision_source = "twin_prompt_end";
         let lk = LayerIndex::new(inspect_layer);
         let pre_key = format!("pre_divergence.{inspect_layer}");
         let pe_key = format!("prompt_end.{inspect_layer}");
@@ -1788,6 +1788,7 @@ pub fn run_wsm_harvest_with_worker(
             Ok(twin_reply.pairwise_cursors.iter().find_map(|pw| {
                 pw.pre_divergence_cursor
                     .as_ref()
+                    .filter(|c| c.k_div == 0)
                     .and_then(|c| c.lane_a_layers.get(&lk).or_else(|| c.lane_b_layers.get(&lk)))
                     .map(|st| st.pre_mlp.clone())
             }))
@@ -1851,58 +1852,49 @@ pub fn run_wsm_harvest_with_worker(
         }
     }
 
-    let loaded_norm: Option<Vec<f64>> = effective_ckpt_dir.as_deref().and_then(|ckpt_dir| {
-        if let Ok(cfg) = Qwen35CheckpointConfig::from_checkpoint_dir(ckpt_dir) {
-            if let Ok(layout) = resolve_checkpoint_layout(ckpt_dir, &cfg) {
-                if let Ok((_, v)) = load_exact_safetensor_f64(ckpt_dir, &layout.final_norm_tensor_key)
-                {
-                    return Some(v);
-                }
-            }
+    ensure!(
+        !pos_rows.is_empty() && pos_rows.len() == neg_rows.len(),
+        "wsm harvest found no distinct pre-decision (positive, negative) activation pairs across {roots} root(s)"
+    );
+    let d = norm_vec.len();
+    for (label, rows) in [
+        ("positive_activations", &pos_rows),
+        ("negative_activations", &neg_rows),
+        ("prompt_end_activations", &prompt_end_rows),
+    ] {
+        for (idx, row) in rows.iter().enumerate() {
+            ensure!(
+                row.len() == d && row.iter().all(|v| v.is_finite()),
+                "harvest {label}[{idx}] dimension/finiteness mismatch: len={} (expected {d})",
+                row.len()
+            );
         }
-        load_exact_safetensor_f64(ckpt_dir, "model.norm.weight")
-            .or_else(|_| load_exact_safetensor_f64(ckpt_dir, "model.language_model.norm.weight"))
-            .map(|(_, v)| v)
-            .ok()
-    });
+    }
 
-    let d = pos_rows
-        .first()
-        .map(Vec::len)
-        .or_else(|| neg_rows.first().map(Vec::len))
-        .or_else(|| prompt_end_rows.first().map(Vec::len))
-        .or_else(|| loaded_norm.as_ref().map(Vec::len))
-        .or_else(|| {
-            worker
-                .provenance
-                .measured_hello
-                .as_ref()
-                .map(|mh| mh.hidden_size)
-        })
-        .or_else(|| {
-            effective_ckpt_dir
-                .as_deref()
-                .and_then(|dir| Qwen35CheckpointConfig::from_checkpoint_dir(dir).ok())
-                .map(|cfg| cfg.d_model)
-        })
-        .unwrap_or(1024);
-    let inline_norm_weight = loaded_norm.clone().unwrap_or_default();
-    let norm_vec = loaded_norm.unwrap_or_else(|| vec![1.0_f64; d]);
+    let mut readout = vec![0.0_f64; d];
+    let inv_n = 1.0 / (pos_rows.len() as f64);
+    for (pr, nr) in pos_rows.iter().zip(neg_rows.iter()) {
+        for (dst, (&p_i, &n_i)) in readout.iter_mut().zip(pr.iter().zip(nr.iter())) {
+            *dst += (p_i - n_i) * inv_n;
+        }
+    }
+    let norm_r = readout.iter().map(|v| v * v).sum::<f64>().sqrt();
+    ensure!(
+        norm_r > 1e-12 && norm_r.is_finite(),
+        "wsm harvest produced degenerate zero/near-zero pre-decision readout vector (norm={norm_r:.3e})"
+    );
+    for v in &mut readout {
+        *v /= norm_r;
+    }
+
+    let inline_norm_weight = norm_vec.clone();
     let norm_mat = vec![norm_vec];
-
     let mut sidecar_map: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
     sidecar_map.insert("geometry.norm_weight".to_string(), norm_mat.as_slice());
-    if !pos_rows.is_empty() {
-        sidecar_map.insert("positive_activations".to_string(), pos_rows.as_slice());
-    }
-    if !neg_rows.is_empty() {
-        sidecar_map.insert("negative_activations".to_string(), neg_rows.as_slice());
-    }
+    sidecar_map.insert("positive_activations".to_string(), pos_rows.as_slice());
+    sidecar_map.insert("negative_activations".to_string(), neg_rows.as_slice());
     if !prompt_end_rows.is_empty() {
         sidecar_map.insert("prompt_end_activations".to_string(), prompt_end_rows.as_slice());
-        if pos_rows.is_empty() {
-            sidecar_map.insert("pos0_activations".to_string(), prompt_end_rows.as_slice());
-        }
     }
 
     write_sidecar_atomic(out_sidecar_safetensors, &sidecar_map)?;
@@ -1922,35 +1914,9 @@ pub fn run_wsm_harvest_with_worker(
     };
     binding_rcpt.sidecar_rel_path = sidecar_ref_path.to_string_lossy().into_owned();
 
-    ensure!(
-        !pos_rows.is_empty() && pos_rows.len() == neg_rows.len(),
-        "wsm harvest found no distinct pre-decision (positive, negative) activation pairs across {roots} root(s)"
-    );
-    let mut readout = vec![0.0_f64; d];
-    let inv_n = 1.0 / (pos_rows.len() as f64);
-    for (pr, nr) in pos_rows.iter().zip(neg_rows.iter()) {
-        for (dst, (&p_i, &n_i)) in readout.iter_mut().zip(pr.iter().zip(nr.iter())) {
-            *dst += (p_i - n_i) * inv_n;
-        }
-    }
-    let norm_r = readout.iter().map(|v| v * v).sum::<f64>().sqrt();
-    ensure!(
-        norm_r > 1e-12 && norm_r.is_finite(),
-        "wsm harvest produced degenerate zero/near-zero pre-decision readout vector (norm={norm_r:.3e})"
-    );
-    for v in &mut readout {
-        *v /= norm_r;
-    }
-
     let has_post_midpoints = sibling_pairs
         .iter()
         .any(|p| p.post_divergence_pos_mean.is_some() && p.post_divergence_neg_mean.is_some());
-    let topo = build_harvest_topology_witness(
-        effective_ckpt_dir.as_deref(),
-        &resolved_family,
-        inspect_layer,
-        worker,
-    );
     let mut domain_meta = BTreeMap::new();
     domain_meta.insert("total_roots".to_string(), roots.to_string());
     domain_meta.insert("lanes_per_root".to_string(), lanes.to_string());
@@ -1968,6 +1934,14 @@ pub fn run_wsm_harvest_with_worker(
     );
     domain_meta.insert("inspect_layer".to_string(), inspect_layer.to_string());
     domain_meta.insert("hook_point".to_string(), "pre_mlp_normalized".to_string());
+    domain_meta.insert(
+        "measured_capture_dtype".to_string(),
+        effective_dtype.as_str().to_string(),
+    );
+    domain_meta.insert(
+        "supervision_source".to_string(),
+        supervision_source.to_string(),
+    );
 
     let plan = LoweredCircuitPlan {
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
@@ -2050,6 +2024,8 @@ pub fn run_wsm_harvest_with_worker(
         zero_pass_roots,
         roots: root_records,
         divergent_pairs_count: sibling_pairs.len(),
+        measured_capture_dtype: effective_dtype.as_str().to_string(),
+        supervision_source: supervision_source.to_string(),
     };
 
     let mut spec_doc = serde_json::to_value(&spec)?;
@@ -2381,7 +2357,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 MIN_LIVE_BF16_SILENCE_PREFIXES
             );
             let launch_opts = WorkerLaunchOptions {
-                model_family: model_family.map(|s| s.trim().to_string()),
+                model_family: model_family.clone().map(|s| s.trim().to_string()),
                 ..Default::default()
             };
             let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
@@ -2397,13 +2373,15 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 .map_or(151_936_u32, |h| h.vocab_size as u32);
             let prefix_batches = default_live_bf16_background_prefixes(num_prefixes, vocab_rows);
             let thresholds = Bf16SilenceGateThresholds::default();
-            let report = run_live_worker_bf16_silence_gate_with_options(
+            let report = run_live_worker_bf16_silence_gate_with_model_and_options(
                 &mut worker,
                 &cartridge,
                 &inspect_layers,
                 &prefix_batches,
                 &thresholds,
                 allow_fp16_dev,
+                Some(model.as_str()),
+                model_family.as_deref(),
             )?;
             write_json_atomic_persist(&out_json, &report)?;
             println!("{}", serde_json::to_string_pretty(&report)?);

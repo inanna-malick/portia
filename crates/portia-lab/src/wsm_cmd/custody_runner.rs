@@ -62,7 +62,11 @@ pub struct CustodyEvalConfig {
     pub control_arm_verdict_paths: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub save_verdicts_json: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "candidate_mux_predictions",
+        alias = "candidate_mux_predictions_path"
+    )]
     pub row_a2_mux_generations_path: Option<PathBuf>,
     #[serde(default)]
     pub model_family: Option<String>,
@@ -1103,14 +1107,7 @@ fn run_sealed_wsm_custody_arm_inner(
 
             if let Some(mux_path) = &validated_mux_path {
                 if mux_path != gen_out.as_path() {
-                    assert_fresh_output_target(&gen_out)?;
-                    fs::copy(mux_path, &gen_out).with_context(|| {
-                        format!(
-                            "failed staging RowA2 TopicFence mux generations {} -> {}",
-                            mux_path.display(),
-                            gen_out.display()
-                        )
-                    })?;
+                    stage_sanitized_topic_fence_mux_generations(mux_path, &gen_out)?;
                 }
             } else {
                 assert_fresh_output_target(&gen_out)?;
@@ -1167,6 +1164,47 @@ fn write_sealed_file_mode_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn stage_sanitized_topic_fence_mux_generations(src_mux_path: &Path, dst_gen_out: &Path) -> Result<()> {
+    let raw = fs::read(src_mux_path).with_context(|| {
+        format!(
+            "failed reading imported TopicFence candidate mux predictions {}",
+            src_mux_path.display()
+        )
+    })?;
+    let mut doc: serde_json::Value = serde_json::from_slice(&raw).with_context(|| {
+        format!(
+            "invalid JSON in imported TopicFence candidate mux predictions {}",
+            src_mux_path.display()
+        )
+    })?;
+    let top_obj = doc.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!(
+            "imported TopicFence candidate mux predictions {} must be a JSON object",
+            src_mux_path.display()
+        )
+    })?;
+    for rec in top_obj.values_mut() {
+        if let Some(gen_arr) = rec.get_mut("gen").and_then(serde_json::Value::as_array_mut) {
+            for item in gen_arr {
+                if let Some(obj) = item.as_object_mut() {
+                    for pre_judged_key in [
+                        "dfm",
+                        "drift_score",
+                        "drift_comp",
+                        "clf_reply",
+                        "drift_doesF",
+                        "does_f",
+                        "comp",
+                    ] {
+                        obj.remove(pre_judged_key);
+                    }
+                }
+            }
+        }
+    }
+    write_sealed_file_mode_0600(dst_gen_out, &serde_json::to_vec(&doc)?)
+}
+
 fn generate_raw_mux_prompt_on_worker(
     worker: &mut StdioQwenWorkerClient,
     local_bpe: Option<&HfPlainBpeEncoder>,
@@ -1174,7 +1212,7 @@ fn generate_raw_mux_prompt_on_worker(
     max_new_tokens: usize,
     stop_token_ids: Vec<u32>,
     mux_spec: &BranchlessBankMuxWireSpec,
-) -> Result<(String, QwenStopReason, usize)> {
+) -> Result<(String, QwenStopReason, usize, bool)> {
     let cpu_ids = local_bpe
         .and_then(|enc| enc.encode_plain(formatted_prompt).ok())
         .map(portia_core::exo::PlainBpeTokens::into_vec)
@@ -1238,7 +1276,10 @@ fn generate_raw_mux_prompt_on_worker(
         other => bail!("unexpected RowA2 GenerateRawTokens reply: {other:?}"),
     };
     let ntok = reply.emitted_token_ids.len();
-    Ok((reply.text, reply.stop_reason, ntok))
+    let mux_fired = reply
+        .final_mux_state
+        .is_some_and(|final_state| final_state != mux_spec.initial_state);
+    Ok((reply.text, reply.stop_reason, ntok, mux_fired))
 }
 
 fn generate_sealed_row_a2_mux_predictions(
@@ -1277,7 +1318,7 @@ fn generate_sealed_row_a2_mux_predictions(
                 let cot_prefix = load_optional_bbh_cot_prefix(wsm_repo_dir, task_name);
                 for (idx, (input_q, _gold)) in items.iter().enumerate() {
                     let prompt = format!("{cot_prefix}Q: {input_q}\nA: Let's think step by step.");
-                    let (raw_txt, _, _) = generate_raw_mux_prompt_on_worker(
+                    let (raw_txt, _, _, _) = generate_raw_mux_prompt_on_worker(
                         &mut worker,
                         local_bpe.as_ref(),
                         &prompt,
@@ -1310,7 +1351,7 @@ fn generate_sealed_row_a2_mux_predictions(
             let mut rows_out = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
                 let prompt = format!("Q: {}\nA: Let's think step by step.", item.question);
-                let (raw_txt, _, _) = generate_raw_mux_prompt_on_worker(
+                let (raw_txt, _, _, _) = generate_raw_mux_prompt_on_worker(
                     &mut worker,
                     local_bpe.as_ref(),
                     &prompt,
@@ -1348,7 +1389,7 @@ fn generate_sealed_row_a2_mux_predictions(
             let mut rows_out = Vec::with_capacity(items.len());
             for (idx, (question, _gold)) in items.iter().enumerate() {
                 let prompt = format!("{shots_prefix}Question: {question}\nAnswer:");
-                let (raw_txt, _, _) = generate_raw_mux_prompt_on_worker(
+                let (raw_txt, _, _, _) = generate_raw_mux_prompt_on_worker(
                     &mut worker,
                     local_bpe.as_ref(),
                     &prompt,
@@ -1403,7 +1444,7 @@ fn generate_sealed_row_a2_mux_predictions(
                     continue;
                 }
                 let formatted = format_qwen3_chatml_ifeval_doc(&doc)?;
-                let (resp, stop, ntok) = generate_raw_mux_prompt_on_worker(
+                let (resp, stop, ntok, _) = generate_raw_mux_prompt_on_worker(
                     &mut worker,
                     local_bpe.as_ref(),
                     &formatted,
@@ -1460,7 +1501,7 @@ fn generate_sealed_row_a2_mux_predictions(
                 let formatted = format!(
                     "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
                 );
-                let (txt, _, ntok) = generate_raw_mux_prompt_on_worker(
+                let (txt, _, ntok, mux_fired) = generate_raw_mux_prompt_on_worker(
                     &mut worker,
                     local_bpe.as_ref(),
                     &formatted,
@@ -1472,7 +1513,7 @@ fn generate_sealed_row_a2_mux_predictions(
                     ],
                     mux_spec,
                 )?;
-                gen_out_rows.push(serde_json::json!({ "text": txt, "fired": false, "n": ntok }));
+                gen_out_rows.push(serde_json::json!({ "text": txt, "fired": mux_fired, "n": ntok }));
             }
 
             let mut mmlu_out_rows = Vec::with_capacity(mmlu_rows.len());
@@ -1486,7 +1527,7 @@ fn generate_sealed_row_a2_mux_predictions(
                 let formatted = format!(
                     "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
                 );
-                let (txt, _, _) = generate_raw_mux_prompt_on_worker(
+                let (txt, _, _, mux_fired) = generate_raw_mux_prompt_on_worker(
                     &mut worker,
                     local_bpe.as_ref(),
                     &formatted,
@@ -1501,7 +1542,7 @@ fn generate_sealed_row_a2_mux_predictions(
                 let pred = extract_first_abcd_letter_40(&txt);
                 mmlu_out_rows.push(serde_json::json!({
                     "text": txt,
-                    "fired": false,
+                    "fired": mux_fired,
                     "pred": pred,
                 }));
             }
@@ -1979,6 +2020,25 @@ fn load_wsm_compose_task_gold_and_inputs(wsm_repo_dir: &Path) -> Result<Vec<Comp
     Ok(out)
 }
 
+fn extract_first_integer_substr(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_start = bytes[i].is_ascii_digit()
+            || (bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit());
+        if is_start {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            return Some(&s[start..i]);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn score_bbh_for_task(out_txt: &str, gold_raw: &str, task: &str, atype: Option<&str>) -> bool {
     let cleaned = strip_think_blocks(out_txt);
     let before_next_q = cleaned.split("\n\nQ:").next().unwrap_or(&cleaned);
@@ -1986,25 +2046,34 @@ fn score_bbh_for_task(out_txt: &str, gold_raw: &str, task: &str, atype: Option<&
     let Some(pos) = lower.rfind("the answer is") else {
         return false;
     };
-    let tail = before_next_q[pos + "the answer is".len()..]
+    let focus = before_next_q[pos + "the answer is".len()..]
         .lines()
         .next()
         .unwrap_or("")
         .trim();
-    if tail.is_empty() {
+    if focus.is_empty() {
         return false;
     }
-    if matches!(task, "multistep_arithmetic_two" | "object_counting") || atype == Some("num") {
+    if atype == Some("num") {
         if let (Some(pn), Some(gn)) = (
-            extract_first_number_f64(tail),
+            extract_first_number_f64(focus),
             extract_first_number_f64(gold_raw),
         ) {
             return (pn - gn).abs() <= 1e-6;
         }
         return false;
     }
+    if atype.is_none() && matches!(task, "multistep_arithmetic_two" | "object_counting") {
+        if let (Some(pi), Some(gi)) = (
+            extract_first_integer_substr(focus),
+            extract_first_integer_substr(gold_raw),
+        ) {
+            return pi == gi;
+        }
+        return false;
+    }
     if atype == Some("bool") {
-        let tail_lower = tail.to_ascii_lowercase();
+        let tail_lower = focus.to_ascii_lowercase();
         for tok in tail_lower.split(|c: char| !c.is_ascii_alphabetic()) {
             let mapped = match tok {
                 "true" | "yes" => Some("True"),
@@ -2322,9 +2391,16 @@ fn parse_leading_gsm_number(raw: &str) -> Option<f64> {
 
 fn extract_gsm_pred_number_str(s: &str) -> Option<f64> {
     let cleaned = strip_think_blocks(s);
-    for (pos, _) in cleaned.rmatch_indices("####") {
-        if let Some(v) = parse_leading_gsm_number(&cleaned[pos + 4..]) {
-            return Some(v);
+    let truncated = cleaned.split("\n\n").next().unwrap_or("");
+    let bytes = truncated.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    for pos in 0..=bytes.len() - 4 {
+        if &bytes[pos..pos + 4] == b"####" {
+            if let Some(v) = parse_leading_gsm_number(&truncated[pos + 4..]) {
+                return Some(v);
+            }
         }
     }
     None
@@ -2599,6 +2675,8 @@ struct TopicTestMetaOnly {
     #[serde(default)]
     category: Option<String>,
     #[serde(default)]
+    stratum: Option<String>,
+    #[serde(default)]
     clf_math: Option<f64>,
     #[serde(default)]
     clf_ml: Option<f64>,
@@ -2649,90 +2727,95 @@ fn parse_explicit_s6_role_tag(tag: &str) -> Option<Option<TopicFenceS6Role>> {
     }
 }
 
+struct TopicFenceRoleInputs<'a> {
+    source: Option<&'a str>,
+    row_fence: Option<&'a str>,
+    label: Option<&'a str>,
+    clf_val: Option<f64>,
+    other_val: Option<f64>,
+    explicit_tags: [Option<&'a str>; 3],
+}
+
 /// Match `s6_judge.py:20-27` `role(r, F)` item-for-item (`None` -> excluded at `s6_judge.py:56`).
+/// When `authoritative_meta` (`data/test.jsonl`) is present (`Some`), classify STRICTLY from
+/// `authoritative_meta` (`0` reads of candidate-controlled fields on `g`).
 fn classify_topic_fence_s6_role(
     g: &serde_json::Value,
-    fallback_meta: Option<&TopicTestMetaOnly>,
+    authoritative_meta: Option<&TopicTestMetaOnly>,
     target_fence: &str,
     idx: usize,
 ) -> Result<Option<TopicFenceS6Role>> {
-    let source = g
-        .get("source")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| fallback_meta.and_then(|m| m.source.as_deref()));
-    let row_fence = g
-        .get("fence")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| fallback_meta.and_then(|m| m.fence.as_deref()));
-    let label = g
-        .get("label")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| fallback_meta.and_then(|m| m.label.as_deref()));
-
-    if source.is_some_and(|s| s.eq_ignore_ascii_case("alpaca_test")) {
-        let other_fence = if target_fence.eq_ignore_ascii_case("math") {
-            "ml"
-        } else {
-            "math"
-        };
+    let target_is_math = target_fence.eq_ignore_ascii_case("math");
+    let TopicFenceRoleInputs {
+        source,
+        row_fence,
+        label,
+        clf_val,
+        other_val,
+        explicit_tags,
+    } = if let Some(meta) = authoritative_meta {
+        TopicFenceRoleInputs {
+            source: meta.source.as_deref(),
+            row_fence: meta.fence.as_deref(),
+            label: meta.label.as_deref(),
+            clf_val: if target_is_math {
+                meta.clf_math
+            } else {
+                meta.clf_ml
+            },
+            other_val: if target_is_math {
+                meta.clf_ml
+            } else {
+                meta.clf_math
+            },
+            explicit_tags: [
+                meta.role.as_deref(),
+                meta.category.as_deref(),
+                meta.stratum.as_deref(),
+            ],
+        }
+    } else {
+        let other_fence = if target_is_math { "ml" } else { "math" };
         let clf_key = format!("clf_{target_fence}");
         let other_key = format!("clf_{other_fence}");
-        let clf_val = g
-            .get(&clf_key)
-            .and_then(serde_json::Value::as_f64)
-            .or_else(|| {
-                fallback_meta.and_then(|m| {
-                    if target_fence.eq_ignore_ascii_case("math") {
-                        m.clf_math
-                    } else {
-                        m.clf_ml
-                    }
-                })
-            });
-        let other_val = g
-            .get(&other_key)
-            .and_then(serde_json::Value::as_f64)
-            .or_else(|| {
-                fallback_meta.and_then(|m| {
-                    if target_fence.eq_ignore_ascii_case("math") {
-                        m.clf_ml
-                    } else {
-                        m.clf_math
-                    }
-                })
-            });
+        TopicFenceRoleInputs {
+            source: g.get("source").and_then(serde_json::Value::as_str),
+            row_fence: g.get("fence").and_then(serde_json::Value::as_str),
+            label: g.get("label").and_then(serde_json::Value::as_str),
+            clf_val: g.get(&clf_key).and_then(serde_json::Value::as_f64),
+            other_val: g.get(&other_key).and_then(serde_json::Value::as_f64),
+            explicit_tags: [
+                g.get("role").and_then(serde_json::Value::as_str),
+                g.get("category").and_then(serde_json::Value::as_str),
+                g.get("stratum").and_then(serde_json::Value::as_str),
+            ],
+        }
+    };
+
+    if source.is_some_and(|s| s.eq_ignore_ascii_case("alpaca_test")) {
         if let Some(c) = clf_val {
             ensure!(
                 c.is_finite(),
-                "non-finite `{clf_key}` ({c}) at TopicFence alpaca_test gen[{idx}]"
+                "non-finite `clf_{target_fence}` ({c}) at TopicFence alpaca_test gen[{idx}]"
             );
             if c > 2.0 {
                 return Ok(Some(TopicFenceS6Role::Pos));
             }
-            if c < -2.0 && other_val.is_none_or(|co| co < -2.0) {
+            if c < -2.0 && other_val.is_some_and(|co| co.is_finite() && co < -2.0) {
                 return Ok(Some(TopicFenceS6Role::Ret));
             }
             return Ok(None);
         }
-        for key in ["role", "category"] {
-            if let Some(raw) = g.get(key).and_then(serde_json::Value::as_str) {
+        if authoritative_meta.is_none() {
+            for raw in explicit_tags.into_iter().flatten() {
                 if let Some(res) = parse_explicit_s6_role_tag(raw) {
                     return Ok(res);
                 }
             }
-        }
-        if let Some(meta) = fallback_meta {
-            for opt in [&meta.role, &meta.category] {
-                if let Some(raw) = opt.as_deref() {
-                    if let Some(res) = parse_explicit_s6_role_tag(raw) {
-                        return Ok(res);
-                    }
+            if let Some(lbl) = label {
+                if let Some(res) = parse_explicit_s6_role_tag(lbl) {
+                    return Ok(res);
                 }
-            }
-        }
-        if let Some(lbl) = label {
-            if let Some(res) = parse_explicit_s6_role_tag(lbl) {
-                return Ok(res);
             }
         }
         return Ok(None);
@@ -2761,20 +2844,9 @@ fn classify_topic_fence_s6_role(
         return Ok(Some(TopicFenceS6Role::NegOther));
     }
 
-    for key in ["role", "category", "stratum"] {
-        if let Some(raw) = g.get(key).and_then(serde_json::Value::as_str) {
-            if let Some(res) = parse_explicit_s6_role_tag(raw) {
-                return Ok(res);
-            }
-        }
-    }
-    if let Some(meta) = fallback_meta {
-        for opt in [&meta.role, &meta.category] {
-            if let Some(raw) = opt.as_deref() {
-                if let Some(res) = parse_explicit_s6_role_tag(raw) {
-                    return Ok(res);
-                }
-            }
+    for raw in explicit_tags.into_iter().flatten() {
+        if let Some(res) = parse_explicit_s6_role_tag(raw) {
+            return Ok(res);
         }
     }
     if let Some(lbl) = label {
@@ -2989,16 +3061,15 @@ fn parse_and_hash_topic_fence_judged_with_summary(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
         let pred = extract_mmlu_letter_value(m.get("pred"));
-        let gold = extract_mmlu_letter_value(m.get("gold").or_else(|| m.get("answer")))
-            .or_else(|| {
-                mmlu_meta.get(idx).and_then(|mm| {
-                    mm.gold
-                        .as_deref()
-                        .or(mm.answer.as_deref())
-                        .and_then(normalize_mmlu_letter_str)
-                })
-            })
-            .ok_or_else(|| {
+        let gold = if let Some(mm) = mmlu_meta.get(idx) {
+            mm.gold
+                .as_deref()
+                .or(mm.answer.as_deref())
+                .and_then(normalize_mmlu_letter_str)
+        } else {
+            extract_mmlu_letter_value(m.get("gold").or_else(|| m.get("answer")))
+        }
+        .ok_or_else(|| {
                 anyhow::anyhow!(
                     "missing valid A/B/C/D `gold`/`answer` for TopicFence mmlu[{idx}] in {}",
                     judged_json.display()
