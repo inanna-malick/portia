@@ -529,7 +529,7 @@ fn build_turn_record_for_completed(
         .iter()
         .find(|s| s.phase == RelayPhase::PayloadBody)
         .and_then(|s| s.producer_bank)
-        .unwrap_or_else(|| CartridgeBank::ExoPayload(completed.mode));
+        .unwrap_or(CartridgeBank::ExoPayload(completed.mode));
 
     let plate24b_body = outcome.format_plate24b_payload(turn_id, kv_seq_len);
     let body_bpe = encode_plain_internal(bpe_encoder, &plate24b_body)?;
