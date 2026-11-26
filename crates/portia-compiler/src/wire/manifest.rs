@@ -3,17 +3,58 @@
 //! (`LoopSiteCoord`, `ADR-03`) with shared schema integrity validation.
 
 use crate::error::V2CompilerError;
+use crate::numerics::checkpoint::qwen_config::QWEN3_VOCAB_SIZE;
 pub use crate::wire::layer::ManifestCoordKey;
 pub use crate::wire::{WireSoftcapSpec, WireVocabChannelPatchJson};
 use crate::wire::{
     WireBisimulationReceipt, WireCartridgeHeader, WireSlotEntryJson, MAX_WIDENED_SLOTS,
 };
+use portia_core::bpe::QWEN3_FIM_PROTECTED_IDS;
 use portia_core::{
     ArtifactKind, ArtifactProvenanceRecord, CheckpointCompatibilityKey, GrammarCartridgeSpec,
-    LayerIndex, LoopSiteCoord, Mode, WireBankKey,
+    LayerIndex, LoopSiteCoord, Mode, ModelFamily, WireBankKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+fn is_qwen3_manifest_family(raw: &str) -> bool {
+    if let Ok(fam) = ModelFamily::parse_flexible(raw) {
+        if fam.is_qwen3() {
+            return true;
+        }
+        if fam.is_qwen3_5() || fam.is_inkling() {
+            return false;
+        }
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    lower == "qwen3"
+        || lower.starts_with("qwen/qwen3-")
+        || lower.starts_with("qwen3-")
+        || lower.contains("models--qwen--qwen3-")
+}
+
+fn check_qwen3_vocab(vp: &WireVocabChannelPatchJson) -> Result<(), V2CompilerError> {
+    let limit = QWEN3_VOCAB_SIZE as u32;
+    if vp.token_id >= limit {
+        return Err(V2CompilerError::WireIntegrity(format!(
+            "vocab_patches entry {:?} token_id={} out of Qwen3 [0, {limit})",
+            vp.label, vp.token_id
+        )));
+    }
+    if vp.donor_token_id >= limit {
+        return Err(V2CompilerError::WireIntegrity(format!(
+            "vocab_patches entry {:?} donor_token_id={} out of Qwen3 [0, {limit})",
+            vp.label, vp.donor_token_id
+        )));
+    }
+    if QWEN3_FIM_PROTECTED_IDS.contains(&vp.token_id) {
+        return Err(V2CompilerError::WireIntegrity(format!(
+            "vocab_patches entry {:?} targets protected Qwen3 FIM token_id={} in 151659..=151664",
+            vp.label, vp.token_id
+        )));
+    }
+    Ok(())
+}
 
 /// Parametric executable runtime manifest consumed by `portia_qwen_stdio_worker.py`,
 /// `portia_inkling_stdio_worker.py`, `portia-runtime`, and `portia-cli`.
@@ -199,7 +240,12 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         allow_receipt_without_slots: bool,
     ) -> Result<(), V2CompilerError> {
         let noun = K::COORD_NOUN;
-        self.model_family()?;
+        let declared_family = self.model_family()?;
+        let is_qwen3 = declared_family.is_some_and(is_qwen3_manifest_family)
+            || self
+                .checkpoint_compatibility
+                .as_ref()
+                .is_some_and(|c| is_qwen3_manifest_family(c.canonical_model_family()));
         if let Some(compat) = &self.checkpoint_compatibility {
             compat
                 .validate()
@@ -325,6 +371,9 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         let mut seen_vocab_ids = BTreeSet::new();
         for vp in &self.vocab_patches {
             vp.verify_integrity(&mut inferred_d, &mut seen_vocab_ids)?;
+            if is_qwen3 {
+                check_qwen3_vocab(vp)?;
+            }
         }
         let receipt_requires_slots =
             self.bisimulation_receipt.is_some() && !allow_receipt_without_slots;
@@ -546,5 +595,53 @@ mod tests {
         assert!(routed_slot.verify_dimensions(8).is_ok());
         assert!(routed_slot.eval_gates_acts_and_delta_h(&x).is_err());
         assert!(routed_slot.eval_delta_h(&x).is_err());
+    }
+
+    #[test]
+    fn qwen3_vocab_patches_allow_below_151936_and_reject_fim_ids_151659_to_151664() {
+        use crate::wire::WireVocabChannelPatchJson;
+
+        let mk_patch = |id: u32| WireVocabChannelPatchJson {
+            label: format!("tok_{id}"),
+            token_id: id,
+            token_str: format!("<|tok_{id}|>"),
+            donor_token_id: 42,
+            embed_row: vec![0.125_f32; 8],
+            unembed_row: None,
+        };
+
+        let qwen3_ok = WireCartridgeManifestJson {
+            model_id: Some("Qwen/Qwen3-0.6B-Base".to_string()),
+            base_intermediate_size: 3072,
+            widened_slots: 0,
+            vocab_patches: vec![
+                mk_patch(151_657),
+                mk_patch(151_658),
+                mk_patch(151_665),
+                mk_patch(151_666),
+                mk_patch(151_935),
+            ],
+            ..Default::default()
+        };
+        assert!(qwen3_ok.verify_schema_integrity().is_ok());
+
+        for fim_id in 151_659_u32..=151_664_u32 {
+            let mut bad_fim = qwen3_ok.clone();
+            bad_fim.vocab_patches = vec![mk_patch(fim_id)];
+            assert!(
+                bad_fim.verify_schema_integrity().is_err(),
+                "FIM id {fim_id} must fail closed on Qwen3"
+            );
+        }
+
+        let mut bad_oob = qwen3_ok.clone();
+        bad_oob.vocab_patches = vec![mk_patch(151_936)];
+        assert!(bad_oob.verify_schema_integrity().is_err());
+
+        // Non-Qwen3 (Qwen3.5 & Inkling) is unaffected by Qwen3's 151_936 / FIM ceiling.
+        let mut qwen35_ok = qwen3_ok;
+        qwen35_ok.model_id = Some("Qwen/Qwen3.5-0.8B-Base".to_string());
+        qwen35_ok.vocab_patches = vec![mk_patch(151_660), mk_patch(180_000)];
+        assert!(qwen35_ok.verify_schema_integrity().is_ok());
     }
 }
