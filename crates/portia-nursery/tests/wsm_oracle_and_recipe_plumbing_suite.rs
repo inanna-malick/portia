@@ -48,8 +48,9 @@ fn two_stage_fresh_spec(
     let mut tape1 = ChoiceTape::new(root1.clone());
     let ents1 = portia_nursery::category::draw_distinct_entities(
         &mut tape1,
-        CategoryPartition::InternalFresh,
+        portia_nursery::category::EntityRole::MetricBearer,
         3,
+        "s1_ents",
     );
 
     let s1_res = stage1_a
@@ -147,8 +148,9 @@ fn two_stage_fresh_spec(
     let mut tape2 = ChoiceTape::new(root2.clone());
     let ents2 = portia_nursery::category::draw_distinct_entities(
         &mut tape2,
-        CategoryPartition::InternalFresh,
+        portia_nursery::category::EntityRole::MetricBearer,
         3,
+        "s2_ents",
     );
 
     let s2_nodes = vec![
