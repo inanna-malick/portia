@@ -872,6 +872,31 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
             })
         ));
     }
+    let response = RespondRequest {
+        summary: "done".into(),
+        changed_paths: Vec::new(),
+    };
+    assert!(matches!(
+        exec_respond(&sandbox, &response).await.unwrap().unwrap(),
+        ExoToolOutcome::Ok {
+            verification_passed: true,
+            ..
+        }
+    ));
+    let empty_suite = NonEmptyVec::from_head_tail(
+        "python3".into(),
+        ["-m", "unittest", "-k", "absent_case", "test_candidate"].map(str::to_string),
+    );
+    assert!(matches!(
+        sandbox
+            .seal_checkpoint(TurnId(1), "empty suite", &empty_suite)
+            .await
+            .unwrap(),
+        Err(ModelVisibleToolError::CommitVerificationFailed {
+            exit_code: Some(0),
+            ..
+        })
+    ));
     // Older flights have checkpoint identities but no evidence that a check ran on this tree.
     let mut historical = serde_json::to_value(checkpoint).unwrap();
     historical.as_object_mut().unwrap().remove("verification");
@@ -889,6 +914,13 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
         .unwrap()
         .unwrap()
         .verifies_current_tree());
+    assert!(matches!(
+        exec_respond(&sandbox, &response).await.unwrap().unwrap(),
+        ExoToolOutcome::Ok {
+            verification_passed: false,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]

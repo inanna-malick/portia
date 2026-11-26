@@ -55,24 +55,54 @@ impl VerifiedCheckKind {
         }) {
             return None;
         }
-        if configured == Some(argv) {
-            return Some(Self::Configured);
-        }
+        let configured_check = (configured == Some(argv)).then_some(Self::Configured);
         match (program.as_str(), args) {
             ("pytest", _) => Some(Self::Pytest),
             ("python" | "python3", [flag, module, ..]) if flag == "-m" => match module.as_str() {
                 "pytest" => Some(Self::Pytest),
                 "unittest" => Some(Self::Unittest),
-                _ => None,
+                _ => configured_check,
             },
             ("cargo", [cmd, ..]) if cmd == "test" => Some(Self::CargoTest),
-            ("go", [cmd, rest @ ..])
-                if cmd == "test" && !rest.iter().any(|a| matches!(a.as_str(), "-c" | "-n")) =>
-            {
-                Some(Self::GoTest)
+            ("go", [cmd, rest @ ..]) if cmd == "test" => {
+                (!rest.iter().any(|a| matches!(a.as_str(), "-c" | "-n"))).then_some(Self::GoTest)
             }
             ("npm", [cmd, ..]) if cmd == "test" => Some(Self::NpmTest),
-            _ => None,
+            _ => configured_check,
+        }
+    }
+
+    /// Some standard runners exit zero for an empty selection. Require their native run
+    /// summary before sealing. Each stream may contain summaries for multiple suites.
+    fn has_execution_evidence(self, stdout: &str, stderr: &str) -> bool {
+        let mut lines = stdout.lines().chain(stderr.lines());
+        match self {
+            Self::Unittest => lines.any(|line| {
+                let mut words = line.split_whitespace();
+                words.next() == Some("Ran")
+                    && words
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .is_some_and(|n| n > 0)
+                    && matches!(words.next(), Some("test" | "tests"))
+                    && words.next() == Some("in")
+            }),
+            Self::CargoTest => lines.any(|line| {
+                line.strip_prefix("test result: ok. ")
+                    .and_then(|s| s.split_once(" passed;"))
+                    .and_then(|(n, _)| n.parse::<usize>().ok())
+                    .is_some_and(|n| n > 0)
+            }),
+            Self::GoTest => lines.any(|line| {
+                if line.starts_with('{') {
+                    return serde_json::from_str::<serde_json::Value>(line)
+                        .is_ok_and(|event| event["Action"] == "pass" && event["Test"].is_string());
+                }
+                line.split_whitespace().next() == Some("ok") && !line.ends_with("[no tests to run]")
+            }),
+            // pytest uses a distinct failure status for an empty test selection. A configured
+            // check or an npm test script defines its own success status.
+            Self::Pytest | Self::Configured | Self::NpmTest => true,
         }
     }
 }
@@ -1204,6 +1234,15 @@ impl<P: GuestExecPort> JjSandbox<P> {
             return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
                 exit_code: verify_out.exit_code,
                 output_preview: "verify_cmd modified tracked workspace files during verification; apply mutations via edit/bash first, then pass a non-mutating test command to commit".to_string(),
+            }));
+        }
+
+        if !recognized_check.has_execution_evidence(&verify_out.stdout, &verify_out.stderr) {
+            return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+                exit_code: verify_out.exit_code,
+                output_preview:
+                    "the runner exited successfully without reporting any executed tests"
+                        .to_string(),
             }));
         }
 

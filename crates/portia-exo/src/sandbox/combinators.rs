@@ -686,7 +686,7 @@ pub async fn exec_respond<P: GuestExecPort>(
         exit_code: None,
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
-        verification_passed: false,
+        verification_passed: sandbox.has_verification_for(&digest),
         touched_paths: req.changed_paths.clone(),
     }))
 }
