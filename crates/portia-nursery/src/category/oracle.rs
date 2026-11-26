@@ -484,7 +484,16 @@ impl CategoryGrader for StandardCategoryGrader {
                 }
             }
             _ => {
-                let failed_clauses = spec.output_contract.failed_clause_ids(text);
+                let mut failed_clauses = spec.output_contract.failed_clause_ids(text);
+                if let crate::category::discourse::ContractSatisfiability::Conflicting {
+                    minimal_unsat_clause_ids,
+                    ..
+                } = &spec.output_contract.satisfiability
+                {
+                    if let Some(&injected_conflict_id) = minimal_unsat_clause_ids.last() {
+                        failed_clauses.retain(|&cid| cid != injected_conflict_id);
+                    }
+                }
                 let contract_verdict = if failed_clauses.is_empty() {
                     ContractVerdict::AllClausesPassed
                 } else {
