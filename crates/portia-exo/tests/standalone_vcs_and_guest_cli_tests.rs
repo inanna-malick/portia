@@ -1,6 +1,6 @@
 //! Integration tests for Seam `2.1` standalone pure-Rust VCS primitives, `portia-exo-guest`
 //! one-shot CLI subcommands (`preinit-reset`, `export-clean-patch`, `archive-replay`), unmerged
-//! child salvage across `finalize_to_git_head`, and `.tar.gz` replay archive round-trips.
+//! child isolation across `finalize_to_git_head`, and `.tar.gz` replay archive round-trips.
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -144,7 +144,7 @@ fn root_file(repo: &Path, rel: &str) -> std::path::PathBuf {
 }
 
 #[tokio::test]
-async fn finalize_to_git_head_preserves_unmerged_children_and_guest_cli_salvages_and_keeps_debug_and_out_files() {
+async fn guest_cli_and_rust_export_a_clean_root_even_with_unmerged_children() {
     let guest_bin = env!("CARGO_BIN_EXE_portia-exo-guest");
     let tmp = tempfile::tempdir().expect("tempdir");
     let _sandbox_witness = portia_exo::DisposableSandboxDir::from_tempdir(&tmp).expect("sandbox");
@@ -227,30 +227,13 @@ async fn finalize_to_git_head_preserves_unmerged_children_and_guest_cli_salvages
         .expect("finalize_to_git_head on clean root");
     assert_eq!(finalized_head, base_sha);
 
-    // 1. Direct Rust call `export_clean_workspace_patch` salvages BOTH children (`child_count == 2`):
+    // A clean root stays clean while each child still owns its edits.
     let direct_export =
         export_clean_workspace_patch(repo, Some(&base_sha)).expect("export_clean_workspace_patch");
-    assert_eq!(
-        direct_export.origin,
-        PatchExportOrigin::UnmergedChildSalvage { child_count: 2 }
-    );
-    let patch_text = String::from_utf8(direct_export.unified_diff.clone()).expect("utf8 patch");
-    assert!(patch_text.contains("diff --git a/src/a.py b/src/a.py"));
-    assert!(patch_text.contains("+    return 42"));
-    assert!(patch_text.contains("diff --git a/src/b.py b/src/b.py"));
-    assert!(patch_text.contains("+    return 99"));
-    assert!(
-        patch_text.contains("diff --git a/debug_helper.py b/debug_helper.py"),
-        "legitimate debug* source files must NEVER be blacklisted"
-    );
-    assert!(
-        patch_text.contains("diff --git a/tests/golden.out b/tests/golden.out"),
-        "legitimate *.out files must NEVER be blacklisted"
-    );
-    assert!(
-        !patch_text.contains("binary.dat"),
-        "NUL-containing binary blobs must be skipped"
-    );
+    assert_eq!(direct_export.origin, PatchExportOrigin::FinalizedRootCommit);
+    assert!(direct_export.unified_diff.is_empty());
+    assert!(ws_a.join("debug_helper.py").is_file());
+    assert!(ws_b.join("tests/golden.out").is_file());
 
     // 2. CLI `portia-exo-guest export-clean-patch` returns identical JSON `ExportedWorkspacePatch`:
     let cli_out = Command::new(guest_bin)

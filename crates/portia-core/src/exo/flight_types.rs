@@ -305,8 +305,6 @@ pub enum PatchExportOrigin {
     FinalizedRootCommit,
     /// Uncommitted working-tree diff salvaged against `base_git_rev` index.
     WorkingTreeFallback,
-    /// Unmerged `/tmp/exo_ctl/<hash16>/ws/*` child workspace commits salvaged before teardown.
-    UnmergedChildSalvage { child_count: usize },
 }
 
 impl PatchExportOrigin {

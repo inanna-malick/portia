@@ -525,6 +525,13 @@ fn copy_validated_symlink(
     }
 }
 
+fn is_top_level_build_or_cache(name: &str) -> bool {
+    matches!(
+        name,
+        ".venv" | "node_modules" | ".direnv" | ".pytest_cache" | "__pycache__" | "target"
+    )
+}
+
 fn copy_working_tree_for_source_clone(
     src_root_canon: &Path,
     dst_root_canon: &Path,
@@ -542,7 +549,7 @@ fn copy_working_tree_for_source_clone(
         let name_os = entry.file_name();
         if let Some(name) = name_os.to_str() {
             // Strip `.git` (including nested submodule `.git` pointer files!), `.jj`,
-            // `.exo_workspaces`, `.exo_sandbox_sentinel` at all depths, AND top-level `target/`
+            // `.exo_workspaces`, `.exo_sandbox_sentinel` at all depths, plus top-level build and dependency caches
             // so multi-GB Rust build artifacts are never copied from operator checkouts.
             if matches!(
                 name,
@@ -550,7 +557,7 @@ fn copy_working_tree_for_source_clone(
             ) {
                 continue;
             }
-            if rel_depth == 0 && name == "target" {
+            if rel_depth == 0 && is_top_level_build_or_cache(name) {
                 continue;
             }
         }
@@ -615,7 +622,8 @@ fn copy_sandbox_tree_for_fork(
         let name_os = entry.file_name();
         if let Some(name) = name_os.to_str() {
             if rel_depth == 0
-                && matches!(name, ".exo_workspaces" | EXO_SANDBOX_SENTINEL_FILENAME)
+                && (matches!(name, ".exo_workspaces" | EXO_SANDBOX_SENTINEL_FILENAME)
+                    || is_top_level_build_or_cache(name))
             {
                 continue;
             }

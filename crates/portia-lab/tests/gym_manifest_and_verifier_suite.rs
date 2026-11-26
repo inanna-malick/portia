@@ -7,7 +7,7 @@
 //! - CLI `portia-lab gym` defaults (`--effort xhigh`, `--max-turns 200`, `--agent-timeout-secs`,
 //!   `--deepswe-tasks-dir`, `--tokenizer-json`) & fail-closed `TokenizerHarness` loading,
 //! - `GymEpisodeFinalizer` dirty-`HEAD` reset to `base_git_rev`, `2 MiB` binary exclusion,
-//!   unmerged `.exo_workspaces/*` child salvage at timeout, and post-snapshot `vcs_replay.jj.tar.gz`.
+//!   unmerged child isolation at timeout, and post-snapshot `vcs_replay.jj.tar.gz`.
 
 use clap::Parser;
 use portia_core::exo::ExoChannel;
@@ -859,7 +859,7 @@ fn gym_cli_defaults_to_xhigh_200_turns_and_wires_timeout_tasks_dir_and_explicit_
 }
 
 #[tokio::test]
-async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_child_and_applies_cleanly_to_base_rev()
+async fn finalizer_exports_only_root_changes_against_base_and_skips_binary_files()
 {
     let tmp = tempfile::tempdir().expect("tempdir");
 
@@ -934,7 +934,7 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
     std::fs::write(repo.join("compiled_daemon_bin"), &two_mib_elf).expect("write 2 MiB binary");
     std::fs::write(
         repo.join("src/conflicted_leftover.rs"),
-        "<<<<<<< Side #1\npub fn bad() {}\n>>>>>>> Side #2\n",
+        "<<<<<<< Side #1\npub fn bad() {}\n=======\npub fn other() {}\n>>>>>>> Side #2\n",
     )
     .expect("write conflict file");
 
@@ -995,6 +995,10 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
         "pub fn parse_port(raw: &str) -> Option<u16> {\n    None\n}\n",
     )
     .expect("write base parse_port");
+    std::fs::write(
+        child_repo.join("test_parse.py"),
+        "import unittest\nfrom pathlib import Path\nclass ParseTest(unittest.TestCase):\n    def test_parse(self):\n        self.assertIn('raw.trim().parse()', Path('src/lib.rs').read_text())\n",
+    ).unwrap();
     run_git(&child_repo, &["init", "-q"]);
     run_git(&child_repo, &["add", "."]);
     run_git(&child_repo, &["commit", "-q", "-m", "base"]);
@@ -1025,7 +1029,7 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
         TurnId(1),
         &CommitRequest {
             message: "@impl parse_port".to_string(),
-            verify_cmd: NonEmptyVec::singleton("true".to_string()),
+            verify_cmd: NonEmptyVec::from_head_tail("python3".to_string(), ["-m", "unittest", "test_parse"].map(String::from)),
         },
     )
     .await
@@ -1047,28 +1051,9 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
         .with_local_workspace(&child_repo)
         .finalize_shielded()
         .await
-        .expect("finalize_shielded unmerged child salvage");
-    assert!(receipt_c.salvaged_via_fallback);
-    assert!(receipt_c.patch_bytes > 0);
-
-    let clean_check_c = tmp.path().join("clean_apply_c");
-    run_git(
-        tmp.path(),
-        &[
-            "clone",
-            "--quiet",
-            child_repo.to_str().unwrap(),
-            clean_check_c.to_str().unwrap(),
-        ],
-    );
-    run_git(&clean_check_c, &["checkout", "-f", &child_base_rev]);
-    run_git(&clean_check_c, &["clean", "-fdx"]);
-    run_git(&clean_check_c, &["apply", "--check", patch_c.to_str().unwrap()]);
-    run_git(&clean_check_c, &["apply", patch_c.to_str().unwrap()]);
-    assert_eq!(
-        std::fs::read_to_string(clean_check_c.join("src/lib.rs")).expect("salvaged lib.rs"),
-        "pub fn parse_port(raw: &str) -> Option<u16> {\n    raw.trim().parse().ok()\n}\n"
-    );
+        .expect("finalize untouched root");
+    assert_eq!(receipt_c.patch_bytes, 0);
+    assert!(std::fs::read(&patch_c).expect("read root patch").is_empty());
 
     // ── Case (d): Post-verifier `--mine-siblings` subagent `kv_slot` guard ──
     let mk_turn = |actor_id: ActorId, channel: ExoChannel| ActorTurnStreamRecord {

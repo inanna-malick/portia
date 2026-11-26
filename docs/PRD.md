@@ -51,7 +51,7 @@
    - Seal terminal `Respond` in `ReadWrite` sessions until `WorktreePosture::VerifiedDiff && active_children == 0`.
 2. **Colocated `jj-lib` + `gix` VCS & Static-Musl Guest Binary:**
    - Execute `Read`, `Rg` (`grep-searcher` + `ignore`), `Edit`, persistent `PythonRepl`, `BashCommand` (`killpg` process-group reaping), and VCS operations inside airgapped containers via static-musl `/opt/exo/bin/portia-exo-guest` (`MAX_GUEST_FRAME_BYTES = 8 MiB`) or locally via `InProcessGuestPort`.
-   - Isolate child subagents in disjoint `OwnedPathSet` `jj` workspaces with conflict-free `OctoMerge` and disjoint unmerged-child patch salvage.
+   - Isolate child subagents in disjoint `OwnedPathSet` `jj` workspaces with conflict-free `OctoMerge`. The verifier grades the root workspace patch against its base revision. Child edits enter the submission through a merge.
 
 ### 3.4 Surgical Flight Microscope, `DeepSWE` Gym, & Unified `D1` Trace Deck (`portia-lab`, `portia-nursery`)
 1. **Interactive `portia-lab flight` Microscope:**

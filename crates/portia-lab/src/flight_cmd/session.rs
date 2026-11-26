@@ -27,7 +27,7 @@ use portia_exo::scheduler::{
 };
 use portia_exo::{
     advance, flatten_token_tape, normalize_exo_wire_body, outcome_to_transition_event,
-    top5_opcode_logits_from_map, ContextNode, ContextTree, ExoEpisodeState, ExoEpistemicState,
+    ContextNode, ContextTree, ExoEpisodeState, ExoEpistemicState,
     ExoRoleStance, ExoToolCall, GuestExecPort, JjSandbox, PlainBpeEncoder, TurnId,
 };
 use portia_runtime::{RecordedEffectReply, WorkerFatalError, WorkerTransport};
@@ -216,8 +216,6 @@ pub struct FlightTurnCheckpoint {
     pub pre_turn_episode_state: Option<ExoEpisodeState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emitted_tokens: Vec<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub top5_coda_logits: Vec<(String, f32)>,
 }
 
 /// Non-destructive child branch spawned by `portia-lab flight fork --at <selector>`.
@@ -392,13 +390,6 @@ pub fn prefill_context_tree_spans<W: WorkerTransport + ?Sized>(
         )?;
     }
     Ok(tape.total_tokens)
-}
-
-fn format_measured_top5_coda_logits(logits_13: &BTreeMap<ExoChannel, f32>) -> Vec<(String, f32)> {
-    top5_opcode_logits_from_map(logits_13)
-        .into_iter()
-        .map(|(ch, val)| (ch.as_str().to_string(), val))
-        .collect()
 }
 
 fn parse_jj_op_id_lossless(raw: &str) -> JjOpId {
@@ -666,7 +657,6 @@ where
                     post_turn_snapshot_id: post_snap,
                     pre_turn_episode_state,
                     emitted_tokens,
-                    top5_coda_logits: format_measured_top5_coda_logits(&rec.opcode_logits_13),
                 });
 
                 if pause_reason.is_none() {

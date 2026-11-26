@@ -5,20 +5,17 @@ use super::{
     is_preserved_cache_dir_name, load_local_jj_workspace, open_local_gix_repo,
     snapshot_and_export_local_jj,
 };
-use crate::sandbox::{exo_control_root_for_repo, TRACKED_GIT_EXCLUDE_PATTERNS};
+use crate::sandbox::TRACKED_GIT_EXCLUDE_PATTERNS;
 use jj_lib::backend::TreeValue;
-use jj_lib::commit::Commit as JjCommit;
 use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
-use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use pollster::FutureExt as _;
 use portia_core::{ExportedWorkspacePatch, PatchExportOrigin};
 use similar::TextDiff;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt as _;
 
@@ -51,7 +48,7 @@ type WorkspaceFileDeltas = BTreeMap<String, Option<(Vec<u8>, GitEntryMode)>>;
 /// Pure-Rust belt-and-suspenders sanitizer stripping any `diff --git` file section that contains
 /// binary hunks (`GIT binary patch`, `Binary files ... differ`, NUL bytes), exceeds `1 MiB`,
 /// touches `.jj/` / `.exo_*` / `node_modules/` / `.venv/`, or introduces Git/Jujutsu conflict
-/// markers (`<<<<<<< `, `=======`, `>>>>>>> `, `%%%%%%% `) on newly added `+` hunk lines.
+/// blocks in added lines of the same hunk.
 #[must_use]
 pub fn sanitize_unified_git_patch(raw_patch: &[u8]) -> Vec<u8> {
     if raw_patch.is_empty() {
@@ -90,16 +87,6 @@ pub fn sanitize_unified_git_patch(raw_patch: &[u8]) -> Vec<u8> {
     kept.into_bytes()
 }
 
-fn is_added_conflict_marker_line(body: &str) -> bool {
-    let trimmed = body.strip_suffix('\r').unwrap_or(body);
-    trimmed == "<<<<<<<"
-        || trimmed.starts_with("<<<<<<< ")
-        || trimmed == "======="
-        || trimmed == ">>>>>>>"
-        || trimmed.starts_with(">>>>>>> ")
-        || trimmed.starts_with("%%%%%%% ")
-}
-
 fn should_keep_diff_section(section: &str) -> bool {
     if section.is_empty() || section.len() > MAX_PATCH_BLOB_BYTES {
         return false;
@@ -117,18 +104,31 @@ fn should_keep_diff_section(section: &str) -> bool {
         }
     }
     let mut in_hunk = false;
+    let mut open = false;
+    let mut separator = false;
     for line in section.lines().skip(1) {
         if line.starts_with("@@ ") {
             in_hunk = true;
+            open = false;
+            separator = false;
             continue;
         }
-        if !in_hunk || line.starts_with("+++ ") || line.starts_with("--- ") {
+        let Some(body) = line.strip_prefix('+').filter(|_| in_hunk) else {
             continue;
-        }
-        if let Some(body) = line.strip_prefix('+') {
-            if is_added_conflict_marker_line(body) {
+        };
+        let marker = body.trim_end_matches('\r');
+        if marker == "<<<<<<<" || marker.starts_with("<<<<<<< ") {
+            open = true;
+            separator = false;
+        } else if open
+            && (marker == "=======" || marker.starts_with("%%%%%%% ") || marker.starts_with("+++++++ "))
+        {
+            separator = true;
+        } else if open && (marker == ">>>>>>>" || marker.starts_with(">>>>>>> ")) {
+            if separator {
                 return false;
             }
+            open = false;
         }
     }
     true
@@ -276,30 +276,6 @@ pub(super) fn load_git_blob_bytes(
     Ok(obj.data.clone())
 }
 
-fn select_clean_jj_commit_for_export(
-    repo: &Arc<ReadonlyRepo>,
-    wc_commit: JjCommit,
-) -> Option<JjCommit> {
-    if !wc_commit.has_conflict() {
-        let is_empty_cursor = wc_commit.is_empty(repo.as_ref()).unwrap_or(false)
-            && wc_commit.description().is_empty()
-            && wc_commit.parent_ids().len() == 1
-            && wc_commit.parent_ids()[0] != *repo.store().root_commit_id();
-        if is_empty_cursor {
-            if let Ok(parent) = repo.store().get_commit(&wc_commit.parent_ids()[0]) {
-                if !parent.has_conflict() {
-                    return Some(parent);
-                }
-            }
-        }
-        return Some(wc_commit);
-    }
-    wc_commit
-        .parents()
-        .flatten()
-        .find(|parent| parent.id() != repo.store().root_commit_id() && !parent.has_conflict())
-}
-
 fn collect_jj_tree_changes_vs_base(
     jj_repo: &Arc<ReadonlyRepo>,
     tree: &MergedTree,
@@ -309,9 +285,7 @@ fn collect_jj_tree_changes_vs_base(
     let mut changes: WorkspaceFileDeltas = BTreeMap::new();
 
     for (repo_path, val_res) in tree.entries() {
-        let Ok(merged_val) = val_res else {
-            continue;
-        };
+        let merged_val = val_res.map_err(|e| format!("read JJ tree entry: {e}"))?;
         let Some(Some(tv)) = merged_val.as_resolved() else {
             continue;
         };
@@ -568,21 +542,25 @@ fn collect_worktree_changes_vs_base(
     Ok(changes)
 }
 
-fn try_extract_jj_workspace_changes(
-    primary_repo_root: &Path,
-    ws_dir: &Path,
+fn extract_root_jj_changes(
+    root: &Path,
     base_entries: &BaseTreeEntries,
-) -> Option<WorkspaceFileDeltas> {
-    if !ws_dir.join(".jj").is_dir() {
-        return None;
+) -> Result<WorkspaceFileDeltas, String> {
+    let jj_repo = snapshot_and_export_local_jj(root, root)?;
+    let ws = load_local_jj_workspace(root)?;
+    let wc_id = jj_repo
+        .view()
+        .get_wc_commit_id(ws.workspace_name())
+        .ok_or_else(|| "root workspace has no working-copy commit".to_string())?;
+    let commit = jj_repo
+        .store()
+        .get_commit(wc_id)
+        .map_err(|e| format!("read root working-copy commit: {e}"))?;
+    if commit.has_conflict() {
+        return Err("root working-copy tree has unresolved conflicts".to_string());
     }
-    let jj_repo = snapshot_and_export_local_jj(primary_repo_root, ws_dir).ok()?;
-    let ws = load_local_jj_workspace(ws_dir).ok()?;
-    let wc_cid = jj_repo.view().get_wc_commit_id(ws.workspace_name()).cloned()?;
-    let wc_commit = jj_repo.store().get_commit(&wc_cid).ok()?;
-    let clean_commit = select_clean_jj_commit_for_export(&jj_repo, wc_commit)?;
-    let tree = clean_commit.tree().ok()?;
-    collect_jj_tree_changes_vs_base(&jj_repo, &tree, base_entries).ok()
+    let tree = commit.tree().map_err(|e| e.to_string())?;
+    collect_jj_tree_changes_vs_base(&jj_repo, &tree, base_entries)
 }
 
 fn append_deleted_entry_diff(
@@ -758,14 +736,7 @@ fn render_no_renames_unified_patch(
     sanitize_unified_git_patch(patch.as_bytes())
 }
 
-/// Export a clean `--no-renames` unified Git patch against `base_git_rev` (or `.git/info/exo_base_rev` /
-/// `HEAD` when `None`), returning [`ExportedWorkspacePatch`] with explicit [`PatchExportOrigin`]:
-///
-/// 1. Root `.jj` `@` / `@-` commit tree (`PatchExportOrigin::FinalizedRootCommit`).
-/// 2. Root working-tree fallback (`PatchExportOrigin::WorkingTreeFallback`).
-/// 3. Disjoint unmerged child workspaces in `/tmp/exo_ctl/<hash16>/ws/*`, `.exo_workspaces/*`, or
-///    secondary `jj` workspace views salvaged onto the root delta map (`PatchExportOrigin::UnmergedChildSalvage { child_count }`),
-///    even when root already carries a non-empty `@scaffold` diff.
+/// Export the root workspace's text patch against its recorded base revision.
 pub fn export_clean_workspace_patch(
     workspace_root: &Path,
     base_git_rev: Option<&str>,
@@ -792,207 +763,19 @@ pub fn export_clean_workspace_patch(
         .detach();
     let base_entries = read_base_tree_entries(&git_repo, base_commit_oid)?;
 
-    let has_root_jj = workspace_root.join(".jj").is_dir();
-    let mut root_deltas: WorkspaceFileDeltas = BTreeMap::new();
-    let mut base_origin = if has_root_jj {
-        PatchExportOrigin::FinalizedRootCommit
+    let (root_deltas, origin) = if workspace_root.join(".jj").is_dir() {
+        (
+            extract_root_jj_changes(workspace_root, &base_entries)?,
+            PatchExportOrigin::FinalizedRootCommit,
+        )
     } else {
-        PatchExportOrigin::WorkingTreeFallback
+        (
+            collect_worktree_changes_vs_base(workspace_root, &git_dir, &base_entries)?,
+            PatchExportOrigin::WorkingTreeFallback,
+        )
     };
-
-    if let Some(jj_deltas) =
-        try_extract_jj_workspace_changes(workspace_root, workspace_root, &base_entries)
-    {
-        let jj_patch = render_no_renames_unified_patch(&git_repo, &base_entries, &jj_deltas);
-        if !jj_patch.is_empty() {
-            root_deltas = jj_deltas;
-            base_origin = PatchExportOrigin::FinalizedRootCommit;
-        }
-    }
-
-    if root_deltas.is_empty() {
-        let wt_deltas = collect_worktree_changes_vs_base(workspace_root, &git_dir, &base_entries)?;
-        let wt_patch = render_no_renames_unified_patch(&git_repo, &base_entries, &wt_deltas);
-        if !wt_patch.is_empty() {
-            root_deltas = wt_deltas;
-            base_origin = PatchExportOrigin::WorkingTreeFallback;
-        }
-    }
-
-    // Scan unmerged child workspaces in `.exo_workspaces/*`, `/tmp/exo_ctl/<hash16>/ws/*`, and
-    // registered secondary `jj` views, salvaging modified paths that are disjoint from `root_deltas`
-    // and from other salvaged children (stripping inherited `@scaffold` entries matching `root_deltas`).
-    let ctl_root = exo_control_root_for_repo(workspace_root);
-    let mut seen_canon = BTreeSet::new();
-    let mut child_dirs: Vec<PathBuf> = Vec::new();
-    for parent_cand in [workspace_root.join(".exo_workspaces"), ctl_root.join("ws")] {
-        if let Ok(rd) = std::fs::read_dir(&parent_cand) {
-            let mut sub: Vec<PathBuf> = rd
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            sub.sort();
-            for dir in sub {
-                let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-                if seen_canon.insert(key) {
-                    child_dirs.push(dir);
-                }
-            }
-        }
-    }
-
-    let mut raw_children: Vec<(String, WorkspaceFileDeltas)> = Vec::new();
-    let mut processed_jj_ws_names: BTreeSet<String> = BTreeSet::new();
-
-    for child_ws in &child_dirs {
-        let label = child_ws
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("child")
-            .to_owned();
-        if let Ok(ws) = load_local_jj_workspace(child_ws) {
-            processed_jj_ws_names.insert(ws.workspace_name().as_str().to_owned());
-        }
-        let child_delta = match try_extract_jj_workspace_changes(
-            workspace_root,
-            child_ws,
-            &base_entries,
-        ) {
-            Some(d) if !d.is_empty() => d,
-            _ => match collect_worktree_changes_vs_base(child_ws, &git_dir, &base_entries) {
-                Ok(d) => d,
-                Err(_) => continue,
-            },
-        };
-        if !child_delta.is_empty() {
-            raw_children.push((label, child_delta));
-        }
-    }
-
-    // Belt-and-suspenders: check secondary `jj` workspace views registered in `.jj/repo` in case
-    // any child workspace directory was moved/unlinked while its commit remained in the store.
-    if has_root_jj {
-        if let Ok(ws) = load_local_jj_workspace(workspace_root) {
-            if let Ok(jj_repo) = ws.repo_loader().load_at_head() {
-                let mut sec_entries: Vec<(String, jj_lib::backend::CommitId)> = jj_repo
-                    .view()
-                    .wc_commit_ids()
-                    .iter()
-                    .filter(|(name, _)| {
-                        name.as_str() != WorkspaceName::DEFAULT.as_str()
-                            && !processed_jj_ws_names.contains(name.as_str())
-                    })
-                    .map(|(name, cid)| (name.as_str().to_owned(), cid.clone()))
-                    .collect();
-                sec_entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-                for (ws_name, cid) in sec_entries {
-                    let Ok(wc_commit) = jj_repo.store().get_commit(&cid) else {
-                        continue;
-                    };
-                    let Some(clean_commit) =
-                        select_clean_jj_commit_for_export(&jj_repo, wc_commit)
-                    else {
-                        continue;
-                    };
-                    let Ok(tree) = clean_commit.tree() else {
-                        continue;
-                    };
-                    let Ok(child_delta) =
-                        collect_jj_tree_changes_vs_base(&jj_repo, &tree, &base_entries)
-                    else {
-                        continue;
-                    };
-                    if !child_delta.is_empty() {
-                        raw_children.push((ws_name, child_delta));
-                    }
-                }
-            }
-        }
-    }
-
-    let mut net_children: Vec<(String, WorkspaceFileDeltas)> = Vec::new();
-    for (label, raw_delta) in raw_children {
-        let net: WorkspaceFileDeltas = raw_delta
-            .into_iter()
-            .filter(|(path, val)| root_deltas.get(path) != Some(val))
-            .collect();
-        if !net.is_empty() {
-            net_children.push((label, net));
-        }
-    }
-
-    let mut multi_child_conflict_paths: BTreeSet<String> = BTreeSet::new();
-    let mut first_child_val_by_path: BTreeMap<String, Option<(Vec<u8>, GitEntryMode)>> =
-        BTreeMap::new();
-    for (_label, net) in &net_children {
-        for (path, val) in net {
-            if let Some(prev) = first_child_val_by_path.get(path) {
-                if prev != val {
-                    multi_child_conflict_paths.insert(path.clone());
-                }
-            } else {
-                first_child_val_by_path.insert(path.clone(), val.clone());
-            }
-        }
-    }
-
-    let mut combined_deltas = root_deltas.clone();
-    let mut contributing_children = 0usize;
-
-    for (label, net) in net_children {
-        let mut child_contributed = false;
-        for (path, val) in net {
-            if root_deltas.contains_key(&path) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[portia-exo] skipping conflicting child `{label}` delta on root-modified path `{path}`"
-                );
-                continue;
-            }
-            if multi_child_conflict_paths.contains(&path) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[portia-exo] skipping conflicting child `{label}` delta on overlapping sibling path `{path}`"
-                );
-                continue;
-            }
-            if combined_deltas.get(&path) == Some(&val) {
-                continue;
-            }
-            let single = BTreeMap::from([(path.clone(), val.clone())]);
-            if render_no_renames_unified_patch(&git_repo, &base_entries, &single).is_empty() {
-                continue;
-            }
-            combined_deltas.insert(path, val);
-            child_contributed = true;
-        }
-        if child_contributed {
-            contributing_children += 1;
-        }
-    }
-
-    if !combined_deltas.is_empty() {
-        let combined_patch =
-            render_no_renames_unified_patch(&git_repo, &base_entries, &combined_deltas);
-        if !combined_patch.is_empty() {
-            let origin = if contributing_children > 0 {
-                PatchExportOrigin::UnmergedChildSalvage {
-                    child_count: contributing_children,
-                }
-            } else {
-                base_origin
-            };
-            return Ok(ExportedWorkspacePatch {
-                unified_diff: combined_patch,
-                origin,
-            });
-        }
-    }
-
     Ok(ExportedWorkspacePatch {
-        unified_diff: Vec::new(),
-        origin: base_origin,
+        unified_diff: render_no_renames_unified_patch(&git_repo, &base_entries, &root_deltas),
+        origin,
     })
 }
