@@ -9,11 +9,14 @@ use crate::numerics::checkpoint::qwen_geometry::{
     ExtractedCompilerWeightGeometry,
 };
 use crate::numerics::subspace::OrthonormalSubspace;
-use crate::numerics::{apply_qwen35_rmsnorm_1p_weight, dot_f64, normalize_unit_vec, StateMatrix};
+use crate::numerics::{
+    dot_f64, effective_rmsnorm_scale, normalize_unit_vec, raw_from_effective_rmsnorm_scale,
+    StateMatrix,
+};
 use crate::solvers::deltanet::scrub::RetentionSchedule;
 use crate::wire::layer::LayerMap;
 use anyhow::{bail, Result};
-use portia_core::{LayerIndex, Mode, TokenId};
+use portia_core::{LayerIndex, Mode, RmsNormWeightConvention, TokenId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -29,9 +32,19 @@ fn state_matrix_to_rows(m: &StateMatrix) -> Vec<Vec<f64>> {
     (0..m.nrows()).map(|r| m.row(r).to_vec()).collect()
 }
 
-/// Complete weight-space geometry payload extracted from a loaded Qwen3.5 checkpoint.
+fn non_empty_2d(m: &[Vec<f64>]) -> bool {
+    m.first().is_some_and(|r| !r.is_empty())
+}
+
+fn non_empty_opt_2d(m: Option<&Vec<Vec<f64>>>) -> bool {
+    m.is_some_and(|rows| non_empty_2d(rows))
+}
+
+/// Complete weight-space geometry payload extracted from a loaded `Qwen3` or `Qwen3.5` checkpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompilerWeightGeometrySpec {
+    #[serde(default)]
+    pub rmsnorm_convention: RmsNormWeightConvention,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vocab_top_k_eigvecs: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -60,11 +73,29 @@ pub struct CompilerWeightGeometrySpec {
     pub downstream_mlp_anti_echo: Option<DownstreamMlpAntiEchoSpec>,
 }
 
+impl Default for CompilerWeightGeometrySpec {
+    fn default() -> Self {
+        Self {
+            rmsnorm_convention: RmsNormWeightConvention::OnePlusOffset,
+            vocab_top_k_eigvecs: Vec::new(),
+            protected_sql_embeddings: Vec::new(),
+            norm_weight: Vec::new(),
+            target_post_attention_layernorm_weight: Vec::new(),
+            mean_natural_token_norm: DEFAULT_MEAN_NATURAL_TOKEN_NORM,
+            qk_layer_vectors: LayerMap::new(),
+            deltanet_layer_weights: LayerMap::new(),
+            named_token_unembeddings: BTreeMap::new(),
+            downstream_mlp_anti_echo: None,
+        }
+    }
+}
+
 impl CompilerWeightGeometrySpec {
     /// Convert a pure-Rust [`ExtractedCompilerWeightGeometry`] (`numerics::qwen_checkpoint`) into
     /// a serializable [`CompilerWeightGeometrySpec`], indexing upstream pre-sublayer hooks at `l - 1`.
     #[must_use]
     pub fn from_extracted(ext: &ExtractedCompilerWeightGeometry) -> Self {
+        let conv = ext.config.rmsnorm_convention;
         let mut qk_layer_vectors = LayerMap::new();
         for (&l, gqa) in &ext.gqa_layers {
             if l >= 1 {
@@ -78,12 +109,50 @@ impl CompilerWeightGeometrySpec {
                         num_kv_heads: Some(gqa.num_kv_heads),
                         head_dim: Some(gqa.head_dim),
                         rotary_dim: Some(gqa.rotary_dim),
-                        q_norm_weight: Some(gqa.q_norm_scale.iter().map(|&s| s - 1.0).collect()),
-                        k_norm_weight: Some(gqa.k_norm_scale.iter().map(|&s| s - 1.0).collect()),
-                        ln_gamma: Some(gqa.input_norm_scale.iter().map(|&s| s - 1.0).collect()),
+                        q_norm_weight: Some(raw_from_effective_rmsnorm_scale(
+                            conv,
+                            &gqa.q_norm_scale,
+                        )),
+                        k_norm_weight: Some(raw_from_effective_rmsnorm_scale(
+                            conv,
+                            &gqa.k_norm_scale,
+                        )),
+                        ln_gamma: Some(raw_from_effective_rmsnorm_scale(
+                            conv,
+                            &gqa.input_norm_scale,
+                        )),
+                        rmsnorm_convention: Some(conv),
                         ..QkLayerVectorsSpec::default()
                     },
                 );
+            }
+        }
+        for (&l, attn) in &ext.qwen_attention_layers {
+            if l >= 1 {
+                let lk = LayerIndex::new(l - 1);
+                qk_layer_vectors.entry(lk).or_insert_with(|| QkLayerVectorsSpec {
+                    w_q: Some(state_matrix_to_rows(&attn.w_q_proj)),
+                    w_k: Some(state_matrix_to_rows(&attn.w_k_proj)),
+                    w_v: Some(state_matrix_to_rows(&attn.w_v_proj)),
+                    num_q_heads: Some(attn.num_q_heads),
+                    num_kv_heads: Some(attn.num_kv_heads),
+                    head_dim: Some(attn.head_dim),
+                    rotary_dim: Some(attn.rotary_dim),
+                    q_norm_weight: attn
+                        .q_norm_scale
+                        .as_ref()
+                        .map(|s| raw_from_effective_rmsnorm_scale(attn.rmsnorm_convention, s)),
+                    k_norm_weight: attn
+                        .k_norm_scale
+                        .as_ref()
+                        .map(|s| raw_from_effective_rmsnorm_scale(attn.rmsnorm_convention, s)),
+                    ln_gamma: Some(raw_from_effective_rmsnorm_scale(
+                        attn.rmsnorm_convention,
+                        &attn.input_norm_scale,
+                    )),
+                    rmsnorm_convention: Some(attn.rmsnorm_convention),
+                    ..QkLayerVectorsSpec::default()
+                });
             }
         }
 
@@ -101,11 +170,10 @@ impl CompilerWeightGeometrySpec {
                     DeltaNetLayerWeightSpec {
                         in_proj_a: state_matrix_to_rows(&dn.w_a_proj),
                         in_proj_b: state_matrix_to_rows(&dn.w_b_proj),
-                        input_layernorm_weight: dn
-                            .input_norm_scale
-                            .iter()
-                            .map(|&s| s - 1.0)
-                            .collect(),
+                        input_layernorm_weight: raw_from_effective_rmsnorm_scale(
+                            conv,
+                            &dn.input_norm_scale,
+                        ),
                         v_mmu: None,
                         a_log,
                         dt_bias,
@@ -116,6 +184,7 @@ impl CompilerWeightGeometrySpec {
         }
 
         Self {
+            rmsnorm_convention: conv,
             vocab_top_k_eigvecs: ext.vocab_top_k_eigvecs.clone(),
             protected_sql_embeddings: ext.protected_sql_embeddings.clone(),
             norm_weight: ext.norm_weight.clone(),
@@ -142,6 +211,37 @@ impl CompilerWeightGeometrySpec {
         Ok(Self::from_extracted(&ext))
     }
 
+    /// Whether any 2D weight/subspace matrix transferable to `geometry.*` sidecar tensors is
+    /// currently populated inline on `self`.
+    #[must_use]
+    pub fn has_inline_safetensors_matrices(&self) -> bool {
+        if non_empty_2d(&self.vocab_top_k_eigvecs) || non_empty_2d(&self.protected_sql_embeddings) {
+            return true;
+        }
+        if let Some(ref ae) = self.downstream_mlp_anti_echo {
+            if non_empty_2d(&ae.w_gate) || non_empty_2d(&ae.w_up) || non_empty_2d(&ae.w_down) {
+                return true;
+            }
+        }
+        for qk in self.qk_layer_vectors.values() {
+            if non_empty_opt_2d(qk.w_q.as_ref())
+                || non_empty_opt_2d(qk.w_k.as_ref())
+                || non_empty_opt_2d(qk.w_v.as_ref())
+            {
+                return true;
+            }
+        }
+        for dn in self.deltanet_layer_weights.values() {
+            if non_empty_2d(&dn.in_proj_a)
+                || non_empty_2d(&dn.in_proj_b)
+                || non_empty_opt_2d(dn.w_z_head_means.as_ref())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Move all non-empty 2D float matrices out of `self` in $O(1)$ (`mem::take`) under canonical
     /// `geometry.*` `.safetensors` sidecar keys, leaving scalar/1D metadata in place so JSON
     /// bundles shrink from `~240 MB` to `< 350 KB` while remaining 100% lossless after hydration.
@@ -152,7 +252,7 @@ impl CompilerWeightGeometrySpec {
             key: String,
             mat: &mut Vec<Vec<f64>>,
         ) {
-            if mat.first().is_some_and(|r| !r.is_empty()) {
+            if non_empty_2d(mat) {
                 out.insert(key, std::mem::take(mat));
             }
         }
@@ -161,11 +261,7 @@ impl CompilerWeightGeometrySpec {
             key: String,
             slot: &mut Option<Vec<Vec<f64>>>,
         ) {
-            if slot
-                .as_ref()
-                .and_then(|m| m.first())
-                .is_some_and(|r| !r.is_empty())
-            {
+            if non_empty_opt_2d(slot.as_ref()) {
                 if let Some(m) = slot.take() {
                     out.insert(key, m);
                 }
@@ -228,7 +324,7 @@ impl CompilerWeightGeometrySpec {
     }
 
     /// Hydrate empty 2D matrix fields on `self` from `geometry.*` sidecar tensors, failing closed
-    /// on unrecognized keys or non-canonical `<layer>` segments.
+    /// on mixed inline+sidecar 2D matrices, unrecognized keys, or non-canonical `<layer>` segments.
     pub fn restore_safetensors_matrices(
         &mut self,
         matrices: BTreeMap<String, Vec<Vec<f64>>>,
@@ -236,15 +332,26 @@ impl CompilerWeightGeometrySpec {
     ) -> Result<()> {
         use crate::wire::layer::parse_canonical_layer_key;
 
+        if matrices.is_empty() {
+            return Ok(());
+        }
+        if self.has_inline_safetensors_matrices() {
+            bail!(
+                "mixed inline 2D geometry matrices and `geometry.*` `.safetensors` sidecar tensors in {source_desc}"
+            );
+        }
+
         for (name, rows) in matrices {
             if name == "geometry.vocab_top_k_eigvecs" {
-                if self.vocab_top_k_eigvecs.is_empty() {
-                    self.vocab_top_k_eigvecs = rows;
+                if !self.vocab_top_k_eigvecs.is_empty() {
+                    bail!("duplicate `vocab_top_k_eigvecs` in {source_desc}");
                 }
+                self.vocab_top_k_eigvecs = rows;
             } else if name == "geometry.protected_sql_embeddings" {
-                if self.protected_sql_embeddings.is_empty() {
-                    self.protected_sql_embeddings = rows;
+                if !self.protected_sql_embeddings.is_empty() {
+                    bail!("duplicate `protected_sql_embeddings` in {source_desc}");
                 }
+                self.protected_sql_embeddings = rows;
             } else if let Some(field) = name.strip_prefix("geometry.downstream_mlp_anti_echo.") {
                 let ae = self.downstream_mlp_anti_echo.as_mut().ok_or_else(|| {
                     anyhow::anyhow!(
@@ -253,21 +360,26 @@ impl CompilerWeightGeometrySpec {
                 })?;
                 match field {
                     "w_gate" => {
-                        if ae.w_gate.is_empty() {
-                            ae.w_gate = rows;
+                        if !ae.w_gate.is_empty() {
+                            bail!("duplicate `{name}` in {source_desc}");
                         }
+                        ae.w_gate = rows;
                     }
                     "w_up" => {
-                        if ae.w_up.is_empty() {
-                            ae.w_up = rows;
+                        if !ae.w_up.is_empty() {
+                            bail!("duplicate `{name}` in {source_desc}");
                         }
+                        ae.w_up = rows;
                     }
                     "w_down" => {
-                        if ae.w_down.is_empty() {
-                            ae.w_down = rows;
+                        if !ae.w_down.is_empty() {
+                            bail!("duplicate `{name}` in {source_desc}");
                         }
+                        ae.w_down = rows;
                     }
-                    _ => bail!("unexpected downstream_mlp_anti_echo tensor `{name}` in {source_desc}"),
+                    _ => {
+                        bail!("unexpected downstream_mlp_anti_echo tensor `{name}` in {source_desc}")
+                    }
                 }
             } else if let Some(rest) = name.strip_prefix("geometry.qk_layer_vectors.") {
                 let (raw_l, field) = rest.split_once('.').ok_or_else(|| {
@@ -279,25 +391,30 @@ impl CompilerWeightGeometrySpec {
                 let qk = self.qk_layer_vectors.entry(lk).or_default();
                 match field {
                     "w_q" => {
-                        if qk.w_q.as_ref().is_none_or(Vec::is_empty) {
-                            qk.w_q = Some(rows);
+                        if qk.w_q.as_ref().is_some_and(|m| !m.is_empty()) {
+                            bail!("duplicate `{name}` in {source_desc}");
                         }
+                        qk.w_q = Some(rows);
                     }
                     "w_k" => {
-                        if qk.w_k.as_ref().is_none_or(Vec::is_empty) {
-                            qk.w_k = Some(rows);
+                        if qk.w_k.as_ref().is_some_and(|m| !m.is_empty()) {
+                            bail!("duplicate `{name}` in {source_desc}");
                         }
+                        qk.w_k = Some(rows);
                     }
                     "w_v" => {
-                        if qk.w_v.as_ref().is_none_or(Vec::is_empty) {
-                            qk.w_v = Some(rows);
+                        if qk.w_v.as_ref().is_some_and(|m| !m.is_empty()) {
+                            bail!("duplicate `{name}` in {source_desc}");
                         }
+                        qk.w_v = Some(rows);
                     }
                     _ => bail!("unexpected qk_layer_vectors tensor `{name}` in {source_desc}"),
                 }
             } else if let Some(rest) = name.strip_prefix("geometry.deltanet_layer_weights.") {
                 let (raw_l, field) = rest.split_once('.').ok_or_else(|| {
-                    anyhow::anyhow!("malformed deltanet geometry tensor key `{name}` in {source_desc}")
+                    anyhow::anyhow!(
+                        "malformed deltanet geometry tensor key `{name}` in {source_desc}"
+                    )
                 })?;
                 let lk = parse_canonical_layer_key(raw_l).map_err(|reason| {
                     anyhow::anyhow!("invalid layer key in `{name}` of {source_desc}: {reason}")
@@ -305,19 +422,22 @@ impl CompilerWeightGeometrySpec {
                 let dn = self.deltanet_layer_weights.entry(lk).or_default();
                 match field {
                     "in_proj_a" => {
-                        if dn.in_proj_a.is_empty() {
-                            dn.in_proj_a = rows;
+                        if !dn.in_proj_a.is_empty() {
+                            bail!("duplicate `{name}` in {source_desc}");
                         }
+                        dn.in_proj_a = rows;
                     }
                     "in_proj_b" => {
-                        if dn.in_proj_b.is_empty() {
-                            dn.in_proj_b = rows;
+                        if !dn.in_proj_b.is_empty() {
+                            bail!("duplicate `{name}` in {source_desc}");
                         }
+                        dn.in_proj_b = rows;
                     }
                     "w_z_head_means" => {
-                        if dn.w_z_head_means.as_ref().is_none_or(Vec::is_empty) {
-                            dn.w_z_head_means = Some(rows);
+                        if dn.w_z_head_means.as_ref().is_some_and(|m| !m.is_empty()) {
+                            bail!("duplicate `{name}` in {source_desc}");
                         }
+                        dn.w_z_head_means = Some(rows);
                     }
                     _ => bail!("unexpected deltanet_layer_weights tensor `{name}` in {source_desc}"),
                 }
@@ -334,6 +454,7 @@ impl CompilerWeightGeometrySpec {
         promote_indices: &[usize],
         suppress_indices: &[usize],
         suppress_weight: f64,
+        convention: RmsNormWeightConvention,
     ) -> Result<Vec<f64>> {
         if promote_indices.is_empty() {
             bail!("token contrast requires at least 1 promoted row");
@@ -345,8 +466,14 @@ impl CompilerWeightGeometrySpec {
         if d == 0 {
             bail!("CompilerWeightGeometrySpec norm_weight is empty");
         }
-        let eff_row =
-            |idx: usize| -> Vec<f64> { apply_qwen35_rmsnorm_1p_weight(&rows[idx], &self.norm_weight) };
+        let eff_norm = effective_rmsnorm_scale(convention, &self.norm_weight);
+        let eff_row = |idx: usize| -> Vec<f64> {
+            rows[idx]
+                .iter()
+                .zip(&eff_norm)
+                .map(|(&v, &s)| v * s)
+                .collect()
+        };
 
         let mut promo_dedup = Vec::new();
         let mut u_promo_mean = vec![0.0; d];
@@ -397,6 +524,15 @@ impl CompilerWeightGeometrySpec {
         &self,
         contrast: &TokenReadoutContrastSpec,
     ) -> Result<Vec<f64>> {
+        self.derive_safe_token_readout_vector_with_convention(contrast, self.rmsnorm_convention)
+    }
+
+    /// Derive a unit-normalized readout vector under an explicit [`RmsNormWeightConvention`].
+    pub fn derive_safe_token_readout_vector_with_convention(
+        &self,
+        contrast: &TokenReadoutContrastSpec,
+        convention: RmsNormWeightConvention,
+    ) -> Result<Vec<f64>> {
         if contrast.promote_token_ids.is_empty() {
             bail!("token contrast needs a promoted token");
         }
@@ -440,11 +576,20 @@ impl CompilerWeightGeometrySpec {
             &remap(&contrast.promote_token_ids),
             &remap(&suppressed),
             contrast.suppress_weight,
+            convention,
         )
     }
 
     /// Derive unit-normalized natural BPE mode readout directions orthogonal to `protected_sql_embeddings`.
     pub fn derive_mode_readout_targets(&self) -> Result<BTreeMap<Mode, Vec<f64>>> {
+        self.derive_mode_readout_targets_with_convention(self.rmsnorm_convention)
+    }
+
+    /// Derive unit-normalized mode readout directions under an explicit [`RmsNormWeightConvention`].
+    pub fn derive_mode_readout_targets_with_convention(
+        &self,
+        convention: RmsNormWeightConvention,
+    ) -> Result<BTreeMap<Mode, Vec<f64>>> {
         let d = self.norm_weight.len();
         if d == 0 {
             bail!("CompilerWeightGeometrySpec norm_weight is empty");
@@ -491,7 +636,8 @@ impl CompilerWeightGeometrySpec {
         let mut out = BTreeMap::new();
         for (idx, &(mode, _)) in ordered_modes.iter().enumerate() {
             let others: Vec<usize> = (0..n_m).filter(|&j| j != idx).collect();
-            let mut unit_v = self.compile_contrast_from_rows(&rows, &[idx], &others, 1.0)?;
+            let mut unit_v =
+                self.compile_contrast_from_rows(&rows, &[idx], &others, 1.0, convention)?;
             if let Some(ref q_sql) = sql_basis {
                 let proj = q_sql.project_out(&unit_v);
                 unit_v = normalize_unit_vec(&proj).ok_or_else(|| {

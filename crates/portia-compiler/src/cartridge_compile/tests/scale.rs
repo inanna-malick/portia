@@ -109,6 +109,7 @@ pub(super) fn episode_spec(d: usize, n_probe: usize) -> CompileCartridgeInputSpe
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         activations_safetensors: None,
+        activations_safetensors_sha256: None,
         activations: BTreeMap::from([(layer_idx, rows)]),
         residuals: Some(BTreeMap::from([(layer_idx, residuals)])),
         obligations: Some(vec![
