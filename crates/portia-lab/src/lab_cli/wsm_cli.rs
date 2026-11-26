@@ -1518,11 +1518,43 @@ pub fn run_wsm_harvest_with_worker(
             let w_inv = 1.0 / (n_wp as f64);
             for mut wp in world_pairs {
                 wp.world_weight = w_inv;
-                if let Some(ref pr) = wp.pre_divergence_pos_row {
+                let pre_distinct = match (&wp.pre_divergence_pos_row, &wp.pre_divergence_neg_row) {
+                    (Some(a), Some(b)) if a.len() == b.len() => {
+                        a.iter()
+                            .zip(b.iter())
+                            .map(|(x, y)| (x - y).powi(2))
+                            .sum::<f64>()
+                            .sqrt()
+                            > 1e-6
+                    }
+                    _ => false,
+                };
+                if pre_distinct {
+                    if let Some(ref pr) = wp.pre_divergence_pos_row {
+                        pos_rows.push(pr.clone());
+                    }
+                    if let Some(ref nr) = wp.pre_divergence_neg_row {
+                        neg_rows.push(nr.clone());
+                    }
+                } else if let (Some(ref pa), Some(ref pb)) =
+                    (&wp.post_divergence_pos_mean, &wp.post_divergence_neg_mean)
+                {
+                    let post_distinct = pa.len() == pb.len()
+                        && pa
+                            .iter()
+                            .zip(pb.iter())
+                            .map(|(x, y)| (x - y).powi(2))
+                            .sum::<f64>()
+                            .sqrt()
+                            > 1e-6;
+                    if post_distinct {
+                        pos_rows.push(pa.clone());
+                        neg_rows.push(pb.clone());
+                    } else if let Some(ref pr) = wp.pre_divergence_pos_row {
+                        pos_rows.push(pr.clone());
+                    }
+                } else if let Some(ref pr) = wp.pre_divergence_pos_row {
                     pos_rows.push(pr.clone());
-                }
-                if let Some(ref nr) = wp.pre_divergence_neg_row {
-                    neg_rows.push(nr.clone());
                 }
                 sibling_pairs.push(wp);
             }
@@ -1674,6 +1706,21 @@ pub fn run_wsm_harvest_with_worker(
                 .filter(|&m| m > 0)
         });
 
+    let all_pre_distinct = !sibling_pairs.is_empty()
+        && sibling_pairs.iter().all(|p| {
+            match (&p.pre_divergence_pos_row, &p.pre_divergence_neg_row) {
+                (Some(a), Some(b)) if a.len() == b.len() => {
+                    a.iter()
+                        .zip(b.iter())
+                        .map(|(x, y)| (x - y).powi(2))
+                        .sum::<f64>()
+                        .sqrt()
+                        > 1e-6
+                }
+                _ => false,
+            }
+        });
+
     let spec = CategoryV2CompileInputSpec {
         lowered_circuit_plan_v2: Some(plan),
         sidecar_bindings: vec![binding_rcpt.clone()],
@@ -1683,7 +1730,7 @@ pub fn run_wsm_harvest_with_worker(
         activations_safetensors: Some(sidecar_ref_path),
         activations_safetensors_sha256: Some(binding_rcpt.raw_safetensors_sha256.clone()),
         activations_logical_sha256: Some(binding_rcpt.logical_capture_sha256.clone()),
-        use_strict_pre_divergence_cursors: !sibling_pairs.is_empty(),
+        use_strict_pre_divergence_cursors: all_pre_distinct && pos_rows.is_empty(),
         sibling_cov_gamma: if has_post_midpoints { 1.0 } else { 0.0 },
         sibling_pairs: if has_post_midpoints || pos_rows.is_empty() {
             sibling_pairs.clone()
