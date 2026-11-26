@@ -194,8 +194,8 @@ pub enum Commands {
     ExportSafetensors {
         #[arg(long)]
         checkpoint_dir: PathBuf,
-        #[arg(long)]
-        cartridge_json: PathBuf,
+        #[arg(long, required_unless_present = "zero_widen_slots")]
+        cartridge_json: Option<PathBuf>,
         #[arg(long)]
         out_dir: PathBuf,
         #[arg(long = "include-bank")]
@@ -210,6 +210,10 @@ pub enum Commands {
         skeleton_safetensors: Option<PathBuf>,
         #[arg(long)]
         pad_experts_to_multiple: Option<usize>,
+        #[arg(long, conflicts_with = "native_slot_replace")]
+        zero_widen_slots: Option<usize>,
+        #[arg(long, default_value_t = false)]
+        native_slot_replace: bool,
         #[arg(long)]
         model_family: Option<String>,
         #[arg(long, default_value_t = false)]

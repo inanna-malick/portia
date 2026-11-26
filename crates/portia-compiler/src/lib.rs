@@ -33,10 +33,12 @@ pub use discovery::epistemic::ops::IntoEpistemicProjection;
 pub use discovery::gqa_bus::{EpistemicAxis, EpistemicCodebook, EpistemicProjection, EpistemicWeights};
 pub use error::V2CompilerError;
 pub use ir::{
-    Axis, CapturePlan, CaptureStageSpec, Circuit, CircuitFrame, DeltaNetActuation, DeltaNetWindow,
+    bind_and_verify_activation_sidecar, Axis, CapturePlan, CaptureStageSpec, Circuit,
+    CircuitDomainSpec, CircuitFrame, CircuitPlacementKind, DeltaNetActuation, DeltaNetWindow,
     DownstreamMlpTarget, EpistemicBridgeAudit, EpistemicBus, EpistemicBusPlan, GqaWindow,
-    HeadPartition, HostSpan, KeySpanLocus, Locus, ModeGrammarBinding, NonEmptyHeads, Organ,
-    PointerActuation, Sign, TriggerHandle, WireLeaf, WireSymbolTable,
+    HeadPartition, HostSpan, KeySpanLocus, Locus, LoweredCircuitPlan, ModeGrammarBinding,
+    NonEmptyHeads, Organ, PlanTopologyWitness, PointerActuation, SidecarBindingReceipt, Sign,
+    StaticPlacementMode, TriggerHandle, WireLeaf, WireSymbolTable, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
 };
 pub use lowering::{
     compile_circuit, compile_circuit_staged, compile_scoped_circuit, AxisCapture, CaptureRegistry,

@@ -23,6 +23,7 @@ pub mod bus;
 pub mod capture_plan;
 pub mod gqa;
 pub mod handles;
+pub mod lowered_plan;
 pub mod organ;
 pub mod regalloc;
 pub mod scale_recipe;
@@ -36,6 +37,11 @@ pub use capture_plan::{CapturePlan, CaptureStageSpec, EpistemicBusPlan};
 pub use epistemic_bus::{EpistemicBridgeAudit, EpistemicBus, Sign};
 pub use gqa_window::{GqaWindow, HeadPartition, NonEmptyHeads, PointerActuation};
 pub use handles::{Axis, KeySpanLocus, Locus, TriggerHandle, WireSymbolTable};
+pub use lowered_plan::{
+    bind_and_verify_activation_sidecar, CircuitDomainSpec, CircuitPlacementKind,
+    LoweredCircuitPlan, PlanTopologyWitness, SidecarBindingReceipt, StaticPlacementMode,
+    CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+};
 pub use organ::{
     DeltaNetActuation, DeltaNetWindow, DownstreamMlpTarget, HostSpan, ModeGrammarBinding, Organ,
 };

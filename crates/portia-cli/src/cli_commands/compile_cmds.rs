@@ -217,22 +217,42 @@ pub fn compile_garak_subcommand(
 #[allow(clippy::too_many_arguments)]
 pub fn export_safetensors_subcommand(
     checkpoint_dir: &Path,
-    cartridge_json: &Path,
+    cartridge_json: Option<&Path>,
     out_dir: &Path,
     bank_selection: ExportBankSelection,
     copy_unmodified_shards: bool,
     patch_exo_tokenizer: bool,
     skeleton_safetensors: Option<PathBuf>,
     pad_experts_to_multiple: Option<usize>,
+    zero_widen_slots: Option<usize>,
+    native_slot_replace: bool,
     model_family: Option<String>,
     allow_cartridge_model_mismatch: bool,
 ) -> Result<()> {
+    if let Some(widened_slots) = zero_widen_slots {
+        let receipt = export_safetensors::export_zero_widen_checkpoint(
+            checkpoint_dir,
+            out_dir,
+            widened_slots,
+            copy_unmodified_shards,
+            model_family.as_deref(),
+        )?;
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+        return Ok(());
+    }
+    let cart_path = cartridge_json
+        .ok_or_else(|| anyhow::anyhow!("--cartridge-json is required unless --zero-widen-slots is passed"))?;
     let include_banks = bank_selection.include_bank_wire_keys();
     let options = export_safetensors::ExportSafetensorsOptions {
         static_only: bank_selection.is_static_only(),
         patch_exo_tokenizer,
         skeleton_safetensors,
         pad_experts_to_multiple,
+        placement: if native_slot_replace {
+            Some(export_safetensors::QwenExportPlacement::NativeSlotReplace)
+        } else {
+            None
+        },
         launch_options: WorkerLaunchOptions {
             model_family,
             allow_cartridge_model_mismatch,
@@ -242,7 +262,7 @@ pub fn export_safetensors_subcommand(
     };
     let receipt = export_safetensors::export_cartridge_to_safetensors_dir_with_options(
         checkpoint_dir,
-        cartridge_json,
+        cart_path,
         out_dir,
         &include_banks,
         copy_unmodified_shards,

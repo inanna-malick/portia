@@ -7,6 +7,7 @@ pub mod flight_cmd;
 pub mod gym_cmd;
 pub mod lab_cli;
 pub mod nursery_cmd;
+pub mod wsm_cmd;
 
 pub mod synth_user;
 pub(crate) mod worker_pool;

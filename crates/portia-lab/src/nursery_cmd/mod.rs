@@ -177,6 +177,7 @@ pub enum NurseryAppFilter {
     All,
     Sql,
     RustAstHylo,
+    Category,
 }
 
 impl NurseryAppFilter {
@@ -186,6 +187,7 @@ impl NurseryAppFilter {
             Self::All => "all",
             Self::Sql => "sql",
             Self::RustAstHylo => "rust-ast",
+            Self::Category => "category",
         }
     }
 }
@@ -205,7 +207,8 @@ impl FromStr for NurseryAppFilter {
             "rust" | "rust-ast" | "rust_ast" | "rust-ast-hylo" | "rust_ast_hylo" | "hylo" => {
                 Ok(Self::RustAstHylo)
             }
-            other => bail!("unrecognized --app filter {other:?}; expected `all`, `sql`, or `rust`"),
+            "category" | "wsm-category" | "wsm_category" => Ok(Self::Category),
+            other => bail!("unrecognized --app filter {other:?}; expected `all`, `sql`, `rust`, or `category`"),
         }
     }
 }
@@ -232,6 +235,7 @@ pub use self::scenario_tree::*;
 use portia_nursery::WorldPartition;
 use portia_rust_ast::spec::{RustDomain, RustFixture, ScenarioLanguage};
 
+pub mod category;
 mod oracle_capture;
 pub mod scenario_tree;
 #[cfg(test)]

@@ -4,4 +4,5 @@
 pub mod polarity;
 pub(crate) mod separable;
 pub(crate) mod sibling_subcones;
+pub mod slot_ablation;
 pub mod ternary;

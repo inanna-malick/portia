@@ -6,8 +6,10 @@ mod runner;
 #[cfg(test)]
 mod tests;
 pub mod trace_cli;
+pub mod wsm_cli;
 
 pub use self::flight_cli::{execute_flight_subcommand, FlightSubcommand};
+pub use self::wsm_cli::{execute_wsm_subcommand, WsmSubcommand};
 pub use self::gym_cli::{
     assemble_gym_sweep_report, episodes_jsonl_path_for_out_json, execute_fault_isolated_gym_tasks,
     execute_gym_cli_command, execute_gym_command_mode, load_resumable_completed_episodes,
@@ -264,6 +266,11 @@ pub enum LabCommands {
     Trace {
         #[command(subcommand)]
         action: TraceSubcommand,
+    },
+    /// Stream per-epoch `Category I / II` hot-reload worlds, run `0.6B` onset-cue / `bf16` gates, or execute sealed external WSM scorers.
+    Wsm {
+        #[command(subcommand)]
+        action: WsmSubcommand,
     },
 }
 
@@ -1226,6 +1233,9 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
         LabCommands::Trace { action } => {
             let rendered = render_trace_subcommand(&action)?;
             print!("{rendered}");
+        }
+        LabCommands::Wsm { action } => {
+            execute_wsm_subcommand(action)?;
         }
     }
     Ok(())

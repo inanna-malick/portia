@@ -209,4 +209,31 @@ pub enum V2CompilerError {
 
     #[error("wire serialization / bisimulation error: {0}")]
     WireIntegrity(String),
+
+    #[error("universal conic carrier infeasible on `{context}`: origin lies inside projected convex hull (hull_residual_l2={hull_residual_l2:.3e}, min_margin={min_margin:.4})")]
+    CarrierInfeasible {
+        context: String,
+        hull_residual_l2: f64,
+        min_margin: f64,
+    },
+
+    #[error("sidecar SHA-256 binding mismatch on `{path}`: expected {expected}, got {actual}")]
+    SidecarBindingMismatch {
+        path: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("missing strict pre-divergence cursor on pair `{pair_id}` (k_div={k_div:?}): post-divergence fallback is forbidden for decision detectors")]
+    MissingPreDivergenceCursor {
+        pair_id: String,
+        k_div: Option<usize>,
+    },
+
+    #[error("unsupported organ `{organ}` on model topology `{model_family}`: {reason}")]
+    UnsupportedTopologyOrgan {
+        organ: String,
+        model_family: String,
+        reason: String,
+    },
 }

@@ -8,6 +8,9 @@
 //!    orthonormal directions of $\ker(\mathbf{w}_{\text{gate}}) \cap \ker(\mathbf{Q}_{\text{preserve}}) \cap \ker(\mathbf{W}_{U,\text{top}})$
 //!    to bin discrete `proptest` / `portia-garak` mutations into distinct `MAP-Elites` behavior cells.
 
+pub mod label_permuted;
+pub mod sham_c1;
+
 use crate::error::V2CompilerError;
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{dot_f64, StateMatrix};

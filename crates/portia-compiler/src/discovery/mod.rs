@@ -6,6 +6,7 @@
 
 pub mod epistemic;
 pub mod gqa_bus;
+pub mod sibling_cov;
 
 use crate::error::V2CompilerError;
 use crate::numerics::subspace::OrthonormalSubspace;

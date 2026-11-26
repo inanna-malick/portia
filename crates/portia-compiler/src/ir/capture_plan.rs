@@ -15,11 +15,12 @@ use crate::ir::regalloc::allocate_neural_registers;
 use crate::ir::{Circuit, CircuitFrame};
 use portia_core::hylo::CollapsibleExt;
 use portia_core::LayerIndex;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 /// Single topological forward-pass capture stage in a [`CapturePlan`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureStageSpec {
     pub stage_index: usize,
     /// Upstream host MLP layers that MUST be compiled and mounted before capturing this stage.
