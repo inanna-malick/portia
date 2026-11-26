@@ -52,8 +52,6 @@ pub struct ExoIsaTurnRequestSpec {
     pub effort: TmlReasoningEffort,
     #[serde(default = "default_max_orient_thinking_tokens")]
     pub max_orient_thinking_tokens: usize,
-    #[serde(default)]
-    pub strip_completed_thinking_from_kv: bool,
     pub branches: Vec<ExoIsaBranchSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visit41_deflator: Option<Visit41DeflationWireSpec>,
@@ -86,7 +84,6 @@ impl Default for ExoIsaTurnRequestSpec {
             orient_bank: default_orient_bank(),
             effort: TmlReasoningEffort::XHigh099,
             max_orient_thinking_tokens: default_max_orient_thinking_tokens(),
-            strip_completed_thinking_from_kv: false,
             branches: Vec::new(),
             visit41_deflator: None,
             sampling: ExoSamplingParams::default(),
@@ -414,14 +411,14 @@ fn bank_matches_resolution(
 /// Option C (`2`-Token Lookahead + Intra-CoT `## {Op} Plan` Gear-Shift) `15`-Token ISA `WireProtocol`.
 ///
 /// ### Canonical `PenSpanRecord` Schedule Verified by `verify_pen_schedule`
-/// 1. Retained thinking (`strip_completed_thinking_from_kv == false`, default):
+/// 1. Retained thinking:
 ///    - `TurnOpenPrefill` (`HarnessPen`, `None -> ExoRole(_) | OrientTrunk | Base`): `[200_001, 200_008]`
 ///    - `ThinkingBody` (`PayloadPen`, `Some(role_bank) -> role_bank`): Orient Markdown deliberation
 ///    - Optional intra-CoT gear-shift (`plan_gear_shift`):
 ///      * `PostModePrefill` (`HarnessPen`, `None -> ExoPlan(op) | Base`): `## {Op} Plan\n` header
 ///      * `PlanBody` (`PayloadPen`, `Some(ExoPlan(op)) -> ExoPlan(op)`): opcode-specific plan anchor
 ///    - `PostThinkingPrefill` (`HarnessPen`, `None -> OrientTrunk | Base`): `[200_010, 200_001]`
-/// 2. Stripped or absent thinking:
+/// 2. Thinking envelope disabled:
 ///    - `TurnOpenPrefill` (`HarnessPen`, `None -> OrientTrunk | Base`): `[200_001]`
 /// 3. Single-token `ExoChannel` opcode + payload:
 ///    - `ModeLabel` (`RouterPen`, `Some(OrientTrunk | Base)`): `[channel.token_id()]` (`200_039..200_057`)
@@ -585,61 +582,11 @@ impl InklingExoIsaProtocol {
         Ok(spans)
     }
 
-    /// Strip completed `<|content_thinking|>...<|end_message|>` spans when explicitly requested
-    /// (`strip_completed_thinking_from_kv == true`), collapsing `TurnOpenPrefill` to `[200_001]`.
-    #[must_use]
-    pub fn strip_completed_thinking_spans(
-        spans: &[PenSpanRecord],
-        resolved_orient_bank: CartridgeBank,
-    ) -> Vec<PenSpanRecord> {
-        let has_thinking = spans.iter().any(|s| {
-            matches!(
-                s.phase,
-                RelayPhase::ThinkingBody
-                    | RelayPhase::PostModePrefill
-                    | RelayPhase::PlanBody
-                    | RelayPhase::PostThinkingPrefill
-            )
-        });
-        if !has_thinking {
-            return spans.to_vec();
-        }
-        let mut out = Vec::with_capacity(spans.len());
-        for span in spans {
-            match span.phase {
-                RelayPhase::TurnOpenPrefill => {
-                    out.push(PenSpanRecord {
-                        step_index: out.len(),
-                        phase: RelayPhase::TurnOpenPrefill,
-                        pen: PenOwner::HarnessPen,
-                        producer_bank: None,
-                        consumer_bank: resolved_orient_bank,
-                        text: "<|message_model|>".to_string(),
-                        token_ids: vec![TOK_MESSAGE_MODEL],
-                    });
-                }
-                RelayPhase::ThinkingBody
-                | RelayPhase::PostModePrefill
-                | RelayPhase::PlanBody
-                | RelayPhase::PostThinkingPrefill => {}
-                RelayPhase::ModeLabel
-                | RelayPhase::PostPlanPrefill
-                | RelayPhase::PayloadBody
-                | RelayPhase::TurnComplete => {
-                    let mut cloned = span.clone();
-                    cloned.step_index = out.len();
-                    out.push(cloned);
-                }
-            }
-        }
-        out
-    }
-
     /// Validate and lower a worker `ExoIsaTurnOutput` into a `CompletedRelayTurn<Self>`.
     pub fn finalize_span_output(
         bank_resolution: &BankResolutionPolicy,
         spec: &ExoIsaTurnRequestSpec,
-        mut output: ExoIsaTurnOutput,
+        output: ExoIsaTurnOutput,
     ) -> Result<CompletedRelayTurn<Self>, CoreProtocolError> {
         if let Some(def) = &spec.visit41_deflator {
             def.validate("ExoIsaTurnRequestSpec.visit41_deflator")?;
@@ -682,7 +629,6 @@ impl InklingExoIsaProtocol {
                 ))
             })?;
 
-        // Verify the raw span schedule BEFORE any optional thinking rollback.
         Self::verify_pen_schedule(&output.spans)?;
 
         // Cross-check ThinkingBody, PlanBody, ModeLabel, and PayloadBody banks + token budgets.
@@ -882,12 +828,6 @@ impl InklingExoIsaProtocol {
                 "ModeLabel opcode {:?} does not match output.channel {:?}",
                 observed_channel, output.channel
             )));
-        }
-
-        if spec.strip_completed_thinking_from_kv && !output.thinking_truncated {
-            let resolved_orient = bank_resolution.resolve(spec.orient_bank);
-            output.spans = Self::strip_completed_thinking_spans(&output.spans, resolved_orient);
-            Self::verify_pen_schedule(&output.spans)?;
         }
 
         let effective_payload = match &output.injected_hud {

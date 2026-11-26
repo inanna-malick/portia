@@ -233,18 +233,6 @@ impl StdioQwenWorkerClient {
         }
     }
 
-    /// Drain captured single-layer `pre_mlp` vectors as `Vec<Vec<f32>>`.
-    pub fn take_captured_pre_mlp_trace(&mut self) -> Vec<Vec<f32>> {
-        self.take_captured_layer_trace()
-            .into_iter()
-            .filter_map(|map| {
-                map.into_values()
-                    .next()
-                    .map(|st| st.pre_mlp.into_iter().map(|v| v as f32).collect())
-            })
-            .collect()
-    }
-
     pub fn prefill_chunk(
         &mut self,
         bank: CartridgeBank,

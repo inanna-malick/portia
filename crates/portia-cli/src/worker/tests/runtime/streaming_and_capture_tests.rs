@@ -162,7 +162,7 @@ for line in sys.stdin:
 }
 
 #[test]
-fn worker_client_mounts_span_cartridge_once_per_phase_and_captures_pre_mlp_trace() {
+fn worker_client_mounts_span_cartridge_once_per_phase_and_returns_pre_mlp_captures() {
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
     let captured_reqs = tempfile::NamedTempFile::new().unwrap();
     let mock_py_code = r####"import json, sys
@@ -269,31 +269,24 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     assert!(step_reqs[6]["grammar_spec"].is_null());
 
     worker.set_capture_layer(Some(22));
-    worker
-        .prefill_chunk(
+    let layer = portia_core::LayerIndex(22);
+    let prefill = worker
+        .prefill(
             CartridgeBank::OrientTrunk,
             PenOwner::HarnessPen,
-            "<|im_start|>assistant\n<think>\n[MODE:",
+            portia_core::LotlNormalizedWireChunk::normalize(
+                "<|im_start|>assistant\n<think>\n[MODE:", None,
+            ),
+            portia_core::KvPrefillDisposition::AppendIntraTurnKv,
+            &CaptureRequest::none(),
         )
         .unwrap();
-    worker
-        .step_one_token(
-            CartridgeBank::OrientTrunk,
-            PenOwner::RouterPen,
-            RelayPhase::ModeLabel,
-        )
-        .unwrap();
-    let trace = worker.take_captured_pre_mlp_trace();
-    assert_eq!(
-        trace,
-        vec![vec![22.0f32, 0.25, -0.5], vec![22.0f32, 0.75, 1.25]]
-    );
-    assert!(worker.take_captured_pre_mlp_trace().is_empty());
-
-    worker
-        .prefill_chunk(CartridgeBank::Base, PenOwner::HarnessPen, "warmup")
-        .unwrap();
-    assert_eq!(worker.captured_layer_trace().len(), 1);
-    worker.reset_session().unwrap();
-    assert!(worker.take_captured_pre_mlp_trace().is_empty());
+    assert_eq!(prefill.captured_layers[&layer].pre_mlp, [22.0, 0.25, -0.5]);
+    let sampled = worker.sample_token(
+        CartridgeBank::OrientTrunk, PenOwner::RouterPen, RelayPhase::ModeLabel, None, None,
+    ).unwrap();
+    let consumed = worker.consume_token(
+        CartridgeBank::OrientTrunk, PenOwner::RouterPen, sampled.token_id, &CaptureRequest::none(),
+    ).unwrap();
+    assert_eq!(consumed.captured_layers[&layer].pre_mlp, [22.0, 0.75, 1.25]);
 }

@@ -9,7 +9,7 @@
 //!    rejecting `TOK_IMAGE_PLACEHOLDER (200_054)`, `<|unused_*|>`, unframed plain tokens, unclosed frames,
 //!    and hostile `tml_v0` / JSON delimiter strings.
 //! 4. `TurnCoalgebraStep<P>` & `InklingExoIsaProtocol::{begin_turn_coalgebra, finalize_span_output, verify_pen_schedule}`
-//!    Option C single-pen DFA enforcement across retained/stripped thinking, intra-CoT `ExoPlan` gear-shifts,
+//!    Option C single-pen DFA enforcement across retained thinking, intra-CoT `ExoPlan` gear-shifts,
 //!    and all `13` single-token `ExoChannel` opcodes.
 
 use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
@@ -478,7 +478,6 @@ proptest! {
 
     #[test]
     fn prop_inkling_exo_isa_coalgebra_and_pen_schedule_enforce_option_c_detach_and_token_hygiene(
-        retain_thinking in any::<bool>(),
         use_gear_shift in any::<bool>(),
         split_payload in any::<bool>(),
         use_text_channel in any::<bool>(),
@@ -505,7 +504,6 @@ proptest! {
             orient_bank: CartridgeBank::OrientTrunk,
             effort: TmlReasoningEffort::XHigh099,
             max_orient_thinking_tokens: 128,
-            strip_completed_thinking_from_kv: !retain_thinking,
             branches: vec![
                 ExoIsaBranchSpec {
                     channel: ExoChannel::Rg,
@@ -700,7 +698,7 @@ proptest! {
                 bad_thinking_reply,
             )
             .is_err(),
-            "finalize_span_output must reject malformed ThinkingBody before stripping"
+            "finalize_span_output must reject malformed ThinkingBody"
         );
 
         let reply = ExoIsaTurnOutput {
@@ -726,10 +724,7 @@ proptest! {
             panic!("TurnSpanCont::resume must complete InklingExoIsaProtocol turn");
         };
         prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&completed.spans).is_ok());
-        prop_assert_eq!(
-            completed.spans.iter().any(|s| s.phase == RelayPhase::ThinkingBody),
-            retain_thinking
-        );
+        prop_assert!(completed.spans.iter().any(|s| s.phase == RelayPhase::ThinkingBody));
         prop_assert_eq!(completed.mode, selected_channel);
         prop_assert_eq!(
             completed.action,
@@ -800,7 +795,6 @@ proptest! {
         );
 
         let default_spec = ExoIsaTurnRequestSpec::default();
-        prop_assert!(!default_spec.strip_completed_thinking_from_kv);
         prop_assert_eq!(default_spec.effort, TmlReasoningEffort::XHigh099);
         prop_assert_eq!(default_spec.max_orient_thinking_tokens, 16_384);
         prop_assert_eq!(default_spec.sampling.temperature, 1.0);
@@ -1197,7 +1191,7 @@ fn bad_blob_sha_signals_check(
 }
 
 #[test]
-fn finalize_span_output_accepts_edit_to_read_pivot_prestripped_spans_and_payload_truncated() {
+fn finalize_span_output_preserves_edit_to_read_pivot_and_accepts_truncated_payload() {
     use portia_core::exo::{ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec};
     use portia_core::relay::protocol::inkling_exo_isa::{
         ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol, OptionCPlanSpanInput,
@@ -1208,7 +1202,6 @@ fn finalize_span_output_accepts_edit_to_read_pivot_prestripped_spans_and_payload
     let spec = ExoIsaTurnRequestSpec {
         role_stance_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
         orient_bank: CartridgeBank::OrientTrunk,
-        strip_completed_thinking_from_kv: false,
         branches: vec![
             ExoIsaBranchSpec {
                 channel: ExoChannel::Edit,
@@ -1316,40 +1309,9 @@ fn finalize_span_output_accepts_edit_to_read_pivot_prestripped_spans_and_payload
     assert_eq!(done_pivot.action.channel, ExoChannel::Read);
     assert!(!done_pivot.action.payload_truncated);
 
-    // 3. Pre-stripped spans idempotency when strip_completed_thinking_from_kv && !thinking_truncated.
-    let mut strip_spec = spec.clone();
-    strip_spec.strip_completed_thinking_from_kv = true;
-    let prestripped_spans = InklingExoIsaProtocol::strip_completed_thinking_spans(
-        &pivot_spans,
-        CartridgeBank::OrientTrunk,
-    );
-    let prestripped_reply = ExoIsaTurnOutput {
-        channel: ExoChannel::Read,
-        pre_plan_channel: Some(ExoChannel::Edit),
-        orient_thinking_md: "orienting on target file".to_string(),
-        plan_section_md: Some("need to inspect lines 1..40 before editing".to_string()),
-        raw_payload: r#"{"path":"src/lib.rs","lo":1,"hi":40}"#.to_string(),
-        injected_hud: None,
-        thinking_truncated: false,
-        payload_truncated: false,
-        spans: prestripped_spans.clone(),
-        seq_len_after: 12,
-        captured_sites: BTreeMap::new(),
-        l23_clause_attn_mass: Vec::new(),
-        v41_whitened_max_lag4_cos: None,
-        visit41_anchor_id: None,
-        states_blob_sha256: None,
-        opcode_logits_13: BTreeMap::new(),
-    };
-    let done_prestripped = InklingExoIsaProtocol::finalize_span_output(
-        &BankResolutionPolicy::AllRequestedMounted,
-        &strip_spec,
-        prestripped_reply,
-    )
-    .expect("pre-stripped spans must finalize idempotently");
-    assert_eq!(done_prestripped.spans, prestripped_spans);
+    assert_eq!(done_pivot.spans, pivot_spans);
 
-    // 4. payload_truncated: true allows incomplete JSON through finalize_span_output so scheduler
+    // 3. payload_truncated: true allows incomplete JSON through finalize_span_output so scheduler
     //    can emit recoverable ModelVisibleToolError::PayloadTruncated.
     let truncated_spans = InklingExoIsaProtocol::build_option_c_spans(
         CartridgeBank::ExoRole(ExoRoleStance::Implementer),

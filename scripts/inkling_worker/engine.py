@@ -355,7 +355,6 @@ class _InklingKvSlotState:
     utf8_decoder: IncrementalUtf8Decoder = dataclasses.field(default_factory=IncrementalUtf8Decoder)
     snapshots: TurnBoundarySnapshotStore = dataclasses.field(default_factory=TurnBoundarySnapshotStore)
     auto_snapshots: TurnBoundarySnapshotStore = dataclasses.field(default_factory=TurnBoundarySnapshotStore)
-    _pre_thinking_rollback_snap: TurnBoundarySnapshot | None = None
     is_paged_to_cpu: bool = False
     bitmask_slot_idx: int = 0
     overlay_key: str | None = None
@@ -374,7 +373,6 @@ class _InklingKvSlotState:
         self.active_grammar_span_key = None
         self.utf8_decoder.reset()
         self.auto_snapshots.clear()
-        self._pre_thinking_rollback_snap = None
         self.is_paged_to_cpu = False
 
     def mark_poisoned(self, reason: str) -> None:
@@ -855,7 +853,6 @@ class LiveInkling2LoopEngine:
             slot.use_stock_overlay = False
             slot.snapshots.clear()
             slot.auto_snapshots.clear()
-            slot._pre_thinking_rollback_snap = None
             slot.session_token_ids.clear()
             slot.session_token_banks.clear()
             slot.visit41_turn_history.clear()
@@ -1354,7 +1351,6 @@ class LiveInkling2LoopEngine:
             removed.use_stock_overlay = False
             removed.snapshots.clear()
             removed.auto_snapshots.clear()
-            removed._pre_thinking_rollback_snap = None
             removed.session_token_ids.clear()
             removed.session_token_banks.clear()
             removed.visit41_turn_history.clear()
@@ -1428,8 +1424,6 @@ class LiveInkling2LoopEngine:
                 slot.last_logits = slot.last_logits.to(device="cpu")
             slot.snapshots.move_to_device("cpu")
             slot.auto_snapshots.move_to_device("cpu")
-            if slot._pre_thinking_rollback_snap is not None:
-                slot._pre_thinking_rollback_snap.origin_device = "cpu"
             slot.is_paged_to_cpu = True
             paged_to_cpu.append(slot_id)
 
@@ -1469,7 +1463,6 @@ class LiveInkling2LoopEngine:
         eff_slot.last_captured_layers.clear()
         eff_slot.snapshots.clear()
         eff_slot.auto_snapshots.clear()
-        eff_slot._pre_thinking_rollback_snap = None
         eff_slot.is_paged_to_cpu = False
         eff_slot.phase = SlotPhase.IDLE_COMMITTED
         eff_slot.poison_reason = None
@@ -1498,7 +1491,6 @@ class LiveInkling2LoopEngine:
             slot.use_stock_overlay = False
             slot.snapshots.clear()
             slot.auto_snapshots.clear()
-            slot._pre_thinking_rollback_snap = None
         self._kv_slots.clear()
         gc.collect()
         if getattr(self.torch, "cuda", None) is not None and self.torch.cuda.is_available():
@@ -1915,7 +1907,6 @@ class LiveInkling2LoopEngine:
                 slot.last_captured_layers.clear()
                 slot.snapshots.clear()
                 slot.auto_snapshots.clear()
-                slot._pre_thinking_rollback_snap = None
                 slot.poison_reason = None
 
             forwarded: list[int] = []
@@ -2514,41 +2505,6 @@ class LiveInkling2LoopEngine:
         finally:
             if emit_blob:
                 path.unlink(missing_ok=True)
-
-
-def strip_completed_thinking_spans(
-    spans: list[dict[str, Any]],
-    resolved_orient_bank: str,
-) -> list[dict[str, Any]]:
-    """Mirror `InklingExoIsaProtocol::strip_completed_thinking_spans` on pre-strip `spans`."""
-    has_thinking = any(
-        sp.get("phase") in ("ThinkingBody", "PostModePrefill", "PlanBody", "PostThinkingPrefill")
-        for sp in spans
-    )
-    if not has_thinking:
-        return [dict(sp) for sp in spans]
-    out: list[dict[str, Any]] = []
-    for sp in spans:
-        phase = sp.get("phase")
-        if phase == "TurnOpenPrefill":
-            out.append(
-                {
-                    "step_index": len(out),
-                    "phase": "TurnOpenPrefill",
-                    "pen": "HarnessPen",
-                    "producer_bank": None,
-                    "consumer_bank": resolved_orient_bank,
-                    "text": "<|message_model|>",
-                    "token_ids": [TOK_MESSAGE_MODEL],
-                }
-            )
-        elif phase in ("ThinkingBody", "PostModePrefill", "PlanBody", "PostThinkingPrefill"):
-            continue
-        else:
-            copied = dict(sp)
-            copied["step_index"] = len(out)
-            out.append(copied)
-    return out
 
 
 def _resolve_capture_args(req: dict[str, Any]) -> tuple[list[int], int | None, list[LoopSiteKey], bool]:

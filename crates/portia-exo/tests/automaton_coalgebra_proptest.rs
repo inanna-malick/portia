@@ -311,7 +311,6 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
         spec.role_stance_bank,
         CartridgeBank::ExoRole(ExoRoleStance::Implementer)
     );
-    assert!(!spec.strip_completed_thinking_from_kv);
     assert_eq!(spec.visit41_deflator, Some(deflator_template));
     assert!(spec.branches.iter().any(|b| b.channel == ExoChannel::Respond));
 

@@ -486,8 +486,14 @@ fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cart
         KvPrefillDisposition::AppendIntraTurnKv, &CaptureRequest::none(),
     ).unwrap();
     assert_eq!(out1.token_ids, vec![100]);
-    assert_eq!(s1.take_captured_layer_trace().len(), 1);
-    assert!(s2.take_captured_layer_trace().is_empty());
+    assert_eq!(out1.captured_layers[&LayerIndex(22)].pre_mlp, [100.0]);
+    let out2 = s2.prefill(
+        CartridgeBank::Base, PenOwner::HarnessPen,
+        LotlNormalizedWireChunk::normalize("beta", None),
+        KvPrefillDisposition::AppendIntraTurnKv, &CaptureRequest::none(),
+    ).unwrap();
+    assert_eq!(out2.token_ids, vec![100]);
+    assert!(out2.captured_layers.is_empty());
     s1.prefill_token_batches(
         CartridgeBank::Base, PenOwner::PayloadPen, &batches, KvPrefillDisposition::AppendIntraTurnKv,
     ).unwrap();
@@ -842,27 +848,19 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
                         })
                     } else {
                         serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": 1,
-                            "result": {
-                                "status": "runtime_metadata",
-                                "provenance": { "requested_model": "thinkingmachines/Inkling-2-Mini" },
-                                "available_banks": ["OrientTrunk", "ExoPayload:rg"]
-                            }
+                            "status": "runtime_metadata",
+                            "provenance": { "requested_model": "thinkingmachines/Inkling-2-Mini" },
+                            "available_banks": ["OrientTrunk", "ExoPayload:rg"]
                         })
                     }
                 }
                 "reload_cartridge_bundle" => serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "status": "runtime_metadata",
-                        "provenance": {
-                            "requested_model": "thinkingmachines/Inkling-2-Mini",
-                            "cartridge_mounted": false
-                        },
-                        "available_banks": []
-                    }
+                    "status": "runtime_metadata",
+                    "provenance": {
+                        "requested_model": "thinkingmachines/Inkling-2-Mini",
+                        "cartridge_mounted": false
+                    },
+                    "available_banks": []
                 }),
                 "drop_kv_slot" => serde_json::json!({
                     "status": "kv_slot_dropped",
@@ -1841,17 +1839,13 @@ mod http_cas_and_resilience_suite {
                             .expect("ser")
                         }
                         "reload_cartridge_bundle" => serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "status": "runtime_metadata",
-                        "provenance": {
-                            "requested_model": "thinkingmachines/Inkling-2-Mini",
-                            "cartridge_mounted": false
-                        },
-                        "available_banks": []
-                    }
-                }),
+                            "status": "runtime_metadata",
+                            "provenance": {
+                                "requested_model": "thinkingmachines/Inkling-2-Mini",
+                                "cartridge_mounted": false
+                            },
+                            "available_banks": []
+                        }),
                 "drop_kv_slot" => serde_json::json!({
                             "status": "kv_slot_dropped",
                             "kv_slot": val["kv_slot"],
@@ -1977,6 +1971,35 @@ mod http_cas_and_resilience_suite {
             .expect("capture_visit48_sidecar over HTTP");
         assert_eq!(sc_out.output_safetensors_path, sidecar_dest);
         assert_eq!(std::fs::read(&sidecar_dest).expect("read sidecar"), sidecar_out_bytes);
+
+        // A checked download remains locally recoverable when its visit order cannot be appended.
+        use portia_compiler::inkling::d1_bundle::states_io::{
+            append_d1_states_safetensors, write_states_safetensors_atomic, D1StatesTensors,
+        };
+        let recovery_dir = tmp.path().join("retained");
+        let incompatible = recovery_dir.join("states.safetensors");
+        let reversed = D1StatesTensors::zeros(vec![41, 5], 1, 4).unwrap();
+        write_states_safetensors_atomic(&reversed, &incompatible).unwrap();
+        let before = std::fs::read(&incompatible).unwrap();
+        let error = client
+            .generate_span(
+                make_turn_spec(Some(incompatible.clone())),
+                &CaptureRequest::none(),
+            )
+            .expect_err("mismatched tensor visit order")
+            .to_string();
+        assert_eq!(std::fs::read(&incompatible).unwrap(), before);
+        let retained = std::fs::read_dir(&recovery_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| {
+                p.file_name().unwrap().to_string_lossy().starts_with(".states.safetensors.slab.")
+            })
+            .expect("retained verified download");
+        assert!(error.contains(retained.to_str().unwrap()), "{error}");
+        assert_eq!(std::fs::read(&retained).unwrap(), states_out_bytes);
+        let retried = append_d1_states_safetensors(&recovery_dir.join("retry.safetensors"), &retained);
+        assert_eq!(retried.unwrap(), (0, 1));
 
         // Prefix KV drop RPC:
         let dropped = fresh_client

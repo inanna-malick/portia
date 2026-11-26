@@ -67,10 +67,7 @@ pub use types::{
     BankMount, BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, PlannedTrunkStep,
     RelayPhase, RelayStreamEvent, TypedTurnAction,
 };
-pub use typestate::{
-    verify_single_pen_schedule, TurnAtOpenPrefill, TurnAtPayloadBody, TurnAtPlanBody,
-    TurnAtPostModePrefill, TurnAtPostPlanPrefill, TurnAtRouterDecision,
-};
+pub use typestate::verify_single_pen_schedule;
 pub use wire_spec::{
     EmptyLiteralSet, GrammarCartridgeSpec, KvPrefillDisposition, LegalModeSet,
     LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton, SpanCartridge,

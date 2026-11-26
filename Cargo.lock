@@ -4154,6 +4154,7 @@ dependencies = [
  "portia-core",
  "proptest",
  "reqwest",
+ "safetensors",
  "serde",
  "serde_json",
  "sha2",

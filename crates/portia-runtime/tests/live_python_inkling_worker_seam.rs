@@ -265,7 +265,6 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for LiveSeamExoEnv {
             orient_bank: CartridgeBank::OrientTrunk,
             effort: TmlReasoningEffort::XHigh099,
             max_orient_thinking_tokens: 4,
-            strip_completed_thinking_from_kv: false,
             branches,
             visit41_deflator: None,
             sampling: ExoSamplingParams {

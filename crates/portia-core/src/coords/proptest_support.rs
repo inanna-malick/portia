@@ -574,7 +574,6 @@ pub fn arb_exo_isa_turn_request_spec() -> BoxedStrategy<ExoIsaTurnRequestSpec> {
             orient_bank,
             arb_tml_reasoning_effort(),
             0usize..=16_384,
-            any::<bool>(),
             arb_unique_exo_branches(),
             prop::option::of(arb_visit41_deflation_wire_spec()),
             arb_exo_sampling_params(),
@@ -598,7 +597,6 @@ pub fn arb_exo_isa_turn_request_spec() -> BoxedStrategy<ExoIsaTurnRequestSpec> {
                     orient_bank,
                     effort,
                     max_orient_thinking_tokens,
-                    strip_completed_thinking_from_kv,
                     branches,
                     visit41_deflator,
                     sampling,
@@ -619,7 +617,6 @@ pub fn arb_exo_isa_turn_request_spec() -> BoxedStrategy<ExoIsaTurnRequestSpec> {
                 orient_bank,
                 effort,
                 max_orient_thinking_tokens,
-                strip_completed_thinking_from_kv,
                 branches,
                 visit41_deflator,
                 sampling,
@@ -655,7 +652,7 @@ fn arb_site_map_captured() -> BoxedStrategy<SiteMap<CapturedLayerState>> {
 }
 
 /// Strategy generating `ExoIsaTurnOutput` replies whose `spans` satisfy
-/// `InklingExoIsaProtocol::verify_pen_schedule` across retained/stripped thinking, optional
+/// `InklingExoIsaProtocol::verify_pen_schedule` across retained thinking, optional
 /// `ExoPlan` gear-shifts, HUD prefills, `captured_sites`, and SHA-256 blob digests.
 pub fn arb_exo_isa_turn_output() -> BoxedStrategy<ExoIsaTurnOutput> {
     let role_bank = prop_oneof![
@@ -690,7 +687,6 @@ pub fn arb_exo_isa_turn_output() -> BoxedStrategy<ExoIsaTurnOutput> {
             opt_hud,
             arb_nonempty_hostile_string(),
             proptest::collection::vec(arb_plain_token_u32(), 1..=5),
-            any::<bool>(),
         ),
         (
             any::<bool>(),
@@ -715,7 +711,6 @@ pub fn arb_exo_isa_turn_output() -> BoxedStrategy<ExoIsaTurnOutput> {
                     opt_hud,
                     raw_payload,
                     payload_toks,
-                    strip_thinking,
                 ),
                 (
                     thinking_truncated,
@@ -766,7 +761,7 @@ pub fn arb_exo_isa_turn_output() -> BoxedStrategy<ExoIsaTurnOutput> {
                 let hud_ref = opt_hud
                     .as_ref()
                     .map(|(txt, toks)| (txt.as_str(), toks.as_slice()));
-                let built = InklingExoIsaProtocol::build_option_c_spans(
+                let spans = InklingExoIsaProtocol::build_option_c_spans(
                     role_bank,
                     orient_bank,
                     channel,
@@ -781,11 +776,6 @@ pub fn arb_exo_isa_turn_output() -> BoxedStrategy<ExoIsaTurnOutput> {
                 )
                 .unwrap_or_default();
                 let injected_hud = opt_hud.map(|(txt, _)| txt);
-                let spans = if strip_thinking && !thinking_truncated {
-                    InklingExoIsaProtocol::strip_completed_thinking_spans(&built, orient_bank)
-                } else {
-                    built
-                };
                 let span_tokens: usize = spans.iter().map(|s| s.token_ids.len()).sum();
                 ExoIsaTurnOutput {
                     channel,

@@ -1475,7 +1475,6 @@ class ContinuousStepBatcher:
             TOK_MESSAGE_TOOL,
             TOK_MODEL_END_SAMPLING,
             _parse_site_coord_item,
-            strip_completed_thinking_spans,
         )
 
         eng = self.engine
@@ -1541,7 +1540,6 @@ class ContinuousStepBatcher:
                 if raw_open_env is not None
                 else (max_orient_tokens > 0 or any(b.plan_gear_shift is not None for b in branches))
             )
-        strip_thinking = bool(req.get("strip_completed_thinking_from_kv", False))
 
         capture_sites = [_parse_site_coord_item(x) for x in (req.get("capture_sites") or [])]
         capture_residual = bool(req.get("capture_residual", False))
@@ -1670,7 +1668,6 @@ class ContinuousStepBatcher:
                 cap_res: bool = False,
                 active_think_last: bool = False,
                 passive_v41: bool = False,
-                track_clause_mass: bool = True,
                 want_anchor: bool = False,
             ) -> tuple[dict[str, dict[str, list[float]]], _CapturedAnchorPayload | None]:
                 if not chunk_ids:
@@ -1690,8 +1687,8 @@ class ContinuousStepBatcher:
                         active_thinking=active_think_last,
                         deflator=deflator,
                         observe_passive_v41=passive_v41,
-                        clause_token_spans=clause_spans if track_clause_mass else None,
-                        clause_mass_acc=clause_mass_acc if track_clause_mass else None,
+                        clause_token_spans=clause_spans,
+                        clause_mass_acc=clause_mass_acc,
                         anchor_site_steps=anchor_site_steps if want_anchor else None,
                         anchor_named_spans=anchor_named_spans if want_anchor else None,
                     )
@@ -1704,8 +1701,8 @@ class ContinuousStepBatcher:
                         slot=slot,
                         slot_id=slot_id,
                         sidecar_bank=eff_sb,
-                        clause_token_spans=clause_spans if track_clause_mass else None,
-                        clause_mass_acc=clause_mass_acc if track_clause_mass else None,
+                        clause_token_spans=clause_spans,
+                        clause_mass_acc=clause_mass_acc,
                     )
                     step_res_last = yield BatchStepCursor(
                         slot=slot,
@@ -1718,8 +1715,8 @@ class ContinuousStepBatcher:
                         active_thinking=active_think_last,
                         deflator=deflator,
                         observe_passive_v41=passive_v41,
-                        clause_token_spans=clause_spans if track_clause_mass else None,
-                        clause_mass_acc=clause_mass_acc if track_clause_mass else None,
+                        clause_token_spans=clause_spans,
+                        clause_mass_acc=clause_mass_acc,
                         anchor_site_steps=anchor_site_steps,
                         anchor_named_spans=anchor_named_spans,
                     )
@@ -1737,8 +1734,8 @@ class ContinuousStepBatcher:
                     deflator=deflator if (active_think_last or passive_v41) else None,
                     deflator_last_token_only=True,
                     observe_passive_v41=passive_v41 and not active_think_last,
-                    clause_token_spans=clause_spans if track_clause_mass else None,
-                    clause_mass_acc=clause_mass_acc if track_clause_mass else None,
+                    clause_token_spans=clause_spans,
+                    clause_mass_acc=clause_mass_acc,
                 )
                 return cs_out, None
 
@@ -1750,8 +1747,6 @@ class ContinuousStepBatcher:
             handoff_logits_snapshot: torch.Tensor | None = None
 
             if open_thinking_envelope:
-                if strip_thinking:
-                    slot._pre_thinking_rollback_snap = slot.snapshots.capture_detached_snapshot(slot)
 
                 # Beat 1 (Orient): prefill `<|message_model|><|content_thinking|>` under `role_stance_bank`
                 open_think = [TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING]
@@ -2089,55 +2084,8 @@ class ContinuousStepBatcher:
 
             # NEVER capture `post_probe_digest` on `close_tokens = [200010, 200006]` EOS before tool execution!
             close_tokens = [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING]
-            if open_thinking_envelope and strip_thinking and not thinking_truncated:
-                if slot._pre_thinking_rollback_snap is not None:
-                    slot.snapshots.restore_snapshot_object(slot._pre_thinking_rollback_snap, slot)
-                    slot._pre_thinking_rollback_snap = None
+            yield from _forward_chunk_on_slot(BASE_BANK, close_tokens, want_anchor=False)
 
-                if capture_sites:
-                    cs_re, _ = yield from _forward_chunk_on_slot(
-                        resolved_orient_bank,
-                        [TOK_MESSAGE_MODEL],
-                        cap_sites=capture_sites,
-                        cap_res=capture_residual,
-                        track_clause_mass=False,
-                    )
-                    captured_sites_final.update(cs_re)
-                    yield from _forward_chunk_on_slot(
-                        resolved_orient_bank,
-                        [chosen_tok_id],
-                        track_clause_mass=False,
-                    )
-                else:
-                    orient_chunk = [TOK_MESSAGE_MODEL, chosen_tok_id]
-                    yield from _forward_chunk_on_slot(
-                        resolved_orient_bank,
-                        orient_chunk,
-                        track_clause_mass=False,
-                    )
-
-                payload_all = [*hud_token_ids, *payload_token_ids]
-                if payload_all:
-                    yield from _forward_chunk_on_slot(
-                        resolved_payload_bank,
-                        payload_all,
-                        track_clause_mass=False,
-                    )
-                yield from _forward_chunk_on_slot(
-                    BASE_BANK,
-                    close_tokens,
-                    track_clause_mass=False,
-                    want_anchor=False,
-                )
-            else:
-                slot._pre_thinking_rollback_snap = None
-                yield from _forward_chunk_on_slot(
-                    BASE_BANK,
-                    close_tokens,
-                    want_anchor=False,
-                )
-
-            # Update per-slot whitened `Visit-41` turn history AFTER any internal thinking-strip restore:
             v41_max_lag4_cos: float | None = None
             if deflator is not None:
                 summary = deflator.read_turn_summary_cpu()
@@ -2246,8 +2194,6 @@ class ContinuousStepBatcher:
                 tok_end_message=TOK_END_MESSAGE,
                 tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
             )
-            if open_thinking_envelope and strip_thinking and not thinking_truncated:
-                spans = strip_completed_thinking_spans(spans, resolved_orient_bank)
 
             seq_len_after = int(slot.cache.get_seq_length())
             span_tok_total = sum(len(sp["token_ids"]) for sp in spans)
@@ -2441,7 +2387,6 @@ class ContinuousStepBatcher:
             TOK_MESSAGE_TOOL,
             TOK_MODEL_END_SAMPLING,
             _parse_site_coord_item,
-            strip_completed_thinking_spans,
         )
 
         if not isinstance(req, dict):
@@ -2594,7 +2539,6 @@ class ContinuousStepBatcher:
                 if raw_open_env is not None
                 else (max_orient_tokens > 0 or any(b.plan_gear_shift is not None for b in branches))
             )
-        strip_thinking = bool(base_turn.get("strip_completed_thinking_from_kv", False))
 
         capture_sites = [_parse_site_coord_item(x) for x in (base_turn.get("capture_sites") or [])]
         site_target_map: dict[int, str] = {
@@ -2786,7 +2730,6 @@ class ContinuousStepBatcher:
                 active_steppers: list[GpuVisit41DeflationStepper | None] | None = None,
                 passive_steppers: list[GpuVisit41DeflationStepper | None] | None = None,
                 want_site_capture: bool = False,
-                track_clause_mass: bool = True,
                 anchor_mask: list[bool] | None = None,
             ) -> tuple[
                 list[dict[str, dict[str, list[float]]]],
@@ -2945,7 +2888,6 @@ class ContinuousStepBatcher:
 
                     if (
                         v_step == total_steps - 1
-                        and track_clause_mass
                         and clause_spans
                         and clause_mass_per_sib is not None
                         and v_res.q_in is not None
@@ -3030,7 +2972,6 @@ class ContinuousStepBatcher:
                     all_sibs,
                     [TOK_MESSAGE_MODEL] * k_siblings,
                     [resolved_role_bank] * k_siblings,
-                    track_clause_mass=True,
                 )
 
                 for k in range(k_siblings):
@@ -3058,7 +2999,6 @@ class ContinuousStepBatcher:
                         [TOK_CONTENT_THINKING],
                         [resolved_role_bank],
                         active_steppers=[stepper_k],
-                        track_clause_mass=True,
                         anchor_mask=[need_anchors],
                     )
                     if anc_open_list and anc_open_list[0] is not None:
@@ -3093,7 +3033,6 @@ class ContinuousStepBatcher:
                             [t_tid],
                             [resolved_role_bank],
                             active_steppers=[stepper_k],
-                            track_clause_mass=True,
                             anchor_mask=[want_mid_anchor],
                         )
                         if want_mid_anchor and anc_mid_list and anc_mid_list[0] is not None:
@@ -3151,7 +3090,6 @@ class ContinuousStepBatcher:
                         fwd_tids,
                         [resolved_role_bank] * len(fwd_sibs),
                         passive_steppers=[steppers[k] for k in fwd_sibs],
-                        track_clause_mass=True,
                         anchor_mask=[want_mid_anchor] * len(fwd_sibs),
                     )
                     if want_mid_anchor:
@@ -3181,14 +3119,12 @@ class ContinuousStepBatcher:
                     all_sibs,
                     [TOK_END_MESSAGE] * k_siblings,
                     [resolved_orient_bank] * k_siblings,
-                    track_clause_mass=True,
                 )
                 cs_b2, anc_b2 = _step_radix_1tok(
                     all_sibs,
                     [TOK_MESSAGE_MODEL] * k_siblings,
                     [resolved_orient_bank] * k_siblings,
                     want_site_capture=bool(site_target_map),
-                    track_clause_mass=True,
                     anchor_mask=[need_anchors] * k_siblings,
                 )
                 for k in range(k_siblings):
@@ -3223,7 +3159,6 @@ class ContinuousStepBatcher:
                         [resolved_orient_bank],
                         active_steppers=[stepper_k],
                         want_site_capture=bool(site_target_map),
-                        track_clause_mass=True,
                         anchor_mask=[need_anchors],
                     )
                     if cs_open_k and cs_open_k[0]:
@@ -3307,7 +3242,6 @@ class ContinuousStepBatcher:
                         hdr_sibs,
                         hdr_tids,
                         hdr_banks,
-                        track_clause_mass=True,
                         anchor_mask=hdr_anc_mask,
                     )
                     for local_i, sib_k in enumerate(hdr_sibs):
@@ -3376,7 +3310,6 @@ class ContinuousStepBatcher:
                             None if executed_plan_gears[k].arm_visit41_deflator else steppers[k]
                             for k in fwd_p_sibs
                         ],
-                        track_clause_mass=True,
                     )
 
                 for k in gear_sibs:
@@ -3393,14 +3326,12 @@ class ContinuousStepBatcher:
                     gear_sibs,
                     [TOK_END_MESSAGE] * len(gear_sibs),
                     [resolved_orient_bank] * len(gear_sibs),
-                    track_clause_mass=True,
                 )
                 cs_re_b3, anc_re_b3 = _step_radix_1tok(
                     gear_sibs,
                     [TOK_MESSAGE_MODEL] * len(gear_sibs),
                     [resolved_orient_bank] * len(gear_sibs),
                     want_site_capture=bool(site_target_map),
-                    track_clause_mass=True,
                     anchor_mask=[need_anchors] * len(gear_sibs),
                 )
                 for local_i, sib_k in enumerate(gear_sibs):
@@ -3425,7 +3356,6 @@ class ContinuousStepBatcher:
                 all_sibs,
                 [int(chosen_branches[k].token_id) for k in range(k_siblings)],
                 [resolved_orient_bank] * k_siblings,
-                track_clause_mass=True,
                 anchor_mask=[want_hinge_anchor] * k_siblings,
             )
             for k in range(k_siblings):
@@ -3468,7 +3398,6 @@ class ContinuousStepBatcher:
                     h_sibs,
                     h_tids,
                     h_banks,
-                    track_clause_mass=True,
                     anchor_mask=h_anc_mask,
                 )
                 for local_i, sib_k in enumerate(h_sibs):
@@ -3605,7 +3534,6 @@ class ContinuousStepBatcher:
                     fwd_pay_sibs,
                     fwd_pay_tids,
                     [resolved_payload_banks[k] for k in fwd_pay_sibs],
-                    track_clause_mass=True,
                     anchor_mask=fwd_pay_anc,
                 )
                 for local_i, sib_k in enumerate(fwd_pay_sibs):
@@ -3621,70 +3549,11 @@ class ContinuousStepBatcher:
                 raw_payloads.append("".join(payload_pieces_per_sib[k]))
                 payload_truncated_per_sib.append(not closed_with_end_msg[k])
 
-            # ── TurnComplete & Optional `strip_completed_thinking_from_kv` ───────────────────────────────
-            strip_sibs = [
-                k
-                for k in range(k_siblings)
-                if open_thinking_envelope and strip_thinking and not thinking_truncated[k]
-            ]
-            keep_sibs = [k for k in range(k_siblings) if k not in strip_sibs]
-
-            if keep_sibs:
+            for close_token in (TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING):
                 _step_radix_1tok(
-                    keep_sibs,
-                    [TOK_END_MESSAGE] * len(keep_sibs),
-                    [BASE_BANK] * len(keep_sibs),
-                    track_clause_mass=True,
-                )
-                _step_radix_1tok(
-                    keep_sibs,
-                    [TOK_MODEL_END_SAMPLING] * len(keep_sibs),
-                    [BASE_BANK] * len(keep_sibs),
-                    track_clause_mass=True,
-                )
-
-            if strip_sibs:
-                for k in strip_sibs:
-                    radix_cache.reset_sibling_to_prefix(k)
-                cs_strip_re, _ = _step_radix_1tok(
-                    strip_sibs,
-                    [TOK_MESSAGE_MODEL] * len(strip_sibs),
-                    [resolved_orient_bank] * len(strip_sibs),
-                    want_site_capture=bool(site_target_map),
-                    track_clause_mass=False,
-                )
-                for local_i, sib_k in enumerate(strip_sibs):
-                    if cs_strip_re[local_i]:
-                        captured_sites_per_sib[sib_k].update(cs_strip_re[local_i])
-                _step_radix_1tok(
-                    strip_sibs,
-                    [int(chosen_branches[k].token_id) for k in strip_sibs],
-                    [resolved_orient_bank] * len(strip_sibs),
-                    track_clause_mass=False,
-                )
-                replay_payloads = {
-                    k: [*hud_tokens_per_sib[k], *payload_tokens_per_sib[k]] for k in strip_sibs
-                }
-                max_rep_len = max((len(v) for v in replay_payloads.values()), default=0)
-                for r_pos in range(max_rep_len):
-                    r_sibs = [k for k in strip_sibs if r_pos < len(replay_payloads[k])]
-                    _step_radix_1tok(
-                        r_sibs,
-                        [replay_payloads[k][r_pos] for k in r_sibs],
-                        [resolved_payload_banks[k] for k in r_sibs],
-                        track_clause_mass=False,
-                    )
-                _step_radix_1tok(
-                    strip_sibs,
-                    [TOK_END_MESSAGE] * len(strip_sibs),
-                    [BASE_BANK] * len(strip_sibs),
-                    track_clause_mass=False,
-                )
-                _step_radix_1tok(
-                    strip_sibs,
-                    [TOK_MODEL_END_SAMPLING] * len(strip_sibs),
-                    [BASE_BANK] * len(strip_sibs),
-                    track_clause_mass=False,
+                    all_sibs,
+                    [close_token] * k_siblings,
+                    [BASE_BANK] * k_siblings,
                 )
 
             commitment_mat = torch.stack(commitment_vecs, dim=0)  # [K, D] fp64
@@ -3814,8 +3683,6 @@ class ContinuousStepBatcher:
                     tok_end_message=TOK_END_MESSAGE,
                     tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
                 )
-                if k in strip_sibs:
-                    spans_k = strip_completed_thinking_spans(spans_k, resolved_orient_bank)
 
                 seq_len_after_k = int(shared_prefix_seq_len + radix_cache.sibling_delta_len(k))
                 span_tok_total_k = sum(len(sp["token_ids"]) for sp in spans_k)

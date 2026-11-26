@@ -216,8 +216,6 @@ pub struct ExoEpisodeState {
     pub context_tree: ContextTree,
     #[serde(default)]
     pub effort: TmlReasoningEffort,
-    #[serde(default)]
-    pub strip_completed_thinking_from_kv: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visit41_deflator_template: Option<Visit41DeflationWireSpec>,
     #[serde(default)]
@@ -297,7 +295,6 @@ impl ExoEpisodeState {
             epistemic,
             context_tree,
             effort: TmlReasoningEffort::XHigh099,
-            strip_completed_thinking_from_kv: false,
             visit41_deflator_template: None,
             force_visit41_deflator: false,
             clause_token_spans: Vec::new(),
@@ -504,7 +501,6 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
             orient_bank: CartridgeBank::OrientTrunk,
             effort: self.effort,
             max_orient_thinking_tokens,
-            strip_completed_thinking_from_kv: self.strip_completed_thinking_from_kv,
             branches,
             visit41_deflator,
             sampling: ExoSamplingParams::default(),

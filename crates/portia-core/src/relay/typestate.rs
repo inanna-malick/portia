@@ -1,39 +1,49 @@
-//! Compile-time typestate Single-Pen turn cursors (`TurnAtOpenPrefill` .. `TurnAtPayloadBody`)
+//! Test-only typestate Single-Pen turn cursors (`TurnAtOpenPrefill` .. `TurnAtPayloadBody`)
 //! and span-schedule invariant verifier (`verify_single_pen_schedule`).
 
-use super::{CompletedRelayTurn, PenSpanRecord, RelayMachine, RelayPhase, POST_MODE_FRAMING};
+#[cfg(test)]
+use super::{CompletedRelayTurn, RelayMachine};
+use super::{PenSpanRecord, RelayPhase, POST_MODE_FRAMING};
 use crate::bpe::{heal_delimiter_crossing, heal_mode_label_buffer};
 use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner};
 
-pub struct TurnAtOpenPrefill {
+#[cfg(test)]
+pub(super) struct TurnAtOpenPrefill {
     machine: RelayMachine,
 }
-pub struct TurnAtRouterDecision {
+#[cfg(test)]
+pub(super) struct TurnAtRouterDecision {
     machine: RelayMachine,
 }
-pub struct TurnAtPostModePrefill {
-    machine: RelayMachine,
-    mode: Mode,
-}
-pub struct TurnAtPlanBody {
-    machine: RelayMachine,
-    mode: Mode,
-}
-pub struct TurnAtPostPlanPrefill {
+#[cfg(test)]
+pub(super) struct TurnAtPostModePrefill {
     machine: RelayMachine,
     mode: Mode,
 }
-pub struct TurnAtPayloadBody {
+#[cfg(test)]
+pub(super) struct TurnAtPlanBody {
+    machine: RelayMachine,
+    mode: Mode,
+}
+#[cfg(test)]
+pub(super) struct TurnAtPostPlanPrefill {
+    machine: RelayMachine,
+    mode: Mode,
+}
+#[cfg(test)]
+pub(super) struct TurnAtPayloadBody {
     machine: RelayMachine,
     mode: Mode,
 }
 
+#[cfg(test)]
 impl Default for TurnAtOpenPrefill {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl TurnAtOpenPrefill {
     pub fn new() -> Self {
         Self { machine: RelayMachine::new() }
@@ -49,6 +59,7 @@ impl TurnAtOpenPrefill {
     }
 }
 
+#[cfg(test)]
 impl TurnAtRouterDecision {
     /// `RouterPen` selects `mode` (`" <MODE>]"`) under `OrientTrunk` and hands the pen to `HarnessPen`.
     pub fn router_select(mut self, mode: Mode) -> Result<TurnAtPostModePrefill, CoreProtocolError> {
@@ -59,11 +70,8 @@ impl TurnAtRouterDecision {
     }
 }
 
+#[cfg(test)]
 impl TurnAtPostModePrefill {
-    pub const fn mode(&self) -> Mode {
-        self.mode
-    }
-
     /// `HarnessPen` (`H = 0`) fast-forwards `\nPlan:` under `ModePlan(self.mode)` (falling back to `Base`).
     pub fn harness_plan_header(
         mut self,
@@ -74,6 +82,7 @@ impl TurnAtPostModePrefill {
     }
 }
 
+#[cfg(test)]
 impl TurnAtPlanBody {
     /// `PayloadPen` emits the single-line `Plan:` text ending in `\n` under `ModePlan(self.mode)`.
     pub fn payload_plan(
@@ -91,6 +100,7 @@ impl TurnAtPlanBody {
     }
 }
 
+#[cfg(test)]
 impl TurnAtPostPlanPrefill {
     /// `HarnessPen` (`H = 0`) fast-forwards the selected route opener after `</think>\n` under `ModePayload(self.mode)`.
     pub fn harness_route_open(
@@ -102,6 +112,7 @@ impl TurnAtPostPlanPrefill {
     }
 }
 
+#[cfg(test)]
 impl TurnAtPayloadBody {
     /// `PayloadPen` emits the payload body and closing route tag (`</sql>`, `</to_user>`, or `</result>`),
     /// and `HarnessPen` seals `<|im_end|>\n` under `CartridgeBank::Base`, returning a verified [`CompletedRelayTurn`].

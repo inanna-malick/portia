@@ -5,7 +5,7 @@
 //!    match legacy `EpisodeMachine` (`drive_episode_with_worker`) turn-for-turn and span-for-span.
 //! 2. Inkling `tml_v0` 1-RTT `GenerateSpan` + `< 2 ms` `EpisodeReplayTape`: executes multi-turn
 //!    episodes with `1` `GenerateSpan` call per turn (`0` `SampleToken`/`ConsumeToken` calls),
-//!    enforces `strip_completed_thinking` span retention + `ReplayFromSnapshot` (`ADR-08`),
+//!    enforces completed thinking span retention + `ReplayFromSnapshot` (`ADR-08`),
 //!    round-trips `EpisodeReplayTape` through JSON, and replays identically in `< 2 ms` on CPU.
 //! 3. Token and turn budgets, live/replay parity for repeated Exo actions, and replay tape integrity.
 
@@ -229,7 +229,6 @@ struct MockInklingEnv {
     files_edited: u32,
     checks_green: bool,
     folds_completed: u32,
-    strip_completed_thinking: bool,
     effort: TmlReasoningEffort,
     capture_sites: Vec<portia_core::LoopSiteCoord>,
     pending_splice: Option<SpliceKvSlotDemand>,
@@ -386,7 +385,6 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for MockInklingEnv {
             orient_bank: CartridgeBank::OrientTrunk,
             effort: self.effort,
             max_orient_thinking_tokens: DEFAULT_EXO_MAX_TURN_TOKENS,
-            strip_completed_thinking_from_kv: self.strip_completed_thinking,
             branches,
             visit41_deflator: None,
             sampling: ExoSamplingParams {
@@ -1013,7 +1011,6 @@ proptest! {
 
     #[test]
     fn prop_inkling_exo_isa_executes_in_1_generate_span_per_turn_and_replays_tape_under_2ms(
-        strip_thinking in any::<bool>(),
         include_fold in any::<bool>(),
         include_python in any::<bool>(),
         site_coord in arb_loop_site_coord(),
@@ -1103,7 +1100,6 @@ proptest! {
             files_edited: 0,
             checks_green: false,
             folds_completed: 0,
-            strip_completed_thinking: strip_thinking,
             effort: TmlReasoningEffort::XHigh099,
             capture_sites: vec![site_coord],
             pending_splice: None,
@@ -1160,7 +1156,7 @@ proptest! {
                 }
             )
         });
-        prop_assert_eq!(has_thinking_wire, !strip_thinking);
+        prop_assert!(has_thinking_wire);
 
         // ADR-03: Verify 48-visit SiteMap capture survived lossless on EpisodeWireSpan JSON!
         let saw_captured_site = live_spans
@@ -1218,7 +1214,6 @@ fn coalgebra_enforces_token_and_turn_budgets_and_replays_repeated_exo_actions() 
         files_edited: 0,
         checks_green: false,
         folds_completed: 0,
-        strip_completed_thinking: true,
         effort: TmlReasoningEffort::MEDIUM,
         capture_sites: Vec::new(),
         pending_splice: None,

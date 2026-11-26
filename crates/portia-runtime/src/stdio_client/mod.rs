@@ -82,7 +82,6 @@ pub struct StdioQwenWorkerClient {
     is_remote: bool,
     active_kv_slot: Option<String>,
     default_capture: CaptureRequest,
-    captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
     manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     mounted_cartridge: MountedCartridgeState,
     expected_handshake_cartridge: Option<(bool, Option<String>)>,
@@ -145,7 +144,6 @@ impl StdioQwenWorkerClient {
             is_remote: is_remote_worker_target(None, None),
             active_kv_slot: None,
             default_capture: CaptureRequest::none(),
-            captured_layer_trace: Vec::new(),
             manifest_mode_grammars,
             mounted_cartridge,
             expected_handshake_cartridge: None,
@@ -265,13 +263,6 @@ impl StdioQwenWorkerClient {
     #[must_use]
     pub fn active_kv_slot(&self) -> Option<&str> {
         self.active_kv_slot.as_deref()
-    }
-    #[must_use]
-    pub fn captured_layer_trace(&self) -> &[LayerMap<CapturedLayerState>] {
-        &self.captured_layer_trace
-    }
-    pub fn take_captured_layer_trace(&mut self) -> Vec<LayerMap<CapturedLayerState>> {
-        std::mem::take(&mut self.captured_layer_trace)
     }
     #[must_use]
     pub fn stderr_tail(&self) -> Vec<String> {
@@ -441,18 +432,13 @@ impl StdioQwenWorkerClient {
                 existed,
                 reprefilled,
                 seq_len,
-            } => {
-                if existed && dst_trimmed == self.active_kv_slot.as_deref().unwrap_or("default") {
-                    self.captured_layer_trace.clear();
-                }
-                Ok(ClonedKvSlotOutcome {
-                    src_kv_slot,
-                    dst_kv_slot,
-                    existed,
-                    reprefilled,
-                    seq_len,
-                })
-            }
+            } => Ok(ClonedKvSlotOutcome {
+                src_kv_slot,
+                dst_kv_slot,
+                existed,
+                reprefilled,
+                seq_len,
+            }),
             WorkerResponse::UnknownOp { .. } => Ok(ClonedKvSlotOutcome {
                 src_kv_slot: resolved_src,
                 dst_kv_slot: dst_trimmed.to_string(),
@@ -546,7 +532,6 @@ impl WorkerTransport for StdioQwenWorkerClient {
 
     fn reset_session(&mut self) -> Result<()> {
         let _ = self.query_stdio_worker(&WorkerRequest::ResetSession)?;
-        self.captured_layer_trace.clear();
         Ok(())
     }
 
@@ -640,18 +625,12 @@ impl WorkerTransport for StdioQwenWorkerClient {
                 captured_sites,
                 captured_pre_mlp,
                 top_token_ids,
-            } => {
-                let merged = merge_legacy_capture(captured_layers, captured_pre_mlp, fb);
-                if !merged.is_empty() {
-                    self.captured_layer_trace.push(merged.clone());
-                }
-                Ok(PrefillOutcome {
-                    token_ids,
-                    captured_layers: merged,
-                    captured_sites,
-                    top_token_ids,
-                })
-            }
+            } => Ok(PrefillOutcome {
+                token_ids,
+                captured_layers: merge_legacy_capture(captured_layers, captured_pre_mlp, fb),
+                captured_sites,
+                top_token_ids,
+            }),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected Prefilled response, got {other:?}"
             ))
@@ -777,18 +756,12 @@ impl WorkerTransport for StdioQwenWorkerClient {
                 captured_sites,
                 captured_pre_mlp,
                 top_token_ids,
-            } => {
-                let merged = merge_legacy_capture(captured_layers, captured_pre_mlp, fb);
-                if !merged.is_empty() {
-                    self.captured_layer_trace.push(merged.clone());
-                }
-                Ok(ConsumeTokenOutcome {
-                    token_ids,
-                    captured_layers: merged,
-                    captured_sites,
-                    top_token_ids,
-                })
-            }
+            } => Ok(ConsumeTokenOutcome {
+                token_ids,
+                captured_layers: merge_legacy_capture(captured_layers, captured_pre_mlp, fb),
+                captured_sites,
+                top_token_ids,
+            }),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected ConsumedToken response, got {other:?}"
             ))
