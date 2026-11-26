@@ -703,7 +703,7 @@ fn test_1_live_qwen3_runtime_metadata_and_measured_worker_hello_r2_19() {
 
     assert_eq!(startup_hello.canonical_model_family, SYNTH_MODEL_FAMILY);
     assert_eq!(
-        worker.provenance.compatibility_key.as_ref(),
+        worker.provenance.compatibility_key.as_deref(),
         Some(&expected_compat),
         "worker RuntimeProvenance.compatibility_key must match compute_snapshot_compatibility_key"
     );
