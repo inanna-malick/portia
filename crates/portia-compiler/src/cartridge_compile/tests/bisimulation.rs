@@ -39,6 +39,7 @@ fn explicit_obligations_populate_orient_targets_and_contextual_anti_echo() {
         named.insert(m.qwen35_first_token_id().to_string(), unit_vec(d, 4 + idx));
     }
     let geom = CompilerWeightGeometrySpec {
+        rmsnorm_convention: Default::default(),
         vocab_top_k_eigvecs: vec![unit_vec(d, 0)],
         protected_sql_embeddings: vec![unit_vec(d, 1)],
         norm_weight: vec![0.0; d],

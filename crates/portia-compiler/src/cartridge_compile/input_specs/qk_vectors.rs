@@ -1,7 +1,8 @@
 //! QK routing direction resolution for upstream MLP layers (`cartridge_compile::input_specs`).
 
-use crate::numerics::{apply_qwen35_rmsnorm_1p_weight, l2_norm, normalize_unit_vec};
+use crate::numerics::{effective_rmsnorm_scale, l2_norm, normalize_unit_vec};
 use anyhow::{bail, Result};
+use portia_core::RmsNormWeightConvention;
 use serde::{Deserialize, Serialize};
 
 /// Pre-attention QK routing direction vectors (`SET` and `WHERE`) for an upstream MLP layer.
@@ -49,6 +50,8 @@ pub struct QkLayerVectorsSpec {
     )]
     pub ln_gamma: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rmsnorm_convention: Option<RmsNormWeightConvention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k_set: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k_where: Option<Vec<f64>>,
@@ -56,6 +59,14 @@ pub struct QkLayerVectorsSpec {
 
 impl QkLayerVectorsSpec {
     pub fn resolve_directions(&self, d: usize) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.resolve_directions_with_convention(d, self.rmsnorm_convention.unwrap_or_default())
+    }
+
+    pub fn resolve_directions_with_convention(
+        &self,
+        d: usize,
+        fallback_convention: RmsNormWeightConvention,
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
         if self.v_set.len() == d && self.v_where.len() == d {
             return Ok((self.v_set.clone(), self.v_where.clone()));
         }
@@ -92,6 +103,8 @@ impl QkLayerVectorsSpec {
             &self.k_where,
         ) {
             if !wq.is_empty() && !wk.is_empty() && gamma.len() == d {
+                let conv = self.rmsnorm_convention.unwrap_or(fallback_convention);
+                let eff_gamma = effective_rmsnorm_scale(conv, gamma);
                 let proj = |vec_h: &[f64]| -> Vec<f64> {
                     let mut raw = vec![0.0; d];
                     if vec_h.len() == wk.len() {
@@ -108,7 +121,11 @@ impl QkLayerVectorsSpec {
                             }
                         }
                     }
-                    let scaled = apply_qwen35_rmsnorm_1p_weight(&raw, gamma);
+                    let scaled: Vec<f64> = raw
+                        .iter()
+                        .zip(&eff_gamma)
+                        .map(|(&v, &s)| v * s)
+                        .collect();
                     let nrm = l2_norm(&scaled).max(1e-12);
                     scaled.into_iter().map(|x| x / nrm).collect()
                 };
@@ -119,7 +136,20 @@ impl QkLayerVectorsSpec {
     }
 
     pub fn resolve_combined_direction(&self, pre_mlp_layer: usize, d: usize) -> Result<Vec<f64>> {
-        let (v_set, v_where) = self.resolve_directions(d)?;
+        self.resolve_combined_direction_with_convention(
+            pre_mlp_layer,
+            d,
+            self.rmsnorm_convention.unwrap_or_default(),
+        )
+    }
+
+    pub fn resolve_combined_direction_with_convention(
+        &self,
+        pre_mlp_layer: usize,
+        d: usize,
+        fallback_convention: RmsNormWeightConvention,
+    ) -> Result<Vec<f64>> {
+        let (v_set, v_where) = self.resolve_directions_with_convention(d, fallback_convention)?;
         let sum: Vec<f64> = v_set.iter().zip(&v_where).map(|(a, b)| a + b).collect();
         normalize_unit_vec(&sum)
             .or_else(|| normalize_unit_vec(&v_set))

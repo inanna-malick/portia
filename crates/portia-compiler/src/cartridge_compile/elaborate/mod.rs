@@ -281,14 +281,14 @@ pub(crate) fn elaborate_circuit_and_geometry(
             }
             ExplicitObligationOrgan::ResidualRotation => {
                 if eff_ob.v_target.is_empty() {
-                    if let Some(qk_spec) = prep
-                        .targets
-                        .geometry()
-                        .as_ref()
-                        .and_then(|g| g.qk_layer_vectors.get(&host_layer))
-                    {
-                        eff_ob.v_target =
-                            qk_spec.resolve_combined_direction(eff_ob.layer.get(), d)?;
+                    if let Some(geom) = prep.targets.geometry() {
+                        if let Some(qk_spec) = geom.qk_layer_vectors.get(&host_layer) {
+                            eff_ob.v_target = qk_spec.resolve_combined_direction_with_convention(
+                                eff_ob.layer.get(),
+                                d,
+                                geom.rmsnorm_convention,
+                            )?;
+                        }
                     }
                 }
                 let unit_v = normalize_unit_vec(&eff_ob.v_target).ok_or_else(|| {

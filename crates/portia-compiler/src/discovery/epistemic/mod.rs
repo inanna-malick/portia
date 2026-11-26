@@ -58,6 +58,7 @@ impl EpistemicCodebook {
         projection: &EpistemicProjection,
         query_forbidden: &OrthonormalSubspace,
     ) -> Result<Vec<f64>, V2CompilerError> {
+        gqa.ensure_submerged_pointer_supported("EpistemicRead")?;
         copy_heads.validate_for(gqa.num_q_heads)?;
         projection.validate()?;
         let mut raw_q = vec![0.0_f64; gqa.hidden_dim];
@@ -96,6 +97,7 @@ pub fn synthesize_epistemic_codebook_asymmetric(
     key_forbidden: &OrthonormalSubspace,
     query_forbidden: &OrthonormalSubspace,
 ) -> Result<EpistemicCodebook, V2CompilerError> {
+    gqa.ensure_submerged_pointer_supported("EpistemicCodebook")?;
     copy_heads.validate_for(gqa.num_q_heads)?;
     let pass_d = gqa.passthrough_dim();
     if pass_d < 8 {

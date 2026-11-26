@@ -1,10 +1,13 @@
-//! `.safetensors` activation sidecar hydration, dimension consistency validation, and zero-ferry
-//! canonical `capture_sha256` digest computation (`cartridge_compile::prepare::sidecar_hydration`).
+//! `.safetensors` activation sidecar hydration, `R2-23` single-FD raw+logical SHA-256 binding,
+//! mixed inline+sidecar rejection, dimension consistency validation, and zero-ferry canonical
+//! `capture_sha256` digest computation (`cartridge_compile::prepare::sidecar_hydration`).
 
 use crate::cartridge_compile::{
     BackgroundActivationsSpec, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
 };
-use crate::numerics::activation_sidecar::{canonicalize_zero_f64, read_activation_sidecar};
+use crate::error::V2CompilerError;
+use crate::ir::{bind_and_verify_activation_sidecar, SidecarBindingReceipt};
+use crate::numerics::activation_sidecar::canonicalize_zero_f64;
 use crate::wire::layer::{parse_canonical_layer_key, LayerMap};
 use anyhow::{bail, Context, Result};
 use portia_core::LayerIndex;
@@ -13,9 +16,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 fn parse_layer_suffix(tensor_name: &str, prefix: &str, sidecar_path: &Path) -> Result<LayerIndex> {
-    let raw = tensor_name.strip_prefix(prefix).ok_or_else(|| {
-        anyhow::anyhow!("internal prefix mismatch on {tensor_name:?}")
-    })?;
+    let raw = tensor_name
+        .strip_prefix(prefix)
+        .ok_or_else(|| anyhow::anyhow!("internal prefix mismatch on {tensor_name:?}"))?;
     parse_canonical_layer_key(raw).map_err(|reason| {
         anyhow::anyhow!(
             "invalid layer suffix in tensor `{tensor_name}` of activation sidecar {}: {reason}",
@@ -59,16 +62,45 @@ fn canonicalize_capture_matrices_in_place(spec: &mut CompileCartridgeInputSpec) 
     Ok(())
 }
 
-/// Resolve `spec.activations_safetensors` (relative to `input_json.parent()`), hydrate empty
-/// inline `activations`, `residuals`, and `background_activations` maps fail-closed, and
-/// canonicalize `-0.0 -> +0.0` across all capture matrices.
-pub(crate) fn hydrate_sql_sidecar_if_present(
+/// Resolve `spec.activations_safetensors` (relative to `input_json.parent()`), reject mixed
+/// inline+sidecar matrices fail-closed, verify optional `SidecarBindingReceipt` /
+/// `activations_safetensors_sha256` on a single open FD (`R2-23`), hydrate capture + geometry
+/// matrices, and canonicalize `-0.0 -> +0.0`.
+pub fn hydrate_and_verify_sql_sidecar(
     spec: &mut CompileCartridgeInputSpec,
     input_json: &Path,
-) -> Result<()> {
+    expected_binding: Option<&SidecarBindingReceipt>,
+) -> Result<Option<SidecarBindingReceipt>> {
     let Some(ref rel_or_abs) = spec.activations_safetensors else {
-        return canonicalize_capture_matrices_in_place(spec);
+        if spec.activations_safetensors_sha256.is_some() || expected_binding.is_some() {
+            bail!(
+                "capture {} specifies a sidecar SHA-256 binding without `activations_safetensors`",
+                input_json.display()
+            );
+        }
+        canonicalize_capture_matrices_in_place(spec)?;
+        return Ok(None);
     };
+
+    if !spec.activations.is_empty() {
+        bail!(
+            "capture {} mixes inline `activations` with `activations_safetensors` sidecar (mixed inline+sidecar JSON is forbidden)",
+            input_json.display()
+        );
+    }
+    if spec.residuals.as_ref().is_some_and(|m| !m.is_empty()) {
+        bail!(
+            "capture {} mixes inline `residuals` with `activations_safetensors` sidecar (mixed inline+sidecar JSON is forbidden)",
+            input_json.display()
+        );
+    }
+    if spec.background_activations.is_some() {
+        bail!(
+            "capture {} mixes inline `background_activations` with `activations_safetensors` sidecar (mixed inline+sidecar JSON is forbidden)",
+            input_json.display()
+        );
+    }
+
     let sidecar_path = if rel_or_abs.is_relative() {
         match input_json.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(parent) => parent.join(rel_or_abs),
@@ -78,13 +110,40 @@ pub(crate) fn hydrate_sql_sidecar_if_present(
         rel_or_abs.clone()
     };
 
-    let tensors = read_activation_sidecar(&sidecar_path).with_context(|| {
-        format!(
-            "failed loading `activations_safetensors` sidecar {} referenced by {}",
-            sidecar_path.display(),
-            input_json.display()
-        )
-    })?;
+    if let (Some(inline_sha), Some(binding)) =
+        (spec.activations_safetensors_sha256.as_deref(), expected_binding)
+    {
+        if !inline_sha.trim().eq_ignore_ascii_case(binding.raw_safetensors_sha256.trim()) {
+            return Err(anyhow::Error::new(V2CompilerError::SidecarBindingMismatch {
+                path: sidecar_path.display().to_string(),
+                expected: binding.raw_safetensors_sha256.clone(),
+                actual: inline_sha.to_string(),
+            }));
+        }
+    }
+
+    let exp_raw = expected_binding
+        .map(|b| b.raw_safetensors_sha256.as_str())
+        .or(spec.activations_safetensors_sha256.as_deref());
+    let exp_logical = expected_binding.map(|b| b.logical_capture_sha256.as_str());
+
+    let (mut receipt, tensors) =
+        match bind_and_verify_activation_sidecar(&sidecar_path, exp_raw, exp_logical) {
+            Ok(pair) => pair,
+            Err(e @ V2CompilerError::SidecarBindingMismatch { .. }) => {
+                return Err(anyhow::Error::new(e));
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e)).with_context(|| {
+                    format!(
+                        "failed loading `activations_safetensors` sidecar {} referenced by {}",
+                        sidecar_path.display(),
+                        input_json.display()
+                    )
+                });
+            }
+        };
+    receipt.sidecar_rel_path = rel_or_abs.to_string_lossy().into_owned();
 
     let mut sc_act: LayerMap<Vec<Vec<f64>>> = BTreeMap::new();
     let mut sc_res: LayerMap<Vec<Vec<f64>>> = BTreeMap::new();
@@ -119,26 +178,23 @@ pub(crate) fn hydrate_sql_sidecar_if_present(
             sidecar_path.display()
         );
     }
-
-    if spec.activations.is_empty() {
-        if sc_act.is_empty() {
-            bail!(
-                "activation sidecar {} contains no `activations.<layer>` tensors",
-                sidecar_path.display()
-            );
-        }
-        spec.activations = sc_act;
+    if sc_act.is_empty() {
+        bail!(
+            "activation sidecar {} contains no `activations.<layer>` tensors",
+            sidecar_path.display()
+        );
     }
-    if spec.residuals.as_ref().is_none_or(BTreeMap::is_empty) && !sc_res.is_empty() {
+
+    spec.activations = sc_act;
+    if !sc_res.is_empty() {
         spec.residuals = Some(sc_res);
     }
-    if spec.background_activations.is_none() {
-        if !sc_bg_layers.is_empty() {
-            spec.background_activations = Some(BackgroundActivationsSpec::ByLayer(sc_bg_layers));
-        } else if let Some(flat) = sc_bg_flat {
-            spec.background_activations = Some(BackgroundActivationsSpec::Flat(flat));
-        }
+    if !sc_bg_layers.is_empty() {
+        spec.background_activations = Some(BackgroundActivationsSpec::ByLayer(sc_bg_layers));
+    } else if let Some(flat) = sc_bg_flat {
+        spec.background_activations = Some(BackgroundActivationsSpec::Flat(flat));
     }
+
     if !sc_geom.is_empty() {
         let sc_desc = sidecar_path.display().to_string();
         let geom = spec.compiler_weight_geometry.as_mut().ok_or_else(|| {
@@ -148,13 +204,29 @@ pub(crate) fn hydrate_sql_sidecar_if_present(
         })?;
         geom.restore_safetensors_matrices(sc_geom, &sc_desc)?;
     }
-    canonicalize_capture_matrices_in_place(spec)
+
+    canonicalize_capture_matrices_in_place(spec)?;
+    Ok(Some(receipt))
+}
+
+/// Resolve `spec.activations_safetensors` (relative to `input_json.parent()`), hydrate empty
+/// inline `activations`, `residuals`, and `background_activations` maps fail-closed (rejecting
+/// mixed inline+sidecar JSON), verify `activations_safetensors_sha256` if set, and canonicalize
+/// `-0.0 -> +0.0` across all capture matrices.
+pub(crate) fn hydrate_sql_sidecar_if_present(
+    spec: &mut CompileCartridgeInputSpec,
+    input_json: &Path,
+) -> Result<()> {
+    hydrate_and_verify_sql_sidecar(spec, input_json, None).map(|_| ())
 }
 
 fn ensure_row_dims(label: &str, rows: &[Vec<f64>], d: usize) -> Result<()> {
     for (r_idx, row) in rows.iter().enumerate() {
         if row.len() != d {
-            bail!("{label} row {r_idx} hidden_dim mismatch: expected {d}, got {}", row.len());
+            bail!(
+                "{label} row {r_idx} hidden_dim mismatch: expected {d}, got {}",
+                row.len()
+            );
         }
     }
     Ok(())
@@ -263,6 +335,7 @@ pub fn compute_canonical_capture_sha256(spec: &mut CompileCartridgeInputSpec) ->
     let res = spec.residuals.take();
     let bg = spec.background_activations.take();
     let sc_path = spec.activations_safetensors.take();
+    let sc_sha = spec.activations_safetensors_sha256.take();
     let mut geom_mats = spec
         .compiler_weight_geometry
         .as_mut()
@@ -311,6 +384,7 @@ pub fn compute_canonical_capture_sha256(spec: &mut CompileCartridgeInputSpec) ->
     spec.residuals = res;
     spec.background_activations = bg;
     spec.activations_safetensors = sc_path;
+    spec.activations_safetensors_sha256 = sc_sha;
     if let (Some(geom), Some(gm)) = (spec.compiler_weight_geometry.as_mut(), geom_mats) {
         geom.restore_safetensors_matrices(gm, "<in-memory-canonical-sha256>")?;
     }
@@ -349,7 +423,9 @@ mod tests {
         let mk_spec = |z: f64| CompileCartridgeInputSpec {
             activations: BTreeMap::from([(l22, vec![vec![z, 1.5, z, -2.25]])]),
             residuals: Some(BTreeMap::from([(l22, vec![vec![z, 6.0, 0.0, -9.0]])])),
-            background_activations: Some(BackgroundActivationsSpec::Flat(vec![vec![z, 0.5, 0.0, 1.0]])),
+            background_activations: Some(BackgroundActivationsSpec::Flat(vec![vec![
+                z, 0.5, 0.0, 1.0,
+            ]])),
             ..CompileCartridgeInputSpec::default()
         };
         assert_eq!((-0.0_f64).to_bits(), 0x8000_0000_0000_0000);
@@ -377,12 +453,35 @@ mod tests {
         )
         .unwrap();
         let mut sc_spec = CompileCartridgeInputSpec {
-            activations_safetensors: Some(sc_path),
+            activations_safetensors: Some(sc_path.clone()),
             ..CompileCartridgeInputSpec::default()
         };
         let dummy = dir.path().join("cap.json");
-        hydrate_sql_sidecar_if_present(&mut sc_spec, &dummy).unwrap();
+        let rcpt = hydrate_and_verify_sql_sidecar(&mut sc_spec, &dummy, None)
+            .unwrap()
+            .unwrap();
+        sc_spec.activations_safetensors_sha256 = Some(rcpt.raw_safetensors_sha256.clone());
         assert_eq!(compute_canonical_capture_sha256(&mut sc_spec).unwrap(), sha_pos);
+
+        // Mixed inline + sidecar JSON must fail closed:
+        let mut mixed = CompileCartridgeInputSpec {
+            activations_safetensors: Some(sc_path.clone()),
+            activations: BTreeMap::from([(l22, raw_act.clone())]),
+            ..CompileCartridgeInputSpec::default()
+        };
+        assert!(hydrate_sql_sidecar_if_present(&mut mixed, &dummy).is_err());
+
+        // Tampered raw SHA-256 must surface SidecarBindingMismatch:
+        let mut bad_sha_spec = CompileCartridgeInputSpec {
+            activations_safetensors: Some(sc_path),
+            activations_safetensors_sha256: Some("0".repeat(64)),
+            ..CompileCartridgeInputSpec::default()
+        };
+        let err = hydrate_sql_sidecar_if_present(&mut bad_sha_spec, &dummy).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<V2CompilerError>(),
+            Some(V2CompilerError::SidecarBindingMismatch { .. })
+        ));
 
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut bad_spec = spec_pos.clone();

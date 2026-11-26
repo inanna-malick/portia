@@ -20,6 +20,7 @@ fn empty_input_spec(
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         activations_safetensors: None,
+        activations_safetensors_sha256: None,
         activations,
         residuals: None,
         obligations: None,
@@ -269,6 +270,7 @@ fn compile_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
     spec.residuals = Some(residuals);
     spec.obligations = Some(explicit_obs);
     spec.compiler_weight_geometry = Some(CompilerWeightGeometrySpec {
+        rmsnorm_convention: Default::default(),
         vocab_top_k_eigvecs,
         protected_sql_embeddings,
         norm_weight,

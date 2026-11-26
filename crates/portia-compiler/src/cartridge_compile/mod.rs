@@ -18,8 +18,8 @@ pub use input_specs::{
     DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
 pub use prepare::{
-    compute_canonical_capture_sha256, slot_mount, sources, MountTarget, ObligationSource,
-    SlotRange, SlotSpan,
+    compute_canonical_capture_sha256, hydrate_and_verify_sql_sidecar, slot_mount, sources,
+    MountTarget, ObligationSource, SlotRange, SlotSpan,
 };
 
 use crate::wire::layer::LayerMap;
@@ -119,6 +119,8 @@ pub struct CompileCartridgeInputSpec {
     pub status: CaptureStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activations_safetensors: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activations_safetensors_sha256: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",

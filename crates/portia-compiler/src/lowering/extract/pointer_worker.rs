@@ -90,7 +90,7 @@ pub(crate) fn extract_pointer_generator_parts(
     w_u_top_basis: Option<&OrthonormalSubspace>,
     registry: &CaptureRegistry,
 ) -> Result<PointerGeneratorParts, V2CompilerError> {
-    actuation.validate_for(gqa.num_q_heads, gqa.passthrough_dim())?;
+    gqa.validate_pointer_actuation(actuation)?;
     let mu_h = pos_residuals.mean_row();
 
     match actuation {

@@ -1,6 +1,6 @@
 //! `ModelGeometryTables` (`W_U_top`, `DownstreamSwigluBlock`, `GqaPointerLayer`,
 //! `DeltaNetGateLayer`) population from `PreparedCompileSpec` (`cartridge_compile::elaborate::model_tables`),
-//! deduplicated onto canonical Qwen3.5 `qwen35_rmsnorm_1p_scale` and sealed layer constructors.
+//! deduplicated onto convention-aware `effective_rmsnorm_scale` and sealed layer constructors.
 
 use crate::cartridge_compile::prepare::obligations::PreparedCompileSpec;
 use crate::cartridge_compile::prepare::sources::is_orient_trunk;
@@ -8,9 +8,10 @@ use crate::discovery::gqa_bus::GqaPointerLayer;
 use crate::discovery::DownstreamSwigluBlock;
 use crate::lowering::ModelGeometryTables;
 use crate::numerics::subspace::OrthonormalSubspace;
-use crate::numerics::{qwen35_rmsnorm_1p_scale, StateMatrix};
+use crate::numerics::{effective_rmsnorm_scale, StateMatrix};
 use crate::solvers::deltanet::scrub::{DeltaNetGateLayer, RetentionSchedule};
 use anyhow::{bail, Result};
+use portia_core::{QueryLayout, RmsNormWeightConvention};
 use std::collections::BTreeMap;
 
 fn build_wu_top_basis(
@@ -50,10 +51,17 @@ fn build_wu_top_basis(
     )?))
 }
 
-fn optional_1p_norm_or_ones(raw_opt: Option<&Vec<f64>>, expected_len: usize) -> Vec<f64> {
+fn optional_norm_or_ones(
+    convention: RmsNormWeightConvention,
+    raw_opt: Option<&Vec<f64>>,
+    expected_len: usize,
+) -> Vec<f64> {
     raw_opt
         .filter(|v| v.len() == expected_len)
-        .map_or_else(|| vec![1.0; expected_len], |v| qwen35_rmsnorm_1p_scale(v))
+        .map_or_else(
+            || vec![1.0; expected_len],
+            |v| effective_rmsnorm_scale(convention, v),
+        )
 }
 
 pub(crate) fn populate_model_geometry_tables(
@@ -87,6 +95,7 @@ pub(crate) fn populate_model_geometry_tables(
     let Some(g_spec) = prep.targets.geometry() else {
         return Ok(geom);
     };
+    let conv = g_spec.rmsnorm_convention;
 
     geom.w_u_top_basis = build_wu_top_basis(&g_spec.vocab_top_k_eigvecs, d)?;
 
@@ -94,7 +103,7 @@ pub(crate) fn populate_model_geometry_tables(
         if !ds.w_gate.is_empty() && ds.w_down.len() == d {
             let block = DownstreamSwigluBlock::from_raw_weights(
                 router_layer + 1,
-                qwen35_rmsnorm_1p_scale(&ds.post_attn_norm_weight),
+                effective_rmsnorm_scale(conv, &ds.post_attn_norm_weight),
                 StateMatrix::from_rows("downstream_w_gate", &ds.w_gate)?,
                 StateMatrix::from_rows("downstream_w_up", &ds.w_up)?,
                 &StateMatrix::from_rows("downstream_w_down", &ds.w_down)?,
@@ -105,6 +114,7 @@ pub(crate) fn populate_model_geometry_tables(
 
     for (layer_idx, qk) in &g_spec.qk_layer_vectors {
         let upstream_l = layer_idx.get();
+        let qk_conv = qk.rmsnorm_convention.unwrap_or(conv);
         if let (Some(wq), Some(wk), Some(wv)) = (&qk.w_q, &qk.w_k, &qk.w_v) {
             if !wq.is_empty() && !wk.is_empty() && !wv.is_empty() {
                 let w_q_proj = StateMatrix::from_rows("gqa_w_q", wq)?;
@@ -117,35 +127,45 @@ pub(crate) fn populate_model_geometry_tables(
                     .max(1);
                 let num_q_heads = qk.num_q_heads.unwrap_or(w_q_proj.nrows() / (2 * head_dim));
                 let num_kv_heads = qk.num_kv_heads.unwrap_or(w_k_proj.nrows() / head_dim);
-                if num_q_heads > 0
-                    && num_kv_heads > 0
+                let layout = if num_q_heads > 0
                     && w_q_proj.nrows() == 2 * num_q_heads * head_dim
-                    && w_k_proj.nrows() == num_kv_heads * head_dim
-                    && w_v_proj.nrows() == num_kv_heads * head_dim
                 {
-                    let rotary_dim = qk.rotary_dim.unwrap_or(head_dim / 4).min(head_dim);
-                    let norm_src = qk
-                        .ln_gamma
-                        .as_ref()
-                        .filter(|v| v.len() == d)
-                        .unwrap_or(&g_spec.norm_weight);
-                    geom.gqa_layers.insert(
-                        upstream_l + 1,
-                        GqaPointerLayer::try_new(
+                    Some(QueryLayout::InterleavedOutputGate)
+                } else if num_q_heads > 0 && w_q_proj.nrows() == num_q_heads * head_dim {
+                    Some(QueryLayout::Plain)
+                } else {
+                    None
+                };
+                if let Some(query_layout) = layout {
+                    if num_kv_heads > 0
+                        && w_k_proj.nrows() == num_kv_heads * head_dim
+                        && w_v_proj.nrows() == num_kv_heads * head_dim
+                    {
+                        let rotary_dim = qk.rotary_dim.unwrap_or(head_dim / 4).min(head_dim);
+                        let norm_src = qk
+                            .ln_gamma
+                            .as_ref()
+                            .filter(|v| v.len() == d)
+                            .unwrap_or(&g_spec.norm_weight);
+                        geom.gqa_layers.insert(
                             upstream_l + 1,
-                            d,
-                            num_q_heads,
-                            num_kv_heads,
-                            head_dim,
-                            rotary_dim,
-                            qwen35_rmsnorm_1p_scale(norm_src),
-                            optional_1p_norm_or_ones(qk.q_norm_weight.as_ref(), head_dim),
-                            optional_1p_norm_or_ones(qk.k_norm_weight.as_ref(), head_dim),
-                            w_q_proj,
-                            w_k_proj,
-                            w_v_proj,
-                        )?,
-                    );
+                            GqaPointerLayer::try_new_with_layout(
+                                upstream_l + 1,
+                                d,
+                                num_q_heads,
+                                num_kv_heads,
+                                head_dim,
+                                rotary_dim,
+                                effective_rmsnorm_scale(qk_conv, norm_src),
+                                optional_norm_or_ones(qk_conv, qk.q_norm_weight.as_ref(), head_dim),
+                                optional_norm_or_ones(qk_conv, qk.k_norm_weight.as_ref(), head_dim),
+                                w_q_proj,
+                                w_k_proj,
+                                w_v_proj,
+                                query_layout,
+                            )?,
+                        );
+                    }
                 }
             }
         }
@@ -179,7 +199,7 @@ pub(crate) fn populate_model_geometry_tables(
                     upstream_l + 1,
                     d,
                     num_heads,
-                    qwen35_rmsnorm_1p_scale(norm_src),
+                    effective_rmsnorm_scale(conv, norm_src),
                     w_a_proj,
                     w_b_proj,
                     retention,

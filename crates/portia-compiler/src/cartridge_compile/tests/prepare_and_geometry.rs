@@ -132,12 +132,19 @@ fn qk_resolve_directions_applies_qwen35_weight_offset_and_geometry_orthogonality
     assert!((v_set[0] - 3.0 / 10.0_f64.sqrt()).abs() < 1e-10);
     assert!((v_set[1] - 1.0 / 10.0_f64.sqrt()).abs() < 1e-10);
 
+    let (v_set_direct, _) = spec
+        .resolve_directions_with_convention(d, portia_core::RmsNormWeightConvention::DirectWeight)
+        .unwrap();
+    assert!((v_set_direct[0] - 1.0).abs() < 1e-10);
+    assert!(v_set_direct[1].abs() < 1e-10);
+
     let mut named = BTreeMap::new();
     for (idx, m) in Mode::ALL.into_iter().enumerate() {
         named.insert(m.qwen35_first_token_id().to_string(), unit_vec(d, 4 + idx));
     }
     let sql_emb = vec![unit_vec(d, 2), unit_vec(d, 3)];
     let geom = CompilerWeightGeometrySpec {
+        rmsnorm_convention: Default::default(),
         vocab_top_k_eigvecs: Vec::new(),
         protected_sql_embeddings: sql_emb.clone(),
         norm_weight: vec![0.0; d],

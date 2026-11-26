@@ -182,6 +182,7 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
     let spec = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         activations_safetensors: None,
+        activations_safetensors_sha256: None,
         activations: BTreeMap::from([(layer, activations.clone())]),
         residuals: Some(BTreeMap::from([(layer, activations)])),
         obligations: Some(obligations),
@@ -195,6 +196,7 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
         base_intermediate_size: Some(base_inter),
         widened_slots: Some(32),
         compiler_weight_geometry: Some(CompilerWeightGeometrySpec {
+            rmsnorm_convention: Default::default(),
             vocab_top_k_eigvecs: Vec::new(),
             protected_sql_embeddings: Vec::new(),
             norm_weight: vec![0.0; d],
