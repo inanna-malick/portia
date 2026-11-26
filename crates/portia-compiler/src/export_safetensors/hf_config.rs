@@ -98,10 +98,18 @@ fn model_type_matches_family(model_type: &str, family: &str) -> bool {
             == crate::model_identity::INKLING_2_MINI_MODEL_ID;
     }
     if is_qwen3_dense_model_type(model_type) {
-        return ModelFamily::parse_flexible(family).is_ok_and(|f| f.is_qwen3());
+        return ModelFamily::parse_flexible(family).is_ok_and(|f| f.is_qwen3())
+            || matches!(
+                family.trim().to_ascii_lowercase().as_str(),
+                "custom/qwen3" | "custom/qwen3-base"
+            );
     }
     if is_qwen35_hybrid_model_type(model_type) {
-        return ModelFamily::parse_flexible(family).is_ok_and(|f| f.is_qwen3_5());
+        return ModelFamily::parse_flexible(family).is_ok_and(|f| f.is_qwen3_5())
+            || matches!(
+                family.trim().to_ascii_lowercase().as_str(),
+                "custom/qwen3.5" | "custom/qwen3.5-base"
+            );
     }
     let (nt, nf) = (normalize_identity(model_type), normalize_identity(family));
     nt.is_empty() || nf.is_empty() || nf.contains(&nt) || nt.contains(&nf)
