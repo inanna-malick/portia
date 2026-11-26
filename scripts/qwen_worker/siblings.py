@@ -208,7 +208,9 @@ def _register_site_hook(
 ) -> Any:
     """Attach a forward or pre-forward hook on `layer_mod` according to `hook_point`."""
     if hook_point == LayerHookPoint.PRE_MLP_NORMALIZED.value:
-        norm_mod = layer_mod.post_attention_layernorm
+        norm_mod = getattr(layer_mod, "post_attention_layernorm", None)
+        if norm_mod is None or not hasattr(norm_mod, "register_forward_hook"):
+            raise ValueError("Target layer lacks hookable post_attention_layernorm module")
 
         def _norm_hook(_mod: Any, _inp: Any, out: Any) -> Any:
             t = out[0] if isinstance(out, tuple) else out
@@ -676,12 +678,17 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                 return _transform
 
             cap_sink_a: dict[int, dict[str, torch.Tensor]] = {}
-            h_handle = _register_site_hook(
-                layer_mod, hook_point, _make_stage_a_transform(step_box, basis_k, eff_gamma)
-            )
             cap_handles_a = _register_multi_layer_capture_hooks(
                 layers, capture_layers, capture_residual, cap_sink_a
             )
+            try:
+                h_handle = _register_site_hook(
+                    layer_mod, hook_point, _make_stage_a_transform(step_box, basis_k, eff_gamma)
+                )
+            except BaseException:
+                for ch in cap_handles_a:
+                    ch.remove()
+                raise
             try:
                 with torch.no_grad():
                     out0 = engine.model(
@@ -817,10 +824,15 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                     cap_batch_box.append(t[:, -1, :].detach().float().cpu())
                     return t
 
-                bh = _register_site_hook(layer_mod, hook_point, _batch_read_only)
                 cap_handles_b = _register_multi_layer_capture_hooks(
                     layers, capture_layers, capture_residual, cap_sink_b
                 )
+                try:
+                    bh = _register_site_hook(layer_mod, hook_point, _batch_read_only)
+                except BaseException:
+                    for ch in cap_handles_b:
+                        ch.remove()
+                    raise
                 try:
                     with torch.no_grad():
                         for step_b in range(eff_stage_a_steps, max_new_tokens):
@@ -879,10 +891,15 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                     cap_single_box.append(t[0, -1, :].detach().float().cpu())
                     return t
 
-                sh = _register_site_hook(layer_mod, hook_point, _single_read_only)
                 cap_handles_s = _register_multi_layer_capture_hooks(
                     layers, capture_layers, capture_residual, cap_sink_s
                 )
+                try:
+                    sh = _register_site_hook(layer_mod, hook_point, _single_read_only)
+                except BaseException:
+                    for ch in cap_handles_s:
+                        ch.remove()
+                    raise
                 try:
                     with torch.no_grad():
                         for idx in surviving:
@@ -936,10 +953,15 @@ def generate_deflated_siblings_qwen(engine: Any, req: dict[str, Any]) -> dict[st
                 eos_box.append(t[0, -1, :].detach().float().cpu())
                 return t
 
-            eh = _register_site_hook(layer_mod, hook_point, _eos_read_only)
             cap_handles_eos = _register_multi_layer_capture_hooks(
                 layers, capture_layers, capture_residual, cap_sink_eos
             )
+            try:
+                eh = _register_site_hook(layer_mod, hook_point, _eos_read_only)
+            except BaseException:
+                for ch in cap_handles_eos:
+                    ch.remove()
+                raise
             try:
                 with torch.no_grad():
                     for idx in range(total_lanes):
