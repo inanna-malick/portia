@@ -31,6 +31,27 @@ pub enum ShamC1PlacementSpec {
         is_qwen3_vocab: bool,
         touched_vocab_ids: Vec<u32>,
     },
+    /// Native-width slot replacement `sham_c1` taking real active deltas (`ΔW_active = W_active - W_0`)
+    /// and base rows (`W_0`), emitting `W_0 + ΔW_sham` with `||ΔW_sham||_2 == ||ΔW_active||_2`
+    /// and genuine `|cos(ΔW_sham, ΔW_active)| <= 1e-6`.
+    NativeSlotReplaceActiveDeltas {
+        layer_idx: usize,
+        slot_indices: Vec<usize>,
+        base_gate_rows: Vec<Vec<f64>>,
+        base_up_rows: Vec<Vec<f64>>,
+        base_down_cols: Vec<Vec<f64>>,
+        active_gate_deltas: Vec<Vec<f64>>,
+        active_up_deltas: Vec<Vec<f64>>,
+        active_down_deltas: Vec<Vec<f64>>,
+        hidden_dim: usize,
+    },
+    /// Subspace-protected 2D dense or vocabulary `sham_c1` taking the real `[rows, cols]` active
+    /// delta matrix `ΔW_active` and enforcing `|cos(ΔW_sham, ΔW_active)| <= 1e-6`.
+    ProtectedDenseOrVocabActiveDeltas {
+        active_delta_rows: Vec<Vec<f64>>,
+        is_qwen3_vocab: bool,
+        touched_vocab_ids: Vec<u32>,
+    },
 }
 
 /// Receipt proving norm-matching and orthogonality to the active direction & protected subspace.
@@ -76,16 +97,18 @@ fn sample_sham_vec(
     q_protected: Option<&OrthonormalSubspace>,
 ) -> Result<Vec<f64>, V2CompilerError> {
     let active_free_hat = active_vec.and_then(|act| {
-        let free = match q_protected {
-            Some(q) => q.project_out(act),
-            None => act.to_vec(),
-        };
+        let mut free = act.to_vec();
+        if let Some(q) = q_protected {
+            for _ in 0..2 {
+                free = q.project_out(&free);
+            }
+        }
         normalize_unit_vec(&free)
     });
 
     for _attempt in 0..24 {
         let mut cand = rng.randn_vec(d);
-        for _pass in 0..2 {
+        for _pass in 0..3 {
             if let Some(q) = q_protected {
                 cand = q.project_out(&cand);
             }
@@ -98,6 +121,12 @@ fn sample_sham_vec(
         }
         if let Some(q) = q_protected {
             cand = q.project_out(&cand);
+        }
+        if let Some(ref ah) = active_free_hat {
+            let alpha = dot_f64(&cand, ah);
+            for (ci, &ai) in cand.iter_mut().zip(ah.iter()) {
+                *ci -= alpha * ai;
+            }
         }
         if let Some(unit) = normalize_unit_vec(&cand) {
             if target_norm <= 0.0 {
@@ -472,6 +501,368 @@ fn sham_dense_vocab(
     ))
 }
 
+/// Maximum permitted `|cos(ΔW_sham, ΔW_active)|` on active-delta `sham_c1` controls.
+pub const MAX_SHAM_ACTIVE_COSINE_TOL: f64 = 1e-6;
+
+struct NativeActiveDeltaSpecRef<'a> {
+    layer_idx: usize,
+    slot_indices: &'a [usize],
+    base_gate_rows: &'a [Vec<f64>],
+    base_up_rows: &'a [Vec<f64>],
+    base_down_cols: &'a [Vec<f64>],
+    active_gate_deltas: &'a [Vec<f64>],
+    active_up_deltas: &'a [Vec<f64>],
+    active_down_deltas: &'a [Vec<f64>],
+    hidden_dim: usize,
+}
+
+fn validate_vec_table(
+    context: &'static str,
+    label: &str,
+    rows: &[Vec<f64>],
+    expected_rows: usize,
+    expected_cols: usize,
+) -> Result<(), V2CompilerError> {
+    if rows.len() != expected_rows {
+        return Err(V2CompilerError::InvalidConfig {
+            context,
+            reason: format!("{label} length ({}) != expected ({expected_rows})", rows.len()),
+        });
+    }
+    for row in rows {
+        if row.len() != expected_cols {
+            return Err(V2CompilerError::DimensionMismatch {
+                context,
+                expected: expected_cols,
+                actual: row.len(),
+            });
+        }
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err(V2CompilerError::NonFiniteValue { context });
+        }
+    }
+    Ok(())
+}
+
+fn sham_native_active_deltas(
+    native: &NativeActiveDeltaSpecRef<'_>,
+    q_protected: Option<&OrthonormalSubspace>,
+    seed: u64,
+) -> Result<(Option<WireCartridgeManifestJson>, Vec<f64>, ShamC1ControlReceipt), V2CompilerError> {
+    const CTX: &str = "compile_placement_matched_sham_c1(NativeSlotReplaceActiveDeltas)";
+    let k = native.slot_indices.len();
+    let d = native.hidden_dim;
+    if k == 0 || d == 0 {
+        return Err(V2CompilerError::EmptyMatrix {
+            context: CTX,
+            nrows: k,
+            ncols: d,
+        });
+    }
+    let mut seen_slots = std::collections::BTreeSet::new();
+    for &s in native.slot_indices {
+        if !seen_slots.insert(s) {
+            return Err(V2CompilerError::InvalidConfig {
+                context: CTX,
+                reason: format!(
+                    "duplicate slot index {s} in NativeSlotReplaceActiveDeltas at layer {}",
+                    native.layer_idx
+                ),
+            });
+        }
+    }
+    for (rows, label) in [
+        (native.base_gate_rows, "base_gate_rows"),
+        (native.base_up_rows, "base_up_rows"),
+        (native.base_down_cols, "base_down_cols"),
+        (native.active_gate_deltas, "active_gate_deltas"),
+        (native.active_up_deltas, "active_up_deltas"),
+        (native.active_down_deltas, "active_down_deltas"),
+    ] {
+        validate_vec_table(CTX, label, rows, k, d)?;
+    }
+    validate_q_protected_dim(CTX, d, q_protected)?;
+
+    let mixed_seed = seed ^ (native.layer_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut rng = SplitMix64::new(mixed_seed);
+    let mut flat_w_sham = Vec::with_capacity(3 * k * d);
+    let mut target_sq = 0.0_f64;
+    let mut emitted_delta_sq = 0.0_f64;
+    let mut global_dot_active = 0.0_f64;
+    let mut max_cos = 0.0_f64;
+    let mut leak_sq = 0.0_f64;
+
+    for i in 0..k {
+        let _slot_salt = rng.next_u64() ^ (native.slot_indices[i] as u64);
+        for (base_v, act_delta_v) in [
+            (&native.base_gate_rows[i], &native.active_gate_deltas[i]),
+            (&native.base_up_rows[i], &native.active_up_deltas[i]),
+            (&native.base_down_cols[i], &native.active_down_deltas[i]),
+        ] {
+            let act_norm = l2_norm(act_delta_v);
+            let sham_delta_v =
+                sample_sham_vec(CTX, &mut rng, d, act_norm, Some(act_delta_v), q_protected)?;
+            let emit_norm = l2_norm(&sham_delta_v);
+            target_sq += act_norm * act_norm;
+            emitted_delta_sq += emit_norm * emit_norm;
+            let dot_v = dot_f64(act_delta_v, &sham_delta_v);
+            global_dot_active += dot_v;
+            if act_norm > 1e-12 && emit_norm > 1e-12 {
+                let cos_v = (dot_v / (act_norm * emit_norm)).abs();
+                max_cos = max_cos.max(cos_v);
+            }
+            if let Some(q) = q_protected {
+                let lk = q.leakage_norm(&sham_delta_v);
+                leak_sq += lk * lk;
+            }
+            for (&w0, &dw) in base_v.iter().zip(sham_delta_v.iter()) {
+                flat_w_sham.push(w0 + dw);
+            }
+        }
+    }
+
+    let target_frob = target_sq.sqrt();
+    let emitted_frob = emitted_delta_sq.sqrt();
+    if target_frob > 1e-12 && emitted_frob > 1e-12 {
+        let global_cos = (global_dot_active / (target_frob * emitted_frob)).abs();
+        max_cos = max_cos.max(global_cos);
+    }
+    if max_cos > MAX_SHAM_ACTIVE_COSINE_TOL {
+        return Err(V2CompilerError::DegenerateProjectedTarget {
+            rule: format!("{CTX}: |cos|={max_cos:.3e} > {MAX_SHAM_ACTIVE_COSINE_TOL:.1e}"),
+            norm: max_cos,
+        });
+    }
+
+    Ok((
+        None,
+        flat_w_sham,
+        ShamC1ControlReceipt {
+            seed,
+            placement_kind: "native_slot_replace".to_string(),
+            target_frobenius_norm: target_frob,
+            emitted_frobenius_norm: emitted_frob,
+            max_cosine_with_active: max_cos,
+            protected_subspace_leak_l2: leak_sq.sqrt(),
+        },
+    ))
+}
+
+fn validate_qwen3_vocab_ids(
+    context: &'static str,
+    is_qwen3_vocab: bool,
+    touched_vocab_ids: &[u32],
+) -> Result<(), V2CompilerError> {
+    if is_qwen3_vocab {
+        for &tok_id in touched_vocab_ids {
+            if is_qwen3_protected_fim_token(tok_id) {
+                return Err(V2CompilerError::InvalidConfig {
+                    context,
+                    reason: format!(
+                        "Qwen3 protected FIM token ID {tok_id} (151659..=151664) is forbidden in sham_c1"
+                    ),
+                });
+            }
+            if (tok_id as usize) >= QWEN3_VOCAB_SIZE {
+                return Err(V2CompilerError::InvalidConfig {
+                    context,
+                    reason: format!(
+                        "Qwen3 vocab token ID {tok_id} out of range [0, {QWEN3_VOCAB_SIZE})"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sham_dense_vocab_active_deltas(
+    active_delta_rows: &[Vec<f64>],
+    is_qwen3_vocab: bool,
+    touched_vocab_ids: &[u32],
+    q_protected: Option<&OrthonormalSubspace>,
+    seed: u64,
+) -> Result<(Option<WireCartridgeManifestJson>, Vec<f64>, ShamC1ControlReceipt), V2CompilerError> {
+    const CTX: &str = "compile_placement_matched_sham_c1(ProtectedDenseOrVocabActiveDeltas)";
+    let rows = active_delta_rows.len();
+    let cols = active_delta_rows.first().map_or(0, Vec::len);
+    if rows == 0 || cols == 0 {
+        return Err(V2CompilerError::EmptyMatrix {
+            context: CTX,
+            nrows: rows,
+            ncols: cols,
+        });
+    }
+    validate_vec_table(CTX, "active_delta_rows", active_delta_rows, rows, cols)?;
+    validate_qwen3_vocab_ids(CTX, is_qwen3_vocab, touched_vocab_ids)?;
+    validate_q_protected_dim(CTX, cols, q_protected)?;
+
+    let total_len = rows
+        .checked_mul(cols)
+        .ok_or_else(|| V2CompilerError::InvalidConfig {
+            context: CTX,
+            reason: "rows * cols overflow".to_string(),
+        })?;
+
+    let mut act_flat = Vec::with_capacity(total_len);
+    let mut act_free_flat = Vec::with_capacity(total_len);
+    for row in active_delta_rows {
+        act_flat.extend_from_slice(row);
+        let mut free_r = row.clone();
+        if let Some(q) = q_protected {
+            for _ in 0..2 {
+                free_r = q.project_out(&free_r);
+            }
+        }
+        act_free_flat.extend_from_slice(&free_r);
+    }
+    let target_frob = l2_norm(&act_flat);
+    let act_free_hat = normalize_unit_vec(&act_free_flat);
+
+    let mut rng = SplitMix64::new(seed);
+    let mut chosen_flat: Option<Vec<f64>> = None;
+    for _attempt in 0..24 {
+        let mut cand_flat = Vec::with_capacity(total_len);
+        for _r in 0..rows {
+            cand_flat.extend_from_slice(&rng.randn_vec(cols));
+        }
+        for _pass in 0..3 {
+            if let Some(q) = q_protected {
+                for r in 0..rows {
+                    let proj = q.project_out(&cand_flat[r * cols..(r + 1) * cols]);
+                    cand_flat[r * cols..(r + 1) * cols].copy_from_slice(&proj);
+                }
+            }
+            if let Some(ref ah) = act_free_hat {
+                let alpha = dot_f64(&cand_flat, ah);
+                for (ci, &ai) in cand_flat.iter_mut().zip(ah.iter()) {
+                    *ci -= alpha * ai;
+                }
+            }
+        }
+        if let Some(q) = q_protected {
+            for r in 0..rows {
+                let proj = q.project_out(&cand_flat[r * cols..(r + 1) * cols]);
+                cand_flat[r * cols..(r + 1) * cols].copy_from_slice(&proj);
+            }
+        }
+        if let Some(ref ah) = act_free_hat {
+            let alpha = dot_f64(&cand_flat, ah);
+            for (ci, &ai) in cand_flat.iter_mut().zip(ah.iter()) {
+                *ci -= alpha * ai;
+            }
+        }
+
+        let raw_frob = l2_norm(&cand_flat);
+        if raw_frob > 1e-12 {
+            if target_frob <= 0.0 {
+                cand_flat.fill(0.0);
+            } else {
+                let scale = target_frob / raw_frob;
+                for v in &mut cand_flat {
+                    *v *= scale;
+                }
+            }
+            chosen_flat = Some(cand_flat);
+            break;
+        }
+    }
+
+    let flat = chosen_flat.ok_or_else(|| V2CompilerError::DegenerateProjectedTarget {
+        rule: CTX.to_string(),
+        norm: 0.0,
+    })?;
+
+    let mut leak_sq = 0.0_f64;
+    if let Some(q) = q_protected {
+        for r in 0..rows {
+            let lk = q.leakage_norm(&flat[r * cols..(r + 1) * cols]);
+            leak_sq += lk * lk;
+        }
+    }
+    let emitted_frob = l2_norm(&flat);
+    let max_cos = if target_frob > 1e-12 && emitted_frob > 1e-12 {
+        (dot_f64(&act_flat, &flat) / (target_frob * emitted_frob)).abs()
+    } else {
+        0.0
+    };
+    if max_cos > MAX_SHAM_ACTIVE_COSINE_TOL {
+        return Err(V2CompilerError::DegenerateProjectedTarget {
+            rule: format!("{CTX}: |cos|={max_cos:.3e} > {MAX_SHAM_ACTIVE_COSINE_TOL:.1e}"),
+            norm: max_cos,
+        });
+    }
+
+    Ok((
+        None,
+        flat,
+        ShamC1ControlReceipt {
+            seed,
+            placement_kind: "protected_dense_or_vocab".to_string(),
+            target_frobenius_norm: target_frob,
+            emitted_frobenius_norm: emitted_frob,
+            max_cosine_with_active: max_cos,
+            protected_subspace_leak_l2: leak_sq.sqrt(),
+        },
+    ))
+}
+
+/// Compile a native-slot replacement `sham_c1` (`W_sham = W_0 + ΔW_sham`) directly into a
+/// [`safetensors_surgeon::LayerNativeMlpReplaceSpec`] (`[k, d]` `gate_rows`/`up_rows`, `[d, k]` `down_cols`).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_native_slot_sham_replace_spec(
+    layer_idx: usize,
+    slot_indices: &[usize],
+    base_gate_rows: &[Vec<f64>],
+    base_up_rows: &[Vec<f64>],
+    base_down_cols: &[Vec<f64>],
+    active_gate_deltas: &[Vec<f64>],
+    active_up_deltas: &[Vec<f64>],
+    active_down_deltas: &[Vec<f64>],
+    hidden_dim: usize,
+    q_protected: Option<&OrthonormalSubspace>,
+    seed: u64,
+) -> Result<(safetensors_surgeon::LayerNativeMlpReplaceSpec, ShamC1ControlReceipt), V2CompilerError> {
+    let (_, flat, receipt) = sham_native_active_deltas(
+        &NativeActiveDeltaSpecRef {
+            layer_idx,
+            slot_indices,
+            base_gate_rows,
+            base_up_rows,
+            base_down_cols,
+            active_gate_deltas,
+            active_up_deltas,
+            active_down_deltas,
+            hidden_dim,
+        },
+        q_protected,
+        seed,
+    )?;
+    let k = slot_indices.len();
+    let d = hidden_dim;
+    let mut gate_rows = vec![0.0_f32; k * d];
+    let mut up_rows = vec![0.0_f32; k * d];
+    let mut down_cols = vec![0.0_f32; d * k];
+    for s in 0..k {
+        let base = s * 3 * d;
+        for c in 0..d {
+            gate_rows[s * d + c] = flat[base + c] as f32;
+            up_rows[s * d + c] = flat[base + d + c] as f32;
+            down_cols[c * k + s] = flat[base + 2 * d + c] as f32;
+        }
+    }
+    Ok((
+        safetensors_surgeon::LayerNativeMlpReplaceSpec {
+            layer_index: layer_idx,
+            slot_indices: slot_indices.to_vec(),
+            gate_rows,
+            up_rows,
+            down_cols,
+        },
+        receipt,
+    ))
+}
+
 /// Compile a deterministic, placement-matched `sham_c1` control orthogonal to `q_protected`
 /// (and forbidding Qwen3 FIM token IDs `151659..=151664` on vocabulary shams).
 pub fn compile_placement_matched_sham_c1(
@@ -512,6 +903,42 @@ pub fn compile_placement_matched_sham_c1(
             *rows,
             *cols,
             *frobenius_norm,
+            *is_qwen3_vocab,
+            touched_vocab_ids,
+            q_protected,
+            seed,
+        ),
+        ShamC1PlacementSpec::NativeSlotReplaceActiveDeltas {
+            layer_idx,
+            slot_indices,
+            base_gate_rows,
+            base_up_rows,
+            base_down_cols,
+            active_gate_deltas,
+            active_up_deltas,
+            active_down_deltas,
+            hidden_dim,
+        } => sham_native_active_deltas(
+            &NativeActiveDeltaSpecRef {
+                layer_idx: *layer_idx,
+                slot_indices,
+                base_gate_rows,
+                base_up_rows,
+                base_down_cols,
+                active_gate_deltas,
+                active_up_deltas,
+                active_down_deltas,
+                hidden_dim: *hidden_dim,
+            },
+            q_protected,
+            seed,
+        ),
+        ShamC1PlacementSpec::ProtectedDenseOrVocabActiveDeltas {
+            active_delta_rows,
+            is_qwen3_vocab,
+            touched_vocab_ids,
+        } => sham_dense_vocab_active_deltas(
+            active_delta_rows,
             *is_qwen3_vocab,
             touched_vocab_ids,
             q_protected,
@@ -610,5 +1037,100 @@ mod tests {
             7,
         );
         assert!(fim_err.is_err());
+    }
+
+    #[test]
+    fn active_delta_sham_c1_preserves_w0_offset_and_enforces_true_cosine_bound() {
+        let d = 8;
+        let prot_mat = StateMatrix::try_new(
+            "prot",
+            2,
+            d,
+            vec![
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+        )
+        .unwrap();
+        let q_prot =
+            OrthonormalSubspace::from_row_space_svd("q_prot", &prot_mat, 1e-6, 2).unwrap();
+
+        let base_g = vec![vec![10.0, -5.0, 1.0, 2.0, 0.5, -0.5, 0.25, 0.75]];
+        let base_u = vec![vec![-3.0, 4.0, 0.2, -0.4, 1.2, 0.8, -0.6, 0.1]];
+        let base_d = vec![vec![2.0, 1.0, -0.5, 0.3, 0.0, 0.4, -0.2, 0.9]];
+        let act_dg = vec![vec![0.0, 0.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0]];
+        let act_du = vec![vec![0.0, 0.0, 0.0, 0.0, 2.0, -1.5, 0.0, 0.0]];
+        let act_dd = vec![vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.2, -1.6]];
+
+        let (_, w_sham_flat, rcpt) = compile_placement_matched_sham_c1(
+            &ShamC1PlacementSpec::NativeSlotReplaceActiveDeltas {
+                layer_idx: 14,
+                slot_indices: vec![3],
+                base_gate_rows: base_g.clone(),
+                base_up_rows: base_u.clone(),
+                base_down_cols: base_d.clone(),
+                active_gate_deltas: act_dg.clone(),
+                active_up_deltas: act_du.clone(),
+                active_down_deltas: act_dd.clone(),
+                hidden_dim: d,
+            },
+            Some(&q_prot),
+            12345,
+        )
+        .unwrap();
+
+        // Subtract W_0 from emitted W_sham to verify W_sham = W_0 + dW_sham:
+        let sham_dg: Vec<f64> = w_sham_flat[0..d]
+            .iter()
+            .zip(&base_g[0])
+            .map(|(ws, w0)| ws - w0)
+            .collect();
+        let sham_du: Vec<f64> = w_sham_flat[d..2 * d]
+            .iter()
+            .zip(&base_u[0])
+            .map(|(ws, w0)| ws - w0)
+            .collect();
+        let sham_dd: Vec<f64> = w_sham_flat[2 * d..3 * d]
+            .iter()
+            .zip(&base_d[0])
+            .map(|(ws, w0)| ws - w0)
+            .collect();
+
+        // W_0 coords [0, 1] are preserved intact because dW_sham is in ker(q_prot)!
+        assert!((w_sham_flat[0] - base_g[0][0]).abs() < 1e-12);
+        assert!((w_sham_flat[1] - base_g[0][1]).abs() < 1e-12);
+        assert!((l2_norm(&sham_dg) - l2_norm(&act_dg[0])).abs() < 1e-12);
+        assert!((l2_norm(&sham_du) - l2_norm(&act_du[0])).abs() < 1e-12);
+        assert!((l2_norm(&sham_dd) - l2_norm(&act_dd[0])).abs() < 1e-12);
+        let cos_g = (dot_f64(&sham_dg, &act_dg[0]) / (l2_norm(&sham_dg) * l2_norm(&act_dg[0]))).abs();
+        let cos_u = (dot_f64(&sham_du, &act_du[0]) / (l2_norm(&sham_du) * l2_norm(&act_du[0]))).abs();
+        let cos_d = (dot_f64(&sham_dd, &act_dd[0]) / (l2_norm(&sham_dd) * l2_norm(&act_dd[0]))).abs();
+        assert!(cos_g <= 1e-6 && cos_u <= 1e-6 && cos_d <= 1e-6);
+        assert!(rcpt.max_cosine_with_active <= 1e-6);
+        assert!(rcpt.protected_subspace_leak_l2 <= 1e-12);
+
+        // Dense/vocab active deltas enforce |cos| <= 1e-6 and block Qwen3 FIM IDs:
+        let dense_act = vec![
+            vec![0.0, 0.0, 2.0, -1.0, 0.5, 0.0, 1.0, -0.5],
+            vec![0.0, 0.0, -1.0, 3.0, 0.0, 2.0, -0.5, 1.5],
+        ];
+        let (_, dense_sham, dense_rcpt) = compile_placement_matched_sham_c1(
+            &ShamC1PlacementSpec::ProtectedDenseOrVocabActiveDeltas {
+                active_delta_rows: dense_act.clone(),
+                is_qwen3_vocab: true,
+                touched_vocab_ids: vec![151_657, 151_665],
+            },
+            Some(&q_prot),
+            77,
+        )
+        .unwrap();
+        let dense_act_flat: Vec<f64> = dense_act.iter().flatten().copied().collect();
+        let true_cos = (dot_f64(&dense_act_flat, &dense_sham)
+            / (l2_norm(&dense_act_flat) * l2_norm(&dense_sham)))
+        .abs();
+        assert!((dense_rcpt.emitted_frobenius_norm - l2_norm(&dense_act_flat)).abs() < 1e-12);
+        assert!((dense_rcpt.max_cosine_with_active - true_cos).abs() < 1e-15);
+        assert!(dense_rcpt.max_cosine_with_active <= 1e-6);
+        assert!(dense_rcpt.protected_subspace_leak_l2 <= 1e-12);
     }
 }
