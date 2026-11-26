@@ -147,6 +147,7 @@ pub(crate) fn compile_coalesced_group(
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
     bus_codebooks: &BTreeMap<NonZeroU64, PrebuiltBusCodebook>,
+    build_concolic_lenses: bool,
 ) -> Result<CompiledGroupArtifact, V2CompilerError> {
     let host_layer = LayerIndex::new(group.host_mlp_layer);
     let cap = registry.resolve(group.trigger, host_layer)?;
@@ -326,14 +327,18 @@ pub(crate) fn compile_coalesced_group(
         max_neg_leak_l2 = max_neg_leak_l2.max(l2_norm(&delta));
     }
 
-    let lens = ConcolicDiodeLens::build(
-        group.group_label.clone(),
-        group.host_mlp_layer,
-        &compiled_slots[0].w_gate,
-        geom.w_u_top_basis.as_ref(),
-        &cap.on_cursor_pre_mlp,
-        4,
-    )?;
+    let lens = if build_concolic_lenses {
+        Some(ConcolicDiodeLens::build(
+            group.group_label.clone(),
+            group.host_mlp_layer,
+            &compiled_slots[0].w_gate,
+            geom.w_u_top_basis.as_ref(),
+            &cap.on_cursor_pre_mlp,
+            4,
+        )?)
+    } else {
+        None
+    };
     let entry =
         WireSlotEntryJson::from_contiguous_slots(&compiled_slots, geom.base_intermediate_size)?;
 
@@ -344,7 +349,7 @@ pub(crate) fn compile_coalesced_group(
         mount_policy: group.mount_policy,
         host_mlp_layer: group.host_mlp_layer,
         mode_grammar_entries,
-        lens: Some(lens),
+        lens,
         entry: Some(entry),
         pos_checked: cap.on_cursor_pre_mlp.nrows(),
         neg_checked: merged_off.nrows(),

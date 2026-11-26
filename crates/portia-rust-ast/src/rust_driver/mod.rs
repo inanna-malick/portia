@@ -5,13 +5,12 @@
 
 use crate::rust_ast_lens::scenario::AnsweredAffordance;
 mod domain_env;
+#[cfg(test)]
 mod hylo_fanout;
 mod turn_exec;
 
 #[cfg(test)]
 mod tests;
-
-pub use hylo_fanout::{HyloFanoutExecutionReceipt, HyloLeafExecutionRecord};
 
 use anyhow::{bail, Context, Result};
 use portia_core::WriteConfirmState;

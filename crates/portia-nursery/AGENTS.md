@@ -16,7 +16,7 @@ All SQL world generation, counterfactual calibration (`--oracle-capture-out`), m
   - `roguelite_lattice/` — 5-primary-dimension + 4-sub-axis (`needle_depth`, `collision_locus`, `deprecated_decoy_columns`, `fk_chain_depth`) stress lattice and Pareto antichain shrinkers:
     - `model/` (`mod.rs`, `dimensions.rs`, `stress_vector.rs`): `RogueliteStressVector`, `dominates`, and `BiasedScaleBand`.
     - `sampling/` (`mod.rs`, `swarm.rs`, `isomorphisms.rs`, `value_tree.rs`, `proptest_support.rs`): `generate_identifier_swarm`, `PrimaryKeyIsomorphism`, `lo_bound = baseline.min(initial)` `RogueliteValueTree`, and `roguelite_stress_vector_strategy`.
-    - `shrinking/` (`mod.rs`, `hylo_shrinker.rs`, `cliff_sweep.rs`): `shrink_failure_antichain` and `find_exact_wipeout_cliff`.
+    - Test-only `shrinking/` (`mod.rs`, `hylo_shrinker.rs`, `cliff_sweep.rs`): `shrink_failure_antichain` and `find_exact_wipeout_cliff`.
 - `src/procedural_sql/` (`5` `.rs` files + `lexicon/`, `schema/`, `roguelite_deck/`, `tasks/`, `task_sql/`, `tree/`, `oracle/`):
   - `mod.rs` & `prompts.rs`: Public re-exports, weighted `proptest` strategies, `EnglishPromptOpening` (`9` openings), `SubagentBriefStyle` (`DirectDirective`, `StructuredSpec`, `PlannerStepHandoff`, `StatefulContinuation`), `AbstainReason`, 4-variant native chitchat greetings, channel-aware operator `Revise` / cluster-clarification formatters, and localized 8-language ChatML formatters.
   - `prompt_contract.rs`: `PromptContract`, `TargetCardinality`, `RequiredIdent`, `SqlLiteralToken`, `ColleagueInterruptSpec`, and script-aware `SqlPromptLexemeScanner`.

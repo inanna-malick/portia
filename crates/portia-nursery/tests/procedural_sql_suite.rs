@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
-use portia_core::domain::{BiasedScaleBand, CollisionLocus, CombatStrategyClass, NeedleDepth};
+use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
 use portia_core::{GrammarCartridgeSpec, Mode, TableSchema};
 use portia_nursery::procedural_sql::{
     arb_actor_traits_for_session, arb_eval_encounter, arb_eval_language,
@@ -21,18 +21,18 @@ use portia_nursery::procedural_sql::{
     arb_persona_card, arb_procedural_sql_world, arb_scenario_branch_tree, arb_schema_archetype,
     arb_turn_hazards,
     build_act_eval_suite, calibration_corpus,
-    build_eval_tree_from_stress_vector, build_three_act_eval_portfolio, domains_for_archetype,
-    evaluate_node_submission, execute_sqlite_statement, find_exact_wipeout_cliff,
+    build_three_act_eval_portfolio, domains_for_archetype,
+    evaluate_node_submission, execute_sqlite_statement,
     parse_scale_band_flexible, qi, query_sqlite_relation, reference_submission_from_node,
     replay_lineage_on_live_driver, seeded_test_runner,
-    shrink_failure_antichain, FailureOrder, StressCase, stratified_world_spec_for_band,
+    stratified_world_spec_for_band,
     synthesize_node_plan, write_node_pre_state_sqlite_file, AbstainTrapKind, ActorChannelCard,
     BranchNodeCoord, BranchStance, BranchTaskKind, BranchTreeConfig, ClarifyAskKind,
     DiagnosticReadStyle,
     DmlOperationKind, EnglishPromptOpening, EpistemicRuleTag, FloorRelic, ModifierCard,
     NodeOracleSpec, NodeStateTransition, NodeSubmission, NodeWorldState, NurseryAct,
     ObservedTurnStep, PersonaCard, PkStorageKind, PrimaryKeyIsomorphism, ProceduralSqlWorld,
-    ProceduralWorldSpec, QuotingStyle, ReadSelectShape, RelationalTopology, RogueliteDimension,
+    ProceduralWorldSpec, QuotingStyle, ReadSelectShape, RelationalTopology,
     RogueliteStressVector, ScenarioBranchNode, ScenarioBranchTree, ScenarioLanguage,
     ScenarioOutcomeStatus, SchemaArchetype, SchemaVisibility, SelfRepairKind, SessionAccessMode,
     SessionEnvelope, SqlPromptLexemeScanner, StepHarvestRole, TargetCardinality, TurnHazardCard,
@@ -961,7 +961,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
 }
 
 #[test]
-fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_and_hylo_shrinker_verify() {
+fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_verify() {
     // 1. Scale bands (`SweetSpot`, `DeepDungeon`, `BossFloor`) & flexible CLI parser.
     assert_eq!(
         parse_scale_band_flexible("sweet-spot"),
@@ -1119,51 +1119,6 @@ fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_and_hylo_
             .is_accepted());
     }
 
-    // 4. Hylomorphic multi-axis shrinker & exact wipeout cliff finder bridged onto ScenarioBranchTree.
-    let mut failing_sv = RogueliteStressVector::sweet_spot_baseline();
-    failing_sv.row_haystack_size = 45;
-    failing_sv.column_width_arity = 24;
-    failing_sv.schema_graph_topology = 9;
-    failing_sv.fk_chain_depth = 2;
-    let shrink_receipt = shrink_failure_antichain(StressCase { stress: failing_sv, modifiers: Default::default() }, FailureOrder::UpwardClosed, |case| {
-        let sv = &case.stress;
-        let tree = build_eval_tree_from_stress_vector(
-            WorldPartition::HeldOutEval,
-            0,
-            *sv,
-            0x51AA_2026,
-            2,
-            1,
-            2,
-            false,
-        );
-        tree.world.spec.columns_per_table >= 14 && tree.world.spec.table_count >= 5
-    });
-    assert_eq!(shrink_receipt[0].failing.stress.column_width_arity, 14);
-    assert_eq!(shrink_receipt[0].failing.stress.schema_graph_topology, 5);
-    assert_eq!(shrink_receipt[0].passing_lower_covers.len(), 2);
-
-    let cliff_receipt = find_exact_wipeout_cliff(
-        &RogueliteStressVector::sweet_spot_baseline(),
-        RogueliteDimension::RowHaystackSize,
-        CombatStrategyClass::FinesseSurgical,
-        |sv| {
-            let tree = build_eval_tree_from_stress_vector(
-                WorldPartition::HeldOutEval,
-                1,
-                *sv,
-                0xC1FF_2026,
-                1,
-                1,
-                1,
-                false,
-            );
-            tree.world.spec.haystack_row_count <= 30
-        },
-    );
-    assert!(cliff_receipt.is_exact_unit_cliff());
-    assert_eq!(cliff_receipt.max_passing_value, Some(30));
-    assert_eq!(cliff_receipt.min_failing_value, Some(31));
 }
 
 #[test]

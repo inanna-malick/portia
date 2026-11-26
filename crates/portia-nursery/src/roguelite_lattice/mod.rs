@@ -3,7 +3,8 @@
 
 pub mod model;
 pub mod sampling;
-pub mod shrinking;
+#[cfg(test)]
+mod shrinking;
 
 #[cfg(test)]
 mod tests;
@@ -27,10 +28,12 @@ pub use sampling::proptest_support::{
 };
 pub use sampling::swarm::{char_hamming_distance, generate_identifier_swarm, IdentifierSwarm};
 pub use sampling::value_tree::{sample_biased_roguelite_stress_vector, RogueliteValueTree};
+#[cfg(test)]
 pub use shrinking::cliff_sweep::{
     find_exact_wipeout_cliff, find_multi_axis_ray_wipeout_cliff, interpolate_stress_ray,
     log_spaced_cliff_ladder, MultiAxisRayCliffReceipt, WipeoutCliffReceipt,
 };
+#[cfg(test)]
 pub use shrinking::hylo_shrinker::{
     shrink_failure_antichain, FailureOrder, MinimalFailure, StressCase,
 };
