@@ -2040,11 +2040,22 @@ fn find_conclusion_anchor(unwrapped: &str) -> Option<(&str, bool)> {
 }
 
 fn split_clause_after_last_equals(clause: &str) -> Option<&str> {
-    let bytes = clause.as_bytes();
+    let inner = unwrap_outer_matched_parens(clause);
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
     let mut last_eq = None;
     for (i, &b) in bytes.iter().enumerate() {
-        if b != b'=' {
-            continue;
+        match b {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                continue;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            b'=' if depth == 0 => {}
+            _ => continue,
         }
         let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
         let next = bytes.get(i + 1).copied();
@@ -2053,7 +2064,28 @@ fn split_clause_after_last_equals(clause: &str) -> Option<&str> {
         }
         last_eq = Some(i + 1);
     }
-    last_eq.map(|idx| &clause[idx..])
+    last_eq.map(|idx| &inner[idx..])
+}
+
+fn strip_inline_parenthetical_groups(span: &str) -> String {
+    let mut out = String::with_capacity(span.len());
+    let mut depth = 0usize;
+    for ch in span.chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    out.push(' ');
+                } else {
+                    out.push(ch);
+                }
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
 }
 
 const CONTRAST_PIVOTS: &[&[u8]] = &[b"but", b"rather", b"instead"];
@@ -2164,13 +2196,28 @@ fn is_semicolon_contrast_bridge(text: &str, clause_start: usize, semi_idx: usize
         .any(|kw| find_word_outside_parens(rb, kw, 0).is_some())
 }
 
+fn is_newline_contrast_bridge(text: &str, clause_start: usize, nl_idx: usize) -> bool {
+    let lhs = unwrap_outer_matched_parens(&text[clause_start..nl_idx]).to_ascii_lowercase();
+    if find_word_outside_parens(lhs.as_bytes(), b"not", 0).is_none() {
+        return false;
+    }
+    let rhs_trim = text[nl_idx + 1..]
+        .trim_start_matches(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';' | '-'));
+    let rhs_lower = rhs_trim.to_ascii_lowercase();
+    let rb = rhs_lower.as_bytes();
+    CONTRAST_PIVOTS.iter().any(|kw| {
+        rb.starts_with(kw) && (rb.len() == kw.len() || !is_ident_byte(rb[kw.len()]))
+    })
+}
+
 fn split_sentences_preserving_decimals(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         let is_sep = match b {
-            b'\n' | b'!' | b'?' => true,
+            b'\n' => !is_newline_contrast_bridge(text, start, i),
+            b'!' | b'?' => true,
             b';' => !is_semicolon_contrast_bridge(text, start, i),
             b'.' => is_sentence_dot(bytes, i),
             _ => false,
@@ -2275,6 +2322,7 @@ fn committed_rational_in_clause(clause: &str, pick_first: bool) -> Option<Ration
     if is_placeholder_or_empty_tail(scope) {
         return None;
     }
+    let stripped_rhs;
     if let Some(rhs) = split_clause_after_last_equals(scope) {
         let rhs_scope = if pick_first {
             narrow_after_negated_contrast_pivot(rhs)
@@ -2284,12 +2332,24 @@ fn committed_rational_in_clause(clause: &str, pick_first: bool) -> Option<Ration
         if is_placeholder_or_empty_tail(rhs_scope) {
             return None;
         }
-        let rhs_nums = parse_standalone_rationals(rhs_scope);
-        if let Some(&first_rhs) = rhs_nums.first() {
-            return Some(first_rhs);
+        stripped_rhs = strip_inline_parenthetical_groups(rhs_scope);
+        let mut rhs_nums = parse_standalone_rationals(&stripped_rhs);
+        if rhs_nums.is_empty() {
+            rhs_nums = parse_standalone_rationals(rhs_scope);
+        }
+        if let Some(&chosen) = if pick_first {
+            rhs_nums.first()
+        } else {
+            rhs_nums.last()
+        } {
+            return Some(chosen);
         }
     }
-    let nums = parse_standalone_rationals(scope);
+    let stripped_scope = strip_inline_parenthetical_groups(scope);
+    let mut nums = parse_standalone_rationals(&stripped_scope);
+    if nums.is_empty() {
+        nums = parse_standalone_rationals(scope);
+    }
     if pick_first {
         nums.first().copied()
     } else {
@@ -2351,6 +2411,7 @@ fn committed_bool_in_clause(clause: &str, pick_first: bool) -> Option<bool> {
     if is_placeholder_or_empty_tail(scope) {
         return None;
     }
+    let stripped_rhs;
     if let Some(rhs) = split_clause_after_last_equals(scope) {
         let rhs_scope = if pick_first {
             narrow_after_negated_contrast_pivot(rhs)
@@ -2360,7 +2421,11 @@ fn committed_bool_in_clause(clause: &str, pick_first: bool) -> Option<bool> {
         if is_placeholder_or_empty_tail(rhs_scope) {
             return None;
         }
-        let rhs_bools = parse_standalone_bools(rhs_scope);
+        stripped_rhs = strip_inline_parenthetical_groups(rhs_scope);
+        let mut rhs_bools = parse_standalone_bools(&stripped_rhs);
+        if rhs_bools.is_empty() {
+            rhs_bools = parse_standalone_bools(rhs_scope);
+        }
         if let Some(&b) = if pick_first {
             rhs_bools.first()
         } else {
@@ -2369,7 +2434,11 @@ fn committed_bool_in_clause(clause: &str, pick_first: bool) -> Option<bool> {
             return Some(b);
         }
     }
-    let bools = parse_standalone_bools(scope);
+    let stripped_scope = strip_inline_parenthetical_groups(scope);
+    let mut bools = parse_standalone_bools(&stripped_scope);
+    if bools.is_empty() {
+        bools = parse_standalone_bools(scope);
+    }
     if pick_first {
         bools.first().copied()
     } else {
