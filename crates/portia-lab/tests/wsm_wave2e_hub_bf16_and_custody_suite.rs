@@ -462,7 +462,7 @@ def classify_text(txt):
     return "target"
 
 def classify_tokens(toks, slot_id=None):
-    sig = json.dumps(toks)
+    sig = json.dumps(toks, separators=(",", ":"))
     if sig in tok_sig_to_side:
         return tok_sig_to_side[sig]
     if sig in TARGET_TOK_SIGS:
@@ -507,7 +507,7 @@ for line in sys.stdin:
             raw_text = raw_text.get("text") or raw_text.get("chunk") or json.dumps(raw_text)
         side = classify_text(str(raw_text))
         tids = [1000 + prefill_counter * 2 + (0 if side == "target" else 1), 21, 22]
-        tok_sig_to_side[json.dumps(tids)] = side
+        tok_sig_to_side[json.dumps(tids, separators=(",", ":"))] = side
         kv_slot = req.get("kv_slot") or "default"
         slot_to_side[kv_slot] = side
         pe = TARGET_PE if side == "target" else LOOKALIKE_PE
