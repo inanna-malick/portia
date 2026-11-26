@@ -1007,6 +1007,8 @@ pub struct InspectBf16ForwardReply {
     pub argmax_token_id: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_bf16_supported: Option<bool>,
 }
 
 #[cfg(test)]

@@ -3211,6 +3211,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                 full_logits_linf: 12.5,
                 argmax_token_id: 42,
                 compute_dtype: None,
+                native_bf16_supported: None,
             },
         }
     });

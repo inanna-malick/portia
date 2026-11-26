@@ -185,6 +185,95 @@ fn semantic_value_to_i64(val: &SemanticValue) -> Option<i64> {
     i64::try_from(rat.num / rat.den).ok()
 }
 
+/// Describe the exact downstream premise node and operand replaced by [`inject_stage_value_into_dag`]
+/// so primary and independent two-stage renderers never leave the overridden literal ambiguous.
+#[must_use]
+pub fn describe_stage_injection_target(
+    spec: &ReductionWorldSpec,
+    injected_leaf_node: DagNodeId,
+) -> String {
+    let target_node = spec
+        .premise_dag
+        .nodes
+        .iter()
+        .find(|n| n.id == injected_leaf_node)
+        .or_else(|| spec.premise_dag.nodes.iter().find(|n| n.depends_on.is_empty()));
+    let Some(node) = target_node else {
+        return format!(
+            "Stage-1 -> Stage-2 handoff: inject Stage-1's solution into Stage-2 leaf [N{}].",
+            injected_leaf_node.0
+        );
+    };
+    let nid = node.id.0;
+    let step_key = node.presentation_order_key;
+    let ent_name = |eid: EntityId| -> &str {
+        spec.entities
+            .iter()
+            .find(|e| e.id == eid)
+            .map_or("target_entity", |e| e.surface_ident.as_str())
+    };
+    match &node.rule {
+        PremiseRule::RationalLeaf {
+            entity,
+            attribute,
+            value,
+            ..
+        } => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), replace {}.{}'s starting value ({value}) with Stage-1's solution.",
+            ent_name(*entity),
+            attribute.slug()
+        ),
+        PremiseRule::GroupOrigin2D { x, y, heading } => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), replace the starting x-coordinate ({x}) with Stage-1's solution (keeping y={y} and heading={heading:?} unchanged)."
+        ),
+        PremiseRule::GroupMove2D { steps, .. } => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), replace the move step count ({steps}) with Stage-1's solution."
+        ),
+        PremiseRule::GroupOriginMod { modulus, residue } => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), replace the starting dial residue ({residue}) with Stage-1's solution (reduced mod {modulus})."
+        ),
+        PremiseRule::GroupShiftMod { delta } => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), replace the modular shift delta ({delta}) with Stage-1's solution."
+        ),
+        PremiseRule::IntervalUniverse {
+            min_tick, max_tick, ..
+        } => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), replace the universe window [{min_tick}, {max_tick}) starting tick ({min_tick}, preserving width {}) with Stage-1's solution.",
+            (*max_tick - *min_tick).max(2)
+        ),
+        PremiseRule::IntervalDuration { required_ticks } => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), replace the required duration ({required_ticks}) with Stage-1's solution."
+        ),
+        PremiseRule::IntervalPermittedWindow {
+            start_tick,
+            end_tick,
+            ..
+        }
+        | PremiseRule::IntervalBlockedWindow {
+            start_tick,
+            end_tick,
+            ..
+        } => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), replace the window [{start_tick}, {end_tick}) starting tick ({start_tick}, preserving width {}) with Stage-1's solution.",
+            (*end_tick - *start_tick).max(1)
+        ),
+        PremiseRule::HornUnitFact { atom, truth } => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), replace atom P{}'s initial truth value ({truth}) with Stage-1's solution.",
+            atom.0
+        ),
+        PremiseRule::PermInitialOrder { .. } => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), left-rotate the initial slot order by Stage-1's solution (or swap Stage-1's entity to slot 0)."
+        ),
+        PremiseRule::PermFixSlot { slot, entity } => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), replace fixed slot {slot} / entity {} with Stage-1's solution.",
+            ent_name(*entity)
+        ),
+        _ => format!(
+            "Stage-1 -> Stage-2 handoff: in Stage-2 premise [N{nid}] (step t={step_key}), replace the leaf operand with Stage-1's solution."
+        ),
+    }
+}
+
 fn inject_stage_value_into_dag(
     dag: &mut PremiseDag,
     injected_leaf_node: DagNodeId,

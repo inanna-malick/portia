@@ -14,7 +14,10 @@ use super::oracle::ExpectedRoute;
 use super::tape::LatentRootId;
 use super::world::{ChoiceOption, DagNodeId, EntityAtom, EntityId, OptionLabel, SemanticValue};
 
-pub use algebra::{solve_reduction_certificate, solve_reduction_world_expected_answer};
+pub use algebra::{
+    describe_stage_injection_target, solve_reduction_certificate,
+    solve_reduction_world_expected_answer,
+};
 pub use dag::{
     DualMethodWitness, PremiseDag, PremiseEdge, PremiseNode, PremiseRole, PremiseRule,
     ReductionQuery,
