@@ -1460,6 +1460,8 @@ pub fn run_wsm_harvest_with_worker(
                 world_pairs.push(SiblingPairObservation {
                     pair_id: format!("{world_id}:pass{pos_idx}_vs_fail{neg_idx}@k{k_div}"),
                     split: SiblingObservationSplit::CalibrationFit,
+                    layer_idx: Some(inspect_layer),
+                    hook_point: Some(portia_core::relay::protocol::LayerHookPoint::PreMlpNormalized),
                     world_weight: 1.0,
                     k_div: Some(k_div),
                     pre_divergence_pos_row: Some(pre_pos),
@@ -1502,6 +1504,8 @@ pub fn run_wsm_harvest_with_worker(
                     world_pairs.push(SiblingPairObservation {
                         pair_id: format!("{world_id}:pass{pos_idx}_vs_fail{neg_idx}@k{k_div}"),
                         split: SiblingObservationSplit::CalibrationFit,
+                        layer_idx: Some(inspect_layer),
+                        hook_point: Some(portia_core::relay::protocol::LayerHookPoint::PreMlpNormalized),
                         world_weight: 1.0,
                         k_div: Some(k_div),
                         pre_divergence_pos_row: Some(pre_pos),
