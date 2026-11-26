@@ -1001,8 +1001,13 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
             .success());
     }
     std::fs::write(repo.join("val.txt"), "ok\n").unwrap();
+    std::fs::write(
+        repo.join("test_marker.py"),
+        "from pathlib import Path\nimport unittest\nclass Marker(unittest.TestCase):\n    def test_record_format(self):\n        status, step = Path('val.txt').read_text().splitlines()\n        self.assertIn(status, ('ok', 'broken'))\n        self.assertTrue(step.isdecimal())\n",
+    )
+    .unwrap();
     assert!(std::process::Command::new("git")
-        .args(["add", "val.txt"])
+        .args(["add", "val.txt", "test_marker.py"])
         .current_dir(&repo)
         .status()
         .unwrap()
@@ -1029,14 +1034,17 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         let mut recs = Vec::new();
         for step in 0..4u32 {
             let pre_op = sb.tracked_tree_digest().await?.jj_op_id;
-            let content = if step >= 2 { "broken\n" } else { "ok\n" };
-            std::fs::write(repo.join("val.txt"), content)?;
+            let status = if step >= 2 { "broken" } else { "ok" };
+            std::fs::write(repo.join("val.txt"), format!("{status}\n{step}\n"))?;
             exec_commit(
                 &mut sb,
                 TurnId(step),
                 &CommitRequest {
                     message: format!("step {step}"),
-                    verify_cmd: NonEmptyVec::singleton("true".to_string()),
+                    verify_cmd: NonEmptyVec::from_head_tail(
+                        "python3".into(),
+                        ["-m", "unittest", "test_marker"].map(str::to_owned),
+                    ),
                 },
             )
             .await?
