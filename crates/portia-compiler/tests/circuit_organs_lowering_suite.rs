@@ -307,7 +307,14 @@ fn alphaedit_soc_slack_deltanet_scrubber_inhibition_concolic_and_target_hat_inva
         widened_slot_capacity: 64,
         ..Default::default()
     };
-    let compiled = compile_circuit(&r_high.inhibits(r_low), &reg, &geom).unwrap();
+    let circuit = portia_compiler::ir::scope_types::ScopedCircuit::new_dynamic(r_high.inhibits(r_low));
+    let ordinary = compile_circuit(&circuit.circuit, &reg, &geom).unwrap();
+    let compiled = portia_compiler::lowering::compile_scoped_circuit(&circuit, &reg, &geom).unwrap();
+    assert!(ordinary.concolic_lenses.is_empty());
+    assert_eq!(
+        serde_json::to_vec(&ordinary.manifest).unwrap(),
+        serde_json::to_vec(&compiled.manifest).unwrap(),
+    );
     assert_eq!((compiled.allocated[0].rel_slot_lo, compiled.allocated[1].rel_slot_lo), (0, 2));
     assert!(compiled.manifest.mode_grammars.contains_key(&Mode::Probe));
     let orient_key = WireBankKey(CartridgeBank::OrientTrunk);

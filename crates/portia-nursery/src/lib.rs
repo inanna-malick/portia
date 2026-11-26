@@ -33,8 +33,8 @@ pub use procedural_sql::{
     ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, MentionedObservedRow,
 };
 pub use roguelite_lattice::{
-    arb_biased_three_band_range, arb_needle_depth, find_exact_wipeout_cliff,
+    arb_biased_three_band_range, arb_needle_depth,
     generate_identifier_swarm, roguelite_stress_vector_strategy,
-    shrink_failure_antichain, FailureOrder, StressCase, IdentifierSwarm, PrimaryKeyIsomorphism,
+    IdentifierSwarm, PrimaryKeyIsomorphism,
     RogueliteDimension, RogueliteStressVector,
 };

@@ -20,8 +20,8 @@ pub use crate::partition::{
     parse_scale_band_flexible, InteractionChannel, ScenarioLanguage, WorldPartition,
 };
 pub use crate::roguelite_lattice::{
-    find_exact_wipeout_cliff, generate_identifier_swarm, roguelite_stress_vector_strategy,
-    shrink_failure_antichain, FailureOrder, StressCase, IdentifierSwarm, PrimaryKeyIsomorphism,
+    generate_identifier_swarm, roguelite_stress_vector_strategy,
+    IdentifierSwarm, PrimaryKeyIsomorphism,
     RogueliteDimension, RogueliteStressVector,
 };
 pub use lexicon::{

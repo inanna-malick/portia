@@ -45,10 +45,13 @@ pub(crate) fn compile_groups_parallel(
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
     bus_codebooks: &BTreeMap<NonZeroU64, PrebuiltBusCodebook>,
+    build_concolic_lenses: bool,
 ) -> Result<Vec<CompiledGroupArtifact>, V2CompilerError> {
     groups
         .par_iter()
-        .map(|g| compile_coalesced_group(g, all_wires, registry, geom, bus_codebooks))
+        .map(|group| {
+            compile_coalesced_group(group, all_wires, registry, geom, bus_codebooks, build_concolic_lenses)
+        })
         .collect()
 }
 
@@ -283,6 +286,7 @@ fn compile_circuit_with_leak_ceiling(
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
     leak_ceiling: f64,
+    build_concolic_lenses: bool,
 ) -> Result<CompiledCircuit, V2CompilerError> {
     for g in geom.gqa_layers.values() {
         g.validate()?;
@@ -313,6 +317,7 @@ fn compile_circuit_with_leak_ceiling(
         registry,
         geom,
         &codebooks_only,
+        build_concolic_lenses,
     )?;
     assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling)
 }
@@ -323,7 +328,7 @@ pub fn compile_circuit(
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
 ) -> Result<CompiledCircuit, V2CompilerError> {
-    compile_circuit_with_leak_ceiling(circuit, registry, geom, DEFAULT_SWIGLU_LEAK_CEILING)
+    compile_circuit_with_leak_ceiling(circuit, registry, geom, DEFAULT_SWIGLU_LEAK_CEILING, false)
 }
 
 /// Link and compile a [`ScopedCircuit<S>`], threading `scoped.scope.leak_ceiling()` directly into
@@ -338,6 +343,7 @@ pub fn compile_scoped_circuit<S: CartridgeScope>(
         registry,
         geom,
         scoped.scope.leak_ceiling(),
+        true,
     )
 }
 

@@ -211,6 +211,7 @@ where
                 &registry,
                 geom,
                 &codebooks_only,
+                false,
             )?;
             for (g, art) in needed.into_iter().zip(new_arts) {
                 cached_arts.insert(g.group_id, art);
@@ -232,6 +233,7 @@ where
         &registry,
         geom,
         &codebooks_only,
+        false,
     )?;
     for (g, art) in remaining.into_iter().zip(rem_arts) {
         cached_arts.insert(g.group_id, art);

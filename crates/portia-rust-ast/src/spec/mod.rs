@@ -170,6 +170,7 @@ impl CleanroomRustHyloSpec {
         crate::rust_ast_lens::UnifiedRustAstScenarioSession::new(self)
     }
 
+    #[cfg(test)]
     pub fn execute_hylo_fanout_and_octomerge(&self) -> String {
         let patches: Vec<(String, String)> = self
             .todo_holes
