@@ -595,18 +595,33 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         same_resp = worker_mod.handle_worker_request(
             eng, {"op": "clone_kv_slot", "src_kv_slot": "trunk", "dst_kv_slot": "trunk"}
         )
+        trunk_seq_len = len(eng._kv_slots["trunk"].session_token_ids)
         self.assertEqual(
             same_resp,
-            {"status": "kv_slot_cloned", "src_kv_slot": "trunk", "dst_kv_slot": "trunk", "existed": True},
+            {
+                "status": "kv_slot_cloned",
+                "src_kv_slot": "trunk",
+                "dst_kv_slot": "trunk",
+                "existed": True,
+                "reprefilled": False,
+                "seq_len": trunk_seq_len,
+            },
         )
         missing_src_resp = worker_mod.handle_worker_request(
             eng, {"op": "clone_kv_slot", "src_kv_slot": "no_such_slot", "dst_kv_slot": "empty_dst"}
         )
         self.assertEqual(
             missing_src_resp,
-            {"status": "kv_slot_cloned", "src_kv_slot": "no_such_slot", "dst_kv_slot": "empty_dst", "existed": False},
+            {
+                "status": "kv_slot_cloned",
+                "src_kv_slot": "no_such_slot",
+                "dst_kv_slot": "empty_dst",
+                "existed": False,
+                "reprefilled": False,
+                "seq_len": 0,
+            },
         )
-        self.assertIsNone(eng._kv_slots["empty_dst"].past_key_values)
+        self.assertNotIn("empty_dst", eng._kv_slots)
         with self.assertRaises(ValueError):
             worker_mod.handle_worker_request(eng, {"op": "clone_kv_slot", "src_kv_slot": "trunk", "dst_kv_slot": "  "})
 
@@ -619,11 +634,25 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         )
         self.assertEqual(
             clone_a,
-            {"status": "kv_slot_cloned", "src_kv_slot": "trunk", "dst_kv_slot": "branch_a", "existed": True},
+            {
+                "status": "kv_slot_cloned",
+                "src_kv_slot": "trunk",
+                "dst_kv_slot": "branch_a",
+                "existed": True,
+                "reprefilled": False,
+                "seq_len": trunk_seq_len,
+            },
         )
         self.assertEqual(
             clone_b,
-            {"status": "kv_slot_cloned", "src_kv_slot": "trunk", "dst_kv_slot": "branch_b", "existed": True},
+            {
+                "status": "kv_slot_cloned",
+                "src_kv_slot": "trunk",
+                "dst_kv_slot": "branch_b",
+                "existed": True,
+                "reprefilled": False,
+                "seq_len": trunk_seq_len,
+            },
         )
 
         # Grammar matchers do NOT leak into cloned branches, while incomplete UTF-8 state carries over cleanly:

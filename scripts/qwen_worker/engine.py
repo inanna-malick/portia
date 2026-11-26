@@ -409,11 +409,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 decoder = _new_utf8_decoder()
                 if src_dec is not None and hasattr(src_dec, "getstate"):
                     decoder.setstate(src_dec.getstate())
-            src_matcher = getattr(src, "active_ll_matcher", None)
-            if src_matcher is not None and callable(getattr(src_matcher, "deep_copy", None)):
-                cloned_matcher = src_matcher.deep_copy()
-            else:
-                cloned_matcher = copy.deepcopy(src_matcher)
+            # ColdSeam4: grammar matchers NEVER leak into cloned branches (each span installs its own `.lark` matcher).
             cloned_rope = _clone_past_key_values(src.rope_deltas)
             cloned_captured = copy.deepcopy(src.last_captured_layers)
             cloned_toks = list(src.session_token_ids)
@@ -429,8 +425,8 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 session_token_banks=cloned_banks,
                 last_step_token_ids=list(src.last_step_token_ids),
                 last_captured_layers=cloned_captured,
-                active_ll_matcher=cloned_matcher,
-                active_grammar_span_key=getattr(src, "active_grammar_span_key", None),
+                active_ll_matcher=None,
+                active_grammar_span_key=None,
                 utf8_decoder=decoder,
                 rope_deltas=cloned_rope,
                 last_logits_bank=getattr(src, "last_logits_bank", "Base"),
