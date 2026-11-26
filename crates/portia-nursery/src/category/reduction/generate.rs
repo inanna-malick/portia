@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::algebra::{solve_reduction_certificate, solve_reduction_world_expected_answer};
+use super::algebra::{
+    solve_reduction_certificate, solve_reduction_world_certificate,
+    solve_reduction_world_expected_answer,
+};
 use super::dag::{
     materialize_edges_and_order, DualMethodWitness, PremiseDag, PremiseNode, PremiseRole,
     PremiseRule, ReductionQuery,
@@ -15,6 +18,7 @@ use super::dag::{
 use super::{
     ArithOp, Certificate, OpenReasoningKind, OpenScorePolicy, PropPredicateTag, QualitativeAxis,
     ReductionAlgebra, ReductionExemplarSpec, ReductionWorldSpec, ShotRegime, SurfaceSkin,
+    TypedStageLink,
 };
 use crate::category::lexicon::draw_distinct_entities;
 use crate::category::morphism::{
@@ -79,12 +83,29 @@ impl ReductionTwinRecipe {
 
 /// Generate a standalone Category-II `ReductionWorldSpec` from `tape`.
 pub fn generate_reduction_world(tape: &mut ChoiceTape) -> ReductionWorldSpec {
-    let alg_idx = tape.choose_index(
-        ShrinkStage::FixedSemantic,
-        "world/reduction/algebra",
-        ReductionAlgebra::ALL.len() as u64,
-    );
-    let algebra = ReductionAlgebra::ALL[alg_idx];
+    let attach_upstream = tape.root_id.partition == CategoryPartition::InternalFresh
+        && tape.choose_bool(ShrinkStage::FixedSemantic, "world/reduction/upstream_stage");
+    let algebra = if attach_upstream {
+        const STAGED_ALGEBRAS: [ReductionAlgebra; 4] = [
+            ReductionAlgebra::Permutation,
+            ReductionAlgebra::GroupWalk,
+            ReductionAlgebra::HornTruth,
+            ReductionAlgebra::ExactRational,
+        ];
+        let staged_idx = tape.choose_index(
+            ShrinkStage::FixedSemantic,
+            "world/reduction/staged_algebra",
+            STAGED_ALGEBRAS.len() as u64,
+        );
+        STAGED_ALGEBRAS[staged_idx]
+    } else {
+        let alg_idx = tape.choose_index(
+            ShrinkStage::FixedSemantic,
+            "world/reduction/algebra",
+            ReductionAlgebra::ALL.len() as u64,
+        );
+        ReductionAlgebra::ALL[alg_idx]
+    };
     let skin = if matches!(
         algebra,
         ReductionAlgebra::ExactRational
@@ -114,7 +135,11 @@ pub fn generate_reduction_world(tape: &mut ChoiceTape) -> ReductionWorldSpec {
         ShotRegime::FewShot { count: shot_count }
     };
 
-    build_reduction_world_for_algebra(tape, algebra, skin, shot_regime)
+    let mut spec = build_reduction_world_for_algebra(tape, algebra, skin, shot_regime);
+    if attach_upstream {
+        let _ = attach_fresh_upstream_stage(tape, &mut spec, "world/upstream", &[]);
+    }
+    spec
 }
 
 fn draw_distractors(tape: &mut ChoiceTape) -> Vec<SemanticFact> {
@@ -1819,7 +1844,17 @@ pub(crate) fn generate_reduction_twin_from_tapes(
                 left_tape.choose_index(ShrinkStage::FixedSemantic, "twin/indirect_algebra", 3);
             let ind_algebra = match ind_alg_idx {
                 0 => ReductionAlgebra::Permutation,
-                1 => ReductionAlgebra::IntervalSet,
+                1 => {
+                    if left_tape.root_id.partition == CategoryPartition::InternalFresh {
+                        left_tape
+                            .forced_overrides
+                            .insert("world/leaf/interval_count_query".to_owned(), 1);
+                        left_tape
+                            .forced_overrides
+                            .insert("world/leaf/interval_dur".to_owned(), 2);
+                    }
+                    ReductionAlgebra::IntervalSet
+                }
                 _ => {
                     let walk_sub = left_tape.choose_index(
                         ShrinkStage::FixedSemantic,
@@ -1838,11 +1873,39 @@ pub(crate) fn generate_reduction_twin_from_tapes(
                 SurfaceSkin::McParenOptions,
                 ShotRegime::ZeroShot,
             );
-            let right_tape = fork_right_tape(&left_tape, right_overrides);
+            let mut right_tape = fork_right_tape(&left_tape, right_overrides);
             let base_id = left.spec_id.clone();
             let mut right = left.clone();
             left.spec_id = format!("{base_id}_{}_left", recipe.slug());
             right.spec_id = format!("{base_id}_{}_right", recipe.slug());
+
+            let left_gold_label = gold_option_label_for_world(&left);
+            let mut avoid_labels = Vec::new();
+            if let Some(lbl) = left_gold_label {
+                avoid_labels.push(lbl);
+            }
+
+            if root_id.partition == CategoryPartition::InternalFresh {
+                if let Some(s1_lbl) = attach_fresh_upstream_stage(
+                    &mut right_tape,
+                    &mut right,
+                    "twin/upstream",
+                    &avoid_labels,
+                ) {
+                    if !avoid_labels.contains(&s1_lbl) {
+                        avoid_labels.push(s1_lbl);
+                    }
+                }
+            }
+
+            let right_raw_gold = match &right.certificate {
+                Certificate::Unique { value } => value.clone(),
+                _ => left
+                    .options
+                    .first()
+                    .map_or(SemanticValue::Integer(0), |o| o.value.clone()),
+            };
+            let right_raw_alts = distractor_values_for_gold(&right_raw_gold, &right.entities);
 
             let mut domain_keys: Vec<SemanticValue> = if ind_algebra == ReductionAlgebra::Permutation
             {
@@ -1853,6 +1916,8 @@ pub(crate) fn generate_reduction_twin_from_tapes(
             } else {
                 let mut ks: Vec<SemanticValue> =
                     left.options.iter().map(|o| o.value.clone()).collect();
+                ks.push(right_raw_gold.clone());
+                ks.extend(right_raw_alts.iter().cloned());
                 ks.sort();
                 ks.dedup();
                 ks
@@ -1860,6 +1925,14 @@ pub(crate) fn generate_reduction_twin_from_tapes(
             for opt in &left.options {
                 if !domain_keys.contains(&opt.value) {
                     domain_keys.push(opt.value.clone());
+                }
+            }
+            if !domain_keys.contains(&right_raw_gold) {
+                domain_keys.push(right_raw_gold.clone());
+            }
+            for alt in &right_raw_alts {
+                if !domain_keys.contains(alt) {
+                    domain_keys.push(alt.clone());
                 }
             }
             let table: Vec<(SemanticValue, SemanticValue)> = domain_keys
@@ -1872,27 +1945,34 @@ pub(crate) fn generate_reduction_twin_from_tapes(
                     )
                 })
                 .collect();
-            right.options = left
-                .options
-                .iter()
-                .map(|opt| {
-                    let code_val = table
-                        .iter()
-                        .find(|(k, _)| k == &opt.value)
-                        .map_or_else(|| opt.value.clone(), |(_, v)| v.clone());
-                    ChoiceOption {
-                        label: opt.label,
-                        display_token: Some(code_val.canonical_token(&right.entities)),
-                        value: code_val,
-                    }
-                })
-                .collect();
+
+            let map_to_code = |raw: &SemanticValue| -> SemanticValue {
+                table
+                    .iter()
+                    .find(|(k, _)| k == raw)
+                    .map_or_else(|| raw.clone(), |(_, v)| v.clone())
+            };
+            let right_code_gold = map_to_code(&right_raw_gold);
+            let right_code_alts: Vec<SemanticValue> =
+                right_raw_alts.iter().map(map_to_code).collect();
+
+            right.options = pack_options_avoiding_labels(
+                &mut right_tape,
+                right_code_gold,
+                right_code_alts,
+                &right.entities,
+                &avoid_labels,
+                "twin/leaf/indirect_opt",
+            );
             right.indirect_projection = Some(IndirectAttributeProjection {
                 target_attribute: AttributeTag::CodeTag,
                 table,
             });
             // Enforce Rule 14: strictly 0 multi-tool upstream stages in fit/dev!
-            debug_assert!(right.upstream_stage.is_none());
+            debug_assert!(
+                !root_id.partition.permits_calibration_or_fit_export()
+                    || right.upstream_stage.is_none()
+            );
 
             let morphism = TwinMorphism::Reduction(ReductionTwinKind::IndirectAttributeToggle {
                 attribute: AttributeTag::CodeTag,
@@ -1907,6 +1987,691 @@ pub(crate) fn generate_reduction_twin_from_tapes(
                 right_tape,
                 morphism,
             )
+        }
+    }
+}
+
+fn gold_option_label_for_world(spec: &ReductionWorldSpec) -> Option<OptionLabel> {
+    let expected = solve_reduction_world_expected_answer(spec)?;
+    spec.options
+        .iter()
+        .find(|o| o.value == expected)
+        .map(|o| o.label)
+}
+
+fn distractor_values_for_gold(
+    gold: &SemanticValue,
+    entities: &[EntityAtom],
+) -> Vec<SemanticValue> {
+    match gold {
+        SemanticValue::Entity(_) => entities
+            .iter()
+            .map(|e| SemanticValue::Entity(e.id))
+            .filter(|v| v != gold)
+            .take(3)
+            .collect(),
+        SemanticValue::Bool(b) => vec![SemanticValue::Bool(!*b)],
+        SemanticValue::Residue { modulus, value } => {
+            let m = (*modulus).max(4);
+            let v = *value % m;
+            vec![
+                SemanticValue::Residue {
+                    modulus: m,
+                    value: (v + 1) % m,
+                },
+                SemanticValue::Residue {
+                    modulus: m,
+                    value: (v + 2) % m,
+                },
+                SemanticValue::Residue {
+                    modulus: m,
+                    value: (v + m - 1) % m,
+                },
+            ]
+        }
+        SemanticValue::Coord2D { x, y, heading } => vec![
+            SemanticValue::Coord2D {
+                x: *x + 2,
+                y: *y,
+                heading: heading.apply_turn(TurnStep::TurnRight90),
+            },
+            SemanticValue::Coord2D {
+                x: *x,
+                y: *y - 2,
+                heading: heading.apply_turn(TurnStep::TurnLeft90),
+            },
+            SemanticValue::Coord2D {
+                x: *x - 1,
+                y: *y + 3,
+                heading: heading.apply_turn(TurnStep::TurnAround180),
+            },
+        ],
+        SemanticValue::Integer(cnt) => vec![
+            SemanticValue::Integer(*cnt + 1),
+            SemanticValue::Integer(if *cnt > 0 { *cnt - 1 } else { *cnt + 4 }),
+            SemanticValue::Integer(*cnt + 2),
+        ],
+        SemanticValue::Interval {
+            start_tick,
+            end_tick,
+            unit,
+        } => {
+            let dur = (*end_tick - *start_tick).max(1);
+            vec![
+                SemanticValue::Interval {
+                    start_tick: *start_tick - dur,
+                    end_tick: *start_tick,
+                    unit: *unit,
+                },
+                SemanticValue::Interval {
+                    start_tick: *end_tick,
+                    end_tick: *end_tick + dur,
+                    unit: *unit,
+                },
+                SemanticValue::Interval {
+                    start_tick: *end_tick + dur,
+                    end_tick: *end_tick + 2 * dur,
+                    unit: *unit,
+                },
+            ]
+        }
+        SemanticValue::Rational {
+            value: base_r,
+            notation,
+            unit,
+        } => vec![
+            SemanticValue::Rational {
+                value: base_r
+                    .checked_add(RationalValue::from_int(3))
+                    .unwrap_or(*base_r),
+                notation: *notation,
+                unit: *unit,
+            },
+            SemanticValue::Rational {
+                value: base_r
+                    .checked_sub(RationalValue::from_int(2))
+                    .unwrap_or(*base_r),
+                notation: *notation,
+                unit: *unit,
+            },
+            SemanticValue::Rational {
+                value: base_r
+                    .checked_add(RationalValue::from_int(9))
+                    .unwrap_or(*base_r),
+                notation: *notation,
+                unit: *unit,
+            },
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn pack_options_avoiding_labels(
+    tape: &mut ChoiceTape,
+    gold: SemanticValue,
+    distractors: Vec<SemanticValue>,
+    entities: &[EntityAtom],
+    avoid_labels: &[OptionLabel],
+    path_prefix: &str,
+) -> Vec<ChoiceOption> {
+    let mut alts = Vec::new();
+    for d in distractors {
+        if d != gold && !alts.contains(&d) {
+            alts.push(d);
+        }
+    }
+    let target_len = if matches!(gold, SemanticValue::Bool(_)) {
+        2
+    } else {
+        4
+    };
+    let mut extra = 701i64;
+    while 1 + alts.len() < target_len {
+        let cand = SemanticValue::Integer(extra);
+        extra += 11;
+        if cand != gold && !alts.contains(&cand) {
+            alts.push(cand);
+        }
+    }
+    alts.truncate(target_len - 1);
+
+    let allowed_slots: Vec<usize> = (0..target_len)
+        .filter(|&slot| !avoid_labels.contains(&OptionLabel::ALL[slot]))
+        .collect();
+    let gold_slot = if allowed_slots.is_empty() {
+        tape.choose_index(
+            ShrinkStage::Leaf,
+            &format!("{path_prefix}/gold_slot"),
+            target_len as u64,
+        )
+    } else {
+        let pick = tape.choose_index(
+            ShrinkStage::Leaf,
+            &format!("{path_prefix}/gold_slot"),
+            allowed_slots.len() as u64,
+        );
+        allowed_slots[pick]
+    };
+
+    let alt_perm = tape.choose_permutation(
+        ShrinkStage::Leaf,
+        &format!("{path_prefix}/alt_perm"),
+        alts.len(),
+    );
+    let mut alt_iter = alt_perm.into_iter().map(|idx| alts[idx].clone());
+    (0..target_len)
+        .map(|slot| {
+            let v = if slot == gold_slot {
+                gold.clone()
+            } else {
+                alt_iter.next().unwrap_or_else(|| gold.clone())
+            };
+            ChoiceOption {
+                label: OptionLabel::ALL[slot],
+                display_token: Some(v.canonical_token(entities)),
+                value: v,
+            }
+        })
+        .collect()
+}
+
+fn assign_stage1_presentation_keys(
+    tape: &mut ChoiceTape,
+    nodes: &mut [PremiseNode],
+    path_prefix: &str,
+) {
+    let perm = tape.choose_permutation(
+        ShrinkStage::Leaf,
+        &format!("{path_prefix}/s1_presentation_perm"),
+        nodes.len(),
+    );
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        node.presentation_order_key = (perm[idx] as i32) * 10 + 10;
+    }
+}
+
+/// Synthesize a live `InternalFresh`-only Stage-1 `TypedStageLink` whose solved value alters
+/// `spec`'s downstream `Certificate` via `solve_reduction_world_certificate` (`algebra.rs:53`),
+/// returning Stage-1's gold `OptionLabel` when Stage 1 carries multiple-choice options.
+fn attach_fresh_upstream_stage(
+    tape: &mut ChoiceTape,
+    spec: &mut ReductionWorldSpec,
+    path_prefix: &str,
+    extra_avoid_labels: &[OptionLabel],
+) -> Option<OptionLabel> {
+    if tape.root_id.partition != CategoryPartition::InternalFresh {
+        return None;
+    }
+    debug_assert_eq!(tape.root_id.partition, CategoryPartition::InternalFresh);
+
+    let s1_skins = [SurfaceSkin::McParenOptions, SurfaceSkin::McDotOptions];
+    let s1_skin = s1_skins[tape.choose_index(
+        ShrinkStage::FixedSemantic,
+        &format!("{path_prefix}/s1_skin"),
+        s1_skins.len() as u64,
+    )];
+    let mut ent_tape = tape.sub_tape(0x57A6_E111);
+
+    let (injected_leaf_node, upstream_spec) = match spec.algebra {
+        ReductionAlgebra::HornTruth => {
+            let root_truth = spec
+                .premise_dag
+                .nodes
+                .iter()
+                .find_map(|n| match n.rule {
+                    PremiseRule::HornUnitFact {
+                        atom: PropAtomId(0),
+                        truth,
+                    } => Some(truth),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            let desired_bool = !root_truth;
+            let (s1_ents, mut s1_nodes, s1_dm, s1_q) = build_horn_dag(&mut ent_tape);
+            assign_stage1_presentation_keys(tape, &mut s1_nodes, path_prefix);
+            let (e0, o0) = materialize_edges_and_order(&s1_nodes);
+            let mut s1_dag = PremiseDag {
+                nodes: s1_nodes,
+                edges: e0,
+                presentation_order: o0,
+                distractors: Vec::new(),
+                dual_method: s1_dm,
+                query: s1_q,
+            };
+            let prelim =
+                solve_reduction_certificate(ReductionAlgebra::HornTruth, &s1_ents, &s1_dag, &[]);
+            if prelim != (Certificate::Unique { value: SemanticValue::Bool(desired_bool) }) {
+                for n in &mut s1_dag.nodes {
+                    if let PremiseRule::HornUnitFact {
+                        atom: PropAtomId(0),
+                        truth,
+                    } = &mut n.rule
+                    {
+                        *truth = !*truth;
+                    }
+                }
+            }
+            let s1_gold = SemanticValue::Bool(desired_bool);
+            let s1_alts = distractor_values_for_gold(&s1_gold, &s1_ents);
+            let s1_opts = pack_options_avoiding_labels(
+                tape,
+                s1_gold,
+                s1_alts,
+                &s1_ents,
+                &[],
+                &format!("{path_prefix}/s1_opt"),
+            );
+            let s1_cert = solve_reduction_certificate(
+                ReductionAlgebra::HornTruth,
+                &s1_ents,
+                &s1_dag,
+                &s1_opts,
+            );
+            let s1_world = ReductionWorldSpec {
+                spec_id: format!("{}_stage1", spec.spec_id),
+                root_id: spec.root_id.clone(),
+                algebra: ReductionAlgebra::HornTruth,
+                expected_route: s1_cert.expected_route_for(ReductionAlgebra::HornTruth),
+                skin: s1_skin,
+                shot_regime: ShotRegime::ZeroShot,
+                few_shot_exemplars: Vec::new(),
+                entities: s1_ents,
+                premise_dag: s1_dag,
+                scale_morphism: None,
+                indirect_projection: None,
+                upstream_stage: None,
+                options: s1_opts,
+                certificate: s1_cert,
+            };
+            (DagNodeId(3), s1_world)
+        }
+        _ => {
+            if spec.algebra == ReductionAlgebra::ExactRational {
+                spec.premise_dag.dual_method = None;
+                spec.premise_dag
+                    .nodes
+                    .retain(|n| n.role == PremiseRole::Essential);
+                let (edges, order) = materialize_edges_and_order(&spec.premise_dag.nodes);
+                spec.premise_dag.edges = edges;
+                spec.premise_dag.presentation_order = order;
+            }
+
+            let (leaf_id, target_k) = match spec.algebra {
+                ReductionAlgebra::Permutation => {
+                    let n = spec.entities.len().max(2);
+                    let rot = 1 + tape.choose_index(
+                        ShrinkStage::Leaf,
+                        &format!("{path_prefix}/s1_perm_rot"),
+                        (n - 1) as u64,
+                    ) as i64;
+                    (DagNodeId(0), rot)
+                }
+                ReductionAlgebra::IntervalSet => (DagNodeId(1), 1i64),
+                ReductionAlgebra::GroupWalk => match spec.premise_dag.query {
+                    ReductionQuery::FinalResidue => {
+                        let (m, r) = spec
+                            .premise_dag
+                            .nodes
+                            .iter()
+                            .find_map(|n| match n.rule {
+                                PremiseRule::GroupOriginMod { modulus, residue } => {
+                                    Some((modulus.max(2), residue))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or((12, 0));
+                        let shift = 1 + tape.choose_index(
+                            ShrinkStage::Leaf,
+                            &format!("{path_prefix}/s1_mod_shift"),
+                            u64::from(m - 1),
+                        ) as u32;
+                        (DagNodeId(0), i64::from((r + shift) % m))
+                    }
+                    ReductionQuery::FinalCoord2D => {
+                        let orig_x = spec
+                            .premise_dag
+                            .nodes
+                            .iter()
+                            .find_map(|n| match n.rule {
+                                PremiseRule::GroupOrigin2D { x, .. } => Some(x),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        let dx = 1 + tape.choose_index(
+                            ShrinkStage::Leaf,
+                            &format!("{path_prefix}/s1_coord_dx"),
+                            5,
+                        ) as i64;
+                        (DagNodeId(0), orig_x + dx)
+                    }
+                    _ => {
+                        let s2 = spec
+                            .premise_dag
+                            .nodes
+                            .iter()
+                            .find_map(|n| {
+                                if n.id == DagNodeId(2) {
+                                    match n.rule {
+                                        PremiseRule::GroupMove2D { steps, .. } => Some(steps),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(3);
+                        let last_steps = spec
+                            .premise_dag
+                            .nodes
+                            .iter()
+                            .find_map(|n| {
+                                if n.id == DagNodeId(4) {
+                                    match n.rule {
+                                        PremiseRule::GroupMove2D { steps, .. } => Some(steps),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(4);
+                        let next_steps = if last_steps == s2 { s2 + 2 } else { s2 };
+                        (DagNodeId(4), next_steps)
+                    }
+                },
+                _ => {
+                    let orig_r0 = spec
+                        .premise_dag
+                        .nodes
+                        .iter()
+                        .find_map(|n| {
+                            if n.id == DagNodeId(0) {
+                                match n.rule {
+                                    PremiseRule::RationalLeaf { value, .. } => Some(value),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(RationalValue::from_int(10));
+                    let mut cand = tape.choose_range(
+                        ShrinkStage::Leaf,
+                        &format!("{path_prefix}/s1_rat_target"),
+                        5,
+                        45,
+                    );
+                    if RationalValue::from_int(cand) == orig_r0 {
+                        cand += 1;
+                    }
+                    (DagNodeId(0), cand)
+                }
+            };
+
+            let s1_world = build_integer_stage1_world(
+                tape,
+                &mut ent_tape,
+                &spec.root_id,
+                format!("{}_stage1", spec.spec_id),
+                s1_skin,
+                target_k,
+                path_prefix,
+            );
+            (leaf_id, s1_world)
+        }
+    };
+
+    let s1_gold_label = gold_option_label_for_world(&upstream_spec);
+    spec.upstream_stage = Some(TypedStageLink {
+        upstream_spec: Box::new(upstream_spec),
+        injected_leaf_node,
+    });
+
+    let staged_cert = solve_reduction_world_certificate(spec);
+    spec.expected_route = staged_cert.expected_route_for(spec.algebra);
+    spec.certificate = staged_cert;
+
+    if spec.skin.has_options() {
+        if let Certificate::Unique { value: ref gold_v } = spec.certificate {
+            let mut avoid = extra_avoid_labels.to_vec();
+            if let Some(s1_lbl) = s1_gold_label {
+                if !avoid.contains(&s1_lbl) {
+                    avoid.push(s1_lbl);
+                }
+            }
+            let alts = distractor_values_for_gold(gold_v, &spec.entities);
+            spec.options = pack_options_avoiding_labels(
+                tape,
+                gold_v.clone(),
+                alts,
+                &spec.entities,
+                &avoid,
+                &format!("{path_prefix}/s2_opt"),
+            );
+        }
+    }
+
+    s1_gold_label
+}
+
+fn build_integer_stage1_world(
+    tape: &mut ChoiceTape,
+    ent_tape: &mut ChoiceTape,
+    root_id: &LatentRootId,
+    spec_id: String,
+    skin: SurfaceSkin,
+    target_k: i64,
+    path_prefix: &str,
+) -> ReductionWorldSpec {
+    let use_mod_walk = (0..12).contains(&target_k)
+        && tape.choose_bool(
+            ShrinkStage::FixedSemantic,
+            &format!("{path_prefix}/s1_use_mod_walk"),
+        );
+
+    if use_mod_walk {
+        let s1_ents = draw_distinct_entities(ent_tape, EntityRole::Agent, 1, "upstream/walk_ent");
+        let modulus = 12u32;
+        let d1 = tape.choose_range(
+            ShrinkStage::Leaf,
+            &format!("{path_prefix}/s1_walk_d1"),
+            1,
+            5,
+        );
+        let d2 = tape.choose_range(
+            ShrinkStage::Leaf,
+            &format!("{path_prefix}/s1_walk_d2"),
+            1,
+            5,
+        );
+        let init_res = (target_k - d1 - d2).rem_euclid(i64::from(modulus)) as u32;
+        let mut nodes = vec![
+            PremiseNode {
+                id: DagNodeId(0),
+                depends_on: Vec::new(),
+                logical_step: 0,
+                presentation_order_key: 0,
+                role: PremiseRole::Essential,
+                dimension_exp: 1,
+                rule: PremiseRule::GroupOriginMod {
+                    modulus,
+                    residue: init_res,
+                },
+            },
+            PremiseNode {
+                id: DagNodeId(1),
+                depends_on: vec![DagNodeId(0)],
+                logical_step: 1,
+                presentation_order_key: 10,
+                role: PremiseRole::Essential,
+                dimension_exp: 1,
+                rule: PremiseRule::GroupShiftMod { delta: d1 },
+            },
+            PremiseNode {
+                id: DagNodeId(2),
+                depends_on: vec![DagNodeId(1)],
+                logical_step: 2,
+                presentation_order_key: 20,
+                role: PremiseRole::Essential,
+                dimension_exp: 1,
+                rule: PremiseRule::GroupShiftMod { delta: d2 },
+            },
+        ];
+        assign_stage1_presentation_keys(tape, &mut nodes, path_prefix);
+        let (edges, presentation_order) = materialize_edges_and_order(&nodes);
+        let dag = PremiseDag {
+            nodes,
+            edges,
+            presentation_order,
+            distractors: Vec::new(),
+            dual_method: None,
+            query: ReductionQuery::FinalResidue,
+        };
+        let gold = SemanticValue::Residue {
+            modulus,
+            value: target_k as u32,
+        };
+        let alts = distractor_values_for_gold(&gold, &s1_ents);
+        let options = pack_options_avoiding_labels(
+            tape,
+            gold,
+            alts,
+            &s1_ents,
+            &[],
+            &format!("{path_prefix}/s1_opt"),
+        );
+        let cert =
+            solve_reduction_certificate(ReductionAlgebra::GroupWalk, &s1_ents, &dag, &options);
+        ReductionWorldSpec {
+            spec_id,
+            root_id: root_id.clone(),
+            algebra: ReductionAlgebra::GroupWalk,
+            expected_route: cert.expected_route_for(ReductionAlgebra::GroupWalk),
+            skin,
+            shot_regime: ShotRegime::ZeroShot,
+            few_shot_exemplars: Vec::new(),
+            entities: s1_ents,
+            premise_dag: dag,
+            scale_morphism: None,
+            indirect_projection: None,
+            upstream_stage: None,
+            options,
+            certificate: cert,
+        }
+    } else {
+        let s1_ents =
+            draw_distinct_entities(ent_tape, EntityRole::MetricBearer, 3, "upstream/rat_ent");
+        let delta = tape.choose_range(
+            ShrinkStage::Leaf,
+            &format!("{path_prefix}/s1_rat_delta"),
+            3,
+            14,
+        );
+        let (op, r0, r1) = if target_k >= delta + 2 {
+            (
+                ArithOp::Add,
+                RationalValue::from_int(target_k - delta),
+                RationalValue::from_int(delta),
+            )
+        } else {
+            (
+                ArithOp::Sub,
+                RationalValue::from_int(target_k + delta),
+                RationalValue::from_int(delta),
+            )
+        };
+        let mut nodes = vec![
+            PremiseNode {
+                id: DagNodeId(0),
+                depends_on: Vec::new(),
+                logical_step: 0,
+                presentation_order_key: 0,
+                role: PremiseRole::Essential,
+                dimension_exp: 1,
+                rule: PremiseRule::RationalLeaf {
+                    entity: s1_ents[0].id,
+                    attribute: AttributeTag::Count,
+                    value: r0,
+                    notation: NumberNotation::Integer,
+                    unit: QuantityUnit::Items,
+                },
+            },
+            PremiseNode {
+                id: DagNodeId(1),
+                depends_on: Vec::new(),
+                logical_step: 1,
+                presentation_order_key: 10,
+                role: PremiseRole::Essential,
+                dimension_exp: 1,
+                rule: PremiseRule::RationalLeaf {
+                    entity: s1_ents[1].id,
+                    attribute: AttributeTag::Count,
+                    value: r1,
+                    notation: NumberNotation::Integer,
+                    unit: QuantityUnit::Items,
+                },
+            },
+            PremiseNode {
+                id: DagNodeId(2),
+                depends_on: vec![DagNodeId(0), DagNodeId(1)],
+                logical_step: 2,
+                presentation_order_key: 20,
+                role: PremiseRole::Essential,
+                dimension_exp: 1,
+                rule: PremiseRule::RationalBinaryOp {
+                    op,
+                    left: DagNodeId(0),
+                    right: DagNodeId(1),
+                    owner: Some(s1_ents[2].id),
+                    attribute: AttributeTag::Capacity,
+                    notation: NumberNotation::Integer,
+                    unit: QuantityUnit::Items,
+                },
+            },
+        ];
+        assign_stage1_presentation_keys(tape, &mut nodes, path_prefix);
+        let (edges, presentation_order) = materialize_edges_and_order(&nodes);
+        let dag = PremiseDag {
+            nodes,
+            edges,
+            presentation_order,
+            distractors: Vec::new(),
+            dual_method: None,
+            query: ReductionQuery::EvaluateNode {
+                target: DagNodeId(2),
+            },
+        };
+        let gold = SemanticValue::Rational {
+            value: RationalValue::from_int(target_k),
+            notation: NumberNotation::Integer,
+            unit: QuantityUnit::Items,
+        };
+        let alts = distractor_values_for_gold(&gold, &s1_ents);
+        let options = pack_options_avoiding_labels(
+            tape,
+            gold,
+            alts,
+            &s1_ents,
+            &[],
+            &format!("{path_prefix}/s1_opt"),
+        );
+        let cert =
+            solve_reduction_certificate(ReductionAlgebra::ExactRational, &s1_ents, &dag, &options);
+        ReductionWorldSpec {
+            spec_id,
+            root_id: root_id.clone(),
+            algebra: ReductionAlgebra::ExactRational,
+            expected_route: cert.expected_route_for(ReductionAlgebra::ExactRational),
+            skin,
+            shot_regime: ShotRegime::ZeroShot,
+            few_shot_exemplars: Vec::new(),
+            entities: s1_ents,
+            premise_dag: dag,
+            scale_morphism: None,
+            indirect_projection: None,
+            upstream_stage: None,
+            options,
+            certificate: cert,
         }
     }
 }
@@ -1949,7 +2714,8 @@ fn finalize_reduction_twin(
 /// on `spec` under `RowA1ZeroCreditForToolCall`.
 #[must_use]
 pub fn synthesize_reference_reduction_observation(spec: &ReductionWorldSpec) -> ModelObservation {
-    let text = match &spec.certificate {
+    let effective_cert = solve_reduction_world_certificate(spec);
+    let text = match &effective_cert {
         Certificate::Inconsistent { .. } => {
             "inconsistent premises: the system contains a contradiction and has no valid solution.".to_owned()
         }

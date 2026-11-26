@@ -47,8 +47,8 @@ use portia_core::{ArtifactKind, ComputeDtype, OutputHeadBinding};
 use safetensors_surgeon::inkling::patch_inkling_tokenizer_dir;
 use safetensors_surgeon::{
     load_checkpoint_headers, read_checkpoint_tensor_f64, stage_checkpoint_patch_no_clobber,
-    CheckpointPatchPlan, LayerMlpAppendSpec, LayerNativeMlpReplaceSpec, MlpWidenPlan,
-    NativeMlpSlotReplacePlan, OutputStrategy, PatchReceipt, TensorEdit,
+    CheckpointPatchPlan, DenseDeltaSource2D, LayerMlpAppendSpec, LayerNativeMlpReplaceSpec,
+    MlpWidenPlan, NativeMlpSlotReplacePlan, OutputStrategy, PatchReceipt, TensorEdit,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -144,6 +144,204 @@ impl From<&LayerNativeMlpReplaceSpec> for WireNativeMlpReplaceSpecJson {
             up_rows: spec.up_rows.clone(),
             down_cols: spec.down_cols.clone(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WireLowRankFactorsJson {
+    rank: NonZeroUsize,
+    left_rows_by_rank: Vec<f32>,
+    right_rank_by_cols: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum WireDenseDeltaSourceJson {
+    ExternallyTagged(WireDenseDeltaSourceExternalJson),
+    InternallyTagged(WireDenseDeltaSourceTaggedJson),
+    FlatRowMajor(Vec<f32>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+enum WireDenseDeltaSourceExternalJson {
+    #[serde(alias = "materialized_row_major")]
+    MaterializedRowMajor(Vec<f32>),
+    #[serde(alias = "low_rank_factors")]
+    LowRankFactors(WireLowRankFactorsJson),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WireDenseDeltaSourceTaggedJson {
+    #[serde(alias = "MaterializedRowMajor")]
+    MaterializedRowMajor {
+        #[serde(alias = "values", alias = "delta_row_major")]
+        data: Vec<f32>,
+    },
+    #[serde(alias = "LowRankFactors")]
+    LowRankFactors {
+        rank: NonZeroUsize,
+        left_rows_by_rank: Vec<f32>,
+        right_rank_by_cols: Vec<f32>,
+    },
+}
+
+impl From<WireDenseDeltaSourceJson> for DenseDeltaSource2D {
+    fn from(wire: WireDenseDeltaSourceJson) -> Self {
+        match wire {
+            WireDenseDeltaSourceJson::ExternallyTagged(ext) => match ext {
+                WireDenseDeltaSourceExternalJson::MaterializedRowMajor(v) => {
+                    Self::MaterializedRowMajor(v)
+                }
+                WireDenseDeltaSourceExternalJson::LowRankFactors(lr) => Self::LowRankFactors {
+                    rank: lr.rank,
+                    left_rows_by_rank: lr.left_rows_by_rank,
+                    right_rank_by_cols: lr.right_rank_by_cols,
+                },
+            },
+            WireDenseDeltaSourceJson::InternallyTagged(tag) => match tag {
+                WireDenseDeltaSourceTaggedJson::MaterializedRowMajor { data } => {
+                    Self::MaterializedRowMajor(data)
+                }
+                WireDenseDeltaSourceTaggedJson::LowRankFactors {
+                    rank,
+                    left_rows_by_rank,
+                    right_rank_by_cols,
+                } => Self::LowRankFactors {
+                    rank,
+                    left_rows_by_rank,
+                    right_rank_by_cols,
+                },
+            },
+            WireDenseDeltaSourceJson::FlatRowMajor(v) => Self::MaterializedRowMajor(v),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum WireProtectedSubspaceJson {
+    Subspace(crate::numerics::subspace::OrthonormalSubspace),
+    BasisRows(Vec<Vec<f64>>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WireProjectedDenseEditJson {
+    tensor_name: String,
+    rows: usize,
+    cols: usize,
+    #[serde(default)]
+    source: Option<WireDenseDeltaSourceJson>,
+    #[serde(default)]
+    delta_row_major: Option<Vec<f32>>,
+    #[serde(default)]
+    rank: Option<NonZeroUsize>,
+    #[serde(default)]
+    left_rows_by_rank: Option<Vec<f32>>,
+    #[serde(default)]
+    right_rank_by_cols: Option<Vec<f32>>,
+    #[serde(default, alias = "protected_basis_rows")]
+    protected_input_subspace: Option<WireProtectedSubspaceJson>,
+    #[serde(default)]
+    protected_input_basis_rows: Option<Vec<f64>>,
+    #[serde(default)]
+    q_rank: Option<usize>,
+}
+
+impl WireProjectedDenseEditJson {
+    fn into_spec(self) -> Result<ProjectedDenseEditSpec> {
+        let source = if let Some(src) = self.source {
+            DenseDeltaSource2D::from(src)
+        } else if let Some(flat) = self.delta_row_major {
+            DenseDeltaSource2D::MaterializedRowMajor(flat)
+        } else if let (Some(rank), Some(left_rows_by_rank), Some(right_rank_by_cols)) =
+            (self.rank, self.left_rows_by_rank, self.right_rank_by_cols)
+        {
+            DenseDeltaSource2D::LowRankFactors {
+                rank,
+                left_rows_by_rank,
+                right_rank_by_cols,
+            }
+        } else {
+            bail!(
+                "projected_dense_edits entry on {:?} missing `source` / `delta_row_major` / low-rank factors",
+                self.tensor_name
+            );
+        };
+
+        let protected_input_subspace = match self.protected_input_subspace {
+            Some(WireProtectedSubspaceJson::Subspace(sub)) => sub,
+            Some(WireProtectedSubspaceJson::BasisRows(rows_2d)) => {
+                if rows_2d.is_empty() {
+                    crate::numerics::subspace::OrthonormalSubspace::empty(self.cols)
+                } else {
+                    for r in &rows_2d {
+                        if r.len() != self.cols {
+                            bail!(
+                                "projected_dense_edits on {:?}: basis row len ({}) != cols ({})",
+                                self.tensor_name,
+                                r.len(),
+                                self.cols
+                            );
+                        }
+                    }
+                    let mat = StateMatrix::from_rows("projected_dense_edit_basis", &rows_2d)?;
+                    crate::numerics::subspace::OrthonormalSubspace::from_row_space_svd(
+                        "projected_dense_edit_basis",
+                        &mat,
+                        1e-9,
+                        rows_2d.len().min(self.cols),
+                    )?
+                }
+            }
+            None => {
+                if let Some(flat_basis) = self.protected_input_basis_rows {
+                    if flat_basis.is_empty() {
+                        crate::numerics::subspace::OrthonormalSubspace::empty(self.cols)
+                    } else {
+                        if self.cols == 0 || flat_basis.len() % self.cols != 0 {
+                            bail!(
+                                "projected_dense_edits on {:?}: protected_input_basis_rows len ({}) is not a multiple of cols ({})",
+                                self.tensor_name,
+                                flat_basis.len(),
+                                self.cols
+                            );
+                        }
+                        let inferred_r = flat_basis.len() / self.cols;
+                        if let Some(qr) = self.q_rank {
+                            if qr != inferred_r {
+                                bail!(
+                                    "projected_dense_edits on {:?}: q_rank ({qr}) != basis rows ({inferred_r})",
+                                    self.tensor_name
+                                );
+                            }
+                        }
+                        let mat = StateMatrix::try_new(
+                            "projected_dense_edit_basis_flat",
+                            inferred_r,
+                            self.cols,
+                            flat_basis,
+                        )?;
+                        crate::numerics::subspace::OrthonormalSubspace::from_row_space_svd(
+                            "projected_dense_edit_basis_flat",
+                            &mat,
+                            1e-9,
+                            inferred_r.min(self.cols),
+                        )?
+                    }
+                } else {
+                    crate::numerics::subspace::OrthonormalSubspace::empty(self.cols)
+                }
+            }
+        };
+
+        Ok(ProjectedDenseEditSpec {
+            tensor_name: self.tensor_name,
+            rows: self.rows,
+            cols: self.cols,
+            source,
+            protected_input_subspace,
+        })
     }
 }
 
@@ -705,54 +903,107 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     let is_inkling_ckpt = hf.model_type.as_deref().is_some_and(is_inkling2_model_type);
 
     let mut manifest_native_slot_edits: Vec<LayerNativeMlpReplaceSpec> = Vec::new();
+    let mut manifest_projected_dense_edits: Vec<ProjectedDenseEditSpec> = Vec::new();
+    let mut manifest_declares_zero_widen_identity = false;
     let mut pre_inspected_native: Option<(RuntimeProvenance, WireCartridgeManifestJson)> = None;
 
-    if !is_inkling_ckpt && !is_unpatched_base_cartridge_sentinel(cartridge_json) {
+    if !is_unpatched_base_cartridge_sentinel(cartridge_json) {
         if let Ok(raw_bytes) = std::fs::read(cartridge_json) {
             if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
                 if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(raw_str) {
-                    if let Some(ns_val) = raw_val
-                        .get("native_slot_replacements")
+                    if raw_val
+                        .get("placement_kind")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("zero_widen_identity")
+                    {
+                        manifest_declares_zero_widen_identity = true;
+                    }
+                    if let Some(pd_val) = raw_val
+                        .get("projected_dense_edits")
                         .filter(|v| !v.is_null())
                     {
-                        let parsed_wire: Vec<WireNativeMlpReplaceSpecJson> =
-                            serde_json::from_value(ns_val.clone()).with_context(|| {
+                        let parsed_pd: Vec<WireProjectedDenseEditJson> =
+                            serde_json::from_value(pd_val.clone()).with_context(|| {
                                 format!(
-                                    "invalid `native_slot_replacements` in {}",
+                                    "invalid `projected_dense_edits` in {}",
                                     cartridge_json.display()
                                 )
                             })?;
-                        manifest_native_slot_edits = parsed_wire
+                        manifest_projected_dense_edits = parsed_pd
                             .into_iter()
-                            .map(LayerNativeMlpReplaceSpec::from)
-                            .collect();
+                            .map(WireProjectedDenseEditJson::into_spec)
+                            .collect::<Result<Vec<_>>>()
+                            .with_context(|| {
+                                format!(
+                                    "invalid `projected_dense_edits` entry in {}",
+                                    cartridge_json.display()
+                                )
+                            })?;
+                    }
+                    if !is_inkling_ckpt {
+                        if let Some(ns_val) = raw_val
+                            .get("native_slot_replacements")
+                            .filter(|v| !v.is_null())
+                        {
+                            let parsed_wire: Vec<WireNativeMlpReplaceSpecJson> =
+                                serde_json::from_value(ns_val.clone()).with_context(|| {
+                                    format!(
+                                        "invalid `native_slot_replacements` in {}",
+                                        cartridge_json.display()
+                                    )
+                                })?;
+                            manifest_native_slot_edits = parsed_wire
+                                .into_iter()
+                                .map(LayerNativeMlpReplaceSpec::from)
+                                .collect();
+                        }
                     }
                 }
-                let is_native_placement = matches!(
-                    options.placement,
-                    Some(QwenExportPlacement::NativeSlotReplace)
-                );
-                if is_native_placement
-                    && (!manifest_native_slot_edits.is_empty()
-                        || !options.native_slot_edits.is_empty())
-                {
-                    let (prov, cart) = inspect_native_slot_manifest_pre_widen_guard(
-                        checkpoint_dir,
-                        cartridge_json,
-                        &raw_bytes,
-                        raw_str,
-                        &options.launch_options,
-                    )
-                    .context(
-                        "checkpoint <-> native-slot cartridge provenance verification failed before safetensors export",
-                    )?;
-                    pre_inspected_native = Some((prov, cart));
+                if !is_inkling_ckpt {
+                    let has_native_edits = !manifest_native_slot_edits.is_empty()
+                        || !options.native_slot_edits.is_empty();
+                    let has_proj_edits = !options.projected_dense_edits.is_empty()
+                        || !manifest_projected_dense_edits.is_empty();
+                    let is_native_placement = matches!(
+                        options.placement,
+                        Some(QwenExportPlacement::NativeSlotReplace)
+                    ) || (options.placement.is_none()
+                        && has_native_edits);
+                    let is_zero_slot_aux_export = !matches!(
+                        options.placement,
+                        Some(QwenExportPlacement::ZeroWidenIdentity { .. })
+                    ) && has_proj_edits;
+                    if (is_native_placement && (has_native_edits || has_proj_edits))
+                        || is_zero_slot_aux_export
+                    {
+                        let (prov, cart) = inspect_native_slot_manifest_pre_widen_guard(
+                            checkpoint_dir,
+                            cartridge_json,
+                            &raw_bytes,
+                            raw_str,
+                            &options.launch_options,
+                        )
+                        .context(
+                            "checkpoint <-> zero-widen-delta cartridge provenance verification failed before safetensors export",
+                        )?;
+                        pre_inspected_native = Some((prov, cart));
+                    }
                 }
             }
         }
     }
 
+    let resolved_projected_dense_edits: Vec<ProjectedDenseEditSpec> =
+        if !options.projected_dense_edits.is_empty() {
+            options.projected_dense_edits.clone()
+        } else {
+            manifest_projected_dense_edits
+        };
+
     if is_inkling_ckpt {
+        if !resolved_projected_dense_edits.is_empty() {
+            bail!("projected_dense_edits are not supported on 3D Inkling MoE exports");
+        }
         let inspected = inspect_cartridge(
             &checkpoint_dir.to_string_lossy(),
             cartridge_json,
@@ -843,7 +1094,11 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     }
 
     let placement = options.placement.clone().unwrap_or(
-        if !options.native_slot_edits.is_empty() {
+        if manifest_declares_zero_widen_identity {
+            QwenExportPlacement::ZeroWidenIdentity {
+                widened_slots: cart.widened_slots,
+            }
+        } else if !options.native_slot_edits.is_empty() || !manifest_native_slot_edits.is_empty() {
             QwenExportPlacement::NativeSlotReplace
         } else {
             QwenExportPlacement::ActiveWiden {
@@ -937,7 +1192,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         };
 
     let has_aux_edits =
-        !options.projected_dense_edits.is_empty() || !cart.vocab_patches.is_empty();
+        !resolved_projected_dense_edits.is_empty() || !cart.vocab_patches.is_empty();
     let (mut plan, exported_widened_slots) = match &placement {
         QwenExportPlacement::ZeroWidenIdentity { widened_slots } => {
             if !cart.vocab_patches.is_empty() {
@@ -946,10 +1201,10 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                     cart.vocab_patches.len()
                 );
             }
-            if !options.projected_dense_edits.is_empty() {
+            if !resolved_projected_dense_edits.is_empty() {
                 bail!(
                     "ZeroWidenIdentity forbids projected_dense_edits ({} present); zero-widen identity control must have strictly 0 delta",
-                    options.projected_dense_edits.len()
+                    resolved_projected_dense_edits.len()
                 );
             }
             if !manifest_native_slot_edits.is_empty() {
@@ -1045,7 +1300,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         }
     };
 
-    for proj in &options.projected_dense_edits {
+    for proj in &resolved_projected_dense_edits {
         if proj.protected_input_subspace.hidden_dim() != proj.cols {
             bail!(
                 "ProjectedDenseEditSpec on {:?}: protected_input_subspace dim ({}) != cols ({})",
@@ -1070,7 +1325,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         .with_context(|| format!("scheduling projected dense edit on {:?}", proj.tensor_name))?;
     }
 
-    let dense_targets_vocab = options.projected_dense_edits.iter().any(|p| {
+    let dense_targets_vocab = resolved_projected_dense_edits.iter().any(|p| {
         let t = p.tensor_name.as_str();
         t == "lm_head.weight"
             || t.ends_with(".lm_head.weight")
@@ -1084,7 +1339,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     let mut qwen3_vocab_layout_and_fim_before = None;
     if !cart.vocab_patches.is_empty()
         || dense_targets_vocab
-        || (is_qwen3_export && !options.projected_dense_edits.is_empty())
+        || (is_qwen3_export && !resolved_projected_dense_edits.is_empty())
     {
         let qwen_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(checkpoint_dir)
             .context("parsing Qwen config.json for vocab/FIM verification")?;

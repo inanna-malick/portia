@@ -225,6 +225,8 @@ fn build_category_fixture_data(d: usize) -> CategoryFixtureData {
                 split: SiblingObservationSplit::CalibrationFit,
                 world_weight: 1.0 + (i as f64) * 0.5,
                 k_div: Some(1),
+                layer_idx: None,
+                hook_point: None,
                 pre_divergence_pos_row: Some(pre_pos),
                 pre_divergence_neg_row: Some(pre_neg),
                 post_divergence_pos_mean: Some(post_pos),

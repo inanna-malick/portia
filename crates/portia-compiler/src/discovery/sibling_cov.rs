@@ -4,6 +4,7 @@
 use crate::error::V2CompilerError;
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{dot_f64, l2_norm, StateMatrix};
+use portia_core::relay::protocol::LayerHookPoint;
 use serde::{Deserialize, Serialize};
 
 /// Partition membership for a harvested sibling pair (`DevGuard` pairs are forbidden from `G_pair` fitting!).
@@ -21,6 +22,10 @@ pub struct SiblingPairObservation {
     pub split: SiblingObservationSplit,
     pub world_weight: f64,
     pub k_div: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_idx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_point: Option<LayerHookPoint>,
     /// Mandatory pre-decision cursor row (`prompt[-1]` when `k_div == Some(0)`, or consumed `k_div - 1`).
     pub pre_divergence_pos_row: Option<Vec<f64>>,
     pub pre_divergence_neg_row: Option<Vec<f64>>,
@@ -196,6 +201,47 @@ fn polish_nuisance_basis_against_intent(
     OrthonormalSubspace::from_orthonormal_parts(d, col_major, kept_svs, false)
 }
 
+fn validate_homogeneous_site_tags(
+    context: &'static str,
+    pairs: &[SiblingPairObservation],
+) -> Result<(), V2CompilerError> {
+    let mut seen_layer: Option<usize> = None;
+    let mut seen_hook: Option<LayerHookPoint> = None;
+    for pair in pairs {
+        if let Some(l) = pair.layer_idx {
+            if let Some(prev_l) = seen_layer {
+                if prev_l != l {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context,
+                        reason: format!(
+                            "mixed layer_idx ({prev_l} vs {l}) on sibling pair `{}`; filter by layer before fitting",
+                            pair.pair_id
+                        ),
+                    });
+                }
+            } else {
+                seen_layer = Some(l);
+            }
+        }
+        if let Some(hp) = pair.hook_point {
+            if let Some(prev_hp) = seen_hook {
+                if prev_hp != hp {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context,
+                        reason: format!(
+                            "mixed hook_point ({prev_hp:?} vs {hp:?}) on sibling pair `{}`; filter by hook_point before fitting",
+                            pair.pair_id
+                        ),
+                    });
+                }
+            } else {
+                seen_hook = Some(hp);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fit `G_pair = Σ w_i (m_i - m̄)(m_i - m̄)^T / Σ w_i` over `CalibrationFit` sibling midpoints
 /// `m_i = 0.5 * (post^+ + post^-)`, rejecting `DevGuard` rows and projecting orthogonal to `q_intent`.
 pub fn fit_weighted_sibling_midpoint_covariance(
@@ -212,6 +258,7 @@ pub fn fit_weighted_sibling_midpoint_covariance(
             ncols: hidden_dim,
         });
     }
+    validate_homogeneous_site_tags(CTX, pairs)?;
     if let Some(q) = q_intent {
         if q.hidden_dim() != hidden_dim {
             return Err(V2CompilerError::DimensionMismatch {
@@ -297,6 +344,7 @@ pub fn extract_strict_pre_divergence_cursors(
             ncols: hidden_dim,
         });
     }
+    validate_homogeneous_site_tags(CTX, pairs)?;
     let mut pos_flat = Vec::with_capacity(pairs.len() * hidden_dim);
     let mut neg_flat = Vec::with_capacity(pairs.len() * hidden_dim);
     for pair in pairs {
@@ -348,6 +396,8 @@ mod tests {
                 split: SiblingObservationSplit::CalibrationFit,
                 world_weight: 1.0,
                 k_div: Some(2),
+                layer_idx: None,
+                hook_point: None,
                 pre_divergence_pos_row: Some(vec![1.0, 0.0, 0.0, 0.0]),
                 pre_divergence_neg_row: Some(vec![0.0, 1.0, 0.0, 0.0]),
                 post_divergence_pos_mean: Some(vec![3.0, 2.0, 0.0, 0.0]),
@@ -358,6 +408,8 @@ mod tests {
                 split: SiblingObservationSplit::CalibrationFit,
                 world_weight: 3.0,
                 k_div: Some(1),
+                layer_idx: None,
+                hook_point: None,
                 pre_divergence_pos_row: Some(vec![0.0, 0.0, 1.0, 0.0]),
                 pre_divergence_neg_row: Some(vec![0.0, 0.0, 0.0, 1.0]),
                 post_divergence_pos_mean: Some(vec![-1.0, -2.0, 1.0, 0.0]),
@@ -389,6 +441,8 @@ mod tests {
             split: SiblingObservationSplit::CalibrationFit,
             world_weight: 1.0,
             k_div: Some(0),
+            layer_idx: None,
+            hook_point: None,
             pre_divergence_pos_row: None,
             pre_divergence_neg_row: Some(vec![1.0, 2.0]),
             post_divergence_pos_mean: Some(vec![3.0, 4.0]),

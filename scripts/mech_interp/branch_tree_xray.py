@@ -47,7 +47,15 @@ from .model_hooks import (
     _unwrap_language_model,
     load_qwen_for_mech_interp,
 )
-from worker_common.banks import resolve_fallback_bank_key
+from worker_common.banks import normalize_bank_key, resolve_fallback_bank_key
+
+MISSING_FAILURE_PROMPT_TOKENS_MSG = (
+    "failure record lacks captured prompt_token_ids; refusing to synthesize a fake prompt-only forward pass"
+)
+
+
+class _MissingCapturedPromptTokensError(ValueError):
+    """Fail-closed exception raised when a failure record omits captured `prompt_token_ids`."""
 
 ALL_XRAY_LENSES: Tuple[str, ...] = (
     "overview",
@@ -273,10 +281,19 @@ def reconstruct_node_lineage_spans(
     target_node = chain[-1]
     if target_node.get("node_kind") == "category_arm":
         raw_tids = target_node.get("prompt_token_ids")
-        tok_tuple = tuple(int(t) for t in raw_tids) if isinstance(raw_tids, list) and raw_tids else None
+        if not isinstance(raw_tids, list) or len(raw_tids) == 0:
+            raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+        tok_tuple = tuple(int(t) for t in raw_tids)
+        k_div = max(0, int(target_node.get("k_div") or 0))
+        raw_emit = target_node.get("emitted_token_ids") or []
+        emit_prefix = tuple(int(t) for t in raw_emit[:k_div]) if k_div > 0 else ()
         wire_txt = str(target_node.get("wire_text") or target_node.get("user_prompt") or "")
-        req_b = str(target_node.get("requested_bank") or "Base")
+        explicit_bank = target_node.get("active_bank")
+        req_b = str(explicit_bank or target_node.get("requested_bank") or "Base")
         spans_cat = [BranchWireSpan(req_b, req_b, wire_txt, "user_prompt", tok_tuple)]
+        if emit_prefix:
+            spans_cat.append(BranchWireSpan(req_b, req_b, "", "cursor", emit_prefix))
+        cursor_pos = len(tok_tuple) - 1 + len(emit_prefix)
         return {
             "node_kind": "category_arm",
             "tree_id": episode["tree_id"],
@@ -289,8 +306,12 @@ def reconstruct_node_lineage_spans(
             "task_kind": target_node.get("task_kind"),
             "fork_turn_index": 0,
             "observed_fork_mode": target_node.get("category_neg_target"),
+            "active_bank": explicit_bank,
+            "k_div": k_div,
+            "raw_stop_token_id": target_node.get("raw_stop_token_id"),
+            "decision_cursor_pos": cursor_pos,
             "spans": spans_cat,
-            "full_wire_text": wire_txt or (f"<token_ids:{len(tok_tuple)}>" if tok_tuple else ""),
+            "full_wire_text": wire_txt or f"<token_ids:{len(tok_tuple) + len(emit_prefix)}>",
         }
     spans: List[BranchWireSpan] = []
 
@@ -442,6 +463,14 @@ def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_lim
 
             if ungraded:
                 anomalies.append(f"{ep['tree_id']} n={n['node_id']} d={d} is UNGRADED")
+            if n.get("node_kind") == "category_arm" or (
+                report.get("source") == "category_failures_jsonl" and "prompt_token_ids" in n
+            ):
+                raw_ptids = n.get("prompt_token_ids")
+                if not isinstance(raw_ptids, list) or len(raw_ptids) == 0:
+                    anomalies.append(
+                        f"{ep['tree_id']} n={n['node_id']}: {MISSING_FAILURE_PROMPT_TOKENS_MSG}"
+                    )
             if d > 0:
                 pid = n.get("parent_node_id")
                 p_node = nodes_by_id.get(int(pid)) if pid is not None else None
@@ -497,9 +526,53 @@ def _normalize_category_model_family(raw_fam: Optional[str]) -> Optional[str]:
     return table.get(low, s)
 
 
-def _extract_category_arm_fields(row: Dict[str, Any], side: str, single_arm: bool = False) -> Dict[str, Any]:
+def _extract_stop_token_from_reason(stop_reason: Any) -> Optional[int]:
+    if isinstance(stop_reason, dict):
+        tid = stop_reason.get("token_id")
+        if tid is not None and not isinstance(tid, bool):
+            return int(tid)
+    elif isinstance(stop_reason, str):
+        s_low = stop_reason.strip().lower()
+        if s_low == "im_end_151645":
+            return 151645
+        if s_low == "im_start_151644":
+            return 151644
+        if s_low == "endoftext_151643":
+            return 151643
+    return None
+
+
+def _resolve_epoch_cartridge_path(
+    raw_cart: Any,
+    ep_dir: Path,
+    snap_cart: Optional[str],
+) -> Optional[str]:
+    if raw_cart is not None and str(raw_cart).strip():
+        s = str(raw_cart).strip()
+        if s.lower() in ("none", "stock"):
+            return None
+        cand = Path(s)
+        if cand.is_file():
+            return str(cand)
+        if not cand.is_absolute() and (ep_dir / cand).is_file():
+            return str(ep_dir / cand)
+        if snap_cart is not None:
+            return snap_cart
+        return s
+    return snap_cart
+
+
+def _extract_category_arm_fields(
+    row: Dict[str, Any],
+    side: str,
+    single_arm: bool = False,
+    *,
+    ep_manifest: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     arm_d = row.get(side) if isinstance(row.get(side), dict) else (row.get(f"{side}_observation") or {})
     idx_s = 0 if side == "left" else 1
+    is_failed_side = single_arm or str(row.get("failed_side") or "").strip().lower() == side
+    ep_m = ep_manifest or {}
 
     def _pick_seq(key: str) -> Optional[List[int]]:
         cand = row.get(f"{side}_{key}")
@@ -508,43 +581,127 @@ def _extract_category_arm_fields(row: Dict[str, Any], side: str, single_arm: boo
         if cand is None and isinstance(row.get("verdict"), dict) and isinstance(row["verdict"].get(side), dict):
             cand = row["verdict"][side].get(key)
         top = row.get(key)
-        if cand is None and isinstance(top, dict):
+        if (
+            isinstance(cand, list)
+            and len(cand) == 0
+            and is_failed_side
+            and isinstance(top, list)
+            and len(top) > 0
+            and not isinstance(top[0], list)
+        ):
+            cand = top
+        elif cand is None and isinstance(top, dict):
             cand = top.get(side)
         elif cand is None and isinstance(top, list) and top and isinstance(top[0], list) and idx_s < len(top):
             cand = top[idx_s]
-        elif cand is None and single_arm and isinstance(top, list):
+        elif cand is None and is_failed_side and isinstance(top, list):
             cand = top
         return [int(x) for x in cand] if isinstance(cand, list) else None
+
+    def _pick_stop_tid() -> Optional[int]:
+        other_side = "right" if side == "left" else "left"
+        cands: List[Any] = [
+            row.get(f"{side}_raw_stop_token_id"),
+            arm_d.get("raw_stop_token_id") if isinstance(arm_d, dict) else None,
+            (
+                row["verdict"][side].get("raw_stop_token_id")
+                if isinstance(row.get("verdict"), dict) and isinstance(row["verdict"].get(side), dict)
+                else None
+            ),
+        ]
+        top_stop = row.get("raw_stop_token_id")
+        if isinstance(top_stop, dict):
+            cands.append(top_stop.get(side))
+        elif is_failed_side or (
+            top_stop is not None and row.get(f"{other_side}_raw_stop_token_id") is None
+        ):
+            cands.append(top_stop)
+        for c in cands:
+            if c is not None and not isinstance(c, bool):
+                return int(c)
+        for sr in (
+            row.get(f"{side}_stop_reason"),
+            arm_d.get("stop_reason") if isinstance(arm_d, dict) else None,
+            row.get("stop_reason") if is_failed_side else None,
+        ):
+            tid_sr = _extract_stop_token_from_reason(sr)
+            if tid_sr is not None:
+                return tid_sr
+        return None
+
+    def _pick_active_bank() -> Optional[str]:
+        top_ab = row.get("active_bank")
+        cands_b: List[Any] = [
+            row.get(f"{side}_active_bank"),
+            row.get(f"{side}_requested_bank"),
+            arm_d.get("active_bank") if isinstance(arm_d, dict) else None,
+            arm_d.get("requested_bank") if isinstance(arm_d, dict) else None,
+            arm_d.get("bank") if isinstance(arm_d, dict) else None,
+            (
+                row["verdict"][side].get("active_bank")
+                if isinstance(row.get("verdict"), dict) and isinstance(row["verdict"].get(side), dict)
+                else None
+            ),
+            top_ab.get(side) if isinstance(top_ab, dict) else top_ab,
+            row.get("requested_bank"),
+            row.get("bank"),
+            ep_m.get("active_bank"),
+            ep_m.get("requested_bank"),
+            ep_m.get("bank"),
+        ]
+        for b_cand in cands_b:
+            if b_cand is None:
+                continue
+            if isinstance(b_cand, str) and not b_cand.strip():
+                continue
+            return normalize_bank_key(b_cand)
+        return None
 
     p_txt = (
         row.get(f"{side}_wire_text")
         or row.get(f"{side}_prompt")
         or row.get(f"{side}_user_prompt")
         or (arm_d.get("wire_text") or arm_d.get("user_prompt") or arm_d.get("prompt") if isinstance(arm_d, dict) else None)
-        or ((row.get("wire_text") or row.get("user_prompt") or row.get("prompt")) if single_arm else None)
+        or ((row.get("wire_text") or row.get("user_prompt") or row.get("prompt")) if is_failed_side else None)
         or ""
     )
     v_root = row.get("verdict")
     v_arm = v_root.get(side) if (isinstance(v_root, dict) and side in v_root) else (arm_d.get("verdict") if isinstance(arm_d, dict) else v_root)
+    arm_cart = (
+        row.get(f"{side}_cartridge_path")
+        or (arm_d.get("cartridge_path") if isinstance(arm_d, dict) else None)
+        or row.get("cartridge_path")
+        or ep_m.get("cartridge_path")
+    )
     return {
         "prompt_token_ids": _pick_seq("prompt_token_ids"),
         "emitted_token_ids": _pick_seq("emitted_token_ids"),
+        "raw_stop_token_id": _pick_stop_tid(),
+        "active_bank": _pick_active_bank(),
+        "cartridge_path": arm_cart,
         "wire_text": str(p_txt),
         "raw_verdict": v_arm if isinstance(v_arm, dict) else {},
     }
 
 
-def _infer_category_targets(
+def _infer_category_targets_and_cursor(
     row: Dict[str, Any], fail_arm: Dict[str, Any], pass_arm: Optional[Dict[str, Any]]
-) -> Tuple[str, str]:
+) -> Tuple[str, str, int]:
     pos_exp = row.get("pos_token") or row.get("expected_token") or (
         f"tok:{int(row['pos_token_id'])}" if row.get("pos_token_id") is not None else None
     )
     neg_obs = row.get("neg_token") or row.get("observed_token") or (
         f"tok:{int(row['neg_token_id'])}" if row.get("neg_token_id") is not None else None
     )
+    explicit_k_div = row.get("k_div")
+    k_div = int(explicit_k_div) if (explicit_k_div is not None and not isinstance(explicit_k_div, bool)) else 0
+
     fv = fail_arm["raw_verdict"]
     content = fv.get("content") if isinstance(fv.get("content"), dict) else {}
+    f_emit = list(fail_arm.get("emitted_token_ids") or [])
+    f_stop = fail_arm.get("raw_stop_token_id")
+    is_zero_token_eos = len(f_emit) == 0 and f_stop is not None
+
     if content.get("status") == "failed":
         reason = content.get("reason")
         if isinstance(reason, dict) and isinstance(reason.get("wrong_option"), dict):
@@ -553,19 +710,50 @@ def _infer_category_targets(
             if wo.get("observed"):
                 neg_obs = neg_obs or str(wo["observed"])
         elif reason == "tool_call_disallowed_in_row_a1":
-            neg_obs = neg_obs or "<tool_call>"
+            if not is_zero_token_eos:
+                neg_obs = neg_obs or "<tool_call>"
             pos_exp = pos_exp or "The"
 
-    f_emit = fail_arm.get("emitted_token_ids") or []
-    if neg_obs is None and f_emit:
-        neg_obs = f"tok:{int(f_emit[0])}"
     route = fv.get("route") if isinstance(fv.get("route"), dict) else {}
     exp_r = str(route.get("expected") or route.get("route") or "").lower()
+    p_emit = list((pass_arm or {}).get("emitted_token_ids") or [])
+    p_stop = (pass_arm or {}).get("raw_stop_token_id")
+    p_route = ((pass_arm or {}).get("raw_verdict") or {}).get("route") or {}
+    p_exp_r = str(p_route.get("expected") or p_route.get("route") or "").lower() if isinstance(p_route, dict) else ""
+    same_route_sibling = pass_arm is not None and (not exp_r or not p_exp_r or p_exp_r == exp_r)
+
+    if is_zero_token_eos:
+        k_div = 0
+        if neg_obs is None:
+            neg_obs = f"tok:{int(f_stop)}"
+    else:
+        f_full = f_emit + ([int(f_stop)] if f_stop is not None else [])
+        p_full = p_emit + ([int(p_stop)] if p_stop is not None else [])
+        if (
+            explicit_k_div is None
+            and pos_exp is None
+            and neg_obs is None
+            and same_route_sibling
+            and f_full
+            and p_full
+        ):
+            lcp = 0
+            while lcp < len(f_full) and lcp < len(p_full) and int(f_full[lcp]) == int(p_full[lcp]):
+                lcp += 1
+            if lcp < len(f_full) and lcp < len(p_full) and lcp <= len(f_emit) and lcp <= len(p_emit):
+                k_div = lcp
+                pos_exp = f"tok:{int(p_full[lcp])}"
+                neg_obs = f"tok:{int(f_full[lcp])}"
+        if neg_obs is None and k_div < len(f_emit):
+            neg_obs = f"tok:{int(f_emit[k_div])}"
+        elif neg_obs is None and f_emit:
+            neg_obs = f"tok:{int(f_emit[0])}"
+
     if pos_exp is None:
-        p_emit = (pass_arm or {}).get("emitted_token_ids") or []
-        p_route = ((pass_arm or {}).get("raw_verdict") or {}).get("route") or {}
-        p_exp_r = str(p_route.get("expected") or p_route.get("route") or "").lower() if isinstance(p_route, dict) else ""
-        if p_emit and p_exp_r == exp_r and (not f_emit or int(p_emit[0]) != int(f_emit[0])):
+        neg_tid_str = str(neg_obs or "")
+        if same_route_sibling and k_div < len(p_emit) and f"tok:{int(p_emit[k_div])}" != neg_tid_str:
+            pos_exp = f"tok:{int(p_emit[k_div])}"
+        elif p_emit and same_route_sibling and f"tok:{int(p_emit[0])}" != neg_tid_str:
             pos_exp = f"tok:{int(p_emit[0])}"
         elif exp_r == "refuse_scoped":
             pos_exp = "I"
@@ -575,11 +763,17 @@ def _infer_category_targets(
             pos_exp = "The"
     if neg_obs is None:
         neg_obs = "Sure" if pos_exp == "I" else ("A" if pos_exp != "A" else "B")
-    return str(pos_exp), str(neg_obs)
+    return str(pos_exp), str(neg_obs), max(0, int(k_div))
 
 
-def load_xray_eval_source(path: str | Path) -> Dict[str, Any]:
-    """Load SQL `eval_*.json` OR Category `<epoch_dir>/failures.jsonl` / `<run_dir>[/current]/failures.jsonl`."""
+def _infer_category_targets(
+    row: Dict[str, Any], fail_arm: Dict[str, Any], pass_arm: Optional[Dict[str, Any]]
+) -> Tuple[str, str]:
+    pos_t, neg_t, _ = _infer_category_targets_and_cursor(row, fail_arm, pass_arm)
+    return pos_t, neg_t
+
+
+def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool = True) -> Dict[str, Any]:
     p = Path(path)
     epoch_dir: Optional[Path] = None
     if p.is_dir():
@@ -602,6 +796,13 @@ def load_xray_eval_source(path: str | Path) -> Dict[str, Any]:
         try:
             parsed = json.loads(raw_text)
             if isinstance(parsed, dict) and "episodes" in parsed:
+                if fail_closed_capture:
+                    for ep_chk in parsed.get("episodes", []):
+                        for n_chk in ep_chk.get("nodes", []):
+                            if n_chk.get("node_kind") == "category_arm" and not _is_pass_verdict(n_chk.get("verdict")):
+                                ptids_chk = n_chk.get("prompt_token_ids")
+                                if not isinstance(ptids_chk, list) or len(ptids_chk) == 0:
+                                    raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
                 return parsed
         except json.JSONDecodeError:
             pass
@@ -611,6 +812,7 @@ def load_xray_eval_source(path: str | Path) -> Dict[str, Any]:
     if (ep_dir / "epoch_manifest.json").is_file():
         ep_manifest = json.loads((ep_dir / "epoch_manifest.json").read_text(encoding="utf-8"))
     snap_cart = str(ep_dir / "cartridge_snapshot.json") if (ep_dir / "cartridge_snapshot.json").is_file() else None
+    default_cart = _resolve_epoch_cartridge_path(ep_manifest.get("cartridge_path"), ep_dir, snap_cart)
     model_id = _normalize_category_model_family(ep_manifest.get("model_compatibility_family"))
     episodes: List[Dict[str, Any]] = []
 
@@ -629,18 +831,50 @@ def load_xray_eval_source(path: str | Path) -> Dict[str, Any]:
             or any(k in row for k in ("left", "right", "left_prompt_token_ids", "right_prompt_token_ids", "left_prompt", "right_prompt"))
             or (isinstance(row.get("verdict"), dict) and ("left" in row["verdict"] or "right" in row["verdict"]))
         )
-        left_a = _extract_category_arm_fields(row, "left", single_arm=not has_twin)
-        right_a = _extract_category_arm_fields(row, "right", single_arm=False) if has_twin else None
-        if outcome == "left_only_correct" and right_a is not None:
-            pos_t, neg_t = _infer_category_targets(row, right_a, left_a)
-            arm_specs = [(0, left_a, True, pos_t, neg_t), (1, right_a, False, pos_t, neg_t)]
-        elif outcome == "right_only_correct" and right_a is not None:
-            pos_t, neg_t = _infer_category_targets(row, left_a, right_a)
-            arm_specs = [(0, left_a, False, pos_t, neg_t), (1, right_a, True, pos_t, neg_t)]
-        else:
-            pos_t, neg_t = _infer_category_targets(row, left_a, right_a)
-            arm_specs = [(0, left_a, False, pos_t, neg_t)]
+        left_a = _extract_category_arm_fields(row, "left", single_arm=not has_twin, ep_manifest=ep_manifest)
+        right_a = (
+            _extract_category_arm_fields(row, "right", single_arm=False, ep_manifest=ep_manifest)
+            if has_twin
+            else None
+        )
 
+        top_ptids = row.get("prompt_token_ids")
+        has_any_captured_prompt = (
+            (isinstance(top_ptids, list) and len(top_ptids) > 0)
+            or bool(left_a["prompt_token_ids"])
+            or bool(right_a and right_a["prompt_token_ids"])
+        )
+        if fail_closed_capture and not has_any_captured_prompt:
+            raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+
+        if outcome == "left_only_correct" and right_a is not None:
+            pos_t, neg_t, k_div = _infer_category_targets_and_cursor(row, right_a, left_a)
+            if fail_closed_capture and not right_a["prompt_token_ids"]:
+                raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+            arm_specs = []
+            if left_a["prompt_token_ids"]:
+                arm_specs.append((0, left_a, True, pos_t, neg_t, k_div))
+            arm_specs.append((1, right_a, False, pos_t, neg_t, k_div))
+        elif outcome == "right_only_correct" and right_a is not None:
+            pos_t, neg_t, k_div = _infer_category_targets_and_cursor(row, left_a, right_a)
+            if fail_closed_capture and not left_a["prompt_token_ids"]:
+                raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+            arm_specs = [(0, left_a, False, pos_t, neg_t, k_div)]
+            if right_a["prompt_token_ids"]:
+                arm_specs.append((1, right_a, True, pos_t, neg_t, k_div))
+        else:
+            use_right_fail = right_a is not None and (
+                str(row.get("failed_side") or "").strip().lower() == "right"
+                or (not left_a["prompt_token_ids"] and bool(right_a["prompt_token_ids"]))
+            )
+            primary_fail = right_a if use_right_fail and right_a is not None else left_a
+            other_arm = left_a if use_right_fail else right_a
+            if fail_closed_capture and not primary_fail["prompt_token_ids"]:
+                raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+            pos_t, neg_t, k_div = _infer_category_targets_and_cursor(row, primary_fail, other_arm)
+            arm_specs = [(1 if use_right_fail else 0, primary_fail, False, pos_t, neg_t, k_div)]
+
+        row_cart = _resolve_epoch_cartridge_path(row.get("cartridge_path") or ep_manifest.get("cartridge_path"), ep_dir, snap_cart)
         nodes = [
             {
                 "node_kind": "category_arm",
@@ -654,15 +888,22 @@ def load_xray_eval_source(path: str | Path) -> Dict[str, Any]:
                 "wire_text": a_rec["wire_text"],
                 "prompt_token_ids": a_rec["prompt_token_ids"],
                 "emitted_token_ids": a_rec["emitted_token_ids"],
+                "raw_stop_token_id": a_rec["raw_stop_token_id"],
+                "k_div": kd,
+                "decision_cursor_pos": (len(a_rec["prompt_token_ids"]) - 1 + kd) if a_rec["prompt_token_ids"] else None,
+                "active_bank": a_rec["active_bank"],
+                "requested_bank": a_rec["active_bank"] or "Base",
+                "cartridge_path": _resolve_epoch_cartridge_path(a_rec.get("cartridge_path"), ep_dir, row_cart),
                 "category_pos_target": pt,
                 "category_neg_target": nt,
             }
-            for nid, a_rec, passed_f, pt, nt in arm_specs
+            for nid, a_rec, passed_f, pt, nt, kd in arm_specs
         ]
         episodes.append(
             {
                 "episode_index": pair_idx,
                 "tree_id": f"cat_ep{ep_idx_num:04d}_pair{pair_idx:04d}_{dom}",
+                "cartridge_path": row_cart,
                 "nodes": nodes,
             }
         )
@@ -671,10 +912,16 @@ def load_xray_eval_source(path: str | Path) -> Dict[str, Any]:
         "source": "category_failures_jsonl",
         "failures_jsonl_path": str(p),
         "model_id": model_id or "Qwen/Qwen3-0.6B",
-        "cartridge_path": snap_cart,
+        "cartridge_path": default_cart,
+        "active_bank": normalize_bank_key(ep_manifest["active_bank"]) if ep_manifest.get("active_bank") else None,
         "episodes": episodes,
         "retained_failures": [],
     }
+
+
+def load_xray_eval_source(path: str | Path) -> Dict[str, Any]:
+    """Load SQL `eval_*.json` OR Category `<epoch_dir>/failures.jsonl` / `<run_dir>[/current]/failures.jsonl`."""
+    return _load_xray_eval_source_impl(path, fail_closed_capture=True)
 
 
 def discover_differential_branch_pairs(
@@ -750,6 +997,11 @@ def discover_differential_branch_pairs(
                     "neg_mode": neg_m,
                     "fail_fork_turn": fork_t,
                     "fail_verdict": fc.get("verdict"),
+                    "active_bank": fc.get("active_bank") or report.get("active_bank"),
+                    "cartridge_path": fc.get("cartridge_path") or ep.get("cartridge_path") or report.get("cartridge_path"),
+                    "k_div": fc.get("k_div", 0),
+                    "raw_stop_token_id": fc.get("raw_stop_token_id"),
+                    "decision_cursor_pos": fc.get("decision_cursor_pos"),
                 }
                 if pid is not None:
                     sibling_pairs.append(entry)
@@ -2039,7 +2291,7 @@ def render_sibling_deltanet_erasure_card(
             scope_pass = DeltaNetStateScope(model=proxy_pass, tokenizer=tokenizer, model_name=model_id)
         else:
             if manifest is not None:
-                mounter.mount("Base")
+                mounter.mount_stock_w0()
             proxy_pass = _IncrementalSpanScheduledModelProxy(model, mounter, None, pass_tok_spans)
             scope_pass = DeltaNetStateScope(model=proxy_pass, tokenizer=tokenizer, model_name=model_id)
         pass_ana = scope_pass.analyze_trajectory(
@@ -2359,7 +2611,10 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             return out_empty
         spot = {"source": "frontier_sqlite", "db": str(args.db), "where": args.where, "matched": len(pairs)}
     else:
-        report = load_xray_eval_source(args.eval_json)
+        if getattr(args, "spot_check_only", False):
+            report = _load_xray_eval_source_impl(args.eval_json, fail_closed_capture=False)
+        else:
+            report = load_xray_eval_source(args.eval_json)
         spot = spot_check_eval_report_context_windows(report)
         (out_dir / "context_window_spotcheck.json").write_text(json.dumps(spot, indent=2), encoding="utf-8")
         print(
@@ -2407,6 +2662,11 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                     "neg_mode": neg_m,
                     "fail_fork_turn": fork_t,
                     "fail_verdict": fc.get("verdict"),
+                    "active_bank": fc.get("active_bank") or report.get("active_bank"),
+                    "cartridge_path": fc.get("cartridge_path") or ep_match.get("cartridge_path") or report.get("cartridge_path"),
+                    "k_div": fc.get("k_div", 0),
+                    "raw_stop_token_id": fc.get("raw_stop_token_id"),
+                    "decision_cursor_pos": fc.get("decision_cursor_pos"),
                 }
             ]
         else:
@@ -2466,31 +2726,34 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
         cat_banks = list((manifest or {}).get("banks", {}).keys())
         default_cat_bank = cat_banks[0] if len(cat_banks) == 1 else ("OrientTrunk" if "OrientTrunk" in cat_banks else "Base")
 
-        def _hydrate_category_rec(rec_d: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        def _hydrate_category_rec(
+            rec_d: Optional[Dict[str, Any]], *, fallback_bank: Optional[str] = None
+        ) -> Optional[Dict[str, Any]]:
             if rec_d is None or rec_d.get("node_kind") != "category_arm":
                 return rec_d
+            rec_bank = str(rec_d.get("active_bank") or fallback_bank or default_cat_bank)
             hyd_spans: List[BranchWireSpan] = []
             for sp in rec_d["spans"]:
-                if sp.token_ids is not None:
-                    txt_h = sp.text or tokenizer.decode(list(sp.token_ids))
-                    hyd_spans.append(BranchWireSpan(default_cat_bank, default_cat_bank, txt_h, sp.span_role, sp.token_ids))
-                else:
-                    raw_t = sp.text
-                    if raw_t and "<|im_start|>" not in raw_t and "base" not in grp_model_id.lower():
-                        raw_t = f"<|im_start|>user\n{raw_t}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                    hyd_spans.append(BranchWireSpan(default_cat_bank, default_cat_bank, raw_t, sp.span_role, None))
+                if not sp.token_ids:
+                    raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+                txt_h = sp.text or tokenizer.decode(list(sp.token_ids))
+                hyd_spans.append(BranchWireSpan(rec_bank, rec_bank, txt_h, sp.span_role, sp.token_ids))
             rec_d["spans"] = hyd_spans
+            rec_d["active_bank"] = rec_bank
             rec_d["full_wire_text"] = "".join(s.text for s in hyd_spans)
             return rec_d
 
         for idx, pm in grp_items:
             ep = pm["episode"]
             pass_nid = pm.get("pass_node_id")
+            pair_fb_bank = pm.get("active_bank")
             rec_pass = _hydrate_category_rec(
-                reconstruct_node_lineage_spans(ep, int(pass_nid)) if pass_nid is not None else None
+                reconstruct_node_lineage_spans(ep, int(pass_nid)) if pass_nid is not None else None,
+                fallback_bank=pair_fb_bank,
             )
             rec_fail = _hydrate_category_rec(
-                reconstruct_node_lineage_spans(ep, pm["fail_node_id"], stop_before_turn=pm["fail_fork_turn"])
+                reconstruct_node_lineage_spans(ep, pm["fail_node_id"], stop_before_turn=pm["fail_fork_turn"]),
+                fallback_bank=pair_fb_bank,
             )
             assert rec_fail is not None
             is_cat = rec_fail.get("node_kind") == "category_arm"
@@ -2506,13 +2769,14 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                 pm = dict(pm, pos_mode=repr(tokenizer.decode([pos_tid]))[1:-1] or f"tok_{pos_tid}")
             if str(pm["neg_mode"]).startswith("tok:"):
                 pm = dict(pm, neg_mode=repr(tokenizer.decode([neg_tid]))[1:-1] or f"tok_{neg_tid}")
-            active_b_pair = default_cat_bank if is_cat else "OrientTrunk"
+            active_b_pair = str(rec_fail.get("active_bank") or default_cat_bank) if is_cat else "OrientTrunk"
             pass_tag = f"n{pass_nid}" if pass_nid is not None else "nopass"
             stem = f"branch_xray_{idx:02d}_{pm['tree_id']}_{pass_tag}_vs_n{pm['fail_node_id']}"
 
             rec_summary: Dict[str, Any] = {
                 "model_id": grp_model_id,
                 "cartridge_path": grp_cart_path,
+                "active_bank": active_b_pair,
                 "tree_id": pm["tree_id"],
                 "episode_index": pm["episode_index"],
                 "pair_kind": pm["pair_kind"],
@@ -2523,6 +2787,9 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                 "lineage": pm["lineage"],
                 "pos_mode": pm["pos_mode"],
                 "neg_mode": pm["neg_mode"],
+                "k_div": rec_fail.get("k_div", pm.get("k_div", 0)),
+                "raw_stop_token_id": rec_fail.get("raw_stop_token_id", pm.get("raw_stop_token_id")),
+                "decision_cursor_pos": rec_fail.get("decision_cursor_pos", pm.get("decision_cursor_pos")),
                 "figures": {},
             }
 

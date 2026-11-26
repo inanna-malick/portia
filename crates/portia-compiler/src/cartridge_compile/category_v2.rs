@@ -12,7 +12,8 @@ use crate::concolic::label_permuted::{
     LabelPermutedControlReceipt, TwinFamilyFitGroup,
 };
 use crate::concolic::sham_c1::{
-    compile_native_slot_sham_replace_spec, compile_placement_matched_sham_c1, ShamC1PlacementSpec,
+    compile_native_slot_sham_replace_spec, compile_placement_matched_sham_c1,
+    compile_vocab_patches_sham_c1, ShamC1ControlReceipt, ShamC1PlacementSpec,
 };
 use crate::discovery::sibling_cov::{
     extract_strict_pre_divergence_cursors, fit_weighted_sibling_midpoint_covariance,
@@ -28,10 +29,16 @@ use crate::ir::lowered_plan::{
 };
 use crate::ir::{CaptureStageSpec, Circuit, HostSpan, Organ};
 use crate::numerics::subspace::OrthonormalSubspace;
-use crate::numerics::{dot_f64, effective_rmsnorm_scale, l2_norm, normalize_unit_vec, StateMatrix};
+use crate::numerics::{
+    dot_f64, effective_rmsnorm_scale, l2_norm, normalize_unit_vec, silu_f64, StateMatrix,
+};
 pub use crate::phase_mmu::dc_slots::{compile_bf16_zero_slot, compile_strict_dc_slot};
-use crate::solvers::conic::carrier::{eval_deployed_bf16_swiglu_column, ExactBf16ZeroConfig};
-use crate::solvers::swiglu::slot_ablation::certify_native_slot_ablation;
+use crate::solvers::conic::carrier::{
+    eval_bf16_silu, eval_deployed_bf16_swiglu_column, ExactBf16ZeroConfig,
+};
+use crate::solvers::swiglu::slot_ablation::{
+    certify_native_slot_ablation, NativeSlotAblationCertificate,
+};
 use crate::solvers::V2SolverConfig;
 use crate::wire::receipt::{ModeDecodeAudit, ResidualSource};
 use crate::wire::{
@@ -39,10 +46,13 @@ use crate::wire::{
     WireSlotEntryJson, WireVocabChannelPatchJson, DEFAULT_SWIGLU_LEAK_CEILING,
 };
 use anyhow::{bail, Context, Result};
+use half::bf16;
 use portia_core::{LayerIndex, MountPolicy, RmsNormWeightConvention, WireBankKey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const fn default_write_scale() -> f64 {
     0.25
@@ -209,6 +219,10 @@ pub struct CategoryV2CompileInputSpec {
     pub native_mlp_blocks: Vec<CategoryNativeMlpBlockSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vocab_patches: Vec<WireVocabChannelPatchJson>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_vocab_rows: BTreeMap<u32, Vec<f64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_unembed_rows: BTreeMap<u32, Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emit_sham_c1_out: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,11 +378,92 @@ fn mean_firing_l2(states: &StateMatrix, slot: &CompiledSlotBf16) -> f64 {
     sum / (states.nrows().max(1) as f64)
 }
 
+#[derive(Debug, Clone)]
+struct SlotPostBf16Audit {
+    pos_rows_checked: usize,
+    min_pos_gate_bf16: f64,
+    min_pos_chordal_cos_bf16: f64,
+    max_off_gate_bf16: Option<f64>,
+    max_off_leak_l2_bf16: f64,
+    post_bf16_forbidden_leak: Option<f64>,
+    exact_zero_ok: bool,
+}
+
+fn eval_deployed_bf16_positive_audit(
+    states: &StateMatrix,
+    slot: &CompiledSlotBf16,
+    target_unit_dir: &[f64],
+) -> Result<(f64, f64), V2CompilerError> {
+    let d = states.hidden_dim();
+    if slot.w_gate.len() != d || slot.w_up.len() != d || slot.w_down.len() != d || target_unit_dir.len() != d {
+        return Err(V2CompilerError::DimensionMismatch {
+            context: "eval_deployed_bf16_positive_audit",
+            expected: d,
+            actual: slot.w_gate.len().min(target_unit_dir.len()),
+        });
+    }
+    let mut x_bf16 = vec![bf16::ZERO; d];
+    let mut y_f64 = vec![0.0_f64; d];
+    let mut min_gate = f64::INFINITY;
+    let mut min_cos = f64::INFINITY;
+
+    for r in 0..states.nrows() {
+        for (j, &xj) in states.row(r).iter().enumerate() {
+            x_bf16[j] = bf16::from_f64(xj);
+        }
+        let g_sum: f32 = x_bf16
+            .iter()
+            .zip(slot.w_gate.iter())
+            .map(|(&x, &w)| x.to_f32() * w.to_f32())
+            .sum();
+        let u_sum: f32 = x_bf16
+            .iter()
+            .zip(slot.w_up.iter())
+            .map(|(&x, &w)| x.to_f32() * w.to_f32())
+            .sum();
+        let g = bf16::from_f32(g_sum);
+        let u = bf16::from_f32(u_sum);
+        let act = bf16::from_f32(eval_bf16_silu(g).to_f32() * u.to_f32());
+        let act_f32 = act.to_f32();
+        for (j, &wd) in slot.w_down.iter().enumerate() {
+            y_f64[j] = f64::from(bf16::from_f32(act_f32 * wd.to_f32()).to_f32());
+        }
+        let yn = l2_norm(&y_f64);
+        let cos_r = if yn > 1e-30 {
+            (dot_f64(&y_f64, target_unit_dir) / yn).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        min_gate = min_gate.min(g.to_f64());
+        min_cos = min_cos.min(cos_r);
+    }
+    Ok((min_gate, min_cos))
+}
+
+fn stack_state_matrices(context: &'static str, a: &StateMatrix, b: &StateMatrix) -> Result<StateMatrix, V2CompilerError> {
+    let d = a.hidden_dim();
+    if b.hidden_dim() != d {
+        return Err(V2CompilerError::DimensionMismatch {
+            context,
+            expected: d,
+            actual: b.hidden_dim(),
+        });
+    }
+    let mut rows = Vec::with_capacity(a.nrows() + b.nrows());
+    for r in 0..a.nrows() {
+        rows.push(a.row(r).to_vec());
+    }
+    for r in 0..b.nrows() {
+        rows.push(b.row(r).to_vec());
+    }
+    StateMatrix::from_rows(context, &rows)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_one_category_slot(
     rule_id: &str,
     slot_offset: usize,
-    pos0_mat: &StateMatrix,
+    pos0_mat: Option<&StateMatrix>,
     fit_mat: &StateMatrix,
     off_mat: Option<&StateMatrix>,
     guard_mat: Option<&StateMatrix>,
@@ -376,7 +471,7 @@ fn compile_one_category_slot(
     write_scale: f64,
     req_exact_zero: bool,
     q_protected: Option<&OrthonormalSubspace>,
-) -> Result<(CompiledSlotBf16, f64, Option<f64>, f64, bool), V2CompilerError> {
+) -> Result<(CompiledSlotBf16, SlotPostBf16Audit), V2CompilerError> {
     let d = fit_mat.hidden_dim();
     let mut dir_proj = unit_dir.to_vec();
     if let Some(qp) = q_protected.filter(|q| q.rank() > 0) {
@@ -388,31 +483,78 @@ fn compile_one_category_slot(
             norm: l2_norm(&dir_proj),
         }
     })?;
-    let mean_res_norm = (0..fit_mat.nrows())
-        .map(|r| l2_norm(fit_mat.row(r)))
+
+    let on_mat = match pos0_mat {
+        Some(p0) => stack_state_matrices("compile_one_category_slot(pos0_union_fit)", p0, fit_mat)?,
+        None => fit_mat.clone(),
+    };
+    let mean_res_norm = (0..on_mat.nrows())
+        .map(|r| l2_norm(on_mat.row(r)))
         .sum::<f64>()
-        / (fit_mat.nrows().max(1) as f64);
+        / (on_mat.nrows().max(1) as f64);
+
+    let solve_bf16_diode =
+        |on_states: &StateMatrix, off_states: &StateMatrix, z_cfg: ExactBf16ZeroConfig| {
+            let mut base_cfg =
+                V2SolverConfig::for_hidden_dim(d, on_states.nrows(), off_states.nrows());
+            base_cfg.g_pos_band = base_cfg.g_pos_band.max(1.25);
+            match compile_bf16_zero_slot(
+                rule_id,
+                slot_offset,
+                on_states,
+                off_states,
+                mean_res_norm.max(1.0),
+                &clean_dir,
+                write_scale,
+                q_protected,
+                &base_cfg,
+                z_cfg,
+            ) {
+                Ok(s) => Ok(s),
+                Err(_) => {
+                    let mut wide_cone_cfg = base_cfg;
+                    wide_cone_cfg.g_pos_target = 12.0;
+                    wide_cone_cfg.g_pos_band = 10.5;
+                    wide_cone_cfg.trust_radius = wide_cone_cfg.trust_radius.max(128.0);
+                    compile_bf16_zero_slot(
+                        rule_id,
+                        slot_offset,
+                        on_states,
+                        off_states,
+                        mean_res_norm.max(1.0),
+                        &clean_dir,
+                        write_scale,
+                        q_protected,
+                        &wide_cone_cfg,
+                        z_cfg,
+                    )
+                }
+            }
+        };
 
     let slot = if let Some(off) = off_mat {
-        let mut solver_cfg = V2SolverConfig::for_hidden_dim(d, fit_mat.nrows(), off.nrows());
-        solver_cfg.g_pos_band = solver_cfg.g_pos_band.max(1.25);
         let z_cfg = if req_exact_zero {
             ExactBf16ZeroConfig::default()
         } else {
             ExactBf16ZeroConfig { z_neg_max: -8.0, require_exact_bf16_zero: false }
         };
-        compile_bf16_zero_slot(
-            rule_id,
-            slot_offset,
-            fit_mat,
-            off,
-            mean_res_norm.max(1.0),
-            &clean_dir,
-            write_scale,
-            q_protected,
-            &solver_cfg,
-            z_cfg,
-        )?
+        let initial_slot = solve_bf16_diode(&on_mat, off, z_cfg)?;
+        if let Some(gm) = guard_mat {
+            let (guard_min_g, _) =
+                eval_deployed_bf16_positive_audit(gm, &initial_slot, &clean_dir)?;
+            if guard_min_g < 0.5 {
+                let on_with_guard = stack_state_matrices(
+                    "compile_one_category_slot(on_union_guard)",
+                    &on_mat,
+                    gm,
+                )?;
+                solve_bf16_diode(&on_with_guard, off, z_cfg)?
+            } else {
+                initial_slot
+            }
+        } else {
+            initial_slot
+        }
     } else {
         if req_exact_zero {
             return Err(V2CompilerError::InvalidConfig {
@@ -420,10 +562,10 @@ fn compile_one_category_slot(
                 reason: format!("`{rule_id}` sets require_exact_bf16_zero=true without off-states"),
             });
         }
-        compile_strict_dc_slot(
+        let (dc_slot, dc_cert) = compile_strict_dc_slot(
             rule_id,
             slot_offset,
-            pos0_mat,
+            pos0_mat.unwrap_or(fit_mat),
             fit_mat,
             guard_mat,
             q_protected,
@@ -431,13 +573,39 @@ fn compile_one_category_slot(
             &clean_dir,
             4.0,
             write_scale,
-        )?
-        .0
+        )?;
+        if let Some(gm_margin) = dc_cert.min_guard_margin_bf16 {
+            if !gm_margin.is_finite() || gm_margin <= 0.0 {
+                return Err(V2CompilerError::CarrierInfeasible {
+                    context: format!("{rule_id}(guard_states)"),
+                    hull_residual_l2: 0.0,
+                    min_margin: gm_margin,
+                });
+            }
+        }
+        dc_slot
     };
 
-    let min_pos_g = (0..fit_mat.nrows())
-        .map(|r| slot.eval_gate_and_act(fit_mat.row(r)).0)
-        .fold(f64::INFINITY, f64::min);
+    let (mut min_pos_g, mut min_pos_cos) =
+        eval_deployed_bf16_positive_audit(&on_mat, &slot, &clean_dir)?;
+    let mut pos_rows_checked = on_mat.nrows();
+    if let Some(gm) = guard_mat {
+        let (g_min_g, g_min_cos) = eval_deployed_bf16_positive_audit(gm, &slot, &clean_dir)?;
+        if !g_min_g.is_finite() || g_min_g <= 0.0 {
+            return Err(V2CompilerError::InfeasibleDiode {
+                rule: rule_id.to_string(),
+                status: format!("held-out positive guard_mat gate {g_min_g:.4} <= 0.0"),
+                min_pos_gate_bf16: g_min_g,
+                req_min_pos: 0.5,
+                max_neg_gate_bf16: 0.0,
+                req_max_neg: -8.0,
+            });
+        }
+        min_pos_g = min_pos_g.min(g_min_g);
+        min_pos_cos = min_pos_cos.min(g_min_cos);
+        pos_rows_checked += gm.nrows();
+    }
+
     let (max_off_l2, exact_zero_ok, max_off_g) = if let Some(off) = off_mat {
         let (l2, zf, mg) =
             eval_deployed_bf16_swiglu_column(off, &slot.w_gate, &slot.w_up, &slot.w_down)?;
@@ -445,7 +613,25 @@ fn compile_one_category_slot(
     } else {
         (0.0, false, None)
     };
-    Ok((slot, min_pos_g, max_off_g, max_off_l2, exact_zero_ok))
+
+    let post_bf16_forbidden_leak = q_protected.filter(|q| q.rank() > 0).map(|qp| {
+        let wd_f64: Vec<f64> = slot.w_down.iter().map(|v| v.to_f64()).collect();
+        let wn = l2_norm(&wd_f64).max(1e-12);
+        qp.leakage_norm(&wd_f64) / wn
+    });
+
+    Ok((
+        slot,
+        SlotPostBf16Audit {
+            pos_rows_checked,
+            min_pos_gate_bf16: min_pos_g,
+            min_pos_chordal_cos_bf16: min_pos_cos,
+            max_off_gate_bf16: max_off_g,
+            max_off_leak_l2_bf16: max_off_l2,
+            post_bf16_forbidden_leak,
+            exact_zero_ok,
+        },
+    ))
 }
 
 /// Compile a stratified label-permuted control slot and receipt (`concolic::label_permuted`).
@@ -467,7 +653,7 @@ pub fn compile_label_permuted_control(
     let attempt = compile_one_category_slot(
         "label_permuted_control",
         0,
-        &perm_pos,
+        None,
         &perm_pos,
         Some(&perm_neg),
         guard_mat,
@@ -550,12 +736,258 @@ fn collect_rot_obs(c: &Circuit, span: &HostSpan, out: &mut Vec<CategorySlotOblig
     }
 }
 
-fn write_json_parent(path: &Path, val: &serde_json::Value) -> Result<()> {
-    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(p)?;
+fn write_json_atomic(path: &Path, val: &serde_json::Value) -> Result<()> {
+    use std::io::Write;
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed creating parent directory {}", parent.display()))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact.json");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".tmp.{file_name}.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
+
+    let payload = serde_json::to_vec_pretty(val)?;
+    let write_res = (|| -> Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)
+            .with_context(|| format!("failed creating temp file {}", tmp_path.display()))?;
+        f.write_all(&payload)
+            .with_context(|| format!("failed writing temp file {}", tmp_path.display()))?;
+        f.sync_all()
+            .with_context(|| format!("failed fsyncing temp file {}", tmp_path.display()))?;
+        drop(f);
+        std::fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "failed atomically renaming {} -> {}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    std::fs::write(path, serde_json::to_vec_pretty(val)?)?;
-    Ok(())
+    write_res
+}
+
+fn resolve_exact_native_slot_ablation(
+    blk: &DownstreamSwigluBlock,
+    cal_mat: &StateMatrix,
+    explicit_slots: &[Option<usize>],
+    max_allowed_delta_l2: f64,
+) -> Result<(Vec<usize>, NativeSlotAblationCertificate), V2CompilerError> {
+    const CTX: &str = "resolve_exact_native_slot_ablation";
+    let k = explicit_slots.len();
+    let m = blk.intermediate_size;
+    let d = blk.hidden_dim;
+    if k == 0 || k > m {
+        return Err(V2CompilerError::InvalidConfig {
+            context: CTX,
+            reason: format!("num_slots ({k}) must be in 1..={m}"),
+        });
+    }
+
+    let mut reserved = BTreeSet::new();
+    for &exp_opt in explicit_slots {
+        if let Some(sj) = exp_opt {
+            if sj >= m {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: CTX,
+                    reason: format!(
+                        "explicit_native_slot_index {sj} out of bounds for layer {} intermediate_size {m}",
+                        blk.layer_idx
+                    ),
+                });
+            }
+            if !reserved.insert(sj) {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: CTX,
+                    reason: format!(
+                        "duplicate explicit_native_slot_index {sj} at layer {}",
+                        blk.layer_idx
+                    ),
+                });
+            }
+        }
+    }
+
+    let all_ranked = if explicit_slots.iter().any(Option::is_none) {
+        Some(certify_native_slot_ablation(
+            blk,
+            cal_mat,
+            m,
+            max_allowed_delta_l2,
+        )?)
+    } else {
+        None
+    };
+
+    let mut s_idxs = Vec::with_capacity(k);
+    let mut auto_cursor = 0usize;
+    for &exp_opt in explicit_slots {
+        if let Some(sj) = exp_opt {
+            s_idxs.push(sj);
+        } else {
+            let ranked = all_ranked.as_ref().expect("ranked present when None exists");
+            let mut chosen = None;
+            while auto_cursor < ranked.candidate_slot_indices.len() {
+                let cand = ranked.candidate_slot_indices[auto_cursor];
+                auto_cursor += 1;
+                if reserved.insert(cand) {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            let sj = chosen.ok_or_else(|| V2CompilerError::InvalidConfig {
+                context: CTX,
+                reason: format!("exhausted native MLP slots at layer {}", blk.layer_idx),
+            })?;
+            s_idxs.push(sj);
+        }
+    }
+
+    let n_rows = cal_mat.nrows();
+    let col_norms: Vec<f64> = (0..m).map(|j| l2_norm(blk.w_down_cols.row(j))).collect();
+    let mut acts = vec![0.0_f64; n_rows * m];
+    let mut slot_worst_write = vec![0.0_f64; m];
+    for r in 0..n_rows {
+        let xr = cal_mat.row(r);
+        let row_acts = &mut acts[r * m..(r + 1) * m];
+        for j in 0..m {
+            let act_rj = silu_f64(dot_f64(blk.w_gate.row(j), xr)) * dot_f64(blk.w_up.row(j), xr);
+            row_acts[j] = act_rj;
+            let write_l2 = act_rj.abs() * col_norms[j];
+            if write_l2 > slot_worst_write[j] {
+                slot_worst_write[j] = write_l2;
+            }
+        }
+    }
+
+    let per_slot_max_write_l2: Vec<f64> = s_idxs.iter().map(|&sj| slot_worst_write[sj]).collect();
+    let mut joint_ablation_max_delta_l2 = 0.0_f64;
+    let mut sum_delta_sq = 0.0_f64;
+    let mut sum_full_sq = 0.0_f64;
+    let mut sum_state_sq = 0.0_f64;
+    let mut delta_vec = vec![0.0_f64; d];
+    let mut full_vec = vec![0.0_f64; d];
+
+    for r in 0..n_rows {
+        let row_acts = &acts[r * m..(r + 1) * m];
+        delta_vec.fill(0.0);
+        for &j in &s_idxs {
+            let a = row_acts[j];
+            if a != 0.0 {
+                for (dst, &cv) in delta_vec.iter_mut().zip(blk.w_down_cols.row(j).iter()) {
+                    *dst += a * cv;
+                }
+            }
+        }
+        full_vec.fill(0.0);
+        for (j, &a) in row_acts.iter().enumerate() {
+            if a != 0.0 {
+                for (dst, &cv) in full_vec.iter_mut().zip(blk.w_down_cols.row(j).iter()) {
+                    *dst += a * cv;
+                }
+            }
+        }
+        let delta_l2 = l2_norm(&delta_vec);
+        let full_l2 = l2_norm(&full_vec);
+        let state_l2 = l2_norm(cal_mat.row(r));
+        joint_ablation_max_delta_l2 = joint_ablation_max_delta_l2.max(delta_l2);
+        sum_delta_sq += delta_l2 * delta_l2;
+        sum_full_sq += full_l2 * full_l2;
+        sum_state_sq += state_l2 * state_l2;
+    }
+
+    let inv_n = 1.0 / (n_rows.max(1) as f64);
+    let rms_delta = (sum_delta_sq * inv_n).sqrt();
+    let rms_full = (sum_full_sq * inv_n).sqrt();
+    let rms_state = (sum_state_sq * inv_n).sqrt();
+    let joint_ablation_rms_ratio = if rms_delta <= 1e-15 {
+        0.0
+    } else if rms_full > 1e-15 {
+        rms_delta / rms_full
+    } else {
+        rms_delta / rms_state.max(1e-15)
+    };
+    let feasible_for_native_replace = joint_ablation_max_delta_l2 <= max_allowed_delta_l2;
+
+    Ok((
+        s_idxs.clone(),
+        NativeSlotAblationCertificate {
+            layer_idx: blk.layer_idx,
+            candidate_slot_indices: s_idxs,
+            per_slot_max_write_l2,
+            joint_ablation_max_delta_l2,
+            joint_ablation_rms_ratio,
+            max_allowed_delta_l2,
+            feasible_for_native_replace,
+        },
+    ))
+}
+
+fn build_bisimulation_receipt(
+    d: usize,
+    audits: &[SlotPostBf16Audit],
+    neg_rows_checked: usize,
+) -> WireBisimulationReceipt {
+    let post_forb = audits
+        .iter()
+        .filter_map(|a| a.post_bf16_forbidden_leak)
+        .reduce(f64::max);
+    WireBisimulationReceipt {
+        total_leaves_verified: audits.len(),
+        positive_rows_checked: audits.iter().map(|a| a.pos_rows_checked).sum(),
+        negative_rows_checked: neg_rows_checked,
+        min_positive_gate_pre_silu: audits
+            .iter()
+            .map(|a| a.min_pos_gate_bf16)
+            .fold(f64::INFINITY, f64::min),
+        max_negative_gate_pre_silu: audits
+            .iter()
+            .filter_map(|a| a.max_off_gate_bf16)
+            .fold(f64::NEG_INFINITY, f64::max),
+        max_negative_swiglu_leak_l2: audits
+            .iter()
+            .map(|a| a.max_off_leak_l2_bf16)
+            .fold(0.0, f64::max),
+        leak_ceiling: (DEFAULT_SWIGLU_LEAK_CEILING * ((d as f64) / 1024.0).sqrt().min(2.0))
+            .max(0.05),
+        min_positive_chordal_cosine: audits
+            .iter()
+            .map(|a| a.min_pos_chordal_cos_bf16)
+            .fold(f64::INFINITY, f64::min),
+        mode_decode: ModeDecodeAudit::Unchecked,
+        residual_source: ResidualSource::SolverPostFitGateAndPushAudit,
+        post_bf16_forbidden_leak_rad: post_forb,
+        post_bf16_forbidden_leak_tan: None,
+        epistemic_bridges: Vec::new(),
+        deltanet_controls: Vec::new(),
+        reflex_clamps: Vec::new(),
+    }
+}
+
+fn infeasible_control_receipt_path(lpo: &Path) -> PathBuf {
+    let stem = lpo
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("label_permuted");
+    lpo.with_file_name(format!("{stem}.infeasible_receipt.json"))
 }
 
 /// Compile a `portia-circuit-plan-v2` specification from `input_json` into `out_json` (plus any
@@ -613,7 +1045,14 @@ pub fn compile_category_v2_bundle(
         if !spec.vocab_patches.is_empty() || !spec.slot_obligations.is_empty() {
             bail!("ZeroWidenIdentity forbids vocab_patches and active slot_obligations");
         }
-        let base_inter = spec.base_intermediate_size.unwrap_or(3072);
+        let base_inter = spec
+            .base_intermediate_size
+            .filter(|&m| m > 0)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "ZeroWidenIdentity requires explicit non-zero `base_intermediate_size` (0 silent fallback)"
+                )
+            })?;
         let manifest = WireCartridgeManifestJson {
             header: model_family.as_ref().map(|fam| WireCartridgeHeader {
                 model_family: fam.clone(),
@@ -627,7 +1066,9 @@ pub fn compile_category_v2_bundle(
             ..Default::default()
         };
         manifest.verify_schema_integrity()?;
-        write_json_parent(out_json, &serde_json::to_value(&manifest)?)?;
+        let mut out_val = serde_json::to_value(&manifest)?;
+        out_val["placement_kind"] = serde_json::Value::String("zero_widen_identity".into());
+        write_json_atomic(out_json, &out_val)?;
         return Ok(CategoryCompileBundleOutput {
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
             model_family,
@@ -690,7 +1131,7 @@ pub fn compile_category_v2_bundle(
     let top_neg = lookup_rows(&sc_mats, &spec.negative_activations, &["negative_activations".into()]);
     let top_bg = lookup_rows(&sc_mats, &spec.background_activations, &["background_activations".into()]);
     let top_pos0 = lookup_rows(&sc_mats, &spec.pos0_activations, &["pos0_activations".into()]);
-    let mut guard_rows = lookup_rows(&sc_mats, &spec.guard_activations, &["guard_activations".into()]);
+    let base_guard_rows = lookup_rows(&sc_mats, &spec.guard_activations, &["guard_activations".into()]);
     let prot_rows = lookup_rows(&sc_mats, &spec.protected_subspace_rows, &["protected_subspace_rows".into(), "geometry.vocab_top_k_eigvecs".into()]);
     let raw_norm: Vec<f64> = if !spec.norm_weight.is_empty() {
         spec.norm_weight.clone()
@@ -702,7 +1143,8 @@ pub fn compile_category_v2_bundle(
         .len()
         .max(top_pos.first().map_or(0, Vec::len))
         .max(obligations.iter().find_map(|o| o.positive_activations.first().map(Vec::len)).unwrap_or(0))
-        .max(spec.target_readout_vector.len());
+        .max(spec.target_readout_vector.len())
+        .max(spec.vocab_patches.first().map_or(0, |vp| vp.embed_row.len()));
     if d == 0 {
         bail!("cannot infer `hidden_dim` from category_v2 compile input");
     }
@@ -734,29 +1176,62 @@ pub fn compile_category_v2_bundle(
         Some(OrthonormalSubspace::from_row_space_svd("q_prot", &pm, 1e-7, prot_rows.len().min(d.saturating_sub(2).max(1)))?)
     };
 
-    let fit_pairs: Vec<SiblingPairObservation> = spec
-        .sibling_pairs
-        .iter()
-        .filter(|p| p.split == SiblingObservationSplit::CalibrationFit)
-        .cloned()
-        .collect();
-    if !spec.sibling_pairs.is_empty() && fit_pairs.is_empty() {
-        let _ = fit_weighted_sibling_midpoint_covariance(&spec.sibling_pairs, d, None, 1)?;
-    }
-    for sp in spec.sibling_pairs.iter().filter(|p| p.split == SiblingObservationSplit::DevGuard) {
-        if let Some(ref r) = sp.pre_divergence_pos_row {
-            guard_rows.push(r.clone());
-        }
-    }
-    let guard_mat = (!guard_rows.is_empty()).then(|| StateMatrix::from_rows("guard", &guard_rows)).transpose()?;
-    let pre_div = (spec.use_strict_pre_divergence_cursors && !fit_pairs.is_empty())
-        .then(|| extract_strict_pre_divergence_cursors(&fit_pairs, d))
-        .transpose()?;
-
     let mut compiled = Vec::with_capacity(obligations.len());
     let mut exact_zero_all = true;
     for (ord, ob) in obligations.iter().enumerate() {
         let l = ob.layer_idx;
+        let ob_pairs: Vec<SiblingPairObservation> = spec
+            .sibling_pairs
+            .iter()
+            .filter(|p| p.layer_idx.is_none_or(|pl| pl == l))
+            .cloned()
+            .collect();
+        if !spec.sibling_pairs.is_empty() && ob_pairs.is_empty() {
+            bail!(
+                "sibling_pairs supplied ({} total), but 0 match obligation `{}` at layer_idx={l}",
+                spec.sibling_pairs.len(),
+                ob.obligation_id
+            );
+        }
+        let mut seen_hp = None;
+        for sp in &ob_pairs {
+            if let Some(hp) = sp.hook_point {
+                if let Some(prev) = seen_hp {
+                    if prev != hp {
+                        bail!(
+                            "mixed sibling_pairs hook_point ({prev:?} vs {hp:?}) for obligation `{}` at layer_idx={l}",
+                            ob.obligation_id
+                        );
+                    }
+                } else {
+                    seen_hp = Some(hp);
+                }
+            }
+        }
+        let ob_fit_pairs: Vec<SiblingPairObservation> = ob_pairs
+            .iter()
+            .filter(|p| p.split == SiblingObservationSplit::CalibrationFit)
+            .cloned()
+            .collect();
+        if !ob_pairs.is_empty() && ob_fit_pairs.is_empty() {
+            let _ = fit_weighted_sibling_midpoint_covariance(&ob_pairs, d, None, 1)?;
+        }
+        let mut ob_guard_rows = base_guard_rows.clone();
+        for sp in ob_pairs
+            .iter()
+            .filter(|p| p.split == SiblingObservationSplit::DevGuard)
+        {
+            if let Some(ref r) = sp.pre_divergence_pos_row {
+                ob_guard_rows.push(r.clone());
+            }
+        }
+        let ob_guard_mat = (!ob_guard_rows.is_empty())
+            .then(|| StateMatrix::from_rows("guard", &ob_guard_rows))
+            .transpose()?;
+        let pre_div = (spec.use_strict_pre_divergence_cursors && !ob_fit_pairs.is_empty())
+            .then(|| extract_strict_pre_divergence_cursors(&ob_fit_pairs, d))
+            .transpose()?;
+
         let pos_r = if !ob.positive_activations.is_empty() {
             ob.positive_activations.clone()
         } else if !top_pos.is_empty() {
@@ -782,7 +1257,9 @@ pub fn compile_category_v2_bundle(
             off_r.extend((0..nc.nrows()).map(|i| nc.row(i).to_vec()));
         }
         off_r.extend(if !ob.background_activations.is_empty() { ob.background_activations.clone() } else { top_bg.clone() });
-        let pos0_mat = if spec.pos0_is_off_state || p0_r.is_empty() { fit_mat.clone() } else { StateMatrix::from_rows("pos0", &p0_r)? };
+        let pos0_opt_mat = (!spec.pos0_is_off_state && !p0_r.is_empty())
+            .then(|| StateMatrix::from_rows("pos0", &p0_r))
+            .transpose()?;
         let off_mat = (!off_r.is_empty()).then(|| StateMatrix::from_rows("off", &off_r)).transpose()?;
 
         let unscaled: Vec<f64> = if let Some(p) = ob.promote_unembed.as_ref().or(spec.promote_unembed.as_ref()) {
@@ -806,29 +1283,43 @@ pub fn compile_category_v2_bundle(
             rule: ob.obligation_id.clone(),
             norm: 0.0,
         })?;
-        let cond_dir = if !fit_pairs.is_empty() {
-            condition_readout_with_sibling_cov(&raw_dir, &fit_pairs, q_prot.as_ref(), spec.sibling_cov_gamma, spec.sibling_max_nuisance_rank)?.0
+        let cond_dir = if !ob_fit_pairs.is_empty() {
+            condition_readout_with_sibling_cov(&raw_dir, &ob_fit_pairs, q_prot.as_ref(), spec.sibling_cov_gamma, spec.sibling_max_nuisance_rank)?.0
         } else {
             raw_dir
         };
         let req_zero = ob.require_exact_bf16_zero.unwrap_or(dom_exact_zero);
-        let (slot, min_pg, max_og, max_l2, ez_ok) = compile_one_category_slot(
+        let (slot, audit) = compile_one_category_slot(
             &ob.obligation_id,
             ord,
-            &pos0_mat,
+            pos0_opt_mat.as_ref(),
             &fit_mat,
             off_mat.as_ref(),
-            guard_mat.as_ref(),
+            ob_guard_mat.as_ref(),
             &cond_dir,
             ob.write_scale,
             req_zero,
             q_prot.as_ref(),
         )?;
-        if !req_zero || !ez_ok {
+        if !req_zero || !audit.exact_zero_ok {
             exact_zero_all = false;
         }
-        let fire = mean_firing_l2(&fit_mat, &slot);
-        compiled.push((ob.clone(), slot, cond_dir, pos0_mat, off_mat, fit_mat.nrows(), min_pg, max_og, max_l2, req_zero, fire));
+        let on_cal = match pos0_opt_mat.as_ref() {
+            Some(p0) => stack_state_matrices("cal_pos0_fit", p0, &fit_mat)?,
+            None => fit_mat.clone(),
+        };
+        let fire = mean_firing_l2(&on_cal, &slot);
+        compiled.push((
+            ob.clone(),
+            slot,
+            cond_dir,
+            on_cal,
+            off_mat,
+            ob_guard_mat,
+            audit,
+            req_zero,
+            fire,
+        ));
     }
 
     let is_native = matches!(
@@ -850,38 +1341,114 @@ pub fn compile_category_v2_bundle(
         };
         blocks.insert(l, (blk, b.max_allowed_ablation_delta_l2));
     }
-    let base_inter = spec.base_intermediate_size.or_else(|| blocks.values().next().map(|(b, _)| b.intermediate_size)).unwrap_or(3072);
-    let real_fire = compiled.iter().map(|c| c.10).sum::<f64>() / (compiled.len().max(1) as f64);
-    let (mut sham_out_opt, mut lp_out_opt, mut ab_outs) = (None, None, Vec::new());
+    let block_inter = if let Some((first_blk, _)) = blocks.values().next() {
+        let m0 = first_blk.intermediate_size;
+        for (blk, _) in blocks.values() {
+            if blk.intermediate_size != m0 {
+                bail!(
+                    "inconsistent native_mlp_blocks intermediate_size ({} vs {m0})",
+                    blk.intermediate_size
+                );
+            }
+        }
+        Some(m0)
+    } else {
+        None
+    };
+    if let (Some(exp_m), Some(blk_m)) = (spec.base_intermediate_size, block_inter) {
+        if exp_m != blk_m {
+            bail!("spec base_intermediate_size ({exp_m}) != native_mlp_blocks intermediate_size ({blk_m})");
+        }
+    }
+    let base_inter = spec
+        .base_intermediate_size
+        .filter(|&m| m > 0)
+        .or(block_inter.filter(|&m| m > 0))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "category_v2 compile requires explicit non-zero `base_intermediate_size` (or `native_mlp_blocks` witness)"
+            )
+        })?;
+    let is_qwen3_vocab = model_family
+        .as_deref()
+        .and_then(|f| portia_core::ModelFamily::parse_flexible(f).ok())
+        .is_some_and(|mf| mf.is_qwen3());
 
-    let (manifest, widened_emitted, native_emitted, bisim_ok, real_frob) = if is_native {
+    let real_fire = compiled.iter().map(|c| c.8).sum::<f64>() / (compiled.len().max(1) as f64);
+    let audits: Vec<SlotPostBf16Audit> = compiled.iter().map(|c| c.6.clone()).collect();
+    let neg_rows_checked: usize = compiled
+        .iter()
+        .map(|c| c.4.as_ref().map_or(0, StateMatrix::nrows))
+        .sum();
+    let bisim_opt = (!compiled.is_empty() && compiled.iter().all(|c| c.4.is_some()))
+        .then(|| build_bisimulation_receipt(d, &audits, neg_rows_checked));
+    let bisim_ok = bisim_opt.as_ref().map_or_else(
+        || {
+            compiled
+                .iter()
+                .all(|c| c.6.min_pos_gate_bf16 >= 0.5 && c.6.min_pos_chordal_cos_bf16 >= 0.5)
+        },
+        WireBisimulationReceipt::bisimulation_holds,
+    );
+
+    let (mut sham_out_opt, mut lp_out_opt, mut ab_outs) = (None, None, Vec::new());
+    let mut native_layer_slots: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+
+    let (manifest, widened_emitted, native_emitted, real_frob) = if is_native {
         let mut by_l: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (i, c) in compiled.iter().enumerate() {
             by_l.entry(c.0.layer_idx).or_default().push(i);
         }
-        let (mut wire_reps, mut sham_reps, mut sham_rcpts, mut certs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut wire_reps, mut sham_reps, mut sham_rcpts, mut certs) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut total_rep, mut d_sq) = (0usize, 0.0_f64);
         for (l, idxs) in &by_l {
-            let (blk, max_dl2) = blocks.get(l).ok_or_else(|| anyhow::anyhow!("missing native_mlp_blocks for layer {l}"))?;
+            let (blk, max_dl2) = blocks
+                .get(l)
+                .ok_or_else(|| anyhow::anyhow!("missing native_mlp_blocks for layer {l}"))?;
             let mut cal_r = Vec::new();
             for &i in idxs {
                 cal_r.extend((0..compiled[i].3.nrows()).map(|r| compiled[i].3.row(r).to_vec()));
                 if let Some(ref o) = compiled[i].4 {
                     cal_r.extend((0..o.nrows()).map(|r| o.row(r).to_vec()));
                 }
+                if let Some(ref gm) = compiled[i].5 {
+                    cal_r.extend((0..gm.nrows()).map(|r| gm.row(r).to_vec()));
+                }
             }
             let k = idxs.len();
-            let cert = certify_native_slot_ablation(blk, &StateMatrix::from_rows("cal", &cal_r)?, k, *max_dl2)?;
+            let explicit_slots: Vec<Option<usize>> = idxs
+                .iter()
+                .map(|&i| compiled[i].0.explicit_native_slot_index)
+                .collect();
+            let cal_mat = StateMatrix::from_rows("cal", &cal_r)?;
+            let (s_idxs, cert) =
+                resolve_exact_native_slot_ablation(blk, &cal_mat, &explicit_slots, *max_dl2)?;
             if !cert.feasible_for_native_replace {
-                bail!("native slot ablation infeasible at layer {l}");
+                bail!(
+                    "native slot ablation infeasible at layer {l} on slots {s_idxs:?} (joint_delta_l2={:.4} > max_allowed={max_dl2:.4})",
+                    cert.joint_ablation_max_delta_l2
+                );
             }
-            let s_idxs: Vec<usize> = idxs.iter().enumerate().map(|(p, &i)| compiled[i].0.explicit_native_slot_index.unwrap_or(cert.candidate_slot_indices[p])).collect();
+            native_layer_slots.insert(*l, s_idxs.clone());
             certs.push(cert);
-            let (mut bg, mut bu, mut bd, mut dg, mut du, mut dd) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            let (mut g_f, mut u_f, mut d_f) = (vec![0.0_f32; k * d], vec![0.0_f32; k * d], vec![0.0_f32; d * k]);
+            let (mut bg, mut bu, mut bd, mut dg, mut du, mut dd) = (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let (mut g_f, mut u_f, mut d_f) =
+                (vec![0.0_f32; k * d], vec![0.0_f32; k * d], vec![0.0_f32; d * k]);
             for (sp, (&sj, &ci)) in s_idxs.iter().zip(idxs).enumerate() {
                 let s = &compiled[ci].1;
-                let (b_g, b_u, b_d) = (blk.w_gate.row(sj).to_vec(), blk.w_up.row(sj).to_vec(), blk.w_down_cols.row(sj).to_vec());
+                let (b_g, b_u, b_d) = (
+                    blk.w_gate.row(sj).to_vec(),
+                    blk.w_up.row(sj).to_vec(),
+                    blk.w_down_cols.row(sj).to_vec(),
+                );
                 let d_g: Vec<f64> = s.w_gate.iter().zip(&b_g).map(|(w, w0)| w.to_f64() - w0).collect();
                 let d_u: Vec<f64> = s.w_up.iter().zip(&b_u).map(|(w, w0)| w.to_f64() - w0).collect();
                 let d_d: Vec<f64> = s.w_down.iter().zip(&b_d).map(|(w, w0)| w.to_f64() - w0).collect();
@@ -891,108 +1458,167 @@ pub fn compile_category_v2_bundle(
                     u_f[sp * d + c] = s.w_up[c].to_f32();
                     d_f[c * k + sp] = s.w_down[c].to_f32();
                 }
-                bg.push(b_g); bu.push(b_u); bd.push(b_d); dg.push(d_g); du.push(d_u); dd.push(d_d);
+                bg.push(b_g);
+                bu.push(b_u);
+                bd.push(b_d);
+                dg.push(d_g);
+                du.push(d_u);
+                dd.push(d_d);
             }
             if spec.emit_sham_c1_out.is_some() {
-                let (ss, sr) = compile_native_slot_sham_replace_spec(*l, &s_idxs, &bg, &bu, &bd, &dg, &du, &dd, d, q_prot.as_ref(), spec.control_seed)?;
+                let (ss, sr) = compile_native_slot_sham_replace_spec(
+                    *l,
+                    &s_idxs,
+                    &bg,
+                    &bu,
+                    &bd,
+                    &dg,
+                    &du,
+                    &dd,
+                    d,
+                    q_prot.as_ref(),
+                    spec.control_seed,
+                )?;
                 sham_reps.push(WireNativeMlpReplaceSpecJson::from(&ss));
                 sham_rcpts.push(sr);
             }
-            wire_reps.push(WireNativeMlpReplaceSpecJson { layer_index: *l, slot_indices: s_idxs, gate_rows: g_f, up_rows: u_f, down_cols: d_f });
+            wire_reps.push(WireNativeMlpReplaceSpecJson {
+                layer_index: *l,
+                slot_indices: s_idxs,
+                gate_rows: g_f,
+                up_rows: u_f,
+                down_cols: d_f,
+            });
             total_rep += k;
         }
         let m = WireCartridgeManifestJson {
-            header: model_family.as_ref().map(|fam| WireCartridgeHeader { model_family: fam.clone(), checkpoint_revision: spec.checkpoint_revision.clone(), capture_sha256: sc_rcpt.as_ref().map(|r| r.logical_capture_sha256.clone()) }),
+            header: model_family.as_ref().map(|fam| WireCartridgeHeader {
+                model_family: fam.clone(),
+                checkpoint_revision: spec.checkpoint_revision.clone(),
+                capture_sha256: sc_rcpt.as_ref().map(|r| r.logical_capture_sha256.clone()),
+            }),
             model_id: model_family.clone(),
             checkpoint_compatibility: plan.topology.as_ref().map(|t| t.compatibility.clone()),
             base_intermediate_size: base_inter,
             widened_slots: 0,
             vocab_patches: spec.vocab_patches.clone(),
+            bisimulation_receipt: bisim_opt.clone(),
             ..Default::default()
         };
         let mut doc = serde_json::to_value(&m)?;
         doc["native_slot_replacements"] = serde_json::to_value(&wire_reps)?;
         doc["native_slot_ablation_certificates"] = serde_json::to_value(&certs)?;
-        write_json_parent(out_json, &doc)?;
+        write_json_atomic(out_json, &doc)?;
         if let Some(ref so) = spec.emit_sham_c1_out {
-            let mut sd = serde_json::to_value(&m)?;
+            let mut sham_m = m.clone();
+            sham_m.bisimulation_receipt = None;
+            if !spec.vocab_patches.is_empty() {
+                let (sham_vp, vp_rcpt) = compile_vocab_patches_sham_c1(
+                    &spec.vocab_patches,
+                    &spec.base_vocab_rows,
+                    &spec.base_unembed_rows,
+                    is_qwen3_vocab,
+                    q_prot.as_ref(),
+                    spec.control_seed,
+                )?;
+                sham_m.vocab_patches = sham_vp;
+                sham_rcpts.push(vp_rcpt);
+            }
+            let mut sd = serde_json::to_value(&sham_m)?;
             sd["native_slot_replacements"] = serde_json::to_value(&sham_reps)?;
             sd["sham_c1_receipts"] = serde_json::to_value(&sham_rcpts)?;
-            write_json_parent(so, &sd)?;
+            write_json_atomic(so, &sd)?;
             sham_out_opt = Some(so.clone());
         }
         if let Some(ref abd) = spec.emit_slot_ablations_dir {
-            for (ord, rep) in wire_reps.iter().enumerate() {
+            let mut ord = 0usize;
+            for (rep_idx, rep) in wire_reps.iter().enumerate() {
                 let (blk, _) = &blocks[&rep.layer_index];
                 let k = rep.slot_indices.len();
-                let mut ab_rep = rep.clone();
-                let sj = rep.slot_indices[0];
-                for c in 0..d {
-                    ab_rep.gate_rows[c] = blk.w_gate.row(sj)[c] as f32;
-                    ab_rep.up_rows[c] = blk.w_up.row(sj)[c] as f32;
-                    ab_rep.down_cols[c * k] = blk.w_down_cols.row(sj)[c] as f32;
+                for (k_idx, &sj) in rep.slot_indices.iter().enumerate() {
+                    let mut ab_reps = wire_reps.clone();
+                    let target_rep = &mut ab_reps[rep_idx];
+                    for c in 0..d {
+                        target_rep.gate_rows[k_idx * d + c] = blk.w_gate.row(sj)[c] as f32;
+                        target_rep.up_rows[k_idx * d + c] = blk.w_up.row(sj)[c] as f32;
+                        target_rep.down_cols[c * k + k_idx] = blk.w_down_cols.row(sj)[c] as f32;
+                    }
+                    let p = abd.join(format!("slot_ablation_{ord}.json"));
+                    let mut ab_m = m.clone();
+                    ab_m.bisimulation_receipt = None;
+                    let mut ad = serde_json::to_value(&ab_m)?;
+                    ad["native_slot_replacements"] = serde_json::to_value(&ab_reps)?;
+                    write_json_atomic(&p, &ad)?;
+                    ab_outs.push(p);
+                    ord += 1;
                 }
-                let p = abd.join(format!("slot_ablation_{ord}.json"));
-                let mut ad = serde_json::to_value(&m)?;
-                ad["native_slot_replacements"] = serde_json::to_value(vec![ab_rep])?;
-                write_json_parent(&p, &ad)?;
-                ab_outs.push(p);
             }
         }
-        (m, 0, total_rep, compiled.iter().all(|c| c.6 >= 0.5), d_sq.sqrt())
+        (m, 0, total_rep, d_sq.sqrt())
     } else {
         let ws = match &plan.placement {
-            CircuitPlacementKind::StaticHfSafetensors { static_mode: StaticPlacementMode::WidenedMlp { widened_slots } } => *widened_slots,
+            CircuitPlacementKind::StaticHfSafetensors {
+                static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
+            } => *widened_slots,
             _ => spec.widened_slots.unwrap_or_else(|| compiled.len().max(1)),
         };
-        let (mut perm_st, mut banks, mut next_by_l, mut f_sq) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), 0.0_f64);
+        let (mut perm_st, mut banks, mut next_by_l, mut f_sq) =
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), 0.0_f64);
         for c in &compiled {
-            let rel = { let e = next_by_l.entry(c.0.layer_idx).or_insert(0usize); let v = *e; *e += 1; v };
+            let rel = {
+                let e = next_by_l.entry(c.0.layer_idx).or_insert(0usize);
+                let v = *e;
+                *e += 1;
+                v
+            };
             if rel >= ws {
-                bail!("widened slot capacity {ws} exhausted at layer {}", c.0.layer_idx);
+                bail!(
+                    "widened slot capacity {ws} exhausted at layer {}",
+                    c.0.layer_idx
+                );
             }
             let mut sb = c.1.clone();
             sb.slot_offset = rel;
             f_sq += slot_frob(&sb).powi(2);
             let entry = WireSlotEntryJson::from_contiguous_slots(&[sb], base_inter)?;
             let lk = LayerIndex::new(c.0.layer_idx);
-            match c.0.mount.as_ref().map_or(MountPolicy::PermanentStatic, MountTarget::policy) {
-                MountPolicy::PermanentStatic => perm_st.entry(lk).or_insert_with(Vec::new).push(entry),
+            match c
+                .0
+                .mount
+                .as_ref()
+                .map_or(MountPolicy::PermanentStatic, MountTarget::policy)
+            {
+                MountPolicy::PermanentStatic => {
+                    perm_st.entry(lk).or_insert_with(Vec::new).push(entry)
+                }
                 MountPolicy::DynamicBank(b) => {
                     if matches!(plan.placement, CircuitPlacementKind::StaticHfSafetensors { .. }) {
                         bail!(
                             "{}",
                             V2CompilerError::UnsupportedTopologyOrgan {
                                 organ: c.0.obligation_id.clone(),
-                                model_family: model_family.clone().unwrap_or_else(|| "static_hf_safetensors".into()),
+                                model_family: model_family
+                                    .clone()
+                                    .unwrap_or_else(|| "static_hf_safetensors".into()),
                                 reason: "StaticHfSafetensors forbids dynamic bank mounts".into(),
                             }
                         );
                     }
-                    banks.entry(WireBankKey(b)).or_insert_with(BTreeMap::new).entry(lk).or_insert_with(Vec::new).push(entry);
+                    banks
+                        .entry(WireBankKey(b))
+                        .or_insert_with(BTreeMap::new)
+                        .entry(lk)
+                        .or_insert_with(Vec::new)
+                        .push(entry);
                 }
             }
         }
-        let bisim = compiled.iter().all(|c| c.4.is_some()).then(|| WireBisimulationReceipt {
-            total_leaves_verified: compiled.len(),
-            positive_rows_checked: compiled.iter().map(|c| c.5).sum(),
-            negative_rows_checked: compiled.iter().map(|c| c.4.as_ref().map_or(0, StateMatrix::nrows)).sum(),
-            min_positive_gate_pre_silu: compiled.iter().map(|c| c.6).fold(f64::INFINITY, f64::min),
-            max_negative_gate_pre_silu: compiled.iter().filter_map(|c| c.7).fold(f64::NEG_INFINITY, f64::max),
-            max_negative_swiglu_leak_l2: compiled.iter().map(|c| c.8).fold(0.0, f64::max),
-            leak_ceiling: (DEFAULT_SWIGLU_LEAK_CEILING * ((d as f64) / 1024.0).sqrt().min(2.0)).max(0.05),
-            min_positive_chordal_cosine: 1.0,
-            mode_decode: ModeDecodeAudit::Unchecked,
-            residual_source: ResidualSource::SolverPostFitGateAndPushAudit,
-            post_bf16_forbidden_leak_rad: Some(0.0),
-            post_bf16_forbidden_leak_tan: Some(0.0),
-            epistemic_bridges: Vec::new(),
-            deltanet_controls: Vec::new(),
-            reflex_clamps: Vec::new(),
-        });
-        let b_ok = bisim.as_ref().map_or_else(|| compiled.iter().all(|c| c.6 >= 0.5), WireBisimulationReceipt::bisimulation_holds);
         let m = WireCartridgeManifestJson {
-            header: model_family.as_ref().map(|fam| WireCartridgeHeader { model_family: fam.clone(), checkpoint_revision: spec.checkpoint_revision.clone(), capture_sha256: sc_rcpt.as_ref().map(|r| r.logical_capture_sha256.clone()) }),
+            header: model_family.as_ref().map(|fam| WireCartridgeHeader {
+                model_family: fam.clone(),
+                checkpoint_revision: spec.checkpoint_revision.clone(),
+                capture_sha256: sc_rcpt.as_ref().map(|r| r.logical_capture_sha256.clone()),
+            }),
             model_id: model_family.clone(),
             checkpoint_compatibility: plan.topology.as_ref().map(|t| t.compatibility.clone()),
             base_intermediate_size: base_inter,
@@ -1000,63 +1626,246 @@ pub fn compile_category_v2_bundle(
             banks,
             permanent_static: perm_st,
             vocab_patches: spec.vocab_patches.clone(),
-            bisimulation_receipt: bisim,
+            bisimulation_receipt: bisim_opt,
             ..Default::default()
         };
         m.verify_compiled_circuit_integrity()?;
-        write_json_parent(out_json, &serde_json::to_value(&m)?)?;
+        write_json_atomic(out_json, &serde_json::to_value(&m)?)?;
         if let Some(ref so) = spec.emit_sham_c1_out {
-            let (sm, _, sr) = compile_placement_matched_sham_c1(&ShamC1PlacementSpec::WidenedSwiglu { active_manifest: Box::new(m.clone()) }, q_prot.as_ref(), spec.control_seed)?;
-            let mut sd = serde_json::to_value(sm.context("missing sham manifest")?)?;
-            sd["sham_c1_receipt"] = serde_json::to_value(&sr)?;
-            write_json_parent(so, &sd)?;
+            let mut slot_only_m = m.clone();
+            slot_only_m.vocab_patches.clear();
+            slot_only_m.bisimulation_receipt = None;
+            let mut sham_rcpts = Vec::new();
+            let mut sham_m = if ws > 0 && (!slot_only_m.permanent_static.is_empty() || !slot_only_m.banks.is_empty()) {
+                let (sm, _, sr) = compile_placement_matched_sham_c1(
+                    &ShamC1PlacementSpec::WidenedSwiglu {
+                        active_manifest: Box::new(slot_only_m),
+                    },
+                    q_prot.as_ref(),
+                    spec.control_seed,
+                )?;
+                sham_rcpts.push(sr);
+                sm.context("missing sham manifest")?
+            } else {
+                slot_only_m
+            };
+            if !spec.vocab_patches.is_empty() {
+                let (sham_vp, vp_rcpt) = compile_vocab_patches_sham_c1(
+                    &spec.vocab_patches,
+                    &spec.base_vocab_rows,
+                    &spec.base_unembed_rows,
+                    is_qwen3_vocab,
+                    q_prot.as_ref(),
+                    spec.control_seed,
+                )?;
+                sham_m.vocab_patches = sham_vp;
+                sham_rcpts.push(vp_rcpt);
+            }
+            sham_m.verify_compiled_circuit_integrity()?;
+            let combined_rcpt = ShamC1ControlReceipt {
+                seed: spec.control_seed,
+                placement_kind: if sham_rcpts.len() == 1 {
+                    sham_rcpts[0].placement_kind.clone()
+                } else {
+                    "widened_swiglu_and_vocab".to_string()
+                },
+                target_frobenius_norm: sham_rcpts
+                    .iter()
+                    .map(|r| r.target_frobenius_norm.powi(2))
+                    .sum::<f64>()
+                    .sqrt(),
+                emitted_frobenius_norm: sham_rcpts
+                    .iter()
+                    .map(|r| r.emitted_frobenius_norm.powi(2))
+                    .sum::<f64>()
+                    .sqrt(),
+                max_cosine_with_active: sham_rcpts
+                    .iter()
+                    .map(|r| r.max_cosine_with_active)
+                    .fold(0.0, f64::max),
+                protected_subspace_leak_l2: sham_rcpts
+                    .iter()
+                    .map(|r| r.protected_subspace_leak_l2.powi(2))
+                    .sum::<f64>()
+                    .sqrt(),
+            };
+            let mut sd = serde_json::to_value(&sham_m)?;
+            sd["sham_c1_receipt"] = serde_json::to_value(&combined_rcpt)?;
+            sd["sham_c1_receipts"] = serde_json::to_value(&sham_rcpts)?;
+            write_json_atomic(so, &sd)?;
             sham_out_opt = Some(so.clone());
         }
         if let Some(ref abd) = spec.emit_slot_ablations_dir {
             for ord in 0..compiled.len() {
                 let ab_m = ablate_manifest_slot(&m, ord)?;
                 let p = abd.join(format!("slot_ablation_{ord}.json"));
-                write_json_parent(&p, &serde_json::to_value(&ab_m)?)?;
+                write_json_atomic(&p, &serde_json::to_value(&ab_m)?)?;
                 ab_outs.push(p);
             }
         }
-        (m, ws, 0, b_ok, f_sq.sqrt())
+        (m, ws, 0, f_sq.sqrt())
     };
 
     if let Some(ref lpo) = spec.emit_label_permuted_out {
-        let groups: Vec<TwinFamilyFitGroup> = spec
+        let base_groups: Vec<TwinFamilyFitGroup> = spec
             .twin_family_groups
             .iter()
             .filter(|g| stratum_filter.is_none_or(|sf| g.stratum_key == sf))
             .cloned()
             .collect();
-        let c0 = &compiled[0];
-        let (perm_slot, lp_rcpt) = compile_label_permuted_control(
-            &groups, d, spec.control_seed, guard_mat.as_ref(), &c0.2, c0.0.write_scale, c0.9, q_prot.as_ref(), real_frob, real_fire,
-        )?;
-        let mut pm = manifest.clone();
-        pm.bisimulation_receipt = None;
-        let mut lpd = serde_json::to_value(&pm)?;
-        if let Some(mut ps) = perm_slot {
-            if is_native {
-                lpd["native_slot_replacements"] = serde_json::to_value(vec![WireNativeMlpReplaceSpecJson {
-                    layer_index: c0.0.layer_idx,
-                    slot_indices: vec![c0.0.explicit_native_slot_index.unwrap_or(0)],
-                    gate_rows: ps.w_gate.iter().map(|v| v.to_f32()).collect(),
-                    up_rows: ps.w_up.iter().map(|v| v.to_f32()).collect(),
-                    down_cols: ps.w_down.iter().map(|v| v.to_f32()).collect(),
-                }])?;
+        let mut perm_slots: Vec<Option<CompiledSlotBf16>> = Vec::with_capacity(compiled.len());
+        let mut lp_rcpts: Vec<LabelPermutedControlReceipt> = Vec::with_capacity(compiled.len());
+        for (ord, c) in compiled.iter().enumerate() {
+            let ob_groups: Vec<TwinFamilyFitGroup> = if let Some(ref ob_s) = c.0.stratum {
+                let scoped: Vec<TwinFamilyFitGroup> = base_groups
+                    .iter()
+                    .filter(|g| &g.stratum_key == ob_s)
+                    .cloned()
+                    .collect();
+                if scoped.len() >= 2 {
+                    scoped
+                } else {
+                    base_groups.clone()
+                }
             } else {
-                ps.slot_offset = 0;
-                pm.permanent_static.clear();
-                pm.banks.clear();
-                pm.permanent_static.insert(LayerIndex::new(c0.0.layer_idx), vec![WireSlotEntryJson::from_contiguous_slots(&[ps], base_inter)?]);
-                lpd = serde_json::to_value(&pm)?;
-            }
+                base_groups.clone()
+            };
+            let ob_seed = if ord == 0 {
+                spec.control_seed
+            } else {
+                spec.control_seed ^ (ord as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            };
+            let ob_real_frob = slot_frob(&c.1).max(real_frob / (compiled.len().max(1) as f64).sqrt());
+            let (ps_opt, rcpt) = compile_label_permuted_control(
+                &ob_groups,
+                d,
+                ob_seed,
+                None,
+                &c.2,
+                c.0.write_scale,
+                c.7,
+                q_prot.as_ref(),
+                ob_real_frob,
+                c.8.max(real_fire * 1e-6),
+            )?;
+            perm_slots.push(ps_opt);
+            lp_rcpts.push(rcpt);
         }
-        lpd["label_permuted_receipt"] = serde_json::to_value(&lp_rcpt)?;
-        write_json_parent(lpo, &lpd)?;
-        lp_out_opt = Some(lpo.clone());
+
+        if perm_slots.is_empty() || perm_slots.iter().any(Option::is_none) {
+            let _ = std::fs::remove_file(lpo);
+            let rcpt_path = infeasible_control_receipt_path(lpo);
+            let infeasible_doc = serde_json::json!({
+                "schema_version": CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+                "status": "infeasible_label_permuted_control",
+                "deployable_manifest": false,
+                "requested_out_json": lpo,
+                "obligations_total": compiled.len(),
+                "obligations_infeasible": perm_slots.iter().filter(|s| s.is_none()).count(),
+                "label_permuted_receipt": lp_rcpts.first(),
+                "label_permuted_receipts": lp_rcpts,
+            });
+            write_json_atomic(&rcpt_path, &infeasible_doc)?;
+            lp_out_opt = None;
+        } else {
+            let resolved_perm: Vec<CompiledSlotBf16> = perm_slots
+                .into_iter()
+                .map(|s| s.expect("verified Some"))
+                .collect();
+            let sham_or_empty_vp = if !spec.vocab_patches.is_empty() && !spec.base_vocab_rows.is_empty() {
+                compile_vocab_patches_sham_c1(
+                    &spec.vocab_patches,
+                    &spec.base_vocab_rows,
+                    &spec.base_unembed_rows,
+                    is_qwen3_vocab,
+                    q_prot.as_ref(),
+                    spec.control_seed ^ 0x4C50_564F_4341_4201,
+                )?
+                .0
+            } else {
+                Vec::new()
+            };
+            let mut pm = WireCartridgeManifestJson {
+                header: manifest.header.clone(),
+                model_id: manifest.model_id.clone(),
+                checkpoint_compatibility: manifest.checkpoint_compatibility.clone(),
+                base_intermediate_size: manifest.base_intermediate_size,
+                widened_slots: manifest.widened_slots,
+                vocab_patches: sham_or_empty_vp,
+                ..Default::default()
+            };
+            let mut lpd = if is_native {
+                let mut by_l: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+                for (i, c) in compiled.iter().enumerate() {
+                    by_l.entry(c.0.layer_idx).or_default().push(i);
+                }
+                let mut lp_reps = Vec::with_capacity(by_l.len());
+                for (l, idxs) in &by_l {
+                    let s_idxs = native_layer_slots
+                        .get(l)
+                        .cloned()
+                        .unwrap_or_else(|| (0..idxs.len()).collect());
+                    let k = idxs.len();
+                    let (mut g_f, mut u_f, mut d_f) =
+                        (vec![0.0_f32; k * d], vec![0.0_f32; k * d], vec![0.0_f32; d * k]);
+                    for (sp, &ci) in idxs.iter().enumerate() {
+                        let ps = &resolved_perm[ci];
+                        for c_idx in 0..d {
+                            g_f[sp * d + c_idx] = ps.w_gate[c_idx].to_f32();
+                            u_f[sp * d + c_idx] = ps.w_up[c_idx].to_f32();
+                            d_f[c_idx * k + sp] = ps.w_down[c_idx].to_f32();
+                        }
+                    }
+                    lp_reps.push(WireNativeMlpReplaceSpecJson {
+                        layer_index: *l,
+                        slot_indices: s_idxs,
+                        gate_rows: g_f,
+                        up_rows: u_f,
+                        down_cols: d_f,
+                    });
+                }
+                let mut doc = serde_json::to_value(&pm)?;
+                doc["native_slot_replacements"] = serde_json::to_value(&lp_reps)?;
+                doc
+            } else {
+                let mut next_by_l = BTreeMap::new();
+                for (ci, c) in compiled.iter().enumerate() {
+                    let rel = {
+                        let e = next_by_l.entry(c.0.layer_idx).or_insert(0usize);
+                        let v = *e;
+                        *e += 1;
+                        v
+                    };
+                    let mut ps = resolved_perm[ci].clone();
+                    ps.slot_offset = rel;
+                    let entry = WireSlotEntryJson::from_contiguous_slots(&[ps], base_inter)?;
+                    let lk = LayerIndex::new(c.0.layer_idx);
+                    match c
+                        .0
+                        .mount
+                        .as_ref()
+                        .map_or(MountPolicy::PermanentStatic, MountTarget::policy)
+                    {
+                        MountPolicy::PermanentStatic => {
+                            pm.permanent_static.entry(lk).or_default().push(entry)
+                        }
+                        MountPolicy::DynamicBank(b) => pm
+                            .banks
+                            .entry(WireBankKey(b))
+                            .or_default()
+                            .entry(lk)
+                            .or_default()
+                            .push(entry),
+                    }
+                }
+                pm.verify_schema_integrity()?;
+                serde_json::to_value(&pm)?
+            };
+            lpd["label_permuted_receipt"] = serde_json::to_value(&lp_rcpts[0])?;
+            lpd["label_permuted_receipts"] = serde_json::to_value(&lp_rcpts)?;
+            write_json_atomic(lpo, &lpd)?;
+            lp_out_opt = Some(lpo.clone());
+        }
     }
 
     let placement_kind = match &plan.placement {
