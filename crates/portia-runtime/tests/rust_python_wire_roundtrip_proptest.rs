@@ -615,7 +615,6 @@ class ExoIsaTurnRequestSpecModel(StrictBase):
     orient_bank: StrictStr = "OrientTrunk"
     effort: StrictInt = 990
     max_orient_thinking_tokens: StrictInt = 16384
-    strip_completed_thinking_from_kv: StrictBool = False
     branches: list[ExoIsaBranchSpecModel]
     visit41_deflator: Visit41DeflationWireSpecModel | None = None
     sampling: ExoSamplingParamsModel = Field(
@@ -647,7 +646,6 @@ class ExoIsaTurnRequestSpecModel(StrictBase):
             "orient_bank": _parse_and_reemit_bank(self.orient_bank),
             "effort": _parse_and_reemit_effort_milli(self.effort),
             "max_orient_thinking_tokens": int(self.max_orient_thinking_tokens),
-            "strip_completed_thinking_from_kv": bool(self.strip_completed_thinking_from_kv),
             "branches": branches_wire,
             "sampling": self.sampling.to_wire(),
             "capture_residual": bool(self.capture_residual),
@@ -1209,8 +1207,6 @@ class ExoIsaTurnOutputModel(StrictBase):
 
     def to_wire(self) -> dict[str, Any]:
         spans_wire = [sp.to_wire() for sp in self.spans]
-        # Verify strip_completed_thinking_spans idempotence / compatibility on Python side
-        _ = engine.strip_completed_thinking_spans(spans_wire, banks.ORIENT_TRUNK_BANK)
         out: dict[str, Any] = {
             "channel": _parse_and_reemit_channel(self.channel),
             "orient_thinking_md": str(self.orient_thinking_md),

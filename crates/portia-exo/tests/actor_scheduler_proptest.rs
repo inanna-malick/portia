@@ -14,9 +14,7 @@ use portia_core::exo::{
     TOK_CONTENT_TOOL_ERROR, TOK_CONTENT_XML, TOK_END_MESSAGE, TOK_MESSAGE_MODEL,
     TOK_MESSAGE_SYSTEM, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
 };
-use portia_core::relay::protocol::{
-    ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
-};
+use portia_core::relay::protocol::{ExoIsaTurnOutput, ExoIsaTurnRequestSpec};
 use portia_core::relay::{BankResolutionPolicy, PenSpanRecord, RelayPhase};
 use portia_core::{
     CartridgeBank, ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
@@ -282,36 +280,58 @@ impl ExactPythonModelShadowWorker {
             "<|content_model_end_sampling|>".to_string()
         };
 
-        let raw_spans = vec![
-            PenSpanRecord {
+        let no_thinking = !spec.effort.opens_thinking_envelope();
+        if no_thinking {
+            assert_eq!(
+                spec.max_orient_thinking_tokens, 0,
+                "effort == 0 must set max_orient_thinking_tokens == 0"
+            );
+        }
+        let mut spans = if no_thinking {
+            vec![PenSpanRecord {
                 step_index: 0,
                 phase: RelayPhase::TurnOpenPrefill,
                 pen: PenOwner::HarnessPen,
                 producer_bank: None,
-                consumer_bank: spec.role_stance_bank,
-                text: "<|message_model|><|content_thinking|>".to_string(),
-                token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
-            },
-            PenSpanRecord {
-                step_index: 1,
-                phase: RelayPhase::ThinkingBody,
-                pen: PenOwner::PayloadPen,
-                producer_bank: Some(spec.role_stance_bank),
-                consumer_bank: spec.role_stance_bank,
-                text: scripted.thinking_md.clone(),
-                token_ids: think_toks,
-            },
-            PenSpanRecord {
-                step_index: 2,
-                phase: RelayPhase::PostThinkingPrefill,
-                pen: PenOwner::HarnessPen,
-                producer_bank: None,
                 consumer_bank: spec.orient_bank,
-                text: "<|end_message|><|message_model|>".to_string(),
-                token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
-            },
+                text: "<|message_model|>".to_string(),
+                token_ids: vec![TOK_MESSAGE_MODEL],
+            }]
+        } else {
+            vec![
+                PenSpanRecord {
+                    step_index: 0,
+                    phase: RelayPhase::TurnOpenPrefill,
+                    pen: PenOwner::HarnessPen,
+                    producer_bank: None,
+                    consumer_bank: spec.role_stance_bank,
+                    text: "<|message_model|><|content_thinking|>".to_string(),
+                    token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+                },
+                PenSpanRecord {
+                    step_index: 1,
+                    phase: RelayPhase::ThinkingBody,
+                    pen: PenOwner::PayloadPen,
+                    producer_bank: Some(spec.role_stance_bank),
+                    consumer_bank: spec.role_stance_bank,
+                    text: scripted.thinking_md.clone(),
+                    token_ids: think_toks,
+                },
+                PenSpanRecord {
+                    step_index: 2,
+                    phase: RelayPhase::PostThinkingPrefill,
+                    pen: PenOwner::HarnessPen,
+                    producer_bank: None,
+                    consumer_bank: spec.orient_bank,
+                    text: "<|end_message|><|message_model|>".to_string(),
+                    token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+                },
+            ]
+        };
+        let mode_index = spans.len();
+        spans.extend([
             PenSpanRecord {
-                step_index: 3,
+                step_index: mode_index,
                 phase: RelayPhase::ModeLabel,
                 pen: PenOwner::RouterPen,
                 producer_bank: Some(spec.orient_bank),
@@ -320,7 +340,7 @@ impl ExactPythonModelShadowWorker {
                 token_ids: vec![scripted.channel.token_id()],
             },
             PenSpanRecord {
-                step_index: 4,
+                step_index: mode_index + 1,
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
                 producer_bank: Some(CartridgeBank::ExoPayload(scripted.channel)),
@@ -333,7 +353,7 @@ impl ExactPythonModelShadowWorker {
                 token_ids: payload_toks,
             },
             PenSpanRecord {
-                step_index: 5,
+                step_index: mode_index + 2,
                 phase: RelayPhase::TurnComplete,
                 pen: PenOwner::HarnessPen,
                 producer_bank: None,
@@ -341,21 +361,9 @@ impl ExactPythonModelShadowWorker {
                 text: complete_text,
                 token_ids: turn_complete_toks,
             },
-        ];
+        ]);
 
-        let no_thinking = !spec.effort.opens_thinking_envelope();
-        if no_thinking {
-            assert_eq!(
-                spec.max_orient_thinking_tokens, 0,
-                "effort == 0 must set max_orient_thinking_tokens == 0"
-            );
-        }
-        let effective_spans = if spec.strip_completed_thinking_from_kv || no_thinking {
-            InklingExoIsaProtocol::strip_completed_thinking_spans(&raw_spans, spec.orient_bank)
-        } else {
-            raw_spans
-        };
-        let appended: Vec<u32> = effective_spans
+        let appended: Vec<u32> = spans
             .iter()
             .flat_map(|s| s.token_ids.iter().copied())
             .collect();
@@ -374,7 +382,7 @@ impl ExactPythonModelShadowWorker {
                 injected_hud: None,
                 thinking_truncated: false,
                 payload_truncated: scripted.payload_truncated,
-                spans: effective_spans,
+                spans,
                 seq_len_after,
                 captured_sites: BTreeMap::new(),
                 l23_clause_attn_mass: scripted.l23_clause_attn_mass,

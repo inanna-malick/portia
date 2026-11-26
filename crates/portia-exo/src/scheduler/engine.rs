@@ -3933,8 +3933,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     p.turn_spec.role_stance_bank == first.turn_spec.role_stance_bank
                         && p.turn_spec.orient_bank == first.turn_spec.orient_bank
                         && p.turn_spec.effort == first.turn_spec.effort
-                        && p.turn_spec.strip_completed_thinking_from_kv
-                            == first.turn_spec.strip_completed_thinking_from_kv
                         && p.turn_spec.branches == first.turn_spec.branches
                         && flatten_token_tape(&p.pre_turn_episode_state.context_tree).spans
                             == first_prefix
@@ -4027,20 +4025,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             if needs_deflated_kv_sync {
                 let prefix_len =
                     flatten_token_tape(&prepared.pre_turn_episode_state.context_tree).total_tokens;
-                let resolved_orient = worker
-                    .bank_resolution_policy()
-                    .resolve(prepared.turn_spec.orient_bank);
-                let effective_spans = if prepared.turn_spec.strip_completed_thinking_from_kv
-                    && !raw_out.thinking_truncated
-                {
-                    InklingExoIsaProtocol::strip_completed_thinking_spans(
-                        &raw_out.spans,
-                        resolved_orient,
-                    )
-                } else {
-                    raw_out.spans.clone()
-                };
-                let action_replay_spans = pen_spans_to_replay_spans(&effective_spans);
+                let action_replay_spans = pen_spans_to_replay_spans(&raw_out.spans);
                 worker.select_kv_slot(prepared.kv_slot.as_str());
                 worker.splice_kv_slot(
                     Collar4SpliceWireSpec {
