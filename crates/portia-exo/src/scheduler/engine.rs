@@ -3090,7 +3090,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             None,
                             Some(rewind_snap.clone()),
                             &completed,
-                            call_val.clone(),
+                            Some(call_val.clone()),
                             ok_out.clone(),
                             bpe_enc.as_ref(),
                         )?;
