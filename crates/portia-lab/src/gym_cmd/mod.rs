@@ -806,6 +806,28 @@ where
 {
     let base_rev = sandbox.base_git_rev().to_string();
 
+    let episode_staging_dir = if let Some(root) = &cfg.capture_bundle_dir {
+        let stage = episode_staging_bundle_dir(root, episode_id);
+        let parent = root.join(".episodes_staging");
+        loop {
+            std::fs::create_dir_all(&parent)?;
+            match std::fs::create_dir(&stage) {
+                Ok(()) => break,
+                // The last concurrent merge may have removed the empty parent.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(std::io::Error::new(
+                        err.kind(),
+                        format!("cannot acquire episode capture {}: {err}", stage.display()),
+                    ).into());
+                }
+            }
+        }
+        Some(stage)
+    } else {
+        None
+    };
+
     if let Some(deck) = trace_deck {
         deck.begin_episode(&ExoEpisodeRow {
             episode_id: episode_id.to_string(),
@@ -822,23 +844,6 @@ where
         })
         .await?;
     }
-
-    let episode_staging_dir = match cfg.capture_bundle_dir.as_deref() {
-        Some(root_bdir) => {
-            let stage_dir = episode_staging_bundle_dir(root_bdir, episode_id);
-            if stage_dir.exists() {
-                let _ = std::fs::remove_dir_all(&stage_dir);
-            }
-            std::fs::create_dir_all(&stage_dir)?;
-            Some(stage_dir)
-        }
-        None => None,
-    };
-    let mut stage_cleanup_guard = scopeguard::guard(episode_staging_dir.clone(), |opt_dir| {
-        if let Some(dir) = opt_dir {
-            cleanup_episode_staging_bundle_dir(&dir);
-        }
-    });
 
     let max_total_turns = u32::try_from(cfg.max_turns.max(1)).unwrap_or(u32::MAX);
     let sched_cfg = ActorSchedulerConfig {
@@ -955,27 +960,22 @@ where
         return Err(err);
     }
 
-    if let (Some(stage_dir), Some(root_bdir)) =
-        (episode_staging_dir.as_deref(), cfg.capture_bundle_dir.as_deref())
-    {
-        if exec_opts.defer_staged_bundle_merge {
-            *stage_cleanup_guard = None;
-        } else {
-            let (_merged_paths, id_remap) = finalize_and_merge_staged_episode_d1_bundle(
-                stage_dir,
-                root_bdir,
-                episode_id,
-                &task.task_id,
-                cfg.arm,
-                &[ExoAnchorKind::CotEndHandoff],
-                &mut receipt.turn_records,
-                None,
-            )?;
-            *stage_cleanup_guard = None;
-            if let Some(deck) = trace_deck {
-                deck.remap_episode_visit41_anchor_ids(episode_id, &id_remap)
-                    .await?;
-            }
+    if let (Some(stage_dir), Some(root_bdir)) = (
+        episode_staging_dir.as_deref().filter(|_| !exec_opts.defer_staged_bundle_merge),
+        cfg.capture_bundle_dir.as_deref(),
+    ) {
+        let (_merged_paths, id_remap) = finalize_and_merge_staged_episode_d1_bundle(
+            stage_dir,
+            root_bdir,
+            episode_id,
+            &task.task_id,
+            cfg.arm,
+            &[ExoAnchorKind::CotEndHandoff],
+            &mut receipt.turn_records,
+            None,
+        )?;
+        if let Some(deck) = trace_deck {
+            deck.remap_episode_visit41_anchor_ids(episode_id, &id_remap).await?;
         }
     }
 
@@ -1094,13 +1094,6 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         .capture_bundle_dir
         .as_deref()
         .map(|root| episode_staging_bundle_dir(root, &episode_id));
-    let mut outer_stage_cleanup_guard =
-        scopeguard::guard(episode_staging_dir.clone(), |opt_dir| {
-            if let Some(dir) = opt_dir {
-                cleanup_episode_staging_bundle_dir(&dir);
-            }
-        });
-
     let cpus_str = agent_spec.cpus.max(1).to_string();
     let mem_str = format!("{}m", agent_spec.memory_mb.max(256));
     let eff_sweep_id = cfg
@@ -1477,7 +1470,6 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             &mut receipt.turn_records,
             episode_passed,
         )?;
-        *outer_stage_cleanup_guard = None;
         if let Some(deck) = trace_deck {
             deck.remap_episode_visit41_anchor_ids(&episode_id, &id_remap)
                 .await?;

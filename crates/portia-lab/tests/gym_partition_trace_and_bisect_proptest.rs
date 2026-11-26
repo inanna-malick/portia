@@ -1594,6 +1594,29 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
     assert_eq!(row_f32(4), vec![15.0, 16.0, 17.0, 18.0]);
     assert_eq!(row_f32(5), vec![19.0, 20.0, 21.0, 22.0]);
 
+    // A pre-publication failure at the destination must leave a recoverable staged capture.
+    let recovery = tmp.path().join("recovery");
+    let staged = portia_lab::episode_staging_bundle_dir(&recovery, "retained");
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::copy(
+        shared_bundle_dir.join("states.safetensors"),
+        staged.join("states.safetensors"),
+    ).unwrap();
+    let bad_root = tmp.path().join("occupied");
+    std::fs::write(&bad_root, b"not a directory").unwrap();
+    let mut local_turns = receipt_b.turn_records.clone();
+    let mut publish = |root: &Path| {
+        portia_lab::finalize_and_merge_staged_episode_d1_bundle(
+            &staged, root, "retained", "task-b",
+            portia_core::exo::D1ExperimentArm::Stock, &[], &mut local_turns, Some(false),
+        )
+    };
+    assert!(publish(&bad_root).is_err());
+    assert_eq!(load_hydrated_d1_bundle(&staged).unwrap().0.len(), 3);
+    publish(&recovery).expect("recover and publish retained capture");
+    assert_eq!(load_hydrated_d1_bundle(&recovery).unwrap().0.len(), 3);
+    assert!(!staged.exists());
+
     // Verify `receipt.turn_records` AND `exo_turns` SQLite rows carry rebased global `visit41_anchor_id`s:
     assert_eq!(
         receipt_b
