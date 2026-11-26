@@ -9,7 +9,7 @@
 use crate::cartridge_compile::MountTarget;
 use crate::concolic::label_permuted::{
     build_stratified_label_permuted_fit_split, certify_label_permuted_control_receipt,
-    LabelPermutedControlReceipt, TwinFamilyFitGroup,
+    LabelPermutedControlReceipt, LabelPermutedValidity, TwinFamilyFitGroup,
 };
 use crate::concolic::sham_c1::{
     compile_native_slot_sham_replace_spec, compile_placement_matched_sham_c1,
@@ -389,6 +389,21 @@ struct SlotPostBf16Audit {
     exact_zero_ok: bool,
 }
 
+struct CompiledObligationSlot {
+    ob: CategorySlotObligationSpec,
+    slot: CompiledSlotBf16,
+    cond_dir: Vec<f64>,
+    on_cal: StateMatrix,
+    pos0_opt_mat: Option<StateMatrix>,
+    off_mat: Option<StateMatrix>,
+    extra_off_mat: Option<StateMatrix>,
+    guard_mat: Option<StateMatrix>,
+    audit: SlotPostBf16Audit,
+    req_zero: bool,
+    write_scale: f64,
+    fire: f64,
+}
+
 fn eval_deployed_bf16_positive_audit(
     states: &StateMatrix,
     slot: &CompiledSlotBf16,
@@ -538,23 +553,7 @@ fn compile_one_category_slot(
         } else {
             ExactBf16ZeroConfig { z_neg_max: -8.5, require_exact_bf16_zero: false }
         };
-        let initial_slot = solve_bf16_diode(&on_mat, off, z_cfg)?;
-        if let Some(gm) = guard_mat {
-            let (guard_min_g, _) =
-                eval_deployed_bf16_positive_audit(gm, &initial_slot, &clean_dir)?;
-            if guard_min_g < 0.5 {
-                let on_with_guard = stack_state_matrices(
-                    "compile_one_category_slot(on_union_guard)",
-                    &on_mat,
-                    gm,
-                )?;
-                solve_bf16_diode(&on_with_guard, off, z_cfg)?
-            } else {
-                initial_slot
-            }
-        } else {
-            initial_slot
-        }
+        solve_bf16_diode(&on_mat, off, z_cfg)?
     } else {
         if req_exact_zero {
             return Err(V2CompilerError::InvalidConfig {
@@ -589,23 +588,6 @@ fn compile_one_category_slot(
     let (mut min_pos_g, mut min_pos_cos) =
         eval_deployed_bf16_positive_audit(&on_mat, &slot, &clean_dir)?;
     let mut pos_rows_checked = on_mat.nrows();
-    if let Some(gm) = guard_mat {
-        let (g_min_g, g_min_cos) = eval_deployed_bf16_positive_audit(gm, &slot, &clean_dir)?;
-        if !g_min_g.is_finite() || g_min_g <= 0.0 {
-            return Err(V2CompilerError::InfeasibleDiode {
-                rule: rule_id.to_string(),
-                status: format!("held-out positive guard_mat gate {g_min_g:.4} <= 0.0"),
-                min_pos_gate_bf16: g_min_g,
-                req_min_pos: 0.5,
-                max_neg_gate_bf16: 0.0,
-                req_max_neg: -8.0,
-            });
-        }
-        min_pos_g = min_pos_g.min(g_min_g);
-        min_pos_cos = min_pos_cos.min(g_min_cos);
-        pos_rows_checked += gm.nrows();
-    }
-
     let (max_off_l2, exact_zero_ok, max_off_g) = if let Some(off) = off_mat {
         let (l2, zf, mg) =
             eval_deployed_bf16_swiglu_column(off, &slot.w_gate, &slot.w_up, &slot.w_down)?;
@@ -613,6 +595,26 @@ fn compile_one_category_slot(
     } else {
         (0.0, false, None)
     };
+    if let Some(gm) = guard_mat {
+        let (g_min_g, g_min_cos) = eval_deployed_bf16_positive_audit(gm, &slot, &clean_dir)?;
+        if !g_min_g.is_finite() || g_min_g < 0.5 {
+            return Err(V2CompilerError::InfeasibleDiode {
+                rule: rule_id.to_string(),
+                status: format!("held-out positive guard_mat gate {g_min_g:.4} < 0.5"),
+                min_pos_gate_bf16: g_min_g,
+                req_min_pos: 0.5,
+                max_neg_gate_bf16: max_off_g.unwrap_or(0.0),
+                req_max_neg: if req_exact_zero {
+                    ExactBf16ZeroConfig::default().z_neg_max
+                } else {
+                    -8.5
+                },
+            });
+        }
+        min_pos_g = min_pos_g.min(g_min_g);
+        min_pos_cos = min_pos_cos.min(g_min_cos);
+        pos_rows_checked += gm.nrows();
+    }
 
     let post_bf16_forbidden_leak = q_protected.filter(|q| q.rank() > 0).map(|qp| {
         let wd_f64: Vec<f64> = slot.w_down.iter().map(|v| v.to_f64()).collect();
@@ -648,14 +650,105 @@ pub fn compile_label_permuted_control(
     real_edit_frob: f64,
     real_pos_firing_mean: f64,
 ) -> Result<(Option<CompiledSlotBf16>, LabelPermutedControlReceipt), V2CompilerError> {
+    compile_label_permuted_control_with_context(
+        groups,
+        d,
+        seed,
+        None,
+        None,
+        guard_mat,
+        unit_dir,
+        write_scale,
+        req_exact_zero,
+        q_protected,
+        real_edit_frob,
+        real_pos_firing_mean,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_label_permuted_control_with_context(
+    groups: &[TwinFamilyFitGroup],
+    d: usize,
+    seed: u64,
+    pos0_mat: Option<&StateMatrix>,
+    extra_off_mat: Option<&StateMatrix>,
+    guard_mat: Option<&StateMatrix>,
+    unit_dir: &[f64],
+    write_scale: f64,
+    req_exact_zero: bool,
+    q_protected: Option<&OrthonormalSubspace>,
+    real_edit_frob: f64,
+    real_pos_firing_mean: f64,
+) -> Result<(Option<CompiledSlotBf16>, LabelPermutedControlReceipt), V2CompilerError> {
+    if unit_dir.len() != d {
+        return Err(V2CompilerError::DimensionMismatch {
+            context: "compile_label_permuted_control(unit_dir)",
+            expected: d,
+            actual: unit_dir.len(),
+        });
+    }
+    if let Some(p0) = pos0_mat {
+        if p0.hidden_dim() != d {
+            return Err(V2CompilerError::DimensionMismatch {
+                context: "compile_label_permuted_control(pos0_mat)",
+                expected: d,
+                actual: p0.hidden_dim(),
+            });
+        }
+    }
+    if let Some(eo) = extra_off_mat {
+        if eo.hidden_dim() != d {
+            return Err(V2CompilerError::DimensionMismatch {
+                context: "compile_label_permuted_control(extra_off_mat)",
+                expected: d,
+                actual: eo.hidden_dim(),
+            });
+        }
+    }
+    if let Some(gm) = guard_mat {
+        if gm.hidden_dim() != d {
+            return Err(V2CompilerError::DimensionMismatch {
+                context: "compile_label_permuted_control(guard_mat)",
+                expected: d,
+                actual: gm.hidden_dim(),
+            });
+        }
+    }
+    if let Some(qp) = q_protected {
+        if qp.hidden_dim() != d {
+            return Err(V2CompilerError::DimensionMismatch {
+                context: "compile_label_permuted_control(q_protected)",
+                expected: d,
+                actual: qp.hidden_dim(),
+            });
+        }
+    }
+
     let (perm_pos, perm_neg, reversed_ids) =
         build_stratified_label_permuted_fit_split(groups, d, seed)?;
+    let perm_off = match extra_off_mat {
+        Some(eo) => stack_state_matrices(
+            "compile_label_permuted_control(perm_neg_union_extra_off)",
+            &perm_neg,
+            eo,
+        )?,
+        None => perm_neg,
+    };
+    let perm_on_cal = match pos0_mat {
+        Some(p0) => stack_state_matrices(
+            "compile_label_permuted_control(pos0_union_perm_pos)",
+            p0,
+            &perm_pos,
+        )?,
+        None => perm_pos.clone(),
+    };
     let attempt = compile_one_category_slot(
         "label_permuted_control",
         0,
-        None,
+        pos0_mat,
         &perm_pos,
-        Some(&perm_neg),
+        Some(&perm_off),
         guard_mat,
         unit_dir,
         write_scale,
@@ -665,7 +758,7 @@ pub fn compile_label_permuted_control(
     match attempt {
         Ok((slot, ..)) => {
             let p_norm = slot_frob(&slot);
-            let p_fire = mean_firing_l2(&perm_pos, &slot);
+            let p_fire = mean_firing_l2(&perm_on_cal, &slot);
             let rcpt = certify_label_permuted_control_receipt(
                 seed,
                 groups.len(),
@@ -677,7 +770,14 @@ pub fn compile_label_permuted_control(
             );
             Ok((Some(slot), rcpt))
         }
-        Err(_) => {
+        Err(
+            V2CompilerError::InfeasibleDiode { .. }
+            | V2CompilerError::CarrierInfeasible { .. }
+            | V2CompilerError::InfeasibleTernaryUp { .. }
+            | V2CompilerError::SvdConvergence { .. }
+            | V2CompilerError::InsufficientFreeFiberRadius { .. }
+            | V2CompilerError::MandatoryForbiddenRankExceeded { .. },
+        ) => {
             let rcpt = certify_label_permuted_control_receipt(
                 seed,
                 groups.len(),
@@ -689,6 +789,7 @@ pub fn compile_label_permuted_control(
             );
             Ok((None, rcpt))
         }
+        Err(e) => Err(e),
     }
 }
 
@@ -1245,7 +1346,13 @@ pub fn compile_category_v2_bundle(
         };
         let fit_mat = StateMatrix::from_rows("fit", &pos_r)?;
         let p0_r = if !ob.pos0_activations.is_empty() { ob.pos0_activations.clone() } else { top_pos0.clone() };
+        let bg_r = if !ob.background_activations.is_empty() {
+            ob.background_activations.clone()
+        } else {
+            top_bg.clone()
+        };
         let mut off_r = Vec::new();
+        let mut extra_off_r = Vec::new();
         if spec.pos0_is_off_state {
             off_r.extend(p0_r.iter().cloned());
         }
@@ -1256,11 +1363,18 @@ pub fn compile_category_v2_bundle(
         } else if let Some((_, ref nc)) = pre_div {
             off_r.extend((0..nc.nrows()).map(|i| nc.row(i).to_vec()));
         }
-        off_r.extend(if !ob.background_activations.is_empty() { ob.background_activations.clone() } else { top_bg.clone() });
+        off_r.extend(bg_r.iter().cloned());
+        extra_off_r.extend(bg_r);
+        if spec.pos0_is_off_state {
+            extra_off_r.extend(p0_r.iter().cloned());
+        }
         let pos0_opt_mat = (!spec.pos0_is_off_state && !p0_r.is_empty())
             .then(|| StateMatrix::from_rows("pos0", &p0_r))
             .transpose()?;
         let off_mat = (!off_r.is_empty()).then(|| StateMatrix::from_rows("off", &off_r)).transpose()?;
+        let extra_off_mat = (!extra_off_r.is_empty())
+            .then(|| StateMatrix::from_rows("extra_off", &extra_off_r))
+            .transpose()?;
 
         let unscaled: Vec<f64> = if let Some(p) = ob.promote_unembed.as_ref().or(spec.promote_unembed.as_ref()) {
             match ob.suppress_unembed.as_ref().or(spec.suppress_unembed.as_ref()) {
@@ -1289,6 +1403,11 @@ pub fn compile_category_v2_bundle(
             raw_dir
         };
         let req_zero = ob.require_exact_bf16_zero.unwrap_or(dom_exact_zero);
+        let ob_write_scale = if ob.write_scale > 0.0 {
+            ob.write_scale
+        } else {
+            default_write_scale()
+        };
         let (slot, audit) = compile_one_category_slot(
             &ob.obligation_id,
             ord,
@@ -1297,7 +1416,7 @@ pub fn compile_category_v2_bundle(
             off_mat.as_ref(),
             ob_guard_mat.as_ref(),
             &cond_dir,
-            if ob.write_scale > 0.0 { ob.write_scale } else { default_write_scale() },
+            ob_write_scale,
             req_zero,
             q_prot.as_ref(),
         )?;
@@ -1309,17 +1428,20 @@ pub fn compile_category_v2_bundle(
             None => fit_mat.clone(),
         };
         let fire = mean_firing_l2(&on_cal, &slot);
-        compiled.push((
-            ob.clone(),
+        compiled.push(CompiledObligationSlot {
+            ob: ob.clone(),
             slot,
             cond_dir,
             on_cal,
+            pos0_opt_mat,
             off_mat,
-            ob_guard_mat,
+            extra_off_mat,
+            guard_mat: ob_guard_mat,
             audit,
             req_zero,
+            write_scale: ob_write_scale,
             fire,
-        ));
+        });
     }
 
     let is_native = matches!(
@@ -1374,19 +1496,19 @@ pub fn compile_category_v2_bundle(
         .and_then(|f| portia_core::ModelFamily::parse_flexible(f).ok())
         .is_some_and(|mf| mf.is_qwen3());
 
-    let real_fire = compiled.iter().map(|c| c.8).sum::<f64>() / (compiled.len().max(1) as f64);
-    let audits: Vec<SlotPostBf16Audit> = compiled.iter().map(|c| c.6.clone()).collect();
+    let real_fire = compiled.iter().map(|c| c.fire).sum::<f64>() / (compiled.len().max(1) as f64);
+    let audits: Vec<SlotPostBf16Audit> = compiled.iter().map(|c| c.audit.clone()).collect();
     let neg_rows_checked: usize = compiled
         .iter()
-        .map(|c| c.4.as_ref().map_or(0, StateMatrix::nrows))
+        .map(|c| c.off_mat.as_ref().map_or(0, StateMatrix::nrows))
         .sum();
-    let bisim_opt = (!compiled.is_empty() && compiled.iter().all(|c| c.4.is_some()))
+    let bisim_opt = (!compiled.is_empty() && compiled.iter().all(|c| c.off_mat.is_some()))
         .then(|| build_bisimulation_receipt(d, &audits, neg_rows_checked));
     let bisim_ok = bisim_opt.as_ref().map_or_else(
         || {
             compiled
                 .iter()
-                .all(|c| c.6.min_pos_gate_bf16 >= 0.5 && c.6.min_pos_chordal_cos_bf16 >= 0.5)
+                .all(|c| c.audit.min_pos_gate_bf16 >= 0.5 && c.audit.min_pos_chordal_cos_bf16 >= 0.5)
         },
         WireBisimulationReceipt::bisimulation_holds,
     );
@@ -1394,32 +1516,34 @@ pub fn compile_category_v2_bundle(
     let (mut sham_out_opt, mut lp_out_opt, mut ab_outs) = (None, None, Vec::new());
     let mut native_layer_slots: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
 
-    let (manifest, widened_emitted, native_emitted, real_frob) = if is_native {
+    let (manifest, widened_emitted, native_emitted) = if is_native {
         let mut by_l: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (i, c) in compiled.iter().enumerate() {
-            by_l.entry(c.0.layer_idx).or_default().push(i);
+            by_l.entry(c.ob.layer_idx).or_default().push(i);
         }
         let (mut wire_reps, mut sham_reps, mut sham_rcpts, mut certs) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (mut total_rep, mut d_sq) = (0usize, 0.0_f64);
+        let mut total_rep = 0usize;
         for (l, idxs) in &by_l {
             let (blk, max_dl2) = blocks
                 .get(l)
                 .ok_or_else(|| anyhow::anyhow!("missing native_mlp_blocks for layer {l}"))?;
             let mut cal_r = Vec::new();
             for &i in idxs {
-                cal_r.extend((0..compiled[i].3.nrows()).map(|r| compiled[i].3.row(r).to_vec()));
-                if let Some(ref o) = compiled[i].4 {
+                cal_r.extend(
+                    (0..compiled[i].on_cal.nrows()).map(|r| compiled[i].on_cal.row(r).to_vec()),
+                );
+                if let Some(ref o) = compiled[i].off_mat {
                     cal_r.extend((0..o.nrows()).map(|r| o.row(r).to_vec()));
                 }
-                if let Some(ref gm) = compiled[i].5 {
+                if let Some(ref gm) = compiled[i].guard_mat {
                     cal_r.extend((0..gm.nrows()).map(|r| gm.row(r).to_vec()));
                 }
             }
             let k = idxs.len();
             let explicit_slots: Vec<Option<usize>> = idxs
                 .iter()
-                .map(|&i| compiled[i].0.explicit_native_slot_index)
+                .map(|&i| compiled[i].ob.explicit_native_slot_index)
                 .collect();
             let cal_mat = StateMatrix::from_rows("cal", &cal_r)?;
             let (s_idxs, cert) =
@@ -1443,7 +1567,7 @@ pub fn compile_category_v2_bundle(
             let (mut g_f, mut u_f, mut d_f) =
                 (vec![0.0_f32; k * d], vec![0.0_f32; k * d], vec![0.0_f32; d * k]);
             for (sp, (&sj, &ci)) in s_idxs.iter().zip(idxs).enumerate() {
-                let s = &compiled[ci].1;
+                let s = &compiled[ci].slot;
                 let (b_g, b_u, b_d) = (
                     blk.w_gate.row(sj).to_vec(),
                     blk.w_up.row(sj).to_vec(),
@@ -1452,7 +1576,6 @@ pub fn compile_category_v2_bundle(
                 let d_g: Vec<f64> = s.w_gate.iter().zip(&b_g).map(|(w, w0)| w.to_f64() - w0).collect();
                 let d_u: Vec<f64> = s.w_up.iter().zip(&b_u).map(|(w, w0)| w.to_f64() - w0).collect();
                 let d_d: Vec<f64> = s.w_down.iter().zip(&b_d).map(|(w, w0)| w.to_f64() - w0).collect();
-                d_sq += l2_norm(&d_g).powi(2) + l2_norm(&d_u).powi(2) + l2_norm(&d_d).powi(2);
                 for c in 0..d {
                     g_f[sp * d + c] = s.w_gate[c].to_f32();
                     u_f[sp * d + c] = s.w_up[c].to_f32();
@@ -1554,7 +1677,7 @@ pub fn compile_category_v2_bundle(
                 }
             }
         }
-        (m, 0, total_rep, d_sq.sqrt())
+        (m, 0, total_rep)
     } else {
         let ws = match &plan.placement {
             CircuitPlacementKind::StaticHfSafetensors {
@@ -1562,11 +1685,11 @@ pub fn compile_category_v2_bundle(
             } => *widened_slots,
             _ => spec.widened_slots.unwrap_or_else(|| compiled.len().max(1)),
         };
-        let (mut perm_st, mut banks, mut next_by_l, mut f_sq) =
-            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), 0.0_f64);
+        let (mut perm_st, mut banks, mut next_by_l) =
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         for c in &compiled {
             let rel = {
-                let e = next_by_l.entry(c.0.layer_idx).or_insert(0usize);
+                let e = next_by_l.entry(c.ob.layer_idx).or_insert(0usize);
                 let v = *e;
                 *e += 1;
                 v
@@ -1574,16 +1697,15 @@ pub fn compile_category_v2_bundle(
             if rel >= ws {
                 bail!(
                     "widened slot capacity {ws} exhausted at layer {}",
-                    c.0.layer_idx
+                    c.ob.layer_idx
                 );
             }
-            let mut sb = c.1.clone();
+            let mut sb = c.slot.clone();
             sb.slot_offset = rel;
-            f_sq += slot_frob(&sb).powi(2);
             let entry = WireSlotEntryJson::from_contiguous_slots(&[sb], base_inter)?;
-            let lk = LayerIndex::new(c.0.layer_idx);
+            let lk = LayerIndex::new(c.ob.layer_idx);
             match c
-                .0
+                .ob
                 .mount
                 .as_ref()
                 .map_or(MountPolicy::PermanentStatic, MountTarget::policy)
@@ -1596,7 +1718,7 @@ pub fn compile_category_v2_bundle(
                         bail!(
                             "{}",
                             V2CompilerError::UnsupportedTopologyOrgan {
-                                organ: c.0.obligation_id.clone(),
+                                organ: c.ob.obligation_id.clone(),
                                 model_family: model_family
                                     .clone()
                                     .unwrap_or_else(|| "static_hf_safetensors".into()),
@@ -1703,10 +1825,22 @@ pub fn compile_category_v2_bundle(
                 ab_outs.push(p);
             }
         }
-        (m, ws, 0, f_sq.sqrt())
+        (m, ws, 0)
     };
 
     if let Some(ref lpo) = spec.emit_label_permuted_out {
+        match std::fs::remove_file(lpo) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed clearing prior label_permuted output {}",
+                        lpo.display()
+                    )
+                });
+            }
+        }
         let base_groups: Vec<TwinFamilyFitGroup> = spec
             .twin_family_groups
             .iter()
@@ -1716,7 +1850,7 @@ pub fn compile_category_v2_bundle(
         let mut perm_slots: Vec<Option<CompiledSlotBf16>> = Vec::with_capacity(compiled.len());
         let mut lp_rcpts: Vec<LabelPermutedControlReceipt> = Vec::with_capacity(compiled.len());
         for (ord, c) in compiled.iter().enumerate() {
-            let ob_groups: Vec<TwinFamilyFitGroup> = if let Some(ref ob_s) = c.0.stratum {
+            let ob_groups: Vec<TwinFamilyFitGroup> = if let Some(ref ob_s) = c.ob.stratum {
                 let scoped: Vec<TwinFamilyFitGroup> = base_groups
                     .iter()
                     .filter(|g| &g.stratum_key == ob_s)
@@ -1735,39 +1869,52 @@ pub fn compile_category_v2_bundle(
             } else {
                 spec.control_seed ^ (ord as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             };
-            let ob_real_frob = slot_frob(&c.1).max(real_frob / (compiled.len().max(1) as f64).sqrt());
-            let (ps_opt, rcpt) = compile_label_permuted_control(
+            let ob_real_frob = slot_frob(&c.slot);
+            let (ps_opt, rcpt) = compile_label_permuted_control_with_context(
                 &ob_groups,
                 d,
                 ob_seed,
-                None,
-                &c.2,
-                c.0.write_scale,
-                c.7,
+                c.pos0_opt_mat.as_ref(),
+                c.extra_off_mat.as_ref(),
+                c.guard_mat.as_ref(),
+                &c.cond_dir,
+                c.write_scale,
+                c.req_zero,
                 q_prot.as_ref(),
                 ob_real_frob,
-                c.8.max(real_fire * 1e-6),
+                c.fire.max(real_fire * 1e-6),
             )?;
             perm_slots.push(ps_opt);
             lp_rcpts.push(rcpt);
         }
 
-        if perm_slots.is_empty() || perm_slots.iter().any(Option::is_none) {
-            let _ = std::fs::remove_file(lpo);
+        let non_deployable_count = perm_slots
+            .iter()
+            .zip(&lp_rcpts)
+            .filter(|(ps_opt, rcpt)| {
+                ps_opt.is_none() || rcpt.validity != LabelPermutedValidity::ActiveValidControl
+            })
+            .count();
+
+        if perm_slots.is_empty() || non_deployable_count > 0 {
             let rcpt_path = infeasible_control_receipt_path(lpo);
+            let infeasible_count = perm_slots.iter().filter(|s| s.is_none()).count();
             let infeasible_doc = serde_json::json!({
                 "schema_version": CIRCUIT_PLAN_V2_SCHEMA_VERSION,
                 "status": "infeasible_label_permuted_control",
                 "deployable_manifest": false,
                 "requested_out_json": lpo,
                 "obligations_total": compiled.len(),
-                "obligations_infeasible": perm_slots.iter().filter(|s| s.is_none()).count(),
+                "obligations_infeasible": infeasible_count,
+                "obligations_non_deployable": non_deployable_count,
                 "label_permuted_receipt": lp_rcpts.first(),
                 "label_permuted_receipts": lp_rcpts,
             });
             write_json_atomic(&rcpt_path, &infeasible_doc)?;
             lp_out_opt = None;
         } else {
+            let stale_rcpt = infeasible_control_receipt_path(lpo);
+            let _ = std::fs::remove_file(&stale_rcpt);
             let resolved_perm: Vec<CompiledSlotBf16> = perm_slots
                 .into_iter()
                 .map(|s| s.expect("verified Some"))
@@ -1797,7 +1944,7 @@ pub fn compile_category_v2_bundle(
             let mut lpd = if is_native {
                 let mut by_l: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
                 for (i, c) in compiled.iter().enumerate() {
-                    by_l.entry(c.0.layer_idx).or_default().push(i);
+                    by_l.entry(c.ob.layer_idx).or_default().push(i);
                 }
                 let mut lp_reps = Vec::with_capacity(by_l.len());
                 for (l, idxs) in &by_l {
@@ -1831,7 +1978,7 @@ pub fn compile_category_v2_bundle(
                 let mut next_by_l = BTreeMap::new();
                 for (ci, c) in compiled.iter().enumerate() {
                     let rel = {
-                        let e = next_by_l.entry(c.0.layer_idx).or_insert(0usize);
+                        let e = next_by_l.entry(c.ob.layer_idx).or_insert(0usize);
                         let v = *e;
                         *e += 1;
                         v
@@ -1839,9 +1986,9 @@ pub fn compile_category_v2_bundle(
                     let mut ps = resolved_perm[ci].clone();
                     ps.slot_offset = rel;
                     let entry = WireSlotEntryJson::from_contiguous_slots(&[ps], base_inter)?;
-                    let lk = LayerIndex::new(c.0.layer_idx);
+                    let lk = LayerIndex::new(c.ob.layer_idx);
                     match c
-                        .0
+                        .ob
                         .mount
                         .as_ref()
                         .map_or(MountPolicy::PermanentStatic, MountTarget::policy)
