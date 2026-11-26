@@ -887,13 +887,14 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
         "python3".into(),
         ["-m", "unittest", "-k", "absent_case", "test_candidate"].map(str::to_string),
     );
+    // unittest reports no tests with status 5 on Python 3.13; older runners can exit 0.
     assert!(matches!(
         sandbox
             .seal_checkpoint(TurnId(1), "empty suite", &empty_suite)
             .await
             .unwrap(),
         Err(ModelVisibleToolError::CommitVerificationFailed {
-            exit_code: Some(0),
+            exit_code: Some(0 | 5),
             ..
         })
     ));
