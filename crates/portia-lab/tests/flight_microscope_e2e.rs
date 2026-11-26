@@ -27,7 +27,7 @@ use portia_lab::{
     DeepSweTaskSpec, FlightPauseReason, FlightSession, FlightSubcommand, FlightTargetSpec,
     GymEpisodeFinalizer, GymPatchEvalArmSpec, GymPatchEvalSpec, GymRunConfig, GymSuiteFilter,
     GymVerifierVerdict, LabCli, LabCommands, DEEPSWE_MANIFEST_SCHEMA_VERSION,
-    FROZEN_DEEPSWE_DEV30_SHA256, MAX_FLIGHT_CARD_TOKENS,
+    frozen_deepswe_dev30_sha256, MAX_FLIGHT_CARD_TOKENS,
 };
 use portia_runtime::{
     CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome, GeneratedSpanOutcome, PrefillOutcome,
@@ -1139,7 +1139,7 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
 
     let manifest = DeepSweTaskManifest {
         schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
-        split_sha256: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+        split_sha256: frozen_deepswe_dev30_sha256().to_string(),
         tasks: vec![DeepSweTaskSpec {
             task_id: "bandit-incremental-cache-control".to_string(),
             task_image: "deepswe:test".to_string(),

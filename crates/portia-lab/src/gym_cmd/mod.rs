@@ -18,13 +18,14 @@ pub use forensics::{build_gym_forensic_packet, GymEpisodeForensicPacket};
 pub use manifest::{
     compute_dev_split_sha256, compute_tests_dir_sha16, import_deepswe_manifest,
     load_gym_manifest_json, resolve_deepswe_task_tests_dir, AgentVisibleTaskSpec,
-    DeepSweTaskManifest, DeepSweTaskSpec, GymSuiteFilter, HeldOutVerifierSpec, CANARY_5_TASK_IDS,
-    DEEPSWE_MANIFEST_SCHEMA_VERSION, FROZEN_DEEPSWE_DEV30_SHA256,
+    DeepSweTaskManifest, DeepSweTaskSpec, GymSuiteFilter, HeldOutVerifierSpec,
+    DEEPSWE_MANIFEST_SCHEMA_VERSION,
 };
 pub use partition::{
-    canonical_deepswe_113_vault, classify_repo_ecosystem, extract_repo_slug,
-    partition_tasks_leave_repo_out, rewrite_prompt_git_to_jj, RepoDisjointVaultPartition,
-    RepoEcosystem, ALL_DEEPSWE_113_TASK_IDS, DEFAULT_VAULT_SPLIT_SEED, EXO_JJ_WORKSPACE_GUIDANCE,
+    all_deepswe_113_task_ids, canary_5_task_ids, canonical_deepswe_113_vault,
+    classify_repo_ecosystem, extract_repo_slug, frozen_deepswe_dev30_sha256,
+    partition_tasks_leave_repo_out, RepoDisjointVaultPartition,
+    RepoEcosystem, DEFAULT_VAULT_SPLIT_SEED,
     LEAVE_REPO_OUT_FOLD_COUNT,
 };
 pub use trace_deck::{
@@ -803,7 +804,6 @@ where
     P: GuestExecPort,
     W: WorkerTransport + ?Sized,
 {
-    let rewritten_goal = rewrite_prompt_git_to_jj(&task.user_prompt);
     let base_rev = sandbox.base_git_rev().to_string();
 
     if let Some(deck) = trace_deck {
@@ -860,7 +860,7 @@ where
     let mut scheduler = match ActorScheduler::boot_root(
         worker,
         sandbox,
-        &rewritten_goal,
+        &task.user_prompt,
         cfg.effort,
         sched_cfg.clone(),
         cfg.seed,
@@ -983,7 +983,7 @@ where
 }
 
 /// Drive a multi-actor `Exo` coding episode via [`ActorScheduler`] over any [`GuestExecPort`] and
-/// [`WorkerTransport`], rewriting trailing Git instructions to `jj` and streaming every turn to
+/// [`WorkerTransport`], passing the task prompt verbatim and streaming every turn to
 /// `turns_stream.jsonl` + SQLite (`exo_episodes`, `exo_turns`).
 pub async fn run_actor_scheduler_gym_episode<P, W>(
     worker: &mut W,

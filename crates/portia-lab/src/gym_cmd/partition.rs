@@ -1,9 +1,7 @@
 //! Stratified repo-disjoint `Dev-30 ⊥ Blind-83` vault partition (`5`-fold leave-repo-out group CV
-//! with `0` shared repos across folds, `--unseal-blind-83` cliff guard) and stock `DeepSWE` Git ->
-//! colocated `jj` prompt rewriter (`Spec 01 §4`, `Spec 02 §1`).
+//! with `0` shared repos across folds and the `--unseal-blind-83` guard).
 
 use super::error::GymManifestError;
-use super::manifest::CANARY_5_TASK_IDS;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,129 +12,55 @@ pub const LEAVE_REPO_OUT_FOLD_COUNT: usize = 5;
 /// Default deterministic seed for repo-disjoint `Dev-30 ⊥ Blind-83` partitioning.
 pub const DEFAULT_VAULT_SPLIT_SEED: u64 = 42;
 
-/// Concise colocated `jj` workspace note replacing trailing `DeepSWE` Git branch boilerplate (`Spec 01 §4`).
-pub const EXO_JJ_WORKSPACE_GUIDANCE: &str = concat!(
-    "Workspace VCS note: `/app` is an initialized colocated `jj` (`Jujutsu`) workspace. ",
-    "Work directly in the working copy, verify changes with `bash`/`python` or seal checkpoints ",
-    "with `commit`, and do not create or switch `git` branches manually."
-);
+#[derive(Deserialize)]
+struct SplitAsset {
+    schema_version: String,
+    seed: u64,
+    frozen_deepswe_dev30_sha256: String,
+    canary5_task_ids: [String; 5],
+    tasks: Vec<SplitEntry>,
+}
 
-/// Canonical `113` `DeepSWE v1.1` task identifiers (`30` + `83` = `113`).
-pub const ALL_DEEPSWE_113_TASK_IDS: [&str; 113] = [
-    "abs-module-cache-flags",
-    "abs-stepped-slices",
-    "actionlint-action-pinning-lint",
-    "adaptix-name-mapping-aliases",
-    "aiomonitor-task-snapshots-diff",
-    "anko-default-function-arguments",
-    "anko-typed-variable-bindings",
-    "arcane-drift-detection-baselines",
-    "arktype-json-schema-refs-dependencies",
-    "awilix-async-container-initialization",
-    "bandit-incremental-cache-control",
-    "bandit-interprocedural-taint-checks",
-    "bandit-structured-nosec-directives",
-    "boa-hierarchical-evaluation-cancellation",
-    "cattrs-partial-structuring-recovery",
-    "clack-async-autocomplete-options",
-    "claude-code-by-agents-recursive-delegation",
-    "cliffy-config-file-parsing",
-    "csstree-shorthand-expansion-compression",
-    "dasel-html-document-format",
-    "dateutil-rfc5545-timezone-interop",
-    "drizzle-orm-window-function-builders",
-    "dynamodb-toolbox-conditional-attribute-requirements",
-    "dynamodb-toolbox-lazy-recursive-schemas",
-    "effect-sse-httpapi-streaming",
-    "eicrud-keyset-pagination-cursor",
-    "etree-xml-diff-patch",
-    "expr-try-catch-errors",
-    "fastapi-deprecation-response-headers",
-    "fastapi-implicit-head-options",
-    "fd-deterministic-multi-key-sorting",
-    "geo-shapeindex-serialization",
-    "go-critic-doc-link-checker",
-    "go-genai-streamed-function-args",
-    "go-git-worktree-merge-conflicts",
-    "goreleaser-retry-publish-auditing",
-    "gql-incremental-graphql-delivery",
-    "happy-dom-abort-pending-body-reads",
-    "happy-dom-deterministic-intersectionobserver",
-    "helm-array-merge-strategies",
-    "helm-unified-manifest-stream",
-    "httpx-deterministic-cookie-store",
-    "httpx-multipart-response-parsing",
-    "httpx-streaming-json-iteration",
-    "igel-persist-feature-schema",
-    "ink-grid-box-layout",
-    "ipython-session-bundle-replay",
-    "katex-multicolumn-array-spans",
-    "kcp-go-multiplexed-kcp-streams",
-    "kea-atomic-signal-selectors",
-    "kgateway-consistent-hash-policy",
-    "kombu-single-active-consumer-priority",
-    "kombu-virtual-queue-dead-lettering",
-    "koota-composite-trait-aspects",
-    "koota-deferred-mutation-buffer",
-    "koota-entity-snapshot-rollback",
-    "koota-pair-relation-tracking",
-    "koota-query-predicates",
-    "kysely-window-grouping-helpers",
-    "langchain-request-coalescing",
-    "mashumaro-flattened-dataclass-fields",
-    "meriyah-explicit-resource-declarations",
-    "mnamer-daemon-watch-lifecycle",
-    "mobly-grouped-test-barriers",
-    "narwhals-rolling-window-suite",
-    "numba-stencil-boundary-modes",
-    "obsidian-linter-auto-table-of-contents",
-    "obsidian-linter-link-format-conversion",
-    "obsidian-linter-scoped-ignore-markers",
-    "ofetch-per-origin-circuit-breaker",
-    "onedump-dump-encryption-pipeline",
-    "opa-rego-rule-profiling",
-    "opa-template-string-reconstruction",
-    "optique-conditional-option-dependencies",
-    "oxvg-structural-selector-preservation",
-    "participle-grammar-conflict-analysis",
-    "pebble-durability-wait-apis",
-    "pest-character-class-coalescing",
-    "prometheus-transactional-reload-status",
-    "prometheus-typed-label-sorting",
-    "psd-tools-blend-range-api",
-    "pwntools-tube-multiplexing",
-    "python-statemachine-state-data-scoping",
-    "query-persist-restored-query-state",
-    "quill-shared-toolbar-focus",
-    "returns-validated-error-accumulation",
-    "scc-bounded-memory-spilling",
-    "scriggo-method-declarations",
-    "skrub-duration-encoding",
-    "sql-formatter-bigquery-pipe-formatting",
-    "sqlfmt-create-table-ddl-formatting",
-    "sqlite-utils-safe-import-checkpoints",
-    "superjson-error-stack-serialization",
-    "task-task-graph-export",
-    "tengo-callable-instance-isolation",
-    "tengo-destructuring-bindings",
-    "termenv-preserve-ansi-resets",
-    "testem-bail-on-test-failure",
-    "testem-per-launcher-reports",
-    "textual-kitty-key-phases",
-    "textual-richlog-follow-state",
-    "tomlkit-toml-table-converters",
-    "true-myth-iterable-collection-combinators",
-    "ts-pattern-match-each",
-    "updo-policy-alerting",
-    "valibot-recursive-schema-composition",
-    "vitest-duration-sharding",
-    "vulture-persistent-analysis-cache",
-    "wasmi-trap-coredumps",
-    "wazero-multi-module-snapshots",
-    "yaegi-go-embed-directives",
-    "yjs-map-conflict-detection",
-    "ytt-jsonpath-query-api",
-];
+#[derive(Deserialize)]
+struct SplitEntry {
+    task_id: String,
+    repo_slug: String,
+    ecosystem: RepoEcosystem,
+    #[serde(flatten)]
+    assignment: SplitAssignment,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "partition")]
+enum SplitAssignment {
+    #[serde(rename = "dev30")]
+    Dev { cv_fold: usize },
+    #[serde(rename = "blind83")]
+    Blind,
+}
+
+fn split_asset() -> &'static SplitAsset {
+    static SPLIT: std::sync::LazyLock<SplitAsset> = std::sync::LazyLock::new(|| {
+        let split: SplitAsset = serde_json::from_str(include_str!(
+            "../../../../scripts/inkling_lab/assets/deepswe_113_split.json"
+        )).expect("invalid embedded DeepSWE split");
+        assert_eq!(split.schema_version, "portia-deepswe-split-v1");
+        split
+    });
+    &SPLIT
+}
+
+pub fn all_deepswe_113_task_ids() -> impl ExactSizeIterator<Item = &'static str> {
+    split_asset().tasks.iter().map(|entry| entry.task_id.as_str())
+}
+
+pub fn canary_5_task_ids() -> [&'static str; 5] {
+    split_asset().canary5_task_ids.each_ref().map(String::as_str)
+}
+
+pub fn frozen_deepswe_dev30_sha256() -> &'static str {
+    &split_asset().frozen_deepswe_dev30_sha256
+}
 
 /// Extract the canonical upstream repository slug for a `DeepSWE` `task_id`
 /// (e.g. `"happy-dom-abort-pending-body-reads"` -> `"happy-dom"`,
@@ -159,24 +83,9 @@ pub enum RepoEcosystem {
 
 #[must_use]
 pub fn classify_repo_ecosystem(repo_slug: &str) -> RepoEcosystem {
-    match repo_slug {
-        "adaptix" | "aiomonitor" | "bandit" | "cattrs" | "dateutil" | "fastapi" | "gql"
-        | "httpx" | "igel" | "ipython" | "kombu" | "langchain" | "mashumaro" | "mnamer"
-        | "mobly" | "narwhals" | "numba" | "psd-tools" | "pwntools" | "python-statemachine"
-        | "returns" | "skrub" | "sqlfmt" | "sqlite-utils" | "textual" | "tomlkit" | "vulture" => {
-            RepoEcosystem::Python
-        }
-        "arktype" | "awilix" | "clack" | "claude-code-by-agents" | "cliffy" | "csstree"
-        | "drizzle-orm" | "dynamodb-toolbox" | "effect-sse" | "eicrud" | "happy-dom" | "ink"
-        | "katex" | "kea" | "koota" | "kysely" | "meriyah" | "obsidian-linter" | "ofetch"
-        | "optique" | "query-persist" | "quill" | "sql-formatter" | "superjson" | "testem"
-        | "true-myth" | "ts-pattern" | "valibot" | "vitest" | "yjs" => RepoEcosystem::TypeScriptJs,
-        "abs" | "actionlint" | "anko" | "arcane" | "dasel" | "etree" | "expr" | "go-critic"
-        | "go-genai" | "go-git" | "goreleaser" | "helm" | "kcp-go" | "kgateway" | "onedump"
-        | "opa" | "participle" | "pebble" | "prometheus" | "scc" | "scriggo" | "task"
-        | "tengo" | "termenv" | "updo" | "wazero" | "yaegi" | "ytt" => RepoEcosystem::Go,
-        _ => RepoEcosystem::RustOrSystems,
-    }
+    split_asset().tasks.iter()
+        .find(|entry| entry.repo_slug == repo_slug)
+        .map_or(RepoEcosystem::RustOrSystems, |entry| entry.ecosystem)
 }
 
 fn hash_repo_key(seed: u64, repo_slug: &str) -> u64 {
@@ -289,7 +198,7 @@ pub fn partition_tasks_leave_repo_out(
             .push(tid.clone());
     }
 
-    let canary_repos: BTreeSet<String> = CANARY_5_TASK_IDS
+    let canary_repos: BTreeSet<String> = canary_5_task_ids()
         .iter()
         .map(|id| extract_repo_slug(id))
         .collect();
@@ -408,83 +317,29 @@ pub fn partition_tasks_leave_repo_out(
 /// Canonical repo-disjoint `Dev-30 ⊥ Blind-83` vault partition over all `113` `DeepSWE v1.1` tasks.
 #[must_use]
 pub fn canonical_deepswe_113_vault() -> RepoDisjointVaultPartition {
-    let ids: Vec<String> = ALL_DEEPSWE_113_TASK_IDS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    partition_tasks_leave_repo_out(&ids, 30, DEFAULT_VAULT_SPLIT_SEED)
-}
-
-fn is_trailing_git_branch_boilerplate_line(line: &str) -> bool {
-    let lower = line.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    let mentions_branch = lower.contains("new branch")
-        || lower.contains("git checkout -b")
-        || lower.contains("git switch -c")
-        || lower.contains("branch from main")
-        || lower.contains("branch off main")
-        || lower.contains("branch from master");
-    let mentions_git_commit = (lower.contains("commit your changes")
-        || lower.contains("commit all changes")
-        || lower.contains("and commit"))
-        && (lower.contains("branch") || lower.contains("git "));
-    mentions_branch || mentions_git_commit
-}
-
-/// Strip stock `DeepSWE` trailing `"work on this in a new branch from main and commit"` Git
-/// boilerplate and append concise colocated `jj` workspace guidance (`Spec 01 §4`).
-///
-/// Leaves all non-trailing task specifications, code blocks, and external verifier scripts untouched.
-#[must_use]
-pub fn rewrite_prompt_git_to_jj(instruction_markdown: &str) -> String {
-    if instruction_markdown.contains(EXO_JJ_WORKSPACE_GUIDANCE) {
-        return instruction_markdown.to_string();
-    }
-
-    let normalized = instruction_markdown.replace("\r\n", "\n");
-    let mut lines: Vec<&str> = normalized.lines().collect();
-
-    // Strip trailing blank lines and trailing Git branch/commit boilerplate lines outside code fences.
-    let fence_count = lines
-        .iter()
-        .filter(|l| l.trim_start().starts_with("```"))
-        .count();
-    let balanced_fences = fence_count.is_multiple_of(2);
-
-    if balanced_fences {
-        loop {
-            while lines.last().is_some_and(|l| l.trim().is_empty()) {
-                lines.pop();
+    let asset = split_asset();
+    let mut vault = RepoDisjointVaultPartition {
+        seed: asset.seed,
+        dev_task_ids: Vec::new(),
+        blind_vault_task_ids: Vec::new(),
+        dev_repo_slugs: BTreeSet::new(),
+        blind_repo_slugs: BTreeSet::new(),
+        dev_folds: Default::default(),
+        repo_to_fold: BTreeMap::new(),
+    };
+    for entry in &asset.tasks {
+        match entry.assignment {
+            SplitAssignment::Dev { cv_fold } => {
+                vault.dev_task_ids.push(entry.task_id.clone());
+                vault.dev_repo_slugs.insert(entry.repo_slug.clone());
+                vault.dev_folds[cv_fold].push(entry.task_id.clone());
+                vault.repo_to_fold.insert(entry.repo_slug.clone(), cv_fold);
             }
-            let Some(&tail) = lines.last() else {
-                break;
-            };
-            if !tail.trim_start().starts_with("```")
-                && is_trailing_git_branch_boilerplate_line(tail)
-            {
-                lines.pop();
-                // Also drop a dangling `"Note:"` / `"Important:"` header if its single body line was stripped.
-                if lines.last().is_some_and(|hdr| {
-                    matches!(
-                        hdr.trim().to_ascii_lowercase().as_str(),
-                        "note:" | "important:" | "## git instructions" | "### git instructions"
-                    )
-                }) {
-                    lines.pop();
-                }
-            } else {
-                break;
+            SplitAssignment::Blind => {
+                vault.blind_vault_task_ids.push(entry.task_id.clone());
+                vault.blind_repo_slugs.insert(entry.repo_slug.clone());
             }
         }
     }
-
-    let body = lines.join("\n");
-    let trimmed = body.trim_end();
-    if trimmed.is_empty() {
-        format!("{EXO_JJ_WORKSPACE_GUIDANCE}\n")
-    } else {
-        format!("{trimmed}\n\n{EXO_JJ_WORKSPACE_GUIDANCE}\n")
-    }
+    vault
 }

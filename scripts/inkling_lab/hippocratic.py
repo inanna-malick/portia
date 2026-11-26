@@ -59,158 +59,30 @@ CANONICAL_10_HABITAT_NAMES: tuple[str, ...] = (
     "Shell",
 )
 
-ALL_DEEPSWE_113_TASK_IDS: tuple[str, ...] = (
-    "abs-module-cache-flags",
-    "abs-stepped-slices",
-    "actionlint-action-pinning-lint",
-    "adaptix-name-mapping-aliases",
-    "aiomonitor-task-snapshots-diff",
-    "anko-default-function-arguments",
-    "anko-typed-variable-bindings",
-    "arcane-drift-detection-baselines",
-    "arktype-json-schema-refs-dependencies",
-    "awilix-async-container-initialization",
-    "bandit-incremental-cache-control",
-    "bandit-interprocedural-taint-checks",
-    "bandit-structured-nosec-directives",
-    "boa-hierarchical-evaluation-cancellation",
-    "cattrs-partial-structuring-recovery",
-    "clack-async-autocomplete-options",
-    "claude-code-by-agents-recursive-delegation",
-    "cliffy-config-file-parsing",
-    "csstree-shorthand-expansion-compression",
-    "dasel-html-document-format",
-    "dateutil-rfc5545-timezone-interop",
-    "drizzle-orm-window-function-builders",
-    "dynamodb-toolbox-conditional-attribute-requirements",
-    "dynamodb-toolbox-lazy-recursive-schemas",
-    "effect-sse-httpapi-streaming",
-    "eicrud-keyset-pagination-cursor",
-    "etree-xml-diff-patch",
-    "expr-try-catch-errors",
-    "fastapi-deprecation-response-headers",
-    "fastapi-implicit-head-options",
-    "fd-deterministic-multi-key-sorting",
-    "geo-shapeindex-serialization",
-    "go-critic-doc-link-checker",
-    "go-genai-streamed-function-args",
-    "go-git-worktree-merge-conflicts",
-    "goreleaser-retry-publish-auditing",
-    "gql-incremental-graphql-delivery",
-    "happy-dom-abort-pending-body-reads",
-    "happy-dom-deterministic-intersectionobserver",
-    "helm-array-merge-strategies",
-    "helm-unified-manifest-stream",
-    "httpx-deterministic-cookie-store",
-    "httpx-multipart-response-parsing",
-    "httpx-streaming-json-iteration",
-    "igel-persist-feature-schema",
-    "ink-grid-box-layout",
-    "ipython-session-bundle-replay",
-    "katex-multicolumn-array-spans",
-    "kcp-go-multiplexed-kcp-streams",
-    "kea-atomic-signal-selectors",
-    "kgateway-consistent-hash-policy",
-    "kombu-single-active-consumer-priority",
-    "kombu-virtual-queue-dead-lettering",
-    "koota-composite-trait-aspects",
-    "koota-deferred-mutation-buffer",
-    "koota-entity-snapshot-rollback",
-    "koota-pair-relation-tracking",
-    "koota-query-predicates",
-    "kysely-window-grouping-helpers",
-    "langchain-request-coalescing",
-    "mashumaro-flattened-dataclass-fields",
-    "meriyah-explicit-resource-declarations",
-    "mnamer-daemon-watch-lifecycle",
-    "mobly-grouped-test-barriers",
-    "narwhals-rolling-window-suite",
-    "numba-stencil-boundary-modes",
-    "obsidian-linter-auto-table-of-contents",
-    "obsidian-linter-link-format-conversion",
-    "obsidian-linter-scoped-ignore-markers",
-    "ofetch-per-origin-circuit-breaker",
-    "onedump-dump-encryption-pipeline",
-    "opa-rego-rule-profiling",
-    "opa-template-string-reconstruction",
-    "optique-conditional-option-dependencies",
-    "oxvg-structural-selector-preservation",
-    "participle-grammar-conflict-analysis",
-    "pebble-durability-wait-apis",
-    "pest-character-class-coalescing",
-    "prometheus-transactional-reload-status",
-    "prometheus-typed-label-sorting",
-    "psd-tools-blend-range-api",
-    "pwntools-tube-multiplexing",
-    "python-statemachine-state-data-scoping",
-    "query-persist-restored-query-state",
-    "quill-shared-toolbar-focus",
-    "returns-validated-error-accumulation",
-    "scc-bounded-memory-spilling",
-    "scriggo-method-declarations",
-    "skrub-duration-encoding",
-    "sql-formatter-bigquery-pipe-formatting",
-    "sqlfmt-create-table-ddl-formatting",
-    "sqlite-utils-safe-import-checkpoints",
-    "superjson-error-stack-serialization",
-    "task-task-graph-export",
-    "tengo-callable-instance-isolation",
-    "tengo-destructuring-bindings",
-    "termenv-preserve-ansi-resets",
-    "testem-bail-on-test-failure",
-    "testem-per-launcher-reports",
-    "textual-kitty-key-phases",
-    "textual-richlog-follow-state",
-    "tomlkit-toml-table-converters",
-    "true-myth-iterable-collection-combinators",
-    "ts-pattern-match-each",
-    "updo-policy-alerting",
-    "valibot-recursive-schema-composition",
-    "vitest-duration-sharding",
-    "vulture-persistent-analysis-cache",
-    "wasmi-trap-coredumps",
-    "wazero-multi-module-snapshots",
-    "yaegi-go-embed-directives",
-    "yjs-map-conflict-detection",
-    "ytt-jsonpath-query-api",
-)
+def _load_deepswe_repositories() -> dict[str, str]:
+    asset = Path(__file__).with_name("assets") / "deepswe_113_split.json"
+    split = json.loads(asset.read_text(encoding="utf-8"))
+    if split["schema_version"] != "portia-deepswe-split-v1":
+        raise ValueError(f"Unsupported DeepSWE split format in {asset}")
+    return {entry["task_id"]: entry["repo_slug"] for entry in split["tasks"]}
 
-_MULTI_SEGMENT_REPO_PREFIXES: tuple[str, ...] = (
-    "claude-code-by-agents",
-    "dynamodb-toolbox",
-    "python-statemachine",
-    "obsidian-linter",
-    "drizzle-orm",
-    "query-persist",
-    "sql-formatter",
-    "sqlite-utils",
-    "effect-sse",
-    "go-critic",
-    "go-genai",
-    "happy-dom",
-    "psd-tools",
-    "true-myth",
-    "ts-pattern",
-    "go-git",
-    "kcp-go",
-)
 
+_DEEPSWE_REPOSITORIES = _load_deepswe_repositories()
+ALL_DEEPSWE_113_TASK_IDS = tuple(_DEEPSWE_REPOSITORIES)
+ALL_DEEPSWE_REPO_SLUGS = tuple(sorted(set(_DEEPSWE_REPOSITORIES.values())))
 _TML_TAG_RE = re.compile(r"<\|[^|>]+\|>")
 
 
 def extract_deepswe_repo_slug(task_id: str) -> str:
-    """Extract canonical upstream repository slug from a `DeepSWE v1.1` `task_id`."""
-    trimmed = task_id.strip()
-    for prefix in _MULTI_SEGMENT_REPO_PREFIXES:
-        if trimmed == prefix or trimmed.startswith(f"{prefix}-"):
-            return prefix
-    head, sep, _ = trimmed.partition("-")
-    return head if (sep and head) else trimmed
-
-
-ALL_DEEPSWE_REPO_SLUGS: tuple[str, ...] = tuple(
-    sorted({extract_deepswe_repo_slug(tid) for tid in ALL_DEEPSWE_113_TASK_IDS})
-)
+    """Return a task's upstream repository, preserving known hyphenated names."""
+    task_id = task_id.strip()
+    if task_id in _DEEPSWE_REPOSITORIES:
+        return _DEEPSWE_REPOSITORIES[task_id]
+    for slug in ALL_DEEPSWE_REPO_SLUGS:
+        if "-" in slug and (task_id == slug or task_id.startswith(f"{slug}-")):
+            return slug
+    head, sep, _ = task_id.partition("-")
+    return head if sep and head else task_id
 
 
 # Canonical 10-habitat prompt suite crafted with literal 0/113 task-ID and 0/88 repo-slug substring overlap:

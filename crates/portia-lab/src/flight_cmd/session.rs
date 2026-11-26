@@ -437,15 +437,15 @@ fn reconstruct_pre_turn_episode_state_from_node(
     let mut collapsible = 0u32;
     for child in &pre_tree.children {
         if let ContextNode::TurnRecord(tr) = &child.label {
-            if matches!(tr.call, ExoToolCall::Commit(_)) && tr.outcome.is_ok() {
+            if matches!(tr.call, Some(ExoToolCall::Commit(_))) && tr.outcome.is_ok() {
                 sealed = sealed.saturating_add(1);
             }
-            if matches!(tr.call, ExoToolCall::Fold(_)) && tr.outcome.is_ok() {
+            if matches!(tr.call, Some(ExoToolCall::Fold(_))) && tr.outcome.is_ok() {
                 collapsible = 0;
             } else {
                 collapsible = collapsible.saturating_add(1);
             }
-            let ev = outcome_to_transition_event(Some(&tr.call), &tr.outcome, sealed, collapsible);
+            let ev = outcome_to_transition_event(tr.call.as_ref(), &tr.outcome, sealed, collapsible);
             if let Ok(next_ep) = advance(ep.clone(), &ev) {
                 ep = next_ep;
             }
