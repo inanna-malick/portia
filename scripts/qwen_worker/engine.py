@@ -971,40 +971,124 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         vec = vec.float() if getattr(vec.device, "type", "cpu") == "cuda" else vec.to("cpu", dtype=self.torch.float32)
         return [int(t) for t in self.torch.topk(vec, k_eff).indices.cpu().tolist()]
 
+    def _coalesce_bank_token_runs(
+        self,
+        token_ids: list[int],
+        raw_banks: list[str],
+        *,
+        default_bank: str,
+    ) -> list[tuple[str, list[int]]]:
+        if not token_ids:
+            return []
+        carts = getattr(self, "cartridges", {})
+        eff_banks = (
+            [resolve_fallback_bank_key(b_raw, carts) for b_raw in raw_banks]
+            if len(raw_banks) == len(token_ids)
+            else [resolve_fallback_bank_key(default_bank, carts)] * len(token_ids)
+        )
+        coalesced: list[tuple[str, list[int]]] = []
+        for eff_b, tid in zip(eff_banks, token_ids):
+            if coalesced and coalesced[-1][0] == eff_b:
+                coalesced[-1][1].append(int(tid))
+            else:
+                coalesced.append((eff_b, [int(tid)]))
+        return coalesced
+
+    def _replay_coalesced_bank_runs(
+        self,
+        runs: list[tuple[str, list[int]]],
+        *,
+        past_key_values: Any = None,
+    ) -> tuple[Any, Any]:
+        pkv_acc = past_key_values
+        last_logits: Any = None
+        for eff_b, chunk_ids in runs:
+            if not chunk_ids:
+                continue
+            self._mount_bank(eff_b)
+            with self.torch.no_grad():
+                out = self.model(
+                    input_ids=self.torch.tensor([chunk_ids], dtype=self.torch.long, device=self.device),
+                    past_key_values=pkv_acc,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+            pkv_acc = out.past_key_values
+            last_logits = out.logits[0, -1, :]
+        return pkv_acc, last_logits
+
     def _forward_tokens(self, bank: Any, ids: list[int]) -> None:
         self._mount_bank(bank)
+        target_bank = self.active_bank
         slot = self._current_slot()
         if not getattr(self, "_in_mux_scope", False):
             slot.mux_state = None
             slot.mux_spec_sha256 = None
         saved_prev_ids: list[int] | None = None
         saved_prev_banks: list[str] | None = None
+        has_banks_attr = hasattr(slot, "session_token_banks")
         try:
             forward_ids = [int(t) for t in ids]
-            if slot.past_key_values is None and slot.session_token_ids:
+            pkv_base = slot.past_key_values
+            replayed_prefix_runs: list[tuple[str, list[int]]] = []
+            if pkv_base is None and slot.session_token_ids:
                 prev_ids = [int(t) for t in slot.session_token_ids]
+                raw_prev_banks = list(getattr(slot, "session_token_banks", []))
                 saved_prev_ids = list(prev_ids)
+                if has_banks_attr:
+                    saved_prev_banks = list(raw_prev_banks)
+                runs = self._coalesce_bank_token_runs(
+                    prev_ids,
+                    raw_prev_banks,
+                    default_bank=target_bank,
+                )
                 slot.session_token_ids.clear()
-                if hasattr(slot, "session_token_banks"):
-                    saved_prev_banks = list(slot.session_token_banks)
+                if has_banks_attr:
                     slot.session_token_banks.clear()
                 self._clear_model_rope_on_reset(slot)
-                forward_ids = prev_ids + forward_ids
+                if len(runs) == 1 and runs[0][0] == target_bank:
+                    forward_ids = prev_ids + forward_ids
+                else:
+                    if runs and runs[-1][0] == target_bank:
+                        replayed_prefix_runs = runs[:-1]
+                        forward_ids = runs[-1][1] + forward_ids
+                    else:
+                        replayed_prefix_runs = runs
+                    if replayed_prefix_runs:
+                        pkv_base, last_pre_logits = self._replay_coalesced_bank_runs(replayed_prefix_runs)
+                        if not forward_ids:
+                            slot.past_key_values = pkv_base
+                            slot.last_logits = last_pre_logits
+                            slot.last_logits_bank = self.active_bank
+                            slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
+                            slot.rope_deltas = self._read_model_rope_deltas()
+                            for eff_b, chunk_ids in replayed_prefix_runs:
+                                self._record_forwarded_tokens(slot, chunk_ids, eff_b)
+                            self._mount_bank(target_bank)
+                            return
+                    self._mount_bank(target_bank)
+            if not forward_ids:
+                return
             with self.torch.no_grad():
                 out = self.model(
                     input_ids=self.torch.tensor([forward_ids], dtype=self.torch.long, device=self.device),
-                    past_key_values=slot.past_key_values,
+                    past_key_values=pkv_base,
                     use_cache=True,
                     logits_to_keep=1,
                 )
             slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
             slot.last_logits_bank = self.active_bank
             slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
+            slot.rope_deltas = self._read_model_rope_deltas()
+            for eff_b, chunk_ids in replayed_prefix_runs:
+                self._record_forwarded_tokens(slot, chunk_ids, eff_b)
             self._record_forwarded_tokens(slot, forward_ids, self.active_bank)
         except BaseException as exc:
-            if saved_prev_ids is not None and not slot.session_token_ids:
+            if saved_prev_ids is not None:
+                slot.session_token_ids.clear()
                 slot.session_token_ids.extend(saved_prev_ids)
-                if saved_prev_banks is not None and hasattr(slot, "session_token_banks"):
+                if saved_prev_banks is not None and has_banks_attr:
+                    slot.session_token_banks.clear()
                     slot.session_token_banks.extend(saved_prev_banks)
             self._poison_slot(slot, f"_forward_tokens failed: {exc}")
             raise
@@ -1145,30 +1229,18 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                     pkv_prefix._seen_tokens = kv_len - 1
                 self._write_model_rope_deltas(slot.rope_deltas)
             else:
-                old_banks = (
+                raw_prefix_banks = (
                     list(slot.session_token_banks[:-1])
                     if len(getattr(slot, "session_token_banks", ())) == kv_len
-                    else ["Base"] * (kv_len - 1)
+                    else []
                 )
-                coalesced: list[tuple[str, list[int]]] = []
-                for b_raw, tid in zip(old_banks, prefix_ids):
-                    eff_b = resolve_fallback_bank_key(b_raw, getattr(self, "cartridges", {}))
-                    if coalesced and coalesced[-1][0] == eff_b:
-                        coalesced[-1][1].append(int(tid))
-                    else:
-                        coalesced.append((eff_b, [int(tid)]))
+                coalesced = self._coalesce_bank_token_runs(
+                    prefix_ids,
+                    raw_prefix_banks,
+                    default_bank="Base",
+                )
                 self._write_model_rope_deltas(None)
-                pkv_prefix = None
-                for eff_b, chunk_ids in coalesced:
-                    self._mount_bank(eff_b)
-                    with self.torch.no_grad():
-                        pre_out = self.model(
-                            input_ids=self.torch.tensor([chunk_ids], dtype=self.torch.long, device=self.device),
-                            past_key_values=pkv_prefix,
-                            use_cache=True,
-                            logits_to_keep=1,
-                        )
-                    pkv_prefix = pre_out.past_key_values
+                pkv_prefix, _ = self._replay_coalesced_bank_runs(coalesced)
 
             self._mount_bank(bank)
             if callable(before_final_token_fn):

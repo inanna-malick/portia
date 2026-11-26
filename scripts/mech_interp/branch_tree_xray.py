@@ -982,8 +982,11 @@ def discover_differential_branch_pairs(
                         )
                     )
                 )
+                is_cat_node = fc.get("node_kind") == "category_arm"
                 entry = {
                     "pair_kind": pair_kind,
+                    "is_category": is_cat_node,
+                    **({"domain": str(fc.get("task_kind") or "category")} if is_cat_node else {}),
                     "episode": ep,
                     "failure_pkt": pkt,
                     "tree_id": ep["tree_id"],
@@ -1766,6 +1769,57 @@ def _truncate_wire_text_by_tokens(tokenizer: Any, full_text: str, max_tokens: in
     return tokenizer.decode(ids[-max_tokens:])
 
 
+_CATEGORY_DOMAINS = frozenset(
+    {"discourse", "reduction", "category", "category_discourse", "category_reduction"}
+)
+_SQL_NEXT_ACTION_PATCHSCOPE_PROMPT: str = (
+    "<|im_start|>user\nState the next database action in three words:<|im_end|>\n"
+    "<|im_start|>assistant\n<think>\nNext action:"
+)
+_SQL_OBSERVED_STATE_PATCHSCOPE_PROMPT: str = (
+    "<|im_start|>user\nSummarize what rows or errors were observed:<|im_end|>\n"
+    "<|im_start|>assistant\n<think>\nObserved:"
+)
+_CATEGORY_NEXT_ACTION_PATCHSCOPE_PROMPT: str = (
+    "<|im_start|>user\nState the next reasoning action in three words:<|im_end|>\n"
+    "<|im_start|>assistant\n<think>\nNext action:"
+)
+_CATEGORY_OBSERVED_STATE_PATCHSCOPE_PROMPT: str = (
+    "<|im_start|>user\nSummarize the active premises and constraints:<|im_end|>\n"
+    "<|im_start|>assistant\n<think>\nPremises:"
+)
+
+
+def _is_category_pair_meta(pair_meta: Dict[str, Any]) -> bool:
+    if bool(pair_meta.get("is_category")):
+        return True
+    for dom_key in ("domain", "task_kind"):
+        dom = str(pair_meta.get(dom_key) or "").strip().lower()
+        if dom in _CATEGORY_DOMAINS or dom.startswith("category_"):
+            return True
+    if str(pair_meta.get("node_kind") or "").strip().lower() == "category_arm":
+        return True
+    if str(pair_meta.get("pair_kind") or "").strip().lower().startswith("category"):
+        return True
+    tid = str(pair_meta.get("tree_id") or "").strip().lower()
+    if re.match(r"^cat_ep\d+_pair\d+_", tid):
+        return True
+    for tag_key in ("phenomenon_tag", "roguelite_tags", "tags_csv"):
+        raw_tags = str(pair_meta.get(tag_key) or "").strip()
+        for part in raw_tags.split(","):
+            tok = part.strip()
+            if tok.startswith("cat_") or tok.split(":", 1)[-1].startswith("cat_"):
+                return True
+    ep = pair_meta.get("episode")
+    if isinstance(ep, dict):
+        ep_tid = str(ep.get("tree_id") or "").strip().lower()
+        if re.match(r"^cat_ep\d+_pair\d+_", ep_tid):
+            return True
+        if any(isinstance(n, dict) and n.get("node_kind") == "category_arm" for n in (ep.get("nodes") or ())):
+            return True
+    return False
+
+
 def render_neuron_atp_and_multitoken_patchscopes_card(
     model: torch.nn.Module,
     tokenizer: Any,
@@ -1994,11 +2048,17 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     arm_a_tag = "PASS" if has_pass_sibling else "FAIL Base W_0"
     arm_b_tag = "FAIL" if has_pass_sibling else "FAIL Cartridge"
     # Decode Patchscopes on unmounted Base W_0 so inspection prompt generation stays fluent:
+    if _is_category_pair_meta(pair_meta):
+        next_action_prompt = _CATEGORY_NEXT_ACTION_PATCHSCOPE_PROMPT
+        observed_state_prompt = _CATEGORY_OBSERVED_STATE_PATCHSCOPE_PROMPT
+    else:
+        next_action_prompt = _SQL_NEXT_ACTION_PATCHSCOPE_PROMPT
+        observed_state_prompt = _SQL_OBSERVED_STATE_PATCHSCOPE_PROMPT
     prompts = {
-        f"{arm_a_tag} Next Action": (h_pass, "<|im_start|>user\nState the next database action in three words:<|im_end|>\n<|im_start|>assistant\n<think>\nNext action:"),
-        f"{arm_b_tag} Next Action": (h_fail, "<|im_start|>user\nState the next database action in three words:<|im_end|>\n<|im_start|>assistant\n<think>\nNext action:"),
-        f"{arm_a_tag} Observed State": (h_pass, "<|im_start|>user\nSummarize what rows or errors were observed:<|im_end|>\n<|im_start|>assistant\n<think>\nObserved:"),
-        f"{arm_b_tag} Observed State": (h_fail, "<|im_start|>user\nSummarize what rows or errors were observed:<|im_end|>\n<|im_start|>assistant\n<think>\nObserved:"),
+        f"{arm_a_tag} Next Action": (h_pass, next_action_prompt),
+        f"{arm_b_tag} Next Action": (h_fail, next_action_prompt),
+        f"{arm_a_tag} Observed State": (h_pass, observed_state_prompt),
+        f"{arm_b_tag} Observed State": (h_fail, observed_state_prompt),
     }
     from .scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer
 
@@ -2649,6 +2709,12 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             pairs = [
                 {
                     "pair_kind": "explicit",
+                    "is_category": fc.get("node_kind") == "category_arm",
+                    **(
+                        {"domain": str(fc.get("task_kind") or "category")}
+                        if fc.get("node_kind") == "category_arm"
+                        else {}
+                    ),
                     "episode": ep_match,
                     "failure_pkt": pkt,
                     "tree_id": ep_match["tree_id"],
@@ -2757,6 +2823,12 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             )
             assert rec_fail is not None
             is_cat = rec_fail.get("node_kind") == "category_arm"
+            if is_cat and not pm.get("is_category"):
+                pm = dict(
+                    pm,
+                    is_category=True,
+                    domain=pm.get("domain") or rec_fail.get("task_kind") or "category",
+                )
             pos_tid = resolve_target_token_id(
                 tokenizer, pm["pos_mode"], vocab_len_model, cursor_is_mode_fork=not is_cat
             )

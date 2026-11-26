@@ -666,17 +666,17 @@ class TestWsmWave2eSlotMuxAndReload(unittest.TestCase):
             try:
                 eng.consume_token("OrientTrunk", t3)
                 rehydrated_logits = slot_def.last_logits.detach().clone()
-                self.assertEqual(seen_forwards, [[t0, t1, t2, t3]])
+                self.assertEqual(seen_forwards, [[t0, t1, t2], [t3]])
                 self.assertIsNotNone(slot_def.past_key_values)
                 self.assertEqual(slot_def.session_token_ids, [t0, t1, t2, t3])
-                self.assertEqual(slot_def.session_token_banks, ["OrientTrunk"] * 4)
+                self.assertEqual(slot_def.session_token_banks, ["Base", "Base", "Base", "OrientTrunk"])
                 self.assertEqual(int(torch.argmax(rehydrated_logits).item()), TOK_EMIT_PREFIX_CARRIED)
                 self.assertTrue(torch.equal(rehydrated_logits, ref_4tok_logits))
                 self.assertFalse(torch.allclose(rehydrated_logits, trap_1tok_logits, atol=1.0))
 
                 # Subsequent `consume_token` advances incrementally by 1 token on the hydrated KV cache:
                 eng.consume_token("OrientTrunk", t4)
-                self.assertEqual(seen_forwards, [[t0, t1, t2, t3], [t4]])
+                self.assertEqual(seen_forwards, [[t0, t1, t2], [t3], [t4]])
                 self.assertEqual(slot_def.session_token_ids, [t0, t1, t2, t3, t4])
                 self.assertTrue(torch.equal(slot_def.last_logits, ref_5tok_logits))
             finally:
@@ -712,9 +712,12 @@ class TestWsmWave2eSlotMuxAndReload(unittest.TestCase):
             seen_single, h_single = _record_forward_calls(eng.model)
             try:
                 eng.prefill("OrientTrunk", "HarnessPen", "", reset_kv=False, token_batches=[[t3]])
-                self.assertEqual(seen_single, [[t0, t1, t2, t3]])
+                self.assertEqual(seen_single, [[t0, t1, t2], [t3]])
                 self.assertEqual(eng._kv_slots["default"].session_token_ids, [t0, t1, t2, t3])
-                self.assertEqual(eng._kv_slots["default"].session_token_banks, ["OrientTrunk"] * 4)
+                self.assertEqual(
+                    eng._kv_slots["default"].session_token_banks,
+                    ["Base", "Base", "Base", "OrientTrunk"],
+                )
                 self.assertTrue(torch.equal(eng._kv_slots["default"].last_logits, ref_4tok_logits))
             finally:
                 h_single.remove()
@@ -724,7 +727,7 @@ class TestWsmWave2eSlotMuxAndReload(unittest.TestCase):
             seen_multi, h_multi = _record_forward_calls(eng.model)
             try:
                 eng.prefill("OrientTrunk", "HarnessPen", "", reset_kv=False, token_batches=[[t3], [t4]])
-                self.assertEqual(seen_multi, [[t0, t1, t2, t3], [t4]])
+                self.assertEqual(seen_multi, [[t0, t1, t2], [t3], [t4]])
                 self.assertEqual(eng._kv_slots["multi_batch_slot"].session_token_ids, [t0, t1, t2, t3, t4])
                 self.assertTrue(torch.equal(eng._kv_slots["multi_batch_slot"].last_logits, ref_5tok_logits))
             finally:
