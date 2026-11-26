@@ -1027,7 +1027,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     "patch_receipt": pkt.patch_receipt,
                     "verifier_receipt": pkt.verifier_receipt,
                     "visit48_sidecar_path": pkt.visit48_sidecar_path,
-                    "replay_tape_events": pkt.replay_tape.as_ref().map_or(0, |t| t.0.len()),
+                    "replay_tape_events": pkt.root_tape().map_or(0, |t| t.0.len()),
                     "forensic_packet_json": eff_out_json,
                 }))?
             );

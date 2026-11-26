@@ -1387,15 +1387,12 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
         verifier_receipt,
         None,
     );
+    packet.episode_id = Some(state.flight_id.clone());
     if let Some(ref ps) = state.persisted_scheduler_state {
         packet.initial_root_episode_state = Some(ps.initial_root_episode_state.clone());
         let mut tapes = std::collections::BTreeMap::new();
         for (nid, pn) in &ps.nodes {
             tapes.insert(nid.actor_id().clone(), pn.replay_tape.clone());
-        }
-        if let Some(rt) = tapes.get(ps.root_id.actor_id()).cloned() {
-            packet.replay_tape = Some(rt.clone());
-            packet.root_replay_tape = Some(rt);
         }
         packet.episode_replay_tapes = tapes;
     }

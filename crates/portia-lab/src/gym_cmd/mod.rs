@@ -1492,9 +1492,8 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         verifier_receipt,
         visit48_sidecar_path,
     );
+    packet.episode_id = Some(episode_id);
     packet.initial_root_episode_state = Some(receipt.initial_root_episode_state);
-    packet.replay_tape = Some(receipt.root_replay_tape.clone());
-    packet.root_replay_tape = Some(receipt.root_replay_tape);
     packet.episode_replay_tapes = receipt.episode_replay_tapes;
     packet.actor_turn_records = receipt.turn_records;
     packet.sibling_mining = sibling_mining;

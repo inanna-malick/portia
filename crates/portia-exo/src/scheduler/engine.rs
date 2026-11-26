@@ -404,13 +404,12 @@ pub struct SchedulerRunReceipt {
     pub paused_at_checkpoint: Option<CheckpointPauseReason>,
     pub last_turn_pre_state: Option<ExoEpisodeState>,
     pub last_turn_tokens: Vec<u32>,
-    pub root_replay_tape: EpisodeReplayTape<ExoToolOutcome, ExoEpisodeState>,
     pub episode_replay_tapes:
         BTreeMap<ActorId, EpisodeReplayTape<ExoToolOutcome, ExoEpisodeState>>,
 }
 
 impl SchedulerRunReceipt {
-    /// Deterministically replay `root_replay_tape` from `initial_root_episode_state` through the
+    /// Deterministically replay the root actor's tape from `initial_root_episode_state` through the
     /// pure `EpisodeStep<InklingExoIsaProtocol, ...>` coalgebra on CPU (`0` GPU / `0` container I/O, `< 2 ms`).
     pub fn replay_root_on_cpu(
         &self,
@@ -418,7 +417,9 @@ impl SchedulerRunReceipt {
     ) -> Result<(ExoEpisodeState, SessionSummaryReceipt, Vec<EpisodeWireSpan>), RuntimeError> {
         replay_episode_tape_on_cpu(
             &self.initial_root_episode_state,
-            &self.root_replay_tape,
+            self.episode_replay_tapes.get(self.root_id.actor_id()).ok_or_else(|| {
+                RuntimeError::invalid_transition("scheduler receipt is missing its root actor tape")
+            })?,
             bank_resolution,
         )
     }
@@ -4236,7 +4237,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             paused_at_checkpoint: self.last_checkpoint_pause.clone(),
             last_turn_pre_state: self.last_turn_pre_state.clone(),
             last_turn_tokens: self.last_turn_tokens.clone(),
-            root_replay_tape: root_node.replay_tape.clone(),
             episode_replay_tapes,
         })
     }

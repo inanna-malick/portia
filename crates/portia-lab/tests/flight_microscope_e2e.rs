@@ -996,10 +996,18 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     )
     .await
     .expect("stop_flight_session --verify");
-    assert!(
-        forensic.replay_tape.is_some(),
-        "GymEpisodeForensicPacket.replay_tape MUST be populated (`Some(...)`)"
-    );
+    let tape = forensic.root_tape().expect("recorded root tape");
+    let packet = serde_json::to_value(&forensic).expect("serialize packet");
+    assert!(packet.get("root_replay_tape").is_none());
+    assert!(packet.get("replay_tape").is_none());
+    for legacy_field in ["root_replay_tape", "replay_tape"] {
+        let mut legacy = packet.clone();
+        legacy.as_object_mut().unwrap().remove("episode_replay_tapes");
+        legacy[legacy_field] = serde_json::to_value(tape).unwrap();
+        let normalized: portia_lab::GymEpisodeForensicPacket = serde_json::from_value(legacy).unwrap();
+        assert_eq!(normalized.root_tape(), Some(tape));
+        assert!(serde_json::to_value(normalized).unwrap().get("episode_replay_tapes").is_some());
+    }
     assert_eq!(
         forensic
             .verifier_receipt
