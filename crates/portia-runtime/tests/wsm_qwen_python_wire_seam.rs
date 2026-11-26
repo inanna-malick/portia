@@ -636,7 +636,7 @@ fn test_1_live_qwen3_runtime_metadata_and_measured_worker_hello_r2_19() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // R2-19 negative guard: claiming a 2-layer synthetic checkpoint is `Qwen/Qwen3-0.6B-Base` (28 layers) MUST fail closed!
-    let spoof_err = StdioQwenWorkerClient::spawn_default_with_options(
+    let Err(spoof_err) = StdioQwenWorkerClient::spawn_default_with_options(
         env.checkpoint_dir.to_str().expect("utf-8"),
         Some(Path::new("none")),
         &WorkerLaunchOptions {
@@ -644,8 +644,9 @@ fn test_1_live_qwen3_runtime_metadata_and_measured_worker_hello_r2_19() {
             allow_cartridge_model_mismatch: false,
             trace_jsonl: None,
         },
-    )
-    .expect_err("R2-19 must reject 2-layer checkpoint masquerading as Qwen/Qwen3-0.6B-Base");
+    ) else {
+        panic!("R2-19 must reject 2-layer checkpoint masquerading as Qwen/Qwen3-0.6B-Base");
+    };
     assert!(
         format!("{spoof_err:#}").contains("measured_hello"),
         "unexpected R2-19 spoof error: {spoof_err:#}"
