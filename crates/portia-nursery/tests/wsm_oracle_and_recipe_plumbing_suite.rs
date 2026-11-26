@@ -46,8 +46,11 @@ fn two_stage_fresh_spec(
         1,
     );
     let mut tape1 = ChoiceTape::new(root1.clone());
-    let base1 = generate_reduction_world(&mut tape1);
-    let ents1 = base1.entities[..3.min(base1.entities.len())].to_vec();
+    let ents1 = portia_nursery::category::draw_distinct_entities(
+        &mut tape1,
+        CategoryPartition::InternalFresh,
+        3,
+    );
 
     let s1_res = stage1_a
         .checked_add(stage1_b)
@@ -142,8 +145,11 @@ fn two_stage_fresh_spec(
         2,
     );
     let mut tape2 = ChoiceTape::new(root2.clone());
-    let base2 = generate_reduction_world(&mut tape2);
-    let ents2 = base2.entities[..3.min(base2.entities.len())].to_vec();
+    let ents2 = portia_nursery::category::draw_distinct_entities(
+        &mut tape2,
+        CategoryPartition::InternalFresh,
+        3,
+    );
 
     let s2_nodes = vec![
         PremiseNode {
