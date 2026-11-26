@@ -1983,7 +1983,7 @@ fn p0_2_single_row_kdiv_siblings_bg_precursor_dedup_and_zero_free_h_final_append
     use portia_compiler::inkling::d1_bundle::merge_episode_d1_bundle_into_root;
     use portia_compiler::inkling::{
         append_or_upsert_d1_bundle, load_hydrated_d1_bundle, D1AppendBundleRequest,
-        D1StatesTensors,
+        D1IncomingAnchor, D1StatesTensors,
     };
     use portia_core::exo::{
         D1AnchorKind, D1ExperimentArm, EpisodeH0Verdict, ExoAnchorKind, TrajectoryRole,
@@ -2032,122 +2032,125 @@ fn p0_2_single_row_kdiv_siblings_bg_precursor_dedup_and_zero_free_h_final_append
     let hf_full: Vec<f32> = (0..(7 * d)).map(|i| 0.5 + (i as f32) * 0.01).collect();
 
     let bdir = tmp.path().join("p0_2_bundle");
-    let anchors_json = serde_json::json!([
-        {
-            "anchor_id": 0,
-            "parent_anchor_id": null,
-            "run_id": "fresh-vault-1",
-            "task_id": "bandit-incremental-cache-control",
-            "arm": "stock",
-            "habitat": "swe",
-            "actor_id": "root",
-            "turn_seq": 1,
-            "anchor_kind": "k_div",
-            "trajectory_role": "cf_sibling:0",
-            "channel": "edit",
-            "emitted_token_id": 200050,
-            "h0_pass": true
-        },
-        {
-            "anchor_id": 1,
-            "parent_anchor_id": null,
-            "run_id": "fresh-vault-1",
-            "task_id": "bandit-incremental-cache-control",
-            "arm": "stock",
-            "habitat": "swe",
-            "actor_id": "root",
-            "turn_seq": 1,
-            "anchor_kind": "k_div",
-            "trajectory_role": "cf_sibling:1",
-            "channel": "bash",
-            "emitted_token_id": 200049,
-            "h0_pass": false
-        },
-        {
-            "anchor_id": 2,
-            "parent_anchor_id": 6,
-            "run_id": "dense-2",
-            "task_id": "happy-dom-101",
-            "arm": "stock",
-            "habitat": "swe",
-            "actor_id": "root",
-            "turn_seq": 2,
-            "tok_idx": 10,
-            "anchor_kind": "k_div_pre_cursor",
-            "trajectory_role": "cf_sibling:0",
-            "channel": "edit",
-            "emitted_token_id": 100,
-            "h0_pass": true
-        },
-        {
-            "anchor_id": 3,
-            "parent_anchor_id": 2,
-            "run_id": "dense-2",
-            "task_id": "happy-dom-101",
-            "arm": "stock",
-            "habitat": "swe",
-            "actor_id": "root",
-            "turn_seq": 2,
-            "tok_idx": 11,
-            "anchor_kind": "k_div",
-            "trajectory_role": "cf_sibling:0",
-            "channel": "edit",
-            "emitted_token_id": 201,
-            "h0_pass": true
-        },
-        {
-            "anchor_id": 4,
-            "parent_anchor_id": 6,
-            "run_id": "dense-2",
-            "task_id": "happy-dom-101",
-            "arm": "stock",
-            "habitat": "swe",
-            "actor_id": "root",
-            "turn_seq": 2,
-            "tok_idx": 10,
-            "anchor_kind": "k_div_pre_cursor",
-            "trajectory_role": "cf_sibling:1",
-            "channel": "edit",
-            "emitted_token_id": 100,
-            "h0_pass": false
-        },
-        {
-            "anchor_id": 5,
-            "parent_anchor_id": 4,
-            "run_id": "dense-2",
-            "task_id": "happy-dom-101",
-            "arm": "stock",
-            "habitat": "swe",
-            "actor_id": "root",
-            "turn_seq": 2,
-            "tok_idx": 11,
-            "anchor_kind": "k_div",
-            "trajectory_role": "cf_sibling:1",
-            "channel": "edit",
-            "emitted_token_id": 202,
-            "h0_pass": false
-        },
-        {
-            "anchor_id": 6,
-            "parent_anchor_id": null,
-            "run_id": "dense-2",
-            "task_id": "happy-dom-101",
-            "arm": "stock",
-            "habitat": "swe",
-            "actor_id": "root",
-            "turn_seq": 0,
-            "tok_idx": 0,
-            "anchor_kind": "turn_open_think",
-            "trajectory_role": "primary",
-            "channel": "content_text",
-            "h0_pass": false
-        }
-    ]);
-    let mut init_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-        "anchors": anchors_json,
-        "upsert_existing_ids": false
-    }))
-    .unwrap();
+    let mut init_req = D1AppendBundleRequest {
+        anchors: vec![
+            D1IncomingAnchor {
+                requested_anchor_id: Some(0),
+                run_id: Some("fresh-vault-1".into()),
+                task_id: Some("bandit-incremental-cache-control".into()),
+                arm: Some("stock".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("k_div".into()),
+                trajectory_role: Some("cf_sibling:0".into()),
+                channel: Some("edit".into()),
+                emitted_token_id: Some(200050),
+                h0_pass: Some(true),
+                ..D1IncomingAnchor::default()
+            },
+            D1IncomingAnchor {
+                requested_anchor_id: Some(1),
+                run_id: Some("fresh-vault-1".into()),
+                task_id: Some("bandit-incremental-cache-control".into()),
+                arm: Some("stock".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("k_div".into()),
+                trajectory_role: Some("cf_sibling:1".into()),
+                channel: Some("bash".into()),
+                emitted_token_id: Some(200049),
+                h0_pass: Some(false),
+                ..D1IncomingAnchor::default()
+            },
+            D1IncomingAnchor {
+                requested_anchor_id: Some(2),
+                parent_anchor_id: Some(6),
+                run_id: Some("dense-2".into()),
+                task_id: Some("happy-dom-101".into()),
+                arm: Some("stock".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(2),
+                tok_idx: Some(10),
+                anchor_kind: Some("k_div_pre_cursor".into()),
+                trajectory_role: Some("cf_sibling:0".into()),
+                channel: Some("edit".into()),
+                emitted_token_id: Some(100),
+                h0_pass: Some(true),
+                ..D1IncomingAnchor::default()
+            },
+            D1IncomingAnchor {
+                requested_anchor_id: Some(3),
+                parent_anchor_id: Some(2),
+                run_id: Some("dense-2".into()),
+                task_id: Some("happy-dom-101".into()),
+                arm: Some("stock".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(2),
+                tok_idx: Some(11),
+                anchor_kind: Some("k_div".into()),
+                trajectory_role: Some("cf_sibling:0".into()),
+                channel: Some("edit".into()),
+                emitted_token_id: Some(201),
+                h0_pass: Some(true),
+                ..D1IncomingAnchor::default()
+            },
+            D1IncomingAnchor {
+                requested_anchor_id: Some(4),
+                parent_anchor_id: Some(6),
+                run_id: Some("dense-2".into()),
+                task_id: Some("happy-dom-101".into()),
+                arm: Some("stock".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(2),
+                tok_idx: Some(10),
+                anchor_kind: Some("k_div_pre_cursor".into()),
+                trajectory_role: Some("cf_sibling:1".into()),
+                channel: Some("edit".into()),
+                emitted_token_id: Some(100),
+                h0_pass: Some(false),
+                ..D1IncomingAnchor::default()
+            },
+            D1IncomingAnchor {
+                requested_anchor_id: Some(5),
+                parent_anchor_id: Some(4),
+                run_id: Some("dense-2".into()),
+                task_id: Some("happy-dom-101".into()),
+                arm: Some("stock".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(2),
+                tok_idx: Some(11),
+                anchor_kind: Some("k_div".into()),
+                trajectory_role: Some("cf_sibling:1".into()),
+                channel: Some("edit".into()),
+                emitted_token_id: Some(202),
+                h0_pass: Some(false),
+                ..D1IncomingAnchor::default()
+            },
+            D1IncomingAnchor {
+                requested_anchor_id: Some(6),
+                run_id: Some("dense-2".into()),
+                task_id: Some("happy-dom-101".into()),
+                arm: Some("stock".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(0),
+                tok_idx: Some(0),
+                anchor_kind: Some("turn_open_think".into()),
+                trajectory_role: Some("primary".into()),
+                channel: Some("content_text".into()),
+                h0_pass: Some(false),
+                ..D1IncomingAnchor::default()
+            },
+        ],
+        upsert_existing_ids: false,
+        ..D1AppendBundleRequest::default()
+    };
     init_req.states = Some(
         D1StatesTensors::from_f32_slices(vec![41_i16], 7, d, &flat_mlp, &flat_res, Some(&hf_full))
             .unwrap(),
@@ -2301,24 +2304,25 @@ fn p0_2_single_row_kdiv_siblings_bg_precursor_dedup_and_zero_free_h_final_append
 
     // 3. Ban `bf16::ZERO` padding on `h_final_bf16`: appending a row with `h_final_bf16 = None`
     //    onto `bdir` (which had `Some(hf_full)`) MUST drop `h_final` (`None`) rather than zero-padding!
-    let mut append_no_hf = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-        "anchors": [{
-            "parent_anchor_id": 6,
-            "run_id": "dense-2",
-            "task_id": "happy-dom-101",
-            "arm": "stock",
-            "habitat": "swe",
-            "actor_id": "root",
-            "turn_seq": 3,
-            "anchor_kind": "k_div",
-            "trajectory_role": "cf_sibling:2",
-            "channel": "bash",
-            "emitted_token_id": 200049,
-            "h0_pass": false
+    let mut append_no_hf = D1AppendBundleRequest {
+        anchors: vec![D1IncomingAnchor {
+            parent_anchor_id: Some(6),
+            run_id: Some("dense-2".into()),
+            task_id: Some("happy-dom-101".into()),
+            arm: Some("stock".into()),
+            habitat: Some("swe".into()),
+            actor_id: Some("root".into()),
+            turn_seq: Some(3),
+            anchor_kind: Some("k_div".into()),
+            trajectory_role: Some("cf_sibling:2".into()),
+            channel: Some("bash".into()),
+            emitted_token_id: Some(200049),
+            h0_pass: Some(false),
+            ..D1IncomingAnchor::default()
         }],
-        "upsert_existing_ids": false
-    }))
-    .unwrap();
+        upsert_existing_ids: false,
+        ..D1AppendBundleRequest::default()
+    };
     append_no_hf.states =
         Some(D1StatesTensors::from_f32_slices(vec![41_i16], 1, d, &v_fail, &v_fail, None).unwrap());
     let paths_after = append_or_upsert_d1_bundle(&bdir, &append_no_hf).unwrap();

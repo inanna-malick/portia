@@ -24,70 +24,71 @@ fn d1_bundle_write_upsert_k_div_remap_backfill_and_zero_float_vec_guard() {
     let d = 16usize;
 
     // 1. [witness M-3] Appending new turns without `states` fails closed (`0` BF16 zero-padding):
-    let mut init_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-        "anchors": [
-            {
-                "anchor_id": 0,
-                "run_id": "ep-1",
-                "task_id": "repo__task-1",
-                "repo_slug": "org/repo",
-                "trajectory_role": "primary",
-                "arm": "stock",
-                "habitat": "swe",
-                "actor_id": "root",
-                "role_stance": "coordinator",
-                "turn_seq": 0,
-                "anchor_kind": "turn_open_think",
-                "tok_idx": 4,
-                "channel": "rg",
-                "bounced": false,
-                "kv_tokens": 64,
-                "route_score_domain": "post_sigmoid_128"
+    let mut init_req = D1AppendBundleRequest {
+        anchors: vec![
+            D1IncomingAnchor {
+                requested_anchor_id: Some(0),
+                run_id: Some("ep-1".into()),
+                task_id: Some("repo__task-1".into()),
+                repo_slug: Some("org/repo".into()),
+                trajectory_role: Some("primary".into()),
+                arm: Some("stock".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                role_stance: Some("coordinator".into()),
+                turn_seq: Some(0),
+                anchor_kind: Some("turn_open_think".into()),
+                tok_idx: Some(4),
+                channel: Some("rg".into()),
+                bounced: Some(false),
+                kv_tokens: Some(64),
+                route_score_domain: Some("post_sigmoid_128".into()),
+                ..D1IncomingAnchor::default()
             },
-            {
-                "anchor_id": 1,
-                "run_id": "ep-1",
-                "task_id": "repo__task-1",
-                "repo_slug": "org/repo",
-                "trajectory_role": "primary",
-                "arm": "patch",
-                "habitat": "swe",
-                "actor_id": "root",
-                "role_stance": "implementer",
-                "turn_seq": 1,
-                "anchor_kind": "post_probe_turn",
-                "tok_idx": 18,
-                "channel": "edit",
-                "mutated": true,
-                "bounced": false,
-                "kv_tokens": 128,
-                "v41_whitened_max_lag4_cos": 0.42,
-                "route_score_domain": "exo_isa_13"
-            }
+            D1IncomingAnchor {
+                requested_anchor_id: Some(1),
+                run_id: Some("ep-1".into()),
+                task_id: Some("repo__task-1".into()),
+                repo_slug: Some("org/repo".into()),
+                trajectory_role: Some("primary".into()),
+                arm: Some("patch".into()),
+                habitat: Some("swe".into()),
+                actor_id: Some("root".into()),
+                role_stance: Some("implementer".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("post_probe_turn".into()),
+                tok_idx: Some(18),
+                channel: Some("edit".into()),
+                mutated: Some(true),
+                bounced: Some(false),
+                kv_tokens: Some(128),
+                v41_whitened_max_lag4_cos: Some(0.42),
+                route_score_domain: Some("exo_isa_13".into()),
+                ..D1IncomingAnchor::default()
+            },
         ],
-        "expert_fires": [
-            {
-                "anchor_id": 1,
-                "visit_idx": 47,
-                "layer": 23,
-                "top8_ids": [4, 39],
-                "top8_weights": [5.0, 3.0]
-            }
-        ],
-        "attn_spans": [
-            {
-                "anchor_id": 1,
-                "visit_idx": 47,
-                "head_id": 0,
-                "span_kind": "goal_clause_0",
-                "attn_mass": 0.625
-            }
-        ],
-        "site_visits": [41, 47],
-        "hidden_size": d,
-        "upsert_existing_ids": true
-    }))
-    .expect("parse init_req");
+        expert_fires: vec![D1IncomingExpertFire {
+            anchor_id: 1,
+            visit_idx: VisitStepIndex::new(47),
+            layer: LayerIndex::new(23),
+            top8_ids: vec![
+                ExpertIndex::try_from(4).expect("valid expert ID"),
+                ExpertIndex::try_from(39).expect("valid expert ID"),
+            ],
+            top8_weights: vec![5.0, 3.0],
+        }],
+        attn_spans: vec![D1IncomingAttnSpan {
+            anchor_id: 1,
+            visit_idx: VisitStepIndex::new(47),
+            head_id: 0,
+            span_kind: "goal_clause_0".into(),
+            attn_mass: 0.625,
+        }],
+        site_visits: Some(vec![41, 47]),
+        hidden_size: d,
+        upsert_existing_ids: true,
+        ..D1AppendBundleRequest::default()
+    };
     assert!(
         append_or_upsert_d1_bundle(&bdir, &init_req).is_err(),
         "appending new anchors without states must fail closed"
@@ -143,68 +144,70 @@ fn d1_bundle_write_upsert_k_div_remap_backfill_and_zero_float_vec_guard() {
 
     // 2. [control M-3] Pure metadata upsert onto existing turn 1 with `states: None` succeeds,
     //    whereas appending new `k_div_pre_cursor` / `k_div` rows with `states: None` fails closed:
-    let pure_upsert_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-        "anchors": [
-            {
-                "anchor_id": 1,
-                "run_id": "ep-1",
-                "task_id": "repo__task-1",
-                "arm": "patch",
-                "actor_id": "root",
-                "turn_seq": 1,
-                "anchor_kind": "post_probe_digest",
-                "phenomenon_tag": "mech:copy_head"
-            }
-        ],
-        "upsert_existing_ids": true
-    }))
-    .expect("pure_upsert_req");
+    let pure_upsert_req = D1AppendBundleRequest {
+        anchors: vec![D1IncomingAnchor {
+            requested_anchor_id: Some(1),
+            run_id: Some("ep-1".into()),
+            task_id: Some("repo__task-1".into()),
+            arm: Some("patch".into()),
+            actor_id: Some("root".into()),
+            turn_seq: Some(1),
+            anchor_kind: Some("post_probe_digest".into()),
+            phenomenon_tag: Some("mech:copy_head".into()),
+            ..D1IncomingAnchor::default()
+        }],
+        upsert_existing_ids: true,
+        ..D1AppendBundleRequest::default()
+    };
     append_or_upsert_d1_bundle(&bdir, &pure_upsert_req).expect("pure metadata upsert");
 
-    let mut vault_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-        "anchors": [
-            {
-                "anchor_id": 1,
-                "run_id": "ep-1",
-                "task_id": "repo__task-1",
-                "arm": "patch",
-                "actor_id": "root",
-                "turn_seq": 1,
-                "anchor_kind": "post_probe_digest",
-                "phenomenon_tag": "mech:copy_head_v2"
+    let mut vault_req = D1AppendBundleRequest {
+        anchors: vec![
+            D1IncomingAnchor {
+                requested_anchor_id: Some(1),
+                run_id: Some("ep-1".into()),
+                task_id: Some("repo__task-1".into()),
+                arm: Some("patch".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("post_probe_digest".into()),
+                phenomenon_tag: Some("mech:copy_head_v2".into()),
+                ..D1IncomingAnchor::default()
             },
-            {
-                "parent_anchor_id": 1,
-                "run_id": "ep-1",
-                "task_id": "repo__task-1",
-                "repo_slug": "org/repo",
-                "trajectory_role": "cf_sibling:0",
-                "arm": "patch",
-                "actor_id": "root",
-                "turn_seq": 1,
-                "anchor_kind": "k_div",
-                "channel": "edit",
-                "h0_pass": true,
-                "emitted_token_id": 101
+            D1IncomingAnchor {
+                parent_anchor_id: Some(1),
+                run_id: Some("ep-1".into()),
+                task_id: Some("repo__task-1".into()),
+                repo_slug: Some("org/repo".into()),
+                trajectory_role: Some("cf_sibling:0".into()),
+                arm: Some("patch".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("k_div".into()),
+                channel: Some("edit".into()),
+                h0_pass: Some(true),
+                emitted_token_id: Some(101),
+                ..D1IncomingAnchor::default()
             },
-            {
-                "parent_anchor_id": 1,
-                "run_id": "ep-1",
-                "task_id": "repo__task-1",
-                "repo_slug": "org/repo",
-                "trajectory_role": "cf_baseline",
-                "arm": "patch",
-                "actor_id": "root",
-                "turn_seq": 1,
-                "anchor_kind": "k_div",
-                "channel": "bash",
-                "h0_pass": false,
-                "emitted_token_id": 202
-            }
+            D1IncomingAnchor {
+                parent_anchor_id: Some(1),
+                run_id: Some("ep-1".into()),
+                task_id: Some("repo__task-1".into()),
+                repo_slug: Some("org/repo".into()),
+                trajectory_role: Some("cf_baseline".into()),
+                arm: Some("patch".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("k_div".into()),
+                channel: Some("bash".into()),
+                h0_pass: Some(false),
+                emitted_token_id: Some(202),
+                ..D1IncomingAnchor::default()
+            },
         ],
-        "upsert_existing_ids": true
-    }))
-    .expect("parse vault_req");
+        upsert_existing_ids: true,
+        ..D1AppendBundleRequest::default()
+    };
     assert!(
         append_or_upsert_d1_bundle(&bdir, &vault_req).is_err(),
         "appending k_div siblings without states must fail closed"
@@ -403,18 +406,25 @@ fn d1_strict_arm_parsing_rejects_unpatched_while_accepting_canonical_arms() {
         assert!(serde_json::from_value::<D1AnchorRecord>(bad_json).is_err());
 
         let tmp = tempfile::tempdir().expect("tempdir");
-        let req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-            "anchors": [{
-                "anchor_id": 0,
-                "run_id": "r1",
-                "task_id": "t1",
-                "arm": bad_arm
+        let req = D1AppendBundleRequest {
+            anchors: vec![D1IncomingAnchor {
+                requested_anchor_id: Some(0),
+                run_id: Some("r1".into()),
+                task_id: Some("t1".into()),
+                arm: Some(bad_arm.to_owned()),
+                ..D1IncomingAnchor::default()
             }],
-            "site_visits": [47],
-            "hidden_size": 8
-        }))
-        .expect("parse incoming");
-        assert!(append_or_upsert_d1_bundle(&tmp.path().join("b"), &req).is_err());
+            site_visits: Some(vec![47]),
+            hidden_size: 8,
+            ..D1AppendBundleRequest::default()
+        };
+        assert!(matches!(
+            append_or_upsert_d1_bundle(&tmp.path().join("b"), &req),
+            Err(InklingCompilerError::InvalidSpec {
+                context: "normalize_d1_arm_name",
+                ..
+            })
+        ));
     }
 }
 
@@ -630,33 +640,35 @@ fn d1_append_or_upsert_preserves_prepopulated_states_safetensors_across_first_an
         .expect("write pre-populated states.safetensors");
     assert!(!paths.anchors_parquet.exists());
 
-    let ep1_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-        "anchors": [
-            {
-                "anchor_id": 0,
-                "run_id": "ep-stream-1",
-                "task_id": "repo__task-1",
-                "arm": "stock",
-                "actor_id": "root",
-                "turn_seq": 0,
-                "anchor_kind": "cot_end_handoff",
-                "channel": "rg"
+    let ep1_req = D1AppendBundleRequest {
+        anchors: vec![
+            D1IncomingAnchor {
+                requested_anchor_id: Some(0),
+                run_id: Some("ep-stream-1".into()),
+                task_id: Some("repo__task-1".into()),
+                arm: Some("stock".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(0),
+                anchor_kind: Some("cot_end_handoff".into()),
+                channel: Some("rg".into()),
+                ..D1IncomingAnchor::default()
             },
-            {
-                "anchor_id": 1,
-                "run_id": "ep-stream-1",
-                "task_id": "repo__task-1",
-                "arm": "stock",
-                "actor_id": "root",
-                "turn_seq": 1,
-                "anchor_kind": "cot_end_handoff",
-                "channel": "edit",
-                "mutated": true
-            }
+            D1IncomingAnchor {
+                requested_anchor_id: Some(1),
+                run_id: Some("ep-stream-1".into()),
+                task_id: Some("repo__task-1".into()),
+                arm: Some("stock".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("cot_end_handoff".into()),
+                channel: Some("edit".into()),
+                mutated: Some(true),
+                ..D1IncomingAnchor::default()
+            },
         ],
-        "upsert_existing_ids": true
-    }))
-    .expect("parse ep1_req");
+        upsert_existing_ids: true,
+        ..D1AppendBundleRequest::default()
+    };
 
     append_or_upsert_d1_bundle(&bdir, &ep1_req)
         .expect("first anchors.parquet write over pre-populated states.safetensors");
@@ -682,24 +694,23 @@ fn d1_append_or_upsert_preserves_prepopulated_states_safetensors_across_first_an
     write_states_safetensors_atomic(&pre_states_ep2, &paths.states_safetensors)
         .expect("write 3-row states.safetensors");
 
-    let ep2_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-        "anchors": [
-            {
-                "anchor_id": 2,
-                "run_id": "ep-stream-2",
-                "task_id": "repo__task-2",
-                "arm": "patch",
-                "actor_id": "root",
-                "turn_seq": 0,
-                "anchor_kind": "cot_end_handoff",
-                "channel": "bash",
-                "exit_code": 0,
-                "mutated": false
-            }
-        ],
-        "upsert_existing_ids": true
-    }))
-    .expect("parse ep2_req");
+    let ep2_req = D1AppendBundleRequest {
+        anchors: vec![D1IncomingAnchor {
+            requested_anchor_id: Some(2),
+            run_id: Some("ep-stream-2".into()),
+            task_id: Some("repo__task-2".into()),
+            arm: Some("patch".into()),
+            actor_id: Some("root".into()),
+            turn_seq: Some(0),
+            anchor_kind: Some("cot_end_handoff".into()),
+            channel: Some("bash".into()),
+            exit_code: Some(0),
+            mutated: Some(false),
+            ..D1IncomingAnchor::default()
+        }],
+        upsert_existing_ids: true,
+        ..D1AppendBundleRequest::default()
+    };
 
     append_or_upsert_d1_bundle(&bdir, &ep2_req)
         .expect("second episode flush over pre-populated states.safetensors");
@@ -747,41 +758,51 @@ fn merge_episode_d1_bundle_into_root_rebases_interleaved_episodes_exact_1_to_1()
         &stage_b_paths.states_safetensors,
     )
     .expect("write b_states");
-    let b_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-        "anchors": [
-            {
-                "anchor_id": 0,
-                "run_id": "ep-b",
-                "task_id": "repo__task-b",
-                "arm": "stock",
-                "actor_id": "root",
-                "turn_seq": 0,
-                "anchor_kind": "cot_end_handoff",
-                "channel": "rg",
-                "h0_pass": true
+    let b_req = D1AppendBundleRequest {
+        anchors: vec![
+            D1IncomingAnchor {
+                requested_anchor_id: Some(0),
+                run_id: Some("ep-b".into()),
+                task_id: Some("repo__task-b".into()),
+                arm: Some("stock".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(0),
+                anchor_kind: Some("cot_end_handoff".into()),
+                channel: Some("rg".into()),
+                h0_pass: Some(true),
+                ..D1IncomingAnchor::default()
             },
-            {
-                "anchor_id": 1,
-                "parent_anchor_id": 0,
-                "run_id": "ep-b",
-                "task_id": "repo__task-b",
-                "arm": "stock",
-                "actor_id": "root",
-                "turn_seq": 1,
-                "anchor_kind": "cot_end_handoff",
-                "channel": "respond",
-                "h0_pass": true
-            }
+            D1IncomingAnchor {
+                requested_anchor_id: Some(1),
+                parent_anchor_id: Some(0),
+                run_id: Some("ep-b".into()),
+                task_id: Some("repo__task-b".into()),
+                arm: Some("stock".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("cot_end_handoff".into()),
+                channel: Some("respond".into()),
+                h0_pass: Some(true),
+                ..D1IncomingAnchor::default()
+            },
         ],
-        "expert_fires": [
-            { "anchor_id": 1, "visit_idx": 47, "layer": 23, "top8_ids": [7], "top8_weights": [1.5] }
-        ],
-        "attn_spans": [
-            { "anchor_id": 0, "visit_idx": 47, "head_id": 0, "span_kind": "goal_clause_0", "attn_mass": 0.75 }
-        ],
-        "upsert_existing_ids": true
-    }))
-    .expect("b_req");
+        expert_fires: vec![D1IncomingExpertFire {
+            anchor_id: 1,
+            visit_idx: VisitStepIndex::new(47),
+            layer: LayerIndex::new(23),
+            top8_ids: vec![ExpertIndex::try_from(7).expect("valid expert ID")],
+            top8_weights: vec![1.5],
+        }],
+        attn_spans: vec![D1IncomingAttnSpan {
+            anchor_id: 0,
+            visit_idx: VisitStepIndex::new(47),
+            head_id: 0,
+            span_kind: "goal_clause_0".into(),
+            attn_mass: 0.75,
+        }],
+        upsert_existing_ids: true,
+        ..D1AppendBundleRequest::default()
+    };
     append_or_upsert_d1_bundle(&stage_b, &b_req).expect("flush stage_b");
     let (_, remap_b) =
         merge_episode_d1_bundle_into_root(&stage_b, &root_bdir).expect("merge stage_b first");
@@ -806,42 +827,52 @@ fn merge_episode_d1_bundle_into_root_rebases_interleaved_episodes_exact_1_to_1()
             .expect("truncate orphan row")
     );
 
-    let a_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
-        "anchors": [
-            {
-                "anchor_id": 0,
-                "run_id": "ep-a",
-                "task_id": "repo__task-a",
-                "arm": "patch",
-                "actor_id": "root",
-                "turn_seq": 0,
-                "anchor_kind": "cot_end_handoff",
-                "channel": "edit",
-                "mutated": true,
-                "h0_pass": false
+    let a_req = D1AppendBundleRequest {
+        anchors: vec![
+            D1IncomingAnchor {
+                requested_anchor_id: Some(0),
+                run_id: Some("ep-a".into()),
+                task_id: Some("repo__task-a".into()),
+                arm: Some("patch".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(0),
+                anchor_kind: Some("cot_end_handoff".into()),
+                channel: Some("edit".into()),
+                mutated: Some(true),
+                h0_pass: Some(false),
+                ..D1IncomingAnchor::default()
             },
-            {
-                "anchor_id": 1,
-                "parent_anchor_id": 0,
-                "run_id": "ep-a",
-                "task_id": "repo__task-a",
-                "arm": "patch",
-                "actor_id": "root",
-                "turn_seq": 1,
-                "anchor_kind": "k_div",
-                "channel": "bash",
-                "h0_pass": false
-            }
+            D1IncomingAnchor {
+                requested_anchor_id: Some(1),
+                parent_anchor_id: Some(0),
+                run_id: Some("ep-a".into()),
+                task_id: Some("repo__task-a".into()),
+                arm: Some("patch".into()),
+                actor_id: Some("root".into()),
+                turn_seq: Some(1),
+                anchor_kind: Some("k_div".into()),
+                channel: Some("bash".into()),
+                h0_pass: Some(false),
+                ..D1IncomingAnchor::default()
+            },
         ],
-        "expert_fires": [
-            { "anchor_id": 0, "visit_idx": 41, "layer": 17, "top8_ids": [12], "top8_weights": [2.25] }
-        ],
-        "attn_spans": [
-            { "anchor_id": 1, "visit_idx": 47, "head_id": 2, "span_kind": "goal_clause_1", "attn_mass": 0.5 }
-        ],
-        "upsert_existing_ids": true
-    }))
-    .expect("a_req");
+        expert_fires: vec![D1IncomingExpertFire {
+            anchor_id: 0,
+            visit_idx: VisitStepIndex::new(41),
+            layer: LayerIndex::new(17),
+            top8_ids: vec![ExpertIndex::try_from(12).expect("valid expert ID")],
+            top8_weights: vec![2.25],
+        }],
+        attn_spans: vec![D1IncomingAttnSpan {
+            anchor_id: 1,
+            visit_idx: VisitStepIndex::new(47),
+            head_id: 2,
+            span_kind: "goal_clause_1".into(),
+            attn_mass: 0.5,
+        }],
+        upsert_existing_ids: true,
+        ..D1AppendBundleRequest::default()
+    };
     append_or_upsert_d1_bundle(&stage_a, &a_req).expect("flush stage_a");
     let (root_paths, remap_a) =
         merge_episode_d1_bundle_into_root(&stage_a, &root_bdir).expect("merge stage_a second");
