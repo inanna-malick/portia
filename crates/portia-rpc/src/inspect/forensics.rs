@@ -1,7 +1,6 @@
 //! Forensic context-window inspection (`session.inspect`) for `ManagedSqlSession`.
 
 use super::epochs::coalesce_span_epochs;
-use super::scale_profile::ModelScaleSpec;
 use crate::session::ManagedSqlSession;
 use crate::types::{pen_owner_wire_str, SessionRunState};
 use anyhow::Result;
@@ -17,9 +16,8 @@ impl ManagedSqlSession {
         include_token_ids: bool,
         include_captured_norms: bool,
     ) -> Result<Value> {
-        let scale =
-            ModelScaleSpec::resolve(&self.ledger.model_name, &self.ledger.cartridge_label);
-        let epochs: Vec<Value> = coalesce_span_epochs(&self.ledger.spans, &scale)
+        let scale = self.model_scale();
+        let epochs: Vec<Value> = coalesce_span_epochs(&self.ledger.spans, scale)
             .into_iter()
             .map(|ep| {
                 json!({

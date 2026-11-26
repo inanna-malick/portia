@@ -13,7 +13,7 @@ pub use workspace::{
     require_wire_canonical_db_target, scrub_secret_from_error,
 };
 
-use crate::inspect::SessionContextLedger;
+use crate::inspect::{ModelScaleSpec, SessionContextLedger};
 use crate::server::SharedWorkerPool;
 use crate::types::{
     CartridgeRequestSpec, OpenSessionArgs, RpcServerCliArgs, SessionId, SessionOpenReceipt,
@@ -34,6 +34,7 @@ pub struct ManagedSqlSession {
     pub driver: LiveSqlSessionDriver,
     pub worker: SharedStdioWorkerHandle,
     pub ledger: SessionContextLedger,
+    model_scale: ModelScaleSpec,
     pub state: SessionRunState,
     pub default_max_turns: usize,
     pub task_count: usize,
@@ -112,12 +113,12 @@ impl ManagedSqlSession {
             &worker_model_id,
             cartridge_spec.as_sentinel_or_path(),
         );
+        let model_scale = ModelScaleSpec::resolve(&worker_model_id, &cart_label);
         let tables = driver.inspect_schema()?;
         let source_db_display = driver.backend().source_db_display().clone();
         let working_db_display = driver.backend().working_db_display().clone();
         let is_isolated_copy = driver.backend().is_isolated_copy();
-        let ledger =
-            SessionContextLedger::new(&worker_model_id, cart_label.clone());
+        let ledger = SessionContextLedger::new(&worker_model_id, cart_label.clone());
 
         let effective_defaults = RpcServerCliArgs {
             default_model: defaults.default_model.clone(),
@@ -177,6 +178,7 @@ impl ManagedSqlSession {
             driver,
             worker,
             ledger,
+            model_scale,
             state: SessionRunState::Idle,
             default_max_turns: max_turns,
             task_count: 0,
@@ -184,6 +186,11 @@ impl ManagedSqlSession {
             cartridge_spec,
         };
         Ok((session, receipt))
+    }
+
+    #[must_use]
+    pub(crate) fn model_scale(&self) -> &ModelScaleSpec {
+        &self.model_scale
     }
 
     #[must_use]
