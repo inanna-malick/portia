@@ -16,7 +16,7 @@ use portia_core::relay::protocol::{
     DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnOutput,
     ExoIsaTurnRequestSpec, GenerateRawTokensReply, GenerateRawTokensRequest,
     InspectBf16ForwardReply, InspectBf16ForwardRequest, QwenDeflatedSiblingsReply,
-    QwenDeflatedSiblingsRequest,
+    QwenDeflatedSiblingsRequest, ReloadCartridgeReply, ReloadCartridgeRequest,
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -208,6 +208,12 @@ pub enum WorkerRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cartridge_blob_sha256: Option<String>,
     },
+    /// In-place warm cartridge reload (`"op": "reload_cartridge"`) on a live Qwen stdio worker,
+    /// preserving the worker PID and base-model GPU VRAM allocation across streaming epochs.
+    ReloadCartridge {
+        #[serde(flatten)]
+        request: ReloadCartridgeRequest,
+    },
     CloneKvSlot {
         src_kv_slot: String,
         dst_kv_slot: String,
@@ -242,6 +248,7 @@ impl WorkerRequest {
         let bound_slot = match self {
             Self::RuntimeMetadata
             | Self::ReloadCartridgeBundle { .. }
+            | Self::ReloadCartridge { .. }
             | Self::CloneKvSlot { .. }
             | Self::DropKvSlot { .. }
             | Self::DropKvSlotsPrefix { .. }
@@ -412,6 +419,11 @@ pub enum WorkerResponse {
     InspectedBf16Forward {
         #[serde(flatten)]
         reply: InspectBf16ForwardReply,
+    },
+    #[serde(alias = "cartridge_reloaded", alias = "reload_cartridge")]
+    ReloadedCartridge {
+        #[serde(flatten)]
+        reply: ReloadCartridgeReply,
     },
     ReplayedFromSnapshot {
         snapshot_id: SnapshotId,

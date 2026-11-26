@@ -155,6 +155,24 @@ pub fn export_zero_widen_checkpoint(
     widened_slots: NonZeroUsize,
     copy_unmodified_shards: bool,
 ) -> Result<ExportSafetensorsReceipt> {
+    export_zero_widen_checkpoint_with_family(
+        checkpoint_dir,
+        out_dir,
+        widened_slots,
+        copy_unmodified_shards,
+        None,
+    )
+}
+
+/// Export a pure `M -> M + widened_slots` zero-padded identity checkpoint (`zero-widen` control)
+/// with an optional explicit canonical `model_family` override for uncached local snapshots.
+pub fn export_zero_widen_checkpoint_with_family(
+    checkpoint_dir: &Path,
+    out_dir: &Path,
+    widened_slots: NonZeroUsize,
+    copy_unmodified_shards: bool,
+    explicit_family: Option<&str>,
+) -> Result<ExportSafetensorsReceipt> {
     let hf = inspect_hf_config(checkpoint_dir)?;
     if hf.model_type.as_deref().is_some_and(is_inkling2_model_type) {
         bail!("export_zero_widen_checkpoint applies to 2D Qwen feed-forward checkpoints, not 3D MoE");
@@ -175,8 +193,13 @@ pub fn export_zero_widen_checkpoint(
     .into_patch_plan()
     .context("MlpWidenPlan::zero_widen_identity validation failed")?;
 
-    let source_compatibility =
-        compute_snapshot_compatibility_key(checkpoint_dir, None, ComputeDtype::Bfloat16, None).ok();
+    let source_compatibility = compute_snapshot_compatibility_key(
+        checkpoint_dir,
+        explicit_family,
+        ComputeDtype::Bfloat16,
+        None,
+    )
+    .ok();
     let prov = RuntimeProvenance {
         requested_model: checkpoint_dir.display().to_string(),
         resolved_model_family: source_compatibility

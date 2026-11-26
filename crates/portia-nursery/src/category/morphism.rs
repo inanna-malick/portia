@@ -141,6 +141,21 @@ impl TwinPair {
     /// `completion_obligation`, `skin`, `premise_dag`, `scale_morphism`, `certificate`)
     /// anchored on its side while inverting target-route supervision.
     ///
+    /// Return `true` when `left` and `right` carry distinct target routes (`expected_route`),
+    /// so `reverse_action_assignment` produces a strictly distinct label-permuted control pair.
+    #[must_use]
+    pub fn supports_label_permutation(&self) -> bool {
+        match (&self.left, &self.right) {
+            (CategoryWorldSpec::Discourse(l), CategoryWorldSpec::Discourse(r)) => {
+                l.expected_route != r.expected_route
+            }
+            (CategoryWorldSpec::Reduction(l), CategoryWorldSpec::Reduction(r)) => {
+                l.expected_route != r.expected_route
+            }
+            _ => false,
+        }
+    }
+
     /// Exact involution: `pair.reverse_action_assignment().reverse_action_assignment() == pair`.
     #[must_use]
     pub fn reverse_action_assignment(&self) -> Self {

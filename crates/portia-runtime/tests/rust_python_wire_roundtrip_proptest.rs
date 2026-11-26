@@ -2761,6 +2761,7 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
                 seed: Some(11),
                 stop_token_ids: vec![151_645],
                 bank: CartridgeBank::Base,
+                register_mux: None,
             },
         }
     });
@@ -3179,6 +3180,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                 stop_reason: QwenStopReason::ImEnd151645,
                 raw_stop_token_id: Some(151_645),
                 seq_len_after: 12,
+                final_mux_state: None,
             },
         }
     });

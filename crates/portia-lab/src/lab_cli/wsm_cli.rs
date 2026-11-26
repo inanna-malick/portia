@@ -149,6 +149,7 @@ impl StdioTwinEpochExecutor {
                     QWEN3_IM_START_TOKEN_ID,
                 ],
                 bank: CartridgeBank::Base,
+                register_mux: None,
             },
         };
         let reply = match self.worker.query_stdio_worker(&gen_req)? {

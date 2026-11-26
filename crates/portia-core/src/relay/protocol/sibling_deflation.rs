@@ -680,6 +680,133 @@ impl<'de> Deserialize<'de> for DeflatedSiblingsWireReply {
     }
 }
 
+/// Wire-serializable specification for branchless register-gated runtime weight-bank
+/// multiplexing inside `generate_raw_tokens` (`Row A2`, `0` host string branching).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchlessBankMuxWireSpec {
+    pub num_states: usize,
+    pub bank_names: Vec<String>,
+    pub vocab_size: usize,
+    pub num_token_classes: usize,
+    /// Sparse non-zero `token_id -> token_class` map (all omitted IDs in `0..vocab_size` map to class `0`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sparse_token_classes: BTreeMap<u32, u16>,
+    /// Optional dense `[vocab_size]` class table (when non-empty, overrides `sparse_token_classes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dense_token_class_of_vocab: Vec<u16>,
+    /// Flattened `[num_states, num_token_classes]` next-state index table.
+    pub transition_table: Vec<usize>,
+    /// Flattened `[num_states, bank_names.len()]` binary `0/1` bank-enable matrix.
+    pub state_bank_enable: Vec<u8>,
+    #[serde(default)]
+    pub initial_state: usize,
+}
+
+impl BranchlessBankMuxWireSpec {
+    pub fn validate(&self) -> Result<(), CoreProtocolError> {
+        if self.num_states == 0 || self.num_token_classes == 0 || self.vocab_size == 0 {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "BranchlessBankMuxWireSpec requires num_states, num_token_classes, and vocab_size >= 1"
+                    .to_string(),
+            ));
+        }
+        if self.bank_names.is_empty() || self.bank_names.iter().any(|b| b.trim().is_empty()) {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "BranchlessBankMuxWireSpec requires non-empty bank_names".to_string(),
+            ));
+        }
+        if !self.dense_token_class_of_vocab.is_empty()
+            && self.dense_token_class_of_vocab.len() != self.vocab_size
+        {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "BranchlessBankMuxWireSpec.dense_token_class_of_vocab len ({}) != vocab_size ({})",
+                self.dense_token_class_of_vocab.len(),
+                self.vocab_size
+            )));
+        }
+        for (&tok, &cls) in &self.sparse_token_classes {
+            if usize::try_from(tok).map_or(true, |t| t >= self.vocab_size)
+                || usize::from(cls) >= self.num_token_classes
+            {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "BranchlessBankMuxWireSpec sparse entry ({tok} -> {cls}) out of bounds"
+                )));
+            }
+        }
+        for &cls in &self.dense_token_class_of_vocab {
+            if usize::from(cls) >= self.num_token_classes {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "BranchlessBankMuxWireSpec dense token class {cls} >= num_token_classes ({})",
+                    self.num_token_classes
+                )));
+            }
+        }
+        let expected_trans = self
+            .num_states
+            .checked_mul(self.num_token_classes)
+            .ok_or_else(|| {
+                CoreProtocolError::BoundaryViolation(
+                    "BranchlessBankMuxWireSpec transition_table size overflow".to_string(),
+                )
+            })?;
+        if self.transition_table.len() != expected_trans
+            || self.transition_table.iter().any(|&ns| ns >= self.num_states)
+        {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "BranchlessBankMuxWireSpec invalid transition_table dimensions or state index"
+                    .to_string(),
+            ));
+        }
+        let expected_enables = self
+            .num_states
+            .checked_mul(self.bank_names.len())
+            .ok_or_else(|| {
+                CoreProtocolError::BoundaryViolation(
+                    "BranchlessBankMuxWireSpec state_bank_enable size overflow".to_string(),
+                )
+            })?;
+        if self.state_bank_enable.len() != expected_enables
+            || self.state_bank_enable.iter().any(|&en| en > 1)
+        {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "BranchlessBankMuxWireSpec invalid state_bank_enable dimensions or non-binary flag"
+                    .to_string(),
+            ));
+        }
+        if self.initial_state >= self.num_states {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "BranchlessBankMuxWireSpec.initial_state ({}) >= num_states ({})",
+                self.initial_state, self.num_states
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// In-place warm cartridge hot-reload request (`"op": "reload_cartridge"`), preserving the live
+/// worker PID and base-model GPU VRAM allocation across streaming epochs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadCartridgeRequest {
+    /// Path to the new `WireCartridgeManifestJson` file, or `None` to unmount to stock `Base`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cartridge_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+}
+
+/// Reply payload for `"op": "reload_cartridge"` (`"status": "reloaded_cartridge"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadCartridgeReply {
+    pub worker_pid: u32,
+    pub cartridge_mounted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounted_banks_sha256: Option<String>,
+    #[serde(default)]
+    pub available_banks: Vec<String>,
+    #[serde(default)]
+    pub has_permanent_static: bool,
+}
+
 /// Raw unframed Qwen generation request (`"op": "generate_raw_tokens"` — zero `<think>\n[MODE:` framing,
 /// zero `.lark` grammar mask). Supports either fresh `prompt_token_ids` or incremental `prefix_slot_id` + `append_token_ids`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -705,6 +832,27 @@ pub struct GenerateRawTokensRequest {
     pub stop_token_ids: Vec<u32>,
     #[serde(default = "default_base_bank")]
     pub bank: CartridgeBank,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_mux: Option<BranchlessBankMuxWireSpec>,
+}
+
+impl Default for GenerateRawTokensRequest {
+    fn default() -> Self {
+        Self {
+            slot_id: None,
+            prompt_token_ids: Vec::new(),
+            prefix_slot_id: None,
+            append_token_ids: Vec::new(),
+            max_new_tokens: 1,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: None,
+            stop_token_ids: Vec::new(),
+            bank: CartridgeBank::Base,
+            register_mux: None,
+        }
+    }
 }
 
 impl GenerateRawTokensRequest {
@@ -749,6 +897,9 @@ impl GenerateRawTokensRequest {
                 self.min_p
             )));
         }
+        if let Some(ref mux) = self.register_mux {
+            mux.validate()?;
+        }
         Ok(())
     }
 }
@@ -764,6 +915,8 @@ pub struct GenerateRawTokensReply {
     pub raw_stop_token_id: Option<u32>,
     #[serde(default)]
     pub seq_len_after: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_mux_state: Option<usize>,
 }
 
 /// Teacher-forced real-kernel `bf16` forward inspection request (`"op": "inspect_bf16_forward"`).
@@ -972,6 +1125,7 @@ mod tests {
             seed: Some(7),
             stop_token_ids: vec![QWEN3_IM_END],
             bank: CartridgeBank::Base,
+            register_mux: None,
         };
         assert!(bad.validate().is_err());
         bad.prompt_token_ids = vec![1, 2, 3];

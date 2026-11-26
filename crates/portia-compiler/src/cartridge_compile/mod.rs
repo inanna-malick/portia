@@ -2,6 +2,7 @@
 //! explicit `PipeSlotObligationSpec` -> `ir::Circuit` elaboration, and `half::bf16` SwiGLU
 //! bisimulation verification.
 
+pub mod category_v2;
 pub(crate) mod elaborate;
 pub mod input_specs;
 pub(crate) mod pipeline;
@@ -10,6 +11,9 @@ pub mod prepare;
 mod tests;
 
 pub use crate::lowering::bisimulation::{self, verify_wire_cartridge_bisimulation};
+pub use category_v2::{
+    compile_category_v2_bundle, is_category_v2_compile_input, CategoryCompileBundleOutput,
+};
 pub use input_specs::{
     default_mean_natural_token_norm, BackgroundActivationsSpec, CaptureStatus,
     CompilerWeightGeometrySpec, DeltaNetLayerWeightSpec, DownstreamMlpAntiEchoSpec,

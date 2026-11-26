@@ -78,6 +78,7 @@ pub(super) fn effective_timeout_for_request(
         | WorkerRequest::SpliceKvSlot { .. }
         | WorkerRequest::CloneKvSlot { .. }
         | WorkerRequest::ReloadCartridgeBundle { .. }
+        | WorkerRequest::ReloadCartridge { .. }
         | WorkerRequest::PageInactiveSlots { .. }
         | WorkerRequest::GenerateRawTokens { .. }
         | WorkerRequest::InspectBf16Forward { .. } => base_timeout.max(Duration::from_secs(

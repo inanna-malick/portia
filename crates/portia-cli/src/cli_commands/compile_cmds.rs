@@ -122,6 +122,23 @@ pub fn compile_subcommand(
     out_json: &Path,
 ) -> Result<()> {
     let t0 = std::time::Instant::now();
+    if !emit_circuit_plan
+        && portia_compiler::cartridge_compile::is_category_v2_compile_input(input_json)?
+    {
+        let out = portia_compiler::cartridge_compile::compile_category_v2_bundle(
+            input_json,
+            allow_synthetic_fixture_targets,
+            out_json,
+        )?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut receipt = serde_json::to_value(&out)?;
+        if let Some(obj) = receipt.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+            obj.insert("elapsed_ms".to_string(), serde_json::json!(elapsed_ms));
+        }
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+        return Ok(());
+    }
     if emit_circuit_plan {
         let plan =
             portia_compiler::cartridge_compile::emit_sql_circuit_plan_from_capture_json(
@@ -232,11 +249,12 @@ pub fn export_safetensors_subcommand(
     if let Some(widened_slots) = zero_widen_slots {
         let nz = std::num::NonZeroUsize::new(widened_slots)
             .ok_or_else(|| anyhow::anyhow!("--zero-widen-slots must be >= 1"))?;
-        let receipt = export_safetensors::export_zero_widen_checkpoint(
+        let receipt = export_safetensors::export_zero_widen_checkpoint_with_family(
             checkpoint_dir,
             out_dir,
             nz,
             copy_unmodified_shards,
+            model_family.as_deref(),
         )?;
         println!("{}", serde_json::to_string_pretty(&receipt)?);
         return Ok(());

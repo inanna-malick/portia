@@ -312,6 +312,7 @@ fn infer_cancel_target_for_request(kv_slot: Option<&str>, req: &WorkerRequest) -
     match req {
         WorkerRequest::RuntimeMetadata
         | WorkerRequest::ReloadCartridgeBundle { .. }
+        | WorkerRequest::ReloadCartridge { .. }
         | WorkerRequest::PageInactiveSlots { .. }
         | WorkerRequest::DropKvSlot { .. }
         | WorkerRequest::InspectBf16Forward { .. } => None,

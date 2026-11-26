@@ -59,6 +59,7 @@ use portia_core::exo::{
 use portia_core::relay::protocol::{
     DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
     GenerateRawTokensRequest, InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest,
+    ReloadCartridgeReply, ReloadCartridgeRequest,
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -106,6 +107,59 @@ impl Drop for StdioQwenWorkerClient {
 }
 
 impl StdioQwenWorkerClient {
+    /// OS process ID of the live child worker subprocess.
+    #[must_use]
+    pub fn worker_pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Hot-reload or unmount (`None` / `"none"`) a `WireCartridgeManifestJson` in place on the
+    /// live child worker without respawning Python or reallocating base-model GPU weights.
+    pub fn reload_cartridge_in_place(
+        &mut self,
+        cartridge_path: Option<&Path>,
+        expected_sha256: Option<&str>,
+    ) -> Result<ReloadCartridgeReply> {
+        let normalized_path =
+            cartridge_path.filter(|p| !is_unpatched_base_or_stock_sentinel(p));
+        let req = WorkerRequest::ReloadCartridge {
+            request: ReloadCartridgeRequest {
+                cartridge_path: normalized_path.map(Path::to_path_buf),
+                expected_sha256: expected_sha256.map(str::to_owned),
+            },
+        };
+        match self.query_stdio_worker_on_slot(None, &req)? {
+            WorkerResponse::ReloadedCartridge { reply } => {
+                if reply.cartridge_mounted {
+                    let available_banks = reply
+                        .available_banks
+                        .iter()
+                        .filter_map(|k| CartridgeBank::from_wire_key(k))
+                        .filter(|&b| b != CartridgeBank::Base)
+                        .collect();
+                    if !matches!(self.mounted_cartridge, MountedCartridgeState::ShellWorkerAllBanks)
+                    {
+                        self.mounted_cartridge = MountedCartridgeState::LoadedManifest {
+                            available_banks,
+                        };
+                    }
+                    self.provenance.cartridge_sha256 = reply.mounted_banks_sha256.clone();
+                } else {
+                    if !matches!(self.mounted_cartridge, MountedCartridgeState::ShellWorkerAllBanks)
+                    {
+                        self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
+                    }
+                    self.provenance.cartridge_sha256 = None;
+                }
+                Ok(reply)
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected ReloadedCartridge response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
     fn kill_child_tree(&mut self) {
         #[cfg(unix)]
         if self.own_process_group {

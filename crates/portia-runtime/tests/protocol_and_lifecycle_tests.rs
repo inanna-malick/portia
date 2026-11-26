@@ -2978,6 +2978,7 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
             seed: Some(1),
             stop_token_ids: vec![151_645],
             bank: CartridgeBank::Base,
+            register_mux: None,
         })
         .expect("generate_raw_tokens");
     assert_eq!(raw_out.emitted_token_ids, vec![42, 99]);
