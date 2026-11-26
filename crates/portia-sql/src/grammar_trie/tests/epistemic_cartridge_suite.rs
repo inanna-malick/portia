@@ -71,21 +71,6 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
         assert!(read_lark.contains(col), "missing column {col}");
     }
 
-    let clean_schemas: Vec<TableSchema> = schemas
-        .iter()
-        .map(TableSchema::without_quarantined_decoys)
-        .collect();
-    let GrammarCartridgeSpec::LarkGrammar(clean_read_lark) =
-        compile_sqlite_lark_grammar_for_schemas(&clean_schemas, Mode::Read)
-    else {
-        panic!("expected LarkGrammar for cleaned Mode::Read");
-    };
-    assert!(clean_read_lark.contains("column_name\t: SCHEMA_COLUMN_IDENT"));
-    for col in ["incident_id", "drop_rate_bps", "audit_actor"] {
-        assert!(clean_read_lark.contains(col), "missing clean column {col}");
-    }
-    assert!(!clean_read_lark.contains("legacy_drop_rate_v1"));
-
     let GrammarCartridgeSpec::LarkGrammar(write_lark) =
         compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Write)
     else {

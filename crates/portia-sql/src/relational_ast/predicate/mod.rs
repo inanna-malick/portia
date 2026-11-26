@@ -6,7 +6,7 @@ mod ident;
 mod scalar_ops;
 mod sql_lowering;
 
-pub use ast::{SqlPredicateAst, SqlPredicateFrame, SqlTruthValue};
+pub use ast::{SqlPredicateAst, SqlPredicateFrame};
 pub use edsl::{col, qualified_col, SqlColumnExpr};
 pub use ident::{SqlColumnRef, SqlIdent};
 pub use scalar_ops::{SqlComparisonOp, SqlScalarValue};

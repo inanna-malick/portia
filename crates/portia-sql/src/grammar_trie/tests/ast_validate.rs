@@ -191,9 +191,4 @@ fn expr_visitor_catches_hallucinated_columns_inside_distinct_from_tuple_extract_
         .expect_err("TABLE query on unknown table must fail");
         assert!(tbl_err.contains("ghost_table"), "{tbl_err}");
     }
-
-    let del_summary =
-        inspect_top_level_sql_clauses("DELETE FROM events WHERE \"id\" = 1;", &schemas);
-    assert_eq!(del_summary.statement_keyword, Some(SqlStatementVerb::Delete));
-    assert_eq!(del_summary.statement_keyword.as_deref(), Some("DELETE"));
 }

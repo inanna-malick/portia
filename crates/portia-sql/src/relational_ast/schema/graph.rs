@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::backend::SqlxMultiDbBackend;
 use crate::engine::EngineError;
 
-use crate::relational_ast::{SqlPredicateAst, SqlRowDomainError};
+use crate::relational_ast::SqlPredicateAst;
 
 /// Observable diagnostic recorded when a `CREATE TABLE` `CHECK (...)` clause in `sqlite_master`
 /// uses SQL syntax outside [`SqlPredicateAst::from_sqlparser_expr`] (or when DDL parsing fails).
@@ -151,79 +151,6 @@ impl RelationalSchemaGraph {
             .iter()
             .filter(|d| d.table_name.eq_ignore_ascii_case(table_name))
             .collect()
-    }
-
-    /// Fallibly evaluate all `CHECK (...)` constraints on `table_name` against a candidate row map,
-    /// returning `Err(SqlRowDomainError)` on any incompatible non-null domain value.
-    pub fn try_evaluate_row_check_constraints(
-        &self,
-        table_name: &str,
-        row: &BTreeMap<String, serde_json::Value>,
-    ) -> Result<bool, SqlRowDomainError> {
-        let mut all_passed = true;
-        for pred in self.check_constraints_for(table_name) {
-            if !pred.try_evaluate_check_constraint(row)? {
-                all_passed = false;
-            }
-        }
-        Ok(all_passed)
-    }
-
-    /// Evaluate all `CHECK (...)` constraints on `table_name` against a candidate row map,
-    /// failing closed (`false`) on domain type violations while passing genuine SQL `NULL`
-    /// (`Ok(SqlTruthValue::Unknown)` -> `true`).
-    pub fn evaluate_row_check_constraints(
-        &self,
-        table_name: &str,
-        row: &BTreeMap<String, serde_json::Value>,
-    ) -> bool {
-        self.try_evaluate_row_check_constraints(table_name, row)
-            .unwrap_or(false)
-    }
-
-    /// Return an opt-in sanitized copy of this [`RelationalSchemaGraph`] with synthetic benchmark
-    /// decoy columns quarantined from every table via [`TableSchema::without_quarantined_decoys`].
-    pub fn without_quarantined_decoys(&self) -> Self {
-        let tables = self
-            .tables
-            .iter()
-            .map(|(k, v)| (k.clone(), v.without_quarantined_decoys()))
-            .collect();
-        let nullable_columns = self
-            .nullable_columns
-            .iter()
-            .map(|(k, set)| {
-                let filtered = set
-                    .iter()
-                    .filter(|c| !portia_core::domain::is_quarantined_decoy_column_name(c))
-                    .cloned()
-                    .collect();
-                (k.clone(), filtered)
-            })
-            .collect();
-        let check_constraints = self
-            .check_constraints
-            .iter()
-            .map(|(k, preds)| {
-                let filtered = preds
-                    .iter()
-                    .filter(|pred| {
-                        pred.referenced_column_refs().iter().all(|c| {
-                            !portia_core::domain::is_quarantined_decoy_column_name(&c.column.name)
-                        })
-                    })
-                    .cloned()
-                    .collect();
-                (k.clone(), filtered)
-            })
-            .collect();
-        Self {
-            tables,
-            foreign_keys: self.foreign_keys.clone(),
-            nullable_columns,
-            check_constraints,
-            skipped_check_diagnostics: self.skipped_check_diagnostics.clone(),
-        }
     }
 
     /// Return all tables connected to `base_table` via a foreign-key edge (either as child or parent).

@@ -11,7 +11,7 @@ use lark_bpe_proptest::{
 use portia_core::{GrammarCartridgeSpec, Mode, ResultPayload, TableSchema};
 use portia_sql::grammar_trie::{
     compile_epistemic_span_grammar, compile_portable_lark_grammar_for_schemas,
-    inspect_all_table_schemas, is_quarantined_grammar_trie_decoy_column, CatalogDiscovery,
+    inspect_all_table_schemas, CatalogDiscovery,
     DiscoveryPhase, EpistemicPhaseState, EpistemicSqlGrammarCartridge, SessionMutability,
 };
 use portia_sql::relational_ast::RelationalSchemaGraph;
@@ -284,11 +284,7 @@ fn verify_tree_slice(
         conn.execute_raw_setup(&ddl)
             .unwrap_or_else(|e| panic!("{tree_id} DDL setup failed: {e}"));
 
-        let mut all_schemas = inspect_all_table_schemas(&conn).unwrap();
-        for sc in &mut all_schemas {
-            sc.columns
-                .retain(|c| !is_quarantined_grammar_trie_decoy_column(&c.name));
-        }
+        let all_schemas = inspect_all_table_schemas(&conn).unwrap();
         let all_table_names: Vec<String> =
             all_schemas.iter().map(|s| s.table_name.clone()).collect();
         let schema_by_lower: BTreeMap<String, TableSchema> = all_schemas

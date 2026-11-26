@@ -20,14 +20,11 @@ pub use bound_sql::{
 pub use grammar_trie::{
     compile_epistemic_span_grammar, compile_portable_lark_grammar_for_schemas,
     compile_portable_lark_grammar_for_schemas_for_dialect, compile_sqlite_lark_grammar_for_schemas,
-    inspect_all_table_schemas, inspect_table_schema, inspect_top_level_sql_clauses,
-    is_portable_sql_reserved_keyword, is_quarantined_grammar_trie_decoy_column,
+    inspect_all_table_schemas, inspect_table_schema, is_portable_sql_reserved_keyword,
     sealed_mode_empty_payload_spec, validate_completed_sql_against_schemas,
     validate_completed_sql_against_schemas_for_dialect, CatalogDiscovery, DiscoveryPhase,
     EpistemicPhaseState, EpistemicSqlGrammarCartridge, PendingWriteObligation, SessionMutability,
-    SqlJoinClauseShape, SqlQuoteBalance, SqlSelectProjectionShape, SqlStatementVerb,
-    SqlWhereClauseShape, TopLevelSqlClauseSummary, PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR,
-    PORTABLE_SQL_RESERVED_KEYWORDS,
+    PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS,
 };
 pub use portia_core::{
     ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, FirstRowAbortReason, PriorReadState,
@@ -54,10 +51,9 @@ pub use engine::{
     SqlAstError, SqlObjectNameError, SqlRow, SqlScalar, SqlWriteOp,
 };
 pub use relational_ast::{
-    col, qualified_col, ForeignKeyEdge, MutantMatchBasis, MutantMatchDiagnosis,
-    RelationalSchemaGraph, SkippedCheckConstraintDiagnostic, SqlColumnExpr, SqlColumnRef,
-    SqlComparisonOp, SqlIdent, SqlPredicateAst, SqlPredicateFrame, SqlRowDomainError,
-    SqlScalarValue, SqlTruthValue, SqlTypeError,
+    col, qualified_col, ForeignKeyEdge, RelationalSchemaGraph, SkippedCheckConstraintDiagnostic,
+    SqlColumnExpr, SqlColumnRef, SqlComparisonOp, SqlIdent, SqlPredicateAst, SqlPredicateFrame,
+    SqlScalarValue,
 };
 pub use session::{
     extract_ask_interaction_mode, extract_clarification_from_ask_observation,

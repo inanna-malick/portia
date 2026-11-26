@@ -1,5 +1,5 @@
 //! Recursive SQL predicate AST ([`SqlPredicateAst`]), functorial frame ([`SqlPredicateFrame`]),
-//! Kleene three-valued logic ([`SqlTruthValue`]), and canonical SQL rendering.
+//! and canonical SQL rendering.
 
 use std::collections::BTreeSet;
 
@@ -149,61 +149,6 @@ impl Collapsible for &SqlPredicateAst {
             SqlPredicateFrame::Not(inner) => SqlPredicateFrame::Not(inner),
         }
     }
-}
-
-/// Kleene three-valued logic truth value (`TRUE`, `FALSE`, `UNKNOWN` / `NULL`) for SQL
-/// predicate evaluation, distinguishing `WHERE` filter selection (`== SqlTruthValue::True`)
-/// from `CHECK` constraint satisfaction (`!= SqlTruthValue::False`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SqlTruthValue {
-    True,
-    False,
-    Unknown,
-}
-
-impl SqlTruthValue {
-    pub fn negate(self) -> Self {
-        match self {
-            SqlTruthValue::True => SqlTruthValue::False,
-            SqlTruthValue::False => SqlTruthValue::True,
-            SqlTruthValue::Unknown => SqlTruthValue::Unknown,
-        }
-    }
-
-    pub fn and(self, rhs: Self) -> Self {
-        match (self, rhs) {
-            (SqlTruthValue::False, _) | (_, SqlTruthValue::False) => SqlTruthValue::False,
-            (SqlTruthValue::True, SqlTruthValue::True) => SqlTruthValue::True,
-            (SqlTruthValue::True, SqlTruthValue::Unknown)
-            | (SqlTruthValue::Unknown, SqlTruthValue::True)
-            | (SqlTruthValue::Unknown, SqlTruthValue::Unknown) => SqlTruthValue::Unknown,
-        }
-    }
-
-    pub fn or(self, rhs: Self) -> Self {
-        match (self, rhs) {
-            (SqlTruthValue::True, _) | (_, SqlTruthValue::True) => SqlTruthValue::True,
-            (SqlTruthValue::False, SqlTruthValue::False) => SqlTruthValue::False,
-            (SqlTruthValue::False, SqlTruthValue::Unknown)
-            | (SqlTruthValue::Unknown, SqlTruthValue::False)
-            | (SqlTruthValue::Unknown, SqlTruthValue::Unknown) => SqlTruthValue::Unknown,
-        }
-    }
-}
-
-impl std::ops::Not for SqlTruthValue {
-    type Output = Self;
-    fn not(self) -> Self::Output { self.negate() }
-}
-
-impl std::ops::BitAnd for SqlTruthValue {
-    type Output = Self;
-    fn bitand(self, rhs: Self) -> Self::Output { Self::and(self, rhs) }
-}
-
-impl std::ops::BitOr for SqlTruthValue {
-    type Output = Self;
-    fn bitor(self, rhs: Self) -> Self::Output { Self::or(self, rhs) }
 }
 
 impl SqlPredicateAst {

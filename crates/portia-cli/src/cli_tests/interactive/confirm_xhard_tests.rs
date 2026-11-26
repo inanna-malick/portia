@@ -16,7 +16,7 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
     std::fs::copy(&src_db_path, tmp_xhard.path()).expect("copy xhard_orbital_20tables.sqlite");
     let db_path = tmp_xhard.path();
 
-    let mut driver = LiveSqlSessionDriver::open(db_path, 1).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(db_path).unwrap();
     driver.begin_new_task();
 
     // Axis 1: Ambiguous multi-row read + conversational [MODE: ASK] clarification + out-of-context [MODE: WRITE] confirmation
@@ -101,22 +101,22 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
     assert!(turn3_apply.ok);
     assert_eq!(turn3_apply.rows_affected, 1);
 
-    // Axis 2: 20-table XHARD catalog + quarantined grammar-trie decoy column stripping
+    // Axis 2: Physical column counts in the 20-table XHARD catalog
     let trie_schemas = driver.inspect_grammar_trie_schemas().unwrap();
     assert_eq!(
         trie_schemas.len(),
         20,
         "expected 20 tables in xhard_orbital_20tables.sqlite"
     );
-    for (primary_tbl, expected_total, expected_live) in [
-        ("orbital_maneuvers", 24, 19),
-        ("satellite_transponders", 24, 19),
-        ("thruster_burn_ledgers", 23, 18),
-        ("ground_station_sites", 23, 18),
-        ("bgp_incidents", 24, 19),
-        ("bgp_peer_sessions", 24, 19),
-        ("sla_credit_ledgers", 23, 18),
-        ("pop_facility_sites", 22, 18),
+    for (primary_tbl, expected_total) in [
+        ("orbital_maneuvers", 24),
+        ("satellite_transponders", 24),
+        ("thruster_burn_ledgers", 23),
+        ("ground_station_sites", 23),
+        ("bgp_incidents", 24),
+        ("bgp_peer_sessions", 24),
+        ("sla_credit_ledgers", 23),
+        ("pop_facility_sites", 22),
     ] {
         let sc = trie_schemas
             .iter()
@@ -126,12 +126,6 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
             sc.columns.len(),
             expected_total,
             "expected {expected_total} physical columns on {primary_tbl}"
-        );
-        let stripped = sc.without_quarantined_decoys();
-        assert_eq!(
-            stripped.columns.len(),
-            expected_live,
-            "expected {expected_live} live columns after stripping quarantined decoys on {primary_tbl}"
         );
     }
 
