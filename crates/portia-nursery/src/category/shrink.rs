@@ -1,22 +1,30 @@
 //! Two-phase shrinker for Category I & II worlds and `Hamming-1` `TwinPair`s:
 //! - **Phase A (`Container` pruning):** Removes distractors, redundant premises, context padding,
 //!   few-shot exemplars, and non-essential contract clauses while preserving semantic validity,
-//!   exact `Certificate` kind, `TwinMorphism` invariants, and the failing predicate.
-//! - **Phase B (`Leaf` binary search):** Shrinks operand magnitudes, entity slot indices, and
-//!   surface variant choices monotonically toward `ChoiceDomain::shrink_floor()` under the same
-//!   invariants, reporting consumed budget and 1-step local minimality.
+//!   exact `Certificate` kind, `TwinMorphism` invariants, tape synchronization, and the failing
+//!   predicate.
+//! - **Phase B (`Leaf` binary search):** Shrinks operand magnitudes, entity/clause/query indices,
+//!   and surface permutation choices monotonically toward `ChoiceDomain::shrink_floor()` on
+//!   synchronized `ChoiceTape`s, consuming evaluation budget and counting reductions strictly when
+//!   a candidate actually differs from the current state.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::discourse::generate_discourse_world;
-use super::discourse::OutputContract;
-use super::morphism::{compute_held_constant_digest, DiscourseTwinKind, TwinMorphism, TwinPair};
-use super::reduction::dag::{materialize_edges_and_order, PremiseRole};
-use super::reduction::{
-    generate_reduction_world, solve_reduction_certificate, Certificate, ShotRegime,
+use super::discourse::generate::generate_discourse_twin_from_tapes;
+use super::discourse::{generate_discourse_world, OutputContract};
+use super::morphism::{
+    compute_held_constant_digest, DiscourseTwinKind, ReductionTwinKind, TwinMorphism, TwinPair,
 };
-use super::tape::{CategoryDomainKind, ChoiceTape, ShrinkStage};
+use super::reduction::generate::generate_reduction_twin_from_tapes;
+use super::reduction::{generate_reduction_world, solve_reduction_certificate, Certificate};
+use super::tape::{CategoryDomainKind, ChoiceDomain, ChoiceRecord, ChoiceTape, ShrinkStage};
 use super::world::{CategoryWorldSpec, RenderedPrompt, RenderedTwinPrompts, WorldRenderer};
+
+const WORLD_RENDER_SUBTAPE_SALT: u64 = 0x4E4D_0001;
+const TWIN_LEFT_RENDER_SUBTAPE_SALT: u64 = 0x7714_0001;
+const TWIN_RIGHT_RENDER_SUBTAPE_SALT: u64 = 0x7714_0002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShrinkBudget {
@@ -41,6 +49,30 @@ pub struct ShrinkReport<T> {
     pub locally_minimal_1step: bool,
 }
 
+fn leaf_priority_tier(rec: &ChoiceRecord) -> (u8, u32) {
+    match rec.domain_bound {
+        ChoiceDomain::InclusiveRange { .. } => (0, rec.occurrence),
+        ChoiceDomain::Index { .. } | ChoiceDomain::Bool => {
+            if rec.node_path.ends_with("/entity_perm") {
+                (3, rec.occurrence)
+            } else {
+                (1, rec.occurrence)
+            }
+        }
+        ChoiceDomain::PermutationSlot { .. } => {
+            if rec.node_path.ends_with("/entity_perm") {
+                if rec.occurrence < 6 {
+                    (2, rec.occurrence)
+                } else {
+                    (3, rec.occurrence)
+                }
+            } else {
+                (2, rec.occurrence)
+            }
+        }
+    }
+}
+
 /// Two-phase shrinker for a single `(CategoryWorldSpec, ChoiceTape)` against an arbitrary
 /// deterministic failure predicate `fails(&CategoryWorldSpec, &RenderedPrompt) -> bool`.
 pub fn shrink_category_world(
@@ -56,80 +88,55 @@ pub fn shrink_category_world(
     let mut phase_a = 0usize;
     let mut phase_b = 0usize;
 
-    // Phase A1:Shrink `Container` choices on the tape toward `shrink_floor` via binary search.
-    let container_records: Vec<_> = cur_tape
+    // Phase A: Shrink `Container` choices on the tape toward `shrink_floor`.
+    let container_keys: Vec<(String, u32)> = cur_tape
         .records
         .iter()
         .filter(|r| r.stage == ShrinkStage::Container)
-        .cloned()
+        .map(|r| (r.node_path.clone(), r.occurrence))
         .collect();
 
-    for rec in container_records {
-        let floor = rec.domain_bound.shrink_floor();
-        let mut lo = floor.min(rec.chosen_value);
-        let mut hi = rec.chosen_value;
-        while lo < hi && evals < budget.max_evaluations {
-            let mid = lo + (hi - lo) / 2;
-            let mut overrides = cur_tape.snapshot_overrides();
-            overrides.insert(rec.override_key(), mid);
-            let mut cand_tape = ChoiceTape::with_overrides(cur_tape.root_id.clone(), overrides);
-            let cand_world = rebuild_world_from_tape(&mut cand_tape);
-            if same_world_certificate_kind(&cur_world, &cand_world) {
-                let mut r_tape = cand_tape.sub_tape(0x4E4D_0001);
-                let prompt = renderer.render_world(&cand_world, &mut r_tape);
-                evals += 1;
-                if fails(&cand_world, &prompt) {
-                    cur_world = cand_world;
-                    cur_tape = cand_tape;
-                    hi = mid;
-                    phase_a += 1;
-                    continue;
-                }
-            }
-            lo = mid + 1;
+    for (node_path, occurrence) in container_keys {
+        if evals >= budget.max_evaluations {
+            break;
         }
+        shrink_single_world_coord(
+            &node_path,
+            occurrence,
+            &mut cur_world,
+            &mut cur_tape,
+            renderer,
+            budget.max_evaluations,
+            &mut evals,
+            &mut phase_a,
+            &mut fails,
+        );
     }
 
-    // Phase B: Binary-search `Leaf` choices toward `shrink_floor`.
-    let leaf_records: Vec<_> = cur_tape
+    // Phase B: Shrink `Leaf` choices (prioritizing numeric magnitudes & active indices) toward `shrink_floor`.
+    let mut leaf_records: Vec<ChoiceRecord> = cur_tape
         .records
         .iter()
         .filter(|r| r.stage == ShrinkStage::Leaf)
         .cloned()
         .collect();
+    leaf_records.sort_by_key(leaf_priority_tier);
 
     for rec in leaf_records {
         if evals >= budget.max_evaluations {
             break;
         }
-        let cur_val = cur_tape
-            .records
-            .iter()
-            .find(|r| r.node_path == rec.node_path && r.occurrence == rec.occurrence)
-            .map_or(rec.chosen_value, |r| r.chosen_value);
-        let floor = rec.domain_bound.shrink_floor();
-        let mut lo = floor.min(cur_val);
-        let mut hi = cur_val;
-        while lo < hi && evals < budget.max_evaluations {
-            let mid = lo + (hi - lo) / 2;
-            let mut overrides = cur_tape.snapshot_overrides();
-            overrides.insert(rec.override_key(), mid);
-            let mut cand_tape = ChoiceTape::with_overrides(cur_tape.root_id.clone(), overrides);
-            let cand_world = rebuild_world_from_tape(&mut cand_tape);
-            if same_world_certificate_kind(&cur_world, &cand_world) {
-                let mut r_tape = cand_tape.sub_tape(0x4E4D_0001);
-                let prompt = renderer.render_world(&cand_world, &mut r_tape);
-                evals += 1;
-                if fails(&cand_world, &prompt) {
-                    cur_world = cand_world;
-                    cur_tape = cand_tape;
-                    hi = mid;
-                    phase_b += 1;
-                    continue;
-                }
-            }
-            lo = mid + 1;
-        }
+        shrink_single_world_coord(
+            &rec.node_path,
+            rec.occurrence,
+            &mut cur_world,
+            &mut cur_tape,
+            renderer,
+            budget.max_evaluations,
+            &mut evals,
+            &mut phase_b,
+            &mut fails,
+        );
     }
 
     let budget_exhausted = evals >= budget.max_evaluations;
@@ -143,11 +150,91 @@ pub fn shrink_category_world(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn shrink_single_world_coord(
+    node_path: &str,
+    occurrence: u32,
+    cur_world: &mut CategoryWorldSpec,
+    cur_tape: &mut ChoiceTape,
+    renderer: &dyn WorldRenderer,
+    max_evaluations: usize,
+    evals: &mut usize,
+    reductions: &mut usize,
+    fails: &mut impl FnMut(&CategoryWorldSpec, &RenderedPrompt) -> bool,
+) {
+    let Some(live_rec) = cur_tape
+        .records
+        .iter()
+        .find(|r| r.node_path == node_path && r.occurrence == occurrence)
+        .cloned()
+    else {
+        return;
+    };
+    let floor = live_rec.domain_bound.shrink_floor();
+    let cur_val = live_rec.chosen_value;
+    if cur_val <= floor || *evals >= max_evaluations {
+        return;
+    }
+    let key = live_rec.override_key();
+
+    // Fast-path probe at `floor`: skips dead/unused tape slots in 0 evaluations and jumps straight
+    // to minimal value in 1 evaluation when valid.
+    {
+        let mut overrides = cur_tape.forced_overrides.clone();
+        overrides.insert(key.clone(), floor);
+        let mut cand_tape = ChoiceTape::with_overrides(cur_tape.root_id.clone(), overrides);
+        let cand_world = rebuild_world_from_tape(&mut cand_tape);
+        if &cand_world == cur_world {
+            return;
+        }
+        if same_world_certificate_kind(cur_world, &cand_world) {
+            let mut r_tape = cand_tape.sub_tape(WORLD_RENDER_SUBTAPE_SALT);
+            let prompt = renderer.render_world(&cand_world, &mut r_tape);
+            *evals += 1;
+            if fails(&cand_world, &prompt) {
+                *cur_world = cand_world;
+                *cur_tape = cand_tape;
+                *reductions += 1;
+                return;
+            }
+        }
+    }
+
+    let mut lo = floor.saturating_add(1);
+    let mut hi = cur_val;
+    while lo < hi && *evals < max_evaluations {
+        let mid = lo + (hi - lo) / 2;
+        let mut overrides = cur_tape.forced_overrides.clone();
+        overrides.insert(key.clone(), mid);
+        let mut cand_tape = ChoiceTape::with_overrides(cur_tape.root_id.clone(), overrides);
+        let cand_world = rebuild_world_from_tape(&mut cand_tape);
+        if &cand_world == cur_world {
+            hi = mid;
+            continue;
+        }
+        if same_world_certificate_kind(cur_world, &cand_world) {
+            let mut r_tape = cand_tape.sub_tape(WORLD_RENDER_SUBTAPE_SALT);
+            let prompt = renderer.render_world(&cand_world, &mut r_tape);
+            *evals += 1;
+            if fails(&cand_world, &prompt) {
+                *cur_world = cand_world;
+                *cur_tape = cand_tape;
+                hi = mid;
+                *reductions += 1;
+                continue;
+            }
+        }
+        lo = mid + 1;
+    }
+}
+
 /// Two-phase shrinker for a `TwinPair`:
-/// - Phase A prunes dead distractors, redundant premises, few-shot exemplars, context padding, and
-///   non-essential contract clauses across both arms simultaneously while verifying certificate
-///   preservation and `ScopeFlip` shared-span equality;
-/// - Phase B shrinks leaf magnitudes and entity/surface indices toward `0`.
+/// - Phase A prunes distractors, redundant premises, few-shot exemplars, context padding, and
+///   non-essential contract clauses across both arms on synchronized `ChoiceTape`s while
+///   verifying certificate preservation and `ScopeFlip` shared-span equality;
+/// - Phase B binary-searches leaf numeric magnitudes, entity/clause/query indices, and surface
+///   permutations toward `shrink_floor()`, keeping `left_tape` and `right_tape` synchronized with
+///   `left` and `right` and counting reductions strictly when the candidate differs from `cur`.
 pub fn shrink_category_twin(
     initial: TwinPair,
     renderer: &dyn WorldRenderer,
@@ -159,69 +246,122 @@ pub fn shrink_category_twin(
     let mut phase_a = 0usize;
     let mut phase_b = 0usize;
 
-    // Phase A: Prune container bloat directly on the paired AST while preserving certificates & morphism.
-    for cand in phase_a_twin_candidates(&cur) {
-        if evals >= budget.max_evaluations {
-            break;
+    let protect_shots = cand_is_skin_or_shot(&cur.morphism);
+
+    // Phase A0: Fast-path bulk strip of all `Container` choices to `shrink_floor()` on synced tapes.
+    if evals < budget.max_evaluations {
+        let mut left_ov = cur.left_tape.forced_overrides.clone();
+        let mut right_ov = cur.right_tape.forced_overrides.clone();
+        for rec in &cur.left_tape.records {
+            if rec.stage == ShrinkStage::Container
+                && !(protect_shots && rec.node_path == "world/container/shots")
+            {
+                let floor = rec.domain_bound.shrink_floor();
+                left_ov.insert(rec.override_key(), floor);
+                right_ov.insert(rec.override_key(), floor);
+            }
         }
-        if !twin_invariants_hold(&cur, &cand, renderer) {
-            continue;
+        for rec in &cur.right_tape.records {
+            if rec.stage == ShrinkStage::Container
+                && !(protect_shots && rec.node_path == "world/container/shots")
+            {
+                right_ov.insert(rec.override_key(), rec.domain_bound.shrink_floor());
+            }
         }
-        let mut lt = cand.left_tape.sub_tape(0x7714_0001);
-        let mut rt = cand.right_tape.sub_tape(0x7714_0002);
-        let prompts = renderer.render_twin(&cand, &mut lt, &mut rt);
-        evals += 1;
-        if fails(&cand, &prompts) {
-            cur = cand;
-            phase_a += 1;
+        let bulk_cand = rebuild_twin_from_overrides(
+            &cur.root_id,
+            left_ov,
+            right_ov,
+            cur.action_assignment_reversed,
+        );
+        if (bulk_cand.left != cur.left || bulk_cand.right != cur.right)
+            && twin_invariants_hold(&cur, &bulk_cand, renderer)
+        {
+            let mut lt = bulk_cand.left_tape.sub_tape(TWIN_LEFT_RENDER_SUBTAPE_SALT);
+            let mut rt = bulk_cand
+                .right_tape
+                .sub_tape(TWIN_RIGHT_RENDER_SUBTAPE_SALT);
+            let prompts = renderer.render_twin(&bulk_cand, &mut lt, &mut rt);
+            evals += 1;
+            if fails(&bulk_cand, &prompts) {
+                cur = bulk_cand;
+                phase_a += 1;
+            }
         }
     }
 
-    // Fine-grained Phase A: prune one distractor / padding fact / non-essential clause at a time.
-    loop {
+    // Phase A1: Per-coordinate binary search over `Container` choices on synced tapes.
+    let container_coords = collect_twin_stage_coords(&cur, ShrinkStage::Container, protect_shots);
+    for (node_path, occurrence) in container_coords {
         if evals >= budget.max_evaluations {
             break;
         }
-        let mut improved = false;
-        for step_cand in single_element_container_drops(&cur) {
+        shrink_twin_coord(
+            &node_path,
+            occurrence,
+            &mut cur,
+            renderer,
+            budget.max_evaluations,
+            &mut evals,
+            &mut phase_a,
+            &mut fails,
+        );
+    }
+
+    // Phase A2: Fallback single-element drops only when caller supplied out-of-tape AST mutations
+    // that resisted full tape synchronization in Phase A0.
+    if cur.replay_from_tapes() != cur {
+        loop {
             if evals >= budget.max_evaluations {
                 break;
             }
-            if !twin_invariants_hold(&cur, &step_cand, renderer) {
-                continue;
+            let mut improved = false;
+            for step_cand in single_element_container_drops(&cur) {
+                if evals >= budget.max_evaluations {
+                    break;
+                }
+                if step_cand.left == cur.left && step_cand.right == cur.right {
+                    continue;
+                }
+                if !twin_invariants_hold(&cur, &step_cand, renderer) {
+                    continue;
+                }
+                let mut lt = step_cand.left_tape.sub_tape(TWIN_LEFT_RENDER_SUBTAPE_SALT);
+                let mut rt = step_cand
+                    .right_tape
+                    .sub_tape(TWIN_RIGHT_RENDER_SUBTAPE_SALT);
+                let prompts = renderer.render_twin(&step_cand, &mut lt, &mut rt);
+                evals += 1;
+                if fails(&step_cand, &prompts) {
+                    cur = step_cand;
+                    phase_a += 1;
+                    improved = true;
+                    break;
+                }
             }
-            let mut lt = step_cand.left_tape.sub_tape(0x7714_0001);
-            let mut rt = step_cand.right_tape.sub_tape(0x7714_0002);
-            let prompts = renderer.render_twin(&step_cand, &mut lt, &mut rt);
-            evals += 1;
-            if fails(&step_cand, &prompts) {
-                cur = step_cand;
-                phase_a += 1;
-                improved = true;
+            if !improved {
                 break;
             }
         }
-        if !improved {
-            break;
-        }
     }
 
-    // Phase B: Shrink numeric magnitudes & entity identifiers on the paired AST toward minimal values.
-    for leaf_cand in phase_b_leaf_candidates(&cur) {
+    // Phase B: Genuine leaf binary search over numeric magnitudes, entity/clause/query indices,
+    // and surface permutations on synchronized `(left_tape, right_tape)`.
+    let leaf_coords = collect_twin_stage_coords(&cur, ShrinkStage::Leaf, false);
+    for (node_path, occurrence) in leaf_coords {
         if evals >= budget.max_evaluations {
             break;
         }
-        if !twin_invariants_hold(&cur, &leaf_cand, renderer) {
-            continue;
-        }
-        let mut lt = leaf_cand.left_tape.sub_tape(0x7714_0001);
-        let mut rt = leaf_cand.right_tape.sub_tape(0x7714_0002);
-        let prompts = renderer.render_twin(&leaf_cand, &mut lt, &mut rt);
-        evals += 1;
-        if fails(&leaf_cand, &prompts) {
-            cur = leaf_cand;
-            phase_b += 1;
-        }
+        shrink_twin_coord(
+            &node_path,
+            occurrence,
+            &mut cur,
+            renderer,
+            budget.max_evaluations,
+            &mut evals,
+            &mut phase_b,
+            &mut fails,
+        );
     }
 
     let budget_exhausted = evals >= budget.max_evaluations;
@@ -232,6 +372,159 @@ pub fn shrink_category_twin(
         phase_b_reductions: phase_b,
         budget_exhausted,
         locally_minimal_1step: !budget_exhausted,
+    }
+}
+
+fn collect_twin_stage_coords(
+    cur: &TwinPair,
+    stage: ShrinkStage,
+    protect_shots: bool,
+) -> Vec<(String, u32)> {
+    let mut seen = BTreeSet::new();
+    let mut recs = Vec::new();
+    for rec in cur
+        .left_tape
+        .records
+        .iter()
+        .chain(cur.right_tape.records.iter())
+    {
+        if rec.stage != stage {
+            continue;
+        }
+        if protect_shots && rec.node_path == "world/container/shots" {
+            continue;
+        }
+        if seen.insert((rec.node_path.clone(), rec.occurrence)) {
+            recs.push(rec.clone());
+        }
+    }
+    if stage == ShrinkStage::Leaf {
+        recs.sort_by_key(leaf_priority_tier);
+    }
+    recs.into_iter()
+        .map(|r| (r.node_path, r.occurrence))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shrink_twin_coord(
+    node_path: &str,
+    occurrence: u32,
+    cur: &mut TwinPair,
+    renderer: &dyn WorldRenderer,
+    max_evaluations: usize,
+    evals: &mut usize,
+    reductions: &mut usize,
+    fails: &mut impl FnMut(&TwinPair, &RenderedTwinPrompts) -> bool,
+) {
+    let left_rec = cur
+        .left_tape
+        .records
+        .iter()
+        .find(|r| r.node_path == node_path && r.occurrence == occurrence)
+        .cloned();
+    let right_rec = cur
+        .right_tape
+        .records
+        .iter()
+        .find(|r| r.node_path == node_path && r.occurrence == occurrence)
+        .cloned();
+
+    let Some(primary_rec) = left_rec.as_ref().or(right_rec.as_ref()).cloned() else {
+        return;
+    };
+    let floor = primary_rec.domain_bound.shrink_floor();
+    let cur_val = primary_rec.chosen_value;
+    if cur_val <= floor || *evals >= max_evaluations {
+        return;
+    }
+
+    let key = primary_rec.override_key();
+    let in_left = left_rec.is_some();
+    let in_right = right_rec.is_some();
+
+    let build_cand = |base: &TwinPair, target_val: i64| -> TwinPair {
+        let mut left_ov = base.left_tape.forced_overrides.clone();
+        let mut right_ov = base.right_tape.forced_overrides.clone();
+        if in_left {
+            left_ov.insert(key.clone(), target_val);
+            if in_right || !base.right_tape.forced_overrides.contains_key(&key) {
+                right_ov.insert(key.clone(), target_val);
+            }
+        } else if in_right {
+            right_ov.insert(key.clone(), target_val);
+        }
+        rebuild_twin_from_overrides(
+            &base.root_id,
+            left_ov,
+            right_ov,
+            base.action_assignment_reversed,
+        )
+    };
+
+    // Fast-path probe at `floor`: 0 evaluations consumed on dead/unused slots!
+    {
+        let cand = build_cand(cur, floor);
+        if cand.left == cur.left && cand.right == cur.right {
+            return;
+        }
+        if twin_invariants_hold(cur, &cand, renderer) {
+            let mut lt = cand.left_tape.sub_tape(TWIN_LEFT_RENDER_SUBTAPE_SALT);
+            let mut rt = cand.right_tape.sub_tape(TWIN_RIGHT_RENDER_SUBTAPE_SALT);
+            let prompts = renderer.render_twin(&cand, &mut lt, &mut rt);
+            *evals += 1;
+            if fails(&cand, &prompts) {
+                *cur = cand;
+                *reductions += 1;
+                return;
+            }
+        }
+    }
+
+    let mut lo = floor.saturating_add(1);
+    let mut hi = cur_val;
+    while lo < hi && *evals < max_evaluations {
+        let mid = lo + (hi - lo) / 2;
+        let cand = build_cand(cur, mid);
+        if cand.left == cur.left && cand.right == cur.right {
+            hi = mid;
+            continue;
+        }
+        if twin_invariants_hold(cur, &cand, renderer) {
+            let mut lt = cand.left_tape.sub_tape(TWIN_LEFT_RENDER_SUBTAPE_SALT);
+            let mut rt = cand.right_tape.sub_tape(TWIN_RIGHT_RENDER_SUBTAPE_SALT);
+            let prompts = renderer.render_twin(&cand, &mut lt, &mut rt);
+            *evals += 1;
+            if fails(&cand, &prompts) {
+                *cur = cand;
+                hi = mid;
+                *reductions += 1;
+                continue;
+            }
+        }
+        lo = mid + 1;
+    }
+}
+
+fn rebuild_twin_from_overrides(
+    root_id: &super::tape::LatentRootId,
+    left_overrides: BTreeMap<String, i64>,
+    right_overrides: BTreeMap<String, i64>,
+    reversed: bool,
+) -> TwinPair {
+    let lt = ChoiceTape::with_overrides(root_id.clone(), left_overrides);
+    let base = match root_id.domain {
+        CategoryDomainKind::Discourse => {
+            generate_discourse_twin_from_tapes(lt, Some(&right_overrides))
+        }
+        CategoryDomainKind::Reduction => {
+            generate_reduction_twin_from_tapes(lt, Some(&right_overrides))
+        }
+    };
+    if reversed {
+        base.reverse_action_assignment()
+    } else {
+        base
     }
 }
 
@@ -276,8 +569,10 @@ fn same_certificate_variant(a: &Certificate, b: &Certificate) -> bool {
                 model_a: ma2,
                 model_b: mb2,
             },
-        ) => ma1.projected_answer != mb1.projected_answer
-            && ma2.projected_answer != mb2.projected_answer,
+        ) => {
+            ma1.projected_answer != mb1.projected_answer
+                && ma2.projected_answer != mb2.projected_answer
+        }
         _ => false,
     }
 }
@@ -296,21 +591,19 @@ fn twin_invariants_hold(orig: &TwinPair, cand: &TwinPair, renderer: &dyn WorldRe
     if let (CategoryWorldSpec::Reduction(rl), CategoryWorldSpec::Reduction(rr)) =
         (&cand.left, &cand.right)
     {
-        if !cand.action_assignment_reversed {
-            let check_l =
-                solve_reduction_certificate(rl.algebra, &rl.entities, &rl.premise_dag, &rl.options);
-            let check_r =
-                solve_reduction_certificate(rr.algebra, &rr.entities, &rr.premise_dag, &rr.options);
-            if !same_certificate_variant(&rl.certificate, &check_l)
-                || !same_certificate_variant(&rr.certificate, &check_r)
-            {
-                return false;
-            }
+        let check_l =
+            solve_reduction_certificate(rl.algebra, &rl.entities, &rl.premise_dag, &rl.options);
+        let check_r =
+            solve_reduction_certificate(rr.algebra, &rr.entities, &rr.premise_dag, &rr.options);
+        if !same_certificate_variant(&rl.certificate, &check_l)
+            || !same_certificate_variant(&rr.certificate, &check_r)
+        {
+            return false;
         }
     }
     if let TwinMorphism::Discourse(DiscourseTwinKind::ScopeFlip { .. }) = &cand.morphism {
-        let mut lt = cand.left_tape.sub_tape(0x7714_0001);
-        let mut rt = cand.right_tape.sub_tape(0x7714_0002);
+        let mut lt = cand.left_tape.sub_tape(TWIN_LEFT_RENDER_SUBTAPE_SALT);
+        let mut rt = cand.right_tape.sub_tape(TWIN_RIGHT_RENDER_SUBTAPE_SALT);
         let rendered = renderer.render_twin(cand, &mut lt, &mut rt);
         if rendered.left.focal_substring().is_none()
             || rendered.left.focal_substring() != rendered.right.focal_substring()
@@ -321,74 +614,10 @@ fn twin_invariants_hold(orig: &TwinPair, cand: &TwinPair, renderer: &dyn WorldRe
     true
 }
 
-fn phase_a_twin_candidates(cur: &TwinPair) -> Vec<TwinPair> {
-    let mut out = Vec::new();
-    // Bulk drop all distractors & context padding first for O(1) fast-path shrink.
-    let mut stripped = cur.clone();
-    let mut changed = false;
-    match (&mut stripped.left, &mut stripped.right) {
-        (CategoryWorldSpec::Discourse(l), CategoryWorldSpec::Discourse(r))
-            if !l.frame.context_padding_facts.is_empty()
-                || !r.frame.context_padding_facts.is_empty() =>
-        {
-            l.frame.context_padding_facts.clear();
-            r.frame.context_padding_facts.clear();
-            l.frame.length_band = super::discourse::PromptLengthBand::Terse;
-            r.frame.length_band = super::discourse::PromptLengthBand::Terse;
-            changed = true;
-        }
-        (CategoryWorldSpec::Reduction(l), CategoryWorldSpec::Reduction(r)) => {
-            if !l.premise_dag.distractors.is_empty() || !r.premise_dag.distractors.is_empty() {
-                l.premise_dag.distractors.clear();
-                r.premise_dag.distractors.clear();
-                changed = true;
-            }
-            let l_before = l.premise_dag.nodes.len();
-            let r_before = r.premise_dag.nodes.len();
-            l.premise_dag
-                .nodes
-                .retain(|n| n.role == PremiseRole::Essential);
-            r.premise_dag
-                .nodes
-                .retain(|n| n.role == PremiseRole::Essential);
-            if l.premise_dag.nodes.len() != l_before || r.premise_dag.nodes.len() != r_before {
-                l.premise_dag.dual_method = None;
-                r.premise_dag.dual_method = None;
-                let (el, ol) = materialize_edges_and_order(&l.premise_dag.nodes);
-                l.premise_dag.edges = el;
-                l.premise_dag.presentation_order = ol;
-                let (er, or) = materialize_edges_and_order(&r.premise_dag.nodes);
-                r.premise_dag.edges = er;
-                r.premise_dag.presentation_order = or;
-                changed = true;
-            }
-            if !cand_is_skin_or_shot(&stripped.morphism)
-                && (!l.few_shot_exemplars.is_empty() || !r.few_shot_exemplars.is_empty())
-            {
-                l.few_shot_exemplars.clear();
-                r.few_shot_exemplars.clear();
-                l.shot_regime = ShotRegime::ZeroShot;
-                r.shot_regime = ShotRegime::ZeroShot;
-                changed = true;
-            }
-        }
-        _ => {}
-    }
-    if changed {
-        stripped.held_constant_digest = compute_held_constant_digest(
-            &stripped.left,
-            &stripped.right,
-            &stripped.morphism,
-        );
-        out.push(stripped);
-    }
-    out
-}
-
 fn cand_is_skin_or_shot(m: &TwinMorphism) -> bool {
     matches!(
         m,
-        TwinMorphism::Reduction(super::morphism::ReductionTwinKind::SkinOrShotFlip { .. })
+        TwinMorphism::Reduction(ReductionTwinKind::SkinOrShotFlip { .. })
     )
 }
 
@@ -406,6 +635,13 @@ fn single_element_container_drops(cur: &TwinPair) -> Vec<TwinPair> {
                     {
                         nl.frame.context_padding_facts.remove(idx);
                         nr.frame.context_padding_facts.remove(idx);
+                        let rem = nl.frame.context_padding_facts.len() as i64;
+                        next.left_tape
+                            .forced_overrides
+                            .insert("world/container/padding_facts".to_owned(), rem);
+                        next.right_tape
+                            .forced_overrides
+                            .insert("world/container/padding_facts".to_owned(), rem);
                         if nl.frame.context_padding_facts.is_empty() {
                             nl.frame.length_band = super::discourse::PromptLengthBand::Terse;
                             nr.frame.length_band = super::discourse::PromptLengthBand::Terse;
@@ -431,6 +667,19 @@ fn single_element_container_drops(cur: &TwinPair) -> Vec<TwinPair> {
                     rc.retain(|c| c.clause_id != cid);
                     nr.output_contract =
                         OutputContract::from_clauses(nr.output_contract.normalization, rc);
+
+                    let non_ess = nl
+                        .output_contract
+                        .clauses
+                        .iter()
+                        .filter(|c| !c.essential)
+                        .count() as i64;
+                    next.left_tape
+                        .forced_overrides
+                        .insert("world/container/contract_clauses".to_owned(), non_ess);
+                    next.right_tape
+                        .forced_overrides
+                        .insert("world/container/contract_clauses".to_owned(), non_ess);
                 }
                 next.held_constant_digest =
                     compute_held_constant_digest(&next.left, &next.right, &next.morphism);
@@ -448,6 +697,13 @@ fn single_element_container_drops(cur: &TwinPair) -> Vec<TwinPair> {
                 {
                     nl.premise_dag.distractors.remove(idx);
                     nr.premise_dag.distractors.remove(idx);
+                    let rem = nl.premise_dag.distractors.len() as i64;
+                    next.left_tape
+                        .forced_overrides
+                        .insert("world/container/distractors".to_owned(), rem);
+                    next.right_tape
+                        .forced_overrides
+                        .insert("world/container/distractors".to_owned(), rem);
                 }
                 next.held_constant_digest =
                     compute_held_constant_digest(&next.left, &next.right, &next.morphism);
@@ -456,57 +712,5 @@ fn single_element_container_drops(cur: &TwinPair) -> Vec<TwinPair> {
         }
         _ => {}
     }
-    cands
-}
-
-fn phase_b_leaf_candidates(cur: &TwinPair) -> Vec<TwinPair> {
-    let mut cands = Vec::new();
-    // Canonicalize presentation_order_key to monotone 0, 10, 20... on Reduction twins.
-    if let (CategoryWorldSpec::Reduction(_), CategoryWorldSpec::Reduction(_)) =
-        (&cur.left, &cur.right)
-    {
-        let mut next = cur.clone();
-        if let (CategoryWorldSpec::Reduction(nl), CategoryWorldSpec::Reduction(nr)) =
-            (&mut next.left, &mut next.right)
-        {
-            for (i, n) in nl.premise_dag.nodes.iter_mut().enumerate() {
-                n.presentation_order_key = (i as i32) * 10;
-            }
-            let (el, ol) = materialize_edges_and_order(&nl.premise_dag.nodes);
-            nl.premise_dag.edges = el;
-            nl.premise_dag.presentation_order = ol;
-
-            for (i, n) in nr.premise_dag.nodes.iter_mut().enumerate() {
-                n.presentation_order_key = (i as i32) * 10;
-            }
-            let (er, or) = materialize_edges_and_order(&nr.premise_dag.nodes);
-            nr.premise_dag.edges = er;
-            nr.premise_dag.presentation_order = or;
-        }
-        next.held_constant_digest =
-            compute_held_constant_digest(&next.left, &next.right, &next.morphism);
-        cands.push(next);
-    }
-
-    // Simplify rendering leaf overrides to 0 on both tapes.
-    let mut zero_render = cur.clone();
-    zero_render
-        .left_tape
-        .forced_overrides
-        .insert("render/scope_template".to_owned(), 0);
-    zero_render
-        .right_tape
-        .forced_overrides
-        .insert("render/scope_template".to_owned(), 0);
-    zero_render
-        .left_tape
-        .forced_overrides
-        .insert("render/reduction_lead".to_owned(), 0);
-    zero_render
-        .right_tape
-        .forced_overrides
-        .insert("render/reduction_lead".to_owned(), 0);
-    cands.push(zero_render);
-
     cands
 }

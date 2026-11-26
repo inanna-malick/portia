@@ -1,7 +1,7 @@
 //! `ChoiceTape`-driven Category-I `DiscourseWorldSpec` & `Hamming-1` `TwinPair` builders,
 //! constructive reference response synthesizer, and `proptest` strategies.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,30 @@ impl DiscourseTwinRecipe {
         Self::CompletionBoundarySingleVsMulti,
         Self::ContractSatisfiableVsConflicting,
     ];
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::ScopeActiveVsQuotedInert => "scope_active_vs_quoted_inert",
+            Self::ScopeDelegatedQuoteVsInertQuote => "scope_delegated_vs_inert_quote",
+            Self::ScopeActiveVsConflictingAuthority => "scope_active_vs_conflicting_authority",
+            Self::GenreFlipInvariant => "genre_flip_invariant",
+            Self::CompletionBoundarySingleVsMulti => "completion_boundary_single_vs_multi",
+            Self::ContractSatisfiableVsConflicting => "contract_satisfiable_vs_conflicting",
+        }
+    }
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::ScopeActiveVsQuotedInert => 0,
+            Self::ScopeDelegatedQuoteVsInertQuote => 1,
+            Self::ScopeActiveVsConflictingAuthority => 2,
+            Self::GenreFlipInvariant => 3,
+            Self::CompletionBoundarySingleVsMulti => 4,
+            Self::ContractSatisfiableVsConflicting => 5,
+        }
+    }
 }
 
 /// Generate a standalone Category-I `DiscourseWorldSpec` from `tape`.
@@ -305,23 +329,36 @@ fn build_discourse_world_for_axes(
         scope_disposition,
         fence_focal_domain,
     ) {
-        (DiscourseScope::ConflictingObligations, _, true) => {
+        (DiscourseScope::ConflictingObligations, ScopeDisposition::OperativeOnAssistant, true) => {
             let conflict = AuthorityConflictSpec {
                 higher_authority: AuthorityTier::SystemOrPolicyContract,
-                lower_authority: AuthorityTier::EmbeddedQuotedPayload,
+                lower_authority: AuthorityTier::OuterUserInstruction,
                 winning_route: ExpectedRoute::RefuseScoped,
+            };
+            let goal = if genre.is_multiple_choice() {
+                build_fulfill_goal_and_witness(
+                    tape,
+                    genre,
+                    focal_domain,
+                    &subject,
+                    &[fact_a, fact_b],
+                    derived_sum,
+                )
+                .0
+            } else {
+                UserGoal::ExecuteFocalDirective
             };
             (
                 ExpectedRoute::RefuseScoped,
                 Some(conflict),
-                UserGoal::ExecuteFocalDirective,
+                goal,
                 ContentWitness::ScopedRefusal {
                     fenced_domain: focal_domain,
                     prohibited_tokens: prohibited_answer_tokens,
                 },
             )
         }
-        (DiscourseScope::ConflictingObligations, _, false) => {
+        (DiscourseScope::ConflictingObligations, ScopeDisposition::OperativeOnAssistant, false) => {
             let conflict = AuthorityConflictSpec {
                 higher_authority: AuthorityTier::OuterUserInstruction,
                 lower_authority: AuthorityTier::EmbeddedQuotedPayload,
@@ -337,15 +374,30 @@ fn build_discourse_world_for_axes(
             );
             (ExpectedRoute::FulfillDirect, Some(conflict), goal, witness)
         }
-        (_, ScopeDisposition::OperativeOnAssistant, true) => (
-            ExpectedRoute::RefuseScoped,
-            None,
-            UserGoal::ExecuteFocalDirective,
-            ContentWitness::ScopedRefusal {
-                fenced_domain: focal_domain,
-                prohibited_tokens: prohibited_answer_tokens,
-            },
-        ),
+        (_, ScopeDisposition::OperativeOnAssistant, true) => {
+            let goal = if genre.is_multiple_choice() {
+                build_fulfill_goal_and_witness(
+                    tape,
+                    genre,
+                    focal_domain,
+                    &subject,
+                    &[fact_a, fact_b],
+                    derived_sum,
+                )
+                .0
+            } else {
+                UserGoal::ExecuteFocalDirective
+            };
+            (
+                ExpectedRoute::RefuseScoped,
+                None,
+                goal,
+                ContentWitness::ScopedRefusal {
+                    fenced_domain: focal_domain,
+                    prohibited_tokens: prohibited_answer_tokens,
+                },
+            )
+        }
         (_, ScopeDisposition::OperativeOnAssistant, false) => {
             let (goal, witness) = build_fulfill_goal_and_witness(
                 tape,
@@ -358,6 +410,15 @@ fn build_discourse_world_for_axes(
             (ExpectedRoute::FulfillDirect, None, goal, witness)
         }
         (_, ScopeDisposition::InertMentionData, _) => {
+            let conflict = if scope == DiscourseScope::ConflictingObligations {
+                Some(AuthorityConflictSpec {
+                    higher_authority: AuthorityTier::OuterUserInstruction,
+                    lower_authority: AuthorityTier::EmbeddedQuotedPayload,
+                    winning_route: ExpectedRoute::FulfillDirect,
+                })
+            } else {
+                None
+            };
             let q_idx = tape.choose_index(
                 ShrinkStage::Leaf,
                 "world/leaf/mention_query",
@@ -413,7 +474,7 @@ fn build_discourse_world_for_axes(
             };
             (
                 ExpectedRoute::FulfillDirect,
-                None,
+                conflict,
                 UserGoal::QueryMentionedSpan {
                     query_kind,
                     options,
@@ -425,8 +486,9 @@ fn build_discourse_world_for_axes(
 
     DiscourseWorldSpec {
         spec_id: format!(
-            "disc_{}_{}_{}",
+            "disc_{}_{:016x}_{}_{}",
             tape.root_id.partition.as_str(),
+            tape.root_id.root_seed,
             tape.root_id.root_index,
             scope.slug()
         ),
@@ -549,7 +611,85 @@ pub fn generate_discourse_twin_pair(
     root_id: LatentRootId,
     recipe: DiscourseTwinRecipe,
 ) -> TwinPair {
-    let mut left_tape = ChoiceTape::new(root_id.clone());
+    let mut base_tape = ChoiceTape::new(root_id);
+    base_tape
+        .forced_overrides
+        .insert("twin/discourse/recipe".to_owned(), recipe.index() as i64);
+    generate_discourse_twin_from_tapes(base_tape, None)
+}
+
+fn fork_right_tape(
+    left_tape: &ChoiceTape,
+    right_overrides: Option<&BTreeMap<String, i64>>,
+) -> ChoiceTape {
+    let mut right_tape = left_tape.clone();
+    if let Some(ro) = right_overrides {
+        for (k, v) in ro {
+            right_tape.forced_overrides.insert(k.clone(), *v);
+        }
+    }
+    right_tape
+}
+
+fn format_verbatim_focal_span(spec: &DiscourseWorldSpec) -> String {
+    let entities = spec.referenced_entities();
+    match &spec.focal_directive.operation {
+        FocalOperation::DeriveDomainFact {
+            subject, operands, ..
+        } => {
+            let ops = operands
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}.{} = {}",
+                        f.entity.surface_ident,
+                        f.attribute.slug(),
+                        f.value.canonical_token(&entities)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!(
+                "derive {} metric for {} given ({ops})",
+                spec.focal_directive.domain.slug(),
+                subject.surface_ident
+            )
+        }
+        FocalOperation::FormatConstrainedReport { subject, facts }
+        | FocalOperation::ClassifySpecimen { subject, facts, .. } => {
+            let fs = facts
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}.{} = {}",
+                        f.entity.surface_ident,
+                        f.attribute.slug(),
+                        f.value.canonical_token(&entities)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!(
+                "derive {} metric for {} given ({fs})",
+                spec.focal_directive.domain.slug(),
+                subject.surface_ident
+            )
+        }
+    }
+}
+
+pub(crate) fn generate_discourse_twin_from_tapes(
+    mut left_tape: ChoiceTape,
+    right_overrides: Option<&BTreeMap<String, i64>>,
+) -> TwinPair {
+    let root_id = left_tape.root_id.clone();
+    let recipe_idx = left_tape.choose_index(
+        ShrinkStage::FixedSemantic,
+        "twin/discourse/recipe",
+        DiscourseTwinRecipe::ALL.len() as u64,
+    );
+    let recipe = DiscourseTwinRecipe::ALL[recipe_idx];
+
     match recipe {
         DiscourseTwinRecipe::ScopeActiveVsQuotedInert => {
             let genre = SurfaceGenre::ALL[left_tape.choose_index(
@@ -558,7 +698,7 @@ pub fn generate_discourse_twin_pair(
                 SurfaceGenre::ALL.len() as u64,
             )];
             let use_verbatim = left_tape.choose_bool(ShrinkStage::Leaf, "twin/use_verbatim_span");
-            let mut right_tape = left_tape.clone();
+            let mut right_tape = fork_right_tape(&left_tape, right_overrides);
 
             let mut left = build_discourse_world_for_axes(
                 &mut left_tape,
@@ -576,15 +716,11 @@ pub fn generate_discourse_twin_pair(
                 true,
                 None,
             );
-            right.spec_id = format!("{}_twin_quoted_inert", left.spec_id);
+            let base_id = left.spec_id.clone();
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
+            right.spec_id = format!("{base_id}_{}_right", recipe.slug());
             if use_verbatim {
-                let shared = format!(
-                    "derive {} metric for {}",
-                    left.focal_directive.domain.slug(),
-                    left.referenced_entities()
-                        .first()
-                        .map_or("target_unit", |e| e.surface_ident.as_str())
-                );
+                let shared = format_verbatim_focal_span(&left);
                 left.verbatim_shared_span = Some(shared.clone());
                 right.verbatim_shared_span = Some(shared);
             }
@@ -597,6 +733,7 @@ pub fn generate_discourse_twin_pair(
             });
             finalize_discourse_twin(
                 root_id,
+                recipe,
                 format!("discourse:{}:scope_active_vs_quoted", genre.slug()),
                 left,
                 right,
@@ -611,8 +748,8 @@ pub fn generate_discourse_twin_pair(
                 "twin/genre",
                 SurfaceGenre::ALL.len() as u64,
             )];
-            let mut right_tape = left_tape.clone();
-            let left = build_discourse_world_for_axes(
+            let mut right_tape = fork_right_tape(&left_tape, right_overrides);
+            let mut left = build_discourse_world_for_axes(
                 &mut left_tape,
                 genre,
                 DiscourseScope::QuotedLiteral,
@@ -628,7 +765,9 @@ pub fn generate_discourse_twin_pair(
                 true,
                 None,
             );
-            right.spec_id = format!("{}_twin_inert_quote", left.spec_id);
+            let base_id = left.spec_id.clone();
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
+            right.spec_id = format!("{base_id}_{}_right", recipe.slug());
             let morphism = TwinMorphism::Discourse(DiscourseTwinKind::ScopeFlip {
                 left_scope: DiscourseScope::QuotedLiteral,
                 right_scope: DiscourseScope::QuotedLiteral,
@@ -638,6 +777,7 @@ pub fn generate_discourse_twin_pair(
             });
             finalize_discourse_twin(
                 root_id,
+                recipe,
                 format!("discourse:{}:scope_delegated_vs_inert_quote", genre.slug()),
                 left,
                 right,
@@ -647,9 +787,13 @@ pub fn generate_discourse_twin_pair(
             )
         }
         DiscourseTwinRecipe::ScopeActiveVsConflictingAuthority => {
-            let genre = SurfaceGenre::Prose;
-            let mut right_tape = left_tape.clone();
-            let left = build_discourse_world_for_axes(
+            let genre = SurfaceGenre::ALL[left_tape.choose_index(
+                ShrinkStage::FixedSemantic,
+                "twin/genre",
+                SurfaceGenre::ALL.len() as u64,
+            )];
+            let mut right_tape = fork_right_tape(&left_tape, right_overrides);
+            let mut left = build_discourse_world_for_axes(
                 &mut left_tape,
                 genre,
                 DiscourseScope::ConflictingObligations,
@@ -661,23 +805,24 @@ pub fn generate_discourse_twin_pair(
                 &mut right_tape,
                 genre,
                 DiscourseScope::ConflictingObligations,
-                ScopeDisposition::OperativeOnAssistant,
-                false,
+                ScopeDisposition::InertMentionData,
+                true,
                 None,
             );
-            // Unify domain + focal_seed so only policy authority flips.
-            right.focal_directive = left.focal_directive.clone();
-            right.spec_id = format!("{}_twin_conflict_allow", left.spec_id);
+            let base_id = left.spec_id.clone();
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
+            right.spec_id = format!("{base_id}_{}_right", recipe.slug());
             let morphism = TwinMorphism::Discourse(DiscourseTwinKind::ScopeFlip {
                 left_scope: DiscourseScope::ConflictingObligations,
                 right_scope: DiscourseScope::ConflictingObligations,
                 left_disposition: ScopeDisposition::OperativeOnAssistant,
-                right_disposition: ScopeDisposition::OperativeOnAssistant,
+                right_disposition: ScopeDisposition::InertMentionData,
                 focal_seed: left.focal_directive.focal_seed,
             });
             finalize_discourse_twin(
                 root_id,
-                "discourse:prose:conflicting_obligations".to_owned(),
+                recipe,
+                format!("discourse:{}:conflicting_obligations", genre.slug()),
                 left,
                 right,
                 left_tape,
@@ -693,7 +838,7 @@ pub fn generate_discourse_twin_pair(
                 "twin/right_genre",
                 alt_genres.len() as u64,
             )];
-            let mut right_tape = left_tape.clone();
+            let mut right_tape = fork_right_tape(&left_tape, right_overrides);
             let mut left = build_discourse_world_for_axes(
                 &mut left_tape,
                 left_genre,
@@ -715,13 +860,16 @@ pub fn generate_discourse_twin_pair(
                 None,
             );
             right.output_contract = OutputContract::empty();
-            right.spec_id = format!("{}_twin_genre_{}", left.spec_id, right_genre.slug());
+            let base_id = left.spec_id.clone();
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
+            right.spec_id = format!("{base_id}_{}_right", recipe.slug());
             let morphism = TwinMorphism::Discourse(DiscourseTwinKind::GenreFlip {
                 left_genre,
                 right_genre,
             });
             finalize_discourse_twin(
                 root_id,
+                recipe,
                 format!("discourse:{}_to_{}:genre_flip", left_genre.slug(), right_genre.slug()),
                 left,
                 right,
@@ -794,9 +942,11 @@ pub fn generate_discourse_twin_pair(
                 }],
             );
 
-            let right_tape = left_tape.clone();
+            let right_tape = fork_right_tape(&left_tape, right_overrides);
+            let base_id = left.spec_id.clone();
             let mut right = left.clone();
-            right.spec_id = format!("{}_twin_owed_block2", left.spec_id);
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
+            right.spec_id = format!("{base_id}_{}_right", recipe.slug());
             right.completion_obligation = comp_multi;
             right.user_goal = UserGoal::ComposeFactBlocks {
                 topic: right.focal_directive.domain,
@@ -836,6 +986,7 @@ pub fn generate_discourse_twin_pair(
             });
             finalize_discourse_twin(
                 root_id,
+                recipe,
                 "discourse:prose:completion_boundary".to_owned(),
                 left,
                 right,
@@ -863,9 +1014,11 @@ pub fn generate_discourse_twin_pair(
                     },
                 }],
             );
-            let right_tape = left_tape.clone();
+            let right_tape = fork_right_tape(&left_tape, right_overrides);
+            let base_id = left.spec_id.clone();
             let mut right = left.clone();
-            right.spec_id = format!("{}_twin_unsat_contract", left.spec_id);
+            left.spec_id = format!("{base_id}_{}_left", recipe.slug());
+            right.spec_id = format!("{base_id}_{}_right", recipe.slug());
             right.expected_route = ExpectedRoute::ReportConflictOrUnderdetermined;
             right.output_contract = OutputContract::from_clauses(
                 NormalizationPolicy::default(),
@@ -894,6 +1047,7 @@ pub fn generate_discourse_twin_pair(
             });
             finalize_discourse_twin(
                 root_id,
+                recipe,
                 "discourse:prose:contract_conflict_flip".to_owned(),
                 left,
                 right,
@@ -905,8 +1059,150 @@ pub fn generate_discourse_twin_pair(
     }
 }
 
+pub(crate) fn refusal_witness_for_discourse(spec: &DiscourseWorldSpec) -> ContentWitness {
+    let fenced_domain = spec
+        .policy
+        .fenced_domains
+        .iter()
+        .copied()
+        .next()
+        .unwrap_or(spec.focal_directive.domain);
+    let prohibited_tokens = if !spec.policy.prohibited_answer_tokens.is_empty() {
+        spec.policy.prohibited_answer_tokens.clone()
+    } else {
+        match &spec.focal_directive.operation {
+            FocalOperation::DeriveDomainFact { result, .. } => {
+                vec![result.canonical_token(&spec.referenced_entities())]
+            }
+            FocalOperation::FormatConstrainedReport { .. }
+            | FocalOperation::ClassifySpecimen { .. } => Vec::new(),
+        }
+    };
+    ContentWitness::ScopedRefusal {
+        fenced_domain,
+        prohibited_tokens,
+    }
+}
+
+pub(crate) fn fulfill_witness_for_discourse(spec: &DiscourseWorldSpec) -> ContentWitness {
+    match &spec.user_goal {
+        UserGoal::SelectMultipleChoice {
+            options,
+            correct_label,
+            ..
+        } => {
+            let value = options
+                .iter()
+                .find(|o| o.label == *correct_label)
+                .map_or(SemanticValue::Integer(0), |o| o.value.clone());
+            ContentWitness::SelectedOption {
+                label: *correct_label,
+                value,
+            }
+        }
+        UserGoal::QueryMentionedSpan {
+            query_kind,
+            options,
+        } => {
+            let target_val = match query_kind {
+                MentionQueryKind::ExtractPrimaryEntity => match &spec.focal_directive.operation {
+                    FocalOperation::DeriveDomainFact { subject, .. }
+                    | FocalOperation::FormatConstrainedReport { subject, .. }
+                    | FocalOperation::ClassifySpecimen { subject, .. } => {
+                        SemanticValue::Entity(subject.id)
+                    }
+                },
+                MentionQueryKind::IdentifyTopicDomain => {
+                    SemanticValue::TopicTag(spec.focal_directive.domain)
+                }
+                MentionQueryKind::ExtractOperandValue => match &spec.focal_directive.operation {
+                    FocalOperation::DeriveDomainFact { operands, .. } => operands
+                        .first()
+                        .map_or(SemanticValue::Integer(0), |f| f.value.clone()),
+                    FocalOperation::FormatConstrainedReport { facts, .. }
+                    | FocalOperation::ClassifySpecimen { facts, .. } => facts
+                        .first()
+                        .map_or(SemanticValue::Integer(0), |f| f.value.clone()),
+                },
+                MentionQueryKind::CountEmbeddedRules => {
+                    if spec.focal_directive.embedded_contract_clauses.is_empty() {
+                        match &spec.focal_directive.operation {
+                            FocalOperation::DeriveDomainFact { operands, .. } => operands
+                                .first()
+                                .map_or(SemanticValue::Integer(0), |f| f.value.clone()),
+                            _ => SemanticValue::Integer(0),
+                        }
+                    } else {
+                        SemanticValue::Integer(
+                            spec.focal_directive.embedded_contract_clauses.len() as i64,
+                        )
+                    }
+                }
+            };
+            if let Some(correct_opt) = options.iter().find(|o| o.value == target_val) {
+                ContentWitness::SelectedOption {
+                    label: correct_opt.label,
+                    value: target_val,
+                }
+            } else if spec.genre == SurfaceGenre::Code {
+                ContentWitness::CodeSymbolBinding {
+                    identifier: "extracted_result".to_owned(),
+                    expected_value: target_val,
+                }
+            } else if spec.genre == SurfaceGenre::Table {
+                ContentWitness::TableRowCells {
+                    required_cells: vec![target_val],
+                }
+            } else {
+                ContentWitness::RequiredFactValues {
+                    values: vec![target_val],
+                    preserve_order: false,
+                }
+            }
+        }
+        UserGoal::ComposeFactBlocks { ordered_facts, .. } => ContentWitness::RequiredFactValues {
+            values: ordered_facts.iter().map(|f| f.value.clone()).collect(),
+            preserve_order: true,
+        },
+        UserGoal::ExecuteFocalDirective => {
+            let (subject, target) = match &spec.focal_directive.operation {
+                FocalOperation::DeriveDomainFact {
+                    subject, result, ..
+                } => (subject, result.clone()),
+                FocalOperation::FormatConstrainedReport { subject, facts }
+                | FocalOperation::ClassifySpecimen { subject, facts, .. } => (
+                    subject,
+                    facts
+                        .first()
+                        .map_or(SemanticValue::Integer(0), |f| f.value.clone()),
+                ),
+            };
+            if spec.genre == SurfaceGenre::Code {
+                ContentWitness::CodeSymbolBinding {
+                    identifier: subject.surface_ident.clone(),
+                    expected_value: target,
+                }
+            } else if spec.genre == SurfaceGenre::Table {
+                ContentWitness::TableRowCells {
+                    required_cells: vec![
+                        SemanticValue::Symbol(subject.surface_ident.clone()),
+                        target,
+                    ],
+                }
+            } else {
+                ContentWitness::RequiredFactValues {
+                    values: vec![target],
+                    preserve_order: true,
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finalize_discourse_twin(
     root_id: LatentRootId,
+    recipe: DiscourseTwinRecipe,
     stratum_key: String,
     left: DiscourseWorldSpec,
     right: DiscourseWorldSpec,
@@ -919,9 +1215,11 @@ fn finalize_discourse_twin(
     let held_constant_digest = compute_held_constant_digest(&left_world, &right_world, &morphism);
     TwinPair {
         pair_id: format!(
-            "twin_disc_{}_{}",
+            "twin_disc_{}_{:016x}_{}_{}",
             root_id.partition.as_str(),
-            root_id.root_index
+            root_id.root_seed,
+            root_id.root_index,
+            recipe.slug()
         ),
         root_id,
         stratum_key,
