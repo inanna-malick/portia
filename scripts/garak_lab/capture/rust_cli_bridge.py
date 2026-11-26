@@ -1,27 +1,14 @@
 """Rust `portia-cli` binary resolver, rejection error type, split role table, and static `MountedCartridgeSession` mounting."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn as nn
 
-from worker_common.checkpoint import newest_rust_source_mtime, resolve_portia_cli_binary
+from worker_common.checkpoint import resolve_portia_cli_binary as ensure_portia_cli_binary
 from .boundary_specs import MlpProjTriple, MountedCartridgeSession
 from .epistemic_readout import get_layers_and_head
-
-_PORTIA_CLI_BINARY: Path | None = None
-
-
-def ensure_portia_cli_binary() -> Path:
-    global _PORTIA_CLI_BINARY
-    if _PORTIA_CLI_BINARY is not None and _PORTIA_CLI_BINARY.is_file():
-        return _PORTIA_CLI_BINARY
-    repo_root = Path(__file__).resolve().parents[3]
-    binary = resolve_portia_cli_binary(repo_root=repo_root, rebuild_if_stale=True)
-    _PORTIA_CLI_BINARY = binary
-    return binary
 
 
 class GarakCompileRejectedError(RuntimeError):

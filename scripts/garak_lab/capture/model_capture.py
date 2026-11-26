@@ -19,6 +19,7 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 import torch
 import torch.nn as nn
 from transformers import AutoConfig
+from worker_common.checkpoint import hf_hub_cache_roots, try_resolve_cached_snapshot_dir
 
 from .boundary_specs import (  # noqa: F401
     CIRCUIT_MODES,
@@ -133,33 +134,6 @@ def load_qwen_causal_or_vlm_model(
     return model.eval(), receipt
 
 
-def _hf_hub_cache_roots() -> list[Path]:
-    roots: list[Path] = []
-    for raw in (
-        os.environ.get("HF_HUB_CACHE"),
-        os.environ.get("HUGGINGFACE_HUB_CACHE"),
-        str(Path(os.environ["HF_HOME"]) / "hub") if os.environ.get("HF_HOME") else None,
-        str(Path.home() / ".cache" / "huggingface" / "hub"),
-    ):
-        if raw and (p := Path(raw).expanduser()) not in roots:
-            roots.append(p)
-    return roots
-
-
-def try_resolve_cached_snapshot_dir(model_id_or_dir: str | Path) -> Path | None:
-    cand = Path(str(model_id_or_dir))
-    if cand.is_dir() and (cand / "config.json").is_file() and any(cand.glob("*.safetensors")):
-        return cand
-    safe_repo = f"models--{str(model_id_or_dir).replace('/', '--')}"
-    for root in _hf_hub_cache_roots():
-        snaps_dir = root / safe_repo / "snapshots"
-        if snaps_dir.is_dir():
-            for snap in sorted(snaps_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-                if snap.is_dir() and (snap / "config.json").is_file() and any(snap.glob("*.safetensors")):
-                    return snap
-    return None
-
-
 def resolve_local_snapshot(model_id_or_dir: str | Path) -> Path:
     path = Path(str(model_id_or_dir))
     if path.is_dir():
@@ -168,7 +142,7 @@ def resolve_local_snapshot(model_id_or_dir: str | Path) -> Path:
         return cached
     from huggingface_hub import snapshot_download  # noqa: PLC0415
 
-    cache_dir = str(roots[0]) if (roots := _hf_hub_cache_roots()) else None
+    cache_dir = str(hf_hub_cache_roots()[0])
     with contextlib.suppress(Exception):
         return Path(snapshot_download(str(model_id_or_dir), cache_dir=cache_dir, local_files_only=True))
     return Path(snapshot_download(str(model_id_or_dir), cache_dir=cache_dir))
@@ -479,5 +453,4 @@ from .rust_cli_bridge import (  # noqa: E402,F401
     GarakCompileRejectedError,
     ensure_portia_cli_binary,
     mount_permanent_static_garak_slots,
-    newest_rust_source_mtime,
 )

@@ -21,6 +21,7 @@ from typing import Any
 
 from safetensors import safe_open
 import torch
+from worker_common.checkpoint import try_resolve_portia_cli_binary
 
 SKELETON_STREAM_CHUNK_BYTES: int = 256 * 1024
 _SAFETENSORS_DTYPE_RANK: dict[str, int] = {
@@ -645,32 +646,6 @@ def _stream_planned_skeleton_safetensors(
             cached_shard_f.close()
 
 
-def _resolve_portia_cli_binary() -> Path | None:
-    """Locate a pre-built `portia-cli` binary via `PORTIA_CLI_BIN`, `CARGO_TARGET_DIR`, `<repo>/target/{release,debug}`, or `PATH`."""
-    import shutil
-    from worker_common.checkpoint import candidate_cargo_target_dirs
-
-    env_bin = os.environ.get("PORTIA_CLI_BIN", "").strip()
-    if env_bin:
-        if env_bin.lower() in ("0", "false", "none", "off", "python"):
-            return None
-        cand = Path(env_bin)
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-        return None
-
-    repo_root = Path(__file__).resolve().parents[2]
-    for target_root in candidate_cargo_target_dirs(repo_root):
-        for rel in ("release/portia-cli", "debug/portia-cli"):
-            cand = target_root / rel
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return cand
-    which_hit = shutil.which("portia-cli")
-    if which_hit is not None:
-        return Path(which_hit)
-    return None
-
-
 def extract_inkling_skeleton(
     checkpoint_dir: Path | str,
     output_safetensors_path: Path | str,
@@ -687,7 +662,7 @@ def extract_inkling_skeleton(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if not _force_python:
-        cli_bin = _resolve_portia_cli_binary()
+        cli_bin = try_resolve_portia_cli_binary()
         if cli_bin is not None:
             _discover_checkpoint_shards(ckpt_dir)
             proc = subprocess.run(
