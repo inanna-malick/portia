@@ -1739,6 +1739,7 @@ pub fn run_wsm_harvest_with_worker(
         },
         target_layer: Some(inspect_layer),
         target_readout_vector: readout,
+        write_scale: 0.25,
         rmsnorm_convention: Some(topo.rmsnorm_convention),
         ..Default::default()
     };

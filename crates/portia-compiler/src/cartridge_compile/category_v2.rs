@@ -1297,7 +1297,7 @@ pub fn compile_category_v2_bundle(
             off_mat.as_ref(),
             ob_guard_mat.as_ref(),
             &cond_dir,
-            ob.write_scale,
+            if ob.write_scale > 0.0 { ob.write_scale } else { default_write_scale() },
             req_zero,
             q_prot.as_ref(),
         )?;
