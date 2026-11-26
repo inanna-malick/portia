@@ -111,12 +111,15 @@ impl LoweredCircuitPlan {
     }
 }
 
+/// Row-major `f64` matrices keyed by tensor name hydrated from an activation `.safetensors` sidecar.
+pub type SidecarRowMatrices = BTreeMap<String, Vec<Vec<f64>>>;
+
 /// Open `sidecar_path` once (`single-FD`), compute raw `.safetensors` SHA-256 and logical f64
 /// content SHA-256, and verify against optional expected digests (`R2-23`).
 pub fn bind_and_verify_activation_sidecar(
     _sidecar_path: &Path,
     _expected_raw_sha256: Option<&str>,
     _expected_logical_sha256: Option<&str>,
-) -> Result<(SidecarBindingReceipt, BTreeMap<String, Vec<Vec<f64>>>), V2CompilerError> {
+) -> Result<(SidecarBindingReceipt, SidecarRowMatrices), V2CompilerError> {
     todo!("Brick 2B1: single-FD R2-23 sidecar binding & verification")
 }
