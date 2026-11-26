@@ -127,6 +127,7 @@ pub(super) fn sample_cli_garak_spec(d: usize) -> GarakCompileInputSpec {
             anti_no_up_top: vec![vec![0.0; d]; 2],
             anti_act_gate_top: vec![vec![0.0; d]; 2],
             anti_act_up_top: vec![vec![0.0; d]; 2],
+            rmsnorm_convention: portia_core::RmsNormWeightConvention::default(),
         },
         max_bg_rss_leakage: 0.25,
         candidate_index: Some(0),

@@ -333,6 +333,7 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         activations_safetensors: None,
+        activations_safetensors_sha256: None,
         activations,
         residuals: Some(residuals),
         obligations: Some(vec![
@@ -380,6 +381,7 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
             deltanet_layer_weights: BTreeMap::new(),
             named_token_unembeddings,
             downstream_mlp_anti_echo: None,
+            rmsnorm_convention: portia_core::RmsNormWeightConvention::default(),
         }),
         background_activations: Some(BackgroundActivationsSpec::ByLayer(background_activations)),
         allow_synthetic_fixture_targets: false,
