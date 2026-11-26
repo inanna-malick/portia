@@ -320,35 +320,29 @@ def compute_global_gqa_source_span_and_receptor_lens(
 
     span_names = ["GoalClause", "PrevEdits(CW-2)", "LiveTraceback", "SinkProj"]
     if "global_gqa_span_attn" in bundle.tensors:
-        attn_spans_available = True
-        attn_spans_status = "ok"
-        # [8, H, T, 4]
-        g_span = bundle.tensors["global_gqa_span_attn"].float().cpu().numpy()
-        n_gv, n_heads, _, _ = g_span.shape
-        at_focus = g_span[:, :, focus_col, :] if n_toks > 0 else np.zeros((n_gv, n_heads, 4), dtype=np.float32)
-        # Weight each Global visit's span distribution by signed attention DLA magnitude (or unit weight if 0)
-        dla_src_rows: list[np.ndarray] = []
-        row_labels: list[str] = []
-        for gv_i, gv_step in enumerate(GLOBAL_GQA_VISITS[:n_gv]):
-            v_dla = float(dla_attn[step_to_row[gv_step], focus_col]) if (gv_step in step_to_row and n_toks > 0) else 1.0
+        spans = bundle.tensors["global_gqa_span_attn"].float()
+        observed = bundle.tensors.get("global_gqa_span_observed")
+        if observed is not None:
+            spans = spans.masked_fill(~observed, float("nan"))
+        focus = spans[:, :, focus_col, :].cpu().numpy()
+        head_rows = []
+        row_labels = []
+        for gv_i, gv_step in enumerate(GLOBAL_GQA_VISITS[:focus.shape[0]]):
+            v_dla = float(dla_attn[step_to_row[gv_step], focus_col]) if gv_step in step_to_row else 1.0
             scale = abs(v_dla) if abs(v_dla) > 1e-5 else 1.0
-            for h_i in range(n_heads):
-                # Positive on Goal/Traceback, signed contrast against CW-2 Copy-Head overwrite:
-                probs_4 = at_focus[gv_i, h_i]
-                signed_4 = np.array(
-                    [
-                        probs_4[0] * scale,
-                        -probs_4[1] * scale,
-                        probs_4[2] * scale,
-                        -0.5 * probs_4[3] * scale,
-                    ],
-                    dtype=np.float32,
-                )
-                dla_src_rows.append(signed_4)
-                coord_str = visit_step_to_coord(gv_step).to_canonical_wire_key()
-                row_labels.append(f"v{gv_step:02d}({coord_str}).H{h_i:02d}")
-        head_span_grid = np.stack(dla_src_rows, axis=0) if dla_src_rows else np.zeros((1, 4), dtype=np.float32)
-        cw2_minus_goal_by_visit = (g_span[:, :, focus_col, 1] - g_span[:, :, focus_col, 0]).mean(axis=1) if n_toks > 0 else np.zeros((n_gv,), dtype=np.float32)
+            for head, masses in enumerate(focus[gv_i]):
+                if not np.isfinite(masses).any():
+                    continue
+                head_rows.append(masses * np.array([scale, -scale, scale, -0.5 * scale]))
+                # Legacy gym captures store aggregate goal mass under head zero.
+                aggregate = (head == 0 and np.isfinite(masses[0]) and not np.isfinite(masses[1:]).any()
+                             and not np.isfinite(focus[gv_i, 1:]).any())
+                label = "goal span" if aggregate else f"H{head:02d}"
+                row_labels.append(f"v{gv_step:02d}({visit_step_to_coord(gv_step).to_canonical_wire_key()}).{label}")
+        attn_spans_available = bool(head_rows)
+        attn_spans_status = "ok" if head_rows else "attention spans unavailable"
+        head_span_grid = np.stack(head_rows) if head_rows else np.full((1, 4), np.nan)
+        cw2_minus_goal_by_visit = (spans[:, :, focus_col, 1] - spans[:, :, focus_col, 0]).nanmean(dim=1).cpu().numpy()
     else:
         # Never synthesize 1/3, 2/3 positional span splits when `attn_spans` was not recorded:
         attn_spans_available = False
@@ -456,9 +450,22 @@ def compute_block_attn_res_and_sink_lens(bundle: Visit48SidecarBundle) -> dict[s
     import torch
 
     block_alpha = bundle.tensors["block_alpha"].float().cpu().numpy()
-    l23_attn = bundle.tensors["l23_clause_attn"].float().cpu().numpy()
-    sink_mass_by_head_tok = l23_attn[:, :, -1]
-    token_to_token_mean = l23_attn[:, :, :-1].mean(axis=0)
+    token_to_token_mean = None
+    sink_mass_by_head_tok = None
+    span_mean = None
+    if "l23_clause_attn" in bundle.tensors:
+        l23_attn = bundle.tensors["l23_clause_attn"].float().cpu().numpy()
+        sink_mass_by_head_tok = l23_attn[:, :, -1]
+        token_to_token_mean = l23_attn[:, :, :-1].mean(axis=0)
+    if "global_gqa_span_attn" in bundle.tensors:
+        spans = bundle.tensors["global_gqa_span_attn"][-1].float()
+        observed = bundle.tensors.get("global_gqa_span_observed")
+        if observed is not None:
+            spans = spans.masked_fill(~observed[-1], float("nan"))
+        if torch.isfinite(spans).any():
+            span_mean = spans.nanmean(dim=0).cpu().numpy()
+        if sink_mass_by_head_tok is None and torch.isfinite(spans[:, :, 3]).any():
+            sink_mass_by_head_tok = spans[:, :, 3].cpu().numpy()
 
     hidden = bundle.tensors["hidden_48"].float()
     step_to_row = {s: i for i, s in enumerate(bundle.visit_steps)}
@@ -487,6 +494,7 @@ def compute_block_attn_res_and_sink_lens(bundle: Visit48SidecarBundle) -> dict[s
         "outlier_rms_by_visit": outlier_rms_by_visit,
         "l23_sink_by_head_token": sink_mass_by_head_tok,
         "l23_token_attn_mean": token_to_token_mean,
+        "l23_span_mean": span_mean,
         "v41_recurrence_matrix": v41_rec["recurrence"],
         "v41_max_lag4_cos": v41_rec["max_lag4_cos"],
     }

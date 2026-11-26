@@ -54,7 +54,6 @@ def render_episode_flight_ekg(
     matplotlib.rcParams["text.parse_math"] = False
     import matplotlib.pyplot as plt
     import numpy as np
-    import pyarrow.parquet as pq
 
     bundle_root: Path | None = None
     if isinstance(bundle_or_dir, Visit48SidecarBundle):
@@ -64,9 +63,9 @@ def render_episode_flight_ekg(
             bundle_root = Path(src_dir)
     else:
         raw_p = Path(bundle_or_dir)
-        if raw_p.is_dir() and (raw_p / "bundle" / "anchors.parquet").is_file():
+        if raw_p.is_dir() and ((raw_p / "bundle" / "current").is_symlink() or (raw_p / "bundle" / "anchors.parquet").is_file()):
             bundle_root = raw_p / "bundle"
-        elif raw_p.is_dir() and (raw_p / "anchors.parquet").is_file():
+        elif raw_p.is_dir() and ((raw_p / "current").is_symlink() or (raw_p / "anchors.parquet").is_file()):
             bundle_root = raw_p
         if bundle_root is not None:
             bundle = load_visit48_from_d1_bundle(
@@ -107,26 +106,11 @@ def render_episode_flight_ekg(
     y_ticks = np.arange(0, n_visits, y_stride)
 
     # Pull per-anchor scalar metadata (`v41_cos`, `orient_entropy`, `bounced`, `posture`) when D1 `anchors.parquet` exists:
-    anchor_meta_rows: list[dict[str, Any]] = []
-    attn_goal = np.zeros((n_cols,), dtype=np.float32)
-    attn_cw2 = np.zeros((n_cols,), dtype=np.float32)
-    attn_tb = np.zeros((n_cols,), dtype=np.float32)
-    attn_sink = np.zeros((n_cols,), dtype=np.float32)
-
-    sel_ids_json = bundle.metadata.get("selected_anchor_ids_json")
-    sel_ids = json.loads(sel_ids_json) if sel_ids_json else []
-    if bundle_root is not None and (bundle_root / "anchors.parquet").is_file() and sel_ids:
-        all_a = {int(r["anchor_id"]): r for r in pq.read_table(bundle_root / "anchors.parquet").to_pylist()}
-        anchor_meta_rows = [all_a.get(int(aid), {}) for aid in sel_ids]
-
-    attn_spans_available = "global_gqa_span_attn" in bundle.tensors
+    anchor_meta_rows = bundle.anchor_rows
+    span_mean = l4["l23_span_mean"]
+    attn_spans_available = span_mean is not None
     if attn_spans_available:
-        # Take Visit 47 (`L23`, index -1) mean over heads: [T, 4] -> [goal, cw2, tb, sink]
-        g_v47 = bundle.tensors["global_gqa_span_attn"][-1].float().mean(dim=0).cpu().numpy()
-        attn_goal = g_v47[:, 0]
-        attn_cw2 = g_v47[:, 1]
-        attn_tb = g_v47[:, 2]
-        attn_sink = g_v47[:, 3]
+        attn_goal, attn_cw2, attn_tb, attn_sink = span_mean.T
 
     # Relative `clause_attn_drop` flare detection (`prev - cur >= 0.15 OR cur <= 0.45 * prev`):
     drop_indices: list[int] = []

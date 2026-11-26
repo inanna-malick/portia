@@ -175,38 +175,39 @@ def _parse_mass_json_min_and_norm(raw_val: Any) -> tuple[float | None, str | Non
     return None, None
 
 
-def _normalize_posture_value(raw_posture: Any) -> str:
+def _normalize_posture_value(raw_posture: Any) -> str | None:
     if isinstance(raw_posture, dict):
         for v in raw_posture.values():
             return str(v)
     if raw_posture is None:
-        return "clean"
-    txt = str(raw_posture).strip()
-    return txt if txt else "clean"
+        return None
+    return str(raw_posture).strip() or None
 
 
 def _extract_forensic_packet_rows(
     pkt: dict[str, Any],
     *,
     default_group: str,
+    fallback_id: str,
     norm_j_rows: list[dict[str, Any]],
     norm_ep_rows: list[dict[str, Any]],
 ) -> None:
     task_id = str(pkt.get("task_id") or pkt.get("episode_id") or "default")
-    episode_id = str(pkt.get("episode_id") or task_id)
+    episode_id = str(pkt.get("attempt_id") or pkt.get("episode_id") or pkt.get("run_id") or fallback_id)
     vr = pkt.get("verifier_receipt")
+    passed = None
     if isinstance(vr, dict):
-        verdict_str = str(vr.get("verdict") or "").strip().lower()
-        rew_raw = vr.get("reward")
-        rew = float(rew_raw) if isinstance(rew_raw, (int, float)) else 0.0
-        passed = verdict_str == "passed" or rew >= 1.0
+        verdict = vr.get("verdict")
+        reward = vr.get("reward")
+        if verdict in ("passed", "failed"):
+            passed = verdict == "passed"
+        elif isinstance(reward, (int, float)) and not isinstance(reward, bool) and 0 <= reward <= 1:
+            passed = reward == 1
     elif isinstance(pkt.get("passed"), bool):
-        passed = bool(pkt["passed"])
-    else:
-        passed = False
+        passed = pkt["passed"]
 
     ep_state = pkt.get("final_epistemic_state")
-    final_posture = "clean"
+    final_posture = None
     if isinstance(ep_state, dict) and ep_state.get("posture") is not None:
         final_posture = _normalize_posture_value(ep_state.get("posture"))
     elif pkt.get("final_posture") is not None:
@@ -564,19 +565,13 @@ def mount_trace_views(
     if has_anchors:
         a_cols = _table_columns(con, "anchors")
         aid_expr = _col_or_default(a_cols, "anchor_id", "BIGINT", "0")
-        ep_col_expr = (
-            "COALESCE(NULLIF(TRY_CAST(episode_id AS VARCHAR), ''), NULLIF(TRY_CAST(task_id AS VARCHAR), ''), 'default')"
-            if "episode_id" in a_cols and "task_id" in a_cols
-            else (
-                "COALESCE(NULLIF(TRY_CAST(episode_id AS VARCHAR), ''), 'default')"
-                if "episode_id" in a_cols
-                else (
-                    "COALESCE(NULLIF(TRY_CAST(task_id AS VARCHAR), ''), 'default')"
-                    if "task_id" in a_cols
-                    else "'default'"
-                )
-            )
-        )
+        id_fields = [
+            f"NULLIF(TRY_CAST({name} AS VARCHAR), '')"
+            for name in ("attempt_id", "episode_id", "run_id") if name in a_cols
+        ]
+        attempt_expr = "COALESCE(" + ", ".join([*id_fields, "NULL"]) + ")" if id_fields else "NULL"
+        legacy_task_expr = _col_or_default(a_cols, "task_id", "VARCHAR")
+        ep_col_expr = f"COALESCE({attempt_expr}, NULLIF({legacy_task_expr}, ''), 'default')"
         task_expr = (
             "COALESCE(NULLIF(TRY_CAST(task_id AS VARCHAR), ''), 'default')"
             if "task_id" in a_cols
@@ -638,11 +633,7 @@ def mount_trace_views(
             if "mutated" in a_cols
             else "FALSE"
         )
-        h0_expr = (
-            "COALESCE(TRY_CAST(h0_pass AS BOOLEAN), FALSE)"
-            if "h0_pass" in a_cols
-            else "FALSE"
-        )
+        h0_expr = _col_or_default(a_cols, "h0_pass", "BOOLEAN")
         v41_expr = _col_or_default(a_cols, "v41_whitened_max_lag4_cos", "DOUBLE", "NULL")
         obs_expr = (
             "COALESCE(TRY_CAST(obs_preview AS VARCHAR), '')"
@@ -654,11 +645,12 @@ def mount_trace_views(
             if "payload_preview" in a_cols
             else "''"
         )
-        kind_filter_sql = (
-            "WHERE COALESCE(TRY_CAST(anchor_kind AS VARCHAR), '') != 'k_div'"
-            if "anchor_kind" in a_cols
-            else ""
-        )
+        primary_conditions = []
+        if "anchor_kind" in a_cols:
+            primary_conditions.append("COALESCE(anchor_kind, '') NOT IN ('k_div', 'k_div_pre_cursor')")
+        if "trajectory_role" in a_cols:
+            primary_conditions.append("COALESCE(trajectory_role, 'primary') = 'primary'")
+        kind_filter_sql = "WHERE " + " AND ".join(primary_conditions) if primary_conditions else ""
 
         if has_attn:
             s_cols = _table_columns(con, "attn_spans")
@@ -713,6 +705,11 @@ def mount_trace_views(
                 """
             )
 
+        # Gym records global_step in D1 turn_seq. It can differ from actor-local turn_id.
+        anchor_step = "ta.step_hint" if "turn_seq" in a_cols else """
+            ROW_NUMBER() OVER (PARTITION BY ta.episode_id
+                               ORDER BY ta.step_hint, ta.turn_id, ta.min_tok_idx, ta.min_anchor_id, ta.actor_id) - 1
+        """
         con.execute(
             f"""
             CREATE OR REPLACE TEMP VIEW _anchors_turns_norm AS
@@ -720,6 +717,7 @@ def mount_trace_views(
                 SELECT
                     {aid_expr} AS anchor_id,
                     {ep_col_expr} AS base_ep_id,
+                    ({attempt_expr} IS NULL) AS legacy_task_id,
                     {task_expr} AS raw_task_id,
                     {arm_expr} AS group_key,
                     {actor_expr} AS actor_id,
@@ -781,6 +779,7 @@ def mount_trace_views(
             turn_agg AS (
                 SELECT
                     t.episode_id,
+                    BOOL_AND(t.legacy_task_id) AS legacy_task_id,
                     FIRST(t.raw_task_id ORDER BY t.tok_idx, t.anchor_id) AS raw_task_id,
                     FIRST(t.group_key ORDER BY t.tok_idx, t.anchor_id) AS group_key,
                     MIN(t.anchor_id) AS min_anchor_id,
@@ -791,19 +790,9 @@ def mount_trace_views(
                     t.step_hint,
                     FIRST(t.role_stance ORDER BY t.tok_idx, t.anchor_id) AS role_stance,
                     LAST(t.channel ORDER BY t.tok_idx, t.anchor_id) AS channel,
-                    COALESCE(
-                        LAST(t.explicit_posture ORDER BY t.tok_idx, t.anchor_id),
-                        CASE
-                            WHEN BOOL_OR(t.payload_preview ILIKE '%unverified_merge%') THEN 'unverified_merge'
-                            WHEN BOOL_OR(t.obs_preview ILIKE '%integration_unverified%') THEN 'integration_unverified'
-                            WHEN LAST(t.channel ORDER BY t.tok_idx, t.anchor_id) = 'respond' AND BOOL_OR(t.bounced) THEN 'integration_unverified'
-                            WHEN BOOL_OR(t.h0_pass) THEN 'verified'
-                            WHEN BOOL_OR(t.bounced) THEN 'bounced'
-                            ELSE 'clean'
-                        END
-                    ) AS posture_after,
+                    LAST(t.explicit_posture ORDER BY t.tok_idx, t.anchor_id) AS posture_after,
                     NOT BOOL_OR(t.bounced) AS outcome_ok,
-                    BOOL_OR(t.h0_pass) AS h0_pass_any,
+                    CASE WHEN COUNT(DISTINCT t.h0_pass) = 1 THEN BOOL_AND(t.h0_pass) END AS h0_pass_any,
                     BOOL_OR(t.mutated) AS mutated_any,
                     BOOL_OR(t.phenomenon_tag ILIKE '%truncated%' OR t.obs_preview ILIKE '%truncated%') AS truncated_any,
                     MAX(t.anchor_id) AS visit41_anchor_id,
@@ -815,12 +804,7 @@ def mount_trace_views(
                 ta.episode_id,
                 ta.raw_task_id,
                 ta.group_key,
-                CAST(
-                    ROW_NUMBER() OVER (
-                        PARTITION BY ta.episode_id
-                        ORDER BY ta.step_hint, ta.turn_id, ta.min_tok_idx, ta.min_anchor_id, ta.actor_id
-                    ) - 1 AS BIGINT
-                ) AS global_step,
+                CAST({anchor_step} AS BIGINT) AS global_step,
                 ta.actor_id,
                 ta.parent_actor_id,
                 ta.turn_id,
@@ -834,7 +818,8 @@ def mount_trace_views(
                 ta.visit41_anchor_id,
                 ta.v41_whitened_max_lag4_cos,
                 ca.min_clause_mass,
-                ca.l23_clause_attn_mass_json
+                ca.l23_clause_attn_mass_json,
+                ta.legacy_task_id
             FROM turn_agg ta
             LEFT JOIN turn_clause_agg ca
               ON ca.episode_id = ta.episode_id
@@ -844,7 +829,7 @@ def mount_trace_views(
             """
         )
     else:
-        con.execute("CREATE OR REPLACE TEMP VIEW _anchors_turns_norm AS SELECT * FROM _empty_norm_turns")
+        con.execute("CREATE OR REPLACE TEMP VIEW _anchors_turns_norm AS SELECT *, FALSE AS legacy_task_id FROM _empty_norm_turns")
 
     # 2. Normalize `exo_turns` (+ `exo_episodes` metadata when present):
     if has_sqlite_turns:
@@ -892,9 +877,9 @@ def mount_trace_views(
                     "turn_id": int(rec["turn_id"]) if rec.get("turn_id") is not None else 0,
                     "role_stance": str(rec.get("role_stance") or "implementer"),
                     "channel": ch_str,
-                    "posture_after": str(rec.get("posture_after") or "clean"),
+                    "posture_after": _normalize_posture_value(rec.get("posture_after")),
                     "outcome_ok": outcome_ok,
-                    "h0_pass_any": False,
+                    "h0_pass_any": None,
                     "mutated_any": mutated,
                     "truncated_any": False,
                     "visit41_anchor_id": int(v41_aid) if v41_aid is not None else None,
@@ -937,6 +922,11 @@ def mount_trace_views(
                     rec = json.loads(txt)
                     if not isinstance(rec, dict):
                         continue
+                    # Old forensic packets carry a container identity but sometimes lack an episode ID.
+                    packet = rec.get("episode") if isinstance(rec.get("episode"), dict) else rec
+                    receipt = packet.get("patch_receipt") or {}
+                    fallback_id = str(rec.get("attempt_id") or rec.get("episode_id") or rec.get("run_id")
+                                      or receipt.get("container_id") or f"{jl_file}#{idx + 1}")
                     # Shape A: `GymEpisodeLedgerRecord` (`<out_json>.episodes.jsonl`)
                     if "status" in rec and ("episode" in rec or "error" in rec):
                         st = str(rec.get("status") or "").strip().lower()
@@ -944,16 +934,17 @@ def mount_trace_views(
                             _extract_forensic_packet_rows(
                                 rec["episode"],
                                 default_group=default_group,
+                                fallback_id=fallback_id,
                                 norm_j_rows=norm_j_rows,
                                 norm_ep_rows=norm_j_ep_rows,
                             )
                         else:
                             tid = str(rec.get("task_id") or f"err_{idx}")
                             norm_ep_rows_item = {
-                                "episode_id": tid,
+                                "episode_id": str(rec.get("attempt_id") or rec.get("episode_id") or rec.get("run_id") or fallback_id),
                                 "task_id": tid,
                                 "group_key": default_group,
-                                "passed": False,
+                                "passed": None,
                                 "explicit_turns": 0,
                                 "explicit_posture": "errored",
                             }
@@ -969,12 +960,13 @@ def mount_trace_views(
                         _extract_forensic_packet_rows(
                             rec,
                             default_group=default_group,
+                            fallback_id=fallback_id,
                             norm_j_rows=norm_j_rows,
                             norm_ep_rows=norm_j_ep_rows,
                         )
                         continue
                     # Shape C: `ActorTurnStreamRecord` (`turns_stream.jsonl`)
-                    eid = str(rec.get("episode_id") or rec.get("task_id") or "default")
+                    eid = str(rec.get("attempt_id") or rec.get("episode_id") or rec.get("run_id") or rec.get("task_id") or "default")
                     tid_task = str(rec.get("task_id") or eid)
                     raw_masses = rec.get("l23_clause_attn_mass")
                     if raw_masses is None:
@@ -1018,7 +1010,7 @@ def mount_trace_views(
                             "channel": ch_str,
                             "posture_after": _normalize_posture_value(rec.get("posture_after")),
                             "outcome_ok": outcome_ok,
-                            "h0_pass_any": bool(rec.get("h0_pass") or False),
+                            "h0_pass_any": rec.get("h0_pass") if isinstance(rec.get("h0_pass"), bool) else None,
                             "mutated_any": mutated,
                             "truncated_any": bool(rec.get("payload_truncated") or rec.get("thinking_truncated")),
                             "visit41_anchor_id": int(v41_aid) if rec.get("visit41_anchor_id") is not None else None,
@@ -1059,226 +1051,61 @@ def mount_trace_views(
     if norm_j_ep_rows:
         dedup_ep: dict[str, dict[str, Any]] = {}
         for er in norm_j_ep_rows:
-            dedup_ep[er["episode_id"]] = er
+            if er["episode_id"] not in dedup_ep or er["passed"] is not None:
+                dedup_ep[er["episode_id"]] = er
         con.register("_jsonl_ep_tbl", pa.Table.from_pylist(list(dedup_ep.values()), schema=ep_schema))
         con.execute("CREATE OR REPLACE TEMP VIEW _jsonl_episodes_norm AS SELECT * FROM _jsonl_ep_tbl")
     else:
         con.register("_jsonl_ep_empty", pa.Table.from_pylist([], schema=ep_schema))
         con.execute("CREATE OR REPLACE TEMP VIEW _jsonl_episodes_norm AS SELECT * FROM _jsonl_ep_empty")
 
-    # 4. Coalesce `_sqlite_turns_norm` ⋈ `_anchors_turns_norm` ⋈ `_jsonl_turns_norm` (Rewind-safe 1-to-1)
-    #    and run stateful `WITH RECURSIVE` actor mutation/posture tracking:
-    con.execute(
-        """
-        CREATE OR REPLACE TEMP VIEW _turns_raw_merged_v AS
-        WITH s_ranked AS (
-            SELECT
-                s.*,
-                ROW_NUMBER() OVER (PARTITION BY s.episode_id, s.actor_id, s.turn_id ORDER BY s.global_step) AS exec_ord
-            FROM _sqlite_turns_norm s
-        ),
-        a_ranked AS (
-            SELECT
-                a.*,
-                ROW_NUMBER() OVER (PARTITION BY a.episode_id, a.actor_id, a.turn_id ORDER BY a.global_step) AS exec_ord,
-                ROW_NUMBER() OVER (PARTITION BY a.raw_task_id, a.actor_id, a.turn_id ORDER BY a.global_step) AS task_exec_ord
-            FROM _anchors_turns_norm a
-        ),
-        j_ranked AS (
-            SELECT
-                j.*,
-                ROW_NUMBER() OVER (PARTITION BY j.episode_id, j.actor_id, j.turn_id ORDER BY j.global_step) AS exec_ord,
-                ROW_NUMBER() OVER (PARTITION BY j.raw_task_id, j.actor_id, j.turn_id ORDER BY j.global_step) AS task_exec_ord
-            FROM _jsonl_turns_norm j
-        ),
-        sqlite_enriched AS (
-            SELECT
-                s.episode_id,
-                s.raw_task_id,
-                s.group_key,
-                s.global_step,
-                s.actor_id,
-                COALESCE(s.parent_actor_id, a.parent_actor_id, j.parent_actor_id) AS parent_actor_id,
-                s.turn_id,
-                s.role_stance,
-                s.channel,
-                s.posture_after,
-                s.outcome_ok,
-                COALESCE(a.h0_pass_any, j.h0_pass_any, s.h0_pass_any, FALSE) AS h0_pass_any,
-                COALESCE(s.mutated_any OR COALESCE(a.mutated_any, FALSE) OR COALESCE(j.mutated_any, FALSE), FALSE) AS mutated_any,
-                COALESCE(s.truncated_any OR COALESCE(a.truncated_any, FALSE) OR COALESCE(j.truncated_any, FALSE), FALSE) AS truncated_any,
-                COALESCE(s.v41_whitened_max_lag4_cos, a.v41_whitened_max_lag4_cos, j.v41_whitened_max_lag4_cos) AS v41_whitened_max_lag4_cos,
-                COALESCE(s.min_clause_mass, a.min_clause_mass, j.min_clause_mass) AS min_clause_mass,
-                COALESCE(s.l23_clause_attn_mass_json, a.l23_clause_attn_mass_json, j.l23_clause_attn_mass_json) AS l23_clause_attn_mass_json
-            FROM s_ranked s
-            LEFT JOIN a_ranked a
-              ON (
-                    (s.visit41_anchor_id IS NOT NULL AND s.visit41_anchor_id = a.visit41_anchor_id)
-                 OR (
-                        (s.episode_id = a.episode_id AND s.exec_ord = a.exec_ord)
-                     OR ((s.episode_id = a.raw_task_id OR s.raw_task_id = a.raw_task_id) AND s.exec_ord = a.task_exec_ord)
-                    )
-                    AND s.actor_id = a.actor_id
-                    AND s.turn_id = a.turn_id
-                 )
-            LEFT JOIN j_ranked j
-              ON (
-                    (s.episode_id = j.episode_id AND s.exec_ord = j.exec_ord)
-                 OR (s.raw_task_id = j.raw_task_id AND s.exec_ord = j.task_exec_ord)
-                 )
-             AND s.actor_id = j.actor_id
-             AND s.turn_id = j.turn_id
-            QUALIFY ROW_NUMBER() OVER (
-                PARTITION BY s.episode_id, s.global_step
-                ORDER BY CASE WHEN s.visit41_anchor_id IS NOT NULL AND s.visit41_anchor_id = a.visit41_anchor_id THEN 0 ELSE 1 END,
-                         ABS(s.global_step - COALESCE(a.global_step, s.global_step))
-            ) = 1
-        ),
-        anchors_only AS (
-            SELECT
-                a.episode_id,
-                a.raw_task_id,
-                a.group_key,
-                a.global_step,
-                a.actor_id,
-                COALESCE(a.parent_actor_id, j.parent_actor_id) AS parent_actor_id,
-                a.turn_id,
-                a.role_stance,
-                a.channel,
-                a.posture_after,
-                a.outcome_ok,
-                COALESCE(a.h0_pass_any, j.h0_pass_any, FALSE) AS h0_pass_any,
-                COALESCE(a.mutated_any OR COALESCE(j.mutated_any, FALSE), FALSE) AS mutated_any,
-                COALESCE(a.truncated_any OR COALESCE(j.truncated_any, FALSE), FALSE) AS truncated_any,
-                COALESCE(a.v41_whitened_max_lag4_cos, j.v41_whitened_max_lag4_cos) AS v41_whitened_max_lag4_cos,
-                COALESCE(a.min_clause_mass, j.min_clause_mass) AS min_clause_mass,
-                COALESCE(a.l23_clause_attn_mass_json, j.l23_clause_attn_mass_json) AS l23_clause_attn_mass_json
-            FROM a_ranked a
-            LEFT JOIN j_ranked j
-              ON (
-                    (a.episode_id = j.episode_id AND a.exec_ord = j.exec_ord)
-                 OR (a.raw_task_id = j.raw_task_id AND a.task_exec_ord = j.task_exec_ord)
-                 )
-             AND a.actor_id = j.actor_id
-             AND a.turn_id = j.turn_id
-            WHERE NOT EXISTS (
-                SELECT 1
-                FROM s_ranked s
-                WHERE (s.visit41_anchor_id IS NOT NULL AND s.visit41_anchor_id = a.visit41_anchor_id)
-                   OR (
-                        (s.episode_id = a.episode_id OR s.episode_id = a.raw_task_id OR s.raw_task_id = a.raw_task_id)
-                    AND s.actor_id = a.actor_id
-                    AND s.turn_id = a.turn_id
-                   )
-            )
-            QUALIFY ROW_NUMBER() OVER (PARTITION BY a.episode_id, a.global_step ORDER BY COALESCE(j.global_step, a.global_step)) = 1
-        ),
-        jsonl_only AS (
-            SELECT
-                j.episode_id,
-                j.raw_task_id,
-                j.group_key,
-                j.global_step,
-                j.actor_id,
-                j.parent_actor_id,
-                j.turn_id,
-                j.role_stance,
-                j.channel,
-                j.posture_after,
-                j.outcome_ok,
-                j.h0_pass_any,
-                j.mutated_any,
-                j.truncated_any,
-                j.v41_whitened_max_lag4_cos,
-                j.min_clause_mass,
-                j.l23_clause_attn_mass_json
-            FROM j_ranked j
-            WHERE NOT EXISTS (
-                SELECT 1
-                FROM s_ranked s
-                WHERE (s.episode_id = j.episode_id OR s.raw_task_id = j.raw_task_id)
-                  AND s.actor_id = j.actor_id
-                  AND s.turn_id = j.turn_id
-            )
-              AND NOT EXISTS (
-                SELECT 1
-                FROM a_ranked a
-                WHERE (a.episode_id = j.episode_id OR a.raw_task_id = j.raw_task_id)
-                  AND a.actor_id = j.actor_id
-                  AND a.turn_id = j.turn_id
-            )
-        )
-        SELECT * FROM sqlite_enriched
-        UNION ALL
-        SELECT * FROM anchors_only
-        UNION ALL
-        SELECT * FROM jsonl_only
-        """
-    )
-
-    # Stateful `WITH RECURSIVE` per-actor mutation & verification posture propagation + lag clause mass:
+    # Join on the recorded episode, actor, and global event index. Actor-local turn IDs can repeat after a rewind.
+    # Old Parquet exports sometimes carry only task_id. A unique matching episode from
+    # another source can resolve that legacy key without conflating repeated attempts.
     con.execute(
         """
         CREATE OR REPLACE TEMP VIEW _turns_merged_v AS
-        WITH RECURSIVE actor_seq AS (
-            SELECT
-                m.*,
-                ROW_NUMBER() OVER (PARTITION BY m.episode_id, m.actor_id ORDER BY m.global_step, m.turn_id) AS actor_seq_idx,
-                LAG(m.min_clause_mass) OVER (PARTITION BY m.episode_id, m.actor_id ORDER BY m.global_step, m.turn_id) AS prev_clause_mass
-            FROM _turns_raw_merged_v m
-        ),
-        state_walk AS (
-            SELECT
-                s.*,
-                (
-                    (s.mutated_any OR (s.channel IN ('edit', 'commit') AND s.outcome_ok))
-                    AND s.posture_after NOT IN ('verified', 'verified_diff')
-                    AND NOT s.h0_pass_any
-                ) AS dirty_unverified
-            FROM actor_seq s
-            WHERE s.actor_seq_idx = 1
+        WITH attempts AS (
+            SELECT raw_task_id, episode_id FROM _sqlite_turns_norm
+            UNION
+            SELECT raw_task_id, episode_id FROM _jsonl_turns_norm
+            UNION
+            SELECT raw_task_id, episode_id FROM _anchors_turns_norm
+        ), legacy_ids AS (
+            SELECT raw_task_id, MIN(episode_id) AS episode_id FROM attempts
+            WHERE raw_task_id != episode_id
+            GROUP BY raw_task_id HAVING COUNT(*) = 1
+        ), sources AS (
+            SELECT 1 AS priority, * FROM _sqlite_turns_norm
             UNION ALL
-            SELECT
-                nxt.*,
-                CASE
-                    WHEN nxt.posture_after IN ('verified', 'verified_diff') OR nxt.h0_pass_any THEN FALSE
-                    WHEN nxt.channel = 'rewind' AND nxt.outcome_ok THEN FALSE
-                    WHEN nxt.mutated_any OR (nxt.channel IN ('edit', 'commit') AND nxt.outcome_ok) THEN TRUE
-                    ELSE prev.dirty_unverified
-                END AS dirty_unverified
-            FROM actor_seq nxt
-            JOIN state_walk prev
-              ON nxt.episode_id = prev.episode_id
-             AND nxt.actor_id = prev.actor_id
-             AND nxt.actor_seq_idx = prev.actor_seq_idx + 1
+            SELECT 2 AS priority,
+                a.* EXCLUDE (legacy_task_id) REPLACE (COALESCE(l.episode_id, a.episode_id) AS episode_id)
+            FROM _anchors_turns_norm a
+            LEFT JOIN legacy_ids l ON a.legacy_task_id AND a.episode_id = a.raw_task_id AND a.raw_task_id = l.raw_task_id
+            UNION ALL
+            SELECT 3 AS priority, * FROM _jsonl_turns_norm
+        ), turns AS (
+            SELECT episode_id, actor_id, global_step,
+                FIRST(turn_id ORDER BY priority) AS turn_id,
+                FIRST(raw_task_id ORDER BY priority) AS raw_task_id,
+                FIRST(group_key ORDER BY priority) AS group_key,
+                FIRST(parent_actor_id ORDER BY priority) FILTER (WHERE parent_actor_id IS NOT NULL) AS parent_actor_id,
+                FIRST(role_stance ORDER BY priority) AS role_stance,
+                FIRST(channel ORDER BY priority) AS channel,
+                FIRST(posture_after ORDER BY priority) FILTER (WHERE posture_after IS NOT NULL) AS posture_after,
+                FIRST(outcome_ok ORDER BY priority) AS outcome_ok,
+                FIRST(h0_pass_any ORDER BY priority) FILTER (WHERE h0_pass_any IS NOT NULL) AS h0_pass_any,
+                BOOL_OR(mutated_any) AS mutated_any,
+                BOOL_OR(truncated_any) AS truncated_any,
+                FIRST(v41_whitened_max_lag4_cos ORDER BY priority) FILTER (WHERE v41_whitened_max_lag4_cos IS NOT NULL) AS v41_whitened_max_lag4_cos,
+                FIRST(min_clause_mass ORDER BY priority) FILTER (WHERE min_clause_mass IS NOT NULL) AS min_clause_mass,
+                FIRST(l23_clause_attn_mass_json ORDER BY priority) FILTER (WHERE l23_clause_attn_mass_json IS NOT NULL) AS l23_clause_attn_mass_json
+            FROM sources GROUP BY episode_id, actor_id, global_step
         )
-        SELECT
-            episode_id,
-            raw_task_id,
-            group_key,
-            global_step,
-            actor_id,
-            parent_actor_id,
-            turn_id,
-            role_stance,
-            channel,
-            CASE
-                WHEN posture_after = 'clean'
-                     AND dirty_unverified
-                     AND channel IN ('fold', 'octomerge', 'merge')
-                THEN 'unverified_merge'
-                ELSE posture_after
-            END AS posture_after,
-            outcome_ok,
-            h0_pass_any,
-            mutated_any,
-            truncated_any,
-            dirty_unverified,
-            v41_whitened_max_lag4_cos,
-            min_clause_mass,
-            prev_clause_mass,
-            l23_clause_attn_mass_json
-        FROM state_walk
+        SELECT *, LAG(min_clause_mass) OVER (
+            PARTITION BY episode_id, actor_id ORDER BY global_step, turn_id
+        ) AS prev_clause_mass
+        FROM turns
         """
     )
 
@@ -1311,7 +1138,7 @@ def mount_trace_views(
         e_turns = _col_or_default(e_cols, "turns_executed", "BIGINT", "NULL")
         e_posture = "NULLIF(TRY_CAST(final_posture AS VARCHAR), '')" if "final_posture" in e_cols else "CAST(NULL AS VARCHAR)"
         e_verdict = "COALESCE(TRY_CAST(verdict AS VARCHAR), '')" if "verdict" in e_cols else "''"
-        e_reward = _col_or_default(e_cols, "reward", "DOUBLE", "0.0")
+        e_reward = _col_or_default(e_cols, "reward", "DOUBLE")
         con.execute(
             f"""
             CREATE OR REPLACE TEMP VIEW _sqlite_episodes_norm AS
@@ -1319,7 +1146,8 @@ def mount_trace_views(
                 {e_eid} AS episode_id,
                 {e_tid} AS task_id,
                 {e_suite} AS group_key,
-                ({e_verdict} = 'passed' OR COALESCE({e_reward}, 0.0) >= 1.0) AS passed,
+                CASE WHEN {e_verdict} IN ('passed', 'failed') THEN {e_verdict} = 'passed'
+                     WHEN {e_reward} BETWEEN 0 AND 1 THEN {e_reward} = 1 END AS passed,
                 {e_turns} AS explicit_turns,
                 {e_posture} AS explicit_posture
             FROM exo_episodes
@@ -1331,14 +1159,11 @@ def mount_trace_views(
     con.execute(
         """
         CREATE OR REPLACE TEMP VIEW _explicit_episodes_norm AS
-        SELECT * FROM _sqlite_episodes_norm
-        UNION ALL
-        SELECT j.*
-        FROM _jsonl_episodes_norm j
-        WHERE NOT EXISTS (
-            SELECT 1 FROM _sqlite_episodes_norm s
-            WHERE s.episode_id = j.episode_id OR s.task_id = j.task_id
-        )
+        SELECT episode_id, COALESCE(s.task_id, j.task_id) AS task_id,
+               COALESCE(s.group_key, j.group_key) AS group_key, COALESCE(s.passed, j.passed) AS passed,
+               COALESCE(s.explicit_turns, j.explicit_turns) AS explicit_turns,
+               COALESCE(s.explicit_posture, j.explicit_posture) AS explicit_posture
+        FROM _sqlite_episodes_norm s FULL JOIN _jsonl_episodes_norm j USING (episode_id)
         """
     )
 
@@ -1346,62 +1171,21 @@ def mount_trace_views(
         """
         CREATE OR REPLACE TEMP VIEW episodes_v AS
         WITH turn_rollups AS (
-            SELECT
-                episode_id,
-                FIRST(raw_task_id ORDER BY global_step, turn_id) AS task_id,
-                FIRST(group_key ORDER BY global_step, turn_id) AS group_key,
-                COUNT(*) AS turn_rows,
-                COUNT(DISTINCT turn_id) AS distinct_turns,
-                SUM(CASE WHEN NOT outcome_ok THEN 1 ELSE 0 END) AS bounced_count,
-                BOOL_OR(h0_pass_any) AS any_h0_pass,
-                BOOL_AND(outcome_ok) AS all_turns_ok,
-                LAST(posture_after ORDER BY global_step, turn_id) FILTER (WHERE actor_id = 'root') AS root_final_posture,
-                LAST(posture_after ORDER BY global_step, turn_id) AS any_final_posture
-            FROM _turns_merged_v
-            GROUP BY episode_id
-        ),
-        from_explicit AS (
-            SELECT
-                se.episode_id,
-                se.task_id,
-                se.group_key,
-                se.passed,
-                COALESCE(se.explicit_turns, tr.turn_rows, 0) AS turns_count,
-                COALESCE(tr.bounced_count, 0) AS bounced_count,
-                COALESCE(se.explicit_posture, tr.root_final_posture, tr.any_final_posture, 'clean') AS final_posture
-            FROM _explicit_episodes_norm se
-            LEFT JOIN turn_rollups tr
-              ON tr.episode_id = se.episode_id OR tr.task_id = se.task_id
-        ),
-        from_turns_only AS (
-            SELECT
-                tr.episode_id,
-                tr.task_id,
-                tr.group_key,
-                CASE
-                    WHEN tr.any_h0_pass THEN TRUE
-                    WHEN tr.group_key = 'failures' THEN FALSE
-                    WHEN tr.group_key = 'jsonl'
-                         AND COALESCE(tr.root_final_posture, tr.any_final_posture, 'clean') NOT IN ('integration_unverified', 'unverified_merge', 'bounced', 'errored')
-                    THEN tr.all_turns_ok
-                    WHEN tr.group_key = 'jsonl'
-                         AND COALESCE(tr.root_final_posture, tr.any_final_posture, 'clean') = 'integration_unverified'
-                    THEN tr.all_turns_ok
-                    ELSE FALSE
-                END AS passed,
-                tr.turn_rows AS turns_count,
-                tr.bounced_count,
-                COALESCE(tr.root_final_posture, tr.any_final_posture, 'clean') AS final_posture
-            FROM turn_rollups tr
-            WHERE NOT EXISTS (
-                SELECT 1
-                FROM _explicit_episodes_norm se
-                WHERE se.episode_id = tr.episode_id OR se.task_id = tr.task_id
-            )
+            SELECT episode_id, FIRST(raw_task_id ORDER BY global_step, turn_id) AS task_id,
+                   FIRST(group_key ORDER BY global_step, turn_id) AS group_key,
+                   COUNT(*) AS turn_rows, COUNT(*) FILTER (WHERE NOT outcome_ok) AS bounced_count,
+                   CASE WHEN COUNT(DISTINCT h0_pass_any) = 1 THEN BOOL_AND(h0_pass_any) END AS h0_pass,
+                   LAST(posture_after ORDER BY global_step, turn_id) FILTER (WHERE actor_id = 'root') AS root_posture,
+                   LAST(posture_after ORDER BY global_step, turn_id) AS last_posture
+            FROM _turns_merged_v GROUP BY episode_id
         )
-        SELECT * FROM from_explicit
-        UNION ALL
-        SELECT * FROM from_turns_only
+        SELECT episode_id, COALESCE(e.task_id, t.task_id) AS task_id,
+               COALESCE(e.group_key, t.group_key) AS group_key,
+               COALESCE(e.passed, t.h0_pass) AS passed,
+               COALESCE(e.explicit_turns, t.turn_rows, 0) AS turns_count,
+               COALESCE(t.bounced_count, 0) AS bounced_count,
+               COALESCE(e.explicit_posture, t.root_posture, t.last_posture) AS final_posture
+        FROM _explicit_episodes_norm e FULL JOIN turn_rollups t USING (episode_id)
         """
     )
 
@@ -1595,7 +1379,7 @@ def render_trace_html_report(
     ep_tr_html = [
         "<tr>"
         f"<td>{esc(e[0])}</td><td>{esc(e[1])}</td><td>{esc(e[2])}</td>"
-        f"<td>{'PASS' if e[3] else 'FAIL'}</td><td>{int(e[4])}</td>"
+        f"<td>{'UNGRADED' if e[3] is None else 'PASS' if e[3] else 'FAIL'}</td><td>{int(e[4])}</td>"
         f"<td>{int(e[5])}</td><td>{esc(e[6])}</td>"
         "</tr>"
         for e in ep_rows
@@ -1678,7 +1462,8 @@ def execute_trace_query(
                 group_key AS arm,
                 COUNT(*) AS tasks,
                 SUM(CASE WHEN passed THEN 1 ELSE 0 END) AS passed,
-                ROUND(100.0 * SUM(CASE WHEN passed THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pass_pct,
+                ROUND(100.0 * SUM(CASE WHEN passed THEN 1 ELSE 0 END) / NULLIF(COUNT(passed), 0), 1) AS pass_pct,
+                COUNT(*) FILTER (WHERE passed IS NULL) AS ungraded,
                 SUM(turns_count) AS turns,
                 ROUND(AVG(turns_count), 1) AS avg_t,
                 SUM(bounced_count) AS bounced

@@ -26,10 +26,10 @@ REQUIRED_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
     "router_topk_idx",
     "router_tau8_48",
     "block_alpha",
-    "l23_clause_attn",
 )
 
 OPTIONAL_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
+    "l23_clause_attn",
     "msg_gate_loop3",
     "msg_beta23",
     "outlier_rms_topk_coords",
@@ -42,6 +42,7 @@ OPTIONAL_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
 D1_DERIVED_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
     "mid_knew_late_overwrote",
     "global_gqa_span_attn",
+    "global_gqa_span_observed",
     "receptor_visit_48",
 )
 
@@ -90,6 +91,7 @@ class Visit48SidecarBundle:
     first_unforced_locus: int = -1
     tok_indices: tuple[int, ...] = ()
     metadata: dict[str, str] = field(default_factory=dict)
+    anchor_rows: tuple[dict[str, Any], ...] = ()
 
 
 def _validate_visit48_bundle_shapes(
@@ -124,7 +126,7 @@ def _validate_visit48_bundle_shapes(
         raise ValueError(
             f"block_alpha shape {tuple(tensors['block_alpha'].shape)} != ({n_visits}, {n_toks}, 5)"
         )
-    if tuple(tensors["l23_clause_attn"].shape[1:]) != (n_toks, n_toks + 1):
+    if "l23_clause_attn" in tensors and tuple(tensors["l23_clause_attn"].shape[1:]) != (n_toks, n_toks + 1):
         raise ValueError(
             f"l23_clause_attn shape {tuple(tensors['l23_clause_attn'].shape)} must end with ({n_toks}, {n_toks + 1})"
         )
@@ -268,12 +270,15 @@ def load_visit48_from_d1_bundle(
 
     from ..scopes.attribution_patching import compute_softcapped_swiglu_2hop_receptor
 
+    from inkling_lab.bundle_io import resolve_bundle_read_paths
+
     raw_path = Path(bundle_dir)
     root = raw_path.parent if raw_path.is_file() else raw_path
-    anchors_path = root / "anchors.parquet"
-    states_path = root / "states.safetensors"
-    expert_path = root / "expert_fires.parquet"
-    attn_path = root / "attn_spans.parquet"
+    paths = resolve_bundle_read_paths(root, verify=True)
+    anchors_path = paths.anchors_parquet
+    states_path = paths.states_safetensors
+    expert_path = paths.expert_fires_parquet
+    attn_path = paths.attn_spans_parquet
 
     if not anchors_path.is_file():
         raise FileNotFoundError(f"D1 bundle missing anchors.parquet: {anchors_path}")
@@ -718,87 +723,31 @@ def load_visit48_from_d1_bundle(
         for up_row in range(peak_v_row + 1):
             receptor_visit_48[up_row, col_i] = float(torch.dot(step_delta[up_row, col_i], u_rec_col).item())
 
-    # ── 5. Global-hub `L23` (`v47`) + 8-Visit Global-GQA span attention `[8, H, T, 4]` ──
-    global_gqa_span_attn: Any | None = None
+    # D1 records mass per span. An omitted cell is different from an observed zero.
+    global_gqa_span_attn = None
+    global_gqa_span_observed = None
+    span_columns = {"self_prev_edits": 1, "live_traceback": 2, "sink": 3}
     if attn_path.is_file():
-        as_tbl = pq.read_table(attn_path)
-        as_rows = [r for r in as_tbl.to_pylist() if int(r["anchor_id"]) in anchor_to_col]
-        if as_rows:
-            avail_visits = {int(r["visit_idx"]) for r in as_rows}
-            hub_visit = 47 if 47 in avail_visits else max(avail_visits)
-            max_head_all = max(int(r.get("head_id", 0)) for r in as_rows)
-            n_heads_all = max(1, max_head_all + 1)
-
-            # Build `[8, H, T, 4]` across `(5, 11, 17, 23, 29, 35, 41, 47)` and `[goal, self_prev_edits, live_traceback, sink]`:
-            g_visit_to_slot = {gv: idx for idx, gv in enumerate(GLOBAL_GQA_VISITS)}
-            global_gqa_span_attn = torch.zeros((len(GLOBAL_GQA_VISITS), n_heads_all, n_toks, 4), dtype=torch.float32)
-            touched_gv_hq: set[tuple[int, int, int]] = set()
-            for sp_row in as_rows:
-                gv = int(sp_row["visit_idx"])
-                if gv not in g_visit_to_slot:
-                    continue
-                gv_i = g_visit_to_slot[gv]
-                q_col = anchor_to_col[int(sp_row["anchor_id"])]
-                h_id = int(sp_row.get("head_id", 0))
-                skind = str(sp_row.get("span_kind") or "")
-                mass = max(0.0, float(sp_row.get("attn_mass", 0.0)))
-                touched_gv_hq.add((gv_i, h_id, q_col))
-                if skind.startswith("goal_clause"):
-                    global_gqa_span_attn[gv_i, h_id, q_col, 0] += mass
-                elif skind == "self_prev_edits":
-                    global_gqa_span_attn[gv_i, h_id, q_col, 1] += mass
-                elif skind == "live_traceback":
-                    global_gqa_span_attn[gv_i, h_id, q_col, 2] += mass
-                elif skind == "sink":
-                    global_gqa_span_attn[gv_i, h_id, q_col, 3] += mass
-            for gv_i, h_id, q_col in touched_gv_hq:
-                c_sum = float(global_gqa_span_attn[gv_i, h_id, q_col, :3].sum().item())
-                s_val = float(global_gqa_span_attn[gv_i, h_id, q_col, 3].item())
-                if c_sum + s_val > 1.0 + 1e-6:
-                    global_gqa_span_attn[gv_i, h_id, q_col, :] /= (c_sum + s_val)
-                elif s_val == 0.0:
-                    global_gqa_span_attn[gv_i, h_id, q_col, 3] = max(0.0, 1.0 - c_sum)
-
-            hub_rows = [r for r in as_rows if int(r["visit_idx"]) == hub_visit]
-            max_head = max(int(r.get("head_id", 0)) for r in hub_rows)
-            n_heads = max(1, max_head + 1)
-            l23_clause_attn = torch.zeros((n_heads, n_toks, n_toks + 1), dtype=torch.float32)
-            touched_hq: set[tuple[int, int]] = set()
-            for sp_row in hub_rows:
-                q_col = anchor_to_col[int(sp_row["anchor_id"])]
-                h_id = int(sp_row.get("head_id", 0))
-                skind = str(sp_row.get("span_kind") or "")
-                mass = max(0.0, float(sp_row.get("attn_mass", 0.0)))
-                touched_hq.add((h_id, q_col))
-                if skind == "sink":
-                    l23_clause_attn[h_id, q_col, n_toks] += mass
-                elif skind.startswith("goal_clause"):
-                    suffix = skind.removeprefix("goal_clause_")
-                    clause_idx = int(suffix) if suffix.isdigit() else 0
-                    k_col = min(q_col, max(0, clause_idx))
-                    l23_clause_attn[h_id, q_col, k_col] += mass
-                elif skind == "self_prev_edits":
-                    l23_clause_attn[h_id, q_col, max(0, q_col // 2)] += mass
-                elif skind == "live_traceback":
-                    l23_clause_attn[h_id, q_col, max(0, q_col - 1)] += mass
-                else:
-                    l23_clause_attn[h_id, q_col, q_col] += mass
-
-            for h_id, q_col in touched_hq:
-                causal_sum = float(l23_clause_attn[h_id, q_col, :n_toks].sum().item())
-                explicit_sink = float(l23_clause_attn[h_id, q_col, n_toks].item())
-                total = causal_sum + explicit_sink
-                if total > 1.0 + 1e-6:
-                    l23_clause_attn[h_id, q_col, :] /= total
-                elif explicit_sink == 0.0:
-                    l23_clause_attn[h_id, q_col, n_toks] = max(0.0, 1.0 - causal_sum)
-            l23_source = f"attn_spans.parquet@v{hub_visit}"
-        else:
-            l23_clause_attn = torch.zeros((4, n_toks, n_toks + 1), dtype=torch.float32)
-            l23_source = "attn_spans.parquet_empty_for_selection"
-    else:
-        l23_clause_attn = torch.zeros((4, n_toks, n_toks + 1), dtype=torch.float32)
-        l23_source = "zero_default"
+        span_rows = []
+        for row in pq.read_table(attn_path).to_pylist():
+            anchor = int(row["anchor_id"])
+            visit = int(row["visit_idx"])
+            kind = row["span_kind"]
+            column = 0 if kind.startswith("goal_clause") else span_columns.get(kind)
+            if anchor in anchor_to_col and visit in GLOBAL_GQA_VISITS and column is not None:
+                span_rows.append((GLOBAL_GQA_VISITS.index(visit), int(row["head_id"]),
+                                  anchor_to_col[anchor], column, float(row["attn_mass"])))
+        if span_rows:
+            n_heads = max(head for _, head, _, _, _ in span_rows) + 1
+            shape = (len(GLOBAL_GQA_VISITS), n_heads, n_toks, 4)
+            global_gqa_span_attn = torch.zeros(shape, dtype=torch.float32)
+            global_gqa_span_observed = torch.zeros(shape, dtype=torch.bool)
+            for visit_idx, head, anchor_col, span_col, mass in span_rows:
+                cell = (visit_idx, head, anchor_col, span_col)
+                global_gqa_span_attn[cell] += mass
+                global_gqa_span_observed[cell] = True
+    l23_source = ("attn_spans.parquet@v47" if global_gqa_span_observed is not None
+                  and global_gqa_span_observed[-1].any() else "unavailable")
 
     k_out = min(16, d_hidden)
     coord_rms = torch.sqrt(hidden_48.pow(2).mean(dim=(0, 1)) + 1e-12)
@@ -818,7 +767,6 @@ def load_visit48_from_d1_bundle(
         "router_topk_idx": router_topk_idx,
         "router_tau8_48": router_tau8_48,
         "block_alpha": block_alpha,
-        "l23_clause_attn": l23_clause_attn,
         "outlier_rms_topk_coords": outlier_rms_topk_coords,
         "outlier_rms_topk_traj": outlier_rms_topk_traj,
         "unforced_token_mask": unforced_token_mask,
@@ -827,6 +775,7 @@ def load_visit48_from_d1_bundle(
     }
     if global_gqa_span_attn is not None:
         tensors["global_gqa_span_attn"] = global_gqa_span_attn
+        tensors["global_gqa_span_observed"] = global_gqa_span_observed
 
     for t_name, t_val in tensors.items():
         if not torch.isfinite(t_val.float()).all():
@@ -872,6 +821,7 @@ def load_visit48_from_d1_bundle(
         first_unforced_locus=first_unforced_locus,
         tok_indices=tok_indices,
         metadata=out_meta,
+        anchor_rows=tuple(selected_rows),
     )
 
 
@@ -890,7 +840,7 @@ def load_visit48_sidecar(
 
     sidecar_path = Path(path)
     if sidecar_path.is_dir():
-        if (sidecar_path / "anchors.parquet").is_file() and (sidecar_path / "states.safetensors").is_file():
+        if (sidecar_path / "current").is_symlink() or (sidecar_path / "anchors.parquet").is_file():
             return load_visit48_from_d1_bundle(
                 sidecar_path,
                 anchor_ids=anchor_ids,
@@ -963,6 +913,8 @@ def load_visit48_sidecar(
         m_grid = (top_l[..., 0] - top_l[..., 1]) if int(top_l.shape[-1]) > 1 else top_l[..., 0]
         tensors["mid_knew_late_overwrote"] = _compute_mid_knew_late_overwrote(m_grid, visit_steps)
 
+    if "l23_clause_attn" not in tensors:
+        raise ValueError("Visit48 sidecar missing required tensor l23_clause_attn")
     _validate_visit48_bundle_shapes(
         tensors,
         token_ids=token_ids,
