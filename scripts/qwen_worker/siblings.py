@@ -274,14 +274,24 @@ def _register_multi_layer_capture_hooks(
 
         return _cap
 
-    for lid in capture_layers:
-        norm_mod = getattr(layers[lid], "post_attention_layernorm", None)
-        if norm_mod is not None and hasattr(norm_mod, "register_forward_hook"):
+    try:
+        for lid in capture_layers:
+            if not 0 <= int(lid) < len(layers):
+                raise ValueError(f"capture_layers index {lid} out of range 0..{len(layers)}")
+            norm_mod = getattr(layers[lid], "post_attention_layernorm", None)
+            if norm_mod is None or not hasattr(norm_mod, "register_forward_hook"):
+                raise ValueError(
+                    f"Layer {lid} lacks hookable post_attention_layernorm module for capture_layers"
+                )
             fn = _make_cap(lid)
             try:
                 handles.append(norm_mod.register_forward_hook(fn, with_kwargs=True))
             except TypeError:
                 handles.append(norm_mod.register_forward_hook(fn))
+    except BaseException:
+        for h in handles:
+            h.remove()
+        raise
     return handles
 
 
