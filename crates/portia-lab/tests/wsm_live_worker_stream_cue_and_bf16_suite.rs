@@ -911,7 +911,7 @@ fn test_1_wsm_stream_single_pid_across_3_hot_reload_epochs_and_dev_partition_def
             );
             assert_eq!(
                 row["renderer_id"].as_str(),
-                Some("w4b-independent-author"),
+                Some("w4b_independent_author_v1"),
                 "expected independent renderer id, got {row}"
             );
             let left_term = row["verdict"]["left"]["termination"]["status"].as_str();
@@ -968,7 +968,7 @@ fn test_1_wsm_stream_single_pid_across_3_hot_reload_epochs_and_dev_partition_def
     )
     .expect("parse fresh row");
     assert_eq!(fresh_row["partition"].as_str(), Some("internal_fresh"));
-    assert_eq!(fresh_row["renderer_id"].as_str(), Some("w4b-independent-author"));
+    assert_eq!(fresh_row["renderer_id"].as_str(), Some("w4b_independent_author_v1"));
 }
 
 #[test]
