@@ -2412,10 +2412,18 @@ class ContinuousStepBatcher:
                 f"ExoDeflatedSiblingsRequest.stem_tokens ({stem_tokens}) must be in 1..={MAX_DEFLATED_SIBLING_STEM_TOKENS}"
             )
 
-        gamma_raw = inner.get("gamma", DEFAULT_DEFLATED_SIBLING_GAMMA)
-        gamma = float(DEFAULT_DEFLATED_SIBLING_GAMMA if gamma_raw is None else gamma_raw)
-        if not math.isfinite(gamma) or not 0.0 < gamma <= 2.0:
-            raise ValueError(f"ExoDeflatedSiblingsRequest.gamma ({gamma}) must be finite and in (0, 2]")
+        from worker_common.banks import DiscoveryArm
+        from worker_common.deflation import sample_sham_orthonormal_basis, validate_discovery_arm_and_gamma
+
+        arm_raw = inner.get("arm", req.get("arm"))
+        gamma_raw = inner.get(
+            "gamma",
+            0.0 if (arm_raw is not None and str(arm_raw).strip().lower() == DiscoveryArm.RANDOM.value) else DEFAULT_DEFLATED_SIBLING_GAMMA,
+        )
+        try:
+            arm_mode, gamma = validate_discovery_arm_and_gamma(arm_raw, gamma_raw)
+        except ValueError as exc:
+            raise ValueError(f"ExoDeflatedSiblingsRequest: {exc}") from exc
 
         whitener_spec = inner.get("whitener_spec")
         if whitener_spec is not None:
@@ -2975,9 +2983,30 @@ class ContinuousStepBatcher:
                 )
 
                 for k in range(k_siblings):
+                    if arm_mode == DiscoveryArm.RANDOM.value:
+                        q_lane_basis = torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+                    elif arm_mode == DiscoveryArm.SHAM_DEFLATE.value:
+                        keep_m = torch.ones((d_model,), dtype=torch.float64, device=dev)
+                        for oc in (
+                            explicit_outlier_coords
+                            if explicit_outlier_coords is not None
+                            else (() if d_model != 2304 else EMPIRICAL_OUTLIER_COORDS)
+                        ):
+                            if 0 <= int(oc) < d_model:
+                                keep_m[int(oc)] = 0.0
+                        q_lane_basis = sample_sham_orthonormal_basis(
+                            d_model,
+                            k + int(q_prior.shape[1]),
+                            seed_base=effective_seed_base,
+                            lane_idx=k,
+                            keep_mask=keep_m,
+                            device=dev,
+                        )
+                    else:
+                        q_lane_basis = q_deflate
                     stepper_k = GpuVisit41DeflationStepper(
                         mu_bg=mu_dev,
-                        q_k=q_deflate,
+                        q_k=q_lane_basis,
                         gamma=gamma,
                         target_visit=VISIT_41_COMMITMENT_IDX,
                         max_tokens=eff_stem + 1,
@@ -3136,9 +3165,30 @@ class ContinuousStepBatcher:
                 orient_truncated_per_sib = [False for _ in range(k_siblings)]
                 pre_lookahead_clause_mass = None
                 for k in range(k_siblings):
+                    if arm_mode == DiscoveryArm.RANDOM.value:
+                        q_lane_basis = torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+                    elif arm_mode == DiscoveryArm.SHAM_DEFLATE.value:
+                        keep_m = torch.ones((d_model,), dtype=torch.float64, device=dev)
+                        for oc in (
+                            explicit_outlier_coords
+                            if explicit_outlier_coords is not None
+                            else (() if d_model != 2304 else EMPIRICAL_OUTLIER_COORDS)
+                        ):
+                            if 0 <= int(oc) < d_model:
+                                keep_m[int(oc)] = 0.0
+                        q_lane_basis = sample_sham_orthonormal_basis(
+                            d_model,
+                            k + int(q_prior.shape[1]),
+                            seed_base=effective_seed_base,
+                            lane_idx=k,
+                            keep_mask=keep_m,
+                            device=dev,
+                        )
+                    else:
+                        q_lane_basis = q_deflate
                     stepper_k = GpuVisit41DeflationStepper(
                         mu_bg=mu_dev,
-                        q_k=q_deflate,
+                        q_k=q_lane_basis,
                         gamma=gamma,
                         target_visit=VISIT_41_COMMITMENT_IDX,
                         max_tokens=1,

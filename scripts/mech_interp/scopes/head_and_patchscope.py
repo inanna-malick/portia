@@ -45,28 +45,13 @@ import torch.nn.functional as F
 
 from ..model_hooks import (
     _get_layers,
+    _get_norm_eps,
     _get_norm_multiplier,
     _get_unembedding_and_final_norm,
+    _resolve_language_config,
     _unwrap_language_model,
+    reconstruct_gqa_layer_head_writes,
 )
-
-
-def _resolve_language_config(model: nn.Module) -> Any:
-    """Resolve text decoder config across CausalLM and VLM-wrapped Qwen3.5 checkpoints."""
-    lm = _unwrap_language_model(model)
-    for cand in (
-        getattr(lm, "config", None),
-        getattr(getattr(model, "config", None), "text_config", None),
-        getattr(getattr(model, "config", None), "language_config", None),
-        getattr(model, "config", None),
-    ):
-        if (
-            cand is not None
-            and hasattr(cand, "hidden_size")
-            and hasattr(cand, "num_attention_heads")
-        ):
-            return cand
-    return getattr(lm, "config", None) or getattr(model, "config", None)
 
 
 def resolve_penultimate_and_final_gqa_layers(
@@ -382,10 +367,11 @@ class HeadAndPatchscopeAnalyzer:
         mlp_mod = layer_mod.mlp
 
         gamma_mlp = _get_norm_multiplier(
-            layer_mod.post_attention_layernorm, self.d_model, self.device
+            layer_mod.post_attention_layernorm, self.d_model, self.device, model=self.model
         )
+        eps_mlp = _get_norm_eps(layer_mod.post_attention_layernorm, model=self.model)
         rms_mid = float(
-            torch.sqrt(torch.mean(h_mid_pre_mlp * h_mid_pre_mlp) + 1e-6).item()
+            torch.sqrt(torch.mean(h_mid_pre_mlp * h_mid_pre_mlp) + eps_mlp).item()
         )
         norm_scale = gamma_mlp / rms_mid  # [d_model]
 
@@ -451,9 +437,11 @@ class HeadAndPatchscopeAnalyzer:
         target_neuron_layer: Optional[int] = None,
         target_neuron_col: Optional[int] = None,
         top_k_sources: int = 8,
+        *,
+        input_ids_override: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         """
-        In a single forward pass on `full_text` at fork position `token_pos` (`t*`), computes:
+        In a single forward pass on `full_text` (or exact `input_ids_override`) at fork position `token_pos` (`t*`), computes:
           1. Exact Value-Weighted Source-Token Attribution `DLA_src(l, h, s -> t*)` across all
              Full-GQA layers (`L03, L07, L11, L15, L19, L23` in `Qwen3.5-0.8B` or `L00..L27` in
              `Qwen3-0.6B`), toward both final `u_DLA('Wait' - '</think>')` and the target
@@ -465,10 +453,13 @@ class HeadAndPatchscopeAnalyzer:
              heads, DeltaNet heads, and MLP sublayers (`L00 .. L16.Attn`), verifying exact
              additive conservation `sum_{upstream} = DLA(L16.c0998)`.
         """
-        enc = self.tokenizer(
-            full_text, return_tensors="pt", add_special_tokens=False
-        ).to(self.device)
-        input_ids = enc.input_ids
+        if input_ids_override is not None:
+            input_ids = torch.tensor([[int(x) for x in input_ids_override]], dtype=torch.long, device=self.device)
+        else:
+            enc = self.tokenizer(
+                full_text, return_tensors="pt", add_special_tokens=False
+            ).to(self.device)
+            input_ids = enc.input_ids
         seq_len = int(input_ids.shape[1])
         t = max(0, min(int(token_pos), seq_len - 1))
 
@@ -582,7 +573,8 @@ class HeadAndPatchscopeAnalyzer:
         all_hs = out.hidden_states
         h_embed = all_hs[0][0, t].float()
         h_final_t = final_in_box.get("h_final", all_hs[-1][0, t].float())
-        rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + 1e-6).item())
+        eps_final = _get_norm_eps(self.final_norm_mod, model=self.model)
+        rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + eps_final).item())
 
         # Final unembedding DLA target vector: u_dla = (gamma_final * (W_U[aid] - W_U[bid])) / rms_final
         u_dla = (self.w_u_eff[aid] - self.w_u_eff[bid]).to(self.device) / rms_final
@@ -785,7 +777,7 @@ class HeadAndPatchscopeAnalyzer:
         n_heads = int(cfg.num_attention_heads)
         n_kv_heads = int(cfg.num_key_value_heads)
         head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // n_heads))
-        kv_groups = n_heads // n_kv_heads
+        kv_groups = max(1, n_heads // n_kv_heads)
 
         records: List[ValueWeightedGQAHeadRecord] = []
 
@@ -794,69 +786,29 @@ class HeadAndPatchscopeAnalyzer:
                 continue
             sa = self.layers[l_idx].self_attn
             x_sa_in, pos_emb = sa_in_box[l_idx]
-            s_len = int(x_sa_in.shape[1])
-            hidden_shape = (1, s_len, -1, head_dim)
-            x_f = x_sa_in.float()
-
-            w_q = sa.q_proj.weight.detach().float()
-            w_k = sa.k_proj.weight.detach().float()
-            w_v = sa.v_proj.weight.detach().float()
-            w_o = sa.o_proj.weight.detach().float()
-
-            is_qwen35 = w_q.shape[0] == n_heads * head_dim * 2
-            if is_qwen35:
-                q_and_gate = (x_f @ w_q.T).view(1, s_len, n_heads, head_dim * 2)
-                q_raw, gate_raw = torch.chunk(q_and_gate, 2, dim=-1)
-                gate_sig = torch.sigmoid(gate_raw[0, t])  # [n_heads, head_dim]
-                q_normed = sa.q_norm(q_raw.to(x_sa_in.dtype)).transpose(1, 2).float()
-                k_normed = (
-                    sa.k_norm((x_f @ w_k.T).view(hidden_shape).to(x_sa_in.dtype))
-                    .transpose(1, 2)
-                    .float()
-                )
-                if pos_emb is not None and apply_rope_qwen35 is not None:
-                    cos, sin = pos_emb
-                    q_rot, k_rot = apply_rope_qwen35(
-                        q_normed, k_normed, cos.float(), sin.float()
-                    )
-                else:
-                    q_rot, k_rot = q_normed, k_normed
-            else:
-                q_raw = (x_f @ w_q.T).view(hidden_shape)
-                gate_sig = torch.ones(
-                    (n_heads, head_dim), device=self.device, dtype=torch.float32
-                )
-                q_normed = sa.q_norm(q_raw.to(x_sa_in.dtype)).transpose(1, 2).float()
-                k_normed = (
-                    sa.k_norm((x_f @ w_k.T).view(hidden_shape).to(x_sa_in.dtype))
-                    .transpose(1, 2)
-                    .float()
-                )
-                if pos_emb is not None and apply_rope_qwen3 is not None:
-                    cos, sin = pos_emb
-                    q_rot, k_rot = apply_rope_qwen3(
-                        q_normed, k_normed, cos.float(), sin.float()
-                    )
-                else:
-                    q_rot, k_rot = q_normed, k_normed
-
-            v_states = (x_f @ w_v.T).view(1, s_len, n_kv_heads, head_dim)[0, : t + 1]
+            gqa_layer = reconstruct_gqa_layer_head_writes(
+                sa,
+                x_sa_in,
+                pos_emb,
+                n_heads=n_heads,
+                n_kv_heads=n_kv_heads,
+                head_dim=head_dim,
+                t=t,
+                device=self.device,
+            )
+            probs_per_head = gqa_layer["probs_per_head"]
+            v_states = gqa_layer["v_states"]
+            gate_sig = gqa_layer["gate_sig"]
+            w_o = gqa_layer["w_o"]
+            dh_per_head = gqa_layer["dh_per_head"]
 
             for h in range(n_heads):
                 h_kv = h // kv_groups
-                q_t_h = q_rot[0, h, t, :]
-                k_all_h = k_rot[0, h_kv, : t + 1, :]
-                scores_h = (k_all_h @ q_t_h) * (head_dim**-0.5)
-                probs_h = F.softmax(scores_h, dim=-1)  # [t + 1]
-
-                v_h = v_states[:, h_kv, :]  # [t + 1, head_dim]
-                g_h = gate_sig[h]           # [head_dim]
+                probs_h = probs_per_head[h]  # [t + 1]
+                v_h = v_states[:, h_kv, :]   # [t + 1, head_dim]
+                g_h = gate_sig[h]            # [head_dim]
                 w_o_h = w_o[:, h * head_dim : (h + 1) * head_dim]  # [d_model, head_dim]
-
-                # Exact head write vector and head DLA
-                attn_v_h = probs_h @ v_h
-                gated_v_h = g_h * attn_v_h
-                dh_head = w_o_h @ gated_v_h
+                dh_head = dh_per_head[h]
                 h_dla = float(torch.dot(dh_head, u_dla).item())
                 h_rec = (
                     float(torch.dot(dh_head, u_rec_exact).item())

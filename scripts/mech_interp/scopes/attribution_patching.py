@@ -58,7 +58,7 @@ import torch.nn.functional as F
 
 from . import latent_scope as _latent_scope_mod
 from .latent_scope import LatentScorer
-from ..model_hooks import _get_norm_multiplier
+from ..model_hooks import _get_norm_eps, _get_norm_multiplier
 
 
 # =============================================================================
@@ -555,7 +555,8 @@ def attribute_upstream_to_neuron_receptor(
 
     h_embed = out.hidden_states[0][0, -1].detach().float()
     h_final_t = final_in_box.get("h_final", out.hidden_states[-1][0, -1].detach().float())
-    rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + 1e-6).item())
+    eps_final = _get_norm_eps(scorer.final_norm_mod, model=scorer.model)
+    rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + eps_final).item())
     u_dla = (scorer.w_u_eff[aid] - scorer.w_u_eff[bid]).to(scorer.device).float() / rms_final
 
     # Target neuron (L, c) exact pre-norm residual input & RMSNorm scaling (auto-discovers top-|DLA| neuron when None)
@@ -582,9 +583,10 @@ def attribute_upstream_to_neuron_receptor(
         c = max(0, min(int(target_col), max_col))
     h_L_in = mlp_pre_norm_box[L]
     x_L_in = mlp_post_norm_box[L]
-    rms_L_in = float(torch.sqrt(torch.mean(h_L_in * h_L_in) + 1e-6).item())
+    eps_mlp_L = _get_norm_eps(scorer.layers[L].post_attention_layernorm, model=scorer.model)
+    rms_L_in = float(torch.sqrt(torch.mean(h_L_in * h_L_in) + eps_mlp_L).item())
     gamma_mlp_L = _get_norm_multiplier(
-        scorer.layers[L].post_attention_layernorm, scorer.d_model, scorer.device
+        scorer.layers[L].post_attention_layernorm, scorer.d_model, scorer.device, model=scorer.model
     )
 
     target_mlp = scorer.layers[L].mlp
@@ -876,8 +878,9 @@ def _run_single_pass_with_backprop_hooks(
         h.remove()
 
     h_final = final_in_box.get("h_final")
+    eps_final = _get_norm_eps(scorer.final_norm_mod, model=scorer.model)
     rms_final = (
-        float(torch.sqrt(torch.mean(h_final * h_final) + 1e-6).item())
+        float(torch.sqrt(torch.mean(h_final * h_final) + eps_final).item())
         if h_final is not None
         else 1.0
     )
@@ -1255,7 +1258,8 @@ def run_causal_path_patching(
         baseline_logits.append(m_base)
 
         h_final_t = final_in_box.get("h_final", out_fl.hidden_states[-1][0, -1].detach().float())
-        rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + 1e-6).item())
+        eps_final = _get_norm_eps(scorer.final_norm_mod, model=scorer.model)
+        rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + eps_final).item())
         u_dla = (scorer.w_u_eff[aid] - scorer.w_u_eff[bid]).to(device).float() / rms_final
 
         # Compute receiver linear logit sensitivities at `flinch` state for fast & exact

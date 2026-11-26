@@ -2539,10 +2539,30 @@ def handle_inkling_worker_request(engine: LiveInkling2LoopEngine, req: dict[str,
     slot_id = _normalize_kv_slot_id(req.get("kv_slot"))
     top_k = int(req.get("top_k_competitors", 2))
 
-    if op == "runtime_metadata":
+    if op in ("runtime_metadata", "hello"):
+        from worker_common.checkpoint import compute_measured_worker_hello
+
+        prov = dict(getattr(engine, "runtime_provenance", {}) or {})
+        hello_payload = prov.get("measured_hello")
+        if not isinstance(hello_payload, dict) and getattr(engine, "model", None) is not None:
+            hello_payload, compat = compute_measured_worker_hello(
+                model=engine.model,
+                tokenizer=getattr(engine, "tokenizer", None),
+                resolved_model_path=prov.get("resolved_model_path"),
+                requested_model=str(prov.get("requested_model", "")),
+                cartridge_model_family=prov.get("cartridge_model_family"),
+                load_dtype=getattr(engine, "load_dtype", None),
+                mounted_banks_sha256=prov.get("cartridge_sha256"),
+                allow_mismatch=True,
+            )
+            prov["measured_hello"] = hello_payload
+            if compat is not None and "compatibility_key" not in prov:
+                prov["compatibility_key"] = compat
         return {
             "status": "runtime_metadata",
-            "provenance": engine.runtime_provenance,
+            "executable_ready": bool(prov.get("actual_model_loaded", True)),
+            "provenance": prov,
+            **({"measured_hello": hello_payload} if hello_payload is not None else {}),
             "available_banks": sorted(b for b in getattr(engine, "available_banks", []) if b != "Base"),
         }
 
