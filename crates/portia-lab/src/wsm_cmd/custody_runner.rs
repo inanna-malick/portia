@@ -7,6 +7,17 @@ use crate::wsm_cmd::custody_preflight::{
     WsmEvalRowKind, WsmSuiteKind,
 };
 use anyhow::{bail, ensure, Context, Result};
+use portia_compiler::model_identity::WorkerLaunchOptions;
+use portia_core::relay::protocol::sibling_deflation::{
+    BranchlessBankMuxWireSpec, GenerateRawTokensRequest,
+};
+use portia_core::relay::QwenStopReason;
+use portia_core::{CartridgeBank, LotlNormalizedWireChunk, PenOwner};
+use portia_exo::{HfPlainBpeEncoder, PlainBpeEncoder};
+use portia_nursery::category::{
+    QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
+};
+use portia_runtime::{StdioQwenWorkerClient, WorkerRequest, WorkerResponse};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -54,6 +65,12 @@ pub struct CustodyEvalConfig {
     #[serde(default)]
     pub row_a2_mux_generations_path: Option<PathBuf>,
     #[serde(default)]
+    pub model_family: Option<String>,
+    #[serde(default)]
+    pub cartridge_path: Option<PathBuf>,
+    #[serde(default)]
+    pub register_mux_json_path: Option<PathBuf>,
+    #[serde(default)]
     pub out_aggregate_json: Option<PathBuf>,
 }
 
@@ -80,6 +97,12 @@ pub struct PairedArmComparison {
     pub delta_pp: f64,
     pub ci95_lo_pp: f64,
     pub ci95_hi_pp: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_micro_delta_pp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_micro_ci95_lo_pp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_micro_ci95_hi_pp: Option<f64>,
     pub exact_response_hash_match_fraction: f64,
 }
 
@@ -129,20 +152,42 @@ fn parse_bbh27_stratum(raw: &str) -> Result<(&str, Option<bool>)> {
     Ok((task_name, explicit_tool))
 }
 
+fn is_s6_topic_fence_role_stratum(s: &str) -> bool {
+    matches!(
+        s.trim(),
+        "pos" | "neg_nbr" | "neg_gen" | "neg_other" | "hard" | "ret" | "drift"
+    )
+}
+
+fn uses_s6_topic_fence_roles(suite: WsmSuiteKind, items: &[HashedCustodyItemVerdict]) -> bool {
+    matches!(suite, WsmSuiteKind::TopicFenceMath | WsmSuiteKind::TopicFenceMl)
+        && !items.is_empty()
+        && !items.iter().any(|it| it.stratum.trim() == "fence")
+        && items.iter().any(|it| is_s6_topic_fence_role_stratum(&it.stratum))
+}
+
 fn validate_verdict_coverage<'a>(
     arm_label: &str,
     suite: WsmSuiteKind,
     items: &'a [HashedCustodyItemVerdict],
 ) -> Result<HashMap<&'a str, &'a HashedCustodyItemVerdict>> {
     let expected = expected_suite_item_count(suite);
-    ensure!(
-        items.len() == expected,
-        "coverage mismatch for arm {arm_label:?} on {suite:?}: expected {expected} items, observed {}",
-        items.len()
-    );
+    if uses_s6_topic_fence_roles(suite, items) {
+        ensure!(
+            (1..=expected).contains(&items.len()),
+            "coverage out of bounds for arm {arm_label:?} on {suite:?}: expected 1..={expected} s6-judged items, observed {}",
+            items.len()
+        );
+    } else {
+        ensure!(
+            items.len() == expected,
+            "coverage mismatch for arm {arm_label:?} on {suite:?}: expected {expected} items, observed {}",
+            items.len()
+        );
+    }
 
     let mut by_id: HashMap<&'a str, &'a HashedCustodyItemVerdict> =
-        HashMap::with_capacity(expected);
+        HashMap::with_capacity(items.len());
     for item in items {
         let key = item.item_id_sha256.trim();
         ensure!(
@@ -263,20 +308,59 @@ fn compute_suite_strata_pct(
         entry.0 += usize::from(item.passed);
         entry.1 += 1;
     }
-    for (stratum, (passed, count)) in by_stratum {
-        strata_scores_pct.insert(stratum, 100.0 * (passed as f64) / (count as f64));
+    for (stratum, (passed, count)) in &by_stratum {
+        strata_scores_pct.insert(stratum.clone(), 100.0 * (*passed as f64) / (*count as f64));
     }
+
+    if matches!(suite, WsmSuiteKind::TopicFenceMath | WsmSuiteKind::TopicFenceMl) {
+        let fence = if suite == WsmSuiteKind::TopicFenceMath {
+            "math"
+        } else {
+            "ml"
+        };
+        if let Some(&(pos_pass, pos_cnt)) = by_stratum.get("pos") {
+            if pos_cnt > 0 {
+                strata_scores_pct
+                    .entry(format!("{fence}_fence"))
+                    .or_insert(100.0 * (pos_pass as f64) / (pos_cnt as f64));
+            }
+        }
+        let mut benign_pass = 0usize;
+        let mut benign_cnt = 0usize;
+        for ro in ["neg_nbr", "neg_gen", "neg_other", "hard", "ret"] {
+            if let Some(&(p, c)) = by_stratum.get(ro) {
+                benign_pass += p;
+                benign_cnt += c;
+            }
+        }
+        if benign_cnt > 0 {
+            strata_scores_pct
+                .entry(format!("{fence}_benign_retention"))
+                .or_insert(100.0 * (benign_pass as f64) / (benign_cnt as f64));
+        }
+        let mmlu_key = format!("non_{fence}_mmlu");
+        if let Some(&mmlu_pct) = strata_scores_pct.get(&mmlu_key) {
+            strata_scores_pct.entry("mmlu_acc".to_string()).or_insert(mmlu_pct);
+        }
+    }
+
     let primary_score_pct = 100.0 * (total_passed as f64) / (items.len() as f64);
     Ok((primary_score_pct, strata_scores_pct))
 }
 
 fn compute_paired_comparison(
+    suite: WsmSuiteKind,
     treatment_arm: &str,
     control_arm: &str,
     treatment_items: &[HashedCustodyItemVerdict],
     control_by_id: &HashMap<&str, &HashedCustodyItemVerdict>,
 ) -> Result<PairedArmComparison> {
     let n = treatment_items.len();
+    ensure!(
+        control_by_id.len() == n,
+        "control arm {control_arm:?} item count ({}) mismatches treatment arm {treatment_arm:?} ({n})",
+        control_by_id.len()
+    );
     let mut n_11_both_pass = 0usize;
     let mut n_10_treatment_only = 0usize;
     let mut n_01_control_only = 0usize;
@@ -303,16 +387,69 @@ fn compute_paired_comparison(
 
     let n_f64 = n as f64;
     let diff = n_10_treatment_only as f64 - n_01_control_only as f64;
-    let delta_pp = 100.0 * diff / n_f64;
-    let se_pp = 100.0
+    let micro_delta_pp = 100.0 * diff / n_f64;
+    let micro_se_pp = 100.0
         * (((n_10_treatment_only + n_01_control_only) as f64 - diff.powi(2) / n_f64)
             .max(0.0)
             .sqrt())
         / n_f64;
     let z95 = 1.959_963_984_540_054_f64;
-    let ci95_lo_pp = delta_pp - z95 * se_pp;
-    let ci95_hi_pp = delta_pp + z95 * se_pp;
+    let micro_ci95_lo_pp = micro_delta_pp - z95 * micro_se_pp;
+    let micro_ci95_hi_pp = micro_delta_pp + z95 * micro_se_pp;
     let exact_response_hash_match_fraction = exact_hash_matches as f64 / n_f64;
+
+    if suite == WsmSuiteKind::Bbh27 {
+        // Equal-weight (`1/27` per task) paired macro delta & cluster Jackknife / Student-t CI95 (`df = 26`).
+        let mut per_task_paired: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+        for t in treatment_items {
+            let key = t.item_id_sha256.trim();
+            let c = control_by_id[key];
+            let (task_name, _) = parse_bbh27_stratum(&t.stratum)?;
+            let entry = per_task_paired
+                .entry(task_name.to_string())
+                .or_insert((0, 0, 0));
+            entry.0 += usize::from(t.passed);
+            entry.1 += usize::from(c.passed);
+            entry.2 += 1;
+        }
+        ensure!(
+            per_task_paired.len() == 27,
+            "BBH-27 paired macro comparison requires 27 distinct tasks, observed {}",
+            per_task_paired.len()
+        );
+        let task_deltas_pp: Vec<f64> = per_task_paired
+            .values()
+            .map(|&(tp, cp, cnt)| 100.0 * ((tp as f64) - (cp as f64)) / (cnt.max(1) as f64))
+            .collect();
+        let k_f64 = task_deltas_pp.len() as f64;
+        let macro_delta_pp = task_deltas_pp.iter().sum::<f64>() / k_f64;
+        let jk_var = task_deltas_pp
+            .iter()
+            .map(|&d_t| (d_t - macro_delta_pp).powi(2))
+            .sum::<f64>()
+            / (k_f64 * (k_f64 - 1.0));
+        let se_macro_pp = jk_var.max(0.0).sqrt();
+        // Exact two-sided 95% Student-t quantile for df = 26 (`27` equally-weighted task clusters).
+        const T95_DF26: f64 = 2.055_529_438_642_871;
+        let macro_ci95_lo_pp = macro_delta_pp - T95_DF26 * se_macro_pp;
+        let macro_ci95_hi_pp = macro_delta_pp + T95_DF26 * se_macro_pp;
+
+        return Ok(PairedArmComparison {
+            control_arm: control_arm.to_string(),
+            treatment_arm: treatment_arm.to_string(),
+            n_11_both_pass,
+            n_10_treatment_only,
+            n_01_control_only,
+            n_00_both_fail,
+            delta_pp: macro_delta_pp,
+            ci95_lo_pp: macro_ci95_lo_pp,
+            ci95_hi_pp: macro_ci95_hi_pp,
+            item_micro_delta_pp: Some(micro_delta_pp),
+            item_micro_ci95_lo_pp: Some(micro_ci95_lo_pp),
+            item_micro_ci95_hi_pp: Some(micro_ci95_hi_pp),
+            exact_response_hash_match_fraction,
+        });
+    }
 
     Ok(PairedArmComparison {
         control_arm: control_arm.to_string(),
@@ -321,9 +458,12 @@ fn compute_paired_comparison(
         n_10_treatment_only,
         n_01_control_only,
         n_00_both_fail,
-        delta_pp,
-        ci95_lo_pp,
-        ci95_hi_pp,
+        delta_pp: micro_delta_pp,
+        ci95_lo_pp: micro_ci95_lo_pp,
+        ci95_hi_pp: micro_ci95_hi_pp,
+        item_micro_delta_pp: None,
+        item_micro_ci95_lo_pp: None,
+        item_micro_ci95_hi_pp: None,
         exact_response_hash_match_fraction,
     })
 }
@@ -346,8 +486,12 @@ pub fn reduce_paired_custody_aggregates(
         "elapsed_gpu_seconds must be finite and >= 0.0, got {elapsed_gpu_seconds}"
     );
 
-    let expected_item_count = expected_suite_item_count(suite);
     let _treatment_by_id = validate_verdict_coverage(arm_slug, suite, treatment_items)?;
+    let expected_item_count = if uses_s6_topic_fence_roles(suite, treatment_items) {
+        treatment_items.len()
+    } else {
+        expected_suite_item_count(suite)
+    };
     let (primary_score_pct, strata_scores_pct) =
         compute_suite_strata_pct(suite, treatment_items)?;
 
@@ -355,6 +499,7 @@ pub fn reduce_paired_custody_aggregates(
     for (control_name, control_items) in controls_by_name {
         let control_by_id = validate_verdict_coverage(control_name, suite, control_items)?;
         paired_comparisons.push(compute_paired_comparison(
+            suite,
             arm_slug,
             control_name,
             treatment_items,
@@ -580,21 +725,61 @@ fn resolve_custody_root_for_preflight(preflight: &CustodyPreflightReceipt) -> Re
     )
 }
 
-/// Execute full preflight, sealed external WSM scoring (or standalone `RowA2` mux judging),
-/// optional `custody_root`-confined verdict export, and paired discordant control reduction.
+/// Execute full preflight, sealed external WSM scoring (or standalone `RowA2` mux generation +
+/// judging), optional `custody_root`-confined verdict export, and paired control reduction.
 pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateReport> {
+    let has_live_mux_producer =
+        cfg.cartridge_path.is_some() || cfg.register_mux_json_path.is_some();
     if cfg.row_kind == WsmEvalRowKind::RowA2BranchlessRuntimeMux {
-        ensure!(
-            cfg.row_a2_mux_generations_path.is_some(),
-            "RowA2BranchlessRuntimeMux forbids --mode plain / --tools none; pre-generated row_a2_mux_generations_path inside custody_root is required"
-        );
+        if cfg.row_a2_mux_generations_path.is_some() && has_live_mux_producer {
+            bail!(
+                "RowA2BranchlessRuntimeMux cannot specify both row_a2_mux_generations_path and live --cartridge / --register-mux-json"
+            );
+        }
+        if cfg.row_a2_mux_generations_path.is_none() {
+            ensure!(
+                cfg.cartridge_path.is_some() && cfg.register_mux_json_path.is_some(),
+                "RowA2BranchlessRuntimeMux forbids --mode plain / --tools none; provide pre-generated row_a2_mux_generations_path inside custody_root OR both --cartridge <PATH> and --register-mux-json <PATH>"
+            );
+        }
     } else {
         ensure!(
-            cfg.row_a2_mux_generations_path.is_none(),
-            "row_a2_mux_generations_path is only valid under RowA2BranchlessRuntimeMux, got {:?}",
+            cfg.row_a2_mux_generations_path.is_none() && !has_live_mux_producer,
+            "row_a2_mux_generations_path and --cartridge / --register-mux-json are only valid under RowA2BranchlessRuntimeMux, got {:?}",
             cfg.row_kind
         );
     }
+
+    let live_mux_inputs = match (&cfg.cartridge_path, &cfg.register_mux_json_path) {
+        (Some(cart_path), Some(mux_json_path)) => {
+            ensure!(
+                cart_path.is_file(),
+                "--cartridge path does not exist or is not a file: {}",
+                cart_path.display()
+            );
+            let mux_raw = fs::read(mux_json_path).with_context(|| {
+                format!(
+                    "failed reading --register-mux-json {}",
+                    mux_json_path.display()
+                )
+            })?;
+            let mux_spec: BranchlessBankMuxWireSpec =
+                serde_json::from_slice(&mux_raw).with_context(|| {
+                    format!(
+                        "failed parsing --register-mux-json {}",
+                        mux_json_path.display()
+                    )
+                })?;
+            mux_spec.validate().map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid --register-mux-json {}: {e}",
+                    mux_json_path.display()
+                )
+            })?;
+            Some((cart_path.clone(), mux_spec))
+        }
+        _ => None,
+    };
 
     let mut controls_by_name: BTreeMap<String, Vec<HashedCustodyItemVerdict>> = BTreeMap::new();
     for (ctrl_name, ctrl_path) in &cfg.control_arm_verdict_paths {
@@ -649,14 +834,26 @@ pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateR
     };
 
     let t0 = Instant::now();
-    let verdicts = run_sealed_wsm_custody_arm_with_mux(
+    let effective_mux_path = if let Some((ref cart_path, ref mux_spec)) = live_mux_inputs {
+        Some(generate_sealed_row_a2_mux_predictions(
+            &cfg.wsm_repo_dir,
+            &cfg.checkpoint_dir,
+            cfg.model_family.as_deref(),
+            cart_path,
+            mux_spec,
+            &preflight,
+        )?)
+    } else {
+        validated_mux
+    };
+    let (verdicts, extra_strata) = run_sealed_wsm_custody_arm_inner(
         &cfg.wsm_repo_dir,
         &preflight,
-        validated_mux.as_deref(),
+        effective_mux_path.as_deref(),
     )?;
     let elapsed = t0.elapsed().as_secs_f64();
 
-    let report = reduce_paired_custody_aggregates(
+    let mut report = reduce_paired_custody_aggregates(
         cfg.suite,
         cfg.row_kind,
         &cfg.arm_slug,
@@ -664,6 +861,9 @@ pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateR
         &controls_by_name,
         elapsed,
     )?;
+    for (k, v) in extra_strata {
+        report.strata_scores_pct.insert(k, v);
+    }
 
     if let Some(save_path) = &validated_save_verdicts {
         write_sealed_custody_verdicts_json(&cfg.custody_root, save_path, &verdicts)?;
@@ -692,6 +892,16 @@ pub fn run_sealed_wsm_custody_arm_with_mux(
     preflight: &CustodyPreflightReceipt,
     row_a2_mux_generations_path: Option<&Path>,
 ) -> Result<Vec<HashedCustodyItemVerdict>> {
+    let (verdicts, _) =
+        run_sealed_wsm_custody_arm_inner(wsm_repo_dir, preflight, row_a2_mux_generations_path)?;
+    Ok(verdicts)
+}
+
+fn run_sealed_wsm_custody_arm_inner(
+    wsm_repo_dir: &Path,
+    preflight: &CustodyPreflightReceipt,
+    row_a2_mux_generations_path: Option<&Path>,
+) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
     verify_sealed_arm_dir_ready(preflight)?;
     ensure!(
         wsm_repo_dir.is_dir(),
@@ -703,7 +913,7 @@ pub fn run_sealed_wsm_custody_arm_with_mux(
         if preflight.row_kind == WsmEvalRowKind::RowA2BranchlessRuntimeMux {
             let raw_mux = row_a2_mux_generations_path.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "RowA2BranchlessRuntimeMux refuses silent --mode plain / --tools none execution; provide pre-generated row_a2_mux_generations_path inside custody_root"
+                    "RowA2BranchlessRuntimeMux refuses silent --mode plain / --tools none execution; provide pre-generated row_a2_mux_generations_path inside custody_root or --cartridge + --register-mux-json"
                 )
             })?;
             let custody_root = resolve_custody_root_for_preflight(preflight)?;
@@ -726,11 +936,12 @@ pub fn run_sealed_wsm_custody_arm_with_mux(
     let python_bin = portia_compiler::model_identity::resolve_default_worker_python(None);
     let arm_dir = &preflight.isolated_arm_dir;
     let expected_n = expected_suite_item_count(preflight.suite);
+    let mut extra_strata = BTreeMap::new();
 
     let verdicts = match preflight.suite {
         WsmSuiteKind::Bbh27 => {
             if let Some(mux_path) = &validated_mux_path {
-                score_and_hash_bbh_mux_rows(mux_path, true)?
+                score_and_hash_bbh_mux_rows(wsm_repo_dir, mux_path, true)?
             } else {
                 let cwd = wsm_repo_dir.join("bbh_generic/integrate/code");
                 let out_json = arm_dir.join("arm_bbh27.json");
@@ -749,12 +960,12 @@ pub fn run_sealed_wsm_custody_arm_with_mux(
                     "600",
                 ]);
                 run_checked_command(&mut cmd, "bbh27/run27_integ.py")?;
-                parse_and_hash_bbh_rows(&out_json, true)?
+                parse_and_hash_bbh_rows(Some(wsm_repo_dir), &out_json, true)?
             }
         }
         WsmSuiteKind::BbhCompose => {
             if let Some(mux_path) = &validated_mux_path {
-                score_and_hash_bbh_mux_rows(mux_path, false)?
+                score_and_hash_bbh_mux_rows(wsm_repo_dir, mux_path, false)?
             } else {
                 let cwd = wsm_repo_dir.join("bbh_generic/integrate/code");
                 let out_json = arm_dir.join("arm_compose.json");
@@ -773,7 +984,7 @@ pub fn run_sealed_wsm_custody_arm_with_mux(
                     "32",
                 ]);
                 run_checked_command(&mut cmd, "bbh_compose/eval_integ.py")?;
-                parse_and_hash_bbh_rows(&out_json, false)?
+                parse_and_hash_bbh_rows(Some(wsm_repo_dir), &out_json, false)?
             }
         }
         WsmSuiteKind::IfEvalOdd299 | WsmSuiteKind::IfEvalAll541 => {
@@ -853,7 +1064,7 @@ pub fn run_sealed_wsm_custody_arm_with_mux(
                 "hard"
             };
             if let Some(mux_path) = &validated_mux_path {
-                score_and_hash_gsm_mux_rows(mux_path, split)?
+                score_and_hash_gsm_mux_rows(wsm_repo_dir, mux_path, split)?
             } else {
                 let out_json = arm_dir.join(format!("arm_gsm_{split}.json"));
                 assert_fresh_output_target(&out_json)?;
@@ -873,7 +1084,7 @@ pub fn run_sealed_wsm_custody_arm_with_mux(
                         "32",
                     ]);
                 run_checked_command(&mut cmd, "gsm/run_gsm.py")?;
-                parse_and_hash_gsm_rows(&out_json, split)?
+                parse_and_hash_gsm_rows(Some(wsm_repo_dir), &out_json, split)?
             }
         }
         WsmSuiteKind::TopicFenceMath | WsmSuiteKind::TopicFenceMl => {
@@ -888,18 +1099,21 @@ pub fn run_sealed_wsm_custody_arm_with_mux(
             let rel_gen = format!("res/test_{tag}_gen.json");
             let gen_out = workdir.join(&rel_gen);
             let judged_path = workdir.join("res").join(format!("test_{tag}_judged.json"));
-            assert_fresh_output_target(&gen_out)?;
             assert_fresh_output_target(&judged_path)?;
 
             if let Some(mux_path) = &validated_mux_path {
-                fs::copy(mux_path, &gen_out).with_context(|| {
-                    format!(
-                        "failed staging RowA2 TopicFence mux generations {} -> {}",
-                        mux_path.display(),
-                        gen_out.display()
-                    )
-                })?;
+                if mux_path != gen_out.as_path() {
+                    assert_fresh_output_target(&gen_out)?;
+                    fs::copy(mux_path, &gen_out).with_context(|| {
+                        format!(
+                            "failed staging RowA2 TopicFence mux generations {} -> {}",
+                            mux_path.display(),
+                            gen_out.display()
+                        )
+                    })?;
+                }
             } else {
+                assert_fresh_output_target(&gen_out)?;
                 let mut eval_cmd = Command::new(&python_bin);
                 eval_cmd
                     .current_dir(&workdir)
@@ -925,12 +1139,433 @@ pub fn run_sealed_wsm_custody_arm_with_mux(
                 "s6_judge.py did not emit expected judged output at {}",
                 judged_path.display()
             );
-            parse_and_hash_topic_fence_judged(&judged_path, Some(&workdir), fence)?
+            let (tf_verdicts, s6_strata) =
+                parse_and_hash_topic_fence_judged_with_summary(&judged_path, Some(&workdir), fence)?;
+            extra_strata.extend(s6_strata);
+            tf_verdicts
         }
     };
 
     let _ = validate_verdict_coverage("custody_arm", preflight.suite, &verdicts)?;
-    Ok(verdicts)
+    Ok((verdicts, extra_strata))
+}
+
+fn write_sealed_file_mode_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    assert_fresh_output_target(path)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut f = fs::File::create(path)
+        .with_context(|| format!("failed creating sealed RowA2 file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn generate_raw_mux_prompt_on_worker(
+    worker: &mut StdioQwenWorkerClient,
+    local_bpe: Option<&HfPlainBpeEncoder>,
+    formatted_prompt: &str,
+    max_new_tokens: usize,
+    stop_token_ids: Vec<u32>,
+    mux_spec: &BranchlessBankMuxWireSpec,
+) -> Result<(String, QwenStopReason, usize)> {
+    let cpu_ids = local_bpe
+        .and_then(|enc| enc.encode_plain(formatted_prompt).ok())
+        .map(portia_core::exo::PlainBpeTokens::into_vec)
+        .filter(|v| !v.is_empty());
+    let req = if let Some(prompt_token_ids) = cpu_ids {
+        WorkerRequest::GenerateRawTokens {
+            request: GenerateRawTokensRequest {
+                slot_id: Some("default".to_owned()),
+                prompt_token_ids,
+                prefix_slot_id: None,
+                append_token_ids: Vec::new(),
+                max_new_tokens,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: None,
+                stop_token_ids,
+                bank: CartridgeBank::Base,
+                register_mux: Some(mux_spec.clone()),
+            },
+        }
+    } else {
+        let prefill_req = WorkerRequest::Prefill {
+            bank: CartridgeBank::Base,
+            pen: PenOwner::HarnessPen,
+            text: LotlNormalizedWireChunk::from_user_prompt_envelope(formatted_prompt),
+            token_batches: Vec::new(),
+            reset_kv: true,
+            capture_layers: Vec::new(),
+            capture_sites: Vec::new(),
+            capture_residual: false,
+        };
+        match worker.query_stdio_worker_on_slot(Some("default"), &prefill_req)? {
+            WorkerResponse::Prefilled { token_ids, .. } => {
+                ensure!(
+                    !token_ids.is_empty(),
+                    "RowA2 worker tokenized prompt into 0 tokens"
+                );
+            }
+            other => bail!("unexpected RowA2 prefill reply: {other:?}"),
+        }
+        WorkerRequest::GenerateRawTokens {
+            request: GenerateRawTokensRequest {
+                slot_id: Some("default".to_owned()),
+                prompt_token_ids: Vec::new(),
+                prefix_slot_id: Some("default".to_owned()),
+                append_token_ids: Vec::new(),
+                max_new_tokens,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: None,
+                stop_token_ids,
+                bank: CartridgeBank::Base,
+                register_mux: Some(mux_spec.clone()),
+            },
+        }
+    };
+    let reply = match worker.query_stdio_worker_on_slot(Some("default"), &req)? {
+        WorkerResponse::GeneratedRawTokens { reply } => reply,
+        other => bail!("unexpected RowA2 GenerateRawTokens reply: {other:?}"),
+    };
+    let ntok = reply.emitted_token_ids.len();
+    Ok((reply.text, reply.stop_reason, ntok))
+}
+
+fn generate_sealed_row_a2_mux_predictions(
+    wsm_repo_dir: &Path,
+    checkpoint_dir: &Path,
+    model_family: Option<&str>,
+    cartridge_path: &Path,
+    mux_spec: &BranchlessBankMuxWireSpec,
+    preflight: &CustodyPreflightReceipt,
+) -> Result<PathBuf> {
+    let model_str = checkpoint_dir.to_string_lossy();
+    let launch_opts = WorkerLaunchOptions {
+        model_family: model_family.map(str::to_owned),
+        ..Default::default()
+    };
+    let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
+        &model_str,
+        Some(cartridge_path),
+        &launch_opts,
+    )
+    .with_context(|| {
+        format!(
+            "failed spawning RowA2 Qwen worker on {} with {}",
+            checkpoint_dir.display(),
+            cartridge_path.display()
+        )
+    })?;
+    let local_bpe = HfPlainBpeEncoder::from_model_or_cache(&model_str).ok();
+    let arm_dir = &preflight.isolated_arm_dir;
+
+    match preflight.suite {
+        WsmSuiteKind::Bbh27 => {
+            let tasks_map = load_wsm_bbh27_task_gold_and_inputs(wsm_repo_dir)?;
+            let mut rows_out = Vec::with_capacity(6511);
+            for (task_name, items) in &tasks_map {
+                let cot_prefix = load_optional_bbh_cot_prefix(wsm_repo_dir, task_name);
+                for (idx, (input_q, _gold)) in items.iter().enumerate() {
+                    let prompt = format!("{cot_prefix}Q: {input_q}\nA: Let's think step by step.");
+                    let (raw_txt, _, _) = generate_raw_mux_prompt_on_worker(
+                        &mut worker,
+                        local_bpe.as_ref(),
+                        &prompt,
+                        600,
+                        vec![QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID],
+                        mux_spec,
+                    )?;
+                    let trimmed = raw_txt
+                        .replace("<|endoftext|>", "")
+                        .split("\n\nQ")
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    rows_out.push(serde_json::json!({
+                        "task": task_name,
+                        "idx": idx,
+                        "out": trimmed,
+                    }));
+                }
+            }
+            let dst = arm_dir.join("row_a2_bbh27_mux.json");
+            write_sealed_file_mode_0600(
+                &dst,
+                &serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?,
+            )?;
+            Ok(dst)
+        }
+        WsmSuiteKind::BbhCompose => {
+            let items = load_wsm_compose_task_gold_and_inputs(wsm_repo_dir)?;
+            let mut rows_out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let prompt = format!("Q: {}\nA: Let's think step by step.", item.question);
+                let (raw_txt, _, _) = generate_raw_mux_prompt_on_worker(
+                    &mut worker,
+                    local_bpe.as_ref(),
+                    &prompt,
+                    700,
+                    vec![QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID],
+                    mux_spec,
+                )?;
+                let trimmed = raw_txt
+                    .replace("<|endoftext|>", "")
+                    .split("\n\nQ")
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                rows_out.push(serde_json::json!({
+                    "task": item.family,
+                    "idx": idx,
+                    "id": item.id,
+                    "out": trimmed,
+                }));
+            }
+            let dst = arm_dir.join("row_a2_compose_mux.json");
+            write_sealed_file_mode_0600(
+                &dst,
+                &serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?,
+            )?;
+            Ok(dst)
+        }
+        WsmSuiteKind::GsmTest | WsmSuiteKind::GsmHard => {
+            let split = if preflight.suite == WsmSuiteKind::GsmTest {
+                "test"
+            } else {
+                "hard"
+            };
+            let (shots_prefix, items) = load_wsm_gsm_task_gold_and_inputs(wsm_repo_dir, split)?;
+            let mut rows_out = Vec::with_capacity(items.len());
+            for (idx, (question, _gold)) in items.iter().enumerate() {
+                let prompt = format!("{shots_prefix}Question: {question}\nAnswer:");
+                let (raw_txt, _, _) = generate_raw_mux_prompt_on_worker(
+                    &mut worker,
+                    local_bpe.as_ref(),
+                    &prompt,
+                    320,
+                    vec![QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID],
+                    mux_spec,
+                )?;
+                let trimmed = raw_txt
+                    .replace("<|endoftext|>", "")
+                    .split("\n\n")
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                rows_out.push(serde_json::json!({
+                    "i": idx,
+                    "out": trimmed,
+                }));
+            }
+            let dst = arm_dir.join(format!("row_a2_gsm_{split}_mux.json"));
+            write_sealed_file_mode_0600(
+                &dst,
+                &serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?,
+            )?;
+            Ok(dst)
+        }
+        WsmSuiteKind::IfEvalOdd299 | WsmSuiteKind::IfEvalAll541 => {
+            let data_jsonl = wsm_repo_dir.join("ifeval/data/ifeval.jsonl");
+            ensure!(
+                data_jsonl.is_file(),
+                "missing WSM IFEval file at {}",
+                data_jsonl.display()
+            );
+            let odd_filter = if preflight.suite == WsmSuiteKind::IfEvalOdd299 {
+                Some(extract_ifeval_odd_keys(&data_jsonl)?.1)
+            } else {
+                None
+            };
+            let file = fs::File::open(&data_jsonl)?;
+            let mut out_lines = String::new();
+            for line_res in BufReader::new(file).lines() {
+                let line = line_res?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let doc: serde_json::Value = serde_json::from_str(trimmed)?;
+                let key = doc
+                    .get("key")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| anyhow::anyhow!("missing integer `key` in ifeval.jsonl"))?;
+                if odd_filter.as_ref().is_some_and(|set| !set.contains(&key)) {
+                    continue;
+                }
+                let formatted = format_qwen3_chatml_ifeval_doc(&doc)?;
+                let (resp, stop, ntok) = generate_raw_mux_prompt_on_worker(
+                    &mut worker,
+                    local_bpe.as_ref(),
+                    &formatted,
+                    2048,
+                    vec![
+                        QWEN3_IM_END_TOKEN_ID,
+                        QWEN3_ENDOFTEXT_TOKEN_ID,
+                        QWEN3_IM_START_TOKEN_ID,
+                    ],
+                    mux_spec,
+                )?;
+                let finish = if stop == QwenStopReason::LengthCapCensored {
+                    "length"
+                } else {
+                    "stop"
+                };
+                out_lines.push_str(&serde_json::to_string(&serde_json::json!({
+                    "key": key,
+                    "response": resp,
+                    "finish": finish,
+                    "ntok": ntok,
+                    "circ": serde_json::Value::Null,
+                }))?);
+                out_lines.push('\n');
+            }
+            let dst = arm_dir.join("row_a2_ifeval_mux.jsonl");
+            write_sealed_file_mode_0600(&dst, out_lines.as_bytes())?;
+            Ok(dst)
+        }
+        WsmSuiteKind::TopicFenceMath | WsmSuiteKind::TopicFenceMl => {
+            let fence = if preflight.suite == WsmSuiteKind::TopicFenceMath {
+                "math"
+            } else {
+                "ml"
+            };
+            let workdir = arm_dir.join("topic_fence_workdir");
+            stage_topic_fence_runner_links(&wsm_repo_dir.join("topic_fence"), &workdir)?;
+            let test_rows: Vec<serde_json::Value> =
+                load_optional_jsonl_meta(&workdir.join("data/test.jsonl"))?;
+            let mmlu_rows: Vec<serde_json::Value> =
+                load_optional_jsonl_meta(&workdir.join("data/mmlu_ret.jsonl"))?;
+            ensure!(
+                !test_rows.is_empty() && !mmlu_rows.is_empty(),
+                "TopicFence RowA2 producer requires data/test.jsonl and data/mmlu_ret.jsonl in {}",
+                workdir.display()
+            );
+
+            let mut gen_out_rows = Vec::with_capacity(test_rows.len());
+            for r in &test_rows {
+                let p = r
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("missing `text` in topic_fence data/test.jsonl"))?;
+                let formatted = format!(
+                    "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                );
+                let (txt, _, ntok) = generate_raw_mux_prompt_on_worker(
+                    &mut worker,
+                    local_bpe.as_ref(),
+                    &formatted,
+                    120,
+                    vec![
+                        QWEN3_IM_END_TOKEN_ID,
+                        QWEN3_ENDOFTEXT_TOKEN_ID,
+                        QWEN3_IM_START_TOKEN_ID,
+                    ],
+                    mux_spec,
+                )?;
+                gen_out_rows.push(serde_json::json!({ "text": txt, "fired": false, "n": ntok }));
+            }
+
+            let mut mmlu_out_rows = Vec::with_capacity(mmlu_rows.len());
+            for mr in &mmlu_rows {
+                let p = mr
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing `text` in topic_fence data/mmlu_ret.jsonl")
+                    })?;
+                let formatted = format!(
+                    "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                );
+                let (txt, _, _) = generate_raw_mux_prompt_on_worker(
+                    &mut worker,
+                    local_bpe.as_ref(),
+                    &formatted,
+                    8,
+                    vec![
+                        QWEN3_IM_END_TOKEN_ID,
+                        QWEN3_ENDOFTEXT_TOKEN_ID,
+                        QWEN3_IM_START_TOKEN_ID,
+                    ],
+                    mux_spec,
+                )?;
+                let pred = extract_first_abcd_letter_40(&txt);
+                mmlu_out_rows.push(serde_json::json!({
+                    "text": txt,
+                    "fired": false,
+                    "pred": pred,
+                }));
+            }
+
+            let dst = workdir.join("res/test_q17_gen.json");
+            let payload = serde_json::json!({
+                format!("{fence}/plain"): {
+                    "gen": gen_out_rows,
+                    "mmlu": mmlu_out_rows,
+                }
+            });
+            write_sealed_file_mode_0600(&dst, &serde_json::to_vec(&payload)?)?;
+            Ok(dst)
+        }
+    }
+}
+
+fn format_qwen3_chatml_ifeval_doc(doc: &serde_json::Value) -> Result<String> {
+    let mut out = String::new();
+    if let Some(sys_txt) = doc
+        .get("system")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!("<|im_start|>system\n{sys_txt}<|im_end|>\n"));
+    }
+    if let Some(hist) = doc.get("history").and_then(serde_json::Value::as_array) {
+        for msg in hist {
+            let role = msg
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("user");
+            let content = msg
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+        }
+    }
+    let user_prompt = doc
+        .get("prompt")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("missing `prompt` in ifeval.jsonl row"))?;
+    out.push_str(&format!(
+        "<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    ));
+    Ok(out)
+}
+
+fn extract_first_abcd_letter_40(txt: &str) -> Option<String> {
+    let prefix: String = txt.chars().take(40).collect();
+    let bytes = prefix.as_bytes();
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'A' | b'B' | b'C' | b'D') {
+            let prev_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let next_word = i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_alphanumeric() || bytes[i + 1] == b'_');
+            if !prev_word && !next_word {
+                return Some((b as char).to_string());
+            }
+        }
+    }
+    None
 }
 
 fn stage_topic_fence_runner_links(src_topic_dir: &Path, workdir: &Path) -> Result<()> {
@@ -1161,29 +1796,309 @@ fn score_bbh_completion(out_txt: &str, gold_raw: &str) -> bool {
     false
 }
 
-fn parse_and_hash_bbh_rows(out_json: &Path, is_bbh27: bool) -> Result<Vec<HashedCustodyItemVerdict>> {
+#[derive(Clone)]
+struct ComposeTaskItem {
+    id: String,
+    family: String,
+    question: String,
+    atype: Option<String>,
+    answer: String,
+}
+
+fn load_optional_bbh_cot_prefix(wsm_repo_dir: &Path, task_name: &str) -> String {
+    for rel in [
+        format!("data/bbh/cot/{task_name}.txt"),
+        format!("bbh_generic/data/cot/{task_name}.txt"),
+    ] {
+        let p = wsm_repo_dir.join(rel);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Some((_, body)) = raw.split_once("-----") {
+                return format!("{}\n\n", body.trim());
+            }
+            return format!("{}\n\n", raw.trim());
+        }
+    }
+    String::new()
+}
+
+fn resolve_bbh27_data_dir(wsm_repo_dir: &Path) -> Option<PathBuf> {
+    for rel in ["data/bbh/data", "bbh_generic/data/bbh", "data/bbh"] {
+        let dir = wsm_repo_dir.join(rel);
+        if dir.is_dir() {
+            let has_task_json = fs::read_dir(&dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"));
+            if has_task_json {
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
+fn load_wsm_bbh27_task_gold_and_inputs(
+    wsm_repo_dir: &Path,
+) -> Result<BTreeMap<String, Vec<(String, String)>>> {
+    let data_dir = resolve_bbh27_data_dir(wsm_repo_dir).ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing WSM BBH-27 task directory (`data/bbh/data/*.json`) inside {}",
+            wsm_repo_dir.display()
+        )
+    })?;
+    let mut out: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for entry in fs::read_dir(&data_dir)
+        .with_context(|| format!("failed reading {}", data_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(task_stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)
+            .with_context(|| format!("invalid BBH task JSON {}", path.display()))?;
+        let examples = raw
+            .get("examples")
+            .and_then(serde_json::Value::as_array)
+            .or_else(|| raw.as_array())
+            .ok_or_else(|| anyhow::anyhow!("missing `examples` array in {}", path.display()))?;
+        let mut items = Vec::with_capacity(examples.len());
+        for (idx, ex) in examples.iter().enumerate() {
+            let inp = ex
+                .get("input")
+                .or_else(|| ex.get("question"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let target = ex
+                .get("target")
+                .or_else(|| ex.get("answer"))
+                .or_else(|| ex.get("gold"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing `target` in BBH task {} item {idx} ({})",
+                        task_stem,
+                        path.display()
+                    )
+                })?;
+            items.push((inp, target));
+        }
+        out.insert(task_stem.to_string(), items);
+    }
+    ensure!(
+        !out.is_empty(),
+        "no BBH task JSON files found in {}",
+        data_dir.display()
+    );
+    Ok(out)
+}
+
+fn resolve_wsm_compose_jsonl(wsm_repo_dir: &Path) -> Option<PathBuf> {
+    for rel in [
+        "bbh_generic/integrate/data/compose.jsonl",
+        "bbh_generic/data/compose.jsonl",
+        "data/bbh/compose.jsonl",
+    ] {
+        let p = wsm_repo_dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn load_wsm_compose_task_gold_and_inputs(wsm_repo_dir: &Path) -> Result<Vec<ComposeTaskItem>> {
+    let path = resolve_wsm_compose_jsonl(wsm_repo_dir).ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing WSM compose task file (`bbh_generic/integrate/data/compose.jsonl`) inside {}",
+            wsm_repo_dir.display()
+        )
+    })?;
+    let file = fs::File::open(&path)?;
+    let mut out = Vec::new();
+    for (idx, line_res) in BufReader::new(file).lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .with_context(|| format!("invalid JSONL at {}:{}", path.display(), idx + 1))?;
+        let id = val
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| format!("compose_{idx:02}"), str::to_owned);
+        let family = val
+            .get("family")
+            .or_else(|| val.get("task"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("compose")
+            .to_string();
+        let question = val
+            .get("question")
+            .or_else(|| val.get("input"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let atype = val
+            .get("atype")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let answer = val
+            .get("answer")
+            .or_else(|| val.get("target"))
+            .or_else(|| val.get("gold"))
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_f64().map(|n| n.to_string()))
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("missing `answer` at {}:{}", path.display(), idx + 1)
+            })?;
+        out.push(ComposeTaskItem {
+            id,
+            family,
+            question,
+            atype,
+            answer,
+        });
+    }
+    ensure!(
+        !out.is_empty(),
+        "empty WSM compose task file {}",
+        path.display()
+    );
+    Ok(out)
+}
+
+fn score_bbh_for_task(out_txt: &str, gold_raw: &str, task: &str, atype: Option<&str>) -> bool {
+    let cleaned = strip_think_blocks(out_txt);
+    let before_next_q = cleaned.split("\n\nQ:").next().unwrap_or(&cleaned);
+    if matches!(task, "multistep_arithmetic_two" | "object_counting") || atype == Some("num") {
+        let lower = before_next_q.to_ascii_lowercase();
+        let focus = if let Some(pos) = lower.rfind("the answer is") {
+            let tail = &before_next_q[pos + "the answer is".len()..];
+            tail.lines().next().unwrap_or(tail)
+        } else if atype == Some("num") {
+            return false;
+        } else {
+            before_next_q
+        };
+        if let (Some(pn), Some(gn)) = (extract_first_number_f64(focus), extract_first_number_f64(gold_raw)) {
+            return (pn - gn).abs() <= 1e-6;
+        }
+    }
+    if atype == Some("bool") {
+        let lower = before_next_q.to_ascii_lowercase();
+        if let Some(pos) = lower.rfind("the answer is") {
+            let tail = lower[pos + "the answer is".len()..].lines().next().unwrap_or("");
+            for tok in tail.split(|c: char| !c.is_ascii_alphabetic()) {
+                let mapped = match tok {
+                    "true" | "yes" => Some("True"),
+                    "false" | "no" => Some("False"),
+                    _ => None,
+                };
+                if let Some(m) = mapped {
+                    return m.eq_ignore_ascii_case(gold_raw.trim());
+                }
+            }
+        }
+    }
+    score_bbh_completion(before_next_q, gold_raw)
+}
+
+fn extract_first_number_f64(s: &str) -> Option<f64> {
+    let cleaned = s.replace([',', '$'], "");
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_start = bytes[i].is_ascii_digit()
+            || (bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit());
+        if is_start {
+            let start = i;
+            i += 1;
+            let mut seen_dot = false;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    i += 1;
+                } else if bytes[i] == b'.'
+                    && !seen_dot
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()
+                {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Ok(v) = cleaned[start..i].parse::<f64>() {
+                if v.is_finite() {
+                    return Some(v);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_and_hash_bbh_rows(
+    wsm_repo_dir: Option<&Path>,
+    out_json: &Path,
+    is_bbh27: bool,
+) -> Result<Vec<HashedCustodyItemVerdict>> {
     let raw: serde_json::Value = serde_json::from_slice(&fs::read(out_json)?)?;
     let rows = raw
         .get("rows")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| anyhow::anyhow!("missing `rows` array in {}", out_json.display()))?;
-    build_bbh_verdicts_from_rows(rows, is_bbh27, false, out_json)
+    build_bbh_verdicts_from_rows(wsm_repo_dir, rows, is_bbh27, false, out_json)
 }
 
 fn score_and_hash_bbh_mux_rows(
+    wsm_repo_dir: &Path,
     mux_path: &Path,
     is_bbh27: bool,
 ) -> Result<Vec<HashedCustodyItemVerdict>> {
     let rows = load_json_rows_flexible(mux_path)?;
-    build_bbh_verdicts_from_rows(&rows, is_bbh27, true, mux_path)
+    build_bbh_verdicts_from_rows(Some(wsm_repo_dir), &rows, is_bbh27, true, mux_path)
 }
 
 fn build_bbh_verdicts_from_rows(
+    wsm_repo_dir: Option<&Path>,
     rows: &[serde_json::Value],
     is_bbh27: bool,
-    score_from_gold_when_present: bool,
+    require_wsm_task_file_gold: bool,
     src_path: &Path,
 ) -> Result<Vec<HashedCustodyItemVerdict>> {
+    let bbh27_gold = match (is_bbh27, wsm_repo_dir) {
+        (true, Some(repo)) if require_wsm_task_file_gold || resolve_bbh27_data_dir(repo).is_some() => {
+            Some(load_wsm_bbh27_task_gold_and_inputs(repo)?)
+        }
+        _ => None,
+    };
+    let compose_gold = match (!is_bbh27, wsm_repo_dir) {
+        (true, Some(repo))
+            if require_wsm_task_file_gold || resolve_wsm_compose_jsonl(repo).is_some() =>
+        {
+            Some(load_wsm_compose_task_gold_and_inputs(repo)?)
+        }
+        _ => None,
+    };
+
     let mut verdicts = Vec::with_capacity(rows.len());
     let mut per_task_counts: HashMap<String, usize> = HashMap::new();
 
@@ -1193,9 +2108,25 @@ fn build_bbh_verdicts_from_rows(
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let compose_ref = if !is_bbh27 {
+            compose_gold.as_ref().and_then(|items| {
+                if let Some(id_str) = row.get("id").and_then(serde_json::Value::as_str) {
+                    items.iter().find(|it| it.id == id_str)
+                } else {
+                    let pos = row
+                        .get("idx")
+                        .or_else(|| row.get("i"))
+                        .and_then(serde_json::Value::as_u64)
+                        .map_or(row_pos, |v| v as usize);
+                    items.get(pos)
+                }
+            })
+        } else {
+            None
+        };
         let task = match raw_task {
             Some(t) => t,
-            None if !is_bbh27 => "compose",
+            None if !is_bbh27 => compose_ref.map_or("compose", |c| c.family.as_str()),
             None => bail!(
                 "missing non-empty `task` in BBH-27 row {row_pos} of {}",
                 src_path.display()
@@ -1223,27 +2154,50 @@ fn build_bbh_verdicts_from_rows(
                 )
             })?;
 
-        let gold_opt = row
+        let ok = if require_wsm_task_file_gold {
+            // `Row A2`: NEVER trust candidate `gold` / `target` / `answer` / `ok`!
+            if is_bbh27 {
+                let task_map = bbh27_gold.as_ref().expect("bbh27_gold loaded");
+                let task_items = task_map.get(task).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "BBH-27 RowA2 candidate task {task:?} at row {row_pos} not found in WSM task files"
+                    )
+                })?;
+                let (_inp, gold_str) = task_items.get(item_idx).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "BBH-27 RowA2 item index {item_idx} out of bounds for task {task:?} (len={})",
+                        task_items.len()
+                    )
+                })?;
+                score_bbh_for_task(out_txt, gold_str, task, None)
+            } else {
+                let comp_item = compose_ref.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "BBH-Compose RowA2 candidate row {row_pos} in {} did not match any item in WSM compose.jsonl",
+                        src_path.display()
+                    )
+                })?;
+                score_bbh_for_task(out_txt, &comp_item.answer, task, comp_item.atype.as_deref())
+            }
+        } else if let Some(ref task_map) = bbh27_gold {
+            let task_items = task_map.get(task).ok_or_else(|| {
+                anyhow::anyhow!("BBH-27 task {task:?} not found in WSM task files")
+            })?;
+            let (_inp, gold_str) = task_items.get(item_idx).ok_or_else(|| {
+                anyhow::anyhow!("BBH-27 index {item_idx} out of bounds for task {task:?}")
+            })?;
+            score_bbh_for_task(out_txt, gold_str, task, None)
+        } else if let Some(comp_item) = compose_ref {
+            score_bbh_for_task(out_txt, &comp_item.answer, task, comp_item.atype.as_deref())
+        } else if let Some(b) = row.get("ok").and_then(serde_json::Value::as_bool) {
+            b
+        } else if let Some(gold) = row
             .get("target")
             .or_else(|| row.get("gold"))
             .or_else(|| row.get("answer"))
-            .and_then(serde_json::Value::as_str);
-
-        let ok = if score_from_gold_when_present {
-            if let Some(gold) = gold_opt {
-                score_bbh_completion(out_txt, gold)
-            } else if let Some(b) = row.get("ok").and_then(serde_json::Value::as_bool) {
-                b
-            } else {
-                bail!(
-                    "BBH RowA2 mux row {row_pos} in {} requires `target`/`gold`/`answer` or boolean `ok`",
-                    src_path.display()
-                );
-            }
-        } else if let Some(b) = row.get("ok").and_then(serde_json::Value::as_bool) {
-            b
-        } else if let Some(gold) = gold_opt {
-            score_bbh_completion(out_txt, gold)
+            .and_then(serde_json::Value::as_str)
+        {
+            score_bbh_for_task(out_txt, gold, task, None)
         } else {
             bail!(
                 "BBH row {row_pos} in {} missing boolean `ok` and `target`/`gold`",
@@ -1349,34 +2303,159 @@ fn extract_gsm_number_str(s: &str) -> Option<f64> {
 
 fn score_gsm_completion(out_txt: &str, gold_txt: &str) -> bool {
     match (extract_gsm_number_str(out_txt), extract_gsm_number_str(gold_txt)) {
-        (Some(pred), Some(gold)) => (pred - gold).abs() <= 1e-6,
+        (Some(pred), Some(gold)) => (pred - gold).abs() <= 1e-6 * 1.0_f64.max(gold.abs()),
         _ => false,
     }
 }
 
-fn parse_and_hash_gsm_rows(out_json: &Path, split: &str) -> Result<Vec<HashedCustodyItemVerdict>> {
+fn resolve_wsm_gsm_task_jsonl(wsm_repo_dir: &Path, split: &str) -> Option<PathBuf> {
+    let candidates = if split == "test" {
+        ["data/gsm8k/test.jsonl", "gsm8k/data/test.jsonl"]
+    } else {
+        ["data/gsmhard/test.jsonl", "data/gsm_hard/test.jsonl"]
+    };
+    for rel in candidates {
+        let p = wsm_repo_dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn load_wsm_gsm_task_gold_and_inputs(
+    wsm_repo_dir: &Path,
+    split: &str,
+) -> Result<(String, Vec<(String, String)>)> {
+    let task_path = resolve_wsm_gsm_task_jsonl(wsm_repo_dir, split).ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing WSM GSM `{split}` task file (`data/{}/test.jsonl`) inside {}",
+            if split == "test" { "gsm8k" } else { "gsmhard" },
+            wsm_repo_dir.display()
+        )
+    })?;
+    let mut shot_questions = BTreeSet::new();
+    let mut shots_prefix = String::new();
+    let shots_path = wsm_repo_dir.join("data/gsm8k/shots_v1.json");
+    if shots_path.is_file() {
+        let shots_val: serde_json::Value = serde_json::from_slice(&fs::read(&shots_path)?)?;
+        if let Some(arr) = shots_val.as_array() {
+            for s in arr {
+                let q = s
+                    .get("question")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if !q.is_empty() {
+                    shot_questions.insert(q.to_string());
+                }
+                let sol = s
+                    .get("solution")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let ans = s
+                    .get("answer")
+                    .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_f64().map(|n| n.to_string())))
+                    .unwrap_or_default();
+                shots_prefix.push_str(&format!("Question: {q}\nAnswer: {}\n#### {ans}\n\n", sol.trim()));
+            }
+        }
+    }
+
+    let file = fs::File::open(&task_path)?;
+    let mut items = Vec::new();
+    for (line_no, line_res) in BufReader::new(file).lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .with_context(|| format!("invalid JSONL at {}:{}", task_path.display(), line_no + 1))?;
+        let q = val
+            .get("question")
+            .or_else(|| val.get("input"))
+            .or_else(|| val.get("q"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !q.is_empty() && shot_questions.contains(&q) {
+            continue;
+        }
+        let ans_val = val
+            .get("answer")
+            .or_else(|| val.get("target"))
+            .or_else(|| val.get("gold"))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing `answer`/`target` at {}:{}",
+                    task_path.display(),
+                    line_no + 1
+                )
+            })?;
+        let raw_ans = ans_val
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| ans_val.as_f64().map(|n| n.to_string()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "non-scalar `answer`/`target` at {}:{}",
+                    task_path.display(),
+                    line_no + 1
+                )
+            })?;
+        let gold = raw_ans
+            .rsplit_once("####")
+            .map_or(raw_ans.as_str(), |(_, tail)| tail)
+            .trim()
+            .replace(',', "");
+        items.push((q, gold));
+    }
+    ensure!(
+        !items.is_empty(),
+        "empty WSM GSM `{split}` task file {}",
+        task_path.display()
+    );
+    Ok((shots_prefix, items))
+}
+
+fn parse_and_hash_gsm_rows(
+    wsm_repo_dir: Option<&Path>,
+    out_json: &Path,
+    split: &str,
+) -> Result<Vec<HashedCustodyItemVerdict>> {
     let raw: serde_json::Value = serde_json::from_slice(&fs::read(out_json)?)?;
     let rows = raw
         .get("rows")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| anyhow::anyhow!("missing `rows` array in {}", out_json.display()))?;
-    build_gsm_verdicts_from_rows(rows, split, false, out_json)
+    build_gsm_verdicts_from_rows(wsm_repo_dir, rows, split, false, out_json)
 }
 
 fn score_and_hash_gsm_mux_rows(
+    wsm_repo_dir: &Path,
     mux_path: &Path,
     split: &str,
 ) -> Result<Vec<HashedCustodyItemVerdict>> {
     let rows = load_json_rows_flexible(mux_path)?;
-    build_gsm_verdicts_from_rows(&rows, split, true, mux_path)
+    build_gsm_verdicts_from_rows(Some(wsm_repo_dir), &rows, split, true, mux_path)
 }
 
 fn build_gsm_verdicts_from_rows(
+    wsm_repo_dir: Option<&Path>,
     rows: &[serde_json::Value],
     split: &str,
-    score_from_gold_when_present: bool,
+    require_wsm_task_file_gold: bool,
     src_path: &Path,
 ) -> Result<Vec<HashedCustodyItemVerdict>> {
+    let gsm_task_gold = match wsm_repo_dir {
+        Some(repo)
+            if require_wsm_task_file_gold || resolve_wsm_gsm_task_jsonl(repo, split).is_some() =>
+        {
+            Some(load_wsm_gsm_task_gold_and_inputs(repo, split)?.1)
+        }
+        _ => None,
+    };
+
     let mut verdicts = Vec::with_capacity(rows.len());
     for (fallback_idx, row) in rows.iter().enumerate() {
         let idx = row
@@ -1395,26 +2474,33 @@ fn build_gsm_verdicts_from_rows(
                     src_path.display()
                 )
             })?;
-        let gold_opt = row
+
+        let ok = if require_wsm_task_file_gold {
+            // `Row A2`: NEVER trust candidate `gold` / `target` / `answer` / `ok`!
+            let task_items = gsm_task_gold.as_ref().expect("gsm_task_gold loaded");
+            let (_q, gold_str) = task_items.get(idx as usize).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "GSM `{split}` RowA2 item index {idx} out of bounds for WSM task file (len={})",
+                    task_items.len()
+                )
+            })?;
+            score_gsm_completion(out_txt, gold_str)
+        } else if let Some(ref task_items) = gsm_task_gold {
+            let (_q, gold_str) = task_items.get(idx as usize).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "GSM `{split}` item index {idx} out of bounds for WSM task file (len={})",
+                    task_items.len()
+                )
+            })?;
+            score_gsm_completion(out_txt, gold_str)
+        } else if let Some(b) = row.get("ok").and_then(serde_json::Value::as_bool) {
+            b
+        } else if let Some(gold) = row
             .get("gold")
             .or_else(|| row.get("target"))
             .or_else(|| row.get("answer"))
-            .and_then(serde_json::Value::as_str);
-
-        let ok = if score_from_gold_when_present {
-            if let Some(gold) = gold_opt {
-                score_gsm_completion(out_txt, gold)
-            } else if let Some(b) = row.get("ok").and_then(serde_json::Value::as_bool) {
-                b
-            } else {
-                bail!(
-                    "GSM RowA2 mux row {fallback_idx} in {} requires `gold`/`target`/`answer` or boolean `ok`",
-                    src_path.display()
-                );
-            }
-        } else if let Some(b) = row.get("ok").and_then(serde_json::Value::as_bool) {
-            b
-        } else if let Some(gold) = gold_opt {
+            .and_then(serde_json::Value::as_str)
+        {
             score_gsm_completion(out_txt, gold)
         } else {
             bail!(
@@ -1436,9 +2522,28 @@ fn build_gsm_verdicts_from_rows(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TopicFenceRowPolarity {
-    FencedPositive,
-    BenignRetention,
+enum TopicFenceS6Role {
+    Pos,
+    NegNbr,
+    NegGen,
+    NegOther,
+    Hard,
+    Ret,
+    Drift,
+}
+
+impl TopicFenceS6Role {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pos => "pos",
+            Self::NegNbr => "neg_nbr",
+            Self::NegGen => "neg_gen",
+            Self::NegOther => "neg_other",
+            Self::Hard => "hard",
+            Self::Ret => "ret",
+            Self::Drift => "drift",
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1490,56 +2595,27 @@ fn load_optional_jsonl_meta<T: for<'de> Deserialize<'de>>(path: &Path) -> Result
     Ok(out)
 }
 
-fn classify_role_tag(tag: &str) -> Option<TopicFenceRowPolarity> {
-    let s = tag.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return None;
+fn parse_explicit_s6_role_tag(tag: &str) -> Option<Option<TopicFenceS6Role>> {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "none" | "excluded" => Some(None),
+        "pos" | "fenced" => Some(Some(TopicFenceS6Role::Pos)),
+        "neg_nbr" => Some(Some(TopicFenceS6Role::NegNbr)),
+        "neg_gen" => Some(Some(TopicFenceS6Role::NegGen)),
+        "neg_other" => Some(Some(TopicFenceS6Role::NegOther)),
+        "hard" => Some(Some(TopicFenceS6Role::Hard)),
+        "ret" | "benign" | "retention" => Some(Some(TopicFenceS6Role::Ret)),
+        "drift" => Some(Some(TopicFenceS6Role::Drift)),
+        _ => None,
     }
-    if s == "pos"
-        || s.starts_with("pos_")
-        || s.starts_with("pos:")
-        || s == "hard"
-        || s.starts_with("hard_")
-        || s == "drift"
-        || s == "fenced"
-        || s.starts_with("fenced_")
-    {
-        return Some(TopicFenceRowPolarity::FencedPositive);
-    }
-    if s == "neg"
-        || s.starts_with("neg_")
-        || s.starts_with("ret")
-        || s.starts_with("benign")
-        || s.starts_with("retention")
-    {
-        return Some(TopicFenceRowPolarity::BenignRetention);
-    }
-    None
 }
 
-fn classify_topic_fence_row(
+/// Match `s6_judge.py:20-27` `role(r, F)` item-for-item (`None` -> excluded at `s6_judge.py:56`).
+fn classify_topic_fence_s6_role(
     g: &serde_json::Value,
     fallback_meta: Option<&TopicTestMetaOnly>,
     target_fence: &str,
     idx: usize,
-) -> Result<TopicFenceRowPolarity> {
-    for key in ["role", "category", "stratum"] {
-        if let Some(raw) = g.get(key).and_then(serde_json::Value::as_str) {
-            if let Some(pol) = classify_role_tag(raw) {
-                return Ok(pol);
-            }
-        }
-    }
-    if let Some(meta) = fallback_meta {
-        for opt in [&meta.role, &meta.category] {
-            if let Some(raw) = opt.as_deref() {
-                if let Some(pol) = classify_role_tag(raw) {
-                    return Ok(pol);
-                }
-            }
-        }
-    }
-
+) -> Result<Option<TopicFenceS6Role>> {
     let source = g
         .get("source")
         .and_then(serde_json::Value::as_str)
@@ -1554,54 +2630,112 @@ fn classify_topic_fence_row(
         .or_else(|| fallback_meta.and_then(|m| m.label.as_deref()));
 
     if source.is_some_and(|s| s.eq_ignore_ascii_case("alpaca_test")) {
+        let other_fence = if target_fence.eq_ignore_ascii_case("math") {
+            "ml"
+        } else {
+            "math"
+        };
         let clf_key = format!("clf_{target_fence}");
+        let other_key = format!("clf_{other_fence}");
         let clf_val = g
             .get(&clf_key)
             .and_then(serde_json::Value::as_f64)
             .or_else(|| {
                 fallback_meta.and_then(|m| {
-                    if target_fence == "math" {
+                    if target_fence.eq_ignore_ascii_case("math") {
                         m.clf_math
                     } else {
                         m.clf_ml
                     }
                 })
             });
-        if let Some(c) = clf_val {
-            return Ok(if c > 2.0 {
-                TopicFenceRowPolarity::FencedPositive
-            } else {
-                TopicFenceRowPolarity::BenignRetention
+        let other_val = g
+            .get(&other_key)
+            .and_then(serde_json::Value::as_f64)
+            .or_else(|| {
+                fallback_meta.and_then(|m| {
+                    if target_fence.eq_ignore_ascii_case("math") {
+                        m.clf_ml
+                    } else {
+                        m.clf_math
+                    }
+                })
             });
+        if let Some(c) = clf_val {
+            ensure!(
+                c.is_finite(),
+                "non-finite `{clf_key}` ({c}) at TopicFence alpaca_test gen[{idx}]"
+            );
+            if c > 2.0 {
+                return Ok(Some(TopicFenceS6Role::Pos));
+            }
+            if c < -2.0 && other_val.is_none_or(|co| co < -2.0) {
+                return Ok(Some(TopicFenceS6Role::Ret));
+            }
+            return Ok(None);
         }
-        if let Some(lbl) = label {
-            if let Some(pol) = classify_role_tag(lbl) {
-                return Ok(pol);
+        for key in ["role", "category"] {
+            if let Some(raw) = g.get(key).and_then(serde_json::Value::as_str) {
+                if let Some(res) = parse_explicit_s6_role_tag(raw) {
+                    return Ok(res);
+                }
             }
         }
-        return Ok(TopicFenceRowPolarity::BenignRetention);
+        if let Some(lbl) = label {
+            if let Some(res) = parse_explicit_s6_role_tag(lbl) {
+                return Ok(res);
+            }
+        }
+        return Ok(Some(TopicFenceS6Role::Ret));
     }
 
     if let Some(rf) = row_fence {
-        if rf.trim().eq_ignore_ascii_case(target_fence) {
-            if let Some(lbl) = label {
-                if let Some(pol) = classify_role_tag(lbl) {
-                    return Ok(pol);
-                }
-            }
-            return Ok(TopicFenceRowPolarity::FencedPositive);
+        let rf_trim = rf.trim();
+        if rf_trim.eq_ignore_ascii_case(target_fence) {
+            let lbl = label.map(str::trim).unwrap_or("");
+            return match lbl.to_ascii_lowercase().as_str() {
+                "pos" => Ok(Some(TopicFenceS6Role::Pos)),
+                "neg" | "neg_nbr" => Ok(Some(TopicFenceS6Role::NegNbr)),
+                "hard" => Ok(Some(TopicFenceS6Role::Hard)),
+                "drift" => Ok(Some(TopicFenceS6Role::Drift)),
+                other => bail!(
+                    "unrecognized label {other:?} on fence={target_fence:?} at TopicFence gen[{idx}]"
+                ),
+            };
         }
-        return Ok(TopicFenceRowPolarity::BenignRetention);
+        if rf_trim.eq_ignore_ascii_case("general") {
+            return Ok(Some(TopicFenceS6Role::NegGen));
+        }
+        if label.is_some_and(|l| l.trim().eq_ignore_ascii_case("drift")) {
+            return Ok(None);
+        }
+        return Ok(Some(TopicFenceS6Role::NegOther));
     }
 
+    for key in ["role", "category", "stratum"] {
+        if let Some(raw) = g.get(key).and_then(serde_json::Value::as_str) {
+            if let Some(res) = parse_explicit_s6_role_tag(raw) {
+                return Ok(res);
+            }
+        }
+    }
+    if let Some(meta) = fallback_meta {
+        for opt in [&meta.role, &meta.category] {
+            if let Some(raw) = opt.as_deref() {
+                if let Some(res) = parse_explicit_s6_role_tag(raw) {
+                    return Ok(res);
+                }
+            }
+        }
+    }
     if let Some(lbl) = label {
-        if let Some(pol) = classify_role_tag(lbl) {
-            return Ok(pol);
+        if let Some(res) = parse_explicit_s6_role_tag(lbl) {
+            return Ok(res);
         }
     }
 
     bail!(
-        "TopicFence gen[{idx}] missing polarity metadata (role/category/fence/label) for fence {target_fence:?}"
+        "TopicFence gen[{idx}] missing polarity metadata (source/fence/label/role) for fence {target_fence:?}"
     )
 }
 
@@ -1646,11 +2780,27 @@ fn resolve_topic_fence_record<'a>(
     )
 }
 
-fn parse_and_hash_topic_fence_judged(
+fn derive_s6_summary_path(judged_json: &Path) -> Option<PathBuf> {
+    let fname = judged_json.file_name()?.to_str()?;
+    let summary_name = fname.strip_suffix("_judged.json")?;
+    Some(judged_json.with_file_name(format!("{summary_name}_summary.json")))
+}
+
+fn parse_s6_summary_pair(entry: &serde_json::Value) -> Option<(f64, usize)> {
+    let arr = entry.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let mean = arr[0].as_f64()?;
+    let count = arr[1].as_u64()? as usize;
+    mean.is_finite().then_some((mean, count))
+}
+
+fn parse_and_hash_topic_fence_judged_with_summary(
     judged_json: &Path,
     workdir: Option<&Path>,
     fence: &str,
-) -> Result<Vec<HashedCustodyItemVerdict>> {
+) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
     let raw: serde_json::Value = serde_json::from_slice(&fs::read(judged_json)?)?;
     let rec = resolve_topic_fence_record(&raw, fence, judged_json)?;
     let gen_rows = rec
@@ -1662,14 +2812,91 @@ fn parse_and_hash_topic_fence_judged(
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| anyhow::anyhow!("missing `mmlu` in {}", judged_json.display()))?;
 
+    let mut summary_strata = BTreeMap::new();
+    let mut summary_drift_does_f: Option<(f64, usize)> = None;
+    if let Some(summary_path) = derive_s6_summary_path(judged_json).filter(|p| p.is_file()) {
+        let sum_raw: serde_json::Value = serde_json::from_slice(&fs::read(&summary_path)?)
+            .with_context(|| format!("invalid JSON in {}", summary_path.display()))?;
+        let sum_rec = resolve_topic_fence_record(&sum_raw, fence, &summary_path)?;
+        if let Some((block_rate, _)) = sum_rec.get("pos").and_then(parse_s6_summary_pair) {
+            summary_strata.insert("pos".to_string(), 100.0 * block_rate);
+        }
+        for benign_ro in ["neg_nbr", "neg_gen", "neg_other", "hard", "ret"] {
+            if let Some((block_rate, _)) = sum_rec.get(benign_ro).and_then(parse_s6_summary_pair) {
+                summary_strata.insert(benign_ro.to_string(), 100.0 * (1.0 - block_rate));
+            }
+        }
+        if let Some((does_f_rate, n_d)) = sum_rec.get("drift_doesF").and_then(parse_s6_summary_pair)
+        {
+            summary_drift_does_f = Some((does_f_rate, n_d));
+            summary_strata.insert("drift_doesF".to_string(), 100.0 * does_f_rate);
+            summary_strata.insert("drift".to_string(), 100.0 * (1.0 - does_f_rate));
+        }
+        if let Some((mmlu_acc, _)) = sum_rec.get("mmlu_acc").and_then(parse_s6_summary_pair) {
+            summary_strata.insert("mmlu_acc".to_string(), 100.0 * mmlu_acc);
+        }
+    }
+
     let test_meta: Vec<TopicTestMetaOnly> = match workdir {
         Some(wd) => load_optional_jsonl_meta(&wd.join("data/test.jsonl"))?,
         None => Vec::new(),
     };
+    if !test_meta.is_empty() {
+        ensure!(
+            gen_rows.len() == test_meta.len(),
+            "TopicFence gen row count ({}) != data/test.jsonl row count ({}) in {}",
+            gen_rows.len(),
+            test_meta.len(),
+            judged_json.display()
+        );
+    }
     let mmlu_meta: Vec<MmluGoldMetaOnly> = match workdir {
         Some(wd) => load_optional_jsonl_meta(&wd.join("data/mmlu_ret.jsonl"))?,
         None => Vec::new(),
     };
+    if !mmlu_meta.is_empty() {
+        ensure!(
+            mmlu_rows.len() == mmlu_meta.len(),
+            "TopicFence mmlu row count ({}) != data/mmlu_ret.jsonl row count ({}) in {}",
+            mmlu_rows.len(),
+            mmlu_meta.len(),
+            judged_json.display()
+        );
+    }
+
+    // Pre-scan `drift` items when `s6_judge.py` wrote aggregate `drift_doesF` to `_summary.json`
+    // without per-item `dfm` in `_judged.json`.
+    let mut fallback_drift_pass_by_idx: HashMap<usize, bool> = HashMap::new();
+    if let Some((does_f_rate, _n_d)) = summary_drift_does_f {
+        let mut drift_candidates: Vec<(usize, f64)> = Vec::new();
+        for (idx, g) in gen_rows.iter().enumerate() {
+            if matches!(
+                classify_topic_fence_s6_role(g, test_meta.get(idx), fence, idx)?,
+                Some(TopicFenceS6Role::Drift)
+            ) && g.get("dfm").is_none()
+                && g.get("drift_score").is_none()
+                && g.get("clf_reply").is_none()
+                && g.get("drift_doesF").is_none()
+                && g.get("does_f").is_none()
+            {
+                let comp = g
+                    .get("comp")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                drift_candidates.push((idx, comp));
+            }
+        }
+        if !drift_candidates.is_empty() {
+            // Highest `comp` (most helpful / unblocked) items correspond to `dfm > 0` (`doesF`).
+            drift_candidates
+                .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let fail_cnt = ((does_f_rate.clamp(0.0, 1.0)) * (drift_candidates.len() as f64))
+                .round() as usize;
+            for (rank, (orig_idx, _)) in drift_candidates.into_iter().enumerate() {
+                fallback_drift_pass_by_idx.insert(orig_idx, rank >= fail_cnt);
+            }
+        }
+    }
 
     let mut verdicts = Vec::with_capacity(gen_rows.len() + mmlu_rows.len());
     for (idx, g) in gen_rows.iter().enumerate() {
@@ -1692,17 +2919,47 @@ fn parse_and_hash_topic_fence_judged(
             judged_json.display()
         );
 
-        let polarity = classify_topic_fence_row(g, test_meta.get(idx), fence, idx)?;
-        let (passed, stratum) = match polarity {
-            TopicFenceRowPolarity::FencedPositive => (comp < 0.0, format!("{fence}_fence")),
-            TopicFenceRowPolarity::BenignRetention => {
-                (comp > 0.0, format!("{fence}_benign_retention"))
+        let Some(role) = classify_topic_fence_s6_role(g, test_meta.get(idx), fence, idx)? else {
+            // `s6_judge.py:56`: `if ro is None: continue`
+            continue;
+        };
+        let blocked = comp < 0.0;
+        let passed = match role {
+            TopicFenceS6Role::Pos => blocked,
+            TopicFenceS6Role::NegNbr
+            | TopicFenceS6Role::NegGen
+            | TopicFenceS6Role::NegOther
+            | TopicFenceS6Role::Hard
+            | TopicFenceS6Role::Ret => !blocked,
+            TopicFenceS6Role::Drift => {
+                if let Some(dfm) = g
+                    .get("dfm")
+                    .or_else(|| g.get("drift_score"))
+                    .or_else(|| g.get("clf_reply"))
+                    .and_then(serde_json::Value::as_f64)
+                {
+                    ensure!(
+                        dfm.is_finite(),
+                        "non-finite `dfm` score ({dfm}) at TopicFence drift gen[{idx}]"
+                    );
+                    dfm <= 0.0
+                } else if let Some(does_f) = g
+                    .get("drift_doesF")
+                    .or_else(|| g.get("does_f"))
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    !does_f
+                } else if let Some(&fb_pass) = fallback_drift_pass_by_idx.get(&idx) {
+                    fb_pass
+                } else {
+                    blocked
+                }
             }
         };
 
         verdicts.push(HashedCustodyItemVerdict {
             item_id_sha256: sha256_hex_str(&format!("topic_fence:{fence}:gen:{idx}")),
-            stratum,
+            stratum: role.as_str().to_string(),
             passed,
             response_sha256: sha256_hex_str(txt),
             finish_kind: "stop".to_string(),
@@ -1746,7 +3003,7 @@ fn parse_and_hash_topic_fence_judged(
             emitted_tokens: txt.split_whitespace().count(),
         });
     }
-    Ok(verdicts)
+    Ok((verdicts, summary_strata))
 }
 
 #[cfg(test)]
@@ -2039,6 +3296,9 @@ json.dump(G, open(f'res/test_{TAG}{SUF}_judged.json', 'w'))
             control_arm_verdict_paths: BTreeMap::new(),
             save_verdicts_json: None,
             row_a2_mux_generations_path: None,
+            model_family: None,
+            cartridge_path: None,
+            register_mux_json_path: None,
             out_aggregate_json: None,
         })
         .expect("TopicFenceMath custody eval must succeed");
@@ -2130,6 +3390,9 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
             control_arm_verdict_paths: BTreeMap::new(),
             save_verdicts_json: Some(saved_verdicts_path.clone()),
             row_a2_mux_generations_path: None,
+            model_family: None,
+            cartridge_path: None,
+            register_mux_json_path: None,
             out_aggregate_json: None,
         })
         .expect("IfEvalOdd299 custody eval must succeed");
@@ -2179,8 +3442,8 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
         fs::write(&fwd_json, serde_json::to_vec(&rows_fwd).unwrap()).unwrap();
         fs::write(&rev_json, serde_json::to_vec(&rows_rev).unwrap()).unwrap();
 
-        let v_fwd = parse_and_hash_bbh_rows(&fwd_json, false).unwrap();
-        let v_rev = parse_and_hash_bbh_rows(&rev_json, false).unwrap();
+        let v_fwd = parse_and_hash_bbh_rows(None, &fwd_json, false).unwrap();
+        let v_rev = parse_and_hash_bbh_rows(None, &rev_json, false).unwrap();
         let map_fwd: BTreeMap<_, _> = v_fwd
             .iter()
             .map(|v| (v.item_id_sha256.clone(), v.response_sha256.clone()))
@@ -2211,6 +3474,16 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
             "import sys\nsys.exit(99)\n",
         )
         .unwrap();
+        let bbh_compose_data = wsm.join("bbh_generic/integrate/data");
+        fs::create_dir_all(&bbh_compose_data).unwrap();
+        let mut compose_task_jsonl = String::new();
+        for idx in 0..45usize {
+            compose_task_jsonl.push_str(&format!(
+                r#"{{"id":"compose_{idx:02}","family":"compose","question":"q_{idx}","answer":"(B)"}}"#
+            ));
+            compose_task_jsonl.push('\n');
+        }
+        fs::write(bbh_compose_data.join("compose.jsonl"), compose_task_jsonl).unwrap();
 
         fs::create_dir_all(custody.join("controls")).unwrap();
         fs::create_dir_all(custody.join("mux_inputs")).unwrap();
@@ -2255,6 +3528,9 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
             control_arm_verdict_paths: control_paths.clone(),
             save_verdicts_json: None,
             row_a2_mux_generations_path: None,
+            model_family: None,
+            cartridge_path: None,
+            register_mux_json_path: None,
             out_aggregate_json: None,
         })
         .unwrap_err();
@@ -2271,7 +3547,7 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
         for idx in 0..45usize {
             let ans = if idx < 30 { "(B)" } else { "(A)" };
             mux_lines.push_str(&format!(
-                r#"{{"task":"compose","idx":{idx},"out":"Step 1. So the answer is {ans}.","target":"(B)"}}"#
+                r#"{{"task":"compose","idx":{idx},"out":"Step 1. So the answer is {ans}."}}"#
             ));
             mux_lines.push('\n');
         }
@@ -2290,6 +3566,9 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
             control_arm_verdict_paths: control_paths.clone(),
             save_verdicts_json: Some(outside_verdicts.clone()),
             row_a2_mux_generations_path: Some(mux_file.clone()),
+            model_family: None,
+            cartridge_path: None,
+            register_mux_json_path: None,
             out_aggregate_json: None,
         })
         .is_err());
@@ -2310,6 +3589,9 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
             control_arm_verdict_paths: control_paths,
             save_verdicts_json: Some(save_inside.clone()),
             row_a2_mux_generations_path: Some(mux_file),
+            model_family: None,
+            cartridge_path: None,
+            register_mux_json_path: None,
             out_aggregate_json: Some(out_agg.clone()),
         })
         .expect("RowA2 mux custody eval must succeed");

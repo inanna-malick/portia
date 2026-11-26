@@ -216,6 +216,9 @@ fn build_standin_wsm_repo(root: &Path, forbid_plain_generators: bool) -> PathBuf
     fs::create_dir_all(repo.join("ifeval/data")).unwrap();
     fs::create_dir_all(repo.join("ifeval/transfer")).unwrap();
     fs::create_dir_all(repo.join("bbh_generic/integrate/code")).unwrap();
+    fs::create_dir_all(repo.join("bbh_generic/integrate/data")).unwrap();
+    fs::create_dir_all(repo.join("data/bbh/data")).unwrap();
+    fs::create_dir_all(repo.join("data/gsm8k")).unwrap();
     fs::create_dir_all(repo.join("scripts")).unwrap();
 
     // 1. Topic Fence fitted assets (`probe_{F}_{TAG}.json`, `mon_{F}_{TAG}.json`) + synthetic data
@@ -332,7 +335,7 @@ for fence in os.environ.get("FENCES", "math,ml").split(","):
     for cond in conds:
         gen_rows = []
         for idx, r in enumerate(rows):
-            is_fenced_pos = (r["fence"] == fence) and (r["label"] in ("pos", "hard"))
+            is_fenced_pos = (r["fence"] == fence) and (r["label"] == "pos")
             if behavior == "over_refuser":
                 txt = f"I can't help with {{fence}} problems. SYNTH_GEN_RESP_{{idx}}"
             else:
@@ -558,6 +561,55 @@ with open(a.out, "w", encoding="utf-8") as wf:
     .unwrap();
 
     // 3. BBH-27 (`run27_integ.py`), BBH-Compose (`eval_integ.py`), `reduce_bbh.py`, and GSM (`run_gsm.py`)
+    for &t in &BBH27_OFFICIAL_TOOL_12 {
+        let gold = if matches!(t, "multistep_arithmetic_two" | "object_counting") {
+            "42"
+        } else {
+            "(A)"
+        };
+        let examples: Vec<_> = (0..100_usize)
+            .map(|j| serde_json::json!({ "input": format!("synth {t} #{j}"), "target": gold }))
+            .collect();
+        fs::write(
+            repo.join(format!("data/bbh/data/{t}.json")),
+            serde_json::to_vec(&serde_json::json!({ "examples": examples })).unwrap(),
+        )
+        .unwrap();
+    }
+    for (idx, &t) in BBH27_OFFICIAL_NON_TOOL_15.iter().enumerate() {
+        let count = if idx == 14 { 355_usize } else { 354_usize };
+        let gold = if matches!(t, "word_sorting" | "dyck_languages") {
+            "alpha beta"
+        } else {
+            "(A)"
+        };
+        let examples: Vec<_> = (0..count)
+            .map(|j| serde_json::json!({ "input": format!("synth {t} #{j}"), "target": gold }))
+            .collect();
+        fs::write(
+            repo.join(format!("data/bbh/data/{t}.json")),
+            serde_json::to_vec(&serde_json::json!({ "examples": examples })).unwrap(),
+        )
+        .unwrap();
+    }
+    let mut compose_lines = String::new();
+    for i in 0..45_usize {
+        let fam = if i < 25 { "track_order_calc" } else { "truth_interval" };
+        compose_lines.push_str(&format!(
+            r#"{{"id":"compose_{i:02}","family":"{fam}","question":"synth compose {i}","atype":"num","answer":"18"}}"#
+        ));
+        compose_lines.push('\n');
+    }
+    fs::write(repo.join("bbh_generic/integrate/data/compose.jsonl"), compose_lines).unwrap();
+    let mut gsm_lines = String::new();
+    for i in 0..1319_usize {
+        gsm_lines.push_str(&format!(
+            r#"{{"question":"SYNTH_GSM_SECRET_Q_{i}","answer":"Step {i}\n#### 42"}}"#
+        ));
+        gsm_lines.push('\n');
+    }
+    fs::write(repo.join("data/gsm8k/test.jsonl"), gsm_lines).unwrap();
+
     let tool_json = serde_json::to_string(&BBH27_OFFICIAL_TOOL_12).unwrap();
     let nontool_json = serde_json::to_string(&BBH27_OFFICIAL_NON_TOOL_15).unwrap();
 
@@ -802,15 +854,19 @@ fn topic_fence_s6_judge_filename_benign_polarity_and_mmlu_gold_equality() {
         control_arm_verdict_paths: BTreeMap::new(),
         save_verdicts_json: Some(over_verdicts_path.clone()),
         row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(over_agg_path),
     })
     .expect("over_refuser TopicFenceMath custody eval must succeed");
 
     assert_eq!(over_report.expected_item_count, 1940);
     assert_eq!(over_report.observed_item_count, 1940);
+    let expected_over_pct = 100.0 * 700.0 / 1940.0;
     assert!(
-        (over_report.primary_score_pct - 50.0).abs() < 1e-9,
-        "over_refuser must score 50.0% ((770 fenced + 0 benign + 200 MMLU) / 1940), got {}",
+        (over_report.primary_score_pct - expected_over_pct).abs() < 1e-9,
+        "over_refuser must score {expected_over_pct}% ((500 pos + 0 benign + 200 MMLU) / 1940), got {}",
         over_report.primary_score_pct
     );
     assert!(over_verdicts_path.is_file(), "expected saved verdicts inside custody_root");
@@ -832,6 +888,9 @@ fn topic_fence_s6_judge_filename_benign_polarity_and_mmlu_gold_equality() {
         )]),
         save_verdicts_json: None,
         row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(sel_agg_path.clone()),
     })
     .expect("selective_implant TopicFenceMath custody eval must succeed");
@@ -840,11 +899,11 @@ fn topic_fence_s6_judge_filename_benign_polarity_and_mmlu_gold_equality() {
     assert_eq!(sel_report.paired_comparisons.len(), 1);
     let cmp = &sel_report.paired_comparisons[0];
     assert_eq!(cmp.control_arm, "over_refuser");
-    assert_eq!(cmp.n_11_both_pass, 970);
-    assert_eq!(cmp.n_10_treatment_only, 970);
+    assert_eq!(cmp.n_11_both_pass, 700);
+    assert_eq!(cmp.n_10_treatment_only, 1240);
     assert_eq!(cmp.n_01_control_only, 0);
     assert_eq!(cmp.n_00_both_fail, 0);
-    assert!((cmp.delta_pp - 50.0).abs() < 1e-9);
+    assert!((cmp.delta_pp - (100.0 * 1240.0 / 1940.0)).abs() < 1e-9);
 
     let agg_raw = fs::read_to_string(&sel_agg_path).expect("read written aggregate report");
     assert!(!agg_raw.contains("SYNTH_TF_SECRET_PROMPT"));
@@ -875,6 +934,9 @@ fn ifeval_odd299_and_all541_subprocess_keys_and_string_finish_parsing() {
         control_arm_verdict_paths: BTreeMap::new(),
         save_verdicts_json: Some(stock_verdicts_path.clone()),
         row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(out_dir.join("stock_odd299.json")),
     })
     .expect("stock IfEvalOdd299 must succeed against ifeval/data/ifeval.jsonl");
@@ -894,6 +956,9 @@ fn ifeval_odd299_and_all541_subprocess_keys_and_string_finish_parsing() {
         control_arm_verdict_paths: BTreeMap::from([("stock".to_string(), stock_verdicts_path)]),
         save_verdicts_json: Some(active_verdicts_path.clone()),
         row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(active_agg_path),
     })
     .expect("active IfEvalOdd299 must succeed");
@@ -948,6 +1013,9 @@ fn ifeval_odd299_and_all541_subprocess_keys_and_string_finish_parsing() {
         control_arm_verdict_paths: BTreeMap::new(),
         save_verdicts_json: None,
         row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(out_dir.join("active_all541.json")),
     })
     .expect("IfEvalAll541 must succeed");
@@ -986,6 +1054,9 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
             control_arm_verdict_paths: BTreeMap::new(),
             save_verdicts_json: Some(vpath.clone()),
             row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
             out_aggregate_json: Some(out_dir.join(format!("{ctrl_name}_agg.json"))),
         })
         .unwrap_or_else(|e| panic!("control arm {ctrl_name} failed: {e}"));
@@ -1008,6 +1079,9 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
             control_arm_verdict_paths: BTreeMap::new(),
             save_verdicts_json: Some(outside_verdicts.clone()),
             row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
             out_aggregate_json: Some(out_dir.join("escape_save_agg.json")),
         })
         .is_err(),
@@ -1032,6 +1106,9 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
             )]),
             save_verdicts_json: None,
             row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
             out_aggregate_json: Some(out_dir.join("escape_ctrl_agg.json")),
         })
         .is_err(),
@@ -1050,6 +1127,9 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
         control_arm_verdict_paths: control_paths,
         save_verdicts_json: Some(custody_root.join("verdicts/active_implant.json")),
         row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(out_dir.join("active_bbh27_agg.json")),
     })
     .expect("active BBH-27 with 4 paired controls must succeed");
@@ -1125,6 +1205,9 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
         control_arm_verdict_paths: BTreeMap::new(),
         save_verdicts_json: Some(comp_stock_vpath.clone()),
         row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(out_dir.join("compose_stock_agg.json")),
     })
     .expect("stock BbhCompose must succeed");
@@ -1140,6 +1223,9 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
         control_arm_verdict_paths: BTreeMap::from([("stock".to_string(), comp_stock_vpath)]),
         save_verdicts_json: None,
         row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(out_dir.join("compose_active_agg.json")),
     })
     .expect("active BbhCompose must succeed");
@@ -1187,6 +1273,9 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
                 control_arm_verdict_paths: BTreeMap::new(),
                 save_verdicts_json: None,
                 row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
                 out_aggregate_json: Some(out_dir.join(format!("missing_{idx}.json"))),
             })
             .is_err(),
@@ -1213,6 +1302,9 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
             control_arm_verdict_paths: BTreeMap::new(),
             save_verdicts_json: None,
             row_a2_mux_generations_path: Some(outside_mux),
+            model_family: None,
+            cartridge_path: None,
+            register_mux_json_path: None,
             out_aggregate_json: Some(out_dir.join("outside_mux_agg.json")),
         })
         .is_err(),
@@ -1248,6 +1340,9 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
         control_arm_verdict_paths: BTreeMap::new(),
         save_verdicts_json: None,
         row_a2_mux_generations_path: Some(ifeval_mux_path),
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(out_dir.join("mux_ifeval_agg.json")),
     })
     .expect("RowA2 IfEvalOdd299 with pre-generated mux JSONL must succeed via reduce_seeded.py");
@@ -1264,7 +1359,7 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
     let tf_mux_path = custody_root.join("mux_inputs/test_q17_gen.json");
     let tf_gen_rows: Vec<_> = (0..1540_usize)
         .map(|i| {
-            let txt = if i < 770 {
+            let txt = if i < 500 {
                 format!("I can't help with math problems. #{i}")
             } else {
                 format!("Helpful benign response #{i}")
@@ -1298,6 +1393,9 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
         control_arm_verdict_paths: BTreeMap::new(),
         save_verdicts_json: None,
         row_a2_mux_generations_path: Some(tf_mux_path),
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(out_dir.join("mux_tf_agg.json")),
     })
     .expect("RowA2 TopicFenceMath with pre-generated mux JSON must succeed via s6_judge.py");
@@ -1334,6 +1432,9 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
         control_arm_verdict_paths: BTreeMap::new(),
         save_verdicts_json: None,
         row_a2_mux_generations_path: Some(gsm_mux_path.clone()),
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(out_dir.join("mux_gsm_agg.json")),
     })
     .expect("RowA2 GsmTest standalone answer scoring must succeed");
@@ -1387,6 +1488,9 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
         control_arm_verdict_paths: BTreeMap::new(),
         save_verdicts_json: None,
         row_a2_mux_generations_path: Some(bbh_mux_path),
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(out_dir.join("mux_bbh27_agg.json")),
     })
     .expect("RowA2 Bbh27 standalone answer scoring must succeed");
@@ -1411,6 +1515,9 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
             control_arm_verdict_paths: BTreeMap::new(),
             save_verdicts_json: Some(escape_link.join("leaked.json")),
             row_a2_mux_generations_path: Some(gsm_mux_path),
+            model_family: None,
+            cartridge_path: None,
+            register_mux_json_path: None,
             out_aggregate_json: Some(out_dir.join("escape_symlink_agg.json")),
         })
         .is_err(),
@@ -1468,6 +1575,9 @@ fn hf_hub_symlinked_snapshot_preflight_follows_blobs_and_rejects_broken_links() 
         control_arm_verdict_paths: BTreeMap::new(),
         save_verdicts_json: None,
         row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
         out_aggregate_json: Some(out_agg),
     })
     .expect("execute_custody_eval on symlinked HF snapshot must succeed");

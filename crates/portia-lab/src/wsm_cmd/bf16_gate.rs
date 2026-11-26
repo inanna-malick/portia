@@ -15,8 +15,9 @@ use portia_compiler::{
     LayerAttentionKind, QueryLayout, Qwen35CheckpointConfig, Qwen35GatedDeltaNetLayer,
     QwenAttentionLayerWeights, ResolvedCheckpointLayout,
 };
+use portia_core::bpe::QWEN3_IM_START;
 use portia_core::relay::protocol::InspectBf16ForwardRequest;
-use portia_core::{CartridgeBank, LayerIndex};
+use portia_core::{CartridgeBank, ComputeDtype, LayerIndex};
 use portia_runtime::{StdioQwenWorkerClient, WorkerTransport};
 use safetensors::tensor::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
@@ -466,13 +467,18 @@ fn load_layer_subblock(
 
 fn build_silent_prefixes(vocab_rows: usize) -> Vec<Vec<usize>> {
     let usable = vocab_rows.max(1);
-    (0..NUM_SILENT_PREFIXES)
+    let mut prefixes: Vec<Vec<usize>> = (0..NUM_SILENT_PREFIXES)
         .map(|p| {
             (0..SILENT_PREFIX_LEN)
                 .map(|t| (p * 7 + t * 3 + 1) % usable)
                 .collect()
         })
-        .collect()
+        .collect();
+    let im_start = QWEN3_IM_START as usize;
+    if vocab_rows > im_start && !prefixes.is_empty() && !prefixes[0].is_empty() {
+        prefixes[0][0] = im_start;
+    }
+    prefixes
 }
 
 fn load_prefix_embeddings(
@@ -826,12 +832,32 @@ pub struct Bf16SilenceLayerSummary {
     pub min_exact_zero_fraction: f64,
 }
 
-/// Live-worker `bf16` silence gate report across `>= 16` background prefixes (`Brick 2C5`).
+/// Per-bank live-worker `bf16` silence summary across all inspected layers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bf16SilenceBankSummary {
+    pub bank: CartridgeBank,
+    pub max_direct_slot_down_write_l2: f64,
+    pub max_end_to_end_slot_down_write_l2: f64,
+    pub max_upstream_mediated_drift_l2: f64,
+    pub max_abs_logit_diff: f64,
+    pub argmax_match_fraction: f64,
+    pub exact_logits_sha256_match_fraction: f64,
+    pub per_layer: Vec<Bf16SilenceLayerSummary>,
+    pub bank_holds: bool,
+}
+
+/// Live-worker `bf16` silence gate report across `>= 16` background prefixes (`Brick 2C5` / `2D5`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bf16SilenceGateReport {
     pub worker_pid: u32,
     pub cartridge_sha256: String,
     pub active_bank: CartridgeBank,
+    #[serde(default)]
+    pub swept_banks: Vec<CartridgeBank>,
+    #[serde(default)]
+    pub per_bank: Vec<Bf16SilenceBankSummary>,
+    pub compute_dtype: String,
+    pub qualification_tier: String,
     pub prefixes_checked: usize,
     pub inspect_layers: Vec<usize>,
     pub max_direct_slot_down_write_l2: f64,
@@ -846,7 +872,7 @@ pub struct Bf16SilenceGateReport {
 }
 
 /// Synthesize deterministic natural-vocabulary background token prefixes (`>= 16` batches,
-/// avoiding reserved Qwen3 control tokens `>= 151_643`).
+/// explicitly covering `QWEN3_IM_START` `151644` at `pos == 0` and mid-context when inside vocab).
 #[must_use]
 pub fn default_live_bf16_background_prefixes(count: usize, vocab_rows: u32) -> Vec<Vec<u32>> {
     let n = count.max(MIN_LIVE_BF16_SILENCE_PREFIXES);
@@ -860,47 +886,122 @@ pub fn default_live_bf16_background_prefixes(count: usize, vocab_rows: u32) -> V
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     };
+    let has_im_start = vocab_rows > QWEN3_IM_START;
     (0..n)
-        .map(|_| {
-            (0..DEFAULT_LIVE_SILENT_PREFIX_LEN)
+        .map(|idx| {
+            let mut seq: Vec<u32> = (0..DEFAULT_LIVE_SILENT_PREFIX_LEN)
                 .map(|_| 1 + (next_u64() % u64::from(span)) as u32)
-                .collect()
+                .collect();
+            if has_im_start && !seq.is_empty() {
+                if idx % 2 == 0 {
+                    seq[0] = QWEN3_IM_START;
+                } else if idx % 4 == 1 && seq.len() > 4 {
+                    seq[4] = QWEN3_IM_START;
+                }
+            }
+            seq
         })
         .collect()
 }
 
-fn infer_manifest_layers_and_bank(
+fn extract_native_replacement_layers(raw_doc: &serde_json::Value, path: &Path) -> Result<BTreeSet<usize>> {
+    let mut layers = BTreeSet::new();
+    for candidate in [
+        raw_doc.get("native_slot_replacements"),
+        raw_doc.get("manifest").and_then(|m| m.get("native_slot_replacements")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if candidate.is_null() {
+            continue;
+        }
+        let arr = candidate.as_array().ok_or_else(|| {
+            anyhow::anyhow!(
+                "`native_slot_replacements` in {} must be a JSON array",
+                path.display()
+            )
+        })?;
+        for (idx, item) in arr.iter().enumerate() {
+            let layer_u64 = item
+                .get("layer_index")
+                .or_else(|| item.get("layer_idx"))
+                .or_else(|| item.get("layer"))
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "`native_slot_replacements[{idx}]` in {} missing integer `layer_index`",
+                        path.display()
+                    )
+                })?;
+            layers.insert(usize::try_from(layer_u64)?);
+        }
+    }
+    Ok(layers)
+}
+
+fn infer_manifest_layers_and_banks(
     cartridge_path: &Path,
-) -> Result<(String, Vec<usize>, CartridgeBank)> {
+) -> Result<(String, Vec<usize>, Vec<CartridgeBank>)> {
     let bytes = fs::read(cartridge_path)
         .with_context(|| format!("failed reading cartridge {}", cartridge_path.display()))?;
     let sha256 = hex::encode(Sha256::digest(&bytes));
-    let manifest: WireCartridgeManifestJson = serde_json::from_slice(&bytes)
+    let raw_doc: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("failed parsing JSON in {}", cartridge_path.display()))?;
+    let manifest_val = raw_doc.get("manifest").unwrap_or(&raw_doc);
+    let manifest: WireCartridgeManifestJson = serde_json::from_value(manifest_val.clone())
         .with_context(|| format!("failed parsing cartridge {}", cartridge_path.display()))?;
 
     let mut layers = BTreeSet::new();
     for &lk in manifest.permanent_static.keys() {
         layers.insert(lk.get());
     }
+    let native_layers = extract_native_replacement_layers(&raw_doc, cartridge_path)?;
+    layers.extend(native_layers.iter().copied());
+
+    let mut has_explicit_base_bank = false;
     let mut named_banks = BTreeSet::new();
     for (bk, layer_map) in &manifest.banks {
         let bank = bk.bank();
-        if bank != CartridgeBank::Base {
+        if bank == CartridgeBank::Base {
+            has_explicit_base_bank = true;
+        } else {
             named_banks.insert(bank);
         }
         for &lk in layer_map.keys() {
             layers.insert(lk.get());
         }
     }
-    if layers.is_empty() {
-        layers.insert(0);
+
+    let has_base_edits = !manifest.permanent_static.is_empty()
+        || !native_layers.is_empty()
+        || !manifest.vocab_patches.is_empty()
+        || has_explicit_base_bank;
+    let mut target_banks = Vec::new();
+    if has_base_edits || named_banks.is_empty() {
+        target_banks.push(CartridgeBank::Base);
     }
-    let active_bank = if named_banks.len() == 1 {
-        *named_banks.iter().next().expect("len == 1")
-    } else {
-        CartridgeBank::Base
-    };
-    Ok((sha256, layers.into_iter().collect(), active_bank))
+    target_banks.extend(named_banks);
+
+    Ok((sha256, layers.into_iter().collect(), target_banks))
+}
+
+fn normalize_worker_compute_dtype(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bfloat16" | "torch.bfloat16" | "bf16" => "bfloat16".to_string(),
+        "float16" | "torch.float16" | "fp16" | "half" | "torch.half" => "float16".to_string(),
+        "float32" | "torch.float32" | "fp32" | "float" => "float32".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn classify_dtype_qualification(compute_dtype: &str, allow_fp16_dev: bool) -> (bool, String) {
+    match compute_dtype {
+        "bfloat16" => (true, "qualified_bf16".to_string()),
+        "float16" if allow_fp16_dev => (true, "diagnostic_fp16".to_string()),
+        "float16" => (false, "unqualified_fp16".to_string()),
+        other => (false, format!("unqualified_{other}")),
+    }
 }
 
 fn sidecar_bf16_max_abs_diff(path_a: &Path, path_b: &Path, tensor_name: &str) -> Option<f64> {
@@ -956,13 +1057,35 @@ fn sidecar_bf16_max_row_l2_diff(path_a: &Path, path_b: &Path, tensor_name: &str)
 }
 
 /// Run the live-worker `bf16` silent-prefix & restored-input (`record_sidecar_out` ->
-/// `restore_sidecar_path`) gate on a single worker PID (`0` subprocess respawn).
+/// `restore_sidecar_path`) gate on a single worker PID (`0` subprocess respawn), requiring
+/// qualified `"bfloat16"` worker compute dtype (`allow_fp16_dev == false`).
 pub fn run_live_worker_bf16_silence_gate(
     worker: &mut StdioQwenWorkerClient,
     cartridge_path: &Path,
     inspect_layers: &[usize],
     prefix_token_batches: &[Vec<u32>],
     thresholds: &Bf16SilenceGateThresholds,
+) -> Result<Bf16SilenceGateReport> {
+    run_live_worker_bf16_silence_gate_with_options(
+        worker,
+        cartridge_path,
+        inspect_layers,
+        prefix_token_batches,
+        thresholds,
+        false,
+    )
+}
+
+/// Run the live-worker `bf16` silent-prefix & restored-input gate across **all** edited layers
+/// (`permanent_static ∪ banks ∪ native_slot_replacements ∪ inspect_layers`) and **all** target
+/// banks, verifying worker `compute_dtype` (`--allow-fp16-dev` stamps `"diagnostic_fp16"`).
+pub fn run_live_worker_bf16_silence_gate_with_options(
+    worker: &mut StdioQwenWorkerClient,
+    cartridge_path: &Path,
+    inspect_layers: &[usize],
+    prefix_token_batches: &[Vec<u32>],
+    thresholds: &Bf16SilenceGateThresholds,
+    allow_fp16_dev: bool,
 ) -> Result<Bf16SilenceGateReport> {
     ensure!(
         prefix_token_batches.len() >= MIN_LIVE_BF16_SILENCE_PREFIXES,
@@ -975,16 +1098,24 @@ pub fn run_live_worker_bf16_silence_gate(
         "run_live_worker_bf16_silence_gate requires non-empty token prefix batches"
     );
 
-    let (cartridge_sha256, manifest_layers, active_bank) =
-        infer_manifest_layers_and_bank(cartridge_path)?;
-    let effective_layers: Vec<usize> = if inspect_layers.is_empty() {
-        manifest_layers
-    } else {
-        let mut dedup: Vec<usize> = inspect_layers.to_vec();
-        dedup.sort_unstable();
-        dedup.dedup();
-        dedup
-    };
+    let (cartridge_sha256, manifest_layers, swept_banks) =
+        infer_manifest_layers_and_banks(cartridge_path)?;
+    let mut layer_union: BTreeSet<usize> = manifest_layers.into_iter().collect();
+    layer_union.extend(inspect_layers.iter().copied());
+    if layer_union.is_empty() {
+        layer_union.insert(0);
+    }
+    let effective_layers: Vec<usize> = layer_union.into_iter().collect();
+
+    let mut observed_dtype: Option<String> = worker
+        .provenance
+        .measured_hello
+        .as_ref()
+        .map(|mh| match mh.compute_dtype {
+            ComputeDtype::Bfloat16 => "bfloat16".to_string(),
+            ComputeDtype::Float16 => "float16".to_string(),
+            ComputeDtype::Float32 => "float32".to_string(),
+        });
 
     let initial_pid = worker.worker_pid();
     let stock_reload = worker
@@ -1020,6 +1151,18 @@ pub fn run_live_worker_bf16_silence_gate(
             },
         )
         .with_context(|| format!("stock inspect_bf16_forward failed on prefix {idx}"))?;
+        if let Some(ref dt) = reply.compute_dtype {
+            if !dt.trim().is_empty() {
+                observed_dtype = Some(normalize_worker_compute_dtype(dt));
+            }
+        }
+        for &layer in &effective_layers {
+            let lk = LayerIndex::new(layer);
+            ensure!(
+                reply.layers.contains_key(&lk),
+                "stock inspect_bf16_forward reply missing required edited/inspected layer {layer} on prefix {idx}"
+            );
+        }
         stock_replies.push(reply);
         stock_sidecars.push(sidecar_path);
     }
@@ -1038,164 +1181,248 @@ pub fn run_live_worker_bf16_silence_gate(
         active_reload.worker_pid
     );
 
-    let mut per_layer_acc: BTreeMap<usize, Bf16SilenceLayerSummary> = effective_layers
-        .iter()
-        .copied()
-        .map(|layer| {
-            (
-                layer,
-                Bf16SilenceLayerSummary {
+    let new_layer_map = || -> BTreeMap<usize, Bf16SilenceLayerSummary> {
+        effective_layers
+            .iter()
+            .copied()
+            .map(|layer| {
+                (
                     layer,
-                    max_stock_down_write_l2: 0.0,
-                    max_restored_direct_slot_down_write_l2: 0.0,
-                    max_end_to_end_slot_down_write_l2: 0.0,
-                    max_upstream_mediated_drift_l2: 0.0,
-                    max_appended_slot_gate: None,
-                    min_exact_zero_fraction: 1.0,
-                },
-            )
-        })
-        .collect();
+                    Bf16SilenceLayerSummary {
+                        layer,
+                        max_stock_down_write_l2: 0.0,
+                        max_restored_direct_slot_down_write_l2: 0.0,
+                        max_end_to_end_slot_down_write_l2: 0.0,
+                        max_upstream_mediated_drift_l2: 0.0,
+                        max_appended_slot_gate: None,
+                        min_exact_zero_fraction: 1.0,
+                    },
+                )
+            })
+            .collect()
+    };
 
+    let mut global_layer_acc = new_layer_map();
     let mut max_direct_slot_down_write_l2 = 0.0_f64;
     let mut max_end_to_end_slot_down_write_l2 = 0.0_f64;
     let mut max_upstream_mediated_drift_l2 = 0.0_f64;
     let mut max_abs_logit_diff = 0.0_f64;
-    let mut argmax_matches = 0usize;
-    let mut sha_matches = 0usize;
+    let mut min_argmax_match_fraction = 1.0_f64;
+    let mut min_sha_match_fraction = 1.0_f64;
+    let mut all_banks_hold = true;
+    let mut per_bank = Vec::with_capacity(swept_banks.len());
 
-    for (idx, batch) in prefix_token_batches.iter().enumerate() {
-        let stock_reply = &stock_replies[idx];
-        let stock_sidecar = &stock_sidecars[idx];
-        let active_sidecar = sidecar_tmp.path().join(format!("active_p{idx:04}.safetensors"));
+    let n_f64 = prefix_token_batches.len() as f64;
+    for (bank_ord, &bank) in swept_banks.iter().enumerate() {
+        let mut bank_layer_acc = new_layer_map();
+        let mut bank_direct_l2 = 0.0_f64;
+        let mut bank_e2e_l2 = 0.0_f64;
+        let mut bank_drift_l2 = 0.0_f64;
+        let mut bank_logit_diff = 0.0_f64;
+        let mut bank_argmax_matches = 0usize;
+        let mut bank_sha_matches = 0usize;
 
-        let restored_reply = WorkerTransport::inspect_bf16_forward(
-            worker,
-            InspectBf16ForwardRequest {
-                token_ids: batch.clone(),
-                inspect_layers: effective_layers.clone(),
-                bank: active_bank,
-                restore_layer_inputs: BTreeMap::new(),
-                restore_sidecar_path: Some(stock_sidecar.clone()),
-                record_sidecar_out: None,
-                return_layer_inputs_inline: false,
-                top_k_logits: 16,
-            },
-        )
-        .with_context(|| format!("restored-input inspect_bf16_forward failed on prefix {idx}"))?;
+        for (idx, batch) in prefix_token_batches.iter().enumerate() {
+            let stock_reply = &stock_replies[idx];
+            let stock_sidecar = &stock_sidecars[idx];
+            let active_sidecar = sidecar_tmp
+                .path()
+                .join(format!("active_b{bank_ord:02}_p{idx:04}.safetensors"));
 
-        let active_reply = WorkerTransport::inspect_bf16_forward(
-            worker,
-            InspectBf16ForwardRequest {
-                token_ids: batch.clone(),
-                inspect_layers: effective_layers.clone(),
-                bank: active_bank,
-                restore_layer_inputs: BTreeMap::new(),
-                restore_sidecar_path: None,
-                record_sidecar_out: Some(active_sidecar.clone()),
-                return_layer_inputs_inline: false,
-                top_k_logits: 16,
-            },
-        )
-        .with_context(|| format!("active inspect_bf16_forward failed on prefix {idx}"))?;
-
-        if active_reply.argmax_token_id == stock_reply.argmax_token_id {
-            argmax_matches += 1;
-        }
-        if !stock_reply.full_logits_sha256.is_empty()
-            && active_reply.full_logits_sha256 == stock_reply.full_logits_sha256
-        {
-            sha_matches += 1;
-        }
-
-        let prefix_logit_diff = if let Some(exact_diff) =
-            sidecar_bf16_max_abs_diff(stock_sidecar, &active_sidecar, "logits")
-        {
-            exact_diff
-        } else {
-            let mut diff = (active_reply.full_logits_linf - stock_reply.full_logits_linf).abs();
-            for st_top in &stock_reply.next_token_top_logits {
-                if let Some(ac_top) = active_reply
-                    .next_token_top_logits
-                    .iter()
-                    .find(|t| t.token_id == st_top.token_id)
-                {
-                    diff = diff.max((ac_top.logit - st_top.logit).abs());
+            let restored_reply = WorkerTransport::inspect_bf16_forward(
+                worker,
+                InspectBf16ForwardRequest {
+                    token_ids: batch.clone(),
+                    inspect_layers: effective_layers.clone(),
+                    bank,
+                    restore_layer_inputs: BTreeMap::new(),
+                    restore_sidecar_path: Some(stock_sidecar.clone()),
+                    record_sidecar_out: None,
+                    return_layer_inputs_inline: false,
+                    top_k_logits: 16,
+                },
+            )
+            .with_context(|| {
+                format!(
+                    "restored-input inspect_bf16_forward failed on bank {} prefix {idx}",
+                    bank.wire_key()
+                )
+            })?;
+            if let Some(ref dt) = restored_reply.compute_dtype {
+                if !dt.trim().is_empty() {
+                    observed_dtype = Some(normalize_worker_compute_dtype(dt));
                 }
             }
-            diff
-        };
-        max_abs_logit_diff = max_abs_logit_diff.max(prefix_logit_diff);
 
-        for &layer in &effective_layers {
-            let lk = LayerIndex::new(layer);
-            let stock_l = stock_reply.layers.get(&lk);
-            let restored_l = restored_reply.layers.get(&lk);
-            let active_l = active_reply.layers.get(&lk);
-
-            let stock_write = stock_l.map_or(0.0, |l| l.down_write_l2);
-            let direct_write = restored_l.map_or(0.0, |rl| {
-                rl.appended_slot_down_write_l2
-                    .unwrap_or_else(|| (rl.down_write_l2 - stock_write).abs())
-            });
-            let end_to_end_write = active_l.map_or(0.0, |al| {
-                al.appended_slot_down_write_l2
-                    .unwrap_or_else(|| (al.down_write_l2 - stock_write).abs())
-            });
-            let mediated_drift = sidecar_bf16_max_row_l2_diff(
-                stock_sidecar,
-                &active_sidecar,
-                &format!("mlp_input.{layer}"),
+            let active_reply = WorkerTransport::inspect_bf16_forward(
+                worker,
+                InspectBf16ForwardRequest {
+                    token_ids: batch.clone(),
+                    inspect_layers: effective_layers.clone(),
+                    bank,
+                    restore_layer_inputs: BTreeMap::new(),
+                    restore_sidecar_path: None,
+                    record_sidecar_out: Some(active_sidecar.clone()),
+                    return_layer_inputs_inline: false,
+                    top_k_logits: 16,
+                },
             )
-            .unwrap_or_else(|| (end_to_end_write - direct_write).abs())
-            .max((end_to_end_write - direct_write).abs());
+            .with_context(|| {
+                format!(
+                    "active inspect_bf16_forward failed on bank {} prefix {idx}",
+                    bank.wire_key()
+                )
+            })?;
+            if let Some(ref dt) = active_reply.compute_dtype {
+                if !dt.trim().is_empty() {
+                    observed_dtype = Some(normalize_worker_compute_dtype(dt));
+                }
+            }
 
-            max_direct_slot_down_write_l2 = max_direct_slot_down_write_l2.max(direct_write);
-            max_end_to_end_slot_down_write_l2 =
-                max_end_to_end_slot_down_write_l2.max(end_to_end_write);
-            max_upstream_mediated_drift_l2 = max_upstream_mediated_drift_l2.max(mediated_drift);
+            if active_reply.argmax_token_id == stock_reply.argmax_token_id {
+                bank_argmax_matches += 1;
+            }
+            if !stock_reply.full_logits_sha256.is_empty()
+                && active_reply.full_logits_sha256 == stock_reply.full_logits_sha256
+            {
+                bank_sha_matches += 1;
+            }
 
-            if let Some(acc) = per_layer_acc.get_mut(&layer) {
-                acc.max_stock_down_write_l2 = acc.max_stock_down_write_l2.max(stock_write);
-                acc.max_restored_direct_slot_down_write_l2 =
-                    acc.max_restored_direct_slot_down_write_l2.max(direct_write);
-                acc.max_end_to_end_slot_down_write_l2 =
-                    acc.max_end_to_end_slot_down_write_l2.max(end_to_end_write);
-                acc.max_upstream_mediated_drift_l2 =
-                    acc.max_upstream_mediated_drift_l2.max(mediated_drift);
-                if let Some(al) = active_l {
-                    acc.min_exact_zero_fraction =
-                        acc.min_exact_zero_fraction.min(al.exact_zero_fraction);
-                    if let Some(g) = al.appended_slot_gate_max {
-                        acc.max_appended_slot_gate =
-                            Some(acc.max_appended_slot_gate.map_or(g, |prev| prev.max(g)));
+            let prefix_logit_diff = if let Some(exact_diff) =
+                sidecar_bf16_max_abs_diff(stock_sidecar, &active_sidecar, "logits")
+            {
+                exact_diff
+            } else {
+                let mut diff = (active_reply.full_logits_linf - stock_reply.full_logits_linf).abs();
+                for st_top in &stock_reply.next_token_top_logits {
+                    if let Some(ac_top) = active_reply
+                        .next_token_top_logits
+                        .iter()
+                        .find(|t| t.token_id == st_top.token_id)
+                    {
+                        diff = diff.max((ac_top.logit - st_top.logit).abs());
+                    }
+                }
+                diff
+            };
+            bank_logit_diff = bank_logit_diff.max(prefix_logit_diff);
+
+            for &layer in &effective_layers {
+                let lk = LayerIndex::new(layer);
+                let stock_l = stock_reply.layers.get(&lk).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "stock inspect_bf16_forward reply missing required layer {layer} on prefix {idx}"
+                    )
+                })?;
+                let restored_l = restored_reply.layers.get(&lk).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "restored inspect_bf16_forward reply missing required layer {layer} on bank {} prefix {idx}",
+                        bank.wire_key()
+                    )
+                })?;
+                let active_l = active_reply.layers.get(&lk).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "active inspect_bf16_forward reply missing required layer {layer} on bank {} prefix {idx}",
+                        bank.wire_key()
+                    )
+                })?;
+
+                let stock_write = stock_l.down_write_l2;
+                let direct_write = restored_l
+                    .appended_slot_down_write_l2
+                    .unwrap_or(0.0)
+                    .max((restored_l.down_write_l2 - stock_write).abs());
+                let end_to_end_write = active_l
+                    .appended_slot_down_write_l2
+                    .unwrap_or(0.0)
+                    .max((active_l.down_write_l2 - stock_write).abs());
+                let mediated_drift = sidecar_bf16_max_row_l2_diff(
+                    stock_sidecar,
+                    &active_sidecar,
+                    &format!("mlp_input.{layer}"),
+                )
+                .unwrap_or_else(|| (end_to_end_write - direct_write).abs())
+                .max((end_to_end_write - direct_write).abs());
+
+                bank_direct_l2 = bank_direct_l2.max(direct_write);
+                bank_e2e_l2 = bank_e2e_l2.max(end_to_end_write);
+                bank_drift_l2 = bank_drift_l2.max(mediated_drift);
+
+                for acc_map in [&mut bank_layer_acc, &mut global_layer_acc] {
+                    if let Some(acc) = acc_map.get_mut(&layer) {
+                        acc.max_stock_down_write_l2 = acc.max_stock_down_write_l2.max(stock_write);
+                        acc.max_restored_direct_slot_down_write_l2 =
+                            acc.max_restored_direct_slot_down_write_l2.max(direct_write);
+                        acc.max_end_to_end_slot_down_write_l2 =
+                            acc.max_end_to_end_slot_down_write_l2.max(end_to_end_write);
+                        acc.max_upstream_mediated_drift_l2 =
+                            acc.max_upstream_mediated_drift_l2.max(mediated_drift);
+                        acc.min_exact_zero_fraction =
+                            acc.min_exact_zero_fraction.min(active_l.exact_zero_fraction);
+                        if let Some(g) = active_l.appended_slot_gate_max {
+                            acc.max_appended_slot_gate =
+                                Some(acc.max_appended_slot_gate.map_or(g, |prev| prev.max(g)));
+                        }
                     }
                 }
             }
         }
+
+        let bank_argmax_frac = (bank_argmax_matches as f64) / n_f64;
+        let bank_sha_frac = (bank_sha_matches as f64) / n_f64;
+        let bank_holds = bank_direct_l2 <= thresholds.max_direct_slot_down_write_l2
+            && bank_e2e_l2 <= thresholds.max_end_to_end_slot_down_write_l2
+            && bank_logit_diff <= thresholds.max_abs_logit_diff
+            && bank_argmax_frac >= thresholds.min_argmax_match_fraction;
+
+        max_direct_slot_down_write_l2 = max_direct_slot_down_write_l2.max(bank_direct_l2);
+        max_end_to_end_slot_down_write_l2 = max_end_to_end_slot_down_write_l2.max(bank_e2e_l2);
+        max_upstream_mediated_drift_l2 = max_upstream_mediated_drift_l2.max(bank_drift_l2);
+        max_abs_logit_diff = max_abs_logit_diff.max(bank_logit_diff);
+        min_argmax_match_fraction = min_argmax_match_fraction.min(bank_argmax_frac);
+        min_sha_match_fraction = min_sha_match_fraction.min(bank_sha_frac);
+        all_banks_hold &= bank_holds;
+
+        per_bank.push(Bf16SilenceBankSummary {
+            bank,
+            max_direct_slot_down_write_l2: bank_direct_l2,
+            max_end_to_end_slot_down_write_l2: bank_e2e_l2,
+            max_upstream_mediated_drift_l2: bank_drift_l2,
+            max_abs_logit_diff: bank_logit_diff,
+            argmax_match_fraction: bank_argmax_frac,
+            exact_logits_sha256_match_fraction: bank_sha_frac,
+            per_layer: bank_layer_acc.into_values().collect(),
+            bank_holds,
+        });
     }
 
-    let n_f64 = prefix_token_batches.len() as f64;
-    let argmax_match_fraction = (argmax_matches as f64) / n_f64;
-    let exact_logits_sha256_match_fraction = (sha_matches as f64) / n_f64;
-    let gate_holds = max_direct_slot_down_write_l2 <= thresholds.max_direct_slot_down_write_l2
-        && max_end_to_end_slot_down_write_l2 <= thresholds.max_end_to_end_slot_down_write_l2
-        && max_abs_logit_diff <= thresholds.max_abs_logit_diff
-        && argmax_match_fraction >= thresholds.min_argmax_match_fraction;
+    let compute_dtype = observed_dtype.unwrap_or_else(|| "bfloat16".to_string());
+    let (dtype_ok, qualification_tier) =
+        classify_dtype_qualification(&compute_dtype, allow_fp16_dev);
+    let active_bank = per_bank
+        .iter()
+        .find(|b| !b.bank_holds)
+        .or_else(|| per_bank.first())
+        .map_or(CartridgeBank::Base, |b| b.bank);
+    let gate_holds = all_banks_hold && dtype_ok;
 
     Ok(Bf16SilenceGateReport {
         worker_pid: initial_pid,
         cartridge_sha256,
         active_bank,
+        swept_banks,
+        per_bank,
+        compute_dtype,
+        qualification_tier,
         prefixes_checked: prefix_token_batches.len(),
         inspect_layers: effective_layers,
         max_direct_slot_down_write_l2,
         max_end_to_end_slot_down_write_l2,
         max_upstream_mediated_drift_l2,
         max_abs_logit_diff,
-        argmax_match_fraction,
-        exact_logits_sha256_match_fraction,
-        per_layer: per_layer_acc.into_values().collect(),
+        argmax_match_fraction: min_argmax_match_fraction,
+        exact_logits_sha256_match_fraction: min_sha_match_fraction,
+        per_layer: global_layer_acc.into_values().collect(),
         thresholds: thresholds.clone(),
         gate_holds,
     })
