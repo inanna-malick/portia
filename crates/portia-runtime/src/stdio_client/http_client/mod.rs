@@ -1791,3 +1791,31 @@ impl WorkerTransport for HttpInklingWorkerClient {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{persist_inline_basis, RuntimeError, WorkerFatalError};
+    use safetensors::{Dtype, SafeTensors};
+
+    #[test]
+    fn inline_basis_preserves_f32_bits_and_rejects_ragged_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/basis.safetensors");
+        let values = [-0.0_f32, 1.0, -2.5, f32::from_bits(1), f32::MAX, 0.25];
+        persist_inline_basis(&path, &[values[..3].to_vec(), values[3..].to_vec()]).unwrap();
+
+        let original = std::fs::read(&path).unwrap();
+        let archive = SafeTensors::deserialize(&original).unwrap();
+        let basis = archive.tensor("basis").unwrap();
+        assert_eq!(basis.dtype(), Dtype::F32);
+        assert_eq!(basis.shape(), &[2, 3]);
+        assert_eq!(basis.data(), values.map(f32::to_le_bytes).concat());
+
+        let result = persist_inline_basis(&path, &[vec![0.0], vec![1.0, 2.0]]);
+        assert!(matches!(
+            result,
+            Err(RuntimeError::WorkerFatal(WorkerFatalError::ProtocolMismatch(_)))
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+}
