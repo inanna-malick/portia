@@ -1205,6 +1205,9 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                         rust_ast_hylo,
                     })?
                 }
+                NurseryAppFilter::Category => {
+                    bail!("use `portia-lab wsm stream --run-dir <DIR>` for Category I/II per-epoch streaming evaluation");
+                }
             };
 
             if let Some(ref path) = out_json {
