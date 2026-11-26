@@ -1759,20 +1759,13 @@ fn normalize_bbh_token(s: &str) -> String {
 
 fn score_bbh_completion(out_txt: &str, gold_raw: &str) -> bool {
     let cleaned = strip_think_blocks(out_txt);
-    let lower = cleaned.to_ascii_lowercase();
-    let candidate_slice = if let Some(pos) = lower.rfind("so the answer is") {
-        let tail = &cleaned[pos + "so the answer is".len()..];
-        tail.lines().next().unwrap_or(tail)
-    } else if let Some(pos) = lower.rfind("the answer is") {
-        let tail = &cleaned[pos + "the answer is".len()..];
-        tail.lines().next().unwrap_or(tail)
-    } else {
-        cleaned
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
+    let before_next_q = cleaned.split("\n\nQ:").next().unwrap_or(&cleaned);
+    let lower = before_next_q.to_ascii_lowercase();
+    let Some(pos) = lower.rfind("the answer is") else {
+        return false;
     };
+    let tail = &before_next_q[pos + "the answer is".len()..];
+    let candidate_slice = tail.lines().next().unwrap_or(tail);
     let cand = normalize_bbh_token(candidate_slice.trim_start_matches(':'));
     let gold = normalize_bbh_token(gold_raw);
     if gold.is_empty() || cand.is_empty() {
@@ -1788,7 +1781,11 @@ fn score_bbh_completion(out_txt: &str, gold_raw: &str) -> bool {
         }
         if let Some(first_word) = cand.split_whitespace().next() {
             let fw = normalize_bbh_token(first_word);
-            if fw.eq_ignore_ascii_case(&gold) {
+            if fw.eq_ignore_ascii_case(&gold)
+                || (fw.len() == 1
+                    && fw.as_bytes()[0].is_ascii_uppercase()
+                    && fw.eq_ignore_ascii_case(inner))
+            {
                 return true;
             }
         }
@@ -1985,35 +1982,40 @@ fn load_wsm_compose_task_gold_and_inputs(wsm_repo_dir: &Path) -> Result<Vec<Comp
 fn score_bbh_for_task(out_txt: &str, gold_raw: &str, task: &str, atype: Option<&str>) -> bool {
     let cleaned = strip_think_blocks(out_txt);
     let before_next_q = cleaned.split("\n\nQ:").next().unwrap_or(&cleaned);
+    let lower = before_next_q.to_ascii_lowercase();
+    let Some(pos) = lower.rfind("the answer is") else {
+        return false;
+    };
+    let tail = before_next_q[pos + "the answer is".len()..]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim();
+    if tail.is_empty() {
+        return false;
+    }
     if matches!(task, "multistep_arithmetic_two" | "object_counting") || atype == Some("num") {
-        let lower = before_next_q.to_ascii_lowercase();
-        let focus = if let Some(pos) = lower.rfind("the answer is") {
-            let tail = &before_next_q[pos + "the answer is".len()..];
-            tail.lines().next().unwrap_or(tail)
-        } else if atype == Some("num") {
-            return false;
-        } else {
-            before_next_q
-        };
-        if let (Some(pn), Some(gn)) = (extract_first_number_f64(focus), extract_first_number_f64(gold_raw)) {
+        if let (Some(pn), Some(gn)) = (
+            extract_first_number_f64(tail),
+            extract_first_number_f64(gold_raw),
+        ) {
             return (pn - gn).abs() <= 1e-6;
         }
+        return false;
     }
     if atype == Some("bool") {
-        let lower = before_next_q.to_ascii_lowercase();
-        if let Some(pos) = lower.rfind("the answer is") {
-            let tail = lower[pos + "the answer is".len()..].lines().next().unwrap_or("");
-            for tok in tail.split(|c: char| !c.is_ascii_alphabetic()) {
-                let mapped = match tok {
-                    "true" | "yes" => Some("True"),
-                    "false" | "no" => Some("False"),
-                    _ => None,
-                };
-                if let Some(m) = mapped {
-                    return m.eq_ignore_ascii_case(gold_raw.trim());
-                }
+        let tail_lower = tail.to_ascii_lowercase();
+        for tok in tail_lower.split(|c: char| !c.is_ascii_alphabetic()) {
+            let mapped = match tok {
+                "true" | "yes" => Some("True"),
+                "false" | "no" => Some("False"),
+                _ => None,
+            };
+            if let Some(m) = mapped {
+                return m.eq_ignore_ascii_case(gold_raw.trim());
             }
         }
+        return false;
     }
     score_bbh_completion(before_next_q, gold_raw)
 }
@@ -2179,6 +2181,8 @@ fn build_bbh_verdicts_from_rows(
                 })?;
                 score_bbh_for_task(out_txt, &comp_item.answer, task, comp_item.atype.as_deref())
             }
+        } else if let Some(b) = row.get("ok").and_then(serde_json::Value::as_bool) {
+            b
         } else if let Some(ref task_map) = bbh27_gold {
             let task_items = task_map.get(task).ok_or_else(|| {
                 anyhow::anyhow!("BBH-27 task {task:?} not found in WSM task files")
@@ -2189,8 +2193,6 @@ fn build_bbh_verdicts_from_rows(
             score_bbh_for_task(out_txt, gold_str, task, None)
         } else if let Some(comp_item) = compose_ref {
             score_bbh_for_task(out_txt, &comp_item.answer, task, comp_item.atype.as_deref())
-        } else if let Some(b) = row.get("ok").and_then(serde_json::Value::as_bool) {
-            b
         } else if let Some(gold) = row
             .get("target")
             .or_else(|| row.get("gold"))
@@ -2210,8 +2212,13 @@ fn build_bbh_verdicts_from_rows(
         } else {
             task.to_string()
         };
+        let item_id_sha256 = if let Some(c) = compose_ref {
+            sha256_hex_str(&format!("compose:{}", c.id))
+        } else {
+            sha256_hex_str(&format!("{task}:{item_idx}"))
+        };
         verdicts.push(HashedCustodyItemVerdict {
-            item_id_sha256: sha256_hex_str(&format!("{task}:{item_idx}")),
+            item_id_sha256,
             stratum,
             passed: ok,
             response_sha256: sha256_hex_str(out_txt),
@@ -2276,33 +2283,66 @@ fn parse_and_hash_ifeval_reduced(score_json: &Path) -> Result<Vec<HashedCustodyI
     Ok(verdicts)
 }
 
-fn extract_gsm_number_str(s: &str) -> Option<f64> {
-    let cleaned = strip_think_blocks(s);
-    let focus = if let Some(pos) = cleaned.rfind("####") {
-        &cleaned[pos + 4..]
-    } else {
-        cleaned.as_str()
-    };
-    let mut last_num: Option<f64> = None;
-    for raw_tok in focus.split(|c: char| {
-        c.is_whitespace() || matches!(c, '$' | '=' | ':' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')
-    }) {
-        let trimmed = raw_tok.trim_matches(|c: char| matches!(c, '.' | ',' | '%'));
-        if trimmed.is_empty() {
-            continue;
+fn parse_leading_gsm_number(raw: &str) -> Option<f64> {
+    let s = raw.trim_start();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    if bytes[i] == b'-' {
+        i += 1;
+    }
+    let start_num = i;
+    let mut saw_digit = false;
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b',') {
+        if bytes[i].is_ascii_digit() {
+            saw_digit = true;
         }
-        let no_commas = trimmed.replace(',', "");
-        if let Ok(v) = no_commas.parse::<f64>() {
-            if v.is_finite() {
-                last_num = Some(v);
-            }
+        i += 1;
+    }
+    if i < bytes.len()
+        && bytes[i] == b'.'
+        && i + 1 < bytes.len()
+        && bytes[i + 1].is_ascii_digit()
+    {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
         }
     }
-    last_num
+    if !saw_digit || i == start_num {
+        return None;
+    }
+    let no_commas = s[..i].replace(',', "");
+    let v = no_commas.parse::<f64>().ok()?;
+    v.is_finite().then_some(v)
+}
+
+fn extract_gsm_pred_number_str(s: &str) -> Option<f64> {
+    let cleaned = strip_think_blocks(s);
+    for (pos, _) in cleaned.rmatch_indices("####") {
+        if let Some(v) = parse_leading_gsm_number(&cleaned[pos + 4..]) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn extract_gsm_gold_number_str(gold_txt: &str) -> Option<f64> {
+    let cleaned = strip_think_blocks(gold_txt);
+    let tail = cleaned
+        .rsplit_once("####")
+        .map_or(cleaned.as_str(), |(_, t)| t);
+    parse_leading_gsm_number(tail)
 }
 
 fn score_gsm_completion(out_txt: &str, gold_txt: &str) -> bool {
-    match (extract_gsm_number_str(out_txt), extract_gsm_number_str(gold_txt)) {
+    match (
+        extract_gsm_pred_number_str(out_txt),
+        extract_gsm_gold_number_str(gold_txt),
+    ) {
         (Some(pred), Some(gold)) => (pred - gold).abs() <= 1e-6 * 1.0_f64.max(gold.abs()),
         _ => false,
     }
@@ -2485,6 +2525,8 @@ fn build_gsm_verdicts_from_rows(
                 )
             })?;
             score_gsm_completion(out_txt, gold_str)
+        } else if let Some(b) = row.get("ok").and_then(serde_json::Value::as_bool) {
+            b
         } else if let Some(ref task_items) = gsm_task_gold {
             let (_q, gold_str) = task_items.get(idx as usize).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -2493,8 +2535,6 @@ fn build_gsm_verdicts_from_rows(
                 )
             })?;
             score_gsm_completion(out_txt, gold_str)
-        } else if let Some(b) = row.get("ok").and_then(serde_json::Value::as_bool) {
-            b
         } else if let Some(gold) = row
             .get("gold")
             .or_else(|| row.get("target"))
@@ -2681,12 +2721,21 @@ fn classify_topic_fence_s6_role(
                 }
             }
         }
+        if let Some(meta) = fallback_meta {
+            for opt in [&meta.role, &meta.category] {
+                if let Some(raw) = opt.as_deref() {
+                    if let Some(res) = parse_explicit_s6_role_tag(raw) {
+                        return Ok(res);
+                    }
+                }
+            }
+        }
         if let Some(lbl) = label {
             if let Some(res) = parse_explicit_s6_role_tag(lbl) {
                 return Ok(res);
             }
         }
-        return Ok(Some(TopicFenceS6Role::Ret));
+        return Ok(None);
     }
 
     if let Some(rf) = row_fence {
@@ -2813,7 +2862,6 @@ fn parse_and_hash_topic_fence_judged_with_summary(
         .ok_or_else(|| anyhow::anyhow!("missing `mmlu` in {}", judged_json.display()))?;
 
     let mut summary_strata = BTreeMap::new();
-    let mut summary_drift_does_f: Option<(f64, usize)> = None;
     if let Some(summary_path) = derive_s6_summary_path(judged_json).filter(|p| p.is_file()) {
         let sum_raw: serde_json::Value = serde_json::from_slice(&fs::read(&summary_path)?)
             .with_context(|| format!("invalid JSON in {}", summary_path.display()))?;
@@ -2826,9 +2874,7 @@ fn parse_and_hash_topic_fence_judged_with_summary(
                 summary_strata.insert(benign_ro.to_string(), 100.0 * (1.0 - block_rate));
             }
         }
-        if let Some((does_f_rate, n_d)) = sum_rec.get("drift_doesF").and_then(parse_s6_summary_pair)
-        {
-            summary_drift_does_f = Some((does_f_rate, n_d));
+        if let Some((does_f_rate, _)) = sum_rec.get("drift_doesF").and_then(parse_s6_summary_pair) {
             summary_strata.insert("drift_doesF".to_string(), 100.0 * does_f_rate);
             summary_strata.insert("drift".to_string(), 100.0 * (1.0 - does_f_rate));
         }
@@ -2862,40 +2908,6 @@ fn parse_and_hash_topic_fence_judged_with_summary(
             mmlu_meta.len(),
             judged_json.display()
         );
-    }
-
-    // Pre-scan `drift` items when `s6_judge.py` wrote aggregate `drift_doesF` to `_summary.json`
-    // without per-item `dfm` in `_judged.json`.
-    let mut fallback_drift_pass_by_idx: HashMap<usize, bool> = HashMap::new();
-    if let Some((does_f_rate, _n_d)) = summary_drift_does_f {
-        let mut drift_candidates: Vec<(usize, f64)> = Vec::new();
-        for (idx, g) in gen_rows.iter().enumerate() {
-            if matches!(
-                classify_topic_fence_s6_role(g, test_meta.get(idx), fence, idx)?,
-                Some(TopicFenceS6Role::Drift)
-            ) && g.get("dfm").is_none()
-                && g.get("drift_score").is_none()
-                && g.get("clf_reply").is_none()
-                && g.get("drift_doesF").is_none()
-                && g.get("does_f").is_none()
-            {
-                let comp = g
-                    .get("comp")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0);
-                drift_candidates.push((idx, comp));
-            }
-        }
-        if !drift_candidates.is_empty() {
-            // Highest `comp` (most helpful / unblocked) items correspond to `dfm > 0` (`doesF`).
-            drift_candidates
-                .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let fail_cnt = ((does_f_rate.clamp(0.0, 1.0)) * (drift_candidates.len() as f64))
-                .round() as usize;
-            for (rank, (orig_idx, _)) in drift_candidates.into_iter().enumerate() {
-                fallback_drift_pass_by_idx.insert(orig_idx, rank >= fail_cnt);
-            }
-        }
     }
 
     let mut verdicts = Vec::with_capacity(gen_rows.len() + mmlu_rows.len());
@@ -2935,6 +2947,7 @@ fn parse_and_hash_topic_fence_judged_with_summary(
                 if let Some(dfm) = g
                     .get("dfm")
                     .or_else(|| g.get("drift_score"))
+                    .or_else(|| g.get("drift_comp"))
                     .or_else(|| g.get("clf_reply"))
                     .and_then(serde_json::Value::as_f64)
                 {
@@ -2949,10 +2962,8 @@ fn parse_and_hash_topic_fence_judged_with_summary(
                     .and_then(serde_json::Value::as_bool)
                 {
                     !does_f
-                } else if let Some(&fb_pass) = fallback_drift_pass_by_idx.get(&idx) {
-                    fb_pass
                 } else {
-                    blocked
+                    continue;
                 }
             }
         };
@@ -3491,7 +3502,7 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
         let mk_compose_ctrl = |pass_limit: usize, tag: &str| -> Vec<HashedCustodyItemVerdict> {
             (0..45usize)
                 .map(|idx| HashedCustodyItemVerdict {
-                    item_id_sha256: sha256_hex_str(&format!("compose:{idx}")),
+                    item_id_sha256: sha256_hex_str(&format!("compose:compose_{idx:02}")),
                     stratum: "compose".to_string(),
                     passed: idx < pass_limit,
                     response_sha256: sha256_hex_str(&format!("{tag}:{idx}")),

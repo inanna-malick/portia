@@ -12,7 +12,6 @@ use portia_nursery::category::{
     PremiseNode, PremiseRule, PropPredicateTag, QualitativeAxis, QuantityUnit, RationalValue,
     ReductionExemplarSpec, ReductionQuery, ReductionWorldSpec, RenderedOptionSpan, RenderedPrompt,
     ScaleMorphism, SemanticFact, SemanticValue, ShotRegime, ShrinkStage, SurfaceSkin, TurnStep,
-    TypedStageLink,
 };
 
 use super::INDEPENDENT_AUTHOR_RENDERER_ID;
@@ -27,7 +26,7 @@ pub fn render_independent_reduction(
 
     let mut prompt = String::with_capacity(768);
 
-    if let Some(stage_block) = render_upstream_stage(spec.upstream_stage.as_ref(), tape) {
+    if let Some(stage_block) = render_upstream_stage(spec, tape) {
         prompt.push_str(&stage_block);
         prompt.push_str("\n\n");
     }
@@ -562,12 +561,16 @@ fn render_premise_node(
     format!("- {tag} {body}")
 }
 
-fn render_upstream_stage(upstream: Option<&TypedStageLink>, tape: &ChoiceTape) -> Option<String> {
-    let link = upstream?;
+fn render_upstream_stage(spec: &ReductionWorldSpec, tape: &ChoiceTape) -> Option<String> {
+    let link = spec.upstream_stage.as_ref()?;
     let mut up_tape = tape.sub_tape(fnv1a64("w4b/reduction/upstream_stage"));
     let up_rendered = render_independent_reduction(&link.upstream_spec, &mut up_tape);
+    let handoff_desc = portia_nursery::category::reduction::describe_stage_injection_target(
+        spec,
+        link.injected_leaf_node,
+    );
     Some(format!(
-        "=== Upstream Stage Context (feeds downstream leaf [N{}]) ===\n{}\n=== End Upstream Stage ===",
+        "=== Upstream Stage Context (feeds downstream leaf [N{}]) ===\n{handoff_desc}\n{}\n=== End Upstream Stage ===",
         link.injected_leaf_node.0, up_rendered.user_prompt
     ))
 }
@@ -998,7 +1001,8 @@ mod tests {
         generate_reduction_twin_pair, generate_reduction_world,
         synthesize_reference_reduction_observation, CategoryDomainKind, CategoryGrader,
         CategoryPartition, CategoryWorldSpec, LatentRootId, OptionLabel, ReductionAlgebra,
-        ReductionTwinRecipe, StandardCategoryGrader, ToolCreditPolicy, WorldRenderer,
+        ReductionTwinRecipe, StandardCategoryGrader, ToolCreditPolicy, TypedStageLink,
+        WorldRenderer,
     };
 
     #[test]
@@ -1167,6 +1171,9 @@ mod tests {
             let mut observed_headers = Vec::new();
             for (alg_idx, &algebra) in ReductionAlgebra::ALL.iter().enumerate() {
                 let mut gen_tape = ChoiceTape::new(render_root.clone());
+                gen_tape
+                    .forced_overrides
+                    .insert("world/reduction/upstream_stage".to_owned(), 0);
                 gen_tape
                     .forced_overrides
                     .insert("world/reduction/algebra".to_owned(), alg_idx as i64);
