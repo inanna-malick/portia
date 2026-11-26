@@ -187,6 +187,18 @@ impl FlightTargetSpec {
         }
     }
 
+    /// A simple host-configured invocation may also be used verbatim as a Commit check.
+    /// Compound shell scripts remain available to the separate flight verifier.
+    fn verification_argv(&self) -> Option<portia_exo::NonEmptyVec<String>> {
+        let command = self.test_cmd()?;
+        if command.contains([
+            '|', '&', ';', '<', '>', '$', '`', '\n', '*', '?', '[', ']', '(', ')', '#', '~',
+        ]) {
+            return None;
+        }
+        portia_exo::NonEmptyVec::try_new(shell_words::split(command).ok()?).ok()
+    }
+
     #[must_use]
     pub fn test_cmd(&self) -> Option<&str> {
         match self {
@@ -782,7 +794,7 @@ impl<P: GuestExecPort> FlightSession<P> {
         resource_profile: RunResourceProfile,
         keep_warm: bool,
         worker: &mut W,
-        sandbox: JjSandbox<P>,
+        mut sandbox: JjSandbox<P>,
         bpe_encoder: Arc<dyn PlainBpeEncoder>,
     ) -> Result<Self, GymError> {
         resource_profile.validate().map_err(|e| {
@@ -796,6 +808,7 @@ impl<P: GuestExecPort> FlightSession<P> {
         std::fs::create_dir_all(&run_dir_buf)?;
         std::fs::create_dir_all(run_dir_buf.join("bundle"))?;
 
+        sandbox.set_configured_verification_argv(target.verification_argv());
         let fid = flight_id.into();
         let kv_prefix = SweepLeaseId::from_seed_or_random(None).flight_slot_prefix();
         let max_turns = resource_profile.breakpoints.catastrophe_max_turns.max(1);
@@ -914,6 +927,7 @@ impl<P: GuestExecPort> FlightSession<P> {
         std::fs::create_dir_all(&state.run_dir)?;
         std::fs::create_dir_all(state.bundle_dir())?;
 
+        sandbox.set_configured_verification_argv(state.target.verification_argv());
         sandbox.restore_checkpoints(state.persisted_jj_checkpoints.clone());
 
         let mut ep_state = state.persisted_root_state.clone().unwrap_or_else(|| {
