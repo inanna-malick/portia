@@ -18,10 +18,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
-const TIER1_PATCH_EXPORT_TIMEOUT: Duration = Duration::from_secs(20);
+const ROOT_FINALIZE_TIMEOUT: Duration = Duration::from_secs(20);
 const JJ_REPLAY_ARCHIVE_TIMEOUT: Duration = Duration::from_secs(45);
 const GUEST_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-const TIER2_SALVAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTAINER_PATCH_EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTAINER_PREINIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTAINER_RM_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTAINER_GUEST_BIN: &str = "/opt/exo/bin/portia-exo-guest";
@@ -187,7 +187,7 @@ pub(crate) async fn export_clean_container_patch(
         .stderr(Stdio::piped())
         .output();
 
-    let out = match tokio::time::timeout(TIER2_SALVAGE_TIMEOUT, fut).await {
+    let out = match tokio::time::timeout(CONTAINER_PATCH_EXPORT_TIMEOUT, fut).await {
         Ok(Ok(o)) => o,
         Ok(Err(err)) => {
             return Err(GymFinalizerError::PatchExportFailed {
@@ -202,7 +202,7 @@ pub(crate) async fn export_clean_container_patch(
                 container_id: container_id.to_string(),
                 detail: format!(
                     "`{CONTAINER_GUEST_BIN} export-clean-patch` timed out after {}s",
-                    TIER2_SALVAGE_TIMEOUT.as_secs()
+                    CONTAINER_PATCH_EXPORT_TIMEOUT.as_secs()
                 ),
             });
         }
@@ -537,7 +537,8 @@ impl GymEpisodeFinalizer {
         let join_res = tokio::spawn(async move {
             // Keep the archive's Git HEAD synchronized with the root JJ snapshot.
             if let Some(sb) = sandbox.as_mut().and_then(Arc::get_mut) {
-                let _ = tokio::time::timeout(TIER1_PATCH_EXPORT_TIMEOUT, sb.finalize_to_git_head()).await;
+                let _ = tokio::time::timeout(ROOT_FINALIZE_TIMEOUT, sb.finalize_to_git_head())
+                    .await;
             }
 
             // The one-shot exporter runs the same root-tree diff locally and in a container.
@@ -559,7 +560,8 @@ impl GymEpisodeFinalizer {
                 Ok(patch) => patch,
                 Err(err) => {
                     if let Some(sb) = &sandbox {
-                        let _ = tokio::time::timeout(GUEST_SHUTDOWN_TIMEOUT, sb.port().shutdown()).await;
+                        let _ = tokio::time::timeout(GUEST_SHUTDOWN_TIMEOUT, sb.port().shutdown())
+                            .await;
                     }
                     drop(sandbox);
                     if !container_id.trim().is_empty() {
