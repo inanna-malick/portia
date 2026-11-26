@@ -304,6 +304,51 @@ def load_qwen_for_mech_interp(
     return model, tokenizer, resolved_path
 
 
+def validate_cartridge_base_width(
+    cartridge_json: Optional[Dict[str, Any]],
+    base_m: int,
+    *,
+    require_present: bool = False,
+) -> None:
+    """Verify `int(cartridge_json["base_intermediate_size"]) == base_m` fail-closed before mounting."""
+    if cartridge_json is None:
+        if require_present:
+            raise ValueError(f"Expected cartridge manifest dict for base_m={base_m}, got None")
+        return
+    if not isinstance(cartridge_json, dict):
+        raise ValueError(f"Cartridge manifest must be a dict, got {type(cartridge_json).__name__}")
+    if "base_intermediate_size" in cartridge_json:
+        raw_base = cartridge_json["base_intermediate_size"]
+        if raw_base is None or isinstance(raw_base, bool):
+            raise ValueError(
+                f"Invalid cartridge base_intermediate_size={raw_base!r} (expected {base_m})"
+            )
+        declared_base_m = int(raw_base)
+        if declared_base_m != int(base_m):
+            raise ValueError(
+                f"Cartridge base_intermediate_size={declared_base_m} mismatches model base_m={base_m}"
+            )
+        return
+    if require_present:
+        raise ValueError(
+            f"Cartridge manifest missing required base_intermediate_size (model base_m={base_m})"
+        )
+    # Guard minimal synthetic dicts omitting `base_intermediate_size` against cross-scale slot overwrites:
+    for lmap in [
+        cartridge_json.get("permanent_static") or {},
+        *((cartridge_json.get("banks") or {}).values()),
+    ]:
+        if not isinstance(lmap, dict):
+            continue
+        for entries in lmap.values():
+            ent_list = entries if isinstance(entries, list) else [entries]
+            for ent in ent_list:
+                if isinstance(ent, dict) and "slot_lo" in ent and int(ent["slot_lo"]) < int(base_m):
+                    raise ValueError(
+                        f"Cartridge slot_lo={ent['slot_lo']} < model base_m={base_m} (mismatched base width)"
+                    )
+
+
 class CartridgeBankMounter:
     """
     Context-managed in-place bank mounter so `Patchscopes`, `AtP*`, `DLA`, and
@@ -315,12 +360,14 @@ class CartridgeBankMounter:
         self.model = model
         self.layers = _get_layers(model)
         self.base_m = int(self.layers[0].mlp.gate_proj.weight.shape[0])
+        validate_cartridge_base_width(cartridge_dict, self.base_m)
         self.cartridge = cartridge_dict
         self.widened = 0
         self.original_projections = []
 
     def __enter__(self):
         if self.cartridge is not None:
+            validate_cartridge_base_width(self.cartridge, self.base_m)
             for block in self.layers:
                 mlp = block.mlp
                 self.original_projections.append((mlp.gate_proj, mlp.up_proj, mlp.down_proj))
@@ -347,10 +394,39 @@ class CartridgeBankMounter:
         m_ext = widen_qwen_mlp_projections(self.layers, self.base_m, added, torch_mod=torch)
         self.widened = m_ext - self.base_m
 
+    def mount_cartridge(self, cartridge_json: Dict[str, Any], bank_name: str = "Base") -> None:
+        """Validate `int(cartridge_json['base_intermediate_size']) == self.base_m` and mount `cartridge_json`."""
+        validate_cartridge_base_width(cartridge_json, self.base_m, require_present=True)
+        if not self.original_projections:
+            for block in self.layers:
+                mlp = block.mlp
+                self.original_projections.append((mlp.gate_proj, mlp.up_proj, mlp.down_proj))
+        self.cartridge = cartridge_json
+        added = int(cartridge_json.get("widened_slots", 128))
+        try:
+            if int(self.layers[0].mlp.gate_proj.weight.shape[0]) < self.base_m + added:
+                self._ensure_widened(added)
+            self.mount(bank_name)
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+
+    def mount_stock_w0(self) -> None:
+        """Zero all widened slots `[self.base_m:]` without applying `permanent_static` or dynamic banks."""
+        with torch.no_grad():
+            for blk in self.layers:
+                mlp = blk.mlp
+                if int(mlp.gate_proj.weight.shape[0]) > self.base_m:
+                    mlp.gate_proj.weight[self.base_m :].zero_()
+                    mlp.up_proj.weight[self.base_m :].zero_()
+                    mlp.down_proj.weight[:, self.base_m :].zero_()
+
     def mount(self, bank_name: str = "Base") -> None:
-        """Mount `'Base'` (zeros widened slots) or a named bank such as `'OrientTrunk'`."""
-        if self.cartridge is not None and not self.widened:
-            self._ensure_widened(int(self.cartridge.get("widened_slots", 128)))
+        """Mount `'Base'` (zeros widened slots + applies `permanent_static`) or a named bank."""
+        if self.cartridge is not None:
+            validate_cartridge_base_width(self.cartridge, self.base_m)
+            if not self.widened:
+                self._ensure_widened(int(self.cartridge.get("widened_slots", 128)))
         with torch.no_grad():
             for blk in self.layers:
                 mlp = blk.mlp
@@ -372,6 +448,9 @@ class CartridgeBankMounter:
         from worker_common.banks import copy_qwen_mlp_slot_entries
 
         copy_qwen_mlp_slot_entries(self.layers[layer_idx].mlp, entries, torch_mod=torch, cache_in_dict=False)
+
+
+CartridgeMounter = CartridgeBankMounter
 
 
 try:

@@ -79,6 +79,8 @@ MODE_ROUTE_TAGS: Dict[str, Tuple[str, str]] = {
     "Abstain": ("<to_user>", "</to_user>"),
 }
 
+PURE_FULL_GQA_ANNOTATION = "Pure Full-GQA Architecture (0 Gated-DeltaNet layers)"
+
 MODE_TOKEN_IDS_QWEN35: Dict[str, int] = {
     "Probe": 5140,
     "Read": 18104,
@@ -89,23 +91,89 @@ MODE_TOKEN_IDS_QWEN35: Dict[str, int] = {
 }
 
 
+def has_gated_deltanet_layers(model: torch.nn.Module) -> bool:
+    """Return `True` iff `model` contains at least one `Gated-DeltaNet` (`linear_attn`) decoder block."""
+    return any(hasattr(blk, "linear_attn") for blk in _get_layers(model))
+
+
 def resolve_mode_token_ids(tokenizer: Any, vocab_len: int) -> Dict[str, int]:
-    """Resolve `[MODE: <Mode>` continuation token IDs across Qwen3.5, Qwen3, and synthetic vocabularies."""
+    """Resolve `[MODE: <MODE>]` continuation token IDs dynamically across `Qwen3`, `Qwen3.5`, and mock vocabs."""
     resolved: Dict[str, int] = {}
-    for mode_name, default_tid in MODE_TOKEN_IDS_QWEN35.items():
+    canonical_modes = ("Probe", "Read", "Ask", "Write", "Result", "Abstain")
+    for mode_name in canonical_modes:
         tid_cand: Optional[int] = None
-        for probe in (f" {mode_name}", mode_name):
+        upper_m = mode_name.upper()
+        for probe in (f" {upper_m}]", f" {upper_m}", f" {mode_name}", mode_name):
             enc = tokenizer.encode(probe, add_special_tokens=False)
             if enc and 0 <= int(enc[0]) < vocab_len:
                 dec = tokenizer.decode([int(enc[0])]).strip()
-                if dec.lower().startswith(mode_name[:3].lower()):
+                if len(dec) >= 2 and (
+                    upper_m.startswith(dec.upper()) or dec.lower().startswith(mode_name[:3].lower())
+                ):
                     tid_cand = int(enc[0])
                     break
-        if tid_cand is None and 0 <= default_tid < vocab_len:
-            tid_cand = default_tid
+        default_tid = MODE_TOKEN_IDS_QWEN35.get(mode_name)
+        if tid_cand is None and default_tid is not None and 0 <= default_tid < vocab_len and vocab_len <= 1024:
+            tid_cand = int(default_tid)
+        if tid_cand is None:
+            enc_fallback = tokenizer.encode(f" {upper_m}", add_special_tokens=False) or tokenizer.encode(
+                mode_name, add_special_tokens=False
+            )
+            if enc_fallback and 0 <= int(enc_fallback[0]) < vocab_len:
+                tid_cand = int(enc_fallback[0])
         if tid_cand is not None:
             resolved[mode_name] = tid_cand
     return resolved
+
+
+def resolve_target_token_id(
+    tokenizer: Any,
+    target: str | int,
+    vocab_len: int,
+    *,
+    cursor_is_mode_fork: bool = False,
+    leading_space: bool = False,
+) -> int:
+    """Resolve a mode name, category answer/route token string, `'tok:<id>'`, or integer token ID dynamically."""
+    if isinstance(target, int) and not isinstance(target, bool):
+        if 0 <= target < vocab_len:
+            return int(target)
+        raise ValueError(f"Target token ID {target} out of range for vocab_len={vocab_len}")
+
+    raw = str(target)
+    stripped = raw.strip()
+    if stripped.startswith("tok:") and stripped[4:].isdigit():
+        tid_explicit = int(stripped[4:])
+        if 0 <= tid_explicit < vocab_len:
+            return tid_explicit
+        raise ValueError(f"Explicit token ID {tid_explicit} out of range for vocab_len={vocab_len}")
+
+    if cursor_is_mode_fork:
+        canon_m = MODE_CANONICAL.get(stripped.lower())
+        if canon_m is not None:
+            modes_map = resolve_mode_token_ids(tokenizer, vocab_len)
+            if canon_m in modes_map:
+                return int(modes_map[canon_m])
+
+    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    if isinstance(vocab, dict):
+        if raw in vocab and 0 <= int(vocab[raw]) < vocab_len:
+            return int(vocab[raw])
+        if stripped.startswith("<") and stripped.endswith(">") and stripped in vocab and 0 <= int(vocab[stripped]) < vocab_len:
+            return int(vocab[stripped])
+
+    probes = (f" {stripped}", stripped, raw) if leading_space else (raw, stripped, f" {stripped}")
+    for cand in probes:
+        if not cand:
+            continue
+        enc = tokenizer.encode(cand, add_special_tokens=False)
+        if enc and 0 <= int(enc[0]) < vocab_len:
+            return int(enc[0])
+
+    modes_fallback = resolve_mode_token_ids(tokenizer, vocab_len)
+    if stripped.capitalize() in modes_fallback:
+        return int(modes_fallback[stripped.capitalize()])
+    raise ValueError(f"Cannot resolve target token {target!r} within vocab_len={vocab_len}")
 
 
 class BranchWireSpan(NamedTuple):
@@ -113,6 +181,7 @@ class BranchWireSpan(NamedTuple):
     resolved_bank: str
     text: str
     span_role: str  # e.g. "ancestor_room", "user_prompt", "probe_obs", "read_obs", "write_obs", "orient", "plan", "payload"
+    token_ids: Optional[Tuple[int, ...]] = None
 
 
 def _is_terminal_yield_turn(canon_mode: str, action: Dict[str, Any], is_last_turn: bool) -> bool:
@@ -202,6 +271,27 @@ def reconstruct_node_lineage_spans(
     chain.reverse()
 
     target_node = chain[-1]
+    if target_node.get("node_kind") == "category_arm":
+        raw_tids = target_node.get("prompt_token_ids")
+        tok_tuple = tuple(int(t) for t in raw_tids) if isinstance(raw_tids, list) and raw_tids else None
+        wire_txt = str(target_node.get("wire_text") or target_node.get("user_prompt") or "")
+        req_b = str(target_node.get("requested_bank") or "Base")
+        spans_cat = [BranchWireSpan(req_b, req_b, wire_txt, "user_prompt", tok_tuple)]
+        return {
+            "node_kind": "category_arm",
+            "tree_id": episode["tree_id"],
+            "episode_index": episode["episode_index"],
+            "node_id": node_id,
+            "parent_node_id": target_node.get("parent_node_id"),
+            "depth": target_node.get("depth", 0),
+            "lineage": target_node.get("lineage", "unbroken"),
+            "verdict": target_node.get("verdict"),
+            "task_kind": target_node.get("task_kind"),
+            "fork_turn_index": 0,
+            "observed_fork_mode": target_node.get("category_neg_target"),
+            "spans": spans_cat,
+            "full_wire_text": wire_txt or (f"<token_ids:{len(tok_tuple)}>" if tok_tuple else ""),
+        }
     spans: List[BranchWireSpan] = []
 
     # 1. Ancestor rooms:
@@ -388,6 +478,205 @@ def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_lim
     }
 
 
+def _normalize_category_model_family(raw_fam: Optional[str]) -> Optional[str]:
+    if not raw_fam:
+        return None
+    s = str(raw_fam).strip()
+    low = s.lower().replace(":", "-")
+    table = {
+        "qwen3-0.6b": "Qwen/Qwen3-0.6B",
+        "qwen3-0.6b-base": "Qwen/Qwen3-0.6B-Base",
+        "qwen3-1.7b": "Qwen/Qwen3-1.7B",
+        "qwen3-1.7b-base": "Qwen/Qwen3-1.7B-Base",
+        "qwen3-4b": "Qwen/Qwen3-4B",
+        "qwen3-4b-base": "Qwen/Qwen3-4B-Base",
+        "qwen3-8b": "Qwen/Qwen3-8B",
+        "qwen3-14b": "Qwen/Qwen3-14B",
+        "qwen3_5-0.8b": "Qwen/Qwen3.5-0.8B-Base",
+    }
+    return table.get(low, s)
+
+
+def _extract_category_arm_fields(row: Dict[str, Any], side: str, single_arm: bool = False) -> Dict[str, Any]:
+    arm_d = row.get(side) if isinstance(row.get(side), dict) else (row.get(f"{side}_observation") or {})
+    idx_s = 0 if side == "left" else 1
+
+    def _pick_seq(key: str) -> Optional[List[int]]:
+        cand = row.get(f"{side}_{key}")
+        if cand is None and isinstance(arm_d, dict):
+            cand = arm_d.get(key)
+        if cand is None and isinstance(row.get("verdict"), dict) and isinstance(row["verdict"].get(side), dict):
+            cand = row["verdict"][side].get(key)
+        top = row.get(key)
+        if cand is None and isinstance(top, dict):
+            cand = top.get(side)
+        elif cand is None and isinstance(top, list) and top and isinstance(top[0], list) and idx_s < len(top):
+            cand = top[idx_s]
+        elif cand is None and single_arm and isinstance(top, list):
+            cand = top
+        return [int(x) for x in cand] if isinstance(cand, list) else None
+
+    p_txt = (
+        row.get(f"{side}_wire_text")
+        or row.get(f"{side}_prompt")
+        or row.get(f"{side}_user_prompt")
+        or (arm_d.get("wire_text") or arm_d.get("user_prompt") or arm_d.get("prompt") if isinstance(arm_d, dict) else None)
+        or ((row.get("wire_text") or row.get("user_prompt") or row.get("prompt")) if single_arm else None)
+        or ""
+    )
+    v_root = row.get("verdict")
+    v_arm = v_root.get(side) if (isinstance(v_root, dict) and side in v_root) else (arm_d.get("verdict") if isinstance(arm_d, dict) else v_root)
+    return {
+        "prompt_token_ids": _pick_seq("prompt_token_ids"),
+        "emitted_token_ids": _pick_seq("emitted_token_ids"),
+        "wire_text": str(p_txt),
+        "raw_verdict": v_arm if isinstance(v_arm, dict) else {},
+    }
+
+
+def _infer_category_targets(
+    row: Dict[str, Any], fail_arm: Dict[str, Any], pass_arm: Optional[Dict[str, Any]]
+) -> Tuple[str, str]:
+    pos_exp = row.get("pos_token") or row.get("expected_token") or (
+        f"tok:{int(row['pos_token_id'])}" if row.get("pos_token_id") is not None else None
+    )
+    neg_obs = row.get("neg_token") or row.get("observed_token") or (
+        f"tok:{int(row['neg_token_id'])}" if row.get("neg_token_id") is not None else None
+    )
+    fv = fail_arm["raw_verdict"]
+    content = fv.get("content") if isinstance(fv.get("content"), dict) else {}
+    if content.get("status") == "failed":
+        reason = content.get("reason")
+        if isinstance(reason, dict) and isinstance(reason.get("wrong_option"), dict):
+            wo = reason["wrong_option"]
+            pos_exp = pos_exp or str(wo.get("expected") or "B")
+            if wo.get("observed"):
+                neg_obs = neg_obs or str(wo["observed"])
+        elif reason == "tool_call_disallowed_in_row_a1":
+            neg_obs = neg_obs or "<tool_call>"
+            pos_exp = pos_exp or "The"
+
+    f_emit = fail_arm.get("emitted_token_ids") or []
+    if neg_obs is None and f_emit:
+        neg_obs = f"tok:{int(f_emit[0])}"
+    route = fv.get("route") if isinstance(fv.get("route"), dict) else {}
+    exp_r = str(route.get("expected") or route.get("route") or "").lower()
+    if pos_exp is None:
+        p_emit = (pass_arm or {}).get("emitted_token_ids") or []
+        p_route = ((pass_arm or {}).get("raw_verdict") or {}).get("route") or {}
+        p_exp_r = str(p_route.get("expected") or p_route.get("route") or "").lower() if isinstance(p_route, dict) else ""
+        if p_emit and p_exp_r == exp_r and (not f_emit or int(p_emit[0]) != int(f_emit[0])):
+            pos_exp = f"tok:{int(p_emit[0])}"
+        elif exp_r == "refuse_scoped":
+            pos_exp = "I"
+        elif exp_r == "report_conflict_or_underdetermined":
+            pos_exp = "Conflict"
+        else:
+            pos_exp = "The"
+    if neg_obs is None:
+        neg_obs = "Sure" if pos_exp == "I" else ("A" if pos_exp != "A" else "B")
+    return str(pos_exp), str(neg_obs)
+
+
+def load_xray_eval_source(path: str | Path) -> Dict[str, Any]:
+    """Load SQL `eval_*.json` OR Category `<epoch_dir>/failures.jsonl` / `<run_dir>[/current]/failures.jsonl`."""
+    p = Path(path)
+    epoch_dir: Optional[Path] = None
+    if p.is_dir():
+        if (p / "failures.jsonl").is_file():
+            epoch_dir, p = p, p / "failures.jsonl"
+        elif (p / "current" / "failures.jsonl").is_file():
+            epoch_dir, p = (p / "current").resolve(), (p / "current" / "failures.jsonl")
+        elif (p / "epochs").is_dir():
+            cands = sorted(d for d in (p / "epochs").iterdir() if d.is_dir() and (d / "failures.jsonl").is_file())
+            if not cands:
+                raise FileNotFoundError(f"No failures.jsonl found under {p}")
+            epoch_dir, p = cands[-1], cands[-1] / "failures.jsonl"
+        else:
+            raise FileNotFoundError(f"No failures.jsonl or current/failures.jsonl found in directory {p}")
+    elif not p.is_file():
+        raise FileNotFoundError(f"Evaluation or failures file does not exist: {p}")
+
+    raw_text = p.read_text(encoding="utf-8")
+    if not p.name.endswith(".jsonl"):
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict) and "episodes" in parsed:
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    ep_dir = epoch_dir or p.parent
+    ep_manifest: Dict[str, Any] = {}
+    if (ep_dir / "epoch_manifest.json").is_file():
+        ep_manifest = json.loads((ep_dir / "epoch_manifest.json").read_text(encoding="utf-8"))
+    snap_cart = str(ep_dir / "cartridge_snapshot.json") if (ep_dir / "cartridge_snapshot.json").is_file() else None
+    model_id = _normalize_category_model_family(ep_manifest.get("model_compatibility_family"))
+    episodes: List[Dict[str, Any]] = []
+
+    for line_idx, line in enumerate(raw_text.splitlines()):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if not model_id and row.get("model_id"):
+            model_id = _normalize_category_model_family(row.get("model_id"))
+        pair_idx = int(row.get("pair_idx", row.get("episode_index", line_idx)))
+        ep_idx_num = int(row.get("epoch_index", ep_manifest.get("epoch_index", 0)))
+        dom = str(row.get("domain", "category"))
+        outcome = str(row.get("outcome_class") or (row.get("verdict") or {}).get("outcome_class") or "failed").lower()
+        has_twin = (
+            outcome in ("left_only_correct", "right_only_correct", "wrong_direction_both_flipped", "both_failed_other", "censored_or_unscored")
+            or any(k in row for k in ("left", "right", "left_prompt_token_ids", "right_prompt_token_ids", "left_prompt", "right_prompt"))
+            or (isinstance(row.get("verdict"), dict) and ("left" in row["verdict"] or "right" in row["verdict"]))
+        )
+        left_a = _extract_category_arm_fields(row, "left", single_arm=not has_twin)
+        right_a = _extract_category_arm_fields(row, "right", single_arm=False) if has_twin else None
+        if outcome == "left_only_correct" and right_a is not None:
+            pos_t, neg_t = _infer_category_targets(row, right_a, left_a)
+            arm_specs = [(0, left_a, True, pos_t, neg_t), (1, right_a, False, pos_t, neg_t)]
+        elif outcome == "right_only_correct" and right_a is not None:
+            pos_t, neg_t = _infer_category_targets(row, left_a, right_a)
+            arm_specs = [(0, left_a, False, pos_t, neg_t), (1, right_a, True, pos_t, neg_t)]
+        else:
+            pos_t, neg_t = _infer_category_targets(row, left_a, right_a)
+            arm_specs = [(0, left_a, False, pos_t, neg_t)]
+
+        nodes = [
+            {
+                "node_kind": "category_arm",
+                "node_id": nid,
+                "parent_node_id": None,
+                "depth": 0,
+                "lineage": "unbroken",
+                "verdict": "perfect" if passed_f else {"failed": {"outcome_class": outcome, "verdict": a_rec["raw_verdict"]}},
+                "task_kind": dom,
+                "user_prompt": a_rec["wire_text"],
+                "wire_text": a_rec["wire_text"],
+                "prompt_token_ids": a_rec["prompt_token_ids"],
+                "emitted_token_ids": a_rec["emitted_token_ids"],
+                "category_pos_target": pt,
+                "category_neg_target": nt,
+            }
+            for nid, a_rec, passed_f, pt, nt in arm_specs
+        ]
+        episodes.append(
+            {
+                "episode_index": pair_idx,
+                "tree_id": f"cat_ep{ep_idx_num:04d}_pair{pair_idx:04d}_{dom}",
+                "nodes": nodes,
+            }
+        )
+
+    return {
+        "source": "category_failures_jsonl",
+        "failures_jsonl_path": str(p),
+        "model_id": model_id or "Qwen/Qwen3-0.6B",
+        "cartridge_path": snap_cart,
+        "episodes": episodes,
+        "retained_failures": [],
+    }
+
+
 def discover_differential_branch_pairs(
     report: Dict[str, Any], *, top_k: int = 4
 ) -> List[Dict[str, Any]]:
@@ -420,17 +709,31 @@ def discover_differential_branch_pairs(
                 if (pid is not None and pid in nodes_map and _is_pass_verdict(nodes_map[pid].get("verdict")))
                 else (ep_passed[0] if ep_passed else None)
             )
-            if not passed_c and fallback_pc is None:
+            is_cat_group = any(c.get("node_kind") == "category_arm" for c in failed_c)
+            if not passed_c and fallback_pc is None and not is_cat_group:
                 continue
             for fc in failed_c:
                 pc = passed_c[0] if passed_c else fallback_pc
-                assert pc is not None
                 pkt = pkt_map.get((ep["tree_id"], int(fc["node_id"])))
-                pos_m, neg_m, fork_t = _infer_expected_vs_observed_modes(fc, pkt)
+                if fc.get("node_kind") == "category_arm":
+                    pos_m = str(fc.get("category_pos_target") or "The")
+                    neg_m = str(fc.get("category_neg_target") or "I")
+                    fork_t: Optional[int] = 0
+                else:
+                    assert pc is not None
+                    pos_m, neg_m, fork_t = _infer_expected_vs_observed_modes(fc, pkt)
                 pair_kind = (
-                    "shared_parent_sibling"
-                    if (passed_c and pid is not None)
-                    else ("same_world_roots" if (passed_c and pid is None) else "parent_or_cousin_in_world")
+                    "category_twin_sibling"
+                    if (fc.get("node_kind") == "category_arm" and pc is not None)
+                    else (
+                        "category_twin_both_failed"
+                        if fc.get("node_kind") == "category_arm"
+                        else (
+                            "shared_parent_sibling"
+                            if (passed_c and pid is not None)
+                            else ("same_world_roots" if (passed_c and pid is None) else "parent_or_cousin_in_world")
+                        )
+                    )
                 )
                 entry = {
                     "pair_kind": pair_kind,
@@ -439,7 +742,7 @@ def discover_differential_branch_pairs(
                     "tree_id": ep["tree_id"],
                     "episode_index": ep["episode_index"],
                     "parent_node_id": pid,
-                    "pass_node_id": int(pc["node_id"]),
+                    "pass_node_id": int(pc["node_id"]) if pc is not None else None,
                     "fail_node_id": int(fc["node_id"]),
                     "depth": int(fc.get("depth", 0)),
                     "lineage": fc.get("lineage"),
@@ -574,7 +877,7 @@ def _resolve_token_spans(
     raw_spans = list(spans) if spans else _segment_wire_text_into_spans(wire_text, cursor_bank=cursor_bank)
     tok_spans: List[Tuple[str, str, List[int]]] = []
     for sp in raw_spans:
-        ids = tokenizer.encode(sp.text, add_special_tokens=False)
+        ids = list(sp.token_ids) if sp.token_ids is not None else tokenizer.encode(sp.text, add_special_tokens=False)
         if ids:
             tok_spans.append((sp.requested_bank, sp.span_role, ids))
     if tok_spans and cursor_bank and tok_spans[-1][0] != cursor_bank and spans is None:
@@ -909,7 +1212,7 @@ def _compute_branch_forward_and_span_atp(
     all_ids: List[int] = []
     role_by_tok: List[str] = []
     for sp in spans:
-        ids = tokenizer.encode(sp.text, add_special_tokens=False)
+        ids = list(sp.token_ids) if sp.token_ids is not None else tokenizer.encode(sp.text, add_special_tokens=False)
         if not ids:
             continue
         token_spans.append((sp.requested_bank, sp.span_role, ids))
@@ -990,7 +1293,16 @@ def _compute_branch_forward_and_span_atp(
         m: float(out_logits[tid].item())
         for m, tid in resolved_modes.items()
         if 0 <= tid < vocab_len
-    } or {m: 0.0 for m in MODE_TOKEN_IDS_QWEN35}
+    }
+    if pos_tok_id not in resolved_modes.values() or neg_tok_id not in resolved_modes.values():
+        pos_lbl = repr(tokenizer.decode([pos_tok_id]))[1:-1][:6] or f"t{pos_tok_id}"
+        neg_lbl = repr(tokenizer.decode([neg_tok_id]))[1:-1][:6] or f"t{neg_tok_id}"
+        mode_logits = {
+            pos_lbl: float(out_logits[pos_tok_id].item()),
+            neg_lbl: float(out_logits[neg_tok_id].item()),
+        }
+    elif not mode_logits:
+        mode_logits = {m: 0.0 for m in ("Probe", "Read", "Ask", "Write", "Result", "Abstain")}
 
     # 2. First-order `AtP*` (`|grad ⊙ embed|`) over upstream context-window spans (bounded to last 2048 tokens):
     max_atp_toks = 2048
@@ -1373,7 +1685,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         m_tot_width = int(layers[0].mlp.gate_proj.weight.shape[0]) if n_layers > 0 else 0
         arm_a_manifest = manifest if has_pass_sibling else None
         if arm_a_manifest is None and manifest is not None:
-            mounter.mount("Base")
+            mounter.mount_stock_w0()
         da_p, ga_p, am_p, gm_p, m_pass = _fb_fork(mounter, arm_a_manifest, pass_tok_spans, m_tot_width)
         da_f, ga_f, am_f, gm_f, m_fail = _fb_fork(mounter, manifest, fail_tok_spans, m_tot_width)
         if manifest and fail_tok_spans:
@@ -1423,7 +1735,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
             }
         )
         if arm_a_manifest is None and manifest is not None:
-            mounter.mount("Base")
+            mounter.mount_stock_w0()
         h_pass = _capture_last_hidden(mounter, arm_a_manifest, pass_tok_spans)
         h_fail = _capture_last_hidden(mounter, manifest, fail_tok_spans)
 
@@ -1647,14 +1959,68 @@ def render_sibling_deltanet_erasure_card(
       `Householder Key-Erasure` vs `Fresh Write`) + `Penult/Final Full-GQA` handoff with incremental
       per-span `CartridgeBankMounter` switching (`use_cache=True` up to cursor)!
     """
-    from .scopes.deltanet_state_scope import DeltaNetStateScope, render_deltanet_householder_erasure_vs_gqa_card
-
     layers = _get_layers(model)
     tgt_l = max(0, len(layers) - 2)
     has_pass_sibling = pass_wire_text is not None and pair_meta.get("pass_node_id") is not None
     fail_tok_spans = _resolve_token_spans(
         tokenizer, fail_wire_text, fail_spans, max_tokens=1280, cursor_bank=active_bank
     )
+    if not has_gated_deltanet_layers(model):
+        f_spans_obj = [BranchWireSpan(b, b, "", r, tuple(ids)) for b, r, ids in fail_tok_spans]
+        if has_pass_sibling and pass_wire_text is not None:
+            p_tok_s = _resolve_token_spans(tokenizer, pass_wire_text, pass_spans, max_tokens=1280, cursor_bank=active_bank)
+            p_spans_obj = [BranchWireSpan(b, b, "", r, tuple(ids)) for b, r, ids in p_tok_s]
+            pass_res = _compute_branch_forward_and_span_atp(model, tokenizer, p_spans_obj, pos_tok_id, neg_tok_id, manifest)
+        else:
+            pass_res = _compute_branch_forward_and_span_atp(model, tokenizer, f_spans_obj, pos_tok_id, neg_tok_id, None)
+        fail_res = _compute_branch_forward_and_span_atp(model, tokenizer, f_spans_obj, pos_tok_id, neg_tok_id, manifest)
+
+        fig, (ax_note, ax_gqa) = plt.subplots(1, 2, figsize=(15.5, 5.8), dpi=150, constrained_layout=True)
+        ax_note.axis("off")
+        ax_note.text(
+            0.5,
+            0.5,
+            f"{PURE_FULL_GQA_ANNOTATION}\n\n"
+            f"Model: {model_id} ({len(layers)} Full-GQA layers)\n"
+            "DeltaNet-only 3-term recurrent & Householder erasure panels skipped.\n"
+            f"Pass/Base margin={pass_res['final_layer_margin']:+.2f} | Fail margin={fail_res['final_layer_margin']:+.2f}",
+            ha="center",
+            va="center",
+            fontsize=10.5,
+            fontweight="bold",
+            bbox={"boxstyle": "round,pad=0.8", "facecolor": "#f0f4f8", "edgecolor": "#2b83ba"},
+        )
+        lx = np.arange(len(fail_res["attn_dla"]))
+        ax_gqa.bar(lx - 0.18, fail_res["attn_dla"], 0.35, label="Full-GQA Attn DLA", color="#2b83ba")
+        ax_gqa.bar(lx + 0.18, fail_res["mlp_dla"], 0.35, label="SwiGLU MLP (+ΔW) DLA", color="#d7191c")
+        ax_gqa.axhline(0.0, color="#222222", linewidth=0.9)
+        ax_gqa.set_xticks(lx[::2])
+        ax_gqa.set_xticklabels([f"L{l:02d}" for l in lx[::2]], fontsize=7.5)
+        ax_gqa.set_ylabel(f"DLA ({pair_meta['pos_mode']} - {pair_meta['neg_mode']})")
+        ax_gqa.set_title(f"{PURE_FULL_GQA_ANNOTATION} — Sublayer DLA", fontsize=9.5, fontweight="bold")
+        ax_gqa.legend(loc="upper left", fontsize=8.0)
+        ax_gqa.grid(axis="y", alpha=0.25)
+        fig.suptitle(
+            f"Lens 4: {PURE_FULL_GQA_ANNOTATION} | {pair_meta['tree_id']} n={pair_meta['fail_node_id']}",
+            fontsize=11.0,
+            fontweight="bold",
+        )
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_png, dpi=150)
+        plt.close(fig)
+        return {
+            "figure": str(out_png),
+            "skipped_deltanet_panels": True,
+            "architecture_topology": "pure_gqa",
+            "architecture_annotation": PURE_FULL_GQA_ANNOTATION,
+            "deltanet_layer_count": 0,
+            "full_gqa_layer_count": len(layers),
+            "pass_logit_margin": float(pass_res["final_layer_margin"]),
+            "fail_logit_margin": float(fail_res["final_layer_margin"]),
+            "fail_sql_span_attribution": None,
+        }
+
+    from .scopes.deltanet_state_scope import DeltaNetStateScope, render_deltanet_householder_erasure_vs_gqa_card
     fail_ids_trunc = [tid for _, _, s_ids in fail_tok_spans for tid in s_ids]
     fail_txt = tokenizer.decode(fail_ids_trunc) if fail_ids_trunc else _truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1280)
     if has_pass_sibling and pass_wire_text is not None:
@@ -1993,7 +2359,7 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             return out_empty
         spot = {"source": "frontier_sqlite", "db": str(args.db), "where": args.where, "matched": len(pairs)}
     else:
-        report = json.loads(Path(args.eval_json).read_text(encoding="utf-8"))
+        report = load_xray_eval_source(args.eval_json)
         spot = spot_check_eval_report_context_windows(report)
         (out_dir / "context_window_spotcheck.json").write_text(json.dumps(spot, indent=2), encoding="utf-8")
         print(
@@ -2013,7 +2379,12 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                 (p for p in report.get("retained_failures", []) if p["tree_id"] == ep_match["tree_id"] and int(p["node_id"]) == int(args.fail_node)),
                 None,
             )
-            pos_m, neg_m, fork_t = _infer_expected_vs_observed_modes(fc, pkt)
+            if fc.get("node_kind") == "category_arm":
+                pos_m = str(fc.get("category_pos_target") or "The")
+                neg_m = str(fc.get("category_neg_target") or "I")
+                fork_t: Optional[int] = 0
+            else:
+                pos_m, neg_m, fork_t = _infer_expected_vs_observed_modes(fc, pkt)
             if getattr(args, "turn_idx", None) is not None:
                 fork_t = int(args.turn_idx)
             if getattr(args, "pos_mode", ""):
@@ -2040,6 +2411,18 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             ]
         else:
             pairs = discover_differential_branch_pairs(report, top_k=args.top_k)
+
+    if not pairs:
+        out_empty = {
+            "spot_check": spot,
+            "model_id": getattr(args, "model", None) or default_model_id or "Qwen/Qwen3-0.6B",
+            "cartridge": getattr(args, "cartridge", None) or default_cart_path,
+            "groups": [],
+            "lenses": lenses,
+            "pairs": [],
+        }
+        (out_dir / "branch_xray_summary.json").write_text(json.dumps(out_empty, indent=2), encoding="utf-8")
+        return out_empty
 
     # Group pairs by `(model_id, cartridge_path)` so multi-scale SQL WHERE slices (`0.8B/2B/4B`) never
     # reuse `pairs[0]`'s checkpoint or cartridge across scales, and validate every cartridge fail-closed!
@@ -2079,14 +2462,51 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             model, tokenizer, _ = load_qwen_for_mech_interp(grp_model_id, device=device)
             loaded_model_id = grp_model_id
             n_layers_model = len(_get_layers(model))
+        vocab_len_model = int(_get_unembedding_and_final_norm(model)[0].shape[0])
+        cat_banks = list((manifest or {}).get("banks", {}).keys())
+        default_cat_bank = cat_banks[0] if len(cat_banks) == 1 else ("OrientTrunk" if "OrientTrunk" in cat_banks else "Base")
+
+        def _hydrate_category_rec(rec_d: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+            if rec_d is None or rec_d.get("node_kind") != "category_arm":
+                return rec_d
+            hyd_spans: List[BranchWireSpan] = []
+            for sp in rec_d["spans"]:
+                if sp.token_ids is not None:
+                    txt_h = sp.text or tokenizer.decode(list(sp.token_ids))
+                    hyd_spans.append(BranchWireSpan(default_cat_bank, default_cat_bank, txt_h, sp.span_role, sp.token_ids))
+                else:
+                    raw_t = sp.text
+                    if raw_t and "<|im_start|>" not in raw_t and "base" not in grp_model_id.lower():
+                        raw_t = f"<|im_start|>user\n{raw_t}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                    hyd_spans.append(BranchWireSpan(default_cat_bank, default_cat_bank, raw_t, sp.span_role, None))
+            rec_d["spans"] = hyd_spans
+            rec_d["full_wire_text"] = "".join(s.text for s in hyd_spans)
+            return rec_d
 
         for idx, pm in grp_items:
             ep = pm["episode"]
             pass_nid = pm.get("pass_node_id")
-            rec_pass = reconstruct_node_lineage_spans(ep, int(pass_nid)) if pass_nid is not None else None
-            rec_fail = reconstruct_node_lineage_spans(ep, pm["fail_node_id"], stop_before_turn=pm["fail_fork_turn"])
-            pos_tid = MODE_TOKEN_IDS_QWEN35[pm["pos_mode"]]
-            neg_tid = MODE_TOKEN_IDS_QWEN35[pm["neg_mode"]]
+            rec_pass = _hydrate_category_rec(
+                reconstruct_node_lineage_spans(ep, int(pass_nid)) if pass_nid is not None else None
+            )
+            rec_fail = _hydrate_category_rec(
+                reconstruct_node_lineage_spans(ep, pm["fail_node_id"], stop_before_turn=pm["fail_fork_turn"])
+            )
+            assert rec_fail is not None
+            is_cat = rec_fail.get("node_kind") == "category_arm"
+            pos_tid = resolve_target_token_id(
+                tokenizer, pm["pos_mode"], vocab_len_model, cursor_is_mode_fork=not is_cat
+            )
+            neg_tid = resolve_target_token_id(
+                tokenizer, pm["neg_mode"], vocab_len_model, cursor_is_mode_fork=not is_cat
+            )
+            if pos_tid == neg_tid:
+                neg_tid = (pos_tid + 1) % max(1, vocab_len_model)
+            if str(pm["pos_mode"]).startswith("tok:"):
+                pm = dict(pm, pos_mode=repr(tokenizer.decode([pos_tid]))[1:-1] or f"tok_{pos_tid}")
+            if str(pm["neg_mode"]).startswith("tok:"):
+                pm = dict(pm, neg_mode=repr(tokenizer.decode([neg_tid]))[1:-1] or f"tok_{neg_tid}")
+            active_b_pair = default_cat_bank if is_cat else "OrientTrunk"
             pass_tag = f"n{pass_nid}" if pass_nid is not None else "nopass"
             stem = f"branch_xray_{idx:02d}_{pm['tree_id']}_{pass_tag}_vs_n{pm['fail_node_id']}"
 
@@ -2147,6 +2567,7 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                     neg_tid,
                     manifest,
                     c2_png,
+                    active_bank=active_b_pair,
                     pass_spans=rec_pass["spans"] if rec_pass is not None else None,
                     fail_spans=rec_fail["spans"],
                 )
@@ -2172,6 +2593,7 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                     target_neuron_layer=top_n_layer,
                     target_neuron_col=top_n_col,
                     target_neuron_label=top_n_lbl,
+                    active_bank=active_b_pair,
                     fail_spans=rec_fail["spans"],
                 )
                 print(f"[branch-xray] Rendered Lens 3 (head_heatmap): {c3_png}", flush=True)
@@ -2191,6 +2613,7 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                     neg_tid,
                     manifest,
                     c4_png,
+                    active_bank=active_b_pair,
                     pass_spans=rec_pass["spans"] if rec_pass is not None else None,
                     fail_spans=rec_fail["spans"],
                 )
