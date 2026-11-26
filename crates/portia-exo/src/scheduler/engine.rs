@@ -4587,10 +4587,12 @@ mod tests {
         )
         .await
         .unwrap();
+        let mut legacy_state = persisted.clone();
+        legacy_state.epistemic.posture = WorktreePosture::VerifiedDiff;
         let sched_restarted = ActorScheduler::resume_persisted_root(
             &mut restarted_worker,
             sb_cold,
-            persisted.clone(),
+            legacy_state,
             1,
             cfg.clone(),
             42,
@@ -4599,6 +4601,11 @@ mod tests {
         )
         .await
         .expect("missing KV slot must fall back to cold prefill");
+        assert_eq!(
+            sched_restarted.node(&ActorNodeId::root()).unwrap().episode.epistemic.posture,
+            WorktreePosture::Clean,
+            "a legacy verified flag has no receipt for the resumed tree"
+        );
         assert_eq!(restarted_worker.reset_calls, 1);
         assert_eq!(restarted_worker.slot_tokens["root"].len(), expected_tokens);
         assert!(
