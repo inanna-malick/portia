@@ -643,7 +643,6 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
 
         let ui_turn_idx = self.ledger.config.base_ui_turn_index + self.ledger.turn_index;
         let selected_channel = reply.channel;
-        let plan_channel = reply.pre_plan_channel.unwrap_or(selected_channel);
         let captured_sites = reply.captured_sites.clone();
         let exo_spec = (&self.turn_cont.spec as &dyn Any)
             .downcast_ref::<ExoIsaTurnRequestSpec>()
@@ -667,9 +666,8 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
             let matched_branch = exo_spec
                 .as_ref()
                 .and_then(|s| s.branches.iter().find(|b| b.channel == selected_channel));
-            let branch_plan_bank = exo_spec.as_ref()
-                .and_then(|s| s.branches.iter().find(|b| b.channel == plan_channel))
-                .and_then(|b| b.plan_gear_shift.as_ref().map(|g| g.plan_bank));
+            let branch_plan_bank =
+                matched_branch.and_then(|b| b.plan_gear_shift.as_ref().map(|g| g.plan_bank));
             let branch_payload_bank = matched_branch.map(|b| b.payload_bank);
             let orient_req = exo_spec
                 .as_ref()
