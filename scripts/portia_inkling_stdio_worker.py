@@ -101,7 +101,7 @@ def main() -> int:
         dest="http_port",
         type=int,
         default=None,
-        help="Run resident FastAPI + uvicorn HTTP JSON-RPC + /blobs + /lab daemon on <PORT> (e.g. 18880).",
+        help="Run resident FastAPI + uvicorn HTTP worker RPC + /blobs + /lab daemon on <PORT> (e.g. 18880).",
     )
     parser.add_argument(
         "--http-host",

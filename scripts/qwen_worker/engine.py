@@ -20,9 +20,8 @@ from worker_common.banks import (
 )
 from worker_common.checkpoint import (
     _load_checkpoint_local_first,
-    _resolve_hf_hub_cache_root,
-    _resolve_hf_repo_cache,
     _resolve_startup_load_dtype,
+    try_resolve_cached_snapshot_dir,
     unwrap_text_backbone as _unwrap_language_model,
 )
 from worker_common.grammar import (
@@ -182,7 +181,6 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         slot.last_logits = None
         slot.active_ll_matcher = None
         slot.active_grammar_span_key = None
-        slot.needs_kv_rebuild = False
         slot.rope_deltas = None
         if getattr(slot, "utf8_decoder", None) is not None and hasattr(slot.utf8_decoder, "reset"):
             slot.utf8_decoder.reset()
@@ -291,7 +289,6 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             active_ll_matcher=None,
             active_grammar_span_key=None,
             utf8_decoder=decoder,
-            needs_kv_rebuild=bool(src.needs_kv_rebuild),
             rope_deltas=cloned_rope,
         )
         if active_id == dst_id:
@@ -343,16 +340,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
     @staticmethod
     def _resolve_model_path(model_path: str) -> str:
         stripped = model_path.strip()
-        path = Path(stripped)
-        if path.exists():
-            if (path / "snapshots").is_dir() and (r := _resolve_hf_repo_cache(path)) is not None:
-                return r
-            if path.name == "snapshots" and path.is_dir() and (r := _resolve_hf_repo_cache(path.parent)) is not None:
-                return r
-            return str(path)
-        hub = _resolve_hf_hub_cache_root()
-        repo_dir = stripped if stripped.startswith("models--") else "models--" + stripped.replace("/", "--")
-        return _resolve_hf_repo_cache(hub / repo_dir) or stripped
+        return str(try_resolve_cached_snapshot_dir(stripped) or stripped)
 
     def _ensure_ll_tokenizer(self) -> Any:
         if getattr(self, "ll_tokenizer", None) is None:
@@ -459,7 +447,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
 
     def reset_session(self) -> None:
         slot = self._current_slot()
-        slot.past_key_values, slot.last_logits, slot.needs_kv_rebuild = None, None, False
+        slot.past_key_values, slot.last_logits = None, None
         slot.phase = _QWEN_PHASE_IDLE  # type: ignore[attr-defined]
         slot.poison_reason = None  # type: ignore[attr-defined]
         slot.session_token_ids.clear()
@@ -471,7 +459,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
     def close(self) -> None:
         slots, _ = self._ensure_kv_slot_table()
         for slot in slots.values():
-            slot.past_key_values, slot.last_logits, slot.active_ll_matcher, slot.needs_kv_rebuild = None, None, None, False
+            slot.past_key_values, slot.last_logits, slot.active_ll_matcher = None, None, None
             slot.session_token_ids.clear()
             slot.last_step_token_ids.clear()
             slot.last_captured_layers.clear()
@@ -554,33 +542,14 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
     def _forward_tokens(self, bank: Any, ids: list[int]) -> None:
         self._mount_bank(bank)
         slot = self._current_slot()
-        full_replay_ids = [*slot.session_token_ids, *ids]
-        step_ids = (
-            full_replay_ids
-            if (slot.needs_kv_rebuild and slot.past_key_values is None and slot.session_token_ids)
-            else list(ids)
-        )
         try:
             with self.torch.no_grad():
-                try:
-                    out = self.model(
-                        input_ids=self.torch.tensor([step_ids], dtype=self.torch.long, device=self.device),
-                        past_key_values=slot.past_key_values,
-                        use_cache=True,
-                        logits_to_keep=1,
-                    )
-                except (NotImplementedError, RuntimeError):
-                    if getattr(self.device, "type", "cpu") != "mps":
-                        raise
-                    self._fallback_mps_to_cpu()
-                    self._mount_bank(bank)
-                    out = self.model(
-                        input_ids=self.torch.tensor([full_replay_ids], dtype=self.torch.long, device=self.device),
-                        past_key_values=None,
-                        use_cache=True,
-                        logits_to_keep=1,
-                    )
-            slot.needs_kv_rebuild = False
+                out = self.model(
+                    input_ids=self.torch.tensor([ids], dtype=self.torch.long, device=self.device),
+                    past_key_values=slot.past_key_values,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
             slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
             self._record_forwarded_tokens(slot, ids)
         except BaseException as exc:
@@ -611,7 +580,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             self.active_ll_matcher, self._active_grammar_span_key = None, None
             self._utf8_incremental_decoder().reset()
             if do_reset:
-                slot.past_key_values, slot.last_logits, slot.needs_kv_rebuild = None, None, False
+                slot.past_key_values, slot.last_logits = None, None
                 slot.poison_reason = None  # type: ignore[attr-defined]
                 slot.session_token_ids.clear()
                 slot.last_step_token_ids.clear()

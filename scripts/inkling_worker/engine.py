@@ -788,16 +788,15 @@ class LiveInkling2LoopEngine:
         *,
         slot_id: str | None = None,
         req: dict[str, Any] | None = None,
-        create_slot_if_missing: bool = True,
+        mutate_slot: bool = True,
     ) -> VisitStepSidecarBank:
-        """Resolve (and optionally bind per-slot) non-mutating `VisitStepSidecarBank` overlay so
-        `Stock`, `Sham`, and `Patch` slots run side-by-side without mutating `W_0` or clearing `_kv_slots`."""
+        """Resolve the request's overlay. Diagnostics look up the bank without binding it to a slot."""
         target_slot = slot
         if target_slot is None and slot_id is not None:
             norm_id = _normalize_kv_slot_id(slot_id)
             target_slot = (
                 self._get_or_create_slot(norm_id)
-                if create_slot_if_missing
+                if mutate_slot
                 else self._kv_slots.get(norm_id)
             )
 
@@ -812,36 +811,26 @@ class LiveInkling2LoopEngine:
             elif req.get("cartridge_blob_sha256") is not None:
                 raw_overlay = req.get("cartridge_blob_sha256")
 
-        if raw_overlay is not None:
-            key = str(raw_overlay).strip()
-            low = key.lower()
-            prev_override = target_slot.sidecar_override if target_slot is not None else None
-            if low in ("stock", "unpatched_stock", "w0"):
-                if target_slot is not None:
-                    target_slot.overlay_key = "stock"
-                    target_slot.sidecar_override = self._stock_sidecar_bank
-                    target_slot.use_stock_overlay = True
-                    self._unbind_unreferenced_overlay(prev_override)
-                    self._sync_slot_overlay_pins()
-                return self._stock_sidecar_bank
-            if low in ("", "default", "mounted"):
-                if target_slot is not None:
-                    target_slot.overlay_key = None
-                    target_slot.sidecar_override = None
-                    target_slot.use_stock_overlay = False
-                    self._unbind_unreferenced_overlay(prev_override)
-                    self._sync_slot_overlay_pins()
-                return self.sidecar_bank
-            overlay_bank = self._load_or_cache_overlay_sidecar_bank(key)
-            if target_slot is not None:
-                target_slot.overlay_key = key
-                target_slot.sidecar_override = overlay_bank
-                target_slot.use_stock_overlay = False
-                self._unbind_unreferenced_overlay(prev_override)
-                self._sync_slot_overlay_pins()
-            return overlay_bank
+        if raw_overlay is None:
+            return self._effective_sidecar_bank_for_slot(target_slot)
 
-        return self._effective_sidecar_bank_for_slot(target_slot)
+        key = str(raw_overlay).strip()
+        if key.lower() in ("stock", "unpatched_stock", "w0"):
+            key = "stock"
+            bank = self._stock_sidecar_bank
+        elif key.lower() in ("", "default", "mounted"):
+            key = None
+            bank = self.sidecar_bank
+        else:
+            bank = self._load_or_cache_overlay_sidecar_bank(key)
+        if mutate_slot and target_slot is not None:
+            previous = target_slot.sidecar_override
+            target_slot.overlay_key = key
+            target_slot.sidecar_override = bank if key is not None else None
+            target_slot.use_stock_overlay = key == "stock"
+            self._unbind_unreferenced_overlay(previous)
+            self._sync_slot_overlay_pins()
+        return bank
 
     def _allocate_ephemeral_anchor_ids(self, count: int) -> int:
         base = self._next_ephemeral_anchor_id
@@ -2496,43 +2485,35 @@ class LiveInkling2LoopEngine:
     def capture_visit48_sidecar(self, req: dict[str, Any], *, kv_slot: str = "default") -> dict[str, Any]:
         norm_slot_id = _normalize_kv_slot_id(kv_slot)
         self._assert_slot_not_poisoned(norm_slot_id)
-        eff_sb = self.resolve_slot_sidecar_bank(
-            slot_id=norm_slot_id, req=req, create_slot_if_missing=True
-        )
         emit_blob = bool(req.get("emit_output_blob", False))
-        if emit_blob:
-            tmp_out = self.blob_store.new_temp_path(prefix=".visit48_", suffix=".safetensors")
+        raw_path = req.get("output_safetensors_path")
+        if not emit_blob and (raw_path is None or not str(raw_path).strip()):
+            raise ValueError("capture_visit48_sidecar requires output_safetensors_path or emit_output_blob=True")
+        bank = self.resolve_slot_sidecar_bank(slot_id=norm_slot_id, req=req, mutate_slot=False)
+        path = (
+            self.blob_store.new_temp_path(prefix=".visit48_", suffix=".safetensors")
+            if emit_blob else Path(raw_path)
+        )
+        try:
             outcome = capture_visit48_safetensors(
                 self,
-                tmp_out,
+                path,
                 site_steps=req.get("site_steps"),
                 spans=req.get("spans"),
                 top_k_coda_logits=int(req.get("top_k_coda_logits", 16) or 16),
                 kv_slot=norm_slot_id,
                 payload_grammar=req.get("payload_grammar"),
-                sidecar_bank=eff_sb,
+                sidecar_bank=bank,
             )
-            sha256, _ = self.blob_store.commit_local_file(tmp_out)
-            blob_path = self.blob_store.require_path(sha256)
-            outcome["output_safetensors_path"] = str(blob_path)
-            outcome["output_blob_sha256"] = sha256
-            outcome["sha256"] = sha256
+            if emit_blob:
+                sha256, _ = self.blob_store.commit_local_file(path)
+                outcome["output_safetensors_path"] = str(self.blob_store.require_path(sha256))
+                outcome["output_blob_sha256"] = sha256
+                outcome["sha256"] = sha256
             return {"status": "captured_visit48_sidecar", **outcome}
-
-        raw_out_path = req.get("output_safetensors_path")
-        if raw_out_path is None or not str(raw_out_path).strip():
-            raise ValueError("capture_visit48_sidecar requires output_safetensors_path or emit_output_blob=True")
-        outcome = capture_visit48_safetensors(
-            self,
-            Path(str(raw_out_path)),
-            site_steps=req.get("site_steps"),
-            spans=req.get("spans"),
-            top_k_coda_logits=int(req.get("top_k_coda_logits", 16) or 16),
-            kv_slot=norm_slot_id,
-            payload_grammar=req.get("payload_grammar"),
-            sidecar_bank=eff_sb,
-        )
-        return {"status": "captured_visit48_sidecar", **outcome}
+        finally:
+            if emit_blob:
+                path.unlink(missing_ok=True)
 
 
 def strip_completed_thinking_spans(
@@ -2596,17 +2577,7 @@ def _attach_captures(
         resp["captured_pre_mlp"] = cap_layers[str(legacy_single)]["pre_mlp"]
 
 
-def _call_top_competitors(engine: Any, top_k: int, slot_id: str) -> list[int]:
-    top_fn = getattr(engine, "top_competitor_token_ids", None)
-    if top_fn is None:
-        return []
-    try:
-        return list(top_fn(top_k, slot_id=slot_id))
-    except TypeError:
-        return list(top_fn(top_k))
-
-
-def handle_inkling_worker_request(engine: Any, req: dict[str, Any]) -> dict[str, Any]:
+def handle_inkling_worker_request(engine: LiveInkling2LoopEngine, req: dict[str, Any]) -> dict[str, Any]:
     """Dispatch `Inkling` dumb-tensor JSON-over-stdio ops (`ADR-01`, `ADR-06`, `ADR-08`, `ADR-09`, `ADR-10`)."""
     op = req.get("op")
     slot_id = _normalize_kv_slot_id(req.get("kv_slot"))
@@ -2647,23 +2618,12 @@ def handle_inkling_worker_request(engine: Any, req: dict[str, Any]) -> dict[str,
             raise ValueError("clone_kv_slot requires a non-empty dst_kv_slot")
         src_id = _normalize_kv_slot_id(req.get("src_kv_slot"))
         dst_id = _normalize_kv_slot_id(raw_dst)
-        if hasattr(engine, "clone_kv_slot_with_role"):
-            return engine.clone_kv_slot_with_role(
-                src_id,
-                dst_id,
-                dst_role_bank=req.get("dst_role_bank"),
-                reprefill_spans=req.get("reprefill_spans"),
-            )
-        existed = bool(engine.clone_kv_slot(src_id, dst_id))
-        return {
-            "status": "kv_slot_cloned",
-            "kv_slot": dst_id,
-            "src_kv_slot": src_id,
-            "dst_kv_slot": dst_id,
-            "existed": existed,
-            "reprefilled": False,
-            "seq_len": 0,
-        }
+        return engine.clone_kv_slot_with_role(
+            src_id,
+            dst_id,
+            dst_role_bank=req.get("dst_role_bank"),
+            reprefill_spans=req.get("reprefill_spans"),
+        )
 
     if op == "generate_span_batch":
         batch_specs = req.get("specs") if req.get("specs") is not None else req.get("branches")
@@ -2686,87 +2646,51 @@ def handle_inkling_worker_request(engine: Any, req: dict[str, Any]) -> dict[str,
         return engine.page_inactive_slots(raw_active)
 
     if op == "reset_session":
-        try:
-            engine.reset_session(slot_id=slot_id)
-        except TypeError:
-            engine.select_kv_slot(slot_id)
-            engine.reset_session()
+        engine.reset_session(slot_id=slot_id)
         return {"status": "prefilled", "token_ids": []}
 
     if op in ("reset_task_state", "begin_task"):
-        try:
-            engine.reset_task_execution_state(slot_id=slot_id)
-        except TypeError:
-            engine.select_kv_slot(slot_id)
-            engine.reset_task_execution_state()
+        engine.reset_task_execution_state(slot_id=slot_id)
         return {"status": "prefilled", "token_ids": []}
 
     if op == "prefill":
         layers, legacy_single, sites, cap_res = _resolve_capture_args(req)
         do_reset = bool(req.get("reset_kv", False))
-        if not do_reset and hasattr(engine, "_assert_slot_not_poisoned"):
+        if not do_reset:
             engine._assert_slot_not_poisoned(slot_id)
-        resolve_sb = getattr(engine, "resolve_slot_sidecar_bank", None)
-        eff_sb = resolve_sb(slot_id=slot_id, req=req) if callable(resolve_sb) else None
-        try:
-            tids, cap_sites, cap_layers = engine.prefill(
-                req.get("bank", "Base"),
-                req.get("pen", "HarnessPen"),
-                req.get("text", ""),
-                slot_id=slot_id,
-                sidecar_bank=eff_sb,
-                reset_kv=do_reset,
-                token_batches=req.get("token_batches"),
-                capture_sites=sites,
-                capture_layers=layers,
-                capture_residual=cap_res,
-            )
-        except TypeError:
-            engine.select_kv_slot(slot_id)
-            tids, cap_sites, cap_layers = engine.prefill(
-                req.get("bank", "Base"),
-                req.get("pen", "HarnessPen"),
-                req.get("text", ""),
-                reset_kv=do_reset,
-                token_batches=req.get("token_batches"),
-                capture_sites=sites,
-                capture_layers=layers,
-                capture_residual=cap_res,
-            )
+        eff_sb = engine.resolve_slot_sidecar_bank(slot_id=slot_id, req=req)
+        tids, cap_sites, cap_layers = engine.prefill(
+            req.get("bank", "Base"),
+            req.get("pen", "HarnessPen"),
+            req.get("text", ""),
+            slot_id=slot_id,
+            sidecar_bank=eff_sb,
+            reset_kv=do_reset,
+            token_batches=req.get("token_batches"),
+            capture_sites=sites,
+            capture_layers=layers,
+            capture_residual=cap_res,
+        )
         resp: dict[str, Any] = {"status": "prefilled", "token_ids": tids}
-        if top_ids := _call_top_competitors(engine, top_k, slot_id):
+        if top_ids := engine.top_competitor_token_ids(top_k, slot_id=slot_id):
             resp["top_token_ids"] = top_ids
         _attach_captures(resp, cap_layers, cap_sites, legacy_single)
         return resp
 
     if op == "sample_token":
-        if hasattr(engine, "_assert_slot_not_poisoned"):
-            engine._assert_slot_not_poisoned(slot_id)
-        top_ids = _call_top_competitors(engine, top_k, slot_id)
-        try:
-            tid, piece = engine.sample_token(
-                req.get("bank", "Base"),
-                req.get("pen", "PayloadPen"),
-                req.get("phase", "PayloadBody"),
-                req.get("allowed_token_ids"),
-                req.get("grammar_spec"),
-                slot_id=slot_id,
-                temperature=req.get("temperature"),
-                min_p=req.get("min_p"),
-                top_p=req.get("top_p"),
-            )
-        except TypeError:
-            engine.select_kv_slot(slot_id)
-            tid, piece = engine.sample_token(
-                req.get("bank", "Base"),
-                req.get("pen", "PayloadPen"),
-                req.get("phase", "PayloadBody"),
-                req.get("allowed_token_ids"),
-                req.get("grammar_spec"),
-                temperature=req.get("temperature"),
-                min_p=req.get("min_p"),
-                top_p=req.get("top_p"),
-            )
+        engine._assert_slot_not_poisoned(slot_id)
+        top_ids = engine.top_competitor_token_ids(top_k, slot_id=slot_id)
+        tid, piece = engine.sample_token(
+            req.get("bank", "Base"),
+            req.get("pen", "PayloadPen"),
+            req.get("phase", "PayloadBody"),
+            req.get("allowed_token_ids"),
+            req.get("grammar_spec"),
+            slot_id=slot_id,
+            temperature=req.get("temperature"),
+            min_p=req.get("min_p"),
+            top_p=req.get("top_p"),
+        )
         resp = {
             "status": "sampled_token",
             "token_id": int(tid),
@@ -2780,31 +2704,19 @@ def handle_inkling_worker_request(engine: Any, req: dict[str, Any]) -> dict[str,
     if op == "consume_token":
         cid = int(req["token_id"])
         layers, legacy_single, sites, cap_res = _resolve_capture_args(req)
-        if hasattr(engine, "_assert_slot_not_poisoned"):
-            engine._assert_slot_not_poisoned(slot_id)
-        resolve_sb = getattr(engine, "resolve_slot_sidecar_bank", None)
-        eff_sb = resolve_sb(slot_id=slot_id, req=req) if callable(resolve_sb) else None
-        try:
-            cap_sites, cap_layers = engine.consume_token(
-                req.get("bank", "Base"),
-                cid,
-                slot_id=slot_id,
-                sidecar_bank=eff_sb,
-                capture_sites=sites,
-                capture_layers=layers,
-                capture_residual=cap_res,
-            )
-        except TypeError:
-            engine.select_kv_slot(slot_id)
-            cap_sites, cap_layers = engine.consume_token(
-                req.get("bank", "Base"),
-                cid,
-                capture_sites=sites,
-                capture_layers=layers,
-                capture_residual=cap_res,
-            )
+        engine._assert_slot_not_poisoned(slot_id)
+        eff_sb = engine.resolve_slot_sidecar_bank(slot_id=slot_id, req=req)
+        cap_sites, cap_layers = engine.consume_token(
+            req.get("bank", "Base"),
+            cid,
+            slot_id=slot_id,
+            sidecar_bank=eff_sb,
+            capture_sites=sites,
+            capture_layers=layers,
+            capture_residual=cap_res,
+        )
         resp = {"status": "consumed_token", "token_ids": [cid]}
-        if top_ids := _call_top_competitors(engine, top_k, slot_id):
+        if top_ids := engine.top_competitor_token_ids(top_k, slot_id=slot_id):
             resp["top_token_ids"] = top_ids
         _attach_captures(resp, cap_layers, cap_sites, legacy_single)
         return resp

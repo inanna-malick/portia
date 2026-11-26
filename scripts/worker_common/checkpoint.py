@@ -1,7 +1,6 @@
 """Shared local-first HuggingFace checkpoint resolution, VLM/CausalLM text-backbone unwrapping, and decoder weight guards."""
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass
 import hashlib
 import os
@@ -57,13 +56,19 @@ unwrap_inkling_text_model = unwrap_text_backbone
 _unwrap_language_model = unwrap_text_backbone
 
 
+def hf_hub_cache_roots() -> list[Path]:
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    roots = (
+        os.environ.get("HF_HUB_CACHE", "").strip(),
+        os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip(),
+        Path(hf_home) / "hub" if hf_home else None,
+        Path.home() / ".cache" / "huggingface" / "hub",
+    )
+    return list(dict.fromkeys(Path(root).expanduser() for root in roots if root))
+
+
 def _resolve_hf_hub_cache_root() -> Path:
-    for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
-        if val := os.environ.get(env_key, "").strip():
-            return Path(val)
-    if hf_home := os.environ.get("HF_HOME", "").strip():
-        return Path(hf_home) / "hub"
-    return Path.home() / ".cache" / "huggingface" / "hub"
+    return hf_hub_cache_roots()[0]
 
 
 def _is_valid_checkpoint_snapshot_dir(d: Path) -> bool:
@@ -92,6 +97,25 @@ def _resolve_hf_repo_cache(repo_dir: Path) -> str | None:
         return str((snaps_dir / rev).resolve())
     snaps = sorted(s for s in snaps_dir.iterdir() if _is_valid_checkpoint_snapshot_dir(s))
     return str(snaps[-1].resolve()) if snaps else None
+
+
+def try_resolve_cached_snapshot_dir(model_id_or_dir: str | Path) -> Path | None:
+    """Resolve local weights or a cached Hub repo, preferring its main revision."""
+    model = str(model_id_or_dir).strip()
+    if not model:
+        return None
+    path = Path(model).expanduser()
+    if path.exists():
+        if _is_valid_checkpoint_snapshot_dir(path):
+            return path.resolve()
+        repo_dirs = [path.parent if path.name == "snapshots" else path]
+    else:
+        repo_name = model if model.startswith("models--") else "models--" + model.replace("/", "--")
+        repo_dirs = [root / repo_name for root in hf_hub_cache_roots()]
+    for repo_dir in repo_dirs:
+        if snapshot := _resolve_hf_repo_cache(repo_dir):
+            return Path(snapshot)
+    return None
 
 
 def _verify_pretrained_loading_info(model: Any, loading_info: dict[str, Any]) -> None:
@@ -265,42 +289,22 @@ def resolve_local_or_hf_checkpoint(
         raise ValueError("model_path must be non-empty")
     dtype_name = _dtype_canonical_name(raw_dtype if raw_dtype is not None else os.environ.get("PORTIA_DTYPE"))
 
-    cand = Path(requested)
-    resolved_str: str | None = None
-    if cand.exists():
-        if (cand / "snapshots").is_dir():
-            resolved_str = _resolve_hf_repo_cache(cand)
-            if resolved_str is None:
-                raise FileNotFoundError(
-                    f"HuggingFace cache repo {cand} contains no valid snapshot with config.json and weights"
-                )
-        elif cand.name == "snapshots" and cand.is_dir():
-            resolved_str = _resolve_hf_repo_cache(cand.parent)
-            if resolved_str is None:
-                raise FileNotFoundError(
-                    f"HuggingFace snapshots dir {cand} contains no valid snapshot with config.json and weights"
-                )
-        elif cand.is_dir():
-            resolved_str = str(cand.resolve())
-        elif cand.is_file():
-            resolved_str = str(cand.parent.resolve())
+    cand = Path(requested).expanduser()
+    if cand.is_file():
+        resolved_dir = cand.resolve().parent
+    elif cand.is_dir() and not (cand / "snapshots").is_dir() and cand.name != "snapshots":
+        resolved_dir = cand.resolve()
     else:
-        hub = _resolve_hf_hub_cache_root()
-        repo_dir_name = requested if requested.startswith("models--") else "models--" + requested.replace("/", "--")
-        repo_dir = hub / repo_dir_name
-        resolved_str = _resolve_hf_repo_cache(repo_dir)
+        resolved_dir = try_resolve_cached_snapshot_dir(requested)
+        if resolved_dir is None:
+            if cand.exists() or not allow_remote_download:
+                raise FileNotFoundError(f"No cached checkpoint with config.json and weights for {requested!r}")
+            from transformers.utils.hub import cached_file
 
-    if resolved_str is None:
-        if not allow_remote_download:
-            raise FileNotFoundError(f"Checkpoint {requested!r} not found in local paths or HuggingFace cache")
-        from transformers.utils.hub import cached_file
-
-        cfg_path = cached_file(requested, "config.json", local_files_only=False)
-        if cfg_path is None:
-            raise FileNotFoundError(f"Unable to resolve config.json for {requested!r}")
-        resolved_str = str(Path(cfg_path).resolve().parent)
-
-    resolved_dir = Path(resolved_str)
+            cfg_path = cached_file(requested, "config.json", local_files_only=False)
+            if cfg_path is None:
+                raise FileNotFoundError(f"Unable to resolve config.json for {requested!r}")
+            resolved_dir = Path(cfg_path).parent
     ckpt_sha, tok_sha = _compute_dir_digests(resolved_dir)
     return CheckpointLoadSpec(
         requested_model=requested,
@@ -311,70 +315,43 @@ def resolve_local_or_hf_checkpoint(
     )
 
 
-def newest_rust_source_mtime(repo_root: Path) -> float:
-    newest = 0.0
-    for pattern in ("crates/*/src/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock"):
-        for path in repo_root.glob(pattern):
-            with contextlib.suppress(OSError):
-                newest = max(newest, path.stat().st_mtime)
-    return newest
-
-
 def candidate_cargo_target_dirs(repo_root: Path) -> list[Path]:
-    """Return candidate Cargo `target/` directories (`CARGO_TARGET_DIR`, `<repo>/target`, and linked git worktree targets) without invoking `cargo`."""
-    target_roots: list[Path] = []
-    cargo_target_env = os.environ.get("CARGO_TARGET_DIR", "").strip()
-    if cargo_target_env:
-        target_roots.append(Path(cargo_target_env))
-    target_roots.append(repo_root / "target")
-    dot_git = repo_root / ".git"
-    if dot_git.is_file():
-        with contextlib.suppress(OSError):
-            raw_git = dot_git.read_text(encoding="utf-8").strip()
-            if raw_git.startswith("gitdir:"):
-                gitdir = Path(raw_git.split(":", 1)[1].strip())
-                if not gitdir.is_absolute():
-                    gitdir = (repo_root / gitdir).resolve()
-                if len(gitdir.parents) >= 3 and gitdir.parent.name == "worktrees":
-                    target_roots.append(gitdir.parents[2] / "target")
-        sibling_parent = repo_root.parent
-        if sibling_parent.is_dir():
-            for sib_target in sorted(sibling_parent.glob("wt-*/target")):
-                if sib_target.is_dir() and sib_target not in target_roots:
-                    target_roots.append(sib_target)
-    return target_roots
+    target_dir = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    local_target = repo_root / "target"
+    if target_dir and Path(target_dir) != local_target:
+        return [Path(target_dir), local_target]
+    return [local_target]
+
+
+def try_resolve_portia_cli_binary(
+    override: Path | str | None = None, *, repo_root: Path | None = None
+) -> Path | None:
+    """Find an executable in the explicit location, current build targets, or PATH."""
+    selected = override if override is not None else os.environ.get("PORTIA_CLI_BIN", "").strip()
+    if selected:
+        binary = Path(selected)
+        return binary.absolute() if binary.is_file() and os.access(binary, os.X_OK) else None
+
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    for target_root in candidate_cargo_target_dirs(root):
+        for profile in ("release", "debug"):
+            binary = target_root / profile / "portia-cli"
+            if binary.is_file() and os.access(binary, os.X_OK):
+                return binary.absolute()
+    found = shutil.which("portia-cli")
+    return Path(found).absolute() if found else None
 
 
 def resolve_portia_cli_binary(
-    override: Path | str | None = None,
-    *,
-    repo_root: Path | None = None,
-    rebuild_if_stale: bool = False,
+    override: Path | str | None = None, *, repo_root: Path | None = None
 ) -> Path:
-    """Unified pre-built `portia-cli` binary resolver across `inkling_lab` and `garak_lab` (`0` `cargo build` subprocesses)."""
-    if override is not None:
-        p = Path(override)
-        if not p.is_file():
-            raise FileNotFoundError(f"Explicit portia-cli binary not found: {p}")
-        return p
-    env_bin = os.environ.get("PORTIA_CLI_BIN", "").strip()
-    if env_bin:
-        p = Path(env_bin)
-        if not (p.is_file() and os.access(p, os.X_OK)):
-            raise FileNotFoundError(f"PORTIA_CLI_BIN does not point to an executable binary: {p}")
-        return p
-    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
-    for target_root in candidate_cargo_target_dirs(root):
-        for rel in ("release/portia-cli", "debug/portia-cli"):
-            cand = target_root / rel
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return cand
-    which_hit = shutil.which("portia-cli")
-    if which_hit is not None:
-        return Path(which_hit)
-    del rebuild_if_stale
-    raise FileNotFoundError(
-        "Pre-built Rust binary `portia-cli` not found on CARGO_TARGET_DIR, target/{release,debug}, "
-        "or PATH; build via `cargo build --release -p portia-cli` from the Rust host first "
-        "(or set PORTIA_CLI_BIN)"
-    )
+    binary = try_resolve_portia_cli_binary(override, repo_root=repo_root)
+    if binary is None:
+        selected = override if override is not None else os.environ.get("PORTIA_CLI_BIN", "").strip()
+        if selected:
+            raise FileNotFoundError(f"Configured portia-cli binary is missing or not executable: {selected}")
+        raise FileNotFoundError(
+            "Pre-built Rust binary `portia-cli` not found in CARGO_TARGET_DIR, target/{release,debug}, "
+            "or PATH; build via `cargo build --release -p portia-cli` or set PORTIA_CLI_BIN"
+        )
+    return binary

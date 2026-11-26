@@ -361,15 +361,16 @@ def capture_visit48_safetensors(
         coalesce_bank_token_pairs,
         create_inkling_loop_cache,
         enforce_no_record_past,
+        move_cache_to_device,
     )
 
     out_path = Path(output_safetensors_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if hasattr(engine, "_assert_slot_not_poisoned"):
-        engine._assert_slot_not_poisoned(kv_slot)
-    engine.select_kv_slot(kv_slot)
-    slot = engine._current_slot()
+    engine._assert_slot_not_poisoned(kv_slot)
+    slot = engine._kv_slots.get(kv_slot)
+    slot_bank = engine._effective_sidecar_bank_for_slot(slot)
+    active_sb = sidecar_bank if sidecar_bank is not None else slot_bank
     topology = engine.topology
     total_steps = topology.total_visit_steps
 
@@ -396,13 +397,19 @@ def capture_visit48_safetensors(
             for sp in spans
             if (sp["token_ids"] if isinstance(sp, dict) else sp.token_ids)
         ]
-        if slot.cache is not None and slot.session_token_ids:
-            work_cache = _clone_cache_for_indices(slot.cache, ())
+        if slot is not None and slot.cache is not None and slot.session_token_ids:
+            if active_sb is not slot_bank:
+                raise ValueError("explicit suffix spans require the same overlay as their warm KV prefix")
+            if slot.is_paged_to_cpu:
+                work_cache = copy.deepcopy(slot.cache)
+                move_cache_to_device(work_cache, engine.device)
+            else:
+                work_cache = _clone_cache_for_indices(slot.cache, ())
             enforce_no_record_past(work_cache)
         else:
             work_cache = create_inkling_loop_cache(engine.text_config)
     else:
-        if not slot.session_token_ids:
+        if slot is None or not slot.session_token_ids:
             raise ValueError("capture_visit48_safetensors requires non-empty spans or existing session_token_ids")
         if len(getattr(slot, "session_token_banks", ())) == len(slot.session_token_ids):
             norm_spans = [
@@ -429,20 +436,6 @@ def capture_visit48_safetensors(
     loop_end = int(cfg.loop_layer_index_end)
     n_layers = int(cfg.num_hidden_layers)
     coda_first_visit = total_steps - (n_layers - loop_end)
-    active_sb = (
-        sidecar_bank
-        if sidecar_bank is not None
-        else (
-            engine._effective_sidecar_bank_for_slot(slot)
-            if hasattr(engine, "_effective_sidecar_bank_for_slot")
-            else (
-                slot.sidecar_override
-                if getattr(slot, "sidecar_override", None) is not None
-                else engine.sidecar_bank
-            )
-        )
-    )
-
     pre_capture_base_cache = work_cache
     l23_c_idx = visit_to_cache_idx(total_steps - 1, topology)
     l23_base_cache = _clone_cache_for_indices(pre_capture_base_cache, (l23_c_idx,))
@@ -1038,12 +1031,7 @@ def run_patchscopes_three_passes(
     dev = engine.device
     if kv_slot is not None and hasattr(engine, "_assert_slot_not_poisoned"):
         engine._assert_slot_not_poisoned(kv_slot)
-    try:
-        active_sb = engine.resolve_slot_sidecar_bank(
-            slot_id=kv_slot, req=req, create_slot_if_missing=False
-        )
-    except TypeError:
-        active_sb = engine.resolve_slot_sidecar_bank(slot_id=kv_slot, req=req)
+    active_sb = engine.resolve_slot_sidecar_bank(slot_id=kv_slot, req=req, mutate_slot=False)
 
     # 1. Resolve source tokens & cursor index (without mutating any episode `kv_slot`!):
     raw_src_ids = req.get("source_token_ids") or req.get("prompt_token_ids")

@@ -28,7 +28,6 @@ class _KvSlotState:
     active_ll_matcher: Any = None
     active_grammar_span_key: tuple[str, str] | None = None
     utf8_decoder: IncrementalUtf8Decoder = dataclasses.field(default_factory=_new_utf8_decoder)
-    needs_kv_rebuild: bool = False
     rope_deltas: tuple[Any, ...] | None = None
 
 

@@ -529,7 +529,30 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             self.assertGreater(float((xt[1] @ wg_pr4).item()), 3.0)
             self.assertLess(float((xt[27] @ wg_pr4).item()), -4.0)
 
-    def test_find_portia_cli_binary_prefers_newer_mtime_and_guards_nonempty_r10_outliers(self) -> None:
+    def test_cached_checkpoint_prefers_main_then_sorted_valid_snapshots(self) -> None:
+        import os
+        from worker_common.checkpoint import try_resolve_cached_snapshot_dir
+
+        with tempfile.TemporaryDirectory() as temp:
+            hub = Path(temp)
+            model = "Qwen/Qwen3.5-2B-Base"
+            repo = hub / "models--Qwen--Qwen3.5-2B-Base"
+            for revision in ("abc", "def", "incomplete"):
+                snap = repo / "snapshots" / revision
+                snap.mkdir(parents=True)
+                (snap / "config.json").write_text("{}")
+                if revision != "incomplete":
+                    (snap / "model.safetensors").touch()
+            (repo / "refs").mkdir()
+            with patch.dict(os.environ, {"HF_HUB_CACHE": str(hub)}):
+                main = repo / "refs" / "main"
+                main.write_text("abc")
+                self.assertEqual(try_resolve_cached_snapshot_dir(model), repo / "snapshots" / "abc")
+                main.write_text("../invalid")
+                self.assertEqual(try_resolve_cached_snapshot_dir(model), repo / "snapshots" / "def")
+                self.assertEqual(try_resolve_cached_snapshot_dir(repo / "snapshots" / "abc"), repo / "snapshots" / "abc")
+
+    def test_deterministic_portia_cli_lookup_and_nonempty_r10_outliers(self) -> None:
         import os
         import mech_interp.fisher_compiler as fc
 
@@ -542,12 +565,31 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             rel_bin.write_text("#!/bin/sh\n")
             dbg_bin.write_text("#!/bin/sh\n")
 
+            rel_bin.chmod(0o755)
+            dbg_bin.chmod(0o755)
             os.utime(rel_bin, (1000.0, 1000.0))
             os.utime(dbg_bin, (2000.0, 2000.0))
-            self.assertEqual(fc._find_portia_cli_binary(root), dbg_bin)
+            with patch.dict(os.environ, {"CARGO_TARGET_DIR": "", "PORTIA_CLI_BIN": "", "PATH": ""}):
+                self.assertEqual(fc.try_resolve_portia_cli_binary(repo_root=root), rel_bin)
+                rel_bin.chmod(0o644)
+                self.assertEqual(fc.try_resolve_portia_cli_binary(repo_root=root), dbg_bin)
+                self.assertIsNone(fc.try_resolve_portia_cli_binary(rel_bin, repo_root=root))
+                with patch.dict(os.environ, {"PORTIA_CLI_BIN": str(rel_bin)}):
+                    self.assertIsNone(fc.try_resolve_portia_cli_binary(repo_root=root))
+                    self.assertEqual(fc.try_resolve_portia_cli_binary(dbg_bin, repo_root=root), dbg_bin)
+                shared = root / "shared" / "debug" / "portia-cli"
+                shared.parent.mkdir(parents=True)
+                shared.touch(mode=0o755)
+                with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(root / "shared")}):
+                    self.assertEqual(fc.try_resolve_portia_cli_binary(repo_root=root), shared)
 
-            os.utime(rel_bin, (3000.0, 3000.0))
-            self.assertEqual(fc._find_portia_cli_binary(root), rel_bin)
+                checkout = root / "worktrees" / "wt-active"
+                checkout.mkdir(parents=True)
+                (checkout / ".git").write_text("gitdir: /example/.git/worktrees/wt-active")
+                sibling = checkout.parent / "wt-unrelated" / "target" / "release" / "portia-cli"
+                sibling.parent.mkdir(parents=True)
+                sibling.touch(mode=0o755)
+                self.assertIsNone(fc.try_resolve_portia_cli_binary(repo_root=checkout))
 
             # Verify a non-empty R10 outlier among empty R10 episodes does not poison U_r10_p3
             # or misclassify non-empty R4 spans into neg_r10_pos2:

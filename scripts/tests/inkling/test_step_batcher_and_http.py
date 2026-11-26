@@ -138,6 +138,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     )
                     self.assertEqual(aid, turn_i)
                 self.assertIn(st_path.resolve(), sb_mod._STATES_SAFETENSORS_CACHE)
+                with self.assertRaisesRegex(ValueError, "site_visits order"):
+                    append_turn_anchor_states_safetensors(st_path, z_rows, h_rows, site_steps[::-1])
                 flush_turn_anchor_states_safetensors(st_path)
                 self.assertNotIn(st_path.resolve(), sb_mod._STATES_SAFETENSORS_CACHE)
 
@@ -350,7 +352,7 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
             engine.step_batcher.step_decode_batch = orig_step  # type: ignore[method-assign]
             daemon.close()
 
-    def test_http_daemon_18880_jsonrpc_batching_413_cas_idempotency_and_cancel(self) -> None:
+    def test_http_daemon_batching_413_cas_idempotency_and_cancel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             blob_dir = tmp_path / "blobs"
@@ -367,8 +369,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
             base_url = f"http://127.0.0.1:{daemon.port}"
             try:
                 self.assertEqual(http_get_json(f"{base_url}/v1/health")["status"], "ok")
-                jrpc_meta = http_post_json(daemon.url, {"jsonrpc": "2.0", "id": 1, "method": "runtime_metadata", "params": {}})
-                self.assertEqual(jrpc_meta["result"]["status"], "runtime_metadata")
+                metadata = http_post_json(daemon.url, {"op": "runtime_metadata"})
+                self.assertEqual(metadata["status"], "runtime_metadata")
 
                 # 1. 3-thread cross-episode continuous batching (`max_observed_batch_size >= 2`):
                 p_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, TOK_END_MESSAGE]
@@ -549,13 +551,15 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                         torch.equal(model.model.embed_tokens.weight[tok_read].detach().view(torch.uint8), orig_param_bytes["model.embed_tokens.weight"][tok_read])
                     )
 
-                    # Alpha #4: While `_lab_active` is True, `/rpc` worker admission MUST reject with 409 / -32009!
+                    # Exclusive GPU jobs reject worker RPC admission.
                     self.assertTrue(daemon.try_acquire_lab_exclusive())
                     try:
                         r_409 = client.post("/rpc", json={"op": "runtime_metadata"})
                         self.assertEqual(r_409.status_code, 409)
-                        r_jrpc_busy = client.post("/rpc", json={"jsonrpc": "2.0", "id": 5, "method": "generate_span", "params": {"branches": []}})
-                        self.assertEqual(r_jrpc_busy.json()["error"]["code"], -32009)
+                        self.assertEqual(client.post("/v1/rpc", json={"op": "generate_span", "branches": []}).status_code, 409)
+                        for invalid in ([], {"method": "runtime_metadata"}, {"op": 42}):
+                            self.assertEqual(client.post("/rpc", json=invalid).status_code, 400)
+                        self.assertEqual(client.post("/jsonrpc", json={"op": "runtime_metadata"}).status_code, 404)
                     finally:
                         daemon.release_lab_exclusive()
 
@@ -635,7 +639,7 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                 banner = json.loads(proc.stderr.readline().strip())
                 self.assertEqual(banner["status"], "http_daemon_listening")
                 self.assertEqual(
-                    http_post_json(str(banner["url"]), {"jsonrpc": "2.0", "id": 9, "method": "runtime_metadata"})["result"]["status"],
+                    http_post_json(str(banner["url"]), {"op": "runtime_metadata"})["status"],
                     "runtime_metadata",
                 )
             finally:
@@ -1008,6 +1012,11 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
             tmp_path = Path(tmp)
             blob_dir = tmp_path / "blobs"
             _, _, engine = fresh_mini_engine(blob_dir=blob_dir)
+
+            with mock.patch.object(engine, "prefill", side_effect=TypeError("model error")) as prefill:
+                with self.assertRaisesRegex(TypeError, "model error"):
+                    handle_inkling_worker_request(engine, {"op": "prefill", "kv_slot": "broken"})
+                prefill.assert_called_once()
 
             # 1. Cancel `1,536`-token (`3 x 512`) prefill right after chunk 0 completes:
             cancelled_set: set[str] = set()

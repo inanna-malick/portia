@@ -1,5 +1,5 @@
 """Subblock-split `[B, 1, D]` `ContinuousStepBatcher`, SHA-256 CAS `BlobStore`, resident `/lab/*`
-GPU routes, and `:18880` `FastAPI` + `uvicorn` HTTP JSON-RPC daemon (`D4`)."""
+GPU routes, and `:18880` `FastAPI` + `uvicorn` HTTP worker RPC daemon (`D4`)."""
 from __future__ import annotations
 
 from .blob_store import (

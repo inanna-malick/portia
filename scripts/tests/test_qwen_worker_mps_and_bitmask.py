@@ -169,7 +169,7 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
         )
         self.assertEqual(float(cpu_fp32[ord("U")].item()), 5.0)
 
-    def test_mps_to_cpu_fallback_preserves_bfloat16_and_swaps_banks_across_kv_slots(self) -> None:
+    def test_mps_runtime_failure_preserves_other_slots_and_startup_cpu_fallback(self) -> None:
         import torch
 
         mps_dev = torch.device("mps", 0)
@@ -350,66 +350,73 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
         self.assertEqual(eng.cartridges["ModePayload:Write"]["1"][0]["w_down"].device, mps_dev)
         self.assertEqual(eng.permanent_static_layers["1"][0]["w_down"].device, mps_dev)
 
-        # 2. Trigger `mps -> cpu` fallback during `s-2` prefill (`ModePayload:Read`):
+        # An unsupported device operation poisons just this slot. The other slot stays warm.
+        s1 = eng._kv_slots["s-1"]
+        warm_cache = s1.past_key_values
         eng.model.fail_on_mps = True
-        r2 = worker_mod.handle_worker_request(
-            eng, {"op": "prefill", "kv_slot": "s-2", "bank": "ModePayload:Read", "text": "s2_prompt", "reset_kv": True}
-        )
-        self.assertEqual(r2["token_ids"], [3])
-        self.assertEqual(eng.device, cpu_dev)
-        self.assertEqual(eng.load_dtype, torch.bfloat16)
-        self.assertEqual(eng.runtime_provenance["device"], "cpu")
-        self.assertEqual(eng.runtime_provenance["dtype"], "torch.bfloat16")
-        self.assertEqual(eng.model.layers[0].mlp.gate_proj.weight.dtype, torch.bfloat16)
-        self.assertEqual(eng.model.layers[0].mlp.gate_proj.weight.device, cpu_dev)
-
-        # Every cached cartridge & permanent_static tensor (including unmounted `OrientTrunk` & `ModePayload:Write`) moved to CPU bf16:
-        for s_entry in eng._iter_all_slot_entry_dicts():
-            for k in ("w_gate", "w_up", "w_down"):
-                t_val = s_entry[k]
-                if isinstance(t_val, torch.Tensor):
-                    self.assertEqual(t_val.device, cpu_dev)
-                    self.assertEqual(t_val.dtype, torch.bfloat16)
-
-        # 3. Switch back to `s-1`, swap banks (`ModePayload:Write` -> `OrientTrunk` -> `Base`), sample & consume cleanly:
-        samp_s1 = worker_mod.handle_worker_request(
-            eng, {"op": "sample_token", "kv_slot": "s-1", "bank": "ModePayload:Write", "phase": "PayloadBody"}
-        )
-        self.assertEqual((samp_s1["token_id"], samp_s1["token_piece"]), (4, " NEXT_1"))
-        self.assertEqual(float(eng.model.layers[1].mlp.down_proj.weight[0, 5].item()), 2.25)
-        self.assertEqual(float(eng.model.layers[1].mlp.down_proj.weight[0, 6].item()), 3.5)
-
-        # `consume_token` on `s-1` automatically replays `s-1`'s full `[1, 2, 4]` history to rebuild CPU KV cache:
+        with self.assertRaisesRegex(NotImplementedError, "not currently implemented"):
+            worker_mod.handle_worker_request(
+                eng, {"op": "prefill", "kv_slot": "s-2", "bank": "ModePayload:Read", "text": "s2_prompt", "reset_kv": True}
+            )
+        self.assertEqual(eng.device, mps_dev)
+        self.assertEqual(eng.runtime_provenance["device"], "mps:0")
+        self.assertEqual(eng._kv_slots["s-2"].session_token_ids, [])
+        self.assertIs(s1.past_key_values, warm_cache)
+        eng.model.fail_on_mps = False
         worker_mod.handle_worker_request(
             eng, {"op": "consume_token", "kv_slot": "s-1", "bank": "OrientTrunk", "token_id": 4}
         )
-        self.assertEqual(eng.model.forward_calls[-1]["ids"], [1, 2, 4])
-        self.assertEqual(eng.model.forward_calls[-1]["merged"], [1, 2, 4])
-        self.assertEqual(eng.model.forward_calls[-1]["dtype"], "torch.bfloat16")
-
-        # Subsequent `consume_token` on `s-1` uses the warm rebuilt CPU KV cache (single-token step `[4]`):
-        worker_mod.handle_worker_request(
-            eng, {"op": "consume_token", "kv_slot": "s-1", "bank": "Base", "token_id": 4}
-        )
         self.assertEqual(eng.model.forward_calls[-1]["ids"], [4])
-        self.assertEqual(eng.model.forward_calls[-1]["merged"], [1, 2, 4, 4])
+        self.assertEqual(eng.model.forward_calls[-1]["merged"], [1, 2, 4])
 
-        # `s-2` remains isolated and warm on CPU `bfloat16`:
-        samp_s2 = worker_mod.handle_worker_request(
-            eng, {"op": "sample_token", "kv_slot": "s-2", "bank": "ModePayload:Read", "phase": "PayloadBody"}
-        )
-        self.assertEqual((samp_s2["token_id"], samp_s2["token_piece"]), (9, " NEXT_2"))
+        with patch.object(eng, "_copy_slot_entries", side_effect=RuntimeError("partial mount")):
+            with self.assertRaisesRegex(RuntimeError, "partial mount"):
+                eng._mount_bank("ModePayload:Write")
+        self.assertEqual(eng.active_bank, "Uninitialized")
+        eng._mount_bank("OrientTrunk")
+        self.assertEqual(eng.active_bank, "OrientTrunk")
 
-        # 4. Secondary guard: if a host rejects CPU `bfloat16` itself, `_fallback_mps_to_cpu` falls back cleanly to `float32`:
-        eng.device = mps_dev
-        eng.load_dtype = torch.bfloat16
-        eng.model.to(mps_dev, dtype=torch.bfloat16)
-        eng.model.reject_cpu_bf16 = True
-        eng._fallback_mps_to_cpu()
-        self.assertEqual(eng.device, cpu_dev)
-        self.assertEqual(eng.load_dtype, torch.float32)
-        self.assertEqual(eng.runtime_provenance["dtype"], "torch.float32")
-        self.assertEqual(eng.cartridges["OrientTrunk"]["0"][0]["w_gate"].dtype, torch.float32)
+        # Startup still supports hosts that cannot load the selected dtype on CPU.
+        startup = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        startup.device, startup.torch, startup.load_dtype = mps_dev, torch, torch.bfloat16
+        startup.model = MockMpsCausalLM(num_layers=2, m_ext=8, d_model=4)
+        startup.model.reject_cpu_bf16 = True
+        startup._fallback_mps_to_cpu()
+        self.assertEqual(startup.device, cpu_dev)
+        self.assertEqual(startup.load_dtype, torch.float32)
+        self.assertEqual(startup.model.layers[0].mlp.gate_proj.weight.dtype, torch.float32)
+
+    def test_startup_widening_resumes_after_first_layer_was_installed(self) -> None:
+        import torch
+        from worker_common.banks import widen_qwen_mlp_projections
+
+        model = torch.nn.Module()
+        model.layers = torch.nn.ModuleList()
+        for _ in range(2):
+            layer = torch.nn.Module()
+            layer.mlp = torch.nn.Module()
+            layer.mlp.gate_proj = torch.nn.Linear(4, 6, bias=False)
+            layer.mlp.up_proj = torch.nn.Linear(4, 6, bias=False)
+            layer.mlp.down_proj = torch.nn.Linear(6, 4, bias=False)
+            model.layers.append(layer)
+
+        engine = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        engine.torch, engine.model = torch, model
+        engine.device, engine.load_dtype = torch.device("mps"), torch.float32
+        seen = []
+
+        def interrupted_widen(layers, base_m, added_slots, *, torch_mod):
+            seen.append(list(layers))
+            if len(seen) == 1:
+                widen_qwen_mlp_projections(layers[:1], base_m, added_slots, torch_mod=torch_mod)
+                raise RuntimeError("interrupted startup widening")
+            return widen_qwen_mlp_projections(layers, base_m, added_slots, torch_mod=torch_mod)
+
+        with patch("qwen_worker.mlp_banks.widen_qwen_mlp_projections", side_effect=interrupted_widen):
+            engine._widen_mlp_layers(6, 2)
+        self.assertEqual(seen, [list(model.layers), [model.layers[1]]])
+        self.assertEqual(engine.device.type, "cpu")
+        self.assertTrue(all(layer.mlp.gate_proj.weight.shape == (8, 4) for layer in model.layers))
 
 
 if __name__ == '__main__':

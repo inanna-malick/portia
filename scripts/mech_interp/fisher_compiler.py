@@ -17,7 +17,6 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -33,6 +32,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .model_hooks import _get_layers, _get_norm_multiplier, _get_unembedding_and_final_norm
+from worker_common.checkpoint import try_resolve_portia_cli_binary
 
 
 MODE_FIRST_BPE_NAME: Dict[str, str] = {
@@ -62,28 +62,6 @@ def _resolve_final_norm_scale(geom: Dict[str, Any], d: int) -> torch.Tensor:
     return torch.ones(d, dtype=torch.float32)
 
 
-def _find_portia_cli_binary(repo_root: Optional[Path] = None) -> Optional[Path]:
-    import shutil
-    from worker_common.checkpoint import candidate_cargo_target_dirs
-
-    env_bin = os.environ.get("PORTIA_CLI_BIN")
-    if repo_root is None and env_bin and Path(env_bin).is_file():
-        return Path(env_bin)
-    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
-    search_roots = [root / "target"] if repo_root is not None else candidate_cargo_target_dirs(root)
-    candidates = [
-        t_root / rel
-        for t_root in search_roots
-        for rel in ("release/portia-cli", "debug/portia-cli")
-        if (t_root / rel).is_file()
-    ]
-    if candidates:
-        return max(candidates, key=lambda p: p.stat().st_mtime)
-    if repo_root is None and (which_hit := shutil.which("portia-cli")):
-        return Path(which_hit)
-    return None
-
-
 def resolve_lowered_circuit_plan(
     capture_json_path: Path,
     meta: Dict[str, Any],
@@ -103,7 +81,7 @@ def resolve_lowered_circuit_plan(
     if circuit_plan_path is not None:
         return json.loads(Path(circuit_plan_path).read_text(encoding="utf-8"))
 
-    cli_bin = _find_portia_cli_binary()
+    cli_bin = try_resolve_portia_cli_binary()
     if prefer_fresh_rust_plan and cli_bin is not None:
         with tempfile.NamedTemporaryFile(suffix=".plan.json", delete=False) as tf:
             tmp_out = Path(tf.name)

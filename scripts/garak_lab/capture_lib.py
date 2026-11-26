@@ -63,7 +63,6 @@ from .capture.model_capture import (  # noqa: F401
     lang_identity_basis,
     load_qwen_causal_or_vlm_model,
     mount_permanent_static_garak_slots,
-    newest_rust_source_mtime,
     orthonormal_basis,
     pre_mlp_activation_hook,
     pre_mlp_norm_module,

@@ -1011,11 +1011,7 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
             self.assertFalse(engine.blob_store.is_pinned(shas_18[2]))
 
     def test_r2_20_fresh_slot_overlay_binding_blobstore_pin_and_visit48_sidecar(self) -> None:
-        """[R2-20]: Calling `prefill`, `consume_token`, or `capture_visit48_sidecar` on a brand-new
-        unseen `kv_slot` with `cartridge_overlay` / `use_stock_overlay` MUST materialize `_kv_slots[slot]`
-        before attaching the overlay, pin `<sha256>` in `BlobStore` against tight-cap LRU eviction,
-        retain the overlay on subsequent calls that omit `cartridge_overlay`, and honor per-slot
-        overlays inside `capture_visit48_sidecar`."""
+        """Generation binds slot overlays. Visit48 can inspect an arm without binding its weights."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             blob_dir = tmp_path / "tight_blobs"
@@ -1149,7 +1145,20 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
                 },
             )
             self.assertEqual(r_v48_ov["status"], "captured_visit48_sidecar")
-            self.assertEqual(engine._kv_slots["brand_new_v48_ov"].overlay_key, ov_sha)
+            self.assertNotIn("brand_new_v48_ov", engine._kv_slots)
+            active_id = engine._active_kv_slot_id
+            cache_len = slot_pre.cache_seq_len()
+            for request, error in [
+                ({"use_stock_overlay": True}, "requires output"),
+                ({"use_stock_overlay": True, "spans": [{"bank": "Base", "token_ids": [42]}],
+                  "output_safetensors_path": str(tmp_path / "cross_arm.safetensors")}, "same overlay"),
+            ]:
+                with self.assertRaisesRegex(ValueError, error):
+                    engine.capture_visit48_sidecar(request, kv_slot="brand_new_prefill")
+                self.assertEqual(engine._active_kv_slot_id, active_id)
+                self.assertEqual(slot_pre.overlay_key, ov_sha)
+                self.assertEqual(slot_pre.cache_seq_len(), cache_len)
+                self.assertTrue(tight_store.is_pinned(ov_sha))
 
             # Mount `ov_sha` globally, then run `capture_visit48_sidecar` on brand-new `"brand_new_v48_stock"`
             # with `use_stock_overlay=True` — its DLA tensor MUST differ from the `ov_sha` run!
@@ -1167,7 +1176,7 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
                 },
             )
             self.assertEqual(r_v48_stock["status"], "captured_visit48_sidecar")
-            self.assertEqual(engine._kv_slots["brand_new_v48_stock"].overlay_key, "stock")
+            self.assertNotIn("brand_new_v48_stock", engine._kv_slots)
             with (
                 safe_open(str(v48_ov_path), framework="pt", device="cpu") as sf_ov,
                 safe_open(str(v48_stock_path), framework="pt", device="cpu") as sf_st,
