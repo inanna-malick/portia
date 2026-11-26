@@ -377,7 +377,7 @@ fn truncate_cell(raw: &str, max_chars: usize) -> String {
     format!("{prefix}..")
 }
 
-fn render_compact_markdown_table(payload: &PythonBridgeTablePayload) -> String {
+fn render_compact_markdown_table(payload: &PythonBridgeTablePayload, max_columns: usize) -> String {
     let mut out = String::new();
     if let Some(ref banner) = payload.banner {
         out.push_str(banner.trim());
@@ -392,7 +392,7 @@ fn render_compact_markdown_table(payload: &PythonBridgeTablePayload) -> String {
     let cols: Vec<String> = payload
         .columns
         .iter()
-        .take(7)
+        .take(max_columns)
         .map(|c| truncate_cell(c, 16))
         .collect();
     let col_count = cols.len();
@@ -498,7 +498,8 @@ fn run_python_duckdb_bridge(
 
     let stdout_txt = String::from_utf8_lossy(&out.stdout);
     let payload: PythonBridgeTablePayload = serde_json::from_str(stdout_txt.trim())?;
-    Ok(render_compact_markdown_table(&payload))
+    let max_columns = if mode == "status" { 8 } else { 7 };
+    Ok(render_compact_markdown_table(&payload, max_columns))
 }
 
 fn resolve_replay_archive_path(
@@ -718,7 +719,7 @@ fn run_trace_bisect_subcommand(
         detail: format!("{e:#}"),
     })?;
 
-    Ok(render_compact_markdown_table(&payload))
+    Ok(render_compact_markdown_table(&payload, 7))
 }
 
 /// Execute a `portia-lab trace {status, tree, flares, phenomena, bisect, html, sql}` command and
