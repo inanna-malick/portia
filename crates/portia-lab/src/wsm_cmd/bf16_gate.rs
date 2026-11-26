@@ -1,12 +1,13 @@
-//! Physical `bf16` silent-prefix & `Delta x_0 + W_1(x_1 - x_0)` layer-restoration gate (`Brick 2B5`).
+//! Physical `bf16` silent-prefix & `Delta x_0 + W_1(x_1 - x_0)` layer-restoration gate (`Brick 2B5` / `2C5`).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use half::bf16;
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::export_safetensors::{
     ExportSafetensorsReceipt, PORTIA_EXPORT_RECEIPT_SCHEMA_V1,
 };
 use portia_compiler::numerics::StateMatrix;
+use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_compiler::{
     apply_partial_rope_in_place, effective_rmsnorm_scale, inspect_exact_safetensor_matrix_2d_shape,
     load_downstream_swiglu_block_with_convention, load_exact_safetensor_f64,
@@ -14,11 +15,18 @@ use portia_compiler::{
     LayerAttentionKind, QueryLayout, Qwen35CheckpointConfig, Qwen35GatedDeltaNetLayer,
     QwenAttentionLayerWeights, ResolvedCheckpointLayout,
 };
+use portia_core::relay::protocol::InspectBf16ForwardRequest;
+use portia_core::{CartridgeBank, LayerIndex};
+use portia_runtime::{StdioQwenWorkerClient, WorkerTransport};
+use safetensors::tensor::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+
+pub const MIN_LIVE_BF16_SILENCE_PREFIXES: usize = 16;
+const DEFAULT_LIVE_SILENT_PREFIX_LEN: usize = 8;
 
 const NUM_SILENT_PREFIXES: usize = 4;
 const SILENT_PREFIX_LEN: usize = 4;
@@ -786,6 +794,413 @@ pub fn run_bf16_physical_gate(
     })
 }
 
+/// Physical silence tolerances for [`run_live_worker_bf16_silence_gate`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bf16SilenceGateThresholds {
+    pub max_direct_slot_down_write_l2: f64,
+    pub max_end_to_end_slot_down_write_l2: f64,
+    pub max_abs_logit_diff: f64,
+    pub min_argmax_match_fraction: f64,
+}
+
+impl Default for Bf16SilenceGateThresholds {
+    fn default() -> Self {
+        Self {
+            max_direct_slot_down_write_l2: ACTIVE_SILENT_MAX_LOGIT_TOL,
+            max_end_to_end_slot_down_write_l2: ACTIVE_SILENT_MAX_LOGIT_TOL,
+            max_abs_logit_diff: ACTIVE_SILENT_MAX_LOGIT_TOL,
+            min_argmax_match_fraction: 0.99,
+        }
+    }
+}
+
+/// Per-layer real-kernel `bf16` silence and restored-input (`x_0` vs `x_1`) summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bf16SilenceLayerSummary {
+    pub layer: usize,
+    pub max_stock_down_write_l2: f64,
+    pub max_restored_direct_slot_down_write_l2: f64,
+    pub max_end_to_end_slot_down_write_l2: f64,
+    pub max_upstream_mediated_drift_l2: f64,
+    pub max_appended_slot_gate: Option<f64>,
+    pub min_exact_zero_fraction: f64,
+}
+
+/// Live-worker `bf16` silence gate report across `>= 16` background prefixes (`Brick 2C5`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bf16SilenceGateReport {
+    pub worker_pid: u32,
+    pub cartridge_sha256: String,
+    pub active_bank: CartridgeBank,
+    pub prefixes_checked: usize,
+    pub inspect_layers: Vec<usize>,
+    pub max_direct_slot_down_write_l2: f64,
+    pub max_end_to_end_slot_down_write_l2: f64,
+    pub max_upstream_mediated_drift_l2: f64,
+    pub max_abs_logit_diff: f64,
+    pub argmax_match_fraction: f64,
+    pub exact_logits_sha256_match_fraction: f64,
+    pub per_layer: Vec<Bf16SilenceLayerSummary>,
+    pub thresholds: Bf16SilenceGateThresholds,
+    pub gate_holds: bool,
+}
+
+/// Synthesize deterministic natural-vocabulary background token prefixes (`>= 16` batches,
+/// avoiding reserved Qwen3 control tokens `>= 151_643`).
+#[must_use]
+pub fn default_live_bf16_background_prefixes(count: usize, vocab_rows: u32) -> Vec<Vec<u32>> {
+    let n = count.max(MIN_LIVE_BF16_SILENCE_PREFIXES);
+    let safe_vocab = vocab_rows.clamp(16, 151_600);
+    let span = (safe_vocab - 1).max(1);
+    let mut state = 0x2026_1126_02C5_BF16_u64;
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    (0..n)
+        .map(|_| {
+            (0..DEFAULT_LIVE_SILENT_PREFIX_LEN)
+                .map(|_| 1 + (next_u64() % u64::from(span)) as u32)
+                .collect()
+        })
+        .collect()
+}
+
+fn infer_manifest_layers_and_bank(
+    cartridge_path: &Path,
+) -> Result<(String, Vec<usize>, CartridgeBank)> {
+    let bytes = fs::read(cartridge_path)
+        .with_context(|| format!("failed reading cartridge {}", cartridge_path.display()))?;
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    let manifest: WireCartridgeManifestJson = serde_json::from_slice(&bytes)
+        .with_context(|| format!("failed parsing cartridge {}", cartridge_path.display()))?;
+
+    let mut layers = BTreeSet::new();
+    for &lk in manifest.permanent_static.keys() {
+        layers.insert(lk.get());
+    }
+    let mut named_banks = BTreeSet::new();
+    for (bk, layer_map) in &manifest.banks {
+        let bank = bk.bank();
+        if bank != CartridgeBank::Base {
+            named_banks.insert(bank);
+        }
+        for &lk in layer_map.keys() {
+            layers.insert(lk.get());
+        }
+    }
+    if layers.is_empty() {
+        layers.insert(0);
+    }
+    let active_bank = if named_banks.len() == 1 {
+        *named_banks.iter().next().expect("len == 1")
+    } else {
+        CartridgeBank::Base
+    };
+    Ok((sha256, layers.into_iter().collect(), active_bank))
+}
+
+fn sidecar_bf16_max_abs_diff(path_a: &Path, path_b: &Path, tensor_name: &str) -> Option<f64> {
+    let bytes_a = fs::read(path_a).ok()?;
+    let bytes_b = fs::read(path_b).ok()?;
+    let st_a = SafeTensors::deserialize(&bytes_a).ok()?;
+    let st_b = SafeTensors::deserialize(&bytes_b).ok()?;
+    let ta = st_a.tensor(tensor_name).ok()?;
+    let tb = st_b.tensor(tensor_name).ok()?;
+    if ta.dtype() != Dtype::BF16 || tb.dtype() != Dtype::BF16 || ta.shape() != tb.shape() {
+        return None;
+    }
+    let mut max_diff = 0.0_f64;
+    for (ca, cb) in ta.data().chunks_exact(2).zip(tb.data().chunks_exact(2)) {
+        let va = bf16::from_le_bytes([ca[0], ca[1]]).to_f64();
+        let vb = bf16::from_le_bytes([cb[0], cb[1]]).to_f64();
+        max_diff = max_diff.max((va - vb).abs());
+    }
+    Some(max_diff)
+}
+
+fn sidecar_bf16_max_row_l2_diff(path_a: &Path, path_b: &Path, tensor_name: &str) -> Option<f64> {
+    let bytes_a = fs::read(path_a).ok()?;
+    let bytes_b = fs::read(path_b).ok()?;
+    let st_a = SafeTensors::deserialize(&bytes_a).ok()?;
+    let st_b = SafeTensors::deserialize(&bytes_b).ok()?;
+    let ta = st_a.tensor(tensor_name).ok()?;
+    let tb = st_b.tensor(tensor_name).ok()?;
+    if ta.dtype() != Dtype::BF16
+        || tb.dtype() != Dtype::BF16
+        || ta.shape() != tb.shape()
+        || ta.shape().len() != 2
+    {
+        return None;
+    }
+    let cols = ta.shape()[1].max(1);
+    let row_bytes = cols * 2;
+    let mut max_l2 = 0.0_f64;
+    for (ra, rb) in ta
+        .data()
+        .chunks_exact(row_bytes)
+        .zip(tb.data().chunks_exact(row_bytes))
+    {
+        let mut sum_sq = 0.0_f64;
+        for (ca, cb) in ra.chunks_exact(2).zip(rb.chunks_exact(2)) {
+            let d = bf16::from_le_bytes([ca[0], ca[1]]).to_f64()
+                - bf16::from_le_bytes([cb[0], cb[1]]).to_f64();
+            sum_sq += d * d;
+        }
+        max_l2 = max_l2.max(sum_sq.sqrt());
+    }
+    Some(max_l2)
+}
+
+/// Run the live-worker `bf16` silent-prefix & restored-input (`record_sidecar_out` ->
+/// `restore_sidecar_path`) gate on a single worker PID (`0` subprocess respawn).
+pub fn run_live_worker_bf16_silence_gate(
+    worker: &mut StdioQwenWorkerClient,
+    cartridge_path: &Path,
+    inspect_layers: &[usize],
+    prefix_token_batches: &[Vec<u32>],
+    thresholds: &Bf16SilenceGateThresholds,
+) -> Result<Bf16SilenceGateReport> {
+    ensure!(
+        prefix_token_batches.len() >= MIN_LIVE_BF16_SILENCE_PREFIXES,
+        "run_live_worker_bf16_silence_gate requires >= {} background token prefixes, got {}",
+        MIN_LIVE_BF16_SILENCE_PREFIXES,
+        prefix_token_batches.len()
+    );
+    ensure!(
+        prefix_token_batches.iter().all(|b| !b.is_empty()),
+        "run_live_worker_bf16_silence_gate requires non-empty token prefix batches"
+    );
+
+    let (cartridge_sha256, manifest_layers, active_bank) =
+        infer_manifest_layers_and_bank(cartridge_path)?;
+    let effective_layers: Vec<usize> = if inspect_layers.is_empty() {
+        manifest_layers
+    } else {
+        let mut dedup: Vec<usize> = inspect_layers.to_vec();
+        dedup.sort_unstable();
+        dedup.dedup();
+        dedup
+    };
+
+    let initial_pid = worker.worker_pid();
+    let stock_reload = worker
+        .reload_cartridge_in_place(Some(Path::new("none")), None)
+        .context("failed unmounting worker to stock 'none' in place")?;
+    ensure!(
+        stock_reload.worker_pid == initial_pid,
+        "worker PID changed during stock in-place reload: expected {initial_pid}, got {}",
+        stock_reload.worker_pid
+    );
+    ensure!(
+        !stock_reload.cartridge_mounted,
+        "expected cartridge_mounted=false after reloading 'none'"
+    );
+
+    let sidecar_tmp = tempfile::tempdir().context("failed creating bf16 sidecar tempdir")?;
+    let mut stock_replies = Vec::with_capacity(prefix_token_batches.len());
+    let mut stock_sidecars = Vec::with_capacity(prefix_token_batches.len());
+
+    for (idx, batch) in prefix_token_batches.iter().enumerate() {
+        let sidecar_path = sidecar_tmp.path().join(format!("stock_p{idx:04}.safetensors"));
+        let reply = WorkerTransport::inspect_bf16_forward(
+            worker,
+            InspectBf16ForwardRequest {
+                token_ids: batch.clone(),
+                inspect_layers: effective_layers.clone(),
+                bank: CartridgeBank::Base,
+                restore_layer_inputs: BTreeMap::new(),
+                restore_sidecar_path: None,
+                record_sidecar_out: Some(sidecar_path.clone()),
+                return_layer_inputs_inline: false,
+                top_k_logits: 16,
+            },
+        )
+        .with_context(|| format!("stock inspect_bf16_forward failed on prefix {idx}"))?;
+        stock_replies.push(reply);
+        stock_sidecars.push(sidecar_path);
+    }
+
+    let active_reload = worker
+        .reload_cartridge_in_place(Some(cartridge_path), Some(&cartridge_sha256))
+        .with_context(|| {
+            format!(
+                "failed mounting cartridge {} in place",
+                cartridge_path.display()
+            )
+        })?;
+    ensure!(
+        active_reload.worker_pid == initial_pid,
+        "worker PID changed during cartridge in-place reload: expected {initial_pid}, got {}",
+        active_reload.worker_pid
+    );
+
+    let mut per_layer_acc: BTreeMap<usize, Bf16SilenceLayerSummary> = effective_layers
+        .iter()
+        .copied()
+        .map(|layer| {
+            (
+                layer,
+                Bf16SilenceLayerSummary {
+                    layer,
+                    max_stock_down_write_l2: 0.0,
+                    max_restored_direct_slot_down_write_l2: 0.0,
+                    max_end_to_end_slot_down_write_l2: 0.0,
+                    max_upstream_mediated_drift_l2: 0.0,
+                    max_appended_slot_gate: None,
+                    min_exact_zero_fraction: 1.0,
+                },
+            )
+        })
+        .collect();
+
+    let mut max_direct_slot_down_write_l2 = 0.0_f64;
+    let mut max_end_to_end_slot_down_write_l2 = 0.0_f64;
+    let mut max_upstream_mediated_drift_l2 = 0.0_f64;
+    let mut max_abs_logit_diff = 0.0_f64;
+    let mut argmax_matches = 0usize;
+    let mut sha_matches = 0usize;
+
+    for (idx, batch) in prefix_token_batches.iter().enumerate() {
+        let stock_reply = &stock_replies[idx];
+        let stock_sidecar = &stock_sidecars[idx];
+        let active_sidecar = sidecar_tmp.path().join(format!("active_p{idx:04}.safetensors"));
+
+        let restored_reply = WorkerTransport::inspect_bf16_forward(
+            worker,
+            InspectBf16ForwardRequest {
+                token_ids: batch.clone(),
+                inspect_layers: effective_layers.clone(),
+                bank: active_bank,
+                restore_layer_inputs: BTreeMap::new(),
+                restore_sidecar_path: Some(stock_sidecar.clone()),
+                record_sidecar_out: None,
+                return_layer_inputs_inline: false,
+                top_k_logits: 16,
+            },
+        )
+        .with_context(|| format!("restored-input inspect_bf16_forward failed on prefix {idx}"))?;
+
+        let active_reply = WorkerTransport::inspect_bf16_forward(
+            worker,
+            InspectBf16ForwardRequest {
+                token_ids: batch.clone(),
+                inspect_layers: effective_layers.clone(),
+                bank: active_bank,
+                restore_layer_inputs: BTreeMap::new(),
+                restore_sidecar_path: None,
+                record_sidecar_out: Some(active_sidecar.clone()),
+                return_layer_inputs_inline: false,
+                top_k_logits: 16,
+            },
+        )
+        .with_context(|| format!("active inspect_bf16_forward failed on prefix {idx}"))?;
+
+        if active_reply.argmax_token_id == stock_reply.argmax_token_id {
+            argmax_matches += 1;
+        }
+        if !stock_reply.full_logits_sha256.is_empty()
+            && active_reply.full_logits_sha256 == stock_reply.full_logits_sha256
+        {
+            sha_matches += 1;
+        }
+
+        let prefix_logit_diff = if let Some(exact_diff) =
+            sidecar_bf16_max_abs_diff(stock_sidecar, &active_sidecar, "logits")
+        {
+            exact_diff
+        } else {
+            let mut diff = (active_reply.full_logits_linf - stock_reply.full_logits_linf).abs();
+            for st_top in &stock_reply.next_token_top_logits {
+                if let Some(ac_top) = active_reply
+                    .next_token_top_logits
+                    .iter()
+                    .find(|t| t.token_id == st_top.token_id)
+                {
+                    diff = diff.max((ac_top.logit - st_top.logit).abs());
+                }
+            }
+            diff
+        };
+        max_abs_logit_diff = max_abs_logit_diff.max(prefix_logit_diff);
+
+        for &layer in &effective_layers {
+            let lk = LayerIndex::new(layer);
+            let stock_l = stock_reply.layers.get(&lk);
+            let restored_l = restored_reply.layers.get(&lk);
+            let active_l = active_reply.layers.get(&lk);
+
+            let stock_write = stock_l.map_or(0.0, |l| l.down_write_l2);
+            let direct_write = restored_l.map_or(0.0, |rl| {
+                rl.appended_slot_down_write_l2
+                    .unwrap_or_else(|| (rl.down_write_l2 - stock_write).abs())
+            });
+            let end_to_end_write = active_l.map_or(0.0, |al| {
+                al.appended_slot_down_write_l2
+                    .unwrap_or_else(|| (al.down_write_l2 - stock_write).abs())
+            });
+            let mediated_drift = sidecar_bf16_max_row_l2_diff(
+                stock_sidecar,
+                &active_sidecar,
+                &format!("mlp_input.{layer}"),
+            )
+            .unwrap_or_else(|| (end_to_end_write - direct_write).abs())
+            .max((end_to_end_write - direct_write).abs());
+
+            max_direct_slot_down_write_l2 = max_direct_slot_down_write_l2.max(direct_write);
+            max_end_to_end_slot_down_write_l2 =
+                max_end_to_end_slot_down_write_l2.max(end_to_end_write);
+            max_upstream_mediated_drift_l2 = max_upstream_mediated_drift_l2.max(mediated_drift);
+
+            if let Some(acc) = per_layer_acc.get_mut(&layer) {
+                acc.max_stock_down_write_l2 = acc.max_stock_down_write_l2.max(stock_write);
+                acc.max_restored_direct_slot_down_write_l2 =
+                    acc.max_restored_direct_slot_down_write_l2.max(direct_write);
+                acc.max_end_to_end_slot_down_write_l2 =
+                    acc.max_end_to_end_slot_down_write_l2.max(end_to_end_write);
+                acc.max_upstream_mediated_drift_l2 =
+                    acc.max_upstream_mediated_drift_l2.max(mediated_drift);
+                if let Some(al) = active_l {
+                    acc.min_exact_zero_fraction =
+                        acc.min_exact_zero_fraction.min(al.exact_zero_fraction);
+                    if let Some(g) = al.appended_slot_gate_max {
+                        acc.max_appended_slot_gate =
+                            Some(acc.max_appended_slot_gate.map_or(g, |prev| prev.max(g)));
+                    }
+                }
+            }
+        }
+    }
+
+    let n_f64 = prefix_token_batches.len() as f64;
+    let argmax_match_fraction = (argmax_matches as f64) / n_f64;
+    let exact_logits_sha256_match_fraction = (sha_matches as f64) / n_f64;
+    let gate_holds = max_direct_slot_down_write_l2 <= thresholds.max_direct_slot_down_write_l2
+        && max_end_to_end_slot_down_write_l2 <= thresholds.max_end_to_end_slot_down_write_l2
+        && max_abs_logit_diff <= thresholds.max_abs_logit_diff
+        && argmax_match_fraction >= thresholds.min_argmax_match_fraction;
+
+    Ok(Bf16SilenceGateReport {
+        worker_pid: initial_pid,
+        cartridge_sha256,
+        active_bank,
+        prefixes_checked: prefix_token_batches.len(),
+        inspect_layers: effective_layers,
+        max_direct_slot_down_write_l2,
+        max_end_to_end_slot_down_write_l2,
+        max_upstream_mediated_drift_l2,
+        max_abs_logit_diff,
+        argmax_match_fraction,
+        exact_logits_sha256_match_fraction,
+        per_layer: per_layer_acc.into_values().collect(),
+        thresholds: thresholds.clone(),
+        gate_holds,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,5 +1424,129 @@ mod tests {
         assert!(!report_bad.gate_holds);
         assert!(report_bad.active_vs_zero_widen.restored_input_direct_delta_l2 > 0.1);
         assert!(report_bad.active_vs_zero_widen.upstream_drift_mediated_l2 > 0.0);
+    }
+
+    #[test]
+    fn live_worker_bf16_silence_gate_isolates_direct_leakage_on_single_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock_py = tmp.path().join("mock_worker.py");
+        fs::write(
+            &mock_py,
+            r#"import json, os, pathlib, sys
+mounted = None
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "reload_cartridge":
+        cp = req.get("cartridge_path")
+        mounted = cp
+        is_mounted = bool(cp)
+        resp = {
+            "status": "reloaded_cartridge",
+            "worker_pid": os.getpid(),
+            "cartridge_mounted": is_mounted,
+            "mounted_banks_sha256": req.get("expected_sha256") if is_mounted else None,
+            "available_banks": [],
+            "has_permanent_static": is_mounted,
+        }
+    elif op == "inspect_bf16_forward":
+        rec = req.get("record_sidecar_out")
+        res = req.get("restore_sidecar_path")
+        if rec:
+            pathlib.Path(rec).write_bytes(b"mock_sidecar")
+        if res:
+            assert pathlib.Path(res).is_file(), f"missing sidecar {res}"
+        leaky = mounted and "leaky" in str(mounted)
+        layers = {}
+        for lid in req.get("inspect_layers", [0]):
+            layers[str(lid)] = {
+                "gate_max": 1.5 if leaky else -8.5,
+                "gate_min": -9.0,
+                "up_l2": 1.0,
+                "down_write_l2": 2.5 if leaky else 1.0,
+                "exact_zero_fraction": 0.0 if leaky else 1.0,
+                "appended_slot_gate_max": 1.5 if leaky else -8.5,
+                "appended_slot_down_write_l2": 0.75 if leaky else 0.0,
+            }
+        resp = {
+            "status": "inspected_bf16_forward",
+            "layers": layers,
+            "next_token_top_logits": [{"token_id": 42, "logit": 5.0 if not leaky else 8.0}],
+            "full_logits_sha256": "f" * 64 if not leaky else "e" * 64,
+            "full_logits_linf": 5.0 if not leaky else 8.0,
+            "argmax_token_id": 42 if not leaky else 99,
+        }
+    else:
+        resp = {"status": "error", "message": f"unexpected {op}"}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let silent_cart = WireCartridgeManifestJson {
+            model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
+            base_intermediate_size: 16,
+            widened_slots: 2,
+            permanent_static: BTreeMap::from([(
+                LayerIndex::new(3),
+                vec![WireSlotEntryJson {
+                    slot_lo: 16,
+                    slot_hi: 18,
+                    w_gate: vec![vec![0.0; 8], vec![0.0; 8]],
+                    w_up: vec![vec![0.0; 8], vec![0.0; 8]],
+                    w_down: vec![vec![0.0, 0.0]; 8],
+                    ..Default::default()
+                }],
+            )]),
+            ..Default::default()
+        };
+        let silent_path = tmp.path().join("silent_cart.json");
+        fs::write(&silent_path, silent_cart.to_json_compact().unwrap()).unwrap();
+        let leaky_path = tmp.path().join("leaky_cart.json");
+        fs::write(&leaky_path, silent_cart.to_json_compact().unwrap()).unwrap();
+
+        let mut worker = StdioQwenWorkerClient::spawn_shell(&format!(
+            "exec python3 -u {:?}",
+            mock_py.display()
+        ))
+        .unwrap();
+        let pid0 = worker.worker_pid();
+        let thresholds = Bf16SilenceGateThresholds::default();
+
+        // Fewer than 16 background prefixes must fail closed:
+        let too_few = vec![vec![10u32, 11, 12]; 8];
+        assert!(
+            run_live_worker_bf16_silence_gate(&mut worker, &silent_path, &[], &too_few, &thresholds)
+                .is_err()
+        );
+
+        let prefixes = default_live_bf16_background_prefixes(16, 151_936);
+        assert_eq!(prefixes.len(), 16);
+
+        let ok_rep = run_live_worker_bf16_silence_gate(
+            &mut worker,
+            &silent_path,
+            &[],
+            &prefixes,
+            &thresholds,
+        )
+        .unwrap();
+        assert_eq!(ok_rep.worker_pid, pid0);
+        assert_eq!(ok_rep.inspect_layers, vec![3]);
+        assert!(ok_rep.gate_holds);
+        assert_eq!(ok_rep.max_direct_slot_down_write_l2, 0.0);
+
+        let bad_rep = run_live_worker_bf16_silence_gate(
+            &mut worker,
+            &leaky_path,
+            &[],
+            &prefixes,
+            &thresholds,
+        )
+        .unwrap();
+        assert_eq!(bad_rep.worker_pid, pid0);
+        assert!(!bad_rep.gate_holds);
+        assert!(bad_rep.max_direct_slot_down_write_l2 > thresholds.max_direct_slot_down_write_l2);
     }
 }

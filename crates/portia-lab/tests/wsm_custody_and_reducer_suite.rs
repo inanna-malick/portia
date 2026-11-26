@@ -1265,6 +1265,8 @@ fn wsm_cli_custody_eval_parses_flags_and_fails_closed_on_invalid_suite_row_or_ho
         arm_slug: "bad_suite_arm".to_string(),
         suite: "unknown_bench_suite".to_string(),
         row_kind: "row_a1_static_checkpoint".to_string(),
+        control_arms: Vec::new(),
+        save_verdicts_json: None,
         out_aggregate_json: out_agg.clone(),
     })
     .is_err());
@@ -1279,6 +1281,8 @@ fn wsm_cli_custody_eval_parses_flags_and_fails_closed_on_invalid_suite_row_or_ho
         arm_slug: "bad_row_arm".to_string(),
         suite: "bbh_compose".to_string(),
         row_kind: "pooled_a1_and_b".to_string(),
+        control_arms: Vec::new(),
+        save_verdicts_json: None,
         out_aggregate_json: out_agg.clone(),
     })
     .is_err());
@@ -1293,6 +1297,8 @@ fn wsm_cli_custody_eval_parses_flags_and_fails_closed_on_invalid_suite_row_or_ho
         arm_slug: "hooked_a1_arm".to_string(),
         suite: "bbh_compose".to_string(),
         row_kind: "row_a1_static_checkpoint".to_string(),
+        control_arms: Vec::new(),
+        save_verdicts_json: None,
         out_aggregate_json: out_agg.clone(),
     })
     .is_err());
