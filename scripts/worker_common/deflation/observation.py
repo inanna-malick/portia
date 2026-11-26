@@ -158,10 +158,7 @@ def compute_pairwise_divergence_record(
         )
 
     is_strict_prefix = lcp == min_len
-    if is_strict_prefix:
-        verdict = "strict_prefix_censored" if (cens_a or cens_b) else "strict_prefix_stopped"
-    else:
-        verdict = "diverged"
+    verdict = "strict_prefix" if is_strict_prefix else "diverged"
 
     pre_a = _lane_state_before_emitted_index(lane_a, lcp).detach().float().cpu()
     pre_b = _lane_state_before_emitted_index(lane_b, lcp).detach().float().cpu()

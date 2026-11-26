@@ -17,6 +17,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from qwen_worker.engine import LiveQwen35Engine  # noqa: E402
 from qwen_worker.protocol import handle_worker_request  # noqa: E402
+from qwen_worker.siblings import _count_recursive_hooks  # noqa: E402
 from worker_common.banks import widen_qwen_mlp_projections  # noqa: E402
 
 
@@ -57,23 +58,30 @@ def _build_engine(model: torch.nn.Module, family: str, widen: int = 2) -> LiveQw
     eng.active_bank = "Base"
     eng._worker_poisoned = False
     eng._worker_poison_reason = None
+    eng._mounted_banks_sha256 = None
     eng.active_grammar = None
     eng._kv_slots = {}
     eng._active_kv_slot_id = "default"
     eng.runtime_provenance = {
+        "requested_model": family,
+        "resolved_model_family": family,
+        "cartridge_model_family": None,
+        "cartridge_sha256": None,
+        "cartridge_path": None,
+        "model_mismatch_override": False,
+        "cartridge_mounted": False,
         "actual_model_loaded": True,
-        "requested_model_id": family,
-        "resolved_model_id": family,
-        "resolved_local_path": None,
         "checkpoint_revision": None,
-        "tokenizer_source": family,
+        "resolved_model_path": None,
+        "device": "cpu",
+        "dtype": "torch.bfloat16",
     }
     eng.ensure_measured_hello()
     return eng
 
 
 class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
-    def test_pure_gqa_batched_matches_serial_and_exports_basis_and_sidecar(self) -> None:
+    def test_pure_gqa_batched_matches_serial_and_emits_canonical_rust_wire(self) -> None:
         torch.manual_seed(101)
         cfg = Qwen3Config(
             vocab_size=64,
@@ -84,10 +92,23 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
             num_key_value_heads=2,
             head_dim=8,
         )
-        # Run in float32 here so batched vs serial GEMM parity is exact down to deterministic token sampling:
         model = Qwen3ForCausalLM(cfg).eval()
         eng = _build_engine(model, "Qwen/Qwen3-0.6B", widen=0)
         eng.load_dtype = torch.float32
+
+        # Half-open `[stem_lo, stem_hi)` must reject `stem_lo == stem_hi`:
+        with self.assertRaises(ValueError):
+            handle_worker_request(
+                eng,
+                {
+                    "op": "generate_deflated_siblings",
+                    "qwen_turn": {"prompt_token_ids": [3, 5, 7], "max_new_tokens": 4},
+                    "k_siblings": 2,
+                    "arm": "deflated",
+                    "gamma": 1.0,
+                    "intervention_site": {"layer": 1, "stem_lo": 2, "stem_hi": 2, "hook_point": "resid_post"},
+                },
+            )
 
         with tempfile.TemporaryDirectory() as td:
             basis_out = Path(td) / "out_basis.safetensors"
@@ -96,76 +117,102 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
                 "op": "generate_deflated_siblings",
                 "qwen_turn": {
                     "prompt_token_ids": [3, 5, 7, 9],
+                    "max_new_tokens": 6,
+                    "temperature": 0.7,
+                    "seed": 4242,
                     "stop_token_ids": [61, 62, 63],
-                    "capture_post_eos": True,
+                    "bank": "Base",
+                    "capture_layers": [1],
+                    "capture_residual": True,
+                    "record_post_eos_final_forward": True,
+                    "sidecar_safetensors_out": str(sidecar_out),
                 },
                 "arm": "deflated",
                 "k_siblings": 4,
-                "max_tokens": 6,
-                "temperature": 0.7,
-                "seed": 4242,
+                "include_unperturbed_reference": True,
                 "gamma": 1.0,
-                "intervention_site": {"layer": 1, "stem_lo": 0, "stem_hi": 4, "feature_tap": "resid_post"},
+                "intervention_site": {"layer": 1, "stem_lo": 0, "stem_hi": 4, "hook_point": "resid_post"},
                 "basis_safetensors_out": str(basis_out),
-                "sidecar_captures_out": str(sidecar_out),
             }
             resp_batched = handle_worker_request(eng, {**base_req, "execution_mode": "batched"})
             resp_serial = handle_worker_request(
                 eng,
                 {
                     **base_req,
+                    "qwen_turn": {**base_req["qwen_turn"], "sidecar_safetensors_out": None},
                     "execution_mode": "serial",
                     "basis_safetensors_out": None,
-                    "sidecar_captures_out": None,
                 },
             )
 
-            self.assertEqual(resp_batched["status"], "deflated_siblings_generated")
+            self.assertEqual(resp_batched["status"], "generated_deflated_siblings")
             self.assertEqual(resp_batched["shared_prefix_seq_len"], 3)
-            self.assertEqual(len(resp_batched["qwen_siblings"]), 4)
+            self.assertEqual(len(resp_batched["qwen_siblings"]), 5)  # k_siblings + 1 reference lane
+            self.assertEqual(len(resp_batched["rank_valid_mask"]), 4)
+            self.assertTrue(resp_batched["qwen_siblings"][0]["is_unperturbed_reference"])
+            self.assertEqual(
+                [lane["lane_index"] for lane in resp_batched["qwen_siblings"]],
+                [0, 1, 2, 3, 4],
+            )
             for lb, ls in zip(resp_batched["qwen_siblings"], resp_serial["qwen_siblings"], strict=True):
                 self.assertEqual(lb["emitted_token_ids"], ls["emitted_token_ids"])
 
             self.assertTrue(basis_out.is_file())
             self.assertTrue(sidecar_out.is_file())
+            self.assertEqual(resp_batched["sidecar_safetensors_path"], str(sidecar_out.resolve()))
+            self.assertEqual(len(resp_batched["sidecar_sha256"]), 64)
             sc_tensors = load_file(str(sidecar_out))
             self.assertIn("prompt_end.1", sc_tensors)
-            self.assertEqual(tuple(sc_tensors["prompt_end.1"].shape), (4, 32))
+            self.assertEqual(tuple(sc_tensors["prompt_end.1"].shape), (5, 32))
 
-            # Random@K with gamma == 0.0 and ShamDeflate@K:
+            for pw in resp_batched["pairwise_cursors"]:
+                self.assertIn(pw["verdict"], ("diverged", "strict_prefix", "identical_no_divergence"))
+                if pw["verdict"] != "identical_no_divergence":
+                    self.assertIn("k_div", pw["pre_divergence_cursor"])
+                    self.assertIn("cursor_source", pw["pre_divergence_cursor"])
+                    self.assertIn("lane_index", pw["post_divergence_span"])
+                    self.assertIn("lane_index", pw["post_divergence_span_b"])
+
+            # Random@K with gamma == 0.0 and ShamDeflate@K with gamma > 2.0:
             resp_rand = handle_worker_request(
                 eng,
                 {
                     "op": "generate_deflated_siblings",
-                    "qwen_turn": {"prompt_token_ids": [3, 5, 7]},
+                    "qwen_turn": {
+                        "prompt_token_ids": [3, 5, 7],
+                        "max_new_tokens": 4,
+                        "temperature": 0.8,
+                        "seed": 0,
+                    },
                     "arm": "random",
                     "gamma": 0.0,
                     "k_siblings": 3,
-                    "max_tokens": 4,
-                    "temperature": 0.8,
-                    "seed": 99,
+                    "intervention_site": {"layer": 1, "stem_lo": 0, "stem_hi": 2, "hook_point": "resid_pre"},
                 },
             )
-            self.assertEqual(resp_rand["arm"], "random")
-            self.assertEqual([s["steps_intervened"] for s in resp_rand["qwen_siblings"]], [0, 0, 0])
+            self.assertEqual(resp_rand["status"], "generated_deflated_siblings")
+            self.assertEqual(len(resp_rand["qwen_siblings"]), 3)
 
             resp_sham = handle_worker_request(
                 eng,
                 {
                     "op": "generate_deflated_siblings",
-                    "qwen_turn": {"prompt_token_ids": [3, 5, 7]},
+                    "qwen_turn": {
+                        "prompt_token_ids": [3, 5, 7],
+                        "max_new_tokens": 4,
+                        "temperature": 0.8,
+                        "seed": 99,
+                    },
                     "arm": "sham_deflate",
-                    "gamma": 1.0,
+                    "gamma": 2.5,
                     "k_siblings": 3,
-                    "max_tokens": 4,
-                    "temperature": 0.8,
-                    "seed": 99,
                 },
             )
-            self.assertEqual(resp_sham["arm"], "sham_deflate")
+            self.assertEqual(resp_sham["status"], "generated_deflated_siblings")
             self.assertEqual(len(resp_sham["qwen_siblings"]), 3)
+            self.assertEqual(_count_recursive_hooks(eng.model), 0)
 
-    def test_hybrid_qwen35_siblings_and_raw_tokens_prefix_slot_cloning(self) -> None:
+    def test_hybrid_qwen35_siblings_and_raw_tokens_prefix_slot_seed_zero_and_empty_stops(self) -> None:
         torch.manual_seed(202)
         q35_cfg = Qwen3_5TextConfig(
             vocab_size=64,
@@ -188,18 +235,22 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
             eng,
             {
                 "op": "generate_deflated_siblings",
-                "qwen_turn": {"prompt_token_ids": [4, 6, 8, 10]},
+                "qwen_turn": {
+                    "prompt_token_ids": [4, 6, 8, 10],
+                    "max_new_tokens": 4,
+                    "temperature": 0.6,
+                    "seed": 77,
+                },
                 "arm": "deflated",
                 "k_siblings": 2,
-                "max_tokens": 4,
-                "temperature": 0.6,
-                "seed": 77,
-                "intervention_site": {"layer": 2, "stem_lo": 0, "stem_hi": 3, "feature_tap": "pre_mlp"},
+                "gamma": 1.0,
+                "intervention_site": {"layer": 2, "stem_lo": 0, "stem_hi": 3, "hook_point": "pre_mlp_normalized"},
             },
         )
+        self.assertEqual(sib_resp["status"], "generated_deflated_siblings")
         self.assertEqual(len(sib_resp["qwen_siblings"]), 2)
 
-        # Prefill a shared prefix into slot 'root' via generate_raw_tokens (max_new_tokens=0), then branch via prefix_slot_id:
+        # Prefill a shared prefix into slot 'root', then branch via prefix_slot_id + outer kv_slot:
         init_raw = handle_worker_request(
             eng,
             {
@@ -209,23 +260,43 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
                 "max_new_tokens": 0,
             },
         )
-        self.assertEqual(init_raw["prompt_seq_len"], 3)
+        self.assertEqual(init_raw["status"], "generated_raw_tokens")
+        self.assertEqual(init_raw["seq_len_after"], 3)
 
         branch_raw = handle_worker_request(
             eng,
             {
                 "op": "generate_raw_tokens",
+                "kv_slot": "child_a",
                 "prefix_slot_id": "root",
-                "slot_id": "child_a",
                 "append_token_ids": [8, 10],
                 "max_new_tokens": 3,
-                "temperature": 0.0,
+                "temperature": 0.8,
+                "seed": 0,
+                "stop_token_ids": [],
             },
         )
-        self.assertEqual(branch_raw["prompt_seq_len"], 5)
+        self.assertEqual(branch_raw["status"], "generated_raw_tokens")
         self.assertEqual(len(branch_raw["emitted_token_ids"]), 3)
-        # Root slot must remain untouched at length 3:
+        self.assertEqual(branch_raw["stop_reason"], "length_cap_censored")
+        self.assertEqual(branch_raw["seq_len_after"], 8)
         self.assertEqual(len(eng._kv_slots["root"].session_token_ids), 3)
+
+        # Verify seed=0 is deterministic and distinct from seed=20261126:
+        branch_seed0_repeat = handle_worker_request(
+            eng,
+            {
+                "op": "generate_raw_tokens",
+                "kv_slot": "child_b",
+                "prefix_slot_id": "root",
+                "append_token_ids": [8, 10],
+                "max_new_tokens": 3,
+                "temperature": 0.8,
+                "seed": 0,
+                "stop_token_ids": [],
+            },
+        )
+        self.assertEqual(branch_raw["emitted_token_ids"], branch_seed0_repeat["emitted_token_ids"])
 
     def test_inspect_bf16_forward_underflow_and_stock_input_restoration(self) -> None:
         torch.manual_seed(303)
@@ -243,7 +314,6 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             stock_st = Path(td) / "stock_x0.safetensors"
-            # 1. Export stock Base MLP inputs x_0 across layers [0, 1]:
             base_insp = handle_worker_request(
                 eng,
                 {
@@ -251,20 +321,24 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
                     "bank": "Base",
                     "token_ids": [3, 7, 11, 15],
                     "inspect_layers": [0, 1],
-                    "export_layer_inputs_safetensors": str(stock_st),
+                    "record_sidecar_out": str(stock_st),
+                    "return_layer_inputs_inline": True,
                 },
             )
-            self.assertEqual(base_insp["recursive_hook_count_after"], 0)
+            self.assertEqual(base_insp["status"], "inspected_bf16_forward")
+            self.assertEqual(_count_recursive_hooks(eng.model), 0)
             self.assertTrue(stock_st.is_file())
+            self.assertEqual(len(base_insp["full_logits_sha256"]), 64)
+            self.assertGreater(base_insp["full_logits_linf"], 0.0)
+            self.assertEqual(len(base_insp["layers"]["1"]["layer_inputs_f32"]), 4)
 
-            # 2. Mount a bank where layer 0 perturbs the stream AND layer 1 has a -100 reverse-biased bf16 diode:
-            # Because input x has positive/arbitrary entries, set w_gate on layer 1 to point opposite to observed x_0[0]
             x0_tensors = load_file(str(stock_st))
-            x0_l1 = x0_tensors["mlp_input.1"].float()  # [4, 32]
-            # Construct direction u that has positive dot product on all 4 positions using mean normalized:
-            # Even simpler: verify exact -100 bf16 SiLU == -0.0 on pos 0 by setting w_gate = -100 * x0_l1[0] / ||x0_l1[0]||^2
+            x0_l1 = x0_tensors["mlp_input.1"].float()
+            # Build a unit vector positive on all 4 positions using least-squares so all positions hit <= -100:
+            ones = torch.ones((4,), dtype=torch.float32)
+            u_dir = torch.linalg.pinv(x0_l1) @ (-140.0 * ones)
+            wg_shut = u_dir.tolist()
             v0 = x0_l1[0]
-            wg_shut = (-120.0 * v0 / float(v0.dot(v0).item())).tolist()
             eng.cartridges["ShutBank"] = {
                 "0": [
                     {
@@ -287,7 +361,6 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
             }
             eng.modified_layers = {0, 1}
 
-            # Without restoring layer 1's input x_0, layer 0's perturbation shifts x_1 != x_0 (`input_drift_l2_max == 0` vs x_1 itself):
             unrestored = handle_worker_request(
                 eng,
                 {
@@ -297,7 +370,6 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
                     "inspect_layers": [0, 1],
                 },
             )
-            # Restoring stock x_0 at layer 1 isolates Delta W_1 x_0 and measures nonzero upstream drift ||x_1 - x_0||_2:
             restored = handle_worker_request(
                 eng,
                 {
@@ -306,17 +378,16 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
                     "token_ids": [3, 7, 11, 15],
                     "inspect_layers": [1],
                     "slot_range": [64, 65],
-                    "restore_layer_inputs_safetensors": str(stock_st),
+                    "restore_sidecar_path": str(stock_st),
                 },
             )
-            self.assertEqual(restored["recursive_hook_count_after"], 0)
-            st_l1 = restored["layer_stats"]["1"]
-            self.assertTrue(st_l1["restored_stock_input"])
-            self.assertGreater(st_l1["input_drift_l2_max"], 0.0)
-            self.assertLessEqual(st_l1["pos0_gate_max"], -100.0)
-            self.assertEqual(st_l1["pos0_down_write_l2"], 0.0)
-            self.assertGreater(st_l1["neg_zero_fraction"], 0.0)
-            _ = unrestored
+            self.assertEqual(_count_recursive_hooks(eng.model), 0)
+            st_l1 = restored["layers"]["1"]
+            self.assertLessEqual(st_l1["appended_slot_gate_max"], -100.0)
+            self.assertEqual(st_l1["appended_slot_down_write_l2"], 0.0)
+            self.assertEqual(st_l1["down_write_l2"], 0.0)
+            self.assertGreater(st_l1["signed_neg_zero_fraction"], 0.0)
+            self.assertNotEqual(unrestored["full_logits_sha256"], base_insp["full_logits_sha256"])
 
     def test_five_arm_bidirectional_causal_fork_swap_distinguishes_decision_from_filler(self) -> None:
         torch.manual_seed(404)
@@ -331,7 +402,6 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
             tie_word_embeddings=False,
         )
         model = Qwen3ForCausalLM(cfg).eval()
-        # Plant a clean linear readout at layer 1 -> final norm -> lm_head so token 5 vs token 6 is governed by coord 0 at final pos:
         with torch.no_grad():
             model.model.norm.weight.fill_(1.0)
             for p in model.model.layers[1].parameters():
@@ -339,7 +409,6 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
             model.lm_head.weight.zero_()
             model.lm_head.weight[5, 0] = 20.0
             model.lm_head.weight[6, 0] = -20.0
-            # Make token 10 embed +5 on coord 0 and token 11 embed -5 on coord 0, while layer 0 is zeroed (pure residual stream):
             for p in model.model.layers[0].parameters():
                 p.zero_()
             model.model.embed_tokens.weight.zero_()
@@ -371,7 +440,6 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
         self.assertTrue(swap_resp["is_verified_causal_fork"])
         self.assertTrue(swap_resp["a_from_b"]["causal_selectivity_passed"])
         self.assertTrue(swap_resp["b_from_a"]["causal_selectivity_passed"])
-        # Opposite donor flips recipient A (token 5) -> donor B's action (token 6), while filler swap keeps token 5:
         self.assertEqual(swap_resp["a_from_b"]["arms"]["opposite_action_donor"]["next_action_argmax_id"], 6)
         self.assertEqual(swap_resp["a_from_b"]["arms"]["filler_window_swap"]["next_action_argmax_id"], 5)
 

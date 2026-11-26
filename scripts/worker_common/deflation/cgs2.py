@@ -372,8 +372,8 @@ def project_whitened_deflation(
     keep_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply exact whitened projector `h' = h - gamma * W^+ Q Q^T W(h - mu)` on unclipped `h`."""
-    if not math.isfinite(gamma) or not 0.0 <= gamma <= 2.0:
-        raise ValueError(f"gamma must be finite and lie in [0, 2], got {gamma!r}")
+    if not math.isfinite(gamma) or gamma < 0.0:
+        raise ValueError(f"gamma must be finite and >= 0.0, got {gamma!r}")
     if h.ndim not in (1, 2, 3) or not h.is_floating_point():
         raise ValueError(f"h must be floating point with shape [d], [s, d], or [b, s, d], got {tuple(h.shape)}")
     d = int(h.shape[-1])
@@ -448,10 +448,10 @@ def validate_discovery_arm_and_gamma(raw_arm: str | None, gamma: float | None) -
         raise ValueError(f"Unsupported discovery arm {raw_arm!r}; expected one of {sorted(valid_arms)}")
     if arm_str == DiscoveryArm.RANDOM.value:
         eff_gamma = 0.0 if gamma is None else float(gamma)
-        if not math.isfinite(eff_gamma) or not 0.0 <= eff_gamma <= 2.0:
-            raise ValueError(f"gamma ({gamma}) must be finite and in [0, 2]")
+        if not math.isfinite(eff_gamma) or eff_gamma < 0.0:
+            raise ValueError(f"gamma ({gamma}) must be finite and >= 0.0")
         return arm_str, eff_gamma
     eff_gamma = 1.0 if gamma is None else float(gamma)
-    if not math.isfinite(eff_gamma) or not 0.0 < eff_gamma <= 2.0:
-        raise ValueError(f"gamma ({gamma}) for arm={arm_str!r} must be finite and in (0, 2]")
+    if not math.isfinite(eff_gamma) or eff_gamma <= 0.0:
+        raise ValueError(f"gamma ({gamma}) for arm={arm_str!r} must be finite and > 0.0")
     return arm_str, eff_gamma

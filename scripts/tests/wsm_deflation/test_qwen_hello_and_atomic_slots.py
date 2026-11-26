@@ -20,12 +20,36 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from qwen_worker.engine import LiveQwen35Engine  # noqa: E402
 from qwen_worker.protocol import handle_worker_request  # noqa: E402
-from worker_common.banks import widen_qwen_mlp_projections  # noqa: E402
+from worker_common.banks import LayerAttentionKind, widen_qwen_mlp_projections  # noqa: E402
 from worker_common.checkpoint import (  # noqa: E402
+    _parse_requested_family_hint,
     compute_config_json_sha256,
     compute_framed_tokenizer_sha256,
     compute_measured_worker_hello,
     compute_rust_parity_checkpoint_config_sha256,
+)
+
+_EXACT_MEASURED_HELLO_KEYS = frozenset(
+    {
+        "canonical_model_family",
+        "config_sha256",
+        "tokenizer_sha256",
+        "compute_dtype",
+        "rmsnorm_convention",
+        "rms_norm_eps",
+        "query_layout",
+        "tie_word_embeddings",
+        "hidden_size",
+        "intermediate_size",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "head_dim",
+        "vocab_size",
+        "mounted_banks_sha256",
+        "eos_token_ids",
+        "capabilities",
+    }
 )
 
 
@@ -50,6 +74,7 @@ def _make_mock_engine(model: torch.nn.Module, model_family: str) -> LiveQwen35En
     eng.checkpoint_revision = None
     eng.tokenizer = _DummyTokenizer()
     eng.model = model
+    eng.d_model = int(model.config.hidden_size)
     eng.device = torch.device("cpu")
     eng.load_dtype = torch.bfloat16
     layers = model.model.layers
@@ -63,16 +88,23 @@ def _make_mock_engine(model: torch.nn.Module, model_family: str) -> LiveQwen35En
     eng.active_bank = "Base"
     eng._worker_poisoned = False
     eng._worker_poison_reason = None
+    eng._mounted_banks_sha256 = None
     eng.active_grammar = None
     eng._kv_slots = {}
     eng._active_kv_slot_id = "default"
     eng.runtime_provenance = {
+        "requested_model": model_family,
+        "resolved_model_family": None,
+        "cartridge_model_family": None,
+        "cartridge_sha256": None,
+        "cartridge_path": None,
+        "model_mismatch_override": False,
+        "cartridge_mounted": False,
         "actual_model_loaded": True,
-        "requested_model_id": model_family,
-        "resolved_model_id": model_family,
-        "resolved_local_path": None,
         "checkpoint_revision": None,
-        "tokenizer_source": model_family,
+        "resolved_model_path": None,
+        "device": "cpu",
+        "dtype": "torch.bfloat16",
     }
     eng.ensure_measured_hello()
     return eng
@@ -92,7 +124,6 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
 
             self.assertEqual(compute_config_json_sha256(ckpt), hashlib.sha256(cfg_bytes).hexdigest())
 
-            # Framed tokenizer hash (`shard_hash.rs` parity: `<filename>\0<raw_bytes>\0`):
             h_tok = hashlib.sha256()
             for rel, raw in (("tokenizer.json", tok_bytes), ("tokenizer_config.json", tok_cfg_bytes)):
                 h_tok.update(rel.encode("utf-8"))
@@ -104,7 +135,21 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
             compat_sha = compute_rust_parity_checkpoint_config_sha256(ckpt)
             self.assertEqual(len(compat_sha), 64)
 
-    def test_measured_worker_hello_detects_qwen3_vs_qwen35_and_rejects_family_conflict(self) -> None:
+    def test_family_aliases_and_strict_scale_rejection(self) -> None:
+        self.assertEqual(LayerAttentionKind.GATED_DELTANET.value, "gated_delta_net")
+        for alias in (
+            "inkling",
+            "inkling2",
+            "inkling_2_mini",
+            "inkling2_mini",
+            "thinkingmachines/inkling2_mini",
+        ):
+            self.assertEqual(_parse_requested_family_hint(alias), "thinkingmachines/Inkling-2-Mini")
+        for invalid in ("Qwen/Qwen3-0.8B", "Qwen/Qwen3.5-0.6B", "0.6b-base", "1.7b"):
+            with self.assertRaises(ValueError):
+                _parse_requested_family_hint(invalid)
+
+    def test_measured_worker_hello_exact_rust_fields_nonempty_shas_and_family_conflict(self) -> None:
         q3_cfg = Qwen3Config(
             vocab_size=128,
             hidden_size=32,
@@ -124,10 +169,15 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
             requested_model="Qwen/Qwen3-0.6B-Base",
             load_dtype=torch.bfloat16,
         )
+        self.assertTrue(set(hello_q3.keys()).issubset(_EXACT_MEASURED_HELLO_KEYS))
+        self.assertNotIn("output_head_binding", hello_q3)
+        self.assertNotIn("layer_attention_kinds", hello_q3)
+        self.assertNotIn("extended_intermediate_size", hello_q3)
+        self.assertEqual(len(hello_q3["config_sha256"]), 64)
+        self.assertEqual(len(hello_q3["tokenizer_sha256"]), 64)
         self.assertEqual(hello_q3["rmsnorm_convention"], "direct_weight")
         self.assertEqual(hello_q3["query_layout"], "plain")
-        self.assertEqual(hello_q3["output_head_binding"], "tied_to_embed")
-        self.assertEqual(hello_q3["layer_attention_kinds"], ["full_gqa"] * 4)
+        self.assertTrue(hello_q3["tie_word_embeddings"])
         self.assertIn(151643, hello_q3["eos_token_ids"])
 
         # Lying --model-family (claiming Qwen3.5 when loaded weights are Qwen3) MUST fail closed:
@@ -156,13 +206,17 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
         q35_model = Qwen3_5ForCausalLM(q35_cfg).to(dtype=torch.bfloat16)
         eng35 = _make_mock_engine(q35_model, "0.8b-base")
         meta_resp = handle_worker_request(eng35, {"op": "runtime_metadata"})
+        self.assertEqual(set(meta_resp.keys()), {"status", "executable_ready", "provenance", "available_banks"})
+        self.assertNotIn("measured_hello", meta_resp)
         self.assertTrue(meta_resp["executable_ready"])
         hello_35 = meta_resp["provenance"]["measured_hello"]
+        self.assertTrue(set(hello_35.keys()).issubset(_EXACT_MEASURED_HELLO_KEYS))
+        self.assertEqual(len(hello_35["config_sha256"]), 64)
+        self.assertEqual(len(hello_35["tokenizer_sha256"]), 64)
         self.assertEqual(hello_35["rmsnorm_convention"], "one_plus_offset")
         self.assertEqual(hello_35["query_layout"], "interleaved_output_gate")
-        self.assertIn("gated_deltanet", hello_35["layer_attention_kinds"])
 
-    def test_atomic_clone_kv_slot_and_staged_mount_bank_rollback_and_poisoning(self) -> None:
+    def test_atomic_clone_kv_slot_missing_src_preserves_dst_and_staged_mount_bank_rollback(self) -> None:
         q3_cfg = Qwen3Config(
             vocab_size=128,
             hidden_size=32,
@@ -181,13 +235,60 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
         eng.select_kv_slot("dst")
         eng.prefill("Base", "HarnessPen", "", reset_kv=True, token_batches=[[11, 12]])
         dst_tokens_before = list(eng._kv_slots["dst"].session_token_ids)
+        dst_logits_before = eng._kv_slots["dst"].last_logits.detach().clone()
+
+        # S4-1: Missing source slot MUST NOT wipe existing `dst` or insert orphaned `unborn_dst`!
+        miss_resp = handle_worker_request(
+            eng, {"op": "clone_kv_slot", "src_kv_slot": "missing_ghost", "dst_kv_slot": "dst"}
+        )
+        self.assertEqual(
+            miss_resp,
+            {
+                "status": "kv_slot_cloned",
+                "src_kv_slot": "missing_ghost",
+                "dst_kv_slot": "dst",
+                "existed": False,
+                "reprefilled": False,
+                "seq_len": 0,
+            },
+        )
+        self.assertEqual(eng._kv_slots["dst"].session_token_ids, dst_tokens_before)
+        self.assertTrue(torch.equal(eng._kv_slots["dst"].last_logits, dst_logits_before))
+
+        miss_unborn = handle_worker_request(
+            eng, {"op": "clone_kv_slot", "src_kv_slot": "missing_ghost", "dst_kv_slot": "unborn_dst"}
+        )
+        self.assertFalse(miss_unborn["existed"])
+        self.assertNotIn("unborn_dst", eng._kv_slots)
 
         with patch("qwen_worker.engine._clone_past_key_values", side_effect=RuntimeError("OOM mid-clone")):
             with self.assertRaisesRegex(RuntimeError, "OOM mid-clone"):
                 eng.clone_kv_slot("src", "dst")
-        # Destination slot must remain completely untouched after failed clone:
         self.assertEqual(eng._kv_slots["dst"].session_token_ids, dst_tokens_before)
         self.assertEqual(eng._kv_slots["src"].session_token_ids, [5, 6, 7])
+
+        # Verify reprefill_spans + dst_role_bank clone_kv_slot support:
+        rep_resp = handle_worker_request(
+            eng,
+            {
+                "op": "clone_kv_slot",
+                "src_kv_slot": "src",
+                "dst_kv_slot": "dst_rep",
+                "dst_role_bank": "ExoRole:reviewer",
+                "reprefill_spans": [{"bank": "Base", "token_ids": [5, 6, 7, 8]}],
+            },
+        )
+        self.assertEqual(
+            rep_resp,
+            {
+                "status": "kv_slot_cloned",
+                "src_kv_slot": "src",
+                "dst_kv_slot": "dst_rep",
+                "existed": True,
+                "reprefilled": True,
+                "seq_len": 4,
+            },
+        )
 
         # Stage a valid bank first, then attempt to mount a malformed 2-layer bank that fails on layer 1:
         good_entry = {
@@ -205,7 +306,7 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
 
         bad_entry_layer1 = {
             "slot_lo": 64,
-            "slot_hi": 66,  # Claims 2 rows, supplies 1 row -> fails during pre-commit staging
+            "slot_hi": 66,
             "w_gate": [[9.0] * 32],
             "w_up": [[9.0] * 32],
             "w_down": [[9.0] for _ in range(32)],
@@ -213,11 +314,9 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
         eng.cartridges["BadBank"] = {"0": [{**good_entry, "w_gate": [[-7.0] * 32]}], "1": [bad_entry_layer1]}
         with self.assertRaises(ValueError):
             eng._mount_bank("BadBank")
-        # Layer 0 physical weights must remain intact on staging failure:
         self.assertFalse(eng._worker_poisoned)
         self.assertTrue(torch.equal(model.model.layers[0].mlp.gate_proj.weight[64:65], layer0_gate_good))
 
-        # Now simulate an in-place copy failure AFTER layer 0 mutated, verifying slice rollback:
         eng.cartridges["CopyFailBank"] = {
             "0": [{**good_entry, "w_gate": [[-5.0] * 32]}],
             "1": [good_entry],
@@ -232,14 +331,12 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
         with patch.object(eng, "_copy_slot_entries", side_effect=_fail_on_layer1):
             with self.assertRaisesRegex(RuntimeError, "GPU copy fault on layer 1"):
                 eng._mount_bank("CopyFailBank")
-        # Rollback restored physical weights on layer 0 and marked active_bank Uninitialized so GoodBank can re-mount cleanly:
         self.assertFalse(eng._worker_poisoned)
         self.assertEqual(eng.active_bank, "Uninitialized")
         self.assertTrue(torch.equal(model.model.layers[0].mlp.gate_proj.weight[64:65], layer0_gate_good))
         eng._mount_bank("GoodBank")
         self.assertEqual(eng.active_bank, "GoodBank")
 
-        # Finally, if rollback ITSELF fails, worker must latch _worker_poisoned and executable_ready=False:
         with (
             patch.object(eng, "_copy_slot_entries", side_effect=_fail_on_layer1),
             patch("qwen_worker.mlp_banks.restore_qwen_mlp_tail_slices", side_effect=RuntimeError("rollback fault")),
@@ -251,6 +348,102 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
         self.assertFalse(meta_poisoned["executable_ready"])
         with self.assertRaisesRegex(RuntimeError, "worker_poisoned"):
             handle_worker_request(eng, {"op": "reset_session"})
+
+    def test_inkling_measured_hello_reload_executable_ready_and_strict_clone(self) -> None:
+        try:
+            from inkling_worker.engine import LiveInkling2LoopEngine, handle_inkling_worker_request
+            from inkling_worker.self_test import build_miniature_inkling_components
+        except ImportError:
+            self.skipTest("inkling_worker dependencies not installed in this Python environment")
+
+        model, hf_tok, ll_tok = build_miniature_inkling_components(seed=17, vocab_full=False, build_ll_tok=True)
+        with tempfile.TemporaryDirectory() as td:
+            eng = LiveInkling2LoopEngine.from_model_and_tokenizer(
+                model,
+                hf_tok,
+                ll_tokenizer=ll_tok,
+                use_compile=False,
+                allow_unpatched_exo_isa=True,
+                blob_dir=Path(td) / "blobs",
+            )
+            meta = handle_inkling_worker_request(eng, {"op": "runtime_metadata"})
+            self.assertEqual(set(meta.keys()), {"status", "executable_ready", "provenance", "available_banks"})
+            self.assertNotIn("measured_hello", meta)
+            self.assertTrue(meta["executable_ready"])
+            hello = meta["provenance"]["measured_hello"]
+            self.assertTrue(set(hello.keys()).issubset(_EXACT_MEASURED_HELLO_KEYS))
+            self.assertEqual(hello["canonical_model_family"], "thinkingmachines/Inkling-2-Mini")
+            self.assertEqual(len(hello["config_sha256"]), 64)
+            self.assertEqual(len(hello["tokenizer_sha256"]), 64)
+            self.assertEqual(hello["intermediate_size"], 32)
+            self.assertNotIn("mounted_banks_sha256", hello)
+
+            # Lying model_family on Inkling must fail closed when allow_cartridge_model_mismatch=False:
+            with self.assertRaisesRegex(ValueError, "ModelFamilyConflict"):
+                LiveInkling2LoopEngine.from_model_and_tokenizer(
+                    model,
+                    hf_tok,
+                    ll_tokenizer=ll_tok,
+                    model_family="Qwen/Qwen3-0.6B-Base",
+                    use_compile=False,
+                    allow_unpatched_exo_isa=True,
+                    blob_dir=Path(td) / "blobs_bad",
+                )
+
+            # Reloading a valid Inkling cartridge updates mounted_banks_sha256 and keeps executable_ready=True:
+            cart_bundle = {
+                "model_id": "thinkingmachines/Inkling-2-Mini",
+                "base_intermediate_size": 32,
+                "widened_slots": 2,
+                "banks": {
+                    "OrientTrunk": {
+                        "17@2": [
+                            {
+                                "slot_lo": 32,
+                                "slot_hi": 33,
+                                "w_gate": [[0.1] * 64],
+                                "w_up": [[0.2] * 64],
+                                "w_down": [[0.1] for _ in range(64)],
+                                "post_conv_calibrated": True,
+                            }
+                        ]
+                    }
+                },
+            }
+            c_sha, _ = eng.blob_store.put_bytes(json.dumps(cart_bundle).encode("utf-8"))
+            reload_meta = handle_inkling_worker_request(
+                eng, {"op": "reload_cartridge_bundle", "cartridge_blob_sha256": c_sha}
+            )
+            self.assertTrue(reload_meta["executable_ready"])
+            self.assertEqual(reload_meta["provenance"]["measured_hello"]["mounted_banks_sha256"], c_sha)
+
+            # Unmounting via None clears mounted_banks_sha256 and keeps executable_ready=True:
+            unmount_meta = handle_inkling_worker_request(
+                eng, {"op": "reload_cartridge_bundle", "cartridge_blob_sha256": None}
+            )
+            self.assertTrue(unmount_meta["executable_ready"])
+            self.assertNotIn("mounted_banks_sha256", unmount_meta["provenance"]["measured_hello"])
+
+            # S4-1 & S4-2: Missing src slot preserves existing dst and omits extra `kv_slot` key:
+            handle_inkling_worker_request(
+                eng,
+                {"op": "prefill", "kv_slot": "dst_live", "bank": "Base", "token_batches": [[5, 6]], "reset_kv": True},
+            )
+            miss_clone = handle_inkling_worker_request(
+                eng, {"op": "clone_kv_slot", "src_kv_slot": "ghost_src", "dst_kv_slot": "dst_live"}
+            )
+            self.assertEqual(
+                miss_clone,
+                {
+                    "status": "kv_slot_cloned",
+                    "src_kv_slot": "ghost_src",
+                    "dst_kv_slot": "dst_live",
+                    "existed": False,
+                    "reprefilled": False,
+                    "seq_len": 0,
+                },
+            )
+            self.assertEqual(eng._kv_slots["dst_live"].session_token_ids, [5, 6])
 
 
 if __name__ == "__main__":

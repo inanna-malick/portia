@@ -92,6 +92,8 @@ pub struct StdioQwenWorkerClient {
     trace_file: Option<std::fs::File>,
     trace_task_id: u64,
     broken_pipe: bool,
+    worker_poisoned: bool,
+    last_explicit_executable_ready: Option<bool>,
     executable_ready: bool,
     pub provenance: RuntimeProvenance,
 }
@@ -155,6 +157,8 @@ impl StdioQwenWorkerClient {
             trace_file: None,
             trace_task_id: 0,
             broken_pipe: false,
+            worker_poisoned: false,
+            last_explicit_executable_ready: None,
             executable_ready: false,
             provenance,
         })
@@ -275,9 +279,27 @@ impl StdioQwenWorkerClient {
         self.stderr_log.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    /// Return `true` when the child worker OS process is still running and its stdio pipes are intact.
+    pub(crate) const fn last_explicit_executable_ready(&self) -> Option<bool> {
+        self.last_explicit_executable_ready
+    }
+
+    pub(crate) fn mark_unhealthy_poisoned(&mut self) {
+        self.executable_ready = false;
+        self.worker_poisoned = true;
+        self.broken_pipe = true;
+        self.kill_child_tree();
+    }
+
+    /// Return `true` when the child worker OS process is still running, unpoisoned, `executable_ready`
+    /// (whenever handshake readiness was reported), and its stdio pipes are intact.
     pub fn is_healthy(&mut self) -> bool {
-        if self.broken_pipe {
+        if self.broken_pipe || self.worker_poisoned {
+            return false;
+        }
+        if (self.provenance.measured_hello.is_some()
+            || self.last_explicit_executable_ready.is_some())
+            && !self.executable_ready
+        {
             return false;
         }
         match self.child.try_wait() {
@@ -329,7 +351,22 @@ impl StdioQwenWorkerClient {
                 return Err(WorkerFatalError::UnexpectedEof(suffix).into());
             }
         };
-        serde_json::from_str(resp_line.trim()).map_err(|e| {
+        let trimmed = resp_line.trim();
+        let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            WorkerFatalError::InvalidWireJson {
+                raw: resp_line.clone(),
+                detail: e.to_string(),
+            }
+        })?;
+        if matches!(
+            req,
+            WorkerRequest::RuntimeMetadata | WorkerRequest::ReloadCartridgeBundle { .. }
+        ) {
+            self.last_explicit_executable_ready = val
+                .get("executable_ready")
+                .and_then(serde_json::Value::as_bool);
+        }
+        serde_json::from_value(val).map_err(|e| {
             WorkerFatalError::InvalidWireJson {
                 raw: resp_line.clone(),
                 detail: e.to_string(),
@@ -350,6 +387,9 @@ impl StdioQwenWorkerClient {
     ) -> Result<WorkerResponse> {
         let resp = self.send_raw_rpc_on_slot(kv_slot, req)?;
         if let WorkerResponse::Error { message } = &resp {
+            if message.contains("worker_poisoned") {
+                self.mark_unhealthy_poisoned();
+            }
             return Err(WorkerFatalError::RemoteWorkerError {
                 message: message.clone(),
             }
@@ -461,6 +501,9 @@ impl StdioQwenWorkerClient {
                 seq_len: 0,
             }),
             WorkerResponse::Error { message } => {
+                if message.contains("worker_poisoned") {
+                    self.mark_unhealthy_poisoned();
+                }
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
@@ -579,6 +622,9 @@ impl WorkerTransport for StdioQwenWorkerClient {
         match self.send_raw_rpc(&WorkerRequest::ResetTaskState)? {
             WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
             WorkerResponse::Error { message } => {
+                if message.contains("worker_poisoned") {
+                    self.mark_unhealthy_poisoned();
+                }
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
@@ -629,6 +675,9 @@ impl WorkerTransport for StdioQwenWorkerClient {
             }),
             WorkerResponse::UnknownOp { .. } => Ok(InactiveSlotsPagedOutcome::default()),
             WorkerResponse::Error { message } => {
+                if message.contains("worker_poisoned") {
+                    self.mark_unhealthy_poisoned();
+                }
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(

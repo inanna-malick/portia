@@ -113,8 +113,10 @@ class _MlpBankAndDeviceMixin:
         )
         prov = getattr(self, "runtime_provenance", None)
         if isinstance(prov, dict) and isinstance(prov.get("measured_hello"), dict):
-            prov["measured_hello"]["mounted_banks_sha256"] = self._mounted_banks_sha256
-            prov["measured_hello"]["extended_intermediate_size"] = self.extended_intermediate_size
+            if isinstance(self._mounted_banks_sha256, str) and len(self._mounted_banks_sha256) == 64:
+                prov["measured_hello"]["mounted_banks_sha256"] = self._mounted_banks_sha256
+            else:
+                prov["measured_hello"].pop("mounted_banks_sha256", None)
         self.active_bank = "Uninitialized"
 
     def resolve_manifest_grammar(self, bank: Any) -> Any | None:
