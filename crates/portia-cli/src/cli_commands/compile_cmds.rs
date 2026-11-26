@@ -230,12 +230,13 @@ pub fn export_safetensors_subcommand(
     allow_cartridge_model_mismatch: bool,
 ) -> Result<()> {
     if let Some(widened_slots) = zero_widen_slots {
+        let nz = std::num::NonZeroUsize::new(widened_slots)
+            .ok_or_else(|| anyhow::anyhow!("--zero-widen-slots must be >= 1"))?;
         let receipt = export_safetensors::export_zero_widen_checkpoint(
             checkpoint_dir,
             out_dir,
-            widened_slots,
+            nz,
             copy_unmodified_shards,
-            model_family.as_deref(),
         )?;
         println!("{}", serde_json::to_string_pretty(&receipt)?);
         return Ok(());

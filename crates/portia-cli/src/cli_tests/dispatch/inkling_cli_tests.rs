@@ -920,6 +920,8 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
             patch_exo_tokenizer,
             skeleton_safetensors,
             pad_experts_to_multiple,
+            zero_widen_slots,
+            native_slot_replace,
             model_family,
             allow_cartridge_model_mismatch,
         } => {
@@ -928,13 +930,15 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
                     .expect("valid ExportBankSelection");
             crate::cli_commands::export_safetensors_subcommand(
                 &checkpoint_dir,
-                &cartridge_json,
+                cartridge_json.as_deref(),
                 &out_dir,
                 bank_selection,
                 copy_unmodified_shards,
                 patch_exo_tokenizer,
                 skeleton_safetensors,
                 pad_experts_to_multiple,
+                zero_widen_slots,
+                native_slot_replace,
                 model_family,
                 allow_cartridge_model_mismatch,
             )
