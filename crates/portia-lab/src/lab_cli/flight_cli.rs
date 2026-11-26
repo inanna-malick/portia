@@ -181,7 +181,7 @@ pub enum FlightSubcommand {
         /// Optional child branch identifier.
         #[arg(long)]
         name: Option<String>,
-        /// Optional output directory for the child branch session.
+        /// Create the child branch session at this new directory. Missing parents are created.
         #[arg(long)]
         branch_dir: Option<PathBuf>,
         #[arg(long)]

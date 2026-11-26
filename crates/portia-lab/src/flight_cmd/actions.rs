@@ -517,7 +517,21 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
         || state.run_dir.join("branches").join(&branch_id),
         Path::to_path_buf,
     );
-    std::fs::create_dir_all(&branch_run_dir)?;
+    if let Some(parent) = branch_run_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::create_dir(&branch_run_dir).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!(
+                "cannot create flight branch at {}: {err}",
+                branch_run_dir.display()
+            ),
+        )
+    })?;
+    let branch_dir_guard = scopeguard::guard(branch_run_dir.clone(), |owned| {
+        let _ = std::fs::remove_dir_all(owned);
+    });
 
     let parent_root_slot = state.root_kv_slot();
     let child_kv_prefix = SweepLeaseId::from_seed_or_random(None).flight_slot_prefix();
@@ -703,10 +717,6 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     }
     child_state.save_atomic()?;
 
-    if let Some(mut guard) = container_guard_opt {
-        guard.disarm();
-    }
-
     let restored_op = JjOpId::try_new(&rec.pre_turn_jj_op_id).unwrap_or_else(|_| {
         JjOpId::try_new("0").expect("`0` is a valid JjOpId")
     });
@@ -719,7 +729,14 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
         child_container_id: forked_container_id,
     };
     state.branches.push(branch_rec.clone());
-    state.save_atomic()?;
+    if let Err(err) = state.save_atomic() {
+        state.branches.pop();
+        return Err(err);
+    }
+    if let Some(mut guard) = container_guard_opt {
+        guard.disarm();
+    }
+    scopeguard::ScopeGuard::into_inner(branch_dir_guard);
     Ok(branch_rec)
 }
 
