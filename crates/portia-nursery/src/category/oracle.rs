@@ -1086,6 +1086,16 @@ fn matches_table_row_cells(
     {
         return true;
     }
+    let non_entity_cells: Vec<&SemanticValue> = required_cells
+        .iter()
+        .filter(|cell| {
+            !matches!(
+                cell,
+                SemanticValue::Symbol(sym)
+                    if entities.iter().any(|e| e.surface_ident.eq_ignore_ascii_case(sym))
+            )
+        })
+        .collect();
     let unwrapped = unwrap_structured_outer_text(text);
     unwrapped.lines().any(|line| {
         if !line.contains('|') {
@@ -1101,7 +1111,11 @@ fn matches_table_row_cells(
         let is_divider = cells
             .iter()
             .all(|c| c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '));
-        !is_divider && cells.len() >= required_cells.len()
+        !is_divider
+            && cells.len() >= required_cells.len()
+            && non_entity_cells
+                .iter()
+                .all(|val| matches_semantic_value(line, val, entities))
     })
 }
 
