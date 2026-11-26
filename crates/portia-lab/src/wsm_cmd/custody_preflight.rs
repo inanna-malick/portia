@@ -311,12 +311,26 @@ fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
     );
     for (rel, full_path) in &rel_files {
         if full_path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
-            safetensors_surgeon::read_safetensors_header_bytes(full_path).map_err(|e| {
-                anyhow::anyhow!(
-                    "corrupt .safetensors shard {} in checkpoint_dir: {e}",
-                    full_path.display()
-                )
-            })?;
+            let mut sf = fs::File::open(full_path)
+                .with_context(|| format!("opening safetensors shard {}", full_path.display()))?;
+            let file_len = sf.metadata()?.len();
+            ensure!(
+                file_len > 8,
+                "corrupt/truncated .safetensors shard {}: {file_len} bytes",
+                full_path.display()
+            );
+            let mut len_bytes = [0u8; 8];
+            sf.read_exact(&mut len_bytes)?;
+            let hdr_len = u64::from_le_bytes(len_bytes);
+            ensure!(
+                hdr_len > 0 && hdr_len <= 100 * 1024 * 1024 && 8 + hdr_len <= file_len,
+                "corrupt .safetensors header length ({hdr_len}) in {} (file_len={file_len})",
+                full_path.display()
+            );
+            let mut hdr_buf = vec![0u8; hdr_len as usize];
+            sf.read_exact(&mut hdr_buf)?;
+            let _: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&hdr_buf)
+                .with_context(|| format!("corrupt .safetensors JSON header in {}", full_path.display()))?;
         }
         let (byte_len, file_digest) = hash_file_stream_sha256(full_path)?;
         root_hasher.update(rel.as_bytes());
