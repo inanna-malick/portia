@@ -57,6 +57,7 @@ class _MlpBankAndDeviceMixin:
     permanent_static_layers: dict[str, list[dict[str, Any]]]
     manifest_mode_grammars: dict[str, Any]
     active_bank: str
+    _in_mux_scope: bool = False
     _cached_ll_bitmasks: Any
     runtime_provenance: dict[str, Any]
 
@@ -292,50 +293,52 @@ class _MlpBankAndDeviceMixin:
     @contextlib.contextmanager
     def mux_scope(self, banks: Sequence[str], flags: Any) -> Iterator[None]:
         """Mount `Base` (retaining `permanent_static` only) and gate candidate bank MLP deltas via `relu_bank_gate`."""
-        self._mount_bank("Base")
-        layers = _unwrap_language_model(self.model).layers
-        per_layer_banks: dict[int, list[tuple[int, Any, Any, Any]]] = {}
-        for b_idx, b_name in enumerate(banks):
-            if b_name == "Base":
-                continue
-            lmap = self.cartridges.get(b_name)
-            if not isinstance(lmap, dict):
-                raise ValueError(f"register_mux bank {b_name!r} is not mounted on engine")
-            for l_str, entries in lmap.items():
-                l_idx = int(l_str)
-                if not 0 <= l_idx < len(layers):
-                    raise ValueError(f"register_mux bank {b_name!r} layer {l_idx} out of bounds")
-                projs = self._stage_candidate_bank_projections(layers[l_idx].mlp, entries)
-                if projs is not None:
-                    per_layer_banks.setdefault(l_idx, []).append((b_idx, projs[0], projs[1], projs[2]))
-
-        f_nn = self.torch.nn.functional
+        prev_in_mux = bool(getattr(self, "_in_mux_scope", False))
+        self._in_mux_scope = True
         handles: list[Any] = []
-
-        def _make_mlp_mux_hook(bank_specs: list[tuple[int, Any, Any, Any]]) -> Any:
-            def _hook(_mod: Any, args: tuple[Any, ...], out: Any) -> Any:
-                if not args:
-                    return out
-                x_in = args[0]
-                out_t = out[0] if isinstance(out, tuple) else out
-                seq_len = int(x_in.shape[1]) if x_in.ndim >= 3 else 1
-                acc = out_t
-                for b_idx, wg, wu, wd in bank_specs:
-                    if flags.ndim == 1:
-                        flag_b = flags[b_idx].reshape(1, 1, 1)
-                    elif int(flags.shape[0]) == seq_len and x_in.ndim >= 3:
-                        flag_b = flags[:, b_idx].reshape(1, seq_len, 1)
-                    else:
-                        flag_b = flags[-1, b_idx].reshape(1, 1, 1)
-                    x_cast = x_in.to(dtype=wg.dtype)
-                    act = f_nn.silu(f_nn.linear(x_cast, wg)) * f_nn.linear(x_cast, wu)
-                    v_delta = f_nn.linear(act, wd).to(dtype=out_t.dtype)
-                    acc = acc + relu_bank_gate(flag_b, v_delta, torch_mod=self.torch)
-                return (acc,) + out[1:] if isinstance(out, tuple) else acc
-
-            return _hook
-
         try:
+            self._mount_bank("Base")
+            layers = _unwrap_language_model(self.model).layers
+            per_layer_banks: dict[int, list[tuple[int, Any, Any, Any]]] = {}
+            for b_idx, b_name in enumerate(banks):
+                if b_name == "Base":
+                    continue
+                lmap = self.cartridges.get(b_name)
+                if not isinstance(lmap, dict):
+                    raise ValueError(f"register_mux bank {b_name!r} is not mounted on engine")
+                for l_str, entries in lmap.items():
+                    l_idx = int(l_str)
+                    if not 0 <= l_idx < len(layers):
+                        raise ValueError(f"register_mux bank {b_name!r} layer {l_idx} out of bounds")
+                    projs = self._stage_candidate_bank_projections(layers[l_idx].mlp, entries)
+                    if projs is not None:
+                        per_layer_banks.setdefault(l_idx, []).append((b_idx, projs[0], projs[1], projs[2]))
+
+            f_nn = self.torch.nn.functional
+
+            def _make_mlp_mux_hook(bank_specs: list[tuple[int, Any, Any, Any]]) -> Any:
+                def _hook(_mod: Any, args: tuple[Any, ...], out: Any) -> Any:
+                    if not args:
+                        return out
+                    x_in = args[0]
+                    out_t = out[0] if isinstance(out, tuple) else out
+                    seq_len = int(x_in.shape[1]) if x_in.ndim >= 3 else 1
+                    acc = out_t
+                    for b_idx, wg, wu, wd in bank_specs:
+                        if flags.ndim == 1:
+                            flag_b = flags[b_idx].reshape(1, 1, 1)
+                        elif int(flags.shape[0]) == seq_len and x_in.ndim >= 3:
+                            flag_b = flags[:, b_idx].reshape(1, seq_len, 1)
+                        else:
+                            flag_b = flags[-1, b_idx].reshape(1, 1, 1)
+                        x_cast = x_in.to(dtype=wg.dtype)
+                        act = f_nn.silu(f_nn.linear(x_cast, wg)) * f_nn.linear(x_cast, wu)
+                        v_delta = f_nn.linear(act, wd).to(dtype=out_t.dtype)
+                        acc = acc + relu_bank_gate(flag_b, v_delta, torch_mod=self.torch)
+                    return (acc,) + out[1:] if isinstance(out, tuple) else acc
+
+                return _hook
+
             for l_idx in sorted(per_layer_banks):
                 mlp_mod = layers[l_idx].mlp
                 if not hasattr(mlp_mod, "register_forward_hook"):
@@ -343,6 +346,7 @@ class _MlpBankAndDeviceMixin:
                 handles.append(mlp_mod.register_forward_hook(_make_mlp_mux_hook(per_layer_banks[l_idx])))
             yield
         finally:
+            self._in_mux_scope = prev_in_mux
             for h in handles:
                 h.remove()
 

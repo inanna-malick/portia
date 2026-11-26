@@ -2023,6 +2023,11 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
         "full_logits_linf": full_logits_linf,
         "argmax_token_id": int(torch.argmax(last_logits).item()),
         "compute_dtype": dt_str,
+        "native_bf16_supported": (
+            bool(torch.cuda.is_bf16_supported(including_emulation=False))
+            if getattr(dev, "type", "") == "cuda"
+            else None
+        ),
     }
 
 

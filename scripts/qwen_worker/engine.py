@@ -103,6 +103,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         self.reserved_slots, self.extended_intermediate_size = 128, self.base_intermediate_size
         self.modified_layers, self.cartridges, self.permanent_static_layers, self.manifest_mode_grammars = set(), {}, {}, {}
         self.active_bank = "Uninitialized"
+        self._in_mux_scope = False
         self._worker_poisoned = False
         self._worker_poison_reason: str | None = None
         self._mounted_banks_sha256: str | None = None
@@ -973,10 +974,25 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
     def _forward_tokens(self, bank: Any, ids: list[int]) -> None:
         self._mount_bank(bank)
         slot = self._current_slot()
+        if not getattr(self, "_in_mux_scope", False):
+            slot.mux_state = None
+            slot.mux_spec_sha256 = None
+        saved_prev_ids: list[int] | None = None
+        saved_prev_banks: list[str] | None = None
         try:
+            forward_ids = [int(t) for t in ids]
+            if slot.past_key_values is None and slot.session_token_ids:
+                prev_ids = [int(t) for t in slot.session_token_ids]
+                saved_prev_ids = list(prev_ids)
+                slot.session_token_ids.clear()
+                if hasattr(slot, "session_token_banks"):
+                    saved_prev_banks = list(slot.session_token_banks)
+                    slot.session_token_banks.clear()
+                self._clear_model_rope_on_reset(slot)
+                forward_ids = prev_ids + forward_ids
             with self.torch.no_grad():
                 out = self.model(
-                    input_ids=self.torch.tensor([ids], dtype=self.torch.long, device=self.device),
+                    input_ids=self.torch.tensor([forward_ids], dtype=self.torch.long, device=self.device),
                     past_key_values=slot.past_key_values,
                     use_cache=True,
                     logits_to_keep=1,
@@ -984,8 +1000,12 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
             slot.last_logits_bank = self.active_bank
             slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
-            self._record_forwarded_tokens(slot, ids, self.active_bank)
+            self._record_forwarded_tokens(slot, forward_ids, self.active_bank)
         except BaseException as exc:
+            if saved_prev_ids is not None and not slot.session_token_ids:
+                slot.session_token_ids.extend(saved_prev_ids)
+                if saved_prev_banks is not None and hasattr(slot, "session_token_banks"):
+                    slot.session_token_banks.extend(saved_prev_banks)
             self._poison_slot(slot, f"_forward_tokens failed: {exc}")
             raise
 
@@ -1014,6 +1034,9 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             self._utf8_incremental_decoder().reset()
             if do_reset:
                 slot.past_key_values, slot.last_logits = None, None
+                slot.mux_state = None
+                slot.mux_spec_sha256 = None
+                slot.kv_banks_sha256 = None
                 slot.poison_reason = None  # type: ignore[attr-defined]
                 slot.session_token_ids.clear()
                 if hasattr(slot, "session_token_banks"):
