@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .batched_raw import generate_raw_tokens_batch_qwen
 from .engine import LiveQwen35Engine
 from .kv_slot import _normalize_kv_slot_id
 from .siblings import (
@@ -116,6 +117,8 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
         return generate_deflated_siblings_qwen(engine, req)
     if op == "generate_raw_tokens":
         return generate_raw_tokens_qwen(engine, req)
+    if op == "generate_raw_tokens_batch":
+        return generate_raw_tokens_batch_qwen(engine, req)
     if op == "inspect_bf16_forward":
         return inspect_bf16_forward_qwen(engine, req)
     if op == "verify_causal_fork_swap":
