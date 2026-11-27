@@ -4,9 +4,17 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[features]
+default = ["compiler-bridge"]
+compiler-bridge = ["dep:portia-compiler"]
+
+[[test]]
+name = "v2_pointer_asid_suite"
+required-features = ["compiler-bridge"]
+
 [dependencies]
 portia-core = { path = "../portia-core" }
-portia-compiler = { path = "../portia-compiler" }
+portia-compiler = { path = "../portia-compiler", optional = true }
 portia-runtime = { path = "../portia-runtime" }
 anyhow.workspace = true
 thiserror.workspace = true

@@ -16,8 +16,9 @@ use super::protocol::{
 };
 use super::StdioQwenWorkerClient;
 use crate::error::{Result, WorkerFatalError, WorkerLaunchError};
-use portia_compiler::model_identity::{inspect_cartridge, InspectedCartridge, WorkerLaunchOptions};
-use portia_compiler::wire_layer::LayerMap;
+use portia_arch::model_identity::WorkerLaunchOptions;
+use portia_arch::model_identity::{inspect_cartridge, InspectedCartridge};
+use portia_core::coords::LayerMap;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
@@ -109,7 +110,7 @@ pub(super) fn prepare_remote_safe_turn_spec(
         return Ok(());
     }
     if let Some(ref mut def) = spec.visit41_deflator {
-        portia_compiler::inkling::hydrate_visit41_wire_spec_inline(def).map_err(|e| {
+        portia_arch::inkling::hydrate_visit41_wire_spec_inline(def).map_err(|e| {
             WorkerFatalError::ProtocolMismatch(format!(
                 "remote Visit-41 deflation .safetensors hydration failed: {e}"
             ))
@@ -127,7 +128,7 @@ pub(super) fn prepare_remote_safe_deflated_intervention(
         return Ok(());
     }
     if let Some(ref mut ws) = interv.whitener_spec {
-        portia_compiler::inkling::hydrate_visit41_wire_spec_inline(ws).map_err(|e| {
+        portia_arch::inkling::hydrate_visit41_wire_spec_inline(ws).map_err(|e| {
             WorkerFatalError::ProtocolMismatch(format!(
                 "remote deflated intervention whitener_spec hydration failed: {e}"
             ))
@@ -144,7 +145,7 @@ pub(super) fn prepare_remote_safe_deflated_siblings_request(
         return Ok(());
     }
     if let Some(ref mut ws) = req.whitener_spec {
-        portia_compiler::inkling::hydrate_visit41_wire_spec_inline(ws).map_err(|e| {
+        portia_arch::inkling::hydrate_visit41_wire_spec_inline(ws).map_err(|e| {
             WorkerFatalError::ProtocolMismatch(format!(
                 "remote whitener_spec .safetensors hydration failed: {e}"
             ))
@@ -702,7 +703,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             } => Ok(PrefillOutcome {
                 token_ids,
                 captured_layers: LayerMap::new(),
-                captured_sites: portia_compiler::wire_layer::SiteMap::new(),
+                captured_sites: portia_core::coords::SiteMap::new(),
                 top_token_ids,
             }),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(

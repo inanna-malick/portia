@@ -46,8 +46,8 @@ pub fn inproc_d1_lock_table_entries_under(dir_prefix: &Path) -> usize {
     tbl.keys().filter(|k| k.starts_with(&canon_prefix)).count()
 }
 
-#[cfg(test)]
-pub(crate) fn inproc_d1_lock_table_total_entries() -> usize {
+#[doc(hidden)]
+pub fn inproc_d1_lock_table_total_entries() -> usize {
     let tbl = inproc_d1_lock_table()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);

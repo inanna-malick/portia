@@ -500,7 +500,7 @@ impl D1StatesTensors {
     }
 
     /// Read raw `BF16` tensors and `__metadata__` from an already-opened `File` handle.
-    pub(crate) fn read_from_safetensors_file(
+    pub fn read_from_safetensors_file(
         file: &File,
         path: &Path,
     ) -> Result<Self, InklingCompilerError> {
@@ -593,12 +593,12 @@ impl D1StatesTensors {
     }
 }
 
-pub(crate) type MergedOptionalBf16Rows = (Option<Vec<bf16>>, Option<Vec<bool>>);
+pub type MergedOptionalBf16Rows = (Option<Vec<bf16>>, Option<Vec<bool>>);
 
 /// Merge optional `BF16` row-major matrices (`[n, width]`) across existing and incoming anchor rows,
 /// preserving measured rows via an explicit `present` mask and zero-padding unmeasured rows (`B10`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn merge_optional_row_bf16(
+pub fn merge_optional_row_bf16(
     existing_n: usize,
     existing_vals: Option<Vec<bf16>>,
     existing_present: Option<Vec<bool>>,
@@ -754,7 +754,7 @@ fn decode_view_f64_checked(
 }
 
 /// Hydrate [`HydratedLabStatesBundle`] directly from an already-opened, SHA-256-verified `File` handle.
-pub(crate) fn hydrate_lab_states_from_open_file(
+pub fn hydrate_lab_states_from_open_file(
     file: &File,
     states_path: &Path,
 ) -> Result<HydratedLabStatesBundle, InklingCompilerError> {

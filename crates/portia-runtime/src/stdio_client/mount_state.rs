@@ -4,9 +4,7 @@
 
 use super::pipes::load_manifest_mode_grammars_and_banks;
 use crate::error::Result;
-pub use portia_compiler::model_identity::{
-    is_unpatched_base_cartridge_sentinel, RuntimeProvenance,
-};
+pub use portia_arch::model_identity::{is_unpatched_base_cartridge_sentinel, RuntimeProvenance};
 use portia_core::relay::BankResolutionPolicy;
 use portia_core::{CartridgeBank, CartridgeRequestSpec};
 use std::collections::BTreeSet;

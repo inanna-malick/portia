@@ -3,15 +3,16 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+mod inspect;
 pub mod provenance;
+pub use inspect::{inspect_cartridge, inspect_runtime_provenance, inspect_runtime_provenance_and_manifest, verify_measured_worker_hello, InspectedCartridge};
 mod shard_hash;
 
 pub use provenance::{
     canonical_family_for_model_type, compute_raw_config_and_tokenizer_digests,
-    compute_snapshot_compatibility_key, inspect_cartridge, inspect_runtime_provenance,
-    inspect_runtime_provenance_and_manifest, is_inkling2_model_type, verify_measured_worker_hello,
-    verify_capture_cartridge_runtime_compatibility, verify_provenance_records_compatible,
-    InspectedCartridge, RuntimeProvenance, SnapshotProvenanceError,
+    compute_snapshot_compatibility_key, is_inkling2_model_type, RuntimeProvenance,
+    SnapshotProvenanceError, verify_capture_cartridge_runtime_compatibility,
+    verify_provenance_records_compatible,
 };
 
 /// Canonical HuggingFace model family identifier for `Inkling-2-Mini` (`Inkling2Loop`).

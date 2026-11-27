@@ -240,15 +240,15 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
         epistemic_bridges_ok: r
             .epistemic_bridges
             .iter()
-            .all(crate::ir::EpistemicBridgeAudit::passed),
+            .all(crate::wire::audit::bridge::EpistemicBridgeAudit::passed),
         deltanet_controls_ok: r
             .deltanet_controls
             .iter()
-            .all(crate::solvers::deltanet::control::DeltaNetControlAudit::passed),
+            .all(crate::wire::audit::deltanet::DeltaNetControlAudit::passed),
         reflex_clamps_ok: r
             .reflex_clamps
             .iter()
-            .all(crate::solvers::mlp::control::ReflexClampAudit::passed),
+            .all(crate::wire::audit::reflex::ReflexClampAudit::passed),
     }
 }
 
@@ -277,11 +277,11 @@ struct WireBisimulationReceiptWire {
     #[serde(default)]
     bisimulation_holds: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    epistemic_bridges: Vec<crate::ir::EpistemicBridgeAudit>,
+    epistemic_bridges: Vec<crate::wire::audit::bridge::EpistemicBridgeAudit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    deltanet_controls: Vec<crate::solvers::deltanet::control::DeltaNetControlAudit>,
+    deltanet_controls: Vec<crate::wire::audit::deltanet::DeltaNetControlAudit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    reflex_clamps: Vec<crate::solvers::mlp::control::ReflexClampAudit>,
+    reflex_clamps: Vec<crate::wire::audit::reflex::ReflexClampAudit>,
 }
 
 impl Serialize for WireBisimulationReceipt {

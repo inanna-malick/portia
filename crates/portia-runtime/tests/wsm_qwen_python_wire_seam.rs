@@ -3,9 +3,7 @@
 //! sidecar record/restore, `generate_deflated_siblings` across `Random` / `Deflated` /
 //! `ShamDeflate` with preserved `whitener_ref`, and failed `CloneKvSlot` `dst` atomicity).
 
-use portia_compiler::model_identity::{
-    compute_snapshot_compatibility_key, WorkerLaunchOptions,
-};
+use portia_arch::model_identity::{compute_snapshot_compatibility_key, WorkerLaunchOptions};
 use portia_core::bpe::{QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END, QWEN3_IM_START};
 use portia_core::coords::{LayerIndex, LayerMap};
 use portia_core::exo::KvSlotId;
@@ -696,7 +694,7 @@ fn test_1_live_qwen3_runtime_metadata_and_measured_worker_hello_r2_19() {
         .expect("MeasuredWorkerHello::validate must succeed");
 
     let (expected_raw_cfg_sha, expected_framed_tok_sha) =
-        portia_compiler::model_identity::compute_raw_config_and_tokenizer_digests(
+        portia_arch::model_identity::compute_raw_config_and_tokenizer_digests(
             &env.checkpoint_dir,
         )
         .expect("compute_raw_config_and_tokenizer_digests");

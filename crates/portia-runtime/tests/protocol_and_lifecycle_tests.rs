@@ -4,10 +4,8 @@
 mod common;
 
 use common::{MockDomainEnv, RecordedOp, ScriptedWorker};
-use portia_compiler::model_identity::{
-    default_cartridge_filename, normalize_model_identifier, resolve_worker_python_bin,
-};
-use portia_compiler::wire_layer::LayerMap;
+use portia_arch::model_identity::{default_cartridge_filename, normalize_model_identifier, resolve_worker_python_bin};
+use portia_core::coords::LayerMap;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, LegalModeSet,
@@ -94,7 +92,7 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
             residual: Some(vec![0.25, 0.75]),
         },
     );
-    let mut sites = portia_compiler::wire_layer::SiteMap::new();
+    let mut sites = portia_core::coords::SiteMap::new();
     sites.insert(
         portia_core::LoopSiteCoord::new(LayerIndex(17), portia_core::VisitIndex(2)),
         CapturedLayerState {
@@ -769,7 +767,7 @@ fn inkling_launcher_defaults_and_site_aware_cartridge_probe_validate_cleanly() {
 
 #[test]
 fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_forked_slots() {
-    use portia_compiler::model_identity::WorkerLaunchOptions;
+    use portia_arch::model_identity::WorkerLaunchOptions;
     use portia_runtime::{
         connect_configured_http_worker, is_http_worker_url, is_remote_worker_target,
         ConfiguredWorkerClient, HttpInklingWorkerClient, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
@@ -1370,7 +1368,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
 
 mod http_cas_and_resilience_suite {
     use super::*;
-    use portia_compiler::model_identity::WorkerLaunchOptions;
+    use portia_arch::model_identity::WorkerLaunchOptions;
     use portia_core::coords::VisitStepIndex;
     use portia_core::exo::{
         ExoChannel, ExoIsaBranchSpec, ReplaySuffixSpan, Visit41DeflationWireSpec,
@@ -1982,7 +1980,7 @@ mod http_cas_and_resilience_suite {
         assert_eq!(std::fs::read(&sidecar_dest).expect("read sidecar"), sidecar_out_bytes);
 
         // A checked download remains locally recoverable when its visit order cannot be appended.
-        use portia_compiler::inkling::d1_bundle::states_io::{
+        use portia_arch::inkling::d1_bundle::states_io::{
             append_d1_states_safetensors, write_states_safetensors_atomic, D1StatesTensors,
         };
         let recovery_dir = tmp.path().join("retained");
@@ -2669,7 +2667,7 @@ mod http_cas_and_resilience_suite {
 
     #[test]
     fn episode_exec_cont_partial_eq_distinguishes_post_exec_yield_policy_and_inkling_family_fails_closed() {
-        use portia_compiler::model_identity::WorkerLaunchOptions;
+        use portia_arch::model_identity::WorkerLaunchOptions;
         use portia_core::relay::{CompletedRelayTurn, TypedTurnAction};
         use portia_core::{Mode, PostExecYieldPolicy, QwenChatMlProtocol, RouteTag};
         use portia_runtime::{

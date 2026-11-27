@@ -6,6 +6,8 @@
 
 ## Module Map
 
+- Use the SQL runtime without default features: the UI does not build FK pointer circuits or depend directly on the weight compiler.
+
 - `src/app/` (`7` files) — `iocraft` component tree & input dispatch:
   - `mod.rs`, `chrome.rs`, `workspace_view.rs` — `PortiaTuiApp`, `PortiaWorkspaceSnapshot`, header scale/cartridge badges, and two-pane layout.
   - `confirm_dock.rs`, `ask_session.rs` — `WriteSqlConfirm` (`WriteConfirmMenuChoice { Approve, Deny, Revise }`) and `ConversationalClarify` interactive docks communicating typed `SessionInterruptReply` values over `mpsc::Sender<Option<SessionInterruptReply>>`.

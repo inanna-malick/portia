@@ -3,7 +3,7 @@
 //! (`LoopSiteCoord`, `ADR-03`) with shared schema integrity validation.
 
 use crate::error::V2CompilerError;
-use crate::numerics::checkpoint::qwen_config::QWEN3_VOCAB_SIZE;
+use crate::qwen_config::QWEN3_VOCAB_SIZE;
 pub use crate::wire::layer::ManifestCoordKey;
 pub use crate::wire::{WireSoftcapSpec, WireVocabChannelPatchJson};
 use crate::wire::{
@@ -201,7 +201,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         self.verify_schema_integrity_inner(true, false)
     }
 
-    pub(crate) fn verify_schema_integrity_allowing_identity(&self) -> Result<(), V2CompilerError> {
+    pub fn verify_schema_integrity_allowing_identity(&self) -> Result<(), V2CompilerError> {
         self.verify_schema_integrity_inner(false, true)
     }
 

@@ -3,6 +3,18 @@
 
 pub mod model_witness;
 
+/// Default dynamic widened slot bank capacity.
+pub const TOTAL_RESERVED_SLOTS: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCartridgeHeader {
+    pub model_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_sha256: Option<String>,
+}
+
 pub use model_witness::{
     LayerAttentionKind, MeasuredWorkerHello, OutputHeadBinding, QueryLayout, QwenToolTokenWitness,
     RmsNormWeightConvention,

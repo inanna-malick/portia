@@ -3,7 +3,7 @@
 //! to real Python `scripts/portia_inkling_stdio_worker.py` running miniature `D = 64`, `24 -> 48`-visit
 //! `Inkling2LoopForCausalLM` + `LLMatcher` + `VisitStepSidecarBank`.
 
-use portia_compiler::model_identity::WorkerLaunchOptions;
+use portia_arch::model_identity::WorkerLaunchOptions;
 use portia_core::coords::{
     CapturedLayerState, LayerIndex, LoopSiteCoord, SiteMap, VisitIndex, VisitStepIndex,
 };

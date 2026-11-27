@@ -9,6 +9,7 @@ pub mod relational_ast;
 pub mod schema_normalizer;
 pub mod session;
 pub mod table_name;
+#[cfg(feature = "compiler-bridge")]
 pub mod v2_pointer_bridge;
 
 pub use bound_sql::{

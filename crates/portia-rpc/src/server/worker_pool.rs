@@ -7,7 +7,7 @@
 
 use crate::types::{CartridgeRequestSpec, RpcServerCliArgs, SessionId};
 use anyhow::Result;
-use portia_compiler::model_identity::{
+use portia_arch::model_identity::{
     compute_snapshot_compatibility_key, resolve_model_family, WorkerLaunchOptions,
 };
 use portia_core::provenance::{CheckpointCompatibilityKey, ComputeDtype};
@@ -35,7 +35,7 @@ fn canonicalize_cartridge_key_path_and_sha(raw: &Path) -> (String, Option<String
 
 fn canonicalize_optional_family(raw_family: &str) -> String {
     ModelFamily::parse_flexible(raw_family).map_or_else(
-        |_| portia_compiler::model_identity::normalize_model_identifier(raw_family),
+        |_| portia_arch::model_identity::normalize_model_identifier(raw_family),
         |fam| fam.canonical_id(),
     )
 }
@@ -281,7 +281,7 @@ impl WorkerPoolKey {
             Ok(ms) => Self::resolve_from_model_source(&ms, request_spec, effective_defaults),
             Err(_) => {
                 let normalized_model =
-                    portia_compiler::model_identity::normalize_model_identifier(raw_model);
+                    portia_arch::model_identity::normalize_model_identifier(raw_model);
                 let model_family = effective_defaults
                     .model_family
                     .as_deref()

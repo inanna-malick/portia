@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Canonical `.safetensors` `__metadata__["schema_version"]` shared with `bundle_io.py`.
-pub const D1_BUNDLE_SCHEMA_VERSION: &str = "portia-exo-bundle-v2.3";
+pub use portia_arch::inkling::d1_bundle::D1_BUNDLE_SCHEMA_VERSION;
 
 /// Generational seal manifest filename inside `<bundle_dir>/generations/gen_<uuid>/` (`R-8`, `[R2-15]`).
 pub const D1_GENERATION_MANIFEST_FILENAME: &str = "generation_manifest.json";

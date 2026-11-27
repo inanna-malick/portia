@@ -1,7 +1,7 @@
 //! Exhaustive `thiserror` v2 error hierarchy for `portia-runtime`.
 
 use crate::episode::SessionRunError;
-use portia_compiler::model_identity::ModelIdentityError;
+use portia_arch::model_identity::ModelIdentityError;
 use portia_core::{CoreProtocolError, Mode};
 use std::path::PathBuf;
 use std::time::Duration;

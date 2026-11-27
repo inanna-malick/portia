@@ -13,17 +13,7 @@ use faer::{Accum, Mat, Par};
 use portia_core::{CartridgeBank, LayerIndex, VisitIndex};
 use serde::{Deserialize, Serialize};
 
-/// Raised when a candidate post-sigmoid `e_score_correction_bias` (`sigma(z) + b`) cannot enter `top-k`
-/// on positive cursors (for example, pre-activation `-8.0` where `sigma(z) - 8.0 <= -7.0 < tau_8`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
-#[error("DeadlockedRouterBiasError: {reason}")]
-pub struct DeadlockedRouterBiasError {
-    pub candidate_bias: f64,
-    pub b_kth: f64,
-    pub lower_bound: f64,
-    pub upper_bound: f64,
-    pub reason: String,
-}
+pub use portia_arch::inkling::DeadlockedRouterBiasError;
 
 /// Audit receipt for a candidate post-sigmoid `e_score_correction_bias` value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

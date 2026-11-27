@@ -4,7 +4,7 @@
 use super::types::ForcedPayloadSpec;
 use crate::error::{CalibrationError, Result};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
-use portia_compiler::wire_layer::LayerMap;
+use portia_core::coords::LayerMap;
 use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, NonEmptyLiterals, PenOwner};
 

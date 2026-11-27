@@ -4,8 +4,7 @@
 //! key (`ker(W_V ∪ W_U ∪ W_{K,rot})`) and query (`ker(W_V ∪ W_U ∪ mean(W_{Q,gate}) ∪ W_{Q,rot})`)
 //! nullspace guarantees.
 
-pub mod ops;
-pub mod types;
+pub use portia_arch::wire::audit::{axes as types, ops};
 
 
 pub use self::types::{EpistemicAxis, EpistemicProjection, EpistemicWeights};
