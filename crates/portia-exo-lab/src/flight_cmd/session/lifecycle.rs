@@ -1,0 +1,530 @@
+use super::*;
+
+/// In-memory surgical `FlightSession` controller parameterized over any [`GuestExecPort`],
+/// persisting `<run_dir>/flight_state.json`, `turns_stream.jsonl`, `trace.sqlite`, and live `D1`
+/// `bundle/` rows on every step.
+pub struct FlightSession<P: GuestExecPort> {
+    pub state: FlightSessionState,
+    pub scheduler: ActorScheduler<P>,
+    pub trace_deck: GymTraceDeck,
+}
+
+impl<P: GuestExecPort> FlightSession<P> {
+    /// Boot a new [`FlightSession`] over `sandbox` and `worker`, writing initial `flight_state.json`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn boot<W: WorkerTransport + ?Sized>(
+        run_dir: impl Into<PathBuf>,
+        flight_id: impl Into<String>,
+        target: FlightTargetSpec,
+        goal_markdown: &str,
+        model: impl Into<String>,
+        cartridge: Option<PathBuf>,
+        skeleton_path: Option<PathBuf>,
+        effort: TmlReasoningEffort,
+        seed: Option<u64>,
+        resource_profile: RunResourceProfile,
+        keep_warm: bool,
+        worker: &mut W,
+        sandbox: JjSandbox<P>,
+        bpe_encoder: Arc<dyn PlainBpeEncoder>,
+    ) -> Result<Self, GymError> {
+        Self::boot_with_arm(
+            run_dir,
+            flight_id,
+            target,
+            goal_markdown,
+            model,
+            cartridge,
+            skeleton_path,
+            effort,
+            seed,
+            resource_profile,
+            keep_warm,
+            None,
+            worker,
+            sandbox,
+            bpe_encoder,
+        )
+        .await
+    }
+
+    /// Boot a new [`FlightSession`] with an optional explicit [`D1ExperimentArm`], enforcing
+    /// arm-cartridge consistency from Turn 0 (`B9`) so SQLite `exo_episodes.suite`, `flight_state.json`,
+    /// and `D1` `anchors.parquet` carry identical arm labels.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn boot_with_arm<W: WorkerTransport + ?Sized>(
+        run_dir: impl Into<PathBuf>,
+        flight_id: impl Into<String>,
+        target: FlightTargetSpec,
+        goal_markdown: &str,
+        model: impl Into<String>,
+        cartridge: Option<PathBuf>,
+        skeleton_path: Option<PathBuf>,
+        effort: TmlReasoningEffort,
+        seed: Option<u64>,
+        resource_profile: RunResourceProfile,
+        keep_warm: bool,
+        explicit_arm: Option<D1ExperimentArm>,
+        worker: &mut W,
+        mut sandbox: JjSandbox<P>,
+        bpe_encoder: Arc<dyn PlainBpeEncoder>,
+    ) -> Result<Self, GymError> {
+        resource_profile.validate().map_err(|e| {
+            GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                e.to_string(),
+            ))
+        })?;
+
+        let cart_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
+        if explicit_arm == Some(D1ExperimentArm::Stock)
+            && matches!(cart_spec, CartridgeRequestSpec::ExplicitFile(_))
+        {
+            return Err(GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "conflicting flight arm: `--arm stock` cannot mount an explicit file cartridge (B9)",
+            )));
+        }
+        let eff_cartridge = match (explicit_arm, &cart_spec) {
+            (Some(D1ExperimentArm::Stock), CartridgeRequestSpec::AutoDefaultForModel) => {
+                Some(PathBuf::from("none"))
+            }
+            _ => cartridge,
+        };
+        let resolved_arm = explicit_arm.unwrap_or(
+            match CartridgeRequestSpec::from_optional_cli_path(eff_cartridge.as_deref()) {
+                CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase => {
+                    D1ExperimentArm::Stock
+                }
+                CartridgeRequestSpec::ExplicitFile(_) => D1ExperimentArm::Patch,
+            },
+        );
+
+        let run_dir_buf = run_dir.into();
+        std::fs::create_dir_all(&run_dir_buf)?;
+        std::fs::create_dir_all(run_dir_buf.join("bundle"))?;
+
+        sandbox.set_configured_verification_argv(target.verification_argv());
+        let fid = flight_id.into();
+        let kv_prefix = SweepLeaseId::from_seed_or_random(None).flight_slot_prefix();
+        let max_turns = resource_profile.breakpoints.catastrophe_max_turns.max(1);
+        let sched_cfg = ActorSchedulerConfig {
+            max_total_turns: max_turns,
+            kv_slot_prefix: Some(kv_prefix.clone()),
+            capture_bundle_dir: Some(run_dir_buf.join("bundle")),
+            capture_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
+            ..ActorSchedulerConfig::from_resource_profile(resource_profile.clone())
+        };
+
+        let eff_seed = seed.unwrap_or(DEFAULT_VAULT_SPLIT_SEED);
+        let turns_path = run_dir_buf.join("turns_stream.jsonl");
+        let sqlite_path = run_dir_buf.join("trace.sqlite");
+        let trace_deck = GymTraceDeck::open(Some(&turns_path), Some(&sqlite_path)).await?;
+        let model_str = model.into();
+        let started_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+
+        trace_deck
+            .begin_episode(&ExoEpisodeRow {
+                episode_id: fid.clone(),
+                task_id: target.task_id().to_string(),
+                model: model_str.clone(),
+                suite: resolved_arm.as_str().to_string(),
+                base_git_rev: sandbox.base_git_rev().to_string(),
+                base_seed: eff_seed,
+                started_unix_ms,
+                turns_executed: 0,
+                final_posture: None,
+                reward: None,
+                verdict: None,
+            })
+            .await?;
+
+        let scheduler = ActorScheduler::boot_root(
+            worker,
+            sandbox,
+            goal_markdown,
+            effort,
+            sched_cfg,
+            eff_seed,
+            bpe_encoder,
+        )
+        .await?
+        .with_deflation_vault_dir(&run_dir_buf);
+
+        let init_receipt = scheduler.run_receipt()?;
+        let persisted_root_state = scheduler
+            .node(&ActorNodeId::root())
+            .map(|n| n.episode.clone());
+        let persisted_scheduler_state = Some(scheduler.export_persisted_state());
+        let persisted_jj_checkpoints = scheduler.sandbox().checkpoints().clone();
+
+        let state = FlightSessionState {
+            schema_version: FLIGHT_SESSION_SCHEMA_VERSION.to_string(),
+            flight_id: fid,
+            run_dir: run_dir_buf,
+            status: FlightStatusKind::Paused,
+            last_pause_reason: None,
+            model: model_str,
+            arm: resolved_arm,
+            cartridge: eff_cartridge,
+            skeleton_path,
+            worker_url: None,
+            worker_cmd: None,
+            tokenizer_json: None,
+            effort,
+            seed: eff_seed,
+            max_turns,
+            kv_slot_prefix: kv_prefix,
+            keep_warm,
+            resource_profile,
+            target,
+            root_epistemic: init_receipt.final_root_epistemic,
+            root_context_tree: init_receipt.final_root_context_tree,
+            persisted_root_state,
+            persisted_scheduler_state,
+            persisted_jj_checkpoints,
+            turn_records: Vec::new(),
+            turn_checkpoints: Vec::new(),
+            branches: Vec::new(),
+            pending_operator_directive: None,
+        };
+        state.save_atomic()?;
+
+        Ok(Self {
+            state,
+            scheduler,
+            trace_deck,
+        })
+    }
+
+    /// Rehydrate a [`FlightSession`] from persisted [`FlightSessionState`] via
+    /// [`JjSandbox::restore_checkpoints`] + [`ActorScheduler::resume_persisted_root`].
+    pub async fn resume<W: WorkerTransport + ?Sized>(
+        mut state: FlightSessionState,
+        mut sandbox: JjSandbox<P>,
+        worker: &mut W,
+        bpe_encoder: Arc<dyn PlainBpeEncoder>,
+        warm_kv_already_live: bool,
+    ) -> Result<Self, GymError> {
+        state.resource_profile.validate().map_err(|e| {
+            GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                e.to_string(),
+            ))
+        })?;
+        std::fs::create_dir_all(&state.run_dir)?;
+        std::fs::create_dir_all(state.bundle_dir())?;
+
+        sandbox.set_configured_verification_argv(state.target.verification_argv());
+        sandbox.restore_checkpoints(state.persisted_jj_checkpoints.clone());
+
+        let mut ep_state = state.persisted_root_state.clone().unwrap_or_else(|| {
+            let mut s = ExoEpisodeState::new(
+                state.root_epistemic.clone(),
+                state.root_context_tree.clone(),
+            );
+            s.effort = state.effort;
+            s.apply_resource_profile(&state.resource_profile);
+            s
+        });
+        ep_state.effort = state.effort;
+        ep_state.apply_resource_profile(&state.resource_profile);
+
+        // B7: Establish & cryptographically verify the live warm prefix BEFORE appending any
+        // pending operator `--directive` so a missing or shortened `root_slot` (e.g. after a
+        // historical `flight deflate`) never skips prior tokens or double-applies the directive!
+        let root_slot = state.root_kv_slot();
+        let mut slot_is_warm = warm_kv_already_live;
+        if slot_is_warm {
+            worker.select_kv_slot(root_slot.as_str());
+            let pre_dir_toks = flatten_token_tape(&ep_state.context_tree).total_tokens;
+            let raw_pre_dir_sha =
+                portia_exo::compute_token_tape_prefix_sha256(&ep_state.context_tree, pre_dir_toks);
+            if let Some(post_snap) = state
+                .turn_checkpoints
+                .iter()
+                .rev()
+                .find(|c| c.actor_id == "root")
+                .and_then(|c| c.post_turn_snapshot_id.clone())
+            {
+                match worker.replay_from_snapshot_with_sha(
+                    post_snap,
+                    pre_dir_toks,
+                    Some(raw_pre_dir_sha),
+                    Vec::new(),
+                    None,
+                ) {
+                    Ok(_) => {}
+                    Err(err)
+                        if err.downcast_ref::<WorkerFatalError>().is_some_and(|wfe| {
+                            matches!(wfe, WorkerFatalError::UnsupportedSpanRpc { .. })
+                        }) => {}
+                    Err(_) => {
+                        slot_is_warm = false;
+                    }
+                }
+            }
+            if slot_is_warm {
+                let expected_resolved_sha = portia_exo::compute_resolved_token_tape_prefix_sha256(
+                    &ep_state.context_tree,
+                    &worker.bank_resolution_policy(),
+                    pre_dir_toks,
+                );
+                match worker.clone_kv_slot_with_role(
+                    root_slot.as_str(),
+                    root_slot.as_str(),
+                    None,
+                    Vec::new(),
+                ) {
+                    Ok(probe)
+                        if probe.existed
+                            && probe.seq_len == pre_dir_toks
+                            && probe.prefix_sha256.as_deref()
+                                == Some(expected_resolved_sha.as_str()) => {}
+                    Ok(_) | Err(_) => {
+                        slot_is_warm = false;
+                    }
+                }
+            }
+        }
+
+        // Inject optional operator `--directive` ONCE as a clean `<|message_user|>` `ContextNode::UserGoal`
+        // (`0` synthetic `## Prior Flight Turns` prompt stuffing! `ActorScheduler::resume_persisted_*`
+        // prefills the tail span once when `slot_is_warm`, or cold-replays the full tree once otherwise):
+        if let Some(raw_directive) = state.pending_operator_directive.take() {
+            let cleaned = normalize_exo_wire_body(raw_directive.trim());
+            if !cleaned.is_empty() {
+                let dir_bpe = bpe_encoder.encode_plain(&cleaned).map_err(|e| {
+                    GymError::ExoHarness(portia_exo::HarnessInternalError::Tokenizer {
+                        detail: e.to_string(),
+                    })
+                })?;
+                let dir_tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::User, &dir_bpe);
+                let dir_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
+                let goal_node = RoseTree {
+                    label: ContextNode::UserGoal {
+                        wire_text: cleaned,
+                        tokens: dir_tokens.clone(),
+                        bank: dir_bank,
+                        post_goal_snapshot: None,
+                    },
+                    children: Vec::new(),
+                };
+                ep_state.context_tree.children.push(goal_node.clone());
+                if let Some(ref mut ps) = state.persisted_scheduler_state {
+                    let root_id = ps.root_id.clone();
+                    if let Some(root_pn) = ps.nodes.get_mut(&root_id) {
+                        root_pn
+                            .episode
+                            .context_tree
+                            .children
+                            .push(goal_node.clone());
+                        let has_turn_exec = root_pn
+                            .replay_tape
+                            .0
+                            .iter()
+                            .any(|e| matches!(e, RecordedEffectReply::ExecAction(_)));
+                        if !has_turn_exec {
+                            ps.initial_root_episode_state
+                                .context_tree
+                                .children
+                                .push(goal_node);
+                            if let Some(RecordedEffectReply::Prefill(first_pf)) =
+                                root_pn.replay_tape.0.first_mut()
+                            {
+                                first_pf.token_ids.extend_from_slice(dir_tokens.as_slice());
+                            } else {
+                                root_pn.replay_tape.0.push(RecordedEffectReply::Prefill(
+                                    PrefillReply {
+                                        token_ids: dir_tokens.as_slice().to_vec(),
+                                        ..PrefillReply::default()
+                                    },
+                                ));
+                            }
+                        } else {
+                            if let Some(last_exec) = root_pn
+                                .replay_tape
+                                .0
+                                .iter_mut()
+                                .rev()
+                                .find_map(|e| match e {
+                                    RecordedEffectReply::ExecAction(ex) => Some(ex),
+                                    _ => None,
+                                })
+                            {
+                                last_exec.env_state.context_tree.children.push(goal_node);
+                            }
+                            if let Some(RecordedEffectReply::Prefill(tail_pf)) =
+                                root_pn.replay_tape.0.last_mut()
+                            {
+                                tail_pf.token_ids.extend_from_slice(dir_tokens.as_slice());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let ceiling = state.max_turns.min(
+            state
+                .resource_profile
+                .breakpoints
+                .catastrophe_max_turns
+                .max(1),
+        );
+        let sched_cfg = ActorSchedulerConfig {
+            max_total_turns: ceiling,
+            kv_slot_prefix: Some(state.kv_slot_prefix.clone()),
+            capture_bundle_dir: Some(state.bundle_dir()),
+            capture_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
+            ..ActorSchedulerConfig::from_resource_profile(state.resource_profile.clone())
+        };
+        let prior_turns_executed = u32::try_from(state.turn_records.len()).unwrap_or(u32::MAX);
+
+        let turns_jl = state.turns_jsonl_path();
+        let sqlite_db = state.sqlite_db_path();
+        let trace_deck = GymTraceDeck::open(Some(&turns_jl), Some(&sqlite_db)).await?;
+        let started_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+        trace_deck
+            .begin_episode(&ExoEpisodeRow {
+                episode_id: state.flight_id.clone(),
+                task_id: state.target.task_id().to_string(),
+                model: state.model.clone(),
+                suite: state.arm.as_str().to_string(),
+                base_git_rev: state.target.base_git_rev().to_string(),
+                base_seed: state.seed,
+                started_unix_ms,
+                turns_executed: prior_turns_executed,
+                final_posture: None,
+                reward: None,
+                verdict: None,
+            })
+            .await?;
+
+        let scheduler = if let Some(mut persisted_tree) = state.persisted_scheduler_state.take() {
+            persisted_tree.total_turns_executed = persisted_tree
+                .total_turns_executed
+                .max(prior_turns_executed);
+            if let Some(root_pn) = persisted_tree.nodes.get_mut(&persisted_tree.root_id) {
+                root_pn.episode.effort = state.effort;
+            }
+            ActorScheduler::resume_persisted_tree(
+                worker,
+                sandbox,
+                persisted_tree,
+                sched_cfg,
+                state.seed,
+                bpe_encoder,
+                slot_is_warm,
+            )
+            .await?
+            .with_deflation_vault_dir(&state.run_dir)
+        } else {
+            ActorScheduler::resume_persisted_root(
+                worker,
+                sandbox,
+                ep_state,
+                prior_turns_executed,
+                sched_cfg,
+                state.seed,
+                bpe_encoder,
+                slot_is_warm,
+            )
+            .await?
+            .with_deflation_vault_dir(&state.run_dir)
+        };
+
+        if let Some(root_node) = scheduler.node(&ActorNodeId::root()) {
+            state.root_epistemic = root_node.episode.epistemic.clone();
+            state.root_context_tree = root_node.episode.context_tree.clone();
+            state.persisted_root_state = Some(root_node.episode.clone());
+        }
+        state.persisted_scheduler_state = Some(scheduler.export_persisted_state());
+        state.persisted_jj_checkpoints = scheduler.sandbox().checkpoints().clone();
+        state.status = FlightStatusKind::Paused;
+        state.save_atomic()?;
+
+        Ok(Self {
+            state,
+            scheduler,
+            trace_deck,
+        })
+    }
+
+    /// Advance the flight until a [`FlightBreakpointPolicy`] trigger fires, `step_limit` turns
+    /// execute, or the root actor finishes.
+    pub async fn step_until_pause<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        step_limit: Option<u32>,
+    ) -> Result<FlightPauseReason, GymError> {
+        self.state.status = FlightStatusKind::Running;
+        let bundle_dir = self.state.bundle_dir();
+        let task_id = self.state.target.task_id().to_string();
+        let prev_sched_turns = self.scheduler.turn_records().len();
+        let pre_scheduler_history_len = self
+            .state
+            .turn_records
+            .len()
+            .saturating_sub(prev_sched_turns);
+        let prior_history: Vec<ActorTurnStreamRecord> =
+            self.state.turn_records[..pre_scheduler_history_len].to_vec();
+
+        let slice = step_scheduler_with_flight_policy_and_history(
+            &mut self.scheduler,
+            worker,
+            &self.state.flight_id,
+            &task_id,
+            self.state.arm,
+            &self.state.resource_profile.breakpoints,
+            step_limit,
+            None,
+            Some(&self.trace_deck),
+            Some(&bundle_dir),
+            &prior_history,
+        )
+        .await?;
+
+        if slice.receipt.turn_records.len() > prev_sched_turns {
+            self.state
+                .turn_records
+                .extend_from_slice(&slice.receipt.turn_records[prev_sched_turns..]);
+        }
+        self.state
+            .turn_checkpoints
+            .extend(slice.newly_recorded_checkpoints);
+        self.state.root_epistemic = slice.receipt.final_root_epistemic;
+        self.state.root_context_tree = slice.receipt.final_root_context_tree;
+        self.state.persisted_root_state = self
+            .scheduler
+            .node(&ActorNodeId::root())
+            .map(|n| n.episode.clone());
+        self.state.persisted_scheduler_state = Some(self.scheduler.export_persisted_state());
+        self.state.persisted_jj_checkpoints = self.scheduler.sandbox().checkpoints().clone();
+        self.state.last_pause_reason = Some(slice.pause_reason.clone());
+        self.state.status = if self.scheduler.is_root_terminal() && !self.state.keep_warm {
+            FlightStatusKind::Stopped
+        } else {
+            FlightStatusKind::Paused
+        };
+        self.state.save_atomic()?;
+        Ok(slice.pause_reason)
+    }
+}
+
+/// Parse a CLI `--profile` name (`h200`, `a100`, `workstation`, `test`) into [`HardwareProfilePreset`].
+pub fn parse_hardware_profile_preset(raw: &str) -> Result<HardwareProfilePreset, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "h200" | "h200_sxm_141gb" | "h200-141gb" => Ok(HardwareProfilePreset::H200Sxm141Gb),
+        "a100" | "a100_sxm_80gb" | "a100-80gb" => Ok(HardwareProfilePreset::A100Sxm80Gb),
+        "workstation" | "workstation_24gb" | "24gb" => Ok(HardwareProfilePreset::Workstation24Gb),
+        "test" | "deterministic_test" | "ci" => Ok(HardwareProfilePreset::DeterministicTest),
+        other => Err(format!(
+            "unsupported hardware profile {other:?}; expected h200|a100|workstation|test"
+        )),
+    }
+}

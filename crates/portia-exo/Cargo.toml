@@ -11,6 +11,7 @@ default = []
 proptest-support = ["dep:proptest", "portia-core/proptest-support"]
 
 [dependencies]
+portia-arch = { path = "../portia-arch" }
 portia-sandbox = { path = "../portia-sandbox" }
 hex.workspace = true
 portia-core = { path = "../portia-core" }

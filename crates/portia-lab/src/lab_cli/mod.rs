@@ -1,12 +1,10 @@
 //! `portia-lab` CLI command definition and execution (`nursery`, `gym`, `flight`, and `trace`).
 
-pub mod flight_cli;
-pub mod gym_cli;
+pub use portia_exo_lab::lab_cli::{flight_cli, gym_cli, trace_cli};
+pub use portia_wsm::wsm_cli;
 mod runner;
 #[cfg(test)]
 mod tests;
-pub mod trace_cli;
-pub mod wsm_cli;
 
 pub use self::flight_cli::{execute_flight_subcommand, FlightSubcommand};
 pub use self::wsm_cli::{execute_wsm_subcommand, WsmSubcommand};

@@ -17,6 +17,8 @@ members = [
     "crates/portia-tui",
     "crates/portia-cli",
     "crates/portia-lab",
+    "crates/portia-exo-lab",
+    "crates/portia-wsm",
     "crates/safetensors-surgeon",
     "crates/lark-bpe-proptest",
 ]

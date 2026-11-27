@@ -1,0 +1,13 @@
+# portia-exo-lab — DeepSWE, flight sessions and trace inspection
+
+This library implements the `gym`, `flight` and `trace` commands exposed by `portia-lab`. Keep top-level CLI parsing and nursery dispatch in `portia-lab`. Read `docs/EXO_ARCHITECTURE_DECISIONS.md` before changing VM or episode behavior.
+
+- `src/gym_cmd/`: manifests, frozen vault partitions, finalization, forensics and separate verifier containers. Do not expose held-out verifier assets to the agent.
+- `gym_cmd/execution/`: static tool validation/staging, actor episodes, task/container lifecycle and parallel sweeps.
+- `gym_cmd/trace_deck/`: SQLite episode store, first-unforced loci, sibling receipts/mining, D1 bundles and phenomenon vault publication.
+- `src/flight_cmd/session/`: persisted state, session boot/resume and scheduler stepping. `actions/` implements status cards, fork, deflation, X-ray and shutdown. Keep RAII cleanup intact; never remove Docker images.
+- `src/lab_cli/`: flight commands, fault-isolated gym ledgers/resume, trace queries, attempt selection and Jujutsu replay/bisect.
+- `src/worker_pool.rs`: one shared lab runtime and worker pool, also used by the nursery.
+- `tests/`: gym verification, partition/trace properties, flight microscope and non-Nix Docker end-to-end tests. Router parsing checks exercise the real `portia-lab` facade.
+
+In `nix-shell`, run `CARGO_BUILD_JOBS=2 cargo test -p portia-exo-lab`. The Docker trajectory requires its DeepSWE image; compilation alone is not a live result.

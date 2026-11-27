@@ -1422,3 +1422,20 @@ fn nursery_and_gym_command_modes_reject_conflicting_cli_flags_fail_closed() {
         ValidatedCalibrationPayload::VoidSql
     );
 }
+
+#[test]
+fn standalone_and_routed_wsm_publish_identical_command_options() {
+    use clap::CommandFactory;
+    let lab = LabCli::command();
+    let routed = lab.find_subcommand("wsm").expect("wsm router");
+    let standalone = portia_wsm::WsmCli::command();
+    let surface = |cmd: &clap::Command| cmd.get_subcommands().map(|sub| {
+        (sub.get_name().to_owned(), sub.get_arguments().map(|arg| (
+            arg.get_id().to_string(), arg.get_long().map(str::to_owned), arg.is_required_set(),
+            arg.get_default_values().to_vec(),
+        )).collect::<Vec<_>>())
+    }).collect::<Vec<_>>();
+    assert_eq!(surface(routed), surface(&standalone));
+    let command = LabCli::try_parse_from(["portia-lab", "wsm", "cue-falsifier", "--help"]).unwrap_err();
+    assert_eq!(command.kind(), clap::error::ErrorKind::DisplayHelp);
+}

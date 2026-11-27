@@ -5,46 +5,26 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
-arrow-array.workspace = true
-arrow-schema.workspace = true
-bytes.workspace = true
-flate2.workspace = true
-gix.workspace = true
-half.workspace = true
-hex.workspace = true
-ignore.workspace = true
-jj-lib.workspace = true
-nix.workspace = true
-parquet.workspace = true
-pollster.workspace = true
-portia-exo = { path = "../portia-exo" }
-portia-rust-ast = { path = "../portia-rust-ast" }
-safetensors.workspace = true
-scopeguard.workspace = true
-sha2.workspace = true
-shell-words = "1.1"
-similar.workspace = true
-tar.workspace = true
-uuid.workspace = true
-walkdir.workspace = true
-lark-bpe-proptest = { path = "../lark-bpe-proptest" }
-portia-core = { path = "../portia-core" }
-portia-compiler = { path = "../portia-compiler" }
-portia-nursery = { path = "../portia-nursery" }
-portia-sql = { path = "../portia-sql" }
-portia-runtime = { path = "../portia-runtime" }
 anyhow.workspace = true
-thiserror.workspace = true
+clap.workspace = true
+futures.workspace = true
+half.workspace = true
+lark-bpe-proptest = { path = "../lark-bpe-proptest" }
+portia-compiler = { path = "../portia-compiler" }
+portia-core = { path = "../portia-core" }
+portia-exo = { path = "../portia-exo" }
+portia-exo-lab = { path = "../portia-exo-lab" }
+portia-nursery = { path = "../portia-nursery" }
+portia-runtime = { path = "../portia-runtime" }
+portia-rust-ast = { path = "../portia-rust-ast" }
+portia-sql = { path = "../portia-sql" }
+portia-wsm = { path = "../portia-wsm" }
+proptest.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-clap.workspace = true
-sqlx.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
-toml.workspace = true
-futures.workspace = true
-reqwest.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true

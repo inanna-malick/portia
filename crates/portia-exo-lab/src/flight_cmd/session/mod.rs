@@ -1,0 +1,370 @@
+//! Stateful `FlightSession` state machine (`<run_dir>/flight_state.json`), disarmable RAII
+//! [`ContainerDropGuard`], and shared turn-stepping / warm-resume loops backing both
+//! `portia-lab flight` and `portia-lab gym` (`SingleTree`).
+
+use super::breakpoints::{evaluate_turn_breakpoint, FlightPauseReason};
+use crate::gym_cmd::{
+    write_episode_anchors_parquet, DeepSweTaskSpec, ExoEpisodeRow, GymError, GymTraceDeck,
+    SweepLeaseId, DEFAULT_VAULT_SPLIT_SEED,
+};
+use crate::lab_cli::write_json_atomic_persist;
+use portia_core::coords::{ContainerId, GitCommitSha, GlobalStep, JjOpId};
+use portia_core::exo::{
+    CartridgeRequestSpec, D1ExperimentArm, ExoAnchorKind, ExoChannel, ExoRoleEnvelope,
+    FlightBreakpointPolicy, FramedWireTokens, HardwareProfilePreset, KvSlotId, RunResourceProfile,
+    SnapshotId, TmlReasoningEffort, WorkerEndpointSpec,
+};
+use portia_core::hylo::RoseTree;
+use portia_core::machine::PrefillReply;
+use portia_core::{
+    CartridgeBank, CoreProtocolError, EpisodeObservation, KvPrefillDisposition, PenOwner,
+    PrefillSegmentKind,
+};
+use portia_exo::sandbox::SealedCheckpoint;
+use portia_exo::scheduler::{
+    ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord,
+    PersistedSchedulerState, SchedulerRunReceipt,
+};
+use portia_exo::{
+    advance, flatten_token_tape, normalize_exo_wire_body, outcome_to_transition_event, ContextNode,
+    ContextTree, ExoEpisodeState, ExoEpistemicState, ExoRoleStance, ExoToolCall, GuestExecPort,
+    JjSandbox, PlainBpeEncoder, TurnId,
+};
+use portia_runtime::{RecordedEffectReply, WorkerFatalError, WorkerTransport};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const FLIGHT_SESSION_SCHEMA_VERSION: &str = "portia-flight-session-v1";
+
+/// Disarmable RAII Docker container (+ optional temporary fork image) teardown guard (`docker rm -f -v`).
+///
+/// Ensures boot, pre-init, guest-connect, or step errors never leak running containers.
+#[derive(Debug)]
+pub struct ContainerDropGuard {
+    container_id: Option<ContainerId>,
+    ephemeral_image: Option<String>,
+}
+
+impl ContainerDropGuard {
+    #[must_use]
+    pub fn new(container_id: ContainerId) -> Self {
+        Self {
+            container_id: Some(container_id),
+            ephemeral_image: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_ephemeral_image(mut self, image_id: impl Into<String>) -> Self {
+        let trimmed = image_id.into();
+        if !trimmed.trim().is_empty() {
+            self.ephemeral_image = Some(trimmed);
+        }
+        self
+    }
+
+    /// Disarm teardown once `flight_state.json` has taken durable ownership of the container.
+    pub fn disarm(&mut self) {
+        self.container_id = None;
+        self.ephemeral_image = None;
+    }
+
+    /// Explicitly tear down the guarded container (and optional temporary fork image) asynchronously.
+    pub async fn teardown_now(mut self) {
+        if let Some(cid) = self.container_id.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(20),
+                tokio::process::Command::new("docker")
+                    .args(["rm", "-f", "-v", cid.as_str()])
+                    .kill_on_drop(true)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
+        if let Some(img) = self.ephemeral_image.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(20),
+                tokio::process::Command::new("docker")
+                    .args(["image", "rm", "-f", img.trim()])
+                    .kill_on_drop(true)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
+    }
+}
+
+impl Drop for ContainerDropGuard {
+    fn drop(&mut self) {
+        let cid_opt = self.container_id.take();
+        let img_opt = self.ephemeral_image.take();
+        if cid_opt.is_none() && img_opt.is_none() {
+            return;
+        }
+        let handle = std::thread::spawn(move || {
+            if let Some(cid) = cid_opt {
+                let _ = std::process::Command::new("docker")
+                    .args(["rm", "-f", "-v", cid.as_str()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            if let Some(img) = img_opt {
+                let _ = std::process::Command::new("docker")
+                    .args(["image", "rm", "-f", img.trim()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        });
+        let _ = handle.join();
+    }
+}
+
+/// Lifecycle status of a persisted [`FlightSessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlightStatusKind {
+    Running,
+    Paused,
+    Stopped,
+}
+
+/// Workspace backend backing a [`FlightSessionState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "target_kind", rename_all = "snake_case")]
+pub enum FlightTargetSpec {
+    LocalWorkspace {
+        workspace_root: PathBuf,
+        prompt: String,
+        base_git_rev: GitCommitSha,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test_cmd: Option<String>,
+    },
+    DeepSweContainer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest_json: Option<PathBuf>,
+        task: DeepSweTaskSpec,
+        container_id: ContainerId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deepswe_tasks_dir: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test_cmd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ephemeral_fork_image: Option<String>,
+    },
+}
+
+impl FlightTargetSpec {
+    #[must_use]
+    pub fn task_id(&self) -> &str {
+        match self {
+            Self::LocalWorkspace { workspace_root, .. } => workspace_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("local-flight"),
+            Self::DeepSweContainer { task, .. } => &task.task_id,
+        }
+    }
+
+    #[must_use]
+    pub fn base_git_rev(&self) -> &str {
+        match self {
+            Self::LocalWorkspace { base_git_rev, .. } => base_git_rev.as_str(),
+            Self::DeepSweContainer { task, .. } => task.base_git_rev.as_deref().unwrap_or(""),
+        }
+    }
+
+    /// A simple host-configured invocation may also be used verbatim as a Commit check.
+    /// Compound shell scripts remain available to the separate flight verifier.
+    fn verification_argv(&self) -> Option<portia_exo::NonEmptyVec<String>> {
+        let command = self.test_cmd()?;
+        if command.contains([
+            '|', '&', ';', '<', '>', '$', '`', '\n', '*', '?', '[', ']', '(', ')', '#', '~',
+        ]) {
+            return None;
+        }
+        portia_exo::NonEmptyVec::try_new(shell_words::split(command).ok()?).ok()
+    }
+
+    #[must_use]
+    pub fn test_cmd(&self) -> Option<&str> {
+        match self {
+            Self::LocalWorkspace { test_cmd, .. } | Self::DeepSweContainer { test_cmd, .. } => {
+                test_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
+        }
+    }
+}
+
+/// Per-turn surgical rollback & coda-logit checkpoint persisted inside [`FlightSessionState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlightTurnCheckpoint {
+    pub global_step: GlobalStep,
+    pub turn_id: TurnId,
+    pub actor_id: String,
+    pub role_stance: ExoRoleStance,
+    pub channel: ExoChannel,
+    pub pre_turn_jj_op_id: JjOpId,
+    pub post_turn_jj_op_id: JjOpId,
+    pub post_turn_jj_commit_id: GitCommitSha,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_turn_snapshot_id: Option<SnapshotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_turn_snapshot_id: Option<SnapshotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_turn_episode_state: Option<ExoEpisodeState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emitted_tokens: Vec<u32>,
+}
+
+/// Non-destructive child branch spawned by `portia-lab flight fork --at <selector>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlightBranchRecord {
+    pub branch_id: String,
+    #[serde(alias = "forked_at_step")]
+    pub forked_at_turn: GlobalStep,
+    pub restored_jj_op_id: JjOpId,
+    pub child_kv_slot: String,
+    pub branch_run_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_container_id: Option<ContainerId>,
+}
+
+/// On-disk state persisted atomically to `<run_dir>/flight_state.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlightSessionState {
+    pub schema_version: String,
+    pub flight_id: String,
+    pub run_dir: PathBuf,
+    pub status: FlightStatusKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pause_reason: Option<FlightPauseReason>,
+    pub model: String,
+    #[serde(default)]
+    pub arm: D1ExperimentArm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cartridge: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skeleton_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_json: Option<PathBuf>,
+    pub effort: TmlReasoningEffort,
+    pub seed: u64,
+    pub max_turns: u32,
+    pub kv_slot_prefix: String,
+    pub keep_warm: bool,
+    pub resource_profile: RunResourceProfile,
+    pub target: FlightTargetSpec,
+    pub root_epistemic: ExoEpistemicState,
+    pub root_context_tree: ContextTree,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted_root_state: Option<ExoEpisodeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted_scheduler_state: Option<PersistedSchedulerState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub persisted_jj_checkpoints: BTreeMap<TurnId, SealedCheckpoint>,
+    #[serde(default)]
+    pub turn_records: Vec<ActorTurnStreamRecord>,
+    #[serde(default)]
+    pub turn_checkpoints: Vec<FlightTurnCheckpoint>,
+    #[serde(default)]
+    pub branches: Vec<FlightBranchRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_operator_directive: Option<String>,
+}
+
+impl FlightSessionState {
+    #[must_use]
+    pub fn state_json_path(run_dir: &Path) -> PathBuf {
+        run_dir.join("flight_state.json")
+    }
+
+    #[must_use]
+    pub fn turns_jsonl_path(&self) -> PathBuf {
+        self.run_dir.join("turns_stream.jsonl")
+    }
+
+    #[must_use]
+    pub fn sqlite_db_path(&self) -> PathBuf {
+        self.run_dir.join("trace.sqlite")
+    }
+
+    #[must_use]
+    pub fn bundle_dir(&self) -> PathBuf {
+        self.run_dir.join("bundle")
+    }
+
+    #[must_use]
+    pub fn ekg_png_path(&self) -> PathBuf {
+        self.run_dir.join("flight_ekg.png")
+    }
+
+    #[must_use]
+    pub fn xrays_dir(&self) -> PathBuf {
+        self.run_dir.join("xrays")
+    }
+
+    #[must_use]
+    pub fn model_patch_path(&self) -> PathBuf {
+        self.run_dir.join("model.patch")
+    }
+
+    #[must_use]
+    pub fn cartridge_request_spec(&self) -> CartridgeRequestSpec {
+        CartridgeRequestSpec::from_optional_cli_path(self.cartridge.as_deref())
+    }
+
+    pub fn worker_endpoint_spec(&self) -> Result<WorkerEndpointSpec, CoreProtocolError> {
+        WorkerEndpointSpec::try_from_cli(self.worker_url.as_deref(), self.worker_cmd.as_deref())
+    }
+
+    pub fn load(run_dir: &Path) -> Result<Self, GymError> {
+        let path = Self::state_json_path(run_dir);
+        let raw = std::fs::read_to_string(&path)?;
+        let mut parsed: Self = serde_json::from_str(&raw)?;
+        parsed.run_dir = run_dir.to_path_buf();
+        Ok(parsed)
+    }
+
+    pub fn save_atomic(&self) -> Result<(), GymError> {
+        std::fs::create_dir_all(&self.run_dir)?;
+        let path = Self::state_json_path(&self.run_dir);
+        write_json_atomic_persist(&path, self)
+            .map_err(|e| GymError::Io(std::io::Error::other(e.to_string())))
+    }
+
+    #[must_use]
+    pub fn root_kv_slot(&self) -> KvSlotId {
+        ActorSchedulerConfig {
+            kv_slot_prefix: Some(self.kv_slot_prefix.clone()),
+            ..ActorSchedulerConfig::default()
+        }
+        .resolve_actor_kv_slot(&ActorNodeId::root())
+    }
+}
+
+mod stepping;
+use stepping::step_scheduler_with_flight_policy_and_history;
+pub use stepping::{
+    prefill_context_tree_spans, resume_root_episode_slice, step_scheduler_with_flight_policy,
+    SteppedFlightSlice,
+};
+mod lifecycle;
+pub use lifecycle::{parse_hardware_profile_preset, FlightSession};

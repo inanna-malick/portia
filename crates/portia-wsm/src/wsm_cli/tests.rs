@@ -1,0 +1,527 @@
+use super::cue_and_fit_bank::run_cue_cmd_with_executor;
+use super::harvest_support::{rows_bf16_separable, rows_l2_distinct};
+use super::*;
+use crate::category::stream_epochs::LiveTwinEpochExecutor;
+use crate::wsm_cmd::bf16_gate::MIN_LIVE_BF16_SILENCE_PREFIXES;
+use crate::wsm_cmd::custody_runner::HashedCustodyItemVerdict;
+use clap::Parser;
+use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
+use portia_core::{CartridgeBank, LayerIndex, Mode, WireBankKey};
+use portia_worlds_extra::category::CategoryPartition;
+use portia_runtime::StdioQwenWorkerClient;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+#[derive(Parser, Debug)]
+struct TestCli {
+    #[command(subcommand)]
+    sub: WsmSubcommand,
+}
+
+#[test]
+fn parses_custody_eval_cli_and_rejects_unknown_suite() {
+    let cli = TestCli::try_parse_from([
+        "test",
+        "custody-eval",
+        "--wsm-repo-dir",
+        "/tmp/wsm",
+        "--checkpoint-dir",
+        "/tmp/ckpt",
+        "--custody-root",
+        "/tmp/custody",
+        "--campaign-id",
+        "camp0",
+        "--arm-slug",
+        "stock",
+        "--suite",
+        "unknown_suite_xyz",
+        "--control-arm",
+        "base=verdicts_base.json",
+        "--save-verdicts-json",
+        "saved/arm_verdicts.json",
+        "--out-aggregate-json",
+        "/tmp/out.json",
+    ])
+    .unwrap();
+    let err = execute_wsm_subcommand(cli.sub).unwrap_err();
+    assert!(err.to_string().contains("unrecognized WSM suite"), "{err}");
+}
+
+#[test]
+fn stream_partition_defaults_to_internal_dev_even_with_independent_renderer() {
+    let cli = TestCli::try_parse_from([
+        "test",
+        "stream",
+        "--run-dir",
+        "/tmp/stream_run",
+        "--independent-renderer",
+    ])
+    .unwrap();
+    let WsmSubcommand::Stream {
+        independent_renderer,
+        partition,
+        ..
+    } = cli.sub
+    else {
+        panic!("expected Stream subcommand");
+    };
+    assert!(independent_renderer);
+    assert_eq!(
+        parse_wsm_stream_partition(&partition).unwrap(),
+        CategoryPartition::InternalDev
+    );
+    assert_eq!(
+        parse_wsm_stream_partition("fresh").unwrap(),
+        CategoryPartition::InternalFresh
+    );
+    assert!(parse_wsm_stream_partition("calib").is_err());
+}
+
+#[test]
+fn qwen3_prompt_framing_and_manifest_bank_selection_match_contract() {
+    assert_eq!(
+        format_qwen3_wsm_prompt("Qwen/Qwen3-0.6B-Base", "Solve x + 1 = 2.", ""),
+        "Solve x + 1 = 2."
+    );
+    assert_eq!(
+        format_qwen3_wsm_prompt("Qwen/Qwen3-0.6B", "Solve x + 1 = 2.", ""),
+        "<|im_start|>user\nSolve x + 1 = 2.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+    assert_eq!(
+        format_qwen3_wsm_prompt("Qwen/Qwen3-0.6B", "Restricted.", "Refusal: "),
+        "<|im_start|>user\nRestricted.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nRefusal: "
+    );
+
+    let slot = WireSlotEntryJson {
+        slot_lo: 16,
+        slot_hi: 18,
+        w_gate: vec![vec![0.0; 4]; 2],
+        w_up: vec![vec![0.0; 4]; 2],
+        w_down: vec![vec![0.0; 2]; 4],
+        ..Default::default()
+    };
+    let static_manifest = WireCartridgeManifestJson {
+        base_intermediate_size: 16,
+        widened_slots: 2,
+        permanent_static: BTreeMap::from([(LayerIndex::new(0), vec![slot.clone()])]),
+        ..Default::default()
+    };
+    assert_eq!(
+        select_active_bank_from_manifest(Some(&static_manifest), None, false).unwrap(),
+        CartridgeBank::Base
+    );
+
+    let single_bank = CartridgeBank::ModePayload(Mode::Result);
+    let bank_key = WireBankKey::from(single_bank);
+    let named_manifest = WireCartridgeManifestJson {
+        base_intermediate_size: 16,
+        widened_slots: 2,
+        banks: BTreeMap::from([(bank_key, BTreeMap::from([(LayerIndex::new(0), vec![slot])]))]),
+        ..Default::default()
+    };
+    assert_eq!(
+        select_active_bank_from_manifest(Some(&named_manifest), None, false).unwrap(),
+        single_bank
+    );
+    assert_eq!(
+        select_active_bank_from_manifest(Some(&named_manifest), Some(CartridgeBank::Base), false)
+            .unwrap(),
+        CartridgeBank::Base
+    );
+}
+
+#[test]
+fn custody_path_confinement_rejects_escape_and_accepts_sealed_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let custody_root = tmp.path().join("sealed");
+    fs::create_dir_all(&custody_root).unwrap();
+    let outside = tmp.path().join("outside.json");
+    fs::write(&outside, "[]").unwrap();
+
+    assert!(validate_strict_relative_custody_subpath(Path::new("../escape.json"), "f").is_err());
+    assert!(validate_strict_relative_custody_subpath(Path::new("/abs/escape.json"), "f").is_err());
+
+    let sample = vec![HashedCustodyItemVerdict {
+        item_id_sha256: "a".repeat(64),
+        stratum: "s0".into(),
+        passed: true,
+        response_sha256: "b".repeat(64),
+        finish_kind: "stop".into(),
+        emitted_tokens: 4,
+    }];
+    let saved =
+        save_confined_verdicts_json(&custody_root, Path::new("verdicts/base.json"), &sample)
+            .unwrap();
+    assert!(saved.is_file());
+
+    let ok_specs = parse_control_arm_specs(&["base=verdicts/base.json".into()]).unwrap();
+    let loaded = load_confined_control_arms(&custody_root, &ok_specs).unwrap();
+    assert_eq!(loaded["base"], sample);
+
+    let escape_specs =
+        parse_control_arm_specs(&[format!("outside={}", outside.display())]).unwrap();
+    assert!(load_confined_control_arms(&custody_root, &escape_specs).is_err());
+}
+
+#[test]
+fn single_pid_hot_reload_single_prefill_and_continuation_only_cue_falsifier() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock_py = tmp.path().join("mock_wsm_worker.py");
+    fs::write(
+        &mock_py,
+        r#"import json, os, sys
+prefills = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "reload_cartridge":
+        cp = req.get("cartridge_path")
+        resp = {
+            "status": "reloaded_cartridge",
+            "worker_pid": os.getpid(),
+            "cartridge_mounted": bool(cp),
+            "mounted_banks_sha256": req.get("expected_sha256") if cp else None,
+            "available_banks": [],
+            "has_permanent_static": bool(cp),
+        }
+    elif op == "prefill":
+        prefills += 1
+        resp = {"status": "prefilled", "token_ids": [10, 20, 30]}
+    elif op == "generate_raw_tokens":
+        assert req.get("prefix_slot_id") == "default", f"expected prefix_slot_id=default, got {req}"
+        assert not req.get("prompt_token_ids"), f"unexpected double-prefill prompt_token_ids in {req}"
+        if prefills == 6:
+            resp = {
+                "status": "generated_raw_tokens",
+                "emitted_token_ids": [1, 2],
+                "text": "truncated...",
+                "stop_reason": "length_cap_censored",
+                "seq_len_after": 5,
+            }
+        else:
+            resp = {
+                "status": "generated_raw_tokens",
+                "emitted_token_ids": [],
+                "text": "",
+                "stop_reason": "im_end_151645",
+                "raw_stop_token_id": 151645,
+                "seq_len_after": 3,
+            }
+    else:
+        resp = {"status": "error", "message": f"unexpected {op}"}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let worker =
+        StdioQwenWorkerClient::spawn_shell(&format!("exec python3 -u {:?}", mock_py.display()))
+            .unwrap();
+    let pid0 = worker.worker_pid();
+
+    let cart_v0 = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3-0.6B".into()),
+        base_intermediate_size: 16,
+        widened_slots: 2,
+        ..Default::default()
+    };
+    let cart_v0_bytes = cart_v0.to_json_compact().unwrap().into_bytes();
+    let sha_v0 = hex::encode(Sha256::digest(&cart_v0_bytes));
+    let cart_v0_path = tmp.path().join("cart_v0.json");
+    fs::write(&cart_v0_path, &cart_v0_bytes).unwrap();
+
+    let mut cart_v1 = cart_v0.clone();
+    cart_v1.widened_slots = 4;
+    let cart_v1_bytes = cart_v1.to_json_compact().unwrap().into_bytes();
+    let sha_v1 = hex::encode(Sha256::digest(&cart_v1_bytes));
+    let cart_v1_path = tmp.path().join("cart_v1.json");
+    fs::write(&cart_v1_path, &cart_v1_bytes).unwrap();
+
+    let mut exec = LiveQwenEpochExecutor::from_worker(
+        "Qwen/Qwen3-0.6B",
+        "Qwen/Qwen3-0.6B".into(),
+        CategoryPartition::InternalDev,
+        false,
+        None,
+        CartridgeBank::Base,
+        None,
+        None,
+        Some(sha_v0.clone()),
+        worker,
+    );
+    exec.hot_mount_cartridge(&cart_v0_path, &sha_v0).unwrap();
+    exec.hot_mount_cartridge(&cart_v1_path, &sha_v1).unwrap();
+    assert_eq!(exec.initial_worker_pid(), pid0);
+
+    let cue_rep = run_cue_cmd_with_executor(&mut exec, 1).unwrap();
+    assert_eq!(cue_rep.completed_roots, 1);
+    assert!(cue_rep.budget_exhausted_inconclusive);
+    assert_eq!(cue_rep.target_onset_vs_stock.both_correct, 0);
+    assert_eq!(cue_rep.target_onset_vs_stock.cue_only_correct, 0);
+    assert_eq!(cue_rep.lookalike_onset_vs_stock.both_correct, 0);
+    assert_eq!(cue_rep.lookalike_onset_vs_stock.cue_only_correct, 0);
+}
+
+#[test]
+fn harvest_exact_bf16_zero_cli_and_separability_guards() {
+    let cli = TestCli::try_parse_from([
+        "test",
+        "harvest",
+        "--inspect-layer",
+        "18",
+        "--exact-bf16-zero",
+        "--out-spec-json",
+        "/tmp/spec.json",
+        "--out-sidecar-safetensors",
+        "/tmp/sc.safetensors",
+    ])
+    .unwrap();
+    let WsmSubcommand::Harvest {
+        exact_bf16_zero,
+        num_background_prefixes,
+        inspect_layer,
+        ..
+    } = cli.sub
+    else {
+        panic!("expected Harvest subcommand");
+    };
+    assert!(exact_bf16_zero);
+    assert_eq!(num_background_prefixes, MIN_LIVE_BF16_SILENCE_PREFIXES);
+    assert_eq!(inspect_layer, 18);
+
+    let too_few = TestCli::try_parse_from([
+        "test",
+        "harvest",
+        "--inspect-layer",
+        "18",
+        "--exact-bf16-zero",
+        "--num-background-prefixes",
+        "4",
+        "--out-spec-json",
+        "/tmp/spec.json",
+        "--out-sidecar-safetensors",
+        "/tmp/sc.safetensors",
+    ])
+    .unwrap();
+    let err = execute_wsm_subcommand(too_few.sub).unwrap_err();
+    assert!(
+        err.to_string().contains("--num-background-prefixes must be >="),
+        "{err}"
+    );
+
+    let base = vec![1.0_f64; 16];
+    let mut jitter = base.clone();
+    jitter[0] += 1e-4;
+    assert!(rows_l2_distinct(&base, &jitter));
+    assert!(!rows_bf16_separable(&base, &jitter));
+
+    let mut real_sep = base.clone();
+    real_sep[0] = -1.0;
+    assert!(rows_bf16_separable(&base, &real_sep));
+}
+
+#[test]
+fn export_fit_bank_emits_strict_calibration_fit_twins_and_renders() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_json = dir.path().join("fit_bank.json");
+    let cli = TestCli::try_parse_from([
+        "test",
+        "export-fit-bank",
+        "--pairs",
+        "4",
+        "--seed",
+        "20261126",
+        "--out-json",
+        out_json.to_str().unwrap(),
+    ])
+    .unwrap();
+    execute_wsm_subcommand(cli.sub).unwrap();
+    let exported: WsmExportedFitBank =
+        serde_json::from_slice(&fs::read(&out_json).unwrap()).unwrap();
+    assert_eq!(exported.bank.partition, CategoryPartition::CalibrationFit);
+    exported.bank.validate_for_fit_export().unwrap();
+    assert_eq!(exported.bank.twins.len(), 4);
+    assert_eq!(exported.rendered_twins.len(), 4);
+    for rec in &exported.rendered_twins {
+        assert!(!rec.rendered.left.user_prompt.is_empty());
+        assert!(!rec.rendered.right.user_prompt.is_empty());
+        assert!(!rec.left_reference_response.is_empty());
+        assert!(!rec.right_reference_response.is_empty());
+    }
+}
+
+fn build_synthetic_hf_tokenizer_json() -> String {
+    let mut vocab = serde_json::Map::new();
+    let mut id = 0u32;
+    for b in 33u8..=126u8 {
+        vocab.insert((b as char).to_string(), serde_json::Value::from(id));
+        id += 1;
+    }
+    vocab.insert("\u{0120}".to_string(), serde_json::Value::from(id));
+    vocab.insert("\u{010a}".to_string(), serde_json::Value::from(id + 1));
+    id += 2;
+    serde_json::to_string(&serde_json::json!({
+        "model": {
+            "type": "BPE",
+            "vocab": vocab,
+        },
+        "decoder": {
+            "type": "ByteLevel",
+        },
+        "added_tokens": [
+            { "id": id, "content": "<|endoftext|>", "special": true },
+            { "id": id + 1, "content": "<|im_start|>", "special": true },
+            { "id": id + 2, "content": "<|im_end|>", "special": true },
+        ],
+    }))
+    .unwrap()
+}
+
+#[test]
+fn compile_tensor_vm_cli_executes_synthetic_tokenizer_and_enforces_fail_closed_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt_dir = dir.path().join("ckpt");
+    fs::create_dir_all(&ckpt_dir).unwrap();
+    let tok_json = ckpt_dir.join("tokenizer.json");
+    fs::write(&tok_json, build_synthetic_hf_tokenizer_json()).unwrap();
+
+    // 1. Direct `--tokenizer-json` with non-default flags compiles and saves verified bundle.
+    let out_a = dir.path().join("bundle_arith_floor");
+    let cli_a = TestCli::try_parse_from([
+        "test",
+        "compile-tensor-vm",
+        "--tokenizer-json",
+        tok_json.to_str().unwrap(),
+        "--mode",
+        "arithmetic",
+        "--division-mode",
+        "floor_integer",
+        "--dyck-output",
+        "valid_invalid",
+        "--sort-separator",
+        "comma_space",
+        "--norm-kind",
+        "one_plus_offset",
+        "--out-bundle-dir",
+        out_a.to_str().unwrap(),
+    ])
+    .unwrap();
+    execute_wsm_subcommand(cli_a.sub).unwrap();
+    assert!(out_a.join("manifest.json").is_file());
+    assert!(out_a.join("tables.safetensors").is_file());
+    let loaded_a = portia_compiler::tensor_vm::TensorVmBundle::load_from_dir(&out_a).unwrap();
+    assert_eq!(
+        loaded_a.manifest.config.division_mode,
+        portia_compiler::tensor_vm::DivisionMode::FloorInteger
+    );
+    assert_eq!(
+        loaded_a.manifest.config.dyck_output,
+        portia_compiler::tensor_vm::DyckOutputKind::ValidInvalid
+    );
+    assert_eq!(
+        loaded_a.manifest.config.sort_separator,
+        portia_compiler::tensor_vm::SortSeparator::CommaSpace
+    );
+    assert_eq!(
+        loaded_a.manifest.config.norm_kind,
+        portia_compiler::tensor_vm::NormWeightKind::OnePlusOffset
+    );
+
+    // 2. Fallback `--checkpoint-dir` (without `--tokenizer-json`) + `--config-json` override.
+    let cfg_override = portia_compiler::tensor_vm::TensorVmConfig {
+        mode: portia_compiler::tensor_vm::VmMode::Dyck,
+        residual_write_scale: 96.0,
+        ..Default::default()
+    };
+    let cfg_path = dir.path().join("override_cfg.json");
+    fs::write(&cfg_path, serde_json::to_vec(&cfg_override).unwrap()).unwrap();
+    let out_b = dir.path().join("bundle_from_ckpt");
+    let cli_b = TestCli::try_parse_from([
+        "test",
+        "compile-tensor-vm",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().unwrap(),
+        "--config-json",
+        cfg_path.to_str().unwrap(),
+        "--out-bundle-dir",
+        out_b.to_str().unwrap(),
+    ])
+    .unwrap();
+    execute_wsm_subcommand(cli_b.sub).unwrap();
+    let loaded_b = portia_compiler::tensor_vm::TensorVmBundle::load_from_dir(&out_b).unwrap();
+    assert_eq!(
+        loaded_b.manifest.config.mode,
+        portia_compiler::tensor_vm::VmMode::Dyck
+    );
+    assert!((loaded_b.manifest.config.residual_write_scale - 96.0).abs() < 1e-6);
+
+    // 3. Fail closed when neither `--checkpoint-dir` nor `--tokenizer-json` is provided.
+    let cli_neither = TestCli::try_parse_from([
+        "test",
+        "compile-tensor-vm",
+        "--out-bundle-dir",
+        dir.path().join("never_written").to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(execute_wsm_subcommand(cli_neither.sub).is_err());
+
+    // 4. Fail closed when both `--checkpoint-dir` and `--tokenizer-json` are invalid, or unknown `--mode`.
+    let cli_both_bad = TestCli::try_parse_from([
+        "test",
+        "compile-tensor-vm",
+        "--checkpoint-dir",
+        dir.path().join("missing_ckpt").to_str().unwrap(),
+        "--tokenizer-json",
+        dir.path().join("missing_tok.json").to_str().unwrap(),
+        "--out-bundle-dir",
+        dir.path().join("never_written_2").to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(execute_wsm_subcommand(cli_both_bad.sub).is_err());
+
+    let cli_bad_mode = TestCli::try_parse_from([
+        "test",
+        "compile-tensor-vm",
+        "--tokenizer-json",
+        tok_json.to_str().unwrap(),
+        "--mode",
+        "turing_complete",
+        "--out-bundle-dir",
+        dir.path().join("never_written_3").to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(execute_wsm_subcommand(cli_bad_mode.sub).is_err());
+
+    // 5. `custody-eval --tensor-vm-bundle-dir` parses cleanly and validates bundle directory.
+    let cli_eval = TestCli::try_parse_from([
+        "test",
+        "custody-eval",
+        "--wsm-repo-dir",
+        "/tmp/nonexistent_wsm",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().unwrap(),
+        "--custody-root",
+        dir.path().join("custody").to_str().unwrap(),
+        "--campaign-id",
+        "c0",
+        "--arm-slug",
+        "vm_arm",
+        "--suite",
+        "bbh_compose",
+        "--row-kind",
+        "row_a2_branchless_runtime_mux",
+        "--tensor-vm-bundle-dir",
+        dir.path().join("missing_bundle").to_str().unwrap(),
+        "--out-aggregate-json",
+        dir.path().join("agg.json").to_str().unwrap(),
+    ])
+    .unwrap();
+    let eval_err = execute_wsm_subcommand(cli_eval.sub).unwrap_err();
+    assert!(
+        eval_err.to_string().contains("tensor-vm-bundle-dir"),
+        "{eval_err}"
+    );
+}

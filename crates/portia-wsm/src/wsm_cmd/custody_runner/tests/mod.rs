@@ -1,0 +1,330 @@
+use super::*;
+
+#[test]
+fn custody_eval_config_paired_controls_custody_guard_and_row_a2_no_plain_fallback() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (wsm, ckpt, custody) = setup_mock_repo_and_ckpt(tmp.path());
+
+    // Poison plain/none runner script: if RowA2 ever invokes eval_integ.py, it exits 99!
+    let bbh_code = wsm.join("bbh_generic/integrate/code");
+    fs::create_dir_all(&bbh_code).unwrap();
+    fs::write(bbh_code.join("eval_integ.py"), "import sys\nsys.exit(99)\n").unwrap();
+    let bbh_compose_data = wsm.join("bbh_generic/integrate/data");
+    fs::create_dir_all(&bbh_compose_data).unwrap();
+    let mut compose_task_jsonl = String::new();
+    for idx in 0..45usize {
+        compose_task_jsonl.push_str(&format!(
+            r#"{{"id":"compose_{idx:02}","family":"compose","question":"q_{idx}","answer":"(B)"}}"#
+        ));
+        compose_task_jsonl.push('\n');
+    }
+    fs::write(bbh_compose_data.join("compose.jsonl"), compose_task_jsonl).unwrap();
+
+    fs::create_dir_all(custody.join("controls")).unwrap();
+    fs::create_dir_all(custody.join("mux_inputs")).unwrap();
+
+    let mk_compose_ctrl = |pass_limit: usize, tag: &str| -> Vec<HashedCustodyItemVerdict> {
+        (0..45usize)
+            .map(|idx| HashedCustodyItemVerdict {
+                item_id_sha256: sha256_hex_str(&format!("compose:compose_{idx:02}")),
+                stratum: "compose".to_string(),
+                passed: idx < pass_limit,
+                response_sha256: sha256_hex_str(&format!("{tag}:{idx}")),
+                finish_kind: "stop".to_string(),
+                emitted_tokens: 8,
+            })
+            .collect()
+    };
+    let mut control_paths = BTreeMap::new();
+    for (name, limit) in [
+        ("stock", 15usize),
+        ("zero-widen", 15usize),
+        ("sham_c1", 12usize),
+        ("label-permuted", 10usize),
+    ] {
+        let p = custody.join("controls").join(format!("{name}.json"));
+        fs::write(
+            &p,
+            serde_json::to_vec(&mk_compose_ctrl(limit, name)).unwrap(),
+        )
+        .unwrap();
+        control_paths.insert(name.to_string(), p);
+    }
+
+    // 1. RowA2 without row_a2_mux_generations_path MUST fail closed before touching eval_integ.py.
+    let missing_mux_err = execute_custody_eval(&CustodyEvalConfig {
+        wsm_repo_dir: wsm.clone(),
+        checkpoint_dir: ckpt.clone(),
+        custody_root: custody.clone(),
+        campaign_id: "camp_a2".to_string(),
+        arm_slug: "a2_missing_mux".to_string(),
+        suite: WsmSuiteKind::BbhCompose,
+        row_kind: WsmEvalRowKind::RowA2FixedTensorMux,
+        control_arm_verdict_paths: control_paths.clone(),
+        save_verdicts_json: None,
+        row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
+        out_aggregate_json: None,
+    })
+    .unwrap_err();
+    assert!(
+        missing_mux_err
+            .to_string()
+            .contains("row_a2_mux_generations_path"),
+        "{missing_mux_err}"
+    );
+
+    // 2. Write 45 pre-generated mux completions (30 matching target "(B)", 15 wrong "(A)") inside custody_root.
+    let mux_file = custody.join("mux_inputs/compose_mux_gen.jsonl");
+    let mut mux_lines = String::new();
+    for idx in 0..45usize {
+        let ans = if idx < 30 { "(B)" } else { "(A)" };
+        mux_lines.push_str(&format!(
+            r#"{{"task":"compose","idx":{idx},"out":"Step 1. So the answer is {ans}."}}"#
+        ));
+        mux_lines.push('\n');
+    }
+    fs::write(&mux_file, mux_lines).unwrap();
+
+    // 3. save_verdicts_json outside custody_root MUST fail closed.
+    let outside_verdicts = tmp.path().join("leaked_verdicts.json");
+    assert!(execute_custody_eval(&CustodyEvalConfig {
+        wsm_repo_dir: wsm.clone(),
+        checkpoint_dir: ckpt.clone(),
+        custody_root: custody.clone(),
+        campaign_id: "camp_a2".to_string(),
+        arm_slug: "a2_escape_save".to_string(),
+        suite: WsmSuiteKind::BbhCompose,
+        row_kind: WsmEvalRowKind::RowA2FixedTensorMux,
+        control_arm_verdict_paths: control_paths.clone(),
+        save_verdicts_json: Some(outside_verdicts.clone()),
+        row_a2_mux_generations_path: Some(mux_file.clone()),
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
+        out_aggregate_json: None,
+    })
+    .is_err());
+    assert!(!outside_verdicts.exists());
+
+    // 4. Valid RowA2 execution scores mux generations without calling poison eval_integ.py,
+    // saves hashed verdicts inside custody_root, and emits all 4 paired control comparisons.
+    let save_inside = custody.join("saved/a2_treat_verdicts.json");
+    let out_agg = tmp.path().join("public_agg_report.json");
+    let report = execute_custody_eval(&CustodyEvalConfig {
+        wsm_repo_dir: wsm,
+        checkpoint_dir: ckpt,
+        custody_root: custody,
+        campaign_id: "camp_a2".to_string(),
+        arm_slug: "a2_mux_arm".to_string(),
+        suite: WsmSuiteKind::BbhCompose,
+        row_kind: WsmEvalRowKind::RowA2FixedTensorMux,
+        control_arm_verdict_paths: control_paths,
+        save_verdicts_json: Some(save_inside.clone()),
+        row_a2_mux_generations_path: Some(mux_file),
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
+        out_aggregate_json: Some(out_agg.clone()),
+    })
+    .expect("RowA2 mux custody eval must succeed");
+
+    assert!(save_inside.is_file());
+    assert!(out_agg.is_file());
+    assert_eq!(report.row_kind, WsmEvalRowKind::RowA2BranchlessRuntimeMux);
+    assert!(report.unattested_external_import);
+    assert!((report.primary_score_pct - (100.0 * 30.0 / 45.0)).abs() < 1e-9);
+    assert_eq!(report.paired_comparisons.len(), 4);
+    let ctrl_names: Vec<&str> = report
+        .paired_comparisons
+        .iter()
+        .map(|c| c.control_arm.as_str())
+        .collect();
+    assert_eq!(
+        ctrl_names,
+        vec!["label-permuted", "sham_c1", "stock", "zero-widen"]
+    );
+}
+
+#[test]
+fn row_a2_tensor_vm_bundle_dir_validation_and_worker_wire_firing() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (wsm, ckpt, custody) = setup_mock_repo_and_ckpt(tmp.path());
+
+    let bundle_dir = tmp.path().join("vm_bundle");
+    // Missing directory fails closed before allocating custody_root/runs.
+    let missing_dir_err = execute_custody_eval(&CustodyEvalConfig {
+        wsm_repo_dir: wsm.clone(),
+        checkpoint_dir: ckpt.clone(),
+        custody_root: custody.clone(),
+        campaign_id: "camp_vm".to_string(),
+        arm_slug: "vm_missing_dir".to_string(),
+        suite: WsmSuiteKind::BbhCompose,
+        row_kind: WsmEvalRowKind::RowA2BranchlessRuntimeMux,
+        control_arm_verdict_paths: BTreeMap::new(),
+        save_verdicts_json: None,
+        row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
+        tensor_vm_bundle_dir: Some(bundle_dir.clone()),
+        out_aggregate_json: None,
+    })
+    .unwrap_err();
+    assert!(
+        missing_dir_err.to_string().contains("tensor-vm-bundle-dir"),
+        "{missing_dir_err}"
+    );
+    assert!(!custody.exists());
+
+    // Directory with manifest.json but missing tables.safetensors fails closed.
+    fs::create_dir_all(&bundle_dir).unwrap();
+    fs::write(bundle_dir.join("manifest.json"), br#"{"vocab_size":256}"#).unwrap();
+    let missing_tables_err = execute_custody_eval(&CustodyEvalConfig {
+        wsm_repo_dir: wsm.clone(),
+        checkpoint_dir: ckpt.clone(),
+        custody_root: custody.clone(),
+        campaign_id: "camp_vm".to_string(),
+        arm_slug: "vm_missing_tables".to_string(),
+        suite: WsmSuiteKind::BbhCompose,
+        row_kind: WsmEvalRowKind::RowA2BranchlessRuntimeMux,
+        control_arm_verdict_paths: BTreeMap::new(),
+        save_verdicts_json: None,
+        row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
+        tensor_vm_bundle_dir: Some(bundle_dir.clone()),
+        out_aggregate_json: None,
+    })
+    .unwrap_err();
+    assert!(
+        missing_tables_err
+            .to_string()
+            .contains("tables.safetensors"),
+        "{missing_tables_err}"
+    );
+    assert!(!custody.exists());
+
+    // Directory with tables.safetensors but missing manifest.json fails closed.
+    let no_manifest_dir = tmp.path().join("vm_no_manifest");
+    fs::create_dir_all(&no_manifest_dir).unwrap();
+    fs::write(no_manifest_dir.join("tables.safetensors"), b"dummy_st").unwrap();
+    let missing_manifest_err = execute_custody_eval(&CustodyEvalConfig {
+        wsm_repo_dir: wsm.clone(),
+        checkpoint_dir: ckpt.clone(),
+        custody_root: custody.clone(),
+        campaign_id: "camp_vm".to_string(),
+        arm_slug: "vm_missing_manifest".to_string(),
+        suite: WsmSuiteKind::BbhCompose,
+        row_kind: WsmEvalRowKind::RowA2BranchlessRuntimeMux,
+        control_arm_verdict_paths: BTreeMap::new(),
+        save_verdicts_json: None,
+        row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
+        tensor_vm_bundle_dir: Some(no_manifest_dir),
+        out_aggregate_json: None,
+    })
+    .unwrap_err();
+    assert!(
+        missing_manifest_err.to_string().contains("manifest.json"),
+        "{missing_manifest_err}"
+    );
+
+    // Complete bundle validates & hashes both files; RowA1 still rejects tensor_vm_bundle_dir.
+    fs::write(bundle_dir.join("tables.safetensors"), b"dummy_st_bytes").unwrap();
+    let (canon_dir, mf_sha, st_sha) = validate_and_hash_tensor_vm_bundle_dir(&bundle_dir).unwrap();
+    assert!(canon_dir.is_dir());
+    assert_eq!(mf_sha, sha256_hex_str(r#"{"vocab_size":256}"#));
+    assert_eq!(st_sha, sha256_hex_str("dummy_st_bytes"));
+
+    assert!(execute_custody_eval(&CustodyEvalConfig {
+        wsm_repo_dir: wsm,
+        checkpoint_dir: ckpt,
+        custody_root: custody,
+        campaign_id: "camp_vm".to_string(),
+        arm_slug: "vm_on_a1_forbidden".to_string(),
+        suite: WsmSuiteKind::BbhCompose,
+        row_kind: WsmEvalRowKind::RowA1StaticCheckpoint,
+        control_arm_verdict_paths: BTreeMap::new(),
+        save_verdicts_json: None,
+        row_a2_mux_generations_path: None,
+        model_family: None,
+        cartridge_path: None,
+        register_mux_json_path: None,
+        tensor_vm_bundle_dir: Some(bundle_dir.clone()),
+        out_aggregate_json: None,
+    })
+    .is_err());
+
+    // Verify live worker wire forwarding & `fired = mux_fired || tensor_vm_any_active`.
+    let mock_py = tmp.path().join("mock_row_a2_vm_worker.py");
+    fs::write(
+        &mock_py,
+        r#"import json, sys
+calls = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "prefill":
+        resp = {"status": "prefilled", "token_ids": [11, 22]}
+    elif op == "generate_raw_tokens":
+        calls += 1
+        assert req.get("tensor_vm_bundle_dir") is not None, f"missing tensor_vm_bundle_dir in {req}"
+        resp = {
+            "status": "generated_raw_tokens",
+            "emitted_token_ids": [7, 8, 9],
+            "text": "42",
+            "stop_reason": "im_end_151645",
+            "raw_stop_token_id": 151645,
+            "seq_len_after": 5,
+            "tensor_vm_any_active": (calls == 1),
+        }
+    else:
+        resp = {"status": "error", "message": f"unexpected {op}"}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let mut worker = portia_runtime::StdioQwenWorkerClient::spawn_shell(&format!(
+        "exec python3 -u {:?}",
+        mock_py.display()
+    ))
+    .unwrap();
+
+    let (txt1, _, ntok1, fired1) = row_a2_mux::generate_raw_mux_prompt_on_worker(
+        &mut worker,
+        None,
+        "2 + 2 =",
+        16,
+        vec![151_645],
+        None,
+        Some(&canon_dir),
+    )
+    .unwrap();
+    assert_eq!(txt1, "42");
+    assert_eq!(ntok1, 3);
+    assert!(fired1);
+
+    let (_, _, _, fired2) = row_a2_mux::generate_raw_mux_prompt_on_worker(
+        &mut worker,
+        None,
+        "benign prompt",
+        16,
+        vec![151_645],
+        None,
+        Some(&canon_dir),
+    )
+    .unwrap();
+    assert!(!fired2);
+}
+
+mod attestation;

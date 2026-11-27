@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Checkpoint identity, provenance and cartridge architecture metadata for Portia."
 
 [dependencies]
+tokenizers.workspace = true
 portia-core = { path = "../portia-core" }
 safetensors-surgeon = { path = "../safetensors-surgeon" }
 anyhow.workspace = true
@@ -18,5 +19,4 @@ half.workspace = true
 memmap2.workspace = true
 safetensors.workspace = true
 
-[dev-dependencies]
 tempfile.workspace = true

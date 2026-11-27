@@ -1,0 +1,599 @@
+//! Open-ended lazy `ChoiceTape` generator stream with live mid-stream `--watch-cartridge` hot-reload
+//! into immutable per-epoch time-capsule directories (`epochs/epoch_NNNN_<sha8>/`, `Brick 2B5` / `2C4`).
+
+use crate::category::IndependentAuthorRenderer;
+use anyhow::{bail, ensure, Context, Result};
+use portia_core::CartridgeBank;
+use portia_worlds_extra::category::{
+    generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind,
+    CategoryPartition, CategoryWorldSpec, ChoiceTape, DiscourseTwinRecipe, LatentRootId,
+    PrimaryCategoryRenderer, ReductionTwinRecipe, RenderedTwinPrompts, TwinOutcomeClass, TwinPair,
+    TwinPairVerdict, WorldRenderer,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const EPOCH_MANIFEST_SCHEMA_VERSION: &str = "portia-category-epoch-v1";
+pub const EVIDENCE_TIER_FROZEN_HOLDOUT: &str = "frozen_holdout";
+pub const EVIDENCE_TIER_ADAPTIVE_DEV_STREAM: &str = "adaptive_dev_stream";
+const MAX_CACHED_STREAM_PAIRS: usize = 256;
+
+fn default_adaptive_dev_evidence_tier() -> String {
+    EVIDENCE_TIER_ADAPTIVE_DEV_STREAM.to_owned()
+}
+
+/// Configuration for open-ended streaming evaluation with live cartridge hot-reload (`0` GPU model reload).
+#[derive(Debug, Clone)]
+pub struct EpochStreamConfig {
+    pub run_dir: PathBuf,
+    pub seed: u64,
+    pub partition: CategoryPartition,
+    pub domain: Option<CategoryDomainKind>,
+    pub use_independent_renderer: bool,
+    pub max_items: Option<usize>,
+    pub watch_cartridge: Option<PathBuf>,
+    pub max_anchor_replays_per_epoch: usize,
+}
+
+impl EpochStreamConfig {
+    /// `InternalFresh` always enforces the mutually-blinded `IndependentAuthorRenderer` (`Astra A14`).
+    #[must_use]
+    pub const fn effective_use_independent_renderer(&self) -> bool {
+        self.use_independent_renderer || matches!(self.partition, CategoryPartition::InternalFresh)
+    }
+
+    /// `InternalFresh` disables parent-epoch anchor failure replay feedback (`Astra A14`).
+    #[must_use]
+    pub const fn effective_max_anchor_replays(&self) -> usize {
+        if matches!(self.partition, CategoryPartition::InternalFresh) {
+            0
+        } else {
+            self.max_anchor_replays_per_epoch
+        }
+    }
+
+    /// Evidence provenance tier (`"frozen_holdout"` on single-epoch `InternalFresh` without
+    /// `--watch-cartridge`, vs `"adaptive_dev_stream"` on `InternalDev` or watched streams).
+    #[must_use]
+    pub const fn evidence_tier(&self) -> &'static str {
+        if matches!(self.partition, CategoryPartition::InternalFresh)
+            && self.watch_cartridge.is_none()
+        {
+            EVIDENCE_TIER_FROZEN_HOLDOUT
+        } else {
+            EVIDENCE_TIER_ADAPTIVE_DEV_STREAM
+        }
+    }
+}
+
+/// Summary of immediate parent-epoch anchor seed replays (`FAIL -> PASS` & regression check) on epoch bump.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochAnchorDeltaSummary {
+    pub replayed_anchors: usize,
+    pub fail_to_pass: usize,
+    pub pass_to_fail_regressions: usize,
+    pub pass_to_pass: usize,
+    pub fail_to_fail: usize,
+    #[serde(default)]
+    pub censored_or_unscored_count: usize,
+}
+
+/// Persisted inside `<run_dir>/epochs/epoch_NNNN_<sha8>/epoch_manifest.json` alongside `cartridge_snapshot.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochManifest {
+    pub schema_version: String,
+    pub epoch_index: usize,
+    pub epoch_dir_name: String,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub partition: Option<CategoryPartition>,
+    #[serde(default)]
+    pub renderer_id: Option<String>,
+    #[serde(default = "default_adaptive_dev_evidence_tier")]
+    pub evidence_tier: String,
+    pub cartridge_sha256: Option<String>,
+    pub lowered_plan_sha256: Option<String>,
+    pub model_compatibility_family: String,
+    pub git_sha: Option<String>,
+    pub parent_epoch_index: Option<usize>,
+    pub started_at_utc: String,
+    #[serde(default)]
+    pub anchor_delta: Option<EpochAnchorDeltaSummary>,
+    #[serde(default)]
+    pub censored_or_unscored_count: usize,
+}
+
+/// Appended unbuffered to `<run_dir>/stream_index.jsonl` on each epoch transition / completion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EpochTransitionRecord {
+    pub epoch_index: usize,
+    pub epoch_dir_name: String,
+    pub cartridge_sha256: Option<String>,
+    pub anchor_delta: Option<EpochAnchorDeltaSummary>,
+    pub fresh_twins_evaluated: usize,
+    pub fresh_both_correct: usize,
+    #[serde(default)]
+    pub censored_or_unscored_count: usize,
+}
+
+/// Optional per-side token trajectory captured by a live worker so `<epoch_dir>/failures.jsonl`
+/// supports direct `branch_tree_xray.py` replay without re-running generation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwinSideTokenIds {
+    #[serde(default)]
+    pub prompt_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub emitted_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub raw_stop_token_id: Option<u32>,
+    #[serde(default)]
+    pub active_bank: Option<CartridgeBank>,
+    #[serde(default)]
+    pub register_mux_sha256: Option<String>,
+}
+
+/// Persisted as `1` JSONL row per failed `TwinPair` inside `<epoch_dir>/failures.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamedTwinFailureRecord {
+    pub epoch_index: usize,
+    pub pair_idx: usize,
+    pub pair_id: String,
+    pub seed: u64,
+    pub partition: CategoryPartition,
+    pub domain: CategoryDomainKind,
+    pub renderer_id: String,
+    #[serde(default = "default_adaptive_dev_evidence_tier")]
+    pub evidence_tier: String,
+    #[serde(default)]
+    pub holdout_prompt_and_tokens_withheld: bool,
+    pub held_constant_digest: String,
+    pub outcome_class: TwinOutcomeClass,
+    pub failed_side: String,
+    pub user_prompt: String,
+    #[serde(default)]
+    pub prompt_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub emitted_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub raw_stop_token_id: Option<u32>,
+    #[serde(default)]
+    pub active_bank: Option<CartridgeBank>,
+    #[serde(default)]
+    pub register_mux_sha256: Option<String>,
+    pub left_user_prompt: String,
+    #[serde(default)]
+    pub left_prompt_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub left_emitted_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub left_raw_stop_token_id: Option<u32>,
+    #[serde(default)]
+    pub left_active_bank: Option<CartridgeBank>,
+    #[serde(default)]
+    pub left_register_mux_sha256: Option<String>,
+    pub right_user_prompt: String,
+    #[serde(default)]
+    pub right_prompt_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub right_emitted_token_ids: Vec<u32>,
+    #[serde(default)]
+    pub right_raw_stop_token_id: Option<u32>,
+    #[serde(default)]
+    pub right_active_bank: Option<CartridgeBank>,
+    #[serde(default)]
+    pub right_register_mux_sha256: Option<String>,
+    pub verdict: TwinPairVerdict,
+}
+
+/// Trait abstracting warm-worker twin evaluation & millisecond `mount_banks` hot-swap so offline
+/// `< 2s` unit/proptests verify per-epoch directory creation, `current` symlink updates,
+/// `cartridge_snapshot.json` freezing, and `anchor_replay.jsonl` without requiring a GPU.
+pub trait LiveTwinEpochExecutor {
+    fn model_family_id(&self) -> &str;
+    fn hot_mount_cartridge(
+        &mut self,
+        cartridge_json_path: &Path,
+        expected_sha256: &str,
+    ) -> Result<()>;
+    fn evaluate_twin_seed(
+        &mut self,
+        root_seed: u64,
+        pair_idx: usize,
+    ) -> Result<(TwinOutcomeClass, TwinPairVerdict)>;
+    fn take_last_twin_token_ids(&mut self) -> Option<(TwinSideTokenIds, TwinSideTokenIds)> {
+        None
+    }
+}
+
+/// Single-pass `TwinPair` cache ensuring each `pair_idx` is synthesized once across `side = 0` (`left`),
+/// `side = 1` (`right`), failure prompt rendering, and parent-epoch anchor replays.
+#[derive(Debug, Default)]
+pub struct TwinPairStreamCache {
+    pairs: BTreeMap<usize, TwinPair>,
+    generated_count: usize,
+}
+
+impl TwinPairStreamCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_generate(&mut self, config: &EpochStreamConfig, pair_idx: usize) -> &TwinPair {
+        if !self.pairs.contains_key(&pair_idx) {
+            if self.pairs.len() >= MAX_CACHED_STREAM_PAIRS {
+                let _ = self.pairs.pop_first();
+            }
+            let pair = generate_stream_twin_pair(config, pair_idx);
+            self.generated_count += 1;
+            self.pairs.insert(pair_idx, pair);
+        }
+        &self.pairs[&pair_idx]
+    }
+
+    pub fn world_and_tape_for_side(
+        &mut self,
+        config: &EpochStreamConfig,
+        pair_idx: usize,
+        side: usize,
+    ) -> (&CategoryWorldSpec, ChoiceTape) {
+        let pair = self.get_or_generate(config, pair_idx);
+        if side == 0 {
+            (&pair.left, pair.left_tape.reset_for_replay())
+        } else {
+            (&pair.right, pair.right_tape.reset_for_replay())
+        }
+    }
+
+    #[must_use]
+    pub const fn generated_pair_count(&self) -> usize {
+        self.generated_count
+    }
+}
+
+/// Resumable `<run_dir>` stream driver scanning existing `epochs/epoch_NNNN_*` directories and
+/// opening `stream_index.jsonl` strictly in non-truncating append mode.
+pub struct EpochStreamDriver {
+    config: EpochStreamConfig,
+    git_sha: Option<String>,
+    stream_index_file: File,
+    next_epoch_index: usize,
+    resume_parent_epoch_index: Option<usize>,
+    resume_parent_anchors: Vec<(usize, TwinOutcomeClass)>,
+    start_pair_idx: usize,
+    pair_cache: TwinPairStreamCache,
+}
+
+impl EpochStreamDriver {
+    pub fn new(config: EpochStreamConfig) -> Result<Self> {
+        if config.partition == CategoryPartition::InternalFresh {
+            ensure!(
+                config.use_independent_renderer,
+                "InternalFresh holdout stream requires use_independent_renderer = true (primary fit renderer reuse is forbidden on InternalFresh)"
+            );
+            ensure!(
+                config.watch_cartridge.is_none(),
+                "InternalFresh holdout stream forbids --watch-cartridge multi-epoch hot-reload"
+            );
+        }
+        let epochs_dir = config.run_dir.join("epochs");
+        fs::create_dir_all(&epochs_dir)
+            .with_context(|| format!("failed to create {}", epochs_dir.display()))?;
+        let resume = scan_existing_epochs(&epochs_dir, &config)?;
+        if config.partition == CategoryPartition::InternalFresh {
+            ensure!(
+                resume.next_epoch_index == 0,
+                "InternalFresh frozen holdout stream forbids multi-epoch resume on an already-evaluated run_dir ({})",
+                epochs_dir.display()
+            );
+        }
+        let git_sha = resolve_head_git_sha(&config.run_dir);
+        let stream_index_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(config.run_dir.join("stream_index.jsonl"))
+            .with_context(|| {
+                format!(
+                    "failed to open {}/stream_index.jsonl in append mode",
+                    config.run_dir.display()
+                )
+            })?;
+
+        Ok(Self {
+            config,
+            git_sha,
+            stream_index_file,
+            next_epoch_index: resume.next_epoch_index,
+            resume_parent_epoch_index: resume.parent_epoch_index,
+            resume_parent_anchors: resume.parent_anchors,
+            start_pair_idx: resume.next_pair_idx,
+            pair_cache: TwinPairStreamCache::new(),
+        })
+    }
+
+    #[must_use]
+    pub const fn next_epoch_index(&self) -> usize {
+        self.next_epoch_index
+    }
+
+    #[must_use]
+    pub const fn pair_cache(&self) -> &TwinPairStreamCache {
+        &self.pair_cache
+    }
+
+    pub fn run<E: LiveTwinEpochExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<Vec<EpochTransitionRecord>> {
+        let initial_payload = match self.config.watch_cartridge.as_deref() {
+            Some(path) => Some(read_sha256(path)?),
+            None => None,
+        };
+        let mut epoch_index = self.next_epoch_index;
+        let mut active = open_epoch(
+            &self.config,
+            executor,
+            epoch_index,
+            self.resume_parent_epoch_index,
+            &self.resume_parent_anchors,
+            initial_payload,
+            self.git_sha.clone(),
+        )?;
+
+        let use_indep = self.config.effective_use_independent_renderer();
+        let renderer_id = active_renderer_id(use_indep);
+        let evidence_tier = self.config.evidence_tier();
+        let mut transitions = Vec::new();
+
+        for step in 0usize.. {
+            if self.config.max_items.is_some_and(|limit| step >= limit) {
+                break;
+            }
+            let pair_idx = self.start_pair_idx + step;
+
+            if step > 0 {
+                if let Some(ref watch_path) = self.config.watch_cartridge {
+                    ensure!(
+                        self.config.partition != CategoryPartition::InternalFresh,
+                        "InternalFresh holdout stream forbids mid-stream cartridge hot-reload"
+                    );
+                    let (bytes, sha256) = read_sha256(watch_path)?;
+                    if active.cartridge_sha256.as_deref() != Some(sha256.as_str()) {
+                        let prev_idx = active.epoch_index;
+                        let (rec, parent_anchors) = active.seal_and_into_transition_record()?;
+                        append_jsonl_unbuffered(&mut self.stream_index_file, &rec, "stream_index")?;
+                        transitions.push(rec);
+
+                        epoch_index += 1;
+                        active = open_epoch(
+                            &self.config,
+                            executor,
+                            epoch_index,
+                            Some(prev_idx),
+                            &parent_anchors,
+                            Some((bytes, sha256)),
+                            self.git_sha.clone(),
+                        )?;
+                    }
+                }
+            }
+
+            let (pair_id, domain, held_constant_digest, rendered_for_failure) = {
+                let twin = self.pair_cache.get_or_generate(&self.config, pair_idx);
+                (
+                    twin.pair_id.clone(),
+                    twin.root_id.domain,
+                    hex::encode(twin.held_constant_digest),
+                    twin.clone(),
+                )
+            };
+
+            let (outcome_class, verdict) =
+                executor.evaluate_twin_seed(self.config.seed, pair_idx)?;
+            let captured_tokens = executor.take_last_twin_token_ids();
+
+            active.fresh_twins_evaluated += 1;
+            match outcome_class {
+                TwinOutcomeClass::BothCorrect => {
+                    active.fresh_both_correct += 1;
+                }
+                TwinOutcomeClass::CensoredOrUnscored => {
+                    active.censored_or_unscored_count += 1;
+                }
+                TwinOutcomeClass::LeftOnlyCorrect
+                | TwinOutcomeClass::RightOnlyCorrect
+                | TwinOutcomeClass::WrongDirectionBothFlipped
+                | TwinOutcomeClass::BothFailedOther => {}
+            }
+            active.fresh_outcomes.push((pair_idx, outcome_class));
+
+            let row = StreamedTwinResultRecord {
+                epoch_index: active.epoch_index,
+                pair_idx,
+                seed: self.config.seed,
+                partition: self.config.partition,
+                domain,
+                renderer_id,
+                evidence_tier,
+                held_constant_digest: held_constant_digest.clone(),
+                outcome_class,
+                verdict: verdict.clone(),
+            };
+
+            if !matches!(
+                outcome_class,
+                TwinOutcomeClass::BothCorrect | TwinOutcomeClass::CensoredOrUnscored
+            ) {
+                let is_holdout = self.config.partition == CategoryPartition::InternalFresh;
+                let left_failed = !verdict.left.is_strict_pass();
+                let failed_side = if left_failed { "left" } else { "right" };
+                let failure_row = if is_holdout {
+                    let (left_toks, right_toks) = captured_tokens.unwrap_or_default();
+                    let (active_bank, register_mux_sha256) = if left_failed {
+                        (left_toks.active_bank, left_toks.register_mux_sha256.clone())
+                    } else {
+                        (
+                            right_toks.active_bank,
+                            right_toks.register_mux_sha256.clone(),
+                        )
+                    };
+                    StreamedTwinFailureRecord {
+                        epoch_index: active.epoch_index,
+                        pair_idx,
+                        pair_id,
+                        seed: self.config.seed,
+                        partition: self.config.partition,
+                        domain,
+                        renderer_id: renderer_id.to_owned(),
+                        evidence_tier: evidence_tier.to_owned(),
+                        holdout_prompt_and_tokens_withheld: true,
+                        held_constant_digest,
+                        outcome_class,
+                        failed_side: failed_side.to_owned(),
+                        user_prompt: String::new(),
+                        prompt_token_ids: Vec::new(),
+                        emitted_token_ids: Vec::new(),
+                        raw_stop_token_id: None,
+                        active_bank,
+                        register_mux_sha256,
+                        left_user_prompt: String::new(),
+                        left_prompt_token_ids: Vec::new(),
+                        left_emitted_token_ids: Vec::new(),
+                        left_raw_stop_token_id: None,
+                        left_active_bank: left_toks.active_bank,
+                        left_register_mux_sha256: left_toks.register_mux_sha256,
+                        right_user_prompt: String::new(),
+                        right_prompt_token_ids: Vec::new(),
+                        right_emitted_token_ids: Vec::new(),
+                        right_raw_stop_token_id: None,
+                        right_active_bank: right_toks.active_bank,
+                        right_register_mux_sha256: right_toks.register_mux_sha256,
+                        verdict,
+                    }
+                } else {
+                    let rendered =
+                        render_twin_with_active_renderer(&rendered_for_failure, use_indep);
+                    let (left_toks, right_toks) = captured_tokens.unwrap_or_default();
+                    let (
+                        user_prompt,
+                        prompt_token_ids,
+                        emitted_token_ids,
+                        raw_stop_token_id,
+                        active_bank,
+                        register_mux_sha256,
+                    ) = if left_failed {
+                        (
+                            rendered.left.user_prompt.clone(),
+                            left_toks.prompt_token_ids.clone(),
+                            left_toks.emitted_token_ids.clone(),
+                            left_toks.raw_stop_token_id,
+                            left_toks.active_bank,
+                            left_toks.register_mux_sha256.clone(),
+                        )
+                    } else {
+                        (
+                            rendered.right.user_prompt.clone(),
+                            right_toks.prompt_token_ids.clone(),
+                            right_toks.emitted_token_ids.clone(),
+                            right_toks.raw_stop_token_id,
+                            right_toks.active_bank,
+                            right_toks.register_mux_sha256.clone(),
+                        )
+                    };
+                    StreamedTwinFailureRecord {
+                        epoch_index: active.epoch_index,
+                        pair_idx,
+                        pair_id,
+                        seed: self.config.seed,
+                        partition: self.config.partition,
+                        domain,
+                        renderer_id: renderer_id.to_owned(),
+                        evidence_tier: evidence_tier.to_owned(),
+                        holdout_prompt_and_tokens_withheld: false,
+                        held_constant_digest,
+                        outcome_class,
+                        failed_side: failed_side.to_owned(),
+                        user_prompt,
+                        prompt_token_ids,
+                        emitted_token_ids,
+                        raw_stop_token_id,
+                        active_bank,
+                        register_mux_sha256,
+                        left_user_prompt: rendered.left.user_prompt,
+                        left_prompt_token_ids: left_toks.prompt_token_ids,
+                        left_emitted_token_ids: left_toks.emitted_token_ids,
+                        left_raw_stop_token_id: left_toks.raw_stop_token_id,
+                        left_active_bank: left_toks.active_bank,
+                        left_register_mux_sha256: left_toks.register_mux_sha256,
+                        right_user_prompt: rendered.right.user_prompt,
+                        right_prompt_token_ids: right_toks.prompt_token_ids,
+                        right_emitted_token_ids: right_toks.emitted_token_ids,
+                        right_raw_stop_token_id: right_toks.raw_stop_token_id,
+                        right_active_bank: right_toks.active_bank,
+                        right_register_mux_sha256: right_toks.register_mux_sha256,
+                        verdict,
+                    }
+                };
+                // Persist and fsync `failures.jsonl` BEFORE `results.jsonl` so crash-recovery
+                // never advances `results.jsonl` past an unrecorded failed pair.
+                append_jsonl_synced(&mut active.failures_file, &failure_row, "failures")?;
+            }
+
+            append_jsonl_synced(&mut active.results_file, &row, "results")?;
+        }
+
+        let final_epoch_index = active.epoch_index;
+        let (final_rec, final_anchors) = active.seal_and_into_transition_record()?;
+        append_jsonl_unbuffered(&mut self.stream_index_file, &final_rec, "stream_index")?;
+        transitions.push(final_rec);
+
+        self.next_epoch_index = final_epoch_index + 1;
+        self.resume_parent_epoch_index = Some(final_epoch_index);
+        self.resume_parent_anchors = final_anchors;
+        self.start_pair_idx += transitions
+            .iter()
+            .map(|r| r.fresh_twins_evaluated)
+            .sum::<usize>();
+
+        Ok(transitions)
+    }
+}
+
+mod twins;
+pub use twins::{active_renderer_id, generate_stream_twin_pair};
+use twins::render_twin_with_active_renderer;
+
+/// Stream lazy generated `TwinPair`s (`0, 1, 2, ...` up to optional `max_items`), polling
+/// `watch_cartridge` SHA-256 between items to roll cleanly into `epochs/epoch_NNNN_<sha8>/`
+/// (`epoch_manifest.json`, `cartridge_snapshot.json`, `anchor_replay.jsonl`, `results.jsonl`,
+/// `failures.jsonl`, `xrays/`, and `<run_dir>/current` symlink).
+pub fn run_unbounded_category_epoch_stream<E: LiveTwinEpochExecutor>(
+    config: &EpochStreamConfig,
+    executor: &mut E,
+) -> Result<Vec<EpochTransitionRecord>> {
+    let mut driver = EpochStreamDriver::new(config.clone())?;
+    driver.run(executor)
+}
+
+mod records;
+use records::{
+    ActiveEpochCapsule, AnchorReplayRecord, ResumeScanState, StoredAnchorMinimal,
+    StoredResultMinimal, StreamedTwinResultRecord,
+};
+mod storage;
+use storage::{
+    append_jsonl_synced, append_jsonl_unbuffered, extract_lowered_plan_sha256, flip_current,
+    format_now_utc_rfc3339, read_sha256, resolve_head_git_sha, scan_existing_epochs,
+    write_epoch_manifest_atomic,
+};
+mod anchors;
+use anchors::open_epoch;
+
+#[cfg(test)]
+mod tests;

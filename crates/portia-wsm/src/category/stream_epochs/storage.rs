@@ -1,0 +1,261 @@
+use super::*;
+
+fn parse_epoch_dir_index(dir_name: &str) -> Option<usize> {
+    let rest = dir_name.strip_prefix("epoch_")?;
+    let digits = rest.split('_').next()?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
+pub(super) fn scan_existing_epochs(
+    epochs_dir: &Path,
+    config: &EpochStreamConfig,
+) -> Result<ResumeScanState> {
+    let mut epoch_dirs: Vec<(usize, PathBuf)> = Vec::new();
+    if epochs_dir.is_dir() {
+        for entry in fs::read_dir(epochs_dir)
+            .with_context(|| format!("failed reading {}", epochs_dir.display()))?
+        {
+            let entry = entry?;
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if let Some(idx) = parse_epoch_dir_index(name_str) {
+                epoch_dirs.push((idx, entry.path()));
+            }
+        }
+    }
+    epoch_dirs.sort_by_key(|(idx, _)| *idx);
+
+    let Some((max_idx, latest_dir)) = epoch_dirs.last().cloned() else {
+        return Ok(ResumeScanState {
+            next_epoch_index: 0,
+            parent_epoch_index: None,
+            parent_anchors: Vec::new(),
+            next_pair_idx: 0,
+        });
+    };
+
+    let expected_renderer_id = active_renderer_id(config.effective_use_independent_renderer());
+    let mut max_seen_pair_idx: Option<usize> = None;
+    for (_, dir_path) in &epoch_dirs {
+        let manifest_path = dir_path.join("epoch_manifest.json");
+        if manifest_path.is_file() {
+            let raw_manifest = fs::read(&manifest_path)
+                .with_context(|| format!("failed reading {}", manifest_path.display()))?;
+            let prior_manifest: EpochManifest = serde_json::from_slice(&raw_manifest)
+                .with_context(|| format!("invalid JSON in {}", manifest_path.display()))?;
+            if let Some(prior_seed) = prior_manifest.seed {
+                if prior_seed != config.seed {
+                    bail!(
+                        "resume mismatch on {}: prior epoch_manifest.json has seed={prior_seed}, requested seed={}",
+                        manifest_path.display(),
+                        config.seed
+                    );
+                }
+            }
+            if let Some(prior_partition) = prior_manifest.partition {
+                if prior_partition != config.partition {
+                    bail!(
+                        "resume mismatch on {}: prior epoch_manifest.json has partition={prior_partition}, requested partition={}",
+                        manifest_path.display(),
+                        config.partition
+                    );
+                }
+            }
+            if let Some(ref prior_renderer) = prior_manifest.renderer_id {
+                if prior_renderer != expected_renderer_id {
+                    bail!(
+                        "resume mismatch on {}: prior epoch_manifest.json has renderer_id={prior_renderer:?}, requested renderer_id={expected_renderer_id:?}",
+                        manifest_path.display()
+                    );
+                }
+            }
+        }
+
+        let res_path = dir_path.join("results.jsonl");
+        if let Ok(f) = File::open(&res_path) {
+            for line in BufReader::new(f).lines().map_while(Result::ok) {
+                if let Ok(rec) = serde_json::from_str::<StoredResultMinimal>(&line) {
+                    if let Some(s) = rec.seed {
+                        ensure!(
+                            s == config.seed,
+                            "resume seed mismatch in {}: found {s}, requested {}",
+                            res_path.display(),
+                            config.seed
+                        );
+                    }
+                    if let Some(p) = rec.partition {
+                        ensure!(
+                            p == config.partition,
+                            "resume partition mismatch in {}: found {p}, requested {}",
+                            res_path.display(),
+                            config.partition
+                        );
+                    }
+                    if let Some(ref r) = rec.renderer_id {
+                        ensure!(
+                            r == expected_renderer_id,
+                            "resume renderer_id mismatch in {}: found {r:?}, requested {expected_renderer_id:?}",
+                            res_path.display()
+                        );
+                    }
+                    max_seen_pair_idx =
+                        Some(max_seen_pair_idx.map_or(rec.pair_idx, |m| m.max(rec.pair_idx)));
+                }
+            }
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut parent_anchors = Vec::new();
+    if let Ok(f) = File::open(latest_dir.join("results.jsonl")) {
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if let Ok(rec) = serde_json::from_str::<StoredResultMinimal>(&line) {
+                if seen.insert(rec.pair_idx) {
+                    parent_anchors.push((rec.pair_idx, rec.outcome_class));
+                }
+            }
+        }
+    }
+    if let Ok(f) = File::open(latest_dir.join("anchor_replay.jsonl")) {
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if let Ok(rec) = serde_json::from_str::<StoredAnchorMinimal>(&line) {
+                if seen.insert(rec.pair_idx) {
+                    parent_anchors.push((rec.pair_idx, rec.new_outcome));
+                }
+            }
+        }
+    }
+
+    Ok(ResumeScanState {
+        next_epoch_index: max_idx + 1,
+        parent_epoch_index: Some(max_idx),
+        parent_anchors,
+        next_pair_idx: max_seen_pair_idx.map_or(0, |m| m + 1),
+    })
+}
+
+pub(super) fn read_sha256(path: &Path) -> Result<(Vec<u8>, String)> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("failed to read watched cartridge {}", path.display()))?;
+    let sha = hex::encode(Sha256::digest(&bytes));
+    Ok((bytes, sha))
+}
+
+pub(super) fn extract_lowered_plan_sha256(raw_bytes: &[u8]) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_slice(raw_bytes).ok()?;
+    val.get("lowered_plan_sha256")
+        .or_else(|| val.get("plan_sha256"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+pub(super) fn resolve_head_git_sha(start_dir: &Path) -> Option<String> {
+    let absolute_dir = start_dir.canonicalize().ok()?;
+    let root = absolute_dir
+        .ancestors()
+        .find(|path| path.join(".git").exists())?;
+    crate::wsm_cmd::custody_preflight::resolve_wsm_git_head(root).ok()
+}
+
+pub(super) fn format_now_utc_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+    // Howard Hinnant civil-from-days algorithm (exact proleptic Gregorian UTC):
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+pub(super) fn append_jsonl_unbuffered<T: Serialize>(
+    file: &mut File,
+    record: &T,
+    label: &str,
+) -> Result<()> {
+    let line = serde_json::to_string(record)
+        .with_context(|| format!("failed to serialize {label} JSONL line"))?;
+    writeln!(file, "{line}").with_context(|| format!("failed to write {label} JSONL line"))?;
+    file.flush()
+        .with_context(|| format!("failed to flush {label} JSONL line"))?;
+    Ok(())
+}
+
+pub(super) fn append_jsonl_synced<T: Serialize>(
+    file: &mut File,
+    record: &T,
+    label: &str,
+) -> Result<()> {
+    append_jsonl_unbuffered(file, record, label)?;
+    file.sync_all()
+        .with_context(|| format!("failed to fsync {label} JSONL line"))?;
+    Ok(())
+}
+
+pub(super) fn write_epoch_manifest_atomic(
+    epoch_dir: &Path,
+    manifest: &EpochManifest,
+) -> Result<()> {
+    let manifest_path = epoch_dir.join("epoch_manifest.json");
+    let tmp_path = epoch_dir.join(format!(".epoch_manifest.json.tmp.{}", std::process::id()));
+    let manifest_bytes = serde_json::to_vec_pretty(manifest)?;
+    let mut manifest_file = File::create(&tmp_path)
+        .with_context(|| format!("failed to create {}", tmp_path.display()))?;
+    manifest_file
+        .write_all(&manifest_bytes)
+        .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+    manifest_file
+        .sync_all()
+        .with_context(|| format!("failed to fsync {}", tmp_path.display()))?;
+    drop(manifest_file);
+    fs::rename(&tmp_path, &manifest_path).with_context(|| {
+        format!(
+            "failed to persist {} -> {}",
+            tmp_path.display(),
+            manifest_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+pub(super) fn flip_current(run_dir: &Path, epoch_dir_name: &str, epoch_index: usize) -> Result<()> {
+    let rel_target = Path::new("epochs").join(epoch_dir_name);
+    let tmp_link = run_dir.join(format!(".current.tmp.{}.{epoch_index}", std::process::id()));
+    if tmp_link.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&tmp_link);
+    }
+    std::os::unix::fs::symlink(&rel_target, &tmp_link)
+        .with_context(|| format!("failed to stage temp symlink {}", tmp_link.display()))?;
+    let current_link = run_dir.join("current");
+    fs::rename(&tmp_link, &current_link).with_context(|| {
+        format!(
+            "failed to atomically flip {} -> {}",
+            tmp_link.display(),
+            current_link.display()
+        )
+    })?;
+    Ok(())
+}
