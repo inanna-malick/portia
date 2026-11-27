@@ -1058,6 +1058,7 @@ pub struct Gate1SlotDiagnostics {
     pub max_bg_abs_act: f64,
     pub cv_min_pos_gate: f64,
     pub cv_max_bg_abs_act: f64,
+    pub deployed_slot_passed: bool,
     pub gate1_passed: bool,
 }
 
@@ -1384,22 +1385,36 @@ pub fn compile_inkling_zener_diode_slot(
         });
     }
 
+    let emitted_w_gates: Vec<Vec<f64>> = slots
+        .iter()
+        .map(|s| s.w_gate.iter().map(|&v| f64::from(v)).collect())
+        .collect();
+    let emitted_w_ups: Vec<Vec<f64>> = slots
+        .iter()
+        .map(|s| s.w_up.iter().map(|&v| f64::from(v)).collect())
+        .collect();
+
     let (pos_gates, pos_acts) = eval_patch_bank(
         x_pos,
-        &w_gates,
-        &w_ups,
+        &emitted_w_gates,
+        &emitted_w_ups,
         diode.gate_softcap,
         diode.up_softcap,
     );
     let (neg_gates, neg_acts) = eval_patch_bank(
         &xn_eff,
-        &w_gates,
-        &w_ups,
+        &emitted_w_gates,
+        &emitted_w_ups,
         diode.gate_softcap,
         diode.up_softcap,
     );
-    let (bg_gates, bg_acts) =
-        eval_patch_bank(x_bg, &w_gates, &w_ups, diode.gate_softcap, diode.up_softcap);
+    let (bg_gates, bg_acts) = eval_patch_bank(
+        x_bg,
+        &emitted_w_gates,
+        &emitted_w_ups,
+        diode.gate_softcap,
+        diode.up_softcap,
+    );
 
     let g_ids: Vec<usize> = match pos_group_ids {
         Some(explicit) => {
@@ -1566,9 +1581,16 @@ pub fn compile_inkling_zener_diode_slot(
         max_neg_abs_gate_fn =
             max_neg_abs_gate_fn.max(softcapped_gate_fn(g, diode.gate_softcap).abs());
     }
-    let gate1_passed = cv_min_pg >= diode.min_pos_gate_cv
-        && max_bg_abs_act.max(cv_max_bg) < diode.max_bg_abs_act
-        && max_neg_gate <= diode.gate_neg + 0.5;
+    let router_passed = router_results
+        .iter()
+        .all(|rr| rr.bg_top8_entry_count == 0 && rr.pos_top8_entry_count > 0);
+    let deployed_slot_passed = min_pos_gate >= diode.min_pos_gate_cv
+        && max_bg_abs_act < diode.max_bg_abs_act
+        && max_neg_gate <= diode.gate_neg + 0.5
+        && router_passed;
+    let gate1_passed = deployed_slot_passed
+        && cv_min_pg >= diode.min_pos_gate_cv
+        && max_bg_abs_act.max(cv_max_bg) < diode.max_bg_abs_act;
 
     Ok(CompiledInklingSlotBundle {
         slots,
@@ -1583,6 +1605,7 @@ pub fn compile_inkling_zener_diode_slot(
             max_bg_abs_act,
             cv_min_pos_gate: cv_min_pg,
             cv_max_bg_abs_act: cv_max_bg,
+            deployed_slot_passed,
             gate1_passed,
         },
         pos_gates,
@@ -1773,6 +1796,36 @@ pub fn evaluate_conformal_diode_repo_cv(
     diode: &DiodeTargets,
     alpha: f64,
 ) -> Result<ConformalRepoCvReport, InklingCompilerError> {
+    evaluate_conformal_diode_repo_cv_with_midpoints(
+        x_pos,
+        pos_repo_ids,
+        x_neg,
+        neg_repo_ids,
+        x_bg,
+        bg_repo_ids,
+        None,
+        None,
+        diode,
+        alpha,
+    )
+}
+
+/// Like [`evaluate_conformal_diode_repo_cv`], additionally filtering optional `pair_midpoints` by
+/// `midpoint_repo_ids` inside each fold so Leave-Repo-Out conformal calibration evaluates the exact
+/// same fitting procedure (`xn_eff` + in-fold `pair_midpoints`, quantized to `f32`) as the deployed slot (`B13.3`).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_conformal_diode_repo_cv_with_midpoints(
+    x_pos: &StateMatrix,
+    pos_repo_ids: &[usize],
+    x_neg: &StateMatrix,
+    neg_repo_ids: &[usize],
+    x_bg: &StateMatrix,
+    bg_repo_ids: &[usize],
+    pair_midpoints: Option<&StateMatrix>,
+    midpoint_repo_ids: Option<&[usize]>,
+    diode: &DiodeTargets,
+    alpha: f64,
+) -> Result<ConformalRepoCvReport, InklingCompilerError> {
     diode.verify()?;
     if alpha <= 0.0 || alpha > MAX_GATE1_CONFORMAL_ALPHA || !alpha.is_finite() {
         return Err(InklingCompilerError::InvalidSpec {
@@ -1783,7 +1836,10 @@ pub fn evaluate_conformal_diode_repo_cv(
         });
     }
     let d = x_pos.hidden_dim();
-    if x_neg.hidden_dim() != d || x_bg.hidden_dim() != d {
+    if x_neg.hidden_dim() != d
+        || x_bg.hidden_dim() != d
+        || pair_midpoints.is_some_and(|pm| pm.hidden_dim() != d)
+    {
         return Err(InklingCompilerError::DimensionMismatch {
             context: "evaluate_conformal_diode_repo_cv::hidden_dim",
             expected: d,
@@ -1799,6 +1855,22 @@ pub fn evaluate_conformal_diode_repo_cv(
             expected: x_pos.nrows() + x_neg.nrows() + x_bg.nrows(),
             actual: pos_repo_ids.len() + neg_repo_ids.len() + bg_repo_ids.len(),
         });
+    }
+    if let Some(pm) = pair_midpoints {
+        let Some(pm_repos) = midpoint_repo_ids else {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "evaluate_conformal_diode_repo_cv::midpoint_repo_ids",
+                reason: "pair_midpoints requires midpoint_repo_ids to enforce fold disjointness"
+                    .to_string(),
+            });
+        };
+        if pm_repos.len() != pm.nrows() {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "evaluate_conformal_diode_repo_cv::midpoint_repo_ids",
+                expected: pm.nrows(),
+                actual: pm_repos.len(),
+            });
+        }
     }
 
     let mut all_repos: Vec<usize> = pos_repo_ids
@@ -1847,25 +1919,49 @@ pub fn evaluate_conformal_diode_repo_cv(
                 ),
             });
         }
-        let tr_repos: Vec<usize> = p_tr_idx
+        let mut tr_repos: Vec<usize> = p_tr_idx
             .iter()
             .map(|&i| pos_repo_ids[i])
             .chain(n_tr_idx.iter().map(|&i| neg_repo_ids[i]))
             .chain(b_tr_idx.iter().map(|&i| bg_repo_ids[i]))
             .collect();
+
+        let pm_tr_owned = if let (Some(pm), Some(pm_repos)) = (pair_midpoints, midpoint_repo_ids) {
+            let pm_idx: Vec<usize> = (0..pm.nrows())
+                .filter(|&i| pm_repos[i] != heldout_repo)
+                .collect();
+            tr_repos.extend(pm_idx.iter().map(|&i| pm_repos[i]));
+            if pm_idx.is_empty() {
+                None
+            } else {
+                Some(slice_rows(pm, &pm_idx, "conformal_cv_pm_tr")?)
+            }
+        } else {
+            None
+        };
         verify_disjoint_repo_groups(&tr_repos, &[heldout_repo])?;
 
         let xp_tr = slice_rows(x_pos, &p_tr_idx, "conformal_cv_xp_tr")?;
         let xn_tr = slice_rows(x_neg, &n_tr_idx, "conformal_cv_xn_tr")?;
         let xb_tr = slice_rows(x_bg, &b_tr_idx, "conformal_cv_xb_tr")?;
-        let fit = fit_subcone_bank(&xp_tr, &xn_tr, &xb_tr, diode, None)?;
+        let fit = fit_subcone_bank(&xp_tr, &xn_tr, &xb_tr, diode, pm_tr_owned.as_ref())?;
+        let fit_wg_f32: Vec<Vec<f64>> = fit
+            .w_gates
+            .iter()
+            .map(|wg| wg.iter().map(|&v| f64::from(v as f32)).collect())
+            .collect();
+        let fit_wu_f32: Vec<Vec<f64>> = fit
+            .w_ups
+            .iter()
+            .map(|wu| wu.iter().map(|&v| f64::from(v as f32)).collect())
+            .collect();
 
         if !b_va_idx.is_empty() {
             let xb_va = slice_rows(x_bg, &b_va_idx, "conformal_cv_xb_va")?;
             let (bg_g, _) = eval_patch_bank(
                 &xb_va,
-                &fit.w_gates,
-                &fit.w_ups,
+                &fit_wg_f32,
+                &fit_wu_f32,
                 diode.gate_softcap,
                 diode.up_softcap,
             );
@@ -1875,8 +1971,8 @@ pub fn evaluate_conformal_diode_repo_cv(
             let xp_va = slice_rows(x_pos, &p_va_idx, "conformal_cv_xp_va")?;
             let (pos_g, _) = eval_patch_bank(
                 &xp_va,
-                &fit.w_gates,
-                &fit.w_ups,
+                &fit_wg_f32,
+                &fit_wu_f32,
                 diode.gate_softcap,
                 diode.up_softcap,
             );

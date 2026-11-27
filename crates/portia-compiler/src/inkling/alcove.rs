@@ -712,6 +712,16 @@ pub fn compile_biorthogonal_layer_alcoves(
             .iter()
             .all(|&b| b > -1.0 && b < b_kth_untouched_final - router_options.eps_bg);
 
+    if !law7_passed {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "compile_biorthogonal_layer_alcoves::law7_failed",
+            reason: format!(
+                "layer {} failed Law-7 biorthogonal alcove certification (diagonal_top8_rates={diagonal_top8_rates:?}, max_off_diag_crosstalk={max_off_diag_crosstalk:.4}, green_neg_top8_rates={green_neg_top8_rates:?}, bg_top8_rates={bg_top8_rates:?}, router_biases={router_biases_f64:?}, b_kth_untouched={b_kth_untouched_final:.4})",
+                layer_index.get()
+            ),
+        });
+    }
+
     Ok(CompiledBiorthogonalLayerAlcoves {
         layer_index,
         alcoves,

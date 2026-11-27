@@ -10,11 +10,12 @@ use portia_compiler::inkling::vocab_isa::verify_exo_isa_in_bounds_with_limit;
 use portia_compiler::inkling::{
     build_inkling_alcove_patch_plan, canonical_exo_isa_tokenizer_rewrite_specs,
     compile_inkling_from_d1_bundle, compile_inkling_full_stack_exo_manifest,
-    compile_quiet_alcoves_from_d1_bundle, evaluate_conformal_diode_repo_cv,
-    extract_inkling_skeleton, load_hydrated_d1_bundle, resolve_d1_bundle_read_paths,
-    simulate_surgery_from_skeleton_path, verify_exo_isa_in_bounds, AlcoveHabitatPolicy,
-    CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput, ConformalRepoCvReport, D1AnchorRecord,
-    D1BundleCompileOptions, DiodeTargets, FullStackSiteDisposition, HydratedInklingSkeleton,
+    compile_quiet_alcoves_from_d1_bundle, evaluate_conformal_diode_repo_cv_with_midpoints,
+    extract_inkling_skeleton, install_verified_d1_generation_from_staging, load_hydrated_d1_bundle,
+    resolve_d1_bundle_read_paths, simulate_surgery_from_skeleton_path, validate_d1_bundle_dir,
+    verify_exo_isa_in_bounds, AlcoveHabitatPolicy, CompiledD1AlcoveBundleOutput,
+    CompiledD1BundleOutput, ConformalRepoCvReport, D1AnchorRecord, D1BundleCompileOptions,
+    DiodeTargets, FullStackSiteDisposition, Gate1SlotDiagnostics, HydratedInklingSkeleton,
     HydratedLabStatesBundle, InklingCheckpointConfig, InklingFullStackExoRecipe,
     InklingFullStackSiteObligation, SkeletonExtractionReceipt, SkeletonSimulationReport,
     SkeletonSurgerySpec, DEFAULT_CONFORMAL_ALPHA, DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS,
@@ -37,10 +38,58 @@ use safetensors_surgeon::inkling::{
 };
 use safetensors_surgeon::{apply_checkpoint_patch, OutputStrategy, PatchReceipt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static CLI_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)
+        .with_context(|| format!("failed opening {} for SHA-256", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+fn write_json_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = CLI_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("manifest.json");
+    let tmp = dest.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
 
 /// Parse `--target-visit-step` into a bounds-checked [`VisitStepIndex`] (`< 48` on `Inkling-2-Mini`).
 pub fn parse_inkling_visit_step(raw: &str) -> std::result::Result<VisitStepIndex, String> {
@@ -686,8 +735,44 @@ pub fn build_local_lab_capture_py_args(
 
 fn inspect_d1_bundle_and_mmap_states(
     bundle_dir: &Path,
-) -> Result<(Vec<D1AnchorRecord>, HydratedLabStatesBundle)> {
-    let _paths = verify_bundle_files_exist(bundle_dir)?;
+) -> Result<(Vec<D1AnchorRecord>, HydratedLabStatesBundle, String)> {
+    let report = validate_d1_bundle_dir(bundle_dir)
+        .with_context(|| format!("failed validating D1 bundle {}", bundle_dir.display()))?;
+    let mut comp_hasher = Sha256::new();
+    if let Some(ref mf) = report.manifest {
+        for (k, v) in &mf.files {
+            comp_hasher.update(k.as_bytes());
+            comp_hasher.update(b":");
+            comp_hasher.update(v.as_bytes());
+            comp_hasher.update(b"\n");
+        }
+    } else {
+        for (name, p) in [
+            (
+                ParquetSafetensorsBundlePaths::ANCHORS_FILENAME,
+                &report.paths.anchors_parquet,
+            ),
+            (
+                ParquetSafetensorsBundlePaths::ATTN_SPANS_FILENAME,
+                &report.paths.attn_spans_parquet,
+            ),
+            (
+                ParquetSafetensorsBundlePaths::EXPERT_FIRES_FILENAME,
+                &report.paths.expert_fires_parquet,
+            ),
+            (
+                ParquetSafetensorsBundlePaths::STATES_FILENAME,
+                &report.paths.states_safetensors,
+            ),
+        ] {
+            let sha = sha256_file_hex(p)?;
+            comp_hasher.update(name.as_bytes());
+            comp_hasher.update(b":");
+            comp_hasher.update(sha.as_bytes());
+            comp_hasher.update(b"\n");
+        }
+    }
+    let capture_sha256 = hex::encode(comp_hasher.finalize());
     let (anchors, states) = load_hydrated_d1_bundle(bundle_dir)
         .with_context(|| format!("failed loading D1 bundle {}", bundle_dir.display()))?;
     if anchors.len() < 2 {
@@ -697,7 +782,7 @@ fn inspect_d1_bundle_and_mmap_states(
             anchors.len()
         );
     }
-    Ok((anchors, states))
+    Ok((anchors, states, capture_sha256))
 }
 
 /// Compile a `D1` `lab-capture` bundle (`anchors.parquet` + `states.safetensors`) directly in pure Rust
@@ -720,7 +805,7 @@ pub fn run_inkling_compile_d1_bundle(
             );
         }
     }
-    let (anchors, states) = inspect_d1_bundle_and_mmap_states(bundle_dir)?;
+    let (anchors, states, capture_sha256) = inspect_d1_bundle_and_mmap_states(bundle_dir)?;
     let skeleton = match skeleton_safetensors {
         Some(skel_path) => Some(
             HydratedInklingSkeleton::from_safetensors_path(skel_path)
@@ -734,6 +819,7 @@ pub fn run_inkling_compile_d1_bundle(
         compile_vocab_isa,
         compile_role_obligations,
         allow_unverified_gate1,
+        capture_sha256: Some(capture_sha256),
         ..D1BundleCompileOptions::default()
     };
     compile_inkling_from_d1_bundle(&anchors, &states, skeleton.as_ref(), &opts)
@@ -752,7 +838,7 @@ pub fn run_inkling_patch_alcoves_from_d1_bundle(
     patch_exo_tokenizer: bool,
 ) -> Result<D1AlcovePatchReceipt> {
     verify_exo_isa_in_bounds().context("Exo ISA bounds verification failed")?;
-    let (anchors, states) = inspect_d1_bundle_and_mmap_states(bundle_dir)?;
+    let (anchors, states, _capture_sha256) = inspect_d1_bundle_and_mmap_states(bundle_dir)?;
 
     let skeleton = if let Some(skel_path) = skeleton_safetensors {
         HydratedInklingSkeleton::from_safetensors_path(skel_path)
@@ -792,6 +878,15 @@ pub fn run_inkling_patch_alcoves_from_d1_bundle(
             bundle_dir.display()
         )
     })?;
+    for audit in &compiled.layer_audits {
+        if !audit.law7_passed {
+            bail!(
+                "Law-7 biorthogonal alcove audit failed closed on layer {} for {}",
+                audit.layer_index.get(),
+                bundle_dir.display()
+            );
+        }
+    }
     compiled.plan.output_strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
     } else {
@@ -838,6 +933,14 @@ pub fn verify_bundle_files_exist(bundle_dir: &Path) -> Result<ParquetSafetensors
 
 const DEFAULT_REMOTE_LAB_TIMEOUT: Duration = Duration::from_secs(1_800);
 
+struct StagingCleanupGuard(PathBuf);
+
+impl Drop for StagingCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn download_bundle_blobs_to_dir(
     blob_client: &HttpBlobClient,
     bundle_blobs: &serde_json::Value,
@@ -848,27 +951,39 @@ fn download_bundle_blobs_to_dir(
         .context("expected `bundle_blobs` JSON object mapping bundle filenames to SHA-256 digests")?;
     std::fs::create_dir_all(target_out)
         .with_context(|| format!("failed creating bundle dir {}", target_out.display()))?;
-    let paths = ParquetSafetensorsBundlePaths::from_bundle_dir(target_out);
+
+    let seq = CLI_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = target_out.join(format!(
+        ".staging_download_{}_{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    std::fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("failed creating download staging dir {}", staging_dir.display()))?;
+    let _cleanup = StagingCleanupGuard(staging_dir.clone());
+
+    let staged_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(&staging_dir);
+    let mut expected_digests = BTreeMap::new();
     for (file_key, snake_key, dst_path) in [
         (
             ParquetSafetensorsBundlePaths::ANCHORS_FILENAME,
             "anchors_parquet",
-            &paths.anchors_parquet,
+            &staged_paths.anchors_parquet,
         ),
         (
             ParquetSafetensorsBundlePaths::EXPERT_FIRES_FILENAME,
             "expert_fires_parquet",
-            &paths.expert_fires_parquet,
+            &staged_paths.expert_fires_parquet,
         ),
         (
             ParquetSafetensorsBundlePaths::ATTN_SPANS_FILENAME,
             "attn_spans_parquet",
-            &paths.attn_spans_parquet,
+            &staged_paths.attn_spans_parquet,
         ),
         (
             ParquetSafetensorsBundlePaths::STATES_FILENAME,
             "states_safetensors",
-            &paths.states_safetensors,
+            &staged_paths.states_safetensors,
         ),
     ] {
         let sha = obj
@@ -888,8 +1003,16 @@ fn download_bundle_blobs_to_dir(
                     dst_path.display()
                 )
             })?;
+        expected_digests.insert(file_key.to_string(), sha.trim().to_ascii_lowercase());
     }
-    verify_bundle_files_exist(target_out)
+
+    install_verified_d1_generation_from_staging(&staging_dir, target_out, Some(&expected_digests))
+        .with_context(|| {
+            format!(
+                "failed installing verified D1 generation into {}",
+                target_out.display()
+            )
+        })
 }
 
 /// Run `portia-cli inkling hippocratic-preflight --worker-url <URL>` against `<origin>/lab/hippocratic`.
@@ -1222,6 +1345,7 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                             "rewritten_tokens": outcome.patch.tokenizer.rewritten_tokens(),
                             "layer_audits": outcome.compiled.layer_audits,
                             "l23_antitilt_receipt": outcome.compiled.l23_antitilt_receipt,
+                            "readout_certificate": outcome.compiled.readout_certificate,
                             "skeleton_simulation_passed": outcome.compiled.skeleton_simulation.passed,
                         }))?
                     );
@@ -1260,23 +1384,36 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                         allow_unverified_gate1,
                     )?;
                     if !allow_unverified_gate1
-                        && (d1_out.conformal_reports.is_empty()
+                        && (!d1_out.gate1_certified
+                            || d1_out.conformal_reports.is_empty()
                             || d1_out.conformal_failed_count > 0
-                            || d1_out.conformal_passed_count < d1_out.slot_bundles.len())
+                            || d1_out.conformal_passed_count < d1_out.slot_bundles.len()
+                            || d1_out.deployed_slots_failed_count > 0)
                     {
                         bail!(
-                            "Gate-1 conformal verification failed closed on {} (passed={}, failed={}, obligations={}); pass --allow-unverified-gate1 only for smoke tests",
+                            "Gate-1 certification failed closed on {} (conformal_passed={}, conformal_failed={}, deployed_slots_failed={}, obligations={}, readout_measured={}); pass --allow-unverified-gate1 only for smoke tests",
                             bdir.display(),
                             d1_out.conformal_passed_count,
                             d1_out.conformal_failed_count,
-                            d1_out.slot_bundles.len()
+                            d1_out.deployed_slots_failed_count,
+                            d1_out.slot_bundles.len(),
+                            d1_out.readout_certificate.is_measured_final_reader()
                         );
                     }
-                    if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        std::fs::create_dir_all(parent)?;
-                    }
                     let manifest_json = serde_json::to_string_pretty(&d1_out.manifest)?;
-                    std::fs::write(&out_json, format!("{manifest_json}\n"))?;
+                    let manifest_bytes = format!("{manifest_json}\n").into_bytes();
+                    let manifest_sha256 = hex::encode(Sha256::digest(&manifest_bytes));
+                    write_json_bytes_atomic(&out_json, &manifest_bytes)?;
+                    let capture_sha256 = d1_out
+                        .manifest
+                        .header
+                        .as_ref()
+                        .and_then(|h| h.capture_sha256.clone());
+                    let emitted_slot_diagnostics: BTreeMap<String, Gate1SlotDiagnostics> = d1_out
+                        .slot_bundles
+                        .iter()
+                        .map(|(k, b)| (k.clone(), b.diagnostics.clone()))
+                        .collect();
                     let bank_keys: Vec<String> = d1_out
                         .manifest
                         .banks
@@ -1288,6 +1425,11 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": true,
                             "out_json": out_json,
+                            "manifest_sha256": manifest_sha256,
+                            "certified_manifest_sha256": d1_out.gate1_certified.then_some(manifest_sha256),
+                            "capture_sha256": capture_sha256,
+                            "gate1_certified": d1_out.gate1_certified,
+                            "readout_certificate": d1_out.readout_certificate,
                             "widened_slots": d1_out.manifest.widened_slots,
                             "banks": bank_keys,
                             "vocab_patches_count": d1_out.manifest.vocab_patches.len(),
@@ -1298,6 +1440,9 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                             "conformal_obligations_verified": d1_out.conformal_passed_count,
                             "conformal_passed_count": d1_out.conformal_passed_count,
                             "conformal_failed_count": d1_out.conformal_failed_count,
+                            "deployed_slots_passed_count": d1_out.deployed_slots_passed_count,
+                            "deployed_slots_failed_count": d1_out.deployed_slots_failed_count,
+                            "emitted_slot_diagnostics": emitted_slot_diagnostics,
                             "conformal_reports": d1_out.conformal_reports,
                             "skeleton_simulation_passed": d1_out.skeleton_simulation.as_ref().map(|s| s.passed),
                         }))?
@@ -1307,6 +1452,7 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                 InklingCompileInputSource::SpecJson(s_path) => {
                     let raw = std::fs::read_to_string(&s_path)
                         .with_context(|| format!("failed reading {}", s_path.display()))?;
+                    let spec_sha256 = hex::encode(Sha256::digest(raw.as_bytes()));
                     let spec: InklingFullStackManifestSpec =
                         serde_json::from_str(&raw).with_context(|| {
                             format!(
@@ -1376,6 +1522,8 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                         obligations,
                     );
                     recipe.model_id = spec.model_id;
+                    recipe.capture_sha256 = Some(spec_sha256.clone());
+                    recipe.allow_unverified_gate1 = allow_unverified_gate1;
 
                     let routers_ref = (!routers_map.is_empty()).then_some(&routers_map);
                     let compiled = compile_inkling_full_stack_exo_manifest(
@@ -1383,7 +1531,13 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                         spec.vocab_patches,
                         routers_ref,
                     )
-                    .context("compile_inkling_full_stack_exo_manifest failed")?;
+                    .with_context(|| {
+                        if !allow_unverified_gate1 {
+                            "compile_inkling_full_stack_exo_manifest failed Gate-1 / deployed-slot certification (pass --allow-unverified-gate1 only for smoke tests)"
+                        } else {
+                            "compile_inkling_full_stack_exo_manifest failed"
+                        }
+                    })?;
 
                     let mut conformal_reports: BTreeMap<String, ConformalRepoCvReport> =
                         BTreeMap::new();
@@ -1391,9 +1545,32 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                         if let (Some(ref p_repos), Some(ref n_repos), Some(ref b_repos)) =
                             (&ob.pos_group_ids, &ob.neg_group_ids, &ob.bg_group_ids)
                         {
+                            let (xn_cv, n_repos_cv) = if let (Some(_), Some(ref x_other)) = (
+                                ob.disposition.pass_filter(ob.site),
+                                &ob.x_pos_other_passes,
+                            ) {
+                                if !p_repos.is_empty()
+                                    && x_other.nrows().is_multiple_of(p_repos.len())
+                                {
+                                    let merged_xn = StateMatrix::vstack(
+                                        "inkling_cli::xn_with_other_passes",
+                                        &[&ob.x_neg, x_other],
+                                    )?;
+                                    let mut merged_nr = n_repos.clone();
+                                    for _ in 0..(x_other.nrows() / p_repos.len()) {
+                                        merged_nr.extend_from_slice(p_repos);
+                                    }
+                                    (merged_xn, merged_nr)
+                                } else {
+                                    (ob.x_neg.clone(), n_repos.clone())
+                                }
+                            } else {
+                                (ob.x_neg.clone(), n_repos.clone())
+                            };
+
                             let mut all_repos: Vec<usize> = p_repos
                                 .iter()
-                                .chain(n_repos.iter())
+                                .chain(n_repos_cv.iter())
                                 .chain(b_repos.iter())
                                 .copied()
                                 .collect();
@@ -1401,11 +1578,11 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                             all_repos.dedup();
                             let can_cv = all_repos.len() >= 2
                                 && p_repos.len() == ob.x_pos.nrows()
-                                && n_repos.len() == ob.x_neg.nrows()
+                                && n_repos_cv.len() == xn_cv.nrows()
                                 && b_repos.len() == ob.x_bg.nrows()
                                 && all_repos.iter().all(|&r| {
                                     p_repos.iter().any(|&p| p != r)
-                                        && n_repos.iter().any(|&n| n != r)
+                                        && n_repos_cv.iter().any(|&n| n != r)
                                         && b_repos.iter().any(|&b| b != r)
                                 });
                             let bg_aliased = (0..ob.x_bg.nrows()).any(|bi| {
@@ -1416,8 +1593,8 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                                         .iter()
                                         .zip(bv)
                                         .all(|(a, b)| (a - b).abs() <= 1e-9)
-                                }) || (0..ob.x_neg.nrows()).any(|ni| {
-                                    ob.x_neg
+                                }) || (0..xn_cv.nrows()).any(|ni| {
+                                    xn_cv
                                         .row(ni)
                                         .iter()
                                         .zip(bv)
@@ -1425,13 +1602,20 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                                 })
                             });
                             if can_cv && !bg_aliased {
-                                let rep = evaluate_conformal_diode_repo_cv(
+                                let pm_opt = ob
+                                    .pair_midpoints
+                                    .as_ref()
+                                    .filter(|pm| pm.nrows() == p_repos.len() && p_repos == n_repos);
+                                let pm_repos_opt = pm_opt.map(|_| p_repos.as_slice());
+                                let rep = evaluate_conformal_diode_repo_cv_with_midpoints(
                                     &ob.x_pos,
                                     p_repos,
-                                    &ob.x_neg,
-                                    n_repos,
+                                    &xn_cv,
+                                    &n_repos_cv,
                                     &ob.x_bg,
                                     b_repos,
+                                    pm_opt,
+                                    pm_repos_opt,
                                     &ob.diode,
                                     DEFAULT_CONFORMAL_ALPHA,
                                 )?;
@@ -1448,26 +1632,46 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                         .slot_bundles
                         .len()
                         .saturating_sub(conformal_passed_count);
+                    let deployed_slots_passed_count = compiled
+                        .slot_bundles
+                        .values()
+                        .filter(|b| b.diagnostics.deployed_slot_passed && b.diagnostics.gate1_passed)
+                        .count();
+                    let deployed_slots_failed_count = compiled
+                        .slot_bundles
+                        .len()
+                        .saturating_sub(deployed_slots_passed_count);
 
                     if !allow_unverified_gate1
                         && (conformal_reports.is_empty()
                             || conformal_failed_count > 0
-                            || conformal_passed_count < compiled.slot_bundles.len())
+                            || conformal_passed_count < compiled.slot_bundles.len()
+                            || deployed_slots_failed_count > 0)
                     {
                         bail!(
-                            "Gate-1 conformal verification failed closed on {} (passed={}, failed={}, obligations={}); pass --allow-unverified-gate1 only for smoke tests",
+                            "Gate-1 conformal & deployed-slot verification failed closed on {} (conformal_passed={}, conformal_failed={}, deployed_slots_failed={}, obligations={}); pass --allow-unverified-gate1 only for smoke tests",
                             s_path.display(),
                             conformal_passed_count,
                             conformal_failed_count,
+                            deployed_slots_failed_count,
                             compiled.slot_bundles.len()
                         );
                     }
 
-                    if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        std::fs::create_dir_all(parent)?;
-                    }
                     let manifest_json = serde_json::to_string_pretty(&compiled.manifest)?;
-                    std::fs::write(&out_json, format!("{manifest_json}\n"))?;
+                    let manifest_bytes = format!("{manifest_json}\n").into_bytes();
+                    let manifest_sha256 = hex::encode(Sha256::digest(&manifest_bytes));
+                    write_json_bytes_atomic(&out_json, &manifest_bytes)?;
+
+                    let gate1_certified = !allow_unverified_gate1
+                        && conformal_failed_count == 0
+                        && conformal_passed_count == compiled.slot_bundles.len()
+                        && deployed_slots_failed_count == 0;
+                    let emitted_slot_diagnostics: BTreeMap<String, Gate1SlotDiagnostics> = compiled
+                        .slot_bundles
+                        .iter()
+                        .map(|(k, b)| (k.clone(), b.diagnostics.clone()))
+                        .collect();
 
                     let bank_keys: Vec<String> = compiled
                         .manifest
@@ -1480,6 +1684,10 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": true,
                             "out_json": out_json,
+                            "manifest_sha256": manifest_sha256,
+                            "certified_manifest_sha256": gate1_certified.then_some(manifest_sha256),
+                            "capture_sha256": spec_sha256,
+                            "gate1_certified": gate1_certified,
                             "widened_slots": compiled.manifest.widened_slots,
                             "banks": bank_keys,
                             "vocab_patches_count": compiled.manifest.vocab_patches.len(),
@@ -1487,6 +1695,9 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                             "conformal_obligations_verified": conformal_passed_count,
                             "conformal_passed_count": conformal_passed_count,
                             "conformal_failed_count": conformal_failed_count,
+                            "deployed_slots_passed_count": deployed_slots_passed_count,
+                            "deployed_slots_failed_count": deployed_slots_failed_count,
+                            "emitted_slot_diagnostics": emitted_slot_diagnostics,
                             "conformal_reports": conformal_reports,
                         }))?
                     );

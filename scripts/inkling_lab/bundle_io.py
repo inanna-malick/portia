@@ -247,6 +247,17 @@ class BundlePaths:
 
 
 @dataclass(frozen=True, slots=True)
+class VerifiedBundleGeneration:
+    """Immutable pinned `D1` generation handle resolved and verified once (`B11`)."""
+
+    paths: BundlePaths
+    pinned_dir: Path
+    logical_bundle_dir: Path
+    is_generational: bool
+    manifest: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _ResolvedReadPaths:
     paths: BundlePaths
     pinned_dir: Path
@@ -265,6 +276,73 @@ def _build_paths_in_pinned_dir(logical_bundle_dir: Path, pinned_dir: Path) -> Bu
         attn_spans_parquet=pinned_dir / ATTN_SPANS_FILENAME,
         states_safetensors=pinned_dir / STATES_FILENAME,
     )
+
+
+def parse_metadata_site_visits(metadata: Mapping[str, str] | None) -> list[int] | None:
+    """Parse ordered `site_visits` from `states.safetensors` metadata (`site_visits` and/or
+    `visit_steps_json`), failing closed if both keys exist and disagree (`B10`)."""
+    if not metadata:
+        return None
+
+    def _parse_single(raw: str, key_name: str) -> list[int]:
+        txt = raw.strip()
+        if not txt:
+            return []
+        if txt.startswith("["):
+            parsed = json.loads(txt)
+            if not isinstance(parsed, list):
+                raise ValueError(f"Metadata {key_name!r} must decode to a JSON array of ints")
+            return [int(v) for v in parsed]
+        return [int(part.strip()) for part in txt.split(",") if part.strip()]
+
+    sv_meta = _parse_single(metadata["site_visits"], "site_visits") if "site_visits" in metadata else None
+    vs_meta = (
+        _parse_single(metadata["visit_steps_json"], "visit_steps_json")
+        if "visit_steps_json" in metadata
+        else None
+    )
+    if sv_meta is not None and vs_meta is not None and sv_meta != vs_meta:
+        raise ValueError(
+            f"states.safetensors metadata site_visits {sv_meta} != visit_steps_json {vs_meta}"
+        )
+    return sv_meta if sv_meta is not None else vs_meta
+
+
+def extract_ordered_site_visits(
+    sf: Any,
+    *,
+    expected_n_sites: int | None = None,
+    allow_ordinal_fallback: bool = False,
+) -> list[int]:
+    """Extract ordered `site_visits` from an open `safetensors` handle, enforcing exact ordered
+    agreement between the `site_visits` tensor and metadata (`site_visits` / `visit_steps_json`)
+    and honoring legacy metadata visit lists before any ordinal fallback (`B10`)."""
+    keys = set(sf.keys())
+    raw_meta = {str(k): str(v) for k, v in (sf.metadata() or {}).items()}
+    meta_visits = parse_metadata_site_visits(raw_meta)
+    tensor_visits: list[int] | None = None
+    if "site_visits" in keys:
+        sv_t = sf.get_tensor("site_visits")
+        if sv_t.ndim != 1:
+            raise ValueError(f"Invalid site_visits tensor shape {tuple(sv_t.shape)}")
+        tensor_visits = [int(v) for v in sv_t.tolist()]
+    if tensor_visits is not None and meta_visits is not None and tensor_visits != meta_visits:
+        raise ValueError(
+            f"states.safetensors site_visits tensor {tensor_visits} != metadata {meta_visits}"
+        )
+    resolved = tensor_visits if tensor_visits is not None else meta_visits
+    if resolved is None:
+        if allow_ordinal_fallback and expected_n_sites is not None:
+            resolved = list(range(int(expected_n_sites)))
+        else:
+            raise ValueError(
+                "states.safetensors missing ordered 'site_visits' tensor and metadata"
+            )
+    if expected_n_sites is not None and len(resolved) != int(expected_n_sites):
+        raise ValueError(
+            f"states.safetensors site_visits length ({len(resolved)}) != n_sites ({expected_n_sites})"
+        )
+    return resolved
 
 
 def _resolve_symlink_or_dir_once_with_retry(link_or_dir: Path, base_dir: Path) -> Path | None:
@@ -307,7 +385,22 @@ def _resolve_symlink_or_dir_once_with_retry(link_or_dir: Path, base_dir: Path) -
     return last_dangling
 
 
-def _resolve_bundle_read_paths_detailed(bundle_dir: Path | str) -> _ResolvedReadPaths:
+def _resolve_bundle_read_paths_detailed(
+    bundle_dir: Path | str | BundlePaths | VerifiedBundleGeneration,
+) -> _ResolvedReadPaths:
+    if isinstance(bundle_dir, VerifiedBundleGeneration):
+        return _ResolvedReadPaths(
+            paths=bundle_dir.paths,
+            pinned_dir=bundle_dir.pinned_dir,
+            is_generational=bundle_dir.is_generational,
+        )
+    if isinstance(bundle_dir, BundlePaths):
+        pinned = bundle_dir.anchors_parquet.parent
+        return _ResolvedReadPaths(
+            paths=bundle_dir,
+            pinned_dir=pinned,
+            is_generational=_path_looks_like_generation_dir(pinned),
+        )
     root = Path(bundle_dir)
 
     # Case 1: Caller passed `<bundle_dir>/current` symlink directly as `bundle_dir`.
@@ -333,20 +426,56 @@ def _resolve_bundle_read_paths_detailed(bundle_dir: Path | str) -> _ResolvedRead
         )
 
     # Case 3: Caller passed `<bundle_dir>/generations/gen_<uuid>` directly or legacy flat `<bundle_dir>`.
+    is_gen_dir = _path_looks_like_generation_dir(root)
+    logical_root = root.parent.parent if is_gen_dir else root
     return _ResolvedReadPaths(
-        paths=BundlePaths.from_bundle_dir(root),
+        paths=_build_paths_in_pinned_dir(logical_root, root),
         pinned_dir=root,
-        is_generational=_path_looks_like_generation_dir(root),
+        is_generational=is_gen_dir,
     )
 
 
-def resolve_bundle_read_paths(bundle_dir: Path | str, *, verify: bool = False) -> BundlePaths:
+def resolve_and_verify_bundle_generation(
+    bundle_dir: Path | str | BundlePaths | VerifiedBundleGeneration,
+    *,
+    allow_large_file_stat_cache: bool = False,
+) -> VerifiedBundleGeneration:
+    """Resolve `<bundle_dir>/current` **once** to an immutable `generations/gen_<uuid>` directory
+    and verify `generation_manifest.json` SHA-256 digests and 4-member completeness (`B11`)."""
+    if isinstance(bundle_dir, VerifiedBundleGeneration):
+        return bundle_dir
+    resolved = _resolve_bundle_read_paths_detailed(bundle_dir)
+    manifest_obj: dict[str, Any] | None = None
+    if _manifest_present_or_required(resolved.pinned_dir, resolved.is_generational):
+        manifest_obj = verify_generation_manifest(
+            resolved.pinned_dir,
+            allow_large_file_stat_cache=allow_large_file_stat_cache,
+        )
+    else:
+        for req_name in REQUIRED_MEMBER_FILENAMES:
+            req_path = resolved.pinned_dir / req_name
+            if not req_path.is_file():
+                raise FileNotFoundError(f"Missing bundle file: {req_path}")
+    return VerifiedBundleGeneration(
+        paths=resolved.paths,
+        pinned_dir=resolved.pinned_dir,
+        logical_bundle_dir=resolved.paths.bundle_dir,
+        is_generational=resolved.is_generational,
+        manifest=manifest_obj,
+    )
+
+
+def resolve_bundle_read_paths(
+    bundle_dir: Path | str | BundlePaths | VerifiedBundleGeneration,
+    *,
+    verify: bool = False,
+) -> BundlePaths:
     """Resolve `<bundle_dir>/current` **once** (with a bounded 3-attempt retry loop on concurrent
     swap + cleanup) into concrete immutable paths inside `<bundle_dir>/generations/gen_<uuid>/`
     (never containing `/current/`), falling back to `<bundle_dir>/` for legacy flat bundles (`[R2-15]`)."""
+    if verify:
+        return resolve_and_verify_bundle_generation(bundle_dir).paths
     resolved = _resolve_bundle_read_paths_detailed(bundle_dir)
-    if verify and _manifest_present_or_required(resolved.pinned_dir, resolved.is_generational):
-        verify_generation_manifest(resolved.pinned_dir)
     return resolved.paths
 
 
@@ -937,6 +1066,27 @@ def _coerce_anchor_dict(rec: AnchorRecord | Mapping[str, Any]) -> dict[str, Any]
     }
 
 
+def _coerce_bool_presence_mask(
+    raw_mask: Sequence[bool] | torch.Tensor | None,
+    n_anchors: int,
+    has_tensor: bool,
+    mask_name: str,
+) -> torch.Tensor | None:
+    if raw_mask is None:
+        return None
+    if isinstance(raw_mask, torch.Tensor):
+        if raw_mask.dtype != torch.bool or raw_mask.ndim != 1:
+            raise ValueError(f"{mask_name} tensor must be 1D torch.bool, got {raw_mask.dtype} {tuple(raw_mask.shape)}")
+        mask_t = raw_mask.detach().cpu().contiguous()
+    else:
+        mask_t = torch.tensor([bool(x) for x in raw_mask], dtype=torch.bool)
+    if int(mask_t.shape[0]) != n_anchors:
+        raise ValueError(f"{mask_name} length ({int(mask_t.shape[0])}) != n_anchors ({n_anchors})")
+    if not has_tensor and bool(mask_t.any().item()):
+        raise ValueError(f"{mask_name} has True entries while corresponding tensor is None")
+    return mask_t
+
+
 def _write_unified_bundle_unlocked(
     root_dir: Path,
     *,
@@ -945,6 +1095,9 @@ def _write_unified_bundle_unlocked(
     resid_post: torch.Tensor,
     site_visits: Sequence[int] | torch.Tensor,
     h_final: torch.Tensor | None = None,
+    h_final_present: Sequence[bool] | torch.Tensor | None = None,
+    final_input_alpha: torch.Tensor | None = None,
+    final_input_alpha_present: Sequence[bool] | torch.Tensor | None = None,
     expert_fires: Sequence[ExpertFireRecord | Mapping[str, Any]] = (),
     attn_spans: Sequence[AttnSpanRecord | Mapping[str, Any]] = (),
     extra_metadata: Mapping[str, str] | None = None,
@@ -968,6 +1121,7 @@ def _write_unified_bundle_unlocked(
         sv_tensor = torch.tensor([int(v) for v in site_visits], dtype=torch.int16)
     if sv_tensor.ndim != 1:
         raise ValueError(f"site_visits must be 1D, got {tuple(sv_tensor.shape)}")
+    sv_list = [int(v) for v in sv_tensor.tolist()]
     n_sites = int(sv_tensor.shape[0])
     if n_sites == 0 and any(
         r["anchor_kind"] in ("k_div", "k_div_pre_cursor") or r["trajectory_role"] != "primary"
@@ -995,6 +1149,9 @@ def _write_unified_bundle_unlocked(
     ):
         raise ValueError("mlp_in and resid_post must contain strictly finite values")
 
+    hf_mask = _coerce_bool_presence_mask(
+        h_final_present, n_anchors, h_final is not None, "h_final_present"
+    )
     hf_tensor: torch.Tensor | None = None
     if h_final is not None:
         if h_final.ndim != 2 or tuple(int(x) for x in h_final.shape) != (n_anchors, hidden_size):
@@ -1004,6 +1161,28 @@ def _write_unified_bundle_unlocked(
         if n_anchors > 0 and not torch.isfinite(h_final.float()).all():
             raise ValueError("h_final must contain strictly finite values")
         hf_tensor = h_final.detach().cpu().to(torch.bfloat16).contiguous()
+        if hf_mask is not None and not bool(hf_mask.all().item()):
+            hf_tensor = torch.where(hf_mask.unsqueeze(-1), hf_tensor, torch.zeros_like(hf_tensor))
+
+    alpha_mask = _coerce_bool_presence_mask(
+        final_input_alpha_present, n_anchors, final_input_alpha is not None, "final_input_alpha_present"
+    )
+    alpha_tensor: torch.Tensor | None = None
+    if final_input_alpha is not None:
+        if final_input_alpha.ndim not in (1, 2) or int(final_input_alpha.shape[0]) != n_anchors:
+            raise ValueError(
+                f"final_input_alpha shape {tuple(final_input_alpha.shape)} incompatible with n_anchors={n_anchors}"
+            )
+        if final_input_alpha.ndim == 2 and int(final_input_alpha.shape[1]) not in (1, 5):
+            raise ValueError(
+                f"final_input_alpha cols {int(final_input_alpha.shape[1])} must be 1 or 5"
+            )
+        if n_anchors > 0 and not torch.isfinite(final_input_alpha.float()).all():
+            raise ValueError("final_input_alpha must contain strictly finite values")
+        alpha_tensor = final_input_alpha.detach().cpu().to(torch.bfloat16).contiguous()
+        if alpha_mask is not None and not bool(alpha_mask.all().item()):
+            m_view = alpha_mask if alpha_tensor.ndim == 1 else alpha_mask.unsqueeze(-1)
+            alpha_tensor = torch.where(m_view, alpha_tensor, torch.zeros_like(alpha_tensor))
 
     anchors_cols = {
         field.name: [row[field.name] for row in norm_anchors]
@@ -1098,6 +1277,13 @@ def _write_unified_bundle_unlocked(
     if extra_metadata:
         for k, v in extra_metadata.items():
             meta[str(k)] = str(v)
+    parsed_extra_sv = parse_metadata_site_visits(meta)
+    if parsed_extra_sv is not None and parsed_extra_sv != sv_list:
+        raise ValueError(
+            f"extra_metadata site_visits {parsed_extra_sv} != site_visits tensor {sv_list}"
+        )
+    meta["site_visits"] = json.dumps(sv_list)
+    meta["visit_steps_json"] = json.dumps(sv_list)
 
     states_tensors: dict[str, torch.Tensor] = {
         "mlp_in": mlp_in.detach().cpu().to(torch.bfloat16).contiguous(),
@@ -1106,6 +1292,12 @@ def _write_unified_bundle_unlocked(
     }
     if hf_tensor is not None:
         states_tensors["h_final"] = hf_tensor
+        if hf_mask is not None:
+            states_tensors["h_final_present"] = hf_mask
+    if alpha_tensor is not None:
+        states_tensors["final_input_alpha"] = alpha_tensor
+        if alpha_mask is not None:
+            states_tensors["final_input_alpha_present"] = alpha_mask
 
     published = _publish_generation_unlocked(
         root_dir,
@@ -1128,6 +1320,9 @@ def write_unified_bundle(
     resid_post: torch.Tensor,
     site_visits: Sequence[int] | torch.Tensor,
     h_final: torch.Tensor | None = None,
+    h_final_present: Sequence[bool] | torch.Tensor | None = None,
+    final_input_alpha: torch.Tensor | None = None,
+    final_input_alpha_present: Sequence[bool] | torch.Tensor | None = None,
     expert_fires: Sequence[ExpertFireRecord | Mapping[str, Any]] = (),
     attn_spans: Sequence[AttnSpanRecord | Mapping[str, Any]] = (),
     extra_metadata: Mapping[str, str] | None = None,
@@ -1143,10 +1338,184 @@ def write_unified_bundle(
             resid_post=resid_post,
             site_visits=site_visits,
             h_final=h_final,
+            h_final_present=h_final_present,
+            final_input_alpha=final_input_alpha,
+            final_input_alpha_present=final_input_alpha_present,
             expert_fires=expert_fires,
             attn_spans=attn_spans,
             extra_metadata=extra_metadata,
         )
+
+
+def append_states_safetensors(
+    dest_path: Path | str,
+    next_source: Path | str | bytes,
+) -> dict[str, Any]:
+    """Append `next_source` `states.safetensors` onto `dest_path` atomically with `1:1` parity to
+    Rust `append_d1_states_safetensors` (`B10`):
+    - Enforces ordered `site_visits` equality across both tensor-backed and metadata-only slabs,
+    - Preserves native tensor dtypes (`BF16` or `F32`) and ancillary metadata/tensors,
+    - Preserves measured `h_final` / `final_input_alpha` rows across partial appends via `BOOL`
+      `h_final_present` / `final_input_alpha_present` masks (`0` whole-column drop).
+    """
+    from safetensors.torch import load as load_safetensors_bytes
+
+    dest = Path(dest_path)
+    tmp_next: Path | None = None
+    if isinstance(next_source, (bytes, bytearray)):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_next = _tmp_sibling_path(dest)
+        tmp_next.write_bytes(bytes(next_source))
+        next_file = tmp_next
+    else:
+        next_file = Path(next_source)
+
+    def _read_slab(p: Path) -> tuple[dict[str, torch.Tensor], dict[str, str], list[int]]:
+        with safe_open(str(p), framework="pt", device="cpu") as sf:
+            meta = {str(k): str(v) for k, v in (sf.metadata() or {}).items()}
+            keys = set(sf.keys())
+            for rk in ("mlp_in", "resid_post"):
+                if rk not in keys:
+                    raise ValueError(f"{p} missing required tensor {rk!r}")
+            t_map = {k: sf.get_tensor(k) for k in sorted(keys)}
+            mlp_t = t_map["mlp_in"]
+            res_t = t_map["resid_post"]
+            if mlp_t.ndim != 3 or tuple(mlp_t.shape) != tuple(res_t.shape):
+                raise ValueError(f"{p} mismatched 3D state shapes: {tuple(mlp_t.shape)} vs {tuple(res_t.shape)}")
+            if mlp_t.dtype not in (torch.bfloat16, torch.float32) or res_t.dtype != mlp_t.dtype:
+                raise ValueError(f"{p} unsupported or mismatched state dtypes: {mlp_t.dtype} vs {res_t.dtype}")
+            sv = extract_ordered_site_visits(
+                sf, expected_n_sites=int(mlp_t.shape[1]), allow_ordinal_fallback=False
+            )
+            return t_map, meta, sv
+
+    try:
+        next_tensors, next_meta, next_sv = _read_slab(next_file)
+        next_n, n_sites, hidden_size = (int(x) for x in next_tensors["mlp_in"].shape)
+        if not dest.is_file():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            out_meta = dict(next_meta)
+            out_meta.setdefault("schema_version", BUNDLE_SCHEMA_VERSION)
+            out_meta["n_anchors"] = str(next_n)
+            out_meta["n_sites"] = str(n_sites)
+            out_meta["hidden_size"] = str(hidden_size)
+            out_meta["site_visits"] = json.dumps(next_sv)
+            out_meta["visit_steps_json"] = json.dumps(next_sv)
+            out_tensors = dict(next_tensors)
+            out_tensors["site_visits"] = torch.tensor(next_sv, dtype=torch.int16)
+            _save_safetensors_atomic(out_tensors, dest, out_meta)
+            return {"n_anchors": next_n, "n_sites": n_sites, "hidden_size": hidden_size}
+
+        prior_tensors, prior_meta, prior_sv = _read_slab(dest)
+        prior_n, prior_sites, prior_d = (int(x) for x in prior_tensors["mlp_in"].shape)
+        if prior_sv != next_sv or prior_sites != n_sites:
+            raise ValueError(
+                f"Incompatible ordered site_visits across states.safetensors append: prior={prior_sv} vs incoming={next_sv}"
+            )
+        if prior_d != hidden_size:
+            raise ValueError(
+                f"Incompatible hidden_size across states.safetensors append: prior={prior_d} vs incoming={hidden_size}"
+            )
+        if prior_tensors["mlp_in"].dtype != next_tensors["mlp_in"].dtype:
+            raise ValueError(
+                f"Incompatible state dtype across states.safetensors append: prior={prior_tensors['mlp_in'].dtype} vs incoming={next_tensors['mlp_in'].dtype}"
+            )
+
+        total_n = prior_n + next_n
+        out_tensors = {
+            "mlp_in": torch.cat([prior_tensors["mlp_in"], next_tensors["mlp_in"]], dim=0).contiguous(),
+            "resid_post": torch.cat([prior_tensors["resid_post"], next_tensors["resid_post"]], dim=0).contiguous(),
+            "site_visits": torch.tensor(prior_sv, dtype=torch.int16),
+        }
+
+        def _merge_opt(val_key: str, mask_key: str) -> None:
+            p_val = prior_tensors.get(val_key)
+            n_val = next_tensors.get(val_key)
+            if p_val is None and n_val is None:
+                return
+            ref = p_val if p_val is not None else n_val
+            assert ref is not None
+            if p_val is not None and n_val is not None:
+                if p_val.dtype != n_val.dtype or tuple(p_val.shape[1:]) != tuple(n_val.shape[1:]):
+                    raise ValueError(
+                        f"Incompatible {val_key} shape/dtype across append: {p_val.dtype}{tuple(p_val.shape)} vs {n_val.dtype}{tuple(n_val.shape)}"
+                    )
+            tail_shape = tuple(int(x) for x in ref.shape[1:])
+            p_mask = (
+                prior_tensors[mask_key].to(torch.bool)
+                if mask_key in prior_tensors
+                else torch.full((prior_n,), p_val is not None, dtype=torch.bool)
+            )
+            n_mask = (
+                next_tensors[mask_key].to(torch.bool)
+                if mask_key in next_tensors
+                else torch.full((next_n,), n_val is not None, dtype=torch.bool)
+            )
+            if int(p_mask.shape[0]) != prior_n or int(n_mask.shape[0]) != next_n:
+                raise ValueError(f"Invalid {mask_key} length during append")
+            p_eff = (
+                p_val
+                if p_val is not None
+                else torch.zeros((prior_n, *tail_shape), dtype=ref.dtype)
+            )
+            n_eff = (
+                n_val
+                if n_val is not None
+                else torch.zeros((next_n, *tail_shape), dtype=ref.dtype)
+            )
+            merged_mask = torch.cat([p_mask, n_mask], dim=0).contiguous()
+            out_tensors[val_key] = torch.cat([p_eff, n_eff], dim=0).contiguous()
+            if (mask_key in prior_tensors) or (mask_key in next_tensors) or not bool(merged_mask.all().item()):
+                out_tensors[mask_key] = merged_mask
+
+        _merge_opt("h_final", "h_final_present")
+        _merge_opt("final_input_alpha", "final_input_alpha_present")
+
+        handled = {
+            "mlp_in",
+            "resid_post",
+            "site_visits",
+            "h_final",
+            "h_final_present",
+            "final_input_alpha",
+            "final_input_alpha_present",
+        }
+        for anc_k in sorted((set(prior_tensors.keys()) | set(next_tensors.keys())) - handled):
+            if anc_k in prior_tensors and anc_k in next_tensors:
+                pt = prior_tensors[anc_k]
+                nt = next_tensors[anc_k]
+                if pt.ndim >= 1 and int(pt.shape[0]) == prior_n and int(nt.shape[0]) == next_n and tuple(pt.shape[1:]) == tuple(nt.shape[1:]) and pt.dtype == nt.dtype:
+                    out_tensors[anc_k] = torch.cat([pt, nt], dim=0).contiguous()
+                elif pt.dtype == nt.dtype and tuple(pt.shape) == tuple(nt.shape) and torch.equal(pt, nt):
+                    out_tensors[anc_k] = pt
+                else:
+                    raise ValueError(f"Incompatible ancillary tensor {anc_k!r} across append")
+            elif anc_k in prior_tensors and prior_n == 0:
+                continue
+            elif anc_k in next_tensors and prior_n == 0:
+                out_tensors[anc_k] = next_tensors[anc_k]
+            elif anc_k in prior_tensors and next_n == 0:
+                out_tensors[anc_k] = prior_tensors[anc_k]
+            else:
+                raise ValueError(f"Ancillary tensor {anc_k!r} missing from one non-empty slab during append")
+
+        merged_meta = dict(next_meta)
+        merged_meta.update(prior_meta)
+        merged_meta["schema_version"] = prior_meta.get("schema_version", BUNDLE_SCHEMA_VERSION)
+        merged_meta["n_anchors"] = str(total_n)
+        merged_meta["n_sites"] = str(n_sites)
+        merged_meta["hidden_size"] = str(hidden_size)
+        merged_meta["site_visits"] = json.dumps(prior_sv)
+        merged_meta["visit_steps_json"] = json.dumps(prior_sv)
+        _save_safetensors_atomic(out_tensors, dest, merged_meta)
+        _ = load_safetensors_bytes
+        return {"n_anchors": total_n, "n_sites": n_sites, "hidden_size": hidden_size}
+    finally:
+        if tmp_next is not None:
+            try:
+                tmp_next.unlink()
+            except OSError:
+                pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -1272,10 +1641,12 @@ def _open_read_and_validate_parquet_tables(
     return anchors_tbl, ef_tbl, as_tbl, actual_digests, manifest_obj
 
 
-def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
+def validate_unified_bundle(
+    bundle_dir: Path | str | BundlePaths | VerifiedBundleGeneration,
+) -> dict[str, Any]:
     """Validate strict PyArrow schemas, `0` float-vector Parquet columns, `0..N-1` `anchor_id`
     bijection, pinned `generations/gen_<uuid>/` `generation_manifest.json` SHA-256 digests across
-    all 4 open files, and `bfloat16` `states.safetensors` shapes (`[R2-15]`)."""
+    all 4 open files, and `bfloat16`/`float32` `states.safetensors` shapes (`[R2-15]`, `B10`)."""
     resolved = _resolve_bundle_read_paths_detailed(bundle_dir)
     paths = resolved.paths
     anchors_tbl, ef_tbl, as_tbl, _, _ = _open_read_and_validate_parquet_tables(resolved)
@@ -1289,9 +1660,9 @@ def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
         mlp_sl = sf.get_slice("mlp_in")
         res_sl = sf.get_slice("resid_post")
         sv_sl = sf.get_slice("site_visits")
-        if mlp_sl.get_dtype() != "BF16" or res_sl.get_dtype() != "BF16":
+        if mlp_sl.get_dtype() not in ("BF16", "F32") or res_sl.get_dtype() != mlp_sl.get_dtype():
             raise ValueError(
-                f"states.safetensors mlp_in/resid_post must be BF16, got ({mlp_sl.get_dtype()}, {res_sl.get_dtype()})"
+                f"states.safetensors mlp_in/resid_post must be BF16 or matching F32, got ({mlp_sl.get_dtype()}, {res_sl.get_dtype()})"
             )
         if sv_sl.get_dtype() != "I16":
             raise ValueError(f"states.safetensors site_visits must be I16, got {sv_sl.get_dtype()}")
@@ -1301,6 +1672,7 @@ def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
         if len(sv_shape) != 1:
             raise ValueError(f"Invalid site_visits shape {sv_shape}")
         n_sites = sv_shape[0]
+        extract_ordered_site_visits(sf, expected_n_sites=n_sites, allow_ordinal_fallback=False)
         if mlp_shape != res_shape or len(mlp_shape) != 3:
             raise ValueError(f"Mismatched 3D state shapes: mlp_in={mlp_shape}, resid_post={res_shape}")
         if mlp_shape[0] != n_anchors or mlp_shape[1] != n_sites:
@@ -1310,12 +1682,43 @@ def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
         hidden_size = mlp_shape[2]
         if "h_final" in keys:
             hf_sl = sf.get_slice("h_final")
-            if hf_sl.get_dtype() != "BF16":
-                raise ValueError(f"states.safetensors h_final must be BF16, got {hf_sl.get_dtype()}")
+            if hf_sl.get_dtype() not in ("BF16", "F32"):
+                raise ValueError(
+                    f"states.safetensors h_final must be BF16 or F32, got {hf_sl.get_dtype()}"
+                )
             hf_shape = tuple(int(x) for x in hf_sl.get_shape())
             if hf_shape != (n_anchors, hidden_size):
                 raise ValueError(
                     f"states.safetensors h_final shape {hf_shape} != (n_anchors={n_anchors}, hidden_size={hidden_size})"
+                )
+        if "h_final_present" in keys:
+            if "h_final" not in keys:
+                raise ValueError("states.safetensors contains h_final_present without h_final")
+            hfp_sl = sf.get_slice("h_final_present")
+            if hfp_sl.get_dtype() != "BOOL" or tuple(int(x) for x in hfp_sl.get_shape()) != (n_anchors,):
+                raise ValueError(
+                    f"states.safetensors h_final_present must be BOOL [{n_anchors}], got {hfp_sl.get_dtype()} {tuple(hfp_sl.get_shape())}"
+                )
+        if "final_input_alpha" in keys:
+            fia_sl = sf.get_slice("final_input_alpha")
+            if fia_sl.get_dtype() not in ("BF16", "F32"):
+                raise ValueError(
+                    f"states.safetensors final_input_alpha must be BF16 or F32, got {fia_sl.get_dtype()}"
+                )
+            fia_shape = tuple(int(x) for x in fia_sl.get_shape())
+            if fia_shape not in ((n_anchors,), (n_anchors, 1), (n_anchors, 5)):
+                raise ValueError(
+                    f"states.safetensors final_input_alpha shape {fia_shape} must be ({n_anchors},) or ({n_anchors}, 1|5)"
+                )
+        if "final_input_alpha_present" in keys:
+            if "final_input_alpha" not in keys:
+                raise ValueError(
+                    "states.safetensors contains final_input_alpha_present without final_input_alpha"
+                )
+            fiap_sl = sf.get_slice("final_input_alpha_present")
+            if fiap_sl.get_dtype() != "BOOL" or tuple(int(x) for x in fiap_sl.get_shape()) != (n_anchors,):
+                raise ValueError(
+                    f"states.safetensors final_input_alpha_present must be BOOL [{n_anchors}]"
                 )
 
     return {
@@ -1330,7 +1733,9 @@ def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
 validate_bundle_dir = validate_unified_bundle
 
 
-def load_bundle(bundle_dir: Path | str) -> LoadedUnifiedBundle:
+def load_bundle(
+    bundle_dir: Path | str | BundlePaths | VerifiedBundleGeneration,
+) -> LoadedUnifiedBundle:
     """Pin `<bundle_dir>/current` once to an immutable `generations/gen_<uuid>` snapshot, verify
     `generation_manifest.json` member SHA-256 digests across all 4 open files, and load the
     complete `Parquet + states.safetensors` bundle (`[R2-15]`)."""
@@ -1348,13 +1753,14 @@ def load_bundle(bundle_dir: Path | str) -> LoadedUnifiedBundle:
         states_meta = dict(sf.metadata() or {})
         for k in sorted(keys):
             states[k] = sf.get_tensor(k)
+        sv_t = states["site_visits"]
+        if sv_t.ndim != 1:
+            raise ValueError(f"Invalid site_visits shape {tuple(sv_t.shape)}")
+        n_sites = int(sv_t.shape[0])
+        extract_ordered_site_visits(sf, expected_n_sites=n_sites, allow_ordinal_fallback=False)
 
     mlp_t = states["mlp_in"]
     res_t = states["resid_post"]
-    sv_t = states["site_visits"]
-    if sv_t.ndim != 1:
-        raise ValueError(f"Invalid site_visits shape {tuple(sv_t.shape)}")
-    n_sites = int(sv_t.shape[0])
     if mlp_t.ndim != 3 or tuple(mlp_t.shape) != tuple(res_t.shape):
         raise ValueError(
             f"Mismatched 3D state shapes: mlp_in={tuple(mlp_t.shape)}, resid_post={tuple(res_t.shape)}"
@@ -1368,6 +1774,12 @@ def load_bundle(bundle_dir: Path | str) -> LoadedUnifiedBundle:
         if hf_t.ndim != 2 or tuple(hf_t.shape) != (n_anchors, int(mlp_t.shape[2])):
             raise ValueError(
                 f"states.safetensors h_final shape {tuple(hf_t.shape)} != ({n_anchors}, {int(mlp_t.shape[2])})"
+            )
+    if "h_final_present" in states:
+        hfp_t = states["h_final_present"]
+        if hfp_t.dtype != torch.bool or tuple(hfp_t.shape) != (n_anchors,):
+            raise ValueError(
+                f"states.safetensors h_final_present must be torch.bool ({n_anchors},), got {hfp_t.dtype} {tuple(hfp_t.shape)}"
             )
 
     return LoadedUnifiedBundle(
@@ -1387,7 +1799,7 @@ def _sql_quote_path(path: Path) -> str:
 
 
 def open_bundle_duckdb(
-    bundle_dir: Path | str,
+    bundle_dir: Path | str | BundlePaths | VerifiedBundleGeneration,
     *,
     verify_hashes: bool = True,
 ) -> duckdb.DuckDBPyConnection:
@@ -1420,12 +1832,25 @@ def open_bundle_duckdb(
     return con
 
 
+_SAFETENSORS_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "I16": torch.int16,
+    "I32": torch.int32,
+    "I64": torch.int64,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
+
+
 def _slice_mmap_tensor_rows(tensor_slice: Any, ids_np: np.ndarray) -> torch.Tensor:
     """Zero-copy mmap slice from `safe_open(...).get_slice(name)` indexed by `int64` `anchor_id`s."""
     n_sel = int(ids_np.shape[0])
     full_shape = tuple(int(x) for x in tensor_slice.get_shape())
     if n_sel == 0:
-        return torch.empty((0, *full_shape[1:]), dtype=torch.bfloat16)
+        dt = _SAFETENSORS_DTYPE_TO_TORCH.get(str(tensor_slice.get_dtype()), torch.bfloat16)
+        return torch.empty((0, *full_shape[1:]), dtype=dt)
     if n_sel == 1:
         idx0 = int(ids_np[0])
         return tensor_slice[idx0 : idx0 + 1]
@@ -1450,7 +1875,7 @@ def _get_thread_local_query_duckdb() -> duckdb.DuckDBPyConnection:
 
 
 def query_anchor_tensors(
-    bundle_dir: Path | str,
+    bundle_dir: Path | str | BundlePaths | VerifiedBundleGeneration,
     sql_where: str | None = None,
     *,
     sql_query: str | None = None,
@@ -1521,10 +1946,11 @@ def query_anchor_tensors(
                 raise ValueError(
                     f"CorruptBundleManifest: manifest n_anchors={manifest_obj['n_anchors']} != states.safetensors rows={st_n_anchors}"
                 )
-        site_visits = sf.get_tensor("site_visits")
+        sv_list = extract_ordered_site_visits(sf, allow_ordinal_fallback=False)
+        site_visits = torch.tensor(sv_list, dtype=torch.int16)
         for key in tensor_keys:
             raw = _slice_mmap_tensor_rows(sf.get_slice(key), ids_np)
-            tensors_out[key] = rearrange(raw, einops_pattern)
+            tensors_out[key] = rearrange(raw, einops_pattern) if raw.ndim == 3 else raw
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return QueriedAnchorTensors(

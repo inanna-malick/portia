@@ -1087,6 +1087,120 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "CorruptBundleManifest"):
                 load_bundle(bdir_no_man)
 
+    def test_astra_b10_append_states_preserves_metadata_visits_native_dtype_and_partial_h_final_mask(self) -> None:
+        from safetensors import safe_open
+        from inkling_lab.bundle_io import (
+            AnchorRecord,
+            append_states_safetensors,
+            load_bundle,
+            query_anchor_tensors,
+            resolve_and_verify_bundle_generation,
+            validate_unified_bundle,
+            write_unified_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d = 16
+            prior_st = root / "states.safetensors"
+            # Legacy slab with metadata-only ordered visits `[47, 5]`, native F32 tensors, `h_final`, and ancillary metadata/tensor:
+            save_file(
+                {
+                    "mlp_in": torch.full((2, 2, d), 1.25, dtype=torch.float32),
+                    "resid_post": torch.full((2, 2, d), -2.5, dtype=torch.float32),
+                    "h_final": torch.full((2, d), 7.75, dtype=torch.float32),
+                    "aux_tag_ids": torch.tensor([10, 20], dtype=torch.int32),
+                },
+                str(prior_st),
+                metadata={
+                    "site_visits": "[47, 5]",
+                    "custom_provenance": "keep-me",
+                },
+            )
+
+            # 1. Appending reversed visit order `[5, 47]` MUST fail closed instead of overwriting metadata-only order:
+            bad_next = root / "bad_next.safetensors"
+            save_file(
+                {
+                    "mlp_in": torch.ones((1, 2, d), dtype=torch.float32),
+                    "resid_post": torch.ones((1, 2, d), dtype=torch.float32),
+                    "site_visits": torch.tensor([5, 47], dtype=torch.int16),
+                },
+                str(bad_next),
+            )
+            with self.assertRaisesRegex(ValueError, "site_visits"):
+                append_states_safetensors(prior_st, bad_next)
+
+            # 2. Appending matching `[47, 5]` WITHOUT `h_final` preserves native F32 dtype, ancillary metadata,
+            #    and existing `h_final` rows with `h_final_present = [True, True, False]`:
+            sib_no_hf = root / "sib_no_hf.safetensors"
+            save_file(
+                {
+                    "mlp_in": torch.full((1, 2, d), 3.0, dtype=torch.float32),
+                    "resid_post": torch.full((1, 2, d), -4.0, dtype=torch.float32),
+                    "site_visits": torch.tensor([47, 5], dtype=torch.int16),
+                    "aux_tag_ids": torch.tensor([30], dtype=torch.int32),
+                },
+                str(sib_no_hf),
+            )
+            stats = append_states_safetensors(prior_st, sib_no_hf)
+            self.assertEqual(stats["n_anchors"], 3)
+
+            with safe_open(str(prior_st), framework="pt", device="cpu") as sf:
+                meta = dict(sf.metadata() or {})
+                self.assertEqual(meta.get("custom_provenance"), "keep-me")
+                self.assertEqual(json.loads(meta["site_visits"]), [47, 5])
+                self.assertEqual(sf.get_tensor("site_visits").tolist(), [47, 5])
+                self.assertEqual(sf.get_slice("mlp_in").get_dtype(), "F32")
+                self.assertEqual(sf.get_slice("h_final").get_dtype(), "F32")
+                self.assertEqual(sf.get_tensor("h_final_present").tolist(), [True, True, False])
+                self.assertTrue(torch.allclose(sf.get_tensor("h_final")[:2], torch.full((2, d), 7.75)))
+                self.assertTrue(torch.allclose(sf.get_tensor("h_final")[2], torch.zeros((d,))))
+                self.assertEqual(sf.get_tensor("aux_tag_ids").tolist(), [10, 20, 30])
+
+            # 3. Full `write_unified_bundle` + `query_anchor_tensors` with `h_final_present` & `final_input_alpha`:
+            bdir = root / "masked_bundle"
+            anchors = [
+                AnchorRecord(
+                    anchor_id=i,
+                    parent_anchor_id=None if i == 0 else 0,
+                    run_id="r_mask",
+                    task_id=f"t_{i}",
+                    arm="patch",
+                    habitat="Rust",
+                    turn_seq=i,
+                    anchor_kind="cot_end_handoff",
+                    h0_pass=(i == 0),
+                )
+                for i in range(3)
+            ]
+            hf = torch.tensor([[1.0] * d, [2.0] * d, [99.0] * d], dtype=torch.float32)
+            alpha = torch.tensor([[0.1, 0.1, 0.2, 0.2, 0.4], [0.2, 0.2, 0.2, 0.1, 0.3], [1.0] * 5], dtype=torch.float32)
+            write_unified_bundle(
+                bdir,
+                anchors=anchors,
+                mlp_in=torch.ones((3, 2, d), dtype=torch.float32),
+                resid_post=torch.ones((3, 2, d), dtype=torch.float32),
+                site_visits=[41, 47],
+                h_final=hf,
+                h_final_present=[True, True, False],
+                final_input_alpha=alpha,
+                final_input_alpha_present=[True, True, False],
+            )
+            validate_unified_bundle(bdir)
+            pinned = resolve_and_verify_bundle_generation(bdir)
+            loaded = load_bundle(pinned)
+            self.assertEqual(loaded.states["h_final_present"].tolist(), [True, True, False])
+            self.assertEqual(float(loaded.states["h_final"][2].abs().max().item()), 0.0)
+            q = query_anchor_tensors(
+                pinned,
+                sql_where="anchor_id IN (0, 2)",
+                tensor_keys=("mlp_in", "h_final", "h_final_present", "final_input_alpha", "final_input_alpha_present"),
+            )
+            self.assertEqual(q["h_final_present"].tolist(), [True, False])
+            self.assertEqual(q["final_input_alpha_present"].tolist(), [True, False])
+            self.assertEqual(tuple(q["final_input_alpha"].shape), (2, 5))
+
 
 if __name__ == "__main__":
     unittest.main()

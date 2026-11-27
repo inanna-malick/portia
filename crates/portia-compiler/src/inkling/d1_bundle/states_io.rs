@@ -16,9 +16,45 @@ struct StateTensorViews<'a> {
     mlp_in: TensorView<'a>,
     resid_post: TensorView<'a>,
     h_final: Option<TensorView<'a>>,
+    h_final_present: Option<Vec<bool>>,
+    final_input_alpha: Option<TensorView<'a>>,
+    final_input_alpha_cols: usize,
+    final_input_alpha_present: Option<Vec<bool>>,
     site_visits: Vec<i16>,
     metadata: HashMap<String, String>,
     unknown_tensor: Option<String>,
+}
+
+fn decode_bool_mask_view(
+    view: &TensorView<'_>,
+    expected_rows: usize,
+    name: &str,
+    path: &Path,
+) -> Result<Vec<bool>, InklingCompilerError> {
+    if view.dtype() != Dtype::BOOL || view.shape() != [expected_rows] {
+        return Err(bundle_io_err(
+            path,
+            format!(
+                "expected BOOL {name} [{expected_rows}], got {:?} {:?}",
+                view.dtype(),
+                view.shape()
+            ),
+        ));
+    }
+    let mut out = Vec::with_capacity(expected_rows);
+    for &b in view.data() {
+        match b {
+            0 => out.push(false),
+            1 => out.push(true),
+            other => {
+                return Err(bundle_io_err(
+                    path,
+                    format!("invalid BOOL byte {other} in {name}"),
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl<'a> StateTensorViews<'a> {
@@ -50,14 +86,60 @@ impl<'a> StateTensorViews<'a> {
                 )));
             }
         }
-        // Older captures can carry the ordered visit array as a JSON string in metadata.
-        let legacy_visits = metadata
-            .get("site_visits")
-            .map(|value| {
-                serde_json::from_str::<Vec<i16>>(value)
-                    .map_err(|e| err(format!("invalid site_visits metadata: {e}")))
-            })
+        let h_final_present = tensors
+            .tensor("h_final_present")
+            .ok()
+            .map(|v| decode_bool_mask_view(&v, *rows, "h_final_present", path))
             .transpose()?;
+        if h_final_present.is_some() && h_final.is_none() {
+            return Err(err("h_final_present tensor exists without h_final".into()));
+        }
+
+        let final_input_alpha = tensors.tensor("final_input_alpha").ok();
+        let final_input_alpha_cols = if let Some(alpha) = &final_input_alpha {
+            match alpha.shape() {
+                [r] if *r == *rows => 1usize,
+                [r, cols] if *r == *rows && *cols >= 1 => *cols,
+                other => {
+                    return Err(err(format!(
+                        "expected final_input_alpha [{rows}] or [{rows}, C], got {other:?}"
+                    )));
+                }
+            }
+        } else {
+            0usize
+        };
+        let final_input_alpha_present = tensors
+            .tensor("final_input_alpha_present")
+            .ok()
+            .map(|v| decode_bool_mask_view(&v, *rows, "final_input_alpha_present", path))
+            .transpose()?;
+        if final_input_alpha_present.is_some() && final_input_alpha.is_none() {
+            return Err(err(
+                "final_input_alpha_present tensor exists without final_input_alpha".into(),
+            ));
+        }
+
+        // Older captures can carry the ordered visit array as a JSON string in metadata.
+        let parse_meta_visits = |key: &str| -> Result<Option<Vec<i16>>, InklingCompilerError> {
+            metadata
+                .get(key)
+                .map(|value| {
+                    serde_json::from_str::<Vec<i16>>(value)
+                        .map_err(|e| err(format!("invalid {key} metadata: {e}")))
+                })
+                .transpose()
+        };
+        let meta_sv = parse_meta_visits("site_visits")?;
+        let meta_vs_json = parse_meta_visits("visit_steps_json")?;
+        if let (Some(ref a), Some(ref b)) = (&meta_sv, &meta_vs_json) {
+            if a != b {
+                return Err(err(
+                    "metadata site_visits and visit_steps_json disagree".into()
+                ));
+            }
+        }
+        let legacy_visits = meta_sv.or(meta_vs_json);
         let site_visits = if let Ok(visits) = tensors.tensor("site_visits") {
             if visits.dtype() != Dtype::I16 || visits.shape() != [*sites] {
                 return Err(err(format!(
@@ -87,12 +169,27 @@ impl<'a> StateTensorViews<'a> {
         let unknown_tensor = tensors
             .names()
             .into_iter()
-            .find(|name| !matches!(*name, "mlp_in" | "resid_post" | "h_final" | "site_visits"))
+            .find(|name| {
+                !matches!(
+                    *name,
+                    "mlp_in"
+                        | "resid_post"
+                        | "h_final"
+                        | "h_final_present"
+                        | "final_input_alpha"
+                        | "final_input_alpha_present"
+                        | "site_visits"
+                )
+            })
             .map(str::to_owned);
         Ok(Self {
             mlp_in,
             resid_post,
             h_final,
+            h_final_present,
+            final_input_alpha,
+            final_input_alpha_cols,
+            final_input_alpha_present,
             site_visits,
             metadata,
             unknown_tensor,
@@ -112,6 +209,10 @@ impl<'a> StateTensorViews<'a> {
                 .h_final
                 .as_ref()
                 .is_some_and(|h| !matches!(h.dtype(), Dtype::BF16 | Dtype::F32))
+            || self
+                .final_input_alpha
+                .as_ref()
+                .is_some_and(|a| !matches!(a.dtype(), Dtype::BF16 | Dtype::F32))
         {
             return Err(bundle_io_err(
                 path,
@@ -131,6 +232,10 @@ pub struct D1StatesTensors {
     pub mlp_in_bf16: Vec<bf16>,
     pub resid_post_bf16: Vec<bf16>,
     pub h_final_bf16: Option<Vec<bf16>>,
+    pub h_final_present: Option<Vec<bool>>,
+    pub final_input_alpha_bf16: Option<Vec<bf16>>,
+    pub final_input_alpha_cols: usize,
+    pub final_input_alpha_present: Option<Vec<bool>>,
     pub extra_metadata: BTreeMap<String, String>,
 }
 
@@ -190,6 +295,7 @@ impl D1StatesTensors {
             }
             None => None,
         };
+        let h_final_present = h_final_bf16.as_ref().map(|_| vec![true; n_anchors]);
         Ok(Self {
             site_visits,
             n_anchors,
@@ -197,8 +303,146 @@ impl D1StatesTensors {
             mlp_in_bf16: mlp_in.iter().copied().map(bf16::from_f32).collect(),
             resid_post_bf16: resid_post.iter().copied().map(bf16::from_f32).collect(),
             h_final_bf16,
+            h_final_present,
+            final_input_alpha_bf16: None,
+            final_input_alpha_cols: 0,
+            final_input_alpha_present: None,
             extra_metadata: BTreeMap::new(),
         })
+    }
+
+    /// Attach an explicit per-anchor `h_final_present` mask, zeroing unmeasured rows in `h_final_bf16`
+    /// (or dropping `h_final_bf16` if zero rows remain measured).
+    pub fn with_h_final_present(mut self, present: Vec<bool>) -> Result<Self, InklingCompilerError> {
+        if present.len() != self.n_anchors {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "D1StatesTensors::with_h_final_present",
+                expected: self.n_anchors,
+                actual: present.len(),
+            });
+        }
+        if !present.iter().any(|&b| b) {
+            self.h_final_bf16 = None;
+            self.h_final_present = None;
+            return Ok(self);
+        }
+        let Some(ref mut hf) = self.h_final_bf16 else {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "D1StatesTensors::with_h_final_present",
+                reason: "cannot mark h_final_present=true when h_final_bf16 is None".to_string(),
+            });
+        };
+        if hf.len() != self.n_anchors * self.hidden_size {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "D1StatesTensors::with_h_final_present::h_final_len",
+                expected: self.n_anchors * self.hidden_size,
+                actual: hf.len(),
+            });
+        }
+        for (row_idx, &is_present) in present.iter().enumerate() {
+            if !is_present {
+                let start = row_idx * self.hidden_size;
+                hf[start..start + self.hidden_size].fill(bf16::ZERO);
+            }
+        }
+        self.h_final_present = Some(present);
+        Ok(self)
+    }
+
+    /// Attach per-anchor `final_input_alpha` reader weights (`[n_anchors, cols]`) and optional presence mask.
+    pub fn with_final_input_alpha_f32(
+        mut self,
+        cols: usize,
+        alpha: &[f32],
+        present: Option<Vec<bool>>,
+    ) -> Result<Self, InklingCompilerError> {
+        if cols == 0 {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "D1StatesTensors::with_final_input_alpha_f32",
+                reason: "cols must be >= 1".to_string(),
+            });
+        }
+        if alpha.len() != self.n_anchors * cols {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "D1StatesTensors::with_final_input_alpha_f32",
+                expected: self.n_anchors * cols,
+                actual: alpha.len(),
+            });
+        }
+        if alpha.iter().any(|v| !v.is_finite()) {
+            return Err(InklingCompilerError::NonFinite {
+                context: "D1StatesTensors::with_final_input_alpha_f32",
+            });
+        }
+        let mask = match present {
+            Some(m) => {
+                if m.len() != self.n_anchors {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context: "D1StatesTensors::with_final_input_alpha_f32::present",
+                        expected: self.n_anchors,
+                        actual: m.len(),
+                    });
+                }
+                m
+            }
+            None => vec![true; self.n_anchors],
+        };
+        if !mask.iter().any(|&b| b) {
+            self.final_input_alpha_bf16 = None;
+            self.final_input_alpha_cols = 0;
+            self.final_input_alpha_present = None;
+            return Ok(self);
+        }
+        let mut buf: Vec<bf16> = alpha.iter().copied().map(bf16::from_f32).collect();
+        for (row_idx, &is_present) in mask.iter().enumerate() {
+            if !is_present {
+                let start = row_idx * cols;
+                buf[start..start + cols].fill(bf16::ZERO);
+            }
+        }
+        self.final_input_alpha_bf16 = Some(buf);
+        self.final_input_alpha_cols = cols;
+        self.final_input_alpha_present = Some(mask);
+        Ok(self)
+    }
+
+    /// Validate and return the effective per-anchor `h_final_present` mask (`None` iff zero rows have `h_final`).
+    pub fn effective_h_final_present(&self) -> Result<Option<Vec<bool>>, InklingCompilerError> {
+        match (&self.h_final_bf16, &self.h_final_present) {
+            (None, None) => Ok(None),
+            (None, Some(mask)) => {
+                if mask.len() != self.n_anchors {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context: "D1StatesTensors::h_final_present",
+                        expected: self.n_anchors,
+                        actual: mask.len(),
+                    });
+                }
+                if mask.iter().any(|&b| b) {
+                    return Err(InklingCompilerError::InvalidSpec {
+                        context: "D1StatesTensors::h_final_present",
+                        reason: "h_final_present has true entries while h_final_bf16 is None"
+                            .to_string(),
+                    });
+                }
+                Ok(None)
+            }
+            (Some(_), None) => Ok(Some(vec![true; self.n_anchors])),
+            (Some(_), Some(mask)) => {
+                if mask.len() != self.n_anchors {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context: "D1StatesTensors::h_final_present",
+                        expected: self.n_anchors,
+                        actual: mask.len(),
+                    });
+                }
+                if !mask.iter().any(|&b| b) {
+                    Ok(None)
+                } else {
+                    Ok(Some(mask.clone()))
+                }
+            }
+        }
     }
 
     /// Construct zero-initialized `BF16` state tensors (`[n_anchors, n_sites, hidden_size]`).
@@ -226,6 +470,24 @@ impl D1StatesTensors {
             self.resid_post_bf16.truncate(max_anchors * stride);
             if let Some(ref mut hf) = self.h_final_bf16 {
                 hf.truncate(max_anchors * self.hidden_size);
+            }
+            if let Some(ref mut mask) = self.h_final_present {
+                mask.truncate(max_anchors);
+                if !mask.iter().any(|&b| b) {
+                    self.h_final_bf16 = None;
+                    self.h_final_present = None;
+                }
+            }
+            if let Some(ref mut alpha) = self.final_input_alpha_bf16 {
+                alpha.truncate(max_anchors * self.final_input_alpha_cols);
+            }
+            if let Some(ref mut amask) = self.final_input_alpha_present {
+                amask.truncate(max_anchors);
+                if !amask.iter().any(|&b| b) {
+                    self.final_input_alpha_bf16 = None;
+                    self.final_input_alpha_cols = 0;
+                    self.final_input_alpha_present = None;
+                }
             }
             self.n_anchors = max_anchors;
         }
@@ -294,6 +556,27 @@ impl D1StatesTensors {
             .as_ref()
             .map(|h| decode_bf16_vec(h, "D1StatesTensors::h_final"))
             .transpose()?;
+        let h_final_present = match (&h_final_bf16, views.h_final_present) {
+            (Some(_), Some(mask)) => Some(mask),
+            (Some(_), None) => Some(vec![true; n_anchors]),
+            (None, _) => None,
+        };
+        let final_input_alpha_bf16 = views
+            .final_input_alpha
+            .as_ref()
+            .map(|a| decode_bf16_vec(a, "D1StatesTensors::final_input_alpha"))
+            .transpose()?;
+        let final_input_alpha_cols = if final_input_alpha_bf16.is_some() {
+            views.final_input_alpha_cols
+        } else {
+            0
+        };
+        let final_input_alpha_present =
+            match (&final_input_alpha_bf16, views.final_input_alpha_present) {
+                (Some(_), Some(mask)) => Some(mask),
+                (Some(_), None) => Some(vec![true; n_anchors]),
+                (None, _) => None,
+            };
         Ok(Self {
             site_visits: views.site_visits,
             n_anchors,
@@ -301,9 +584,128 @@ impl D1StatesTensors {
             mlp_in_bf16,
             resid_post_bf16,
             h_final_bf16,
+            h_final_present,
+            final_input_alpha_bf16,
+            final_input_alpha_cols,
+            final_input_alpha_present,
             extra_metadata: views.metadata.into_iter().collect(),
         })
     }
+}
+
+pub(crate) type MergedOptionalBf16Rows = (Option<Vec<bf16>>, Option<Vec<bool>>);
+
+/// Merge optional `BF16` row-major matrices (`[n, width]`) across existing and incoming anchor rows,
+/// preserving measured rows via an explicit `present` mask and zero-padding unmeasured rows (`B10`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_optional_row_bf16(
+    existing_n: usize,
+    existing_vals: Option<Vec<bf16>>,
+    existing_present: Option<Vec<bool>>,
+    incoming_n: usize,
+    incoming_vals: Option<&[bf16]>,
+    incoming_present: Option<&[bool]>,
+    width: usize,
+    context: &'static str,
+) -> Result<MergedOptionalBf16Rows, InklingCompilerError> {
+    let resolve_mask = |n: usize,
+                        has_vals: bool,
+                        mask_opt: Option<&[bool]>|
+     -> Result<Vec<bool>, InklingCompilerError> {
+        match (has_vals, mask_opt) {
+            (false, None) => Ok(vec![false; n]),
+            (false, Some(m)) => {
+                if m.len() != n {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context,
+                        expected: n,
+                        actual: m.len(),
+                    });
+                }
+                if m.iter().any(|&b| b) {
+                    return Err(InklingCompilerError::InvalidSpec {
+                        context,
+                        reason: "presence mask contains true while tensor values are None"
+                            .to_string(),
+                    });
+                }
+                Ok(vec![false; n])
+            }
+            (true, None) => Ok(vec![true; n]),
+            (true, Some(m)) => {
+                if m.len() != n {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context,
+                        expected: n,
+                        actual: m.len(),
+                    });
+                }
+                Ok(m.to_vec())
+            }
+        }
+    };
+
+    let ex_mask = resolve_mask(
+        existing_n,
+        existing_vals.is_some(),
+        existing_present.as_deref(),
+    )?;
+    let in_mask = resolve_mask(incoming_n, incoming_vals.is_some(), incoming_present)?;
+    let total_n = existing_n + incoming_n;
+    let mut total_mask = Vec::with_capacity(total_n);
+    total_mask.extend_from_slice(&ex_mask);
+    total_mask.extend_from_slice(&in_mask);
+
+    if !total_mask.iter().any(|&b| b) {
+        return Ok((None, None));
+    }
+
+    let mut total_vals = Vec::with_capacity(total_n * width);
+    match existing_vals {
+        Some(mut ex_v) => {
+            if ex_v.len() != existing_n * width {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context,
+                    expected: existing_n * width,
+                    actual: ex_v.len(),
+                });
+            }
+            for (r, &present) in ex_mask.iter().enumerate() {
+                if !present {
+                    let s = r * width;
+                    ex_v[s..s + width].fill(bf16::ZERO);
+                }
+            }
+            total_vals.extend_from_slice(&ex_v);
+        }
+        None => {
+            total_vals.resize(existing_n * width, bf16::ZERO);
+        }
+    }
+    match incoming_vals {
+        Some(in_v) => {
+            if in_v.len() != incoming_n * width {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context,
+                    expected: incoming_n * width,
+                    actual: in_v.len(),
+                });
+            }
+            for (r, &present) in in_mask.iter().enumerate() {
+                let s = r * width;
+                if present {
+                    total_vals.extend_from_slice(&in_v[s..s + width]);
+                } else {
+                    total_vals.resize(total_vals.len() + width, bf16::ZERO);
+                }
+            }
+        }
+        None => {
+            total_vals.resize(total_vals.len() + incoming_n * width, bf16::ZERO);
+        }
+    }
+
+    Ok((Some(total_vals), Some(total_mask)))
 }
 
 /// Read `states.safetensors` from `path` into [`D1StatesTensors`].
@@ -366,6 +768,7 @@ pub(crate) fn hydrate_lab_states_from_open_file(
     let mmap = unsafe { MmapOptions::new().map(file) }
         .map_err(|e| bundle_io_err(states_path, e.to_string()))?;
     let views = StateTensorViews::read(&mmap, states_path)?;
+    let n_anchors = views.mlp_in.shape()[0];
     let mlp_in_flat = decode_view_f64_checked(
         &views.mlp_in,
         states_path,
@@ -381,14 +784,45 @@ pub(crate) fn hydrate_lab_states_from_open_file(
         .as_ref()
         .map(|h| decode_view_f64_checked(h, states_path, "HydratedLabStatesBundle::h_final"))
         .transpose()?;
+    let h_final_present = match (&h_final_flat, views.h_final_present) {
+        (Some(_), Some(mask)) => Some(mask),
+        (Some(_), None) => Some(vec![true; n_anchors]),
+        (None, _) => None,
+    };
+    let final_input_alpha_flat = views
+        .final_input_alpha
+        .as_ref()
+        .map(|a| {
+            decode_view_f64_checked(
+                a,
+                states_path,
+                "HydratedLabStatesBundle::final_input_alpha",
+            )
+        })
+        .transpose()?;
+    let final_input_alpha_cols = if final_input_alpha_flat.is_some() {
+        views.final_input_alpha_cols
+    } else {
+        0
+    };
+    let final_input_alpha_present =
+        match (&final_input_alpha_flat, views.final_input_alpha_present) {
+            (Some(_), Some(mask)) => Some(mask),
+            (Some(_), None) => Some(vec![true; n_anchors]),
+            (None, _) => None,
+        };
     Ok(HydratedLabStatesBundle {
-        n_anchors: views.mlp_in.shape()[0],
+        n_anchors,
         n_sites: views.site_visits.len(),
         hidden_size: views.mlp_in.shape()[2],
         site_visits: views.site_visits.into_iter().map(|v| v as usize).collect(),
         mlp_in_flat,
         resid_post_flat,
         h_final_flat,
+        h_final_present,
+        final_input_alpha_flat,
+        final_input_alpha_cols,
+        final_input_alpha_present,
     })
 }
 
@@ -441,8 +875,10 @@ pub fn write_states_safetensors_atomic(
         }
         sv_bytes.extend_from_slice(&sv.to_le_bytes());
     }
-    let hf_bytes_opt = match &states.h_final_bf16 {
-        Some(hf) => {
+
+    let eff_hf_mask = states.effective_h_final_present()?;
+    let (hf_bytes_opt, hf_present_bytes_opt) = match (&states.h_final_bf16, eff_hf_mask) {
+        (Some(hf), Some(mask)) => {
             if hf.len() != n_anchors * d {
                 return Err(InklingCompilerError::DimensionMismatch {
                     context: "write_states::h_final",
@@ -450,14 +886,79 @@ pub fn write_states_safetensors_atomic(
                     actual: hf.len(),
                 });
             }
-            Some(encode_bf16(hf, "write_states::h_final")?)
+            let mut sanitized = hf.clone();
+            for (r, &present) in mask.iter().enumerate() {
+                if !present {
+                    let s = r * d;
+                    sanitized[s..s + d].fill(bf16::ZERO);
+                }
+            }
+            let mask_bytes: Vec<u8> = mask.into_iter().map(u8::from).collect();
+            (
+                Some(encode_bf16(&sanitized, "write_states::h_final")?),
+                Some(mask_bytes),
+            )
         }
-        None => None,
+        _ => (None, None),
     };
+
+    let (alpha_bytes_opt, alpha_present_bytes_opt, alpha_cols) =
+        match (&states.final_input_alpha_bf16, states.final_input_alpha_cols) {
+            (Some(alpha), cols) if cols >= 1 => {
+                if alpha.len() != n_anchors * cols {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context: "write_states::final_input_alpha",
+                        expected: n_anchors * cols,
+                        actual: alpha.len(),
+                    });
+                }
+                let mask = match &states.final_input_alpha_present {
+                    Some(m) => {
+                        if m.len() != n_anchors {
+                            return Err(InklingCompilerError::DimensionMismatch {
+                                context: "write_states::final_input_alpha_present",
+                                expected: n_anchors,
+                                actual: m.len(),
+                            });
+                        }
+                        m.clone()
+                    }
+                    None => vec![true; n_anchors],
+                };
+                if mask.iter().any(|&b| b) {
+                    let mut sanitized = alpha.clone();
+                    for (r, &present) in mask.iter().enumerate() {
+                        if !present {
+                            let s = r * cols;
+                            sanitized[s..s + cols].fill(bf16::ZERO);
+                        }
+                    }
+                    let mask_bytes: Vec<u8> = mask.into_iter().map(u8::from).collect();
+                    (
+                        Some(encode_bf16(&sanitized, "write_states::final_input_alpha")?),
+                        Some(mask_bytes),
+                        cols,
+                    )
+                } else {
+                    (None, None, 0)
+                }
+            }
+            _ => (None, None, 0),
+        };
 
     let mut meta = HashMap::new();
     for (k, v) in &states.extra_metadata {
         meta.insert(k.clone(), v.clone());
+    }
+    if meta.contains_key("site_visits") {
+        let visits_json =
+            serde_json::to_string(&states.site_visits).map_err(|e| bundle_io_err(dest, e.to_string()))?;
+        meta.insert("site_visits".to_string(), visits_json);
+    }
+    if meta.contains_key("visit_steps_json") {
+        let visits_json =
+            serde_json::to_string(&states.site_visits).map_err(|e| bundle_io_err(dest, e.to_string()))?;
+        meta.insert("visit_steps_json".to_string(), visits_json);
     }
     meta.insert(
         "schema_version".to_string(),
@@ -484,10 +985,29 @@ pub fn write_states_safetensors_atomic(
                 .map_err(|e| bundle_io_err(dest, e.to_string()))?,
         ),
     ];
-    if let Some(ref hf_bytes) = hf_bytes_opt {
+    if let (Some(ref hf_bytes), Some(ref hf_mask_bytes)) = (&hf_bytes_opt, &hf_present_bytes_opt) {
         views.push((
             "h_final",
             TensorView::new(Dtype::BF16, vec![n_anchors, d], hf_bytes)
+                .map_err(|e| bundle_io_err(dest, e.to_string()))?,
+        ));
+        views.push((
+            "h_final_present",
+            TensorView::new(Dtype::BOOL, vec![n_anchors], hf_mask_bytes)
+                .map_err(|e| bundle_io_err(dest, e.to_string()))?,
+        ));
+    }
+    if let (Some(ref alpha_bytes), Some(ref alpha_mask_bytes)) =
+        (&alpha_bytes_opt, &alpha_present_bytes_opt)
+    {
+        views.push((
+            "final_input_alpha",
+            TensorView::new(Dtype::BF16, vec![n_anchors, alpha_cols], alpha_bytes)
+                .map_err(|e| bundle_io_err(dest, e.to_string()))?,
+        ));
+        views.push((
+            "final_input_alpha_present",
+            TensorView::new(Dtype::BOOL, vec![n_anchors], alpha_mask_bytes)
                 .map_err(|e| bundle_io_err(dest, e.to_string()))?,
         ));
     }
@@ -553,15 +1073,10 @@ pub fn append_d1_states_safetensors(
                 "incompatible ordered site_visits or hidden size",
             ));
         }
-        if old.h_final.is_some() != new.h_final.is_some() {
-            return Err(bundle_io_err(
-                dest,
-                "both slabs must agree on the presence of h_final",
-            ));
-        }
     }
     let first_row = old.as_ref().map_or(0, |v| v.mlp_in.shape()[0]);
     let rows = new.mlp_in.shape()[0];
+    let hidden = new.mlp_in.shape()[2];
     let total = first_row
         .checked_add(rows)
         .ok_or_else(|| bundle_io_err(dest, "row count overflow"))?;
@@ -570,6 +1085,7 @@ pub fn append_d1_states_safetensors(
         if metadata.get(k).is_some_and(|previous| previous != v)
             && k != "n_anchors"
             && k != "site_visits"
+            && k != "visit_steps_json"
         {
             return Err(bundle_io_err(
                 dest,
@@ -581,22 +1097,26 @@ pub fn append_d1_states_safetensors(
     if let Some(n) = metadata.get_mut("n_anchors") {
         *n = total.to_string();
     }
+    if metadata.contains_key("site_visits") {
+        let visits_json =
+            serde_json::to_string(&new.site_visits).map_err(|e| bundle_io_err(dest, e.to_string()))?;
+        metadata.insert("site_visits".to_owned(), visits_json);
+    }
+    if metadata.contains_key("visit_steps_json") {
+        let visits_json =
+            serde_json::to_string(&new.site_visits).map_err(|e| bundle_io_err(dest, e.to_string()))?;
+        metadata.insert("visit_steps_json".to_owned(), visits_json);
+    }
 
     let mut tensors = Vec::new();
     for (name, prior, next) in [
-        ("mlp_in", old.as_ref().map(|v| &v.mlp_in), Some(&new.mlp_in)),
+        ("mlp_in", old.as_ref().map(|v| &v.mlp_in), &new.mlp_in),
         (
             "resid_post",
             old.as_ref().map(|v| &v.resid_post),
-            Some(&new.resid_post),
-        ),
-        (
-            "h_final",
-            old.as_ref().and_then(|v| v.h_final.as_ref()),
-            new.h_final.as_ref(),
+            &new.resid_post,
         ),
     ] {
-        let Some(next) = next else { continue };
         let bytes = match prior {
             Some(prior) if prior.dtype() != next.dtype() => {
                 return Err(bundle_io_err(
@@ -611,6 +1131,155 @@ pub fn append_d1_states_safetensors(
         shape[0] = total;
         tensors.push((name, next.dtype(), shape, bytes));
     }
+
+    let elem_byte_width = |dt: Dtype| -> Result<usize, InklingCompilerError> {
+        match dt {
+            Dtype::BF16 => Ok(2),
+            Dtype::F32 => Ok(4),
+            other => Err(bundle_io_err(
+                dest,
+                format!("unsupported optional tensor dtype {other:?}"),
+            )),
+        }
+    };
+
+    type RawSafetensorEntry<'a> = (
+        &'static str,
+        Dtype,
+        Vec<usize>,
+        std::borrow::Cow<'a, [u8]>,
+    );
+
+    let merge_optional_native = |name: &'static str,
+                                 mask_name: &'static str,
+                                 prior_view: Option<&TensorView<'_>>,
+                                 prior_mask: Option<&[bool]>,
+                                 next_view: Option<&TensorView<'_>>,
+                                 next_mask: Option<&[bool]>,
+                                 cols: usize,
+                                 shape_out: Vec<usize>,
+                                 out_tensors: &mut Vec<RawSafetensorEntry<'_>>|
+     -> Result<(), InklingCompilerError> {
+        let dt = match (prior_view, next_view) {
+            (None, None) => return Ok(()),
+            (Some(p), Some(n)) => {
+                if p.dtype() != n.dtype() {
+                    return Err(bundle_io_err(
+                        dest,
+                        format!("incompatible {name} dtype across slabs"),
+                    ));
+                }
+                p.dtype()
+            }
+            (Some(p), None) => p.dtype(),
+            (None, Some(n)) => n.dtype(),
+        };
+        let bw = elem_byte_width(dt)?;
+        let row_bytes = cols * bw;
+        let p_mask: Vec<bool> = match (prior_view, prior_mask) {
+            (Some(_), Some(m)) => m.to_vec(),
+            (Some(_), None) => vec![true; first_row],
+            (None, _) => vec![false; first_row],
+        };
+        let n_mask: Vec<bool> = match (next_view, next_mask) {
+            (Some(_), Some(m)) => m.to_vec(),
+            (Some(_), None) => vec![true; rows],
+            (None, _) => vec![false; rows],
+        };
+        if !p_mask.iter().any(|&b| b) && !n_mask.iter().any(|&b| b) {
+            return Ok(());
+        }
+        let mut merged_bytes = Vec::with_capacity(total * row_bytes);
+        if let Some(p) = prior_view {
+            let raw = p.data();
+            for (r, &present) in p_mask.iter().enumerate() {
+                if present {
+                    let s = r * row_bytes;
+                    merged_bytes.extend_from_slice(&raw[s..s + row_bytes]);
+                } else {
+                    merged_bytes.resize(merged_bytes.len() + row_bytes, 0u8);
+                }
+            }
+        } else {
+            merged_bytes.resize(first_row * row_bytes, 0u8);
+        }
+        if let Some(n) = next_view {
+            let raw = n.data();
+            for (r, &present) in n_mask.iter().enumerate() {
+                if present {
+                    let s = r * row_bytes;
+                    merged_bytes.extend_from_slice(&raw[s..s + row_bytes]);
+                } else {
+                    merged_bytes.resize(merged_bytes.len() + row_bytes, 0u8);
+                }
+            }
+        } else {
+            merged_bytes.resize(merged_bytes.len() + rows * row_bytes, 0u8);
+        }
+        let mask_bytes: Vec<u8> = p_mask
+            .into_iter()
+            .chain(n_mask)
+            .map(u8::from)
+            .collect();
+        out_tensors.push((name, dt, shape_out, std::borrow::Cow::Owned(merged_bytes)));
+        out_tensors.push((
+            mask_name,
+            Dtype::BOOL,
+            vec![total],
+            std::borrow::Cow::Owned(mask_bytes),
+        ));
+        Ok(())
+    };
+
+    merge_optional_native(
+        "h_final",
+        "h_final_present",
+        old.as_ref().and_then(|v| v.h_final.as_ref()),
+        old.as_ref().and_then(|v| v.h_final_present.as_deref()),
+        new.h_final.as_ref(),
+        new.h_final_present.as_deref(),
+        hidden,
+        vec![total, hidden],
+        &mut tensors,
+    )?;
+
+    let alpha_cols_opt = match (
+        old.as_ref().and_then(|v| {
+            v.final_input_alpha
+                .as_ref()
+                .map(|_| v.final_input_alpha_cols)
+        }),
+        new.final_input_alpha
+            .as_ref()
+            .map(|_| new.final_input_alpha_cols),
+    ) {
+        (None, None) => None,
+        (Some(c1), Some(c2)) => {
+            if c1 != c2 {
+                return Err(bundle_io_err(
+                    dest,
+                    format!("incompatible final_input_alpha column count {c1} vs {c2}"),
+                ));
+            }
+            Some(c1)
+        }
+        (Some(c), None) | (None, Some(c)) => Some(c),
+    };
+    if let Some(acols) = alpha_cols_opt {
+        merge_optional_native(
+            "final_input_alpha",
+            "final_input_alpha_present",
+            old.as_ref().and_then(|v| v.final_input_alpha.as_ref()),
+            old.as_ref()
+                .and_then(|v| v.final_input_alpha_present.as_deref()),
+            new.final_input_alpha.as_ref(),
+            new.final_input_alpha_present.as_deref(),
+            acols,
+            vec![total, acols],
+            &mut tensors,
+        )?;
+    }
+
     let visits = new
         .site_visits
         .iter()
@@ -788,22 +1457,84 @@ mod slab_append_tests {
     }
 
     #[test]
+    fn partial_h_final_append_preserves_measured_rows_with_bool_mask_and_native_dtype() {
+        for dtype in [Dtype::F32, Dtype::BF16] {
+            // Case A: existing has h_final (2 rows), incoming lacks h_final (1 sibling row).
+            let tmp = tempfile::tempdir().unwrap();
+            let dest = tmp.path().join("states_a.safetensors");
+            let staged = tmp.path().join("incoming_a.safetensors");
+            Slab { dtype, ..BASE }.write(&staged, 2, 0);
+            let old_bytes = std::fs::read(&staged).unwrap();
+            assert_eq!(
+                append_d1_states_safetensors(&dest, &staged).unwrap(),
+                (0, 2)
+            );
+            Slab {
+                dtype,
+                h_final: false,
+                ..BASE
+            }
+            .write(&staged, 1, 1);
+            assert_eq!(
+                append_d1_states_safetensors(&dest, &staged).unwrap(),
+                (2, 1)
+            );
+
+            let merged = std::fs::read(&dest).unwrap();
+            let st = SafeTensors::deserialize(&merged).unwrap();
+            let before = SafeTensors::deserialize(&old_bytes).unwrap();
+            let hf = st.tensor("h_final").unwrap();
+            let hf_mask = st.tensor("h_final_present").unwrap();
+            assert_eq!(hf.dtype(), dtype);
+            assert_eq!(hf.shape(), &[3, 2]);
+            assert_eq!(hf_mask.dtype(), Dtype::BOOL);
+            assert_eq!(hf_mask.shape(), &[3]);
+            assert_eq!(hf_mask.data(), &[1, 1, 0]);
+            let left_hf = before.tensor("h_final").unwrap().data();
+            let pad_len = if dtype == Dtype::F32 { 8 } else { 4 };
+            assert_eq!(hf.data(), [left_hf, &vec![0u8; pad_len][..]].concat());
+
+            let hyd = HydratedLabStatesBundle::from_safetensors_path(&dest).unwrap();
+            assert!(hyd.h_final_row(0).unwrap().is_some());
+            assert!(hyd.h_final_row(1).unwrap().is_some());
+            assert!(hyd.h_final_row(2).unwrap().is_none());
+
+            // Case B: existing lacks h_final (1 row), incoming has h_final (2 rows).
+            let dest_b = tmp.path().join("states_b.safetensors");
+            Slab {
+                dtype,
+                h_final: false,
+                ..BASE
+            }
+            .write(&staged, 1, 0);
+            assert_eq!(
+                append_d1_states_safetensors(&dest_b, &staged).unwrap(),
+                (0, 1)
+            );
+            Slab { dtype, ..BASE }.write(&staged, 2, 1);
+            let right_bytes = std::fs::read(&staged).unwrap();
+            assert_eq!(
+                append_d1_states_safetensors(&dest_b, &staged).unwrap(),
+                (1, 2)
+            );
+            let merged_b = std::fs::read(&dest_b).unwrap();
+            let st_b = SafeTensors::deserialize(&merged_b).unwrap();
+            let right_st = SafeTensors::deserialize(&right_bytes).unwrap();
+            assert_eq!(st_b.tensor("h_final_present").unwrap().data(), &[0, 1, 1]);
+            assert_eq!(
+                st_b.tensor("h_final").unwrap().data(),
+                [&vec![0u8; pad_len][..], right_st.tensor("h_final").unwrap().data()].concat()
+            );
+            let hyd_b = HydratedLabStatesBundle::from_safetensors_path(&dest_b).unwrap();
+            assert!(hyd_b.h_final_row(0).unwrap().is_none());
+            assert!(hyd_b.h_final_row(1).unwrap().is_some());
+            assert!(hyd_b.h_final_row(2).unwrap().is_some());
+        }
+    }
+
+    #[test]
     fn incompatible_slabs_leave_both_files_intact() {
         for (base, incoming) in [
-            (
-                BASE,
-                Slab {
-                    h_final: false,
-                    ..BASE
-                },
-            ),
-            (
-                Slab {
-                    h_final: false,
-                    ..BASE
-                },
-                BASE,
-            ),
             (
                 BASE,
                 Slab {
@@ -824,6 +1555,17 @@ mod slab_append_tests {
                 Slab {
                     visits: [41, 47],
                     metadata_only_visits: true,
+                    ..BASE
+                },
+            ),
+            (
+                Slab {
+                    metadata_only_visits: true,
+                    visits: [47, 41],
+                    ..BASE
+                },
+                Slab {
+                    visits: [41, 47],
                     ..BASE
                 },
             ),

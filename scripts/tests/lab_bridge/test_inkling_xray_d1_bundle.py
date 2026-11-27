@@ -260,6 +260,223 @@ class InklingXRayD1BundleSuite(unittest.TestCase):
             for png_path in plates.as_list():
                 _assert_valid_png(self, png_path)
 
+    def test_astra_b4_and_b11_single_pin_no_visit_substitution_router_observed_and_standalone_xray(self) -> None:
+        import json
+        import os
+        import subprocess
+        from inkling_lab.bundle_io import resolve_and_verify_bundle_generation
+        from inkling_lab.skeleton import extract_inkling_skeleton
+        from inkling_worker.self_test import save_miniature_inkling_checkpoint
+        from mech_interp.inkling_xray import (
+            render_card5_gate1_diode_router_wake,
+            render_episode_flight_ekg,
+        )
+        from mech_interp.inkling_xray.lenses import compute_block_attn_res_and_sink_lens
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            d_model = 64
+            ckpt_dir = save_miniature_inkling_checkpoint(tmp / "ckpt")
+            skel_path = tmp / "inkling_skeleton.safetensors"
+            extract_inkling_skeleton(ckpt_dir, skel_path, _force_python=True)
+
+            # 1. B4 + `:350`: Legacy metadata-only `"site_visits": "[47, 5]"` + empty `expert_fires` + `clause_0`:
+            #    - Must preserve `[47, 5]` order (not `[0, 1]`),
+            #    - Must set `router_observed == False` across all cells,
+            #    - Must map `clause_0` into GoalClause column 0,
+            #    - `flight_ekg` must NOT crash or substitute Visit 5 for missing Visit 41!
+            no_v41_dir = tmp / "no_v41_bundle"
+            write_unified_bundle(
+                no_v41_dir,
+                anchors=[
+                    AnchorRecord(0, None, "r1", "t_pass", "patch", "Rust", h0_pass=True),
+                    AnchorRecord(1, 0, "r1", "t_fail", "stock", "Rust", h0_pass=False),
+                ],
+                mlp_in=torch.randn((2, 2, d_model), dtype=torch.float32),
+                resid_post=torch.randn((2, 2, d_model), dtype=torch.float32),
+                site_visits=[47, 5],
+                expert_fires=[],
+                attn_spans=[AttnSpanRecord(0, 47, 0, "clause_0", 0.44)],
+            )
+            b_nov41 = load_visit48_from_d1_bundle(no_v41_dir)
+            self.assertEqual(b_nov41.visit_steps, (47, 5))
+            self.assertFalse(bool(b_nov41.tensors["router_observed"].any().item()))
+            self.assertEqual(b_nov41.metadata["router_observed_any"], "false")
+            l4_nov41 = compute_block_attn_res_and_sink_lens(b_nov41)
+            self.assertAlmostEqual(float(l4_nov41["l23_span_mean"][0, 0]), 0.44, places=4)
+            ekg_png = render_episode_flight_ekg(b_nov41, out_png=tmp / "nov41_ekg.png")
+            _assert_valid_png(self, ekg_png)
+
+            # Legacy flat file with metadata `"site_visits": "[41, 47]"` and NO `site_visits` tensor:
+            legacy_meta_only = tmp / "legacy_meta_sv"
+            legacy_meta_only.mkdir()
+            pinned_nov41 = resolve_and_verify_bundle_generation(no_v41_dir)
+            for pq_f in (
+                pinned_nov41.paths.anchors_parquet,
+                pinned_nov41.paths.expert_fires_parquet,
+                pinned_nov41.paths.attn_spans_parquet,
+            ):
+                (legacy_meta_only / pq_f.name).write_bytes(pq_f.read_bytes())
+            save_file(
+                {
+                    "mlp_in": torch.ones((2, 2, d_model), dtype=torch.bfloat16),
+                    "resid_post": torch.ones((2, 2, d_model), dtype=torch.bfloat16),
+                },
+                str(legacy_meta_only / "states.safetensors"),
+                metadata={"site_visits": "[41, 47]"},
+            )
+            loaded_meta_sv = load_visit48_from_d1_bundle(legacy_meta_only)
+            self.assertEqual(loaded_meta_sv.visit_steps, (41, 47))
+
+            # 2. B4 (`gate1_card.py`): Missing earlier L17 passes (`17` `visit_step=17` and `17@1` `visit_step=29`)
+            #    MUST NOT substitute Visit 41!
+            only_v41_dir = tmp / "only_v41_bundle"
+            write_unified_bundle(
+                only_v41_dir,
+                anchors=[
+                    AnchorRecord(0, None, "r1", "t_pass", "patch", "Rust", anchor_kind="turn_open_think", h0_pass=True),
+                    AnchorRecord(1, 0, "r1", "t_fail", "stock", "Rust", anchor_kind="cot_end_handoff", h0_pass=False),
+                ],
+                mlp_in=torch.ones((2, 1, d_model), dtype=torch.float32),
+                resid_post=torch.ones((2, 1, d_model), dtype=torch.float32),
+                site_visits=[41],
+            )
+            for site_wire, expected_vs, p_scale in (
+                ("17", 17, [1.0, 0.0, 0.0]),
+                ("17@1", 29, [0.0, 1.0, 0.0]),
+            ):
+                cart_l17_early = {
+                    "model_id": "thinkingmachines/Inkling-2-Mini",
+                    "base_intermediate_size": 32,
+                    "widened_slots": 1,
+                    "banks": {
+                        "OrientTrunk": {
+                            site_wire: [
+                                {
+                                    "slot_lo": 32,
+                                    "slot_hi": 33,
+                                    "pass_scale": p_scale,
+                                    "w_gate": [[0.4] * d_model],
+                                    "w_up": [[0.4] * d_model],
+                                    "w_down": [[0.2] for _ in range(d_model)],
+                                }
+                            ]
+                        }
+                    },
+                }
+                with self.assertRaisesRegex(ValueError, f"missing visit_step={expected_vs}"):
+                    render_card5_gate1_diode_router_wake(
+                        tmp / f"card5_bad_l17_{expected_vs}.png",
+                        bundle_dir=only_v41_dir,
+                        skeleton_path=skel_path,
+                        cartridge_manifest=cart_l17_early,
+                    )
+
+            # 3. B11 (`visit48-xray`): Standalone turn `.safetensors` sidecar + `--cartridge` WITHOUT labeled D1 rows
+            #    preserves Cards 1-4 (`exit 0`), while passing `--bundle-dir` with labeled D1 rows renders all 5 cards!
+            cart_41_path = tmp / "cart_41.json"
+            cart_41_path.write_text(
+                json.dumps(
+                    {
+                        "model_id": "thinkingmachines/Inkling-2-Mini",
+                        "base_intermediate_size": 32,
+                        "widened_slots": 1,
+                        "banks": {
+                            "OrientTrunk": {
+                                "17@2": [
+                                    {
+                                        "slot_lo": 32,
+                                        "slot_hi": 33,
+                                        "pass_scale": [0.0, 0.0, 1.0],
+                                        "w_gate": [[0.4] * d_model],
+                                        "w_up": [[0.4] * d_model],
+                                        "w_down": [[0.2] for _ in range(d_model)],
+                                    }
+                                ]
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            standalone_sc = tmp / "turn_xray" / "turn0.safetensors"
+            standalone_sc.parent.mkdir(parents=True, exist_ok=True)
+            n_v, n_t = 48, 3
+            save_file(
+                {
+                    "hidden_48": torch.randn((n_v, n_t, d_model), dtype=torch.float32),
+                    "z_pre_mlp_48": torch.randn((n_v, n_t, d_model), dtype=torch.float32),
+                    "coda_top_logits": torch.randn((n_v, n_t, 5), dtype=torch.float32),
+                    "coda_top_ids": torch.zeros((n_v, n_t, 5), dtype=torch.int32),
+                    "dla_attn_48": torch.zeros((n_v, n_t), dtype=torch.float32),
+                    "dla_mlp_48": torch.zeros((n_v, n_t), dtype=torch.float32),
+                    "atp_visit_48": torch.zeros((n_v, n_t), dtype=torch.float32),
+                    "msg_gate_norms": torch.zeros((n_v, n_t, 4), dtype=torch.float32),
+                    "router_topk_idx": torch.zeros((n_v, n_t, 8), dtype=torch.int32),
+                    "router_tau8_48": torch.full((n_v, n_t, 8), 0.125, dtype=torch.float32),
+                    "block_alpha": torch.full((n_v, n_t, 5), 0.2, dtype=torch.float32),
+                    "l23_clause_attn": torch.full((4, n_t, n_t + 1), 0.25, dtype=torch.float32),
+                },
+                str(standalone_sc),
+                metadata={
+                    "schema_version": PORTIA_INKLING_VISIT48_SCHEMA_V1,
+                    "model_id": "thinkingmachines/Inkling-2-Mini",
+                    "token_ids_json": "[10, 11, 12]",
+                    "token_pieces_json": '["a", "b", "c"]',
+                    "visit_steps_json": json.dumps(list(range(48))),
+                },
+            )
+            wb_script = SCRIPTS_DIR / "portia_mech_interp_workbench.py"
+            env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR), "CUDA_VISIBLE_DEVICES": ""}
+            proc_preserve = subprocess.run(
+                [
+                    sys.executable,
+                    str(wb_script),
+                    "visit48-xray",
+                    "--sidecar",
+                    str(standalone_sc),
+                    "--skeleton",
+                    str(skel_path),
+                    "--cartridge",
+                    str(cart_41_path),
+                    "--out-dir",
+                    str(tmp / "out_preserve4"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            meta_preserve = json.loads(proc_preserve.stdout.strip())
+            self.assertEqual(len(meta_preserve["cards"]), 4)
+            self.assertTrue(meta_preserve["gate1"]["skipped"])
+
+            proc_with_d1 = subprocess.run(
+                [
+                    sys.executable,
+                    str(wb_script),
+                    "visit48-xray",
+                    "--sidecar",
+                    str(standalone_sc),
+                    "--bundle-dir",
+                    str(only_v41_dir),
+                    "--skeleton",
+                    str(skel_path),
+                    "--cartridge",
+                    str(cart_41_path),
+                    "--out-dir",
+                    str(tmp / "out_all5"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            meta_all5 = json.loads(proc_with_d1.stdout.strip())
+            self.assertEqual(len(meta_all5["cards"]), 5)
+            for p_str in meta_all5["cards"]:
+                _assert_valid_png(self, Path(p_str))
+
 
 if __name__ == "__main__":
     unittest.main()

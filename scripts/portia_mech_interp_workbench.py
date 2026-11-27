@@ -1921,17 +1921,24 @@ def main() -> None:
         return
 
     if len(sys.argv) >= 2 and sys.argv[1] == "visit48-xray":
+        from inkling_lab.bundle_io import (
+            GENERATION_MANIFEST_FILENAME,
+            VerifiedBundleGeneration,
+            resolve_and_verify_bundle_generation,
+        )
         from mech_interp.inkling_xray import (
             load_visit48_sidecar,
             render_card5_gate1_diode_router_wake,
             render_visit48_four_card_suite,
         )
+        from mech_interp.inkling_xray.gate1_card import InsufficientGate1LabelsError
 
         vx = argparse.ArgumentParser(
             prog="portia_mech_interp_workbench.py visit48-xray",
             description="Render the 4-card (48 Visits x Token) Inkling2Loop .png X-ray suite (+ optional Card 5 Gate-1 audit) from a sidecar or D1 bundle",
         )
         vx.add_argument("--sidecar", required=True, help="Path to portia-inkling-visit48-v1 .safetensors sidecar or D1 bundle dir")
+        vx.add_argument("--bundle-dir", default="", help="Optional D1 bundle directory for Card 5 Gate-1 audit (pinned once across Cards 1-5)")
         vx.add_argument("--sibling-fail-sidecar", default="", help="Optional sibling FAIL sidecar or D1 bundle dir for MoE Jaccard / divergence comparison")
         vx.add_argument("--skeleton", default="", help="Optional inkling_skeleton.safetensors path for exact norm + 30*tanh(z/30) Coda-Lens & MessageGate")
         vx.add_argument("--episode-id", default="", help="Optional episode/task ID filter when --sidecar points to a D1 bundle")
@@ -1948,8 +1955,50 @@ def main() -> None:
         )
         sk_arg = Path(vx_args.skeleton) if vx_args.skeleton else None
         ep_arg = vx_args.episode_id or None
+
+        sc_path = Path(vx_args.sidecar)
+
+        def _detect_d1_root(cand: Path) -> Path | None:
+            if cand.is_dir() and (
+                (cand / "current").is_symlink()
+                or (cand / "anchors.parquet").is_file()
+                or (cand / GENERATION_MANIFEST_FILENAME).is_file()
+            ):
+                return cand
+            if cand.is_file() and cand.name in ("anchors.parquet", "states.safetensors"):
+                parent = cand.parent
+                if (
+                    (parent / "current").is_symlink()
+                    or (parent / "anchors.parquet").is_file()
+                    or (parent / GENERATION_MANIFEST_FILENAME).is_file()
+                ):
+                    return parent
+            return None
+
+        sc_d1_root = _detect_d1_root(sc_path)
+        standalone_turn_sidecar = sc_d1_root is None
+        pinned_sidecar_gen: VerifiedBundleGeneration | None = (
+            resolve_and_verify_bundle_generation(sc_d1_root)
+            if sc_d1_root is not None
+            else None
+        )
+        if vx_args.bundle_dir.strip():
+            explicit_bdir = Path(vx_args.bundle_dir.strip())
+            if (
+                pinned_sidecar_gen is not None
+                and explicit_bdir.resolve() in (
+                    pinned_sidecar_gen.logical_bundle_dir.resolve(),
+                    pinned_sidecar_gen.pinned_dir.resolve(),
+                )
+            ):
+                pinned_gate1_gen: VerifiedBundleGeneration | None = pinned_sidecar_gen
+            else:
+                pinned_gate1_gen = resolve_and_verify_bundle_generation(explicit_bdir)
+        else:
+            pinned_gate1_gen = pinned_sidecar_gen
+
         bundle = load_visit48_sidecar(
-            Path(vx_args.sidecar),
+            pinned_sidecar_gen if pinned_sidecar_gen is not None else sc_path,
             anchor_ids=parsed_aids,
             episode_id=ep_arg,
             turn_id=vx_args.turn_id,
@@ -1973,17 +2022,37 @@ def main() -> None:
             str(plates.card3_moe_jaccard_atp_png),
             str(plates.card4_block_attnres_sink_png),
         ]
-        gate1_metrics = None
+        gate1_metrics: dict[str, Any] | None = None
         if vx_args.include_gate1 or vx_args.cartridge:
-            sc_path = Path(vx_args.sidecar)
-            b_dir = sc_path if sc_path.is_dir() else (sc_path.parent if (sc_path.parent / "anchors.parquet").is_file() else None)
-            gate1_metrics = render_card5_gate1_diode_router_wake(
-                out_p / "card5_gate1_diode_router_wake.png",
-                bundle_dir=b_dir,
-                skeleton_path=sk_arg,
-                cartridge_manifest=vx_args.cartridge or None,
-            )
-            card_list.append(str(gate1_metrics["figure"]))
+            if pinned_gate1_gen is None and standalone_turn_sidecar and not vx_args.include_gate1:
+                gate1_metrics = {
+                    "skipped": True,
+                    "status": "skipped_no_d1_bundle",
+                    "reason": "standalone turn sidecar rendered without --bundle-dir D1 contrast bundle",
+                }
+            else:
+                try:
+                    gate1_metrics = render_card5_gate1_diode_router_wake(
+                        out_p / "card5_gate1_diode_router_wake.png",
+                        bundle_dir=pinned_gate1_gen,
+                        skeleton_path=sk_arg,
+                        cartridge_manifest=vx_args.cartridge or None,
+                    )
+                    card_list.append(str(gate1_metrics["figure"]))
+                except InsufficientGate1LabelsError as exc:
+                    if standalone_turn_sidecar or not vx_args.include_gate1:
+                        gate1_metrics = {
+                            "skipped": True,
+                            "status": "skipped_insufficient_d1_labels",
+                            "reason": str(exc),
+                            "pinned_bundle_dir": (
+                                str(pinned_gate1_gen.pinned_dir)
+                                if pinned_gate1_gen is not None
+                                else None
+                            ),
+                        }
+                    else:
+                        raise
         print(
             json.dumps(
                 {
