@@ -23,6 +23,7 @@ use thiserror::Error;
 
 pub mod bpe;
 pub mod coords;
+pub use coords::wire_layer;
 pub mod domain;
 pub mod exo;
 pub mod hylo;
@@ -31,6 +32,7 @@ pub mod machine;
 mod mount_policy;
 pub mod provenance;
 pub mod relay;
+pub use provenance::{WireCartridgeHeader, TOTAL_RESERVED_SLOTS};
 
 #[cfg(any(test, feature = "proptest-support"))]
 pub use coords::proptest_support;

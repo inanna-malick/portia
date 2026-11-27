@@ -5,10 +5,10 @@
 pub use super::cartridge_probe::{
     discover_candidate_cartridge_paths, CartridgeTopologyProbe, SlotSpanProbe,
 };
-use portia_compiler::model_identity::{
+use portia_arch::model_identity::{
     normalize_model_identifier, resolve_model_family, INKLING_2_MINI_MODEL_ID,
 };
-use portia_compiler::wire::TOTAL_RESERVED_SLOTS;
+use portia_core::TOTAL_RESERVED_SLOTS;
 use portia_core::{
     EpistemicRuleTag, LayerIndex, LoopSiteCoord, ModelFamily, ModelSourceSpec,
     RecurrentLoopTopology, INKLING_2_MINI_HIDDEN_SIZE,

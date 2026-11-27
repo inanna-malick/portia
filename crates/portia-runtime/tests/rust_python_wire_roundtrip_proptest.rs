@@ -11,7 +11,7 @@
 //!    `scripts/inkling_worker/batching/{step_batcher,blob_store}.py`,
 //! 3. Attribute-by-attribute Python reconstruction re-deserialized back into Rust domain types.
 
-use portia_compiler::model_identity::{resolve_default_worker_python, RuntimeProvenance};
+use portia_arch::model_identity::{resolve_default_worker_python, RuntimeProvenance};
 use portia_core::coords::proptest_support::{
     arb_capture_spec_manifest, arb_cartridge_bank, arb_collar4_splice_wire_spec,
     arb_d1_anchor_kind, arb_d1_experiment_arm, arb_exo_channel, arb_exo_deflated_siblings_reply,

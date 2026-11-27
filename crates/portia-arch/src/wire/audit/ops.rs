@@ -1,11 +1,11 @@
 //! Total 4D Vector-Space Operator Algebra (`Add`, `Sub`, `Neg`, `Mul<f64>`) on [`EpistemicAxis`]
 //! and [`EpistemicWeights`] (`[f64; 4]`) with Boundary Validation to [`EpistemicProjection`] (`discovery::epistemic_ops`).
 
-use crate::discovery::epistemic::{EpistemicAxis, EpistemicProjection, EpistemicWeights};
+use super::axes::{EpistemicAxis, EpistemicProjection, EpistemicWeights};
 use crate::error::V2CompilerError;
 use std::ops::{Add, Mul, Neg, Sub};
 
-/// Conversion trait accepted by [`crate::ir::EpistemicBus::read`] so callers can pass an
+/// Conversion trait accepted by `EpistemicBus::read` so callers can pass an
 /// [`EpistemicAxis`], a linear [`EpistemicWeights`] expression (`Provenance - 0.75 * Verification`),
 /// or a pre-validated [`EpistemicProjection`].
 pub trait IntoEpistemicProjection {

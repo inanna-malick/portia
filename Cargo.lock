@@ -3931,6 +3931,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "portia-arch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "memmap2",
+ "portia-core",
+ "safetensors",
+ "safetensors-surgeon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "portia-cli"
 version = "0.1.0"
 dependencies = [
@@ -3974,6 +3991,7 @@ dependencies = [
  "half",
  "memmap2",
  "parquet",
+ "portia-arch",
  "portia-core",
  "proptest",
  "rayon",
@@ -4110,6 +4128,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "hex",
  "lark-bpe-proptest",
  "portia-compiler",
  "portia-core",
@@ -4119,6 +4138,7 @@ dependencies = [
  "recursion",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -4130,7 +4150,7 @@ name = "portia-rpc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "portia-compiler",
+ "portia-arch",
  "portia-core",
  "portia-runtime",
  "portia-sql",
@@ -4150,7 +4170,7 @@ dependencies = [
  "futures",
  "hex",
  "nix 0.29.0",
- "portia-compiler",
+ "portia-arch",
  "portia-core",
  "proptest",
  "reqwest",
@@ -4223,7 +4243,6 @@ dependencies = [
  "csv",
  "futures",
  "iocraft",
- "portia-compiler",
  "portia-core",
  "portia-rpc",
  "portia-runtime",

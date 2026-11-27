@@ -9,10 +9,8 @@ use super::protocol::{CaptureRequest, WorkerRequest, WorkerResponse, WorkerTrans
 use super::StdioQwenWorkerClient;
 use crate::episode::drive_single_relay_turn;
 use crate::error::{Result, RuntimeError, WorkerLaunchError};
-use portia_compiler::model_identity::{
-    inspect_cartridge, normalize_model_identifier, resolve_model_family,
-    verify_measured_worker_hello, InspectedCartridge, WorkerLaunchOptions,
-};
+use portia_arch::model_identity::{normalize_model_identifier, resolve_model_family, WorkerLaunchOptions};
+use portia_arch::model_identity::{inspect_cartridge, verify_measured_worker_hello, InspectedCartridge};
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase, RelayStreamEvent};
 use portia_core::{

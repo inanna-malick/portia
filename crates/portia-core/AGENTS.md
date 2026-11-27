@@ -6,6 +6,8 @@
 
 ## Module Map (`<= 8` `.rs` Files per Directory)
 
+- `coords` owns the canonical layer/site map serde. `provenance` owns `WireCartridgeHeader` and `TOTAL_RESERVED_SLOTS`, also exported at the crate root.
+
 - `src/lib.rs` — `Mode` (`Mode::ALL`: `Probe`, `Read`, `Ask`, `Write`, `Result`, `Abstain`), `RouteTag` (`ToDatabase` = `<sql>..</sql>`, `ToInquirer` = `<to_user>..</to_user>`, `Result` = `<result>..</result>`), Qwen3.5 `[MODE:` BPE token IDs, `RouterSlotPair`, `CoreProtocolError`, and crate-root re-exports.
 - `src/machine.rs` — Generic indexed-continuation coalgebra building blocks (`IndexedContinuation<Reply>`, `CoalgebraDomainEnv<P>`, `EpisodeObservation<P>`, `ObservationWireChunk`, `TurnCoalgebraStep<P>`, `PrefillDemand`, `SampleTokenDemand`, `ConsumeTokenDemand`, `GenerateSpanDemand`, `SpliceKvSlotDemand` / `SpliceKvSlotReply`, `ReplayFromSnapshotDemand`, `ADR-05`, `ADR-08`, `ADR-11`).
 - `src/language.rs` — Eight scenario languages shared by the SQL nursery and Rust fixtures (ISO codes, CLI parsing, localized task preambles).

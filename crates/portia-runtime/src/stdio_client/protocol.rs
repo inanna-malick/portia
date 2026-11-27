@@ -6,7 +6,7 @@ pub use super::mount_state::RuntimeProvenance;
 pub use portia_core::coords::{CaptureValues, CapturedLayerState};
 
 use crate::error::{Result, WorkerFatalError};
-use portia_compiler::wire_layer::{LayerMap, SiteMap};
+use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::coords::{LoopSiteCoord, VisitStepIndex};
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest, ExoSpliceReceipt,
@@ -375,13 +375,13 @@ pub enum WorkerResponse {
         #[serde(
             default,
             skip_serializing_if = "BTreeMap::is_empty",
-            with = "portia_compiler::wire_layer::keyed_by_layer"
+            with = "portia_core::coords::keyed_by_layer"
         )]
         captured_layers: LayerMap<CapturedLayerState>,
         #[serde(
             default,
             skip_serializing_if = "BTreeMap::is_empty",
-            with = "portia_compiler::wire_layer::keyed_by_site"
+            with = "portia_core::coords::keyed_by_site"
         )]
         captured_sites: SiteMap<CapturedLayerState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -403,13 +403,13 @@ pub enum WorkerResponse {
         #[serde(
             default,
             skip_serializing_if = "BTreeMap::is_empty",
-            with = "portia_compiler::wire_layer::keyed_by_layer"
+            with = "portia_core::coords::keyed_by_layer"
         )]
         captured_layers: LayerMap<CapturedLayerState>,
         #[serde(
             default,
             skip_serializing_if = "BTreeMap::is_empty",
-            with = "portia_compiler::wire_layer::keyed_by_site"
+            with = "portia_core::coords::keyed_by_site"
         )]
         captured_sites: SiteMap<CapturedLayerState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

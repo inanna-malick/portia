@@ -1,7 +1,7 @@
 //! Annotated episode wire spans (`EpisodeWireSpan` / `EpisodeSpanKind`).
 
 use crate::stdio_client::CapturedLayerState;
-use portia_compiler::wire_layer::{LayerMap, SiteMap};
+use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::relay::{PenSpanRecord, RelayPhase};
 use portia_core::{
     CartridgeBank, LayerIndex, LotlNormalizedWireChunk, Mode, PenOwner, PrefillSegmentKind,
@@ -51,13 +51,13 @@ pub struct EpisodeWireSpan {
     #[serde(
         default,
         skip_serializing_if = "std::collections::BTreeMap::is_empty",
-        with = "portia_compiler::wire_layer::keyed_by_layer"
+        with = "portia_core::coords::keyed_by_layer"
     )]
     pub captured_layers: LayerMap<CapturedLayerState>,
     #[serde(
         default,
         skip_serializing_if = "std::collections::BTreeMap::is_empty",
-        with = "portia_compiler::wire_layer::keyed_by_site"
+        with = "portia_core::coords::keyed_by_site"
     )]
     pub captured_sites: SiteMap<CapturedLayerState>,
 }

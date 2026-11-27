@@ -11,11 +11,11 @@
 //! - [`publish`]: `validate_d1_bundle_dir`, `load_hydrated_d1_bundle`, `write_d1_bundle`, `append_or_upsert_d1_bundle`,
 //!   `merge_episode_d1_bundle_into_root`, and `backfill_d1_h0_pass_parquet`.
 
-pub mod lock;
+pub use portia_arch::inkling::d1_bundle::lock;
 pub mod manifest;
 pub mod parquet_io;
 pub mod publish;
-pub mod states_io;
+pub use portia_arch::inkling::d1_bundle::states_io;
 
 #[cfg(test)]
 mod tests;
@@ -58,7 +58,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Fixed width for `expert_fires.parquet` router top-k arrays.
@@ -141,26 +141,7 @@ pub(crate) fn hardlink_or_copy_atomic(src: &Path, dest: &Path) -> Result<(), Ink
     })
 }
 
-pub(crate) fn bundle_io_err(path: &Path, detail: impl Into<String>) -> InklingCompilerError {
-    InklingCompilerError::SkeletonIo {
-        path: path.to_path_buf(),
-        detail: detail.into(),
-    }
-}
-
-pub(crate) fn sibling_tmp_path(dest: &Path) -> PathBuf {
-    let file_name = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("bundle.artifact");
-    let seq = TMP_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tid = format!("{:?}", std::thread::current().id());
-    let tid_digits: String = tid.chars().filter(char::is_ascii_alphanumeric).collect();
-    dest.with_file_name(format!(
-        ".{file_name}.tmp.{}.{tid_digits}.{seq}",
-        std::process::id()
-    ))
-}
+pub(crate) use portia_arch::inkling::d1_bundle::{bundle_io_err, sibling_tmp_path};
 
 /// Normalize `anchor_kind` (`"post_probe_turn"` -> `"post_probe_digest"`) and parse into [`D1AnchorKind`].
 pub fn normalize_d1_anchor_kind(raw: &str) -> Result<D1AnchorKind, InklingCompilerError> {

@@ -8,7 +8,7 @@ use crate::env::{EpistemicDomainEnv, EpisodeObservation};
 use crate::episode::SessionEvent;
 use crate::error::{ReplayError, Result, RuntimeError};
 use crate::stdio_client::WorkerTransport;
-use portia_compiler::wire_layer::{LayerMap, SiteMap};
+use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{
     BankResolutionPolicy, CompletedRelayTurn, TypedTurnAction, TURN_OPEN_PREFILL,

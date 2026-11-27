@@ -1,4 +1,4 @@
 //! Sign-fixed contrastive `ReflexGateClamp` downstream `SwiGLU` solver & receipt audit.
 
-pub mod audit;
+pub use portia_arch::wire::audit::reflex as audit;
 pub mod control;

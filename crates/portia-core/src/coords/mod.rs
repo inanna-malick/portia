@@ -7,6 +7,7 @@ mod loop_topology;
 pub mod proptest_support;
 mod site_map;
 mod slot_types;
+pub mod wire_layer;
 
 pub use episode_coords::{
     AnchorId, AnchorParent, ContainerId, ExoPatchableTokenId, ExpertIndex, GitCommitSha,

@@ -12,7 +12,7 @@ use crate::episode::cycle::{
 use crate::episode::{EpisodeConfig, SessionEvent, SessionSummaryReceipt, TurnCycleDetector};
 use crate::error::RuntimeError;
 use crate::wire::{EpisodeSpanKind, EpisodeWireSpan};
-use portia_compiler::wire_layer::{LayerMap, SiteMap};
+use portia_core::coords::{LayerMap, SiteMap};
 pub use portia_core::machine::{
     ReplayFromSnapshotDemand, ReplayFromSnapshotReply, SpliceKvSlotDemand, SpliceKvSlotReply,
 };

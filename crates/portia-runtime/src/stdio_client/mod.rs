@@ -50,10 +50,8 @@ use pipes::{
     prepare_remote_safe_deflated_intervention, prepare_remote_safe_deflated_siblings_request,
     prepare_remote_safe_turn_spec, spawn_stderr_drain, spawn_stdout_line_reader,
 };
-use portia_compiler::model_identity::{
-    is_executable_python_candidate, resolve_default_worker_python,
-};
-use portia_compiler::wire_layer::LayerMap;
+use portia_arch::model_identity::{is_executable_python_candidate, resolve_default_worker_python};
+use portia_core::coords::LayerMap;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
@@ -833,7 +831,7 @@ impl WorkerTransport for StdioQwenWorkerClient {
             } => Ok(PrefillOutcome {
                 token_ids,
                 captured_layers: LayerMap::new(),
-                captured_sites: portia_compiler::wire_layer::SiteMap::new(),
+                captured_sites: portia_core::coords::SiteMap::new(),
                 top_token_ids,
             }),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(

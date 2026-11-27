@@ -4,7 +4,7 @@
 use crate::error::{CalibrationError, Result};
 use crate::stdio_client::CapturedLayerState;
 use crate::wire::{EpisodeWireSpan, ObservationWireChunk};
-use portia_compiler::wire_layer::LayerMap;
+use portia_core::coords::LayerMap;
 use portia_core::bpe::{
     TOKEN_CLOSE_BRACKET, TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST,
     TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_SPACE_RESULT,

@@ -5,7 +5,7 @@ use super::cycle::SessionRunError;
 use crate::error::{Result, RuntimeError};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
 use crate::wire::EpisodeWireSpan;
-use portia_compiler::wire_layer::{LayerMap, SiteMap};
+use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::relay::{CompletedRelayTurn, RelayMachine, RelayPhase, RelayStreamEvent};
 use portia_core::{
     GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, PayloadGrammarAutomaton,

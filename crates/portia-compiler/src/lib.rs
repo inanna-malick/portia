@@ -16,12 +16,12 @@
 pub mod cartridge_compile;
 pub mod concolic;
 pub mod discovery;
-pub mod error;
+pub use portia_arch::error;
 pub mod export_safetensors;
 pub mod inkling;
 pub mod ir;
 pub mod lowering;
-pub mod model_identity;
+pub use portia_arch::model_identity;
 pub mod numerics;
 pub mod phase_mmu;
 pub mod solvers;

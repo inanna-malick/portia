@@ -2,7 +2,7 @@
 //! `WireSiteCartridgeManifestJson` (`LoopSiteCoord` `"22"` & `"17@2"`) slot-topology probe
 //! (`0` compile-time `env!("CARGO_MANIFEST_DIR")` paths).
 
-use portia_compiler::wire::WireCartridgeHeader;
+use portia_core::WireCartridgeHeader;
 use portia_core::{CartridgeBank, LoopSiteCoord, SiteMap, WireBankKey};
 use portia_runtime::resolve_explicit_cartridge_against_roots;
 use serde::Deserialize;

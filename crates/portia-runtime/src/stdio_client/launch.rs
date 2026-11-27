@@ -9,11 +9,8 @@ use super::mount_state::{
 use super::pipes::apply_runtime_ld_library_path;
 use super::StdioQwenWorkerClient;
 use crate::error::{Result, RuntimeError};
-use portia_compiler::model_identity::{
-    default_cartridge_filename, inspect_cartridge, is_inkling_model_identifier,
-    normalize_model_identifier, resolve_model_family, InspectedCartridge, ModelIdentityError,
-    RuntimeProvenance, WorkerLaunchOptions,
-};
+use portia_arch::model_identity::{default_cartridge_filename, is_inkling_model_identifier, normalize_model_identifier, resolve_model_family, ModelIdentityError, RuntimeProvenance, WorkerLaunchOptions};
+use portia_arch::model_identity::{inspect_cartridge, InspectedCartridge};
 use portia_core::{
     CartridgeBank, CartridgeRequestSpec, GrammarCartridgeSpec, Mode, ModelFamily,
     WorkerEndpointSpec,

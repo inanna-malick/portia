@@ -5,7 +5,7 @@ use super::forced::select_competitor_token_id;
 use super::types::{CalibrationPlanMode, CapturedPlanStepRow};
 use crate::error::{CalibrationError, Result};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
-use portia_compiler::wire_layer::LayerMap;
+use portia_core::coords::LayerMap;
 use portia_core::bpe::{heal_delimiter_crossing, TOKEN_NEWLINE};
 use portia_core::relay::{RelayPhase, PLAN_BODY_SINGLE_LINE_LARK};
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, PenOwner};

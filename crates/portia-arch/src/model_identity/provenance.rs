@@ -1,0 +1,202 @@
+//! Runtime identity and snapshot compatibility checks.
+
+use super::{ModelIdentityError, INKLING_2_MINI_MODEL_ID};
+use anyhow::Result;
+use portia_core::{
+    ArtifactProvenanceRecord, CheckpointCompatibilityKey, MeasuredWorkerHello, ModelFamily,
+    ProvenanceError,
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub use super::shard_hash::{
+    compute_raw_config_and_tokenizer_digests, compute_snapshot_compatibility_key,
+};
+
+#[must_use]
+pub fn is_qwen3_dense_model_type(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case("qwen3")
+}
+
+#[must_use]
+pub fn is_qwen35_hybrid_model_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text"
+    )
+}
+
+/// Return `true` when `model_type` denotes an `Inkling-2-Mini` / `Inkling2Loop` architecture
+/// (`"inkling2"`, `"inkling2_loop"`, or `"inkling2_loop_text"`).
+#[must_use]
+pub fn is_inkling2_model_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "inkling2" | "inkling2_loop" | "inkling2_loop_text"
+    )
+}
+
+/// Map known `config.json` `model_type` tags onto canonical HuggingFace family identifiers when unambiguous.
+#[must_use]
+pub fn canonical_family_for_model_type(raw: &str) -> Option<&'static str> {
+    is_inkling2_model_type(raw).then_some(INKLING_2_MINI_MODEL_ID)
+}
+
+pub fn extract_raw_config_model_types(raw: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for val in [
+        raw.get("model_type"),
+        raw.get("text_config").and_then(|tc| tc.get("model_type")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(mt) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let s = mt.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+pub fn verify_config_model_type_compatible_with_family(
+    model_type: &str,
+    canonical_family: &str,
+) -> Result<()> {
+    let parsed_fam = ModelFamily::parse_flexible(canonical_family).ok();
+    if is_inkling2_model_type(model_type) {
+        if !parsed_fam.as_ref().is_some_and(ModelFamily::is_inkling) {
+            return Err(ModelIdentityError::ModelFamilyConflict {
+                declared: canonical_family.to_string(),
+                discovered: INKLING_2_MINI_MODEL_ID.to_string(),
+            }
+            .into());
+        }
+    } else if is_qwen3_dense_model_type(model_type) {
+        if matches!(
+            parsed_fam,
+            Some(ModelFamily::Qwen3_5 { .. } | ModelFamily::Inkling2Mini)
+        ) {
+            return Err(ModelIdentityError::ModelFamilyConflict {
+                declared: canonical_family.to_string(),
+                discovered: format!("model_type={model_type}"),
+            }
+            .into());
+        }
+    } else if is_qwen35_hybrid_model_type(model_type)
+        && matches!(
+            parsed_fam,
+            Some(ModelFamily::Qwen3 { .. } | ModelFamily::Inkling2Mini)
+        )
+    {
+        return Err(ModelIdentityError::ModelFamilyConflict {
+            declared: canonical_family.to_string(),
+            discovered: format!("model_type={model_type}"),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Extract canonical model family from `config.json` `model_type` (checking both top-level and `text_config`).
+pub(crate) fn extract_config_model_type_families(raw: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for mt_str in extract_raw_config_model_types(raw) {
+        if let Some(mt) = canonical_family_for_model_type(&mt_str) {
+            let s = mt.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeProvenance {
+    pub requested_model: String,
+    pub resolved_model_family: Option<String>,
+    pub cartridge_model_family: Option<String>,
+    pub cartridge_sha256: Option<String>,
+    pub cartridge_path: Option<String>,
+    pub model_mismatch_override: bool,
+    pub cartridge_mounted: bool,
+    pub actual_model_loaded: bool,
+    pub checkpoint_revision: Option<String>,
+    pub resolved_model_path: Option<String>,
+    pub device: Option<String>,
+    pub dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility_key: Option<Box<CheckpointCompatibilityKey>>,
+    #[serde(
+        default,
+        alias = "measured_witness",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub measured_hello: Option<MeasuredWorkerHello>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotProvenanceError {
+    #[error("checkpoint snapshot directory does not exist: {0}")]
+    MissingSnapshotDir(PathBuf),
+    #[error("missing required checkpoint config.json in {0}")]
+    MissingConfigJson(PathBuf),
+    #[error("missing required weight metadata (model.safetensors.index.json or model.safetensors) in {0}")]
+    MissingWeightMetadata(PathBuf),
+    #[error("invalid model.safetensors.index.json at {path}: {detail}")]
+    InvalidWeightIndex { path: PathBuf, detail: String },
+    #[error("missing safetensors weight shard {shard:?} referenced by {index_path}")]
+    MissingWeightShard { index_path: PathBuf, shard: String },
+    #[error(
+        "missing required tokenizer metadata (tokenizer.json or tokenizer_config.json) in {0}"
+    )]
+    MissingTokenizerMetadata(PathBuf),
+    #[error("malformed safetensors shard at {path}: {detail}")]
+    InvalidSafetensorsHeader { path: PathBuf, detail: String },
+    #[error("capture <-> cartridge compatibility failure: {0}")]
+    CaptureCartridgeMismatch(#[source] ProvenanceError),
+    #[error("cartridge <-> runtime compatibility failure: {0}")]
+    CartridgeRuntimeMismatch(#[source] ProvenanceError),
+    #[error("capture <-> runtime compatibility failure: {0}")]
+    CaptureRuntimeMismatch(#[source] ProvenanceError),
+    #[error("cartridge checkpoint_revision {cartridge_rev:?} mismatches runtime snapshot revision {runtime_rev:?} at {path}")]
+    CartridgeRevisionMismatch {
+        runtime_rev: String,
+        cartridge_rev: String,
+        path: String,
+    },
+}
+
+pub fn verify_capture_cartridge_runtime_compatibility(
+    capture: &CheckpointCompatibilityKey,
+    cartridge: &CheckpointCompatibilityKey,
+    runtime: &CheckpointCompatibilityKey,
+) -> Result<(), SnapshotProvenanceError> {
+    capture
+        .verify_compatible_with(cartridge)
+        .map_err(SnapshotProvenanceError::CaptureCartridgeMismatch)?;
+    cartridge
+        .verify_compatible_with(runtime)
+        .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
+    capture
+        .verify_compatible_with(runtime)
+        .map_err(SnapshotProvenanceError::CaptureRuntimeMismatch)
+}
+
+pub fn verify_provenance_records_compatible(
+    capture: &ArtifactProvenanceRecord,
+    cartridge: &ArtifactProvenanceRecord,
+    runtime: &CheckpointCompatibilityKey,
+) -> Result<(), anyhow::Error> {
+    Ok(verify_capture_cartridge_runtime_compatibility(
+        capture.attestation().require_compatibility()?,
+        cartridge.attestation().require_compatibility()?,
+        runtime,
+    )?)
+}
+
+pub use super::inspect::{inspect_cartridge, inspect_runtime_provenance, inspect_runtime_provenance_and_manifest, verify_measured_worker_hello, InspectedCartridge};
