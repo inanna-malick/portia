@@ -728,6 +728,7 @@ json.dump(G, open(f'res/test_{TAG}{SUF}_judged.json', 'w'))
             model_family: None,
             cartridge_path: None,
             register_mux_json_path: None,
+            tensor_vm_bundle_dir: None,
             out_aggregate_json: None,
         })
         .expect("TopicFenceMath custody eval must succeed");

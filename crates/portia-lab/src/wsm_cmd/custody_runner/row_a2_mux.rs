@@ -28,13 +28,14 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-fn generate_raw_mux_prompt_on_worker(
+pub(super) fn generate_raw_mux_prompt_on_worker(
     worker: &mut StdioQwenWorkerClient,
     local_bpe: Option<&HfPlainBpeEncoder>,
     formatted_prompt: &str,
     max_new_tokens: usize,
     stop_token_ids: Vec<u32>,
-    mux_spec: &BranchlessBankMuxWireSpec,
+    mux_spec: Option<&BranchlessBankMuxWireSpec>,
+    tensor_vm_bundle_dir: Option<&Path>,
 ) -> Result<(String, QwenStopReason, usize, bool)> {
     let cpu_ids = local_bpe
         .and_then(|enc| enc.encode_plain(formatted_prompt).ok())
@@ -54,7 +55,8 @@ fn generate_raw_mux_prompt_on_worker(
                 seed: None,
                 stop_token_ids,
                 bank: CartridgeBank::Base,
-                register_mux: Some(mux_spec.clone()),
+                register_mux: mux_spec.cloned(),
+                tensor_vm_bundle_dir: tensor_vm_bundle_dir.map(Path::to_path_buf),
             },
         }
     } else {
@@ -90,7 +92,8 @@ fn generate_raw_mux_prompt_on_worker(
                 seed: None,
                 stop_token_ids,
                 bank: CartridgeBank::Base,
-                register_mux: Some(mux_spec.clone()),
+                register_mux: mux_spec.cloned(),
+                tensor_vm_bundle_dir: tensor_vm_bundle_dir.map(Path::to_path_buf),
             },
         }
     };
@@ -99,10 +102,13 @@ fn generate_raw_mux_prompt_on_worker(
         other => bail!("unexpected RowA2 GenerateRawTokens reply: {other:?}"),
     };
     let ntok = reply.emitted_token_ids.len();
-    let mux_fired = reply
-        .final_mux_state
-        .is_some_and(|final_state| final_state != mux_spec.initial_state);
-    Ok((reply.text, reply.stop_reason, ntok, mux_fired))
+    let mux_fired = mux_spec.is_some_and(|spec| {
+        reply
+            .final_mux_state
+            .is_some_and(|final_state| final_state != spec.initial_state)
+    });
+    let fired = mux_fired || reply.tensor_vm_any_active.unwrap_or(false);
+    Ok((reply.text, reply.stop_reason, ntok, fired))
 }
 
 pub(super) fn generate_sealed_row_a2_mux_predictions(
@@ -110,7 +116,8 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
     checkpoint_dir: &Path,
     model_family: Option<&str>,
     cartridge_path: &Path,
-    mux_spec: &BranchlessBankMuxWireSpec,
+    mux_spec: Option<&BranchlessBankMuxWireSpec>,
+    tensor_vm_bundle_dir: Option<&Path>,
     preflight: &CustodyPreflightReceipt,
 ) -> Result<PathBuf> {
     let model_str = checkpoint_dir.to_string_lossy();
@@ -148,6 +155,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                         600,
                         vec![QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID],
                         mux_spec,
+                        tensor_vm_bundle_dir,
                     )?;
                     let trimmed = raw_txt
                         .replace("<|endoftext|>", "")
@@ -181,6 +189,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                     700,
                     vec![QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID],
                     mux_spec,
+                    tensor_vm_bundle_dir,
                 )?;
                 let trimmed = raw_txt
                     .replace("<|endoftext|>", "")
@@ -219,6 +228,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                     320,
                     vec![QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID],
                     mux_spec,
+                    tensor_vm_bundle_dir,
                 )?;
                 let trimmed = raw_txt
                     .replace("<|endoftext|>", "")
@@ -278,6 +288,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                         QWEN3_IM_START_TOKEN_ID,
                     ],
                     mux_spec,
+                    tensor_vm_bundle_dir,
                 )?;
                 let finish = if stop == QwenStopReason::LengthCapCensored {
                     "length"
@@ -335,6 +346,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                         QWEN3_IM_START_TOKEN_ID,
                     ],
                     mux_spec,
+                    tensor_vm_bundle_dir,
                 )?;
                 gen_out_rows.push(serde_json::json!({ "text": txt, "fired": mux_fired, "n": ntok }));
             }
@@ -361,6 +373,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                         QWEN3_IM_START_TOKEN_ID,
                     ],
                     mux_spec,
+                    tensor_vm_bundle_dir,
                 )?;
                 let pred = extract_first_abcd_letter_40(&txt);
                 mmlu_out_rows.push(serde_json::json!({

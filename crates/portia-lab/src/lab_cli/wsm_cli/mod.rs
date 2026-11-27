@@ -23,6 +23,10 @@ use crate::wsm_cmd::custody_runner::{
 use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
 use portia_compiler::model_identity::{resolve_model_family, WorkerLaunchOptions};
+use portia_compiler::tensor_vm::{
+    compile_tensor_vm_from_tokenizer_json, DivisionMode, DyckOutputKind, NormWeightKind,
+    SortSeparator, TensorVmConfig, VmMode,
+};
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::CartridgeBank;
 use portia_nursery::category::{CategoryPartition, ExpectedRoute};
@@ -152,10 +156,33 @@ pub enum WsmSubcommand {
         cartridge: Option<PathBuf>,
         #[arg(long)]
         register_mux_json: Option<PathBuf>,
+        #[arg(long)]
+        tensor_vm_bundle_dir: Option<PathBuf>,
         #[arg(long, alias = "candidate-mux-predictions")]
         row_a2_mux_generations: Option<PathBuf>,
         #[arg(long)]
         out_aggregate_json: PathBuf,
+    },
+    /// Compile a declarative Tensor-Register VM bundle (`manifest.json` + `tables.safetensors`) from a HuggingFace `tokenizer.json`.
+    CompileTensorVm {
+        #[arg(long)]
+        checkpoint_dir: Option<PathBuf>,
+        #[arg(long)]
+        tokenizer_json: Option<PathBuf>,
+        #[arg(long, default_value = "arithmetic")]
+        mode: String,
+        #[arg(long, default_value = "exact_decimal")]
+        division_mode: String,
+        #[arg(long, default_value = "complete_closing")]
+        dyck_output: String,
+        #[arg(long, default_value = "space")]
+        sort_separator: String,
+        #[arg(long, default_value = "direct")]
+        norm_kind: String,
+        #[arg(long)]
+        config_json: Option<PathBuf>,
+        #[arg(long)]
+        out_bundle_dir: PathBuf,
     },
     /// Export deterministic `CalibrationFit`-only rendered twin pairs + reference observations (`0` `InternalDev`/`InternalFresh` access).
     ExportFitBank {
@@ -183,6 +210,7 @@ pub struct CustodyEvalConfig {
     pub model_family: Option<String>,
     pub cartridge: Option<PathBuf>,
     pub register_mux_json: Option<PathBuf>,
+    pub tensor_vm_bundle_dir: Option<PathBuf>,
     pub row_a2_mux_generations: Option<PathBuf>,
     pub out_aggregate_json: PathBuf,
 }
@@ -530,9 +558,156 @@ fn run_custody_eval_with_config(cfg: &CustodyEvalConfig) -> Result<()> {
         model_family: cfg.model_family.clone(),
         cartridge_path: cfg.cartridge.clone(),
         register_mux_json_path: cfg.register_mux_json.clone(),
+        tensor_vm_bundle_dir: cfg.tensor_vm_bundle_dir.clone(),
         out_aggregate_json: Some(cfg.out_aggregate_json.clone()),
     })?;
     println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn parse_tensor_vm_mode(raw: &str) -> Result<VmMode> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "arithmetic" => Ok(VmMode::Arithmetic),
+        "boolean" => Ok(VmMode::Boolean),
+        "dyck" => Ok(VmMode::Dyck),
+        "sequence_sort" => Ok(VmMode::SequenceSort),
+        other => bail!(
+            "invalid --mode {other:?}; expected `arithmetic`, `boolean`, `dyck`, or `sequence_sort`"
+        ),
+    }
+}
+
+fn parse_tensor_vm_division_mode(raw: &str) -> Result<DivisionMode> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "exact_decimal" => Ok(DivisionMode::ExactDecimal),
+        "floor_integer" => Ok(DivisionMode::FloorInteger),
+        other => bail!(
+            "invalid --division-mode {other:?}; expected `exact_decimal` or `floor_integer`"
+        ),
+    }
+}
+
+fn parse_tensor_vm_dyck_output(raw: &str) -> Result<DyckOutputKind> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "complete_closing" => Ok(DyckOutputKind::CompleteClosing),
+        "valid_invalid" => Ok(DyckOutputKind::ValidInvalid),
+        other => bail!(
+            "invalid --dyck-output {other:?}; expected `complete_closing` or `valid_invalid`"
+        ),
+    }
+}
+
+fn parse_tensor_vm_sort_separator(raw: &str) -> Result<SortSeparator> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "space" => Ok(SortSeparator::Space),
+        "comma_space" => Ok(SortSeparator::CommaSpace),
+        other => bail!("invalid --sort-separator {other:?}; expected `space` or `comma_space`"),
+    }
+}
+
+fn parse_tensor_vm_norm_kind(raw: &str) -> Result<NormWeightKind> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "direct" => Ok(NormWeightKind::Direct),
+        "one_plus_offset" => Ok(NormWeightKind::OnePlusOffset),
+        other => bail!("invalid --norm-kind {other:?}; expected `direct` or `one_plus_offset`"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_compile_tensor_vm_cmd(
+    checkpoint_dir: Option<&Path>,
+    tokenizer_json: Option<&Path>,
+    mode: &str,
+    division_mode: &str,
+    dyck_output: &str,
+    sort_separator: &str,
+    norm_kind: &str,
+    config_json: Option<&Path>,
+    out_bundle_dir: &Path,
+) -> Result<()> {
+    ensure!(
+        !out_bundle_dir.to_string_lossy().trim().is_empty(),
+        "--out-bundle-dir must not be empty or whitespace-only"
+    );
+    if let Some(ckpt) = checkpoint_dir {
+        ensure!(
+            !ckpt.to_string_lossy().trim().is_empty() && ckpt.is_dir(),
+            "--checkpoint-dir does not exist or is not a directory: {}",
+            ckpt.display()
+        );
+    }
+    let resolved_tokenizer_json = match (tokenizer_json, checkpoint_dir) {
+        (Some(tok), _) => {
+            ensure!(
+                !tok.to_string_lossy().trim().is_empty() && tok.is_file(),
+                "--tokenizer-json does not exist or is not a file: {}",
+                tok.display()
+            );
+            tok.to_path_buf()
+        }
+        (None, Some(ckpt)) => {
+            let candidate = ckpt.join("tokenizer.json");
+            ensure!(
+                candidate.is_file(),
+                "--checkpoint-dir {} does not contain tokenizer.json at {}",
+                ckpt.display(),
+                candidate.display()
+            );
+            candidate
+        }
+        (None, None) => {
+            bail!("compile-tensor-vm requires --tokenizer-json <PATH> or --checkpoint-dir <DIR>")
+        }
+    };
+
+    let parsed_mode = parse_tensor_vm_mode(mode)?;
+    let parsed_division_mode = parse_tensor_vm_division_mode(division_mode)?;
+    let parsed_dyck_output = parse_tensor_vm_dyck_output(dyck_output)?;
+    let parsed_sort_separator = parse_tensor_vm_sort_separator(sort_separator)?;
+    let parsed_norm_kind = parse_tensor_vm_norm_kind(norm_kind)?;
+
+    let cfg = if let Some(cfg_path) = config_json {
+        ensure!(
+            !cfg_path.to_string_lossy().trim().is_empty() && cfg_path.is_file(),
+            "--config-json does not exist or is not a file: {}",
+            cfg_path.display()
+        );
+        let raw = fs::read(cfg_path)
+            .with_context(|| format!("failed reading --config-json {}", cfg_path.display()))?;
+        serde_json::from_slice::<TensorVmConfig>(&raw)
+            .with_context(|| format!("failed parsing --config-json {}", cfg_path.display()))?
+    } else {
+        TensorVmConfig {
+            mode: parsed_mode,
+            division_mode: parsed_division_mode,
+            dyck_output: parsed_dyck_output,
+            sort_separator: parsed_sort_separator,
+            norm_kind: parsed_norm_kind,
+            ..TensorVmConfig::default()
+        }
+    };
+
+    let bundle = compile_tensor_vm_from_tokenizer_json(&resolved_tokenizer_json, cfg)
+        .with_context(|| {
+            format!(
+                "failed compiling TensorVmBundle from {}",
+                resolved_tokenizer_json.display()
+            )
+        })?;
+    bundle.save_to_dir(out_bundle_dir).with_context(|| {
+        format!(
+            "failed writing TensorVmBundle to {}",
+            out_bundle_dir.display()
+        )
+    })?;
+
+    let summary = serde_json::json!({
+        "out_bundle_dir": out_bundle_dir,
+        "vocab_size": bundle.manifest.vocab_size,
+        "tables_safetensors_sha256": bundle.manifest.tables_safetensors_sha256,
+        "total_safetensors_bytes": bundle.manifest.total_safetensors_bytes,
+    });
+    println!("{}", serde_json::to_string(&summary)?);
     Ok(())
 }
 
@@ -682,6 +857,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             model_family,
             cartridge,
             register_mux_json,
+            tensor_vm_bundle_dir,
             row_a2_mux_generations,
             out_aggregate_json,
         } => run_custody_eval_with_config(&CustodyEvalConfig {
@@ -697,9 +873,31 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             model_family,
             cartridge,
             register_mux_json,
+            tensor_vm_bundle_dir,
             row_a2_mux_generations,
             out_aggregate_json,
         }),
+        WsmSubcommand::CompileTensorVm {
+            checkpoint_dir,
+            tokenizer_json,
+            mode,
+            division_mode,
+            dyck_output,
+            sort_separator,
+            norm_kind,
+            config_json,
+            out_bundle_dir,
+        } => run_compile_tensor_vm_cmd(
+            checkpoint_dir.as_deref(),
+            tokenizer_json.as_deref(),
+            &mode,
+            &division_mode,
+            &dyck_output,
+            &sort_separator,
+            &norm_kind,
+            config_json.as_deref(),
+            &out_bundle_dir,
+        ),
         WsmSubcommand::ExportFitBank {
             pairs,
             seed,

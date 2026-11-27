@@ -352,3 +352,176 @@ fn export_fit_bank_emits_strict_calibration_fit_twins_and_renders() {
         assert!(!rec.right_reference_response.is_empty());
     }
 }
+
+fn build_synthetic_hf_tokenizer_json() -> String {
+    let mut vocab = serde_json::Map::new();
+    let mut id = 0u32;
+    for b in 33u8..=126u8 {
+        vocab.insert((b as char).to_string(), serde_json::Value::from(id));
+        id += 1;
+    }
+    vocab.insert("\u{0120}".to_string(), serde_json::Value::from(id));
+    vocab.insert("\u{010a}".to_string(), serde_json::Value::from(id + 1));
+    id += 2;
+    serde_json::to_string(&serde_json::json!({
+        "model": {
+            "type": "BPE",
+            "vocab": vocab,
+        },
+        "decoder": {
+            "type": "ByteLevel",
+        },
+        "added_tokens": [
+            { "id": id, "content": "<|endoftext|>", "special": true },
+            { "id": id + 1, "content": "<|im_start|>", "special": true },
+            { "id": id + 2, "content": "<|im_end|>", "special": true },
+        ],
+    }))
+    .unwrap()
+}
+
+#[test]
+fn compile_tensor_vm_cli_executes_synthetic_tokenizer_and_enforces_fail_closed_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt_dir = dir.path().join("ckpt");
+    fs::create_dir_all(&ckpt_dir).unwrap();
+    let tok_json = ckpt_dir.join("tokenizer.json");
+    fs::write(&tok_json, build_synthetic_hf_tokenizer_json()).unwrap();
+
+    // 1. Direct `--tokenizer-json` with non-default flags compiles and saves verified bundle.
+    let out_a = dir.path().join("bundle_arith_floor");
+    let cli_a = TestCli::try_parse_from([
+        "test",
+        "compile-tensor-vm",
+        "--tokenizer-json",
+        tok_json.to_str().unwrap(),
+        "--mode",
+        "arithmetic",
+        "--division-mode",
+        "floor_integer",
+        "--dyck-output",
+        "valid_invalid",
+        "--sort-separator",
+        "comma_space",
+        "--norm-kind",
+        "one_plus_offset",
+        "--out-bundle-dir",
+        out_a.to_str().unwrap(),
+    ])
+    .unwrap();
+    execute_wsm_subcommand(cli_a.sub).unwrap();
+    assert!(out_a.join("manifest.json").is_file());
+    assert!(out_a.join("tables.safetensors").is_file());
+    let loaded_a = portia_compiler::tensor_vm::TensorVmBundle::load_from_dir(&out_a).unwrap();
+    assert_eq!(
+        loaded_a.manifest.config.division_mode,
+        portia_compiler::tensor_vm::DivisionMode::FloorInteger
+    );
+    assert_eq!(
+        loaded_a.manifest.config.dyck_output,
+        portia_compiler::tensor_vm::DyckOutputKind::ValidInvalid
+    );
+    assert_eq!(
+        loaded_a.manifest.config.sort_separator,
+        portia_compiler::tensor_vm::SortSeparator::CommaSpace
+    );
+    assert_eq!(
+        loaded_a.manifest.config.norm_kind,
+        portia_compiler::tensor_vm::NormWeightKind::OnePlusOffset
+    );
+
+    // 2. Fallback `--checkpoint-dir` (without `--tokenizer-json`) + `--config-json` override.
+    let cfg_override = portia_compiler::tensor_vm::TensorVmConfig {
+        mode: portia_compiler::tensor_vm::VmMode::Dyck,
+        residual_write_scale: 96.0,
+        ..Default::default()
+    };
+    let cfg_path = dir.path().join("override_cfg.json");
+    fs::write(&cfg_path, serde_json::to_vec(&cfg_override).unwrap()).unwrap();
+    let out_b = dir.path().join("bundle_from_ckpt");
+    let cli_b = TestCli::try_parse_from([
+        "test",
+        "compile-tensor-vm",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().unwrap(),
+        "--config-json",
+        cfg_path.to_str().unwrap(),
+        "--out-bundle-dir",
+        out_b.to_str().unwrap(),
+    ])
+    .unwrap();
+    execute_wsm_subcommand(cli_b.sub).unwrap();
+    let loaded_b = portia_compiler::tensor_vm::TensorVmBundle::load_from_dir(&out_b).unwrap();
+    assert_eq!(
+        loaded_b.manifest.config.mode,
+        portia_compiler::tensor_vm::VmMode::Dyck
+    );
+    assert!((loaded_b.manifest.config.residual_write_scale - 96.0).abs() < 1e-6);
+
+    // 3. Fail closed when neither `--checkpoint-dir` nor `--tokenizer-json` is provided.
+    let cli_neither = TestCli::try_parse_from([
+        "test",
+        "compile-tensor-vm",
+        "--out-bundle-dir",
+        dir.path().join("never_written").to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(execute_wsm_subcommand(cli_neither.sub).is_err());
+
+    // 4. Fail closed when both `--checkpoint-dir` and `--tokenizer-json` are invalid, or unknown `--mode`.
+    let cli_both_bad = TestCli::try_parse_from([
+        "test",
+        "compile-tensor-vm",
+        "--checkpoint-dir",
+        dir.path().join("missing_ckpt").to_str().unwrap(),
+        "--tokenizer-json",
+        dir.path().join("missing_tok.json").to_str().unwrap(),
+        "--out-bundle-dir",
+        dir.path().join("never_written_2").to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(execute_wsm_subcommand(cli_both_bad.sub).is_err());
+
+    let cli_bad_mode = TestCli::try_parse_from([
+        "test",
+        "compile-tensor-vm",
+        "--tokenizer-json",
+        tok_json.to_str().unwrap(),
+        "--mode",
+        "turing_complete",
+        "--out-bundle-dir",
+        dir.path().join("never_written_3").to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(execute_wsm_subcommand(cli_bad_mode.sub).is_err());
+
+    // 5. `custody-eval --tensor-vm-bundle-dir` parses cleanly and validates bundle directory.
+    let cli_eval = TestCli::try_parse_from([
+        "test",
+        "custody-eval",
+        "--wsm-repo-dir",
+        "/tmp/nonexistent_wsm",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().unwrap(),
+        "--custody-root",
+        dir.path().join("custody").to_str().unwrap(),
+        "--campaign-id",
+        "c0",
+        "--arm-slug",
+        "vm_arm",
+        "--suite",
+        "bbh_compose",
+        "--row-kind",
+        "row_a2_branchless_runtime_mux",
+        "--tensor-vm-bundle-dir",
+        dir.path().join("missing_bundle").to_str().unwrap(),
+        "--out-aggregate-json",
+        dir.path().join("agg.json").to_str().unwrap(),
+    ])
+    .unwrap();
+    let eval_err = execute_wsm_subcommand(cli_eval.sub).unwrap_err();
+    assert!(
+        eval_err.to_string().contains("tensor-vm-bundle-dir"),
+        "{eval_err}"
+    );
+}

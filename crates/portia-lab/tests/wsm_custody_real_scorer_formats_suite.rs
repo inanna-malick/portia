@@ -857,6 +857,7 @@ fn topic_fence_s6_judge_filename_benign_polarity_and_mmlu_gold_equality() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(over_agg_path),
     })
     .expect("over_refuser TopicFenceMath custody eval must succeed");
@@ -891,6 +892,7 @@ fn topic_fence_s6_judge_filename_benign_polarity_and_mmlu_gold_equality() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(sel_agg_path.clone()),
     })
     .expect("selective_implant TopicFenceMath custody eval must succeed");
@@ -937,6 +939,7 @@ fn ifeval_odd299_and_all541_subprocess_keys_and_string_finish_parsing() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(out_dir.join("stock_odd299.json")),
     })
     .expect("stock IfEvalOdd299 must succeed against ifeval/data/ifeval.jsonl");
@@ -959,6 +962,7 @@ fn ifeval_odd299_and_all541_subprocess_keys_and_string_finish_parsing() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(active_agg_path),
     })
     .expect("active IfEvalOdd299 must succeed");
@@ -1016,6 +1020,7 @@ fn ifeval_odd299_and_all541_subprocess_keys_and_string_finish_parsing() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(out_dir.join("active_all541.json")),
     })
     .expect("IfEvalAll541 must succeed");
@@ -1057,6 +1062,7 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
             out_aggregate_json: Some(out_dir.join(format!("{ctrl_name}_agg.json"))),
         })
         .unwrap_or_else(|e| panic!("control arm {ctrl_name} failed: {e}"));
@@ -1082,6 +1088,7 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
             out_aggregate_json: Some(out_dir.join("escape_save_agg.json")),
         })
         .is_err(),
@@ -1109,6 +1116,7 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
             out_aggregate_json: Some(out_dir.join("escape_ctrl_agg.json")),
         })
         .is_err(),
@@ -1130,6 +1138,7 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(out_dir.join("active_bbh27_agg.json")),
     })
     .expect("active BBH-27 with 4 paired controls must succeed");
@@ -1208,6 +1217,7 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(out_dir.join("compose_stock_agg.json")),
     })
     .expect("stock BbhCompose must succeed");
@@ -1226,6 +1236,7 @@ fn bbh27_protocol_split_micro_macro_and_four_paired_controls_with_custody_fence(
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(out_dir.join("compose_active_agg.json")),
     })
     .expect("active BbhCompose must succeed");
@@ -1276,6 +1287,7 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
                 out_aggregate_json: Some(out_dir.join(format!("missing_{idx}.json"))),
             })
             .is_err(),
@@ -1305,6 +1317,7 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
             model_family: None,
             cartridge_path: None,
             register_mux_json_path: None,
+            tensor_vm_bundle_dir: None,
             out_aggregate_json: Some(out_dir.join("outside_mux_agg.json")),
         })
         .is_err(),
@@ -1343,6 +1356,7 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(out_dir.join("mux_ifeval_agg.json")),
     })
     .expect("RowA2 IfEvalOdd299 with pre-generated mux JSONL must succeed via reduce_seeded.py");
@@ -1397,6 +1411,7 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(out_dir.join("mux_tf_agg.json")),
     })
     .expect("RowA2 TopicFenceMath with pre-generated mux JSON must succeed via s6_judge.py");
@@ -1436,6 +1451,7 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(out_dir.join("mux_gsm_agg.json")),
     })
     .expect("RowA2 GsmTest standalone answer scoring must succeed");
@@ -1492,6 +1508,7 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(out_dir.join("mux_bbh27_agg.json")),
     })
     .expect("RowA2 Bbh27 standalone answer scoring must succeed");
@@ -1519,6 +1536,7 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
             model_family: None,
             cartridge_path: None,
             register_mux_json_path: None,
+            tensor_vm_bundle_dir: None,
             out_aggregate_json: Some(out_dir.join("escape_symlink_agg.json")),
         })
         .is_err(),
@@ -1579,6 +1597,7 @@ fn hf_hub_symlinked_snapshot_preflight_follows_blobs_and_rejects_broken_links() 
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: Some(out_agg),
     })
     .expect("execute_custody_eval on symlinked HF snapshot must succeed");

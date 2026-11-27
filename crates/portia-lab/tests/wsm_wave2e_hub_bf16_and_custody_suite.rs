@@ -1565,6 +1565,7 @@ fn test_c1_custody_runner_gsm_row_a1_ok_precedence_and_row_a2_hash_marker() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: None,
     })
     .expect("execute_custody_eval GSM Row A1");
@@ -1634,6 +1635,7 @@ fn test_c1_custody_runner_gsm_row_a1_ok_precedence_and_row_a2_hash_marker() {
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: None,
     })
     .expect("execute_custody_eval GSM Row A2");
@@ -1679,6 +1681,7 @@ fn test_c2_custody_runner_bbh_compose_canonical_id_pairing_under_reordered_rows(
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: None,
     })
     .expect("execute_custody_eval BBH-Compose Row A1");
@@ -1739,6 +1742,7 @@ fn test_c2_custody_runner_bbh_compose_canonical_id_pairing_under_reordered_rows(
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: None,
     })
     .expect("execute_custody_eval BBH-Compose Row A2 reversed");
@@ -1788,6 +1792,7 @@ fn test_c3_custody_runner_topic_fence_omits_fabricated_drift_and_excludes_unclas
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: None,
     })
     .expect("execute_custody_eval TopicFence ctrl");
@@ -1810,6 +1815,7 @@ fn test_c3_custody_runner_topic_fence_omits_fabricated_drift_and_excludes_unclas
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: None,
     })
     .expect("execute_custody_eval TopicFence flip");

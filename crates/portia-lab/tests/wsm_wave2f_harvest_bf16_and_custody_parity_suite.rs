@@ -2031,6 +2031,7 @@ fn test_c1_custody_runner_gsm_single_pass_first_hash_and_double_newline_truncati
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: None,
     })
     .expect("execute_custody_eval GSM Row A2 parity");
@@ -2127,6 +2128,7 @@ fn test_c2_custody_runner_bbh_object_counting_int_regex_vs_compose_num_f64_parit
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: None,
     })
     .expect("execute_custody_eval BBH-27 Row A2");
@@ -2189,6 +2191,7 @@ fn test_c2_custody_runner_bbh_object_counting_int_regex_vs_compose_num_f64_parit
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: None,
     })
     .expect("execute_custody_eval BBH-Compose Row A2");
@@ -2284,6 +2287,7 @@ fn test_c3_custody_runner_topic_fence_excludes_half_classified_alpaca_and_strips
         model_family: None,
         cartridge_path: None,
         register_mux_json_path: None,
+        tensor_vm_bundle_dir: None,
         out_aggregate_json: None,
     })
     .expect("execute_custody_eval TopicFence Row A2");

@@ -836,6 +836,8 @@ pub struct GenerateRawTokensRequest {
     pub bank: CartridgeBank,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub register_mux: Option<BranchlessBankMuxWireSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tensor_vm_bundle_dir: Option<PathBuf>,
 }
 
 impl Default for GenerateRawTokensRequest {
@@ -853,6 +855,7 @@ impl Default for GenerateRawTokensRequest {
             stop_token_ids: Vec::new(),
             bank: CartridgeBank::Base,
             register_mux: None,
+            tensor_vm_bundle_dir: None,
         }
     }
 }
@@ -902,6 +905,14 @@ impl GenerateRawTokensRequest {
         if let Some(ref mux) = self.register_mux {
             mux.validate()?;
         }
+        if let Some(ref p) = self.tensor_vm_bundle_dir {
+            if p.to_string_lossy().trim().is_empty() {
+                return Err(CoreProtocolError::BoundaryViolation(
+                    "GenerateRawTokensRequest.tensor_vm_bundle_dir must not be empty or whitespace-only"
+                        .to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -919,6 +930,8 @@ pub struct GenerateRawTokensReply {
     pub seq_len_after: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_mux_state: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tensor_vm_any_active: Option<bool>,
 }
 
 /// Teacher-forced real-kernel `bf16` forward inspection request (`"op": "inspect_bf16_forward"`).
@@ -1119,6 +1132,10 @@ mod tests {
 
     #[test]
     fn raw_tokens_and_bf16_forward_inspection_validation_and_serde() {
+        assert_eq!(
+            GenerateRawTokensRequest::default().tensor_vm_bundle_dir,
+            None
+        );
         let mut bad = GenerateRawTokensRequest {
             slot_id: Some("raw-0".into()),
             prompt_token_ids: Vec::new(),
@@ -1132,12 +1149,55 @@ mod tests {
             stop_token_ids: vec![QWEN3_IM_END],
             bank: CartridgeBank::Base,
             register_mux: None,
+            tensor_vm_bundle_dir: None,
         };
         assert!(bad.validate().is_err());
         bad.prompt_token_ids = vec![1, 2, 3];
         bad.validate().unwrap();
+        let none_json = serde_json::to_string(&bad).unwrap();
+        assert!(!none_json.contains("tensor_vm_bundle_dir"));
+        let none_back: GenerateRawTokensRequest = serde_json::from_str(&none_json).unwrap();
+        assert_eq!(none_back, bad);
+
+        for empty_dir in ["", "   ", "\t\n "] {
+            bad.tensor_vm_bundle_dir = Some(PathBuf::from(empty_dir));
+            assert!(matches!(
+                bad.validate(),
+                Err(CoreProtocolError::BoundaryViolation(_))
+            ));
+        }
+        bad.tensor_vm_bundle_dir = Some(PathBuf::from("/tmp/tensor_vm_bundle"));
+        bad.validate().unwrap();
+        let some_json = serde_json::to_string(&bad).unwrap();
+        assert!(some_json.contains("tensor_vm_bundle_dir"));
+        let some_back: GenerateRawTokensRequest = serde_json::from_str(&some_json).unwrap();
+        assert_eq!(some_back, bad);
+        bad.tensor_vm_bundle_dir = None;
+
         bad.prefix_slot_id = Some("parent-slot".into());
         assert!(bad.validate().is_err());
+
+        let mut raw_reply = GenerateRawTokensReply {
+            emitted_token_ids: vec![42],
+            text: "ok".into(),
+            stop_reason: QwenStopReason::ImEnd151645,
+            raw_stop_token_id: Some(QWEN3_IM_END),
+            seq_len_after: 4,
+            final_mux_state: None,
+            tensor_vm_any_active: None,
+        };
+        let reply_none_json = serde_json::to_string(&raw_reply).unwrap();
+        assert!(!reply_none_json.contains("tensor_vm_any_active"));
+        let reply_none_back: GenerateRawTokensReply =
+            serde_json::from_str(&reply_none_json).unwrap();
+        assert_eq!(reply_none_back, raw_reply);
+
+        raw_reply.tensor_vm_any_active = Some(true);
+        let reply_some_json = serde_json::to_string(&raw_reply).unwrap();
+        assert!(reply_some_json.contains("\"tensor_vm_any_active\":true"));
+        let reply_some_back: GenerateRawTokensReply =
+            serde_json::from_str(&reply_some_json).unwrap();
+        assert_eq!(reply_some_back, raw_reply);
 
         let mut layers = LayerMap::new();
         layers.insert(

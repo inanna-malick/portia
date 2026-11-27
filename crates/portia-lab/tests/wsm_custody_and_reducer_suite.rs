@@ -1273,6 +1273,7 @@ fn wsm_cli_custody_eval_parses_flags_and_fails_closed_on_invalid_suite_row_or_ho
         model_family: None,
         cartridge: None,
         register_mux_json: None,
+        tensor_vm_bundle_dir: None,
         row_a2_mux_generations: None,
         out_aggregate_json: out_agg.clone(),
     })
@@ -1293,6 +1294,7 @@ fn wsm_cli_custody_eval_parses_flags_and_fails_closed_on_invalid_suite_row_or_ho
         model_family: None,
         cartridge: None,
         register_mux_json: None,
+        tensor_vm_bundle_dir: None,
         row_a2_mux_generations: None,
         out_aggregate_json: out_agg.clone(),
     })
@@ -1313,6 +1315,7 @@ fn wsm_cli_custody_eval_parses_flags_and_fails_closed_on_invalid_suite_row_or_ho
         model_family: None,
         cartridge: None,
         register_mux_json: None,
+        tensor_vm_bundle_dir: None,
         row_a2_mux_generations: None,
         out_aggregate_json: out_agg.clone(),
     })

@@ -3025,6 +3025,7 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
                 stop_token_ids: vec![151_645],
                 bank: CartridgeBank::Base,
                 register_mux: None,
+                tensor_vm_bundle_dir: None,
             },
         }
     });
@@ -3498,6 +3499,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                 raw_stop_token_id: Some(151_645),
                 seq_len_after: 12,
                 final_mux_state: None,
+                tensor_vm_any_active: None,
             },
         }
     });

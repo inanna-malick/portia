@@ -375,6 +375,7 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
             model_family: None,
             cartridge_path: None,
             register_mux_json_path: None,
+            tensor_vm_bundle_dir: None,
             out_aggregate_json: None,
         })
         .expect("IfEvalOdd299 custody eval must succeed");

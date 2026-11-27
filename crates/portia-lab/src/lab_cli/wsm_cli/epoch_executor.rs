@@ -266,6 +266,7 @@ impl LiveQwenEpochExecutor {
                         ],
                         bank: self.active_bank,
                         register_mux: self.register_mux.clone(),
+                        tensor_vm_bundle_dir: None,
                     },
                 },
             )
@@ -313,6 +314,7 @@ impl LiveQwenEpochExecutor {
                         ],
                         bank: self.active_bank,
                         register_mux: self.register_mux.clone(),
+                        tensor_vm_bundle_dir: None,
                     },
                 },
             )
