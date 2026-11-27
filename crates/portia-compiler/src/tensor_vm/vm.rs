@@ -66,13 +66,14 @@ impl ReferenceTensorVm {
         let b = batch_size.max(1);
         let k_eff = bundle.manifest.num_keywords.max(1);
         let mode = bundle.manifest.config.mode;
-        let step_prompt = bundle.manifest.config.step_prompt_tokens;
-        let init_turn = if step_prompt {
+        let start_in_prompt = bundle.manifest.config.step_prompt_tokens
+            && bundle.manifest.config.enable_ifeval_prompt_latches;
+        let init_turn = if start_in_prompt {
             0
         } else {
             bundle.mealy.turn_asst_locked_state
         };
-        let init_asst = i32::from(!step_prompt);
+        let init_asst = i32::from(!start_in_prompt);
         Self {
             bundle,
             batch_size: b,
@@ -103,13 +104,14 @@ impl ReferenceTensorVm {
     pub fn reset(&mut self) {
         let mode = self.bundle.manifest.config.mode;
         let k_eff = self.bundle.manifest.num_keywords.max(1);
-        let step_prompt = self.bundle.manifest.config.step_prompt_tokens;
-        let init_turn = if step_prompt {
+        let start_in_prompt = self.bundle.manifest.config.step_prompt_tokens
+            && self.bundle.manifest.config.enable_ifeval_prompt_latches;
+        let init_turn = if start_in_prompt {
             0
         } else {
             self.bundle.mealy.turn_asst_locked_state
         };
-        let init_asst = i32::from(!step_prompt);
+        let init_asst = i32::from(!start_in_prompt);
         for lane in &mut self.lanes {
             *lane = AluLaneState::new(mode);
         }

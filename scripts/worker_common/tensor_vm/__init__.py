@@ -49,7 +49,7 @@ class TorchTensorVm:
         self.stack_ram, self.regs, self.emit_queue, self.acc = z(self.B, STACK_DEPTH, STACK_WIDTH), z(self.B, 9), z(self.B, MAX_EMIT), torch.cat([torch.ones((self.B, 1), device=self.dev, dtype=torch.long), z(self.B, NUM_LIMBS)], -1)
         self.regs[:, 3], self.bool_kw, self.emit_len, self.emit_pos, self.draining, self.last_emit = self.init_u, z(self.B), z(self.B), z(self.B), z(self.B), torch.full((self.B,), -1, device=self.dev, dtype=torch.long)
         self.layout_state, self.kw_state, self.struct_state, self.json_state, self.counters, self.kw_counters = z(self.B), z(self.B), z(self.B), z(self.B), z(self.B, int(self.manifest.get("num_layout_counters", 12))), z(self.B, max(1, int(self.manifest["num_keywords"])))
-        self.turn_state, self.in_assistant = torch.full((self.B,), 0 if self.step_prompt else self.asst_locked_st, device=self.dev, dtype=torch.long), torch.full((self.B,), 0 if self.step_prompt else 1, device=self.dev, dtype=torch.long)
+        self.turn_state, self.in_assistant = torch.full((self.B,), 0 if (self.step_prompt and self.enable_latches) else self.asst_locked_st, device=self.dev, dtype=torch.long), torch.full((self.B,), 0 if (self.step_prompt and self.enable_latches) else 1, device=self.dev, dtype=torch.long)
         self.p_latch_st, self.p_int_st, self.p_dig_acc, self.last_prompt_int, self.latch_flags = z(self.B), z(self.B), z(self.B), z(self.B), z(self.B)
         self.dyn_min_words, self.dyn_max_words, self.dyn_min_sentences, self.dyn_min_paragraphs, self.dyn_min_bullets, self.dyn_max_bullets, self.dyn_min_highlights = z(self.B), z(self.B), z(self.B), z(self.B), z(self.B), z(self.B), z(self.B)
     def _reset_lanes(self, m: torch.Tensor) -> None:

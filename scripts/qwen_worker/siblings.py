@@ -1631,6 +1631,14 @@ def _eval_tensor_vm_state_mask(
     vm: TorchTensorVm,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute `(emit_act, cmask, emit_logit_delta)` on `vm`'s current state without mutating counters."""
+    cur_fn = getattr(vm, "current_step_output", None)
+    if callable(cur_fn):
+        cur_out = cur_fn()
+        return (
+            cur_out.emit_active.to(device=vm.dev, dtype=torch.bool),
+            cur_out.constraint_mask.to(device=vm.dev, dtype=torch.bool),
+            cur_out.emit_logit_delta.to(device=vm.dev, dtype=torch.float32),
+        )
     emit_act = torch.zeros((vm.B,), device=vm.dev, dtype=torch.bool)
     emit_l = torch.zeros((vm.B, vm.V), device=vm.dev, dtype=torch.float32)
     init_fn = getattr(vm, "initial_step_mask", None)
@@ -1703,12 +1711,17 @@ def _prepare_tensor_vm_for_decode(
     vm.reset()
     vm_cfg = vm.manifest.get("config") if isinstance(vm.manifest.get("config"), dict) else {}
     step_prompt = bool(vm_cfg.get("step_prompt_tokens", False))
-    if step_prompt and prompt_history_ids:
+    if step_prompt:
         cur_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         for p_tid in prompt_history_ids:
             cur_state = _step_tensor_vm_token(vm, int(p_tid))
-        assert cur_state is not None
-        return cur_state
+        if hasattr(vm, "in_assistant") and hasattr(vm, "begin_assistant_turn"):
+            not_in_asst = ~(vm.in_assistant != 0)
+            if bool(not_in_asst.any()):
+                b_out = vm.begin_assistant_turn(not_in_asst)
+                return b_out.emit_active, b_out.constraint_mask, b_out.emit_logit_delta
+        if cur_state is not None:
+            return cur_state
     return _eval_tensor_vm_state_mask(vm)
 
 

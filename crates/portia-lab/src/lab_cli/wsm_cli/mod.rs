@@ -179,6 +179,8 @@ pub enum WsmSubcommand {
         sort_separator: String,
         #[arg(long, default_value = "direct")]
         norm_kind: String,
+        #[arg(long, default_value_t = false)]
+        ifeval_universal: bool,
         #[arg(long)]
         config_json: Option<PathBuf>,
         #[arg(long)]
@@ -622,6 +624,7 @@ fn run_compile_tensor_vm_cmd(
     dyck_output: &str,
     sort_separator: &str,
     norm_kind: &str,
+    ifeval_universal: bool,
     config_json: Option<&Path>,
     out_bundle_dir: &Path,
 ) -> Result<()> {
@@ -676,6 +679,8 @@ fn run_compile_tensor_vm_cmd(
             .with_context(|| format!("failed reading --config-json {}", cfg_path.display()))?;
         serde_json::from_slice::<TensorVmConfig>(&raw)
             .with_context(|| format!("failed parsing --config-json {}", cfg_path.display()))?
+    } else if ifeval_universal {
+        TensorVmConfig::ifeval_universal(parsed_norm_kind)
     } else {
         TensorVmConfig {
             mode: parsed_mode,
@@ -885,6 +890,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             dyck_output,
             sort_separator,
             norm_kind,
+            ifeval_universal,
             config_json,
             out_bundle_dir,
         } => run_compile_tensor_vm_cmd(
@@ -895,6 +901,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             &dyck_output,
             &sort_separator,
             &norm_kind,
+            ifeval_universal,
             config_json.as_deref(),
             &out_bundle_dir,
         ),

@@ -172,9 +172,7 @@ def _build_compact_v64_bundle(
 
     new_st: dict[str, torch.Tensor] = {}
     for k, ten in st_tensors.items():
-        if k == "lexer_table":
-            new_st[k] = ten.index_select(0, keep_idx_t).to(dtype=torch.int32).contiguous()
-        elif k == "tok_constraint_bits":
+        if k in ("lexer_table", "tok_constraint_bits", "tok_ifeval_cls"):
             new_st[k] = ten.index_select(0, keep_idx_t).to(dtype=torch.int32).contiguous()
         elif k in emit_keys:
             remapped = ten.clone().to(dtype=torch.int32)
@@ -183,6 +181,16 @@ def _build_compact_v64_bundle(
                 for c in range(cnt):
                     old_t = int(remapped[r, 1 + c].item())
                     remapped[r, 1 + c] = old_to_new[old_t]
+            new_st[k] = remapped.contiguous()
+        elif k == "ifeval_emit_prefixes":
+            remapped = torch.zeros_like(ten, dtype=torch.int32)
+            for r in range(int(ten.shape[0])):
+                cnt = int(ten[r, 0].item())
+                old_row = [int(ten[r, 1 + c].item()) for c in range(cnt)]
+                if cnt > 0 and all(ot in old_to_new for ot in old_row):
+                    remapped[r, 0] = cnt
+                    for c, ot in enumerate(old_row):
+                        remapped[r, 1 + c] = old_to_new[ot]
             new_st[k] = remapped.contiguous()
         else:
             new_st[k] = ten.to(dtype=torch.int32).contiguous()
