@@ -1,0 +1,429 @@
+//! End-to-end category v2 (`portia-circuit-plan-v2`) compiler pipeline (`cartridge_compile::category_v2`).
+//!
+//! Composes [`crate::phase_mmu::dc_slots`] (`compile_bf16_zero_slot` / `compile_strict_dc_slot`),
+//! [`crate::discovery::sibling_cov`] (`condition_readout_with_sibling_cov`),
+//! [`crate::concolic::sham_c1`] (`compile_placement_matched_sham_c1` / `compile_native_slot_sham_replace_spec`),
+//! [`crate::concolic::label_permuted`], and [`crate::solvers::swiglu::slot_ablation`] into a
+//! verified `WireCartridgeManifestJson` bundle (including `"native_slot_replacements"`).
+
+mod controls;
+mod native_replace;
+mod slot_fit;
+mod spec;
+
+pub use crate::phase_mmu::dc_slots::{compile_bf16_zero_slot, compile_strict_dc_slot};
+pub use controls::{ablate_manifest_slot, compile_label_permuted_control};
+pub use slot_fit::condition_readout_with_sibling_cov;
+pub use spec::{
+    is_category_v2_compile_input, CategoryCompileBundleOutput, CategoryNativeMlpBlockSpec,
+    CategorySlotObligationSpec, CategoryV2CompileInputSpec,
+};
+
+use crate::cartridge_compile::MountTarget;
+use crate::error::V2CompilerError;
+use crate::ir::lowered_plan::{
+    CircuitDomainSpec, CircuitPlacementKind, LoweredCircuitPlan, SidecarBindingReceipt,
+    StaticPlacementMode, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+};
+use crate::numerics::StateMatrix;
+use crate::wire::{
+    WireBisimulationReceipt, WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
+};
+use anyhow::{bail, Context, Result};
+use controls::{
+    emit_label_permuted_control_bundle, emit_widened_sham_c1_manifest,
+    emit_widened_slot_ablations, LabelPermutedBundleParams,
+};
+use native_replace::{
+    emit_native_slot_replacement_bundle, hydrate_native_blocks_and_base_inter, NativeEmitParams,
+};
+use portia_core::{LayerIndex, MountPolicy, WireBankKey};
+use slot_fit::{
+    build_bisimulation_receipt, compile_obligation_records, CompiledObligationRecord,
+    SlotPostBf16Audit,
+};
+use spec::{
+    bind_sidecar_if_present, hydrate_top_level_geometry, resolve_filtered_obligations,
+    write_json_atomic, HydratedTopLevelGeometry,
+};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+fn emit_zero_widen_identity_bundle(
+    spec: &CategoryV2CompileInputSpec,
+    plan: &LoweredCircuitPlan,
+    model_family: Option<String>,
+    sc_rcpt: &Option<SidecarBindingReceipt>,
+    widened_slots: usize,
+    out_json: &Path,
+) -> Result<CategoryCompileBundleOutput> {
+    if !spec.vocab_patches.is_empty() || !spec.slot_obligations.is_empty() {
+        bail!("ZeroWidenIdentity forbids vocab_patches and active slot_obligations");
+    }
+    let base_inter = spec
+        .base_intermediate_size
+        .filter(|&m| m > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "ZeroWidenIdentity requires explicit non-zero `base_intermediate_size` (0 silent fallback)"
+            )
+        })?;
+    let manifest = WireCartridgeManifestJson {
+        header: model_family.as_ref().map(|fam| WireCartridgeHeader {
+            model_family: fam.clone(),
+            checkpoint_revision: spec.checkpoint_revision.clone(),
+            capture_sha256: sc_rcpt.as_ref().map(|r| r.logical_capture_sha256.clone()),
+        }),
+        model_id: model_family.clone(),
+        checkpoint_compatibility: plan.topology.as_ref().map(|t| t.compatibility.clone()),
+        base_intermediate_size: base_inter,
+        widened_slots,
+        ..Default::default()
+    };
+    manifest.verify_schema_integrity()?;
+    let mut out_val = serde_json::to_value(&manifest)?;
+    out_val["placement_kind"] = serde_json::Value::String("zero_widen_identity".into());
+    write_json_atomic(out_json, &out_val)?;
+    Ok(CategoryCompileBundleOutput {
+        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
+        model_family,
+        placement_kind: "zero_widen_identity".into(),
+        widened_slots,
+        native_replaced_slots: 0,
+        out_json: out_json.to_path_buf(),
+        sham_c1_out_json: None,
+        label_permuted_out_json: None,
+        slot_ablation_out_jsons: Vec::new(),
+        bisimulation_holds: true,
+        exact_bf16_zero_verified: true,
+        manifest,
+    })
+}
+
+struct WidenedEmitOutcome {
+    manifest: WireCartridgeManifestJson,
+    widened_slots: usize,
+    sham_c1_out_json: Option<PathBuf>,
+    slot_ablation_out_jsons: Vec<PathBuf>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_widened_or_dynamic_bundle(
+    spec: &CategoryV2CompileInputSpec,
+    plan: &LoweredCircuitPlan,
+    model_family: &Option<String>,
+    sc_rcpt: &Option<SidecarBindingReceipt>,
+    geom: &HydratedTopLevelGeometry,
+    base_inter: usize,
+    is_qwen3_vocab: bool,
+    bisim_opt: Option<WireBisimulationReceipt>,
+    compiled: &[CompiledObligationRecord],
+    out_json: &Path,
+) -> Result<WidenedEmitOutcome> {
+    let ws = match &plan.placement {
+        CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
+        } => *widened_slots,
+        _ => spec.widened_slots.unwrap_or_else(|| compiled.len().max(1)),
+    };
+    let mut perm_st: BTreeMap<LayerIndex, Vec<WireSlotEntryJson>> = BTreeMap::new();
+    let mut banks: BTreeMap<WireBankKey, BTreeMap<LayerIndex, Vec<WireSlotEntryJson>>> =
+        BTreeMap::new();
+    let mut next_by_l = BTreeMap::new();
+
+    for rec in compiled {
+        let rel = {
+            let e = next_by_l.entry(rec.obligation.layer_idx).or_insert(0usize);
+            let v = *e;
+            *e += 1;
+            v
+        };
+        if rel >= ws {
+            bail!(
+                "widened slot capacity {ws} exhausted at layer {}",
+                rec.obligation.layer_idx
+            );
+        }
+        let mut sb = rec.slot.clone();
+        sb.slot_offset = rel;
+        let entry = WireSlotEntryJson::from_contiguous_slots(&[sb], base_inter)?;
+        let lk = LayerIndex::new(rec.obligation.layer_idx);
+        match rec
+            .obligation
+            .mount
+            .as_ref()
+            .map_or(MountPolicy::PermanentStatic, MountTarget::policy)
+        {
+            MountPolicy::PermanentStatic => perm_st.entry(lk).or_default().push(entry),
+            MountPolicy::DynamicBank(b) => {
+                if matches!(plan.placement, CircuitPlacementKind::StaticHfSafetensors { .. }) {
+                    bail!(
+                        "{}",
+                        V2CompilerError::UnsupportedTopologyOrgan {
+                            organ: rec.obligation.obligation_id.clone(),
+                            model_family: model_family
+                                .clone()
+                                .unwrap_or_else(|| "static_hf_safetensors".into()),
+                            reason: "StaticHfSafetensors forbids dynamic bank mounts".into(),
+                        }
+                    );
+                }
+                banks
+                    .entry(WireBankKey(b))
+                    .or_default()
+                    .entry(lk)
+                    .or_default()
+                    .push(entry);
+            }
+        }
+    }
+
+    let manifest = WireCartridgeManifestJson {
+        header: model_family.as_ref().map(|fam| WireCartridgeHeader {
+            model_family: fam.clone(),
+            checkpoint_revision: spec.checkpoint_revision.clone(),
+            capture_sha256: sc_rcpt.as_ref().map(|r| r.logical_capture_sha256.clone()),
+        }),
+        model_id: model_family.clone(),
+        checkpoint_compatibility: plan.topology.as_ref().map(|t| t.compatibility.clone()),
+        base_intermediate_size: base_inter,
+        widened_slots: ws,
+        banks,
+        permanent_static: perm_st,
+        vocab_patches: spec.vocab_patches.clone(),
+        bisimulation_receipt: bisim_opt,
+        ..Default::default()
+    };
+    manifest.verify_compiled_circuit_integrity()?;
+    write_json_atomic(out_json, &serde_json::to_value(&manifest)?)?;
+
+    let sham_c1_out_json = if let Some(ref so) = spec.emit_sham_c1_out {
+        Some(emit_widened_sham_c1_manifest(
+            &manifest,
+            ws,
+            spec,
+            is_qwen3_vocab,
+            geom.q_protected.as_ref(),
+            so,
+        )?)
+    } else {
+        None
+    };
+
+    let slot_ablation_out_jsons = if let Some(ref abd) = spec.emit_slot_ablations_dir {
+        emit_widened_slot_ablations(&manifest, compiled.len(), abd)?
+    } else {
+        Vec::new()
+    };
+
+    Ok(WidenedEmitOutcome {
+        manifest,
+        widened_slots: ws,
+        sham_c1_out_json,
+        slot_ablation_out_jsons,
+    })
+}
+
+/// Compile a `portia-circuit-plan-v2` specification from `input_json` into `out_json` (plus any
+/// requested `sham_c1` / `label_permuted` / `slot_ablation` control manifests).
+pub fn compile_category_v2_bundle(
+    input_json: &Path,
+    allow_synthetic_fixture_targets: bool,
+    out_json: &Path,
+) -> Result<CategoryCompileBundleOutput> {
+    let raw = std::fs::read_to_string(input_json)
+        .with_context(|| format!("failed reading {}", input_json.display()))?;
+    let spec: CategoryV2CompileInputSpec = serde_json::from_str(&raw)
+        .with_context(|| format!("failed parsing {}", input_json.display()))?;
+    let allow_synthetic = allow_synthetic_fixture_targets || spec.allow_synthetic_fixture_targets;
+    let plan = spec.resolve_lowered_plan()?;
+    let has_obs = !spec.slot_obligations.is_empty()
+        || !spec.positive_activations.is_empty()
+        || !spec.sibling_pairs.is_empty()
+        || spec.activations_safetensors.is_some();
+    plan.validate_v2_for_compile(allow_synthetic, has_obs)?;
+
+    let model_family = spec.model_family.clone().or_else(|| {
+        plan.topology
+            .as_ref()
+            .map(|t| t.compatibility.canonical_model_family().to_string())
+    });
+
+    let (sc_rcpt, sc_mats) = bind_sidecar_if_present(input_json, &spec, &plan)?;
+
+    if let CircuitPlacementKind::StaticHfSafetensors {
+        static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots },
+    } = &plan.placement
+    {
+        return emit_zero_widen_identity_bundle(
+            &spec,
+            &plan,
+            model_family,
+            &sc_rcpt,
+            *widened_slots,
+            out_json,
+        );
+    }
+
+    let (stratum_filter, dom_exact_zero) = match &plan.domain_spec {
+        CircuitDomainSpec::CategoryDiscourse {
+            stratum_filter,
+            require_exact_bf16_zero,
+        }
+        | CircuitDomainSpec::CategoryReduction {
+            stratum_filter,
+            require_exact_bf16_zero,
+        } => (stratum_filter.as_deref(), *require_exact_bf16_zero),
+        _ => (None, false),
+    };
+
+    let obligations = resolve_filtered_obligations(&spec, &plan, stratum_filter)?;
+    let geom = hydrate_top_level_geometry(
+        &spec,
+        &plan,
+        model_family.as_deref(),
+        allow_synthetic,
+        &obligations,
+        &sc_mats,
+    )?;
+    let (compiled, exact_zero_all) =
+        compile_obligation_records(&spec, &geom, &sc_mats, &obligations, dom_exact_zero)?;
+
+    let is_native = matches!(
+        plan.placement,
+        CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::NativeSlotReplace
+        }
+    );
+    let (blocks, base_inter) = hydrate_native_blocks_and_base_inter(
+        &spec,
+        &sc_mats,
+        geom.hidden_dim,
+        geom.convention,
+    )?;
+    let is_qwen3_vocab = model_family
+        .as_deref()
+        .and_then(|f| portia_core::ModelFamily::parse_flexible(f).ok())
+        .is_some_and(|mf| mf.is_qwen3());
+
+    let real_mean_pos_firing = compiled.iter().map(|c| c.mean_pos_firing).sum::<f64>()
+        / (compiled.len().max(1) as f64);
+    let audits: Vec<SlotPostBf16Audit> = compiled.iter().map(|c| c.audit.clone()).collect();
+    let neg_rows_checked: usize = compiled
+        .iter()
+        .map(|c| c.off_mat.as_ref().map_or(0, StateMatrix::nrows))
+        .sum();
+    let bisim_opt = (!compiled.is_empty() && compiled.iter().all(|c| c.off_mat.is_some()))
+        .then(|| build_bisimulation_receipt(geom.hidden_dim, &audits, neg_rows_checked));
+    let bisim_ok = bisim_opt.as_ref().map_or_else(
+        || {
+            compiled.iter().all(|c| {
+                c.audit.min_pos_gate_bf16 >= 0.5 && c.audit.min_pos_chordal_cos_bf16 >= 0.5
+            })
+        },
+        WireBisimulationReceipt::bisimulation_holds,
+    );
+
+    let (
+        manifest,
+        widened_emitted,
+        native_emitted,
+        sham_out_opt,
+        ab_outs,
+        native_layer_slots,
+        obligation_native_slot_indices,
+    ) = if is_native {
+        let out = emit_native_slot_replacement_bundle(&NativeEmitParams {
+            spec: &spec,
+            plan: &plan,
+            model_family: &model_family,
+            sc_rcpt: &sc_rcpt,
+            hidden_dim: geom.hidden_dim,
+            base_inter,
+            is_qwen3_vocab,
+            q_protected: geom.q_protected.as_ref(),
+            bisim_opt: &bisim_opt,
+            blocks: &blocks,
+            compiled: &compiled,
+            out_json,
+        })?;
+        (
+            out.manifest,
+            0,
+            out.native_replaced_slots,
+            out.sham_c1_out_json,
+            out.slot_ablation_out_jsons,
+            out.layer_selected_slots,
+            out.obligation_native_slot_indices,
+        )
+    } else {
+        let out = emit_widened_or_dynamic_bundle(
+            &spec,
+            &plan,
+            &model_family,
+            &sc_rcpt,
+            &geom,
+            base_inter,
+            is_qwen3_vocab,
+            bisim_opt,
+            &compiled,
+            out_json,
+        )?;
+        (
+            out.manifest,
+            out.widened_slots,
+            0,
+            out.sham_c1_out_json,
+            out.slot_ablation_out_jsons,
+            BTreeMap::new(),
+            vec![None; compiled.len()],
+        )
+    };
+
+    let lp_out_opt = if let Some(ref lpo) = spec.emit_label_permuted_out {
+        emit_label_permuted_control_bundle(&LabelPermutedBundleParams {
+            spec: &spec,
+            stratum_filter,
+            hidden_dim: geom.hidden_dim,
+            base_inter,
+            is_native,
+            is_qwen3_vocab,
+            q_protected: geom.q_protected.as_ref(),
+            real_mean_pos_firing,
+            compiled: &compiled,
+            blocks: &blocks,
+            native_layer_slots: &native_layer_slots,
+            obligation_native_slot_indices: &obligation_native_slot_indices,
+            active_manifest: &manifest,
+            lpo,
+        })?
+    } else {
+        None
+    };
+
+    let placement_kind = match &plan.placement {
+        CircuitPlacementKind::StaticHfSafetensors { static_mode } => match static_mode {
+            StaticPlacementMode::WidenedMlp { .. } => "widened_mlp",
+            StaticPlacementMode::ZeroWidenIdentity { .. } => "zero_widen_identity",
+            StaticPlacementMode::NativeSlotReplace => "native_slot_replace",
+            StaticPlacementMode::ProjectedDenseAndVocab => "projected_dense_and_vocab",
+        },
+        CircuitPlacementKind::FixedTensorExecutor { .. } => "fixed_tensor_executor",
+        CircuitPlacementKind::DynamicRuntimeSpan => "dynamic_runtime_span",
+    };
+
+    Ok(CategoryCompileBundleOutput {
+        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
+        model_family,
+        placement_kind: placement_kind.into(),
+        widened_slots: widened_emitted,
+        native_replaced_slots: native_emitted,
+        out_json: out_json.to_path_buf(),
+        sham_c1_out_json: sham_out_opt,
+        label_permuted_out_json: lp_out_opt,
+        slot_ablation_out_jsons: ab_outs,
+        bisimulation_holds: bisim_ok,
+        exact_bf16_zero_verified: exact_zero_all,
+        manifest,
+    })
+}
