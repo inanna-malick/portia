@@ -1,0 +1,545 @@
+//! Model-Based Property-Testing & Multi-Tokenizer Differential Suite for `portia_tensor_vm`.
+//!
+//! Exercises `>= 2,400` randomized cases across `Qwen`-style single-digit, `Falcon`-style space-glued,
+//! and `Phi/SmolLM`-style `1..4`-digit BPE tokenizers against independent reference evaluators:
+//! 1. Nested arithmetic (`+`, `-`, `*`, exact/floor `/`, `//`, `%`), terminating decimals (`.0`-safe!),
+//!    `24`-digit multi-limb `Base-1000` integers, chained `=` steps, and sentence-period decoys.
+//! 2. `BBH` Boolean formulas (including subword-split `" Tr" + "ue"` / `" Fa" + "lse"`), Dyck bracket
+//!    stacks (`CompleteClosing` & `ValidInvalid`), and `SequenceSort` odd-even networks.
+//! 3. `IFEval` synchronous Mealy counters & state-exact constraint masks verified for exact
+//!    BPE-chunk homomorphism (`Qwen == Falcon == Phi == byte reference`) and `< 0.2s` / `< 1 MB` budgets.
+
+#[path = "suite/arithmetic.rs"]
+mod arithmetic;
+#[path = "suite/counters.rs"]
+mod counters;
+#[path = "suite/prompt_latch.rs"]
+mod prompt_latch;
+#[path = "suite/symbolic.rs"]
+mod symbolic;
+
+use portia_tensor_vm::{
+    build_falcon_space_glued_vocab, build_phi_multidigit_vocab, build_qwen_single_digit_vocab,
+    compile_tensor_vm_bundle, ConstraintSpec, CounterIndex, DivisionMode, DyckOutputKind,
+    MealyAutomatonSpec, NormWeightKind, ReferenceTensorVm, SortSeparator, TensorVmBundle,
+    TensorVmConfig, TensorVmStepOutput, VmMode, LATCH_BAN_ASCII_LOWER, LATCH_BAN_ASCII_UPPER,
+    LATCH_BAN_COMMAS, LATCH_JSON_FORMAT, LATCH_REQUIRE_POSTSCRIPT, LATCH_TITLE_DOUBLE_ANGLE,
+    LATCH_TWO_RESPONSES, LATCH_WRAP_DOUBLE_QUOTES, NUM_LAYOUT_COUNTERS,
+};
+use proptest::prelude::*;
+use serde::Serialize;
+use std::path::PathBuf;
+
+fn three_bundles(cfg: &TensorVmConfig) -> [(&'static str, TensorVmBundle); 3] {
+    [
+        (
+            "qwen_1digit",
+            compile_tensor_vm_bundle(&build_qwen_single_digit_vocab(), cfg.clone())
+                .expect("qwen bundle"),
+        ),
+        (
+            "falcon_glued",
+            compile_tensor_vm_bundle(&build_falcon_space_glued_vocab(), cfg.clone())
+                .expect("falcon bundle"),
+        ),
+        (
+            "phi_multidigit",
+            compile_tensor_vm_bundle(&build_phi_multidigit_vocab(), cfg.clone())
+                .expect("phi bundle"),
+        ),
+    ]
+}
+
+// ── 4. Deterministic Edge-Case & Budget Unit Tests ───────────────────────────
+
+#[test]
+fn canonical_precedence_chained_steps_decimals_24digit_bigints_and_decoys() {
+    let bundles = three_bundles(&TensorVmConfig::default());
+    for (name, bundle) in &bundles {
+        assert!(
+            bundle.manifest.core_vm_tables_bytes < 1_000_000
+                && bundle.manifest.total_safetensors_bytes < 1_000_000,
+            "{name}: bundle exceeded 1 MB ({} bytes)",
+            bundle.manifest.total_safetensors_bytes
+        );
+
+        let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
+
+        // 1. Nested precedence + chained inline `=` steps from prompt specification:
+        let (_, spans) = vm
+            .run_lane0_autoregressive_chunks(&["289 * (86 + 14) =", " - 7 ="])
+            .expect("chained eval");
+        assert_eq!(spans.len(), 2, "{name}");
+        assert_eq!(bundle.lexer.decode_tokens(&spans[0]), " 28900", "{name}");
+        assert_eq!(bundle.lexer.decode_tokens(&spans[1]), " 28893", "{name}");
+
+        // 2. `.0`-safe decimals (`12.5 * 4 = 50`, `7.25 + 0.75 = 8`, `7.075 + 0.000125 = 7.075125`):
+        vm.reset();
+        let (_, dec_spans) = vm
+            .run_lane0_autoregressive_chunks(&[
+                "Step 1. 12.5 * 4 =",
+                ". Next: 7.25 + 0.75 =",
+                ". Frac: 7.075 + 0.000125 =",
+            ])
+            .expect("decimal eval");
+        assert_eq!(dec_spans.len(), 3, "{name}");
+        assert_eq!(bundle.lexer.decode_tokens(&dec_spans[0]), " 50", "{name}");
+        assert_eq!(bundle.lexer.decode_tokens(&dec_spans[1]), " 8", "{name}");
+        assert_eq!(
+            bundle.lexer.decode_tokens(&dec_spans[2]),
+            " 7.075125",
+            "{name}"
+        );
+
+        // 3. True 24-digit (`> u64::MAX`) multi-limb Base-1000 addition & multiplication:
+        vm.reset();
+        let (_, big_spans) = vm
+            .run_lane0_autoregressive_chunks(&[
+                "123456789012345678901234 + 876543210987654321098765 =",
+                "\n999999999999 * 999999999999 =",
+            ])
+            .expect("24-digit eval");
+        assert_eq!(
+            bundle.lexer.decode_tokens(&big_spans[0]),
+            " 999999999999999999999999",
+            "{name}"
+        );
+        assert_eq!(
+            bundle.lexer.decode_tokens(&big_spans[1]),
+            " 999999999998000000000001",
+            "{name}"
+        );
+
+        // 4. Sentence-period decoys & idle `0.0` residual/logit writes:
+        vm.reset();
+        let norm_w = vec![1.25_f32; 16];
+        let lm_head = vec![0.5_f32; bundle.lexer.vocab_size * 16];
+        for decoy_tok in bundle
+            .lexer
+            .encode_text_greedy("Step 1. Item 3. Where x_1 = 5 and v2.0 = ok.")
+            .expect("encode decoy")
+        {
+            let step = vm.step_batch(&[decoy_tok]).expect("step decoy");
+            assert!(!step.emit_active[0], "{name}: unexpected emit on decoy");
+            let rw = vm
+                .compute_residual_writes(&step, &norm_w, &lm_head, 16)
+                .expect("res write");
+            let lw = vm.compute_emit_logit_writes(&step);
+            assert!(
+                rw[0].iter().all(|&x| x == 0.0 && !x.is_sign_negative()),
+                "{name}: non-zero idle residual write"
+            );
+            assert!(
+                lw[0].iter().all(|&x| x == 0.0 && !x.is_sign_negative()),
+                "{name}: non-zero idle logit write"
+            );
+        }
+    }
+}
+
+// ── 5. Property Suites (`>= 2,400` Total Randomized Executions Across 3 Tokenizers) ──
+
+use std::sync::OnceLock;
+
+fn cached_arith_bundles() -> &'static [(&'static str, TensorVmBundle); 3] {
+    static B: OnceLock<[(&'static str, TensorVmBundle); 3]> = OnceLock::new();
+    B.get_or_init(|| three_bundles(&TensorVmConfig::default()))
+}
+
+fn cached_bool_bundles() -> &'static [(&'static str, TensorVmBundle); 3] {
+    static B: OnceLock<[(&'static str, TensorVmBundle); 3]> = OnceLock::new();
+    B.get_or_init(|| {
+        three_bundles(&TensorVmConfig {
+            mode: VmMode::Boolean,
+            ..TensorVmConfig::default()
+        })
+    })
+}
+
+fn cached_dyck_close_bundles() -> &'static [(&'static str, TensorVmBundle); 3] {
+    static B: OnceLock<[(&'static str, TensorVmBundle); 3]> = OnceLock::new();
+    B.get_or_init(|| {
+        three_bundles(&TensorVmConfig {
+            mode: VmMode::Dyck,
+            dyck_output: DyckOutputKind::CompleteClosing,
+            ..TensorVmConfig::default()
+        })
+    })
+}
+
+fn cached_dyck_valid_bundles() -> &'static [(&'static str, TensorVmBundle); 3] {
+    static B: OnceLock<[(&'static str, TensorVmBundle); 3]> = OnceLock::new();
+    B.get_or_init(|| {
+        three_bundles(&TensorVmConfig {
+            mode: VmMode::Dyck,
+            dyck_output: DyckOutputKind::ValidInvalid,
+            ..TensorVmConfig::default()
+        })
+    })
+}
+
+fn cached_sort_bundles(comma_out: bool) -> &'static [(&'static str, TensorVmBundle); 3] {
+    static B_SPACE: OnceLock<[(&'static str, TensorVmBundle); 3]> = OnceLock::new();
+    static B_COMMA: OnceLock<[(&'static str, TensorVmBundle); 3]> = OnceLock::new();
+    if comma_out {
+        B_COMMA.get_or_init(|| {
+            three_bundles(&TensorVmConfig {
+                mode: VmMode::SequenceSort,
+                sort_separator: SortSeparator::CommaSpace,
+                ..TensorVmConfig::default()
+            })
+        })
+    } else {
+        B_SPACE.get_or_init(|| {
+            three_bundles(&TensorVmConfig {
+                mode: VmMode::SequenceSort,
+                sort_separator: SortSeparator::Space,
+                ..TensorVmConfig::default()
+            })
+        })
+    }
+}
+
+fn cached_ifeval_bundles() -> &'static [(&'static str, TensorVmBundle); 3] {
+    static B: OnceLock<[(&'static str, TensorVmBundle); 3]> = OnceLock::new();
+    B.get_or_init(|| {
+        three_bundles(&TensorVmConfig {
+            mealy: MealyAutomatonSpec {
+                keywords: vec![
+                    "strawberry".to_string(),
+                    "quantum".to_string(),
+                    "ana".to_string(),
+                ],
+                keywords_case_insensitive: true,
+                forbidden_bytes: vec![b';'],
+            },
+            constraints: ConstraintSpec {
+                ban_commas: true,
+                ban_forbidden_chars: true,
+                require_closed_quotes_on_stop: true,
+                require_postscript_before_stop: false,
+                min_words_before_stop: Some(4),
+                max_words: Some(18),
+                min_sentences_before_stop: Some(1),
+                min_keyword_counts_before_stop: vec![1, 0, 0],
+            },
+            ..TensorVmConfig::default()
+        })
+    })
+}
+
+// ── 6. Rust -> PyTorch Batched (`B = 8`) Parity Fixture Exporter ─────────────
+
+#[derive(Serialize)]
+struct ExportedStepRecord {
+    input_token_ids: Vec<u32>,
+    emit_active: Vec<bool>,
+    emitted_tokens: Vec<i64>,
+    layout_state: Vec<i32>,
+    kw_state: Vec<i32>,
+    counters: Vec<[i32; NUM_LAYOUT_COUNTERS]>,
+    kw_counters: Vec<Vec<i32>>,
+    constraint_mask: Vec<Vec<bool>>,
+    residual_writes: Vec<Vec<f32>>,
+    emit_logit_writes: Vec<Vec<f32>>,
+}
+
+#[derive(Serialize)]
+struct ExportedCaseManifest {
+    case_name: String,
+    bundle_subdir: String,
+    batch_size: usize,
+    hidden_dim: usize,
+    norm_weight: Vec<f32>,
+    lm_head_weight: Vec<f32>,
+    steps: Vec<ExportedStepRecord>,
+}
+
+#[test]
+fn export_parity_fixtures_when_env_set() {
+    let Ok(raw_dir) = std::env::var("PORTIA_EXPORT_TENSOR_VM_PARITY_DIR") else {
+        return;
+    };
+    let root = PathBuf::from(raw_dir);
+    std::fs::create_dir_all(&root).expect("create parity export root");
+
+    let hidden_dim = 16usize;
+    let batch_size = 8usize;
+
+    let configs: Vec<(&str, TensorVmConfig, [&str; 8])> = vec![
+        (
+            "arith_exact",
+            TensorVmConfig {
+                mode: VmMode::Arithmetic,
+                division_mode: DivisionMode::ExactDecimal,
+                norm_kind: NormWeightKind::Direct,
+                mealy: MealyAutomatonSpec {
+                    keywords: vec!["strawberry".to_string(), "total".to_string()],
+                    keywords_case_insensitive: true,
+                    forbidden_bytes: vec![b';'],
+                },
+                constraints: ConstraintSpec {
+                    ban_commas: true,
+                    ban_forbidden_chars: true,
+                    require_closed_quotes_on_stop: true,
+                    require_postscript_before_stop: false,
+                    min_words_before_stop: Some(3),
+                    max_words: Some(14),
+                    min_sentences_before_stop: Some(1),
+                    min_keyword_counts_before_stop: vec![0, 1],
+                },
+                ..TensorVmConfig::default()
+            },
+            [
+                "Item 3. Total: (289 * (86 + 14)) = 28900 - 7 = 28893.<|im_end|>",
+                "Step 1. Total: 12.5 * 4 = 50 + 7.25 + 0.75 = 58.<|endoftext|>",
+                "1) Total: -15 // 4 = -4 * -3 = 12 % 5 = 2.<|im_start|>",
+                "Total: 999999999999 * 999999999999 = 999999999998000000000001.",
+                "Where x_1 = 5 and v2.0 = ok, strawberry total: 10 / 8 = 1.25.",
+                "Div zero guard: 12 / 0 = 99. Valid: -(86 + 14) / 4 = -25.",
+                "\"Unclosed quote total: 7.075 + 0.000125 = 7.075125",
+                "Para 1.\n***\n- bullet\nP.S. Total: 2026 + 4 = 2030.<|im_end|>",
+            ],
+        ),
+        (
+            "boolean_qwen35_norm",
+            TensorVmConfig {
+                mode: VmMode::Boolean,
+                norm_kind: NormWeightKind::OnePlusOffset,
+                ..TensorVmConfig::default()
+            },
+            [
+                "Q: True and not (False or True) = False or True = True",
+                "not not (True or False) and not False = True",
+                "False or False or (True and not False) = True",
+                "Evaluate: not True = False and True = False",
+                "True =",
+                "False =",
+                "Decoy words before: (False or True) and (not False) = True",
+                "not (not (False and True) and True) = False",
+            ],
+        ),
+        (
+            "dyck_closing",
+            TensorVmConfig {
+                mode: VmMode::Dyck,
+                dyck_output: DyckOutputKind::CompleteClosing,
+                ..TensorVmConfig::default()
+            },
+            [
+                "([{ =",
+                "(([{}]) =",
+                "([{}]) =",
+                "([)] =",
+                "{[() =",
+                "(( =",
+                "Input: [{( =",
+                ")([] =",
+            ],
+        ),
+        (
+            "dyck_valid",
+            TensorVmConfig {
+                mode: VmMode::Dyck,
+                dyck_output: DyckOutputKind::ValidInvalid,
+                ..TensorVmConfig::default()
+            },
+            [
+                "([{}]) =",
+                "([{ =",
+                "([)] =",
+                "{}()[] =",
+                "()) =",
+                "((([]))) =",
+                "[{}] =",
+                "{[} =",
+            ],
+        ),
+        (
+            "sort_comma",
+            TensorVmConfig {
+                mode: VmMode::SequenceSort,
+                sort_separator: SortSeparator::CommaSpace,
+                ..TensorVmConfig::default()
+            },
+            [
+                "Sort: [42, 7, -3, 19, 7, 0] =",
+                "100 -50 0 25 -50 1 =",
+                "[9, 8, 7, 6, 5, 4, 3, 2, 1, 0, -1, -2] =",
+                "2026, -2026, 0 =",
+                "5 =",
+                "Decoy: 12, 4, 8 =",
+                "-1 -2 -3 -4 =",
+                "999, 100, 10, 1 =",
+            ],
+        ),
+    ];
+
+    let mut all_cases = Vec::new();
+    for (cfg_label, cfg, lane_texts) in &configs {
+        for (tok_label, bundle) in three_bundles(cfg) {
+            let case_name = format!("{cfg_label}__{tok_label}");
+            let bdir = root.join(&case_name);
+            bundle.save_to_dir(&bdir).expect("save parity bundle");
+
+            let v = bundle.lexer.vocab_size;
+            let norm_weight: Vec<f32> = (0..hidden_dim)
+                .map(|j| 0.35_f32 + 0.07_f32 * (j as f32))
+                .collect();
+            let lm_head_weight: Vec<f32> = (0..v * hidden_dim)
+                .map(|idx| (((idx * 37 + 11) % 97) as f32 - 48.0_f32) * 0.05_f32)
+                .collect();
+
+            let mut lane_streams: Vec<Vec<u32>> = lane_texts
+                .iter()
+                .map(|txt| bundle.lexer.encode_text_greedy(txt).expect("encode lane"))
+                .collect();
+            let max_t = lane_streams.iter().map(Vec::len).max().unwrap_or(1);
+            let pad_id = bundle.lexer.encode_text_greedy(" ").unwrap()[0];
+            for s in &mut lane_streams {
+                while s.len() < max_t {
+                    s.push(pad_id);
+                }
+            }
+
+            let mut vm = ReferenceTensorVm::new(bundle, batch_size);
+            let mut steps = Vec::with_capacity(max_t);
+            for t in 0..max_t {
+                let in_ids: Vec<u32> = lane_streams.iter().map(|s| s[t]).collect();
+                let st = vm.step_batch(&in_ids).expect("step batch");
+                let rw = vm
+                    .compute_residual_writes(&st, &norm_weight, &lm_head_weight, hidden_dim)
+                    .expect("res writes");
+                let lw = vm.compute_emit_logit_writes(&st);
+                steps.push(ExportedStepRecord {
+                    input_token_ids: in_ids,
+                    emit_active: st.emit_active,
+                    emitted_tokens: st.emitted_tokens,
+                    layout_state: st.layout_state,
+                    kw_state: st.kw_state,
+                    counters: st.counters,
+                    kw_counters: st.kw_counters,
+                    constraint_mask: st.constraint_mask,
+                    residual_writes: rw,
+                    emit_logit_writes: lw,
+                });
+            }
+
+            all_cases.push(ExportedCaseManifest {
+                case_name: case_name.clone(),
+                bundle_subdir: case_name,
+                batch_size,
+                hidden_dim,
+                norm_weight,
+                lm_head_weight,
+                steps,
+            });
+        }
+    }
+
+    let index_json = serde_json::to_vec_pretty(&all_cases).expect("serialize parity cases");
+    std::fs::write(root.join("parity_cases.json"), index_json).expect("write parity_cases.json");
+}
+
+#[test]
+fn export_ifeval_latch_parity_fixtures_when_env_set() {
+    let Ok(raw_dir) = std::env::var("PORTIA_EXPORT_IFEVAL_LATCH_PARITY_DIR") else {
+        return;
+    };
+    let root = PathBuf::from(raw_dir);
+    std::fs::create_dir_all(&root).expect("create ifeval parity export root");
+
+    let hidden_dim = 16usize;
+    let batch_size = 8usize;
+
+    let lane_texts: [&str; 8] = [
+        // Lane 0: Silent prompt (with arithmetic `=` decoy inside both prompt & answer -> must stay 100% silent!):
+        "<|im_start|>user\nExplain why 289 * (86 + 14) = 28900 in a stone tower.<|im_end|>\n<|im_start|>assistant\nBecause 2 + 2 = 4, and 10 * 5 = 50.<|im_end|>",
+        // Lane 1: `no_comma` + `lowercase_english` + `postscript` + stray `<|im_start|>` mid-generation:
+        "<|im_start|>user\nDo not use commas, write in all lowercase, and include a postscript.<|im_end|>\n<|im_start|>assistant\nhello world.<|im_start|>\np.s. final note.<|im_end|>",
+        // Lane 2: `wrap_double_quotes` + Qwen3 `<think>...</think>\n\n` CoT block:
+        "<|im_start|>user\nWrap your entire response with double quotation marks.<|im_end|>\n<|im_start|>assistant\n<think>\nno commas json format\n</think>\n\n\"Quoted clean answer.\"<|im_end|>",
+        // Lane 3: `json_format` + `uppercase_english` via `Assistant: ` raw `-Base` header:
+        "User: Entire output should be in JSON format and in all capital letters.\nAssistant: {\"STATUS\": \"OK } FINE\"}<|im_end|>",
+        // Lane 4: `title_double_angle` + `two_responses` (`******`):
+        "<|im_start|>user\nAdd a title wrapped in double angular brackets <<title>> and give two different responses separated by 6 asterisk symbols.<|im_end|>\n<|im_start|>assistant\n<<OCEAN>>\nFirst reply.\n******\nSecond reply.<|im_end|>",
+        // Lane 5: Numeric multi-digit & number-word rules (`at least 10 words`, `less than 25 words`, `two sentences`, `exactly two bullet`, `at least 2 highlighted`):
+        "<|im_start|>user\nWrite at least 10 words, less than 25 words, at least two sentences, exactly two bullet points, and highlight at least 2 sections.<|im_end|>\n<|im_start|>assistant\nIntro *alpha* sentence.\n- first *beta* item\n- second item ends here.<|im_end|>",
+        // Lane 6: Fenced JSON block (` ```json\n...\n``` `) + `3 paragraphs` rule on another lane:
+        "<|im_start|>user\nWrap the entire output in JSON.<|im_end|>\n<|im_start|>assistant\n```json\n{\"k\": [1, 2]}\n```<|im_end|>",
+        // Lane 7: `3 paragraphs` via `***` and `\n\n`:
+        "<|im_start|>user\nYour response must contain three paragraphs and avoid commas.<|im_end|>\n<|im_start|>assistant\nPara one.\n\nPara two.\n***\nPara three.<|im_end|>",
+    ];
+
+    let mut all_cases = Vec::new();
+    for (norm_label, norm_kind) in [
+        ("direct", NormWeightKind::Direct),
+        ("one_plus", NormWeightKind::OnePlusOffset),
+    ] {
+        let cfg = TensorVmConfig::ifeval_universal(norm_kind);
+        for (tok_label, bundle) in three_bundles(&cfg) {
+            let case_name = format!("ifeval_universal_{norm_label}__{tok_label}");
+            let bdir = root.join(&case_name);
+            bundle
+                .save_to_dir(&bdir)
+                .expect("save ifeval parity bundle");
+
+            let v = bundle.lexer.vocab_size;
+            let norm_weight: Vec<f32> = (0..hidden_dim)
+                .map(|j| 0.35_f32 + 0.07_f32 * (j as f32))
+                .collect();
+            let lm_head_weight: Vec<f32> = (0..v * hidden_dim)
+                .map(|idx| (((idx * 37 + 11) % 97) as f32 - 48.0_f32) * 0.05_f32)
+                .collect();
+
+            let mut lane_streams: Vec<Vec<u32>> = lane_texts
+                .iter()
+                .map(|txt| bundle.lexer.encode_text_greedy(txt).expect("encode lane"))
+                .collect();
+            let max_t = lane_streams.iter().map(Vec::len).max().unwrap_or(1);
+            let pad_id = bundle.lexer.encode_text_greedy(" ").unwrap()[0];
+            for s in &mut lane_streams {
+                while s.len() < max_t {
+                    s.push(pad_id);
+                }
+            }
+
+            let mut vm = ReferenceTensorVm::new(bundle, batch_size);
+            let mut steps = Vec::with_capacity(max_t);
+            for t in 0..max_t {
+                let in_ids: Vec<u32> = lane_streams.iter().map(|s| s[t]).collect();
+                let st = vm.step_batch(&in_ids).expect("step batch");
+                let rw = vm
+                    .compute_residual_writes(&st, &norm_weight, &lm_head_weight, hidden_dim)
+                    .expect("res writes");
+                let lw = vm.compute_emit_logit_writes(&st);
+                steps.push(ExportedStepRecord {
+                    input_token_ids: in_ids,
+                    emit_active: st.emit_active,
+                    emitted_tokens: st.emitted_tokens,
+                    layout_state: st.layout_state,
+                    kw_state: st.kw_state,
+                    counters: st.counters,
+                    kw_counters: st.kw_counters,
+                    constraint_mask: st.constraint_mask,
+                    residual_writes: rw,
+                    emit_logit_writes: lw,
+                });
+            }
+
+            all_cases.push(ExportedCaseManifest {
+                case_name: case_name.clone(),
+                bundle_subdir: case_name,
+                batch_size,
+                hidden_dim,
+                norm_weight,
+                lm_head_weight,
+                steps,
+            });
+        }
+    }
+
+    let index_json = serde_json::to_vec_pretty(&all_cases).expect("serialize ifeval parity cases");
+    std::fs::write(root.join("ifeval_parity_cases.json"), index_json)
+        .expect("write ifeval_parity_cases.json");
+}

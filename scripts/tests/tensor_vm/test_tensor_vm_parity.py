@@ -334,7 +334,7 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
                 "test",
                 "--quiet",
                 "-p",
-                "portia-compiler",
+                "portia-tensor-vm",
                 "--test",
                 "tensor_vm_proptest_suite",
                 "export_parity_fixtures_when_env_set",

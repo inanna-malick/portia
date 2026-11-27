@@ -65,7 +65,7 @@ class TestIfevalPromptLatchParity(unittest.TestCase):
                     "test",
                     "--quiet",
                     "-p",
-                    "portia-compiler",
+                    "portia-tensor-vm",
                     "--test",
                     "tensor_vm_proptest_suite",
                     "export_ifeval_latch_parity_fixtures_when_env_set",

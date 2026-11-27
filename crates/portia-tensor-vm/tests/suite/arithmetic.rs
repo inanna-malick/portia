@@ -1,0 +1,265 @@
+use super::*;
+
+const SCALE_1E6: i128 = 1_000_000;
+
+// ── 1. Independent Fixed-Point `i128` Arithmetic AST & Oracle ────────────────
+
+#[derive(Debug, Clone)]
+enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    ExactDivPow2,
+    FloorDiv,
+    Mod,
+}
+
+#[derive(Debug, Clone)]
+enum ArithAst {
+    Int(i64),
+    QuarterDec(i64, i64), // `int_part + q * 0.125` (`q in 1..8`)
+    Neg(Box<ArithAst>),
+    Paren(Box<ArithAst>),
+    Bin(Box<ArithAst>, ArithOp, Box<ArithAst>),
+}
+
+impl ArithAst {
+    fn contains_operator(&self) -> bool {
+        match self {
+            Self::Int(v) => *v < 0,
+            Self::QuarterDec(ip, _) => *ip < 0,
+            Self::Neg(_) | Self::Bin(_, _, _) => true,
+            Self::Paren(inner) => inner.contains_operator(),
+        }
+    }
+
+    fn eval_scaled_1e6(&self) -> Option<i128> {
+        match self {
+            Self::Int(v) => Some(i128::from(*v) * SCALE_1E6),
+            Self::QuarterDec(ip, oct) => {
+                let sign = if *ip < 0 { -1i128 } else { 1i128 };
+                let mag = i128::from(ip.abs()) * SCALE_1E6 + i128::from(*oct) * 125_000;
+                Some(sign * mag)
+            }
+            Self::Neg(inner) => inner.eval_scaled_1e6().map(|x| -x),
+            Self::Paren(inner) => inner.eval_scaled_1e6(),
+            Self::Bin(lhs, op, rhs) => {
+                let a = lhs.eval_scaled_1e6()?;
+                let b = rhs.eval_scaled_1e6()?;
+                let out = match op {
+                    ArithOp::Add => a.checked_add(b)?,
+                    ArithOp::Sub => a.checked_sub(b)?,
+                    ArithOp::Mul => {
+                        // Exact when `(a * b)` is divisible by `10^6`.
+                        let prod = a.checked_mul(b)?;
+                        if prod % SCALE_1E6 != 0 {
+                            return None;
+                        }
+                        prod / SCALE_1E6
+                    }
+                    ArithOp::ExactDivPow2 => {
+                        if b == 0 {
+                            return None;
+                        }
+                        let num = a.checked_mul(SCALE_1E6)?;
+                        if num % b != 0 {
+                            return None;
+                        }
+                        num / b
+                    }
+                    ArithOp::FloorDiv => {
+                        if b == 0 {
+                            return None;
+                        }
+                        let q = a / b;
+                        let r = a % b;
+                        let q_flr = if r != 0 && (a < 0) != (b < 0) {
+                            q - 1
+                        } else {
+                            q
+                        };
+                        q_flr * SCALE_1E6
+                    }
+                    ArithOp::Mod => {
+                        if b == 0 {
+                            return None;
+                        }
+                        let q = a / b;
+                        let r = a % b;
+                        let q_flr = if r != 0 && (a < 0) != (b < 0) {
+                            q - 1
+                        } else {
+                            q
+                        };
+                        a - q_flr * b
+                    }
+                };
+                if out.abs() >= 10_i128.pow(28) {
+                    None
+                } else {
+                    Some(out)
+                }
+            }
+        }
+    }
+
+    fn render(&self, parent_prec: u8, is_right_child: bool, compact_ws: bool) -> String {
+        let sp = if compact_ws { "" } else { " " };
+        match self {
+            Self::Int(v) => {
+                if *v < 0 && parent_prec > 0 {
+                    format!("({v})")
+                } else {
+                    v.to_string()
+                }
+            }
+            Self::QuarterDec(ip, oct) => {
+                let frac_val = oct * 125;
+                let frac_str = format!("{frac_val:03}");
+                let trimmed = frac_str.trim_end_matches('0');
+                let core = if *ip < 0 {
+                    format!("-{}.{trimmed}", ip.abs())
+                } else {
+                    format!("{ip}.{trimmed}")
+                };
+                if *ip < 0 && parent_prec > 0 {
+                    format!("({core})")
+                } else {
+                    core
+                }
+            }
+            Self::Neg(inner) => {
+                let s = inner.render(3, false, compact_ws);
+                if parent_prec > 0 {
+                    format!("(-{s})")
+                } else {
+                    format!("-{s}")
+                }
+            }
+            Self::Paren(inner) => format!("({})", inner.render(0, false, compact_ws)),
+            Self::Bin(lhs, op, rhs) => {
+                let (my_prec, sym) = match op {
+                    ArithOp::Add => (1u8, "+"),
+                    ArithOp::Sub => (1u8, "-"),
+                    ArithOp::Mul => (2u8, "*"),
+                    ArithOp::ExactDivPow2 => (2u8, "/"),
+                    ArithOp::FloorDiv => (2u8, "//"),
+                    ArithOp::Mod => (2u8, "%"),
+                };
+                let need_parens =
+                    my_prec < parent_prec || (is_right_child && my_prec == parent_prec);
+                let l_str = lhs.render(my_prec, false, compact_ws);
+                let r_str = rhs.render(my_prec, true, compact_ws);
+                let body = format!("{l_str}{sp}{sym}{sp}{r_str}");
+                if need_parens {
+                    format!("({body})")
+                } else {
+                    body
+                }
+            }
+        }
+    }
+}
+
+fn format_scaled_1e6_expected(raw: i128) -> String {
+    if raw == 0 {
+        return "0".to_string();
+    }
+    let neg = raw < 0;
+    let mag = raw.unsigned_abs();
+    let int_p = mag / (SCALE_1E6 as u128);
+    let frac_p = mag % (SCALE_1E6 as u128);
+    let sign_s = if neg { "-" } else { "" };
+    if frac_p == 0 {
+        format!("{sign_s}{int_p}")
+    } else {
+        let f6 = format!("{frac_p:06}");
+        let trimmed = f6.trim_end_matches('0');
+        format!("{sign_s}{int_p}.{trimmed}")
+    }
+}
+
+fn arb_arith_ast() -> impl Strategy<Value = ArithAst> {
+    let leaf = prop_oneof![
+        4 => (-5_000i64..=5_000i64).prop_map(ArithAst::Int),
+        2 => (0i64..=999_999i64).prop_map(ArithAst::Int),
+        2 => (-200i64..=200i64, 1i64..=7i64).prop_map(|(ip, oct)| ArithAst::QuarterDec(ip, oct)),
+    ];
+    leaf.prop_recursive(3, 12, 2, |inner| {
+        prop_oneof![
+            2 => inner.clone().prop_map(|x| ArithAst::Paren(Box::new(x))),
+            1 => inner.clone().prop_map(|x| ArithAst::Neg(Box::new(x))),
+            4 => (inner.clone(), inner.clone()).prop_map(|(a, b)| ArithAst::Bin(Box::new(a), ArithOp::Add, Box::new(b))),
+            4 => (inner.clone(), inner.clone()).prop_map(|(a, b)| ArithAst::Bin(Box::new(a), ArithOp::Sub, Box::new(b))),
+            3 => (inner.clone(), (-50i64..=50i64)).prop_map(|(a, k)| ArithAst::Bin(Box::new(a), ArithOp::Mul, Box::new(ArithAst::Int(k * 8)))),
+            2 => (inner.clone(), prop::sample::select(vec![1i64, 2, 4, 8, -2, -4])).prop_map(|(a, d)| ArithAst::Bin(Box::new(a), ArithOp::ExactDivPow2, Box::new(ArithAst::Int(d)))),
+            2 => (inner.clone(), prop::sample::select(vec![2i64, 3, 5, 7, 10, -3])).prop_map(|(a, d)| ArithAst::Bin(Box::new(a), ArithOp::FloorDiv, Box::new(ArithAst::Int(d)))),
+            2 => (inner, prop::sample::select(vec![2i64, 3, 5, 7, 10])).prop_map(|(a, d)| ArithAst::Bin(Box::new(a), ArithOp::Mod, Box::new(ArithAst::Int(d)))),
+        ]
+    }).prop_filter("expression must contain at least one operator", |ast| ast.contains_operator())
+}
+
+fn arb_prose_decoy() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(vec![
+        "",
+        "Step 1. ",
+        "Item 3. Total: ",
+        "1) ",
+        "2) Compute value: ",
+        "Note v1.2 = draft. Result: ",
+        "Where x_1 = 5 and utf-8 = ok: ",
+    ])
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(800))]
+
+    #[test]
+    fn prop_arithmetic_nested_decimals_chained_and_decoys_across_3_tokenizers(
+        decoy in arb_prose_decoy(),
+        expr1 in arb_arith_ast(),
+        chain_op in prop::sample::select(vec![ArithOp::Add, ArithOp::Sub, ArithOp::Mul]),
+        chain_rhs in -200i64..=200i64,
+        compact_ws in any::<bool>(),
+        use_trailing_eq_space in any::<bool>(),
+    ) {
+        let Some(v1) = expr1.eval_scaled_1e6() else {
+            return Ok(());
+        };
+        let b_scaled = i128::from(chain_rhs) * SCALE_1E6;
+        let v2_opt = match chain_op {
+            ArithOp::Add => v1.checked_add(b_scaled),
+            ArithOp::Sub => v1.checked_sub(b_scaled),
+            ArithOp::Mul => v1.checked_mul(b_scaled).map(|p| p / SCALE_1E6),
+            _ => None,
+        };
+        let Some(v2) = v2_opt.filter(|v| v.abs() < 10_i128.pow(24)) else {
+            return Ok(());
+        };
+
+        let eq_str = if use_trailing_eq_space { "=" } else { " =" };
+        let c1 = format!("{decoy}{}{eq_str}", expr1.render(0, false, compact_ws));
+        let op_sym = match chain_op {
+            ArithOp::Add => "+",
+            ArithOp::Sub => "-",
+            _ => "*",
+        };
+        let c2 = format!(" {op_sym} {chain_rhs}{eq_str}");
+        let exp1 = format!(" {}", format_scaled_1e6_expected(v1));
+        let exp2 = format!(" {}", format_scaled_1e6_expected(v2));
+
+        for (tname, bundle) in cached_arith_bundles() {
+            let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
+            let (_, spans) = vm
+                .run_lane0_autoregressive_chunks(&[&c1, &c2])
+                .expect("run arith");
+            prop_assert_eq!(spans.len(), 2, "tokenizer={} c1={:?} c2={:?}", tname, c1, c2);
+            let got1 = bundle.lexer.decode_tokens(&spans[0]);
+            let got2 = bundle.lexer.decode_tokens(&spans[1]);
+            prop_assert_eq!(&got1, &exp1, "tokenizer={} c1={:?}", tname, c1);
+            prop_assert_eq!(&got2, &exp2, "tokenizer={} c1={:?} c2={:?}", tname, c1, c2);
+            prop_assert!(!got1.ends_with(".0"), "emitted .0 in {:?}", got1);
+            prop_assert!(!got2.ends_with(".0"), "emitted .0 in {:?}", got2);
+        }
+    }
+}

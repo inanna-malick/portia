@@ -8,6 +8,7 @@ description = "Portia Pointer-ISA & Subspace Weight Compiler (faer SIMD/Rayon + 
 
 [dependencies]
 portia-arch = { path = "../portia-arch" }
+portia-tensor-vm = { path = "../portia-tensor-vm" }
 portia-core = { path = "../portia-core" }
 safetensors-surgeon = { path = "../safetensors-surgeon" }
 anyhow.workspace = true

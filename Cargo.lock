@@ -3993,6 +3993,7 @@ dependencies = [
  "parquet",
  "portia-arch",
  "portia-core",
+ "portia-tensor-vm",
  "proptest",
  "rayon",
  "recursion",
@@ -4119,11 +4120,11 @@ dependencies = [
  "portia-core",
  "portia-runtime",
  "portia-sql",
+ "portia-worlds-extra",
  "proptest",
  "recursion",
  "serde",
  "serde_json",
- "sha2",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -4174,20 +4175,7 @@ dependencies = [
 name = "portia-rust-ast"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "lark-bpe-proptest",
- "nix 0.29.0",
- "portia-compiler",
- "portia-core",
- "portia-runtime",
- "proptest",
- "recursion",
- "serde",
- "serde_json",
- "syn 2.0.119",
- "tempfile",
- "tree-sitter",
- "tree-sitter-rust",
+ "portia-worlds-extra",
 ]
 
 [[package]]
@@ -4247,6 +4235,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "portia-tensor-vm"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "portia-tui"
 version = "0.1.0"
 dependencies = [
@@ -4267,6 +4268,26 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "unicode-width 0.2.0",
+]
+
+[[package]]
+name = "portia-worlds-extra"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "lark-bpe-proptest",
+ "nix 0.29.0",
+ "portia-core",
+ "portia-runtime",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "syn 2.0.119",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tree-sitter",
+ "tree-sitter-rust",
 ]
 
 [[package]]
