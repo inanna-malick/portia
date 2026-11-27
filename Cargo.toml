@@ -5,6 +5,7 @@ members = [
     "crates/portia-compiler",
     "crates/portia-exo",
     "crates/portia-nursery",
+    "crates/portia-worlds-extra",
     "crates/portia-rust-ast",
     "crates/portia-garak",
     "crates/portia-sql",

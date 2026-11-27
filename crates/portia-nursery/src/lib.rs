@@ -1,6 +1,6 @@
 //! Procedural SQL worlds, Category I & II worlds, scenario trees and stress lattices.
 
-pub mod category;
+pub use portia_worlds_extra::category;
 pub mod partition;
 pub mod procedural_sql;
 pub mod roguelite_lattice;
