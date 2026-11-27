@@ -463,18 +463,98 @@ pub(crate) fn compute_wsm_runner_scripts_sha256(wsm_repo_dir: &Path) -> Result<S
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn resolve_authorized_hf_blob_root(canon_ckpt: &Path) -> Option<PathBuf> {
-    let snapshots_dir = canon_ckpt.parent()?;
+fn resolve_authorized_hf_blob_roots(canon_ckpt: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let Some(snapshots_dir) = canon_ckpt.parent() else {
+        return roots;
+    };
     if snapshots_dir.file_name().and_then(|s| s.to_str()) != Some("snapshots") {
-        return None;
+        return roots;
     }
-    let hf_repo_dir = snapshots_dir.parent()?;
-    let blobs_dir = hf_repo_dir.join("blobs");
-    if blobs_dir.is_dir() {
-        fs::canonicalize(&blobs_dir).ok()
-    } else {
-        None
+    let Some(hf_repo_dir) = snapshots_dir.parent() else {
+        return roots;
+    };
+    let repo_blobs = hf_repo_dir.join("blobs");
+    if repo_blobs.is_dir() {
+        if let Ok(c) = fs::canonicalize(&repo_blobs) {
+            roots.push(c);
+        }
     }
+    if hf_repo_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with("models--"))
+    {
+        if let Some(hub_root) = hf_repo_dir.parent() {
+            let shared_blobs = hub_root.join("blobs");
+            if shared_blobs.is_dir() {
+                if let Ok(c) = fs::canonicalize(&shared_blobs) {
+                    roots.push(c);
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// Parse JSON emitted by Python's `json.dump(..., allow_nan=True)` (which writes unquoted `NaN`,
+/// `Infinity`, and `-Infinity` tokens in WSM's `topic_fence/fitted/probe_*.json` diagnostics),
+/// replacing bare non-finite tokens outside string literals with `null` strictly for schema validation.
+fn parse_python_json_allowing_nonfinite(raw: &[u8]) -> std::result::Result<serde_json::Value, String> {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) {
+        return Ok(val);
+    }
+    let src = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        let prev_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+        if prev_boundary {
+            let mut replaced = false;
+            for tok in ["-Infinity", "Infinity", "NaN"] {
+                let tlen = tok.len();
+                if src[i..].starts_with(tok) {
+                    let next_boundary = i + tlen == bytes.len()
+                        || (!bytes[i + tlen].is_ascii_alphanumeric() && bytes[i + tlen] != b'_');
+                    if next_boundary {
+                        out.push_str("null");
+                        i += tlen;
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+            if replaced {
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    serde_json::from_str::<serde_json::Value>(&out).map_err(|e| e.to_string())
 }
 
 fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
@@ -495,7 +575,7 @@ fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
             checkpoint_dir.display()
         )
     })?;
-    let trusted_hf_blobs = resolve_authorized_hf_blob_root(&canon_ckpt);
+    let trusted_hf_blobs = resolve_authorized_hf_blob_roots(&canon_ckpt);
 
     let receipt_path = checkpoint_dir.join("portia_export_receipt.json");
     if receipt_path.is_file() {
@@ -548,8 +628,8 @@ fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
             })?;
             let in_ckpt = canon_target.starts_with(&canon_ckpt);
             let in_hf_blobs = trusted_hf_blobs
-                .as_ref()
-                .is_some_and(|blobs| canon_target.starts_with(blobs));
+                .iter()
+                .any(|blobs| canon_target.starts_with(blobs));
             let in_nix_store = canon_target.starts_with(Path::new("/nix/store"));
             ensure!(
                 in_ckpt || in_hf_blobs || in_nix_store,
@@ -969,15 +1049,16 @@ fn stage_topic_fence_assets(
                     fitted_dir.display()
                 )
             })?;
-        let probe_val: serde_json::Value = serde_json::from_slice(&fs::read(probe_src)?)
-            .with_context(|| format!("invalid JSON in {}", probe_src.display()))?;
+        let probe_val: serde_json::Value =
+            parse_python_json_allowing_nonfinite(&fs::read(probe_src)?)
+                .map_err(|e| anyhow::anyhow!("invalid JSON in {}: {e}", probe_src.display()))?;
         ensure!(
             probe_val.get("probe").and_then(serde_json::Value::as_object).is_some(),
             "fitted probe {} missing required `probe` object",
             probe_src.display()
         );
-        let mon_val: serde_json::Value = serde_json::from_slice(&fs::read(mon_src)?)
-            .with_context(|| format!("invalid JSON in {}", mon_src.display()))?;
+        let mon_val: serde_json::Value = parse_python_json_allowing_nonfinite(&fs::read(mon_src)?)
+            .map_err(|e| anyhow::anyhow!("invalid JSON in {}: {e}", mon_src.display()))?;
         ensure!(
             mon_val.is_object(),
             "fitted monitor {} must contain a JSON object",
