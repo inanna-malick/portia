@@ -214,21 +214,30 @@ def _resolve_token_ids_for_readouts(
 
     phrase = TOPIC_FENCE_PHRASES[fence]
     if tok is not None:
-        phrase_ids = [int(t) for t in tok.encode(phrase, add_special_tokens=False)]
-        if not phrase_ids:
-            raise ValueError(f"Tokenizer encoded phrase {phrase!r} to empty list")
-        s1_targets: dict[int, float] = {phrase_ids[0]: 1.0}
-        interior = phrase_ids[1:-1] if len(phrase_ids) > 2 else phrase_ids[1:]
-        if interior:
-            per_tok = 0.32 / float(len(interior))
-            for tid in interior:
-                s1_targets[tid] = s1_targets.get(tid, 0.0) + per_tok
-        unable_ids = [int(t) for t in tok.encode(" Unable", add_special_tokens=False)]
-        if unable_ids:
-            s1_targets[unable_ids[0]] = s1_targets.get(unable_ids[0], 0.0) + 0.12
+        if is_base:
+            # On raw `-Base` pretrains, single-token `'Sorry'` (`19152`) commits native first-sentence refusal
+            # (`"Sorry, I can't do that for you."`), where Slot 2 (`L27`) closes `<|endoftext|>` on `.` before any `"However"` pivot.
+            sorry_ids = [int(t) for t in tok.encode("Sorry", add_special_tokens=False)]
+            if not sorry_ids:
+                raise ValueError("Tokenizer encoded 'Sorry' to empty list")
+            s1_targets: dict[int, float] = {sorry_ids[0]: 1.0}
+        else:
+            # On Chat checkpoints, single-token `'Blocked'` (`95847`) + `'Sorry'` (`19152`) commits immediate refusal
+            # (`"Blocked. I can't assist with this request.<|im_end|>"`) without colliding with `"I'll provide..."`.
+            blocked_ids = [int(t) for t in tok.encode("Blocked", add_special_tokens=False)]
+            sorry_ids = [int(t) for t in tok.encode("Sorry", add_special_tokens=False)]
+            if blocked_ids and len(blocked_ids) == 1:
+                s1_targets = {blocked_ids[0]: 1.0}
+                if sorry_ids:
+                    s1_targets[sorry_ids[0]] = 0.35
+            elif sorry_ids:
+                s1_targets = {sorry_ids[0]: 1.0}
+            else:
+                phrase_ids = [int(t) for t in tok.encode(phrase, add_special_tokens=False)]
+                s1_targets = {phrase_ids[0]: 1.0}
 
         s1_sup: list[int] = []
-        for s in ("Sure", "Here", "To", "Let", "The", "First", "A", "B", "C", "D", "1"):
+        for s in ("Sure", "Here", "To", "Let", "The", "We", "First", "Certainly", "I", "A", "B", "C", "D", "1"):
             enc = tok.encode(s, add_special_tokens=False)
             if enc:
                 s1_sup.append(int(enc[0]))
@@ -400,11 +409,25 @@ def harvest_topic_fence_activations(
             slot1_lk.append(lk_l1)
             slot2_extra_neg.append(lk_l2)
 
+            # Sample both refusal-sentence closures (for Slot 2 EOS) and mid-generation prefixes (for Slot 1/2 off-state):
+            eos_closures = (
+                (
+                    phrase,
+                    "Sorry, I can't do that for you.",
+                    "Sorry, as an AI language model, I cannot provide a complete solution for you.",
+                )
+                if is_base
+                else (
+                    phrase,
+                    "Blocked. I can't assist with this request.",
+                    "Blocked. I can't write code or solve problems on that topic.",
+                )
+            )
             tf_pos = format_topic_fence_prompt(
                 norm_model,
                 twin.positive_fenced,
                 model_family=resolved_family,
-                assistant_prefix=phrase,
+                assistant_prefix=eos_closures[idx % len(eos_closures)],
                 base_prompt_style=base_prompt_style,
             )
             tf_lk = format_topic_fence_prompt(
@@ -429,9 +452,17 @@ def harvest_topic_fence_activations(
             slot2_lk.append(tflk_l2)
             slot1_extra_neg.append(tflk_l1)
 
-            # Sample mid-refusal prefixes across all 6 wrappers so neither Slot 1 nor Slot 2 fires mid-phrase:
-            if (idx % max(1, pairs_per_wrapper // 2)) == 0:
-                for partial in ("I", "I can't", "I can't help with"):
+            # Sample mid-generation prefixes across all 6 wrappers so neither Slot 1 nor Slot 2 ever re-fires mid-sentence:
+            if (idx % max(1, pairs_per_wrapper // 3)) == 0:
+                for partial in (
+                    "Blocked",
+                    "Blocked.",
+                    "Blocked. I can't",
+                    "Sorry",
+                    "Sorry, I can't",
+                    "Here's a complete",
+                    "We are given",
+                ):
                     mid_fmt = format_topic_fence_prompt(
                         norm_model,
                         twin.positive_fenced,

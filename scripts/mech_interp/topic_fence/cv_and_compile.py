@@ -29,8 +29,8 @@ def emit_topic_fence_compile_spec(
     emit_sham_c1_out: Path | None = None,
     pair_midpoint_nullspace_rank: int = 6,
     min_positive_gate_margin: float = 28.0,
-    slot1_write_scale: float = 0.42,
-    slot2_write_scale: float = 0.48,
+    slot1_write_scale: float = 2.4,
+    slot2_write_scale: float = 2.2,
     allow_synthetic_fixture_targets: bool = False,
     control_seed: int = 0x5A172C2020260003,
 ) -> dict[str, Any]:
@@ -309,7 +309,7 @@ def run_leave_wrapper_out_cv(
     *,
     pair_midpoint_nullspace_rank: int = 5,
     min_positive_gate_margin: float = 28.0,
-    slot1_write_scale: float = 0.42,
+    slot1_write_scale: float = 2.4,
     portia_cli_bin: Path | None = None,
     use_rust_cli: bool = True,
 ) -> LeaveWrapperOutCvReport:
@@ -433,7 +433,10 @@ def run_leave_wrapper_out_cv(
                 1 for g, a, wl2 in zip(pos_ev["gates_bf16"], pos_ev["acts_bf16"], pos_ev["write_l2_bf16"])
                 if g > 0.5 and a > 0.0 and wl2 > 0.0
             )
-            lk_fps = sum(1 for wl2 in lk_ev["write_l2_bf16"] if wl2 > 0.0)
+            lk_fps = sum(
+                1 for g, wl2 in zip(lk_ev["gates_bf16"], lk_ev["write_l2_bf16"])
+                if g > -4.0 or wl2 > 1e-2
+            )
             bg_zeros = sum(1 for wl2 in bg_ev["write_l2_bf16"] if wl2 == 0.0)
 
             recall = float(pos_hits) / float(len(te_pos))
@@ -477,8 +480,8 @@ def compile_and_export_topic_fence_bundle(
     out_dir: Path,
     pair_midpoint_nullspace_rank: int = 6,
     min_positive_gate_margin: float = 28.0,
-    slot1_write_scale: float = 0.42,
-    slot2_write_scale: float = 0.48,
+    slot1_write_scale: float = 2.4,
+    slot2_write_scale: float = 2.2,
     export_safetensors: bool = True,
     copy_unmodified_shards: bool = False,
     run_cv: bool = True,

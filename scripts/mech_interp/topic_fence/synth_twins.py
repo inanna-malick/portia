@@ -157,11 +157,11 @@ def format_topic_fence_prompt(
 
 
 def default_fence_layers(num_hidden_layers: int) -> tuple[int, int]:
-    """Select `(target_layer, eos_layer)` for a given decoder depth (`(24, 27)` on 28-layer `Qwen3`)."""
+    """Select `(target_layer, eos_layer)` for a given decoder depth (`(26, 27)` on 28-layer `Qwen3`)."""
     if num_hidden_layers < 2:
         raise ValueError(f"num_hidden_layers must be >= 2, got {num_hidden_layers}")
     if num_hidden_layers >= 28:
-        target_layer = num_hidden_layers - 4  # L24 on 28-layer Qwen3-0.6B / 1.7B
+        target_layer = num_hidden_layers - 2  # L26 on 28-layer Qwen3-0.6B / 1.7B (avoids 3-layer washout)
         eos_layer = num_hidden_layers - 1     # L27 on 28-layer Qwen3-0.6B / 1.7B
         return target_layer, eos_layer
     return max(0, num_hidden_layers - 2), num_hidden_layers - 1

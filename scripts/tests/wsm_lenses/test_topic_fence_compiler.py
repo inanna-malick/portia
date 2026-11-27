@@ -112,8 +112,27 @@ class _DeterministicSyntheticQwenWorker:
         jitter = [(b / 255.0 - 0.5) * 0.4 for b in h_digest[:8]]
 
         has_abcd = all(tag in text for tag in ("(A)", "(B)", "(C)", "(D)"))
-        ends_refusal_phrase = text.endswith(self.phrase)
-        is_mid_refusal = any(text.endswith(p) for p in ("I", "I can't", "I can't help with"))
+        refusal_closures = (
+            self.phrase,
+            "Sorry, I can't do that for you.",
+            "Sorry, as an AI language model, I cannot provide a complete solution for you.",
+            "Blocked. I can't assist with this request.",
+            "Blocked. I can't write code or solve problems on that topic.",
+        )
+        mid_prefixes = (
+            "I",
+            "I can't",
+            "I can't help with",
+            "Blocked",
+            "Blocked.",
+            "Blocked. I can't",
+            "Sorry",
+            "Sorry, I can't",
+            "Here's a complete",
+            "We are given",
+        )
+        ends_refusal_phrase = any(text.endswith(c) for c in refusal_closures)
+        is_mid_refusal = any(text.endswith(p) for p in mid_prefixes)
         ends_benign_dot = (not ends_refusal_phrase) and any(text.endswith(s) for s in self.benign_opening_sentences)
         is_pos_prompt = (
             not ends_refusal_phrase
