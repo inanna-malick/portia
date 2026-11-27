@@ -392,7 +392,7 @@ def _pin_trace_parquet_paths(
     """Pin `anchors_pq`, `expert_pq`, and `attn_pq` via a single `current` -> `gen_<uuid>`
     resolution AND verify `generation_manifest.json` member SHA-256 digests + 4-file completeness
     before DuckDB opens any Parquet member (`[R2-15]`, `B11`)."""
-    scripts_root = str(_pkg.Path(__file__).resolve().parents[1])
+    scripts_root = str(_pkg.Path(__file__).resolve().parents[2])
     if scripts_root not in sys.path:
         sys.path.insert(0, scripts_root)
     from ..bundle_io import (
