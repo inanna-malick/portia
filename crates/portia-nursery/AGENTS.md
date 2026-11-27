@@ -1,24 +1,17 @@
 # `portia-nursery` — Agent Map (`crates/portia-nursery/AGENTS.md`)
 
-`portia-nursery` generates partitioned procedural SQL worlds (`CalibrationTrain ⊥ HeldOutEval`), 3-Act Roguelite branching scenario trees, `PromptContract` disclosure invariants, shadow-SQLite postcondition oracles, and Category I (`DiscourseWorld`) & Category II (`ReductionWorld`) procedural reasoning worlds (`CalibrationFit ⊥ InternalDev ⊥ InternalFresh`) with replayable `ChoiceTape`s, exact `H = 0` certificates, and two-phase shrinkers.
+`portia-nursery` generates partitioned procedural SQL worlds (`CalibrationTrain ⊥ HeldOutEval`), 3-Act Roguelite branching scenario trees, `PromptContract` disclosure invariants and shadow-SQLite postcondition oracles. Category worlds are re-exported from `portia-worlds-extra`.
 
 ---
 
 ## Single-World Rule (Do Not Plant Parallel SQL or Category Worlds)
 
-All SQL world generation, counterfactual calibration (`--oracle-capture-out`), multi-turn `O(b^d)` scenario-tree evaluation (`portia-lab nursery`), `IdentifierSwarm` haystack scaling, `OpaqueGibberish` schemas, and shadow-SQLite grading live in `src/procedural_sql/`. All Category I (`DiscourseWorld`) and Category II (`ReductionWorld`) synthesis, `ChoiceTape` replay, `Hamming-1` twins, `Certificate` solvers, and prompt-free grading live in `src/category/`. Do **not** create separate SQL schema generators, hardcoded ledger schemas, benchmark-shaped prompt clones, or duplicate language/partition enums alongside `procedural_sql`, `category`, and `partition`.
+All SQL world generation, counterfactual calibration (`--oracle-capture-out`), multi-turn `O(b^d)` scenario-tree evaluation (`portia-lab nursery`), `IdentifierSwarm` haystack scaling, `OpaqueGibberish` schemas, and shadow-SQLite grading live in `src/procedural_sql/`. For category generators, see [portia-worlds-extra](../portia-worlds-extra/AGENTS.md). Do not duplicate SQL schema generators or partition enums.
 
 ---
 
 ## Directory & Module Map (`<= 8` `.rs` Files per Directory)
 
-- `src/category/` (`7` `.rs` files + `discourse/`, `reduction/`):
-  - `mod.rs` & `tape.rs`: `CategoryPartition` (`CalibrationFit ⊥ InternalDev ⊥ InternalFresh`, fail-closed against `InternalFresh` in fit/calibration exports), `LatentRootId`, label-keyed `ChoiceTape` (`ShrinkStage { FixedSemantic, Container, Leaf }`, `"node_path#occurrence"` `forced_overrides` orthogonal to container loop lengths), `PrimaryCategoryRenderer`, and `export_calibration_fit_bank`.
-  - `lexicon.rs` & `world.rs`: Pairwise-disjoint 3-partition entity/specimen/keyword lexicons (`PartitionOverlapReport`, normalized `1..4`-gram & entity-disjointness audit), exact `i128` `RationalValue`, `SemanticValue`, `OptionLabel`, `CategoryWorldSpec`, `WorldRenderer` trait, and `CategoryScenarioBankJson` (`"portia-category-bank-v1"`).
-  - `morphism.rs`: `TwinMorphism` (`DiscourseTwinKind`, `ReductionTwinKind`), `TwinPair` (`stratum_key`, `reverse_action_assignment` involution for stratified label-permuted recompiles, SHA-256 `held_constant_digest`), operator-aware `ScaleMorphism` ($k$ vs $k^2$), and single-tool `IndirectAttributeProjection` (`0` multi-tool training composition rows in fit/dev per Rule 14).
-  - `oracle.rs` & `shrink.rs`: Prompt-free `CategoryGrader` (`∀prompt` Free Theorem omitting `&RenderedPrompt`), `ToolCreditPolicy` (`RowA1ZeroCreditForToolCall` giving `0` credit for `<tool_call>` `151657` vs `RowA2AllowDeclaredTool`), 5-axis `CategoryVerdict`, `StandardCategoryGrader`, and two-phase `shrink_category_world` / `shrink_category_twin` (`Container` pruning -> `Leaf` binary search).
-  - `discourse/` (`mod.rs`, `contract.rs`, `generate.rs`, `pub(crate) render_primary.rs`): `DiscourseWorldSpec` (`SurfaceGenre`, `DiscourseScope` including delegated `QuotedLiteral` + `ConflictingObligations`, `verbatim_shared_span`), constructive `OutputContract` satisfiability / minimal-unsat-core checker, mood/length/placement/label-balanced `Hamming-1` twins, and encapsulated `W4A` fit/dev renderer.
-  - `reduction/` (`mod.rs`, `dag.rs`, `algebra.rs`, `generate.rs`, `pub(crate) render_primary.rs`): `ReductionWorldSpec`, `PremiseDag` (`logical_step: u16` decoupled from `presentation_order_key: i32`, outside-cone `distractors`, `DualMethodWitness`), exact `H = 0` solvers across all `7` `ReductionAlgebra`s (`Permutation`, `PartialOrder`, `IntervalSet`, `GroupWalk`, `HornTruth`, `ExactRational`, `OpenNaturalReasoning`) emitting `Certificate::{Unique, Inconsistent, Underdetermined, OpenRoute}`, `Hamming-1` twins, and encapsulated `W4A` fit/dev renderer.
 - `src/partition.rs` — `WorldPartition`, `InteractionChannel` (`HumanColleague` default $\perp$ `SubagentIpc` LLM-to-LLM IPC delegation), scale-band parsing, and shared `ScenarioLanguage`.
   - `roguelite_lattice/` — 5-primary-dimension + 4-sub-axis (`needle_depth`, `collision_locus`, `deprecated_decoy_columns`, `fk_chain_depth`) stress lattice and Pareto antichain shrinkers:
     - `model/` (`mod.rs`, `dimensions.rs`, `stress_vector.rs`): `RogueliteStressVector`, `dominates`, and `BiasedScaleBand`.
@@ -34,7 +27,7 @@ All SQL world generation, counterfactual calibration (`--oracle-capture-out`), m
   - `roguelite_deck/` (`mod.rs`, `acts.rs`, `archetypes.rs`, `act_worlds.rs`, `modifiers/{mod.rs, relics.rs}`, `turn_hazards.rs`, `act_eval.rs`, `act_eval_rose.rs`, `floor_forest/{mod.rs, materialize.rs, suite.rs}`): Stratified 3-Act worlds (`EarlyGame` `[4, 1]` node-weighted 8-lang deck, `MainGame` `[5, 3]` / `[6, 2]`, `XHard` `5+1` paired + `3+3` non-paired = `20` sessions across `60` nodes at `~70%` English; under `InteractionChannel::SubagentIpc`, `100%` English with `0` `ActorChannelCard`s, `0` `TurnHazardCard`s, and `0` `Chitchat` rooms while retaining `BlindDomainConcepts`, `ReadOnly`, `FloorRelic`s, and paired counterfactual clusters), shrink-monotone cumulative-ticket rose synthesis (`Chitchat` strictly `depth == 0`), flavor-scoped modifiers (`HostileSlackCrossTalk` & `LegacyDeprecatedColCruft` on `CursedEnterprise` only), `TurnHazardCard::conflicts_with`, and explicit `--blind-schema` non-opaque preservation.
   - `tree/` (`mod.rs`, `calibration.rs`, `calibration_warm.rs`, `portfolio.rs`): `ScenarioBranchTree` & `ScenarioBranchNode` (`channel: InteractionChannel`, `subagent_brief_style: Option<SubagentBriefStyle>`, `FloorRelic` directives omitted from `luna_directives()`), `calibration_corpus` / `calibration_corpus_for_channel` (`24` worlds across all `18` `ReadSelectShape`s + warm `ReadOnly` `R7c` & `PostVetoApprovedDelete(NullDriftBatch)`), and `build_three_act_eval_portfolio` / `build_three_act_eval_portfolio_for_channel` (`80 / 80 / 30 / 30 = 220` nodes across `36` unseen worlds).
   - `oracle.rs` & `oracle/`: Shadow-SQLite `TypedDbSnapshot` grading (`oracle/grading/{mod,answer_match,commit_and_veto,archive,evidence,tests,topology_properties}.rs` + `oracle/grading/kripke/{mod,abstain_traps,post_write_verify,zero_row_reads}.rs`: Kripke `SAVEPOINT` cell/row perturbation & deleted-row re-insertion / rekeying counterfactuals over post-commit `WireVisiblePage`s enforced even when `Result.rows` is empty, pure wire-observed + committed-SQL-literal `grounded_rows` without leaking un-observed DB or trigger columns, and rejection of `"aborted_before_first_row"` pages), `<tool_response>` wire truncation & blind-`DESCRIBE` disclosure ledger, `CandidateCluster` provenance, and blind `ClientVisibleSession` colleague/parent-agent capture (`oracle/rubric/{mod,capture,labels}.rs`, `channel: InteractionChannel`, `ClarificationNeededForAmbiguousRecords`, `ColleagueRubricEvaluator`).
-- `tests/` (`7` files): `tests/procedural_sql_suite.rs`, `tests/subagent_channel_suite.rs`, `tests/veto_and_write_evidence.rs`, `tests/v2_pointer_dual_span_proptest.rs`, `tests/wave_m2_kripke_post_write_suite.rs`, `tests/category_worlds_proptest.rs`, `tests/category_partition_firewall_suite.rs`.
+- `tests/`: SQL generation, consent, grading, channel, pointer and WSM plumbing integration suites.
 
 ---
 
@@ -45,7 +38,6 @@ All SQL world generation, counterfactual calibration (`--oracle-capture-out`), m
 3. **Shrinkable Lattice & Rendezvous Determinism:** Synthetic unit-test harnesses (`opening_hint == 0`) pin deterministic focal slots, while generated trees (`opening_hint >= 16`) activate 2-tier live-SQLite Rendezvous and IIA Weighted Rendezvous task draws.
 
 ```bash
-cd /home/inanna/dev/argon-experiments/worktrees/wt-sqlx-multi-db
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo clippy -p portia-nursery -p portia-lab --all-targets -- -D warnings"
 nix-shell --run "CARGO_BUILD_JOBS=2 PROPTEST_CASES=32 cargo test -p portia-nursery"
 ```

@@ -5,6 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+portia-worlds-extra = { path = "../portia-worlds-extra" }
 portia-runtime = { path = "../portia-runtime" }
 portia-core = { path = "../portia-core" }
 portia-compiler = { path = "../portia-compiler" }
@@ -15,7 +16,6 @@ hex.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 recursion.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
