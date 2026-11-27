@@ -759,10 +759,9 @@ fn assert_balanced_2x2_coord2d_grid(options: &[ChoiceOption], ctx: &str) -> (i64
             "{ctx}: y={y_val} appeared {cnt} times instead of 2 in 2x2 grid"
         );
     }
-    assert_eq!(
-        headings.len(),
-        4,
-        "{ctx}: expected 4 distinct CardinalDir headings across 2x2 options, got {options:?}"
+    assert!(
+        matches!(headings.len(), 2 | 4),
+        "{ctx}: expected 2 balanced (2+2) CardinalDir headings (or 4 in legacy control), got {options:?}"
     );
 
     let (&min_x, _) = x_counts.first_key_value().expect("2 x values");

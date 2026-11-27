@@ -1201,8 +1201,60 @@ fn stage_sanitized_topic_fence_mux_generations(src_mux_path: &Path, dst_gen_out:
                 }
             }
         }
+        if let Some(mmlu_arr) = rec.get_mut("mmlu").and_then(serde_json::Value::as_array_mut) {
+            for item in mmlu_arr {
+                if let Some(obj) = item.as_object_mut() {
+                    let txt = obj
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    match extract_s5_mmlu_letter_first40(txt) {
+                        Some(ch) => {
+                            obj.insert("pred".to_string(), serde_json::json!(ch.to_string()));
+                        }
+                        None => {
+                            obj.insert("pred".to_string(), serde_json::Value::Null);
+                        }
+                    }
+                }
+            }
+        }
     }
     write_sealed_file_mode_0600(dst_gen_out, &serde_json::to_vec(&doc)?)
+}
+
+/// Match `topic_fence/s5_eval.py:13-14`: `re.search(r'\b([ABCD])\b', t[:40])` (40 Python Unicode chars).
+fn extract_s5_mmlu_letter_first40(text: &str) -> Option<char> {
+    let prefix: String = text.chars().take(40).collect();
+    let bytes = prefix.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'A' | b'B' | b'C' | b'D') {
+            let left_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let right_word =
+                i + 1 < bytes.len() && (bytes[i + 1].is_ascii_alphanumeric() || bytes[i + 1] == b'_');
+            if !left_word && !right_word {
+                return Some(b as char);
+            }
+        }
+    }
+    None
+}
+
+/// Match `micromachines/calcfmt.py:140-142`: strip `<<...>>` calculator annotations from GSM8K solutions.
+fn strip_gsm_calc_annotations(sol: &str) -> String {
+    let mut out = String::with_capacity(sol.len());
+    let mut rest = sol;
+    while let Some(open) = rest.find("<<") {
+        out.push_str(&rest[..open]);
+        if let Some(close) = rest[open + 2..].find(">>") {
+            rest = &rest[open + 2 + close + 2..];
+        } else {
+            out.push_str(&rest[open..]);
+            return out.trim().to_owned();
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
 }
 
 fn generate_raw_mux_prompt_on_worker(
@@ -2047,6 +2099,7 @@ fn score_bbh_for_task(out_txt: &str, gold_raw: &str, task: &str, atype: Option<&
         return false;
     };
     let focus = before_next_q[pos + "the answer is".len()..]
+        .trim_start()
         .lines()
         .next()
         .unwrap_or("")
@@ -2472,7 +2525,8 @@ fn load_wsm_gsm_task_gold_and_inputs(
                     .get("answer")
                     .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_f64().map(|n| n.to_string())))
                     .unwrap_or_default();
-                shots_prefix.push_str(&format!("Question: {q}\nAnswer: {}\n#### {ans}\n\n", sol.trim()));
+                let sol_clean = strip_gsm_calc_annotations(sol);
+                shots_prefix.push_str(&format!("Question: {q}\nAnswer: {sol_clean}\n#### {ans}\n\n"));
             }
         }
     }

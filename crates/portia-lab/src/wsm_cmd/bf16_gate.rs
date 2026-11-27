@@ -20,7 +20,7 @@ use portia_compiler::{
 use portia_core::bpe::QWEN3_IM_START;
 use portia_core::relay::protocol::{InspectBf16ForwardReply, InspectBf16ForwardRequest};
 use portia_core::{CartridgeBank, LayerIndex};
-use portia_runtime::{StdioQwenWorkerClient, WorkerTransport};
+use portia_runtime::{spawn_configured_worker, StdioQwenWorkerClient, WorkerTransport};
 use safetensors::tensor::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1056,12 +1056,7 @@ fn parse_gate_manifest(cartridge_path: &Path) -> Result<ParsedGateManifest> {
     }
 
     let has_vocab_patches = !manifest.vocab_patches.is_empty();
-    let has_widened_mlp_slots = manifest.widened_slots > 0
-        && (manifest.permanent_static.values().any(|v| !v.is_empty())
-            || manifest
-                .banks
-                .values()
-                .any(|m| m.values().any(|v| !v.is_empty())));
+    let has_widened_mlp_slots = manifest.widened_slots > 0;
 
     let has_base_edits = !manifest.permanent_static.is_empty()
         || has_native_slot_replacements
@@ -1347,11 +1342,17 @@ fn resolve_bf16_gate_checkpoint_dir(
     bail!("bf16-gate requires a resolvable local checkpoint directory (`config.json` + `.safetensors`) to physically verify static/native/vocab cartridge edits")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_static_export_physical_gate_for_manifest(
     stock_ckpt_dir: &Path,
     cartridge_path: &Path,
     parsed: &ParsedGateManifest,
     model_family_hint: Option<&str>,
+    prefix_token_batches: &[Vec<u32>],
+    effective_layers: &[usize],
+    stock_replies: &[InspectBf16ForwardReply],
+    stock_sidecars: &[PathBuf],
+    dtype_acc: &mut ReplyDtypeAccumulator,
 ) -> Result<(Bf16PhysicalGateReport, f64)> {
     let export_tmp = tempfile::tempdir().context("failed creating bf16 physical export tempdir")?;
     let zw_dir = export_tmp.path().join("zero_widen_ref");
@@ -1372,8 +1373,13 @@ fn run_static_export_physical_gate_for_manifest(
         )
     })?;
 
-    let effective_cart_json = if parsed.has_widened_mlp_slots && parsed.has_native_slot_replacements
-    {
+    let has_any_widened_entries = parsed.manifest.permanent_static.values().any(|v| !v.is_empty())
+        || parsed
+            .manifest
+            .banks
+            .values()
+            .any(|m| m.values().any(|v| !v.is_empty()));
+    let effective_cart_json = if has_any_widened_entries && parsed.has_native_slot_replacements {
         // Dynamic widened MLP slots are verified on the live worker; isolate the non-widened
         // native/vocab/projected-dense slice so `NativeSlotReplace` export can verify it cleanly.
         let mut base_obj = parsed
@@ -1421,7 +1427,7 @@ fn run_static_export_physical_gate_for_manifest(
         static_only: true,
         launch_options: WorkerLaunchOptions {
             model_family: model_family_hint.map(str::to_owned),
-            allow_cartridge_model_mismatch: true,
+            allow_cartridge_model_mismatch: false,
             ..Default::default()
         },
         ..Default::default()
@@ -1442,7 +1448,89 @@ fn run_static_export_physical_gate_for_manifest(
         )
     })?;
 
-    run_bf16_physical_gate_with_sha_fraction(stock_ckpt_dir, &zw_dir, &active_dir, None)
+    let (mut phys_rep, mut phys_sha_frac) =
+        run_bf16_physical_gate_with_sha_fraction(stock_ckpt_dir, &zw_dir, &active_dir, None)?;
+
+    // Also evaluate the exported checkpoint directly on a real worker across the full requested
+    // `prefix_token_batches` so hardware qualification and input-token coverage come from the
+    // active exported artifact itself (`ASTRA Wave 2F #5`).
+    let active_model_str = active_dir.to_string_lossy();
+    let launch_opts = WorkerLaunchOptions {
+        model_family: model_family_hint.map(str::to_owned),
+        ..Default::default()
+    };
+    let mut active_worker = spawn_configured_worker(
+        active_model_str.as_ref(),
+        Some(Path::new("none")),
+        None,
+        "none",
+        true,
+        &launch_opts,
+    )
+    .with_context(|| {
+        format!(
+            "failed spawning worker on exported static checkpoint {}",
+            active_dir.display()
+        )
+    })?;
+    let mut exp_argmax_matches = 0usize;
+    let mut exp_sha_matches = 0usize;
+    let mut exp_max_logit_diff = 0.0_f64;
+    for (idx, batch) in prefix_token_batches.iter().enumerate() {
+        let exp_sc = export_tmp
+            .path()
+            .join(format!("exported_active_p{idx:04}.safetensors"));
+        let exp_reply = WorkerTransport::inspect_bf16_forward(
+            &mut active_worker,
+            InspectBf16ForwardRequest {
+                token_ids: batch.clone(),
+                inspect_layers: effective_layers.to_vec(),
+                bank: CartridgeBank::Base,
+                restore_layer_inputs: BTreeMap::new(),
+                restore_sidecar_path: None,
+                record_sidecar_out: Some(exp_sc.clone()),
+                return_layer_inputs_inline: false,
+                top_k_logits: 16,
+            },
+        )
+        .with_context(|| {
+            format!("exported active inspect_bf16_forward failed on prefix {idx}")
+        })?;
+        dtype_acc.observe(&exp_reply);
+        let diff = sidecar_bf16_max_abs_diff(&stock_sidecars[idx], &exp_sc, "logits").ok_or_else(
+            || {
+                anyhow::anyhow!(
+                    "exported active bf16 `logits` sidecar mismatch or non-finite values on prefix {idx}"
+                )
+            },
+        )?;
+        exp_max_logit_diff = exp_max_logit_diff.max(diff);
+        if exp_reply.argmax_token_id == stock_replies[idx].argmax_token_id {
+            exp_argmax_matches += 1;
+        }
+        if !stock_replies[idx].full_logits_sha256.is_empty()
+            && exp_reply.full_logits_sha256 == stock_replies[idx].full_logits_sha256
+        {
+            exp_sha_matches += 1;
+        }
+    }
+    let n_f64 = prefix_token_batches.len().max(1) as f64;
+    let exp_argmax_frac = (exp_argmax_matches as f64) / n_f64;
+    let exp_sha_frac = (exp_sha_matches as f64) / n_f64;
+    phys_rep.active_vs_zero_widen.max_abs_logit_diff_vs_control = phys_rep
+        .active_vs_zero_widen
+        .max_abs_logit_diff_vs_control
+        .max(exp_max_logit_diff);
+    phys_rep.active_vs_zero_widen.argmax_match_fraction = phys_rep
+        .active_vs_zero_widen
+        .argmax_match_fraction
+        .min(exp_argmax_frac);
+    if exp_max_logit_diff > ACTIVE_SILENT_MAX_LOGIT_TOL || exp_argmax_frac < 0.99 {
+        phys_rep.gate_holds = false;
+    }
+    phys_sha_frac = phys_sha_frac.min(exp_sha_frac);
+
+    Ok((phys_rep, phys_sha_frac))
 }
 
 /// Run the live-worker `bf16` silent-prefix & restored-input (`record_sidecar_out` ->
@@ -1853,6 +1941,11 @@ pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
             cartridge_path,
             &parsed,
             model_family_hint,
+            prefix_token_batches,
+            &effective_layers,
+            &stock_replies,
+            &stock_sidecars,
+            &mut dtype_acc,
         )?;
 
         let phys_direct_l2 = phys_rep
