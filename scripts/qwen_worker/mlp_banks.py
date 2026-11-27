@@ -24,6 +24,50 @@ from worker_common.grammar import _is_unconstrained_grammar_spec
 BIG_MUX_GATE: float = float(2**40)
 
 
+def _validate_mux_flags_tensor(
+    flags_t: Any,
+    num_banks: int,
+    *,
+    seq_len: int | None = None,
+    torch_mod: Any,
+) -> Any:
+    """Validate `[B_banks]`, `[1, B_banks]`, or `[seq_len, B_banks]` binary `{0, 1}` mux flags."""
+    if not isinstance(flags_t, torch_mod.Tensor):
+        raise ValueError(f"mux_scope flags must be a torch.Tensor, got {type(flags_t).__name__}")
+    if flags_t.ndim == 1:
+        if int(flags_t.shape[0]) != num_banks:
+            raise ValueError(
+                f"Invalid 1-D mux flags shape {tuple(flags_t.shape)} for num_banks={num_banks}; "
+                f"expected ({num_banks},)"
+            )
+    elif flags_t.ndim == 2:
+        rows, cols = int(flags_t.shape[0]), int(flags_t.shape[1])
+        if cols != num_banks or rows < 1:
+            raise ValueError(
+                f"Invalid 2-D mux flags shape {tuple(flags_t.shape)} for num_banks={num_banks}; "
+                f"expected (1, {num_banks}) or (seq_len, {num_banks})"
+            )
+        if seq_len is not None and rows not in (1, seq_len):
+            raise ValueError(
+                f"Invalid mux flags shape {tuple(flags_t.shape)} for seq_len={seq_len} and "
+                f"num_banks={num_banks}; expected ({num_banks},), (1, {num_banks}), or ({seq_len}, {num_banks})"
+            )
+    else:
+        raise ValueError(
+            f"Unsupported mux flags rank {flags_t.ndim} with shape {tuple(flags_t.shape)}; "
+            f"expected 1-D or 2-D tensor"
+        )
+    if flags_t.dtype == torch_mod.bool:
+        return flags_t
+    if flags_t.is_complex():
+        raise ValueError("mux_scope flags must be real binary {0, 1} values, not complex")
+    if flags_t.is_floating_point() and not bool(torch_mod.isfinite(flags_t).all().item()):
+        raise ValueError("mux_scope flags must be finite binary {0, 1} values")
+    if not bool(((flags_t == 0) | (flags_t == 1)).all().item()):
+        raise ValueError("mux_scope flags must contain only binary {0, 1} values")
+    return flags_t > 0.5
+
+
 def relu_bank_gate(
     flag: Any,
     v: Any,
@@ -31,14 +75,28 @@ def relu_bank_gate(
     torch_mod: Any = None,
     big: float = BIG_MUX_GATE,
 ) -> Any:
-    """Branchless piecewise-linear bank gate `relu(v + BIG*(flag - 1)) - relu(-v + BIG*(flag - 1))` (`BIG = 2**40`)."""
+    """Exact branchless binary bank gate returning `v` on enabled positions and exact `0.0` when disabled."""
+    del big
     t_mod = torch_mod
     if t_mod is None:
         import torch as t_mod
-    f_nn = t_mod.nn.functional
-    vf = v.float()
-    shift = float(big) * (flag.to(device=vf.device, dtype=t_mod.float32) - 1.0)
-    return (f_nn.relu(vf + shift) - f_nn.relu(-vf + shift)).to(dtype=v.dtype)
+    if flag is None or isinstance(flag, (str, bytes, dict)):
+        raise ValueError(f"Invalid mux bank gate flag type {type(flag).__name__}")
+    flag_t = flag if isinstance(flag, t_mod.Tensor) else t_mod.as_tensor(flag, device=v.device)
+    if flag_t.dtype == t_mod.bool:
+        active_mask = flag_t.to(device=v.device)
+    else:
+        if flag_t.is_complex() or (
+            flag_t.is_floating_point() and not bool(t_mod.isfinite(flag_t).all().item())
+        ):
+            raise ValueError("mux bank gate flags must be finite binary {0, 1} values")
+        if not bool(((flag_t == 0) | (flag_t == 1)).all().item()):
+            raise ValueError("mux bank gate flags must contain only binary {0, 1} values")
+        active_mask = flag_t.to(device=v.device) > 0.5
+    gated = t_mod.where(active_mask, v, t_mod.zeros_like(v))
+    if not bool(t_mod.isfinite(gated).all().item()):
+        raise RuntimeError("Enabled mux bank produced non-finite MLP delta")
+    return gated
 
 
 class _MlpBankAndDeviceMixin:
@@ -292,15 +350,25 @@ class _MlpBankAndDeviceMixin:
 
     @contextlib.contextmanager
     def mux_scope(self, banks: Sequence[str], flags: Any) -> Iterator[None]:
-        """Mount `Base` (retaining `permanent_static` only) and gate candidate bank MLP deltas via `relu_bank_gate`."""
-        prev_in_mux = bool(getattr(self, "_in_mux_scope", False))
+        """Mount `Base` (retaining `permanent_static` only) and gate candidate bank MLP deltas with exact binary masking."""
+        if bool(getattr(self, "_in_mux_scope", False)):
+            raise RuntimeError("Nested mux_scope is forbidden; detach outer mux_scope first")
+        bank_list = list(banks)
+        num_banks = len(bank_list)
+        if num_banks < 1:
+            raise ValueError("mux_scope requires at least one bank")
+        if flags is None or isinstance(flags, (str, bytes, dict)):
+            raise ValueError(f"mux_scope flags must be a tensor or numeric sequence, got {type(flags).__name__}")
+        flags_ref = flags if isinstance(flags, self.torch.Tensor) else self.torch.as_tensor(flags)
+        _validate_mux_flags_tensor(flags_ref, num_banks, seq_len=None, torch_mod=self.torch)
+
         self._in_mux_scope = True
         handles: list[Any] = []
         try:
             self._mount_bank("Base")
             layers = _unwrap_language_model(self.model).layers
             per_layer_banks: dict[int, list[tuple[int, Any, Any, Any]]] = {}
-            for b_idx, b_name in enumerate(banks):
+            for b_idx, b_name in enumerate(bank_list):
                 if b_name == "Base":
                     continue
                 lmap = self.cartridges.get(b_name)
@@ -322,19 +390,40 @@ class _MlpBankAndDeviceMixin:
                         return out
                     x_in = args[0]
                     out_t = out[0] if isinstance(out, tuple) else out
-                    seq_len = int(x_in.shape[1]) if x_in.ndim >= 3 else 1
+                    if x_in.ndim == 3:
+                        seq_len = int(x_in.shape[1])
+                    elif x_in.ndim == 2:
+                        seq_len = int(x_in.shape[0])
+                    else:
+                        raise ValueError(f"Unsupported MLP input rank {x_in.ndim} in mux_scope")
+                    active_flags = _validate_mux_flags_tensor(
+                        flags_ref,
+                        num_banks,
+                        seq_len=seq_len,
+                        torch_mod=self.torch,
+                    ).to(device=out_t.device)
+                    if not bank_specs:
+                        return out
                     acc = out_t
+                    zeros = self.torch.zeros_like(out_t)
                     for b_idx, wg, wu, wd in bank_specs:
-                        if flags.ndim == 1:
-                            flag_b = flags[b_idx].reshape(1, 1, 1)
-                        elif int(flags.shape[0]) == seq_len and x_in.ndim >= 3:
-                            flag_b = flags[:, b_idx].reshape(1, seq_len, 1)
+                        if active_flags.ndim == 1:
+                            mask_b = active_flags[b_idx].reshape((1, 1, 1) if x_in.ndim == 3 else (1, 1))
+                        elif int(active_flags.shape[0]) == 1:
+                            mask_b = active_flags[0, b_idx].reshape((1, 1, 1) if x_in.ndim == 3 else (1, 1))
                         else:
-                            flag_b = flags[-1, b_idx].reshape(1, 1, 1)
+                            mask_b = active_flags[:, b_idx].reshape(
+                                (1, seq_len, 1) if x_in.ndim == 3 else (seq_len, 1)
+                            )
                         x_cast = x_in.to(dtype=wg.dtype)
                         act = f_nn.silu(f_nn.linear(x_cast, wg)) * f_nn.linear(x_cast, wu)
                         v_delta = f_nn.linear(act, wd).to(dtype=out_t.dtype)
-                        acc = acc + relu_bank_gate(flag_b, v_delta, torch_mod=self.torch)
+                        gated_delta = self.torch.where(mask_b, v_delta, zeros)
+                        if not bool(self.torch.isfinite(gated_delta).all().item()):
+                            raise RuntimeError(
+                                f"Enabled mux bank {bank_list[b_idx]!r} produced non-finite MLP delta"
+                            )
+                        acc = acc + gated_delta
                     return (acc,) + out[1:] if isinstance(out, tuple) else acc
 
                 return _hook
@@ -344,9 +433,11 @@ class _MlpBankAndDeviceMixin:
                 if not hasattr(mlp_mod, "register_forward_hook"):
                     raise RuntimeError(f"Layer {l_idx} mlp does not support register_forward_hook for register_mux")
                 handles.append(mlp_mod.register_forward_hook(_make_mlp_mux_hook(per_layer_banks[l_idx])))
+            if not per_layer_banks and len(layers) > 0 and hasattr(layers[0].mlp, "register_forward_hook"):
+                handles.append(layers[0].mlp.register_forward_hook(_make_mlp_mux_hook([])))
             yield
         finally:
-            self._in_mux_scope = prev_in_mux
+            self._in_mux_scope = False
             for h in handles:
                 h.remove()
 

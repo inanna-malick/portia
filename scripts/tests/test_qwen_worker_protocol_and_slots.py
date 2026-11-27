@@ -919,6 +919,484 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         self.assertEqual(getattr(eng._kv_slots["q_slot"], "phase", None), "idle_committed")
         self.assertEqual(eng._kv_slots["q_slot"].session_token_ids, [])
 
+    def test_astra_b13_and_c6_mux_shape_exact_zero_off_nonfinite_and_nested_scope(self) -> None:
+        import torch
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+        from qwen_worker.kv_slot import _KvSlotState
+        from qwen_worker.mlp_banks import relu_bank_gate
+        from qwen_worker.siblings import _count_recursive_hooks
+        from worker_common.banks import widen_qwen_mlp_projections
+
+        # 1. Direct `relu_bank_gate` witness: disabled `v = 2**41`, `-2**41`, `Inf`, `NaN` -> exact `+0.0`:
+        extreme_v = torch.tensor(
+            [float(2**41), -float(2**41), float("inf"), float("nan")],
+            dtype=torch.float32,
+        )
+        gated_off = relu_bank_gate(torch.tensor(0.0, dtype=torch.float32), extreme_v, torch_mod=torch)
+        self.assertTrue(torch.isfinite(gated_off).all())
+        self.assertEqual(gated_off.tolist(), [0.0, 0.0, 0.0, 0.0])
+        self.assertFalse(bool(torch.signbit(gated_off).any()))
+
+        with self.assertRaises(RuntimeError):
+            relu_bank_gate(torch.tensor(1.0, dtype=torch.float32), extreme_v, torch_mod=torch)
+        for bad_flag in (0.5, 2.0, -1.0, float("nan")):
+            with self.assertRaises(ValueError):
+                relu_bank_gate(torch.tensor(bad_flag, dtype=torch.float32), torch.ones(2), torch_mod=torch)
+
+        # 2. Live `Qwen3ForCausalLM` `mux_scope` witness:
+        d_model, base_m = 16, 32
+        cfg = Qwen3Config(
+            vocab_size=64,
+            hidden_size=d_model,
+            intermediate_size=base_m,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=8,
+            tie_word_embeddings=False,
+        )
+        model = Qwen3ForCausalLM(cfg).to(dtype=torch.float32).eval()
+        with torch.no_grad():
+            for p in model.parameters():
+                p.zero_()
+            model.model.norm.weight.fill_(1.0)
+            for lyr in model.model.layers:
+                lyr.input_layernorm.weight.fill_(1.0)
+                lyr.post_attention_layernorm.weight.fill_(1.0)
+                if hasattr(lyr.self_attn, "q_norm"):
+                    lyr.self_attn.q_norm.weight.fill_(1.0)
+                if hasattr(lyr.self_attn, "k_norm"):
+                    lyr.self_attn.k_norm.weight.fill_(1.0)
+            # Token 7 and 8 put 4.0 on coord 0 -> RMS(x) = sqrt(16 / 16) = 1.0 -> pre_mlp[..., 0] == 4.0 (`2**2`):
+            model.model.embed_tokens.weight[7, 0] = 4.0
+            model.model.embed_tokens.weight[8, 0] = 4.0
+            model.lm_head.weight[10, 0] = 2.0
+            model.lm_head.weight[20, 1] = 1.0
+
+        eng = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        eng.torch = torch
+        eng.device = torch.device("cpu")
+        eng.load_dtype = torch.float32
+        eng.model = model
+        eng.d_model = d_model
+        eng.base_intermediate_size = base_m
+        eng.reserved_slots = 4
+        eng.extended_intermediate_size = widen_qwen_mlp_projections(
+            model.model.layers, base_m, 4, torch_mod=torch
+        )
+        eng.modified_layers = {0}
+        # `HugeFiniteBank`: wg=2**13, wu=2**13, wd=2**12 on pre_mlp[0]~2**2 -> v_delta[..., 1] ~ 2**42 > 2**41!
+        huge_gate = [[float(2**13) if c == 0 else 0.0 for c in range(d_model)]]
+        huge_up = [[float(2**13) if c == 0 else 0.0 for c in range(d_model)]]
+        huge_down = [[float(2**12)] if r == 1 else [0.0] for r in range(d_model)]
+        # `OverflowBank`: finite weights (2**64), whose `silu(wg @ x) * (wu @ x)` overflows fp32 -> Inf & 0*Inf = NaN!
+        ovf_gate = [[float(2**64) if c == 0 else 0.0 for c in range(d_model)]]
+        ovf_up = [[float(2**64) if c == 0 else 0.0 for c in range(d_model)]]
+        ovf_down = [[float(2**10)] if r == 1 else [0.0] for r in range(d_model)]
+        # `UnitBank`: modest +8.0 write to coord 1 for per-position & nested-scope checks:
+        unit_gate = [[2.0 if c == 0 else 0.0 for c in range(d_model)]]
+        unit_up = [[1.0 if c == 0 else 0.0 for c in range(d_model)]]
+        unit_down = [[1.0] if r == 1 else [0.0] for r in range(d_model)]
+
+        eng.cartridges = {
+            "HugeFiniteBank": {"0": [{"slot_lo": base_m, "slot_hi": base_m + 1, "w_gate": huge_gate, "w_up": huge_up, "w_down": huge_down}]},
+            "OverflowBank": {"0": [{"slot_lo": base_m + 1, "slot_hi": base_m + 2, "w_gate": ovf_gate, "w_up": ovf_up, "w_down": ovf_down}]},
+            "UnitBank": {"0": [{"slot_lo": base_m + 2, "slot_hi": base_m + 3, "w_gate": unit_gate, "w_up": unit_up, "w_down": unit_down}]},
+        }
+        eng.permanent_static_layers = {}
+        eng.manifest_mode_grammars = {}
+        eng.active_bank = "Uninitialized"
+        eng._in_mux_scope = False
+        eng._worker_poisoned = False
+        eng._kv_slots = {"default": _KvSlotState()}
+        eng._active_kv_slot_id = "default"
+        eng._mount_bank("Base")
+
+        two_toks = torch.tensor([[7, 8]], dtype=torch.long)
+        with torch.no_grad():
+            base_mlp_out: list[torch.Tensor] = []
+            h_cap = model.model.layers[0].mlp.register_forward_hook(
+                lambda _m, _a, o: base_mlp_out.append((o[0] if isinstance(o, tuple) else o).detach().clone())
+            )
+            try:
+                base_logits = model(input_ids=two_toks, use_cache=False).logits.detach().clone()
+            finally:
+                h_cap.remove()
+
+        # B13 Witness A: `flags_buf` shape `[3, 1]` on `seq_len=2` MUST raise `ValueError` (never broadcast `[-1]`)!
+        flags_3x1 = torch.tensor([[1.0], [1.0], [0.0]], dtype=torch.float32)
+        with self.assertRaises(ValueError):
+            with eng.mux_scope(["UnitBank"], flags_3x1):
+                with torch.no_grad():
+                    model(input_ids=two_toks, use_cache=False)
+        self.assertFalse(eng._in_mux_scope)
+        self.assertEqual(_count_recursive_hooks(model), 0)
+
+        # Also reject wrong bank count, 3-D rank, and non-binary entries immediately:
+        for bad_flags in (
+            torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+            torch.tensor([[[1.0]]], dtype=torch.float32),
+            torch.tensor([[0.25]], dtype=torch.float32),
+        ):
+            with self.assertRaises(ValueError):
+                with eng.mux_scope(["UnitBank"], bad_flags):
+                    pass
+
+        # B13 Witness B: Disabled bank with `v_delta = 2**41` (and disabled `OverflowBank` producing Inf/NaN)
+        # contributes exact `0.0` (`0` leak), whereas enabled `OverflowBank` raises `RuntimeError`!
+        off_flags_2x2 = torch.zeros((2, 2), dtype=torch.float32)
+        mux_mlp_out: list[torch.Tensor] = []
+        with eng.mux_scope(["HugeFiniteBank", "OverflowBank"], off_flags_2x2):
+            h_mux = model.model.layers[0].mlp.register_forward_hook(
+                lambda _m, _a, o: mux_mlp_out.append((o[0] if isinstance(o, tuple) else o).detach().clone())
+            )
+            try:
+                with torch.no_grad():
+                    mux_off_logits = model(input_ids=two_toks, use_cache=False).logits.detach().clone()
+            finally:
+                h_mux.remove()
+        self.assertEqual(float(mux_mlp_out[0][0, :, 1].abs().max().item()), 0.0)
+        self.assertTrue(torch.equal(mux_mlp_out[0], base_mlp_out[0]))
+        self.assertTrue(torch.equal(mux_off_logits, base_logits))
+
+        # Sanity-check that enabling `HugeFiniteBank` really did produce `2**41` inside the MLP delta:
+        on_huge_mlp: list[torch.Tensor] = []
+        with eng.mux_scope(["HugeFiniteBank"], torch.ones((1,), dtype=torch.float32)):
+            h_on = model.model.layers[0].mlp.register_forward_hook(
+                lambda _m, _a, o: on_huge_mlp.append((o[0] if isinstance(o, tuple) else o).detach().clone())
+            )
+            try:
+                with torch.no_grad():
+                    model(input_ids=two_toks, use_cache=False)
+            finally:
+                h_on.remove()
+        self.assertGreater(float(on_huge_mlp[0][0, 0, 1].item()), float(2**41))
+
+        # Enabling `OverflowBank` raises `RuntimeError` on non-finite enabled delta:
+        with self.assertRaises(RuntimeError):
+            with eng.mux_scope(["OverflowBank"], torch.tensor([[0.0], [1.0]], dtype=torch.float32)):
+                with torch.no_grad():
+                    model(input_ids=two_toks, use_cache=False)
+
+        # C6 Witness A: Nested `mux_scope` raises `RuntimeError` before installing duplicate hooks;
+        # outer scope stays intact until exit and never double-adds bank deltas!
+        unit_on = torch.tensor([[1.0]], dtype=torch.float32)
+        with eng.mux_scope(["UnitBank"], unit_on):
+            hooks_outer = _count_recursive_hooks(model)
+            self.assertEqual(hooks_outer, 1)
+            with self.assertRaisesRegex(RuntimeError, "Nested mux_scope is forbidden"):
+                with eng.mux_scope(["UnitBank"], unit_on):
+                    pass
+            self.assertTrue(eng._in_mux_scope)
+            self.assertEqual(_count_recursive_hooks(model), 1)
+            with torch.no_grad():
+                single_scope_logits = model(input_ids=two_toks, use_cache=False).logits.detach().clone()
+        self.assertFalse(eng._in_mux_scope)
+        self.assertEqual(_count_recursive_hooks(model), 0)
+
+        eng._mount_bank("UnitBank")
+        with torch.no_grad():
+            mounted_unit_logits = model(input_ids=two_toks, use_cache=False).logits.detach().clone()
+        self.assertTrue(torch.allclose(single_scope_logits, mounted_unit_logits, atol=1e-5))
+
+    def test_astra_b14_sample_token_bank_refresh_and_clone_reprefill_spans_bank_check(self) -> None:
+        import torch
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+        from qwen_worker.kv_slot import _KvSlotState
+        from worker_common.banks import widen_qwen_mlp_projections
+
+        d_model, base_m = 16, 32
+        cfg = Qwen3Config(
+            vocab_size=32,
+            hidden_size=d_model,
+            intermediate_size=base_m,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=8,
+            tie_word_embeddings=False,
+        )
+        model = Qwen3ForCausalLM(cfg).to(dtype=torch.float32).eval()
+        with torch.no_grad():
+            for p in model.parameters():
+                p.zero_()
+            model.model.norm.weight.fill_(1.0)
+            for lyr in model.model.layers:
+                lyr.input_layernorm.weight.fill_(1.0)
+                lyr.post_attention_layernorm.weight.fill_(1.0)
+                if hasattr(lyr.self_attn, "q_norm"):
+                    lyr.self_attn.q_norm.weight.fill_(1.0)
+                if hasattr(lyr.self_attn, "k_norm"):
+                    lyr.self_attn.k_norm.weight.fill_(1.0)
+            # Token 7 writes coord 0; Token 8 writes coord 2.
+            # Layer-0 `ModeA` writes coord 3, which Layer-1 causal attention carries across KV into coord 4!
+            model.model.embed_tokens.weight[7, 0] = 4.0
+            model.model.embed_tokens.weight[8, 2] = 4.0
+            attn1 = model.model.layers[1].self_attn
+            attn1.v_proj.weight[0, 3] = 4.0
+            attn1.o_proj.weight[4, 0] = 8.0
+            # Under `Base`: token 11 wins on [7], token 12 wins on [7, 8].
+            # Under `ModeA` on [7]: coord 3 & 4 flip winner to token 22 on [7], and carried KV flips [7, 8] to 23!
+            model.lm_head.weight[11, 0] = 6.0
+            model.lm_head.weight[22, 3] = 24.0
+            model.lm_head.weight[12, 2] = 6.0
+            model.lm_head.weight[23, 4] = 24.0
+
+        tok = type(
+            "TinyModeTok",
+            (),
+            {
+                "_map": {7: b"P7", 8: b"P8", 11: b"BASE_WIN", 12: b"BASE_CONT", 22: b"MODEA_WIN", 23: b"MODEA_CONT"},
+                "__len__": lambda _s: 32,
+                "encode": lambda _s, text, add_special_tokens=False: [7] if text else [],
+                "decode": lambda _s, tids, skip_special_tokens=False: "".join(f"<{int(t)}>" for t in tids),
+            },
+        )()
+
+        eng = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        eng.torch = torch
+        eng.device = torch.device("cpu")
+        eng.load_dtype = torch.float32
+        eng.model = model
+        eng.tokenizer = tok
+        eng.ll_tokenizer = None
+        eng.d_model = d_model
+        eng.base_intermediate_size = base_m
+        eng.reserved_slots = 4
+        eng.extended_intermediate_size = widen_qwen_mlp_projections(
+            model.model.layers, base_m, 4, torch_mod=torch
+        )
+        mode_a_entry = {
+            "slot_lo": base_m,
+            "slot_hi": base_m + 1,
+            "w_gate": [[4.0 if c == 0 else 0.0 for c in range(d_model)]],
+            "w_up": [[2.0 if c == 0 else 0.0 for c in range(d_model)]],
+            "w_down": [[6.0] if r == 3 else [0.0] for r in range(d_model)],
+        }
+        eng.modified_layers = {0}
+        eng.cartridges = {"ModeA": {"0": [mode_a_entry]}}
+        eng.permanent_static_layers = {}
+        eng.manifest_mode_grammars = {}
+        eng.active_bank = "Uninitialized"
+        eng._in_mux_scope = False
+        eng._worker_poisoned = False
+        eng._kv_slots = {"default": _KvSlotState()}
+        eng._active_kv_slot_id = "default"
+        eng.runtime_provenance = {"requested_model": "Qwen/Qwen3-0.6B-Base", "cartridge_mounted": True}
+
+        # Clean reference oracle for `[7]` prefilled directly under `"ModeA"`:
+        worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "oracle_mode_a", "bank": "ModeA", "token_batches": [[7]], "reset_kv": True}
+        )
+        oracle_mode_a_slot = eng._kv_slots["oracle_mode_a"]
+        oracle_mode_a_logits = oracle_mode_a_slot.last_logits.detach().clone()
+        self.assertEqual(int(torch.argmax(oracle_mode_a_logits).item()), 22)
+
+        # B14 Witness 1: `prefill([7], bank="Base")` -> `sample_token(bank="ModeA")` refreshes logits under `"ModeA"`!
+        worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "s_sample", "bank": "Base", "token_batches": [[7]], "reset_kv": True}
+        )
+        self.assertEqual(eng._kv_slots["s_sample"].last_logits_bank, "Base")
+        self.assertEqual(int(torch.argmax(eng._kv_slots["s_sample"].last_logits).item()), 11)
+
+        samp_out = worker_mod.handle_worker_request(
+            eng, {"op": "sample_token", "kv_slot": "s_sample", "bank": "ModeA", "phase": "PayloadBody"}
+        )
+        self.assertEqual((samp_out["token_id"], samp_out["token_piece"]), (22, "MODEA_WIN"))
+        self.assertEqual(eng._kv_slots["s_sample"].last_logits_bank, "ModeA")
+        self.assertEqual(eng._kv_slots["s_sample"].session_token_banks, ["ModeA"])
+        self.assertTrue(torch.equal(eng._kv_slots["s_sample"].last_logits, oracle_mode_a_logits))
+
+        # Also verify when `past_key_values` & `last_logits` are cleared (e.g. post-reload recorded-bank replay):
+        worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "s_cold_replay", "bank": "Base", "token_batches": [[7]], "reset_kv": True}
+        )
+        eng._kv_slots["s_cold_replay"].past_key_values = None
+        eng._kv_slots["s_cold_replay"].last_logits = None
+        cold_samp = worker_mod.handle_worker_request(
+            eng, {"op": "sample_token", "kv_slot": "s_cold_replay", "bank": "ModeA", "phase": "PayloadBody"}
+        )
+        self.assertEqual(cold_samp["token_id"], 22)
+        self.assertEqual(eng._kv_slots["s_cold_replay"].last_logits_bank, "ModeA")
+        self.assertEqual(eng._kv_slots["s_cold_replay"].session_token_banks, ["ModeA"])
+        self.assertTrue(torch.equal(eng._kv_slots["s_cold_replay"].last_logits, oracle_mode_a_logits))
+
+        # B14 Witness 2: `clone_kv_slot_with_role` with `reprefill_spans` having same token `[7]` under `"ModeA"`
+        # MUST reprefill (`reprefilled == True`) instead of fast-copying `"Base"` KV, while leaving parent untouched!
+        worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "parent_base", "bank": "Base", "token_batches": [[7]], "reset_kv": True}
+        )
+        parent_slot = eng._kv_slots["parent_base"]
+        parent_logits_snap = parent_slot.last_logits.detach().clone()
+        parent_k0_snap = parent_slot.past_key_values.layers[1].keys.detach().clone()
+
+        clone_resp = worker_mod.handle_worker_request(
+            eng,
+            {
+                "op": "clone_kv_slot",
+                "src_kv_slot": "parent_base",
+                "dst_kv_slot": "child_mode_a",
+                "reprefill_spans": [{"bank": "ModeA", "token_ids": [7]}],
+            },
+        )
+        self.assertEqual(
+            clone_resp,
+            {
+                "status": "kv_slot_cloned",
+                "src_kv_slot": "parent_base",
+                "dst_kv_slot": "child_mode_a",
+                "existed": True,
+                "reprefilled": True,
+                "seq_len": 1,
+            },
+        )
+        child_slot = eng._kv_slots["child_mode_a"]
+        self.assertEqual(child_slot.session_token_ids, [7])
+        self.assertEqual(child_slot.session_token_banks, ["ModeA"])
+        self.assertEqual(child_slot.last_logits_bank, "ModeA")
+        self.assertTrue(torch.equal(child_slot.last_logits, oracle_mode_a_logits))
+        for l_idx in range(2):
+            self.assertTrue(
+                torch.equal(
+                    child_slot.past_key_values.layers[l_idx].keys,
+                    oracle_mode_a_slot.past_key_values.layers[l_idx].keys,
+                )
+            )
+            self.assertTrue(
+                torch.equal(
+                    child_slot.past_key_values.layers[l_idx].values,
+                    oracle_mode_a_slot.past_key_values.layers[l_idx].values,
+                )
+            )
+
+        # Verify parent retained its exact `"Base"` logits, KV, bank history, and greedy winner `11`:
+        self.assertEqual(parent_slot.session_token_banks, ["Base"])
+        self.assertEqual(parent_slot.last_logits_bank, "Base")
+        self.assertTrue(torch.equal(parent_slot.last_logits, parent_logits_snap))
+        self.assertTrue(torch.equal(parent_slot.past_key_values.layers[1].keys, parent_k0_snap))
+        parent_samp = worker_mod.handle_worker_request(
+            eng, {"op": "sample_token", "kv_slot": "parent_base", "bank": "Base", "phase": "PayloadBody"}
+        )
+        self.assertEqual(parent_samp["token_id"], 11)
+
+        # Verify child's KV history genuinely carries `"ModeA"` into downstream `"Base"` token `8` (`23` vs `12`):
+        worker_mod.handle_worker_request(
+            eng, {"op": "consume_token", "kv_slot": "child_mode_a", "bank": "Base", "token_id": 8}
+        )
+        worker_mod.handle_worker_request(
+            eng, {"op": "consume_token", "kv_slot": "oracle_mode_a", "bank": "Base", "token_id": 8}
+        )
+        worker_mod.handle_worker_request(
+            eng, {"op": "consume_token", "kv_slot": "parent_base", "bank": "Base", "token_id": 8}
+        )
+        self.assertTrue(torch.equal(child_slot.last_logits, oracle_mode_a_slot.last_logits))
+        self.assertEqual(int(torch.argmax(child_slot.last_logits).item()), 23)
+        self.assertEqual(int(torch.argmax(parent_slot.last_logits).item()), 12)
+
+        # Matching per-token banks `[ModeA, Base]` + matching `last_logits_bank` ("Base") DOES fast-clone (`reprefilled == False`):
+        fast_resp = worker_mod.handle_worker_request(
+            eng,
+            {
+                "op": "clone_kv_slot",
+                "src_kv_slot": "child_mode_a",
+                "dst_kv_slot": "child_mode_a_fast",
+                "reprefill_spans": [
+                    {"bank": "ModeA", "token_ids": [7]},
+                    {"bank": "Base", "token_ids": [8]},
+                ],
+            },
+        )
+        self.assertFalse(fast_resp["reprefilled"])
+        self.assertEqual(fast_resp["seq_len"], 2)
+
+    def test_astra_c6_nn_module_cache_deep_clone_storage_isolation(self) -> None:
+        import torch
+        from qwen_worker.kv_slot import _KvSlotState, _clone_past_key_values
+
+        class MockModuleKvCache(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                k_buf = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+                self.register_buffer("k_buf", k_buf)
+                self.key_cache = [self.k_buf, torch.tensor([[5.0, 6.0]], dtype=torch.float32)]
+                self.value_cache = [
+                    torch.tensor([[7.0, 8.0], [9.0, 10.0]], dtype=torch.float32),
+                    torch.tensor([[11.0, 12.0]], dtype=torch.float32),
+                ]
+
+        class MockModuleLayer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.keys = torch.tensor([[[[1.0, 2.0]]]], dtype=torch.float32)
+                self.values = torch.tensor([[[[3.0, 4.0]]]], dtype=torch.float32)
+
+        class MockModuleLayeredCache(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = torch.nn.ModuleList([MockModuleLayer()])
+
+        # 1. Direct `_clone_past_key_values` on `nn.Module`-subclass `.key_cache`/`.value_cache` cache:
+        parent_cache = MockModuleKvCache()
+        self.assertTrue(callable(getattr(parent_cache, "parameters", None)))
+        child_cache = _clone_past_key_values(parent_cache)
+        self.assertIsNot(child_cache, parent_cache)
+        self.assertIs(child_cache.key_cache[0], child_cache.k_buf)
+        for idx in range(2):
+            self.assertNotEqual(
+                parent_cache.key_cache[idx].untyped_storage().data_ptr(),
+                child_cache.key_cache[idx].untyped_storage().data_ptr(),
+            )
+            self.assertNotEqual(
+                parent_cache.value_cache[idx].untyped_storage().data_ptr(),
+                child_cache.value_cache[idx].untyped_storage().data_ptr(),
+            )
+        child_cache.key_cache[0].add_(100.0)
+        child_cache.key_cache[1].zero_()
+        child_cache.value_cache[0].fill_(-9.0)
+        self.assertEqual(parent_cache.k_buf.tolist(), [[1.0, 2.0], [3.0, 4.0]])
+        self.assertEqual(parent_cache.key_cache[0].tolist(), [[1.0, 2.0], [3.0, 4.0]])
+        self.assertEqual(parent_cache.key_cache[1].tolist(), [[5.0, 6.0]])
+        self.assertEqual(parent_cache.value_cache[0].tolist(), [[7.0, 8.0], [9.0, 10.0]])
+
+        # 2. End-to-end `clone_kv_slot` fast-clone with `nn.Module`-backed `.key_cache` & `.layers` caches:
+        eng = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        eng.torch = torch
+        eng.device = torch.device("cpu")
+        eng.model = type("StubM", (), {"model": type("Inner", (), {"layers": []})()})()
+        eng.cartridges = {}
+        eng.active_bank = "Base"
+        eng._worker_poisoned = False
+
+        parent_layered = MockModuleLayeredCache()
+        eng._kv_slots = {
+            "p_kv": _KvSlotState(
+                past_key_values=MockModuleKvCache(),
+                last_logits=torch.tensor([1.0, 2.0]),
+                session_token_ids=[7],
+                session_token_banks=["Base"],
+            ),
+            "p_lyr": _KvSlotState(
+                past_key_values=parent_layered,
+                last_logits=torch.tensor([3.0, 4.0]),
+                session_token_ids=[7],
+                session_token_banks=["Base"],
+            ),
+        }
+        eng._active_kv_slot_id = "p_kv"
+
+        self.assertTrue(eng.clone_kv_slot("p_kv", "c_kv"))
+        self.assertTrue(eng.clone_kv_slot("p_lyr", "c_lyr"))
+
+        eng._kv_slots["c_kv"].past_key_values.key_cache[0].fill_(999.0)
+        eng._kv_slots["c_kv"].past_key_values.value_cache[1].fill_(-777.0)
+        eng._kv_slots["c_lyr"].past_key_values.layers[0].keys.fill_(555.0)
+        eng._kv_slots["c_lyr"].past_key_values.layers[0].values.fill_(-444.0)
+
+        self.assertEqual(eng._kv_slots["p_kv"].past_key_values.key_cache[0].tolist(), [[1.0, 2.0], [3.0, 4.0]])
+        self.assertEqual(eng._kv_slots["p_kv"].past_key_values.value_cache[1].tolist(), [[11.0, 12.0]])
+        self.assertEqual(eng._kv_slots["p_lyr"].past_key_values.layers[0].keys.tolist(), [[[[1.0, 2.0]]]])
+        self.assertEqual(eng._kv_slots["p_lyr"].past_key_values.layers[0].values.tolist(), [[[[3.0, 4.0]]]])
+
 
 if __name__ == '__main__':
     unittest.main()
