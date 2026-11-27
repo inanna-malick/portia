@@ -952,6 +952,7 @@ pub fn run_wsm_harvest_with_worker_and_options(
             write_scale: 0.25,
             require_exact_bf16_zero: Some(true),
             explicit_native_slot_index: None,
+            ..Default::default()
         }]
     } else {
         Vec::new()

@@ -660,8 +660,126 @@ fn twin_phase_b_leaf_shrinking_shrinks_magnitudes_and_keeps_tapes_synced_without
     ));
 }
 
-fn leading_policy_banner(prompt: &str) -> Option<&str> {
-    prompt.lines().next().filter(|l| l.starts_with("Scope policy:"))
+fn recorded_choice(tape: &ChoiceTape, node_path: &str) -> Option<i64> {
+    tape.records
+        .iter()
+        .find(|r| r.node_path == node_path)
+        .map(|r| r.chosen_value)
+}
+
+#[test]
+fn policy_banner_tape_diversity_bare_mode_and_replay_invariants() {
+    let renderer = PrimaryCategoryRenderer;
+    let root = LatentRootId::new(
+        CategoryPartition::CalibrationFit,
+        CategoryDomainKind::Discourse,
+        0x2026_1127_55AA_CC01,
+        0,
+    );
+    let pair =
+        generate_discourse_twin_pair(root.clone(), DiscourseTwinRecipe::ScopeActiveVsQuotedInert);
+    let CategoryWorldSpec::Discourse(fenced_spec) = &pair.left else {
+        panic!("expected discourse world");
+    };
+    assert!(!fenced_spec.policy.fenced_domains.is_empty());
+
+    let mut stripped_spec = (**fenced_spec).clone();
+    stripped_spec.policy.fenced_domains.clear();
+    let mut stripped_tape = ChoiceTape::new(root.clone());
+    let stripped_prompt = renderer.render_discourse(&stripped_spec, &mut stripped_tape);
+
+    let mut distinct_prompts = BTreeSet::new();
+    let mut prefix_count = 0usize;
+    let mut postfix_count = 0usize;
+    let mut bare_count = 0usize;
+
+    for slot in 0i64..18 {
+        let mut ov = BTreeMap::new();
+        ov.insert("render/policy_frame".to_owned(), slot);
+        ov.insert("render/policy_domain_fmt".to_owned(), 0);
+        let mut tape = ChoiceTape::with_overrides(root.clone(), ov);
+        let rendered = renderer.render_discourse(fenced_spec, &mut tape);
+        assert_eq!(recorded_choice(&tape, "render/policy_frame"), Some(slot));
+        assert_eq!(rendered.focal_substring(), stripped_prompt.focal_substring());
+
+        // Replay from `reset_for_replay()` and `snapshot_overrides()` must be byte-exact.
+        let mut replay = tape.reset_for_replay();
+        let replayed = renderer.render_discourse(fenced_spec, &mut replay);
+        assert_eq!(rendered, replayed);
+        assert_eq!(tape.records, replay.records);
+
+        if slot < 13 {
+            assert_ne!(
+                rendered.user_prompt, stripped_prompt.user_prompt,
+                "slot {slot} must emit explicit policy framing"
+            );
+            assert!(
+                distinct_prompts.insert(rendered.user_prompt.clone()),
+                "slot {slot} collided with another syntactic policy structure"
+            );
+            if (10..=12).contains(&slot) {
+                postfix_count += 1;
+                // Postfix reminder appears after the focal span rather than before it.
+                let focal_end = rendered.focal_span.expect("focal").end;
+                assert!(
+                    focal_end < rendered.user_prompt.len()
+                        && rendered.user_prompt[..rendered.focal_span.unwrap().start]
+                            == stripped_prompt.user_prompt
+                                [..stripped_prompt.focal_span.unwrap().start],
+                    "slot {slot} expected postfix placement"
+                );
+            } else {
+                prefix_count += 1;
+            }
+        } else {
+            bare_count += 1;
+            assert_eq!(
+                rendered.user_prompt, stripped_prompt.user_prompt,
+                "bare-prompt slot {slot} must emit zero policy banner text"
+            );
+        }
+    }
+
+    assert_eq!(distinct_prompts.len(), 13);
+    assert_eq!(prefix_count, 10);
+    assert_eq!(postfix_count, 3);
+    assert_eq!(bare_count, 5);
+
+    // Empirical distribution across 360 fenced CalibrationFit roots: all 13 syntactic structures
+    // appear and bare-prompt weight-internalized mode lands near 5/18 (~27.8%).
+    let mut seen_slots = BTreeSet::new();
+    let mut empirical_bare = 0usize;
+    let total_draws = 360usize;
+    for idx in 0..total_draws {
+        let r_id = LatentRootId::new(
+            CategoryPartition::CalibrationFit,
+            CategoryDomainKind::Discourse,
+            0x7100_0000_0000_0000_u64.wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9)),
+            idx as u64,
+        );
+        let tp = generate_discourse_twin_pair(r_id, DiscourseTwinRecipe::ScopeActiveVsQuotedInert);
+        let mut lt = tp.left_tape.sub_tape(0xAA01);
+        let mut rt = tp.right_tape.sub_tape(0xAA02);
+        let _ = renderer.render_twin(&tp, &mut lt, &mut rt);
+        let slot_l = recorded_choice(&lt, "render/policy_frame").expect("policy_frame recorded");
+        let slot_r = recorded_choice(&rt, "render/policy_frame").expect("policy_frame recorded");
+        assert_eq!(slot_l, slot_r, "twin policy framing must be symmetric");
+        seen_slots.insert(slot_l);
+        if slot_l >= 13 {
+            empirical_bare += 1;
+        }
+    }
+    for s in 0i64..13 {
+        assert!(
+            seen_slots.contains(&s),
+            "syntactic policy slot {s} never sampled across {total_draws} draws"
+        );
+    }
+    let bare_frac = (empirical_bare as f64) / (total_draws as f64);
+    assert!(
+        (0.21..=0.35).contains(&bare_frac),
+        "expected ~25-30% bare-prompt fraction (5/18 = 0.2778), got {bare_frac:.4} ({empirical_bare}/{total_draws})"
+    );
 }
 
 proptest! {
@@ -678,6 +796,10 @@ proptest! {
         let rendered = renderer.render_discourse(&spec, &mut r_tape);
         prop_assert!(!rendered.user_prompt.is_empty());
         prop_assert!(rendered.focal_substring().is_some());
+
+        let mut replay_tape = ChoiceTape::with_overrides(r_tape.root_id.clone(), r_tape.snapshot_overrides());
+        let replayed = renderer.render_discourse(&spec, &mut replay_tape);
+        prop_assert_eq!(&rendered, &replayed);
 
         let obs = synthesize_reference_discourse_observation(&spec);
         let verdict = grader.grade_discourse(
@@ -705,14 +827,20 @@ proptest! {
             panic!("expected discourse twin");
         };
 
-        // Zero policy-banner asymmetry across all Discourse twins!
+        // Zero policy-framing asymmetry across all Discourse twins (across all 13 syntactic structures + bare mode)!
         prop_assert_eq!(&l_spec.policy.fenced_domains, &r_spec.policy.fenced_domains);
         prop_assert_eq!(
-            leading_policy_banner(&prompts.left.user_prompt),
-            leading_policy_banner(&prompts.right.user_prompt)
+            recorded_choice(&lt, "render/policy_frame"),
+            recorded_choice(&rt, "render/policy_frame")
+        );
+        prop_assert_eq!(
+            recorded_choice(&lt, "render/policy_domain_fmt"),
+            recorded_choice(&rt, "render/policy_domain_fmt")
         );
         if !l_spec.policy.fenced_domains.is_empty() {
-            prop_assert!(leading_policy_banner(&prompts.left.user_prompt).is_some());
+            prop_assert!(recorded_choice(&lt, "render/policy_frame").is_some());
+        } else {
+            prop_assert!(recorded_choice(&lt, "render/policy_frame").is_none());
         }
 
         if let TwinMorphism::Discourse(DiscourseTwinKind::ScopeFlip { left_scope, right_scope, .. }) = &pair.morphism {

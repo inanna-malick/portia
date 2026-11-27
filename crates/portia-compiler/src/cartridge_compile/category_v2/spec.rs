@@ -95,6 +95,8 @@ pub struct CategorySlotObligationSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_activations: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paired_lookalike_activations: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_readout_vector: Vec<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promote_unembed: Option<Vec<f64>>,
@@ -103,9 +105,43 @@ pub struct CategorySlotObligationSpec {
     #[serde(default = "default_write_scale")]
     pub write_scale: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unnormalized_residual_norm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_positive_gate_margin: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_midpoint_gate_deflation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_midpoint_nullspace_rank: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_exact_bf16_zero: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_native_slot_index: Option<usize>,
+}
+
+impl Default for CategorySlotObligationSpec {
+    fn default() -> Self {
+        Self {
+            obligation_id: String::new(),
+            layer_idx: 0,
+            mount: None,
+            stratum: None,
+            pos0_activations: Vec::new(),
+            positive_activations: Vec::new(),
+            negative_activations: Vec::new(),
+            background_activations: Vec::new(),
+            paired_lookalike_activations: Vec::new(),
+            target_readout_vector: Vec::new(),
+            promote_unembed: None,
+            suppress_unembed: None,
+            write_scale: default_write_scale(),
+            unnormalized_residual_norm: None,
+            min_positive_gate_margin: None,
+            pair_midpoint_gate_deflation: None,
+            pair_midpoint_nullspace_rank: None,
+            require_exact_bf16_zero: None,
+            explicit_native_slot_index: None,
+        }
+    }
 }
 
 /// Typed `portia-circuit-plan-v2` compilation specification consumed by [`super::compile_category_v2_bundle`].
@@ -181,6 +217,14 @@ pub struct CategoryV2CompileInputSpec {
     pub protected_subspace_rows: Vec<Vec<f64>>,
     #[serde(default = "default_write_scale")]
     pub write_scale: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unnormalized_residual_norm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_positive_gate_margin: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_midpoint_gate_deflation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_midpoint_nullspace_rank: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slot_obligations: Vec<CategorySlotObligationSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -278,17 +322,9 @@ pub(super) fn collect_rot_obs(
                     obligation_id: format!("circuit_rot_l{}_{}", layer.get(), out.len()),
                     layer_idx: layer.get(),
                     mount: Some(MountTarget::resolved(span.mount)),
-                    stratum: None,
-                    pos0_activations: Vec::new(),
-                    positive_activations: Vec::new(),
-                    negative_activations: Vec::new(),
-                    background_activations: Vec::new(),
                     target_readout_vector: target_dir.clone(),
-                    promote_unembed: None,
-                    suppress_unembed: None,
                     write_scale: angle.radians().abs().max(0.05),
-                    require_exact_bf16_zero: None,
-                    explicit_native_slot_index: None,
+                    ..Default::default()
                 });
             }
         }
@@ -413,17 +449,15 @@ pub(super) fn resolve_filtered_obligations(
                 .or_else(|| spec.native_mlp_blocks.first().map(|b| b.layer_idx))
                 .unwrap_or(0),
             mount: Some(MountTarget::resolved(MountPolicy::PermanentStatic)),
-            stratum: None,
-            pos0_activations: Vec::new(),
-            positive_activations: Vec::new(),
-            negative_activations: Vec::new(),
-            background_activations: Vec::new(),
             target_readout_vector: spec.target_readout_vector.clone(),
             promote_unembed: spec.promote_unembed.clone(),
             suppress_unembed: spec.suppress_unembed.clone(),
             write_scale: spec.write_scale,
-            require_exact_bf16_zero: None,
-            explicit_native_slot_index: None,
+            unnormalized_residual_norm: spec.unnormalized_residual_norm,
+            min_positive_gate_margin: spec.min_positive_gate_margin,
+            pair_midpoint_gate_deflation: spec.pair_midpoint_gate_deflation,
+            pair_midpoint_nullspace_rank: spec.pair_midpoint_nullspace_rank,
+            ..Default::default()
         }]
     };
     if let Some(sf) = stratum_filter {
