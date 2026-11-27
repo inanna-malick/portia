@@ -1,6 +1,6 @@
 # portia-lab — unified CLI and procedural nursery
 
-`src/main.rs` parses `LabCli`. `src/lab_cli/mod.rs` owns the unified command surface and delegates WSM, flight, gym and trace execution to the domain libraries. Preserve existing flags, defaults and `src/lib.rs` public re-exports.
+`src/main.rs` parses `LabCli`. `src/lab_cli/mod.rs` owns the clap command surface. `nursery_mode.rs` validates and lowers arguments, `nursery_run.rs` executes them, and `dispatch.rs` routes lab commands to the domain libraries. Preserve existing flags, defaults and `src/lib.rs` public re-exports.
 
 - `portia-lab wsm`: see `../portia-wsm/AGENTS.md`. `nursery_cmd::category` re-exports its stream engine; do not create another implementation here.
 - Rust AST sessions and fixtures come directly from `portia_worlds_extra::rust_ast`; see the [worlds module map](../portia-worlds-extra/AGENTS.md).
