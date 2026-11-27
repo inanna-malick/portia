@@ -2,8 +2,8 @@
 
 pub(super) use super::*;
 pub(super) use portia_runtime::SessionOutcomeStatus;
-pub(super) use portia_rust_ast::rust_driver::LiveRustAstDailyDriver;
-pub(super) use portia_rust_ast::spec::{
+pub(super) use portia_worlds_extra::rust_ast::rust_driver::LiveRustAstDailyDriver;
+pub(super) use portia_worlds_extra::rust_ast::spec::{
     arb_rust_fixture, render_sealed_witness_and_approved_crate_block, HyloCartridgeLevel,
     HyloCartridgePhase, RustHyloPipelineStage, RustTodoHoleSpec,
 };

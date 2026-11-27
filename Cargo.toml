@@ -35,7 +35,6 @@ portia-sql = { path = "crates/cartridges/portia-sql", default-features = false }
 portia-exo-lab = { path = "crates/worlds/portia-exo-lab" }
 portia-lab = { path = "crates/worlds/portia-lab" }
 portia-nursery = { path = "crates/worlds/portia-nursery" }
-portia-rust-ast = { path = "crates/worlds/portia-rust-ast" }
 portia-worlds-extra = { path = "crates/worlds/portia-worlds-extra" }
 portia-wsm = { path = "crates/worlds/portia-wsm" }
 

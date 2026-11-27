@@ -40,7 +40,7 @@ The runtime decodes this object as `ResultPayload`. The type, JSON schema and cl
 | [portia-cli](../crates/runtime/portia-cli), [portia-rpc](../crates/runtime/portia-rpc), [portia-tui](../crates/runtime/portia-tui) | Shell entry points, JSON-RPC sessions and the iocraft terminal UI. |
 | [portia-core](../crates/foundation/portia-core), [portia-exo](../crates/cartridges/portia-exo), [portia-runtime](../crates/runtime/portia-runtime), [portia-sql](../crates/cartridges/portia-sql) | Token ownership, `13`-opcode `Exo` Coding VM (`jj-lib` + `RoseTree` DOM + `Collar4` KV splice), resumable episodes and SQL execution through sqlx on SQLite, PostgreSQL and MySQL. |
 | [portia-nursery](../crates/worlds/portia-nursery), [portia-lab](../crates/worlds/portia-lab) | Procedural SQL world & shrinker, interactive `portia-lab flight` surgical microscope, containerized `DeepSWE` `gym` runner, and `D1` `Parquet + .safetensors` trace explorer. |
-| [portia-rust-ast](../crates/worlds/portia-rust-ast) | Experimental Rust typed-hole sessions and ternary tree evaluation, isolated from the SQL world. |
+| [portia_worlds_extra::rust_ast](../crates/worlds/portia-worlds-extra/src/rust_ast) | Experimental Rust typed-hole sessions and ternary tree evaluation, isolated from the SQL world. |
 
 ## How an `Exo` coding turn works (`Inkling-2-Mini`)
 

@@ -119,6 +119,9 @@ Portia separates **compile-time weight compilation** from **turn-time grammar sp
 - [`crates/compiler/portia-tensor-vm/AGENTS.md`](crates/compiler/portia-tensor-vm/AGENTS.md) — Standalone (`0` `clarabel`/`faer`) declarative Tensor-Register VM compiler lowering HuggingFace `tokenizer.json` vocabularies into `Base-1000` fixed-point ALU, `BBH` symbolic stack, and single-bundle `IFEval` Mealy `.safetensors` lookup tables.
 
 ### Tier 3 — `runtime/`
+
+`portia-runtime` and `portia-sandbox` are solver-free substrates. Session shells (`portia-rpc`, `portia-tui`) may also use the solver-free SQL cartridge. Only the production CLI may link compilers and cartridges freely; it never links worlds. Cartridges and worlds may use substrates, not the shells or CLI.
+
 - [`crates/runtime/portia-cli/AGENTS.md`](crates/runtime/portia-cli/AGENTS.md) — Daily-driver CLI (`run`, `repl`, `tui`, `inspect`, `batch`, `session`, `rpc`, `compile`, `compile-garak`, `export-safetensors`, `fingerprint`, `verify-schedule`, `inkling`).
 - [`crates/runtime/portia-rpc/AGENTS.md`](crates/runtime/portia-rpc/AGENTS.md) — Newline-delimited `JSON-RPC 2.0` multi-session daemon (`--stdio` and Unix domain socket; `session.{open,prompt,resume,inspect,query,list,reset,close}`; zero MCP protocol).
 - [`crates/runtime/portia-runtime/AGENTS.md`](crates/runtime/portia-runtime/AGENTS.md) — `thiserror` v2 `RuntimeError` (`0` `portia-compiler` dependency), pure `EpisodeStep<P, Obs, EnvState>` coalgebra + `< 2 ms` CPU `EpisodeReplayTape`, resumable `EpisodeMachine<Obs, P>`, `EpistemicDomainEnv<P>`, `StdioQwenWorkerClient` / batched `GenerateRawTokensBatch` / Option C 1-RTT `GenerateSpan`, `ReplayFromSnapshot`, `SpliceKvSlot`, & `PageInactiveSlots` protocol, 4-span KV replay, and calibration capture driver.
@@ -134,8 +137,7 @@ Portia separates **compile-time weight compilation** from **turn-time grammar sp
 - [`crates/worlds/portia-exo-lab/AGENTS.md`](crates/worlds/portia-exo-lab/AGENTS.md) — Flight, gym, trace, and worker-pool execution for Exo experiments.
 - [`crates/worlds/portia-lab/AGENTS.md`](crates/worlds/portia-lab/AGENTS.md) — Unified evaluation, surgical flight microscope, & trace CLI: `portia-lab nursery` (`ScenarioBranchTree` SQL & Rust AST evaluator + `--oracle-capture-out`), `portia-lab flight {start,resume,status,turn,ekg,fork,deflate,xray,stop}` (`FlightSession` warm breakpoint microscope, `flight_ekg.png`, `O(log_2 M)` `jj` bisect + `k_div` Phenomenon Vault, reset-clean `visit48` X-rays), `portia-lab gym` (`DeepSWE v1.1` `Canary-5` / `Dev-30` runner & `--patch-eval-spec` multi-arm A/B), and `portia-lab trace {status,tree,flares,sql,bisect,html}`.
 - [`crates/worlds/portia-nursery/AGENTS.md`](crates/worlds/portia-nursery/AGENTS.md) — Partitioned (`CalibrationTrain` vs. `HeldOutEval`) `RogueliteStressVector` + `ProceduralSqlWorld` generator, $O(b^d)$ `ScenarioBranchTree` + counterfactual calibration fanout, combinator oracle with shadow-SQLite `DbSnapshot` grading, and product-poset shrinking over the stress vector and modifier-card set.
-- [`crates/worlds/portia-rust-ast/AGENTS.md`](crates/worlds/portia-rust-ast/AGENTS.md) — Compatibility facade for the Rust AST domain in `portia-worlds-extra`.
-- [`crates/worlds/portia-worlds-extra/AGENTS.md`](crates/worlds/portia-worlds-extra/AGENTS.md) — SQL-free procedural worlds (`category/` discourse & reduction generators/oracles and `rust_ast/` typed-hole AST sessions; `crates/worlds/portia-rust-ast` retained as compatibility facade for `portia-lab`).
+- [`crates/worlds/portia-worlds-extra/AGENTS.md`](crates/worlds/portia-worlds-extra/AGENTS.md) — SQL-free procedural worlds (`category/` discourse & reduction generators/oracles and `rust_ast/` typed-hole AST sessions).
 - [`crates/worlds/portia-wsm/AGENTS.md`](crates/worlds/portia-wsm/AGENTS.md) — Sealed weight-space experiments, custody checks, and standalone CLI.
 
 ### Python workers and lab tools

@@ -1,6 +1,6 @@
-# `portia-core` — Agent Map (`crates/portia-core/AGENTS.md`)
+# `portia-core` — Agent Map (`crates/foundation/portia-core/AGENTS.md`)
 
-`portia-core` is the zero-IO foundation crate defining Portia's shared domain vocabulary, `(LayerIndex, VisitIndex)` loop coordinates, `15`-token Parent-Hub `Exo` Special-Token ISA & `tml_v0` wire framing witnesses, provenance keys, BPE boundary healing, indexed-continuation coalgebra primitives, and the generic `RelayMachine<P: WireProtocol>` turn automaton. Every other `portia-*` crate depends on `portia-core`; keep it small, deterministic, `thiserror` v2 typed, and free of database, network, or solver dependencies. See [`../../docs/EXO_ARCHITECTURE_DECISIONS.md`](../../docs/EXO_ARCHITECTURE_DECISIONS.md) (`ADR-01` .. `ADR-15`).
+`portia-core` is the zero-IO foundation crate defining Portia's shared domain vocabulary, `(LayerIndex, VisitIndex)` loop coordinates, `15`-token Parent-Hub `Exo` Special-Token ISA & `tml_v0` wire framing witnesses, provenance keys, BPE boundary healing, indexed-continuation coalgebra primitives, and the generic `RelayMachine<P: WireProtocol>` turn automaton. Every other `portia-*` crate depends on `portia-core`; keep it small, deterministic, `thiserror` v2 typed, and free of database, network, or solver dependencies. See [`../../../docs/EXO_ARCHITECTURE_DECISIONS.md`](../../../docs/EXO_ARCHITECTURE_DECISIONS.md) (`ADR-01` .. `ADR-15`).
 
 ---
 
@@ -36,3 +36,5 @@
 ```bash
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-core && CARGO_BUILD_JOBS=2 cargo clippy -p portia-core --all-targets -- -D warnings"
 ```
+
+`tests/workspace_tier_dag_and_hygiene_suite.rs` checks declared normal dependencies against the five tiers and three runtime roles. Separate `cargo tree` resolutions check solver-free libraries/shells, WSM isolation, and a worlds-free production CLI without unifying their features. The same suite caps Rust/Python source directories at eight files per language.

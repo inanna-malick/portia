@@ -59,7 +59,7 @@ You can playtest any generated floor blind—stepping turn-by-turn without seein
 
 - **[`src/procedural_sql/`](src/procedural_sql/mod.rs)** — Partitioned domain lexicons, `ProceduralSqlWorld`, 3-Act `roguelite_deck` `proptest` combinators, counterfactual calibration builders, and shadow-SQLite `evaluate_node_submission`.
 - **[`src/roguelite_lattice/`](src/roguelite_lattice/mod.rs)** — 7-axis `RogueliteStressVector`, lookalike `IdentifierSwarm` samplers, and multi-axis cliff shrinkers (`find_exact_wipeout_cliff`).
-- [`src/partition.rs`](src/partition.rs) supplies partition and language selection. The [Rust AST crate](../portia-rust-ast/AGENTS.md) owns typed-hole experiments.
+- [`src/partition.rs`](src/partition.rs) supplies partition and language selection. The [Rust AST module](../portia-worlds-extra/src/rust_ast) owns typed-hole experiments.
 
 ```bash
 cargo clippy -p portia-nursery --tests -- -D warnings

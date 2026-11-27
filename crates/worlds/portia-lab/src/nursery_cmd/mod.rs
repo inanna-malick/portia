@@ -233,7 +233,7 @@ pub fn build_rust_sweep_fixtures(partition: WorldPartition, episodes: usize) -> 
 pub use self::oracle_capture::*;
 pub use self::scenario_tree::*;
 use portia_nursery::WorldPartition;
-use portia_rust_ast::spec::{RustDomain, RustFixture, ScenarioLanguage};
+use portia_worlds_extra::rust_ast::spec::{RustDomain, RustFixture, ScenarioLanguage};
 
 pub use portia_wsm::category;
 mod oracle_capture;

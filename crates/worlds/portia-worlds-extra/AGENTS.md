@@ -1,7 +1,7 @@
 # `portia-worlds-extra` — category and Rust AST worlds
 
 This crate owns both implementations. Keep it independent of `portia-nursery`, `portia-sql` and `sqlx` (including test dependencies).
-`portia-nursery::category` and `portia-rust-ast` are compatibility exports, not alternate implementations.
+`portia-nursery::category` re-exports the category world; Rust AST callers use `portia_worlds_extra::rust_ast` directly.
 
 ## Category worlds (`src/category/`)
 

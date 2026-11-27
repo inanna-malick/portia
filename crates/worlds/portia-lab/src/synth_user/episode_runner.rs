@@ -13,7 +13,7 @@ pub struct SynthUserAskExchange {
 /// Complete trajectory & verification receipt emitted by [`run_synth_user_epistemic_episode`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SynthUserEpisodeReceipt<
-    O = portia_rust_ast::rust_driver::RustAstObservation,
+    O = portia_worlds_extra::rust_ast::rust_driver::RustAstObservation,
     C = RustFixture,
 > {
     pub coordinate: C,

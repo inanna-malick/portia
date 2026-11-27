@@ -10,7 +10,7 @@ use portia_runtime::{
     EpisodeConfig, EpisodeMachine, EpisodeYield, RunCompletionState, SessionResetPolicy,
     SessionRunError, SessionSummaryReceipt, StdioQwenWorkerClient,
 };
-use portia_rust_ast::spec::{
+use portia_worlds_extra::rust_ast::spec::{
     CleanroomRustHyloSpec, DialogicCodingAffordance, RustDomain, RustFixture, ScenarioLanguage,
 };
 use portia_sql::session::{strip_markdown_code_fence, DriverObservation};

@@ -18,12 +18,12 @@ use portia_runtime::{
     resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved,
     SessionOutcomeStatus, StdioQwenWorkerClient,
 };
-use portia_rust_ast::offline_sweep::{
+use portia_worlds_extra::rust_ast::offline_sweep::{
     build_oracle_nursery_policy_for_coordinate, run_nursery_batch_sweep,
 };
-use portia_rust_ast::rust_driver::LiveRustAstDailyDriver;
-use portia_rust_ast::spec::RustFixture;
-use portia_rust_ast::RustVerifyIsolation;
+use portia_worlds_extra::rust_ast::rust_driver::LiveRustAstDailyDriver;
+use portia_worlds_extra::rust_ast::spec::RustFixture;
+use portia_worlds_extra::rust_ast::RustVerifyIsolation;
 use serde::{Deserialize, Serialize};
 
 /// Configuration for `RustAstHylo` coordinate sweeps (`--app rust-ast` or the Rust half of `--app all`).

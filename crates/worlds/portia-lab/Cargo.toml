@@ -16,7 +16,7 @@ portia-exo.workspace = true
 portia-exo-lab.workspace = true
 portia-nursery.workspace = true
 portia-runtime.workspace = true
-portia-rust-ast.workspace = true
+portia-worlds-extra.workspace = true
 portia-sql = { workspace = true, features = ["default"] }
 portia-wsm.workspace = true
 proptest.workspace = true

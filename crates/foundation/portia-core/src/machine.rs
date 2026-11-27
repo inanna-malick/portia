@@ -176,7 +176,7 @@ pub enum TurnStepDisposition {
 }
 
 /// Domain-agnostic observation contract implemented by `DriverObservation` (`portia-sql`),
-/// `RustAstObservation` (`portia-rust-ast`), and `ExoToolOutcome` (`portia-exo`).
+/// `RustAstObservation` (`portia_worlds_extra::rust_ast`), and `ExoToolOutcome` (`portia-exo`).
 pub trait EpisodeObservation<P: WireProtocol = QwenChatMlProtocol>:
     Clone + std::fmt::Debug
 {

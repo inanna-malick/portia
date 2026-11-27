@@ -1,26 +1,26 @@
 use crate::{parse_nursery_scale_band, LabCli, LabCommands, DEFAULT_NURSERY_NODE_MAX_TURNS};
 use clap::Parser;
 use portia_core::domain::BiasedScaleBand;
-use portia_rust_ast::rust_driver::{parse_domain_flexible, parse_scenario_language_flexible};
+use portia_worlds_extra::rust_ast::rust_driver::{parse_domain_flexible, parse_scenario_language_flexible};
 use std::path::Path;
 
 #[test]
 fn flexible_skin_lang_and_scale_band_parsers_resolve_canonical_coordinates() {
     assert_eq!(
         parse_domain_flexible("orbital").unwrap(),
-        portia_rust_ast::spec::RustDomain::OrbitalConstellation
+        portia_worlds_extra::rust_ast::spec::RustDomain::OrbitalConstellation
     );
     assert_eq!(
         parse_scenario_language_flexible("ja").unwrap(),
-        portia_rust_ast::spec::ScenarioLanguage::Japanese
+        portia_worlds_extra::rust_ast::spec::ScenarioLanguage::Japanese
     );
     assert_eq!(
         parse_scenario_language_flexible("zh").unwrap(),
-        portia_rust_ast::spec::ScenarioLanguage::Chinese
+        portia_worlds_extra::rust_ast::spec::ScenarioLanguage::Chinese
     );
     assert_eq!(
         parse_scenario_language_flexible("fr").unwrap(),
-        portia_rust_ast::spec::ScenarioLanguage::French
+        portia_worlds_extra::rust_ast::spec::ScenarioLanguage::French
     );
 
     assert_eq!(parse_nursery_scale_band("stratified").unwrap(), None);

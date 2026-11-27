@@ -415,7 +415,7 @@ pub enum NurseryCommandMode {
         failures_jsonl: Option<PathBuf>,
         out_json: Option<PathBuf>,
         out_md: Option<PathBuf>,
-        rust_isolation: portia_rust_ast::RustVerifyIsolation,
+        rust_isolation: portia_worlds_extra::rust_ast::RustVerifyIsolation,
     },
 }
 
@@ -686,9 +686,9 @@ impl NurseryCommandMode {
             out_json,
             out_md,
             rust_isolation: if rust_sandbox_docker {
-                portia_rust_ast::RustVerifyIsolation::DockerSandboxedExec
+                portia_worlds_extra::rust_ast::RustVerifyIsolation::DockerSandboxedExec
             } else {
-                portia_rust_ast::RustVerifyIsolation::CompileOnlyMetadata
+                portia_worlds_extra::rust_ast::RustVerifyIsolation::CompileOnlyMetadata
             },
         })
     }

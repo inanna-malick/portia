@@ -5,7 +5,7 @@ pub(super) use crate::synth_user::{ChatCompletionRequest, ChatCompletionTranspor
 pub(super) use portia_core::LayerIndex;
 pub(super) use portia_core::Mode;
 pub(super) use portia_runtime::StdioQwenWorkerClient;
-pub(super) use portia_rust_ast::offline_sweep::*;
+pub(super) use portia_worlds_extra::rust_ast::offline_sweep::*;
 
 pub(crate) mod bank_distribution;
 mod live_clarification;

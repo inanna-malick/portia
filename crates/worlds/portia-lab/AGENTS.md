@@ -3,6 +3,7 @@
 `src/main.rs` parses `LabCli`. `src/lab_cli/mod.rs` owns the unified command surface and delegates WSM, flight, gym and trace execution to the domain libraries. Preserve existing flags, defaults and `src/lib.rs` public re-exports.
 
 - `portia-lab wsm`: see `../portia-wsm/AGENTS.md`. `nursery_cmd::category` re-exports its stream engine; do not create another implementation here.
+- Rust AST sessions and fixtures come directly from `portia_worlds_extra::rust_ast`; see the [worlds module map](../portia-worlds-extra/AGENTS.md).
 - `portia-lab {flight,gym,trace}`: see `../portia-exo-lab/AGENTS.md`. It also owns the shared worker runtime and pooling code.
 - `src/nursery_cmd/scenario_tree/`: procedural SQL bank I/O, BFS scheduling, shadow-database grading, world/lineage snapshots, playtests and regrading. Extend the existing generator, not fixed prompt lists.
 - `src/nursery_cmd/oracle_capture/`: on-policy, calibration-only activation harvests and positional slot obligations.

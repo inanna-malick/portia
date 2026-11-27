@@ -4,7 +4,7 @@
 use super::*;
 use portia_core::domain::BiasedScaleBand;
 use portia_core::EpistemicRuleTag;
-use portia_rust_ast::spec::RustAstFailure;
+use portia_worlds_extra::rust_ast::spec::RustAstFailure;
 use proptest::prelude::*;
 
 #[test]
