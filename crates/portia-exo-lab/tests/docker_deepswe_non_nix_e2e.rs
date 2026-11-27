@@ -31,10 +31,10 @@ use portia_exo::{
     LineSpanSpec, NonEmptyVec, OwnedPathSet, ReadRequest, RespondRequest, SingleFileEdit,
     SubtaskSpec, WorkspaceRelPath, WorktreePosture,
 };
-use portia_lab::lab_cli::trace_cli::{
+use portia_exo_lab::lab_cli::trace_cli::{
     render_trace_subcommand, TraceSubcommand, MAX_TRACE_CLI_TOKENS,
 };
-use portia_lab::{
+use portia_exo_lab::{
     ensure_cached_verifier_image, preflight_gym_containers, restore_jj_replay_archive,
     run_single_gym_task_with_worker, stage_static_exo_bins_dir, verify_exo_static_bins_dir,
     verify_static_elf_binary, DeepSweTaskSpec, GymRunConfig, GymSuiteFilter, GymTraceDeck,

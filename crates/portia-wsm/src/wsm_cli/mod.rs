@@ -76,6 +76,7 @@ pub enum WsmSubcommand {
         register_mux_json: Option<PathBuf>,
     },
     /// Run the continuation-only, recipe-aware `0.6B` onset-cue falsifier (`StockFree | ValidActionOnset | NeutralCue` + `64` tok).
+    #[command(alias = "cue")]
     CueFalsifier {
         #[arg(long, default_value = "Qwen/Qwen3-0.6B")]
         model: String,

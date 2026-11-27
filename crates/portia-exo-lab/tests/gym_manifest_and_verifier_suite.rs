@@ -18,8 +18,9 @@ use portia_exo::{
     ActorId, CommitRequest, ExoEpistemicState, ExoRoleStance, NonEmptyVec, TurnId, WorkspaceLease,
     WorktreePosture,
 };
-use portia_lab::{
-    build_gym_forensic_packet, build_gym_run_config_from_cli, cleanup_episode_kv_slots,
+use portia_lab::{build_gym_run_config_from_cli, LabCli};
+use portia_exo_lab::{
+    build_gym_forensic_packet, cleanup_episode_kv_slots,
     compute_dev_split_sha256, compute_tests_dir_sha16, episodes_jsonl_path_for_out_json,
     execute_fault_isolated_gym_tasks, extract_ctrf_failed_tests, import_deepswe_manifest,
     is_turn_kv_slot_live_for_mining, load_gym_manifest_json, load_resumable_completed_episodes,
@@ -29,8 +30,7 @@ use portia_lab::{
     stage_static_exo_bins_dir, verify_exo_static_bins_dir, verify_static_elf_binary,
     DeepSweTaskManifest, DeepSweTaskSpec, FinalizedPatchReceipt, GymEpisodeFinalizer,
     GymEpisodeLedgerRecord, GymError, GymManifestError, GymRunConfig, GymSuiteFilter,
-    GymSweepReport, GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, LabCli,
-    canary_5_task_ids, DEEPSWE_MANIFEST_SCHEMA_VERSION, DEFAULT_GYM_MAX_TURNS,
+    GymSweepReport, GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, canary_5_task_ids, DEEPSWE_MANIFEST_SCHEMA_VERSION, DEFAULT_GYM_MAX_TURNS,
     frozen_deepswe_dev30_sha256, REQUIRED_EXO_STATIC_BINS,
 };
 use proptest::prelude::*;
@@ -44,7 +44,7 @@ fn write_synthetic_deepswe_tree(
     agent_network_mode: &str,
     workdir_override: Option<&str>,
 ) {
-    let dev = portia_lab::canonical_deepswe_113_vault().dev_task_ids;
+    let dev = portia_exo_lab::canonical_deepswe_113_vault().dev_task_ids;
     let splits = serde_json::json!({
         "benchmark": "deepswe-v1.1",
         "seed": 42,
@@ -231,7 +231,7 @@ fn ctrf_json_extracts_failed_and_skipped_tests_accurately() {
 
 #[test]
 fn deepswe_manifest_importer_verifies_frozen_sha256_contracts_and_canary5_filter() {
-    let ids_vec: Vec<String> = portia_lab::canonical_deepswe_113_vault().dev_task_ids;
+    let ids_vec: Vec<String> = portia_exo_lab::canonical_deepswe_113_vault().dev_task_ids;
     assert_eq!(compute_dev_split_sha256(&ids_vec), frozen_deepswe_dev30_sha256());
     assert_eq!(frozen_deepswe_dev30_sha256(), "02bbdc756141b29f1f2e86cbd8aa86b8e67bdda47f258c28f7a63e6b25641497");
 
@@ -1228,7 +1228,7 @@ fn task_spec_split_separates_agent_visible_spec_from_held_out_verifier_spec() {
 #[tokio::test]
 async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_warning_and_sweep_lease_hold()
 {
-    use portia_lab::{
+    use portia_exo_lab::{
         canonical_deepswe_113_vault, extract_repo_slug, run_separate_verifier_container_with_tasks_dir,
         SweepLeaseId, all_deepswe_113_task_ids,
     };
@@ -1278,7 +1278,7 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
         .iter()
         .all(|t| vault.dev_task_ids.contains(&t.task_id)));
 
-    let imported_113 = portia_lab::gym_cmd::manifest::import_deepswe_manifest_with_vault_guard(
+    let imported_113 = portia_exo_lab::gym_cmd::manifest::import_deepswe_manifest_with_vault_guard(
         &full_113_dir,
         None,
         true,
@@ -1513,9 +1513,9 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
     // 6e. [witness R-6]: All 3 agent container launch sites mount `/tests:ro`, `/solution:ro`, and `/logs:ro`:
     let lab_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for rel in [
-        "gym_cmd/mod.rs",
+        "gym_cmd/execution/task.rs",
         "lab_cli/flight_cli.rs",
-        "flight_cmd/actions.rs",
+        "flight_cmd/actions/fork.rs",
     ] {
         let src_txt = std::fs::read_to_string(lab_src.join(rel)).expect("read launch source");
         for req_mount in [
@@ -1533,9 +1533,9 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
 
 #[test]
 fn b9_bullet1_import_seals_blind83_before_opening_files_and_enforces_named_suite_completeness() {
-    use portia_lab::gym_cmd::manifest::import_deepswe_manifest_with_vault_guard;
-    use portia_lab::lab_cli::gym_cli::extract_attempt_id_from_error_text;
-    use portia_lab::{
+    use portia_exo_lab::gym_cmd::manifest::import_deepswe_manifest_with_vault_guard;
+    use portia_exo_lab::lab_cli::gym_cli::extract_attempt_id_from_error_text;
+    use portia_exo_lab::{
         all_deepswe_113_task_ids, assemble_gym_sweep_report, canonical_deepswe_113_vault,
         execute_gym_command_mode, GymCommandMode,
     };
@@ -1800,11 +1800,11 @@ fn b9_bullet1_import_seals_blind83_before_opening_files_and_enforces_named_suite
 async fn b9_bullet4_and_b12_verifier_digest_base_image_tag_missing_patch_and_ledger_attempt_uuid_hold()
 {
     use anyhow::anyhow;
-    use portia_lab::gym_cmd::manifest::{
+    use portia_exo_lab::gym_cmd::manifest::{
         format_cached_verifier_image_tag, parse_synthesized_verifier_image_digests,
     };
-    use portia_lab::gym_cmd::verifier::verifier_image_cache_tag_for_tests_dir;
-    use portia_lab::run_separate_verifier_container_with_tasks_dir;
+    use portia_exo_lab::gym_cmd::verifier::verifier_image_cache_tag_for_tests_dir;
+    use portia_exo_lab::run_separate_verifier_container_with_tasks_dir;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let tid = "bandit-incremental-cache-control";
@@ -2036,7 +2036,7 @@ proptest! {
         img_b in "[a-z0-9./:-]{4,48}",
         sha16 in "[0-9a-f]{16}",
     ) {
-        use portia_lab::gym_cmd::manifest::{
+        use portia_exo_lab::gym_cmd::manifest::{
             format_cached_verifier_image_tag, parse_synthesized_verifier_image_digests,
         };
 

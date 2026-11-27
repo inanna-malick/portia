@@ -30,7 +30,7 @@ use portia_exo::{
     NonEmptyVec, ReadRequest, RespondRequest, SingleFileEdit, TurnId, WorkspaceLease,
     WorkspaceRelPath, WorktreePosture,
 };
-use portia_lab::{
+use portia_exo_lab::{
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
     bisect_jj_milestones, build_deflation_wire_spec_safetensors, canonical_deepswe_113_vault,
     compute_k_div_first_diff, extract_jj_milestones_from_turns, extract_repo_slug,
@@ -451,7 +451,7 @@ fn canonical_deepswe_113_vault_enforces_repo_disjointness_5_folds_and_blind_83_g
 
     let vault = canonical_deepswe_113_vault();
     let ids: Vec<_> = all_deepswe_113_task_ids().map(str::to_owned).collect();
-    assert_eq!(vault, partition_tasks_leave_repo_out(&ids, 30, portia_lab::DEFAULT_VAULT_SPLIT_SEED));
+    assert_eq!(vault, partition_tasks_leave_repo_out(&ids, 30, portia_exo_lab::DEFAULT_VAULT_SPLIT_SEED));
     assert_eq!(vault.dev_task_ids.len(), 30);
     assert_eq!(vault.blind_vault_task_ids.len(), 83);
     assert!(vault.has_zero_repo_leakage());
@@ -1263,7 +1263,7 @@ fn ad_hoc_bash_and_python_checks_do_not_verify_sibling_diffs() {
         timeout_ms: None,
     });
     assert!(
-        !portia_lab::is_verified_nonempty_diff_sibling_outcome(
+        !portia_exo_lab::is_verified_nonempty_diff_sibling_outcome(
             &dirty_unverified,
             Some(&ls_call),
             Some(&bash_ok),
@@ -1276,7 +1276,7 @@ fn ad_hoc_bash_and_python_checks_do_not_verify_sibling_diffs() {
         timeout_ms: None,
     });
     assert!(
-        !portia_lab::is_verified_nonempty_diff_sibling_outcome(
+        !portia_exo_lab::is_verified_nonempty_diff_sibling_outcome(
             &dirty_unverified,
             Some(&print_call),
             Some(&py_ok),
@@ -1290,7 +1290,7 @@ fn ad_hoc_bash_and_python_checks_do_not_verify_sibling_diffs() {
         timeout_ms: None,
     });
     assert!(
-        !portia_lab::is_verified_nonempty_diff_sibling_outcome(
+        !portia_exo_lab::is_verified_nonempty_diff_sibling_outcome(
             &dirty_unverified,
             Some(&pytest_call),
             Some(&bash_ok),
@@ -1303,7 +1303,7 @@ fn ad_hoc_bash_and_python_checks_do_not_verify_sibling_diffs() {
         timeout_ms: None,
     });
     assert!(
-        !portia_lab::is_verified_nonempty_diff_sibling_outcome(
+        !portia_exo_lab::is_verified_nonempty_diff_sibling_outcome(
             &dirty_unverified,
             Some(&py_assert_call),
             Some(&py_ok),
@@ -1570,7 +1570,7 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
 
     // A pre-publication failure at the destination must leave a recoverable staged capture.
     let recovery = tmp.path().join("recovery");
-    let staged = portia_lab::episode_staging_bundle_dir(&recovery, "retained");
+    let staged = portia_exo_lab::episode_staging_bundle_dir(&recovery, "retained");
     std::fs::create_dir_all(&staged).unwrap();
     std::fs::copy(
         shared_bundle_dir.join("states.safetensors"),
@@ -1580,7 +1580,7 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
     std::fs::write(&bad_root, b"not a directory").unwrap();
     let mut local_turns = receipt_b.turn_records.clone();
     let mut publish = |root: &Path| {
-        portia_lab::finalize_and_merge_staged_episode_d1_bundle(
+        portia_exo_lab::finalize_and_merge_staged_episode_d1_bundle(
             &staged, root, "retained", "task-b",
             portia_core::exo::D1ExperimentArm::Stock, &[], &mut local_turns, Some(false),
         )
@@ -1630,7 +1630,7 @@ async fn p0_1_and_p0_2_sibling_mining_sha_reprefill_fallback_and_fresh_vault_sin
         compute_token_tape_prefix_sha256, ActorScheduler, ActorSchedulerConfig,
         DisposableSandboxDir, GuestExecPort,
     };
-    use portia_lab::append_mined_siblings_to_phenomenon_vault;
+    use portia_exo_lab::append_mined_siblings_to_phenomenon_vault;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws = tmp.path().join("ws_p0");
@@ -1904,10 +1904,10 @@ async fn p0_1_and_p0_2_sibling_mining_sha_reprefill_fallback_and_fresh_vault_sin
 fn b12_trace_bisect_keys_sqlite_jsonl_and_archives_by_attempt_id_and_rejects_ambiguous_bare_task_id()
 {
     use clap::Parser;
-    use portia_lab::{
+    use portia_lab::{LabCli, LabCommands};
+    use portia_exo_lab::{
         archive_local_jj_replay, build_gym_forensic_packet, render_trace_subcommand,
-        FinalizedPatchReceipt, GymEpisodeLedgerRecord, LabCli, LabCommands,
-    };
+        FinalizedPatchReceipt, GymEpisodeLedgerRecord, };
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let shared_tid = "bandit-incremental-cache-control";
@@ -2259,7 +2259,7 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
         ExoWireAttnSpanRow, ExoWireExpertFireRow,
     };
     use portia_exo::scheduler::ExoTurnAnchorTelemetry;
-    use portia_lab::{
+    use portia_exo_lab::{
         append_mined_siblings_to_phenomenon_vault, episode_staging_bundle_dir,
         finalize_and_merge_staged_episode_d1_bundle, load_turn_records_from_jsonl_file,
         ExoEpisodeRow, GymTraceDeck, MinedSiblingRollout, SiblingMiningReceipt,
@@ -2551,7 +2551,7 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
     // across distinct `k_div` positions:
     let mut cap_map = BTreeMap::new();
     cap_map.insert(
-        portia_lab::visit41_site_coord(),
+        portia_exo_lab::visit41_site_coord(),
         CapturedLayerState {
             pre_mlp: vec![0.5; 8],
             residual: Some(vec![-0.5; 8]),

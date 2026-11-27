@@ -18,7 +18,8 @@ use portia_exo::{
     BashRequest, BytePlusOneBpeEncoder, ContextNode, EditRequest, InProcessGuestPort, JjSandbox,
     NonEmptyVec, PlainBpeEncoder, RespondRequest, SingleFileEdit, WorkspaceLease, WorkspaceRelPath,
 };
-use portia_lab::{
+use portia_lab::{LabCli, LabCommands};
+use portia_exo_lab::{
     deflate_flight_at_turn_or_bisect, fork_flight_branch_at_turn, parse_verifier_reward_strict,
     persist_deflation_basis_safetensors, render_flight_ekg, render_flight_status_card,
     render_flight_turn_zoom_card, reset_local_git_workspace_to_base_rev,
@@ -26,7 +27,7 @@ use portia_lab::{
     stop_flight_session, visit41_site_coord, xray_flight_at_turn, DeepSweTaskManifest,
     DeepSweTaskSpec, FlightPauseReason, FlightSession, FlightSubcommand, FlightTargetSpec,
     GymEpisodeFinalizer, GymPatchEvalArmSpec, GymPatchEvalSpec, GymRunConfig, GymSuiteFilter,
-    GymVerifierVerdict, LabCli, LabCommands, DEEPSWE_MANIFEST_SCHEMA_VERSION,
+    GymVerifierVerdict, DEEPSWE_MANIFEST_SCHEMA_VERSION,
     frozen_deepswe_dev30_sha256, MAX_FLIGHT_CARD_TOKENS,
 };
 use portia_runtime::{
@@ -713,7 +714,7 @@ impl WorkerTransport for SurgicalMockWorker {
                         .iter()
                         .flat_map(|s| s.token_ids.iter().copied())
                         .collect();
-                    if let Some(kd) = portia_lab::compute_k_div_first_diff(&base_tokens, &sib_toks)
+                    if let Some(kd) = portia_exo_lab::compute_k_div_first_diff(&base_tokens, &sib_toks)
                     {
                         if kd < base_tokens.len() && kd < sib_toks.len() {
                             needed_base_offsets.insert(kd);
@@ -1287,7 +1288,7 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
         let mut legacy = packet.clone();
         legacy.as_object_mut().unwrap().remove("episode_replay_tapes");
         legacy[legacy_field] = serde_json::to_value(tape).unwrap();
-        let normalized: portia_lab::GymEpisodeForensicPacket = serde_json::from_value(legacy).unwrap();
+        let normalized: portia_exo_lab::GymEpisodeForensicPacket = serde_json::from_value(legacy).unwrap();
         assert_eq!(normalized.root_tape(), Some(tape));
         assert!(serde_json::to_value(normalized).unwrap().get("episode_replay_tapes").is_some());
     }
@@ -1506,11 +1507,11 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
         std::fs::write(&arm_replay, format!("replay-{arm_name}")).expect("write arm replay");
 
         let is_patch = arm_name == "patch-custom-stem";
-        let pkt = portia_lab::build_gym_forensic_packet(
+        let pkt = portia_exo_lab::build_gym_forensic_packet(
             "bandit-incremental-cache-control",
             3,
             portia_exo::ExoEpistemicState::default(),
-            portia_lab::FinalizedPatchReceipt {
+            portia_exo_lab::FinalizedPatchReceipt {
                 task_id: "bandit-incremental-cache-control".to_string(),
                 container_id: "cid-1".to_string(),
                 patch_path: arm_patch,
@@ -1520,7 +1521,7 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
                 jj_replay_archive_path: Some(arm_replay),
                 jj_replay_archive_warning: None,
             },
-            Some(portia_lab::GymVerifierReceipt {
+            Some(portia_exo_lab::GymVerifierReceipt {
                 task_id: "bandit-incremental-cache-control".to_string(),
                 verdict: if is_patch {
                     GymVerifierVerdict::Passed
@@ -1535,7 +1536,7 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
             }),
             None,
         );
-        let ledger_rec = portia_lab::GymEpisodeLedgerRecord::Completed {
+        let ledger_rec = portia_exo_lab::GymEpisodeLedgerRecord::Completed {
             task_id: "bandit-incremental-cache-control".to_string(),
             episode: Box::new(pkt),
         };
@@ -1574,7 +1575,7 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
     let mut distinct_sqlite = std::collections::BTreeSet::new();
     let mut distinct_failures = std::collections::BTreeSet::new();
     for arm_spec in &spec.arms {
-        let arm_cfg = portia_lab::derive_patch_eval_arm_config(
+        let arm_cfg = portia_exo_lab::derive_patch_eval_arm_config(
             &base_cfg,
             arm_spec,
             "thinkingmachines/Inkling-2-Mini",
@@ -1622,7 +1623,7 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
         ExoRoleStance, ExpertIndex, LayerIndex, ProcessExitState, TokenId, TokenOffset,
         VisitStepIndex, WorkspaceMutationState,
     };
-    use portia_lab::{render_trace_subcommand, restore_jj_replay_archive, TraceSubcommand};
+    use portia_exo_lab::{render_trace_subcommand, restore_jj_replay_archive, TraceSubcommand};
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let rust_bdir = tmp.path().join("rust_bundle");
@@ -2303,7 +2304,7 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
     .expect("fork cold-child");
 
     // 2. Warm non-destructive `resume_root_episode_slice` (`warm_kv_already_live = true`) with `--directive`:
-    let mut persisted = portia_lab::FlightSessionState::load(&run_dir).expect("reload r1");
+    let mut persisted = portia_exo_lab::FlightSessionState::load(&run_dir).expect("reload r1");
     persisted.pending_operator_directive =
         Some("Now respond with a concise summary of the change.".to_string());
     let reset_events_before = worker
@@ -2389,9 +2390,9 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
 
     // 3. Cold `resume_root_episode_slice` (`warm_kv_already_live = false`) on forked child session:
     let mut cold_child =
-        portia_lab::FlightSessionState::load(&fork_rec.branch_run_dir).expect("load cold-child");
+        portia_exo_lab::FlightSessionState::load(&fork_rec.branch_run_dir).expect("load cold-child");
     assert_eq!(cold_child.turn_records.len(), 1);
-    let portia_lab::FlightTargetSpec::LocalWorkspace {
+    let portia_exo_lab::FlightTargetSpec::LocalWorkspace {
         workspace_root: ref child_ws,
         ..
     } = cold_child.target
@@ -2549,7 +2550,8 @@ async fn disposable_flight_clone_measured_opcode_logits_fork_pause_resume_and_ca
         DisposableSandboxDir, FlightWorkspaceSource, ForkBootMode, ForkRequest,
         OwnedPathSet, SubtaskSpec, EXO_SANDBOX_SENTINEL_FILENAME,
     };
-    use portia_lab::{FlightSubcommand, LabCli, LabCommands};
+    use portia_lab::{LabCli, LabCommands};
+    use portia_exo_lab::{FlightSubcommand, };
 
     // 1. Verify `portia-lab flight start` defaults `unseal_blind_83 = false` and accepts `--unseal-blind-83`:
     let parsed_default = LabCli::try_parse_from([
@@ -2797,7 +2799,7 @@ async fn disposable_flight_clone_measured_opcode_logits_fork_pause_resume_and_ca
 
     // Reload `FlightSessionState` from disk while child actor `impl/worker1` is active, inject
     // `--directive`, resume via `resume_persisted_tree`, and run to completion + `stop --verify`!
-    let mut reloaded = portia_lab::FlightSessionState::load(&run_dir).expect("reload f-multi");
+    let mut reloaded = portia_exo_lab::FlightSessionState::load(&run_dir).expect("reload f-multi");
     reloaded.pending_operator_directive =
         Some("Ensure verification runs cleanly after child merge.".to_string());
     let reattached_sb = JjSandbox::init_or_attach(
@@ -3069,7 +3071,7 @@ async fn flight_start_and_fork_over_linked_git_worktree_preserve_host_worktree_i
         .await
         .expect_err("occupied branch directory");
         assert!(
-            matches!(err, portia_lab::GymError::Io(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists)
+            matches!(err, portia_exo_lab::GymError::Io(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists)
         );
     }
     assert_eq!(worker.slot_events, slot_events);
@@ -3117,7 +3119,7 @@ async fn flight_start_and_fork_over_linked_git_worktree_preserve_host_worktree_i
 async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval_binding_and_patched_xray()
 {
     use portia_exo::flatten_token_tape;
-    use portia_lab::flight_cmd::PATCH_EVAL_ARM_BINDING_FILENAME;
+    use portia_exo_lab::flight_cmd::PATCH_EVAL_ARM_BINDING_FILENAME;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws = tmp.path().join("b7_repo");
@@ -3299,7 +3301,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         .iter()
         .filter(|e| *e == &format!("reset:{root_slot}"))
         .count();
-    let mut persisted = portia_lab::FlightSessionState::load(&run_dir).unwrap();
+    let mut persisted = portia_exo_lab::FlightSessionState::load(&run_dir).unwrap();
     persisted.pending_operator_directive = Some("Apply directive exactly once.".to_string());
     let attach_sb = JjSandbox::init_or_attach(
         InProcessGuestPort::new(portia_exo::DisposableSandboxDir::open_existing(&ws).unwrap()),
@@ -3367,7 +3369,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         resume: true,
         ..GymRunConfig::default()
     };
-    let stock_derived = portia_lab::derive_patch_eval_arm_config(
+    let stock_derived = portia_exo_lab::derive_patch_eval_arm_config(
         &base_gym_cfg,
         &GymPatchEvalArmSpec {
             name: "stock".to_string(),
@@ -3385,7 +3387,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         "B9: omitted stock cartridge MUST resolve to explicit `\"none\"` (`UnpatchedBase`), not `AutoDefaultForModel`!"
     );
     assert!(
-        portia_lab::derive_patch_eval_arm_config(
+        portia_exo_lab::derive_patch_eval_arm_config(
             &base_gym_cfg,
             &GymPatchEvalArmSpec {
                 name: "bad-stock".to_string(),
@@ -3400,7 +3402,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         "B9: stock arm with explicit file cartridge must fail closed"
     );
     assert!(
-        portia_lab::derive_patch_eval_arm_config(
+        portia_exo_lab::derive_patch_eval_arm_config(
             &base_gym_cfg,
             &GymPatchEvalArmSpec {
                 name: "bad-patch".to_string(),
@@ -3464,11 +3466,11 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
     for arm_name in ["stock", "patch"] {
         let arm_dir = tmp.path().join("ab_out/arms").join(arm_name);
         std::fs::create_dir_all(&arm_dir).unwrap();
-        let pkt = portia_lab::build_gym_forensic_packet(
+        let pkt = portia_exo_lab::build_gym_forensic_packet(
             "bandit-incremental-cache-control",
             1,
             portia_exo::ExoEpistemicState::default(),
-            portia_lab::FinalizedPatchReceipt {
+            portia_exo_lab::FinalizedPatchReceipt {
                 task_id: "bandit-incremental-cache-control".to_string(),
                 container_id: "c".to_string(),
                 patch_path: arm_dir.join("model.patch"),
@@ -3478,7 +3480,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
                 jj_replay_archive_path: None,
                 jj_replay_archive_warning: None,
             },
-            Some(portia_lab::GymVerifierReceipt {
+            Some(portia_exo_lab::GymVerifierReceipt {
                 task_id: "bandit-incremental-cache-control".to_string(),
                 verdict: GymVerifierVerdict::Passed,
                 reward: 1.0,
@@ -3489,7 +3491,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
             }),
             None,
         );
-        let rec = portia_lab::GymEpisodeLedgerRecord::Completed {
+        let rec = portia_exo_lab::GymEpisodeLedgerRecord::Completed {
             task_id: "bandit-incremental-cache-control".to_string(),
             episode: Box::new(pkt),
         };
