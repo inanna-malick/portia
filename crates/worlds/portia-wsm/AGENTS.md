@@ -2,6 +2,7 @@
 
 `portia-wsm <command>` and `portia-lab wsm <command>` use the same `WsmSubcommand` and executor. Keep the standalone dependency tree free of SQL worlds, sqlx, Exo, sandbox, gix and jj-lib (including test dependencies).
 
+- `wsm_cli/harvest_runner/{root_rows,twin_fallback}.rs` collect same-world and fallback supervision. In `wsm_cmd/`, `bf16_gate/manifest_and_sidecar/{sidecar_logits,static_export}.rs` verify logits and exports; `custody_runner/bbh/{completion,verdicts}.rs` and `topic_fence/judgment.rs` score custody rows.
 - `src/wsm_cli/`: argument definitions, epoch worker, fit-bank export, cue falsifier, harvest, tensor-VM compilation and custody dispatch.
 - `src/category/`: independent discourse/reduction renderers and `stream_epochs/` (driver, records, resume storage and anchor replay). Domain types come from `portia-worlds-extra`.
 - `src/wsm_cmd/bf16_gate/`, `cue_falsifier.rs`, `register_mux.rs`: physical/live-worker gates, paired onset evidence and branchless bank routing.

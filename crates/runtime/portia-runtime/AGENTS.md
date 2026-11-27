@@ -6,6 +6,7 @@
 
 ## Module Map (`<= 8` `.rs` Files per Directory)
 
+- `episode/coalgebra/{turn_boundary,continuations}.rs` contain only pure transitions; I/O stays in drivers. `stdio_client/protocol/transport.rs` defines transport outcomes and operations, separate from serde wire messages.
 - Runtime depends on `portia-arch` for validated manifests, model identity, Visit-41 hydration and D1 slab I/O. Do not add a compiler dependency.
 - HTTP: `http_client/mod.rs` owns handles and leases; `rpc.rs` drives requests, `http_policy.rs` shares retries/cancellation with `cas_blobs.rs`, `handshake.rs` checks mounts, `d1_states.rs` reconciles slabs, and `transport/` implements the worker operations.
 

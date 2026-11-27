@@ -2,6 +2,7 @@
 
 Transactional jj/git workspaces and guest execution. Depend on `portia-core` for shared VCS identifiers and patch evidence, never on the Exo VM or its scheduler.
 
+- `guest_exec/dispatch.rs` shares operation dispatch across stdio and in-process ports; `standalone_vcs/materialize/{git_store,copy_tree}.rs` isolate Git storage from validated tree copying.
 - `src/types.rs`: validated actor IDs and paths, workspace leases, and operation requests.
 - `src/error.rs`: recoverable `GuestToolError` on the wire; `SandboxError` for transport, storage and invariant failures. The caller decides how to present either.
 - `src/sandbox/guest_protocol.rs`, `guest_wire.rs`, `guest_client.rs`: typed operations, bounded length-prefixed frames, and cancellable local/container subprocess transport.

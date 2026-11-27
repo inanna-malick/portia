@@ -2,6 +2,7 @@
 
 This library implements the `gym`, `flight` and `trace` commands exposed by `portia-lab`. Keep top-level CLI parsing and nursery dispatch in `portia-lab`. Read `docs/EXO_ARCHITECTURE_DECISIONS.md` before changing VM or episode behavior.
 
+- `lab_cli/flight_cli/{command,dispatch}.rs` define and dispatch flight subcommands; worker connection, container launch and slice resumption remain in `flight_cli.rs`.
 - `src/gym_cmd/`: manifests, frozen vault partitions, finalization, forensics and separate verifier containers. Do not expose held-out verifier assets to the agent.
 - `gym_cmd/execution/`: static tool validation/staging, actor episodes, task/container lifecycle and parallel sweeps.
 - `gym_cmd/trace_deck/`: SQLite episode store, first-unforced loci, sibling receipts/mining, D1 bundles and phenomenon vault publication.
