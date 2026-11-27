@@ -1,0 +1,318 @@
+"""Block-4 coda replay and chunked top-k projection."""
+from __future__ import annotations
+
+from typing import Any
+
+from .. import visit48_capture as _pkg
+from .measurements import _req_cpu
+
+
+def _chunked_softcapped_topk_logits(
+    normed_h_seq: Any,
+    lm_w_t: Any,
+    *,
+    k_coda: int,
+    softcap_val: float,
+    chunk_tokens: int = _pkg.CODA_LOGIT_CHUNK_TOKENS,
+) -> tuple[Any, Any]:
+    """Project `[T, D]` normed states through `lm_w_t` in `< 50 MB` token chunks (`chunk_tokens = 16`)."""
+    import torch
+
+    total_toks = int(normed_h_seq.shape[0])
+    vals_chunks: list[torch.Tensor] = []
+    ids_chunks: list[torch.Tensor] = []
+    step = max(1, int(chunk_tokens))
+    for start in range(0, total_toks, step):
+        end = min(total_toks, start + step)
+        raw_chunk = torch.matmul(normed_h_seq[start:end], lm_w_t)
+        raw_vals, raw_i64 = torch.topk(raw_chunk, k=k_coda, dim=-1)
+        capped_vals = torch.tanh(raw_vals / softcap_val) * softcap_val
+        vals_chunks.append(capped_vals.detach().cpu().to(torch.float32))
+        ids_chunks.append(raw_i64.detach().cpu().to(torch.int32))
+    return torch.cat(vals_chunks, dim=0), torch.cat(ids_chunks, dim=0)
+
+
+def _run_coda_block4_from_visit(
+    engine: Any,
+    v_step: int,
+    h_seq: Any,
+    b_seq: Any,
+    *,
+    base_cache: Any,
+    stage_source_cache: Any | None = None,
+    span_slices: list[tuple[int, int, str]],
+    sidecar_bank: Any = None,
+) -> Any:
+    """Run remaining Coda Block 4 (`layers[start..24] + final_input + norm`) for Goodfire `Coda-Lens`."""
+    import torch
+    from transformers.masking_utils import (
+        create_causal_mask,
+        create_recurrent_attention_mask,
+        create_sliding_window_causal_mask,
+    )
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
+
+    from ..kv_snapshots import enforce_no_record_past
+
+    backbone = _pkg.unwrap_inkling_text_backbone(engine.model)
+    tm = backbone.text_model
+    cfg = backbone.text_config
+    topology = engine.topology
+    dtype = next(tm.parameters()).dtype
+    loop_end = int(cfg.loop_layer_index_end)
+    n_layers = int(cfg.num_hidden_layers)
+    coda_first_visit = topology.total_visit_steps - (n_layers - loop_end)
+    eff_sb = sidecar_bank if sidecar_bank is not None else engine.sidecar_bank
+
+    if v_step >= topology.total_visit_steps - 1:
+        final_h = tm.final_input(b_seq, h_seq)[0]
+        return tm.norm(final_h).float()
+
+    if v_step < coda_first_visit:
+        start_layer = loop_end
+        src_cache = base_cache
+    else:
+        coda_offset = v_step - coda_first_visit
+        start_layer = loop_end + coda_offset + 1
+        src_cache = stage_source_cache if stage_source_cache is not None else base_cache
+
+    mutable_coda_indices = [
+        _pkg.visit_to_cache_idx(coda_first_visit + (l_idx - loop_end), topology)
+        for l_idx in range(start_layer, n_layers)
+    ]
+    coda_cache = _pkg._clone_cache_for_indices(src_cache, mutable_coda_indices)
+    enforce_no_record_past(coda_cache)
+
+    s_len = int(h_seq.shape[1])
+    past_seen = int(base_cache.get_seq_length())
+    pos_ids = (torch.arange(s_len, device=h_seq.device, dtype=torch.long) + past_seen).unsqueeze(0)
+    mask_kwargs = {
+        "config": cfg,
+        "inputs_embeds": h_seq,
+        "attention_mask": None,
+        "cache": base_cache,
+        "position_ids": pos_ids,
+    }
+    causal_masks = {
+        "full_attention": create_causal_mask(**mask_kwargs),
+        "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+        "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+    }
+    rel_dists = {
+        "full_attention": get_relative_distance(h_seq, base_cache, is_sliding=False),
+        "sliding_attention": get_relative_distance(h_seq, base_cache, is_sliding=True),
+    }
+
+    cur_h = h_seq.to(dtype)
+    cur_b = b_seq
+    has_any_sc = any(eff_sb.has_active_sidecar(bk) for _, _, bk in span_slices)
+
+    def _coda_sidecar_hook(
+        v_idx: int,
+        _l_idx: int,
+        post_mlp_base: Any,
+        z_pre: Any,
+    ) -> Any:
+        if not has_any_sc:
+            return post_mlp_base
+        patched = post_mlp_base.clone()
+        for sl_lo, sl_hi, bk in span_slices:
+            if sl_hi > sl_lo:
+                patched[:, sl_lo:sl_hi, :] = eff_sb.apply_visit_step(
+                    bk,
+                    v_idx,
+                    post_mlp_base[:, sl_lo:sl_hi, :],
+                    pre_mlp_input=z_pre[:, sl_lo:sl_hi, :],
+                )
+        return patched
+
+    for layer_idx in range(start_layer, n_layers):
+        coda_v = coda_first_visit + (layer_idx - loop_end)
+        lyr = tm.layers[layer_idx]
+        c_idx = _pkg.visit_to_cache_idx(coda_v, topology)
+        c_offset = c_idx - layer_idx
+        attn_type = lyr.attention_type
+        v_ctx = _pkg.VisitCallContext(
+            visit_idx=coda_v,
+            layer_idx=layer_idx,
+            pass_idx=0,
+            cache_layer_idx=c_idx,
+            cache_offset=c_offset,
+            decoder_layer=lyr,
+            hidden_states=cur_h,
+            block_states=cur_b,
+            messages=None,
+            position_ids=pos_ids,
+            position_embeddings=None,
+            attention_mask=causal_masks.get(attn_type),
+            relative_distance=rel_dists.get(attn_type),
+            conv_mask=causal_masks.get("linear_attention"),
+            cache=coda_cache,
+            post_mlp_hook=_coda_sidecar_hook,
+        )
+        v_res = _pkg.execute_visit_subblocks(v_ctx)
+        cur_h = v_res.hidden_states
+        assert v_res.block_states is not None
+        cur_b = v_res.block_states
+
+    final_h = tm.final_input(cur_b, cur_h)[0]
+    return tm.norm(final_h).float()
+
+
+def _coda_topk_by_visit(
+    engine: Any, backbone: Any, active_sb: Any, *, selected_steps: list[int],
+    span_slices: list[tuple[int, int, str]], has_any_sidecar: bool, pre_capture_base_cache: Any,
+    per_step_hidden: list[Any], per_step_b_next_cpu: list[Any], lm_w_t_dev: Any,
+    k_coda: int, softcap_val: float, dtype: Any,
+) -> tuple[Any, Any]:
+    """Replay selected visits against the original cache and one advancing mid-coda cache."""
+    import torch
+    from ..kv_snapshots import enforce_no_record_past
+    from transformers.masking_utils import (
+        create_causal_mask,
+        create_recurrent_attention_mask,
+        create_sliding_window_causal_mask,
+    )
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
+
+    tm = backbone.text_model
+    cfg = backbone.text_config
+    topology = engine.topology
+    total_steps = topology.total_visit_steps
+    dev = engine.device
+    loop_end = int(cfg.loop_layer_index_end)
+    n_layers = int(cfg.num_hidden_layers)
+    coda_first_visit = total_steps - (n_layers - loop_end)
+    selected_set = set(selected_steps)
+    coda_by_step: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    for s in sorted(x for x in selected_set if x < coda_first_visit or x >= total_steps - 1):
+        h_s = _req_cpu(per_step_hidden, s).unsqueeze(0).to(dev, dtype=dtype)
+        b_s = _req_cpu(per_step_b_next_cpu, s).to(dev, dtype=torch.float32)
+        normed_coda_s = _pkg._run_coda_block4_from_visit(
+            engine,
+            s,
+            h_s,
+            b_s,
+            base_cache=pre_capture_base_cache,
+            stage_source_cache=None,
+            span_slices=span_slices,
+            sidecar_bank=active_sb,
+        )[0]
+        coda_by_step[s] = _pkg._chunked_softcapped_topk_logits(
+            normed_coda_s,
+            lm_w_t_dev,
+            k_coda=k_coda,
+            softcap_val=softcap_val,
+            chunk_tokens=_pkg.CODA_LOGIT_CHUNK_TOKENS,
+        )
+
+    # Advance ONE `coda_stage_cache` sequentially across `v_step = 42..46` (`0` 5-way GPU cache clones!):
+    mid_coda_targets = sorted(x for x in selected_set if coda_first_visit <= x < total_steps - 1)
+    if mid_coda_targets:
+        max_mid_target = max(mid_coda_targets)
+        coda_mutable_all = [
+            _pkg.visit_to_cache_idx(coda_first_visit + (l_idx - loop_end), topology)
+            for l_idx in range(loop_end, n_layers)
+        ]
+        coda_stage_cache = _pkg._clone_cache_for_indices(pre_capture_base_cache, coda_mutable_all)
+        enforce_no_record_past(coda_stage_cache)
+
+        h_41 = _req_cpu(per_step_hidden, coda_first_visit - 1).unsqueeze(0).to(dev, dtype=dtype)
+        b_41 = _req_cpu(per_step_b_next_cpu, coda_first_visit - 1).to(dev, dtype=torch.float32)
+        s_len_all = int(h_41.shape[1])
+        past_seen_base = int(pre_capture_base_cache.get_seq_length())
+        pos_all = (torch.arange(s_len_all, device=dev, dtype=torch.long) + past_seen_base).unsqueeze(0)
+        mk_all = {
+            "config": cfg,
+            "inputs_embeds": h_41,
+            "attention_mask": None,
+            "cache": pre_capture_base_cache,
+            "position_ids": pos_all,
+        }
+        cm_all = {
+            "full_attention": create_causal_mask(**mk_all),
+            "sliding_attention": create_sliding_window_causal_mask(**mk_all),
+            "linear_attention": create_recurrent_attention_mask(**mk_all),
+        }
+        rd_all = {
+            "full_attention": get_relative_distance(h_41, pre_capture_base_cache, is_sliding=False),
+            "sliding_attention": get_relative_distance(h_41, pre_capture_base_cache, is_sliding=True),
+        }
+        cur_h_st = h_41
+        cur_b_st = b_41
+
+        def _mid_coda_sidecar_hook(
+            v_idx: int,
+            _l_idx: int,
+            post_mlp_base: torch.Tensor,
+            z_pre_in: torch.Tensor,
+        ) -> torch.Tensor:
+            if not has_any_sidecar:
+                return post_mlp_base
+            patched = post_mlp_base.clone()
+            for sl_lo, sl_hi, bk in span_slices:
+                if sl_hi > sl_lo:
+                    patched[:, sl_lo:sl_hi, :] = active_sb.apply_visit_step(
+                        bk,
+                        v_idx,
+                        post_mlp_base[:, sl_lo:sl_hi, :],
+                        pre_mlp_input=z_pre_in[:, sl_lo:sl_hi, :],
+                    )
+            return patched
+
+        for layer_idx in range(loop_end, n_layers - 1):
+            coda_v = coda_first_visit + (layer_idx - loop_end)
+            if coda_v > max_mid_target:
+                break
+            lyr = tm.layers[layer_idx]
+            c_idx = _pkg.visit_to_cache_idx(coda_v, topology)
+            c_offset = c_idx - layer_idx
+            attn_type = lyr.attention_type
+            mid_ctx = _pkg.VisitCallContext(
+                visit_idx=coda_v,
+                layer_idx=layer_idx,
+                pass_idx=0,
+                cache_layer_idx=c_idx,
+                cache_offset=c_offset,
+                decoder_layer=lyr,
+                hidden_states=cur_h_st,
+                block_states=cur_b_st,
+                messages=None,
+                position_ids=pos_all,
+                position_embeddings=None,
+                attention_mask=cm_all.get(attn_type),
+                relative_distance=rd_all.get(attn_type),
+                conv_mask=cm_all.get("linear_attention"),
+                cache=coda_stage_cache,
+                post_mlp_hook=_mid_coda_sidecar_hook,
+            )
+            mid_res = _pkg.execute_visit_subblocks(mid_ctx)
+            cur_h_st = mid_res.hidden_states
+            assert mid_res.block_states is not None
+            cur_b_st = mid_res.block_states
+
+            if coda_v in selected_set:
+                h_cv = _req_cpu(per_step_hidden, coda_v).unsqueeze(0).to(dev, dtype=dtype)
+                b_cv = _req_cpu(per_step_b_next_cpu, coda_v).to(dev, dtype=torch.float32)
+                normed_cv = _pkg._run_coda_block4_from_visit(
+                    engine,
+                    coda_v,
+                    h_cv,
+                    b_cv,
+                    base_cache=pre_capture_base_cache,
+                    stage_source_cache=coda_stage_cache,
+                    span_slices=span_slices,
+                    sidecar_bank=active_sb,
+                )[0]
+                coda_by_step[coda_v] = _pkg._chunked_softcapped_topk_logits(
+                    normed_cv,
+                    lm_w_t_dev,
+                    k_coda=k_coda,
+                    softcap_val=softcap_val,
+                    chunk_tokens=_pkg.CODA_LOGIT_CHUNK_TOKENS,
+                )
+
+    coda_top_logits = torch.stack([coda_by_step[s][0] for s in selected_steps], dim=0)
+    coda_top_ids = torch.stack([coda_by_step[s][1] for s in selected_steps], dim=0)
+    return coda_top_logits, coda_top_ids

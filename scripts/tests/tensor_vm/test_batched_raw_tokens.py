@@ -940,7 +940,7 @@ class TestBatchedRawTokens(unittest.TestCase):
                 f"Directory {dpath.relative_to(SCRIPTS_DIR)} has {len(py_files)} > 8 .py files: {sorted(py_files)}",
             )
         self.assertTrue((SCRIPTS_DIR / "qwen_worker" / "engine" / "__init__.py").is_file())
-        self.assertEqual(len(list((SCRIPTS_DIR / "qwen_worker" / "siblings").glob("*.py"))), 6)
+        self.assertTrue((SCRIPTS_DIR / "qwen_worker" / "siblings" / "deflated" / "__init__.py").is_file())
         self.assertEqual(len(list((SCRIPTS_DIR / "tests" / "tensor_vm").glob("*.py"))), 4)
 
 

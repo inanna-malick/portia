@@ -3,6 +3,7 @@ from collections import OrderedDict
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,81 @@ class Intercepted(Exception):
 
 
 class PackageBoundaryTests(unittest.TestCase):
+    def test_sub1k_source_budgets(self):
+        split_packages = (
+            'inkling_worker/sidecar_banks', 'inkling_worker/visit48_capture',
+            'wsm_cavalry/fleet', 'inkling_worker/batching/radix_siblings',
+            'qwen_worker/siblings/deflated', 'worker_common/checkpoint', 'mech_interp/model_hooks',
+        )
+        for name in split_packages:
+            self.assertTrue((SCRIPTS / name / '__init__.py').is_file(), name)
+        for path in SCRIPTS.rglob('*.py'):
+            relative = path.relative_to(SCRIPTS)
+            if 'tests' not in relative.parts and not path.name.startswith('test_'):
+                limit = 600 if any(Path(name) in relative.parents for name in split_packages) else 1000
+                self.assertLessEqual(len(path.read_bytes().splitlines()), limit, str(relative))
+
+    def test_checkpoint_cli_search_starts_at_repository(self):
+        from worker_common import checkpoint
+
+        with patch.dict('os.environ', PORTIA_CLI_BIN=''), \
+                patch.object(checkpoint, 'candidate_cargo_target_dirs', side_effect=Intercepted) as candidates:
+            with self.assertRaises(Intercepted):
+                checkpoint.try_resolve_portia_cli_binary()
+            candidates.assert_called_once_with(SCRIPTS.parent)
+
+    def test_analysis_hooks_find_scripts_and_use_package_unwrapper(self):
+        from mech_interp import model_hooks
+
+        self.assertEqual(model_hooks._SCRIPTS_DIR, SCRIPTS)
+        layers = object()
+        with patch.object(model_hooks, 'unwrap_text_backbone', return_value=SimpleNamespace(layers=layers)):
+            self.assertIs(model_hooks._get_layers(object()), layers)
+
+    def test_fleet_lease_uses_package_session_names(self):
+        from wsm_cavalry import fleet
+
+        account = fleet.ColabAccountSlot()
+        with patch.object(fleet, 'default_session_names', return_value=('offline',)) as names:
+            self.assertEqual(account.resolved_session_names(), ('offline',))
+            names.assert_called_once_with(account.max_concurrent_sessions, account.session_prefix)
+
+    def test_sidecar_manifest_uses_package_family_validator(self):
+        from inkling_worker import sidecar_banks
+
+        with patch.object(sidecar_banks, 'cartridge_family', side_effect=Intercepted) as family:
+            with self.assertRaises(Intercepted):
+                sidecar_banks.VisitStepSidecarBank.from_cartridge_manifest({}, d_model=1)
+            family.assert_called_once_with({})
+
+    def test_visit48_token_mask_uses_package_vocab_limit(self):
+        from inkling_worker import visit48_capture
+
+        with patch.object(visit48_capture, 'INKLING_NATURAL_VOCAB_LIMIT', 2):
+            ids = [2, 1]
+            mask, first = visit48_capture._compute_unforced_token_mask(None, [{'token_ids': ids}], ids, None)
+            self.assertEqual((mask.tolist(), first), ([0, 1], 1))
+
+    def test_radix_layer_visit_uses_package_executor(self):
+        from inkling_worker.batching import radix_siblings
+
+        cache = object.__new__(radix_siblings.SharedPrefixRadixBranchCache)
+        ctx = object()
+        with patch.object(radix_siblings, 'execute_visit_subblocks') as run:
+            self.assertIs(cache.execute_layer_visit(ctx), run.return_value)
+            run.assert_called_once_with(ctx, attn_and_post_conv_fn=cache._forward_attn_and_post_conv,
+                                        post_mlp_conv_fn=cache._forward_post_mlp_conv)
+
+    def test_qwen_sibling_request_uses_package_site_parser(self):
+        from qwen_worker.siblings import deflated
+
+        engine = SimpleNamespace(model=SimpleNamespace(layers=[None]), d_model=1, device='cpu')
+        req = {'arm': 'stock_unperturbed', 'qwen_turn': {'prompt_token_ids': [1], 'stop_token_ids': [2]}}
+        with patch.object(deflated, '_parse_intervention_site', side_effect=Intercepted) as site:
+            with self.assertRaises(Intercepted):
+                deflated.generate_deflated_siblings_qwen(engine, req)
+            site.assert_called_once_with(None, default_stem_tokens=32, num_layers=1, req_hook_override=None)
+
     def test_a4_package_sizes(self):
         for name in (
             'inkling_lab/bundle_io', 'inkling_lab/capture_runner', 'inkling_lab/patch_eval',
