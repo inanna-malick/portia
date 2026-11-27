@@ -3,7 +3,9 @@
 
 use super::error::{GymError, GymVerifierError};
 use super::manifest::{
-    compute_tests_dir_sha16, resolve_deepswe_task_tests_dir, DeepSweTaskSpec, HeldOutVerifierSpec,
+    compute_base_image_sha16, compute_tests_dir_sha16, format_cached_verifier_image_tag,
+    parse_synthesized_verifier_image_digests, resolve_deepswe_task_tests_dir, DeepSweTaskSpec,
+    HeldOutVerifierSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -248,18 +250,89 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
     text.chars().skip(total - max_chars).collect()
 }
 
+/// Compute the canonical verifier image cache tag binding `task_id`, `base_task_image`, and the
+/// recursive content digest of `tests_dir` so changing either `tests/` or `base_task_image`
+/// invalidates stale cached verifier images.
+pub fn verifier_image_cache_tag_for_tests_dir(
+    task_id: &str,
+    base_task_image: &str,
+    tests_dir: &Path,
+) -> Result<String, GymVerifierError> {
+    if base_task_image.trim().is_empty() {
+        return Err(GymVerifierError::ContainerExec {
+            task_id: task_id.to_string(),
+            detail: "base_task_image must not be empty when synthesizing verifier cache tag"
+                .to_string(),
+        });
+    }
+    let sha16 =
+        compute_tests_dir_sha16(tests_dir).map_err(|err| GymVerifierError::ContainerExec {
+            task_id: task_id.to_string(),
+            detail: err.to_string(),
+        })?;
+    Ok(format_cached_verifier_image_tag(
+        task_id,
+        base_task_image,
+        &sha16,
+    ))
+}
+
+fn verify_resolved_tests_dir_matches_spec(
+    task_id: &str,
+    base_task_image: &str,
+    expected_tests_sha16: Option<&str>,
+    verifier_image: Option<&str>,
+    candidate_tests: &Path,
+) -> Result<String, GymVerifierError> {
+    let actual_sha16 = compute_tests_dir_sha16(candidate_tests).map_err(|err| {
+        GymVerifierError::ContainerExec {
+            task_id: task_id.to_string(),
+            detail: err.to_string(),
+        }
+    })?;
+
+    let parsed_tag =
+        verifier_image.and_then(|img| parse_synthesized_verifier_image_digests(task_id, img));
+
+    if let Some((_, Some(ref tag_base_sha16))) = parsed_tag {
+        let actual_base_sha16 = compute_base_image_sha16(base_task_image);
+        if !actual_base_sha16.eq_ignore_ascii_case(tag_base_sha16) {
+            return Err(GymVerifierError::ContainerExec {
+                task_id: task_id.to_string(),
+                detail: format!(
+                    "verifier_image {verifier_image:?} base-image digest {tag_base_sha16:?} does not match base_task_image {base_task_image:?} ({actual_base_sha16:?})"
+                ),
+            });
+        }
+    }
+
+    let eff_expected = expected_tests_sha16
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| parsed_tag.as_ref().map(|(t, _)| t.as_str()));
+
+    if let Some(expected) = eff_expected {
+        if !actual_sha16.eq_ignore_ascii_case(expected) {
+            return Err(GymVerifierError::ContainerExec {
+                task_id: task_id.to_string(),
+                detail: format!(
+                    "resolved tests directory {} digest mismatch: expected tests_dir_sha16={expected:?}, got {actual_sha16:?}",
+                    candidate_tests.display()
+                ),
+            });
+        }
+    }
+    Ok(actual_sha16)
+}
+
 /// Build (if not already present locally) the cached verifier image
-/// `portia-deepswe-verifier:<task_id>-<sha16>` (`0` `docker rmi`, `ADR-04`).
+/// `portia-deepswe-verifier:<task_id>-<tests_sha16>-<base_sha16>` (`0` `docker rmi`, `ADR-04`).
 pub async fn ensure_cached_verifier_image(
     task_id: &str,
     task_image: &str,
     tests_dir: &Path,
 ) -> Result<String, GymVerifierError> {
-    let sha16 = compute_tests_dir_sha16(tests_dir).map_err(|err| GymVerifierError::ContainerExec {
-        task_id: task_id.to_string(),
-        detail: err.to_string(),
-    })?;
-    let image_tag = format!("portia-deepswe-verifier:{task_id}-{sha16}");
+    let image_tag = verifier_image_cache_tag_for_tests_dir(task_id, task_image, tests_dir)?;
 
     let inspect = Command::new("docker")
         .args(["image", "inspect", &image_tag])
@@ -430,7 +503,36 @@ pub async fn preflight_gym_containers(
             .as_deref()
             .and_then(|root| resolve_deepswe_task_tests_dir(root, &task.task_id));
 
-        if resolved_tests.is_none() {
+        if let Some(ref tests_dir) = resolved_tests {
+            let test_sh = tests_dir.join("test.sh");
+            if !test_sh.is_file() {
+                return Err(GymVerifierError::ContainerExec {
+                    task_id: task.task_id.clone(),
+                    detail: format!(
+                        "Episode-0 preflight failed: missing verifier entrypoint {}",
+                        test_sh.display()
+                    ),
+                }
+                .into());
+            }
+            let verifier_spec = task.held_out_verifier_spec();
+            verify_resolved_tests_dir_matches_spec(
+                &task.task_id,
+                &task.task_image,
+                verifier_spec.tests_dir_sha16.as_deref(),
+                task.verifier_image.as_deref(),
+                tests_dir,
+            )
+            .map_err(|err| match err {
+                GymVerifierError::ContainerExec { task_id, detail } => {
+                    GymVerifierError::ContainerExec {
+                        task_id,
+                        detail: format!("Episode-0 preflight failed: {detail}"),
+                    }
+                }
+                other => other,
+            })?;
+        } else {
             if let Some(explicit_dir) = deepswe_tasks_dir.filter(|p| !p.as_os_str().is_empty()) {
                 return Err(GymVerifierError::ContainerExec {
                     task_id: task.task_id.clone(),
@@ -581,19 +683,88 @@ pub async fn run_separate_verifier_container_with_tasks_dir(
         });
     }
 
+    let patch_meta =
+        std::fs::metadata(patch_path).map_err(|err| GymVerifierError::ContainerExec {
+            task_id: task.task_id.clone(),
+            detail: format!(
+                "missing submitted patch artifact {} (refusing to substitute empty patch): {err}",
+                patch_path.display()
+            ),
+        })?;
+    if !patch_meta.is_file() {
+        return Err(GymVerifierError::ContainerExec {
+            task_id: task.task_id.clone(),
+            detail: format!(
+                "submitted patch artifact {} is not a regular file (refusing to substitute empty patch)",
+                patch_path.display()
+            ),
+        });
+    }
+
     let resolved_tests_dir = resolve_effective_deepswe_tasks_dir(deepswe_tasks_dir)
         .and_then(|tasks_root| resolve_deepswe_task_tests_dir(&tasks_root, &task.task_id));
 
     let effective_image = if let Some(candidate_tests) = resolved_tests_dir {
+        verify_resolved_tests_dir_matches_spec(
+            &task.task_id,
+            &task.base_task_image,
+            task.tests_dir_sha16.as_deref(),
+            task.verifier_image.as_deref(),
+            &candidate_tests,
+        )?;
         ensure_cached_verifier_image(&task.task_id, &task.base_task_image, &candidate_tests).await?
     } else {
+        if let Some(explicit_dir) = deepswe_tasks_dir.filter(|p| !p.as_os_str().is_empty()) {
+            return Err(GymVerifierError::ContainerExec {
+                task_id: task.task_id.clone(),
+                detail: format!(
+                    "`--deepswe-tasks-dir {}` contains neither `{}/tests` nor `tasks/{}/tests`",
+                    explicit_dir.display(),
+                    task.task_id,
+                    task.task_id
+                ),
+            });
+        }
         match task
             .verifier_image
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(v_img) => v_img.to_owned(),
+            Some(v_img) => {
+                if let Some((tag_tests_sha16, tag_base_opt)) =
+                    parse_synthesized_verifier_image_digests(&task.task_id, v_img)
+                {
+                    if let Some(expected_tests) = task
+                        .tests_dir_sha16
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !tag_tests_sha16.eq_ignore_ascii_case(expected_tests) {
+                            return Err(GymVerifierError::ContainerExec {
+                                task_id: task.task_id.clone(),
+                                detail: format!(
+                                    "verifier_image {v_img:?} tests digest {tag_tests_sha16:?} does not match expected tests_dir_sha16={expected_tests:?}"
+                                ),
+                            });
+                        }
+                    }
+                    if let Some(tag_base_sha16) = tag_base_opt {
+                        let actual_base_sha16 = compute_base_image_sha16(&task.base_task_image);
+                        if !actual_base_sha16.eq_ignore_ascii_case(&tag_base_sha16) {
+                            return Err(GymVerifierError::ContainerExec {
+                                task_id: task.task_id.clone(),
+                                detail: format!(
+                                    "verifier_image {v_img:?} base-image digest {tag_base_sha16:?} does not match base_task_image {:?} ({actual_base_sha16:?})",
+                                    task.base_task_image
+                                ),
+                            });
+                        }
+                    }
+                }
+                v_img.to_owned()
+            }
             None => {
                 return Err(GymVerifierError::ContainerExec {
                     task_id: task.task_id.clone(),
@@ -628,17 +799,10 @@ pub async fn run_separate_verifier_container_with_tasks_dir(
     }
 
     let staged_patch = artifacts_dir.join("model.patch");
-    if patch_path.is_file() {
-        std::fs::copy(patch_path, &staged_patch).map_err(|err| GymVerifierError::ContainerExec {
-            task_id: task.task_id.clone(),
-            detail: format!("failed staging {}: {err}", patch_path.display()),
-        })?;
-    } else {
-        std::fs::write(&staged_patch, b"").map_err(|err| GymVerifierError::ContainerExec {
-            task_id: task.task_id.clone(),
-            detail: format!("failed writing empty model.patch: {err}"),
-        })?;
-    }
+    std::fs::copy(patch_path, &staged_patch).map_err(|err| GymVerifierError::ContainerExec {
+        task_id: task.task_id.clone(),
+        detail: format!("failed staging {}: {err}", patch_path.display()),
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

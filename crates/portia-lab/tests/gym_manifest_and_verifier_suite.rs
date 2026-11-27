@@ -1264,8 +1264,24 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
         std::fs::write(tdir.join("instruction.md"), format!("Fix {tid}.\n")).unwrap();
         std::fs::write(tdir.join("tests/test.sh"), "#!/bin/bash\nexit 0\n").unwrap();
     }
-    let imported_113 =
-        import_deepswe_manifest(&full_113_dir, None).expect("import full 113 directory");
+    let imported_sealed =
+        import_deepswe_manifest(&full_113_dir, None).expect("sealed default import from 113 dir");
+    assert_eq!(
+        imported_sealed.tasks.len(),
+        30,
+        "default sealed import must skip all 83 Blind-83 tasks"
+    );
+    assert!(imported_sealed
+        .tasks
+        .iter()
+        .all(|t| vault.dev_task_ids.contains(&t.task_id)));
+
+    let imported_113 = portia_lab::gym_cmd::manifest::import_deepswe_manifest_with_vault_guard(
+        &full_113_dir,
+        None,
+        true,
+    )
+    .expect("explicit unsealed import full 113 directory");
     assert_eq!(imported_113.tasks.len(), 113);
     assert_eq!(
         imported_113
@@ -1510,5 +1526,530 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
                 "{rel} must mount `--tmpfs {req_mount}` on agent container launch"
             );
         }
+    }
+}
+
+#[test]
+fn b9_bullet1_import_seals_blind83_before_opening_files_and_enforces_named_suite_completeness() {
+    use portia_lab::gym_cmd::manifest::import_deepswe_manifest_with_vault_guard;
+    use portia_lab::lab_cli::gym_cli::extract_attempt_id_from_error_text;
+    use portia_lab::{
+        all_deepswe_113_task_ids, assemble_gym_sweep_report, canonical_deepswe_113_vault,
+        execute_gym_command_mode, GymCommandMode,
+    };
+
+    let vault = canonical_deepswe_113_vault();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let checkout_dir = tmp.path().join("deepswe_sealed_tripwire");
+    std::fs::create_dir_all(&checkout_dir).expect("mkdir checkout");
+
+    // Populate explicit `splits.json` listing BOTH `dev_task_ids` AND `blind_vault_task_ids`:
+    let splits = serde_json::json!({
+        "dev_task_ids": vault.dev_task_ids,
+        "blind_vault_task_ids": vault.blind_vault_task_ids,
+    });
+    std::fs::write(
+        checkout_dir.join("splits.json"),
+        serde_json::to_string_pretty(&splits).expect("splits json"),
+    )
+    .expect("write splits.json");
+
+    for tid in &vault.dev_task_ids {
+        let tdir = checkout_dir.join("tasks").join(tid);
+        std::fs::create_dir_all(tdir.join("tests")).expect("mkdir dev tests");
+        std::fs::write(
+            tdir.join("task.toml"),
+            format!(
+                "[metadata]\ntask_id = \"{tid}\"\n[agent]\nnetwork_mode = \"no-network\"\n[environment]\ndocker_image = \"img:{tid}:v1\"\nworkdir = \"/app\"\n"
+            ),
+        )
+        .expect("write dev task.toml");
+        std::fs::write(tdir.join("instruction.md"), format!("Dev prompt {tid}.\n"))
+            .expect("write dev instruction");
+        std::fs::write(tdir.join("tests/test.sh"), "#!/bin/bash\nexit 0\n")
+            .expect("write dev test.sh");
+    }
+
+    // Plant tripwire `Blind-83` directories WITHOUT `instruction.md` or `tests/test.sh` (and mode 0000 on a sample prompt):
+    for (idx, bid) in vault.blind_vault_task_ids.iter().enumerate() {
+        let bdir = checkout_dir.join("tasks").join(bid);
+        std::fs::create_dir_all(&bdir).expect("mkdir blind dir");
+        // Corrupt TOML + missing instruction.md/test.sh so ANY attempt to open/parse/hash fails!
+        std::fs::write(bdir.join("task.toml"), "<<<SEALED_TRIPWIRE_DO_NOT_OPEN>>>")
+            .expect("write tripwire toml");
+        if idx == 0 {
+            let secret_prompt = bdir.join("instruction.md");
+            std::fs::write(&secret_prompt, "SEALED_BLIND_SECRET_PROMPT").expect("write secret");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&secret_prompt, std::fs::Permissions::from_mode(0o000));
+            }
+        }
+    }
+
+    // 1. [witness B9.1]: Routine `Dev-30` / `Canary-5` import (`!unseal_blind_83`) NEVER opens/reads/hashes
+    //    any `Blind-83` file and writes ONLY the 30 `Dev-30` tasks into `manifest_out`:
+    let routine_manifest_out = tmp.path().join("routine_dev30_manifest.json");
+    let routine_report_out = tmp.path().join("routine_report.json");
+    execute_gym_command_mode(GymCommandMode::ImportDeepSwe {
+        import_from_deepswe: checkout_dir.clone(),
+        deepswe_split_json: None,
+        manifest_out: Some(routine_manifest_out.clone()),
+        suite: GymSuiteFilter::Dev30,
+        unseal_blind_83: false,
+        model: "thinkingmachines/Inkling-2-Mini".to_string(),
+        out_json: Some(routine_report_out),
+    })
+    .expect("routine Dev-30 import must succeed without touching Blind-83 tripwire files");
+
+    let exported_raw = std::fs::read_to_string(&routine_manifest_out).expect("read exported manifest");
+    assert!(
+        !exported_raw.contains("SEALED_BLIND_SECRET_PROMPT"),
+        "sealed Blind-83 prompt leaked into exported manifest!"
+    );
+    let exported_manifest = load_gym_manifest_json(&routine_manifest_out).expect("load exported");
+    assert_eq!(exported_manifest.tasks.len(), 30);
+    for bid in &vault.blind_vault_task_ids {
+        assert!(!exported_raw.contains(bid), "Blind-83 task_id {bid} leaked into routine manifest");
+    }
+
+    // Restore permissions on tripwire before tempdir drop:
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let first_secret = checkout_dir
+            .join("tasks")
+            .join(&vault.blind_vault_task_ids[0])
+            .join("instruction.md");
+        let _ = std::fs::set_permissions(&first_secret, std::fs::Permissions::from_mode(0o644));
+    }
+
+    // 2. [witness B9.1]: Requesting `--suite blind83` or `--suite <blind_task_id>` during `--import-from-deepswe`
+    //    without `--unseal-blind-83` fails closed BEFORE opening files or writing `manifest_out`:
+    let blocked_manifest_out = tmp.path().join("must_never_be_written.json");
+    let blocked_err = execute_gym_command_mode(GymCommandMode::ImportDeepSwe {
+        import_from_deepswe: checkout_dir.clone(),
+        deepswe_split_json: None,
+        manifest_out: Some(blocked_manifest_out.clone()),
+        suite: GymSuiteFilter::Blind83,
+        unseal_blind_83: false,
+        model: "thinkingmachines/Inkling-2-Mini".to_string(),
+        out_json: None,
+    })
+    .expect_err("sealed --suite blind83 import must fail closed");
+    assert!(blocked_err.to_string().contains("Blind-83 holdout vault is sealed"));
+    assert!(
+        !blocked_manifest_out.exists(),
+        "manifest_out must NOT be written when --suite blind83 is sealed"
+    );
+
+    let blocked_single_err = execute_gym_command_mode(GymCommandMode::ImportDeepSwe {
+        import_from_deepswe: checkout_dir.clone(),
+        deepswe_split_json: None,
+        manifest_out: Some(blocked_manifest_out.clone()),
+        suite: GymSuiteFilter::SingleTask(vault.blind_vault_task_ids[0].clone()),
+        unseal_blind_83: false,
+        model: "thinkingmachines/Inkling-2-Mini".to_string(),
+        out_json: None,
+    })
+    .expect_err("sealed SingleTask(blind) import must fail closed");
+    assert!(blocked_single_err.to_string().contains("Blind-83 holdout vault is sealed"));
+    assert!(!blocked_manifest_out.exists());
+
+    // Conversely, if `--unseal-blind-83` IS passed against the tripwire directory, it now reaches the tripwire TOML:
+    assert!(import_deepswe_manifest_with_vault_guard(&checkout_dir, None, true).is_err());
+
+    // 3. [witness & control B9.1]: Named suite completeness (`Dev-30` requires 30, `Canary-5` requires 5):
+    let canary_5_specs = exported_manifest
+        .select_tasks(&GymSuiteFilter::Canary5)
+        .expect("Canary-5 on 30-task manifest");
+    assert_eq!(canary_5_specs.len(), 5);
+
+    let one_task_manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: frozen_deepswe_dev30_sha256().to_string(),
+        tasks: vec![canary_5_specs[0].clone()],
+    };
+    // [control]: Explicit single-task selection on a 1-task manifest is valid:
+    assert_eq!(
+        one_task_manifest
+            .select_tasks(&GymSuiteFilter::SingleTask(canary_5_specs[0].task_id.clone()))
+            .expect("SingleTask on 1-task manifest")
+            .len(),
+        1
+    );
+    // [witness]: Presenting a 1-task shard under full `Dev-30`, `Canary-5`, or `LeaveRepoOutFold` MUST fail closed!
+    assert!(matches!(
+        one_task_manifest.select_tasks(&GymSuiteFilter::Dev30),
+        Err(GymManifestError::InvalidTaskContract { ref detail, .. }) if detail.contains("requires all 30")
+    ));
+    assert!(matches!(
+        one_task_manifest.select_tasks(&GymSuiteFilter::Canary5),
+        Err(GymManifestError::InvalidTaskContract { ref detail, .. }) if detail.contains("requires all 5")
+    ));
+
+    // 5-task `Canary-5` manifest succeeds on `Canary5` (5/5) and rejects `Dev30` (5/30):
+    let five_task_manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: frozen_deepswe_dev30_sha256().to_string(),
+        tasks: canary_5_specs,
+    };
+    assert_eq!(
+        five_task_manifest
+            .select_tasks(&GymSuiteFilter::Canary5)
+            .expect("Canary5 on 5/5 Canary-5 manifest")
+            .len(),
+        5
+    );
+    assert!(matches!(
+        five_task_manifest.select_tasks(&GymSuiteFilter::Dev30),
+        Err(GymManifestError::InvalidTaskContract { ref detail, .. }) if detail.contains("5/30")
+    ));
+
+    // Partial `Blind-83` manifest (`1/83`) under `--suite blind83 --unseal-blind-83` MUST also fail closed:
+    let one_blind_spec = DeepSweTaskSpec {
+        task_id: vault.blind_vault_task_ids[0].clone(),
+        task_image: "img:blind:v1".to_string(),
+        verifier_image: None,
+        workdir: "/app".to_string(),
+        base_git_rev: None,
+        instruction_markdown: "Prompt.".to_string(),
+        agent_timeout_secs: 60,
+        verifier_timeout_secs: 60,
+        cpus: 1,
+        memory_mb: 512,
+    };
+    let partial_blind_manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: compute_dev_split_sha256(std::slice::from_ref(&one_blind_spec.task_id)),
+        tasks: vec![one_blind_spec],
+    };
+    assert!(matches!(
+        partial_blind_manifest.select_tasks_with_vault_guard(&GymSuiteFilter::Blind83, true),
+        Err(GymManifestError::InvalidTaskContract { ref detail, .. }) if detail.contains("requires all 83")
+    ));
+
+    // Mid-sweep `assemble_gym_sweep_report` (1 completed of 30) retains full 30-task denominator:
+    let mut one_done = BTreeMap::new();
+    let sample_tid = vault.dev_task_ids[0].clone();
+    one_done.insert(
+        sample_tid.clone(),
+        build_gym_forensic_packet(
+            sample_tid.clone(),
+            1,
+            ExoEpistemicState::default(),
+            FinalizedPatchReceipt {
+                task_id: sample_tid,
+                container_id: "c".to_string(),
+                patch_path: tmp.path().join("p.patch"),
+                patch_bytes: 1,
+                salvaged_via_fallback: false,
+                container_removed: true,
+                jj_replay_archive_path: None,
+                jj_replay_archive_warning: None,
+            },
+            Some(GymVerifierReceipt {
+                task_id: vault.dev_task_ids[0].clone(),
+                verdict: GymVerifierVerdict::Passed,
+                reward: 1.0,
+                exit_code: Some(0),
+                duration_ms: 5,
+                verifier_stdout_tail: String::new(),
+                verifier_stderr_tail: String::new(),
+            }),
+            None,
+        ),
+    );
+    let mid_rep = assemble_gym_sweep_report(
+        "thinkingmachines/Inkling-2-Mini",
+        &GymSuiteFilter::Dev30,
+        &vault.dev_task_ids,
+        &one_done,
+        &BTreeMap::new(),
+    );
+    assert_eq!(mid_rep.total_tasks, 30);
+    assert_eq!(mid_rep.passed_tasks, 1);
+    assert!((mid_rep.pass_rate - (1.0 / 30.0)).abs() < 1e-12);
+    assert_eq!(all_deepswe_113_task_ids().len(), 113);
+
+    // Quick sanity check on `extract_attempt_id_from_error_text`:
+    let sample_uuid = "550e8400-e29b-41d4-a716-446655440000";
+    assert_eq!(
+        extract_attempt_id_from_error_text(
+            "bandit-incremental-cache-control",
+            &format!("staging error at /tmp/.episodes_staging/bandit-incremental-cache-control-{sample_uuid}: EEXIST")
+        )
+        .as_deref(),
+        Some("bandit-incremental-cache-control-550e8400-e29b-41d4-a716-446655440000")
+    );
+    assert_eq!(
+        extract_attempt_id_from_error_text(
+            "bandit-incremental-cache-control",
+            "attempt_id=bandit-incremental-cache-control-123e4567-e89b-12d3-a456-426614174000: verifier timed out"
+        )
+        .as_deref(),
+        Some("bandit-incremental-cache-control-123e4567-e89b-12d3-a456-426614174000")
+    );
+    assert!(extract_attempt_id_from_error_text("task-2", "daemon unreachable before launch").is_none());
+}
+
+#[tokio::test]
+async fn b9_bullet4_and_b12_verifier_digest_base_image_tag_missing_patch_and_ledger_attempt_uuid_hold()
+{
+    use anyhow::anyhow;
+    use portia_lab::gym_cmd::manifest::{
+        format_cached_verifier_image_tag, parse_synthesized_verifier_image_digests,
+    };
+    use portia_lab::gym_cmd::verifier::verifier_image_cache_tag_for_tests_dir;
+    use portia_lab::run_separate_verifier_container_with_tasks_dir;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tid = "bandit-incremental-cache-control";
+    let tasks_root = tmp.path().join("deepswe_tasks");
+    let tests_dir = tasks_root.join("tasks").join(tid).join("tests");
+    std::fs::create_dir_all(&tests_dir).expect("mkdir tests");
+    std::fs::write(tests_dir.join("test.sh"), "#!/bin/bash\nexit 0\n").expect("write test.sh");
+    std::fs::write(tests_dir.join("grader.py"), "EXPECTED = 1\n").expect("write grader.py");
+
+    // 1. [B9.4]: Base-image identity is bound into the synthesized verifier image cache tag:
+    let sha_v1 = compute_tests_dir_sha16(&tests_dir).expect("sha v1");
+    let tag_img_a =
+        verifier_image_cache_tag_for_tests_dir(tid, "public.ecr.aws/deepswe/bandit:v1.0", &tests_dir)
+            .expect("tag img a");
+    let tag_img_b =
+        verifier_image_cache_tag_for_tests_dir(tid, "public.ecr.aws/deepswe/bandit:v1.1", &tests_dir)
+            .expect("tag img b");
+    assert_ne!(
+        tag_img_a, tag_img_b,
+        "changing base_task_image MUST change the verifier image cache tag even when tests/ is identical"
+    );
+    assert_eq!(
+        tag_img_a,
+        format_cached_verifier_image_tag(tid, "public.ecr.aws/deepswe/bandit:v1.0", &sha_v1)
+    );
+    assert!(tag_img_a.len() <= 128 && tag_img_b.len() <= 128);
+    let (parsed_tests_sha, parsed_base_sha) =
+        parse_synthesized_verifier_image_digests(tid, &tag_img_a).expect("parse synthesized tag");
+    assert_eq!(parsed_tests_sha, sha_v1);
+    assert!(parsed_base_sha.is_some());
+
+    // 2. [witness B9.4]: Missing or non-file `patch_path` MUST fail closed as infrastructure error
+    //    (`GymVerifierError::ContainerExec`) rather than silently substituting an empty patch!
+    let task_spec = DeepSweTaskSpec {
+        task_id: tid.to_string(),
+        task_image: "public.ecr.aws/deepswe/bandit:v1.0".to_string(),
+        verifier_image: Some(tag_img_a.clone()),
+        workdir: "/app".to_string(),
+        base_git_rev: Some("deadbeef".to_string()),
+        instruction_markdown: "Fix cache.".to_string(),
+        agent_timeout_secs: 60,
+        verifier_timeout_secs: 60,
+        cpus: 1,
+        memory_mb: 512,
+    };
+    let verifier_spec = task_spec.held_out_verifier_spec();
+    assert_eq!(verifier_spec.tests_dir_sha16.as_deref(), Some(sha_v1.as_str()));
+
+    let missing_patch = tmp.path().join("nonexistent_model.patch");
+    let missing_patch_err = run_separate_verifier_container_with_tasks_dir(
+        &verifier_spec,
+        &missing_patch,
+        Some(&tasks_root),
+    )
+    .await
+    .expect_err("non-existent patch_path must fail closed");
+    assert!(
+        matches!(missing_patch_err, GymVerifierError::ContainerExec { ref detail, .. } if detail.contains("refusing to substitute empty patch")),
+        "unexpected error on missing patch: {missing_patch_err:?}"
+    );
+
+    let dir_as_patch = tmp.path().join("patch_is_a_dir");
+    std::fs::create_dir_all(&dir_as_patch).expect("mkdir patch_is_a_dir");
+    let dir_patch_err = run_separate_verifier_container_with_tasks_dir(
+        &verifier_spec,
+        &dir_as_patch,
+        Some(&tasks_root),
+    )
+    .await
+    .expect_err("directory patch_path must fail closed");
+    assert!(
+        matches!(dir_patch_err, GymVerifierError::ContainerExec { ref detail, .. } if detail.contains("not a regular file")),
+        "unexpected error on dir patch: {dir_patch_err:?}"
+    );
+
+    // 3. [witness B9.4]: Mutating host `tests/` after manifest import MUST fail closed against
+    //    `verifier_spec.tests_dir_sha16` in BOTH `preflight_gym_containers` AND `run_separate_verifier_container_with_tasks_dir`!
+    std::fs::write(tests_dir.join("grader.py"), "EXPECTED = 999  # tampered!\n")
+        .expect("mutate grader.py");
+    let valid_patch = tmp.path().join("submitted.patch");
+    std::fs::write(&valid_patch, b"diff --git a/x.py b/x.py\n").expect("write valid_patch");
+
+    let preflight_tamper_err =
+        preflight_gym_containers(std::slice::from_ref(&task_spec), Some(&tasks_root))
+            .await
+            .expect_err("preflight must reject drifted host tests/ directory");
+    assert!(
+        preflight_tamper_err.to_string().contains("digest mismatch"),
+        "expected digest mismatch in preflight error: {preflight_tamper_err}"
+    );
+
+    let verifier_tamper_err = run_separate_verifier_container_with_tasks_dir(
+        &verifier_spec,
+        &valid_patch,
+        Some(&tasks_root),
+    )
+    .await
+    .expect_err("verifier must reject drifted host tests/ directory");
+    assert!(
+        matches!(verifier_tamper_err, GymVerifierError::ContainerExec { ref detail, .. } if detail.contains("digest mismatch")),
+        "expected digest mismatch in verifier error: {verifier_tamper_err:?}"
+    );
+
+    // Also reject synthesized `verifier_image` whose base-image digest disagrees with `base_task_image`:
+    let mut mismatched_base_spec = verifier_spec.clone();
+    mismatched_base_spec.base_task_image = "public.ecr.aws/deepswe/bandit:v2.0-different".to_string();
+    let base_mismatch_err = run_separate_verifier_container_with_tasks_dir(
+        &mismatched_base_spec,
+        &valid_patch,
+        None,
+    )
+    .await
+    .expect_err("verifier must reject synthesized verifier_image with mismatched base_task_image");
+    assert!(base_mismatch_err.to_string().contains("base-image digest"));
+
+    // 4. [B12]: `execute_fault_isolated_gym_tasks` preserves `attempt_id` UUID on BOTH `Completed`
+    //    and `Errored` ledger rows across `<out_json>.episodes.jsonl` and `failures.jsonl`!
+    let out_json = tmp.path().join("b12_report.json");
+    let failures_jsonl = tmp.path().join("b12_failures.jsonl");
+    let ledger_jsonl = episodes_jsonl_path_for_out_json(&out_json);
+
+    let single_spec = vec![task_spec];
+    let completed_uuid = "11111111-2222-4333-8444-555555555555";
+    let errored_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let errored_attempt = format!("{tid}-{errored_uuid}");
+
+    // Pass A: Task errors mid-attempt with `attempt_id` UUID -> preserved in `.episodes.jsonl` and `failures.jsonl`:
+    let (_rep_err, workers_back) = execute_fault_isolated_gym_tasks(
+        vec![(0usize, ())],
+        vec![tid.to_string()],
+        BTreeMap::new(),
+        single_spec.clone(),
+        "thinkingmachines/Inkling-2-Mini".to_string(),
+        GymSuiteFilter::SingleTask(tid.to_string()),
+        Some(out_json.clone()),
+        Some(failures_jsonl.clone()),
+        false,
+        {
+            let errored_attempt = errored_attempt.clone();
+            move |_w, _slot, _t| {
+                Err(anyhow!(
+                    "attempt_id={errored_attempt}: verifier container timed out after 60 s"
+                ))
+            }
+        },
+    )
+    .await
+    .expect("fault-isolated error sweep");
+
+    let ledger_raw_a = std::fs::read_to_string(&ledger_jsonl).expect("read ledger_a");
+    let rec_a: GymEpisodeLedgerRecord = serde_json::from_str(ledger_raw_a.trim()).expect("parse rec_a");
+    assert_eq!(rec_a.attempt_id(), Some(errored_attempt.as_str()));
+    let fail_raw_a = std::fs::read_to_string(&failures_jsonl).expect("read failures_a");
+    let fail_rec_a: GymEpisodeLedgerRecord =
+        serde_json::from_str(fail_raw_a.trim()).expect("parse fail_rec_a");
+    assert_eq!(fail_rec_a.attempt_id(), Some(errored_attempt.as_str()));
+
+    // Pass B (`--resume`): Retries under a fresh `completed_attempt` UUID and preserves BOTH attempts in `.episodes.jsonl`:
+    let completed_attempt = format!("{tid}-{completed_uuid}");
+    let patch_for_pkt = valid_patch.clone();
+    let (_rep_ok, _) = execute_fault_isolated_gym_tasks(
+        workers_back,
+        vec![tid.to_string()],
+        BTreeMap::new(),
+        single_spec,
+        "thinkingmachines/Inkling-2-Mini".to_string(),
+        GymSuiteFilter::SingleTask(tid.to_string()),
+        Some(out_json),
+        Some(failures_jsonl.clone()),
+        true,
+        {
+            let completed_attempt = completed_attempt.clone();
+            move |_w, _slot, t| {
+                let mut pkt = build_gym_forensic_packet(
+                    t.task_id.clone(),
+                    2,
+                    ExoEpistemicState::default(),
+                    FinalizedPatchReceipt {
+                        task_id: t.task_id.clone(),
+                        container_id: "c-2".to_string(),
+                        patch_path: patch_for_pkt.clone(),
+                        patch_bytes: 10,
+                        salvaged_via_fallback: false,
+                        container_removed: true,
+                        jj_replay_archive_path: None,
+                        jj_replay_archive_warning: None,
+                    },
+                    Some(GymVerifierReceipt {
+                        task_id: t.task_id,
+                        verdict: GymVerifierVerdict::Failed,
+                        reward: 0.0,
+                        exit_code: Some(1),
+                        duration_ms: 10,
+                        verifier_stdout_tail: String::new(),
+                        verifier_stderr_tail: String::new(),
+                    }),
+                    None,
+                );
+                pkt.episode_id = Some(completed_attempt.clone());
+                Ok(pkt)
+            }
+        },
+    )
+    .await
+    .expect("resumed sweep");
+
+    let all_ledger: Vec<GymEpisodeLedgerRecord> = std::fs::read_to_string(&ledger_jsonl)
+        .expect("read resumed ledger")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse ledger line"))
+        .collect();
+    assert_eq!(all_ledger.len(), 2);
+    assert_eq!(all_ledger[0].attempt_id(), Some(errored_attempt.as_str()));
+    assert_eq!(all_ledger[1].attempt_id(), Some(completed_attempt.as_str()));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32)
+    ))]
+
+    #[test]
+    fn proptest_verifier_cache_tag_binds_base_image_and_tests_sha16_without_collision(
+        slug in "[a-z][a-z0-9-]{2,40}",
+        img_a in "[a-z0-9./:-]{4,48}",
+        img_b in "[a-z0-9./:-]{4,48}",
+        sha16 in "[0-9a-f]{16}",
+    ) {
+        use portia_lab::gym_cmd::manifest::{
+            format_cached_verifier_image_tag, parse_synthesized_verifier_image_digests,
+        };
+
+        let tag_a = format_cached_verifier_image_tag(&slug, &img_a, &sha16);
+        let tag_b = format_cached_verifier_image_tag(&slug, &img_b, &sha16);
+        let tag_part = tag_a.strip_prefix("portia-deepswe-verifier:").expect("prefix");
+        prop_assert!(tag_part.len() <= 128);
+        if img_a.trim() != img_b.trim() {
+            prop_assert_ne!(&tag_a, &tag_b);
+        } else {
+            prop_assert_eq!(&tag_a, &tag_b);
+        }
+        let (parsed_tests, parsed_base) =
+            parse_synthesized_verifier_image_digests(&slug, &tag_a).expect("roundtrip parse");
+        prop_assert_eq!(parsed_tests, sha16);
+        prop_assert!(parsed_base.is_some());
     }
 }

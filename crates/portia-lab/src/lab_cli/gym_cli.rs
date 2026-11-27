@@ -1,9 +1,10 @@
 //! Fault-isolated `portia-lab gym` checkpoint ledger (`<out_json>.episodes.jsonl`), atomic
 //! `tempfile::NamedTempFile` summary persistence, and `--resume` completed-task skip orchestration.
 
+use crate::gym_cmd::manifest::import_deepswe_manifest_with_vault_guard;
 use crate::gym_cmd::{
-    import_deepswe_manifest, DeepSweTaskSpec, GymEpisodeForensicPacket, GymRunConfig,
-    GymSuiteFilter, GymSweepReport, GymTaskErrorRecord, GymVerifierVerdict,
+    canary_5_task_ids, canonical_deepswe_113_vault, DeepSweTaskSpec, GymEpisodeForensicPacket,
+    GymRunConfig, GymSuiteFilter, GymSweepReport, GymTaskErrorRecord, GymVerifierVerdict,
     GYM_SWEEP_REPORT_SCHEMA_VERSION,
 };
 use crate::worker_pool::run_with_prewarmed_workers_isolated;
@@ -86,9 +87,8 @@ impl GymCommandMode {
 }
 
 /// Incremental per-task ledger line appended to `<out_json>.episodes.jsonl` after every task
-/// finishes (`Ok` or `Err`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+/// finishes (`Ok` or `Err`), preserving the episode `attempt_id` UUID when available.
+#[derive(Debug, Clone, PartialEq)]
 pub enum GymEpisodeLedgerRecord {
     Completed {
         task_id: String,
@@ -96,8 +96,113 @@ pub enum GymEpisodeLedgerRecord {
     },
     Errored {
         task_id: String,
+        attempt_id: Option<String>,
         error: String,
     },
+}
+
+impl Serialize for GymEpisodeLedgerRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Completed { task_id, episode } => {
+                let aid = episode
+                    .episode_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let len = if aid.is_some() { 4 } else { 3 };
+                let mut map = serializer.serialize_map(Some(len))?;
+                map.serialize_entry("status", "completed")?;
+                map.serialize_entry("task_id", task_id)?;
+                if let Some(attempt_id) = aid {
+                    map.serialize_entry("attempt_id", attempt_id)?;
+                }
+                map.serialize_entry("episode", episode)?;
+                map.end()
+            }
+            Self::Errored {
+                task_id,
+                attempt_id,
+                error,
+            } => {
+                let aid = attempt_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let len = if aid.is_some() { 4 } else { 3 };
+                let mut map = serializer.serialize_map(Some(len))?;
+                map.serialize_entry("status", "errored")?;
+                map.serialize_entry("task_id", task_id)?;
+                if let Some(id) = aid {
+                    map.serialize_entry("attempt_id", id)?;
+                }
+                map.serialize_entry("error", error)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GymEpisodeLedgerRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawLedgerRecord {
+            status: String,
+            task_id: String,
+            #[serde(default)]
+            attempt_id: Option<String>,
+            #[serde(default)]
+            episode_id: Option<String>,
+            #[serde(default)]
+            episode: Option<Box<GymEpisodeForensicPacket>>,
+            #[serde(default)]
+            error: Option<String>,
+        }
+
+        let raw = RawLedgerRecord::deserialize(deserializer)?;
+        let top_aid = raw
+            .attempt_id
+            .or(raw.episode_id)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        match raw.status.as_str() {
+            "completed" => {
+                let mut ep = raw
+                    .episode
+                    .ok_or_else(|| serde::de::Error::missing_field("episode"))?;
+                let has_ep_id = ep
+                    .episode_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if !has_ep_id {
+                    ep.episode_id = top_aid;
+                }
+                Ok(Self::Completed {
+                    task_id: raw.task_id,
+                    episode: ep,
+                })
+            }
+            "errored" => {
+                let error = raw
+                    .error
+                    .ok_or_else(|| serde::de::Error::missing_field("error"))?;
+                Ok(Self::Errored {
+                    task_id: raw.task_id,
+                    attempt_id: top_aid,
+                    error,
+                })
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["completed", "errored"],
+            )),
+        }
+    }
 }
 
 impl GymEpisodeLedgerRecord {
@@ -106,6 +211,96 @@ impl GymEpisodeLedgerRecord {
         match self {
             Self::Completed { task_id, .. } | Self::Errored { task_id, .. } => task_id,
         }
+    }
+
+    #[must_use]
+    pub fn attempt_id(&self) -> Option<&str> {
+        match self {
+            Self::Completed { episode, .. } => episode
+                .episode_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            Self::Errored { attempt_id, .. } => attempt_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+/// Extract an episode `attempt_id` (`<task_id>-<uuid>` or explicit `attempt_id=`/`episode_id=`)
+/// from a formatted task error chain when available.
+#[must_use]
+pub fn extract_attempt_id_from_error_text(task_id: &str, err_text: &str) -> Option<String> {
+    for key in ["attempt_id=", "attempt_id:", "episode_id=", "episode_id:"] {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = err_text[search_from..].find(key) {
+            let abs_idx = search_from + rel_idx;
+            let boundary_ok = err_text[..abs_idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            let after = &err_text[abs_idx + key.len()..];
+            search_from = abs_idx + key.len();
+            if !boundary_ok {
+                continue;
+            }
+            let trimmed_start = after.trim_start_matches([' ', '\t', '"', '\'']);
+            let token: String = trimmed_start
+                .chars()
+                .take_while(|c| {
+                    !c.is_whitespace()
+                        && !matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                })
+                .collect();
+            let clean = token.trim_end_matches(':');
+            if !clean.is_empty() && clean != "<None>" && !clean.eq_ignore_ascii_case("null") {
+                return Some(clean.to_string());
+            }
+        }
+    }
+
+    let trimmed_tid = task_id.trim();
+    if !trimmed_tid.is_empty() {
+        let prefix = format!("{trimmed_tid}-");
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = err_text[search_from..].find(&prefix) {
+            let abs_idx = search_from + rel_idx;
+            let boundary_ok = err_text[..abs_idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            let after_prefix = &err_text[abs_idx + prefix.len()..];
+            search_from = abs_idx + prefix.len();
+            if !boundary_ok || after_prefix.len() < 36 || !after_prefix.is_char_boundary(36) {
+                continue;
+            }
+            let cand_uuid = &after_prefix[..36];
+            let trailing_ok = after_prefix[36..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-');
+            if trailing_ok && uuid::Uuid::try_parse(cand_uuid).is_ok() {
+                return Some(format!("{prefix}{cand_uuid}"));
+            }
+        }
+    }
+    None
+}
+
+fn expected_suite_task_count(suite: &GymSuiteFilter) -> usize {
+    match suite {
+        GymSuiteFilter::Canary5 => canary_5_task_ids().len(),
+        GymSuiteFilter::Dev30 => canonical_deepswe_113_vault().dev_task_ids.len(),
+        GymSuiteFilter::Blind83 => canonical_deepswe_113_vault().blind_vault_task_ids.len(),
+        GymSuiteFilter::LeaveRepoOutFold(fold_idx) => {
+            canonical_deepswe_113_vault()
+                .leave_repo_out_split(usize::from(*fold_idx))
+                .1
+                .len()
+        }
+        GymSuiteFilter::SingleTask(_) => 1,
     }
 }
 
@@ -212,7 +407,10 @@ pub fn assemble_gym_sweep_report(
             });
         }
     }
-    let total_tasks = episodes.len() + errored_tasks.len();
+    let total_tasks = ordered_task_ids
+        .len()
+        .max(episodes.len() + errored_tasks.len())
+        .max(expected_suite_task_count(suite));
     let passed_tasks = episodes
         .iter()
         .filter(|pkt| {
@@ -261,6 +459,16 @@ where
         + Sync
         + 'static,
 {
+    let expected_total = expected_suite_task_count(&suite);
+    if ordered_task_ids.len() != expected_total {
+        bail!(
+            "suite {:?} requires {} task(s), but ordered_task_ids has {}",
+            suite.label(),
+            expected_total,
+            ordered_task_ids.len()
+        );
+    }
+
     let ledger_path = out_json.as_deref().map(episodes_jsonl_path_for_out_json);
     if !resume {
         if let Some(ref lp) = ledger_path {
@@ -272,6 +480,7 @@ where
 
     let pending_ids: Vec<String> = pending_tasks.iter().map(|t| t.task_id.clone()).collect();
     let mut errored_by_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut errored_attempt_by_id: BTreeMap<String, Option<String>> = BTreeMap::new();
 
     let (_raw_results, returned_workers) = if pending_tasks.is_empty() {
         (Vec::new(), workers)
@@ -285,6 +494,7 @@ where
                 match res {
                     Ok(pkt) => {
                         errored_by_id.remove(&task_id);
+                        errored_attempt_by_id.remove(&task_id);
                         completed_by_id.insert(task_id.clone(), pkt.clone());
                         if let Some(ref lp) = ledger_path {
                             append_ledger_record(
@@ -298,12 +508,15 @@ where
                     }
                     Err(err) => {
                         let err_str = format!("{err:#}");
+                        let attempt_id = extract_attempt_id_from_error_text(&task_id, &err_str);
                         errored_by_id.insert(task_id.clone(), err_str.clone());
+                        errored_attempt_by_id.insert(task_id.clone(), attempt_id.clone());
                         if let Some(ref lp) = ledger_path {
                             append_ledger_record(
                                 lp,
                                 &GymEpisodeLedgerRecord::Errored {
                                     task_id,
+                                    attempt_id,
                                     error: err_str,
                                 },
                             )?;
@@ -352,11 +565,15 @@ where
             }
         }
         for err_rec in &final_report.errored_tasks {
+            let attempt_id = errored_attempt_by_id
+                .get(&err_rec.task_id)
+                .and_then(Clone::clone);
             writeln!(
                 f,
                 "{}",
                 serde_json::to_string(&GymEpisodeLedgerRecord::Errored {
                     task_id: err_rec.task_id.clone(),
+                    attempt_id,
                     error: err_rec.error.clone(),
                 })?
             )?;
@@ -378,12 +595,27 @@ pub fn execute_gym_command_mode(mode: GymCommandMode) -> Result<()> {
             model,
             out_json,
         } => {
-            let manifest =
-                import_deepswe_manifest(&import_from_deepswe, deepswe_split_json.as_deref())?;
+            let vault = canonical_deepswe_113_vault();
+            match &suite {
+                GymSuiteFilter::Blind83 => {
+                    vault.check_blind_vault_guard("blind83", true, unseal_blind_83)?;
+                }
+                GymSuiteFilter::SingleTask(target) => {
+                    vault.check_blind_vault_guard(target, false, unseal_blind_83)?;
+                }
+                GymSuiteFilter::Canary5
+                | GymSuiteFilter::Dev30
+                | GymSuiteFilter::LeaveRepoOutFold(_) => {}
+            }
+            let manifest = import_deepswe_manifest_with_vault_guard(
+                &import_from_deepswe,
+                deepswe_split_json.as_deref(),
+                unseal_blind_83,
+            )?;
+            let selected = manifest.select_tasks_with_vault_guard(&suite, unseal_blind_83)?;
             if let Some(ref manifest_path) = manifest_out {
                 write_json_atomic_persist(manifest_path, &manifest)?;
             }
-            let selected = manifest.select_tasks_with_vault_guard(&suite, unseal_blind_83)?;
             let report = GymSweepReport {
                 schema_version: GYM_SWEEP_REPORT_SCHEMA_VERSION.to_string(),
                 model,

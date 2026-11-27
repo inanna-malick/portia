@@ -1851,3 +1851,346 @@ async fn p0_1_and_p0_2_sibling_mining_sha_reprefill_fallback_and_fresh_vault_sin
         "reproduced failing baseline sibling must populate baseline_captured_sites"
     );
 }
+
+#[test]
+fn b12_trace_bisect_keys_sqlite_jsonl_and_archives_by_attempt_id_and_rejects_ambiguous_bare_task_id()
+{
+    use clap::Parser;
+    use portia_lab::{
+        archive_local_jj_replay, build_gym_forensic_packet, render_trace_subcommand,
+        FinalizedPatchReceipt, GymEpisodeLedgerRecord, LabCli, LabCommands,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shared_tid = "bandit-incremental-cache-control";
+    let attempt_1 = "bandit-incremental-cache-control-11111111-1111-4111-8111-111111111111";
+    let attempt_2 = "bandit-incremental-cache-control-22222222-2222-4222-8222-222222222222";
+    let attempt_3_no_arch = "bandit-incremental-cache-control-33333333-3333-4333-8333-333333333333";
+
+    let run_dir = tmp.path().join("multi_attempt_run");
+    let gym_patches = run_dir.join("gym_patches");
+    std::fs::create_dir_all(&gym_patches).expect("mkdir gym_patches");
+
+    let build_attempt_repo_and_turns =
+        |attempt_slug: &str, fail_from_step: u32, marker_tag: &str| {
+            let repo_dir = tmp.path().join(format!("src_{attempt_slug}"));
+            init_local_git_repo(
+                &repo_dir,
+                &[
+                    ("state.txt", "seed\n"),
+                    (
+                        "test_state.py",
+                        "import unittest\nfrom pathlib import Path\nclass StateTest(unittest.TestCase):\n    def test_fmt(self):\n        lines = Path('state.txt').read_text().splitlines()\n        self.assertEqual(len(lines), 3)\n",
+                    ),
+                ],
+            );
+
+            let archive_out = gym_patches
+                .join(attempt_slug)
+                .join(JJ_REPLAY_ARCHIVE_FILENAME);
+            std::fs::create_dir_all(archive_out.parent().expect("parent")).expect("mkdir arch");
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build setup runtime");
+            let turns = rt.block_on(async {
+                let disposable = portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_dir)
+                    .expect("disposable");
+                let mut sb = JjSandbox::init_or_attach(
+                    InProcessGuestPort::new(disposable),
+                    WorkspaceLease::default(),
+                )
+                .await
+                .expect("init jj");
+
+                let mut recs = Vec::new();
+                for step in 0..4u32 {
+                    let pre_op = sb.tracked_tree_digest().await.expect("pre_op").jj_op_id;
+                    let status = if step >= fail_from_step { "broken" } else { "ok" };
+                    std::fs::write(
+                        repo_dir.join("state.txt"),
+                        format!("{status}\n{step}\n{marker_tag}\n"),
+                    )
+                    .expect("write state.txt");
+                    exec_commit(
+                        &mut sb,
+                        TurnId(step),
+                        &unittest_commit(&format!("{attempt_slug} step {step}"), "test_state"),
+                    )
+                    .await
+                    .expect("commit io")
+                    .expect("commit ok");
+                    let _ = sb.finalize_to_git_head().await.expect("finalize git");
+                    let dig = sb.tracked_tree_digest().await.expect("post_op");
+                    recs.push(ActorTurnStreamRecord {
+                        global_step: step,
+                        actor_id: ActorId::root(),
+                        parent_actor_id: None,
+                        turn_id: TurnId(step),
+                        role_stance: ExoRoleStance::Implementer,
+                        channel: ExoChannel::Commit,
+                        bank_spans: Vec::new(),
+                        pre_turn_jj_op_id: pre_op,
+                        jj_op_id: dig.jj_op_id,
+                        jj_commit_id: dig.jj_commit_id,
+                        rng_seed: u64::from(step),
+                        posture_after: WorktreePosture::Clean,
+                        outcome_ok: true,
+                        deflation_spec_sha16: None,
+                        visit41_anchor_id: None,
+                        v41_whitened_max_lag4_cos: None,
+                        l23_clause_attn_mass: Vec::new(),
+                        opcode_logits_13: Default::default(),
+                    });
+                }
+                archive_local_jj_replay(&repo_dir, &archive_out).expect("archive replay");
+                recs
+            });
+            (archive_out, turns)
+        };
+
+    // Plant a decoy `"aaa-unrelated-task"` archive sorting BEFORE `"bandit-..."` so any fallback to
+    // the first archive under `gym_patches/` would open `"aaa-unrelated-task"` (`DECOY`)!
+    let (_decoy_arch, _decoy_turns) =
+        build_attempt_repo_and_turns("aaa-unrelated-task", 0, "DECOY");
+    let (arch_1, turns_1) = build_attempt_repo_and_turns(attempt_1, 1, "ATTEMPT_ONE");
+    let (arch_2, turns_2) = build_attempt_repo_and_turns(attempt_2, 3, "ATTEMPT_TWO");
+
+    // 1. Archive-only directory (`0` SQLite / `0` JSONL):
+    //    - Omitted `--task` MUST fail closed (3 archives under `gym_patches/`).
+    //    - Bare `--task bandit-incremental-cache-control` MUST fail closed (2 attempt archives match).
+    //    - Requesting nonexistent attempt MUST fail closed (never falling back to `aaa-unrelated-task`).
+    let run_bisect = |extra_args: &[&str]| {
+        let mut argv = vec![
+            "portia-lab",
+            "trace",
+            "bisect",
+            "--dir",
+            run_dir.to_str().expect("utf8"),
+            "--check-cmd",
+            "head -n 1 state.txt | grep -qx ok",
+        ];
+        argv.extend_from_slice(extra_args);
+        let LabCommands::Trace { action } = LabCli::try_parse_from(argv).expect("parse").command
+        else {
+            panic!("expected Trace");
+        };
+        render_trace_subcommand(&action)
+    };
+
+    let err_no_task_arch_only =
+        run_bisect(&[]).expect_err("omitted --task with multiple archives must fail closed");
+    assert!(
+        err_no_task_arch_only.to_string().contains("ambiguous"),
+        "expected disambiguation error, got: {err_no_task_arch_only}"
+    );
+
+    let err_bare_tid_arch_only = run_bisect(&["--task", shared_tid])
+        .expect_err("bare task_id matching 2 attempt archives must fail closed");
+    assert!(
+        err_bare_tid_arch_only.to_string().contains(attempt_1)
+            && err_bare_tid_arch_only.to_string().contains(attempt_2),
+        "disambiguation error must list both attempt IDs: {err_bare_tid_arch_only}"
+    );
+
+    let err_missing_arch_only = run_bisect(&["--task", attempt_3_no_arch])
+        .expect_err("missing attempt archive must never fall back to aaa-unrelated-task");
+    assert!(!err_missing_arch_only.to_string().contains("DECOY"));
+
+    // 2. Populate `trace.sqlite` with `attempt_1`, `attempt_2`, AND `attempt_3_no_arch` (which has turns
+    //    in SQLite but NO archive on disk):
+    let sqlite_path = run_dir.join("trace.sqlite");
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let deck = GymTraceDeck::open(None, Some(&sqlite_path))
+                .await
+                .expect("open deck");
+            for (aid, turns_ref) in [
+                (attempt_1, &turns_1),
+                (attempt_2, &turns_2),
+                (attempt_3_no_arch, &turns_1),
+            ] {
+                deck.begin_episode(&ExoEpisodeRow {
+                    episode_id: aid.to_string(),
+                    task_id: shared_tid.to_string(),
+                    model: "thinkingmachines/Inkling-2-Mini".to_string(),
+                    suite: "canary5".to_string(),
+                    base_git_rev: "deadbeef".to_string(),
+                    base_seed: 42,
+                    started_unix_ms: 1_700_000_000_000,
+                    turns_executed: 4,
+                    final_posture: Some("clean".to_string()),
+                    reward: Some(0.0),
+                    verdict: Some("failed".to_string()),
+                })
+                .await
+                .expect("begin_episode");
+                for t in turns_ref {
+                    deck.record_turn(aid, t).await.expect("record_turn");
+                }
+            }
+        });
+    }
+
+    // [witness]: Bare `--task bandit-incremental-cache-control` and omitted `--task` BOTH fail closed on SQLite:
+    let sqlite_bare_err = run_bisect(&["--task", shared_tid])
+        .expect_err("bare task_id with 3 SQLite attempts must fail closed");
+    assert!(
+        sqlite_bare_err.to_string().contains(attempt_1)
+            && sqlite_bare_err.to_string().contains(attempt_2),
+        "expected candidate attempt_ids in error: {sqlite_bare_err}"
+    );
+    assert!(run_bisect(&[]).is_err());
+
+    // [witness]: Selecting `attempt_3_no_arch` (present in SQLite, missing archive under `gym_patches/`)
+    // MUST fail closed rather than opening `aaa-unrelated-task` or `attempt_1`'s archive!
+    let missing_arch_err = run_bisect(&["--task", attempt_3_no_arch])
+        .expect_err("attempt_3 with missing archive must fail closed");
+    assert!(
+        missing_arch_err.to_string().contains(attempt_3_no_arch),
+        "error must name missing attempt: {missing_arch_err}"
+    );
+
+    // [control]: Passing exact `attempt_1` (via `--task`) vs `attempt_2` (via `--attempt-id`) isolates
+    // each attempt's exact turns AND exact `vcs_replay.jj.tar.gz` (`fail_step = 1` vs `fail_step = 3`)!
+    let check_a1_cmd = "head -n 1 state.txt | grep -qx ok && tail -n 1 state.txt | grep -qx ATTEMPT_ONE";
+    let LabCommands::Trace { action: act_a1 } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "bisect",
+        "--dir",
+        run_dir.to_str().unwrap(),
+        "--task",
+        attempt_1,
+        "--check-cmd",
+        check_a1_cmd,
+    ])
+    .expect("parse a1")
+    .command
+    else {
+        panic!("expected Trace");
+    };
+    let md_a1 = render_trace_subcommand(&act_a1).expect("bisect attempt_1");
+    assert!(
+        md_a1.contains("| 0 | 1 | root | 1 |"),
+        "attempt_1 must fail at step 1 (last_pass=0), got:\n{md_a1}"
+    );
+
+    let check_a2_cmd = "head -n 1 state.txt | grep -qx ok && tail -n 1 state.txt | grep -qx ATTEMPT_TWO";
+    let LabCommands::Trace { action: act_a2 } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "bisect",
+        "--dir",
+        run_dir.to_str().unwrap(),
+        "--attempt-id",
+        attempt_2,
+        "--check-cmd",
+        check_a2_cmd,
+    ])
+    .expect("parse a2")
+    .command
+    else {
+        panic!("expected Trace");
+    };
+    let md_a2 = render_trace_subcommand(&act_a2).expect("bisect attempt_2");
+    assert!(
+        md_a2.contains("| 2 | 3 | root | 3 |"),
+        "attempt_2 must fail at step 3 (last_pass=2), got:\n{md_a2}"
+    );
+
+    // 3. JSONL-only (`report.json.episodes.jsonl` + `failures.jsonl`) without SQLite:
+    //    Verify `GymEpisodeLedgerRecord` & `GymEpisodeForensicPacket` resolution by `attempt_id` +
+    //    `patch_receipt.jj_replay_archive_path`, and disambiguation failure on bare `task_id`!
+    let jsonl_only_dir = tmp.path().join("jsonl_only_bisect");
+    std::fs::create_dir_all(&jsonl_only_dir).expect("mkdir jsonl_only_dir");
+    let mk_pkt = |aid: &str, arch: &Path, turns: &[ActorTurnStreamRecord]| {
+        let mut pkt = build_gym_forensic_packet(
+            shared_tid,
+            4,
+            ExoEpistemicState::default(),
+            FinalizedPatchReceipt {
+                task_id: shared_tid.to_string(),
+                container_id: format!("cid-{aid}"),
+                patch_path: jsonl_only_dir.join(format!("{aid}.patch")),
+                patch_bytes: 16,
+                salvaged_via_fallback: false,
+                container_removed: true,
+                jj_replay_archive_path: Some(arch.to_path_buf()),
+                jj_replay_archive_warning: None,
+            },
+            None,
+            None,
+        );
+        pkt.episode_id = Some(aid.to_string());
+        pkt.actor_turn_records = turns.to_vec();
+        pkt
+    };
+    let rec1 = GymEpisodeLedgerRecord::Completed {
+        task_id: shared_tid.to_string(),
+        episode: Box::new(mk_pkt(attempt_1, &arch_1, &turns_1)),
+    };
+    let rec2 = GymEpisodeLedgerRecord::Completed {
+        task_id: shared_tid.to_string(),
+        episode: Box::new(mk_pkt(attempt_2, &arch_2, &turns_2)),
+    };
+    std::fs::write(
+        jsonl_only_dir.join("report.json.episodes.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&rec1).unwrap(),
+            serde_json::to_string(&rec2).unwrap()
+        ),
+    )
+    .expect("write episodes.jsonl");
+
+    let LabCommands::Trace { action: jl_ambig } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "bisect",
+        "--dir",
+        jsonl_only_dir.to_str().unwrap(),
+        "--task",
+        shared_tid,
+        "--check-cmd",
+        check_a2_cmd,
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected Trace");
+    };
+    let jl_ambig_err = render_trace_subcommand(&jl_ambig)
+        .expect_err("JSONL-only bare task_id with 2 attempts must fail closed");
+    assert!(
+        jl_ambig_err.to_string().contains(attempt_1)
+            && jl_ambig_err.to_string().contains(attempt_2)
+    );
+
+    let LabCommands::Trace { action: jl_a2 } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "bisect",
+        "--dir",
+        jsonl_only_dir.to_str().unwrap(),
+        "--attempt-id",
+        attempt_2,
+        "--check-cmd",
+        check_a2_cmd,
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected Trace");
+    };
+    let jl_md_a2 = render_trace_subcommand(&jl_a2).expect("JSONL-only bisect attempt_2 via receipt archive");
+    assert!(
+        jl_md_a2.contains("| 2 | 3 | root | 3 |"),
+        "JSONL-only attempt_2 must resolve exact turns and archive, got:\n{jl_md_a2}"
+    );
+}
