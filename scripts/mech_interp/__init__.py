@@ -54,6 +54,17 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "principal_angles_cos": (".scopes.subspace", "principal_angles_cos"),
     "principal_angles_deg": (".scopes.subspace", "principal_angles_deg"),
     "verify_nullspace_submersion": (".scopes.subspace", "verify_nullspace_submersion"),
+    "DarkAtlasAxisScore": (".scopes.dark_atlas_scope", "DarkAtlasAxisScore"),
+    "DarkAtlasBundle": (".scopes.dark_atlas_scope", "DarkAtlasBundle"),
+    "PlatosKeyMap": (".scopes.dark_atlas_scope", "PlatosKeyMap"),
+    "compute_wu_topk_basis": (".scopes.dark_atlas_scope", "compute_wu_topk_basis"),
+    "compute_wu_topk_visible_projections": (".scopes.dark_atlas_scope", "compute_wu_topk_visible_projections"),
+    "decode_vector_against_rotated_atlas": (".scopes.dark_atlas_scope", "decode_vector_against_rotated_atlas"),
+    "fit_platos_key_stiefel_map": (".scopes.dark_atlas_scope", "fit_platos_key_stiefel_map"),
+    "load_dark_atlas_bundle": (".scopes.dark_atlas_scope", "load_dark_atlas_bundle"),
+    "project_into_omega_dark": (".scopes.dark_atlas_scope", "project_into_omega_dark"),
+    "save_dark_atlas_bundle": (".scopes.dark_atlas_scope", "save_dark_atlas_bundle"),
+    "summarize_dark_atlas_scores": (".scopes.dark_atlas_scope", "summarize_dark_atlas_scores"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())
