@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use portia_core::{CanonicalSqlType, ColumnGenerationPolicy, TableSchema};
+use portia_sql::schema::{CanonicalSqlType, ColumnGenerationPolicy, TableSchema};
 use sqlx::Connection;
 
 use super::super::super::snapshot::{query_wire_page_in_savepoint, sqlite_pool, TypedDbDiff};
@@ -36,7 +36,7 @@ fn pk_indices_for_table<'a>(schema: &TableSchema, col_names: &'a [String]) -> (V
 
 fn perturb_inserted_cell_sql(
     tbl_q: &str,
-    col_schema: &portia_core::ColumnSchema,
+    col_schema: &portia_sql::schema::ColumnSchema,
     where_pk: &str,
 ) -> String {
     let col_q = qi(&col_schema.name);

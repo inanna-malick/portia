@@ -9,11 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use lark_bpe_proptest::{GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
-use portia_core::{
-    ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, GrammarCartridgeSpec, Mode,
-    PayloadGrammarAutomaton, PriorReadState, ReadCompleteness, SessionInterruptReply,
-    SessionWritePolicy, TableSchema, WriteConfirmState,
-};
+use portia_core::{GrammarCartridgeSpec, Mode, PayloadGrammarAutomaton, PriorReadState, ReadCompleteness, SessionInterruptReply, SessionWritePolicy, WriteConfirmState};
+use portia_sql::schema::{ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, TableSchema};
 use portia_runtime::CachedTurnGrammar;
 use portia_sql::bound_sql::bind_sql_for_dialect;
 use portia_sql::grammar_trie::compile_portable_lark_grammar_for_schemas_for_dialect;

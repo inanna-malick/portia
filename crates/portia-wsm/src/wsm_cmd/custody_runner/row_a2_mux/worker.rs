@@ -104,7 +104,7 @@ fn generate_single_prepared_prompt_on_worker(
         let prefill_req = WorkerRequest::Prefill {
             bank: CartridgeBank::Base,
             pen: PenOwner::HarnessPen,
-            text: LotlNormalizedWireChunk::from_user_prompt_envelope(&prompt.text),
+            text: NormalizedWireChunk::from_user_prompt_envelope(&prompt.text),
             token_batches: Vec::new(),
             reset_kv: true,
             capture_layers: Vec::new(),

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use portia_core::{ColumnSchema, TableSchema};
+use crate::schema::{ColumnSchema, TableSchema};
 use proptest::prelude::*;
 
 use crate::backend::SqlDialectKind;
@@ -17,11 +17,11 @@ fn sample_schemas() -> Vec<TableSchema> {
     let col = |name: &str| {
         ColumnSchema::new(
             name,
-            portia_core::normalize_sql_type_name("INTEGER"),
+            crate::schema::normalize_sql_type_name("INTEGER"),
             if name == "id" {
-                portia_core::ColumnConstraint::PrimaryKey
+                crate::schema::ColumnConstraint::PrimaryKey
             } else {
-                portia_core::ColumnConstraint::NotNull
+                crate::schema::ColumnConstraint::NotNull
             },
         )
     };
@@ -133,11 +133,11 @@ fn algebraic_bound_relation_cols_handles_correlated_ctes_joins_pg_case_and_reser
     let col = |name: &str| {
         ColumnSchema::new(
             name,
-            portia_core::normalize_sql_type_name("INTEGER"),
+            crate::schema::normalize_sql_type_name("INTEGER"),
             if name == "id" {
-                portia_core::ColumnConstraint::PrimaryKey
+                crate::schema::ColumnConstraint::PrimaryKey
             } else {
-                portia_core::ColumnConstraint::NotNull
+                crate::schema::ColumnConstraint::NotNull
             },
         )
     };

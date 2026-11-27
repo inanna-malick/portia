@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use portia_core::relay::{GrammarCartridgeSpec, PayloadGrammarAutomaton};
-use portia_core::{CoreProtocolError, Mode, ResultPayload};
+use portia_core::{CoreProtocolError, Mode};
+use portia_sql_types::ResultPayload;
 use serde::{Deserialize, Serialize};
 
 use super::cst_extract::extract_rust_todo_holes;
@@ -99,7 +100,7 @@ impl RustAstHoleGrammarCartridge {
                 "start: /[^\\r\\n<>]{2,320}/ (\"\\n\" /[^\\r\\n<>]{1,320}/){0,3} \"\\n</to_user>\""
                     .to_string(),
             ),
-            Mode::Result => ResultPayload::span_grammar(),
+            Mode::Result => portia_core::GrammarCartridgeSpec::result_payload(),
             Mode::Abstain => GrammarCartridgeSpec::LarkGrammar(
                 "start: /[^\\r\\n<>]{2,400}/ (\"\\n\" /[^\\r\\n<>]{1,400}/){0,5} \"\\n</to_user>\""
                     .to_string(),

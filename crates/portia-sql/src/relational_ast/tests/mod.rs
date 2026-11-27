@@ -57,7 +57,7 @@ fn relational_schema_graph_discovers_fk_edges_nullability_and_numeric_types() {
             "campaign_id",
             "alpine_levain_campaigns",
             "campaign_id",
-            portia_core::domain::ForeignKeyDeleteRule::Cascade,
+            crate::schema::ForeignKeyDeleteRule::Cascade,
         )]
     );
     assert_eq!(
@@ -72,7 +72,7 @@ fn relational_schema_graph_discovers_fk_edges_nullability_and_numeric_types() {
 
 #[test]
 fn foreign_key_delete_rules_are_observed_never_fabricated() {
-    use portia_core::domain::ForeignKeyDeleteRule;
+    use crate::schema::ForeignKeyDeleteRule;
 
     let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
     conn.execute_raw_setup(
@@ -113,7 +113,7 @@ fn foreign_key_delete_rules_are_observed_never_fabricated() {
     assert_eq!(rule_for("child_restrict"), ForeignKeyDeleteRule::Restrict);
     assert_eq!(rule_for("child_set_null"), ForeignKeyDeleteRule::SetNull);
 
-    let converted = portia_core::domain::ForeignKeyEdge::from(
+    let converted = crate::schema::ForeignKeyEdge::from(
         graph
             .foreign_keys
             .iter()
@@ -192,7 +192,7 @@ fn relational_schema_graph_records_skipped_checks_and_fk_subtrees() {
         "campaign_id",
         "alpine_poster_links",
         "campaign_id",
-        portia_core::domain::ForeignKeyDeleteRule::NoAction,
+        crate::schema::ForeignKeyDeleteRule::NoAction,
     ));
     assert_eq!(fk_graph.fk_subtree_depth("alpine_levain_campaigns"), 2);
 }

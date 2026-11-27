@@ -128,32 +128,32 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
 
 
     assert_eq!(TURN_OPEN_PREFILL, "<|im_start|>assistant\n<think>\n[MODE:");
-    let mut lotl_relay = RelayMachine::new();
-    lotl_relay
+    let mut wire_relay = RelayMachine::new();
+    wire_relay
         .flush_harness_prefill(|_| vec![248045, 74455, 198, 248068, 198, 58, 22098, 25])
         .unwrap();
-    lotl_relay.step_trunk_token(18104, " READ]").unwrap();
-    lotl_relay
+    wire_relay.step_trunk_token(18104, " READ]").unwrap();
+    wire_relay
         .flush_harness_prefill(|_| vec![198, 19860, 25])
         .unwrap();
-    lotl_relay
+    wire_relay
         .step_trunk_token(1000, " Read bgp_incidents row.\n")
         .unwrap();
-    lotl_relay
+    wire_relay
         .flush_harness_prefill(|_| vec![248069, 198, 248058, 198])
         .unwrap();
-    lotl_relay
+    wire_relay
         .step_trunk_token(
             2000,
             "SELECT * FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04'\n</tool_call>",
         )
         .unwrap();
-    let lotl_completed = lotl_relay
+    let wire_completed = wire_relay
         .into_completed_turn(|_| vec![248046, 198])
         .unwrap();
-    assert_eq!(lotl_completed.mode, Mode::Read);
+    assert_eq!(wire_completed.mode, Mode::Read);
     assert_eq!(
-        lotl_completed.payload,
+        wire_completed.payload,
         "SELECT * FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04'"
     );
 }

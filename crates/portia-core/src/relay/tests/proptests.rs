@@ -80,7 +80,7 @@ proptest! {
         let raw_tr = format!(
             "<|im_start|>user\n<tool_response>\n{{\"z_key\": {val_z}, \"a_key\": {val_a}}}\n</tool_response><|im_end|>\n"
         );
-        let norm_tr = normalize_lotl_wire_chunk(&raw_tr, None);
+        let norm_tr = normalize_wire_chunk(&raw_tr, None);
         let expected_tr = format!(
             "<|im_start|>user\n<tool_response>\n{{\"z_key\":{val_z},\"a_key\":{val_a}}}\n</tool_response><|im_end|>\n"
         );
@@ -88,7 +88,7 @@ proptest! {
     }
 
     #[test]
-    fn prop_lotl_normalized_wire_chunk_is_idempotent_for_arbitrary_strings(
+    fn prop_normalized_wire_chunk_is_idempotent_for_arbitrary_strings(
         raw in any::<String>(),
         mode_choice in 0usize..7usize,
     ) {
@@ -97,15 +97,15 @@ proptest! {
         } else {
             None
         };
-        let once = LotlNormalizedWireChunk::normalize(&raw, selected_mode);
-        let twice = LotlNormalizedWireChunk::normalize(once.as_str(), selected_mode);
+        let once = NormalizedWireChunk::normalize(&raw, selected_mode);
+        let twice = NormalizedWireChunk::normalize(once.as_str(), selected_mode);
         prop_assert_eq!(twice.as_str(), once.as_str());
         prop_assert_eq!(
             serde_json::to_value(&once).unwrap(),
             serde_json::Value::String(once.as_str().to_string())
         );
         let raw_json = serde_json::to_string(&raw).unwrap();
-        let via_serde: LotlNormalizedWireChunk = serde_json::from_str(&raw_json).unwrap();
+        let via_serde: NormalizedWireChunk = serde_json::from_str(&raw_json).unwrap();
         prop_assert_eq!(via_serde, once);
     }
 
@@ -219,7 +219,7 @@ proptest! {
     }
 
     #[test]
-    fn prop_lotl_normalized_wire_chunk_is_idempotent_on_adversarial_tag_and_json_mixes(
+    fn prop_normalized_wire_chunk_is_idempotent_on_adversarial_tag_and_json_mixes(
         fragments in proptest::collection::vec(
             prop_oneof![
                 Just("\n<|im_end|>\n".to_string()),
@@ -246,11 +246,11 @@ proptest! {
             None
         };
         let raw = fragments.concat();
-        let once = LotlNormalizedWireChunk::normalize(&raw, selected_mode);
-        let twice = LotlNormalizedWireChunk::normalize(once.as_str(), selected_mode);
+        let once = NormalizedWireChunk::normalize(&raw, selected_mode);
+        let twice = NormalizedWireChunk::normalize(once.as_str(), selected_mode);
         prop_assert_eq!(&twice, &once);
         let raw_json = serde_json::to_string(&raw).unwrap();
-        let via_serde: LotlNormalizedWireChunk = serde_json::from_str(&raw_json).unwrap();
+        let via_serde: NormalizedWireChunk = serde_json::from_str(&raw_json).unwrap();
         prop_assert_eq!(via_serde, once);
     }
 }

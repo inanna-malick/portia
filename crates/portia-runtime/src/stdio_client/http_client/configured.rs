@@ -25,7 +25,7 @@ use portia_core::relay::protocol::{
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk, Mode,
     PenOwner,
 };
 use std::path::PathBuf;
@@ -255,7 +255,7 @@ impl WorkerTransport for ConfiguredWorkerClient {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
         capture: &CaptureRequest,
     ) -> Result<PrefillOutcome> {
@@ -272,7 +272,7 @@ impl WorkerTransport for ConfiguredWorkerClient {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
     ) -> Result<PrefillOutcome> {
         match self {

@@ -2,7 +2,7 @@
 //! cell decoding into `serde_json::Value` (`0` `sqlx::AnyPool`).
 
 use anyhow::Result;
-pub use portia_core::format_sql_blob_cell;
+pub use portia_sql_types::format_sql_blob_cell;
 use sqlx::mysql::{MySqlPool, MySqlRow};
 use sqlx::postgres::{PgPool, PgRow};
 use sqlx::sqlite::{SqlitePool, SqliteRow};

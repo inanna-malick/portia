@@ -5,7 +5,7 @@ use super::kripke;
 use super::*;
 use crate::procedural_sql::prompt_contract::SqlPromptLexemeScanner;
 use crate::procedural_sql::schema::qi;
-use portia_core::TableSchema;
+use portia_sql::schema::TableSchema;
 use portia_sql::NormalizedProbeCommand;
 use serde::Deserialize;
 use std::collections::BTreeSet;

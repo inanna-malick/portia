@@ -195,7 +195,7 @@ pub fn replay_wire_spans_into_worker<W: WorkerTransport + ?Sized>(
     while let Some((span, rest)) = remaining.split_first() {
         let bank = policy.resolve(span.requested_bank);
         if span.token_ids.is_empty() {
-            worker.prefill_untraced(bank, span.pen, span.to_lotl_chunk(), disp)?;
+            worker.prefill_untraced(bank, span.pen, span.to_wire_chunk(), disp)?;
             remaining = rest;
         } else {
             let count = 1 + rest.iter().take_while(|next| {

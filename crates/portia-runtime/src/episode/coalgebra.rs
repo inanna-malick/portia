@@ -859,7 +859,7 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
             requested_bank: req_bank,
             resolved_bank: res_bank,
             pen: PenOwner::HarnessPen,
-            chunk: obs_chunk.into_lotl(),
+            chunk: obs_chunk.into_normalized(),
             token_batches: Vec::new(),
             kv_disposition: KvPrefillDisposition::AppendIntraTurnKv,
         };

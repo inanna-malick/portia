@@ -246,7 +246,7 @@ impl NurseryBatchSweepSummary {
     }
 }
 
-/// Build the initial Pretrain-LOTL user prompt for a [`LiveRustAstDailyDriver`] at `coord`.
+/// Build the initial normalized user prompt for a [`LiveRustAstDailyDriver`] at `coord`.
 pub fn build_rust_hylo_nursery_initial_user_prompt(
     coord: &RustFixture,
     driver: &LiveRustAstDailyDriver,

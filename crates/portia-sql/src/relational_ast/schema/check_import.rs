@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use portia_core::hylo::CollapsibleExt;
-use portia_core::{ColumnSchema, TableSchema};
+use crate::schema::{ColumnSchema, TableSchema};
 
 use crate::relational_ast::{SqlColumnRef, SqlPredicateAst, SqlPredicateFrame, SqlScalarValue};
 

@@ -5,7 +5,7 @@ mod selectors;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use portia_core::{SqlScalar, TypedRelation};
+use portia_sql::{SqlScalar, TypedRelation};
 use portia_sql::SqlxMultiDbBackend;
 
 use crate::procedural_sql::prompts::ScenarioLanguage;
@@ -521,7 +521,7 @@ impl LiveWorldState {
                     .zip(row)
                     .map(|(k, v)| (k, SqlScalar::try_from(v).expect("flat SQL cell")))
                     .collect::<Vec<_>>();
-                portia_core::ResultRowObject::try_from(cells).expect("unique result columns")
+                portia_sql::ResultRowObject::try_from(cells).expect("unique result columns")
             })
             .collect();
         let summary = [
@@ -535,7 +535,7 @@ impl LiveWorldState {
             "Baris yang diminta telah diambil.",
         ][lang.index()]
         .to_owned();
-        serde_json::to_string(&portia_core::ResultPayload { rows, summary })
+        serde_json::to_string(&portia_sql::ResultPayload { rows, summary })
             .expect("serialize result")
     }
 }

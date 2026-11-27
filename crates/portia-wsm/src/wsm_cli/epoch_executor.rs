@@ -11,7 +11,7 @@ use portia_core::relay::protocol::sibling_deflation::{
     BranchlessBankMuxWireSpec, GenerateRawTokensRequest,
 };
 use portia_core::relay::QwenStopReason;
-use portia_core::{CartridgeBank, LotlNormalizedWireChunk, PenOwner};
+use portia_core::{CartridgeBank, NormalizedWireChunk, PenOwner};
 use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
 use portia_worlds_extra::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind, CategoryGrader,
@@ -280,7 +280,7 @@ impl LiveQwenEpochExecutor {
             let prefill_req = WorkerRequest::Prefill {
                 bank: self.active_bank,
                 pen: PenOwner::HarnessPen,
-                text: LotlNormalizedWireChunk::from_user_prompt_envelope(&formatted),
+                text: NormalizedWireChunk::from_user_prompt_envelope(&formatted),
                 token_batches: Vec::new(),
                 reset_kv: true,
                 capture_layers: Vec::new(),

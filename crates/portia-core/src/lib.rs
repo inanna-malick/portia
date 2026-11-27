@@ -7,13 +7,13 @@
 //! shared set of phase and coordinate newtypes:
 //! - **Shared Phase & Coordinate Spine:** [`Mode`], [`RouteTag`], [`CartridgeBank`], [`MountPolicy`],
 //!   [`PenOwner`], [`LayerIndex`], [`TokenId`], [`BaseIntermediateSize`], [`PhysicalSlotIndex`], and
-//!   [`LotlNormalizedWireChunk`].
+//!   [`NormalizedWireChunk`].
 //! - **Why Two Stages ([`SpanGrammarSource`]):** Weight circuits (`ir::Circuit`) are compiled **once
 //!   per base checkpoint** (`CompileTime`) and remain **schema-agnostic** across any database —
 //!   composing $K$ unimodal `Locus` sub-cone diodes (`2K` slots, e.g. `20` `EpistemicRuleTag`s = `40` slots)
 //!   into piecewise-linear non-convex [`Mode`] regions on [`CartridgeBank::OrientTrunk`] — whereas
 //!   relational grammars (`EpistemicSqlGrammarCartridge`) evolve **per turn** (`TurnTime`, `< 2 ms`)
-//!   as `SHOW TABLES;` and `DESCRIBE <table>;` progressively unlock live [`TableSchema`]s.
+//!   as `SHOW TABLES;` and `DESCRIBE <table>;` progressively unlock live table metadata.
 //!   At runtime, [`relay::RelayMachine`] mounts `CartridgeBank` slots and activates `GrammarCartridgeSpec`
 //!   masks on the exact same BPE token boundaries (`|ActivePen(t)| == 1`).
 
@@ -45,12 +45,7 @@ pub use coords::{
     VisitIndex, VisitStepIndex,
 };
 pub use domain::{
-    format_sql_blob_cell, normalize_sql_type_name, CanonicalF64, CanonicalSqlType,
-    ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, EpistemicRuleTag, FirstRowAbortReason,
-    PriorReadState, ProjectionMatch, ReadCompleteness, ReadTruncationReason, RelationKind,
-    ResultPayload, ResultPayloadError, ResultRowObject, ResultRowPresence, SessionInterruptReply,
-    SessionPolicyError, SessionResumeAction, SessionWritePolicy, SqlScalar, TableSchema,
-    TypedRelation, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
+    EpistemicRuleTag, FirstRowAbortReason, PriorReadState, ReadCompleteness, ReadTruncationReason, ResultRowPresence, SessionInterruptReply, SessionPolicyError, SessionResumeAction, SessionWritePolicy, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
 };
 pub use exo::{
     decode_strict_json_object, validate_framed_wire, AnchorExecVerdict, CaptureSpecItem,
@@ -98,7 +93,7 @@ pub use relay::{
     ExoIsaTurnRequestSpec, GenerateRawTokensBatchReply, GenerateRawTokensBatchRequest,
     GenerateRawTokensReply, GenerateRawTokensRequest, GrammarCartridgeSpec, InklingExoIsaProtocol,
     InspectBf16ForwardReply, InspectBf16ForwardRequest, KvPrefillDisposition, LayerHookPoint,
-    LegalModeSet, LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton,
+    LegalModeSet, NormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton,
     PlannedTrunkStep, PostDivergenceBranchSpan, PreDivergenceCursor, PreDivergenceCursorSource,
     QwenChatMlProtocol, QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
     QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec,

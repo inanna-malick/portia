@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use portia_core::domain::ForeignKeyDeleteRule;
+use crate::schema::ForeignKeyDeleteRule;
 use portia_core::WriteConfirmState;
 use sea_schema::mysql::def::{
     NumericAttr as MyNum, StringAttr as MyStr, TimeAttr as MyTime, Type as MyType,
@@ -327,7 +327,8 @@ fn guarded_backend_rejects_an_updatable_view_before_any_trigger_runs() {
 
 #[test]
 fn sqlite_view_computed_columns_infer_types_out_of_order_and_preserve_numeric_lark_partition() {
-    use portia_core::{GrammarCartridgeSpec, Mode, RelationKind};
+    use portia_core::{GrammarCartridgeSpec, Mode};
+    use crate::schema::RelationKind;
     use crate::grammar_trie::compile_portable_lark_grammar_for_schemas;
 
     let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
@@ -466,7 +467,7 @@ fn three_dialect_column_generation_policy_discovery_and_describe_wire_layout_hol
         classify_mysql_column_generation, classify_postgres_column_generation,
         format_describe_table_rows,
     };
-    use portia_core::ColumnGenerationPolicy;
+    use crate::schema::ColumnGenerationPolicy;
 
     let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
     db.execute_raw_setup(
@@ -494,7 +495,7 @@ fn three_dialect_column_generation_policy_discovery_and_describe_wire_layout_hol
     .unwrap();
 
     let rowid_sc = db.discover_table_schema("rowid_auto").unwrap();
-    let gen_by_name = |sc: &portia_core::TableSchema, col: &str| {
+    let gen_by_name = |sc: &crate::schema::TableSchema, col: &str| {
         sc.columns
             .iter()
             .find(|c| c.name == col)

@@ -1,16 +1,15 @@
 //! Pure-Rust Clarabel SOCP + `faer` weight-cartridge compilation facade (`portia-cli compile`),
-//! bridging `portia_sql` target schema discovery onto [`portia_compiler::cartridge_compile`].
+//! validating the optional SQL target before invoking [`portia_compiler::cartridge_compile`].
 
 pub use portia_compiler::cartridge_compile::*;
 
 use anyhow::{bail, Result};
 use portia_compiler::wire::WireCartridgeManifestJson;
-use portia_core::TableSchema;
 use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 use std::path::Path;
 
-fn discover_target_tables(db: Option<&Path>) -> Result<Option<Vec<TableSchema>>> {
-    let Some(db_path) = db else { return Ok(None) };
+fn validate_target_database(db: Option<&Path>) -> Result<()> {
+    let Some(db_path) = db else { return Ok(()) };
     let raw_db = db_path.to_string_lossy();
     let target = DbTarget::parse(&raw_db).map_err(|e| portia_sql::scrub_db_url_error(e, &raw_db))?;
     if let DbTarget::SqliteFile(ref p) = target {
@@ -25,7 +24,7 @@ fn discover_target_tables(db: Option<&Path>) -> Result<Option<Vec<TableSchema>>>
         .map_err(|e| portia_sql::scrub_db_url_error(e, &raw_db))?;
     backend
         .discover_schemas_metadata()
-        .map(Some)
+        .map(|_| ())
         .map_err(|e| portia_sql::scrub_db_url_error(e, &raw_db))
 }
 
@@ -36,13 +35,13 @@ pub fn compile_cartridge_for_target(
     readout_mode: TargetReadoutPolicy,
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    let tables = discover_target_tables(db)?;
+    validate_target_database(db)?;
     let mut_mode = CompileSessionMutability::from_read_only(mutability.is_read_only());
-    compile_cartridge_for_tables(
+    compile_cartridge_with_plan_validator(
         input_json,
-        tables.as_deref(),
         mut_mode,
         readout_mode,
         out_json,
+        portia_sql::recipes::validate_sql_plan,
     )
 }

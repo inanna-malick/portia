@@ -41,3 +41,5 @@ All SQL world generation, counterfactual calibration (`--oracle-capture-out`), m
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo clippy -p portia-nursery -p portia-lab --all-targets -- -D warnings"
 nix-shell --run "CARGO_BUILD_JOBS=2 PROPTEST_CASES=32 cargo test -p portia-nursery"
 ```
+
+SQL worlds use `portia_sql::schema` for catalog metadata and `portia_sql::ResultPayload` for typed result grading.

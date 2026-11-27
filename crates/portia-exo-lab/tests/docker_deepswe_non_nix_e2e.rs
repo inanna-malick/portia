@@ -23,7 +23,7 @@ use portia_core::exo::{
 use portia_core::relay::protocol::{ExoIsaTurnOutput, ExoIsaTurnRequestSpec};
 use portia_core::relay::{BankResolutionPolicy, PenSpanRecord, RelayPhase};
 use portia_core::{
-    CartridgeBank, ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
+    CartridgeBank, ExoRoleStance, KvPrefillDisposition, NormalizedWireChunk, PenOwner,
 };
 use portia_exo::scheduler::estimate_charter_tokens;
 use portia_exo::{
@@ -248,7 +248,7 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
         &mut self,
         _bank: CartridgeBank,
         _pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
     ) -> RuntimeResult<PrefillOutcome> {

@@ -150,6 +150,7 @@ fn compile_geometry_preserves_imbalanced_negatives_for_exact_kkt_active_set() {
     let spec = episode_spec(1024, 600);
     let path = write_spec(tmp.path(), "imbalanced.json", &spec);
     let prep = crate::cartridge_compile::prepare::prepare_compile_inputs(
+        CompileCartridgeInputSpec::read(&path).unwrap(),
         &path,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
@@ -232,6 +233,7 @@ fn compile_geometry_keeps_rare_on_cursor_sub_stratum_rows_verbatim() {
     let spec = merged_episode_spec(d, n_probe);
     let path = write_spec(tmp.path(), "merged_on_cursor.json", &spec);
     let prep = crate::cartridge_compile::prepare::prepare_compile_inputs(
+        CompileCartridgeInputSpec::read(&path).unwrap(),
         &path,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,

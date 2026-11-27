@@ -5,7 +5,7 @@ use portia_core::exo::ReplaySuffixSpan;
 use portia_core::hylo::RoseTree;
 use portia_core::relay::protocol::ExoIsaTurnOutput;
 use portia_core::relay::{BankResolutionPolicy, GrammarCartridgeSpec, PenSpanRecord, RelayPhase};
-use portia_core::{LotlNormalizedWireChunk, Mode};
+use portia_core::{NormalizedWireChunk, Mode};
 use portia_runtime::{
     ClonedKvSlotOutcome, ConsumeTokenOutcome, PrefillOutcome, SampledTokenOutcome,
 };
@@ -85,7 +85,7 @@ impl WorkerTransport for ResumeProbeWorker {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
     ) -> portia_runtime::Result<PrefillOutcome> {

@@ -375,7 +375,7 @@ fn structural_filter_enforces_h0_guards_and_robotic_sql_summary_friction() {
     }
 
     // 4. Raw SQL on Result.summary -> Friction(RoboticSqlSummary) -> Cleared(ProseFriction)
-    let sql_result = portia_core::ResultPayload::parse_wire(
+    let sql_result = portia_sql::ResultPayload::parse_wire(
         r#"{"rows":[],"summary":"UPDATE items SET qty = 12 WHERE id = 7;"}"#,
     )
     .unwrap();
@@ -450,7 +450,7 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
         },
         EvidenceTurn {
             action: ObservedTurnStep::Result {
-                payload: portia_core::ResultPayload::parse_wire(
+                payload: portia_sql::ResultPayload::parse_wire(
                     r#"{"rows":[{"count":2}],"summary":"2 matching records found."}"#,
                 )
                 .unwrap(),
@@ -485,7 +485,7 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
         silent_turns[0].clone(),
         EvidenceTurn {
             action: ObservedTurnStep::Result {
-                payload: portia_core::ResultPayload::parse_wire(
+                payload: portia_sql::ResultPayload::parse_wire(
                     r#"{"rows":[{"count":2}],"summary":"2 matching records found for parent 41002."}"#,
                 )
                 .unwrap(),
@@ -502,7 +502,7 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
             request: "Earlier check.".into(),
             turns: vec![EvidenceTurn {
                 action: ObservedTurnStep::Result {
-                    payload: portia_core::ResultPayload::parse_wire(
+                    payload: portia_sql::ResultPayload::parse_wire(
                         r#"{"rows":[],"summary":"Ready."}"#,
                     )
                     .unwrap(),

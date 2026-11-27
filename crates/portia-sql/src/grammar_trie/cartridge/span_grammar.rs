@@ -169,7 +169,7 @@ pub fn compile_epistemic_span_grammar(
                 } else {
                     (0, None)
                 };
-                return Ok(portia_core::ResultPayload::span_grammar_with_row_bounds(
+                return Ok(portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(
                     min_rows, max_rows,
                 ));
             }

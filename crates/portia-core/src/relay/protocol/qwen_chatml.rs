@@ -11,7 +11,7 @@ use crate::relay::{
     TypedTurnAction, TURN_OPEN_PREFILL,
 };
 use crate::{
-    CartridgeBank, CoreProtocolError, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
+    CartridgeBank, CoreProtocolError, KvPrefillDisposition, NormalizedWireChunk, Mode,
     PenOwner, RouteTag,
 };
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,7 @@ impl PayloadGrammarAutomaton for QwenTurnGrammarSpec {
             return spec.clone();
         }
         match mode {
-            Mode::Result => crate::ResultPayload::span_grammar(),
+            Mode::Result => crate::GrammarCartridgeSpec::result_payload(),
             Mode::Probe | Mode::Read | Mode::Write | Mode::Ask | Mode::Abstain => {
                 GrammarCartridgeSpec::Unconstrained
             }
@@ -90,7 +90,7 @@ fn build_harness_prefill_step(
     relay.state.grammar_mounted_for_phase = None;
     let requested_bank = relay.active_requested_cartridge_bank();
     let resolved_bank = relay.active_cartridge_bank();
-    let chunk = LotlNormalizedWireChunk::normalize(
+    let chunk = NormalizedWireChunk::normalize(
         &relay.state.pending_harness_prefill,
         relay.selected_mode(),
     );

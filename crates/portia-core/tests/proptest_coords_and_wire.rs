@@ -889,7 +889,7 @@ proptest! {
             if machine.active_pen() == PenOwner::HarnessPen {
                 let sel = machine.selected_mode();
                 machine.flush_harness_prefill(|txt| {
-                    let norm = portia_core::LotlNormalizedWireChunk::normalize(txt, sel);
+                    let norm = portia_core::NormalizedWireChunk::normalize(txt, sel);
                     norm.as_str().bytes().take(4).map(u32::from).collect()
                 }).expect("machine prefill");
             } else {
@@ -899,7 +899,7 @@ proptest! {
             }
         }
         let imperative_completed = machine.into_completed_turn(|txt| {
-            let norm = portia_core::LotlNormalizedWireChunk::normalize(txt, Some(mode));
+            let norm = portia_core::NormalizedWireChunk::normalize(txt, Some(mode));
             norm.as_str().bytes().take(4).map(u32::from).collect()
         }).expect("machine complete");
 

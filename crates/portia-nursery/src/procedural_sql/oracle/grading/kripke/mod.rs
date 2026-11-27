@@ -14,7 +14,7 @@ pub(super) use zero_row_reads::witness_zero_row_read_query;
 use super::super::snapshot::{query_wire_page_in_savepoint, sqlite_pool};
 use super::*;
 use crate::procedural_sql::schema::{qi, sql_str, PrimaryKeyValue};
-use portia_core::{CanonicalSqlType, TableSchema};
+use portia_sql::schema::{CanonicalSqlType, TableSchema};
 use sqlx::Connection;
 
 pub(super) fn is_world_decoy_column(world: &ProceduralSqlWorld, col_name: &str) -> bool {

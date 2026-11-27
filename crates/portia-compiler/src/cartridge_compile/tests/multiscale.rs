@@ -42,6 +42,7 @@ fn compile_multiscale_episode_reverifies_from_the_written_manifest() {
                 .expect("written manifest must round-trip");
         let stamp = emitted.bisimulation_receipt.as_ref().unwrap().clone();
         let prep = crate::cartridge_compile::prepare::prepare_compile_inputs(
+            CompileCartridgeInputSpec::read(&in_path).unwrap(),
             &in_path,
             CompileSessionMutability::ReadWrite,
             TargetReadoutPolicy::ProductionCheckpointOnly,

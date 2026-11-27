@@ -272,7 +272,7 @@ pub struct SessionTurnTraceEntry {
     pub plan: String,
     pub payload: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<portia_core::ResultPayload>,
+    pub result: Option<portia_sql::ResultPayload>,
     pub ok: bool,
     pub db_version: u64,
     pub rows_affected: usize,

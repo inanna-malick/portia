@@ -9,7 +9,8 @@ use crate::{
     SessionMutability, SqlQueryBudget,
 };
 use anyhow::Result;
-use portia_core::{LegalModeSet, Mode, TableSchema, WriteConfirmState};
+use portia_core::{LegalModeSet, Mode, WriteConfirmState};
+use crate::schema::TableSchema;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 

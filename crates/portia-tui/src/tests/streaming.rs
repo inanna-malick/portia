@@ -73,7 +73,7 @@ fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
         route: Mode::Result.route_tag(),
         plan: "Summarize completed settlement.".to_string(),
         payload: format!("<result>{settled_json}</result>"),
-        result: Some(portia_core::ResultPayload::parse_wire(settled_json).unwrap()),
+        result: Some(portia_sql::ResultPayload::parse_wire(settled_json).unwrap()),
         single_pen_verified: PenScheduleVerification::Verified,
     });
 
@@ -107,7 +107,7 @@ fn structured_result_displays_literal_route_tags_inside_cells() {
         route: Mode::Result.route_tag(),
         plan: "Report markup.".to_string(),
         payload: format!("<result>{raw_json}</result>"),
-        result: Some(portia_core::ResultPayload::parse_wire(raw_json).unwrap()),
+        result: Some(portia_sql::ResultPayload::parse_wire(raw_json).unwrap()),
         single_pen_verified: PenScheduleVerification::Verified,
     });
     let frame = render_two_pane_tui_frame(&state, 132, 44, false);

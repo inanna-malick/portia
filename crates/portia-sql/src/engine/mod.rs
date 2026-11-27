@@ -16,7 +16,7 @@ pub use authorizer::{
     DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
 };
 pub use order::reference_order_ranks;
-pub use portia_core::SqlScalar;
+pub use portia_sql_types::SqlScalar;
 pub use query_ast::{
     insert_has_destructive_conflict_clause, parse_normalized_probe_command_typed_for_dialect,
     parse_read_or_probe_tables, parse_single_write_target_table, NormalizedProbeCommand,

@@ -5,7 +5,7 @@ use crate::{
     TwoPaneTuiState,
 };
 use portia_core::bpe::TOKEN_IM_START;
-use portia_core::domain::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
+use portia_sql::schema::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
 use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, Mode, PenOwner};
 use portia_sql::TableSchemaInfo;

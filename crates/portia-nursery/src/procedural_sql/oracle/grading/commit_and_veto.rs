@@ -8,7 +8,9 @@ use crate::procedural_sql::oracle::{
     BoundSqlStatement, BranchTaskKind, ClearanceCode, ObservedTurnStep, ProceduralSqlWorld,
     ScenarioBranchNode, TypedDbSnapshot, WriteResolution,
 };
-use portia_core::{Mode, SqlScalar, TableSchema, TypedRelation};
+use portia_core::Mode;
+use portia_sql::{SqlScalar, TypedRelation};
+use portia_sql::schema::TableSchema;
 use portia_sql::session::strip_markdown_code_fence;
 use portia_sql::SqlxMultiDbBackend;
 use std::collections::BTreeSet;

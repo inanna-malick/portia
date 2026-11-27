@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use portia_core::{SqlScalar, TypedRelation};
+use portia_sql::{SqlScalar, TypedRelation};
 use portia_sql::{DbTarget, LiveSqlxPool, SqlQueryBudget, SqlxMultiDbBackend};
 use serde::{Deserialize, Serialize};
 use sqlx::{sqlite::SqlitePool, Column, Executor, Row, TypeInfo, ValueRef};
@@ -377,7 +377,7 @@ mod tests {
             vec![
                 vec![
                     SqlScalar::Bool(true),
-                    SqlScalar::Text(portia_core::format_sql_blob_cell(&[0, 1]))
+                    SqlScalar::Text(portia_sql::format_sql_blob_cell(&[0, 1]))
                 ];
                 61
             ]

@@ -7,6 +7,29 @@ use crate::wire::layer::LayerMap;
 use portia_core::{CartridgeBank, LayerIndex, Mode};
 use std::collections::BTreeMap;
 
+#[test]
+fn compile_cartridge_rejects_zero_stages_and_unvalidated_domain_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("capture.json");
+    let output = dir.path().join("cartridge.json");
+    for (count, expected) in [
+        (0, "causal_stage_count must be positive"),
+        (1, "requires an explicit domain plan validator"),
+    ] {
+        let capture = serde_json::json!({"lowered_circuit_plan": {"causal_stage_count": count}});
+        std::fs::write(&input, serde_json::to_vec(&capture).unwrap()).unwrap();
+        let err = compile_cartridge(
+            &input,
+            CompileSessionMutability::ReadWrite,
+            TargetReadoutPolicy::AllowSyntheticFixtures,
+            &output,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+        assert!(!output.exists());
+    }
+}
+
 fn unit_vec(d: usize, idx: usize) -> Vec<f64> {
     let mut v = vec![0.0; d];
     v[idx] = 1.0;

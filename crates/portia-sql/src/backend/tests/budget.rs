@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
-use portia_core::{ColumnConstraint, GrammarCartridgeSpec, Mode, WriteConfirmState};
+use portia_core::{GrammarCartridgeSpec, Mode, WriteConfirmState};
+use crate::schema::ColumnConstraint;
 
 use crate::engine::{QualifiedTableRef, SqlWriteOp};
 use crate::grammar_trie::compile_portable_lark_grammar_for_schemas;

@@ -83,7 +83,7 @@ fn dual_span_and_per_mode_programs_lower_with_disjoint_static_dynamic_slots_and_
             "c_bad",
             "t_41c",
             "c_009",
-            portia_core::domain::ForeignKeyDeleteRule::NoAction,
+            portia_sql::schema::ForeignKeyDeleteRule::NoAction,
         )
     )
     .is_err());

@@ -16,7 +16,7 @@ use portia_nursery::procedural_sql::{
     ReferenceTurnStep, ScenarioBranchNode, ScenarioBranchTree, StepDriverEffect, StepHarvestRole,
     WarmFollowupKind, WorldPartition,
 };
-use portia_runtime::format_lotl_user_prompt_envelope;
+use portia_runtime::format_user_prompt_envelope;
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
 use std::{borrow::Cow, sync::Arc};
 
@@ -204,7 +204,7 @@ pub(super) fn fast_forward_node_on_driver(
         driver.begin_new_task();
     }
     driver.set_read_only(node.is_read_only())?;
-    wire.push_str(&format_lotl_user_prompt_envelope(&node.user_prompt));
+    wire.push_str(&format_user_prompt_envelope(&node.user_prompt));
 
     for step in &node.reference_steps {
         let legal = driver.legal_modes()?;
@@ -413,7 +413,7 @@ fn harvest_trajectory(
     let target_nid = target.node_id();
     driver.set_read_only(target.is_read_only())?;
     let room_wire_start = wire.len();
-    wire.push_str(&format_lotl_user_prompt_envelope(&target.user_prompt));
+    wire.push_str(&format_user_prompt_envelope(&target.user_prompt));
     validate_alternating_chatml_roles(&wire)?;
 
     for step in steps {

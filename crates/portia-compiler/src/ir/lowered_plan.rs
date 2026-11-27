@@ -4,7 +4,6 @@
 //! shipped `Qwen3.5` `LoweredSqlCircuitPlan` artifacts (`ir::lowered_plan`).
 
 use crate::error::V2CompilerError;
-use crate::ir::scale_recipe::{LoweredSqlCircuitPlan, SQL_CIRCUIT_PLAN_SCHEMA_VERSION};
 use crate::ir::{CaptureStageSpec, Circuit, HostSpan, Organ, WireLeaf};
 use crate::numerics::{canonicalize_zero_f64, read_activation_sidecar_with_sha256};
 use portia_core::{
@@ -53,9 +52,6 @@ pub struct SidecarBindingReceipt {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "domain", rename_all = "snake_case")]
 pub enum CircuitDomainSpec {
-    Sql {
-        legacy_sql_plan: Box<LoweredSqlCircuitPlan>,
-    },
     CategoryDiscourse {
         stratum_filter: Option<String>,
         require_exact_bf16_zero: bool,
@@ -70,16 +66,13 @@ pub enum CircuitDomainSpec {
     },
 }
 
-impl CircuitDomainSpec {
-    const fn domain_label(&self) -> &'static str {
-        match self {
-            Self::Sql { .. } => "sql",
-            Self::CategoryDiscourse { .. } => "category_discourse",
-            Self::CategoryReduction { .. } => "category_reduction",
-            Self::Custom { .. } => "custom",
-        }
-    }
+/// Optional circuit and topology constraints supplied by a domain adapter.
+pub trait PlanDomain {
+    fn embedded_circuit(&self) -> Option<&Circuit> { None }
+    fn validate_topology(&self, _topology: &PlanTopologyWitness) -> Result<(), V2CompilerError> { Ok(()) }
 }
+
+impl PlanDomain for CircuitDomainSpec {}
 
 /// Topology capability snapshot validated at lowering time (`Qwen3` vs `Qwen3.5`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,11 +87,11 @@ pub struct PlanTopologyWitness {
 
 /// Versioned domain-parametric lowered circuit plan (`v2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LoweredCircuitPlan {
+pub struct LoweredCircuitPlan<D = CircuitDomainSpec> {
     pub schema_version: String,
     pub placement: CircuitPlacementKind,
     pub topology: Option<PlanTopologyWitness>,
-    pub domain_spec: CircuitDomainSpec,
+    pub domain_spec: D,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit: Option<Circuit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -313,57 +306,7 @@ fn validate_circuit_subtree(
     }
 }
 
-impl LoweredCircuitPlan {
-    /// Lift an existing `Qwen3.5` [`LoweredSqlCircuitPlan`] losslessly into `v2`.
-    #[must_use]
-    pub fn from_sql_plan(sql_plan: LoweredSqlCircuitPlan) -> Self {
-        Self {
-            schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
-            placement: CircuitPlacementKind::DynamicRuntimeSpan,
-            topology: None,
-            domain_spec: CircuitDomainSpec::Sql {
-                legacy_sql_plan: Box::new(sql_plan),
-            },
-            circuit: None,
-            capture_stages: Vec::new(),
-            sidecar_bindings: Vec::new(),
-        }
-    }
-
-    /// Project a `Sql`-domain [`LoweredCircuitPlan`] back to [`LoweredSqlCircuitPlan`].
-    pub fn try_into_sql_plan(self) -> Result<LoweredSqlCircuitPlan, V2CompilerError> {
-        if self.schema_version != CIRCUIT_PLAN_V2_SCHEMA_VERSION {
-            return Err(V2CompilerError::InvalidConfig {
-                context: "LoweredCircuitPlan::try_into_sql_plan",
-                reason: format!(
-                    "expected schema_version {CIRCUIT_PLAN_V2_SCHEMA_VERSION:?}, got {:?}",
-                    self.schema_version
-                ),
-            });
-        }
-        match self.domain_spec {
-            CircuitDomainSpec::Sql { legacy_sql_plan } => {
-                if legacy_sql_plan.schema_version != SQL_CIRCUIT_PLAN_SCHEMA_VERSION {
-                    return Err(V2CompilerError::InvalidConfig {
-                        context: "LoweredCircuitPlan::try_into_sql_plan",
-                        reason: format!(
-                            "expected SQL schema_version {SQL_CIRCUIT_PLAN_SCHEMA_VERSION:?}, got {:?}",
-                            legacy_sql_plan.schema_version
-                        ),
-                    });
-                }
-                Ok(*legacy_sql_plan)
-            }
-            other => Err(V2CompilerError::InvalidConfig {
-                context: "LoweredCircuitPlan::try_into_sql_plan",
-                reason: format!(
-                    "expected `sql` domain_spec, got `{}`",
-                    other.domain_label()
-                ),
-            }),
-        }
-    }
-
+impl<D: PlanDomain> LoweredCircuitPlan<D> {
     /// Validate that every organ in `self.circuit` is supported by `self.topology` (rejecting
     /// `DeltaNet` organs on pure-GQA `Qwen3`, `InterleavedOutputGate` on `Plain` Q, and
     /// unrotated-tail pointers when `passthrough_rotary_dim == 0`, and rejecting runtime
@@ -389,40 +332,11 @@ impl LoweredCircuitPlan {
         );
         let default_span = HostSpan::new(MountPolicy::PermanentStatic);
 
-        if let Some(ref circuit) = self.circuit {
-            validate_circuit_subtree(
-                circuit,
-                &default_span,
-                is_static_hf,
-                self.topology.as_ref(),
-                &model_family,
-            )?;
+        if let Some(circuit) = self.circuit.as_ref().or_else(|| self.domain_spec.embedded_circuit()) {
+            validate_circuit_subtree(circuit, &default_span, is_static_hf, self.topology.as_ref(), &model_family)?;
         }
-        if let CircuitDomainSpec::Sql { ref legacy_sql_plan } = self.domain_spec {
-            if self.circuit.is_none() {
-                validate_circuit_subtree(
-                    &legacy_sql_plan.circuit,
-                    &default_span,
-                    is_static_hf,
-                    self.topology.as_ref(),
-                    &model_family,
-                )?;
-            }
-            if let Some(ref topo) = self.topology {
-                if legacy_sql_plan
-                    .gqa_habit_unblend
-                    .as_ref()
-                    .is_some_and(|u| u.enabled)
-                    && (topo.query_layout == QueryLayout::Plain
-                        || topo.passthrough_rotary_dim == 0)
-                {
-                    return Err(V2CompilerError::UnsupportedTopologyOrgan {
-                        organ: "GqaHabitGateUnblendPlan".to_string(),
-                        model_family,
-                        reason: "gqa_habit_unblend requires QueryLayout::InterleavedOutputGate and passthrough_rotary_dim > 0".to_string(),
-                    });
-                }
-            }
+        if let Some(topology) = &self.topology {
+            self.domain_spec.validate_topology(topology)?;
         }
         Ok(())
     }
@@ -499,8 +413,8 @@ impl LoweredCircuitPlan {
                         .to_string(),
                 });
             }
-            let has_sql_circuit = matches!(self.domain_spec, CircuitDomainSpec::Sql { .. });
-            if self.circuit.is_none() && !has_explicit_obligations && !has_sql_circuit {
+            let has_embedded_circuit = self.domain_spec.embedded_circuit().is_some();
+            if self.circuit.is_none() && !has_explicit_obligations && !has_embedded_circuit {
                 return Err(V2CompilerError::InvalidConfig {
                     context: CTX,
                     reason: "non-ZeroWidenIdentity v2 plan requires `circuit` or explicit category slot obligations"
@@ -606,7 +520,7 @@ mod tests {
     use super::*;
     use crate::discovery::gqa_bus::EpistemicAxis;
     use crate::ir::{
-        elaborate_sql_scale_circuit_plan, DeltaNetActuation, DeltaNetWindow, EpistemicBus,
+        DeltaNetActuation, DeltaNetWindow, EpistemicBus,
         GqaWindow, Locus, NonEmptyHeads, PointerActuation,
     };
     use crate::numerics::activation_sidecar::write_f64_row_matrices_sidecar;
@@ -631,43 +545,6 @@ mod tests {
             tie_word_embeddings: true,
             passthrough_rotary_dim,
         }
-    }
-
-    #[test]
-    fn sql_plan_round_trips_losslessly_and_rejects_non_sql_or_bad_version() {
-        let sql_plan =
-            elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 1024, None, 22, None)
-                .unwrap();
-        let lifted = LoweredCircuitPlan::from_sql_plan(sql_plan.clone());
-        let json = serde_json::to_string(&lifted).unwrap();
-        let parsed: LoweredCircuitPlan = serde_json::from_str(&json).unwrap();
-        assert_eq!(lifted, parsed);
-        let projected = parsed.try_into_sql_plan().unwrap();
-        assert_eq!(projected, sql_plan);
-
-        let mut bad_ver = LoweredCircuitPlan::from_sql_plan(sql_plan);
-        bad_ver.schema_version = "portia-circuit-plan-v0".to_string();
-        assert!(matches!(
-            bad_ver.try_into_sql_plan(),
-            Err(V2CompilerError::InvalidConfig { .. })
-        ));
-
-        let non_sql = LoweredCircuitPlan {
-            schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
-            placement: CircuitPlacementKind::DynamicRuntimeSpan,
-            topology: None,
-            domain_spec: CircuitDomainSpec::CategoryDiscourse {
-                stratum_filter: None,
-                require_exact_bf16_zero: true,
-            },
-            circuit: None,
-            capture_stages: Vec::new(),
-            sidecar_bindings: Vec::new(),
-        };
-        assert!(matches!(
-            non_sql.try_into_sql_plan(),
-            Err(V2CompilerError::InvalidConfig { .. })
-        ));
     }
 
     #[test]

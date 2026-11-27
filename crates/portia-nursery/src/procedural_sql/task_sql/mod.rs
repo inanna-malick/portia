@@ -103,7 +103,7 @@ pub(super) fn write_result(lang: ScenarioLanguage) -> String {
         "Perubahan disimpan dan diverifikasi.",
     ][lang.index()]
     .to_owned();
-    serde_json::to_string(&portia_core::ResultPayload {
+    serde_json::to_string(&portia_sql::ResultPayload {
         rows: Vec::new(),
         summary,
     })
@@ -130,7 +130,7 @@ pub(super) fn write_result_with_parent(
         format!("Dihapus; induk: {parent_lbl}."),
     ][lang.index()]
     .clone();
-    serde_json::to_string(&portia_core::ResultPayload {
+    serde_json::to_string(&portia_sql::ResultPayload {
         rows: Vec::new(),
         summary: sanitize_terminal_line(raw),
     })

@@ -5,9 +5,7 @@ use crate::{
 use futures::stream::{self, StreamExt};
 use iocraft::prelude::*;
 use portia_core::bpe::TOKEN_IM_START;
-use portia_core::domain::{
-    CanonicalSqlType, ColumnConstraint, ColumnSchema, ForeignKeyDeleteRule, ForeignKeyEdge,
-};
+use portia_sql::schema::{CanonicalSqlType, ColumnConstraint, ColumnSchema, ForeignKeyDeleteRule, ForeignKeyEdge};
 use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, Mode, PenOwner, WriteConfirmState};
 use portia_sql::{DriverObservation, ObservationOperation, TableName, TableSchemaInfo};

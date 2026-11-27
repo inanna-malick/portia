@@ -5,7 +5,9 @@ mod origins;
 pub use origins::{computed_context_column, projected_origins, with_context_columns};
 use std::collections::{BTreeMap, BTreeSet};
 
-use portia_core::{SqlScalar, TableSchema};
+use portia_sql_types::SqlScalar;
+
+use crate::schema::TableSchema;
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, SelectItem, SetExpr,
     Statement, TableFactor,

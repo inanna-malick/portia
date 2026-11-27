@@ -58,11 +58,11 @@ pub(super) fn cart_probing_unobserved<'a>(
 pub(super) fn col_new(name: impl Into<String>, raw_type: &str, is_pk: bool) -> ColumnSchema {
     ColumnSchema::new(
         name,
-        portia_core::normalize_sql_type_name(raw_type),
+        crate::schema::normalize_sql_type_name(raw_type),
         if is_pk {
-            portia_core::ColumnConstraint::PrimaryKey
+            crate::schema::ColumnConstraint::PrimaryKey
         } else {
-            portia_core::ColumnConstraint::Nullable
+            crate::schema::ColumnConstraint::Nullable
         },
     )
 }

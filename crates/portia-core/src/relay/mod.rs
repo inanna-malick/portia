@@ -67,7 +67,7 @@ pub use protocol::{
     TopTokenLogit, WhitenerArtifactRef, WireProtocol, MAX_QWEN_DEFLATION_STEM_SPAN,
 };
 pub use scanners::{
-    has_completed_close_tag_outside_literals, json_has_unclosed_string, normalize_lotl_wire_chunk,
+    has_completed_close_tag_outside_literals, json_has_unclosed_string, normalize_wire_chunk,
     sql_has_unclosed_quote, validate_terminal_prose_wire_safety,
 };
 pub use types::{
@@ -77,6 +77,6 @@ pub use types::{
 pub use typestate::verify_single_pen_schedule;
 pub use wire_spec::{
     EmptyLiteralSet, GrammarCartridgeSpec, KvPrefillDisposition, LegalModeSet,
-    LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton, SpanCartridge,
+    NormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton, SpanCartridge,
     SpanGrammarSource, UnconstrainedGrammarCartridge, WireModeLabel,
 };

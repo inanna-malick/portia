@@ -10,7 +10,7 @@ use crate::nursery_cmd::{
     OracleCaptureHarvestConfig, DEFAULT_ORACLE_CAPTURE_SEED,
 };
 use portia_compiler::cartridge_compile::{
-    compile_cartridge, CompileSessionMutability, TargetReadoutPolicy,
+    compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy,
 };
 use portia_runtime::StdioQwenWorkerClient;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -115,18 +115,20 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
         "ModePayload(Read) must preserve pure W_0 column induction at AfterSelect without domain-column / DISTINCT injection"
     );
 
-    let (_, prov_j1) = compile_cartridge(
+    let (_, prov_j1) = compile_cartridge_with_plan_validator(
         &out_j1,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &cart_j1,
+        portia_sql::recipes::validate_sql_plan,
     )
     .expect("compile jobs=1");
-    let (_, prov_j3) = compile_cartridge(
+    let (_, prov_j3) = compile_cartridge_with_plan_validator(
         &out_j3,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &cart_j3,
+        portia_sql::recipes::validate_sql_plan,
     )
     .expect("compile jobs=3");
     assert!(prov_j1.bisim.bisimulation_holds());

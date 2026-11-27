@@ -375,7 +375,7 @@ mod fail_fast_tests {
     use super::is_unavoidable_worker_fatal_error;
     use portia_core::relay::{BankResolutionPolicy, RelayPhase};
     use portia_core::{
-        CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
+        CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk, Mode,
         PenOwner,
     };
     use portia_nursery::procedural_sql::{build_act_eval_suite, NurseryAct};
@@ -406,7 +406,7 @@ mod fail_fast_tests {
             &mut self,
             _: CartridgeBank,
             _: PenOwner,
-            _: LotlNormalizedWireChunk,
+            _: NormalizedWireChunk,
             _: KvPrefillDisposition,
             _: &CaptureRequest,
         ) -> portia_runtime::Result<PrefillOutcome> {

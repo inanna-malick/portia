@@ -42,13 +42,13 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
             r#"{"rows":[{"wallet_id":101,"credits":550}],"summary":"Balance verified."}"#,
         ),
     ]);
-    let lotl_prompt =
-        build_lotl_initial_prompt(&driver, "Add 50 credits to Inanna's wallet.").unwrap();
-    assert!(lotl_prompt.starts_with("<|im_start|>user\n"));
-    assert!(!lotl_prompt.contains("<|im_start|>system"));
-    assert!(!lotl_prompt.contains("[Table "));
+    let wire_prompt =
+        build_initial_prompt(&driver, "Add 50 credits to Inanna's wallet.").unwrap();
+    assert!(wire_prompt.starts_with("<|im_start|>user\n"));
+    assert!(!wire_prompt.contains("<|im_start|>system"));
+    assert!(!wire_prompt.contains("[Table "));
     assert_eq!(
-        lotl_prompt,
+        wire_prompt,
         "<|im_start|>user\nAdd 50 credits to Inanna's wallet.<|im_end|>\n"
     );
 

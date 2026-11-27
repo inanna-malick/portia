@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use portia_core::hylo::{CollapsibleExt, ExpandableExt, RoseFrame, RoseTree};
-use portia_core::TableSchema;
+use crate::schema::TableSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::SqlxMultiDbBackend;
@@ -32,8 +32,8 @@ pub struct ForeignKeyEdge {
     pub parent_col: String,
     /// Observed `PRAGMA foreign_key_list(...)` column 6 (`on_delete`). Never defaulted, never
     /// guessed — a fabricated `CASCADE` here would be rendered as DDL by
-    /// [`portia_core::domain::ForeignKeyDeleteRule::as_sql_str`].
-    pub on_delete: portia_core::domain::ForeignKeyDeleteRule,
+    /// [`crate::schema::ForeignKeyDeleteRule::as_sql_str`].
+    pub on_delete: crate::schema::ForeignKeyDeleteRule,
 }
 
 impl ForeignKeyEdge {
@@ -42,7 +42,7 @@ impl ForeignKeyEdge {
         child_col: impl Into<String>,
         parent_table: impl Into<String>,
         parent_col: impl Into<String>,
-        on_delete: portia_core::domain::ForeignKeyDeleteRule,
+        on_delete: crate::schema::ForeignKeyDeleteRule,
     ) -> Self {
         Self {
             child_table: child_table.into(),
@@ -56,11 +56,11 @@ impl ForeignKeyEdge {
     /// Canonical `ON <parent_table>.<parent_col> = <child_table>.<child_col>` clause for a
     /// `FROM <base_table> JOIN <join_table> ON ...` query.
     pub fn canonical_on_condition(&self, base_table: &str) -> String {
-        portia_core::domain::ForeignKeyEdge::from(self).canonical_on_condition(base_table)
+        crate::schema::ForeignKeyEdge::from(self).canonical_on_condition(base_table)
     }
 }
 
-impl From<&ForeignKeyEdge> for portia_core::domain::ForeignKeyEdge {
+impl From<&ForeignKeyEdge> for crate::schema::ForeignKeyEdge {
     fn from(edge: &ForeignKeyEdge) -> Self {
         Self {
             child_table: edge.child_table.clone(),
@@ -72,8 +72,8 @@ impl From<&ForeignKeyEdge> for portia_core::domain::ForeignKeyEdge {
     }
 }
 
-impl From<portia_core::domain::ForeignKeyEdge> for ForeignKeyEdge {
-    fn from(edge: portia_core::domain::ForeignKeyEdge) -> Self {
+impl From<crate::schema::ForeignKeyEdge> for ForeignKeyEdge {
+    fn from(edge: crate::schema::ForeignKeyEdge) -> Self {
         Self {
             child_table: edge.child_table,
             child_col: edge.child_fk_column,

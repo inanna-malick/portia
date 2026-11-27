@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use portia_core::{CanonicalSqlType, ColumnSchema, TableSchema};
+use crate::schema::{CanonicalSqlType, ColumnSchema, TableSchema};
 
 use crate::backend::SqlDialectKind;
 

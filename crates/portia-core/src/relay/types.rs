@@ -197,7 +197,7 @@ pub enum TypedTurnAction {
     ReadQuery { sql: String },
     AskUser { question: String },
     WriteMutation { sql: String },
-    SubmitResult { payload: crate::ResultPayload },
+    SubmitResult { payload: portia_sql_types::ResultPayload },
     AbstainTask { abstain_json: serde_json::Value },
 }
 
@@ -224,7 +224,8 @@ impl TypedTurnAction {
                 sql: trimmed.to_string(),
             }),
             Mode::Result => {
-                let payload = crate::ResultPayload::parse_wire(trimmed)?;
+                let payload = portia_sql_types::ResultPayload::parse_wire(trimmed)
+                    .map_err(|error| CoreProtocolError::BoundaryViolation(error.to_string()))?;
                 Ok(TypedTurnAction::SubmitResult { payload })
             }
             Mode::Abstain => {

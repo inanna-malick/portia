@@ -226,7 +226,7 @@ pub(super) fn build_ooda_trace_lines(
 fn render_trace_payload(
     mode: Mode,
     payload: &str,
-    result: Option<&portia_core::ResultPayload>,
+    result: Option<&portia_sql::ResultPayload>,
     step_effect: &CoroutineStepEffect,
     out: &mut Vec<TranscriptLine>,
 ) {

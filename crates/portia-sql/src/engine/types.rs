@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use portia_core::{Mode, SqlScalar};
+use portia_core::Mode;
+
+use portia_sql_types::SqlScalar;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

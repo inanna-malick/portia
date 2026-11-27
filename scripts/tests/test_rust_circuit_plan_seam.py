@@ -1,4 +1,4 @@
-"""End-to-end Path-B seam test: Rust `ir::scale_recipe` (`portia-cli compile --emit-circuit-plan`)
+"""End-to-end Path-B seam test: Rust `portia_sql::recipes` (`portia-cli compile --emit-circuit-plan`)
 -> Python `compile_fisher_cartridge_from_captures` across `Sub1B` (`0.8B`) and `Mid2B` (`2B`)."""
 from __future__ import annotations
 

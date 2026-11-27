@@ -92,11 +92,11 @@ pub fn build_write_confirm_card_lines(
     out
 }
 
-/// Convert parsed [`portia_core::ResultPayload`] (or in-flight streaming `Mode::Result` text) into
+/// Convert parsed [`portia_sql::ResultPayload`] (or in-flight streaming `Mode::Result` text) into
 /// styled paragraphs for native `iocraft` `MixedText(wrap: TextWrap::Wrap)` rendering.
 #[must_use]
 pub fn format_clean_result_blocks(
-    result: Option<&portia_core::ResultPayload>,
+    result: Option<&portia_sql::ResultPayload>,
     raw_payload: &str,
 ) -> Vec<Vec<MixedTextContent>> {
     if let Some(result) = result {

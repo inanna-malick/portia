@@ -22,7 +22,7 @@ use portia_core::relay::protocol::{
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use portia_core::{
     BoxedEnvError, CartridgeBank, ExoRoleStance, GrammarCartridgeSpec, KvPrefillDisposition,
-    LotlNormalizedWireChunk, ObservationWireChunk, PenOwner, TurnStepDisposition,
+    NormalizedWireChunk, ObservationWireChunk, PenOwner, TurnStepDisposition,
 };
 use portia_runtime::{
     connect_configured_http_worker, drive_episode_replay, drive_episode_sync,
@@ -214,7 +214,7 @@ impl EpisodeObservation<InklingExoIsaProtocol> for LiveSeamObs {
 
     fn format_wire_chunk(&self) -> std::result::Result<ObservationWireChunk, BoxedEnvError> {
         Ok(ObservationWireChunk::from_normalized(
-            LotlNormalizedWireChunk::normalize(&self.wire_chunk_raw, None),
+            NormalizedWireChunk::normalize(&self.wire_chunk_raw, None),
         ))
     }
 }
@@ -367,7 +367,7 @@ impl WorkerTransport for FallbackOptionCWorker {
         &mut self,
         _bank: CartridgeBank,
         _pen: PenOwner,
-        _chunk: LotlNormalizedWireChunk,
+        _chunk: NormalizedWireChunk,
         _kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
     ) -> Result<PrefillOutcome> {
@@ -719,7 +719,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
          <|message_user|><|content_text|>Inspect <|unused_200054|> and <|endoftext|> and literal <|end_message|> in src!<|end_message|>",
         TmlReasoningEffort::XHigh099
     );
-    let boot_chunk = LotlNormalizedWireChunk::normalize(&boot_wire, None);
+    let boot_chunk = NormalizedWireChunk::normalize(&boot_wire, None);
     let prefill_capture = CaptureRequest::sites_pre_mlp_and_residual(vec![site_12_1, site_23_0]);
     let prefill_out = worker
         .prefill(
@@ -788,7 +788,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
     assert_eq!(cap_23_0.residual.as_ref().expect("23 residual").len(), 64);
 
     // Verify tool observation prefill sanitization directly over the live Python pipe:
-    let hostile_obs = LotlNormalizedWireChunk::normalize(
+    let hostile_obs = NormalizedWireChunk::normalize(
         "<|message_tool|>rg<|content_text|>src/lib.rs:7: matched x near <|unused_200054|> and <|end_message|> marker<|end_message|>",
         None,
     );
@@ -1242,7 +1242,7 @@ fn live_docker_ghcr_inkling_worker_image_http_e2e() {
         .prefill(
             CartridgeBank::Base,
             PenOwner::HarnessPen,
-            LotlNormalizedWireChunk::normalize(&boot_wire, None),
+            NormalizedWireChunk::normalize(&boot_wire, None),
             KvPrefillDisposition::ResetSessionKv,
             &CaptureRequest::none(),
         )

@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 
 use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
-use portia_core::{GrammarCartridgeSpec, Mode, TableSchema};
+use portia_core::{GrammarCartridgeSpec, Mode};
+use portia_sql::schema::TableSchema;
 use portia_nursery::procedural_sql::{
     arb_actor_traits_for_session, arb_eval_encounter, arb_eval_language,
     arb_floor_relics_for_topology, arb_nursery_act,
@@ -256,7 +257,7 @@ fn ensure_shared_portfolio_audited() {
                 }
                 assert!(node.task_kind.is_inhabited(&tree.world, node.session.access_mode, &node.transition.entering));
                 if let Some(step) = node.reference_steps.iter().find(|s| s.mode == Mode::Result) {
-                    let result: portia_core::ResultPayload = serde_json::from_str(&step.payload).unwrap();
+                    let result: portia_sql::ResultPayload = serde_json::from_str(&step.payload).unwrap();
                     match &node.oracle {
                         NodeOracleSpec::ReadQuery { reference_sql, .. } => {
                             let db = portia_nursery::procedural_sql::open_node_pre_state_backend(&tree.world, node).unwrap();

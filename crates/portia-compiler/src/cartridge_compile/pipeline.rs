@@ -15,13 +15,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Compile a [`WireCartridgeManifestJson`] and [`CompileProvenanceReceipt`] via `portia-compiler`.
-pub(crate) fn compile_cartridge_pipeline(
+pub fn compile_cartridge_input(
+    spec: super::CompileCartridgeInputSpec,
     input_json: &Path,
     mutability: CompileSessionMutability,
     target_policy: TargetReadoutPolicy,
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    let prep = prepare::prepare_compile_inputs(input_json, mutability, target_policy)?;
+    let prep = prepare::prepare_compile_inputs(spec, input_json, mutability, target_policy)?;
 
     let mut elaborated = elaborate::elaborate_circuit_and_geometry(&prep)?;
     let compiled = compile_circuit(&elaborated.circuit, &elaborated.registry, &elaborated.geom)

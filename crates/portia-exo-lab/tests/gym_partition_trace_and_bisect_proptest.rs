@@ -20,7 +20,7 @@ use portia_core::relay::protocol::{
 };
 use portia_core::relay::{BankResolutionPolicy, PenSpanRecord, RelayPhase};
 use portia_core::{
-    CartridgeBank, CoalgebraDomainEnv, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
+    CartridgeBank, CoalgebraDomainEnv, KvPrefillDisposition, NormalizedWireChunk, PenOwner,
 };
 use portia_exo::sandbox::{exec_commit, InProcessGuestPort, JjSandbox};
 use portia_exo::scheduler::ActorTurnStreamRecord;
@@ -261,7 +261,7 @@ impl WorkerTransport for GymMockWorker {
         &mut self,
         _bank: CartridgeBank,
         _pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         _kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
     ) -> RuntimeResult<PrefillOutcome> {

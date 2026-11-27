@@ -77,7 +77,7 @@ pub enum InteractionItem {
         plan: String,
         payload: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        result: Option<portia_core::ResultPayload>,
+        result: Option<portia_sql::ResultPayload>,
         single_pen_verified: PenScheduleVerification,
     },
     Observation {

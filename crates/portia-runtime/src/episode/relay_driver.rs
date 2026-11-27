@@ -8,7 +8,7 @@ use crate::wire::EpisodeWireSpan;
 use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::relay::{CompletedRelayTurn, RelayMachine, RelayPhase, RelayStreamEvent};
 use portia_core::{
-    GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, PayloadGrammarAutomaton,
+    GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk, PayloadGrammarAutomaton,
     PenOwner,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,7 +54,7 @@ where
             let mut captured_sites = SiteMap::new();
             let maybe_span = relay.flush_harness_prefill(|text| {
                 partial_text.push_str(text);
-                let chunk = LotlNormalizedWireChunk::normalize(text, selected_mode);
+                let chunk = NormalizedWireChunk::normalize(text, selected_mode);
                 match worker.prefill(
                     bank,
                     PenOwner::HarnessPen,
@@ -147,7 +147,7 @@ where
     let mut close_capture = LayerMap::new();
     let mut close_sites = SiteMap::new();
     let completed = relay.into_completed_turn(|text| {
-        let chunk = LotlNormalizedWireChunk::normalize(text, selected_mode);
+        let chunk = NormalizedWireChunk::normalize(text, selected_mode);
         match worker.prefill(
             close_bank,
             PenOwner::HarnessPen,

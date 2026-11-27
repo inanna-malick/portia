@@ -49,7 +49,7 @@ use portia_core::relay::protocol::{
 };
 use portia_core::relay::{GrammarCartridgeSpec, NonEmptyLiterals, RelayPhase};
 use portia_core::{
-    CartridgeBank, ExoRoleStance, ExoSpliceRegime, LotlNormalizedWireChunk, Mode,
+    CartridgeBank, ExoRoleStance, ExoSpliceRegime, NormalizedWireChunk, Mode,
     NonBaseCartridgeBank, PenOwner, WireBankKey,
 };
 use portia_runtime::stdio_client::SpanBatchMemberOutcome;
@@ -2876,20 +2876,20 @@ fn arb_relay_phase() -> BoxedStrategy<RelayPhase> {
     .boxed()
 }
 
-fn arb_lotl_chunk() -> BoxedStrategy<LotlNormalizedWireChunk> {
+fn arb_wire_chunk() -> BoxedStrategy<NormalizedWireChunk> {
     let role_env = (arb_exo_role_envelope(), arb_hostile_tml_string()).prop_map(|(role, body)| {
-        LotlNormalizedWireChunk::from_user_prompt_envelope(format!(
+        NormalizedWireChunk::from_user_prompt_envelope(format!(
             "{}<|content_text|>{body}<|end_message|>",
             role.token_str()
         ))
     });
     let chatml_user = arb_hostile_tml_string().prop_map(|body| {
-        LotlNormalizedWireChunk::from_user_prompt_envelope(format!(
+        NormalizedWireChunk::from_user_prompt_envelope(format!(
             "<|im_start|>user\n{body}<|im_end|>\n"
         ))
     });
     let normalized = (arb_hostile_json_string(), prop::option::of(prop::sample::select(&Mode::ALL)))
-        .prop_map(|(raw, mode)| LotlNormalizedWireChunk::normalize(&raw, mode));
+        .prop_map(|(raw, mode)| NormalizedWireChunk::normalize(&raw, mode));
     prop_oneof![role_env, chatml_user, normalized].boxed()
 }
 
@@ -2952,7 +2952,7 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
     let prefill = (
         arb_cartridge_bank(),
         arb_pen_owner(),
-        arb_lotl_chunk(),
+        arb_wire_chunk(),
         proptest::collection::vec(proptest::collection::vec(0u32..199_998, 1..=4), 0..=2),
         any::<bool>(),
         proptest::collection::vec(0usize..24, 0..=3),
@@ -4171,7 +4171,7 @@ fn aliases_and_documented_scripts_octomerge_divergences_are_explicitly_pinned() 
         let prefill_req = WorkerRequest::Prefill {
             bank: CartridgeBank::ExoRole(ExoRoleStance::Coordinator),
             pen: PenOwner::HarnessPen,
-            text: LotlNormalizedWireChunk::from_user_prompt_envelope(raw_env.clone()),
+            text: NormalizedWireChunk::from_user_prompt_envelope(raw_env.clone()),
             token_batches: Vec::new(),
             reset_kv: false,
             capture_layers: Vec::new(),

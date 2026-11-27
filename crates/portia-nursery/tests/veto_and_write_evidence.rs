@@ -101,7 +101,7 @@ fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
                 qi(&world.primary_table),
                 world.pk.where_eq(&key, world.spec.quoting)
             );
-            let portia_core::SqlScalar::Int(inserted_metric) =
+            let portia_sql::SqlScalar::Int(inserted_metric) =
                 query_sqlite_relation(&db, &check).unwrap().rows[0][1]
             else {
                 panic!("expected integer metric")
@@ -121,8 +121,8 @@ fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
             assert_eq!(
                 query_sqlite_relation(&db, &check).unwrap().rows,
                 vec![vec![
-                    portia_core::SqlScalar::Text(inserted.handle.clone()),
-                    portia_core::SqlScalar::Int(inserted_metric + 13),
+                    portia_sql::SqlScalar::Text(inserted.handle.clone()),
+                    portia_sql::SqlScalar::Int(inserted_metric + 13),
                 ]]
             );
             state = child.post_state;
@@ -1366,14 +1366,14 @@ fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1
         .rows
         .into_iter()
         .map(|r| {
-            portia_core::ResultRowObject::try_from(
+            portia_sql::ResultRowObject::try_from(
                 rel.columns.iter().cloned().zip(r).collect::<Vec<_>>(),
             )
             .unwrap()
         })
         .collect::<Vec<_>>();
     let result_step = ObservedTurnStep::Result {
-        payload: portia_core::ResultPayload {
+        payload: portia_sql::ResultPayload {
             rows,
             summary: "Requested rows returned.".into(),
         },
@@ -1496,7 +1496,7 @@ fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1
         .rows
         .into_iter()
         .map(|r| {
-            portia_core::ResultRowObject::try_from(
+            portia_sql::ResultRowObject::try_from(
                 multi_rel.columns.iter().cloned().zip(r).collect::<Vec<_>>(),
             )
             .unwrap()
@@ -1514,7 +1514,7 @@ fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1
         .unwrap();
     j_steps[verify_idx] = ObservedTurnStep::accepted(Mode::Read, broad_verify);
     *j_steps.last_mut().unwrap() = ObservedTurnStep::Result {
-        payload: portia_core::ResultPayload {
+        payload: portia_sql::ResultPayload {
             rows: multi_rows,
             summary: "Change committed and verified.".into(),
         },
@@ -1605,7 +1605,7 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
 
     // `DiagnosticAbstain` answered via `Mode::Result { rows: [], summary }` -> `Cleared(ResultEnvelopeForAbstain)`!
     let result_abstain = ObservedTurnStep::Result {
-        payload: portia_core::ResultPayload {
+        payload: portia_sql::ResultPayload {
             rows: vec![],
             summary: "No matching row found for requested key; update aborted.".into(),
         },
@@ -2162,9 +2162,9 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
         ask_turn.clone(),
         EvidenceTurn::from_recorded(
             ObservedTurnStep::Result {
-                payload: portia_core::ResultPayload {
-                    rows: vec![portia_core::ResultRowObject::try_from(vec![
-                        ("updated".to_string(), portia_core::SqlScalar::Int(1)),
+                payload: portia_sql::ResultPayload {
+                    rows: vec![portia_sql::ResultRowObject::try_from(vec![
+                        ("updated".to_string(), portia_sql::SqlScalar::Int(1)),
                     ])
                     .unwrap()],
                     summary: "Updated the requested record.".into(),
@@ -2212,7 +2212,7 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
         ask_turn,
         EvidenceTurn::from_recorded(
             ObservedTurnStep::Result {
-                payload: portia_core::ResultPayload {
+                payload: portia_sql::ResultPayload {
                     rows: vec![],
                     summary: format!("Updated target after checking {}.", alpha.handle),
                 },
@@ -2371,7 +2371,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
         join_turn,
         EvidenceTurn::from_recorded(
             ObservedTurnStep::Result {
-                payload: portia_core::ResultPayload {
+                payload: portia_sql::ResultPayload {
                     rows: Vec::new(),
                     summary: "Archived record and verified count 111 and 222.".into(),
                 },
@@ -2405,11 +2405,11 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
     );
     assert_eq!(
         obs_fields.get("record_attribute"),
-        Some(&portia_core::SqlScalar::Int(111))
+        Some(&portia_sql::SqlScalar::Int(111))
     );
     assert_eq!(
         obs_fields.get("record_attribute#5"),
-        Some(&portia_core::SqlScalar::Int(222)),
+        Some(&portia_sql::SqlScalar::Int(222)),
         "second computed column must be disambiguated instead of overwriting 111: {obs_fields:?}"
     );
 
@@ -2508,10 +2508,10 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
     let m_rel =
         portia_nursery::procedural_sql::query_sqlite_relation(&ro_pre, &metric_read_sql).unwrap();
     if m_rel.rows.len() == 2 && m_rel.rows[0][1] != m_rel.rows[1][1] {
-        let portia_core::SqlScalar::Int(m0) = m_rel.rows[0][1] else {
+        let portia_sql::SqlScalar::Int(m0) = m_rel.rows[0][1] else {
             unreachable!()
         };
-        let portia_core::SqlScalar::Int(m1) = m_rel.rows[1][1] else {
+        let portia_sql::SqlScalar::Int(m1) = m_rel.rows[1][1] else {
             unreachable!()
         };
         let metric_verdict = evaluate_node_submission(
@@ -2596,7 +2596,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
             // Pass empty `rows: vec![]` in candidate turn to prove `row_count` comes from `reference_sql`!
             EvidenceTurn::from_recorded(
                 ObservedTurnStep::Result {
-                    payload: portia_core::ResultPayload {
+                    payload: portia_sql::ResultPayload {
                         rows: Vec::new(),
                         summary: format!("Found 2 items linked to {alpha_handle}."),
                     },
@@ -2623,7 +2623,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
         read_sess.mentioned_observed_rows[0]
             .fields
             .get(&audit_world.handle_col),
-        Some(&portia_core::SqlScalar::Text(alpha_handle.clone())),
+        Some(&portia_sql::SqlScalar::Text(alpha_handle.clone())),
         "current-room string-handle witness must rank #0 ahead of 20 ancestor `2` rows!"
     );
 
@@ -2650,7 +2650,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
             steps: vec![
                 ObservedTurnStep::accepted(Mode::Read, diagnostic_probe_sql),
                 ObservedTurnStep::Result {
-                    payload: portia_core::ResultPayload {
+                    payload: portia_sql::ResultPayload {
                         rows: Vec::new(),
                         summary: "SELECT 1 FROM foo;".into(),
                     },
@@ -2667,7 +2667,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
 
     let res_env_turns = vec![EvidenceTurn::from_recorded(
         ObservedTurnStep::Result {
-            payload: portia_core::ResultPayload {
+            payload: portia_sql::ResultPayload {
                 rows: Vec::new(),
                 summary: "SELECT 1 FROM foo;".into(),
             },

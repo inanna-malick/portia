@@ -23,3 +23,5 @@ This crate owns both implementations. Keep it independent of `portia-nursery`, `
 ## Verification
 
 `cargo test -p portia-worlds-extra` runs the category suites, Rust AST unit/proptests and worker bridge. Use the repository's Nix build shell.
+
+The Rust AST result grammar uses shared tabular output from `portia-sql-types`; do not link SQL catalog, database or compiler code here.

@@ -141,7 +141,7 @@ fn procedural_calibration_fanout_covers_all_20_rules_with_counterfactual_candida
 fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
     use portia_core::bpe::{canonical_mode_header_tokens_under_orient, TOKEN_CLOSE_BRACKET};
     use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
-    use portia_runtime::format_lotl_user_prompt_envelope;
+    use portia_runtime::format_user_prompt_envelope;
 
     let tree = calibration_fixture(DEFAULT_ORACLE_CAPTURE_SEED);
     let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
@@ -190,7 +190,7 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
         assert_eq!(tids.last().copied(), Some(TOKEN_CLOSE_BRACKET));
     }
 
-    let u1 = format_lotl_user_prompt_envelope("Inspect table.");
+    let u1 = format_user_prompt_envelope("Inspect table.");
     validate_alternating_chatml_roles(&u1).unwrap();
     let orphan_obs = "<|im_start|>user\n<tool_response>\n{\"status\":\"OK\"}\n</tool_response><|im_end|>\n";
     assert!(validate_alternating_chatml_roles(&format!("{u1}{orphan_obs}")).is_err());
@@ -247,7 +247,7 @@ fn alternate_calibration_paths_replay_on_the_same_world() {
 fn starter_readout_uses_checkpoint_tokens_and_rejects_multi_token_starters() {
     use super::obligations::resolve_starter_contrast;
     use lark_bpe_proptest::TokenizerHarness;
-    use portia_compiler::ir::{ModelScaleTier, ScaleTierOverlay};
+    use portia_sql::recipes::{ModelScaleTier, ScaleTierOverlay};
 
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(
         &[b" Check".to_vec(), b" Ins".to_vec(), b" I".to_vec()],
@@ -276,7 +276,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     use super::harvester::OnPolicyOracleHarvester;
     use super::obligations::assemble_oracle_obligations;
     use super::CalibrationTrajectoryVariant::{CanonicalPrimary, WarmMemoryDirectCommit};
-    use portia_compiler::ir::ModelScaleTier;
+    use portia_sql::recipes::ModelScaleTier;
     use portia_core::bpe::TOKEN_NEWLINE;
     use portia_core::{CartridgeBank, TokenId, WireBankKey};
 
@@ -449,7 +449,7 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
     let replay = replay_lineage_on_live_driver(&tree, deep_node.node_id()).expect("live replay");
     let expected_target_entry = format!(
         "{checkpoint_wire}{}",
-        portia_runtime::format_lotl_user_prompt_envelope(&deep_node.user_prompt)
+        portia_runtime::format_user_prompt_envelope(&deep_node.user_prompt)
     );
     assert!(
         replay
@@ -476,7 +476,7 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
 fn harvester_records_row_token_ids_and_explicit_result_pos2_empty_vs_nonempty_indices() {
     use super::harvester::OnPolicyOracleHarvester;
     use portia_core::bpe::TOKEN_SPACE_RESULT;
-    use portia_runtime::{format_lotl_user_prompt_envelope, StdioQwenWorkerClient};
+    use portia_runtime::{format_user_prompt_envelope, StdioQwenWorkerClient};
 
     let tmp = tempfile::tempdir().unwrap();
     let py = tmp.path().join("result_pos2_mock.py");
@@ -542,7 +542,7 @@ for line in sys.stdin:
     let mut worker =
         StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {:?}", py)).expect("spawn worker");
     let mut h = OnPolicyOracleHarvester::new_with_aux_layer(&mut worker, None, 22, 8, 8);
-    let prefix = format_lotl_user_prompt_envelope("Summarize query result.");
+    let prefix = format_user_prompt_envelope("Summarize query result.");
 
     h.capture_rule_turn(
         &prefix,

@@ -114,7 +114,7 @@ impl LiveSqlSessionDriver {
                         None,
                     );
                 }
-                let result = match portia_core::ResultPayload::parse_wire(payload) {
+                let result = match portia_sql_types::ResultPayload::parse_wire(payload) {
                     Ok(result) => result,
                     Err(error) => return self.fail_obs(event_id, mode, error.to_string(), None),
                 };

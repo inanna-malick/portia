@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
-use portia_core::domain::{normalize_sql_type_name, CanonicalSqlType};
-use portia_core::TableSchema;
+use crate::schema::{normalize_sql_type_name, CanonicalSqlType};
+use crate::schema::TableSchema;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InferredViewColType {

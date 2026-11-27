@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use portia_core::TableSchema;
+use crate::schema::TableSchema;
 
 use crate::backend::SqlDialectKind;
 

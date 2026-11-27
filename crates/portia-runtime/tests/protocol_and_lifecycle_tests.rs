@@ -9,7 +9,7 @@ use portia_core::coords::LayerMap;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, LegalModeSet,
-    LotlNormalizedWireChunk, Mode, PayloadGrammarAutomaton, PenOwner,
+    NormalizedWireChunk, Mode, PayloadGrammarAutomaton, PenOwner,
 };
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_runtime::{
@@ -30,7 +30,7 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
         token_batches: Vec::new(),
         bank: CartridgeBank::OrientTrunk,
         pen: PenOwner::HarnessPen,
-        text: LotlNormalizedWireChunk::normalize("<|im_start|>assistant\n<think>\n[MODE:", None),
+        text: NormalizedWireChunk::normalize("<|im_start|>assistant\n<think>\n[MODE:", None),
         reset_kv: true,
         capture_layers: vec![10, 22],
         capture_sites: Vec::new(),
@@ -481,14 +481,14 @@ fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cart
     s2.reset_session().unwrap();
     let out1 = s1.prefill(
         CartridgeBank::Base, PenOwner::HarnessPen,
-        LotlNormalizedWireChunk::normalize("alpha", None),
+        NormalizedWireChunk::normalize("alpha", None),
         KvPrefillDisposition::AppendIntraTurnKv, &CaptureRequest::none(),
     ).unwrap();
     assert_eq!(out1.token_ids, vec![100]);
     assert_eq!(out1.captured_layers[&LayerIndex(22)].pre_mlp, [100.0]);
     let out2 = s2.prefill(
         CartridgeBank::Base, PenOwner::HarnessPen,
-        LotlNormalizedWireChunk::normalize("beta", None),
+        NormalizedWireChunk::normalize("beta", None),
         KvPrefillDisposition::AppendIntraTurnKv, &CaptureRequest::none(),
     ).unwrap();
     assert_eq!(out2.token_ids, vec![100]);
@@ -572,7 +572,7 @@ fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_i
         .prefill_untraced(
             CartridgeBank::Base,
             PenOwner::HarnessPen,
-            LotlNormalizedWireChunk::normalize("hi", None),
+            NormalizedWireChunk::normalize("hi", None),
             KvPrefillDisposition::ResetSessionKv,
         )
         .unwrap();
@@ -584,7 +584,7 @@ fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_i
         .prefill_untraced(
             CartridgeBank::Base,
             PenOwner::HarnessPen,
-            LotlNormalizedWireChunk::normalize("TRUNK:", None),
+            NormalizedWireChunk::normalize("TRUNK:", None),
             KvPrefillDisposition::ResetSessionKv,
         )
         .unwrap();
@@ -599,7 +599,7 @@ fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_i
         .prefill_untraced(
             CartridgeBank::Base,
             PenOwner::HarnessPen,
-            LotlNormalizedWireChunk::normalize("SELECT_STAR", None),
+            NormalizedWireChunk::normalize("SELECT_STAR", None),
             KvPrefillDisposition::AppendIntraTurnKv,
         )
         .unwrap();
@@ -610,7 +610,7 @@ fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_i
         .prefill(
             CartridgeBank::Base,
             PenOwner::HarnessPen,
-            LotlNormalizedWireChunk::normalize("NARROW", None),
+            NormalizedWireChunk::normalize("NARROW", None),
             KvPrefillDisposition::AppendIntraTurnKv,
             &cap,
         )
@@ -621,7 +621,7 @@ fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_i
         .prefill_untraced(
             CartridgeBank::Base,
             PenOwner::HarnessPen,
-            LotlNormalizedWireChunk::normalize("TRUNK:", None),
+            NormalizedWireChunk::normalize("TRUNK:", None),
             KvPrefillDisposition::ResetSessionKv,
         )
         .unwrap();
@@ -629,7 +629,7 @@ fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_i
         .prefill(
             CartridgeBank::Base,
             PenOwner::HarnessPen,
-            LotlNormalizedWireChunk::normalize("NARROW", None),
+            NormalizedWireChunk::normalize("NARROW", None),
             KvPrefillDisposition::AppendIntraTurnKv,
             &cap,
         )
@@ -658,7 +658,7 @@ fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_i
         .prefill(
             CartridgeBank::Base,
             PenOwner::HarnessPen,
-            LotlNormalizedWireChunk::normalize("PFX", None),
+            NormalizedWireChunk::normalize("PFX", None),
             KvPrefillDisposition::ResetSessionKv,
             &cap,
         )
@@ -670,7 +670,7 @@ fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_i
         .prefill(
             CartridgeBank::Base,
             PenOwner::HarnessPen,
-            LotlNormalizedWireChunk::normalize("NOISE", None),
+            NormalizedWireChunk::normalize("NOISE", None),
             KvPrefillDisposition::AppendIntraTurnKv,
             &cap,
         )
@@ -680,7 +680,7 @@ fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_i
         .prefill(
             CartridgeBank::Base,
             PenOwner::HarnessPen,
-            LotlNormalizedWireChunk::normalize("TARGET", None),
+            NormalizedWireChunk::normalize("TARGET", None),
             KvPrefillDisposition::AppendIntraTurnKv,
             &cap,
         )
@@ -931,7 +931,7 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
             .prefill(
                 CartridgeBank::OrientTrunk,
                 PenOwner::HarnessPen,
-                LotlNormalizedWireChunk::normalize("hello", None),
+                NormalizedWireChunk::normalize("hello", None),
                 KvPrefillDisposition::ResetSessionKv,
                 &CaptureRequest::none(),
             )
@@ -2140,7 +2140,7 @@ mod http_cas_and_resilience_suite {
             .prefill(
                 CartridgeBank::Base,
                 PenOwner::HarnessPen,
-                LotlNormalizedWireChunk::normalize("retry probe", None),
+                NormalizedWireChunk::normalize("retry probe", None),
                 KvPrefillDisposition::ResetSessionKv,
                 &CaptureRequest::none(),
             )
@@ -2163,7 +2163,7 @@ mod http_cas_and_resilience_suite {
             .prefill(
                 CartridgeBank::Base,
                 PenOwner::HarnessPen,
-                LotlNormalizedWireChunk::normalize("conflict probe", None),
+                NormalizedWireChunk::normalize("conflict probe", None),
                 KvPrefillDisposition::ResetSessionKv,
                 &CaptureRequest::none(),
             )
@@ -2279,7 +2279,7 @@ mod http_cas_and_resilience_suite {
             .prefill(
                 CartridgeBank::Base,
                 PenOwner::HarnessPen,
-                LotlNormalizedWireChunk::normalize("hang a", None),
+                NormalizedWireChunk::normalize("hang a", None),
                 KvPrefillDisposition::ResetSessionKv,
                 &CaptureRequest::none(),
             )
@@ -2305,7 +2305,7 @@ mod http_cas_and_resilience_suite {
             .prefill(
                 CartridgeBank::Base,
                 PenOwner::HarnessPen,
-                LotlNormalizedWireChunk::normalize("hang b", None),
+                NormalizedWireChunk::normalize("hang b", None),
                 KvPrefillDisposition::ResetSessionKv,
                 &CaptureRequest::none(),
             )

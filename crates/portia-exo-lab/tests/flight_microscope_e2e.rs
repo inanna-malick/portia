@@ -13,7 +13,7 @@ use portia_core::exo::{
 };
 use portia_core::relay::protocol::{ExoIsaTurnOutput, ExoIsaTurnRequestSpec};
 use portia_core::relay::{BankResolutionPolicy, PenSpanRecord, RelayPhase};
-use portia_core::{CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner};
+use portia_core::{CartridgeBank, KvPrefillDisposition, NormalizedWireChunk, PenOwner};
 use portia_exo::{
     BashRequest, BytePlusOneBpeEncoder, ContextNode, EditRequest, InProcessGuestPort, JjSandbox,
     NonEmptyVec, PlainBpeEncoder, RespondRequest, SingleFileEdit, WorkspaceLease, WorkspaceRelPath,
@@ -391,7 +391,7 @@ impl WorkerTransport for SurgicalMockWorker {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
     ) -> RuntimeResult<PrefillOutcome> {

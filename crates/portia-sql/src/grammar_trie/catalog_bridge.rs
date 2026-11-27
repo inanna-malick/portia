@@ -1,7 +1,7 @@
 //! Thin delegation doorways onto canonical [`SqlxMultiDbBackend`] catalog discovery and
 //! single-pass [`bind_sql_for_dialect`] schema validation (`0` duplicate `PRAGMA` queries).
 
-use portia_core::TableSchema;
+use crate::schema::TableSchema;
 
 use crate::backend::{SqlDialectKind, SqlxMultiDbBackend};
 use crate::bound_sql::bind_sql_for_dialect;

@@ -1,5 +1,7 @@
 //! Terminal result objects and typed relational comparisons.
 
+mod prose;
+pub use prose::validate_terminal_prose_wire_safety;
 mod relation;
 mod scalar;
 #[cfg(test)]
@@ -17,6 +19,10 @@ pub use scalar::{format_sql_blob_cell, CanonicalF64, SqlScalar};
 /// Typed result-payload structural validation error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResultPayloadError {
+    #[error("invalid RESULT payload: {0}")]
+    InvalidJson(String),
+    #[error("{0}")]
+    UnsafeSummary(&'static str),
     #[error("expected a flat JSON scalar")]
     NonScalarJsonValue,
     #[error("duplicate result column {column:?}")]
@@ -120,26 +126,26 @@ fn validate_row_keys(rows: &[ResultRowObject]) -> Result<(), ResultPayloadError>
 
 impl ResultPayload {
     /// Parse a terminal completion using the same JSON and prose framing rules as the relay.
-    pub fn parse_wire(raw: &str) -> Result<Self, crate::CoreProtocolError> {
+    pub fn parse_wire(raw: &str) -> Result<Self, ResultPayloadError> {
         let payload: Self = serde_json::from_str(raw.trim()).map_err(|err|
-            crate::CoreProtocolError::BoundaryViolation(format!("invalid RESULT payload: {err}")))?;
-        crate::relay::validate_terminal_prose_wire_safety(&payload.summary)?;
+            ResultPayloadError::InvalidJson(err.to_string()))?;
+        validate_terminal_prose_wire_safety(&payload.summary).map_err(ResultPayloadError::UnsafeSummary)?;
         Ok(payload)
     }
 
     /// Payload grammar includes the exact relay detachment suffix.
-    pub fn span_grammar() -> crate::GrammarCartridgeSpec {
-        Self::span_grammar_with_row_limit(None)
+    pub fn lark_grammar() -> String {
+        Self::lark_grammar_with_row_limit(None)
     }
 
-    pub fn span_grammar_with_row_limit(max_items: Option<usize>) -> crate::GrammarCartridgeSpec {
-        Self::span_grammar_with_row_bounds(0, max_items)
+    pub fn lark_grammar_with_row_limit(max_items: Option<usize>) -> String {
+        Self::lark_grammar_with_row_bounds(0, max_items)
     }
 
-    pub fn span_grammar_with_row_bounds(
+    pub fn lark_grammar_with_row_bounds(
         min_items: usize,
         max_items: Option<usize>,
-    ) -> crate::GrammarCartridgeSpec {
+    ) -> String {
         let rows_tail = match (min_items, max_items) {
             (0, Some(0)) => "\"]\" summary_tail".to_string(),
             (0, Some(1)) => "\"]\" summary_tail | row_obj \"]\" summary_tail".to_string(),
@@ -167,7 +173,7 @@ impl ResultPayload {
                 )
             }
         };
-        crate::GrammarCartridgeSpec::LarkGrammar(format!(
+        format!(
             concat!(
                 "start: \"{{\\\"rows\\\":[\" rows_tail \"\\n</result>\"\n",
                 "rows_tail: {rows_tail}\n",
@@ -181,7 +187,7 @@ impl ResultPayload {
                 "ROW_STR: /\"(?:[^\\x00-\\x1f\"\\\\]|\\\\(?:[\"\\\\\\/bfnrt]|u(?:[0-9a-ce-fA-CE-F][0-9a-fA-F]{{3}}|[dD][0-7][0-9a-fA-F]{{2}}))){{0,512}}\"/\n",
             ),
             rows_tail = rows_tail,
-        ))
+        )
     }
 
     pub fn json_schema() -> Value {

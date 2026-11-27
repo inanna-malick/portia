@@ -14,6 +14,7 @@ members = [
     "crates/portia-rust-ast",
     "crates/portia-garak",
     "crates/portia-sql",
+    "crates/portia-sql-types",
     "crates/portia-runtime",
     "crates/portia-rpc",
     "crates/portia-tui",

@@ -141,7 +141,7 @@ pub fn compile_subcommand(
     }
     if emit_circuit_plan {
         let plan =
-            portia_compiler::cartridge_compile::emit_sql_circuit_plan_from_capture_json(
+            portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(
                 input_json, out_json,
             )?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

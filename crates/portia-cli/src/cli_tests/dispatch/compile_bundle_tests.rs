@@ -9,6 +9,54 @@ use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
 use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 
 #[test]
+fn compile_cartridge_preserves_original_plan_capture_sha256() {
+    use crate::compile::{
+        compile_cartridge_with_plan_validator, compute_canonical_capture_sha256,
+        CompileSessionMutability,
+    };
+    use portia_sql::recipes::{elaborate_sql_scale_circuit_plan, validate_sql_plan};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("capture.json");
+    write_test_capture_json(&input);
+    let mut capture: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+    let plan = elaborate_sql_scale_circuit_plan(None, 16, None, 6, None).unwrap();
+    let mut wire = serde_json::to_value(plan).unwrap();
+    wire["aux_layer"] = serde_json::Value::Null;
+    wire["width_scale"] = serde_json::json!(1);
+    capture["lowered_circuit_plan"] = wire;
+    let bytes = serde_json::to_vec(&capture).unwrap();
+    let expected =
+        compute_canonical_capture_sha256(&mut serde_json::from_slice(&bytes).unwrap()).unwrap();
+    std::fs::write(&input, bytes).unwrap();
+
+    let policy = TargetReadoutPolicy::AllowSyntheticFixtures;
+    let (cli, _) = compile_cartridge_for_target(
+        &input,
+        None,
+        SessionMutability::ReadWrite,
+        policy,
+        &dir.path().join("cli.json"),
+    )
+    .unwrap();
+    let (compiler, _) = compile_cartridge_with_plan_validator(
+        &input,
+        CompileSessionMutability::ReadWrite,
+        policy,
+        &dir.path().join("compiler.json"),
+        validate_sql_plan,
+    )
+    .unwrap();
+    for manifest in [cli, compiler] {
+        assert_eq!(
+            manifest.header.unwrap().capture_sha256.as_deref(),
+            Some(expected.as_str())
+        );
+    }
+}
+
+#[test]
 fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rust() {
     let in_file = tempfile::NamedTempFile::new().unwrap();
     write_test_capture_json(in_file.path());

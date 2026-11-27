@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use portia_core::{ColumnGenerationPolicy, ColumnSchema, SqlScalar, TableSchema, TypedRelation};
+use crate::schema::{ColumnGenerationPolicy, ColumnSchema, TableSchema};
+
+use portia_sql_types::{SqlScalar, TypedRelation};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Delete, Expr, FromTable, Ident, Insert,
     SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, UnaryOperator, Value,
@@ -579,7 +581,7 @@ fn eval_pure_sql_literal(expr: &Expr) -> Option<SqlScalar> {
                 for idx in (0..hex.len()).step_by(2) {
                     bytes.push(u8::from_str_radix(&hex[idx..idx + 2], 16).ok()?);
                 }
-                serde_json::Value::String(portia_core::format_sql_blob_cell(&bytes))
+                serde_json::Value::String(portia_sql_types::format_sql_blob_cell(&bytes))
             }
             Value::Number(raw, _) => {
                 if let Ok(i) = raw.parse::<i64>() {

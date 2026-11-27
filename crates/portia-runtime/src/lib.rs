@@ -61,10 +61,10 @@ pub use stdio_client::{
     DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use wire::{
-    allocate_unique_json_column_keys, build_lotl_followup_prompt, build_lotl_initial_prompt,
+    allocate_unique_json_column_keys, build_followup_prompt, build_initial_prompt,
     emit_replay_spans_for_completed_turn, emit_replay_spans_for_episode, emit_replay_spans_for_turn,
     escape_json_angle_brackets_for_wire, fast_forward_turn_in_env,
-    format_lotl_user_prompt_envelope, partition_user_prompt_prefill_spans,
+    format_user_prompt_envelope, partition_user_prompt_prefill_spans,
     replay_wire_spans_into_worker, sanitize_user_prompt_for_chatml, truncate_wire_cell_value,
     EpisodeSpanKind, EpisodeWireSpan, ObservationWireChunk, PlannedPrefillSpan,
     MAX_WIRE_CELL_CHARS, MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,

@@ -24,7 +24,7 @@ use plan::step_calibration_plan;
 use portia_core::bpe::TOKEN_CLOSE_BRACKET;
 use portia_core::relay::{TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL};
 use portia_core::{
-    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner,
+    CartridgeBank, KvPrefillDisposition, NormalizedWireChunk, Mode, PenOwner,
     PrefillSegmentKind,
 };
 
@@ -113,7 +113,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
                         worker.prefill_untraced(
                             span.resolved_bank,
                             span.pen,
-                            span.to_lotl_chunk(),
+                            span.to_wire_chunk(),
                             cur_disp,
                         )?;
                     }
@@ -128,7 +128,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
                     worker.prefill_untraced(
                         res_bank,
                         PenOwner::HarnessPen,
-                        obs_chunk.clone().into_lotl(),
+                        obs_chunk.clone().into_normalized(),
                         cur_disp,
                     )?;
                 }
@@ -146,7 +146,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     let open_out = worker.prefill(
         orient_res,
         PenOwner::HarnessPen,
-        LotlNormalizedWireChunk::normalize(TURN_OPEN_PREFILL, None),
+        NormalizedWireChunk::normalize(TURN_OPEN_PREFILL, None),
         KvPrefillDisposition::AppendIntraTurnKv,
         capture,
     )?;
@@ -172,7 +172,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     let plan_open = worker.prefill(
         plan_res,
         PenOwner::HarnessPen,
-        LotlNormalizedWireChunk::normalize("\nPlan:", Some(oracle_mode)),
+        NormalizedWireChunk::normalize("\nPlan:", Some(oracle_mode)),
         KvPrefillDisposition::AppendIntraTurnKv,
         capture,
     )?;
@@ -199,7 +199,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
             let post_plan_out = worker.prefill(
                 payload_res,
                 PenOwner::HarnessPen,
-                LotlNormalizedWireChunk::normalize(
+                NormalizedWireChunk::normalize(
                     &plan_outcome.remaining_post_plan_framing,
                     Some(oracle_mode),
                 ),
@@ -245,7 +245,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     let close_out = worker.prefill_untraced(
         base_res,
         PenOwner::HarnessPen,
-        LotlNormalizedWireChunk::normalize(TURN_CLOSE_SUFFIX, Some(oracle_mode)),
+        NormalizedWireChunk::normalize(TURN_CLOSE_SUFFIX, Some(oracle_mode)),
         KvPrefillDisposition::AppendIntraTurnKv,
     )?;
     let ((last_id, last_piece), preceding) = close_tag_tokens

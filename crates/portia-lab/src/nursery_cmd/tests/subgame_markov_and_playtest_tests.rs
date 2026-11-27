@@ -481,8 +481,8 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
     let pkt = bad_out1.failure_packet.expect("forensic packet");
     assert_eq!(pkt.table_diff.len(), 1);
     assert!(
-        pkt.table_diff[0].removed_rows[0].contains(&portia_core::SqlScalar::Int(777))
-            && pkt.table_diff[0].added_rows[0].contains(&portia_core::SqlScalar::Int(777)),
+        pkt.table_diff[0].removed_rows[0].contains(&portia_sql::SqlScalar::Int(777))
+            && pkt.table_diff[0].added_rows[0].contains(&portia_sql::SqlScalar::Int(777)),
         "forensic table_diff must use inherited Markov pre-state (facet {facet_col}=777): {:?}",
         pkt.table_diff
     );

@@ -280,9 +280,12 @@ class TestBranchTreeXray(unittest.TestCase):
         for tid, expected_str in expected_bpe_table.items():
             self.assertEqual(tok.decode([tid]), expected_str, f"Token {tid} drifted from {expected_str!r}")
 
-        scale_recipe_rs = (SCRIPTS_DIR.parent / "crates/portia-compiler/src/ir/scale_recipe.rs").read_text(encoding="utf-8")
-        for ghost_qwen25_id in ("35879", "43568", "11047"):
-            self.assertNotIn(ghost_qwen25_id, scale_recipe_rs, f"Ghost Qwen2.5 BPE ID {ghost_qwen25_id} found in scale_recipe.rs")
+        recipes = sorted((SCRIPTS_DIR.parent / "crates/portia-sql/src/recipes").glob("*.rs"))
+        self.assertTrue(recipes, "no SQL recipe sources found")
+        for recipe in recipes:
+            source = recipe.read_text(encoding="utf-8")
+            for ghost_qwen25_id in ("35879", "43568", "11047"):
+                self.assertNotIn(ghost_qwen25_id, source, f"Ghost Qwen2.5 BPE ID in {recipe.name}")
 
     def test_zero_pass_episode_fail_closed_cartridge_and_multiscale_grouping(self) -> None:
         from types import SimpleNamespace

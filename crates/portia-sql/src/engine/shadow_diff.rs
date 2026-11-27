@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use portia_core::SqlScalar;
+use portia_sql_types::SqlScalar;
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
 use crate::backend::{LiveSqlxPool, SqlDialectKind, SqlQueryBudget, SqlxMultiDbBackend};

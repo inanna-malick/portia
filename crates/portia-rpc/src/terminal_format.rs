@@ -243,9 +243,9 @@ fn sanitize_json_cell(val: &serde_json::Value) -> String {
 }
 
 /// Render the committed row set before its terminal summary in the CLI and TUI.
-pub fn format_result_lines(result: &portia_core::ResultPayload) -> Vec<String> {
+pub fn format_result_lines(result: &portia_sql::ResultPayload) -> Vec<String> {
     let mut lines = Vec::new();
-    if let Ok(relation) = portia_core::TypedRelation::try_from(result.rows.as_slice()) {
+    if let Ok(relation) = portia_sql::TypedRelation::try_from(result.rows.as_slice()) {
         if !relation.columns.is_empty() {
             lines.push(
                 relation

@@ -9,8 +9,8 @@ mod sqlite_view_types;
 mod type_norm;
 
 use anyhow::Result;
-use portia_core::domain::ForeignKeyEdge;
-use portia_core::TableSchema;
+use crate::schema::ForeignKeyEdge;
+use crate::schema::TableSchema;
 
 use crate::backend::{LiveSqlxPool, SqlDialectKind};
 use crate::TableName;
@@ -142,7 +142,7 @@ pub fn format_describe_table_rows(
 #[cfg(test)]
 mod tests {
     use super::resolve_discovered_table_schema;
-    use portia_core::{normalize_sql_type_name, ColumnConstraint, ColumnSchema, TableSchema};
+    use crate::schema::{normalize_sql_type_name, ColumnConstraint, ColumnSchema, TableSchema};
 
     #[test]
     fn resolve_discovered_table_schema_prefers_exact_case_over_case_insensitive_collision() {

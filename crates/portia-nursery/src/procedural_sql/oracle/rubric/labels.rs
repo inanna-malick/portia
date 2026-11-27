@@ -5,7 +5,7 @@ use super::super::{query_sqlite_relation, read_tables, ProceduralSqlWorld, Scena
 use super::{EvidenceTurn, MentionedObservedRow, PublicRoomEvidence};
 use crate::procedural_sql::prompt_contract::SqlPromptLexemeScanner;
 use anyhow::Result;
-use portia_core::{SqlScalar, TypedRelation};
+use portia_sql::{SqlScalar, TypedRelation};
 use portia_sql::SqlxMultiDbBackend;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -313,7 +313,7 @@ fn facet_column_label(world: &ProceduralSqlWorld, table: Option<&str>, col: &str
     None
 }
 
-pub(super) fn format_pipe_table(rows: &[portia_core::ResultRowObject]) -> Option<String> {
+pub(super) fn format_pipe_table(rows: &[portia_sql::ResultRowObject]) -> Option<String> {
     if rows.is_empty() {
         return None;
     }

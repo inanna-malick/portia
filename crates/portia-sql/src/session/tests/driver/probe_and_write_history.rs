@@ -444,7 +444,7 @@ fn prior_read_state_transitions_and_session_write_policy_rejects_invalid_combina
     );
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::ResultPayload::span_grammar_with_row_bounds(0, Some(0))
+        portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(0, Some(0))
     );
 
     // 3. Non-empty SELECT transitions `Read(Empty) -> Read(NonEmpty)` and bounds `Result` to `(1, None)`:
@@ -460,7 +460,7 @@ fn prior_read_state_transitions_and_session_write_policy_rejects_invalid_combina
     );
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::ResultPayload::span_grammar_with_row_bounds(1, None)
+        portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(1, None)
     );
 
     // 4. `begin_new_task` resets `PriorReadState` cleanly back to `Unread`:

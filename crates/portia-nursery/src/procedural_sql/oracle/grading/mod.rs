@@ -3,7 +3,7 @@
 use super::verdict::{Check, OracleCheck};
 use super::*;
 use crate::procedural_sql::prompt_contract::SqlPromptLexemeScanner;
-use portia_core::{ResultPayload, ResultRowObject, TypedRelation};
+use portia_sql::{ResultPayload, ResultRowObject, TypedRelation};
 use portia_sql::session::strip_markdown_code_fence;
 use std::collections::BTreeSet;
 use OracleFailure as F;
@@ -466,7 +466,7 @@ fn grade_read_query(
     node: &ScenarioBranchNode,
     db: &SqlxMultiDbBackend,
     candidate: &SqlxMultiDbBackend,
-    schemas: &[portia_core::TableSchema],
+    schemas: &[portia_sql::schema::TableSchema],
     ledger: &archive::SessionEpistemicLedger<'_>,
     last: &ObservedTurnStep,
     is_trace: bool,

@@ -33,3 +33,5 @@
 ```bash
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-runtime && CARGO_BUILD_JOBS=2 cargo clippy -p portia-runtime --all-targets -- -D warnings"
 ```
+
+Use `NormalizedWireChunk` from `portia-core` at transport boundaries; normalization does not change the transparent string wire encoding.

@@ -4,7 +4,7 @@ use crate::stdio_client::CapturedLayerState;
 use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::relay::{PenSpanRecord, RelayPhase};
 use portia_core::{
-    CartridgeBank, LayerIndex, LotlNormalizedWireChunk, Mode, PenOwner, PrefillSegmentKind,
+    CartridgeBank, LayerIndex, NormalizedWireChunk, Mode, PenOwner, PrefillSegmentKind,
     RouteTag,
 };
 use serde::{Deserialize, Serialize};
@@ -63,17 +63,17 @@ pub struct EpisodeWireSpan {
 }
 
 impl EpisodeWireSpan {
-    /// Normalize `self.text` into a [`LotlNormalizedWireChunk`] using `self.inferred_mode`.
+    /// Normalize `self.text` into a [`NormalizedWireChunk`] using `self.inferred_mode`.
     #[must_use]
-    pub fn to_lotl_chunk(&self) -> LotlNormalizedWireChunk {
+    pub fn to_wire_chunk(&self) -> NormalizedWireChunk {
         match &self.kind {
             EpisodeSpanKind::UserPromptSegment { .. }
             | EpisodeSpanKind::AssistantRelaySpan { .. }
             | EpisodeSpanKind::AssistantCollapsedSpan { .. } => {
-                LotlNormalizedWireChunk::from_user_prompt_envelope(&self.text)
+                NormalizedWireChunk::from_user_prompt_envelope(&self.text)
             }
             EpisodeSpanKind::ToolObservation { .. } => {
-                LotlNormalizedWireChunk::normalize(&self.text, self.inferred_mode)
+                NormalizedWireChunk::normalize(&self.text, self.inferred_mode)
             }
         }
     }

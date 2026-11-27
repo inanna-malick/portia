@@ -136,7 +136,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let prefill_text = prompt_prefill["text"].as_str().unwrap();
     assert_eq!(
         prefill_text,
-        format_lotl_user_prompt_envelope(literal_prompt)
+        format_user_prompt_envelope(literal_prompt)
     );
     assert_eq!(prompt_prefill["bank"], serde_json::json!("Base"));
     assert!(prefill_text.contains("<to_database>"));
@@ -146,7 +146,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let has_result_schema = logged.iter().any(|r| {
         r["op"] == "sample_token"
             && r["phase"] == "PayloadBody"
-            && r["grammar_spec"] == serde_json::json!(portia_core::ResultPayload::span_grammar())
+            && r["grammar_spec"] == serde_json::json!(portia_core::GrammarCartridgeSpec::result_payload())
     });
     assert!(
         has_result_schema,

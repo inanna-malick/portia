@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use portia_core::domain::ForeignKeyDeleteRule;
-pub use portia_core::domain::{normalize_sql_type_name, CanonicalSqlType};
-use portia_core::{ColumnConstraint, ColumnSchema, TableSchema};
+use crate::schema::ForeignKeyDeleteRule;
+pub use crate::schema::{normalize_sql_type_name, CanonicalSqlType};
+use crate::schema::{ColumnConstraint, ColumnSchema, TableSchema};
 use sea_schema::mysql::def::{ForeignKeyAction as MySqlFkAction, Type as MySqlType};
 use sea_schema::postgres::def::{ForeignKeyAction as PgFkAction, Type as PgType};
 use sea_schema::sea_query::ColumnType as SeaColumnType;
@@ -193,7 +193,7 @@ pub(crate) fn append_view_schemas(
             SqlDialectKind::Postgres | SqlDialectKind::MySql => t.table_name == vname,
         });
         let view =
-            TableSchema::new(vname, cols).with_relation_kind(portia_core::RelationKind::View);
+            TableSchema::new(vname, cols).with_relation_kind(crate::schema::RelationKind::View);
         if let Some(existing) = entry {
             *existing = view;
         } else {

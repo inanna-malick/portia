@@ -4,7 +4,7 @@ Portia uses a raw pretrained Qwen3.5 checkpoint as the decision maker in a state
 
 ## Compile the policy once per checkpoint
 
-The Rust frontend defines the policy in `ir::Circuit`. `SharedEpistemicCore` supplies common decisions, while `ModelScaleTier` selects the layers and adjustments for the checkpoint. The compiler checks stage dependencies with `circuit.capture_plan()`. The CLI can export the resulting `LoweredSqlCircuitPlan` as JSON. [Scale recipe](../crates/portia-compiler/src/ir/scale_recipe.rs)
+The Rust frontend defines the policy in `ir::Circuit`. `SharedEpistemicCore` supplies common decisions, while `ModelScaleTier` selects the layers and adjustments for the checkpoint. The compiler checks stage dependencies with `circuit.capture_plan()`. The CLI can export the resulting `LoweredSqlCircuitPlan` as JSON. [Scale recipe](../crates/portia-sql/src/recipes/)
 
 The Python/PyTorch GPU solver consumes that plan and activation captures in `.safetensors` sidecars. It whitens within-trajectory midpoints using `G_pair`, fits multiple local activation regions for each mode with partition-of-unity calibration, and can damp a repeat-read attention head through its query gate (`W_Q_gate[h*]`). A Stiefel dark-ribbon bridge carries evidence from the auxiliary layer to the decision layer along directions chosen to suppress immediate vocabulary output. The solver emits the slot banks in a `WireCartridgeManifestJson` bundle. The workbench renders layer-by-token and held-out diagnostics for the fit. [Fisher compiler](../scripts/mech_interp/fisher_compiler.py) · [X-ray workbench](../scripts/portia_mech_interp_workbench.py)
 
@@ -31,7 +31,7 @@ For example, a completed count query could end like this.
 </result>
 ```
 
-The runtime decodes this object as `ResultPayload`. The type, JSON schema and closing-tag grammar share one definition. [Result contract](../crates/portia-core/src/domain/result/mod.rs)
+The runtime decodes this object as `ResultPayload`. The type, JSON schema and closing-tag grammar share one definition. [Result contract](../crates/portia-sql-types/src/result/mod.rs)
 
 ## Follow a request through the repository
 

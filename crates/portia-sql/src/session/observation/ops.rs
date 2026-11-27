@@ -5,12 +5,12 @@ use crate::engine::SqlWriteOp;
 use serde::{Deserialize, Serialize};
 
 /// Schema summary for a single table in an external SQL database
-/// (canonical alias onto [`portia_core::TableSchema`]).
-pub type TableSchemaInfo = portia_core::TableSchema;
+/// (canonical alias onto [`crate::schema::TableSchema`]).
+pub type TableSchemaInfo = crate::schema::TableSchema;
 
 /// Column metadata summary in an external SQL database
-/// (canonical alias onto [`portia_core::ColumnSchema`]).
-pub type ColumnSchemaInfo = portia_core::ColumnSchema;
+/// (canonical alias onto [`crate::schema::ColumnSchema`]).
+pub type ColumnSchemaInfo = crate::schema::ColumnSchema;
 
 /// Causal purpose of a `Mode::Read` SQL query in the current task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

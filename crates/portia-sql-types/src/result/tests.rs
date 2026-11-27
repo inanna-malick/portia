@@ -140,35 +140,21 @@ fn result_span_grammar_locks_compact_envelope_and_min_properties() {
     assert_eq!(schema["properties"]["summary"]["minLength"], 1);
     assert_eq!(schema["properties"]["summary"]["maxLength"], 400);
 
-    let crate::GrammarCartridgeSpec::LarkGrammar(unbounded) = ResultPayload::span_grammar() else {
-        panic!("expected LarkGrammar");
-    };
+    let unbounded = ResultPayload::lark_grammar();
     assert!(unbounded.contains("start: \"{\\\"rows\\\":[\" rows_tail \"\\n</result>\""));
     assert!(unbounded.contains("row_obj (\",\" row_obj)*"));
     assert!(unbounded.contains("row_obj: \"{\" row_kv (\",\" row_kv)* \"}\""));
     assert!(unbounded.contains("ROW_NUM:"));
     assert!(unbounded.contains("SUMMARY_STR:"));
 
-    let crate::GrammarCartridgeSpec::LarkGrammar(zero) =
-        ResultPayload::span_grammar_with_row_limit(Some(0))
-    else {
-        panic!("expected LarkGrammar");
-    };
+    let zero = ResultPayload::lark_grammar_with_row_limit(Some(0));
     assert!(zero.contains("rows_tail: \"]\" summary_tail\n"));
     assert!(!zero.contains("rows_tail: \"]\" summary_tail |"));
 
-    let crate::GrammarCartridgeSpec::LarkGrammar(three) =
-        ResultPayload::span_grammar_with_row_limit(Some(3))
-    else {
-        panic!("expected LarkGrammar");
-    };
+    let three = ResultPayload::lark_grammar_with_row_limit(Some(3));
     assert!(three.contains("( \",\" row_obj ){0,2}") || three.contains("(\",\" row_obj){0,2}"));
 
-    let crate::GrammarCartridgeSpec::LarkGrammar(min_one) =
-        ResultPayload::span_grammar_with_row_bounds(1, None)
-    else {
-        panic!("expected LarkGrammar");
-    };
+    let min_one = ResultPayload::lark_grammar_with_row_bounds(1, None);
     assert!(min_one.contains("rows_tail: row_obj (\",\" row_obj)* \"]\" summary_tail\n"));
     assert!(!min_one.contains("rows_tail: \"]\" summary_tail"));
 }
@@ -177,9 +163,7 @@ fn result_span_grammar_locks_compact_envelope_and_min_properties() {
 fn result_span_grammar_enforces_parse_wire_inclusion_and_rejects_brace_or_empty_summaries() {
     use lark_bpe_proptest::{GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 
-    let crate::GrammarCartridgeSpec::LarkGrammar(lark) = ResultPayload::span_grammar() else {
-        panic!("expected LarkGrammar");
-    };
+    let lark = ResultPayload::lark_grammar();
     let harness = TokenizerHarness::synthetic_byte_bpe(
         &[
             b"{\"".to_vec(),
@@ -258,9 +242,7 @@ proptest::proptest! {
     ) {
         use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 
-        let crate::GrammarCartridgeSpec::LarkGrammar(lark) = ResultPayload::span_grammar() else {
-            panic!("expected LarkGrammar");
-        };
+        let lark = ResultPayload::lark_grammar();
         let harness = TokenizerHarness::synthetic_byte_bpe(&[b"\":[".to_vec(), b"],\"".to_vec()], b"<eos>").unwrap();
         let verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark)).unwrap();
 

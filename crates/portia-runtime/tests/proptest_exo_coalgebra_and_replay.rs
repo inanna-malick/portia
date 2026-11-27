@@ -29,7 +29,7 @@ use portia_core::relay::protocol::{
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use portia_core::{
     BoxedEnvError, CartridgeBank, ExoRoleStance, GrammarCartridgeSpec, KvPrefillDisposition,
-    LotlNormalizedWireChunk, Mode, ObservationWireChunk, PenOwner, PrefillSegmentKind,
+    NormalizedWireChunk, Mode, ObservationWireChunk, PenOwner, PrefillSegmentKind,
     SessionInterruptReply, TurnStepDisposition, WriteConfirmState,
 };
 use portia_runtime::{
@@ -680,7 +680,7 @@ impl WorkerTransport for MockInklingWorker {
         &mut self,
         _bank: CartridgeBank,
         _pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         _kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
     ) -> Result<PrefillOutcome> {
@@ -1093,7 +1093,7 @@ proptest! {
             requested_bank: CartridgeBank::Base,
             resolved_bank: CartridgeBank::Base,
             pen: PenOwner::HarnessPen,
-            chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(""),
+            chunk: NormalizedWireChunk::from_user_prompt_envelope(""),
             token_batches: vec![boot_framed.into_vec()],
             kv_disposition: KvPrefillDisposition::ResetSessionKv,
         };
@@ -1207,7 +1207,7 @@ fn coalgebra_enforces_token_and_turn_budgets_and_replays_repeated_exo_actions() 
         requested_bank: CartridgeBank::Base,
         resolved_bank: CartridgeBank::Base,
         pen: PenOwner::HarnessPen,
-        chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(""),
+        chunk: NormalizedWireChunk::from_user_prompt_envelope(""),
         token_batches: vec![boot.into_vec()],
         kv_disposition: KvPrefillDisposition::ResetSessionKv,
     };

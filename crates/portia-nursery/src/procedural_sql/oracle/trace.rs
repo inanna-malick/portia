@@ -1,5 +1,6 @@
 //! The gradeable effects of a completed turn, including rejected wire submissions.
-use portia_core::{Mode, ResultPayload};
+use portia_core::Mode;
+use portia_sql::ResultPayload;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -1,35 +1,35 @@
-//! Canonical wire chunk normalization witness (`LotlNormalizedWireChunk`), KV prefill
+//! Canonical wire chunk normalization witness (`NormalizedWireChunk`), KV prefill
 //! dispositions, and constrained grammar cartridge specifications (`GrammarCartridgeSpec`, `SpanCartridge`).
 
-use super::normalize_lotl_wire_chunk;
+use super::normalize_wire_chunk;
 use crate::{CartridgeBank, Mode};
 use serde::{Deserialize, Serialize};
 
 /// Opaque witness newtype guaranteeing that an outbound worker wire chunk has been
-/// canonicalized through [`normalize_lotl_wire_chunk`] before crossing the JSON-over-stdio
+/// canonicalized through [`normalize_wire_chunk`] before crossing the JSON-over-stdio
 /// boundary.
 ///
 /// The inner `String` field is private so unnormalized strings cannot be wrapped directly
 /// outside this module:
 ///
 /// ```compile_fail
-/// use portia_core::LotlNormalizedWireChunk;
+/// use portia_core::NormalizedWireChunk;
 ///
-/// let _unverified = LotlNormalizedWireChunk("unnormalized".to_string());
+/// let _unverified = NormalizedWireChunk("unnormalized".to_string());
 /// ```
 ///
-/// Callers must construct values via [`LotlNormalizedWireChunk::normalize`] (and `serde`
-/// deserialization likewise canonicalizes through [`LotlNormalizedWireChunk::normalize`]):
+/// Callers must construct values via [`NormalizedWireChunk::normalize`] (and `serde`
+/// deserialization likewise canonicalizes through [`NormalizedWireChunk::normalize`]):
 ///
 /// ```
-/// use portia_core::{LotlNormalizedWireChunk, Mode};
+/// use portia_core::{NormalizedWireChunk, Mode};
 ///
-/// let chunk = LotlNormalizedWireChunk::normalize("\nPlan: ", Some(Mode::Read));
+/// let chunk = NormalizedWireChunk::normalize("\nPlan: ", Some(Mode::Read));
 /// assert_eq!(chunk.as_str(), "\nPlan:");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct LotlNormalizedWireChunk(String);
+pub struct NormalizedWireChunk(String);
 
 pub(super) fn is_user_prompt_envelope(raw: &str) -> bool {
     (raw.starts_with("<|im_start|>user\n") && !raw.starts_with("<|im_start|>user\n<tool_response>\n"))
@@ -41,7 +41,7 @@ pub(super) fn is_user_prompt_envelope(raw: &str) -> bool {
         || raw.starts_with("<|message_parent|>")
 }
 
-impl<'de> Deserialize<'de> for LotlNormalizedWireChunk {
+impl<'de> Deserialize<'de> for NormalizedWireChunk {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -55,7 +55,7 @@ impl<'de> Deserialize<'de> for LotlNormalizedWireChunk {
     }
 }
 
-impl LotlNormalizedWireChunk {
+impl NormalizedWireChunk {
     /// Wrap a `<|im_start|>user\n...<|im_end|>\n` user prompt envelope **verbatim** without
     /// rewriting any tags or substrings inside user-supplied content.
     #[must_use]
@@ -63,9 +63,9 @@ impl LotlNormalizedWireChunk {
         Self(user_prompt_envelope.into())
     }
 
-    /// Canonicalize `raw_text` under `selected_mode` into a verified Pretrain-LOTL wire chunk.
+    /// Canonicalize `raw_text` under `selected_mode` into a verified normalized wire chunk.
     pub fn normalize(raw_text: &str, selected_mode: Option<Mode>) -> Self {
-        Self(normalize_lotl_wire_chunk(raw_text, selected_mode))
+        Self(normalize_wire_chunk(raw_text, selected_mode))
     }
 
     /// Borrow the canonicalized wire string slice.
@@ -79,7 +79,7 @@ impl LotlNormalizedWireChunk {
     }
 }
 
-impl AsRef<str> for LotlNormalizedWireChunk {
+impl AsRef<str> for NormalizedWireChunk {
     fn as_ref(&self) -> &str {
         self.as_str()
     }
@@ -121,7 +121,7 @@ pub trait PayloadGrammarAutomaton {
     /// or `Unconstrained`) for `mode` during `PayloadBody`.
     fn grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
         match mode {
-            Mode::Result => crate::ResultPayload::span_grammar(),
+            Mode::Result => crate::GrammarCartridgeSpec::result_payload(),
             Mode::Probe | Mode::Read | Mode::Write | Mode::Ask | Mode::Abstain => GrammarCartridgeSpec::Unconstrained,
         }
     }
@@ -205,6 +205,18 @@ pub enum GrammarCartridgeSpec {
 }
 
 impl GrammarCartridgeSpec {
+    pub fn result_payload() -> Self {
+        Self::LarkGrammar(portia_sql_types::ResultPayload::lark_grammar())
+    }
+
+    pub fn result_payload_with_row_limit(max: Option<usize>) -> Self {
+        Self::LarkGrammar(portia_sql_types::ResultPayload::lark_grammar_with_row_limit(max))
+    }
+
+    pub fn result_payload_with_row_bounds(min: usize, max: Option<usize>) -> Self {
+        Self::LarkGrammar(portia_sql_types::ResultPayload::lark_grammar_with_row_bounds(min, max))
+    }
+
     pub const fn is_constrained(&self) -> bool {
         !matches!(self, Self::Unconstrained)
     }

@@ -9,6 +9,7 @@ default = []
 proptest-support = ["dep:proptest"]
 
 [dependencies]
+portia-sql-types = { path = "../portia-sql-types" }
 proptest = { workspace = true, optional = true }
 thiserror.workspace = true
 serde.workspace = true

@@ -6,7 +6,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-pub use portia_core::{ColumnSchema, TableSchema};
+pub use crate::schema::{ColumnSchema, TableSchema};
 
 pub use predicate::{
     col, qualified_col, SqlColumnExpr, SqlColumnRef, SqlComparisonOp, SqlIdent, SqlPredicateAst,

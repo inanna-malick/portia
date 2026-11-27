@@ -1,0 +1,476 @@
+//! Multi-scale declarative `Circuit` recipe (`SharedEpistemicCore + ModelScaleTier` overlay)
+//! and lowered execution plan (`portia_sql::recipes`).
+//!
+//! Keeps 100% of Portia's declarative circuit DSL in Rust (`ir::Circuit`: `&`, `>>`, `mounted_on`,
+//! `scoped`, verified via `circuit.capture_plan()`) while exporting a canonical
+//! [`LoweredSqlCircuitPlan`] JSON consumed by PyTorch/CUDA tensor backends (`scripts/mech_interp/`).
+//!
+//! - **Shared Epistemic Core (`95%` invariant across `0.8B..9B+`):**
+//!   1. `aux_layer -> target_layer` Stiefel dark-ribbon witness bridge (`9` wires in `ker(W_U_top)`),
+//!   2. `OrientTrunk` `20`-obligation Mode-Wide Partition-of-Unity + Centroid-Ray `w_up` + Layer-`(L-1)`
+//!      contextual-secant anti-echo nullspace router,
+//!   3. `ModePlan:*` single-line sentence-period (`.` / `。` $\to$ `\n`) unblending diodes, and
+//!   4. `ModePayload:*` SQL/prose span closers and DML verb openers.
+//! - **Per-Model-Scale Overlay (`5%` graduated intervention via [`ModelScaleTier`]):**
+//!   - [`ModelScaleTier::Sub1B`] (`0.8B`): mounts the `ModePlan:Probe` step-`0` working-memory
+//!     coat-hook (`' Ins'` post-catalog table selector) while leaving `ModePlan:Read` un-splinted.
+//!   - [`ModelScaleTier::Mid2B`] (`2B`): lighter `Probe` coat-hook, un-splinted `ModePlan:Read`
+//!     (`W_0` writes aliased `JOIN`s natively), and reinforced `Result` gain against `2B`'s `Read` prior.
+//!   - [`ModelScaleTier::Mid4B`] & [`ModelScaleTier::Large9BPlus`] (`4B`, `9B+`): zero `ModePlan`
+//!     starter splints (`LaminarFlow`), preserving full `W_0` planning bandwidth.
+
+mod adapter;
+#[cfg(test)]
+mod adapter_tests;
+mod export;
+pub use adapter::SqlPlanDomain;
+pub use export::{emit_sql_circuit_plan_from_capture_json, read_sql_capture, validate_sql_plan};
+
+use portia_compiler::error::V2CompilerError;
+use portia_compiler::ir::{Circuit, HostSpan, Locus, Organ, TriggerHandle, WireLeaf};
+use portia_compiler::numerics::sod::ChordalAngleRad;
+use portia_core::EpistemicRuleTag as Rule;
+use portia_core::{CartridgeBank, EpistemicRuleTag, LayerIndex, Mode, NonBaseCartridgeBank, TokenId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const SQL_CIRCUIT_PLAN_SCHEMA_VERSION: &str = "portia-sql-circuit-plan-v1";
+
+/// Parameters of a single harvested capture obligation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ObligationTargets {
+    pub theta_rad: f64,
+    pub gate_target: f64,
+    pub gate_neg_target: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HarvestTargets {
+    pub orient: ObligationTargets,
+    pub payload: ObligationTargets,
+    pub plan_starter: ObligationTargets,
+    pub plan_close: ObligationTargets,
+}
+
+/// Closed model-scale tier governing how lightly or heavily interior span prosthetics intervene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelScaleTier {
+    /// Sub-1B trunks (`Qwen3.5-0.8B-Base`, `d_model <= 1280`).
+    Sub1B,
+    /// 1.5B–3B trunks (`Qwen3.5-2B-Base`, `1280 < d_model <= 2048`).
+    Mid2B,
+    /// 4B–7B trunks (`Qwen3.5-4B-Base`, `2048 < d_model <= 3072`).
+    Mid4B,
+    /// 8B+ trunks (`Qwen3.5-9B-Base`+, `d_model > 3072`).
+    Large9BPlus,
+}
+
+impl ModelScaleTier {
+    pub fn harvest_targets(self) -> HarvestTargets {
+        let targets = |theta_rad, gate_target, gate_neg_target| ObligationTargets {
+            theta_rad,
+            gate_target,
+            gate_neg_target,
+        };
+        HarvestTargets {
+            orient: targets(0.72, 4.2, -8.3),
+            payload: targets(0.35, 3.5, -8.5),
+            plan_starter: targets(0.40, 3.8, -8.5),
+            plan_close: targets(0.45, 3.5, -8.5),
+        }
+    }
+
+    /// Resolve the canonical [`ModelScaleTier`] from `model_family` and hidden dimension `d_model`.
+    #[must_use]
+    pub fn resolve(model_family: Option<&str>, d_model: usize) -> Self {
+        if let Some(fam) = model_family {
+            let low = fam.to_ascii_lowercase();
+            if low.contains("0.8b") || low.contains("0.6b") || low.contains("08b") {
+                return Self::Sub1B;
+            }
+            if low.contains("-2b") || low.contains("_2b") || low.contains("/2b") {
+                return Self::Mid2B;
+            }
+            if low.contains("-4b") || low.contains("_4b") || low.contains("-3b") {
+                return Self::Mid4B;
+            }
+            if low.contains("-9b")
+                || low.contains("-8b")
+                || low.contains("14b")
+                || low.contains("27b")
+                || low.contains("32b")
+            {
+                return Self::Large9BPlus;
+            }
+        }
+        if d_model <= 1280 {
+            Self::Sub1B
+        } else if d_model <= 2048 {
+            Self::Mid2B
+        } else if d_model <= 3072 {
+            Self::Mid4B
+        } else {
+            Self::Large9BPlus
+        }
+    }
+}
+
+const fn default_max_aux_subcones() -> usize {
+    3
+}
+
+const fn default_min_aux_cos() -> f64 {
+    0.90
+}
+
+const fn default_max_target_subcones() -> usize {
+    2
+}
+
+/// Single `ker(W_U_top)` witness carrier wire in the mid-to-late [`DarkRibbonBridgePlan`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DarkRibbonWireSpec {
+    #[serde(rename = "rule_id")]
+    pub rule: EpistemicRuleTag,
+    pub dual_seat_at_target: bool,
+    #[serde(default = "default_max_aux_subcones")]
+    pub max_aux_subcones: usize,
+    #[serde(default = "default_min_aux_cos")]
+    pub min_aux_cos: f64,
+    #[serde(default = "default_max_target_subcones")]
+    pub max_target_subcones: usize,
+    #[serde(default)]
+    pub per_subcone_geodesic_arcs: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counterfactual_twin_repel: Vec<EpistemicRuleTag>,
+}
+
+/// Coaxial `aux_layer -> target_layer` dark-ribbon witness bridge specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DarkRibbonBridgePlan {
+    pub wires: Vec<DarkRibbonWireSpec>,
+    pub base_carrier_amp: f64,
+    pub geodesic_arc_deg: [f64; 3],
+    pub top_vocab_nullspace_k: usize,
+}
+
+/// Submerged `aux_layer -> penultimate_gqa.W_Q_gate[h*]` sigmoid eyelid unblending plan.
+///
+/// Closes the built-in `Qwen3.5Attention` output gate (`σ(W_Q_gate[h*] x) -> 0`) on late
+/// habit-echo GQA heads (`L19` on `24L`, `L27` on `32L`) during `DataObserved` turns from
+/// strictly inside `ker(W_U_top) ∩ ker(B_dark)`, avoiding additive `target_layer` norm races.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GqaHabitGateUnblendPlan {
+    pub enabled: bool,
+    pub max_habit_heads: usize,
+    pub base_eyelid_amp: f64,
+    pub rules_by_disposition: BTreeMap<EyelidDisposition, Vec<EpistemicRuleTag>>,
+}
+
+/// Competitive mode unembedding subtraction weights (`v_pos - ∑ w_i v_neg_i`) for one [`Mode`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModeReadoutMixSpec {
+    pub explicit_neg_weights: BTreeMap<Mode, f64>,
+    pub rest_weight: f64,
+}
+
+/// Shared `OrientTrunk` Mode-Wide Partition-of-Unity + Centroid-Ray `w_up` router specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModeWideRouterPlan {
+    pub protected_contrast_pairs: Vec<[EpistemicRuleTag; 2]>,
+    pub mode_readout_mixes: BTreeMap<Mode, ModeReadoutMixSpec>,
+    pub mode_prior_betas: BTreeMap<Mode, f64>,
+    pub sharp_boundary_rules: Vec<EpistemicRuleTag>,
+    pub r3a_extra_neg_modes: Vec<Mode>,
+    pub r8a_extra_neg_modes: Vec<Mode>,
+    pub r8a_extra_ribbon_neg_modes: Vec<Mode>,
+    pub pure_post_select_ribbon_rules: Vec<EpistemicRuleTag>,
+    pub anti_echo_nullspace: bool,
+    pub centroid_ray_up: bool,
+    pub base_orient_beta: f64,
+}
+
+/// Harvested obligation-backed `ModePlan` step-`0` starter coat-hook (e.g. `' Ins'` `9437` on `Probe`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepZeroObligationDiodeSpec {
+    pub promote_starter: String,
+    pub suppress_starters: Vec<String>,
+    pub suppress_weight: f64,
+    pub obligation_id: String,
+    #[serde(rename = "bank_name", alias = "bank")]
+    pub bank: NonBaseCartridgeBank,
+    pub base_amp: f64,
+}
+
+/// Bank-transition `ModePlan` step-`0` working-memory induction ledge (e.g. `' From'` `5369` on `Read`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepZeroInductionLedgeSpec {
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "bank_name", alias = "bank")]
+    pub bank: NonBaseCartridgeBank,
+    #[serde(rename = "preceding_bank_name", alias = "preceding_bank")]
+    pub preceding_bank: CartridgeBank,
+    pub promote_token_id: TokenId,
+    pub suppress_token_ids: Vec<TokenId>,
+    pub suppress_weight: f64,
+    pub base_amp: f64,
+}
+
+/// Single-line sentence-ending period (`.` / `。` $\to$ `\n` `198`) unblending diode specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SentencePeriodDiodePlan {
+    pub promote_token_id: TokenId,
+    pub newline_family_token_ids: Vec<TokenId>,
+    pub manager_subtract_scale: f64,
+    pub base_amp: f64,
+}
+
+/// Single-token commitment diode at `<result>\n{"rows` (`pos = 2`: `64331 '":[{"'` vs `8631 '":['`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResultArrayOpenDiodeSpec {
+    pub promote_token_id: TokenId,
+    pub suppress_token_ids: Vec<TokenId>,
+    pub suppress_weight: f64,
+    pub base_amp: f64,
+}
+
+/// `ModePayload:*` span closer, `Result` non-empty array commitment, `R4 ⊥ R10` read-only `Plan:` step-0, and DML opener diode specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PayloadSpanDiodePlan {
+    pub include_closers: bool,
+    pub base_payload_beta: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_array_open_diode: Option<ResultArrayOpenDiodeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readonly_plan_step0_diode: Option<ResultArrayOpenDiodeSpec>,
+}
+
+/// Per-[`ModelScaleTier`] overlay applied cleanly onto the shared epistemic core.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScaleTierOverlay {
+    pub tier: ModelScaleTier,
+    pub mode_beta_overrides: BTreeMap<Mode, f64>,
+    pub step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
+    pub step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
+    #[serde(default = "default_true_flag")]
+    pub enable_readonly_plan_step0_diode: bool,
+}
+
+const fn default_true_flag() -> bool {
+    true
+}
+
+fn plan_abstain_refusal_step0_ledge() -> StepZeroInductionLedgeSpec {
+    StepZeroInductionLedgeSpec {
+        name: "plan_abstain_refusal_step0".to_string(),
+        bank: NonBaseCartridgeBank::ModePlan(Mode::Abstain),
+        preceding_bank: CartridgeBank::OrientTrunk,
+        promote_token_id: TokenId::new(216_473), // `' Abst'`
+        suppress_token_ids: [353, 561, 39424, 2488, 5376, 32451]
+            .into_iter()
+            .map(TokenId::new)
+            .collect(), // `' I'`, `' The'`, `' Proceed'`, `' Set'`, `' Update'`, `' Confirm'`
+        suppress_weight: 0.90,
+        base_amp: 2.65,
+    }
+}
+
+impl ScaleTierOverlay {
+    /// Canonical graduated intervention profile for `tier`.
+    #[must_use]
+    pub fn for_tier(tier: ModelScaleTier) -> Self {
+        match tier {
+            ModelScaleTier::Sub1B => Self {
+                tier,
+                mode_beta_overrides: BTreeMap::from([
+                    (Mode::Read, 0.90),
+                    (Mode::Probe, 1.04),
+                    (Mode::Ask, 0.92),
+                    (Mode::Write, 1.12),
+                    (Mode::Result, 1.50),
+                    (Mode::Abstain, 1.52),
+                ]),
+                step_zero_obligation_diodes: vec![StepZeroObligationDiodeSpec {
+                    obligation_id: "plan_probe_post_catalog".to_string(),
+                    promote_starter: " Ins".into(),
+                    suppress_starters: vec![" Check".into(), " I".into()],
+                    suppress_weight: 0.85,
+                    bank: NonBaseCartridgeBank::ModePlan(Mode::Probe),
+                    base_amp: 2.15,
+                }],
+                step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge()],
+                enable_readonly_plan_step0_diode: true,
+            },
+            ModelScaleTier::Mid2B => Self {
+                tier,
+                mode_beta_overrides: BTreeMap::from([
+                    (Mode::Read, 0.89),
+                    (Mode::Probe, 1.03),
+                    (Mode::Write, 1.08),
+                    (Mode::Result, 1.52),
+                    (Mode::Abstain, 1.52),
+                ]),
+                step_zero_obligation_diodes: vec![StepZeroObligationDiodeSpec {
+                    obligation_id: "plan_probe_post_catalog".to_string(),
+                    promote_starter: " Ins".into(),
+                    suppress_starters: vec![" Check".into(), " I".into()],
+                    suppress_weight: 0.85,
+                    bank: NonBaseCartridgeBank::ModePlan(Mode::Probe),
+                    base_amp: 1.70,
+                }],
+                step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge()],
+                enable_readonly_plan_step0_diode: true,
+            },
+            ModelScaleTier::Mid4B => Self {
+                tier,
+                mode_beta_overrides: BTreeMap::from([
+                    (Mode::Read, 0.90),
+                    (Mode::Probe, 1.03),
+                    (Mode::Write, 1.05),
+                    (Mode::Result, 1.50),
+                    (Mode::Abstain, 1.52),
+                ]),
+                step_zero_obligation_diodes: Vec::new(),
+                step_zero_induction_ledges: Vec::new(),
+                enable_readonly_plan_step0_diode: false,
+            },
+            ModelScaleTier::Large9BPlus => Self {
+                tier,
+                mode_beta_overrides: BTreeMap::from([
+                    (Mode::Read, 0.90),
+                    (Mode::Probe, 1.02),
+                    (Mode::Write, 1.06),
+                    (Mode::Result, 1.52),
+                    (Mode::Abstain, 1.54),
+                ]),
+                step_zero_obligation_diodes: Vec::new(),
+                step_zero_induction_ledges: Vec::new(),
+                enable_readonly_plan_step0_diode: false,
+            },
+        }
+    }
+}
+
+/// Complete Rust-lowered circuit program & solver contract (`SharedEpistemicCore + ScaleTierOverlay`),
+/// validated through `circuit.capture_plan()` and serialized compactly (`< 32 KB` JSON, omitting the
+/// dense `unit_axis` `Circuit` tree on the wire and reconstructing + re-verifying it on deserialize).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "LoweredSqlCircuitPlanWire")]
+pub struct LoweredSqlCircuitPlan {
+    pub schema_version: String,
+    pub scale_tier: ModelScaleTier,
+    pub harvest_targets: HarvestTargets,
+    pub d_model: usize,
+    pub width_scale: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_layer: Option<usize>,
+    pub target_layer: usize,
+    pub causal_stage_count: usize,
+    #[serde(skip_serializing)]
+    pub circuit: Circuit,
+    pub ribbon_bridge: DarkRibbonBridgePlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gqa_habit_unblend: Option<GqaHabitGateUnblendPlan>,
+    pub orient_router: ModeWideRouterPlan,
+    pub step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
+    pub step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
+    pub sentence_period_diode: SentencePeriodDiodePlan,
+    pub payload_diodes: PayloadSpanDiodePlan,
+}
+
+#[derive(Deserialize)]
+struct LoweredSqlCircuitPlanWire {
+    schema_version: String,
+    scale_tier: ModelScaleTier,
+    harvest_targets: HarvestTargets,
+    d_model: usize,
+    width_scale: f64,
+    #[serde(default)]
+    aux_layer: Option<usize>,
+    target_layer: usize,
+    causal_stage_count: usize,
+    ribbon_bridge: DarkRibbonBridgePlan,
+    #[serde(default)]
+    gqa_habit_unblend: Option<GqaHabitGateUnblendPlan>,
+    orient_router: ModeWideRouterPlan,
+    step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
+    #[serde(default)]
+    shared_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
+    step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
+    sentence_period_diode: SentencePeriodDiodePlan,
+    payload_diodes: PayloadSpanDiodePlan,
+}
+
+impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
+    type Error = V2CompilerError;
+
+    fn try_from(mut wire: LoweredSqlCircuitPlanWire) -> Result<Self, Self::Error> {
+        if let Some(ref mut unblend) = wire.gqa_habit_unblend {
+            unblend
+                .rules_by_disposition
+                .entry(EyelidDisposition::CloseHabitHeads)
+                .or_default();
+            unblend
+                .rules_by_disposition
+                .entry(EyelidDisposition::KeepOpen)
+                .or_default();
+        }
+        let mut all_ledges = wire.shared_induction_ledges.clone();
+        all_ledges.extend(wire.step_zero_induction_ledges.iter().cloned());
+        let (circuit, stage_count) = build_sql_scale_circuit(
+            wire.scale_tier,
+            wire.d_model,
+            wire.aux_layer,
+            wire.target_layer,
+            &wire.ribbon_bridge,
+            wire.gqa_habit_unblend.as_ref(),
+            &wire.step_zero_obligation_diodes,
+            &all_ledges,
+            &wire.sentence_period_diode,
+            &wire.payload_diodes,
+        )?;
+        if wire.causal_stage_count != stage_count {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "LoweredSqlCircuitPlan::try_from",
+                reason: format!(
+                    "causal_stage_count {} disagrees with verified circuit stages ({stage_count})",
+                    wire.causal_stage_count
+                ),
+            });
+        }
+        Ok(Self {
+            schema_version: wire.schema_version,
+            scale_tier: wire.scale_tier,
+            harvest_targets: wire.harvest_targets,
+            d_model: wire.d_model,
+            width_scale: wire.width_scale,
+            aux_layer: wire.aux_layer,
+            target_layer: wire.target_layer,
+            causal_stage_count: stage_count,
+            circuit,
+            ribbon_bridge: wire.ribbon_bridge,
+            gqa_habit_unblend: wire.gqa_habit_unblend,
+            orient_router: wire.orient_router,
+            step_zero_obligation_diodes: wire.step_zero_obligation_diodes,
+            shared_induction_ledges: wire.shared_induction_ledges,
+            step_zero_induction_ledges: wire.step_zero_induction_ledges,
+            sentence_period_diode: wire.sentence_period_diode,
+            payload_diodes: wire.payload_diodes,
+        })
+    }
+}
+
+mod readouts;
+pub use readouts::{eyelid_disposition, shared_sentence_period_diode_plan, EyelidDisposition};
+use readouts::{shared_gqa_habit_unblend_plan, shared_orient_router_plan, shared_ribbon_bridge_plan};
+mod elaborate;
+use elaborate::build_sql_scale_circuit;
+pub use elaborate::{
+    elaborate_sql_scale_circuit_plan, shared_abstain_induction_ledges, shared_payload_span_diode_plan,
+};
+#[cfg(test)]
+mod tests;

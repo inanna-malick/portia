@@ -10,7 +10,7 @@ use super::{
     synthesize_mid_insert_sql, synthesize_primary_insert_sql, SavepointWorldEval,
 };
 use crate::procedural_sql::schema::{qi, sql_str};
-use portia_core::{CanonicalSqlType, TableSchema};
+use portia_sql::schema::{CanonicalSqlType, TableSchema};
 use sqlx::Connection;
 
 struct ZeroRowCtx<'a> {

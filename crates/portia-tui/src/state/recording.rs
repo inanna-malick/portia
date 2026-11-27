@@ -6,7 +6,8 @@ use super::{
 };
 use crate::trace::tokens::{estimate_token_count, extract_control_token_badges};
 use portia_core::relay::{CompletedRelayTurn, PenSpanRecord, RelayStreamEvent, TypedTurnAction};
-use portia_core::{CartridgeBank, Mode, PenOwner, ResultPayload, RouteTag};
+use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
+use portia_sql::ResultPayload;
 use portia_sql::DriverObservation;
 
 fn extract_result_payload(turn: &CompletedRelayTurn) -> Option<ResultPayload> {

@@ -2,7 +2,7 @@
 use super::types::scalar_from_wire_json;
 use super::EngineError;
 use crate::{bind_sql_for_dialect, BoundSqlStatement, SqlxMultiDbBackend};
-use portia_core::SqlScalar;
+use portia_sql_types::SqlScalar;
 use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement, Value};
 use sqlparser::parser::Parser;
 use std::collections::{BTreeMap, VecDeque};

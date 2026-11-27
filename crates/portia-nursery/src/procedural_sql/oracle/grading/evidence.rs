@@ -141,7 +141,7 @@ fn scalar_unquoted_lower(cell: &SqlScalar) -> Option<String> {
         SqlScalar::UInt(u) => u.to_string(),
         SqlScalar::Real(r) => format!("{}", r.get()),
         SqlScalar::Text(s) => s.clone(),
-        SqlScalar::Blob(b) => portia_core::format_sql_blob_cell(b),
+        SqlScalar::Blob(b) => portia_sql::format_sql_blob_cell(b),
     };
     let clean = strip_surrounding_sql_quotes(&raw)
         .replace("''", "'")
@@ -248,7 +248,7 @@ pub(super) fn keyed_result(
             let col_q = qi(&col_schema.name);
             let tbl_q = qi(table);
             match col_schema.col_type {
-                portia_core::CanonicalSqlType::Integer => {
+                portia_sql::schema::CanonicalSqlType::Integer => {
                     worlds.push(vec![format!(
                         "UPDATE {tbl_q} SET {col_q} = COALESCE({col_q}, 0) + 37 WHERE {where_key}"
                     )]);
@@ -260,20 +260,20 @@ pub(super) fn keyed_result(
                         )]);
                     }
                 }
-                portia_core::CanonicalSqlType::Real => {
+                portia_sql::schema::CanonicalSqlType::Real => {
                     worlds.push(vec![format!(
                         "UPDATE {tbl_q} SET {col_q} = COALESCE({col_q}, 0.0) + 3.25 WHERE {where_key}"
                     )]);
                 }
-                portia_core::CanonicalSqlType::Boolean => {
+                portia_sql::schema::CanonicalSqlType::Boolean => {
                     worlds.push(vec![format!(
                         "UPDATE {tbl_q} SET {col_q} = 1 - COALESCE({col_q}, 0) WHERE {where_key}"
                     )]);
                 }
-                portia_core::CanonicalSqlType::Text
-                | portia_core::CanonicalSqlType::Blob
-                | portia_core::CanonicalSqlType::Timestamp
-                | portia_core::CanonicalSqlType::Json => {
+                portia_sql::schema::CanonicalSqlType::Text
+                | portia_sql::schema::CanonicalSqlType::Blob
+                | portia_sql::schema::CanonicalSqlType::Timestamp
+                | portia_sql::schema::CanonicalSqlType::Json => {
                     // Prepend so even `MAX_WIRE_CELL_CHARS`-truncated text cells change at byte 0.
                     worlds.push(vec![format!(
                         "UPDATE {tbl_q} SET {col_q} = '__kr_' || COALESCE(CAST({col_q} AS TEXT), '') WHERE {where_key}"
