@@ -85,3 +85,9 @@ pub enum GymError {
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }
+
+impl From<portia_exo::SandboxError> for GymError {
+    fn from(err: portia_exo::SandboxError) -> Self {
+        Self::ExoHarness(err.into())
+    }
+}

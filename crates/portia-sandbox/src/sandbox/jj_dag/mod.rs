@@ -10,7 +10,7 @@ use super::guest_protocol::{
     GuestExecPort, GuestOp, GuestOpReply, GuestPythonReplRequest, VcsChildRebaseSpec, VcsGuestOp,
     VcsGuestReply,
 };
-use crate::error::{HarnessInternalError, ModelVisibleToolError};
+use crate::error::{SandboxError, GuestToolError};
 use crate::types::{
     ActorId, CheckpointId, NonEmptyVec, OwnedPathSet, TurnId, WorkspaceLease, WorkspaceRelPath,
 };
@@ -352,8 +352,8 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
     format!("{head}\n...[truncated]...\n{tail}")
 }
 
-fn unexpected_vcs_reply(op_name: &'static str, reply: &VcsGuestReply) -> HarnessInternalError {
-    HarnessInternalError::JjFailure {
+fn unexpected_vcs_reply(op_name: &'static str, reply: &VcsGuestReply) -> SandboxError {
+    SandboxError::JjFailure {
         op: Cow::Borrowed(op_name),
         detail: format!("unexpected VcsGuestReply for `{op_name}`: {reply:?}"),
     }
@@ -376,11 +376,11 @@ impl<P: GuestExecPort> JjSandbox<P> {
         &self,
         op_name: &'static str,
         vcs_op: VcsGuestOp,
-    ) -> Result<VcsGuestReply, HarnessInternalError> {
+    ) -> Result<VcsGuestReply, SandboxError> {
         let reply = self.port.exec_guest_op(GuestOp::Vcs(vcs_op)).await?;
         match reply {
             GuestOpReply::Vcs(VcsGuestReply::Error { op, detail }) => {
-                Err(HarnessInternalError::JjFailure {
+                Err(SandboxError::JjFailure {
                     op: Cow::Owned(op),
                     detail,
                 })
@@ -391,7 +391,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
                 errno,
                 path,
                 message,
-            } => Err(HarnessInternalError::GuestOs {
+            } => Err(SandboxError::GuestOs {
                 op,
                 errno,
                 path,
@@ -406,7 +406,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
             | GuestOpReply::CommandDone(_)
             | GuestOpReply::Cancelled { .. }
             | GuestOpReply::ShuttingDown
-            | GuestOpReply::ModelError(_)) => Err(HarnessInternalError::JjFailure {
+            | GuestOpReply::ModelError(_)) => Err(SandboxError::JjFailure {
                 op: Cow::Borrowed(op_name),
                 detail: format!("unexpected guest reply for `{op_name}`: {other:?}"),
             }),
@@ -417,7 +417,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         &self,
         op_name: &'static str,
         vcs_op: VcsGuestOp,
-    ) -> Result<(), HarnessInternalError> {
+    ) -> Result<(), SandboxError> {
         match self.dispatch_vcs_op(op_name, vcs_op).await? {
             VcsGuestReply::Unit => Ok(()),
             other @ (VcsGuestReply::Initialized { .. }
@@ -438,7 +438,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn init_or_attach(
         port: P,
         lease: WorkspaceLease,
-    ) -> Result<Self, HarnessInternalError> {
+    ) -> Result<Self, SandboxError> {
         Self::init_or_attach_with_base(port, lease, None).await
     }
 
@@ -448,7 +448,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         port: P,
         lease: WorkspaceLease,
         explicit_base_git_rev: Option<&str>,
-    ) -> Result<Self, HarnessInternalError> {
+    ) -> Result<Self, SandboxError> {
         let initial_actor = lease.actor_id.clone();
         let sandbox_probe = Self {
             configured_verification_argv: None,
@@ -499,7 +499,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         };
 
         if base_git_rev.is_empty() || !base_git_rev.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("init_or_attach"),
                 detail: format!("invalid base_git_rev {base_git_rev:?}"),
             });
@@ -723,7 +723,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn exec_active_guest_op(
         &self,
         op: GuestOp,
-    ) -> Result<GuestOpReply, HarnessInternalError> {
+    ) -> Result<GuestOpReply, SandboxError> {
         let dir = self.active_rel_dir();
         if dir == "." || dir.trim().is_empty() {
             self.port.exec_guest_op(op).await
@@ -746,12 +746,12 @@ impl<P: GuestExecPort> JjSandbox<P> {
     }
 
     /// Switch active actor context (`lease`, `checkpoints`, `rel_dir`, `wired_env`) in `O(1)`.
-    pub fn select_actor(&mut self, actor_id: &ActorId) -> Result<(), HarnessInternalError> {
+    pub fn select_actor(&mut self, actor_id: &ActorId) -> Result<(), SandboxError> {
         if &self.active_actor == actor_id {
             return Ok(());
         }
         let Some(target_entry) = self.actors.get(actor_id).cloned() else {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("select_actor"),
                 detail: format!("unknown actor workspace `{actor_id}`"),
             });
@@ -772,9 +772,9 @@ impl<P: GuestExecPort> JjSandbox<P> {
         &mut self,
         actor_id: &ActorId,
         new_lease: WorkspaceLease,
-    ) -> Result<(), HarnessInternalError> {
+    ) -> Result<(), SandboxError> {
         let Some(entry) = self.actors.get_mut(actor_id) else {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("set_actor_lease"),
                 detail: format!("unknown actor workspace `{actor_id}`"),
             });
@@ -791,9 +791,9 @@ impl<P: GuestExecPort> JjSandbox<P> {
         &mut self,
         actor_id: &ActorId,
         comparison_base_rev: impl Into<String>,
-    ) -> Result<(), HarnessInternalError> {
+    ) -> Result<(), SandboxError> {
         let Some(entry) = self.actors.get_mut(actor_id) else {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("set_actor_comparison_base"),
                 detail: format!("unknown actor workspace `{actor_id}`"),
             });
@@ -809,9 +809,9 @@ impl<P: GuestExecPort> JjSandbox<P> {
         actor_id: &ActorId,
         scaffold_rev: impl Into<String>,
         restore_comparison_base: bool,
-    ) -> Result<(), HarnessInternalError> {
+    ) -> Result<(), SandboxError> {
         let Some(entry) = self.actors.get_mut(actor_id) else {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("restore_actor_scaffold_rev"),
                 detail: format!("unknown actor workspace `{actor_id}`"),
             });
@@ -843,7 +843,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn track_workspace_paths(
         &self,
         paths: &[WorkspaceRelPath],
-    ) -> Result<(), HarnessInternalError> {
+    ) -> Result<(), SandboxError> {
         let filtered: Vec<WorkspaceRelPath> = paths
             .iter()
             .filter(|p| p.as_str() != ".")
@@ -867,7 +867,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     /// source paths like `pkg/build/foo.rs` visible).
     pub async fn list_untracked_workspace_files(
         &self,
-    ) -> Result<Vec<WorkspaceRelPath>, HarnessInternalError> {
+    ) -> Result<Vec<WorkspaceRelPath>, SandboxError> {
         let reply = self
             .dispatch_vcs_op(
                 "list_untracked_workspace_files",
@@ -897,7 +897,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn remove_workspace_files(
         &self,
         paths: &[WorkspaceRelPath],
-    ) -> Result<(), HarnessInternalError> {
+    ) -> Result<(), SandboxError> {
         let filtered: Vec<WorkspaceRelPath> = paths
             .iter()
             .filter(|p| p.as_str() != ".")
@@ -921,10 +921,10 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn restore_active_workspace_to_commit(
         &mut self,
         commit_id: &str,
-    ) -> Result<(), HarnessInternalError> {
+    ) -> Result<(), SandboxError> {
         let trimmed = commit_id.trim();
         if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("restore_active_workspace_to_commit"),
                 detail: format!("invalid commit_id {commit_id:?}"),
             });
@@ -943,9 +943,9 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn actor_tracked_tree_digest(
         &self,
         actor_id: &ActorId,
-    ) -> Result<TrackedTreeDigest, HarnessInternalError> {
+    ) -> Result<TrackedTreeDigest, SandboxError> {
         let Some(entry) = self.actors.get(actor_id) else {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("actor_tracked_tree_digest"),
                 detail: format!("unknown actor workspace `{actor_id}`"),
             });
@@ -955,7 +955,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     }
 
     /// Snapshot working-copy changes in the active actor's workspace and compute [`TrackedTreeDigest`] (`ADR-07`).
-    pub async fn tracked_tree_digest(&self) -> Result<TrackedTreeDigest, HarnessInternalError> {
+    pub async fn tracked_tree_digest(&self) -> Result<TrackedTreeDigest, SandboxError> {
         self.tracked_tree_digest_for_dir(self.active_comparison_base_rev(), self.active_rel_dir())
             .await
     }
@@ -964,7 +964,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         &self,
         comparison_base_rev: &str,
         ws_dir: &str,
-    ) -> Result<TrackedTreeDigest, HarnessInternalError> {
+    ) -> Result<TrackedTreeDigest, SandboxError> {
         let reply = self
             .dispatch_vcs_op(
                 "tracked_tree_digest",
@@ -994,9 +994,9 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn changed_paths_vs_comparison_base(
         &self,
         actor_id: &ActorId,
-    ) -> Result<Vec<WorkspaceRelPath>, HarnessInternalError> {
+    ) -> Result<Vec<WorkspaceRelPath>, SandboxError> {
         let Some(entry) = self.actors.get(actor_id) else {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("changed_paths_vs_comparison_base"),
                 detail: format!("unknown actor workspace `{actor_id}`"),
             });
@@ -1032,7 +1032,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         &self,
         from_rev: &str,
         to_rev: &str,
-    ) -> Result<Vec<WorkspaceRelPath>, HarnessInternalError> {
+    ) -> Result<Vec<WorkspaceRelPath>, SandboxError> {
         if from_rev == to_rev {
             return Ok(Vec::new());
         }
@@ -1067,9 +1067,9 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn actor_effective_commit(
         &self,
         actor_id: &ActorId,
-    ) -> Result<String, HarnessInternalError> {
+    ) -> Result<String, SandboxError> {
         let Some(ws_dir) = self.actor_rel_dir(actor_id) else {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("actor_effective_commit"),
                 detail: format!("unknown actor workspace `{actor_id}`"),
             });
@@ -1085,7 +1085,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         match reply {
             VcsGuestReply::CommitSha(sha) => {
                 if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(HarnessInternalError::JjFailure {
+                    return Err(SandboxError::JjFailure {
                         op: Cow::Borrowed("actor_effective_commit"),
                         detail: format!("invalid commit SHA {sha:?} for `{actor_id}`"),
                     });
@@ -1110,7 +1110,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn snapshot_checkpoint(
         &mut self,
         turn_id: TurnId,
-    ) -> Result<CheckpointId, HarnessInternalError> {
+    ) -> Result<CheckpointId, SandboxError> {
         let digest = self.tracked_tree_digest().await?;
         Ok(CheckpointId {
             turn_id,
@@ -1126,11 +1126,11 @@ impl<P: GuestExecPort> JjSandbox<P> {
         turn_id: TurnId,
         message: &str,
         verify_cmd: &NonEmptyVec<String>,
-    ) -> Result<Result<SealedCheckpoint, ModelVisibleToolError>, HarnessInternalError> {
+    ) -> Result<Result<SealedCheckpoint, GuestToolError>, SandboxError> {
         let Some(recognized_check) =
             VerifiedCheckKind::from_argv(verify_cmd, self.configured_verification_argv.as_ref())
         else {
-            return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+            return Ok(Err(GuestToolError::CommitVerificationFailed {
                 exit_code: None,
                 output_preview: "verify_cmd must run a supported test runner or the configured check as direct argv".to_string(),
             }));
@@ -1141,7 +1141,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
             .as_ref()
             .filter(|_| digest_before.non_empty_vs_base)
         else {
-            return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+            return Ok(Err(GuestToolError::CommitVerificationFailed {
                 exit_code: None,
                 output_preview:
                     "verification requires a resolved tree with changes against the base"
@@ -1164,7 +1164,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         let verify_out = match verify_reply {
             GuestOpReply::CommandDone(out) => out,
             GuestOpReply::ModelError(err) => {
-                return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+                return Ok(Err(GuestToolError::CommitVerificationFailed {
                     exit_code: None,
                     output_preview: err.to_string(),
                 }));
@@ -1179,7 +1179,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
             | GuestOpReply::Cancelled { .. }
             | GuestOpReply::ShuttingDown
             | GuestOpReply::OsError { .. }) => {
-                return Err(HarnessInternalError::JjFailure {
+                return Err(SandboxError::JjFailure {
                     op: Cow::Borrowed("seal_checkpoint_verify"),
                     detail: format!("unexpected guest reply during verify_cmd: {other:?}"),
                 });
@@ -1198,7 +1198,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
                 .filter(|p| !untracked_before.contains(p))
                 .collect();
             self.remove_workspace_files(&created_untracked).await?;
-            return Ok(Err(ModelVisibleToolError::CommandTimedOut {
+            return Ok(Err(GuestToolError::CommandTimedOut {
                 timeout_ms: DEFAULT_VERIFY_TIMEOUT_MS,
             }));
         }
@@ -1224,21 +1224,21 @@ impl<P: GuestExecPort> JjSandbox<P> {
             } else {
                 format!("{}\n{}", verify_out.stdout.trim(), verify_out.stderr.trim())
             };
-            return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+            return Ok(Err(GuestToolError::CommitVerificationFailed {
                 exit_code: verify_out.exit_code,
                 output_preview: truncate_preview(&combined, 1024),
             }));
         }
 
         if verify_mutated_tracked {
-            return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+            return Ok(Err(GuestToolError::CommitVerificationFailed {
                 exit_code: verify_out.exit_code,
                 output_preview: "verify_cmd modified tracked workspace files during verification; apply mutations via edit/bash first, then pass a non-mutating test command to commit".to_string(),
             }));
         }
 
         if !recognized_check.has_execution_evidence(&verify_out.stdout, &verify_out.stderr) {
-            return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+            return Ok(Err(GuestToolError::CommitVerificationFailed {
                 exit_code: verify_out.exit_code,
                 output_preview:
                     "the runner exited successfully without reporting any executed tests"
@@ -1277,7 +1277,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
 
         let tree_digest = self.tracked_tree_digest().await?;
         if tree_digest.git_tree_sha.as_ref() != Some(candidate_tree) {
-            return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+            return Ok(Err(GuestToolError::CommitVerificationFailed {
                 exit_code: verify_out.exit_code,
                 output_preview: "the worktree changed while sealing the verified checkpoint"
                     .to_string(),
@@ -1313,10 +1313,10 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn rewind_workspace(
         &mut self,
         to_turn: TurnId,
-    ) -> Result<Result<SealedCheckpoint, ModelVisibleToolError>, HarnessInternalError> {
+    ) -> Result<Result<SealedCheckpoint, GuestToolError>, SandboxError> {
         let floor = self.actor_rewind_floor(&self.active_actor);
         if to_turn < floor {
-            return Ok(Err(ModelVisibleToolError::SupervisionRejected {
+            return Ok(Err(GuestToolError::SupervisionRejected {
                 tool: "rewind".to_string(),
                 detail: format!(
                     "cannot rewind to {to_turn} below monotonic rewind_floor {floor} (supervisor directive or fork boundary)"
@@ -1324,12 +1324,12 @@ impl<P: GuestExecPort> JjSandbox<P> {
             }));
         }
         let Some(mut target) = self.checkpoints.get(&to_turn).cloned() else {
-            return Ok(Err(ModelVisibleToolError::UnknownRewindTarget {
+            return Ok(Err(GuestToolError::UnknownRewindTarget {
                 target: to_turn.to_string(),
             }));
         };
         if target.sealed_commit_id.trim().is_empty() {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("rewind_workspace"),
                 detail: format!("checkpoint {to_turn} missing sealed_commit_id"),
             });
@@ -1363,9 +1363,9 @@ impl<P: GuestExecPort> JjSandbox<P> {
 
     /// Single-actor repository op-log restore (`~5 ms`); fails closed whenever multiple actor
     /// workspaces are active so sibling edits can never be wiped by global op-log restore (`ADR-02`).
-    pub async fn rewind_to_op(&mut self, jj_op_id: &str) -> Result<(), HarnessInternalError> {
+    pub async fn rewind_to_op(&mut self, jj_op_id: &str) -> Result<(), SandboxError> {
         if self.actors.len() > 1 {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("rewind_to_op"),
                 detail: format!(
                     "global `jj op restore` is forbidden when {} actor workspaces are active; use actor-local `rewind_workspace` or `restore_active_workspace_to_commit`",
@@ -1375,7 +1375,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         }
         let trimmed = jj_op_id.trim();
         if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("rewind_to_op"),
                 detail: format!("invalid jj_op_id {jj_op_id:?}"),
             });
@@ -1398,15 +1398,15 @@ impl<P: GuestExecPort> JjSandbox<P> {
         parent_actor: &ActorId,
         child_actor: &ActorId,
         mut child_lease: WorkspaceLease,
-    ) -> Result<SpawnedChildWorkspace, HarnessInternalError> {
+    ) -> Result<SpawnedChildWorkspace, SandboxError> {
         if child_actor == &ActorId::root() {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("spawn_child_workspace"),
                 detail: "cannot spawn `root` as a secondary child workspace".to_string(),
             });
         }
         let Some(parent_dir) = self.actor_rel_dir(parent_actor).map(str::to_owned) else {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("spawn_child_workspace"),
                 detail: format!("unknown parent actor `{parent_actor}`"),
             });
@@ -1484,7 +1484,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         &mut self,
         child_actor: &ActorId,
         abandon_commit_id: Option<&str>,
-    ) -> Result<(), HarnessInternalError> {
+    ) -> Result<(), SandboxError> {
         self.cleanup_child_workspace_inner(child_actor, abandon_commit_id, true)
             .await
     }
@@ -1494,7 +1494,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn cleanup_child_workspace_preserving_bookmark(
         &mut self,
         child_actor: &ActorId,
-    ) -> Result<(), HarnessInternalError> {
+    ) -> Result<(), SandboxError> {
         self.cleanup_child_workspace_inner(child_actor, None, false)
             .await
     }
@@ -1504,7 +1504,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         child_actor: &ActorId,
         abandon_commit_id: Option<&str>,
         delete_bookmark: bool,
-    ) -> Result<(), HarnessInternalError> {
+    ) -> Result<(), SandboxError> {
         if child_actor == &ActorId::root() {
             return Ok(());
         }
@@ -1557,10 +1557,10 @@ impl<P: GuestExecPort> JjSandbox<P> {
         actor_id: &ActorId,
         filename: &str,
         content: &str,
-    ) -> Result<(), HarnessInternalError> {
+    ) -> Result<(), SandboxError> {
         let clean_name = filename.trim().trim_start_matches('/');
         if clean_name.is_empty() || clean_name.contains("..") || clean_name.contains('\0') {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("write_actor_spill_file"),
                 detail: format!("invalid spill filename {filename:?}"),
             });
@@ -1583,10 +1583,10 @@ impl<P: GuestExecPort> JjSandbox<P> {
         &mut self,
         parent_commit: &str,
         child_workspaces: &[ActorId],
-    ) -> Result<Vec<ChildRebaseOutcome>, HarnessInternalError> {
+    ) -> Result<Vec<ChildRebaseOutcome>, SandboxError> {
         let trimmed_parent = parent_commit.trim();
         if trimmed_parent.is_empty() || !trimmed_parent.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("rebase_children_onto_updated_scaffold"),
                 detail: format!("invalid parent_commit SHA {parent_commit:?}"),
             });
@@ -1595,7 +1595,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         let mut specs = Vec::with_capacity(child_workspaces.len());
         for child_id in child_workspaces {
             let Some(ws_dir) = self.actor_rel_dir(child_id).map(str::to_owned) else {
-                return Err(HarnessInternalError::JjFailure {
+                return Err(SandboxError::JjFailure {
                     op: Cow::Borrowed("rebase_children_onto_updated_scaffold"),
                     detail: format!("unknown child workspace `{child_id}`"),
                 });
@@ -1658,15 +1658,15 @@ impl<P: GuestExecPort> JjSandbox<P> {
         parent_actor: &ActorId,
         child_commits: &[(ActorId, String)],
         message: &str,
-    ) -> Result<OctoMergeOutcome, HarnessInternalError> {
+    ) -> Result<OctoMergeOutcome, SandboxError> {
         if child_commits.is_empty() {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("octo_merge_children"),
                 detail: "octo_merge_children requires at least one child commit".to_string(),
             });
         }
         let Some(parent_dir) = self.actor_rel_dir(parent_actor).map(str::to_owned) else {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("octo_merge_children"),
                 detail: format!("unknown parent actor `{parent_actor}`"),
             });
@@ -1675,7 +1675,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         for (cid, sha) in child_commits {
             let trimmed = sha.trim();
             if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(HarnessInternalError::JjFailure {
+                return Err(SandboxError::JjFailure {
                     op: Cow::Borrowed("octo_merge_children"),
                     detail: format!("invalid child commit SHA {sha:?} for `{cid}`"),
                 });
@@ -1746,7 +1746,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         from_rev: &str,
         to_rev: &str,
         excluded_paths: &[OwnedPathSet],
-    ) -> Result<String, HarnessInternalError> {
+    ) -> Result<String, SandboxError> {
         if from_rev == to_rev {
             return Ok(String::new());
         }
@@ -1779,7 +1779,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     /// Export colocated `jj` root state cleanly onto Git `HEAD`, forgetting secondary out-of-tree
     /// `/tmp/exo_ctl/<hash16>/ws/*` worktrees and reaping child Python REPLs so external `DeepSWE`
     /// verifiers (`git diff --binary <base> HEAD`) observe the exact finalized tree (`Spec 01 §4`, `ADR-04`).
-    pub async fn finalize_to_git_head(&mut self) -> Result<String, HarnessInternalError> {
+    pub async fn finalize_to_git_head(&mut self) -> Result<String, SandboxError> {
         let non_root_actors: Vec<ActorId> = self
             .actors
             .keys()
@@ -1814,7 +1814,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         };
 
         if head.is_empty() || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(HarnessInternalError::JjFailure {
+            return Err(SandboxError::JjFailure {
                 op: Cow::Borrowed("finalize_to_git_head"),
                 detail: format!("invalid finalized Git HEAD {head:?}"),
             });
@@ -1833,7 +1833,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     pub async fn checkout_workspace(
         &mut self,
         actor_id: &ActorId,
-    ) -> Result<String, HarnessInternalError> {
+    ) -> Result<String, SandboxError> {
         let bookmark = actor_id.to_jj_bookmark();
         let slug = actor_id.to_workspace_slug();
         let is_root = actor_id == &ActorId::root();
@@ -1901,7 +1901,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
     /// Extract a clean unified `git` patch of all root tracked modifications against `base_git_rev`,
     /// including uncommitted working-copy `@` edits on timeout, without staging untracked binaries
     /// (`0` `git add -N .`, `ADR-04`).
-    pub async fn extract_git_patch_against_base(&self) -> Result<String, HarnessInternalError> {
+    pub async fn extract_git_patch_against_base(&self) -> Result<String, SandboxError> {
         let reply = self
             .dispatch_vcs_op(
                 "extract_git_patch_against_base",

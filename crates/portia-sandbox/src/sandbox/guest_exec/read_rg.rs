@@ -3,7 +3,7 @@
 
 use super::run_cmd::ActiveRunRegistry;
 use super::{lock_unpoisoned, resolve_existing_in_workspace_with_repo, user_fs_io_error_reply};
-use crate::error::ModelVisibleToolError;
+use crate::error::GuestToolError;
 use crate::sandbox::guest_protocol::GuestOpReply;
 use crate::types::{FileSpanExcerpt, ReadContinuation, ReadRequest, RgRequest};
 use grep_regex::RegexMatcherBuilder;
@@ -545,7 +545,7 @@ pub(super) fn exec_rg_op(
     {
         Ok(m) => m,
         Err(err) => {
-            return GuestOpReply::ModelError(ModelVisibleToolError::InvalidRegex {
+            return GuestOpReply::ModelError(GuestToolError::InvalidRegex {
                 pattern: req.pat,
                 detail: err.to_string(),
             });
@@ -645,14 +645,14 @@ pub(super) fn exec_rg_op(
         let trimmed = glob.trim();
         if !trimmed.is_empty() {
             if let Err(err) = ov_builder.add(trimmed) {
-                return GuestOpReply::ModelError(ModelVisibleToolError::InvalidRegex {
+                return GuestOpReply::ModelError(GuestToolError::InvalidRegex {
                     pattern: trimmed.to_string(),
                     detail: err.to_string(),
                 });
             }
             let mut single_ov = OverrideBuilder::new(ws_canon);
             if let Err(err) = single_ov.add(trimmed) {
-                return GuestOpReply::ModelError(ModelVisibleToolError::InvalidRegex {
+                return GuestOpReply::ModelError(GuestToolError::InvalidRegex {
                     pattern: trimmed.to_string(),
                     detail: err.to_string(),
                 });
@@ -660,7 +660,7 @@ pub(super) fn exec_rg_op(
             match single_ov.build() {
                 Ok(built) => user_glob_override = Some(built),
                 Err(err) => {
-                    return GuestOpReply::ModelError(ModelVisibleToolError::InvalidRegex {
+                    return GuestOpReply::ModelError(GuestToolError::InvalidRegex {
                         pattern: trimmed.to_string(),
                         detail: err.to_string(),
                     });
@@ -672,7 +672,7 @@ pub(super) fn exec_rg_op(
     let overrides = match ov_builder.build() {
         Ok(ov) => ov,
         Err(err) => {
-            return GuestOpReply::ModelError(ModelVisibleToolError::InvalidRegex {
+            return GuestOpReply::ModelError(GuestToolError::InvalidRegex {
                 pattern: req.glob.unwrap_or_default(),
                 detail: err.to_string(),
             });
@@ -784,7 +784,7 @@ pub(super) fn exec_rg_op(
     }
 
     if timed_out {
-        return GuestOpReply::ModelError(ModelVisibleToolError::CommandTimedOut {
+        return GuestOpReply::ModelError(GuestToolError::CommandTimedOut {
             timeout_ms: DEFAULT_RG_TIMEOUT_MS,
         });
     }

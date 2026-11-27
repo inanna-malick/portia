@@ -285,3 +285,9 @@ pub enum SchedulerError {
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
 }
+
+impl From<portia_sandbox::SandboxError> for SchedulerError {
+    fn from(err: portia_sandbox::SandboxError) -> Self {
+        Self::Harness(err.into())
+    }
+}

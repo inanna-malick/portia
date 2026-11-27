@@ -10,15 +10,16 @@
 //!    `base_git_rev` clone matches the shadow file tree byte-for-byte — including dirty
 //!    uncommitted `@` edits at timeout (`Boa` bug permanently dead).
 
-use portia_exo::sandbox::{
-    exec_bash, exec_commit, exec_edit, exec_python, exec_read, exec_respond, exec_rewind, exec_rg,
-    InProcessGuestPort, JjSandbox,
+use portia_sandbox::combinators::{
+    exec_bash, exec_commit, exec_edit, exec_python, exec_read, exec_rewind, exec_rg,
+    workspace_report, WorkspaceObservation,
 };
-use portia_exo::{
-    ActorId, BashRequest, CommitRequest, EditRequest, ExoChannel, ExoToolOutcome, LineSpanSpec,
-    ModelVisibleToolError, NonEmptyVec, OwnedPathSet, PythonRequest, ReadRequest, RespondRequest,
-    RewindRequest, RgRequest, SingleFileEdit, TurnId, WorkspaceLease, WorkspaceRelPath,
+use portia_sandbox::{
+    ActorId, BashRequest, CommitRequest, EditRequest, GuestToolError, LineSpanSpec, NonEmptyVec,
+    OwnedPathSet, PythonRequest, ReadRequest, RewindRequest, RgRequest, SingleFileEdit, TurnId,
+    WorkspaceLease, WorkspaceRelPath, WorkspaceReportRequest,
 };
+use portia_sandbox::{InProcessGuestPort, JjSandbox};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -107,8 +108,8 @@ fn template_repo() -> &'static PristineTemplateRepo {
 
         let colocated_path = dir.path().join("colocated_repo");
         copy_dir_recursive(&git_only_path, &colocated_path);
-        let colocated_sb =
-            portia_exo::DisposableSandboxDir::in_tempdir(&dir, &colocated_path).expect("sandbox");
+        let colocated_sb = portia_sandbox::DisposableSandboxDir::in_tempdir(&dir, &colocated_path)
+            .expect("sandbox");
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -256,7 +257,7 @@ proptest! {
 
         shared_rt().block_on(async {
             let port = InProcessGuestPort::new(
-                portia_exo::DisposableSandboxDir::in_tempdir(&case_tmp, &work_repo)
+                portia_sandbox::DisposableSandboxDir::in_tempdir(&case_tmp, &work_repo)
                     .expect("sandbox"),
             );
             let mut sandbox = JjSandbox::init_or_attach(port, WorkspaceLease::default())
@@ -285,23 +286,16 @@ proptest! {
                         };
                         let res = exec_edit(&mut sandbox, &req).await.expect("exec_edit io");
                         if cur_text == new_text {
-                            assert!(matches!(res, Err(ModelVisibleToolError::NoOpEdit { .. })));
+                            assert!(matches!(res, Err(GuestToolError::NoOpEdit { .. })));
                         } else {
                             shadow.files.insert("src/lib.rs".to_string(), new_text.into_bytes());
                             let out = res.expect("edit should succeed");
-                            match out {
-                                ExoToolOutcome::Ok {
+                            let WorkspaceObservation {
                                     tracked_tree_mutated,
                                     tracked_diff_nonempty_vs_base,
-                                    ..
-                                } => {
-                                    assert!(tracked_tree_mutated);
+                                    .. } = out;
+                            assert!(tracked_tree_mutated);
                                     assert_eq!(tracked_diff_nonempty_vs_base, shadow.has_diff_vs_base());
-                                }
-                                ExoToolOutcome::ModelError { error, .. } => {
-                                    panic!("unexpected edit error: {error}")
-                                }
-                            }
                         }
                     }
                     SandboxOp::EditCrlfFile { beta_val } => {
@@ -321,7 +315,7 @@ proptest! {
                         };
                         let res = exec_edit(&mut sandbox, &req).await.expect("exec_edit crlf");
                         if cur_lf == new_lf {
-                            assert!(matches!(res, Err(ModelVisibleToolError::NoOpEdit { .. })));
+                            assert!(matches!(res, Err(GuestToolError::NoOpEdit { .. })));
                         } else {
                             shadow
                                 .files
@@ -329,7 +323,7 @@ proptest! {
                             let out = res.expect("crlf edit ok");
                             assert!(matches!(
                                 out,
-                                ExoToolOutcome::Ok {
+                                WorkspaceObservation {
                                     tracked_tree_mutated: true,
                                     ..
                                 }
@@ -365,7 +359,7 @@ proptest! {
                         let res = exec_edit(&mut sandbox, &req).await.expect("create/edit extra");
                         let changed = shadow.files.get(&rel_str) != Some(&body.clone().into_bytes());
                         if !changed {
-                            assert!(matches!(res, Err(ModelVisibleToolError::NoOpEdit { .. })));
+                            assert!(matches!(res, Err(GuestToolError::NoOpEdit { .. })));
                         } else {
                             shadow.files.insert(rel_str, body.into_bytes());
                             assert!(res.is_ok());
@@ -387,17 +381,14 @@ proptest! {
                         .await
                         .expect("exec_bash io")
                         .expect("exec_bash ok");
-                        match out {
-                            ExoToolOutcome::Ok {
-                                channel,
+                        let WorkspaceObservation {
+
                                 exit_code,
                                 tracked_tree_mutated,
                                 tracked_diff_nonempty_vs_base,
                                 verification_passed,
-                                ..
-                            } => {
-                                assert_eq!(channel, ExoChannel::Bash);
-                                assert_eq!(exit_code, Some(0));
+                                .. } = out;
+                        assert_eq!(exit_code, Some(0));
                                 assert!(
                                     !tracked_tree_mutated,
                                     "untracked cache artifacts MUST NEVER spoof tracked_tree_mutated!"
@@ -407,11 +398,6 @@ proptest! {
                                     "exploratory cache-touching shell commands must not spoof verification_passed!"
                                 );
                                 assert_eq!(tracked_diff_nonempty_vs_base, shadow.has_diff_vs_base());
-                            }
-                            ExoToolOutcome::ModelError { error, .. } => {
-                                panic!("unexpected bash error: {error}")
-                            }
-                        }
                     }
                     SandboxOp::CommitPass { label } => {
                         let out = exec_commit(
@@ -425,24 +411,17 @@ proptest! {
                         .await
                         .expect("exec_commit io");
                         if !shadow.has_diff_vs_base() {
-                            assert!(matches!(out, Err(ModelVisibleToolError::CommitVerificationFailed { .. })));
+                            assert!(matches!(out, Err(GuestToolError::CommitVerificationFailed { .. })));
                             continue;
                         }
                         let out = out.expect("commit verify passed");
                         shadow.sealed.insert(turn_id, shadow.files.clone());
-                        match out {
-                            ExoToolOutcome::Ok {
+                        let WorkspaceObservation {
                                 verification_passed,
                                 tracked_diff_nonempty_vs_base,
-                                ..
-                            } => {
-                                assert!(verification_passed);
+                                .. } = out;
+                        assert!(verification_passed);
                                 assert_eq!(tracked_diff_nonempty_vs_base, shadow.has_diff_vs_base());
-                            }
-                            ExoToolOutcome::ModelError { error, .. } => {
-                                panic!("unexpected commit error: {error}")
-                            }
-                        }
                     }
                     SandboxOp::CommitFailVerify => {
                         let count_before = sandbox.checkpoints().len();
@@ -458,7 +437,7 @@ proptest! {
                         .expect("exec_commit fail io");
                         assert!(matches!(
                             res,
-                            Err(ModelVisibleToolError::CommitVerificationFailed { .. })
+                            Err(GuestToolError::CommitVerificationFailed { .. })
                         ));
                         assert_eq!(sandbox.checkpoints().len(), count_before);
                     }
@@ -475,7 +454,7 @@ proptest! {
                             .expect("rewind io");
                             assert!(matches!(
                                 res,
-                                Err(ModelVisibleToolError::UnknownRewindTarget { .. })
+                                Err(GuestToolError::UnknownRewindTarget { .. })
                             ));
                         } else {
                             let keys: Vec<TurnId> = shadow.sealed.keys().copied().collect();
@@ -494,22 +473,15 @@ proptest! {
                             .expect("rewind ok");
                             shadow.files = restored_files;
                             shadow.sealed.retain(|&k, _| k <= target);
-                            match out {
-                                ExoToolOutcome::Ok {
+                            let WorkspaceObservation {
                                     tracked_tree_mutated,
                                     tracked_diff_nonempty_vs_base,
-                                    ..
-                                } => {
-                                    assert_eq!(tracked_tree_mutated, before_files != shadow.files);
+                                    .. } = out;
+                            assert_eq!(tracked_tree_mutated, before_files != shadow.files);
                                     assert_eq!(
                                         tracked_diff_nonempty_vs_base,
                                         shadow.has_diff_vs_base()
                                     );
-                                }
-                                ExoToolOutcome::ModelError { error, .. } => {
-                                    panic!("unexpected rewind error: {error}")
-                                }
-                            }
                         }
                     }
                     SandboxOp::DirtyTimeoutBashMutation {
@@ -537,7 +509,7 @@ proptest! {
                         .await
                         .expect("dirty bash io")
                         .expect("dirty bash ok");
-                        assert!(matches!(out, ExoToolOutcome::Ok { .. }));
+                        assert_eq!(out.exit_code, Some(0));
                     }
                 }
             }
@@ -603,12 +575,12 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
 
     let mut sandbox = JjSandbox::init_or_attach(
         InProcessGuestPort::new(
-            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
         ),
         lease,
     )
-        .await
-        .expect("init");
+    .await
+    .expect("init");
 
     // 1. Direct `Edit` outside `owned_paths` is rejected before touching disk.
     let forbidden_edit = exec_edit(
@@ -626,7 +598,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
     .expect("exec_edit io");
     assert!(matches!(
         forbidden_edit,
-        Err(ModelVisibleToolError::OutsideWorkspaceLease { .. })
+        Err(GuestToolError::OutsideWorkspaceLease { .. })
     ));
 
     // 2. `Bash` mutating `src/lib.rs` outside `owned_paths` is detected and rolled back via `jj op restore`!
@@ -641,7 +613,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
     .expect("exec_bash io");
     assert!(matches!(
         forbidden_bash,
-        Err(ModelVisibleToolError::OutsideWorkspaceLease { .. })
+        Err(GuestToolError::OutsideWorkspaceLease { .. })
     ));
     assert_eq!(
         std::fs::read(repo.join("src/lib.rs")).expect("read src/lib.rs"),
@@ -661,7 +633,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
     .expect("exec_bash unicode io");
     assert!(matches!(
         forbidden_unicode_bash,
-        Err(ModelVisibleToolError::OutsideWorkspaceLease { .. })
+        Err(GuestToolError::OutsideWorkspaceLease { .. })
     ));
     assert!(!repo.join("src/unowned_\u{03b1}.rs").exists());
 
@@ -681,7 +653,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
     .expect("read ok");
     assert!(matches!(
         read_out,
-        ExoToolOutcome::Ok {
+        WorkspaceObservation {
             tracked_tree_mutated: false,
             ..
         }
@@ -704,7 +676,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
     .expect("rg ok");
     assert!(matches!(
         rg_out,
-        ExoToolOutcome::Ok {
+        WorkspaceObservation {
             tracked_tree_mutated: false,
             ..
         }
@@ -723,20 +695,22 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
         !repo.join(".exo_workspaces").exists(),
         "child workspaces must never be created inside primary repo!"
     );
-    assert!(!sandbox
-        .tracked_tree_digest()
-        .await
-        .expect("digest")
-        .non_empty_vs_base);
+    assert!(
+        !sandbox
+            .tracked_tree_digest()
+            .await
+            .expect("digest")
+            .non_empty_vs_base
+    );
     sandbox
         .cleanup_child_workspace(&sub_actor, None)
         .await
         .expect("cleanup verifier workspace");
     assert!(!Path::new(&ws_dir).exists());
 
-    let resp_out = exec_respond(
+    let resp_out = workspace_report(
         &sandbox,
-        &RespondRequest {
+        &WorkspaceReportRequest {
             summary: "verified".to_string(),
             changed_paths: Vec::new(),
         },
@@ -744,13 +718,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
     .await
     .expect("respond io")
     .expect("respond ok");
-    assert!(matches!(
-        resp_out,
-        ExoToolOutcome::Ok {
-            channel: ExoChannel::Respond,
-            ..
-        }
-    ));
+    assert_eq!(resp_out.rendered_wire_body, "verified");
 
     let py_out = exec_python(
         &mut sandbox,
@@ -764,8 +732,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
     .expect("python ok");
     assert!(matches!(
         py_out,
-        ExoToolOutcome::Ok {
-            channel: ExoChannel::Python,
+        WorkspaceObservation {
             exit_code: Some(0),
             tracked_tree_mutated: false,
             verification_passed: false,
@@ -785,8 +752,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
     .expect("python verify ok");
     assert!(matches!(
         py_verify_out,
-        ExoToolOutcome::Ok {
-            channel: ExoChannel::Python,
+        WorkspaceObservation {
             exit_code: Some(0),
             tracked_tree_mutated: false,
             verification_passed: false,
@@ -809,7 +775,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
     .await
     .expect("edit allowed")
     .expect("edit ok");
-    assert!(matches!(edit_allowed, ExoToolOutcome::Ok { .. }));
+    assert!(edit_allowed.tracked_tree_mutated);
 
     let bullet_commit = exec_commit(
         &mut sandbox,
@@ -824,7 +790,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
     .expect("bullet commit ok");
     assert!(matches!(
         bullet_commit,
-        ExoToolOutcome::Ok {
+        WorkspaceObservation {
             verification_passed: true,
             ..
         }
@@ -837,7 +803,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
         .expect("exact check receipt");
     assert_eq!(
         receipt.recognized_check,
-        portia_exo::sandbox::VerifiedCheckKind::Unittest
+        portia_sandbox::sandbox::VerifiedCheckKind::Unittest
     );
     assert_eq!(receipt.argv, checkpoint_check());
     let expected = Command::new("git")
@@ -866,19 +832,22 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
                 .seal_checkpoint(TurnId(1), "invalid check", &request)
                 .await
                 .unwrap(),
-            Err(ModelVisibleToolError::CommitVerificationFailed {
+            Err(GuestToolError::CommitVerificationFailed {
                 exit_code: None,
                 ..
             })
         ));
     }
-    let response = RespondRequest {
+    let response = WorkspaceReportRequest {
         summary: "done".into(),
         changed_paths: Vec::new(),
     };
     assert!(matches!(
-        exec_respond(&sandbox, &response).await.unwrap().unwrap(),
-        ExoToolOutcome::Ok {
+        workspace_report(&sandbox, &response)
+            .await
+            .unwrap()
+            .unwrap(),
+        WorkspaceObservation {
             verification_passed: true,
             ..
         }
@@ -893,7 +862,7 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
             .seal_checkpoint(TurnId(1), "empty suite", &empty_suite)
             .await
             .unwrap(),
-        Err(ModelVisibleToolError::CommitVerificationFailed {
+        Err(GuestToolError::CommitVerificationFailed {
             exit_code: Some(0 | 5),
             ..
         })
@@ -916,8 +885,11 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
         .unwrap()
         .verifies_current_tree());
     assert!(matches!(
-        exec_respond(&sandbox, &response).await.unwrap().unwrap(),
-        ExoToolOutcome::Ok {
+        workspace_report(&sandbox, &response)
+            .await
+            .unwrap()
+            .unwrap(),
+        WorkspaceObservation {
             verification_passed: false,
             ..
         }
@@ -931,17 +903,20 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
     let repo = tmp.path().join("repo");
     copy_dir_recursive(&tmpl.git_only_path, &repo);
     std::fs::create_dir_all(repo.join("node_modules/.bin")).expect("mkdir node_modules/.bin");
-    std::fs::write(repo.join("node_modules/.bin/mock_tool"), b"#!/bin/sh\necho ok\n")
-        .expect("write mock_tool");
+    std::fs::write(
+        repo.join("node_modules/.bin/mock_tool"),
+        b"#!/bin/sh\necho ok\n",
+    )
+    .expect("write mock_tool");
 
     let mut sandbox = JjSandbox::init_or_attach(
         InProcessGuestPort::new(
-            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
         ),
         WorkspaceLease::default(),
     )
-        .await
-        .expect("init colocated jj");
+    .await
+    .expect("init colocated jj");
 
     // 1. Verify `Rewind` auto-resets the actor's persistent Python REPL session!
     exec_edit(
@@ -1002,15 +977,13 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
     .await
     .expect("py check")
     .expect("py check ok");
-    match py_after_rewind {
-        ExoToolOutcome::Ok {
-            rendered_wire_body, ..
-        } => assert!(
-            rendered_wire_body.contains("HAS_STATE= False"),
-            "Rewind must reset persistent Python REPL state, got: {rendered_wire_body}"
-        ),
-        other => panic!("unexpected python outcome: {other:?}"),
-    }
+    let WorkspaceObservation {
+        rendered_wire_body, ..
+    } = py_after_rewind;
+    assert!(
+        rendered_wire_body.contains("HAS_STATE= False"),
+        "Rewind must reset persistent Python REPL state, got: {rendered_wire_body}"
+    );
 
     // 2. Spawn 2 disjoint secondary `jj` child workspaces (`tests/spec` ⋈ `impl/lib`) off `@scaffold`.
     let spec_actor = ActorId::new("tests/spec").expect("spec_actor");
@@ -1062,7 +1035,9 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
     );
     assert!(spawned_spec.wired_env["CARGO_TARGET_DIR"].starts_with("/tmp/exo_ctl/"));
     assert_eq!(spawned_spec.wired_env["CUDA_VISIBLE_DEVICES"], "");
-    assert!(Path::new(&spawned_spec.workspace_rel_dir).join("node_modules").exists());
+    assert!(Path::new(&spawned_spec.workspace_rel_dir)
+        .join("node_modules")
+        .exists());
 
     // 3. Each child edits its owned path inside its isolated secondary workspace.
     sandbox.select_actor(&spec_actor).expect("select spec");
@@ -1159,18 +1134,23 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
     let octo = sandbox
         .octo_merge_children(
             &ActorId::root(),
-            &[(spec_actor.clone(), spec_commit), (impl_actor.clone(), impl_commit)],
+            &[
+                (spec_actor.clone(), spec_commit),
+                (impl_actor.clone(), impl_commit),
+            ],
             "octo-merge spec + impl",
         )
         .await
         .expect("octo_merge_children");
-    assert!(!octo.has_conflicts, "conflicts: {:?}", octo.conflicted_paths);
-    assert!(repo.join("tests/test_compute.rs").is_file());
     assert!(
-        std::fs::read_to_string(repo.join("src/lib.rs"))
-            .expect("read merged lib.rs")
-            .contains("42")
+        !octo.has_conflicts,
+        "conflicts: {:?}",
+        octo.conflicted_paths
     );
+    assert!(repo.join("tests/test_compute.rs").is_file());
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .expect("read merged lib.rs")
+        .contains("42"));
 
     // 6. Conflicting child commits are detected cleanly by `octo_merge_children` without panicking,
     // and restored in milliseconds via `rewind_to_op` before `finalize_to_git_head`!
@@ -1244,7 +1224,10 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
         )
         .await
         .expect("conflict octo_merge_children");
-    assert!(conflict_merge.has_conflicts, "expected jj conflict detection");
+    assert!(
+        conflict_merge.has_conflicts,
+        "expected jj conflict detection"
+    );
     assert!(
         conflict_merge
             .conflicted_paths
@@ -1269,11 +1252,9 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
             .expect("cleanup child workspace");
     }
     assert_eq!(sandbox.actor_count(), 1);
-    assert!(
-        !std::fs::read_to_string(repo.join("src/lib.rs"))
-            .expect("read lib after conflict rollback")
-            .contains("<<<<<<<")
-    );
+    assert!(!std::fs::read_to_string(repo.join("src/lib.rs"))
+        .expect("read lib after conflict rollback")
+        .contains("<<<<<<<"));
 
     // 7. Mutating `verify_cmd` inside `Commit` (`digest_before != digest_after_verify`) MUST fail closed
     //    with `CommitVerificationFailed` and roll back the side-effect via actor-local `jj restore`!
@@ -1300,7 +1281,7 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
     assert!(
         matches!(
             mutating_commit,
-            Err(ModelVisibleToolError::CommitVerificationFailed { .. })
+            Err(GuestToolError::CommitVerificationFailed { .. })
         ),
         "mutating verify_cmd must fail closed: {mutating_commit:?}"
     );
@@ -1326,7 +1307,7 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
     .expect("spill_and_bin ok");
     assert!(matches!(
         spill_and_bin,
-        ExoToolOutcome::Ok {
+        WorkspaceObservation {
             tracked_tree_mutated: false,
             ..
         }
@@ -1347,23 +1328,19 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
     .await
     .expect("2 MiB bash io")
     .expect("2 MiB bash ok");
-    match create_2mb {
-        ExoToolOutcome::Ok {
-            rendered_wire_body,
-            tracked_tree_mutated,
-            ..
-        } => {
-            assert!(
-                !tracked_tree_mutated,
-                "untracked Bash binary must NOT auto-track under snapshot.auto-track = none()!"
-            );
-            assert!(
-                rendered_wire_body.contains("[untracked new files: big_tool.bin"),
-                "expected untracked file hint in: {rendered_wire_body}"
-            );
-        }
-        other => panic!("unexpected 2 MiB bash outcome: {other:?}"),
-    }
+    let WorkspaceObservation {
+        rendered_wire_body,
+        tracked_tree_mutated,
+        ..
+    } = create_2mb;
+    assert!(
+        !tracked_tree_mutated,
+        "untracked Bash binary must NOT auto-track under snapshot.auto-track = none()!"
+    );
+    assert!(
+        rendered_wire_body.contains("[untracked new files: big_tool.bin"),
+        "expected untracked file hint in: {rendered_wire_body}"
+    );
     let big_rel = WorkspaceRelPath::new("big_tool.bin").expect("rel");
     sandbox
         .track_workspace_paths(std::slice::from_ref(&big_rel))
@@ -1398,7 +1375,7 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
     // 9. `init_or_attach_with_base` preserves explicit `original_base` even after `HEAD` advanced!
     let reattached = JjSandbox::init_or_attach_with_base(
         InProcessGuestPort::new(
-            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
         ),
         WorkspaceLease::default(),
         Some(&original_base),
@@ -1446,7 +1423,10 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
         b"def val() -> int:\n    return 100\n",
     )
     .expect("calc py");
-    for args in [&["add", "editable_pkg"][..], &["commit", "-q", "-m", "add editable_pkg"][..]] {
+    for args in [
+        &["add", "editable_pkg"][..],
+        &["commit", "-q", "-m", "add editable_pkg"][..],
+    ] {
         let st = Command::new("git")
             .args(args)
             .current_dir(&repo)
@@ -1459,15 +1439,14 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
         assert!(st.success());
     }
 
-    let mut sandbox =
-        JjSandbox::init_or_attach(
-            InProcessGuestPort::new(
-                portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
-            ),
-            WorkspaceLease::default(),
-        )
-            .await
-            .expect("init_or_attach");
+    let mut sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init_or_attach");
 
     // 1. `.jj/repo/config.toml` sets `auto-track = "none()"` + `max-new-file-size = "64MiB"`, and
     //    `root` preserves warm `<repo>/target` instead of forcing cold `/tmp` rebuilds!
@@ -1521,15 +1500,13 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
     .await
     .expect("rg io")
     .expect("rg ok");
-    match rg_nested {
-        ExoToolOutcome::Ok {
-            rendered_wire_body, ..
-        } => assert!(
-            rendered_wire_body.contains("pkg/build/helper.rs"),
-            "root-anchored /build/ must NOT hide pkg/build/helper.rs in rg: {rendered_wire_body}"
-        ),
-        other => panic!("unexpected rg outcome: {other:?}"),
-    }
+    let WorkspaceObservation {
+        rendered_wire_body, ..
+    } = rg_nested;
+    assert!(
+        rendered_wire_body.contains("pkg/build/helper.rs"),
+        "root-anchored /build/ must NOT hide pkg/build/helper.rs in rg: {rendered_wire_body}"
+    );
 
     // Meanwhile root `build/out.o` created in `Bash` IS ignored (`0` untracked noise, `0` mutation):
     let root_build_bash = exec_bash(
@@ -1543,17 +1520,13 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
     .await
     .expect("bash build io")
     .expect("bash build ok");
-    match root_build_bash {
-        ExoToolOutcome::Ok {
-            rendered_wire_body,
-            tracked_tree_mutated,
-            ..
-        } => {
-            assert!(!tracked_tree_mutated);
-            assert!(!rendered_wire_body.contains("[untracked new files:"));
-        }
-        other => panic!("unexpected bash build outcome: {other:?}"),
-    }
+    let WorkspaceObservation {
+        rendered_wire_body,
+        tracked_tree_mutated,
+        ..
+    } = root_build_bash;
+    assert!(!tracked_tree_mutated);
+    assert!(!rendered_wire_body.contains("[untracked new files:"));
 
     // Seal root checkpoint t0 so child spawns with `pkg/build/helper.rs` & `editable_pkg/calc.py`.
     exec_commit(
@@ -1620,15 +1593,11 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
     .await
     .expect("nm read io")
     .expect("nm read ok");
-    match nm_read {
-        ExoToolOutcome::Ok {
-            rendered_wire_body, ..
-        } => {
-            assert!(rendered_wire_body.contains("BTN = 'ok'"));
-            assert!(rendered_wire_body.contains("DEP_VER = 7"));
-        }
-        other => panic!("expected symlinked node_modules Read ok, got {other:?}"),
-    }
+    let WorkspaceObservation {
+        rendered_wire_body, ..
+    } = nm_read;
+    assert!(rendered_wire_body.contains("BTN = 'ok'"));
+    assert!(rendered_wire_body.contains("DEP_VER = 7"));
 
     // Edit `editable_pkg/calc.py` in `child_a` to `200`, register a simulated PEP 660 meta_path
     // finder hardcoded to `<repo>/editable_pkg` (re-running `sitecustomize`), and verify import
@@ -1692,17 +1661,13 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
     .await
     .expect("py pep660 io")
     .expect("py pep660 ok");
-    match py_pep660 {
-        ExoToolOutcome::Ok {
-            rendered_wire_body,
-            exit_code,
-            ..
-        } => {
-            assert_eq!(exit_code, Some(0), "pep660 failed: {rendered_wire_body}");
-            assert!(rendered_wire_body.contains("PEP660_V1= 200"));
-        }
-        other => panic!("unexpected py_pep660: {other:?}"),
-    }
+    let WorkspaceObservation {
+        rendered_wire_body,
+        exit_code,
+        ..
+    } = py_pep660;
+    assert_eq!(exit_code, Some(0), "pep660 failed: {rendered_wire_body}");
+    assert!(rendered_wire_body.contains("PEP660_V1= 200"));
 
     // Edit `editable_pkg/calc.py` -> `300`: next REPL turn MUST evict cached `editable_pkg.calc`!
     exec_edit(
@@ -1731,17 +1696,13 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
     .await
     .expect("py evicted io")
     .expect("py evicted ok");
-    match py_evicted {
-        ExoToolOutcome::Ok {
-            rendered_wire_body,
-            exit_code,
-            ..
-        } => {
-            assert_eq!(exit_code, Some(0), "eviction failed: {rendered_wire_body}");
-            assert!(rendered_wire_body.contains("PEP660_V2= 300"));
-        }
-        other => panic!("unexpected py_evicted: {other:?}"),
-    }
+    let WorkspaceObservation {
+        rendered_wire_body,
+        exit_code,
+        ..
+    } = py_evicted;
+    assert_eq!(exit_code, Some(0), "eviction failed: {rendered_wire_body}");
+    assert!(rendered_wire_body.contains("PEP660_V2= 300"));
     assert!(
         std::fs::read_to_string(repo.join("editable_pkg/calc.py"))
             .unwrap()
@@ -1793,15 +1754,13 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
     .await
     .expect("beta read io")
     .expect("beta read ok");
-    match beta_read {
-        ExoToolOutcome::Ok {
-            rendered_wire_body, ..
-        } => assert!(
-            rendered_wire_body.contains("sibling_beta_intact"),
-            "actor-local Rewind on child_a must NEVER wipe sibling child_b: {rendered_wire_body}"
-        ),
-        other => panic!("unexpected beta_read: {other:?}"),
-    }
+    let WorkspaceObservation {
+        rendered_wire_body, ..
+    } = beta_read;
+    assert!(
+        rendered_wire_body.contains("sibling_beta_intact"),
+        "actor-local Rewind on child_a must NEVER wipe sibling child_b: {rendered_wire_body}"
+    );
 
     sandbox.advance_actor_rewind_floor(&child_a, TurnId(2));
     sandbox.select_actor(&child_a).expect("select child_a");
@@ -1815,15 +1774,12 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
     .await
     .expect("below_floor io");
     assert!(
-        matches!(
-            below_floor,
-            Err(ModelVisibleToolError::SupervisionRejected { .. })
-        ),
+        matches!(below_floor, Err(GuestToolError::SupervisionRejected { .. })),
         "rewind below monotonic rewind_floor must return SupervisionRejected, got {below_floor:?}"
     );
 
     // 4. Root Approach B: POSIX user-space tool mistakes (`ENOENT` verify_cmd, `ENOTDIR` edit path,
-    //    `0000` chmod dir) return `ModelVisibleToolError`, NEVER `HarnessInternalError`!
+    //    `0000` chmod dir) return `GuestToolError`, NEVER `SandboxError`!
     sandbox.select_actor(&ActorId::root()).expect("select root");
     let missing_verify = exec_commit(
         &mut sandbox,
@@ -1834,10 +1790,10 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
         },
     )
     .await
-    .expect("missing verify_cmd must NOT return HarnessInternalError!");
+    .expect("missing verify_cmd must NOT return SandboxError!");
     assert!(matches!(
         missing_verify,
-        Err(ModelVisibleToolError::CommitVerificationFailed { .. })
+        Err(GuestToolError::CommitVerificationFailed { .. })
     ));
 
     let enotdir_edit = exec_edit(
@@ -1852,10 +1808,10 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
         },
     )
     .await
-    .expect("ENOTDIR edit must NOT return HarnessInternalError!");
+    .expect("ENOTDIR edit must NOT return SandboxError!");
     assert!(matches!(
         enotdir_edit,
-        Err(ModelVisibleToolError::ToolExecutionIo { .. } | ModelVisibleToolError::PathNotFound { .. })
+        Err(GuestToolError::ToolExecutionIo { .. } | GuestToolError::PathNotFound { .. })
     ));
 
     let locked_dir = repo.join("locked_sub");
@@ -1875,7 +1831,7 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
     std::fs::remove_dir_all(&locked_dir).expect("rm locked_sub");
     assert!(
         chmod_bash_res.is_ok(),
-        "0000 directory during JjSandbox snapshot must never abort episode with HarnessInternalError: {chmod_bash_res:?}"
+        "0000 directory during JjSandbox snapshot must never abort episode with SandboxError: {chmod_bash_res:?}"
     );
 
     sandbox
@@ -1939,7 +1895,7 @@ async fn pure_rust_git_unified_patch_passes_git_apply_check_across_moves_no_eol_
 
     let sandbox = JjSandbox::init_or_attach(
         InProcessGuestPort::new(
-            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
         ),
         WorkspaceLease::default(),
     )
@@ -1947,10 +1903,16 @@ async fn pure_rust_git_unified_patch_passes_git_apply_check_across_moves_no_eol_
     .expect("init_or_attach");
 
     // 1. Modify `src/lib.rs` and `win_crlf.txt`.
-    std::fs::write(repo.join("src/lib.rs"), b"pub fn answer() -> u32 {\n    42\n}\n")
-        .expect("modify src/lib.rs");
-    std::fs::write(repo.join("win_crlf.txt"), b"first\r\nsecond = 99\r\nthird\r\n")
-        .expect("modify win_crlf.txt");
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        b"pub fn answer() -> u32 {\n    42\n}\n",
+    )
+    .expect("modify src/lib.rs");
+    std::fs::write(
+        repo.join("win_crlf.txt"),
+        b"first\r\nsecond = 99\r\nthird\r\n",
+    )
+    .expect("modify win_crlf.txt");
 
     // 2. Delete `obsolete.txt` and move `src/move_me.rs` -> `src/moved/destination.rs`.
     std::fs::remove_file(repo.join("obsolete.txt")).expect("rm obsolete.txt");
@@ -1970,15 +1932,24 @@ async fn pure_rust_git_unified_patch_passes_git_apply_check_across_moves_no_eol_
     std::fs::write(repo.join("added_no_eol.txt"), b"fresh file without newline")
         .expect("write added_no_eol.txt");
     std::fs::write(repo.join("added_empty.txt"), b"").expect("write 0-byte file");
-    std::fs::write(repo.join("added_normal.rs"), b"pub const OK: bool = true;\n")
-        .expect("write added_normal.rs");
+    std::fs::write(
+        repo.join("added_normal.rs"),
+        b"pub const OK: bool = true;\n",
+    )
+    .expect("write added_normal.rs");
 
     // 4. Track binary blob (NUL byte) and >1 MiB blob to prove unified patch generation skips both cleanly.
     std::fs::create_dir_all(repo.join("assets")).expect("mkdir assets");
-    std::fs::write(repo.join("assets/icon.bin"), b"\x00\x89PNG\r\n\x1a\n\x00\x01")
-        .expect("write binary blob");
-    std::fs::write(repo.join("assets/oversized.txt"), vec![b'A'; 1024 * 1024 + 256])
-        .expect("write >1MiB blob");
+    std::fs::write(
+        repo.join("assets/icon.bin"),
+        b"\x00\x89PNG\r\n\x1a\n\x00\x01",
+    )
+    .expect("write binary blob");
+    std::fs::write(
+        repo.join("assets/oversized.txt"),
+        vec![b'A'; 1024 * 1024 + 256],
+    )
+    .expect("write >1MiB blob");
 
     let tracked_new = [
         "src/moved/destination.rs",
@@ -2058,7 +2029,7 @@ async fn pure_rust_git_unified_patch_passes_git_apply_check_across_moves_no_eol_
         .await
         .expect("actor_effective_commit");
     let excluded = OwnedPathSet::Prefixes(BTreeSet::from([
-        WorkspaceRelPath::new("src/moved").expect("src/moved"),
+        WorkspaceRelPath::new("src/moved").expect("src/moved")
     ]));
     let filtered_patch = sandbox
         .diff_between_commits_filtered(&base_rev, &head_eff, &[excluded])
@@ -2128,7 +2099,7 @@ async fn chmod_0000_unreadable_dir_resilience_and_finalize_to_git_head_restores_
 
     let mut sandbox = JjSandbox::init_or_attach(
         InProcessGuestPort::new(
-            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
         ),
         WorkspaceLease::default(),
     )
@@ -2171,15 +2142,13 @@ async fn chmod_0000_unreadable_dir_resilience_and_finalize_to_git_head_restores_
         .await
         .expect("rg nm io")
         .expect("rg nm model ok");
-        match rg_nm {
-            ExoToolOutcome::Ok {
-                rendered_wire_body, ..
-            } => assert!(
-                rendered_wire_body.contains(needle),
-                "expected {needle} in symlinked {nm_dir}: {rendered_wire_body}"
-            ),
-            other => panic!("expected Rg Ok on {nm_dir}, got {other:?}"),
-        }
+        let WorkspaceObservation {
+            rendered_wire_body, ..
+        } = rg_nm;
+        assert!(
+            rendered_wire_body.contains(needle),
+            "expected {needle} in symlinked {nm_dir}: {rendered_wire_body}"
+        );
     }
     sandbox.select_actor(&ActorId::root()).expect("select root");
     sandbox
@@ -2188,7 +2157,7 @@ async fn chmod_0000_unreadable_dir_resilience_and_finalize_to_git_head_restores_
         .expect("cleanup child_id");
 
     // 2. Create a readable untracked file + an unreadable `0000` directory and verify all 4
-    // workspace inspection calls succeed without `HarnessInternalError::JjFailure`.
+    // workspace inspection calls succeed without `SandboxError::JjFailure`.
     std::fs::write(repo.join("visible_untracked.txt"), b"hello\n")
         .expect("write visible_untracked.txt");
     let locked_vault = repo.join("unreadable_0000_vault");
@@ -2210,7 +2179,10 @@ async fn chmod_0000_unreadable_dir_resilience_and_finalize_to_git_head_restores_
     std::fs::remove_dir_all(&locked_vault).expect("remove unreadable_0000_vault");
     std::fs::remove_file(repo.join("visible_untracked.txt")).expect("remove visible_untracked.txt");
 
-    assert!(digest_res.is_ok(), "tracked_tree_digest failed under 0000 dir: {digest_res:?}");
+    assert!(
+        digest_res.is_ok(),
+        "tracked_tree_digest failed under 0000 dir: {digest_res:?}"
+    );
     assert!(
         changed_res.is_ok(),
         "changed_paths_vs_comparison_base failed under 0000 dir: {changed_res:?}"
@@ -2282,8 +2254,8 @@ async fn chmod_0000_unreadable_dir_resilience_and_finalize_to_git_head_restores_
 }
 
 #[tokio::test]
-async fn bash_and_python_timeouts_atomically_roll_back_tracked_and_untracked_mutations_and_reset_python_repl()
-{
+async fn bash_and_python_timeouts_atomically_roll_back_tracked_and_untracked_mutations_and_reset_python_repl(
+) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("timeout_rollback_repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -2303,17 +2275,9 @@ async fn bash_and_python_timeouts_atomically_roll_back_tracked_and_untracked_mut
             .success());
     }
 
-    // Verify `PayloadTruncated` wire error contains zero prompt-stuffing coaching suffix (`Q-3b`):
-    let trunc_msg = ModelVisibleToolError::PayloadTruncated {
-        channel: "edit".to_string(),
-        max_tokens: 4096,
-    }
-    .to_string();
-    assert!(!trunc_msg.contains("split large edits"));
-
     let mut sandbox = JjSandbox::init_or_attach(
         InProcessGuestPort::new(
-            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
         ),
         WorkspaceLease::default(),
     )
@@ -2332,18 +2296,19 @@ async fn bash_and_python_timeouts_atomically_roll_back_tracked_and_untracked_mut
     .expect("py io")
     .expect("py ok");
 
-    let bash_res = portia_exo::sandbox::exec_bash(
+    let bash_res = portia_sandbox::combinators::exec_bash(
         &mut sandbox,
-        &portia_exo::BashRequest {
-            cmd: "printf 'VAL = 999\\n' > src/app.py && printf 'leak\\n' > leak_bash.txt && sleep 5"
-                .to_string(),
+        &portia_sandbox::BashRequest {
+            cmd:
+                "printf 'VAL = 999\\n' > src/app.py && printf 'leak\\n' > leak_bash.txt && sleep 5"
+                    .to_string(),
             timeout_ms: Some(120),
         },
     )
     .await
     .expect("bash io");
     assert!(
-        matches!(bash_res, Err(ModelVisibleToolError::CommandTimedOut { .. })),
+        matches!(bash_res, Err(GuestToolError::CommandTimedOut { .. })),
         "expected CommandTimedOut on bash timeout, got: {bash_res:?}"
     );
     assert_eq!(
@@ -2367,15 +2332,13 @@ async fn bash_and_python_timeouts_atomically_roll_back_tracked_and_untracked_mut
     .await
     .expect("py check 1 io")
     .expect("py check 1 ok");
-    match py_check_1 {
-        ExoToolOutcome::Ok {
-            rendered_wire_body, ..
-        } => assert!(
+    let WorkspaceObservation {
+        rendered_wire_body, ..
+    } = py_check_1;
+    assert!(
             rendered_wire_body.contains("HAS_REPL_TOKEN= False"),
             "Bash timeout rollback must reset persistent Python REPL globals, got: {rendered_wire_body}"
-        ),
-        other => panic!("unexpected outcome: {other:?}"),
-    }
+        );
 
     // 2. Trigger a `Python` timeout that mutates `src/app.py`, writes `leak_py.txt`, and poisons globals:
     let py_timeout_res = exec_python(
@@ -2395,10 +2358,7 @@ async fn bash_and_python_timeouts_atomically_roll_back_tracked_and_untracked_mut
     .await
     .expect("py timeout io");
     assert!(
-        matches!(
-            py_timeout_res,
-            Err(ModelVisibleToolError::CommandTimedOut { .. })
-        ),
+        matches!(py_timeout_res, Err(GuestToolError::CommandTimedOut { .. })),
         "expected CommandTimedOut on python timeout, got: {py_timeout_res:?}"
     );
     assert_eq!(
@@ -2421,13 +2381,11 @@ async fn bash_and_python_timeouts_atomically_roll_back_tracked_and_untracked_mut
     .await
     .expect("py check 2 io")
     .expect("py check 2 ok");
-    match py_check_2 {
-        ExoToolOutcome::Ok {
-            rendered_wire_body, ..
-        } => assert!(
+    let WorkspaceObservation {
+        rendered_wire_body, ..
+    } = py_check_2;
+    assert!(
             rendered_wire_body.contains("HAS_REPL_TOKEN_2= False"),
             "Python timeout rollback must reset persistent Python REPL globals, got: {rendered_wire_body}"
-        ),
-        other => panic!("unexpected outcome: {other:?}"),
-    }
+        );
 }

@@ -547,7 +547,7 @@ fn ensure_staged_static_musl_bundle(dest_bundle: &Path) -> PathBuf {
         .arg(&static_nix)
         .arg("--run")
         .arg(format!(
-            "CARGO_BUILD_JOBS=2 cargo build --release --target x86_64-unknown-linux-musl -p portia-exo --bin portia-exo-guest && mkdir -p {:?} && cp -fL \"$EXO_STATIC_TOOLS_DIR/jj\" \"$EXO_STATIC_TOOLS_DIR/rg\" \"$EXO_STATIC_TOOLS_DIR/fd\" \"${{CARGO_TARGET_DIR:-target}}/x86_64-unknown-linux-musl/release/portia-exo-guest\" {:?}/ && chmod 0755 {:?}/*",
+            "CARGO_BUILD_JOBS=2 cargo build --release --target x86_64-unknown-linux-musl -p portia-sandbox --bin portia-exo-guest && mkdir -p {:?} && cp -fL \"$EXO_STATIC_TOOLS_DIR/jj\" \"$EXO_STATIC_TOOLS_DIR/rg\" \"$EXO_STATIC_TOOLS_DIR/fd\" \"${{CARGO_TARGET_DIR:-target}}/x86_64-unknown-linux-musl/release/portia-exo-guest\" {:?}/ && chmod 0755 {:?}/*",
             dest_bundle, dest_bundle, dest_bundle
         ))
         .current_dir(ws_root)

@@ -2,15 +2,15 @@
 //! interleaved `stderr` ring isolation, CRLF-preserving `Edit` + `old == new` rejection, and
 //! `< 100 ms` `process_group(0)` `SIGKILL` (`killpg`) cancellation suite (`ADR-09`).
 
-use portia_exo::sandbox::{
-    decode_guest_frame, encode_guest_frame, read_guest_frame_async, ContainerGuestClient,
+use portia_sandbox::sandbox::{
+    decode_guest_frame, encode_guest_frame, read_guest_frame_async, SubprocessGuestClient,
     GuestBashRequest, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestPythonReplRequest,
     DEFAULT_BASH_MAX_INLINE_LINES, DEFAULT_BASH_PREVIEW_EDGE_LINES, EDIT_CONTEXT_RADIUS_LINES,
     GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES, MAX_OBSERVATION_BYTES,
     MAX_SINGLE_READ_LINE_BYTES,
 };
-use portia_exo::{
-    ActorId, EditRequest, HarnessInternalError, LineSpanSpec, ModelVisibleToolError, NonEmptyVec,
+use portia_sandbox::{
+    ActorId, EditRequest, SandboxError, LineSpanSpec, GuestToolError, NonEmptyVec,
     ReadRequest, RgRequest, SingleFileEdit, WorkspaceRelPath,
 };
 use proptest::prelude::*;
@@ -60,7 +60,7 @@ async fn eight_concurrent_256kib_requests_with_interleaved_stderr_noise_have_zer
         .expect("chmod +x wrapper");
 
     let client = Arc::new(
-        ContainerGuestClient::spawn_local_guest_process(&wrapper_path, &ws_dir)
+        SubprocessGuestClient::spawn_local_guest_process(&wrapper_path, &ws_dir)
             .await
             .expect("spawn noisy portia-exo-guest"),
     );
@@ -141,7 +141,7 @@ async fn cancel_guard_reaps_sigterm_ignoring_process_group_under_100ms() {
     let ready_file = tmp.path().join("ready");
 
     let client = Arc::new(
-        ContainerGuestClient::spawn_local_guest_process(&guest_bin_path(), tmp.path())
+        SubprocessGuestClient::spawn_local_guest_process(&guest_bin_path(), tmp.path())
             .await
             .expect("spawn guest"),
     );
@@ -228,7 +228,7 @@ async fn cancel_guard_reaps_sigterm_ignoring_process_group_under_100ms() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_grandchild_inheriting_stdio_pipes_reaped_under_500ms_and_streams_spill() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let client = ContainerGuestClient::spawn_local_guest_process(&guest_bin_path(), tmp.path())
+    let client = SubprocessGuestClient::spawn_local_guest_process(&guest_bin_path(), tmp.path())
         .await
         .expect("spawn guest");
 
@@ -304,7 +304,7 @@ async fn oversized_8mib_guest_reply_returns_os_error_rapidly_and_preserves_pipe(
     std::fs::write(tmp.path().join("huge.txt"), huge_body.as_bytes()).expect("write huge.txt");
     std::fs::write(tmp.path().join("small.txt"), b"hello_after_overflow\n").expect("write small.txt");
 
-    let client = ContainerGuestClient::spawn_local_guest_process(&guest_bin_path(), tmp.path())
+    let client = SubprocessGuestClient::spawn_local_guest_process(&guest_bin_path(), tmp.path())
         .await
         .expect("spawn guest");
 
@@ -378,7 +378,7 @@ async fn oversized_8mib_guest_reply_returns_os_error_rapidly_and_preserves_pipe(
         "oversized >8 MiB fallback took {elapsed:?} (>= 500 ms)"
     );
     match err {
-        HarnessInternalError::GuestOs { op, message, .. } => {
+        SandboxError::GuestOs { op, message, .. } => {
             assert_eq!(op, "guest_frame_overflow");
             assert!(message.contains("MAX_GUEST_FRAME_BYTES"));
         }
@@ -422,7 +422,7 @@ fn dangling_symlinks_rejected_on_write_and_rg_preserves_non_utf8_base64_lines() 
         .expect("symlink dir");
 
     for bad_rel in ["dangling_file.txt", "dangling_dir/evil.txt"] {
-        let reply = portia_exo::sandbox::execute_guest_op(
+        let reply = portia_sandbox::sandbox::execute_guest_op(
             &ws,
             GuestOp::Edit(EditRequest {
                 edits: NonEmptyVec::singleton(SingleFileEdit {
@@ -436,7 +436,7 @@ fn dangling_symlinks_rejected_on_write_and_rg_preserves_non_utf8_base64_lines() 
         assert!(
             matches!(
                 reply,
-                GuestOpReply::ModelError(ModelVisibleToolError::OutsideWorkspaceLease { .. })
+                GuestOpReply::ModelError(GuestToolError::OutsideWorkspaceLease { .. })
             ),
             "expected OutsideWorkspaceLease on dangling symlink {bad_rel}, got {reply:?}"
         );
@@ -453,7 +453,7 @@ fn dangling_symlinks_rejected_on_write_and_rg_preserves_non_utf8_base64_lines() 
     )
     .expect("write non-utf8 file");
 
-    let rg_reply = portia_exo::sandbox::execute_guest_op(
+    let rg_reply = portia_sandbox::sandbox::execute_guest_op(
         &ws,
         GuestOp::Rg(RgRequest {
             pat: "(?-u)needle_non_utf8_hit".to_string(),
@@ -517,8 +517,8 @@ proptest! {
         let file_path = tmp.path().join("crlf_target.py");
         std::fs::write(&file_path, crlf_doc.as_bytes()).expect("write crlf file");
 
-        // 1. `old == new` must fail closed with `ModelVisibleToolError::NoOpEdit`.
-        let noop_reply = portia_exo::sandbox::execute_guest_op(
+        // 1. `old == new` must fail closed with `GuestToolError::NoOpEdit`.
+        let noop_reply = portia_sandbox::sandbox::execute_guest_op(
             tmp.path(),
             GuestOp::Edit(EditRequest {
                 edits: NonEmptyVec::singleton(SingleFileEdit {
@@ -531,7 +531,7 @@ proptest! {
         );
         let is_noop = matches!(
             noop_reply,
-            GuestOpReply::ModelError(ModelVisibleToolError::NoOpEdit { .. })
+            GuestOpReply::ModelError(GuestToolError::NoOpEdit { .. })
         );
         prop_assert!(is_noop, "expected NoOpEdit for old == new");
         prop_assert_eq!(std::fs::read(&file_path).expect("unchanged"), crlf_doc.as_bytes());
@@ -560,7 +560,7 @@ proptest! {
             }
         };
 
-        let edit_reply = portia_exo::sandbox::execute_guest_op(tmp.path(), GuestOp::Edit(edit_req.clone()));
+        let edit_reply = portia_sandbox::sandbox::execute_guest_op(tmp.path(), GuestOp::Edit(edit_req.clone()));
         let edit_ok = matches!(edit_reply, GuestOpReply::EditDone { .. });
         prop_assert!(edit_ok, "expected EditDone");
         let after_bytes = std::fs::read(&file_path).expect("read after edit");
@@ -634,7 +634,7 @@ async fn stateful_python_repl_persists_globals_scrubs_cuda_and_recovers_after_ki
     )
     .expect("write trap src/types.py");
 
-    let client = ContainerGuestClient::spawn_local_guest_process(&guest_bin_path(), &ws)
+    let client = SubprocessGuestClient::spawn_local_guest_process(&guest_bin_path(), &ws)
         .await
         .expect("spawn guest");
 
@@ -791,7 +791,7 @@ fn edit_returns_plus_minus_15_numbered_context_and_bash_spills_over_500_lines() 
     std::fs::write(tmp.path().join("module.py"), initial.as_bytes()).expect("write module.py");
 
     // Multi-hunk edit: hunk 1 expands line 25 into 2 lines (25..=26), shifting line 80 -> line 81!
-    let edit_reply = portia_exo::sandbox::execute_guest_op(
+    let edit_reply = portia_sandbox::sandbox::execute_guest_op(
         tmp.path(),
         GuestOp::Edit(EditRequest {
             edits: NonEmptyVec::from_head_tail(
@@ -836,7 +836,7 @@ fn edit_returns_plus_minus_15_numbered_context_and_bash_spills_over_500_lines() 
     }
 
     // `bash` <= 500 lines returns intact without spilling.
-    let inline_reply = portia_exo::sandbox::execute_guest_op(
+    let inline_reply = portia_sandbox::sandbox::execute_guest_op(
         tmp.path(),
         GuestOp::BashCommand(GuestBashRequest {
             cmd: "i=1; while [ $i -le 500 ]; do printf 'OK_%04d\\n' \"$i\"; i=$((i+1)); done"
@@ -862,7 +862,7 @@ fn edit_returns_plus_minus_15_numbered_context_and_bash_spills_over_500_lines() 
     // `bash` > 500 lines spills to workspace-relative `.exo_spill/cmd_t{N}.log` (readable by `Read` & `Rg`!).
     let spill_turn = 702_991u32;
     let expected_spill_rel = format!(".exo_spill/cmd_t{spill_turn}.log");
-    let spilled_reply = portia_exo::sandbox::execute_guest_op(
+    let spilled_reply = portia_sandbox::sandbox::execute_guest_op(
         tmp.path(),
         GuestOp::BashCommand(GuestBashRequest {
             cmd: "i=1; while [ $i -le 620 ]; do printf 'SP_%04d\\n' \"$i\"; i=$((i+1)); done"
@@ -901,7 +901,7 @@ fn edit_returns_plus_minus_15_numbered_context_and_bash_spills_over_500_lines() 
 
             // Verify `Read` and `Rg` can inspect workspace-relative `.exo_spill/cmd_t{N}.log` directly!
             let spill_rel_path = WorkspaceRelPath::new(&expected_spill_rel).expect("valid rel path");
-            let read_spill = portia_exo::sandbox::execute_guest_op(
+            let read_spill = portia_sandbox::sandbox::execute_guest_op(
                 tmp.path(),
                 GuestOp::Read(ReadRequest {
                     spans: NonEmptyVec::singleton(LineSpanSpec {
@@ -917,7 +917,7 @@ fn edit_returns_plus_minus_15_numbered_context_and_bash_spills_over_500_lines() 
                 }
                 other => panic!("Read must inspect .exo_spill log: {other:?}"),
             }
-            let rg_spill = portia_exo::sandbox::execute_guest_op(
+            let rg_spill = portia_sandbox::sandbox::execute_guest_op(
                 tmp.path(),
                 GuestOp::Rg(RgRequest {
                     pat: "SP_0302".to_string(),
@@ -957,8 +957,8 @@ fn in_process_rg_pagination_globs_binary_quit_and_4kib_line_clipping_hold() {
     let long_line = format!("prefix alpha_target {}\n", "x".repeat(5_000));
     std::fs::write(ws.join("src/long_line.rs"), long_line.as_bytes()).expect("write long_line.rs");
 
-    // Invalid regex -> `ModelVisibleToolError::InvalidRegex`.
-    let bad_re = portia_exo::sandbox::execute_guest_op(
+    // Invalid regex -> `GuestToolError::InvalidRegex`.
+    let bad_re = portia_sandbox::sandbox::execute_guest_op(
         ws,
         GuestOp::Rg(RgRequest {
             pat: "[unclosed_group".to_string(),
@@ -972,12 +972,12 @@ fn in_process_rg_pagination_globs_binary_quit_and_4kib_line_clipping_hold() {
     );
     assert!(matches!(
         bad_re,
-        GuestOpReply::ModelError(ModelVisibleToolError::InvalidRegex { .. })
+        GuestOpReply::ModelError(GuestToolError::InvalidRegex { .. })
     ));
 
     // Negative glob `!*.gen.rs` excludes `skip.gen.rs`, binary `blob.bin` quits on `\0`,
     // and `long_line.rs` clips cleanly at 4 KiB!
-    let rg_filtered = portia_exo::sandbox::execute_guest_op(
+    let rg_filtered = portia_sandbox::sandbox::execute_guest_op(
         ws,
         GuestOp::Rg(RgRequest {
             pat: "ALPHA_TARGET".to_string(),
@@ -1013,7 +1013,7 @@ fn in_process_rg_pagination_globs_binary_quit_and_4kib_line_clipping_hold() {
     }
     std::fs::write(ws.join("src/bulk.txt"), bulk.as_bytes()).expect("write bulk.txt");
 
-    let page1 = portia_exo::sandbox::execute_guest_op(
+    let page1 = portia_sandbox::sandbox::execute_guest_op(
         ws,
         GuestOp::Rg(RgRequest {
             pat: "PAGINATE_HIT_".to_string(),
@@ -1042,7 +1042,7 @@ fn in_process_rg_pagination_globs_binary_quit_and_4kib_line_clipping_hold() {
         other => panic!("expected truncated RgDone page1, got {other:?}"),
     };
 
-    let page2 = portia_exo::sandbox::execute_guest_op(
+    let page2 = portia_sandbox::sandbox::execute_guest_op(
         ws,
         GuestOp::Rg(RgRequest {
             pat: "PAGINATE_HIT_".to_string(),

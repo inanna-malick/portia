@@ -32,7 +32,7 @@ use super::guest_protocol::{
     GUEST_PROTOCOL_VERSION,
 };
 use super::guest_wire::{encode_guest_frame, read_guest_frame_sync};
-use crate::error::{HarnessInternalError, ModelVisibleToolError, RelPathError};
+use crate::error::{SandboxError, GuestToolError, RelPathError};
 use crate::types::WorkspaceRelPath;
 use nix::errno::Errno;
 use sha2::{Digest, Sha256};
@@ -109,7 +109,7 @@ pub(super) fn user_fs_io_error_reply(
     let nix_errno = raw_errno.map(Errno::from_raw);
     if err.kind() == std::io::ErrorKind::NotFound || nix_errno == Some(Errno::ENOENT) {
         if op == "spawn_python_repl" {
-            return GuestOpReply::ModelError(ModelVisibleToolError::ToolExecutionIo {
+            return GuestOpReply::ModelError(GuestToolError::ToolExecutionIo {
                 op: "python".to_string(),
                 path,
                 errno: raw_errno,
@@ -118,14 +118,14 @@ pub(super) fn user_fs_io_error_reply(
         }
         if op == "spawn_command" {
             let cmd_name = path.clone().unwrap_or_else(|| "command".to_string());
-            return GuestOpReply::ModelError(ModelVisibleToolError::ToolExecutionIo {
+            return GuestOpReply::ModelError(GuestToolError::ToolExecutionIo {
                 op: op.to_string(),
                 path,
                 errno: raw_errno,
                 detail: format!("executable not found in PATH: {cmd_name}"),
             });
         }
-        return GuestOpReply::ModelError(ModelVisibleToolError::PathNotFound {
+        return GuestOpReply::ModelError(GuestToolError::PathNotFound {
             path: path.unwrap_or_default(),
         });
     }
@@ -167,7 +167,7 @@ pub(super) fn user_fs_io_error_reply(
     );
 
     if is_user_space_posix {
-        GuestOpReply::ModelError(ModelVisibleToolError::ToolExecutionIo {
+        GuestOpReply::ModelError(GuestToolError::ToolExecutionIo {
             op: op.to_string(),
             path,
             errno: raw_errno,
@@ -192,7 +192,7 @@ pub(super) fn resolve_existing_in_workspace_with_repo(
     ws_canon: &Path,
     primary_repo_canon: Option<&Path>,
     rel: &WorkspaceRelPath,
-) -> Result<PathBuf, ModelVisibleToolError> {
+) -> Result<PathBuf, GuestToolError> {
     let joined = if rel.as_str() == "." {
         ws_canon.to_path_buf()
     } else {
@@ -215,7 +215,7 @@ pub(super) fn resolve_existing_in_workspace_with_repo(
                 }
             }
         }
-        return Err(ModelVisibleToolError::PathNotFound {
+        return Err(GuestToolError::PathNotFound {
             path: rel.to_string(),
         });
     }
@@ -223,11 +223,11 @@ pub(super) fn resolve_existing_in_workspace_with_repo(
         let raw_errno = err.raw_os_error();
         let nix_errno = raw_errno.map(Errno::from_raw);
         if err.kind() == std::io::ErrorKind::NotFound || nix_errno == Some(Errno::ENOENT) {
-            ModelVisibleToolError::PathNotFound {
+            GuestToolError::PathNotFound {
                 path: rel.to_string(),
             }
         } else {
-            ModelVisibleToolError::ToolExecutionIo {
+            GuestToolError::ToolExecutionIo {
                 op: "resolve_path".to_string(),
                 path: Some(rel.to_string()),
                 errno: raw_errno,
@@ -238,7 +238,7 @@ pub(super) fn resolve_existing_in_workspace_with_repo(
     let inside_ws = canon.starts_with(ws_canon);
     let inside_primary_repo = primary_repo_canon.is_some_and(|repo_c| canon.starts_with(repo_c));
     if !inside_ws && !inside_primary_repo {
-        return Err(ModelVisibleToolError::OutsideWorkspaceLease {
+        return Err(GuestToolError::OutsideWorkspaceLease {
             path: rel.to_string(),
         });
     }
@@ -248,9 +248,9 @@ pub(super) fn resolve_existing_in_workspace_with_repo(
 pub(super) fn resolve_write_target_in_workspace(
     ws_canon: &Path,
     rel: &WorkspaceRelPath,
-) -> Result<PathBuf, ModelVisibleToolError> {
+) -> Result<PathBuf, GuestToolError> {
     if rel.as_str() == "." {
-        return Err(ModelVisibleToolError::InvalidPath(RelPathError::Empty));
+        return Err(GuestToolError::InvalidPath(RelPathError::Empty));
     }
     let joined = ws_canon.join(rel.as_str());
     let mut probe: &Path = joined.as_path();
@@ -263,16 +263,16 @@ pub(super) fn resolve_write_target_in_workspace(
     let canon_probe =
         probe
             .canonicalize()
-            .map_err(|_| ModelVisibleToolError::OutsideWorkspaceLease {
+            .map_err(|_| GuestToolError::OutsideWorkspaceLease {
                 path: rel.to_string(),
             })?;
     if !canon_probe.starts_with(ws_canon) {
-        return Err(ModelVisibleToolError::OutsideWorkspaceLease {
+        return Err(GuestToolError::OutsideWorkspaceLease {
             path: rel.to_string(),
         });
     }
     if probe != joined.as_path() && !canon_probe.is_dir() {
-        return Err(ModelVisibleToolError::ToolExecutionIo {
+        return Err(GuestToolError::ToolExecutionIo {
             op: "edit_stat".to_string(),
             path: Some(rel.to_string()),
             errno: Some(Errno::ENOTDIR as i32),
@@ -289,11 +289,11 @@ pub(super) fn resolve_write_target_in_workspace(
         let canon =
             joined
                 .canonicalize()
-                .map_err(|_| ModelVisibleToolError::OutsideWorkspaceLease {
+                .map_err(|_| GuestToolError::OutsideWorkspaceLease {
                     path: rel.to_string(),
                 })?;
         if !canon.starts_with(ws_canon) {
-            return Err(ModelVisibleToolError::OutsideWorkspaceLease {
+            return Err(GuestToolError::OutsideWorkspaceLease {
                 path: rel.to_string(),
             });
         }
@@ -605,7 +605,7 @@ fn execute_guest_op_scoped(
                         .components()
                         .any(|c| matches!(c, std::path::Component::ParentDir))
                 {
-                    return GuestOpReply::ModelError(ModelVisibleToolError::InvalidPath(
+                    return GuestOpReply::ModelError(GuestToolError::InvalidPath(
                         RelPathError::TraversalOrNul {
                             raw: trimmed.to_string(),
                         },
@@ -622,7 +622,7 @@ fn execute_guest_op_scoped(
                     }
                 };
                 if !cand_canon.is_dir() {
-                    return GuestOpReply::ModelError(ModelVisibleToolError::PathNotFound {
+                    return GuestOpReply::ModelError(GuestToolError::PathNotFound {
                         path: trimmed.to_string(),
                     });
                 }
@@ -634,7 +634,7 @@ fn execute_guest_op_scoped(
                     && !cand_canon.starts_with(&primary_canon)
                     && !in_ctl_ws
                 {
-                    return GuestOpReply::ModelError(ModelVisibleToolError::OutsideWorkspaceLease {
+                    return GuestOpReply::ModelError(GuestToolError::OutsideWorkspaceLease {
                         path: trimmed.to_string(),
                     });
                 }
@@ -643,14 +643,14 @@ fn execute_guest_op_scoped(
                 let rel = match WorkspaceRelPath::new(trimmed) {
                     Ok(r) => r,
                     Err(e) => {
-                        return GuestOpReply::ModelError(ModelVisibleToolError::InvalidPath(e));
+                        return GuestOpReply::ModelError(GuestToolError::InvalidPath(e));
                     }
                 };
                 match resolve_existing_in_workspace_with_repo(&ws_canon, Some(&primary_canon), &rel)
                 {
                     Ok(p) if p.is_dir() => p,
                     Ok(_) => {
-                        return GuestOpReply::ModelError(ModelVisibleToolError::PathNotFound {
+                        return GuestOpReply::ModelError(GuestToolError::PathNotFound {
                             path: trimmed.to_string(),
                         });
                     }
@@ -827,7 +827,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
     let send_reply = |w: &Arc<Mutex<BufWriter<std::io::Stdout>>>,
                       seq: u64,
                       reply: GuestOpReply|
-     -> Result<(), HarnessInternalError> {
+     -> Result<(), SandboxError> {
         let frame = match encode_guest_frame(&GuestReplyEnvelope { seq, reply }) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -851,7 +851,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
 
     let mut exit_code = ExitCode::SUCCESS;
     loop {
-        let frame_res: Result<Option<GuestEnvelope>, HarnessInternalError> =
+        let frame_res: Result<Option<GuestEnvelope>, SandboxError> =
             read_guest_frame_sync(&mut reader);
         let envelope = match frame_res {
             Ok(Some(env)) => env,
@@ -1003,7 +1003,7 @@ impl InProcessGuestPort {
         self.static_bins_dir.as_deref()
     }
 
-    pub fn exec_sync(&self, op: GuestOp) -> Result<GuestOpReply, HarnessInternalError> {
+    pub fn exec_sync(&self, op: GuestOp) -> Result<GuestOpReply, SandboxError> {
         let reply = execute_guest_op_internal(
             self.sandbox.as_path(),
             self.static_bins_dir.as_deref(),
@@ -1020,7 +1020,7 @@ impl InProcessGuestPort {
             message,
         } = reply
         {
-            return Err(HarnessInternalError::GuestOs {
+            return Err(SandboxError::GuestOs {
                 op,
                 errno,
                 path,
@@ -1036,7 +1036,7 @@ impl GuestExecPort for InProcessGuestPort {
         self.sandbox.as_path()
     }
 
-    async fn exec_guest_op(&self, op: GuestOp) -> Result<GuestOpReply, HarnessInternalError> {
+    async fn exec_guest_op(&self, op: GuestOp) -> Result<GuestOpReply, SandboxError> {
         self.exec_sync(op)
     }
 }

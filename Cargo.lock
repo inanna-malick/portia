@@ -4005,36 +4005,21 @@ dependencies = [
 name = "portia-exo"
 version = "0.1.0"
 dependencies = [
- "bytes",
- "flate2",
- "futures",
- "gix",
- "globset",
- "grep-regex",
- "grep-searcher",
  "hex",
- "ignore",
- "jj-lib",
  "lark-bpe-proptest",
- "nix 0.29.0",
- "pollster",
  "portia-core",
  "portia-runtime",
+ "portia-sandbox",
  "proptest",
  "recursion",
  "safetensors",
  "serde",
  "serde_json",
  "sha2",
- "similar",
- "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokenizers",
  "tokio",
- "tokio-util",
- "toml",
- "walkdir",
 ]
 
 [[package]]
@@ -4110,6 +4095,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "hex",
  "lark-bpe-proptest",
  "portia-compiler",
  "portia-core",
@@ -4119,6 +4105,7 @@ dependencies = [
  "recursion",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -4183,6 +4170,33 @@ dependencies = [
  "tempfile",
  "tree-sitter",
  "tree-sitter-rust",
+]
+
+[[package]]
+name = "portia-sandbox"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "futures",
+ "gix",
+ "grep-regex",
+ "grep-searcher",
+ "hex",
+ "ignore",
+ "jj-lib",
+ "nix 0.29.0",
+ "pollster",
+ "portia-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "walkdir",
 ]
 
 [[package]]

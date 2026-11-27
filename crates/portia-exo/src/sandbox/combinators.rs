@@ -1,51 +1,30 @@
-//! Tool execution combinators over [`super::JjSandbox`] and [`super::GuestExecPort`].
-
-use super::guest_exec::{
-    ObservationBudgeter, MAX_OBSERVATION_BYTES, MAX_SINGLE_READ_LINE_BYTES,
+//! Bind workspace operation results to the Exo channel that requested them.
+use super::{GuestExecPort, JjSandbox};
+use crate::{
+    error::{HarnessInternalError, ModelVisibleToolError},
+    types::{
+        BashRequest, CommitRequest, EditRequest, ExoToolCall, ExoToolOutcome, PythonRequest,
+        ReadRequest, RespondRequest, RewindRequest, RgRequest, TurnId,
+    },
+    ExoChannel,
 };
-use super::guest_protocol::{
-    GuestBashRequest, GuestExecPort, GuestOp, GuestOpReply, GuestPythonReplRequest,
-    DEFAULT_BASH_MAX_INLINE_LINES, DEFAULT_BASH_PREVIEW_EDGE_LINES,
-};
-use super::jj_dag::JjSandbox;
-use crate::error::{HarnessInternalError, ModelVisibleToolError};
-use crate::types::{
-    BashRequest, CommitRequest, EditRequest, ExoToolCall, ExoToolOutcome, OwnedPathSet,
-    PythonRequest, ReadRequest, RespondRequest, RewindRequest, RgRequest, TurnId, WorkspaceRelPath,
-};
-use portia_core::exo::ExoChannel;
-
-const DEFAULT_BASH_TIMEOUT_MS: u64 = 300_000;
-
-fn format_untracked_new_files_note(created_untracked: &[WorkspaceRelPath]) -> String {
-    let visible: Vec<&str> = created_untracked
-        .iter()
-        .map(WorkspaceRelPath::as_str)
-        .filter(|p| !p.split('/').any(|seg| seg.starts_with('.')))
-        .collect();
-    if visible.is_empty() {
-        return String::new();
-    }
-    let shown: Vec<&str> = visible.iter().copied().take(8).collect();
-    let more = visible.len().saturating_sub(shown.len());
-    let list_str = if more == 0 {
-        shown.join(", ")
-    } else {
-        format!("{} (+{more} more)", shown.join(", "))
-    };
-    format!(
-        "\n[untracked new files: {list_str} — use edit or commit to track if part of fix]"
-    )
-}
+use portia_sandbox::combinators::WorkspaceResult;
 
 /// Recoverable tool execution outcome (`Ok(ExoToolOutcome)` or `Err(ModelVisibleToolError)`
 /// rendered into `<|message_tool|>`), distinct from fail-closed [`HarnessInternalError`].
 pub type ExoToolExecResult = Result<ExoToolOutcome, ModelVisibleToolError>;
 
-fn unexpected_guest_reply(op_name: &'static str, reply: &GuestOpReply) -> HarnessInternalError {
-    HarnessInternalError::GuestWireFrame {
-        detail: format!("unexpected GuestOpReply for `{op_name}`: {reply:?}"),
-    }
+fn attach_channel(result: WorkspaceResult, channel: ExoChannel) -> ExoToolExecResult {
+    let observation = result?;
+    Ok(ExoToolOutcome::Ok {
+        channel,
+        rendered_wire_body: observation.rendered_wire_body,
+        exit_code: observation.exit_code,
+        tracked_tree_mutated: observation.tracked_tree_mutated,
+        tracked_diff_nonempty_vs_base: observation.tracked_diff_nonempty_vs_base,
+        verification_passed: observation.verification_passed,
+        touched_paths: observation.touched_paths,
+    })
 }
 
 /// Dispatch a single-workspace [`ExoToolCall`] against `sandbox` (`Fold` is evaluated purely over
@@ -84,245 +63,32 @@ pub async fn exec_read<P: GuestExecPort>(
     sandbox: &JjSandbox<P>,
     req: &ReadRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    let reply = sandbox
-        .exec_active_guest_op(GuestOp::Read(req.clone()))
-        .await?;
-
-    let (excerpts, continuation) = match reply {
-        GuestOpReply::ReadDone {
-            excerpts,
-            continuation,
-        } => (excerpts, continuation),
-        GuestOpReply::ModelError(err) => return Ok(Err(err)),
-        GuestOpReply::OsError {
-            op,
-            errno,
-            path,
-            message,
-        } => {
-            return Err(HarnessInternalError::GuestOs {
-                op,
-                errno,
-                path,
-                message,
-            });
-        }
-        GuestOpReply::Handshaken { .. }
-        | GuestOpReply::EchoFrame { .. }
-        | GuestOpReply::RgDone { .. }
-        | GuestOpReply::EditDone { .. }
-        | GuestOpReply::PythonDone(_)
-        | GuestOpReply::CommandDone(_)
-        | GuestOpReply::Vcs(_)
-        | GuestOpReply::Cancelled { .. }
-        | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("read", &reply)),
-    };
-
-    let digest = sandbox.tracked_tree_digest().await?;
-    let mut blocks = Vec::with_capacity(excerpts.len());
-    for ex in &excerpts {
-        blocks.push(format!(
-            "=== {} (lines {}..{} of {}) ===\n{}",
-            ex.path, ex.lo, ex.hi, ex.total_lines, ex.numbered_text
-        ));
-    }
-    let cont_footer = continuation
-        .map(|cont| {
-            format!(
-                "[continuation: path={} next_lo={} total_lines={}]",
-                cont.path, cont.next_lo, cont.total_lines
-            )
-        })
-        .unwrap_or_default();
-    let rendered_wire_body = ObservationBudgeter::budget_with_preserved_footer(
-        &blocks.join("\n"),
-        &cont_footer,
-        MAX_OBSERVATION_BYTES,
-        MAX_SINGLE_READ_LINE_BYTES,
-    );
-
-    Ok(Ok(ExoToolOutcome::Ok {
-        channel: ExoChannel::Read,
-        rendered_wire_body,
-        exit_code: None,
-        tracked_tree_mutated: false,
-        tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
-        verification_passed: false,
-        touched_paths: Vec::new(),
-    }))
+    let result = portia_sandbox::combinators::exec_read(sandbox, req).await?;
+    Ok(attach_channel(result, ExoChannel::Read))
 }
 
 pub async fn exec_rg<P: GuestExecPort>(
     sandbox: &JjSandbox<P>,
     req: &RgRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    let reply = sandbox
-        .exec_active_guest_op(GuestOp::Rg(req.clone()))
-        .await?;
-
-    let (formatted_matches, match_count, next_offset) = match reply {
-        GuestOpReply::RgDone {
-            formatted_matches,
-            match_count,
-            next_offset,
-        } => (formatted_matches, match_count, next_offset),
-        GuestOpReply::ModelError(err) => return Ok(Err(err)),
-        GuestOpReply::OsError {
-            op,
-            errno,
-            path,
-            message,
-        } => {
-            return Err(HarnessInternalError::GuestOs {
-                op,
-                errno,
-                path,
-                message,
-            });
-        }
-        GuestOpReply::Handshaken { .. }
-        | GuestOpReply::EchoFrame { .. }
-        | GuestOpReply::ReadDone { .. }
-        | GuestOpReply::EditDone { .. }
-        | GuestOpReply::PythonDone(_)
-        | GuestOpReply::CommandDone(_)
-        | GuestOpReply::Vcs(_)
-        | GuestOpReply::Cancelled { .. }
-        | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("rg", &reply)),
-    };
-
-    let digest = sandbox.tracked_tree_digest().await?;
-    let base_rendered = if match_count == 0 {
-        format!("0 matches for pattern {:?}", req.pat)
-    } else {
-        format!("{match_count} match(es):\n{formatted_matches}")
-    };
-    let next_footer = next_offset
-        .map(|next| format!("[next_offset={next}]"))
-        .unwrap_or_default();
-    let rendered = ObservationBudgeter::budget_with_preserved_footer(
-        &base_rendered,
-        &next_footer,
-        MAX_OBSERVATION_BYTES,
-        MAX_SINGLE_READ_LINE_BYTES,
-    );
-
-    Ok(Ok(ExoToolOutcome::Ok {
-        channel: ExoChannel::Rg,
-        rendered_wire_body: rendered,
-        exit_code: None,
-        tracked_tree_mutated: false,
-        tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
-        verification_passed: false,
-        touched_paths: Vec::new(),
-    }))
+    let result = portia_sandbox::combinators::exec_rg(sandbox, req).await?;
+    Ok(attach_channel(result, ExoChannel::Rg))
 }
 
 pub async fn exec_edit<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     req: &EditRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    if sandbox.lease().read_only {
-        return Ok(Err(ModelVisibleToolError::IllegalToolCall {
-            tool: ExoChannel::Edit.as_str().to_string(),
-            detail: "workspace lease is read-only".to_string(),
-        }));
-    }
-    for single in req.edits.as_slice() {
-        if !sandbox.lease().owned_paths.permits_write(&single.path) {
-            return Ok(Err(ModelVisibleToolError::OutsideWorkspaceLease {
-                path: single.path.to_string(),
-            }));
-        }
-    }
-
-    let digest_before = sandbox.tracked_tree_digest().await?;
-    let reply = sandbox
-        .exec_active_guest_op(GuestOp::Edit(req.clone()))
-        .await?;
-
-    let (touched_paths, context_preview) = match reply {
-        GuestOpReply::EditDone {
-            touched_paths,
-            context_preview,
-        } => (touched_paths, context_preview),
-        GuestOpReply::ModelError(err) => return Ok(Err(err)),
-        GuestOpReply::OsError {
-            op,
-            errno,
-            path,
-            message,
-        } => {
-            return Err(HarnessInternalError::GuestOs {
-                op,
-                errno,
-                path,
-                message,
-            });
-        }
-        GuestOpReply::Handshaken { .. }
-        | GuestOpReply::EchoFrame { .. }
-        | GuestOpReply::ReadDone { .. }
-        | GuestOpReply::RgDone { .. }
-        | GuestOpReply::PythonDone(_)
-        | GuestOpReply::CommandDone(_)
-        | GuestOpReply::Vcs(_)
-        | GuestOpReply::Cancelled { .. }
-        | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("edit", &reply)),
-    };
-
-    sandbox
-        .track_workspace_paths(touched_paths.as_slice())
-        .await?;
-    let digest_after = sandbox.tracked_tree_digest().await?;
-    Ok(Ok(ExoToolOutcome::Ok {
-        channel: ExoChannel::Edit,
-        rendered_wire_body: context_preview,
-        exit_code: None,
-        tracked_tree_mutated: digest_before.diff_sha256 != digest_after.diff_sha256,
-        tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
-        verification_passed: false,
-        touched_paths: touched_paths.into_vec(),
-    }))
-}
-
-const MUTATING_CHECK_POSTURE_NOTE: &str = "\n[note: command modified tracked workspace files -> posture=dirty_unverified; use commit with a non-mutating verification command before respond]";
-
-async fn rollback_timed_out_workspace_and_python<P: GuestExecPort>(
-    sandbox: &mut JjSandbox<P>,
-    digest_before: &super::jj_dag::TrackedTreeDigest,
-    untracked_before: &[WorkspaceRelPath],
-) -> Result<(), HarnessInternalError> {
-    let actor_id = sandbox.active_actor().clone();
-    let _ = sandbox
-        .exec_active_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest::reset_only(
-            actor_id, ".",
-        )))
-        .await;
-    let post_timeout = sandbox.tracked_tree_digest().await?;
-    if post_timeout.diff_sha256 != digest_before.diff_sha256
-        || post_timeout.jj_commit_id != digest_before.jj_commit_id
-    {
-        sandbox
-            .restore_active_workspace_to_commit(&digest_before.jj_commit_id)
-            .await?;
-    }
-    let untracked_after = sandbox.list_untracked_workspace_files().await?;
-    let created_untracked: Vec<WorkspaceRelPath> = untracked_after
-        .into_iter()
-        .filter(|p| !untracked_before.contains(p))
-        .collect();
-    if !created_untracked.is_empty() {
-        sandbox.remove_workspace_files(&created_untracked).await?;
-    }
-    Ok(())
+    let result = portia_sandbox::combinators::exec_edit(sandbox, req).await?;
+    Ok(attach_channel(result, ExoChannel::Edit))
 }
 
 pub async fn exec_bash<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     req: &BashRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    exec_bash_at_turn(sandbox, TurnId(0), req).await
+    let result = portia_sandbox::combinators::exec_bash(sandbox, req).await?;
+    Ok(attach_channel(result, ExoChannel::Bash))
 }
 
 pub async fn exec_bash_at_turn<P: GuestExecPort>(
@@ -330,137 +96,16 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
     turn_id: TurnId,
     req: &BashRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    if sandbox.lease().read_only {
-        return Ok(Err(ModelVisibleToolError::IllegalToolCall {
-            tool: ExoChannel::Bash.as_str().to_string(),
-            detail: "workspace lease is read-only".to_string(),
-        }));
-    }
-
-    let digest_before = sandbox.tracked_tree_digest().await?;
-    let untracked_before = sandbox.list_untracked_workspace_files().await?;
-    let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_BASH_TIMEOUT_MS).max(1);
-
-    let reply = sandbox
-        .exec_active_guest_op(GuestOp::BashCommand(GuestBashRequest {
-            cmd: req.cmd.clone(),
-            cwd: ".".to_string(),
-            env: sandbox.active_wired_env(),
-            timeout_ms,
-            turn_index: turn_id.0,
-            max_inline_lines: DEFAULT_BASH_MAX_INLINE_LINES,
-            preview_edge_lines: DEFAULT_BASH_PREVIEW_EDGE_LINES,
-        }))
-        .await?;
-
-    let exec_out = match reply {
-        GuestOpReply::CommandDone(out) => out,
-        GuestOpReply::ModelError(err) => return Ok(Err(err)),
-        GuestOpReply::OsError {
-            op,
-            errno,
-            path,
-            message,
-        } => {
-            return Err(HarnessInternalError::GuestOs {
-                op,
-                errno,
-                path,
-                message,
-            });
-        }
-        GuestOpReply::Handshaken { .. }
-        | GuestOpReply::EchoFrame { .. }
-        | GuestOpReply::ReadDone { .. }
-        | GuestOpReply::RgDone { .. }
-        | GuestOpReply::EditDone { .. }
-        | GuestOpReply::PythonDone(_)
-        | GuestOpReply::Vcs(_)
-        | GuestOpReply::Cancelled { .. }
-        | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("bash", &reply)),
-    };
-
-    if exec_out.timed_out {
-        rollback_timed_out_workspace_and_python(sandbox, &digest_before, &untracked_before).await?;
-        return Ok(Err(ModelVisibleToolError::CommandTimedOut { timeout_ms }));
-    }
-
-    let digest_after = sandbox.tracked_tree_digest().await?;
-    let untracked_after = sandbox.list_untracked_workspace_files().await?;
-    let created_untracked: Vec<WorkspaceRelPath> = untracked_after
-        .into_iter()
-        .filter(|p| !untracked_before.contains(p))
-        .collect();
-    let tracked_tree_mutated = digest_before.diff_sha256 != digest_after.diff_sha256;
-
-    let mut touched_paths = Vec::new();
-    if tracked_tree_mutated {
-        touched_paths = sandbox
-            .changed_paths_between_commits(&digest_before.jj_commit_id, &digest_after.jj_commit_id)
-            .await?;
-    }
-
-    if !matches!(sandbox.lease().owned_paths, OwnedPathSet::Unrestricted) {
-        if let Some(violation) = touched_paths
-            .iter()
-            .chain(created_untracked.iter())
-            .find(|p| !sandbox.lease().owned_paths.permits_write(p))
-            .cloned()
-        {
-            if tracked_tree_mutated {
-                sandbox
-                    .restore_active_workspace_to_commit(&digest_before.jj_commit_id)
-                    .await?;
-            }
-            if !created_untracked.is_empty() {
-                sandbox.remove_workspace_files(&created_untracked).await?;
-            }
-            return Ok(Err(ModelVisibleToolError::OutsideWorkspaceLease {
-                path: violation.to_string(),
-            }));
-        }
-    }
-
-    let exit_ok = exec_out.exit_code == Some(0);
-    let mut rendered = format!(
-        "exit_code={:?} duration_ms={}",
-        exec_out.exit_code, exec_out.duration_ms
-    );
-    if !exec_out.stdout.is_empty() {
-        rendered.push_str("\n[stdout]\n");
-        rendered.push_str(&exec_out.stdout);
-    }
-    if !exec_out.stderr.is_empty() {
-        rendered.push_str("\n[stderr]\n");
-        rendered.push_str(&exec_out.stderr);
-    }
-    let mut footer = format_untracked_new_files_note(&created_untracked);
-    if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
-        footer.push_str(MUTATING_CHECK_POSTURE_NOTE);
-    }
-    let rendered = ObservationBudgeter::budget_with_preserved_footer(
-        &rendered,
-        &footer,
-        MAX_OBSERVATION_BYTES,
-        MAX_SINGLE_READ_LINE_BYTES,
-    );
-
-    Ok(Ok(ExoToolOutcome::Ok {
-        channel: ExoChannel::Bash,
-        rendered_wire_body: rendered,
-        exit_code: exec_out.exit_code,
-        tracked_tree_mutated,
-        tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
-        verification_passed: false,
-        touched_paths,
-    }))
+    let result = portia_sandbox::combinators::exec_bash_at_turn(sandbox, turn_id, req).await?;
+    Ok(attach_channel(result, ExoChannel::Bash))
 }
 
 pub async fn exec_python<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     req: &PythonRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    exec_python_with_reset(sandbox, req, false).await
+    let result = portia_sandbox::combinators::exec_python(sandbox, req).await?;
+    Ok(attach_channel(result, ExoChannel::Python))
 }
 
 pub async fn exec_python_with_reset<P: GuestExecPort>(
@@ -468,127 +113,9 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
     req: &PythonRequest,
     reset_session: bool,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    if sandbox.lease().read_only {
-        return Ok(Err(ModelVisibleToolError::IllegalToolCall {
-            tool: ExoChannel::Python.as_str().to_string(),
-            detail: "workspace lease is read-only".to_string(),
-        }));
-    }
-
-    let digest_before = sandbox.tracked_tree_digest().await?;
-    let untracked_before = sandbox.list_untracked_workspace_files().await?;
-    let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_BASH_TIMEOUT_MS).max(1);
-    let reply = sandbox
-        .exec_active_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest {
-            actor_id: sandbox.active_actor().clone(),
-            cwd: ".".to_string(),
-            source: req.source.clone(),
-            timeout_ms: Some(timeout_ms),
-            reset_session,
-        }))
-        .await?;
-
-    let py_out = match reply {
-        GuestOpReply::PythonDone(out) => out,
-        GuestOpReply::ModelError(err) => return Ok(Err(err)),
-        GuestOpReply::OsError {
-            op,
-            errno,
-            path,
-            message,
-        } => {
-            return Err(HarnessInternalError::GuestOs {
-                op,
-                errno,
-                path,
-                message,
-            });
-        }
-        GuestOpReply::Handshaken { .. }
-        | GuestOpReply::EchoFrame { .. }
-        | GuestOpReply::ReadDone { .. }
-        | GuestOpReply::RgDone { .. }
-        | GuestOpReply::EditDone { .. }
-        | GuestOpReply::CommandDone(_)
-        | GuestOpReply::Vcs(_)
-        | GuestOpReply::Cancelled { .. }
-        | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("python", &reply)),
-    };
-
-    if py_out.timed_out {
-        rollback_timed_out_workspace_and_python(sandbox, &digest_before, &untracked_before).await?;
-        return Ok(Err(ModelVisibleToolError::CommandTimedOut { timeout_ms }));
-    }
-
-    let digest_after = sandbox.tracked_tree_digest().await?;
-    let untracked_after = sandbox.list_untracked_workspace_files().await?;
-    let created_untracked: Vec<WorkspaceRelPath> = untracked_after
-        .into_iter()
-        .filter(|p| !untracked_before.contains(p))
-        .collect();
-    let tracked_tree_mutated = digest_before.diff_sha256 != digest_after.diff_sha256;
-
-    let mut touched_paths = Vec::new();
-    if tracked_tree_mutated {
-        touched_paths = sandbox
-            .changed_paths_between_commits(&digest_before.jj_commit_id, &digest_after.jj_commit_id)
-            .await?;
-    }
-
-    if !matches!(sandbox.lease().owned_paths, OwnedPathSet::Unrestricted) {
-        if let Some(violation) = touched_paths
-            .iter()
-            .chain(created_untracked.iter())
-            .find(|p| !sandbox.lease().owned_paths.permits_write(p))
-            .cloned()
-        {
-            if tracked_tree_mutated {
-                sandbox
-                    .restore_active_workspace_to_commit(&digest_before.jj_commit_id)
-                    .await?;
-            }
-            if !created_untracked.is_empty() {
-                sandbox.remove_workspace_files(&created_untracked).await?;
-            }
-            return Ok(Err(ModelVisibleToolError::OutsideWorkspaceLease {
-                path: violation.to_string(),
-            }));
-        }
-    }
-
-    let exit_ok = py_out.exit_code == Some(0);
-    let mut rendered = format!(
-        "exit_code={:?} duration_ms={}",
-        py_out.exit_code, py_out.duration_ms
-    );
-    if !py_out.stdout.is_empty() {
-        rendered.push_str("\n[stdout]\n");
-        rendered.push_str(&py_out.stdout);
-    }
-    if !py_out.stderr.is_empty() {
-        rendered.push_str("\n[stderr]\n");
-        rendered.push_str(&py_out.stderr);
-    }
-    let mut footer = format_untracked_new_files_note(&created_untracked);
-    if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
-        footer.push_str(MUTATING_CHECK_POSTURE_NOTE);
-    }
-    let rendered = ObservationBudgeter::budget_with_preserved_footer(
-        &rendered,
-        &footer,
-        MAX_OBSERVATION_BYTES,
-        MAX_SINGLE_READ_LINE_BYTES,
-    );
-
-    Ok(Ok(ExoToolOutcome::Ok {
-        channel: ExoChannel::Python,
-        rendered_wire_body: rendered,
-        exit_code: py_out.exit_code,
-        tracked_tree_mutated,
-        tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
-        verification_passed: false,
-        touched_paths,
-    }))
+    let result =
+        portia_sandbox::combinators::exec_python_with_reset(sandbox, req, reset_session).await?;
+    Ok(attach_channel(result, ExoChannel::Python))
 }
 
 pub async fn exec_commit<P: GuestExecPort>(
@@ -596,97 +123,22 @@ pub async fn exec_commit<P: GuestExecPort>(
     turn_id: TurnId,
     req: &CommitRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    if sandbox.lease().read_only {
-        return Ok(Err(ModelVisibleToolError::IllegalToolCall {
-            tool: ExoChannel::Commit.as_str().to_string(),
-            detail: "workspace lease is read-only".to_string(),
-        }));
-    }
-
-    match sandbox
-        .seal_checkpoint(turn_id, &req.message, &req.verify_cmd)
-        .await?
-    {
-        Err(model_err) => Ok(Err(model_err)),
-        Ok(sealed) => {
-            let rendered = ObservationBudgeter::budget_inline_text(
-                &format!(
-                    "sealed checkpoint {} (change_id={}, op_id={}): {}",
-                    sealed.id.turn_id, sealed.id.jj_change_id, sealed.id.jj_op_id, sealed.message
-                ),
-                MAX_OBSERVATION_BYTES,
-                MAX_SINGLE_READ_LINE_BYTES,
-            );
-            Ok(Ok(ExoToolOutcome::Ok {
-                channel: ExoChannel::Commit,
-                rendered_wire_body: rendered,
-                exit_code: None,
-                tracked_tree_mutated: false,
-                tracked_diff_nonempty_vs_base: sealed.tree_digest.non_empty_vs_base,
-                verification_passed: sealed.verifies_current_tree(),
-                touched_paths: Vec::new(),
-            }))
-        }
-    }
+    let result = portia_sandbox::combinators::exec_commit(sandbox, turn_id, req).await?;
+    Ok(attach_channel(result, ExoChannel::Commit))
 }
 
 pub async fn exec_rewind<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     req: &RewindRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    if sandbox.lease().read_only {
-        return Ok(Err(ModelVisibleToolError::IllegalToolCall {
-            tool: ExoChannel::Rewind.as_str().to_string(),
-            detail: "workspace lease is read-only".to_string(),
-        }));
-    }
-
-    let digest_before = sandbox.tracked_tree_digest().await?;
-    match sandbox.rewind_workspace(req.to_turn).await? {
-        Err(model_err) => Ok(Err(model_err)),
-        Ok(restored) => {
-            let actor_id = sandbox.active_actor().clone();
-            let _ = sandbox
-                .exec_active_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest::reset_only(
-                    actor_id, ".",
-                )))
-                .await?;
-            let rendered = ObservationBudgeter::budget_inline_text(
-                &format!(
-                    "rewound workspace to {} (change_id={}, op_id={}); lesson: {}",
-                    restored.id.turn_id,
-                    restored.id.jj_change_id,
-                    restored.id.jj_op_id,
-                    req.lesson
-                ),
-                MAX_OBSERVATION_BYTES,
-                MAX_SINGLE_READ_LINE_BYTES,
-            );
-            Ok(Ok(ExoToolOutcome::Ok {
-                channel: ExoChannel::Rewind,
-                rendered_wire_body: rendered,
-                exit_code: None,
-                tracked_tree_mutated: digest_before.diff_sha256 != restored.tree_digest.diff_sha256,
-                tracked_diff_nonempty_vs_base: restored.tree_digest.non_empty_vs_base,
-                verification_passed: restored.verifies_current_tree(),
-                touched_paths: Vec::new(),
-            }))
-        }
-    }
+    let result = portia_sandbox::combinators::exec_rewind(sandbox, req).await?;
+    Ok(attach_channel(result, ExoChannel::Rewind))
 }
 
 pub async fn exec_respond<P: GuestExecPort>(
     sandbox: &JjSandbox<P>,
     req: &RespondRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    let digest = sandbox.tracked_tree_digest().await?;
-    Ok(Ok(ExoToolOutcome::Ok {
-        channel: ExoChannel::Respond,
-        rendered_wire_body: req.summary.clone(),
-        exit_code: None,
-        tracked_tree_mutated: false,
-        tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
-        verification_passed: sandbox.has_verification_for(&digest),
-        touched_paths: req.changed_paths.clone(),
-    }))
+    let result = portia_sandbox::combinators::workspace_report(sandbox, req).await?;
+    Ok(attach_channel(result, ExoChannel::Respond))
 }

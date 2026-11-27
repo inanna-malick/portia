@@ -6,7 +6,7 @@ use super::{
     resolve_existing_in_workspace_with_repo, resolve_program_in_effective_path,
     split_display_lines, user_fs_io_error_reply,
 };
-use crate::error::ModelVisibleToolError;
+use crate::error::GuestToolError;
 use crate::sandbox::guest_protocol::{ExecOutput, GuestBashRequest, GuestOpReply};
 use crate::types::WorkspaceRelPath;
 use nix::sys::signal::{killpg, Signal};
@@ -334,7 +334,7 @@ pub(super) fn exec_run_command_op(
                 }
                 _ => {
                     return GuestOpReply::ModelError(
-                        ModelVisibleToolError::OutsideWorkspaceLease {
+                        GuestToolError::OutsideWorkspaceLease {
                             path: trimmed.to_string(),
                         },
                     );
@@ -343,7 +343,7 @@ pub(super) fn exec_run_command_op(
         } else {
             let rel = match WorkspaceRelPath::new(trimmed) {
                 Ok(r) => r,
-                Err(e) => return GuestOpReply::ModelError(ModelVisibleToolError::InvalidPath(e)),
+                Err(e) => return GuestOpReply::ModelError(GuestToolError::InvalidPath(e)),
             };
             match resolve_existing_in_workspace_with_repo(ws_canon, primary_repo_canon, &rel) {
                 Ok(p) => p,

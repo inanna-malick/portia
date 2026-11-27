@@ -1165,7 +1165,7 @@ pub async fn resolve_fold_pin_cache<P: GuestExecPort>(
                 }
             }
             GuestOpReply::ModelError(err) => {
-                pin_cache.push((spec, Err(err)));
+                pin_cache.push((spec, Err(err.into())));
             }
             GuestOpReply::OsError {
                 op,

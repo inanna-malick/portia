@@ -4,29 +4,15 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 authors.workspace = true
-description = "Exo coding VM: recursion::MappableFrame tool schemas, prompt-free ExoModeAutomaton coalgebra, RoseTree Context DOM & fold lenses, static-musl portia-exo-guest protocol, and colocated jj sandbox."
-
-[[bin]]
-name = "portia-exo-guest"
-path = "src/bin/portia_exo_guest.rs"
+description = "Exo coding VM: recursion::MappableFrame tool schemas, prompt-free ExoModeAutomaton coalgebra, RoseTree Context DOM & fold lenses, actor scheduling, and a portia-sandbox adapter."
 
 [features]
 default = []
 proptest-support = ["dep:proptest", "portia-core/proptest-support"]
 
 [dependencies]
-bytes.workspace = true
-flate2.workspace = true
-futures.workspace = true
-gix.workspace = true
-globset.workspace = true
-grep-regex.workspace = true
-grep-searcher.workspace = true
+portia-sandbox = { path = "../portia-sandbox" }
 hex.workspace = true
-ignore.workspace = true
-jj-lib.workspace = true
-nix.workspace = true
-pollster.workspace = true
 portia-core = { path = "../portia-core" }
 portia-runtime = { path = "../portia-runtime" }
 proptest = { workspace = true, optional = true }
@@ -35,15 +21,10 @@ safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-similar.workspace = true
-tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokenizers.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
-toml.workspace = true
-walkdir.workspace = true
 
 [dev-dependencies]
 lark-bpe-proptest = { path = "../lark-bpe-proptest" }

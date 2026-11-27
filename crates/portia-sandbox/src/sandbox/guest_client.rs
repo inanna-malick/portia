@@ -7,7 +7,7 @@ use super::guest_protocol::{
     GUEST_PROTOCOL_VERSION,
 };
 use super::guest_wire::{read_guest_frame_async, write_guest_frame_async};
-use crate::error::HarnessInternalError;
+use crate::error::SandboxError;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 /// Bounded `8 KiB` ring buffer isolating guest `stderr` diagnostics from binary `stdout` frames.
 pub const GUEST_STDERR_RING_CAPACITY_BYTES: usize = 8 * 1024;
 
-type ReplySender = oneshot::Sender<Result<GuestOpReply, HarnessInternalError>>;
+type ReplySender = oneshot::Sender<Result<GuestOpReply, SandboxError>>;
 
 #[derive(Debug, Default)]
 struct PendingReplyTable {
@@ -88,7 +88,7 @@ impl Drop for PendingRequestCancelGuard {
 
 /// Host-side client attached to `portia-exo-guest` over persistent length-prefixed stdio (`ADR-09`).
 #[derive(Debug)]
-pub struct ContainerGuestClient {
+pub struct SubprocessGuestClient {
     container_id: String,
     workspace_root: PathBuf,
     next_seq: Arc<AtomicU64>,
@@ -102,24 +102,24 @@ pub struct ContainerGuestClient {
     _child: tokio::sync::Mutex<Child>,
 }
 
-impl ContainerGuestClient {
+impl SubprocessGuestClient {
     async fn from_spawned_child(
         container_id: String,
         workspace_root: PathBuf,
         mut child: Child,
-    ) -> Result<Self, HarnessInternalError> {
+    ) -> Result<Self, SandboxError> {
         let child_stdin = child.stdin.take().ok_or_else(|| {
-            HarnessInternalError::GuestWireFrame {
+            SandboxError::GuestWireFrame {
                 detail: "spawned portia-exo-guest missing piped stdin".to_string(),
             }
         })?;
         let child_stdout = child.stdout.take().ok_or_else(|| {
-            HarnessInternalError::GuestWireFrame {
+            SandboxError::GuestWireFrame {
                 detail: "spawned portia-exo-guest missing piped stdout".to_string(),
             }
         })?;
         let child_stderr = child.stderr.take().ok_or_else(|| {
-            HarnessInternalError::GuestWireFrame {
+            SandboxError::GuestWireFrame {
                 detail: "spawned portia-exo-guest missing piped stderr".to_string(),
             }
         })?;
@@ -181,7 +181,7 @@ impl ContainerGuestClient {
                             std::mem::take(&mut guard.waiters).into_values().collect()
                         };
                         for tx in drained {
-                            let _ = tx.send(Err(HarnessInternalError::GuestWireFrame {
+                            let _ = tx.send(Err(SandboxError::GuestWireFrame {
                                 detail: reason.clone(),
                             }));
                         }
@@ -203,7 +203,7 @@ impl ContainerGuestClient {
                             std::mem::take(&mut guard.waiters).into_values().collect()
                         };
                         for tx in drained {
-                            let _ = tx.send(Err(HarnessInternalError::GuestWireFrame {
+                            let _ = tx.send(Err(SandboxError::GuestWireFrame {
                                 detail: reason.clone(),
                             }));
                         }
@@ -257,7 +257,7 @@ impl ContainerGuestClient {
             } if protocol_version == GUEST_PROTOCOL_VERSION => Ok(client),
             GuestOpReply::Handshaken {
                 protocol_version, ..
-            } => Err(HarnessInternalError::GuestWireFrame {
+            } => Err(SandboxError::GuestWireFrame {
                 detail: format!(
                     "handshake version mismatch: expected {GUEST_PROTOCOL_VERSION}, got {protocol_version}"
                 ),
@@ -272,7 +272,7 @@ impl ContainerGuestClient {
             | GuestOpReply::Cancelled { .. }
             | GuestOpReply::ShuttingDown
             | GuestOpReply::ModelError(_)
-            | GuestOpReply::OsError { .. }) => Err(HarnessInternalError::GuestWireFrame {
+            | GuestOpReply::OsError { .. }) => Err(SandboxError::GuestWireFrame {
                 detail: format!("unexpected handshake reply from portia-exo-guest: {other:?}"),
             }),
         }
@@ -283,7 +283,7 @@ impl ContainerGuestClient {
         container_id: impl Into<String>,
         workspace_root: impl Into<PathBuf>,
         guest_bin_path: &Path,
-    ) -> Result<Self, HarnessInternalError> {
+    ) -> Result<Self, SandboxError> {
         let cid = container_id.into();
         let ws = workspace_root.into();
         let ws_str = ws.display().to_string();
@@ -314,7 +314,7 @@ impl ContainerGuestClient {
     pub async fn spawn_local_guest_process(
         guest_bin_path: &Path,
         workspace_root: impl Into<PathBuf>,
-    ) -> Result<Self, HarnessInternalError> {
+    ) -> Result<Self, SandboxError> {
         let ws = workspace_root.into();
         let ws_str = ws.display().to_string();
 
@@ -352,7 +352,7 @@ impl ContainerGuestClient {
         self.next_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub async fn shutdown(&self) -> Result<(), HarnessInternalError> {
+    pub async fn shutdown(&self) -> Result<(), SandboxError> {
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.exec_guest_op(GuestOp::Shutdown),
@@ -365,7 +365,7 @@ impl ContainerGuestClient {
     }
 }
 
-impl Drop for ContainerGuestClient {
+impl Drop for SubprocessGuestClient {
     fn drop(&mut self) {
         self._reader_task.abort();
         self._stderr_task.abort();
@@ -373,18 +373,18 @@ impl Drop for ContainerGuestClient {
     }
 }
 
-impl GuestExecPort for ContainerGuestClient {
+impl GuestExecPort for SubprocessGuestClient {
     fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
 
-    async fn exec_guest_op(&self, op: GuestOp) -> Result<GuestOpReply, HarnessInternalError> {
+    async fn exec_guest_op(&self, op: GuestOp) -> Result<GuestOpReply, SandboxError> {
         let seq = self.allocate_seq();
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = lock_unpoisoned(&self.pending);
             if let Some(reason) = &guard.closed_reason {
-                return Err(HarnessInternalError::GuestWireFrame {
+                return Err(SandboxError::GuestWireFrame {
                     detail: reason.clone(),
                 });
             }
@@ -410,7 +410,7 @@ impl GuestExecPort for ContainerGuestClient {
             Ok(Err(e)) => return Err(e),
             Err(_) => {
                 let stderr_tail = self.recent_stderr_lossy();
-                return Err(HarnessInternalError::GuestWireFrame {
+                return Err(SandboxError::GuestWireFrame {
                     detail: format!(
                         "portia-exo-guest reply channel dropped for seq {seq}; stderr: {}",
                         stderr_tail.trim()
@@ -426,7 +426,7 @@ impl GuestExecPort for ContainerGuestClient {
             message,
         } = reply
         {
-            return Err(HarnessInternalError::GuestOs {
+            return Err(SandboxError::GuestOs {
                 op,
                 errno,
                 path,

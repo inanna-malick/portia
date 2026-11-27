@@ -1334,7 +1334,7 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
         async fn exec_guest_op(
             &self,
             op: GuestOp,
-        ) -> Result<GuestOpReply, portia_exo::HarnessInternalError> {
+        ) -> Result<GuestOpReply, portia_exo::SandboxError> {
             if matches!(&op, GuestOp::RunCommand { program, .. } if program == "python3") && !self.paused_once.swap(true, Ordering::SeqCst)
             {
                 self.entered_verifier.notify_waiters();
