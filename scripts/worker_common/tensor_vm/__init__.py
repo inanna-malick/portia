@@ -116,10 +116,10 @@ class TorchTensorVm:
         sp = self.regs[:, sp_col]
         self.regs[:, 6], ok = torch.where(m & (sp <= 0), 1, self.regs[:, 6]), m & (sp > 0)
         nsp = torch.where(ok, sp - 1, sp)
-        top, self.regs[:, sp_col] = torch.einsum("bs,bsw->bw", F.one_hot(nsp.clamp(0, STACK_DEPTH - 1), STACK_DEPTH).to(torch.long), self.stack_ram[:, :, lo:hi]), nsp
+        top, self.regs[:, sp_col] = (F.one_hot(nsp.clamp(0, STACK_DEPTH - 1), STACK_DEPTH).to(torch.long).unsqueeze(-1) * self.stack_ram[:, :, lo:hi]).sum(1), nsp
         return torch.where(ok[:, None], top, z_val)
     def _reduce(self, m: torch.Tensor, min_prec: torch.Tensor | int) -> None:
-        top_op = torch.where(self.regs[:, 1] > 0, torch.einsum("bs,bs->b", F.one_hot((self.regs[:, 1] - 1).clamp(0, STACK_DEPTH - 1), STACK_DEPTH).to(torch.long), self.stack_ram[:, :, 11]), 0)
+        top_op = torch.where(self.regs[:, 1] > 0, (F.one_hot((self.regs[:, 1] - 1).clamp(0, STACK_DEPTH - 1), STACK_DEPTH).to(torch.long) * self.stack_ram[:, :, 11]).sum(1), 0)
         prec = self.tbl["alu_op_prec"][top_op.clamp(0, 8)]
         do, z_op, z_v = m & (prec >= min_prec) & (prec > 0) & (self.regs[:, 0] >= 2), torch.zeros((self.B, 1), device=self.dev, dtype=torch.long), torch.cat([torch.ones((self.B, 1), device=self.dev, dtype=torch.long), torch.zeros((self.B, NUM_LIMBS), device=self.dev, dtype=torch.long)], -1)
         op, rhs, lhs = self._pop(do, 1, 11, 12, z_op).squeeze(-1), self._pop(do, 0, 0, 11, z_v), self._pop(do, 0, 0, 11, z_v)
@@ -180,7 +180,7 @@ class TorchTensorVm:
                 self.regs[:, 5], self.regs[:, 3], self.regs[:, 2] = torch.where(ao_ok, 1, self.regs[:, 5]), torch.where(ao_ok, 1, self.regs[:, 3]), torch.where(ao_ok, 1, self.regs[:, 2])
             fin = m & (self.mode == 0) & ((kind == 1) | ((kind >= 6) & (kind <= 12)) | (kind == 14)) & ((self.regs[:, 2] == 2) | (self.regs[:, 2] == 4))
             self.acc, self.regs[:, 3], self.regs[:, 2] = torch.where(fin[:, None], _norm_zero(torch.cat([self.regs[:, 3:4], self.acc[:, 1:]], -1)), self.acc), torch.where(fin, 1, self.regs[:, 3]), torch.where(fin, 5, self.regs[:, 2])
-            top_op = torch.where(self.regs[:, 1] > 0, torch.einsum("bs,bs->b", F.one_hot((self.regs[:, 1] - 1).clamp(0, STACK_DEPTH - 1), STACK_DEPTH).to(torch.long), self.stack_ram[:, :, 11]), 0)
+            top_op = torch.where(self.regs[:, 1] > 0, (F.one_hot((self.regs[:, 1] - 1).clamp(0, STACK_DEPTH - 1), STACK_DEPTH).to(torch.long) * self.stack_ram[:, :, 11]).sum(1), 0)
             ctrl = ((((self.regs[:, 2].clamp(0, 6) * 2 + (self.regs[:, 3] < 0).long()) * 2 + (self.regs[:, 4] > 0).long()) * 2 + (self.regs[:, 5] != 0).long()) * 2) + ((self.regs[:, 8] == 1) & (top_op == 6)).long()
             act = self.tbl["alu_uop_fsm"][ctrl, (kind * 2 + (a0 == 1).long()).clamp(0, 37)]
             self._reset_lanes(m & (act[:, 0] != 0))
@@ -207,7 +207,7 @@ class TorchTensorVm:
             self.regs[:, 5] = torch.where(mlp | mrp, 1, self.regs[:, 5])
             self._push(mlp, 0, 0, 1, a0[:, None], ovf_col=3)
             sp = self.regs[:, 0]
-            top = torch.einsum("bs,bs->b", F.one_hot((sp - 1).clamp(0, STACK_DEPTH - 1), STACK_DEPTH).to(torch.long), self.stack_ram[:, :, 0])
+            top = (F.one_hot((sp - 1).clamp(0, STACK_DEPTH - 1), STACK_DEPTH).to(torch.long) * self.stack_ram[:, :, 0]).sum(1)
             ok_r, ok_e = mrp & (sp > 0) & (top == a0), meq & (self.regs[:, 5] == 1)
             self.regs[:, 3], self.regs[:, 0] = torch.where(mrp & (~ok_r), 1, self.regs[:, 3]), torch.where(ok_r, sp - 1, sp)
             self.emit_queue, q_len, sp_e = torch.where(ok_e[:, None], torch.zeros_like(self.emit_queue), self.emit_queue), torch.zeros_like(self.emit_len), self.regs[:, 0].clone()
