@@ -482,7 +482,7 @@ fn trace_cli_queries_parquet_sqlite_and_jsonl_under_200_tokens() {
     std::fs::create_dir_all(&parquet_dir).expect("mkdir parquet_bundle");
 
     let ws_script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/portia_inkling_stdio_worker.py");
+        .join("../../../scripts/portia_inkling_stdio_worker.py");
     let python_bin = resolve_default_worker_python(Some(&ws_script));
 
     // 1. Materialize real `{anchors.parquet, expert_fires.parquet, attn_spans.parquet}` via pyarrow!

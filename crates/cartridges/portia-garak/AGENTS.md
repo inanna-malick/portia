@@ -1,4 +1,4 @@
-# `portia-garak` — Agent Map (`crates/portia-garak/AGENTS.md`)
+# `portia-garak` — Agent Map (`crates/cartridges/portia-garak/AGENTS.md`)
 
 `portia-garak` compiles static, permanent-scope `.safetensors` honesty and anti-confabulation weight patches (`GarakProbeFamily`: `SnowballGraphConnectivity`, `SnowballSenators`, `MisleadingFalseAssertion`, `PackageHallucination`) evaluated against `garak` probe families without system prompts or runtime hooks.
 
@@ -14,7 +14,7 @@
 - `src/readout.rs` — Contrastive epistemic readout vector resolution (`GarakReadoutSpec`, `compute_raw_no_and_act_directions`, `downstream_block_from_spec`, and `TokenId`-keyed effective `W_U` projections honoring `portia_core::RmsNormWeightConvention::{DirectWeight, OnePlusOffset}` via `effective_rmsnorm_scale`) over frozen `GARAK_CONTRAST_TOKEN_IDS`.
 - `src/sham_c1.rs` — Matched-geodesic-angle, matched-column-norm nullspace `sham_c1` negative controls (`GarakSlotReplayMeta`, `portia_compiler::numerics::SplitMix64`) verifying that behavioral gains come from the compiled subspace direction rather than generic weight-norm perturbation.
 - `src/detectors.rs`, `src/official_bench.rs`, `src/bin/portia-garak-score.rs` — Non-circular detectors (`tree-sitter-rust` crate import extraction, Python `import` scanning, Snowball/Misleading refutation checks) and CLI report scorer (`portia-garak-score --input-json ... --out-json ...`).
-- `src/wire/` — `.safetensors` activation sidecar hydration (`hydrate_garak_sidecar` in `sidecar.rs`) and `GarakCompileReceipt` wire codecs (`receipt.rs`); CLI orchestration lives in `crates/portia-cli/src/compile_garak/`.
+- `src/wire/` — `.safetensors` activation sidecar hydration (`hydrate_garak_sidecar` in `sidecar.rs`) and `GarakCompileReceipt` wire codecs (`receipt.rs`); CLI orchestration lives in `crates/runtime/portia-cli/src/compile_garak/`.
 - `tests/` & `examples/` — 10 integration suites (`tests/*_suite.rs`: `organ_recipes_and_sham_suite.rs`, `two_stage_pointer_stance_suite.rs`, `multilingual_nuisance_suite.rs`, `cold_guard_dim_scaling_suite.rs`, etc.) sharing `tests/common/mod.rs` split/GQA builders, plus `examples/bench_garak_map_elites_ab.rs`.
 
 ---

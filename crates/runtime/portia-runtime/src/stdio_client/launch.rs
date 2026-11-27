@@ -108,7 +108,7 @@ fn candidate_asset_roots() -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(ws) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent) {
+    if let Some(ws) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3) {
         push_unique_root(&mut roots, ws.to_path_buf());
     }
     roots

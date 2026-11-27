@@ -468,7 +468,7 @@ fn direct_weight_vs_one_plus_offset_rmsnorm_threads_readouts_specs_and_shipped_a
 
     // Shipped `artifacts/garak_08b_static_cartridge.json` stays 100% byte-compatible:
     let artifact_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../artifacts/garak_08b_static_cartridge.json");
+        .join("../../../artifacts/garak_08b_static_cartridge.json");
     let raw_manifest = std::fs::read_to_string(&artifact_path).unwrap();
     let manifest = WireCartridgeManifestJson::from_json_str(&raw_manifest).unwrap();
     manifest.verify_schema_integrity().unwrap();

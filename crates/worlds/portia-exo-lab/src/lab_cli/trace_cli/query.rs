@@ -29,7 +29,7 @@ pub fn resolve_trace_queries_script() -> Result<PathBuf, TraceCliError> {
     }
 
     let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../")
+        .join("../../../")
         .join(TRACE_QUERIES_REL_PATH);
     if manifest_candidate.is_file() {
         return Ok(manifest_candidate);

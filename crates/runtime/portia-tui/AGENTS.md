@@ -1,4 +1,4 @@
-# `portia-tui` — Agent Map (`crates/portia-tui/AGENTS.md`)
+# `portia-tui` — Agent Map (`crates/runtime/portia-tui/AGENTS.md`)
 
 `portia-tui` is Portia's terminal UI built on `tokio` + `iocraft 0.9` + `crossterm` + `sqlparser`. It supports split-drawer fullscreen mode (`portia-cli tui`) and `--inline` scrollback mode (`--width` / `--height` / `COLUMNS` / `LINES`), streaming live token generation and pausing cleanly on out-of-context `[MODE: WRITE]` confirmation docks.
 

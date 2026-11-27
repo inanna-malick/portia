@@ -229,8 +229,7 @@ fn checkpoint_provenance_rust_python_byte_framing_parity_and_missing_shard_guard
     assert_eq!(key_json["compute_dtype"], "bfloat16");
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
+        .ancestors().nth(3)
         .expect("workspace root");
     let script_path = repo_root.join("scripts/garak_lab/scoring/eval_lib.py");
     let mock_cli = dir.path().join("mock_portia_cli.sh");

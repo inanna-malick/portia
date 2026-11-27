@@ -1,5 +1,5 @@
 //! Blinded `2B4-Tests` integration & `proptest` acceptance suite for
-//! [`IndependentAuthorRenderer`] (`crates/portia-lab/src/nursery_cmd/category`).
+//! [`IndependentAuthorRenderer`] (`crates/worlds/portia-lab/src/nursery_cmd/category`).
 //!
 //! Authored strictly against `@scaffold` types and semantic contracts (`0` access to `W4A`
 //! `render_primary.rs` or `2B4-Impl`):

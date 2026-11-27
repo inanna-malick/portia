@@ -6,8 +6,7 @@ use portia_core::{Mode, WriteConfirmState};
 fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let alpine_db_path = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
+        .ancestors().nth(3)
         .unwrap()
         .join("examples/alpine_levain.sqlite");
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();
@@ -129,8 +128,7 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
 fn boyd_ooda_coroutine_loop_effects_and_write_confirm_trace_rendering() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let alpine_db_path = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
+        .ancestors().nth(3)
         .unwrap()
         .join("examples/alpine_levain.sqlite");
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();

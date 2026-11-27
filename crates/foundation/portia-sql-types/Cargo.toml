@@ -13,4 +13,4 @@ thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-lark-bpe-proptest = { path = "../lark-bpe-proptest" }
+lark-bpe-proptest.workspace = true

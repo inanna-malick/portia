@@ -396,8 +396,7 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
     // so both Rust pure-mmap `extract-skeleton` / `simulate-skeleton` and Python `lab-capture` /
     // `lab-eval-patch` / `hippocratic-preflight` execute against a real HuggingFace checkpoint!
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
+        .ancestors().nth(3)
         .expect("repo root");
     let scripts_dir = repo_root.join("scripts");
     let py_bin = portia_compiler::model_identity::resolve_default_worker_python(Some(

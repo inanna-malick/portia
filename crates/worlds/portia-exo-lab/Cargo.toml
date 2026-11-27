@@ -10,12 +10,12 @@ clap.workspace = true
 futures.workspace = true
 hex.workspace = true
 jj-lib.workspace = true
-lark-bpe-proptest = { path = "../lark-bpe-proptest" }
-portia-arch = { path = "../portia-arch" }
-portia-compiler = { path = "../portia-compiler" }
-portia-core = { path = "../portia-core" }
-portia-exo = { path = "../portia-exo" }
-portia-runtime = { path = "../portia-runtime" }
+lark-bpe-proptest.workspace = true
+portia-arch.workspace = true
+portia-compiler.workspace = true
+portia-core.workspace = true
+portia-exo.workspace = true
+portia-runtime.workspace = true
 reqwest.workspace = true
 scopeguard.workspace = true
 serde.workspace = true
@@ -33,7 +33,7 @@ uuid.workspace = true
 [dev-dependencies]
 flate2.workspace = true
 half.workspace = true
-portia-lab = { path = "../portia-lab" }
+portia-lab.workspace = true
 proptest.workspace = true
 safetensors.workspace = true
 tar.workspace = true

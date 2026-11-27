@@ -7,13 +7,13 @@ authors.workspace = true
 description = "Resumable EpisodeMachine turn-sequence coroutine and dumb-tensor JSON-stdio worker client for Portia."
 
 [dependencies]
-portia-arch = { path = "../portia-arch" }
+portia-arch.workspace = true
 backon.workspace = true
 bytes.workspace = true
 futures.workspace = true
 hex.workspace = true
 nix.workspace = true
-portia-core = { path = "../portia-core" }
+portia-core.workspace = true
 reqwest.workspace = true
 safetensors.workspace = true
 tempfile.workspace = true
@@ -26,6 +26,6 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-portia-core = { path = "../portia-core", features = ["proptest-support"] }
+portia-core = { workspace = true, features = ["proptest-support"] }
 proptest.workspace = true
 tempfile.workspace = true

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 #[test]
 fn calibration_train_held_out_eval_and_examples_sqlite_lexicons_are_strictly_disjoint() {
-    let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
     let mut fixture_paths: Vec<PathBuf> = std::fs::read_dir(&examples_dir)
         .expect("examples/ directory")
         .filter_map(|entry| {

@@ -12,8 +12,8 @@ clap.workspace = true
 csv.workspace = true
 faer.workspace = true
 half.workspace = true
-portia-core = { path = "../portia-core" }
-portia-compiler = { path = "../portia-compiler" }
+portia-core.workspace = true
+portia-compiler.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

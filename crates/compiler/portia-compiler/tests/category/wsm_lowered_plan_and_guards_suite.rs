@@ -434,7 +434,7 @@ fn export_spec_to_pure_sidecar(
 
 #[test]
 fn shipped_v3_unified_base_cartridges_verify_integrity_and_empty_runtime_grammars() {
-    let artifacts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts");
+    let artifacts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts");
     let shipped = [
         ("portia_v3_unified_cartridge_08b_base.json", "Qwen/Qwen3.5-0.8B-Base"),
         ("portia_v3_unified_cartridge_2b_base.json", "Qwen/Qwen3.5-2B-Base"),

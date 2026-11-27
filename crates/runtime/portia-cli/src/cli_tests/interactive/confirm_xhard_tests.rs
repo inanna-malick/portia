@@ -6,7 +6,7 @@ use std::path::Path;
 #[test]
 fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() {
     let src_db_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/xhard_orbital_20tables.sqlite");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/xhard_orbital_20tables.sqlite");
     assert!(
         src_db_path.is_file(),
         "missing 20-table XHARD Boss-Floor DB at {:?}",

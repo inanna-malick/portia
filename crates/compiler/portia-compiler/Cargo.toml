@@ -7,13 +7,13 @@ authors.workspace = true
 description = "Portia Pointer-ISA & Subspace Weight Compiler (faer SIMD/Rayon + Clarabel + GQA ASID + AlphaEdit+ + Concolic MAP-Elites)"
 
 [dependencies]
-portia-compiler-inkling = { path = "../portia-compiler-inkling" }
-portia-numerics = { path = "../portia-numerics" }
+portia-compiler-inkling.workspace = true
+portia-numerics.workspace = true
 
-portia-arch = { path = "../portia-arch" }
-portia-tensor-vm = { path = "../portia-tensor-vm" }
-portia-core = { path = "../portia-core" }
-safetensors-surgeon = { path = "../safetensors-surgeon" }
+portia-arch.workspace = true
+portia-tensor-vm.workspace = true
+portia-core.workspace = true
+safetensors-surgeon.workspace = true
 anyhow.workspace = true
 clarabel.workspace = true
 faer.workspace = true

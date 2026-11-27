@@ -163,7 +163,7 @@ handle.remove()
 json.dump({"hidden_dim": len(conts[0]["x"]), "prompt_count": len(cfg["prompts"]), "by_id": by_id, "continuations": conts}, open(cfg["out_path"], "w"))
 "#;
     std::fs::write(py_path, py_code)?;
-    let ws_venv = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.venv/bin/python");
+    let ws_venv = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.venv/bin/python");
     let py_bin = std::env::var("PORTIA_BENCH_PYTHON")
         .or_else(|_| std::env::var("PORTIA_PYTHON"))
         .unwrap_or_else(|_| {

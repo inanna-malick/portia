@@ -5,10 +5,10 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
-portia-core = { path = "../portia-core" }
-portia-runtime = { path = "../portia-runtime" }
-portia-sql = { path = "../portia-sql", default-features = false }
-portia-rpc = { path = "../portia-rpc" }
+portia-core.workspace = true
+portia-runtime.workspace = true
+portia-sql = { workspace = true, default-features = false }
+portia-rpc.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -508,7 +508,7 @@ mod tests {
 
         // Shipped v3 0.8B manifest round-trips byte-identically across both type aliases.
         let shipped_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../artifacts/portia_v3_unified_cartridge_08b_base.json");
+            .join("../../../artifacts/portia_v3_unified_cartridge_08b_base.json");
         let raw = std::fs::read_to_string(&shipped_path).expect("read shipped 08b manifest");
         let parsed_l = WireCartridgeManifestJson::from_json_str(&raw).expect("parse layer 08b");
         let parsed_s = WireSiteCartridgeManifestJson::from_json_str(&raw).expect("parse site 08b");

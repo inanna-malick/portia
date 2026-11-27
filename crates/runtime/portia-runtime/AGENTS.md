@@ -1,6 +1,6 @@
-# `portia-runtime` — Agent Map (`crates/portia-runtime/AGENTS.md`)
+# `portia-runtime` — Agent Map (`crates/runtime/portia-runtime/AGENTS.md`)
 
-`portia-runtime` drives multi-turn episodes across `P: WireProtocol` (`QwenChatMlProtocol` and `InklingExoIsaProtocol`), separating pure indexed-continuation episode coalgebras (`EpisodeStep<P, Obs, EnvState>`, `ADR-05`) from synchronous stdio, asynchronous `tokio`, and `< 2 ms` CPU `EpisodeReplayTape` drivers (`ADR-11`). See [`../../docs/EXO_ARCHITECTURE_DECISIONS.md`](../../docs/EXO_ARCHITECTURE_DECISIONS.md).
+`portia-runtime` drives multi-turn episodes across `P: WireProtocol` (`QwenChatMlProtocol` and `InklingExoIsaProtocol`), separating pure indexed-continuation episode coalgebras (`EpisodeStep<P, Obs, EnvState>`, `ADR-05`) from synchronous stdio, asynchronous `tokio`, and `< 2 ms` CPU `EpisodeReplayTape` drivers (`ADR-11`). See [`../../../docs/EXO_ARCHITECTURE_DECISIONS.md`](../../../docs/EXO_ARCHITECTURE_DECISIONS.md).
 
 ---
 

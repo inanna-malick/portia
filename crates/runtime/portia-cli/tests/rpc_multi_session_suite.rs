@@ -127,9 +127,7 @@ struct LiveMultiRpcClient {
 impl LiveMultiRpcClient {
     fn spawn(worker_script: &Path, pid_log: &Path) -> Self {
         let cart_08b = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
+            .ancestors().nth(3)
             .unwrap()
             .join("artifacts/portia_v3_unified_cartridge_08b_base.json");
         let worker_cmd = format!("python3 -u {} {}", worker_script.display(), cart_08b.display());

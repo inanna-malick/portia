@@ -8,8 +8,8 @@ description = "Checkpoint identity, provenance and cartridge architecture metada
 
 [dependencies]
 tokenizers.workspace = true
-portia-core = { path = "../portia-core" }
-safetensors-surgeon = { path = "../safetensors-surgeon" }
+portia-core.workspace = true
+safetensors-surgeon.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

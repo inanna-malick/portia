@@ -11,11 +11,11 @@ default = []
 proptest-support = ["dep:proptest", "portia-core/proptest-support"]
 
 [dependencies]
-portia-arch = { path = "../portia-arch" }
-portia-sandbox = { path = "../portia-sandbox" }
+portia-arch.workspace = true
+portia-sandbox.workspace = true
 hex.workspace = true
-portia-core = { path = "../portia-core" }
-portia-runtime = { path = "../portia-runtime" }
+portia-core.workspace = true
+portia-runtime.workspace = true
 proptest = { workspace = true, optional = true }
 recursion.workspace = true
 safetensors.workspace = true
@@ -28,6 +28,6 @@ tokenizers.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-lark-bpe-proptest = { path = "../lark-bpe-proptest" }
-portia-core = { path = "../portia-core", features = ["proptest-support"] }
+lark-bpe-proptest.workspace = true
+portia-core = { workspace = true, features = ["proptest-support"] }
 proptest.workspace = true

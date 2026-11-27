@@ -9,16 +9,16 @@ anyhow.workspace = true
 clap.workspace = true
 futures.workspace = true
 half.workspace = true
-lark-bpe-proptest = { path = "../lark-bpe-proptest" }
-portia-compiler = { path = "../portia-compiler" }
-portia-core = { path = "../portia-core" }
-portia-exo = { path = "../portia-exo" }
-portia-exo-lab = { path = "../portia-exo-lab" }
-portia-nursery = { path = "../portia-nursery" }
-portia-runtime = { path = "../portia-runtime" }
-portia-rust-ast = { path = "../portia-rust-ast" }
-portia-sql = { path = "../portia-sql" }
-portia-wsm = { path = "../portia-wsm" }
+lark-bpe-proptest.workspace = true
+portia-compiler.workspace = true
+portia-core.workspace = true
+portia-exo.workspace = true
+portia-exo-lab.workspace = true
+portia-nursery.workspace = true
+portia-runtime.workspace = true
+portia-rust-ast.workspace = true
+portia-sql = { workspace = true, features = ["default"] }
+portia-wsm.workspace = true
 proptest.workspace = true
 reqwest.workspace = true
 serde.workspace = true

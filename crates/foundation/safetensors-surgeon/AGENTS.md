@@ -1,4 +1,4 @@
-# `safetensors-surgeon` — Agent Map (`crates/safetensors-surgeon/AGENTS.md`)
+# `safetensors-surgeon` — Agent Map (`crates/foundation/safetensors-surgeon/AGENTS.md`)
 
 `safetensors-surgeon` is a standalone, bounded-memory Rust library (`#![deny(unsafe_op_in_unsafe_fn)]`, `#![warn(clippy::undocumented_unsafe_blocks)]`) for reading, widening (`2D` `Qwen3.5` SwiGLU slots and `3D` `Inkling-2-Mini` `MXFP8` / `NVFP4` / `BF16` MoE experts), furnishing native dormant MoE alcoves in-place with zero parameter widening (`tensor_byte_delta == 0`), replacing Modula-projected untied vocabulary rows ($S^{d-1}(\sqrt{d}) \times S^{d-1}(1.0)$), and rewriting special-token tokenizers on single-file (`model.safetensors`) or sharded (`model.safetensors.index.json`) HuggingFace `.safetensors` checkpoints without PyTorch.
 
@@ -8,18 +8,7 @@
 
 - **Declarative Patch Plans & Streaming Tensor Edits:**
   - `CheckpointPatchPlan` (`insert_edit` fails closed with `SurgeonError::DuplicateTensorTarget` on duplicate tensor names), `OutputStrategy` (`CopyUnmodifiedShards`, `HardlinkUnmodifiedShards`), `ConfigIntermediateSizeUpdate`, and `ConfigNumExpertsUpdate`.
-  - `TensorEdit`:
-    - `AddDense2D` (`[R, C] -> [R, C]` shape-preserving float delta)
-    - `AddProjectedDense2D { rows, cols, source: DenseDeltaSource2D, protected_input_basis_rows, q_rank }` (`[R, C] -> [R, C]` streaming right-orthogonal subspace-projected additive delta `Delta = Delta_raw - (Delta_raw Q) Q^T` supporting `MaterializedRowMajor` and `O((R + C) * rank)` `LowRankFactors`, paired with `project_dense_delta_right_orthogonal_f64` and `compute_post_quant_input_subspace_leak_frob`)
-    - `ReplaceRows2D { rows_by_index: BTreeMap<usize, Vec<f32>> }` (`[R, C] -> [R, C]` streaming sparse row replacement over `BF16` / `F16` / `F32`, preserving untouched rows verbatim from the `8 MiB` mmap window)
-    - `ReplaceCols2D { cols_by_index: BTreeMap<usize, Vec<f32>> }` (`[R, C] -> [R, C]` streaming sparse column replacement over `BF16` / `F16` / `F32`, preserving untouched column spans per row verbatim from the `8 MiB` mmap window)
-    - `ReplaceMatrix2D { rows, cols, data_bytes }` (`[R, C] -> [R, C]` raw-byte 2D replacement over `BF16`, `F16`, `F32`, `F8_E4M3`, and `U8` for `HfSplit` 2D per-expert weights and `MXFP8` scales)
-    - `ReplaceVec1D { values_by_index: BTreeMap<usize, f32> }` (`[N] -> [N]` streaming sparse 1D element replacement for post-sigmoid `router_bias` / `amax`)
-    - `ReplaceExperts3D { slices_by_index: BTreeMap<usize, Vec<u8>> }` (`[E, D1, D2] -> [E, D1, D2]` zero-widening sparse 3D expert slice replacement over `BF16`, `F16`, `F32`, `F8_E4M3`, and `U8`)
-    - `AppendRows2D { fill: RowFill }` (`[R, C] -> [R + K, C]`)
-    - `AppendCols2D { fill: ColFill }` (`[R, C] -> [R, C + K]`)
-    - `AppendVec1D { fill: RowFill }` (`[N] -> [N + K]` 1D vector widening for post-sigmoid router biases and per-expert `amax` / `global_scale`)
-    - `AppendExperts3D { fill: RawSliceFill }` (`[E, D1, D2] -> [E + K, D1, D2]` axis-0 expert widening over `BF16`, `F16`, `F32`, `F8_E4M3`, and `U8`, with zero-allocation `RawSliceFill::Zeros` and `RawSliceFill::RepeatedByte` variants)
+  - `TensorEdit` supports dense or projected updates (including low-rank factors), sparse row/column/vector/expert replacements, raw matrix replacement, and zero/deterministic widening. See `tensor::validate` and `tensor::write` for edit-specific shape and dtype constraints.
 - **2D SwiGLU MLP Widening & Native Slot Replacement (`MlpWidenPlan`, `NativeMlpSlotReplacePlan`):**
   - `MlpWidenPlan` (including `MlpWidenPlan::zero_widen_identity` for `+64` / `+128` uniform zero-padded controls), `LayerMlpAppendSpec`, and `MlpWideningScope` (`UniformAllLayers` vs. `TargetLayersOnly`), lowered via `MlpWidenPlan::into_patch_plan()` (`src/plan.rs`).
   - `NativeMlpSlotReplacePlan` and `LayerNativeMlpReplaceSpec` (`tensor_byte_delta == 0` paired `gate_proj`/`up_proj` `ReplaceRows2D` + `down_proj` `ReplaceCols2D`), lowered via `NativeMlpSlotReplacePlan::into_patch_plan()` (`src/plan.rs`).

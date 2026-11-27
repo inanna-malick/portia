@@ -576,8 +576,7 @@ fn three_act_220n_archive_verifies_shipped_2b_and_4b_cartridge_sha256_and_verdic
     use std::path::Path;
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
+        .ancestors().nth(3)
         .expect("workspace root");
     let manifest_path = repo_root.join("docs/eval_data/three_act_220n/manifest_and_per_node_verdicts.json");
     let raw = std::fs::read_to_string(&manifest_path).expect("read three_act_220n manifest");

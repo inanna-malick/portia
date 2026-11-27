@@ -163,7 +163,7 @@ pub(crate) fn assert_bank_distribution(
             .sum::<usize>(),
         220
     );
-    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
     let mut inventories = vec![WorldIdentifierInventory::from_sqlite_directory(&examples).unwrap()];
     for (bank, partition) in [
         (eval, WorldPartition::HeldOutEval),
@@ -268,7 +268,7 @@ pub(crate) fn assert_bank_distribution(
 #[test]
 #[ignore = "run after both published Luna banks have been regenerated"]
 fn published_luna_bank_distribution_and_calibration_wire() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/nursery_bank");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/nursery_bank");
     let load = |name| load_scenario_bank_json(&root.join(name)).unwrap();
     let eval = load("eval_three_act_220n.json");
     let cal = load("calibration_v2_24w.json");

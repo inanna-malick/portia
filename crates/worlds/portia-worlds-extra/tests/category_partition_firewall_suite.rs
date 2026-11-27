@@ -63,7 +63,7 @@ fn three_way_partition_lexicons_are_pairwise_disjoint_and_disjoint_from_examples
     );
 
     // Also verify zero collision with `examples/*.sqlite` file stems.
-    let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
     if let Ok(entries) = std::fs::read_dir(examples_dir) {
         for entry in entries.flatten() {
             if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {

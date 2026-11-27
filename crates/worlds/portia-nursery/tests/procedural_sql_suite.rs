@@ -326,7 +326,7 @@ fn query_sqlite_cells(conn: &SqlxMultiDbBackend, sql: &str) -> anyhow::Result<Ve
 
 fn load_examples_sqlite_inventory() -> WorldIdentifierInventory {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let examples_dir = manifest_dir.join("../../examples");
+    let examples_dir = manifest_dir.join("../../../examples");
     let sqlite_files = std::fs::read_dir(&examples_dir).unwrap().filter_map(Result::ok)
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sqlite")).count();
     assert!(sqlite_files >= 6, "expected six or more SQLite examples");

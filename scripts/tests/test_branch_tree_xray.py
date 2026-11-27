@@ -280,7 +280,7 @@ class TestBranchTreeXray(unittest.TestCase):
         for tid, expected_str in expected_bpe_table.items():
             self.assertEqual(tok.decode([tid]), expected_str, f"Token {tid} drifted from {expected_str!r}")
 
-        recipes = sorted((SCRIPTS_DIR.parent / "crates/portia-sql/src/recipes").glob("*.rs"))
+        recipes = sorted((SCRIPTS_DIR.parent / "crates/cartridges/portia-sql/src/recipes").glob("*.rs"))
         self.assertTrue(recipes, "no SQL recipe sources found")
         for recipe in recipes:
             source = recipe.read_text(encoding="utf-8")

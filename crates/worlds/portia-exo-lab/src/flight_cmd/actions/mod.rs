@@ -77,7 +77,7 @@ fn clamp_card_tokens(text: String, budget: usize) -> String {
 fn locate_workbench_script() -> Result<PathBuf, GymError> {
     let rel = "scripts/portia_mech_interp_workbench.py";
     let cand = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../")
+        .join("../../../")
         .join(rel);
     if cand.is_file() {
         return Ok(cand);

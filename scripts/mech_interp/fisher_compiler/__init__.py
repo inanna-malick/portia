@@ -3,7 +3,7 @@
 consuming Rust `portia_sql::recipes::LoweredSqlCircuitPlan` + Multi-Layer `.safetensors` Bundles.
 
 Architecture (`Path B` Frontend/Backend Split):
-  - **Rust (`crates/portia-sql/src/recipes/`):** Owns `100%` of the declarative
+  - **Rust (`crates/cartridges/portia-sql/src/recipes/`):** Owns `100%` of the declarative
     `ir::Circuit` DSL (`SharedEpistemicCore + ModelScaleTier` across `Sub1B`, `Mid2B`, `Mid4B`,
     `Large9BPlus`), causal stage verification (`circuit.capture_plan()`), and emits
     `LoweredSqlCircuitPlan` JSON (`--oracle-capture-out` or `portia-cli compile --emit-circuit-plan`).

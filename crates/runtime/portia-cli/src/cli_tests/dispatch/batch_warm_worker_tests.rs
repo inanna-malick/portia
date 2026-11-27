@@ -115,9 +115,7 @@ with open(rpc_path, "a") as rf:
     std::fs::write(&tasks_jsonl, format!("{task1}\n{task2}\n{task3}\n")).unwrap();
 
     let cart_2b = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
+        .ancestors().nth(3)
         .unwrap()
         .join("artifacts/portia_v3_unified_cartridge_2b_base.json");
     let worker_cmd_str = format!(

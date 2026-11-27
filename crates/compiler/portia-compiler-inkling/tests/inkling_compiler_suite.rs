@@ -181,7 +181,7 @@ fn inkling_model_identity_config_provenance_and_v3_wire_backcompat() {
     let compat_key = compute_snapshot_compatibility_key(tmp.path(), None, ComputeDtype::Bfloat16, None).unwrap();
     assert_eq!(serde_json::to_value(&compat_key).unwrap()["canonical_model_family"], INKLING_2_MINI_MODEL_ID);
 
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).unwrap();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
     let v3_path = repo_root.join("artifacts/portia_v3_unified_cartridge_08b_base.json");
     if v3_path.is_file() {
         let parsed = WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&v3_path).unwrap()).unwrap();

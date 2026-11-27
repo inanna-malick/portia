@@ -210,8 +210,7 @@ fn inkling_2_mini_3pass_48_step_bijection_and_cache_routing_invariants() {
 fn shipped_v3_cartridge_manifests_round_trip_byte_exact_and_reject_malformed_keys() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
+        .ancestors().nth(3)
         .expect("workspace root");
 
     for filename in [

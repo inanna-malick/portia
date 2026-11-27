@@ -1,4 +1,4 @@
-# `portia-cli` — Agent Map (`crates/portia-cli/AGENTS.md`)
+# `portia-cli` — Agent Map (`crates/runtime/portia-cli/AGENTS.md`)
 
 `portia-cli` is the user-facing command-line binary wrapping `portia-sql`, `portia-runtime`, `portia-rpc`, `portia-tui` (optional default `tui` feature), `portia-compiler`, and `portia-garak`. **`portia-nursery` and `portia-lab` are intentionally NOT dependencies of `portia-cli`**, keeping the production binary lean.
 
@@ -24,7 +24,7 @@
 
 ## Trunk-Grafting Guidance & Invariants
 
-- **Propagating a New Runtime Flag Requires 4 Sites:** `WorkerRuntimeArgs` (`src/cli_commands/mod.rs`) -> `session_init.rs` & `batch_cmd.rs` -> `portia-rpc`'s `DaemonSpawnConfig` (`crates/portia-rpc/src/transport/client.rs`) & `RpcServerCliArgs` / `OpenSessionArgs` (`crates/portia-rpc/src/types.rs`, which uses `#[serde(deny_unknown_fields)]`) -> `session_cmd.rs` (`session open`).
+- **Propagating a New Runtime Flag Requires 4 Sites:** `WorkerRuntimeArgs` (`src/cli_commands/mod.rs`) -> `session_init.rs` & `batch_cmd.rs` -> `portia-rpc`'s `DaemonSpawnConfig` (`crates/runtime/portia-rpc/src/transport/client.rs`) & `RpcServerCliArgs` / `OpenSessionArgs` (`crates/runtime/portia-rpc/src/types.rs`, which uses `#[serde(deny_unknown_fields)]`) -> `session_cmd.rs` (`session open`).
 - **`SessionWritePolicy` (`--yolo` vs. `--read-only`) Safety Gate:** Enforced both at the `clap` layer (`conflicts_with = "read_only"` in `mod.rs`) and fail-closed via `SessionWritePolicy::try_from_dto_flags` across `WorkerRuntimeArgs::parse_write_policy`, `BatchTaskSpec::{validate_write_policy, resolve_write_policy}` (`batch_cmd.rs`), and `session_cmd.rs` (`session open`).
 - **Headless `--no-default-features` Target:** Cloud GPU pods build `portia-cli` without `portia-tui`. Keep `#[cfg(feature = "tui")]` gates and `MISSING_TUI_FEATURE_MSG` (`run_cmd.rs:15`) intact, and always check `--no-default-features` alongside default tests.
 

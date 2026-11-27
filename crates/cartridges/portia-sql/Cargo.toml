@@ -13,10 +13,10 @@ name = "v2_pointer_asid_suite"
 required-features = ["compiler-bridge"]
 
 [dependencies]
-portia-sql-types = { path = "../portia-sql-types" }
-portia-core = { path = "../portia-core" }
-portia-compiler = { path = "../portia-compiler", optional = true }
-portia-runtime = { path = "../portia-runtime" }
+portia-sql-types.workspace = true
+portia-core.workspace = true
+portia-compiler = { workspace = true, optional = true }
+portia-runtime.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -38,4 +38,4 @@ recursion.workspace = true
 [dev-dependencies]
 half.workspace = true
 safetensors.workspace = true
-lark-bpe-proptest = { path = "../lark-bpe-proptest" }
+lark-bpe-proptest.workspace = true

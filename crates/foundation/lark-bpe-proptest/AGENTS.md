@@ -1,4 +1,4 @@
-# `lark-bpe-proptest` — Agent Map (`crates/lark-bpe-proptest/AGENTS.md`)
+# `lark-bpe-proptest` — Agent Map (`crates/foundation/lark-bpe-proptest/AGENTS.md`)
 
 `lark-bpe-proptest` is a `#![forbid(unsafe_code)]` `llguidance` + `toktrie` grammar verification and BPE token-partition fuzzing library. It is used as a `dev-dependency` across `portia-core`, `portia-sql`, and `portia-nursery` whenever verifying that `.lark`, `JsonSchema`, or `Regex` grammars hold across arbitrary straddled BPE token splits within strict per-step latency bounds.
 
@@ -11,7 +11,7 @@
 - `src/strategies.rs` (`pub mod strategies`) — `proptest` token-partition DP generator (`arbitrary_token_partition` over `is_ordinary_payload_token`; unreachable byte-fallback coverage fails generation via `Unpartitionable` rather than emitting partial splits).
 - `src/tokenizer.rs` (private) — `TokenizerHarness` over `toktrie::TokEnv` (HuggingFace `tokenizer.json` loader disabling padding/truncation, replacing Inkling `tml_v0` `<|unused|>` `199_998` / `<|endoftext|>` `199_999` with NUL-guarded synthetic special placeholders `"\x00__llg_unused_199998__\x00"` & `"\x00__llg_eos__\x00"` while stripping `id > 199_999` so literal `"<|endoftext|>"` in files tokenizes strictly `< 199_998` with `eos == 199_999`, and resolving max-ID special EOS tokens, plus zero-disk `synthetic_byte_bpe`), `is_eos_token` / `is_ordinary_payload_token`, and `catch_unwind` panic containment around `toktrie`.
 - `src/verifier.rs` (private) — Single stepping trunk `trace(tokens, canonical, duration)` with injected timing (`verify_batch_suite_with_timer`), `catch_unwind` + `healthy()` matcher checks, out-of-vocab token masking (never panicking), and terminal-unconsumed EOS handling (`ended` flag).
-- `src/tests.rs`, `src/properties.rs` (`#[cfg(test)]`) — Unit and `proptest` suites (pinned `128`-case config) exercising `.lark`, `JsonSchema`, `Regex`, Unicode UTF-8 byte splits, and straddled BPE token partitions. *(Note: the production `grammars/portable_sql_*.lark` and `PlanBody` grammars are tested in `crates/portia-sql/` and `crates/portia-core/` using this crate.)*
+- `src/tests.rs`, `src/properties.rs` (`#[cfg(test)]`) — Unit and `proptest` suites (pinned `128`-case config) exercising `.lark`, `JsonSchema`, `Regex`, Unicode UTF-8 byte splits, and straddled BPE token partitions. *(Note: the production `grammars/portable_sql_*.lark` and `PlanBody` grammars are tested in `crates/cartridges/portia-sql/` and `crates/foundation/portia-core/` using this crate.)*
 
 ---
 

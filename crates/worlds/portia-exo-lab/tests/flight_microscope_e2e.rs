@@ -1304,7 +1304,7 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     // Verify `bundle_io.validate_unified_bundle`, 48-visit geometry + `k_div_pre_cursor`/`k_div`
     // cursor alignment (`B2`), AND honest `h0_pass == None` on local flight/siblings (`B3`) via Python:
     let py_bin = portia_compiler::model_identity::resolve_default_worker_python(None);
-    let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
     let py_check = r#"
 import sys
 from pathlib import Path
@@ -1873,7 +1873,7 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
     // Verify in Python `bundle_io.validate_unified_bundle` + Arrow schema identity + `query_anchor_tensors`,
     // AND emit `py_bdir` via Python `bundle_io.write_unified_bundle` for part (b):
     let py_bin = portia_compiler::model_identity::resolve_default_worker_python(None);
-    let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
     let py_interop_script = r#"
 import sys
 from pathlib import Path

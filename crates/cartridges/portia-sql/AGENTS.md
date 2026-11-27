@@ -1,4 +1,4 @@
-# `portia-sql` — Agent Map (`crates/portia-sql/AGENTS.md`)
+# `portia-sql` — Agent Map (`crates/cartridges/portia-sql/AGENTS.md`)
 
 `portia-sql` implements Portia's 3-dialect (`SQLite`, `PostgreSQL`, `MySQL`) relational database backend, single-pass `sqlparser` binder, progressive schema-discovery grammar cartridge (`EpistemicSqlGrammarCartridge`), programmatic ANSI SQL `.lark` assembler, and `LiveSqlSessionDriver`.
 

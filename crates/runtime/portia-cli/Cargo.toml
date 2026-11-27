@@ -9,14 +9,14 @@ default = ["tui"]
 tui = ["dep:portia-tui"]
 
 [dependencies]
-portia-core = { path = "../portia-core" }
-portia-compiler = { path = "../portia-compiler" }
-portia-garak = { path = "../portia-garak" }
-portia-runtime = { path = "../portia-runtime" }
-portia-sql = { path = "../portia-sql" }
-portia-rpc = { path = "../portia-rpc" }
-portia-tui = { path = "../portia-tui", optional = true }
-safetensors-surgeon = { path = "../safetensors-surgeon" }
+portia-core.workspace = true
+portia-compiler.workspace = true
+portia-garak.workspace = true
+portia-runtime.workspace = true
+portia-sql = { workspace = true, features = ["default"] }
+portia-rpc.workspace = true
+portia-tui = { workspace = true, optional = true }
+safetensors-surgeon.workspace = true
 anyhow.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true

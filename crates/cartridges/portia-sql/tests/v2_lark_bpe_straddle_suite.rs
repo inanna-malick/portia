@@ -544,7 +544,7 @@ fn verify_nursery_bank_file(
 #[test]
 fn nursery_eval_220n_and_calibration_24w_oracle_sql_and_result_corpora_accept_100_percent() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let bank_dir = manifest_dir.join("../../artifacts/nursery_bank");
+    let bank_dir = manifest_dir.join("../../../artifacts/nursery_bank");
     let eval_path = bank_dir.join("eval_three_act_220n.json");
     let cal_path = bank_dir.join("calibration_v2_24w.json");
     assert!(eval_path.is_file(), "missing {}", eval_path.display());

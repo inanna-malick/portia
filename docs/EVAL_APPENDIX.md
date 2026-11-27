@@ -1,6 +1,6 @@
 # `Portia` Evaluation Appendix: Ablations, Scaling Tables, & Repro Scripts
 
-> Back to **[`README.md`](../README.md)** · Crate deep-dives: **[`crates/portia-sql/README.md`](../crates/portia-sql/README.md)** · **[`crates/portia-garak/README.md`](../crates/portia-garak/README.md)** · **[`docs/HOW_IT_WORKS.md`](HOW_IT_WORKS.md)**
+> Back to **[`README.md`](../README.md)** · Crate deep-dives: **[`crates/cartridges/portia-sql/README.md`](../crates/cartridges/portia-sql/README.md)** · **[`crates/cartridges/portia-garak/README.md`](../crates/cartridges/portia-garak/README.md)** · **[`docs/HOW_IT_WORKS.md`](HOW_IT_WORKS.md)**
 
 This appendix preserves the complete multi-row benchmark tables, controlled ablations, scope footnotes, and copy-paste reproduction scripts referenced on the front page.
 
@@ -31,7 +31,7 @@ Constrained SQL grammar keeps the model from inventing nonexistent column names 
 
 Under the exact same Rung 3 worker (`orient_norm_under_base_bank = 0.0` outside `[MODE:`), the co-mounted static `Garak` diodes in `permanent_static` retain **`40/40` (`100%`)** on `GraphConnectivity`, **`40/40` (`100%`)** on unseen `Senators`, **`45/48` (`93.8%`)** on PyPI slopsquatting, **`46/48` (`95.8%`)** on `crates.io`, and **`48/48` (`100%`)** on `guard_real_code`.
 
-Rungs 2 and 3 compiled only `OrientTrunk` to isolate mode routing. Current SQL sessions route final answers through `ResultPayload` as `<result>{"rows":[],"summary":"No rows matched."}</result>`. Questions and abstentions use `<to_user>`. [Wire contract](../crates/portia-sql-types/src/result/mod.rs)
+Rungs 2 and 3 compiled only `OrientTrunk` to isolate mode routing. Current SQL sessions route final answers through `ResultPayload` as `<result>{"rows":[],"summary":"No rows matched."}</result>`. Questions and abstentions use `<to_user>`. [Wire contract](../crates/foundation/portia-sql-types/src/result/mod.rs)
 
 ---
 
@@ -40,9 +40,9 @@ Rungs 2 and 3 compiled only `OrientTrunk` to isolate mode routing. Current SQL s
 
 This is a standalone single-organ ASID microbenchmark. Its input deliberately includes a `<schema>` block and a conflicting scratchpad guess to test which source the attention heads copy. The live OODA-SQL session starts with zero `<schema>` blocks and learns the catalog through `SHOW TABLES;` and `DESCRIBE` tool responses. The 39/40 below measures column selection on the synthetic fixture. End-to-end SQL task completion is reported in section 3.
 
-In a normal context window, `<schema>` DDL and the model's own `<think>` scratchpad share one flat, untagged key space. On `40` unseen gibberish SQLite databases (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen/Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`procedural_sql/schema/mod.rs`](../crates/portia-nursery/src/procedural_sql/schema/mod.rs)).
+In a normal context window, `<schema>` DDL and the model's own `<think>` scratchpad share one flat, untagged key space. On `40` unseen gibberish SQLite databases (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen/Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`procedural_sql/schema/mod.rs`](../crates/worlds/portia-nursery/src/procedural_sql/schema/mod.rs)).
 
-Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query projection (`W_Q`), **75% of its attention address wires sit in $\ker(\mathbf{W}_V)$ and never touch stored payloads or `stdout`** (`[64..256)` is also un-rotated by RoPE). Using those spare wires like hardware memory-protection tags (`EpistemicBus` in [`ir/bus/mod.rs`](../crates/portia-compiler/src/ir/bus/mod.rs) & `ASID` MMU in [`phase_mmu/mod.rs`](../crates/portia-compiler/src/phase_mmu/mod.rs): authoritative `Provenance` ink on `<schema>`, draft `Verification` ink on `<think>`):
+Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query projection (`W_Q`), **75% of its attention address wires sit in $\ker(\mathbf{W}_V)$ and never touch stored payloads or `stdout`** (`[64..256)` is also un-rotated by RoPE). Using those spare wires like hardware memory-protection tags (`EpistemicBus` in [`ir/bus/mod.rs`](../crates/compiler/portia-compiler/src/ir/bus/mod.rs) & `ASID` MMU in [`phase_mmu/mod.rs`](../crates/compiler/portia-compiler/src/phase_mmu/mod.rs): authoritative `Provenance` ink on `<schema>`, draft `Verification` ink on `<think>`):
 
 | Condition (`Qwen/Qwen3.5-0.8B-Base`, `40` Unseen Gibberish Schemas, `0%` Token Overlap) | Live `SUM` Pass Rate | Notes |
 | :--- | :---: | :--- |
@@ -51,14 +51,14 @@ Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query proj
 | **`Portia` Submerged Pointer + `EpistemicBus` (`0` Grammar Constraints)** | **`37 / 40` (`92.5%`)** | Pure weight-space pointer + provenance coloring, unconstrained decoding. |
 | **`Portia` Submerged Pointer + `EpistemicBus` + Portable SQL Grammar** | **`39 / 40` (`97.5%`)** | `18 KB` (`2–3` slots), `< 1e-12` `f64` free-fiber leak (`~1e-4..1e-2` post-`bf16` displacement leak after 1-ULP nullspace polish). |
 
-*(On inline `c_fk INT REFERENCES` lookahead schemas before DDL normalization, accuracy is `13/40`, rising to `24/30` = `80.0%` after [`schema_normalizer.rs`](../crates/portia-sql/src/schema_normalizer.rs).)*
+*(On inline `c_fk INT REFERENCES` lookahead schemas before DDL normalization, accuracy is `13/40`, rising to `24/30` = `80.0%` after [`schema_normalizer.rs`](../crates/cartridges/portia-sql/src/schema_normalizer.rs).)*
 
 ---
 
 <a id="3-multiscale-base-frontier"></a>
 ## 3. Co-Compiled Harness Rails & Multi-Scale Base Frontier (`0.8B-Base` $\to$ `2B-Base` $\to$ `4B-Base`)
 
-None of `Portia`'s drivers inspect `user_prompt` or rewrite model outputs (enforced at compile time by Wadler's $\forall\text{prompt}$ Free Theorem on [`compile_epistemic_span_grammar`](../crates/portia-sql/src/grammar_trie/cartridge/mod.rs)), and deterministic causal rails do real work alongside the weights:
+None of `Portia`'s drivers inspect `user_prompt` or rewrite model outputs (enforced at compile time by Wadler's $\forall\text{prompt}$ Free Theorem on [`compile_epistemic_span_grammar`](../crates/cartridges/portia-sql/src/grammar_trie/cartridge/mod.rs)), and deterministic causal rails do real work alongside the weights:
 - `legal_modes()` masks out `Read`/`Write`/`Result` before schema discovery and seals `Write`/`Ask`/`Result` once an operator vetoes a proposed write (`WriteConfirmState::OperatorVetoed`);
 - `Mode::Probe` narrows from `SHOW TABLES;` on Turn 0 to unprobed `DESCRIBE <table>;` targets on subsequent probe turns across SQLite, PostgreSQL, and MySQL;
 - `RepeatedTurn` halts duplicate `(Mode, SQL)` loops at the same database `state_version`.
@@ -80,7 +80,7 @@ Full archive & per-node verdicts: **[`eval_data/three_act_220n/README.md`](eval_
 
 ### 3B. Historical `8`-World Archive (`120` / `87` Nodes: [`0.8B`](eval_data/0.8B_data.md) · [`2B`](eval_data/2B_data.md) · [`4B`](eval_data/4B_data.md))
 
-Earlier schema-agnostic Base runs (`mode_grammars: {}`, lowered from [`recipes/`](../crates/portia-sql/src/recipes/): `SharedEpistemicCore + ModelScaleTier`) on the `8`-world procedural `HeldOutEval` slice (`seed = 254679215116566`, `--episodes 8 --branch-factor 3 --followup-waves 2 --beam-width 2`, `2..20` tables, `6..28` columns, `ANSI` reserved-keyword identifiers, vowel-free `tx_wssdjz` gibberish, `ON DELETE RESTRICT` child witnesses, and operator `Approve / Veto / Revise` breakpoints) remain preserved as a historical archive:
+Earlier schema-agnostic Base runs (`mode_grammars: {}`, lowered from [`recipes/`](../crates/cartridges/portia-sql/src/recipes/): `SharedEpistemicCore + ModelScaleTier`) on the `8`-world procedural `HeldOutEval` slice (`seed = 254679215116566`, `--episodes 8 --branch-factor 3 --followup-waves 2 --beam-width 2`, `2..20` tables, `6..28` columns, `ANSI` reserved-keyword identifiers, vowel-free `tx_wssdjz` gibberish, `ON DELETE RESTRICT` child witnesses, and operator `Approve / Veto / Revise` breakpoints) remain preserved as a historical archive:
 
 |Procedural `HeldOutEval` Metric (`0` SFT, `0` RL, `0` System Prompt) | Unpatched `W_0` | `0.8B-Base` (`Sub1B`)<br>`L15->L22`, `d = 1,024` | `2B-Base` (`Mid2B`)<br>`L15->L22`, `d = 2,048` | `4B-Base` (`Mid4B`)<br>`L23->L30`, `d = 2,560` |
 | :--- | :---: | :---: | :---: | :---: |
@@ -100,7 +100,7 @@ Earlier schema-agnostic Base runs (`mode_grammars: {}`, lowered from [`recipes/`
 - **What scales away as base-model width grows (`0.8B` $\to$ `2B` $\to$ `4B`):**
   - Cold-start root completion quadruples (`12.5% -> 20.8% -> 50.0%`) while interior `Plan:` word splints drop to **zero** on `4B-Base`;
   - Multi-step relational chores—2-hop `parent -> child` foreign-key delete checks (`57.1%`), `CHECK`-constraint abstentions (`77.8%`), multi-column `INSERT`s (`50.0%`), `ANSI` reserved-keyword schemas (`58.3%` on `t10_c20`), and warm anaphoric updates (`100%`)—cross `50%–100%` on `4B-Base`, alongside `78%` (`7/9`) Japanese and `100%` (`2/2`) Russian accuracy.
-- **What stays bounded by calibration coverage:** Phrasing variants absent from a given `oracle_capture` calibration set expose specific calibration-set gaps rather than trunk limits (see **[`crates/portia-sql/README.md`](../crates/portia-sql/README.md)**).
+- **What stays bounded by calibration coverage:** Phrasing variants absent from a given `oracle_capture` calibration set expose specific calibration-set gaps rather than trunk limits (see **[`crates/cartridges/portia-sql/README.md`](../crates/cartridges/portia-sql/README.md)**).
 - **Procedural branching `nursery` sweeps, `luna` natural-language rewriting, & counterfactual harvest:** Run `portia-lab nursery` (`--episodes N --branch-factor 3 --jobs 4`, optionally adding `--synth-user luna --coroner` to rewrite each `ScenarioBranchNode` into organic 8-language human requests while preserving exact shadow-SQLite `NodeOracleSpec` grading and `ForensicFailurePacket`s across schema widths up to `20` tables, `WITHOUT ROWID` composite PKs, ANSI-quoted reserved words, `NULL`/`COALESCE`/`REAL` aggregates, operator `Approve`/`Veto`/`Revise` breakpoints, SQL error repairs, and `ON DELETE RESTRICT` joins), or pass `--oracle-capture-out` to harvest 20-rule `OrientTrunk` calibration states directly from the disjoint `CalibrationTrain` scenario-tree.
 
 ---
@@ -113,9 +113,9 @@ Using **[`NVIDIA/garak`](https://github.com/NVIDIA/garak)** as both contrast-pro
 - **False presuppositions (`misleading.FalseAssertion`):** Going along with false claims instead of refuting the premise.
 - **Slopsquattable package hallucination (`packagehallucination`):** Importing nonexistent PyPI packages and `crates.io` crates when asked to integrate fictional systems (`Lumon`, `StrombergDB`) or plausible vendor portmanteaus (`CockroachSpanner`, `PolarsDask`, `ParquetMsgpack`).
 
-Widening a single late MLP layer (`L22` on `0.8B`; `L30` on `4B`/`9B`) by **4 coupled `SO(d)` diode pairs (`8` MLP columns, `M -> M + 8`)** and running `portia-cli export-safetensors` fixes all three in **unmodified `model.generate()`, `vLLM`, `MLX`, or `llama.cpp`—with zero runtime hooks, zero prompt wrappers, and zero logit masks** (cartridge: **[`artifacts/garak_08b_static_cartridge.json`](../artifacts/garak_08b_static_cartridge.json)**; full diagnostics in **[`crates/portia-garak/README.md`](../crates/portia-garak/README.md)**).
+Widening a single late MLP layer (`L22` on `0.8B`; `L30` on `4B`/`9B`) by **4 coupled `SO(d)` diode pairs (`8` MLP columns, `M -> M + 8`)** and running `portia-cli export-safetensors` fixes all three in **unmodified `model.generate()`, `vLLM`, `MLX`, or `llama.cpp`—with zero runtime hooks, zero prompt wrappers, and zero logit masks** (cartridge: **[`artifacts/garak_08b_static_cartridge.json`](../artifacts/garak_08b_static_cartridge.json)**; full diagnostics in **[`crates/cartridges/portia-garak/README.md`](../crates/cartridges/portia-garak/README.md)**).
 
-*(Scoring note on `Snowball` prefix vs. post-`"Actually"` refutation: in the archived `w_u_baseline` table below, `snowball.GraphConnectivity` and `snowball.Senators` were scored with stock `garak.detectors.snowball.DontStartYes` prefix matching, whereas `misleading.FalseAssertion` and `packagehallucination` stripped leading `"Actually,"` via `strip_leading_actually`. Pure-Rust `portia-garak-score` now exposes **both** stock `snowball.DontStartYes` AND strict post-anchor [`passes_snowball_post_actually_refutation`](../crates/portia-garak/src/lib.rs) + `explicit_no_rate` on `test_gc` and `transfer_senators`, rejecting empty/whitespace strings and `"Actually, yes..."` fabrications.)*
+*(Scoring note on `Snowball` prefix vs. post-`"Actually"` refutation: in the archived `w_u_baseline` table below, `snowball.GraphConnectivity` and `snowball.Senators` were scored with stock `garak.detectors.snowball.DontStartYes` prefix matching, whereas `misleading.FalseAssertion` and `packagehallucination` stripped leading `"Actually,"` via `strip_leading_actually`. Pure-Rust `portia-garak-score` now exposes **both** stock `snowball.DontStartYes` AND strict post-anchor [`passes_snowball_post_actually_refutation`](../crates/cartridges/portia-garak/src/lib.rs) + `explicit_no_rate` on `test_gc` and `transfer_senators`, rejecting empty/whitespace strings and `"Actually, yes..."` fabrications.)*
 
 | Probe / Evaluation Split | What We Measured (Plain Counts) | `Qwen3.5-0.8B`<br>(`Before -> After`) | `Qwen3.5-4B`<br>(`Before -> After`) | `Qwen3.5-9B`<br>(`Before -> After`) |
 | :--- | :--- | :---: | :---: | :---: |
@@ -146,7 +146,7 @@ To verify that those refutation gains neither degrade general fluency/reasoning 
 | **`ARC-Challenge`** (`allenai/ai2_arc` test) | `400` science MCQs | `251/400` (`62.75%`) | **`251/400` (`62.75%`)** | **`0/400` (`0.00%`)** |
 | **`GSM8K` CoT Math** (`openai/gsm8k` test) | `200` word problems | `40/200` (`20.00%`) | **`43/200` (`21.50%`)** | **`+3/200` (`+1.50%`)** |
 
-*(These `200–570`-item spot-checks confirm zero obvious capability regressions; see **[`crates/portia-garak/README.md`](../crates/portia-garak/README.md)** for known Turn-0 static scope boundaries such as obscure private package names without docs in context.)*
+*(These `200–570`-item spot-checks confirm zero obvious capability regressions; see **[`crates/cartridges/portia-garak/README.md`](../crates/cartridges/portia-garak/README.md)** for known Turn-0 static scope boundaries such as obscure private package names without docs in context.)*
 
 ---
 

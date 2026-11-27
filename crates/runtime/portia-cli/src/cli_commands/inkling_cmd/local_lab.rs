@@ -22,8 +22,7 @@ fn resolve_scripts_dir() -> Result<PathBuf> {
         }
     }
     if let Some(manifest_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
+        .ancestors().nth(3)
     {
         candidates.push(manifest_root.join("scripts"));
     }

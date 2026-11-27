@@ -844,7 +844,7 @@ fn qwen3_manifest_allows_sub_151936_vocab_patches_rejects_fim_ids_and_preserves_
         .expect("mmu integrity");
 
     let shipped_v3 = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../artifacts/portia_v3_unified_cartridge_08b_base.json");
+        .join("../../../artifacts/portia_v3_unified_cartridge_08b_base.json");
     let raw_v3 = std::fs::read_to_string(&shipped_v3).expect("read shipped v3 manifest");
     WireCartridgeManifestJson::from_json_str(&raw_v3)
         .expect("shipped Qwen3.5 SQL v3 manifest must remain valid");

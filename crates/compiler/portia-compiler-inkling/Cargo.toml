@@ -7,10 +7,10 @@ authors.workspace = true
 description = "Inkling weight compiler and D1 bundle tooling"
 
 [dependencies]
-portia-arch = { path = "../portia-arch" }
-portia-core = { path = "../portia-core" }
-portia-numerics = { path = "../portia-numerics" }
-safetensors-surgeon = { path = "../safetensors-surgeon" }
+portia-arch.workspace = true
+portia-core.workspace = true
+portia-numerics.workspace = true
+safetensors-surgeon.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 faer.workspace = true

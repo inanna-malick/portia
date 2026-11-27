@@ -42,7 +42,7 @@ enum SplitAssignment {
 fn split_asset() -> &'static SplitAsset {
     static SPLIT: std::sync::LazyLock<SplitAsset> = std::sync::LazyLock::new(|| {
         let split: SplitAsset = serde_json::from_str(include_str!(
-            "../../../../scripts/inkling_lab/assets/deepswe_113_split.json"
+            "../../../../../scripts/inkling_lab/assets/deepswe_113_split.json"
         )).expect("invalid embedded DeepSWE split");
         assert_eq!(split.schema_version, "portia-deepswe-split-v1");
         split

@@ -21,7 +21,7 @@ ignore.workspace = true
 jj-lib.workspace = true
 nix.workspace = true
 pollster.workspace = true
-portia-core = { path = "../portia-core" }
+portia-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -1,4 +1,4 @@
-# `portia-nursery` — Agent Map (`crates/portia-nursery/AGENTS.md`)
+# `portia-nursery` — Agent Map (`crates/worlds/portia-nursery/AGENTS.md`)
 
 `portia-nursery` generates partitioned procedural SQL worlds (`CalibrationTrain ⊥ HeldOutEval`), 3-Act Roguelite branching scenario trees, `PromptContract` disclosure invariants and shadow-SQLite postcondition oracles. Category worlds are re-exported from `portia-worlds-extra`.
 

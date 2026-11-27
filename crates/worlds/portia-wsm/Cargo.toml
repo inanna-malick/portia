@@ -10,11 +10,11 @@ clap.workspace = true
 flate2.workspace = true
 half.workspace = true
 hex.workspace = true
-portia-arch = { path = "../portia-arch" }
-portia-compiler = { path = "../portia-compiler" }
-portia-core = { path = "../portia-core" }
-portia-runtime = { path = "../portia-runtime" }
-portia-worlds-extra = { path = "../portia-worlds-extra" }
+portia-arch.workspace = true
+portia-compiler.workspace = true
+portia-core.workspace = true
+portia-runtime.workspace = true
+portia-worlds-extra.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true

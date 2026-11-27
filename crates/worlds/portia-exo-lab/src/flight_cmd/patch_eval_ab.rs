@@ -247,7 +247,7 @@ pub fn run_gym_patch_eval_spec(
         || (raw_val.get("arms").is_none()
             && (raw_val.get("overlays").is_some() || raw_val.get("prompts").is_some()));
     if is_python_prompt_manifest {
-        let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
         let py_bin = resolve_default_worker_python(Some(&scripts_dir.join("inkling_lab/__main__.py")));
         let out_dir = base_cfg
             .capture_bundle_dir

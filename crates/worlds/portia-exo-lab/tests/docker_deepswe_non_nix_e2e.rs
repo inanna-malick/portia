@@ -513,8 +513,7 @@ fn docker_and_non_nix_image_available() -> bool {
 
 fn ensure_staged_static_musl_bundle(dest_bundle: &Path) -> PathBuf {
     let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
+        .ancestors().nth(3)
         .expect("workspace root");
     let target_root = std::env::var("CARGO_TARGET_DIR")
         .ok()

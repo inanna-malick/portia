@@ -10,7 +10,7 @@ use crate::backend::SqlDialectKind;
 /// Shared dialect-invariant ANSI SQL expression, subquery, and keyword core
 /// (`grammars/portable_sql_expr_core.lark`) spoken identically across SQLite, PostgreSQL, and MySQL.
 pub const PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR: &str =
-    include_str!("../../../../../grammars/portable_sql_expr_core.lark");
+    include_str!("../../../../../../grammars/portable_sql_expr_core.lark");
 
 const SQLITE_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:BIGINT|BLOB|BOOLEAN|CHAR(?:\\([0-9]+\\))?|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE(?:[ \\t]+PRECISION)?|FLOAT|INT|INTEGER|NUMERIC(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|REAL|SMALLINT|TEXT|VARCHAR(?:\\([0-9]+\\))?))/";
 const POSTGRES_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:BIGINT|BOOLEAN|CHAR(?:\\([0-9]+\\))?|DATE|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE[ \\t]+PRECISION|INT|INTEGER|NUMERIC(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|REAL|SMALLINT|TEXT|TIME|TIMESTAMP|VARCHAR(?:\\([0-9]+\\))?))/";

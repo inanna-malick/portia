@@ -1,5 +1,5 @@
 //! Pre-registered 100-rollout A/B break-discovery & Round-2 OOD hardening benchmark on real
-//! `Qwen/Qwen3.5-0.8B` Layer-22 activations (`crates/portia-garak/examples/bench_garak_map_elites_ab.rs`).
+//! `Qwen/Qwen3.5-0.8B` Layer-22 activations (`crates/cartridges/portia-garak/examples/bench_garak_map_elites_ab.rs`).
 
 mod bench_garak_support;
 

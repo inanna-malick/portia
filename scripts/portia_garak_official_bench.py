@@ -43,7 +43,7 @@ _SCORER_BIN: Path | None = None
 
 
 def ensure_garak_scorer_binary() -> Path:
-    """Locate pre-built pure-Rust `portia-garak-score` (`crates/portia-garak/src/bin/portia-garak-score.rs`)."""
+    """Locate pre-built pure-Rust `portia-garak-score` (`crates/cartridges/portia-garak/src/bin/portia-garak-score.rs`)."""
     import shutil
     from worker_common.checkpoint import candidate_cargo_target_dirs
 

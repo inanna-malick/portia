@@ -170,7 +170,7 @@ def emit_exact_turn_wire_spans(
     include_observation: bool,
     role_prefix: str = "",
 ) -> List[BranchWireSpan]:
-    """Mirror `crates/portia-runtime/src/wire/replay.rs:emit_replay_spans_for_turn` byte-for-byte."""
+    """Mirror `crates/runtime/portia-runtime/src/wire/replay.rs:emit_replay_spans_for_turn` byte-for-byte."""
     open_tag, close_tag = _pkg.MODE_ROUTE_TAGS[canon_mode]
     clean_plan = plan.rstrip("\r\n")
     plan_sep = "" if not clean_plan else " "

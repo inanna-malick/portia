@@ -7,8 +7,8 @@ authors.workspace = true
 description = "Shared solver-free matrix, subspace and activation primitives"
 
 [dependencies]
-portia-arch = { path = "../portia-arch" }
-portia-core = { path = "../portia-core" }
+portia-arch.workspace = true
+portia-core.workspace = true
 faer.workspace = true
 half.workspace = true
 memmap2.workspace = true

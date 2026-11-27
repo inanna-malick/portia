@@ -1,29 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/portia-core",
-    "crates/portia-arch",
-    "crates/portia-compiler",
-    "crates/portia-compiler-inkling",
-    "crates/portia-numerics",
-    "crates/portia-tensor-vm",
-    "crates/portia-exo",
-    "crates/portia-sandbox",
-    "crates/portia-nursery",
-    "crates/portia-worlds-extra",
-    "crates/portia-rust-ast",
-    "crates/portia-garak",
-    "crates/portia-sql",
-    "crates/portia-sql-types",
-    "crates/portia-runtime",
-    "crates/portia-rpc",
-    "crates/portia-tui",
-    "crates/portia-cli",
-    "crates/portia-lab",
-    "crates/portia-exo-lab",
-    "crates/portia-wsm",
-    "crates/safetensors-surgeon",
-    "crates/lark-bpe-proptest",
+    "crates/foundation/*",
+    "crates/compiler/*",
+    "crates/runtime/*",
+    "crates/cartridges/*",
+    "crates/worlds/*",
 ]
 
 [workspace.package]
@@ -33,6 +15,30 @@ license-file = "LICENSE"
 authors = ["Inanna Malick"]
 
 [workspace.dependencies]
+lark-bpe-proptest = { path = "crates/foundation/lark-bpe-proptest" }
+portia-core = { path = "crates/foundation/portia-core" }
+portia-sql-types = { path = "crates/foundation/portia-sql-types" }
+safetensors-surgeon = { path = "crates/foundation/safetensors-surgeon" }
+portia-arch = { path = "crates/compiler/portia-arch" }
+portia-compiler = { path = "crates/compiler/portia-compiler" }
+portia-compiler-inkling = { path = "crates/compiler/portia-compiler-inkling" }
+portia-numerics = { path = "crates/compiler/portia-numerics" }
+portia-tensor-vm = { path = "crates/compiler/portia-tensor-vm" }
+portia-cli = { path = "crates/runtime/portia-cli" }
+portia-rpc = { path = "crates/runtime/portia-rpc" }
+portia-runtime = { path = "crates/runtime/portia-runtime" }
+portia-sandbox = { path = "crates/runtime/portia-sandbox" }
+portia-tui = { path = "crates/runtime/portia-tui" }
+portia-exo = { path = "crates/cartridges/portia-exo" }
+portia-garak = { path = "crates/cartridges/portia-garak" }
+portia-sql = { path = "crates/cartridges/portia-sql", default-features = false }
+portia-exo-lab = { path = "crates/worlds/portia-exo-lab" }
+portia-lab = { path = "crates/worlds/portia-lab" }
+portia-nursery = { path = "crates/worlds/portia-nursery" }
+portia-rust-ast = { path = "crates/worlds/portia-rust-ast" }
+portia-worlds-extra = { path = "crates/worlds/portia-worlds-extra" }
+portia-wsm = { path = "crates/worlds/portia-wsm" }
+
 anyhow = "1.0"
 backon = "1.3"
 bytes = "1.7"

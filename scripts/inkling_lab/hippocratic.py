@@ -7,7 +7,7 @@ TypeScript, Go, Shell`) under matched seeds:
 - Reports both `ordinary_vocab_kl_h` (`< 199_998`) and `full_vocab_kl_h` (`< 200_058`) Shannon-entropy-weighted
   chain-rule $\overline{\mathrm{KL}}_H \le 10^{-3}$ nats per habitat plus explicit `cot_truncated_pct`,
   caching stock canary rollouts & teacher-forced reference logits across repeated evaluations (`J-8`).
-- Emits JSON matching Rust's `HippocraticPreflightReport` (`crates/portia-core/src/exo/lab_bridge.rs`).
+- Emits JSON matching Rust's `HippocraticPreflightReport` (`crates/foundation/portia-core/src/exo/lab_bridge.rs`).
 """
 from __future__ import annotations
 

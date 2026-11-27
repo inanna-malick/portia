@@ -9,7 +9,7 @@ default = []
 proptest-support = ["dep:proptest"]
 
 [dependencies]
-portia-sql-types = { path = "../portia-sql-types" }
+portia-sql-types.workspace = true
 proptest = { workspace = true, optional = true }
 thiserror.workspace = true
 serde.workspace = true
@@ -19,5 +19,5 @@ recursion.workspace = true
 sqlparser.workspace = true
 
 [dev-dependencies]
-lark-bpe-proptest = { path = "../lark-bpe-proptest" }
+lark-bpe-proptest.workspace = true
 proptest.workspace = true

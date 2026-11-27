@@ -1,4 +1,4 @@
-//! Pure-Rust CLI handler for `portia-cli compile-garak` (`crates/portia-cli/src/compile_garak/mod.rs`).
+//! Pure-Rust CLI handler for `portia-cli compile-garak` (`crates/runtime/portia-cli/src/compile_garak/mod.rs`).
 //!
 //! Dispatches three authoritative `portia-garak` JSON envelopes through unified [`portia_compiler`]:
 //! 1. [`GarakShamC1Request`] (`"reference_manifest"` + `"replay_slots"`) $\to$ [`build_matched_sham_c1_manifest`],

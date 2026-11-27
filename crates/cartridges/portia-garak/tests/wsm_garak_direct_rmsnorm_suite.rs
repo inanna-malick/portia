@@ -1172,7 +1172,7 @@ fn qwen3_safetensors_checkpoint_dir_compiles_organ_recipes_with_direct_rmsnorm_g
 #[test]
 fn shipped_garak_08b_static_cartridge_json_deserializes_and_validates_unchanged() {
     let artifact_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/garak_08b_static_cartridge.json");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/garak_08b_static_cartridge.json");
     let raw = std::fs::read_to_string(&artifact_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", artifact_path.display()));
 

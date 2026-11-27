@@ -103,9 +103,7 @@ struct RpcHarness {
 impl RpcHarness {
     fn spawn(worker_py: &Path) -> Self {
         let cart_08b = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
+            .ancestors().nth(3)
             .unwrap()
             .join("artifacts/portia_v3_unified_cartridge_08b_base.json");
         let worker_cmd = format!("python3 {} {}", worker_py.display(), cart_08b.display());

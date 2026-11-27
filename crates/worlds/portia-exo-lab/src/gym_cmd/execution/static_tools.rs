@@ -276,8 +276,7 @@ pub fn resolve_and_verify_exo_static_bins_dir_with_env(
     static_tools_dirs: &[&Path],
 ) -> Result<PathBuf, GymError> {
     let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
+        .ancestors().nth(3)
         .unwrap_or_else(|| Path::new("."));
     let target_root = cargo_target_dir
         .filter(|p| !p.as_os_str().is_empty())

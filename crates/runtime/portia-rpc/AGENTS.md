@@ -1,4 +1,4 @@
-# `portia-rpc` — Agent Map (`crates/portia-rpc/AGENTS.md`)
+# `portia-rpc` — Agent Map (`crates/runtime/portia-rpc/AGENTS.md`)
 
 `portia-rpc` provides Portia's newline-delimited `JSON-RPC 2.0` session daemon (`--stdio` and `tokio` Unix domain sockets) and client. It multiplexes stateful SQL coroutine sessions (`ManagedSqlSession`) over a shared `kv_slot`-aware worker pool (`SharedWorkerPool`).
 
@@ -21,7 +21,7 @@
 ## Trunk-Grafting Guidance & Invariants
 
 - **Adding an RPC Method Requires 4 Coordinated Edits:** Enum variant (`src/server/dispatch.rs`) -> `parse_wire` arm (`dispatch.rs`) -> `execute_method` arm (`src/server/mod.rs`) -> `#[serde(deny_unknown_fields)]` arg struct (`src/types.rs`).
-- **Adding a Server/Session Default Flag Requires 4 Mirrors:** `RpcServerCliArgs` (`src/types.rs`) -> `DaemonSpawnConfig` & spawn argv (`src/transport/client.rs`) -> `portia-cli` `rpc` / `session open` clap flags (`crates/portia-cli/src/cli_commands/`) -> `effective_defaults` merge (`src/session/mod.rs`).
+- **Adding a Server/Session Default Flag Requires 4 Mirrors:** `RpcServerCliArgs` (`src/types.rs`) -> `DaemonSpawnConfig` & spawn argv (`src/transport/client.rs`) -> `portia-cli` `rpc` / `session open` clap flags (`crates/runtime/portia-cli/src/cli_commands/`) -> `effective_defaults` merge (`src/session/mod.rs`).
 - **Non-Blocking `session.list` Cache (`src/server/mod.rs:149`, `src/server/dispatch.rs:151-182`):** `SessionSlotEntry.cached_summary` must be refreshed after every session mutation so `session.list` can serve live status via `try_lock` fallback while another client holds `session.prompt`.
 - **Close Ordering (`src/server/mod.rs:268-292`):** `close_session_slot` must call `shutdown()` *before* checking `!working_path.exists()` to report `isolated_sandbox_removed` accurately.
 - **Sync/Async Framing Parity (`src/protocol.rs`):** Any frame-limit or UTF-8 recovery edit must update both the sync (`stdio`) and async (`UnixStream`) read/write functions in `protocol.rs`.

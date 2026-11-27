@@ -157,9 +157,7 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     let worker_py = td.path().join("mock_unix_worker.py");
     std::fs::write(&worker_py, MOCK_UNIX_SESSION_WORKER_PY).unwrap();
     let cart_08b = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
+        .ancestors().nth(3)
         .unwrap()
         .join("artifacts/portia_v3_unified_cartridge_08b_base.json");
     let worker_cmd = format!("python3 {} {}", worker_py.display(), cart_08b.display());
