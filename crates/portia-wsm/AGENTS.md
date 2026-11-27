@@ -7,7 +7,7 @@
 - `src/wsm_cmd/bf16_gate/`, `cue_falsifier.rs`, `register_mux.rs`: physical/live-worker gates, paired onset evidence and branchless bank routing.
 - `src/wsm_cmd/custody_preflight/`: provenance, checkpoint fingerprint, vault permissions, isolated arm allocation and restricted paths. Never inspect real sealed benchmark rows while developing.
 - `src/wsm_cmd/custody_runner/`: suite scorers, row-A2 generation, attestation verification, one-shot arm claims and aggregate-only reporting.
-- `src/report.rs`: atomic pretty-JSON report publication, shared with the lab frontends.
+- `write_json_atomic_persist` re-exports the shared report writer from `portia-arch`.
 - `tests/wsm_*/main.rs`: standalone integration targets. Use synthetic/temporary custody fixtures; preserve the sealed-data boundary and avoid holdout leakage.
 
 In `nix-shell`, run `CARGO_BUILD_JOBS=2 cargo test -p portia-wsm` and inspect `cargo tree -p portia-wsm` after dependency changes.

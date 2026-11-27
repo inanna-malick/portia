@@ -312,7 +312,7 @@ pub fn episodes_jsonl_path_for_out_json(out_json: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-pub use portia_wsm::write_json_atomic_persist;
+pub use portia_arch::report::write_json_atomic_persist;
 
 /// Load already-completed `task_id -> GymEpisodeForensicPacket` entries from `<out_json>.episodes.jsonl`
 /// when `--resume` is active (ignoring previously errored tasks so `--resume` retries them cleanly).

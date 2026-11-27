@@ -2,8 +2,7 @@
 pub mod category;
 pub mod wsm_cli;
 pub mod wsm_cmd;
-mod report;
-pub use report::write_json_atomic_persist;
+pub use portia_arch::report::write_json_atomic_persist;
 pub use wsm_cli::{execute_wsm_subcommand, WsmSubcommand};
 
 #[derive(clap::Parser, Debug)]

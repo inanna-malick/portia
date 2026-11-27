@@ -3,6 +3,7 @@
 pub mod model_identity;
 pub mod bpe_encoder;
 pub mod error;
+pub mod report;
 pub mod wire;
 pub mod qwen_config;
 pub mod inkling;

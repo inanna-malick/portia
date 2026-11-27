@@ -11,11 +11,11 @@ futures.workspace = true
 hex.workspace = true
 jj-lib.workspace = true
 lark-bpe-proptest = { path = "../lark-bpe-proptest" }
+portia-arch = { path = "../portia-arch" }
 portia-compiler = { path = "../portia-compiler" }
 portia-core = { path = "../portia-core" }
 portia-exo = { path = "../portia-exo" }
 portia-runtime = { path = "../portia-runtime" }
-portia-wsm = { path = "../portia-wsm" }
 reqwest.workspace = true
 scopeguard.workspace = true
 serde.workspace = true
