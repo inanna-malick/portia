@@ -3985,19 +3985,41 @@ name = "portia-compiler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clarabel",
+ "faer",
+ "half",
+ "memmap2",
+ "portia-arch",
+ "portia-compiler-inkling",
+ "portia-core",
+ "portia-numerics",
+ "portia-tensor-vm",
+ "proptest",
+ "rayon",
+ "recursion",
+ "safetensors",
+ "safetensors-surgeon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "portia-compiler-inkling"
+version = "0.1.0"
+dependencies = [
  "arrow-array",
  "arrow-schema",
- "clarabel",
  "faer",
  "half",
  "memmap2",
  "parquet",
  "portia-arch",
  "portia-core",
- "portia-tensor-vm",
+ "portia-numerics",
  "proptest",
- "rayon",
- "recursion",
  "safetensors",
  "safetensors-surgeon",
  "serde",
@@ -4124,6 +4146,22 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "portia-numerics"
+version = "0.1.0"
+dependencies = [
+ "faer",
+ "half",
+ "memmap2",
+ "portia-arch",
+ "portia-core",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
