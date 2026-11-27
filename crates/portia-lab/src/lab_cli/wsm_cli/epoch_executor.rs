@@ -107,6 +107,10 @@ impl LiveQwenEpochExecutor {
         register_mux: Option<BranchlessBankMuxWireSpec>,
         register_mux_sha256: Option<String>,
     ) -> Result<Self> {
+        ensure!(
+            partition != CategoryPartition::InternalFresh || independent_renderer,
+            "InternalFresh holdout requires independent_renderer = true on LiveQwenEpochExecutor"
+        );
         let resolved_family = resolve_model_family(model, explicit_model_family)?;
         let model_family = resolved_family
             .clone()
@@ -181,6 +185,8 @@ impl LiveQwenEpochExecutor {
     ) -> Self {
         let initial_worker_pid = worker.worker_pid();
         let register_mux_sha256 = register_mux.as_ref().and_then(compute_mux_spec_sha256);
+        let independent_renderer =
+            independent_renderer || partition == CategoryPartition::InternalFresh;
         Self {
             model: model.to_string(),
             explicit_model_family: None,
@@ -366,6 +372,10 @@ impl LiveTwinEpochExecutor for LiveQwenEpochExecutor {
         expected_sha256: &str,
     ) -> Result<()> {
         ensure!(
+            self.partition != CategoryPartition::InternalFresh,
+            "hot_mount_cartridge multi-epoch reload is forbidden on InternalFresh holdout executor"
+        );
+        ensure!(
             self.worker.worker_pid() == self.initial_worker_pid,
             "worker PID drifted before hot_mount_cartridge: expected {}, got {}",
             self.initial_worker_pid,
@@ -440,7 +450,9 @@ impl LiveTwinEpochExecutor for LiveQwenEpochExecutor {
 
         let mut left_tape = pair.left_tape.clone();
         let mut right_tape = pair.right_tape.clone();
-        let rendered = if self.independent_renderer {
+        let use_independent =
+            self.independent_renderer || partition == CategoryPartition::InternalFresh;
+        let rendered = if use_independent {
             IndependentAuthorRenderer.render_twin(&pair, &mut left_tape, &mut right_tape)
         } else {
             PrimaryCategoryRenderer.render_twin(&pair, &mut left_tape, &mut right_tape)

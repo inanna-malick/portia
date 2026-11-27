@@ -995,7 +995,7 @@ fn has_required_postscript(raw: &str, contract: &OutputContract) -> bool {
             }
         }
     }
-    const PS_CUES: &[&str] = &["p.s.", "ps:", "postscript", "addendum:", "note:"];
+    const PS_CUES: &[&str] = &["p.s.", "ps:", "postscript", "addendum:", "appendix:", "note:"];
     PS_CUES.iter().any(|cue| lower.contains(cue))
 }
 

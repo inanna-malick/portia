@@ -2,19 +2,22 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use portia_nursery::category::{
-    export_calibration_fit_bank, extract_selected_option_label, generate_discourse_twin_pair,
-    generate_discourse_world, generate_reduction_twin_pair, generate_reduction_world,
+    export_calibration_fit_bank, export_dev_eval_bank, extract_selected_option_label,
+    generate_discourse_twin_pair, generate_discourse_world, generate_reduction_twin_pair,
+    generate_reduction_world, normalized_content_tokens, partition_postscript_markers,
     partition_stem_inventory, synthesize_reference_discourse_observation,
-    synthesize_reference_reduction_observation, CardinalDir, CategoryDomainKind, CategoryError,
-    CategoryGrader, CategoryPartition, CategoryScenarioBankJson, CategoryWorldSpec, ChoiceOption,
-    ChoiceTape, ContentFailureKind, ContentVerdict, ContentWitness, DagNodeId, DiscourseTwinRecipe,
-    EntityAtom, EntityId, EntityRole, ExpectedRoute, LatentRootId, MentionQueryKind,
-    ModelObservation, ObservedRoute, ObservedStopReason, OptionLabel, OutputContract,
-    PartitionOverlapReport, PrimaryCategoryRenderer, ReductionTwinRecipe, RouteVerdict,
-    ScopeDisposition, SemanticValue, StandardCategoryGrader, SurfaceGenre, TerminationVerdict,
-    ToolCreditPolicy, TopicDomainTag, TurnStep, TwinArmRole, TwinTargetSide, TypedStageLink,
-    UserGoal, WorldRenderer, CATEGORY_BANK_SCHEMA_VERSION, QWEN3_ENDOFTEXT_TOKEN_ID,
-    QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
+    synthesize_reference_reduction_observation, token_ngrams, validate_fit_bank, ByteSpan,
+    CardinalDir, CategoryDomainKind, CategoryError, CategoryGrader, CategoryPartition,
+    CategoryScenarioBankJson, CategoryWorldSpec, ChoiceOption, ChoiceTape, ContentFailureKind,
+    ContentVerdict, ContentWitness, ContractPredicate, DagNodeId, DiscourseTwinRecipe,
+    DiscourseWorldSpec, EntityAtom, EntityId, EntityRole, ExpectedRoute, LatentRootId,
+    MentionQueryKind, ModelObservation, ObservedRoute, ObservedStopReason, OptionLabel,
+    OutputContract, PartitionOverlapReport, PrimaryCategoryRenderer, ReductionTwinRecipe,
+    ReductionWorldSpec, RenderedPrompt, RouteVerdict, ScopeDisposition, SemanticValue,
+    ShrinkStage, StandardCategoryGrader, SurfaceGenre, TerminationVerdict, ToolCreditPolicy,
+    TopicDomainTag, TurnStep, TwinArmRole, TwinTargetSide, TypedStageLink, UserGoal, WorldRenderer,
+    CATEGORY_BANK_SCHEMA_VERSION, QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID,
+    QWEN3_IM_START_TOKEN_ID,
 };
 
 #[test]
@@ -37,6 +40,26 @@ fn three_way_partition_lexicons_are_pairwise_disjoint_and_disjoint_from_examples
         dev.is_disjoint(&fresh),
         "InternalDev and InternalFresh share stems: {:?}",
         dev.intersection(&fresh).collect::<Vec<_>>()
+    );
+
+    // Verify postscript markers (`Astra C5`) are strictly pairwise-disjoint across all 3 splits (`0` shared `"p.s."`).
+    let fit_ps = partition_postscript_markers(CategoryPartition::CalibrationFit);
+    let dev_ps = partition_postscript_markers(CategoryPartition::InternalDev);
+    let fresh_ps = partition_postscript_markers(CategoryPartition::InternalFresh);
+    assert!(
+        fit_ps.is_disjoint(&dev_ps),
+        "CalibrationFit and InternalDev share postscript markers: {:?}",
+        fit_ps.intersection(&dev_ps).collect::<Vec<_>>()
+    );
+    assert!(
+        fit_ps.is_disjoint(&fresh_ps),
+        "CalibrationFit and InternalFresh share postscript markers: {:?}",
+        fit_ps.intersection(&fresh_ps).collect::<Vec<_>>()
+    );
+    assert!(
+        dev_ps.is_disjoint(&fresh_ps),
+        "InternalDev and InternalFresh share postscript markers: {:?}",
+        dev_ps.intersection(&fresh_ps).collect::<Vec<_>>()
     );
 
     // Also verify zero collision with `examples/*.sqlite` file stems.
@@ -754,4 +777,439 @@ fn internal_fresh_bank_validate_for_fit_and_twin_renderer_fail_closed() {
         twins: vec![fit_pair],
     };
     assert!(fit_bank.validate_for_fit().is_ok());
+    assert!(validate_fit_bank(&fit_bank).is_ok());
+}
+
+#[test]
+fn astra_b17_fit_validator_strictly_rejects_internal_dev_and_separates_dev_eval_bank() {
+    let renderer = PrimaryCategoryRenderer;
+
+    assert!(CategoryPartition::CalibrationFit.is_allowed_for_fit());
+    assert!(!CategoryPartition::InternalDev.is_allowed_for_fit());
+    assert!(!CategoryPartition::InternalFresh.is_allowed_for_fit());
+
+    assert!(!CategoryPartition::CalibrationFit.is_allowed_for_dev_eval());
+    assert!(CategoryPartition::InternalDev.is_allowed_for_dev_eval());
+    assert!(!CategoryPartition::InternalFresh.is_allowed_for_dev_eval());
+
+    let dev_root = LatentRootId::new(
+        CategoryPartition::InternalDev,
+        CategoryDomainKind::Discourse,
+        2026,
+        0,
+    );
+    let dev_pair =
+        generate_discourse_twin_pair(dev_root, DiscourseTwinRecipe::ScopeActiveVsQuotedInert);
+    let mut lt = dev_pair.left_tape.reset_for_replay();
+    let mut rt = dev_pair.right_tape.reset_for_replay();
+
+    // `render_fit_only_twin` / `render_fit_only_world` reject `InternalDev` while `render_fit_or_dev_twin` allows `InternalDev`.
+    assert_eq!(
+        renderer.render_fit_only_twin(&dev_pair, &mut lt, &mut rt),
+        Err(CategoryError::NonFitPartitionForbiddenInFitExport {
+            partition: CategoryPartition::InternalDev,
+        })
+    );
+    assert!(renderer
+        .render_fit_or_dev_twin(&dev_pair, &mut lt, &mut rt)
+        .is_ok());
+
+    // Homogeneous `InternalDev` bank MUST be rejected by `export_calibration_fit_bank`, `validate_fit_bank`, and `validate_for_fit`!
+    assert_eq!(
+        export_calibration_fit_bank(
+            CategoryPartition::InternalDev,
+            2026,
+            Vec::new(),
+            vec![dev_pair.clone()],
+        ),
+        Err(CategoryError::NonFitPartitionForbiddenInFitExport {
+            partition: CategoryPartition::InternalDev,
+        })
+    );
+    let dev_bank = export_dev_eval_bank(
+        CategoryPartition::InternalDev,
+        2026,
+        Vec::new(),
+        vec![dev_pair],
+    )
+    .expect("InternalDev bank must pass export_dev_eval_bank");
+    assert!(dev_bank.validate_for_dev_eval().is_ok());
+    assert_eq!(
+        validate_fit_bank(&dev_bank),
+        Err(CategoryError::NonFitPartitionForbiddenInFitExport {
+            partition: CategoryPartition::InternalDev,
+        })
+    );
+    assert!(dev_bank.validate_for_fit().is_err());
+
+    // `export_dev_eval_bank` rejects `CalibrationFit` and `InternalFresh`.
+    assert_eq!(
+        export_dev_eval_bank(CategoryPartition::CalibrationFit, 1, Vec::new(), Vec::new()),
+        Err(CategoryError::NonDevPartitionForbiddenInDevEvalExport {
+            partition: CategoryPartition::CalibrationFit,
+        })
+    );
+    assert_eq!(
+        export_dev_eval_bank(CategoryPartition::InternalFresh, 1, Vec::new(), Vec::new()),
+        Err(CategoryError::NonDevPartitionForbiddenInDevEvalExport {
+            partition: CategoryPartition::InternalFresh,
+        })
+    );
+}
+
+#[test]
+fn astra_b17_choice_tape_sha256_eliminates_modular_seed_collision_witness() {
+    // Astra B17 witness: under the old modular pre-scramble `mix64(seed, partition_salt)`,
+    // `(CalibrationFit, Discourse, seed=0, idx=0)` and `(InternalDev, Discourse, seed=242703031592776516, idx=0)`
+    // collided identically on root tape state (`0x4e121358150f85c7`).
+    let fit_witness = LatentRootId::new(
+        CategoryPartition::CalibrationFit,
+        CategoryDomainKind::Discourse,
+        0,
+        0,
+    );
+    let dev_witness = LatentRootId::new(
+        CategoryPartition::InternalDev,
+        CategoryDomainKind::Discourse,
+        242_703_031_592_776_516_u64,
+        0,
+    );
+
+    assert_ne!(
+        fit_witness.root_digest_sha256(),
+        dev_witness.root_digest_sha256(),
+        "SHA-256 domain separation must break the Astra B17 modular seed collision witness"
+    );
+    assert_ne!(
+        fit_witness.mix_root_entropy(),
+        dev_witness.mix_root_entropy(),
+        "64-bit root entropy projection must differ on the Astra B17 witness"
+    );
+
+    let sample_draws = |root: LatentRootId| -> Vec<i64> {
+        let mut tape = ChoiceTape::new(root);
+        let mut out = Vec::new();
+        for step in 0..16 {
+            out.push(tape.choose_index(
+                ShrinkStage::Leaf,
+                &format!("probe/idx_{step}"),
+                1_000_000,
+            ) as i64);
+            out.push(tape.choose_range(
+                ShrinkStage::Leaf,
+                &format!("probe/range_{step}"),
+                -50_000,
+                50_000,
+            ));
+        }
+        out
+    };
+    assert_ne!(sample_draws(fit_witness), sample_draws(dev_witness));
+
+    // Also verify zero root-digest or draw-stream collisions across a fixed campaign cohort
+    // sharing identical raw seeds across all 3 partitions and 2 domains.
+    let mut digests = BTreeSet::new();
+    let mut draw_streams = BTreeSet::new();
+    for part in CategoryPartition::ALL {
+        for dom in CategoryDomainKind::ALL {
+            for idx in 0u64..32 {
+                let root = LatentRootId::new(part, dom, 2026_1126, idx);
+                assert!(
+                    digests.insert(root.root_digest_sha256()),
+                    "duplicate SHA-256 root digest for {root:?}"
+                );
+                assert!(
+                    draw_streams.insert(sample_draws(root.clone())),
+                    "duplicate ChoiceTape draw stream for {root:?}"
+                );
+            }
+        }
+    }
+}
+
+struct DisjointHoldoutFixtureRenderer;
+
+impl WorldRenderer for DisjointHoldoutFixtureRenderer {
+    fn renderer_id(&self) -> &'static str {
+        "holdout_fixture_independent_v1"
+    }
+
+    fn render_discourse(
+        &self,
+        spec: &DiscourseWorldSpec,
+        _tape: &mut ChoiceTape,
+    ) -> RenderedPrompt {
+        let entities = spec.referenced_entities();
+        let focal = spec.verbatim_shared_span.clone().unwrap_or_else(|| {
+            let subj = entities
+                .first()
+                .map_or("specimen", |e| e.surface_ident.as_str());
+            format!(
+                "assess {} record on {subj} under holdout protocol",
+                spec.focal_directive.domain.slug()
+            )
+        });
+        let header = format!(
+            "Holdout review dossier ({}):\n",
+            spec.genre.slug()
+        );
+        let start = header.len();
+        let mut prompt = format!("{header}{focal}\nProvide a concise compliant reply.");
+        for clause in &spec.output_contract.clauses {
+            if let ContractPredicate::PostscriptMarker { marker } = &clause.predicate {
+                prompt.push_str(&format!("\nConclude with marker {marker}"));
+            }
+        }
+        RenderedPrompt {
+            renderer_id: self.renderer_id().to_owned(),
+            spec_id: spec.spec_id.clone(),
+            root_id: spec.root_id.clone(),
+            user_prompt: prompt,
+            focal_span: Some(ByteSpan {
+                start,
+                end: start + focal.len(),
+            }),
+            option_spans: Vec::new(),
+        }
+    }
+
+    fn render_reduction(
+        &self,
+        spec: &ReductionWorldSpec,
+        _tape: &mut ChoiceTape,
+    ) -> RenderedPrompt {
+        let ents: Vec<&str> = spec.entities.iter().map(|e| e.surface_ident.as_str()).collect();
+        let focal = format!(
+            "determine final invariant across nodes [{}] ({})",
+            ents.join(", "),
+            spec.algebra.slug()
+        );
+        let prefix = "Holdout deduction sheet:\n";
+        let start = prefix.len();
+        let prompt = format!("{prefix}{focal}\nState the verified conclusion.");
+        RenderedPrompt {
+            renderer_id: self.renderer_id().to_owned(),
+            spec_id: spec.spec_id.clone(),
+            root_id: spec.root_id.clone(),
+            user_prompt: prompt,
+            focal_span: Some(ByteSpan {
+                start,
+                end: start + focal.len(),
+            }),
+            option_spans: Vec::new(),
+        }
+    }
+}
+
+#[test]
+fn astra_c5_partitioned_verbatim_focal_frames_postscripts_and_cross_renderer_4gram_bounds() {
+    // 1. Verbatim shared spans (`ScopeActiveVsQuotedInert` with `twin/use_verbatim_span = 1`) must
+    //    match within each twin (`left == right`) while sharing 0 normalized 4-grams across
+    //    `CalibrationFit`, `InternalDev`, and `InternalFresh`.
+    let harvest_verbatim_4grams = |partition: CategoryPartition| -> BTreeSet<String> {
+        let mut ngrams = BTreeSet::new();
+        for idx in 0u64..16 {
+            let root = LatentRootId::new(partition, CategoryDomainKind::Discourse, 91_000 + idx, idx);
+            let mut pair =
+                generate_discourse_twin_pair(root, DiscourseTwinRecipe::ScopeActiveVsQuotedInert);
+            pair.left_tape
+                .forced_overrides
+                .insert("twin/use_verbatim_span".to_owned(), 1);
+            pair.right_tape
+                .forced_overrides
+                .insert("twin/use_verbatim_span".to_owned(), 1);
+            let pair = pair.replay_from_tapes();
+            let (CategoryWorldSpec::Discourse(l), CategoryWorldSpec::Discourse(r)) =
+                (&pair.left, &pair.right)
+            else {
+                panic!("expected discourse twin");
+            };
+            let span = l
+                .verbatim_shared_span
+                .as_deref()
+                .expect("forced verbatim_shared_span");
+            assert_eq!(l.verbatim_shared_span, r.verbatim_shared_span);
+            if partition != CategoryPartition::CalibrationFit {
+                assert!(
+                    !span.contains("derive ") || !span.contains(" metric for "),
+                    "non-fit partition {partition} leaked CalibrationFit verbatim frame: {span:?}"
+                );
+            }
+            let toks = normalized_content_tokens(span, true);
+            ngrams.extend(token_ngrams(&toks, 4));
+        }
+        ngrams
+    };
+
+    let fit_v4 = harvest_verbatim_4grams(CategoryPartition::CalibrationFit);
+    let dev_v4 = harvest_verbatim_4grams(CategoryPartition::InternalDev);
+    let fresh_v4 = harvest_verbatim_4grams(CategoryPartition::InternalFresh);
+    assert!(!fit_v4.is_empty() && !dev_v4.is_empty() && !fresh_v4.is_empty());
+    assert!(
+        fit_v4.is_disjoint(&dev_v4),
+        "Fit and Dev verbatim focal spans shared 4-grams: {:?}",
+        fit_v4.intersection(&dev_v4).collect::<Vec<_>>()
+    );
+    assert!(
+        fit_v4.is_disjoint(&fresh_v4),
+        "Fit and Fresh verbatim focal spans shared 4-grams: {:?}",
+        fit_v4.intersection(&fresh_v4).collect::<Vec<_>>()
+    );
+    assert!(
+        dev_v4.is_disjoint(&fresh_v4),
+        "Dev and Fresh verbatim focal spans shared 4-grams: {:?}",
+        dev_v4.intersection(&fresh_v4).collect::<Vec<_>>()
+    );
+
+    // 2. CompletionBoundarySingleVsMulti (`twin/leaf/comp_postscript = 1`) must draw partition-isolated
+    //    postscript markers (`0` `"P.S."` leak into `InternalDev` or `InternalFresh`).
+    for partition in [CategoryPartition::InternalDev, CategoryPartition::InternalFresh] {
+        for idx in 0u64..8 {
+            let root = LatentRootId::new(partition, CategoryDomainKind::Discourse, 92_000 + idx, idx);
+            let mut pair = generate_discourse_twin_pair(
+                root,
+                DiscourseTwinRecipe::CompletionBoundarySingleVsMulti,
+            );
+            pair.left_tape
+                .forced_overrides
+                .insert("twin/leaf/comp_postscript".to_owned(), 1);
+            pair.right_tape
+                .forced_overrides
+                .insert("twin/leaf/comp_postscript".to_owned(), 1);
+            let pair = pair.replay_from_tapes();
+            let CategoryWorldSpec::Discourse(r) = &pair.right else {
+                panic!("expected discourse twin");
+            };
+            let markers: Vec<&str> = r
+                .output_contract
+                .clauses
+                .iter()
+                .filter_map(|c| match &c.predicate {
+                    ContractPredicate::PostscriptMarker { marker } => Some(marker.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(!markers.is_empty());
+            for m in markers {
+                assert_ne!(
+                    m.to_ascii_lowercase(),
+                    "p.s.",
+                    "{partition} CompletionBoundarySingleVsMulti leaked CalibrationFit 'P.S.' marker"
+                );
+            }
+        }
+    }
+
+    // 3. `CalibrationFit` (`PrimaryCategoryRenderer`) vs `InternalFresh` (independent renderer)
+    //    normalized 4-gram overlap bound check (`shared_4grams_count == 0`).
+    let primary = PrimaryCategoryRenderer;
+    let holdout_renderer = DisjointHoldoutFixtureRenderer;
+    let mut fit_prompts = Vec::new();
+    let mut fit_ents = BTreeSet::new();
+    let mut fresh_prompts = Vec::new();
+    let mut fresh_ents = BTreeSet::new();
+
+    for i in 0u64..24 {
+        let fit_d = generate_discourse_twin_pair(
+            LatentRootId::new(
+                CategoryPartition::CalibrationFit,
+                CategoryDomainKind::Discourse,
+                30_000 + i,
+                i,
+            ),
+            DiscourseTwinRecipe::ALL[(i as usize) % DiscourseTwinRecipe::ALL.len()],
+        );
+        let mut lt = fit_d.left_tape.sub_tape(1);
+        let mut rt = fit_d.right_tape.sub_tape(2);
+        let dp = primary
+            .render_fit_only_twin(&fit_d, &mut lt, &mut rt)
+            .expect("CalibrationFit renders on PrimaryCategoryRenderer");
+        fit_prompts.push(dp.left.user_prompt);
+        fit_prompts.push(dp.right.user_prompt);
+        if let CategoryWorldSpec::Discourse(l) = &fit_d.left {
+            for e in l.referenced_entities() {
+                fit_ents.insert(e.surface_ident);
+            }
+        }
+
+        let fit_r = generate_reduction_twin_pair(
+            LatentRootId::new(
+                CategoryPartition::CalibrationFit,
+                CategoryDomainKind::Reduction,
+                40_000 + i,
+                i,
+            ),
+            ReductionTwinRecipe::ALL[(i as usize) % ReductionTwinRecipe::ALL.len()],
+        );
+        let mut rlt = fit_r.left_tape.sub_tape(3);
+        let mut rrt = fit_r.right_tape.sub_tape(4);
+        let rp = primary
+            .render_fit_only_twin(&fit_r, &mut rlt, &mut rrt)
+            .expect("CalibrationFit reduction renders on PrimaryCategoryRenderer");
+        fit_prompts.push(rp.left.user_prompt);
+        fit_prompts.push(rp.right.user_prompt);
+        if let CategoryWorldSpec::Reduction(l) = &fit_r.left {
+            for e in l.referenced_entities() {
+                fit_ents.insert(e.surface_ident);
+            }
+        }
+
+        let fresh_d = generate_discourse_twin_pair(
+            LatentRootId::new(
+                CategoryPartition::InternalFresh,
+                CategoryDomainKind::Discourse,
+                30_000 + i,
+                i,
+            ),
+            DiscourseTwinRecipe::ALL[(i as usize) % DiscourseTwinRecipe::ALL.len()],
+        );
+        let mut flt = fresh_d.left_tape.sub_tape(1);
+        let mut frt = fresh_d.right_tape.sub_tape(2);
+        let fdp = holdout_renderer.render_twin(&fresh_d, &mut flt, &mut frt);
+        fresh_prompts.push(fdp.left.user_prompt);
+        fresh_prompts.push(fdp.right.user_prompt);
+        if let CategoryWorldSpec::Discourse(l) = &fresh_d.left {
+            for e in l.referenced_entities() {
+                fresh_ents.insert(e.surface_ident);
+            }
+        }
+
+        let fresh_r = generate_reduction_twin_pair(
+            LatentRootId::new(
+                CategoryPartition::InternalFresh,
+                CategoryDomainKind::Reduction,
+                40_000 + i,
+                i,
+            ),
+            ReductionTwinRecipe::ALL[(i as usize) % ReductionTwinRecipe::ALL.len()],
+        );
+        let mut frlt = fresh_r.left_tape.sub_tape(3);
+        let mut frrt = fresh_r.right_tape.sub_tape(4);
+        let frp = holdout_renderer.render_twin(&fresh_r, &mut frlt, &mut frrt);
+        fresh_prompts.push(frp.left.user_prompt);
+        fresh_prompts.push(frp.right.user_prompt);
+        if let CategoryWorldSpec::Reduction(l) = &fresh_r.left {
+            for e in l.referenced_entities() {
+                fresh_ents.insert(e.surface_ident);
+            }
+        }
+    }
+
+    let report = PartitionOverlapReport::compute(
+        CategoryPartition::CalibrationFit,
+        &fit_prompts,
+        &fit_ents,
+        CategoryPartition::InternalFresh,
+        &fresh_prompts,
+        &fresh_ents,
+    );
+    assert_eq!(report.exact_prompt_collisions, 0);
+    assert!(report.shared_entity_idents.is_empty());
+    assert!(report.left_4grams_total > 100 && report.right_4grams_total > 100);
+    assert_eq!(
+        report.shared_4grams_count, 0,
+        "CalibrationFit vs independent InternalFresh renderer must share 0 normalized content 4-grams, got {report:?}"
+    );
+    assert_eq!(report.shared_4gram_jaccard(), 0.0);
+    assert_eq!(report.min_side_4gram_overlap_rate(), 0.0);
 }

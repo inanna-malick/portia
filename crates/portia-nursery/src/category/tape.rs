@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-pub const CATEGORY_TAPE_SCHEMA_VERSION: u32 = 1;
+pub const CATEGORY_TAPE_SCHEMA_VERSION: u32 = 2;
 pub const CATEGORY_GENERATOR_VERSION: u32 = 1;
 
 /// Three-way split firewall isolating circuit fitting (`CalibrationFit`), internal model
@@ -32,10 +33,29 @@ impl CategoryPartition {
         }
     }
 
-    /// Fail-closed check: `InternalFresh` worlds must never enter fitting or calibration exports.
+    /// Strict fitting firewall (`Astra B17`): only `CalibrationFit` is allowed in fitting banks.
+    #[must_use]
+    pub const fn is_allowed_for_fit(self) -> bool {
+        matches!(self, Self::CalibrationFit)
+    }
+
+    /// Separate `InternalDev` predicate for internal development / model-selection evaluation banks.
+    #[must_use]
+    pub const fn is_allowed_for_dev_eval(self) -> bool {
+        matches!(self, Self::InternalDev)
+    }
+
+    /// Primary `W4A` renderer & Rule-14 single-stage boundary (`CalibrationFit` or `InternalDev`,
+    /// strictly excluding `InternalFresh`).
+    #[must_use]
+    pub const fn permits_primary_fit_or_dev_render(self) -> bool {
+        matches!(self, Self::CalibrationFit | Self::InternalDev)
+    }
+
+    /// Fail-closed check: only `CalibrationFit` worlds may enter fitting or calibration exports.
     #[must_use]
     pub const fn permits_calibration_or_fit_export(self) -> bool {
-        matches!(self, Self::CalibrationFit | Self::InternalDev)
+        self.is_allowed_for_fit()
     }
 
     #[must_use]
@@ -113,11 +133,27 @@ impl LatentRootId {
         }
     }
 
+    /// Domain-separated cryptographic SHA-256 root tape state (`Astra B17`), preventing linear/modular
+    /// cross-partition `(seed_fit, seed_dev)` collisions such as `(0, 242703031592776516)`.
+    #[must_use]
+    pub fn root_digest_sha256(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"portia-choice-tape-v2\0");
+        hasher.update(self.partition.as_str().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.domain.as_str().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.root_seed.to_le_bytes());
+        hasher.update(self.root_index.to_le_bytes());
+        hasher.finalize().into()
+    }
+
     #[must_use]
     pub fn mix_root_entropy(&self) -> u64 {
-        let a = mix64(self.root_seed, self.partition.domain_salt());
-        let b = mix64(self.root_index, self.domain.salt());
-        mix64(a, b)
+        let digest = self.root_digest_sha256();
+        let mut first8 = [0u8; 8];
+        first8.copy_from_slice(&digest[..8]);
+        u64::from_le_bytes(first8)
     }
 }
 
@@ -248,9 +284,22 @@ impl ChoiceTape {
     /// while preserving partition identity and matching `sub/*` overrides.
     #[must_use]
     pub fn sub_tape(&self, salt: u64) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"portia-choice-tape-sub-v2\0");
+        hasher.update(self.root_id.root_digest_sha256());
+        hasher.update(salt.to_le_bytes());
+        let digest: [u8; 32] = hasher.finalize().into();
+        let mut seed_bytes = [0u8; 8];
+        seed_bytes.copy_from_slice(&digest[..8]);
         let mut child_root = self.root_id.clone();
-        child_root.root_seed = mix64(self.root_id.root_seed, salt);
-        Self::with_overrides(child_root, self.forced_overrides.clone())
+        child_root.root_seed = u64::from_le_bytes(seed_bytes);
+        let sub_overrides = self
+            .forced_overrides
+            .iter()
+            .filter(|(k, _)| k.starts_with("sub/"))
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        Self::with_overrides(child_root, sub_overrides)
     }
 
     /// Return a fresh replay copy retaining `root_id` and `forced_overrides` with cleared history.
@@ -292,7 +341,14 @@ impl ChoiceTape {
         let chosen_value = if let Some(&forced) = self.forced_overrides.get(&key) {
             domain_bound.clamp_value(forced)
         } else {
-            let h = mix64(self.root_id.mix_root_entropy(), fnv1a64(&key));
+            let mut hasher = Sha256::new();
+            hasher.update(b"portia-choice-tape-draw-v2\0");
+            hasher.update(self.root_id.root_digest_sha256());
+            hasher.update(key.as_bytes());
+            let digest: [u8; 32] = hasher.finalize().into();
+            let mut h_bytes = [0u8; 8];
+            h_bytes.copy_from_slice(&digest[..8]);
+            let h = u64::from_le_bytes(h_bytes);
             match domain_bound {
                 ChoiceDomain::Index { upper_exclusive } => {
                     if upper_exclusive <= 1 {

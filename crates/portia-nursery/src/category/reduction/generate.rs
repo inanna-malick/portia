@@ -83,7 +83,12 @@ impl ReductionTwinRecipe {
 
 /// Generate a standalone Category-II `ReductionWorldSpec` from `tape`.
 pub fn generate_reduction_world(tape: &mut ChoiceTape) -> ReductionWorldSpec {
-    let attach_upstream = tape.root_id.partition == CategoryPartition::InternalFresh
+    let explicit_non_staged_algebra = tape.forced_overrides.contains_key("world/reduction/algebra")
+        && !tape
+            .forced_overrides
+            .contains_key("world/reduction/upstream_stage");
+    let attach_upstream = !explicit_non_staged_algebra
+        && tape.root_id.partition == CategoryPartition::InternalFresh
         && tape.choose_bool(ShrinkStage::FixedSemantic, "world/reduction/upstream_stage");
     let algebra = if attach_upstream {
         const STAGED_ALGEBRAS: [ReductionAlgebra; 4] = [
@@ -1984,7 +1989,7 @@ pub(crate) fn generate_reduction_twin_from_tapes(
             });
             // Enforce Rule 14: strictly 0 multi-tool upstream stages in fit/dev!
             debug_assert!(
-                !root_id.partition.permits_calibration_or_fit_export()
+                !root_id.partition.permits_primary_fit_or_dev_render()
                     || right.upstream_stage.is_none()
             );
 
