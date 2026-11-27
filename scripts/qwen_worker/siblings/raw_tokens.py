@@ -1,0 +1,347 @@
+"""Unframed raw BPE token generation (`generate_raw_tokens_qwen`) with `register_mux` and `TorchTensorVm` support."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from typing import Any
+
+import torch
+
+from worker_common.banks import (
+    _normalize_kv_slot_id,
+    classify_qwen_stop_token,
+    resolve_fallback_bank_key,
+)
+
+from .common import _resolve_stop_ids, _sample_with_generator
+from .mux_and_vm import (
+    _acquire_tensor_vm,
+    _apply_tensor_vm_to_logits,
+    _build_mux,
+    _mux_effective_bank_label,
+    _prepare_tensor_vm_for_decode,
+    _refresh_logits,
+    _step_mux,
+    _step_tensor_vm_token,
+)
+
+
+def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]:
+    """Unframed raw BPE token generation (`0` `<think>\\n[MODE:` SQL framing, `0` `.lark` mask)
+    supporting either fresh `prompt_token_ids` or incremental `prefix_slot_id` + `append_token_ids`,
+    with optional `Row A2` `BranchlessBankMuxWireSpec` (`register_mux`) and/or `TorchTensorVm` (`tensor_vm_bundle_dir`)."""
+    raw_slot = req.get("slot_id")
+    if raw_slot is None or not str(raw_slot).strip():
+        raw_slot = req.get("kv_slot")
+    slot_id = _normalize_kv_slot_id(raw_slot)
+    prefix_slot_raw = req.get("prefix_slot_id")
+    has_prefix = prefix_slot_raw is not None and bool(str(prefix_slot_raw).strip())
+    raw_prompt = req.get("prompt_token_ids")
+    if raw_prompt is None and "prompt_text" in req:
+        raw_prompt = engine.tokenizer.encode(str(req["prompt_text"]), add_special_tokens=False)
+    has_prompt = isinstance(raw_prompt, list) and len(raw_prompt) > 0
+    if has_prompt and has_prefix:
+        raise ValueError("generate_raw_tokens cannot specify both prompt_token_ids and prefix_slot_id")
+    if not has_prompt and not has_prefix:
+        raise ValueError("generate_raw_tokens requires non-empty prompt_token_ids or prefix_slot_id")
+
+    bank = req.get("bank", "Base")
+    max_new_tokens = int(req.get("max_new_tokens", 64))
+    if max_new_tokens < 0:
+        raise ValueError(f"max_new_tokens ({max_new_tokens}) must be >= 0")
+    temperature = float(req.get("temperature", 0.0))
+    if not math.isfinite(temperature) or temperature < 0.0:
+        raise ValueError(f"temperature ({temperature}) must be finite and >= 0.0")
+    raw_top_p = req.get("top_p")
+    top_p = None if raw_top_p is None else float(raw_top_p)
+    if top_p is not None and (not math.isfinite(top_p) or not (0.0 < top_p <= 1.0)):
+        raise ValueError(f"top_p ({top_p}) must be finite and in (0.0, 1.0]")
+    raw_min_p = req.get("min_p")
+    min_p = None if raw_min_p is None else float(raw_min_p)
+    if min_p is not None and (not math.isfinite(min_p) or not (0.0 <= min_p <= 1.0)):
+        raise ValueError(f"min_p ({min_p}) must be finite and in [0.0, 1.0]")
+
+    raw_seed = req.get("seed")
+    seed = int(raw_seed) if raw_seed is not None else 20261126
+    stop_ids = _resolve_stop_ids(engine, req.get("stop_token_ids"))
+    stop_set = frozenset(stop_ids)
+    raw_mux = req.get("register_mux")
+    mux = _build_mux(engine, raw_mux) if raw_mux is not None else None
+    mux_spec_sha = (
+        hashlib.sha256(json.dumps(raw_mux, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        if raw_mux is not None
+        else None
+    )
+    raw_vm_dir = req.get("tensor_vm_bundle_dir")
+    vm = _acquire_tensor_vm(engine, raw_vm_dir) if raw_vm_dir is not None else None
+    vm_constraint_penalty = (
+        float((vm.manifest.get("config") or {}).get("constraint_logit_penalty", 1e4))
+        if vm is not None
+        else 1e4
+    )
+    cur_banks_sha = getattr(engine, "_mounted_banks_sha256", None)
+
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(seed & 0x7FFF_FFFF_FFFF_FFFF)
+    emitted: list[int] = []
+    raw_stop: int | None = None
+
+    mux_ever_active = False
+    vm_ever_active = False
+    if mux is not None:
+        mux_init_state = int(raw_mux.get("initial_state", 0)) if isinstance(raw_mux, dict) else 0
+        non_base_cols = [bi for bi, bname in enumerate(mux.bank_names) if bname != "Base"]
+
+        def _cur_mux_active() -> bool:
+            st_i = int(mux.state.item())
+            row_i = mux.state_bank_enable[mux.state]
+            return st_i != mux_init_state or any(float(row_i[bi].item()) >= 0.5 for bi in non_base_cols)
+
+        with engine.mux_scope(mux.bank_names, mux.flags_buf):
+            if has_prefix:
+                pfx_slot = _normalize_kv_slot_id(prefix_slot_raw)
+                if pfx_slot != slot_id:
+                    existed = engine.clone_kv_slot(pfx_slot, slot_id)
+                    if not existed:
+                        raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
+                else:
+                    slots = getattr(engine, "_kv_slots", None) or {}
+                    if pfx_slot not in slots:
+                        raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
+                engine.select_kv_slot(slot_id)
+                slot = engine._current_slot()
+                append_ids = [int(t) for t in (req.get("append_token_ids") or [])]
+                mux_matches = (
+                    slot.past_key_values is not None
+                    and getattr(slot, "mux_state", None) is not None
+                    and getattr(slot, "mux_spec_sha256", None) == mux_spec_sha
+                    and getattr(slot, "kv_banks_sha256", None) == cur_banks_sha
+                )
+                if mux_matches:
+                    mux.state = torch.tensor(int(slot.mux_state), dtype=torch.long, device="cpu")
+                    with torch.no_grad():
+                        row0 = mux.state_bank_enable[mux.state].unsqueeze(0)
+                        mux.flags_buf.resize_(row0.shape)
+                        mux.flags_buf.copy_(row0)
+                    if _cur_mux_active():
+                        mux_ever_active = True
+                    if append_ids:
+                        if _step_mux(mux, append_ids, initial_state=mux_init_state):
+                            mux_ever_active = True
+                        engine.prefill("Base", "HarnessPen", "", reset_kv=False, token_batches=[append_ids])
+                    else:
+                        if not slot.session_token_ids:
+                            raise ValueError(f"Slot {slot_id!r} has no session_token_ids and append_token_ids is empty")
+                        eff_bank = _mux_effective_bank_label(mux)
+                        if slot.last_logits is None or getattr(slot, "last_logits_bank", "Uninitialized") != eff_bank:
+                            _refresh_logits(engine, slot, eff_bank, mux=mux)
+                else:
+                    full_ids = [int(t) for t in slot.session_token_ids] + append_ids
+                    if not full_ids:
+                        raise ValueError(f"Slot {slot_id!r} has no session_token_ids and append_token_ids is empty")
+                    if _step_mux(mux, full_ids, initial_state=mux_init_state):
+                        mux_ever_active = True
+                    engine.prefill("Base", "HarnessPen", "", reset_kv=True, token_batches=[full_ids])
+                slot.mux_state = int(mux.state.item())
+                slot.mux_spec_sha256 = mux_spec_sha
+                slot.kv_banks_sha256 = cur_banks_sha
+                slot.last_logits_bank = _mux_effective_bank_label(mux)
+            else:
+                assert isinstance(raw_prompt, list)
+                prompt_ids = [int(t) for t in raw_prompt]
+                reset_kv = bool(req.get("reset_kv", True))
+                engine.select_kv_slot(slot_id)
+                slot = engine._current_slot()
+                if (
+                    not reset_kv
+                    and slot.past_key_values is not None
+                    and getattr(slot, "mux_state", None) is not None
+                    and getattr(slot, "mux_spec_sha256", None) == mux_spec_sha
+                    and getattr(slot, "kv_banks_sha256", None) == cur_banks_sha
+                ):
+                    mux.state = torch.tensor(int(slot.mux_state), dtype=torch.long, device="cpu")
+                    if _cur_mux_active():
+                        mux_ever_active = True
+                    if _step_mux(mux, prompt_ids, initial_state=mux_init_state):
+                        mux_ever_active = True
+                    engine.prefill("Base", "HarnessPen", "", reset_kv=False, token_batches=[prompt_ids])
+                elif not reset_kv and slot.session_token_ids:
+                    full_ids = [int(t) for t in slot.session_token_ids] + prompt_ids
+                    if _step_mux(mux, full_ids, initial_state=mux_init_state):
+                        mux_ever_active = True
+                    engine.prefill("Base", "HarnessPen", "", reset_kv=True, token_batches=[full_ids])
+                else:
+                    if _step_mux(mux, prompt_ids, initial_state=mux_init_state):
+                        mux_ever_active = True
+                    engine.prefill("Base", "HarnessPen", "", reset_kv=True, token_batches=[prompt_ids])
+                slot = engine._current_slot()
+                slot.mux_state = int(mux.state.item())
+                slot.mux_spec_sha256 = mux_spec_sha
+                slot.kv_banks_sha256 = cur_banks_sha
+                slot.last_logits_bank = _mux_effective_bank_label(mux)
+
+            slot = engine._current_slot()
+            if vm is not None:
+                cur_emit_act, cur_cmask, cur_emit_logit_delta = _prepare_tensor_vm_for_decode(
+                    vm, slot.session_token_ids
+                )
+            for step_i in range(max_new_tokens):
+                assert slot.last_logits is not None
+                step_logits = slot.last_logits
+                if vm is not None:
+                    step_logits, did_act = _apply_tensor_vm_to_logits(
+                        step_logits,
+                        vm,
+                        cur_emit_act,
+                        cur_cmask,
+                        cur_emit_logit_delta,
+                        constraint_penalty=vm_constraint_penalty,
+                    )
+                    if did_act:
+                        vm_ever_active = True
+                nxt_tid = _sample_with_generator(
+                    step_logits,
+                    temperature=temperature,
+                    top_p=top_p,
+                    min_p=min_p,
+                    generator=gen,
+                )
+                emitted.append(nxt_tid)
+                if nxt_tid in stop_set:
+                    raw_stop = nxt_tid
+                    if bool(req.get("consume_stop_token", False)):
+                        if vm is not None:
+                            cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_token(vm, nxt_tid)
+                        if _step_mux(mux, [nxt_tid], initial_state=mux_init_state):
+                            mux_ever_active = True
+                        engine.consume_token("Base", nxt_tid)
+                        slot.mux_state = int(mux.state.item())
+                        slot.mux_spec_sha256 = mux_spec_sha
+                        slot.kv_banks_sha256 = cur_banks_sha
+                        slot.last_logits_bank = _mux_effective_bank_label(mux)
+                    break
+                if step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
+                    if vm is not None:
+                        cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_token(vm, nxt_tid)
+                    if _step_mux(mux, [nxt_tid], initial_state=mux_init_state):
+                        mux_ever_active = True
+                    engine.consume_token("Base", nxt_tid)
+                    slot.mux_state = int(mux.state.item())
+                    slot.mux_spec_sha256 = mux_spec_sha
+                    slot.kv_banks_sha256 = cur_banks_sha
+                    slot.last_logits_bank = _mux_effective_bank_label(mux)
+    else:
+        if has_prefix:
+            pfx_slot = _normalize_kv_slot_id(prefix_slot_raw)
+            if pfx_slot != slot_id:
+                existed = engine.clone_kv_slot(pfx_slot, slot_id)
+                if not existed:
+                    raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
+            else:
+                slots = getattr(engine, "_kv_slots", None) or {}
+                if pfx_slot not in slots:
+                    raise ValueError(f"prefix_slot_id {pfx_slot!r} does not exist")
+            engine.select_kv_slot(slot_id)
+            slot = engine._current_slot()
+            append_ids = [int(t) for t in (req.get("append_token_ids") or [])]
+            target_bank = resolve_fallback_bank_key(bank, getattr(engine, "cartridges", {}))
+            if getattr(slot, "mux_spec_sha256", None) is not None:
+                full_ids = [int(t) for t in slot.session_token_ids] + append_ids
+                if not full_ids:
+                    raise ValueError(f"Slot {slot_id!r} has no session_token_ids and append_token_ids is empty")
+                engine.prefill(bank, "HarnessPen", "", reset_kv=True, token_batches=[full_ids])
+                slot.mux_state = None
+                slot.mux_spec_sha256 = None
+                slot.kv_banks_sha256 = cur_banks_sha
+            elif slot.past_key_values is None or getattr(slot, "kv_banks_sha256", None) != cur_banks_sha:
+                slot.past_key_values = None
+                slot.last_logits = None
+                slot.rope_deltas = None
+                if append_ids:
+                    engine.prefill(bank, "HarnessPen", "", reset_kv=False, token_batches=[append_ids])
+                else:
+                    if not slot.session_token_ids:
+                        raise ValueError(f"Slot {slot_id!r} has no session_token_ids and append_token_ids is empty")
+                    engine.refresh_slot_last_logits(bank)
+                slot.mux_state = None
+                slot.mux_spec_sha256 = None
+                slot.kv_banks_sha256 = cur_banks_sha
+            elif append_ids:
+                engine.prefill(bank, "HarnessPen", "", reset_kv=False, token_batches=[append_ids])
+            else:
+                if not slot.session_token_ids and slot.last_logits is None:
+                    raise ValueError(f"Slot {slot_id!r} has no cached logits and append_token_ids is empty")
+                if (
+                    slot.last_logits is None
+                    or getattr(slot, "last_logits_bank", "Uninitialized") != target_bank
+                ) and slot.session_token_ids:
+                    _refresh_logits(engine, slot, bank, mux=None)
+        else:
+            assert isinstance(raw_prompt, list)
+            prompt_ids = [int(t) for t in raw_prompt]
+            reset_kv = bool(req.get("reset_kv", True))
+            engine.select_kv_slot(slot_id)
+            engine.prefill(bank, "HarnessPen", "", reset_kv=reset_kv, token_batches=[prompt_ids])
+            slot = engine._current_slot()
+            slot.mux_state = None
+            slot.mux_spec_sha256 = None
+            slot.kv_banks_sha256 = cur_banks_sha
+
+        slot = engine._current_slot()
+        engine._mount_bank(bank)
+        if vm is not None:
+            cur_emit_act, cur_cmask, cur_emit_logit_delta = _prepare_tensor_vm_for_decode(
+                vm, slot.session_token_ids
+            )
+        for step_i in range(max_new_tokens):
+            assert slot.last_logits is not None
+            step_logits = slot.last_logits
+            if vm is not None:
+                step_logits, did_act = _apply_tensor_vm_to_logits(
+                    step_logits,
+                    vm,
+                    cur_emit_act,
+                    cur_cmask,
+                    cur_emit_logit_delta,
+                    constraint_penalty=vm_constraint_penalty,
+                )
+                if did_act:
+                    vm_ever_active = True
+            nxt_tid = _sample_with_generator(
+                step_logits,
+                temperature=temperature,
+                top_p=top_p,
+                min_p=min_p,
+                generator=gen,
+            )
+            emitted.append(nxt_tid)
+            if nxt_tid in stop_set:
+                raw_stop = nxt_tid
+                if bool(req.get("consume_stop_token", False)):
+                    if vm is not None:
+                        cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_token(vm, nxt_tid)
+                    engine.consume_token(bank, nxt_tid)
+                break
+            if step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
+                if vm is not None:
+                    cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_token(vm, nxt_tid)
+                engine.consume_token(bank, nxt_tid)
+
+    content_ids = emitted[:-1] if raw_stop is not None and emitted else emitted
+    stop_reason = classify_qwen_stop_token(raw_stop)
+    reply: dict[str, Any] = {
+        "status": "generated_raw_tokens",
+        "emitted_token_ids": content_ids,
+        "text": engine._decode_token_ids(content_ids),
+        "stop_reason": stop_reason,
+        "seq_len_after": len(slot.session_token_ids),
+    }
+    if raw_stop is not None:
+        reply["raw_stop_token_id"] = int(raw_stop)
+    if mux is not None:
+        reply["final_mux_state"] = int(mux.state.item())
+        reply["mux_any_active"] = bool(mux_ever_active)
+    if vm is not None:
+        reply["tensor_vm_any_active"] = bool(vm_ever_active)
+    return reply
