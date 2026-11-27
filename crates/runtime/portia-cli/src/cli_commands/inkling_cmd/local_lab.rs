@@ -8,13 +8,7 @@ fn resolve_scripts_dir() -> Result<PathBuf> {
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("scripts"));
-        if let Some(p1) = cwd.parent() {
-            candidates.push(p1.join("scripts"));
-            if let Some(p2) = p1.parent() {
-                candidates.push(p2.join("scripts"));
-            }
-        }
+        candidates.extend(cwd.ancestors().take(5).map(|ancestor| ancestor.join("scripts")));
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors().take(5) {

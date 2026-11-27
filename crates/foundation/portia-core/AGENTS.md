@@ -37,4 +37,4 @@
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-core && CARGO_BUILD_JOBS=2 cargo clippy -p portia-core --all-targets -- -D warnings"
 ```
 
-`tests/workspace_tier_dag_and_hygiene_suite.rs` checks declared normal dependencies against the five tiers and three runtime roles. Separate `cargo tree` resolutions check solver-free libraries/shells, WSM isolation, and a worlds-free production CLI without unifying their features. The same suite caps Rust/Python source directories at eight files per language.
+`tests/workspace_tier_dag_and_hygiene_suite.rs` checks normal dependencies against the five tiers and three runtime roles. `portia-runtime`, `portia-rpc`, and `portia-tui` cannot dev-depend on `portia-compiler`. Separate `cargo tree --edges no-dev` resolutions check normal and build dependencies for solver-free libraries, shells and Tensor VM, WSM and extra-worlds isolation, and a worlds-free production CLI. The same suite caps Rust/Python source directories at eight files per language, skipping hidden directories, `target`, and `__pycache__`.

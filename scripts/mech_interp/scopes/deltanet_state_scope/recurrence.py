@@ -257,6 +257,7 @@ class _DeltaNetRecurrence:
         seq_len = int(x_dn_in.shape[1])
         t_lim = max(0, min(int(t_star), seq_len - 1))
         x_slice = x_dn_in[:, : t_lim + 1, :]  # [1, T, d_model]
+        x_slice = x_slice.to(dtype=dn_mod.in_proj_qkv.weight.dtype)
         T = t_lim + 1
 
         n_v_heads = int(dn_mod.num_v_heads)

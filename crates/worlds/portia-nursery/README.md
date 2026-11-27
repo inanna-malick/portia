@@ -1,6 +1,6 @@
 # `portia-nursery` — Property-Based (`proptest`) Roguelite SQL Worlds
 
-> Back to **[`README.md`](../../README.md)** · Runner CLI: **[`portia-lab`](../portia-lab/AGENTS.md)** (`portia-lab nursery`) · LLM module map: **[`AGENTS.md`](AGENTS.md)**
+> Back to **[`README.md`](../../../README.md)** · Runner CLI: **[`portia-lab`](../portia-lab/AGENTS.md)** (`portia-lab nursery`) · LLM module map: **[`AGENTS.md`](AGENTS.md)**
 
 Static, hand-written agent benchmarks (`20` prompts on one toy database) get memorized or overfit within a few iterations. `portia-nursery` replaces fixed prompt lists with **weighted `proptest` random generators** that roll fresh relational schemas, stack **roguelite modifier cards**, replay parent-to-child multi-turn sessions, verify every action against a shadow SQLite instance, and shrink failures to minimal reproducers.
 

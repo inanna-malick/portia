@@ -98,6 +98,20 @@ def _count_hooks(model: torch.nn.Module) -> int:
 
 
 class TestR213bPatchscopesParity(unittest.TestCase):
+    def test_bf16_upstream_neuron_receptor_auto_selection(self) -> None:
+        tok = _WordLevelToyTokenizer()
+        cfg = Qwen3Config(vocab_size=len(tok.get_vocab()) + 4, hidden_size=16,
+                          intermediate_size=32, num_hidden_layers=2,
+                          num_attention_heads=2, num_key_value_heads=2, head_dim=8)
+        model = Qwen3ForCausalLM(cfg).to(dtype=torch.bfloat16).eval()
+        scorer = LatentScorer(model, tok, model_name="Qwen/Qwen3-0.6B", dark_surface_rank=4)
+        report = attribute_upstream_to_neuron_receptor(
+            scorer, "Next action", token_pos=1, target_layer=None, target_col=None,
+        )
+        self.assertEqual(report.target_layer, 1)
+        self.assertIn(report.target_col, range(cfg.intermediate_size))
+        self.assertTrue(torch.isfinite(torch.tensor(report.target_direct_dla)).item())
+
     def test_bf16_head_and_patchscope_neuron_scan(self) -> None:
         tok = _WordLevelToyTokenizer()
         cfg = Qwen3Config(vocab_size=len(tok.get_vocab()) + 4, hidden_size=16,

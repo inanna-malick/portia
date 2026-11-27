@@ -571,7 +571,8 @@ def attribute_upstream_to_neuron_receptor(
                 continue
             mlp_cand = scorer.layers[l_cand].mlp
             x_cand = mlp_post_norm_box[l_cand]
-            act_cand = F.silu(mlp_cand.gate_proj(x_cand).float()) * mlp_cand.up_proj(x_cand).float()
+            x_cand_proj = x_cand.to(dtype=mlp_cand.gate_proj.weight.dtype)
+            act_cand = F.silu(mlp_cand.gate_proj(x_cand_proj).float()) * mlp_cand.up_proj(x_cand_proj).float()
             dla_cand = (act_cand * (mlp_cand.down_proj.weight.detach().float().T @ u_dla)).abs()
             col_best = int(torch.argmax(dla_cand).item())
             val_best = float(dla_cand[col_best].item())
