@@ -1,0 +1,615 @@
+"""Partition trajectories and solve Fisher reverse-bias slot pairs."""
+from __future__ import annotations
+
+from .. import fisher_compiler as _pkg
+
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import torch
+
+
+def fit_sibling_pair_g_pair_whitener(
+    tensors: Dict[str, torch.Tensor],
+    layer: int,
+    d: int,
+) -> Tuple[Optional[torch.Tensor], int]:
+    """Compute `G_pair = sum_p w_p d_p d_p^T` from `sibling_pairs.post_pos_mean.<L>` & `post_neg_mean.<L>` sidecar keys."""
+    pos_k = f"sibling_pairs.post_pos_mean.{layer}"
+    neg_k = f"sibling_pairs.post_neg_mean.{layer}"
+    if pos_k not in tensors or neg_k not in tensors:
+        return None, 0
+    pos_m = tensors[pos_k].float()
+    neg_m = tensors[neg_k].float()
+    if pos_m.ndim != 2 or neg_m.shape != pos_m.shape or int(pos_m.shape[1]) != int(d):
+        raise ValueError(
+            f"Malformed sibling_pairs midpoint tensors for layer {layer}: pos={tuple(pos_m.shape)}, neg={tuple(neg_m.shape)}, d={d}"
+        )
+    n_pairs = int(pos_m.shape[0])
+    if n_pairs == 0:
+        return _pkg.torch.zeros((d, d), dtype=_pkg.torch.float32), 0
+    w_t = tensors.get("sibling_pairs.world_weights")
+    g_res = _pkg.compute_sibling_pair_midpoint_gram(
+        pos_m,
+        neg_m,
+        world_weights=w_t.float() if w_t is not None else None,
+    )
+    return g_res["g_pair"].to(dtype=_pkg.torch.float32), n_pairs
+
+
+def segment_capture_trajectories(meta: Dict[str, Any], n_rows: int) -> List[int]:
+    if "row_trajectory_ids" in meta and meta["row_trajectory_ids"]:
+        if len(meta["row_trajectory_ids"]) != n_rows:
+            raise ValueError("Capture rows do not align with their world IDs")
+        return [int(x) for x in meta["row_trajectory_ids"]]
+    starts: List[int] = []
+    for ob in meta.get("obligations", []):
+        if ob.get("obligation_id") in _pkg.EPISODE_START_RULES:
+            starts.extend(int(i) for i in ob.get("positive_prompt_indices", []))
+    starts = sorted(set(starts))
+    if not starts:
+        return [0] * n_rows
+    traj_ids = [0] * n_rows
+    cur_t = 0
+    s_ptr = 0
+    for r in range(n_rows):
+        while s_ptr + 1 < len(starts) and r >= starts[s_ptr + 1]:
+            s_ptr += 1
+            cur_t = s_ptr
+        traj_ids[r] = cur_t
+    return traj_ids
+
+
+def _fit_residual_median(rows, traj_ids, fit_trajs):
+    """Choose calibration rows before subsampling so guard worlds cannot set write norms."""
+    if rows is None or not rows.numel():
+        return None
+    if rows.shape[0] != len(traj_ids):
+        raise ValueError("Residual rows do not align with capture trajectory IDs")
+    indices = range(len(traj_ids)) if fit_trajs is None else [
+        i for i, trajectory in enumerate(traj_ids) if trajectory in fit_trajs
+    ]
+    if not indices:
+        return None
+    sampled = indices[::max(1, len(indices) // 4096)]
+    return float(rows[list(sampled)].float().norm(dim=-1).median().item())
+
+
+def segment_capture_episodes(
+    meta: Dict[str, Any],
+    n_rows: int,
+    world_ids: Optional[Sequence[int]] = None,
+) -> List[int]:
+    """
+    Segment flat capture rows into individual multi-turn episodes (~920 episodes across 24 worlds)
+    so `G_pair` stage-midpoint Gram whitening removes per-episode language, persona, blind-schema,
+    and table scenery while `fit_trajs` / `guard_trajs` still split strictly by `world_id`.
+    """
+    w_ids = list(world_ids) if world_ids is not None else _pkg.segment_capture_trajectories(meta, n_rows)
+    ep_start_rules = {"R0_chitchat_ask", "R1_probe_catalog_initial"}
+    starts_set: set[int] = {0}
+    for r in range(1, n_rows):
+        if w_ids[r] != w_ids[r - 1]:
+            starts_set.add(r)
+
+    ob_by_id = {ob.get("obligation_id"): ob for ob in meta.get("obligations", [])}
+    for rid in ep_start_rules:
+        ob = ob_by_id.get(rid)
+        if ob:
+            # The harvester appends the router decision first, then its prefill background.
+            starts_set.update(int(idx) for idx in ob.get("positive_prompt_indices", []))
+
+    starts = sorted(s for s in starts_set if 0 <= s < n_rows)
+    ep_ids = [0] * n_rows
+    cur_e = 0
+    s_ptr = 0
+    for r in range(n_rows):
+        while s_ptr + 1 < len(starts) and r >= starts[s_ptr + 1]:
+            s_ptr += 1
+            cur_e = s_ptr
+        ep_ids[r] = cur_e
+    return ep_ids
+
+
+def split_into_spherical_subcones(
+    X: torch.Tensor,
+    min_internal_cos: float = 0.925,
+    max_subcones: int = 3,
+    min_cluster_size: int = 3,
+) -> List[torch.Tensor]:
+    if X.shape[0] < 2 * min_cluster_size:
+        return [X]
+    Xn = _pkg.F.normalize(X, dim=-1)
+    S = Xn @ Xn.T
+    if float(S.min().item()) >= min_internal_cos:
+        return [X]
+
+    for k in range(2, max_subcones + 1):
+        flat_min = int(S.argmin().item())
+        i0, i1 = flat_min // X.shape[0], flat_min % X.shape[0]
+        centers = [Xn[i0], Xn[i1]]
+        while len(centers) < k:
+            C_stack = _pkg.torch.stack(centers, dim=0)
+            max_sim_to_c = (Xn @ C_stack.T).max(dim=1).values
+            centers.append(Xn[int(max_sim_to_c.argmin().item())])
+        C = _pkg.torch.stack(centers, dim=0)
+        labels = _pkg.torch.zeros(X.shape[0], dtype=_pkg.torch.long)
+        for _ in range(8):
+            labels = (Xn @ C.T).argmax(dim=1)
+            C = _pkg.torch.stack([
+                _pkg.F.normalize(Xn[labels == ci].mean(dim=0), dim=0) if (labels == ci).any() else C[ci]
+                for ci in range(k)
+            ], dim=0)
+
+        clusters = [X[labels == ci] for ci in range(k) if int((labels == ci).sum().item()) >= min_cluster_size]
+        if not clusters:
+            return [X]
+        if sum(c.shape[0] for c in clusters) < X.shape[0]:
+            surv_c = _pkg.torch.stack([_pkg.F.normalize(c.mean(dim=0), dim=0) for c in clusters], dim=0)
+            re_lbl = (Xn @ surv_c.T).argmax(dim=1)
+            clusters = [X[re_lbl == ci] for ci in range(surv_c.shape[0]) if (re_lbl == ci).any()]
+
+        worst_cos = min(
+            float((_pkg.F.normalize(c, dim=-1) @ _pkg.F.normalize(c, dim=-1).T).min().item())
+            for c in clusters
+        )
+        if worst_cos >= min_internal_cos or k == max_subcones:
+            return clusters
+    return [X]
+
+
+def _orient_fit_indices(meta, traj_ids, fit_trajs):
+    return {
+        ob["obligation_id"]: [
+            i for i in ob["positive_prompt_indices"]
+            if fit_trajs is None or traj_ids[i] in fit_trajs
+        ]
+        for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"
+    }
+
+
+def _residual_scales(width_scale, r_med, r_aux_med):
+    target = width_scale
+    if r_med is not None and r_med > 1.0:
+        target = max(0.40 * width_scale, min(6.0 * width_scale, r_med / 21.55))
+    aux = target * 1.15
+    if r_aux_med is not None and r_aux_med > 1.0:
+        aux = min(target * 1.35, r_aux_med / 9.20)
+    return target, aux
+
+
+def build_orient_stage_tables(
+    meta: Dict[str, Any],
+    X_all: torch.Tensor,
+    traj_ids: Sequence[int],
+    allowed_trajs: Optional[set[int]] = None,
+    episode_ids: Optional[Sequence[int]] = None,
+) -> Tuple[Dict[str, torch.Tensor], Dict[int, Dict[str, torch.Tensor]], torch.Tensor]:
+    ep_ids = episode_ids if episode_ids is not None else traj_ids
+    by_rule_rows: Dict[str, List[torch.Tensor]] = {}
+    by_traj_stages: Dict[int, Dict[str, List[torch.Tensor]]] = {}
+    bg_indices: set[int] = set()
+
+    for ob in meta.get("obligations", []):
+        if ob.get("bank_name") != "OrientTrunk":
+            continue
+        rid = ob["obligation_id"]
+        by_rule_rows.setdefault(rid, [])
+        for idx in ob.get("positive_prompt_indices", []):
+            t_id = traj_ids[idx]
+            if allowed_trajs is not None and t_id not in allowed_trajs:
+                continue
+            e_id = ep_ids[idx]
+            row = X_all[idx]
+            by_rule_rows[rid].append(row)
+            by_traj_stages.setdefault(e_id, {}).setdefault(rid, []).append(row)
+        for b_idx in ob.get("background_prompt_indices", []):
+            t_id = traj_ids[b_idx]
+            if allowed_trajs is None or t_id in allowed_trajs:
+                bg_indices.add(int(b_idx))
+
+    traj_means: Dict[int, Dict[str, torch.Tensor]] = {
+        t_id: {rid: _pkg.torch.stack(rows, dim=0).mean(dim=0) for rid, rows in rmap.items()}
+        for t_id, rmap in by_traj_stages.items()
+    }
+    d = int(X_all.shape[1])
+    raw_by_rule = {
+        rid: (_pkg.torch.stack(rows, dim=0) if rows else _pkg.torch.zeros((0, d)))
+        for rid, rows in by_rule_rows.items()
+    }
+    sorted_bg = sorted(bg_indices)
+    X_bg = X_all[sorted_bg] if sorted_bg else _pkg.torch.zeros((0, d))
+    return raw_by_rule, traj_means, X_bg
+
+
+def compute_trajectory_pair_midpoint_gram(
+    traj_means: Dict[int, Dict[str, torch.Tensor]],
+    d: int,
+    protected_contrast_pairs: Sequence[Sequence[str]],
+) -> Tuple[torch.Tensor, int]:
+    rule_global_means: Dict[str, torch.Tensor] = {}
+    all_rules = sorted({rid for stages in traj_means.values() for rid in stages})
+    for r in all_rules:
+        r_rows = [stages[r].double() for stages in traj_means.values() if r in stages]
+        if r_rows:
+            rule_global_means[r] = _pkg.torch.stack(r_rows, dim=0).mean(dim=0)
+
+    contrast_vecs: List[torch.Tensor] = []
+    for pair in protected_contrast_pairs:
+        if len(pair) == 2 and pair[0] in rule_global_means and pair[1] in rule_global_means:
+            diff = rule_global_means[pair[0]] - rule_global_means[pair[1]]
+            if float(diff.norm().item()) > 1e-6:
+                contrast_vecs.append(diff / diff.norm())
+
+    Q_intent = _pkg.torch.linalg.qr(_pkg.torch.stack(contrast_vecs, dim=1))[0] if contrast_vecs else None
+
+    G_pair = _pkg.torch.zeros((d, d), dtype=_pkg.torch.float64)
+    n_pairs_used = 0
+    for i in range(len(all_rules)):
+        ra = all_rules[i]
+        for j in range(i + 1, len(all_rules)):
+            rb = all_rules[j]
+            shared = [
+                0.5 * (stages[ra] + stages[rb]).double()
+                for stages in traj_means.values()
+                if ra in stages and rb in stages
+            ]
+            if len(shared) >= 2:
+                M = _pkg.torch.stack(shared, dim=0)
+                Mc = M - M.mean(dim=0, keepdim=True)
+                if Q_intent is not None:
+                    Mc = Mc - (Mc @ Q_intent) @ Q_intent.T
+                G_pair += (Mc.T @ Mc) / float(len(shared))
+                n_pairs_used += 1
+
+    return G_pair, n_pairs_used
+
+
+def solve_fisher_reverse_bias_slot_pair(
+    X_pos_bal: torch.Tensor,
+    X_neg_list: Sequence[torch.Tensor],
+    X_bg: torch.Tensor,
+    within_centered_blocks: Sequence[torch.Tensor],
+    G_pair: Optional[torch.Tensor] = None,
+    *,
+    pos_weight: float = 95.0,
+    neg_weight: float = 85.0,
+    bg_weight: float = 18.0,
+    within_weight: float = 60.0,
+    pair_weight: float = 180.0,
+    lam: float = 55.0,
+    g_pos: float = 4.2,
+    g_neg: float = -8.0,
+    u_pos: float = 1.0,
+    irls_steps: int = 5,
+    irls_neg_thresh: float = -2.6,
+    irls_neg_mult: float = 2.05,
+    irls_bg_thresh: float = -4.5,
+    min_pos_row_cap: Optional[float] = None,
+    min_neg_row_cap: Optional[float] = None,
+    centroid_ray_up: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    d = int(X_pos_bal.shape[1])
+    s_dev = _pkg.torch.device("cuda") if _pkg.torch.cuda.is_available() else _pkg.torch.device("cpu")
+    Xp = X_pos_bal.to(device=s_dev, dtype=_pkg.torch.float64)
+    np_cnt = max(1, Xp.shape[0])
+
+    G_reg = lam * _pkg.torch.eye(d, device=s_dev, dtype=_pkg.torch.float64)
+    for Xc_raw in within_centered_blocks:
+        if Xc_raw is not None and Xc_raw.shape[0] > 1:
+            Xc = Xc_raw.to(device=s_dev, dtype=_pkg.torch.float64)
+            Xc = Xc - Xc.mean(dim=0, keepdim=True)
+            G_reg = G_reg + (within_weight / float(Xc.shape[0])) * (Xc.T @ Xc)
+
+    if G_pair is not None and pair_weight > 0.0:
+        G_reg = G_reg + pair_weight * G_pair.to(device=s_dev, dtype=_pkg.torch.float64)
+
+    nonempty_negs = [
+        Xn.to(device=s_dev, dtype=_pkg.torch.float32)
+        for Xn in X_neg_list
+        if Xn is not None and Xn.shape[0] > 0
+    ]
+    if X_bg is not None and X_bg.shape[0] > 49152:
+        bg_stride = max(1, X_bg.shape[0] // 49152)
+        X_bg = X_bg[::bg_stride]
+    Xb = X_bg.to(device=s_dev, dtype=_pkg.torch.float32) if (X_bg is not None and X_bg.shape[0] > 0) else None
+
+    w_pos_rows = _pkg.torch.full((np_cnt,), pos_weight / float(np_cnt), device=s_dev, dtype=_pkg.torch.float64)
+    w_neg_rows = [
+        _pkg.torch.full((Xn.shape[0],), (neg_weight / float(len(nonempty_negs))) / float(Xn.shape[0]), device=s_dev, dtype=_pkg.torch.float32)
+        for Xn in nonempty_negs
+    ]
+    w_bg_rows = (
+        _pkg.torch.full((Xb.shape[0],), bg_weight / float(Xb.shape[0]), device=s_dev, dtype=_pkg.torch.float32)
+        if Xb is not None else None
+    )
+    eff_min_p = float(min_pos_row_cap) if min_pos_row_cap is not None else (pos_weight / 14.0)
+    eff_min_n = (
+        float(min_neg_row_cap)
+        if min_neg_row_cap is not None
+        else ((neg_weight / float(max(1, len(nonempty_negs)))) / 14.0)
+    )
+    w_pos_cap = _pkg.torch.clamp(w_pos_rows * 28.0, min=eff_min_p)
+    w_neg_caps = [_pkg.torch.clamp(wn * 18.0, min=eff_min_n) for wn in w_neg_rows]
+    w_bg_cap = _pkg.torch.clamp(w_bg_rows * 48.0, min=bg_weight / 20.0) if w_bg_rows is not None else None
+
+    wg_d = _pkg.torch.zeros(d, device=s_dev, dtype=_pkg.torch.float64)
+    wu_d = _pkg.torch.zeros(d, device=s_dev, dtype=_pkg.torch.float64)
+    pos_irl_floor = max(3.5, g_pos - 0.45)
+
+    for step_idx in range(max(1, irls_steps + 1)):
+        G = G_reg + (Xp.T * w_pos_rows.unsqueeze(0)) @ Xp
+        rhs_g = Xp.T @ (w_pos_rows * g_pos)
+        rhs_u = Xp.T @ (w_pos_rows * u_pos)
+
+        for Xn, wn in zip(nonempty_negs, w_neg_rows):
+            G = G + ((Xn.T * wn.unsqueeze(0)) @ Xn).double()
+            rhs_g = rhs_g + (Xn.T @ (wn * float(g_neg))).double()
+
+        if Xb is not None and w_bg_rows is not None:
+            G = G + ((Xb.T * w_bg_rows.unsqueeze(0)) @ Xb).double()
+            rhs_g = rhs_g + (Xb.T @ (w_bg_rows * float(g_neg))).double()
+
+        wg_d = _pkg.torch.linalg.solve(G, rhs_g)
+        if not centroid_ray_up and step_idx == 0:
+            wu_d = _pkg.torch.linalg.solve(G, rhs_u)
+
+        if step_idx < irls_steps:
+            wg_f = wg_d.float()
+            gp_cur = Xp @ wg_d
+            bad_p = gp_cur < pos_irl_floor
+            if bad_p.any():
+                w_pos_rows = _pkg.torch.where(bad_p, _pkg.torch.minimum(w_pos_rows * 3.5, w_pos_cap), w_pos_rows)
+            for bi, Xn in enumerate(nonempty_negs):
+                gn_cur = Xn @ wg_f
+                bad_n = gn_cur > irls_neg_thresh
+                if bad_n.any():
+                    w_neg_rows[bi] = _pkg.torch.where(
+                        bad_n,
+                        _pkg.torch.minimum(w_neg_rows[bi] * irls_neg_mult, w_neg_caps[bi]),
+                        w_neg_rows[bi],
+                    )
+            if Xb is not None and w_bg_rows is not None and w_bg_cap is not None:
+                gb_cur = Xb @ wg_f
+                bad_b = gb_cur > irls_bg_thresh
+                if bad_b.any():
+                    w_bg_rows = _pkg.torch.where(bad_b, _pkg.torch.minimum(w_bg_rows * 3.2, w_bg_cap), w_bg_rows)
+
+    wg = wg_d.detach().cpu().float()
+    with _pkg.torch.no_grad():
+        if centroid_ray_up:
+            if X_pos_bal.shape[0] > 0:
+                c_pos = _pkg.F.normalize(X_pos_bal.float().mean(dim=0), dim=0)
+                up_vals = X_pos_bal.float() @ c_pos
+                up_mean = float(up_vals.mean().item())
+                wu = c_pos * (u_pos / max(0.10, abs(up_mean))) * (1.0 if up_mean >= 0.0 else -1.0)
+            else:
+                wu = _pkg.torch.zeros(d, dtype=_pkg.torch.float32)
+        else:
+            wu = wu_d.detach().cpu().float()
+            up_vals = X_pos_bal @ wu
+            up_mean = float(up_vals.mean().item()) if up_vals.numel() > 0 else 1.0
+            if abs(up_mean) > 0.05:
+                wu = wu * (u_pos / up_mean)
+
+    return wg, wu
+
+
+def _split_subcones_centered_outliers(
+    X: torch.Tensor,
+    *,
+    min_cos: float = 0.78,
+    max_k: int = 3,
+    min_sz: int = 2,
+    center_mean: bool = False,
+) -> List[torch.Tensor]:
+    if X.shape[0] <= max(1, min_sz) or max_k <= 1:
+        return [X]
+    base = (X - X.mean(dim=0, keepdim=True)) if (center_mean and X.shape[0] >= 8) else X
+    norms = base.norm(dim=-1, keepdim=True)
+    if float(norms.min().item()) < 1e-6:
+        base = X
+    Xn = _pkg.F.normalize(base, dim=-1)
+    S = Xn @ Xn.T
+    if float(S.min().item()) >= min_cos:
+        return [X]
+
+    eff_max = min(max_k, X.shape[0] // max(1, min_sz))
+    if eff_max <= 1:
+        return [X]
+    for k in range(2, eff_max + 1):
+        flat_min = int(S.argmin().item())
+        i0, i1 = flat_min // X.shape[0], flat_min % X.shape[0]
+        centers = [Xn[i0], Xn[i1]]
+        while len(centers) < k:
+            c_stack = _pkg.torch.stack(centers, dim=0)
+            max_sim = (Xn @ c_stack.T).max(dim=1).values
+            centers.append(Xn[int(max_sim.argmin().item())])
+        C = _pkg.torch.stack(centers, dim=0)
+        labels = (Xn @ C.T).argmax(dim=1)
+        for _ in range(6):
+            C = _pkg.torch.stack([
+                _pkg.F.normalize(Xn[labels == ci].mean(dim=0), dim=0) if (labels == ci).any() else C[ci]
+                for ci in range(k)
+            ], dim=0)
+            labels = (Xn @ C.T).argmax(dim=1)
+        clusters = [X[labels == ci] for ci in range(k) if int((labels == ci).sum().item()) >= min_sz]
+        if not clusters:
+            return [X]
+        if sum(c.shape[0] for c in clusters) < X.shape[0]:
+            surv = _pkg.torch.stack([
+                _pkg.F.normalize((base[labels == ci]).mean(dim=0), dim=0)
+                for ci in range(k)
+                if int((labels == ci).sum().item()) >= min_sz
+            ], dim=0)
+            re_lbl = (Xn @ surv.T).argmax(dim=1)
+            clusters = [X[re_lbl == ci] for ci in range(surv.shape[0]) if (re_lbl == ci).any()]
+        worst_cos = min(
+            float((_pkg.F.normalize(c, dim=-1) @ _pkg.F.normalize(c, dim=-1).T).min().item())
+            for c in clusters
+        )
+        if worst_cos >= min_cos or k == eff_max:
+            return clusters
+    return [X]
+
+
+def _solve_two_factor_span_diode(
+    Xp: torch.Tensor,
+    Xn_gate_blocks: Sequence[torch.Tensor],
+    Xn_up_blocks: Sequence[torch.Tensor],
+    within_blocks: Sequence[torch.Tensor],
+    *,
+    Xp_up_ref: Optional[torch.Tensor] = None,
+    Xp_cal_ref: Optional[torch.Tensor] = None,
+    G_pair: Optional[torch.Tensor] = None,
+    max_subcones: int = 2,
+    min_internal_cos: float = 0.82,
+    min_cluster_size: int = 2,
+    center_subcone_mean: bool = False,
+    g_pos: float = 6.0,
+    g_neg_per_block: Optional[Sequence[float]] = None,
+    pos_weight: float = 280.0,
+    neg_weight: float = 250.0,
+    within_weight: float = 35.0,
+    pair_weight: float = 0.0,
+    lam_gate: float = 85.0,
+    lam_up: float = 140.0,
+    irls_steps: int = 8,
+) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+    """
+    Two-factor `SwiGLU` (`w_gate ⊗ w_up`) span-cursor diode solver with Partition-of-Unity ridge:
+      1. Solves `w_up` for `(Xp_up_ref -> +1.0, Xn_up_blocks -> 0.0)` with IRLS clamping on
+         off-cursor `|Xn @ w_up|`, eliminating residual leakage even across the `-1.28` `SiLU` trough.
+      2. Splits `Xp` into unimodal sub-cones (`max_subcones`) without `-8.0` sibling canyons and
+         solves per-subcone `w_gate` against per-block `g_neg_per_block` targets.
+      3. Calibrates per-subcone `alpha_c` via Partition-of-Unity ridge so
+         `∑_c α_c SiLU(Xp_cal @ wg_c) * (Xp_cal @ wu_c) ≈ 1.0`.
+    """
+    d = int(Xp.shape[1])
+    s_dev = _pkg.torch.device("cuda") if _pkg.torch.cuda.is_available() else _pkg.torch.device("cpu")
+    subs = _pkg._split_subcones_centered_outliers(
+        Xp,
+        min_cos=min_internal_cos,
+        max_k=max(1, max_subcones),
+        min_sz=max(1, min_cluster_size),
+        center_mean=center_subcone_mean,
+    )
+
+    Xp_u = (Xp_up_ref if (Xp_up_ref is not None and Xp_up_ref.shape[0] > 0) else Xp).to(
+        device=s_dev, dtype=_pkg.torch.float64
+    )
+    up_negs = [
+        (Xn[:: max(1, Xn.shape[0] // 49152)] if Xn.shape[0] > 49152 else Xn).to(device=s_dev, dtype=_pkg.torch.float32)
+        for Xn in Xn_up_blocks
+        if Xn is not None and Xn.shape[0] > 0
+    ]
+    G_pair_dev = G_pair.to(device=s_dev, dtype=_pkg.torch.float64) if (G_pair is not None and pair_weight > 0.0) else None
+
+    if up_negs:
+        ru = (220.0 / float(max(1, Xp_u.shape[0]))) * Xp_u.sum(dim=0)
+        wn_u_list = [
+            _pkg.torch.full(
+                (Xnu.shape[0],),
+                (300.0 / float(len(up_negs))) / float(Xnu.shape[0]),
+                device=s_dev,
+                dtype=_pkg.torch.float32,
+            )
+            for Xnu in up_negs
+        ]
+        wu_d = _pkg.torch.zeros(d, device=s_dev, dtype=_pkg.torch.float64)
+        for u_step in range(5):
+            Gu = lam_up * _pkg.torch.eye(d, device=s_dev, dtype=_pkg.torch.float64)
+            if G_pair_dev is not None:
+                Gu = Gu + (0.5 * pair_weight) * G_pair_dev
+            Gu = Gu + (220.0 / float(max(1, Xp_u.shape[0]))) * (Xp_u.T @ Xp_u)
+            for Xnu, wnu in zip(up_negs, wn_u_list):
+                Gu = Gu + ((Xnu.T * wnu.unsqueeze(0)) @ Xnu).double()
+            wu_d = _pkg.torch.linalg.solve(Gu, ru)
+            if u_step < 4:
+                wu_f = wu_d.float()
+                for bi, Xnu in enumerate(up_negs):
+                    bad_u = (Xnu @ wu_f).abs() > 0.04
+                    if bad_u.any():
+                        wn_u_list[bi] = _pkg.torch.where(
+                            bad_u, _pkg.torch.clamp(wn_u_list[bi] * 2.8, max=18.0), wn_u_list[bi]
+                        )
+        wu_shared = wu_d.detach().cpu().float()
+    else:
+        c_pos = _pkg.F.normalize(Xp.float().mean(dim=0), dim=0)
+        up_mean = float((Xp.float() @ c_pos).mean().item())
+        wu_shared = c_pos * (1.0 / max(0.10, abs(up_mean))) * (1.0 if up_mean >= 0.0 else -1.0)
+
+    Gg_reg = lam_gate * _pkg.torch.eye(d, device=s_dev, dtype=_pkg.torch.float64)
+    for Xc_raw in within_blocks:
+        if Xc_raw is not None and Xc_raw.shape[0] > 1:
+            Xc = Xc_raw.to(device=s_dev, dtype=_pkg.torch.float64)
+            Xc = Xc - Xc.mean(dim=0, keepdim=True)
+            Gg_reg = Gg_reg + (within_weight / float(Xc.shape[0])) * (Xc.T @ Xc)
+    if G_pair_dev is not None:
+        Gg_reg = Gg_reg + pair_weight * G_pair_dev
+
+    negs_d = [
+        (Xn[:: max(1, Xn.shape[0] // 49152)] if Xn.shape[0] > 49152 else Xn).to(device=s_dev, dtype=_pkg.torch.float32)
+        for Xn in Xn_gate_blocks
+        if Xn is not None and Xn.shape[0] > 0
+    ]
+    if g_neg_per_block is not None and len(g_neg_per_block) == len(Xn_gate_blocks):
+        g_negs = [
+            float(gn_t)
+            for Xn, gn_t in zip(Xn_gate_blocks, g_neg_per_block)
+            if Xn is not None and Xn.shape[0] > 0
+        ]
+    else:
+        g_negs = [-9.2] * len(negs_d)
+
+    raw_pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    for sub in subs:
+        sub_d = sub.to(device=s_dev, dtype=_pkg.torch.float64)
+        wp = _pkg.torch.full(
+            (sub_d.shape[0],), pos_weight / float(max(1, sub_d.shape[0])), device=s_dev, dtype=_pkg.torch.float64
+        )
+        wns = [
+            _pkg.torch.full(
+                (Xn.shape[0],),
+                (neg_weight / float(max(1, len(negs_d)))) / float(Xn.shape[0]),
+                device=s_dev,
+                dtype=_pkg.torch.float32,
+            )
+            for Xn in negs_d
+        ]
+        wp_cap = _pkg.torch.clamp(wp * 32.0, min=pos_weight / 5.0)
+        wn_caps = [_pkg.torch.clamp(wn * 26.0, min=22.0) for wn in wns]
+        wg_d = _pkg.torch.zeros(d, device=s_dev, dtype=_pkg.torch.float64)
+        pos_floor = max(3.6, g_pos - 0.75)
+        for st in range(max(1, irls_steps + 1)):
+            G = Gg_reg + (sub_d.T * wp.unsqueeze(0)) @ sub_d
+            rg = sub_d.T @ (wp * g_pos)
+            for Xn, wn, gn_t in zip(negs_d, wns, g_negs):
+                G = G + ((Xn.T * wn.unsqueeze(0)) @ Xn).double()
+                rg = rg + (Xn.T @ (wn * float(gn_t))).double()
+            wg_d = _pkg.torch.linalg.solve(G, rg)
+            if st < irls_steps:
+                wg_f = wg_d.float()
+                gp_cur = sub_d @ wg_d
+                bad_p = gp_cur < pos_floor
+                if bad_p.any():
+                    wp = _pkg.torch.where(bad_p, _pkg.torch.minimum(wp * 3.2, wp_cap), wp)
+                for bi, (Xn, gn_t) in enumerate(zip(negs_d, g_negs)):
+                    gn_cur = Xn @ wg_f
+                    thresh = max(gn_t + 3.6, -5.2) if gn_t <= -7.0 else (gn_t + 1.4)
+                    bad_n = gn_cur > thresh
+                    if bad_n.any():
+                        wns[bi] = _pkg.torch.where(bad_n, _pkg.torch.minimum(wns[bi] * 3.1, wn_caps[bi]), wns[bi])
+        raw_pairs.append((wg_d.detach().cpu().float(), wu_shared.clone()))
+
+    Xp_cal = Xp_cal_ref if (Xp_cal_ref is not None and Xp_cal_ref.shape[0] > 0) else Xp
+    with _pkg.torch.no_grad():
+        act_cols = [
+            (_pkg.F.silu(Xp_cal.float() @ wg_c) * (Xp_cal.float() @ wu_c)).double()
+            for wg_c, wu_c in raw_pairs
+        ]
+        A = _pkg.torch.stack(act_cols, dim=1)
+        y = _pkg.torch.ones((Xp_cal.shape[0],), dtype=_pkg.torch.float64)
+        ata = A.T @ A + 0.08 * float(max(1, Xp_cal.shape[0])) * _pkg.torch.eye(len(raw_pairs), dtype=_pkg.torch.float64)
+        sol = _pkg.torch.linalg.solve(ata, A.T @ y)
+        alphas = [float(v.clamp(0.03, 1.50).item()) for v in sol]
+    return [(wg_c, wu_c * al_c) for (wg_c, wu_c), al_c in zip(raw_pairs, alphas)]
