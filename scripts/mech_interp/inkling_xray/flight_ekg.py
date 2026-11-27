@@ -117,16 +117,26 @@ def render_episode_flight_ekg(
     if attn_spans_available:
         for c_i in range(1, n_cols):
             prev_g, cur_g = float(attn_goal[c_i - 1]), float(attn_goal[c_i])
-            if prev_g > 0.05 and ((prev_g - cur_g) >= 0.15 or cur_g <= 0.45 * prev_g or cur_g < 0.05):
+            if (
+                np.isfinite(prev_g)
+                and np.isfinite(cur_g)
+                and prev_g > 0.05
+                and ((prev_g - cur_g) >= 0.15 or cur_g <= 0.45 * prev_g or cur_g < 0.05)
+            ):
                 drop_indices.append(c_i)
 
-    # Whitened Visit-41 recurrence matrix `R_{t, t'}` and lag-4 cosine:
+    # Whitened Visit-41 recurrence matrix `R_{t, t'}` and lag-4 cosine (`B4`: NEVER substitute last visit when 41 is absent!):
     step_to_row = {s: idx for idx, s in enumerate(bundle.visit_steps)}
-    v41_row = step_to_row.get(41, max(0, n_visits - 1))
-    v41_states = bundle.tensors["hidden_48"][v41_row].float().cpu().numpy()
-    rec_info = compute_whitened_recurrence_matrix(v41_states, whiten=True)
-    rec_mat = rec_info["recurrence"]
-    lag4_cos = rec_info["max_lag4_cos"].copy()
+    v41_row: int | None = step_to_row.get(41)
+    rec_mat: Any | None = None
+    if v41_row is not None:
+        v41_states = bundle.tensors["hidden_48"][v41_row].float().cpu().numpy()
+        rec_info = compute_whitened_recurrence_matrix(v41_states, whiten=True)
+        rec_mat = rec_info["recurrence"]
+        lag4_cos = rec_info["max_lag4_cos"].copy().astype(np.float32)
+    else:
+        lag4_cos = np.full((n_cols,), np.nan, dtype=np.float32)
+
     deflated_indices: list[int] = []
     orient_ent = np.zeros((n_cols,), dtype=np.float32)
     posture_codes = np.zeros((n_cols,), dtype=np.int32)  # 0=clean, 1=dirty, 2=bounced, 3=deflated, 4=verified
@@ -147,12 +157,21 @@ def render_episode_flight_ekg(
         elif a_row.get("h0_pass") is True:
             posture_codes[idx_c] = 4
 
-    top1_gate_w = bundle.tensors["router_tau8_48"][v41_row, :, 0].float().cpu().numpy()
-    sidecar_gate = (
-        bundle.tensors["sidecar_norm_48"][v41_row].float().cpu().numpy()
-        if "sidecar_norm_48" in bundle.tensors
-        else np.zeros((n_cols,), dtype=np.float32)
-    )
+    if v41_row is not None:
+        raw_top1 = bundle.tensors["router_tau8_48"][v41_row, :, 0].float().cpu().numpy()
+        if "router_observed" in bundle.tensors:
+            v41_router_obs = bundle.tensors["router_observed"][v41_row].cpu().numpy().astype(bool)
+        else:
+            v41_router_obs = bundle.tensors["router_topk_idx"][v41_row, :, 0].cpu().numpy() >= 0
+        top1_gate_w = np.where(v41_router_obs, raw_top1, np.nan).astype(np.float32)
+        sidecar_gate = (
+            bundle.tensors["sidecar_norm_48"][v41_row].float().cpu().numpy()
+            if "sidecar_norm_48" in bundle.tensors
+            else np.zeros((n_cols,), dtype=np.float32)
+        )
+    else:
+        top1_gate_w = np.full((n_cols,), np.nan, dtype=np.float32)
+        sidecar_gate = np.zeros((n_cols,), dtype=np.float32)
 
     # ── Render 5-Panel Episode Flight EKG Figure ──────────────────────────────────
     fig = plt.figure(figsize=(16.8, 13.8), dpi=145, constrained_layout=True)
@@ -193,43 +212,65 @@ def render_episode_flight_ekg(
 
     # Panel 2 (Top-Right): `[T x T]` Whitened `Visit-41` Recurrence Matrix R_{t, t'} + Lag-4 Rut Curve
     ax2 = fig.add_subplot(gs[0, 1])
-    im2 = ax2.imshow(rec_mat, aspect="auto", origin="lower", cmap="coolwarm", vmin=-1.0, vmax=1.0)
-    rut_idx = [i for i, v in enumerate(lag4_cos.tolist()) if v >= 0.85]
-    if rut_idx:
-        ax2.scatter(
-            rut_idx,
-            rut_idx,
-            marker="o",
-            s=38,
-            facecolors="none",
-            edgecolors="#facc15",
-            linewidths=1.5,
-            label=f"Rut cos>=0.85 ({len(rut_idx)})",
+    if rec_mat is not None:
+        im2 = ax2.imshow(rec_mat, aspect="auto", origin="lower", cmap="coolwarm", vmin=-1.0, vmax=1.0)
+        rut_idx = [i for i, v in enumerate(lag4_cos.tolist()) if np.isfinite(v) and v >= 0.85]
+        if rut_idx:
+            ax2.scatter(
+                rut_idx,
+                rut_idx,
+                marker="o",
+                s=38,
+                facecolors="none",
+                edgecolors="#facc15",
+                linewidths=1.5,
+                label=f"Rut cos>=0.85 ({len(rut_idx)})",
+            )
+        if deflated_indices:
+            ax2.scatter(
+                deflated_indices,
+                deflated_indices,
+                marker="*",
+                s=65,
+                color="#22c55e",
+                edgecolors="#111827",
+                linewidths=0.6,
+                label=f"Deflated ({len(deflated_indices)})",
+            )
+        if ax2.get_legend_handles_labels()[0]:
+            ax2.legend(loc="lower right", fontsize=7.2, framealpha=0.88)
+        ax2.set_xticks(x_ticks)
+        ax2.set_xticklabels([t_labels[i] for i in x_ticks], rotation=28, ha="right", fontsize=7)
+        ax2.set_yticks(x_ticks)
+        ax2.set_yticklabels([t_labels[i] for i in x_ticks], fontsize=7)
+        finite_lags = lag4_cos[np.isfinite(lag4_cos)]
+        max_rut = float(finite_lags.max()) if finite_lags.size > 0 else 0.0
+        ax2.set_title(
+            f"2. Whitened Visit-41 (17@2) Recurrence R[t, t'] (max lag4={max_rut:.3f})",
+            fontsize=9.5,
+            fontweight="bold",
         )
-    if deflated_indices:
-        ax2.scatter(
-            deflated_indices,
-            deflated_indices,
-            marker="*",
-            s=65,
-            color="#22c55e",
-            edgecolors="#111827",
-            linewidths=0.6,
-            label=f"Deflated ({len(deflated_indices)})",
+        fig.colorbar(im2, ax=ax2, fraction=0.035, pad=0.02)
+    else:
+        ax2.set_facecolor("#f1f5f9")
+        ax2.set_xticks([])
+        ax2.set_yticks([])
+        ax2.text(
+            0.5,
+            0.5,
+            "Visit-41 (17@2) unavailable",
+            transform=ax2.transAxes,
+            ha="center",
+            va="center",
+            fontsize=10.0,
+            fontweight="bold",
+            color="#475569",
         )
-    if ax2.get_legend_handles_labels()[0]:
-        ax2.legend(loc="lower right", fontsize=7.2, framealpha=0.88)
-    ax2.set_xticks(x_ticks)
-    ax2.set_xticklabels([t_labels[i] for i in x_ticks], rotation=28, ha="right", fontsize=7)
-    ax2.set_yticks(x_ticks)
-    ax2.set_yticklabels([t_labels[i] for i in x_ticks], fontsize=7)
-    max_rut = float(lag4_cos.max()) if lag4_cos.size > 0 else 0.0
-    ax2.set_title(
-        f"2. Whitened Visit-41 (17@2) Recurrence R[t, t'] (max lag4={max_rut:.3f})",
-        fontsize=9.5,
-        fontweight="bold",
-    )
-    fig.colorbar(im2, ax=ax2, fraction=0.035, pad=0.02)
+        ax2.set_title(
+            "2. Whitened Visit-41 (17@2) Recurrence — Visit-41 unavailable",
+            fontsize=9.5,
+            fontweight="bold",
+        )
 
     # Panel 3 (Row 2, Full Width): `BlockAttnRes` 5-Tower + `MessageGate` {Q, K, V, MLP} Trace
     ax3 = fig.add_subplot(gs[1, :])
@@ -281,7 +322,13 @@ def render_episode_flight_ekg(
         ax4.set_xticks(x_ticks)
         ax4.set_xticklabels([t_labels[i] for i in x_ticks], rotation=20, ha="right", fontsize=7.5)
         ax4.set_ylabel("Post-Sink Attention Mass", fontsize=8.2)
-        ax4.set_ylim(-0.02, max(1.02, float(max(attn_goal.max(initial=0.1), attn_cw2.max(initial=0.1)) + 0.1)))
+        finite_g = attn_goal[np.isfinite(attn_goal)]
+        finite_cw = attn_cw2[np.isfinite(attn_cw2)]
+        peak_a4 = max(
+            float(finite_g.max()) if finite_g.size > 0 else 0.1,
+            float(finite_cw.max()) if finite_cw.size > 0 else 0.1,
+        )
+        ax4.set_ylim(-0.02, max(1.02, peak_a4 + 0.1))
         ax4.set_title("4. L23 (v47) Goal-Clause Grounding vs Copy-Head Overwrite (CW-2) & Relative Drop Flares", fontsize=9.5, fontweight="bold")
         ax4.legend(loc="upper right", ncol=6, fontsize=7.3, framealpha=0.90)
         ax4.grid(axis="y", alpha=0.25)
@@ -328,8 +375,16 @@ def render_episode_flight_ekg(
         )
         seen_postures.add(p_code)
 
-    ax5.plot(tx, top1_gate_w, marker="o", linewidth=1.8, color="#7c3aed", label="Visit-41 Top-1 Router Gate")
-    ax5.plot(tx, lag4_cos, marker="d", linewidth=1.6, color="#0f766e", label="Visit-41 Whitened Lag-4 Cos")
+    finite_top1 = top1_gate_w[np.isfinite(top1_gate_w)]
+    finite_lag4 = lag4_cos[np.isfinite(lag4_cos)]
+    if finite_top1.size > 0:
+        ax5.plot(tx, top1_gate_w, marker="o", linewidth=1.8, color="#7c3aed", label="Visit-41 Top-1 Router Gate")
+    else:
+        ax5.plot([], [], linestyle=":", color="#94a3b8", label="Visit-41 router gates unavailable")
+    if finite_lag4.size > 0:
+        ax5.plot(tx, lag4_cos, marker="d", linewidth=1.6, color="#0f766e", label="Visit-41 Whitened Lag-4 Cos")
+    else:
+        ax5.plot([], [], linestyle=":", color="#64748b", label="Visit-41 lag-4 cos unavailable")
     if float(sidecar_gate.max(initial=0.0)) > 0.0:
         ax5.plot(tx, sidecar_gate, marker="*", linewidth=1.7, color="#db2777", label="SLOT#k Sidecar ||Delta||")
     ax5.axhline(0.85, color="#f59e0b", linestyle="--", linewidth=1.0, label="Rut Threshold (0.85)")
@@ -339,7 +394,11 @@ def render_episode_flight_ekg(
     ax5.set_xticks(x_ticks)
     ax5.set_xticklabels([t_labels[i] for i in x_ticks], rotation=20, ha="right", fontsize=7.5)
     ax5.set_ylabel("Gate / Cosine", fontsize=8.2)
-    ax5.set_ylim(-0.02, max(1.22, float(max(lag4_cos.max(initial=0.5), top1_gate_w.max(initial=0.5))) + 0.24))
+    peak_a5 = max(
+        float(finite_lag4.max()) if finite_lag4.size > 0 else 0.5,
+        float(finite_top1.max()) if finite_top1.size > 0 else 0.5,
+    )
+    ax5.set_ylim(-0.02, max(1.22, peak_a5 + 0.24))
     ax5_r.set_ylim(0.0, max(3.0, float(orient_ent.max(initial=1.0)) * 1.28))
     ax5.set_title("5. Live SLOT#k / Router Gate Trace, Visit-41 Rut Monitor, & Actor Supervision Posture", fontsize=9.5, fontweight="bold")
     h5_l, l5_l = ax5.get_legend_handles_labels()

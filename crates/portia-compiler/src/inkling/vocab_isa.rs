@@ -1524,12 +1524,21 @@ fn softcap_logit(raw: f64, cap: f64) -> f64 {
     }
 }
 
+const CARRIER_MASS_CONSERVATION_TOL_NATS: f64 = 1e-3;
+const BG_SOFTCAP_CEILING_TOL_LOGITS: f64 = 1e-4;
+
+fn invert_softcap_ceiling(soft_ceil: f64, logit_softcap: f64) -> f64 {
+    let ratio = (soft_ceil / logit_softcap).clamp(-0.999_999_999_999, 0.999_999_999_999);
+    logit_softcap * ratio.atanh()
+}
+
 /// Bisect shared polar angle `theta_0` in `[theta_min, theta_max]` under exact `30 * tanh((y @ u) / 30)`
 /// softcapping so `u_c = cos(theta_0) * y_neut_hat + sin(theta_0) * v_perp_c` has **identical** intrinsic
-/// carrier cosine across all `13` opcodes while conserving donor partition mass and background-state margins.
+/// carrier cosine across all calibrated opcodes while strictly satisfying **both** donor partition-mass
+/// conservation and background-state softcapped logit ceilings (failing closed if infeasible, `B13.4`).
 #[allow(clippy::too_many_arguments)]
 fn bisect_shared_carrier_theta0(
-    y_neut_cal: &[f64],
+    _y_neut_cal: &[f64],
     y_neut_hat: &[f64],
     y_neut_norm: f64,
     donor_soft_lse: f64,
@@ -1537,7 +1546,7 @@ fn bisect_shared_carrier_theta0(
     v_perp_by_ch: &BTreeMap<ExoChannel, Vec<f64>>,
     y_bg_and_ceils: Option<(&StateMatrix, &[f64])>,
     logit_softcap: f64,
-) -> f64 {
+) -> Result<f64, InklingCompilerError> {
     let theta_min = 0.05_f64;
     let theta_max = std::f64::consts::PI - 0.05_f64;
     let target_single_soft = donor_soft_lse - (target_channels.len() as f64).ln();
@@ -1546,6 +1555,19 @@ fn bisect_shared_carrier_theta0(
     let g_part = |theta: f64| -> f64 {
         softcap_logit(y_neut_norm * theta.cos(), logit_softcap) - target_single_soft
     };
+
+    if g_part(theta_min) < -CARRIER_MASS_CONSERVATION_TOL_NATS
+        || g_part(theta_max) > CARRIER_MASS_CONSERVATION_TOL_NATS
+    {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "bisect_shared_carrier_theta0::donor_partition_infeasible",
+            reason: format!(
+                "neutral carrier norm {y_neut_norm:.4} cannot match target softcapped logit {target_single_soft:.4} on [{theta_min:.3}, {theta_max:.3}] (g_min={:.4}, g_max={:.4})",
+                g_part(theta_min),
+                g_part(theta_max)
+            ),
+        });
+    }
 
     let theta_part = if g_part(theta_min) <= 0.0 {
         theta_min
@@ -1564,11 +1586,21 @@ fn bisect_shared_carrier_theta0(
         0.5 * (lo + hi)
     };
 
+    if g_part(theta_part).abs() > CARRIER_MASS_CONSERVATION_TOL_NATS {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "bisect_shared_carrier_theta0::donor_partition_residual",
+            reason: format!(
+                "carrier angle {theta_part:.6} violated donor partition conservation (|g_part|={:.4e} > {CARRIER_MASS_CONSERVATION_TOL_NATS:.1e})",
+                g_part(theta_part).abs()
+            ),
+        });
+    }
+
     let Some((y_bg, bg_soft_ceils)) = y_bg_and_ceils else {
-        return theta_part;
+        return Ok(theta_part);
     };
     if y_bg.nrows() == 0 {
-        return theta_part;
+        return Ok(theta_part);
     }
 
     let bg_c_dots: Vec<f64> = (0..y_bg.nrows())
@@ -1594,37 +1626,37 @@ fn bisect_shared_carrier_theta0(
         worst
     };
 
-    if bg_violation(theta_part) <= 0.0 {
-        let _ = y_neut_cal;
-        return theta_part;
+    if bg_violation(theta_part) <= BG_SOFTCAP_CEILING_TOL_LOGITS {
+        return Ok(theta_part);
     }
 
-    // Search outward from `theta_part` for the closest feasible `theta_0` satisfying `bg_violation(theta_0) <= 0.0`:
-    let half_pi = 0.5 * std::f64::consts::PI;
-    let mut best_feasible: Option<f64> = None;
-    for &(end_a, end_b) in &[
-        (theta_part, half_pi),
-        (theta_part, theta_max),
-        (theta_part, theta_min),
-    ] {
-        if (end_b - end_a).abs() < 1e-9 || bg_violation(end_b) > 0.0 {
-            continue;
-        }
-        // `end_a == theta_part` has `> 0.0`, `end_b` has `<= 0.0`: bisect toward `theta_part`!
-        let (mut bad_t, mut ok_t) = (end_a, end_b);
-        for _ in 0..64 {
-            let mid = 0.5 * (bad_t + ok_t);
-            if bg_violation(mid) > 0.0 {
-                bad_t = mid;
-            } else {
-                ok_t = mid;
-            }
-        }
-        if best_feasible.is_none_or(|prev| (ok_t - theta_part).abs() < (prev - theta_part).abs()) {
-            best_feasible = Some(ok_t);
+    // Only admit a perturbed angle inside the tight neutral-mass conservation band
+    // `|g_part(theta)| <= CARRIER_MASS_CONSERVATION_TOL_NATS`; if no angle satisfies BOTH
+    // neutral-mass conservation AND background ceilings, fail closed (`B13.4`).
+    let mass_band_half_step = 0.02_f64;
+    let lo_band = (theta_part - mass_band_half_step).max(theta_min);
+    let hi_band = (theta_part + mass_band_half_step).min(theta_max);
+    let mut best_both: Option<f64> = None;
+    for i in 0..=128 {
+        let cand = lo_band + (hi_band - lo_band) * (i as f64 / 128.0);
+        if g_part(cand).abs() <= CARRIER_MASS_CONSERVATION_TOL_NATS * 0.5
+            && bg_violation(cand) <= 0.0
+            && best_both.is_none_or(|prev| (cand - theta_part).abs() < (prev - theta_part).abs())
+        {
+            best_both = Some(cand);
         }
     }
-    best_feasible.unwrap_or(theta_part)
+    if let Some(ok_theta) = best_both {
+        return Ok(ok_theta);
+    }
+
+    Err(InklingCompilerError::InvalidSpec {
+        context: "bisect_shared_carrier_theta0::joint_mass_and_bg_ceiling_infeasible",
+        reason: format!(
+            "no carrier angle satisfies both neutral donor partition-mass conservation (theta_part={theta_part:.5}) and background logit ceiling (bg_violation_at_theta_part={:.4})",
+            bg_violation(theta_part)
+        ),
+    })
 }
 
 /// Multi-depth (`Turn 1 / 4 / 7+ / >= 8,192` depth-bucketed within-group covariance) Fisher ISA compiler
@@ -1983,156 +2015,295 @@ where
 
         if let Some(y_neut_cal) = y_neut_opt {
             let y_neut_norm = l2_norm(&y_neut_cal);
-            if y_neut_norm > 1e-8 {
-                let mu_hat: Vec<f64> = y_neut_cal.iter().map(|&v| v / y_neut_norm).collect();
-                let mut v_perp_by_ch: BTreeMap<ExoChannel, Vec<f64>> = BTreeMap::new();
+            if y_neut_norm <= 1e-8 {
+                return Err(InklingCompilerError::DegenerateReadout {
+                    context: "compile_exo_isa_vocab_patches_multidepth::y_neut_cal",
+                    reason: format!(
+                        "neutral carrier state norm {y_neut_norm:.3e} <= 1e-8 while donor mass conservation was requested"
+                    ),
+                });
+            }
+            let mu_hat: Vec<f64> = y_neut_cal.iter().map(|&v| v / y_neut_norm).collect();
+            let mut v_perp_by_ch: BTreeMap<ExoChannel, Vec<f64>> = BTreeMap::new();
+            for &ch in &target_channels {
+                let v_p = project_orth_unit_against_axis(&unembed_rows[&ch], &mu_hat);
+                v_perp_by_ch.insert(ch, v_p);
+            }
+
+            let mut don_soft_logits = Vec::with_capacity(donor_groups.len());
+            for &d_id in donor_groups.keys() {
+                let u_d = get_unembed_row(d_id, "joint_donor")?;
+                don_soft_logits.push(softcap_logit(dot_f64(&y_neut_cal, u_d), options.logit_softcap));
+            }
+            let lse_donors_soft = logsumexp_f64(&don_soft_logits);
+
+            // Estimate reference `theta_ref` per channel so the perpendicular polish loop directly
+            // enforces the true `bg_soft_ceils` requirement `(cos * c_proj + sin * perp_dot) <= z_ceil`:
+            let mut ref_theta_by_ch: BTreeMap<ExoChannel, f64> = BTreeMap::new();
+            if options.conserve_joint_mass {
+                let target_single = lse_donors_soft - (target_channels.len() as f64).ln();
+                let z_req = invert_softcap_ceiling(target_single, options.logit_softcap);
+                let cos_ref = (z_req / y_neut_norm).clamp(-0.998, 0.998);
+                let th = cos_ref.acos();
                 for &ch in &target_channels {
-                    let v_p = project_orth_unit_against_axis(&unembed_rows[&ch], &mu_hat);
-                    v_perp_by_ch.insert(ch, v_p);
+                    ref_theta_by_ch.insert(ch, th);
                 }
+            } else {
+                for (&don_id, g_chs) in &donor_groups {
+                    let u_d = get_unembed_row(don_id, "group_donor")?;
+                    let s_don = softcap_logit(dot_f64(&y_neut_cal, u_d), options.logit_softcap);
+                    let target_single = s_don - (g_chs.len() as f64).ln();
+                    let z_req = invert_softcap_ceiling(target_single, options.logit_softcap);
+                    let cos_ref = (z_req / y_neut_norm).clamp(-0.998, 0.998);
+                    let th = cos_ref.acos();
+                    for &ch in g_chs {
+                        ref_theta_by_ch.insert(ch, th);
+                    }
+                }
+            }
 
-                // Multi-class margin + background suppression polish on $S^{d-1}(1.0) \cap \hat{y}_{\text{neut}}^\perp$:
-                if target_channels.len() >= 2 {
-                    let sample_norm = l2_norm(y_pos_map[&target_channels[0]].row(0)).max(1.0);
-                    let margin_target =
-                        0.22 * sample_norm / (target_channels.len() as f64).sqrt();
-                    for step_idx in 0..48 {
-                        let mut worst_def = 0.0_f64;
-                        let mut worst_pair: Option<(ExoChannel, ExoChannel, Vec<f64>)> = None;
-                        for &ch in &target_channels {
-                            let ym = &y_pos_map[&ch];
-                            for r in 0..ym.nrows() {
-                                let yr = ym.row(r);
-                                let s_self = dot_f64(yr, &v_perp_by_ch[&ch]);
-                                let mut best_rival = f64::NEG_INFINITY;
-                                let mut rival_ch = ch;
-                                for &oth in &target_channels {
-                                    if oth != ch {
-                                        let s_oth = dot_f64(yr, &v_perp_by_ch[&oth]);
-                                        if s_oth > best_rival {
-                                            best_rival = s_oth;
-                                            rival_ch = oth;
-                                        }
-                                    }
-                                }
-                                let def = margin_target - (s_self - best_rival);
-                                if def > worst_def {
-                                    worst_def = def;
-                                    worst_pair = Some((ch, rival_ch, yr.to_vec()));
-                                }
-                            }
-                        }
+            let bg_raw_ceils: Vec<f64> = bg_soft_ceils
+                .iter()
+                .map(|&sc| invert_softcap_ceiling(sc, options.logit_softcap))
+                .collect();
+            let bg_perp_rows: Vec<(Vec<f64>, f64, f64)> = (0..y_bg_norm.nrows())
+                .map(|r| {
+                    let yr = y_bg_norm.row(r);
+                    let c_proj = dot_f64(yr, &mu_hat);
+                    let a_r: Vec<f64> = (0..d).map(|j| yr[j] - c_proj * mu_hat[j]).collect();
+                    let a_sq = dot_f64(&a_r, &a_r);
+                    (a_r, a_sq, c_proj)
+                })
+                .collect();
 
-                        let mut worst_bg_exc = 0.0_f64;
-                        let mut worst_bg_item: Option<(ExoChannel, Vec<f64>)> = None;
-                        for r in 0..y_bg_norm.nrows() {
-                            let yr = y_bg_norm.row(r);
-                            let c_proj = dot_f64(yr, &mu_hat);
-                            let yr_perp_sq = (dot_f64(yr, yr) - c_proj * c_proj).max(0.0);
-                            if yr_perp_sq <= 1e-8 {
+            let project_channel_onto_bg_cap =
+                |ch: ExoChannel, v_cur: &mut Vec<f64>, sweeps: usize| -> f64 {
+                    let th = ref_theta_by_ch[&ch];
+                    let cos_th = th.cos();
+                    let sin_th = th.sin().max(1e-4);
+                    let mut max_exc = 0.0_f64;
+                    for _ in 0..sweeps {
+                        let mut changed = false;
+                        for ((a_r, a_sq, c_proj), &bg_raw_ceil) in
+                            bg_perp_rows.iter().zip(bg_raw_ceils.iter())
+                        {
+                            if *a_sq <= 1e-12 {
                                 continue;
                             }
-                            let bg_perp_ceil = -0.05 * yr_perp_sq.sqrt();
-                            for &ch in &target_channels {
-                                let exc = dot_f64(yr, &v_perp_by_ch[&ch]) - bg_perp_ceil;
-                                if exc > worst_bg_exc {
-                                    worst_bg_exc = exc;
-                                    worst_bg_item = Some((ch, yr.to_vec()));
+                            let a_norm = a_sq.sqrt();
+                            let default_perp_ceil = -0.05 * a_norm;
+                            let req_perp_ceil = ((bg_raw_ceil - 0.02) - cos_th * c_proj) / sin_th;
+                            let eff_ceil = default_perp_ceil.min(req_perp_ceil);
+                            if eff_ceil <= -0.995 * a_norm {
+                                continue;
+                            }
+                            let cur_dot = dot_f64(a_r, v_cur);
+                            if cur_dot > eff_ceil {
+                                let step = 1.05 * (cur_dot - eff_ceil) / *a_sq;
+                                for j in 0..d {
+                                    v_cur[j] -= step * a_r[j];
                                 }
+                                if l2_norm(v_cur) <= 1e-9 {
+                                    for j in 0..d {
+                                        v_cur[j] = -a_r[j] / a_norm;
+                                    }
+                                } else {
+                                    *v_cur = project_orth_unit_against_axis(v_cur, &mu_hat);
+                                }
+                                changed = true;
                             }
                         }
-
-                        if worst_def <= 0.0 && worst_bg_exc <= 0.0 {
+                        if !changed {
                             break;
                         }
-                        let lr = 0.12 / (1.0 + 0.03 * (step_idx as f64));
-                        if worst_def >= worst_bg_exc {
-                            if let Some((win_ch, riv_ch, yr)) = worst_pair {
-                                let y_perp = project_orth_unit_against_axis(&yr, &mu_hat);
-                                if let Some(vw) = v_perp_by_ch.get_mut(&win_ch) {
-                                    let nudged: Vec<f64> =
-                                        (0..d).map(|j| vw[j] + lr * y_perp[j]).collect();
-                                    *vw = project_orth_unit_against_axis(&nudged, &mu_hat);
-                                }
-                                if riv_ch != win_ch {
-                                    if let Some(vr) = v_perp_by_ch.get_mut(&riv_ch) {
-                                        let nudged: Vec<f64> =
-                                            (0..d).map(|j| vr[j] - 0.5 * lr * y_perp[j]).collect();
-                                        *vr = project_orth_unit_against_axis(&nudged, &mu_hat);
+                    }
+                    for ((a_r, a_sq, c_proj), &bg_raw_ceil) in
+                        bg_perp_rows.iter().zip(bg_raw_ceils.iter())
+                    {
+                        if *a_sq <= 1e-12 {
+                            continue;
+                        }
+                        let default_perp_ceil = -0.05 * a_sq.sqrt();
+                        let req_perp_ceil = ((bg_raw_ceil - 0.02) - cos_th * c_proj) / sin_th;
+                        let eff_ceil = default_perp_ceil.min(req_perp_ceil);
+                        max_exc = max_exc.max(dot_f64(a_r, v_cur) - eff_ceil);
+                    }
+                    max_exc
+                };
+
+            for &ch in &target_channels {
+                if let Some(vc) = v_perp_by_ch.get_mut(&ch) {
+                    let _ = project_channel_onto_bg_cap(ch, vc, 8);
+                }
+            }
+
+            // Multi-class margin + exact spherical-cap background ceiling polish on $S^{d-1}(1.0) \cap \hat{y}_{\text{neut}}^\perp$:
+            let sample_norm = l2_norm(y_pos_map[&target_channels[0]].row(0)).max(1.0);
+            let margin_target = if target_channels.len() >= 2 {
+                0.22 * sample_norm / (target_channels.len() as f64).sqrt()
+            } else {
+                0.0
+            };
+            for step_idx in 0..64 {
+                let mut worst_def = 0.0_f64;
+                let mut worst_pair: Option<(ExoChannel, ExoChannel, Vec<f64>)> = None;
+                if target_channels.len() >= 2 {
+                    for &ch in &target_channels {
+                        let ym = &y_pos_map[&ch];
+                        for r in 0..ym.nrows() {
+                            let yr = ym.row(r);
+                            let s_self = dot_f64(yr, &v_perp_by_ch[&ch]);
+                            let mut best_rival = f64::NEG_INFINITY;
+                            let mut rival_ch = ch;
+                            for &oth in &target_channels {
+                                if oth != ch {
+                                    let s_oth = dot_f64(yr, &v_perp_by_ch[&oth]);
+                                    if s_oth > best_rival {
+                                        best_rival = s_oth;
+                                        rival_ch = oth;
                                     }
                                 }
                             }
-                        } else if let Some((bad_ch, bg_r)) = worst_bg_item {
-                            let bg_perp = project_orth_unit_against_axis(&bg_r, &mu_hat);
-                            if let Some(vb) = v_perp_by_ch.get_mut(&bad_ch) {
-                                let nudged: Vec<f64> =
-                                    (0..d).map(|j| vb[j] - 0.6 * lr * bg_perp[j]).collect();
-                                *vb = project_orth_unit_against_axis(&nudged, &mu_hat);
+                            let def = margin_target - (s_self - best_rival);
+                            if def > worst_def {
+                                worst_def = def;
+                                worst_pair = Some((ch, rival_ch, yr.to_vec()));
                             }
                         }
                     }
                 }
-
-                if options.conserve_joint_mass {
-                    let mut don_soft_logits = Vec::with_capacity(donor_groups.len());
-                    for &d_id in donor_groups.keys() {
-                        let u_d = get_unembed_row(d_id, "joint_donor")?;
-                        don_soft_logits
-                            .push(softcap_logit(dot_f64(&y_neut_cal, u_d), options.logit_softcap));
+                if worst_def <= 0.0 {
+                    break;
+                }
+                let lr = 0.16 / (1.0 + 0.03 * (step_idx as f64));
+                if let Some((win_ch, riv_ch, yr)) = worst_pair {
+                    let y_perp = project_orth_unit_against_axis(&yr, &mu_hat);
+                    if let Some(vw) = v_perp_by_ch.get_mut(&win_ch) {
+                        let nudged: Vec<f64> = (0..d).map(|j| vw[j] + lr * y_perp[j]).collect();
+                        *vw = project_orth_unit_against_axis(&nudged, &mu_hat);
+                        let _ = project_channel_onto_bg_cap(win_ch, vw, 4);
                     }
-                    let lse_donors_soft = logsumexp_f64(&don_soft_logits);
-                    let theta_0 = bisect_shared_carrier_theta0(
+                    if riv_ch != win_ch {
+                        if let Some(vr) = v_perp_by_ch.get_mut(&riv_ch) {
+                            let nudged: Vec<f64> =
+                                (0..d).map(|j| vr[j] - 0.5 * lr * y_perp[j]).collect();
+                            *vr = project_orth_unit_against_axis(&nudged, &mu_hat);
+                            let _ = project_channel_onto_bg_cap(riv_ch, vr, 4);
+                        }
+                    }
+                }
+            }
+            for &ch in &target_channels {
+                if let Some(vc) = v_perp_by_ch.get_mut(&ch) {
+                    let _ = project_channel_onto_bg_cap(ch, vc, 12);
+                }
+            }
+
+            if options.conserve_joint_mass {
+                let theta_0 = bisect_shared_carrier_theta0(
+                    &y_neut_cal,
+                    &mu_hat,
+                    y_neut_norm,
+                    lse_donors_soft,
+                    &target_channels,
+                    &v_perp_by_ch,
+                    Some((&y_bg_norm, &bg_soft_ceils)),
+                    options.logit_softcap,
+                )?;
+                let (cos_t0, sin_t0) = (theta_0.cos(), theta_0.sin());
+                for &ch in &target_channels {
+                    let vp = &v_perp_by_ch[&ch];
+                    let spherical: Vec<f64> =
+                        (0..d).map(|j| cos_t0 * mu_hat[j] + sin_t0 * vp[j]).collect();
+                    unembed_rows.insert(ch, project_unembed_to_unit_sphere(&spherical)?);
+                }
+                let emitted_soft: Vec<f64> = target_channels
+                    .iter()
+                    .map(|ch| {
+                        let u_f32_rt: Vec<f64> = unembed_rows[ch]
+                            .iter()
+                            .map(|&v| f64::from(v as f32))
+                            .collect();
+                        softcap_logit(dot_f64(&y_neut_cal, &u_f32_rt), options.logit_softcap)
+                    })
+                    .collect();
+                let lse_emitted = logsumexp_f64(&emitted_soft);
+                if (lse_emitted - lse_donors_soft).abs() > CARRIER_MASS_CONSERVATION_TOL_NATS {
+                    return Err(InklingCompilerError::InvalidSpec {
+                        context: "compile_exo_isa_vocab_patches_multidepth::joint_mass_verification",
+                        reason: format!(
+                            "emitted vocabulary rows failed joint donor partition-mass conservation (lse_emitted={lse_emitted:.5} vs lse_donors={lse_donors_soft:.5})"
+                        ),
+                    });
+                }
+            } else {
+                for (&don_id, g_chs) in &donor_groups {
+                    let u_d = get_unembed_row(don_id, "group_donor")?;
+                    let s_don = softcap_logit(dot_f64(&y_neut_cal, u_d), options.logit_softcap);
+                    let theta_g = bisect_shared_carrier_theta0(
                         &y_neut_cal,
                         &mu_hat,
                         y_neut_norm,
-                        lse_donors_soft,
-                        &target_channels,
+                        s_don,
+                        g_chs,
                         &v_perp_by_ch,
                         Some((&y_bg_norm, &bg_soft_ceils)),
                         options.logit_softcap,
-                    );
-                    let (cos_t0, sin_t0) = (theta_0.cos(), theta_0.sin());
-                    for &ch in &target_channels {
+                    )?;
+                    let (cos_tg, sin_tg) = (theta_g.cos(), theta_g.sin());
+                    for &ch in g_chs {
                         let vp = &v_perp_by_ch[&ch];
-                        let spherical: Vec<f64> = (0..d)
-                            .map(|j| cos_t0 * mu_hat[j] + sin_t0 * vp[j])
-                            .collect();
+                        let spherical: Vec<f64> =
+                            (0..d).map(|j| cos_tg * mu_hat[j] + sin_tg * vp[j]).collect();
                         unembed_rows.insert(ch, project_unembed_to_unit_sphere(&spherical)?);
                     }
-                } else {
-                    for (&don_id, g_chs) in &donor_groups {
-                        let u_d = get_unembed_row(don_id, "group_donor")?;
-                        let s_don = softcap_logit(dot_f64(&y_neut_cal, u_d), options.logit_softcap);
-                        let theta_g = bisect_shared_carrier_theta0(
-                            &y_neut_cal,
-                            &mu_hat,
-                            y_neut_norm,
-                            s_don,
-                            g_chs,
-                            &v_perp_by_ch,
-                            Some((&y_bg_norm, &bg_soft_ceils)),
-                            options.logit_softcap,
-                        );
-                        let (cos_tg, sin_tg) = (theta_g.cos(), theta_g.sin());
-                        for &ch in g_chs {
-                            let vp = &v_perp_by_ch[&ch];
-                            let spherical: Vec<f64> = (0..d)
-                                .map(|j| cos_tg * mu_hat[j] + sin_tg * vp[j])
+                    let grp_soft: Vec<f64> = g_chs
+                        .iter()
+                        .map(|ch| {
+                            let u_f32_rt: Vec<f64> = unembed_rows[ch]
+                                .iter()
+                                .map(|&v| f64::from(v as f32))
                                 .collect();
-                            unembed_rows.insert(ch, project_unembed_to_unit_sphere(&spherical)?);
-                        }
+                            softcap_logit(dot_f64(&y_neut_cal, &u_f32_rt), options.logit_softcap)
+                        })
+                        .collect();
+                    let lse_grp = logsumexp_f64(&grp_soft);
+                    if (lse_grp - s_don).abs() > CARRIER_MASS_CONSERVATION_TOL_NATS {
+                        return Err(InklingCompilerError::InvalidSpec {
+                            context: "compile_exo_isa_vocab_patches_multidepth::donor_group_mass_verification",
+                            reason: format!(
+                                "emitted donor group {don_id} failed partition-mass conservation (lse_group={lse_grp:.5} vs s_donor={s_don:.5})"
+                            ),
+                        });
                     }
-                }
-            } else {
-                for &ch in &target_channels {
-                    let u_unit = project_unembed_to_unit_sphere(&unembed_rows[&ch])?;
-                    unembed_rows.insert(ch, u_unit);
                 }
             }
         } else {
             for &ch in &target_channels {
                 let u_unit = project_unembed_to_unit_sphere(&unembed_rows[&ch])?;
                 unembed_rows.insert(ch, u_unit);
+            }
+        }
+
+        // Verify background ceiling across ALL emitted `f32`-quantized channel unembed rows (`B13.4`):
+        for &ch in &target_channels {
+            let u_f32_rt: Vec<f64> = unembed_rows[&ch]
+                .iter()
+                .map(|&v| f64::from(v as f32))
+                .collect();
+            for (r, &bg_soft_ceil) in bg_soft_ceils.iter().enumerate() {
+                let s_bg = softcap_logit(
+                    dot_f64(y_bg_norm.row(r), &u_f32_rt),
+                    options.logit_softcap,
+                );
+                if s_bg > bg_soft_ceil + BG_SOFTCAP_CEILING_TOL_LOGITS {
+                    return Err(InklingCompilerError::InvalidSpec {
+                        context: "compile_exo_isa_vocab_patches_multidepth::bg_ceiling_verification",
+                        reason: format!(
+                            "emitted unembed row for {ch} violated background logit ceiling at row {r} (soft_logit={s_bg:.4} > ceil={bg_soft_ceil:.4})"
+                        ),
+                    });
+                }
             }
         }
     } else {
@@ -2220,7 +2391,7 @@ where
                         &v_perp_by_ch,
                         None,
                         options.logit_softcap,
-                    );
+                    )?;
                     let (cos_t0, sin_t0) = (theta_0.cos(), theta_0.sin());
                     for &ch in &target_channels {
                         let vp = &v_perp_by_ch[&ch];
@@ -2244,7 +2415,7 @@ where
                                 &v_perp_by_ch,
                                 None,
                                 options.logit_softcap,
-                            );
+                            )?;
                             let (cos_tg, sin_tg) = (theta_g.cos(), theta_g.sin());
                             for &ch in g_chs {
                                 let vp = &v_perp_by_ch[&ch];

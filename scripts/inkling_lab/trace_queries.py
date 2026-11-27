@@ -414,34 +414,56 @@ def _pin_trace_parquet_paths(
     bundle_dir: str | Path | None = None,
 ) -> tuple[Path | None, Path | None, Path | None, Path | None]:
     """Pin `anchors_pq`, `expert_pq`, and `attn_pq` via a single `current` -> `gen_<uuid>`
-    resolution whenever they reference the same generational `D1` bundle (`[R2-15]`)."""
+    resolution AND verify `generation_manifest.json` member SHA-256 digests + 4-file completeness
+    before DuckDB opens any Parquet member (`[R2-15]`, `B11`)."""
+    scripts_root = str(Path(__file__).resolve().parents[1])
+    if scripts_root not in sys.path:
+        sys.path.insert(0, scripts_root)
+    from inkling_lab.bundle_io import (
+        GENERATION_MANIFEST_FILENAME,
+        resolve_and_verify_bundle_generation,
+        verify_generation_manifest,
+    )
+
     p_anc = Path(anchors_pq) if anchors_pq else None
     p_exp = Path(expert_pq) if expert_pq else None
     p_att = Path(attn_pq) if attn_pq else None
 
     if bundle_dir is not None and str(bundle_dir).strip():
         raw_bdir = Path(bundle_dir)
-        logical_root = (
-            raw_bdir.parent
-            if raw_bdir.name == "current" and os.path.islink(raw_bdir)
-            else raw_bdir
+        is_gen = (
+            (raw_bdir.name == "current" and os.path.lexists(raw_bdir))
+            or os.path.lexists(raw_bdir / "current")
+            or (raw_bdir.name.startswith("gen_") and raw_bdir.parent.name == "generations")
+            or os.path.lexists(raw_bdir / GENERATION_MANIFEST_FILENAME)
         )
-        pinned_dir = _resolve_pinned_generation_dir_once(logical_root)
+        if is_gen:
+            verified = resolve_and_verify_bundle_generation(
+                raw_bdir, allow_large_file_stat_cache=True
+            )
+            pinned_dir = verified.pinned_dir
+            logical_root = verified.logical_bundle_dir
+        else:
+            logical_root = raw_bdir
+            pinned_dir = _resolve_pinned_generation_dir_once(logical_root)
         return (
-            p_anc or (pinned_dir / "anchors.parquet"),
-            p_exp or (pinned_dir / "expert_fires.parquet"),
-            p_att or (pinned_dir / "attn_spans.parquet"),
+            (pinned_dir / "anchors.parquet") if (p_anc is None or p_anc.name == "anchors.parquet") else p_anc,
+            (pinned_dir / "expert_fires.parquet") if (p_exp is None or p_exp.name == "expert_fires.parquet") else p_exp,
+            (pinned_dir / "attn_spans.parquet") if (p_att is None or p_att.name == "attn_spans.parquet") else p_att,
             logical_root,
         )
 
     detected_roots: list[Path] = []
-    explicit_gen_pinned = False
+    explicit_gen_dirs: list[Path] = []
+    manifest_dirs: list[Path] = []
     for cand in (p_anc, p_exp, p_att):
         if cand is None or cand.name not in _STANDARD_BUNDLE_PARQUET_NAMES:
             continue
         parent = cand.parent
         if parent.name.startswith("gen_") and parent.parent.name == "generations":
-            explicit_gen_pinned = True
+            resolved_gen = parent.resolve()
+            if resolved_gen not in explicit_gen_dirs:
+                explicit_gen_dirs.append(resolved_gen)
             continue
         if parent.name == "current" and os.path.lexists(parent):
             root_cand = parent.parent if str(parent.parent) else Path(".")
@@ -450,10 +472,32 @@ def _pin_trace_parquet_paths(
         elif os.path.lexists(parent / "current"):
             if parent not in detected_roots:
                 detected_roots.append(parent)
+        elif os.path.lexists(parent / GENERATION_MANIFEST_FILENAME):
+            if parent not in manifest_dirs:
+                manifest_dirs.append(parent)
 
-    if not explicit_gen_pinned and len(detected_roots) == 1:
+    if len(explicit_gen_dirs) > 1 or (explicit_gen_dirs and detected_roots):
+        raise ValueError(
+            "Conflicting D1 bundle generations passed to mount_trace_views; pin a single generation"
+        )
+
+    if len(explicit_gen_dirs) == 1:
+        pinned_dir = explicit_gen_dirs[0]
+        verify_generation_manifest(pinned_dir, allow_large_file_stat_cache=True)
+        logical_root = pinned_dir.parent.parent
+        return (
+            (pinned_dir / "anchors.parquet") if p_anc is not None else None,
+            (pinned_dir / "expert_fires.parquet") if p_exp is not None else None,
+            (pinned_dir / "attn_spans.parquet") if p_att is not None else None,
+            logical_root,
+        )
+
+    if len(detected_roots) == 1:
         logical_root = detected_roots[0]
-        pinned_dir = _resolve_pinned_generation_dir_once(logical_root)
+        verified = resolve_and_verify_bundle_generation(
+            logical_root, allow_large_file_stat_cache=True
+        )
+        pinned_dir = verified.pinned_dir
 
         def _remap_if_standard(p: Path | None) -> Path | None:
             if p is None or p.name not in _STANDARD_BUNDLE_PARQUET_NAMES:
@@ -466,6 +510,11 @@ def _pin_trace_parquet_paths(
             _remap_if_standard(p_att),
             logical_root,
         )
+
+    if len(manifest_dirs) == 1:
+        pinned_dir = manifest_dirs[0]
+        verify_generation_manifest(pinned_dir, allow_large_file_stat_cache=True)
+        return p_anc, p_exp, p_att, pinned_dir
 
     fallback_root = p_anc.parent if p_anc is not None else None
     return p_anc, p_exp, p_att, fallback_root
@@ -711,7 +760,7 @@ def mount_trace_views(
                         {s_kind} AS span_kind,
                         {s_mass} AS attn_mass
                     FROM attn_spans
-                    WHERE {s_kind} LIKE 'goal_clause%'
+                    WHERE ({s_kind} LIKE 'goal_clause%' OR {s_kind} LIKE 'clause_%')
                       AND {s_vis} IN (23, 47)
                       AND {s_mass} IS NOT NULL
                 ),
@@ -1132,19 +1181,24 @@ def mount_trace_views(
             WHERE raw_task_id != episode_id
             GROUP BY raw_task_id HAVING COUNT(*) = 1
         ), sources AS (
-            SELECT 1 AS priority, * FROM _sqlite_turns_norm
+            SELECT 1 AS priority, CAST(NULL AS VARCHAR) AS d1_arm, * FROM _sqlite_turns_norm
             UNION ALL
             SELECT 2 AS priority,
+                NULLIF(a.group_key, 'default') AS d1_arm,
                 a.* EXCLUDE (legacy_task_id) REPLACE (COALESCE(l.episode_id, a.episode_id) AS episode_id)
             FROM _anchors_turns_norm a
             LEFT JOIN legacy_ids l ON a.legacy_task_id AND a.episode_id = a.raw_task_id AND a.raw_task_id = l.raw_task_id
             UNION ALL
-            SELECT 3 AS priority, * FROM _jsonl_turns_norm
+            SELECT 3 AS priority, CAST(NULL AS VARCHAR) AS d1_arm, * FROM _jsonl_turns_norm
         ), turns AS (
             SELECT episode_id, actor_id, global_step,
                 FIRST(turn_id ORDER BY priority) AS turn_id,
                 FIRST(raw_task_id ORDER BY priority) AS raw_task_id,
-                FIRST(group_key ORDER BY priority) AS group_key,
+                COALESCE(
+                    FIRST(d1_arm ORDER BY priority) FILTER (WHERE d1_arm IS NOT NULL),
+                    FIRST(group_key ORDER BY priority)
+                ) AS group_key,
+                FIRST(d1_arm ORDER BY priority) FILTER (WHERE d1_arm IS NOT NULL) AS observed_d1_arm,
                 FIRST(parent_actor_id ORDER BY priority) FILTER (WHERE parent_actor_id IS NOT NULL) AS parent_actor_id,
                 FIRST(role_stance ORDER BY priority) AS role_stance,
                 FIRST(channel ORDER BY priority) AS channel,
@@ -1232,6 +1286,7 @@ def mount_trace_views(
         WITH turn_rollups AS (
             SELECT episode_id, FIRST(raw_task_id ORDER BY global_step, turn_id) AS task_id,
                    FIRST(group_key ORDER BY global_step, turn_id) AS group_key,
+                   FIRST(observed_d1_arm ORDER BY global_step, turn_id) FILTER (WHERE observed_d1_arm IS NOT NULL) AS observed_d1_arm,
                    COUNT(*) AS turn_rows, COUNT(*) FILTER (WHERE NOT outcome_ok) AS bounced_count,
                    CASE WHEN COUNT(DISTINCT h0_pass_any) = 1 THEN BOOL_AND(h0_pass_any) END AS h0_pass,
                    LAST(posture_after ORDER BY global_step, turn_id) FILTER (WHERE actor_id = 'root') AS root_posture,
@@ -1239,7 +1294,7 @@ def mount_trace_views(
             FROM _turns_merged_v GROUP BY episode_id
         )
         SELECT episode_id, COALESCE(e.task_id, t.task_id) AS task_id,
-               COALESCE(e.group_key, t.group_key) AS group_key,
+               COALESCE(t.observed_d1_arm, e.group_key, t.group_key) AS group_key,
                COALESCE(e.passed, t.h0_pass) AS passed,
                COALESCE(e.explicit_turns, t.turn_rows, 0) AS turns_count,
                COALESCE(t.bounced_count, 0) AS bounced_count,

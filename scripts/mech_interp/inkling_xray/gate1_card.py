@@ -247,10 +247,14 @@ def _convolve_shortconv_impulse_4tap(
     return raw_wake, calibrated_wake
 
 
+class InsufficientGate1LabelsError(ValueError):
+    """Raised when Card 5 lacks labeled `h0_pass == True` or `h0_pass == False` contrast rows (`B11`)."""
+
+
 def render_card5_gate1_diode_router_wake(
     out_png: Path | str,
     *,
-    bundle_dir: Path | str | None = None,
+    bundle_dir: Path | str | Any | None = None,
     skeleton_path: Path | str | None = None,
     cartridge_manifest: dict[str, Any] | Path | str | None = None,
     x_bg_by_habitat: dict[str, Any] | None = None,
@@ -272,6 +276,12 @@ def render_card5_gate1_diode_router_wake(
     import pyarrow.parquet as pq
     from safetensors import safe_open
 
+    from inkling_lab.bundle_io import (
+        BundlePaths,
+        VerifiedBundleGeneration,
+        extract_ordered_site_visits,
+        resolve_and_verify_bundle_generation,
+    )
     from inkling_lab.skeleton import load_inkling_skeleton
 
     if isinstance(cartridge_manifest, dict):
@@ -287,15 +297,25 @@ def render_card5_gate1_diode_router_wake(
     if not isinstance(manifest_obj, dict):
         raise ValueError("cartridge_manifest must decode to a JSON object")
 
+    verified_gen: VerifiedBundleGeneration | None = None
+    if isinstance(bundle_dir, (BundlePaths, VerifiedBundleGeneration)):
+        verified_gen = resolve_and_verify_bundle_generation(bundle_dir)
+    elif bundle_dir is not None and str(bundle_dir).strip():
+        verified_gen = resolve_and_verify_bundle_generation(Path(bundle_dir))
+
     sk_obj: dict[str, Any] | None = None
     if skeleton_path is not None and str(skeleton_path).strip():
         sk_path = Path(skeleton_path)
         if not sk_path.is_file():
             raise FileNotFoundError(f"Skeleton file not found: {sk_path}")
         sk_obj = load_inkling_skeleton(sk_path)
-    elif bundle_dir is not None and str(bundle_dir).strip():
-        b_root = Path(bundle_dir)
-        for cand_sk in (b_root / "inkling_skeleton.safetensors", b_root.parent / "inkling_skeleton.safetensors"):
+    elif verified_gen is not None:
+        b_root = verified_gen.logical_bundle_dir
+        for cand_sk in (
+            verified_gen.pinned_dir / "inkling_skeleton.safetensors",
+            b_root / "inkling_skeleton.safetensors",
+            b_root.parent / "inkling_skeleton.safetensors",
+        ):
             if cand_sk.is_file():
                 sk_obj = load_inkling_skeleton(cand_sk)
                 break
@@ -365,11 +385,9 @@ def render_card5_gate1_diode_router_wake(
     bundle_states_by_visit: dict[int, Any] = {}
     a_rows: list[dict[str, Any]] = []
     n_bundle_anchors = 0
-    if bundle_dir is not None and str(bundle_dir).strip():
-        b_root = Path(bundle_dir)
-        from inkling_lab.bundle_io import resolve_bundle_read_paths
-
-        paths = resolve_bundle_read_paths(b_root, verify=True)
+    if verified_gen is not None:
+        paths = verified_gen.paths
+        b_root = verified_gen.logical_bundle_dir
         anchors_p = paths.anchors_parquet
         states_p = paths.states_safetensors
         if not anchors_p.is_file() or not states_p.is_file():
@@ -382,10 +400,10 @@ def render_card5_gate1_diode_router_wake(
             if not st_key:
                 raise ValueError(f"states.safetensors in {b_root} missing 'mlp_in' and 'resid_post'")
             z_tensor = sf.get_tensor(st_key).float().numpy()
-            sv = (
-                [int(v) for v in sf.get_tensor("site_visits").tolist()]
-                if "site_visits" in sf.keys()
-                else list(range(int(z_tensor.shape[1])))
+            sv = extract_ordered_site_visits(
+                sf,
+                expected_n_sites=int(z_tensor.shape[1]),
+                allow_ordinal_fallback=True,
             )
         if z_tensor.ndim != 3 or int(z_tensor.shape[-1]) != d_model:
             raise ValueError(
@@ -400,8 +418,6 @@ def render_card5_gate1_diode_router_wake(
             return None
         if sg.visit_step in bundle_states_by_visit:
             return bundle_states_by_visit[sg.visit_step]
-        if 41 in bundle_states_by_visit and sg.layer == 17:
-            return bundle_states_by_visit[41]
         raise ValueError(
             f"Bundle states.safetensors missing visit_step={sg.visit_step} ({sg.site_key}) "
             f"(available visits: {sorted(bundle_states_by_visit.keys())})"
@@ -421,11 +437,11 @@ def render_card5_gate1_diode_router_wake(
     explicit_xp = _coerce_2d_states(x_sib_pass, "x_sib_pass") if x_sib_pass is not None else None
     explicit_xf = _coerce_2d_states(x_sib_fail, "x_sib_fail") if x_sib_fail is not None else None
     if explicit_xp is None and not pass_ids:
-        raise ValueError(
+        raise InsufficientGate1LabelsError(
             "Missing labeled X_sib_pass activations (h0_pass == True); refusing unlabeled half-split or synthesis"
         )
     if explicit_xf is None and not fail_ids:
-        raise ValueError(
+        raise InsufficientGate1LabelsError(
             "Missing labeled X_sib_fail activations (h0_pass == False); refusing unlabeled half-split or synthesis"
         )
 

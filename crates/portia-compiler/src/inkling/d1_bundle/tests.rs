@@ -1204,3 +1204,138 @@ fn r2_30c_zero_leak_lock_table_evacuation_and_reentrancy() {
         "dead Weak entries must also be pruned on drop so HashMap capacity never grows unboundedly"
     );
 }
+
+#[test]
+fn astra_b12_idempotent_retry_across_current_switch_and_b11_staging_install() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let d = 8usize;
+
+    // 1. B12: `merge_episode_d1_bundle_into_root` retry after `current` switched (with missing
+    //    top-level compatibility hardlinks simulating interrupted link refresh at `publish.rs:286..293`)
+    //    heals top-level compatibility links and returns the original AnchorId remap with 0 duplicate rows!
+    let root_dir = tmp.path().join("b12_root");
+    let ep_staging_parent = root_dir.join(".episodes_staging");
+    let stage_ep1 = ep_staging_parent.join("attempt-uuid-0001");
+    let stage_ep2 = ep_staging_parent.join("attempt-uuid-0002");
+
+    let (a_ep1, s_ep1, ef_ep1, as_ep1) = synth_generation_fixture(2, 1, true, d);
+    let (a_ep2, s_ep2, ef_ep2, as_ep2) = synth_generation_fixture(3, 2, false, d);
+    write_d1_bundle(&stage_ep1, &a_ep1, &s_ep1, &ef_ep1, &as_ep1).expect("write stage_ep1");
+    write_d1_bundle(&stage_ep2, &a_ep2, &s_ep2, &ef_ep2, &as_ep2).expect("write stage_ep2");
+
+    let (_, remap1) = merge_episode_d1_bundle_into_root(&stage_ep1, &root_dir).expect("merge ep1");
+    assert_eq!(remap1.get(&0), Some(&AnchorId::new(0)));
+    assert_eq!(remap1.get(&1), Some(&AnchorId::new(1)));
+
+    let (paths2, remap2) =
+        merge_episode_d1_bundle_into_root(&stage_ep2, &root_dir).expect("merge ep2");
+    assert_eq!(remap2.get(&0), Some(&AnchorId::new(2)));
+    assert_eq!(remap2.get(&2), Some(&AnchorId::new(4)));
+
+    // Simulate failure right after `current` switched: remove top-level compatibility hardlinks,
+    // then retry `stage_ep2`!
+    std::fs::remove_file(&paths2.anchors_parquet).expect("rm top anchors");
+    std::fs::remove_file(&paths2.states_safetensors).expect("rm top states");
+    let (healed_paths, retry_remap2) =
+        merge_episode_d1_bundle_into_root(&stage_ep2, &root_dir).expect("idempotent retry ep2");
+    assert_eq!(retry_remap2, remap2, "retry must return exact original AnchorIds");
+    assert!(healed_paths.anchors_parquet.is_file(), "retry must heal top-level anchors link");
+    assert!(healed_paths.states_safetensors.is_file(), "retry must heal top-level states link");
+    let rep = validate_d1_bundle_dir(&root_dir).expect("validate after retry");
+    assert_eq!(rep.n_anchors, 5, "idempotent retry must NOT duplicate rows");
+
+    // Conflicting staged payload reusing the same `.episodes_staging/<attempt_id>` MUST fail closed:
+    let (a_conflict, s_conflict, _, _) = synth_generation_fixture(3, 99, true, d);
+    write_d1_bundle(&stage_ep2, &a_conflict, &s_conflict, &[], &[]).expect("overwrite conflict");
+    assert!(
+        merge_episode_d1_bundle_into_root(&stage_ep2, &root_dir).is_err(),
+        "conflicting staged payload for already-committed attempt_id must fail closed"
+    );
+
+    // 2. B12: `append_or_upsert_d1_bundle` with `attempt_id` is idempotent across `current` switch:
+    let append_req = D1AppendBundleRequest {
+        anchors: vec![D1IncomingAnchor {
+            run_id: Some("append-run".into()),
+            task_id: Some("task-append".into()),
+            arm: Some("patch".into()),
+            habitat: Some("swe".into()),
+            actor_id: Some("root".into()),
+            turn_seq: Some(0),
+            anchor_kind: Some("cot_end_handoff".into()),
+            h0_pass: Some(true),
+            ..D1IncomingAnchor::default()
+        }],
+        states: Some(
+            D1StatesTensors::from_f32_slices(
+                vec![41_i16, 47_i16],
+                1,
+                d,
+                &vec![3.0_f32; 2 * d],
+                &vec![3.0_f32; 2 * d],
+                None,
+            )
+            .unwrap(),
+        ),
+        upsert_existing_ids: false,
+        attempt_id: Some("append-attempt-77".into()),
+        ..D1AppendBundleRequest::default()
+    };
+    append_or_upsert_d1_bundle(&root_dir, &append_req).expect("first append");
+    assert_eq!(validate_d1_bundle_dir(&root_dir).unwrap().n_anchors, 6);
+    append_or_upsert_d1_bundle(&root_dir, &append_req).expect("idempotent retry append");
+    assert_eq!(
+        validate_d1_bundle_dir(&root_dir).unwrap().n_anchors,
+        6,
+        "retrying append_or_upsert_d1_bundle with same attempt_id must not duplicate rows"
+    );
+
+    // 3. B11: `install_verified_d1_generation_from_staging` atomically updates an existing `current`
+    //    generation and rejects corrupt digest mismatches without disturbing `current`:
+    let remote_dest = tmp.path().join("b11_remote_dest");
+    write_d1_bundle(&remote_dest, &a_ep1, &s_ep1, &ef_ep1, &as_ep1).expect("seed old gen");
+    assert_eq!(validate_d1_bundle_dir(&remote_dest).unwrap().n_anchors, 2);
+
+    let stage_dl = tmp.path().join("b11_stage_dl");
+    write_d1_bundle(&stage_dl, &a_ep2, &s_ep2, &ef_ep2, &as_ep2).expect("build dl payload");
+    let dl_pinned = resolve_d1_bundle_read_paths(&stage_dl);
+    let dl_rep = validate_d1_bundle_dir(&stage_dl).unwrap();
+    let expected_digests = dl_rep.manifest.unwrap().files;
+
+    // Staging dir with raw 4 files (simulating blob downloads):
+    let raw_dl = tmp.path().join("raw_blobs");
+    std::fs::create_dir_all(&raw_dl).unwrap();
+    for src in [
+        &dl_pinned.anchors_parquet,
+        &dl_pinned.expert_fires_parquet,
+        &dl_pinned.attn_spans_parquet,
+        &dl_pinned.states_safetensors,
+    ] {
+        std::fs::copy(src, raw_dl.join(src.file_name().unwrap())).unwrap();
+    }
+
+    let mut bad_digests = expected_digests.clone();
+    bad_digests.insert("states.safetensors".into(), "00".repeat(32));
+    assert!(
+        install_verified_d1_generation_from_staging(&raw_dl, &remote_dest, Some(&bad_digests))
+            .is_err(),
+        "digest mismatch must fail closed before flipping current"
+    );
+    assert_eq!(
+        validate_d1_bundle_dir(&remote_dest).unwrap().n_anchors,
+        2,
+        "failed staging install must leave prior current generation intact"
+    );
+
+    let installed_paths =
+        install_verified_d1_generation_from_staging(&raw_dl, &remote_dest, Some(&expected_digests))
+            .expect("atomic verified generation install");
+    assert!(!installed_paths
+        .anchors_parquet
+        .components()
+        .any(|c| c.as_os_str() == "current"));
+    let updated_rep = validate_d1_bundle_dir(&remote_dest).unwrap();
+    assert_eq!(
+        updated_rep.n_anchors, 3,
+        "atomic install must update pre-existing current symlink to the new 3-row generation"
+    );
+}

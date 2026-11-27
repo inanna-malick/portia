@@ -1081,31 +1081,62 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
     std::fs::write(&cart_path, cart_bytes).expect("write cart");
     let expected_cart_sha = hex::encode(Sha256::digest(cart_bytes));
 
-    let anchors_bytes = b"PAR1-anchors-mock-PAR1";
-    let fires_bytes = b"PAR1-expert-fires-PAR1";
-    let spans_bytes = b"PAR1-attn-spans-PAR1";
-    let states_bytes = b"safetensors-states-bundle-mock";
-
-    let mk_bundle_shas = |tag: &str| -> (BTreeMap<String, Vec<u8>>, serde_json::Value) {
+    let mk_bundle_shas = |n_rows: usize, run_tag: &str| -> (BTreeMap<String, Vec<u8>>, serde_json::Value) {
+        let seed_dir = tmp.path().join(format!("seed_remote_bundle_{run_tag}"));
+        let anchors: Vec<portia_compiler::inkling::D1AnchorRecord> = (0..n_rows)
+            .map(|idx| portia_compiler::inkling::D1AnchorRecord {
+                anchor_id: portia_core::AnchorId::new(idx as u64),
+                parent_anchor_id: if idx == 0 {
+                    portia_core::AnchorParent::Root
+                } else {
+                    portia_core::AnchorParent::ChildOf(portia_core::AnchorId::new(0))
+                },
+                run_id: run_tag.to_string(),
+                task_id: format!("remote-task-{idx}"),
+                arm: portia_core::exo::D1ExperimentArm::Patch,
+                habitat: "Rust".to_string(),
+                actor_id: "root".to_string(),
+                role_stance: portia_core::ExoRoleStance::Implementer,
+                turn_seq: idx as u32,
+                anchor_kind: portia_core::exo::D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff),
+                episode_verdict: portia_core::exo::EpisodeH0Verdict::Passed,
+                ..portia_compiler::inkling::D1AnchorRecord::default()
+            })
+            .collect();
+        let vals = vec![1.5_f32; n_rows * 16];
+        let st = portia_compiler::inkling::D1StatesTensors::from_f32_slices(
+            vec![41_i16],
+            n_rows,
+            16,
+            &vals,
+            &vals,
+            None,
+        )
+        .expect("seed states");
+        portia_compiler::inkling::write_d1_bundle(&seed_dir, &anchors, &st, &[], &[])
+            .expect("seed bundle");
+        let pinned = portia_compiler::inkling::resolve_d1_bundle_read_paths(&seed_dir);
         let mut map = BTreeMap::new();
         let mut shas = serde_json::Map::new();
-        for (fname, raw) in [
-            (ParquetSafetensorsBundlePaths::ANCHORS_FILENAME, &anchors_bytes[..]),
-            (ParquetSafetensorsBundlePaths::EXPERT_FIRES_FILENAME, &fires_bytes[..]),
-            (ParquetSafetensorsBundlePaths::ATTN_SPANS_FILENAME, &spans_bytes[..]),
-            (ParquetSafetensorsBundlePaths::STATES_FILENAME, &states_bytes[..]),
+        for (fname, fpath) in [
+            (ParquetSafetensorsBundlePaths::ANCHORS_FILENAME, &pinned.anchors_parquet),
+            (
+                ParquetSafetensorsBundlePaths::EXPERT_FIRES_FILENAME,
+                &pinned.expert_fires_parquet,
+            ),
+            (ParquetSafetensorsBundlePaths::ATTN_SPANS_FILENAME, &pinned.attn_spans_parquet),
+            (ParquetSafetensorsBundlePaths::STATES_FILENAME, &pinned.states_safetensors),
         ] {
-            let mut tagged = raw.to_vec();
-            tagged.extend_from_slice(tag.as_bytes());
-            let sha = hex::encode(Sha256::digest(&tagged));
-            map.insert(sha.clone(), tagged);
+            let bytes = std::fs::read(fpath).expect("read seed member");
+            let sha = hex::encode(Sha256::digest(&bytes));
+            map.insert(sha.clone(), bytes);
             shas.insert(fname.to_string(), serde_json::Value::String(sha));
         }
         (map, serde_json::Value::Object(shas))
     };
 
-    let (cap_blobs, cap_bundle_json) = mk_bundle_shas(":cap");
-    let (eval_blobs, eval_bundle_json) = mk_bundle_shas(":eval");
+    let (cap_blobs, cap_bundle_json) = mk_bundle_shas(2, "cap");
+    let (eval_blobs, eval_bundle_json) = mk_bundle_shas(3, "eval");
     let mut initial_blobs = BTreeMap::new();
     initial_blobs.extend(cap_blobs);
     initial_blobs.extend(eval_blobs);
@@ -1290,8 +1321,33 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
             .expect("parse hip_out");
     assert!(hip_rep.passed);
 
-    // 2. `lab-capture --worker-url` (no `--checkpoint-dir`):
+    // 2. `lab-capture --worker-url` (no `--checkpoint-dir`), pre-seeded with a 1-row `current`
+    //    generation to verify B11 atomic generation installation updates `current` -> 2-row generation!
     let cap_out_dir = tmp.path().join("remote_cap_bundle");
+    {
+        let old_a = vec![portia_compiler::inkling::D1AnchorRecord {
+            anchor_id: portia_core::AnchorId::new(0),
+            run_id: "stale-gen".into(),
+            task_id: "stale-task".into(),
+            ..portia_compiler::inkling::D1AnchorRecord::default()
+        }];
+        let old_st = portia_compiler::inkling::D1StatesTensors::from_f32_slices(
+            vec![41_i16],
+            1,
+            16,
+            &[0.25_f32; 16],
+            &[0.25_f32; 16],
+            None,
+        )
+        .unwrap();
+        portia_compiler::inkling::write_d1_bundle(&cap_out_dir, &old_a, &old_st, &[], &[]).unwrap();
+        assert_eq!(
+            portia_compiler::inkling::validate_d1_bundle_dir(&cap_out_dir)
+                .unwrap()
+                .n_anchors,
+            1
+        );
+    }
     let cap_spec = CaptureSpecManifest {
         items: vec![CaptureSpecItem {
             item_id: "c0".to_string(),
@@ -1324,6 +1380,12 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
     }
     let cap_paths = verify_bundle_files_exist(&cap_out_dir).expect("all 4 cap bundle files exist");
     assert!(cap_paths.states_safetensors.is_file());
+    let cap_validated = portia_compiler::inkling::validate_d1_bundle_dir(&cap_out_dir)
+        .expect("remote lab-capture must install verified generation updating current");
+    assert_eq!(
+        cap_validated.n_anchors, 2,
+        "pre-existing 1-row current symlink must advance atomically to downloaded 2-row generation"
+    );
 
     // 3. `lab-eval-patch --worker-url` (no `--checkpoint-dir`, uploads both SafetensorsOverlay & CartridgeManifest arms):
     let eval_out_dir = tmp.path().join("remote_eval_bundle");

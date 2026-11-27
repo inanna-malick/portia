@@ -26,7 +26,7 @@ pub use lock::{
 };
 pub use manifest::{
     resolve_d1_bundle_read_paths, verify_d1_generation_manifest, D1BundleValidationReport,
-    D1GenerationManifest, D1ManifestVerifyError, D1_BUNDLE_SCHEMA_VERSION,
+    D1CommittedAttemptSpan, D1GenerationManifest, D1ManifestVerifyError, D1_BUNDLE_SCHEMA_VERSION,
     D1_GENERATION_MANIFEST_FILENAME, D1_MIN_GENERATION_PRUNE_AGE, D1_MIN_RETAINED_GENERATIONS,
 };
 pub use parquet_io::{
@@ -35,8 +35,10 @@ pub use parquet_io::{
     read_d1_expert_fires_parquet, validate_zero_float_vector_columns,
 };
 pub use publish::{
-    append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, load_hydrated_d1_bundle,
-    merge_episode_d1_bundle_into_root, validate_d1_bundle_dir, write_d1_bundle,
+    append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet,
+    install_verified_d1_generation_from_staging, load_hydrated_d1_bundle,
+    merge_episode_d1_bundle_into_root, merge_episode_d1_bundle_into_root_with_attempt_id,
+    validate_d1_bundle_dir, write_d1_bundle,
 };
 pub use states_io::{
     read_d1_states_safetensors, truncate_d1_states_safetensors_to_anchors, D1StatesTensors,
@@ -348,7 +350,7 @@ impl<'de> Deserialize<'de> for D1AttnSpanRecord {
 
 /// Incoming anchor row for [`append_or_upsert_d1_bundle`], preserving optional `requested_anchor_id`
 /// and signed `parent_anchor_id` (such as `-1` sentinel parent links) for `id_remap` resolution.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct D1IncomingAnchor {
     pub requested_anchor_id: Option<i64>,
     pub parent_anchor_id: Option<i64>,
@@ -790,7 +792,7 @@ impl D1IncomingAnchor {
 }
 
 /// Incoming `expert_fires` row with signed `anchor_id` before `id_remap` resolution.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct D1IncomingExpertFire {
     pub anchor_id: i64,
     pub visit_idx: VisitStepIndex,
@@ -800,7 +802,7 @@ pub struct D1IncomingExpertFire {
 }
 
 /// Incoming `attn_spans` row with signed `anchor_id` before `id_remap` resolution.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct D1IncomingAttnSpan {
     pub anchor_id: i64,
     pub visit_idx: VisitStepIndex,
@@ -819,6 +821,7 @@ pub struct D1AppendBundleRequest {
     pub site_visits: Option<Vec<i16>>,
     pub hidden_size: usize,
     pub upsert_existing_ids: bool,
+    pub attempt_id: Option<String>,
     pub extra_metadata: BTreeMap<String, String>,
 }
 
@@ -832,6 +835,7 @@ impl Default for D1AppendBundleRequest {
             site_visits: None,
             hidden_size: INKLING_HIDDEN_SIZE,
             upsert_existing_ids: true,
+            attempt_id: None,
             extra_metadata: BTreeMap::new(),
         }
     }

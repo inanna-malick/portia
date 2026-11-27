@@ -44,6 +44,7 @@ D1_DERIVED_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
     "global_gqa_span_attn",
     "global_gqa_span_observed",
     "receptor_visit_48",
+    "router_observed",
 )
 
 _ANCHOR_KIND_SHORT_LABELS: dict[str, str] = {
@@ -54,6 +55,7 @@ _ANCHOR_KIND_SHORT_LABELS: dict[str, str] = {
     "post_probe_digest": "post",
     "post_probe_turn": "post",
     "opcode_cursor": "opcur",
+    "k_div_pre_cursor": "kpre",
     "k_div": "kdiv",
 }
 
@@ -145,7 +147,7 @@ def _validate_visit48_bundle_shapes(
             raise ValueError("outlier_rms_topk_traj leading shape must match (n_visits, n_toks)")
         if "outlier_rms_topk_coords" in tensors and tuple(tensors["outlier_rms_topk_coords"].shape) != (k_out,):
             raise ValueError("outlier_rms_topk_coords length must match outlier_rms_topk_traj last dim")
-    for opt_2d in ("sidecar_norm_48", "sidecar_atp_48", "receptor_visit_48"):
+    for opt_2d in ("sidecar_norm_48", "sidecar_atp_48", "receptor_visit_48", "router_observed"):
         if opt_2d in tensors and tuple(tensors[opt_2d].shape) != (n_visits, n_toks):
             raise ValueError(f"{opt_2d} shape {tuple(tensors[opt_2d].shape)} != ({n_visits}, {n_toks})")
     for opt_1d in ("unforced_token_mask", "mid_knew_late_overwrote"):
@@ -251,7 +253,7 @@ def _compute_mid_knew_late_overwrote(
 
 
 def load_visit48_from_d1_bundle(
-    bundle_dir: Path | str,
+    bundle_dir: Path | str | Any,
     *,
     anchor_ids: Sequence[int] | None = None,
     episode_id: str | None = None,
@@ -270,11 +272,25 @@ def load_visit48_from_d1_bundle(
 
     from ..scopes.attribution_patching import compute_softcapped_swiglu_2hop_receptor
 
-    from inkling_lab.bundle_io import resolve_bundle_read_paths
+    from inkling_lab.bundle_io import (
+        BundlePaths,
+        VerifiedBundleGeneration,
+        parse_metadata_site_visits,
+        resolve_and_verify_bundle_generation,
+    )
 
-    raw_path = Path(bundle_dir)
-    root = raw_path.parent if raw_path.is_file() else raw_path
-    paths = resolve_bundle_read_paths(root, verify=True)
+    if isinstance(bundle_dir, (BundlePaths, VerifiedBundleGeneration)):
+        verified_gen = resolve_and_verify_bundle_generation(bundle_dir)
+        paths = verified_gen.paths
+        pinned_dir = verified_gen.pinned_dir
+        root = verified_gen.logical_bundle_dir
+    else:
+        raw_path = Path(bundle_dir)
+        cand_root = raw_path.parent if raw_path.is_file() else raw_path
+        verified_gen = resolve_and_verify_bundle_generation(cand_root)
+        paths = verified_gen.paths
+        pinned_dir = verified_gen.pinned_dir
+        root = verified_gen.logical_bundle_dir
     anchors_path = paths.anchors_parquet
     states_path = paths.states_safetensors
     expert_path = paths.expert_fires_parquet
@@ -347,10 +363,16 @@ def load_visit48_from_d1_bundle(
         st_meta = {str(k): str(v) for k, v in (sf.metadata() or {}).items()}
         st_keys = set(sf.keys())
 
+        meta_visits = parse_metadata_site_visits(st_meta)
         if "site_visits" in st_keys:
-            visit_steps = tuple(int(v) for v in sf.get_tensor("site_visits").tolist())
-        elif "visit_steps_json" in st_meta:
-            visit_steps = tuple(int(v) for v in json.loads(st_meta["visit_steps_json"]))
+            tensor_visits = [int(v) for v in sf.get_tensor("site_visits").tolist()]
+            if meta_visits is not None and tensor_visits != meta_visits:
+                raise ValueError(
+                    f"states.safetensors in {root} has site_visits tensor {tensor_visits} != metadata {meta_visits}"
+                )
+            visit_steps = tuple(tensor_visits)
+        elif meta_visits is not None:
+            visit_steps = tuple(meta_visits)
         elif "resid_post" in st_keys:
             visit_steps = tuple(range(int(sf.get_slice("resid_post").get_shape()[1])))
         elif "hidden_48" in st_keys:
@@ -646,6 +668,7 @@ def load_visit48_from_d1_bundle(
     # ── 4. Router top-8 indices (`255 -> -1`) & `SoftcappedSwiGLU + ShortConv` 2-hop receptor ──
     router_topk_idx = torch.full((n_visits, n_toks, 8), -1, dtype=torch.int32)
     router_tau8_48 = torch.zeros((n_visits, n_toks, 8), dtype=torch.float32)
+    router_observed = torch.zeros((n_visits, n_toks), dtype=torch.bool)
     if expert_path.is_file():
         ef_tbl = pq.read_table(expert_path)
         ef_cols = set(ef_tbl.column_names)
@@ -658,6 +681,7 @@ def load_visit48_from_d1_bundle(
             r_i = step_to_row[v_step]
             c_i = anchor_to_col[aid]
             if "top8_ids" in ef_cols and "top8_weights" in ef_cols:
+                router_observed[r_i, c_i] = True
                 raw_ids = list(ef_row["top8_ids"])[:8]
                 raw_w = list(ef_row["top8_weights"])[:8]
                 for k_i, (eid, ew) in enumerate(zip(raw_ids, raw_w)):
@@ -665,13 +689,18 @@ def load_visit48_from_d1_bundle(
                     router_topk_idx[r_i, c_i, k_i] = -1 if eid_int == D1_PAD_EXPERT_ID_U8 else eid_int
                     router_tau8_48[r_i, c_i, k_i] = 0.0 if eid_int == D1_PAD_EXPERT_ID_U8 else float(ew)
             elif "expert_id" in ef_cols and "gate_weight" in ef_cols:
+                router_observed[r_i, c_i] = True
                 cur_k = scalar_slot_cursor.get((r_i, c_i), 0)
                 if cur_k < 8:
                     eid_int = int(ef_row["expert_id"])
                     router_topk_idx[r_i, c_i, cur_k] = -1 if eid_int == D1_PAD_EXPERT_ID_U8 else eid_int
                     router_tau8_48[r_i, c_i, cur_k] = float(ef_row["gate_weight"])
                     scalar_slot_cursor[(r_i, c_i)] = cur_k + 1
-        router_source = "expert_fires.parquet"
+        router_source = (
+            "expert_fires.parquet"
+            if bool(router_observed.any().item())
+            else "expert_fires.parquet(empty)"
+        )
     elif skeleton_dict is not None:
         # Reconstruct router top-8 directly from `mlp.gate.weight` when `expert_fires.parquet` is absent:
         for v_row, v_step in enumerate(visit_steps):
@@ -688,6 +717,7 @@ def load_visit48_from_d1_bundle(
                 top_w = torch.gather(scores, -1, top_idx)
                 router_topk_idx[v_row, :, :k_r] = top_idx.to(torch.int32)
                 router_tau8_48[v_row, :, :k_r] = top_w.to(torch.float32)
+                router_observed[v_row, :] = True
         router_source = "skeleton_mlp_gate"
     else:
         router_source = "empty_default"
@@ -732,8 +762,12 @@ def load_visit48_from_d1_bundle(
         for row in pq.read_table(attn_path).to_pylist():
             anchor = int(row["anchor_id"])
             visit = int(row["visit_idx"])
-            kind = row["span_kind"]
-            column = 0 if kind.startswith("goal_clause") else span_columns.get(kind)
+            kind = str(row["span_kind"])
+            column = (
+                0
+                if (kind.startswith("goal_clause") or kind.startswith("clause_"))
+                else span_columns.get(kind)
+            )
             if anchor in anchor_to_col and visit in GLOBAL_GQA_VISITS and column is not None:
                 span_rows.append((GLOBAL_GQA_VISITS.index(visit), int(row["head_id"]),
                                   anchor_to_col[anchor], column, float(row["attn_mass"])))
@@ -766,6 +800,7 @@ def load_visit48_from_d1_bundle(
         "msg_beta23": msg_beta23,
         "router_topk_idx": router_topk_idx,
         "router_tau8_48": router_tau8_48,
+        "router_observed": router_observed,
         "block_alpha": block_alpha,
         "outlier_rms_topk_coords": outlier_rms_topk_coords,
         "outlier_rms_topk_traj": outlier_rms_topk_traj,
@@ -793,6 +828,7 @@ def load_visit48_from_d1_bundle(
         **st_meta,
         "source_bundle_format": st_meta.get("schema_version", "portia-exo-bundle-v2.3"),
         "source_bundle_dir": str(root),
+        "pinned_bundle_dir": str(pinned_dir),
         "anchor_selection_mode": selection_mode,
         "selected_anchor_ids_json": json.dumps(sel_ids),
         "tok_indices_json": json.dumps(list(tok_indices)),
@@ -805,6 +841,7 @@ def load_visit48_from_d1_bundle(
         "atp_source": "step_delta_dla_projection" if coda_lens_mode != "unavailable_no_skeleton" else "unavailable_no_skeleton",
         "msg_gate_source": msg_source,
         "router_source": router_source,
+        "router_observed_any": "true" if bool(router_observed.any().item()) else "false",
         "block_alpha_source": block_source,
         "l23_attn_source": l23_source,
         "attn_spans_available": "true" if global_gqa_span_attn is not None else "false",
@@ -826,7 +863,7 @@ def load_visit48_from_d1_bundle(
 
 
 def load_visit48_sidecar(
-    path: Path | str,
+    path: Path | str | Any,
     *,
     anchor_ids: Sequence[int] | None = None,
     episode_id: str | None = None,
@@ -838,9 +875,26 @@ def load_visit48_sidecar(
     """Load a `portia-inkling-visit48-v1` `.safetensors` sidecar OR auto-dispatch a `D1` bundle."""
     from safetensors import safe_open
 
+    from inkling_lab.bundle_io import BundlePaths, GENERATION_MANIFEST_FILENAME, VerifiedBundleGeneration
+
+    if isinstance(path, (BundlePaths, VerifiedBundleGeneration)):
+        return load_visit48_from_d1_bundle(
+            path,
+            anchor_ids=anchor_ids,
+            episode_id=episode_id,
+            turn_id=turn_id,
+            top_k_coda=top_k_coda,
+            skeleton_path=skeleton_path,
+            require_skeleton=require_skeleton,
+        )
+
     sidecar_path = Path(path)
     if sidecar_path.is_dir():
-        if (sidecar_path / "current").is_symlink() or (sidecar_path / "anchors.parquet").is_file():
+        if (
+            (sidecar_path / "current").is_symlink()
+            or (sidecar_path / "anchors.parquet").is_file()
+            or (sidecar_path / GENERATION_MANIFEST_FILENAME).is_file()
+        ):
             return load_visit48_from_d1_bundle(
                 sidecar_path,
                 anchor_ids=anchor_ids,
@@ -912,6 +966,8 @@ def load_visit48_sidecar(
         top_l = tensors["coda_top_logits"].float()
         m_grid = (top_l[..., 0] - top_l[..., 1]) if int(top_l.shape[-1]) > 1 else top_l[..., 0]
         tensors["mid_knew_late_overwrote"] = _compute_mid_knew_late_overwrote(m_grid, visit_steps)
+    if "router_observed" not in tensors and "router_topk_idx" in tensors:
+        tensors["router_observed"] = tensors["router_topk_idx"][..., 0] >= 0
 
     if "l23_clause_attn" not in tensors:
         raise ValueError("Visit48 sidecar missing required tensor l23_clause_attn")

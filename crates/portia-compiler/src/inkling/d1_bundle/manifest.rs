@@ -38,6 +38,19 @@ pub(crate) const REQUIRED_D1_MEMBER_FILENAMES: [&str; 4] = [
 
 const RESOLVE_CURRENT_MAX_ATTEMPTS: usize = 3;
 
+/// Idempotency record persisted inside `generation_manifest.json` so retrying a staged merge
+/// or append after `current` switched recognizes the already-committed attempt, heals top-level
+/// compatibility links, and returns the existing `AnchorId` assignment without duplicating rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct D1CommittedAttemptSpan {
+    pub attempt_id: String,
+    pub staging_digest_sha256: String,
+    pub start_anchor_id: u64,
+    pub anchor_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchor_ids: Vec<u64>,
+}
+
 /// Per-generation seal manifest written to `<bundle_dir>/generations/gen_<uuid>/generation_manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct D1GenerationManifest {
@@ -45,6 +58,8 @@ pub struct D1GenerationManifest {
     pub generation_uuid: String,
     pub n_anchors: usize,
     pub files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub committed_attempts: BTreeMap<String, D1CommittedAttemptSpan>,
 }
 
 /// Summary returned by [` super::validate_d1_bundle_dir `].

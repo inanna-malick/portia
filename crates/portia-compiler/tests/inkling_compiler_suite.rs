@@ -1512,7 +1512,8 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
         }
     }
     let h_bg_4b = StateMatrix::try_new("hb4", 64, d, bg_4b).unwrap();
-    let sep = probe_h_final_channel_separability(&h_pos_4b, None, Some(&groups_4b), 1e-2, INKLING_RMS_EPS).unwrap();
+    let norm_w_4b = vec![4.0_f64; d];
+    let sep = probe_h_final_channel_separability(&h_pos_4b, Some(&norm_w_4b), Some(&groups_4b), 1e-2, INKLING_RMS_EPS).unwrap();
     assert_eq!(sep.cv_confusion_matrix.len(), 13);
     assert_eq!(sep.max_off_diagonal_confusions, 0);
 
@@ -1526,7 +1527,7 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
     assert!(
         evaluate_exo_isa_unembed_lgo_cv(
             &sparse_e, &sparse_u, &tint_ch, &tint_ro, &h_pos_4b, &h_bg_4b,
-            None, None, None, &md_4b_missing_bg_groups, &VocabIsaCompileOptions::default(),
+            Some(&norm_w_4b), None, None, &md_4b_missing_bg_groups, &VocabIsaCompileOptions::default(),
         ).is_err(),
         "evaluate_exo_isa_unembed_lgo_cv must reject missing bg_group_ids to prevent h_bg fold leaks"
     );
@@ -1549,7 +1550,7 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
     assert!(
         evaluate_exo_isa_unembed_lgo_cv(
             &sparse_e, &sparse_u, &tint_ch, &tint_ro, &h_pos_4b, &h_bg_4b,
-            None, None, Some(&carrier_4b), &md_4b_no_carrier_groups, &VocabIsaCompileOptions::default(),
+            Some(&norm_w_4b), None, Some(&carrier_4b), &md_4b_no_carrier_groups, &VocabIsaCompileOptions::default(),
         ).is_err(),
         "evaluate_exo_isa_unembed_lgo_cv must reject carrier_states without carrier_group_ids"
     );
@@ -1561,9 +1562,17 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
         carrier_group_ids: Some(bg_groups_4b),
         depth_drift_weight: 8.0,
     };
+    // B13.4 witness: unscaled d=64 (`||y_bg||_2 == 8.0`, Farkas cap -4.17 > -6.0) must fail closed
+    // rather than returning an infeasible carrier angle!
+    assert!(
+        compile_exo_isa_vocab_patches_multidepth(
+            &sparse_e, &sparse_u, &tint_ch, &tint_ro, Some(&h_pos_4b), Some(&h_bg_4b),
+            None, None, Some(&carrier_4b), Some(&md_4b), &VocabIsaCompileOptions::default(),
+        ).is_err()
+    );
     let sparse_patches = compile_exo_isa_vocab_patches_multidepth(
         &sparse_e, &sparse_u, &tint_ch, &tint_ro, Some(&h_pos_4b), Some(&h_bg_4b),
-        None, None, Some(&carrier_4b), Some(&md_4b), &VocabIsaCompileOptions::default(),
+        Some(&norm_w_4b), None, Some(&carrier_4b), Some(&md_4b), &VocabIsaCompileOptions::default(),
     ).unwrap();
     assert_eq!(sparse_patches.len(), 15);
     let edit_patch = sparse_patches.iter().find(|p| p.token_id == ExoChannel::Edit.token_id()).unwrap();
@@ -1577,7 +1586,7 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
 
     let lgo_cv = evaluate_exo_isa_unembed_lgo_cv(
         &sparse_e, &sparse_u, &tint_ch, &tint_ro, &h_pos_4b, &h_bg_4b,
-        None, None, Some(&carrier_4b), &md_4b, &VocabIsaCompileOptions::default(),
+        Some(&norm_w_4b), None, Some(&carrier_4b), &md_4b, &VocabIsaCompileOptions::default(),
     ).unwrap();
     assert!((lgo_cv.cv_top1_acc - 1.0).abs() < 1e-12 && lgo_cv.max_off_diagonal_confusions == 0);
 
@@ -1863,6 +1872,11 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
         }
     }
     assert_eq!(anchors[0].resolved_repo_slug(), RepoSlug::try_new("happy-dom").unwrap());
+    let mut hf_flat = Vec::with_capacity(anchors.len() * d);
+    for a_idx in 0..anchors.len() {
+        let v47_base = (a_idx * 2 + 1) * d;
+        hf_flat.extend_from_slice(&res_flat[v47_base..v47_base + d]);
+    }
     let d1_states = HydratedLabStatesBundle {
         n_anchors: anchors.len(),
         n_sites: 2,
@@ -1870,7 +1884,11 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
         hidden_size: d,
         mlp_in_flat: mlp_flat,
         resid_post_flat: res_flat,
-        h_final_flat: None,
+        h_final_flat: Some(hf_flat),
+        h_final_present: Some(vec![true; anchors.len()]),
+        final_input_alpha_flat: Some(vec![0.42_f64; anchors.len()]),
+        final_input_alpha_cols: 1,
+        final_input_alpha_present: Some(vec![true; anchors.len()]),
     };
 
     // [witness M-2]: Hyphenated DeepSWE tasks belonging to a SINGLE upstream repo (`happy-dom-*`)
@@ -1931,6 +1949,9 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
     assert!(d1_out.channel_separability.is_some());
     assert_eq!(d1_out.conformal_passed_count, 1);
     assert_eq!(d1_out.conformal_failed_count, 0);
+    assert_eq!(d1_out.deployed_slots_failed_count, 0);
+    assert!(d1_out.readout_certificate.is_measured_final_reader());
+    assert!(d1_out.gate1_certified);
     assert!(!d1_out.conformal_reports.is_empty());
     assert!(d1_out.skeleton_simulation.as_ref().unwrap().passed);
 
@@ -2303,8 +2324,9 @@ fn p0_2_single_row_kdiv_siblings_bg_precursor_dedup_and_zero_free_h_final_append
     .unwrap();
     assert_eq!(dense_compiled.k_div_pairs_distilled, 1);
 
-    // 3. Ban `bf16::ZERO` padding on `h_final_bf16`: appending a row with `h_final_bf16 = None`
-    //    onto `bdir` (which had `Some(hf_full)`) MUST drop `h_final` (`None`) rather than zero-padding!
+    // 3. B10 per-anchor `h_final_present` preservation: appending a sibling row with `h_final_bf16 = None`
+    //    onto `bdir` (which had `Some(hf_full)` across rows 0..7) MUST preserve rows 0..7 with
+    //    `h_final_present = [true; 7] ++ [false]` (`0` whole-column drop, `0` unmasked zero-padding!).
     let mut append_no_hf = D1AppendBundleRequest {
         anchors: vec![D1IncomingAnchor {
             parent_anchor_id: Some(6),
@@ -2327,10 +2349,22 @@ fn p0_2_single_row_kdiv_siblings_bg_precursor_dedup_and_zero_free_h_final_append
     append_no_hf.states =
         Some(D1StatesTensors::from_f32_slices(vec![41_i16], 1, d, &v_fail, &v_fail, None).unwrap());
     let paths_after = append_or_upsert_d1_bundle(&bdir, &append_no_hf).unwrap();
-    let raw_after = D1StatesTensors::read_from_safetensors_path(&paths_after.states_safetensors).unwrap();
+    let raw_after =
+        D1StatesTensors::read_from_safetensors_path(&paths_after.states_safetensors).unwrap();
     assert!(
-        raw_after.h_final_bf16.is_none(),
-        "appending h_final=None onto existing Some(h_final) MUST drop partial h_final rather than padding bf16::ZERO"
+        raw_after.h_final_bf16.is_some(),
+        "appending h_final=None onto existing Some(h_final) must preserve measured h_final rows"
+    );
+    let mut expected_mask = vec![true; 7];
+    expected_mask.push(false);
+    assert_eq!(raw_after.h_final_present, Some(expected_mask));
+    let (_, hyd_after) = load_hydrated_d1_bundle(&bdir).unwrap();
+    for r in 0..7 {
+        assert!(hyd_after.h_final_row(r).unwrap().is_some());
+    }
+    assert!(
+        hyd_after.h_final_row(7).unwrap().is_none(),
+        "unmeasured sibling row 7 must remain missing via h_final_present[7] == false"
     );
 
     // Same invariant across `merge_episode_d1_bundle_into_root`:
@@ -2363,10 +2397,12 @@ fn p0_2_single_row_kdiv_siblings_bg_precursor_dedup_and_zero_free_h_final_append
     let merged_st =
         D1StatesTensors::read_from_safetensors_path(&merged_paths.states_safetensors).unwrap();
     assert_eq!(merged_st.n_anchors, 2);
-    assert!(
-        merged_st.h_final_bf16.is_none(),
-        "merge_episode_d1_bundle_into_root must never pad partial h_final with bf16::ZERO"
-    );
+    assert!(merged_st.h_final_bf16.is_some());
+    assert_eq!(merged_st.h_final_present, Some(vec![true, false]));
+    let (_, merged_hyd) = load_hydrated_d1_bundle(&root_merge).unwrap();
+    let hf0 = merged_hyd.h_final_row(0).unwrap().expect("row 0 measured");
+    assert!((hf0[0] - 1.25).abs() < 1e-2);
+    assert!(merged_hyd.h_final_row(1).unwrap().is_none());
 }
 
 #[test]
@@ -2463,4 +2499,522 @@ fn d1_bundle_suite_pinned_generation_manifest_sha256_and_zero_leak_lock_table() 
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(inproc_d1_lock_table_live_len(), 0);
+}
+
+#[test]
+fn astra_b13_strict_predecision_orient_measured_coda_emitted_slot_and_law7_vocab_guards() {
+    use portia_compiler::inkling::{
+        compile_biorthogonal_layer_alcoves, compile_certified_quiet_alcoves_from_d1_bundle,
+        compile_exo_isa_vocab_patches_multidepth, compile_inkling_from_d1_bundle,
+        compile_inkling_full_stack_exo_manifest, extract_inkling_skeleton,
+        project_embed_to_modula_sphere, project_unembed_to_unit_sphere, AlcoveRoomObligation,
+        D1AnchorRecord, D1BundleCompileOptions, D1ReadoutCertificate, DiodeTargets,
+        FullStackSiteDisposition, HydratedInklingSkeleton, HydratedLabStatesBundle,
+        InklingFullStackExoRecipe, InklingFullStackSiteObligation, SparseVocabTable,
+        StaticRouterOptions, VerifiedQuietAlcove, VocabIsaCompileOptions, VocabRowSource,
+    };
+    use portia_core::coords::{LayerIndex, LoopSiteCoord, TokenOffset, VisitIndex};
+    use portia_core::exo::{
+        D1AnchorKind, EpisodeH0Verdict, ExoAnchorKind, ExoChannel, ExoRoleEnvelope, TrajectoryRole,
+        INKLING_UNPADDED_VOCAB_SIZE,
+    };
+    use portia_core::{AnchorId, AnchorParent, CartridgeBank, ExoRoleStance, TokenId};
+    use safetensors::Dtype;
+    use safetensors_surgeon::quantize_mxfp8_1x32;
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = 32usize;
+    let ckpt_dir = tmp.path().join("b13_ckpt");
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+    std::fs::write(
+        ckpt_dir.join("config.json"),
+        serde_json::json!({
+            "model_type": "inkling2_loop",
+            "hidden_size": d,
+            "moe_intermediate_size": 32,
+            "num_hidden_layers": 24,
+            "n_routed_experts": 16,
+            "num_experts_per_tok": 8,
+            "vocab_size": 256,
+            "unpadded_vocab_size": 256
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut rng = DetRng::new(0xB130_2026);
+    let (gu_q, gu_sc) = quantize_mxfp8_1x32(&vec![0.01_f32; 16 * 64 * d]).unwrap();
+    let (dn_q, dn_sc) = quantize_mxfp8_1x32(&vec![-0.01_f32; 16 * d * 32]).unwrap();
+    let mut base_rw = Vec::with_capacity(16 * d);
+    for e in 0..16usize {
+        let mut r = vec![0.0_f64; d];
+        r[e % d] = 1.0;
+        base_rw.extend_from_slice(&r);
+    }
+    let base_rb = vec![0.0_f64; 16];
+    let mut ckpt_items: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = vec![
+        ("model.llm.embed.weight".into(), Dtype::BF16, vec![256, d], bf16_bytes(&rng.randn_vec(256 * d, 0.2))),
+        ("model.llm.unembed.weight".into(), Dtype::BF16, vec![256, d], bf16_bytes(&rng.randn_vec(256 * d, 0.2))),
+        ("model.llm.norm.weight".into(), Dtype::BF16, vec![d], bf16_bytes(&vec![1.0; d])),
+        ("model.llm.embed_norm.weight".into(), Dtype::BF16, vec![d], bf16_bytes(&vec![1.0; d])),
+        ("model.final_input.norm.weight".into(), Dtype::BF16, vec![d], bf16_bytes(&vec![1.25; d])),
+        ("model.llm.attn_res.output_query".into(), Dtype::BF16, vec![d], bf16_bytes(&rng.randn_vec(d, 0.2))),
+    ];
+    for l in 0..24usize {
+        if l < 23 {
+            let qr = if (l + 1) % 6 == 5 { 3 } else { 1 };
+            ckpt_items.push((
+                format!("model.llm.attn_res.attn_queries.{l}"),
+                Dtype::BF16,
+                if qr == 1 { vec![d] } else { vec![qr, d] },
+                bf16_bytes(&rng.randn_vec(qr * d, 0.2)),
+            ));
+        }
+        ckpt_items.push((format!("model.llm.attn_res.mlp_queries.{l}"), Dtype::BF16, vec![d], bf16_bytes(&rng.randn_vec(d, 0.2))));
+        ckpt_items.push((format!("model.llm.layers.{l}.mlp_sconv.weight"), Dtype::BF16, vec![d, 4], bf16_bytes(&rng.randn_vec(d * 4, 0.1))));
+        ckpt_items.push((format!("model.llm.layers.{l}.attn_sconv.weight"), Dtype::BF16, vec![d, 4], bf16_bytes(&rng.randn_vec(d * 4, 0.1))));
+        ckpt_items.push((format!("model.llm.layers.{l}.mlp.gate.weight"), Dtype::BF16, vec![16, d], bf16_bytes(&base_rw)));
+        ckpt_items.push((format!("model.llm.layers.{l}.mlp.gate.bias"), Dtype::F32, vec![16], f32_bytes(&base_rb)));
+        ckpt_items.push((format!("model.llm.layers.{l}.mlp.experts.w13_weight"), Dtype::F8_E4M3, vec![16, 64, d], gu_q.clone()));
+        ckpt_items.push((format!("model.llm.layers.{l}.mlp.experts.w13_weight_scale"), Dtype::U8, vec![16, 64, d / 32], gu_sc.clone()));
+        ckpt_items.push((format!("model.llm.layers.{l}.mlp.experts.w2_weight"), Dtype::F8_E4M3, vec![16, d, 32], dn_q.clone()));
+        ckpt_items.push((format!("model.llm.layers.{l}.mlp.experts.w2_weight_scale"), Dtype::U8, vec![16, d, 1], dn_sc.clone()));
+    }
+    write_safetensors_items(&ckpt_dir.join("model.safetensors"), &ckpt_items);
+    let skel_path = tmp.path().join("b13_skel.safetensors");
+    extract_inkling_skeleton(&ckpt_dir, &skel_path).unwrap();
+    let skel = HydratedInklingSkeleton::from_safetensors_path(&skel_path).unwrap();
+    assert!(skel.final_input_norm_weight.is_some());
+
+    let mut anchors = Vec::new();
+    let mut mlp_flat = Vec::new();
+    let mut res_flat = Vec::new();
+    let mut hf_flat = Vec::new();
+
+    // Build 2 disjoint repos with pre-divergence cursors (`k=0`, `KDivPreCursor`) + post-divergence `KDiv` (`k=1`),
+    // PLUS distinct failed-episode pre-decision cursors so `OrientTrunk` fits strictly on `k <= k_div - 1`:
+    for (repo_i, prefix) in ["alpha-repo", "beta-repo"].into_iter().enumerate() {
+        for rep in 0..3usize {
+            let base = anchors.len() as u64;
+            let tid = format!("{prefix}-{}", 10 + rep);
+            // 0: pass pre-cursor (k=0)
+            anchors.push(D1AnchorRecord {
+                anchor_id: AnchorId::new(base),
+                parent_anchor_id: AnchorParent::Root,
+                run_id: format!("run-{repo_i}-{rep}"),
+                task_id: tid.clone(),
+                trajectory_role: TrajectoryRole::PrimaryEpisode,
+                role_stance: ExoRoleStance::Implementer,
+                turn_seq: 1,
+                anchor_kind: D1AnchorKind::KDivPreCursor,
+                tok_idx: TokenOffset::new(4),
+                channel: "content_text".into(),
+                episode_verdict: EpisodeH0Verdict::Passed,
+                emitted_token_id: Some(TokenId::new(400)),
+                ..D1AnchorRecord::default()
+            });
+            // 1: pass post-div (k=1) — leaked strong signal on coord 7 that OrientTrunk MUST NOT use!
+            anchors.push(D1AnchorRecord {
+                anchor_id: AnchorId::new(base + 1),
+                parent_anchor_id: AnchorParent::ChildOf(AnchorId::new(base)),
+                run_id: format!("run-{repo_i}-{rep}"),
+                task_id: tid.clone(),
+                trajectory_role: TrajectoryRole::PrimaryEpisode,
+                role_stance: ExoRoleStance::Implementer,
+                turn_seq: 1,
+                anchor_kind: D1AnchorKind::KDiv,
+                tok_idx: TokenOffset::new(5),
+                channel: "edit".into(),
+                episode_verdict: EpisodeH0Verdict::Passed,
+                emitted_token_id: Some(TokenId::new(ExoChannel::Edit.token_id())),
+                ..D1AnchorRecord::default()
+            });
+            // 2: sibling fail pre-cursor (shared prefix k=0)
+            anchors.push(D1AnchorRecord {
+                anchor_id: AnchorId::new(base + 2),
+                parent_anchor_id: AnchorParent::ChildOf(AnchorId::new(base)),
+                run_id: format!("run-{repo_i}-{rep}"),
+                task_id: tid.clone(),
+                trajectory_role: TrajectoryRole::CounterfactualSibling { sibling_idx: 0 },
+                role_stance: ExoRoleStance::Implementer,
+                turn_seq: 1,
+                anchor_kind: D1AnchorKind::KDivPreCursor,
+                tok_idx: TokenOffset::new(4),
+                channel: "content_text".into(),
+                episode_verdict: EpisodeH0Verdict::Failed,
+                emitted_token_id: Some(TokenId::new(400)),
+                ..D1AnchorRecord::default()
+            });
+            // 3: sibling fail post-div (k=1)
+            anchors.push(D1AnchorRecord {
+                anchor_id: AnchorId::new(base + 3),
+                parent_anchor_id: AnchorParent::ChildOf(AnchorId::new(base + 2)),
+                run_id: format!("run-{repo_i}-{rep}"),
+                task_id: tid.clone(),
+                trajectory_role: TrajectoryRole::CounterfactualSibling { sibling_idx: 0 },
+                role_stance: ExoRoleStance::Implementer,
+                turn_seq: 1,
+                anchor_kind: D1AnchorKind::KDiv,
+                tok_idx: TokenOffset::new(5),
+                channel: "bash".into(),
+                episode_verdict: EpisodeH0Verdict::Failed,
+                emitted_token_id: Some(TokenId::new(ExoChannel::Bash.token_id())),
+                ..D1AnchorRecord::default()
+            });
+            // 4: distinct failed-episode pre-decision hinge (`CotEndHandoff`)
+            anchors.push(D1AnchorRecord {
+                anchor_id: AnchorId::new(base + 4),
+                parent_anchor_id: AnchorParent::Root,
+                run_id: format!("fail-ep-{repo_i}-{rep}"),
+                task_id: tid,
+                trajectory_role: TrajectoryRole::PrimaryEpisode,
+                role_stance: ExoRoleStance::Implementer,
+                turn_seq: 1,
+                anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff),
+                tok_idx: TokenOffset::new(4),
+                channel: "content_text".into(),
+                episode_verdict: EpisodeH0Verdict::Failed,
+                emitted_token_id: Some(TokenId::new(401)),
+                ..D1AnchorRecord::default()
+            });
+
+            let mut shared_pre_m = rng.randn_vec(d, 0.04);
+            shared_pre_m[0] += 2.2;
+            shared_pre_m[3] += 3.2; // true pre-decision readiness axis = coord 3
+            let shared_pre_norm = unweighted_rms_norm(&shared_pre_m, INKLING_RMS_EPS);
+            let mut shared_pre_r = rng.randn_vec(d, 0.04);
+            shared_pre_r[3] += 2.5;
+
+            for local in 0..5usize {
+                let (m_norm, r_vec) = match local {
+                    0 | 2 => (shared_pre_norm.clone(), shared_pre_r.clone()),
+                    1 => {
+                        // Post-divergence pass lies ONLY on coord 7 (orthogonal to coord 3!):
+                        let mut m = rng.randn_vec(d, 0.04);
+                        m[0] += 2.2;
+                        m[7] += 3.5;
+                        let mut r = rng.randn_vec(d, 0.04);
+                        r[7] += 2.8;
+                        (unweighted_rms_norm(&m, INKLING_RMS_EPS), r)
+                    }
+                    3 => {
+                        let mut m = rng.randn_vec(d, 0.04);
+                        m[0] += 2.2;
+                        m[7] -= 3.5;
+                        let mut r = rng.randn_vec(d, 0.04);
+                        r[7] -= 2.8;
+                        (unweighted_rms_norm(&m, INKLING_RMS_EPS), r)
+                    }
+                    _ => {
+                        // Distinct failed pre-decision hinge on -coord 3:
+                        let mut m = rng.randn_vec(d, 0.04);
+                        m[0] += 2.2;
+                        m[3] -= 3.2;
+                        let mut r = rng.randn_vec(d, 0.04);
+                        r[3] -= 2.5;
+                        (unweighted_rms_norm(&m, INKLING_RMS_EPS), r)
+                    }
+                };
+                for _vs in [45usize, 47] {
+                    mlp_flat.extend_from_slice(&m_norm);
+                    res_flat.extend_from_slice(&r_vec);
+                }
+                hf_flat.extend_from_slice(&r_vec);
+            }
+        }
+        for bg_i in 0..200usize {
+            let aid = anchors.len() as u64;
+            anchors.push(D1AnchorRecord {
+                anchor_id: AnchorId::new(aid),
+                parent_anchor_id: AnchorParent::Root,
+                run_id: "bg".into(),
+                task_id: format!("{prefix}-bg-{bg_i}"),
+                trajectory_role: TrajectoryRole::PrimaryEpisode,
+                role_stance: ExoRoleStance::Implementer,
+                turn_seq: 0,
+                anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink),
+                episode_verdict: EpisodeH0Verdict::Pending,
+                ..D1AnchorRecord::default()
+            });
+            let mut m = rng.randn_vec(d, 0.05);
+            m[0] += 2.2;
+            m[11] += 2.9;
+            let mn = unweighted_rms_norm(&m, INKLING_RMS_EPS);
+            let rv = rng.randn_vec(d, 0.05);
+            for _vs in [45usize, 47] {
+                mlp_flat.extend_from_slice(&mn);
+                res_flat.extend_from_slice(&rv);
+            }
+            hf_flat.extend_from_slice(&rv);
+        }
+    }
+
+    let states_full = HydratedLabStatesBundle {
+        n_anchors: anchors.len(),
+        n_sites: 2,
+        site_visits: vec![45, 47],
+        hidden_size: d,
+        mlp_in_flat: mlp_flat,
+        resid_post_flat: res_flat,
+        h_final_flat: Some(hf_flat),
+        h_final_present: Some(vec![true; anchors.len()]),
+        final_input_alpha_flat: Some(vec![0.38_f64; anchors.len()]),
+        final_input_alpha_cols: 1,
+        final_input_alpha_present: Some(vec![true; anchors.len()]),
+    };
+
+    // B13.1: Default `OrientTrunk` fits strictly on pre-divergence cursor states (`coord 3`),
+    // NOT post-divergence `KDiv` states (`coord 7`), and rejects post-divergence-only bundles!
+    let orient_out = compile_inkling_from_d1_bundle(
+        &anchors,
+        &states_full,
+        Some(&skel),
+        &D1BundleCompileOptions {
+            target_bank: CartridgeBank::OrientTrunk,
+            target_visit_step: Some(47),
+            compile_vocab_isa: false,
+            capture_sha256: Some("deadbeef".repeat(8)),
+            ..D1BundleCompileOptions::default()
+        },
+    )
+    .expect("OrientTrunk pre-decision compile must succeed");
+    assert!(orient_out.gate1_certified);
+    assert_eq!(
+        orient_out
+            .manifest
+            .header
+            .as_ref()
+            .and_then(|h| h.capture_sha256.as_deref()),
+        Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+    );
+    let orient_bundle = orient_out.slot_bundles.values().next().unwrap();
+    assert!(orient_bundle.diagnostics.deployed_slot_passed);
+    let mut pure_post_probe = vec![0.0_f64; d];
+    pure_post_probe[0] = 2.2;
+    pure_post_probe[7] = 3.5;
+    let pure_post_norm = unweighted_rms_norm(&pure_post_probe, INKLING_RMS_EPS);
+    let wg_orient: Vec<f64> = orient_bundle.slots[0]
+        .w_gate
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
+    assert!(
+        dot_f64(&pure_post_norm, &wg_orient) < 0.0,
+        "OrientTrunk gate must NOT fire on pure post-divergence coord-7 probe"
+    );
+
+    // Stripping pre-cursor rows so only `KDiv` post-divergence pairs remain MUST fail closed for `OrientTrunk`:
+    let mut post_only_anchors = anchors.clone();
+    for a in &mut post_only_anchors {
+        if a.episode_verdict != EpisodeH0Verdict::Pending {
+            a.anchor_kind = D1AnchorKind::KDiv;
+        }
+    }
+    assert!(
+        compile_inkling_from_d1_bundle(
+            &post_only_anchors,
+            &states_full,
+            Some(&skel),
+            &D1BundleCompileOptions {
+                target_bank: CartridgeBank::OrientTrunk,
+                target_visit_step: Some(47),
+                compile_vocab_isa: false,
+                ..D1BundleCompileOptions::default()
+            },
+        )
+        .is_err(),
+        "OrientTrunk must reject bundles containing only post-divergence KDiv supervision"
+    );
+
+    // B13.2: Missing `h_final_present` or missing `final_input_alpha` MUST fail closed when
+    // `allow_unverified_gate1 == false`, and tag `AnalyticalSiteEstimate` when `allow_unverified_gate1 == true`:
+    let mut states_missing_hf = states_full.clone();
+    states_missing_hf.h_final_present.as_mut().unwrap()[0] = false;
+    assert!(
+        compile_inkling_from_d1_bundle(
+            &anchors,
+            &states_missing_hf,
+            Some(&skel),
+            &D1BundleCompileOptions {
+                target_bank: CartridgeBank::OrientTrunk,
+                target_visit_step: Some(47),
+                compile_vocab_isa: false,
+                allow_unverified_gate1: false,
+                ..D1BundleCompileOptions::default()
+            },
+        )
+        .is_err(),
+        "missing h_final_present on readout anchor must fail closed"
+    );
+    assert!(
+        compile_certified_quiet_alcoves_from_d1_bundle(
+            &anchors,
+            &states_missing_hf,
+            &skel,
+            Some(&[VerifiedQuietAlcove::L21Expert8]),
+            false,
+            portia_compiler::inkling::AlcoveHabitatPolicy::UpstreamQuietOnly,
+        )
+        .is_err(),
+        "certified alcove compile must fail closed when h_final_present is false"
+    );
+
+    let mut states_no_alpha = states_full.clone();
+    states_no_alpha.final_input_alpha_flat = None;
+    states_no_alpha.final_input_alpha_cols = 0;
+    states_no_alpha.final_input_alpha_present = None;
+    assert!(
+        compile_inkling_from_d1_bundle(
+            &anchors,
+            &states_no_alpha,
+            Some(&skel),
+            &D1BundleCompileOptions {
+                target_bank: CartridgeBank::OrientTrunk,
+                target_visit_step: Some(47),
+                compile_vocab_isa: false,
+                allow_unverified_gate1: false,
+                ..D1BundleCompileOptions::default()
+            },
+        )
+        .is_err(),
+        "missing final_input_alpha must fail closed on certified Gate-1 compile"
+    );
+    let smoke_out = compile_inkling_from_d1_bundle(
+        &anchors,
+        &states_no_alpha,
+        Some(&skel),
+        &D1BundleCompileOptions {
+            target_bank: CartridgeBank::OrientTrunk,
+            target_visit_step: Some(47),
+            compile_vocab_isa: false,
+            allow_unverified_gate1: true,
+            ..D1BundleCompileOptions::default()
+        },
+    )
+    .expect("smoke allow_unverified_gate1=true permits AnalyticalSiteEstimate");
+    assert!(!smoke_out.gate1_certified);
+    assert!(matches!(
+        smoke_out.readout_certificate,
+        D1ReadoutCertificate::AnalyticalSiteEstimate { .. }
+    ));
+
+    // B13.3: `compile_inkling_full_stack_exo_manifest` MUST reject inserting an obligation whose
+    // deployed slot fails positive/background/negative checks (`x_pos == x_bg`):
+    let xp_clash = StateMatrix::try_new("xp_clash", 4, d, vec![0.25_f64; 4 * d]).unwrap();
+    let xn_clash = StateMatrix::try_new("xn_clash", 4, d, vec![-0.25_f64; 4 * d]).unwrap();
+    let mut wd_ok = vec![0.0_f64; d];
+    wd_ok[2] = 1.0;
+    let bad_ob = InklingFullStackSiteObligation {
+        obligation_id: "bad_bg_clash".into(),
+        bank: CartridgeBank::ExoPayload(ExoChannel::Edit),
+        site: LoopSiteCoord::new(LayerIndex::new(23), VisitIndex::new(0)),
+        disposition: FullStackSiteDisposition::Coda,
+        diode: DiodeTargets::default(),
+        x_pos: xp_clash.clone(),
+        x_neg: xn_clash,
+        x_bg: xp_clash.clone(), // identical to x_pos -> violates max_bg_abs_act!
+        x_pos_other_passes: None,
+        pos_group_ids: Some(vec![0, 0, 1, 1]),
+        neg_group_ids: Some(vec![0, 0, 1, 1]),
+        bg_group_ids: Some(vec![0, 0, 1, 1]),
+        pair_midpoints: None,
+        readout_w_down: wd_ok.clone(),
+        dynamic_outlier_k: None,
+        post_conv_calibrated: true,
+    };
+    let bad_recipe = InklingFullStackExoRecipe::new(d, 32, vec![bad_ob]);
+    assert!(
+        compile_inkling_full_stack_exo_manifest(&bad_recipe, Vec::new(), None).is_err(),
+        "compile_inkling_full_stack_exo_manifest must refuse inserting failing deployed slot"
+    );
+
+    // B13.4 (alcove): Law-7 crosstalk failure (`two rooms given identical x_pos`) MUST fail closed:
+    let (brw21, brb21) = skel.routers.get(&21).unwrap();
+    let mut mod_rb21 = brb21.clone();
+    mod_rb21[8] = -0.45;
+    mod_rb21[9] = -0.45;
+    let room_a = AlcoveRoomObligation::from_verified_alcove(
+        VerifiedQuietAlcove::L21Expert8,
+        xp_clash.clone(),
+        wd_ok.clone(),
+    );
+    let mut room_b = room_a.clone();
+    room_b.expert_index = portia_core::ExpertIndex::try_from(9).unwrap();
+    assert!(
+        compile_biorthogonal_layer_alcoves(
+            LayerIndex::new(21),
+            32,
+            &[room_a, room_b],
+            &StateMatrix::try_new("xg_ok", 4, d, vec![-0.3_f64; 4 * d]).unwrap(),
+            &StateMatrix::try_new("xb_ok", 4, d, vec![0.05_f64; 4 * d]).unwrap(),
+            brw21,
+            &mod_rb21,
+            &StaticRouterOptions::quiet_alcove(),
+        )
+        .is_err(),
+        "compile_biorthogonal_layer_alcoves must fail closed when Law-7 crosstalk predicate fails"
+    );
+
+    // B13.4 (vocab_isa): When `y_bg == carrier_states` and donor mass forces positive carrier logit
+    // above `bg_logit_ceiling`, `compile_exo_isa_vocab_patches_multidepth` MUST fail closed rather
+    // than returning an angle that breaks either neutral donor mass or background ceiling:
+    let mut se_map = BTreeMap::new();
+    let mut su_map = BTreeMap::new();
+    for tid in 0..80u32 {
+        se_map.insert(tid, project_embed_to_modula_sphere(&rng.randn_vec(d, 1.0)).unwrap());
+        su_map.insert(tid, project_unembed_to_unit_sphere(&rng.randn_vec(d, 1.0)).unwrap());
+    }
+    for tid in 199_998..(INKLING_UNPADDED_VOCAB_SIZE as u32) {
+        se_map.insert(tid, project_embed_to_modula_sphere(&rng.randn_vec(d, 1.0)).unwrap());
+        su_map.insert(tid, project_unembed_to_unit_sphere(&rng.randn_vec(d, 1.0)).unwrap());
+    }
+    let sparse_e = SparseVocabTable::try_new(d, INKLING_UNPADDED_VOCAB_SIZE, se_map).unwrap();
+    let sparse_u = SparseVocabTable::try_new(d, INKLING_UNPADDED_VOCAB_SIZE, su_map).unwrap();
+    let tint_ch: BTreeMap<ExoChannel, Vec<u32>> = ExoChannel::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, ch)| (ch, vec![10 + i as u32]))
+        .collect();
+    let tint_ro: BTreeMap<ExoRoleEnvelope, Vec<u32>> = ExoRoleEnvelope::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, ro)| (ro, vec![40 + i as u32]))
+        .collect();
+    let mut aligned_carrier = Vec::with_capacity(8 * d);
+    let u_don_ref = sparse_u.get_row(200_049).unwrap();
+    for _ in 0..8 {
+        aligned_carrier.extend_from_slice(&u_don_ref.iter().map(|&v| v * 8.0).collect::<Vec<_>>());
+    }
+    let carrier_clash = StateMatrix::try_new("carrier_clash", 8, d, aligned_carrier).unwrap();
+    let mut h_pos_13 = BTreeMap::new();
+    for (ci, ch) in ExoChannel::ALL.into_iter().enumerate() {
+        let mut rows = Vec::with_capacity(4 * d);
+        for _ in 0..4 {
+            let mut r = vec![0.0_f64; d];
+            r[ci % d] = 3.0;
+            rows.extend_from_slice(&r);
+        }
+        h_pos_13.insert(ch, StateMatrix::try_new("hp_ch", 4, d, rows).unwrap());
+    }
+    let strict_vocab_opts = VocabIsaCompileOptions {
+        bg_logit_ceiling: -15.0,
+        ..VocabIsaCompileOptions::default()
+    };
+    assert!(
+        compile_exo_isa_vocab_patches_multidepth(
+            &sparse_e,
+            &sparse_u,
+            &tint_ch,
+            &tint_ro,
+            Some(&h_pos_13),
+            Some(&carrier_clash), // identical to positive-logit neutral carrier!
+            Some(&skel.final_norm_weight),
+            Some(&skel.embed_norm_weight),
+            Some(&carrier_clash),
+            None,
+            &strict_vocab_opts,
+        )
+        .is_err(),
+        "infeasible simultaneous neutral donor mass + background ceiling must fail closed"
+    );
 }

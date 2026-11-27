@@ -672,6 +672,100 @@ class TraceQueriesUnifiedViewSuite(unittest.TestCase):
             finally:
                 con.close()
 
+    def test_astra_b11_manifest_tamper_rejection_clause_labels_and_b12_d1_arm_precedence(self) -> None:
+        import torch
+        from inkling_lab.bundle_io import (
+            AnchorRecord,
+            AttnSpanRecord,
+            ExpertFireRecord,
+            resolve_bundle_read_paths,
+            write_unified_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdir = root / "d1_arm_bundle"
+            write_unified_bundle(
+                bdir,
+                anchors=[
+                    AnchorRecord(
+                        anchor_id=0,
+                        parent_anchor_id=None,
+                        run_id="ep-1",
+                        task_id="task-alpha",
+                        arm="patch",
+                        habitat="swe",
+                        actor_id="impl/core",
+                        role_stance="implementer",
+                        turn_seq=1,
+                        anchor_kind="cot_end_handoff",
+                        channel="bash",
+                        h0_pass=False,
+                    )
+                ],
+                mlp_in=torch.ones((1, 1, 8), dtype=torch.float32),
+                resid_post=torch.ones((1, 1, 8), dtype=torch.float32),
+                site_visits=[47],
+                expert_fires=[ExpertFireRecord(0, 47, 23, [4], [0.85])],
+                # B4: Worker emits `clause_0` as well as `goal_clause_0`:
+                attn_spans=[AttnSpanRecord(0, 47, 0, "clause_0", 0.37)],
+            )
+            db_path = _write_sqlite_fixture(root / "trace.sqlite", omit_telemetry_for_enrichment=True)
+
+            # 1. Mixed SQLite (`suite='canary5'`) + D1 (`arm='patch'`): observed D1 `arm` MUST take
+            #    precedence for `ep-1` while SQLite-only `ep-2` retains `'canary5'` (`B12:89`):
+            with duckdb.connect(":memory:") as con:
+                trace_queries.mount_trace_views(
+                    con, bundle_dir=bdir, sqlite_path=db_path
+                )
+                ep_groups = dict(
+                    con.execute("SELECT episode_id, group_key FROM episodes_v ORDER BY episode_id").fetchall()
+                )
+                self.assertEqual(ep_groups["ep-1"], "patch")
+                self.assertEqual(ep_groups["ep-2"], "canary5")
+                clause_m = con.execute(
+                    "SELECT min_clause_mass FROM turns_v WHERE episode_id = 'ep-1' AND global_step = 1"
+                ).fetchone()[0]
+                self.assertAlmostEqual(float(clause_m), 0.37, places=3)
+
+            # 2. B11: Tampering 1 byte in `expert_fires.parquet` inside the active generation MUST fail closed
+            #    before DuckDB mounts views:
+            pinned = resolve_bundle_read_paths(bdir)
+            ef_bytes = bytearray(pinned.expert_fires_parquet.read_bytes())
+            ef_bytes[-1] ^= 0x01
+            pinned.expert_fires_parquet.write_bytes(bytes(ef_bytes))
+            with duckdb.connect(":memory:") as con:
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    trace_queries.mount_trace_views(
+                        con, anchors_pq=bdir / "anchors.parquet"
+                    )
+
+            # 3. B11: Missing required member (`states.safetensors`) in a generational bundle MUST fail closed:
+            bdir_missing = root / "d1_missing_member"
+            write_unified_bundle(
+                bdir_missing,
+                anchors=[
+                    AnchorRecord(
+                        anchor_id=0,
+                        parent_anchor_id=None,
+                        run_id="ep-m",
+                        task_id="task-m",
+                        arm="stock",
+                        habitat="swe",
+                    )
+                ],
+                mlp_in=torch.ones((1, 1, 8), dtype=torch.float32),
+                resid_post=torch.ones((1, 1, 8), dtype=torch.float32),
+                site_visits=[47],
+            )
+            pinned_m = resolve_bundle_read_paths(bdir_missing)
+            pinned_m.states_safetensors.unlink()
+            with duckdb.connect(":memory:") as con:
+                with self.assertRaises(FileNotFoundError):
+                    trace_queries.mount_trace_views(
+                        con, anchors_pq=bdir_missing / "anchors.parquet"
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
