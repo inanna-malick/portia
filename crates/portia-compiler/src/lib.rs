@@ -11,6 +11,7 @@
 //! - [`wire`]: Runtime JSON cartridge manifest (`wire::manifest`), canonical [`wire::LayerMap`] serde (`wire::layer`), and sealed [`wire::WireBisimulationReceipt`] (`wire::receipt`).
 //! - [`cartridge_compile`]: Mutability-scoped obligation preparation (`cartridge_compile::prepare`), obligation-to-`Circuit` frontend elaboration, and `bf16` [`bisimulation`] verification.
 //! - [`concolic`], [`model_identity`], & [`export_safetensors`]: White-box `MAP-Elites` cliff explorer, checkpoint provenance attestation, and bounded-memory streaming `.safetensors` exporter.
+//! - [`tensor_vm`]: Declarative Tensor-Register VM compiler (universal BPE chunk lexer, `Base-1000` fixed-point ALU, `BBH` symbolic stacks, and synchronous `IFEval` Mealy automata).
 
 pub mod cartridge_compile;
 pub mod concolic;
@@ -24,6 +25,7 @@ pub mod model_identity;
 pub mod numerics;
 pub mod phase_mmu;
 pub mod solvers;
+pub mod tensor_vm;
 pub mod wire;
 
 pub use lowering::bisimulation;
