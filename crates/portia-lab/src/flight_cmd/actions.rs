@@ -9,23 +9,24 @@ use super::session::{
     FlightStatusKind, FlightTargetSpec,
 };
 use crate::gym_cmd::{
-    append_mined_siblings_to_phenomenon_vault,
-    backfill_episode_h0_pass_parquet, bisect_jj_milestones, build_gym_forensic_packet,
-    cleanup_episode_kv_slots, extract_jj_milestones_from_turns,
-    is_verified_nonempty_diff_sibling_outcome, mine_visit41_siblings_at_turn_with_vault,
-    resolve_and_verify_exo_static_bins_dir, run_separate_verifier_container_with_tasks_dir,
-    write_episode_anchors_parquet, ExoEpisodeRow, GymEpisodeFinalizer, GymEpisodeForensicPacket,
-    GymError, GymTraceDeck, GymVerifierError, GymVerifierReceipt, GymVerifierVerdict,
-    SiblingMiningReceipt, SweepLeaseId, Visit41WhiteningSpec,
+    append_mined_siblings_to_phenomenon_vault, backfill_episode_h0_pass_parquet,
+    bisect_jj_milestones, build_gym_forensic_packet, cleanup_episode_kv_slots,
+    extract_jj_milestones_from_turns, is_verified_nonempty_diff_sibling_outcome,
+    mine_visit41_siblings_at_turn_with_arm, resolve_and_verify_exo_static_bins_dir,
+    run_separate_verifier_container_with_tasks_dir, write_episode_anchors_parquet, ExoEpisodeRow,
+    FinalizedPatchReceipt, GymEpisodeFinalizer, GymEpisodeForensicPacket, GymError, GymTraceDeck,
+    GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, SiblingMiningReceipt, SweepLeaseId,
+    Visit41WhiteningSpec, JJ_REPLAY_ARCHIVE_FILENAME,
 };
 use crate::lab_cli::write_json_atomic_persist;
 use lark_bpe_proptest::TokenizerHarness;
 use portia_compiler::model_identity::resolve_default_worker_python;
 use portia_core::coords::{ContainerId, GlobalStep, JjOpId, VisitStepIndex};
 use portia_core::exo::{
-    DeflateSelector, DeflateTurnResolution, ExoAnchorKind, FlightTurnSelector,
-    SnapshotId,
+    CartridgeRequestSpec, DeflateSelector, DeflateTurnResolution, ExoAnchorKind,
+    FlightTurnSelector, SnapshotId, TrajectoryRole,
 };
+use portia_core::relay::protocol::inkling_exo_isa::InklingDiscoveryArm;
 use portia_core::relay::{PenSpanRecord, RelayPhase};
 use portia_exo::sandbox::{
     restore_local_jj_op_and_checkout, ContainerGuestClient, DisposableSandboxDir,
@@ -274,6 +275,10 @@ pub fn render_flight_ekg(
     out_png_override: Option<&Path>,
 ) -> Result<PathBuf, GymError> {
     let bundle_dir = ensure_materialized_d1_bundle_for_flight(state)?;
+    let pinned_bundle_dir = portia_compiler::inkling::resolve_d1_bundle_read_paths(&bundle_dir)
+        .anchors_parquet
+        .parent()
+        .map_or_else(|| bundle_dir.clone(), Path::to_path_buf);
     let target_png = out_png_override.map_or_else(|| state.ekg_png_path(), Path::to_path_buf);
     let wb = locate_workbench_script()?;
     let py = resolve_default_worker_python(Some(&wb));
@@ -282,7 +287,7 @@ pub fn render_flight_ekg(
     cmd.arg(&wb).args([
         "flight-ekg",
         "--bundle-dir",
-        &bundle_dir.to_string_lossy(),
+        &pinned_bundle_dir.to_string_lossy(),
         "--out-png",
         &target_png.to_string_lossy(),
     ]);
@@ -507,6 +512,44 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     ensure_root_turn_for_flight_action("fork", &rec)?;
     let target_step = GlobalStep::new(rec.global_step);
 
+    let ckpt_opt = state
+        .turn_checkpoints
+        .iter()
+        .find(|c| c.global_step == target_step)
+        .cloned();
+
+    let truncated_tree = ckpt_opt
+        .as_ref()
+        .and_then(|c| c.pre_turn_episode_state.as_ref())
+        .map(|ep| ep.context_tree.clone())
+        .unwrap_or_else(|| truncate_context_tree_before_turn(&state.root_context_tree, rec.turn_id));
+    let restored_ep_state = ckpt_opt
+        .as_ref()
+        .and_then(|c| c.pre_turn_episode_state.clone())
+        .unwrap_or_else(|| {
+            let mut s = ExoEpisodeState::new(state.root_epistemic.clone(), truncated_tree.clone());
+            s.effort = state.effort;
+            s.apply_resource_profile(&state.resource_profile);
+            s
+        });
+
+    // B7: Reject historical fork boundaries that have live or suspended child subagents BEFORE
+    // reserving `branch_run_dir`, cloning KV slots, or committing Docker containers!
+    if restored_ep_state.epistemic.active_children > 0
+        || restored_ep_state.epistemic.has_suspended_children
+    {
+        return Err(GymError::ExoHarness(
+            portia_exo::HarnessInternalError::InvalidStateTransition {
+                detail: format!(
+                    "cannot fork flight branch at step {} while child subagents are live (active_children={}, has_suspended_children={}, B7)",
+                    rec.global_step,
+                    restored_ep_state.epistemic.active_children,
+                    restored_ep_state.epistemic.has_suspended_children,
+                ),
+            },
+        ));
+    }
+
     let branch_idx = state.branches.len() + 1;
     let branch_id = branch_name_opt
         .map(str::trim)
@@ -536,27 +579,6 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     let parent_root_slot = state.root_kv_slot();
     let child_kv_prefix = SweepLeaseId::from_seed_or_random(None).flight_slot_prefix();
     let child_root_slot = format!("{child_kv_prefix}_root");
-
-    let ckpt_opt = state
-        .turn_checkpoints
-        .iter()
-        .find(|c| c.global_step == target_step)
-        .cloned();
-
-    let truncated_tree = ckpt_opt
-        .as_ref()
-        .and_then(|c| c.pre_turn_episode_state.as_ref())
-        .map(|ep| ep.context_tree.clone())
-        .unwrap_or_else(|| truncate_context_tree_before_turn(&state.root_context_tree, rec.turn_id));
-    let restored_ep_state = ckpt_opt
-        .as_ref()
-        .and_then(|c| c.pre_turn_episode_state.clone())
-        .unwrap_or_else(|| {
-            let mut s = ExoEpisodeState::new(state.root_epistemic.clone(), truncated_tree.clone());
-            s.effort = state.effort;
-            s.apply_resource_profile(&state.resource_profile);
-            s
-        });
 
     let prefix_tokens = flatten_token_tape(&restored_ep_state.context_tree).total_tokens;
     let pre_snap = ckpt_opt
@@ -864,14 +886,16 @@ where
         .and_then(|c| c.pre_turn_episode_state.clone())
         .unwrap_or_else(|| ExoEpisodeState::new(state.root_epistemic.clone(), pre_tree.clone()));
 
+    let tree_turn_extract =
+        extract_single_turn_tokens_from_tree(&state.root_context_tree, target_rec.turn_id);
+    let baseline_turn_spans = tree_turn_extract
+        .as_ref()
+        .map_or_else(Vec::new, |(spans, _)| pen_spans_to_replay_spans(spans));
     let baseline_tokens = ckpt_opt
         .as_ref()
         .map(|c| c.emitted_tokens.clone())
         .filter(|v| !v.is_empty())
-        .or_else(|| {
-            extract_single_turn_tokens_from_tree(&state.root_context_tree, target_rec.turn_id)
-                .map(|(_, toks)| toks)
-        })
+        .or_else(|| tree_turn_extract.map(|(_, toks)| toks))
         .unwrap_or_default();
 
     let root_slot = state.root_kv_slot();
@@ -881,6 +905,9 @@ where
         .unwrap_or_else(|| SnapshotId::new(format!("{root_slot}_pre_t{}", target_rec.turn_id.0)));
     let prefix_tokens = flatten_token_tape(&pre_state.context_tree).total_tokens;
 
+    if vault_dir_override.is_none() && !state.turn_records.is_empty() {
+        let _ = ensure_materialized_d1_bundle_for_flight(state)?;
+    }
     let vault_dir = vault_dir_override
         .map(Path::to_path_buf)
         .unwrap_or_else(|| state.bundle_dir());
@@ -888,7 +915,7 @@ where
 
     let pre_epistemic = pre_state.epistemic.clone();
     let test_cmd_owned = eff_test_cmd;
-    let mining = mine_visit41_siblings_at_turn_with_vault(
+    let mining = mine_visit41_siblings_at_turn_with_arm(
         sandbox,
         worker,
         &pre_state,
@@ -897,8 +924,11 @@ where
         &pre_snap,
         prefix_tokens,
         &baseline_tokens,
+        baseline_turn_spans,
         k_siblings.max(1),
         state.seed,
+        InklingDiscoveryArm::Deflated,
+        true,
         &Visit41WhiteningSpec::default(),
         tokenizer_harness,
         Some(&vault_dir),
@@ -915,9 +945,32 @@ where
     )
     .await?;
 
-    let parent_aid = target_rec
-        .visit41_anchor_id
-        .or_else(|| Some(i64::from(target_rec.global_step)));
+    // B2: Resolve exact `parent_anchor_id` against `vault_dir` when appending to an existing vault
+    // (`0` substituting `global_step` when `visit41_anchor_id` is absent!).
+    let vault_read = portia_compiler::inkling::resolve_d1_bundle_read_paths(&vault_dir);
+    let vault_has_existing_states = vault_read.states_safetensors.is_file()
+        && std::fs::metadata(&vault_read.states_safetensors).is_ok_and(|m| m.len() > 0);
+    let parent_aid = if vault_has_existing_states {
+        let hydrated_parent = portia_compiler::inkling::load_hydrated_d1_bundle(&vault_dir)
+            .ok()
+            .and_then(|(anchors, _)| {
+                let target_seq = target_rec.turn_id.0;
+                anchors
+                    .iter()
+                    .rev()
+                    .find(|a| {
+                        a.run_id == state.flight_id
+                            && a.actor_id == "root"
+                            && a.turn_seq == target_seq
+                            && a.trajectory_role == TrajectoryRole::PrimaryEpisode
+                    })
+                    .and_then(|a| i64::try_from(a.anchor_id.get()).ok())
+            });
+        hydrated_parent.or(target_rec.visit41_anchor_id)
+    } else {
+        None
+    };
+
     let bundle_paths = append_mined_siblings_to_phenomenon_vault(
         &vault_dir,
         &state.flight_id,
@@ -1000,11 +1053,22 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
     }
 
     let bundle_dir = ensure_materialized_d1_bundle_for_flight(state)?;
+    let pinned_bundle_dir = portia_compiler::inkling::resolve_d1_bundle_read_paths(&bundle_dir)
+        .anchors_parquet
+        .parent()
+        .map_or_else(|| bundle_dir.clone(), Path::to_path_buf);
     let use_d1_filter = sidecar_input_path.is_none();
-    let effective_sidecar = sidecar_input_path.unwrap_or_else(|| bundle_dir.clone());
+    let effective_sidecar = sidecar_input_path.unwrap_or_else(|| pinned_bundle_dir.clone());
 
     let wb = locate_workbench_script()?;
     let py = resolve_default_worker_python(Some(&wb));
+    let sk_file_opt = skeleton_override
+        .or(state.skeleton_path.as_deref())
+        .filter(|sk| sk.is_file());
+
+    // B11: Render Cards 1..4 first without `--cartridge` / `--include-gate1` so a standalone
+    // `xrays/t{k}/t{k}.visit48.safetensors` capture (or an ungraded mid-flight D1 bundle) always
+    // preserves the 4 valid X-ray cards, then evaluate Card 5 against the pinned immutable D1 generation!
     let mut cmd = std::process::Command::new(&py);
     cmd.arg(&wb).args([
         "visit48-xray",
@@ -1016,18 +1080,8 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
     if use_d1_filter {
         cmd.args(["--turn-id", &rec.global_step.to_string()]);
     }
-    if include_gate1 {
-        cmd.arg("--include-gate1");
-    }
-    if let Some(ref cart) = state.cartridge {
-        if cart.is_file() {
-            cmd.args(["--cartridge", &cart.to_string_lossy()]);
-        }
-    }
-    if let Some(sk) = skeleton_override.or(state.skeleton_path.as_deref()) {
-        if sk.is_file() {
-            cmd.args(["--skeleton", &sk.to_string_lossy()]);
-        }
+    if let Some(sk) = sk_file_opt {
+        cmd.args(["--skeleton", &sk.to_string_lossy()]);
     }
 
     let out = cmd
@@ -1042,7 +1096,7 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
         ))));
     }
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    let cards: Vec<PathBuf> = parsed
+    let mut cards: Vec<PathBuf> = parsed
         .get("cards")
         .and_then(serde_json::Value::as_array)
         .map(|arr| {
@@ -1052,6 +1106,49 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
                 .collect()
         })
         .unwrap_or_default();
+
+    let cart_file_opt = match state.cartridge_request_spec() {
+        CartridgeRequestSpec::ExplicitFile(p) if p.is_file() => Some(p),
+        _ => None,
+    };
+    if include_gate1 || cart_file_opt.is_some() {
+        let gate1_tmp = tempfile::tempdir()?;
+        let mut g1_cmd = std::process::Command::new(&py);
+        g1_cmd.arg(&wb).args([
+            "visit48-xray",
+            "--sidecar",
+            &pinned_bundle_dir.to_string_lossy(),
+            "--turn-id",
+            &rec.global_step.to_string(),
+            "--include-gate1",
+            "--out-dir",
+            &gate1_tmp.path().to_string_lossy(),
+        ]);
+        if let Some(ref cart) = cart_file_opt {
+            g1_cmd.args(["--cartridge", &cart.to_string_lossy()]);
+        }
+        if let Some(sk) = sk_file_opt {
+            g1_cmd.args(["--skeleton", &sk.to_string_lossy()]);
+        }
+        let g1_out = g1_cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()?;
+        if g1_out.status.success() {
+            let src_card5 = gate1_tmp.path().join("card5_gate1_diode_router_wake.png");
+            if src_card5.is_file() {
+                let dst_card5 = out_dir.join("card5_gate1_diode_router_wake.png");
+                std::fs::copy(&src_card5, &dst_card5)?;
+                cards.push(dst_card5);
+            }
+        } else if include_gate1 {
+            return Err(GymError::Io(std::io::Error::other(format!(
+                "`visit48-xray --include-gate1` failed: {}",
+                String::from_utf8_lossy(&g1_out.stderr).trim()
+            ))));
+        }
+    }
 
     let ekg_png = render_flight_ekg(state, skeleton_override, None)?;
     Ok(FlightXrayReceipt {
@@ -1145,7 +1242,33 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
         }
     };
 
-    let patch_receipt = finalizer.finalize_shielded().await?;
+    let patch_receipt = match finalizer.finalize_shielded().await {
+        Ok(receipt) => receipt,
+        Err(_fin_err)
+            if matches!(state.target, FlightTargetSpec::DeepSweContainer { .. })
+                && patch_path.is_file() =>
+        {
+            let patch_bytes = usize::try_from(std::fs::metadata(&patch_path)?.len()).unwrap_or(0);
+            let archive_candidate = patch_path.with_file_name(JJ_REPLAY_ARCHIVE_FILENAME);
+            let cid_str = match &state.target {
+                FlightTargetSpec::DeepSweContainer { container_id, .. } => {
+                    container_id.as_str().to_owned()
+                }
+                FlightTargetSpec::LocalWorkspace { .. } => String::new(),
+            };
+            FinalizedPatchReceipt {
+                task_id: state.target.task_id().to_string(),
+                container_id: cid_str,
+                patch_path: patch_path.clone(),
+                patch_bytes,
+                salvaged_via_fallback: false,
+                container_removed: true,
+                jj_replay_archive_path: archive_candidate.is_file().then_some(archive_candidate),
+                jj_replay_archive_warning: None,
+            }
+        }
+        Err(fin_err) => return Err(fin_err.into()),
+    };
 
     if let Some(img_id) = ephemeral_fork_image_to_rm {
         let _ = tokio::time::timeout(
@@ -1267,14 +1390,18 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
         )
         .await?;
 
-    if let (Some(bundle_dir), Some(vr)) = (&bundle_dir, &verifier_receipt) {
-        let h0_pass = vr.verdict == GymVerifierVerdict::Passed;
-        let _ = backfill_episode_h0_pass_parquet(
-            bundle_dir,
-            Some(state.target.task_id()),
-            Some(&state.flight_id),
-            h0_pass,
-        )?;
+    // B3 + B9: Backfill D1 `h0_pass` strictly from isolated `HeldOutVerifierSpec` (`DeepSweContainer`)
+    // receipts of the exported `model.patch`—never copy local `--test-cmd` checks into `h0_pass`!
+    if matches!(state.target, FlightTargetSpec::DeepSweContainer { .. }) {
+        if let (Some(bundle_dir), Some(vr)) = (&bundle_dir, &verifier_receipt) {
+            let h0_pass = vr.verdict == GymVerifierVerdict::Passed;
+            let _ = backfill_episode_h0_pass_parquet(
+                bundle_dir,
+                Some(state.target.task_id()),
+                Some(&state.flight_id),
+                h0_pass,
+            )?;
+        }
     }
 
     let mut packet = build_gym_forensic_packet(

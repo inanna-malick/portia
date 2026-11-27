@@ -219,6 +219,7 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
             existed,
             reprefilled: dst_role_bank.is_some() && !reprefill_spans.is_empty(),
             seq_len,
+            prefix_sha256: None,
         })
     }
 
@@ -394,6 +395,8 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
             visit41_anchor_id,
             states_blob_sha256: None,
             opcode_logits_13: std::collections::BTreeMap::new(),
+            effective_seed: spec.sampling.seed,
+            ..ExoIsaTurnOutput::default()
         })
     }
 
@@ -418,6 +421,26 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
             outs.push(self.generate_span(spec, capture)?);
         }
         Ok(outs)
+    }
+
+    fn generate_span_batch_settled(
+        &mut self,
+        specs: Vec<ExoIsaTurnRequestSpec>,
+        capture: &CaptureRequest,
+    ) -> RuntimeResult<Vec<portia_runtime::stdio_client::SpanBatchMemberOutcome>> {
+        let outs = self.generate_span_batch(specs.clone(), capture)?;
+        Ok(specs
+            .into_iter()
+            .zip(outs)
+            .map(|(spec, outcome)| {
+                portia_runtime::stdio_client::SpanBatchMemberOutcome::Committed {
+                    slot_id: spec
+                        .kv_slot
+                        .map_or_else(|| self.active_slot.clone(), |s| s.as_str().to_string()),
+                    output: Box::new(outcome),
+                }
+            })
+            .collect())
     }
 
     fn replay_from_snapshot(

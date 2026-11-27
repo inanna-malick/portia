@@ -716,6 +716,149 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
             )
             self.assertTrue(store.is_pinned(prepinned_sha))
 
+    def test_b1_b2_b4_sibling_slot_commit_cold_replay_parity_and_48_visit_k_div_cursors(self) -> None:
+        """[B1/B2/B4]: Verify `target_kv_slots` materialization, `replay_deflated_turn` exact KV/logit/history
+        parity across `deflated`/`random`/`sham_deflate` (`gamma=0.0`), 48-visit `k_div_pre_cursor` + `k_div_post_cursor`
+        + distinct `baseline_k_div_cursors`, `goal_clause_0` alignment, and `anchor_token_indices`."""
+        from tests.inkling.fixtures import max_cache_and_conv_diff
+        from worker_common.banks import visit_step_to_coord
+
+        _, _, engine = fresh_mini_engine()
+        prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 40, 41, 42, 43, TOK_END_MESSAGE]
+        rg_lark = r'start: "{\"q\":\"" ("aa" | "bb") "\"}"'
+        all_48_sites = [
+            visit_step_to_coord(v_i, engine.topology).to_canonical_wire_key()
+            for v_i in range(engine.topology.total_visit_steps)
+        ]
+        self.assertEqual(len(all_48_sites), 48)
+
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "b1_parent", "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True},
+        )
+        base_out = handle_inkling_worker_request(
+            engine,
+            {
+                "op": "clone_kv_slot",
+                "src_kv_slot": "b1_parent",
+                "dst_kv_slot": "b1_base_run",
+            },
+        )
+        self.assertIn("prefix_sha256", base_out)
+        baseline_turn = handle_inkling_worker_request(
+            engine,
+            {
+                "op": "generate_span",
+                "kv_slot": "b1_base_run",
+                "max_orient_thinking_tokens": 3,
+                "clause_token_spans": [[0, len(prompt_ids)]],
+                "anchor_kinds": ["turn_open_think", "cot_end_handoff"],
+                "anchor_site_steps": [5, 41, 47],
+                "sampling": {"temperature": 0.9, "seed": 100},
+                "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
+            },
+        )
+        self.assertTrue(any(r["span_kind"] == "goal_clause_0" for r in baseline_turn["attn_spans"]))
+        self.assertIn("cot_end_handoff", baseline_turn["anchor_token_indices"])
+        self.assertEqual(
+            baseline_turn["anchor_emitted_token_ids"]["cot_end_handoff"],
+            EXO_CHANNEL_TOKEN_IDS["rg"],
+        )
+        baseline_replay_spans = [
+            {"bank": sp["consumer_bank"], "token_ids": sp["token_ids"]}
+            for sp in baseline_turn["spans"]
+        ]
+
+        for arm_name, gamma_val in (("deflated", 1.0), ("random", 0.0), ("sham_deflate", 0.0)):
+            targets = [f"b1_{arm_name}_0", f"b1_{arm_name}_1"]
+            rep = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "generate_deflated_siblings",
+                    "kv_slot": "b1_parent",
+                    "request": {
+                        "k_siblings": 2,
+                        "stem_tokens": 3,
+                        "arm": arm_name,
+                        "gamma": gamma_val,
+                        "seed_base": 500,
+                        "target_kv_slots": targets,
+                        "baseline_turn_spans": baseline_replay_spans,
+                        "base_turn": {
+                            "kv_slot": "b1_parent",
+                            "max_orient_thinking_tokens": 3,
+                            "capture_sites": all_48_sites,
+                            "capture_residual": True,
+                            "clause_token_spans": [[0, len(prompt_ids)]],
+                            "anchor_kinds": ["turn_open_think", "cot_end_handoff"],
+                            "anchor_site_steps": list(range(48)),
+                            "sampling": {"temperature": 0.9, "seed": 500},
+                            "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
+                        },
+                    },
+                },
+            )
+            self.assertEqual(rep["discovery_arm"], arm_name)
+            for lane_i, sib in enumerate(rep["siblings"]):
+                self.assertEqual(sib["effective_seed"], 500 + lane_i)
+                self.assertEqual(sib["discovery_arm"], arm_name)
+                self.assertEqual(sib["committed_kv_slot"], targets[lane_i])
+                interv = sib["deflated_intervention"]
+                self.assertEqual(interv["arm"], arm_name)
+                self.assertEqual(interv["lane_index"], lane_i)
+                self.assertEqual(interv["effective_seed"], 500 + lane_i)
+
+                # Cold replay from `b1_parent` MUST reproduce the committed sibling slot's KV + ShortConv + logits!
+                cold_slot = f"b1_cold_{arm_name}_{lane_i}"
+                handle_inkling_worker_request(
+                    engine, {"op": "clone_kv_slot", "src_kv_slot": "b1_parent", "dst_kv_slot": cold_slot}
+                )
+                sib_replay_spans: list[dict[str, object]] = []
+                for sp in sib["spans"]:
+                    tids = list(sp["token_ids"])
+                    if sp["pen"] in ("HarnessPen", "RouterPen"):
+                        sib_replay_spans.append({"bank": sp["consumer_bank"], "token_ids": tids})
+                    else:
+                        prod = sp.get("producer_bank") or sp["consumer_bank"]
+                        if tids and tids[-1] == TOK_END_MESSAGE and prod != sp["consumer_bank"]:
+                            if len(tids) > 1:
+                                sib_replay_spans.append({"bank": prod, "token_ids": tids[:-1]})
+                            sib_replay_spans.append({"bank": sp["consumer_bank"], "token_ids": [TOK_END_MESSAGE]})
+                        else:
+                            sib_replay_spans.append({"bank": prod, "token_ids": tids})
+                r_cold = handle_inkling_worker_request(
+                    engine,
+                    {
+                        "op": "replay_deflated_turn",
+                        "kv_slot": cold_slot,
+                        "spans": sib_replay_spans,
+                        "intervention": interv,
+                    },
+                )
+                self.assertEqual(r_cold["seq_len_after"], sib["seq_len_after"])
+                warm_st = engine._kv_slots[targets[lane_i]]
+                cold_st = engine._kv_slots[cold_slot]
+                max_kv, max_conv = max_cache_and_conv_diff(warm_st.cache, cold_st.cache)
+                self.assertLess(max_kv, 1e-5)
+                self.assertLess(max_conv, 1e-5)
+                self.assertLess(
+                    float((warm_st.last_logits - cold_st.last_logits).abs().max().item()),
+                    1e-4,
+                )
+
+                if "k_div_offset" in sib:
+                    k_div = sib["k_div_offset"]
+                    post_cur = sib["k_div_post_cursor"]
+                    self.assertEqual(post_cur["turn_token_offset"], k_div)
+                    self.assertEqual(len(post_cur["captured_sites"]), 48)
+                    if k_div > 0:
+                        pre_cur = sib["k_div_pre_cursor"]
+                        self.assertEqual(pre_cur["turn_token_offset"], k_div - 1)
+                        self.assertEqual(len(pre_cur["captured_sites"]), 48)
+                        base_offs = {c["turn_token_offset"] for c in rep["baseline_k_div_cursors"]}
+                        self.assertIn(k_div - 1, base_offs)
+                        self.assertIn(k_div, base_offs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ use portia_core::exo::{
     INKLING_COLLAR_TOKENS, TOK_END_MESSAGE,
 };
 use portia_core::hylo::{CollapsibleExt, RoseFrame};
-use portia_core::relay::PenSpanRecord;
+use portia_core::relay::{BankResolutionPolicy, PenSpanRecord};
 use portia_core::{CartridgeBank, PenOwner};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -44,6 +44,35 @@ pub fn compute_spans_prefix_sha256(
 }
 
 /// Compute the canonical 64-char lowercase hex SHA-256 over the first `prefix_unchanged_tokens`
+/// `(bank_resolution.resolve(span.bank).wire_key(), token_id_u32)` pairs (`B7` warm-slot prefix check).
+#[must_use]
+pub fn compute_resolved_spans_prefix_sha256(
+    spans: &[ReplaySuffixSpan],
+    bank_resolution: &BankResolutionPolicy,
+    prefix_unchanged_tokens: usize,
+) -> String {
+    let mut hasher = Sha256::new();
+    let mut remaining = prefix_unchanged_tokens;
+    let mut line_buf = String::with_capacity(48);
+    'outer: for span in spans {
+        if remaining == 0 {
+            break;
+        }
+        let bank_key = bank_resolution.resolve(span.bank).wire_key();
+        for &tid in &span.token_ids {
+            if remaining == 0 {
+                break 'outer;
+            }
+            line_buf.clear();
+            let _ = writeln!(&mut line_buf, "{bank_key}\t{tid}");
+            hasher.update(line_buf.as_bytes());
+            remaining -= 1;
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Compute the canonical 64-char lowercase hex SHA-256 over the first `prefix_unchanged_tokens`
 /// `(bank.wire_key(), token_id)` pairs of `flatten_token_tape(tree)`.
 #[must_use]
 pub fn compute_token_tape_prefix_sha256(
@@ -52,6 +81,18 @@ pub fn compute_token_tape_prefix_sha256(
 ) -> String {
     let tape = super::flatten_token_tape(tree);
     compute_spans_prefix_sha256(&tape.spans, prefix_unchanged_tokens)
+}
+
+/// Compute the canonical 64-char lowercase hex SHA-256 over the first `prefix_unchanged_tokens`
+/// resolved `(bank_resolution.resolve(bank).wire_key(), token_id)` pairs of `flatten_token_tape(tree)`.
+#[must_use]
+pub fn compute_resolved_token_tape_prefix_sha256(
+    tree: &ContextTree,
+    bank_resolution: &BankResolutionPolicy,
+    prefix_unchanged_tokens: usize,
+) -> String {
+    let tape = super::flatten_token_tape(tree);
+    compute_resolved_spans_prefix_sha256(&tape.spans, bank_resolution, prefix_unchanged_tokens)
 }
 
 /// Exact snapshot rollback + coalesced suffix replay plan passed to `WorkerRequest::ReplayFromSnapshot`.

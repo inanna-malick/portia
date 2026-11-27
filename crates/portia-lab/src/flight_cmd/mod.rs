@@ -17,7 +17,7 @@ pub use breakpoints::{
 pub use patch_eval_ab::{
     derive_patch_eval_arm_config, run_gym_patch_eval_spec, sanitize_patch_eval_arm_dir_name,
     GymPatchEvalArmSpec, GymPatchEvalArmSummary, GymPatchEvalComparisonReport, GymPatchEvalSpec,
-    GYM_PATCH_EVAL_SCHEMA_VERSION,
+    PatchEvalArmBinding, GYM_PATCH_EVAL_SCHEMA_VERSION, PATCH_EVAL_ARM_BINDING_FILENAME,
 };
 pub use session::{
     parse_hardware_profile_preset, prefill_context_tree_spans, resume_root_episode_slice,

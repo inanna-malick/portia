@@ -21,8 +21,8 @@ use crate::dom::{
 use crate::error::ModelVisibleToolError;
 use crate::types::{ExoToolCall, ExoToolOutcome, FileSpanExcerpt, LineSpanSpec, WorkspaceRelPath};
 use portia_core::exo::{
-    ExoChannel, ExoRoleEnvelope, ExoSamplingParams, FramedWireTokens, PlainBpeTokens, SnapshotId,
-    TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS,
+    ExoChannel, ExoForkKind, ExoRoleEnvelope, ExoSamplingParams, FramedWireTokens, PlainBpeTokens,
+    SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS,
 };
 use portia_core::machine::{ReplayFromSnapshotDemand, SpliceKvSlotDemand};
 use portia_core::relay::protocol::{ExoIsaTurnRequestSpec, InklingExoIsaProtocol};
@@ -133,6 +133,8 @@ pub struct ExoEpistemicState {
     pub access_mode: SessionAccessMode,
     pub actor_role: ExoActorRole,
     pub role_stance: ExoRoleStance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_fork_kind: Option<ExoForkKind>,
     #[serde(default = "default_has_writable_paths")]
     pub has_writable_paths: bool,
     pub active_children: u32,
@@ -170,6 +172,10 @@ impl ExoEpistemicState {
             SessionAccessMode::ReadWrite => {
                 if !self.has_writable_paths && matches!(self.actor_role, ExoActorRole::Subagent) {
                     self.turns_elapsed >= 1
+                } else if matches!(self.actor_role, ExoActorRole::Subagent)
+                    && matches!(self.child_fork_kind, Some(ExoForkKind::Speculative))
+                {
+                    self.posture.can_respond_cleanly()
                 } else {
                     self.posture.can_respond_cleanly()
                         || (matches!(self.actor_role, ExoActorRole::Subagent)
@@ -189,6 +195,7 @@ impl Default for ExoEpistemicState {
             access_mode: SessionAccessMode::ReadWrite,
             actor_role: ExoActorRole::RootSupervisor,
             role_stance: ExoRoleStance::Implementer,
+            child_fork_kind: None,
             has_writable_paths: true,
             active_children: 0,
             has_suspended_children: false,

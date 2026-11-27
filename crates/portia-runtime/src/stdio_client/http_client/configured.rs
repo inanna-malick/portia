@@ -9,14 +9,15 @@ use crate::stdio_client::protocol::{
     CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome, GeneratedDeflatedSiblingsOutcome,
     GeneratedQwenDeflatedSiblingsOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
     InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
-    ReplayedSnapshotOutcome, SampledTokenOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome,
-    WorkerTransport,
+    ReplayedDeflatedTurnOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
+    SpanBatchMemberOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerTransport,
 };
 use crate::stdio_client::StdioQwenWorkerClient;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
 };
+use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::{
     ExoIsaTurnRequestSpec, GenerateRawTokensRequest, InspectBf16ForwardRequest,
     QwenDeflatedSiblingsRequest,
@@ -219,6 +220,12 @@ impl WorkerTransport for ConfiguredWorkerClient {
         Self::set_cancellation_token(self, token);
     }
 
+    fn cancel_slots(&mut self, slot_ids: &[String]) {
+        if let Self::Http(w) = self {
+            w.cancel_remote_slots(slot_ids);
+        }
+    }
+
     fn cancel_slot_or_prefix(&mut self, slot_or_prefix: &str) {
         if let Self::Http(w) = self {
             w.cancel_remote_slot_or_prefix(slot_or_prefix);
@@ -348,6 +355,18 @@ impl WorkerTransport for ConfiguredWorkerClient {
         }
     }
 
+    fn generate_span_batch_settled(
+        &mut self,
+        specs: Vec<ExoIsaTurnRequestSpec>,
+        capture: &CaptureRequest,
+    ) -> Result<Vec<SpanBatchMemberOutcome>> {
+        match self {
+            Self::Stdio(w) => WorkerTransport::generate_span_batch_settled(w, specs, capture),
+            Self::SharedStdio(w) => WorkerTransport::generate_span_batch_settled(w, specs, capture),
+            Self::Http(w) => WorkerTransport::generate_span_batch_settled(w, specs, capture),
+        }
+    }
+
     fn generate_deflated_siblings(
         &mut self,
         request: ExoDeflatedSiblingsRequest,
@@ -441,6 +460,25 @@ impl WorkerTransport for ConfiguredWorkerClient {
                 suffix_spans,
                 save_post_replay_snapshot,
             ),
+        }
+    }
+
+    fn replay_deflated_turn(
+        &mut self,
+        spans: Vec<ReplaySuffixSpan>,
+        intervention: ExoDeflatedTurnInterventionSpec,
+        save_post_turn_snapshot: Option<SnapshotId>,
+    ) -> Result<ReplayedDeflatedTurnOutcome> {
+        match self {
+            Self::Stdio(w) => {
+                WorkerTransport::replay_deflated_turn(w, spans, intervention, save_post_turn_snapshot)
+            }
+            Self::SharedStdio(w) => {
+                WorkerTransport::replay_deflated_turn(w, spans, intervention, save_post_turn_snapshot)
+            }
+            Self::Http(w) => {
+                WorkerTransport::replay_deflated_turn(w, spans, intervention, save_post_turn_snapshot)
+            }
         }
     }
 

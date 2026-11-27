@@ -242,6 +242,7 @@ fn make_turn_node(turn_id: TurnId, call: ExoToolCall, obs_body: &str, mutated: b
         action_bank: CartridgeBank::ExoPayload(channel),
         action_pen: PenOwner::PayloadPen,
         action_spans: Vec::new(),
+        deflated_intervention: None,
         outcome: ExoToolOutcome::Ok {
             channel,
             rendered_wire_body: obs_body.to_string(),

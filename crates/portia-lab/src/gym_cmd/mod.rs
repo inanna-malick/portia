@@ -35,11 +35,11 @@ pub use trace_deck::{
     cleanup_episode_staging_bundle_dir, compute_k_div_first_diff, detect_turn_first_unforced_locus,
     episode_staging_bundle_dir, extract_jj_milestones_from_turns,
     finalize_and_merge_staged_episode_d1_bundle, load_turn_records_from_jsonl_file,
-    mine_visit41_siblings_at_turn, mine_visit41_siblings_at_turn_with_options,
-    mine_visit41_siblings_at_turn_with_vault, persist_deflation_basis_safetensors,
-    read_deflation_basis_safetensors, visit41_site_coord, write_episode_anchors_parquet,
-    ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout,
-    SiblingMiningReceipt, Visit41WhiteningSpec,
+    mine_visit41_siblings_at_turn, mine_visit41_siblings_at_turn_with_arm,
+    mine_visit41_siblings_at_turn_with_options, mine_visit41_siblings_at_turn_with_vault,
+    persist_deflation_basis_safetensors, read_deflation_basis_safetensors, visit41_site_coord,
+    write_episode_anchors_parquet, ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode,
+    MinedSiblingRollout, SiblingMiningReceipt, Visit41WhiteningSpec,
 };
 pub use verifier::{
     ensure_cached_verifier_image, extract_ctrf_failed_tests, parse_verifier_reward_strict,
@@ -58,17 +58,18 @@ use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::numerics::hf_cache::find_latest_hf_snapshot;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
-    CartridgeRequestSpec, D1ExperimentArm, ExoAnchorKind, PlainBpeTokens, SnapshotId,
-    WorkerEndpointSpec,
+    CartridgeRequestSpec, D1ExperimentArm, ExoAnchorKind, PlainBpeTokens, ReplaySuffixSpan,
+    SnapshotId, WorkerEndpointSpec,
 };
+use portia_core::relay::protocol::inkling_exo_isa::InklingDiscoveryArm;
 use portia_core::{CoreProtocolError, ModelFamily, TmlReasoningEffort};
 use portia_exo::scheduler::{
     ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord, SchedulerRunReceipt,
 };
 use portia_exo::{
     advance, flatten_token_tape, outcome_to_transition_event, resolve_tokenizer_json_for_model,
-    ActorId, ContainerGuestClient, ExoEpistemicState, ExoToolCall, ExoToolOutcome, GuestExecPort,
-    HfPlainBpeEncoder, JjSandbox, PlainBpeEncoder, WorkspaceLease, WorktreePosture,
+    ActorId, ContainerGuestClient, ContextNode, ExoEpistemicState, ExoToolCall, ExoToolOutcome,
+    GuestExecPort, HfPlainBpeEncoder, JjSandbox, PlainBpeEncoder, WorkspaceLease, WorktreePosture,
 };
 use portia_runtime::{
     connect_configured_http_worker, is_http_worker_url, is_remote_worker_target,
@@ -76,6 +77,7 @@ use portia_runtime::{
     SharedStdioWorkerHandle, WorkerTransport,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1089,7 +1091,10 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         .collect();
     let container_id = format!("portia-exo-task-{slug}-{}-{seq}", std::process::id());
     let episode_id = format!("{}-{}", agent_spec.task_id, Uuid::new_v4());
-    let patch_path = artifacts_root.join(&agent_spec.task_id).join("model.patch");
+    // B12: Key exported patch & replay archive by `episode_id` so multi-attempt retries never
+    // overwrite or cross-pair artifacts across attempts (mirroring latest to `<task_id>/` below).
+    let patch_path = artifacts_root.join(&episode_id).join("model.patch");
+    let task_compat_dir = artifacts_root.join(&agent_spec.task_id);
     let episode_staging_dir = cfg
         .capture_bundle_dir
         .as_deref()
@@ -1220,7 +1225,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         receipt: SchedulerRunReceipt,
         sibling_mining: Option<SiblingMiningReceipt>,
         visit48_sidecar_path: Option<PathBuf>,
-        pre_computed_verifier: Option<GymVerifierReceipt>,
+        pre_computed_verifier: Option<(GymVerifierReceipt, String)>,
     }
 
     let episode_body_res: Result<EpisodeBodyOutcome, GymError> = async {
@@ -1296,7 +1301,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         }
 
         let mut sibling_mining: Option<SiblingMiningReceipt> = None;
-        let mut pre_computed_verifier: Option<GymVerifierReceipt> = None;
+        let mut pre_computed_verifier: Option<(GymVerifierReceipt, String)> = None;
 
         if cfg.mine_siblings_k > 0 {
             let _ = tokio::time::timeout(
@@ -1313,6 +1318,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             if let Some(parent) = patch_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
             }
+            let pre_patch_sha256 = hex::encode(Sha256::digest(&pre_exported.unified_diff));
             std::fs::write(&patch_path, &pre_exported.unified_diff)?;
 
             let ver_rec = run_separate_verifier_container_with_tasks_dir(
@@ -1322,7 +1328,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             )
             .await?;
             let verifier_failed = ver_rec.verdict != GymVerifierVerdict::Passed;
-            pre_computed_verifier = Some(ver_rec);
+            pre_computed_verifier = Some((ver_rec, pre_patch_sha256));
 
             if verifier_failed {
                 if let (Some(last_turn), Some(pre_state)) = (
@@ -1343,9 +1349,47 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
                             SnapshotId::new(format!("{slot}_pre_t{}", last_turn.turn_id.0));
                         let prefix_unchanged_tokens =
                             flatten_token_tape(&pre_state.context_tree).total_tokens;
+                        let baseline_turn_spans: Vec<ReplaySuffixSpan> =
+                            if last_turn.actor_id == ActorId::root() {
+                                receipt
+                                    .final_root_context_tree
+                                    .children
+                                    .iter()
+                                    .find_map(|c| match &c.label {
+                                        ContextNode::TurnRecord(tr)
+                                            if tr.turn_id == last_turn.turn_id =>
+                                        {
+                                            if tr.action_spans.is_empty() {
+                                                Some(vec![ReplaySuffixSpan {
+                                                    bank: tr.action_bank,
+                                                    pen: tr.action_pen,
+                                                    token_ids: tr.action_tokens.as_slice().to_vec(),
+                                                }])
+                                            } else {
+                                                Some(
+                                                    tr.action_spans
+                                                        .iter()
+                                                        .map(|rs| ReplaySuffixSpan {
+                                                            bank: rs.bank,
+                                                            pen: rs.pen,
+                                                            token_ids: rs
+                                                                .token_ids
+                                                                .as_slice()
+                                                                .to_vec(),
+                                                        })
+                                                        .collect(),
+                                                )
+                                            }
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
                         let pre_epistemic = pre_state.epistemic.clone();
                         let vault_opt = (!is_remote_stdio).then_some(artifacts_root);
-                        match mine_visit41_siblings_at_turn_with_vault(
+                        match mine_visit41_siblings_at_turn_with_arm(
                             &mut sb,
                             &mut **worker_lease,
                             pre_state,
@@ -1354,8 +1398,11 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
                             &pre_snap_id,
                             prefix_unchanged_tokens,
                             &receipt.last_turn_tokens,
+                            baseline_turn_spans,
                             cfg.mine_siblings_k,
                             cfg.seed,
+                            InklingDiscoveryArm::Deflated,
+                            true,
                             &Visit41WhiteningSpec::default(),
                             tokenizer_harness,
                             vault_opt,
@@ -1369,7 +1416,8 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
                         )
                         .await
                         {
-                            Ok(mined) => {
+                            Ok(mut mined) => {
+                                mined.baseline_held_out_h0_pass = Some(false);
                                 sibling_mining = Some(mined);
                             }
                             Err(err) if is_evicted_subagent_slot_error(&last_turn.actor_id, &err) => {
@@ -1420,9 +1468,29 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         }
     };
 
+    // Mirror latest completed attempt artifacts into `<artifacts_root>/<task_id>/` while preserving
+    // immutable attempt-keyed `<artifacts_root>/<episode_id>/` paths in `patch_receipt` (`B12`).
+    if patch_receipt.patch_path.is_file() {
+        let _ = std::fs::create_dir_all(&task_compat_dir);
+        let _ = std::fs::copy(
+            &patch_receipt.patch_path,
+            task_compat_dir.join("model.patch"),
+        );
+        if let Some(ref arch) = patch_receipt.jj_replay_archive_path {
+            if arch.is_file() {
+                let _ = std::fs::copy(arch, task_compat_dir.join(JJ_REPLAY_ARCHIVE_FILENAME));
+            }
+        }
+    }
+
+    // B9: Reuse `pre_computed_verifier` ONLY when the finalized `patch_receipt.patch_path` bytes
+    // match the SHA-256 of the preliminary patch that was graded before sibling mining!
+    let final_patch_sha256 = std::fs::read(&patch_receipt.patch_path)
+        .ok()
+        .map(|bytes| hex::encode(Sha256::digest(&bytes)));
     let verifier_receipt = match pre_computed_verifier {
-        Some(vr) => Some(vr),
-        None => Some(
+        Some((vr, pre_sha)) if final_patch_sha256.as_deref() == Some(pre_sha.as_str()) => Some(vr),
+        _ => Some(
             run_separate_verifier_container_with_tasks_dir(
                 &verifier_spec,
                 &patch_receipt.patch_path,
@@ -1598,7 +1666,6 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     let tok_harness_arc = Arc::new(tok_harness);
     let raw_eff_jobs = cfg.jobs.max(1).min(tasks.len().max(1));
 
-    let artifacts_temp = tempfile::tempdir()?;
     let artifacts_root = match &cfg.out_json {
         Some(out_p) => {
             let out_parent = out_p
@@ -1607,7 +1674,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                 .unwrap_or_else(|| Path::new("."));
             out_parent.join("gym_patches")
         }
-        None => artifacts_temp.path().to_path_buf(),
+        None => tempfile::tempdir()?.keep(),
     };
     std::fs::create_dir_all(&artifacts_root)?;
 

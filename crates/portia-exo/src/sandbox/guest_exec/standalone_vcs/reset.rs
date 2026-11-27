@@ -8,14 +8,16 @@ use super::ownership::{
 };
 use super::patch_export::{load_git_blob_bytes, read_base_tree_entries};
 use super::{
-    build_workspace_base_ignores, ensure_path_user_writable_no_follow, is_preserved_cache_dir_name,
-    open_local_gix_repo, remove_path_or_dir_writable, seed_tracked_git_exclude_patterns,
+    build_workspace_base_ignores, compute_relative_path_between_dirs,
+    ensure_path_user_writable_no_follow, is_preserved_cache_dir_name, open_local_gix_repo,
+    remove_path_or_dir_writable, seed_tracked_git_exclude_patterns,
+    validate_link_target_stays_within_root,
 };
 use crate::sandbox::exo_control_root_for_repo;
 use jj_lib::gitignore::GitIgnoreFile;
 use portia_core::GitCommitSha;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -243,28 +245,84 @@ pub fn preinit_reset_workspace(
     )
     .map_err(|e| format!("gix worktree checkout failed: {e}"))?;
 
-    // Explicitly verify/materialize tracked `120000` symlinks even if `core.symlinks = false` was set.
+    // Explicitly verify/materialize tracked `120000` symlinks under the same sandbox-containment
+    // and in-tree remapping policy as `materialize.rs` (`B14`), even if `core.symlinks = false` was set.
     #[cfg(unix)]
-    for (rel, (oid, base_mode)) in &base_entries {
-        if !base_mode.is_symlink() {
-            continue;
-        }
-        let target_bytes = load_git_blob_bytes(&repo, *oid)?;
-        let Ok(target_str) = std::str::from_utf8(&target_bytes) else {
-            continue;
-        };
-        let disk_path = workspace_root.join(rel);
-        let already_matches = std::fs::symlink_metadata(&disk_path)
-            .is_ok_and(|m| m.file_type().is_symlink())
-            && std::fs::read_link(&disk_path).is_ok_and(|cur| cur == Path::new(target_str));
-        if !already_matches {
-            let _ = remove_path_or_dir_writable(&disk_path);
-            if let Some(parent) = disk_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("creating parent {}: {e}", parent.display()))?;
+    {
+        let ws_canon = workspace_root.canonicalize().map_err(|e| {
+            format!(
+                "canonicalizing workspace root {}: {e}",
+                workspace_root.display()
+            )
+        })?;
+        for (rel, (oid, base_mode)) in &base_entries {
+            if !base_mode.is_symlink() {
+                continue;
             }
-            std::os::unix::fs::symlink(target_str, &disk_path)
-                .map_err(|e| format!("restoring symlink {}: {e}", disk_path.display()))?;
+            let target_bytes = load_git_blob_bytes(&repo, *oid)?;
+            let disk_path = ws_canon.join(rel);
+            let target_str = match std::str::from_utf8(&target_bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = remove_path_or_dir_writable(&disk_path);
+                    return Err(format!("non-UTF-8 tracked symlink `{rel}` target: {e}"));
+                }
+            };
+            let raw_target = Path::new(target_str);
+            let rel_depth = Path::new(rel).parent().map_or(0, |p| {
+                p.components()
+                    .filter(|c| matches!(c, Component::Normal(_)))
+                    .count()
+            });
+            let disk_parent = disk_path.parent().unwrap_or(&ws_canon);
+            let effective_target: PathBuf = if !raw_target.is_absolute()
+                && validate_link_target_stays_within_root(raw_target, rel_depth).is_ok()
+            {
+                raw_target.to_path_buf()
+            } else if raw_target.is_absolute() {
+                let candidate = raw_target
+                    .canonicalize()
+                    .unwrap_or_else(|_| raw_target.to_path_buf());
+                if candidate.starts_with(&ws_canon) {
+                    compute_relative_path_between_dirs(disk_parent, &candidate).unwrap_or(candidate)
+                } else {
+                    let _ = remove_path_or_dir_writable(&disk_path);
+                    return Err(format!(
+                        "refusing tracked symlink `{rel}` -> {target_str:?} escaping sandbox root {}",
+                        ws_canon.display()
+                    ));
+                }
+            } else {
+                let _ = remove_path_or_dir_writable(&disk_path);
+                return Err(format!(
+                    "refusing tracked symlink `{rel}` -> {target_str:?} escaping sandbox root {}",
+                    ws_canon.display()
+                ));
+            };
+
+            let already_matches = std::fs::symlink_metadata(&disk_path)
+                .is_ok_and(|m| m.file_type().is_symlink())
+                && std::fs::read_link(&disk_path).is_ok_and(|cur| cur == effective_target);
+            if !already_matches {
+                let _ = remove_path_or_dir_writable(&disk_path);
+                if let Some(parent) = disk_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("creating parent {}: {e}", parent.display()))?;
+                }
+                std::os::unix::fs::symlink(&effective_target, &disk_path)
+                    .map_err(|e| format!("restoring symlink {}: {e}", disk_path.display()))?;
+            }
+            if let Ok(resolved) = disk_path.canonicalize() {
+                if !resolved.starts_with(&ws_canon) {
+                    let _ = remove_path_or_dir_writable(&disk_path);
+                    return Err(format!(
+                        "refusing tracked symlink `{rel}` -> {:?} resolving to {} outside sandbox {}",
+                        effective_target,
+                        resolved.display(),
+                        ws_canon.display()
+                    ));
+                }
+            }
         }
     }
 

@@ -9,8 +9,9 @@ use super::protocol::{
     CaptureRequest, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
     GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
-    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
-    SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedDeflatedTurnOutcome,
+    ReplayedSnapshotOutcome, SampledTokenOutcome, SpanBatchMemberOutcome, SplicedKvSlotOutcome,
+    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 use super::StdioQwenWorkerClient;
 use crate::error::{Result, WorkerFatalError, WorkerLaunchError};
@@ -20,6 +21,7 @@ use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
 };
+use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::{
     DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
     GenerateRawTokensRequest, InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest,
@@ -75,6 +77,7 @@ pub(super) fn effective_timeout_for_request(
             base_timeout.max(Duration::from_secs(DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS))
         }
         WorkerRequest::ReplayFromSnapshot { .. }
+        | WorkerRequest::ReplayDeflatedTurn { .. }
         | WorkerRequest::SpliceKvSlot { .. }
         | WorkerRequest::CloneKvSlot { .. }
         | WorkerRequest::ReloadCartridgeBundle { .. }
@@ -110,6 +113,23 @@ pub(super) fn prepare_remote_safe_turn_spec(
         })?;
     }
     spec.states_safetensors_out = None;
+    Ok(())
+}
+
+pub(super) fn prepare_remote_safe_deflated_intervention(
+    interv: &mut ExoDeflatedTurnInterventionSpec,
+    is_remote: bool,
+) -> Result<()> {
+    if !is_remote {
+        return Ok(());
+    }
+    if let Some(ref mut ws) = interv.whitener_spec {
+        portia_compiler::inkling::hydrate_visit41_wire_spec_inline(ws).map_err(|e| {
+            WorkerFatalError::ProtocolMismatch(format!(
+                "remote deflated intervention whitener_spec hydration failed: {e}"
+            ))
+        })?;
+    }
     Ok(())
 }
 
@@ -830,11 +850,11 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         }
     }
 
-    fn generate_span_batch(
+    fn generate_span_batch_settled(
         &mut self,
         mut specs: Vec<ExoIsaTurnRequestSpec>,
         capture: &CaptureRequest,
-    ) -> Result<Vec<GeneratedSpanOutcome>> {
+    ) -> Result<Vec<SpanBatchMemberOutcome>> {
         if specs.is_empty() {
             return Ok(Vec::new());
         }
@@ -853,6 +873,20 @@ impl WorkerTransport for SharedStdioWorkerHandle {
                 }
             }
         }
+        let slot_ids: Vec<String> = specs
+            .iter()
+            .map(|s| {
+                s.kv_slot
+                    .as_ref()
+                    .map_or_else(|| self.kv_slot.clone(), |k| k.as_str().trim().to_string())
+            })
+            .collect();
+        for sid in &slot_ids {
+            if !sid.is_empty() {
+                self.owned_kv_slots.insert(sid.clone());
+                self.slot_closed = false;
+            }
+        }
         let resp = {
             let mut guard = self
                 .inner
@@ -863,10 +897,48 @@ impl WorkerTransport for SharedStdioWorkerHandle {
                 prepare_remote_safe_turn_spec(spec, is_remote)?;
             }
             let req = WorkerRequest::GenerateSpanBatch { specs };
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+            guard.send_raw_rpc_on_slot(Some(&self.kv_slot), &req)?
         };
         match resp {
-            WorkerResponse::GeneratedSpanBatch { outputs } => Ok(outputs),
+            WorkerResponse::GeneratedSpanBatch { outputs } => {
+                if outputs.len() != slot_ids.len() {
+                    return Err(WorkerFatalError::ProtocolMismatch(format!(
+                        "GeneratedSpanBatch returned {} outputs for {} requested specs",
+                        outputs.len(),
+                        slot_ids.len()
+                    ))
+                    .into());
+                }
+                Ok(slot_ids
+                    .into_iter()
+                    .zip(outputs)
+                    .map(|(slot_id, out)| SpanBatchMemberOutcome::Committed {
+                        slot_id,
+                        output: Box::new(out),
+                    })
+                    .collect())
+            }
+            WorkerResponse::GeneratedSpanBatchPartial { outcomes } => {
+                if outcomes.len() != slot_ids.len() {
+                    return Err(WorkerFatalError::ProtocolMismatch(format!(
+                        "GeneratedSpanBatchPartial returned {} outcomes for {} requested specs",
+                        outcomes.len(),
+                        slot_ids.len()
+                    ))
+                    .into());
+                }
+                Ok(outcomes)
+            }
+            WorkerResponse::Error { message } => {
+                if message.contains("worker_poisoned") {
+                    self.inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .mark_unhealthy_poisoned();
+                }
+                Err(WorkerFatalError::RemoteWorkerError { message }.into())
+            }
+            WorkerResponse::UnknownOp { op } => Err(WorkerFatalError::UnknownOp { op }.into()),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedSpanBatch response, got {other:?}"
             ))
@@ -874,11 +946,42 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         }
     }
 
+    fn generate_span_batch(
+        &mut self,
+        specs: Vec<ExoIsaTurnRequestSpec>,
+        capture: &CaptureRequest,
+    ) -> Result<Vec<GeneratedSpanOutcome>> {
+        let outcomes = self.generate_span_batch_settled(specs, capture)?;
+        let mut outputs = Vec::with_capacity(outcomes.len());
+        let mut first_err: Option<String> = None;
+        for item in outcomes {
+            match item {
+                SpanBatchMemberOutcome::Committed { output, .. } => outputs.push(*output),
+                SpanBatchMemberOutcome::Failed { slot_id, error } => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("slot {slot_id:?}: {error}"));
+                    }
+                }
+            }
+        }
+        if let Some(message) = first_err {
+            return Err(WorkerFatalError::RemoteWorkerError { message }.into());
+        }
+        Ok(outputs)
+    }
+
     fn generate_deflated_siblings(
         &mut self,
         mut request: ExoDeflatedSiblingsRequest,
     ) -> Result<GeneratedDeflatedSiblingsOutcome> {
         request.validate()?;
+        for sid in &request.target_kv_slots {
+            let clean = sid.as_str().trim();
+            if !clean.is_empty() {
+                self.owned_kv_slots.insert(clean.to_string());
+                self.slot_closed = false;
+            }
+        }
         if request.base_turn.capture_sites.is_empty() && !self.default_capture.sites.is_empty() {
             request.base_turn.capture_sites = self.default_capture.sites.clone();
             request.base_turn.capture_residual = self.default_capture.values.includes_residual();
@@ -1038,6 +1141,39 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             }),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected ReplayedFromSnapshot response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn replay_deflated_turn(
+        &mut self,
+        spans: Vec<ReplaySuffixSpan>,
+        mut intervention: ExoDeflatedTurnInterventionSpec,
+        save_post_turn_snapshot: Option<SnapshotId>,
+    ) -> Result<ReplayedDeflatedTurnOutcome> {
+        intervention
+            .validate("SharedStdioWorkerHandle::replay_deflated_turn")
+            .map_err(|e| WorkerFatalError::ProtocolMismatch(e.to_string()))?;
+        let resp = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prepare_remote_safe_deflated_intervention(&mut intervention, guard.is_remote())?;
+            let req = WorkerRequest::ReplayDeflatedTurn {
+                spans,
+                intervention,
+                save_post_turn_snapshot,
+            };
+            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+        };
+        match resp {
+            WorkerResponse::ReplayedDeflatedTurn { seq_len_after } => {
+                Ok(ReplayedDeflatedTurnOutcome { seq_len_after })
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected ReplayedDeflatedTurn response, got {other:?}"
             ))
             .into()),
         }

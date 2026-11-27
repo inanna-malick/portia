@@ -373,6 +373,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
                 action_bank: CartridgeBank::ExoPayload(ExoChannel::Read),
                 action_pen: portia_core::PenOwner::PayloadPen,
                 action_spans: Vec::new(),
+                deflated_intervention: None,
                 outcome: ok_obs.clone(),
                 obs_wire_text: "ok".to_string(),
                 obs_tokens: FramedWireTokens::frame_named_tool_obs(&tool_bpe, &obs_bpe),
@@ -526,6 +527,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
                     action_bank: CartridgeBank::ExoPayload(ExoChannel::Edit),
                     action_pen: portia_core::PenOwner::PayloadPen,
                     action_spans: Vec::new(),
+                    deflated_intervention: None,
                     outcome: ExoToolOutcome::Ok {
                         channel: ExoChannel::Edit,
                         rendered_wire_body: "edited".to_string(),

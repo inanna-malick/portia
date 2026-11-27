@@ -23,10 +23,12 @@ pub use automaton::{
     DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 pub use dom::{
-    compute_collar4_splice_plan, compute_snapshot_replay_plan, compute_spans_prefix_sha256,
-    compute_token_tape_prefix_sha256, evaluate_fold_program, flatten_token_tape,
-    parse_fold_program, pen_spans_to_replay_spans, BracketKey, Collar4SplicePlan, ContextNode,
-    ContextTree, DomEditOutcome, FlattenedTokenTape, FoldExpr, FoldProgram, FoldStmt, MarkdownDoc,
+    compute_collar4_splice_plan, compute_resolved_spans_prefix_sha256,
+    compute_resolved_token_tape_prefix_sha256, compute_snapshot_replay_plan,
+    compute_spans_prefix_sha256, compute_token_tape_prefix_sha256, evaluate_fold_program,
+    flatten_token_tape, parse_fold_program, pen_spans_to_replay_spans,
+    validate_tree_turn_span_consistency, BracketKey, Collar4SplicePlan, ContextNode, ContextTree,
+    DomEditOutcome, FlattenedTokenTape, FoldExpr, FoldProgram, FoldStmt, MarkdownDoc,
     MarkdownSection, RetainedContextSpec, SnapshotReplayPlan, ThinkingLensOp, TurnRecordNode,
     TurnSelector, MAX_FOLD_AST_NODES,
 };
@@ -61,13 +63,15 @@ pub use scheduler::{
     build_subagent_charter_with_bpe, extract_clause_token_spans, max_next_turn_id_in_tree,
     persist_deflation_basis_safetensors, replay_episode_tape_on_cpu,
     resolve_tokenizer_json_for_model, resolve_tokenizer_json_in_cache_root,
-    top5_opcode_logits_from_map, validate_disjoint_fork_leases, ActorNodeId, ActorNodeState,
-    ActorRunStatus, ActorScheduler, ActorSchedulerConfig, ActorTurnOutcome, ActorTurnStreamRecord,
+    top5_opcode_logits_from_map, validate_disjoint_fork_leases,
+    validate_disjoint_grouped_sibling_leases, ActorNodeId, ActorNodeState, ActorRunStatus,
+    ActorScheduler, ActorSchedulerConfig, ActorTurnOutcome, ActorTurnStreamRecord,
     AttenuatedChildLease, BuiltSubagentCharter, BytePlusOneBpeEncoder, CheckpointPauseReason,
-    ChildCloneBootOutcome, ClonedKvLineage, DoorwayCharter, HfPlainBpeEncoder, PenSpanWindow,
-    PersistedActorNodeState, PersistedSchedulerState, PlainBpeEncoder, SchedulerError,
-    SchedulerRunReceipt, SupervisorMailboxMsg, DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
-    DEFAULT_SOFT_FOLD_CONTEXT_TOKENS, EXO_DOORWAY_CHARTER_MAX_TOKENS,
+    ChildCloneBootOutcome, ClonedKvLineage, DoorwayCharter, ExoTurnAnchorTelemetry,
+    HfPlainBpeEncoder, PenSpanWindow, PersistedActorNodeState, PersistedSchedulerState,
+    PlainBpeEncoder, SchedulerError, SchedulerRunReceipt, SupervisorMailboxMsg,
+    DEFAULT_HARD_FOLD_CONTEXT_TOKENS, DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
+    EXO_DOORWAY_CHARTER_MAX_TOKENS,
 };
 #[cfg(any(test, feature = "proptest-support"))]
 pub use schema::proptest_support;

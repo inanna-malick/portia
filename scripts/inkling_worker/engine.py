@@ -56,12 +56,13 @@ from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 from .attention_kernels import InklingCompiledDecodeKernels, patch_inkling_experts_sync_free
 from .batching.blob_store import BlobStore, validate_sha256_hex
-from .batching.gpu_deflator import GpuVisit41DeflationStepper
+from .batching.gpu_deflator import VISIT_41_IDX, GpuVisit41DeflationStepper
 from .batching.slot_leases import SlotPhase, format_poisoned_slot_error
 from .batching.step_batcher import (
     BatchStepCursor,
     ContinuousStepBatcher,
     compute_l23_post_sink_clause_mass_step,
+    compute_lane_basis_sha256,
     flush_turn_anchor_states_safetensors,
 )
 from .kv_snapshots import (
@@ -360,6 +361,7 @@ class _InklingKvSlotState:
     overlay_key: str | None = None
     sidecar_override: VisitStepSidecarBank | None = None
     use_stock_overlay: bool = False
+    compiled_overlay_sha: str | None = None
     phase: SlotPhase = SlotPhase.IDLE_COMMITTED
     poison_reason: str | None = None
 
@@ -374,6 +376,7 @@ class _InklingKvSlotState:
         self.utf8_decoder.reset()
         self.auto_snapshots.clear()
         self.is_paged_to_cpu = False
+        self.compiled_overlay_sha = None
 
     def mark_poisoned(self, reason: str) -> None:
         if self.phase != SlotPhase.POISONED or not self.poison_reason:
@@ -628,6 +631,7 @@ class LiveInkling2LoopEngine:
             gate_cap=gate_cap,
             up_cap=up_cap,
         )
+        self._stock_sidecar_bank._overlay_sha = "stock"
         self._stock_sidecar_bank.bind_model(self.model, self.text_model)
         self._overlay_banks_by_sha: OrderedDict[str, VisitStepSidecarBank] = OrderedDict()
 
@@ -705,16 +709,60 @@ class LiveInkling2LoopEngine:
                 "generate_span",
                 "generate_span_batch",
                 "reload_cartridge_bundle",
+                "replay_deflated_turn",
                 "replay_from_snapshot",
                 "splice_kv_slot",
             ),
             allow_mismatch=bool(prov.get("model_mismatch_override", False)),
         )
         prov["resolved_model_family"] = hello["canonical_model_family"]
+        prov["tokenizer_has_exo_isa"] = not _tokenizer_has_unpatched_exo_isa(self.tokenizer)
+        prov["vocab_patches_mounted"] = bool(
+            getattr(getattr(self, "sidecar_bank", None), "vocab_patches", None)
+        )
         prov["measured_hello"] = hello
         if compat is not None:
             prov["compatibility_key"] = compat
         return hello
+
+    def _mounted_resident_overlay_sha(self) -> str:
+        sb = getattr(self, "sidecar_bank", None)
+        if sb is None or not bool(sb.is_mounted):
+            return "stock"
+        raw_csha = self.runtime_provenance.get("cartridge_sha256")
+        if isinstance(raw_csha, str) and len(raw_csha) == 64:
+            return raw_csha.lower()
+        h_sb = hashlib.sha256(b"portia-mounted-inkling-sidecar-v1\0")
+        for b_name in sorted(self.available_banks):
+            h_sb.update(b_name.encode("utf-8") + b"\0")
+        return h_sb.hexdigest()
+
+    def _overlay_identity_for_bank(self, sidecar_bank: VisitStepSidecarBank | None) -> str:
+        eff = sidecar_bank if sidecar_bank is not None else getattr(self, "sidecar_bank", None)
+        if eff is None or eff is getattr(self, "_stock_sidecar_bank", None) or not bool(eff.is_mounted):
+            return "stock"
+        explicit_sha = getattr(eff, "_overlay_sha", None)
+        if isinstance(explicit_sha, str) and explicit_sha:
+            return explicit_sha
+        if eff is getattr(self, "sidecar_bank", None):
+            return self._mounted_resident_overlay_sha()
+        for sha_k, ov_b in getattr(self, "_overlay_banks_by_sha", {}).items():
+            if ov_b is eff:
+                return sha_k
+        return self._mounted_resident_overlay_sha()
+
+    def _record_slot_overlay_forward(
+        self,
+        slot: _InklingKvSlotState,
+        sidecar_bank: VisitStepSidecarBank | None,
+        *,
+        prior_seq_len: int,
+    ) -> None:
+        cur_ov = self._overlay_identity_for_bank(sidecar_bank)
+        if prior_seq_len <= 0 or not slot.compiled_overlay_sha:
+            slot.compiled_overlay_sha = cur_ov
+        elif slot.compiled_overlay_sha != cur_ov:
+            slot.compiled_overlay_sha = "__mixed__"
 
     def _effective_sidecar_bank_for_slot(
         self, slot: _InklingKvSlotState | None
@@ -758,6 +806,7 @@ class LiveInkling2LoopEngine:
             up_cap=up_cap,
             device=self.device,
         )
+        bank._overlay_sha = valid
         bank.bind_model(self.model, self.text_model)
         self._overlay_banks_by_sha[valid] = bank
         while len(self._overlay_banks_by_sha) > 16:
@@ -913,6 +962,7 @@ class LiveInkling2LoopEngine:
             slot.overlay_key = None
             slot.sidecar_override = None
             slot.use_stock_overlay = False
+            slot.compiled_overlay_sha = None
             slot.snapshots.clear()
             slot.auto_snapshots.clear()
             slot.session_token_ids.clear()
@@ -935,13 +985,21 @@ class LiveInkling2LoopEngine:
         up_cap = float(getattr(self.text_config, "mlp_up_softcap", 25.0))
 
         if cartridge_blob_sha256 is None:
-            self.sidecar_bank.unbind_model()
-            self.sidecar_bank = VisitStepSidecarBank(
+            new_bank = VisitStepSidecarBank(
                 topology=self.topology,
                 gate_cap=gate_cap,
                 up_cap=up_cap,
             )
-            self.sidecar_bank.bind_model(self.model, self.text_model)
+            new_bank._overlay_sha = "stock"
+            old_bank = self.sidecar_bank
+            old_bank.unbind_model()
+            try:
+                new_bank.bind_model(self.model, self.text_model)
+            except BaseException:
+                self.sidecar_bank = old_bank
+                old_bank.bind_model(self.model, self.text_model)
+                raise
+            self.sidecar_bank = new_bank
             self.blob_store.set_category_pins("active_cartridge", ())
             self._clear_all_kv_slots_to_default()
             self.runtime_provenance["cartridge_mounted"] = False
@@ -984,14 +1042,17 @@ class LiveInkling2LoopEngine:
             up_cap=up_cap,
             device=self.device,
         )
+        new_bank._overlay_sha = sha if bool(new_bank.is_mounted) else "stock"
 
-        self.sidecar_bank.unbind_model()
+        old_bank = self.sidecar_bank
+        old_bank.unbind_model()
         try:
-            self.sidecar_bank = new_bank
-            self.sidecar_bank.bind_model(self.model, self.text_model)
-        except Exception:
-            self.sidecar_bank.bind_model(self.model, self.text_model)
+            new_bank.bind_model(self.model, self.text_model)
+        except BaseException:
+            self.sidecar_bank = old_bank
+            old_bank.bind_model(self.model, self.text_model)
             raise
+        self.sidecar_bank = new_bank
 
         self.blob_store.set_category_pins("active_cartridge", [sha])
         self._clear_all_kv_slots_to_default()
@@ -1199,6 +1260,10 @@ class LiveInkling2LoopEngine:
 
         prev_dst_override = prev_dst.sidecar_override if (prev_dst is not None and src_id != dst_id) else None
 
+        def _slot_prefix_sha(tids: list[int], banks: list[str], n_len: int) -> str:
+            eff_b = banks if len(banks) == len(tids) else [BASE_BANK] * len(tids)
+            return compute_token_pair_prefix_sha256(list(zip(eff_b[:n_len], tids[:n_len])))
+
         # S4-1: Check missing `src` slot BEFORE mutating or wiping `dst`!
         if src is None and not reprefill_spans:
             return {
@@ -1216,7 +1281,7 @@ class LiveInkling2LoopEngine:
                 seq_len = int(src.cache.get_seq_length()) if (src is not None and src.cache is not None) else 0
                 if src is not None and dst_role_bank is not None:
                     src.role_bank = resolved_dst
-                return {
+                out_self: dict[str, Any] = {
                     "status": "kv_slot_cloned",
                     "src_kv_slot": src_id,
                     "dst_kv_slot": dst_id,
@@ -1224,6 +1289,11 @@ class LiveInkling2LoopEngine:
                     "reprefilled": False,
                     "seq_len": seq_len,
                 }
+                if existed and src is not None:
+                    out_self["prefix_sha256"] = _slot_prefix_sha(
+                        src.session_token_ids, src.session_token_banks, seq_len
+                    )
+                return out_self
             assert src is not None
             self._ensure_slot_resident(src)
             cloned_cache = copy.deepcopy(src.cache) if src.cache is not None else None
@@ -1293,6 +1363,7 @@ class LiveInkling2LoopEngine:
                 overlay_key=src.overlay_key,
                 sidecar_override=eff_override,
                 use_stock_overlay=src.use_stock_overlay,
+                compiled_overlay_sha=src.compiled_overlay_sha if seq_len > 0 else None,
                 phase=SlotPhase.LEASED,
             )
             self._commit_slot_lease(cloned_dst, dst_id)
@@ -1306,6 +1377,7 @@ class LiveInkling2LoopEngine:
                 "existed": True,
                 "reprefilled": False,
                 "seq_len": seq_len,
+                "prefix_sha256": _slot_prefix_sha(cloned_token_ids, cloned_banks, seq_len),
             }
 
         # Cross-role switch with distinct weights: rebuild `dst_slot.cache` under `resolved_dst`!
@@ -1355,7 +1427,7 @@ class LiveInkling2LoopEngine:
             self._kv_slots[dst_id] = dst
             self._unbind_unreferenced_overlay(prev_dst_override)
             self._sync_slot_overlay_pins()
-            return {
+            out_empty: dict[str, Any] = {
                 "status": "kv_slot_cloned",
                 "src_kv_slot": src_id,
                 "dst_kv_slot": dst_id,
@@ -1363,6 +1435,9 @@ class LiveInkling2LoopEngine:
                 "reprefilled": False,
                 "seq_len": 0,
             }
+            if existed:
+                out_empty["prefix_sha256"] = compute_token_pair_prefix_sha256([])
+            return out_empty
 
         dst.cache = create_inkling_loop_cache(self.text_config, device=self.device)
         self._begin_slot_lease(dst, dst_id)
@@ -1377,6 +1452,7 @@ class LiveInkling2LoopEngine:
             dst.overlay_key = None
             dst.sidecar_override = None
             dst.use_stock_overlay = False
+            dst.compiled_overlay_sha = None
             self._poison_slot(dst, f"clone_kv_slot_with_role failed: {exc}")
             self._unbind_unreferenced_overlay(dst_ov)
             raise
@@ -1385,7 +1461,7 @@ class LiveInkling2LoopEngine:
         self._unbind_unreferenced_overlay(prev_dst_override)
         self._sync_slot_overlay_pins()
         seq_len = int(dst.cache.get_seq_length())
-        return {
+        out_reprefill: dict[str, Any] = {
             "status": "kv_slot_cloned",
             "src_kv_slot": src_id,
             "dst_kv_slot": dst_id,
@@ -1393,6 +1469,11 @@ class LiveInkling2LoopEngine:
             "reprefilled": True,
             "seq_len": seq_len,
         }
+        if existed:
+            out_reprefill["prefix_sha256"] = _slot_prefix_sha(
+                dst.session_token_ids, dst.session_token_banks, seq_len
+            )
+        return out_reprefill
 
     def clone_kv_slot(
         self,
@@ -1425,6 +1506,7 @@ class LiveInkling2LoopEngine:
             removed.overlay_key = None
             removed.sidecar_override = None
             removed.use_stock_overlay = False
+            removed.compiled_overlay_sha = None
             removed.snapshots.clear()
             removed.auto_snapshots.clear()
             removed.session_token_ids.clear()
@@ -1546,6 +1628,7 @@ class LiveInkling2LoopEngine:
         eff_slot.overlay_key = None
         eff_slot.sidecar_override = None
         eff_slot.use_stock_overlay = False
+        eff_slot.compiled_overlay_sha = None
         self._unbind_unreferenced_overlay(old_override)
         self._sync_slot_overlay_pins()
         self.reset_task_execution_state(slot=eff_slot, slot_id=eff_id)
@@ -1565,6 +1648,7 @@ class LiveInkling2LoopEngine:
             slot.overlay_key = None
             slot.sidecar_override = None
             slot.use_stock_overlay = False
+            slot.compiled_overlay_sha = None
             slot.snapshots.clear()
             slot.auto_snapshots.clear()
         self._kv_slots.clear()
@@ -1780,6 +1864,7 @@ class LiveInkling2LoopEngine:
                             f"expected {past_seen + s_len}, observed {new_seq_len}"
                         )
                     slot.last_logits = out.logits[0, -1, :].detach().float()
+                    self._record_slot_overlay_forward(slot, eff_sb, prior_seq_len=past_seen)
                     if record_tokens:
                         self._record_forwarded_tokens(slot, resolved_bank, ids)
                     return {}, {}
@@ -1901,6 +1986,7 @@ class LiveInkling2LoopEngine:
                         f"expected {past_seen + s_len}, observed {new_seq_len}"
                     )
                 slot.last_logits = pass_out.logits[0, -1, :].detach().float()
+                self._record_slot_overlay_forward(slot, eff_sb, prior_seq_len=past_seen)
                 if record_tokens:
                     self._record_forwarded_tokens(slot, resolved_bank, ids)
 
@@ -1983,6 +2069,7 @@ class LiveInkling2LoopEngine:
                 slot.last_captured_layers.clear()
                 slot.snapshots.clear()
                 slot.auto_snapshots.clear()
+                slot.compiled_overlay_sha = None
                 slot.poison_reason = None
 
             forwarded: list[int] = []
@@ -2327,6 +2414,7 @@ class LiveInkling2LoopEngine:
                     slot.last_logits = None
                     slot.session_token_ids.clear()
                     slot.session_token_banks.clear()
+                    slot.compiled_overlay_sha = None
                     slot.role_bank = str(stored_snap.role_bank)
                     slot.visit41_turn_history = [v.detach().clone() for v in stored_snap.visit41_turn_history]
                     slot.active_ll_matcher = None
@@ -2340,6 +2428,7 @@ class LiveInkling2LoopEngine:
                 slot.last_logits = None
                 slot.session_token_ids.clear()
                 slot.session_token_banks.clear()
+                slot.compiled_overlay_sha = None
                 slot.visit41_turn_history.clear()
                 slot.active_ll_matcher = None
                 slot.active_grammar_span_key = None
@@ -2366,6 +2455,7 @@ class LiveInkling2LoopEngine:
                         slot.last_logits = None
                         slot.session_token_ids.clear()
                         slot.session_token_banks.clear()
+                        slot.compiled_overlay_sha = None
                         if expected_prefix == 0:
                             slot.visit41_turn_history.clear()
                         start_idx = 0
@@ -2395,6 +2485,196 @@ class LiveInkling2LoopEngine:
             }
         except BaseException as exc:
             self._poison_slot(slot, f"replay_from_snapshot failed: {exc}")
+            raise
+
+    def replay_deflated_turn(self, req: dict[str, Any], *, kv_slot: str = "default") -> dict[str, Any]:
+        """Replay a previously committed deflated sibling turn with its exact per-lane `Visit-41`
+        `ExoDeflatedTurnInterventionSpec` (`B1` cold-replay KV/`ShortConv`/logit equivalence)."""
+        norm_slot_id, slot = self._resolve_slot_and_id(slot_id=kv_slot)
+        self._assert_slot_not_poisoned(slot, slot_id=norm_slot_id)
+        cancel_fn = getattr(self, "_check_slot_cancelled", None)
+        if callable(cancel_fn):
+            cancel_fn(norm_slot_id)
+
+        raw_interv = req.get("intervention")
+        if not isinstance(raw_interv, dict):
+            raise ValueError("replay_deflated_turn requires an 'intervention' object")
+
+        arm_raw = str(raw_interv.get("arm", "deflated")).strip().lower()
+        if arm_raw in ("deflated", "active"):
+            arm_mode = "deflated"
+        elif arm_raw == "random":
+            arm_mode = "random"
+        elif arm_raw in ("sham_deflate", "sham"):
+            arm_mode = "sham_deflate"
+        else:
+            raise ValueError(f"Unsupported intervention.arm {arm_raw!r}")
+
+        gamma = float(raw_interv.get("gamma", 1.0))
+        if not math.isfinite(gamma) or gamma > 2.0:
+            raise ValueError(f"intervention.gamma ({gamma}) must be finite and <= 2.0")
+        if arm_mode in ("random", "sham_deflate"):
+            if gamma < 0.0:
+                raise ValueError(f"intervention.gamma ({gamma}) must be >= 0.0 for {arm_mode}")
+        elif gamma <= 0.0:
+            raise ValueError(f"intervention.gamma ({gamma}) must be > 0.0 for {arm_mode}")
+
+        raw_basis_rows = raw_interv.get("lane_basis_vectors") or []
+        if not isinstance(raw_basis_rows, list):
+            raise ValueError("intervention.lane_basis_vectors must be a list of float32 rows")
+        for idx_r, row in enumerate(raw_basis_rows):
+            if not isinstance(row, (list, tuple)) or len(row) != self.d_model:
+                raise ValueError(
+                    f"intervention.lane_basis_vectors[{idx_r}] length must equal d_model={self.d_model}"
+                )
+            if any(not math.isfinite(float(v)) for v in row):
+                raise ValueError(f"intervention.lane_basis_vectors[{idx_r}] contains non-finite float")
+
+        expected_basis_sha = str(raw_interv.get("lane_basis_sha256", "")).strip().lower()
+        computed_basis_sha = compute_lane_basis_sha256(raw_basis_rows)
+        if expected_basis_sha != computed_basis_sha:
+            raise ValueError(
+                f"intervention.lane_basis_sha256 ({expected_basis_sha!r}) != computed ({computed_basis_sha!r})"
+            )
+
+        eff_sb = self.resolve_slot_sidecar_bank(slot, req=req)
+        raw_spans = req.get("spans") or []
+        turn_pairs: list[tuple[str, int]] = []
+        for sp in raw_spans:
+            resolved_b = eff_sb.resolve_bank_key(sp.get("bank", BASE_BANK))
+            for tid in sp.get("token_ids") or ():
+                turn_pairs.append((resolved_b, int(tid)))
+
+        raw_windows = raw_interv.get("active_token_windows") or []
+        active_windows: list[tuple[int, int]] = []
+        for win in raw_windows:
+            if not isinstance(win, (list, tuple)) or len(win) != 2:
+                raise ValueError(f"Invalid active_token_windows entry {win!r}")
+            w_lo, w_hi = int(win[0]), int(win[1])
+            if w_lo < 0 or w_hi <= w_lo or w_hi > len(turn_pairs):
+                raise ValueError(
+                    f"Invalid active_token_windows bounds ({w_lo}, {w_hi}) for turn length {len(turn_pairs)}"
+                )
+            active_windows.append((w_lo, w_hi))
+        active_windows.sort(key=lambda w: w[0])
+        window_starts = {w_lo: w_hi for w_lo, w_hi in active_windows}
+        active_indices = {idx for w_lo, w_hi in active_windows for idx in range(w_lo, w_hi)}
+
+        prior_v41_hist = list(slot.visit41_turn_history)
+        whitener_spec = raw_interv.get("whitener_spec")
+        mu_dev = self.torch.zeros((self.d_model,), dtype=self.torch.float64, device=self.device)
+        sigma_inv_sqrt_dev: Any = None
+        sigma_inv_is_identity = True
+        explicit_outlier_coords: tuple[int, ...] | None = None
+        eff_max_rut_lag = 4
+        if whitener_spec is not None:
+            tmpl = GpuVisit41DeflationStepper.from_wire_spec(
+                whitener_spec,
+                d_model=self.d_model,
+                device=self.device,
+                max_tokens=max((w_hi - w_lo for w_lo, w_hi in active_windows), default=1),
+                stem_tokens=max((w_hi - w_lo for w_lo, w_hi in active_windows), default=1),
+                prior_turn_history=prior_v41_hist,
+                blob_store=getattr(self, "blob_store", None),
+            )
+            assert tmpl is not None
+            mu_dev = tmpl.mu_bg
+            sigma_inv_sqrt_dev = tmpl.sigma_inv_sqrt
+            sigma_inv_is_identity = tmpl.sigma_inv_is_identity
+            explicit_outlier_coords = tmpl._explicit_outlier_coords
+            eff_max_rut_lag = tmpl.max_rut_lag
+
+        if raw_basis_rows:
+            q_lane_f32 = self.torch.tensor(raw_basis_rows, dtype=self.torch.float32)
+            q_lane_dev = q_lane_f32.T.to(device=self.device, dtype=self.torch.float64).contiguous()
+        else:
+            q_lane_dev = self.torch.empty((self.d_model, 0), dtype=self.torch.float64, device=self.device)
+
+        init_win = max((w_hi - w_lo for w_lo, w_hi in active_windows), default=1)
+        stepper = GpuVisit41DeflationStepper(
+            mu_bg=mu_dev,
+            q_k=q_lane_dev,
+            gamma=gamma,
+            target_visit=VISIT_41_IDX,
+            max_tokens=init_win,
+            stem_tokens=init_win,
+            outlier_coords=explicit_outlier_coords,
+            sigma_inv_sqrt=sigma_inv_sqrt_dev,
+            sigma_inv_is_identity=sigma_inv_is_identity,
+            max_rut_lag=eff_max_rut_lag,
+            prior_turn_history=prior_v41_hist,
+            device=self.device,
+            armed=True,
+            assume_orthonormal_q=False,
+        )
+
+        passive_indices: set[int] = set()
+        if len(turn_pairs) >= 2 and turn_pairs[0][1] == TOK_MESSAGE_MODEL and turn_pairs[1][1] == TOK_CONTENT_THINKING:
+            first_end = next(
+                (i for i in range(2, len(turn_pairs)) if turn_pairs[i][1] == TOK_END_MESSAGE),
+                len(turn_pairs),
+            )
+            orient_role_b = turn_pairs[0][0]
+            idx_scan = 2
+            while idx_scan < first_end and turn_pairs[idx_scan][0] == orient_role_b:
+                if idx_scan not in active_indices:
+                    passive_indices.add(idx_scan)
+                idx_scan += 1
+            if idx_scan < first_end:
+                # Beat-3 plan section: skip `## {Op} Plan\n` header up to first newline token, then observe non-active body
+                saw_hdr_nl = False
+                while idx_scan < first_end:
+                    if not saw_hdr_nl:
+                        if b"\n" in self._raw_token_bytes(turn_pairs[idx_scan][1]):
+                            saw_hdr_nl = True
+                    elif idx_scan not in active_indices:
+                        passive_indices.add(idx_scan)
+                    idx_scan += 1
+
+        self._begin_slot_lease(slot, norm_slot_id)
+        try:
+            slot.active_ll_matcher = None
+            slot.active_grammar_span_key = None
+            slot.utf8_decoder.reset()
+            for t_idx, (b_key, tid) in enumerate(turn_pairs):
+                if t_idx in window_starts:
+                    stepper.max_tokens = window_starts[t_idx] - t_idx
+                    stepper.arm(reset_window_budget=True)
+                is_act = t_idx in active_indices
+                is_pas = (t_idx in passive_indices) and not is_act
+                self.step_batcher.step_decode_batch(
+                    [
+                        BatchStepCursor(
+                            slot=slot,
+                            token_id=tid,
+                            resolved_bank=b_key,
+                            record_token=True,
+                            sidecar_bank=eff_sb,
+                            active_thinking=is_act,
+                            deflator=stepper if (is_act or is_pas) else None,
+                            observe_passive_v41=is_pas,
+                        )
+                    ]
+                )
+            if turn_pairs and turn_pairs[0][0].startswith("ExoRole:"):
+                slot.role_bank = turn_pairs[0][0]
+            summary = stepper.read_turn_summary_cpu()
+            if summary.turn_vector_cpu is not None:
+                slot.visit41_turn_history.append(summary.turn_vector_cpu)
+                if len(slot.visit41_turn_history) > 16:
+                    del slot.visit41_turn_history[: len(slot.visit41_turn_history) - 16]
+            self._save_auto_boundary_snapshot(slot)
+            post_snap = req.get("save_post_turn_snapshot")
+            if post_snap is not None and str(post_snap).strip():
+                slot.snapshots.save_snapshot(str(post_snap), slot)
+            seq_after = int(slot.cache.get_seq_length()) if slot.cache is not None else 0
+            self._commit_slot_lease(slot, norm_slot_id)
+            return {
+                "status": "replayed_deflated_turn",
+                "seq_len_after": seq_after,
+            }
+        except BaseException as exc:
+            self._poison_slot(slot, f"replay_deflated_turn failed: {exc}")
             raise
 
     def splice_kv_slot(self, req: dict[str, Any], *, kv_slot: str = "default") -> dict[str, Any]:
@@ -2454,6 +2734,7 @@ class LiveInkling2LoopEngine:
                 slot.last_logits = None
                 slot.session_token_ids.clear()
                 slot.session_token_banks.clear()
+                slot.compiled_overlay_sha = None
                 start_idx = 0
             if start_idx < target_len:
                 for b_key, c_ids in coalesce_bank_token_pairs(old_pairs[start_idx:target_len]):
@@ -2648,6 +2929,7 @@ def handle_inkling_worker_request(engine: LiveInkling2LoopEngine, req: dict[str,
                         "generate_span",
                         "generate_span_batch",
                         "reload_cartridge_bundle",
+                        "replay_deflated_turn",
                         "replay_from_snapshot",
                         "splice_kv_slot",
                     ),
@@ -2803,6 +3085,9 @@ def handle_inkling_worker_request(engine: LiveInkling2LoopEngine, req: dict[str,
             kv_slot=slot_id,
             expected_prefix_sha256=req.get("expected_prefix_sha256"),
         )
+
+    if op == "replay_deflated_turn":
+        return engine.replay_deflated_turn(req, kv_slot=slot_id)
 
     if op == "splice_kv_slot":
         return engine.splice_kv_slot(req, kv_slot=slot_id)

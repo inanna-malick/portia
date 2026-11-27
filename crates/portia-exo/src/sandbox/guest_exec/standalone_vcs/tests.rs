@@ -928,3 +928,152 @@ async fn linked_jj_workspace_pointer_and_escaping_git_target_rejected_untouched(
 
     let _ = remove_path_or_dir_writable(&exo_control_root_for_repo(&primary_jj));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b14_reservation_lock_staging_isolation_reset_symlink_policy_and_gitlink_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_repo = tmp.path().join("src_repo");
+    std::fs::create_dir_all(src_repo.join("src")).unwrap();
+    std::fs::create_dir_all(src_repo.join("sub")).unwrap();
+    git_cmd(&src_repo, &["init", "-b", "main"]);
+    std::fs::write(src_repo.join("src/lib.rs"), "pub const X: i32 = 7;\n").unwrap();
+    std::os::unix::fs::symlink("../src/lib.rs", src_repo.join("sub/rel_link.rs")).unwrap();
+    git_cmd(&src_repo, &["add", "."]);
+    git_cmd(&src_repo, &["commit", "-m", "base with relative symlink"]);
+
+    // 1. Concurrent reservation lock rejects interleaving materializations cleanly with zero leftover stage dirs:
+    let dst_ws = tmp.path().join("dst_ws");
+    {
+        let (_held_lock, parent_canon, _name) =
+            materialize::DestinationMaterializeReservation::acquire(&dst_ws, "test_hold")
+                .expect("acquire reservation");
+        let lock_err = DisposableSandboxDir::clone_from_source_repo(&src_repo, &dst_ws)
+            .expect_err("concurrent clone_from_source_repo must fail closed while lock is held");
+        assert!(
+            lock_err.contains("reservation already active"),
+            "unexpected lock error: {lock_err}"
+        );
+        let stage_entries: Vec<_> = std::fs::read_dir(&parent_canon)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".exo_stage."))
+            .collect();
+        assert!(
+            stage_entries.is_empty(),
+            "no stage directories should leak on reservation rejection"
+        );
+    }
+
+    // Once reservation drops, materialization succeeds and preserves in-tree symlink across reset:
+    let dst_sb =
+        DisposableSandboxDir::clone_from_source_repo(&src_repo, &dst_ws).expect("clone after lock");
+    // Replace `sub/rel_link.rs` on disk with an absolute in-tree link inside `dst_ws`, commit it in Git,
+    // and verify `preinit_reset_workspace` remaps it to a relative in-tree link instead of leaving an absolute link!
+    let dst_canon = dst_ws.canonicalize().unwrap();
+    std::fs::remove_file(dst_ws.join("sub/rel_link.rs")).unwrap();
+    std::os::unix::fs::symlink(
+        dst_canon.join("src/lib.rs"),
+        dst_ws.join("sub/rel_link.rs"),
+    )
+    .unwrap();
+    git_cmd(&dst_ws, &["add", "sub/rel_link.rs"]);
+    git_cmd(&dst_ws, &["commit", "-m", "abs in-tree symlink"]);
+    let _ = preinit_reset_workspace(&dst_sb, None).expect("reset remaps in-tree abs symlink");
+    let link_target = std::fs::read_link(dst_ws.join("sub/rel_link.rs")).unwrap();
+    assert!(
+        !link_target.is_absolute(),
+        "preinit_reset_workspace must relativize in-tree absolute symlink, got {link_target:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst_ws.join("sub/rel_link.rs")).unwrap(),
+        "pub const X: i32 = 7;\n"
+    );
+
+    // 2. Tracked escaping `120000` symlink in Git tree is rejected fail-closed by `preinit_reset_workspace`:
+    let outside_secret = tmp.path().join("outside_secret.txt");
+    std::fs::write(&outside_secret, "top_secret\n").unwrap();
+    let esc_sandbox_dir = tmp.path().join("esc_sandbox");
+    let esc_sb = DisposableSandboxDir::clone_from_source_repo(&src_repo, &esc_sandbox_dir)
+        .expect("clone esc_sandbox");
+    let blob_sha = git_cmd(
+        &esc_sandbox_dir,
+        &[
+            "hash-object",
+            "-w",
+            "--stdin",
+        ],
+    );
+    let _ = blob_sha;
+    let esc_target_file = tmp.path().join("esc_target_path.txt");
+    std::fs::write(&esc_target_file, outside_secret.to_str().unwrap()).unwrap();
+    let esc_blob = git_cmd(
+        &esc_sandbox_dir,
+        &["hash-object", "-w", esc_target_file.to_str().unwrap()],
+    );
+    git_cmd(
+        &esc_sandbox_dir,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{esc_blob},sub/escape_link"),
+        ],
+    );
+    let tree_sha = git_cmd(&esc_sandbox_dir, &["write-tree"]);
+    let head_sha = git_cmd(&esc_sandbox_dir, &["rev-parse", "HEAD"]);
+    let bad_commit = git_cmd(
+        &esc_sandbox_dir,
+        &["commit-tree", &tree_sha, "-p", &head_sha, "-m", "escaping symlink"],
+    );
+    let esc_err = preinit_reset_workspace(&esc_sb, Some(&bad_commit))
+        .expect_err("escaping tracked symlink must fail closed in preinit_reset_workspace");
+    assert!(
+        esc_err.contains("escaping sandbox root"),
+        "unexpected escaping symlink error: {esc_err}"
+    );
+    assert!(
+        std::fs::symlink_metadata(esc_sandbox_dir.join("sub/escape_link")).is_err(),
+        "escaping symlink must be removed from working tree on rejection"
+    );
+
+    // 3. Tracked `160000` gitlink submodule entry fails closed across `clone_from_source_repo`,
+    //    `preinit_reset_workspace`, and `export_clean_workspace_patch` (`B14`):
+    let gitlink_repo = tmp.path().join("gitlink_repo");
+    copy_dir_recursive_preserving_symlinks(&src_repo, &gitlink_repo).unwrap();
+    let sub_commit = git_cmd(&src_repo, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &gitlink_repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_commit},vendor/submod"),
+        ],
+    );
+    let gl_tree = git_cmd(&gitlink_repo, &["write-tree"]);
+    let gl_parent = git_cmd(&gitlink_repo, &["rev-parse", "HEAD"]);
+    let gl_commit = git_cmd(
+        &gitlink_repo,
+        &["commit-tree", &gl_tree, "-p", &gl_parent, "-m", "add gitlink"],
+    );
+    git_cmd(&gitlink_repo, &["update-ref", "HEAD", &gl_commit]);
+
+    let gl_dst = tmp.path().join("gl_dst");
+    let gl_clone_err = DisposableSandboxDir::clone_from_source_repo(&gitlink_repo, &gl_dst)
+        .expect_err("160000 gitlink must fail closed during clone_from_source_repo");
+    assert!(
+        gl_clone_err.contains("gitlink submodule"),
+        "expected gitlink error, got: {gl_clone_err}"
+    );
+    assert!(!gl_dst.exists(), "failed gitlink clone must leave destination absent");
+
+    // Also verify `preinit_reset_workspace` and `export_clean_workspace_patch` reject `gl_commit`:
+    git_cmd(&esc_sandbox_dir, &["fetch", gitlink_repo.to_str().unwrap(), &gl_commit]);
+    let gl_reset_err = preinit_reset_workspace(&esc_sb, Some(&gl_commit))
+        .expect_err("preinit_reset_workspace must reject 160000 gitlink");
+    assert!(gl_reset_err.contains("gitlink submodule"));
+    let gl_export_err = export_clean_workspace_patch(esc_sb.as_path(), Some(&gl_commit))
+        .expect_err("export_clean_workspace_patch must reject 160000 gitlink");
+    assert!(gl_export_err.contains("gitlink submodule"));
+}

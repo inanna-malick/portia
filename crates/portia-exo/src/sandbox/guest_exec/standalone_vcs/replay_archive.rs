@@ -151,7 +151,13 @@ fn build_jj_head_tree_fallback_tar(workspace_root: &Path) -> Result<Vec<u8>, Str
                     tb.append_link(&mut hdr, rel_str, Path::new(&target))
                         .map_err(|e| format!("append_link({rel_str}): {e}"))?;
                 }
-                TreeValue::Tree(_) | TreeValue::GitSubmodule(_) => {}
+                TreeValue::Tree(_) => {}
+                TreeValue::GitSubmodule(id) => {
+                    return Err(format!(
+                        "unsupported gitlink submodule entry `{rel_str}` (commit {}): standalone VCS requires flattened trees without gitlink submodules",
+                        id.hex()
+                    ));
+                }
             }
         }
         tb.finish().map_err(|e| format!("tar finish: {e}"))?;

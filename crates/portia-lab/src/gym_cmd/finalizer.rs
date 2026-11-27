@@ -609,11 +609,21 @@ impl GymEpisodeFinalizer {
             }
             drop(sandbox);
 
+            let mut archive_or_cleanup_warning = jj_replay_archive_warning;
             let container_removed = if container_id.trim().is_empty() {
                 false
             } else {
-                remove_container_strict(&container_id).await?;
-                true
+                match remove_container_strict(&container_id).await {
+                    Ok(()) => true,
+                    Err(rm_err) => {
+                        let msg = rm_err.to_string();
+                        archive_or_cleanup_warning = Some(match archive_or_cleanup_warning {
+                            Some(prev) => format!("{prev}; {msg}"),
+                            None => msg,
+                        });
+                        false
+                    }
+                }
             };
 
             Ok(FinalizedPatchReceipt {
@@ -624,7 +634,7 @@ impl GymEpisodeFinalizer {
                 salvaged_via_fallback: patch.origin.salvaged_via_fallback(),
                 container_removed,
                 jj_replay_archive_path,
-                jj_replay_archive_warning,
+                jj_replay_archive_warning: archive_or_cleanup_warning,
             })
         })
         .await;

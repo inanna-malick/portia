@@ -241,7 +241,12 @@ fn walk_gix_tree_entries(
                 let sub_prefix = format!("{rel}/");
                 walk_gix_tree_entries(repo, entry.object_id(), &sub_prefix, out)?;
             }
-            gix::objs::tree::EntryKind::Commit => {}
+            gix::objs::tree::EntryKind::Commit => {
+                return Err(format!(
+                    "unsupported gitlink submodule entry `{rel}` (mode 160000 commit {}): standalone VCS requires flattened trees without gitlink submodules",
+                    entry.object_id()
+                ));
+            }
         }
     }
     Ok(())
@@ -355,7 +360,13 @@ fn collect_jj_tree_changes_vs_base(
                 }
                 changes.insert(rel, Some((bytes, GitEntryMode::Symlink)));
             }
-            TreeValue::Tree(_) | TreeValue::GitSubmodule(_) => continue,
+            TreeValue::Tree(_) => continue,
+            TreeValue::GitSubmodule(id) => {
+                return Err(format!(
+                    "unsupported gitlink submodule entry `{rel}` (commit {}): standalone VCS requires flattened trees without gitlink submodules",
+                    id.hex()
+                ));
+            }
         }
     }
 

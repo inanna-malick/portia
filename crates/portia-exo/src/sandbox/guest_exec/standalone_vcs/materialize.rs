@@ -21,7 +21,120 @@ use super::{
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static MATERIALIZE_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(super) struct DestinationMaterializeReservation {
+    lock_path: PathBuf,
+}
+
+impl DestinationMaterializeReservation {
+    pub(super) fn acquire(dest_dir: &Path, op_label: &str) -> Result<(Self, PathBuf, String), String> {
+        let raw_parent = dest_dir.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent_dir = raw_parent.unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent_dir).map_err(|e| {
+            format!(
+                "creating parent directory {} for {op_label}: {e}",
+                parent_dir.display()
+            )
+        })?;
+        let parent_canon = parent_dir.canonicalize().map_err(|e| {
+            format!(
+                "canonicalizing parent directory {} for {op_label}: {e}",
+                parent_dir.display()
+            )
+        })?;
+        let dest_name = dest_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .ok_or_else(|| {
+                format!(
+                    "destination {} must have a normal leaf directory name for {op_label}",
+                    dest_dir.display()
+                )
+            })?
+            .to_owned();
+        let lock_path = parent_canon.join(format!(".exo_materialize_lock.{dest_name}"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "concurrent {op_label} reservation already active for {} ({})",
+                        dest_dir.display(),
+                        lock_path.display()
+                    )
+                } else {
+                    format!(
+                        "acquiring {op_label} reservation lock {}: {e}",
+                        lock_path.display()
+                    )
+                }
+            })?;
+        let _ = writeln!(file, "pid={}", std::process::id());
+        Ok((Self { lock_path }, parent_canon, dest_name))
+    }
+}
+
+impl Drop for DestinationMaterializeReservation {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+fn create_owned_stage_dir(parent_canon: &Path, dest_name: &str, op_label: &str) -> Result<PathBuf, String> {
+    let seq = MATERIALIZE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent_canon.join(format!(
+        ".exo_stage.{dest_name}.{}.{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&stage_dir).map_err(|e| {
+        format!(
+            "creating exclusive staging directory {} for {op_label}: {e}",
+            stage_dir.display()
+        )
+    })?;
+    stage_dir.canonicalize().map_err(|e| {
+        let _ = remove_path_or_dir_writable(&stage_dir);
+        format!(
+            "canonicalizing staging directory {} for {op_label}: {e}",
+            stage_dir.display()
+        )
+    })
+}
+
+fn snapshot_source_vcs_pin(src_canon: &Path) -> Result<(Option<String>, Option<String>), String> {
+    let git_head = if std::fs::symlink_metadata(src_canon.join(".git")).is_ok() {
+        let repo = open_local_gix_repo(src_canon)?;
+        Some(
+            repo.head_id()
+                .map_err(|e| format!("reading HEAD in {}: {e}", src_canon.display()))?
+                .detach()
+                .to_hex()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let jj_op = if std::fs::symlink_metadata(src_canon.join(".jj")).is_ok() {
+        let ws = load_local_jj_workspace(src_canon)?;
+        let jj_repo = ws
+            .repo_loader()
+            .load_at_head()
+            .map_err(|e| format!("reading jj head in {}: {e}", src_canon.display()))?;
+        Some(jj_repo.op_id().hex())
+    } else {
+        None
+    };
+    Ok((git_head, jj_op))
+}
 
 struct ResolvedSourceGitState {
     src_common_dir: PathBuf,
@@ -425,6 +538,7 @@ fn materialize_standalone_git_dir(
         .tree_id()
         .map_err(|e| format!("reading HEAD tree_id in {}: {e}", dst_canon.display()))?
         .detach();
+    let _ = super::patch_export::read_base_tree_entries(&dst_repo, src_state.head_oid)?;
     let mut index = if tree_oid == gix::ObjectId::empty_tree(dst_repo.object_hash()) {
         gix::index::File::from_state(
             gix::index::State::new(dst_repo.object_hash()),
@@ -537,7 +651,7 @@ fn copy_working_tree_for_source_clone(
     dst_root_canon: &Path,
     cur_src: &Path,
     cur_dst: &Path,
-    skip_canon: Option<&Path>,
+    skip_canons: &[PathBuf],
     rel_depth: usize,
 ) -> Result<(), String> {
     std::fs::create_dir_all(cur_dst)
@@ -549,12 +663,15 @@ fn copy_working_tree_for_source_clone(
         let name_os = entry.file_name();
         if let Some(name) = name_os.to_str() {
             // Strip `.git` (including nested submodule `.git` pointer files!), `.jj`,
-            // `.exo_workspaces`, `.exo_sandbox_sentinel` at all depths, plus top-level build and dependency caches
+            // `.exo_workspaces`, `.exo_sandbox_sentinel`, and transient `.exo_stage.` /
+            // `.exo_materialize_lock.` markers at all depths, plus top-level build and dependency caches
             // so multi-GB Rust build artifacts are never copied from operator checkouts.
             if matches!(
                 name,
                 ".git" | ".jj" | ".exo_workspaces" | EXO_SANDBOX_SENTINEL_FILENAME
-            ) {
+            ) || name.starts_with(".exo_stage.")
+                || name.starts_with(".exo_materialize_lock.")
+            {
                 continue;
             }
             if rel_depth == 0 && is_top_level_build_or_cache(name) {
@@ -562,9 +679,11 @@ fn copy_working_tree_for_source_clone(
             }
         }
         let src_path = entry.path();
-        if let Some(skip) = skip_canon {
-            if src_path.canonicalize().ok().as_deref() == Some(skip) {
-                continue;
+        if !skip_canons.is_empty() {
+            if let Ok(sc) = src_path.canonicalize() {
+                if skip_canons.iter().any(|skip| skip == &sc) {
+                    continue;
+                }
             }
         }
         let ft = entry
@@ -589,7 +708,7 @@ fn copy_working_tree_for_source_clone(
                 dst_root_canon,
                 &src_path,
                 &dst_path,
-                skip_canon,
+                skip_canons,
                 rel_depth + 1,
             )?;
         } else if ft.is_file() {
@@ -610,7 +729,7 @@ fn copy_sandbox_tree_for_fork(
     child_root_canon: &Path,
     cur_src: &Path,
     cur_dst: &Path,
-    skip_canon: Option<&Path>,
+    skip_canons: &[PathBuf],
     rel_depth: usize,
 ) -> Result<(), String> {
     std::fs::create_dir_all(cur_dst)
@@ -621,6 +740,9 @@ fn copy_sandbox_tree_for_fork(
         let entry = entry_res.map_err(|e| format!("reading entry in {}: {e}", cur_src.display()))?;
         let name_os = entry.file_name();
         if let Some(name) = name_os.to_str() {
+            if name.starts_with(".exo_stage.") || name.starts_with(".exo_materialize_lock.") {
+                continue;
+            }
             if rel_depth == 0
                 && (matches!(name, ".exo_workspaces" | EXO_SANDBOX_SENTINEL_FILENAME)
                     || is_top_level_build_or_cache(name))
@@ -629,9 +751,11 @@ fn copy_sandbox_tree_for_fork(
             }
         }
         let src_path = entry.path();
-        if let Some(skip) = skip_canon {
-            if src_path.canonicalize().ok().as_deref() == Some(skip) {
-                continue;
+        if !skip_canons.is_empty() {
+            if let Ok(sc) = src_path.canonicalize() {
+                if skip_canons.iter().any(|skip| skip == &sc) {
+                    continue;
+                }
             }
         }
         let ft = entry
@@ -656,7 +780,7 @@ fn copy_sandbox_tree_for_fork(
                 child_root_canon,
                 &src_path,
                 &dst_path,
-                skip_canon,
+                skip_canons,
                 rel_depth + 1,
             )?;
         } else if ft.is_file() {
@@ -733,53 +857,104 @@ impl DisposableSandboxDir {
             ));
         }
 
-        let dst_existed_before =
-            ensure_dest_dir_absent_or_empty(dest_sandbox_dir, "clone_from_source_repo")?;
-        if !dst_existed_before {
-            std::fs::create_dir_all(dest_sandbox_dir).map_err(|e| {
-                format!(
-                    "creating disposable sandbox directory {}: {e}",
-                    dest_sandbox_dir.display()
-                )
-            })?;
-        }
-        let dst_canon = dest_sandbox_dir.canonicalize().map_err(|e| {
-            format!(
-                "canonicalizing disposable sandbox directory {}: {e}",
-                dest_sandbox_dir.display()
-            )
-        })?;
-        if dst_canon == src_canon {
+        let (_reservation, parent_canon, dest_name) =
+            DestinationMaterializeReservation::acquire(dest_sandbox_dir, "clone_from_source_repo")?;
+        let dst_target = parent_canon.join(&dest_name);
+        if dst_target == src_canon {
             return Err(format!(
                 "refusing to materialize disposable sandbox onto source repository {} in place",
                 src_canon.display()
             ));
         }
-        if src_canon.starts_with(&dst_canon) {
-            if !dst_existed_before {
-                let _ = std::fs::remove_dir(&dst_canon);
-            }
+        if src_canon.starts_with(&dst_target) {
             return Err(format!(
                 "refusing to materialize disposable sandbox at ancestor {} of source repository {}",
-                dst_canon.display(),
+                dst_target.display(),
                 src_canon.display()
             ));
         }
+        let dst_existed_before =
+            ensure_dest_dir_absent_or_empty(dest_sandbox_dir, "clone_from_source_repo")?;
 
-        let materialize_res: Result<(), String> = (|| {
+        let pin_before = snapshot_source_vcs_pin(&src_canon)?;
+        let stage_canon =
+            create_owned_stage_dir(&parent_canon, &dest_name, "clone_from_source_repo")?;
+        let mut skip_canons = vec![stage_canon.clone()];
+        if dst_existed_before {
+            if let Ok(dc) = dest_sandbox_dir.canonicalize() {
+                skip_canons.push(dc);
+            }
+        }
+
+        let stage_res: Result<(), String> = (|| {
             let src_state = resolve_source_git_state(&src_canon)?;
-            materialize_standalone_git_dir(&src_state, &dst_canon)?;
-
-            let skip_canon = dst_canon.starts_with(&src_canon).then_some(dst_canon.as_path());
+            materialize_standalone_git_dir(&src_state, &stage_canon)?;
             copy_working_tree_for_source_clone(
                 &src_canon,
-                &dst_canon,
+                &stage_canon,
                 &src_canon,
-                &dst_canon,
-                skip_canon,
+                &stage_canon,
+                &skip_canons,
                 0,
             )?;
+            let pin_after = snapshot_source_vcs_pin(&src_canon)?;
+            if pin_after != pin_before {
+                return Err(format!(
+                    "concurrent source VCS mutation detected during clone_from_source_repo on {} ({pin_before:?} -> {pin_after:?})",
+                    src_canon.display()
+                ));
+            }
+            Ok(())
+        })();
 
+        if let Err(err) = stage_res {
+            let _ = remove_path_or_dir_writable(&stage_canon);
+            return Err(err);
+        }
+
+        let dst_still_existed = match ensure_dest_dir_absent_or_empty(
+            dest_sandbox_dir,
+            "clone_from_source_repo",
+        ) {
+            Ok(existed) => existed,
+            Err(err) => {
+                let _ = remove_path_or_dir_writable(&stage_canon);
+                return Err(err);
+            }
+        };
+        if dst_still_existed {
+            if let Err(err) = std::fs::remove_dir(dest_sandbox_dir) {
+                let _ = remove_path_or_dir_writable(&stage_canon);
+                return Err(format!(
+                    "replacing empty destination {} before atomic swap: {err}",
+                    dest_sandbox_dir.display()
+                ));
+            }
+        }
+        if let Err(err) = std::fs::rename(&stage_canon, dest_sandbox_dir) {
+            let _ = remove_path_or_dir_writable(&stage_canon);
+            if dst_existed_before {
+                let _ = std::fs::create_dir_all(dest_sandbox_dir);
+            }
+            return Err(format!(
+                "publishing staged sandbox {} -> {}: {err}",
+                stage_canon.display(),
+                dest_sandbox_dir.display()
+            ));
+        }
+
+        let dst_canon = match dest_sandbox_dir.canonicalize() {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup_failed_materialization(dest_sandbox_dir, dst_existed_before);
+                return Err(format!(
+                    "canonicalizing disposable sandbox directory {}: {e}",
+                    dest_sandbox_dir.display()
+                ));
+            }
+        };
+
+        let finalize_res: Result<(), String> = (|| {
             stamp_sandbox_sentinel(&dst_canon).map_err(|e| {
                 format!(
                     "stamping {EXO_SANDBOX_SENTINEL_FILENAME} in {}: {e}",
@@ -790,7 +965,7 @@ impl DisposableSandboxDir {
             Ok(())
         })();
 
-        if let Err(err) = materialize_res {
+        if let Err(err) = finalize_res {
             cleanup_failed_materialization(&dst_canon, dst_existed_before);
             return Err(err);
         }
@@ -814,51 +989,100 @@ impl DisposableSandboxDir {
             )
         })?;
 
-        let dst_existed_before =
-            ensure_dest_dir_absent_or_empty(fresh_child_ws_dir, "fork_from_sandbox")?;
-        if !dst_existed_before {
-            std::fs::create_dir_all(fresh_child_ws_dir).map_err(|e| {
-                format!(
-                    "creating forked child sandbox directory {}: {e}",
-                    fresh_child_ws_dir.display()
-                )
-            })?;
-        }
-        let child_canon = fresh_child_ws_dir.canonicalize().map_err(|e| {
-            format!(
-                "canonicalizing forked child sandbox directory {}: {e}",
-                fresh_child_ws_dir.display()
-            )
-        })?;
-        if child_canon == parent_canon {
+        let (_reservation, child_parent_canon, child_name) =
+            DestinationMaterializeReservation::acquire(fresh_child_ws_dir, "fork_from_sandbox")?;
+        let child_target = child_parent_canon.join(&child_name);
+        if child_target == parent_canon {
             return Err(format!(
                 "refusing to fork disposable sandbox {} onto itself",
                 parent_canon.display()
             ));
         }
-        if parent_canon.starts_with(&child_canon) {
-            if !dst_existed_before {
-                let _ = std::fs::remove_dir(&child_canon);
-            }
+        if parent_canon.starts_with(&child_target) {
             return Err(format!(
                 "refusing to fork disposable sandbox into ancestor {} of parent {}",
-                child_canon.display(),
+                child_target.display(),
                 parent_canon.display()
             ));
         }
+        let dst_existed_before =
+            ensure_dest_dir_absent_or_empty(fresh_child_ws_dir, "fork_from_sandbox")?;
 
-        let fork_res: Result<(), String> = (|| {
-            let skip_canon = child_canon
-                .starts_with(&parent_canon)
-                .then_some(child_canon.as_path());
+        let pin_before = snapshot_source_vcs_pin(&parent_canon)?;
+        let stage_canon =
+            create_owned_stage_dir(&child_parent_canon, &child_name, "fork_from_sandbox")?;
+        let mut skip_canons = vec![stage_canon.clone()];
+        if dst_existed_before {
+            if let Ok(cc) = fresh_child_ws_dir.canonicalize() {
+                skip_canons.push(cc);
+            }
+        }
+
+        let stage_res: Result<(), String> = (|| {
             copy_sandbox_tree_for_fork(
                 &parent_canon,
-                &child_canon,
+                &stage_canon,
                 &parent_canon,
-                &child_canon,
-                skip_canon,
+                &stage_canon,
+                &skip_canons,
                 0,
             )?;
+            let pin_after = snapshot_source_vcs_pin(&parent_canon)?;
+            if pin_after != pin_before {
+                return Err(format!(
+                    "concurrent parent sandbox VCS mutation detected during fork_from_sandbox on {} ({pin_before:?} -> {pin_after:?})",
+                    parent_canon.display()
+                ));
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = stage_res {
+            let _ = remove_path_or_dir_writable(&stage_canon);
+            return Err(err);
+        }
+
+        let dst_still_existed =
+            match ensure_dest_dir_absent_or_empty(fresh_child_ws_dir, "fork_from_sandbox") {
+                Ok(existed) => existed,
+                Err(err) => {
+                    let _ = remove_path_or_dir_writable(&stage_canon);
+                    return Err(err);
+                }
+            };
+        if dst_still_existed {
+            if let Err(err) = std::fs::remove_dir(fresh_child_ws_dir) {
+                let _ = remove_path_or_dir_writable(&stage_canon);
+                return Err(format!(
+                    "replacing empty child destination {} before atomic swap: {err}",
+                    fresh_child_ws_dir.display()
+                ));
+            }
+        }
+        if let Err(err) = std::fs::rename(&stage_canon, fresh_child_ws_dir) {
+            let _ = remove_path_or_dir_writable(&stage_canon);
+            if dst_existed_before {
+                let _ = std::fs::create_dir_all(fresh_child_ws_dir);
+            }
+            return Err(format!(
+                "publishing staged forked sandbox {} -> {}: {err}",
+                stage_canon.display(),
+                fresh_child_ws_dir.display()
+            ));
+        }
+
+        let child_canon = match fresh_child_ws_dir.canonicalize() {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup_failed_materialization(fresh_child_ws_dir, dst_existed_before);
+                return Err(format!(
+                    "canonicalizing forked child sandbox directory {}: {e}",
+                    fresh_child_ws_dir.display()
+                ));
+            }
+        };
+
+        let finalize_res: Result<(), String> = (|| {
             normalize_jj_git_target_to_standalone_dot_git(&child_canon)?;
             stamp_sandbox_sentinel(&child_canon).map_err(|e| {
                 format!(
@@ -870,7 +1094,7 @@ impl DisposableSandboxDir {
             Ok(())
         })();
 
-        if let Err(err) = fork_res {
+        if let Err(err) = finalize_res {
             cleanup_failed_materialization(&child_canon, dst_existed_before);
             return Err(err);
         }

@@ -794,6 +794,47 @@ impl<P: GuestExecPort> FlightSession<P> {
         resource_profile: RunResourceProfile,
         keep_warm: bool,
         worker: &mut W,
+        sandbox: JjSandbox<P>,
+        bpe_encoder: Arc<dyn PlainBpeEncoder>,
+    ) -> Result<Self, GymError> {
+        Self::boot_with_arm(
+            run_dir,
+            flight_id,
+            target,
+            goal_markdown,
+            model,
+            cartridge,
+            skeleton_path,
+            effort,
+            seed,
+            resource_profile,
+            keep_warm,
+            None,
+            worker,
+            sandbox,
+            bpe_encoder,
+        )
+        .await
+    }
+
+    /// Boot a new [`FlightSession`] with an optional explicit [`D1ExperimentArm`], enforcing
+    /// arm-cartridge consistency from Turn 0 (`B9`) so SQLite `exo_episodes.suite`, `flight_state.json`,
+    /// and `D1` `anchors.parquet` carry identical arm labels.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn boot_with_arm<W: WorkerTransport + ?Sized>(
+        run_dir: impl Into<PathBuf>,
+        flight_id: impl Into<String>,
+        target: FlightTargetSpec,
+        goal_markdown: &str,
+        model: impl Into<String>,
+        cartridge: Option<PathBuf>,
+        skeleton_path: Option<PathBuf>,
+        effort: TmlReasoningEffort,
+        seed: Option<u64>,
+        resource_profile: RunResourceProfile,
+        keep_warm: bool,
+        explicit_arm: Option<D1ExperimentArm>,
+        worker: &mut W,
         mut sandbox: JjSandbox<P>,
         bpe_encoder: Arc<dyn PlainBpeEncoder>,
     ) -> Result<Self, GymError> {
@@ -803,6 +844,30 @@ impl<P: GuestExecPort> FlightSession<P> {
                 e.to_string(),
             ))
         })?;
+
+        let cart_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
+        if explicit_arm == Some(D1ExperimentArm::Stock)
+            && matches!(cart_spec, CartridgeRequestSpec::ExplicitFile(_))
+        {
+            return Err(GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "conflicting flight arm: `--arm stock` cannot mount an explicit file cartridge (B9)",
+            )));
+        }
+        let eff_cartridge = match (explicit_arm, &cart_spec) {
+            (Some(D1ExperimentArm::Stock), CartridgeRequestSpec::AutoDefaultForModel) => {
+                Some(PathBuf::from("none"))
+            }
+            _ => cartridge,
+        };
+        let resolved_arm = explicit_arm.unwrap_or(
+            match CartridgeRequestSpec::from_optional_cli_path(eff_cartridge.as_deref()) {
+                CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase => {
+                    D1ExperimentArm::Stock
+                }
+                CartridgeRequestSpec::ExplicitFile(_) => D1ExperimentArm::Patch,
+            },
+        );
 
         let run_dir_buf = run_dir.into();
         std::fs::create_dir_all(&run_dir_buf)?;
@@ -828,14 +893,6 @@ impl<P: GuestExecPort> FlightSession<P> {
         let started_unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
-
-        let resolved_arm = match CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref())
-        {
-            CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase => {
-                D1ExperimentArm::Stock
-            }
-            CartridgeRequestSpec::ExplicitFile(_) => D1ExperimentArm::Patch,
-        };
 
         trace_deck
             .begin_episode(&ExoEpisodeRow {
@@ -878,7 +935,7 @@ impl<P: GuestExecPort> FlightSession<P> {
             last_pause_reason: None,
             model: model_str,
             arm: resolved_arm,
-            cartridge,
+            cartridge: eff_cartridge,
             skeleton_path,
             worker_url: None,
             worker_cmd: None,
@@ -940,10 +997,18 @@ impl<P: GuestExecPort> FlightSession<P> {
         ep_state.effort = state.effort;
         ep_state.apply_resource_profile(&state.resource_profile);
 
+        // B7: Establish & cryptographically verify the live warm prefix BEFORE appending any
+        // pending operator `--directive` so a missing or shortened `root_slot` (e.g. after a
+        // historical `flight deflate`) never skips prior tokens or double-applies the directive!
         let root_slot = state.root_kv_slot();
         let mut slot_is_warm = warm_kv_already_live;
         if slot_is_warm {
             worker.select_kv_slot(root_slot.as_str());
+            let pre_dir_toks = flatten_token_tape(&ep_state.context_tree).total_tokens;
+            let raw_pre_dir_sha = portia_exo::compute_token_tape_prefix_sha256(
+                &ep_state.context_tree,
+                pre_dir_toks,
+            );
             if let Some(post_snap) = state
                 .turn_checkpoints
                 .iter()
@@ -951,15 +1016,10 @@ impl<P: GuestExecPort> FlightSession<P> {
                 .find(|c| c.actor_id == "root")
                 .and_then(|c| c.post_turn_snapshot_id.clone())
             {
-                let expected_toks = flatten_token_tape(&ep_state.context_tree).total_tokens;
-                let expected_sha = portia_exo::compute_token_tape_prefix_sha256(
-                    &ep_state.context_tree,
-                    expected_toks,
-                );
                 match worker.replay_from_snapshot_with_sha(
                     post_snap,
-                    expected_toks,
-                    Some(expected_sha),
+                    pre_dir_toks,
+                    Some(raw_pre_dir_sha),
                     Vec::new(),
                     None,
                 ) {
@@ -973,10 +1033,33 @@ impl<P: GuestExecPort> FlightSession<P> {
                     }
                 }
             }
+            if slot_is_warm {
+                let expected_resolved_sha = portia_exo::compute_resolved_token_tape_prefix_sha256(
+                    &ep_state.context_tree,
+                    &worker.bank_resolution_policy(),
+                    pre_dir_toks,
+                );
+                match worker.clone_kv_slot_with_role(
+                    root_slot.as_str(),
+                    root_slot.as_str(),
+                    None,
+                    Vec::new(),
+                ) {
+                    Ok(probe)
+                        if probe.existed
+                            && probe.seq_len == pre_dir_toks
+                            && probe.prefix_sha256.as_deref()
+                                == Some(expected_resolved_sha.as_str()) => {}
+                    Ok(_) | Err(_) => {
+                        slot_is_warm = false;
+                    }
+                }
+            }
         }
 
-        // Inject optional operator `--directive` as a clean `<|message_user|>` `ContextNode::UserGoal`
-        // (`0` synthetic `## Prior Flight Turns` prompt stuffing!):
+        // Inject optional operator `--directive` ONCE as a clean `<|message_user|>` `ContextNode::UserGoal`
+        // (`0` synthetic `## Prior Flight Turns` prompt stuffing! `ActorScheduler::resume_persisted_*`
+        // prefills the tail span once when `slot_is_warm`, or cold-replays the full tree once otherwise):
         if let Some(raw_directive) = state.pending_operator_directive.take() {
             let cleaned = normalize_exo_wire_body(raw_directive.trim());
             if !cleaned.is_empty() {
@@ -987,15 +1070,6 @@ impl<P: GuestExecPort> FlightSession<P> {
                 })?;
                 let dir_tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::User, &dir_bpe);
                 let dir_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
-                if slot_is_warm {
-                    worker.select_kv_slot(root_slot.as_str());
-                    worker.prefill_token_batches(
-                        dir_bank,
-                        PenOwner::HarnessPen,
-                        &[dir_tokens.as_slice().to_vec()],
-                        KvPrefillDisposition::AppendIntraTurnKv,
-                    )?;
-                }
                 let goal_node = RoseTree {
                     label: ContextNode::UserGoal {
                         wire_text: cleaned,

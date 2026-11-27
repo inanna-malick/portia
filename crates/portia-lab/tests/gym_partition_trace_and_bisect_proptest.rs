@@ -194,6 +194,8 @@ fn build_mock_turn_output(
         visit41_anchor_id: anchor_id,
         states_blob_sha256: None,
         opcode_logits_13: std::collections::BTreeMap::new(),
+        effective_seed: spec.sampling.seed,
+        ..ExoIsaTurnOutput::default()
     }
 }
 
@@ -413,9 +415,11 @@ impl WorkerTransport for GymMockWorker {
             })
             .collect();
         let out_path = request.basis_safetensors_out.clone();
+        let arm = request.arm;
         let k = siblings.len();
         self.deflated_requests.push(request);
         Ok(ExoDeflatedSiblingsReply {
+            discovery_arm: arm,
             siblings,
             stem_token_counts: vec![24; k],
             basis_rank: self.reported_basis_rank,
@@ -424,6 +428,7 @@ impl WorkerTransport for GymMockWorker {
             basis_safetensors_path: out_path,
             basis_vectors: Vec::new(),
             basis_blob_sha256: None,
+            baseline_k_div_cursors: Vec::new(),
         })
     }
 }
@@ -1116,6 +1121,7 @@ async fn sustained_80_turn_safetensors_deflation_stream_stays_under_12_mib_with_
                 v41_whitened_max_lag4_cos: Some(0.985),
                 l23_clause_attn_mass: vec![0.14, 0.03, 0.21],
                 opcode_logits_13: Default::default(),
+                anchor_telemetry: None,
             },
         )
         .await
@@ -1763,16 +1769,18 @@ async fn p0_1_and_p0_2_sibling_mining_sha_reprefill_fallback_and_fresh_vault_sin
         "both siblings diverged from baseline_fail_tokens (`* 5` and `* 2` vs `* 3`)"
     );
 
-    // 2. [P0-2]: Fresh `--vault-dir` with `existing_states == None` and empty `baseline_captured_sites`
-    //    writes 1 `KDiv` row per sibling (`0` `KDivPreCursor` twin rows!), `parent_anchor_id == Root`,
-    //    and distills `k_div_pairs_distilled == 1` in `compile_inkling_from_d1_bundle`!
+    // 2. [P0-2 + B3]:
+    //    - [control] Locally checked siblings (`held_out_h0_pass == None`) leave `h0_pass == None`
+    //      (`EpisodeH0Verdict::Pending`, `0` distilled pairs—local checks never leak into H0!).
+    //    - [witness] Independently graded siblings (`held_out_h0_pass == Some(...)`) write exact
+    //      `h0_pass` verdicts and distill `k_div_pairs_distilled == 1`!
     let fresh_vault = tmp.path().join("fresh_phenomenon_vault");
     append_mined_siblings_to_phenomenon_vault(
         &fresh_vault,
         "flight-p0-2",
         "bandit-incremental-cache-control",
         D1ExperimentArm::Stock,
-        Some(42), // flight global_step not present in fresh_vault
+        None,
         Some("mech:fresh_vault_test"),
         &mining_fresh,
     )
@@ -1783,8 +1791,12 @@ async fn p0_1_and_p0_2_sibling_mining_sha_reprefill_fallback_and_fresh_vault_sin
     assert!(anchors.iter().all(|a| a.anchor_kind == D1AnchorKind::KDiv));
     assert!(anchors.iter().all(|a| a.parent_anchor_id == portia_core::AnchorParent::Root));
     assert!(anchors.iter().all(|a| matches!(a.trajectory_role, TrajectoryRole::CounterfactualSibling { .. })));
+    assert!(
+        anchors.iter().all(|a| a.effective_h0_pass().is_none()),
+        "B3: locally checked siblings MUST remain ungraded (`h0_pass == None`) in D1!"
+    );
 
-    let compiled_fresh = compile_inkling_from_d1_bundle(
+    let ungraded_err = compile_inkling_from_d1_bundle(
         &anchors,
         &hydrated,
         None,
@@ -1796,7 +1808,43 @@ async fn p0_1_and_p0_2_sibling_mining_sha_reprefill_fallback_and_fresh_vault_sin
             ..D1BundleCompileOptions::default()
         },
     )
-    .expect("compile_inkling_from_d1_bundle on fresh vault single-row KDiv siblings");
+    .expect_err("B3: ungraded local siblings MUST fail closed in compile_inkling_from_d1_bundle");
+    assert!(
+        ungraded_err.to_string().contains("pos_anchors=0")
+            && ungraded_err.to_string().contains("neg_anchors=0"),
+        "expected pos_anchors=0, neg_anchors=0 rejection on ungraded siblings, got {ungraded_err}"
+    );
+
+    let mut mining_graded = mining_fresh.clone();
+    for sib in &mut mining_graded.siblings {
+        sib.held_out_h0_pass = Some(sib.passed);
+    }
+    let fresh_graded_vault = tmp.path().join("fresh_graded_phenomenon_vault");
+    append_mined_siblings_to_phenomenon_vault(
+        &fresh_graded_vault,
+        "flight-p0-2-graded",
+        "bandit-incremental-cache-control",
+        D1ExperimentArm::Stock,
+        None,
+        Some("mech:fresh_vault_test"),
+        &mining_graded,
+    )
+    .expect("append graded siblings");
+    let (graded_anchors, graded_hydrated) =
+        load_hydrated_d1_bundle(&fresh_graded_vault).expect("load fresh_graded_vault");
+    let compiled_fresh = compile_inkling_from_d1_bundle(
+        &graded_anchors,
+        &graded_hydrated,
+        None,
+        &D1BundleCompileOptions {
+            target_bank: CartridgeBank::ExoPayload(ExoChannel::Edit),
+            target_visit_step: Some(41),
+            compile_vocab_isa: false,
+            allow_unverified_gate1: true,
+            ..D1BundleCompileOptions::default()
+        },
+    )
+    .expect("compile_inkling_from_d1_bundle on independently graded KDiv siblings");
     assert_eq!(compiled_fresh.k_div_pairs_distilled, 1);
 
     // 3. [P0-2]: When a failing sibling reproduces `baseline_fail_tokens`, `baseline_captured_sites`
@@ -1849,5 +1897,387 @@ async fn p0_1_and_p0_2_sibling_mining_sha_reprefill_fallback_and_fresh_vault_sin
     assert!(
         !mining_with_base.baseline_captured_sites.is_empty(),
         "reproduced failing baseline sibling must populate baseline_captured_sites"
+    );
+}
+
+#[tokio::test]
+async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_and_idempotent_publish_retry()
+{
+    use portia_compiler::inkling::d1_bundle::states_io::{
+        write_states_safetensors_atomic, D1StatesTensors,
+    };
+    use portia_compiler::inkling::{
+        load_hydrated_d1_bundle, read_d1_attn_spans_parquet, read_d1_expert_fires_parquet,
+        resolve_d1_bundle_read_paths,
+    };
+    use portia_core::exo::{D1ExperimentArm, ExoAnchorKind};
+    use portia_core::relay::protocol::inkling_exo_isa::{
+        ExoWireAttnSpanRow, ExoWireExpertFireRow,
+    };
+    use portia_exo::scheduler::ExoTurnAnchorTelemetry;
+    use portia_lab::{
+        append_mined_siblings_to_phenomenon_vault, episode_staging_bundle_dir,
+        finalize_and_merge_staged_episode_d1_bundle, load_turn_records_from_jsonl_file,
+        ExoEpisodeRow, GymTraceDeck, MinedSiblingRollout, SiblingMiningReceipt,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sqlite_path = tmp.path().join("b4_trace.sqlite");
+    let jsonl_path = tmp.path().join("b4_turns.jsonl");
+    let deck = GymTraceDeck::open(Some(&jsonl_path), Some(&sqlite_path))
+        .await
+        .expect("open deck");
+
+    deck.begin_episode(&ExoEpisodeRow {
+        episode_id: "ep-b4-0".to_string(),
+        task_id: "repo__b4".to_string(),
+        model: "thinkingmachines/Inkling-2-Mini".to_string(),
+        suite: "stock".to_string(),
+        base_git_rev: "0000000".to_string(),
+        base_seed: 1,
+        started_unix_ms: 100,
+        turns_executed: 1,
+        final_posture: None,
+        reward: None,
+        verdict: None,
+    })
+    .await
+    .expect("begin ep-b4-0");
+
+    let shared_bundle = tmp.path().join("b4_shared_bundle");
+    // Seed 1 existing row in `shared_bundle` so `ep-b4-1` rebases local anchor_id `0 -> 1`:
+    let stage0 = episode_staging_bundle_dir(&shared_bundle, "ep-b4-0");
+    std::fs::create_dir_all(&stage0).unwrap();
+    let st0 = D1StatesTensors::from_f32_slices(
+        vec![41_i16, 47_i16],
+        1,
+        4,
+        &[1.0; 8],
+        &[-1.0; 8],
+        None,
+    )
+    .unwrap();
+    write_states_safetensors_atomic(&st0, &stage0.join("states.safetensors")).unwrap();
+    let mut t0_vec = vec![ActorTurnStreamRecord {
+        global_step: 0,
+        actor_id: ActorId::root(),
+        parent_actor_id: None,
+        turn_id: TurnId(0),
+        role_stance: ExoRoleStance::Coordinator,
+        channel: ExoChannel::Rg,
+        bank_spans: Vec::new(),
+        pre_turn_jj_op_id: "op0".to_string(),
+        jj_op_id: "op1".to_string(),
+        jj_commit_id: "c1".to_string(),
+        rng_seed: 11,
+        posture_after: WorktreePosture::Clean,
+        outcome_ok: true,
+        deflation_spec_sha16: None,
+        visit41_anchor_id: Some(0),
+        v41_whitened_max_lag4_cos: Some(0.12),
+        // Non-empty `l23_clause_attn_mass` with NO measured `attn_spans`: B4 requires ZERO fabricated
+        // Visit-47/head-0 `attn_spans.parquet` rows!
+        l23_clause_attn_mass: vec![0.35, 0.28],
+        opcode_logits_13: BTreeMap::new(),
+        anchor_telemetry: None,
+    }];
+    let _ = finalize_and_merge_staged_episode_d1_bundle(
+        &stage0,
+        &shared_bundle,
+        "ep-b4-0",
+        "repo__b4",
+        D1ExperimentArm::Stock,
+        &[ExoAnchorKind::CotEndHandoff],
+        &mut t0_vec,
+        None,
+    )
+    .expect("publish ep-b4-0");
+    let p0 = resolve_d1_bundle_read_paths(&shared_bundle);
+    assert!(
+        read_d1_attn_spans_parquet(&p0.attn_spans_parquet)
+            .unwrap()
+            .is_empty(),
+        "B4: turn-level l23_clause_attn_mass MUST NOT fabricate Visit-47/head-0 attn_spans rows!"
+    );
+
+    // Second attempt `ep-b4-1` for the SAME `task_id = "repo__b4"` with live measured per-anchor telemetry:
+    deck.begin_episode(&ExoEpisodeRow {
+        episode_id: "ep-b4-1".to_string(),
+        task_id: "repo__b4".to_string(),
+        model: "thinkingmachines/Inkling-2-Mini".to_string(),
+        suite: "stock".to_string(),
+        base_git_rev: "0000000".to_string(),
+        base_seed: 2,
+        started_unix_ms: 200,
+        turns_executed: 1,
+        final_posture: None,
+        reward: None,
+        verdict: None,
+    })
+    .await
+    .expect("begin ep-b4-1");
+
+    let stage1 = episode_staging_bundle_dir(&shared_bundle, "ep-b4-1");
+    std::fs::create_dir_all(&stage1).unwrap();
+    let st1 = D1StatesTensors::from_f32_slices(
+        vec![41_i16, 47_i16],
+        1,
+        4,
+        &[2.0; 8],
+        &[-2.0; 8],
+        None,
+    )
+    .unwrap();
+    write_states_safetensors_atomic(&st1, &stage1.join("states.safetensors")).unwrap();
+
+    let logits = BTreeMap::from([(ExoChannel::Edit, 5.5_f32), (ExoChannel::Bash, 1.25_f32)]);
+    let tel = ExoTurnAnchorTelemetry {
+        discovery_arm: None,
+        lane_basis_sha256: None,
+        opcode_margin_logits: Some(4.25_f32),
+        visit41_valid: Some(true),
+        captured_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
+        anchor_valid_mask: vec![true],
+        anchor_mask: BTreeMap::from([(ExoAnchorKind::CotEndHandoff, true)]),
+        anchor_ids_by_kind: BTreeMap::from([(ExoAnchorKind::CotEndHandoff, 0_i64)]),
+        anchor_token_indices: BTreeMap::from([(ExoAnchorKind::CotEndHandoff, 37_usize)]),
+        anchor_emitted_token_ids: BTreeMap::from([(ExoAnchorKind::CotEndHandoff, 200_011_u32)]),
+        anchor_opcode_margins: BTreeMap::from([(ExoAnchorKind::CotEndHandoff, Some(4.25_f32))]),
+        top8_expert_fires: vec![ExoWireExpertFireRow {
+            anchor_id: 0,
+            anchor_kind: ExoAnchorKind::CotEndHandoff,
+            visit_idx: 41,
+            layer: 17,
+            top8_ids: [3, 19, 0, 0, 0, 0, 0, 0],
+            top8_weights: [0.62, 0.38, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        }],
+        attn_spans: vec![ExoWireAttnSpanRow {
+            anchor_id: 0,
+            anchor_kind: ExoAnchorKind::CotEndHandoff,
+            visit_idx: 47,
+            head_id: 5,
+            span_kind: "goal_clause_0".to_string(),
+            attn_mass: 0.41,
+        }],
+    };
+    let rec1 = ActorTurnStreamRecord {
+        global_step: 0,
+        actor_id: ActorId::root(),
+        parent_actor_id: None,
+        turn_id: TurnId(0),
+        role_stance: ExoRoleStance::Implementer,
+        channel: ExoChannel::Edit,
+        bank_spans: Vec::new(),
+        pre_turn_jj_op_id: "op0".to_string(),
+        jj_op_id: "op2".to_string(),
+        jj_commit_id: "c2".to_string(),
+        rng_seed: 22,
+        posture_after: WorktreePosture::VerifiedDiff,
+        outcome_ok: true,
+        deflation_spec_sha16: None,
+        visit41_anchor_id: Some(0),
+        v41_whitened_max_lag4_cos: Some(0.19),
+        l23_clause_attn_mass: vec![0.41],
+        opcode_logits_13: logits.clone(),
+        anchor_telemetry: Some(tel),
+    };
+    deck.record_turn("ep-b4-1", &rec1).await.unwrap();
+
+    // Retain a copy of `stage1` before merge so we can simulate a post-`current`-swap retry (`B12`):
+    let backup_stage1 = tmp.path().join("backup_stage1");
+    std::fs::create_dir_all(&backup_stage1).unwrap();
+    std::fs::copy(
+        stage1.join("states.safetensors"),
+        backup_stage1.join("states.safetensors"),
+    )
+    .unwrap();
+
+    let mut t1_vec = vec![rec1.clone()];
+    let (_paths1, remap1) = finalize_and_merge_staged_episode_d1_bundle(
+        &stage1,
+        &shared_bundle,
+        "ep-b4-1",
+        "repo__b4",
+        D1ExperimentArm::Stock,
+        &[
+            ExoAnchorKind::TurnOpenThink,
+            ExoAnchorKind::CotEndHandoff,
+        ],
+        &mut t1_vec,
+        Some(true),
+    )
+    .expect("publish ep-b4-1 with sparse captured_anchor_kinds");
+    assert_eq!(remap1.get(&0).map(|a| a.get()), Some(1));
+    let remap1_i64: BTreeMap<i64, portia_core::AnchorId> = remap1;
+    deck.remap_episode_visit41_anchor_ids("ep-b4-1", &remap1_i64)
+        .await
+        .unwrap();
+
+    // B4: Verify SQLite reload preserves `opcode_logits_13` AND rebased `anchor_telemetry` (`0 -> 1`):
+    let reloaded = deck.load_episode_turns("ep-b4-1").await.unwrap();
+    assert_eq!(reloaded.len(), 1);
+    assert_eq!(reloaded[0].opcode_logits_13, logits);
+    let r_tel = reloaded[0].anchor_telemetry.as_ref().expect("reloaded tel");
+    assert_eq!(
+        r_tel.anchor_ids_by_kind.get(&ExoAnchorKind::CotEndHandoff),
+        Some(&1)
+    );
+    assert_eq!(r_tel.top8_expert_fires[0].anchor_id, 1);
+    assert_eq!(r_tel.attn_spans[0].anchor_id, 1);
+
+    // B4: Verify D1 Parquet carries exact rebased `anchor_id = 1`, `tok_idx = 37`, `emitted_token_id = 200011`,
+    // `opcode_margin_logits = 4.25`, `expert_fires`, and `attn_spans`:
+    let (all_anchors, all_states) = load_hydrated_d1_bundle(&shared_bundle).unwrap();
+    assert_eq!(all_anchors.len(), 2);
+    assert_eq!(all_states.n_anchors, 2);
+    assert_eq!(all_anchors[1].tok_idx.get(), 37);
+    assert_eq!(
+        all_anchors[1].emitted_token_id.map(|t| t.get()),
+        Some(200_011)
+    );
+    assert_eq!(all_anchors[1].opcode_margin_logits, Some(4.25));
+    let p1 = resolve_d1_bundle_read_paths(&shared_bundle);
+    let ef = read_d1_expert_fires_parquet(&p1.expert_fires_parquet).unwrap();
+    assert_eq!(ef.len(), 1);
+    assert_eq!(ef[0].anchor_id.get(), 1);
+    assert_eq!(ef[0].visit_idx.get(), 41);
+    let as_rows = read_d1_attn_spans_parquet(&p1.attn_spans_parquet).unwrap();
+    assert_eq!(as_rows.len(), 1);
+    assert_eq!(as_rows[0].anchor_id.get(), 1);
+    assert_eq!(as_rows[0].head_id, 5);
+    assert_eq!(as_rows[0].span_kind, "goal_clause_0");
+
+    // B12: Simulate retry after `current` already committed `ep-b4-1`: must recognize `ep-b4-1`
+    // in `shared_bundle` and return idempotently WITHOUT duplicating anchors or states!
+    std::fs::create_dir_all(&stage1).unwrap();
+    std::fs::copy(
+        backup_stage1.join("states.safetensors"),
+        stage1.join("states.safetensors"),
+    )
+    .unwrap();
+    let mut retry_turns = vec![rec1];
+    let (_paths_retry, remap_retry) = finalize_and_merge_staged_episode_d1_bundle(
+        &stage1,
+        &shared_bundle,
+        "ep-b4-1",
+        "repo__b4",
+        D1ExperimentArm::Stock,
+        &[ExoAnchorKind::CotEndHandoff],
+        &mut retry_turns,
+        Some(true),
+    )
+    .expect("idempotent retry of already-published attempt");
+    assert_eq!(remap_retry.get(&0).map(|a| a.get()), Some(1));
+    assert_eq!(retry_turns[0].visit41_anchor_id, Some(1));
+    assert!(!stage1.exists());
+    let (after_retry_anchors, after_retry_states) = load_hydrated_d1_bundle(&shared_bundle).unwrap();
+    assert_eq!(
+        after_retry_anchors.len(),
+        2,
+        "B12: retrying finalize_and_merge_staged_episode_d1_bundle must NOT duplicate rows"
+    );
+    assert_eq!(after_retry_states.n_anchors, 2);
+
+    // B12: `load_turn_records_from_jsonl_file` resolves exact `episode_id` cleanly, and fails closed
+    // when an ambiguous `task_id` matches multiple attempts:
+    let packet_jsonl = tmp.path().join("packets.jsonl");
+    let pkt_line_a = serde_json::json!({
+        "episode_id": "ep-b4-0",
+        "task_id": "repo__b4",
+        "actor_turn_records": t0_vec,
+    });
+    let pkt_line_b = serde_json::json!({
+        "episode_id": "ep-b4-1",
+        "task_id": "repo__b4",
+        "actor_turn_records": t1_vec,
+    });
+    std::fs::write(&packet_jsonl, format!("{pkt_line_a}\n{pkt_line_b}\n")).unwrap();
+    let exact_ep = load_turn_records_from_jsonl_file(&packet_jsonl, Some("ep-b4-1"))
+        .expect("exact episode_id lookup");
+    assert_eq!(exact_ep.len(), 1);
+    assert_eq!(exact_ep[0].jj_commit_id, "c2");
+    let ambig_err = load_turn_records_from_jsonl_file(&packet_jsonl, Some("repo__b4"))
+        .expect_err("ambiguous multi-attempt task_id must fail closed");
+    assert!(
+        ambig_err.to_string().contains("ambiguous"),
+        "expected ambiguous error, got {ambig_err}"
+    );
+
+    // B2: `append_mined_siblings_to_phenomenon_vault` rejects duplicating unmeasured handoff vectors
+    // across distinct `k_div` positions:
+    let mut cap_map = BTreeMap::new();
+    cap_map.insert(
+        portia_lab::visit41_site_coord(),
+        CapturedLayerState {
+            pre_mlp: vec![0.5; 8],
+            residual: Some(vec![-0.5; 8]),
+        },
+    );
+    let bad_mining = SiblingMiningReceipt {
+        target_turn_id: TurnId(0),
+        restored_pre_turn_jj_op_id: "op0".to_string(),
+        restored_pre_turn_snapshot_id: SnapshotId::new("s0"),
+        prefix_unchanged_tokens: 10,
+        baseline_fail_tokens: vec![1, 2, 3, 4],
+        discovery_arm: None,
+        deflation_unavailable_fallback: true,
+        baseline_held_out_h0_pass: None,
+        siblings: vec![
+            MinedSiblingRollout {
+                sibling_index: 0,
+                seed: 1,
+                discovery_arm: None,
+                lane_basis_sha16: None,
+                channel: ExoChannel::Edit,
+                raw_payload: "a".to_string(),
+                turn_tokens: vec![1, 9, 3, 4],
+                passed: true,
+                held_out_h0_pass: None,
+                k_div_vs_baseline_fail: Some(1),
+                first_unforced_locus: None,
+                k_div_pre_cursor: None,
+                k_div_post_cursor: None,
+                captured_sites: cap_map.clone(),
+            },
+            MinedSiblingRollout {
+                sibling_index: 1,
+                seed: 2,
+                discovery_arm: None,
+                lane_basis_sha16: None,
+                channel: ExoChannel::Edit,
+                raw_payload: "b".to_string(),
+                turn_tokens: vec![1, 2, 8, 4],
+                passed: false,
+                held_out_h0_pass: None,
+                k_div_vs_baseline_fail: Some(2),
+                first_unforced_locus: None,
+                k_div_pre_cursor: None,
+                k_div_post_cursor: None,
+                captured_sites: cap_map.clone(),
+            },
+        ],
+        best_k_div: Some(1),
+        best_unforced_locus: None,
+        basis_rank: 2,
+        stem_token_counts: Vec::new(),
+        max_pairwise_whitened_abs_cos: None,
+        basis_safetensors_path: None,
+        basis_spec_sha16: None,
+        baseline_k_div_cursors: Vec::new(),
+        baseline_captured_sites: cap_map,
+    };
+    let dup_err = append_mined_siblings_to_phenomenon_vault(
+        &tmp.path().join("bad_dup_vault"),
+        "run-dup",
+        "repo__b4",
+        D1ExperimentArm::Stock,
+        None,
+        None,
+        &bad_mining,
+    )
+    .expect_err("must reject duplicating unmeasured vector across distinct k_div offsets");
+    assert!(
+        dup_err.to_string().contains("distinct k_div offsets"),
+        "unexpected error: {dup_err}"
     );
 }

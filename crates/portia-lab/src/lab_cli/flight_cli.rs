@@ -12,7 +12,7 @@ use crate::flight_cmd::{
 use crate::gym_cmd::{
     cleanup_episode_kv_slots, load_gym_manifest_json, preflight_gym_containers,
     reset_container_workspace_to_base_rev, reset_local_git_workspace_to_base_rev,
-    resolve_and_verify_exo_static_bins_dir, resolve_plain_bpe_encoder,
+    resolve_and_verify_exo_static_bins_dir, resolve_plain_bpe_encoder, GymEpisodeFinalizer,
     GymError, GymSuiteFilter, DEFAULT_VAULT_SPLIT_SEED,
 };
 use crate::worker_pool::run_on_lab_runtime;
@@ -438,6 +438,20 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 .as_deref()
                 .map(str::parse::<D1ExperimentArm>)
                 .transpose()?;
+            let start_cart_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
+            if parsed_arm == Some(D1ExperimentArm::Stock)
+                && matches!(start_cart_spec, CartridgeRequestSpec::ExplicitFile(_))
+            {
+                bail!(
+                    "conflicting flight arm: `--arm stock` cannot mount an explicit file cartridge (B9)"
+                );
+            }
+            let cartridge = match (parsed_arm, &start_cart_spec) {
+                (Some(D1ExperimentArm::Stock), CartridgeRequestSpec::AutoDefaultForModel) => {
+                    Some(PathBuf::from("none"))
+                }
+                _ => cartridge,
+            };
             let preset = parse_hardware_profile_preset(&profile)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut resource_profile = RunResourceProfile::from_preset(preset);
@@ -497,7 +511,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         base_git_rev,
                         test_cmd,
                     };
-                    let mut session = FlightSession::boot(
+                    let mut session = FlightSession::boot_with_arm(
                         &run_dir,
                         eff_fid,
                         target,
@@ -509,14 +523,12 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         Some(seed),
                         resource_profile,
                         keep_warm,
+                        parsed_arm,
                         &mut worker,
                         sandbox,
                         bpe_encoder,
                     )
                     .await?;
-                    if let Some(explicit_arm) = parsed_arm {
-                        session.state.arm = explicit_arm;
-                    }
                     session.state.worker_url = worker_url;
                     session.state.worker_cmd = worker_cmd;
                     session.state.tokenizer_json = tokenizer_json;
@@ -609,7 +621,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         test_cmd,
                         ephemeral_fork_image: None,
                     };
-                    let mut session = FlightSession::boot(
+                    let mut session = FlightSession::boot_with_arm(
                         &run_dir,
                         eff_fid,
                         target,
@@ -621,14 +633,12 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         Some(seed),
                         resource_profile,
                         keep_warm,
+                        parsed_arm,
                         &mut worker,
                         sandbox,
                         bpe_encoder,
                     )
                     .await?;
-                    if let Some(explicit_arm) = parsed_arm {
-                        session.state.arm = explicit_arm;
-                    }
                     session.state.worker_url = worker_url;
                     session.state.worker_cmd = worker_cmd;
                     session.state.tokenizer_json = tokenizer_json;
@@ -637,12 +647,26 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         session.step_until_pause(&mut worker, steps).await?;
                     }
                     if !keep_warm && session.scheduler.is_root_terminal() {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            session.scheduler.sandbox().port().shutdown(),
-                        )
-                        .await;
-                        container_guard.teardown_now().await;
+                        container_guard.disarm();
+                        if let FlightTargetSpec::DeepSweContainer {
+                            ref task,
+                            ref container_id,
+                            ..
+                        } = session.state.target
+                        {
+                            let patch_path = session.state.model_patch_path();
+                            let sb = session.scheduler.into_sandbox();
+                            let _ = GymEpisodeFinalizer::new(
+                                &task.task_id,
+                                container_id.as_str(),
+                                task.base_git_rev.as_deref().unwrap_or(""),
+                                &patch_path,
+                            )
+                            .with_workdir(&task.workdir)
+                            .with_sandbox(Arc::new(sb))
+                            .finalize_shielded()
+                            .await?;
+                        }
                         cleanup_episode_kv_slots(
                             &mut worker,
                             Some(&session.state.kv_slot_prefix),
@@ -764,16 +788,30 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         )
                         .await?;
                         if root_terminal && !state.keep_warm {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(5),
-                                sb.port().shutdown(),
+                            let patch_path = state.model_patch_path();
+                            let _ = GymEpisodeFinalizer::new(
+                                &task.task_id,
+                                container_id.as_str(),
+                                task.base_git_rev.as_deref().unwrap_or(""),
+                                &patch_path,
                             )
-                            .await;
-                            let mut guard = ContainerDropGuard::new(container_id);
+                            .with_workdir(&task.workdir)
+                            .with_sandbox(Arc::new(sb))
+                            .finalize_shielded()
+                            .await?;
                             if let Some(img) = ephemeral_fork_image {
-                                guard = guard.with_ephemeral_image(img);
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    Command::new("docker")
+                                        .args(["image", "rm", "-f", img.trim()])
+                                        .kill_on_drop(true)
+                                        .stdin(Stdio::null())
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .status(),
+                                )
+                                .await;
                             }
-                            guard.teardown_now().await;
                             cleanup_episode_kv_slots(
                                 &mut worker,
                                 Some(&state.kv_slot_prefix),

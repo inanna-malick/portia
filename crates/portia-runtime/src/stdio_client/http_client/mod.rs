@@ -22,15 +22,16 @@ use super::protocol::{
     CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
     GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
-    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
-    SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedDeflatedTurnOutcome,
+    ReplayedSnapshotOutcome, SampledTokenOutcome, SpanBatchMemberOutcome, SplicedKvSlotOutcome,
+    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 use crate::error::{Result, RuntimeError, WorkerFatalError, WorkerLaunchError};
 use backon::Retryable;
 use cas_blobs::{
     clamp_timeout_to_deadline, classify_reqwest_err, idempotent_backoff_policy,
     is_transient_http_status, lock_unpoisoned, run_http_future, send_cancel_best_effort_async,
-    shared_http_runtime, HttpAttemptError,
+    send_cancel_slots_best_effort_async, shared_http_runtime, HttpAttemptError,
 };
 use portia_compiler::inkling::d1_bundle::states_io::append_d1_states_safetensors;
 use portia_compiler::model_identity::{
@@ -41,6 +42,9 @@ use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoAnchorKind, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan,
     SnapshotId, Visit41DeflationWireSpec,
+};
+use portia_core::relay::protocol::inkling_exo_isa::{
+    ExoDeflatedTurnInterventionSpec, ExoIsaTurnOutput,
 };
 use portia_core::relay::protocol::{
     DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
@@ -302,13 +306,45 @@ fn parse_http_worker_response(body_str: &str, http_status: u16) -> Result<Worker
     })
 }
 
-fn infer_cancel_target_for_request(kv_slot: Option<&str>, req: &WorkerRequest) -> Option<String> {
+fn is_daemon_json_error_body(raw: &str) -> bool {
+    matches!(
+        serde_json::from_str::<WorkerResponse>(raw.trim()),
+        Ok(WorkerResponse::Error { .. })
+    )
+}
+
+#[derive(Debug, Clone)]
+enum HttpCancelTarget {
+    ExactSlots(Vec<String>),
+    Prefix(String),
+}
+
+async fn send_http_cancel_target_async(
+    client: &reqwest::Client,
+    origin_url: &str,
+    target: &HttpCancelTarget,
+) {
+    match target {
+        HttpCancelTarget::ExactSlots(slots) => {
+            send_cancel_slots_best_effort_async(client, origin_url, slots).await;
+        }
+        HttpCancelTarget::Prefix(prefix) => {
+            send_cancel_best_effort_async(client, origin_url, prefix).await;
+        }
+    }
+}
+
+fn infer_cancel_target_for_request(
+    kv_slot: Option<&str>,
+    req: &WorkerRequest,
+) -> Option<HttpCancelTarget> {
     let clean_slot = || {
         kv_slot
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    let single = |opt: Option<String>| opt.map(|s| HttpCancelTarget::ExactSlots(vec![s]));
     match req {
         WorkerRequest::RuntimeMetadata
         | WorkerRequest::ReloadCartridgeBundle { .. }
@@ -318,56 +354,65 @@ fn infer_cancel_target_for_request(kv_slot: Option<&str>, req: &WorkerRequest) -
         | WorkerRequest::InspectBf16Forward { .. } => None,
         WorkerRequest::DropKvSlotsPrefix { prefix } => {
             let p = prefix.trim();
-            (!p.is_empty()).then(|| p.to_owned())
+            (!p.is_empty()).then(|| HttpCancelTarget::Prefix(p.to_owned()))
         }
         WorkerRequest::CloneKvSlot { dst_kv_slot, .. } => {
             let d = dst_kv_slot.trim();
-            (!d.is_empty()).then(|| d.to_owned())
+            single((!d.is_empty()).then(|| d.to_owned()))
         }
-        WorkerRequest::GenerateSpan { spec } => spec
-            .kv_slot
-            .as_ref()
-            .map(|s| s.as_str().trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(clean_slot)
-            .or_else(|| Some("default".to_string())),
-        WorkerRequest::GenerateDeflatedSiblings { request } => request
-            .explicit_kv_slot()
-            .map(|s| s.as_str().trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(clean_slot)
-            .or_else(|| Some("default".to_string())),
-        WorkerRequest::GenerateRawTokens { request } => request
-            .slot_id
-            .as_deref()
-            .or(request.prefix_slot_id.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(clean_slot)
-            .or_else(|| Some("default".to_string())),
-        WorkerRequest::GenerateSpanBatch { specs } => {
-            let explicit_slots: Vec<&str> = specs
-                .iter()
-                .filter_map(|s| s.kv_slot.as_ref().map(|k| k.as_str().trim()))
+        WorkerRequest::GenerateSpan { spec } => single(
+            spec.kv_slot
+                .as_ref()
+                .map(|s| s.as_str().trim().to_owned())
                 .filter(|s| !s.is_empty())
-                .collect();
-            if explicit_slots.len() == 1 {
-                return Some(explicit_slots[0].to_owned());
-            }
-            if let Some(first) = explicit_slots.first() {
-                if let Some((prefix, _)) = first.split_once('_') {
-                    let prefix_with_sep = format!("{prefix}_");
-                    if explicit_slots
-                        .iter()
-                        .all(|s| s.starts_with(&prefix_with_sep))
-                    {
-                        return Some(prefix_with_sep);
+                .or_else(clean_slot)
+                .or_else(|| Some("default".to_string())),
+        ),
+        WorkerRequest::GenerateDeflatedSiblings { request } => {
+            let mut slots = Vec::new();
+            let src = request
+                .explicit_kv_slot()
+                .map(|s| s.as_str().trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(clean_slot)
+                .unwrap_or_else(|| "default".to_string());
+            slots.push(src);
+            if let DeflatedSiblingsWireRequest::Inkling(ref ink) = request {
+                for tgt in &ink.target_kv_slots {
+                    let clean = tgt.as_str().trim();
+                    if !clean.is_empty() && !slots.iter().any(|s| s == clean) {
+                        slots.push(clean.to_owned());
                     }
                 }
-                return Some((*first).to_owned());
             }
-            clean_slot().or_else(|| Some("default".to_string()))
+            Some(HttpCancelTarget::ExactSlots(slots))
+        }
+        WorkerRequest::GenerateRawTokens { request } => single(
+            request
+                .slot_id
+                .as_deref()
+                .or(request.prefix_slot_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(clean_slot)
+                .or_else(|| Some("default".to_string())),
+        ),
+        WorkerRequest::GenerateSpanBatch { specs } => {
+            let default_slot = clean_slot().unwrap_or_else(|| "default".to_string());
+            let mut slots: Vec<String> = Vec::with_capacity(specs.len());
+            for s in specs {
+                let sid = s
+                    .kv_slot
+                    .as_ref()
+                    .map(|k| k.as_str().trim())
+                    .filter(|k| !k.is_empty())
+                    .map_or_else(|| default_slot.clone(), str::to_owned);
+                if !slots.iter().any(|existing| existing == &sid) {
+                    slots.push(sid);
+                }
+            }
+            (!slots.is_empty()).then_some(HttpCancelTarget::ExactSlots(slots))
         }
         WorkerRequest::ResetSession
         | WorkerRequest::ResetTaskState
@@ -375,9 +420,10 @@ fn infer_cancel_target_for_request(kv_slot: Option<&str>, req: &WorkerRequest) -
         | WorkerRequest::SampleToken { .. }
         | WorkerRequest::ConsumeToken { .. }
         | WorkerRequest::ReplayFromSnapshot { .. }
+        | WorkerRequest::ReplayDeflatedTurn { .. }
         | WorkerRequest::SpliceKvSlot { .. }
         | WorkerRequest::CaptureVisit48Sidecar { .. } => {
-            clean_slot().or_else(|| Some("default".to_string()))
+            single(clean_slot().or_else(|| Some("default".to_string())))
         }
     }
 }
@@ -634,6 +680,24 @@ impl HttpInklingWorkerClient {
             self.episode_deadline,
             self.active_kv_slot.as_deref(),
         )
+    }
+
+    /// Fire a short (`3s` timeout) best-effort `POST /cancel-slots` for exact `slot_ids` (`B6`).
+    pub fn cancel_remote_slots(&self, slot_ids: &[String]) {
+        let targets: Vec<String> = slot_ids
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let client = self.core.blob_client.reqwest_client().clone();
+        let origin = self.core.blob_client.origin_url().to_string();
+        let _ = run_http_future(async move {
+            send_cancel_slots_best_effort_async(&client, &origin, &targets).await;
+            Ok(())
+        });
     }
 
     /// Fire a short (`3s` timeout) best-effort `POST /cancel/{slot_or_prefix}` to abort orphaned GPU decodes.
@@ -952,12 +1016,13 @@ impl HttpInklingWorkerClient {
         Ok(())
     }
 
-    fn append_states_blob_to_path(
+    fn append_states_blob_and_rebase_output(
         &self,
         sha256: &str,
         dest_path: &Path,
-        anchor_kinds: &[ExoAnchorKind],
-    ) -> Result<i64> {
+        fallback_anchor_kinds: &[ExoAnchorKind],
+        output: &mut ExoIsaTurnOutput,
+    ) -> Result<()> {
         let parent = dest_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -975,18 +1040,59 @@ impl HttpInklingWorkerClient {
             let _ = std::fs::remove_file(&stage_path);
             return Err(err);
         }
-        let (base_row, k_rows) = append_d1_states_safetensors(dest_path, &stage_path).map_err(|err| {
-            WorkerFatalError::ProtocolMismatch(format!(
-                "appending states to {} failed: {err}. Staged slab retained at {}",
-                dest_path.display(),
-                stage_path.display()
-            ))
-        })?;
+        let (base_row, k_rows) =
+            append_d1_states_safetensors(dest_path, &stage_path).map_err(|err| {
+                WorkerFatalError::ProtocolMismatch(format!(
+                    "appending states to {} failed: {err}. Staged slab retained at {}",
+                    dest_path.display(),
+                    stage_path.display()
+                ))
+            })?;
         let _ = std::fs::remove_file(stage_path);
-        let offset = compute_v41_anchor_offset(anchor_kinds, k_rows);
-        i64::try_from(base_row + offset)
-            .map_err(|_| WorkerFatalError::ProtocolMismatch("anchor ID exceeds i64".into()).into())
+        let local_base = i64::try_from(base_row)
+            .map_err(|_| WorkerFatalError::ProtocolMismatch("anchor ID exceeds i64".into()))?;
+
+        if let Some(&worker_min_aid) = output.anchor_ids_by_kind.values().min() {
+            let delta = local_base - worker_min_aid;
+            for aid in output.anchor_ids_by_kind.values_mut() {
+                *aid += delta;
+            }
+            for ef in &mut output.top8_expert_fires {
+                ef.anchor_id += delta;
+            }
+            for sp in &mut output.attn_spans {
+                sp.anchor_id += delta;
+            }
+            output.visit41_anchor_id = output
+                .anchor_ids_by_kind
+                .get(&ExoAnchorKind::TurnOpenThink)
+                .or_else(|| output.anchor_ids_by_kind.get(&ExoAnchorKind::CotEndHandoff))
+                .copied()
+                .or_else(|| output.visit41_anchor_id.map(|old| old + delta));
+            return Ok(());
+        }
+
+        let effective_kinds = if !output.captured_anchor_kinds.is_empty() {
+            output.captured_anchor_kinds.as_slice()
+        } else {
+            fallback_anchor_kinds
+        };
+        let offset = compute_v41_anchor_offset(effective_kinds, k_rows);
+        let local_aid = i64::try_from(base_row + offset)
+            .map_err(|_| WorkerFatalError::ProtocolMismatch("anchor ID exceeds i64".into()))?;
+        if let Some(old_v41) = output.visit41_anchor_id {
+            let delta = local_aid - old_v41;
+            for ef in &mut output.top8_expert_fires {
+                ef.anchor_id += delta;
+            }
+            for sp in &mut output.attn_spans {
+                sp.anchor_id += delta;
+            }
+        }
+        output.visit41_anchor_id = Some(local_aid);
+        Ok(())
     }
+
     fn prepare_http_turn_spec(&self, spec: &mut ExoIsaTurnRequestSpec) -> Result<Option<PathBuf>> {
         if let Some(ref mut def) = spec.visit41_deflator {
             self.prepare_http_visit41_spec(def)?;
@@ -1021,7 +1127,7 @@ impl HttpInklingWorkerClient {
             Err(zero) => {
                 if let Some(ref target) = cancel_target {
                     run_http_future(async move {
-                        send_cancel_best_effort_async(&client, &origin_url, target).await;
+                        send_http_cancel_target_async(&client, &origin_url, target).await;
                         Ok(())
                     })?;
                 }
@@ -1087,7 +1193,7 @@ impl HttpInklingWorkerClient {
                 let (code, text) =
                     send_with_retries(primary_url.clone(), body_json.clone(), request_id.clone())
                         .await?;
-                if code == 404 {
+                if code == 404 && !is_daemon_json_error_body(&text) {
                     if let Some(alt) = fallback_url.filter(|u| u != &primary_url) {
                         let (alt_code, alt_text) =
                             send_with_retries(alt.clone(), body_json, request_id).await?;
@@ -1103,7 +1209,7 @@ impl HttpInklingWorkerClient {
                 biased;
                 () = cancel_tok.cancelled() => {
                     if let Some(ref target) = cancel_target {
-                        send_cancel_best_effort_async(&client, &origin_url, target).await;
+                        send_http_cancel_target_async(&client, &origin_url, target).await;
                     }
                     Err(HttpAttemptError::Cancelled.into_runtime_error())
                 }
@@ -1113,14 +1219,14 @@ impl HttpInklingWorkerClient {
                         Ok(Err(err)) => {
                             if matches!(err, HttpAttemptError::Timeout(_) | HttpAttemptError::Cancelled) {
                                 if let Some(ref target) = cancel_target {
-                                    send_cancel_best_effort_async(&client, &origin_url, target).await;
+                                    send_http_cancel_target_async(&client, &origin_url, target).await;
                                 }
                             }
                             Err(err.into_runtime_error())
                         }
                         Err(_) => {
                             if let Some(ref target) = cancel_target {
-                                send_cancel_best_effort_async(&client, &origin_url, target).await;
+                                send_http_cancel_target_async(&client, &origin_url, target).await;
                             }
                             Err(WorkerFatalError::Timeout(overall_timeout).into())
                         }
@@ -1282,6 +1388,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 existed,
                 reprefilled,
                 seq_len,
+                prefix_sha256,
             } => {
                 if src_kv_slot.trim() != resolved_src || dst_kv_slot.trim() != dst_trimmed {
                     return Err(WorkerFatalError::ProtocolMismatch(format!(
@@ -1300,6 +1407,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
                     existed,
                     reprefilled,
                     seq_len,
+                    prefix_sha256,
                 })
             }
             WorkerResponse::UnknownOp { .. } => Ok(ClonedKvSlotOutcome {
@@ -1308,6 +1416,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 existed: false,
                 reprefilled: false,
                 seq_len: 0,
+                prefix_sha256: None,
             }),
             WorkerResponse::Error { message } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
@@ -1398,6 +1507,10 @@ impl WorkerTransport for HttpInklingWorkerClient {
 
     fn set_cancellation_token(&mut self, token: CancellationToken) {
         Self::set_cancellation_token(self, token);
+    }
+
+    fn cancel_slots(&mut self, slot_ids: &[String]) {
+        self.cancel_remote_slots(slot_ids);
     }
 
     fn cancel_slot_or_prefix(&mut self, slot_or_prefix: &str) {
@@ -1643,11 +1756,15 @@ impl WorkerTransport for HttpInklingWorkerClient {
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
             WorkerResponse::GeneratedSpan { mut output } => {
-                if let (Some(out_p), Some(ref sha)) =
-                    (requested_states_out, &output.states_blob_sha256)
+                if let (Some(out_p), Some(sha)) =
+                    (requested_states_out, output.states_blob_sha256.clone())
                 {
-                    let local_aid = self.append_states_blob_to_path(sha, &out_p, &anchor_kinds)?;
-                    output.visit41_anchor_id = Some(local_aid);
+                    self.append_states_blob_and_rebase_output(
+                        &sha,
+                        &out_p,
+                        &anchor_kinds,
+                        &mut output,
+                    )?;
                 }
                 Ok(output)
             }
@@ -1658,11 +1775,11 @@ impl WorkerTransport for HttpInklingWorkerClient {
         }
     }
 
-    fn generate_span_batch(
+    fn generate_span_batch_settled(
         &mut self,
         mut specs: Vec<ExoIsaTurnRequestSpec>,
         capture: &CaptureRequest,
-    ) -> Result<Vec<GeneratedSpanOutcome>> {
+    ) -> Result<Vec<SpanBatchMemberOutcome>> {
         if specs.is_empty() {
             return Ok(Vec::new());
         }
@@ -1677,25 +1794,79 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 }
             }
         }
+        let default_slot = self.active_kv_slot.as_deref().unwrap_or("default");
         let mut requested_states_outs = Vec::with_capacity(specs.len());
+        let mut slot_ids = Vec::with_capacity(specs.len());
         for spec in &mut specs {
+            let sid = spec
+                .kv_slot
+                .as_ref()
+                .map_or_else(|| default_slot.to_string(), |k| k.as_str().trim().to_string());
+            if !sid.is_empty() {
+                self.owned_kv_slots.insert(sid.clone());
+                lock_unpoisoned(&self.core.active_slots_registry).insert(sid.clone());
+                self.slot_closed = false;
+            }
+            slot_ids.push(sid);
             let kinds = spec.capture_anchor_kinds.clone();
             requested_states_outs.push((self.prepare_http_turn_spec(spec)?, kinds));
         }
         let req = WorkerRequest::GenerateSpanBatch { specs };
         let slot = self.active_kv_slot.clone();
-        match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
+        match self.send_raw_rpc_on_slot(slot.as_deref(), &req)? {
             WorkerResponse::GeneratedSpanBatch { mut outputs } => {
+                if outputs.len() != slot_ids.len() {
+                    return Err(WorkerFatalError::ProtocolMismatch(format!(
+                        "GeneratedSpanBatch returned {} outputs for {} requested specs",
+                        outputs.len(),
+                        slot_ids.len()
+                    ))
+                    .into());
+                }
                 for ((out_opt, kinds), output) in
                     requested_states_outs.into_iter().zip(outputs.iter_mut())
                 {
-                    if let (Some(out_p), Some(ref sha)) = (out_opt, &output.states_blob_sha256) {
-                        let local_aid = self.append_states_blob_to_path(sha, &out_p, &kinds)?;
-                        output.visit41_anchor_id = Some(local_aid);
+                    if let (Some(out_p), Some(sha)) = (out_opt, output.states_blob_sha256.clone()) {
+                        self.append_states_blob_and_rebase_output(&sha, &out_p, &kinds, output)?;
                     }
                 }
-                Ok(outputs)
+                Ok(slot_ids
+                    .into_iter()
+                    .zip(outputs)
+                    .map(|(slot_id, out)| SpanBatchMemberOutcome::Committed {
+                        slot_id,
+                        output: Box::new(out),
+                    })
+                    .collect())
             }
+            WorkerResponse::GeneratedSpanBatchPartial { mut outcomes } => {
+                if outcomes.len() != slot_ids.len() {
+                    return Err(WorkerFatalError::ProtocolMismatch(format!(
+                        "GeneratedSpanBatchPartial returned {} outcomes for {} requested specs",
+                        outcomes.len(),
+                        slot_ids.len()
+                    ))
+                    .into());
+                }
+                for ((out_opt, kinds), outcome) in
+                    requested_states_outs.into_iter().zip(outcomes.iter_mut())
+                {
+                    if let SpanBatchMemberOutcome::Committed { output, .. } = outcome {
+                        if let (Some(out_p), Some(sha)) =
+                            (out_opt, output.states_blob_sha256.clone())
+                        {
+                            self.append_states_blob_and_rebase_output(
+                                &sha, &out_p, &kinds, output,
+                            )?;
+                        }
+                    }
+                }
+                Ok(outcomes)
+            }
+            WorkerResponse::Error { message } => {
+                Err(WorkerFatalError::RemoteWorkerError { message }.into())
+            }
+            WorkerResponse::UnknownOp { op } => Err(WorkerFatalError::UnknownOp { op }.into()),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedSpanBatch response, got {other:?}"
             ))
@@ -1703,11 +1874,43 @@ impl WorkerTransport for HttpInklingWorkerClient {
         }
     }
 
+    fn generate_span_batch(
+        &mut self,
+        specs: Vec<ExoIsaTurnRequestSpec>,
+        capture: &CaptureRequest,
+    ) -> Result<Vec<GeneratedSpanOutcome>> {
+        let outcomes = self.generate_span_batch_settled(specs, capture)?;
+        let mut outputs = Vec::with_capacity(outcomes.len());
+        let mut first_err: Option<String> = None;
+        for item in outcomes {
+            match item {
+                SpanBatchMemberOutcome::Committed { output, .. } => outputs.push(*output),
+                SpanBatchMemberOutcome::Failed { slot_id, error } => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("slot {slot_id:?}: {error}"));
+                    }
+                }
+            }
+        }
+        if let Some(message) = first_err {
+            return Err(WorkerFatalError::RemoteWorkerError { message }.into());
+        }
+        Ok(outputs)
+    }
+
     fn generate_deflated_siblings(
         &mut self,
         mut request: ExoDeflatedSiblingsRequest,
     ) -> Result<GeneratedDeflatedSiblingsOutcome> {
         request.validate()?;
+        for sid in &request.target_kv_slots {
+            let clean = sid.as_str().trim();
+            if !clean.is_empty() {
+                self.owned_kv_slots.insert(clean.to_string());
+                lock_unpoisoned(&self.core.active_slots_registry).insert(clean.to_string());
+                self.slot_closed = false;
+            }
+        }
         if request.base_turn.capture_sites.is_empty() && !self.default_capture.sites.is_empty() {
             request.base_turn.capture_sites = self.default_capture.sites.clone();
             request.base_turn.capture_residual = self.default_capture.values.includes_residual();
@@ -1741,10 +1944,13 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 }
                 if let Some(ref st_p) = base_states_out {
                     for sib in &mut reply.siblings {
-                        if let Some(ref sha) = sib.states_blob_sha256 {
-                            let local_aid =
-                                self.append_states_blob_to_path(sha, st_p, &base_anchor_kinds)?;
-                            sib.visit41_anchor_id = Some(local_aid);
+                        if let Some(sha) = sib.states_blob_sha256.clone() {
+                            self.append_states_blob_and_rebase_output(
+                                &sha,
+                                st_p,
+                                &base_anchor_kinds,
+                                sib,
+                            )?;
                         }
                     }
                 }
@@ -1919,6 +2125,35 @@ impl WorkerTransport for HttpInklingWorkerClient {
             }),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected ReplayedFromSnapshot response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn replay_deflated_turn(
+        &mut self,
+        spans: Vec<ReplaySuffixSpan>,
+        mut intervention: ExoDeflatedTurnInterventionSpec,
+        save_post_turn_snapshot: Option<SnapshotId>,
+    ) -> Result<ReplayedDeflatedTurnOutcome> {
+        intervention
+            .validate("HttpInklingWorkerClient::replay_deflated_turn")
+            .map_err(|e| WorkerFatalError::ProtocolMismatch(e.to_string()))?;
+        if let Some(ref mut ws) = intervention.whitener_spec {
+            self.prepare_http_visit41_spec(ws)?;
+        }
+        let req = WorkerRequest::ReplayDeflatedTurn {
+            spans,
+            intervention,
+            save_post_turn_snapshot,
+        };
+        let slot = self.active_kv_slot.clone();
+        match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
+            WorkerResponse::ReplayedDeflatedTurn { seq_len_after } => {
+                Ok(ReplayedDeflatedTurnOutcome { seq_len_after })
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected ReplayedDeflatedTurn response, got {other:?}"
             ))
             .into()),
         }
