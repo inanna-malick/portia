@@ -4,8 +4,8 @@
 //! `vcs_replay.jj.tar.gz` archives.
 
 use crate::gym_cmd::{
-    bisect_jj_milestones, extract_jj_milestones_from_turns, load_turn_records_from_jsonl_file,
-    restore_jj_replay_archive, GymTraceDeck, JjMilestoneNode, JJ_REPLAY_ARCHIVE_FILENAME,
+    bisect_jj_milestones, extract_jj_milestones_from_turns, restore_jj_replay_archive,
+    GymTraceDeck, JjMilestoneNode, JJ_REPLAY_ARCHIVE_FILENAME,
 };
 use crate::worker_pool::run_on_lab_runtime;
 use clap::Subcommand;
@@ -242,8 +242,8 @@ pub enum TraceSubcommand {
         /// Explicit path to `vcs_replay.jj.tar.gz` (auto-discovered under `--dir` when omitted).
         #[arg(long)]
         archive: Option<PathBuf>,
-        /// Optional task or episode identifier filter.
-        #[arg(long)]
+        /// Optional attempt (`episode_id` UUID) or unambiguous `task_id` selector.
+        #[arg(long, visible_aliases = ["attempt-id", "episode-id"])]
         task: Option<String>,
         /// Bundle/run directory containing `vcs_replay.jj.tar.gz` and `trace.sqlite` / `turns_stream.jsonl`.
         #[arg(long, visible_aliases = ["dir", "run-dir"])]
@@ -263,8 +263,8 @@ pub enum TraceSubcommand {
         /// Destination `.html` report path.
         #[arg(long, visible_alias = "out", default_value = "trace_timeline.html")]
         out_html: PathBuf,
-        /// Optional task or episode identifier filter.
-        #[arg(long)]
+        /// Optional attempt (`episode_id` UUID) or unambiguous `task_id` selector.
+        #[arg(long, visible_aliases = ["attempt-id", "episode-id"])]
         task: Option<String>,
         /// Bundle directory containing `*.parquet`, `trace.sqlite`, or JSONL traces.
         #[arg(long, visible_aliases = ["dir", "run-dir"])]
@@ -502,10 +502,348 @@ fn run_python_duckdb_bridge(
     Ok(render_compact_markdown_table(&payload, max_columns))
 }
 
-fn resolve_replay_archive_path(
+fn infer_task_id_from_attempt_id(attempt_id: &str) -> Option<String> {
+    let trimmed = attempt_id.trim();
+    if trimmed.len() <= 37 || !trimmed.is_char_boundary(trimmed.len() - 37) {
+        return None;
+    }
+    let sep_idx = trimmed.len() - 37;
+    if trimmed.as_bytes()[sep_idx] != b'-' {
+        return None;
+    }
+    let uuid_part = &trimmed[sep_idx + 1..];
+    uuid::Uuid::try_parse(uuid_part)
+        .ok()
+        .map(|_| trimmed[..sep_idx].to_string())
+}
+
+fn non_empty_json_str(val: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for &key in keys {
+        if let Some(s) = val.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default)]
+struct ObservedBisectAttempt {
+    attempt_id: String,
+    task_id: Option<String>,
+    has_sqlite: bool,
+    packet_turns: Vec<ActorTurnStreamRecord>,
+    stream_turns: Vec<ActorTurnStreamRecord>,
+    recorded_archive_path: Option<PathBuf>,
+}
+
+impl ObservedBisectAttempt {
+    fn effective_task_id(&self) -> Option<String> {
+        self.task_id
+            .clone()
+            .or_else(|| infer_task_id_from_attempt_id(&self.attempt_id))
+    }
+
+    fn matches_task_selector(&self, sel: &str) -> bool {
+        self.task_id.as_deref() == Some(sel)
+            || infer_task_id_from_attempt_id(&self.attempt_id).as_deref() == Some(sel)
+    }
+}
+
+fn record_packet_into_bisect_attempts(
+    pkt_obj: &serde_json::Value,
+    fallback_attempt_id: Option<String>,
+    fallback_task_id: Option<String>,
+    legacy_seen_by_task: &mut std::collections::BTreeMap<String, usize>,
+    attempts: &mut std::collections::BTreeMap<String, ObservedBisectAttempt>,
+) -> Result<(), TraceCliError> {
+    let explicit_aid =
+        non_empty_json_str(pkt_obj, &["attempt_id", "episode_id", "run_id"]).or(fallback_attempt_id);
+    let tid = non_empty_json_str(pkt_obj, &["task_id"])
+        .or(fallback_task_id)
+        .or_else(|| explicit_aid.as_deref().and_then(infer_task_id_from_attempt_id));
+
+    let key = if let Some(aid) = explicit_aid {
+        aid
+    } else {
+        let base_tid = tid.clone().unwrap_or_else(|| "unknown-task".to_string());
+        let seen = legacy_seen_by_task.entry(base_tid.clone()).or_insert(0);
+        *seen += 1;
+        if *seen == 1 {
+            let sqlite_matches: Vec<String> = attempts
+                .values()
+                .filter(|a| a.has_sqlite && a.matches_task_selector(&base_tid))
+                .map(|a| a.attempt_id.clone())
+                .collect();
+            if sqlite_matches.len() == 1 {
+                sqlite_matches[0].clone()
+            } else {
+                base_tid
+            }
+        } else {
+            format!("{base_tid}#legacy-{seen}")
+        }
+    };
+
+    let entry = attempts
+        .entry(key.clone())
+        .or_insert_with(|| ObservedBisectAttempt {
+            attempt_id: key,
+            ..ObservedBisectAttempt::default()
+        });
+    if entry.task_id.is_none() {
+        entry.task_id = tid;
+    }
+    if let Some(arch_str) = pkt_obj
+        .get("patch_receipt")
+        .and_then(|pr| non_empty_json_str(pr, &["jj_replay_archive_path"]))
+    {
+        entry.recorded_archive_path = Some(PathBuf::from(arch_str));
+    }
+    if entry.packet_turns.is_empty() {
+        if let Some(arr) = pkt_obj
+            .get("actor_turn_records")
+            .and_then(serde_json::Value::as_array)
+        {
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let rec: ActorTurnStreamRecord =
+                    serde_json::from_value(item.clone()).map_err(|e| {
+                        TraceCliError::BisectFailed {
+                            detail: format!("invalid ActorTurnStreamRecord in JSONL packet: {e}"),
+                        }
+                    })?;
+                parsed.push(rec);
+            }
+            parsed.sort_by_key(|r| r.global_step);
+            entry.packet_turns = parsed;
+        }
+    }
+    Ok(())
+}
+
+fn collect_jsonl_bisect_attempts(
+    jsonl_files: &[PathBuf],
+    attempts: &mut std::collections::BTreeMap<String, ObservedBisectAttempt>,
+) -> Result<(), TraceCliError> {
+    use std::io::BufRead;
+    let mut legacy_seen_by_task = std::collections::BTreeMap::new();
+
+    for jl_path in jsonl_files {
+        let file = std::fs::File::open(jl_path).map_err(|e| TraceCliError::BisectFailed {
+            detail: format!("failed opening {}: {e}", jl_path.display()),
+        })?;
+        let reader = std::io::BufReader::new(file);
+        for (line_idx, line_res) in reader.lines().enumerate() {
+            let line = line_res.map_err(|e| TraceCliError::BisectFailed {
+                detail: format!(
+                    "failed reading {}:{}: {e}",
+                    jl_path.display(),
+                    line_idx + 1
+                ),
+            })?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value =
+                serde_json::from_str(trimmed).map_err(|e| TraceCliError::BisectFailed {
+                    detail: format!(
+                        "malformed JSON in {}:{}: {e}",
+                        jl_path.display(),
+                        line_idx + 1
+                    ),
+                })?;
+
+            // Shape A: `GymEpisodeLedgerRecord` (`{"status": "completed"|"errored", ...}`)
+            if val.get("status").is_some()
+                && (val.get("episode").is_some() || val.get("error").is_some())
+            {
+                let top_aid = non_empty_json_str(&val, &["attempt_id", "episode_id", "run_id"]);
+                let top_tid = non_empty_json_str(&val, &["task_id"]);
+                if let Some(ep_obj) = val.get("episode").filter(|v| v.is_object()) {
+                    record_packet_into_bisect_attempts(
+                        ep_obj,
+                        top_aid,
+                        top_tid,
+                        &mut legacy_seen_by_task,
+                        attempts,
+                    )?;
+                } else if let Some(aid) = top_aid {
+                    let entry = attempts.entry(aid.clone()).or_insert_with(|| {
+                        ObservedBisectAttempt {
+                            attempt_id: aid.clone(),
+                            ..ObservedBisectAttempt::default()
+                        }
+                    });
+                    if entry.task_id.is_none() {
+                        entry.task_id = top_tid.or_else(|| infer_task_id_from_attempt_id(&aid));
+                    }
+                }
+                continue;
+            }
+
+            // Shape B: `GymEpisodeForensicPacket` (`failures.jsonl`)
+            if val.get("patch_receipt").is_some()
+                || val.get("verifier_receipt").is_some()
+                || val.get("actor_turn_records").is_some()
+                || val.get("final_epistemic_state").is_some()
+            {
+                record_packet_into_bisect_attempts(
+                    &val,
+                    None,
+                    None,
+                    &mut legacy_seen_by_task,
+                    attempts,
+                )?;
+                continue;
+            }
+
+            // Shape C: `turns_stream.jsonl` per-turn envelope
+            if let Some(aid) = non_empty_json_str(&val, &["attempt_id", "episode_id", "run_id"])
+                .or_else(|| non_empty_json_str(&val, &["task_id"]))
+            {
+                let tid = non_empty_json_str(&val, &["task_id"])
+                    .or_else(|| infer_task_id_from_attempt_id(&aid));
+                if let Ok(turn_rec) = serde_json::from_value::<ActorTurnStreamRecord>(val) {
+                    let entry = attempts.entry(aid.clone()).or_insert_with(|| {
+                        ObservedBisectAttempt {
+                            attempt_id: aid,
+                            ..ObservedBisectAttempt::default()
+                        }
+                    });
+                    if entry.task_id.is_none() {
+                        entry.task_id = tid;
+                    }
+                    let dup = entry.stream_turns.iter().any(|existing| {
+                        existing.global_step == turn_rec.global_step
+                            && existing.actor_id == turn_rec.actor_id
+                            && existing.turn_id == turn_rec.turn_id
+                    });
+                    if !dup {
+                        entry.stream_turns.push(turn_rec);
+                    }
+                }
+            }
+        }
+    }
+    for att in attempts.values_mut() {
+        att.stream_turns.sort_by_key(|r| r.global_step);
+    }
+    Ok(())
+}
+
+fn select_unique_bisect_attempt(
+    attempts: &std::collections::BTreeMap<String, ObservedBisectAttempt>,
+    selector: Option<&str>,
+    explicit_archive: Option<&Path>,
+) -> Result<Option<ObservedBisectAttempt>, TraceCliError> {
+    if attempts.is_empty() {
+        return Ok(None);
+    }
+    let all_ids: Vec<&str> = attempts.keys().map(String::as_str).collect();
+
+    if let Some(sel) = selector {
+        if let Some(exact) = attempts.get(sel) {
+            return Ok(Some(exact.clone()));
+        }
+        let matched: Vec<&ObservedBisectAttempt> = attempts
+            .values()
+            .filter(|a| a.matches_task_selector(sel))
+            .collect();
+        return match matched.len() {
+            0 => Err(TraceCliError::BisectFailed {
+                detail: format!(
+                    "selector {sel:?} did not match any attempt_id or task_id in trace artifacts (available attempt_ids: {})",
+                    all_ids.join(", ")
+                ),
+            }),
+            1 => Ok(Some(matched[0].clone())),
+            n => {
+                let ids: Vec<&str> = matched.iter().map(|a| a.attempt_id.as_str()).collect();
+                Err(TraceCliError::BisectFailed {
+                    detail: format!(
+                        "ambiguous task_id {sel:?} matched {n} attempts ({}); pass --task <ATTEMPT_ID> to disambiguate",
+                        ids.join(", ")
+                    ),
+                })
+            }
+        };
+    }
+
+    if let Some(arch) = explicit_archive {
+        let arch_parent_name = arch
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str());
+        let arch_matched: Vec<&ObservedBisectAttempt> = attempts
+            .values()
+            .filter(|a| {
+                a.recorded_archive_path.as_deref() == Some(arch)
+                    || arch_parent_name == Some(a.attempt_id.as_str())
+            })
+            .collect();
+        if arch_matched.len() == 1 {
+            return Ok(Some(arch_matched[0].clone()));
+        }
+    }
+
+    if attempts.len() == 1 {
+        return Ok(attempts.values().next().cloned());
+    }
+
+    Err(TraceCliError::BisectFailed {
+        detail: format!(
+            "trace contains {} attempts ({}); pass --task <ATTEMPT_ID> to disambiguate",
+            attempts.len(),
+            all_ids.join(", ")
+        ),
+    })
+}
+
+fn discover_subdir_replay_archives(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_paths = std::collections::BTreeSet::new();
+
+    for scan_root in [dir.join("gym_patches"), dir.to_path_buf()] {
+        let Ok(entries) = std::fs::read_dir(&scan_root) else {
+            continue;
+        };
+        let mut child_dirs: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                let name = e.file_name().to_str()?.to_owned();
+                if name == "gym_patches"
+                    || name == "bundle"
+                    || name.starts_with('.')
+                    || !p.is_dir()
+                {
+                    return None;
+                }
+                Some((name, p))
+            })
+            .collect();
+        child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (entry_name, entry_dir) in child_dirs {
+            let cand = entry_dir.join(JJ_REPLAY_ARCHIVE_FILENAME);
+            if cand.is_file() && seen_paths.insert(cand.clone()) {
+                out.push((entry_name, cand));
+            }
+        }
+    }
+    out
+}
+
+fn resolve_replay_archive_path_for_attempt(
     explicit_archive: Option<&Path>,
     bundle_dir: Option<&Path>,
-    task: Option<&str>,
+    raw_selector: Option<&str>,
+    selected_attempt: Option<&ObservedBisectAttempt>,
+    total_attempts_in_trace: usize,
+    attempts_for_same_task: usize,
 ) -> Result<PathBuf, TraceCliError> {
     if let Some(arch) = explicit_archive {
         if arch.is_file() {
@@ -515,34 +853,193 @@ fn resolve_replay_archive_path(
             detail: format!("--archive {} does not exist", arch.display()),
         });
     }
-    if let Some(dir) = bundle_dir {
-        let direct = dir.join(JJ_REPLAY_ARCHIVE_FILENAME);
-        if direct.is_file() {
-            return Ok(direct);
-        }
-        if let Some(tid) = task {
-            let task_patch = dir
-                .join("gym_patches")
-                .join(tid)
-                .join(JJ_REPLAY_ARCHIVE_FILENAME);
-            if task_patch.is_file() {
-                return Ok(task_patch);
-            }
-            let sub = dir.join(tid).join(JJ_REPLAY_ARCHIVE_FILENAME);
-            if sub.is_file() {
-                return Ok(sub);
-            }
-        }
-        let gym_patches = dir.join("gym_patches");
-        if let Ok(entries) = std::fs::read_dir(&gym_patches) {
-            for entry in entries.flatten() {
-                let cand = entry.path().join(JJ_REPLAY_ARCHIVE_FILENAME);
-                if cand.is_file() {
-                    return Ok(cand);
+
+    if let Some(att) = selected_attempt {
+        if let Some(ref rec_arch) = att.recorded_archive_path {
+            if rec_arch.is_file() {
+                let parent_name = rec_arch
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str());
+                let eff_tid = att.effective_task_id();
+                let is_unkeyed_shared_task_dir = attempts_for_same_task > 1
+                    && parent_name != Some(att.attempt_id.as_str())
+                    && eff_tid.as_deref().is_some_and(|tid| parent_name == Some(tid));
+                if is_unkeyed_shared_task_dir {
+                    return Err(TraceCliError::BisectFailed {
+                        detail: format!(
+                            "replay archive {} is keyed only by task_id across {} attempts; cannot verify archive ownership for attempt {:?} (pass --archive <PATH> explicitly)",
+                            rec_arch.display(),
+                            attempts_for_same_task,
+                            att.attempt_id
+                        ),
+                    });
                 }
+                return Ok(rec_arch.clone());
             }
         }
     }
+
+    if let Some(dir) = bundle_dir {
+        let direct = dir.join(JJ_REPLAY_ARCHIVE_FILENAME);
+        let sub_archives = discover_subdir_replay_archives(dir);
+
+        if let Some(att) = selected_attempt {
+            let aid = att.attempt_id.as_str();
+            let exact_aid: Vec<&(String, PathBuf)> =
+                sub_archives.iter().filter(|(n, _)| n == aid).collect();
+            if exact_aid.len() == 1 {
+                return Ok(exact_aid[0].1.clone());
+            }
+            if exact_aid.len() > 1 {
+                return Err(TraceCliError::BisectFailed {
+                    detail: format!(
+                        "multiple {JJ_REPLAY_ARCHIVE_FILENAME} archives matched attempt_id {aid:?} under {}; pass --archive <PATH> to disambiguate",
+                        dir.display()
+                    ),
+                });
+            }
+
+            if let Some(tid) = att.effective_task_id() {
+                if tid != aid {
+                    let bare_task_archives: Vec<&(String, PathBuf)> =
+                        sub_archives.iter().filter(|(n, _)| n == &tid).collect();
+                    let sibling_attempt_archives: Vec<&str> = sub_archives
+                        .iter()
+                        .filter(|(n, _)| {
+                            n != aid
+                                && infer_task_id_from_attempt_id(n).as_deref()
+                                    == Some(tid.as_str())
+                        })
+                        .map(|(n, _)| n.as_str())
+                        .collect();
+
+                    if bare_task_archives.len() == 1 {
+                        let (_, matched_path) = bare_task_archives[0];
+                        if attempts_for_same_task > 1 || !sibling_attempt_archives.is_empty() {
+                            return Err(TraceCliError::BisectFailed {
+                                detail: format!(
+                                    "only task-keyed archive {} exists while {} attempts exist for task {tid:?}; refusing to pair attempt {aid:?} with a shared task archive (pass --archive <PATH>)",
+                                    matched_path.display(),
+                                    attempts_for_same_task.max(2)
+                                ),
+                            });
+                        }
+                        return Ok(matched_path.clone());
+                    }
+                    if bare_task_archives.len() > 1 {
+                        return Err(TraceCliError::BisectFailed {
+                            detail: format!(
+                                "multiple task-keyed {JJ_REPLAY_ARCHIVE_FILENAME} archives matched {tid:?} for attempt {aid:?}; pass --archive <PATH>",
+                            ),
+                        });
+                    }
+                    if !sibling_attempt_archives.is_empty() {
+                        return Err(TraceCliError::BisectFailed {
+                            detail: format!(
+                                "could not locate {JJ_REPLAY_ARCHIVE_FILENAME} for attempt {aid:?} under {} (only sibling attempt archives exist: {}; refusing to fall back across attempts)",
+                                dir.display(),
+                                sibling_attempt_archives.join(", ")
+                            ),
+                        });
+                    }
+                }
+            }
+
+            if sub_archives.is_empty() && direct.is_file() {
+                if total_attempts_in_trace <= 1 {
+                    return Ok(direct);
+                }
+                return Err(TraceCliError::BisectFailed {
+                    detail: format!(
+                        "shared archive {} cannot be paired unambiguously when {total_attempts_in_trace} attempts exist in trace; pass --archive <PATH>",
+                        direct.display()
+                    ),
+                });
+            }
+
+            return Err(TraceCliError::BisectFailed {
+                detail: format!(
+                    "could not locate {JJ_REPLAY_ARCHIVE_FILENAME} for attempt {aid:?} under {} (refusing to fall back to other tasks/attempts)",
+                    dir.display()
+                ),
+            });
+        }
+
+        // Archive-only directory (zero SQLite/JSONL attempt records):
+        if let Some(sel) = raw_selector {
+            let exact: Vec<&(String, PathBuf)> =
+                sub_archives.iter().filter(|(n, _)| n == sel).collect();
+            if exact.len() == 1 {
+                return Ok(exact[0].1.clone());
+            }
+            if exact.len() > 1 {
+                return Err(TraceCliError::BisectFailed {
+                    detail: format!(
+                        "multiple {JJ_REPLAY_ARCHIVE_FILENAME} archives matched {sel:?} under {}; pass --archive <PATH> to disambiguate",
+                        dir.display()
+                    ),
+                });
+            }
+
+            let by_task: Vec<&(String, PathBuf)> = sub_archives
+                .iter()
+                .filter(|(n, _)| infer_task_id_from_attempt_id(n).as_deref() == Some(sel))
+                .collect();
+            if by_task.len() > 1 {
+                let names: Vec<&str> = by_task.iter().map(|(n, _)| n.as_str()).collect();
+                return Err(TraceCliError::BisectFailed {
+                    detail: format!(
+                        "ambiguous task_id {sel:?} matched {} replay archives ({}); pass --task <ATTEMPT_ID> or --archive <PATH> to disambiguate",
+                        by_task.len(),
+                        names.join(", ")
+                    ),
+                });
+            }
+            if by_task.len() == 1 {
+                return Ok(by_task[0].1.clone());
+            }
+            if sub_archives.is_empty()
+                && direct.is_file()
+                && dir.file_name().and_then(|s| s.to_str()) == Some(sel)
+            {
+                return Ok(direct);
+            }
+            return Err(TraceCliError::BisectFailed {
+                detail: format!(
+                    "could not locate {JJ_REPLAY_ARCHIVE_FILENAME} for selector {sel:?} under {}",
+                    dir.display()
+                ),
+            });
+        }
+
+        let mut all_archives: Vec<(String, PathBuf)> = Vec::new();
+        if direct.is_file() {
+            all_archives.push((".".to_string(), direct));
+        }
+        all_archives.extend(sub_archives);
+
+        return match all_archives.len() {
+            0 => Err(TraceCliError::BisectFailed {
+                detail: format!(
+                    "could not locate {JJ_REPLAY_ARCHIVE_FILENAME} under {} (pass --archive <PATH> or --dir <RUN_DIR>)",
+                    dir.display()
+                ),
+            }),
+            1 => Ok(all_archives.into_iter().next().expect("len == 1").1),
+            n => {
+                let labels: Vec<&str> = all_archives.iter().map(|(k, _)| k.as_str()).collect();
+                Err(TraceCliError::BisectFailed {
+                    detail: format!(
+                        "ambiguous directory {} contains {n} {JJ_REPLAY_ARCHIVE_FILENAME} archives ({}); pass --task <ATTEMPT_ID> or --archive <PATH> to disambiguate",
+                        dir.display(),
+                        labels.join(", ")
+                    ),
+                })
+            }
+        };
+    }
+
     Err(TraceCliError::BisectFailed {
         detail: format!(
             "could not locate {JJ_REPLAY_ARCHIVE_FILENAME} (pass --archive <PATH> or --dir <RUN_DIR>)"
@@ -578,62 +1075,150 @@ fn run_trace_bisect_subcommand(
     jsonl: Option<&Path>,
     invert: bool,
 ) -> Result<String, TraceCliError> {
-    let archive_path = resolve_replay_archive_path(archive, bundle_dir, task)?;
-    let scratch = tempfile::tempdir().map_err(|e| TraceCliError::BisectFailed {
-        detail: format!("tempdir failed: {e}"),
-    })?;
-    let offline_ws = scratch.path().join("replay_ws");
-    restore_jj_replay_archive(&archive_path, &offline_ws).map_err(|e| {
-        TraceCliError::BisectFailed {
-            detail: e.to_string(),
+    if let Some(arch) = archive {
+        if !arch.is_file() {
+            return Err(TraceCliError::BisectFailed {
+                detail: format!("--archive {} does not exist", arch.display()),
+            });
         }
-    })?;
+    }
 
-    let sources_opt = TraceDataSources::resolve(bundle_dir, sqlite_db, jsonl).ok();
+    let eff_bundle_dir_owned = if bundle_dir.is_none()
+        && sqlite_db.is_none()
+        && jsonl.is_none()
+        && archive.is_none()
+    {
+        std::env::current_dir().ok()
+    } else {
+        bundle_dir.map(Path::to_path_buf)
+    };
+    let eff_bundle_dir = eff_bundle_dir_owned.as_deref();
+
+    let sources_opt = if eff_bundle_dir.is_some() || sqlite_db.is_some() || jsonl.is_some() {
+        TraceDataSources::resolve(eff_bundle_dir, sqlite_db, jsonl).ok()
+    } else {
+        None
+    };
+
+    let selector_owned = task
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let explicit_arch_owned = archive.map(Path::to_path_buf);
+    let dir_for_resolve = eff_bundle_dir.map(Path::to_path_buf);
     let check_owned = check_cmd.to_string();
-    let task_owned = task.map(str::to_owned);
 
     let payload = run_on_lab_runtime(async move {
-        let mut turns: Vec<ActorTurnStreamRecord> = Vec::new();
+        let mut attempts: std::collections::BTreeMap<String, ObservedBisectAttempt> =
+            std::collections::BTreeMap::new();
+        let mut open_deck: Option<GymTraceDeck> = None;
+
         if let Some(ref src) = sources_opt {
             if let Some(ref db_p) = src.sqlite_db {
                 let deck = GymTraceDeck::open(None, Some(db_p)).await?;
-                let ep_id = if let Some(ref t) = task_owned {
-                    if let Some(pool) = deck.sqlite_pool() {
-                        sqlx::query(
-                            "SELECT episode_id FROM exo_episodes WHERE episode_id = ?1 OR task_id = ?1 LIMIT 1",
-                        )
-                        .bind(t)
-                        .fetch_optional(pool)
-                        .await?
-                        .map_or_else(|| t.clone(), |r| r.get::<String, _>(0))
-                    } else {
-                        t.clone()
+                if let Some(pool) = deck.sqlite_pool() {
+                    let ep_rows = sqlx::query(
+                        "SELECT episode_id, task_id FROM exo_episodes ORDER BY rowid ASC",
+                    )
+                    .fetch_all(pool)
+                    .await?;
+                    for row in ep_rows {
+                        let ep_id: String = row.get(0);
+                        let tid: String = row.get(1);
+                        let trimmed_ep = ep_id.trim();
+                        if trimmed_ep.is_empty() {
+                            continue;
+                        }
+                        let entry = attempts.entry(trimmed_ep.to_string()).or_insert_with(|| {
+                            ObservedBisectAttempt {
+                                attempt_id: trimmed_ep.to_string(),
+                                ..ObservedBisectAttempt::default()
+                            }
+                        });
+                        entry.has_sqlite = true;
+                        let trimmed_tid = tid.trim();
+                        if !trimmed_tid.is_empty() {
+                            entry.task_id = Some(trimmed_tid.to_string());
+                        }
                     }
-                } else if let Some(pool) = deck.sqlite_pool() {
-                    sqlx::query("SELECT episode_id FROM exo_turns ORDER BY rowid ASC LIMIT 1")
-                        .fetch_optional(pool)
-                        .await?
-                        .map_or_else(String::new, |r| r.get::<String, _>(0))
-                } else {
-                    String::new()
-                };
-                if !ep_id.is_empty() {
-                    turns = deck.load_episode_turns(&ep_id).await?;
-                }
-            }
-            if turns.is_empty() {
-                for jl in &src.jsonl_files {
-                    if let Ok(loaded) = load_turn_records_from_jsonl_file(jl, task_owned.as_deref())
-                    {
-                        if !loaded.is_empty() {
-                            turns = loaded;
-                            break;
+
+                    let turn_ep_rows = sqlx::query(
+                        "SELECT DISTINCT episode_id FROM exo_turns ORDER BY episode_id ASC",
+                    )
+                    .fetch_all(pool)
+                    .await?;
+                    for row in turn_ep_rows {
+                        let ep_id: String = row.get(0);
+                        let trimmed_ep = ep_id.trim();
+                        if trimmed_ep.is_empty() {
+                            continue;
+                        }
+                        let entry = attempts.entry(trimmed_ep.to_string()).or_insert_with(|| {
+                            ObservedBisectAttempt {
+                                attempt_id: trimmed_ep.to_string(),
+                                ..ObservedBisectAttempt::default()
+                            }
+                        });
+                        entry.has_sqlite = true;
+                        if entry.task_id.is_none() {
+                            entry.task_id = infer_task_id_from_attempt_id(trimmed_ep);
                         }
                     }
                 }
+                open_deck = Some(deck);
+            }
+
+            if !src.jsonl_files.is_empty() {
+                collect_jsonl_bisect_attempts(&src.jsonl_files, &mut attempts)
+                    .map_err(anyhow::Error::new)?;
             }
         }
+
+        let selected_attempt = select_unique_bisect_attempt(
+            &attempts,
+            selector_owned.as_deref(),
+            explicit_arch_owned.as_deref(),
+        )
+        .map_err(anyhow::Error::new)?;
+
+        let attempts_for_same_task = selected_attempt
+            .as_ref()
+            .and_then(ObservedBisectAttempt::effective_task_id)
+            .map_or(0, |tid| {
+                attempts
+                    .values()
+                    .filter(|a| a.attempt_id == tid || a.matches_task_selector(&tid))
+                    .count()
+            });
+
+        let archive_path = resolve_replay_archive_path_for_attempt(
+            explicit_arch_owned.as_deref(),
+            dir_for_resolve.as_deref(),
+            selector_owned.as_deref(),
+            selected_attempt.as_ref(),
+            attempts.len(),
+            attempts_for_same_task,
+        )
+        .map_err(anyhow::Error::new)?;
+
+        let mut turns: Vec<ActorTurnStreamRecord> = Vec::new();
+        if let Some(ref att) = selected_attempt {
+            if att.has_sqlite {
+                if let Some(ref deck) = open_deck {
+                    turns = deck.load_episode_turns(&att.attempt_id).await?;
+                }
+            }
+            if turns.is_empty() && !att.packet_turns.is_empty() {
+                turns = att.packet_turns.clone();
+            }
+            if turns.is_empty() && !att.stream_turns.is_empty() {
+                turns = att.stream_turns.clone();
+            }
+        }
+
+        let scratch = tempfile::tempdir()?;
+        let offline_ws = scratch.path().join("replay_ws");
+        restore_jj_replay_archive(&archive_path, &offline_ws)?;
 
         let milestones = if turns.is_empty() {
             fallback_milestones_from_jj_op_log(&offline_ws)
@@ -715,8 +1300,11 @@ fn run_trace_bisect_subcommand(
             total_rows: 1,
         })
     })
-    .map_err(|e| TraceCliError::BisectFailed {
-        detail: format!("{e:#}"),
+    .map_err(|err| match err.downcast::<TraceCliError>() {
+        Ok(typed) => typed,
+        Err(other) => TraceCliError::BisectFailed {
+            detail: format!("{other:#}"),
+        },
     })?;
 
     Ok(render_compact_markdown_table(&payload, 7))

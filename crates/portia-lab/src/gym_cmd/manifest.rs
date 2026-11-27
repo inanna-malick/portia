@@ -146,13 +146,11 @@ impl DeepSweTaskSpec {
     /// after episode finalization (omitting `user_prompt` and agent turn parameters).
     #[must_use]
     pub fn held_out_verifier_spec(&self) -> HeldOutVerifierSpec {
-        let prefix = format!("portia-deepswe-verifier:{}-", self.task_id);
         let tests_dir_sha16 = self
             .verifier_image
             .as_deref()
-            .and_then(|img| img.strip_prefix(&prefix))
-            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(str::to_owned);
+            .and_then(|img| parse_synthesized_verifier_image_digests(&self.task_id, img))
+            .map(|(tests_sha16, _base_sha16)| tests_sha16);
         HeldOutVerifierSpec {
             task_id: self.task_id.clone(),
             base_task_image: self.task_image.clone(),
@@ -228,50 +226,78 @@ impl DeepSweTaskManifest {
         self.select_tasks_with_vault_guard(suite, false)
     }
 
-    /// Filter tasks according to `suite`, enforcing `--unseal-blind-83` on `Blind-83` requests
-    /// and failing closed on empty selection.
+    /// Filter tasks according to `suite`, enforcing `--unseal-blind-83` on `Blind-83` requests,
+    /// requiring full canonical task-ID completeness on named suites (`Canary-5`, `Dev-30`,
+    /// `Blind-83`, `LeaveRepoOutFold`), and failing closed on empty selection.
     pub fn select_tasks_with_vault_guard(
         &self,
         suite: &GymSuiteFilter,
         unseal_blind_83: bool,
     ) -> Result<Vec<DeepSweTaskSpec>, GymManifestError> {
         let vault = canonical_deepswe_113_vault();
-        let selected: Vec<DeepSweTaskSpec> = match suite {
-            GymSuiteFilter::Canary5 => canary_5_task_ids()
-                .iter()
-                .filter_map(|&cid| self.tasks.iter().find(|t| t.task_id == cid).cloned())
-                .collect(),
-            GymSuiteFilter::Dev30 => self
-                .tasks
-                .iter()
-                .filter(|t| vault.dev_task_ids.contains(&t.task_id))
-                .cloned()
-                .collect(),
+        let expected_suite_ids: Option<Vec<String>> = match suite {
+            GymSuiteFilter::Canary5 => Some(
+                canary_5_task_ids()
+                    .iter()
+                    .map(|&id| id.to_owned())
+                    .collect(),
+            ),
+            GymSuiteFilter::Dev30 => Some(vault.dev_task_ids.clone()),
             GymSuiteFilter::Blind83 => {
                 vault.check_blind_vault_guard("blind83", true, unseal_blind_83)?;
-                self.tasks
-                    .iter()
-                    .filter(|t| vault.blind_vault_task_ids.contains(&t.task_id))
-                    .cloned()
-                    .collect()
+                Some(vault.blind_vault_task_ids.clone())
             }
             GymSuiteFilter::LeaveRepoOutFold(fold_idx) => {
                 let (_, val_ids) = vault.leave_repo_out_split(usize::from(*fold_idx));
-                self.tasks
-                    .iter()
-                    .filter(|t| val_ids.contains(&t.task_id))
-                    .cloned()
-                    .collect()
+                Some(val_ids)
             }
             GymSuiteFilter::SingleTask(target) => {
                 vault.check_blind_vault_guard(target, false, unseal_blind_83)?;
-                self.tasks
-                    .iter()
-                    .filter(|t| &t.task_id == target)
-                    .cloned()
-                    .collect()
+                None
             }
         };
+
+        if let Some(expected_ids) = expected_suite_ids {
+            let mut selected = Vec::with_capacity(expected_ids.len());
+            let mut missing_ids = Vec::new();
+            for exp_id in &expected_ids {
+                if let Some(spec) = self.tasks.iter().find(|t| &t.task_id == exp_id) {
+                    selected.push(spec.clone());
+                } else {
+                    missing_ids.push(exp_id.clone());
+                }
+            }
+            if selected.is_empty() {
+                return Err(GymManifestError::EmptySuiteSelection {
+                    filter: suite.label(),
+                });
+            }
+            if let Some(first_missing) = missing_ids.first() {
+                return Err(GymManifestError::InvalidTaskContract {
+                    task_id: first_missing.clone(),
+                    detail: format!(
+                        "named suite {:?} requires all {} canonical tasks, but manifest only contains {}/{} (missing {} task(s), first missing: {:?}; pass `--suite <TASK_ID>` for single-task execution)",
+                        suite.label(),
+                        expected_ids.len(),
+                        selected.len(),
+                        expected_ids.len(),
+                        missing_ids.len(),
+                        first_missing
+                    ),
+                });
+            }
+            return Ok(selected);
+        }
+
+        let GymSuiteFilter::SingleTask(target) = suite else {
+            unreachable!("all named suite variants handled above");
+        };
+        let selected: Vec<DeepSweTaskSpec> = self
+            .tasks
+            .iter()
+            .filter(|t| &t.task_id == target)
+            .cloned()
+            .collect();
 
         if selected.is_empty() {
             return Err(GymManifestError::EmptySuiteSelection {
@@ -428,6 +454,78 @@ pub fn compute_tests_dir_sha16(tests_dir: &Path) -> Result<String, GymManifestEr
     Ok(hex_full[..16].to_string())
 }
 
+/// Compute a deterministic 16-hex-char digest over `base_task_image` so synthesized verifier
+/// image cache tags never collide when the underlying task image changes.
+#[must_use]
+pub fn compute_base_image_sha16(base_task_image: &str) -> String {
+    let hex_full = hex::encode(Sha256::digest(base_task_image.trim().as_bytes()));
+    hex_full[..16].to_string()
+}
+
+/// Sanitize `task_id` into a Docker-tag-safe slug (`<= 80` ASCII `[A-Za-z0-9_.-]` chars) so
+/// `portia-deepswe-verifier:<slug>-<tests_sha16>-<base_sha16>` always stays `<= 128` chars.
+#[must_use]
+pub fn sanitize_verifier_tag_task_slug(task_id: &str) -> String {
+    let mut slug: String = task_id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(80)
+        .collect();
+    while slug.starts_with(['-', '.']) {
+        slug.remove(0);
+    }
+    if slug.is_empty() {
+        "task".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Build the canonical cached verifier image tag binding `(task_id, tests_dir_sha16, base_task_image)`.
+#[must_use]
+pub fn format_cached_verifier_image_tag(
+    task_id: &str,
+    base_task_image: &str,
+    tests_dir_sha16: &str,
+) -> String {
+    let slug = sanitize_verifier_tag_task_slug(task_id);
+    let base_sha16 = compute_base_image_sha16(base_task_image);
+    format!("portia-deepswe-verifier:{slug}-{tests_dir_sha16}-{base_sha16}")
+}
+
+/// Extract `(tests_dir_sha16, optional_base_image_sha16)` from a synthesized
+/// `portia-deepswe-verifier:<slug>-<tests_sha16>[-<base_sha16>]` image tag.
+#[must_use]
+pub fn parse_synthesized_verifier_image_digests(
+    task_id: &str,
+    verifier_image: &str,
+) -> Option<(String, Option<String>)> {
+    let trimmed = verifier_image.trim();
+    let slug = sanitize_verifier_tag_task_slug(task_id);
+    let rest = trimmed
+        .strip_prefix(&format!("portia-deepswe-verifier:{}-", task_id.trim()))
+        .or_else(|| trimmed.strip_prefix(&format!("portia-deepswe-verifier:{slug}-")))?;
+    let is_hex16 = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_hex16(rest) {
+        return Some((rest.to_ascii_lowercase(), None));
+    }
+    let (tests_part, base_part) = rest.split_once('-')?;
+    if is_hex16(tests_part) && is_hex16(base_part) {
+        return Some((
+            tests_part.to_ascii_lowercase(),
+            Some(base_part.to_ascii_lowercase()),
+        ));
+    }
+    None
+}
+
 /// Compute the canonical SHA-256 of sorted `dev_task_ids` (`"\n".join(sorted(ids))`).
 #[must_use]
 pub fn compute_dev_split_sha256(dev_task_ids: &[String]) -> String {
@@ -437,12 +535,23 @@ pub fn compute_dev_split_sha256(dev_task_ids: &[String]) -> String {
     hex::encode(Sha256::digest(joined.as_bytes()))
 }
 
-/// Import a `DeepSWE v1.1` checkout directory (either a 30-task `Dev-30` checkout or a full
-/// 113-task `Dev-30 ⊥ Blind-83` checkout verified against [`canonical_deepswe_113_vault`])
-/// into a validated [`DeepSweTaskManifest`].
+/// Import a `DeepSWE v1.1` checkout directory into a validated [`DeepSweTaskManifest`] with the
+/// `Blind-83` holdout vault sealed by default (`unseal_blind_83 == false`), ensuring routine
+/// `Dev-30` / `Canary-5` imports never open, read, hash, or emit sealed `Blind-83` tasks.
 pub fn import_deepswe_manifest(
     deepswe_root: &Path,
     split_json: Option<&Path>,
+) -> Result<DeepSweTaskManifest, GymManifestError> {
+    import_deepswe_manifest_with_vault_guard(deepswe_root, split_json, false)
+}
+
+/// Import a `DeepSWE v1.1` checkout directory into a validated [`DeepSweTaskManifest`],
+/// skipping sealed `Blind-83` task directories before opening `task.toml`, `instruction.md`,
+/// or `tests/` unless `unseal_blind_83` is explicitly `true`.
+pub fn import_deepswe_manifest_with_vault_guard(
+    deepswe_root: &Path,
+    split_json: Option<&Path>,
+    unseal_blind_83: bool,
 ) -> Result<DeepSweTaskManifest, GymManifestError> {
     let vault = canonical_deepswe_113_vault();
     let fallback_tasks_dir = if deepswe_root.join("tasks").is_dir() {
@@ -496,12 +605,15 @@ pub fn import_deepswe_manifest(
                             .to_string(),
                     });
                 }
-                ids.push(bid);
+                if unseal_blind_83 {
+                    ids.push(bid);
+                }
             }
-        } else if vault
-            .blind_vault_task_ids
-            .iter()
-            .all(|bid| fallback_tasks_dir.join(bid).join("task.toml").is_file())
+        } else if unseal_blind_83
+            && vault
+                .blind_vault_task_ids
+                .iter()
+                .all(|bid| fallback_tasks_dir.join(bid).join("task.toml").is_file())
         {
             ids.extend(vault.blind_vault_task_ids.iter().cloned());
         }
@@ -523,10 +635,11 @@ pub fn import_deepswe_manifest(
         }
         let digest = compute_dev_split_sha256(&vault.dev_task_ids);
         let mut ids = vault.dev_task_ids.clone();
-        if vault
-            .blind_vault_task_ids
-            .iter()
-            .all(|bid| fallback_tasks_dir.join(bid).join("task.toml").is_file())
+        if unseal_blind_83
+            && vault
+                .blind_vault_task_ids
+                .iter()
+                .all(|bid| fallback_tasks_dir.join(bid).join("task.toml").is_file())
         {
             ids.extend(vault.blind_vault_task_ids.iter().cloned());
         }
@@ -538,6 +651,9 @@ pub fn import_deepswe_manifest(
 
     let mut tasks = Vec::with_capacity(sorted_ids.len());
     for task_id in sorted_ids {
+        // Gate `Blind-83` custody BEFORE resolving, opening, reading, or hashing any task files!
+        vault.check_blind_vault_guard(&task_id, false, unseal_blind_83)?;
+
         let tests_dir = resolve_deepswe_task_tests_dir(deepswe_root, &task_id)
             .unwrap_or_else(|| fallback_tasks_dir.join(&task_id).join("tests"));
         let task_dir = tests_dir
@@ -632,7 +748,11 @@ pub fn import_deepswe_manifest(
         }
 
         let sha16 = compute_tests_dir_sha16(&tests_dir)?;
-        let verifier_image = Some(format!("portia-deepswe-verifier:{task_id}-{sha16}"));
+        let verifier_image = Some(format_cached_verifier_image_tag(
+            &task_id,
+            &task_image,
+            &sha16,
+        ));
 
         let agent_timeout_secs = parsed_toml
             .agent
