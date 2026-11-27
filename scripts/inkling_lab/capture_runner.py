@@ -1,6 +1,6 @@
 """Ticket-1 (`CaptureSpec`, `D2`) declarative `0`-hook rollout & `48`-visit forward harvester.
 
-Consumes Rust `CaptureSpecManifest` JSON (`crates/portia-core/src/exo/lab_bridge.rs`):
+Consumes Rust `CaptureSpecManifest` JSON (`crates/foundation/portia-core/src/exo/lab_bridge.rs`):
 1. Runs free autoregressive rollout with **strictly `0` PyTorch forward hooks attached**.
 2. Detects all `5` biological hinges (`turn_open_think`, `cot_mid_realization`, `cot_end_handoff`,
    `code_fence_hinge`, `post_probe_digest`) + explicit `anchor_token_offsets` and semantic token spans.

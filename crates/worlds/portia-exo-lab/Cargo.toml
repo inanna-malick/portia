@@ -1,0 +1,39 @@
+[package]
+name = "portia-exo-lab"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+futures.workspace = true
+hex.workspace = true
+jj-lib.workspace = true
+lark-bpe-proptest.workspace = true
+portia-arch.workspace = true
+portia-compiler.workspace = true
+portia-core.workspace = true
+portia-exo.workspace = true
+portia-runtime.workspace = true
+reqwest.workspace = true
+scopeguard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shell-words = "1.1"
+sqlx.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+tokio.workspace = true
+toml.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+half.workspace = true
+portia-lab.workspace = true
+proptest.workspace = true
+safetensors.workspace = true
+tar.workspace = true

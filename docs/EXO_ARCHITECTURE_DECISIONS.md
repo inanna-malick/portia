@@ -1,6 +1,6 @@
 # Exo Architecture Decision Record (`ADR-01` .. `ADR-15`)
 
-This document records the canonical architectural decisions and typed rail couplers governing `Exo` (`crates/portia-core`, `crates/portia-compiler`, `crates/safetensors-surgeon`, `crates/portia-runtime`, `crates/portia-exo`, `crates/portia-lab`, and `scripts/inkling_worker/`) in the Portia workspace.
+This document records the canonical architectural decisions and typed rail couplers governing `Exo` (`crates/foundation/portia-core`, `crates/compiler/portia-compiler`, `crates/foundation/safetensors-surgeon`, `crates/runtime/portia-runtime`, `crates/cartridges/portia-exo`, `crates/worlds/portia-lab`, and `scripts/inkling_worker/`) in the Portia workspace.
 
 All station implementations (`U1` Compiler/Surgeon, `U2` ISA/Coalgebra/DOM, `U3` Recursive `jj` `ActorScheduler`/Sandbox/Gym, `U4` Python `48`-Visit Worker/`Visit-41` QR Deflator/`4`-Tok KV Splice/`Coda-Lens`) must preserve these invariants. If an implementation uncovers a physical or type-level friction against any coupler below, escalate to update the shared `@scaffold` types and this record rather than introducing local adapter shims.
 
@@ -98,7 +98,7 @@ Every subsystem separates **pure mathematical/domain equations** (`0` I/O, `0` `
 - **Decision:** `pub trait ExoToolSpec: Sized` in `portia-exo::schema` binds `const CHANNEL: ExoChannel`, `const DESCRIPTION: &'static str`, `fn args_schema() -> SchemaNode`, and `fn decode_strict(&Map<String, Value>)` across all `13` `ExoChannel` request structs, generating Byte-0 `EXO_TOOL_DECLARE_XML` / `EXO_TOOL_DECLARE_JSON`, Held-Karp $2^N$ `.lark` grammars, and `proptest` generators from one single source of truth.
 
 ### ADR-14: Compiler-Enforced Lint Rails on `portia-exo` (`#![forbid(unsafe_code)]`, `deny(unwrap_used)`, `deny(wildcard_enum_match_arm)`)
-- **Decision:** `crates/portia-exo/src/lib.rs` enforces `#![forbid(unsafe_code)]`, `#![deny(clippy::wildcard_enum_match_arm)]`, and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` so enum widenings illuminate every call site at compile time with zero catch-all `_ =>` arms.
+- **Decision:** `crates/cartridges/portia-exo/src/lib.rs` enforces `#![forbid(unsafe_code)]`, `#![deny(clippy::wildcard_enum_match_arm)]`, and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` so enum widenings illuminate every call site at compile time with zero catch-all `_ =>` arms.
 
 ### ADR-15: Shared Adversarial `proptest_support` Leaf Generators
 - **Decision:** `portia-core` and `portia-exo` expose compositional adversarial `proptest` generators (`arb_actor_id`, `arb_workspace_rel_path`, `arb_loop_site_coord`, `arb_hostile_tml_string` containing escaped quotes and literal `<|end_message|>` / `<|unused_200054|>` substrings) under `#[cfg(any(test, feature = "proptest-support"))]`.

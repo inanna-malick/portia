@@ -1,0 +1,80 @@
+[package]
+name = "portia-compiler"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+authors.workspace = true
+description = "Portia Pointer-ISA & Subspace Weight Compiler (faer SIMD/Rayon + Clarabel + GQA ASID + AlphaEdit+ + Concolic MAP-Elites)"
+
+[dependencies]
+portia-compiler-inkling.workspace = true
+portia-numerics.workspace = true
+
+portia-arch.workspace = true
+portia-tensor-vm.workspace = true
+portia-core.workspace = true
+safetensors-surgeon.workspace = true
+anyhow.workspace = true
+clarabel.workspace = true
+faer.workspace = true
+half.workspace = true
+memmap2.workspace = true
+rayon = "1.12"
+recursion.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[[test]]
+name = "wsm_carrier_and_bf16_zero_suite"
+path = "tests/category/wsm_carrier_and_bf16_zero_suite.rs"
+
+[[test]]
+name = "wsm_controls_and_sibling_cov_suite"
+path = "tests/category/wsm_controls_and_sibling_cov_suite.rs"
+
+[[test]]
+name = "wsm_e2e_category_compile_and_export_suite"
+path = "tests/category/wsm_e2e_category_compile_and_export_suite.rs"
+
+[[test]]
+name = "wsm_lowered_plan_and_guards_suite"
+path = "tests/category/wsm_lowered_plan_and_guards_suite.rs"
+
+[[test]]
+name = "activation_sidecar_suite"
+path = "tests/checkpoint/activation_sidecar_suite.rs"
+
+[[test]]
+name = "model_identity_suite"
+path = "tests/checkpoint/model_identity_suite.rs"
+
+[[test]]
+name = "qwen35_safetensors_e2e_suite"
+path = "tests/checkpoint/qwen35_safetensors_e2e_suite.rs"
+
+[[test]]
+name = "pointer_isa_invariants_suite"
+path = "tests/invariants/pointer_isa_invariants_suite.rs"
+
+[[test]]
+name = "scale_aware_diode_suite"
+path = "tests/invariants/scale_aware_diode_suite.rs"
+
+[[test]]
+name = "sparse_conic_bisimulation_suite"
+path = "tests/invariants/sparse_conic_bisimulation_suite.rs"
+
+[[test]]
+name = "strict_cursors_and_native_replace_suite"
+path = "tests/invariants/strict_cursors_and_native_replace_suite.rs"
+
+[[test]]
+name = "type_witness_and_acceptance_suite"
+path = "tests/invariants/type_witness_and_acceptance_suite.rs"

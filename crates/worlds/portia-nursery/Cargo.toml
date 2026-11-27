@@ -1,0 +1,26 @@
+[package]
+name = "portia-nursery"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+portia-worlds-extra.workspace = true
+portia-runtime.workspace = true
+portia-core.workspace = true
+portia-compiler.workspace = true
+portia-sql = { workspace = true, features = ["default"] }
+anyhow.workspace = true
+futures.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+recursion.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+lark-bpe-proptest.workspace = true

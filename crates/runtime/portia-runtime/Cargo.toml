@@ -1,0 +1,31 @@
+[package]
+name = "portia-runtime"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+authors.workspace = true
+description = "Resumable EpisodeMachine turn-sequence coroutine and dumb-tensor JSON-stdio worker client for Portia."
+
+[dependencies]
+portia-arch.workspace = true
+backon.workspace = true
+bytes.workspace = true
+futures.workspace = true
+hex.workspace = true
+nix.workspace = true
+portia-core.workspace = true
+reqwest.workspace = true
+safetensors.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+portia-core = { workspace = true, features = ["proptest-support"] }
+proptest.workspace = true
+tempfile.workspace = true

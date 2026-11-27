@@ -1,0 +1,41 @@
+[package]
+name = "portia-sql"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[features]
+default = ["compiler-bridge"]
+compiler-bridge = ["dep:portia-compiler"]
+
+[[test]]
+name = "v2_pointer_asid_suite"
+required-features = ["compiler-bridge"]
+
+[dependencies]
+portia-sql-types.workspace = true
+portia-core.workspace = true
+portia-compiler = { workspace = true, optional = true }
+portia-runtime.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+clap.workspace = true
+futures.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+libsqlite3-sys.workspace = true
+sea-schema.workspace = true
+tempfile.workspace = true
+url = "2.5"
+percent-encoding = "2.3"
+sqlparser.workspace = true
+proptest.workspace = true
+recursion.workspace = true
+
+[dev-dependencies]
+half.workspace = true
+safetensors.workspace = true
+lark-bpe-proptest.workspace = true

@@ -4137,8 +4137,8 @@ dependencies = [
  "portia-exo-lab",
  "portia-nursery",
  "portia-runtime",
- "portia-rust-ast",
  "portia-sql",
+ "portia-worlds-extra",
  "portia-wsm",
  "proptest",
  "reqwest",
@@ -4226,13 +4226,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
-]
-
-[[package]]
-name = "portia-rust-ast"
-version = "0.1.0"
-dependencies = [
- "portia-worlds-extra",
 ]
 
 [[package]]

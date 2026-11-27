@@ -1,0 +1,33 @@
+[package]
+name = "portia-exo"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+authors.workspace = true
+description = "Exo coding VM: recursion::MappableFrame tool schemas, prompt-free ExoModeAutomaton coalgebra, RoseTree Context DOM & fold lenses, actor scheduling, and a portia-sandbox adapter."
+
+[features]
+default = []
+proptest-support = ["dep:proptest", "portia-core/proptest-support"]
+
+[dependencies]
+portia-arch.workspace = true
+portia-sandbox.workspace = true
+hex.workspace = true
+portia-core.workspace = true
+portia-runtime.workspace = true
+proptest = { workspace = true, optional = true }
+recursion.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+lark-bpe-proptest.workspace = true
+portia-core = { workspace = true, features = ["proptest-support"] }
+proptest.workspace = true
