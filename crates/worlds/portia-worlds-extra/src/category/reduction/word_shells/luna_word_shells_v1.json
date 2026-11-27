@@ -1,0 +1,4207 @@
+{
+  "schema_version": "portia-luna-word-shells-v1",
+  "generator_model": "gpt-6-luna",
+  "total_shells": 300,
+  "shells": [
+    {
+      "shell_id": "ws_fit_000",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add",
+      "has_distractor": true,
+      "noun_triple": [
+        "hampers",
+        "prisms",
+        "calipers"
+      ],
+      "template": "Restoration note: {A} hampers hold {B} prisms each, with {C} loose prisms stored outside the hampers. The side shelf holds {U} calipers, logged separately and unrelated to the prism tally. What is the exact total count of prisms?"
+    },
+    {
+      "shell_id": "ws_fit_001",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "hods",
+        "beakers",
+        "rasps"
+      ],
+      "template": "Quick check for the lab chat: Across {A} hods, each holds {B} beakers; {C} more beakers sit loose outside the hods. What is the exact total count of beakers?"
+    },
+    {
+      "shell_id": "ws_fit_002",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "skips",
+        "pistils",
+        "spatulas"
+      ],
+      "template": "Stock tally: {A} skips, each packed with {B} pistils; {C} pistils remain loose outside the skips. What is the exact total count of pistils?"
+    },
+    {
+      "shell_id": "ws_fit_003",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "crates",
+        "planchets",
+        "rifflers"
+      ],
+      "template": "Bench log: {A} crates contain {B} planchets each; {C} planchets are recorded loose outside the crates. What is the exact resulting count of planchets?"
+    },
+    {
+      "shell_id": "ws_fit_004",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "satchels",
+        "cabrioles",
+        "trowels"
+      ],
+      "template": "A storeroom has {A} satchels, with {B} cabrioles in each satchel. Outside the satchels are {C} loose cabrioles. What is the exact total number of cabrioles?"
+    },
+    {
+      "shell_id": "ws_fit_005",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "rundlets",
+        "rivets",
+        "scrapers"
+      ],
+      "template": "Quick check: {A} rundlets have {B} rivets each, plus {C} loose rivets outside the rundlets. What’s the exact total count of rivets?"
+    },
+    {
+      "shell_id": "ws_fit_006",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "bins",
+        "cameos",
+        "awls"
+      ],
+      "template": "Inventory tally: {A} bins, with {B} cameos in each bin; {C} cameos are loose outside the bins. What is the exact total count of cameos?"
+    },
+    {
+      "shell_id": "ws_fit_007",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "creels",
+        "bobbins",
+        "plumbbobs"
+      ],
+      "template": "Workshop entry: {A} creels hold {B} bobbins each; {C} bobbins are set aside loose outside the creels. What is the exact resulting count of bobbins?"
+    },
+    {
+      "shell_id": "ws_fit_008",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "caddies",
+        "retorts",
+        "gimlets"
+      ],
+      "template": "{A} caddies each hold {B} retorts. With {C} additional retorts outside the caddies, what is the exact total count of retorts?"
+    },
+    {
+      "shell_id": "ws_fit_009",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "corfs",
+        "cuttlebones",
+        "spiritlevels"
+      ],
+      "template": "Quick update for the workshop chat: Across {A} corfs, each holds {B} cuttlebones; {C} more cuttlebones sit loose outside the corfs. What is the exact total count of cuttlebones?"
+    },
+    {
+      "shell_id": "ws_fit_010",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "trays",
+        "crucibles",
+        "burnishers"
+      ],
+      "template": "Stock ledger: {A} trays; {B} crucibles per tray; {C} crucibles loose outside the trays. What is the exact total count of crucibles?"
+    },
+    {
+      "shell_id": "ws_fit_011",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "troughs",
+        "ampoules",
+        "loupes"
+      ],
+      "template": "Bench record: {A} troughs hold {B} ampoules each, with {C} ampoules logged loose outside the troughs. What is the exact resulting count of ampoules?"
+    },
+    {
+      "shell_id": "ws_fit_012",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "kilderkins",
+        "shuttlecocks",
+        "mandrels"
+      ],
+      "template": "A sports depot has {A} kilderkins, with {B} shuttlecocks in each kilderkin. Outside the kilderkins are {C} loose shuttlecocks. What is the exact total number of shuttlecocks?"
+    },
+    {
+      "shell_id": "ws_fit_013",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add",
+      "has_distractor": true,
+      "noun_triple": [
+        "caissons",
+        "medallions",
+        "tweezers"
+      ],
+      "template": "Workshop account: {A} caissons hold {B} medallions each, with {C} loose medallions stored outside the caissons. A separate side-shelf log lists {U} tweezers, unrelated to the medallion count. What is the exact total count of medallions?"
+    },
+    {
+      "shell_id": "ws_fit_014",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add",
+      "has_distractor": true,
+      "noun_triple": [
+        "coffers",
+        "grommets",
+        "swages"
+      ],
+      "template": "El informe del taller detalla {A} cofres con {B} ojales por cofre y {C} ojales sueltos fuera de los cofres. En la repisa lateral, el registro anota {U} matrices de estampación, inventariadas aparte y sin relación con los ojales. ¿Cuál es el total exacto de ojales?"
+    },
+    {
+      "shell_id": "ws_fit_015",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "carboys",
+        "tesserae",
+        "forceps"
+      ],
+      "template": "En el chat: hay {A} garrafones; cada garrafón contiene {B} teselas y quedan {C} teselas sueltas fuera. ¿Cuántas teselas hay en total?"
+    },
+    {
+      "shell_id": "ws_fit_016",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "trugs",
+        "spindles",
+        "collets"
+      ],
+      "template": "Inventario: {A} cestas de horticultura, con {B} husillos en cada cesta y {C} husillos sueltos fuera. ¿Cuál es el total de husillos?"
+    },
+    {
+      "shell_id": "ws_fit_017",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "chests",
+        "pipettes",
+        "scalpels"
+      ],
+      "template": "Nota de taller: {A} arcones guardan {B} pipetas cada arcón; quedan {C} pipetas sueltas fuera. ¿Cuál es el recuento total de pipetas?"
+    },
+    {
+      "shell_id": "ws_fit_018",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "caskets",
+        "wafers",
+        "arbors"
+      ],
+      "template": "Problema: {A} cofres contienen {B} obleas cada cofre y hay {C} obleas sueltas fuera de los cofres. ¿Cuántas obleas hay en total?"
+    },
+    {
+      "shell_id": "ws_fit_019",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add",
+      "has_distractor": true,
+      "noun_triple": [
+        "firkins",
+        "ingots",
+        "lancets"
+      ],
+      "template": "Les registres de l’atelier décrivent {A} petits tonneaux. Chaque tonneau contient {B} lingots, et {C} lingots supplémentaires restent hors des tonneaux. La note de l’archiviste signale aussi {U} lancettes anciennes, rangées sur l’étagère latérale et consignées séparément; ces lancettes n’affectent pas le total des lingots. Quel est le nombre total de lingots ?"
+    },
+    {
+      "shell_id": "ws_fit_020",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "hoppers",
+        "cabochons",
+        "chuckkeys"
+      ],
+      "template": "Salut, tu peux me dire le total exact de cabochons ? Les {A} trémies contiennent {B} cabochons dans chaque trémie, et {C} cabochons sont posés hors des trémies. Quel est le nombre total exact de cabochons ?"
+    },
+    {
+      "shell_id": "ws_fit_021",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "panniers",
+        "toggles",
+        "gaskets"
+      ],
+      "template": "Stock : {A} paniers, avec {B} interrupteurs à bascule dans chaque panier; {C} interrupteurs à bascule en vrac hors des paniers. Quel est le nombre total d’interrupteurs à bascule ?"
+    },
+    {
+      "shell_id": "ws_fit_022",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "cassettas",
+        "intaglios",
+        "reamers"
+      ],
+      "template": "La fiche d’atelier note {A} cassettes, avec {B} intailles dans chaque cassette, puis {C} intailles hors des cassettes. Quel est le nombre total d’intailles ?"
+    },
+    {
+      "shell_id": "ws_fit_023",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add",
+      "has_distractor": true,
+      "noun_triple": [
+        "puncheons",
+        "ferrules",
+        "stoppers"
+      ],
+      "template": "Im Werkstattbericht stehen {A} Fässer mit {B} Zwingen je Fass sowie {C} lose Zwingen außerhalb der Fässer. Auf dem Seitenregal sind {U} Stopfen separat erfasst; sie spielen für die Zwingenmenge keine Rolle. Wie viele Zwingen sind insgesamt erfasst?"
+    },
+    {
+      "shell_id": "ws_fit_024",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "vats",
+        "alembics",
+        "broaches"
+      ],
+      "template": "In {A} Bottichen liegen je Bottich {B} Alembiken; außerhalb der Bottiche liegen {C} Alembiken. Wie viele Alembiken sind es insgesamt?"
+    },
+    {
+      "shell_id": "ws_fit_025",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "hampers",
+        "ferrules",
+        "swages"
+      ],
+      "template": "Kurze Nachricht: In {A} Körben liegen jeweils {B} Aderendhülsen; dazu kommen {C} lose Aderendhülsen. Wie viele Aderendhülsen sind insgesamt im Lager?"
+    },
+    {
+      "shell_id": "ws_fit_026",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "hods",
+        "alembics",
+        "forceps"
+      ],
+      "template": "Lagerliste: {A} Mörteltröge mit jeweils {B} Alembiken, dazu {C} Alembiken außerhalb der Tröge. Wie viele Alembiken umfasst der Bestand insgesamt?"
+    },
+    {
+      "shell_id": "ws_fit_027",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add",
+      "has_distractor": true,
+      "noun_triple": [
+        "skips",
+        "prisms",
+        "collets"
+      ],
+      "template": "作業記録：{A}台のスキップコンテナを確認。各コンテナに{B}個のプリズムがあり、コンテナ外に{C}個のプリズムがある。棚には無関係な予備コレットが{U}個あり、別欄に記録。プリズムの合計数はいくつ？"
+    },
+    {
+      "shell_id": "ws_fit_028",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "crates",
+        "beakers",
+        "scalpels"
+      ],
+      "template": "実験台の記録：{A}個の木箱を確認。各木箱に{B}個のビーカーを保管し、箱の外に{C}個のビーカーがある。ビーカーの合計数はいくつ？"
+    },
+    {
+      "shell_id": "ws_fit_029",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "satchels",
+        "pistils",
+        "arbors"
+      ],
+      "template": "{A}個のサッチェルバッグを調査し、各バッグに{B}個の雌しべを収めた。バッグの外に{C}個の雌しべがある。雌しべの合計数はいくつ？"
+    },
+    {
+      "shell_id": "ws_fit_030",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "rundlets",
+        "planchets",
+        "lancets"
+      ],
+      "template": "棚卸しの相談なんだけど、小樽が {A} 個あって、各樽に鋳造用円板が {B} 枚ずつ入ってる。樽の外にも鋳造用円板が {C} 枚あるよ。鋳造用円板の合計は何枚？"
+    },
+    {
+      "shell_id": "ws_fit_031",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "bins",
+        "cabrioles",
+        "chuckkeys"
+      ],
+      "template": "仓库盘点：料箱有 {A} 个，每个料箱装有 {B} 件弯腿饰件；箱外另有 {C} 件弯腿饰件。弯腿饰件总数准确是多少件？"
+    },
+    {
+      "shell_id": "ws_fit_032",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "creels",
+        "rivets",
+        "gaskets"
+      ],
+      "template": "工坊记录：绕线篮有 {A} 个，每个篮内装有 {B} 枚铆钉，篮外另放 {C} 枚铆钉。铆钉合计多少枚？"
+    },
+    {
+      "shell_id": "ws_fit_033",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add",
+      "has_distractor": true,
+      "noun_triple": [
+        "caddies",
+        "cameos",
+        "reamers"
+      ],
+      "template": "工坊整理记录：修复台旁的展品托盘有 {A} 个，每个托盘装有 {B} 件浮雕饰件；托盘外另放 {C} 件浮雕饰件。旁架另记 {U} 把铰刀，这些工具与浮雕饰件库存无关。浮雕饰件总数准确是多少件？"
+    },
+    {
+      "shell_id": "ws_fit_034",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "corfs",
+        "bobbins",
+        "stoppers"
+      ],
+      "template": "The storeroom has {A} corfs, each holding {B} bobbins. Staff remove {C} bobbins from that stock; {U} stoppers are logged on a separate shelf and do not affect the bobbin count. How many bobbins remain?"
+    },
+    {
+      "shell_id": "ws_fit_035",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "trays",
+        "retorts",
+        "broaches"
+      ],
+      "template": "A school workshop stores {B} retorts in each of {A} trays. After {C} retorts are set aside, how many retorts remain?"
+    },
+    {
+      "shell_id": "ws_fit_036",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "troughs",
+        "cuttlebones",
+        "calipers"
+      ],
+      "template": "Hey, we’ve got {A} troughs with {B} cuttlebones in each, and set aside {C} cuttlebones from that stock. How many cuttlebones are left?"
+    },
+    {
+      "shell_id": "ws_fit_037",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "kilderkins",
+        "crucibles",
+        "rasps"
+      ],
+      "template": "Stock tally: {A} kilderkins, with {B} crucibles in each; {C} crucibles transferred out. How many crucibles remain?"
+    },
+    {
+      "shell_id": "ws_fit_038",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "caissons",
+        "ampoules",
+        "spatulas"
+      ],
+      "template": "Bench record: {A} caissons, each holding {B} ampoules. Set aside {C} ampoules from the combined stock. How many ampoules remain?"
+    },
+    {
+      "shell_id": "ws_fit_039",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "coffers",
+        "shuttlecocks",
+        "rifflers"
+      ],
+      "template": "A workshop has {A} coffers with {B} shuttlecocks in each. After {C} shuttlecocks are removed, how many shuttlecocks remain?"
+    },
+    {
+      "shell_id": "ws_fit_040",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "carboys",
+        "medallions",
+        "trowels"
+      ],
+      "template": "Hey, we have {A} carboys with {B} medallions in each. We moved {C} medallions out of that stock; how many medallions are left?"
+    },
+    {
+      "shell_id": "ws_fit_041",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "trugs",
+        "grommets",
+        "scrapers"
+      ],
+      "template": "Stock tally: {A} trugs, with {B} grommets in each; {C} grommets transferred out. How many grommets remain?"
+    },
+    {
+      "shell_id": "ws_fit_042",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "chests",
+        "tesserae",
+        "awls"
+      ],
+      "template": "Bench record: {A} chests, each containing {B} tesserae. Set aside {C} tesserae from the combined stock. How many tesserae remain?"
+    },
+    {
+      "shell_id": "ws_fit_043",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "caskets",
+        "spindles",
+        "plumbbobs"
+      ],
+      "template": "A workshop has {A} caskets with {B} spindles in each. After {C} spindles are transferred out, how many spindles remain?"
+    },
+    {
+      "shell_id": "ws_fit_044",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "firkins",
+        "pipettes",
+        "gimlets"
+      ],
+      "template": "Hey, we have {A} firkins with {B} pipettes in each. We set aside {C} pipettes; how many pipettes remain?"
+    },
+    {
+      "shell_id": "ws_fit_045",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "hoppers",
+        "wafers",
+        "spiritlevels"
+      ],
+      "template": "Stockroom tally: {A} hoppers hold {B} wafers per hopper; {C} wafers are set aside. How many wafers remain?"
+    },
+    {
+      "shell_id": "ws_fit_046",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "panniers",
+        "ingots",
+        "burnishers"
+      ],
+      "template": "Bench notebook: {A} panniers contain {B} ingots per pannier; {C} ingots are transferred out. How many ingots remain?"
+    },
+    {
+      "shell_id": "ws_fit_047",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "cassettas",
+        "cabochons",
+        "loupes"
+      ],
+      "template": "Workshop note: {A} cassettas hold {B} cabochons per cassette. Spare {U} loupes sit on a side shelf and have no bearing on the cabochon tally. After {C} cabochons are set aside, how many cabochons remain?"
+    },
+    {
+      "shell_id": "ws_fit_048",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "puncheons",
+        "toggles",
+        "mandrels"
+      ],
+      "template": "En el almacén del taller, el cuaderno de mantenimiento registra {A} toneles con {B} conmutadores en cada tonel. Durante la revisión se retiraron {C} conmutadores de esas existencias. La nota lateral menciona {U} mandriles de reserva sobre el banco; ese inventario de herramientas es independiente y no afecta los conmutadores. ¿Cuántos conmutadores quedan?"
+    },
+    {
+      "shell_id": "ws_fit_049",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "vats",
+        "intaglios",
+        "tweezers"
+      ],
+      "template": "En {A} cubas hay {B} grabados calcográficos en cada cuba. Se retiran {C} grabados calcográficos del total. ¿Cuántos grabados calcográficos quedan?"
+    },
+    {
+      "shell_id": "ws_fit_050",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "hampers",
+        "toggles",
+        "rifflers"
+      ],
+      "template": "Hola, ¿me ayudas a cerrar el inventario? Hay {A} cestos con {B} conmutadores en cada cesto, y se retiraron {C} conmutadores del total. ¿Cuántos conmutadores quedan?"
+    },
+    {
+      "shell_id": "ws_fit_051",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "hods",
+        "intaglios",
+        "trowels"
+      ],
+      "template": "Registro del almacén: en cada espuerta hay {B} entalles; se apartan {C} entalles del lote de {A} espuertas. ¿Cuántos entalles quedan?"
+    },
+    {
+      "shell_id": "ws_fit_052",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "skips",
+        "ferrules",
+        "scrapers"
+      ],
+      "template": "Registro técnico: {A} contenedores con {B} casquillos por contenedor; {C} casquillos se apartan. ¿Cuántos casquillos quedan?"
+    },
+    {
+      "shell_id": "ws_fit_053",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "crates",
+        "alembics",
+        "awls"
+      ],
+      "template": "Le registre décrit {A} caisses contenant {B} alambics chacune. Du stock total, {C} alambics sont retirés. Sur l’étagère latérale, {U} alènes de réserve sont consignées; ce compte reste sans lien avec le stock d’alambics. Combien d’alambics restent dans le stock après le retrait ?"
+    },
+    {
+      "shell_id": "ws_fit_054",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "satchels",
+        "prisms",
+        "plumbbobs"
+      ],
+      "template": "Le dépôt range {A} sacoches contenant {B} prismes chacune. Le personnel retire {C} prismes du stock. Combien de prismes restent dans le stock ?"
+    },
+    {
+      "shell_id": "ws_fit_055",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "rundlets",
+        "beakers",
+        "gimlets"
+      ],
+      "template": "Salut, le labo a rangé {A} tonnelets contenant {B} béchers chacun. Le stock vient de diminuer de {C} béchers. Tu peux me dire combien de béchers restent en stock ?"
+    },
+    {
+      "shell_id": "ws_fit_056",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "bins",
+        "pistils",
+        "spiritlevels"
+      ],
+      "template": "Stock : {A} bacs, avec {B} pistils dans chaque bac. Retrait de {C} pistils du stock. Combien de pistils restent en stock ?"
+    },
+    {
+      "shell_id": "ws_fit_057",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "creels",
+        "planchets",
+        "burnishers"
+      ],
+      "template": "Werkstattnotiz: In {A} Fischkörben liegen jeweils {B} Schrötlinge. Zusätzlich stehen {U} Poliersteine auf dem Seitenregal; sie gehören nicht zum Bestand der Schrötlinge. Nach Entnahme von {C} Schrötlingen aus dem Gesamtbestand: Wie viele Schrötlinge bleiben?"
+    },
+    {
+      "shell_id": "ws_fit_058",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "caddies",
+        "cabrioles",
+        "loupes"
+      ],
+      "template": "Labornotiz: In {A} Kästen liegen jeweils {B} Cabriolebeine. {C} Cabriolebeine werden aus dem Gesamtbestand entnommen. Wie viele Cabriolebeine bleiben?"
+    },
+    {
+      "shell_id": "ws_fit_059",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "corfs",
+        "rivets",
+        "mandrels"
+      ],
+      "template": "Die {A} Körbe enthalten {B} Nieten je Korb. {C} Nieten werden entnommen. Wie viele Nieten bleiben?"
+    },
+    {
+      "shell_id": "ws_fit_060",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "trays",
+        "cameos",
+        "tweezers"
+      ],
+      "template": "Im Lager stehen {A} Tabletts mit je {B} Kameen. {C} Kameen wurden entnommen. Wie viele Kameen bleiben im Lager?"
+    },
+    {
+      "shell_id": "ws_fit_061",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "troughs",
+        "bobbins",
+        "swages"
+      ],
+      "template": "倉庫在庫：{A}個のトラフに、各トラフあたり{B}個のボビンを保管。{C}個のボビンを出庫。残るボビンは何個？"
+    },
+    {
+      "shell_id": "ws_fit_062",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "kilderkins",
+        "retorts",
+        "forceps"
+      ],
+      "template": "実験台記録：{A}個の小型樽に、各樽あたり{B}個のレトルト釜を保管。{C}個のレトルト釜を取り出した。残るレトルト釜は何個？"
+    },
+    {
+      "shell_id": "ws_fit_063",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "caissons",
+        "cuttlebones",
+        "collets"
+      ],
+      "template": "作業記録：{A}基のケーソンに、各ケーソンあたり{B}個のイカの甲を保管。{C}個のイカの甲を取り出した。{U}個のコレットは脇の棚に別件として記録し、残数には含めない。残るイカの甲は何個？"
+    },
+    {
+      "shell_id": "ws_fit_064",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "coffers",
+        "crucibles",
+        "scalpels"
+      ],
+      "template": "仓库记录显示，{A}个钱柜各存放{B}个坩埚，随后移出{C}个坩埚。清单还记有{U}把手术刀，放在侧边工作台上，单独登记，与坩埚库存无关。现在库存还剩多少个坩埚？"
+    },
+    {
+      "shell_id": "ws_fit_065",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "carboys",
+        "ampoules",
+        "arbors"
+      ],
+      "template": "{A}个大玻璃瓶中，每个装有{B}支安瓿瓶。取出{C}支安瓿瓶后，还剩多少支安瓿瓶？"
+    },
+    {
+      "shell_id": "ws_fit_066",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "trugs",
+        "shuttlecocks",
+        "lancets"
+      ],
+      "template": "我在整理仓库：{A}个园艺篮里，每个篮子装{B}个羽毛球；拿走{C}个羽毛球后，还剩多少个羽毛球？"
+    },
+    {
+      "shell_id": "ws_fit_067",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "chests",
+        "medallions",
+        "chuckkeys"
+      ],
+      "template": "库存：{A}个箱子，每个箱子存放{B}枚纪念章；已取出{C}枚。现余多少枚纪念章？"
+    },
+    {
+      "shell_id": "ws_fit_068",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "two_term_sum",
+      "has_distractor": true,
+      "noun_triple": [
+        "caskets",
+        "grommets",
+        "gaskets"
+      ],
+      "template": "The packing log lists {A} caskets, each holding {B} grommets; a separate run lists {C} caskets, each holding {D} grommets. {U} spare gaskets sit on a side shelf and are logged separately. What is the combined number of grommets?"
+    },
+    {
+      "shell_id": "ws_fit_069",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "firkins",
+        "tesserae",
+        "reamers"
+      ],
+      "template": "Bench record: {A} firkins, each holding {B} tesserae; {C} firkins, each holding {D} tesserae. What is the combined count of tesserae?"
+    },
+    {
+      "shell_id": "ws_fit_070",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "hoppers",
+        "spindles",
+        "stoppers"
+      ],
+      "template": "A workshop inventory lists {A} hoppers, each holding {B} spindles. A separate storage area contains {C} hoppers, each holding {D} spindles. What is the exact combined total number of spindles?"
+    },
+    {
+      "shell_id": "ws_fit_071",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "panniers",
+        "pipettes",
+        "broaches"
+      ],
+      "template": "Hey, quick stock check: {A} panniers hold {B} pipettes per pannier. A separate dispatch has {C} panniers holding {D} pipettes per pannier. What is the combined pipette count?"
+    },
+    {
+      "shell_id": "ws_fit_072",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "cassettas",
+        "wafers",
+        "calipers"
+      ],
+      "template": "Stock ledger: {A} cassettas, each stocked with {B} wafers; {C} cassettas, each stocked with {D} wafers. What is the combined wafer count?"
+    },
+    {
+      "shell_id": "ws_fit_073",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "puncheons",
+        "ingots",
+        "rasps"
+      ],
+      "template": "Bench notebook: {A} puncheons hold {B} ingots each; {C} puncheons hold {D} ingots each. What is the total ingot count?"
+    },
+    {
+      "shell_id": "ws_fit_074",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "vats",
+        "cabochons",
+        "spatulas"
+      ],
+      "template": "A collection has {A} vats with {B} cabochons in each vat, plus {C} vats with {D} cabochons in each vat. What is the exact total number of cabochons?"
+    },
+    {
+      "shell_id": "ws_fit_075",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "hampers",
+        "ingots",
+        "scalpels"
+      ],
+      "template": "Hi, quick stock check: {A} hampers contain {B} ingots per hamper. A separate delivery has {C} hampers containing {D} ingots per hamper. What is the combined ingot count?"
+    },
+    {
+      "shell_id": "ws_fit_076",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "hods",
+        "cabochons",
+        "arbors"
+      ],
+      "template": "Stock tally: {A} hods, with {B} cabochons in each hod; {C} hods, with {D} cabochons in each hod. What is the exact cabochon count in total?"
+    },
+    {
+      "shell_id": "ws_fit_077",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "skips",
+        "toggles",
+        "lancets"
+      ],
+      "template": "Workshop notebook, specimen inventory: {A} skips contain {B} toggles each; {C} skips contain {D} toggles each. What is the exact combined quantity of toggles?"
+    },
+    {
+      "shell_id": "ws_fit_078",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "crates",
+        "intaglios",
+        "chuckkeys"
+      ],
+      "template": "A depot stores {A} crates, with {B} intaglios in each crate. At a nearby depot, {C} crates hold {D} intaglios in each crate. What is the exact combined number of intaglios?"
+    },
+    {
+      "shell_id": "ws_fit_079",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "satchels",
+        "ferrules",
+        "gaskets"
+      ],
+      "template": "Hey, could you help with inventory? {A} satchels contain {B} ferrules per satchel. A separate delivery has {C} satchels containing {D} ferrules per satchel. What is the total ferrule count across the deliveries?"
+    },
+    {
+      "shell_id": "ws_fit_080",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "two_term_sum",
+      "has_distractor": true,
+      "noun_triple": [
+        "rundlets",
+        "alembics",
+        "reamers"
+      ],
+      "template": "In the archive workshop, {A} rundlets hold {B} alembics each. Nearby, {C} rundlets hold {D} alembics each. A separate maintenance note lists {U} spare reamers on the side shelf; they are unrelated to the alembic stock. What is the combined total number of alembics?"
+    },
+    {
+      "shell_id": "ws_fit_081",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "two_term_sum",
+      "has_distractor": true,
+      "noun_triple": [
+        "bins",
+        "prisms",
+        "stoppers"
+      ],
+      "template": "Nota del taller: {A} recipientes contienen {B} prismas por recipiente y {C} recipientes contienen {D} prismas por recipiente. En el estante lateral figuran {U} tapones, registrados aparte y sin efecto en el recuento de prismas. ¿Cuál es el total exacto de prismas?"
+    },
+    {
+      "shell_id": "ws_fit_082",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "creels",
+        "beakers",
+        "broaches"
+      ],
+      "template": "Inventario: {A} cestas de pesca, con {B} vasos de laboratorio por cesta; {C} cestas de pesca, con {D} vasos de laboratorio por cesta. ¿Cuál es el total exacto de vasos de laboratorio?"
+    },
+    {
+      "shell_id": "ws_fit_083",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "caddies",
+        "pistils",
+        "calipers"
+      ],
+      "template": "Registro de banco: {A} cajas organizadoras contienen {B} pistilos por caja y {C} cajas organizadoras contienen {D} pistilos por caja. ¿Cuántos pistilos hay en total?"
+    },
+    {
+      "shell_id": "ws_fit_084",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "classic_school_problem",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "corfs",
+        "planchets",
+        "rasps"
+      ],
+      "template": "En el almacén hay {A} cestos con {B} cospeles por cesto y {C} cestos con {D} cospeles por cesto. ¿Cuál es el total exacto de cospeles?"
+    },
+    {
+      "shell_id": "ws_fit_085",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "conversational_chat",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "trays",
+        "cabrioles",
+        "spatulas"
+      ],
+      "template": "Oye, {A} bandejas llevan {B} patas cabriolé cada bandeja y {C} bandejas llevan {D} patas cabriolé cada bandeja. ¿Cuántas patas cabriolé hay en total?"
+    },
+    {
+      "shell_id": "ws_fit_086",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "two_term_sum",
+      "has_distractor": true,
+      "noun_triple": [
+        "troughs",
+        "rivets",
+        "rifflers"
+      ],
+      "template": "Dans l’atelier, le registre indique {A} auges contenant {B} rivets par auge; dans la zone de montage, {C} auges contiennent {D} rivets par auge. Le registre mentionne aussi {U} râpes de sculpteur, rangées à l’écart sur le rayonnage latéral et sans lien avec les rivets. Quel est le nombre total exact de rivets ?"
+    },
+    {
+      "shell_id": "ws_fit_087",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "kilderkins",
+        "cameos",
+        "trowels"
+      ],
+      "template": "Stock : {A} tonnelets, avec {B} camées dans chaque tonnelet; {C} tonnelets, avec {D} camées dans chaque tonnelet. Quel est le nombre exact de camées ?"
+    },
+    {
+      "shell_id": "ws_fit_088",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "caissons",
+        "bobbins",
+        "scrapers"
+      ],
+      "template": "Carnet d’atelier : {A} caissons, avec {B} bobines dans chaque caisson; {C} caissons, avec {D} bobines dans chaque caisson. Quel est le nombre total exact de bobines ?"
+    },
+    {
+      "shell_id": "ws_fit_089",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "classic_school_problem",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "coffers",
+        "retorts",
+        "awls"
+      ],
+      "template": "Dans le laboratoire, le registre indique : {A} coffres contiennent {B} cornues par coffre ; {C} coffres contiennent {D} cornues par coffre. Quel est le nombre total de cornues ?"
+    },
+    {
+      "shell_id": "ws_fit_090",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "two_term_sum",
+      "has_distractor": true,
+      "noun_triple": [
+        "carboys",
+        "cuttlebones",
+        "plumbbobs"
+      ],
+      "template": "Im Werkstattlager stehen {A} Glasballons mit jeweils {B} Sepiaschalen. Die getrennt geführte Partie umfasst {C} Glasballons mit jeweils {D} Sepiaschalen. {U} Senklote stehen separat auf dem Seitenregal und zählen nicht zum Sepiaschalenbestand. Wie viele Sepiaschalen sind insgesamt vorhanden?"
+    },
+    {
+      "shell_id": "ws_fit_091",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "conversational_chat",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "trugs",
+        "crucibles",
+        "gimlets"
+      ],
+      "template": "Kurze Frage fürs Lager: In {A} Trögen liegen jeweils {B} Schmelztiegel; {C} Tröge enthalten jeweils {D} Schmelztiegel. Wie viele Schmelztiegel sind insgesamt erfasst?"
+    },
+    {
+      "shell_id": "ws_fit_092",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "chests",
+        "ampoules",
+        "spiritlevels"
+      ],
+      "template": "Lagerbuch: {A} Truhen mit jeweils {B} Ampullen; {C} Truhen mit jeweils {D} Ampullen. Wie viele Ampullen umfasst der Gesamtbestand?"
+    },
+    {
+      "shell_id": "ws_fit_093",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "caskets",
+        "shuttlecocks",
+        "burnishers"
+      ],
+      "template": "Werkbanknotiz: In {A} Kästchen liegen jeweils {B} Federbälle; in {C} Kästchen liegen jeweils {D} Federbälle. Wie viele Federbälle ergeben sich insgesamt?"
+    },
+    {
+      "shell_id": "ws_fit_094",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "two_term_sum",
+      "has_distractor": true,
+      "noun_triple": [
+        "firkins",
+        "medallions",
+        "loupes"
+      ],
+      "template": "展示室には{A}個の小樽があり、各樽にメダルが{B}枚入っています。別の保管区画には{C}個の小樽があり、各樽にメダルが{D}枚入っています。{U}個のルーペは側棚に別置きされ、メダルの合計には関係しません。メダルは合計で何枚ですか。"
+    },
+    {
+      "shell_id": "ws_fit_095",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "classic_school_problem",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "hoppers",
+        "grommets",
+        "mandrels"
+      ],
+      "template": "工場には{A}台のホッパーがあり、各ホッパーにハトメが{B}個入っています。さらに{C}台のホッパーがあり、各ホッパーにハトメが{D}個入っています。ハトメの合計は何個ですか。"
+    },
+    {
+      "shell_id": "ws_fit_096",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "conversational_chat",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "panniers",
+        "tesserae",
+        "tweezers"
+      ],
+      "template": "今の在庫確認なんだけど、{A}個のパニアバッグには各バッグにタイル片が{B}個入っていて、{C}個のパニアバッグには各バッグにタイル片が{D}個入っているよ。タイル片は合計で何個？"
+    },
+    {
+      "shell_id": "ws_fit_097",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "cassettas",
+        "spindles",
+        "swages"
+      ],
+      "template": "在庫台帳では、各カセットに紡錘が{B}本入った{A}個のカセットと、各カセットに紡錘が{D}本入った{C}個のカセットを記録。紡錘の総数は何本ですか。"
+    },
+    {
+      "shell_id": "ws_fit_098",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "puncheons",
+        "pipettes",
+        "forceps"
+      ],
+      "template": "实验台记录：{A}个大酒桶中，每个桶装有{B}支移液管；另有{C}个大酒桶，每个桶装有{D}支移液管。移液管总数是多少支？"
+    },
+    {
+      "shell_id": "ws_fit_099",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "classic_school_problem",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "vats",
+        "wafers",
+        "collets"
+      ],
+      "template": "题目：{A}个大缸中，每个缸装有{B}片晶圆；还有{C}个大缸，每个缸装有{D}片晶圆。晶圆总共有多少片？"
+    },
+    {
+      "shell_id": "ws_fit_100",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "two_term_sum",
+      "has_distractor": true,
+      "noun_triple": [
+        "hampers",
+        "pipettes",
+        "awls"
+      ],
+      "template": "工作记录显示，{A}个洗衣篮中每个篮子装有{B}支移液管；{C}个洗衣篮中每个篮子装有{D}支移液管。另有{U}把锥子单独放在侧架上，与移液管总量无关。移液管总数是多少支？"
+    },
+    {
+      "shell_id": "ws_fit_101",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "diff_mul",
+      "has_distractor": true,
+      "noun_triple": [
+        "hods",
+        "wafers",
+        "plumbbobs"
+      ],
+      "template": "During a restoration inventory, the curator records that each of {C} hods holds {A} wafers before culling, then removes {B} wafers from every hod. {U} plumbbobs sit on a side shelf, logged separately and unrelated to the wafer stock. What exact number of wafers remains after culling?"
+    },
+    {
+      "shell_id": "ws_fit_102",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "skips",
+        "ingots",
+        "gimlets"
+      ],
+      "template": "Hey, quick inventory check: each of {C} skips has {A} ingots, and we remove {B} ingots from each skip. What's the exact total ingot count left?"
+    },
+    {
+      "shell_id": "ws_fit_103",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "crates",
+        "cabochons",
+        "spiritlevels"
+      ],
+      "template": "Stock tally: each of {C} crates contains {A} cabochons; remove {B} cabochons from each crate. What exact total of cabochons remains across the crates?"
+    },
+    {
+      "shell_id": "ws_fit_104",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "satchels",
+        "toggles",
+        "burnishers"
+      ],
+      "template": "Bench note: each of {C} satchels holds {A} toggles before sorting; {B} toggles are removed from every satchel. How many toggles remain across the full batch?"
+    },
+    {
+      "shell_id": "ws_fit_105",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "rundlets",
+        "intaglios",
+        "loupes"
+      ],
+      "template": "Each rundlet starts with {A} intaglios. Remove {B} intaglios from each rundlet. How many intaglios remain across {C} rundlets?"
+    },
+    {
+      "shell_id": "ws_fit_106",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "bins",
+        "ferrules",
+        "mandrels"
+      ],
+      "template": "Hey, each bin has {A} ferrules, and we pull {B} ferrules from each bin. With {C} bins in the batch, what exact number of ferrules remains?"
+    },
+    {
+      "shell_id": "ws_fit_107",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "creels",
+        "alembics",
+        "tweezers"
+      ],
+      "template": "Stock tally: Each creel holds {A} alembics; {B} alembics are culled from each creel. Across {C} creels, what exact alembic count remains?"
+    },
+    {
+      "shell_id": "ws_fit_108",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "caddies",
+        "prisms",
+        "swages"
+      ],
+      "template": "Notebook entry: Each caddy contains {A} prisms before inspection. Remove {B} prisms from each caddy. Across {C} caddies, what exact prism count remains?"
+    },
+    {
+      "shell_id": "ws_fit_109",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "corfs",
+        "beakers",
+        "forceps"
+      ],
+      "template": "Each corf contains {A} beakers. If {B} beakers are removed from each corf, how many beakers remain across {C} corfs?"
+    },
+    {
+      "shell_id": "ws_fit_110",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "trays",
+        "pistils",
+        "collets"
+      ],
+      "template": "Hey, each tray holds {A} pistils, and we remove {B} pistils from each tray. For {C} trays, what exact number of pistils is left?"
+    },
+    {
+      "shell_id": "ws_fit_111",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "troughs",
+        "planchets",
+        "scalpels"
+      ],
+      "template": "Stock tally: Each trough holds {A} planchets; {B} planchets are removed from each trough. Across {C} troughs, what exact planchet count remains?"
+    },
+    {
+      "shell_id": "ws_fit_112",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "kilderkins",
+        "cabrioles",
+        "arbors"
+      ],
+      "template": "Notebook entry: Each kilderkin contains {A} cabrioles. Remove {B} cabrioles from each kilderkin. Across {C} kilderkins, what exact cabriole count remains?"
+    },
+    {
+      "shell_id": "ws_fit_113",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "diff_mul",
+      "has_distractor": true,
+      "noun_triple": [
+        "caissons",
+        "rivets",
+        "lancets"
+      ],
+      "template": "After a storm rattles the harbor, the keeper's smudged note describes {C} caissons, each initially stocked with {A} rivets. Crews remove {B} rivets from each caisson; a torn margin reports {U} spare lancets resting on a side shelf, recorded in a separate inventory with no effect on the rivet tally. What is the total number of rivets left across the caisson batch?"
+    },
+    {
+      "shell_id": "ws_fit_114",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "diff_mul",
+      "has_distractor": true,
+      "noun_triple": [
+        "coffers",
+        "cameos",
+        "chuckkeys"
+      ],
+      "template": "Nota de restauración del taller: cada arca contenía {A} camafeos; se retiraron {B} camafeos de cada arca antes del traslado. El registro confirma {C} arcas en el lote. {U} llaves de portabrocas de repuesto quedaron anotadas por separado en el estante lateral y no intervienen en el recuento. ¿Cuántos camafeos quedan en total en las arcas del lote?"
+    },
+    {
+      "shell_id": "ws_fit_115",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "classic_school_problem",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "carboys",
+        "bobbins",
+        "gaskets"
+      ],
+      "template": "Cada garrafón contiene {A} bobinas; se retiran {B} bobinas de cada garrafón. Hay {C} garrafones. ¿Cuántas bobinas quedan en total entre los garrafones?"
+    },
+    {
+      "shell_id": "ws_fit_116",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "conversational_chat",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "trugs",
+        "retorts",
+        "reamers"
+      ],
+      "template": "Oye, cada cesta traía {A} retortas y retiramos {B} retortas de cada cesta. Hay {C} cestas en total. ¿Cuántas retortas quedan entre todas las cestas?"
+    },
+    {
+      "shell_id": "ws_fit_117",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "chests",
+        "cuttlebones",
+        "stoppers"
+      ],
+      "template": "Control de existencias: cada cofre contenía {A} huesos de sepia; se retiraron {B} huesos de sepia de cada cofre. El envío consta de {C} cofres. ¿Cuál es el total de huesos de sepia restantes?"
+    },
+    {
+      "shell_id": "ws_fit_118",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "caskets",
+        "crucibles",
+        "broaches"
+      ],
+      "template": "En la libreta del taller: cada cofre guarda {A} crisoles; se retiran {B} crisoles de cada cofre y hay {C} cofres. ¿Cuántos crisoles quedan en total entre los cofres?"
+    },
+    {
+      "shell_id": "ws_fit_119",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "diff_mul",
+      "has_distractor": true,
+      "noun_triple": [
+        "firkins",
+        "ampoules",
+        "calipers"
+      ],
+      "template": "Note d’atelier du conservatoire : chaque tonnelet contenait {A} ampoules ; {B} ampoules ont été retirées de chaque tonnelet avant le transfert. Le relevé d’inventaire indique {C} tonnelets dans le lot. {U} pieds à coulisse de rechange sont consignés séparément sur l’étagère latérale et n’influencent pas le calcul. Combien d’ampoules restent au total dans les tonnelets du lot ?"
+    },
+    {
+      "shell_id": "ws_fit_120",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "classic_school_problem",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "hoppers",
+        "shuttlecocks",
+        "rasps"
+      ],
+      "template": "Dans chaque trémie, {A} volants sont rangés. On retire {B} volants de chaque trémie. Avec {C} trémies, combien de volants restent au total ?"
+    },
+    {
+      "shell_id": "ws_fit_121",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "conversational_chat",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "panniers",
+        "medallions",
+        "spatulas"
+      ],
+      "template": "Petit point pour le stock : chaque panier contient {A} médaillons, puis on en retire {B} de chaque panier. On a {C} paniers. Combien de médaillons restent au total ?"
+    },
+    {
+      "shell_id": "ws_fit_122",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "cassettas",
+        "grommets",
+        "rifflers"
+      ],
+      "template": "Registre du stock — chaque cassette contient {A} œillets. {B} œillets sont retirés de chaque cassette. Total : {C} cassettes. Combien d’œillets restent au total ?"
+    },
+    {
+      "shell_id": "ws_fit_123",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "diff_mul",
+      "has_distractor": true,
+      "noun_triple": [
+        "puncheons",
+        "tesserae",
+        "trowels"
+      ],
+      "template": "Werkstattnotiz: In jedem Bottich liegen {A} Mosaikplättchen. Aus jedem Bottich werden {B} Mosaikplättchen entnommen. {U} Maurerkellen stehen separat auf dem Seitenregal und sind für die Rechnung irrelevant. Insgesamt stehen {C} Bottiche bereit. Wie viele Mosaikplättchen bleiben in allen Bottichen?"
+    },
+    {
+      "shell_id": "ws_fit_124",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "vats",
+        "spindles",
+        "scrapers"
+      ],
+      "template": "Laborheft: In jedem Bottich liegen {A} Spindeln. Aus jedem Bottich werden {B} Spindeln entnommen. Bei {C} Bottichen: Wie viele Spindeln bleiben insgesamt in allen Bottichen?"
+    },
+    {
+      "shell_id": "ws_fit_125",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "classic_school_problem",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "hampers",
+        "tesserae",
+        "chuckkeys"
+      ],
+      "template": "In jedem Korb liegen {A} Mosaikplättchen. Aus jedem Korb werden {B} Mosaikplättchen genommen. Bei {C} Körben: Wie viele Mosaikplättchen bleiben insgesamt in allen Körben?"
+    },
+    {
+      "shell_id": "ws_fit_126",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "conversational_chat",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "hods",
+        "spindles",
+        "gaskets"
+      ],
+      "template": "Kurze Bestandsfrage: In jeder Tragewanne liegen {A} Spindeln; wir nehmen aus jeder Wanne {B} Spindeln heraus. Bei {C} Wannen insgesamt: Wie viele Spindeln bleiben?"
+    },
+    {
+      "shell_id": "ws_fit_127",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "diff_mul",
+      "has_distractor": true,
+      "noun_triple": [
+        "skips",
+        "pipettes",
+        "reamers"
+      ],
+      "template": "作業メモ：各大型コンテナにはピペットが{A}本入っており、各コンテナからピペットを{B}本取り除きます。脇の棚にはリーマーが{U}本あり、別枠の記録なのでピペットの計算には関係ありません。コンテナは{C}台です。全コンテナに残るピペットは合計何本ですか？"
+    },
+    {
+      "shell_id": "ws_fit_128",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "crates",
+        "wafers",
+        "stoppers"
+      ],
+      "template": "在庫記録：各木箱にはウエハーが{A}枚あります。各木箱からウエハーを{B}枚取り除きます。木箱は{C}箱です。全ての木箱に残るウエハーは合計何枚ですか？"
+    },
+    {
+      "shell_id": "ws_fit_129",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "satchels",
+        "ingots",
+        "broaches"
+      ],
+      "template": "作業ノート：各肩掛け袋にはインゴットが{A}個入っています。各袋からインゴットを{B}個取り除きます。袋は{C}個あります。全ての袋に残るインゴットは合計何個ですか？"
+    },
+    {
+      "shell_id": "ws_fit_130",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "classic_school_problem",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "rundlets",
+        "cabochons",
+        "calipers"
+      ],
+      "template": "各小樽にはカボションが{A}個入っています。各小樽からカボションを{B}個取り除きます。小樽は{C}樽あります。全ての小樽に残るカボションは合計何個ですか？"
+    },
+    {
+      "shell_id": "ws_fit_131",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "conversational_chat",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "bins",
+        "toggles",
+        "rasps"
+      ],
+      "template": "库存小结：每个收纳箱里有{A}个拨钮。每个箱子取出{B}个拨钮。共有{C}个箱子。所有箱子还剩多少个拨钮？"
+    },
+    {
+      "shell_id": "ws_fit_132",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "creels",
+        "intaglios",
+        "spatulas"
+      ],
+      "template": "仓库盘点：每个鱼篓装有{A}件凹雕件。每个鱼篓取出{B}件凹雕件。鱼篓共{C}个。鱼篓内合计还剩多少件凹雕件？"
+    },
+    {
+      "shell_id": "ws_fit_133",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "diff_mul",
+      "has_distractor": true,
+      "noun_triple": [
+        "caddies",
+        "ferrules",
+        "rifflers"
+      ],
+      "template": "工作记录：每个收纳盒内有{A}个金属箍，从每个收纳盒取出{B}个金属箍。侧架另放{U}把曲面锉，单独登记，与金属箍存量无关。收纳盒共{C}个。所有收纳盒内还剩多少个金属箍？"
+    },
+    {
+      "shell_id": "ws_fit_134",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add_div",
+      "has_distractor": true,
+      "noun_triple": [
+        "corfs",
+        "alembics",
+        "trowels"
+      ],
+      "template": "The restoration ledger records {A} corfs, each holding {B} alembics. Add {C} loose alembics to the combined pool, then divide that entire pool equally among {D} packing boxes. A side shelf holds {U} trowels, logged separately and unrelated to the alembics. How many alembics go into each box?"
+    },
+    {
+      "shell_id": "ws_fit_135",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "trays",
+        "prisms",
+        "scrapers"
+      ],
+      "template": "Bench entry: {A} trays arrived, each containing {B} prisms. Add {C} loose prisms to the full stock, then pack the combined prisms evenly into {D} identical boxes. How many prisms go in each box?"
+    },
+    {
+      "shell_id": "ws_fit_136",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "troughs",
+        "beakers",
+        "awls"
+      ],
+      "template": "There are {A} troughs, with {B} beakers in each trough. Add {C} loose beakers to the full collection and distribute all the beakers equally among {D} boxes. How many beakers go in each box?"
+    },
+    {
+      "shell_id": "ws_fit_137",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "kilderkins",
+        "pistils",
+        "plumbbobs"
+      ],
+      "template": "Hey, each kilderkin has {B} pistils, and we have {A} kilderkins plus {C} loose pistils. We’re splitting the whole lot evenly across {D} boxes. How many pistils go in each box?"
+    },
+    {
+      "shell_id": "ws_fit_138",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "caissons",
+        "planchets",
+        "gimlets"
+      ],
+      "template": "Stock tally: {A} caissons, each containing {B} planchets; add {C} loose planchets. Pack the complete planchet stock evenly into {D} boxes. How many planchets belong in each box?"
+    },
+    {
+      "shell_id": "ws_fit_139",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "coffers",
+        "cabrioles",
+        "spiritlevels"
+      ],
+      "template": "Bench technician’s notebook: {A} coffers, each holding {B} cabrioles, were emptied; {C} loose cabrioles joined the pooled contents. The complete pool was packed equally into {D} identical parcels. How many cabrioles are in each parcel?"
+    },
+    {
+      "shell_id": "ws_fit_140",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "carboys",
+        "rivets",
+        "burnishers"
+      ],
+      "template": "There are {A} carboys, each holding {B} rivets. Add {C} loose rivets, then divide all the rivets equally among {D} boxes. How many rivets go in each box?"
+    },
+    {
+      "shell_id": "ws_fit_141",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "trugs",
+        "cameos",
+        "loupes"
+      ],
+      "template": "Quick check: each trug has {B} cameos, and there are {A} trugs plus {C} loose cameos. We’re packing all the cameos evenly into {D} boxes. How many cameos go in each box?"
+    },
+    {
+      "shell_id": "ws_fit_142",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "chests",
+        "bobbins",
+        "mandrels"
+      ],
+      "template": "Stockroom tally: {A} chests hold {B} bobbins per chest; add {C} loose bobbins and pack the full stock equally into {D} boxes. How many bobbins go in each box?"
+    },
+    {
+      "shell_id": "ws_fit_143",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "caskets",
+        "retorts",
+        "tweezers"
+      ],
+      "template": "Workshop notebook: {A} caskets contain {B} retorts per casket, with {C} additional retorts logged loose. Divide the complete retort stock equally among {D} parcels. How many retorts go in each parcel?"
+    },
+    {
+      "shell_id": "ws_fit_144",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "firkins",
+        "cuttlebones",
+        "swages"
+      ],
+      "template": "{A} firkins hold {B} cuttlebones per firkin. Add {C} loose cuttlebones, then distribute the full count equally among {D} boxes. How many cuttlebones go in each box?"
+    },
+    {
+      "shell_id": "ws_fit_145",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "hoppers",
+        "crucibles",
+        "forceps"
+      ],
+      "template": "Hey, {A} hoppers have {B} crucibles each, plus {C} loose crucibles. If we split the whole lot evenly into {D} boxes, how many crucibles go in each box?"
+    },
+    {
+      "shell_id": "ws_fit_146",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "panniers",
+        "ampoules",
+        "collets"
+      ],
+      "template": "Stock ledger: {A} panniers, with {B} ampoules per pannier; {C} ampoules are also in loose stock. Pack the complete stock evenly into {D} parcels. How many ampoules go in each parcel?"
+    },
+    {
+      "shell_id": "ws_fit_147",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add_div",
+      "has_distractor": true,
+      "noun_triple": [
+        "cassettas",
+        "shuttlecocks",
+        "scalpels"
+      ],
+      "template": "Nota del taller: {A} cajones contienen {B} volantes cada cajón; se agregan {C} volantes sueltos y se reparte el total por igual en {D} cajas. {U} bisturíes quedan en el estante lateral, ajenos al inventario. ¿Cuántos volantes van en cada caja?"
+    },
+    {
+      "shell_id": "ws_fit_148",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "puncheons",
+        "medallions",
+        "arbors"
+      ],
+      "template": "Registro del taller: {A} toneles contienen {B} medallones cada tonel; se añaden {C} medallones sueltos y se distribuye el total por igual entre {D} cajas. ¿Cuántos medallones van en cada caja?"
+    },
+    {
+      "shell_id": "ws_fit_149",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "vats",
+        "grommets",
+        "lancets"
+      ],
+      "template": "{A} tinas guardan {B} ojales cada tina. Se agregan {C} ojales sueltos y se distribuye todo por igual en {D} cajas. ¿Cuántos ojales van en cada caja?"
+    },
+    {
+      "shell_id": "ws_fit_150",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "hampers",
+        "medallions",
+        "spiritlevels"
+      ],
+      "template": "Oye, {A} cestas tienen {B} medallones cada cesta; añade {C} medallones sueltos y reparte el total por igual en {D} cajas. ¿Cuántos medallones van en cada caja?"
+    },
+    {
+      "shell_id": "ws_fit_151",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add_div",
+      "has_distractor": true,
+      "noun_triple": [
+        "hods",
+        "grommets",
+        "burnishers"
+      ],
+      "template": "Note d’atelier : {A} hottes contiennent {B} œillets chacune, auxquels s’ajoutent {C} œillets en vrac. Le stock complet est réparti également dans {D} boîtes. {U} polissoirs restent sur l’étagère latérale, hors du calcul. Combien d’œillets vont dans chaque boîte ?"
+    },
+    {
+      "shell_id": "ws_fit_152",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "skips",
+        "tesserae",
+        "loupes"
+      ],
+      "template": "Stock : {A} bennes contenant {B} tesselles par benne, plus {C} tesselles en vrac ; le total est réparti également entre {D} boîtes. Combien de tesselles vont dans chaque boîte ?"
+    },
+    {
+      "shell_id": "ws_fit_153",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "crates",
+        "spindles",
+        "mandrels"
+      ],
+      "template": "Carnet d’atelier : {A} caisses, avec {B} broches dans chaque caisse, puis {C} broches en vrac. Répartir l’ensemble également dans {D} lots. Combien de broches vont dans chaque lot ?"
+    },
+    {
+      "shell_id": "ws_fit_154",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "satchels",
+        "pipettes",
+        "tweezers"
+      ],
+      "template": "{A} sacoches contiennent chacune {B} pipettes. On ajoute {C} pipettes en vrac, puis le lot complet est réparti à parts égales entre {D} boîtes identiques. Combien de pipettes chaque boîte reçoit-elle ?"
+    },
+    {
+      "shell_id": "ws_fit_155",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "rundlets",
+        "wafers",
+        "swages"
+      ],
+      "template": "Hey, kurze Frage: In {A} Rundgefäßen liegen jeweils {B} Oblaten, dazu kommen {C} lose Oblaten. Die gesamte Menge wird gleichmäßig auf {D} gleichartige Schachteln verteilt. Wie viele Oblaten kommen genau in jede Schachtel?"
+    },
+    {
+      "shell_id": "ws_fit_156",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "bins",
+        "ingots",
+        "forceps"
+      ],
+      "template": "Lagerzettel: {A} Lagerbehälter, je mit {B} Barren gefüllt; dazu {C} lose Barren. Den Gesamtbestand gleichmäßig auf {D} Versandkisten verteilt. Wie viele Barren enthält jede Versandkiste?"
+    },
+    {
+      "shell_id": "ws_fit_157",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add_div",
+      "has_distractor": true,
+      "noun_triple": [
+        "creels",
+        "cabochons",
+        "collets"
+      ],
+      "template": "Notiz aus der Werkstatt: Auf {A} Flechtkörben liegen je {B} Cabochons. Dazu kommen {C} lose Cabochons; der Gesamtbestand wandert gleichmäßig in {D} gleichartige Schachteln. Getrennt notiert: {U} Spannzangen im Seitenregal, ohne Einfluss auf den Bestand. Wie viele Cabochons liegen in jeder Schachtel?"
+    },
+    {
+      "shell_id": "ws_fit_158",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add_div",
+      "has_distractor": true,
+      "noun_triple": [
+        "caddies",
+        "toggles",
+        "scalpels"
+      ],
+      "template": "作業メモ：{A}個の小物かごに、トグル留め具が各かご{B}個ずつ入っている。ばらのトグル留め具{C}個を加え、全てを{D}個の同形の箱へ均等に分ける。別記：棚に予備のメス{U}本。箱ごとのトグル留め具は何個か。"
+    },
+    {
+      "shell_id": "ws_fit_159",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "corfs",
+        "intaglios",
+        "arbors"
+      ],
+      "template": "作業ノート：{A}個の鉱石かごに、陰刻宝石が各かご{B}個ずつ入っている。ばらの陰刻宝石{C}個を加え、合計を{D}個の同形の保管箱へ均等に分配する。保管箱ごとの陰刻宝石は何個か。"
+    },
+    {
+      "shell_id": "ws_fit_160",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "trays",
+        "ferrules",
+        "lancets"
+      ],
+      "template": "教室問題：{A}枚のトレーに、口金が各トレー{B}個ずつ載っている。追加の口金{C}個を加え、全てを{D}個の同形の箱へ均等に分ける。箱ごとの口金は何個か。"
+    },
+    {
+      "shell_id": "ws_fit_161",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "troughs",
+        "alembics",
+        "chuckkeys"
+      ],
+      "template": "ねえ、{A}個の飼い葉桶に蒸留器が各桶{B}台ずつ入っていて、ばらの蒸留器{C}台もあるよ。全部を{D}個の同形の箱に均等に分けると、箱ごとの蒸留器は何台になる？"
+    },
+    {
+      "shell_id": "ws_fit_162",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add_div",
+      "has_distractor": true,
+      "noun_triple": [
+        "kilderkins",
+        "prisms",
+        "gaskets"
+      ],
+      "template": "工作记录：收到{A}个小酒桶，每个小酒桶装有棱镜{B}个；另有散装棱镜{C}个。将棱镜总数平均装入{D}个相同的包装箱。旁架另记密封垫圈{U}个，与棱镜库存无关。每个包装箱装有棱镜多少个？"
+    },
+    {
+      "shell_id": "ws_fit_163",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "caissons",
+        "beakers",
+        "reamers"
+      ],
+      "template": "库存登记：{A}个沉箱，各装烧杯{B}个；另有散装烧杯{C}个。将全部烧杯平均装入{D}个相同的货箱。每个货箱装多少个烧杯？"
+    },
+    {
+      "shell_id": "ws_fit_164",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "coffers",
+        "pistils",
+        "stoppers"
+      ],
+      "template": "实验记录：{A}个收藏箱，各存放雌蕊{B}个；另有散装雌蕊{C}个。将雌蕊总数均分到{D}个相同的标本盒中。每个标本盒放多少个雌蕊？"
+    },
+    {
+      "shell_id": "ws_fit_165",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "carboys",
+        "planchets",
+        "broaches"
+      ],
+      "template": "题目：{A}个大玻璃瓶，每个装有铸币坯片{B}个；另有散装铸币坯片{C}个。将铸币坯片总数平均分装到{D}个相同的盒子里。每个盒子装多少个铸币坯片？"
+    },
+    {
+      "shell_id": "ws_fit_166",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "trugs",
+        "cabrioles",
+        "calipers"
+      ],
+      "template": "我刚在整理库存：{A}只园艺提篮里各装着{B}件弯腿家具构件，旁边还有{C}件弯腿家具构件。合并后，把全部弯腿家具构件平均装进{D}个相同的包裹；每个包裹里有多少件弯腿家具构件？"
+    },
+    {
+      "shell_id": "ws_fit_167",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "chain_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "chests",
+        "rivets",
+        "rasps"
+      ],
+      "template": "The chest repository holds {A} rivets. The initial transfer sends {B} rivets, and a later, separate transfer sends {C} rivets. The {U} spare rasps on the side shelf are logged separately and do not affect the rivet tally. How many rivets remain in the chest repository?"
+    },
+    {
+      "shell_id": "ws_fit_168",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "caskets",
+        "cameos",
+        "spatulas"
+      ],
+      "template": "Stockroom ledger: The caskets hold {A} cameos. Initial dispatch: {B} cameos. Subsequent dispatch: {C} cameos. How many cameos remain in the caskets?"
+    },
+    {
+      "shell_id": "ws_fit_169",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "firkins",
+        "bobbins",
+        "rifflers"
+      ],
+      "template": "Bench notebook: The firkins hold {A} bobbins. The initial specimen transfer sends {B} bobbins; the subsequent transfer sends {C} bobbins. How many bobbins remain in the firkins?"
+    },
+    {
+      "shell_id": "ws_fit_170",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "hoppers",
+        "retorts",
+        "trowels"
+      ],
+      "template": "The hoppers contain {A} retorts. The initial shipment removes {B} retorts, and a later shipment removes {C} retorts. How many retorts remain in the hoppers?"
+    },
+    {
+      "shell_id": "ws_fit_171",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "panniers",
+        "cuttlebones",
+        "scrapers"
+      ],
+      "template": "Hey, the panniers currently hold {A} cuttlebones. The initial handoff sends {B} cuttlebones, then a separate later handoff sends {C} cuttlebones. How many cuttlebones remain in the panniers?"
+    },
+    {
+      "shell_id": "ws_fit_172",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "cassettas",
+        "crucibles",
+        "awls"
+      ],
+      "template": "Supply ledger: The cassettas hold {A} crucibles. Initial dispatch: {B} crucibles. Subsequent dispatch: {C} crucibles. How many crucibles remain in the cassettas?"
+    },
+    {
+      "shell_id": "ws_fit_173",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "puncheons",
+        "ampoules",
+        "plumbbobs"
+      ],
+      "template": "Workshop notebook: The puncheons contain {A} ampoules. The initial specimen transfer sends {B} ampoules; the subsequent transfer sends {C} ampoules. How many ampoules remain in the puncheons?"
+    },
+    {
+      "shell_id": "ws_fit_174",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "vats",
+        "shuttlecocks",
+        "gimlets"
+      ],
+      "template": "The vats contain {A} shuttlecocks. The initial shipment removes {B} shuttlecocks, and a later shipment removes {C} shuttlecocks. How many shuttlecocks remain in the vats?"
+    },
+    {
+      "shell_id": "ws_fit_175",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "hampers",
+        "ampoules",
+        "stoppers"
+      ],
+      "template": "Hey, the hampers currently hold {A} ampoules. The initial handoff sends {B} ampoules, then a separate later handoff sends {C} ampoules. How many ampoules remain in the hampers?"
+    },
+    {
+      "shell_id": "ws_fit_176",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "hods",
+        "shuttlecocks",
+        "broaches"
+      ],
+      "template": "Stock ledger: The hods hold {A} shuttlecocks. Initial dispatch: {B} shuttlecocks. Subsequent dispatch: {C} shuttlecocks. How many shuttlecocks remain in the hods?"
+    },
+    {
+      "shell_id": "ws_fit_177",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "skips",
+        "medallions",
+        "calipers"
+      ],
+      "template": "Bench notebook: The skips contain {A} medallions. The initial specimen transfer sends {B} medallions; the subsequent transfer sends {C} medallions. How many medallions remain in the skips?"
+    },
+    {
+      "shell_id": "ws_fit_178",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "crates",
+        "grommets",
+        "rasps"
+      ],
+      "template": "The crates contain {A} grommets. The initial shipment removes {B} grommets, and a later shipment removes {C} grommets. How many grommets remain in the crates?"
+    },
+    {
+      "shell_id": "ws_fit_179",
+      "partition": "calibration_fit",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "satchels",
+        "tesserae",
+        "spatulas"
+      ],
+      "template": "Hey, the satchels currently hold {A} tesserae. The initial handoff sends {B} tesserae, then a separate later handoff sends {C} tesserae. How many tesserae remain in the satchels?"
+    },
+    {
+      "shell_id": "ws_fit_180",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "chain_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "rundlets",
+        "spindles",
+        "rifflers"
+      ],
+      "template": "Nota extensa del archivo: En los toneles del depósito constan {A} husos. El informe registra {U} escofinas de detalle en el estante lateral, como material auxiliar ajeno al cálculo de husos. En el envío inicial salen {B} husos; el envío posterior retira {C} husos. ¿Cuántos husos permanecen en los toneles?"
+    },
+    {
+      "shell_id": "ws_fit_181",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "bins",
+        "pipettes",
+        "trowels"
+      ],
+      "template": "Libro de existencias: Los cajones del almacén guardan {A} pipetas. El envío inicial despacha {B} pipetas y el envío posterior despacha {C} pipetas. ¿Cuántas pipetas quedan en los cajones?"
+    },
+    {
+      "shell_id": "ws_fit_182",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "creels",
+        "wafers",
+        "scrapers"
+      ],
+      "template": "Bitácora del taller: Los portabobinas contienen {A} obleas. El envío inicial retira {B} obleas; el envío posterior retira {C} obleas. ¿Cuántas obleas quedan en los portabobinas?"
+    },
+    {
+      "shell_id": "ws_fit_183",
+      "partition": "calibration_fit",
+      "language": "es",
+      "framing": "classic_school_problem",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "caddies",
+        "ingots",
+        "awls"
+      ],
+      "template": "Problema: En los estuches del depósito hay {A} lingotes. En el envío inicial salen {B} lingotes y en el envío posterior salen {C} lingotes. ¿Cuántos lingotes quedan en los estuches?"
+    },
+    {
+      "shell_id": "ws_fit_184",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "conversational_chat",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "corfs",
+        "cabochons",
+        "plumbbobs"
+      ],
+      "template": "Salut, le dépôt garde {A} cabochons dans les corbeilles. Le transfert initial emporte {B} cabochons, puis le transfert suivant emporte {C} cabochons. Combien de cabochons restent dans les corbeilles ?"
+    },
+    {
+      "shell_id": "ws_fit_185",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "trays",
+        "toggles",
+        "gimlets"
+      ],
+      "template": "Registre du stock : Les plateaux contiennent {A} interrupteurs à bascule. Le transfert initial expédie {B} interrupteurs à bascule, puis le transfert suivant expédie {C} interrupteurs à bascule. Combien d’interrupteurs à bascule restent sur les plateaux ?"
+    },
+    {
+      "shell_id": "ws_fit_186",
+      "partition": "calibration_fit",
+      "language": "fr",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "chain_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "troughs",
+        "intaglios",
+        "spiritlevels"
+      ],
+      "template": "Note du dépôt : Les auges contiennent {A} intailles. Sur l’étagère latérale figurent {U} niveaux à bulle, inscrits dans le registre du matériel et sans lien avec le stock d’intailles. Le transfert initial retire {B} intailles, puis le transfert suivant retire {C} intailles. Combien d’intailles restent dans les auges ?"
+    },
+    {
+      "shell_id": "ws_fit_187",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "chain_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "kilderkins",
+        "ferrules",
+        "burnishers"
+      ],
+      "template": "Lagerchronik: In den Lagerfässern liegen {A} Zwingen. Am Seitenregal stehen {U} Polierwerkzeuge; der separat verzeichnete Bestand beeinflusst die Zwingenmenge nicht. Beim anfänglichen Versand gehen {B} Zwingen ab, beim späteren Versand {C} Zwingen. Wie viele Zwingen bleiben in den Lagerfässern?"
+    },
+    {
+      "shell_id": "ws_fit_188",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "caissons",
+        "alembics",
+        "loupes"
+      ],
+      "template": "Werkbankprotokoll: In den Senkkästen lagern {A} Destillierkolben. Beim anfänglichen Versand gehen {B} Destillierkolben ab; beim späteren Versand gehen {C} Destillierkolben ab. Wie viele Destillierkolben verbleiben in den Senkkästen?"
+    },
+    {
+      "shell_id": "ws_fit_189",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "classic_school_problem",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "coffers",
+        "prisms",
+        "mandrels"
+      ],
+      "template": "Aufgabe: In den Truhen liegen {A} Prismen. Beim anfänglichen Versand gehen {B} Prismen ab, beim späteren Versand {C} Prismen. Wie viele Prismen bleiben in den Truhen?"
+    },
+    {
+      "shell_id": "ws_fit_190",
+      "partition": "calibration_fit",
+      "language": "de",
+      "framing": "conversational_chat",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "carboys",
+        "beakers",
+        "tweezers"
+      ],
+      "template": "Kurze Frage fürs Lager: In den Glasballons liegen {A} Bechergläser. Beim anfänglichen Versand gehen {B} Bechergläser ab; beim späteren Versand gehen {C} Bechergläser ab. Wie viele Bechergläser bleiben in den Glasballons?"
+    },
+    {
+      "shell_id": "ws_fit_191",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "chain_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "trugs",
+        "pistils",
+        "swages"
+      ],
+      "template": "倉庫メモ：主保管庫の収穫かごには{A}本の雌しべがあります。側棚には{U}個のスウェージ加工具があり、別管理の備品として記録され、雌しべの計算には関係しません。出荷開始時に{B}本の雌しべを送り、その後の別便で{C}本の雌しべを送ります。収穫かごに残る雌しべは何本ですか。"
+    },
+    {
+      "shell_id": "ws_fit_192",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "chests",
+        "planchets",
+        "forceps"
+      ],
+      "template": "在庫台帳：保管箱には{A}枚の圧印用金属円板があります。出荷開始時に{B}枚の圧印用金属円板を送り、その後の別便で{C}枚の圧印用金属円板を送ります。保管箱に残る圧印用金属円板は何枚ですか。"
+    },
+    {
+      "shell_id": "ws_fit_193",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "caskets",
+        "cabrioles",
+        "collets"
+      ],
+      "template": "作業台ノート：保管箱には{A}個のカブリオール部品があります。出荷開始時に{B}個のカブリオール部品を送り、その後の別便で{C}個のカブリオール部品を送ります。保管箱に残るカブリオール部品は何個ですか。"
+    },
+    {
+      "shell_id": "ws_fit_194",
+      "partition": "calibration_fit",
+      "language": "ja",
+      "framing": "classic_school_problem",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "firkins",
+        "rivets",
+        "scalpels"
+      ],
+      "template": "問題：貯蔵樽には{A}個のリベットがあります。出荷開始時に{B}個のリベットを送り、その後の別便で{C}個のリベットを送ります。貯蔵樽に残るリベットは何個ですか。"
+    },
+    {
+      "shell_id": "ws_fit_195",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "chain_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "hoppers",
+        "cameos",
+        "arbors"
+      ],
+      "template": "仓储记录：主料斗仓库存有{A}件浮雕头像，先调出{B}件，随后另行调出{C}件。侧架另存{U}个棚架，这些棚架与浮雕头像库存无关，不计入本次清点。主料斗仓还剩多少件浮雕头像？"
+    },
+    {
+      "shell_id": "ws_fit_196",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "conversational_chat",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "panniers",
+        "bobbins",
+        "lancets"
+      ],
+      "template": "嗨，仓库的驮包里存着{A}个线轴；已先运出{B}个线轴，随后又单独运出{C}个线轴。驮包里还剩多少个线轴？"
+    },
+    {
+      "shell_id": "ws_fit_197",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "cassettas",
+        "retorts",
+        "chuckkeys"
+      ],
+      "template": "库存清点：匣柜中存有{A}个蒸馏烧瓶，先发出{B}个，随后另行发出{C}个。匣柜还剩多少个蒸馏烧瓶？"
+    },
+    {
+      "shell_id": "ws_fit_198",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "puncheons",
+        "cuttlebones",
+        "gaskets"
+      ],
+      "template": "工坊记录：木桶中存放着{A}块乌贼骨，先送出{B}块，随后另行送出{C}块。还剩多少块乌贼骨？"
+    },
+    {
+      "shell_id": "ws_fit_199",
+      "partition": "calibration_fit",
+      "language": "zh",
+      "framing": "classic_school_problem",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "vats",
+        "crucibles",
+        "reamers"
+      ],
+      "template": "储存缸中有{A}个坩埚，先取出{B}个，随后再取出{C}个。缸中还剩多少个坩埚？"
+    },
+    {
+      "shell_id": "ws_dev_000",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add",
+      "has_distractor": true,
+      "noun_triple": [
+        "canisters",
+        "ammonites",
+        "ellipsographs"
+      ],
+      "template": "The archive note records {A} canisters, each holding {B} ammonites, plus {C} loose ammonites outside the canisters. The side shelf holds {U} ellipsographs, unrelated to the ammonite stock and excluded from the count. How many ammonites are there in total?"
+    },
+    {
+      "shell_id": "ws_dev_001",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "gallipots",
+        "nodules",
+        "sawhorses"
+      ],
+      "template": "Hey, the stockroom has {A} gallipots, with {B} nodules in each. There are also {C} loose nodules outside them. What exact total number of nodules are there?"
+    },
+    {
+      "shell_id": "ws_dev_002",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "lekythoi",
+        "toroids",
+        "opisometers"
+      ],
+      "template": "Stock tally: {A} lekythoi, each holding {B} toroids, plus {C} loose toroids outside the lekythoi. What is the exact toroid count?"
+    },
+    {
+      "shell_id": "ws_dev_003",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "relikaries",
+        "crinoids",
+        "shootingboards"
+      ],
+      "template": "Bench log: {A} relikaries each contain {B} crinoids, with {C} additional crinoids loose outside the relikaries. What is the resulting total count of crinoids?"
+    },
+    {
+      "shell_id": "ws_dev_004",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "urnlets",
+        "stalactites",
+        "micrometerscrews"
+      ],
+      "template": "A collection contains {A} urnlets, with {B} stalactites in each urnlet. Outside the urnlets lie {C} additional stalactites. What is the exact total count of stalactites?"
+    },
+    {
+      "shell_id": "ws_dev_005",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add",
+      "has_distractor": true,
+      "noun_triple": [
+        "bandboxes",
+        "gyrators",
+        "spokeshaves"
+      ],
+      "template": "The restoration ledger records {A} bandboxes, each holding {B} gyrators, plus {C} loose gyrators outside the bandboxes. A side shelf holds {U} spokeshaves, logged separately and unrelated to the gyrator stock. How many gyrators are there in total?"
+    },
+    {
+      "shell_id": "ws_dev_006",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "lockers",
+        "brachiopods",
+        "anvilblocks"
+      ],
+      "template": "Consulta rápida para el chat: hay {A} taquillas, con {B} braquiópodos en cada taquilla, y {C} braquiópodos sueltos fuera. ¿Cuál es el total exacto de braquiópodos?"
+    },
+    {
+      "shell_id": "ws_dev_007",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add",
+      "has_distractor": true,
+      "noun_triple": [
+        "demijohns",
+        "rhombohedrons",
+        "templates"
+      ],
+      "template": "La bitácora registra {A} garrafones con {B} romboedros en cada garrafón, más {C} romboedros sueltos fuera. En la repisa lateral hay {U} plantillas; ese material auxiliar no guarda relación con los romboedros y queda fuera del cálculo. ¿Cuál es el total exacto de romboedros?"
+    },
+    {
+      "shell_id": "ws_dev_008",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "jarlets",
+        "varistors",
+        "holdfasts"
+      ],
+      "template": "Registre du stock : {A} petits bocaux contenant {B} varistances par bocal, plus {C} varistances en vrac. Quel est le nombre total de varistances ?"
+    },
+    {
+      "shell_id": "ws_dev_009",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add",
+      "has_distractor": true,
+      "noun_triple": [
+        "pithoi",
+        "tektites",
+        "pantographs"
+      ],
+      "template": "La fiche de restauration consigne {A} jarres avec {B} tectites dans chaque jarre, plus {C} tectites hors des jarres. Sur l’étagère latérale figurent {U} pantographes ; ces appareils restent sans lien avec le stock de tectites et hors du calcul. Quel est le total exact de tectites ?"
+    },
+    {
+      "shell_id": "ws_dev_010",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "sarcophagi",
+        "octahedrons",
+        "pushsticks"
+      ],
+      "template": "Werkstattnotiz: In {A} Sarkophagen liegen jeweils {B} Oktaeder; außerhalb liegen zusätzlich {C} Oktaeder. Wie viele Oktaeder sind es insgesamt?"
+    },
+    {
+      "shell_id": "ws_dev_011",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "valises",
+        "thermistors",
+        "curvimeters"
+      ],
+      "template": "In {A} Koffern liegen jeweils {B} Thermistoren; außerhalb der Koffer liegen zusätzlich {C} Thermistoren. Wie viele Thermistoren sind es insgesamt?"
+    },
+    {
+      "shell_id": "ws_dev_012",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "hatboxes",
+        "chondrules",
+        "mitreboxes"
+      ],
+      "template": "帽子箱が{A}個あり、それぞれにコンドリュールが{B}個入っています。箱の外にもコンドリュールが{C}個あります。合計のコンドリュール数を教えてもらえますか？"
+    },
+    {
+      "shell_id": "ws_dev_013",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "amphorae",
+        "dodecahedrons",
+        "spherometers"
+      ],
+      "template": "工房の記録：{A}個のアンフォラにドデカヘドロンが{B}個ずつ入り、容器の外にもドデカヘドロンが{C}個あります。合計でドデカヘドロンは何個ですか？"
+    },
+    {
+      "shell_id": "ws_dev_014",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "flacons",
+        "belemnites",
+        "benchhooks"
+      ],
+      "template": "工坊记录：{A}个小玻璃瓶内各装有{B}枚箭石，瓶外另有{C}枚箭石。总共有多少枚箭石？"
+    },
+    {
+      "shell_id": "ws_dev_015",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add",
+      "has_distractor": false,
+      "noun_triple": [
+        "kantharoi",
+        "fulgurites",
+        "feelerblades"
+      ],
+      "template": "{A}个古希腊高脚酒杯内各放有{B}件雷击玻璃管，杯外另有{C}件雷击玻璃管。雷击玻璃管总数是多少？"
+    },
+    {
+      "shell_id": "ws_dev_016",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "pyxides",
+        "icosahedrons",
+        "stencils"
+      ],
+      "template": "A detailed bench entry lists {A} pyxides, each containing {B} icosahedrons. The technician moved {C} icosahedrons out of that combined stock for inspection. On a side shelf, {U} spare stencils are logged separately and do not affect the specimen tally. How many icosahedrons remain in the stock?"
+    },
+    {
+      "shell_id": "ws_dev_017",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "tabernacles",
+        "trilobites",
+        "benchdogs"
+      ],
+      "template": "Hey, quick count for the lab: across {A} tabernacles, there are {B} trilobites in each. We set aside {C} trilobites from that stock. How many trilobites remain?"
+    },
+    {
+      "shell_id": "ws_dev_018",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "portmanteaus",
+        "geodes",
+        "protractors"
+      ],
+      "template": "Stock ledger: {A} portmanteaus, with {B} geodes per portmanteau; {C} geodes transferred out of that stock. How many geodes remain?"
+    },
+    {
+      "shell_id": "ws_dev_019",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "strongboxes",
+        "solenoids",
+        "featherboards"
+      ],
+      "template": "Bench log: {A} strongboxes each hold {B} solenoids. After {C} solenoids are removed from the combined stock, how many solenoids remain?"
+    },
+    {
+      "shell_id": "ws_dev_020",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "canisters",
+        "tektites",
+        "benchdogs"
+      ],
+      "template": "The workshop stores {B} tektites in each of {A} canisters. If {C} tektites are removed from the full stock, how many tektites remain?"
+    },
+    {
+      "shell_id": "ws_dev_021",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "gallipots",
+        "octahedrons",
+        "protractors"
+      ],
+      "template": "A workshop record lists {A} gallipots, with {B} octahedrons packed in each; {C} octahedrons were removed from the combined stock during inspection. The side shelf holds {U} protractors, logged separately and unrelated to the specimen tally. How many octahedrons remain?"
+    },
+    {
+      "shell_id": "ws_dev_022",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "lekythoi",
+        "thermistors",
+        "featherboards"
+      ],
+      "template": "Hola, en el taller hay {A} lecitos con {B} termistores por lecito; se retiraron {C} termistores del inventario común. ¿Cuántos termistores quedan?"
+    },
+    {
+      "shell_id": "ws_dev_023",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "relikaries",
+        "chondrules",
+        "ellipsographs"
+      ],
+      "template": "Inventario: {A} relicarios con {B} cóndrulos por relicario; se apartaron {C} cóndrulos del total. ¿Cuántos cóndrulos quedan?"
+    },
+    {
+      "shell_id": "ws_dev_024",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "urnlets",
+        "dodecahedrons",
+        "sawhorses"
+      ],
+      "template": "Carnet d’atelier — Stock relevé : {A} urnettes ; chaque urnette contient {B} dodécaèdres. {C} dodécaèdres sont retirés du stock. Combien de dodécaèdres restent dans le stock ?"
+    },
+    {
+      "shell_id": "ws_dev_025",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "bandboxes",
+        "belemnites",
+        "opisometers"
+      ],
+      "template": "Dans l’atelier, {A} boîtes à chapeaux contiennent {B} bélemnites par boîte. Après retrait de {C} bélemnites du stock regroupé, combien de bélemnites restent ?"
+    },
+    {
+      "shell_id": "ws_dev_026",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "lockers",
+        "fulgurites",
+        "shootingboards"
+      ],
+      "template": "Kurze Frage fürs Team: In den {A} Schließfächern liegen jeweils {B} Fulgurite. Aus dem Gesamtbestand werden {C} Fulgurite entnommen. Wie viele Fulgurite bleiben im Bestand?"
+    },
+    {
+      "shell_id": "ws_dev_027",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "demijohns",
+        "icosahedrons",
+        "micrometerscrews"
+      ],
+      "template": "Für die Werkstattnotiz: In den {A} Korbflaschen liegen jeweils {B} Ikosaeder. Aus dem Gesamtbestand werden {C} Ikosaeder ausgesondert. Auf dem Seitenregal liegen außerdem {U} Mikrometerschrauben; dieser separate Bestand beeinflusst die Rechnung nicht. Wie viele Ikosaeder bleiben im Bestand?"
+    },
+    {
+      "shell_id": "ws_dev_028",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "jarlets",
+        "trilobites",
+        "spokeshaves"
+      ],
+      "template": "在庫記録：{A}個の小びんに、各小びんあたり{B}個のトリロバイトを保管。そこから{C}個のトリロバイトを取り出し。残るトリロバイトは何個？"
+    },
+    {
+      "shell_id": "ws_dev_029",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "pithoi",
+        "geodes",
+        "anvilblocks"
+      ],
+      "template": "作業記録：{A}個のピトスに、各容器あたり{B}個のジオードを保管。そこから{C}個のジオードを取り分けた。脇の棚には{U}個の金床ブロックを別記し、ジオードの在庫計算には含めない。残るジオードは何個？"
+    },
+    {
+      "shell_id": "ws_dev_030",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "sarcophagi",
+        "solenoids",
+        "templates"
+      ],
+      "template": "实验台记录：{A}具石棺内各存放{B}个螺线管。取出{C}个螺线管后，剩余多少个螺线管？"
+    },
+    {
+      "shell_id": "ws_dev_031",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "valises",
+        "ammonites",
+        "holdfasts"
+      ],
+      "template": "题目：{A}个手提箱里，每个箱子装有{B}个菊石。取出{C}个菊石后，还剩多少个菊石？"
+    },
+    {
+      "shell_id": "ws_dev_032",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "two_term_sum",
+      "has_distractor": true,
+      "noun_triple": [
+        "hatboxes",
+        "nodules",
+        "pantographs"
+      ],
+      "template": "The inventory note lists {A} hatboxes holding {B} nodules each, plus {C} more hatboxes holding {D} nodules each. A separate shelf holds {U} pantographs, logged outside the specimen count. How many nodules are recorded across the hatboxes?"
+    },
+    {
+      "shell_id": "ws_dev_033",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "amphorae",
+        "toroids",
+        "pushsticks"
+      ],
+      "template": "Quick archive tally: {A} amphorae hold {B} toroids each. A separate section has {C} amphorae, each holding {D} toroids. What is the combined total of toroids?"
+    },
+    {
+      "shell_id": "ws_dev_034",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "flacons",
+        "crinoids",
+        "curvimeters"
+      ],
+      "template": "Stock tally: {A} flacons, with {B} crinoids per flacon; {C} additional flacons, with {D} crinoids per flacon. What is the total crinoid count in stock?"
+    },
+    {
+      "shell_id": "ws_dev_035",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "kantharoi",
+        "stalactites",
+        "mitreboxes"
+      ],
+      "template": "Bench log: {A} kantharoi, each holding {B} stalactites; {C} kantharoi, each holding {D} stalactites. What is the combined total number of stalactites?"
+    },
+    {
+      "shell_id": "ws_dev_036",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "pyxides",
+        "gyrators",
+        "spherometers"
+      ],
+      "template": "The storeroom holds {A} pyxides, each containing {B} gyrators. A separate set holds {C} pyxides, each containing {D} gyrators. How many gyrators are there altogether?"
+    },
+    {
+      "shell_id": "ws_dev_037",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "tabernacles",
+        "brachiopods",
+        "benchhooks"
+      ],
+      "template": "Hey, quick inventory check: {A} tabernacles hold {B} brachiopods each. A separate batch of {C} tabernacles holds {D} brachiopods each. What is the combined brachiopod count?"
+    },
+    {
+      "shell_id": "ws_dev_038",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "portmanteaus",
+        "rhombohedrons",
+        "feelerblades"
+      ],
+      "template": "Stockroom ledger: Section A holds {A} portmanteaus, with {B} rhombohedrons in each; Section B holds {C} portmanteaus, with {D} rhombohedrons in each. What is the exact combined count of rhombohedrons?"
+    },
+    {
+      "shell_id": "ws_dev_039",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "strongboxes",
+        "varistors",
+        "stencils"
+      ],
+      "template": "Registro de taller: {A} cajas fuertes contienen {B} varistores por caja; {C} cajas fuertes contienen {D} varistores por caja. ¿Cuál es el total de varistores?"
+    },
+    {
+      "shell_id": "ws_dev_040",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "two_term_sum",
+      "has_distractor": true,
+      "noun_triple": [
+        "canisters",
+        "geodes",
+        "benchhooks"
+      ],
+      "template": "En la hoja de existencias del taller, {A} bidones contienen {B} geodas por bidón y {C} bidones contienen {D} geodas por bidón. En el estante lateral quedan {U} ganchos de banco, registrados aparte y sin relación con las geodas. ¿Cuál es el total de geodas?"
+    },
+    {
+      "shell_id": "ws_dev_041",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "classic_school_problem",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "gallipots",
+        "solenoids",
+        "feelerblades"
+      ],
+      "template": "{A} pots à pharmacie contiennent chacun {B} solénoïdes. {C} pots à pharmacie contiennent chacun {D} solénoïdes. Quel est le nombre total de solénoïdes ?"
+    },
+    {
+      "shell_id": "ws_dev_042",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "conversational_chat",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "lekythoi",
+        "ammonites",
+        "stencils"
+      ],
+      "template": "Salut, {A} lécythes contiennent {B} ammonites par lécythe, et {C} lécythes contiennent {D} ammonites par lécythe. Quel est le total exact d’ammonites ?"
+    },
+    {
+      "shell_id": "ws_dev_043",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "relikaries",
+        "nodules",
+        "benchdogs"
+      ],
+      "template": "Lagerbuch: {A} Reliquiare mit jeweils {B} Knollen; {C} Reliquiare mit jeweils {D} Knollen. Wie viele Knollen umfasst der Gesamtbestand?"
+    },
+    {
+      "shell_id": "ws_dev_044",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "urnlets",
+        "toroids",
+        "protractors"
+      ],
+      "template": "Werkstattnotiz: {A} kleine Urnen mit jeweils {B} Toroiden; {C} kleine Urnen mit jeweils {D} Toroiden. Wie viele Toroide liegen insgesamt vor?"
+    },
+    {
+      "shell_id": "ws_dev_045",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "classic_school_problem",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "bandboxes",
+        "crinoids",
+        "featherboards"
+      ],
+      "template": "{A}個の帽子箱にそれぞれ{B}体のウミユリが入っています。さらに、{C}個の帽子箱にそれぞれ{D}体のウミユリが入っています。ウミユリは合計で何体ありますか？"
+    },
+    {
+      "shell_id": "ws_dev_046",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "conversational_chat",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "lockers",
+        "stalactites",
+        "ellipsographs"
+      ],
+      "template": "ねえ、ロッカーの在庫確認をしているんだけど、{A}個のロッカーにはそれぞれ{B}本の鍾乳石があり、{C}個のロッカーにはそれぞれ{D}本の鍾乳石があるよ。鍾乳石は合計で何本？"
+    },
+    {
+      "shell_id": "ws_dev_047",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "two_term_sum",
+      "has_distractor": false,
+      "noun_triple": [
+        "demijohns",
+        "gyrators",
+        "sawhorses"
+      ],
+      "template": "库存记录：{A}个大肚玻璃瓶，每个瓶里装有{B}个回转器；{C}个大肚玻璃瓶，每个瓶里装有{D}个回转器。回转器合计有多少个？"
+    },
+    {
+      "shell_id": "ws_dev_048",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "two_term_sum",
+      "has_distractor": true,
+      "noun_triple": [
+        "jarlets",
+        "brachiopods",
+        "opisometers"
+      ],
+      "template": "库存记录写明，{A}个小罐内各装有{B}只腕足动物，另有{C}个小罐内各装有{D}只腕足动物。侧架上另存{U}台曲线测量仪，这批器具单独登记，与腕足动物数量无关。腕足动物合计有多少只？"
+    },
+    {
+      "shell_id": "ws_dev_049",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "diff_mul",
+      "has_distractor": true,
+      "noun_triple": [
+        "pithoi",
+        "rhombohedrons",
+        "shootingboards"
+      ],
+      "template": "The curator’s field note records {C} pithoi, each starting with {A} rhombohedrons. Remove {B} rhombohedrons from every pithos, with that removal applied to each vessel. The side shelf holds {U} shootingboards, logged separately and unrelated to the rhombohedron count. What exact total of rhombohedrons remains across the pithoi?"
+    },
+    {
+      "shell_id": "ws_dev_050",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "sarcophagi",
+        "varistors",
+        "micrometerscrews"
+      ],
+      "template": "Bench notebook: Each of {C} sarcophagi holds {A} varistors. Remove {B} varistors from each sarcophagus. What exact count of varistors remains across the sarcophagi?"
+    },
+    {
+      "shell_id": "ws_dev_051",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "valises",
+        "tektites",
+        "spokeshaves"
+      ],
+      "template": "Each of {C} valises contains {A} tektites. Remove {B} tektites from each valise. What exact total of tektites remains across the valises?"
+    },
+    {
+      "shell_id": "ws_dev_052",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "hatboxes",
+        "octahedrons",
+        "anvilblocks"
+      ],
+      "template": "Hey, each of {C} hatboxes has {A} octahedrons. If we take {B} octahedrons out of every hatbox, what exact total remains across the hatboxes?"
+    },
+    {
+      "shell_id": "ws_dev_053",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "amphorae",
+        "thermistors",
+        "templates"
+      ],
+      "template": "Stock tally: {C} amphorae, each stocked with {A} thermistors. Remove {B} thermistors from each amphora. How many thermistors remain across the amphorae?"
+    },
+    {
+      "shell_id": "ws_dev_054",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "flacons",
+        "chondrules",
+        "holdfasts"
+      ],
+      "template": "Bench notebook: Each of {C} flacons contains {A} chondrules. Remove {B} chondrules from each flacon. What exact quantity of chondrules remains across the flacons?"
+    },
+    {
+      "shell_id": "ws_dev_055",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "kantharoi",
+        "dodecahedrons",
+        "pantographs"
+      ],
+      "template": "Across {C} kantharoi, each kantharos starts with {A} dodecahedrons. Remove {B} dodecahedrons from each kantharos. How many dodecahedrons remain in total?"
+    },
+    {
+      "shell_id": "ws_dev_056",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "conversational_chat",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "pyxides",
+        "belemnites",
+        "pushsticks"
+      ],
+      "template": "Hola, cada píxide contenía {A} belemnitas; se retiraron {B} belemnitas de cada píxide. Tenemos {C} píxides. ¿Cuántas belemnitas quedan en total?"
+    },
+    {
+      "shell_id": "ws_dev_057",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "tabernacles",
+        "fulgurites",
+        "curvimeters"
+      ],
+      "template": "Inventario: cada tabernáculo contiene {A} fulguritas; se retiran {B} fulguritas de cada tabernáculo. Hay {C} tabernáculos. ¿Cuántas fulguritas quedan en total?"
+    },
+    {
+      "shell_id": "ws_dev_058",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "portmanteaus",
+        "icosahedrons",
+        "mitreboxes"
+      ],
+      "template": "Carnet d’atelier : chaque malle contient {A} icosaèdres; {B} icosaèdres sont retirés de chaque malle. Le lot compte {C} malles. Combien d’icosaèdres restent au total ?"
+    },
+    {
+      "shell_id": "ws_dev_059",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "diff_mul",
+      "has_distractor": true,
+      "noun_triple": [
+        "strongboxes",
+        "trilobites",
+        "spherometers"
+      ],
+      "template": "Note d’atelier : chaque coffre-fort contenait {A} trilobites; {B} trilobites ont été retirés de chaque coffre-fort. Le lot comprend {C} coffres-forts. Sur l’étagère latérale, {U} sphéromètres sont consignés séparément, sans effet sur le lot. Combien de trilobites restent au total dans les coffres-forts ?"
+    },
+    {
+      "shell_id": "ws_dev_060",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "classic_school_problem",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "canisters",
+        "rhombohedrons",
+        "curvimeters"
+      ],
+      "template": "Jeder Kanister enthält {A} Rhomboeder. Aus jedem Kanister werden {B} Rhomboeder entnommen. Insgesamt gibt es {C} Kanister. Wie viele Rhomboeder bleiben insgesamt übrig?"
+    },
+    {
+      "shell_id": "ws_dev_061",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "diff_mul",
+      "has_distractor": true,
+      "noun_triple": [
+        "gallipots",
+        "varistors",
+        "mitreboxes"
+      ],
+      "template": "In jedem Salbentöpfchen liegen {A} Varistoren. Aus jedem Salbentöpfchen werden {B} Varistoren entnommen. Insgesamt gibt es {C} Salbentöpfchen. Auf dem Seitentisch stehen außerdem {U} Gehrungsladen, separat erfasst und ohne Einfluss auf den Bestand. Wie viele Varistoren bleiben in den Salbentöpfchen?"
+    },
+    {
+      "shell_id": "ws_dev_062",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "conversational_chat",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "lekythoi",
+        "tektites",
+        "spherometers"
+      ],
+      "template": "各レキュトス壺には{A}個のテクタイトがあり、各壺からテクタイトを{B}個取り除く。壺は{C}個ある。全ての壺に残るテクタイトの合計はいくつ？"
+    },
+    {
+      "shell_id": "ws_dev_063",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "relikaries",
+        "octahedrons",
+        "benchhooks"
+      ],
+      "template": "在庫台帳：各聖遺物容器にはオクタヘドロンが{A}個あり、各容器から{B}個を除いた。容器は{C}個。残るオクタヘドロンの正確な総数はいくつか？"
+    },
+    {
+      "shell_id": "ws_dev_064",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "urnlets",
+        "thermistors",
+        "feelerblades"
+      ],
+      "template": "实验台记录：每个小瓮装有{A}个热敏电阻，每个小瓮取出{B}个热敏电阻。共有{C}个小瓮。所有小瓮剩余热敏电阻合计多少？"
+    },
+    {
+      "shell_id": "ws_dev_065",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "classic_school_problem",
+      "dag_shape": "diff_mul",
+      "has_distractor": false,
+      "noun_triple": [
+        "bandboxes",
+        "chondrules",
+        "stencils"
+      ],
+      "template": "数学题：每个帽盒装有{A}个球粒，从每个帽盒取出{B}个球粒。共有{C}个帽盒。所有帽盒剩余球粒的总数是多少？"
+    },
+    {
+      "shell_id": "ws_dev_066",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add_div",
+      "has_distractor": true,
+      "noun_triple": [
+        "lockers",
+        "dodecahedrons",
+        "benchdogs"
+      ],
+      "template": "The storeroom log says {A} lockers, each holding {B} dodecahedrons, were emptied into a shared pool with {C} loose dodecahedrons. The combined pool is divided equally among {D} identical cartons. On a side shelf, {U} benchdogs are logged separately and do not affect the pool. How many dodecahedrons go into each carton?"
+    },
+    {
+      "shell_id": "ws_dev_067",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "demijohns",
+        "belemnites",
+        "protractors"
+      ],
+      "template": "Hey, we have {A} demijohns, each holding {B} belemnites. Add {C} loose belemnites, then divide the full lot evenly into {D} identical cartons. How many belemnites go in each carton?"
+    },
+    {
+      "shell_id": "ws_dev_068",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "jarlets",
+        "fulgurites",
+        "featherboards"
+      ],
+      "template": "Stockroom tally: {A} jarlets, each holding {B} fulgurites; add {C} loose fulgurites, then divide the full stock equally among {D} parcels. How many fulgurites go in each parcel?"
+    },
+    {
+      "shell_id": "ws_dev_069",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "pithoi",
+        "icosahedrons",
+        "ellipsographs"
+      ],
+      "template": "Bench note: {A} pithoi hold {B} icosahedrons per pithos; add {C} loose icosahedrons, then divide the complete specimen pool equally among {D} labeled trays. How many icosahedrons go in each tray?"
+    },
+    {
+      "shell_id": "ws_dev_070",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "sarcophagi",
+        "trilobites",
+        "sawhorses"
+      ],
+      "template": "A museum has {A} sarcophagi with {B} trilobites per sarcophagus, plus {C} loose trilobites. The entire collection is split evenly among {D} display cases. How many trilobites go in each case?"
+    },
+    {
+      "shell_id": "ws_dev_071",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "valises",
+        "geodes",
+        "opisometers"
+      ],
+      "template": "Hey, we have {A} valises with {B} geodes per valise, plus {C} loose geodes. We’re splitting the whole lot evenly among {D} parcels—how many geodes go in each parcel?"
+    },
+    {
+      "shell_id": "ws_dev_072",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "hatboxes",
+        "solenoids",
+        "shootingboards"
+      ],
+      "template": "Stockroom tally: {A} hatboxes, each holding {B} solenoids; add {C} loose solenoids, then divide the full stock equally among {D} cartons. How many solenoids go in each carton?"
+    },
+    {
+      "shell_id": "ws_dev_073",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "amphorae",
+        "ammonites",
+        "micrometerscrews"
+      ],
+      "template": "Cuaderno de taller — registro: {A} ánforas recibidas, con {B} amonites en cada ánfora. Se agregan {C} amonites sueltos; el lote completo se reparte por igual entre {D} cajas idénticas. ¿Cuántos amonites van en cada caja?"
+    },
+    {
+      "shell_id": "ws_dev_074",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "flacons",
+        "nodules",
+        "spokeshaves"
+      ],
+      "template": "{A} frascos con {B} nódulos por frasco, más {C} nódulos sueltos. El total se reparte equitativamente en {D} cajas iguales. ¿Cuántos nódulos van en cada caja?"
+    },
+    {
+      "shell_id": "ws_dev_075",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "kantharoi",
+        "toroids",
+        "anvilblocks"
+      ],
+      "template": "Salut, {A} canthares contiennent chacun {B} toroïdes. On ajoute {C} toroïdes en vrac, puis on répartit le tout à parts égales dans {D} boîtes identiques. Tu peux me dire combien de toroïdes chaque boîte reçoit ?"
+    },
+    {
+      "shell_id": "ws_dev_076",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "pyxides",
+        "crinoids",
+        "templates"
+      ],
+      "template": "Stock reçu : {A} pyxides, avec {B} crinoïdes dans chaque pyxide. Ajout en vrac : {C} crinoïdes. Répartition à parts égales entre {D} boîtes identiques. Quantité de crinoïdes par boîte ?"
+    },
+    {
+      "shell_id": "ws_dev_077",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "tabernacles",
+        "stalactites",
+        "holdfasts"
+      ],
+      "template": "Werkstattprotokoll: {A} Tabernakel mit {B} Stalaktiten je Tabernakel; dazu {C} lose Stalaktiten. Der Gesamtbestand wird gleichmäßig auf {D} Versandkisten verteilt. Wie viele Stalaktiten kommen pro Versandkiste?"
+    },
+    {
+      "shell_id": "ws_dev_078",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "classic_school_problem",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "portmanteaus",
+        "gyrators",
+        "pantographs"
+      ],
+      "template": "{A} Reisekoffer enthalten {B} Gyratoren pro Reisekoffer sowie {C} lose Gyratoren. Der Gesamtbestand wird gleichmäßig auf {D} Kisten verteilt. Wie viele Gyratoren kommen pro Kiste?"
+    },
+    {
+      "shell_id": "ws_dev_079",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "conversational_chat",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "strongboxes",
+        "brachiopods",
+        "pushsticks"
+      ],
+      "template": "ねえ、{A}個の金庫に腕足類がそれぞれ{B}個入っていて、ばらの腕足類が{C}個あるよ。全体を{D}個の小包に均等に分けると、小包ごとの腕足類は何個？"
+    },
+    {
+      "shell_id": "ws_dev_080",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add_div",
+      "has_distractor": true,
+      "noun_triple": [
+        "canisters",
+        "icosahedrons",
+        "holdfasts"
+      ],
+      "template": "工房の記録では、受け入れた{A}個の保管容器にアイコサヘドロンが各{B}個入っており、別にアイコサヘドロンが{C}個届いた。脇の棚には今回の計算と無関係な予備固定具が{U}個置かれている。これらのアイコサヘドロンを{D}個の同じ小包に均等に分けると、小包ごとに入るアイコサヘドロンは何個か？"
+    },
+    {
+      "shell_id": "ws_dev_081",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "mul_add_div",
+      "has_distractor": false,
+      "noun_triple": [
+        "gallipots",
+        "trilobites",
+        "pantographs"
+      ],
+      "template": "入库清单：到货{A}个药罐，每个药罐装有{B}件古生代海生节肢动物化石；另有散装的{C}件古生代海生节肢动物化石。将这些化石合计后均匀装入{D}个相同包裹，每个包裹有多少件化石？"
+    },
+    {
+      "shell_id": "ws_dev_082",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "mul_add_div",
+      "has_distractor": true,
+      "noun_triple": [
+        "lekythoi",
+        "geodes",
+        "pushsticks"
+      ],
+      "template": "展览馆收到{A}只古式油瓶，每只瓶中装有{B}颗晶石；整理时又添入{C}颗散装晶石，再把全部晶石平均装入{D}个相同礼盒。登记页还提到侧架上另放着{U}根备用推杆，这些推杆与晶石分装无关，不计入礼盒装载。每个礼盒装有多少颗晶石？"
+    },
+    {
+      "shell_id": "ws_dev_083",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "chain_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "relikaries",
+        "solenoids",
+        "curvimeters"
+      ],
+      "template": "The relikaries hold {A} solenoids. An opening dispatch sends {B} solenoids out; a separate later dispatch sends {C} solenoids out. The side log lists {U} curvimeters, unrelated to the solenoid stock. How many solenoids remain in the relikaries?"
+    },
+    {
+      "shell_id": "ws_dev_084",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "urnlets",
+        "ammonites",
+        "mitreboxes"
+      ],
+      "template": "Bench log: The urnlets contain {A} ammonites. A transfer sends {B} ammonites out; a separate later transfer sends {C} ammonites out. How many ammonites remain in the urnlets?"
+    },
+    {
+      "shell_id": "ws_dev_085",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "bandboxes",
+        "nodules",
+        "spherometers"
+      ],
+      "template": "Repository record: {A} nodules are stored in bandboxes. Dispatch {B} nodules in the initial transfer, then dispatch {C} nodules in a separate subsequent transfer. How many nodules remain in the bandboxes?"
+    },
+    {
+      "shell_id": "ws_dev_086",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "conversational_chat",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "lockers",
+        "toroids",
+        "benchhooks"
+      ],
+      "template": "Hey, the lockers hold {A} toroids. We sent out {B} toroids in an earlier transfer, then {C} toroids in a later transfer. How many toroids remain in the lockers?"
+    },
+    {
+      "shell_id": "ws_dev_087",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "demijohns",
+        "crinoids",
+        "feelerblades"
+      ],
+      "template": "Stockroom tally: Demijohns hold {A} crinoids. Dispatched {B} crinoids in an earlier transfer; dispatched {C} crinoids in a later transfer. How many crinoids remain in the demijohns?"
+    },
+    {
+      "shell_id": "ws_dev_088",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "jarlets",
+        "stalactites",
+        "stencils"
+      ],
+      "template": "Workshop notebook: {A} stalactites are stored in jarlets. The initial dispatch sends {B} stalactites; a separate subsequent dispatch sends {C} stalactites. How many stalactites remain in the jarlets?"
+    },
+    {
+      "shell_id": "ws_dev_089",
+      "partition": "internal_dev",
+      "language": "en",
+      "framing": "classic_school_problem",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "pithoi",
+        "gyrators",
+        "benchdogs"
+      ],
+      "template": "The pithoi repository holds {A} gyrators. During an initial transfer, curators dispatch {B} gyrators. During a later, separate transfer, curators dispatch {C} gyrators. How many gyrators remain in the repository?"
+    },
+    {
+      "shell_id": "ws_dev_090",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "conversational_chat",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "sarcophagi",
+        "brachiopods",
+        "protractors"
+      ],
+      "template": "En los sarcófagos del depósito hay {A} braquiópodos. Se despacharon {B} braquiópodos en el envío inicial y {C} braquiópodos en el envío posterior. ¿Cuántos braquiópodos quedan en los sarcófagos?"
+    },
+    {
+      "shell_id": "ws_dev_091",
+      "partition": "internal_dev",
+      "language": "es",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "chain_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "valises",
+        "rhombohedrons",
+        "featherboards"
+      ],
+      "template": "En las valijas del depósito hay {A} romboedros. Se enviaron {B} romboedros en el despacho inicial y {C} romboedros en el despacho posterior. En el estante lateral hay {U} peines de sujeción de repuesto, ajenos al recuento de romboedros. ¿Cuántos romboedros quedan en las valijas?"
+    },
+    {
+      "shell_id": "ws_dev_092",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "hatboxes",
+        "varistors",
+        "ellipsographs"
+      ],
+      "template": "Registre de stock : les boîtes à chapeaux contiennent {A} varistances. L’envoi initial a emporté {B} varistances, puis l’envoi suivant {C} varistances. Combien de varistances restent dans les boîtes à chapeaux ?"
+    },
+    {
+      "shell_id": "ws_dev_093",
+      "partition": "internal_dev",
+      "language": "fr",
+      "framing": "noisy_narrative_red_herring",
+      "dag_shape": "chain_sub",
+      "has_distractor": true,
+      "noun_triple": [
+        "amphorae",
+        "tektites",
+        "sawhorses"
+      ],
+      "template": "Carnet du dépôt : les amphores renferment {A} tectites. L’envoi initial a expédié {B} tectites, puis la livraison séparée a emporté {C} tectites. Le registre annexe mentionne {U} tréteaux de sciage, sans lien avec le stock de tectites. Combien de tectites restent dans les amphores ?"
+    },
+    {
+      "shell_id": "ws_dev_094",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "flacons",
+        "octahedrons",
+        "opisometers"
+      ],
+      "template": "Werkbanknotiz: In den Flakons liegen {A} Oktaeder. Beim Anfangsversand gingen {B} Oktaeder ab; später verließen {C} Oktaeder das Lager in getrennter Sendung. Wie viele Oktaeder bleiben in den Flakons?"
+    },
+    {
+      "shell_id": "ws_dev_095",
+      "partition": "internal_dev",
+      "language": "de",
+      "framing": "classic_school_problem",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "kantharoi",
+        "thermistors",
+        "shootingboards"
+      ],
+      "template": "In den Krügen befinden sich {A} Thermistoren. {B} Thermistoren werden vorab aus den Krügen versandt; später werden getrennt davon {C} Thermistoren aus den Krügen versandt. Wie viele Thermistoren bleiben in den Krügen?"
+    },
+    {
+      "shell_id": "ws_dev_096",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "conversational_chat",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "pyxides",
+        "chondrules",
+        "micrometerscrews"
+      ],
+      "template": "連絡なんだけど、保管庫のピュクシスにはコンドリュールが{A}個あるよ。発送で{B}個を出し、別便で{C}個を出したんだ。ピュクシスに残るコンドリュールは何個？"
+    },
+    {
+      "shell_id": "ws_dev_097",
+      "partition": "internal_dev",
+      "language": "ja",
+      "framing": "shopkeeper_ledger",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "tabernacles",
+        "dodecahedrons",
+        "spokeshaves"
+      ],
+      "template": "在庫記録：聖櫃に保管中のドデカヘドロンは{A}個。出庫で{B}個、続く別便で{C}個を出荷。聖櫃に残るドデカヘドロンは何個か？"
+    },
+    {
+      "shell_id": "ws_dev_098",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "craft_lab_notebook",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "portmanteaus",
+        "belemnites",
+        "anvilblocks"
+      ],
+      "template": "工坊记录：旅行箱内存有{A}块箭石；先发出{B}块箭石，随后另行发出{C}块箭石。旅行箱内还剩多少块箭石？"
+    },
+    {
+      "shell_id": "ws_dev_099",
+      "partition": "internal_dev",
+      "language": "zh",
+      "framing": "classic_school_problem",
+      "dag_shape": "chain_sub",
+      "has_distractor": false,
+      "noun_triple": [
+        "strongboxes",
+        "fulgurites",
+        "templates"
+      ],
+      "template": "保险箱库房里存放着{A}件雷击玻璃。先调出{B}件雷击玻璃，随后调出{C}件雷击玻璃。保险箱库房还剩多少件雷击玻璃？"
+    }
+  ]
+}

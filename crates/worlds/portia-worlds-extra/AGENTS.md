@@ -6,10 +6,10 @@ This crate owns both implementations. Keep it independent of `portia-nursery`, `
 ## Category worlds (`src/category/`)
 
 - `tape.rs`: partitioned `LatentRootId` and label-keyed `ChoiceTape` replay. Preserve draw labels, order, and fork paths.
-- `world.rs`, `lexicon.rs`: typed values, scenario bank, and disjoint `CalibrationFit`, `InternalDev`, `InternalFresh` inventories. Never fit on `InternalFresh`.
+- `world/` (`mod.rs`, `values.rs`, `bank.rs`), `lexicon.rs`: typed values (`RationalValue`, `SemanticValue`), scenario bank (`CategoryScenarioBankJson`), and disjoint `CalibrationFit`, `InternalDev`, `InternalFresh` inventories. Never fit on `InternalFresh`.
 - `morphism.rs`, `shrink.rs`: Hamming-1 twins, held-constant digests, and container-before-leaf shrinking.
 - `discourse/`: discourse frames, output contracts, and the primary renderer. `generate/` builds worlds, paired recipes (`twins.rs`), witnesses and reference responses (`witness.rs`).
-- `reduction/`: typed premise DAGs, exact algebraic certificates, and the primary renderer. `generate/` separates algebra-specific premise builders, option construction, upstream stages and twin transformations.
+- `reduction/`: typed premise DAGs (`dag.rs`), exact algebraic certificates (`algebra/`), and the primary renderer (`render_primary.rs`). `generate/` separates algebra-specific premise builders, option construction, upstream stages and twin transformations. `word_shells/` (`mod.rs`, `lexicon_tables.rs`, `validate.rs`, `slots.rs`, `instantiate.rs`, `twins.rs`) embeds the 300-shell parameterized `Luna` multilingual word-problem bank (`CalibrationFit ⊥ InternalDev`, 6 languages × 5 framings × 6 algebraic DAG shapes, 0 runtime I/O) lowering 1-digit (`GSM8K`) to 7-digit (`GSM-Hard`) instances and Hamming-1 twins (`FramingFlip`, `MultilingualFlip`, `MagnitudePanic`, `RedHerringDistractor`) into `ReductionWorldSpec`.
 - `oracle/mod.rs`: observation and verdict types and the `CategoryGrader` contract. Never pass rendered prompts to the grader.
 - `oracle/evaluate.rs` combines discourse witness/termination checks (`discourse.rs`), committed choices (`options.rs`), conclusion parsing (`anchors.rs`), and semantic matching (`semantic.rs`).
 
