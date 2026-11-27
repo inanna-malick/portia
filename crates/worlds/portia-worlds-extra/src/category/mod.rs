@@ -43,6 +43,17 @@ pub use oracle::{
     QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
     QWEN3_TOOL_CALL_CLOSE_TOKEN_ID, QWEN3_TOOL_CALL_OPEN_TOKEN_ID,
 };
+pub use reduction::word_shells::{
+    arb_word_problem_instance, arb_word_problem_instance_in_band, arb_word_shell_twin_pair,
+    draw_slot_values_for_shape, generate_word_shell_twin_from_tapes, generate_word_shell_twin_pair,
+    instantiate_word_problem, instantiate_word_problem_with_shell,
+    lower_word_problem_to_reduction_world, synthesize_reference_word_problem_observation,
+    validate_word_problem_shell, validate_word_problem_shell_bank, InstantiatedWordProblem,
+    WordProblemDagShape, WordProblemFraming, WordProblemMagnitudeBand, WordProblemShell,
+    WordProblemShellBank, WordProblemSlotValues, WordShellError, WordShellLanguage,
+    WordShellTwinKind, WordShellTwinPair, WordShellTwinRecipe, LUNA_WORD_SHELL_BANK_SCHEMA_VERSION,
+    LUNA_WORD_SHELL_RENDERER_ID,
+};
 pub use reduction::{
     arb_reduction_twin_pair, arb_reduction_world_spec, generate_reduction_twin_pair,
     generate_reduction_world, solve_reduction_certificate, solve_reduction_world_expected_answer,
