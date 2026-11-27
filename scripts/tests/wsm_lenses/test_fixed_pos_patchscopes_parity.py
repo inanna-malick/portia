@@ -98,6 +98,19 @@ def _count_hooks(model: torch.nn.Module) -> int:
 
 
 class TestR213bPatchscopesParity(unittest.TestCase):
+    def test_bf16_head_and_patchscope_neuron_scan(self) -> None:
+        tok = _WordLevelToyTokenizer()
+        cfg = Qwen3Config(vocab_size=len(tok.get_vocab()) + 4, hidden_size=16,
+                          intermediate_size=32, num_hidden_layers=1,
+                          num_attention_heads=2, num_key_value_heads=2, head_dim=8)
+        model = Qwen3ForCausalLM(cfg).to(dtype=torch.bfloat16).eval()
+        analyzer = HeadAndPatchscopeAnalyzer(model, tok, model_name="Qwen/Qwen3-0.6B")
+        result = analyzer.compute_full_head_and_source_attribution("Next action", token_pos=1)
+        neuron = result["target_neuron"]
+        self.assertEqual(neuron["layer"], 0)
+        self.assertIn(neuron["col_idx"], range(cfg.intermediate_size))
+        self.assertTrue(torch.isfinite(torch.tensor(neuron["neuron_dla"])).item())
+
     def test_fixed_t_patch_differs_from_step0_only_bug_and_matches_branch_tree_xray(self) -> None:
         torch.manual_seed(515)
         tok = _WordLevelToyTokenizer()
