@@ -364,17 +364,26 @@ def _eval_tensor_vm_state_mask(
 def _step_tensor_vm_token(
     vm: TorchTensorVm,
     tid: int,
+    *,
+    compute_output: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     idx = int(tid)
     if 0 <= idx < vm.V:
-        out = vm.step_batch(torch.tensor([idx], device=vm.dev, dtype=torch.long))
-        return out.emit_active, out.constraint_mask, out.emit_logit_delta
+        t_in = torch.tensor([idx], device=vm.dev, dtype=torch.long)
+        if compute_output:
+            out = vm.step_batch(t_in)
+            assert out is not None
+            return out.emit_active, out.constraint_mask, out.emit_logit_delta
+        vm.step_batch(t_in, compute_output=False)
+        return vm._all_true_b[:0], vm._all_true_cmask[:0], vm._zero_f32[:0]
     if bool((vm.draining != 0).any()):
         vm.draining.zero_()
         vm.emit_pos.zero_()
         vm.emit_len.zero_()
         vm.last_emit.fill_(-1)
         vm._reset_lanes(torch.ones((vm.B,), device=vm.dev, dtype=torch.bool))
+    if not compute_output:
+        return vm._all_true_b[:0], vm._all_true_cmask[:0], vm._zero_f32[:0]
     return _eval_tensor_vm_state_mask(vm)
 
 
@@ -386,16 +395,13 @@ def _prepare_tensor_vm_for_decode(
     vm_cfg = vm.manifest.get("config") if isinstance(vm.manifest.get("config"), dict) else {}
     step_prompt = bool(vm_cfg.get("step_prompt_tokens", False))
     if step_prompt:
-        cur_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         for p_tid in prompt_history_ids:
-            cur_state = _step_tensor_vm_token(vm, int(p_tid))
+            _step_tensor_vm_token(vm, int(p_tid), compute_output=False)
         if hasattr(vm, "in_assistant") and hasattr(vm, "begin_assistant_turn"):
             not_in_asst = ~(vm.in_assistant != 0)
             if bool(not_in_asst.any()):
                 b_out = vm.begin_assistant_turn(not_in_asst)
                 return b_out.emit_active, b_out.constraint_mask, b_out.emit_logit_delta
-        if cur_state is not None:
-            return cur_state
     return _eval_tensor_vm_state_mask(vm)
 
 

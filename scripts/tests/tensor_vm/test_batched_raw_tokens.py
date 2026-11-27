@@ -941,7 +941,8 @@ class TestBatchedRawTokens(unittest.TestCase):
             )
         self.assertEqual(len(list((SCRIPTS_DIR / "qwen_worker").glob("*.py"))), 7)
         self.assertEqual(len(list((SCRIPTS_DIR / "qwen_worker" / "siblings").glob("*.py"))), 6)
-        self.assertEqual(len(list((SCRIPTS_DIR / "tests" / "tensor_vm").glob("*.py"))), 4)
+        self.assertEqual(len(list((SCRIPTS_DIR / "worker_common" / "tensor_vm").glob("*.py"))), 3)
+        self.assertEqual(len(list((SCRIPTS_DIR / "tests" / "tensor_vm").glob("*.py"))), 5)
 
 
 if __name__ == "__main__":

@@ -117,28 +117,17 @@ def _step_tensor_vm_batch_masked(
     vm: TorchTensorVm,
     token_ids_1d: torch.Tensor,
     active_mask_1d: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    *,
+    compute_output: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Step `vm` on lanes where `active_mask_1d` is True while freezing inactive lanes bit-for-bit."""
-    tids_dev = token_ids_1d.to(device=vm.dev, dtype=torch.long)
-    act_dev = active_mask_1d.to(device=vm.dev, dtype=torch.bool)
-    in_vocab = act_dev & (tids_dev >= 0) & (tids_dev < vm.V)
-    oob_drain = act_dev & (~in_vocab) & (vm.draining != 0)
-
-    saved = {attr: getattr(vm, attr).clone() for attr in _VM_STATE_ATTRS}
-    safe_tids = torch.where(in_vocab, tids_dev, torch.zeros_like(tids_dev))
-    vm.step_batch(safe_tids)
-    for attr, prev_t in saved.items():
-        cur_t = getattr(vm, attr)
-        view_m = in_vocab.reshape((vm.B,) + (1,) * (cur_t.ndim - 1))
-        setattr(vm, attr, torch.where(view_m, cur_t, prev_t))
-
-    vm.draining = torch.where(oob_drain, torch.zeros_like(vm.draining), vm.draining)
-    vm.emit_pos = torch.where(oob_drain, torch.zeros_like(vm.emit_pos), vm.emit_pos)
-    vm.emit_len = torch.where(oob_drain, torch.zeros_like(vm.emit_len), vm.emit_len)
-    vm.last_emit = torch.where(oob_drain, torch.full_like(vm.last_emit, -1), vm.last_emit)
-    vm._reset_lanes(oob_drain)
-
-    cur_out = vm.current_step_output()
+    cur_out = vm.step_batch(
+        token_ids_1d,
+        lane_mask=active_mask_1d,
+        compute_output=compute_output,
+    )
+    if not compute_output or cur_out is None:
+        return None
     return (
         cur_out.emit_active.to(device=vm.dev, dtype=torch.bool),
         cur_out.constraint_mask.to(device=vm.dev, dtype=torch.bool),
@@ -159,17 +148,19 @@ def _prepare_tensor_vm_for_decode_batch(
         batch_b = len(prompts_token_ids)
         l_max = max((len(p) for p in prompts_token_ids), default=0)
         if l_max > 0:
-            prompt_mat = torch.zeros((batch_b, l_max), dtype=torch.long, device="cpu")
-            valid_mat = torch.zeros((batch_b, l_max), dtype=torch.bool, device="cpu")
+            prompt_mat = torch.zeros((l_max, batch_b), dtype=torch.long, device="cpu")
+            valid_mat = torch.zeros((l_max, batch_b), dtype=torch.bool, device="cpu")
             for b_idx, p_ids in enumerate(prompts_token_ids):
                 plen = len(p_ids)
                 if plen > 0:
-                    prompt_mat[b_idx, :plen] = torch.tensor(p_ids, dtype=torch.long, device="cpu")
-                    valid_mat[b_idx, :plen] = True
+                    prompt_mat[:plen, b_idx] = torch.tensor(p_ids, dtype=torch.long, device="cpu")
+                    valid_mat[:plen, b_idx] = True
             prompt_dev = prompt_mat.to(device=vm.dev)
             valid_dev = valid_mat.to(device=vm.dev)
             for col in range(l_max):
-                _step_tensor_vm_batch_masked(vm, prompt_dev[:, col], valid_dev[:, col])
+                _step_tensor_vm_batch_masked(
+                    vm, prompt_dev[col], valid_dev[col], compute_output=False
+                )
         not_in_asst = ~(vm.in_assistant != 0)
         if bool(not_in_asst.any()):
             b_out = vm.begin_assistant_turn(not_in_asst)
@@ -201,8 +192,13 @@ def _apply_tensor_vm_to_logits_batch(
     dev_l = raw_logits.device
     alive_dev = alive_mask.to(device=dev_l, dtype=torch.bool)
     emit_dev = cur_emit_act.to(device=dev_l, dtype=torch.bool)
-    cmask_dev = cur_cmask.to(device=dev_l, dtype=torch.bool)
-    has_disallow = ~cmask_dev.all(dim=-1)
+    is_static_all_true = cur_cmask is getattr(vm, "_all_true_cmask", None)
+    cmask_dev = (
+        cur_cmask
+        if cur_cmask.device == dev_l and cur_cmask.dtype == torch.bool
+        else cur_cmask.to(device=dev_l, dtype=torch.bool)
+    )
+    has_disallow = torch.zeros_like(emit_dev) if is_static_all_true else (~cmask_dev.all(dim=-1))
     lane_act = alive_dev & (emit_dev | has_disallow)
     if not bool(lane_act.any()):
         return raw_logits, lane_act
@@ -214,20 +210,22 @@ def _apply_tensor_vm_to_logits_batch(
     v_common = min(v_logits, v_vm)
 
     emit_rows = alive_dev & emit_dev
+    mask_rows = alive_dev & has_disallow
     if v_common > 0:
-        delta_dev = cur_emit_logit_delta[:, :v_common].to(device=dev_l, dtype=torch.float32)
-        patched[:, :v_common] = torch.where(
-            emit_rows[:, None],
-            patched[:, :v_common] + delta_dev,
-            patched[:, :v_common],
-        )
-        mask_rows = alive_dev & has_disallow
-        disallowed = mask_rows[:, None] & (~cmask_dev[:, :v_common])
-        patched[:, :v_common] = torch.where(
-            disallowed,
-            patched[:, :v_common] - constraint_penalty,
-            patched[:, :v_common],
-        )
+        if bool(emit_rows.any()):
+            delta_dev = cur_emit_logit_delta[:, :v_common].to(device=dev_l, dtype=torch.float32)
+            patched[:, :v_common] = torch.where(
+                emit_rows[:, None],
+                patched[:, :v_common] + delta_dev,
+                patched[:, :v_common],
+            )
+        if bool(mask_rows.any()):
+            disallowed = mask_rows[:, None] & (~cmask_dev[:, :v_common])
+            patched[:, :v_common] = torch.where(
+                disallowed,
+                patched[:, :v_common] - constraint_penalty,
+                patched[:, :v_common],
+            )
     if v_logits > v_vm:
         patched[:, v_vm:] = torch.where(
             lane_act[:, None],
@@ -625,11 +623,14 @@ def generate_raw_tokens_batch_qwen(engine: Any, req: dict[str, Any]) -> dict[str
                         lane_consumed_generated[b_idx] += 1
 
                 if vm is not None and any(consume_flags):
-                    cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_batch_masked(
+                    step_res = _step_tensor_vm_batch_masked(
                         vm,
                         torch.tensor(sampled_tids, dtype=torch.long, device=dev),
                         torch.tensor(consume_flags, dtype=torch.bool, device=dev),
+                        compute_output=has_more_steps and any(alive_list),
                     )
+                    if step_res is not None:
+                        cur_emit_act, cur_cmask, cur_emit_logit_delta = step_res
                 if mux is not None and any(consume_flags):
                     step_mux_flags = _step_mux_lanes(sampled_tids, consume_flags)
                     flags_box[0] = step_mux_flags
