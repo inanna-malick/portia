@@ -10,7 +10,7 @@ This crate is shared by compiler and runtime consumers. Never depend on `portia-
 - `src/model_identity/inspect.rs`: fail-closed manifest inspection and worker hello verification.
 - `src/qwen_config.rs`, `src/inkling/mod.rs`: typed architecture config parsing; Inkling also hydrates Visit-41 basis files.
 - `src/wire/`: runtime manifest and receipt serde, including validated `audit/` types. Coordinate-keyed serde and cartridge headers belong to `portia-core`.
-- `src/inkling/d1_bundle/`: slab I/O, hydrated lab states, and the one reentrant lock table used by both append and compiler publication.
+- `src/inkling/d1_bundle/`: `states_io/` (checked tensor views, owned tensors, optional rows, hydration, atomic writes and slab append), hydrated lab states, and the one reentrant lock table used by both append and compiler publication.
 - `src/error.rs`: shared typed failure contract, re-exported at the compiler's original path.
 - `src/report.rs`: atomic JSON report writer shared by WSM and Exo lab.
 

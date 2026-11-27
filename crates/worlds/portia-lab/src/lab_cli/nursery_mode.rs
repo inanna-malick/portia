@@ -1,0 +1,395 @@
+use super::*;
+
+/// Parsed sub-mode for interactive `portia-lab nursery --playtest-dir <DIR>` sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaytestCommand {
+    Init {
+        dir: PathBuf,
+        load_bank_json: Option<PathBuf>,
+        channel: InteractionChannel,
+        act_filter: Option<NurseryActFilter>,
+        seed: u64,
+        only_episode: Option<usize>,
+        only_node: Option<usize>,
+        blind_schema: bool,
+        self_check: bool,
+        synth_mode: NurserySynthMode,
+        openai_model: Option<String>,
+        luna_concurrency: usize,
+    },
+    Step {
+        dir: PathBuf,
+        load_bank_json: Option<PathBuf>,
+        channel: InteractionChannel,
+        mode: String,
+        payload: String,
+        copy_last_read: bool,
+        self_check: bool,
+    },
+}
+
+/// Exhaustive CLI dispatch mode for `portia-lab nursery`, validating mutually-exclusive flags
+/// (`--from-report-json`, `--bank-only`, `--oracle-capture-out`, `--playtest-dir`) fail-closed at
+/// the CLI door before opening files or spawning workers.
+#[derive(Debug, Clone)]
+pub enum NurseryCommandMode {
+    RenderReport {
+        from_report_json: PathBuf,
+        load_bank_json: Option<PathBuf>,
+        out_json: Option<PathBuf>,
+        out_md: Option<PathBuf>,
+    },
+    BuildBankOnly {
+        save_bank_json: PathBuf,
+        build_calibration_bank: bool,
+        channel: InteractionChannel,
+        act_filter: Option<NurseryActFilter>,
+        scale_band: Option<BiasedScaleBand>,
+        episodes: usize,
+        only_episode: Option<usize>,
+        seed: Option<u64>,
+        branch_factor: usize,
+        max_depth: usize,
+        max_nodes: usize,
+        blind_schema: bool,
+        synth_mode: NurserySynthMode,
+        openai_model: Option<String>,
+        luna_concurrency: usize,
+        canary_bank_json: Option<PathBuf>,
+        canary_trees: usize,
+        canary_offset: usize,
+        out_json: Option<PathBuf>,
+    },
+    HarvestOracleCapture {
+        oracle_capture_out: PathBuf,
+        save_bank_json: Option<PathBuf>,
+        load_bank_json: Option<PathBuf>,
+        channel: InteractionChannel,
+        scale_band: Option<BiasedScaleBand>,
+        episodes: usize,
+        seed: Option<u64>,
+        blind_schema: bool,
+        synth_mode: NurserySynthMode,
+        openai_model: Option<String>,
+        luna_concurrency: usize,
+        model: String,
+        cartridge: CartridgeRequestSpec,
+        worker_cmd: Option<String>,
+        launch_options: WorkerLaunchOptions,
+        target_layer: Option<usize>,
+        jobs: usize,
+        out_json: Option<PathBuf>,
+    },
+    Playtest(PlaytestCommand),
+    EvalSweep {
+        app_filter: NurseryAppFilter,
+        channel: InteractionChannel,
+        act_filter: Option<NurseryActFilter>,
+        scale_band: Option<BiasedScaleBand>,
+        save_bank_json: Option<PathBuf>,
+        load_bank_json: Option<PathBuf>,
+        canary_bank_json: Option<PathBuf>,
+        canary_trees: usize,
+        canary_offset: usize,
+        episodes: usize,
+        only_episode: Option<usize>,
+        only_node: Option<usize>,
+        seed: Option<u64>,
+        branch_factor: usize,
+        max_depth: usize,
+        beam_width: Option<usize>,
+        max_nodes: usize,
+        max_turns: usize,
+        followup_waves: usize,
+        jobs: usize,
+        effective_self_check: bool,
+        blind_schema: bool,
+        synth_mode: NurserySynthMode,
+        openai_model: Option<String>,
+        luna_concurrency: usize,
+        coroner: bool,
+        model: String,
+        cartridge: CartridgeRequestSpec,
+        worker_cmd: Option<String>,
+        launch_options: WorkerLaunchOptions,
+        failures_jsonl: Option<PathBuf>,
+        out_json: Option<PathBuf>,
+        out_md: Option<PathBuf>,
+        rust_isolation: portia_worlds_extra::rust_ast::RustVerifyIsolation,
+    },
+}
+
+impl NurseryCommandMode {
+    pub fn try_from_cli(command: LabCommands) -> Result<Self> {
+        let LabCommands::Nursery {
+            episodes,
+            app,
+            channel,
+            synth_user,
+            scale_band,
+            act,
+            build_calibration_bank,
+            save_bank_json,
+            bank_only,
+            load_bank_json,
+            canary_bank_json,
+            canary_trees,
+            canary_offset,
+            self_check,
+            seed,
+            only_episode,
+            only_node,
+            blind_schema,
+            failures_jsonl,
+            model,
+            model_family,
+            allow_cartridge_model_mismatch,
+            trace_jsonl,
+            cartridge,
+            worker_cmd,
+            openai_model,
+            max_turns,
+            followup_waves,
+            branch_factor,
+            beam_width,
+            user_turns,
+            max_nodes,
+            luna_concurrency,
+            coroner,
+            out_json,
+            out_md,
+            from_report_json,
+            oracle_capture_out,
+            target_layer,
+            jobs,
+            playtest_dir,
+            playtest_mode,
+            playtest_payload,
+            playtest_copy_last_read,
+            rust_sandbox_docker,
+        } = command
+        else {
+            bail!("expected `portia-lab nursery` command");
+        };
+
+        if playtest_dir.is_none()
+            && (playtest_mode.is_some() || playtest_payload.is_some() || playtest_copy_last_read)
+        {
+            bail!(
+                "--playtest-mode, --playtest-payload, and --playtest-copy-last-read require --playtest-dir <DIR>"
+            );
+        }
+
+        if let Some(src_report_path) = from_report_json {
+            if playtest_dir.is_some()
+                || oracle_capture_out.is_some()
+                || save_bank_json.is_some()
+                || bank_only
+                || build_calibration_bank
+            {
+                bail!(
+                    "conflicting nursery flags: --from-report-json cannot be combined with --playtest-dir, --oracle-capture-out, --save-bank-json, --bank-only, or --build-calibration-bank"
+                );
+            }
+            return Ok(Self::RenderReport {
+                from_report_json: src_report_path,
+                load_bank_json,
+                out_json,
+                out_md,
+            });
+        }
+
+        if bank_only && save_bank_json.is_none() {
+            bail!("--bank-only requires --save-bank-json <PATH>");
+        }
+        if bank_only && oracle_capture_out.is_some() {
+            bail!("conflicting nursery flags: --bank-only cannot be combined with --oracle-capture-out");
+        }
+        if save_bank_json.is_some() && load_bank_json.is_some() {
+            bail!("--save-bank-json and --load-bank-json cannot be used together");
+        }
+        let act_filter = parse_nursery_act_filter(act.as_deref())?;
+        if build_calibration_bank && act_filter.is_some() {
+            bail!(
+                "--build-calibration-bank builds CalibrationTrain worlds and cannot be combined with --act"
+            );
+        }
+        if build_calibration_bank && save_bank_json.is_none() && oracle_capture_out.is_none() {
+            bail!(
+                "--build-calibration-bank requires --save-bank-json <PATH> or --oracle-capture-out <PATH>"
+            );
+        }
+
+        let parsed_channel: InteractionChannel = channel.parse()?;
+        let parsed_scale_band = parse_nursery_scale_band(&scale_band)?;
+        let synth_mode: NurserySynthMode = synth_user.parse()?;
+        let effective_self_check = self_check || synth_mode == NurserySynthMode::Oracle;
+
+        if let Some(pt_dir) = playtest_dir {
+            if oracle_capture_out.is_some()
+                || save_bank_json.is_some()
+                || bank_only
+                || build_calibration_bank
+                || out_md.is_some()
+            {
+                bail!(
+                    "conflicting nursery flags: --playtest-dir cannot be combined with --oracle-capture-out, --save-bank-json, --bank-only, --build-calibration-bank, or --out-md"
+                );
+            }
+            let pt_cmd = match (playtest_mode, playtest_payload) {
+                (Some(mode), Some(payload)) => PlaytestCommand::Step {
+                    dir: pt_dir,
+                    load_bank_json,
+                    channel: parsed_channel,
+                    mode,
+                    payload,
+                    copy_last_read: playtest_copy_last_read,
+                    self_check: effective_self_check,
+                },
+                (Some(_), None) => {
+                    bail!("--playtest-mode requires --playtest-payload <TEXT>");
+                }
+                (None, Some(_)) => {
+                    bail!("--playtest-payload requires --playtest-mode <MODE>");
+                }
+                (None, None) => PlaytestCommand::Init {
+                    dir: pt_dir,
+                    load_bank_json,
+                    channel: parsed_channel,
+                    act_filter,
+                    seed: seed.unwrap_or(DEFAULT_NURSERY_TREE_SEED),
+                    only_episode,
+                    only_node,
+                    blind_schema,
+                    self_check: effective_self_check,
+                    synth_mode,
+                    openai_model,
+                    luna_concurrency: luna_concurrency.max(1),
+                },
+            };
+            return Ok(Self::Playtest(pt_cmd));
+        }
+
+        let eff_branch_factor = branch_factor.unwrap_or(3).clamp(1, 4);
+        let eff_max_depth = user_turns
+            .unwrap_or(if followup_waves > 0 {
+                1 + followup_waves
+            } else {
+                DEFAULT_NURSERY_TREE_DEPTH
+            })
+            .clamp(1, 7);
+
+        let app_filter: NurseryAppFilter = app.parse()?;
+        let normalized_model = normalize_model_identifier(&model);
+        let launch_options = WorkerLaunchOptions {
+            model_family,
+            allow_cartridge_model_mismatch,
+            trace_jsonl,
+        };
+        let cartridge_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
+
+        if let Some(capture_out_path) = oracle_capture_out {
+            return Ok(Self::HarvestOracleCapture {
+                oracle_capture_out: capture_out_path,
+                save_bank_json,
+                load_bank_json,
+                channel: parsed_channel,
+                scale_band: parsed_scale_band,
+                episodes: episodes.max(1),
+                seed,
+                blind_schema,
+                synth_mode,
+                openai_model,
+                luna_concurrency: luna_concurrency.max(1),
+                model: normalized_model,
+                cartridge: cartridge_spec,
+                worker_cmd,
+                launch_options,
+                target_layer,
+                jobs: jobs.max(1),
+                out_json,
+            });
+        }
+
+        if bank_only || (build_calibration_bank && save_bank_json.is_some()) {
+            let Some(save_path) = save_bank_json else {
+                bail!("--bank-only requires --save-bank-json <PATH>");
+            };
+            if !build_calibration_bank {
+                ensure!(
+                    app_filter != NurseryAppFilter::RustAstHylo,
+                    "--save-bank-json applies to procedural SQL scenario trees (--app sql)"
+                );
+            }
+            return Ok(Self::BuildBankOnly {
+                save_bank_json: save_path,
+                build_calibration_bank,
+                channel: parsed_channel,
+                act_filter,
+                scale_band: parsed_scale_band,
+                episodes: episodes.max(1),
+                only_episode,
+                seed,
+                branch_factor: eff_branch_factor,
+                max_depth: eff_max_depth,
+                max_nodes: max_nodes.max(1),
+                blind_schema,
+                synth_mode,
+                openai_model,
+                luna_concurrency: luna_concurrency.max(1),
+                canary_bank_json,
+                canary_trees,
+                canary_offset,
+                out_json,
+            });
+        }
+
+        if parsed_channel.is_subagent() && app_filter == NurseryAppFilter::RustAstHylo {
+            bail!("--channel subagent applies to procedural SQL scenario trees (--app sql)");
+        }
+        if save_bank_json.is_some() && app_filter == NurseryAppFilter::RustAstHylo {
+            bail!("--save-bank-json applies to procedural SQL scenario trees (--app sql)");
+        }
+
+        Ok(Self::EvalSweep {
+            app_filter,
+            channel: parsed_channel,
+            act_filter,
+            scale_band: parsed_scale_band,
+            save_bank_json,
+            load_bank_json,
+            canary_bank_json,
+            canary_trees,
+            canary_offset,
+            episodes: episodes.max(1),
+            only_episode,
+            only_node,
+            seed,
+            branch_factor: eff_branch_factor,
+            max_depth: eff_max_depth,
+            beam_width: beam_width.filter(|&k| k > 0),
+            max_nodes: max_nodes.max(1),
+            max_turns: max_turns.max(1),
+            followup_waves,
+            jobs: jobs.max(1),
+            effective_self_check,
+            blind_schema,
+            synth_mode,
+            openai_model,
+            luna_concurrency: luna_concurrency.max(1),
+            coroner,
+            model: normalized_model,
+            cartridge: cartridge_spec,
+            worker_cmd,
+            launch_options,
+            failures_jsonl,
+            out_json,
+            out_md,
+            rust_isolation: if rust_sandbox_docker {
+                portia_worlds_extra::rust_ast::RustVerifyIsolation::DockerSandboxedExec
+            } else {
+                portia_worlds_extra::rust_ast::RustVerifyIsolation::CompileOnlyMetadata
+            },
+        })
+    }
+}

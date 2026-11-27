@@ -1,0 +1,230 @@
+use super::*;
+
+impl StdioQwenWorkerClient {
+    pub(super) fn rpc_generate_span(
+        &mut self,
+        mut spec: ExoIsaTurnRequestSpec,
+        capture: &CaptureRequest,
+    ) -> Result<GeneratedSpanOutcome> {
+        let eff = self.effective_capture(capture);
+        if spec.capture_sites.is_empty() && !eff.sites.is_empty() {
+            spec.capture_sites = eff.sites.clone();
+            spec.capture_residual = eff.values.includes_residual();
+        }
+        prepare_remote_safe_turn_spec(&mut spec, self.is_remote())?;
+        let req = WorkerRequest::GenerateSpan { spec };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::GeneratedSpan { output } => Ok(output),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedSpan response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    pub(super) fn rpc_generate_span_batch_settled(
+        &mut self,
+        mut specs: Vec<ExoIsaTurnRequestSpec>,
+        capture: &CaptureRequest,
+    ) -> Result<Vec<SpanBatchMemberOutcome>> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let eff = self.effective_capture(capture);
+        if !eff.sites.is_empty() {
+            let sites = eff.sites.clone();
+            let include_residual = eff.values.includes_residual();
+            for spec in &mut specs {
+                if spec.capture_sites.is_empty() {
+                    spec.capture_sites = sites.clone();
+                    spec.capture_residual = include_residual;
+                }
+            }
+        }
+        let is_remote = self.is_remote();
+        let default_slot = self.active_kv_slot.as_deref().unwrap_or("default");
+        let slot_ids: Vec<String> = specs
+            .iter()
+            .map(|s| {
+                s.kv_slot.as_ref().map_or_else(
+                    || default_slot.to_string(),
+                    |k| k.as_str().trim().to_string(),
+                )
+            })
+            .collect();
+        for spec in &mut specs {
+            prepare_remote_safe_turn_spec(spec, is_remote)?;
+        }
+        let req = WorkerRequest::GenerateSpanBatch { specs };
+        match self.send_raw_rpc(&req)? {
+            WorkerResponse::GeneratedSpanBatch { outputs } => {
+                if outputs.len() != slot_ids.len() {
+                    return Err(WorkerFatalError::ProtocolMismatch(format!(
+                        "GeneratedSpanBatch returned {} outputs for {} requested specs",
+                        outputs.len(),
+                        slot_ids.len()
+                    ))
+                    .into());
+                }
+                Ok(slot_ids
+                    .into_iter()
+                    .zip(outputs)
+                    .map(|(slot_id, out)| SpanBatchMemberOutcome::Committed {
+                        slot_id,
+                        output: Box::new(out),
+                    })
+                    .collect())
+            }
+            WorkerResponse::GeneratedSpanBatchPartial { outcomes } => {
+                if outcomes.len() != slot_ids.len() {
+                    return Err(WorkerFatalError::ProtocolMismatch(format!(
+                        "GeneratedSpanBatchPartial returned {} outcomes for {} requested specs",
+                        outcomes.len(),
+                        slot_ids.len()
+                    ))
+                    .into());
+                }
+                Ok(outcomes)
+            }
+            WorkerResponse::Error { message } => {
+                if message.contains("worker_poisoned") {
+                    self.mark_unhealthy_poisoned();
+                }
+                Err(WorkerFatalError::RemoteWorkerError { message }.into())
+            }
+            WorkerResponse::UnknownOp { op } => Err(WorkerFatalError::UnknownOp { op }.into()),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedSpanBatch response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    pub(super) fn rpc_generate_span_batch(
+        &mut self,
+        specs: Vec<ExoIsaTurnRequestSpec>,
+        capture: &CaptureRequest,
+    ) -> Result<Vec<GeneratedSpanOutcome>> {
+        let outcomes = self.generate_span_batch_settled(specs, capture)?;
+        let mut outputs = Vec::with_capacity(outcomes.len());
+        let mut first_err: Option<String> = None;
+        for item in outcomes {
+            match item {
+                SpanBatchMemberOutcome::Committed { output, .. } => outputs.push(*output),
+                SpanBatchMemberOutcome::Failed { slot_id, error } => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("slot {slot_id:?}: {error}"));
+                    }
+                }
+            }
+        }
+        if let Some(message) = first_err {
+            return Err(WorkerFatalError::RemoteWorkerError { message }.into());
+        }
+        Ok(outputs)
+    }
+
+    pub(super) fn rpc_generate_deflated_siblings(
+        &mut self,
+        mut request: ExoDeflatedSiblingsRequest,
+    ) -> Result<GeneratedDeflatedSiblingsOutcome> {
+        request.validate()?;
+        if request.base_turn.capture_sites.is_empty() && !self.default_capture.sites.is_empty() {
+            request.base_turn.capture_sites = self.default_capture.sites.clone();
+            request.base_turn.capture_residual = self.default_capture.values.includes_residual();
+        }
+        prepare_remote_safe_deflated_siblings_request(&mut request, self.is_remote())?;
+        let req = WorkerRequest::GenerateDeflatedSiblings {
+            request: DeflatedSiblingsWireRequest::Inkling(request.clone()),
+        };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::GeneratedDeflatedSiblings {
+                reply: DeflatedSiblingsWireReply::Inkling(reply),
+            } => {
+                reply.validate_against(&request)?;
+                Ok(reply)
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected Inkling GeneratedDeflatedSiblings response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    pub(super) fn rpc_generate_qwen_deflated_siblings(
+        &mut self,
+        mut request: QwenDeflatedSiblingsRequest,
+    ) -> Result<GeneratedQwenDeflatedSiblingsOutcome> {
+        request.validate()?;
+        if request.qwen_turn.capture_layers.is_empty() && !self.default_capture.layers.is_empty() {
+            request.qwen_turn.capture_layers = self.default_capture.layers.clone();
+            request.qwen_turn.capture_residual = self.default_capture.values.includes_residual();
+        }
+        // Preserve `whitener_ref` (`safetensors_path` + `sha256`) verbatim; never strip to inline JSON arrays.
+        let req = WorkerRequest::GenerateDeflatedSiblings {
+            request: DeflatedSiblingsWireRequest::Qwen(request.clone()),
+        };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::GeneratedDeflatedSiblings {
+                reply: DeflatedSiblingsWireReply::Qwen(reply),
+            } => {
+                reply.validate_against(&request)?;
+                Ok(reply)
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected Qwen GeneratedDeflatedSiblings response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    pub(super) fn rpc_generate_raw_tokens(
+        &mut self,
+        request: GenerateRawTokensRequest,
+    ) -> Result<GeneratedRawTokensOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::GenerateRawTokens { request };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::GeneratedRawTokens { reply } => Ok(reply),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedRawTokens response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    pub(super) fn rpc_generate_raw_tokens_batch(
+        &mut self,
+        request: GenerateRawTokensBatchRequest,
+    ) -> Result<GeneratedRawTokensBatchOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::GenerateRawTokensBatch {
+            request: request.clone(),
+        };
+        match self.query_stdio_worker_on_slot(None, &req)? {
+            WorkerResponse::GeneratedRawTokensBatch { reply } => {
+                reply.validate_against(&request)?;
+                Ok(reply)
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedRawTokensBatch response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    pub(super) fn rpc_inspect_bf16_forward(
+        &mut self,
+        request: InspectBf16ForwardRequest,
+    ) -> Result<InspectedBf16ForwardOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::InspectBf16Forward { request };
+        match self.query_stdio_worker_on_slot(None, &req)? {
+            WorkerResponse::InspectedBf16Forward { reply } => Ok(reply),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected InspectedBf16Forward response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+}

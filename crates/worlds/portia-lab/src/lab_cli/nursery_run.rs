@@ -1,0 +1,552 @@
+use super::*;
+
+fn emit_saved_bank_receipt(
+    bank: &NurseryScenarioBankJson,
+    save_path: &std::path::Path,
+    out_json: Option<&std::path::Path>,
+) -> Result<()> {
+    let total_nodes: usize = bank.trees.iter().map(|t| t.nodes.len()).sum();
+    let summary = serde_json::json!({
+        "status": "NURSERY_BANK_SAVED",
+        "schema_version": bank.schema_version,
+        "partition": bank.partition,
+        "channel": bank.channel.cli_slug(),
+        "seed": bank.seed,
+        "rewriter_model": bank.rewriter_model,
+        "trees": bank.trees.len(),
+        "total_nodes": total_nodes,
+        "output_path": save_path,
+    });
+    let json_txt = serde_json::to_string_pretty(&summary)?;
+    if let Some(path) = out_json {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, &json_txt)?;
+    }
+    println!("{json_txt}");
+    Ok(())
+}
+
+fn load_verified_channel_bank(
+    load_bank_json: Option<&std::path::Path>,
+    expected_channel: InteractionChannel,
+) -> Result<Option<NurseryScenarioBankJson>> {
+    match load_bank_json {
+        Some(load_path) => {
+            let bank = load_scenario_bank_json(load_path)?;
+            ensure!(
+                bank.channel == expected_channel,
+                "--load-bank-json {:?} has channel `{}`, which does not match `--channel {}`",
+                load_path,
+                bank.channel.cli_slug(),
+                expected_channel.cli_slug()
+            );
+            Ok(Some(bank))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
+    match mode {
+        NurseryCommandMode::RenderReport {
+            from_report_json,
+            load_bank_json,
+            out_json,
+            out_md,
+        } => {
+            let raw = std::fs::read_to_string(&from_report_json)?;
+            use crate::nursery_cmd::scenario_tree::{
+                render_archived_appendix, ReportSchemaVersion,
+            };
+            #[derive(serde::Deserialize)]
+            struct ReportHeader {
+                #[serde(default)]
+                schema_version: ReportSchemaVersion,
+            }
+            let header: ReportHeader = serde_json::from_str(&raw)?;
+            let (json, md) = match header.schema_version {
+                ReportSchemaVersion::V2 => {
+                    anyhow::ensure!(
+                        load_bank_json.is_none(),
+                        "archived v2 reports are read-only and cannot be regraded with a v3 bank"
+                    );
+                    let md = render_archived_appendix(&raw)?;
+                    (raw, md)
+                }
+                ReportSchemaVersion::V3 => {
+                    let mut report: crate::nursery_cmd::ProceduralTreeSweepReport =
+                        serde_json::from_str(&raw)?;
+                    if let Some(ref load_path) = load_bank_json {
+                        let bank = load_scenario_bank_json(load_path)?;
+                        report = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(
+                            report, &bank,
+                        )?;
+                    }
+                    (report.to_json_pretty()?, report.render_markdown_appendix())
+                }
+            };
+            if let Some(ref json_path) = out_json {
+                if let Some(parent) = json_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(json_path, json)?;
+            }
+            if let Some(ref md_path) = out_md {
+                if let Some(parent) = md_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(md_path, &md)?;
+            } else if out_json.is_none() {
+                print!("{md}");
+            }
+            Ok(())
+        }
+        NurseryCommandMode::BuildBankOnly {
+            save_bank_json,
+            build_calibration_bank,
+            channel,
+            act_filter,
+            scale_band,
+            episodes,
+            only_episode,
+            seed,
+            branch_factor,
+            max_depth,
+            max_nodes,
+            blind_schema,
+            synth_mode,
+            openai_model,
+            luna_concurrency,
+            canary_bank_json,
+            canary_trees,
+            canary_offset,
+            out_json,
+        } => {
+            let rewriter =
+                SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
+            let bank = if build_calibration_bank {
+                build_calibration_scenario_bank_for_channel(
+                    channel,
+                    scale_band,
+                    episodes,
+                    seed.unwrap_or(DEFAULT_ORACLE_CAPTURE_SEED),
+                    rewriter.as_ref(),
+                    luna_concurrency,
+                    blind_schema,
+                )?
+            } else {
+                let loaded_canary_bank = match canary_bank_json.as_deref() {
+                    Some(c_path) => {
+                        let cb = load_scenario_bank_json(c_path)?;
+                        ensure!(
+                            cb.channel == channel,
+                            "--canary-bank-json {:?} has channel `{}`, which does not match `--channel {}`",
+                            c_path,
+                            cb.channel.cli_slug(),
+                            channel.cli_slug()
+                        );
+                        Some(cb)
+                    }
+                    None => None,
+                };
+                let canary_slice = loaded_canary_bank.as_ref().map(|cb| CanaryBankSliceSpec {
+                    canary_bank: cb,
+                    canary_trees,
+                    canary_offset,
+                });
+                build_eval_scenario_bank_for_channel(
+                    channel,
+                    act_filter,
+                    scale_band,
+                    episodes,
+                    only_episode,
+                    seed.unwrap_or(DEFAULT_NURSERY_TREE_SEED),
+                    branch_factor,
+                    max_depth,
+                    max_nodes,
+                    blind_schema,
+                    rewriter.as_ref(),
+                    luna_concurrency,
+                    canary_slice,
+                )?
+            };
+            save_verified_scenario_bank_json(&bank, &save_bank_json)?;
+            emit_saved_bank_receipt(&bank, &save_bank_json, out_json.as_deref())
+        }
+        NurseryCommandMode::HarvestOracleCapture {
+            oracle_capture_out,
+            save_bank_json,
+            load_bank_json,
+            channel,
+            scale_band,
+            episodes,
+            seed,
+            blind_schema,
+            synth_mode,
+            openai_model,
+            luna_concurrency,
+            model,
+            cartridge,
+            worker_cmd,
+            launch_options,
+            target_layer,
+            jobs,
+            out_json,
+        } => {
+            let rewriter =
+                SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
+            let loaded_bank = load_verified_channel_bank(load_bank_json.as_deref(), channel)?;
+            let mut prebuilt_cal_bank: Option<NurseryScenarioBankJson> = None;
+            if let Some(ref save_path) = save_bank_json {
+                let cal_seed = seed.unwrap_or(DEFAULT_ORACLE_CAPTURE_SEED);
+                let bank = build_calibration_scenario_bank_for_channel(
+                    channel,
+                    scale_band,
+                    episodes,
+                    cal_seed,
+                    rewriter.as_ref(),
+                    luna_concurrency,
+                    blind_schema,
+                )?;
+                save_verified_scenario_bank_json(&bank, save_path)?;
+                prebuilt_cal_bank = Some(bank);
+            }
+
+            let (bank_trees, harvest_seed, harvest_episodes, harvest_rewriter) = if let Some(bank) =
+                prebuilt_cal_bank
+            {
+                let len = bank.trees.len();
+                (Some(bank.trees), bank.seed, len, None)
+            } else if let Some(bank) = loaded_bank {
+                ensure!(
+                        bank.partition == WorldPartition::CalibrationTrain,
+                        "--oracle-capture-out requires a CalibrationTrain bank in --load-bank-json (got {:?})",
+                        bank.partition
+                    );
+                let len = bank.trees.len();
+                (
+                    Some(
+                        bank.trees
+                            .iter()
+                            .cloned()
+                            .map(|tree| {
+                                bank.prepare_tree(
+                                    tree,
+                                    None,
+                                    blind_schema,
+                                    rewriter.as_ref(),
+                                    luna_concurrency,
+                                    load_bank_json.as_deref(),
+                                )
+                                .map(|(tree, _)| tree)
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                    ),
+                    seed.unwrap_or(bank.seed),
+                    len,
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    seed.unwrap_or(DEFAULT_ORACLE_CAPTURE_SEED),
+                    episodes,
+                    rewriter,
+                )
+            };
+
+            let harvest_cfg = OracleCaptureHarvestConfig {
+                model_family: resolve_model_family(&model, launch_options.model_family.as_deref())
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| model.clone()),
+                cartridge: cartridge.clone(),
+                checkpoint_dir: std::path::Path::new(&model)
+                    .is_dir()
+                    .then(|| PathBuf::from(&model)),
+                episodes: harvest_episodes,
+                channel,
+                seed: harvest_seed,
+                scale_band,
+                blind_schema,
+                load_bank_trees: bank_trees,
+                target_layer,
+                jobs,
+                rewriter: harvest_rewriter,
+                luna_concurrency,
+                ..OracleCaptureHarvestConfig::default()
+            };
+            let receipt = run_oracle_capture_harvest_configured(
+                &model,
+                &cartridge,
+                worker_cmd.as_deref(),
+                &launch_options,
+                &harvest_cfg,
+                &oracle_capture_out,
+            )?;
+            let json_txt = serde_json::to_string_pretty(&receipt)?;
+            if let Some(ref path) = out_json {
+                std::fs::write(path, &json_txt)?;
+            }
+            println!("{json_txt}");
+            Ok(())
+        }
+        NurseryCommandMode::Playtest(pt_cmd) => {
+            let pt_out = match pt_cmd {
+                PlaytestCommand::Init {
+                    dir,
+                    load_bank_json,
+                    channel,
+                    act_filter,
+                    seed,
+                    only_episode,
+                    only_node,
+                    blind_schema,
+                    self_check,
+                    synth_mode,
+                    openai_model,
+                    luna_concurrency,
+                } => {
+                    let rewriter = SharedRewriteTransport::from_synth_mode(
+                        synth_mode,
+                        openai_model.as_deref(),
+                    )?;
+                    let loaded_bank =
+                        load_verified_channel_bank(load_bank_json.as_deref(), channel)?;
+                    init_playtest_session(
+                        &dir,
+                        PlaytestInitConfig {
+                            loaded_bank: loaded_bank.as_ref(),
+                            bank_path: load_bank_json.as_deref(),
+                            channel,
+                            act_filter,
+                            seed,
+                            only_episode,
+                            only_node,
+                            blind_schema,
+                            self_check,
+                            rewriter: rewriter.as_ref(),
+                            luna_concurrency,
+                        },
+                    )?
+                }
+                PlaytestCommand::Step {
+                    dir,
+                    load_bank_json,
+                    channel,
+                    mode,
+                    payload,
+                    copy_last_read,
+                    self_check,
+                } => {
+                    let _ = load_verified_channel_bank(load_bank_json.as_deref(), channel)?;
+                    let input = if copy_last_read {
+                        crate::nursery_cmd::PlaytestPayload::LastReadWithSummary(payload.as_str())
+                    } else {
+                        crate::nursery_cmd::PlaytestPayload::Literal(payload.as_str())
+                    };
+                    step_playtest_session_with_options(&dir, &mode, input, self_check)?
+                }
+            };
+            println!("{pt_out}");
+            Ok(())
+        }
+        NurseryCommandMode::EvalSweep {
+            app_filter,
+            channel,
+            act_filter,
+            scale_band,
+            save_bank_json,
+            load_bank_json,
+            canary_bank_json,
+            canary_trees,
+            canary_offset,
+            episodes,
+            only_episode,
+            only_node,
+            seed,
+            branch_factor,
+            max_depth,
+            beam_width,
+            max_nodes,
+            max_turns,
+            followup_waves,
+            jobs,
+            effective_self_check,
+            blind_schema,
+            synth_mode,
+            openai_model,
+            luna_concurrency,
+            coroner,
+            model,
+            cartridge,
+            worker_cmd,
+            launch_options,
+            failures_jsonl,
+            out_json,
+            out_md,
+            rust_isolation,
+        } => {
+            let rewriter =
+                SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
+            let loaded_bank = load_verified_channel_bank(load_bank_json.as_deref(), channel)?;
+            let eval_seed = seed
+                .or_else(|| loaded_bank.as_ref().map(|b| b.seed))
+                .unwrap_or(DEFAULT_NURSERY_TREE_SEED);
+
+            let mut active_eval_bank = loaded_bank;
+            if let Some(ref save_path) = save_bank_json {
+                let loaded_canary_bank = match canary_bank_json.as_deref() {
+                    Some(c_path) => {
+                        let cb = load_scenario_bank_json(c_path)?;
+                        ensure!(
+                            cb.channel == channel,
+                            "--canary-bank-json {:?} has channel `{}`, which does not match `--channel {}`",
+                            c_path,
+                            cb.channel.cli_slug(),
+                            channel.cli_slug()
+                        );
+                        Some(cb)
+                    }
+                    None => None,
+                };
+                let canary_slice = loaded_canary_bank.as_ref().map(|cb| CanaryBankSliceSpec {
+                    canary_bank: cb,
+                    canary_trees,
+                    canary_offset,
+                });
+                let bank = build_eval_scenario_bank_for_channel(
+                    channel,
+                    act_filter,
+                    scale_band,
+                    episodes,
+                    only_episode,
+                    eval_seed,
+                    branch_factor,
+                    max_depth,
+                    max_nodes,
+                    blind_schema,
+                    rewriter.as_ref(),
+                    luna_concurrency,
+                    canary_slice,
+                )?;
+                save_verified_scenario_bank_json(&bank, save_path)?;
+                active_eval_bank = Some(bank);
+            }
+
+            if let Some(ref bank) = active_eval_bank {
+                ensure!(
+                    bank.partition == WorldPartition::HeldOutEval,
+                    "--load-bank-json has partition {:?}; pass --oracle-capture-out <PATH> when harvesting a CalibrationTrain bank",
+                    bank.partition
+                );
+            }
+
+            let build_sql_tree_cfg = || ProceduralTreeRunConfig {
+                model: model.clone(),
+                cartridge: cartridge.clone(),
+                worker_cmd: worker_cmd.clone(),
+                launch_options: launch_options.clone(),
+                seed: eval_seed,
+                channel,
+                scale_band,
+                act_filter,
+                loaded_bank: active_eval_bank.clone(),
+                load_bank_path: load_bank_json.clone(),
+                episodes,
+                only_episode,
+                only_node,
+                branch_factor,
+                max_depth,
+                beam_width,
+                max_total_nodes: max_nodes,
+                max_turns,
+                jobs,
+                self_check: effective_self_check,
+                blind_schema,
+                rewriter: rewriter.clone(),
+                luna_concurrency,
+                run_coroner: coroner,
+                failures_jsonl: failures_jsonl.clone(),
+            };
+
+            let write_md_if_requested =
+                |rep: &crate::nursery_cmd::ProceduralTreeSweepReport| -> Result<()> {
+                    if let Some(ref md_path) = out_md {
+                        if let Some(parent) = md_path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(md_path, rep.render_markdown_appendix())?;
+                    }
+                    Ok(())
+                };
+
+            let json_txt = match app_filter {
+                NurseryAppFilter::Sql => {
+                    let report = run_procedural_nursery_tree_sweep(&build_sql_tree_cfg())?;
+                    write_md_if_requested(&report)?;
+                    report.to_json_pretty()?
+                }
+                NurseryAppFilter::RustAstHylo => {
+                    let rust_cfg = RustAstSweepRunConfig {
+                        episodes,
+                        only_episode,
+                        synth_mode,
+                        self_check: effective_self_check,
+                        openai_model,
+                        max_turns,
+                        followup_waves,
+                        run_coroner: coroner,
+                        isolation: rust_isolation,
+                    };
+                    let val = run_rust_ast_nursery_sweep_value(
+                        &rust_cfg,
+                        &model,
+                        &cartridge,
+                        worker_cmd.as_deref(),
+                        &launch_options,
+                    )?;
+                    serde_json::to_string_pretty(&val)?
+                }
+                NurseryAppFilter::All => {
+                    let sql_scenario_tree =
+                        run_procedural_nursery_tree_sweep(&build_sql_tree_cfg())?;
+                    write_md_if_requested(&sql_scenario_tree)?;
+                    let rust_cfg = RustAstSweepRunConfig {
+                        episodes,
+                        only_episode,
+                        synth_mode,
+                        self_check: effective_self_check,
+                        openai_model,
+                        max_turns,
+                        followup_waves,
+                        run_coroner: coroner,
+                        isolation: rust_isolation,
+                    };
+                    let rust_ast_hylo = run_rust_ast_nursery_sweep_value(
+                        &rust_cfg,
+                        &model,
+                        &cartridge,
+                        worker_cmd.as_deref(),
+                        &launch_options,
+                    )?;
+                    serde_json::to_string_pretty(&CombinedNurseryAllReport {
+                        sql_scenario_tree,
+                        rust_ast_hylo,
+                    })?
+                }
+                NurseryAppFilter::Category => {
+                    bail!("use `portia-lab wsm stream --run-dir <DIR>` for Category I/II per-epoch streaming evaluation");
+                }
+            };
+
+            if let Some(ref path) = out_json {
+                std::fs::write(path, &json_txt)?;
+            }
+            println!("{json_txt}");
+            Ok(())
+        }
+    }
+}
