@@ -3,15 +3,21 @@
 
 use super::{
     assert_fresh_output_target, load_json_rows_flexible, run_checked_command, sha256_hex_str,
-    strip_think_blocks, HashedCustodyItemVerdict,
+    HashedCustodyItemVerdict,
 };
 use anyhow::{bail, ensure, Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+pub(super) struct GsmLoadedTaskSplit {
+    pub(super) shots_prefix: String,
+    pub(super) shot_segments: Vec<String>,
+    pub(super) items: Vec<(String, String)>,
+}
 
 pub(super) fn run_gsm_custody_suite(
     wsm_repo_dir: &Path,
@@ -20,7 +26,7 @@ pub(super) fn run_gsm_custody_suite(
     arm_dir: &Path,
     validated_mux_path: Option<&Path>,
     split: &str,
-) -> Result<Vec<HashedCustodyItemVerdict>> {
+) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
     if let Some(mux_path) = validated_mux_path {
         score_and_hash_gsm_mux_rows(wsm_repo_dir, mux_path, split)
     } else {
@@ -46,93 +52,229 @@ pub(super) fn run_gsm_custody_suite(
     }
 }
 
-/// Match `micromachines/calcfmt.py:140-142`: strip `<<...>>` calculator annotations from GSM8K solutions.
+fn match_calc_annotation_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if !bytes.starts_with(b"<<") {
+        return None;
+    }
+    let mut j = 2usize;
+    while j < bytes.len() && !matches!(bytes[j], b'=' | b'<' | b'>') {
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'=' {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && !matches!(bytes[j], b'<' | b'>') {
+        j += 1;
+    }
+    if bytes[j..].starts_with(b">>") {
+        Some(j + 2)
+    } else {
+        None
+    }
+}
+
+/// Match `micromachines/calcfmt.py:43,140-142`: `re.sub(r'<<([^=<>]*)=([^<>]*)>>', '', body).strip()`.
 fn strip_gsm_calc_annotations(sol: &str) -> String {
     let mut out = String::with_capacity(sol.len());
-    let mut rest = sol;
-    while let Some(open) = rest.find("<<") {
-        out.push_str(&rest[..open]);
-        if let Some(close) = rest[open + 2..].find(">>") {
-            rest = &rest[open + 2 + close + 2..];
+    let mut i = 0usize;
+    while i < sol.len() {
+        if let Some(ann_len) = match_calc_annotation_len(&sol[i..]) {
+            i += ann_len;
         } else {
-            out.push_str(&rest[open..]);
-            return out.trim().to_owned();
+            let ch = sol[i..].chars().next().expect("non-empty tail");
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
-    out.push_str(rest);
     out.trim().to_owned()
 }
 
-fn parse_leading_gsm_number(raw: &str) -> Option<f64> {
-    let s = raw.trim_start();
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return None;
+fn unicode_decimal_digit_ascii(ch: char) -> Option<char> {
+    if ch.is_ascii_digit() {
+        return Some(ch);
     }
-    let mut i = 0usize;
-    if bytes[i] == b'-' {
-        i += 1;
-    }
-    let start_num = i;
-    let mut saw_digit = false;
-    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b',') {
-        if bytes[i].is_ascii_digit() {
-            saw_digit = true;
-        }
-        i += 1;
-    }
-    if i < bytes.len()
-        && bytes[i] == b'.'
-        && i + 1 < bytes.len()
-        && bytes[i + 1].is_ascii_digit()
-    {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            saw_digit = true;
-            i += 1;
+    const ZERO_BASES: &[u32] = &[
+        0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6,
+        0x0D66, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x17E0, 0x1810, 0xFF10, 0x1D7CE, 0x1D7D8, 0x1D7E2,
+        0x1D7EC, 0x1D7F6,
+    ];
+    let cp = ch as u32;
+    for &base in ZERO_BASES {
+        if (base..base + 10).contains(&cp) {
+            return Some((b'0' + (cp - base) as u8) as char);
         }
     }
-    if !saw_digit || i == start_num {
-        return None;
-    }
-    let no_commas = s[..i].replace(',', "");
-    let v = no_commas.parse::<f64>().ok()?;
-    v.is_finite().then_some(v)
+    None
 }
 
-fn extract_gsm_pred_number_str(s: &str) -> Option<f64> {
-    let cleaned = strip_think_blocks(s);
-    let truncated = cleaned.split("\n\n").next().unwrap_or("");
-    let bytes = truncated.as_bytes();
-    if bytes.len() < 4 {
-        return None;
+fn has_exponent_suffix(tail: &str) -> bool {
+    let mut chars = tail.chars();
+    let Some(e_ch) = chars.next() else {
+        return false;
+    };
+    if !matches!(e_ch, 'e' | 'E') {
+        return false;
     }
-    for pos in 0..=bytes.len() - 4 {
-        if &bytes[pos..pos + 4] == b"####" {
-            if let Some(v) = parse_leading_gsm_number(&truncated[pos + 4..]) {
-                return Some(v);
+    let Some(next) = chars.next() else {
+        return false;
+    };
+    if matches!(next, '+' | '-') {
+        chars
+            .next()
+            .and_then(unicode_decimal_digit_ascii)
+            .is_some()
+    } else {
+        unicode_decimal_digit_ascii(next).is_some()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LeadingNumberOutcome {
+    Matched(f64),
+    RejectedExponent,
+    NoMatch,
+}
+
+fn scan_leading_gsm_number(raw: &str) -> LeadingNumberOutcome {
+    let s = raw.trim_start();
+    if s.is_empty() {
+        return LeadingNumberOutcome::NoMatch;
+    }
+    let mut normalized = String::new();
+    let mut idx = 0usize;
+    if s.starts_with('-') {
+        normalized.push('-');
+        idx += 1;
+    }
+    let mut saw_digit = false;
+    while idx < s.len() {
+        let ch = s[idx..].chars().next().expect("char");
+        if let Some(d) = unicode_decimal_digit_ascii(ch) {
+            normalized.push(d);
+            saw_digit = true;
+            idx += ch.len_utf8();
+        } else if ch == ',' {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if idx < s.len() && s[idx..].starts_with('.') {
+        let after_dot = &s[idx + 1..];
+        if after_dot
+            .chars()
+            .next()
+            .and_then(unicode_decimal_digit_ascii)
+            .is_some()
+        {
+            normalized.push('.');
+            idx += 1;
+            while idx < s.len() {
+                let ch = s[idx..].chars().next().expect("char");
+                if let Some(d) = unicode_decimal_digit_ascii(ch) {
+                    normalized.push(d);
+                    saw_digit = true;
+                    idx += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if !saw_digit {
+        return LeadingNumberOutcome::NoMatch;
+    }
+    if has_exponent_suffix(&s[idx..]) {
+        return LeadingNumberOutcome::RejectedExponent;
+    }
+    match normalized.parse::<f64>() {
+        Ok(v) if v.is_finite() => LeadingNumberOutcome::Matched(v),
+        _ => LeadingNumberOutcome::NoMatch,
+    }
+}
+
+fn strip_leading_closed_think_prefix(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix("<think>") {
+        if let Some(close_rel) = after_open.find("</think>") {
+            return &after_open[close_rel + "</think>".len()..];
+        }
+    }
+    s
+}
+
+fn extract_first_gsm_hash_number_in_paragraph(paragraph: &str) -> Option<f64> {
+    let mut search_from = 0usize;
+    while let Some(rel) = paragraph[search_from..].find("####") {
+        let after_hash = search_from + rel + 4;
+        match scan_leading_gsm_number(&paragraph[after_hash..]) {
+            LeadingNumberOutcome::Matched(v) => return Some(v),
+            LeadingNumberOutcome::RejectedExponent => return None,
+            LeadingNumberOutcome::NoMatch => {
+                search_from = after_hash;
             }
         }
     }
     None
 }
 
+fn extract_gsm_pred_number_raw_no_think(s: &str) -> Option<f64> {
+    let no_eos = s.replace("<|endoftext|>", "");
+    let truncated = no_eos.split("\n\n").next().unwrap_or("");
+    extract_first_gsm_hash_number_in_paragraph(truncated)
+}
+
+fn extract_gsm_pred_number_str(s: &str) -> Option<f64> {
+    let no_eos = s.replace("<|endoftext|>", "");
+    let body = strip_leading_closed_think_prefix(&no_eos);
+    let truncated = body.split("\n\n").next().unwrap_or("");
+    extract_first_gsm_hash_number_in_paragraph(truncated)
+}
+
 fn extract_gsm_gold_number_str(gold_txt: &str) -> Option<f64> {
-    let cleaned = strip_think_blocks(gold_txt);
-    let tail = cleaned
+    let tail = gold_txt
         .rsplit_once("####")
-        .map_or(cleaned.as_str(), |(_, t)| t);
-    parse_leading_gsm_number(tail)
+        .map_or(gold_txt, |(_, t)| t)
+        .trim();
+    if tail.is_empty() {
+        return None;
+    }
+    let mut normalized = String::with_capacity(tail.len());
+    for ch in tail.chars() {
+        if ch == ',' {
+            continue;
+        }
+        if let Some(d) = unicode_decimal_digit_ascii(ch) {
+            normalized.push(d);
+        } else {
+            normalized.push(ch);
+        }
+    }
+    let v = normalized.parse::<f64>().ok()?;
+    v.is_finite().then_some(v)
+}
+
+fn gsm_numbers_agree(pred: Option<f64>, gold: Option<f64>) -> bool {
+    match (pred, gold) {
+        (Some(p), Some(g)) => (p - g).abs() <= 1e-6 * 1.0_f64.max(g.abs()),
+        _ => false,
+    }
 }
 
 fn score_gsm_completion(out_txt: &str, gold_txt: &str) -> bool {
-    match (
+    gsm_numbers_agree(
         extract_gsm_pred_number_str(out_txt),
         extract_gsm_gold_number_str(gold_txt),
-    ) {
-        (Some(pred), Some(gold)) => (pred - gold).abs() <= 1e-6 * 1.0_f64.max(gold.abs()),
-        _ => false,
-    }
+    )
+}
+
+fn score_gsm_completion_upstream_raw(out_txt: &str, gold_txt: &str) -> bool {
+    gsm_numbers_agree(
+        extract_gsm_pred_number_raw_no_think(out_txt),
+        extract_gsm_gold_number_str(gold_txt),
+    )
 }
 
 fn resolve_wsm_gsm_task_jsonl(wsm_repo_dir: &Path, split: &str) -> Option<PathBuf> {
@@ -153,7 +295,7 @@ fn resolve_wsm_gsm_task_jsonl(wsm_repo_dir: &Path, split: &str) -> Option<PathBu
 pub(super) fn load_wsm_gsm_task_gold_and_inputs(
     wsm_repo_dir: &Path,
     split: &str,
-) -> Result<(String, Vec<(String, String)>)> {
+) -> Result<GsmLoadedTaskSplit> {
     let task_path = resolve_wsm_gsm_task_jsonl(wsm_repo_dir, split).ok_or_else(|| {
         anyhow::anyhow!(
             "missing WSM GSM `{split}` task file (`data/{}/test.jsonl`) inside {}",
@@ -163,34 +305,80 @@ pub(super) fn load_wsm_gsm_task_gold_and_inputs(
     })?;
     let mut shot_questions = BTreeSet::new();
     let mut shots_prefix = String::new();
+    let mut shot_segments = Vec::new();
     let shots_path = wsm_repo_dir.join("data/gsm8k/shots_v1.json");
-    if shots_path.is_file() {
-        let shots_val: serde_json::Value = serde_json::from_slice(&fs::read(&shots_path)?)?;
-        if let Some(arr) = shots_val.as_array() {
-            for s in arr {
-                let q = s
-                    .get("question")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                if !q.is_empty() {
-                    shot_questions.insert(q.to_string());
-                }
-                let sol = s
-                    .get("solution")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let ans = s
-                    .get("answer")
-                    .and_then(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .or_else(|| v.as_f64().map(|n| n.to_string()))
+    let has_real_calcfmt = wsm_repo_dir.join("micromachines/calcfmt.py").is_file();
+    if shots_path.symlink_metadata().is_ok() {
+        ensure!(
+            shots_path.is_file(),
+            "GSM shots asset {} exists but is not a regular file",
+            shots_path.display()
+        );
+        let shots_val: serde_json::Value = serde_json::from_slice(&fs::read(&shots_path)?)
+            .with_context(|| format!("invalid JSON in {}", shots_path.display()))?;
+        let arr = shots_val.as_array().ok_or_else(|| {
+            anyhow::anyhow!(
+                "malformed GSM shots file {}: expected JSON array",
+                shots_path.display()
+            )
+        })?;
+        for (shot_idx, s) in arr.iter().enumerate() {
+            let obj = s.as_object().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "malformed GSM shot[{shot_idx}] in {}: expected JSON object",
+                    shots_path.display()
+                )
+            })?;
+            let q = obj
+                .get("question")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing string `question` in GSM shot[{shot_idx}] of {}",
+                        shots_path.display()
+                    )
+                })?;
+            let sol = obj
+                .get("solution")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing string `solution` in GSM shot[{shot_idx}] of {}",
+                        shots_path.display()
+                    )
+                })?;
+            ensure!(
+                !sol.contains("####"),
+                "unexpected `####` delimiter inside GSM shot[{shot_idx}] `solution` in {}",
+                shots_path.display()
+            );
+            let ans = obj
+                .get("answer")
+                .and_then(|v| {
+                    v.as_str().map(str::to_owned).or_else(|| {
+                        v.as_f64()
+                            .filter(|n| n.is_finite())
+                            .map(|n| n.to_string())
                     })
-                    .unwrap_or_default();
-                let sol_clean = strip_gsm_calc_annotations(sol);
-                shots_prefix.push_str(&format!("Question: {q}\nAnswer: {sol_clean}\n#### {ans}\n\n"));
-            }
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing string/numeric `answer` in GSM shot[{shot_idx}] of {}",
+                        shots_path.display()
+                    )
+                })?;
+            shot_questions.insert(q.to_string());
+            let sol_clean = strip_gsm_calc_annotations(sol);
+            let ans_clean = ans.trim().replace(',', "");
+            let seg = format!("Question: {q}\nAnswer: {sol_clean}\n#### {ans_clean}\n\n");
+            shots_prefix.push_str(&seg);
+            shot_segments.push(seg);
         }
+    } else if has_real_calcfmt {
+        bail!(
+            "missing required WSM GSM shots file {}",
+            shots_path.display()
+        );
     }
 
     let file = fs::File::open(&task_path)?;
@@ -208,9 +396,15 @@ pub(super) fn load_wsm_gsm_task_gold_and_inputs(
             .or_else(|| val.get("input"))
             .or_else(|| val.get("q"))
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing string `question` at {}:{}",
+                    task_path.display(),
+                    line_no + 1
+                )
+            })?
             .to_string();
-        if !q.is_empty() && shot_questions.contains(&q) {
+        if shot_questions.contains(&q) {
             continue;
         }
         let ans_val = val
@@ -227,7 +421,12 @@ pub(super) fn load_wsm_gsm_task_gold_and_inputs(
         let raw_ans = ans_val
             .as_str()
             .map(str::to_owned)
-            .or_else(|| ans_val.as_f64().map(|n| n.to_string()))
+            .or_else(|| {
+                ans_val
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .map(|n| n.to_string())
+            })
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "non-scalar `answer`/`target` at {}:{}",
@@ -240,6 +439,12 @@ pub(super) fn load_wsm_gsm_task_gold_and_inputs(
             .map_or(raw_ans.as_str(), |(_, tail)| tail)
             .trim()
             .replace(',', "");
+        ensure!(
+            extract_gsm_gold_number_str(&gold).is_some(),
+            "unparseable authoritative GSM gold {gold:?} at {}:{}",
+            task_path.display(),
+            line_no + 1
+        );
         items.push((q, gold));
     }
     ensure!(
@@ -247,14 +452,18 @@ pub(super) fn load_wsm_gsm_task_gold_and_inputs(
         "empty WSM GSM `{split}` task file {}",
         task_path.display()
     );
-    Ok((shots_prefix, items))
+    Ok(GsmLoadedTaskSplit {
+        shots_prefix,
+        shot_segments,
+        items,
+    })
 }
 
 fn parse_and_hash_gsm_rows(
     wsm_repo_dir: Option<&Path>,
     out_json: &Path,
     split: &str,
-) -> Result<Vec<HashedCustodyItemVerdict>> {
+) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
     let raw: serde_json::Value = serde_json::from_slice(&fs::read(out_json)?)?;
     let rows = raw
         .get("rows")
@@ -267,7 +476,7 @@ fn score_and_hash_gsm_mux_rows(
     wsm_repo_dir: &Path,
     mux_path: &Path,
     split: &str,
-) -> Result<Vec<HashedCustodyItemVerdict>> {
+) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
     let rows = load_json_rows_flexible(mux_path)?;
     build_gsm_verdicts_from_rows(Some(wsm_repo_dir), &rows, split, true, mux_path)
 }
@@ -278,17 +487,20 @@ fn build_gsm_verdicts_from_rows(
     split: &str,
     require_wsm_task_file_gold: bool,
     src_path: &Path,
-) -> Result<Vec<HashedCustodyItemVerdict>> {
+) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
     let gsm_task_gold = match wsm_repo_dir {
         Some(repo)
             if require_wsm_task_file_gold || resolve_wsm_gsm_task_jsonl(repo, split).is_some() =>
         {
-            Some(load_wsm_gsm_task_gold_and_inputs(repo, split)?.1)
+            Some(load_wsm_gsm_task_gold_and_inputs(repo, split)?.items)
         }
         _ => None,
     };
 
     let mut verdicts = Vec::with_capacity(rows.len());
+    let mut saw_leading_think = false;
+    let mut raw_no_think_passed = 0usize;
+
     for (fallback_idx, row) in rows.iter().enumerate() {
         let idx = row
             .get("i")
@@ -307,7 +519,11 @@ fn build_gsm_verdicts_from_rows(
                 )
             })?;
 
-        let ok = if require_wsm_task_file_gold {
+        if out_txt.trim_start().starts_with("<think>") {
+            saw_leading_think = true;
+        }
+
+        let (ok, raw_ok) = if require_wsm_task_file_gold {
             // `Row A2`: NEVER trust candidate `gold` / `target` / `answer` / `ok`!
             let task_items = gsm_task_gold.as_ref().expect("gsm_task_gold loaded");
             let (_q, gold_str) = task_items.get(idx as usize).ok_or_else(|| {
@@ -316,9 +532,12 @@ fn build_gsm_verdicts_from_rows(
                     task_items.len()
                 )
             })?;
-            score_gsm_completion(out_txt, gold_str)
+            (
+                score_gsm_completion(out_txt, gold_str),
+                score_gsm_completion_upstream_raw(out_txt, gold_str),
+            )
         } else if let Some(b) = row.get("ok").and_then(serde_json::Value::as_bool) {
-            b
+            (b, b)
         } else if let Some(ref task_items) = gsm_task_gold {
             let (_q, gold_str) = task_items.get(idx as usize).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -326,29 +545,146 @@ fn build_gsm_verdicts_from_rows(
                     task_items.len()
                 )
             })?;
-            score_gsm_completion(out_txt, gold_str)
+            (
+                score_gsm_completion(out_txt, gold_str),
+                score_gsm_completion_upstream_raw(out_txt, gold_str),
+            )
         } else if let Some(gold) = row
             .get("gold")
             .or_else(|| row.get("target"))
             .or_else(|| row.get("answer"))
             .and_then(serde_json::Value::as_str)
         {
-            score_gsm_completion(out_txt, gold)
+            (
+                score_gsm_completion(out_txt, gold),
+                score_gsm_completion_upstream_raw(out_txt, gold),
+            )
         } else {
             bail!(
                 "GSM row {fallback_idx} in {} missing boolean `ok` and `gold`/`answer`",
                 src_path.display()
             );
         };
+        raw_no_think_passed += usize::from(raw_ok);
+
+        let emitted_tokens = row
+            .get("n_tok")
+            .or_else(|| row.get("ntok"))
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n as usize)
+            .or_else(|| {
+                row.get("ids")
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::len)
+            })
+            .unwrap_or_else(|| out_txt.split_whitespace().count());
+        let finish_kind = row
+            .get("finish")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| "stop".to_string(), str::to_owned);
 
         verdicts.push(HashedCustodyItemVerdict {
             item_id_sha256: sha256_hex_str(&format!("gsm:{split}:{idx}")),
             stratum: format!("gsm_{split}"),
             passed: ok,
             response_sha256: sha256_hex_str(out_txt),
-            finish_kind: "stop".to_string(),
-            emitted_tokens: out_txt.split_whitespace().count(),
+            finish_kind,
+            emitted_tokens,
         });
     }
-    Ok(verdicts)
+
+    let mut extra_strata = BTreeMap::new();
+    if saw_leading_think && !rows.is_empty() {
+        extra_strata.insert(
+            "gsm_upstream_raw_no_think_strip".to_string(),
+            100.0 * (raw_no_think_passed as f64) / (rows.len() as f64),
+        );
+    }
+    Ok((verdicts, extra_strata))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gsm_shot_annotation_stripping_comma_normalization_and_malformed_shots_rejection() {
+        // A4 witnesses: `keep <<note>>` (no `=`) is preserved, `<<2+3=5>>` is stripped, `"1,000"` -> `"1000"`.
+        assert_eq!(strip_gsm_calc_annotations("keep <<note>>"), "keep <<note>>");
+        assert_eq!(
+            strip_gsm_calc_annotations("keep <<note>> and 2+3=<<2+3=5>>5"),
+            "keep <<note>> and 2+3=5"
+        );
+        assert_eq!(strip_gsm_calc_annotations("<<<2+3=5>>"), "<");
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join("data/gsm8k")).unwrap();
+        fs::write(
+            repo.join("data/gsm8k/shots_v1.json"),
+            r#"[{"question":"q","solution":"keep <<note>>","answer":"1,000"}]"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("data/gsm8k/test.jsonl"),
+            concat!(
+                r#"{"question":"q","answer":"dup shot\n#### 1000"}"#,
+                "\n",
+                r#"{"question":"q2","answer":"work\n#### 2,500"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let loaded = load_wsm_gsm_task_gold_and_inputs(repo, "test").unwrap();
+        assert_eq!(
+            loaded.shots_prefix,
+            "Question: q\nAnswer: keep <<note>>\n#### 1000\n\n"
+        );
+        assert_eq!(loaded.shot_segments, vec![loaded.shots_prefix.clone()]);
+        assert_eq!(loaded.items, vec![("q2".to_string(), "2500".to_string())]);
+
+        // Malformed non-array `shots_v1.json` MUST fail closed.
+        fs::write(repo.join("data/gsm8k/shots_v1.json"), r#"{"not":"an_array"}"#).unwrap();
+        assert!(load_wsm_gsm_task_gold_and_inputs(repo, "test").is_err());
+
+        // Missing `shots_v1.json` when `micromachines/calcfmt.py` is present MUST fail closed.
+        fs::remove_file(repo.join("data/gsm8k/shots_v1.json")).unwrap();
+        fs::create_dir_all(repo.join("micromachines")).unwrap();
+        fs::write(repo.join("micromachines/calcfmt.py"), "# real wsm marker\n").unwrap();
+        assert!(load_wsm_gsm_task_gold_and_inputs(repo, "test").is_err());
+    }
+
+    #[test]
+    fn gsm_scoring_first_marker_endoftext_exponent_gold_and_unicode_digits() {
+        // A5 witnesses:
+        // 1. First `####` before `\n\n` wins (`#### 2 then #### 3` fails for gold `3`).
+        assert!(!score_gsm_completion("#### 2 then #### 3", "3"));
+        assert!(score_gsm_completion("#### 2 then #### 3", "2"));
+
+        // 2. `<|endoftext|>` stripped before parsing (`#### 42<|endoftext|>e3` -> `42`, not `42e3`).
+        assert!(score_gsm_completion("Step 1\n#### 42<|endoftext|>", "42"));
+
+        // 3. Exponent rejection: gold `"#### 1e3"` parses as `1000.0` (never prefix-truncated to `1`!),
+        //    and prediction `"#### 1e3"` does NOT prefix-parse as `1`!
+        assert!(!score_gsm_completion("#### 1", "#### 1e3"));
+        assert!(!score_gsm_completion("#### 1e3", "1"));
+        assert!(!score_gsm_completion("#### 1e3", "#### 1e3"));
+        assert!(score_gsm_completion("#### 1000", "#### 1e3"));
+
+        // 4. Final `####` selector on raw gold `"work #### 2 #### 3"`.
+        assert!(score_gsm_completion("#### 3", "work #### 2 #### 3"));
+        assert!(!score_gsm_completion("#### 2", "work #### 2 #### 3"));
+
+        // 5. Unicode decimal digits (`#### ٢` for gold `2`) & negative comma decimals.
+        assert!(score_gsm_completion("#### ٢", "2"));
+        assert!(score_gsm_completion("#### -1,234.5", "-1234.5"));
+
+        // 6. Mid-text `<think>` is NOT stripped; leading `<think>` records `gsm_upstream_raw_no_think_strip`.
+        assert!(!score_gsm_completion("Work <think>#### 2</think> #### 3", "3"));
+        assert!(!score_gsm_completion_upstream_raw(
+            "<think>#### 2</think> #### 3",
+            "3"
+        ));
+    }
 }
