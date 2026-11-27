@@ -21,14 +21,14 @@
 use anyhow::{anyhow, Result};
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::LayerIndex;
-use portia_lab::nursery_cmd::category::stream_epochs::{
+use portia_wsm::category::stream_epochs::{
     run_unbounded_category_epoch_stream, EpochManifest, EpochStreamConfig, EpochTransitionRecord,
     LiveTwinEpochExecutor,
 };
-use portia_lab::nursery_cmd::category::{
+use portia_wsm::category::{
     IndependentAuthorRenderer, INDEPENDENT_AUTHOR_RENDERER_ID,
 };
-use portia_nursery::category::{
+use portia_worlds_extra::category::{
     arb_reduction_world_spec, generate_discourse_twin_pair, generate_reduction_twin_pair,
     generate_reduction_world, CandidateModel, CategoryDomainKind, CategoryPartition,
     CategoryVerdict, Certificate, ChoiceTape, ContentFailureKind, ContentVerdict, ContractVerdict,
@@ -1055,8 +1055,8 @@ proptest! {
             ReductionTwinRecipe::ReducibilityClosedVsOpen,
         );
         if let (
-            portia_nursery::category::CategoryWorldSpec::Reduction(l),
-            portia_nursery::category::CategoryWorldSpec::Reduction(r),
+            portia_worlds_extra::category::CategoryWorldSpec::Reduction(l),
+            portia_worlds_extra::category::CategoryWorldSpec::Reduction(r),
         ) = (&mut pair.left, &mut pair.right)
         {
             l.shot_regime = ShotRegime::ZeroShot;

@@ -26,8 +26,8 @@ use portia_core::{
     CartridgeBank, LotlNormalizedWireChunk, MeasuredWorkerHello, PenOwner,
     INKLING_NATURAL_VOCAB_LIMIT,
 };
-use portia_exo::{HfPlainBpeEncoder, PlainBpeEncoder};
-use portia_nursery::category::{
+use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
+use portia_worlds_extra::category::{
     QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
 };
 use portia_runtime::{

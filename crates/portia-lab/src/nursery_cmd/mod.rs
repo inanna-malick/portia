@@ -235,7 +235,7 @@ pub use self::scenario_tree::*;
 use portia_nursery::WorldPartition;
 use portia_rust_ast::spec::{RustDomain, RustFixture, ScenarioLanguage};
 
-pub mod category;
+pub use portia_wsm::category;
 mod oracle_capture;
 pub mod scenario_tree;
 #[cfg(test)]

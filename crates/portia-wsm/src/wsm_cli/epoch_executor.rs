@@ -2,8 +2,8 @@
 //! loader helpers (`0` subprocess respawn across `hot_mount_cartridge`, `0` double-prefill).
 
 use super::{format_qwen3_wsm_prompt_with_family, select_active_bank_from_manifest};
-use crate::nursery_cmd::category::stream_epochs::{LiveTwinEpochExecutor, TwinSideTokenIds};
-use crate::nursery_cmd::category::IndependentAuthorRenderer;
+use crate::category::stream_epochs::{LiveTwinEpochExecutor, TwinSideTokenIds};
+use crate::category::IndependentAuthorRenderer;
 use anyhow::{bail, ensure, Context, Result};
 use portia_compiler::model_identity::{resolve_model_family, WorkerLaunchOptions};
 use portia_compiler::wire::WireCartridgeManifestJson;
@@ -12,8 +12,8 @@ use portia_core::relay::protocol::sibling_deflation::{
 };
 use portia_core::relay::QwenStopReason;
 use portia_core::{CartridgeBank, LotlNormalizedWireChunk, PenOwner};
-use portia_exo::{HfPlainBpeEncoder, PlainBpeEncoder};
-use portia_nursery::category::{
+use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
+use portia_worlds_extra::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind, CategoryGrader,
     CategoryPartition, DiscourseTwinRecipe, LatentRootId, ModelObservation, ObservedStopReason,
     PrimaryCategoryRenderer, ReductionTwinRecipe, StandardCategoryGrader, ToolCreditPolicy,

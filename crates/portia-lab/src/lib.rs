@@ -3,14 +3,13 @@
 //! Containerized `DeepSWE` Benchmark & Interactive Surgical Microscope (`portia-lab gym` / `flight` / `trace`),
 //! Synthetic User Transports & Coroner (`luna`, `openai`), & `LiveRustAstDailyDriver`.
 
-pub mod flight_cmd;
-pub mod gym_cmd;
+pub use portia_exo_lab::{flight_cmd, gym_cmd};
 pub mod lab_cli;
 pub mod nursery_cmd;
-pub mod wsm_cmd;
+pub use portia_wsm::wsm_cmd;
 
 pub mod synth_user;
-pub(crate) mod worker_pool;
+pub(crate) use portia_exo_lab::worker_pool;
 
 pub use flight_cmd::{
     apply_break_on_spec, deflate_flight_at_turn_or_bisect, derive_patch_eval_arm_config,

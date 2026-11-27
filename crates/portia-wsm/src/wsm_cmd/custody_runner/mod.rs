@@ -879,7 +879,7 @@ pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateR
         write_sealed_custody_verdicts_json(&cfg.custody_root, save_path, &verdicts)?;
     }
     if let Some(out_agg) = &cfg.out_aggregate_json {
-        crate::lab_cli::write_json_atomic_persist(out_agg, &report)?;
+        crate::write_json_atomic_persist(out_agg, &report)?;
     }
 
     Ok(report)

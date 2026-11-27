@@ -14,10 +14,10 @@
 //! - HuggingFace Hub `snapshots/<rev>/* -> ../../blobs/<sha>` symlink traversal & broken-link
 //!   rejection in `preflight_untouched_wsm_runner`.
 
-use portia_lab::wsm_cmd::custody_preflight::{
+use portia_wsm::wsm_cmd::custody_preflight::{
     preflight_untouched_wsm_runner, WsmEvalRowKind, WsmSuiteKind,
 };
-use portia_lab::wsm_cmd::custody_runner::{
+use portia_wsm::wsm_cmd::custody_runner::{
     execute_custody_eval, CustodyAggregateReport, CustodyEvalConfig, HashedCustodyItemVerdict,
 };
 use safetensors::tensor::{Dtype, TensorView};

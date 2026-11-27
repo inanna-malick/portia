@@ -1,7 +1,7 @@
 //! `0.6B` onset-cue continuation falsifier (`StockFree` vs `ValidActionOnset` vs `NeutralCue` + `64`
 //! unforced tokens, `Advisor Gap Review` §1, `Brick 2B5`).
 
-use portia_nursery::category::ObservedStopReason;
+use portia_worlds_extra::category::ObservedStopReason;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

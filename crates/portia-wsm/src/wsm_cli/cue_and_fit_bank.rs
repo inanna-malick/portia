@@ -3,11 +3,11 @@
 
 use super::epoch_executor::LiveQwenEpochExecutor;
 use super::valid_onset_cue_for_route;
-use crate::lab_cli::write_json_atomic_persist;
+use crate::write_json_atomic_persist;
 use crate::wsm_cmd::cue_falsifier::{CueFalsifierReport, PairedTwoByTwoTable};
 use anyhow::{ensure, Context, Result};
 use portia_core::relay::QwenStopReason;
-use portia_nursery::category::{
+use portia_worlds_extra::category::{
     export_calibration_fit_bank, generate_discourse_twin_pair, generate_reduction_twin_pair,
     grade_continuation_after_cue, synthesize_reference_discourse_observation,
     synthesize_reference_reduction_observation, validate_fit_bank, CategoryDomainKind,
@@ -486,7 +486,7 @@ pub fn run_export_fit_bank_cmd(pairs: usize, seed: u64, out_json: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lab_cli::wsm_cli::{execute_wsm_subcommand, WsmSubcommand};
+    use crate::wsm_cli::{execute_wsm_subcommand, WsmSubcommand};
     use portia_core::CartridgeBank;
     use portia_runtime::StdioQwenWorkerClient;
     use std::fs;

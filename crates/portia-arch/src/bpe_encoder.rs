@@ -2,7 +2,11 @@
 //! `Collar4SplicePlan` / `SnapshotReplayPlan` token counts with Python's `PlainVocabCodec`
 //! (`< INKLING_NATURAL_VOCAB_LIMIT = 199_998`, `ADR-08`, `ADR-12`).
 
-use crate::error::{HarnessInternalError, ModelVisibleToolError};
+#[derive(Debug, thiserror::Error)]
+#[error("{detail}")]
+pub struct PlainBpeError {
+    pub detail: String,
+}
 use portia_core::exo::{PlainBpeTokens, INKLING_NATURAL_VOCAB_LIMIT};
 use std::path::{Component, Path, PathBuf};
 use tokenizers::Tokenizer;
@@ -12,7 +16,7 @@ use tokenizers::Tokenizer;
 pub trait PlainBpeEncoder: Send + Sync + std::fmt::Debug {
     /// Encode plain UTF-8 text without adding special framing tokens, rejecting any token ID
     /// `>= INKLING_NATURAL_VOCAB_LIMIT`.
-    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, ModelVisibleToolError>;
+    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, PlainBpeError>;
 }
 
 /// Deterministic `byte + 1` (`1..=256`) encoder strictly for offline mock-worker unit and
@@ -28,12 +32,12 @@ impl BytePlusOneBpeEncoder {
 }
 
 impl PlainBpeEncoder for BytePlusOneBpeEncoder {
-    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, ModelVisibleToolError> {
+    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, PlainBpeError> {
         if text.is_empty() {
             return Ok(PlainBpeTokens::empty());
         }
         let ids: Vec<u32> = text.bytes().map(|b| u32::from(b) + 1).collect();
-        PlainBpeTokens::try_new(ids).map_err(|err| ModelVisibleToolError::PlainBpeEncoding {
+        PlainBpeTokens::try_new(ids).map_err(|err| PlainBpeError {
             detail: err.to_string(),
         })
     }
@@ -58,9 +62,9 @@ impl std::fmt::Debug for HfPlainBpeEncoder {
 fn strip_reserved_special_added_tokens(
     raw_bytes: &[u8],
     natural_vocab_limit: u32,
-) -> Result<Vec<u8>, HarnessInternalError> {
+) -> Result<Vec<u8>, PlainBpeError> {
     let mut doc: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|err| {
-        HarnessInternalError::Tokenizer {
+        PlainBpeError {
             detail: format!("invalid tokenizer.json: {err}"),
         }
     })?;
@@ -78,7 +82,7 @@ fn strip_reserved_special_added_tokens(
             !matches!(id, Some(raw_id) if is_special && raw_id >= u64::from(natural_vocab_limit))
         });
     }
-    serde_json::to_vec(&doc).map_err(|err| HarnessInternalError::Tokenizer {
+    serde_json::to_vec(&doc).map_err(|err| PlainBpeError {
         detail: format!("re-serializing filtered tokenizer.json failed: {err}"),
     })
 }
@@ -86,7 +90,7 @@ fn strip_reserved_special_added_tokens(
 impl HfPlainBpeEncoder {
     /// Wrap an in-memory [`Tokenizer`], disabling padding and truncation and enforcing
     /// `< INKLING_NATURAL_VOCAB_LIMIT`.
-    pub fn from_tokenizer(tokenizer: Tokenizer) -> Result<Self, HarnessInternalError> {
+    pub fn from_tokenizer(tokenizer: Tokenizer) -> Result<Self, PlainBpeError> {
         Self::from_tokenizer_with_limit(tokenizer, INKLING_NATURAL_VOCAB_LIMIT)
     }
 
@@ -94,9 +98,9 @@ impl HfPlainBpeEncoder {
     pub fn from_tokenizer_with_limit(
         mut tokenizer: Tokenizer,
         natural_vocab_limit: u32,
-    ) -> Result<Self, HarnessInternalError> {
+    ) -> Result<Self, PlainBpeError> {
         if natural_vocab_limit == 0 || natural_vocab_limit > INKLING_NATURAL_VOCAB_LIMIT {
-            return Err(HarnessInternalError::Tokenizer {
+            return Err(PlainBpeError {
                 detail: format!(
                     "natural_vocab_limit {natural_vocab_limit} must lie in 1..={INKLING_NATURAL_VOCAB_LIMIT}"
                 ),
@@ -105,7 +109,7 @@ impl HfPlainBpeEncoder {
         tokenizer.with_padding(None);
         tokenizer
             .with_truncation(None)
-            .map_err(|err| HarnessInternalError::Tokenizer {
+            .map_err(|err| PlainBpeError {
                 detail: format!("disabling tokenizer truncation failed: {err}"),
             })?;
         Ok(Self {
@@ -117,23 +121,23 @@ impl HfPlainBpeEncoder {
     /// Load a `tokenizer.json` byte buffer, stripping `special == true` added tokens
     /// `>= INKLING_NATURAL_VOCAB_LIMIT` so `encode(text, false)` matches Python's
     /// `split_special_tokens=True` behavior.
-    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, HarnessInternalError> {
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, PlainBpeError> {
         let filtered = strip_reserved_special_added_tokens(bytes, INKLING_NATURAL_VOCAB_LIMIT)?;
         let tokenizer =
-            Tokenizer::from_bytes(&filtered).map_err(|err| HarnessInternalError::Tokenizer {
+            Tokenizer::from_bytes(&filtered).map_err(|err| PlainBpeError {
                 detail: format!("loading tokenizer from JSON bytes failed: {err}"),
             })?;
         Self::from_tokenizer(tokenizer)
     }
 
     /// Load `<checkpoint_dir>/tokenizer.json` (or a direct `tokenizer.json` file path).
-    pub fn from_file(path: &Path) -> Result<Self, HarnessInternalError> {
+    pub fn from_file(path: &Path) -> Result<Self, PlainBpeError> {
         let tok_path = if path.is_dir() {
             path.join("tokenizer.json")
         } else {
             path.to_path_buf()
         };
-        let bytes = std::fs::read(&tok_path).map_err(|err| HarnessInternalError::Tokenizer {
+        let bytes = std::fs::read(&tok_path).map_err(|err| PlainBpeError {
             detail: format!("reading {}: {err}", tok_path.display()),
         })?;
         Self::from_json_bytes(&bytes)
@@ -141,9 +145,9 @@ impl HfPlainBpeEncoder {
 
     /// Resolve `model` as a local `tokenizer.json`, local checkpoint directory, or cached
     /// HuggingFace Hub repository ID (`thinkingmachines/Inkling-2-Mini`) and load its BPE encoder.
-    pub fn from_model_or_cache(model: &str) -> Result<Self, HarnessInternalError> {
+    pub fn from_model_or_cache(model: &str) -> Result<Self, PlainBpeError> {
         let tok_path = resolve_tokenizer_json_for_model(model).ok_or_else(|| {
-            HarnessInternalError::Tokenizer {
+            PlainBpeError {
                 detail: format!(
                     "could not locate tokenizer.json for model {model:?} locally or in HuggingFace Hub cache"
                 ),
@@ -159,12 +163,12 @@ impl HfPlainBpeEncoder {
 }
 
 impl PlainBpeEncoder for HfPlainBpeEncoder {
-    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, ModelVisibleToolError> {
+    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, PlainBpeError> {
         if text.is_empty() {
             return Ok(PlainBpeTokens::empty());
         }
         let encoding = self.tokenizer.encode(text, false).map_err(|err| {
-            ModelVisibleToolError::PlainBpeEncoding {
+            PlainBpeError {
                 detail: format!("tokenizers encode failed: {err}"),
             }
         })?;
@@ -174,14 +178,14 @@ impl PlainBpeEncoder for HfPlainBpeEncoder {
             .enumerate()
             .find(|(_, &t)| t >= self.natural_vocab_limit)
         {
-            return Err(ModelVisibleToolError::PlainBpeEncoding {
+            return Err(PlainBpeError {
                 detail: format!(
                     "plain BPE token at index {idx} carries reserved/control ID {tid} >= {}",
                     self.natural_vocab_limit
                 ),
             });
         }
-        PlainBpeTokens::try_new(ids).map_err(|err| ModelVisibleToolError::PlainBpeEncoding {
+        PlainBpeTokens::try_new(ids).map_err(|err| PlainBpeError {
             detail: err.to_string(),
         })
     }

@@ -23,10 +23,10 @@
 
 use std::collections::BTreeSet;
 
-use portia_lab::nursery_cmd::category::{
+use portia_wsm::category::{
     IndependentAuthorRenderer, INDEPENDENT_AUTHOR_RENDERER_ID,
 };
-use portia_nursery::category::{
+use portia_worlds_extra::category::{
     arb_discourse_twin_pair, arb_discourse_world_spec, arb_reduction_twin_pair,
     arb_reduction_world_spec, generate_discourse_twin_pair, generate_discourse_world,
     generate_reduction_twin_pair, generate_reduction_world, solve_reduction_certificate,

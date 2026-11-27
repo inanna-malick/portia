@@ -1,0 +1,30 @@
+[package]
+name = "portia-wsm"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+half.workspace = true
+hex.workspace = true
+portia-arch = { path = "../portia-arch" }
+portia-compiler = { path = "../portia-compiler" }
+portia-core = { path = "../portia-core" }
+portia-runtime = { path = "../portia-runtime" }
+portia-worlds-extra = { path = "../portia-worlds-extra" }
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[[bin]]
+name = "portia-wsm"
+path = "src/main.rs"

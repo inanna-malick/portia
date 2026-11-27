@@ -17,7 +17,7 @@ use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::bpe::{QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END, QWEN3_IM_START};
 use portia_core::provenance::ComputeDtype;
 use portia_core::{LayerIndex, WireBankKey};
-use portia_lab::wsm_cmd::CueFalsifierReport;
+use portia_wsm::wsm_cmd::CueFalsifierReport;
 use safetensors::tensor::{Dtype, TensorView};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -776,7 +776,7 @@ fn shared_checkpoints() -> &'static SharedSynthCheckpoints {
 }
 
 fn portia_lab_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_portia-lab")
+    env!("CARGO_BIN_EXE_portia-wsm")
 }
 
 #[test]
@@ -801,7 +801,7 @@ fn test_1_wsm_stream_single_pid_across_3_hot_reload_epochs_and_dev_partition_def
     let mut child = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "stream",
             "--run-dir",
             run_dir.to_str().expect("utf-8"),
@@ -937,7 +937,7 @@ fn test_1_wsm_stream_single_pid_across_3_hot_reload_epochs_and_dev_partition_def
     let fresh_out = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "stream",
             "--run-dir",
             fresh_run_dir.to_str().expect("utf-8"),
@@ -983,7 +983,7 @@ fn test_2_wsm_cue_falsifier_rejects_zero_token_immediate_eos_and_counts_unique_r
     let imend_out = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "cue-falsifier",
             "--model",
             ckpts.chat_step0_imend_ckpt.to_str().expect("utf-8"),
@@ -1047,7 +1047,7 @@ fn test_2_wsm_cue_falsifier_rejects_zero_token_immediate_eos_and_counts_unique_r
     let loop_out = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "cue-falsifier",
             "--model",
             ckpts.chat_unbounded_loop_ckpt.to_str().expect("utf-8"),
@@ -1093,7 +1093,7 @@ fn test_3_wsm_bf16_gate_live_worker_silent_pass_and_leaky_nonzero_exit() {
     let silent_out = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "bf16-gate",
             "--model",
             ckpts.base_chain_ckpt.to_str().expect("utf-8"),
@@ -1150,7 +1150,7 @@ fn test_3_wsm_bf16_gate_live_worker_silent_pass_and_leaky_nonzero_exit() {
     let leaky_out = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "bf16-gate",
             "--model",
             ckpts.base_chain_ckpt.to_str().expect("utf-8"),

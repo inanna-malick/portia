@@ -9,10 +9,10 @@ use portia_core::relay::protocol::{
     BranchlessBankMuxWireSpec, GenerateRawTokensBatchRequest, GenerateRawTokensRequest,
 };
 use portia_core::{CartridgeBank, LayerIndex, WireBankKey};
-use portia_lab::wsm_cmd::custody_runner::{
+use portia_wsm::wsm_cmd::custody_runner::{
     verify_sealed_row_a2_generation_attestation, ROW_A2_GENERATION_ATTESTATION_FILENAME,
 };
-use portia_lab::wsm_cmd::custody_preflight::WsmSuiteKind;
+use portia_wsm::wsm_cmd::custody_preflight::WsmSuiteKind;
 use portia_runtime::StdioQwenWorkerClient;
 use safetensors::tensor::{Dtype, TensorView};
 use sha2::{Digest, Sha256};
@@ -592,14 +592,14 @@ fn batched_raw_tokens_and_cross_family_falcon_scale_row_a2_custody_parity() {
     let custody_root = tmp.path().join("custody_falcon_row_a2");
     let agg_b16 = tmp.path().join("agg_batch16.json");
     let agg_b1 = tmp.path().join("agg_batch1.json");
-    let bin = env!("CARGO_BIN_EXE_portia-lab");
+    let bin = env!("CARGO_BIN_EXE_portia-wsm");
 
     let run_b16 = Command::new(bin)
         .env("PORTIA_DEVICE", "cpu")
         .env("PORTIA_DTYPE", "bfloat16")
         .env("PORTIA_ROW_A2_BATCH_SIZE", "16")
         .args([
-            "wsm",
+
             "custody-eval",
             "--wsm-repo-dir",
             wsm_repo.to_str().unwrap(),
@@ -641,7 +641,7 @@ fn batched_raw_tokens_and_cross_family_falcon_scale_row_a2_custody_parity() {
         .env("PORTIA_DTYPE", "bfloat16")
         .env("PORTIA_ROW_A2_BATCH_SIZE", "1")
         .args([
-            "wsm",
+
             "custody-eval",
             "--wsm-repo-dir",
             wsm_repo.to_str().unwrap(),

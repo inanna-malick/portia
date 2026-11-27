@@ -20,19 +20,19 @@ use portia_compiler::export_safetensors::{
 };
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::LayerIndex;
-use portia_lab::nursery_cmd::category::stream_epochs::{
+use portia_wsm::category::stream_epochs::{
     run_unbounded_category_epoch_stream, EpochManifest, EpochStreamConfig, EpochTransitionRecord,
     LiveTwinEpochExecutor, EPOCH_MANIFEST_SCHEMA_VERSION,
 };
-use portia_lab::wsm_cmd::bf16_gate::run_bf16_physical_gate;
-use portia_lab::wsm_cmd::cue_falsifier::{
+use portia_wsm::wsm_cmd::bf16_gate::run_bf16_physical_gate;
+use portia_wsm::wsm_cmd::cue_falsifier::{
     aggregate_cue_falsifier_tables, CueFalsifierObservation, PairedTwoByTwoTable,
 };
-use portia_lab::wsm_cmd::register_mux::{
+use portia_wsm::wsm_cmd::register_mux::{
     branchless_relu_gate, step_branchless_bank_mux, BranchlessBankMuxSpec, BranchlessBankMuxState,
     BRANCHLESS_MUX_BIG_F64,
 };
-use portia_nursery::category::{
+use portia_worlds_extra::category::{
     CategoryDomainKind, CategoryPartition, CategoryVerdict, ContentFailureKind, ContentVerdict,
     ContractVerdict, ExpectedRoute, ObservedRoute, ObservedStopReason, RouteVerdict, Scoreability,
     TerminationVerdict, TwinOutcomeClass, TwinPairVerdict, QWEN3_IM_END_TOKEN_ID,

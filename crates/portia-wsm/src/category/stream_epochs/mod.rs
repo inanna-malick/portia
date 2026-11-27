@@ -1,10 +1,10 @@
 //! Open-ended lazy `ChoiceTape` generator stream with live mid-stream `--watch-cartridge` hot-reload
 //! into immutable per-epoch time-capsule directories (`epochs/epoch_NNNN_<sha8>/`, `Brick 2B5` / `2C4`).
 
-use crate::nursery_cmd::category::IndependentAuthorRenderer;
+use crate::category::IndependentAuthorRenderer;
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::CartridgeBank;
-use portia_nursery::category::{
+use portia_worlds_extra::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind,
     CategoryPartition, CategoryWorldSpec, ChoiceTape, DiscourseTwinRecipe, LatentRootId,
     PrimaryCategoryRenderer, ReductionTwinRecipe, RenderedTwinPrompts, TwinOutcomeClass, TwinPair,
@@ -870,10 +870,8 @@ fn extract_lowered_plan_sha256(raw_bytes: &[u8]) -> Option<String> {
 }
 
 fn resolve_head_git_sha(start_dir: &Path) -> Option<String> {
-    let repo = gix::discover(start_dir).ok()?;
-    let mut head = repo.head().ok()?;
-    let id = head.try_peel_to_id().ok()??;
-    Some(id.to_string())
+    let root = start_dir.ancestors().find(|path| path.join(".git").exists())?;
+    crate::wsm_cmd::custody_preflight::resolve_wsm_git_head(root).ok()
 }
 
 fn format_now_utc_rfc3339() -> String {
@@ -1218,8 +1216,8 @@ pub fn run_unbounded_category_epoch_stream<E: LiveTwinEpochExecutor>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nursery_cmd::category::INDEPENDENT_AUTHOR_RENDERER_ID;
-    use portia_nursery::category::{
+    use crate::category::INDEPENDENT_AUTHOR_RENDERER_ID;
+    use portia_worlds_extra::category::{
         CategoryVerdict, ContentVerdict, ContractVerdict, DiscourseTwinKind, ExpectedRoute,
         ObservedRoute, ReductionTwinKind, RouteVerdict, Scoreability, TerminationVerdict,
         TwinMorphism,
@@ -1732,7 +1730,7 @@ mod tests {
 
     #[test]
     fn wsm_astra_c5_calibration_fit_primary_vs_internal_fresh_independent_renderer_4gram_bounds() {
-        use portia_nursery::category::PartitionOverlapReport;
+        use portia_worlds_extra::category::PartitionOverlapReport;
 
         let primary = PrimaryCategoryRenderer;
         let independent = IndependentAuthorRenderer::new();

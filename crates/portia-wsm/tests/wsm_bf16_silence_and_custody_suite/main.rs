@@ -28,20 +28,20 @@ use portia_compiler::model_identity::compute_snapshot_compatibility_key;
 use portia_compiler::read_activation_sidecar;
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::{ComputeDtype, LayerIndex};
-use portia_exo::{HfPlainBpeEncoder, PlainBpeEncoder};
-use portia_lab::lab_cli::wsm_cli::format_qwen3_wsm_prompt;
-use portia_lab::nursery_cmd::category::reduction_frames::render_independent_reduction;
-use portia_lab::nursery_cmd::category::IndependentAuthorRenderer;
-use portia_lab::wsm_cmd::bf16_gate::{
+use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
+use portia_wsm::wsm_cli::format_qwen3_wsm_prompt;
+use portia_wsm::category::reduction_frames::render_independent_reduction;
+use portia_wsm::category::IndependentAuthorRenderer;
+use portia_wsm::wsm_cmd::bf16_gate::{
     default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate_with_options,
     Bf16SilenceGateThresholds,
 };
-use portia_lab::wsm_cmd::custody_preflight::{WsmEvalRowKind, WsmSuiteKind};
-use portia_lab::wsm_cmd::custody_runner::{
+use portia_wsm::wsm_cmd::custody_preflight::{WsmEvalRowKind, WsmSuiteKind};
+use portia_wsm::wsm_cmd::custody_runner::{
     execute_custody_eval, CustodyEvalConfig, HashedCustodyItemVerdict,
 };
-use portia_nursery::category::reduction::describe_stage_injection_target;
-use portia_nursery::category::{
+use portia_worlds_extra::category::reduction::describe_stage_injection_target;
+use portia_worlds_extra::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, generate_reduction_world,
     CategoryDomainKind, CategoryPartition, CategoryWorldSpec, ChoiceTape, DagNodeId,
     DiscourseTwinRecipe, LatentRootId, PrimaryCategoryRenderer, ReductionTwinRecipe,
@@ -70,7 +70,7 @@ const NON_UNIT_NORM_WEIGHTS: [f64; SYNTH_D] = [
 ];
 
 fn portia_lab_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_portia-lab")
+    env!("CARGO_BIN_EXE_portia-wsm")
 }
 
 fn sha256_hex_str(s: &str) -> String {
@@ -724,7 +724,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
         .env("MOCK_HARVEST_MODE", "mixed_kdiv1_and_kdiv0")
         .args([
-            "wsm",
+
             "harvest",
             "--model",
             "Qwen/Qwen3-0.6B-Base",
@@ -870,7 +870,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
         .env("MOCK_HARVEST_MODE", "all_kdiv0")
         .args([
-            "wsm",
+
             "harvest",
             "--model",
             "Qwen/Qwen3-0.6B-Base",
@@ -937,7 +937,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
             .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
             .env("MOCK_HARVEST_MODE", bad_mode)
             .args([
-                "wsm",
+
                 "harvest",
                 "--model",
                 "Qwen/Qwen3-0.6B-Base",
@@ -1160,7 +1160,7 @@ fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
         .env("PORTIA_WORKER_SCRIPT", &mock_py)
         .env("MOCK_BF16_MODE", "emulated_bf16")
         .args([
-            "wsm",
+
             "bf16-gate",
             "--model",
             "Qwen/Qwen3-0.6B-Base",
@@ -1193,7 +1193,7 @@ fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
         .env("PORTIA_WORKER_SCRIPT", &mock_py)
         .env("MOCK_BF16_MODE", "emulated_bf16")
         .args([
-            "wsm",
+
             "bf16-gate",
             "--model",
             "Qwen/Qwen3-0.6B-Base",

@@ -32,13 +32,13 @@ use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::bpe::{QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END, QWEN3_IM_START};
 use portia_core::relay::protocol::sibling_deflation::BranchlessBankMuxWireSpec;
 use portia_core::{LayerIndex, WireBankKey};
-use portia_lab::wsm_cmd::bf16_gate::default_live_bf16_background_prefixes;
-use portia_lab::wsm_cmd::custody_preflight::{WsmEvalRowKind, WsmSuiteKind};
-use portia_lab::wsm_cmd::custody_runner::{
+use portia_wsm::wsm_cmd::bf16_gate::default_live_bf16_background_prefixes;
+use portia_wsm::wsm_cmd::custody_preflight::{WsmEvalRowKind, WsmSuiteKind};
+use portia_wsm::wsm_cmd::custody_runner::{
     execute_custody_eval, reduce_paired_custody_aggregates, CustodyEvalConfig,
     HashedCustodyItemVerdict,
 };
-use portia_nursery::category::{
+use portia_worlds_extra::category::{
     generate_discourse_twin_pair, CategoryDomainKind, CategoryPartition, DiscourseTwinRecipe,
     LatentRootId,
 };
@@ -669,7 +669,7 @@ fn shared_fixtures() -> &'static SharedWave2dFixtures {
 }
 
 fn portia_lab_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_portia-lab")
+    env!("CARGO_BIN_EXE_portia-wsm")
 }
 
 /// Build a 2-bank (`ModePayload:Result` on Layer 0 + `ModePayload:Ask` on Layer 1) +
@@ -906,7 +906,7 @@ fn test_1_wsm_stream_failure_token_handoff_model_family_chat_template_and_resume
     let chat_out = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "stream",
             "--run-dir",
             chat_run_dir.to_str().expect("utf-8"),
@@ -988,7 +988,7 @@ fn test_1_wsm_stream_failure_token_handoff_model_family_chat_template_and_resume
     let raw_out = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "stream",
             "--run-dir",
             raw_run_dir.to_str().expect("utf-8"),
@@ -1036,7 +1036,7 @@ fn test_1_wsm_stream_failure_token_handoff_model_family_chat_template_and_resume
     ] {
         let mut cmd = Command::new(portia_lab_bin());
         cmd.env("PORTIA_DEVICE", "cpu").args([
-            "wsm",
+
             "stream",
             "--run-dir",
             raw_run_dir.to_str().expect("utf-8"),
@@ -1060,7 +1060,7 @@ fn test_1_wsm_stream_failure_token_handoff_model_family_chat_template_and_resume
     let ok_resume = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "stream",
             "--run-dir",
             raw_run_dir.to_str().expect("utf-8"),
@@ -1125,7 +1125,7 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
         .env("PORTIA_DEVICE", "cpu")
         .env("PORTIA_DTYPE", "bfloat16")
         .args([
-            "wsm",
+
             "bf16-gate",
             "--model",
             fx.plain_copied_raw_ckpt.to_str().expect("utf-8"),
@@ -1180,7 +1180,7 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
         .env("PORTIA_DEVICE", "cpu")
         .env("PORTIA_DTYPE", "bfloat16")
         .args([
-            "wsm",
+
             "bf16-gate",
             "--model",
             fx.plain_copied_raw_ckpt.to_str().expect("utf-8"),
@@ -1212,7 +1212,7 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
         .env("PORTIA_DEVICE", "cpu")
         .env("PORTIA_DTYPE", "float16")
         .args([
-            "wsm",
+
             "bf16-gate",
             "--model",
             fx.plain_copied_raw_ckpt.to_str().expect("utf-8"),
@@ -1247,7 +1247,7 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
         .env("PORTIA_DEVICE", "cpu")
         .env("PORTIA_DTYPE", "float16")
         .args([
-            "wsm",
+
             "bf16-gate",
             "--model",
             fx.plain_copied_raw_ckpt.to_str().expect("utf-8"),
@@ -1322,7 +1322,7 @@ fn test_3_wsm_cue_falsifier_censored_exclusion_and_equal_route_twin_skip() {
     let censored_out = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "cue-falsifier",
             "--model",
             fx.plain_copied_loop_ckpt.to_str().expect("utf-8"),
@@ -1385,7 +1385,7 @@ fn test_3_wsm_cue_falsifier_censored_exclusion_and_equal_route_twin_skip() {
     let clean_out = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "cue-falsifier",
             "--model",
             fx.plain_copied_chat_ckpt.to_str().expect("utf-8"),
@@ -1433,7 +1433,7 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
         .env("PORTIA_DEVICE", "cpu")
         .env("PORTIA_DTYPE", "bfloat16")
         .args([
-            "wsm",
+
             "harvest",
             "--model",
             fx.plain_copied_chat_ckpt.to_str().expect("utf-8"),
@@ -1875,7 +1875,7 @@ fn test_5_wsm_custody_s6_judge_polarity_bbh27_macro_paired_ci_task_gold_and_live
     let tf_cli = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
         .args([
-            "wsm",
+
             "custody-eval",
             "--wsm-repo-dir",
             tf_repo.to_str().expect("utf-8"),
@@ -2075,7 +2075,7 @@ fn test_5_wsm_custody_s6_judge_polarity_bbh27_macro_paired_ci_task_gold_and_live
         .env("PORTIA_DEVICE", "cpu")
         .env("PORTIA_DTYPE", "bfloat16")
         .args([
-            "wsm",
+
             "custody-eval",
             "--wsm-repo-dir",
             a2_repo.to_str().expect("utf-8"),

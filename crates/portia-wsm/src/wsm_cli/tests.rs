@@ -1,13 +1,13 @@
 use super::cue_and_fit_bank::run_cue_cmd_with_executor;
 use super::harvest_support::{rows_bf16_separable, rows_l2_distinct};
 use super::*;
-use crate::nursery_cmd::category::stream_epochs::LiveTwinEpochExecutor;
+use crate::category::stream_epochs::LiveTwinEpochExecutor;
 use crate::wsm_cmd::bf16_gate::MIN_LIVE_BF16_SILENCE_PREFIXES;
 use crate::wsm_cmd::custody_runner::HashedCustodyItemVerdict;
 use clap::Parser;
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::{CartridgeBank, LayerIndex, Mode, WireBankKey};
-use portia_nursery::category::CategoryPartition;
+use portia_worlds_extra::category::CategoryPartition;
 use portia_runtime::StdioQwenWorkerClient;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;

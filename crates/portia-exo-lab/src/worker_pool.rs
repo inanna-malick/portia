@@ -37,7 +37,7 @@ fn shared_lab_runtime() -> Result<&'static tokio::runtime::Runtime> {
 /// Drive an `async` `portia-lab` workflow to completion on the shared multi-threaded `tokio`
 /// runtime (preserving `reqwest::Client` connection pooling and avoiding per-call threadpool
 /// churn), safely handling both synchronous callers and nested `spawn_blocking` / multi-thread contexts.
-pub(crate) fn run_on_lab_runtime<T, F>(fut: F) -> Result<T>
+pub fn run_on_lab_runtime<T, F>(fut: F) -> Result<T>
 where
     F: Future<Output = Result<T>>,
 {
@@ -53,7 +53,7 @@ where
 
 /// Derive a per-slot `--trace-jsonl` path (`<stem>.worker<slot>.<ext>`) when `jobs > 1` so
 /// concurrent worker processes never interleave writes to the same JSONL file.
-pub(crate) fn worker_slot_trace_jsonl(
+pub fn worker_slot_trace_jsonl(
     base: Option<&Path>,
     slot: usize,
     jobs: usize,
@@ -85,7 +85,7 @@ impl<W: Send + 'static> Drop for CheckedOutWorker<W> {
 
 /// Pre-warm `jobs` worker slots concurrently (`0..jobs`) in exact slot order, failing fast if any
 /// worker fails initialization before episode execution begins.
-pub(crate) async fn prewarm_workers<W, Spawn>(
+pub async fn prewarm_workers<W, Spawn>(
     jobs: usize,
     spawn_slot: Spawn,
 ) -> Result<Vec<(usize, W)>>
@@ -114,7 +114,7 @@ where
 
 /// Execute `items` across `workers` (`jobs = workers.len()`) with bounded concurrency, returning
 /// `(ordered_outputs, returned_workers_sorted_by_slot)`.
-pub(crate) async fn run_with_prewarmed_workers<W, In, Out, WorkFn>(
+pub async fn run_with_prewarmed_workers<W, In, Out, WorkFn>(
     workers: Vec<(usize, W)>,
     items: Vec<In>,
     work_fn: WorkFn,
@@ -186,7 +186,7 @@ where
 /// concurrency (`futures::stream::StreamExt::buffer_unordered`), invoking `on_item_complete`
 /// immediately as each `(idx, Result<Out, anyhow::Error>)` completes and NEVER aborting sibling
 /// tasks when one task errors or panics.
-pub(crate) async fn run_with_prewarmed_workers_isolated<W, In, Out, WorkFn, OnComplete>(
+pub async fn run_with_prewarmed_workers_isolated<W, In, Out, WorkFn, OnComplete>(
     workers: Vec<(usize, W)>,
     items: Vec<In>,
     work_fn: WorkFn,

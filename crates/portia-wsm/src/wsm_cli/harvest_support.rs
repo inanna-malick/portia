@@ -15,7 +15,7 @@ use portia_compiler::{
 use portia_core::bpe::QWEN3_IM_START;
 use portia_core::relay::protocol::sibling_deflation::{InspectBf16ForwardRequest, LayerHookPoint};
 use portia_core::{CartridgeBank, ComputeDtype, LayerIndex};
-use portia_nursery::category::CategoryDomainKind;
+use portia_worlds_extra::category::CategoryDomainKind;
 use portia_runtime::{StdioQwenWorkerClient, WorkerTransport};
 use safetensors::tensor::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};

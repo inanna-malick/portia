@@ -4,7 +4,7 @@
 //! and adversarial-structure prompts (`0` shared templates with `portia-nursery`'s primary renderer)
 //! and fails closed if invoked on `CategoryPartition::CalibrationFit`.
 
-use portia_nursery::category::{
+use portia_worlds_extra::category::{
     CategoryPartition, CategoryWorldSpec, ChoiceTape, DiscourseWorldSpec, ReductionWorldSpec,
     RenderedPrompt, RenderedTwinPrompts, TwinPair, WorldRenderer,
 };
@@ -41,7 +41,7 @@ impl WorldRenderer for IndependentAuthorRenderer {
         spec: &DiscourseWorldSpec,
         tape: &mut ChoiceTape,
     ) -> RenderedPrompt {
-        crate::nursery_cmd::category::discourse_frames::render_independent_discourse(spec, tape)
+        crate::category::discourse_frames::render_independent_discourse(spec, tape)
     }
 
     fn render_reduction(
@@ -49,7 +49,7 @@ impl WorldRenderer for IndependentAuthorRenderer {
         spec: &ReductionWorldSpec,
         tape: &mut ChoiceTape,
     ) -> RenderedPrompt {
-        crate::nursery_cmd::category::reduction_frames::render_independent_reduction(spec, tape)
+        crate::category::reduction_frames::render_independent_reduction(spec, tape)
     }
 
     fn render_world(

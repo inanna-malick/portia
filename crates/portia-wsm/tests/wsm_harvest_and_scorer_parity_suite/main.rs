@@ -32,17 +32,17 @@ use portia_compiler::wire::{
 };
 use portia_core::bpe::{QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END};
 use portia_core::{ComputeDtype, LayerIndex};
-use portia_exo::{HfPlainBpeEncoder, PlainBpeEncoder};
-use portia_lab::lab_cli::wsm_cli::format_qwen3_wsm_prompt;
-use portia_lab::wsm_cmd::bf16_gate::{
+use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
+use portia_wsm::wsm_cli::format_qwen3_wsm_prompt;
+use portia_wsm::wsm_cmd::bf16_gate::{
     default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate_with_options,
     Bf16SilenceGateThresholds,
 };
-use portia_lab::wsm_cmd::custody_preflight::{WsmEvalRowKind, WsmSuiteKind};
-use portia_lab::wsm_cmd::custody_runner::{
+use portia_wsm::wsm_cmd::custody_preflight::{WsmEvalRowKind, WsmSuiteKind};
+use portia_wsm::wsm_cmd::custody_runner::{
     execute_custody_eval, CustodyEvalConfig, HashedCustodyItemVerdict,
 };
-use portia_nursery::category::{
+use portia_worlds_extra::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind,
     CategoryPartition, DiscourseTwinRecipe, LatentRootId, PrimaryCategoryRenderer,
     ReductionTwinRecipe, TwinTargetSide,
@@ -112,7 +112,7 @@ const BBH27_OFFICIAL_NON_TOOL_15: [&str; 15] = [
 ];
 
 fn portia_lab_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_portia-lab")
+    env!("CARGO_BIN_EXE_portia-wsm")
 }
 
 fn sha256_hex_bytes(bytes: &[u8]) -> String {
@@ -726,7 +726,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
         .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
         .env("MOCK_PROV_DTYPE", "torch.bfloat16")
         .args([
-            "wsm",
+
             "harvest",
             "--model",
             "Qwen/Qwen3-0.6B-Base",
@@ -776,7 +776,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
             .env("MOCK_PROV_DTYPE", prov_dtype)
             .env("MOCK_HELLO_DTYPE", hello_dtype)
             .args([
-                "wsm",
+
                 "harvest",
                 "--model",
                 "Qwen/Qwen3-0.6B-Base",
@@ -850,7 +850,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
             .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
             .env("MOCK_HELLO_DTYPE", hello_dt)
             .args([
-                "wsm",
+
                 "harvest",
                 "--model",
                 "Qwen/Qwen3-0.6B-Base",
@@ -895,7 +895,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
         .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
         .env("MOCK_HARVEST_MODE", "kdiv0_prompt_end_only")
         .args([
-            "wsm",
+
             "harvest",
             "--model",
             "Qwen/Qwen3-0.6B-Base",
@@ -930,7 +930,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
             .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
             .env("MOCK_HARVEST_MODE", k1_bad_mode)
             .args([
-                "wsm",
+
                 "harvest",
                 "--model",
                 "Qwen/Qwen3-0.6B-Base",
@@ -975,7 +975,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
             .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
             .env("MOCK_HARVEST_MODE", fail_mode)
             .args([
-                "wsm",
+
                 "harvest",
                 "--model",
                 "Qwen/Qwen3-0.6B-Base",
@@ -1250,7 +1250,7 @@ fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars
         .env("PORTIA_WORKER_SCRIPT", &mock_py)
         .env("MOCK_BF16_MODE", "unverified_none")
         .args([
-            "wsm",
+
             "bf16-gate",
             "--model",
             "Qwen/Qwen3-0.6B-Base",
@@ -1278,7 +1278,7 @@ fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars
         .env("PORTIA_WORKER_SCRIPT", &mock_py)
         .env("MOCK_BF16_MODE", "unverified_none")
         .args([
-            "wsm",
+
             "bf16-gate",
             "--model",
             "Qwen/Qwen3-0.6B-Base",
@@ -1707,7 +1707,7 @@ fn test_b3_wsm_bf16_gate_native_only_and_vocab_patches_physical_checkpoint_verif
             .env("PORTIA_DEVICE", "cpu")
             .env("PORTIA_DTYPE", "bfloat16")
             .args([
-                "wsm",
+
                 "bf16-gate",
                 "--model",
                 ckpt_dir.to_str().expect("utf-8"),

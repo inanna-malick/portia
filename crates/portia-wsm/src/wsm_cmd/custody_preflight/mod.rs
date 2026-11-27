@@ -319,7 +319,13 @@ fn resolve_gitdir_head_hex(git_dir: &Path) -> Result<String> {
     if let Some(rest) = trimmed.strip_prefix("ref:") {
         let rel_ref = rest.trim();
         ensure!(!rel_ref.is_empty(), "empty symbolic ref in {}", head_path.display());
-        let loose_ref = git_dir.join(rel_ref);
+        ensure!(rel_ref.starts_with("refs/") && Path::new(rel_ref).components().all(|part| matches!(part, Component::Normal(_))), "invalid symbolic reference: {rel_ref}");
+        let common_dir = match fs::read_to_string(git_dir.join("commondir")) {
+            Ok(path) => git_dir.join(path.trim()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => git_dir.to_path_buf(),
+            Err(err) => return Err(err.into()),
+        };
+        let loose_ref = common_dir.join(rel_ref);
         if loose_ref.is_file() {
             let oid = fs::read_to_string(&loose_ref)
                 .with_context(|| format!("failed reading ref {}", loose_ref.display()))?;
@@ -331,7 +337,7 @@ fn resolve_gitdir_head_hex(git_dir: &Path) -> Result<String> {
             );
             return Ok(oid_trimmed);
         }
-        let packed_refs = git_dir.join("packed-refs");
+        let packed_refs = common_dir.join("packed-refs");
         if packed_refs.is_file() {
             let packed = fs::read_to_string(&packed_refs)
                 .with_context(|| format!("failed reading {}", packed_refs.display()))?;
@@ -361,21 +367,12 @@ fn resolve_gitdir_head_hex(git_dir: &Path) -> Result<String> {
     Ok(hex)
 }
 
-fn resolve_wsm_git_head(wsm_repo_dir: &Path) -> Result<String> {
+pub(crate) fn resolve_wsm_git_head(wsm_repo_dir: &Path) -> Result<String> {
     ensure!(
         wsm_repo_dir.is_dir(),
         "wsm_repo_dir does not exist or is not a directory: {}",
         wsm_repo_dir.display()
     );
-    let opts = gix::open::Options::isolated().strict_config(false);
-    let maybe_repo = gix::open_opts(wsm_repo_dir, opts)
-        .ok()
-        .or_else(|| gix::open(wsm_repo_dir).ok());
-    if let Some(repo) = maybe_repo {
-        if let Ok(oid) = repo.head_id() {
-            return Ok(oid.detach().to_hex().to_string());
-        }
-    }
     let dot_git = wsm_repo_dir.join(".git");
     if dot_git.is_dir() {
         return resolve_gitdir_head_hex(&dot_git);

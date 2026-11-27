@@ -8,7 +8,7 @@ use super::harvest_support::{
     resolve_effective_harvest_ckpt_dir, rows_bf16_separable, rows_l2_distinct,
     verify_and_load_world_sidecar, write_sidecar_atomic, WsmHarvestMetadata, WsmHarvestRootRecord,
 };
-use crate::lab_cli::write_json_atomic_persist;
+use crate::write_json_atomic_persist;
 use crate::wsm_cmd::bf16_gate::MIN_LIVE_BF16_SILENCE_PREFIXES;
 use anyhow::{bail, ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::{
@@ -30,8 +30,8 @@ use portia_core::relay::protocol::sibling_deflation::{
 use portia_core::{
     CartridgeBank, ComputeDtype, LayerIndex, LotlNormalizedWireChunk, MountPolicy, PenOwner,
 };
-use portia_exo::{HfPlainBpeEncoder, PlainBpeEncoder};
-use portia_nursery::category::{
+use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
+use portia_worlds_extra::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind, CategoryGrader,
     CategoryPartition, CategoryWorldSpec, ChoiceTape, DiscourseTwinRecipe, LatentRootId,
     ModelObservation, ObservedStopReason, PrimaryCategoryRenderer, ReductionTwinRecipe,

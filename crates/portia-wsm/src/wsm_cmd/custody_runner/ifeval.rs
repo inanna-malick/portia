@@ -4,7 +4,7 @@
 use super::{
     assert_fresh_output_target, run_checked_command, sha256_hex_str, HashedCustodyItemVerdict,
 };
-use crate::lab_cli::wsm_cli::is_qwen3_base_model;
+use crate::wsm_cli::is_qwen3_base_model;
 use crate::wsm_cmd::custody_preflight::{expected_suite_item_count, WsmSuiteKind};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;

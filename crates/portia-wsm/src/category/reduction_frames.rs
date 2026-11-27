@@ -5,7 +5,7 @@
 //! `presentation_order_key`, with zero dependence on `expected_route` or `portia-nursery`'s
 //! primary renderer templates.
 
-use portia_nursery::category::{
+use portia_worlds_extra::category::{
     fnv1a64, mix64, AnalogicalRelationKind, ArithOp, AttributeTag, ByteSpan, Certificate,
     ChoiceOption, ChoiceTape, DagNodeId, DualMethodWitness, EntityAtom, EntityId,
     IndirectAttributeProjection, NumberNotation, OpenReasoningKind, OpenScorePolicy, PremiseDag,
@@ -565,7 +565,7 @@ fn render_upstream_stage(spec: &ReductionWorldSpec, tape: &ChoiceTape) -> Option
     let link = spec.upstream_stage.as_ref()?;
     let mut up_tape = tape.sub_tape(fnv1a64("w4b/reduction/upstream_stage"));
     let up_rendered = render_independent_reduction(&link.upstream_spec, &mut up_tape);
-    let handoff_desc = portia_nursery::category::reduction::describe_stage_injection_target(
+    let handoff_desc = portia_worlds_extra::category::reduction::describe_stage_injection_target(
         spec,
         link.injected_leaf_node,
     );
@@ -996,8 +996,8 @@ const fn truth_word(b: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nursery_cmd::category::IndependentAuthorRenderer;
-    use portia_nursery::category::{
+    use crate::category::IndependentAuthorRenderer;
+    use portia_worlds_extra::category::{
         generate_reduction_twin_pair, generate_reduction_world,
         synthesize_reference_reduction_observation, CategoryDomainKind, CategoryGrader,
         CategoryPartition, CategoryWorldSpec, LatentRootId, OptionLabel, ReductionAlgebra,
@@ -1091,7 +1091,7 @@ mod tests {
                 verdict.is_strict_pass()
                     || matches!(
                         verdict.scoreability,
-                        portia_nursery::category::Scoreability::UnscoredOpenRoute
+                        portia_worlds_extra::category::Scoreability::UnscoredOpenRoute
                     ),
                 "gold answer failed on spec {}: {:?}",
                 spec.spec_id,

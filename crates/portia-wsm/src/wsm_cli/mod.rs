@@ -9,8 +9,8 @@ mod harvest_support;
 #[cfg(test)]
 mod tests;
 
-use crate::lab_cli::write_json_atomic_persist;
-use crate::nursery_cmd::category::{run_unbounded_category_epoch_stream, EpochStreamConfig};
+use crate::write_json_atomic_persist;
+use crate::category::{run_unbounded_category_epoch_stream, EpochStreamConfig};
 use crate::wsm_cmd::bf16_gate::{
     default_live_bf16_background_prefixes,
     run_live_worker_bf16_silence_gate_with_model_and_options, Bf16SilenceGateThresholds,
@@ -29,7 +29,7 @@ use portia_compiler::tensor_vm::{
 };
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::CartridgeBank;
-use portia_nursery::category::{CategoryPartition, ExpectedRoute};
+use portia_worlds_extra::category::{CategoryPartition, ExpectedRoute};
 use portia_runtime::StdioQwenWorkerClient;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

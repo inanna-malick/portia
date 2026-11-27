@@ -1,6 +1,7 @@
 //! Solver-independent model and cartridge architecture metadata.
 
 pub mod model_identity;
+pub mod bpe_encoder;
 pub mod error;
 pub mod wire;
 pub mod qwen_config;

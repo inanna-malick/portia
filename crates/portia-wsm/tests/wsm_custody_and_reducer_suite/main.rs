@@ -5,11 +5,11 @@
 use clap::Parser;
 use portia_compiler::model_identity::compute_snapshot_compatibility_key;
 use portia_core::ComputeDtype;
-use portia_lab::lab_cli::{execute_wsm_subcommand, LabCli, LabCommands, WsmSubcommand};
-use portia_lab::wsm_cmd::custody_preflight::{
+use portia_wsm::{execute_wsm_subcommand, WsmCli, WsmSubcommand};
+use portia_wsm::wsm_cmd::custody_preflight::{
     preflight_untouched_wsm_runner, CustodyPreflightReceipt, WsmEvalRowKind, WsmSuiteKind,
 };
-use portia_lab::wsm_cmd::custody_runner::{
+use portia_wsm::wsm_cmd::custody_runner::{
     reduce_paired_custody_aggregates, run_sealed_wsm_custody_arm, CustodyAggregateReport,
     HashedCustodyItemVerdict, PairedArmComparison,
 };
@@ -1231,9 +1231,9 @@ fn wsm_cli_custody_eval_parses_flags_and_fails_closed_on_invalid_suite_row_or_ho
     let custody_root = tmp.path().join("cli_custody");
     let out_agg = tmp.path().join("out_aggregate.json");
 
-    let parsed = LabCli::try_parse_from([
-        "portia-lab",
-        "wsm",
+    let parsed = WsmCli::try_parse_from([
+        "portia-wsm",
+
         "custody-eval",
         "--wsm-repo-dir",
         wsm_repo.to_str().expect("utf8 path"),
@@ -1252,14 +1252,11 @@ fn wsm_cli_custody_eval_parses_flags_and_fails_closed_on_invalid_suite_row_or_ho
     ])
     .expect("parse `portia-lab wsm custody-eval`");
 
-    let LabCommands::Wsm {
-        action:
-            WsmSubcommand::CustodyEval {
+    let WsmSubcommand::CustodyEval {
                 ref row_kind,
                 ref suite,
                 ..
-            },
-    } = parsed.command
+            } = parsed.command
     else {
         panic!("expected LabCommands::Wsm(CustodyEval), got {:?}", parsed.command);
     };
@@ -1367,4 +1364,3 @@ fn fixture_helpers_pass_snapshot_compatibility_and_clap_parse() {
     assert_eq!(cmp.n_00_both_fail, 15);
     assert!((cmp.delta_pp - (100.0 * 15.0 / 45.0)).abs() < 1e-9);
 }
-

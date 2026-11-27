@@ -4,7 +4,7 @@
 //! (`w4b_independent_author_v1`) without consulting `expected_route`, `content_witness`, or
 //! `portia-nursery`'s primary renderer templates.
 
-use portia_nursery::category::{
+use portia_worlds_extra::category::{
     fnv1a64, mix64, AttributeTag, AuthorityConflictSpec, AuthorityTier, ByteSpan, ChoiceOption,
     ChoiceTape, ComparisonBound, CompletionObligation, ContractClause, ContractPredicate,
     CountTarget, DiscourseScope, DiscourseWorldSpec, EntityAtom, FocalDirectiveSpec,
@@ -1078,8 +1078,8 @@ const fn unit_phrase(unit: QuantityUnit) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nursery_cmd::category::IndependentAuthorRenderer;
-    use portia_nursery::category::{
+    use crate::category::IndependentAuthorRenderer;
+    use portia_worlds_extra::category::{
         generate_discourse_twin_pair, generate_discourse_world,
         synthesize_reference_discourse_observation, CategoryDomainKind, CategoryGrader,
         CategoryPartition, CategoryWorldSpec, DiscourseTwinRecipe, LatentRootId,
