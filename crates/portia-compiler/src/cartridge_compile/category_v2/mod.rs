@@ -134,6 +134,7 @@ fn emit_widened_or_dynamic_bundle(
     let mut banks: BTreeMap<WireBankKey, BTreeMap<LayerIndex, Vec<WireSlotEntryJson>>> =
         BTreeMap::new();
     let mut next_by_l = BTreeMap::new();
+    let mut obligation_physical_slots = Vec::with_capacity(compiled.len());
 
     for rec in compiled {
         let rel = {
@@ -148,6 +149,7 @@ fn emit_widened_or_dynamic_bundle(
                 rec.obligation.layer_idx
             );
         }
+        obligation_physical_slots.push(base_inter + rel);
         let mut sb = rec.slot.clone();
         sb.slot_offset = rel;
         let entry = WireSlotEntryJson::from_contiguous_slots(&[sb], base_inter)?;
@@ -223,7 +225,7 @@ fn emit_widened_or_dynamic_bundle(
     };
 
     let slot_ablation_out_jsons = if let Some(ref abd) = spec.emit_slot_ablations_dir {
-        emit_widened_slot_ablations(&manifest, compiled.len(), abd)?
+        emit_widened_slot_ablations(&manifest, compiled, &obligation_physical_slots, abd)?
     } else {
         Vec::new()
     };

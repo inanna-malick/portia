@@ -32,12 +32,17 @@ use crate::model_identity::{
     is_unpatched_base_cartridge_sentinel, resolve_model_family, InspectedCartridge,
     ModelIdentityError, RuntimeProvenance, SnapshotProvenanceError, WorkerLaunchOptions,
 };
-use crate::numerics::checkpoint::io::resolve_checkpoint_layout;
+use crate::numerics::checkpoint::io::{
+    checkpoint_declares_untied_embeddings, is_vocab_or_head_tensor_name,
+    load_exact_selective_bf16_rows, resolve_checkpoint_layout, stream_exact_safetensor_2d_chunks_f64,
+    verify_tied_vocab_tensors_equal, EMBED_TENSOR_CANDIDATES, LM_HEAD_TENSOR_CANDIDATES,
+};
 use crate::numerics::checkpoint::qwen_config::Qwen35CheckpointConfig;
 use crate::numerics::checkpoint::tool_tokens::compute_qwen3_fim_rows_sha256;
 use crate::numerics::StateMatrix;
 use crate::wire::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson, WireSlotEntryJson};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use half::bf16;
 use hf_config::{
     inspect_hf_config, stamp_entry_into_layer_buffers, validate_checkpoint_identity,
     write_exported_model_provenance, HfMlpConfigSummary, LayerAppendBuffers,
@@ -121,6 +126,9 @@ pub struct WireNativeMlpReplaceSpecJson {
     pub up_rows: Vec<f32>,
     /// Shape `[hidden_size, slot_indices.len()]` row-major.
     pub down_cols: Vec<f32>,
+    /// SHA-256 witness over the pre-edit `(gate_row, up_row, down_col)` triplets on the host checkpoint (`Astra B11`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expected_base_triplet_sha256: String,
 }
 
 impl From<WireNativeMlpReplaceSpecJson> for LayerNativeMlpReplaceSpec {
@@ -143,8 +151,197 @@ impl From<&LayerNativeMlpReplaceSpec> for WireNativeMlpReplaceSpecJson {
             gate_rows: spec.gate_rows.clone(),
             up_rows: spec.up_rows.clone(),
             down_cols: spec.down_cols.clone(),
+            expected_base_triplet_sha256: String::new(),
         }
     }
+}
+
+#[inline]
+fn canonical_bf16_le_bytes(v: f64, ctx: &str) -> Result<[u8; 2]> {
+    ensure!(v.is_finite(), "non-finite base triplet value ({v}) in {ctx}");
+    let clean = if v == 0.0 { 0.0 } else { v };
+    let b = bf16::from_f64(clean);
+    ensure!(
+        b.is_finite(),
+        "non-finite bf16 rounded base triplet value ({b} from {v}) in {ctx}"
+    );
+    Ok(b.to_bits().to_le_bytes())
+}
+
+/// Compute a deterministic SHA-256 digest over the pre-edit `(gate_row, up_row, down_col)` witness
+/// for `slot_indices` at `layer_index` (`Astra B11`).
+pub fn compute_native_base_triplet_sha256(
+    layer_index: usize,
+    slot_indices: &[usize],
+    hidden_size: usize,
+    base_gate_rows: &[Vec<f64>],
+    base_up_rows: &[Vec<f64>],
+    base_down_cols: &[Vec<f64>],
+) -> Result<String> {
+    let k = slot_indices.len();
+    ensure!(
+        k > 0 && hidden_size > 0,
+        "compute_native_base_triplet_sha256 requires non-empty slot_indices ({k}) and hidden_size ({hidden_size})"
+    );
+    ensure!(
+        base_gate_rows.len() == k && base_up_rows.len() == k && base_down_cols.len() == k,
+        "compute_native_base_triplet_sha256 triplet count mismatch: k={k}, gate={}, up={}, down={}",
+        base_gate_rows.len(),
+        base_up_rows.len(),
+        base_down_cols.len()
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(b"portia-native-base-triplet-v1\0");
+    hasher.update((layer_index as u64).to_le_bytes());
+    hasher.update((hidden_size as u64).to_le_bytes());
+    hasher.update((k as u64).to_le_bytes());
+    for (i, &slot_idx) in slot_indices.iter().enumerate() {
+        ensure!(
+            base_gate_rows[i].len() == hidden_size
+                && base_up_rows[i].len() == hidden_size
+                && base_down_cols[i].len() == hidden_size,
+            "compute_native_base_triplet_sha256 hidden_size mismatch at slot {slot_idx} (expected {hidden_size})"
+        );
+        hasher.update((slot_idx as u64).to_le_bytes());
+        for &v in &base_gate_rows[i] {
+            hasher.update(canonical_bf16_le_bytes(v, "base_gate_row")?);
+        }
+        for &v in &base_up_rows[i] {
+            hasher.update(canonical_bf16_le_bytes(v, "base_up_row")?);
+        }
+        for &v in &base_down_cols[i] {
+            hasher.update(canonical_bf16_le_bytes(v, "base_down_col")?);
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn verify_manifest_native_base_triplet_witnesses(
+    checkpoint_dir: &Path,
+    hf: &HfMlpConfigSummary,
+    wire_specs: &[WireNativeMlpReplaceSpecJson],
+) -> Result<()> {
+    for spec in wire_specs {
+        if spec.expected_base_triplet_sha256.is_empty() {
+            continue;
+        }
+        let exp = spec.expected_base_triplet_sha256.trim();
+        ensure!(
+            exp.len() == 64 && exp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "invalid expected_base_triplet_sha256 {:?} on layer {} in {}: expected 64-char lowercase hex SHA-256",
+            spec.expected_base_triplet_sha256,
+            spec.layer_index,
+            checkpoint_dir.display()
+        );
+        ensure!(
+            spec.layer_index < hf.num_layers,
+            "native_slot_replacements layer_index {} out of bounds for num_layers {}",
+            spec.layer_index,
+            hf.num_layers
+        );
+        let pfx = format!("{}.{}", hf.layer_prefix, spec.layer_index);
+        let gate_key = format!("{pfx}.mlp.gate_proj.weight");
+        let up_key = format!("{pfx}.mlp.up_proj.weight");
+        let down_key = format!("{pfx}.mlp.down_proj.weight");
+
+        let gate_map =
+            load_exact_selective_bf16_rows(checkpoint_dir, &gate_key, &spec.slot_indices)
+                .with_context(|| {
+                    format!(
+                        "loading pre-edit `{gate_key}` witness rows {:?}",
+                        spec.slot_indices
+                    )
+                })?;
+        let up_map = load_exact_selective_bf16_rows(checkpoint_dir, &up_key, &spec.slot_indices)
+            .with_context(|| {
+                format!(
+                    "loading pre-edit `{up_key}` witness rows {:?}",
+                    spec.slot_indices
+                )
+            })?;
+
+        let k = spec.slot_indices.len();
+        let mut down_cols: Vec<Vec<f64>> = vec![vec![0.0_f64; hf.hidden_size]; k];
+        for &sj in &spec.slot_indices {
+            ensure!(
+                sj < hf.intermediate_size,
+                "native_slot_replacements slot_index {sj} out of bounds for intermediate_size {}",
+                hf.intermediate_size
+            );
+        }
+        let (d_rows, d_cols) = stream_exact_safetensor_2d_chunks_f64(
+            checkpoint_dir,
+            &down_key,
+            None,
+            256,
+            |row_start, chunk_rows, ncols, chunk_f64| {
+                if ncols != hf.intermediate_size {
+                    return Err(crate::error::V2CompilerError::DimensionMismatch {
+                        context: "verify_manifest_native_base_triplet_witnesses(down_proj_cols)",
+                        expected: hf.intermediate_size,
+                        actual: ncols,
+                    });
+                }
+                for r_rel in 0..chunk_rows {
+                    let r_abs = row_start + r_rel;
+                    if r_abs >= hf.hidden_size {
+                        return Err(crate::error::V2CompilerError::DimensionMismatch {
+                            context: "verify_manifest_native_base_triplet_witnesses(down_proj_rows)",
+                            expected: hf.hidden_size,
+                            actual: r_abs + 1,
+                        });
+                    }
+                    let row_slice = &chunk_f64[r_rel * ncols..(r_rel + 1) * ncols];
+                    for (i, &sj) in spec.slot_indices.iter().enumerate() {
+                        down_cols[i][r_abs] = row_slice[sj];
+                    }
+                }
+                Ok(())
+            },
+        )
+        .with_context(|| format!("streaming pre-edit `{down_key}` witness columns"))?;
+        ensure!(
+            d_rows == hf.hidden_size && d_cols == hf.intermediate_size,
+            "`{down_key}` shape ({d_rows}, {d_cols}) != expected ({}, {})",
+            hf.hidden_size,
+            hf.intermediate_size
+        );
+
+        let mut gate_rows = Vec::with_capacity(k);
+        let mut up_rows = Vec::with_capacity(k);
+        for &sj in &spec.slot_indices {
+            gate_rows.push(
+                gate_map
+                    .get(&sj)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing `{gate_key}` row {sj}"))?,
+            );
+            up_rows.push(
+                up_map
+                    .get(&sj)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing `{up_key}` row {sj}"))?,
+            );
+        }
+
+        let actual_sha = compute_native_base_triplet_sha256(
+            spec.layer_index,
+            &spec.slot_indices,
+            hf.hidden_size,
+            &gate_rows,
+            &up_rows,
+            &down_cols,
+        )?;
+        if actual_sha != exp {
+            bail!(
+                "B11 pre-edit native slot triplet witness mismatch on layer {} slots {:?} in {}: expected_base_triplet_sha256={exp}, target_checkpoint_sha256={actual_sha}",
+                spec.layer_index,
+                spec.slot_indices,
+                checkpoint_dir.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -555,6 +752,11 @@ pub fn export_zero_widen_checkpoint_with_family(
     if hf.model_type.as_deref().is_some_and(is_inkling2_model_type) {
         bail!("export_zero_widen_checkpoint applies to 2D Qwen feed-forward checkpoints, not 3D MoE");
     }
+    let is_tied_ckpt = !checkpoint_declares_untied_embeddings(checkpoint_dir);
+    if is_tied_ckpt {
+        verify_tied_vocab_tensors_equal(checkpoint_dir)
+            .context("pre-export tied vocabulary/head equality check failed")?;
+    }
     let strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
     } else {
@@ -588,6 +790,10 @@ pub fn export_zero_widen_checkpoint_with_family(
     let physical_targets = collect_physical_targets(&plan);
     let staged = stage_checkpoint_patch_no_clobber(checkpoint_dir, out_dir, &plan)
         .context("safetensors-surgeon stage_checkpoint_patch_no_clobber failed")?;
+    if is_tied_ckpt {
+        verify_tied_vocab_tensors_equal(staged.stage_dir())
+            .context("post-stage tied vocabulary/head equality check failed")?;
+    }
     write_exported_model_provenance(staged.stage_dir(), &prov, widened_slots.get(), &[])?;
     let mut export_receipt = ExportSafetensorsReceipt {
         schema_version: PORTIA_EXPORT_RECEIPT_SCHEMA_V1.to_string(),
@@ -902,6 +1108,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     let hf = inspect_hf_config(checkpoint_dir)?;
     let is_inkling_ckpt = hf.model_type.as_deref().is_some_and(is_inkling2_model_type);
 
+    let mut manifest_wire_native_edits: Vec<WireNativeMlpReplaceSpecJson> = Vec::new();
     let mut manifest_native_slot_edits: Vec<LayerNativeMlpReplaceSpec> = Vec::new();
     let mut manifest_projected_dense_edits: Vec<ProjectedDenseEditSpec> = Vec::new();
     let mut manifest_declares_zero_widen_identity = false;
@@ -952,6 +1159,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                                         cartridge_json.display()
                                     )
                                 })?;
+                            manifest_wire_native_edits = parsed_wire.clone();
                             manifest_native_slot_edits = parsed_wire
                                 .into_iter()
                                 .map(LayerNativeMlpReplaceSpec::from)
@@ -1182,10 +1390,22 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         }
     }
 
+    let is_tied_ckpt = !checkpoint_declares_untied_embeddings(checkpoint_dir);
+    if is_tied_ckpt {
+        verify_tied_vocab_tensors_equal(checkpoint_dir)
+            .context("pre-export tied vocabulary/head equality check failed")?;
+    }
+
     let resolved_native_slot_edits: Vec<LayerNativeMlpReplaceSpec> =
         if !options.native_slot_edits.is_empty() {
             options.native_slot_edits.clone()
         } else if matches!(placement, QwenExportPlacement::NativeSlotReplace) {
+            verify_manifest_native_base_triplet_witnesses(
+                checkpoint_dir,
+                &hf,
+                &manifest_wire_native_edits,
+            )
+            .context("verifying B11 pre-edit native slot triplet witnesses before export")?;
             manifest_native_slot_edits.clone()
         } else {
             Vec::new()
@@ -1325,12 +1545,9 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         .with_context(|| format!("scheduling projected dense edit on {:?}", proj.tensor_name))?;
     }
 
-    let dense_targets_vocab = resolved_projected_dense_edits.iter().any(|p| {
-        let t = p.tensor_name.as_str();
-        t == "lm_head.weight"
-            || t.ends_with(".lm_head.weight")
-            || t.ends_with("embed_tokens.weight")
-    });
+    let dense_targets_vocab = resolved_projected_dense_edits
+        .iter()
+        .any(|p| is_vocab_or_head_tensor_name(&p.tensor_name));
     let is_qwen3_export = hf
         .model_type
         .as_deref()
@@ -1345,6 +1562,67 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             .context("parsing Qwen config.json for vocab/FIM verification")?;
         let layout = resolve_checkpoint_layout(checkpoint_dir, &qwen_cfg)
             .context("resolving checkpoint head binding for vocab/FIM verification")?;
+
+        if dense_targets_vocab && layout.output_head_binding == OutputHeadBinding::TiedToEmbed {
+            let headers = load_checkpoint_headers(checkpoint_dir)
+                .context("loading checkpoint headers for tied dense vocab edit verification")?;
+            let embed_key = layout.embed_tensor_key.as_str();
+            let embed_proj = resolved_projected_dense_edits
+                .iter()
+                .find(|p| p.tensor_name == embed_key);
+            for p in &resolved_projected_dense_edits {
+                if is_vocab_or_head_tensor_name(&p.tensor_name) && p.tensor_name != embed_key {
+                    let Some(ep) = embed_proj else {
+                        bail!(
+                            "B2: tie_word_embeddings=true checkpoint forbids one-sided projected_dense_edits on {:?} without matching edit on `{embed_key}`",
+                            p.tensor_name
+                        );
+                    };
+                    if p.rows != ep.rows
+                        || p.cols != ep.cols
+                        || p.source != ep.source
+                        || p.protected_input_subspace != ep.protected_input_subspace
+                    {
+                        bail!(
+                            "B2: tie_word_embeddings=true checkpoint forbids divergent projected_dense_edits between `{embed_key}` and {:?}",
+                            p.tensor_name
+                        );
+                    }
+                }
+            }
+            if let Some(ep) = embed_proj {
+                let (q_rank, basis_rows) = ep.basis_rows_flat();
+                for dup_key in EMBED_TENSOR_CANDIDATES
+                    .into_iter()
+                    .chain(LM_HEAD_TENSOR_CANDIDATES)
+                {
+                    if dup_key != embed_key
+                        && headers.contains_key(dup_key)
+                        && !resolved_projected_dense_edits
+                            .iter()
+                            .any(|p| p.tensor_name == dup_key)
+                    {
+                        plan.expected_shapes
+                            .insert(dup_key.to_string(), (ep.rows, ep.cols));
+                        plan.insert_edit(
+                            dup_key.to_string(),
+                            TensorEdit::AddProjectedDense2D {
+                                rows: ep.rows,
+                                cols: ep.cols,
+                                source: ep.source.clone(),
+                                protected_input_basis_rows: basis_rows.clone(),
+                                q_rank,
+                            },
+                        )
+                        .with_context(|| {
+                            format!(
+                                "mirroring tied projected_dense_edits onto duplicate `{dup_key}`"
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
 
         if qwen_cfg.is_qwen3_dense() {
             for vp in &cart.vocab_patches {
@@ -1410,11 +1688,10 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
 
             match layout.output_head_binding {
                 OutputHeadBinding::TiedToEmbed => {
-                    for dup_key in [
-                        "lm_head.weight",
-                        "model.language_model.lm_head.weight",
-                        "model.lm_head.weight",
-                    ] {
+                    for dup_key in EMBED_TENSOR_CANDIDATES
+                        .into_iter()
+                        .chain(LM_HEAD_TENSOR_CANDIDATES)
+                    {
                         if dup_key != layout.embed_tensor_key && headers.contains_key(dup_key) {
                             plan.insert_edit(
                                 dup_key.to_string(),
@@ -1422,7 +1699,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                                     rows_by_index: embed_rows.clone(),
                                 },
                             )
-                            .context("mirroring tied vocab_patches onto duplicate lm_head.weight")?;
+                            .context("mirroring tied vocab_patches onto duplicate tied tensor")?;
                         }
                     }
                 }
@@ -1443,6 +1720,11 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     let physical_targets = collect_physical_targets(&plan);
     let staged = stage_checkpoint_patch_no_clobber(checkpoint_dir, out_dir, &plan)
         .context("safetensors-surgeon stage_checkpoint_patch_no_clobber failed")?;
+
+    if is_tied_ckpt {
+        verify_tied_vocab_tensors_equal(staged.stage_dir())
+            .context("post-stage tied vocabulary/head equality check failed")?;
+    }
 
     let (fim_before_opt, fim_after_opt) = if let Some((ref layout, ref fim_before)) =
         qwen3_vocab_layout_and_fim_before
@@ -1712,5 +1994,212 @@ mod tests {
         )
         .expect("clean ZeroWidenIdentity manifest must succeed");
         assert_eq!(ok_zw.placement_kind, "zero_widen_identity");
+    }
+
+    #[test]
+    fn b2_tied_duplicate_lm_head_dense_edits_reject_onesided_and_mirror_canonical_embed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d, m, vocab) = (4usize, 6usize, 151_668usize);
+        let ckpt_dir = tmp.path().join("tied_dup_ckpt");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+        std::fs::write(
+            ckpt_dir.join("config.json"),
+            serde_json::to_vec(&json!({
+                "_name_or_path": "Qwen/Qwen3-0.6B-Base",
+                "model_type": "qwen3",
+                "hidden_size": d,
+                "intermediate_size": m,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "head_dim": 4,
+                "vocab_size": vocab,
+                "tie_word_embeddings": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let enc = |v: f32, n: usize| -> Vec<u8> {
+            vec![bf16::from_f32(v); n]
+                .into_iter()
+                .flat_map(|x| x.to_bits().to_le_bytes())
+                .collect()
+        };
+        let embed = enc(0.25, vocab * d);
+        let gate = enc(0.5, m * d);
+        let up = enc(-0.5, m * d);
+        let down = enc(0.125, d * m);
+        let norm = enc(1.0, d);
+        serialize_to_file(
+            vec![
+                (
+                    "model.embed_tokens.weight",
+                    TensorView::new(Dtype::BF16, vec![vocab, d], &embed).unwrap(),
+                ),
+                (
+                    "lm_head.weight",
+                    TensorView::new(Dtype::BF16, vec![vocab, d], &embed).unwrap(),
+                ),
+                (
+                    "model.norm.weight",
+                    TensorView::new(Dtype::BF16, vec![d], &norm).unwrap(),
+                ),
+                (
+                    "model.layers.0.mlp.gate_proj.weight",
+                    TensorView::new(Dtype::BF16, vec![m, d], &gate).unwrap(),
+                ),
+                (
+                    "model.layers.0.mlp.up_proj.weight",
+                    TensorView::new(Dtype::BF16, vec![m, d], &up).unwrap(),
+                ),
+                (
+                    "model.layers.0.mlp.down_proj.weight",
+                    TensorView::new(Dtype::BF16, vec![d, m], &down).unwrap(),
+                ),
+            ],
+            None,
+            &ckpt_dir.join("model.safetensors"),
+        )
+        .unwrap();
+
+        let cart = WireCartridgeManifestJson {
+            model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
+            base_intermediate_size: m,
+            widened_slots: 0,
+            ..Default::default()
+        };
+        let cart_path = tmp.path().join("empty_cart.json");
+        std::fs::write(&cart_path, cart.to_json_compact().unwrap()).unwrap();
+
+        // 1. One-sided `projected_dense_edits` on `lm_head.weight` MUST fail closed (`B2` witness).
+        let mut delta = vec![0.0_f32; vocab * d];
+        delta[2 * d] = 0.5;
+        let err_onesided = export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &cart_path,
+            &tmp.path().join("out_onesided_bad"),
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::NativeSlotReplace),
+                projected_dense_edits: vec![ProjectedDenseEditSpec {
+                    tensor_name: "lm_head.weight".into(),
+                    rows: vocab,
+                    cols: d,
+                    source: DenseDeltaSource2D::MaterializedRowMajor(delta.clone()),
+                    protected_input_subspace: OrthonormalSubspace::empty(d),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err_onesided.to_string().contains("B2"), "{err_onesided:#}");
+
+        // 2. Canonical `model.embed_tokens.weight` dense edit mirrors onto duplicate `lm_head.weight`.
+        let out_mirrored = tmp.path().join("out_mirrored_ok");
+        export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &cart_path,
+            &out_mirrored,
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::NativeSlotReplace),
+                projected_dense_edits: vec![ProjectedDenseEditSpec {
+                    tensor_name: "model.embed_tokens.weight".into(),
+                    rows: vocab,
+                    cols: d,
+                    source: DenseDeltaSource2D::MaterializedRowMajor(delta),
+                    protected_input_subspace: OrthonormalSubspace::empty(d),
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("canonical embed_tokens dense edit must mirror onto duplicate lm_head");
+        verify_tied_vocab_tensors_equal(&out_mirrored).unwrap();
+        let (_, emb_after) =
+            read_checkpoint_tensor_f64(&out_mirrored, &["model.embed_tokens.weight"]).unwrap();
+        let (_, head_after) =
+            read_checkpoint_tensor_f64(&out_mirrored, &["lm_head.weight"]).unwrap();
+        assert_eq!(emb_after, head_after);
+        assert!((emb_after[2 * d] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn b11_native_base_triplet_witness_verifies_host_and_rejects_mismatched_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d, m, vocab) = (4usize, 6usize, 16usize);
+        let ckpt_dir = tmp.path().join("ckpt");
+        write_tiny_qwen3_ckpt(&ckpt_dir, d, m, vocab);
+
+        let matching_sha = compute_native_base_triplet_sha256(
+            1,
+            &[2],
+            d,
+            &[vec![0.5; d]],
+            &[vec![-0.5; d]],
+            &[vec![0.25; d]],
+        )
+        .unwrap();
+        let wrong_sha = compute_native_base_triplet_sha256(
+            1,
+            &[2],
+            d,
+            &[vec![0.5; d]],
+            &[vec![-0.5; d]],
+            &[vec![0.0; d]], // B11 witness: supplied zero base down column vs 0.25 on host!
+        )
+        .unwrap();
+        assert_ne!(matching_sha, wrong_sha);
+
+        let mk_manifest = |sha: &str| {
+            json!({
+                "model_id": "Qwen/Qwen3-0.6B-Base",
+                "base_intermediate_size": m,
+                "widened_slots": 0,
+                "banks": {},
+                "native_slot_replacements": [{
+                    "layer_index": 1,
+                    "slot_indices": [2],
+                    "gate_rows": [0.5, 0.5, 0.5, 0.5],
+                    "up_rows": [-0.5, -0.5, -0.5, -0.5],
+                    "down_cols": [0.0, 0.0, 0.0, 0.0],
+                    "expected_base_triplet_sha256": sha,
+                }]
+            })
+        };
+
+        let ok_manifest = tmp.path().join("b11_ok.json");
+        std::fs::write(&ok_manifest, serde_json::to_vec(&mk_manifest(&matching_sha)).unwrap())
+            .unwrap();
+        export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &ok_manifest,
+            &tmp.path().join("out_b11_ok"),
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::NativeSlotReplace),
+                ..Default::default()
+            },
+        )
+        .expect("matching expected_base_triplet_sha256 must succeed");
+
+        let bad_manifest = tmp.path().join("b11_bad.json");
+        std::fs::write(&bad_manifest, serde_json::to_vec(&mk_manifest(&wrong_sha)).unwrap())
+            .unwrap();
+        let err = export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &bad_manifest,
+            &tmp.path().join("out_b11_bad"),
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::NativeSlotReplace),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("B11"), "{err:#}");
     }
 }

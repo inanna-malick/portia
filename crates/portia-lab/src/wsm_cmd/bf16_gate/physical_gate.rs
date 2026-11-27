@@ -3,14 +3,15 @@
 use super::physical_forward::{
     dot_f64, ensure_finite_slice, forward_layer_seq, l2_norm, load_layer_subblock,
     orthonormal_basis_from_vectors, proj_frob_state_matrix_delta, proj_frob_w_down_cols_delta,
-    rms_norm_bf16_vec, round_bf16, round_vec_bf16_checked, LoadedAttnSubblock,
+    rms_norm_bf16_vec, round_vec_bf16_checked, LoadedAttnSubblock,
 };
 use super::{
     Bf16PhysicalGateArmReceipt, Bf16PhysicalGateReport, ACTIVE_SILENT_MAX_LOGIT_TOL,
-    NUM_SILENT_PREFIXES, POS0_EXACT_ZERO_TOL, PROTECTED_PROJ_FROB_TOL, SILENT_PREFIX_LEN,
+    NUM_SILENT_PREFIXES, POS0_TOL_1E5, PROTECTED_PROJ_FROB_TOL, SILENT_PREFIX_LEN,
     WU_STREAM_CHUNK_ROWS, ZERO_WIDEN_MAX_LOGIT_TOL,
 };
 use anyhow::{bail, ensure, Context, Result};
+use half::bf16;
 use portia_compiler::export_safetensors::{
     ExportSafetensorsReceipt, PORTIA_EXPORT_RECEIPT_SCHEMA_V1,
 };
@@ -27,12 +28,14 @@ use std::path::Path;
 
 pub(super) struct PhysicalGateWithSha {
     pub report: Bf16PhysicalGateReport,
-    pub exact_sha_match_fraction: f64,
+    pub exact_logits_sha256_match_fraction: f64,
+    pub exported_vs_mounted_max_abs_logit_diff: Option<f64>,
+    pub exported_vs_mounted_bit_identical: bool,
 }
 
 struct PhysicalArmEval {
     receipt: Bf16PhysicalGateArmReceipt,
-    exact_sha_match_fraction: f64,
+    exact_logits_sha256_match_fraction: f64,
 }
 
 fn verify_optional_export_receipt(
@@ -292,6 +295,9 @@ fn eval_bf16_arm(
     let mut ctrl_best = vec![(f64::NEG_INFINITY, 0usize); total_positions];
     let mut arm_best = vec![(f64::NEG_INFINITY, 0usize); total_positions];
     let mut pos_max_diff = vec![0.0_f64; total_positions];
+    let mut pos_bit_identical = vec![true; total_positions];
+    let mut ctrl_pos_hashers: Vec<Sha256> = (0..total_positions).map(|_| Sha256::new()).collect();
+    let mut arm_pos_hashers: Vec<Sha256> = (0..total_positions).map(|_| Sha256::new()).collect();
 
     let (vocab_rows, d_u) =
         inspect_exact_safetensor_matrix_2d_shape(ctrl_dir, &ctrl_layout.output_head_tensor_key)?;
@@ -346,8 +352,10 @@ fn eval_bf16_arm(
                     lc_raw.is_finite() && la_raw.is_finite(),
                     "non-finite pre-bf16 logit at vocab {v_id}, pos {idx} (ctrl={lc_raw}, arm={la_raw})"
                 );
-                let lc = round_bf16(lc_raw);
-                let la = round_bf16(la_raw);
+                let lc_bf16 = bf16::from_f64(lc_raw);
+                let la_bf16 = bf16::from_f64(la_raw);
+                let lc = lc_bf16.to_f64();
+                let la = la_bf16.to_f64();
                 ensure!(
                     lc.is_finite() && la.is_finite(),
                     "non-finite bf16 logit at vocab {v_id}, pos {idx} (ctrl={lc}, arm={la})"
@@ -357,6 +365,13 @@ fn eval_bf16_arm(
                     diff.is_finite(),
                     "non-finite bf16 logit diff ({diff}) at vocab {v_id}, pos {idx}"
                 );
+                let lc_bytes = lc_bf16.to_le_bytes();
+                let la_bytes = la_bf16.to_le_bytes();
+                ctrl_pos_hashers[idx].update(lc_bytes);
+                arm_pos_hashers[idx].update(la_bytes);
+                if lc_bytes != la_bytes || diff != 0.0 {
+                    pos_bit_identical[idx] = false;
+                }
                 if lc > ctrl_best[idx].0 {
                     ctrl_best[idx] = (lc, v_id);
                 }
@@ -379,6 +394,15 @@ fn eval_bf16_arm(
         max_protected_proj_frob = wu_frob;
     }
 
+    let ctrl_pos_digests: Vec<[u8; 32]> = ctrl_pos_hashers
+        .into_iter()
+        .map(|h| h.finalize().into())
+        .collect();
+    let arm_pos_digests: Vec<[u8; 32]> = arm_pos_hashers
+        .into_iter()
+        .map(|h| h.finalize().into())
+        .collect();
+
     let mut max_abs_logit_diff_vs_control = 0.0_f64;
     for (idx, &d) in pos_max_diff.iter().enumerate() {
         ensure!(
@@ -399,11 +423,24 @@ fn eval_bf16_arm(
     };
 
     let pos0_total = pos_is_zero.iter().filter(|&&z| z).count();
-    let pos0_zeros = (0..total_positions)
-        .filter(|&idx| pos_is_zero[idx] && pos_max_diff[idx] <= POS0_EXACT_ZERO_TOL)
+    let pos0_exact_zeros = (0..total_positions)
+        .filter(|&idx| {
+            pos_is_zero[idx]
+                && pos_max_diff[idx] == 0.0
+                && pos_bit_identical[idx]
+                && ctrl_pos_digests[idx] == arm_pos_digests[idx]
+        })
+        .count();
+    let pos0_tol_1e5_matches = (0..total_positions)
+        .filter(|&idx| pos_is_zero[idx] && pos_max_diff[idx] <= POS0_TOL_1E5)
         .count();
     let pos0_exact_zero_fraction = if pos0_total > 0 {
-        (pos0_zeros as f64) / (pos0_total as f64)
+        (pos0_exact_zeros as f64) / (pos0_total as f64)
+    } else {
+        1.0
+    };
+    let pos0_tol_1e5_fraction = if pos0_total > 0 {
+        (pos0_tol_1e5_matches as f64) / (pos0_total as f64)
     } else {
         1.0
     };
@@ -412,25 +449,39 @@ fn eval_bf16_arm(
     let mut exact_prefix_sha_matches = 0usize;
     for p_seq in prefixes {
         let end = pos_cursor + p_seq.len();
-        if pos_max_diff[pos_cursor..end].iter().all(|&d| d == 0.0) {
+        let mut p_ctrl_h = Sha256::new();
+        let mut p_arm_h = Sha256::new();
+        let mut all_pos_exact = true;
+        for idx in pos_cursor..end {
+            p_ctrl_h.update(ctrl_pos_digests[idx]);
+            p_arm_h.update(arm_pos_digests[idx]);
+            if pos_max_diff[idx] != 0.0 || !pos_bit_identical[idx] {
+                all_pos_exact = false;
+            }
+        }
+        if all_pos_exact && p_ctrl_h.finalize() == p_arm_h.finalize() {
             exact_prefix_sha_matches += 1;
         }
         pos_cursor = end;
     }
-    let exact_sha_match_fraction = if !prefixes.is_empty() {
+    let exact_logits_sha256_match_fraction = if !prefixes.is_empty() {
         (exact_prefix_sha_matches as f64) / (prefixes.len() as f64)
     } else {
         1.0
     };
+    let bit_identical_all_positions = max_abs_logit_diff_vs_control == 0.0
+        && pos_bit_identical.iter().all(|&b| b)
+        && exact_prefix_sha_matches == prefixes.len();
 
     ensure!(
         max_abs_logit_diff_vs_control.is_finite()
             && argmax_match_fraction.is_finite()
             && pos0_exact_zero_fraction.is_finite()
+            && pos0_tol_1e5_fraction.is_finite()
             && max_protected_proj_frob.is_finite()
             && restored_input_direct_delta_l2.is_finite()
             && upstream_drift_mediated_l2.is_finite()
-            && exact_sha_match_fraction.is_finite(),
+            && exact_logits_sha256_match_fraction.is_finite(),
         "non-finite scalar in PhysicalArmEval for {arm_name}"
     );
 
@@ -440,11 +491,15 @@ fn eval_bf16_arm(
             max_abs_logit_diff_vs_control,
             argmax_match_fraction,
             pos0_exact_zero_fraction,
+            pos0_tol_1e5_fraction,
+            exact_logits_sha256_match_fraction,
             max_protected_proj_frob,
             restored_input_direct_delta_l2,
             upstream_drift_mediated_l2,
+            bit_identical_all_positions,
+            tolerance_gate_holds: false,
         },
-        exact_sha_match_fraction,
+        exact_logits_sha256_match_fraction,
     })
 }
 
@@ -487,7 +542,7 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
         active_dir,
         &prefixes,
     )?;
-    let sham_vs_zero_widen = match sham_dir {
+    let mut sham_vs_zero_widen = match sham_dir {
         Some(sd) => Some(
             eval_bf16_arm(
                 "sham_vs_zero_widen",
@@ -502,23 +557,37 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
         None => None,
     };
 
-    let zero_widen_vs_stock = zw_eval.receipt;
-    let active_vs_zero_widen = active_eval.receipt;
+    let mut zero_widen_vs_stock = zw_eval.receipt;
+    let mut active_vs_zero_widen = active_eval.receipt;
 
     let zw_ok = zero_widen_vs_stock.max_abs_logit_diff_vs_control <= ZERO_WIDEN_MAX_LOGIT_TOL
         && (zero_widen_vs_stock.argmax_match_fraction - 1.0).abs() <= 1e-12
-        && (zero_widen_vs_stock.pos0_exact_zero_fraction - 1.0).abs() <= 1e-12
+        && (zero_widen_vs_stock.pos0_tol_1e5_fraction - 1.0).abs() <= 1e-12
         && zero_widen_vs_stock.max_protected_proj_frob <= ZERO_WIDEN_MAX_LOGIT_TOL;
+    zero_widen_vs_stock.tolerance_gate_holds = zw_ok;
 
     let active_ok = active_vs_zero_widen.max_abs_logit_diff_vs_control <= ACTIVE_SILENT_MAX_LOGIT_TOL
         && active_vs_zero_widen.argmax_match_fraction >= 0.99
-        && (active_vs_zero_widen.pos0_exact_zero_fraction - 1.0).abs() <= 1e-12
+        && (active_vs_zero_widen.pos0_tol_1e5_fraction - 1.0).abs() <= 1e-12
         && active_vs_zero_widen.max_protected_proj_frob <= PROTECTED_PROJ_FROB_TOL;
+    active_vs_zero_widen.tolerance_gate_holds = active_ok;
 
-    let sham_ok = sham_vs_zero_widen.as_ref().is_none_or(|s| {
-        s.pos0_exact_zero_fraction >= 1.0 - 1e-12
-            && s.max_protected_proj_frob <= PROTECTED_PROJ_FROB_TOL
-    });
+    let sham_ok = match sham_vs_zero_widen.as_mut() {
+        Some(s) => {
+            let ok = s.pos0_tol_1e5_fraction >= 1.0 - 1e-12
+                && s.max_protected_proj_frob <= PROTECTED_PROJ_FROB_TOL;
+            s.tolerance_gate_holds = ok;
+            ok
+        }
+        None => true,
+    };
+
+    let tolerance_gate_holds = zw_ok && active_ok && sham_ok;
+    let bit_identical_all_positions = zero_widen_vs_stock.bit_identical_all_positions
+        && active_vs_zero_widen.bit_identical_all_positions
+        && sham_vs_zero_widen
+            .as_ref()
+            .is_none_or(|s| s.bit_identical_all_positions);
 
     Ok(PhysicalGateWithSha {
         report: Bf16PhysicalGateReport {
@@ -526,11 +595,15 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
             zero_widen_vs_stock,
             active_vs_zero_widen,
             sham_vs_zero_widen,
-            gate_holds: zw_ok && active_ok && sham_ok,
+            bit_identical_all_positions,
+            tolerance_gate_holds,
+            gate_holds: tolerance_gate_holds,
         },
-        exact_sha_match_fraction: active_eval
-            .exact_sha_match_fraction
-            .min(zw_eval.exact_sha_match_fraction),
+        exact_logits_sha256_match_fraction: active_eval
+            .exact_logits_sha256_match_fraction
+            .min(zw_eval.exact_logits_sha256_match_fraction),
+        exported_vs_mounted_max_abs_logit_diff: None,
+        exported_vs_mounted_bit_identical: true,
     })
 }
 

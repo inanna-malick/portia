@@ -19,9 +19,207 @@ pub use crate::numerics::checkpoint::wu_svd::{
     load_w_u_top_singular_subspace, load_w_u_top_singular_subspace_with_layout,
 };
 use crate::numerics::{effective_rmsnorm_scale, qwen35_rmsnorm_1p_scale, StateMatrix};
+use half::{bf16, f16};
 pub use portia_core::{OutputHeadBinding, QueryLayout, RmsNormWeightConvention};
-use safetensors_surgeon::{load_checkpoint_headers, read_checkpoint_tensor_f64, SurgeonError};
+use safetensors::Dtype;
+use safetensors_surgeon::{
+    load_checkpoint_headers, read_checkpoint_tensor_f64, resolve_checkpoint_tensor_shard,
+    SurgeonError,
+};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+pub(crate) const EMBED_TENSOR_CANDIDATES: [&str; 3] = [
+    "model.language_model.embed_tokens.weight",
+    "model.embed_tokens.weight",
+    "embed_tokens.weight",
+];
+
+pub(crate) const LM_HEAD_TENSOR_CANDIDATES: [&str; 3] = [
+    "lm_head.weight",
+    "model.language_model.lm_head.weight",
+    "model.lm_head.weight",
+];
+
+pub(crate) fn is_vocab_or_head_tensor_name(tensor_name: &str) -> bool {
+    tensor_name == "lm_head.weight"
+        || tensor_name.ends_with(".lm_head.weight")
+        || tensor_name == "embed_tokens.weight"
+        || tensor_name.ends_with(".embed_tokens.weight")
+}
+
+fn ensure_chunk_elements_finite(dtype: Dtype, bytes: &[u8]) -> Result<(), V2CompilerError> {
+    match dtype {
+        Dtype::BF16 => {
+            for chunk in bytes.chunks_exact(2) {
+                let v = bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f64();
+                if !v.is_finite() {
+                    return Err(V2CompilerError::NonFiniteValue {
+                        context: "verify_tied_vocab_tensors_equal(BF16)",
+                    });
+                }
+            }
+        }
+        Dtype::F16 => {
+            for chunk in bytes.chunks_exact(2) {
+                let v = f16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f64();
+                if !v.is_finite() {
+                    return Err(V2CompilerError::NonFiniteValue {
+                        context: "verify_tied_vocab_tensors_equal(F16)",
+                    });
+                }
+            }
+        }
+        Dtype::F32 => {
+            for chunk in bytes.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !v.is_finite() {
+                    return Err(V2CompilerError::NonFiniteValue {
+                        context: "verify_tied_vocab_tensors_equal(F32)",
+                    });
+                }
+            }
+        }
+        other => {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "unsupported dtype {other:?} on tied vocabulary tensor"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify that when `tie_word_embeddings == true` and multiple vocabulary/output-head tensors
+/// (e.g. both `model.embed_tokens.weight` and `lm_head.weight`) exist in `snapshot_dir`, their
+/// shapes, dtypes, raw bytes, and finite elements match identically (`Astra B2`).
+pub fn verify_tied_vocab_tensors_equal(snapshot_dir: &Path) -> Result<(), V2CompilerError> {
+    let headers = load_checkpoint_headers(snapshot_dir)
+        .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+    let present: Vec<&str> = EMBED_TENSOR_CANDIDATES
+        .into_iter()
+        .chain(LM_HEAD_TENSOR_CANDIDATES)
+        .filter(|&k| headers.contains_key(k))
+        .collect();
+    if present.len() <= 1 {
+        return Ok(());
+    }
+
+    let primary_key = present[0];
+    let (shard_a, _, data_start_a, info_a) =
+        resolve_checkpoint_tensor_shard(snapshot_dir, &[primary_key])
+            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+    let elem_w = match info_a.dtype {
+        Dtype::BF16 | Dtype::F16 => 2usize,
+        Dtype::F32 => 4usize,
+        other => {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "unsupported safetensors dtype {other:?} on `{primary_key}`"
+            )));
+        }
+    };
+    let byte_len_a = info_a
+        .data_offsets
+        .1
+        .checked_sub(info_a.data_offsets.0)
+        .ok_or_else(|| {
+            V2CompilerError::WireIntegrity(format!("inverted data_offsets on `{primary_key}`"))
+        })?;
+    let abs_off_a = data_start_a
+        .checked_add(info_a.data_offsets.0 as u64)
+        .ok_or_else(|| {
+            V2CompilerError::WireIntegrity(format!("offset overflow on `{primary_key}`"))
+        })?;
+
+    for &dup_key in &present[1..] {
+        let (shard_b, _, data_start_b, info_b) =
+            resolve_checkpoint_tensor_shard(snapshot_dir, &[dup_key])
+                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+        if info_b.shape != info_a.shape {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "verify_tied_vocab_tensors_equal",
+                reason: format!(
+                    "duplicate `{dup_key}` shape {:?} mismatches tied `{primary_key}` {:?}",
+                    info_b.shape, info_a.shape
+                ),
+            });
+        }
+        if info_b.dtype != info_a.dtype {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "verify_tied_vocab_tensors_equal",
+                reason: format!(
+                    "duplicate `{dup_key}` dtype {:?} mismatches tied `{primary_key}` {:?}",
+                    info_b.dtype, info_a.dtype
+                ),
+            });
+        }
+        let byte_len_b = info_b
+            .data_offsets
+            .1
+            .checked_sub(info_b.data_offsets.0)
+            .ok_or_else(|| {
+                V2CompilerError::WireIntegrity(format!("inverted data_offsets on `{dup_key}`"))
+            })?;
+        if byte_len_b != byte_len_a || byte_len_a % elem_w != 0 {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "verify_tied_vocab_tensors_equal",
+                reason: format!(
+                    "duplicate `{dup_key}` byte length ({byte_len_b}) mismatches tied `{primary_key}` ({byte_len_a})"
+                ),
+            });
+        }
+        let abs_off_b = data_start_b
+            .checked_add(info_b.data_offsets.0 as u64)
+            .ok_or_else(|| {
+                V2CompilerError::WireIntegrity(format!("offset overflow on `{dup_key}`"))
+            })?;
+
+        let mut file_a = File::open(&shard_a).map_err(|e| {
+            V2CompilerError::WireIntegrity(format!("open {}: {e}", shard_a.display()))
+        })?;
+        let mut file_b = File::open(&shard_b).map_err(|e| {
+            V2CompilerError::WireIntegrity(format!("open {}: {e}", shard_b.display()))
+        })?;
+        file_a.seek(SeekFrom::Start(abs_off_a)).map_err(|e| {
+            V2CompilerError::WireIntegrity(format!("seek {}: {e}", shard_a.display()))
+        })?;
+        file_b.seek(SeekFrom::Start(abs_off_b)).map_err(|e| {
+            V2CompilerError::WireIntegrity(format!("seek {}: {e}", shard_b.display()))
+        })?;
+
+        let mut buf_a = vec![0u8; 65_536];
+        let mut buf_b = vec![0u8; 65_536];
+        let mut compared = 0usize;
+        while compared < byte_len_a {
+            let take = (byte_len_a - compared).min(buf_a.len());
+            file_a.read_exact(&mut buf_a[..take]).map_err(|e| {
+                V2CompilerError::WireIntegrity(format!("read {}: {e}", shard_a.display()))
+            })?;
+            file_b.read_exact(&mut buf_b[..take]).map_err(|e| {
+                V2CompilerError::WireIntegrity(format!("read {}: {e}", shard_b.display()))
+            })?;
+            ensure_chunk_elements_finite(info_a.dtype, &buf_a[..take])?;
+            ensure_chunk_elements_finite(info_b.dtype, &buf_b[..take])?;
+            if let Some(rel_diff) = buf_a[..take]
+                .iter()
+                .zip(&buf_b[..take])
+                .position(|(ba, bb)| ba != bb)
+            {
+                let byte_idx = compared + rel_diff;
+                let elem_idx = byte_idx / elem_w;
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "verify_tied_vocab_tensors_equal",
+                    reason: format!(
+                        "tie_word_embeddings is true in {}, but duplicate `{dup_key}` diverges from `{primary_key}` at byte {byte_idx} (element {elem_idx})",
+                        snapshot_dir.display()
+                    ),
+                });
+            }
+            compared += take;
+        }
+    }
+    Ok(())
+}
 
 /// Physically verified tensor-key layout and vocabulary head binding for a `.safetensors` checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,14 +387,10 @@ pub fn resolve_checkpoint_layout(
         }
     }
 
-    let explicit_lm_head = [
-        "lm_head.weight",
-        "model.language_model.lm_head.weight",
-        "model.lm_head.weight",
-    ]
-    .into_iter()
-    .find(|&k| headers.contains_key(k))
-    .map(str::to_string);
+    let explicit_lm_head = LM_HEAD_TENSOR_CANDIDATES
+        .into_iter()
+        .find(|&k| headers.contains_key(k))
+        .map(str::to_string);
 
     let (output_head_binding, output_head_tensor_key) = if config.tie_word_embeddings {
         if let Some(ref lm_key) = explicit_lm_head {
@@ -211,6 +405,7 @@ pub fn resolve_checkpoint_layout(
                 });
             }
         }
+        verify_tied_vocab_tensors_equal(snapshot_dir)?;
         (OutputHeadBinding::TiedToEmbed, embed_tensor_key.clone())
     } else {
         let Some(lm_key) = explicit_lm_head else {
@@ -254,6 +449,12 @@ pub fn load_optional_safetensor_f64(
     snapshot_dir: &Path,
     tensor_name: &str,
 ) -> Result<Option<LoadedSafetensorF64>, V2CompilerError> {
+    if is_vocab_or_head_tensor_name(tensor_name)
+        && snapshot_dir.join("config.json").is_file()
+        && !checkpoint_declares_untied_embeddings(snapshot_dir)
+    {
+        verify_tied_vocab_tensors_equal(snapshot_dir)?;
+    }
     let candidates = candidate_tensor_names_for_dir(snapshot_dir, tensor_name);
     match read_checkpoint_tensor_f64(snapshot_dir, &candidates) {
         Ok(pair) => Ok(Some(pair)),
@@ -773,4 +974,100 @@ pub fn load_qwen35_downstream_swiglu_block(
         layer_idx,
         RmsNormWeightConvention::OnePlusOffset,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safetensors::tensor::{serialize_to_file, TensorView};
+    use serde_json::json;
+
+    fn write_tied_or_untied_vocab_ckpt(
+        dir: &Path,
+        tie: bool,
+        embed_vals: &[f32],
+        lm_head_vals: Option<&[f32]>,
+    ) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&json!({
+                "model_type": "qwen3",
+                "hidden_size": 4,
+                "intermediate_size": 8,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "head_dim": 4,
+                "vocab_size": 4,
+                "tie_word_embeddings": tie
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let enc = |xs: &[f32]| -> Vec<u8> {
+            xs.iter()
+                .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+                .collect()
+        };
+        let embed_bytes = enc(embed_vals);
+        let norm_bytes = enc(&[1.0; 4]);
+        let head_bytes_opt = lm_head_vals.map(enc);
+
+        let mut views = vec![
+            (
+                "model.embed_tokens.weight",
+                TensorView::new(Dtype::BF16, vec![4, 4], &embed_bytes).unwrap(),
+            ),
+            (
+                "model.norm.weight",
+                TensorView::new(Dtype::BF16, vec![4], &norm_bytes).unwrap(),
+            ),
+        ];
+        if let Some(ref hb) = head_bytes_opt {
+            views.push((
+                "lm_head.weight",
+                TensorView::new(Dtype::BF16, vec![4, 4], hb).unwrap(),
+            ));
+        }
+        serialize_to_file(views, None, &dir.join("model.safetensors")).unwrap();
+    }
+
+    #[test]
+    fn tied_duplicate_lm_head_verifies_exact_byte_equality_and_rejects_divergence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_vals: Vec<f32> = (0..16).map(|i| (i as f32) * 0.125).collect();
+
+        // 1. `[control]` Tied checkpoint with identical `model.embed_tokens.weight` & `lm_head.weight` passes.
+        let ok_dir = tmp.path().join("tied_equal");
+        write_tied_or_untied_vocab_ckpt(&ok_dir, true, &base_vals, Some(&base_vals));
+        let ok_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(&ok_dir).unwrap();
+        let ok_layout = resolve_checkpoint_layout(&ok_dir, &ok_cfg).unwrap();
+        assert_eq!(ok_layout.output_head_binding, OutputHeadBinding::TiedToEmbed);
+        assert!(load_safetensor_f64(&ok_dir, "lm_head.weight").is_ok());
+
+        // 2. `[witness B2]` Tied checkpoint with 1-element / 1-byte divergence on `lm_head.weight` MUST fail closed.
+        let mut div_vals = base_vals.clone();
+        div_vals[9] += 0.25;
+        let bad_dir = tmp.path().join("tied_divergent");
+        write_tied_or_untied_vocab_ckpt(&bad_dir, true, &base_vals, Some(&div_vals));
+        let bad_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(&bad_dir).unwrap();
+        let err = resolve_checkpoint_layout(&bad_dir, &bad_cfg).unwrap_err();
+        assert!(err.to_string().contains("diverges"), "{err}");
+        assert!(load_safetensor_f64(&bad_dir, "lm_head.weight").is_err());
+        assert!(load_safetensor_f64(&bad_dir, "model.embed_tokens.weight").is_err());
+
+        // 3. `[untied control]` Untied (`tie_word_embeddings: false`) allows distinct `embed_tokens` vs `lm_head`.
+        let untied_dir = tmp.path().join("untied_distinct");
+        write_tied_or_untied_vocab_ckpt(&untied_dir, false, &base_vals, Some(&div_vals));
+        let untied_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(&untied_dir).unwrap();
+        let untied_layout = resolve_checkpoint_layout(&untied_dir, &untied_cfg).unwrap();
+        assert_eq!(untied_layout.output_head_binding, OutputHeadBinding::Untied);
+        assert_eq!(untied_layout.output_head_tensor_key, "lm_head.weight");
+        let (_, loaded_head) = load_safetensor_f64(&untied_dir, "lm_head.weight").unwrap();
+        let (_, loaded_emb) =
+            load_safetensor_f64(&untied_dir, "model.embed_tokens.weight").unwrap();
+        assert_ne!(loaded_head[9], loaded_emb[9]);
+    }
 }

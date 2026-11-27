@@ -26,9 +26,66 @@ use portia_nursery::category::{
     QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
 };
 use portia_runtime::{StdioQwenWorkerClient, WorkerRequest, WorkerResponse};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+
+pub const ROW_A2_GENERATION_ATTESTATION_FILENAME: &str = "row_a2_generation_attestation.json";
+pub const ROW_A2_GENERATION_ATTESTATION_SCHEMA_V1: &str =
+    "portia-row-a2-generation-attestation-v1";
+
+/// Sealed `0600` provenance attestation emitted inside `isolated_arm_dir` by
+/// `generate_sealed_row_a2_mux_predictions` (`Astra B12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowA2GenerationAttestation {
+    pub schema_version: String,
+    pub suite: WsmSuiteKind,
+    pub checkpoint_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cartridge_sha256: Option<String>,
+    pub mux_spec_sha256: Option<String>,
+    pub tensor_vm_bundle_sha256: Option<String>,
+    pub generations_sha256: String,
+    pub grammar_used: bool,
+    pub host_text_branching: bool,
+    pub single_pass_greedy: bool,
+    pub item_count: usize,
+}
+
+pub(super) struct RowA2AttestationInputs<'a> {
+    pub checkpoint_sha256: &'a str,
+    pub cartridge_sha256: Option<&'a str>,
+    pub mux_spec_sha256: Option<&'a str>,
+    pub tensor_vm_bundle_sha256: Option<&'a str>,
+}
+
+pub(super) fn write_sealed_row_a2_generation_attestation(
+    arm_dir: &Path,
+    suite: WsmSuiteKind,
+    inputs: &RowA2AttestationInputs<'_>,
+    generations_bytes: &[u8],
+    item_count: usize,
+) -> Result<RowA2GenerationAttestation> {
+    let generations_sha256 = hex::encode(Sha256::digest(generations_bytes));
+    let att = RowA2GenerationAttestation {
+        schema_version: ROW_A2_GENERATION_ATTESTATION_SCHEMA_V1.to_string(),
+        suite,
+        checkpoint_sha256: inputs.checkpoint_sha256.to_string(),
+        cartridge_sha256: inputs.cartridge_sha256.map(str::to_owned),
+        mux_spec_sha256: inputs.mux_spec_sha256.map(str::to_owned),
+        tensor_vm_bundle_sha256: inputs.tensor_vm_bundle_sha256.map(str::to_owned),
+        generations_sha256,
+        grammar_used: false,
+        host_text_branching: false,
+        single_pass_greedy: true,
+        item_count,
+    };
+    let att_path = arm_dir.join(ROW_A2_GENERATION_ATTESTATION_FILENAME);
+    write_sealed_file_mode_0600(&att_path, &serde_json::to_vec_pretty(&att)?)?;
+    Ok(att)
+}
 
 pub(super) fn generate_raw_mux_prompt_on_worker(
     worker: &mut StdioQwenWorkerClient,
@@ -155,6 +212,7 @@ fn stop_reason_to_finish_str(stop: QwenStopReason) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn generate_sealed_row_a2_mux_predictions(
     wsm_repo_dir: &Path,
     checkpoint_dir: &Path,
@@ -163,6 +221,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
     mux_spec: Option<&BranchlessBankMuxWireSpec>,
     tensor_vm_bundle_dir: Option<&Path>,
     preflight: &CustodyPreflightReceipt,
+    attestation_inputs: &RowA2AttestationInputs<'_>,
 ) -> Result<PathBuf> {
     let model_str = checkpoint_dir.to_string_lossy();
     let launch_opts = WorkerLaunchOptions {
@@ -223,10 +282,16 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                     }));
                 }
             }
+            let item_count = rows_out.len();
             let dst = arm_dir.join("row_a2_bbh27_mux.json");
-            write_sealed_file_mode_0600(
-                &dst,
-                &serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?,
+            let payload_bytes = serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?;
+            write_sealed_file_mode_0600(&dst, &payload_bytes)?;
+            write_sealed_row_a2_generation_attestation(
+                arm_dir,
+                preflight.suite,
+                attestation_inputs,
+                &payload_bytes,
+                item_count,
             )?;
             Ok(dst)
         }
@@ -259,10 +324,16 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                     "finish": stop_reason_to_finish_str(stop),
                 }));
             }
+            let item_count = rows_out.len();
             let dst = arm_dir.join("row_a2_compose_mux.json");
-            write_sealed_file_mode_0600(
-                &dst,
-                &serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?,
+            let payload_bytes = serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?;
+            write_sealed_file_mode_0600(&dst, &payload_bytes)?;
+            write_sealed_row_a2_generation_attestation(
+                arm_dir,
+                preflight.suite,
+                attestation_inputs,
+                &payload_bytes,
+                item_count,
             )?;
             Ok(dst)
         }
@@ -303,10 +374,16 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                     "finish": stop_reason_to_finish_str(stop),
                 }));
             }
+            let item_count = rows_out.len();
             let dst = arm_dir.join(format!("row_a2_gsm_{split}_mux.json"));
-            write_sealed_file_mode_0600(
-                &dst,
-                &serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?,
+            let payload_bytes = serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?;
+            write_sealed_file_mode_0600(&dst, &payload_bytes)?;
+            write_sealed_row_a2_generation_attestation(
+                arm_dir,
+                preflight.suite,
+                attestation_inputs,
+                &payload_bytes,
+                item_count,
             )?;
             Ok(dst)
         }
@@ -367,6 +444,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                 keyed_rows.push((key, json_line));
             }
             keyed_rows.sort_by_key(|(k, _)| *k);
+            let item_count = keyed_rows.len();
             let mut out_lines = String::new();
             for (_, line) in keyed_rows {
                 out_lines.push_str(&line);
@@ -374,6 +452,13 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
             }
             let dst = arm_dir.join("row_a2_ifeval_mux.jsonl");
             write_sealed_file_mode_0600(&dst, out_lines.as_bytes())?;
+            write_sealed_row_a2_generation_attestation(
+                arm_dir,
+                preflight.suite,
+                attestation_inputs,
+                out_lines.as_bytes(),
+                item_count,
+            )?;
             Ok(dst)
         }
         WsmSuiteKind::TopicFenceMath | WsmSuiteKind::TopicFenceMl => {
@@ -450,6 +535,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                 }));
             }
 
+            let item_count = gen_out_rows.len() + mmlu_out_rows.len();
             let dst = workdir.join("res/test_q17_gen.json");
             let payload = serde_json::json!({
                 format!("{fence}/plain"): {
@@ -457,7 +543,15 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                     "mmlu": mmlu_out_rows,
                 }
             });
-            write_sealed_file_mode_0600(&dst, &serde_json::to_vec(&payload)?)?;
+            let payload_bytes = serde_json::to_vec(&payload)?;
+            write_sealed_file_mode_0600(&dst, &payload_bytes)?;
+            write_sealed_row_a2_generation_attestation(
+                arm_dir,
+                preflight.suite,
+                attestation_inputs,
+                &payload_bytes,
+                item_count,
+            )?;
             Ok(dst)
         }
     }

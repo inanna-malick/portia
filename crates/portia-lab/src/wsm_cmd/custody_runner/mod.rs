@@ -10,6 +10,10 @@ mod topic_fence;
 
 #[cfg(test)]
 pub(crate) use bbh::BBH27_TOOL_TASKS;
+pub use row_a2_mux::{
+    RowA2GenerationAttestation, ROW_A2_GENERATION_ATTESTATION_FILENAME,
+    ROW_A2_GENERATION_ATTESTATION_SCHEMA_V1,
+};
 pub use stats::{
     reduce_paired_custody_aggregates, CustodyAggregateReport, PairedArmComparison,
 };
@@ -21,7 +25,7 @@ use crate::wsm_cmd::custody_preflight::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::relay::protocol::sibling_deflation::BranchlessBankMuxWireSpec;
-use row_a2_mux::generate_sealed_row_a2_mux_predictions;
+use row_a2_mux::{generate_sealed_row_a2_mux_predictions, RowA2AttestationInputs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stats::validate_verdict_coverage;
@@ -369,6 +373,222 @@ fn validate_and_hash_tensor_vm_bundle_dir(
     Ok((canon_dir, manifest_sha256, tables_sha256))
 }
 
+fn is_valid_sha256_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(super) fn compute_tensor_vm_bundle_sha256(manifest_sha256: &str, tables_sha256: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"portia-wsm-row-a2-tensor-vm-bundle-v1\0");
+    h.update(manifest_sha256.as_bytes());
+    h.update(b"\0");
+    h.update(tables_sha256.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn count_attested_generation_items(suite: WsmSuiteKind, generations_path: &Path) -> Result<usize> {
+    if matches!(suite, WsmSuiteKind::TopicFenceMath | WsmSuiteKind::TopicFenceMl) {
+        let fence = if suite == WsmSuiteKind::TopicFenceMath {
+            "math"
+        } else {
+            "ml"
+        };
+        let raw = fs::read(generations_path)
+            .with_context(|| format!("failed reading {}", generations_path.display()))?;
+        let val: serde_json::Value = serde_json::from_slice(&raw)
+            .with_context(|| format!("invalid TopicFence JSON in {}", generations_path.display()))?;
+        let key = format!("{fence}/plain");
+        let section = val.get(&key).ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing `{key}` section in TopicFence RowA2 generations {}",
+                generations_path.display()
+            )
+        })?;
+        let gen_len = section
+            .get("gen")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing `{key}.gen` array in TopicFence RowA2 generations {}",
+                    generations_path.display()
+                )
+            })?
+            .len();
+        let mmlu_len = section
+            .get("mmlu")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing `{key}.mmlu` array in TopicFence RowA2 generations {}",
+                    generations_path.display()
+                )
+            })?
+            .len();
+        return Ok(gen_len + mmlu_len);
+    }
+    Ok(load_json_rows_flexible(generations_path)?.len())
+}
+
+#[derive(Deserialize)]
+struct RowA2BundleAuditRecord {
+    raw_checkpoint_sha256: String,
+    #[serde(default)]
+    cartridge_sha256: Option<String>,
+    #[serde(default)]
+    register_mux_sha256: Option<String>,
+    #[serde(default)]
+    tensor_vm_bundle_sha256: Option<String>,
+}
+
+/// Verify the sealed `0600` `row_a2_generation_attestation.json` inside `arm_dir` against
+/// expected host/checkpoint/mux/tensor-VM hashes and the produced generations file (`Astra B12`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_sealed_row_a2_generation_attestation(
+    arm_dir: &Path,
+    expected_suite: WsmSuiteKind,
+    generations_path: &Path,
+    expected_checkpoint_sha256: &str,
+    expected_cartridge_sha256: Option<&str>,
+    expected_mux_spec_sha256: Option<&str>,
+    expected_tensor_vm_bundle_sha256: Option<&str>,
+) -> Result<RowA2GenerationAttestation> {
+    let att_path = arm_dir.join(ROW_A2_GENERATION_ATTESTATION_FILENAME);
+    let meta = att_path.symlink_metadata().with_context(|| {
+        format!(
+            "missing required sealed RowA2 generation attestation at {}",
+            att_path.display()
+        )
+    })?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.file_type().is_file(),
+        "RowA2 generation attestation {} must be a regular non-symlink file",
+        att_path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        ensure!(
+            mode == 0o600,
+            "RowA2 generation attestation {} must have mode 0600, found {:04o}",
+            att_path.display(),
+            mode
+        );
+    }
+
+    let raw = fs::read(&att_path)
+        .with_context(|| format!("failed reading {}", att_path.display()))?;
+    let att: RowA2GenerationAttestation = serde_json::from_slice(&raw)
+        .with_context(|| format!("invalid RowA2GenerationAttestation JSON in {}", att_path.display()))?;
+
+    ensure!(
+        att.schema_version == ROW_A2_GENERATION_ATTESTATION_SCHEMA_V1,
+        "unsupported RowA2GenerationAttestation schema_version {:?} in {} (expected {:?})",
+        att.schema_version,
+        att_path.display(),
+        ROW_A2_GENERATION_ATTESTATION_SCHEMA_V1
+    );
+    ensure!(
+        att.suite == expected_suite,
+        "RowA2GenerationAttestation suite mismatch in {}: expected {expected_suite:?}, found {:?}",
+        att_path.display(),
+        att.suite
+    );
+    ensure!(
+        is_valid_sha256_hex_64(&att.checkpoint_sha256)
+            && att.checkpoint_sha256 == expected_checkpoint_sha256,
+        "RowA2GenerationAttestation checkpoint_sha256 mismatch in {}: expected {expected_checkpoint_sha256}, found {}",
+        att_path.display(),
+        att.checkpoint_sha256
+    );
+    if let Some(ref c_sha) = att.cartridge_sha256 {
+        ensure!(
+            is_valid_sha256_hex_64(c_sha),
+            "invalid cartridge_sha256 {c_sha:?} in {}",
+            att_path.display()
+        );
+    }
+    ensure!(
+        att.cartridge_sha256.as_deref() == expected_cartridge_sha256,
+        "RowA2GenerationAttestation cartridge_sha256 mismatch in {}: expected {expected_cartridge_sha256:?}, found {:?}",
+        att_path.display(),
+        att.cartridge_sha256
+    );
+    if let Some(ref m_sha) = att.mux_spec_sha256 {
+        ensure!(
+            is_valid_sha256_hex_64(m_sha),
+            "invalid mux_spec_sha256 {m_sha:?} in {}",
+            att_path.display()
+        );
+    }
+    ensure!(
+        att.mux_spec_sha256.as_deref() == expected_mux_spec_sha256,
+        "RowA2GenerationAttestation mux_spec_sha256 mismatch in {}: expected {expected_mux_spec_sha256:?}, found {:?}",
+        att_path.display(),
+        att.mux_spec_sha256
+    );
+    if let Some(ref vm_sha) = att.tensor_vm_bundle_sha256 {
+        ensure!(
+            is_valid_sha256_hex_64(vm_sha),
+            "invalid tensor_vm_bundle_sha256 {vm_sha:?} in {}",
+            att_path.display()
+        );
+    }
+    ensure!(
+        att.tensor_vm_bundle_sha256.as_deref() == expected_tensor_vm_bundle_sha256,
+        "RowA2GenerationAttestation tensor_vm_bundle_sha256 mismatch in {}: expected {expected_tensor_vm_bundle_sha256:?}, found {:?}",
+        att_path.display(),
+        att.tensor_vm_bundle_sha256
+    );
+    ensure!(
+        att.mux_spec_sha256.is_some() || att.tensor_vm_bundle_sha256.is_some(),
+        "RowA2GenerationAttestation in {} must bind at least one of mux_spec_sha256 or tensor_vm_bundle_sha256",
+        att_path.display()
+    );
+    ensure!(
+        !att.grammar_used,
+        "RowA2GenerationAttestation in {} rejects grammar_used=true (Row B intervention)",
+        att_path.display()
+    );
+    ensure!(
+        !att.host_text_branching,
+        "RowA2GenerationAttestation in {} rejects host_text_branching=true (host content intervention)",
+        att_path.display()
+    );
+    ensure!(
+        att.single_pass_greedy,
+        "RowA2GenerationAttestation in {} requires single_pass_greedy=true",
+        att_path.display()
+    );
+    ensure!(
+        att.item_count > 0,
+        "RowA2GenerationAttestation in {} requires item_count > 0",
+        att_path.display()
+    );
+    ensure!(
+        is_valid_sha256_hex_64(&att.generations_sha256),
+        "invalid generations_sha256 {:?} in {}",
+        att.generations_sha256,
+        att_path.display()
+    );
+    let actual_gen_sha = sha256_file_hex(generations_path)?;
+    ensure!(
+        actual_gen_sha == att.generations_sha256,
+        "RowA2GenerationAttestation generations_sha256 mismatch for {}: attestation={}, file={actual_gen_sha}",
+        generations_path.display(),
+        att.generations_sha256
+    );
+    let observed_items = count_attested_generation_items(expected_suite, generations_path)?;
+    ensure!(
+        observed_items == att.item_count,
+        "RowA2GenerationAttestation item_count mismatch for {}: attestation={}, file={observed_items}",
+        generations_path.display(),
+        att.item_count
+    );
+
+    Ok(att)
+}
+
 /// Execute full preflight, sealed external WSM scoring (or standalone `RowA2` / `RowB`
 /// generation + judging), optional `custody_root`-confined verdict export, and paired control reduction.
 pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateReport> {
@@ -543,6 +763,10 @@ pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateR
         cfg.suite,
         cfg.row_kind,
     )?;
+    let raw_checkpoint_sha256 = preflight.checkpoint_or_bundle_sha256.clone();
+    let tensor_vm_bundle_sha256 = validated_tensor_vm
+        .as_ref()
+        .map(|(_, mf_sha, st_sha)| compute_tensor_vm_bundle_sha256(mf_sha, st_sha));
 
     if let Some((_, ref mf_sha, ref st_sha)) = validated_tensor_vm {
         let mut combined = Sha256::new();
@@ -573,8 +797,10 @@ pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateR
     if is_live_row_a2 {
         let audit_payload = serde_json::json!({
             "checkpoint_or_bundle_sha256": preflight.checkpoint_or_bundle_sha256,
+            "raw_checkpoint_sha256": raw_checkpoint_sha256,
             "cartridge_sha256": cartridge_sha256,
             "register_mux_sha256": register_mux_sha256,
+            "tensor_vm_bundle_sha256": tensor_vm_bundle_sha256,
             "tensor_vm_manifest_sha256": validated_tensor_vm.as_ref().map(|(_, m, _)| m.as_str()),
             "tensor_vm_tables_safetensors_sha256": validated_tensor_vm.as_ref().map(|(_, _, t)| t.as_str()),
         });
@@ -600,7 +826,13 @@ pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateR
 
     let t0 = Instant::now();
     let effective_mux_path = if let Some(ref cart_path) = effective_cartridge_path {
-        Some(generate_sealed_row_a2_mux_predictions(
+        let att_inputs = RowA2AttestationInputs {
+            checkpoint_sha256: &raw_checkpoint_sha256,
+            cartridge_sha256: cartridge_sha256.as_deref(),
+            mux_spec_sha256: register_mux_sha256.as_deref(),
+            tensor_vm_bundle_sha256: tensor_vm_bundle_sha256.as_deref(),
+        };
+        let generated_mux_path = generate_sealed_row_a2_mux_predictions(
             &cfg.wsm_repo_dir,
             &cfg.checkpoint_dir,
             cfg.model_family.as_deref(),
@@ -608,7 +840,18 @@ pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateR
             loaded_mux_spec.as_ref(),
             validated_tensor_vm.as_ref().map(|(d, _, _)| d.as_path()),
             &preflight,
-        )?)
+            &att_inputs,
+        )?;
+        verify_sealed_row_a2_generation_attestation(
+            &preflight.isolated_arm_dir,
+            preflight.suite,
+            &generated_mux_path,
+            &raw_checkpoint_sha256,
+            cartridge_sha256.as_deref(),
+            register_mux_sha256.as_deref(),
+            tensor_vm_bundle_sha256.as_deref(),
+        )?;
+        Some(generated_mux_path)
     } else {
         validated_mux
     };
@@ -627,6 +870,7 @@ pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateR
         &controls_by_name,
         elapsed,
     )?;
+    report.unattested_external_import = cfg.row_a2_mux_generations_path.is_some();
     for (k, v) in extra_strata {
         report.strata_scores_pct.insert(k, v);
     }
@@ -758,12 +1002,35 @@ fn run_sealed_wsm_custody_arm_inner(
                 )
             })?;
             let custody_root = resolve_custody_root_for_preflight(preflight)?;
-            Some(validate_path_inside_custody_root(
+            let safe_mux = validate_path_inside_custody_root(
                 &custody_root,
                 raw_mux,
                 "row_a2_mux_generations_path",
                 true,
-            )?)
+            )?;
+            let bundle_audit_path = preflight.isolated_arm_dir.join("row_a2_bundle_audit.json");
+            if bundle_audit_path.symlink_metadata().is_ok() {
+                let audit_raw = fs::read(&bundle_audit_path).with_context(|| {
+                    format!("failed reading {}", bundle_audit_path.display())
+                })?;
+                let audit_rec: RowA2BundleAuditRecord = serde_json::from_slice(&audit_raw)
+                    .with_context(|| {
+                        format!(
+                            "invalid RowA2BundleAuditRecord in {}",
+                            bundle_audit_path.display()
+                        )
+                    })?;
+                verify_sealed_row_a2_generation_attestation(
+                    &preflight.isolated_arm_dir,
+                    preflight.suite,
+                    &safe_mux,
+                    &audit_rec.raw_checkpoint_sha256,
+                    audit_rec.cartridge_sha256.as_deref(),
+                    audit_rec.register_mux_sha256.as_deref(),
+                    audit_rec.tensor_vm_bundle_sha256.as_deref(),
+                )?;
+            }
+            Some(safe_mux)
         }
         WsmEvalRowKind::RowBLarkSpanCartridge => {
             ensure!(
@@ -1067,6 +1334,7 @@ mod tests {
         assert!(save_inside.is_file());
         assert!(out_agg.is_file());
         assert_eq!(report.row_kind, WsmEvalRowKind::RowA2BranchlessRuntimeMux);
+        assert!(report.unattested_external_import);
         assert!((report.primary_score_pct - (100.0 * 30.0 / 45.0)).abs() < 1e-9);
         assert_eq!(report.paired_comparisons.len(), 4);
         let ctrl_names: Vec<&str> = report
@@ -1425,5 +1693,247 @@ for line in sys.stdin:
             tamper_err.to_string().contains("runner scripts changed"),
             "{tamper_err}"
         );
+    }
+
+    #[test]
+    fn b12_row_a2_sealed_generation_attestation_and_external_import_flag() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (wsm, ckpt, custody) = setup_mock_repo_and_ckpt(tmp.path());
+
+        let bbh_code = wsm.join("bbh_generic/integrate/code");
+        fs::create_dir_all(&bbh_code).unwrap();
+        fs::write(bbh_code.join("eval_integ.py"), "import sys\nsys.exit(99)\n").unwrap();
+        let bbh_compose_data = wsm.join("bbh_generic/integrate/data");
+        fs::create_dir_all(&bbh_compose_data).unwrap();
+        let mut compose_task_jsonl = String::new();
+        for idx in 0..45usize {
+            compose_task_jsonl.push_str(&format!(
+                r#"{{"id":"compose_{idx:02}","family":"compose","question":"q_{idx}","answer":"(B)"}}"#
+            ));
+            compose_task_jsonl.push('\n');
+        }
+        fs::write(bbh_compose_data.join("compose.jsonl"), compose_task_jsonl).unwrap();
+
+        // 1. Live RowA2 arm (`row_a2_bundle_audit.json` present) missing `row_a2_generation_attestation.json`
+        // MUST fail closed before scoring.
+        let pf_missing = preflight_untouched_wsm_runner(
+            &wsm,
+            &ckpt,
+            &custody,
+            "camp_b12",
+            "b12_missing_att",
+            WsmSuiteKind::BbhCompose,
+            WsmEvalRowKind::RowA2BranchlessRuntimeMux,
+        )
+        .unwrap();
+        let raw_ckpt_sha = pf_missing.checkpoint_or_bundle_sha256.clone();
+        let mux_spec_sha = sha256_hex_str("mock_register_mux_spec_v1");
+        let vm_bundle_sha = compute_tensor_vm_bundle_sha256(
+            &sha256_hex_str("vm_manifest"),
+            &sha256_hex_str("vm_tables"),
+        );
+
+        let rows_out: Vec<serde_json::Value> = (0..45usize)
+            .map(|idx| {
+                serde_json::json!({
+                    "task": "compose",
+                    "idx": idx,
+                    "out": "The answer is (B).",
+                    "ntok": 5,
+                    "finish": "stop",
+                })
+            })
+            .collect();
+        let gen_bytes = serde_json::to_vec(&serde_json::json!({ "rows": rows_out })).unwrap();
+        let missing_gen_path = pf_missing.isolated_arm_dir.join("row_a2_compose_mux.json");
+        write_sealed_file_mode_0600(&missing_gen_path, &gen_bytes).unwrap();
+        write_sealed_file_mode_0600(
+            &pf_missing.isolated_arm_dir.join("row_a2_bundle_audit.json"),
+            &serde_json::to_vec_pretty(&serde_json::json!({
+                "checkpoint_or_bundle_sha256": raw_ckpt_sha,
+                "raw_checkpoint_sha256": raw_ckpt_sha,
+                "cartridge_sha256": serde_json::Value::Null,
+                "register_mux_sha256": mux_spec_sha,
+                "tensor_vm_bundle_sha256": vm_bundle_sha,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let miss_err =
+            run_sealed_wsm_custody_arm_with_mux(&wsm, &pf_missing, Some(&missing_gen_path))
+                .unwrap_err();
+        assert!(
+            miss_err
+                .to_string()
+                .contains(ROW_A2_GENERATION_ATTESTATION_FILENAME),
+            "{miss_err}"
+        );
+
+        // 2. Sealed `0600` `row_a2_generation_attestation.json` passes `verify_sealed_row_a2_generation_attestation`
+        // AND `run_sealed_wsm_custody_arm_with_mux` when live bundle audit is present.
+        let pf_valid = preflight_untouched_wsm_runner(
+            &wsm,
+            &ckpt,
+            &custody,
+            "camp_b12",
+            "b12_valid_att",
+            WsmSuiteKind::BbhCompose,
+            WsmEvalRowKind::RowA2BranchlessRuntimeMux,
+        )
+        .unwrap();
+        let valid_gen_path = pf_valid.isolated_arm_dir.join("row_a2_compose_mux.json");
+        write_sealed_file_mode_0600(&valid_gen_path, &gen_bytes).unwrap();
+        write_sealed_file_mode_0600(
+            &pf_valid.isolated_arm_dir.join("row_a2_bundle_audit.json"),
+            &serde_json::to_vec_pretty(&serde_json::json!({
+                "checkpoint_or_bundle_sha256": raw_ckpt_sha,
+                "raw_checkpoint_sha256": raw_ckpt_sha,
+                "cartridge_sha256": serde_json::Value::Null,
+                "register_mux_sha256": mux_spec_sha,
+                "tensor_vm_bundle_sha256": vm_bundle_sha,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let written_att = row_a2_mux::write_sealed_row_a2_generation_attestation(
+            &pf_valid.isolated_arm_dir,
+            WsmSuiteKind::BbhCompose,
+            &RowA2AttestationInputs {
+                checkpoint_sha256: &raw_ckpt_sha,
+                cartridge_sha256: None,
+                mux_spec_sha256: Some(&mux_spec_sha),
+                tensor_vm_bundle_sha256: Some(&vm_bundle_sha),
+            },
+            &gen_bytes,
+            45,
+        )
+        .unwrap();
+        assert!(!written_att.grammar_used);
+        assert!(!written_att.host_text_branching);
+        assert!(written_att.single_pass_greedy);
+        assert_eq!(written_att.item_count, 45);
+
+        let verified_att = verify_sealed_row_a2_generation_attestation(
+            &pf_valid.isolated_arm_dir,
+            WsmSuiteKind::BbhCompose,
+            &valid_gen_path,
+            &raw_ckpt_sha,
+            None,
+            Some(&mux_spec_sha),
+            Some(&vm_bundle_sha),
+        )
+        .unwrap();
+        assert_eq!(verified_att, written_att);
+
+        let verdicts =
+            run_sealed_wsm_custody_arm_with_mux(&wsm, &pf_valid, Some(&valid_gen_path)).unwrap();
+        assert_eq!(verdicts.len(), 45);
+        let attested_agg = reduce_paired_custody_aggregates(
+            WsmSuiteKind::BbhCompose,
+            WsmEvalRowKind::RowA2BranchlessRuntimeMux,
+            "b12_valid_att",
+            &verdicts,
+            &BTreeMap::new(),
+            0.25,
+        )
+        .unwrap();
+        assert!(!attested_agg.unattested_external_import);
+
+        // 3. Falsify illegal flags (`grammar_used`, `host_text_branching`, `!single_pass_greedy`),
+        // hash mismatches, item_count mismatch, and permissive file modes (`0644`).
+        let att_file = pf_valid
+            .isolated_arm_dir
+            .join(ROW_A2_GENERATION_ATTESTATION_FILENAME);
+        let overwrite_att = |mutated: &RowA2GenerationAttestation| {
+            fs::write(&att_file, serde_json::to_vec_pretty(mutated).unwrap()).unwrap();
+        };
+
+        let mut bad = written_att.clone();
+        bad.grammar_used = true;
+        overwrite_att(&bad);
+        assert!(verify_sealed_row_a2_generation_attestation(
+            &pf_valid.isolated_arm_dir,
+            WsmSuiteKind::BbhCompose,
+            &valid_gen_path,
+            &raw_ckpt_sha,
+            None,
+            Some(&mux_spec_sha),
+            Some(&vm_bundle_sha),
+        )
+        .is_err());
+
+        let mut bad = written_att.clone();
+        bad.host_text_branching = true;
+        overwrite_att(&bad);
+        assert!(verify_sealed_row_a2_generation_attestation(
+            &pf_valid.isolated_arm_dir,
+            WsmSuiteKind::BbhCompose,
+            &valid_gen_path,
+            &raw_ckpt_sha,
+            None,
+            Some(&mux_spec_sha),
+            Some(&vm_bundle_sha),
+        )
+        .is_err());
+
+        let mut bad = written_att.clone();
+        bad.single_pass_greedy = false;
+        overwrite_att(&bad);
+        assert!(verify_sealed_row_a2_generation_attestation(
+            &pf_valid.isolated_arm_dir,
+            WsmSuiteKind::BbhCompose,
+            &valid_gen_path,
+            &raw_ckpt_sha,
+            None,
+            Some(&mux_spec_sha),
+            Some(&vm_bundle_sha),
+        )
+        .is_err());
+
+        let mut bad = written_att.clone();
+        bad.item_count = 44;
+        overwrite_att(&bad);
+        assert!(verify_sealed_row_a2_generation_attestation(
+            &pf_valid.isolated_arm_dir,
+            WsmSuiteKind::BbhCompose,
+            &valid_gen_path,
+            &raw_ckpt_sha,
+            None,
+            Some(&mux_spec_sha),
+            Some(&vm_bundle_sha),
+        )
+        .is_err());
+
+        let mut bad = written_att.clone();
+        bad.generations_sha256 = sha256_hex_str("tampered_payload");
+        overwrite_att(&bad);
+        assert!(verify_sealed_row_a2_generation_attestation(
+            &pf_valid.isolated_arm_dir,
+            WsmSuiteKind::BbhCompose,
+            &valid_gen_path,
+            &raw_ckpt_sha,
+            None,
+            Some(&mux_spec_sha),
+            Some(&vm_bundle_sha),
+        )
+        .is_err());
+
+        overwrite_att(&written_att);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&att_file, fs::Permissions::from_mode(0o644)).unwrap();
+            let perm_err = verify_sealed_row_a2_generation_attestation(
+                &pf_valid.isolated_arm_dir,
+                WsmSuiteKind::BbhCompose,
+                &valid_gen_path,
+                &raw_ckpt_sha,
+                None,
+                Some(&mux_spec_sha),
+                Some(&vm_bundle_sha),
+            )
+            .unwrap_err();
+            assert!(perm_err.to_string().contains("0600"), "{perm_err}");
+        }
     }
 }
