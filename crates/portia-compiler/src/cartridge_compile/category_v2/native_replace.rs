@@ -10,7 +10,9 @@ use crate::concolic::sham_c1::{
 };
 use crate::discovery::DownstreamSwigluBlock;
 use crate::error::V2CompilerError;
-use crate::export_safetensors::WireNativeMlpReplaceSpecJson;
+use crate::export_safetensors::{
+    compute_native_base_triplet_sha256, WireNativeMlpReplaceSpecJson,
+};
 use crate::ir::lowered_plan::{
     LoweredCircuitPlan, SidecarBindingReceipt, SidecarRowMatrices,
 };
@@ -407,6 +409,8 @@ pub(super) fn emit_native_slot_replacement_bundle(
             du.push(d_u);
             dd.push(d_d);
         }
+        let expected_base_sha =
+            compute_native_base_triplet_sha256(*l, &s_idxs, d, &bg, &bu, &bd)?;
         if spec.emit_sham_c1_out.is_some() {
             let layer_ob_bases: Vec<Option<&OrthonormalSubspace>> = idxs
                 .iter()
@@ -440,7 +444,9 @@ pub(super) fn emit_native_slot_replacement_bundle(
                 &ss,
                 eff_layer_q,
             )?;
-            sham_reps.push(WireNativeMlpReplaceSpecJson::from(&ss));
+            let mut sham_wire = WireNativeMlpReplaceSpecJson::from(&ss);
+            sham_wire.expected_base_triplet_sha256 = expected_base_sha.clone();
+            sham_reps.push(sham_wire);
             sham_rcpts.push(sr);
             deployed_sham_audits.push(dep_audit);
         }
@@ -450,6 +456,7 @@ pub(super) fn emit_native_slot_replacement_bundle(
             gate_rows: g_f,
             up_rows: u_f,
             down_cols: d_f,
+            expected_base_triplet_sha256: expected_base_sha,
         });
         total_rep += k;
     }
@@ -518,27 +525,52 @@ pub(super) fn emit_native_slot_replacement_bundle(
 
     let mut slot_ablation_out_jsons = Vec::new();
     if let Some(ref abd) = spec.emit_slot_ablations_dir {
-        let mut ord = 0usize;
-        for (rep_idx, rep) in wire_reps.iter().enumerate() {
-            let blk = &params.blocks[&rep.layer_index].block;
-            let k = rep.slot_indices.len();
-            for (k_idx, &sj) in rep.slot_indices.iter().enumerate() {
-                let mut ab_reps = wire_reps.clone();
-                let target_rep = &mut ab_reps[rep_idx];
-                for c in 0..d {
-                    target_rep.gate_rows[k_idx * d + c] = blk.w_gate.row(sj)[c] as f32;
-                    target_rep.up_rows[k_idx * d + c] = blk.w_up.row(sj)[c] as f32;
-                    target_rep.down_cols[c * k + k_idx] = blk.w_down_cols.row(sj)[c] as f32;
-                }
-                let p = abd.join(format!("slot_ablation_{ord}.json"));
-                let mut ab_m = manifest.clone();
-                ab_m.bisimulation_receipt = None;
-                let mut ad = serde_json::to_value(&ab_m)?;
-                ad["native_slot_replacements"] = serde_json::to_value(&ab_reps)?;
-                write_json_atomic(&p, &ad)?;
-                slot_ablation_out_jsons.push(p);
-                ord += 1;
+        for (ord, rec) in compiled.iter().enumerate() {
+            let layer_idx = rec.obligation.layer_idx;
+            let sj = obligation_native_slot_indices[ord].ok_or_else(|| {
+                anyhow::anyhow!("missing selected native slot index for obligation {ord}")
+            })?;
+            let blk = &params
+                .blocks
+                .get(&layer_idx)
+                .ok_or_else(|| anyhow::anyhow!("missing native_mlp_blocks for layer {layer_idx}"))?
+                .block;
+            let mut ab_reps = wire_reps.clone();
+            let target_rep = ab_reps
+                .iter_mut()
+                .find(|r| r.layer_index == layer_idx)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("missing wire_reps entry for layer {layer_idx}")
+                })?;
+            let k = target_rep.slot_indices.len();
+            let k_idx = target_rep
+                .slot_indices
+                .iter()
+                .position(|&cand| cand == sj)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("missing physical slot {sj} in wire_reps for layer {layer_idx}")
+                })?;
+            for c in 0..d {
+                target_rep.gate_rows[k_idx * d + c] = blk.w_gate.row(sj)[c] as f32;
+                target_rep.up_rows[k_idx * d + c] = blk.w_up.row(sj)[c] as f32;
+                target_rep.down_cols[c * k + k_idx] = blk.w_down_cols.row(sj)[c] as f32;
             }
+            let p = abd.join(format!("slot_ablation_{ord}.json"));
+            let mut ab_m = manifest.clone();
+            ab_m.bisimulation_receipt = None;
+            let mut ad = serde_json::to_value(&ab_m)?;
+            ad["native_slot_replacements"] = serde_json::to_value(&ab_reps)?;
+            ad["obligation_id"] = serde_json::json!(rec.obligation.obligation_id);
+            ad["layer_idx"] = serde_json::json!(layer_idx);
+            ad["physical_slot"] = serde_json::json!(sj);
+            ad["slot_ablation_metadata"] = serde_json::json!({
+                "ablation_ordinal": ord,
+                "obligation_id": rec.obligation.obligation_id,
+                "layer_idx": layer_idx,
+                "physical_slot": sj,
+            });
+            write_json_atomic(&p, &ad)?;
+            slot_ablation_out_jsons.push(p);
         }
     }
 

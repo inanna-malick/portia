@@ -1946,3 +1946,274 @@ fn missing_base_inter_and_export_placement_guards() {
     );
     assert!(!zw_bad_out.exists());
 }
+
+#[test]
+fn b11_reverse_layer_slot_ablation_order_and_base_triplet_witness() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let d = 16usize;
+    let m = 8usize;
+    let fx = build_base_fixture(d);
+
+    let (ckpt_dir, block_jsons, base_gate, base_up, base_down_cols) =
+        mini_qwen_ckpt(tmp.path(), "b11_host", d, m, &[6, 7], &[5, 7], 0.25);
+
+    // Declare obligations in REVERSE layer order: obligation 0 on Layer 1, obligation 1 on Layer 0.
+    let c_rev = Locus::new()
+        .drives(Organ::ResidualRotation {
+            layer: LayerIndex::new(1),
+            target_dir: unit_vec(d, 4),
+            angle: ChordalAngleRad::new(0.25),
+        })
+        .and(Locus::new().drives(Organ::ResidualRotation {
+            layer: LayerIndex::new(0),
+            target_dir: unit_vec(d, 3),
+            angle: ChordalAngleRad::new(0.22),
+        }));
+
+    let rev_obs = json!([
+        {
+            "obligation_id": "first_on_l1",
+            "layer_idx": 1,
+            "stratum": "discourse:alpha",
+            "target_readout_vector": unit_vec(d, 4),
+            "write_scale": 0.25,
+            "require_exact_bf16_zero": true,
+        },
+        {
+            "obligation_id": "second_on_l0",
+            "layer_idx": 0,
+            "stratum": "discourse:beta",
+            "target_readout_vector": unit_vec(d, 3),
+            "write_scale": 0.22,
+            "require_exact_bf16_zero": true,
+        }
+    ]);
+
+    // 1. NativeSlotReplace: verify reverse-layer `slot_ablation_0` -> `first_on_l1` (Layer 1)
+    // and `slot_ablation_1` -> `second_on_l0` (Layer 0), plus `expected_base_triplet_sha256` on
+    // active, sham_c1, label_permuted, and slot_ablation manifests.
+    let native_plan = LoweredCircuitPlan {
+        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
+        placement: CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::NativeSlotReplace,
+        },
+        topology: Some(PlanTopologyWitness {
+            compatibility: compute_snapshot_compatibility_key(
+                &ckpt_dir,
+                Some("Qwen/Qwen3-4B-Base"),
+                ComputeDtype::Bfloat16,
+                None,
+            )
+            .expect("ckpt compat"),
+            tie_word_embeddings: true,
+            ..qwen3_topo(2)
+        }),
+        domain_spec: CircuitDomainSpec::CategoryDiscourse {
+            stratum_filter: None,
+            require_exact_bf16_zero: true,
+        },
+        circuit: Some(c_rev.clone()),
+        capture_stages: Vec::new(),
+        sidecar_bindings: Vec::new(),
+    };
+
+    let nat_abl_dir = tmp.path().join("b11_nat_abl");
+    let nat_sham_out = tmp.path().join("b11_nat_sham.json");
+    let nat_lp_out = tmp.path().join("b11_nat_lp.json");
+    let nat_act_out = tmp.path().join("b11_nat_act.json");
+    let mut nat_spec = v2_spec_json(&native_plan, d, Some(m), Some(0), &fx);
+    nat_spec["native_mlp_blocks"] = json!(block_jsons);
+    nat_spec["slot_obligations"] = rev_obs.clone();
+    nat_spec["twin_family_groups"] = json!(fx.twin_groups);
+    nat_spec["emit_slot_ablations_dir"] = json!(nat_abl_dir);
+    nat_spec["emit_sham_c1_out"] = json!(nat_sham_out);
+    nat_spec["emit_label_permuted_out"] = json!(nat_lp_out);
+    let nat_spec_path = tmp.path().join("b11_nat_spec.json");
+    std::fs::write(&nat_spec_path, serde_json::to_vec_pretty(&nat_spec).unwrap()).unwrap();
+
+    let nat_bundle = compile_category_v2_bundle(&nat_spec_path, false, &nat_act_out)
+        .expect("compile reverse-layer NativeSlotReplace");
+    assert_eq!(nat_bundle.slot_ablation_out_jsons.len(), 2);
+
+    // Every emitted native manifest must record 64-char hex `expected_base_triplet_sha256` per layer.
+    let mut manifests_to_check = vec![
+        nat_act_out.clone(),
+        nat_sham_out.clone(),
+        nat_bundle.slot_ablation_out_jsons[0].clone(),
+        nat_bundle.slot_ablation_out_jsons[1].clone(),
+    ];
+    if let Some(ref lp_p) = nat_bundle.label_permuted_out_json {
+        manifests_to_check.push(lp_p.clone());
+    }
+    for m_path in &manifests_to_check {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(m_path).unwrap()).unwrap();
+        let reps = v
+            .get("native_slot_replacements")
+            .and_then(Value::as_array)
+            .expect("native_slot_replacements array");
+        assert_eq!(reps.len(), 2);
+        for r in reps {
+            let sha = r
+                .get("expected_base_triplet_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            assert_eq!(
+                sha.len(),
+                64,
+                "missing 64-hex expected_base_triplet_sha256 in {}",
+                m_path.display()
+            );
+        }
+    }
+
+    let ab0_val: Value = serde_json::from_str(
+        &std::fs::read_to_string(&nat_bundle.slot_ablation_out_jsons[0]).unwrap(),
+    )
+    .unwrap();
+    let ab1_val: Value = serde_json::from_str(
+        &std::fs::read_to_string(&nat_bundle.slot_ablation_out_jsons[1]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ab0_val["obligation_id"], "first_on_l1");
+    assert_eq!(ab0_val["layer_idx"], 1);
+    let phys_l1 = ab0_val["physical_slot"].as_u64().expect("physical_slot") as usize;
+    assert!(
+        [5, 7].contains(&phys_l1),
+        "Layer 1 physical_slot must be one of [5, 7], got {phys_l1}"
+    );
+    assert_eq!(ab1_val["obligation_id"], "second_on_l0");
+    assert_eq!(ab1_val["layer_idx"], 0);
+    let phys_l0 = ab1_val["physical_slot"].as_u64().expect("physical_slot") as usize;
+    assert!(
+        [6, 7].contains(&phys_l0),
+        "Layer 0 physical_slot must be one of [6, 7], got {phys_l0}"
+    );
+
+    // Verify `slot_ablation_0` restores Layer 1 (`phys_l1`) to `W_0` while keeping Layer 0 active!
+    let ab0_reps = parse_native_replacements(&ab0_val);
+    let l1_rep = ab0_reps.iter().find(|r| r.layer_index == 1).unwrap();
+    assert_eq!(l1_rep.slot_indices, vec![phys_l1]);
+    let g_base_l1: Vec<f32> = base_gate[1][phys_l1].iter().map(|&v| v as f32).collect();
+    let u_base_l1: Vec<f32> = base_up[1][phys_l1].iter().map(|&v| v as f32).collect();
+    let d_base_l1: Vec<f32> = base_down_cols[1][phys_l1]
+        .iter()
+        .map(|&v| v as f32)
+        .collect();
+    assert_eq!(l1_rep.gate_rows, g_base_l1);
+    assert_eq!(l1_rep.up_rows, u_base_l1);
+    assert_eq!(l1_rep.down_cols, d_base_l1);
+
+    // Export succeeds on matching host `ckpt_dir`...
+    let ok_exp = tmp.path().join("b11_ok_exp");
+    export_cartridge_to_safetensors_dir_with_receipt(
+        &ckpt_dir,
+        &nat_bundle.slot_ablation_out_jsons[0],
+        &ok_exp,
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            ..Default::default()
+        },
+    )
+    .expect("export on matching host checkpoint must succeed");
+
+    // ...and FAILS CLOSED on the exact B11 witness: supply zero as the native base down column
+    // for `phys_l1` while keeping `ckpt_dir`'s exact `CheckpointCompatibilityKey`, then export
+    // onto `ckpt_dir` where the physical checkpoint column is nonzero!
+    let mut witness_blocks = block_jsons.clone();
+    witness_blocks[1]["w_down_cols"][phys_l1] = json!(vec![0.0_f64; d]);
+    for row in witness_blocks[1]["w_down_raw"].as_array_mut().unwrap() {
+        row[phys_l1] = json!(0.0_f64);
+    }
+    let mut witness_spec = nat_spec.clone();
+    witness_spec["native_mlp_blocks"] = json!(witness_blocks);
+    let witness_abl_dir = tmp.path().join("b11_witness_abl");
+    witness_spec["emit_slot_ablations_dir"] = json!(witness_abl_dir);
+    witness_spec.as_object_mut().unwrap().remove("emit_sham_c1_out");
+    witness_spec
+        .as_object_mut()
+        .unwrap()
+        .remove("emit_label_permuted_out");
+    let witness_spec_path = tmp.path().join("b11_witness_spec.json");
+    std::fs::write(
+        &witness_spec_path,
+        serde_json::to_vec_pretty(&witness_spec).unwrap(),
+    )
+    .unwrap();
+    let witness_bundle = compile_category_v2_bundle(
+        &witness_spec_path,
+        false,
+        &tmp.path().join("b11_witness_act.json"),
+    )
+    .expect("compile B11 zero-down-col witness");
+
+    let bad_exp = tmp.path().join("b11_bad_exp");
+    let bad_err = export_cartridge_to_safetensors_dir_with_receipt(
+        &ckpt_dir,
+        &witness_bundle.slot_ablation_out_jsons[0],
+        &bad_exp,
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let bad_msg = format!("{bad_err:#}");
+    assert!(
+        bad_msg.contains("expected_base_triplet_sha256"),
+        "mismatched pre-edit host triplet must fail closed with witness error, got: {bad_msg}"
+    );
+    assert!(!bad_exp.exists());
+
+    // 2. WidenedMlp: reverse-layer `slot_ablation_0` -> `first_on_l1` (Layer 1 zeroed, Layer 0 active).
+    let wid_plan = LoweredCircuitPlan {
+        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
+        placement: CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
+        },
+        topology: Some(qwen3_topo(2)),
+        domain_spec: CircuitDomainSpec::CategoryDiscourse {
+            stratum_filter: None,
+            require_exact_bf16_zero: true,
+        },
+        circuit: Some(c_rev),
+        capture_stages: Vec::new(),
+        sidecar_bindings: Vec::new(),
+    };
+    let wid_abl_dir = tmp.path().join("b11_wid_abl");
+    let wid_act_out = tmp.path().join("b11_wid_act.json");
+    let mut wid_spec = v2_spec_json(&wid_plan, d, Some(m), Some(1), &fx);
+    wid_spec["slot_obligations"] = rev_obs;
+    wid_spec["emit_slot_ablations_dir"] = json!(wid_abl_dir);
+    let wid_spec_path = tmp.path().join("b11_wid_spec.json");
+    std::fs::write(&wid_spec_path, serde_json::to_vec_pretty(&wid_spec).unwrap()).unwrap();
+
+    let wid_bundle = compile_category_v2_bundle(&wid_spec_path, false, &wid_act_out)
+        .expect("compile reverse-layer WidenedMlp");
+    assert_eq!(wid_bundle.slot_ablation_out_jsons.len(), 2);
+    let wid_ab0_val: Value = serde_json::from_str(
+        &std::fs::read_to_string(&wid_bundle.slot_ablation_out_jsons[0]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wid_ab0_val["obligation_id"], "first_on_l1");
+    assert_eq!(wid_ab0_val["layer_idx"], 1);
+    assert_eq!(wid_ab0_val["physical_slot"], m as u64);
+    let wid_ab0_manifest = parse_manifest_or_nested(&wid_ab0_val);
+    assert!(
+        wid_ab0_manifest.permanent_static[&LayerIndex::new(1)][0]
+            .w_gate[0]
+            .iter()
+            .all(|&v| v == 0.0),
+        "widened slot_ablation_0 must zero Layer 1 (obligation 0)"
+    );
+    assert!(
+        wid_ab0_manifest.permanent_static[&LayerIndex::new(0)][0]
+            .w_gate[0]
+            .iter()
+            .any(|&v| v != 0.0),
+        "widened slot_ablation_0 must preserve Layer 0 (obligation 1)"
+    );
+}

@@ -46,6 +46,8 @@ pub struct CustodyAggregateReport {
     pub strata_scores_pct: BTreeMap<String, f64>,
     pub paired_comparisons: Vec<PairedArmComparison>,
     pub elapsed_gpu_seconds: f64,
+    #[serde(default)]
+    pub unattested_external_import: bool,
 }
 
 fn is_valid_lowercase_sha256_hex(s: &str) -> bool {
@@ -603,6 +605,7 @@ pub fn reduce_paired_custody_aggregates(
         strata_scores_pct,
         paired_comparisons,
         elapsed_gpu_seconds,
+        unattested_external_import: false,
     })
 }
 

@@ -18,7 +18,9 @@ use crate::concolic::sham_c1::{
     ShamC1PlacementSpec,
 };
 use crate::error::V2CompilerError;
-use crate::export_safetensors::WireNativeMlpReplaceSpecJson;
+use crate::export_safetensors::{
+    compute_native_base_triplet_sha256, WireNativeMlpReplaceSpecJson,
+};
 use crate::ir::lowered_plan::CIRCUIT_PLAN_V2_SCHEMA_VERSION;
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::StateMatrix;
@@ -341,14 +343,68 @@ pub(super) fn emit_widened_sham_c1_manifest(
 
 pub(super) fn emit_widened_slot_ablations(
     manifest: &WireCartridgeManifestJson,
-    num_slots: usize,
+    compiled: &[CompiledObligationRecord],
+    obligation_physical_slots: &[usize],
     ablations_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
-    let mut ab_outs = Vec::with_capacity(num_slots);
-    for ord in 0..num_slots {
-        let ab_m = ablate_manifest_slot(manifest, ord)?;
+    let mut ab_outs = Vec::with_capacity(compiled.len());
+    for (ord, rec) in compiled.iter().enumerate() {
+        let layer_idx = rec.obligation.layer_idx;
+        let physical_slot = *obligation_physical_slots.get(ord).ok_or_else(|| {
+            anyhow::anyhow!("missing physical_slot for widened obligation {ord}")
+        })?;
+        let mut ab_m = manifest.clone();
+        ab_m.bisimulation_receipt = None;
+        let lk = LayerIndex::new(layer_idx);
+        let entries_mut = match rec
+            .obligation
+            .mount
+            .as_ref()
+            .map_or(MountPolicy::PermanentStatic, MountTarget::policy)
+        {
+            MountPolicy::PermanentStatic => ab_m.permanent_static.get_mut(&lk),
+            MountPolicy::DynamicBank(b) => ab_m
+                .banks
+                .get_mut(&WireBankKey(b))
+                .and_then(|m| m.get_mut(&lk)),
+        }
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing layer {layer_idx} entries in widened manifest for obligation {:?}",
+                rec.obligation.obligation_id
+            )
+        })?;
+        let mut zeroed = false;
+        for e in entries_mut.iter_mut() {
+            if physical_slot >= e.slot_lo && physical_slot < e.slot_hi {
+                let s = physical_slot - e.slot_lo;
+                e.w_gate[s].fill(0.0);
+                e.w_up[s].fill(0.0);
+                for wd_row in &mut e.w_down {
+                    wd_row[s] = 0.0;
+                }
+                zeroed = true;
+                break;
+            }
+        }
+        anyhow::ensure!(
+            zeroed,
+            "failed locating physical_slot {physical_slot} at layer {layer_idx} for obligation {:?}",
+            rec.obligation.obligation_id
+        );
+        ab_m.verify_schema_integrity()?;
+        let mut ad = serde_json::to_value(&ab_m)?;
+        ad["obligation_id"] = serde_json::json!(rec.obligation.obligation_id);
+        ad["layer_idx"] = serde_json::json!(layer_idx);
+        ad["physical_slot"] = serde_json::json!(physical_slot);
+        ad["slot_ablation_metadata"] = serde_json::json!({
+            "ablation_ordinal": ord,
+            "obligation_id": rec.obligation.obligation_id,
+            "layer_idx": layer_idx,
+            "physical_slot": physical_slot,
+        });
         let p = ablations_dir.join(format!("slot_ablation_{ord}.json"));
-        write_json_atomic(&p, &serde_json::to_value(&ab_m)?)?;
+        write_json_atomic(&p, &ad)?;
         ab_outs.push(p);
     }
     Ok(ab_outs)
@@ -544,12 +600,27 @@ pub(super) fn emit_label_permuted_control_bundle(
                     d_f[c_idx * k + sp] = ps.w_down[c_idx].to_f32();
                 }
             }
+            let expected_base_triplet_sha256 = if let Some(layer_entry) = params.blocks.get(l) {
+                let blk = &layer_entry.block;
+                let mut bg = Vec::with_capacity(s_idxs.len());
+                let mut bu = Vec::with_capacity(s_idxs.len());
+                let mut bd = Vec::with_capacity(s_idxs.len());
+                for &sj in &s_idxs {
+                    bg.push(blk.w_gate.row(sj).to_vec());
+                    bu.push(blk.w_up.row(sj).to_vec());
+                    bd.push(blk.w_down_cols.row(sj).to_vec());
+                }
+                compute_native_base_triplet_sha256(*l, &s_idxs, d, &bg, &bu, &bd)?
+            } else {
+                String::new()
+            };
             lp_reps.push(WireNativeMlpReplaceSpecJson {
                 layer_index: *l,
                 slot_indices: s_idxs,
                 gate_rows: g_f,
                 up_rows: u_f,
                 down_cols: d_f,
+                expected_base_triplet_sha256,
             });
         }
         let mut doc = serde_json::to_value(&pm)?;

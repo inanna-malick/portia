@@ -12,7 +12,8 @@ use portia_core::CartridgeBank;
 use serde::{Deserialize, Serialize};
 
 pub use live_worker_gate::{
-    run_live_worker_bf16_silence_gate, run_live_worker_bf16_silence_gate_with_model_and_options,
+    run_live_worker_bf16_silence_gate, run_live_worker_bf16_silence_gate_with_exported_checkpoint,
+    run_live_worker_bf16_silence_gate_with_model_and_options,
     run_live_worker_bf16_silence_gate_with_options,
 };
 pub use physical_gate::run_bf16_physical_gate;
@@ -23,7 +24,7 @@ const DEFAULT_LIVE_SILENT_PREFIX_LEN: usize = 8;
 pub(super) const NUM_SILENT_PREFIXES: usize = 4;
 pub(super) const SILENT_PREFIX_LEN: usize = 4;
 pub(super) const WU_STREAM_CHUNK_ROWS: usize = 4096;
-pub(super) const POS0_EXACT_ZERO_TOL: f64 = 1e-5;
+pub(super) const POS0_TOL_1E5: f64 = 1e-5;
 pub(super) const ZERO_WIDEN_MAX_LOGIT_TOL: f64 = 1e-5;
 pub(super) const ACTIVE_SILENT_MAX_LOGIT_TOL: f64 = 5e-2;
 pub(super) const PROTECTED_PROJ_FROB_TOL: f64 = 5e-2;
@@ -33,10 +34,21 @@ pub struct Bf16PhysicalGateArmReceipt {
     pub arm_name: String,
     pub max_abs_logit_diff_vs_control: f64,
     pub argmax_match_fraction: f64,
+    /// Fraction of `pos == 0` positions with exact `0.0` byte and float identity (`Astra B4`).
     pub pos0_exact_zero_fraction: f64,
+    /// Fraction of `pos == 0` positions within `<= 1e-5` max abs logit diff (`Astra B4`).
+    #[serde(default)]
+    pub pos0_tol_1e5_fraction: f64,
+    /// Fraction of prefixes with identical canonical `[seq, vocab]` `BF16` logit `SHA-256` digests and `0.0` diff.
+    #[serde(default)]
+    pub exact_logits_sha256_match_fraction: f64,
     pub max_protected_proj_frob: f64,
     pub restored_input_direct_delta_l2: f64,
     pub upstream_drift_mediated_l2: f64,
+    #[serde(default)]
+    pub bit_identical_all_positions: bool,
+    #[serde(default)]
+    pub tolerance_gate_holds: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,6 +57,10 @@ pub struct Bf16PhysicalGateReport {
     pub zero_widen_vs_stock: Bf16PhysicalGateArmReceipt,
     pub active_vs_zero_widen: Bf16PhysicalGateArmReceipt,
     pub sham_vs_zero_widen: Option<Bf16PhysicalGateArmReceipt>,
+    #[serde(default)]
+    pub bit_identical_all_positions: bool,
+    #[serde(default)]
+    pub tolerance_gate_holds: bool,
     pub gate_holds: bool,
 }
 
@@ -91,6 +107,10 @@ pub struct Bf16SilenceBankSummary {
     pub argmax_match_fraction: f64,
     pub exact_logits_sha256_match_fraction: f64,
     pub per_layer: Vec<Bf16SilenceLayerSummary>,
+    #[serde(default)]
+    pub bit_identical_all_positions: bool,
+    #[serde(default)]
+    pub tolerance_gate_holds: bool,
     pub bank_holds: bool,
 }
 
@@ -116,6 +136,14 @@ pub struct Bf16SilenceGateReport {
     pub exact_logits_sha256_match_fraction: f64,
     pub per_layer: Vec<Bf16SilenceLayerSummary>,
     pub thresholds: Bf16SilenceGateThresholds,
+    #[serde(default)]
+    pub exercised_deployed_export: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_vs_mounted_max_abs_logit_diff: Option<f64>,
+    #[serde(default)]
+    pub bit_identical_all_positions: bool,
+    #[serde(default)]
+    pub tolerance_gate_holds: bool,
     #[serde(default)]
     pub production_bf16_qualified: bool,
     pub gate_holds: bool,

@@ -806,3 +806,166 @@ for line in sys.stdin:
         "sidecar vocab width (64) != measured_hello.vocab_size (151936) must fail closed"
     );
 }
+
+#[test]
+fn b1_b3_b4_distinguish_bit_identity_from_tolerance_and_pos0_exact_vs_1e5() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Physical gate: exact zero vs small sub-tolerance perturbation (`0 < diff <= 0.05` & `0 < pos0 <= 1e-5`).
+    let stock = tmp.path().join("stock");
+    write_tiny_qwen3_checkpoint(&stock);
+    let zw = tmp.path().join("zw");
+    export_zero_widen_checkpoint(&stock, &zw, NonZeroUsize::new(1).unwrap(), true).unwrap();
+
+    // Micro-perturbation: tiny `w_down` (`2^-16`) produces `0 < pos0_diff <= 1e-5` on BF16 sub-ULP/ULP boundary
+    // or use `2^-8` (`~0.00390625 <= 0.05`) to test `tolerance_gate_holds == true` vs `bit_identical_all_positions == false`.
+    let micro_cart = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
+        base_intermediate_size: 16,
+        widened_slots: 1,
+        permanent_static: BTreeMap::from([(
+            LayerIndex::new(1),
+            vec![WireSlotEntryJson {
+                slot_lo: 16,
+                slot_hi: 17,
+                w_gate: vec![vec![1.0; 8]],
+                w_up: vec![vec![1.0; 8]],
+                w_down: vec![vec![1.0 / 256.0]; 8],
+                ..Default::default()
+            }],
+        )]),
+        ..Default::default()
+    };
+    let micro_json = tmp.path().join("micro.json");
+    fs::write(&micro_json, micro_cart.to_json_compact().unwrap()).unwrap();
+    let micro_dir = tmp.path().join("active_micro");
+    export_cartridge_to_safetensors_dir_with_receipt(
+        &stock,
+        &micro_json,
+        &micro_dir,
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            launch_options: portia_compiler::model_identity::WorkerLaunchOptions {
+                allow_cartridge_model_mismatch: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let phys_rep = run_bf16_physical_gate(&stock, &zw, &micro_dir, None).unwrap();
+    assert!(phys_rep.zero_widen_vs_stock.bit_identical_all_positions);
+    assert!(phys_rep.zero_widen_vs_stock.tolerance_gate_holds);
+    assert_eq!(phys_rep.zero_widen_vs_stock.pos0_exact_zero_fraction, 1.0);
+    assert_eq!(phys_rep.zero_widen_vs_stock.pos0_tol_1e5_fraction, 1.0);
+    if phys_rep.active_vs_zero_widen.max_abs_logit_diff_vs_control > 0.0 {
+        assert!(!phys_rep.active_vs_zero_widen.bit_identical_all_positions);
+        assert!(!phys_rep.bit_identical_all_positions);
+    }
+
+    // 2. Live worker gate (`B4` witness): moving a non-winning BF16 logit from `1.0` to `1.0078125`
+    // (`diff = 0.0078125 <= 0.05`) keeps `tolerance_gate_holds == true` (`gate_holds == true`)
+    // while setting `bit_identical_all_positions == false` and `exercised_deployed_export == false` on shell worker.
+    let mock_py = tmp.path().join("mock_b4.py");
+    fs::write(
+        &mock_py,
+        r#"import json, os, pathlib, struct, sys
+
+SUBTLE = os.environ.get("SUBTLE_DIFF", "0") == "1"
+VOCAB_COLS = 64
+
+def bf16_le(v):
+    return struct.pack("<f", float(v))[2:4]
+
+mounted = False
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "reload_cartridge":
+        cp = req.get("cartridge_path")
+        mounted = bool(cp) and str(cp).lower() != "none"
+        sha = req.get("expected_sha256") if mounted else None
+        resp = {
+            "status": "reloaded_cartridge",
+            "worker_pid": os.getpid(),
+            "cartridge_mounted": mounted,
+            "cartridge_sha256": sha,
+            "mounted_banks_sha256": sha,
+            "available_banks": [],
+            "has_permanent_static": mounted,
+        }
+    elif op == "inspect_bf16_forward":
+        tids = req.get("token_ids", [1, 2, 3, 4])
+        rec = req.get("record_sidecar_out")
+        non_win = 1.0078125 if (mounted and SUBTLE) else 1.0
+        if rec:
+            row = bytearray()
+            for col in range(VOCAB_COLS):
+                row.extend(bf16_le(5.0 if col == 7 else non_win))
+            val_bf16 = bytes(row) * len(tids)
+            hdr = json.dumps({"logits": {"dtype": "BF16", "shape": [len(tids), VOCAB_COLS], "data_offsets": [0, len(val_bf16)]}}).encode("utf-8")
+            hdr += b" " * ((8 - len(hdr) % 8) % 8)
+            pathlib.Path(rec).write_bytes(struct.pack("<Q", len(hdr)) + hdr + val_bf16)
+        layers = {
+            str(lid): {
+                "gate_max": -9.0,
+                "gate_min": -10.0,
+                "up_l2": 1.0,
+                "down_write_l2": 1.0,
+                "exact_zero_fraction": 1.0,
+                "appended_slot_gate_max": -9.0,
+                "appended_slot_down_write_l2": 0.0,
+            }
+            for lid in req.get("inspect_layers", [0])
+        }
+        resp = {
+            "status": "inspected_bf16_forward",
+            "compute_dtype": "bfloat16",
+            "native_bf16_supported": True,
+            "layers": layers,
+            "next_token_top_logits": [{"token_id": 7, "logit": 5.0}],
+            "full_logits_sha256": ("b" * 64) if (mounted and SUBTLE) else ("a" * 64),
+            "full_logits_linf": 5.0,
+            "argmax_token_id": 7,
+        }
+    else:
+        resp = {"status": "error", "message": f"unexpected {op}"}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let prefixes = default_live_bf16_background_prefixes(16, 64);
+    let thresholds = Bf16SilenceGateThresholds::default();
+
+    let mut w_exact = StdioQwenWorkerClient::spawn_shell(&format!(
+        "SUBTLE_DIFF=0 exec python3 -u {:?}",
+        mock_py.display()
+    ))
+    .unwrap();
+    let rep_exact =
+        run_live_worker_bf16_silence_gate(&mut w_exact, &micro_json, &[1], &prefixes, &thresholds)
+            .unwrap();
+    assert!(rep_exact.tolerance_gate_holds);
+    assert!(rep_exact.bit_identical_all_positions);
+    assert!(!rep_exact.exercised_deployed_export);
+    assert!(rep_exact.gate_holds);
+
+    let mut w_subtle = StdioQwenWorkerClient::spawn_shell(&format!(
+        "SUBTLE_DIFF=1 exec python3 -u {:?}",
+        mock_py.display()
+    ))
+    .unwrap();
+    let rep_subtle =
+        run_live_worker_bf16_silence_gate(&mut w_subtle, &micro_json, &[1], &prefixes, &thresholds)
+            .unwrap();
+    assert!(rep_subtle.tolerance_gate_holds);
+    assert!(rep_subtle.gate_holds);
+    assert!(
+        !rep_subtle.bit_identical_all_positions,
+        "1.0 -> 1.0078125 BF16 shift inside 0.05 tolerance MUST set bit_identical_all_positions=false"
+    );
+    assert_eq!(rep_subtle.exact_logits_sha256_match_fraction, 0.0);
+}
