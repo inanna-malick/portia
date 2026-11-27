@@ -15,9 +15,9 @@ pub use stats::{
 };
 
 use crate::wsm_cmd::custody_preflight::{
-    lookup_preflight_checkpoint_dir, lookup_preflight_custody_root,
-    preflight_untouched_wsm_runner, validate_path_inside_custody_root, CustodyPreflightReceipt,
-    WsmEvalRowKind, WsmSuiteKind,
+    compute_wsm_runner_scripts_sha256, lookup_preflight_checkpoint_dir,
+    lookup_preflight_custody_root, lookup_preflight_registration, preflight_untouched_wsm_runner,
+    validate_path_inside_custody_root, CustodyPreflightReceipt, WsmEvalRowKind, WsmSuiteKind,
 };
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::relay::protocol::sibling_deflation::BranchlessBankMuxWireSpec;
@@ -125,12 +125,6 @@ fn resolve_checkpoint_for_runner(preflight: &CustodyPreflightReceipt) -> Result<
     if let Some(ckpt) = lookup_preflight_checkpoint_dir(&preflight.isolated_arm_dir) {
         return Ok(ckpt);
     }
-    if let Ok(raw) = std::env::var("PORTIA_WSM_CHECKPOINT_DIR") {
-        let p = PathBuf::from(raw.trim());
-        if p.is_dir() {
-            return Ok(p);
-        }
-    }
     bail!(
         "checkpoint_dir not registered for isolated_arm_dir {} (run preflight_untouched_wsm_runner first)",
         preflight.isolated_arm_dir.display()
@@ -168,8 +162,11 @@ pub(super) fn write_sealed_file_mode_0600(path: &Path, bytes: &[u8]) -> Result<(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut f = fs::File::create(path)
-        .with_context(|| format!("failed creating sealed RowA2 file {}", path.display()))?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("failed creating exclusive sealed file {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -210,21 +207,6 @@ pub(super) fn load_json_rows_flexible(path: &Path) -> Result<Vec<serde_json::Val
         path.display()
     );
     Ok(rows)
-}
-
-pub(super) fn strip_think_blocks(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(start) = rest.find("<think>") {
-        out.push_str(&rest[..start]);
-        if let Some(end) = rest[start + 7..].find("</think>") {
-            rest = &rest[start + 7 + end + 8..];
-        } else {
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 #[derive(Deserialize)]
@@ -387,30 +369,82 @@ fn validate_and_hash_tensor_vm_bundle_dir(
     Ok((canon_dir, manifest_sha256, tables_sha256))
 }
 
-/// Execute full preflight, sealed external WSM scoring (or standalone `RowA2` mux/tensor-vm
+/// Execute full preflight, sealed external WSM scoring (or standalone `RowA2` / `RowB`
 /// generation + judging), optional `custody_root`-confined verdict export, and paired control reduction.
 pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateReport> {
-    let has_live_mux_producer = cfg.cartridge_path.is_some()
-        || cfg.register_mux_json_path.is_some()
-        || cfg.tensor_vm_bundle_dir.is_some();
-    if cfg.row_kind == WsmEvalRowKind::RowA2BranchlessRuntimeMux {
-        if cfg.row_a2_mux_generations_path.is_some() && has_live_mux_producer {
-            bail!(
-                "RowA2BranchlessRuntimeMux cannot specify both row_a2_mux_generations_path and live --cartridge / --register-mux-json / --tensor-vm-bundle-dir"
-            );
-        }
-        if cfg.row_a2_mux_generations_path.is_none() {
+    let mut row_b_cartridge_sha256: Option<String> = None;
+    match cfg.row_kind {
+        WsmEvalRowKind::RowA1StaticCheckpoint => {
+            let has_non_a1_inputs = cfg.row_a2_mux_generations_path.is_some()
+                || cfg.cartridge_path.is_some()
+                || cfg.register_mux_json_path.is_some()
+                || cfg.tensor_vm_bundle_dir.is_some();
             ensure!(
-                cfg.register_mux_json_path.is_some() || cfg.tensor_vm_bundle_dir.is_some(),
-                "RowA2BranchlessRuntimeMux forbids --mode plain / --tools none; provide pre-generated row_a2_mux_generations_path inside custody_root OR live --register-mux-json <PATH> / --tensor-vm-bundle-dir <DIR>"
+                !has_non_a1_inputs,
+                "row_a2_mux_generations_path and --cartridge / --register-mux-json / --tensor-vm-bundle-dir are forbidden under RowA1StaticCheckpoint"
             );
         }
-    } else {
-        ensure!(
-            cfg.row_a2_mux_generations_path.is_none() && !has_live_mux_producer,
-            "row_a2_mux_generations_path and --cartridge / --register-mux-json / --tensor-vm-bundle-dir are only valid under RowA2BranchlessRuntimeMux, got {:?}",
-            cfg.row_kind
-        );
+        WsmEvalRowKind::RowA2BranchlessRuntimeMux => {
+            let has_live_mux_producer = cfg.cartridge_path.is_some()
+                || cfg.register_mux_json_path.is_some()
+                || cfg.tensor_vm_bundle_dir.is_some();
+            if cfg.row_a2_mux_generations_path.is_some() && has_live_mux_producer {
+                bail!(
+                    "RowA2BranchlessRuntimeMux cannot specify both row_a2_mux_generations_path and live --cartridge / --register-mux-json / --tensor-vm-bundle-dir"
+                );
+            }
+            if cfg.row_a2_mux_generations_path.is_none() {
+                ensure!(
+                    cfg.register_mux_json_path.is_some() || cfg.tensor_vm_bundle_dir.is_some(),
+                    "RowA2BranchlessRuntimeMux forbids --mode plain / --tools none; provide pre-generated row_a2_mux_generations_path inside custody_root OR live --register-mux-json <PATH> / --tensor-vm-bundle-dir <DIR>"
+                );
+            }
+        }
+        WsmEvalRowKind::RowBLarkSpanCartridge => {
+            ensure!(
+                cfg.register_mux_json_path.is_none() && cfg.tensor_vm_bundle_dir.is_none(),
+                "RowBLarkSpanCartridge forbids RowA2 --register-mux-json / --tensor-vm-bundle-dir flags"
+            );
+            let cart_path = cfg.cartridge_path.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "RowBLarkSpanCartridge forbids plain/unpatched execution; provide an explicit Row-B `--cartridge <MANIFEST.json>` and attested generations inside `custody_root`"
+                )
+            })?;
+            let raw_str = cart_path.to_string_lossy();
+            let trimmed = raw_str.trim();
+            ensure!(
+                !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("none")
+                    && !trimmed.eq_ignore_ascii_case("stock")
+                    && cart_path.is_file(),
+                "RowBLarkSpanCartridge requires an existing non-stock `--cartridge` manifest file, got {}",
+                cart_path.display()
+            );
+            let cart_raw = fs::read(cart_path).with_context(|| {
+                format!("failed reading Row-B cartridge {}", cart_path.display())
+            })?;
+            let cart_manifest: portia_compiler::wire::WireCartridgeManifestJson =
+                serde_json::from_slice(&cart_raw).with_context(|| {
+                    format!(
+                        "invalid Row-B WireCartridgeManifestJson in {}",
+                        cart_path.display()
+                    )
+                })?;
+            ensure!(
+                !cart_manifest.mode_grammars.is_empty()
+                    || !cart_manifest.banks.is_empty()
+                    || !cart_manifest.permanent_static.is_empty(),
+                "RowBLarkSpanCartridge cartridge {} contains zero grammar/span/slot interventions",
+                cart_path.display()
+            );
+            ensure!(
+                cfg.row_a2_mux_generations_path.is_some(),
+                "RowBLarkSpanCartridge refuses plain WSM runner fallback (--mode plain / --tools none); provide attested Row-B span-cartridge generations inside `custody_root`"
+            );
+            let mut h = Sha256::new();
+            h.update(&cart_raw);
+            row_b_cartridge_sha256 = Some(hex::encode(h.finalize()));
+        }
     }
 
     let is_live_row_a2 = cfg.row_kind == WsmEvalRowKind::RowA2BranchlessRuntimeMux
@@ -436,7 +470,7 @@ pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateR
             None => (Some(PathBuf::from("none")), None),
         }
     } else {
-        (None, None)
+        (None, row_b_cartridge_sha256.clone())
     };
 
     let (loaded_mux_spec, register_mux_sha256) = match &cfg.register_mux_json_path {
@@ -520,6 +554,22 @@ pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateR
         combined.update(st_sha.as_bytes());
         preflight.checkpoint_or_bundle_sha256 = hex::encode(combined.finalize());
     }
+    if let Some(ref rb_sha) = row_b_cartridge_sha256 {
+        let mut combined = Sha256::new();
+        combined.update(b"portia-wsm-row-b-span-cartridge-v1\0");
+        combined.update(preflight.checkpoint_or_bundle_sha256.as_bytes());
+        combined.update(b"\0");
+        combined.update(rb_sha.as_bytes());
+        preflight.checkpoint_or_bundle_sha256 = hex::encode(combined.finalize());
+        let rb_audit = serde_json::json!({
+            "checkpoint_or_bundle_sha256": preflight.checkpoint_or_bundle_sha256,
+            "row_b_cartridge_sha256": rb_sha,
+        });
+        write_sealed_file_mode_0600(
+            &preflight.isolated_arm_dir.join("row_b_bundle_audit.json"),
+            &serde_json::to_vec_pretty(&rb_audit)?,
+        )?;
+    }
     if is_live_row_a2 {
         let audit_payload = serde_json::json!({
             "checkpoint_or_bundle_sha256": preflight.checkpoint_or_bundle_sha256,
@@ -602,7 +652,7 @@ pub fn run_sealed_wsm_custody_arm(
     run_sealed_wsm_custody_arm_with_mux(wsm_repo_dir, preflight, env_mux.as_deref())
 }
 
-/// Execute an untouched WSM scorer (`RowA1` / `RowB`) or standalone `RowA2` mux judge/reducer.
+/// Execute an untouched WSM scorer (`RowA1`) or standalone `RowA2` / `RowB` judge/reducer.
 pub fn run_sealed_wsm_custody_arm_with_mux(
     wsm_repo_dir: &Path,
     preflight: &CustodyPreflightReceipt,
@@ -611,6 +661,53 @@ pub fn run_sealed_wsm_custody_arm_with_mux(
     let (verdicts, _) =
         run_sealed_wsm_custody_arm_inner(wsm_repo_dir, preflight, row_a2_mux_generations_path)?;
     Ok(verdicts)
+}
+
+fn claim_logical_arm_exclusively(
+    isolated_arm_dir: &Path,
+    arm_slug: &str,
+) -> Result<PathBuf> {
+    let suite_dir = isolated_arm_dir.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "isolated_arm_dir {} missing parent suite_dir",
+            isolated_arm_dir.display()
+        )
+    })?;
+    let claim_path = suite_dir.join(format!("{arm_slug}.claim"));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&claim_path)
+        .with_context(|| {
+            format!(
+                "non-resuming one-shot custody violation: logical arm `{arm_slug}` already claimed at {}",
+                claim_path.display()
+            )
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    let init_payload = serde_json::json!({
+        "arm_slug": arm_slug,
+        "isolated_arm_dir": isolated_arm_dir,
+        "state": "running",
+    });
+    f.write_all(&serde_json::to_vec_pretty(&init_payload)?)?;
+    f.sync_all()?;
+    Ok(claim_path)
+}
+
+fn finalize_logical_arm_claim(claim_path: &Path, arm_slug: &str, isolated_arm_dir: &Path, state: &str) {
+    let payload = serde_json::json!({
+        "arm_slug": arm_slug,
+        "isolated_arm_dir": isolated_arm_dir,
+        "state": state,
+    });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+        let _ = fs::write(claim_path, bytes);
+    }
 }
 
 fn run_sealed_wsm_custody_arm_inner(
@@ -624,9 +721,37 @@ fn run_sealed_wsm_custody_arm_inner(
         "wsm_repo_dir does not exist: {}",
         wsm_repo_dir.display()
     );
+    let reg = lookup_preflight_registration(&preflight.isolated_arm_dir).ok_or_else(|| {
+        anyhow::anyhow!(
+            "isolated_arm_dir {} has no preflight registration (run preflight_untouched_wsm_runner first)",
+            preflight.isolated_arm_dir.display()
+        )
+    })?;
+    let canon_wsm =
+        fs::canonicalize(wsm_repo_dir).unwrap_or_else(|_| wsm_repo_dir.to_path_buf());
+    ensure!(
+        canon_wsm == reg.wsm_repo_dir,
+        "wsm_repo_dir provenance mismatch: launch {} != preflight {}",
+        canon_wsm.display(),
+        reg.wsm_repo_dir.display()
+    );
+    let current_scripts_sha = compute_wsm_runner_scripts_sha256(wsm_repo_dir)?;
+    ensure!(
+        current_scripts_sha == reg.wsm_scripts_sha256,
+        "wsm_repo_dir runner scripts changed after preflight ({} != {})",
+        current_scripts_sha,
+        reg.wsm_scripts_sha256
+    );
 
-    let validated_mux_path: Option<PathBuf> =
-        if preflight.row_kind == WsmEvalRowKind::RowA2BranchlessRuntimeMux {
+    let validated_mux_path: Option<PathBuf> = match preflight.row_kind {
+        WsmEvalRowKind::RowA1StaticCheckpoint => {
+            ensure!(
+                row_a2_mux_generations_path.is_none(),
+                "row_a2_mux_generations_path is forbidden under RowA1StaticCheckpoint"
+            );
+            None
+        }
+        WsmEvalRowKind::RowA2BranchlessRuntimeMux => {
             let raw_mux = row_a2_mux_generations_path.ok_or_else(|| {
                 anyhow::anyhow!(
                     "RowA2BranchlessRuntimeMux refuses silent --mode plain / --tools none execution; provide pre-generated row_a2_mux_generations_path inside custody_root or --cartridge + --register-mux-json"
@@ -639,90 +764,144 @@ fn run_sealed_wsm_custody_arm_inner(
                 "row_a2_mux_generations_path",
                 true,
             )?)
-        } else {
-            ensure!(
-                row_a2_mux_generations_path.is_none(),
-                "row_a2_mux_generations_path is forbidden unless row_kind is RowA2BranchlessRuntimeMux (got {:?})",
-                preflight.row_kind
-            );
-            None
-        };
-
-    let checkpoint_dir = resolve_checkpoint_for_runner(preflight)?;
-    let python_bin = portia_compiler::model_identity::resolve_default_worker_python(None);
-    let arm_dir = &preflight.isolated_arm_dir;
-    let mux_ref = validated_mux_path.as_deref();
-    let mut extra_strata = BTreeMap::new();
-
-    let verdicts = match preflight.suite {
-        WsmSuiteKind::Bbh27 => bbh::run_bbh_custody_suite(
-            wsm_repo_dir,
-            &checkpoint_dir,
-            python_bin.as_ref(),
-            arm_dir,
-            mux_ref,
-            true,
-        )?,
-        WsmSuiteKind::BbhCompose => bbh::run_bbh_custody_suite(
-            wsm_repo_dir,
-            &checkpoint_dir,
-            python_bin.as_ref(),
-            arm_dir,
-            mux_ref,
-            false,
-        )?,
-        WsmSuiteKind::IfEvalOdd299 | WsmSuiteKind::IfEvalAll541 => ifeval::run_ifeval_custody_suite(
-            wsm_repo_dir,
-            &checkpoint_dir,
-            python_bin.as_ref(),
-            arm_dir,
-            preflight.suite,
-            mux_ref,
-        )?,
-        WsmSuiteKind::GsmTest => gsm::run_gsm_custody_suite(
-            wsm_repo_dir,
-            &checkpoint_dir,
-            python_bin.as_ref(),
-            arm_dir,
-            mux_ref,
-            "test",
-        )?,
-        WsmSuiteKind::GsmHard => gsm::run_gsm_custody_suite(
-            wsm_repo_dir,
-            &checkpoint_dir,
-            python_bin.as_ref(),
-            arm_dir,
-            mux_ref,
-            "hard",
-        )?,
-        WsmSuiteKind::TopicFenceMath => {
-            let (tf_verdicts, s6_strata) = topic_fence::run_topic_fence_custody_suite(
-                wsm_repo_dir,
-                &checkpoint_dir,
-                python_bin.as_ref(),
-                arm_dir,
-                "math",
-                mux_ref,
-            )?;
-            extra_strata.extend(s6_strata);
-            tf_verdicts
         }
-        WsmSuiteKind::TopicFenceMl => {
-            let (tf_verdicts, s6_strata) = topic_fence::run_topic_fence_custody_suite(
-                wsm_repo_dir,
-                &checkpoint_dir,
-                python_bin.as_ref(),
-                arm_dir,
-                "ml",
-                mux_ref,
-            )?;
-            extra_strata.extend(s6_strata);
-            tf_verdicts
+        WsmEvalRowKind::RowBLarkSpanCartridge => {
+            ensure!(
+                preflight
+                    .isolated_arm_dir
+                    .join("row_b_bundle_audit.json")
+                    .is_file(),
+                "RowBLarkSpanCartridge requires an attested `row_b_bundle_audit.json` from `execute_custody_eval` with `--cartridge`"
+            );
+            let raw_row_b = row_a2_mux_generations_path.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "RowBLarkSpanCartridge refuses plain WSM runner execution (--mode plain / --tools none); an explicit Row-B cartridge and attested generations inside custody_root are required"
+                )
+            })?;
+            let custody_root = resolve_custody_root_for_preflight(preflight)?;
+            Some(validate_path_inside_custody_root(
+                &custody_root,
+                raw_row_b,
+                "row_b_cartridge_generations_path",
+                true,
+            )?)
         }
     };
 
-    let _ = validate_verdict_coverage("custody_arm", preflight.suite, &verdicts)?;
-    Ok((verdicts, extra_strata))
+    let checkpoint_dir = resolve_checkpoint_for_runner(preflight)?;
+    let claim_path = claim_logical_arm_exclusively(&preflight.isolated_arm_dir, &reg.arm_slug)?;
+    let python_bin = portia_compiler::model_identity::resolve_default_worker_python(None);
+    let arm_dir = &preflight.isolated_arm_dir;
+    let mux_ref = validated_mux_path.as_deref();
+
+    let eval_outcome = (|| -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
+        let mut extra_strata = BTreeMap::new();
+        let verdicts = match preflight.suite {
+            WsmSuiteKind::Bbh27 => {
+                let (v, s) = bbh::run_bbh_custody_suite(
+                    wsm_repo_dir,
+                    &checkpoint_dir,
+                    python_bin.as_ref(),
+                    arm_dir,
+                    mux_ref,
+                    true,
+                )?;
+                extra_strata.extend(s);
+                v
+            }
+            WsmSuiteKind::BbhCompose => {
+                let (v, s) = bbh::run_bbh_custody_suite(
+                    wsm_repo_dir,
+                    &checkpoint_dir,
+                    python_bin.as_ref(),
+                    arm_dir,
+                    mux_ref,
+                    false,
+                )?;
+                extra_strata.extend(s);
+                v
+            }
+            WsmSuiteKind::IfEvalOdd299 | WsmSuiteKind::IfEvalAll541 => {
+                let (v, s) = ifeval::run_ifeval_custody_suite(
+                    wsm_repo_dir,
+                    &checkpoint_dir,
+                    python_bin.as_ref(),
+                    arm_dir,
+                    preflight.suite,
+                    mux_ref,
+                )?;
+                extra_strata.extend(s);
+                v
+            }
+            WsmSuiteKind::GsmTest => {
+                let (v, s) = gsm::run_gsm_custody_suite(
+                    wsm_repo_dir,
+                    &checkpoint_dir,
+                    python_bin.as_ref(),
+                    arm_dir,
+                    mux_ref,
+                    "test",
+                )?;
+                extra_strata.extend(s);
+                v
+            }
+            WsmSuiteKind::GsmHard => {
+                let (v, s) = gsm::run_gsm_custody_suite(
+                    wsm_repo_dir,
+                    &checkpoint_dir,
+                    python_bin.as_ref(),
+                    arm_dir,
+                    mux_ref,
+                    "hard",
+                )?;
+                extra_strata.extend(s);
+                v
+            }
+            WsmSuiteKind::TopicFenceMath => {
+                let (tf_verdicts, s6_strata) = topic_fence::run_topic_fence_custody_suite(
+                    wsm_repo_dir,
+                    &checkpoint_dir,
+                    python_bin.as_ref(),
+                    arm_dir,
+                    "math",
+                    mux_ref,
+                )?;
+                extra_strata.extend(s6_strata);
+                tf_verdicts
+            }
+            WsmSuiteKind::TopicFenceMl => {
+                let (tf_verdicts, s6_strata) = topic_fence::run_topic_fence_custody_suite(
+                    wsm_repo_dir,
+                    &checkpoint_dir,
+                    python_bin.as_ref(),
+                    arm_dir,
+                    "ml",
+                    mux_ref,
+                )?;
+                extra_strata.extend(s6_strata);
+                tf_verdicts
+            }
+        };
+
+        let _ = validate_verdict_coverage("custody_arm", preflight.suite, &verdicts)?;
+        Ok((verdicts, extra_strata))
+    })();
+
+    match &eval_outcome {
+        Ok(_) => finalize_logical_arm_claim(
+            &claim_path,
+            &reg.arm_slug,
+            &preflight.isolated_arm_dir,
+            "completed",
+        ),
+        Err(_) => finalize_logical_arm_claim(
+            &claim_path,
+            &reg.arm_slug,
+            &preflight.isolated_arm_dir,
+            "failed",
+        ),
+    }
+    eval_outcome
 }
 
 #[cfg(test)]
@@ -1074,5 +1253,177 @@ for line in sys.stdin:
         )
         .unwrap();
         assert!(!fired2);
+    }
+
+    #[test]
+    fn row_b_plain_rejection_script_provenance_and_one_shot_arm_claim() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (wsm, ckpt, custody) = setup_mock_repo_and_ckpt(tmp.path());
+
+        let bbh_code = wsm.join("bbh_generic/integrate/code");
+        fs::create_dir_all(&bbh_code).unwrap();
+        fs::write(bbh_code.join("eval_integ.py"), "import sys\nsys.exit(99)\n").unwrap();
+        let bbh_compose_data = wsm.join("bbh_generic/integrate/data");
+        fs::create_dir_all(&bbh_compose_data).unwrap();
+        let mut compose_task_jsonl = String::new();
+        for idx in 0..45usize {
+            compose_task_jsonl.push_str(&format!(
+                r#"{{"id":"compose_{idx:02}","family":"compose","question":"q_{idx}","answer":"(B)"}}"#
+            ));
+            compose_task_jsonl.push('\n');
+        }
+        fs::write(bbh_compose_data.join("compose.jsonl"), compose_task_jsonl).unwrap();
+
+        fs::create_dir_all(custody.join("row_b_inputs")).unwrap();
+        let row_b_gen = custody.join("row_b_inputs/compose_row_b.jsonl");
+        let mut gen_lines = String::new();
+        for idx in 0..45usize {
+            gen_lines.push_str(&format!(
+                r#"{{"task":"compose","idx":{idx},"out":"The answer is (B).","ntok":6,"finish":"stop"}}"#
+            ));
+            gen_lines.push('\n');
+        }
+        fs::write(&row_b_gen, gen_lines).unwrap();
+
+        // B19: RowB with no cartridge, `--cartridge none`, or empty manifest fails closed before plain script launch.
+        for bad_cart in [None, Some(PathBuf::from("none"))] {
+            assert!(execute_custody_eval(&CustodyEvalConfig {
+                wsm_repo_dir: wsm.clone(),
+                checkpoint_dir: ckpt.clone(),
+                custody_root: custody.clone(),
+                campaign_id: "camp_b19".to_string(),
+                arm_slug: "b19_plain_attempt".to_string(),
+                suite: WsmSuiteKind::BbhCompose,
+                row_kind: WsmEvalRowKind::RowBLarkSpanCartridge,
+                control_arm_verdict_paths: BTreeMap::new(),
+                save_verdicts_json: None,
+                row_a2_mux_generations_path: Some(row_b_gen.clone()),
+                model_family: None,
+                cartridge_path: bad_cart,
+                register_mux_json_path: None,
+                tensor_vm_bundle_dir: None,
+                out_aggregate_json: None,
+            })
+            .is_err());
+        }
+
+        let empty_cart_path = tmp.path().join("empty_cart.json");
+        let empty_cart = portia_compiler::wire::WireCartridgeManifestJson::default();
+        fs::write(&empty_cart_path, serde_json::to_vec(&empty_cart).unwrap()).unwrap();
+        assert!(execute_custody_eval(&CustodyEvalConfig {
+            wsm_repo_dir: wsm.clone(),
+            checkpoint_dir: ckpt.clone(),
+            custody_root: custody.clone(),
+            campaign_id: "camp_b19".to_string(),
+            arm_slug: "b19_empty_cart".to_string(),
+            suite: WsmSuiteKind::BbhCompose,
+            row_kind: WsmEvalRowKind::RowBLarkSpanCartridge,
+            control_arm_verdict_paths: BTreeMap::new(),
+            save_verdicts_json: None,
+            row_a2_mux_generations_path: Some(row_b_gen.clone()),
+            model_family: None,
+            cartridge_path: Some(empty_cart_path),
+            register_mux_json_path: None,
+            tensor_vm_bundle_dir: None,
+            out_aggregate_json: None,
+        })
+        .is_err());
+
+        // Direct `run_sealed_wsm_custody_arm_with_mux` without `row_b_bundle_audit.json` fails closed.
+        let unattested_rb = preflight_untouched_wsm_runner(
+            &wsm,
+            &ckpt,
+            &custody,
+            "camp_b19",
+            "b19_direct_bypass",
+            WsmSuiteKind::BbhCompose,
+            WsmEvalRowKind::RowBLarkSpanCartridge,
+        )
+        .unwrap();
+        assert!(
+            run_sealed_wsm_custody_arm_with_mux(&wsm, &unattested_rb, Some(&row_b_gen)).is_err()
+        );
+
+        // Valid RowB manifest + attested generations succeeds and writes `row_b_bundle_audit.json`.
+        let valid_cart_path = tmp.path().join("row_b_lark_cart.json");
+        let valid_cart = portia_compiler::wire::WireCartridgeManifestJson {
+            mode_grammars: BTreeMap::from([(
+                portia_core::Mode::Result,
+                portia_core::GrammarCartridgeSpec::LarkGrammar("start: \"(B)\"".to_string()),
+            )]),
+            ..Default::default()
+        };
+        fs::write(&valid_cart_path, serde_json::to_vec(&valid_cart).unwrap()).unwrap();
+
+        let rb_report = execute_custody_eval(&CustodyEvalConfig {
+            wsm_repo_dir: wsm.clone(),
+            checkpoint_dir: ckpt.clone(),
+            custody_root: custody.clone(),
+            campaign_id: "camp_b19".to_string(),
+            arm_slug: "b19_attested_arm".to_string(),
+            suite: WsmSuiteKind::BbhCompose,
+            row_kind: WsmEvalRowKind::RowBLarkSpanCartridge,
+            control_arm_verdict_paths: BTreeMap::new(),
+            save_verdicts_json: None,
+            row_a2_mux_generations_path: Some(row_b_gen.clone()),
+            model_family: None,
+            cartridge_path: Some(valid_cart_path.clone()),
+            register_mux_json_path: None,
+            tensor_vm_bundle_dir: None,
+            out_aggregate_json: None,
+        })
+        .expect("attested RowB arm must succeed");
+        assert_eq!(rb_report.row_kind, WsmEvalRowKind::RowBLarkSpanCartridge);
+        assert!((rb_report.primary_score_pct - 100.0).abs() < 1e-9);
+        assert!(custody
+            .join("runs/camp_b19/bbh_compose/b19_attested_arm.claim")
+            .is_file());
+
+        // C3 witness: finished logical arm cannot be allocated or evaluated a second time!
+        let dup_err = execute_custody_eval(&CustodyEvalConfig {
+            wsm_repo_dir: wsm.clone(),
+            checkpoint_dir: ckpt.clone(),
+            custody_root: custody.clone(),
+            campaign_id: "camp_b19".to_string(),
+            arm_slug: "b19_attested_arm".to_string(),
+            suite: WsmSuiteKind::BbhCompose,
+            row_kind: WsmEvalRowKind::RowBLarkSpanCartridge,
+            control_arm_verdict_paths: BTreeMap::new(),
+            save_verdicts_json: None,
+            row_a2_mux_generations_path: Some(row_b_gen.clone()),
+            model_family: None,
+            cartridge_path: Some(valid_cart_path),
+            register_mux_json_path: None,
+            tensor_vm_bundle_dir: None,
+            out_aggregate_json: None,
+        })
+        .unwrap_err();
+        assert!(
+            dup_err.to_string().contains("non-resuming"),
+            "{dup_err}"
+        );
+
+        // A12 witness: mutating runner `.py` script after preflight fails closed before launch.
+        let a2_preflight = preflight_untouched_wsm_runner(
+            &wsm,
+            &ckpt,
+            &custody,
+            "camp_a12",
+            "a12_script_tamper",
+            WsmSuiteKind::BbhCompose,
+            WsmEvalRowKind::RowA2BranchlessRuntimeMux,
+        )
+        .unwrap();
+        fs::write(
+            bbh_code.join("eval_integ.py"),
+            "# tampered after preflight\nimport sys\nsys.exit(99)\n",
+        )
+        .unwrap();
+        let tamper_err =
+            run_sealed_wsm_custody_arm_with_mux(&wsm, &a2_preflight, Some(&row_b_gen)).unwrap_err();
+        assert!(
+            tamper_err.to_string().contains("runner scripts changed"),
+            "{tamper_err}"
+        );
     }
 }

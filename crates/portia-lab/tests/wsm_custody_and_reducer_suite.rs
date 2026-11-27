@@ -313,6 +313,7 @@ fn ref_ci95(
         delta_pp,
         ci95_lo_pp: delta_pp - Z_95_NORMAL * se_pp,
         ci95_hi_pp: delta_pp + Z_95_NORMAL * se_pp,
+        paired_bootstrap_ci95_pct: [0.0, 0.0],
         item_micro_delta_pp: None,
         item_micro_ci95_lo_pp: None,
         item_micro_ci95_hi_pp: None,
@@ -1049,6 +1050,12 @@ proptest! {
         prop_assert!((rev.delta_pp + cmp.delta_pp).abs() < 1e-9);
         prop_assert!((rev.ci95_lo_pp + cmp.ci95_hi_pp).abs() < 1e-9);
         prop_assert!((rev.ci95_hi_pp + cmp.ci95_lo_pp).abs() < 1e-9);
+        prop_assert!(
+            (rev.paired_bootstrap_ci95_pct[0] + cmp.paired_bootstrap_ci95_pct[1]).abs() < 1e-9
+        );
+        prop_assert!(
+            (rev.paired_bootstrap_ci95_pct[1] + cmp.paired_bootstrap_ci95_pct[0]).abs() < 1e-9
+        );
         prop_assert!(
             (rev.exact_response_hash_match_fraction - cmp.exact_response_hash_match_fraction).abs()
                 < 1e-9

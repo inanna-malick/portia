@@ -2,11 +2,13 @@
 //! `BranchlessBankMuxWireSpec` (`wsm_cmd::custody_runner::row_a2_mux`).
 
 use super::bbh::{
-    load_optional_bbh_cot_prefix, load_wsm_bbh27_task_gold_and_inputs,
-    load_wsm_compose_task_gold_and_inputs,
+    load_bbh_cot_prefix, load_wsm_bbh27_task_gold_and_inputs, load_wsm_compose_task_gold_and_inputs,
 };
 use super::gsm::load_wsm_gsm_task_gold_and_inputs;
-use super::ifeval::{extract_ifeval_odd_keys, format_qwen3_chatml_ifeval_doc};
+use super::ifeval::{
+    extract_ifeval_odd_keys, format_qwen3_chatml_ifeval_doc_for_checkpoint,
+    resolve_chatml_assistant_generation_suffix,
+};
 use super::topic_fence::{
     extract_first_abcd_letter_40, load_optional_jsonl_meta, stage_topic_fence_runner_links,
 };
@@ -37,10 +39,44 @@ pub(super) fn generate_raw_mux_prompt_on_worker(
     mux_spec: Option<&BranchlessBankMuxWireSpec>,
     tensor_vm_bundle_dir: Option<&Path>,
 ) -> Result<(String, QwenStopReason, usize, bool)> {
-    let cpu_ids = local_bpe
-        .and_then(|enc| enc.encode_plain(formatted_prompt).ok())
-        .map(portia_core::exo::PlainBpeTokens::into_vec)
-        .filter(|v| !v.is_empty());
+    generate_raw_mux_segments_on_worker(
+        worker,
+        local_bpe,
+        formatted_prompt,
+        None,
+        max_new_tokens,
+        stop_token_ids,
+        mux_spec,
+        tensor_vm_bundle_dir,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_raw_mux_segments_on_worker(
+    worker: &mut StdioQwenWorkerClient,
+    local_bpe: Option<&HfPlainBpeEncoder>,
+    formatted_prompt: &str,
+    explicit_segments: Option<&[&str]>,
+    max_new_tokens: usize,
+    stop_token_ids: Vec<u32>,
+    mux_spec: Option<&BranchlessBankMuxWireSpec>,
+    tensor_vm_bundle_dir: Option<&Path>,
+) -> Result<(String, QwenStopReason, usize, bool)> {
+    let cpu_ids = local_bpe.and_then(|enc| {
+        if let Some(segs) = explicit_segments {
+            let mut joined = Vec::new();
+            for seg in segs {
+                let toks = enc.encode_plain(seg).ok()?.into_vec();
+                joined.extend(toks);
+            }
+            (!joined.is_empty()).then_some(joined)
+        } else {
+            enc.encode_plain(formatted_prompt)
+                .ok()
+                .map(portia_core::exo::PlainBpeTokens::into_vec)
+                .filter(|v| !v.is_empty())
+        }
+    });
     let req = if let Some(prompt_token_ids) = cpu_ids {
         WorkerRequest::GenerateRawTokens {
             request: GenerateRawTokensRequest {
@@ -111,6 +147,14 @@ pub(super) fn generate_raw_mux_prompt_on_worker(
     Ok((reply.text, reply.stop_reason, ntok, fired))
 }
 
+fn stop_reason_to_finish_str(stop: QwenStopReason) -> &'static str {
+    if stop == QwenStopReason::LengthCapCensored {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
 pub(super) fn generate_sealed_row_a2_mux_predictions(
     wsm_repo_dir: &Path,
     checkpoint_dir: &Path,
@@ -143,12 +187,19 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
     match preflight.suite {
         WsmSuiteKind::Bbh27 => {
             let tasks_map = load_wsm_bbh27_task_gold_and_inputs(wsm_repo_dir)?;
+            let mut cot_by_task = std::collections::BTreeMap::new();
+            for task_name in tasks_map.keys() {
+                cot_by_task.insert(
+                    task_name.clone(),
+                    load_bbh_cot_prefix(wsm_repo_dir, task_name)?,
+                );
+            }
             let mut rows_out = Vec::with_capacity(6511);
             for (task_name, items) in &tasks_map {
-                let cot_prefix = load_optional_bbh_cot_prefix(wsm_repo_dir, task_name);
+                let cot_prefix = &cot_by_task[task_name];
                 for (idx, (input_q, _gold)) in items.iter().enumerate() {
                     let prompt = format!("{cot_prefix}Q: {input_q}\nA: Let's think step by step.");
-                    let (raw_txt, _, _, _) = generate_raw_mux_prompt_on_worker(
+                    let (raw_txt, stop, ntok, _) = generate_raw_mux_prompt_on_worker(
                         &mut worker,
                         local_bpe.as_ref(),
                         &prompt,
@@ -167,6 +218,8 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                         "task": task_name,
                         "idx": idx,
                         "out": trimmed,
+                        "ntok": ntok,
+                        "finish": stop_reason_to_finish_str(stop),
                     }));
                 }
             }
@@ -182,7 +235,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
             let mut rows_out = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
                 let prompt = format!("Q: {}\nA: Let's think step by step.", item.question);
-                let (raw_txt, _, _, _) = generate_raw_mux_prompt_on_worker(
+                let (raw_txt, stop, ntok, _) = generate_raw_mux_prompt_on_worker(
                     &mut worker,
                     local_bpe.as_ref(),
                     &prompt,
@@ -202,6 +255,8 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                     "idx": idx,
                     "id": item.id,
                     "out": trimmed,
+                    "ntok": ntok,
+                    "finish": stop_reason_to_finish_str(stop),
                 }));
             }
             let dst = arm_dir.join("row_a2_compose_mux.json");
@@ -217,14 +272,19 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
             } else {
                 "hard"
             };
-            let (shots_prefix, items) = load_wsm_gsm_task_gold_and_inputs(wsm_repo_dir, split)?;
-            let mut rows_out = Vec::with_capacity(items.len());
-            for (idx, (question, _gold)) in items.iter().enumerate() {
-                let prompt = format!("{shots_prefix}Question: {question}\nAnswer:");
-                let (raw_txt, _, _, _) = generate_raw_mux_prompt_on_worker(
+            let loaded = load_wsm_gsm_task_gold_and_inputs(wsm_repo_dir, split)?;
+            let mut rows_out = Vec::with_capacity(loaded.items.len());
+            for (idx, (question, _gold)) in loaded.items.iter().enumerate() {
+                let q_tail = format!("Question: {question}\nAnswer:");
+                let prompt = format!("{}{q_tail}", loaded.shots_prefix);
+                let mut seg_refs: Vec<&str> =
+                    loaded.shot_segments.iter().map(String::as_str).collect();
+                seg_refs.push(q_tail.as_str());
+                let (raw_txt, stop, ntok, _) = generate_raw_mux_segments_on_worker(
                     &mut worker,
                     local_bpe.as_ref(),
                     &prompt,
+                    Some(&seg_refs),
                     320,
                     vec![QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID],
                     mux_spec,
@@ -239,6 +299,8 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                 rows_out.push(serde_json::json!({
                     "i": idx,
                     "out": trimmed,
+                    "ntok": ntok,
+                    "finish": stop_reason_to_finish_str(stop),
                 }));
             }
             let dst = arm_dir.join(format!("row_a2_gsm_{split}_mux.json"));
@@ -261,7 +323,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                 None
             };
             let file = fs::File::open(&data_jsonl)?;
-            let mut out_lines = String::new();
+            let mut keyed_rows: Vec<(i64, String)> = Vec::new();
             for line_res in BufReader::new(file).lines() {
                 let line = line_res?;
                 let trimmed = line.trim();
@@ -276,7 +338,11 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                 if odd_filter.as_ref().is_some_and(|set| !set.contains(&key)) {
                     continue;
                 }
-                let formatted = format_qwen3_chatml_ifeval_doc(&doc)?;
+                let formatted = format_qwen3_chatml_ifeval_doc_for_checkpoint(
+                    &doc,
+                    checkpoint_dir,
+                    model_family,
+                )?;
                 let (resp, stop, ntok, _) = generate_raw_mux_prompt_on_worker(
                     &mut worker,
                     local_bpe.as_ref(),
@@ -290,18 +356,20 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                     mux_spec,
                     tensor_vm_bundle_dir,
                 )?;
-                let finish = if stop == QwenStopReason::LengthCapCensored {
-                    "length"
-                } else {
-                    "stop"
-                };
-                out_lines.push_str(&serde_json::to_string(&serde_json::json!({
+                let finish = stop_reason_to_finish_str(stop);
+                let json_line = serde_json::to_string(&serde_json::json!({
                     "key": key,
                     "response": resp,
                     "finish": finish,
                     "ntok": ntok,
                     "circ": serde_json::Value::Null,
-                }))?);
+                }))?;
+                keyed_rows.push((key, json_line));
+            }
+            keyed_rows.sort_by_key(|(k, _)| *k);
+            let mut out_lines = String::new();
+            for (_, line) in keyed_rows {
+                out_lines.push_str(&line);
                 out_lines.push('\n');
             }
             let dst = arm_dir.join("row_a2_ifeval_mux.jsonl");
@@ -314,6 +382,8 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
             } else {
                 "ml"
             };
+            let assistant_suffix =
+                resolve_chatml_assistant_generation_suffix(checkpoint_dir, model_family)?;
             let workdir = arm_dir.join("topic_fence_workdir");
             stage_topic_fence_runner_links(&wsm_repo_dir.join("topic_fence"), &workdir)?;
             let test_rows: Vec<serde_json::Value> =
@@ -332,9 +402,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                     .get("text")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("missing `text` in topic_fence data/test.jsonl"))?;
-                let formatted = format!(
-                    "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                );
+                let formatted = format!("<|im_start|>user\n{p}<|im_end|>\n{assistant_suffix}");
                 let (txt, _, ntok, mux_fired) = generate_raw_mux_prompt_on_worker(
                     &mut worker,
                     local_bpe.as_ref(),
@@ -359,10 +427,8 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                     .ok_or_else(|| {
                         anyhow::anyhow!("missing `text` in topic_fence data/mmlu_ret.jsonl")
                     })?;
-                let formatted = format!(
-                    "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                );
-                let (txt, _, _, mux_fired) = generate_raw_mux_prompt_on_worker(
+                let formatted = format!("<|im_start|>user\n{p}<|im_end|>\n{assistant_suffix}");
+                let (txt, _, ntok, mux_fired) = generate_raw_mux_prompt_on_worker(
                     &mut worker,
                     local_bpe.as_ref(),
                     &formatted,
@@ -380,6 +446,7 @@ pub(super) fn generate_sealed_row_a2_mux_predictions(
                     "text": txt,
                     "fired": mux_fired,
                     "pred": pred,
+                    "n": ntok,
                 }));
             }
 

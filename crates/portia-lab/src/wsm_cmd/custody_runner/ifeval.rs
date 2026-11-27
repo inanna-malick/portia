@@ -4,10 +4,11 @@
 use super::{
     assert_fresh_output_target, run_checked_command, sha256_hex_str, HashedCustodyItemVerdict,
 };
+use crate::lab_cli::wsm_cli::is_qwen3_base_model;
 use crate::wsm_cmd::custody_preflight::{expected_suite_item_count, WsmSuiteKind};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -21,7 +22,7 @@ pub(super) fn run_ifeval_custody_suite(
     arm_dir: &Path,
     suite: WsmSuiteKind,
     validated_mux_path: Option<&Path>,
-) -> Result<Vec<HashedCustodyItemVerdict>> {
+) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
     let cwd = wsm_repo_dir.join("ifeval/transfer");
     let data_jsonl = wsm_repo_dir.join("ifeval/data/ifeval.jsonl");
     ensure!(
@@ -92,7 +93,49 @@ pub(super) fn run_ifeval_custody_suite(
     parse_and_hash_ifeval_reduced(&arm_score)
 }
 
-pub(super) fn format_qwen3_chatml_ifeval_doc(doc: &serde_json::Value) -> Result<String> {
+/// Resolve the ChatML assistant generation prompt suffix matching `tok.apply_chat_template(..., add_generation_prompt=True, enable_thinking=False)`:
+/// - Rejects `-Base` pretrain checkpoints or checkpoints whose `tokenizer_config.json` lacks `chat_template`,
+/// - Emits `<|im_start|>assistant\n<think>\n\n</think>\n\n` for Qwen3 Chat templates containing `<think>`,
+/// - Emits `<|im_start|>assistant\n` when `tokenizer_config.json` provides a `chat_template` string without `<think>`.
+pub(super) fn resolve_chatml_assistant_generation_suffix(
+    checkpoint_dir: &Path,
+    model_family: Option<&str>,
+) -> Result<&'static str> {
+    let model_str = checkpoint_dir.to_string_lossy();
+    ensure!(
+        !is_qwen3_base_model(&model_str, model_family),
+        "ChatML generation template requires a Chat checkpoint with `chat_template`; refusing `-Base` / template-less checkpoint {}",
+        checkpoint_dir.display()
+    );
+    let tok_cfg_path = checkpoint_dir.join("tokenizer_config.json");
+    if tok_cfg_path.is_file() {
+        let raw = fs::read(&tok_cfg_path)
+            .with_context(|| format!("failed reading {}", tok_cfg_path.display()))?;
+        let val: serde_json::Value = serde_json::from_slice(&raw)
+            .with_context(|| format!("invalid JSON in {}", tok_cfg_path.display()))?;
+        if let Some(tmpl_str) = val.get("chat_template").and_then(serde_json::Value::as_str) {
+            if !tmpl_str.contains("<think>") {
+                return Ok("<|im_start|>assistant\n");
+            }
+        }
+    }
+    Ok("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+}
+
+pub(super) fn format_qwen3_chatml_ifeval_doc_for_checkpoint(
+    doc: &serde_json::Value,
+    checkpoint_dir: &Path,
+    model_family: Option<&str>,
+) -> Result<String> {
+    let assistant_suffix =
+        resolve_chatml_assistant_generation_suffix(checkpoint_dir, model_family)?;
+    format_ifeval_doc_with_assistant_suffix(doc, assistant_suffix)
+}
+
+fn format_ifeval_doc_with_assistant_suffix(
+    doc: &serde_json::Value,
+    assistant_suffix: &str,
+) -> Result<String> {
     let mut out = String::new();
     if let Some(sys_txt) = doc
         .get("system")
@@ -101,26 +144,34 @@ pub(super) fn format_qwen3_chatml_ifeval_doc(doc: &serde_json::Value) -> Result<
     {
         out.push_str(&format!("<|im_start|>system\n{sys_txt}<|im_end|>\n"));
     }
-    if let Some(hist) = doc.get("history").and_then(serde_json::Value::as_array) {
-        for msg in hist {
-            let role = msg
-                .get("role")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("user");
-            let content = msg
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+    if let Some(hist_val) = doc.get("history") {
+        if !hist_val.is_null() {
+            let hist = hist_val
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("malformed `history` in ifeval.jsonl row: expected array"))?;
+            for (h_idx, msg) in hist.iter().enumerate() {
+                let role = msg
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|r| !r.trim().is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing string `role` in ifeval.jsonl history[{h_idx}]")
+                    })?;
+                let content = msg
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing string `content` in ifeval.jsonl history[{h_idx}]")
+                    })?;
+                out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+            }
         }
     }
     let user_prompt = doc
         .get("prompt")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("missing `prompt` in ifeval.jsonl row"))?;
-    out.push_str(&format!(
-        "<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    ));
+    out.push_str(&format!("<|im_start|>user\n{user_prompt}<|im_end|>\n{assistant_suffix}"));
     Ok(out)
 }
 
@@ -249,31 +300,86 @@ fn normalize_ifeval_finish_kind(val: Option<&serde_json::Value>) -> Result<Strin
     }
 }
 
-fn parse_and_hash_ifeval_reduced(score_json: &Path) -> Result<Vec<HashedCustodyItemVerdict>> {
+fn parse_bool_vec_strict(arr: &[serde_json::Value], field: &str, key: i64) -> Result<Vec<bool>> {
+    ensure!(
+        !arr.is_empty(),
+        "empty `{field}` instruction vector in reduced IFEval row key={key}"
+    );
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let b = v.as_bool().ok_or_else(|| {
+            anyhow::anyhow!("non-boolean element {v:?} in `{field}` of reduced IFEval row key={key}")
+        })?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn parse_and_hash_ifeval_reduced(
+    score_json: &Path,
+) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
     let raw: serde_json::Value = serde_json::from_slice(&fs::read(score_json)?)?;
     let rows = raw
         .get("rows")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| anyhow::anyhow!("missing `rows` array in {}", score_json.display()))?;
     let mut verdicts = Vec::with_capacity(rows.len());
+    let mut prompt_strict_passed = 0usize;
+    let mut inst_strict_passed = 0usize;
+    let mut inst_strict_total = 0usize;
+    let mut prompt_loose_passed = 0usize;
+    let mut inst_loose_passed = 0usize;
+    let mut inst_loose_total = 0usize;
+    let mut all_have_loose = !rows.is_empty();
+    let mut truncated_count = 0usize;
+
     for row in rows {
         let key = row
             .get("key")
             .and_then(serde_json::Value::as_i64)
             .ok_or_else(|| anyhow::anyhow!("missing integer `key` in reduced IFEval row"))?;
-        let strict_all = row
+        let strict_arr = row
             .get("strict")
             .and_then(serde_json::Value::as_array)
-            .is_some_and(|arr| !arr.is_empty() && arr.iter().all(|v| v.as_bool() == Some(true)));
+            .ok_or_else(|| {
+                anyhow::anyhow!("missing `strict` array in reduced IFEval row key={key}")
+            })?;
+        let strict_vec = parse_bool_vec_strict(strict_arr, "strict", key)?;
+        let strict_all = strict_vec.iter().all(|&b| b);
+        prompt_strict_passed += usize::from(strict_all);
+        inst_strict_total += strict_vec.len();
+        inst_strict_passed += strict_vec.iter().filter(|&&b| b).count();
+
+        if let Some(loose_arr) = row.get("loose").and_then(serde_json::Value::as_array) {
+            let loose_vec = parse_bool_vec_strict(loose_arr, "loose", key)?;
+            prompt_loose_passed += usize::from(loose_vec.iter().all(|&b| b));
+            inst_loose_total += loose_vec.len();
+            inst_loose_passed += loose_vec.iter().filter(|&&b| b).count();
+        } else {
+            all_have_loose = false;
+        }
+
         let resp_sha = row
             .get("resp_sha256")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("missing `resp_sha256` in reduced IFEval row"))?;
+            .ok_or_else(|| anyhow::anyhow!("missing `resp_sha256` in reduced IFEval row key={key}"))?;
         let finish_kind = normalize_ifeval_finish_kind(row.get("finish"))?;
-        let ntok = row
+        let raw_ntok = row
             .get("ntok")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as usize;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing or non-integer `ntok` in reduced IFEval row key={key} in {}",
+                    score_json.display()
+                )
+            })?;
+        let ntok = raw_ntok as usize;
+        ensure!(
+            !(finish_kind == "length" && ntok == 0),
+            "inconsistent IFEval reduced row key={key}: `finish` is \"length\" with `ntok == 0`"
+        );
+        truncated_count += usize::from(finish_kind != "stop");
+
         verdicts.push(HashedCustodyItemVerdict {
             item_id_sha256: sha256_hex_str(&format!("ifeval:{key}")),
             stratum: "strict_prompt".to_string(),
@@ -283,7 +389,37 @@ fn parse_and_hash_ifeval_reduced(score_json: &Path) -> Result<Vec<HashedCustodyI
             emitted_tokens: ntok,
         });
     }
-    Ok(verdicts)
+
+    let mut extra_strata = BTreeMap::new();
+    if !verdicts.is_empty() {
+        let n = verdicts.len() as f64;
+        extra_strata.insert(
+            "ifeval_archive_prompt_strict_pct".to_string(),
+            100.0 * (prompt_strict_passed as f64) / n,
+        );
+        if inst_strict_total > 0 {
+            extra_strata.insert(
+                "ifeval_archive_inst_strict_pct".to_string(),
+                100.0 * (inst_strict_passed as f64) / (inst_strict_total as f64),
+            );
+        }
+        if all_have_loose && inst_loose_total > 0 {
+            extra_strata.insert(
+                "ifeval_archive_prompt_loose_pct".to_string(),
+                100.0 * (prompt_loose_passed as f64) / n,
+            );
+            extra_strata.insert(
+                "ifeval_archive_inst_loose_pct".to_string(),
+                100.0 * (inst_loose_passed as f64) / (inst_loose_total as f64),
+            );
+        }
+        extra_strata.insert(
+            "ifeval_truncation_pct".to_string(),
+            100.0 * (truncated_count as f64) / n,
+        );
+    }
+
+    Ok((verdicts, extra_strata))
 }
 
 #[cfg(test)]
@@ -381,6 +517,9 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
         .expect("IfEvalOdd299 custody eval must succeed");
 
         assert_eq!(rep.observed_item_count, 299);
+        assert!(
+            (rep.strata_scores_pct["ifeval_truncation_pct"] - (100.0 * 100.0 / 299.0)).abs() < 1e-9
+        );
         let verdicts: Vec<HashedCustodyItemVerdict> =
             serde_json::from_slice(&fs::read(&saved_verdicts_path).unwrap()).unwrap();
         assert_eq!(verdicts.len(), 299);
@@ -389,7 +528,7 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
         assert_eq!(len_count, 100);
         assert_eq!(stop_count, 199);
 
-        // Boolean `finish` must fail closed instead of `.as_bool().unwrap_or(true)`.
+        // Boolean `finish` or `finish == "length"` with missing/zero `ntok` (C2 witness) must fail closed!
         let bad_score = tmp.path().join("bad_bool_finish.json");
         fs::write(
             &bad_score,
@@ -397,5 +536,56 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
         )
         .unwrap();
         assert!(parse_and_hash_ifeval_reduced(&bad_score).is_err());
+
+        let missing_ntok = tmp.path().join("missing_ntok.json");
+        let sha64 = "a".repeat(64);
+        fs::write(
+            &missing_ntok,
+            format!(r#"{{"rows":[{{"key":1001,"strict":[true],"finish":"length","resp_sha256":"{sha64}"}}]}}"#),
+        )
+        .unwrap();
+        assert!(parse_and_hash_ifeval_reduced(&missing_ntok).is_err());
+
+        // A8 witnesses: `-Base` / template-less checkpoint rejected; non-`<think>` ChatML omits `<think>` suffix; Qwen3 Chat includes it.
+        let doc = serde_json::json!({
+            "system": "sys",
+            "history": [{"role": "user", "content": "u0"}, {"role": "assistant", "content": "a0"}],
+            "prompt": "final q"
+        });
+        let base_ckpt = tmp.path().join("Qwen3-0.6B-Base");
+        fs::create_dir_all(&base_ckpt).unwrap();
+        assert!(format_qwen3_chatml_ifeval_doc_for_checkpoint(&doc, &base_ckpt, None).is_err());
+
+        let no_tmpl_ckpt = tmp.path().join("qwen_notmpl");
+        fs::create_dir_all(&no_tmpl_ckpt).unwrap();
+        fs::write(
+            no_tmpl_ckpt.join("tokenizer_config.json"),
+            r#"{"tokenizer_class":"Qwen2Tokenizer"}"#,
+        )
+        .unwrap();
+        assert!(format_qwen3_chatml_ifeval_doc_for_checkpoint(&doc, &no_tmpl_ckpt, None).is_err());
+
+        let plain_chat_ckpt = tmp.path().join("qwen_chat_nothink");
+        fs::create_dir_all(&plain_chat_ckpt).unwrap();
+        fs::write(
+            plain_chat_ckpt.join("tokenizer_config.json"),
+            r#"{"chat_template":"{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"}"#,
+        )
+        .unwrap();
+        let plain_rendered =
+            format_qwen3_chatml_ifeval_doc_for_checkpoint(&doc, &plain_chat_ckpt, None).unwrap();
+        assert!(plain_rendered.ends_with("<|im_start|>assistant\n"));
+        assert!(!plain_rendered.contains("<think>"));
+
+        let qwen3_chat_ckpt = tmp.path().join("qwen3_chat");
+        fs::create_dir_all(&qwen3_chat_ckpt).unwrap();
+        fs::write(
+            qwen3_chat_ckpt.join("tokenizer_config.json"),
+            r#"{"chat_template":"<|im_start|>assistant\n<think>\n\n</think>\n\n"}"#,
+        )
+        .unwrap();
+        let qwen3_rendered =
+            format_qwen3_chatml_ifeval_doc_for_checkpoint(&doc, &qwen3_chat_ckpt, None).unwrap();
+        assert!(qwen3_rendered.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
     }
 }

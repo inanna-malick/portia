@@ -534,21 +534,44 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             else resolve_fallback_bank_key(dst_role_bank, getattr(self, "cartridges", {}))
         )
 
+        carts = getattr(self, "cartridges", {})
         reprefill_flat_ids: list[int] | None = None
+        reprefill_flat_banks: list[str] | None = None
+        reprefill_pairs: list[tuple[str, int]] = []
         if reprefill_spans:
-            reprefill_flat_ids = [
-                int(tid)
-                for sp in reprefill_spans
-                for tid in (
-                    (sp.get("token_ids") if isinstance(sp, dict) else getattr(sp, "token_ids", ()))
-                    or ()
-                )
-            ]
+            reprefill_flat_ids = []
+            reprefill_flat_banks = []
+            for sp in reprefill_spans:
+                raw_b = sp.get("bank") if isinstance(sp, dict) else getattr(sp, "bank", None)
+                raw_tids = sp.get("token_ids") if isinstance(sp, dict) else getattr(sp, "token_ids", ())
+                if raw_b is None or not str(raw_b).strip():
+                    eff_b = resolved_dst
+                else:
+                    norm_b = normalize_bank_key(raw_b)
+                    eff_b = (
+                        resolved_dst
+                        if norm_b.startswith("ExoRole:")
+                        else resolve_fallback_bank_key(norm_b, carts)
+                    )
+                for tid in raw_tids or ():
+                    tid_i = int(tid)
+                    reprefill_flat_ids.append(tid_i)
+                    reprefill_flat_banks.append(eff_b)
+                    reprefill_pairs.append((eff_b, tid_i))
 
         same_effective_weights = dst_role_bank is None or resolved_dst == resolved_src
+        expected_last_bank = reprefill_flat_banks[-1] if reprefill_flat_banks else resolved_dst
         can_fast_clone = same_effective_weights and (
             not reprefill_spans
-            or (src is not None and reprefill_flat_ids == src.session_token_ids)
+            or (
+                src is not None
+                and src.past_key_values is not None
+                and src.last_logits is not None
+                and getattr(src, "mux_spec_sha256", None) is None
+                and reprefill_flat_ids == src.session_token_ids
+                and reprefill_flat_banks == list(getattr(src, "session_token_banks", ()))
+                and getattr(src, "last_logits_bank", resolved_src) == expected_last_bank
+            )
         )
 
         if can_fast_clone:
@@ -626,15 +649,8 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
 
         # Cross-role switch or explicit `reprefill_spans` rebuild staged atomically BEFORE touching `slots[dst_id]`:
         pairs: list[tuple[str, int]] = []
-        carts = getattr(self, "cartridges", {})
         if reprefill_spans:
-            for sp in reprefill_spans:
-                raw_b = sp.get("bank", "Base") if isinstance(sp, dict) else getattr(sp, "bank", "Base")
-                raw_tids = sp.get("token_ids") if isinstance(sp, dict) else getattr(sp, "token_ids", ())
-                norm_b = normalize_bank_key(raw_b)
-                eff_b = resolved_dst if norm_b.startswith("ExoRole:") else resolve_fallback_bank_key(norm_b, carts)
-                for tid in raw_tids or ():
-                    pairs.append((eff_b, int(tid)))
+            pairs = list(reprefill_pairs)
         elif src is not None and src.session_token_ids:
             old_len = len(src.session_token_ids)
             old_banks = (
@@ -1217,6 +1233,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             )
         )
         has_recorded_banks = len(getattr(slot, "session_token_banks", ())) == kv_len
+        target_bank = resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}))
         try:
             if (
                 pkv is None
@@ -1224,11 +1241,11 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 and before_final_token_fn is None
                 and effective_logits_bank is None
             ):
-                prev_banks = list(slot.session_token_banks)
+                replay_banks = list(slot.session_token_banks[:-1]) + [target_bank]
                 coalesced_all = self._coalesce_bank_token_runs(
                     list(slot.session_token_ids),
-                    prev_banks,
-                    default_bank="Base",
+                    replay_banks,
+                    default_bank=target_bank,
                 )
                 self._write_model_rope_deltas(None)
                 pkv_full, last_logits = self._replay_coalesced_bank_runs(coalesced_all)
@@ -1237,9 +1254,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 slot.last_logits_bank = self.active_bank
                 slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
                 slot.rope_deltas = self._read_model_rope_deltas()
-                target_bank = resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}))
-                if self.active_bank != target_bank:
-                    self._mount_bank(bank)
+                slot.session_token_banks[-1] = self.active_bank
                 return
 
             if kv_len == 1:
@@ -1301,8 +1316,12 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         _, active_id = self._ensure_kv_slot_table()
         slot = self._current_slot()
         self._assert_slot_not_poisoned(slot, active_id)
-        if slot.last_logits is None and slot.session_token_ids:
-            self.refresh_slot_last_logits(bank)
+        resolved_bank = resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}))
+        if (
+            slot.last_logits is None
+            or getattr(slot, "last_logits_bank", "Base") != resolved_bank
+        ) and slot.session_token_ids:
+            self.refresh_slot_last_logits(resolved_bank)
         if slot.last_logits is None:
             raise RuntimeError("sample_token called before any prefill")
         bank_key = normalize_bank_key(bank)

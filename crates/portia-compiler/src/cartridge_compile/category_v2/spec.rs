@@ -3,7 +3,7 @@
 
 use crate::cartridge_compile::MountTarget;
 use crate::concolic::label_permuted::TwinFamilyFitGroup;
-use crate::discovery::sibling_cov::SiblingPairObservation;
+use crate::discovery::sibling_cov::{SiblingObservationSplit, SiblingPairObservation};
 use crate::error::V2CompilerError;
 use crate::ir::lowered_plan::{
     bind_and_verify_activation_sidecar, CircuitDomainSpec, CircuitPlacementKind,
@@ -17,6 +17,7 @@ use crate::wire::{WireCartridgeManifestJson, WireVocabChannelPatchJson};
 use anyhow::{bail, Context, Result};
 use portia_core::{MountPolicy, RmsNormWeightConvention};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +56,10 @@ pub struct CategoryCompileBundleOutput {
     pub slot_ablation_out_jsons: Vec<PathBuf>,
     pub bisimulation_holds: bool,
     pub exact_bf16_zero_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_neg_max_gate_bf16: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_neg_exact_zero_fraction: Option<f64>,
     #[serde(skip)]
     pub manifest: WireCartridgeManifestJson,
 }
@@ -94,6 +99,12 @@ pub struct CategorySlotObligationSpec {
     pub negative_activations: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_activations: Vec<Vec<f64>>,
+    #[serde(
+        default,
+        alias = "dev_guard_negative_activations",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub guard_negative_activations: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paired_lookalike_activations: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -129,6 +140,7 @@ impl Default for CategorySlotObligationSpec {
             positive_activations: Vec::new(),
             negative_activations: Vec::new(),
             background_activations: Vec::new(),
+            guard_negative_activations: Vec::new(),
             paired_lookalike_activations: Vec::new(),
             target_readout_vector: Vec::new(),
             promote_unembed: None,
@@ -191,6 +203,12 @@ pub struct CategoryV2CompileInputSpec {
     pub background_activations: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guard_activations: Vec<Vec<f64>>,
+    #[serde(
+        default,
+        alias = "dev_guard_negative_activations",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub guard_negative_activations: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sibling_pairs: Vec<SiblingPairObservation>,
     #[serde(default = "default_sibling_gamma")]
@@ -403,6 +421,7 @@ pub(super) fn bind_sidecar_if_present(
         || !spec.negative_activations.is_empty()
         || !spec.background_activations.is_empty()
         || !spec.guard_activations.is_empty()
+        || !spec.guard_negative_activations.is_empty()
     {
         bail!("mixed inline activations and `activations_safetensors` sidecar are forbidden (R2-23)");
     }
@@ -425,6 +444,120 @@ pub(super) fn bind_sidecar_if_present(
             .or_else(|| pb.map(|b| b.logical_capture_sha256.as_str())),
     )?;
     Ok((Some(r), Some(m)))
+}
+
+#[inline]
+fn canonical_zero_f64(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+fn hash_inline_matrix_canonical(
+    hasher: &mut Sha256,
+    context: &'static str,
+    label: &str,
+    rows: &[Vec<f64>],
+) -> Result<(), V2CompilerError> {
+    hasher.update((label.len() as u64).to_le_bytes());
+    hasher.update(label.as_bytes());
+    hasher.update((rows.len() as u64).to_le_bytes());
+    let expected_cols = rows.first().map_or(0, Vec::len);
+    for row in rows {
+        if row.len() != expected_cols {
+            return Err(V2CompilerError::DimensionMismatch {
+                context,
+                expected: expected_cols,
+                actual: row.len(),
+            });
+        }
+        hasher.update((row.len() as u64).to_le_bytes());
+        for &v in row {
+            if !v.is_finite() {
+                return Err(V2CompilerError::NonFiniteValue { context });
+            }
+            hasher.update(canonical_zero_f64(v).to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Fold any inline obligation-level activation overrides (or `use_strict_pre_divergence_cursors`
+/// fit rows overriding a bound `.safetensors` sidecar) into `sc_rcpt.logical_capture_sha256` so
+/// changing any actual fit state vector deterministically changes `manifest.header.capture_sha256`.
+pub(super) fn fold_obligation_inline_fit_vectors_into_sidecar_receipt(
+    sc_rcpt: &mut Option<SidecarBindingReceipt>,
+    obligations: &[CategorySlotObligationSpec],
+    use_strict_pre_divergence_cursors: bool,
+    sibling_pairs: &[SiblingPairObservation],
+) -> Result<()> {
+    const CTX: &str = "fold_obligation_inline_fit_vectors_into_sidecar_receipt";
+    let Some(ref mut rcpt) = sc_rcpt else {
+        return Ok(());
+    };
+    let has_inline_ob = obligations.iter().any(|o| {
+        !o.pos0_activations.is_empty()
+            || !o.positive_activations.is_empty()
+            || !o.negative_activations.is_empty()
+            || !o.background_activations.is_empty()
+            || !o.guard_negative_activations.is_empty()
+            || !o.paired_lookalike_activations.is_empty()
+    });
+    let has_strict_pre_div = use_strict_pre_divergence_cursors
+        && sibling_pairs
+            .iter()
+            .any(|p| p.split == SiblingObservationSplit::CalibrationFit);
+    if !has_inline_ob && !has_strict_pre_div {
+        return Ok(());
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"portia_sidecar_plus_inline_fit_v1\0");
+    hasher.update((rcpt.logical_capture_sha256.len() as u64).to_le_bytes());
+    hasher.update(rcpt.logical_capture_sha256.as_bytes());
+    hasher.update((obligations.len() as u64).to_le_bytes());
+    for ob in obligations {
+        hasher.update((ob.obligation_id.len() as u64).to_le_bytes());
+        hasher.update(ob.obligation_id.as_bytes());
+        hasher.update((ob.layer_idx as u64).to_le_bytes());
+        for (label, rows) in [
+            ("pos0_activations", &ob.pos0_activations),
+            ("positive_activations", &ob.positive_activations),
+            ("negative_activations", &ob.negative_activations),
+            ("background_activations", &ob.background_activations),
+            ("guard_negative_activations", &ob.guard_negative_activations),
+            (
+                "paired_lookalike_activations",
+                &ob.paired_lookalike_activations,
+            ),
+        ] {
+            hash_inline_matrix_canonical(&mut hasher, CTX, label, rows)?;
+        }
+    }
+    hasher.update([u8::from(has_strict_pre_div)]);
+    if has_strict_pre_div {
+        let fit_pairs: Vec<&SiblingPairObservation> = sibling_pairs
+            .iter()
+            .filter(|p| p.split == SiblingObservationSplit::CalibrationFit)
+            .collect();
+        hasher.update((fit_pairs.len() as u64).to_le_bytes());
+        for sp in fit_pairs {
+            hasher.update((sp.pair_id.len() as u64).to_le_bytes());
+            hasher.update(sp.pair_id.as_bytes());
+            hasher.update((sp.layer_idx.map_or(u64::MAX, |l| l as u64)).to_le_bytes());
+            for (tag, row_opt) in [
+                ("pre_div_pos", &sp.pre_divergence_pos_row),
+                ("pre_div_neg", &sp.pre_divergence_neg_row),
+            ] {
+                let slice: Vec<Vec<f64>> = row_opt.iter().cloned().collect();
+                hash_inline_matrix_canonical(&mut hasher, CTX, tag, &slice)?;
+            }
+        }
+    }
+    rcpt.logical_capture_sha256 = format!("{:x}", hasher.finalize());
+    Ok(())
 }
 
 pub(super) fn resolve_filtered_obligations(
@@ -479,6 +612,39 @@ pub(super) struct HydratedTopLevelGeometry {
     pub top_bg: Vec<Vec<f64>>,
     pub top_pos0: Vec<Vec<f64>>,
     pub base_guard_rows: Vec<Vec<f64>>,
+    pub base_guard_neg_rows: Vec<Vec<f64>>,
+}
+
+fn is_canonical_dense_qwen3_family(raw: &str) -> bool {
+    if let Ok(fam) = portia_core::ModelFamily::parse_flexible(raw) {
+        if fam.is_qwen3() {
+            return true;
+        }
+        if fam.is_qwen3_5() || fam.is_inkling() {
+            return false;
+        }
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    lower == "qwen3"
+        || lower.starts_with("qwen/qwen3-")
+        || lower.starts_with("qwen3-")
+        || lower.contains("models--qwen--qwen3-")
+}
+
+fn is_canonical_qwen3_5_family(raw: &str) -> bool {
+    if let Ok(fam) = portia_core::ModelFamily::parse_flexible(raw) {
+        if fam.is_qwen3_5() {
+            return true;
+        }
+        if fam.is_qwen3() || fam.is_inkling() {
+            return false;
+        }
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    lower == "qwen3.5"
+        || lower.starts_with("qwen/qwen3.5-")
+        || lower.starts_with("qwen3.5-")
+        || lower.contains("models--qwen--qwen3.5-")
 }
 
 pub(super) fn hydrate_top_level_geometry(
@@ -513,6 +679,14 @@ pub(super) fn hydrate_top_level_geometry(
         sc_mats,
         &spec.guard_activations,
         &["guard_activations".into()],
+    );
+    let base_guard_neg_rows = lookup_rows(
+        sc_mats,
+        &spec.guard_negative_activations,
+        &[
+            "guard_negative_activations".into(),
+            "dev_guard_negative_activations".into(),
+        ],
     );
     let prot_rows = lookup_rows(
         sc_mats,
@@ -588,19 +762,46 @@ pub(super) fn hydrate_top_level_geometry(
             );
         }
     }
+    if let Some(fam) = model_family {
+        if is_canonical_dense_qwen3_family(fam) {
+            if spec.rmsnorm_convention == Some(RmsNormWeightConvention::OnePlusOffset) {
+                bail!(
+                    "rmsnorm_convention (OnePlusOffset) contradicts canonical dense Qwen3 model_family {fam:?} (requires DirectWeight)"
+                );
+            }
+            if let Some(topo) = plan.topology.as_ref() {
+                if topo.rmsnorm_convention != RmsNormWeightConvention::DirectWeight {
+                    bail!(
+                        "topology rmsnorm_convention ({:?}) contradicts canonical dense Qwen3 model_family {fam:?}",
+                        topo.rmsnorm_convention
+                    );
+                }
+            }
+        } else if is_canonical_qwen3_5_family(fam) {
+            if spec.rmsnorm_convention == Some(RmsNormWeightConvention::DirectWeight) {
+                bail!(
+                    "rmsnorm_convention (DirectWeight) contradicts canonical Qwen3.5 model_family {fam:?} (requires OnePlusOffset)"
+                );
+            }
+            if let Some(topo) = plan.topology.as_ref() {
+                if topo.rmsnorm_convention != RmsNormWeightConvention::OnePlusOffset {
+                    bail!(
+                        "topology rmsnorm_convention ({:?}) contradicts canonical Qwen3.5 model_family {fam:?}",
+                        topo.rmsnorm_convention
+                    );
+                }
+            }
+        }
+    }
     let convention = spec
         .rmsnorm_convention
         .or_else(|| plan.topology.as_ref().map(|t| t.rmsnorm_convention))
         .unwrap_or_else(|| {
-            model_family
-                .and_then(|f| portia_core::ModelFamily::parse_flexible(f).ok())
-                .map_or(RmsNormWeightConvention::OnePlusOffset, |mf| {
-                    if mf.is_qwen3() {
-                        RmsNormWeightConvention::DirectWeight
-                    } else {
-                        RmsNormWeightConvention::OnePlusOffset
-                    }
-                })
+            if model_family.is_some_and(is_canonical_dense_qwen3_family) {
+                RmsNormWeightConvention::DirectWeight
+            } else {
+                RmsNormWeightConvention::OnePlusOffset
+            }
         });
     if raw_norm.is_empty() && !allow_synthetic {
         bail!("production category_v2 compile requires `norm_weight` unless allow_synthetic_fixture_targets=true");
@@ -629,5 +830,6 @@ pub(super) fn hydrate_top_level_geometry(
         top_bg,
         top_pos0,
         base_guard_rows,
+        base_guard_neg_rows,
     })
 }

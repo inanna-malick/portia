@@ -262,17 +262,78 @@ def _iter_object_slot_names(cls: type) -> list[str]:
     return names
 
 
-def _clone_cache_value(val: Any, memo: dict[int, Any]) -> Any:
+_CACHE_TENSOR_ATTRS: tuple[str, ...] = (
+    "key_cache",
+    "value_cache",
+    "k_cache",
+    "v_cache",
+    "conv_states",
+    "recurrent_states",
+)
+
+
+def _is_cache_like_object(val: Any, _seen: set[int] | None = None) -> bool:
+    if val is None or isinstance(val, (bool, int, float, complex, str, bytes, type)):
+        return False
+    seen = _seen if _seen is not None else set()
+    vid = id(val)
+    if vid in seen:
+        return False
+    seen.add(vid)
+    for base in type(val).__mro__:
+        bname = base.__name__
+        if not bname.endswith("Config") and "cache" in bname.lower():
+            return True
+    if any(hasattr(val, attr) for attr in _CACHE_TENSOR_ATTRS):
+        return True
+    if (
+        hasattr(val, "keys")
+        and hasattr(val, "values")
+        and not callable(getattr(val, "keys", None))
+        and not callable(getattr(val, "values", None))
+    ):
+        return True
+    layers_attr = getattr(val, "layers", None)
+    if layers_attr is not None and not isinstance(layers_attr, (str, bytes, dict)):
+        try:
+            if any(_is_cache_like_object(item, seen) for item in layers_attr):
+                return True
+        except TypeError:
+            pass
+    sub_mods = getattr(val, "_modules", None)
+    if isinstance(sub_mods, dict):
+        if any(sub is not None and _is_cache_like_object(sub, seen) for sub in sub_mods.values()):
+            return True
+    return False
+
+
+def _clone_cache_value(val: Any, memo: dict[int, Any], *, is_root: bool = False) -> Any:
     if val is None or isinstance(val, (bool, int, float, complex, str, bytes, type)):
         return val
     mod_cls_name = type(val).__name__
-    if mod_cls_name.endswith("Config") or callable(getattr(val, "parameters", None)):
+    if mod_cls_name.endswith("Config"):
         return val
-    if callable(getattr(val, "detach", None)) and callable(getattr(val, "clone", None)):
-        return val.detach().clone()
     obj_id = id(val)
     if obj_id in memo:
         return memo[obj_id]
+    if callable(getattr(val, "detach", None)) and callable(getattr(val, "clone", None)):
+        cloned_t = val.detach().clone()
+        if mod_cls_name == "Parameter" and callable(type(val)):
+            try:
+                cloned_t = type(val)(cloned_t, requires_grad=bool(getattr(val, "requires_grad", False)))
+            except Exception:
+                pass
+        memo[obj_id] = cloned_t
+        return cloned_t
+    if callable(getattr(val, "parameters", None)):
+        if not is_root and not _is_cache_like_object(val):
+            has_params = False
+            try:
+                has_params = next(iter(val.parameters()), None) is not None
+            except Exception:
+                has_params = True
+            if has_params and not bool(getattr(val, "_buffers", None)):
+                return val
     if isinstance(val, list):
         out_list: list[Any] = []
         memo[obj_id] = out_list
@@ -341,7 +402,7 @@ def _clone_past_key_values(pkv: Any) -> Any:
     """Deep-clone `past_key_values` (`Cache` or tuples) with zero shared tensor storage."""
     if pkv is None:
         return None
-    return _clone_cache_value(pkv, {})
+    return _clone_cache_value(pkv, {}, is_root=True)
 
 
 def _canonicalize_mode_token(raw_mode: str, prefix: str = "ModePayload") -> str | None:

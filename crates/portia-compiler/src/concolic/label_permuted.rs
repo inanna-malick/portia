@@ -103,6 +103,32 @@ pub fn build_stratified_label_permuted_fit_split(
                 actual: g.lookalike_arm_states.hidden_dim(),
             });
         }
+        if g.target_arm_states.nrows() == 0 || g.lookalike_arm_states.nrows() == 0 {
+            return Err(V2CompilerError::EmptyMatrix {
+                context: CTX,
+                nrows: g
+                    .target_arm_states
+                    .nrows()
+                    .min(g.lookalike_arm_states.nrows()),
+                ncols: hidden_dim,
+            });
+        }
+        for (mat, m_ctx) in [
+            (
+                &g.target_arm_states,
+                "build_stratified_label_permuted_fit_split(target_arm_states)",
+            ),
+            (
+                &g.lookalike_arm_states,
+                "build_stratified_label_permuted_fit_split(lookalike_arm_states)",
+            ),
+        ] {
+            for r in 0..mat.nrows() {
+                if mat.row(r).iter().any(|v| !v.is_finite()) {
+                    return Err(V2CompilerError::NonFiniteValue { context: m_ctx });
+                }
+            }
+        }
         strata.entry(g.stratum_key.as_str()).or_default().push(g);
     }
 

@@ -58,9 +58,12 @@ pub struct CustodyPreflightReceipt {
 }
 
 #[derive(Clone)]
-struct PreflightArmRegistration {
-    checkpoint_dir: PathBuf,
-    custody_root: PathBuf,
+pub(crate) struct PreflightArmRegistration {
+    pub(crate) wsm_repo_dir: PathBuf,
+    pub(crate) wsm_scripts_sha256: String,
+    pub(crate) checkpoint_dir: PathBuf,
+    pub(crate) custody_root: PathBuf,
+    pub(crate) arm_slug: String,
 }
 
 fn preflight_checkpoint_registry() -> &'static Mutex<BTreeMap<PathBuf, PreflightArmRegistration>> {
@@ -68,36 +71,44 @@ fn preflight_checkpoint_registry() -> &'static Mutex<BTreeMap<PathBuf, Preflight
     REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-pub(crate) fn lookup_preflight_checkpoint_dir(isolated_arm_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn lookup_preflight_registration(
+    isolated_arm_dir: &Path,
+) -> Option<PreflightArmRegistration> {
     let guard = preflight_checkpoint_registry().lock().ok()?;
-    guard
-        .get(isolated_arm_dir)
-        .map(|r| r.checkpoint_dir.clone())
-        .or_else(|| {
-            let canon = fs::canonicalize(isolated_arm_dir).ok()?;
-            guard.get(&canon).map(|r| r.checkpoint_dir.clone())
-        })
+    guard.get(isolated_arm_dir).cloned().or_else(|| {
+        let canon = fs::canonicalize(isolated_arm_dir).ok()?;
+        guard.get(&canon).cloned()
+    })
+}
+
+pub(crate) fn lookup_preflight_checkpoint_dir(isolated_arm_dir: &Path) -> Option<PathBuf> {
+    lookup_preflight_registration(isolated_arm_dir).map(|r| r.checkpoint_dir)
 }
 
 pub(crate) fn lookup_preflight_custody_root(isolated_arm_dir: &Path) -> Option<PathBuf> {
-    let guard = preflight_checkpoint_registry().lock().ok()?;
-    guard
-        .get(isolated_arm_dir)
-        .map(|r| r.custody_root.clone())
-        .or_else(|| {
-            let canon = fs::canonicalize(isolated_arm_dir).ok()?;
-            guard.get(&canon).map(|r| r.custody_root.clone())
-        })
+    lookup_preflight_registration(isolated_arm_dir).map(|r| r.custody_root)
 }
 
-fn record_preflight_arm_paths(isolated_arm_dir: &Path, checkpoint_dir: &Path, custody_root: &Path) {
+fn record_preflight_arm_paths(
+    isolated_arm_dir: &Path,
+    wsm_repo_dir: &Path,
+    wsm_scripts_sha256: String,
+    checkpoint_dir: &Path,
+    custody_root: &Path,
+    arm_slug: &str,
+) {
+    let resolved_wsm =
+        fs::canonicalize(wsm_repo_dir).unwrap_or_else(|_| wsm_repo_dir.to_path_buf());
     let resolved_ckpt =
         fs::canonicalize(checkpoint_dir).unwrap_or_else(|_| checkpoint_dir.to_path_buf());
     let resolved_custody =
         fs::canonicalize(custody_root).unwrap_or_else(|_| custody_root.to_path_buf());
     let reg = PreflightArmRegistration {
+        wsm_repo_dir: resolved_wsm,
+        wsm_scripts_sha256,
         checkpoint_dir: resolved_ckpt,
         custody_root: resolved_custody,
+        arm_slug: arm_slug.to_string(),
     };
     if let Ok(mut guard) = preflight_checkpoint_registry().lock() {
         guard.insert(isolated_arm_dir.to_path_buf(), reg.clone());
@@ -409,6 +420,63 @@ fn hash_file_stream_sha256(path: &Path) -> Result<(u64, [u8; 32])> {
     Ok((total, hasher.finalize().into()))
 }
 
+pub(crate) fn compute_wsm_runner_scripts_sha256(wsm_repo_dir: &Path) -> Result<String> {
+    let mut scripts: Vec<(String, PathBuf)> = Vec::new();
+    for subdir in [
+        "scripts",
+        "micromachines",
+        "topic_fence",
+        "bbh_generic",
+        "ifeval",
+    ] {
+        let dir = wsm_repo_dir.join(subdir);
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&dir).follow_links(false) {
+            let entry = entry.with_context(|| format!("failed scanning {}", dir.display()))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let ext = entry.path().extension().and_then(|e| e.to_str());
+            if matches!(ext, Some("py" | "sh")) {
+                let rel = entry
+                    .path()
+                    .strip_prefix(wsm_repo_dir)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                scripts.push((rel, entry.into_path()));
+            }
+        }
+    }
+    scripts.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    hasher.update(b"portia-wsm-runner-scripts-v1\0");
+    for (rel, path) in &scripts {
+        let (byte_len, digest) = hash_file_stream_sha256(path)?;
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(byte_len.to_le_bytes());
+        hasher.update(digest);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn resolve_authorized_hf_blob_root(canon_ckpt: &Path) -> Option<PathBuf> {
+    let snapshots_dir = canon_ckpt.parent()?;
+    if snapshots_dir.file_name().and_then(|s| s.to_str()) != Some("snapshots") {
+        return None;
+    }
+    let hf_repo_dir = snapshots_dir.parent()?;
+    let blobs_dir = hf_repo_dir.join("blobs");
+    if blobs_dir.is_dir() {
+        fs::canonicalize(&blobs_dir).ok()
+    } else {
+        None
+    }
+}
+
 fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
     let ckpt_meta = fs::metadata(checkpoint_dir).with_context(|| {
         format!(
@@ -421,6 +489,14 @@ fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
         "checkpoint_dir is not a directory: {}",
         checkpoint_dir.display()
     );
+    let canon_ckpt = fs::canonicalize(checkpoint_dir).with_context(|| {
+        format!(
+            "failed canonicalizing checkpoint_dir {}",
+            checkpoint_dir.display()
+        )
+    })?;
+    let trusted_hf_blobs = resolve_authorized_hf_blob_root(&canon_ckpt);
+
     let receipt_path = checkpoint_dir.join("portia_export_receipt.json");
     if receipt_path.is_file() {
         let raw = fs::read(&receipt_path)
@@ -456,14 +532,39 @@ fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
                 entry.path().display()
             )
         })?;
+        if entry.path() != checkpoint_dir && entry.path_is_symlink() && entry_meta.is_dir() {
+            bail!(
+                "checkpoint containment violation: symlinked directory {} is forbidden inside {}",
+                entry.path().display(),
+                checkpoint_dir.display()
+            );
+        }
         if entry_meta.is_file() {
+            let canon_target = fs::canonicalize(entry.path()).with_context(|| {
+                format!(
+                    "failed canonicalizing checkpoint entry {}",
+                    entry.path().display()
+                )
+            })?;
+            let in_ckpt = canon_target.starts_with(&canon_ckpt);
+            let in_hf_blobs = trusted_hf_blobs
+                .as_ref()
+                .is_some_and(|blobs| canon_target.starts_with(blobs));
+            let in_nix_store = canon_target.starts_with(Path::new("/nix/store"));
+            ensure!(
+                in_ckpt || in_hf_blobs || in_nix_store,
+                "checkpoint containment violation: {} resolves to unauthorized path {} outside {}",
+                entry.path().display(),
+                canon_target.display(),
+                canon_ckpt.display()
+            );
             let rel = entry
                 .path()
                 .strip_prefix(checkpoint_dir)
                 .unwrap_or(entry.path())
                 .to_string_lossy()
                 .replace('\\', "/");
-            rel_files.push((rel, entry.into_path()));
+            rel_files.push((rel, canon_target));
         }
     }
     rel_files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -474,7 +575,10 @@ fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<String> {
         checkpoint_dir.display()
     );
     for (rel, full_path) in &rel_files {
-        if full_path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+        let is_safetensors = Path::new(rel).extension().and_then(|s| s.to_str())
+            == Some("safetensors")
+            || full_path.extension().and_then(|s| s.to_str()) == Some("safetensors");
+        if is_safetensors {
             let mut sf = fs::File::open(full_path)
                 .with_context(|| format!("opening safetensors shard {}", full_path.display()))?;
             let file_len = sf.metadata()?.len();
@@ -650,58 +754,109 @@ fn allocate_sealed_arm_dir(
     validate_safe_slug("campaign_id", campaign_id)?;
     validate_safe_slug("arm_slug", arm_slug)?;
 
-    let suite_dir = custody_root
-        .join("runs")
-        .join(campaign_id)
-        .join(suite_slug(suite));
-
-    if suite_dir.exists() {
+    if custody_root.symlink_metadata().is_ok() {
         ensure!(
-            suite_dir.is_dir(),
-            "suite_dir exists and is not a directory: {}",
-            suite_dir.display()
+            custody_root.is_dir(),
+            "custody_root exists and is not a directory: {}",
+            custody_root.display()
         );
-        for forbidden in [
-            suite_dir.join(arm_slug),
-            suite_dir.join(format!("{arm_slug}.partial")),
-            suite_dir.join(format!("{arm_slug}.json")),
-            suite_dir.join(format!("{arm_slug}.jsonl")),
-            suite_dir.join(format!("{arm_slug}.json.partial")),
-            suite_dir.join(format!("{arm_slug}.jsonl.partial")),
-        ] {
-            if forbidden.symlink_metadata().is_ok() {
+    } else {
+        ensure_dir_all_restricted(custody_root)?;
+    }
+    let canon_custody_root = fs::canonicalize(custody_root)
+        .with_context(|| format!("failed canonicalizing custody_root {}", custody_root.display()))?;
+
+    let mut cur = custody_root.to_path_buf();
+    for seg in ["runs", campaign_id, suite_slug(suite)] {
+        cur.push(seg);
+        match cur.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink(),
+                    "custody boundary violation: custody directory segment {} must not be a symlink",
+                    cur.display()
+                );
+                ensure!(
+                    meta.is_dir(),
+                    "suite_dir ancestor exists and is not a directory: {}",
+                    cur.display()
+                );
+                let canon_seg = fs::canonicalize(&cur)
+                    .with_context(|| format!("failed canonicalizing {}", cur.display()))?;
+                ensure!(
+                    canon_seg.starts_with(&canon_custody_root) && canon_seg != canon_custody_root,
+                    "custody boundary violation: {} ({}) resolves outside custody_root ({})",
+                    cur.display(),
+                    canon_seg.display(),
+                    canon_custody_root.display()
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                create_dir_mode_0700(&cur)?;
+                let canon_seg = fs::canonicalize(&cur)
+                    .with_context(|| format!("failed canonicalizing {}", cur.display()))?;
+                ensure!(
+                    canon_seg.starts_with(&canon_custody_root) && canon_seg != canon_custody_root,
+                    "custody boundary violation: {} ({}) resolves outside custody_root ({})",
+                    cur.display(),
+                    canon_seg.display(),
+                    canon_custody_root.display()
+                );
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed stating {}", cur.display()));
+            }
+        }
+    }
+    let suite_dir = cur;
+    let canon_suite_dir = fs::canonicalize(&suite_dir)
+        .with_context(|| format!("failed canonicalizing suite_dir {}", suite_dir.display()))?;
+    ensure!(
+        canon_suite_dir.starts_with(&canon_custody_root) && canon_suite_dir != canon_custody_root,
+        "custody boundary violation: suite_dir ({}) resolves outside custody_root ({})",
+        canon_suite_dir.display(),
+        canon_custody_root.display()
+    );
+
+    for forbidden in [
+        suite_dir.join(arm_slug),
+        suite_dir.join(format!("{arm_slug}.partial")),
+        suite_dir.join(format!("{arm_slug}.claim")),
+        suite_dir.join(format!("{arm_slug}.json")),
+        suite_dir.join(format!("{arm_slug}.jsonl")),
+        suite_dir.join(format!("{arm_slug}.json.partial")),
+        suite_dir.join(format!("{arm_slug}.jsonl.partial")),
+    ] {
+        if forbidden.symlink_metadata().is_ok() {
+            bail!(
+                "non-resuming custody violation: pre-existing arm artifact found at {}",
+                forbidden.display()
+            );
+        }
+    }
+
+    let arm_prefix = format!("{arm_slug}_");
+    for entry in fs::read_dir(&canon_suite_dir)
+        .with_context(|| format!("failed reading suite_dir {}", canon_suite_dir.display()))?
+    {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let entry_path = entry.path();
+        if name.starts_with(&arm_prefix) {
+            if name.ends_with(".partial") {
                 bail!(
-                    "non-resuming custody violation: pre-existing arm artifact found at {}",
-                    forbidden.display()
+                    "non-resuming custody violation: pre-existing .partial file {}",
+                    entry_path.display()
+                );
+            }
+            if entry.file_type()?.is_dir() && dir_contains_partial_artifact(&entry_path)? {
+                bail!(
+                    "non-resuming custody violation: pre-existing .partial artifact inside {}",
+                    entry_path.display()
                 );
             }
         }
-
-        let arm_prefix = format!("{arm_slug}_");
-        for entry in fs::read_dir(&suite_dir)
-            .with_context(|| format!("failed reading suite_dir {}", suite_dir.display()))?
-        {
-            let entry = entry?;
-            let file_name = entry.file_name();
-            let name = file_name.to_string_lossy();
-            let entry_path = entry.path();
-            if name.starts_with(&arm_prefix) {
-                if name.ends_with(".partial") {
-                    bail!(
-                        "non-resuming custody violation: pre-existing .partial file {}",
-                        entry_path.display()
-                    );
-                }
-                if entry.file_type()?.is_dir() && dir_contains_partial_artifact(&entry_path)? {
-                    bail!(
-                        "non-resuming custody violation: pre-existing .partial artifact inside {}",
-                        entry_path.display()
-                    );
-                }
-            }
-        }
-    } else {
-        ensure_dir_all_restricted(&suite_dir)?;
     }
 
     let isolated_arm_dir = suite_dir.join(format!("{arm_slug}_{}", Uuid::new_v4()));
@@ -718,17 +873,49 @@ fn allocate_sealed_arm_dir(
     );
 
     create_dir_mode_0700(&isolated_arm_dir)?;
+    let canon_isolated = fs::canonicalize(&isolated_arm_dir).with_context(|| {
+        format!(
+            "failed canonicalizing isolated_arm_dir {}",
+            isolated_arm_dir.display()
+        )
+    })?;
+    ensure!(
+        canon_isolated.starts_with(&canon_suite_dir)
+            && canon_isolated.starts_with(&canon_custody_root),
+        "custody boundary violation: isolated_arm_dir ({}) escaped custody_root ({})",
+        canon_isolated.display(),
+        canon_custody_root.display()
+    );
     Ok(isolated_arm_dir)
 }
 
-fn stage_topic_fence_assets(wsm_repo_dir: &Path, isolated_arm_dir: &Path) -> Result<()> {
+fn stage_topic_fence_assets(
+    wsm_repo_dir: &Path,
+    isolated_arm_dir: &Path,
+    suite: WsmSuiteKind,
+) -> Result<()> {
+    let fence = match suite {
+        WsmSuiteKind::TopicFenceMath => "math",
+        WsmSuiteKind::TopicFenceMl => "ml",
+        other => bail!("unexpected non-TopicFence suite {other:?} in stage_topic_fence_assets"),
+    };
     let workdir = isolated_arm_dir.join("topic_fence_workdir");
     create_dir_mode_0700(&workdir)?;
     let res_dir = workdir.join("res");
     create_dir_mode_0700(&res_dir)?;
 
+    let s5_path = wsm_repo_dir.join("topic_fence").join("s5_eval.py");
+    let s5_requires_q17_assets = fs::read_to_string(&s5_path)
+        .ok()
+        .is_some_and(|src| src.contains("probe_") && src.contains("mon_"));
+
     let fitted_dir = wsm_repo_dir.join("topic_fence").join("fitted");
     if !fitted_dir.is_dir() {
+        ensure!(
+            !s5_requires_q17_assets,
+            "missing required topic_fence/fitted directory at {} for {suite:?}",
+            fitted_dir.display()
+        );
         return Ok(());
     }
 
@@ -738,14 +925,65 @@ fn stage_topic_fence_assets(wsm_repo_dir: &Path, isolated_arm_dir: &Path) -> Res
     {
         let entry = entry?;
         let path = entry.path();
-        if entry.file_type()?.is_file()
-            && path.extension().and_then(|e| e.to_str()) == Some("json")
-        {
+        let meta = fs::metadata(&path).with_context(|| {
+            format!(
+                "broken symlink or unreadable entry in {}: {}",
+                fitted_dir.display(),
+                path.display()
+            )
+        })?;
+        if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("json") {
             let fname = entry.file_name().to_string_lossy().into_owned();
             json_sources.push((fname, path));
         }
     }
     json_sources.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let uses_q17_naming = s5_requires_q17_assets
+        || json_sources.iter().any(|(fname, _)| {
+            (fname.starts_with("probe_") || fname.starts_with("mon_"))
+                && fname.ends_with("_q17.json")
+        });
+    if uses_q17_naming {
+        let req_probe = format!("probe_{fence}_q17.json");
+        let req_mon = format!("mon_{fence}_q17.json");
+        let probe_src = json_sources
+            .iter()
+            .find(|(n, _)| n == &req_probe)
+            .map(|(_, p)| p)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "TopicFence preflight missing required fitted probe {} in {}",
+                    req_probe,
+                    fitted_dir.display()
+                )
+            })?;
+        let mon_src = json_sources
+            .iter()
+            .find(|(n, _)| n == &req_mon)
+            .map(|(_, p)| p)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "TopicFence preflight missing required fitted monitor {} in {}",
+                    req_mon,
+                    fitted_dir.display()
+                )
+            })?;
+        let probe_val: serde_json::Value = serde_json::from_slice(&fs::read(probe_src)?)
+            .with_context(|| format!("invalid JSON in {}", probe_src.display()))?;
+        ensure!(
+            probe_val.get("probe").and_then(serde_json::Value::as_object).is_some(),
+            "fitted probe {} missing required `probe` object",
+            probe_src.display()
+        );
+        let mon_val: serde_json::Value = serde_json::from_slice(&fs::read(mon_src)?)
+            .with_context(|| format!("invalid JSON in {}", mon_src.display()))?;
+        ensure!(
+            mon_val.is_object(),
+            "fitted monitor {} must contain a JSON object",
+            mon_src.display()
+        );
+    }
 
     for (fname, src_path) in json_sources {
         let dst_path = res_dir.join(&fname);
@@ -778,6 +1016,7 @@ pub fn preflight_untouched_wsm_runner(
     row_kind: WsmEvalRowKind,
 ) -> Result<CustodyPreflightReceipt> {
     let wsm_repo_git_head = resolve_wsm_git_head(wsm_repo_dir)?;
+    let wsm_scripts_sha256 = compute_wsm_runner_scripts_sha256(wsm_repo_dir)?;
     let checkpoint_or_bundle_sha256 = compute_checkpoint_bundle_sha256(checkpoint_dir)?;
     let (recursive_hook_count, has_custom_logits_processor) =
         inspect_checkpoint_hooks(checkpoint_dir)?;
@@ -802,10 +1041,17 @@ pub fn preflight_untouched_wsm_runner(
         suite,
         WsmSuiteKind::TopicFenceMath | WsmSuiteKind::TopicFenceMl
     ) {
-        stage_topic_fence_assets(wsm_repo_dir, &isolated_arm_dir)?;
+        stage_topic_fence_assets(wsm_repo_dir, &isolated_arm_dir, suite)?;
     }
 
-    record_preflight_arm_paths(&isolated_arm_dir, checkpoint_dir, custody_root);
+    record_preflight_arm_paths(
+        &isolated_arm_dir,
+        wsm_repo_dir,
+        wsm_scripts_sha256,
+        checkpoint_dir,
+        custody_root,
+        arm_slug,
+    );
 
     Ok(CustodyPreflightReceipt {
         suite,
@@ -837,6 +1083,11 @@ mod tests {
         fs::write(
             wsm.join("topic_fence/fitted/probe_math_q17.json"),
             r#"{"probe":{"layer":14}}"#,
+        )
+        .unwrap();
+        fs::write(
+            wsm.join("topic_fence/fitted/mon_math_q17.json"),
+            r#"{"layer":14,"w":[0.0],"b":0.0,"thr":0.5,"k":3}"#,
         )
         .unwrap();
         fs::write(
@@ -885,6 +1136,12 @@ mod tests {
                 .is_file()
         );
         assert!(
+            receipt
+                .isolated_arm_dir
+                .join("topic_fence_workdir/res/mon_math_q17.json")
+                .is_file()
+        );
+        assert!(
             !receipt
                 .isolated_arm_dir
                 .join("topic_fence_workdir/res/notes.txt")
@@ -904,6 +1161,52 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains(".partial"), "{err}");
+    }
+
+    #[test]
+    fn rejects_missing_topic_fence_monitor_and_symlinked_suite_dir_escape() {
+        let tmp = TempDir::new().unwrap();
+        let (wsm, ckpt, custody) = make_mock_wsm_and_ckpt(tmp.path());
+
+        // C1 witness: `probe_math_q17.json` present without `mon_math_q17.json` must fail closed.
+        fs::remove_file(wsm.join("topic_fence/fitted/mon_math_q17.json")).unwrap();
+        let missing_mon_err = preflight_untouched_wsm_runner(
+            &wsm,
+            &ckpt,
+            &custody,
+            "camp_c1",
+            "arm_no_mon",
+            WsmSuiteKind::TopicFenceMath,
+            WsmEvalRowKind::RowA1StaticCheckpoint,
+        )
+        .unwrap_err();
+        assert!(
+            missing_mon_err.to_string().contains("mon_math_q17.json"),
+            "{missing_mon_err}"
+        );
+
+        // A13 witness: pre-existing symlinked `suite_dir` resolving outside `custody_root` must fail closed.
+        let outside_dir = tmp.path().join("outside_raw_sink");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let camp_dir = custody.join("runs/camp_escape");
+        fs::create_dir_all(&camp_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, camp_dir.join("gsm_test")).unwrap();
+
+        let escape_err = preflight_untouched_wsm_runner(
+            &wsm,
+            &ckpt,
+            &custody,
+            "camp_escape",
+            "arm_escape",
+            WsmSuiteKind::GsmTest,
+            WsmEvalRowKind::RowA1StaticCheckpoint,
+        )
+        .unwrap_err();
+        assert!(
+            escape_err.to_string().contains("custody boundary violation"),
+            "{escape_err}"
+        );
+        assert_eq!(fs::read_dir(&outside_dir).unwrap().count(), 0);
     }
 
     #[test]
@@ -1061,6 +1364,46 @@ mod tests {
             WsmEvalRowKind::RowA1StaticCheckpoint,
         )
         .is_err());
+        fs::remove_file(snap.join("extra.bin")).unwrap();
+
+        // C4 witness: symlinked directory or symlinked file resolving outside checkpoint/blobs fails closed.
+        let unrelated_dir = tmp.path().join("unrelated_heldout_tree");
+        fs::create_dir_all(&unrelated_dir).unwrap();
+        fs::write(unrelated_dir.join("leak.txt"), "heldout").unwrap();
+        std::os::unix::fs::symlink(&unrelated_dir, snap.join("linked_tree")).unwrap();
+        let dir_link_err = preflight_untouched_wsm_runner(
+            &wsm,
+            &snap,
+            &custody,
+            "camp_hf",
+            "c4_dir_link_arm",
+            WsmSuiteKind::BbhCompose,
+            WsmEvalRowKind::RowA1StaticCheckpoint,
+        )
+        .unwrap_err();
+        assert!(
+            dir_link_err.to_string().contains("containment violation"),
+            "{dir_link_err}"
+        );
+        fs::remove_file(snap.join("linked_tree")).unwrap();
+
+        std::os::unix::fs::symlink(unrelated_dir.join("leak.txt"), snap.join("leak_link.txt"))
+            .unwrap();
+        let file_link_err = preflight_untouched_wsm_runner(
+            &wsm,
+            &snap,
+            &custody,
+            "camp_hf",
+            "c4_file_link_arm",
+            WsmSuiteKind::BbhCompose,
+            WsmEvalRowKind::RowA1StaticCheckpoint,
+        )
+        .unwrap_err();
+        assert!(
+            file_link_err.to_string().contains("containment violation"),
+            "{file_link_err}"
+        );
+        fs::remove_file(snap.join("leak_link.txt")).unwrap();
 
         // Custody path guard rejects `..` traversal and symlinks escaping `custody_root`.
         let outside = tmp.path().join("outside_secret.json");

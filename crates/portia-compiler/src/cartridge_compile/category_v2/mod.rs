@@ -39,12 +39,13 @@ use native_replace::{
 };
 use portia_core::{LayerIndex, MountPolicy, WireBankKey};
 use slot_fit::{
-    build_bisimulation_receipt, compile_obligation_records, CompiledObligationRecord,
-    SlotPostBf16Audit,
+    build_bisimulation_receipt, compile_obligation_records, summarize_dev_neg_audits,
+    CompiledObligationRecord, SlotPostBf16Audit,
 };
 use spec::{
-    bind_sidecar_if_present, hydrate_top_level_geometry, resolve_filtered_obligations,
-    write_json_atomic, HydratedTopLevelGeometry,
+    bind_sidecar_if_present, fold_obligation_inline_fit_vectors_into_sidecar_receipt,
+    hydrate_top_level_geometry, resolve_filtered_obligations, write_json_atomic,
+    HydratedTopLevelGeometry,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -96,6 +97,8 @@ fn emit_zero_widen_identity_bundle(
         slot_ablation_out_jsons: Vec::new(),
         bisimulation_holds: true,
         exact_bf16_zero_verified: true,
+        dev_neg_max_gate_bf16: None,
+        dev_neg_exact_zero_fraction: None,
         manifest,
     })
 }
@@ -117,6 +120,7 @@ fn emit_widened_or_dynamic_bundle(
     base_inter: usize,
     is_qwen3_vocab: bool,
     bisim_opt: Option<WireBisimulationReceipt>,
+    dev_neg_summary: Option<(f64, f64, usize)>,
     compiled: &[CompiledObligationRecord],
     out_json: &Path,
 ) -> Result<WidenedEmitOutcome> {
@@ -195,15 +199,23 @@ fn emit_widened_or_dynamic_bundle(
         ..Default::default()
     };
     manifest.verify_compiled_circuit_integrity()?;
-    write_json_atomic(out_json, &serde_json::to_value(&manifest)?)?;
+    let mut out_doc = serde_json::to_value(&manifest)?;
+    if let Some((dn_mg, dn_zf, dn_rows)) = dev_neg_summary {
+        out_doc["dev_neg_max_gate_bf16"] = serde_json::json!(dn_mg);
+        out_doc["dev_neg_exact_zero_fraction"] = serde_json::json!(dn_zf);
+        out_doc["dev_neg_rows_checked"] = serde_json::json!(dn_rows);
+    }
+    write_json_atomic(out_json, &out_doc)?;
 
     let sham_c1_out_json = if let Some(ref so) = spec.emit_sham_c1_out {
         Some(emit_widened_sham_c1_manifest(
             &manifest,
             ws,
+            geom.hidden_dim,
             spec,
             is_qwen3_vocab,
             geom.q_protected.as_ref(),
+            compiled,
             so,
         )?)
     } else {
@@ -249,7 +261,7 @@ pub fn compile_category_v2_bundle(
             .map(|t| t.compatibility.canonical_model_family().to_string())
     });
 
-    let (sc_rcpt, sc_mats) = bind_sidecar_if_present(input_json, &spec, &plan)?;
+    let (mut sc_rcpt, sc_mats) = bind_sidecar_if_present(input_json, &spec, &plan)?;
 
     if let CircuitPlacementKind::StaticHfSafetensors {
         static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots },
@@ -278,6 +290,12 @@ pub fn compile_category_v2_bundle(
     };
 
     let obligations = resolve_filtered_obligations(&spec, &plan, stratum_filter)?;
+    fold_obligation_inline_fit_vectors_into_sidecar_receipt(
+        &mut sc_rcpt,
+        &obligations,
+        spec.use_strict_pre_divergence_cursors,
+        &spec.sibling_pairs,
+    )?;
     let geom = hydrate_top_level_geometry(
         &spec,
         &plan,
@@ -309,12 +327,19 @@ pub fn compile_category_v2_bundle(
     let real_mean_pos_firing = compiled.iter().map(|c| c.mean_pos_firing).sum::<f64>()
         / (compiled.len().max(1) as f64);
     let audits: Vec<SlotPostBf16Audit> = compiled.iter().map(|c| c.audit.clone()).collect();
+    let dev_neg_summary = summarize_dev_neg_audits(&audits);
     let neg_rows_checked: usize = compiled
         .iter()
-        .map(|c| c.off_mat.as_ref().map_or(0, StateMatrix::nrows))
+        .map(|c| {
+            c.off_mat.as_ref().map_or(0, StateMatrix::nrows)
+                + c.dev_neg_mat.as_ref().map_or(0, StateMatrix::nrows)
+        })
         .sum();
-    let bisim_opt = (!compiled.is_empty() && compiled.iter().all(|c| c.off_mat.is_some()))
-        .then(|| build_bisimulation_receipt(geom.hidden_dim, &audits, neg_rows_checked));
+    let bisim_opt = (!compiled.is_empty()
+        && compiled
+            .iter()
+            .all(|c| c.off_mat.is_some() || c.dev_neg_mat.is_some()))
+    .then(|| build_bisimulation_receipt(geom.hidden_dim, &audits, neg_rows_checked));
     let bisim_ok = bisim_opt.as_ref().map_or_else(
         || {
             compiled.iter().all(|c| {
@@ -343,6 +368,7 @@ pub fn compile_category_v2_bundle(
             is_qwen3_vocab,
             q_protected: geom.q_protected.as_ref(),
             bisim_opt: &bisim_opt,
+            dev_neg_summary,
             blocks: &blocks,
             compiled: &compiled,
             out_json,
@@ -366,6 +392,7 @@ pub fn compile_category_v2_bundle(
             base_inter,
             is_qwen3_vocab,
             bisim_opt,
+            dev_neg_summary,
             &compiled,
             out_json,
         )?;
@@ -424,6 +451,8 @@ pub fn compile_category_v2_bundle(
         slot_ablation_out_jsons: ab_outs,
         bisimulation_holds: bisim_ok,
         exact_bf16_zero_verified: exact_zero_all,
+        dev_neg_max_gate_bf16: dev_neg_summary.map(|(mg, _, _)| mg),
+        dev_neg_exact_zero_fraction: dev_neg_summary.map(|(_, zf, _)| zf),
         manifest,
     })
 }

@@ -116,25 +116,140 @@ impl<'a> NativeSlotDeltaNorm<'a> {
 
     /// Placement-aware edit norm: `||W_new - W_orig[sj]||_F` for `Some(native_base)` or
     /// `||W_new||_F` for widened slots (`None`).
+    #[allow(dead_code)]
     pub fn edit_frobenius_norm(slot: &CompiledSlotBf16, native_base: Option<Self>) -> f64 {
         match native_base {
             Some(base) => base.frobenius_norm_from(slot),
             None => Self::slot_frobenius_norm(slot),
         }
     }
+
+    /// Storage-precision (`bf16`) Frobenius edit norm `||bf16(W_new) - bf16(W_orig[sj])||_F`
+    /// for native slot replacements or `||bf16(W_new)||_F` for widened slots.
+    pub fn deployed_bf16_edit_frobenius_norm(
+        slot: &CompiledSlotBf16,
+        native_base: Option<Self>,
+    ) -> f64 {
+        match native_base {
+            Some(base) => slot
+                .w_gate
+                .iter()
+                .zip(base.w_gate_orig)
+                .chain(slot.w_up.iter().zip(base.w_up_orig))
+                .chain(slot.w_down.iter().zip(base.w_down_col_orig))
+                .map(|(w, &w0)| {
+                    let b0 = bf16::from_f32(w0 as f32).to_f64();
+                    (w.to_f64() - b0).powi(2)
+                })
+                .sum::<f64>()
+                .sqrt(),
+            None => Self::slot_frobenius_norm(slot),
+        }
+    }
 }
 
-pub(super) fn mean_firing_l2(states: &StateMatrix, slot: &CompiledSlotBf16) -> f64 {
-    let down_l2: f64 = slot
-        .w_down
+/// Evaluate mean positive firing write L2 norm `E[||bf16(act_bf16(bf16(x)) * w_down)||_2]`
+/// strictly in deployed `bf16` precision (`bf16` input rounding, `bf16` projections, `bf16` SiLU,
+/// `bf16` intermediate product, and `bf16` down-projection output).
+pub(super) fn mean_deployed_bf16_firing_l2(
+    states: &StateMatrix,
+    slot: &CompiledSlotBf16,
+) -> Result<f64, V2CompilerError> {
+    const CTX: &str = "mean_deployed_bf16_firing_l2";
+    let d = states.hidden_dim();
+    if slot.w_gate.len() != d || slot.w_up.len() != d || slot.w_down.len() != d {
+        return Err(V2CompilerError::DimensionMismatch {
+            context: CTX,
+            expected: d,
+            actual: slot.w_gate.len().min(slot.w_up.len()).min(slot.w_down.len()),
+        });
+    }
+    if slot
+        .w_gate
         .iter()
-        .map(|v| v.to_f64().powi(2))
-        .sum::<f64>()
-        .sqrt();
-    let sum: f64 = (0..states.nrows())
-        .map(|r| slot.eval_gate_and_act(states.row(r)).1.abs() * down_l2)
-        .sum();
-    sum / (states.nrows().max(1) as f64)
+        .chain(&slot.w_up)
+        .chain(&slot.w_down)
+        .any(|w| !w.is_finite())
+    {
+        return Err(V2CompilerError::NonFiniteValue { context: CTX });
+    }
+    let mut x_bf16 = vec![bf16::ZERO; d];
+    let mut y_f64 = vec![0.0_f64; d];
+    let mut sum_l2 = 0.0_f64;
+    for r in 0..states.nrows() {
+        for (j, &xj) in states.row(r).iter().enumerate() {
+            if !xj.is_finite() {
+                return Err(V2CompilerError::NonFiniteValue { context: CTX });
+            }
+            let xq = bf16::from_f64(xj);
+            if !xq.is_finite() {
+                return Err(V2CompilerError::NonFiniteValue { context: CTX });
+            }
+            x_bf16[j] = xq;
+        }
+        let g_sum: f32 = x_bf16
+            .iter()
+            .zip(&slot.w_gate)
+            .map(|(&x, &w)| x.to_f32() * w.to_f32())
+            .sum();
+        let u_sum: f32 = x_bf16
+            .iter()
+            .zip(&slot.w_up)
+            .map(|(&x, &w)| x.to_f32() * w.to_f32())
+            .sum();
+        let g = bf16::from_f32(g_sum);
+        let u = bf16::from_f32(u_sum);
+        let silu_g = eval_bf16_silu(g);
+        let act = bf16::from_f32(silu_g.to_f32() * u.to_f32());
+        if !g.is_finite() || !u.is_finite() || !act.is_finite() {
+            return Err(V2CompilerError::NonFiniteValue { context: CTX });
+        }
+        let act_f32 = act.to_f32();
+        for (j, &wd) in slot.w_down.iter().enumerate() {
+            let yq = bf16::from_f32(act_f32 * wd.to_f32());
+            if !yq.is_finite() {
+                return Err(V2CompilerError::NonFiniteValue { context: CTX });
+            }
+            y_f64[j] = yq.to_f64();
+        }
+        let yn = l2_norm(&y_f64);
+        if !yn.is_finite() {
+            return Err(V2CompilerError::NonFiniteValue { context: CTX });
+        }
+        sum_l2 += yn;
+    }
+    Ok(sum_l2 / (states.nrows().max(1) as f64))
+}
+
+/// Merge `base_q` with per-obligation protection subspaces (such as midpoint-deflation bases)
+/// without dropping full-rank saturation (`max_rank = min(rows, d)` so `rank == d` fails closed in `sham_c1`).
+pub(super) fn merge_protection_subspaces(
+    d: usize,
+    base_q: Option<&OrthonormalSubspace>,
+    extra: &[Option<&OrthonormalSubspace>],
+) -> Result<Option<OrthonormalSubspace>, V2CompilerError> {
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    if let Some(bq) = base_q {
+        for c in 0..bq.rank() {
+            rows.push(bq.basis_col(c).to_vec());
+        }
+    }
+    for sub in extra.iter().flatten() {
+        for c in 0..sub.rank() {
+            rows.push(sub.basis_col(c).to_vec());
+        }
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mat = StateMatrix::from_rows("q_prot_sham_merged", &rows)?;
+    let merged = OrthonormalSubspace::from_row_space_svd(
+        "q_prot_sham_merged",
+        &mat,
+        1e-7,
+        rows.len().min(d.max(1)),
+    )?;
+    Ok((merged.rank() > 0).then_some(merged))
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +259,10 @@ pub(super) struct SlotPostBf16Audit {
     pub min_pos_chordal_cos_bf16: f64,
     pub max_off_gate_bf16: Option<f64>,
     pub max_off_leak_l2_bf16: f64,
+    pub dev_neg_rows_checked: usize,
+    pub dev_neg_max_gate_bf16: Option<f64>,
+    pub dev_neg_max_leak_l2_bf16: Option<f64>,
+    pub dev_neg_exact_zero_fraction: Option<f64>,
     pub post_bf16_forbidden_leak: Option<f64>,
     pub exact_zero_ok: bool,
 }
@@ -168,6 +287,7 @@ pub(super) struct CompiledObligationRecord {
     pub off_mat: Option<StateMatrix>,
     pub extra_off_mat: Option<StateMatrix>,
     pub guard_mat: Option<StateMatrix>,
+    pub dev_neg_mat: Option<StateMatrix>,
     pub audit: SlotPostBf16Audit,
     pub req_exact_zero: bool,
     pub write_scale: f64,
@@ -317,6 +437,7 @@ pub(super) fn compile_one_category_slot_with_options(
     fit_mat: &StateMatrix,
     off_mat: Option<&StateMatrix>,
     guard_mat: Option<&StateMatrix>,
+    dev_neg_mat: Option<&StateMatrix>,
     unit_dir: &[f64],
     write_scale: f64,
     req_exact_zero: bool,
@@ -463,7 +584,7 @@ pub(super) fn compile_one_category_slot_with_options(
     let (mut min_pos_g, mut min_pos_cos) =
         eval_deployed_bf16_positive_audit(&on_mat, &slot, &clean_dir)?;
     let mut pos_rows_checked = on_mat.nrows();
-    let (max_off_l2, exact_zero_ok, max_off_g) = if let Some(off) = off_mat {
+    let (max_off_l2, mut exact_zero_ok, max_off_g) = if let Some(off) = off_mat {
         let (l2, zf, mg) =
             eval_deployed_bf16_swiglu_column(off, &slot.w_gate, &slot.w_up, &slot.w_down)?;
         (
@@ -495,6 +616,56 @@ pub(super) fn compile_one_category_slot_with_options(
         pos_rows_checked += gm.nrows();
     }
 
+    let (dev_neg_rows_checked, dev_neg_max_gate_bf16, dev_neg_max_leak_l2_bf16, dev_neg_exact_zero_fraction) =
+        if let Some(dnm) = dev_neg_mat {
+            if dnm.hidden_dim() != d {
+                return Err(V2CompilerError::DimensionMismatch {
+                    context: "compile_one_category_slot(dev_neg_mat)",
+                    expected: d,
+                    actual: dnm.hidden_dim(),
+                });
+            }
+            let (dn_l2, dn_zf, dn_mg) =
+                eval_deployed_bf16_swiglu_column(dnm, &slot.w_gate, &slot.w_up, &slot.w_down)?;
+            if !dn_l2.is_finite() || !dn_zf.is_finite() || !dn_mg.is_finite() {
+                return Err(V2CompilerError::NonFiniteValue {
+                    context: "compile_one_category_slot(dev_neg_mat)",
+                });
+            }
+            let leak_ceiling =
+                (DEFAULT_SWIGLU_LEAK_CEILING * ((d as f64) / 1024.0).sqrt().min(2.0)).max(0.05);
+            if req_exact_zero {
+                let dn_zero_ok = dn_l2 == 0.0 && (dn_zf - 1.0).abs() <= 1e-12;
+                exact_zero_ok &= dn_zero_ok;
+                if !dn_zero_ok {
+                    return Err(V2CompilerError::InfeasibleDiode {
+                        rule: rule_id.to_string(),
+                        status: format!(
+                            "held-out dev_guard negative rows violated exact bf16 zero (max_gate={dn_mg:.4}, leak_l2={dn_l2:.4e}, exact_zero_fraction={dn_zf:.4})"
+                        ),
+                        min_pos_gate_bf16: min_pos_g,
+                        req_min_pos: 0.5,
+                        max_neg_gate_bf16: dn_mg,
+                        req_max_neg: ExactBf16ZeroConfig::default().z_neg_max,
+                    });
+                }
+            } else if dn_mg > -8.5 || dn_l2 > leak_ceiling {
+                return Err(V2CompilerError::InfeasibleDiode {
+                    rule: rule_id.to_string(),
+                    status: format!(
+                        "held-out dev_guard negative rows leaked (max_gate={dn_mg:.4}, leak_l2={dn_l2:.4e}, ceiling={leak_ceiling:.4})"
+                    ),
+                    min_pos_gate_bf16: min_pos_g,
+                    req_min_pos: 0.5,
+                    max_neg_gate_bf16: dn_mg,
+                    req_max_neg: -8.5,
+                });
+            }
+            (dnm.nrows(), Some(dn_mg), Some(dn_l2), Some(dn_zf))
+        } else {
+            (0, None, None, None)
+        };
+
     let post_bf16_forbidden_leak = q_protected.filter(|q| q.rank() > 0).map(|qp| {
         let wd_f64: Vec<f64> = slot.w_down.iter().map(|v| v.to_f64()).collect();
         let wn = l2_norm(&wd_f64).max(1e-12);
@@ -509,10 +680,36 @@ pub(super) fn compile_one_category_slot_with_options(
             min_pos_chordal_cos_bf16: min_pos_cos,
             max_off_gate_bf16: max_off_g,
             max_off_leak_l2_bf16: max_off_l2,
+            dev_neg_rows_checked,
+            dev_neg_max_gate_bf16,
+            dev_neg_max_leak_l2_bf16,
+            dev_neg_exact_zero_fraction,
             post_bf16_forbidden_leak,
             exact_zero_ok,
         },
     ))
+}
+
+pub(super) fn summarize_dev_neg_audits(
+    audits: &[SlotPostBf16Audit],
+) -> Option<(f64, f64, usize)> {
+    let total_rows: usize = audits.iter().map(|a| a.dev_neg_rows_checked).sum();
+    if total_rows == 0 {
+        return None;
+    }
+    let max_gate = audits
+        .iter()
+        .filter_map(|a| a.dev_neg_max_gate_bf16)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let weighted_zero_rows: f64 = audits
+        .iter()
+        .filter_map(|a| {
+            a.dev_neg_exact_zero_fraction
+                .map(|zf| zf * (a.dev_neg_rows_checked as f64))
+        })
+        .sum();
+    let exact_zero_frac = weighted_zero_rows / (total_rows as f64);
+    Some((max_gate, exact_zero_frac, total_rows))
 }
 
 pub(super) fn build_bisimulation_receipt(
@@ -534,11 +731,12 @@ pub(super) fn build_bisimulation_receipt(
             .fold(f64::INFINITY, f64::min),
         max_negative_gate_pre_silu: audits
             .iter()
-            .filter_map(|a| a.max_off_gate_bf16)
+            .flat_map(|a| [a.max_off_gate_bf16, a.dev_neg_max_gate_bf16])
+            .flatten()
             .fold(f64::NEG_INFINITY, f64::max),
         max_negative_swiglu_leak_l2: audits
             .iter()
-            .map(|a| a.max_off_leak_l2_bf16)
+            .map(|a| a.max_off_leak_l2_bf16.max(a.dev_neg_max_leak_l2_bf16.unwrap_or(0.0)))
             .fold(0.0, f64::max),
         leak_ceiling: (DEFAULT_SWIGLU_LEAK_CEILING * ((d as f64) / 1024.0).sqrt().min(2.0))
             .max(0.05),
@@ -775,6 +973,11 @@ pub(super) fn compile_obligation_records(
             let _ = fit_weighted_sibling_midpoint_covariance(&ob_pairs, d, None, 1)?;
         }
         let mut ob_guard_rows = geom.base_guard_rows.clone();
+        let mut ob_dev_neg_rows = if !ob.guard_negative_activations.is_empty() {
+            ob.guard_negative_activations.clone()
+        } else {
+            geom.base_guard_neg_rows.clone()
+        };
         for sp in ob_pairs
             .iter()
             .filter(|p| p.split == SiblingObservationSplit::DevGuard)
@@ -782,9 +985,15 @@ pub(super) fn compile_obligation_records(
             if let Some(ref r) = sp.pre_divergence_pos_row {
                 ob_guard_rows.push(r.clone());
             }
+            if let Some(ref rn) = sp.pre_divergence_neg_row {
+                ob_dev_neg_rows.push(rn.clone());
+            }
         }
         let guard_mat = (!ob_guard_rows.is_empty())
             .then(|| StateMatrix::from_rows("guard", &ob_guard_rows))
+            .transpose()?;
+        let dev_neg_mat = (!ob_dev_neg_rows.is_empty())
+            .then(|| StateMatrix::from_rows("dev_guard_neg", &ob_dev_neg_rows))
             .transpose()?;
         let pre_div = if spec.use_strict_pre_divergence_cursors {
             if !ob_pairs.is_empty() && ob_fit_pairs.is_empty() {
@@ -925,6 +1134,7 @@ pub(super) fn compile_obligation_records(
             &fit_mat,
             off_mat.as_ref(),
             guard_mat.as_ref(),
+            dev_neg_mat.as_ref(),
             &conditioned_dir,
             write_scale,
             req_exact_zero,
@@ -938,7 +1148,7 @@ pub(super) fn compile_obligation_records(
             Some(p0) => stack_state_matrices("cal_pos0_fit", p0, &fit_mat)?,
             None => fit_mat.clone(),
         };
-        let mean_pos_firing = mean_firing_l2(&on_cal_mat, &slot);
+        let mean_pos_firing = mean_deployed_bf16_firing_l2(&on_cal_mat, &slot)?;
         compiled.push(CompiledObligationRecord {
             obligation: ob.clone(),
             slot,
@@ -948,6 +1158,7 @@ pub(super) fn compile_obligation_records(
             off_mat,
             extra_off_mat,
             guard_mat,
+            dev_neg_mat,
             audit,
             req_exact_zero,
             write_scale,
@@ -1109,6 +1320,349 @@ mod tests {
             "expected ~6.6x residual bus gain scaling, got ratio={ratio:.2} (act_def={}, act_420={})",
             ev_def.post_swiglu_acts[0],
             ev_420.post_swiglu_acts[0]
+        );
+    }
+
+    #[test]
+    fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
+        use crate::ir::lowered_plan::bind_and_verify_activation_sidecar;
+        use crate::numerics::activation_sidecar::write_f64_row_matrices_sidecar;
+        use crate::wire::{WireCartridgeManifestJson, WireVocabChannelPatchJson};
+        use portia_core::RmsNormWeightConvention;
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. `[B10 witness 1 — bf16 firing audit vs f64]`:
+        // `x = (1, 1 + 2^-10)`, `gate = (1, 0)`, `up = (-1, 1)`, `down = (1, 0)`:
+        // real-valued f64 firing is positive while deployed `bf16` input rounding yields `0.0`.
+        let x_mat =
+            StateMatrix::from_rows("x", &[vec![1.0, 1.0 + 2.0_f64.powi(-10)]]).expect("x_mat");
+        let slot_2d = CompiledSlotBf16 {
+            slot_offset: 0,
+            w_gate: vec![bf16::from_f32(1.0), bf16::from_f32(0.0)],
+            w_up: vec![bf16::from_f32(-1.0), bf16::from_f32(1.0)],
+            w_down: vec![bf16::from_f32(1.0), bf16::from_f32(0.0)],
+        };
+        assert!(
+            slot_2d.eval_gate_and_act(x_mat.row(0)).1 > 0.0,
+            "f64 proxy sees positive firing"
+        );
+        assert_eq!(
+            mean_deployed_bf16_firing_l2(&x_mat, &slot_2d).unwrap(),
+            0.0,
+            "deployed bf16 firing audit MUST report 0.0 after bf16 input rounding"
+        );
+
+        let d = 16usize;
+        let base_plan = LoweredCircuitPlan {
+            schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
+            placement: CircuitPlacementKind::StaticHfSafetensors {
+                static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
+            },
+            topology: None,
+            domain_spec: CircuitDomainSpec::CategoryDiscourse {
+                stratum_filter: None,
+                require_exact_bf16_zero: true,
+            },
+            circuit: None,
+            capture_stages: Vec::new(),
+            sidecar_bindings: Vec::new(),
+        };
+
+        let mut pos_rows = Vec::new();
+        let mut lk_rows = Vec::new();
+        for k in 0..4 {
+            let mut p = vec![0.0_f64; d];
+            p[0] = 40.0; // Midpoint direction along `e_0`
+            p[1] = 20.0;
+            p[3 + k] = 1.0;
+            let mut l = vec![0.0_f64; d];
+            l[0] = 40.0;
+            l[1] = -20.0;
+            l[3 + k] = 1.0;
+            pos_rows.push(p);
+            lk_rows.push(l);
+        }
+        let mut readout = vec![0.0_f64; d];
+        readout[8] = 1.0;
+        let norm_w = vec![1.0_f64; d];
+
+        // 2. `[B9 — widened sham_c1 honors per-obligation midpoint protection basis]`:
+        let sham_out = tmp.path().join("b9_sham.json");
+        let b9_spec = CategoryV2CompileInputSpec {
+            lowered_circuit_plan_v2: Some(base_plan.clone()),
+            model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
+            base_intermediate_size: Some(64),
+            widened_slots: Some(1),
+            allow_synthetic_fixture_targets: true,
+            norm_weight: norm_w.clone(),
+            emit_sham_c1_out: Some(sham_out.clone()),
+            slot_obligations: vec![CategorySlotObligationSpec {
+                obligation_id: "b9_ob".into(),
+                layer_idx: 2,
+                positive_activations: pos_rows.clone(),
+                negative_activations: lk_rows.clone(),
+                paired_lookalike_activations: lk_rows.clone(),
+                target_readout_vector: readout.clone(),
+                min_positive_gate_margin: Some(25.0),
+                pair_midpoint_gate_deflation: Some(true),
+                require_exact_bf16_zero: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let b9_in = tmp.path().join("b9_in.json");
+        std::fs::write(&b9_in, serde_json::to_vec_pretty(&b9_spec).unwrap()).unwrap();
+        let _ = compile_category_v2_bundle(&b9_in, true, &tmp.path().join("b9_out.json"))
+            .expect("B9 midpoint-deflated sham compile");
+        let sham_m =
+            WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&sham_out).unwrap())
+                .unwrap();
+        let sham_entry = &sham_m.permanent_static[&portia_core::LayerIndex::new(2)][0];
+        let mid_dir = {
+            let mut m = vec![0.0_f64; d];
+            m[0] = 40.0;
+            for k in 0..4 {
+                m[3 + k] = 0.25;
+            }
+            normalize_unit_vec(&m).unwrap()
+        };
+        let sham_g: Vec<f64> = sham_entry.w_gate[0].iter().map(|&v| f64::from(v)).collect();
+        assert!(
+            dot_f64(&sham_g, &mid_dir).abs() <= 1e-4,
+            "widened sham_c1 must project out per-obligation midpoint protection basis"
+        );
+
+        // 3. `[B10 witness 2 — label_permuted preserves vocab_patches when base_vocab_rows is absent]`:
+        let lp_out = tmp.path().join("b10_lp.json");
+        let mut groups = Vec::new();
+        for idx in 0..4 {
+            let mut t = vec![0.0_f64; d];
+            t[1 + idx] = 30.0;
+            let mut l = vec![0.0_f64; d];
+            l[5 + idx] = 30.0;
+            groups.push(TwinFamilyFitGroup {
+                family_id: format!("fam_{idx}"),
+                stratum_key: "s0".into(),
+                target_arm_states: StateMatrix::from_rows("t", &[t]).unwrap(),
+                lookalike_arm_states: StateMatrix::from_rows("l", &[l]).unwrap(),
+            });
+        }
+        let vp = WireVocabChannelPatchJson {
+            label: "vp_tok100".into(),
+            token_id: 100,
+            token_str: "tok100".into(),
+            donor_token_id: 101,
+            embed_row: vec![0.125_f32; d],
+            unembed_row: None,
+        };
+        let pos_lp: Vec<Vec<f64>> = groups
+            .iter()
+            .map(|g| g.target_arm_states.row(0).to_vec())
+            .collect();
+        let neg_lp: Vec<Vec<f64>> = groups
+            .iter()
+            .map(|g| g.lookalike_arm_states.row(0).to_vec())
+            .collect();
+        let b10_spec = CategoryV2CompileInputSpec {
+            lowered_circuit_plan_v2: Some(base_plan.clone()),
+            model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
+            base_intermediate_size: Some(64),
+            widened_slots: Some(1),
+            allow_synthetic_fixture_targets: true,
+            norm_weight: norm_w.clone(),
+            twin_family_groups: groups,
+            vocab_patches: vec![vp.clone()],
+            emit_label_permuted_out: Some(lp_out.clone()),
+            slot_obligations: vec![CategorySlotObligationSpec {
+                obligation_id: "b10_ob".into(),
+                layer_idx: 2,
+                positive_activations: pos_lp,
+                negative_activations: neg_lp,
+                target_readout_vector: readout.clone(),
+                require_exact_bf16_zero: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let b10_in = tmp.path().join("b10_in.json");
+        std::fs::write(&b10_in, serde_json::to_vec_pretty(&b10_spec).unwrap()).unwrap();
+        let b10_res = compile_category_v2_bundle(&b10_in, true, &tmp.path().join("b10_out.json"))
+            .expect("B10 label-permuted compile");
+        assert_eq!(b10_res.label_permuted_out_json.as_deref(), Some(lp_out.as_path()));
+        let lp_doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&lp_out).unwrap()).unwrap();
+        assert_eq!(
+            lp_doc["label_permuted_intervention_metadata"]["vocab_patches_preserved_verbatim"]
+                .as_bool(),
+            Some(true)
+        );
+        let lp_m = WireCartridgeManifestJson::from_json_str(
+            &std::fs::read_to_string(&lp_out).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lp_m.vocab_patches, vec![vp]);
+
+        // 4. `[B15 — dev_guard negative rows audited in bf16 & recorded in receipt]`:
+        let mut b15_ok_spec = b9_spec.clone();
+        b15_ok_spec.emit_sham_c1_out = None;
+        b15_ok_spec.guard_negative_activations = vec![lk_rows[0].clone()];
+        let b15_ok_in = tmp.path().join("b15_ok_in.json");
+        let b15_ok_out = tmp.path().join("b15_ok_out.json");
+        std::fs::write(&b15_ok_in, serde_json::to_vec_pretty(&b15_ok_spec).unwrap()).unwrap();
+        let b15_bundle = compile_category_v2_bundle(&b15_ok_in, true, &b15_ok_out)
+            .expect("silenced dev_guard negative must pass");
+        assert_eq!(b15_bundle.dev_neg_exact_zero_fraction, Some(1.0));
+        assert!(b15_bundle.dev_neg_max_gate_bf16.is_some_and(|g| g <= -97.5));
+        let b15_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&b15_ok_out).unwrap()).unwrap();
+        assert_eq!(b15_json["dev_neg_exact_zero_fraction"].as_f64(), Some(1.0));
+
+        let mut b15_bad_spec = b15_ok_spec;
+        b15_bad_spec.guard_negative_activations = vec![pos_rows[0].clone()]; // Known firing positive!
+        let b15_bad_in = tmp.path().join("b15_bad_in.json");
+        std::fs::write(&b15_bad_in, serde_json::to_vec_pretty(&b15_bad_spec).unwrap()).unwrap();
+        assert!(
+            compile_category_v2_bundle(&b15_bad_in, true, &tmp.path().join("b15_bad_out.json"))
+                .is_err(),
+            "B15 witness: firing dev_guard negative MUST fail closed"
+        );
+
+        // 5. `[B16 — sidecar + inline obligation fit vectors change attested capture_sha256]`:
+        let sc_path = tmp.path().join("b16.safetensors");
+        let e1 = vec![{
+            let mut r = vec![0.0_f64; d];
+            r[1] = 30.0;
+            r
+        }];
+        let neg_sc = vec![{
+            let mut r = vec![0.0_f64; d];
+            r[12] = 30.0;
+            r
+        }];
+        write_f64_row_matrices_sidecar(
+            &sc_path,
+            &BTreeMap::from([
+                ("positive_activations".into(), e1.as_slice()),
+                ("negative_activations".into(), neg_sc.as_slice()),
+                ("geometry.norm_weight".into(), std::slice::from_ref(&norm_w)),
+            ]),
+        )
+        .unwrap();
+        let (sc_rcpt, _) = bind_and_verify_activation_sidecar(&sc_path, None, None).unwrap();
+        let mk_b16 = |ob_pos: Vec<Vec<f64>>| CategoryV2CompileInputSpec {
+            lowered_circuit_plan_v2: Some(base_plan.clone()),
+            model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
+            base_intermediate_size: Some(64),
+            widened_slots: Some(1),
+            allow_synthetic_fixture_targets: true,
+            activations_safetensors: Some(PathBuf::from("b16.safetensors")),
+            activations_safetensors_sha256: Some(sc_rcpt.raw_safetensors_sha256.clone()),
+            activations_logical_sha256: Some(sc_rcpt.logical_capture_sha256.clone()),
+            slot_obligations: vec![CategorySlotObligationSpec {
+                obligation_id: "b16_ob".into(),
+                layer_idx: 2,
+                positive_activations: ob_pos,
+                target_readout_vector: readout.clone(),
+                require_exact_bf16_zero: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let b16_pure_in = tmp.path().join("b16_pure.json");
+        std::fs::write(
+            &b16_pure_in,
+            serde_json::to_vec_pretty(&mk_b16(Vec::new())).unwrap(),
+        )
+        .unwrap();
+        let out_pure =
+            compile_category_v2_bundle(&b16_pure_in, true, &tmp.path().join("b16_pure_out.json"))
+                .unwrap();
+
+        let e2 = vec![{
+            let mut r = vec![0.0_f64; d];
+            r[2] = 20.0;
+            r
+        }];
+        let b16_e2_in = tmp.path().join("b16_e2.json");
+        std::fs::write(
+            &b16_e2_in,
+            serde_json::to_vec_pretty(&mk_b16(e2)).unwrap(),
+        )
+        .unwrap();
+        let out_e2 =
+            compile_category_v2_bundle(&b16_e2_in, true, &tmp.path().join("b16_e2_out.json"))
+                .unwrap();
+
+        let e3 = vec![{
+            let mut r = vec![0.0_f64; d];
+            r[3] = 20.0;
+            r
+        }];
+        let b16_e3_in = tmp.path().join("b16_e3.json");
+        std::fs::write(
+            &b16_e3_in,
+            serde_json::to_vec_pretty(&mk_b16(e3)).unwrap(),
+        )
+        .unwrap();
+        let out_e3 =
+            compile_category_v2_bundle(&b16_e3_in, true, &tmp.path().join("b16_e3_out.json"))
+                .unwrap();
+
+        let sha_pure = out_pure
+            .manifest
+            .header
+            .as_ref()
+            .and_then(|h| h.capture_sha256.as_deref())
+            .unwrap();
+        let sha_e2 = out_e2
+            .manifest
+            .header
+            .as_ref()
+            .and_then(|h| h.capture_sha256.as_deref())
+            .unwrap();
+        let sha_e3 = out_e3
+            .manifest
+            .header
+            .as_ref()
+            .and_then(|h| h.capture_sha256.as_deref())
+            .unwrap();
+        assert_eq!(sha_pure, sc_rcpt.logical_capture_sha256);
+        assert_ne!(sha_e2, sha_pure);
+        assert_ne!(sha_e3, sha_e2);
+        assert_ne!(sha_e3, sha_pure);
+
+        // 6. `[C7 — topology-free canonical Qwen3 rejects explicit OnePlusOffset]`:
+        let mut c7_bad = b9_spec;
+        c7_bad.emit_sham_c1_out = None;
+        c7_bad.rmsnorm_convention = Some(RmsNormWeightConvention::OnePlusOffset);
+        let c7_bad_in = tmp.path().join("c7_bad_in.json");
+        std::fs::write(&c7_bad_in, serde_json::to_vec_pretty(&c7_bad).unwrap()).unwrap();
+        assert!(
+            compile_category_v2_bundle(&c7_bad_in, true, &tmp.path().join("c7_bad_out.json"))
+                .is_err(),
+            "C7 witness: canonical dense Qwen3 with topology=None MUST reject OnePlusOffset"
+        );
+
+        let mut c7_q35_bad = c7_bad;
+        c7_q35_bad.model_family = Some("Qwen/Qwen3.5-0.8B-Base".into());
+        c7_q35_bad.rmsnorm_convention = Some(RmsNormWeightConvention::DirectWeight);
+        let c7_q35_bad_in = tmp.path().join("c7_q35_bad_in.json");
+        std::fs::write(
+            &c7_q35_bad_in,
+            serde_json::to_vec_pretty(&c7_q35_bad).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            compile_category_v2_bundle(
+                &c7_q35_bad_in,
+                true,
+                &tmp.path().join("c7_q35_bad_out.json")
+            )
+            .is_err(),
+            "canonical Qwen3.5 with topology=None MUST reject DirectWeight"
         );
     }
 }

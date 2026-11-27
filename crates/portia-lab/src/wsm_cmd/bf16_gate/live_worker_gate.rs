@@ -3,7 +3,8 @@
 use super::manifest_and_sidecar::{
     classify_dtype_qualification, parse_gate_manifest, resolve_bf16_gate_checkpoint_dir,
     run_static_export_physical_gate_for_manifest, sidecar_bf16_max_abs_diff,
-    verified_optional_mlp_input_row_l2_diff, ReplyDtypeAccumulator, StaticExportPhysicalGateInput,
+    verified_optional_mlp_input_row_l2_diff, verify_sidecar_logits_against_reply,
+    ReplyDtypeAccumulator, StaticExportPhysicalGateInput,
 };
 use super::{
     Bf16SilenceBankSummary, Bf16SilenceGateReport, Bf16SilenceGateThresholds,
@@ -107,6 +108,11 @@ pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
         "expected cartridge_mounted=false after reloading 'none'"
     );
 
+    let measured_vocab = worker
+        .provenance
+        .measured_hello
+        .as_ref()
+        .map(|h| h.vocab_size);
     let sidecar_tmp = tempfile::tempdir().context("failed creating bf16 sidecar tempdir")?;
     let mut stock_replies = Vec::with_capacity(prefix_token_batches.len());
     let mut stock_sidecars = Vec::with_capacity(prefix_token_batches.len());
@@ -135,14 +141,17 @@ pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
             "stock inspect_bf16_forward did not emit required sidecar file {} on prefix {idx}",
             sidecar_path.display()
         );
-        let _ = sidecar_bf16_max_abs_diff(&sidecar_path, &sidecar_path, "logits").ok_or_else(
-            || {
+        verify_sidecar_logits_against_reply(&sidecar_path, batch.len(), measured_vocab, &reply)
+            .with_context(|| {
+                format!("stock bf16 `logits` sidecar failed validation on prefix {idx}")
+            })?;
+        let _ = sidecar_bf16_max_abs_diff(&sidecar_path, &sidecar_path, "logits", batch.len())
+            .ok_or_else(|| {
                 anyhow::anyhow!(
                     "stock bf16 `logits` sidecar {} is invalid, non-2D, or contains non-finite values on prefix {idx}",
                     sidecar_path.display()
                 )
-            },
-        )?;
+            })?;
         for &layer in &effective_layers {
             let lk = LayerIndex::new(layer);
             let stock_l = reply.layers.get(&lk).ok_or_else(|| {
@@ -158,6 +167,7 @@ pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
                 &sidecar_path,
                 &sidecar_path,
                 &format!("mlp_input.{layer}"),
+                batch.len(),
             )?;
         }
         stock_replies.push(reply);
@@ -209,6 +219,24 @@ pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
             "worker PID changed during cartridge in-place reload: expected {initial_pid}, got {}",
             active_reload.worker_pid
         );
+        ensure!(
+            active_reload.cartridge_mounted,
+            "expected cartridge_mounted=true after mounting active cartridge {}",
+            cartridge_path.display()
+        );
+        ensure!(
+            active_reload.cartridge_sha256.is_some()
+                || active_reload.mounted_banks_sha256.is_some(),
+            "active reload reply omitted both cartridge_sha256 and mounted_banks_sha256 for {}",
+            cartridge_path.display()
+        );
+        if let Some(ref obs_sha) = active_reload.cartridge_sha256 {
+            ensure!(
+                obs_sha.eq_ignore_ascii_case(&cartridge_sha256),
+                "active reload cartridge_sha256 ({obs_sha}) != expected ({cartridge_sha256}) for {}",
+                cartridge_path.display()
+            );
+        }
 
         let n_f64 = prefix_token_batches.len() as f64;
         for (bank_ord, &bank) in swept_banks.iter().enumerate() {
@@ -279,6 +307,19 @@ pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
                     active_sidecar.is_file()
                 );
 
+                verify_sidecar_logits_against_reply(
+                    &active_sidecar,
+                    batch.len(),
+                    measured_vocab,
+                    &active_reply,
+                )
+                .with_context(|| {
+                    format!(
+                        "active bf16 `logits` sidecar failed validation on bank {} prefix {idx}",
+                        bank.wire_key()
+                    )
+                })?;
+
                 if active_reply.argmax_token_id == stock_reply.argmax_token_id {
                     bank_argmax_matches += 1;
                 }
@@ -288,16 +329,20 @@ pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
                     bank_sha_matches += 1;
                 }
 
-                let prefix_logit_diff =
-                    sidecar_bf16_max_abs_diff(stock_sidecar, &active_sidecar, "logits")
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "failed computing exact finite 2D `[seq, vocab]` bf16 `logits` max_abs_diff between sidecars {} and {} on bank {} prefix {idx}",
-                                stock_sidecar.display(),
-                                active_sidecar.display(),
-                                bank.wire_key()
-                            )
-                        })?;
+                let prefix_logit_diff = sidecar_bf16_max_abs_diff(
+                    stock_sidecar,
+                    &active_sidecar,
+                    "logits",
+                    batch.len(),
+                )
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "failed computing exact finite 2D `[seq, vocab]` bf16 `logits` max_abs_diff between sidecars {} and {} on bank {} prefix {idx}",
+                        stock_sidecar.display(),
+                        active_sidecar.display(),
+                        bank.wire_key()
+                    )
+                })?;
                 bank_logit_diff = bank_logit_diff.max(prefix_logit_diff);
 
                 for &layer in &effective_layers {
@@ -347,6 +392,7 @@ pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
                         stock_sidecar,
                         &active_sidecar,
                         &format!("mlp_input.{layer}"),
+                        batch.len(),
                     )?;
                     let mediated_drift = sidecar_drift_opt
                         .unwrap_or_else(|| (end_to_end_write - direct_write).abs())
@@ -537,6 +583,10 @@ pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
         .or_else(|| per_bank.first())
         .map_or(CartridgeBank::Base, |b| b.bank);
     let gate_holds = all_banks_hold && qual.dtype_ok;
+    let production_bf16_qualified = gate_holds
+        && compute_dtype == "bfloat16"
+        && obs.observed_native_bf16 == Some(true)
+        && qual.qualification_tier == "qualified_bf16";
 
     Ok(Bf16SilenceGateReport {
         worker_pid: initial_pid,
@@ -556,6 +606,7 @@ pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
         exact_logits_sha256_match_fraction: min_sha_match_fraction,
         per_layer: global_layer_acc.into_values().collect(),
         thresholds: thresholds.clone(),
+        production_bf16_qualified,
         gate_holds,
     })
 }
