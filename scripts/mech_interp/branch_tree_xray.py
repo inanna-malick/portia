@@ -1826,7 +1826,7 @@ def _build_pair_dark_atlas_profile(
 
         if neuron_atp_res is not None and neuron_atp_res.get("top_atp_neurons"):
             cands = list(neuron_atp_res["top_atp_neurons"])
-            neg_cands = [r for r in cands if float(r["atp_star"]) < 0.0]
+            neg_cands = [r for r in cands if float(r["atp_star"]) < -1e-6]
             chosen = min(neg_cands, key=lambda r: float(r["atp_star"])) if neg_cands else cands[0]
             rec_l = int(chosen["layer"])
             rec_c = int(chosen["col"])
@@ -2256,7 +2256,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         return box
 
     with CartridgeBankMounter(model, manifest) as mounter:
-        m_tot_width = int(layers[0].mlp.gate_proj.weight.shape[0]) if n_layers > 0 else 0
+        m_tot_width = max((int(blk.mlp.gate_proj.weight.shape[0]) for blk in layers), default=0)
         arm_a_manifest = manifest if has_pass_sibling else None
         if arm_a_manifest is None and manifest is not None:
             mounter.mount_stock_w0()
@@ -2269,9 +2269,10 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         w_eff_cpu = w_u.cpu().float() * final_norm_w.cpu().float().unsqueeze(0)
         neuron_records: List[Dict[str, Any]] = []
         for li in range(n_layers):
-            scores = (am_f[li] - am_p[li]) * (0.5 * (gm_f[li] + gm_p[li]))
-            m_tot = int(scores.shape[0])
-            wd_col = layers[li].mlp.down_proj.weight.detach().float().cpu()[:, :m_tot]
+            wd_raw = layers[li].mlp.down_proj.weight.detach().float().cpu()
+            m_tot = min(int(am_f[li].shape[0]), int(wd_raw.shape[1]))
+            scores = (am_f[li][:m_tot] - am_p[li][:m_tot]) * (0.5 * (gm_f[li][:m_tot] + gm_p[li][:m_tot]))
+            wd_col = wd_raw[:, :m_tot]
             top_vals, top_cols = torch.topk(scores.abs(), k=min(6, m_tot))
             for v_abs, c_idx in zip(top_vals.tolist(), top_cols.tolist()):
                 is_slot = base_m > 0 and c_idx >= base_m

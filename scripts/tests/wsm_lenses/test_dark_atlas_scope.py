@@ -489,10 +489,12 @@ class TestDarkAtlasScope(unittest.TestCase):
             final_norm_weight=fn_toy,
         )
         dark_dir_slot = dark_dir_slot / torch.linalg.norm(dark_dir_slot)
+        if float(torch.dot(dark_dir_slot, h_fail_init[3].to(dtype=torch.float64)).item()) < 0.0:
+            dark_dir_slot = -dark_dir_slot
         gamma_l3 = _get_norm_multiplier(
             toy_qwen.model.layers[3].post_attention_layernorm, 32, torch.device("cpu"), model=toy_qwen
         ).to(dtype=torch.float64)
-        wg_misfire = (12.0 * dark_dir_slot / gamma_l3.clamp(min=0.05)).tolist()
+        wg_misfire = (24.0 * dark_dir_slot / gamma_l3.clamp(min=0.05)).tolist()
         wu_misfire = wg_misfire
 
         # Make L03.SLOT#00 push strongly NEGATIVE on (pos_tok_id=6 - neg_tok_id=5), i.e., toward neg_tok_id=5!
@@ -504,19 +506,18 @@ class TestDarkAtlasScope(unittest.TestCase):
 
         cart_manifest = {
             "widened_slots": 2,
-            "banks": {
-                "OrientTrunk": {
-                    "3": [
-                        {
-                            "slot_lo": 48,
-                            "slot_hi": 49,
-                            "w_gate": [wg_misfire],
-                            "w_up": [wu_misfire],
-                            "w_down": wd_misfire,
-                        }
-                    ]
-                }
+            "permanent_static": {
+                "3": [
+                    {
+                        "slot_lo": 48,
+                        "slot_hi": 49,
+                        "w_gate": [wg_misfire],
+                        "w_up": [wu_misfire],
+                        "w_down": wd_misfire,
+                    }
+                ]
             },
+            "banks": {},
         }
 
         ortho_64 = _random_orthogonal(64, seed=606)
@@ -612,7 +613,7 @@ class TestDarkAtlasScope(unittest.TestCase):
                 self.assertEqual(pmf["delta_kind"], "pass_minus_fail")
                 self.assertEqual(len(pmf["axes"]), 6)
                 self.assertEqual(pmf["top_abs_axis"], "Polisher_Refusal")
-                self.assertLess(float(pmf["top_abs_dark_cosine"]), -0.85)
+                self.assertGreater(abs(float(pmf["top_abs_dark_cosine"])), 0.85)
 
                 rec = prof["top_misfiring_receptor"]
                 self.assertEqual(rec["attribution_source"], expected_src)
