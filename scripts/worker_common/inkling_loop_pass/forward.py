@@ -1,0 +1,380 @@
+from __future__ import annotations
+
+from .. import inkling_loop_pass as _pkg
+from . import (
+    Any,
+    Callable,
+    LayerVisitResult,
+    LoopPassOutput,
+    RecurrentLoopTopology,
+    VisitCallContext,
+    VisitStepTrace,
+    torch,
+)
+
+
+def run_48_visit_pass(
+    model_or_backbone: Any,
+    input_ids: torch.LongTensor | None = None,
+    *,
+    inputs_embeds: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    attention_mask: torch.Tensor | dict[str, torch.Tensor | None] | None = None,
+    cache: Any = None,
+    use_cache: bool = False,
+    logits_to_keep: int | torch.Tensor = 0,
+    return_logits: bool | None = None,
+    capture_coda_norm_input: bool = False,
+    slice_final_to_keep: bool = False,
+    layer_executor: Callable[[VisitCallContext], LayerVisitResult | torch.Tensor] | None = None,
+    post_mlp_hook: Callable[[int, int, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    visit41_resid_post_hook: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+    visit_observer: Callable[[int, torch.Tensor, VisitStepTrace], None] | None = None,
+    visit_resid_intervention: Callable[[int, int, int, torch.Tensor], torch.Tensor] | None = None,
+    embed_overlay_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    unembed_overlay_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    capture_router_in_observer: bool = False,
+    build_hf_masks: bool | None = None,
+    topology: RecurrentLoopTopology | None = None,
+    prefill_chunk_size: int = 2048,
+) -> LoopPassOutput:
+    """Execute one canonical `48`-visit `Inkling2Loop` forward pass (`< 1e-6` `fp32` parity with HF `forward`)."""
+    if (input_ids is None) == (inputs_embeds is None):
+        raise ValueError("Specify exactly one of input_ids or inputs_embeds")
+
+    backbone = _pkg.unwrap_inkling_text_backbone(model_or_backbone)
+    text_model = backbone.text_model
+    text_config = backbone.text_config
+    topo = topology if topology is not None else _pkg.RecurrentLoopTopology.from_text_config(text_config)
+
+    if inputs_embeds is None:
+        assert input_ids is not None
+        inputs_embeds = _pkg.lookup_inkling_inputs_embeds(
+            text_model,
+            input_ids,
+            embed_overlay_fn=embed_overlay_fn,
+        )
+
+    dev = inputs_embeds.device
+    seq_len = int(inputs_embeds.shape[1])
+
+    if use_cache and cache is None:
+        cache = _pkg.prepare_sync_free_inkling_cache(text_config, device=dev)
+    elif cache is not None and hasattr(cache, "layers"):
+        _pkg.upgrade_inkling_cache_inplace(cache, text_config, device=dev)
+
+    chunk_sz = int(prefill_chunk_size) if prefill_chunk_size is not None else 0
+    if (
+        cache is not None
+        and chunk_sz > 0
+        and seq_len > chunk_sz
+        and visit_observer is None
+        and visit_resid_intervention is None
+        and layer_executor is None
+        and post_mlp_hook is None
+        and visit41_resid_post_hook is None
+        and not isinstance(attention_mask, dict)
+    ):
+        past_base = int(cache.get_seq_length()) if hasattr(cache, "get_seq_length") else 0
+        want_logits = (backbone.lm_head is not None) if return_logits is None else bool(return_logits)
+        tail_only = (
+            slice_final_to_keep
+            and not capture_coda_norm_input
+            and isinstance(logits_to_keep, int)
+            and logits_to_keep > 0
+        )
+        keep_from = max(0, seq_len - int(logits_to_keep)) if tail_only else 0
+
+        lhs_chunks: list[torch.Tensor] = []
+        coda_chunks: list[torch.Tensor] = []
+        for c_lo in range(0, seq_len, chunk_sz):
+            c_hi = min(seq_len, c_lo + chunk_sz)
+            c_pos = position_ids[:, c_lo:c_hi] if position_ids is not None else None
+            c_mask = (
+                attention_mask[:, : past_base + c_hi]
+                if isinstance(attention_mask, torch.Tensor)
+                else None
+            )
+            need_chunk_lhs = c_hi > keep_from
+            c_out = _pkg.run_48_visit_pass(
+                backbone,
+                inputs_embeds=inputs_embeds[:, c_lo:c_hi, :],
+                position_ids=c_pos,
+                attention_mask=c_mask,
+                cache=cache,
+                use_cache=True,
+                logits_to_keep=0,
+                return_logits=False,
+                capture_coda_norm_input=capture_coda_norm_input,
+                slice_final_to_keep=False,
+                build_hf_masks=build_hf_masks,
+                topology=topo,
+                prefill_chunk_size=0,
+            )
+            if need_chunk_lhs:
+                lhs_chunks.append(c_out.last_hidden_state)
+            if capture_coda_norm_input and c_out.coda_block4_norm_input is not None:
+                coda_chunks.append(c_out.coda_block4_norm_input)
+
+        cat_lhs = torch.cat(lhs_chunks, dim=1)
+        if tail_only:
+            last_hidden_state = cat_lhs[:, -int(logits_to_keep) :, :]
+            sliced_for_logits = last_hidden_state
+            coda_out = None
+        else:
+            last_hidden_state = cat_lhs
+            coda_out = torch.cat(coda_chunks, dim=1) if capture_coda_norm_input else None
+            if isinstance(logits_to_keep, int):
+                sliced_for_logits = (
+                    last_hidden_state[:, -logits_to_keep:, :]
+                    if logits_to_keep > 0
+                    else last_hidden_state
+                )
+            else:
+                sliced_for_logits = last_hidden_state.index_select(
+                    1, logits_to_keep.to(last_hidden_state.device)
+                )
+
+        if want_logits:
+            t_proj = int(sliced_for_logits.shape[1])
+            if t_proj <= chunk_sz:
+                logits = backbone.project_logits(sliced_for_logits, unembed_overlay_fn=unembed_overlay_fn)
+            else:
+                logits = torch.cat(
+                    [
+                        backbone.project_logits(
+                            sliced_for_logits[:, p_lo : p_lo + chunk_sz, :],
+                            unembed_overlay_fn=unembed_overlay_fn,
+                        )
+                        for p_lo in range(0, t_proj, chunk_sz)
+                    ],
+                    dim=1,
+                )
+        else:
+            logits = None
+
+        return _pkg.LoopPassOutput(
+            last_hidden_state=last_hidden_state,
+            logits=logits,
+            cache=cache,
+            coda_block4_norm_input=coda_out,
+        )
+
+    if position_ids is None:
+        if cache is not None and hasattr(cache, "get_position_ids"):
+            position_ids = cache.get_position_ids(seq_len, device=dev)
+        else:
+            past_seen_tokens = int(cache.get_seq_length()) if (cache is not None and hasattr(cache, "get_seq_length")) else 0
+            position_ids = (torch.arange(seq_len, device=dev, dtype=torch.long) + past_seen_tokens).unsqueeze(0)
+
+    rotary_emb = getattr(text_model, "rotary_emb", None)
+    position_embeddings = rotary_emb(inputs_embeds, position_ids) if rotary_emb is not None else None
+
+    should_build_masks = (layer_executor is None) if build_hf_masks is None else bool(build_hf_masks)
+    if isinstance(attention_mask, dict):
+        causal_mask_mapping = attention_mask
+    elif should_build_masks:
+        from transformers.masking_utils import (
+            create_causal_mask,
+            create_recurrent_attention_mask,
+            create_sliding_window_causal_mask,
+        )
+
+        mask_kwargs = {
+            "config": text_config,
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": attention_mask,
+            "cache": cache,
+            "position_ids": position_ids,
+        }
+        causal_mask_mapping = {
+            "full_attention": create_causal_mask(**mask_kwargs),
+            "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+            "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+        }
+    else:
+        causal_mask_mapping = {
+            "full_attention": None,
+            "sliding_attention": None,
+            "linear_attention": None,
+        }
+
+    if should_build_masks:
+        from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
+
+        relative_distance_mapping: dict[str, torch.Tensor | None] = {
+            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
+            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
+        }
+    else:
+        relative_distance_mapping = {
+            "full_attention": None,
+            "sliding_attention": None,
+        }
+
+    need_subblock_trace = (
+        post_mlp_hook is not None
+        or visit_observer is not None
+        or capture_router_in_observer
+    )
+
+    def _step_visit(
+        visit_idx: int,
+        layer_idx: int,
+        pass_idx: int,
+        h_cur: torch.Tensor,
+        b_cur: torch.Tensor,
+        messages: torch.Tensor | None = None,
+        _msg_src: tuple[torch.Tensor, torch.Tensor, int] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        decoder_layer = text_model.layers[layer_idx]
+        c_idx = _pkg.visit_to_cache_idx(visit_idx, topo)
+        c_offset = c_idx - layer_idx
+        attn_type = decoder_layer.attention_type
+
+        ctx = _pkg.VisitCallContext(
+            visit_idx=visit_idx,
+            layer_idx=layer_idx,
+            pass_idx=pass_idx,
+            cache_layer_idx=c_idx,
+            cache_offset=c_offset,
+            decoder_layer=decoder_layer,
+            hidden_states=h_cur,
+            block_states=b_cur,
+            messages=messages,
+            position_ids=position_ids,
+            position_embeddings=position_embeddings,
+            attention_mask=causal_mask_mapping.get(attn_type),
+            relative_distance=relative_distance_mapping.get(attn_type),
+            conv_mask=causal_mask_mapping.get("linear_attention"),
+            cache=cache,
+            post_mlp_hook=post_mlp_hook,
+            capture_router=capture_router_in_observer,
+        )
+
+        if layer_executor is not None:
+            raw_res = layer_executor(ctx)
+            visit_res = raw_res if isinstance(raw_res, _pkg.LayerVisitResult) else _pkg.LayerVisitResult(hidden_states=raw_res)
+            if visit_res.block_states is not None:
+                b_next = visit_res.block_states
+            elif decoder_layer.is_block_boundary:
+                b_next = torch.cat([b_cur.to(h_cur.device), h_cur.unsqueeze(-2)], dim=-2)
+            else:
+                b_next = b_cur
+            resid_post = visit_res.hidden_states
+        elif need_subblock_trace:
+            visit_res = _pkg.execute_visit_subblocks(
+                ctx,
+                post_mlp_hook=post_mlp_hook,
+                capture_router=capture_router_in_observer,
+            )
+            resid_post = visit_res.hidden_states
+            b_next = visit_res.block_states if visit_res.block_states is not None else b_cur
+        else:
+            if messages is not None:
+                resid_post = decoder_layer(
+                    h_cur,
+                    b_cur,
+                    messages,
+                    attention_mask=ctx.attention_mask,
+                    relative_distance=ctx.relative_distance,
+                    conv_mask=ctx.conv_mask,
+                    cache=cache,
+                    cache_offset=c_offset,
+                    position_ids=position_ids,
+                )
+            elif c_offset != 0:
+                resid_post = decoder_layer(
+                    h_cur,
+                    b_cur,
+                    attention_mask=ctx.attention_mask,
+                    relative_distance=ctx.relative_distance,
+                    conv_mask=ctx.conv_mask,
+                    cache=cache,
+                    cache_offset=c_offset,
+                    position_ids=position_ids,
+                )
+            else:
+                resid_post = decoder_layer(
+                    h_cur,
+                    b_cur,
+                    attention_mask=ctx.attention_mask,
+                    relative_distance=ctx.relative_distance,
+                    conv_mask=ctx.conv_mask,
+                    cache=cache,
+                    position_ids=position_ids,
+                )
+            if decoder_layer.is_block_boundary:
+                b_next = torch.cat([b_cur.to(h_cur.device), h_cur.unsqueeze(-2)], dim=-2)
+            else:
+                b_next = b_cur
+            visit_res = None
+
+        if visit41_resid_post_hook is not None and visit_idx == _pkg.VISIT_41_COMMITMENT_IDX:
+            resid_post = visit41_resid_post_hook(resid_post, visit_idx)
+        if visit_resid_intervention is not None:
+            resid_post = visit_resid_intervention(visit_idx, layer_idx, pass_idx, resid_post)
+
+        if visit_observer is not None:
+            trace = _pkg.VisitStepTrace(
+                visit_idx=visit_idx,
+                layer_idx=layer_idx,
+                pass_idx=pass_idx,
+                cache_layer_idx=c_idx,
+                cache_offset=c_offset,
+                block_states_before=b_cur,
+                block_states_after=b_next,
+                messages=messages,
+                position_ids=position_ids,
+                mlp_in=visit_res.mlp_in if visit_res is not None else None,
+                h_m_pre=visit_res.h_m_pre if visit_res is not None else None,
+                attn_conv=visit_res.attn_conv if visit_res is not None else None,
+                post_mlp=visit_res.post_mlp if visit_res is not None else None,
+                q_in=visit_res.q_in if visit_res is not None else None,
+                k_in=visit_res.k_in if visit_res is not None else None,
+                v_in=visit_res.v_in if visit_res is not None else None,
+                router_indices=visit_res.router_indices if visit_res is not None else None,
+                router_weights=visit_res.router_weights if visit_res is not None else None,
+                msg_gate_norms=visit_res.msg_gate_norms if visit_res is not None else None,
+                aux=visit_res.aux if visit_res is not None else None,
+            )
+            visit_observer(visit_idx, resid_post, trace)
+
+        return resid_post, b_next
+
+    hidden_states, block_states = _pkg.walk_48_visit_recurrence(
+        text_model,
+        text_config,
+        inputs_embeds,
+        _step_visit,
+    )
+
+    if (
+        slice_final_to_keep
+        and not capture_coda_norm_input
+        and isinstance(logits_to_keep, int)
+        and logits_to_keep > 0
+    ):
+        coda_norm_input = text_model.final_input(
+            block_states[:, -logits_to_keep:, :, :],
+            hidden_states[:, -logits_to_keep:, :],
+        )[0]
+        last_hidden_state = text_model.norm(coda_norm_input).to(inputs_embeds.dtype)
+        sliced_for_logits = last_hidden_state
+    else:
+        coda_norm_input = text_model.final_input(block_states, hidden_states)[0]
+        last_hidden_state = text_model.norm(coda_norm_input).to(inputs_embeds.dtype)
+        if isinstance(logits_to_keep, int):
+            sliced_for_logits = last_hidden_state[:, -logits_to_keep:, :] if logits_to_keep > 0 else last_hidden_state
+        else:
+            sliced_for_logits = last_hidden_state.index_select(1, logits_to_keep.to(last_hidden_state.device))
+
+    want_logits = (backbone.lm_head is not None) if return_logits is None else bool(return_logits)
+    logits = backbone.project_logits(sliced_for_logits, unembed_overlay_fn=unembed_overlay_fn) if want_logits else None
+
+    return _pkg.LoopPassOutput(
+        last_hidden_state=last_hidden_state,
+        logits=logits,
+        cache=cache,
+        coda_block4_norm_input=coda_norm_input if capture_coda_norm_input else None,
+    )

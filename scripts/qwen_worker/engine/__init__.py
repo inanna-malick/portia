@@ -1,0 +1,408 @@
+"""`LiveQwen35Engine` dumb-tensor PyTorch + `llguidance` execution engine."""
+from __future__ import annotations
+
+import copy
+import gc
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from worker_common.banks import (
+    _GPT2_UNICODE_TO_BYTE,
+    _clone_past_key_values,
+    _load_explicit_cartridge_file,
+    _normalize_kv_slot_id,
+    cartridge_family,
+    compute_mounted_qwen_banks_sha256,
+    normalize_bank_key,
+    resolve_fallback_bank_key,
+    validate_mlp_bundle_tensors as validate_bundle_tensors,
+)
+from worker_common.checkpoint import (
+    _load_checkpoint_local_first,
+    _resolve_startup_load_dtype,
+    compute_measured_worker_hello,
+    try_resolve_cached_snapshot_dir,
+    unwrap_text_backbone as _unwrap_language_model,
+)
+from worker_common.grammar import (
+    GrammarCache,
+    PinnedGpuBitmaskBuffer,
+    _is_unconstrained_grammar_spec,
+    llguidance,
+)
+from worker_common.sampling import sample_next_token
+from worker_common.utf8_stream import IncrementalUtf8Decoder
+
+from ..kv_slot import _KvSlotState, _new_utf8_decoder
+from ..mlp_banks import _MlpBankAndDeviceMixin
+
+_QWEN_PHASE_IDLE: str = "idle_committed"
+_QWEN_PHASE_LEASED: str = "leased"
+_QWEN_PHASE_POISONED: str = "poisoned"
+_QWEN_CAPABILITIES: tuple[str, ...] = (
+    "clone_kv_slot",
+    "generate_deflated_siblings",
+    "generate_raw_tokens",
+    "inspect_bf16_forward",
+    "reload_cartridge",
+)
+
+from .kv_slots import _KvSlotLifecycle
+from .session import _EngineSession
+from .generation import _TokenGeneration
+
+class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpBankAndDeviceMixin):
+    """Pure PyTorch + `llguidance` dumb-tensor & intra-layer SwiGLU weight-bank engine."""
+
+    def __init__(
+        self,
+        model_path: str,
+        cartridge_json: str | None = None,
+        *,
+        model_family: str | None = None,
+        allow_cartridge_model_mismatch: bool = False,
+    ) -> None:
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        os.environ.setdefault("TRANSFORMERS_NO_TORCHVISION", "1")
+        import torch
+        import transformers
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+        from transformers.utils.hub import cached_file
+
+        transformers.utils.logging.set_verbosity_error()
+        self.torch = torch
+        requested_model = model_path.strip()
+        resolved = self._resolve_model_path(requested_model)
+        cpath = _load_explicit_cartridge_file(cartridge_json)
+        cartridge_bytes = cpath.read_bytes() if cpath is not None else None
+        raw_bundle = json.loads(cartridge_bytes) if cartridge_bytes is not None else None
+        artifact_family = cartridge_family(raw_bundle) if raw_bundle is not None else None
+
+        env_dev = os.environ.get("PORTIA_DEVICE", "").strip().lower()
+        use_cuda = bool(getattr(torch, "cuda", None) and torch.cuda.is_available()) and env_dev not in ("cpu", "mps")
+        use_mps = (env_dev == "mps" or (not use_cuda and env_dev != "cpu")) and bool(
+            getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
+        )
+        self.device = torch.device("cuda" if use_cuda else ("mps" if use_mps else "cpu"))
+        self.load_dtype = _resolve_startup_load_dtype(torch)
+
+        self.tokenizer, self.model, loaded_revision, resolved = _load_checkpoint_local_first(
+            requested_model=requested_model,
+            resolved_model=resolved,
+            load_dtype=self.load_dtype,
+            transformers_mod=transformers,
+            cached_file_fn=cached_file,
+            auto_config_cls=AutoConfig,
+            auto_tokenizer_cls=AutoTokenizer,
+            auto_model_cls=AutoModelForCausalLM,
+        )
+        decoder_layers = _unwrap_language_model(self.model).layers
+        first_mlp = decoder_layers[0].mlp
+        self.base_intermediate_size = int(first_mlp.gate_proj.weight.shape[0])
+        self.d_model = int(first_mlp.gate_proj.weight.shape[1])
+        self.reserved_slots, self.extended_intermediate_size = 128, self.base_intermediate_size
+        self.modified_layers, self.cartridges, self.permanent_static_layers, self.manifest_mode_grammars = set(), {}, {}, {}
+        self.active_bank = "Uninitialized"
+        self._in_mux_scope = False
+        self._worker_poisoned = False
+        self._worker_poison_reason: str | None = None
+        self._mounted_banks_sha256: str | None = None
+        self._kv_slots: dict[str, _KvSlotState] = {"default": _KvSlotState()}
+        self._active_kv_slot_id: str = "default"
+        self._cached_ll_bitmasks = None
+        self._bitmask_buffer: PinnedGpuBitmaskBuffer | None = None
+        self.ll_tokenizer: Any = llguidance.hf.from_tokenizer(self.tokenizer) if llguidance is not None else None
+        q_vocab = int(getattr(self.ll_tokenizer, "vocab_size", len(self.tokenizer)))
+        self.grammar_cache = GrammarCache(
+            max_entries=64,
+            ll_tokenizer=self.ll_tokenizer,
+            tokenizer=self.tokenizer,
+            natural_vocab_limit=q_vocab,
+        )
+        self.runtime_provenance: dict[str, Any] = {}
+
+        try:
+            self.model.to(self.device).eval()
+        except (NotImplementedError, RuntimeError, TypeError):
+            if self.device.type != "mps":
+                raise
+            self._fallback_mps_to_cpu()
+            self.model.eval()
+
+        # Verify measured model identity BEFORE mounting cartridge so family/geometry mismatches fail closed (`R2-19`):
+        pre_hello, _ = compute_measured_worker_hello(
+            model=self.model,
+            tokenizer=self.tokenizer,
+            resolved_model_path=resolved,
+            requested_model=requested_model,
+            explicit_model_family=model_family,
+            cartridge_model_family=artifact_family,
+            load_dtype=self.load_dtype,
+            base_intermediate_size_override=self.base_intermediate_size,
+            extended_intermediate_size_override=self.extended_intermediate_size,
+            mounted_banks_sha256=None,
+            capabilities=_QWEN_CAPABILITIES,
+            allow_mismatch=bool(allow_cartridge_model_mismatch),
+        )
+
+        if raw_bundle is not None:
+            validate_bundle_tensors(
+                raw_bundle,
+                d_model=self.d_model,
+                base_m=self.base_intermediate_size,
+                num_layers=len(decoder_layers),
+            )
+            self._load_and_widen_cartridge_bundle(raw_bundle)
+            # Perform initial mount to `Base` (installing permanent_static if any) before reporting executable_ready:
+            self._mount_bank("Base")
+        else:
+            self._mounted_banks_sha256 = None
+            self.active_bank = "Base"
+
+        measured_hello, compat_key = compute_measured_worker_hello(
+            model=self.model,
+            tokenizer=self.tokenizer,
+            resolved_model_path=resolved,
+            requested_model=requested_model,
+            explicit_model_family=model_family,
+            cartridge_model_family=artifact_family,
+            load_dtype=self.load_dtype,
+            base_intermediate_size_override=self.base_intermediate_size,
+            extended_intermediate_size_override=self.extended_intermediate_size,
+            mounted_banks_sha256=self._mounted_banks_sha256,
+            capabilities=_QWEN_CAPABILITIES,
+            allow_mismatch=bool(allow_cartridge_model_mismatch),
+        )
+        del pre_hello
+        resolved_family = measured_hello["canonical_model_family"]
+        self.runtime_provenance = {
+            "requested_model": requested_model,
+            "resolved_model_family": resolved_family,
+            "cartridge_model_family": artifact_family,
+            "cartridge_sha256": hashlib.sha256(cartridge_bytes).hexdigest() if cartridge_bytes is not None else None,
+            "cartridge_path": str(cpath.resolve()) if cpath else None,
+            "model_mismatch_override": bool(allow_cartridge_model_mismatch),
+            "cartridge_mounted": bool(self.cartridges or self.permanent_static_layers),
+            "actual_model_loaded": True,
+            "checkpoint_revision": loaded_revision,
+            "resolved_model_path": str(resolved),
+            "device": str(self.device),
+            "dtype": str(self.load_dtype),
+            "measured_hello": measured_hello,
+            **({"compatibility_key": compat_key} if compat_key is not None else {}),
+        }
+
+    def ensure_measured_hello(self) -> dict[str, Any] | None:
+        """Return or synthesize `measured_hello` strictly from a loaded `model` (`None` when unloaded)."""
+        prov = getattr(self, "runtime_provenance", None)
+        if isinstance(prov, dict) and isinstance(prov.get("measured_hello"), dict):
+            return prov["measured_hello"]
+        mdl = getattr(self, "model", None)
+        if mdl is None:
+            return None
+        req_model = str(
+            (prov or {}).get("requested_model")
+            or (prov or {}).get("requested_model_id")
+            or getattr(self, "requested_model", "")
+            or ""
+        )
+        res_path = (prov or {}).get("resolved_model_path") or (prov or {}).get("resolved_local_path")
+        hello, compat = compute_measured_worker_hello(
+            model=mdl,
+            tokenizer=getattr(self, "tokenizer", None),
+            resolved_model_path=res_path,
+            requested_model=req_model,
+            explicit_model_family=getattr(self, "model_family", None),
+            cartridge_model_family=(prov or {}).get("cartridge_model_family"),
+            load_dtype=getattr(self, "load_dtype", None),
+            base_intermediate_size_override=getattr(self, "base_intermediate_size", None),
+            extended_intermediate_size_override=getattr(self, "extended_intermediate_size", None),
+            mounted_banks_sha256=getattr(self, "_mounted_banks_sha256", None),
+            capabilities=_QWEN_CAPABILITIES,
+            allow_mismatch=bool((prov or {}).get("model_mismatch_override", True)),
+        )
+        if isinstance(prov, dict):
+            prov["measured_hello"] = hello
+            if compat is not None and "compatibility_key" not in prov:
+                prov["compatibility_key"] = compat
+        return hello
+
+    def reload_cartridge(
+        self,
+        cartridge_path: str | Path | None = None,
+        *,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Hot-reload or unmount SwiGLU cartridge banks in-place (`0` model reload, `os.getpid()` unchanged)."""
+        if getattr(self, "_worker_poisoned", False):
+            raise RuntimeError(
+                f"worker_poisoned: {getattr(self, '_worker_poison_reason', 'unrecoverable bank mount failure')}"
+            )
+        raw_path_str = "" if cartridge_path is None else str(cartridge_path).strip()
+        is_unmount = raw_path_str.lower() in ("", "none", "stock")
+
+        exp_sha: str | None = None
+        if expected_sha256 is not None and str(expected_sha256).strip():
+            cand_sha = str(expected_sha256).strip().lower()
+            if len(cand_sha) != 64 or any(c not in "0123456789abcdef" for c in cand_sha):
+                raise ValueError(f"expected_sha256 ({expected_sha256!r}) must be a 64-char hex digest")
+            if is_unmount:
+                raise ValueError("expected_sha256 cannot be verified when unmounting cartridge")
+            exp_sha = cand_sha
+
+        prov = self.runtime_provenance if isinstance(getattr(self, "runtime_provenance", None), dict) else {}
+        allow_mismatch = bool(prov.get("model_mismatch_override", False))
+
+        cpath: Path | None = None
+        manifest_sha: str | None = None
+        artifact_family: str | None = None
+        raw_bundle: dict[str, Any] | None = None
+
+        if not is_unmount:
+            cpath = _load_explicit_cartridge_file(raw_path_str)
+            assert cpath is not None
+            raw_bytes = cpath.read_bytes()
+            manifest_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if exp_sha is not None and manifest_sha != exp_sha:
+                raise ValueError(
+                    f"Cartridge manifest SHA-256 mismatch: expected {exp_sha}, got {manifest_sha}"
+                )
+            parsed = json.loads(raw_bytes)
+            if not isinstance(parsed, dict):
+                raise ValueError("Cartridge manifest must be a JSON object")
+            raw_bundle = parsed
+            hdr = raw_bundle.get("header") if isinstance(raw_bundle.get("header"), dict) else {}
+            manifest_base_m = raw_bundle.get("base_intermediate_size", hdr.get("base_intermediate_size"))
+            if (
+                isinstance(manifest_base_m, bool)
+                or not isinstance(manifest_base_m, int)
+                or manifest_base_m != int(self.base_intermediate_size)
+            ):
+                raise ValueError(
+                    f"Cartridge base_intermediate_size ({manifest_base_m!r}) != engine.base_intermediate_size ({self.base_intermediate_size})"
+                )
+            if "base_intermediate_size" in hdr and hdr["base_intermediate_size"] != int(self.base_intermediate_size):
+                raise ValueError("Cartridge header.base_intermediate_size != engine.base_intermediate_size")
+            artifact_family = cartridge_family(raw_bundle)
+            if getattr(self.model, "config", None) is not None:
+                compute_measured_worker_hello(
+                    model=self.model,
+                    tokenizer=getattr(self, "tokenizer", None),
+                    resolved_model_path=prov.get("resolved_model_path") or prov.get("resolved_local_path"),
+                    requested_model=str(prov.get("requested_model") or getattr(self, "requested_model", "") or ""),
+                    explicit_model_family=getattr(self, "model_family", None),
+                    cartridge_model_family=artifact_family,
+                    load_dtype=getattr(self, "load_dtype", None),
+                    base_intermediate_size_override=self.base_intermediate_size,
+                    extended_intermediate_size_override=self.extended_intermediate_size,
+                    mounted_banks_sha256=None,
+                    capabilities=_QWEN_CAPABILITIES,
+                    allow_mismatch=allow_mismatch,
+                )
+            new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle)
+            if max_hi > self.extended_intermediate_size:
+                added = max(int(raw_bundle.get("widened_slots", 128)), max_hi - self.base_intermediate_size)
+                self._widen_mlp_layers(self.base_intermediate_size, added)
+        else:
+            new_carts, new_perm, new_grams, new_mods = {}, {}, {}, set()
+
+        prev_carts = getattr(self, "cartridges", {})
+        prev_perm = getattr(self, "permanent_static_layers", {})
+        prev_grams = getattr(self, "manifest_mode_grammars", {})
+        prev_mods = set(getattr(self, "modified_layers", set()) or set())
+        prev_sha = getattr(self, "_mounted_banks_sha256", None)
+        prev_bank = getattr(self, "active_bank", "Base")
+
+        self.cartridges = new_carts
+        self.permanent_static_layers = new_perm
+        self.manifest_mode_grammars = new_grams
+        self.modified_layers = prev_mods | new_mods
+        self.active_bank = "Uninitialized"
+        try:
+            self._mount_bank("Base")
+        except BaseException:
+            if not getattr(self, "_worker_poisoned", False):
+                self.cartridges = prev_carts
+                self.permanent_static_layers = prev_perm
+                self.manifest_mode_grammars = prev_grams
+                self.modified_layers = prev_mods
+                self._mounted_banks_sha256 = prev_sha
+                self.active_bank = "Uninitialized"
+                try:
+                    self._mount_bank(prev_bank if prev_bank not in ("Uninitialized", "Poisoned") else "Base")
+                except BaseException:
+                    pass
+            raise
+        self.modified_layers = new_mods
+
+        self._mounted_banks_sha256 = compute_mounted_qwen_banks_sha256(
+            self.cartridges,
+            self.permanent_static_layers,
+            torch_mod=self.torch,
+            compute_dtype=getattr(self, "load_dtype", None),
+        )
+
+        slots, _ = self._ensure_kv_slot_table()
+        self._write_model_rope_deltas(None)
+        for slot in slots.values():
+            slot.past_key_values = None
+            slot.rope_deltas = None
+            slot.last_logits = None
+            slot.last_logits_bank = "Uninitialized"
+            slot.mux_state = None
+            slot.mux_spec_sha256 = None
+            slot.kv_banks_sha256 = None
+            slot.active_ll_matcher = None
+            slot.active_grammar_span_key = None
+
+        available_banks = sorted(b for b in self.cartridges.keys() if b != "Base" and self.cartridges[b])
+        has_perm = any(bool(v) for v in self.permanent_static_layers.values())
+        mounted = bool(available_banks or has_perm)
+
+        prov["cartridge_model_family"] = artifact_family
+        prov["cartridge_sha256"] = manifest_sha
+        prov["cartridge_path"] = str(cpath.resolve()) if cpath is not None else None
+        prov["cartridge_mounted"] = mounted
+        if getattr(self.model, "config", None) is not None:
+            hello, compat = compute_measured_worker_hello(
+                model=self.model,
+                tokenizer=getattr(self, "tokenizer", None),
+                resolved_model_path=prov.get("resolved_model_path") or prov.get("resolved_local_path"),
+                requested_model=str(prov.get("requested_model") or getattr(self, "requested_model", "") or ""),
+                explicit_model_family=getattr(self, "model_family", None),
+                cartridge_model_family=artifact_family,
+                load_dtype=getattr(self, "load_dtype", None),
+                base_intermediate_size_override=self.base_intermediate_size,
+                extended_intermediate_size_override=self.extended_intermediate_size,
+                mounted_banks_sha256=self._mounted_banks_sha256,
+                capabilities=_QWEN_CAPABILITIES,
+                allow_mismatch=allow_mismatch,
+            )
+            prov["measured_hello"] = hello
+            if compat is not None:
+                prov["compatibility_key"] = compat
+        elif isinstance(prov.get("measured_hello"), dict):
+            if self._mounted_banks_sha256 is not None:
+                prov["measured_hello"]["mounted_banks_sha256"] = self._mounted_banks_sha256
+            else:
+                prov["measured_hello"].pop("mounted_banks_sha256", None)
+            prov["measured_hello"]["capabilities"] = sorted(_QWEN_CAPABILITIES)
+        self.runtime_provenance = prov
+
+        return {
+            "status": "reloaded_cartridge",
+            "worker_pid": int(os.getpid()),
+            "cartridge_mounted": mounted,
+            "cartridge_sha256": manifest_sha,
+            "mounted_banks_sha256": self._mounted_banks_sha256,
+            "available_banks": available_banks,
+            "has_permanent_static": has_perm,
+        }
+
+
+
+
+QwenStdioWorker = LiveQwen35Engine
