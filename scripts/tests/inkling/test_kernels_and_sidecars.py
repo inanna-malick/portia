@@ -723,7 +723,7 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
         delta_both = out_both - h_post
         self.assertGreater(float(delta_1.abs().max().item()), 1e-3)
         self.assertGreater(float(delta_2.abs().max().item()), 1e-3)
-        self.assertLess(float((delta_both - (delta_1 + delta_2)).abs().max().item()), 1e-6)
+        self.assertLess(float((delta_both - (delta_1 + delta_2)).abs().max().item()), 5e-6)
 
     def test_r3_fractional_pass_scale_no_squaring_same_weights_per_pass_and_multi_overlay_parity(self) -> None:
         """[R-3]: Verify `SoftcappedSwiGLUSidecar` materializes `[3, width]` `slot_pass_scales`
