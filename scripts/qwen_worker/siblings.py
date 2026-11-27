@@ -1495,23 +1495,32 @@ def _build_mux(eng: Any, spec: dict[str, Any]) -> _Mux:
     )
 
 
-def _step_mux(mux: _Mux, tids: list[int]) -> None:
-    """Advance `mux.state` over `tids` via tensor indexing and update `mux.flags_buf` (`[T, B]`) in-place."""
+def _step_mux(mux: _Mux, tids: list[int], *, initial_state: int = 0) -> bool:
+    """Advance `mux.state` over `tids` via tensor indexing, update `mux.flags_buf` (`[T, B]`) in-place,
+    and return True iff any visited step entered `state != initial_state` or enabled a non-Base bank."""
     if not tids:
-        return
+        return False
     rows: list[torch.Tensor] = []
     v_lim = int(mux.class_of_vocab.shape[0])
+    non_base_cols = [bi for bi, bname in enumerate(mux.bank_names) if bname != "Base"]
+    any_active = False
     for tid in tids:
         idx = int(tid)
         if not (0 <= idx < v_lim):
             raise ValueError(f"Token ID {idx} out of bounds for register_mux vocab ({v_lim})")
         c = mux.class_of_vocab[idx]
         mux.state = mux.transition_table[mux.state, c]
-        rows.append(mux.state_bank_enable[mux.state])
+        row = mux.state_bank_enable[mux.state]
+        rows.append(row)
+        if not any_active:
+            st_int = int(mux.state.item())
+            if st_int != initial_state or any(float(row[bi].item()) >= 0.5 for bi in non_base_cols):
+                any_active = True
     stacked = torch.stack(rows, dim=0).contiguous()
     with torch.no_grad():
         mux.flags_buf.resize_(stacked.shape)
         mux.flags_buf.copy_(stacked)
+    return any_active
 
 
 def _mux_effective_bank_label(mux: _Mux) -> str:
@@ -1600,7 +1609,16 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     emitted: list[int] = []
     raw_stop: int | None = None
 
+    mux_ever_active = False
     if mux is not None:
+        mux_init_state = int(raw_mux.get("initial_state", 0)) if isinstance(raw_mux, dict) else 0
+        non_base_cols = [bi for bi, bname in enumerate(mux.bank_names) if bname != "Base"]
+
+        def _cur_mux_active() -> bool:
+            st_i = int(mux.state.item())
+            row_i = mux.state_bank_enable[mux.state]
+            return st_i != mux_init_state or any(float(row_i[bi].item()) >= 0.5 for bi in non_base_cols)
+
         with engine.mux_scope(mux.bank_names, mux.flags_buf):
             if has_prefix:
                 pfx_slot = _normalize_kv_slot_id(prefix_slot_raw)
@@ -1627,8 +1645,11 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                         row0 = mux.state_bank_enable[mux.state].unsqueeze(0)
                         mux.flags_buf.resize_(row0.shape)
                         mux.flags_buf.copy_(row0)
+                    if _cur_mux_active():
+                        mux_ever_active = True
                     if append_ids:
-                        _step_mux(mux, append_ids)
+                        if _step_mux(mux, append_ids, initial_state=mux_init_state):
+                            mux_ever_active = True
                         engine.prefill("Base", "HarnessPen", "", reset_kv=False, token_batches=[append_ids])
                     else:
                         if not slot.session_token_ids:
@@ -1640,7 +1661,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                     full_ids = [int(t) for t in slot.session_token_ids] + append_ids
                     if not full_ids:
                         raise ValueError(f"Slot {slot_id!r} has no session_token_ids and append_token_ids is empty")
-                    _step_mux(mux, full_ids)
+                    if _step_mux(mux, full_ids, initial_state=mux_init_state):
+                        mux_ever_active = True
                     engine.prefill("Base", "HarnessPen", "", reset_kv=True, token_batches=[full_ids])
                 slot.mux_state = int(mux.state.item())
                 slot.mux_spec_sha256 = mux_spec_sha
@@ -1660,14 +1682,19 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                     and getattr(slot, "kv_banks_sha256", None) == cur_banks_sha
                 ):
                     mux.state = torch.tensor(int(slot.mux_state), dtype=torch.long, device="cpu")
-                    _step_mux(mux, prompt_ids)
+                    if _cur_mux_active():
+                        mux_ever_active = True
+                    if _step_mux(mux, prompt_ids, initial_state=mux_init_state):
+                        mux_ever_active = True
                     engine.prefill("Base", "HarnessPen", "", reset_kv=False, token_batches=[prompt_ids])
                 elif not reset_kv and slot.session_token_ids:
                     full_ids = [int(t) for t in slot.session_token_ids] + prompt_ids
-                    _step_mux(mux, full_ids)
+                    if _step_mux(mux, full_ids, initial_state=mux_init_state):
+                        mux_ever_active = True
                     engine.prefill("Base", "HarnessPen", "", reset_kv=True, token_batches=[full_ids])
                 else:
-                    _step_mux(mux, prompt_ids)
+                    if _step_mux(mux, prompt_ids, initial_state=mux_init_state):
+                        mux_ever_active = True
                     engine.prefill("Base", "HarnessPen", "", reset_kv=True, token_batches=[prompt_ids])
                 slot = engine._current_slot()
                 slot.mux_state = int(mux.state.item())
@@ -1689,7 +1716,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                 if nxt_tid in stop_set:
                     raw_stop = nxt_tid
                     if bool(req.get("consume_stop_token", False)):
-                        _step_mux(mux, [nxt_tid])
+                        if _step_mux(mux, [nxt_tid], initial_state=mux_init_state):
+                            mux_ever_active = True
                         engine.consume_token("Base", nxt_tid)
                         slot.mux_state = int(mux.state.item())
                         slot.mux_spec_sha256 = mux_spec_sha
@@ -1697,7 +1725,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                         slot.last_logits_bank = _mux_effective_bank_label(mux)
                     break
                 if step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
-                    _step_mux(mux, [nxt_tid])
+                    if _step_mux(mux, [nxt_tid], initial_state=mux_init_state):
+                        mux_ever_active = True
                     engine.consume_token("Base", nxt_tid)
                     slot.mux_state = int(mux.state.item())
                     slot.mux_spec_sha256 = mux_spec_sha
@@ -1718,16 +1747,24 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
             slot = engine._current_slot()
             append_ids = [int(t) for t in (req.get("append_token_ids") or [])]
             target_bank = resolve_fallback_bank_key(bank, getattr(engine, "cartridges", {}))
-            needs_full_reprefill = (
-                slot.past_key_values is None
-                or getattr(slot, "mux_spec_sha256", None) is not None
-                or getattr(slot, "kv_banks_sha256", None) != cur_banks_sha
-            )
-            if needs_full_reprefill:
+            if getattr(slot, "mux_spec_sha256", None) is not None:
                 full_ids = [int(t) for t in slot.session_token_ids] + append_ids
                 if not full_ids:
                     raise ValueError(f"Slot {slot_id!r} has no session_token_ids and append_token_ids is empty")
                 engine.prefill(bank, "HarnessPen", "", reset_kv=True, token_batches=[full_ids])
+                slot.mux_state = None
+                slot.mux_spec_sha256 = None
+                slot.kv_banks_sha256 = cur_banks_sha
+            elif slot.past_key_values is None or getattr(slot, "kv_banks_sha256", None) != cur_banks_sha:
+                slot.past_key_values = None
+                slot.last_logits = None
+                slot.rope_deltas = None
+                if append_ids:
+                    engine.prefill(bank, "HarnessPen", "", reset_kv=False, token_batches=[append_ids])
+                else:
+                    if not slot.session_token_ids:
+                        raise ValueError(f"Slot {slot_id!r} has no session_token_ids and append_token_ids is empty")
+                    engine.refresh_slot_last_logits(bank)
                 slot.mux_state = None
                 slot.mux_spec_sha256 = None
                 slot.kv_banks_sha256 = cur_banks_sha
@@ -1785,6 +1822,7 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
         reply["raw_stop_token_id"] = int(raw_stop)
     if mux is not None:
         reply["final_mux_state"] = int(mux.state.item())
+        reply["mux_any_active"] = bool(mux_ever_active)
     return reply
 
 

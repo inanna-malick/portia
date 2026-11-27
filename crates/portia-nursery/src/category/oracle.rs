@@ -2214,7 +2214,20 @@ fn split_sentences_preserving_decimals(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
+    let mut depth = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                continue;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            _ if depth > 0 => continue,
+            _ => {}
+        }
         let is_sep = match b {
             b'\n' => !is_newline_contrast_bridge(text, start, i),
             b'!' | b'?' => true,

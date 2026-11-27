@@ -1216,7 +1216,32 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 )
             )
         )
+        has_recorded_banks = len(getattr(slot, "session_token_banks", ())) == kv_len
         try:
+            if (
+                pkv is None
+                and has_recorded_banks
+                and before_final_token_fn is None
+                and effective_logits_bank is None
+            ):
+                prev_banks = list(slot.session_token_banks)
+                coalesced_all = self._coalesce_bank_token_runs(
+                    list(slot.session_token_ids),
+                    prev_banks,
+                    default_bank="Base",
+                )
+                self._write_model_rope_deltas(None)
+                pkv_full, last_logits = self._replay_coalesced_bank_runs(coalesced_all)
+                slot.past_key_values = pkv_full
+                slot.last_logits = last_logits
+                slot.last_logits_bank = self.active_bank
+                slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
+                slot.rope_deltas = self._read_model_rope_deltas()
+                target_bank = resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}))
+                if self.active_bank != target_bank:
+                    self._mount_bank(bank)
+                return
+
             if kv_len == 1:
                 pkv_prefix: Any = None
                 self._write_model_rope_deltas(None)
@@ -1229,11 +1254,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                     pkv_prefix._seen_tokens = kv_len - 1
                 self._write_model_rope_deltas(slot.rope_deltas)
             else:
-                raw_prefix_banks = (
-                    list(slot.session_token_banks[:-1])
-                    if len(getattr(slot, "session_token_banks", ())) == kv_len
-                    else []
-                )
+                raw_prefix_banks = list(slot.session_token_banks[:-1]) if has_recorded_banks else []
                 coalesced = self._coalesce_bank_token_runs(
                     prefix_ids,
                     raw_prefix_banks,
@@ -1258,7 +1279,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             slot.last_logits_bank = eff_label
             slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
             slot.rope_deltas = self._read_model_rope_deltas()
-            if len(getattr(slot, "session_token_banks", ())) == kv_len:
+            if has_recorded_banks:
                 slot.session_token_banks[-1] = eff_label
         except BaseException as exc:
             self._poison_slot(slot, f"refresh_slot_last_logits failed: {exc}")
