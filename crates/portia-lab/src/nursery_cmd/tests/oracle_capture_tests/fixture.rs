@@ -20,7 +20,7 @@ pub(in crate::nursery_cmd::tests) fn write_synthetic_oracle_checkpoint_dir(dir: 
         "text_config": {
             "hidden_size": d, "intermediate_size": m, "num_hidden_layers": 24,
             "vocab_size": vocab, "num_attention_heads": 2, "num_key_value_heads": 1,
-            "head_dim": 16, "tie_word_embeddings": false, "layer_types": vec!["mlp_only"; 24],
+            "head_dim": 16, "tie_word_embeddings": false, "layer_types": vec!["full_attention"; 24],
         }
     });
     std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();

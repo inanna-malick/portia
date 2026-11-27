@@ -207,6 +207,7 @@ fn prefill_segment_obligations_accept_both_base_and_matching_prefill_segment_row
         let p = tmp.path().join("ok_prefill.json");
         std::fs::write(&p, serde_json::to_string(&mk_spec(ok_banks)).unwrap()).unwrap();
         assert!(crate::cartridge_compile::prepare::prepare_compile_inputs(
+            CompileCartridgeInputSpec::read(&p).unwrap(),
             &p,
             CompileSessionMutability::ReadWrite,
             TargetReadoutPolicy::AllowSyntheticFixtures,
@@ -221,6 +222,7 @@ fn prefill_segment_obligations_accept_both_base_and_matching_prefill_segment_row
     let p_bad = tmp.path().join("bad_prefill.json");
     std::fs::write(&p_bad, serde_json::to_string(&mk_spec(wrong_seg)).unwrap()).unwrap();
     assert!(crate::cartridge_compile::prepare::prepare_compile_inputs(
+        CompileCartridgeInputSpec::read(&p_bad).unwrap(),
         &p_bad,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::AllowSyntheticFixtures,

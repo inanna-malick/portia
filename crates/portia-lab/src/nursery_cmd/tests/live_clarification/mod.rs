@@ -473,7 +473,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     let mut d1_friction = lineage_chain[1].clone();
     if let Some(last_step) = d1_friction.reference_steps.last_mut() {
         if last_step.mode == Mode::Result {
-            let mut p = portia_core::ResultPayload::parse_wire(&last_step.payload).unwrap();
+            let mut p = portia_sql::ResultPayload::parse_wire(&last_step.payload).unwrap();
             p.summary = format!(
                 "SELECT * FROM \"{}\";",
                 tree.world.primary_table.replace('"', "\"\"")

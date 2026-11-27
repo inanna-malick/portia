@@ -5,10 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
-use portia_core::domain::ForeignKeyEdge;
-use portia_core::{
-    ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, RelationKind, TableSchema,
-};
+use crate::schema::ForeignKeyEdge;
+use crate::schema::{ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, RelationKind, TableSchema};
 use sea_schema::mysql::def::ColumnKey as MySqlColumnKey;
 use sqlx::{MySqlPool, PgPool};
 

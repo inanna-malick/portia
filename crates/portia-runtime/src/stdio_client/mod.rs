@@ -64,7 +64,7 @@ use portia_core::relay::protocol::{
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk, Mode,
     PenOwner,
 };
 use std::collections::BTreeMap;
@@ -481,7 +481,7 @@ impl StdioQwenWorkerClient {
         let request = WorkerRequest::Prefill {
             bank,
             pen,
-            text: LotlNormalizedWireChunk::from_user_prompt_envelope(""),
+            text: NormalizedWireChunk::from_user_prompt_envelope(""),
             token_batches: batches.to_vec(),
             reset_kv: kv_disposition.should_reset_kv(),
             capture_layers: Vec::new(),
@@ -770,7 +770,7 @@ impl WorkerTransport for StdioQwenWorkerClient {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
         capture: &CaptureRequest,
     ) -> Result<PrefillOutcome> {
@@ -810,7 +810,7 @@ impl WorkerTransport for StdioQwenWorkerClient {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
     ) -> Result<PrefillOutcome> {
         let req = WorkerRequest::Prefill {

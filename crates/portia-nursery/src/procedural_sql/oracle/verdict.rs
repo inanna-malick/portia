@@ -118,8 +118,8 @@ impl From<anyhow::Error> for OracleFailure {
         Self::Evaluation(format!("{e:#}"))
     }
 }
-impl From<portia_core::ResultPayloadError> for OracleFailure {
-    fn from(e: portia_core::ResultPayloadError) -> Self {
+impl From<portia_sql::ResultPayloadError> for OracleFailure {
+    fn from(e: portia_sql::ResultPayloadError) -> Self {
         Self::Evaluation(e.to_string())
     }
 }

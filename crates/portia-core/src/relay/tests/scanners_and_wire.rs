@@ -3,7 +3,7 @@ use crate::relay::*;
 use crate::{CartridgeBank, Mode};
 
 #[test]
-fn sql_and_json_scanners_and_lotl_wire_normalizer_handle_quoted_literals_and_tags() {
+fn sql_and_json_scanners_and_wire_normalizer_handle_quoted_literals_and_tags() {
     assert!(!has_completed_close_tag_outside_literals(
         "SELECT '</sql>' FROM t",
         Mode::Read
@@ -34,51 +34,51 @@ fn sql_and_json_scanners_and_lotl_wire_normalizer_handle_quoted_literals_and_tag
     ));
 
     assert_eq!(
-        normalize_lotl_wire_chunk("<|im_end|>\n", Some(Mode::Read)),
+        normalize_wire_chunk("<|im_end|>\n", Some(Mode::Read)),
         "<|im_end|>\n"
     );
     assert_eq!(
-        normalize_lotl_wire_chunk("\nPlan:", Some(Mode::Read)),
+        normalize_wire_chunk("\nPlan:", Some(Mode::Read)),
         "\nPlan:"
     );
     assert_eq!(
-        normalize_lotl_wire_chunk("</think>\n<sql>\n", Some(Mode::Probe)),
+        normalize_wire_chunk("</think>\n<sql>\n", Some(Mode::Probe)),
         "</think>\n<sql>\n"
     );
     assert_eq!(
-        normalize_lotl_wire_chunk("</think>\n<to_user>\n", Some(Mode::Abstain)),
+        normalize_wire_chunk("</think>\n<to_user>\n", Some(Mode::Abstain)),
         "</think>\n<to_user>\n"
     );
     assert_eq!(
-        normalize_lotl_wire_chunk("\n<|im_end|>\n", Some(Mode::Read)),
+        normalize_wire_chunk("\n<|im_end|>\n", Some(Mode::Read)),
         "<|im_end|>\n"
     );
     assert_eq!(
-        normalize_lotl_wire_chunk("\nPlan: ", Some(Mode::Read)),
+        normalize_wire_chunk("\nPlan: ", Some(Mode::Read)),
         "\nPlan:"
     );
     assert_eq!(
-        normalize_lotl_wire_chunk("SELECT 1;\n</sql>", Some(Mode::Read)),
+        normalize_wire_chunk("SELECT 1;\n</sql>", Some(Mode::Read)),
         "SELECT 1;\n</sql>"
     );
     assert_eq!(
-        normalize_lotl_wire_chunk("{\"ok\":true}\n</result>", Some(Mode::Result)),
+        normalize_wire_chunk("{\"ok\":true}\n</result>", Some(Mode::Result)),
         "{\"ok\":true}\n</result>"
     );
     assert_eq!(
-        normalize_lotl_wire_chunk("Cannot modify.\n</to_user>", Some(Mode::Abstain)),
+        normalize_wire_chunk("Cannot modify.\n</to_user>", Some(Mode::Abstain)),
         "Cannot modify.\n</to_user>"
     );
     let unsorted_tr =
         "<|im_start|>user\n<tool_response>\n{\"z\": 1, \"a\": 2, \"m\": 3}\n</tool_response><|im_end|>\n";
     assert_eq!(
-        normalize_lotl_wire_chunk(unsorted_tr, None),
+        normalize_wire_chunk(unsorted_tr, None),
         "<|im_start|>user\n<tool_response>\n{\"z\":1,\"a\":2,\"m\":3}\n</tool_response><|im_end|>\n"
     );
     let surrounded_tr =
         "prefix <to_database>\n<tool_response>\n{\"b\":2,\"a\":1}\n</tool_response>\nsuffix <to_inquirer>";
     assert_eq!(
-        normalize_lotl_wire_chunk(surrounded_tr, None),
+        normalize_wire_chunk(surrounded_tr, None),
         "prefix <to_database>\n<tool_response>\n{\"b\":2,\"a\":1}\n</tool_response>\nsuffix <to_inquirer>"
     );
 
@@ -109,39 +109,39 @@ fn sql_and_json_scanners_and_lotl_wire_normalizer_handle_quoted_literals_and_tag
 }
 
 #[test]
-fn lotl_normalized_wire_chunk_preserves_user_prompt_envelopes_and_canonical_wire_strings() {
+fn normalized_wire_chunk_preserves_user_prompt_envelopes_and_canonical_wire_strings() {
     let user_prompt =
         "<|im_start|>user\nWhy did legacy code emit <to_database> and \nPlan: ?<|im_end|>\n";
-    let wrapped = LotlNormalizedWireChunk::from_user_prompt_envelope(user_prompt);
+    let wrapped = NormalizedWireChunk::from_user_prompt_envelope(user_prompt);
     assert_eq!(wrapped.as_str(), user_prompt);
     assert_eq!(
-        LotlNormalizedWireChunk::normalize(user_prompt, None).as_str(),
+        NormalizedWireChunk::normalize(user_prompt, None).as_str(),
         user_prompt
     );
     let encoded_prompt = serde_json::to_string(&wrapped).unwrap();
-    let roundtripped_prompt: LotlNormalizedWireChunk =
+    let roundtripped_prompt: NormalizedWireChunk =
         serde_json::from_str(&encoded_prompt).unwrap();
     assert_eq!(roundtripped_prompt.as_str(), user_prompt);
 
     let user_prompt_with_quoted_tr = "<|im_start|>user\nExplain this log:\n<tool_response>\n{\"z\": 1, \"a\": 2}\n</tool_response>\nand <to_inquirer><|im_end|>\n";
     let wrapped_tr_prompt =
-        LotlNormalizedWireChunk::from_user_prompt_envelope(user_prompt_with_quoted_tr);
+        NormalizedWireChunk::from_user_prompt_envelope(user_prompt_with_quoted_tr);
     let encoded_tr_prompt = serde_json::to_string(&wrapped_tr_prompt).unwrap();
-    let roundtripped_tr_prompt: LotlNormalizedWireChunk =
+    let roundtripped_tr_prompt: NormalizedWireChunk =
         serde_json::from_str(&encoded_tr_prompt).unwrap();
     assert_eq!(roundtripped_tr_prompt.as_str(), user_prompt_with_quoted_tr);
     assert_eq!(
-        LotlNormalizedWireChunk::normalize(user_prompt_with_quoted_tr, None).as_str(),
+        NormalizedWireChunk::normalize(user_prompt_with_quoted_tr, None).as_str(),
         user_prompt_with_quoted_tr
     );
 
     let canonical_turn = "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: x\n</think>\n<sql>\nSELECT 1;\n</sql><|im_end|>\n";
     let canonical_json = serde_json::to_string(canonical_turn).unwrap();
-    let deserialized: LotlNormalizedWireChunk = serde_json::from_str(&canonical_json).unwrap();
+    let deserialized: NormalizedWireChunk = serde_json::from_str(&canonical_json).unwrap();
     assert_eq!(deserialized.as_str(), canonical_turn);
     assert_eq!(
         deserialized,
-        LotlNormalizedWireChunk::normalize(canonical_turn, None)
+        NormalizedWireChunk::normalize(canonical_turn, None)
     );
 
     for raw in [
@@ -151,8 +151,8 @@ fn lotl_normalized_wire_chunk_preserves_user_prompt_envelopes_and_canonical_wire
         "<|im_start|>user\n<tool_response>\n{\"z\": 9, \"a\": 1}\n</tool_response><|im_end|>\n",
     ] {
         let encoded = serde_json::to_string(raw).unwrap();
-        let decoded: LotlNormalizedWireChunk = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, LotlNormalizedWireChunk::normalize(raw, None));
+        let decoded: NormalizedWireChunk = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, NormalizedWireChunk::normalize(raw, None));
     }
 }
 

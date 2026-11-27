@@ -334,7 +334,7 @@ fn copy_last_read(turns: &[RecordedPlaytestTurn], summary: &str) -> Result<Strin
                     "The last repeated read truncated its rows; submit explicit Result JSON or read a narrower projection."
                 );
                 let rows = visible.remove("rows").context("last read has no recorded rows")?;
-                let result = portia_core::ResultPayload {
+                let result = portia_sql::ResultPayload {
                     rows: serde_json::from_value(rows)?,
                     summary: summary.to_owned(),
                 };

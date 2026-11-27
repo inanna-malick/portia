@@ -234,7 +234,7 @@ pub(super) fn finalize_oracle_capture_harvest(
         setup.resolved_layer,
         setup.base_intermediate_size,
         config.widened_slots,
-        portia_compiler::ir::ModelScaleTier::resolve(Some(&setup.model_family), setup.expected_hidden_dim),
+        portia_sql::recipes::ModelScaleTier::resolve(Some(&setup.model_family), setup.expected_hidden_dim),
         &setup.checkpoint_dir.join("tokenizer.json"),
     )?;
     eprintln!(
@@ -288,7 +288,7 @@ pub(super) fn finalize_oracle_capture_harvest(
     write_f64_row_matrices_sidecar(&sidecar_path, &sidecar_tensors)
         .with_context(|| format!("failed writing oracle activation sidecar {sidecar_path:?}"))?;
 
-    let lowered_circuit_plan = portia_compiler::ir::elaborate_sql_scale_circuit_plan(
+    let lowered_circuit_plan = portia_sql::recipes::elaborate_sql_scale_circuit_plan(
         Some(&setup.model_family),
         setup.expected_hidden_dim,
         setup.aux_layer,
@@ -308,7 +308,7 @@ pub(super) fn finalize_oracle_capture_harvest(
                 .collect(),
             capture_row_banks: harvester.row_banks,
             row_trajectory_ids: harvester.row_trajectory_ids,
-            lowered_circuit_plan: Some(lowered_circuit_plan),
+            lowered_circuit_plan: Some(serde_json::value::to_raw_value(&lowered_circuit_plan)?),
             model_family: Some(setup.model_family.clone()),
             checkpoint_revision: setup.checkpoint_revision.clone(),
             base_intermediate_size: Some(setup.base_intermediate_size),

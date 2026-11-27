@@ -100,7 +100,7 @@ with open(sys.argv[1], 'w') as log:
             }
         } else {
             let completed = outcome.unwrap();
-            assert_eq!(serde_json::from_str::<portia_core::ResultPayload>(&completed.payload).unwrap().summary, "x".repeat(507));
+            assert_eq!(serde_json::from_str::<portia_sql::ResultPayload>(&completed.payload).unwrap().summary, "x".repeat(507));
             assert_eq!(completed.mode, Mode::Result);
         }
     }

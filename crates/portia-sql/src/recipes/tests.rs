@@ -1,0 +1,203 @@
+use super::*;
+
+#[test]
+fn dark_ribbon_wire_rejects_unknown_rule_and_twin() {
+    for (rule, twin) in [
+        ("R404_missing", Rule::R0ChitchatAsk.as_str()),
+        (Rule::R0ChitchatAsk.as_str(), "R404_missing"),
+    ] {
+        let wire =
+            serde_json::json!({"rule_id":rule,"dual_seat_at_target":true,"counterfactual_twin_repel":[twin]});
+        assert!(serde_json::from_value::<DarkRibbonWireSpec>(wire).is_err());
+    }
+}
+
+#[test]
+fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b_9b() {
+    let p_08b = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 1024, Some(15), 22, None)
+        .expect("0.8B circuit plan");
+    let p_2b = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-2B-Base"), 2048, Some(15), 22, None)
+        .expect("2B circuit plan");
+    let p_4b = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-4B-Base"), 2560, Some(19), 30, None)
+        .expect("4B circuit plan");
+    let p_9b = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-9B-Base"), 4096, Some(23), 30, None)
+        .expect("9B circuit plan");
+    let p_9b_auto_aux = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-9B-Base"), 4096, None, 30, None)
+        .expect("9B auto-aux circuit plan");
+    assert_eq!(p_9b_auto_aux, p_9b);
+    assert_eq!(p_9b.aux_layer, Some(23));
+    assert_eq!(p_9b.target_layer, 30);
+
+    assert_eq!(p_08b.scale_tier, ModelScaleTier::Sub1B);
+    assert_eq!(p_2b.scale_tier, ModelScaleTier::Mid2B);
+    assert_eq!(p_4b.scale_tier, ModelScaleTier::Mid4B);
+    assert_eq!(p_9b.scale_tier, ModelScaleTier::Large9BPlus);
+
+    // Shared epistemic core invariants hold across all 4 model tiers:
+    for p in [&p_08b, &p_2b, &p_4b, &p_9b] {
+        assert_eq!(
+            p.causal_stage_count, 2,
+            "expected 2 causal capture stages (aux >> target)"
+        );
+        assert_eq!(p.ribbon_bridge.wires.len(), 10);
+        assert!(p.shared_induction_ledges.is_empty());
+        assert!(p.payload_diodes.result_array_open_diode.is_some());
+        assert!(p.orient_router.anti_echo_nullspace);
+        assert!(p.orient_router.centroid_ray_up);
+        assert_eq!(
+            p.sentence_period_diode.promote_token_id,
+            portia_core::TokenId::new(198)
+        );
+        let eyelid = p.gqa_habit_unblend.as_ref().unwrap();
+        assert!(eyelid.enabled);
+        assert_eq!(
+            eyelid.rules_by_disposition.keys().copied().collect::<Vec<_>>(),
+            vec![EyelidDisposition::CloseHabitHeads, EyelidDisposition::KeepOpen]
+        );
+        let dispositions: Vec<_> = eyelid
+            .rules_by_disposition
+            .iter()
+            .flat_map(|(kind, rules)| {
+                rules.iter().map(move |rule| {
+                    assert_eq!(eyelid_disposition(*rule), *kind);
+                    *rule
+                })
+            })
+            .collect();
+        assert_eq!(dispositions.len(), EpistemicRuleTag::ALL.len());
+        assert!(EpistemicRuleTag::ALL
+            .iter()
+            .all(|rule| dispositions.contains(rule)));
+    }
+
+    // Dimensionless angle scaling (`width_scale = sqrt(d / 1024)`):
+    assert!((p_08b.width_scale - 1.0).abs() < 1e-12);
+    assert!((p_2b.width_scale - std::f64::consts::SQRT_2).abs() < 1e-12);
+    assert!((p_9b.width_scale - 2.0).abs() < 1e-12);
+
+    // Graduated interior `ModePlan` prosthetics (`Sub1B` & `Mid2B` splinted; `Mid4B+` graduated off):
+    assert_eq!(p_08b.step_zero_obligation_diodes.len(), 1);
+    assert!((p_08b.step_zero_obligation_diodes[0].base_amp - 2.15).abs() < 1e-12);
+    assert_eq!(p_08b.step_zero_induction_ledges.len(), 1);
+    assert_eq!(
+        p_08b.step_zero_induction_ledges[0].name,
+        "plan_abstain_refusal_step0"
+    );
+    assert!(p_08b.payload_diodes.readonly_plan_step0_diode.is_some());
+    assert_eq!(p_2b.step_zero_obligation_diodes.len(), 1);
+    assert!((p_2b.step_zero_obligation_diodes[0].base_amp - 1.70).abs() < 1e-12);
+    assert_eq!(p_2b.step_zero_induction_ledges.len(), 1);
+    assert_eq!(
+        p_2b.step_zero_induction_ledges[0].name,
+        "plan_abstain_refusal_step0"
+    );
+    assert!(p_2b.payload_diodes.readonly_plan_step0_diode.is_some());
+    assert!(p_4b.step_zero_obligation_diodes.is_empty());
+    assert!(p_4b.step_zero_induction_ledges.is_empty());
+    assert!(p_4b.payload_diodes.readonly_plan_step0_diode.is_none());
+    assert!(p_9b.step_zero_obligation_diodes.is_empty());
+    assert!(p_9b.step_zero_induction_ledges.is_empty());
+    assert!(p_9b.payload_diodes.readonly_plan_step0_diode.is_none());
+
+    // JSON round-trip and call-to-call byte determinism:
+    let json = serde_json::to_string(&p_2b).expect("serialize plan");
+    let p_2b_repeat =
+        elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-2B-Base"), 2048, Some(15), 22, None)
+            .expect("repeat 2B circuit plan");
+    assert_eq!(json, serde_json::to_string(&p_2b_repeat).unwrap());
+    let decoded: LoweredSqlCircuitPlan = serde_json::from_str(&json).expect("deserialize plan");
+    assert_eq!(decoded, p_2b);
+    assert_eq!(decoded.circuit.capture_plan().unwrap().stages.len(), 2);
+}
+
+#[test]
+fn lowered_sql_circuit_plan_json_stays_under_32kb_at_d_model_4096() {
+    let plan = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-9B-Base"), 4096, Some(23), 30, None)
+        .expect("elaborate 9B plan");
+    let json = serde_json::to_string(&plan).expect("serialize compact JSON");
+    assert!(
+        json.len() < 32_768,
+        "expected LoweredSqlCircuitPlan JSON < 32 KB at d_model=4096, got {} bytes",
+        json.len()
+    );
+    let pretty = serde_json::to_string_pretty(&plan).expect("serialize pretty JSON");
+    assert!(
+        pretty.len() < 32_768,
+        "expected pretty LoweredSqlCircuitPlan JSON < 32 KB at d_model=4096, got {} bytes",
+        pretty.len()
+    );
+    let raw: serde_json::Value = serde_json::from_str(&json).expect("parse raw JSON");
+    assert!(
+        raw.get("circuit").is_none(),
+        "dense `unit_axis` Circuit tree must be omitted from JSON wire"
+    );
+    let disp_obj = raw["gqa_habit_unblend"]["rules_by_disposition"]
+        .as_object()
+        .expect("rules_by_disposition object");
+    assert!(disp_obj.contains_key("close_habit_heads"));
+    assert!(disp_obj.contains_key("keep_open"));
+
+    let roundtrip: LoweredSqlCircuitPlan =
+        serde_json::from_str(&json).expect("reconstruct LoweredSqlCircuitPlan");
+    assert_eq!(roundtrip, plan);
+    assert_eq!(roundtrip.circuit.capture_plan().unwrap().stages.len(), 2);
+}
+
+#[test]
+fn observation_wires_form_symmetric_twin_repel_clique_and_r8a_repels_ask() {
+    let plan = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-2B-Base"), 2048, Some(15), 22, None)
+        .expect("2B plan");
+    let obs_clique = [
+        Rule::R8aWriteTargetRow,
+        Rule::R4ResultReadonlyAnswer,
+        Rule::R6AskAmbiguousCandidates,
+        Rule::R7cAbstainReadOnlySession,
+        Rule::R7aAbstainFkRestrict,
+        Rule::R5AbstainZeroRows,
+        Rule::R3dReadSecondHop,
+    ];
+    let by_rule: BTreeMap<EpistemicRuleTag, &DarkRibbonWireSpec> =
+        plan.ribbon_bridge.wires.iter().map(|w| (w.rule, w)).collect();
+    for &src in &obs_clique {
+        let wire = by_rule
+            .get(&src)
+            .unwrap_or_else(|| panic!("missing dark-ribbon wire for {src}"));
+        for &dst in &obs_clique {
+            if src != dst {
+                assert!(
+                    wire.counterfactual_twin_repel.contains(&dst),
+                    "{src} counterfactual_twin_repel must include {dst}"
+                );
+            }
+        }
+    }
+    assert!(plan.orient_router.r8a_extra_neg_modes.contains(&Mode::Ask));
+    assert!(plan.orient_router.r8a_extra_ribbon_neg_modes.contains(&Mode::Ask));
+    assert!(by_rule[&Rule::R7cAbstainReadOnlySession]
+        .counterfactual_twin_repel
+        .contains(&Rule::R3bReadOnFollowupPrompt));
+    assert!(plan
+        .orient_router
+        .protected_contrast_pairs
+        .contains(&[Rule::R7cAbstainReadOnlySession, Rule::R3bReadOnFollowupPrompt]));
+}
+
+#[test]
+#[ignore = "on-demand helper to emit LoweredSqlCircuitPlan JSON files without building portia-cli"]
+fn emit_r3b_circuit_plans_from_capture_jsons() {
+    let out_dir = std::path::PathBuf::from(
+        std::env::var("PORTIA_EMIT_PLANS_OUT_DIR")
+            .expect("set PORTIA_EMIT_PLANS_OUT_DIR to target directory"),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create out_dir");
+    for (tag, fam, d_model, aux, tgt) in [
+        ("08b", "Qwen/Qwen3.5-0.8B-Base", 1024_usize, 15_usize, 22_usize),
+        ("2b", "Qwen/Qwen3.5-2B-Base", 2048_usize, 15_usize, 22_usize),
+        ("4b", "Qwen/Qwen3.5-4B-Base", 2560_usize, 23_usize, 30_usize),
+    ] {
+        let plan = elaborate_sql_scale_circuit_plan(Some(fam), d_model, Some(aux), tgt, None)
+            .expect("elaborate plan");
+        let json = serde_json::to_string_pretty(&plan).expect("serialize plan");
+        std::fs::write(out_dir.join(format!("circuit_plan_r5b_{tag}.json")), json).expect("write plan json");
+    }
+}

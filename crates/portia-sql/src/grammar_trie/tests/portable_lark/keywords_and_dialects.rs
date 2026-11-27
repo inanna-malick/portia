@@ -400,12 +400,12 @@ fn shared_pk_join_using_and_consistent_case_keywords_prevent_bpe_alias_hijacks()
                 col_new("auditor_remark", "TEXT", false),
             ],
         )
-        .with_foreign_keys(vec![portia_core::domain::ForeignKeyEdge {
+        .with_foreign_keys(vec![crate::schema::ForeignKeyEdge {
             child_table: "org_memberships".into(),
             child_fk_column: "org_entity_key".into(),
             parent_table: "organizations".into(),
             parent_pk_column: "org_entity_key".into(),
-            on_delete: portia_core::domain::ForeignKeyDeleteRule::Restrict,
+            on_delete: crate::schema::ForeignKeyDeleteRule::Restrict,
         }]),
     ];
     let GrammarCartridgeSpec::LarkGrammar(read_lark) =

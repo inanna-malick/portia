@@ -109,6 +109,7 @@ fn explicit_obligations_populate_orient_targets_and_contextual_anti_echo() {
     std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
 
     let prep = crate::cartridge_compile::prepare::prepare_compile_inputs(
+        CompileCartridgeInputSpec::read(&in_path).unwrap(),
         &in_path,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,

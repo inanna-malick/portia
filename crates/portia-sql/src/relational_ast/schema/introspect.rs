@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use portia_core::TableSchema;
+use crate::schema::TableSchema;
 
 use crate::backend::{SqlDialectKind, SqlxMultiDbBackend};
 use crate::engine::EngineError;

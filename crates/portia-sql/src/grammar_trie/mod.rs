@@ -13,7 +13,7 @@ mod lark;
 #[cfg(test)]
 mod tests;
 
-pub use portia_core::{ColumnSchema, TableSchema};
+pub use crate::schema::{ColumnSchema, TableSchema};
 
 pub use cartridge::{
     compile_epistemic_span_grammar, sealed_mode_empty_payload_spec, CatalogDiscovery,

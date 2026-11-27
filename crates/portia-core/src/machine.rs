@@ -10,7 +10,7 @@ use crate::relay::protocol::{
 use crate::relay::{CompletedRelayTurn, RelayPhase};
 use crate::{
     CartridgeBank, CoreProtocolError, GrammarCartridgeSpec, KvPrefillDisposition,
-    LotlNormalizedWireChunk, Mode, PenOwner,
+    NormalizedWireChunk, Mode, PenOwner,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -38,17 +38,17 @@ pub fn escape_json_angle_brackets_for_wire(obs_json: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Canonicalized `<tool_response>` / tool-observation wire chunk wrapping [`LotlNormalizedWireChunk`].
+/// Canonicalized `<tool_response>` / tool-observation wire chunk wrapping [`NormalizedWireChunk`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ObservationWireChunk(LotlNormalizedWireChunk);
+pub struct ObservationWireChunk(NormalizedWireChunk);
 
 impl ObservationWireChunk {
     pub const OPEN: &'static str = "<|im_start|>user\n<tool_response>\n";
     pub const CLOSE: &'static str = "\n</tool_response><|im_end|>\n";
 
     #[must_use]
-    pub const fn from_normalized(chunk: LotlNormalizedWireChunk) -> Self {
+    pub const fn from_normalized(chunk: NormalizedWireChunk) -> Self {
         Self(chunk)
     }
 
@@ -56,7 +56,7 @@ impl ObservationWireChunk {
     /// **verbatim** without running ChatML `<tool_response>` JSON normalization.
     #[must_use]
     pub fn from_verbatim_envelope(envelope: impl Into<String>) -> Self {
-        Self(LotlNormalizedWireChunk::from_user_prompt_envelope(envelope))
+        Self(NormalizedWireChunk::from_user_prompt_envelope(envelope))
     }
 
     /// Wrap a JSON `<tool_response>` body in `<|im_start|>user\n<tool_response>\n...` with `<`/`>` escaped.
@@ -64,7 +64,7 @@ impl ObservationWireChunk {
     pub fn from_tool_response_json(mode: Mode, obs_json: &str) -> Self {
         let safe_json = escape_json_angle_brackets_for_wire(obs_json);
         let raw = format!("{}{safe_json}{}", Self::OPEN, Self::CLOSE);
-        Self(LotlNormalizedWireChunk::normalize(&raw, Some(mode)))
+        Self(NormalizedWireChunk::normalize(&raw, Some(mode)))
     }
 
     /// Decode a recorded `<tool_response>` JSON body strictly.
@@ -86,7 +86,7 @@ impl ObservationWireChunk {
 
     #[must_use]
     pub fn normalize(raw_wire: &str, mode: Mode) -> Self {
-        Self(LotlNormalizedWireChunk::normalize(raw_wire, Some(mode)))
+        Self(NormalizedWireChunk::normalize(raw_wire, Some(mode)))
     }
 
     #[must_use]
@@ -95,12 +95,12 @@ impl ObservationWireChunk {
     }
 
     #[must_use]
-    pub const fn as_lotl(&self) -> &LotlNormalizedWireChunk {
+    pub const fn as_normalized(&self) -> &NormalizedWireChunk {
         &self.0
     }
 
     #[must_use]
-    pub fn into_lotl(self) -> LotlNormalizedWireChunk {
+    pub fn into_normalized(self) -> NormalizedWireChunk {
         self.0
     }
 
@@ -130,7 +130,7 @@ impl std::fmt::Display for ObservationWireChunk {
     }
 }
 
-impl From<ObservationWireChunk> for LotlNormalizedWireChunk {
+impl From<ObservationWireChunk> for NormalizedWireChunk {
     fn from(chunk: ObservationWireChunk) -> Self {
         chunk.0
     }
@@ -286,7 +286,7 @@ pub struct PrefillDemand {
     pub requested_bank: CartridgeBank,
     pub resolved_bank: CartridgeBank,
     pub pen: PenOwner,
-    pub chunk: LotlNormalizedWireChunk,
+    pub chunk: NormalizedWireChunk,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub token_batches: Vec<Vec<u32>>,
     pub kv_disposition: KvPrefillDisposition,

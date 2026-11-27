@@ -10,7 +10,8 @@ use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
 use portia_compiler::ir::{Circuit, HostSpan, Locus, Organ};
 use portia_compiler::numerics::{dot_f64, normalize_unit_vec, rms_norm_slice, StateMatrix};
 use portia_compiler::V2CompilerError;
-use portia_core::{CartridgeBank, GrammarCartridgeSpec, TableSchema};
+use portia_core::{CartridgeBank, GrammarCartridgeSpec};
+use crate::schema::TableSchema;
 use std::collections::BTreeMap;
 
 fn mean_passthrough_key_for_states(

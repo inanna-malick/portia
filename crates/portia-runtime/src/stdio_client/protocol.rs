@@ -22,7 +22,7 @@ use portia_core::relay::protocol::{
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk, Mode,
     PenOwner,
 };
 use serde::{Deserialize, Serialize};
@@ -114,7 +114,7 @@ pub enum WorkerRequest {
     Prefill {
         bank: CartridgeBank,
         pen: PenOwner,
-        text: LotlNormalizedWireChunk,
+        text: NormalizedWireChunk,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         token_batches: Vec<Vec<u32>>,
         #[serde(default)]
@@ -697,7 +697,7 @@ pub trait WorkerTransport {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
         capture: &CaptureRequest,
     ) -> Result<PrefillOutcome>;
@@ -707,7 +707,7 @@ pub trait WorkerTransport {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
     ) -> Result<PrefillOutcome> {
         self.prefill(bank, pen, chunk, kv_disposition, &CaptureRequest::none())

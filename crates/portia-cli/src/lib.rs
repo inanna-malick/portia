@@ -56,8 +56,8 @@ pub use portia_tui::{
     PortiaTuiApp, PortiaWorkspaceSnapshot, SessionActorHandle, TuiModelScaleSpec, TwoPaneTuiState,
 };
 pub use worker::{
-    build_lotl_followup_prompt, build_lotl_initial_prompt, emit_session_outcome_stderr,
-    format_live_schema_summary, format_lotl_user_prompt_envelope, format_observation_wire_chunk,
+    build_followup_prompt, build_initial_prompt, emit_session_outcome_stderr,
+    format_live_schema_summary, format_user_prompt_envelope, format_observation_wire_chunk,
     resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
     resolve_default_worker_argv, resolve_default_worker_command,
     run_headless_epistemic_turn_sequence_into,

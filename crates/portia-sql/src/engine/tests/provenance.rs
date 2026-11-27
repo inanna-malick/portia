@@ -264,7 +264,7 @@ fn dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
 #[test]
 fn wire_rows_bind_composite_keys_counts_and_counterfactual_missing_rows() {
     use crate::{inspect_row_provenance, CandidateObservation, SqlxMultiDbBackend};
-    use portia_core::SqlScalar::{Int, Text};
+    use portia_sql_types::SqlScalar::{Int, Text};
     let db = SqlxMultiDbBackend::open_in_memory().unwrap();
     db.execute_raw_setup(
         "CREATE TABLE pairs (a INTEGER, b INTEGER, label TEXT NOT NULL, PRIMARY KEY (a, b));
@@ -322,7 +322,7 @@ fn wire_rows_bind_composite_keys_counts_and_counterfactual_missing_rows() {
 #[test]
 fn cte_alias_projection_preserves_grounding_and_sql_ties() {
     use crate::{inspect_row_provenance_with_handles, reference_order_ranks, CandidateObservation};
-    use portia_core::SqlScalar::{Int, Text};
+    use portia_sql_types::SqlScalar::{Int, Text};
     let db = crate::SqlxMultiDbBackend::open_in_memory().unwrap();
     db.execute_raw_setup(
         "CREATE TABLE t(a INTEGER PRIMARY KEY, crew TEXT, label TEXT);
@@ -376,7 +376,7 @@ fn cte_alias_projection_preserves_grounding_and_sql_ties() {
 #[test]
 fn same_table_join_preserves_distinguished_physical_keys() {
     use crate::{inspect_row_provenance_with_handles, CandidateObservation};
-    use portia_core::SqlScalar::Int;
+    use portia_sql_types::SqlScalar::Int;
     let db = SqlxMultiDbBackend::open_in_memory().unwrap();
     db.execute_raw_setup("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1),(2),(3)")
         .unwrap();
@@ -403,7 +403,7 @@ fn row_provenance_stmt_guard_ansi_context_quotes_grouped_counts_having_and_null_
         candidate_removal_matches, inspect_row_provenance, projected_origins,
         with_context_columns, CandidateObservation, CandidateRemovalEffect,
     };
-    use portia_core::SqlScalar::{Int, Text};
+    use portia_sql_types::SqlScalar::{Int, Text};
 
     let db = SqlxMultiDbBackend::open_in_memory().unwrap();
     db.execute_raw_setup(

@@ -6,7 +6,7 @@ use crate::{
 };
 use futures::stream::{self, StreamExt};
 use iocraft::prelude::*;
-use portia_core::domain::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
+use portia_sql::schema::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
 use portia_core::WriteConfirmState;
 use portia_sql::{AskInteractionMode, DriverObservation, ObservationOperation, TableSchemaInfo};
 use serde_json::json;

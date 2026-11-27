@@ -19,7 +19,7 @@ use portia_core::relay::{
 use portia_core::{KvPrefillDisposition, Mode};
 use portia_runtime::{
     drive_teacher_forced_or_on_policy_capture_turn, emit_replay_spans_for_completed_turn,
-    emit_replay_spans_for_episode, format_lotl_user_prompt_envelope,
+    emit_replay_spans_for_episode, format_user_prompt_envelope,
     validate_alternating_chatml_roles, CalibrationHistoryEntry, CalibrationPlanMode,
     CaptureRequest, EpisodeObservation, ForcedPayloadSpec, ObservationWireChunk, SessionEvent,
     WorkerRequest,
@@ -265,7 +265,7 @@ proptest! {
                 token_batches: Vec::new(),
                 bank: s.resolved_bank,
                 pen: s.pen,
-                text: s.to_lotl_chunk(),
+                text: s.to_wire_chunk(),
                 reset_kv: i == 0,
                 capture_layers: Vec::new(),
                 capture_sites: Vec::new(),
@@ -280,7 +280,7 @@ proptest! {
             rpc_roundtrip_concat.push_str(text.as_str());
         }
 
-        let expected_prompt_env = format_lotl_user_prompt_envelope(&prompt);
+        let expected_prompt_env = format_user_prompt_envelope(&prompt);
         prop_assert!(rpc_roundtrip_concat.starts_with(&expected_prompt_env));
         let full_dialogue = format!("{rpc_roundtrip_concat}<|im_start|>user\nfollowup<|im_end|>\n");
         validate_alternating_chatml_roles(&full_dialogue).unwrap();

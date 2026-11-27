@@ -8,10 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
-use portia_core::domain::{normalize_sql_type_name, ForeignKeyDeleteRule, ForeignKeyEdge};
-use portia_core::{
-    ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, RelationKind, TableSchema,
-};
+use crate::schema::{normalize_sql_type_name, ForeignKeyDeleteRule, ForeignKeyEdge};
+use crate::schema::{ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, RelationKind, TableSchema};
 use sqlx::{Row, SqlitePool};
 
 use crate::backend::SqlDialectKind;
@@ -158,9 +156,9 @@ fn materialize_view_columns(
                 ColumnConstraint::from_pk_and_notnull(col.pk_idx > 0, col.notnull),
             )
             .with_generation(if col.has_default {
-                portia_core::ColumnGenerationPolicy::DefaultExpr
+                crate::schema::ColumnGenerationPolicy::DefaultExpr
             } else {
-                portia_core::ColumnGenerationPolicy::None
+                crate::schema::ColumnGenerationPolicy::None
             })
         })
         .collect()

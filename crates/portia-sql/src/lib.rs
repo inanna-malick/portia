@@ -6,6 +6,10 @@ pub mod bound_sql;
 pub mod engine;
 pub mod grammar_trie;
 pub mod relational_ast;
+pub use portia_sql_types::{CanonicalF64, ProjectionMatch, ResultPayload, ResultPayloadError, ResultRowObject, TypedRelation};
+#[cfg(feature = "compiler-bridge")]
+pub mod recipes;
+pub mod schema;
 pub mod schema_normalizer;
 pub mod session;
 pub mod table_name;
@@ -27,11 +31,8 @@ pub use grammar_trie::{
     EpistemicPhaseState, EpistemicSqlGrammarCartridge, PendingWriteObligation, SessionMutability,
     PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS,
 };
-pub use portia_core::{
-    ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, FirstRowAbortReason, PriorReadState,
-    ReadCompleteness, ReadTruncationReason, ResultRowPresence, SessionPolicyError,
-    SessionWritePolicy, TableSchema, WriteConfirmReply, WriteConfirmState,
-};
+pub use portia_core::{FirstRowAbortReason, PriorReadState, ReadCompleteness, ReadTruncationReason, ResultRowPresence, SessionPolicyError, SessionWritePolicy, WriteConfirmReply, WriteConfirmState};
+pub use crate::schema::{ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, TableSchema};
 pub use table_name::{IdentifierCaseSemantics, TableName};
 
 pub use backend::{

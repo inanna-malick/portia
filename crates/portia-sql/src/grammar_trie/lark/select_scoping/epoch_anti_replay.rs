@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use portia_core::{ColumnSchema, TableSchema};
+use crate::schema::{ColumnSchema, TableSchema};
 
 use crate::backend::SqlDialectKind;
 use crate::TableName;

@@ -19,6 +19,8 @@
   - `tests/portable_lark/` — Common-dialect keyword, view and native BPE acceptance suites.
   - `catalog_bridge.rs` — Catalog inspection and schema validation through the backend and binder.
 - `src/engine/` — SQLite `EXPLAIN`/authorizer table-read provenance (`collect_read_tables_via_sqlite_authorizer` in `authorizer.rs`), wire-visible primary-key witnesses and isolated missing-key counterfactuals (`row_provenance/`), `SqlScalar`-keyed shadow database diffing (`shadow_diff.rs`), and thin SQLite table-target helpers (`query_ast.rs`) delegating to `bound_sql`.
+- `src/schema/` — Catalog and foreign-key wire types. Structured result values are re-exported from `portia-sql-types`.
+- `src/recipes/` (`compiler-bridge` only) — Scale tiers, readouts, circuit elaboration, compact v1 export and lossless v2 conversion. Keep the compiler independent of this crate.
 - `src/relational_ast/` — Predicate construction, SQL rendering and lowering (`predicate/`), and SQLite `CHECK` constraint import and foreign-key schema graphs (`schema/`).
 - `src/session/` — Stateful OODA-SQL session driver (`LiveSqlSessionDriver` implementing `portia_runtime::EpistemicDomainEnv`):
   - `plan_synth/` (`mod.rs`, `select.rs`, `dml.rs`) — Deterministic `sqlparser`-backed `synthesize_step_grounded_plan_line` naming target relations, joins, and projected/mutated columns while enforcing `<= 220` chars and `plan_ended_complete_sentence`.

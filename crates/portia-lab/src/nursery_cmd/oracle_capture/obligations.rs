@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use portia_compiler::cartridge_compile::{
     MountTarget, PipeSlotObligationSpec, SlotRange, TokenReadoutContrastSpec,
 };
-use portia_compiler::ir::scale_recipe::{ModelScaleTier, ScaleTierOverlay};
+use portia_sql::recipes::{ModelScaleTier, ScaleTierOverlay};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy, TokenId};
@@ -251,7 +251,7 @@ fn build_payload_suppress_tokens(
 
 pub(in crate::nursery_cmd) fn resolve_starter_contrast(
     tokenizer: &TokenizerHarness,
-    starter: &portia_compiler::ir::StepZeroObligationDiodeSpec,
+    starter: &portia_sql::recipes::StepZeroObligationDiodeSpec,
 ) -> Result<TokenReadoutContrastSpec> {
     let single_token = |word: &str| -> Result<TokenId> {
         match tokenizer.tokenize_str(word).as_slice() {
@@ -349,16 +349,16 @@ fn append_mode_plan_obligations(
         });
         *slot_off += 2;
     }
-    let period = portia_compiler::ir::scale_recipe::shared_sentence_period_diode_plan();
+    let period = portia_sql::recipes::shared_sentence_period_diode_plan();
     payload_tokens.insert(period.promote_token_id.get());
-    for ledge in portia_compiler::ir::scale_recipe::shared_abstain_induction_ledges()
+    for ledge in portia_sql::recipes::shared_abstain_induction_ledges()
         .into_iter()
         .chain(overlay.step_zero_induction_ledges)
     {
         payload_tokens.insert(ledge.promote_token_id.get());
         payload_tokens.extend(ledge.suppress_token_ids.into_iter().map(|t| t.get()));
     }
-    let shared_payload_diodes = portia_compiler::ir::scale_recipe::shared_payload_span_diode_plan();
+    let shared_payload_diodes = portia_sql::recipes::shared_payload_span_diode_plan();
     if let Some(res_diode) = shared_payload_diodes.result_array_open_diode {
         payload_tokens.insert(res_diode.promote_token_id.get());
         payload_tokens.extend(res_diode.suppress_token_ids.into_iter().map(|t| t.get()));

@@ -1,4 +1,4 @@
-//! Shared turn-decision coalgebra (`TurnDecisionSource`), running Pretrain-LOTL transcript
+//! Shared turn-decision coalgebra (`TurnDecisionSource`), running normalized transcript
 //! framing (`NurseryTranscriptStepper`), and counterexample harvest helpers for `offline_sweep`.
 
 use super::{HarvestedCounterexampleState, NURSERY_ALLOWED_MODES};
@@ -8,7 +8,7 @@ use portia_core::{CartridgeBank, LegalModeSet, Mode, PenOwner};
 use portia_runtime::EpisodeObservation;
 use portia_runtime::StdioQwenWorkerClient;
 
-/// Canonical Pretrain-LOTL assistant turn opening suffix (`<|im_start|>assistant\n<think>\n[MODE:`).
+/// Canonical normalized assistant turn opening suffix (`<|im_start|>assistant\n<think>\n[MODE:`).
 pub const TURN_OPEN_SUFFIX: &str = "<|im_start|>assistant\n<think>\n[MODE:";
 
 /// Fallback error wire chunk emitted if a `DriverObservation` cannot be serialized (never forges `"status":"OK"`).
@@ -109,7 +109,7 @@ impl TurnDecisionSource for WorkerTurnDecisionSource<'_> {
     }
 }
 
-/// Running Pretrain-LOTL transcript and byte/BPE budget accumulator for `RustAstHylo`
+/// Running normalized transcript and byte/BPE budget accumulator for `RustAstHylo`
 /// coordinate episode loops.
 #[derive(Debug, Clone)]
 pub struct NurseryTranscriptStepper {

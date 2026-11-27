@@ -13,6 +13,7 @@ name = "v2_pointer_asid_suite"
 required-features = ["compiler-bridge"]
 
 [dependencies]
+portia-sql-types = { path = "../portia-sql-types" }
 portia-core = { path = "../portia-core" }
 portia-compiler = { path = "../portia-compiler", optional = true }
 portia-runtime = { path = "../portia-runtime" }

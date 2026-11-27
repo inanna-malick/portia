@@ -233,8 +233,8 @@ fn proposed_write_targets_expected_table_and_rows(
         };
 
         let project_pks =
-            |rows: &[Vec<portia_core::SqlScalar>]| -> Vec<Vec<portia_core::SqlScalar>> {
-                let mut keys: Vec<Vec<portia_core::SqlScalar>> = rows
+            |rows: &[Vec<portia_sql::SqlScalar>]| -> Vec<Vec<portia_sql::SqlScalar>> {
+                let mut keys: Vec<Vec<portia_sql::SqlScalar>> = rows
                     .iter()
                     .map(|r| {
                         effective_pk_idxs

@@ -2,7 +2,7 @@
 use super::{EvidenceTurn, ProceduralSqlWorld, PublicRoomEvidence, ScenarioBranchNode};
 use crate::procedural_sql::schema::{qi, sql_str};
 use crate::procedural_sql::PrimaryKeyValue;
-use portia_core::SqlScalar;
+use portia_sql::SqlScalar;
 use portia_sql::{
     candidate_removal_matches, clone_backend_to_temp, inspect_row_provenance_with_handles,
     CandidateObservation, CandidateRemovalEffect, LiveSqlxPool, SqlxMultiDbBackend,

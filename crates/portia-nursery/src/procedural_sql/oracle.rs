@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use portia_core::{Mode, SqlScalar};
+use portia_core::Mode;
+use portia_sql::SqlScalar;
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation};
 use portia_sql::{collect_read_tables_via_sqlite_authorizer, DbTarget, SqlxMultiDbBackend};
 
@@ -353,7 +354,7 @@ pub fn replay_lineage_on_live_driver(
             driver.begin_new_task();
         }
         driver.set_read_only(node.is_read_only())?;
-        wire.push_str(&portia_runtime::format_lotl_user_prompt_envelope(
+        wire.push_str(&portia_runtime::format_user_prompt_envelope(
             &node.user_prompt,
         ));
 

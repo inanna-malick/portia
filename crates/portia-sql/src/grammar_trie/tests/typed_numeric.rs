@@ -9,7 +9,8 @@ use lark_bpe_proptest::{
     strategies::{arb_adversarial_bpe_merges, arb_token_partition_for_bytes},
     GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, TokenizerHarness,
 };
-use portia_core::{ColumnConstraint, ColumnSchema, GrammarCartridgeSpec, Mode, TableSchema};
+use portia_core::{GrammarCartridgeSpec, Mode};
+use crate::schema::{ColumnConstraint, ColumnSchema, TableSchema};
 use proptest::prelude::*;
 
 use crate::backend::SqlDialectKind;
@@ -206,9 +207,9 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
     }
     for dialect in SqlDialectKind::ALL {
         let c1_gen = if dialect == SqlDialectKind::Sqlite {
-            portia_core::ColumnGenerationPolicy::GeneratedByDefaultIdentity
+            crate::schema::ColumnGenerationPolicy::GeneratedByDefaultIdentity
         } else {
-            portia_core::ColumnGenerationPolicy::None
+            crate::schema::ColumnGenerationPolicy::None
         };
         let schemas = vec![
             TableSchema::new(
@@ -402,7 +403,7 @@ proptest! {
                 proptest::test_runner::RngAlgorithm::ChaCha, &seed.to_le_bytes().repeat(4)));
         let parts = arb_token_partition_for_bytes(harness.clone(), text.as_bytes().to_vec())
             .new_tree(&mut runner).unwrap().current();
-        let grammar = extract_lark(portia_core::ResultPayload::span_grammar());
+        let grammar = extract_lark(portia_core::GrammarCartridgeSpec::result_payload());
         let verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(grammar)).unwrap();
         let verdict = verifier.verify_string_under_partition(&text, &parts).unwrap();
         prop_assert!(verdict.is_accepted(), "{verdict:?}");
@@ -419,7 +420,7 @@ fn result_close_suffix_and_unverified_write_row_limit_are_enforced() {
     let empty = r#"{"rows":[],"summary":"Saved."}"#;
     let stale = r#"{"rows":[{"value":42}],"summary":"Saved."}"#;
     for limit in [None, Some(0)] {
-        let grammar = portia_core::ResultPayload::span_grammar_with_row_limit(limit);
+        let grammar = portia_core::GrammarCartridgeSpec::result_payload_with_row_limit(limit);
         let verifier = GrammarVerifier::new(
             synthetic_sql_tokenizer(),
             GrammarUnderTest::Lark(extract_lark(grammar)),
@@ -463,7 +464,7 @@ fn result_close_suffix_and_unverified_write_row_limit_are_enforced() {
 
 #[test]
 fn result_span_grammar_preserves_qwen35_bpe_fork_tokens_64331_and_8631_at_pos2() {
-    let grammar = extract_lark(portia_core::ResultPayload::span_grammar());
+    let grammar = extract_lark(portia_core::GrammarCartridgeSpec::result_payload());
     let non_empty = "{\"rows\":[{\"id\":1}],\"summary\":\"1 row.\"}\n</result>";
     let empty = "{\"rows\":[],\"summary\":\"Change committed and verified.\"}\n</result>";
 
@@ -518,7 +519,7 @@ fn result_span_grammar_preserves_qwen35_bpe_fork_tokens_64331_and_8631_at_pos2()
             .unwrap()
             .is_accepted());
 
-        let min1_lark = extract_lark(portia_core::ResultPayload::span_grammar_with_row_bounds(
+        let min1_lark = extract_lark(portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(
             1, None,
         ));
         let min1_v =
@@ -532,7 +533,7 @@ fn result_span_grammar_preserves_qwen35_bpe_fork_tokens_64331_and_8631_at_pos2()
             .unwrap()
             .is_accepted());
 
-        let max0_lark = extract_lark(portia_core::ResultPayload::span_grammar_with_row_bounds(
+        let max0_lark = extract_lark(portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(
             0,
             Some(0),
         ));
@@ -555,7 +556,7 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             "t1",
             vec![
                 col_pk("id", "INTEGER")
-                    .with_generation(portia_core::ColumnGenerationPolicy::GeneratedByDefaultIdentity),
+                    .with_generation(crate::schema::ColumnGenerationPolicy::GeneratedByDefaultIdentity),
                 col_nn("t1_only_num", "INTEGER"),
                 col_nn("t1_only_txt", "TEXT"),
             ],
@@ -680,12 +681,12 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             col_nn("emp_name", "TEXT"),
         ],
     )
-    .with_foreign_keys(vec![portia_core::domain::ForeignKeyEdge {
+    .with_foreign_keys(vec![crate::schema::ForeignKeyEdge {
         child_table: "emp".into(),
         child_fk_column: "mgr_id".into(),
         parent_table: "emp".into(),
         parent_pk_column: "emp_id".into(),
-        on_delete: portia_core::domain::ForeignKeyDeleteRule::Restrict,
+        on_delete: crate::schema::ForeignKeyDeleteRule::Restrict,
     }]);
     for dialect in SqlDialectKind::ALL {
         let self_fk_suite = GrammarAuditSuite {
@@ -913,12 +914,12 @@ fn using_pair_scoping_ungrouped_agg_ban_kleene_bounds_and_postgres_boolean_hold(
 #[test]
 fn using_where_having_scalar_funcs_five_plus_tables_three_table_chains_and_subqueries_hold() {
     let fk_edge = |child: &str, fk_col: &str, parent: &str, pk_col: &str| {
-        portia_core::domain::ForeignKeyEdge {
+        crate::schema::ForeignKeyEdge {
             child_table: child.into(),
             child_fk_column: fk_col.into(),
             parent_table: parent.into(),
             parent_pk_column: pk_col.into(),
-            on_delete: portia_core::domain::ForeignKeyDeleteRule::Restrict,
+            on_delete: crate::schema::ForeignKeyDeleteRule::Restrict,
         }
     };
 
@@ -1021,7 +1022,7 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
         let mut cols = Vec::with_capacity(ncols);
         cols.push(col_pk("row_id", "INTEGER"));
         for idx in 1..ncols {
-            cols.push(col_nn(&format!("c{idx:02}"), "INTEGER").with_generation(portia_core::ColumnGenerationPolicy::DefaultExpr));
+            cols.push(col_nn(&format!("c{idx:02}"), "INTEGER").with_generation(crate::schema::ColumnGenerationPolicy::DefaultExpr));
         }
         TableSchema::new(name, cols)
     };
@@ -1034,7 +1035,7 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
         vec![
             col_pk("k1_slug", "TEXT"),
             col_pk("k2_epoch", "INTEGER"),
-            col_nn("payload", "TEXT").with_generation(portia_core::ColumnGenerationPolicy::DefaultExpr),
+            col_nn("payload", "TEXT").with_generation(crate::schema::ColumnGenerationPolicy::DefaultExpr),
         ],
     );
     let pure_junction = TableSchema::new(
@@ -1147,12 +1148,12 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
 #[test]
 fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqlite_int_pk_hold() {
     let fk_edge = |child: &str, fk_col: &str, parent: &str, pk_col: &str| {
-        portia_core::domain::ForeignKeyEdge {
+        crate::schema::ForeignKeyEdge {
             child_table: child.into(),
             child_fk_column: fk_col.into(),
             parent_table: parent.into(),
             parent_pk_column: pk_col.into(),
-            on_delete: portia_core::domain::ForeignKeyDeleteRule::Restrict,
+            on_delete: crate::schema::ForeignKeyDeleteRule::Restrict,
         }
     };
 
@@ -1255,7 +1256,7 @@ fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqli
         TableSchema::new(
             "serial_items",
             vec![
-                col_pk("id", "INTEGER").with_generation(portia_core::ColumnGenerationPolicy::DefaultExpr),
+                col_pk("id", "INTEGER").with_generation(crate::schema::ColumnGenerationPolicy::DefaultExpr),
                 col_nn("label", "TEXT"),
             ],
         ),

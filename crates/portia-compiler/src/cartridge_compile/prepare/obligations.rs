@@ -33,11 +33,7 @@ pub(crate) struct PreparedCompileSpec {
     pub active_modes: Vec<Mode>,
 }
 
-fn checked_mode_target(
-    map: &BTreeMap<Mode, Vec<f64>>,
-    mode: Mode,
-    d: usize,
-) -> Result<Option<&Vec<f64>>> {
+fn checked_mode_target(map: &BTreeMap<Mode, Vec<f64>>, mode: Mode, d: usize) -> Result<Option<&Vec<f64>>> {
     let Some(v) = map.get(&mode) else {
         return Ok(None);
     };
@@ -51,33 +47,35 @@ fn checked_mode_target(
     Ok(Some(v))
 }
 
-fn parse_compile_input_json(input_json: &Path) -> Result<CompileCartridgeInputSpec> {
-    let file = std::fs::File::open(input_json)
-        .with_context(|| format!("failed to open {input_json:?}"))?;
-    let len = file
-        .metadata()
-        .with_context(|| format!("failed to stat {input_json:?}"))?
-        .len();
-    if len > 0 {
-        // SAFETY: `file` is a read-only local JSON capture input; `from_slice` finishes borrowing
-        // `mmap` strictly before returning from this stack frame, avoiding a 200+ MB heap `String` copy.
-        if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) } {
-            return serde_json::from_slice(&mmap)
-                .with_context(|| format!("failed to parse {input_json:?}"));
+impl CompileCartridgeInputSpec {
+    pub fn read(input_json: &Path) -> Result<Self> {
+        let file =
+            std::fs::File::open(input_json).with_context(|| format!("failed to open {input_json:?}"))?;
+        let len = file
+            .metadata()
+            .with_context(|| format!("failed to stat {input_json:?}"))?
+            .len();
+        if len > 0 {
+            // SAFETY: `file` is a read-only local JSON capture input; `from_slice` finishes borrowing
+            // `mmap` strictly before returning from this stack frame, avoiding a 200+ MB heap `String` copy.
+            if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) } {
+                return serde_json::from_slice(&mmap)
+                    .with_context(|| format!("failed to parse {input_json:?}"));
+            }
         }
+        drop(file);
+        let raw_bytes =
+            std::fs::read(input_json).with_context(|| format!("failed to read {input_json:?}"))?;
+        serde_json::from_slice(&raw_bytes).with_context(|| format!("failed to parse {input_json:?}"))
     }
-    drop(file);
-    let raw_bytes =
-        std::fs::read(input_json).with_context(|| format!("failed to read {input_json:?}"))?;
-    serde_json::from_slice(&raw_bytes).with_context(|| format!("failed to parse {input_json:?}"))
 }
 
 pub(crate) fn prepare_compile_inputs(
+    mut spec: CompileCartridgeInputSpec,
     input_json: &Path,
     mutability: CompileSessionMutability,
     cli_target_policy: TargetReadoutPolicy,
 ) -> Result<PreparedCompileSpec> {
-    let mut spec = parse_compile_input_json(input_json)?;
     super::sidecar_hydration::hydrate_sql_sidecar_if_present(&mut spec, input_json)?;
     let capture_sha256 = super::sidecar_hydration::compute_canonical_capture_sha256(&mut spec)?;
 
@@ -104,12 +102,11 @@ pub(crate) fn prepare_compile_inputs(
         );
     }
 
-    let target_policy =
-        if cli_target_policy.allows_synthetic() || spec.allow_synthetic_fixture_targets {
-            TargetReadoutPolicy::AllowSyntheticFixtures
-        } else {
-            TargetReadoutPolicy::ProductionCheckpointOnly
-        };
+    let target_policy = if cli_target_policy.allows_synthetic() || spec.allow_synthetic_fixture_targets {
+        TargetReadoutPolicy::AllowSyntheticFixtures
+    } else {
+        TargetReadoutPolicy::ProductionCheckpointOnly
+    };
     let obligation_source = ObligationSource::classify(&spec, input_json)?;
     let targets = TargetSource::resolve(&spec, target_policy, input_json)?;
     let raw_obs = spec.obligations.clone().unwrap_or_default();
@@ -118,9 +115,7 @@ pub(crate) fn prepare_compile_inputs(
     for mut ob in raw_obs {
         let mp = ob.mount.policy();
         match mp {
-            MountPolicy::DynamicBank(
-                CartridgeBank::ModePayload(m) | CartridgeBank::ModePlan(m),
-            ) => {
+            MountPolicy::DynamicBank(CartridgeBank::ModePayload(m) | CartridgeBank::ModePlan(m)) => {
                 if !active_modes.contains(&m) {
                     continue;
                 }
@@ -154,9 +149,7 @@ pub(crate) fn prepare_compile_inputs(
                         ob.v_target = v_ov.clone();
                     }
                 }
-            } else if ob.v_target.is_empty()
-                && matches!(targets, TargetSource::SyntheticFixture)
-            {
+            } else if ob.v_target.is_empty() && matches!(targets, TargetSource::SyntheticFixture) {
                 if let Some(mode) = ob.expected_mode {
                     ob.v_target = canonical_mode_readout_vector(mode, d)?;
                 }
@@ -227,21 +220,21 @@ fn validate_mount_scopes_and_payload_coverage(
                 .iter()
                 .chain(&ob.negative_prompt_indices)
                 .chain(&ob.background_prompt_indices)
-                .chain(ob.readout_contrast.iter().flat_map(|c| c.competitor_by_row.keys()))
+                .chain(
+                    ob.readout_contrast
+                        .iter()
+                        .flat_map(|c| c.competitor_by_row.keys()),
+                )
             {
                 let allowed = match mp {
                     MountPolicy::DynamicBank(CartridgeBank::PrefillSegment(seg)) => {
                         match capture_row_banks.get(*idx) {
                             Some(WireBankKey(CartridgeBank::Base)) => true,
-                            Some(WireBankKey(CartridgeBank::PrefillSegment(actual))) => {
-                                *actual == seg
-                            }
+                            Some(WireBankKey(CartridgeBank::PrefillSegment(actual))) => *actual == seg,
                             Some(WireBankKey(_)) | None => false,
                         }
                     }
-                    MountPolicy::DynamicBank(bank) => {
-                        capture_row_banks.get(*idx) == Some(&WireBankKey(bank))
-                    }
+                    MountPolicy::DynamicBank(bank) => capture_row_banks.get(*idx) == Some(&WireBankKey(bank)),
                     MountPolicy::PermanentStatic => true,
                 };
                 if !allowed {
@@ -260,8 +253,7 @@ fn validate_mount_scopes_and_payload_coverage(
             ob.mount.is_bank(bank)
                 && ob.readout_contrast.is_some()
                 && !ob.positive_prompt_indices.is_empty()
-                && (!ob.negative_prompt_indices.is_empty()
-                    || !ob.background_prompt_indices.is_empty())
+                && (!ob.negative_prompt_indices.is_empty() || !ob.background_prompt_indices.is_empty())
         }) {
             bail!(
                 "required payload bank {bank} is missing a natural-token obligation with positive and negative coverage"

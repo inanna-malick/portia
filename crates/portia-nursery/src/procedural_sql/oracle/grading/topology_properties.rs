@@ -1,6 +1,7 @@
 //! Generated submissions exercise the public shadow-SQLite grader with real seeded floors.
 use crate::procedural_sql::{tree::push_synthesized_node, *};
-use portia_core::{Mode, ResultPayload, ResultRowObject};
+use portia_core::Mode;
+use portia_sql::{ResultPayload, ResultRowObject};
 use portia_sql::{session::format_observation_wire_chunk, SqlxMultiDbBackend};
 use proptest::prelude::*;
 
@@ -325,7 +326,8 @@ proptest! {
         seed in any::<u64>(), pk in arb_pk_storage_kind(),
     ) {
         use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
-        use portia_core::{GrammarCartridgeSpec, RelationKind};
+        use portia_core::GrammarCartridgeSpec;
+        use portia_sql::schema::RelationKind;
         use portia_sql::{
             bind_sql_for_dialect, grammar_trie::compile_sqlite_lark_grammar_for_schemas, SqlBindError,
         };
@@ -559,7 +561,7 @@ proptest! {
         )).unwrap();
         let frozen = literals.rows.iter().map(|row| {
             let cells = row.iter().map(|v| match v {
-                portia_core::SqlScalar::Text(text) => text.as_str(),
+                portia_sql::SqlScalar::Text(text) => text.as_str(),
                 other => panic!("unexpected SQLite QUOTE result {other:?}"),
             }).collect::<Vec<_>>().join(", ");
             format!("SELECT {cells}")
@@ -623,8 +625,8 @@ proptest! {
             let key_values: Vec<_> = row
                 .iter()
                 .map(|v| match v {
-                    portia_core::SqlScalar::Int(n) => n.to_string(),
-                    portia_core::SqlScalar::Text(s) => sql_str(s),
+                    portia_sql::SqlScalar::Int(n) => n.to_string(),
+                    portia_sql::SqlScalar::Text(s) => sql_str(s),
                     other => panic!("unexpected SQLite key {other:?}"),
                 })
                 .collect();

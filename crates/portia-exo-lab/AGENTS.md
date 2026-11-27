@@ -11,3 +11,5 @@ This library implements the `gym`, `flight` and `trace` commands exposed by `por
 - `tests/`: gym verification, partition/trace properties, flight microscope and non-Nix Docker end-to-end tests. Router parsing checks exercise the real `portia-lab` facade.
 
 In `nix-shell`, run `CARGO_BUILD_JOBS=2 cargo test -p portia-exo-lab`. The Docker trajectory requires its DeepSWE image; compilation alone is not a live result.
+
+Use `portia_core::NormalizedWireChunk` when replaying normalized wire prefixes.

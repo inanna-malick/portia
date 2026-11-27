@@ -11,7 +11,8 @@ use crate::v2_pointer_bridge::{
 use portia_compiler::discovery::gqa_bus::EpistemicAxis;
 use portia_compiler::ir::{Circuit, HostSpan, Locus, Organ};
 use portia_compiler::V2CompilerError;
-use portia_core::{CartridgeBank, GrammarCartridgeSpec, TableSchema};
+use portia_core::{CartridgeBank, GrammarCartridgeSpec};
+use crate::schema::TableSchema;
 use std::collections::BTreeMap;
 
 /// Hygienic [`Locus`] handles for Dual-Span (`OrientTrunk` + `ModePayload`) SQL circuits.

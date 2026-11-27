@@ -11,3 +11,5 @@
 - `tests/wsm_*/main.rs`: standalone integration targets. Use synthetic/temporary custody fixtures; preserve the sealed-data boundary and avoid holdout leakage.
 
 In `nix-shell`, run `CARGO_BUILD_JOBS=2 cargo test -p portia-wsm` and inspect `cargo tree -p portia-wsm` after dependency changes.
+
+Epoch and custody workers use `portia_core::NormalizedWireChunk` for wire input; preserve its transparent string representation.

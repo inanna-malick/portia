@@ -21,6 +21,7 @@ pub use input_specs::{
     TokenReadoutContrastSpec, DEFAULT_MEAN_NATURAL_TOKEN_NORM,
     DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
+pub use pipeline::compile_cartridge_input;
 pub use prepare::{
     compute_canonical_capture_sha256, hydrate_and_verify_sql_sidecar, slot_mount, sources,
     MountTarget, ObligationSource, SlotRange, SlotSpan,
@@ -28,8 +29,8 @@ pub use prepare::{
 
 use crate::wire::layer::LayerMap;
 use crate::wire::{WireBisimulationReceipt, WireCartridgeManifestJson};
-use anyhow::{Context, Result};
-use portia_core::{Mode, TableSchema, WireBankKey};
+use anyhow::Result;
+use portia_core::{Mode, WireBankKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -152,7 +153,7 @@ pub struct CompileCartridgeInputSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_trajectory_ids: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lowered_circuit_plan: Option<crate::ir::LoweredSqlCircuitPlan>,
+    pub lowered_circuit_plan: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     pub model_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,65 +203,5 @@ pub fn compile_cartridge(
     target_policy: TargetReadoutPolicy,
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    pipeline::compile_cartridge_pipeline(input_json, mutability, target_policy, out_json)
-}
-
-/// Compile a cartridge for target database tables (`mutability` prunes `Mode::Write` when `ReadOnly`).
-pub fn compile_cartridge_for_tables(
-    input_json: &Path,
-    _discovered_tables: Option<&[TableSchema]>,
-    mutability: CompileSessionMutability,
-    target_policy: TargetReadoutPolicy,
-    out_json: &Path,
-) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    compile_cartridge(input_json, mutability, target_policy, out_json)
-}
-
-/// Elaborate and serialize the `SharedEpistemicCore + ModelScaleTier` [`crate::ir::LoweredSqlCircuitPlan`]
-/// directly from `input_json`'s header/geometry metadata without loading `.safetensors` matrices.
-pub fn emit_sql_circuit_plan_from_capture_json(
-    input_json: &Path,
-    out_json: &Path,
-) -> Result<crate::ir::LoweredSqlCircuitPlan> {
-    let raw = std::fs::read_to_string(input_json)
-        .with_context(|| format!("failed reading capture JSON {}", input_json.display()))?;
-    let spec: CompileCartridgeInputSpec = serde_json::from_str(&raw)
-        .with_context(|| format!("failed parsing capture JSON {}", input_json.display()))?;
-    let d_model = spec
-        .compiler_weight_geometry
-        .as_ref()
-        .map(|g| g.norm_weight.len())
-        .filter(|&d| d > 0)
-        .or_else(|| {
-            spec.activations
-                .values()
-                .find_map(|rows| rows.first().map(Vec::len))
-        })
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "capture JSON {} lacks `compiler_weight_geometry.norm_weight` and inline `activations` to resolve `d_model`",
-                input_json.display()
-            )
-        })?;
-    let target_layer = spec
-        .obligations
-        .as_ref()
-        .and_then(|obs| obs.first().map(|o| o.layer.get()))
-        .or_else(|| spec.activations.keys().next_back().map(|l| l.get()))
-        .unwrap_or(22);
-    let plan = crate::ir::elaborate_sql_scale_circuit_plan(
-        spec.model_family.as_deref(),
-        d_model,
-        None,
-        target_layer,
-        None,
-    )?;
-    if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed creating parent dir {}", parent.display()))?;
-    }
-    let json = serde_json::to_string_pretty(&plan)?;
-    std::fs::write(out_json, json)
-        .with_context(|| format!("failed writing circuit plan JSON {}", out_json.display()))?;
-    Ok(plan)
+    compile_cartridge_input(CompileCartridgeInputSpec::read(input_json)?, input_json, mutability, target_policy, out_json)
 }

@@ -132,7 +132,7 @@ impl Locus {
         }
     }
 
-    pub(crate) const fn deterministic_wire(id: NonZeroU64) -> Self {
+    pub const fn deterministic_wire(id: NonZeroU64) -> Self {
         Self {
             id,
             origin_file: "<scale_recipe>",

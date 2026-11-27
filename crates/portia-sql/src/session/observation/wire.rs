@@ -70,14 +70,14 @@ enum WireToolResponsePayload<'a> {
     },
     ProbeOk {
         #[serde(skip_serializing_if = "Option::is_none")]
-        relation_kind: Option<portia_core::RelationKind>,
+        relation_kind: Option<crate::schema::RelationKind>,
         #[serde(skip_serializing_if = "Option::is_none")]
         column_names: Option<&'a [String]>,
         columns: Vec<serde_json::Map<String, serde_json::Value>>,
         #[serde(skip_serializing_if = "slice_is_empty")]
-        foreign_keys: &'a [portia_core::domain::ForeignKeyEdge],
+        foreign_keys: &'a [crate::schema::ForeignKeyEdge],
         #[serde(skip_serializing_if = "slice_is_empty")]
-        referenced_by: &'a [portia_core::domain::ForeignKeyEdge],
+        referenced_by: &'a [crate::schema::ForeignKeyEdge],
         #[serde(skip_serializing_if = "slice_is_empty")]
         check_constraints: &'a [String],
         #[serde(skip_serializing_if = "slice_is_empty")]

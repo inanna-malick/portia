@@ -6,9 +6,8 @@ use lark_bpe_proptest::{
     strategies::{arb_adversarial_bpe_merges, arb_token_partition_for_bytes},
     GrammarUnderTest, GrammarVerifier, TokenizerHarness,
 };
-use portia_core::{
-    CanonicalSqlType, ColumnConstraint, ColumnSchema, GrammarCartridgeSpec, Mode, TableSchema,
-};
+use portia_core::{GrammarCartridgeSpec, Mode};
+use portia_sql::schema::{CanonicalSqlType, ColumnConstraint, ColumnSchema, TableSchema};
 use portia_sql::bound_sql::{bind_sql_for_dialect, BoundSqlStatement};
 use portia_sql::grammar_trie::{
     compile_portable_lark_grammar_for_schemas,

@@ -229,7 +229,7 @@ fn render_workspace_observation(
 fn render_workspace_payload(
     mode: Mode,
     payload: &str,
-    result: Option<&portia_core::ResultPayload>,
+    result: Option<&portia_sql::ResultPayload>,
     out: &mut Vec<TranscriptLine>,
 ) {
     match mode {

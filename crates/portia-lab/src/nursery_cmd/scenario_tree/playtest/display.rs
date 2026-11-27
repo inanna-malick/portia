@@ -2,7 +2,8 @@
 use std::fmt::Write;
 
 use anyhow::{Context, Result};
-use portia_core::{domain::ForeignKeyEdge, Mode};
+use portia_core::Mode;
+use portia_sql::schema::ForeignKeyEdge;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 

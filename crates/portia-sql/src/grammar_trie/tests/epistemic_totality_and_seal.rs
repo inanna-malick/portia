@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use portia_core::relay::{PayloadGrammarAutomaton, RelayMachine, RelayPhase};
-use portia_core::{CoreProtocolError, Mode, TableSchema, WriteConfirmState};
+use portia_core::{CoreProtocolError, Mode, WriteConfirmState};
+use crate::schema::TableSchema;
 
 use super::{cart_probed, col_new, *};
 
@@ -172,7 +173,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         };
                                         assert_eq!(
                                             grammar,
-                                            portia_core::ResultPayload::span_grammar_with_row_bounds(
+                                            portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(
                                                 exp_min, exp_max
                                             )
                                         );
@@ -397,7 +398,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     );
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::ResultPayload::span_grammar_with_row_bounds(1, None)
+        portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(1, None)
     );
 
     // Re-emitting `SELECT * FROM items;` or `SELECT items.* FROM items;` at the same db_version is rejected,
@@ -444,7 +445,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     );
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::ResultPayload::span_grammar_with_row_bounds(0, Some(0))
+        portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(0, Some(0))
     );
 
     // 4. Commit a valid Write (`db_version` advances 0 -> 1):
@@ -483,7 +484,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::ResultPayload::span_grammar_with_row_bounds(0, None)
+        portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(0, None)
     );
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Abstain));
 

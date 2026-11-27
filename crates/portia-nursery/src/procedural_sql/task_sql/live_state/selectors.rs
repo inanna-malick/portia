@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use portia_core::SqlScalar;
+use portia_sql::SqlScalar;
 
 use super::{LivePrimaryRow, LiveWorldState};
 use crate::procedural_sql::lexicon::mix64;

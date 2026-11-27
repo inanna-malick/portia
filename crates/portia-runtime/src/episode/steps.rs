@@ -282,7 +282,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         let out = worker.prefill(
             res,
             PenOwner::HarnessPen,
-            obs_chunk.into_lotl(),
+            obs_chunk.into_normalized(),
             KvPrefillDisposition::AppendIntraTurnKv,
             &self.config.capture,
         )?;

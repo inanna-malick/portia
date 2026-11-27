@@ -1,4 +1,4 @@
-//! Canonical Pretrain-LOTL user prompt envelopes, `<schema>` segment partitioning,
+//! Canonical normalized user prompt envelopes, `<schema>` segment partitioning,
 //! `ObservationWireChunk`, ChatML sanitization, annotated wire spans, and exact 4-span replay.
 
 mod replay;
@@ -16,7 +16,7 @@ use crate::error::Result;
 pub use portia_core::ObservationWireChunk;
 use portia_core::relay::BankResolutionPolicy;
 use portia_core::{
-    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PrefillSegmentKind,
+    CartridgeBank, KvPrefillDisposition, NormalizedWireChunk, PrefillSegmentKind,
 };
 use std::collections::BTreeSet;
 
@@ -73,19 +73,19 @@ pub fn allocate_unique_json_column_keys(cols: &[String]) -> Vec<String> {
 
 /// Format a user prompt into `<|im_start|>user\n{user_prompt}<|im_end|>\n` (neutralizing ChatML injections).
 #[must_use]
-pub fn format_lotl_user_prompt_envelope(user_prompt: &str) -> String {
+pub fn format_user_prompt_envelope(user_prompt: &str) -> String {
     let safe_prompt = sanitize_user_prompt_for_chatml(user_prompt);
     format!("<|im_start|>user\n{safe_prompt}<|im_end|>\n")
 }
 
-/// Build the initial Pretrain-LOTL ChatML prompt for any domain environment.
-pub fn build_lotl_initial_prompt<E: ?Sized>(_env: &E, user_prompt: &str) -> Result<String> {
-    Ok(format_lotl_user_prompt_envelope(user_prompt))
+/// Build the initial normalized ChatML prompt for any domain environment.
+pub fn build_initial_prompt<E: ?Sized>(_env: &E, user_prompt: &str) -> Result<String> {
+    Ok(format_user_prompt_envelope(user_prompt))
 }
 
 /// Build a follow-up ChatML user prompt for stateful multi-prompt REPL, TUI, or RPC sessions.
-pub fn build_lotl_followup_prompt<E: ?Sized>(_env: &E, user_prompt: &str) -> Result<String> {
-    Ok(format_lotl_user_prompt_envelope(user_prompt))
+pub fn build_followup_prompt<E: ?Sized>(_env: &E, user_prompt: &str) -> Result<String> {
+    Ok(format_user_prompt_envelope(user_prompt))
 }
 
 /// Planned `HarnessPen` user-prompt prefill span (`Prefill:User` vs `Prefill:Schema`).
@@ -96,7 +96,7 @@ pub struct PlannedPrefillSpan {
     pub resolved_bank: CartridgeBank,
     pub kv_disposition: KvPrefillDisposition,
     pub text: String,
-    pub chunk: LotlNormalizedWireChunk,
+    pub chunk: NormalizedWireChunk,
 }
 
 fn find_schema_close_outside_sql_quotes(ddl_and_rest: &str) -> Option<usize> {
@@ -119,7 +119,7 @@ pub fn partition_user_prompt_prefill_spans(
     initial_disposition: KvPrefillDisposition,
     bank_policy: &BankResolutionPolicy,
 ) -> Vec<PlannedPrefillSpan> {
-    let envelope = format_lotl_user_prompt_envelope(user_prompt);
+    let envelope = format_user_prompt_envelope(user_prompt);
     let schema_raw = CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema);
     let user_raw = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
     let schema_res = bank_policy.resolve(schema_raw);
@@ -170,7 +170,7 @@ pub fn partition_user_prompt_prefill_spans(
                             resolved_bank: res_bank,
                             kv_disposition: cur_disp,
                             text: slice.to_string(),
-                            chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(slice),
+                            chunk: NormalizedWireChunk::from_user_prompt_envelope(slice),
                         });
                         cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
                     }
@@ -185,7 +185,7 @@ pub fn partition_user_prompt_prefill_spans(
         requested_bank: user_req,
         resolved_bank: user_res,
         kv_disposition: initial_disposition,
-        chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(&envelope),
+        chunk: NormalizedWireChunk::from_user_prompt_envelope(&envelope),
         text: envelope,
     }]
 }

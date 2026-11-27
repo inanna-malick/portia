@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use portia_core::TableSchema;
+use crate::schema::TableSchema;
 
 use crate::backend::SqlDialectKind;
 

@@ -30,7 +30,7 @@ impl WorkerTransport for BudgetExhaustedPlanWorker {
         &mut self,
         bank: CartridgeBank,
         _pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv: KvPrefillDisposition,
         _cap: &CaptureRequest,
     ) -> Result<PrefillOutcome> {
@@ -260,7 +260,7 @@ fn select_cursor_disjointness_split_utf8_wire_forcing_and_straddled_post_plan_fr
             &mut self,
             bank: CartridgeBank,
             _pen: PenOwner,
-            chunk: LotlNormalizedWireChunk,
+            chunk: NormalizedWireChunk,
             _kv: KvPrefillDisposition,
             _cap: &CaptureRequest,
         ) -> Result<PrefillOutcome> {
@@ -405,7 +405,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
             &mut self,
             _bank: CartridgeBank,
             _pen: PenOwner,
-            chunk: LotlNormalizedWireChunk,
+            chunk: NormalizedWireChunk,
             kv: KvPrefillDisposition,
             _cap: &CaptureRequest,
         ) -> Result<PrefillOutcome> {
@@ -424,7 +424,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
             &mut self,
             bank: CartridgeBank,
             pen: PenOwner,
-            chunk: LotlNormalizedWireChunk,
+            chunk: NormalizedWireChunk,
             kv: KvPrefillDisposition,
         ) -> Result<PrefillOutcome> {
             if chunk.as_str() != TURN_CLOSE_SUFFIX {

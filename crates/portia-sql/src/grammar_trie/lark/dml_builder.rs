@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use portia_core::{ColumnSchema, GrammarCartridgeSpec, Mode, TableSchema};
+use portia_core::{GrammarCartridgeSpec, Mode};
+
+use crate::schema::{ColumnSchema, TableSchema};
 
 use super::keywords_and_idents::{
     cast_type_rule_for_dialect, compile_non_reserved_identifier_terminal,
@@ -221,7 +223,7 @@ fn compile_table_dml_specs(
     for (idx, sc) in dedup
         .iter()
         .copied()
-        .filter(|sc| sc.relation_kind == portia_core::RelationKind::BaseTable)
+        .filter(|sc| sc.relation_kind == crate::schema::RelationKind::BaseTable)
         .enumerate()
     {
         let tbl_term_name = format!("SCHEMA_TBL_{idx}_IDENT");

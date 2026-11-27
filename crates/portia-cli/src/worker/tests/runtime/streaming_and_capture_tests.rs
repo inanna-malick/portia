@@ -84,7 +84,7 @@ for line in sys.stdin:
     );
     assert_eq!(completed.mode, Mode::Result);
     assert_eq!(
-        serde_json::from_str::<portia_core::ResultPayload>(&completed.payload).unwrap().summary,
+        serde_json::from_str::<portia_sql::ResultPayload>(&completed.payload).unwrap().summary,
         "### Schema Summary\n- `wallets`: holds credit balances."
     );
     assert_eq!(streamed_tui.interactions, batch_tui.interactions);
@@ -274,7 +274,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .prefill(
             CartridgeBank::OrientTrunk,
             PenOwner::HarnessPen,
-            portia_core::LotlNormalizedWireChunk::normalize(
+            portia_core::NormalizedWireChunk::normalize(
                 "<|im_start|>assistant\n<think>\n[MODE:", None,
             ),
             portia_core::KvPrefillDisposition::AppendIntraTurnKv,

@@ -16,7 +16,7 @@ use portia_core::exo::{ExoChannel, ExoForkKind, KvSlotId};
 use portia_core::machine::PrefillDemand;
 use portia_core::relay::protocol::InklingExoIsaProtocol;
 use portia_core::relay::BankResolutionPolicy;
-use portia_core::{CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner};
+use portia_core::{CartridgeBank, KvPrefillDisposition, NormalizedWireChunk, PenOwner};
 use portia_runtime::{
     replay_episode_from_tape, EpisodeConfig, EpisodeReplayTape, EpisodeStep, EpisodeWireSpan,
     RecordedEffectReply, RuntimeError, SessionSummaryReceipt, SplicedKvSlotOutcome,
@@ -155,7 +155,7 @@ pub fn replay_episode_tape_on_cpu(
         requested_bank: CartridgeBank::Base,
         resolved_bank: bank_resolution.resolve(CartridgeBank::Base),
         pen: PenOwner::HarnessPen,
-        chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(String::from("<boot>")),
+        chunk: NormalizedWireChunk::from_user_prompt_envelope(String::from("<boot>")),
         token_batches: vec![boot_tokens],
         kv_disposition: KvPrefillDisposition::AppendIntraTurnKv,
     };

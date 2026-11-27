@@ -514,7 +514,7 @@ async fn fault_isolated_gym_sweep_persists_incremental_jsonl_and_resumes_skippin
 fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
     use portia_core::relay::{BankResolutionPolicy, GrammarCartridgeSpec, RelayPhase};
     use portia_core::{
-        CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
+        CartridgeBank, KvPrefillDisposition, NormalizedWireChunk, PenOwner,
     };
     use portia_runtime::{
         CaptureRequest, ConsumeTokenOutcome, PrefillOutcome, Result as RuntimeResult,
@@ -542,7 +542,7 @@ fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
             &mut self,
             _b: CartridgeBank,
             _p: PenOwner,
-            _c: LotlNormalizedWireChunk,
+            _c: NormalizedWireChunk,
             _kv: KvPrefillDisposition,
             _cap: &CaptureRequest,
         ) -> RuntimeResult<PrefillOutcome> {

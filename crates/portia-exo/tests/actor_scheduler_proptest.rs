@@ -17,7 +17,7 @@ use portia_core::exo::{
 use portia_core::relay::protocol::{ExoIsaTurnOutput, ExoIsaTurnRequestSpec};
 use portia_core::relay::{BankResolutionPolicy, PenSpanRecord, RelayPhase};
 use portia_core::{
-    CartridgeBank, ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
+    CartridgeBank, ExoRoleStance, KvPrefillDisposition, NormalizedWireChunk, PenOwner,
 };
 use portia_exo::sandbox::{InProcessGuestPort, JjSandbox};
 use portia_exo::scheduler::{
@@ -548,7 +548,7 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
     ) -> RuntimeResult<PrefillOutcome> {

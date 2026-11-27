@@ -10,7 +10,7 @@ use portia_core::bpe::{
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, LotlNormalizedWireChunk,
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, NormalizedWireChunk,
     Mode, PenOwner,
 };
 use portia_runtime::{
@@ -225,7 +225,7 @@ impl WorkerTransport for ScriptedWorker {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
         capture: &CaptureRequest,
     ) -> Result<PrefillOutcome> {

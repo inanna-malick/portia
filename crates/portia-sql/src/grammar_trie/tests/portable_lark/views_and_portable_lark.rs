@@ -50,11 +50,11 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     let names: Vec<&str> = schemas.iter().map(|s| s.table_name.as_str()).collect();
     assert_eq!(names, vec!["loose", "order", "v_order_summary"]);
     let loose = schemas.iter().find(|s| s.table_name == "loose").unwrap();
-    assert_eq!(loose.columns[0].col_type, portia_core::CanonicalSqlType::Text);
+    assert_eq!(loose.columns[0].col_type, crate::schema::CanonicalSqlType::Text);
 
     let view = schemas.iter().find(|s| s.table_name == "v_order_summary").unwrap();
-    assert_eq!(view.relation_kind, portia_core::RelationKind::View);
-    assert_eq!(loose.relation_kind, portia_core::RelationKind::BaseTable);
+    assert_eq!(view.relation_kind, crate::schema::RelationKind::View);
+    assert_eq!(loose.relation_kind, crate::schema::RelationKind::BaseTable);
     let view_sql = "WITH unused AS (SELECT x FROM loose) SELECT \"key\" FROM v_order_summary;";
     assert_eq!(crate::collect_read_tables_via_sqlite_authorizer(&conn, view_sql).unwrap(),
         BTreeSet::from(["order".to_owned()]));

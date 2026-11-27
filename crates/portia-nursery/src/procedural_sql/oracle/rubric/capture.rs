@@ -20,7 +20,7 @@ use super::{
 use crate::procedural_sql::schema::{qi, sql_str};
 use crate::procedural_sql::{ModifierCard, WriteApprovalPolicy};
 use anyhow::{Context, Result};
-use portia_core::{SqlScalar, TypedRelation};
+use portia_sql::{SqlScalar, TypedRelation};
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use std::collections::BTreeMap;
 use std::path::Path;

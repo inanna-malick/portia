@@ -21,7 +21,7 @@ use crate::backend::SqlxMultiDbBackend;
 use crate::engine::EngineError;
 use crate::grammar_trie::quote_sqlite_ident_if_needed;
 use crate::relational_ast::{ForeignKeyEdge, RelationalSchemaGraph};
-use portia_core::TableSchema;
+use crate::schema::TableSchema;
 
 /// Deterministic relational join cardinality for a [`ForeignKeyEdge`] (`child.fk -> parent.pk`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

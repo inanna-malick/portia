@@ -24,7 +24,7 @@ use portia_core::relay::protocol::sibling_deflation::{
 };
 use portia_core::relay::QwenStopReason;
 use portia_core::{
-    CartridgeBank, LotlNormalizedWireChunk, MeasuredWorkerHello, PenOwner,
+    CartridgeBank, NormalizedWireChunk, MeasuredWorkerHello, PenOwner,
     INKLING_NATURAL_VOCAB_LIMIT,
 };
 use portia_runtime::{

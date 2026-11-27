@@ -4034,6 +4034,7 @@ name = "portia-core"
 version = "0.1.0"
 dependencies = [
  "lark-bpe-proptest",
+ "portia-sql-types",
  "proptest",
  "recursion",
  "serde",
@@ -4275,6 +4276,7 @@ dependencies = [
  "portia-compiler",
  "portia-core",
  "portia-runtime",
+ "portia-sql-types",
  "proptest",
  "recursion",
  "safetensors",
@@ -4288,6 +4290,18 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "portia-sql-types"
+version = "0.1.0"
+dependencies = [
+ "lark-bpe-proptest",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4335,6 +4349,7 @@ dependencies = [
  "nix 0.29.0",
  "portia-core",
  "portia-runtime",
+ "portia-sql-types",
  "proptest",
  "serde",
  "serde_json",

@@ -25,7 +25,7 @@ use portia_core::relay::protocol::{
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk, Mode,
     PenOwner,
 };
 use std::path::PathBuf;
@@ -272,7 +272,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
         capture: &CaptureRequest,
     ) -> Result<PrefillOutcome> {
@@ -313,7 +313,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
+        chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
     ) -> Result<PrefillOutcome> {
         let req = WorkerRequest::Prefill {
@@ -355,7 +355,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
         let req = WorkerRequest::Prefill {
             bank,
             pen,
-            text: LotlNormalizedWireChunk::from_user_prompt_envelope(""),
+            text: NormalizedWireChunk::from_user_prompt_envelope(""),
             token_batches: batches.to_vec(),
             reset_kv: kv_disposition.should_reset_kv(),
             capture_layers: Vec::new(),

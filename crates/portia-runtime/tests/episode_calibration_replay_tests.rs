@@ -8,18 +8,18 @@ use portia_core::bpe::{
     TOKEN_CLOSE_BRACKET, TOKEN_CONT_K, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE, TOKEN_SPACE_AS,
 };
 use portia_core::relay::{
-    has_completed_close_tag_outside_literals, normalize_lotl_wire_chunk, sql_has_unclosed_quote,
+    has_completed_close_tag_outside_literals, normalize_wire_chunk, sql_has_unclosed_quote,
     verify_single_pen_schedule, BankResolutionPolicy, RelayMachine, RelayPhase, TypedTurnAction,
     UnconstrainedGrammarCartridge,
 };
 use portia_core::{
-    CartridgeBank, KvPrefillDisposition, LayerIndex, LotlNormalizedWireChunk, Mode, PenOwner,
+    CartridgeBank, KvPrefillDisposition, LayerIndex, NormalizedWireChunk, Mode, PenOwner,
     PrefillSegmentKind, SessionInterruptReply, WriteConfirmState,
 };
 use portia_runtime::{
     allocate_unique_json_column_keys, drive_episode_with_worker,
     drive_teacher_forced_or_on_policy_capture_turn, emit_replay_spans_for_episode,
-    emit_replay_spans_for_turn, fast_forward_turn_in_env, format_lotl_user_prompt_envelope,
+    emit_replay_spans_for_turn, fast_forward_turn_in_env, format_user_prompt_envelope,
     partition_user_prompt_prefill_spans, replay_wire_spans_into_worker, truncate_wire_cell_value,
     validate_alternating_chatml_roles, validate_calibration_history, AskChitchatPolicy,
     AskWidgetKind, CalibrationHistoryEntry, CalibrationPlanMode, CaptureBoundary, CaptureRequest,
@@ -321,11 +321,11 @@ for raw in sys.stdin:
         &BankResolutionPolicy::AllRequestedMounted,
     )
     .iter()
-    .map(|p| serde_json::from_str::<LotlNormalizedWireChunk>(&serde_json::to_string(&p.chunk).unwrap()).unwrap().into_inner())
+    .map(|p| serde_json::from_str::<NormalizedWireChunk>(&serde_json::to_string(&p.chunk).unwrap()).unwrap().into_inner())
     .collect();
-    assert_eq!(rebuilt, format_lotl_user_prompt_envelope(prompt));
+    assert_eq!(rebuilt, format_user_prompt_envelope(prompt));
     let sql_chunk = "</think>\n<sql>\nSELECT '<tool_response>\n{\"b\": 1}\n</tool_response>';\n";
-    assert_eq!(normalize_lotl_wire_chunk(sql_chunk, Some(Mode::Read)), sql_chunk);
+    assert_eq!(normalize_wire_chunk(sql_chunk, Some(Mode::Read)), sql_chunk);
     let ask_prose = "{Context}: 24\" rack — proceed?\n</to_user>";
     assert!(has_completed_close_tag_outside_literals(ask_prose, Mode::Ask));
     assert!(!has_completed_close_tag_outside_literals(ask_prose, Mode::Result));
@@ -391,7 +391,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
     ).expect("WireText capture");
     assert_eq!(
         wire_cap.full_turn_wire,
-        format!("{}<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: Inspect tables.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", format_lotl_user_prompt_envelope(prompt))
+        format!("{}<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: Inspect tables.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", format_user_prompt_envelope(prompt))
     );
 
     // 2. Unmounted PrefillSegment -> Base collapse & straddled close-tag replay:
@@ -416,7 +416,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
     let replay_spans = emit_replay_spans_for_episode(0, "Inspect accounts.", KvPrefillDisposition::ResetSessionKv, &events, &policy).unwrap();
     assert_eq!(replay_spans.len(), 15);
     let (_, ff_spans) = fast_forward_turn_in_env(&mut MockDomainEnv::default(), 0, Mode::Probe, "Fast-forward.", "SHOW TABLES;", None, &policy).unwrap();
-    validate_alternating_chatml_roles(&format!("{}{}", format_lotl_user_prompt_envelope("Check."), ff_spans.iter().map(|s| s.text.as_str()).collect::<String>())).unwrap();
+    validate_alternating_chatml_roles(&format!("{}{}", format_user_prompt_envelope("Check."), ff_spans.iter().map(|s| s.text.as_str()).collect::<String>())).unwrap();
 
     // 3. Stdio 8 MiB line cap, crash stderr tail, timeout, wire helpers, & untraced `<tool_response>` history guard:
     assert_eq!(MAX_WORKER_LINE_BYTES, 8 * 1024 * 1024);

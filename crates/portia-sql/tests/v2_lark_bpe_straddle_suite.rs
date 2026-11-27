@@ -8,7 +8,8 @@ use lark_bpe_proptest::{
     strategies::{arb_adversarial_bpe_merges, arb_token_partition_for_bytes},
     GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, TokenizerHarness,
 };
-use portia_core::{GrammarCartridgeSpec, Mode, ResultPayload, TableSchema};
+use portia_core::{GrammarCartridgeSpec, Mode};
+use portia_sql::schema::TableSchema;
 use portia_sql::grammar_trie::{
     compile_epistemic_span_grammar, compile_portable_lark_grammar_for_schemas,
     inspect_all_table_schemas, CatalogDiscovery,
@@ -564,8 +565,8 @@ fn nursery_eval_220n_and_calibration_24w_oracle_sql_and_result_corpora_accept_10
         b"<eos>",
     )
     .unwrap();
-    let GrammarCartridgeSpec::LarkGrammar(result_lark) = ResultPayload::span_grammar() else {
-        panic!("expected LarkGrammar for ResultPayload::span_grammar()");
+    let GrammarCartridgeSpec::LarkGrammar(result_lark) = portia_core::GrammarCartridgeSpec::result_payload() else {
+        panic!("expected LarkGrammar for portia_core::GrammarCartridgeSpec::result_payload()");
     };
 
     let (e_probe, e_read, e_write, e_res, e_aux) =

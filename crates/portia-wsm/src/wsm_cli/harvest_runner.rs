@@ -28,7 +28,7 @@ use portia_core::relay::protocol::sibling_deflation::{
     SiblingPairVerdictKind,
 };
 use portia_core::{
-    CartridgeBank, ComputeDtype, LayerIndex, LotlNormalizedWireChunk, MountPolicy, PenOwner,
+    CartridgeBank, ComputeDtype, LayerIndex, NormalizedWireChunk, MountPolicy, PenOwner,
 };
 use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
 use portia_worlds_extra::category::{
@@ -208,7 +208,7 @@ pub fn run_wsm_harvest_with_worker_and_options(
             let prefill_req = WorkerRequest::Prefill {
                 bank: CartridgeBank::Base,
                 pen: PenOwner::HarnessPen,
-                text: LotlNormalizedWireChunk::from_user_prompt_envelope(&formatted),
+                text: NormalizedWireChunk::from_user_prompt_envelope(&formatted),
                 token_batches: Vec::new(),
                 reset_kv: true,
                 capture_layers: Vec::new(),
@@ -602,7 +602,7 @@ pub fn run_wsm_harvest_with_worker_and_options(
                 let prefill_req = WorkerRequest::Prefill {
                     bank: CartridgeBank::Base,
                     pen: PenOwner::HarnessPen,
-                    text: LotlNormalizedWireChunk::from_user_prompt_envelope(&side_formatted),
+                    text: NormalizedWireChunk::from_user_prompt_envelope(&side_formatted),
                     token_batches: Vec::new(),
                     reset_kv: true,
                     capture_layers: vec![inspect_layer],

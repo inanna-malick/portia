@@ -11,7 +11,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-use portia_core::TableSchema;
+use crate::schema::TableSchema;
 use sqlparser::ast::{Insert, OnConflictAction, OnInsert, SqliteOnConflict, Statement};
 use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
@@ -183,7 +183,7 @@ pub fn bind_sql_for_dialect(
     if let (BoundSqlStatement::Write(write), Some(catalog)) = (&statement, schemas) {
         let name = TableName::for_dialect(&write.target.table, dialect);
         if find_table_schema(catalog, &name, dialect)
-            .is_some_and(|schema| schema.relation_kind == portia_core::RelationKind::View)
+            .is_some_and(|schema| schema.relation_kind == crate::schema::RelationKind::View)
         {
             return Err(SqlBindError::ReadOnlyView(name.into_inner()));
         }

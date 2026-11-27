@@ -14,7 +14,7 @@ use portia_arch::model_identity::{inspect_cartridge, verify_measured_worker_hell
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase, RelayStreamEvent};
 use portia_core::{
-    CartridgeBank, CartridgeRequestSpec, KvPrefillDisposition, LotlNormalizedWireChunk,
+    CartridgeBank, CartridgeRequestSpec, KvPrefillDisposition, NormalizedWireChunk,
     PayloadGrammarAutomaton, PenOwner,
 };
 use std::collections::BTreeSet;
@@ -309,7 +309,7 @@ impl StdioQwenWorkerClient {
             | CartridgeBank::ExoPayload(_)
             | CartridgeBank::PrefillSegment(_) => None,
         };
-        let chunk = LotlNormalizedWireChunk::normalize(text, inferred_mode);
+        let chunk = NormalizedWireChunk::normalize(text, inferred_mode);
         let out = <Self as WorkerTransport>::prefill(
             self,
             bank,

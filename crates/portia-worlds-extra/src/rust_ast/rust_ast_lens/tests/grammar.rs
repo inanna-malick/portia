@@ -48,7 +48,7 @@ fn rust_ast_hole_grammar_cartridge_and_active_span_cartridge_constrain_payload_b
 
     assert_eq!(
         cartridge.grammar_cartridge_spec(Mode::Result),
-        GrammarCartridgeSpec::JsonSchema(portia_core::ResultPayload::json_schema())
+        GrammarCartridgeSpec::JsonSchema(portia_sql_types::ResultPayload::json_schema())
     );
     for free_mode in [Mode::Ask, Mode::Abstain] {
         assert_eq!(

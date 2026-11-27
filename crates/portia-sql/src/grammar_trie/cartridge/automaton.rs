@@ -3,7 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use portia_core::{PriorReadState, TableSchema, WriteConfirmState};
+use portia_core::{PriorReadState, WriteConfirmState};
+
+use crate::schema::TableSchema;
 
 pub use super::span_grammar::{compile_epistemic_span_grammar, sealed_mode_empty_payload_spec};
 
@@ -269,7 +271,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
             && self
                 .probed_schemas()
                 .iter()
-                .any(|schema| schema.relation_kind == portia_core::RelationKind::BaseTable)
+                .any(|schema| schema.relation_kind == crate::schema::RelationKind::BaseTable)
             && !self.phase.write_confirm.is_vetoed()
             && !self.phase.unverified_committed_write
             && !self.has_unprobed_rollback_seal()

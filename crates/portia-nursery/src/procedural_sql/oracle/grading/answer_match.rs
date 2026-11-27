@@ -4,7 +4,7 @@ use crate::procedural_sql::oracle::{
     query_wire_relation, BranchTaskKind, ProceduralSqlWorld,
 };
 use crate::procedural_sql::ReadSelectShape;
-use portia_core::{ResultPayload, SqlScalar, TypedRelation};
+use portia_sql::{ResultPayload, SqlScalar, TypedRelation};
 use portia_sql::SqlxMultiDbBackend;
 use std::collections::BTreeSet;
 
@@ -12,7 +12,7 @@ pub(super) type ReadEvidence<'a> = (usize, &'a str, TypedRelation);
 
 pub(super) fn resolve_required_physical_tables(
     db: &SqlxMultiDbBackend,
-    schemas: &[portia_core::TableSchema],
+    schemas: &[portia_sql::schema::TableSchema],
     required_tables: &[String],
 ) -> Result<BTreeSet<String>, F> {
     let mut required_physical = BTreeSet::new();
@@ -24,10 +24,10 @@ pub(super) fn resolve_required_physical_tables(
             return Err(F::MissingTableRead);
         };
         match schema.relation_kind {
-            portia_core::RelationKind::BaseTable => {
+            portia_sql::schema::RelationKind::BaseTable => {
                 required_physical.insert(name.to_ascii_lowercase());
             }
-            portia_core::RelationKind::View => {
+            portia_sql::schema::RelationKind::View => {
                 let scan = format!("SELECT * FROM {}", db.dialect().quote_ident(name));
                 required_physical
                     .extend(read_tables(db, [scan.as_str()]).map_err(F::Evaluation)?);

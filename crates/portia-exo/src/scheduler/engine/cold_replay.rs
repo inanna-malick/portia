@@ -11,7 +11,7 @@ use crate::types::{ActorId, ExoToolOutcome};
 use portia_core::exo::{KvSlotId, ReplaySuffixSpan, SnapshotId};
 use portia_core::machine::PrefillReply;
 use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
-use portia_core::{ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner};
+use portia_core::{ExoRoleStance, KvPrefillDisposition, NormalizedWireChunk, PenOwner};
 use portia_runtime::{
     CaptureRequest, EpisodeReplayTape, RecordedEffectReply, RuntimeError, WorkerFatalError,
     WorkerTransport,
@@ -110,7 +110,7 @@ pub(super) fn prefill_replay_span_or_fallback<W: WorkerTransport + ?Sized>(
             worker.prefill(
                 span.bank,
                 span.pen,
-                LotlNormalizedWireChunk::from_user_prompt_envelope(format!(
+                NormalizedWireChunk::from_user_prompt_envelope(format!(
                     "<replay_span len={}>",
                     span.token_ids.len()
                 )),

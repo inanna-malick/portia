@@ -35,11 +35,11 @@ pub fn strip_markdown_code_fence(raw: &str) -> &str {
 /// Catalog metadata attached to a `DESCRIBE <table>;` probe observation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeTableConstraints {
-    pub relation_kind: portia_core::RelationKind,
+    pub relation_kind: crate::schema::RelationKind,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub foreign_keys: Vec<portia_core::domain::ForeignKeyEdge>,
+    pub foreign_keys: Vec<crate::schema::ForeignKeyEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub referenced_by: Vec<portia_core::domain::ForeignKeyEdge>,
+    pub referenced_by: Vec<crate::schema::ForeignKeyEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_constraints: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -96,11 +96,11 @@ struct DriverObservationWire {
     #[serde(default)]
     write_commit_receipt: Option<Box<WriteCommitReceipt>>,
     #[serde(default)]
-    foreign_keys: Vec<portia_core::domain::ForeignKeyEdge>,
+    foreign_keys: Vec<crate::schema::ForeignKeyEdge>,
     #[serde(default)]
-    referenced_by: Vec<portia_core::domain::ForeignKeyEdge>,
+    referenced_by: Vec<crate::schema::ForeignKeyEdge>,
     #[serde(default)]
-    relation_kind: Option<portia_core::RelationKind>,
+    relation_kind: Option<crate::schema::RelationKind>,
     #[serde(default)]
     check_constraints: Vec<String>,
     #[serde(default)]
@@ -450,8 +450,8 @@ impl DriverObservation {
     #[must_use]
     pub fn with_table_constraints(
         mut self,
-        relation_kind: portia_core::RelationKind,
-        foreign_keys: Vec<portia_core::domain::ForeignKeyEdge>,
+        relation_kind: crate::schema::RelationKind,
+        foreign_keys: Vec<crate::schema::ForeignKeyEdge>,
         check_constraints: Vec<String>,
     ) -> Self {
         self.probe_constraints = Some(Box::new(ProbeTableConstraints {
@@ -477,7 +477,7 @@ impl DriverObservation {
     }
 
     #[must_use]
-    pub fn with_probed_schema_metadata(mut self, schema: &portia_core::TableSchema) -> Self {
+    pub fn with_probed_schema_metadata(mut self, schema: &crate::schema::TableSchema) -> Self {
         self.probe_constraints = Some(Box::new(ProbeTableConstraints {
             relation_kind: schema.relation_kind,
             foreign_keys: schema.foreign_keys.clone(),
