@@ -3,8 +3,9 @@
 
 use super::native_replace::HydratedNativeLayerBlock;
 use super::slot_fit::{
-    compile_one_category_slot_with_options, mean_firing_l2, stack_state_matrices,
-    CategorySlotSolverOptions, CompiledObligationRecord, NativeSlotDeltaNorm,
+    compile_one_category_slot_with_options, mean_deployed_bf16_firing_l2,
+    merge_protection_subspaces, stack_state_matrices, CategorySlotSolverOptions,
+    CompiledObligationRecord, NativeSlotDeltaNorm,
 };
 use super::spec::{write_json_atomic, CategoryV2CompileInputSpec};
 use crate::cartridge_compile::MountTarget;
@@ -21,9 +22,7 @@ use crate::export_safetensors::WireNativeMlpReplaceSpecJson;
 use crate::ir::lowered_plan::CIRCUIT_PLAN_V2_SCHEMA_VERSION;
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::StateMatrix;
-use crate::wire::{
-    CompiledSlotBf16, WireCartridgeManifestJson, WireSlotEntryJson,
-};
+use crate::wire::{CompiledSlotBf16, WireCartridgeManifestJson, WireSlotEntryJson};
 use anyhow::{Context, Result};
 use portia_core::{LayerIndex, MountPolicy, WireBankKey};
 use std::collections::BTreeMap;
@@ -69,6 +68,7 @@ pub(super) struct LabelPermutedEvalContext<'a> {
     pub pos0_mat: Option<&'a StateMatrix>,
     pub extra_off_mat: Option<&'a StateMatrix>,
     pub guard_mat: Option<&'a StateMatrix>,
+    pub dev_neg_mat: Option<&'a StateMatrix>,
     pub unit_dir: &'a [f64],
     pub write_scale: f64,
     pub req_exact_zero: bool,
@@ -99,6 +99,7 @@ pub fn compile_label_permuted_control(
         pos0_mat: None,
         extra_off_mat: None,
         guard_mat,
+        dev_neg_mat: None,
         unit_dir,
         write_scale,
         req_exact_zero,
@@ -153,6 +154,15 @@ pub(super) fn compile_label_permuted_control_with_context(
             });
         }
     }
+    if let Some(dnm) = ctx.dev_neg_mat {
+        if dnm.hidden_dim() != d {
+            return Err(V2CompilerError::DimensionMismatch {
+                context: "compile_label_permuted_control(dev_neg_mat)",
+                expected: d,
+                actual: dnm.hidden_dim(),
+            });
+        }
+    }
     if let Some(qp) = ctx.q_protected {
         if qp.hidden_dim() != d {
             return Err(V2CompilerError::DimensionMismatch {
@@ -190,6 +200,7 @@ pub(super) fn compile_label_permuted_control_with_context(
         &perm_pos,
         Some(&perm_off),
         ctx.guard_mat,
+        ctx.dev_neg_mat,
         ctx.unit_dir,
         ctx.write_scale,
         ctx.req_exact_zero,
@@ -198,8 +209,9 @@ pub(super) fn compile_label_permuted_control_with_context(
     );
     match attempt {
         Ok((slot, ..)) => {
-            let p_norm = NativeSlotDeltaNorm::edit_frobenius_norm(&slot, ctx.native_slot_base);
-            let p_fire = mean_firing_l2(&perm_on_cal, &slot);
+            let p_norm =
+                NativeSlotDeltaNorm::deployed_bf16_edit_frobenius_norm(&slot, ctx.native_slot_base);
+            let p_fire = mean_deployed_bf16_firing_l2(&perm_on_cal, &slot)?;
             let rcpt = certify_label_permuted_control_receipt(
                 ctx.seed,
                 groups.len(),
@@ -242,14 +254,24 @@ fn infeasible_control_receipt_path(lpo: &Path) -> PathBuf {
     lpo.with_file_name(format!("{stem}.infeasible_receipt.json"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_widened_sham_c1_manifest(
     manifest: &WireCartridgeManifestJson,
     widened_slots: usize,
+    hidden_dim: usize,
     spec: &CategoryV2CompileInputSpec,
     is_qwen3_vocab: bool,
     q_protected: Option<&OrthonormalSubspace>,
+    compiled: &[CompiledObligationRecord],
     sham_out: &Path,
 ) -> Result<PathBuf> {
+    let ob_gate_bases: Vec<Option<&OrthonormalSubspace>> = compiled
+        .iter()
+        .map(|rec| rec.solver_opts.q_protected_gate.as_ref())
+        .collect();
+    let merged_q_prot = merge_protection_subspaces(hidden_dim, q_protected, &ob_gate_bases)?;
+    let eff_q_prot = merged_q_prot.as_ref().or(q_protected);
+
     let mut slot_only_m = manifest.clone();
     slot_only_m.vocab_patches.clear();
     slot_only_m.bisimulation_receipt = None;
@@ -261,7 +283,7 @@ pub(super) fn emit_widened_sham_c1_manifest(
             &ShamC1PlacementSpec::WidenedSwiglu {
                 active_manifest: Box::new(slot_only_m),
             },
-            q_protected,
+            eff_q_prot,
             spec.control_seed,
         )?;
         sham_rcpts.push(sr);
@@ -275,7 +297,7 @@ pub(super) fn emit_widened_sham_c1_manifest(
             &spec.base_vocab_rows,
             &spec.base_unembed_rows,
             is_qwen3_vocab,
-            q_protected,
+            eff_q_prot,
             spec.control_seed,
         )?;
         sham_m.vocab_patches = sham_vp;
@@ -312,6 +334,7 @@ pub(super) fn emit_widened_sham_c1_manifest(
     let mut sd = serde_json::to_value(&sham_m)?;
     sd["sham_c1_receipt"] = serde_json::to_value(&combined_rcpt)?;
     sd["sham_c1_receipts"] = serde_json::to_value(&sham_rcpts)?;
+    sd["protected_subspace_rank"] = serde_json::json!(eff_q_prot.map_or(0, OrthonormalSubspace::rank));
     write_json_atomic(sham_out, &sd)?;
     Ok(sham_out.to_path_buf())
 }
@@ -351,6 +374,7 @@ pub(super) struct LabelPermutedBundleParams<'a> {
 pub(super) fn emit_label_permuted_control_bundle(
     params: &LabelPermutedBundleParams<'_>,
 ) -> Result<Option<PathBuf>> {
+    let _ = params.is_qwen3_vocab;
     let lpo = params.lpo;
     let spec = params.spec;
     let compiled = params.compiled;
@@ -412,13 +436,15 @@ pub(super) fn emit_label_permuted_control_bundle(
         } else {
             None
         };
-        let ob_real_frob = NativeSlotDeltaNorm::edit_frobenius_norm(&rec.slot, native_slot_base);
+        let ob_real_frob =
+            NativeSlotDeltaNorm::deployed_bf16_edit_frobenius_norm(&rec.slot, native_slot_base);
         let eval_ctx = LabelPermutedEvalContext {
             hidden_dim: d,
             seed: ob_seed,
             pos0_mat: rec.pos0_opt_mat.as_ref(),
             extra_off_mat: rec.extra_off_mat.as_ref(),
             guard_mat: rec.guard_mat.as_ref(),
+            dev_neg_mat: rec.dev_neg_mat.as_ref(),
             unit_dir: &rec.conditioned_dir,
             write_scale: rec.write_scale,
             req_exact_zero: rec.req_exact_zero,
@@ -432,6 +458,21 @@ pub(super) fn emit_label_permuted_control_bundle(
         perm_slots.push(ps_opt);
         lp_rcpts.push(rcpt);
     }
+
+    let vocab_patches_disposition = if spec.vocab_patches.is_empty() {
+        "none"
+    } else {
+        "preserved_active_for_single_axis_label_control"
+    };
+    let intervention_meta = serde_json::json!({
+        "firing_audit_precision": "deployed_bf16",
+        "edit_norm_precision": "deployed_bf16",
+        "writer_direction_policy": "preserved_conditioned_readout",
+        "vocab_patches_count": spec.vocab_patches.len(),
+        "vocab_patches_preserved_verbatim": !spec.vocab_patches.is_empty(),
+        "vocab_patches_disposition": vocab_patches_disposition,
+        "base_vocab_rows_supplied": !spec.base_vocab_rows.is_empty(),
+    });
 
     let non_deployable_count = perm_slots
         .iter()
@@ -454,6 +495,7 @@ pub(super) fn emit_label_permuted_control_bundle(
             "obligations_non_deployable": non_deployable_count,
             "label_permuted_receipt": lp_rcpts.first(),
             "label_permuted_receipts": lp_rcpts,
+            "label_permuted_intervention_metadata": intervention_meta,
         });
         write_json_atomic(&rcpt_path, &infeasible_doc)?;
         return Ok(None);
@@ -465,19 +507,9 @@ pub(super) fn emit_label_permuted_control_bundle(
         .into_iter()
         .map(|s| s.expect("verified Some"))
         .collect();
-    let sham_or_empty_vp = if !spec.vocab_patches.is_empty() && !spec.base_vocab_rows.is_empty() {
-        compile_vocab_patches_sham_c1(
-            &spec.vocab_patches,
-            &spec.base_vocab_rows,
-            &spec.base_unembed_rows,
-            params.is_qwen3_vocab,
-            params.q_protected,
-            spec.control_seed ^ 0x4C50_564F_4341_4201,
-        )?
-        .0
-    } else {
-        Vec::new()
-    };
+    // Preserve `spec.vocab_patches` consistently across all label-permuted controls (never
+    // silently dropping `vocab_patches` when `base_vocab_rows` is absent or confounding a second
+    // intervention axis alongside label reversal).
     let active_m = params.active_manifest;
     let mut pm = WireCartridgeManifestJson {
         header: active_m.header.clone(),
@@ -485,7 +517,7 @@ pub(super) fn emit_label_permuted_control_bundle(
         checkpoint_compatibility: active_m.checkpoint_compatibility.clone(),
         base_intermediate_size: active_m.base_intermediate_size,
         widened_slots: active_m.widened_slots,
-        vocab_patches: sham_or_empty_vp,
+        vocab_patches: spec.vocab_patches.clone(),
         ..Default::default()
     };
     let mut lpd = if params.is_native {
@@ -559,6 +591,7 @@ pub(super) fn emit_label_permuted_control_bundle(
     };
     lpd["label_permuted_receipt"] = serde_json::to_value(&lp_rcpts[0])?;
     lpd["label_permuted_receipts"] = serde_json::to_value(&lp_rcpts)?;
+    lpd["label_permuted_intervention_metadata"] = intervention_meta;
     write_json_atomic(lpo, &lpd)?;
     Ok(Some(lpo.to_path_buf()))
 }

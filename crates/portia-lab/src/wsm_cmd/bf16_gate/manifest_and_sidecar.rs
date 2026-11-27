@@ -172,7 +172,7 @@ pub(super) fn parse_gate_manifest(cartridge_path: &Path) -> Result<ParsedGateMan
     })
 }
 
-fn normalize_worker_compute_dtype(raw: &str) -> String {
+pub(super) fn normalize_worker_compute_dtype(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "bfloat16" | "torch.bfloat16" | "bf16" => "bfloat16".to_string(),
         "float16" | "torch.float16" | "fp16" | "half" | "torch.half" => "float16".to_string(),
@@ -297,11 +297,130 @@ pub(super) fn classify_dtype_qualification(
     }
 }
 
+pub(super) fn verify_sidecar_logits_against_reply(
+    sidecar_path: &Path,
+    expected_seq_len: usize,
+    measured_vocab_size: Option<usize>,
+    reply: &InspectBf16ForwardReply,
+) -> Result<()> {
+    ensure!(
+        expected_seq_len > 0,
+        "expected_seq_len must be > 0 for sidecar {}",
+        sidecar_path.display()
+    );
+    let bytes = fs::read(sidecar_path)
+        .with_context(|| format!("failed reading bf16 sidecar {}", sidecar_path.display()))?;
+    let st = SafeTensors::deserialize(&bytes)
+        .map_err(|e| anyhow::anyhow!("corrupt bf16 sidecar {}: {e}", sidecar_path.display()))?;
+    let t = st.tensor("logits").map_err(|e| {
+        anyhow::anyhow!(
+            "bf16 sidecar {} missing required `logits` tensor: {e}",
+            sidecar_path.display()
+        )
+    })?;
+    ensure!(
+        t.dtype() == Dtype::BF16 && t.shape().len() == 2,
+        "bf16 sidecar {} `logits` must be 2D BF16, got dtype={:?} shape={:?}",
+        sidecar_path.display(),
+        t.dtype(),
+        t.shape()
+    );
+    let rows = t.shape()[0];
+    let cols = t.shape()[1];
+    ensure!(
+        rows == expected_seq_len,
+        "bf16 sidecar {} `logits` row count ({rows}) != prefix.len() ({expected_seq_len})",
+        sidecar_path.display()
+    );
+    ensure!(
+        cols > 0,
+        "bf16 sidecar {} `logits` has 0 vocab columns",
+        sidecar_path.display()
+    );
+    if let Some(exp_vocab) = measured_vocab_size {
+        ensure!(
+            cols == exp_vocab,
+            "bf16 sidecar {} `logits` vocab width ({cols}) != measured_hello.vocab_size ({exp_vocab})",
+            sidecar_path.display()
+        );
+    }
+    let row_bytes = cols
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("vocab byte width overflow ({cols})"))?;
+    let expected_bytes = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("logits byte size overflow ({rows} x {cols})"))?;
+    ensure!(
+        t.data().len() == expected_bytes,
+        "bf16 sidecar {} `logits` byte length ({}) != expected ({expected_bytes})",
+        sidecar_path.display(),
+        t.data().len()
+    );
+
+    for (idx, chunk) in t.data().chunks_exact(2).enumerate() {
+        let v = bf16::from_le_bytes([chunk[0], chunk[1]]).to_f64();
+        ensure!(
+            v.is_finite(),
+            "non-finite bf16 `logits` value ({v}) at flat index {idx} in {}",
+            sidecar_path.display()
+        );
+    }
+
+    let argmax_idx = reply.argmax_token_id as usize;
+    ensure!(
+        argmax_idx < cols,
+        "reply.argmax_token_id ({argmax_idx}) out of bounds for sidecar `logits` vocab width ({cols}) in {}",
+        sidecar_path.display()
+    );
+
+    let last_row_bytes = &t.data()[(rows - 1) * row_bytes..rows * row_bytes];
+    let mut first_argmax_idx = 0usize;
+    let mut max_val = f64::NEG_INFINITY;
+    let mut tie_count = 0usize;
+    let mut reported_val = f64::NEG_INFINITY;
+    for (col_idx, chunk) in last_row_bytes.chunks_exact(2).enumerate() {
+        let v = bf16::from_le_bytes([chunk[0], chunk[1]]).to_f64();
+        if col_idx == argmax_idx {
+            reported_val = v;
+        }
+        if v > max_val {
+            max_val = v;
+            first_argmax_idx = col_idx;
+            tie_count = 1;
+        } else if v == max_val {
+            tie_count += 1;
+        }
+    }
+    ensure!(
+        reported_val == max_val,
+        "reply.argmax_token_id ({argmax_idx}, logit={reported_val}) disagrees with final-position sidecar max logit ({max_val} at token {first_argmax_idx}) in {}",
+        sidecar_path.display()
+    );
+    let is_bf16_worker = reply
+        .compute_dtype
+        .as_deref()
+        .map(normalize_worker_compute_dtype)
+        .as_deref()
+        == Some("bfloat16");
+    if tie_count == 1 || (measured_vocab_size == Some(cols) && is_bf16_worker) {
+        ensure!(
+            argmax_idx == first_argmax_idx,
+            "reply.argmax_token_id ({argmax_idx}) != recomputed final-position bf16 argmax ({first_argmax_idx}) in {}",
+            sidecar_path.display()
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn sidecar_bf16_max_abs_diff(
     path_a: &Path,
     path_b: &Path,
     tensor_name: &str,
+    expected_rows: usize,
 ) -> Option<f64> {
+    if expected_rows == 0 {
+        return None;
+    }
     let bytes_a = fs::read(path_a).ok()?;
     let bytes_b = fs::read(path_b).ok()?;
     let st_a = SafeTensors::deserialize(&bytes_a).ok()?;
@@ -312,7 +431,7 @@ pub(super) fn sidecar_bf16_max_abs_diff(
         || tb.dtype() != Dtype::BF16
         || ta.shape() != tb.shape()
         || ta.shape().len() != 2
-        || ta.shape()[0] == 0
+        || ta.shape()[0] != expected_rows
         || ta.shape()[1] == 0
     {
         return None;
@@ -332,12 +451,22 @@ pub(super) fn sidecar_bf16_max_abs_diff(
         if !diff.is_finite() {
             return None;
         }
-        max_diff = max_diff.max(diff);
+        if diff > max_diff {
+            max_diff = diff;
+        }
     }
     Some(max_diff)
 }
 
-fn sidecar_bf16_max_row_l2_diff(path_a: &Path, path_b: &Path, tensor_name: &str) -> Option<f64> {
+fn sidecar_bf16_max_row_l2_diff(
+    path_a: &Path,
+    path_b: &Path,
+    tensor_name: &str,
+    expected_rows: usize,
+) -> Option<f64> {
+    if expected_rows == 0 {
+        return None;
+    }
     let bytes_a = fs::read(path_a).ok()?;
     let bytes_b = fs::read(path_b).ok()?;
     let st_a = SafeTensors::deserialize(&bytes_a).ok()?;
@@ -348,7 +477,7 @@ fn sidecar_bf16_max_row_l2_diff(path_a: &Path, path_b: &Path, tensor_name: &str)
         || tb.dtype() != Dtype::BF16
         || ta.shape() != tb.shape()
         || ta.shape().len() != 2
-        || ta.shape()[0] == 0
+        || ta.shape()[0] != expected_rows
         || ta.shape()[1] == 0
     {
         return None;
@@ -379,7 +508,9 @@ fn sidecar_bf16_max_row_l2_diff(path_a: &Path, path_b: &Path, tensor_name: &str)
         if !row_l2.is_finite() {
             return None;
         }
-        max_l2 = max_l2.max(row_l2);
+        if row_l2 > max_l2 {
+            max_l2 = row_l2;
+        }
     }
     Some(max_l2)
 }
@@ -388,6 +519,7 @@ pub(super) fn verified_optional_mlp_input_row_l2_diff(
     stock_sidecar: &Path,
     active_sidecar: &Path,
     tensor_name: &str,
+    expected_rows: usize,
 ) -> Result<Option<f64>> {
     let bytes_a = fs::read(stock_sidecar)
         .with_context(|| format!("failed reading stock sidecar {}", stock_sidecar.display()))?;
@@ -402,15 +534,14 @@ pub(super) fn verified_optional_mlp_input_row_l2_diff(
     if !has_a && !has_b {
         return Ok(None);
     }
-    let l2 = sidecar_bf16_max_row_l2_diff(stock_sidecar, active_sidecar, tensor_name).ok_or_else(
-        || {
+    let l2 = sidecar_bf16_max_row_l2_diff(stock_sidecar, active_sidecar, tensor_name, expected_rows)
+        .ok_or_else(|| {
             anyhow::anyhow!(
-                "invalid, shape-mismatched, or non-finite `{tensor_name}` bf16 tensor between {} and {}",
+                "invalid, shape-mismatched (expected {expected_rows} rows), or non-finite `{tensor_name}` bf16 tensor between {} and {}",
                 stock_sidecar.display(),
                 active_sidecar.display()
             )
-        },
-    )?;
+        })?;
     Ok(Some(l2))
 }
 
@@ -596,6 +727,11 @@ pub(super) fn run_static_export_physical_gate_for_manifest(
             active_dir.display()
         )
     })?;
+    let exp_measured_vocab = active_worker
+        .provenance
+        .measured_hello
+        .as_ref()
+        .map(|h| h.vocab_size);
     let mut exp_argmax_matches = 0usize;
     let mut exp_sha_matches = 0usize;
     let mut exp_max_logit_diff = 0.0_f64;
@@ -620,14 +756,21 @@ pub(super) fn run_static_export_physical_gate_for_manifest(
             format!("exported active inspect_bf16_forward failed on prefix {idx}")
         })?;
         dtype_acc.observe(&exp_reply);
-        let diff =
-            sidecar_bf16_max_abs_diff(&input.stock_sidecars[idx], &exp_sc, "logits").ok_or_else(
-                || {
-                    anyhow::anyhow!(
-                        "exported active bf16 `logits` sidecar mismatch or non-finite values on prefix {idx}"
-                    )
-                },
-            )?;
+        verify_sidecar_logits_against_reply(&exp_sc, batch.len(), exp_measured_vocab, &exp_reply)
+            .with_context(|| {
+                format!("exported active bf16 `logits` sidecar failed validation on prefix {idx}")
+            })?;
+        let diff = sidecar_bf16_max_abs_diff(
+            &input.stock_sidecars[idx],
+            &exp_sc,
+            "logits",
+            batch.len(),
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "exported active bf16 `logits` sidecar mismatch or non-finite values on prefix {idx}"
+            )
+        })?;
         exp_max_logit_diff = exp_max_logit_diff.max(diff);
         if exp_reply.argmax_token_id == input.stock_replies[idx].argmax_token_id {
             exp_argmax_matches += 1;

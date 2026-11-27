@@ -116,6 +116,8 @@ pub struct Bf16SilenceGateReport {
     pub exact_logits_sha256_match_fraction: f64,
     pub per_layer: Vec<Bf16SilenceLayerSummary>,
     pub thresholds: Bf16SilenceGateThresholds,
+    #[serde(default)]
+    pub production_bf16_qualified: bool,
     pub gate_holds: bool,
 }
 

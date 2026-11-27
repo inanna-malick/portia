@@ -2,9 +2,12 @@
 //! active replacement serialization, and native-slot control emission
 //! (`cartridge_compile::category_v2::native_replace`).
 
-use super::slot_fit::{CompiledObligationRecord, NativeSlotDeltaNorm};
+use super::slot_fit::{merge_protection_subspaces, CompiledObligationRecord, NativeSlotDeltaNorm};
 use super::spec::{lookup_rows, write_json_atomic, CategoryV2CompileInputSpec};
-use crate::concolic::sham_c1::{compile_native_slot_sham_replace_spec, compile_vocab_patches_sham_c1};
+use crate::concolic::sham_c1::{
+    compile_native_slot_sham_replace_spec, compile_vocab_patches_sham_c1,
+    verify_deployed_bf16_native_sham_spec,
+};
 use crate::discovery::DownstreamSwigluBlock;
 use crate::error::V2CompilerError;
 use crate::export_safetensors::WireNativeMlpReplaceSpecJson;
@@ -276,6 +279,7 @@ pub(super) struct NativeEmitParams<'a> {
     pub is_qwen3_vocab: bool,
     pub q_protected: Option<&'a OrthonormalSubspace>,
     pub bisim_opt: &'a Option<WireBisimulationReceipt>,
+    pub dev_neg_summary: Option<(f64, f64, usize)>,
     pub blocks: &'a BTreeMap<usize, HydratedNativeLayerBlock>,
     pub compiled: &'a [CompiledObligationRecord],
     pub out_json: &'a Path,
@@ -305,6 +309,7 @@ pub(super) fn emit_native_slot_replacement_bundle(
     let mut wire_reps = Vec::new();
     let mut sham_reps = Vec::new();
     let mut sham_rcpts = Vec::new();
+    let mut deployed_sham_audits = Vec::new();
     let mut certs = Vec::new();
     let mut layer_selected_slots: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut obligation_native_slot_indices: Vec<Option<usize>> = vec![None; compiled.len()];
@@ -403,6 +408,13 @@ pub(super) fn emit_native_slot_replacement_bundle(
             dd.push(d_d);
         }
         if spec.emit_sham_c1_out.is_some() {
+            let layer_ob_bases: Vec<Option<&OrthonormalSubspace>> = idxs
+                .iter()
+                .map(|&ci| compiled[ci].solver_opts.q_protected_gate.as_ref())
+                .collect();
+            let merged_layer_q =
+                merge_protection_subspaces(d, params.q_protected, &layer_ob_bases)?;
+            let eff_layer_q = merged_layer_q.as_ref().or(params.q_protected);
             let (ss, sr) = compile_native_slot_sham_replace_spec(
                 *l,
                 &s_idxs,
@@ -413,11 +425,24 @@ pub(super) fn emit_native_slot_replacement_bundle(
                 &du,
                 &dd,
                 d,
-                params.q_protected,
+                eff_layer_q,
                 spec.control_seed,
+            )?;
+            let dep_audit = verify_deployed_bf16_native_sham_spec(
+                *l,
+                &s_idxs,
+                &bg,
+                &bu,
+                &bd,
+                &dg,
+                &du,
+                &dd,
+                &ss,
+                eff_layer_q,
             )?;
             sham_reps.push(WireNativeMlpReplaceSpecJson::from(&ss));
             sham_rcpts.push(sr);
+            deployed_sham_audits.push(dep_audit);
         }
         wire_reps.push(WireNativeMlpReplaceSpecJson {
             layer_index: *l,
@@ -453,9 +478,20 @@ pub(super) fn emit_native_slot_replacement_bundle(
     let mut doc = serde_json::to_value(&manifest)?;
     doc["native_slot_replacements"] = serde_json::to_value(&wire_reps)?;
     doc["native_slot_ablation_certificates"] = serde_json::to_value(&certs)?;
+    if let Some((dn_mg, dn_zf, dn_rows)) = params.dev_neg_summary {
+        doc["dev_neg_max_gate_bf16"] = serde_json::json!(dn_mg);
+        doc["dev_neg_exact_zero_fraction"] = serde_json::json!(dn_zf);
+        doc["dev_neg_rows_checked"] = serde_json::json!(dn_rows);
+    }
     write_json_atomic(params.out_json, &doc)?;
 
     let sham_c1_out_json = if let Some(ref so) = spec.emit_sham_c1_out {
+        let all_ob_bases: Vec<Option<&OrthonormalSubspace>> = compiled
+            .iter()
+            .map(|rec| rec.solver_opts.q_protected_gate.as_ref())
+            .collect();
+        let merged_all_q = merge_protection_subspaces(d, params.q_protected, &all_ob_bases)?;
+        let eff_all_q = merged_all_q.as_ref().or(params.q_protected);
         let mut sham_m = manifest.clone();
         sham_m.bisimulation_receipt = None;
         if !spec.vocab_patches.is_empty() {
@@ -464,7 +500,7 @@ pub(super) fn emit_native_slot_replacement_bundle(
                 &spec.base_vocab_rows,
                 &spec.base_unembed_rows,
                 params.is_qwen3_vocab,
-                params.q_protected,
+                eff_all_q,
                 spec.control_seed,
             )?;
             sham_m.vocab_patches = sham_vp;
@@ -473,6 +509,7 @@ pub(super) fn emit_native_slot_replacement_bundle(
         let mut sd = serde_json::to_value(&sham_m)?;
         sd["native_slot_replacements"] = serde_json::to_value(&sham_reps)?;
         sd["sham_c1_receipts"] = serde_json::to_value(&sham_rcpts)?;
+        sd["deployed_bf16_sham_receipts"] = serde_json::to_value(&deployed_sham_audits)?;
         write_json_atomic(so, &sd)?;
         Some(so.clone())
     } else {

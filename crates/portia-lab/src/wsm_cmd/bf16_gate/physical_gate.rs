@@ -1,16 +1,16 @@
 //! Physical `.safetensors` checkpoint `bf16` bisimulation & layer-restoration gate (`Brick 2B5`).
 
 use super::physical_forward::{
-    dot_f64, forward_layer_seq, l2_norm, load_layer_subblock, orthonormal_basis_from_vectors,
-    proj_frob_state_matrix_delta, proj_frob_w_down_cols_delta, rms_norm_bf16_vec, round_bf16,
-    round_vec_bf16, LoadedAttnSubblock,
+    dot_f64, ensure_finite_slice, forward_layer_seq, l2_norm, load_layer_subblock,
+    orthonormal_basis_from_vectors, proj_frob_state_matrix_delta, proj_frob_w_down_cols_delta,
+    rms_norm_bf16_vec, round_bf16, round_vec_bf16_checked, LoadedAttnSubblock,
 };
 use super::{
     Bf16PhysicalGateArmReceipt, Bf16PhysicalGateReport, ACTIVE_SILENT_MAX_LOGIT_TOL,
     NUM_SILENT_PREFIXES, POS0_EXACT_ZERO_TOL, PROTECTED_PROJ_FROB_TOL, SILENT_PREFIX_LEN,
     WU_STREAM_CHUNK_ROWS, ZERO_WIDEN_MAX_LOGIT_TOL,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use portia_compiler::export_safetensors::{
     ExportSafetensorsReceipt, PORTIA_EXPORT_RECEIPT_SCHEMA_V1,
 };
@@ -121,10 +121,10 @@ fn load_prefix_embeddings(
         .map(|seq| {
             seq.iter()
                 .map(|tok| {
-                    table
+                    let row = table
                         .get(tok)
-                        .map(|v| round_vec_bf16(v))
-                        .ok_or_else(|| anyhow::anyhow!("missing embedding row {tok}"))
+                        .ok_or_else(|| anyhow::anyhow!("missing embedding row {tok}"))?;
+                    round_vec_bf16_checked(row, "prefix embedding")
                 })
                 .collect()
         })
@@ -181,8 +181,15 @@ fn eval_bf16_arm(
                     .zip(y00.out_seq[pos].iter())
                     .map(|(&a, &b)| a - b)
                     .collect();
-                restored_input_direct_delta_l2 =
-                    restored_input_direct_delta_l2.max(l2_norm(&direct_vec));
+                ensure_finite_slice(&direct_vec, "restored_input_direct_delta")?;
+                let direct_l2 = l2_norm(&direct_vec);
+                ensure!(
+                    direct_l2.is_finite(),
+                    "non-finite restored_input_direct_delta_l2 ({direct_l2}) at layer {layer_idx}"
+                );
+                if direct_l2 > restored_input_direct_delta_l2 {
+                    restored_input_direct_delta_l2 = direct_l2;
+                }
 
                 let drift_vec: Vec<f64> = y11.out_seq[pos]
                     .iter()
@@ -190,13 +197,22 @@ fn eval_bf16_arm(
                     .zip(y10.out_seq[pos].iter().zip(x0_seqs[p][pos].iter()))
                     .map(|((&y11_i, &x1_i), (&y10_i, &x0_i))| (y11_i - x1_i) - (y10_i - x0_i))
                     .collect();
-                upstream_drift_mediated_l2 = upstream_drift_mediated_l2.max(l2_norm(&drift_vec));
+                ensure_finite_slice(&drift_vec, "upstream_drift_mediated")?;
+                let drift_l2 = l2_norm(&drift_vec);
+                ensure!(
+                    drift_l2.is_finite(),
+                    "non-finite upstream_drift_mediated_l2 ({drift_l2}) at layer {layer_idx}"
+                );
+                if drift_l2 > upstream_drift_mediated_l2 {
+                    upstream_drift_mediated_l2 = drift_l2;
+                }
             }
 
             pos0_attn_in_vecs.push(y00.pos0_attn_norm_in);
             if !y00.pos0_o_proj_in.is_empty() {
                 pos0_o_in_vecs.push(y00.pos0_o_proj_in);
             }
+            ensure_finite_slice(&y10.pos0_mlp_act_in, "pos0_mlp_act_in")?;
             let mut padded_act = vec![0.0_f64; m_max];
             for (slot, &v) in y10.pos0_mlp_act_in.iter().enumerate() {
                 padded_act[slot] = v;
@@ -207,36 +223,50 @@ fn eval_bf16_arm(
             x1_seqs[p] = y11.out_seq;
         }
 
-        let q_attn = orthonormal_basis_from_vectors(&pos0_attn_in_vecs, ctrl_cfg.d_model);
+        let q_attn = orthonormal_basis_from_vectors(&pos0_attn_in_vecs, ctrl_cfg.d_model)?;
         if let (
             LoadedAttnSubblock::FullGqa { attn: c_a, .. },
             LoadedAttnSubblock::FullGqa { attn: a_a, .. },
         ) = (&ctrl_attn, &arm_attn)
         {
-            max_protected_proj_frob = max_protected_proj_frob
-                .max(proj_frob_state_matrix_delta(&c_a.w_q_proj, &a_a.w_q_proj, &q_attn))
-                .max(proj_frob_state_matrix_delta(&c_a.w_k_proj, &a_a.w_k_proj, &q_attn))
-                .max(proj_frob_state_matrix_delta(&c_a.w_v_proj, &a_a.w_v_proj, &q_attn));
+            for frob in [
+                proj_frob_state_matrix_delta(&c_a.w_q_proj, &a_a.w_q_proj, &q_attn)?,
+                proj_frob_state_matrix_delta(&c_a.w_k_proj, &a_a.w_k_proj, &q_attn)?,
+                proj_frob_state_matrix_delta(&c_a.w_v_proj, &a_a.w_v_proj, &q_attn)?,
+            ] {
+                if frob > max_protected_proj_frob {
+                    max_protected_proj_frob = frob;
+                }
+            }
             let o_cols = c_a.num_q_heads * c_a.head_dim;
-            let q_o = orthonormal_basis_from_vectors(&pos0_o_in_vecs, o_cols);
-            max_protected_proj_frob = max_protected_proj_frob
-                .max(proj_frob_state_matrix_delta(&c_a.w_o_proj, &a_a.w_o_proj, &q_o));
+            let q_o = orthonormal_basis_from_vectors(&pos0_o_in_vecs, o_cols)?;
+            let o_frob = proj_frob_state_matrix_delta(&c_a.w_o_proj, &a_a.w_o_proj, &q_o)?;
+            if o_frob > max_protected_proj_frob {
+                max_protected_proj_frob = o_frob;
+            }
         }
 
-        let q_act = orthonormal_basis_from_vectors(&pos0_mlp_act_vecs, m_max);
-        max_protected_proj_frob = max_protected_proj_frob.max(proj_frob_w_down_cols_delta(
+        let q_act = orthonormal_basis_from_vectors(&pos0_mlp_act_vecs, m_max)?;
+        let down_frob = proj_frob_w_down_cols_delta(
             &ctrl_mlp.w_down_cols,
             &arm_mlp.w_down_cols,
             ctrl_cfg.d_model,
             &q_act,
-        ));
+        )?;
+        if down_frob > max_protected_proj_frob {
+            max_protected_proj_frob = down_frob;
+        }
     }
 
     let (_, ctrl_norm_raw) =
         load_exact_safetensor_f64(ctrl_dir, &ctrl_layout.final_norm_tensor_key)?;
     let (_, arm_norm_raw) = load_exact_safetensor_f64(arm_dir, &arm_layout.final_norm_tensor_key)?;
+    ensure_finite_slice(&ctrl_norm_raw, "ctrl final_norm")?;
+    ensure_finite_slice(&arm_norm_raw, "arm final_norm")?;
     let ctrl_final_scale = effective_rmsnorm_scale(ctrl_cfg.rmsnorm_convention, &ctrl_norm_raw);
     let arm_final_scale = effective_rmsnorm_scale(arm_cfg.rmsnorm_convention, &arm_norm_raw);
+    ensure_finite_slice(&ctrl_final_scale, "ctrl effective_final_scale")?;
+    ensure_finite_slice(&arm_final_scale, "arm effective_final_scale")?;
 
     let total_positions: usize = prefixes.iter().map(Vec::len).sum();
     let mut ctrl_final_states = Vec::with_capacity(total_positions);
@@ -246,8 +276,9 @@ fn eval_bf16_arm(
 
     for p in 0..prefixes.len() {
         for pos in 0..prefixes[p].len() {
-            let cf = rms_norm_bf16_vec(&x0_seqs[p][pos], &ctrl_final_scale, ctrl_cfg.rms_norm_eps);
-            let af = rms_norm_bf16_vec(&x1_seqs[p][pos], &arm_final_scale, arm_cfg.rms_norm_eps);
+            let cf =
+                rms_norm_bf16_vec(&x0_seqs[p][pos], &ctrl_final_scale, ctrl_cfg.rms_norm_eps)?;
+            let af = rms_norm_bf16_vec(&x1_seqs[p][pos], &arm_final_scale, arm_cfg.rms_norm_eps)?;
             if pos == 0 {
                 pos0_final_norm_vecs.push(cf.clone());
             }
@@ -257,7 +288,7 @@ fn eval_bf16_arm(
         }
     }
 
-    let q_final = orthonormal_basis_from_vectors(&pos0_final_norm_vecs, ctrl_cfg.d_model);
+    let q_final = orthonormal_basis_from_vectors(&pos0_final_norm_vecs, ctrl_cfg.d_model)?;
     let mut ctrl_best = vec![(f64::NEG_INFINITY, 0usize); total_positions];
     let mut arm_best = vec![(f64::NEG_INFINITY, 0usize); total_positions];
     let mut pos_max_diff = vec![0.0_f64; total_positions];
@@ -266,9 +297,11 @@ fn eval_bf16_arm(
         inspect_exact_safetensor_matrix_2d_shape(ctrl_dir, &ctrl_layout.output_head_tensor_key)?;
     let (arm_vocab_rows, arm_d_u) =
         inspect_exact_safetensor_matrix_2d_shape(arm_dir, &arm_layout.output_head_tensor_key)?;
-    if vocab_rows != arm_vocab_rows || d_u != arm_d_u {
+    if vocab_rows == 0 || vocab_rows != arm_vocab_rows || d_u != arm_d_u || d_u != ctrl_cfg.d_model
+    {
         bail!(
-            "output head shape mismatch between control ({vocab_rows}, {d_u}) and arm {arm_name} ({arm_vocab_rows}, {arm_d_u})"
+            "output head shape mismatch or empty vocab between control ({vocab_rows}, {d_u}) and arm {arm_name} ({arm_vocab_rows}, {arm_d_u}) at d_model={}",
+            ctrl_cfg.d_model
         );
     }
 
@@ -288,27 +321,48 @@ fn eval_bf16_arm(
         for &v_id in &row_ids {
             let c_row = &ctrl_chunk[&v_id];
             let a_row = &arm_chunk[&v_id];
+            ensure_finite_slice(c_row, "ctrl output_head row")?;
+            ensure_finite_slice(a_row, "arm output_head row")?;
             if !q_final.is_empty() && c_row != a_row {
                 let diff_row: Vec<f64> = a_row
                     .iter()
                     .zip(c_row.iter())
                     .map(|(&a, &b)| a - b)
                     .collect();
+                ensure_finite_slice(&diff_row, "output_head diff_row")?;
                 for q in &q_final {
                     let d = dot_f64(&diff_row, q);
+                    ensure!(
+                        d.is_finite(),
+                        "non-finite output_head protected projection dot ({d}) at vocab {v_id}"
+                    );
                     wu_proj_sq += d * d;
                 }
             }
             for idx in 0..total_positions {
-                let lc = round_bf16(dot_f64(c_row, &ctrl_final_states[idx]));
-                let la = round_bf16(dot_f64(a_row, &arm_final_states[idx]));
+                let lc_raw = dot_f64(c_row, &ctrl_final_states[idx]);
+                let la_raw = dot_f64(a_row, &arm_final_states[idx]);
+                ensure!(
+                    lc_raw.is_finite() && la_raw.is_finite(),
+                    "non-finite pre-bf16 logit at vocab {v_id}, pos {idx} (ctrl={lc_raw}, arm={la_raw})"
+                );
+                let lc = round_bf16(lc_raw);
+                let la = round_bf16(la_raw);
+                ensure!(
+                    lc.is_finite() && la.is_finite(),
+                    "non-finite bf16 logit at vocab {v_id}, pos {idx} (ctrl={lc}, arm={la})"
+                );
+                let diff = (la - lc).abs();
+                ensure!(
+                    diff.is_finite(),
+                    "non-finite bf16 logit diff ({diff}) at vocab {v_id}, pos {idx}"
+                );
                 if lc > ctrl_best[idx].0 {
                     ctrl_best[idx] = (lc, v_id);
                 }
                 if la > arm_best[idx].0 {
                     arm_best[idx] = (la, v_id);
                 }
-                let diff = (la - lc).abs();
                 if diff > pos_max_diff[idx] {
                     pos_max_diff[idx] = diff;
                 }
@@ -316,9 +370,25 @@ fn eval_bf16_arm(
         }
         row_cursor += take;
     }
-    max_protected_proj_frob = max_protected_proj_frob.max(wu_proj_sq.sqrt());
+    let wu_frob = wu_proj_sq.sqrt();
+    ensure!(
+        wu_frob.is_finite(),
+        "non-finite output_head protected projection Frobenius norm ({wu_frob})"
+    );
+    if wu_frob > max_protected_proj_frob {
+        max_protected_proj_frob = wu_frob;
+    }
 
-    let max_abs_logit_diff_vs_control = pos_max_diff.iter().copied().fold(0.0_f64, f64::max);
+    let mut max_abs_logit_diff_vs_control = 0.0_f64;
+    for (idx, &d) in pos_max_diff.iter().enumerate() {
+        ensure!(
+            d.is_finite() && ctrl_best[idx].0.is_finite() && arm_best[idx].0.is_finite(),
+            "non-finite best logit or max diff at position {idx}"
+        );
+        if d > max_abs_logit_diff_vs_control {
+            max_abs_logit_diff_vs_control = d;
+        }
+    }
     let argmax_matches = (0..total_positions)
         .filter(|&idx| ctrl_best[idx].1 == arm_best[idx].1)
         .count();
@@ -353,6 +423,17 @@ fn eval_bf16_arm(
         1.0
     };
 
+    ensure!(
+        max_abs_logit_diff_vs_control.is_finite()
+            && argmax_match_fraction.is_finite()
+            && pos0_exact_zero_fraction.is_finite()
+            && max_protected_proj_frob.is_finite()
+            && restored_input_direct_delta_l2.is_finite()
+            && upstream_drift_mediated_l2.is_finite()
+            && exact_sha_match_fraction.is_finite(),
+        "non-finite scalar in PhysicalArmEval for {arm_name}"
+    );
+
     Ok(PhysicalArmEval {
         receipt: Bf16PhysicalGateArmReceipt {
             arm_name: arm_name.to_owned(),
@@ -384,6 +465,7 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
     let stock_layout = resolve_checkpoint_layout(stock_dir, &stock_cfg)?;
     let (vocab_rows, _) =
         inspect_exact_safetensor_matrix_2d_shape(stock_dir, &stock_layout.embed_tensor_key)?;
+    ensure!(vocab_rows > 0, "stock checkpoint embedding table has 0 rows");
     let prefixes = build_silent_prefixes(vocab_rows);
 
     let zw_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(zero_widen_dir)?;
