@@ -21,7 +21,6 @@ pub use input_specs::{
     TokenReadoutContrastSpec, DEFAULT_MEAN_NATURAL_TOKEN_NORM,
     DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
-pub use pipeline::compile_cartridge_input;
 pub use prepare::{
     compute_canonical_capture_sha256, hydrate_and_verify_sql_sidecar, slot_mount, sources,
     MountTarget, ObligationSource, SlotRange, SlotSpan,
@@ -203,5 +202,23 @@ pub fn compile_cartridge(
     target_policy: TargetReadoutPolicy,
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    compile_cartridge_input(CompileCartridgeInputSpec::read(input_json)?, input_json, mutability, target_policy, out_json)
+    compile_cartridge_with_plan_validator(
+        input_json,
+        mutability,
+        target_policy,
+        out_json,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+}
+
+/// Compile after the domain owner validates any embedded plan; hash the original capture metadata.
+pub fn compile_cartridge_with_plan_validator(
+    input_json: &Path,
+    mutability: CompileSessionMutability,
+    target_policy: TargetReadoutPolicy,
+    out_json: &Path,
+    validate_plan: impl FnOnce(&serde_json::value::RawValue) -> Result<()>,
+) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
+    let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, validate_plan)?;
+    pipeline::compile_cartridge_input(spec, input_json, mutability, target_policy, out_json)
 }

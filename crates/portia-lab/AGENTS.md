@@ -25,4 +25,4 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo clippy -p portia-lab --all-targets -- 
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-lab"
 ```
 
-Nursery oracle capture builds typed SQL scale plans via `portia_sql::recipes` before serializing the capture.
+Nursery oracle capture builds typed SQL scale plans via `portia_sql::recipes` before serializing the capture. Compile those captures with the same SQL plan validator as the CLI.

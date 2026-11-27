@@ -226,7 +226,7 @@ def resolve_lowered_circuit_plan(
     Load the authoritative Rust lowered circuit plan (`portia-sql-circuit-plan-v1` or `portia-circuit-plan-v2`) from:
       1. explicit `circuit_plan_path` JSON,
       2. fresh `portia-cli compile --emit-circuit-plan` when `prefer_fresh_rust_plan=True` (so cached
-         sidecars pick up newly compiled `scale_recipe.rs` edits immediately),
+         sidecars pick up newly compiled `crates/portia-sql/src/recipes/` edits immediately),
       3. `meta["lowered_circuit_plan"]` embedded at harvest time by Rust, or
       4. `portia-cli compile --emit-circuit-plan` fallback.
     Zero fallback DSL definitions live in Python.

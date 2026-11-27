@@ -2,15 +2,15 @@ use anyhow::{Context, Result};
 use portia_compiler::cartridge_compile::CompileCartridgeInputSpec;
 use std::path::Path;
 
-/// Read and validate optional embedded recipe metadata before hashing or compiling a capture.
+/// Reconstruct and verify the SQL circuit without reserializing the capture's wire plan.
+pub fn validate_sql_plan(raw: &serde_json::value::RawValue) -> Result<()> {
+    serde_json::from_str::<super::LoweredSqlCircuitPlan>(raw.get())
+        .map(drop)
+        .context("invalid lowered SQL circuit plan")
+}
+
 pub fn read_sql_capture(path: &Path) -> Result<CompileCartridgeInputSpec> {
-    let mut spec = CompileCartridgeInputSpec::read(path)?;
-    if let Some(raw) = &spec.lowered_circuit_plan {
-        let plan: super::LoweredSqlCircuitPlan = serde_json::from_str(raw.get())
-            .with_context(|| format!("invalid lowered SQL circuit plan in {}", path.display()))?;
-        spec.lowered_circuit_plan = Some(serde_json::value::to_raw_value(&plan)?);
-    }
-    Ok(spec)
+    CompileCartridgeInputSpec::read_with_plan_validator(path, validate_sql_plan)
 }
 
 /// Elaborate and serialize the `SharedEpistemicCore + ModelScaleTier` [`super::LoweredSqlCircuitPlan`]

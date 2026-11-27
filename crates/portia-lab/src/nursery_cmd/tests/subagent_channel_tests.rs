@@ -12,7 +12,7 @@ use super::*;
 use crate::{execute_lab_command, LabCli};
 use clap::Parser;
 use portia_compiler::cartridge_compile::{
-    compile_cartridge, CompileSessionMutability, TargetReadoutPolicy,
+    compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy,
 };
 use portia_core::EpistemicRuleTag;
 use portia_nursery::procedural_sql::{
@@ -571,11 +571,12 @@ fn subagent_ipc_oracle_capture_harvest_compiles_19_rule_orient_trunk_and_ask_pay
         "ModePlan(Ask) must remain populated via R6AskAmbiguousCandidates"
     );
 
-    let (compiled_bundle, provenance) = compile_cartridge(
+    let (compiled_bundle, provenance) = compile_cartridge_with_plan_validator(
         &capture_json_path,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &compiled_cartridge_path,
+        portia_sql::recipes::validate_sql_plan,
     )
     .expect("compile_cartridge must succeed on 19-rule SubagentIpc capture bundle");
 

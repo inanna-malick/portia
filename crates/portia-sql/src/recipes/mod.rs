@@ -24,7 +24,7 @@ mod adapter;
 mod adapter_tests;
 mod export;
 pub use adapter::SqlPlanDomain;
-pub use export::{emit_sql_circuit_plan_from_capture_json, read_sql_capture};
+pub use export::{emit_sql_circuit_plan_from_capture_json, read_sql_capture, validate_sql_plan};
 
 use portia_compiler::error::V2CompilerError;
 use portia_compiler::ir::{Circuit, HostSpan, Locus, Organ, TriggerHandle, WireLeaf};

@@ -8,7 +8,7 @@ use super::fixture::{
 };
 use crate::nursery_cmd::tests::*;
 use portia_compiler::cartridge_compile::{
-    compile_cartridge, CompileSessionMutability, TargetReadoutPolicy,
+    compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy,
 };
 use portia_runtime::{resolve_default_worker_argv, validate_explicit_cartridge_path};
 use std::path::Path;
@@ -254,11 +254,12 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
         }
     }
 
-    let (compiled_bundle, provenance) = compile_cartridge(
+    let (compiled_bundle, provenance) = compile_cartridge_with_plan_validator(
         &capture_json_path,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &compiled_cartridge_path,
+        portia_sql::recipes::validate_sql_plan,
     )
     .expect("portia-compiler must verify all 20 unimodal OrientTrunk diodes + Write Opener contrast");
 

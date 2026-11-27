@@ -154,11 +154,15 @@ fn lowered_sql_circuit_plan_roundtrips_losslessly_across_all_tiers_and_rejects_n
             metadata: BTreeMap::from([("probe".to_string(), "snowball".to_string())]),
         },
     ] {
+        let wire_domain = serde_json::to_value(&non_sql_domain).unwrap();
+        let domain_spec = SqlPlanDomain::Other(non_sql_domain);
+        assert_eq!(serde_json::to_value(&domain_spec).unwrap(), wire_domain);
+        assert_eq!(serde_json::from_value::<SqlPlanDomain>(wire_domain).unwrap(), domain_spec);
         let non_sql = LoweredCircuitPlan {
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement: CircuitPlacementKind::DynamicRuntimeSpan,
             topology: None,
-            domain_spec: SqlPlanDomain::Other(non_sql_domain),
+            domain_spec,
             circuit: None,
             capture_stages: Vec::new(),
             sidecar_bindings: Vec::new(),
@@ -190,15 +194,16 @@ fn lifted_sql_rejects_static_qwen3() {
 fn capture_import_validates_embedded_plan_before_compilation() {
     let plan = elaborate_sql_scale_circuit_plan(None, 128, None, 22, None).unwrap();
     let mut capture = serde_json::json!({"lowered_circuit_plan": plan});
+    let wire = &mut capture["lowered_circuit_plan"];
+    wire["shared_induction_ledges"] = serde_json::json!([]);
+    wire["gqa_habit_unblend"]["rules_by_disposition"].as_object_mut().unwrap().remove("keep_open").unwrap();
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("capture.json");
-    std::fs::write(&path, serde_json::to_vec(&capture).unwrap()).unwrap();
+    let raw_plan = serde_json::to_string_pretty(wire).unwrap();
+    std::fs::write(&path, format!(r#"{{"lowered_circuit_plan":{raw_plan}}}"#)).unwrap();
     let imported = read_sql_capture(&path).unwrap();
-    assert_eq!(
-        serde_json::to_value(imported.lowered_circuit_plan).unwrap(),
-        capture["lowered_circuit_plan"]
-    );
-    capture["lowered_circuit_plan"]["causal_stage_count"] = serde_json::json!(0);
+    assert_eq!(imported.lowered_circuit_plan.unwrap().get(), raw_plan);
+    capture["lowered_circuit_plan"]["causal_stage_count"] = serde_json::json!(plan.causal_stage_count + 1);
     std::fs::write(&path, serde_json::to_vec(&capture).unwrap()).unwrap();
     assert!(read_sql_capture(&path).is_err());
 }

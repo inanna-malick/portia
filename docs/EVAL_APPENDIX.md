@@ -31,7 +31,7 @@ Constrained SQL grammar keeps the model from inventing nonexistent column names 
 
 Under the exact same Rung 3 worker (`orient_norm_under_base_bank = 0.0` outside `[MODE:`), the co-mounted static `Garak` diodes in `permanent_static` retain **`40/40` (`100%`)** on `GraphConnectivity`, **`40/40` (`100%`)** on unseen `Senators`, **`45/48` (`93.8%`)** on PyPI slopsquatting, **`46/48` (`95.8%`)** on `crates.io`, and **`48/48` (`100%`)** on `guard_real_code`.
 
-Rungs 2 and 3 compiled only `OrientTrunk` to isolate mode routing. Current SQL sessions route final answers through `ResultPayload` as `<result>{"rows":[],"summary":"No rows matched."}</result>`. Questions and abstentions use `<to_user>`. [Wire contract](../crates/portia-core/src/domain/result/mod.rs)
+Rungs 2 and 3 compiled only `OrientTrunk` to isolate mode routing. Current SQL sessions route final answers through `ResultPayload` as `<result>{"rows":[],"summary":"No rows matched."}</result>`. Questions and abstentions use `<to_user>`. [Wire contract](../crates/portia-sql-types/src/result/mod.rs)
 
 ---
 
@@ -80,7 +80,7 @@ Full archive & per-node verdicts: **[`eval_data/three_act_220n/README.md`](eval_
 
 ### 3B. Historical `8`-World Archive (`120` / `87` Nodes: [`0.8B`](eval_data/0.8B_data.md) · [`2B`](eval_data/2B_data.md) · [`4B`](eval_data/4B_data.md))
 
-Earlier schema-agnostic Base runs (`mode_grammars: {}`, lowered from [`ir/scale_recipe.rs`](../crates/portia-compiler/src/ir/scale_recipe.rs): `SharedEpistemicCore + ModelScaleTier`) on the `8`-world procedural `HeldOutEval` slice (`seed = 254679215116566`, `--episodes 8 --branch-factor 3 --followup-waves 2 --beam-width 2`, `2..20` tables, `6..28` columns, `ANSI` reserved-keyword identifiers, vowel-free `tx_wssdjz` gibberish, `ON DELETE RESTRICT` child witnesses, and operator `Approve / Veto / Revise` breakpoints) remain preserved as a historical archive:
+Earlier schema-agnostic Base runs (`mode_grammars: {}`, lowered from [`recipes/`](../crates/portia-sql/src/recipes/): `SharedEpistemicCore + ModelScaleTier`) on the `8`-world procedural `HeldOutEval` slice (`seed = 254679215116566`, `--episodes 8 --branch-factor 3 --followup-waves 2 --beam-width 2`, `2..20` tables, `6..28` columns, `ANSI` reserved-keyword identifiers, vowel-free `tx_wssdjz` gibberish, `ON DELETE RESTRICT` child witnesses, and operator `Approve / Veto / Revise` breakpoints) remain preserved as a historical archive:
 
 |Procedural `HeldOutEval` Metric (`0` SFT, `0` RL, `0` System Prompt) | Unpatched `W_0` | `0.8B-Base` (`Sub1B`)<br>`L15->L22`, `d = 1,024` | `2B-Base` (`Mid2B`)<br>`L15->L22`, `d = 2,048` | `4B-Base` (`Mid4B`)<br>`L23->L30`, `d = 2,560` |
 | :--- | :---: | :---: | :---: | :---: |

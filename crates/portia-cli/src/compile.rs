@@ -37,11 +37,11 @@ pub fn compile_cartridge_for_target(
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
     validate_target_database(db)?;
     let mut_mode = CompileSessionMutability::from_read_only(mutability.is_read_only());
-    compile_cartridge_input(
-        portia_sql::recipes::read_sql_capture(input_json)?,
+    compile_cartridge_with_plan_validator(
         input_json,
         mut_mode,
         readout_mode,
         out_json,
+        portia_sql::recipes::validate_sql_plan,
     )
 }

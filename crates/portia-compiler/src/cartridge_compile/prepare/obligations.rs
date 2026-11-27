@@ -48,7 +48,38 @@ fn checked_mode_target(map: &BTreeMap<Mode, Vec<f64>>, mode: Mode, d: usize) -> 
 }
 
 impl CompileCartridgeInputSpec {
+    /// Read a capture without an embedded domain plan.
     pub fn read(input_json: &Path) -> Result<Self> {
+        Self::read_with_plan_validator(input_json, Self::reject_embedded_plan)
+    }
+
+    pub(crate) fn reject_embedded_plan(_: &serde_json::value::RawValue) -> Result<()> {
+        bail!("embedded lowered_circuit_plan requires an explicit domain plan validator")
+    }
+
+    /// Check structural and domain invariants without altering the metadata used for provenance.
+    pub fn read_with_plan_validator(
+        input_json: &Path,
+        validate_plan: impl FnOnce(&serde_json::value::RawValue) -> Result<()>,
+    ) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct PlanHeader {
+            causal_stage_count: usize,
+        }
+
+        let spec = Self::read_json(input_json)?;
+        if let Some(raw) = &spec.lowered_circuit_plan {
+            let header: PlanHeader = serde_json::from_str(raw.get())
+                .with_context(|| format!("invalid lowered_circuit_plan header in {input_json:?}"))?;
+            if header.causal_stage_count == 0 {
+                bail!("lowered_circuit_plan.causal_stage_count must be positive in {input_json:?}");
+            }
+            validate_plan(raw).with_context(|| format!("invalid lowered_circuit_plan in {input_json:?}"))?;
+        }
+        Ok(spec)
+    }
+
+    fn read_json(input_json: &Path) -> Result<Self> {
         let file =
             std::fs::File::open(input_json).with_context(|| format!("failed to open {input_json:?}"))?;
         let len = file

@@ -1,9 +1,9 @@
 """
 `scripts.mech_interp.fisher_compiler` — Pure Tensor/PyTorch CUDA Solver Backend (`0%` DSL in Python)
-consuming Rust `portia_compiler::ir::LoweredSqlCircuitPlan` + Multi-Layer `.safetensors` Bundles.
+consuming Rust `portia_sql::recipes::LoweredSqlCircuitPlan` + Multi-Layer `.safetensors` Bundles.
 
 Architecture (`Path B` Frontend/Backend Split):
-  - **Rust (`crates/portia-compiler/src/ir/scale_recipe.rs`):** Owns `100%` of the declarative
+  - **Rust (`crates/portia-sql/src/recipes/`):** Owns `100%` of the declarative
     `ir::Circuit` DSL (`SharedEpistemicCore + ModelScaleTier` across `Sub1B`, `Mid2B`, `Mid4B`,
     `Large9BPlus`), causal stage verification (`circuit.capture_plan()`), and emits
     `LoweredSqlCircuitPlan` JSON (`--oracle-capture-out` or `portia-cli compile --emit-circuit-plan`).
