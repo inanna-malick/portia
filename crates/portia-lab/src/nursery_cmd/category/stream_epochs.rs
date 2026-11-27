@@ -19,7 +19,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const EPOCH_MANIFEST_SCHEMA_VERSION: &str = "portia-category-epoch-v1";
+pub const EVIDENCE_TIER_FROZEN_HOLDOUT: &str = "frozen_holdout";
+pub const EVIDENCE_TIER_ADAPTIVE_DEV_STREAM: &str = "adaptive_dev_stream";
 const MAX_CACHED_STREAM_PAIRS: usize = 256;
+
+fn default_adaptive_dev_evidence_tier() -> String {
+    EVIDENCE_TIER_ADAPTIVE_DEV_STREAM.to_owned()
+}
 
 /// Configuration for open-ended streaming evaluation with live cartridge hot-reload (`0` GPU model reload).
 #[derive(Debug, Clone)]
@@ -32,6 +38,37 @@ pub struct EpochStreamConfig {
     pub max_items: Option<usize>,
     pub watch_cartridge: Option<PathBuf>,
     pub max_anchor_replays_per_epoch: usize,
+}
+
+impl EpochStreamConfig {
+    /// `InternalFresh` always enforces the mutually-blinded `IndependentAuthorRenderer` (`Astra A14`).
+    #[must_use]
+    pub const fn effective_use_independent_renderer(&self) -> bool {
+        self.use_independent_renderer || matches!(self.partition, CategoryPartition::InternalFresh)
+    }
+
+    /// `InternalFresh` disables parent-epoch anchor failure replay feedback (`Astra A14`).
+    #[must_use]
+    pub const fn effective_max_anchor_replays(&self) -> usize {
+        if matches!(self.partition, CategoryPartition::InternalFresh) {
+            0
+        } else {
+            self.max_anchor_replays_per_epoch
+        }
+    }
+
+    /// Evidence provenance tier (`"frozen_holdout"` on single-epoch `InternalFresh` without
+    /// `--watch-cartridge`, vs `"adaptive_dev_stream"` on `InternalDev` or watched streams).
+    #[must_use]
+    pub const fn evidence_tier(&self) -> &'static str {
+        if matches!(self.partition, CategoryPartition::InternalFresh)
+            && self.watch_cartridge.is_none()
+        {
+            EVIDENCE_TIER_FROZEN_HOLDOUT
+        } else {
+            EVIDENCE_TIER_ADAPTIVE_DEV_STREAM
+        }
+    }
 }
 
 /// Summary of immediate parent-epoch anchor seed replays (`FAIL -> PASS` & regression check) on epoch bump.
@@ -58,6 +95,8 @@ pub struct EpochManifest {
     pub partition: Option<CategoryPartition>,
     #[serde(default)]
     pub renderer_id: Option<String>,
+    #[serde(default = "default_adaptive_dev_evidence_tier")]
+    pub evidence_tier: String,
     pub cartridge_sha256: Option<String>,
     pub lowered_plan_sha256: Option<String>,
     pub model_compatibility_family: String,
@@ -109,6 +148,10 @@ pub struct StreamedTwinFailureRecord {
     pub partition: CategoryPartition,
     pub domain: CategoryDomainKind,
     pub renderer_id: String,
+    #[serde(default = "default_adaptive_dev_evidence_tier")]
+    pub evidence_tier: String,
+    #[serde(default)]
+    pub holdout_prompt_and_tokens_withheld: bool,
     pub held_constant_digest: String,
     pub outcome_class: TwinOutcomeClass,
     pub failed_side: String,
@@ -221,10 +264,27 @@ pub struct EpochStreamDriver {
 
 impl EpochStreamDriver {
     pub fn new(config: EpochStreamConfig) -> Result<Self> {
+        if config.partition == CategoryPartition::InternalFresh {
+            ensure!(
+                config.use_independent_renderer,
+                "InternalFresh holdout stream requires use_independent_renderer = true (primary fit renderer reuse is forbidden on InternalFresh)"
+            );
+            ensure!(
+                config.watch_cartridge.is_none(),
+                "InternalFresh holdout stream forbids --watch-cartridge multi-epoch hot-reload"
+            );
+        }
         let epochs_dir = config.run_dir.join("epochs");
         fs::create_dir_all(&epochs_dir)
             .with_context(|| format!("failed to create {}", epochs_dir.display()))?;
         let resume = scan_existing_epochs(&epochs_dir, &config)?;
+        if config.partition == CategoryPartition::InternalFresh {
+            ensure!(
+                resume.next_epoch_index == 0,
+                "InternalFresh frozen holdout stream forbids multi-epoch resume on an already-evaluated run_dir ({})",
+                epochs_dir.display()
+            );
+        }
         let git_sha = resolve_head_git_sha(&config.run_dir);
         let stream_index_file = OpenOptions::new()
             .create(true)
@@ -278,7 +338,9 @@ impl EpochStreamDriver {
             self.git_sha.clone(),
         )?;
 
-        let renderer_id = active_renderer_id(self.config.use_independent_renderer);
+        let use_indep = self.config.effective_use_independent_renderer();
+        let renderer_id = active_renderer_id(use_indep);
+        let evidence_tier = self.config.evidence_tier();
         let mut transitions = Vec::new();
 
         for step in 0usize.. {
@@ -289,6 +351,10 @@ impl EpochStreamDriver {
 
             if step > 0 {
                 if let Some(ref watch_path) = self.config.watch_cartridge {
+                    ensure!(
+                        self.config.partition != CategoryPartition::InternalFresh,
+                        "InternalFresh holdout stream forbids mid-stream cartridge hot-reload"
+                    );
                     let (bytes, sha256) = read_sha256(watch_path)?;
                     if active.cartridge_sha256.as_deref() != Some(sha256.as_str()) {
                         let prev_idx = active.epoch_index;
@@ -346,6 +412,7 @@ impl EpochStreamDriver {
                 partition: self.config.partition,
                 domain,
                 renderer_id,
+                evidence_tier,
                 held_constant_digest: held_constant_digest.clone(),
                 outcome_class,
                 verdict: verdict.clone(),
@@ -355,71 +422,112 @@ impl EpochStreamDriver {
                 outcome_class,
                 TwinOutcomeClass::BothCorrect | TwinOutcomeClass::CensoredOrUnscored
             ) {
-                let rendered = render_twin_with_active_renderer(
-                    &rendered_for_failure,
-                    self.config.use_independent_renderer,
-                );
-                let (left_toks, right_toks) = captured_tokens.unwrap_or_default();
+                let is_holdout = self.config.partition == CategoryPartition::InternalFresh;
                 let left_failed = !verdict.left.is_strict_pass();
-                let (
-                    failed_side,
-                    user_prompt,
-                    prompt_token_ids,
-                    emitted_token_ids,
-                    raw_stop_token_id,
-                    active_bank,
-                    register_mux_sha256,
-                ) = if left_failed {
-                    (
-                        "left",
-                        rendered.left.user_prompt.clone(),
-                        left_toks.prompt_token_ids.clone(),
-                        left_toks.emitted_token_ids.clone(),
-                        left_toks.raw_stop_token_id,
-                        left_toks.active_bank,
-                        left_toks.register_mux_sha256.clone(),
-                    )
+                let failed_side = if left_failed { "left" } else { "right" };
+                let failure_row = if is_holdout {
+                    let (left_toks, right_toks) = captured_tokens.unwrap_or_default();
+                    let (active_bank, register_mux_sha256) = if left_failed {
+                        (left_toks.active_bank, left_toks.register_mux_sha256.clone())
+                    } else {
+                        (right_toks.active_bank, right_toks.register_mux_sha256.clone())
+                    };
+                    StreamedTwinFailureRecord {
+                        epoch_index: active.epoch_index,
+                        pair_idx,
+                        pair_id,
+                        seed: self.config.seed,
+                        partition: self.config.partition,
+                        domain,
+                        renderer_id: renderer_id.to_owned(),
+                        evidence_tier: evidence_tier.to_owned(),
+                        holdout_prompt_and_tokens_withheld: true,
+                        held_constant_digest,
+                        outcome_class,
+                        failed_side: failed_side.to_owned(),
+                        user_prompt: String::new(),
+                        prompt_token_ids: Vec::new(),
+                        emitted_token_ids: Vec::new(),
+                        raw_stop_token_id: None,
+                        active_bank,
+                        register_mux_sha256,
+                        left_user_prompt: String::new(),
+                        left_prompt_token_ids: Vec::new(),
+                        left_emitted_token_ids: Vec::new(),
+                        left_raw_stop_token_id: None,
+                        left_active_bank: left_toks.active_bank,
+                        left_register_mux_sha256: left_toks.register_mux_sha256,
+                        right_user_prompt: String::new(),
+                        right_prompt_token_ids: Vec::new(),
+                        right_emitted_token_ids: Vec::new(),
+                        right_raw_stop_token_id: None,
+                        right_active_bank: right_toks.active_bank,
+                        right_register_mux_sha256: right_toks.register_mux_sha256,
+                        verdict,
+                    }
                 } else {
-                    (
-                        "right",
-                        rendered.right.user_prompt.clone(),
-                        right_toks.prompt_token_ids.clone(),
-                        right_toks.emitted_token_ids.clone(),
-                        right_toks.raw_stop_token_id,
-                        right_toks.active_bank,
-                        right_toks.register_mux_sha256.clone(),
-                    )
-                };
-                let failure_row = StreamedTwinFailureRecord {
-                    epoch_index: active.epoch_index,
-                    pair_idx,
-                    pair_id,
-                    seed: self.config.seed,
-                    partition: self.config.partition,
-                    domain,
-                    renderer_id: renderer_id.to_owned(),
-                    held_constant_digest,
-                    outcome_class,
-                    failed_side: failed_side.to_owned(),
-                    user_prompt,
-                    prompt_token_ids,
-                    emitted_token_ids,
-                    raw_stop_token_id,
-                    active_bank,
-                    register_mux_sha256,
-                    left_user_prompt: rendered.left.user_prompt,
-                    left_prompt_token_ids: left_toks.prompt_token_ids,
-                    left_emitted_token_ids: left_toks.emitted_token_ids,
-                    left_raw_stop_token_id: left_toks.raw_stop_token_id,
-                    left_active_bank: left_toks.active_bank,
-                    left_register_mux_sha256: left_toks.register_mux_sha256,
-                    right_user_prompt: rendered.right.user_prompt,
-                    right_prompt_token_ids: right_toks.prompt_token_ids,
-                    right_emitted_token_ids: right_toks.emitted_token_ids,
-                    right_raw_stop_token_id: right_toks.raw_stop_token_id,
-                    right_active_bank: right_toks.active_bank,
-                    right_register_mux_sha256: right_toks.register_mux_sha256,
-                    verdict,
+                    let rendered =
+                        render_twin_with_active_renderer(&rendered_for_failure, use_indep);
+                    let (left_toks, right_toks) = captured_tokens.unwrap_or_default();
+                    let (
+                        user_prompt,
+                        prompt_token_ids,
+                        emitted_token_ids,
+                        raw_stop_token_id,
+                        active_bank,
+                        register_mux_sha256,
+                    ) = if left_failed {
+                        (
+                            rendered.left.user_prompt.clone(),
+                            left_toks.prompt_token_ids.clone(),
+                            left_toks.emitted_token_ids.clone(),
+                            left_toks.raw_stop_token_id,
+                            left_toks.active_bank,
+                            left_toks.register_mux_sha256.clone(),
+                        )
+                    } else {
+                        (
+                            rendered.right.user_prompt.clone(),
+                            right_toks.prompt_token_ids.clone(),
+                            right_toks.emitted_token_ids.clone(),
+                            right_toks.raw_stop_token_id,
+                            right_toks.active_bank,
+                            right_toks.register_mux_sha256.clone(),
+                        )
+                    };
+                    StreamedTwinFailureRecord {
+                        epoch_index: active.epoch_index,
+                        pair_idx,
+                        pair_id,
+                        seed: self.config.seed,
+                        partition: self.config.partition,
+                        domain,
+                        renderer_id: renderer_id.to_owned(),
+                        evidence_tier: evidence_tier.to_owned(),
+                        holdout_prompt_and_tokens_withheld: false,
+                        held_constant_digest,
+                        outcome_class,
+                        failed_side: failed_side.to_owned(),
+                        user_prompt,
+                        prompt_token_ids,
+                        emitted_token_ids,
+                        raw_stop_token_id,
+                        active_bank,
+                        register_mux_sha256,
+                        left_user_prompt: rendered.left.user_prompt,
+                        left_prompt_token_ids: left_toks.prompt_token_ids,
+                        left_emitted_token_ids: left_toks.emitted_token_ids,
+                        left_raw_stop_token_id: left_toks.raw_stop_token_id,
+                        left_active_bank: left_toks.active_bank,
+                        left_register_mux_sha256: left_toks.register_mux_sha256,
+                        right_user_prompt: rendered.right.user_prompt,
+                        right_prompt_token_ids: right_toks.prompt_token_ids,
+                        right_emitted_token_ids: right_toks.emitted_token_ids,
+                        right_raw_stop_token_id: right_toks.raw_stop_token_id,
+                        right_active_bank: right_toks.active_bank,
+                        right_register_mux_sha256: right_toks.register_mux_sha256,
+                        verdict,
+                    }
                 };
                 // Persist and fsync `failures.jsonl` BEFORE `results.jsonl` so crash-recovery
                 // never advances `results.jsonl` past an unrecorded failed pair.
@@ -466,6 +574,7 @@ struct StreamedTwinResultRecord<'a> {
     partition: CategoryPartition,
     domain: CategoryDomainKind,
     renderer_id: &'a str,
+    evidence_tier: &'a str,
     held_constant_digest: String,
     outcome_class: TwinOutcomeClass,
     verdict: TwinPairVerdict,
@@ -645,7 +754,7 @@ fn scan_existing_epochs(epochs_dir: &Path, config: &EpochStreamConfig) -> Result
         });
     };
 
-    let expected_renderer_id = active_renderer_id(config.use_independent_renderer);
+    let expected_renderer_id = active_renderer_id(config.effective_use_independent_renderer());
     let mut max_seen_pair_idx: Option<usize> = None;
     for (_, dir_path) in &epoch_dirs {
         let manifest_path = dir_path.join("epoch_manifest.json");
@@ -1023,14 +1132,19 @@ fn open_epoch<E: LiveTwinEpochExecutor>(
         let results_file = File::create(epoch_dir.join("results.jsonl"))?;
         let failures_file = File::create(epoch_dir.join("failures.jsonl"))?;
 
-        let (anchor_delta, replayed_outcomes) = if let Some(parent_idx) = parent_epoch_index {
+        let effective_anchor_budget = config.effective_max_anchor_replays();
+        let (anchor_delta, replayed_outcomes) = if config.partition
+            == CategoryPartition::InternalFresh
+        {
+            (None, Vec::new())
+        } else if let Some(parent_idx) = parent_epoch_index {
             let (summary, replayed) = replay_anchors(
                 executor,
                 config.seed,
                 epoch_index,
                 parent_idx,
                 parent_anchors,
-                config.max_anchor_replays_per_epoch,
+                effective_anchor_budget,
                 &mut anchor_file,
             )?;
             (Some(summary), replayed)
@@ -1047,7 +1161,10 @@ fn open_epoch<E: LiveTwinEpochExecutor>(
             epoch_dir_name: epoch_dir_name.clone(),
             seed: Some(config.seed),
             partition: Some(config.partition),
-            renderer_id: Some(active_renderer_id(config.use_independent_renderer).to_owned()),
+            renderer_id: Some(
+                active_renderer_id(config.effective_use_independent_renderer()).to_owned(),
+            ),
+            evidence_tier: config.evidence_tier().to_owned(),
             cartridge_sha256: cartridge_sha256.clone(),
             lowered_plan_sha256,
             model_compatibility_family: executor.model_family_id().to_owned(),
@@ -1493,6 +1610,237 @@ mod tests {
         assert_eq!(
             fs::read_link(watch_run.join("current")).unwrap(),
             Path::new("epochs").join(&recs[2].epoch_dir_name)
+        );
+    }
+
+    #[test]
+    fn wsm_astra_a14_internal_fresh_enforces_independent_renderer_blocks_watch_resume_and_redacts_flares(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let watched = tmp.path().join("cart.json");
+        fs::write(&watched, br#"{"cartridge":"v0"}"#).unwrap();
+
+        // 1. Primary renderer reuse (`use_independent_renderer: false`) rejected on `InternalFresh`.
+        let err_primary = EpochStreamDriver::new(EpochStreamConfig {
+            run_dir: tmp.path().join("fresh_bad_renderer"),
+            seed: 101,
+            partition: CategoryPartition::InternalFresh,
+            domain: None,
+            use_independent_renderer: false,
+            max_items: Some(1),
+            watch_cartridge: None,
+            max_anchor_replays_per_epoch: 16,
+        })
+        .err()
+        .expect("InternalFresh with PrimaryCategoryRenderer must fail closed");
+        assert!(
+            err_primary
+                .to_string()
+                .contains("use_independent_renderer = true"),
+            "got {err_primary}"
+        );
+
+        // 2. `--watch-cartridge` multi-epoch hot-reload rejected on `InternalFresh`.
+        let err_watch = EpochStreamDriver::new(EpochStreamConfig {
+            run_dir: tmp.path().join("fresh_bad_watch"),
+            seed: 101,
+            partition: CategoryPartition::InternalFresh,
+            domain: None,
+            use_independent_renderer: true,
+            max_items: Some(1),
+            watch_cartridge: Some(watched),
+            max_anchor_replays_per_epoch: 16,
+        })
+        .err()
+        .expect("InternalFresh with watch_cartridge must fail closed");
+        assert!(
+            err_watch.to_string().contains("watch-cartridge"),
+            "got {err_watch}"
+        );
+
+        // 3. Single-epoch `InternalFresh` holdout stream stamps `evidence_tier = "frozen_holdout"`,
+        //    sets `effective_max_anchor_replays = 0`, withholds raw prompt/token text from
+        //    `failures.jsonl`, and blocks subsequent resume on the same `run_dir`.
+        let fresh_dir = tmp.path().join("fresh_holdout_run");
+        let fresh_cfg = EpochStreamConfig {
+            run_dir: fresh_dir.clone(),
+            seed: 202,
+            partition: CategoryPartition::InternalFresh,
+            domain: Some(CategoryDomainKind::Discourse),
+            use_independent_renderer: true,
+            max_items: Some(2),
+            watch_cartridge: None,
+            max_anchor_replays_per_epoch: 16,
+        };
+        assert_eq!(fresh_cfg.effective_max_anchor_replays(), 0);
+        assert_eq!(fresh_cfg.evidence_tier(), EVIDENCE_TIER_FROZEN_HOLDOUT);
+
+        let mut exec = MockSwapExecutor {
+            run_dir: fresh_dir.clone(),
+            watch_path: None,
+            mounted_epoch: 0,
+            mounted_snapshots: Vec::new(),
+            fail_mount_on_call: None,
+            last_tokens: None,
+            seen_current_during_mount_or_replay: Vec::new(),
+            fresh_seen: BTreeSet::new(),
+        };
+        let recs = run_unbounded_category_epoch_stream(&fresh_cfg, &mut exec).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert!(recs[0].anchor_delta.is_none());
+
+        let ep_dir = fresh_dir.join("epochs").join(&recs[0].epoch_dir_name);
+        let manifest: EpochManifest =
+            serde_json::from_slice(&fs::read(ep_dir.join("epoch_manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest.evidence_tier, EVIDENCE_TIER_FROZEN_HOLDOUT);
+        assert_eq!(
+            manifest.renderer_id.as_deref(),
+            Some(INDEPENDENT_AUTHOR_RENDERER_ID)
+        );
+
+        let failures: Vec<StreamedTwinFailureRecord> =
+            fs::read_to_string(ep_dir.join("failures.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+        assert_eq!(failures.len(), 1);
+        let f0 = &failures[0];
+        assert_eq!(f0.evidence_tier, EVIDENCE_TIER_FROZEN_HOLDOUT);
+        assert!(f0.holdout_prompt_and_tokens_withheld);
+        assert!(f0.user_prompt.is_empty());
+        assert!(f0.left_user_prompt.is_empty());
+        assert!(f0.right_user_prompt.is_empty());
+        assert!(f0.prompt_token_ids.is_empty());
+        assert!(f0.emitted_token_ids.is_empty());
+        assert!(f0.left_prompt_token_ids.is_empty());
+        assert!(f0.left_emitted_token_ids.is_empty());
+        assert!(f0.right_prompt_token_ids.is_empty());
+        assert!(f0.right_emitted_token_ids.is_empty());
+        assert_eq!(f0.raw_stop_token_id, None);
+        assert_eq!(f0.left_raw_stop_token_id, None);
+        assert_eq!(f0.right_raw_stop_token_id, None);
+
+        // Second evaluation/resume on an already-evaluated `InternalFresh` `run_dir` fails closed!
+        let err_resume = run_unbounded_category_epoch_stream(&fresh_cfg, &mut exec)
+            .expect_err("resuming InternalFresh holdout run_dir must fail closed");
+        assert!(
+            err_resume.to_string().contains("forbids multi-epoch resume"),
+            "got {err_resume}"
+        );
+    }
+
+    #[test]
+    fn wsm_astra_c5_calibration_fit_primary_vs_internal_fresh_independent_renderer_4gram_bounds() {
+        use portia_nursery::category::PartitionOverlapReport;
+
+        let primary = PrimaryCategoryRenderer;
+        let independent = IndependentAuthorRenderer::new();
+        let mut fit_prompts = Vec::new();
+        let mut fit_ents = BTreeSet::new();
+        let mut fresh_prompts = Vec::new();
+        let mut fresh_ents = BTreeSet::new();
+
+        for i in 0u64..24 {
+            let fit_d = generate_discourse_twin_pair(
+                LatentRootId::new(
+                    CategoryPartition::CalibrationFit,
+                    CategoryDomainKind::Discourse,
+                    50_000 + i,
+                    i,
+                ),
+                DiscourseTwinRecipe::ALL[(i as usize) % DiscourseTwinRecipe::ALL.len()],
+            );
+            let mut lt = fit_d.left_tape.sub_tape(1);
+            let mut rt = fit_d.right_tape.sub_tape(2);
+            let dp = primary
+                .render_fit_only_twin(&fit_d, &mut lt, &mut rt)
+                .expect("CalibrationFit renders on PrimaryCategoryRenderer");
+            fit_prompts.push(dp.left.user_prompt);
+            fit_prompts.push(dp.right.user_prompt);
+            if let CategoryWorldSpec::Discourse(l) = &fit_d.left {
+                for e in l.referenced_entities() {
+                    fit_ents.insert(e.surface_ident);
+                }
+            }
+
+            let fit_r = generate_reduction_twin_pair(
+                LatentRootId::new(
+                    CategoryPartition::CalibrationFit,
+                    CategoryDomainKind::Reduction,
+                    60_000 + i,
+                    i,
+                ),
+                ReductionTwinRecipe::ALL[(i as usize) % ReductionTwinRecipe::ALL.len()],
+            );
+            let mut rlt = fit_r.left_tape.sub_tape(3);
+            let mut rrt = fit_r.right_tape.sub_tape(4);
+            let rp = primary
+                .render_fit_only_twin(&fit_r, &mut rlt, &mut rrt)
+                .expect("CalibrationFit reduction renders on PrimaryCategoryRenderer");
+            fit_prompts.push(rp.left.user_prompt);
+            fit_prompts.push(rp.right.user_prompt);
+            if let CategoryWorldSpec::Reduction(l) = &fit_r.left {
+                for e in l.referenced_entities() {
+                    fit_ents.insert(e.surface_ident);
+                }
+            }
+
+            let fresh_d = generate_discourse_twin_pair(
+                LatentRootId::new(
+                    CategoryPartition::InternalFresh,
+                    CategoryDomainKind::Discourse,
+                    50_000 + i,
+                    i,
+                ),
+                DiscourseTwinRecipe::ALL[(i as usize) % DiscourseTwinRecipe::ALL.len()],
+            );
+            let mut flt = fresh_d.left_tape.sub_tape(1);
+            let mut frt = fresh_d.right_tape.sub_tape(2);
+            let fdp = independent.render_twin(&fresh_d, &mut flt, &mut frt);
+            fresh_prompts.push(fdp.left.user_prompt);
+            fresh_prompts.push(fdp.right.user_prompt);
+            if let CategoryWorldSpec::Discourse(l) = &fresh_d.left {
+                for e in l.referenced_entities() {
+                    fresh_ents.insert(e.surface_ident);
+                }
+            }
+
+            let fresh_r = generate_reduction_twin_pair(
+                LatentRootId::new(
+                    CategoryPartition::InternalFresh,
+                    CategoryDomainKind::Reduction,
+                    60_000 + i,
+                    i,
+                ),
+                ReductionTwinRecipe::ALL[(i as usize) % ReductionTwinRecipe::ALL.len()],
+            );
+            let mut frlt = fresh_r.left_tape.sub_tape(3);
+            let mut frrt = fresh_r.right_tape.sub_tape(4);
+            let frp = independent.render_twin(&fresh_r, &mut frlt, &mut frrt);
+            fresh_prompts.push(frp.left.user_prompt);
+            fresh_prompts.push(frp.right.user_prompt);
+            if let CategoryWorldSpec::Reduction(l) = &fresh_r.left {
+                for e in l.referenced_entities() {
+                    fresh_ents.insert(e.surface_ident);
+                }
+            }
+        }
+
+        let report = PartitionOverlapReport::compute(
+            CategoryPartition::CalibrationFit,
+            &fit_prompts,
+            &fit_ents,
+            CategoryPartition::InternalFresh,
+            &fresh_prompts,
+            &fresh_ents,
+        );
+        assert_eq!(report.exact_prompt_collisions, 0);
+        assert!(report.shared_entity_idents.is_empty());
+        assert!(report.left_4grams_total >= 400 && report.right_4grams_total >= 400);
+        assert!(
+            report.min_side_4gram_overlap_rate() <= 0.01 && report.shared_4gram_jaccard() <= 0.005,
+            "CalibrationFit (PrimaryCategoryRenderer) vs InternalFresh (IndependentAuthorRenderer) exceeded 4-gram overlap bound: {report:?}"
         );
     }
 }

@@ -28,7 +28,8 @@ pub use discourse::{
 };
 pub use lexicon::{
     draw_distinct_entities, draw_partition_keyword, draw_postscript_marker,
-    normalized_content_tokens, partition_stem_inventory, token_ngrams, PartitionOverlapReport,
+    normalized_content_tokens, partition_postscript_markers, partition_stem_inventory,
+    token_ngrams, PartitionOverlapReport,
 };
 pub use morphism::{
     compute_held_constant_digest, DiscourseTwinKind, IndirectAttributeProjection,
@@ -71,6 +72,16 @@ pub enum CategoryError {
     )]
     InternalFreshForbiddenInFitExport { partition: CategoryPartition },
 
+    #[error(
+        "partition {partition} is forbidden in calibration/fitting exports (strictly CalibrationFit is allowed; use dev-eval export for InternalDev)"
+    )]
+    NonFitPartitionForbiddenInFitExport { partition: CategoryPartition },
+
+    #[error(
+        "partition {partition} is forbidden in InternalDev evaluation exports (strictly InternalDev is allowed)"
+    )]
+    NonDevPartitionForbiddenInDevEvalExport { partition: CategoryPartition },
+
     #[error("partition mismatch: expected {expected}, found {found}")]
     PartitionMismatch {
         expected: CategoryPartition,
@@ -97,13 +108,52 @@ pub enum CategoryError {
 pub struct PrimaryCategoryRenderer;
 
 impl PrimaryCategoryRenderer {
-    /// Fail-closed fitting render entry point: rejects `CategoryPartition::InternalFresh` worlds.
+    fn ensure_fit_only_partition(partition: CategoryPartition) -> Result<(), CategoryError> {
+        if partition.is_allowed_for_fit() {
+            Ok(())
+        } else if partition == CategoryPartition::InternalFresh {
+            Err(CategoryError::InternalFreshForbiddenInFitExport { partition })
+        } else {
+            Err(CategoryError::NonFitPartitionForbiddenInFitExport { partition })
+        }
+    }
+
+    /// Strict fitting-only world render entry point (`Astra B17`): accepts ONLY
+    /// `CategoryPartition::CalibrationFit` (rejecting both `InternalDev` and `InternalFresh`).
+    pub fn render_fit_only_world(
+        &self,
+        world: &CategoryWorldSpec,
+        tape: &mut ChoiceTape,
+    ) -> Result<RenderedPrompt, CategoryError> {
+        Self::ensure_fit_only_partition(world.partition())?;
+        Self::ensure_fit_only_partition(tape.root_id.partition)?;
+        Ok(self.render_world(world, tape))
+    }
+
+    /// Strict fitting-only twin render entry point (`Astra B17`): accepts ONLY
+    /// `CategoryPartition::CalibrationFit` across `pair` and both render tapes.
+    pub fn render_fit_only_twin(
+        &self,
+        pair: &TwinPair,
+        left_tape: &mut ChoiceTape,
+        right_tape: &mut ChoiceTape,
+    ) -> Result<RenderedTwinPrompts, CategoryError> {
+        Self::ensure_fit_only_partition(pair.root_id.partition)?;
+        Self::ensure_fit_only_partition(pair.left.partition())?;
+        Self::ensure_fit_only_partition(pair.right.partition())?;
+        Self::ensure_fit_only_partition(left_tape.root_id.partition)?;
+        Self::ensure_fit_only_partition(right_tape.root_id.partition)?;
+        Ok(self.render_twin(pair, left_tape, right_tape))
+    }
+
+    /// Primary `W4A` render entry point for `CalibrationFit` or `InternalDev` worlds, rejecting
+    /// `CategoryPartition::InternalFresh` fail-closed.
     pub fn render_fit_or_dev_world(
         &self,
         world: &CategoryWorldSpec,
         tape: &mut ChoiceTape,
     ) -> Result<RenderedPrompt, CategoryError> {
-        if !world.partition().permits_calibration_or_fit_export() {
+        if !world.partition().permits_primary_fit_or_dev_render() {
             return Err(CategoryError::InternalFreshForbiddenInFitExport {
                 partition: world.partition(),
             });
@@ -111,25 +161,25 @@ impl PrimaryCategoryRenderer {
         Ok(self.render_world(world, tape))
     }
 
-    /// Fail-closed fitting twin render entry point: rejects `CategoryPartition::InternalFresh`
-    /// twins or smuggled cross-partition arms.
+    /// Primary `W4A` twin render entry point for `CalibrationFit` or `InternalDev` twins,
+    /// rejecting `CategoryPartition::InternalFresh` fail-closed.
     pub fn render_fit_or_dev_twin(
         &self,
         pair: &TwinPair,
         left_tape: &mut ChoiceTape,
         right_tape: &mut ChoiceTape,
     ) -> Result<RenderedTwinPrompts, CategoryError> {
-        if !pair.root_id.partition.permits_calibration_or_fit_export() {
+        if !pair.root_id.partition.permits_primary_fit_or_dev_render() {
             return Err(CategoryError::InternalFreshForbiddenInFitExport {
                 partition: pair.root_id.partition,
             });
         }
-        if !pair.left.partition().permits_calibration_or_fit_export() {
+        if !pair.left.partition().permits_primary_fit_or_dev_render() {
             return Err(CategoryError::InternalFreshForbiddenInFitExport {
                 partition: pair.left.partition(),
             });
         }
-        if !pair.right.partition().permits_calibration_or_fit_export() {
+        if !pair.right.partition().permits_primary_fit_or_dev_render() {
             return Err(CategoryError::InternalFreshForbiddenInFitExport {
                 partition: pair.right.partition(),
             });
@@ -160,8 +210,15 @@ impl WorldRenderer for PrimaryCategoryRenderer {
     }
 }
 
-/// Build and validate a `CategoryScenarioBankJson` for `CalibrationFit` or `InternalDev`,
-/// rejecting `CategoryPartition::InternalFresh` fail-closed.
+/// Strict fit-bank validator (`Astra B17`): accepts ONLY `CategoryPartition::CalibrationFit`
+/// (rejecting both `InternalDev` and `InternalFresh` fail-closed).
+pub fn validate_fit_bank(bank: &CategoryScenarioBankJson) -> Result<(), CategoryError> {
+    bank.validate_fit_bank()
+}
+
+/// Build and validate a fitting `CategoryScenarioBankJson` strictly for
+/// `CategoryPartition::CalibrationFit` (`Astra B17`), rejecting `InternalDev` and `InternalFresh`
+/// fail-closed.
 pub fn export_calibration_fit_bank(
     partition: CategoryPartition,
     seed: u64,
@@ -175,6 +232,26 @@ pub fn export_calibration_fit_bank(
         worlds,
         twins,
     };
-    bank.validate_for_fit_export()?;
+    bank.validate_fit_bank()?;
+    Ok(bank)
+}
+
+/// Build and validate a development-evaluation `CategoryScenarioBankJson` strictly for
+/// `CategoryPartition::InternalDev`, enforcing `0` multi-stage composition rows (`PROTOCOL` Rule 14)
+/// while remaining quarantined from fitting exports.
+pub fn export_dev_eval_bank(
+    partition: CategoryPartition,
+    seed: u64,
+    worlds: Vec<(CategoryWorldSpec, ChoiceTape)>,
+    twins: Vec<TwinPair>,
+) -> Result<CategoryScenarioBankJson, CategoryError> {
+    let bank = CategoryScenarioBankJson {
+        schema_version: CATEGORY_BANK_SCHEMA_VERSION.to_owned(),
+        partition,
+        seed,
+        worlds,
+        twins,
+    };
+    bank.validate_for_dev_eval_export()?;
     Ok(bank)
 }

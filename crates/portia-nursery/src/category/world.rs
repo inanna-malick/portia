@@ -920,22 +920,27 @@ pub struct CategoryScenarioBankJson {
 }
 
 impl CategoryScenarioBankJson {
-    /// Fail-closed fitting validation returning a human-readable `String` error when
-    /// `CategoryPartition::InternalFresh`, cross-partition smuggling, schema mismatch, or
-    /// multi-tool composition rows are present.
+    /// Fail-closed fitting validation (`Astra B17`) returning a human-readable `String` error when
+    /// any partition other than `CategoryPartition::CalibrationFit` (`InternalDev` or
+    /// `InternalFresh`), cross-partition smuggling, schema mismatch, or multi-tool composition
+    /// rows are present.
     pub fn validate_for_fit(&self) -> Result<(), String> {
-        self.validate_for_fit_export().map_err(|err| err.to_string())
+        self.validate_fit_bank().map_err(|err| err.to_string())
     }
 
-    /// Fail-closed check ensuring `InternalFresh` data can never be exported into a calibration
-    /// or circuit-fitting bank, and all elements belong to `self.partition` with `0` multi-tool
-    /// training composition rows in `CalibrationFit` or `InternalDev`.
-    pub fn validate_for_fit_export(&self) -> Result<(), CategoryError> {
+    /// Strict fit-bank validator (`Astra B17`): accepts ONLY `CategoryPartition::CalibrationFit`.
+    pub fn validate_fit_bank(&self) -> Result<(), CategoryError> {
         self.validate_partition_bank()?;
-        if !self.partition.permits_calibration_or_fit_export() {
-            return Err(CategoryError::InternalFreshForbiddenInFitExport {
-                partition: self.partition,
-            });
+        if !self.partition.is_allowed_for_fit() {
+            return if self.partition == CategoryPartition::InternalFresh {
+                Err(CategoryError::InternalFreshForbiddenInFitExport {
+                    partition: self.partition,
+                })
+            } else {
+                Err(CategoryError::NonFitPartitionForbiddenInFitExport {
+                    partition: self.partition,
+                })
+            };
         }
         for (world, tape) in &self.worlds {
             self.check_world_fit_hygiene(world, tape)?;
@@ -943,6 +948,29 @@ impl CategoryScenarioBankJson {
         for pair in &self.twins {
             self.check_world_fit_hygiene(&pair.left, &pair.left_tape)?;
             self.check_world_fit_hygiene(&pair.right, &pair.right_tape)?;
+        }
+        Ok(())
+    }
+
+    /// Alias for [`Self::validate_fit_bank`]: strictly requires `CategoryPartition::CalibrationFit`.
+    pub fn validate_for_fit_export(&self) -> Result<(), CategoryError> {
+        self.validate_fit_bank()
+    }
+
+    /// Fail-closed development-evaluation bank check accepting ONLY `CategoryPartition::InternalDev`
+    /// while enforcing uniform partition membership and `0` multi-stage composition rows.
+    pub fn validate_for_dev_eval(&self) -> Result<(), String> {
+        self.validate_for_dev_eval_export()
+            .map_err(|err| err.to_string())
+    }
+
+    /// Typed `InternalDev` evaluation bank validator (`Astra B17`).
+    pub fn validate_for_dev_eval_export(&self) -> Result<(), CategoryError> {
+        self.validate_partition_bank()?;
+        if !self.partition.is_allowed_for_dev_eval() {
+            return Err(CategoryError::NonDevPartitionForbiddenInDevEvalExport {
+                partition: self.partition,
+            });
         }
         Ok(())
     }
@@ -989,7 +1017,7 @@ impl CategoryScenarioBankJson {
                 found: tape.root_id.partition,
             });
         }
-        if self.partition.permits_calibration_or_fit_export() {
+        if self.partition.permits_primary_fit_or_dev_render() {
             if let CategoryWorldSpec::Reduction(spec) = world {
                 if spec.upstream_stage.is_some() {
                     return Err(CategoryError::MultiToolCompositionForbiddenInFitDev {
@@ -1007,10 +1035,16 @@ impl CategoryScenarioBankJson {
         tape: &ChoiceTape,
     ) -> Result<(), CategoryError> {
         self.check_world_partition_consistency(world, tape)?;
-        if !world.partition().permits_calibration_or_fit_export() {
-            return Err(CategoryError::InternalFreshForbiddenInFitExport {
-                partition: world.partition(),
-            });
+        if !world.partition().is_allowed_for_fit() {
+            return if world.partition() == CategoryPartition::InternalFresh {
+                Err(CategoryError::InternalFreshForbiddenInFitExport {
+                    partition: world.partition(),
+                })
+            } else {
+                Err(CategoryError::NonFitPartitionForbiddenInFitExport {
+                    partition: world.partition(),
+                })
+            };
         }
         if let CategoryWorldSpec::Reduction(spec) = world {
             if spec.upstream_stage.is_some() {

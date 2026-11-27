@@ -6,9 +6,9 @@ use portia_nursery::category::reduction::algebra::solve_reduction_world_certific
 use portia_nursery::category::reduction::dag::materialize_edges_and_order;
 use portia_nursery::category::{
     arb_reduction_twin_pair, arb_reduction_world_spec, export_calibration_fit_bank,
-    generate_discourse_world, generate_reduction_twin_pair, generate_reduction_world,
-    solve_reduction_world_expected_answer, synthesize_reference_reduction_observation,
-    AttributeTag, CategoryDomainKind, CategoryError, CategoryGrader, CategoryPartition,
+    export_dev_eval_bank, generate_discourse_world, generate_reduction_twin_pair,
+    generate_reduction_world, solve_reduction_world_expected_answer,
+    synthesize_reference_reduction_observation, AttributeTag, CategoryDomainKind, CategoryError, CategoryGrader, CategoryPartition,
     CategoryScenarioBankJson, CategoryWorldSpec, Certificate, ChoiceOption, ChoiceTape,
     ContentFailureKind, ContentVerdict, ContentWitness, DagNodeId, DiscourseWorldSpec, EntityAtom,
     EntityId, EntityRole, ExpectedRoute, InconsistencyProof, LatentRootId, ModelObservation,
@@ -787,9 +787,34 @@ fn partition_firewall_seals_fit_dev_and_generates_live_upstream_stage_on_interna
             }
         }
 
-        let exported = export_calibration_fit_bank(partition, 0x2D42, worlds, twins)
-            .expect("CalibrationFit/InternalDev bank with 0 upstream_stage rows must export cleanly");
-        assert!(exported.validate_for_fit().is_ok());
+        match partition {
+            CategoryPartition::CalibrationFit => {
+                let exported = export_calibration_fit_bank(partition, 0x2D42, worlds, twins)
+                    .expect("CalibrationFit bank with 0 upstream_stage rows must export cleanly");
+                assert!(exported.validate_for_fit().is_ok());
+                assert!(exported.validate_for_dev_eval().is_err());
+            }
+            CategoryPartition::InternalDev => {
+                let fit_err = export_calibration_fit_bank(
+                    partition,
+                    0x2D42,
+                    worlds.clone(),
+                    twins.clone(),
+                )
+                .expect_err("InternalDev bank must fail closed in export_calibration_fit_bank");
+                assert_eq!(
+                    fit_err,
+                    CategoryError::NonFitPartitionForbiddenInFitExport {
+                        partition: CategoryPartition::InternalDev
+                    }
+                );
+                let dev_exported = export_dev_eval_bank(partition, 0x2D42, worlds, twins)
+                    .expect("InternalDev bank with 0 upstream_stage rows must pass export_dev_eval_bank");
+                assert!(dev_exported.validate_for_dev_eval().is_ok());
+                assert!(dev_exported.validate_for_fit().is_err());
+            }
+            CategoryPartition::InternalFresh => unreachable!(),
+        }
     }
 
     // 2. InternalFresh: live `upstream_stage.is_some()` generation, Stage-1 -> Stage-2 propagation,

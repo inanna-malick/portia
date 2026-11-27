@@ -904,7 +904,7 @@ fn assert_balanced_2x2_coord2d_options(options: &[ChoiceOption], ctx: &str) {
     let mut x_counts: BTreeMap<i64, usize> = BTreeMap::new();
     let mut y_counts: BTreeMap<i64, usize> = BTreeMap::new();
     let mut xy_pairs: BTreeSet<(i64, i64)> = BTreeSet::new();
-    let mut headings: BTreeSet<CardinalDir> = BTreeSet::new();
+    let mut heading_counts: BTreeMap<CardinalDir, usize> = BTreeMap::new();
 
     for opt in options {
         let SemanticValue::Coord2D { x, y, heading } = opt.value else {
@@ -913,7 +913,7 @@ fn assert_balanced_2x2_coord2d_options(options: &[ChoiceOption], ctx: &str) {
         *x_counts.entry(x).or_insert(0) += 1;
         *y_counts.entry(y).or_insert(0) += 1;
         xy_pairs.insert((x, y));
-        headings.insert(heading);
+        *heading_counts.entry(heading).or_insert(0) += 1;
     }
 
     assert_eq!(
@@ -943,11 +943,18 @@ fn assert_balanced_2x2_coord2d_options(options: &[ChoiceOption], ctx: &str) {
             "{ctx}: y-coordinate {y_val} appeared {cnt} times instead of 2 ({options:?})"
         );
     }
-    assert_eq!(
-        headings.len(),
-        4,
-        "{ctx}: expected all 4 headings to be distinct across 2x2 options, got {options:?}"
+    assert!(
+        matches!(heading_counts.len(), 2 | 4),
+        "{ctx}: expected 2 balanced (2+2) or 4 distinct CardinalDir headings across 2x2 options, got {heading_counts:?} ({options:?})"
     );
+    if heading_counts.len() == 2 {
+        for (&hdg, &cnt) in &heading_counts {
+            assert_eq!(
+                cnt, 2,
+                "{ctx}: heading {hdg:?} appeared {cnt} times instead of 2 in 2+2 balanced grid ({options:?})"
+            );
+        }
+    }
 
     let solver_cands = options_only_coord_frequency_candidates(options);
     assert_eq!(

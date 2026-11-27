@@ -731,6 +731,20 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             register_mux_json,
         } => {
             let parsed_partition = parse_wsm_stream_partition(&partition)?;
+            if parsed_partition == CategoryPartition::InternalFresh {
+                ensure!(
+                    watch_cartridge.is_none(),
+                    "--watch-cartridge multi-epoch hot-reload is forbidden on --partition fresh (InternalFresh is a frozen single-epoch holdout)"
+                );
+            }
+            let effective_independent_renderer =
+                independent_renderer || parsed_partition == CategoryPartition::InternalFresh;
+            let effective_max_anchor_replays =
+                if parsed_partition == CategoryPartition::InternalFresh {
+                    0
+                } else {
+                    16
+                };
             let explicit_bank = bank.as_deref().map(parse_wsm_cli_bank).transpose()?;
             let loaded_mux = register_mux_json
                 .as_deref()
@@ -746,17 +760,17 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 seed,
                 partition: parsed_partition,
                 domain: None,
-                use_independent_renderer: independent_renderer,
+                use_independent_renderer: effective_independent_renderer,
                 max_items,
                 watch_cartridge: watch_cartridge.clone(),
-                max_anchor_replays_per_epoch: 16,
+                max_anchor_replays_per_epoch: effective_max_anchor_replays,
             };
             let mut executor = LiveQwenEpochExecutor::spawn_with_family(
                 &model,
                 model_family.as_deref(),
                 watch_cartridge.as_deref(),
                 parsed_partition,
-                independent_renderer,
+                effective_independent_renderer,
                 explicit_bank,
                 register_mux,
                 register_mux_sha256,

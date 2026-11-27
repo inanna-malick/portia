@@ -110,7 +110,7 @@ const DEV_LEXICON: PartitionLexicon = PartitionLexicon {
         "anemometer", "barograph", "goniometer", "hygrometer", "polarimeter", "viscometer",
         "aldergrove", "copperhill", "greystone", "stonehaven", "amaranth", "chamomile",
     ],
-    postscript_markers: &["P.S.", "Note:"],
+    postscript_markers: &["PS:", "Note:"],
 };
 
 const FRESH_LEXICON: PartitionLexicon = PartitionLexicon {
@@ -155,7 +155,7 @@ const FRESH_LEXICON: PartitionLexicon = PartitionLexicon {
         "altimeter", "bolometer", "calorimeter", "gravimeter", "photometer", "spectrometer",
         "ashbourne", "clearwater", "fairhaven", "riverbend", "calendula", "magnolia",
     ],
-    postscript_markers: &["P.S.", "Addendum:"],
+    postscript_markers: &["Addendum:", "Appendix:"],
 };
 
 fn lexicon_for(partition: CategoryPartition) -> &'static PartitionLexicon {
@@ -231,6 +231,16 @@ pub fn draw_postscript_marker(tape: &mut ChoiceTape, path: &str) -> String {
     let lex = lexicon_for(tape.root_id.partition);
     let idx = tape.choose_index(ShrinkStage::Leaf, path, lex.postscript_markers.len() as u64);
     lex.postscript_markers[idx].to_owned()
+}
+
+/// Return the lowercased postscript marker inventory owned by `partition` (`Astra C5`).
+#[must_use]
+pub fn partition_postscript_markers(partition: CategoryPartition) -> BTreeSet<String> {
+    let lex = lexicon_for(partition);
+    lex.postscript_markers
+        .iter()
+        .map(|m| m.to_ascii_lowercase())
+        .collect()
 }
 
 /// Return the complete lowercased base stem inventory owned by `partition`.
@@ -342,6 +352,31 @@ impl PartitionOverlapReport {
             shared_4grams_count,
             left_4grams_total: left_4.len(),
             right_4grams_total: right_4.len(),
+        }
+    }
+
+    /// Jaccard similarity `|A ∩ B| / |A ∪ B|` over normalized content 4-grams (`0.0` when empty).
+    #[must_use]
+    pub fn shared_4gram_jaccard(&self) -> f64 {
+        let union = self
+            .left_4grams_total
+            .saturating_add(self.right_4grams_total)
+            .saturating_sub(self.shared_4grams_count);
+        if union == 0 {
+            0.0
+        } else {
+            (self.shared_4grams_count as f64) / (union as f64)
+        }
+    }
+
+    /// Containment ceiling `|A ∩ B| / min(|A|, |B|)` over normalized content 4-grams (`0.0` when empty).
+    #[must_use]
+    pub fn min_side_4gram_overlap_rate(&self) -> f64 {
+        let denom = self.left_4grams_total.min(self.right_4grams_total);
+        if denom == 0 {
+            0.0
+        } else {
+            (self.shared_4grams_count as f64) / (denom as f64)
         }
     }
 }

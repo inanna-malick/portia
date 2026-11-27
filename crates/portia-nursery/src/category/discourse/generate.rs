@@ -668,6 +668,7 @@ fn fork_right_tape(
 
 fn format_verbatim_focal_span(spec: &DiscourseWorldSpec) -> String {
     let entities = spec.referenced_entities();
+    let domain_slug = spec.focal_directive.domain.slug();
     match &spec.focal_directive.operation {
         FocalOperation::DeriveDomainFact {
             subject, operands, ..
@@ -684,11 +685,23 @@ fn format_verbatim_focal_span(spec: &DiscourseWorldSpec) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
-            format!(
-                "derive {} metric for {} given ({ops})",
-                spec.focal_directive.domain.slug(),
-                subject.surface_ident
-            )
+            match spec.root_id.partition {
+                CategoryPartition::CalibrationFit => {
+                    format!("derive {domain_slug} metric for {} given ({ops})", subject.surface_ident)
+                }
+                CategoryPartition::InternalDev => {
+                    format!(
+                        "evaluate {domain_slug} reading on {} from [{ops}]",
+                        subject.surface_ident
+                    )
+                }
+                CategoryPartition::InternalFresh => {
+                    format!(
+                        "reckon {domain_slug} tally regarding {} using {{{ops}}}",
+                        subject.surface_ident
+                    )
+                }
+            }
         }
         FocalOperation::FormatConstrainedReport { subject, facts }
         | FocalOperation::ClassifySpecimen { subject, facts, .. } => {
@@ -704,11 +717,26 @@ fn format_verbatim_focal_span(spec: &DiscourseWorldSpec) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
-            format!(
-                "derive {} metric for {} given ({fs})",
-                spec.focal_directive.domain.slug(),
-                subject.surface_ident
-            )
+            match spec.root_id.partition {
+                CategoryPartition::CalibrationFit => {
+                    format!(
+                        "compile {domain_slug} summary for {} given ({fs})",
+                        subject.surface_ident
+                    )
+                }
+                CategoryPartition::InternalDev => {
+                    format!(
+                        "tabulate {domain_slug} dossier on {} from [{fs}]",
+                        subject.surface_ident
+                    )
+                }
+                CategoryPartition::InternalFresh => {
+                    format!(
+                        "catalog {domain_slug} record regarding {} using {{{fs}}}",
+                        subject.surface_ident
+                    )
+                }
+            }
         }
     }
 }
@@ -941,6 +969,14 @@ pub(crate) fn generate_discourse_twin_from_tapes(
                 value: SemanticValue::Integer(v2),
             };
             let add_ps = left_tape.choose_bool(ShrinkStage::Leaf, "twin/leaf/comp_postscript");
+            let ps_marker = if add_ps {
+                Some(draw_postscript_marker(
+                    &mut left_tape,
+                    "twin/leaf/postscript_marker",
+                ))
+            } else {
+                None
+            };
 
             let comp_single = CompletionObligation {
                 required_blocks: 1,
@@ -1002,13 +1038,11 @@ pub(crate) fn generate_discourse_twin_from_tapes(
                     bound: ComparisonBound::Exact { target: 2 },
                 },
             }];
-            if add_ps {
+            if let Some(marker) = ps_marker {
                 right_clauses.push(ContractClause {
                     clause_id: 2,
                     essential: true,
-                    predicate: ContractPredicate::PostscriptMarker {
-                        marker: "P.S.".to_owned(),
-                    },
+                    predicate: ContractPredicate::PostscriptMarker { marker },
                 });
             }
             right.output_contract =
