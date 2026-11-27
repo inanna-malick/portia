@@ -1,0 +1,433 @@
+use super::*;
+use crate::numerics::subspace::OrthonormalSubspace;
+use crate::wire::WireVocabChannelPatchJson;
+use half::bf16;
+use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
+use safetensors_surgeon::DenseDeltaSource2D;
+use serde_json::json;
+
+fn write_tiny_qwen3_ckpt(dir: &Path, d: usize, m: usize, vocab: usize) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "_name_or_path": "Qwen/Qwen3-0.6B-Base",
+            "model_type": "qwen3",
+            "hidden_size": d,
+            "intermediate_size": m,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 4,
+            "vocab_size": vocab,
+            "tie_word_embeddings": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let enc = |v: f32, n: usize| -> Vec<u8> {
+        vec![bf16::from_f32(v); n]
+            .into_iter()
+            .flat_map(|x| x.to_bits().to_le_bytes())
+            .collect()
+    };
+    let embed = enc(0.125, vocab * d);
+    let gate = enc(0.5, m * d);
+    let up = enc(-0.5, m * d);
+    let down = enc(0.25, d * m);
+    let norm = enc(1.0, d);
+    let tensors = vec![
+        (
+            "model.embed_tokens.weight",
+            TensorView::new(Dtype::BF16, vec![vocab, d], &embed).unwrap(),
+        ),
+        (
+            "model.norm.weight",
+            TensorView::new(Dtype::BF16, vec![d], &norm).unwrap(),
+        ),
+        (
+            "model.layers.0.mlp.gate_proj.weight",
+            TensorView::new(Dtype::BF16, vec![m, d], &gate).unwrap(),
+        ),
+        (
+            "model.layers.0.mlp.up_proj.weight",
+            TensorView::new(Dtype::BF16, vec![m, d], &up).unwrap(),
+        ),
+        (
+            "model.layers.0.mlp.down_proj.weight",
+            TensorView::new(Dtype::BF16, vec![d, m], &down).unwrap(),
+        ),
+        (
+            "model.layers.1.mlp.gate_proj.weight",
+            TensorView::new(Dtype::BF16, vec![m, d], &gate).unwrap(),
+        ),
+        (
+            "model.layers.1.mlp.up_proj.weight",
+            TensorView::new(Dtype::BF16, vec![m, d], &up).unwrap(),
+        ),
+        (
+            "model.layers.1.mlp.down_proj.weight",
+            TensorView::new(Dtype::BF16, vec![d, m], &down).unwrap(),
+        ),
+    ];
+    serialize_to_file(tensors, None, &dir.join("model.safetensors")).unwrap();
+}
+
+#[test]
+fn manifest_driven_native_slot_replace_without_vocab_patches_and_strict_zero_widen_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, m, vocab) = (4usize, 6usize, 32usize);
+    let ckpt_dir = tmp.path().join("ckpt");
+    write_tiny_qwen3_ckpt(&ckpt_dir, d, m, vocab);
+
+    // 1. NativeSlotReplace manifest with `widened_slots == 0` and empty `vocab_patches`:
+    let native_json = json!({
+        "model_id": "Qwen/Qwen3-0.6B-Base",
+        "base_intermediate_size": m,
+        "widened_slots": 0,
+        "banks": {},
+        "native_slot_replacements": [{
+            "layer_index": 1,
+            "slot_indices": [2, 4],
+            "gate_rows": [-100.0, -100.0, -100.0, -100.0, 3.0, 3.0, 3.0, 3.0],
+            "up_rows": [1.5, 1.5, 1.5, 1.5, -2.0, -2.0, -2.0, -2.0],
+            "down_cols": [0.75, -0.25, 0.75, -0.25, 0.75, -0.25, 0.75, -0.25]
+        }]
+    });
+    let native_manifest_path = tmp.path().join("native_bundle.json");
+    std::fs::write(
+        &native_manifest_path,
+        serde_json::to_vec_pretty(&native_json).unwrap(),
+    )
+    .unwrap();
+
+    let out_native = tmp.path().join("out_native");
+    let rec = export_cartridge_to_safetensors_dir_with_receipt(
+        &ckpt_dir,
+        &native_manifest_path,
+        &out_native,
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            ..Default::default()
+        },
+    )
+    .expect("manifest-driven native_slot_replacements must succeed without dummy vocab_patches");
+    assert_eq!(rec.placement_kind, "native_slot_replace");
+    assert_eq!(rec.patch_receipt.tensor_byte_delta, 0);
+
+    let (_, g1) =
+        read_checkpoint_tensor_f64(&out_native, &["model.layers.1.mlp.gate_proj.weight"])
+            .unwrap();
+    let (_, d1) =
+        read_checkpoint_tensor_f64(&out_native, &["model.layers.1.mlp.down_proj.weight"])
+            .unwrap();
+    assert_eq!(&g1[2 * d..3 * d], &[-100.0; 4]);
+    assert_eq!(&g1[4 * d..5 * d], &[3.0; 4]);
+    assert_eq!(g1[0], 0.5);
+    assert_eq!(d1[2], 0.75);
+    assert_eq!(d1[4], -0.25);
+
+    // Wrong model family still fails closed when mismatch override is false:
+    let bad_fam_json = json!({
+        "model_id": "Qwen/Qwen3.5-0.8B-Base",
+        "base_intermediate_size": m,
+        "widened_slots": 0,
+        "banks": {},
+        "native_slot_replacements": native_json["native_slot_replacements"]
+    });
+    let bad_fam_path = tmp.path().join("bad_fam_native.json");
+    std::fs::write(&bad_fam_path, serde_json::to_vec(&bad_fam_json).unwrap()).unwrap();
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &ckpt_dir,
+        &bad_fam_path,
+        &tmp.path().join("out_bad_fam"),
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            ..Default::default()
+        },
+    )
+    .is_err());
+
+    // 2. ZeroWidenIdentity rejects vocab_patches and projected_dense_edits:
+    let vp_cart = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
+        base_intermediate_size: m,
+        widened_slots: 4,
+        vocab_patches: vec![WireVocabChannelPatchJson {
+            label: "tok_5".into(),
+            token_id: 5,
+            token_str: "tok5".into(),
+            donor_token_id: 1,
+            embed_row: vec![0.25; d],
+            unembed_row: None,
+        }],
+        ..Default::default()
+    };
+    let vp_path = tmp.path().join("zw_with_vp.json");
+    std::fs::write(&vp_path, vp_cart.to_json_compact().unwrap()).unwrap();
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &ckpt_dir,
+        &vp_path,
+        &tmp.path().join("out_zw_vp"),
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 4 }),
+            ..Default::default()
+        },
+    )
+    .is_err());
+
+    let clean_zw_cart = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
+        base_intermediate_size: m,
+        widened_slots: 4,
+        ..Default::default()
+    };
+    let clean_zw_path = tmp.path().join("zw_clean.json");
+    std::fs::write(&clean_zw_path, clean_zw_cart.to_json_compact().unwrap()).unwrap();
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &ckpt_dir,
+        &clean_zw_path,
+        &tmp.path().join("out_zw_proj"),
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 4 }),
+            projected_dense_edits: vec![ProjectedDenseEditSpec {
+                tensor_name: "model.layers.0.mlp.down_proj.weight".into(),
+                rows: d,
+                cols: m,
+                source: DenseDeltaSource2D::MaterializedRowMajor(vec![0.1; d * m]),
+                protected_input_subspace: OrthonormalSubspace::empty(m),
+            }],
+            ..Default::default()
+        },
+    )
+    .is_err());
+
+    let ok_zw = export_cartridge_to_safetensors_dir_with_receipt(
+        &ckpt_dir,
+        &clean_zw_path,
+        &tmp.path().join("out_zw_ok"),
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 4 }),
+            ..Default::default()
+        },
+    )
+    .expect("clean ZeroWidenIdentity manifest must succeed");
+    assert_eq!(ok_zw.placement_kind, "zero_widen_identity");
+}
+
+#[test]
+fn b2_tied_duplicate_lm_head_dense_edits_reject_onesided_and_mirror_canonical_embed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, m, vocab) = (4usize, 6usize, 151_668usize);
+    let ckpt_dir = tmp.path().join("tied_dup_ckpt");
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+    std::fs::write(
+        ckpt_dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "_name_or_path": "Qwen/Qwen3-0.6B-Base",
+            "model_type": "qwen3",
+            "hidden_size": d,
+            "intermediate_size": m,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "head_dim": 4,
+            "vocab_size": vocab,
+            "tie_word_embeddings": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let enc = |v: f32, n: usize| -> Vec<u8> {
+        vec![bf16::from_f32(v); n]
+            .into_iter()
+            .flat_map(|x| x.to_bits().to_le_bytes())
+            .collect()
+    };
+    let embed = enc(0.25, vocab * d);
+    let gate = enc(0.5, m * d);
+    let up = enc(-0.5, m * d);
+    let down = enc(0.125, d * m);
+    let norm = enc(1.0, d);
+    serialize_to_file(
+        vec![
+            (
+                "model.embed_tokens.weight",
+                TensorView::new(Dtype::BF16, vec![vocab, d], &embed).unwrap(),
+            ),
+            (
+                "lm_head.weight",
+                TensorView::new(Dtype::BF16, vec![vocab, d], &embed).unwrap(),
+            ),
+            (
+                "model.norm.weight",
+                TensorView::new(Dtype::BF16, vec![d], &norm).unwrap(),
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.weight",
+                TensorView::new(Dtype::BF16, vec![m, d], &gate).unwrap(),
+            ),
+            (
+                "model.layers.0.mlp.up_proj.weight",
+                TensorView::new(Dtype::BF16, vec![m, d], &up).unwrap(),
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                TensorView::new(Dtype::BF16, vec![d, m], &down).unwrap(),
+            ),
+        ],
+        None,
+        &ckpt_dir.join("model.safetensors"),
+    )
+    .unwrap();
+
+    let cart = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
+        base_intermediate_size: m,
+        widened_slots: 0,
+        ..Default::default()
+    };
+    let cart_path = tmp.path().join("empty_cart.json");
+    std::fs::write(&cart_path, cart.to_json_compact().unwrap()).unwrap();
+
+    // 1. One-sided `projected_dense_edits` on `lm_head.weight` MUST fail closed (`B2` witness).
+    let mut delta = vec![0.0_f32; vocab * d];
+    delta[2 * d] = 0.5;
+    let err_onesided = export_cartridge_to_safetensors_dir_with_receipt(
+        &ckpt_dir,
+        &cart_path,
+        &tmp.path().join("out_onesided_bad"),
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            projected_dense_edits: vec![ProjectedDenseEditSpec {
+                tensor_name: "lm_head.weight".into(),
+                rows: vocab,
+                cols: d,
+                source: DenseDeltaSource2D::MaterializedRowMajor(delta.clone()),
+                protected_input_subspace: OrthonormalSubspace::empty(d),
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err_onesided.to_string().contains("B2"), "{err_onesided:#}");
+
+    // 2. Canonical `model.embed_tokens.weight` dense edit mirrors onto duplicate `lm_head.weight`.
+    let out_mirrored = tmp.path().join("out_mirrored_ok");
+    export_cartridge_to_safetensors_dir_with_receipt(
+        &ckpt_dir,
+        &cart_path,
+        &out_mirrored,
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            projected_dense_edits: vec![ProjectedDenseEditSpec {
+                tensor_name: "model.embed_tokens.weight".into(),
+                rows: vocab,
+                cols: d,
+                source: DenseDeltaSource2D::MaterializedRowMajor(delta),
+                protected_input_subspace: OrthonormalSubspace::empty(d),
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("canonical embed_tokens dense edit must mirror onto duplicate lm_head");
+    verify_tied_vocab_tensors_equal(&out_mirrored).unwrap();
+    let (_, emb_after) =
+        read_checkpoint_tensor_f64(&out_mirrored, &["model.embed_tokens.weight"]).unwrap();
+    let (_, head_after) =
+        read_checkpoint_tensor_f64(&out_mirrored, &["lm_head.weight"]).unwrap();
+    assert_eq!(emb_after, head_after);
+    assert!((emb_after[2 * d] - 0.75).abs() < 1e-6);
+}
+
+#[test]
+fn b11_native_base_triplet_witness_verifies_host_and_rejects_mismatched_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, m, vocab) = (4usize, 6usize, 16usize);
+    let ckpt_dir = tmp.path().join("ckpt");
+    write_tiny_qwen3_ckpt(&ckpt_dir, d, m, vocab);
+
+    let matching_sha = compute_native_base_triplet_sha256(
+        1,
+        &[2],
+        d,
+        &[vec![0.5; d]],
+        &[vec![-0.5; d]],
+        &[vec![0.25; d]],
+    )
+    .unwrap();
+    let wrong_sha = compute_native_base_triplet_sha256(
+        1,
+        &[2],
+        d,
+        &[vec![0.5; d]],
+        &[vec![-0.5; d]],
+        &[vec![0.0; d]], // B11 witness: supplied zero base down column vs 0.25 on host!
+    )
+    .unwrap();
+    assert_ne!(matching_sha, wrong_sha);
+
+    let mk_manifest = |sha: &str| {
+        json!({
+            "model_id": "Qwen/Qwen3-0.6B-Base",
+            "base_intermediate_size": m,
+            "widened_slots": 0,
+            "banks": {},
+            "native_slot_replacements": [{
+                "layer_index": 1,
+                "slot_indices": [2],
+                "gate_rows": [0.5, 0.5, 0.5, 0.5],
+                "up_rows": [-0.5, -0.5, -0.5, -0.5],
+                "down_cols": [0.0, 0.0, 0.0, 0.0],
+                "expected_base_triplet_sha256": sha,
+            }]
+        })
+    };
+
+    let ok_manifest = tmp.path().join("b11_ok.json");
+    std::fs::write(&ok_manifest, serde_json::to_vec(&mk_manifest(&matching_sha)).unwrap())
+        .unwrap();
+    export_cartridge_to_safetensors_dir_with_receipt(
+        &ckpt_dir,
+        &ok_manifest,
+        &tmp.path().join("out_b11_ok"),
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            ..Default::default()
+        },
+    )
+    .expect("matching expected_base_triplet_sha256 must succeed");
+
+    let bad_manifest = tmp.path().join("b11_bad.json");
+    std::fs::write(&bad_manifest, serde_json::to_vec(&mk_manifest(&wrong_sha)).unwrap())
+        .unwrap();
+    let err = export_cartridge_to_safetensors_dir_with_receipt(
+        &ckpt_dir,
+        &bad_manifest,
+        &tmp.path().join("out_b11_bad"),
+        &[],
+        true,
+        &ExportSafetensorsOptions {
+            placement: Some(QwenExportPlacement::NativeSlotReplace),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("B11"), "{err:#}");
+}

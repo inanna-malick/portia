@@ -1,26 +1,32 @@
 use half::bf16;
 use portia_compiler::inkling::{
-    build_inkling_export_plan_from_skeleton, compile_exo_isa_vocab_patches_multidepth, compile_inkling_from_d1_bundle, compile_l23_geodesic_copy_head_antitilt, compile_quiet_alcoves_from_d1_bundle, compile_static_moe_router_row, compile_upstream_quiet_alcoves, d1_visit_step_to_site_and_disposition, evaluate_exo_isa_unembed_lgo_cv, extract_inkling_skeleton, probe_h_final_channel_separability, project_embed_to_modula_sphere, project_unembed_to_unit_sphere, unweighted_rms_norm, AlcoveHabitatPolicy, CorePassRegime, D1AnchorRecord, D1BundleCompileOptions, FullStackSiteDisposition, HydratedInklingSkeleton, HydratedLabStatesBundle, IsaDepthBucket, L23CopyHeadAntitiltOptions, MultiDepthVocabMetadata, QuietAlcoveObligation, RouterSlotDisposition, SparseVocabTable, StaticRouterOptions, VerifiedQuietAlcove, VocabIsaCompileOptions, INKLING_RMS_EPS, PASS_SCALE_READOUT_P3,
+    build_inkling_export_plan_from_skeleton, compile_exo_isa_vocab_patches_multidepth,
+    compile_inkling_from_d1_bundle, compile_l23_geodesic_copy_head_antitilt,
+    compile_quiet_alcoves_from_d1_bundle, compile_static_moe_router_row,
+    compile_upstream_quiet_alcoves, d1_visit_step_to_site_and_disposition,
+    evaluate_exo_isa_unembed_lgo_cv, extract_inkling_skeleton, probe_h_final_channel_separability,
+    project_embed_to_modula_sphere, project_unembed_to_unit_sphere, unweighted_rms_norm,
+    AlcoveHabitatPolicy, CorePassRegime, D1AnchorRecord, D1BundleCompileOptions,
+    FullStackSiteDisposition, HydratedInklingSkeleton, HydratedLabStatesBundle, IsaDepthBucket,
+    L23CopyHeadAntitiltOptions, MultiDepthVocabMetadata, QuietAlcoveObligation,
+    RouterSlotDisposition, SparseVocabTable, StaticRouterOptions, VerifiedQuietAlcove,
+    VocabIsaCompileOptions, INKLING_RMS_EPS, PASS_SCALE_READOUT_P3,
 };
 
-use portia_compiler::numerics::{
-    dot_f64, l2_norm, normalize_unit_vec, StateMatrix,
-};
+use portia_compiler::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 
 use portia_core::exo::{
-    D1AnchorKind, ExoAnchorKind, ExoChannel, ExoRoleEnvelope, RepoSlug, TrajectoryRole, INKLING_UNPADDED_VOCAB_SIZE, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL,
+    D1AnchorKind, ExoAnchorKind, ExoChannel, ExoRoleEnvelope, RepoSlug, TrajectoryRole,
+    INKLING_UNPADDED_VOCAB_SIZE, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL,
 };
 use portia_core::{
-    AnchorId, AnchorParent, CartridgeBank, ExoRoleStance, LayerIndex, LoopSiteCoord, TokenOffset, VisitIndex, VisitStepIndex, WireBankKey,
+    AnchorId, AnchorParent, CartridgeBank, ExoRoleStance, LayerIndex, LoopSiteCoord, TokenOffset,
+    VisitIndex, VisitStepIndex, WireBankKey,
 };
 
 use safetensors::tensor::TensorView;
-use safetensors::{
-    Dtype,
-};
-use safetensors_surgeon::{
-    quantize_mxfp8_1x32,
-};
+use safetensors::Dtype;
+use safetensors_surgeon::quantize_mxfp8_1x32;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -47,10 +53,6 @@ impl DetRng {
 
     fn randn_vec(&mut self, len: usize, scale: f64) -> Vec<f64> {
         (0..len).map(|_| self.randn() * scale).collect()
-    }
-
-    fn randn_mat(&mut self, nrows: usize, ncols: usize, scale: f64) -> StateMatrix {
-        StateMatrix::try_new("randn_mat", nrows, ncols, self.randn_vec(nrows * ncols, scale)).unwrap()
     }
 
     fn unit_vec(&mut self, len: usize) -> Vec<f64> {

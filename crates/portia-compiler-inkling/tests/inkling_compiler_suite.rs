@@ -1,4 +1,4 @@
-//! Flensed integration & property suite for `portia_compiler::inkling` (`< 1,700` LOC):
+//! Integration and property tests for `portia_compiler_inkling`:
 //! 1. `Inkling-2-Mini` model identity, `WireSiteCartridgeManifestJson`, & `v3` wire compatibility.
 //! 2. Central finite-difference Jacobians, `56`-query causal `BlockAttnRes` nullspace, fail-closed
 //!    `collect_causal_downstream_queries`, and `post_conv_calibrated` (`compute_coda_l23_readout_target`
@@ -11,31 +11,62 @@
 //! 5. Full-stack `[1,1,0]` vs `[0,0,1]` `k_div` recipe, Law-7 `MXFP8` alcoves, & HF/`TmlRaw` skeletons.
 
 use half::bf16;
-use portia_compiler_inkling::{
-    audit_router_bias_candidate, block_attn_res_forward, block_attn_res_jacobian, block_attn_res_multi_query_forward, block_attn_res_multi_query_jacobian, build_inkling_alcove_patch_plan, build_inkling_export_plan, build_inkling_export_plan_from_skeleton, build_inkling_export_plan_with_shortconv, canonical_exo_isa_tokenizer_rewrite_specs, canonicalize_skeleton_tensor_key, coda_direct_readout_forward, coda_h_final_cotangent, collect_causal_downstream_queries, compile_biorthogonal_layer_alcoves, compile_exo_isa_vocab_patches_multidepth, compile_inkling_from_d1_bundle, compile_inkling_full_stack_exo_manifest, compile_inkling_zener_diode_slot, compile_law7_l23_quartet, compile_static_moe_router_row, compute_causal_site_readout_target, compute_coda_l23_readout_target, discover_top_k_rms_outlier_coords, distill_counterfactual_siblings_at_k_div, evaluate_conformal_diode_repo_cv, extract_inkling_skeleton, first_token_divergence, merge_outlier_coords_with_empirical, probe_h_final_channel_separability, project_embed_to_modula_sphere, project_orthogonal_two_pass, project_unembed_to_unit_sphere, shannon_entropy_weighted_kl_from_logits, shannon_entropy_weighted_kl_from_probs, simulate_inkling_topk_router, simulate_surgery_against_skeleton, softcapped_gate_fn, softcapped_swiglu, softcapped_up_fn, unweighted_rms_jacobian, unweighted_rms_jvp, unweighted_rms_norm, verify_disjoint_repo_groups, verify_exo_isa_in_bounds, weighted_rms_norm, AlcoveHabitatPolicy, AlcoveRoomObligation, CodaReadoutOptions, CorePassRegime, CounterfactualSiblingPair, D1AnchorRecord, D1BundleCompileOptions, DiodeTargets, FullStackSiteDisposition, HydratedInklingSkeleton, HydratedLabStatesBundle, InklingCheckpointConfig, InklingCompilerError, InklingFullStackExoRecipe, InklingFullStackSiteObligation, InklingReaderQueryBank, IsaDepthBucket, MultiDepthVocabMetadata, ShortConvWeights, SkeletonKeyLayout, SkeletonSiteAuditSpec, SkeletonSurgerySpec, SparseVocabTable, SplitConformalThreshold, StaticRouterOptions, VerifiedQuietAlcove, VocabIsaCompileOptions, DEFAULT_CONFORMAL_ALPHA, DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, DEFAULT_SKELETON_NULLSPACE_TOL, EMPIRICAL_OUTLIER_COORDS, INKLING_GATE_SOFTCAP, INKLING_HIDDEN_SIZE, INKLING_LOGIT_SOFTCAP, INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS, INKLING_ROUTED_SCALING_FACTOR, INKLING_TOP_K_EXPERTS, INKLING_UP_SOFTCAP, L23_LAW7_QUARTET_ALCOVES, MAX_GATE1_CONFORMAL_ALPHA, MIN_STATIC_SCONV_CURSOR_GAIN, PASS_SCALE_READOUT_P3, PASS_SCALE_TELEGRAPH_P12,
-};
 use portia_arch::model_identity::{
-    canonical_family_for_model_type, compute_snapshot_compatibility_key, is_inkling2_model_type, normalize_model_identifier, resolve_model_family, INKLING_2_MINI_MODEL_ID,
-};
-use portia_numerics::{
-    dot_f64, l2_norm, normalize_unit_vec, StateMatrix,
+    canonical_family_for_model_type, compute_snapshot_compatibility_key, is_inkling2_model_type,
+    normalize_model_identifier, resolve_model_family, INKLING_2_MINI_MODEL_ID,
 };
 use portia_arch::wire::{
-    WireCartridgeManifestJson, WireSiteCartridgeManifestJson, WireSlotEntryJson, WireVocabChannelPatchJson, DEFAULT_PASS_SCALE,
+    WireCartridgeManifestJson, WireSiteCartridgeManifestJson, WireSlotEntryJson,
+    WireVocabChannelPatchJson, DEFAULT_PASS_SCALE,
+};
+use portia_compiler_inkling::{
+    audit_router_bias_candidate, block_attn_res_forward, block_attn_res_jacobian,
+    block_attn_res_multi_query_forward, block_attn_res_multi_query_jacobian,
+    build_inkling_alcove_patch_plan, build_inkling_export_plan,
+    build_inkling_export_plan_from_skeleton, build_inkling_export_plan_with_shortconv,
+    canonical_exo_isa_tokenizer_rewrite_specs, canonicalize_skeleton_tensor_key,
+    coda_direct_readout_forward, coda_h_final_cotangent, collect_causal_downstream_queries,
+    compile_biorthogonal_layer_alcoves, compile_exo_isa_vocab_patches_multidepth,
+    compile_inkling_from_d1_bundle, compile_inkling_full_stack_exo_manifest,
+    compile_inkling_zener_diode_slot, compile_law7_l23_quartet, compile_static_moe_router_row,
+    compute_causal_site_readout_target, compute_coda_l23_readout_target,
+    discover_top_k_rms_outlier_coords, distill_counterfactual_siblings_at_k_div,
+    evaluate_conformal_diode_repo_cv, extract_inkling_skeleton, first_token_divergence,
+    merge_outlier_coords_with_empirical, probe_h_final_channel_separability,
+    project_embed_to_modula_sphere, project_orthogonal_two_pass, project_unembed_to_unit_sphere,
+    shannon_entropy_weighted_kl_from_logits, shannon_entropy_weighted_kl_from_probs,
+    simulate_inkling_topk_router, simulate_surgery_against_skeleton, softcapped_gate_fn,
+    softcapped_swiglu, softcapped_up_fn, unweighted_rms_jacobian, unweighted_rms_jvp,
+    unweighted_rms_norm, verify_disjoint_repo_groups, verify_exo_isa_in_bounds, weighted_rms_norm,
+    AlcoveRoomObligation, CodaReadoutOptions, CorePassRegime, CounterfactualSiblingPair,
+    D1AnchorRecord, D1BundleCompileOptions, DiodeTargets, FullStackSiteDisposition,
+    HydratedInklingSkeleton, InklingCheckpointConfig, InklingCompilerError,
+    InklingFullStackExoRecipe, InklingFullStackSiteObligation, InklingReaderQueryBank,
+    IsaDepthBucket, MultiDepthVocabMetadata, ShortConvWeights, SkeletonKeyLayout,
+    SkeletonSiteAuditSpec, SkeletonSurgerySpec, SplitConformalThreshold, StaticRouterOptions,
+    VerifiedQuietAlcove, VocabIsaCompileOptions, DEFAULT_CONFORMAL_ALPHA,
+    DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, DEFAULT_SKELETON_NULLSPACE_TOL, EMPIRICAL_OUTLIER_COORDS,
+    INKLING_GATE_SOFTCAP, INKLING_HIDDEN_SIZE, INKLING_LOGIT_SOFTCAP,
+    INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS, INKLING_ROUTED_SCALING_FACTOR,
+    INKLING_TOP_K_EXPERTS, INKLING_UP_SOFTCAP, L23_LAW7_QUARTET_ALCOVES, MAX_GATE1_CONFORMAL_ALPHA,
+    MIN_STATIC_SCONV_CURSOR_GAIN, PASS_SCALE_READOUT_P3, PASS_SCALE_TELEGRAPH_P12,
 };
 use portia_core::exo::{
-    D1AnchorKind, ExoAnchorKind, ExoChannel, ExoRoleEnvelope, TrajectoryRole, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
+    ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
+    TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL,
+    TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
 };
 use portia_core::{
-    AnchorId, AnchorParent, CartridgeBank, ComputeDtype, ExoRoleStance, ExpertIndex, LayerIndex, LoopSiteCoord, RecurrentLoopTopology, TokenOffset, VisitIndex, WireBankKey,
+    CartridgeBank, ComputeDtype, ExoRoleStance, ExpertIndex, LayerIndex, LoopSiteCoord,
+    RecurrentLoopTopology, VisitIndex, WireBankKey,
 };
+use portia_numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use proptest::prelude::*;
 use safetensors::tensor::TensorView;
-use safetensors::{
-    Dtype, SafeTensors,
-};
+use safetensors::{Dtype, SafeTensors};
 use safetensors_surgeon::{
-    apply_checkpoint_patch, dequantize_mxfp8_1x32, encode_f8_e4m3fn, quantize_mxfp8_1x32, verify_modula_vocab_patch_norms, VocabRowPatchSpec,
+    apply_checkpoint_patch, dequantize_mxfp8_1x32, encode_f8_e4m3fn, quantize_mxfp8_1x32,
+    verify_modula_vocab_patch_norms, VocabRowPatchSpec,
 };
 use std::collections::BTreeMap;
 use std::path::Path;

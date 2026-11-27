@@ -1,0 +1,417 @@
+use super::*;
+
+fn build_obligation_solver_options(
+    spec: &CategoryV2CompileInputSpec,
+    ob: &CategorySlotObligationSpec,
+    d: usize,
+    fit_mat: &StateMatrix,
+    ob_fit_pairs: &[SiblingPairObservation],
+    base_q_protected: Option<&OrthonormalSubspace>,
+) -> Result<CategorySlotSolverOptions> {
+    let unnormalized_residual_norm = ob
+        .unnormalized_residual_norm
+        .or(spec.unnormalized_residual_norm);
+    let min_positive_gate_margin = ob
+        .min_positive_gate_margin
+        .or(spec.min_positive_gate_margin);
+    let use_midpoint_deflation = ob
+        .pair_midpoint_gate_deflation
+        .or(spec.pair_midpoint_gate_deflation)
+        .unwrap_or(false);
+
+    if !use_midpoint_deflation {
+        return Ok(CategorySlotSolverOptions {
+            unnormalized_residual_norm,
+            min_positive_gate_margin,
+            q_protected_gate: None,
+            gate_nuisance_cov_rows: Vec::new(),
+            gate_gamma_nuisance: 0.0,
+        });
+    }
+
+    let mut midpoints: Vec<Vec<f64>> = Vec::new();
+    if !ob.paired_lookalike_activations.is_empty() {
+        if ob.paired_lookalike_activations.len() != fit_mat.nrows() {
+            bail!(
+                "obligation `{}` sets `paired_lookalike_activations` len ({}) != `positive_activations` len ({})",
+                ob.obligation_id,
+                ob.paired_lookalike_activations.len(),
+                fit_mat.nrows()
+            );
+        }
+        for (r, lk_row) in ob.paired_lookalike_activations.iter().enumerate() {
+            if lk_row.len() != d {
+                bail!(
+                    "obligation `{}` `paired_lookalike_activations[{r}]` len ({}) != hidden_dim ({d})",
+                    ob.obligation_id,
+                    lk_row.len()
+                );
+            }
+            let pos_row = fit_mat.row(r);
+            midpoints.push(
+                pos_row
+                    .iter()
+                    .zip(lk_row.iter())
+                    .map(|(&a, &b)| 0.5 * (a + b))
+                    .collect(),
+            );
+        }
+    } else if !spec.twin_family_groups.is_empty() {
+        let scoped_groups: Vec<&TwinFamilyFitGroup> = if let Some(ref ob_s) = ob.stratum {
+            let matching: Vec<&TwinFamilyFitGroup> = spec
+                .twin_family_groups
+                .iter()
+                .filter(|g| &g.stratum_key == ob_s)
+                .collect();
+            if matching.len() >= 2 {
+                matching
+            } else {
+                spec.twin_family_groups.iter().collect()
+            }
+        } else {
+            spec.twin_family_groups.iter().collect()
+        };
+        for g in scoped_groups {
+            if g.target_arm_states.hidden_dim() != d || g.lookalike_arm_states.hidden_dim() != d {
+                bail!(
+                    "twin_family_group `{}` hidden_dim mismatch for obligation `{}`",
+                    g.family_id,
+                    ob.obligation_id
+                );
+            }
+            let mu_t = g.target_arm_states.mean_row();
+            let mu_l = g.lookalike_arm_states.mean_row();
+            midpoints.push(
+                mu_t.iter()
+                    .zip(mu_l.iter())
+                    .map(|(&a, &b)| 0.5 * (a + b))
+                    .collect(),
+            );
+        }
+    } else {
+        for sp in ob_fit_pairs {
+            if let (Some(ref rp), Some(ref rn)) =
+                (&sp.pre_divergence_pos_row, &sp.pre_divergence_neg_row)
+            {
+                if rp.len() == d && rn.len() == d {
+                    midpoints.push(
+                        rp.iter()
+                            .zip(rn.iter())
+                            .map(|(&a, &b)| 0.5 * (a + b))
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+
+    if midpoints.is_empty() {
+        bail!(
+            "obligation `{}` sets `pair_midpoint_gate_deflation=true`, but no twin midpoints (`paired_lookalike_activations`, `twin_family_groups`, or `sibling_pairs`) were supplied",
+            ob.obligation_id
+        );
+    }
+
+    let null_rank = ob
+        .pair_midpoint_nullspace_rank
+        .or(spec.pair_midpoint_nullspace_rank)
+        .unwrap_or(1);
+    let q_protected_gate = if null_rank > 0 {
+        let mid_mat = StateMatrix::from_rows("pair_midpoint_uncentered", &midpoints)?;
+        let mid_sub = OrthonormalSubspace::from_row_space_svd(
+            "pair_midpoint_uncentered",
+            &mid_mat,
+            1e-7,
+            null_rank.min((d / 4).max(1)),
+        )?;
+        let mut combined_rows: Vec<Vec<f64>> = Vec::new();
+        if let Some(qp) = base_q_protected {
+            for k in 0..qp.rank() {
+                combined_rows.push(qp.basis_col(k).to_vec());
+            }
+        }
+        for k in 0..mid_sub.rank() {
+            combined_rows.push(mid_sub.basis_col(k).to_vec());
+        }
+        if combined_rows.is_empty() {
+            None
+        } else {
+            let cm = StateMatrix::from_rows("q_prot_gate_merged", &combined_rows)?;
+            Some(OrthonormalSubspace::from_row_space_svd(
+                "q_prot_gate_merged",
+                &cm,
+                1e-7,
+                combined_rows.len().min(d.saturating_sub(2).max(1)),
+            )?)
+        }
+    } else {
+        None
+    };
+
+    let (gate_nuisance_cov_rows, gate_gamma_nuisance) = if midpoints.len() >= 2 {
+        let mid_mat = StateMatrix::from_rows("pair_midpoint_centered", &midpoints)?;
+        let mu = mid_mat.mean_row();
+        let centered: Vec<Vec<f64>> = midpoints
+            .iter()
+            .map(|r| r.iter().zip(mu.iter()).map(|(&v, &m)| v - m).collect())
+            .collect();
+        (centered, 20.0)
+    } else {
+        (Vec::new(), 0.0)
+    };
+
+    Ok(CategorySlotSolverOptions {
+        unnormalized_residual_norm,
+        min_positive_gate_margin,
+        q_protected_gate,
+        gate_nuisance_cov_rows,
+        gate_gamma_nuisance,
+    })
+}
+
+pub(in super::super) fn compile_obligation_records(
+    spec: &CategoryV2CompileInputSpec,
+    geom: &HydratedTopLevelGeometry,
+    sc_mats: &Option<SidecarRowMatrices>,
+    obligations: &[CategorySlotObligationSpec],
+    dom_exact_zero: bool,
+) -> Result<(Vec<CompiledObligationRecord>, bool)> {
+    let d = geom.hidden_dim;
+    let mut compiled = Vec::with_capacity(obligations.len());
+    let mut exact_zero_all = true;
+
+    for (ord, ob) in obligations.iter().enumerate() {
+        let l = ob.layer_idx;
+        let ob_pairs: Vec<SiblingPairObservation> = spec
+            .sibling_pairs
+            .iter()
+            .filter(|p| p.layer_idx.is_none_or(|pl| pl == l))
+            .cloned()
+            .collect();
+        if !spec.sibling_pairs.is_empty() && ob_pairs.is_empty() {
+            bail!(
+                "sibling_pairs supplied ({} total), but 0 match obligation `{}` at layer_idx={l}",
+                spec.sibling_pairs.len(),
+                ob.obligation_id
+            );
+        }
+        let mut seen_hp = None;
+        for sp in &ob_pairs {
+            if let Some(hp) = sp.hook_point {
+                if let Some(prev) = seen_hp {
+                    if prev != hp {
+                        bail!(
+                            "mixed sibling_pairs hook_point ({prev:?} vs {hp:?}) for obligation `{}` at layer_idx={l}",
+                            ob.obligation_id
+                        );
+                    }
+                } else {
+                    seen_hp = Some(hp);
+                }
+            }
+        }
+        let ob_fit_pairs: Vec<SiblingPairObservation> = ob_pairs
+            .iter()
+            .filter(|p| p.split == SiblingObservationSplit::CalibrationFit)
+            .cloned()
+            .collect();
+        if spec.sibling_cov_gamma > 0.0 && !ob_pairs.is_empty() && ob_fit_pairs.is_empty() {
+            let _ = fit_weighted_sibling_midpoint_covariance(&ob_pairs, d, None, 1)?;
+        }
+        let mut ob_guard_rows = geom.base_guard_rows.clone();
+        let mut ob_dev_neg_rows = if !ob.guard_negative_activations.is_empty() {
+            ob.guard_negative_activations.clone()
+        } else {
+            geom.base_guard_neg_rows.clone()
+        };
+        for sp in ob_pairs
+            .iter()
+            .filter(|p| p.split == SiblingObservationSplit::DevGuard)
+        {
+            if let Some(ref r) = sp.pre_divergence_pos_row {
+                ob_guard_rows.push(r.clone());
+            }
+            if let Some(ref rn) = sp.pre_divergence_neg_row {
+                ob_dev_neg_rows.push(rn.clone());
+            }
+        }
+        let guard_mat = (!ob_guard_rows.is_empty())
+            .then(|| StateMatrix::from_rows("guard", &ob_guard_rows))
+            .transpose()?;
+        let dev_neg_mat = (!ob_dev_neg_rows.is_empty())
+            .then(|| StateMatrix::from_rows("dev_guard_neg", &ob_dev_neg_rows))
+            .transpose()?;
+        let pre_div = if spec.use_strict_pre_divergence_cursors {
+            if !ob_pairs.is_empty() && ob_fit_pairs.is_empty() {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "compile_category_v2_bundle",
+                    reason: format!(
+                        "obligation `{}` received only DevGuard sibling_pairs (0 CalibrationFit pairs) under use_strict_pre_divergence_cursors",
+                        ob.obligation_id
+                    ),
+                }
+                .into());
+            }
+            if !ob_fit_pairs.is_empty() || ob.positive_activations.is_empty() {
+                Some(extract_strict_pre_divergence_cursors(&ob_fit_pairs, d)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let pos_r = if !ob.positive_activations.is_empty() {
+            ob.positive_activations.clone()
+        } else if let Some((ref pc, _)) = pre_div {
+            (0..pc.nrows()).map(|i| pc.row(i).to_vec()).collect()
+        } else if !geom.top_pos.is_empty() {
+            geom.top_pos.clone()
+        } else if let Some(r) = sc_mats
+            .as_ref()
+            .and_then(|m| m.get(&format!("activations.{l}")))
+        {
+            r.clone()
+        } else {
+            bail!(
+                "obligation `{}` lacks positive activations",
+                ob.obligation_id
+            );
+        };
+        let fit_mat = StateMatrix::from_rows("fit", &pos_r)?;
+        let p0_r = if !ob.pos0_activations.is_empty() {
+            ob.pos0_activations.clone()
+        } else {
+            geom.top_pos0.clone()
+        };
+        let bg_r = if !ob.background_activations.is_empty() {
+            ob.background_activations.clone()
+        } else {
+            geom.top_bg.clone()
+        };
+        let mut off_r = Vec::new();
+        let mut extra_off_r = Vec::new();
+        if spec.pos0_is_off_state {
+            off_r.extend(p0_r.iter().cloned());
+        }
+        if !ob.negative_activations.is_empty() {
+            off_r.extend(ob.negative_activations.iter().cloned());
+        } else if let Some((_, ref nc)) = pre_div {
+            off_r.extend((0..nc.nrows()).map(|i| nc.row(i).to_vec()));
+        } else if !geom.top_neg.is_empty() {
+            off_r.extend(geom.top_neg.iter().cloned());
+        }
+        off_r.extend(bg_r.iter().cloned());
+        extra_off_r.extend(bg_r);
+        if spec.pos0_is_off_state {
+            extra_off_r.extend(p0_r.iter().cloned());
+        }
+        let pos0_opt_mat = (!spec.pos0_is_off_state && !p0_r.is_empty())
+            .then(|| StateMatrix::from_rows("pos0", &p0_r))
+            .transpose()?;
+        let off_mat = (!off_r.is_empty())
+            .then(|| StateMatrix::from_rows("off", &off_r))
+            .transpose()?;
+        let extra_off_mat = (!extra_off_r.is_empty())
+            .then(|| StateMatrix::from_rows("extra_off", &extra_off_r))
+            .transpose()?;
+
+        let unscaled: Vec<f64> = if let Some(p) =
+            ob.promote_unembed.as_ref().or(spec.promote_unembed.as_ref())
+        {
+            match ob
+                .suppress_unembed
+                .as_ref()
+                .or(spec.suppress_unembed.as_ref())
+            {
+                Some(s) => p.iter().zip(s).map(|(a, b)| a - b).collect(),
+                None => p.clone(),
+            }
+        } else if !ob.target_readout_vector.is_empty() {
+            ob.target_readout_vector.clone()
+        } else {
+            spec.target_readout_vector.clone()
+        };
+        if unscaled.len() != d {
+            bail!(
+                "readout vector length ({}) != hidden_dim ({d})",
+                unscaled.len()
+            );
+        }
+        let scaled: Vec<f64> = match geom.norm_scale.as_ref() {
+            Some(sc) => unscaled.iter().zip(sc).map(|(u, s)| u * s).collect(),
+            None => unscaled,
+        };
+        let raw_dir =
+            normalize_unit_vec(&scaled).ok_or_else(|| V2CompilerError::DegenerateProjectedTarget {
+                rule: ob.obligation_id.clone(),
+                norm: 0.0,
+            })?;
+        let conditioned_dir = if spec.sibling_cov_gamma > 0.0 && !ob_fit_pairs.is_empty() {
+            condition_readout_with_sibling_cov(
+                &raw_dir,
+                &ob_fit_pairs,
+                geom.q_protected.as_ref(),
+                spec.sibling_cov_gamma,
+                spec.sibling_max_nuisance_rank,
+            )?
+            .0
+        } else {
+            raw_dir
+        };
+        let req_exact_zero = ob.require_exact_bf16_zero.unwrap_or(dom_exact_zero);
+        let write_scale = if ob.write_scale > 0.0 {
+            ob.write_scale
+        } else {
+            default_write_scale()
+        };
+        let solver_opts = build_obligation_solver_options(
+            spec,
+            ob,
+            d,
+            &fit_mat,
+            &ob_fit_pairs,
+            geom.q_protected.as_ref(),
+        )?;
+        let (slot, audit) = compile_one_category_slot_with_options(
+            &ob.obligation_id,
+            ord,
+            pos0_opt_mat.as_ref(),
+            &fit_mat,
+            off_mat.as_ref(),
+            guard_mat.as_ref(),
+            dev_neg_mat.as_ref(),
+            &conditioned_dir,
+            write_scale,
+            req_exact_zero,
+            geom.q_protected.as_ref(),
+            &solver_opts,
+        )?;
+        if !req_exact_zero || !audit.exact_zero_ok {
+            exact_zero_all = false;
+        }
+        let on_cal_mat = match pos0_opt_mat.as_ref() {
+            Some(p0) => stack_state_matrices("cal_pos0_fit", p0, &fit_mat)?,
+            None => fit_mat.clone(),
+        };
+        let mean_pos_firing = mean_deployed_bf16_firing_l2(&on_cal_mat, &slot)?;
+        compiled.push(CompiledObligationRecord {
+            obligation: ob.clone(),
+            slot,
+            conditioned_dir,
+            on_cal_mat,
+            pos0_opt_mat,
+            off_mat,
+            extra_off_mat,
+            guard_mat,
+            dev_neg_mat,
+            audit,
+            req_exact_zero,
+            write_scale,
+            solver_opts,
+            mean_pos_firing,
+        });
+    }
+
+    Ok((compiled, exact_zero_all))
+}
