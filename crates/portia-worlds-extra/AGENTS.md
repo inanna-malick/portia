@@ -8,9 +8,10 @@ This crate owns both implementations. Keep it independent of `portia-nursery`, `
 - `tape.rs`: partitioned `LatentRootId` and label-keyed `ChoiceTape` replay. Preserve draw labels, order, and fork paths.
 - `world.rs`, `lexicon.rs`: typed values, scenario bank, and disjoint `CalibrationFit`, `InternalDev`, `InternalFresh` inventories. Never fit on `InternalFresh`.
 - `morphism.rs`, `shrink.rs`: Hamming-1 twins, held-constant digests, and container-before-leaf shrinking.
-- `discourse/`: discourse frames, output contracts, world/twin generation, and the primary renderer.
-- `reduction/`: typed premise DAGs, exact algebraic certificates, world/twin generation, and the primary renderer.
-- `oracle/`: observation and verdict types plus prompt-free grading; never pass rendered prompts to the grader.
+- `discourse/`: discourse frames, output contracts, and the primary renderer. `generate/` builds worlds, paired recipes (`twins.rs`), witnesses and reference responses (`witness.rs`).
+- `reduction/`: typed premise DAGs, exact algebraic certificates, and the primary renderer. `generate/` separates algebra-specific premise builders, option construction, upstream stages and twin transformations.
+- `oracle/mod.rs`: observation and verdict types and the `CategoryGrader` contract. Never pass rendered prompts to the grader.
+- `oracle/evaluate.rs` combines discourse witness/termination checks (`discourse.rs`), committed choices (`options.rs`), conclusion parsing (`anchors.rs`), and semantic matching (`semantic.rs`).
 
 ## Rust typed holes (`src/rust_ast/`)
 
