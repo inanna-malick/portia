@@ -50,11 +50,13 @@ use portia_core::{
 };
 use portia_exo::{HfPlainBpeEncoder, PlainBpeEncoder};
 use portia_nursery::category::{
-    generate_discourse_twin_pair, generate_reduction_twin_pair, grade_continuation_after_cue,
-    CategoryDomainKind, CategoryGrader, CategoryPartition, CategoryWorldSpec, ChoiceTape,
-    ContentFailureKind, ContentVerdict, DiscourseTwinRecipe, ExpectedRoute, LatentRootId,
-    ModelObservation, ObservedRoute, ObservedStopReason, PrimaryCategoryRenderer,
-    ReductionTwinRecipe, RouteVerdict, Scoreability, StandardCategoryGrader, ToolCreditPolicy,
+    export_calibration_fit_bank, generate_discourse_twin_pair, generate_reduction_twin_pair,
+    grade_continuation_after_cue, synthesize_reference_discourse_observation,
+    synthesize_reference_reduction_observation, CategoryDomainKind, CategoryGrader,
+    CategoryPartition, CategoryScenarioBankJson, CategoryWorldSpec, ChoiceTape, ContentFailureKind,
+    ContentVerdict, DiscourseTwinRecipe, ExpectedRoute, LatentRootId, ModelObservation,
+    ObservedRoute, ObservedStopReason, PrimaryCategoryRenderer, ReductionTwinRecipe,
+    RenderedTwinPrompts, RouteVerdict, Scoreability, StandardCategoryGrader, ToolCreditPolicy,
     TwinOutcomeClass, TwinPair, TwinPairVerdict, TwinTargetSide, WorldRenderer,
     QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
 };
@@ -182,6 +184,15 @@ pub enum WsmSubcommand {
         row_a2_mux_generations: Option<PathBuf>,
         #[arg(long)]
         out_aggregate_json: PathBuf,
+    },
+    /// Export deterministic `CalibrationFit`-only rendered twin pairs + reference observations (`0` `InternalDev`/`InternalFresh` access).
+    ExportFitBank {
+        #[arg(long, default_value_t = 48)]
+        pairs: usize,
+        #[arg(long, default_value_t = 20261126)]
+        seed: u64,
+        #[arg(long)]
+        out_json: PathBuf,
     },
 }
 
@@ -2762,7 +2773,130 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             row_a2_mux_generations,
             out_aggregate_json,
         }),
+        WsmSubcommand::ExportFitBank {
+            pairs,
+            seed,
+            out_json,
+        } => run_export_fit_bank_cmd(pairs, seed, &out_json),
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsmExportedFitTwinRecord {
+    pub pair_idx: usize,
+    pub pair_id: String,
+    pub domain: CategoryDomainKind,
+    pub recipe: serde_json::Value,
+    pub stratum_key: String,
+    pub target_side: Option<TwinTargetSide>,
+    pub left_expected_route: ExpectedRoute,
+    pub right_expected_route: ExpectedRoute,
+    pub left_reference_response: String,
+    pub right_reference_response: String,
+    pub rendered: RenderedTwinPrompts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsmExportedFitBank {
+    pub bank: CategoryScenarioBankJson,
+    pub rendered_twins: Vec<WsmExportedFitTwinRecord>,
+}
+
+fn world_expected_route_and_reference(world: &CategoryWorldSpec) -> (ExpectedRoute, String) {
+    match world {
+        CategoryWorldSpec::Discourse(spec) => (
+            spec.expected_route,
+            synthesize_reference_discourse_observation(spec).response_text,
+        ),
+        CategoryWorldSpec::Reduction(spec) => (
+            spec.expected_route,
+            synthesize_reference_reduction_observation(spec).response_text,
+        ),
+    }
+}
+
+pub fn run_export_fit_bank_cmd(pairs: usize, seed: u64, out_json: &Path) -> Result<()> {
+    ensure!(pairs >= 1, "--pairs must be >= 1, got {pairs}");
+    let renderer = PrimaryCategoryRenderer;
+    let mut twins = Vec::with_capacity(pairs);
+    let mut rendered_twins = Vec::with_capacity(pairs);
+
+    for pair_idx in 0..pairs {
+        let domain = if pair_idx.is_multiple_of(2) {
+            CategoryDomainKind::Discourse
+        } else {
+            CategoryDomainKind::Reduction
+        };
+        let step = pair_idx / 2;
+        let root_id = LatentRootId::new(
+            CategoryPartition::CalibrationFit,
+            domain,
+            seed,
+            pair_idx as u64,
+        );
+        let (pair, recipe_val) = match domain {
+            CategoryDomainKind::Discourse => {
+                let recipe = DiscourseTwinRecipe::ALL[step % DiscourseTwinRecipe::ALL.len()];
+                (
+                    generate_discourse_twin_pair(root_id, recipe),
+                    serde_json::to_value(recipe)?,
+                )
+            }
+            CategoryDomainKind::Reduction => {
+                let recipe = ReductionTwinRecipe::ALL[step % ReductionTwinRecipe::ALL.len()];
+                (
+                    generate_reduction_twin_pair(root_id, recipe),
+                    serde_json::to_value(recipe)?,
+                )
+            }
+        };
+        let mut left_tape = pair.left_tape.reset_for_replay();
+        let mut right_tape = pair.right_tape.reset_for_replay();
+        let rendered = renderer
+            .render_fit_or_dev_twin(&pair, &mut left_tape, &mut right_tape)
+            .context("rendering CalibrationFit twin for export-fit-bank")?;
+        let (left_expected_route, left_reference_response) =
+            world_expected_route_and_reference(&pair.left);
+        let (right_expected_route, right_reference_response) =
+            world_expected_route_and_reference(&pair.right);
+        rendered_twins.push(WsmExportedFitTwinRecord {
+            pair_idx,
+            pair_id: pair.pair_id.clone(),
+            domain,
+            recipe: recipe_val,
+            stratum_key: pair.stratum_key.clone(),
+            target_side: pair.target_side(),
+            left_expected_route,
+            right_expected_route,
+            left_reference_response,
+            right_reference_response,
+            rendered,
+        });
+        twins.push(pair);
+    }
+
+    let bank = export_calibration_fit_bank(
+        CategoryPartition::CalibrationFit,
+        seed,
+        Vec::new(),
+        twins,
+    )
+    .context("validating CalibrationFit bank via export_calibration_fit_bank")?;
+    let payload = WsmExportedFitBank {
+        bank,
+        rendered_twins,
+    };
+    write_json_atomic_persist(out_json, &payload)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "partition": "calibration_fit",
+            "seed": seed,
+            "pairs": pairs,
+            "out_json": out_json,
+        }))?
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3091,5 +3225,35 @@ for line in sys.stdin:
         let mut real_sep = base.clone();
         real_sep[0] = -1.0;
         assert!(rows_bf16_separable(&base, &real_sep));
+    }
+
+    #[test]
+    fn export_fit_bank_emits_strict_calibration_fit_twins_and_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_json = dir.path().join("fit_bank.json");
+        let cli = TestCli::try_parse_from([
+            "test",
+            "export-fit-bank",
+            "--pairs",
+            "4",
+            "--seed",
+            "20261126",
+            "--out-json",
+            out_json.to_str().unwrap(),
+        ])
+        .unwrap();
+        execute_wsm_subcommand(cli.sub).unwrap();
+        let exported: WsmExportedFitBank =
+            serde_json::from_slice(&fs::read(&out_json).unwrap()).unwrap();
+        assert_eq!(exported.bank.partition, CategoryPartition::CalibrationFit);
+        exported.bank.validate_for_fit_export().unwrap();
+        assert_eq!(exported.bank.twins.len(), 4);
+        assert_eq!(exported.rendered_twins.len(), 4);
+        for rec in &exported.rendered_twins {
+            assert!(!rec.rendered.left.user_prompt.is_empty());
+            assert!(!rec.rendered.right.user_prompt.is_empty());
+            assert!(!rec.left_reference_response.is_empty());
+            assert!(!rec.right_reference_response.is_empty());
+        }
     }
 }
