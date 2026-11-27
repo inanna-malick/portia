@@ -716,6 +716,40 @@ pub fn validate_disjoint_fork_leases(
     validate_disjoint_sibling_leases(fork_kind, new_leases)
 }
 
+/// Validate pairwise disjointness across active sibling `(ActorNodeId, ExoForkKind, fork_batch_id, WorkspaceLease)`
+/// tuples (`B8`), exempting ONLY co-spawned `Speculative` siblings that share the same non-zero `fork_batch_id`.
+pub fn validate_disjoint_grouped_sibling_leases(
+    leases: &[(ActorNodeId, ExoForkKind, u64, WorkspaceLease)],
+) -> Result<(), SchedulerError> {
+    for (idx, (left_id, left_kind, left_batch, left_lease)) in leases.iter().enumerate() {
+        if !left_lease.has_writable_paths() {
+            continue;
+        }
+        for (right_id, right_kind, right_batch, right_lease) in leases.iter().skip(idx + 1) {
+            if !right_lease.has_writable_paths() {
+                continue;
+            }
+            let same_speculative_group = *left_kind == ExoForkKind::Speculative
+                && *right_kind == ExoForkKind::Speculative
+                && *left_batch != 0
+                && *left_batch == *right_batch;
+            if same_speculative_group {
+                continue;
+            }
+            if let Some(path) =
+                find_overlapping_owned_path(&left_lease.owned_paths, &right_lease.owned_paths)
+            {
+                return Err(SchedulerError::OverlappingOwnedPaths {
+                    left: left_id.clone(),
+                    right: right_id.clone(),
+                    path,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn format_owned_paths_summary(owned: &OwnedPathSet, read_only: bool) -> String {
     if read_only {
         return "READ_ONLY".to_string();

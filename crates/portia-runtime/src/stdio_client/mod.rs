@@ -37,16 +37,17 @@ pub use protocol::{
     CaptureRequest, CaptureValues, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
     GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
-    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
-    SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedDeflatedTurnOutcome,
+    ReplayedSnapshotOutcome, SampledTokenOutcome, SpanBatchMemberOutcome, SplicedKvSlotOutcome,
+    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 
 use crate::error::{Result, RuntimeError, WorkerLaunchError};
 use pipes::{
     apply_runtime_ld_library_path, default_worker_rpc_timeout_with_flag,
     effective_timeout_for_request, merge_legacy_capture,
-    prepare_remote_safe_deflated_siblings_request, prepare_remote_safe_turn_spec,
-    spawn_stderr_drain, spawn_stdout_line_reader,
+    prepare_remote_safe_deflated_intervention, prepare_remote_safe_deflated_siblings_request,
+    prepare_remote_safe_turn_spec, spawn_stderr_drain, spawn_stdout_line_reader,
 };
 use portia_compiler::model_identity::{
     is_executable_python_candidate, resolve_default_worker_python,
@@ -56,6 +57,7 @@ use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
 };
+use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::{
     DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
     GenerateRawTokensRequest, InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest,
@@ -541,6 +543,7 @@ impl StdioQwenWorkerClient {
                 existed,
                 reprefilled,
                 seq_len,
+                prefix_sha256,
             } => {
                 if src_kv_slot.trim() != resolved_src || dst_kv_slot.trim() != dst_trimmed {
                     return Err(WorkerFatalError::ProtocolMismatch(format!(
@@ -554,6 +557,7 @@ impl StdioQwenWorkerClient {
                     existed,
                     reprefilled,
                     seq_len,
+                    prefix_sha256,
                 })
             }
             WorkerResponse::UnknownOp { .. } => Ok(ClonedKvSlotOutcome {
@@ -562,6 +566,7 @@ impl StdioQwenWorkerClient {
                 existed: false,
                 reprefilled: false,
                 seq_len: 0,
+                prefix_sha256: None,
             }),
             WorkerResponse::Error { message } => {
                 if message.contains("worker_poisoned") {
@@ -942,11 +947,11 @@ impl WorkerTransport for StdioQwenWorkerClient {
         }
     }
 
-    fn generate_span_batch(
+    fn generate_span_batch_settled(
         &mut self,
         mut specs: Vec<ExoIsaTurnRequestSpec>,
         capture: &CaptureRequest,
-    ) -> Result<Vec<GeneratedSpanOutcome>> {
+    ) -> Result<Vec<SpanBatchMemberOutcome>> {
         if specs.is_empty() {
             return Ok(Vec::new());
         }
@@ -962,17 +967,85 @@ impl WorkerTransport for StdioQwenWorkerClient {
             }
         }
         let is_remote = self.is_remote();
+        let default_slot = self.active_kv_slot.as_deref().unwrap_or("default");
+        let slot_ids: Vec<String> = specs
+            .iter()
+            .map(|s| {
+                s.kv_slot
+                    .as_ref()
+                    .map_or_else(|| default_slot.to_string(), |k| k.as_str().trim().to_string())
+            })
+            .collect();
         for spec in &mut specs {
             prepare_remote_safe_turn_spec(spec, is_remote)?;
         }
         let req = WorkerRequest::GenerateSpanBatch { specs };
-        match self.query_stdio_worker(&req)? {
-            WorkerResponse::GeneratedSpanBatch { outputs } => Ok(outputs),
+        match self.send_raw_rpc(&req)? {
+            WorkerResponse::GeneratedSpanBatch { outputs } => {
+                if outputs.len() != slot_ids.len() {
+                    return Err(WorkerFatalError::ProtocolMismatch(format!(
+                        "GeneratedSpanBatch returned {} outputs for {} requested specs",
+                        outputs.len(),
+                        slot_ids.len()
+                    ))
+                    .into());
+                }
+                Ok(slot_ids
+                    .into_iter()
+                    .zip(outputs)
+                    .map(|(slot_id, out)| SpanBatchMemberOutcome::Committed {
+                        slot_id,
+                        output: Box::new(out),
+                    })
+                    .collect())
+            }
+            WorkerResponse::GeneratedSpanBatchPartial { outcomes } => {
+                if outcomes.len() != slot_ids.len() {
+                    return Err(WorkerFatalError::ProtocolMismatch(format!(
+                        "GeneratedSpanBatchPartial returned {} outcomes for {} requested specs",
+                        outcomes.len(),
+                        slot_ids.len()
+                    ))
+                    .into());
+                }
+                Ok(outcomes)
+            }
+            WorkerResponse::Error { message } => {
+                if message.contains("worker_poisoned") {
+                    self.mark_unhealthy_poisoned();
+                }
+                Err(WorkerFatalError::RemoteWorkerError { message }.into())
+            }
+            WorkerResponse::UnknownOp { op } => Err(WorkerFatalError::UnknownOp { op }.into()),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedSpanBatch response, got {other:?}"
             ))
             .into()),
         }
+    }
+
+    fn generate_span_batch(
+        &mut self,
+        specs: Vec<ExoIsaTurnRequestSpec>,
+        capture: &CaptureRequest,
+    ) -> Result<Vec<GeneratedSpanOutcome>> {
+        let outcomes = self.generate_span_batch_settled(specs, capture)?;
+        let mut outputs = Vec::with_capacity(outcomes.len());
+        let mut first_err: Option<String> = None;
+        for item in outcomes {
+            match item {
+                SpanBatchMemberOutcome::Committed { output, .. } => outputs.push(*output),
+                SpanBatchMemberOutcome::Failed { slot_id, error } => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("slot {slot_id:?}: {error}"));
+                    }
+                }
+            }
+        }
+        if let Some(message) = first_err {
+            return Err(WorkerFatalError::RemoteWorkerError { message }.into());
+        }
+        Ok(outputs)
     }
 
     fn generate_deflated_siblings(
@@ -1104,6 +1177,32 @@ impl WorkerTransport for StdioQwenWorkerClient {
             }),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected ReplayedFromSnapshot response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn replay_deflated_turn(
+        &mut self,
+        spans: Vec<ReplaySuffixSpan>,
+        mut intervention: ExoDeflatedTurnInterventionSpec,
+        save_post_turn_snapshot: Option<SnapshotId>,
+    ) -> Result<ReplayedDeflatedTurnOutcome> {
+        intervention
+            .validate("StdioQwenWorkerClient::replay_deflated_turn")
+            .map_err(|e| WorkerFatalError::ProtocolMismatch(e.to_string()))?;
+        prepare_remote_safe_deflated_intervention(&mut intervention, self.is_remote())?;
+        let req = WorkerRequest::ReplayDeflatedTurn {
+            spans,
+            intervention,
+            save_post_turn_snapshot,
+        };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::ReplayedDeflatedTurn { seq_len_after } => {
+                Ok(ReplayedDeflatedTurnOutcome { seq_len_after })
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected ReplayedDeflatedTurn response, got {other:?}"
             ))
             .into()),
         }

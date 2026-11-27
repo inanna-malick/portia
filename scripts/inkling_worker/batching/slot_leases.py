@@ -66,6 +66,7 @@ class SlotLeaseTable:
         self.cancelled_slot_ids: set[str] = set()
         self.cancelled_prefixes: set[str] = set()
         self.tombstoned_prefixes: dict[str, PrefixTombstone] = {}
+        self.tombstoned_slots: dict[str, int] = {}
         self.deferred_drop_slot_ids: set[str] = set()
 
         self.lab_active: bool = False
@@ -85,14 +86,14 @@ class SlotLeaseTable:
         for pfx, tomb in self.tombstoned_prefixes.items():
             prefix_rules[pfx] = bool(prefix_rules.get(pfx, False) or tomb.include_default)
         self._cancel_snapshot = (
-            frozenset(self.cancelled_slot_ids),
+            frozenset(self.cancelled_slot_ids | set(self.tombstoned_slots.keys())),
             tuple(prefix_rules.items()),
         )
         self._admissible_decode_hint = self.has_admissible_decode_locked()
 
     def is_slot_blocked_locked(self, slot_id: str) -> bool:
         """Return True if `slot_id` is cancelled or covered by an active prefix tombstone (`self.cond` held)."""
-        if slot_id in self.cancelled_slot_ids:
+        if slot_id in self.cancelled_slot_ids or slot_id in self.tombstoned_slots:
             return True
         for pfx, tomb in self.tombstoned_prefixes.items():
             if tomb.matches(slot_id):
@@ -227,6 +228,72 @@ class SlotLeaseTable:
                     and slot_matches_prefix(sid, prefix, include_default=include_default)
                 ):
                     self.cancelled_slot_ids.discard(sid)
+        self.refresh_snapshots_locked()
+        self.cond.notify_all()
+
+    def begin_exact_slots_tombstone_locked(
+        self,
+        slot_ids: list[str] | set[str],
+        *,
+        timeout_s: float,
+    ) -> tuple[set[str], set[str]]:
+        """Block and cancel an exact set of `slot_ids` (`0` prefix matching, `B6`)."""
+        targets = {s.strip() for s in slot_ids if s and s.strip()}
+        if not targets:
+            return set(), set()
+        for sid in targets:
+            self.tombstoned_slots[sid] = self.tombstoned_slots.get(sid, 0) + 1
+
+        aborted: set[str] = set()
+        kept: list[Any] = []
+        while self.pending_spans:
+            q_item = self.pending_spans.popleft()
+            if q_item.slot_id in targets:
+                if not q_item.future.done():
+                    q_item.future.set_exception(RuntimeError(f"Cancelled kv_slot {q_item.slot_id}"))
+                aborted.add(q_item.slot_id)
+            else:
+                kept.append(q_item)
+        self.pending_spans.extend(kept)
+
+        matching_active = targets & self.active_slot_ids
+        if matching_active:
+            self.cancelled_slot_ids.update(matching_active)
+            aborted.update(matching_active)
+
+        self.refresh_snapshots_locked()
+        self.cond.notify_all()
+
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while (targets & self.active_slot_ids) and not self.stop_scheduler:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            self.cond.wait(timeout=min(0.05, rem))
+
+        stuck_active = targets & self.active_slot_ids
+        if stuck_active:
+            self.deferred_drop_slot_ids.update(stuck_active)
+            self.cancelled_slot_ids.update(stuck_active)
+            self.refresh_snapshots_locked()
+        return aborted, stuck_active
+
+    def finish_exact_slots_tombstone_locked(self, slot_ids: list[str] | set[str]) -> None:
+        """Release exact-slot tombstone holds after request cancellation completes (`self.cond` held)."""
+        targets = {s.strip() for s in slot_ids if s and s.strip()}
+        for sid in targets:
+            rc = self.tombstoned_slots.get(sid, 0) - 1
+            if rc <= 0:
+                self.tombstoned_slots.pop(sid, None)
+            else:
+                self.tombstoned_slots[sid] = rc
+            if (
+                sid not in self.tombstoned_slots
+                and sid not in self.deferred_drop_slot_ids
+                and sid not in self.active_slot_ids
+                and not any(tomb.matches(sid) for tomb in self.tombstoned_prefixes.values())
+            ):
+                self.cancelled_slot_ids.discard(sid)
         self.refresh_snapshots_locked()
         self.cond.notify_all()
 

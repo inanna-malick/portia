@@ -400,6 +400,14 @@ def capture_visit48_safetensors(
         if slot is not None and slot.cache is not None and slot.session_token_ids:
             if active_sb is not slot_bank:
                 raise ValueError("explicit suffix spans require the same overlay as their warm KV prefix")
+            if hasattr(engine, "_overlay_identity_for_bank"):
+                expected_ov = engine._overlay_identity_for_bank(active_sb)
+                cached_ov = getattr(slot, "compiled_overlay_sha", None)
+                if cached_ov != expected_ov:
+                    raise ValueError(
+                        f"warm KV prefix on slot {kv_slot!r} has compiled_overlay_sha={cached_ov!r}, "
+                        f"which does not match requested diagnostic overlay {expected_ov!r} (mixed or rebound arm)"
+                    )
             if slot.is_paged_to_cpu:
                 work_cache = copy.deepcopy(slot.cache)
                 move_cache_to_device(work_cache, engine.device)
@@ -1043,7 +1051,16 @@ def run_patchscopes_three_passes(
 
         src_ids = tokenize_tml_v0_wire_text(raw_src_text, engine.plain_codec)
     elif kv_slot is not None and kv_slot in engine._kv_slots and engine._kv_slots[kv_slot].session_token_ids:
-        src_ids = list(engine._kv_slots[kv_slot].session_token_ids)
+        slot_ref = engine._kv_slots[kv_slot]
+        if hasattr(engine, "_overlay_identity_for_bank"):
+            expected_ov = engine._overlay_identity_for_bank(active_sb)
+            cached_ov = getattr(slot_ref, "compiled_overlay_sha", None)
+            if cached_ov is not None and cached_ov != expected_ov:
+                raise ValueError(
+                    f"warm slot {kv_slot!r} has compiled_overlay_sha={cached_ov!r}, "
+                    f"which does not match requested Patchscopes overlay {expected_ov!r}"
+                )
+        src_ids = list(slot_ref.session_token_ids)
     else:
         raise ValueError(
             "probe_patchscopes_passes requires source_token_ids, source_wire_text/prompt_wire, or a non-empty kv_slot"

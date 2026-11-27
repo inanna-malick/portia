@@ -272,6 +272,7 @@ fn apply_turn_thinking_lens(
         }
     }
     rec.post_turn_snapshot = None;
+    rec.deflated_intervention = None;
     Ok(())
 }
 

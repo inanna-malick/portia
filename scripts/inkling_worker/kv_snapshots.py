@@ -331,6 +331,7 @@ class TurnBoundarySnapshot:
     session_token_ids: tuple[int, ...] = ()
     session_token_banks: tuple[str, ...] = ()
     role_bank: str = "Base"
+    compiled_overlay_sha: str | None = None
     visit41_turn_history: tuple[torch.Tensor, ...] = ()
     origin_device: str = "cpu"
     omit_kv: bool = True
@@ -512,6 +513,12 @@ class TurnBoundarySnapshotStore:
             return False
         if hasattr(cache_state, "role_bank") and str(cache_state.role_bank) != str(snap.role_bank):
             return False
+        if (
+            hasattr(cache_state, "compiled_overlay_sha")
+            and snap.compiled_overlay_sha is not None
+            and getattr(cache_state, "compiled_overlay_sha", None) != snap.compiled_overlay_sha
+        ):
+            return False
         if hasattr(cache_state, "session_token_ids") and snap.session_token_ids:
             live_ids = getattr(cache_state, "session_token_ids", ())
             if len(live_ids) < snap.seq_len:
@@ -569,6 +576,7 @@ class TurnBoundarySnapshotStore:
         if not session_token_banks and hasattr(cache_state, "session_token_banks"):
             session_token_banks = tuple(cache_state.session_token_banks)
         saved_role = str(getattr(cache_state, "role_bank", BASE_BANK))
+        saved_overlay_sha = getattr(cache_state, "compiled_overlay_sha", None)
         saved_v41_hist = tuple(
             v_cpu
             for v in getattr(cache_state, "visit41_turn_history", ())
@@ -589,6 +597,7 @@ class TurnBoundarySnapshotStore:
                 session_token_ids=tuple(int(t) for t in session_token_ids),
                 session_token_banks=tuple(str(b) for b in session_token_banks),
                 role_bank=saved_role,
+                compiled_overlay_sha=None,
                 visit41_turn_history=saved_v41_hist,
                 origin_device=str(origin_dev),
                 omit_kv=bool(omit_kv),
@@ -646,6 +655,7 @@ class TurnBoundarySnapshotStore:
             session_token_ids=tuple(int(t) for t in session_token_ids),
             session_token_banks=tuple(str(b) for b in session_token_banks),
             role_bank=saved_role,
+            compiled_overlay_sha=saved_overlay_sha if seq_len > 0 else None,
             visit41_turn_history=saved_v41_hist,
             origin_device=str(origin_dev),
             omit_kv=bool(omit_kv),
@@ -754,6 +764,8 @@ class TurnBoundarySnapshotStore:
                     cache_state.session_token_banks = list(snap.session_token_banks)
                 if hasattr(cache_state, "role_bank"):
                     cache_state.role_bank = str(snap.role_bank)
+                if hasattr(cache_state, "compiled_overlay_sha"):
+                    cache_state.compiled_overlay_sha = None
                 if hasattr(cache_state, "visit41_turn_history"):
                     cache_state.visit41_turn_history = [
                         v.detach().clone() for v in snap.visit41_turn_history
@@ -848,6 +860,8 @@ class TurnBoundarySnapshotStore:
                 cache_state.session_token_banks = list(snap.session_token_banks)
             if hasattr(cache_state, "role_bank"):
                 cache_state.role_bank = str(snap.role_bank)
+            if hasattr(cache_state, "compiled_overlay_sha"):
+                cache_state.compiled_overlay_sha = snap.compiled_overlay_sha
             if hasattr(cache_state, "visit41_turn_history"):
                 cache_state.visit41_turn_history = [
                     v.detach().clone() for v in snap.visit41_turn_history

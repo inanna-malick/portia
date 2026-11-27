@@ -317,6 +317,7 @@ fn reconstruct_span_reply_from_wire(
         visit41_anchor_id: None,
         states_blob_sha256: None,
         opcode_logits_13: std::collections::BTreeMap::new(),
+        ..ExoIsaTurnOutput::default()
     })
 }
 

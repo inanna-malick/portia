@@ -143,6 +143,7 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
         existed: true,
         reprefilled: false,
         seq_len: 0,
+        prefix_sha256: None,
     };
     let clone_resp_json = serde_json::to_value(&clone_resp).expect("ser clone resp");
     assert_eq!(
@@ -1165,6 +1166,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
         basis_safetensors_out: Some(tmp.path().join("host_local_out.safetensors")),
         emit_basis_blob: false,
         seed_base: Some(777),
+        ..ExoDeflatedSiblingsRequest::default()
     };
 
     let wire_outer_slot = WorkerRequest::GenerateDeflatedSiblings {
@@ -1211,6 +1213,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
                 visit41_anchor_id: Some(0),
                 states_blob_sha256: None,
                 opcode_logits_13: std::collections::BTreeMap::new(),
+                ..ExoIsaTurnOutput::default()
             },
             ExoIsaTurnOutput {
                 channel: ExoChannel::Rg,
@@ -1229,6 +1232,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
                 visit41_anchor_id: Some(1),
                 states_blob_sha256: None,
                 opcode_logits_13: std::collections::BTreeMap::new(),
+                ..ExoIsaTurnOutput::default()
             },
         ],
         stem_token_counts: vec![16, 16],
@@ -1238,6 +1242,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
         basis_safetensors_path: None,
         basis_vectors: Vec::new(),
         basis_blob_sha256: None,
+        ..ExoDeflatedSiblingsReply::default()
     };
     let resp_json = serde_json::to_string(&WorkerResponse::GeneratedDeflatedSiblings {
         reply: portia_core::DeflatedSiblingsWireReply::Inkling(valid_reply.clone()),
@@ -1772,6 +1777,7 @@ mod http_cas_and_resilience_suite {
                                 visit41_anchor_id: None,
                                 states_blob_sha256: emit_states.then(|| st_sha.clone()),
                                 opcode_logits_13: std::collections::BTreeMap::new(),
+                                ..ExoIsaTurnOutput::default()
                             };
                             serde_json::to_value(WorkerResponse::GeneratedSpan { output: out })
                                 .expect("ser")
@@ -1799,6 +1805,7 @@ mod http_cas_and_resilience_suite {
                                 visit41_anchor_id: Some(0),
                                 states_blob_sha256: None,
                                 opcode_logits_13: std::collections::BTreeMap::new(),
+                                ..ExoIsaTurnOutput::default()
                             };
                             let rep = ExoDeflatedSiblingsReply {
                                 siblings: vec![sib],
@@ -1809,6 +1816,7 @@ mod http_cas_and_resilience_suite {
                                 basis_safetensors_path: None,
                                 basis_vectors: Vec::new(),
                                 basis_blob_sha256: Some(bs_sha.clone()),
+                                ..ExoDeflatedSiblingsReply::default()
                             };
                             serde_json::to_value(WorkerResponse::GeneratedDeflatedSiblings {
                                 reply: portia_core::DeflatedSiblingsWireReply::Inkling(rep),
@@ -1941,6 +1949,7 @@ mod http_cas_and_resilience_suite {
                 basis_safetensors_out: Some(basis_dest.clone()),
                 emit_basis_blob: false,
                 seed_base: Some(42),
+                ..ExoDeflatedSiblingsRequest::default()
             })
             .expect("fresh client generate_deflated_siblings");
         assert_eq!(head_count.load(Ordering::SeqCst), 2);
@@ -2195,6 +2204,29 @@ mod http_cas_and_resilience_suite {
                     let Ok(Some(req)) = read_one_http_request(&mut stream).await else {
                         return;
                     };
+                    if req.path == "/cancel-slots" {
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(&req.body).expect("cancel-slots json");
+                        let slots: Vec<String> = parsed["slot_ids"]
+                            .as_array()
+                            .expect("slot_ids array")
+                            .iter()
+                            .map(|v| v.as_str().expect("slot str").to_string())
+                            .collect();
+                        c_paths
+                            .lock()
+                            .unwrap()
+                            .push(format!("/cancel-slots:{}", slots.join(",")));
+                        write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            br#"{"status":"ok","cancelled":true}"#,
+                        )
+                        .await;
+                        return;
+                    }
                     if req.path.starts_with("/cancel/") {
                         c_paths.lock().unwrap().push(req.path.clone());
                         write_http_response(
@@ -2234,7 +2266,7 @@ mod http_cas_and_resilience_suite {
         )
         .expect("http client");
 
-        // 1. Explicit `CancellationToken` aborts stalled RPC and fires `POST /cancel/slot_cancel_a` in < 200ms!
+        // 1. Explicit `CancellationToken` aborts stalled RPC and fires `POST /cancel-slots` in < 200ms!
         let mut slot_a = ConfiguredWorkerClient::Http(base.fork_kv_slot("slot_cancel_a"));
         let tok = CancellationToken::new();
         slot_a.set_cancellation_token(tok.clone());
@@ -2263,10 +2295,10 @@ mod http_cas_and_resilience_suite {
         assert!(cancel_paths
             .lock()
             .unwrap()
-            .contains(&"/cancel/slot_cancel_a".to_string()));
+            .contains(&"/cancel-slots:slot_cancel_a".to_string()));
         slot_a.set_cancellation_token(CancellationToken::new());
 
-        // 2. `episode_deadline` clamps RPC timeout and fires `POST /cancel/slot_deadline_b` in < 200ms!
+        // 2. `episode_deadline` clamps RPC timeout and fires `POST /cancel-slots` in < 200ms!
         let mut slot_b = ConfiguredWorkerClient::Http(base.fork_kv_slot("slot_deadline_b"));
         let budget = Duration::from_millis(45);
         slot_b.set_episode_deadline(Some(Instant::now() + budget));
@@ -2289,8 +2321,15 @@ mod http_cas_and_resilience_suite {
         assert!(cancel_paths
             .lock()
             .unwrap()
-            .contains(&"/cancel/slot_deadline_b".to_string()));
+            .contains(&"/cancel-slots:slot_deadline_b".to_string()));
         slot_b.set_episode_deadline(None);
+
+        // 3. Episode-teardown prefix cancel continues to route to `POST /cancel/{prefix}`:
+        slot_b.cancel_slot_or_prefix("ep_prefix_");
+        assert!(cancel_paths
+            .lock()
+            .unwrap()
+            .contains(&"/cancel/ep_prefix_".to_string()));
 
         rt.shutdown_background();
     }
@@ -3033,4 +3072,341 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
         "spoofed clone echo must never transfer dst_slot ownership: {dropped_lines:?}"
     );
     drop(anchor);
+}
+
+#[test]
+fn http_batch_partial_outcomes_exact_slot_cancel_404_non_retry_and_anchor_rebase() {
+    use portia_core::exo::{ExoAnchorKind, ExoChannel, ExoIsaBranchSpec, KvSlotId};
+    use portia_core::relay::protocol::inkling_exo_isa::{
+        ExoIsaTurnOutput, ExoIsaTurnRequestSpec, ExoWireAttnSpanRow, ExoWireExpertFireRow,
+    };
+    use portia_core::relay::GrammarCartridgeSpec;
+    use portia_runtime::stdio_client::SpanBatchMemberOutcome;
+    use portia_runtime::HttpInklingWorkerClient;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+    use tokio::net::TcpListener as TokioTcpListener;
+
+    fn build_two_row_states_slab() -> Vec<u8> {
+        let k_rows = 2usize;
+        let n_sites = 2usize;
+        let d_model = 4usize;
+        let elems = k_rows * n_sites * d_model;
+        let z_bytes: Vec<u8> = (0..elems).flat_map(|i| (i as u16).to_le_bytes()).collect();
+        let h_bytes: Vec<u8> = (0..elems)
+            .flat_map(|i| ((i + 100) as u16).to_le_bytes())
+            .collect();
+        let sv_bytes: Vec<u8> = [5i16, 41i16]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let z_end = z_bytes.len();
+        let h_end = z_end + h_bytes.len();
+        let sv_end = h_end + sv_bytes.len();
+        let hdr = serde_json::json!({
+            "mlp_in": {"dtype": "BF16", "shape": [k_rows, n_sites, d_model], "data_offsets": [0, z_end]},
+            "resid_post": {"dtype": "BF16", "shape": [k_rows, n_sites, d_model], "data_offsets": [z_end, h_end]},
+            "site_visits": {"dtype": "I16", "shape": [n_sites], "data_offsets": [h_end, sv_end]},
+        })
+        .to_string();
+        let pad = (8 - (hdr.len() % 8)) % 8;
+        let mut out = Vec::with_capacity(8 + hdr.len() + pad + sv_end);
+        out.extend_from_slice(&((hdr.len() + pad) as u64).to_le_bytes());
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend(std::iter::repeat_n(b' ', pad));
+        out.extend_from_slice(&z_bytes);
+        out.extend_from_slice(&h_bytes);
+        out.extend_from_slice(&sv_bytes);
+        out
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slab = build_two_row_states_slab();
+    let slab_sha = hex::encode(Sha256::digest(&slab));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let listener = rt
+        .block_on(TokioTcpListener::bind("127.0.0.1:0"))
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let cancel_slots_seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let prefix_cancels_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let v1_rpc_hits = Arc::new(AtomicUsize::new(0));
+
+    let cancel_slots_srv = Arc::clone(&cancel_slots_seen);
+    let prefix_cancels_srv = Arc::clone(&prefix_cancels_seen);
+    let v1_hits_srv = Arc::clone(&v1_rpc_hits);
+    let slab_srv = slab.clone();
+    let slab_sha_srv = slab_sha.clone();
+
+    rt.spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cs = Arc::clone(&cancel_slots_srv);
+            let pc = Arc::clone(&prefix_cancels_srv);
+            let v1h = Arc::clone(&v1_hits_srv);
+            let slab_bytes = slab_srv.clone();
+            let s_sha = slab_sha_srv.clone();
+
+            tokio::spawn(async move {
+                let mut reader = TokioBufReader::new(&mut stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let mut cl = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            cl = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; cl];
+                if cl > 0 {
+                    let _ = reader.read_exact(&mut body).await;
+                }
+
+                let respond = |code: u16, reason: &str, payload: Vec<u8>| {
+                    let hdr = format!(
+                        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let mut out = hdr.into_bytes();
+                    out.extend_from_slice(&payload);
+                    out
+                };
+
+                if path == format!("/blobs/{s_sha}") {
+                    let out = respond(200, "OK", slab_bytes);
+                    let _ = stream.write_all(&out).await;
+                    return;
+                }
+                if path == "/cancel-slots" {
+                    let val: serde_json::Value = serde_json::from_slice(&body).expect("json");
+                    let slots: Vec<String> = val["slot_ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_string())
+                        .collect();
+                    cs.lock().unwrap().push(slots);
+                    let out = respond(200, "OK", br#"{"status":"ok"}"#.to_vec());
+                    let _ = stream.write_all(&out).await;
+                    return;
+                }
+                if let Some(pfx) = path.strip_prefix("/cancel/") {
+                    pc.lock().unwrap().push(pfx.to_string());
+                    let out = respond(200, "OK", br#"{"status":"ok"}"#.to_vec());
+                    let _ = stream.write_all(&out).await;
+                    return;
+                }
+                if path == "/v1/rpc" {
+                    v1h.fetch_add(1, Ordering::SeqCst);
+                    let out = respond(
+                        200,
+                        "OK",
+                        br#"{"status":"error","message":"unexpected fallback hit"}"#.to_vec(),
+                    );
+                    let _ = stream.write_all(&out).await;
+                    return;
+                }
+
+                let val: serde_json::Value = serde_json::from_slice(&body).expect("rpc json");
+                if val["op"].as_str().unwrap_or("") == "generate_span_batch" {
+                    let specs = val["specs"].as_array().unwrap();
+                    if specs
+                        .iter()
+                        .any(|s| s["kv_slot"].as_str() == Some("hang_slot_a"))
+                    {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        return;
+                    }
+                    if specs
+                        .iter()
+                        .any(|s| s["kv_slot"].as_str() == Some("missing_blob_404"))
+                    {
+                        let out = respond(
+                            404,
+                            "Not Found",
+                            br#"{"status":"error","message":"Blob not found for missing_blob_404"}"#.to_vec(),
+                        );
+                        let _ = stream.write_all(&out).await;
+                        return;
+                    }
+                    let mut anchor_ids_by_kind = BTreeMap::new();
+                    anchor_ids_by_kind.insert(ExoAnchorKind::TurnOpenThink, 500);
+                    anchor_ids_by_kind.insert(ExoAnchorKind::CotEndHandoff, 501);
+                    let committed_out = ExoIsaTurnOutput {
+                        channel: ExoChannel::Read,
+                        raw_payload: r#"{"path":"a.py"}"#.to_string(),
+                        seq_len_after: 18,
+                        visit41_anchor_id: Some(500),
+                        visit41_valid: Some(true),
+                        captured_anchor_kinds: vec![
+                            ExoAnchorKind::TurnOpenThink,
+                            ExoAnchorKind::CotEndHandoff,
+                        ],
+                        anchor_ids_by_kind,
+                        top8_expert_fires: vec![ExoWireExpertFireRow {
+                            anchor_id: 501,
+                            anchor_kind: ExoAnchorKind::CotEndHandoff,
+                            visit_idx: 41,
+                            layer: 17,
+                            top8_ids: [0, 1, 2, 3, 4, 5, 6, 7],
+                            top8_weights: [0.5, 0.2, 0.1, 0.05, 0.05, 0.04, 0.03, 0.03],
+                        }],
+                        attn_spans: vec![ExoWireAttnSpanRow {
+                            anchor_id: 501,
+                            anchor_kind: ExoAnchorKind::CotEndHandoff,
+                            visit_idx: 47,
+                            head_id: 3,
+                            span_kind: "goal_clause_0".to_string(),
+                            attn_mass: 0.75,
+                        }],
+                        states_blob_sha256: Some(s_sha.clone()),
+                        ..ExoIsaTurnOutput::default()
+                    };
+                    let resp = WorkerResponse::GeneratedSpanBatchPartial {
+                        outcomes: vec![
+                            SpanBatchMemberOutcome::Committed {
+                                slot_id: "ep1_child_0".to_string(),
+                                output: Box::new(committed_out),
+                            },
+                            SpanBatchMemberOutcome::Failed {
+                                slot_id: "ep1_child_1".to_string(),
+                                error: "simulated grammar failure on child_1".to_string(),
+                            },
+                        ],
+                    };
+                    let out = respond(200, "OK", serde_json::to_vec(&resp).unwrap());
+                    let _ = stream.write_all(&out).await;
+                }
+            });
+        }
+    });
+
+    let mut client = HttpInklingWorkerClient::new_unhandshaken(
+        &format!("http://{addr}"),
+        MountedCartridgeState::UnpatchedBaseTrunk,
+        BTreeMap::new(),
+        portia_runtime::RuntimeProvenance::default(),
+    )
+    .expect("http client");
+
+    let mk_spec = |slot: &str, states_out: Option<std::path::PathBuf>| ExoIsaTurnRequestSpec {
+        kv_slot: Some(KvSlotId::new(slot)),
+        branches: vec![ExoIsaBranchSpec {
+            channel: ExoChannel::Read,
+            plan_gear_shift: None,
+            payload_bank: CartridgeBank::Base,
+            payload_grammar: GrammarCartridgeSpec::Unconstrained,
+            max_payload_tokens: 16,
+            prefill_hud_text: None,
+        }],
+        capture_anchor_kinds: vec![
+            ExoAnchorKind::TurnOpenThink,
+            ExoAnchorKind::CotMidRealization,
+            ExoAnchorKind::CotEndHandoff,
+        ],
+        states_safetensors_out: states_out,
+        ..ExoIsaTurnRequestSpec::default()
+    };
+
+    // 1. Pre-populate 2 rows (`0..2`) in `states.safetensors`, then run partial batch where lane 0
+    //    commits 2 captured anchors (`500, 501 -> rebased to 2, 3`) and lane 1 fails:
+    let states_path = tmp.path().join("states.safetensors");
+    std::fs::write(&states_path, &slab).expect("seed 2 rows");
+    let settled = client
+        .generate_span_batch_settled(
+            vec![
+                mk_spec("ep1_child_0", Some(states_path.clone())),
+                mk_spec("ep1_child_1", None),
+            ],
+            &CaptureRequest::none(),
+        )
+        .expect("settled partial batch");
+    assert_eq!(settled.len(), 2);
+    match &settled[0] {
+        SpanBatchMemberOutcome::Committed { slot_id, output } => {
+            assert_eq!(slot_id, "ep1_child_0");
+            assert_eq!(output.visit41_anchor_id, Some(2));
+            assert_eq!(
+                output.anchor_ids_by_kind.get(&ExoAnchorKind::TurnOpenThink),
+                Some(&2)
+            );
+            assert_eq!(
+                output.anchor_ids_by_kind.get(&ExoAnchorKind::CotEndHandoff),
+                Some(&3)
+            );
+            assert_eq!(output.top8_expert_fires[0].anchor_id, 3);
+            assert_eq!(output.attn_spans[0].anchor_id, 3);
+        }
+        other => panic!("expected Committed on lane 0, got {other:?}"),
+    }
+    match &settled[1] {
+        SpanBatchMemberOutcome::Failed { slot_id, error } => {
+            assert_eq!(slot_id, "ep1_child_1");
+            assert!(error.contains("child_1"), "got {error}");
+        }
+        other => panic!("expected Failed on lane 1, got {other:?}"),
+    }
+
+    // 2. Daemon JSON 404 (`BlobNotFoundError`) MUST NOT trigger duplicate dispatch to `/v1/rpc`:
+    let err_404 = client
+        .generate_span_batch_settled(
+            vec![mk_spec("missing_blob_404", None)],
+            &CaptureRequest::none(),
+        )
+        .expect_err("404 blob error must fail");
+    assert!(err_404.to_string().contains("Blob not found"));
+    assert_eq!(
+        v1_rpc_hits.load(Ordering::SeqCst),
+        0,
+        "daemon JSON 404 error must NOT retry fallback /v1/rpc"
+    );
+
+    // 3. Batch RPC timeout MUST fire `POST /cancel-slots` with exact member `slot_ids` (`0` prefix synthesis!):
+    client.set_rpc_timeout(Duration::from_millis(80));
+    let _ = client.generate_span_batch_settled(
+        vec![
+            mk_spec("hang_slot_a", None),
+            mk_spec("hang_slot_b", None),
+        ],
+        &CaptureRequest::none(),
+    );
+    assert!(
+        prefix_cancels_seen.lock().unwrap().is_empty(),
+        "request timeout must NOT fire prefix /cancel/*: {:?}",
+        prefix_cancels_seen.lock().unwrap()
+    );
+    let exact_batches = cancel_slots_seen.lock().unwrap().clone();
+    assert!(
+        exact_batches
+            .iter()
+            .any(|b| b == &vec!["hang_slot_a".to_string(), "hang_slot_b".to_string()]),
+        "expected exact /cancel-slots [hang_slot_a, hang_slot_b], got {exact_batches:?}"
+    );
 }

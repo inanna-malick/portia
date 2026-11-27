@@ -36,6 +36,9 @@ use portia_core::provenance::{
     CheckpointCompatibilityKey, ComputeDtype, MeasuredWorkerHello, QueryLayout,
     RmsNormWeightConvention,
 };
+use portia_core::relay::protocol::inkling_exo_isa::{
+    compute_lane_basis_sha256, ExoDeflatedTurnInterventionSpec, InklingDiscoveryArm,
+};
 use portia_core::relay::protocol::{
     Bf16LayerForwardInspection, DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest,
     GenerateRawTokensReply, GenerateRawTokensRequest, InspectBf16ForwardReply,
@@ -49,6 +52,7 @@ use portia_core::{
     CartridgeBank, ExoRoleStance, ExoSpliceRegime, LotlNormalizedWireChunk, Mode,
     NonBaseCartridgeBank, PenOwner, WireBankKey,
 };
+use portia_runtime::stdio_client::SpanBatchMemberOutcome;
 use portia_runtime::{WorkerRequest, WorkerResponse};
 use proptest::prelude::*;
 use proptest::strategy::BoxedStrategy;
@@ -974,6 +978,8 @@ class ReqGenerateDeflatedSiblings(StrictBase):
     basis_safetensors_out: StrictStr | None = None
     emit_basis_blob: StrictBool = False
     seed_base: StrictInt | None = None
+    target_kv_slots: list[StrictStr] = Field(default_factory=list)
+    baseline_turn_spans: list[ReplaySuffixSpanModel] = Field(default_factory=list)
 
     def to_wire(self) -> dict[str, Any]:
         if not (1 <= self.k_siblings <= step_batcher.MAX_DEFLATED_SIBLINGS):
@@ -1008,8 +1014,9 @@ class ReqGenerateDeflatedSiblings(StrictBase):
         assert self.base_turn is not None
         if not (1 <= self.stem_tokens <= step_batcher.MAX_DEFLATED_SIBLING_STEM_TOKENS):
             raise ValueError(f"stem_tokens {self.stem_tokens} out of range")
-        if not math.isfinite(g) or g <= 0.0:
-            raise ValueError(f"gamma {g} must be finite and > 0")
+        allows_zero = self.arm in ("random", "sham_deflate")
+        if not math.isfinite(g) or (allows_zero and g < 0.0) or ((not allows_zero) and g <= 0.0):
+            raise ValueError(f"gamma {g} invalid for arm {self.arm}")
         out = {
             "op": "generate_deflated_siblings",
             "base_turn": self.base_turn.to_wire(),
@@ -1017,6 +1024,8 @@ class ReqGenerateDeflatedSiblings(StrictBase):
             "stem_tokens": int(self.stem_tokens),
             "gamma": g,
         }
+        if self.arm != "deflated":
+            out["arm"] = str(self.arm)
         if self.kv_slot is not None:
             out["kv_slot"] = banks._normalize_kv_slot_id(self.kv_slot)
         if self.whitener_spec is not None:
@@ -1027,6 +1036,10 @@ class ReqGenerateDeflatedSiblings(StrictBase):
             out["emit_basis_blob"] = True
         if self.seed_base is not None:
             out["seed_base"] = int(self.seed_base)
+        if self.target_kv_slots:
+            out["target_kv_slots"] = [banks._normalize_kv_slot_id(s) for s in self.target_kv_slots]
+        if self.baseline_turn_spans:
+            out["baseline_turn_spans"] = [sp.to_wire() for sp in self.baseline_turn_spans]
         return out
 
 
@@ -1130,6 +1143,62 @@ class ReqReplayFromSnapshot(StrictBase):
             out["expected_prefix_sha256"] = blob_store.validate_sha256_hex(self.expected_prefix_sha256)
         if self.save_post_replay_snapshot is not None:
             out["save_post_replay_snapshot"] = str(self.save_post_replay_snapshot)
+        return out
+
+
+class ExoDeflatedTurnInterventionSpecModel(StrictBase):
+    arm: Literal["deflated", "random", "sham_deflate"] = "deflated"
+    lane_index: StrictInt
+    effective_seed: StrictInt
+    gamma: JsonNum
+    active_token_windows: list[tuple[StrictInt, StrictInt]] = Field(default_factory=list)
+    lane_basis_vectors: list[list[JsonNum]] = Field(default_factory=list)
+    lane_basis_sha256: StrictStr
+    whitener_spec: Visit41DeflationWireSpecModel | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        g = float(self.gamma)
+        allows_zero = self.arm in ("random", "sham_deflate")
+        if not math.isfinite(g) or (allows_zero and g < 0.0) or ((not allows_zero) and g <= 0.0):
+            raise ValueError(f"invalid intervention gamma {g} for arm {self.arm}")
+        vecs = [[float(x) for x in r] for r in self.lane_basis_vectors]
+        expected_sha = step_batcher.compute_lane_basis_sha256(vecs)
+        sha = blob_store.validate_sha256_hex(self.lane_basis_sha256)
+        if sha != expected_sha:
+            raise ValueError(f"lane_basis_sha256 {sha} != {expected_sha}")
+        out: dict[str, Any] = {
+            "arm": str(self.arm),
+            "lane_index": int(self.lane_index),
+            "effective_seed": int(self.effective_seed),
+            "gamma": g,
+            "lane_basis_sha256": sha,
+        }
+        if self.active_token_windows:
+            out["active_token_windows"] = [[int(lo), int(hi)] for lo, hi in self.active_token_windows]
+        if vecs:
+            out["lane_basis_vectors"] = vecs
+        if self.whitener_spec is not None:
+            out["whitener_spec"] = self.whitener_spec.to_wire()
+        return out
+
+
+class ReqReplayDeflatedTurn(StrictBase):
+    op: Literal["replay_deflated_turn"]
+    kv_slot: StrictStr | None = None
+    spans: list[ReplaySuffixSpanModel]
+    intervention: ExoDeflatedTurnInterventionSpecModel
+    save_post_turn_snapshot: StrictStr | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "op": "replay_deflated_turn",
+            "spans": [sp.to_wire() for sp in self.spans],
+            "intervention": self.intervention.to_wire(),
+        }
+        if self.kv_slot is not None:
+            out["kv_slot"] = banks._normalize_kv_slot_id(self.kv_slot)
+        if self.save_post_turn_snapshot is not None:
+            out["save_post_turn_snapshot"] = str(self.save_post_turn_snapshot)
         return out
 
 
@@ -1258,6 +1327,7 @@ WorkerRequestAdapter = TypeAdapter(
             ReqGenerateRawTokens,
             ReqInspectBf16Forward,
             ReqReplayFromSnapshot,
+            ReqReplayDeflatedTurn,
             ReqSpliceKvSlot,
             ReqCaptureVisit48Sidecar,
             ReqReloadCartridgeBundle,
@@ -1438,6 +1508,61 @@ class PenSpanRecordModel(StrictBase):
         }
 
 
+class ExoWireExpertFireRowModel(StrictBase):
+    anchor_id: StrictInt
+    anchor_kind: StrictStr
+    visit_idx: StrictInt
+    layer: StrictInt
+    top8_ids: list[StrictInt]
+    top8_weights: list[JsonNum]
+
+    def to_wire(self) -> dict[str, Any]:
+        if len(self.top8_ids) != 8 or len(self.top8_weights) != 8:
+            raise ValueError("top8 arrays must have len 8")
+        return {
+            "anchor_id": int(self.anchor_id),
+            "anchor_kind": step_batcher.normalize_anchor_kind(self.anchor_kind),
+            "visit_idx": int(self.visit_idx),
+            "layer": int(self.layer),
+            "top8_ids": [int(i) for i in self.top8_ids],
+            "top8_weights": [float(w) for w in self.top8_weights],
+        }
+
+
+class ExoWireAttnSpanRowModel(StrictBase):
+    anchor_id: StrictInt
+    anchor_kind: StrictStr
+    visit_idx: StrictInt
+    head_id: StrictInt
+    span_kind: StrictStr
+    attn_mass: JsonNum
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "anchor_id": int(self.anchor_id),
+            "anchor_kind": step_batcher.normalize_anchor_kind(self.anchor_kind),
+            "visit_idx": int(self.visit_idx),
+            "head_id": int(self.head_id),
+            "span_kind": str(self.span_kind),
+            "attn_mass": float(self.attn_mass),
+        }
+
+
+class ExoCursorSiteCaptureModel(StrictBase):
+    turn_token_offset: StrictInt
+    token_id: StrictInt
+    captured_sites: dict[StrictStr, CapturedLayerStateModel] = Field(default_factory=dict)
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "turn_token_offset": int(self.turn_token_offset),
+            "token_id": int(self.token_id),
+        }
+        if self.captured_sites:
+            out["captured_sites"] = _reemit_captured_sites(self.captured_sites)
+        return out
+
+
 class ExoIsaTurnOutputModel(StrictBase):
     channel: StrictStr
     pre_plan_channel: StrictStr | None = None
@@ -1455,6 +1580,24 @@ class ExoIsaTurnOutputModel(StrictBase):
     visit41_anchor_id: StrictInt | None = None
     states_blob_sha256: StrictStr | None = None
     opcode_logits_13: dict[StrictStr, JsonNum] = Field(default_factory=dict)
+    opcode_margin_logits: JsonNum | None = None
+    visit41_valid: StrictBool | None = None
+    captured_anchor_kinds: list[StrictStr] = Field(default_factory=list)
+    anchor_valid_mask: list[StrictBool] = Field(default_factory=list)
+    anchor_mask: dict[StrictStr, StrictBool] = Field(default_factory=dict)
+    anchor_ids_by_kind: dict[StrictStr, StrictInt] = Field(default_factory=dict)
+    anchor_token_indices: dict[StrictStr, StrictInt] = Field(default_factory=dict)
+    anchor_emitted_token_ids: dict[StrictStr, StrictInt] = Field(default_factory=dict)
+    anchor_opcode_margins: dict[StrictStr, JsonNum | None] = Field(default_factory=dict)
+    top8_expert_fires: list[ExoWireExpertFireRowModel] = Field(default_factory=list)
+    attn_spans: list[ExoWireAttnSpanRowModel] = Field(default_factory=list)
+    effective_seed: StrictInt | None = None
+    discovery_arm: Literal["deflated", "random", "sham_deflate"] | None = None
+    committed_kv_slot: StrictStr | None = None
+    deflated_intervention: ExoDeflatedTurnInterventionSpecModel | None = None
+    k_div_offset: StrictInt | None = None
+    k_div_pre_cursor: ExoCursorSiteCaptureModel | None = None
+    k_div_post_cursor: ExoCursorSiteCaptureModel | None = None
 
     def to_wire(self) -> dict[str, Any]:
         spans_wire = [sp.to_wire() for sp in self.spans]
@@ -1489,6 +1632,56 @@ class ExoIsaTurnOutputModel(StrictBase):
                 _parse_and_reemit_channel(k): float(v)
                 for k, v in self.opcode_logits_13.items()
             }
+        if self.opcode_margin_logits is not None:
+            out["opcode_margin_logits"] = float(self.opcode_margin_logits)
+        if self.visit41_valid is not None:
+            out["visit41_valid"] = bool(self.visit41_valid)
+        if self.captured_anchor_kinds:
+            out["captured_anchor_kinds"] = [
+                step_batcher.normalize_anchor_kind(k) for k in self.captured_anchor_kinds
+            ]
+        if self.anchor_valid_mask:
+            out["anchor_valid_mask"] = [bool(x) for x in self.anchor_valid_mask]
+        if self.anchor_mask:
+            out["anchor_mask"] = {
+                step_batcher.normalize_anchor_kind(k): bool(v) for k, v in self.anchor_mask.items()
+            }
+        if self.anchor_ids_by_kind:
+            out["anchor_ids_by_kind"] = {
+                step_batcher.normalize_anchor_kind(k): int(v) for k, v in self.anchor_ids_by_kind.items()
+            }
+        if self.anchor_token_indices:
+            out["anchor_token_indices"] = {
+                step_batcher.normalize_anchor_kind(k): int(v) for k, v in self.anchor_token_indices.items()
+            }
+        if self.anchor_emitted_token_ids:
+            out["anchor_emitted_token_ids"] = {
+                step_batcher.normalize_anchor_kind(k): int(v)
+                for k, v in self.anchor_emitted_token_ids.items()
+            }
+        if self.anchor_opcode_margins:
+            out["anchor_opcode_margins"] = {
+                step_batcher.normalize_anchor_kind(k): (None if v is None else float(v))
+                for k, v in self.anchor_opcode_margins.items()
+            }
+        if self.top8_expert_fires:
+            out["top8_expert_fires"] = [r.to_wire() for r in self.top8_expert_fires]
+        if self.attn_spans:
+            out["attn_spans"] = [r.to_wire() for r in self.attn_spans]
+        if self.effective_seed is not None:
+            out["effective_seed"] = int(self.effective_seed)
+        if self.discovery_arm is not None:
+            out["discovery_arm"] = str(self.discovery_arm)
+        if self.committed_kv_slot is not None:
+            out["committed_kv_slot"] = banks._normalize_kv_slot_id(self.committed_kv_slot)
+        if self.deflated_intervention is not None:
+            out["deflated_intervention"] = self.deflated_intervention.to_wire()
+        if self.k_div_offset is not None:
+            out["k_div_offset"] = int(self.k_div_offset)
+        if self.k_div_pre_cursor is not None:
+            out["k_div_pre_cursor"] = self.k_div_pre_cursor.to_wire()
+        if self.k_div_post_cursor is not None:
+            out["k_div_post_cursor"] = self.k_div_post_cursor.to_wire()
         return out
 
 
@@ -1498,9 +1691,11 @@ class ExoDeflatedSiblingsReplyModel(StrictBase):
     basis_rank: StrictInt
     shared_prefix_seq_len: StrictInt
     max_pairwise_whitened_abs_cos: JsonNum
+    discovery_arm: Literal["deflated", "random", "sham_deflate"] = "deflated"
     basis_safetensors_path: StrictStr | None = None
     basis_vectors: list[list[JsonNum]] = Field(default_factory=list)
     basis_blob_sha256: StrictStr | None = None
+    baseline_k_div_cursors: list[ExoCursorSiteCaptureModel] = Field(default_factory=list)
 
     def to_wire(self) -> dict[str, Any]:
         if len(self.siblings) != len(self.stem_token_counts):
@@ -1516,12 +1711,16 @@ class ExoDeflatedSiblingsReplyModel(StrictBase):
             "shared_prefix_seq_len": int(self.shared_prefix_seq_len),
             "max_pairwise_whitened_abs_cos": float(self.max_pairwise_whitened_abs_cos),
         }
+        if self.discovery_arm != "deflated":
+            out["discovery_arm"] = str(self.discovery_arm)
         if self.basis_safetensors_path is not None:
             out["basis_safetensors_path"] = str(self.basis_safetensors_path)
         if self.basis_vectors:
             out["basis_vectors"] = [[float(x) for x in r] for r in self.basis_vectors]
         if self.basis_blob_sha256 is not None:
             out["basis_blob_sha256"] = blob_store.validate_sha256_hex(self.basis_blob_sha256)
+        if self.baseline_k_div_cursors:
+            out["baseline_k_div_cursors"] = [c.to_wire() for c in self.baseline_k_div_cursors]
         return out
 
 
@@ -1631,6 +1830,49 @@ class RespGeneratedSpanBatch(StrictBase):
         }
 
 
+class SpanBatchCommittedOutcomeModel(StrictBase):
+    outcome: Literal["committed"]
+    slot_id: StrictStr
+    output: ExoIsaTurnOutputModel
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "outcome": "committed",
+            "slot_id": str(self.slot_id),
+            "output": self.output.to_wire(),
+        }
+
+
+class SpanBatchFailedOutcomeModel(StrictBase):
+    outcome: Literal["failed"]
+    slot_id: StrictStr
+    error: StrictStr
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "outcome": "failed",
+            "slot_id": str(self.slot_id),
+            "error": str(self.error),
+        }
+
+
+SpanBatchMemberOutcomeUnion = Annotated[
+    Union[SpanBatchCommittedOutcomeModel, SpanBatchFailedOutcomeModel],
+    Field(discriminator="outcome"),
+]
+
+
+class RespGeneratedSpanBatchPartial(StrictBase):
+    status: Literal["generated_span_batch_partial"]
+    outcomes: list[SpanBatchMemberOutcomeUnion]
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "status": "generated_span_batch_partial",
+            "outcomes": [o.to_wire() for o in self.outcomes],
+        }
+
+
 class QwenSiblingOutcomeModel(StrictBase):
     lane_index: StrictInt = 0
     is_unperturbed_reference: StrictBool = False
@@ -1688,10 +1930,12 @@ class RespGeneratedDeflatedSiblings(StrictBase):
     basis_rank: StrictInt
     shared_prefix_seq_len: StrictInt
     max_pairwise_whitened_abs_cos: JsonNum
+    discovery_arm: Literal["deflated", "random", "sham_deflate"] = "deflated"
     basis_safetensors_path: StrictStr | None = None
     basis_sha256: StrictStr | None = None
     basis_vectors: list[list[JsonNum]] = Field(default_factory=list)
     basis_blob_sha256: StrictStr | None = None
+    baseline_k_div_cursors: list[ExoCursorSiteCaptureModel] = Field(default_factory=list)
     sidecar_safetensors_path: StrictStr | None = None
     sidecar_sha256: StrictStr | None = None
     sidecar_blob_sha256: StrictStr | None = None
@@ -1730,9 +1974,11 @@ class RespGeneratedDeflatedSiblings(StrictBase):
             basis_rank=self.basis_rank,
             shared_prefix_seq_len=self.shared_prefix_seq_len,
             max_pairwise_whitened_abs_cos=self.max_pairwise_whitened_abs_cos,
+            discovery_arm=self.discovery_arm,
             basis_safetensors_path=self.basis_safetensors_path,
             basis_vectors=self.basis_vectors,
             basis_blob_sha256=self.basis_blob_sha256,
+            baseline_k_div_cursors=self.baseline_k_div_cursors,
         )
         return {"status": "generated_deflated_siblings", **exo.to_wire()}
 
@@ -1843,6 +2089,17 @@ class RespReplayedFromSnapshot(StrictBase):
         }
 
 
+class RespReplayedDeflatedTurn(StrictBase):
+    status: Literal["replayed_deflated_turn"]
+    seq_len_after: StrictInt
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "status": "replayed_deflated_turn",
+            "seq_len_after": int(self.seq_len_after),
+        }
+
+
 class RespKvSlotSpliced(StrictBase):
     status: Literal["kv_slot_spliced"]
     regime: StrictStr
@@ -1897,9 +2154,10 @@ class RespKvSlotCloned(StrictBase):
     existed: StrictBool = False
     reprefilled: StrictBool = False
     seq_len: StrictInt = 0
+    prefix_sha256: StrictStr | None = None
 
     def to_wire(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "status": "kv_slot_cloned",
             "src_kv_slot": str(self.src_kv_slot),
             "dst_kv_slot": str(self.dst_kv_slot),
@@ -1907,6 +2165,9 @@ class RespKvSlotCloned(StrictBase):
             "reprefilled": bool(self.reprefilled),
             "seq_len": int(self.seq_len),
         }
+        if self.prefix_sha256 is not None:
+            out["prefix_sha256"] = blob_store.validate_sha256_hex(self.prefix_sha256)
+        return out
 
 
 class RespKvSlotDropped(StrictBase):
@@ -1971,10 +2232,12 @@ WorkerResponseAdapter = TypeAdapter(
             RespConsumedToken,
             RespGeneratedSpan,
             RespGeneratedSpanBatch,
+            RespGeneratedSpanBatchPartial,
             RespGeneratedDeflatedSiblings,
             RespGeneratedRawTokens,
             RespInspectedBf16Forward,
             RespReplayedFromSnapshot,
+            RespReplayedDeflatedTurn,
             RespKvSlotSpliced,
             RespCapturedVisit48Sidecar,
             RespKvSlotCloned,
@@ -2876,6 +3139,39 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
     let page = proptest::collection::vec(arb_trimmed_slot().prop_map(KvSlotId::new), 0..=4)
         .prop_map(|active_kv_slots| WorkerRequest::PageInactiveSlots { active_kv_slots });
 
+    let replay_deflated = (
+        proptest::collection::vec(arb_replay_suffix_span(), 1..=3),
+        prop_oneof![
+            Just(InklingDiscoveryArm::Deflated),
+            Just(InklingDiscoveryArm::Random),
+            Just(InklingDiscoveryArm::ShamDeflate),
+        ],
+        0usize..=4,
+        any::<u64>(),
+        proptest::collection::vec(proptest::collection::vec(arb_clean_f32(), 4..=4), 0..=2),
+        prop::option::of(arb_trimmed_slot().prop_map(SnapshotId::new)),
+    )
+        .prop_map(
+            |(spans, arm, lane_index, effective_seed, lane_basis_vectors, save_post_turn_snapshot)| {
+                let lane_basis_sha256 = compute_lane_basis_sha256(&lane_basis_vectors);
+                let gamma = if arm.allows_zero_gamma() { 0.0 } else { 1.0 };
+                WorkerRequest::ReplayDeflatedTurn {
+                    spans,
+                    intervention: ExoDeflatedTurnInterventionSpec {
+                        arm,
+                        lane_index,
+                        effective_seed,
+                        gamma,
+                        active_token_windows: vec![(2, 6)],
+                        lane_basis_vectors,
+                        lane_basis_sha256,
+                        whitener_spec: None,
+                    },
+                    save_post_turn_snapshot,
+                }
+            },
+        );
+
     prop_oneof![
         Just(WorkerRequest::RuntimeMetadata),
         Just(WorkerRequest::ResetSession),
@@ -2890,6 +3186,7 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
         gen_raw,
         inspect_bf16,
         replay,
+        replay_deflated,
         splice,
         visit48,
         reload,
@@ -3112,6 +3409,26 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         arb_exo_isa_turn_output().prop_map(|output| WorkerResponse::GeneratedSpan { output });
     let gen_batch = proptest::collection::vec(arb_exo_isa_turn_output(), 1..=3)
         .prop_map(|outputs| WorkerResponse::GeneratedSpanBatch { outputs });
+    let gen_batch_partial = (
+        arb_trimmed_slot(),
+        arb_exo_isa_turn_output(),
+        arb_trimmed_slot(),
+        arb_hostile_tml_string(),
+    )
+        .prop_map(|(s0, out0, s1, err1)| WorkerResponse::GeneratedSpanBatchPartial {
+            outcomes: vec![
+                SpanBatchMemberOutcome::Committed {
+                    slot_id: s0,
+                    output: Box::new(out0),
+                },
+                SpanBatchMemberOutcome::Failed {
+                    slot_id: s1,
+                    error: err1,
+                },
+            ],
+        });
+    let replayed_deflated = (0usize..=640)
+        .prop_map(|seq_len_after| WorkerResponse::ReplayedDeflatedTurn { seq_len_after });
     let gen_sibs = arb_exo_deflated_siblings_reply().prop_map(|reply| {
         WorkerResponse::GeneratedDeflatedSiblings {
             reply: DeflatedSiblingsWireReply::Inkling(reply),
@@ -3299,15 +3616,17 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         any::<bool>(),
         any::<bool>(),
         0usize..=512,
+        proptest::option::of(arb_sha256_hex()),
     )
         .prop_map(
-            |(src_kv_slot, dst_kv_slot, existed, reprefilled, seq_len)| {
+            |(src_kv_slot, dst_kv_slot, existed, reprefilled, seq_len, prefix_sha256)| {
                 WorkerResponse::KvSlotCloned {
                     src_kv_slot,
                     dst_kv_slot,
                     existed,
                     reprefilled,
                     seq_len,
+                    prefix_sha256,
                 }
             },
         );
@@ -3336,11 +3655,13 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         consumed,
         gen_span,
         gen_batch,
+        gen_batch_partial,
         gen_sibs,
         gen_qwen_sibs,
         gen_raw_resp,
         inspected_bf16_resp,
         replayed,
+        replayed_deflated,
         spliced,
         visit48,
         cloned,

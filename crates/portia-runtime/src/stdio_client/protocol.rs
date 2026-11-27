@@ -12,6 +12,7 @@ use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest, ExoSpliceReceipt,
     KvSlotId, ReplaySuffixSpan, SnapshotId,
 };
+use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::{
     DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnOutput,
     ExoIsaTurnRequestSpec, GenerateRawTokensReply, GenerateRawTokensRequest,
@@ -181,6 +182,14 @@ pub enum WorkerRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         save_post_replay_snapshot: Option<SnapshotId>,
     },
+    /// Replay a previously committed deflated turn with its exact per-lane `Visit-41` Stage-A
+    /// `ExoDeflatedTurnInterventionSpec` (`B1` cold-replay numerical parity).
+    ReplayDeflatedTurn {
+        spans: Vec<ReplaySuffixSpan>,
+        intervention: ExoDeflatedTurnInterventionSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_post_turn_snapshot: Option<SnapshotId>,
+    },
     /// `4`-token `ShortConv`-collared KV splice + suffix recomputation (`ADR-08`).
     SpliceKvSlot {
         splice: Collar4SpliceWireSpec,
@@ -281,6 +290,7 @@ impl WorkerRequest {
             | Self::GenerateDeflatedSiblings { .. }
             | Self::GenerateRawTokens { .. }
             | Self::ReplayFromSnapshot { .. }
+            | Self::ReplayDeflatedTurn { .. }
             | Self::SpliceKvSlot { .. }
             | Self::CaptureVisit48Sidecar { .. } => {
                 kv_slot.map(str::trim).filter(|s| !s.is_empty())
@@ -406,6 +416,9 @@ pub enum WorkerResponse {
     GeneratedSpanBatch {
         outputs: Vec<ExoIsaTurnOutput>,
     },
+    GeneratedSpanBatchPartial {
+        outcomes: Vec<SpanBatchMemberOutcome>,
+    },
     GeneratedDeflatedSiblings {
         #[serde(flatten)]
         reply: DeflatedSiblingsWireReply,
@@ -429,6 +442,9 @@ pub enum WorkerResponse {
         snapshot_id: SnapshotId,
         prefix_unchanged_tokens: usize,
         replayed_suffix_tokens: usize,
+        seq_len_after: usize,
+    },
+    ReplayedDeflatedTurn {
         seq_len_after: usize,
     },
     KvSlotSpliced {
@@ -456,6 +472,8 @@ pub enum WorkerResponse {
         reprefilled: bool,
         #[serde(default)]
         seq_len: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix_sha256: Option<String>,
     },
     KvSlotDropped {
         kv_slot: String,
@@ -519,6 +537,26 @@ pub type GeneratedRawTokensOutcome = GenerateRawTokensReply;
 /// Outcome of `WorkerRequest::InspectBf16Forward` (`InspectBf16ForwardReply`).
 pub type InspectedBf16ForwardOutcome = InspectBf16ForwardReply;
 
+/// Per-member terminal outcome for `GenerateSpanBatch` when one or more lanes fail (`B6`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SpanBatchMemberOutcome {
+    Committed {
+        slot_id: String,
+        output: Box<ExoIsaTurnOutput>,
+    },
+    Failed {
+        slot_id: String,
+        error: String,
+    },
+}
+
+/// Outcome of `WorkerRequest::ReplayDeflatedTurn` (`B1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayedDeflatedTurnOutcome {
+    pub seq_len_after: usize,
+}
+
 /// Outcome of `WorkerRequest::ReplayFromSnapshot` (`ADR-08`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayedSnapshotOutcome {
@@ -546,6 +584,8 @@ pub struct ClonedKvSlotOutcome {
     pub reprefilled: bool,
     #[serde(default)]
     pub seq_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_sha256: Option<String>,
 }
 
 /// Outcome of `WorkerRequest::PageInactiveSlots` (`ADR-09`).
@@ -608,6 +648,7 @@ pub trait WorkerTransport {
             existed,
             reprefilled: false,
             seq_len: 0,
+            prefix_sha256: None,
         })
     }
     /// Drop `kv_slot` and release its per-slot KV/DeltaNet cache tensors.
@@ -620,9 +661,11 @@ pub trait WorkerTransport {
     }
     /// Set or clear an episode-level deadline clamping per-RPC timeouts on transports that support it.
     fn set_episode_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
-    /// Bind an async cancellation token to abort in-flight HTTP RPCs and fire `/cancel/{slot}`.
+    /// Bind an async cancellation token to abort in-flight HTTP RPCs and fire `/cancel-slots`.
     fn set_cancellation_token(&mut self, _token: tokio_util::sync::CancellationToken) {}
-    /// Best-effort remote decode cancellation for `slot_or_prefix` on HTTP worker transports.
+    /// Best-effort exact-slot decode cancellation on HTTP worker transports (`B6`).
+    fn cancel_slots(&mut self, _slot_ids: &[String]) {}
+    /// Best-effort episode-prefix decode cancellation for `slot_or_prefix` on HTTP worker transports.
     fn cancel_slot_or_prefix(&mut self, _slot_or_prefix: &str) {}
     /// Page inactive `kv_slot` caches to pinned host CPU DRAM (`ADR-09`).
     fn page_inactive_slots(
@@ -690,10 +733,49 @@ pub trait WorkerTransport {
         specs: Vec<ExoIsaTurnRequestSpec>,
         capture: &CaptureRequest,
     ) -> Result<Vec<GeneratedSpanOutcome>> {
-        specs
-            .into_iter()
-            .map(|spec| self.generate_span(spec, capture))
-            .collect()
+        let outcomes = self.generate_span_batch_settled(specs, capture)?;
+        let mut outputs = Vec::with_capacity(outcomes.len());
+        let mut first_err: Option<String> = None;
+        for item in outcomes {
+            match item {
+                SpanBatchMemberOutcome::Committed { output, .. } => outputs.push(*output),
+                SpanBatchMemberOutcome::Failed { slot_id, error } => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("slot {slot_id:?}: {error}"));
+                    }
+                }
+            }
+        }
+        if let Some(message) = first_err {
+            return Err(WorkerFatalError::RemoteWorkerError { message }.into());
+        }
+        Ok(outputs)
+    }
+    /// Execute `GenerateSpanBatch` returning explicit per-member terminal outcomes (`B6`),
+    /// preserving any committed lane outputs when a sibling lane fails.
+    fn generate_span_batch_settled(
+        &mut self,
+        specs: Vec<ExoIsaTurnRequestSpec>,
+        capture: &CaptureRequest,
+    ) -> Result<Vec<SpanBatchMemberOutcome>> {
+        let mut outcomes = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let slot_id = spec
+                .kv_slot
+                .as_ref()
+                .map_or_else(|| "default".to_string(), |s| s.as_str().trim().to_string());
+            match self.generate_span(spec, capture) {
+                Ok(out) => outcomes.push(SpanBatchMemberOutcome::Committed {
+                    slot_id,
+                    output: Box::new(out),
+                }),
+                Err(err) => outcomes.push(SpanBatchMemberOutcome::Failed {
+                    slot_id,
+                    error: err.to_string(),
+                }),
+            }
+        }
+        Ok(outcomes)
     }
     /// Execute a two-stage 1-RTT `Inkling` `GenerateDeflatedSiblings` RPC (`Visit-41` `17@2`
     /// `resid_post[0..stem_tokens]` QR deflation + full Option C completion).
@@ -770,6 +852,21 @@ pub trait WorkerTransport {
             suffix_spans,
             save_post_replay_snapshot,
         )
+    }
+    /// Replay a previously committed deflated turn with its exact `Visit-41` Stage-A intervention (`B1`).
+    fn replay_deflated_turn(
+        &mut self,
+        _spans: Vec<ReplaySuffixSpan>,
+        intervention: ExoDeflatedTurnInterventionSpec,
+        _save_post_turn_snapshot: Option<SnapshotId>,
+    ) -> Result<ReplayedDeflatedTurnOutcome> {
+        intervention
+            .validate("WorkerTransport::replay_deflated_turn")
+            .map_err(|e| WorkerFatalError::ProtocolMismatch(e.to_string()))?;
+        Err(WorkerFatalError::UnsupportedSpanRpc {
+            op: "replay_deflated_turn",
+        }
+        .into())
     }
     /// Execute a `4`-token `ShortConv`-collared KV splice + suffix recomputation (`ADR-08`).
     fn splice_kv_slot(

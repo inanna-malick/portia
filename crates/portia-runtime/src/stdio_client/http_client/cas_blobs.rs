@@ -287,6 +287,37 @@ pub(super) async fn send_cancel_best_effort_async(
         .await;
 }
 
+pub(super) async fn send_cancel_slots_best_effort_async(
+    client: &reqwest::Client,
+    origin_url: &str,
+    slot_ids: &[String],
+) {
+    let clean: Vec<&str> = slot_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean.is_empty() {
+        return;
+    }
+    let Ok(cancel_url) = build_subpath_url(origin_url, &["cancel-slots"]) else {
+        return;
+    };
+    let Ok(body_json) = serde_json::to_string(&serde_json::json!({ "slot_ids": clean })) else {
+        return;
+    };
+    let req_id = Uuid::new_v4().to_string();
+    let _ = client
+        .post(&cancel_url)
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", &req_id)
+        .header("X-Portia-Request-Id", &req_id)
+        .timeout(CANCEL_RPC_TIMEOUT)
+        .body(body_json)
+        .send()
+        .await;
+}
+
 #[derive(Debug, Clone)]
 struct CachedLocalFileHash {
     mtime: Option<SystemTime>,

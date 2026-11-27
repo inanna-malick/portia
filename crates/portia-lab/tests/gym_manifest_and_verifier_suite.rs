@@ -608,6 +608,7 @@ fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
         v41_whitened_max_lag4_cos: None,
         l23_clause_attn_mass: Vec::new(),
         opcode_logits_13: Default::default(),
+        anchor_telemetry: None,
     }];
 
     let mut w_prefix = PrefixMockWorker {
@@ -1075,6 +1076,7 @@ async fn finalizer_exports_only_root_changes_against_base_and_skips_binary_files
         v41_whitened_max_lag4_cos: None,
         l23_clause_attn_mass: Vec::new(),
         opcode_logits_13: Default::default(),
+        anchor_telemetry: None,
     };
     assert!(is_turn_kv_slot_live_for_mining(&mk_turn(
         ActorId::root(),

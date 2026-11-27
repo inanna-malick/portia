@@ -9,8 +9,8 @@ use super::boot::{
     boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot,
     build_subagent_charter_with_bpe, count_turn_records_in_tree, encode_plain_internal,
     extract_clause_token_spans, max_next_turn_id_in_tree, prefill_framed_tokens_or_fallback,
-    resolve_fold_pin_cache, validate_disjoint_fork_leases, validate_disjoint_sibling_leases,
-    AttenuatedChildLease, DoorwayCharter,
+    resolve_fold_pin_cache, validate_disjoint_fork_leases,
+    validate_disjoint_grouped_sibling_leases, AttenuatedChildLease, DoorwayCharter,
 };
 use super::bpe_encoder::PlainBpeEncoder;
 use super::{
@@ -23,9 +23,10 @@ use crate::automaton::{
 };
 use crate::dom::snapshot_cursor::stamp_tail_post_replay_snapshot;
 use crate::dom::{
-    compute_collar4_splice_plan, compute_snapshot_replay_plan, compute_token_tape_prefix_sha256,
-    evaluate_fold_program, flatten_token_tape, parse_fold_program, pen_spans_to_replay_spans,
-    ContextNode, ContextTree, TurnRecordNode,
+    compute_collar4_splice_plan, compute_resolved_token_tape_prefix_sha256,
+    compute_snapshot_replay_plan, compute_token_tape_prefix_sha256, evaluate_fold_program,
+    flatten_token_tape, parse_fold_program, pen_spans_to_replay_spans,
+    validate_tree_turn_span_consistency, ContextNode, ContextTree, TurnRecordNode,
 };
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::sandbox::{
@@ -48,6 +49,9 @@ use portia_core::hylo::RoseTree;
 use portia_core::machine::{
     PrefillDemand, PrefillReply, ReplayFromSnapshotDemand, SpliceKvSlotDemand,
 };
+use portia_core::relay::protocol::inkling_exo_isa::{
+    ExoDeflatedTurnInterventionSpec, ExoWireAttnSpanRow, ExoWireExpertFireRow, InklingDiscoveryArm,
+};
 use portia_core::relay::protocol::{
     ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
 };
@@ -56,6 +60,7 @@ use portia_core::{
     CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, ExoRoleStance, KvPrefillDisposition,
     LotlNormalizedWireChunk, PenOwner, PrefillSegmentKind,
 };
+use portia_runtime::stdio_client::SpanBatchMemberOutcome;
 use portia_runtime::{
     replay_episode_from_tape, CaptureRequest, EpisodeConfig, EpisodeReplayTape, EpisodeStep,
     EpisodeWireSpan, ExecActionReply, RecordedEffectReply, ReplayFromSnapshotReply, RuntimeError,
@@ -174,9 +179,17 @@ pub fn build_deflation_wire_spec_safetensors(
     vault_dir: &Path,
     basis_rows: &[Vec<f32>],
 ) -> Result<Visit41DeflationWireSpec, HarnessInternalError> {
+    build_deflation_wire_spec_safetensors_with_gamma(vault_dir, basis_rows, 1.0)
+}
+
+pub(crate) fn build_deflation_wire_spec_safetensors_with_gamma(
+    vault_dir: &Path,
+    basis_rows: &[Vec<f32>],
+    gamma: f64,
+) -> Result<Visit41DeflationWireSpec, HarnessInternalError> {
     let (spec_sha16, safetensors_path) = persist_deflation_basis_safetensors(vault_dir, basis_rows)?;
     Ok(Visit41DeflationWireSpec {
-        gamma: 1.0,
+        gamma,
         prior_whitened_vectors: Vec::new(),
         rut_cosine_threshold: Some(0.98),
         spec_sha16: Some(spec_sha16),
@@ -184,6 +197,90 @@ pub fn build_deflation_wire_spec_safetensors(
         safetensors_blob_sha256: None,
         max_rut_lag: DEFAULT_MAX_RUT_LAG,
     })
+}
+
+/// Live per-anchor router, attention, cursor, and Stage-A discovery telemetry retained from
+/// [`ExoIsaTurnOutput`] across `turns_stream.jsonl`, SQLite (`exo_turns`), and `D1` publication (`B1`, `B4`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExoTurnAnchorTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_arm: Option<InklingDiscoveryArm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_basis_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opcode_margin_logits: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit41_valid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captured_anchor_kinds: Vec<ExoAnchorKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchor_valid_mask: Vec<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anchor_mask: BTreeMap<ExoAnchorKind, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anchor_ids_by_kind: BTreeMap<ExoAnchorKind, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anchor_token_indices: BTreeMap<ExoAnchorKind, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anchor_emitted_token_ids: BTreeMap<ExoAnchorKind, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anchor_opcode_margins: BTreeMap<ExoAnchorKind, Option<f32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top8_expert_fires: Vec<ExoWireExpertFireRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attn_spans: Vec<ExoWireAttnSpanRow>,
+}
+
+impl ExoTurnAnchorTelemetry {
+    #[must_use]
+    pub fn from_turn_output(out: &ExoIsaTurnOutput) -> Option<Self> {
+        let lane_basis_sha256 = out
+            .deflated_intervention
+            .as_ref()
+            .map(|iv| iv.lane_basis_sha256.clone());
+        let discovery_arm = out
+            .discovery_arm
+            .or_else(|| out.deflated_intervention.as_ref().map(|iv| iv.arm));
+        let built = Self {
+            discovery_arm,
+            lane_basis_sha256,
+            opcode_margin_logits: out.opcode_margin_logits,
+            visit41_valid: out.visit41_valid,
+            captured_anchor_kinds: out.captured_anchor_kinds.clone(),
+            anchor_valid_mask: out.anchor_valid_mask.clone(),
+            anchor_mask: out.anchor_mask.clone(),
+            anchor_ids_by_kind: out.anchor_ids_by_kind.clone(),
+            anchor_token_indices: out.anchor_token_indices.clone(),
+            anchor_emitted_token_ids: out.anchor_emitted_token_ids.clone(),
+            anchor_opcode_margins: out.anchor_opcode_margins.clone(),
+            top8_expert_fires: out.top8_expert_fires.clone(),
+            attn_spans: out.attn_spans.clone(),
+        };
+        if built == Self::default() {
+            None
+        } else {
+            Some(built)
+        }
+    }
+
+    /// Rebase local staged `anchor_id` values in-place using `id_remap` after `D1` merge (`B4`, `B12`).
+    pub fn rebase_anchor_ids(&mut self, id_remap: &BTreeMap<i64, i64>) {
+        for aid in self.anchor_ids_by_kind.values_mut() {
+            if let Some(&global_id) = id_remap.get(aid) {
+                *aid = global_id;
+            }
+        }
+        for row in &mut self.top8_expert_fires {
+            if let Some(&global_id) = id_remap.get(&row.anchor_id) {
+                row.anchor_id = global_id;
+            }
+        }
+        for row in &mut self.attn_spans {
+            if let Some(&global_id) = id_remap.get(&row.anchor_id) {
+                row.anchor_id = global_id;
+            }
+        }
+    }
 }
 
 /// Token-indexed `[token_lo, token_hi)` phase/bank span emitted inside [`ActorTurnStreamRecord`].
@@ -226,6 +323,8 @@ pub struct ActorTurnStreamRecord {
     pub l23_clause_attn_mass: Vec<f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub opcode_logits_13: BTreeMap<ExoChannel, f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_telemetry: Option<ExoTurnAnchorTelemetry>,
 }
 
 /// Sort finite measured `13`-opcode coda logits descending (`(logit_desc, channel_asc)`) and keep top-5 (`M-5a`).
@@ -285,6 +384,10 @@ pub enum CheckpointPauseReason {
     },
 }
 
+const fn default_next_fork_batch_id() -> u64 {
+    1
+}
+
 /// Inspection snapshot of a single actor node inside [`ActorScheduler`].
 #[derive(Debug, Clone)]
 pub struct ActorNodeState {
@@ -293,6 +396,7 @@ pub struct ActorNodeState {
     pub depth: u32,
     pub kv_slot: KvSlotId,
     pub fork_kind: ExoForkKind,
+    pub fork_batch_id: u64,
     pub lease: WorkspaceLease,
     pub episode: ExoEpisodeState,
     pub status: ActorRunStatus,
@@ -316,6 +420,8 @@ pub struct PersistedActorNodeState {
     pub depth: u32,
     pub kv_slot: KvSlotId,
     pub fork_kind: ExoForkKind,
+    #[serde(default)]
+    pub fork_batch_id: u64,
     pub lease: WorkspaceLease,
     pub episode: ExoEpisodeState,
     pub status: ActorRunStatus,
@@ -342,6 +448,8 @@ pub struct PersistedSchedulerState {
     pub initial_root_episode_state: ExoEpisodeState,
     pub nodes: BTreeMap<ActorNodeId, PersistedActorNodeState>,
     pub spawn_order: Vec<ActorNodeId>,
+    #[serde(default = "default_next_fork_batch_id")]
+    pub next_fork_batch_id: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lru_gpu_slots: Vec<KvSlotId>,
     pub total_turns_executed: u32,
@@ -478,6 +586,7 @@ fn build_turn_record_for_completed(
     pre_turn_snapshot: Option<SnapshotId>,
     post_turn_snapshot: Option<SnapshotId>,
     completed: &CompletedRelayTurn<InklingExoIsaProtocol>,
+    deflated_intervention: Option<ExoDeflatedTurnInterventionSpec>,
     call: Option<ExoToolCall>,
     outcome: ExoToolOutcome,
     bpe_encoder: &dyn PlainBpeEncoder,
@@ -555,6 +664,7 @@ fn build_turn_record_for_completed(
         action_bank,
         action_pen: PenOwner::PayloadPen,
         action_spans,
+        deflated_intervention,
         outcome,
         obs_wire_text,
         obs_tokens,
@@ -904,6 +1014,7 @@ pub struct ActorScheduler<P: GuestExecPort> {
     bpe_encoder: Arc<dyn PlainBpeEncoder>,
     nodes: BTreeMap<ActorNodeId, ActorRuntimeNode>,
     spawn_order: Vec<ActorNodeId>,
+    next_fork_batch_id: u64,
     lru_gpu_slots: Vec<KvSlotId>,
     turn_records: Vec<ActorTurnStreamRecord>,
     total_turns_executed: u32,
@@ -1006,6 +1117,120 @@ fn prefill_replay_span_or_fallback<W: WorkerTransport + ?Sized>(
     }
 }
 
+fn tree_has_any_deflated_turn(tree: &ContextTree) -> bool {
+    if let ContextNode::TurnRecord(ref rec) = tree.label {
+        if rec.deflated_intervention.is_some() {
+            return true;
+        }
+    }
+    tree.children.iter().any(tree_has_any_deflated_turn)
+}
+
+fn tree_has_deflated_turn_from_offset(tree: &ContextTree, token_offset: usize) -> bool {
+    let mut cursor = 0usize;
+    for child in &tree.children {
+        let node_tokens = flatten_token_tape(child).total_tokens;
+        let node_end = cursor.saturating_add(node_tokens);
+        if let ContextNode::TurnRecord(ref rec) = child.label {
+            if rec.deflated_intervention.is_some() && node_end > token_offset {
+                return true;
+            }
+        } else if tree_has_any_deflated_turn(child) && node_end > token_offset {
+            return true;
+        }
+        cursor = node_end;
+    }
+    false
+}
+
+fn cold_replay_context_tree_on_selected_slot<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    tree: &ContextTree,
+) -> Result<(), SchedulerError> {
+    if !tree_has_any_deflated_turn(tree) {
+        let tape = flatten_token_tape(tree);
+        let coalesced_spans = coalesce_replay_spans(&tape.spans);
+        worker.reset_session()?;
+        for (idx, span) in coalesced_spans.iter().enumerate() {
+            let disp = if idx == 0 {
+                KvPrefillDisposition::ResetSessionKv
+            } else {
+                KvPrefillDisposition::AppendIntraTurnKv
+            };
+            prefill_replay_span_or_fallback(worker, span, disp)?;
+        }
+        return Ok(());
+    }
+
+    worker.reset_session()?;
+    let mut flushed_any = false;
+    let mut pending_spans: Vec<ReplaySuffixSpan> = Vec::new();
+
+    for child in &tree.children {
+        match &child.label {
+            ContextNode::TurnRecord(rec) if rec.deflated_intervention.is_some() => {
+                let coalesced = coalesce_replay_spans(&pending_spans);
+                pending_spans.clear();
+                for span in &coalesced {
+                    let disp = if !flushed_any {
+                        KvPrefillDisposition::ResetSessionKv
+                    } else {
+                        KvPrefillDisposition::AppendIntraTurnKv
+                    };
+                    prefill_replay_span_or_fallback(worker, span, disp)?;
+                    flushed_any = true;
+                }
+
+                if let Some(ref interv) = rec.deflated_intervention {
+                    let action_spans = if !rec.action_spans.is_empty() {
+                        rec.action_spans.clone()
+                    } else {
+                        vec![ReplaySuffixSpan {
+                            bank: rec.action_bank,
+                            pen: rec.action_pen,
+                            token_ids: rec.action_tokens.as_slice().to_vec(),
+                        }]
+                    };
+                    let _ = worker.replay_deflated_turn(
+                        action_spans,
+                        interv.clone(),
+                        rec.post_turn_snapshot.clone(),
+                    )?;
+                    flushed_any = true;
+                }
+
+                if !rec.obs_tokens.as_slice().is_empty() {
+                    pending_spans.push(ReplaySuffixSpan {
+                        bank: rec.obs_bank,
+                        pen: PenOwner::HarnessPen,
+                        token_ids: rec.obs_tokens.as_slice().to_vec(),
+                    });
+                }
+            }
+            ContextNode::RootSession
+            | ContextNode::Byte0System { .. }
+            | ContextNode::UserGoal { .. }
+            | ContextNode::TurnRecord(_)
+            | ContextNode::FoldedSection { .. }
+            | ContextNode::PinnedFileExcerpt { .. } => {
+                pending_spans.extend(flatten_token_tape(child).spans);
+            }
+        }
+    }
+
+    let trailing = coalesce_replay_spans(&pending_spans);
+    for span in &trailing {
+        let disp = if !flushed_any {
+            KvPrefillDisposition::ResetSessionKv
+        } else {
+            KvPrefillDisposition::AppendIntraTurnKv
+        };
+        prefill_replay_span_or_fallback(worker, span, disp)?;
+        flushed_any = true;
+    }
+    Ok(())
+}
+
 fn infer_goal_clause_spans_if_empty(
     state: &mut ExoEpisodeState,
     bpe_encoder: &dyn PlainBpeEncoder,
@@ -1089,6 +1314,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 depth: 0,
                 kv_slot: root_slot,
                 fork_kind: ExoForkKind::Subtasks,
+                fork_batch_id: 0,
                 lease: root_lease,
                 episode: root_episode,
                 status: ActorRunStatus::Runnable,
@@ -1113,6 +1339,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             bpe_encoder,
             nodes,
             spawn_order: vec![root_id],
+            next_fork_batch_id: 1,
             lru_gpu_slots,
             turn_records: Vec::new(),
             total_turns_executed: 0,
@@ -1140,6 +1367,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     depth: n.depth,
                     kv_slot: n.kv_slot.clone(),
                     fork_kind: n.fork_kind,
+                    fork_batch_id: n.fork_batch_id,
                     lease: n.lease.clone(),
                     episode: n.episode.clone(),
                     status: n.status.clone(),
@@ -1159,6 +1387,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             initial_root_episode_state: self.initial_root_episode_state.clone(),
             nodes,
             spawn_order: self.spawn_order.clone(),
+            next_fork_batch_id: self.next_fork_batch_id,
             lru_gpu_slots: self.lru_gpu_slots.clone(),
             total_turns_executed: self.total_turns_executed,
             sandbox_state: self.sandbox.export_persisted_state(),
@@ -1186,10 +1415,17 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
         let mut rehydrated_nodes: BTreeMap<ActorNodeId, ActorNodeState> = BTreeMap::new();
         let mut live_slots: Vec<KvSlotId> = Vec::new();
+        let mut max_fork_batch_id = persisted.next_fork_batch_id;
+        let bank_resolution = worker.bank_resolution_policy();
 
         for (node_id, mut pn) in persisted.nodes {
+            validate_tree_turn_span_consistency(&pn.episode.context_tree).map_err(|detail| {
+                SchedulerError::Harness(HarnessInternalError::InvalidStateTransition { detail })
+            })?;
+            max_fork_batch_id = max_fork_batch_id.max(pn.fork_batch_id.saturating_add(1));
             let resolved_slot = config.resolve_actor_kv_slot(&node_id);
             pn.kv_slot = resolved_slot.clone();
+            pn.episode.epistemic.child_fork_kind = pn.parent.as_ref().map(|_| pn.fork_kind);
             pn.episode.apply_resource_profile(&config.resource_profile);
             infer_goal_clause_spans_if_empty(&mut pn.episode, bpe_encoder.as_ref());
 
@@ -1236,7 +1472,18 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
                 let initial_tape_total = flatten_token_tape(&pn.episode.context_tree).total_tokens;
                 let use_warm_kv = probe_opt.as_ref().is_some_and(|probe| {
-                    probe.existed && probe.seq_len > 0 && probe.seq_len <= initial_tape_total
+                    if !probe.existed || probe.seq_len == 0 || probe.seq_len > initial_tape_total {
+                        return false;
+                    }
+                    if tree_has_deflated_turn_from_offset(&pn.episode.context_tree, probe.seq_len) {
+                        return false;
+                    }
+                    let expected_sha = compute_resolved_token_tape_prefix_sha256(
+                        &pn.episode.context_tree,
+                        &bank_resolution,
+                        probe.seq_len,
+                    );
+                    probe.prefix_sha256.as_deref() == Some(expected_sha.as_str())
                 });
 
                 if !use_warm_kv {
@@ -1274,15 +1521,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         }
                     }
                 } else {
-                    worker.reset_session()?;
-                    for (idx, span) in coalesced_spans.iter().enumerate() {
-                        let disp = if idx == 0 {
-                            KvPrefillDisposition::ResetSessionKv
-                        } else {
-                            KvPrefillDisposition::AppendIntraTurnKv
-                        };
-                        prefill_replay_span_or_fallback(worker, span, disp)?;
-                    }
+                    cold_replay_context_tree_on_selected_slot(worker, &pn.episode.context_tree)?;
                 }
             }
 
@@ -1294,6 +1533,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     depth: pn.depth,
                     kv_slot: pn.kv_slot,
                     fork_kind: pn.fork_kind,
+                    fork_batch_id: pn.fork_batch_id,
                     lease: pn.lease,
                     episode: pn.episode,
                     status: pn.status,
@@ -1354,6 +1594,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             bpe_encoder,
             nodes: rehydrated_nodes,
             spawn_order,
+            next_fork_batch_id: max_fork_batch_id.max(1),
             lru_gpu_slots,
             turn_records: Vec::new(),
             total_turns_executed: persisted.total_turns_executed,
@@ -1400,6 +1641,10 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 },
             ));
         }
+
+        validate_tree_turn_span_consistency(&persisted_state.context_tree).map_err(|detail| {
+            SchedulerError::Harness(HarnessInternalError::InvalidStateTransition { detail })
+        })?;
 
         let root_actor = sandbox.lease().actor_id.clone();
         let root_id = ActorNodeId(root_actor.clone());
@@ -1452,9 +1697,21 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             None
         };
 
+        let bank_resolution = worker.bank_resolution_policy();
         let initial_tape_total = flatten_token_tape(&persisted_state.context_tree).total_tokens;
         let use_warm_kv = probe_opt.as_ref().is_some_and(|probe| {
-            probe.existed && probe.seq_len > 0 && probe.seq_len <= initial_tape_total
+            if !probe.existed || probe.seq_len == 0 || probe.seq_len > initial_tape_total {
+                return false;
+            }
+            if tree_has_deflated_turn_from_offset(&persisted_state.context_tree, probe.seq_len) {
+                return false;
+            }
+            let expected_sha = compute_resolved_token_tape_prefix_sha256(
+                &persisted_state.context_tree,
+                &bank_resolution,
+                probe.seq_len,
+            );
+            probe.prefix_sha256.as_deref() == Some(expected_sha.as_str())
         });
 
         if !use_warm_kv {
@@ -1490,15 +1747,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 }
             }
         } else {
-            worker.reset_session()?;
-            for (idx, span) in coalesced_spans.iter().enumerate() {
-                let disp = if idx == 0 {
-                    KvPrefillDisposition::ResetSessionKv
-                } else {
-                    KvPrefillDisposition::AppendIntraTurnKv
-                };
-                prefill_replay_span_or_fallback(worker, span, disp)?;
-            }
+            cold_replay_context_tree_on_selected_slot(worker, &persisted_state.context_tree)?;
         }
 
         let initial_root_episode_state = persisted_state.clone();
@@ -1513,6 +1762,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 depth: 0,
                 kv_slot: root_slot,
                 fork_kind: ExoForkKind::Subtasks,
+                fork_batch_id: 0,
                 lease: root_lease,
                 episode: persisted_state,
                 status: ActorRunStatus::Runnable,
@@ -1537,6 +1787,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             bpe_encoder,
             nodes,
             spawn_order: vec![root_id],
+            next_fork_batch_id: 1,
             lru_gpu_slots,
             turn_records: Vec::new(),
             total_turns_executed: prior_turns_executed,
@@ -2134,6 +2385,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             .breakpoints
             .rut_v41_cos_threshold;
 
+        let fork_batch_id = self.next_fork_batch_id;
+        self.next_fork_batch_id = self.next_fork_batch_id.saturating_add(1);
+
         let mut spawned_labels = Vec::with_capacity(planned_children.len());
         let mut spawned_ids = Vec::with_capacity(planned_children.len());
 
@@ -2251,6 +2505,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     (outcome.state, boot_splice)
                 }
             };
+            child_episode.epistemic.child_fork_kind = Some(fork_req.kind);
             child_episode.epistemic.has_writable_paths = child_lease.has_writable_paths();
             child_episode.apply_resource_profile(&self.config.resource_profile);
             let _ = rut_cos_threshold;
@@ -2271,6 +2526,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     depth: requested_depth,
                     kv_slot: child_slot,
                     fork_kind: fork_req.kind,
+                    fork_batch_id,
                     lease: child_lease,
                     episode: child_episode,
                     status: ActorRunStatus::Runnable,
@@ -2464,7 +2720,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         child_id: &ActorNodeId,
         response: &RespondRequest,
     ) -> Result<(), SchedulerError> {
-        let (parent_id_opt, child_slot, fork_kind) = {
+        let (parent_id_opt, child_slot, fork_kind, child_fork_batch_id, child_writable, child_posture) = {
             let Some(child_node) = self.nodes.get(child_id) else {
                 return Err(SchedulerError::UnknownActor {
                     actor: child_id.clone(),
@@ -2474,8 +2730,24 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 child_node.parent.clone(),
                 child_node.kv_slot.clone(),
                 child_node.fork_kind,
+                child_node.fork_batch_id,
+                child_node.lease.has_writable_paths(),
+                child_node.episode.epistemic.posture,
             )
         };
+
+        if fork_kind == ExoForkKind::Speculative
+            && child_writable
+            && child_posture != WorktreePosture::VerifiedDiff
+        {
+            return Err(SchedulerError::Harness(
+                HarnessInternalError::InvalidStateTransition {
+                    detail: format!(
+                        "writable speculative child `{child_id}` attempted to integrate without VerifiedDiff posture ({child_posture:?})"
+                    ),
+                },
+            ));
+        }
 
         let child_commit = self
             .sandbox
@@ -2496,7 +2768,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
         self.drop_actor_kv_slot(worker, &child_slot)?;
 
-        // Speculative forks: first verified `Respond` wins and cancels sibling speculative slots.
+        // Speculative forks (`B8`): first verified `Respond` wins and cancels ONLY sibling
+        // speculative slots sharing the same `fork_batch_id`, preserving independent `Subtasks`
+        // and any other speculative groups!
         if fork_kind == ExoForkKind::Speculative {
             let sibling_losers: Vec<(ActorNodeId, KvSlotId)> = {
                 let Some(parent_node) = self.nodes.get(&parent_id) else {
@@ -2506,9 +2780,16 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     .active_children
                     .iter()
                     .filter(|cid| *cid != child_id)
-                    .filter_map(|cid| self.nodes.get(cid).map(|n| (cid.clone(), n.kv_slot.clone())))
+                    .filter_map(|cid| {
+                        let n = self.nodes.get(cid)?;
+                        let same_group = n.fork_kind == ExoForkKind::Speculative
+                            && n.fork_batch_id == child_fork_batch_id;
+                        same_group.then(|| (cid.clone(), n.kv_slot.clone()))
+                    })
                     .collect()
             };
+            let loser_ids: BTreeSet<ActorNodeId> =
+                sibling_losers.iter().map(|(id, _)| id.clone()).collect();
             for (loser_id, loser_slot) in sibling_losers {
                 self.cancel_descendant_subtree(worker, &loser_id).await?;
                 self.drop_actor_kv_slot(worker, &loser_slot)?;
@@ -2519,9 +2800,29 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     .cleanup_child_workspace(loser_id.actor_id(), None)
                     .await?;
             }
+            let same_group_completed: BTreeSet<ActorNodeId> = self
+                .nodes
+                .iter()
+                .filter(|&(nid, n)| {
+                    nid != child_id
+                        && n.parent.as_ref() == Some(&parent_id)
+                        && n.fork_kind == ExoForkKind::Speculative
+                        && n.fork_batch_id == child_fork_batch_id
+                })
+                .map(|(nid, _)| nid.clone())
+                .collect();
+            for stale_id in &same_group_completed {
+                self.sandbox
+                    .cleanup_child_workspace(stale_id.actor_id(), None)
+                    .await?;
+            }
             if let Some(parent_node) = self.nodes.get_mut(&parent_id) {
-                parent_node.active_children.clear();
-                parent_node.completed_unmerged_children.clear();
+                parent_node
+                    .active_children
+                    .retain(|cid| cid != child_id && !loser_ids.contains(cid));
+                parent_node
+                    .completed_unmerged_children
+                    .retain(|(cid, _, _)| !same_group_completed.contains(cid));
                 parent_node.completed_unmerged_children.push((
                     child_id.clone(),
                     response.clone(),
@@ -2687,8 +2988,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             }
         }
 
-        // Group runnable leaf actors (`active_children.is_empty()`) by their parent supervisor.
-        let mut groups_by_parent: BTreeMap<ActorNodeId, (u32, usize, Vec<ActorNodeId>)> =
+        // Group runnable leaf actors (`active_children.is_empty()`) by `(parent_id, group_key)`
+        // where `Speculative` forks keep their distinct `fork_batch_id` (`B8`).
+        let mut groups_by_parent: BTreeMap<(ActorNodeId, u64), (u32, usize, Vec<ActorNodeId>)> =
             BTreeMap::new();
         for (ord_idx, id) in self.spawn_order.iter().enumerate() {
             let Some(node) = self.nodes.get(id) else {
@@ -2700,8 +3002,13 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             let Some(ref parent_id) = node.parent else {
                 continue;
             };
+            let group_batch = if node.fork_kind == ExoForkKind::Speculative {
+                node.fork_batch_id.max(1)
+            } else {
+                0
+            };
             let entry = groups_by_parent
-                .entry(parent_id.clone())
+                .entry((parent_id.clone(), group_batch))
                 .or_insert_with(|| (node.depth, ord_idx, Vec::new()));
             entry.2.push(id.clone());
         }
@@ -2847,15 +3154,29 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         } = prepared;
 
         let turn_id = TurnId(turn_idx_u32);
-        let rng_seed = turn_spec.sampling.seed.unwrap_or(self.base_seed);
-        let deflation_spec_sha16 = turn_spec
-            .visit41_deflator
+        let rng_seed = raw_span_out
+            .effective_seed
+            .or(turn_spec.sampling.seed)
+            .unwrap_or(self.base_seed);
+        let deflation_spec_sha16 = raw_span_out
+            .deflated_intervention
             .as_ref()
-            .and_then(|d| d.spec_sha16.clone());
+            .and_then(|iv| {
+                (!iv.lane_basis_vectors.is_empty())
+                    .then(|| iv.lane_basis_sha256.chars().take(16).collect::<String>())
+            })
+            .or_else(|| {
+                turn_spec
+                    .visit41_deflator
+                    .as_ref()
+                    .and_then(|d| d.spec_sha16.clone())
+            });
         let visit41_anchor_id = raw_span_out.visit41_anchor_id;
         let v41_whitened_max_lag4_cos = raw_span_out.v41_whitened_max_lag4_cos;
         let l23_clause_attn_mass = raw_span_out.l23_clause_attn_mass.clone();
         let opcode_logits_13 = raw_span_out.opcode_logits_13.clone();
+        let anchor_telemetry = ExoTurnAnchorTelemetry::from_turn_output(&raw_span_out);
+        let raw_deflated_intervention = raw_span_out.deflated_intervention.clone();
         let raw_thinking_truncated = raw_span_out.thinking_truncated;
         let raw_seq_len_after = raw_span_out.seq_len_after;
         let raw_span_out_for_tape = raw_span_out.clone();
@@ -3090,6 +3411,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             None,
                             Some(rewind_snap.clone()),
                             &completed,
+                            raw_deflated_intervention.clone(),
                             Some(call_val.clone()),
                             ok_out.clone(),
                             bpe_enc.as_ref(),
@@ -3291,13 +3613,16 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         };
                         (pnode.lease.clone(), pnode.episode.epistemic.posture)
                     };
-                    let mut updated_leases: Vec<(ActorNodeId, WorkspaceLease)> = Vec::new();
-                    let mut fork_kind = ExoForkKind::Subtasks;
+                    let mut updated_leases: Vec<(
+                        ActorNodeId,
+                        ExoForkKind,
+                        u64,
+                        WorkspaceLease,
+                    )> = Vec::new();
                     for sib_id in &active_children {
                         let Some(sib_node) = self.nodes.get(sib_id) else {
                             continue;
                         };
-                        fork_kind = sib_node.fork_kind;
                         let next_lease = if resolved_targets.contains(sib_id) {
                             match AttenuatedChildLease::for_subagent_grant(
                                 &actor_id,
@@ -3325,12 +3650,17 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         } else {
                             sib_node.lease.clone()
                         };
-                        updated_leases.push((sib_id.clone(), next_lease));
+                        updated_leases.push((
+                            sib_id.clone(),
+                            sib_node.fork_kind,
+                            sib_node.fork_batch_id,
+                            next_lease,
+                        ));
                     }
                     if target_err.is_none() {
-                        match validate_disjoint_sibling_leases(fork_kind, &updated_leases) {
+                        match validate_disjoint_grouped_sibling_leases(&updated_leases) {
                             Ok(()) => {
-                                for (sib_id, next_lease) in updated_leases {
+                                for (sib_id, _, _, next_lease) in updated_leases {
                                     self.sandbox
                                         .set_actor_lease(sib_id.actor_id(), next_lease.clone())?;
                                     if let Some(sib_node) = self.nodes.get_mut(&sib_id) {
@@ -3589,6 +3919,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     pre_snap,
                     post_snap,
                     &completed,
+                    raw_deflated_intervention,
                     parsed_call_opt.clone(),
                     tool_outcome.clone(),
                     bpe_enc.as_ref(),
@@ -3833,6 +4164,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             v41_whitened_max_lag4_cos,
             l23_clause_attn_mass,
             opcode_logits_13,
+            anchor_telemetry,
         });
 
         if let Some(resp_req) = defer_parent_integration {
@@ -3917,13 +4249,17 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             self.capture_request.clone()
         };
 
+        let first_batch_group = self
+            .nodes
+            .get(&prepared_batch[0].actor_id)
+            .map_or(0, |n| n.fork_batch_id);
         let eligible_turn0_speculative = prepared_batch.len() <= MAX_DEFLATED_SIBLINGS
             && prepared_batch.iter().all(|p| {
                 p.turn_idx_u32 == 0
-                    && self
-                        .nodes
-                        .get(&p.actor_id)
-                        .is_some_and(|n| n.fork_kind == ExoForkKind::Speculative)
+                    && self.nodes.get(&p.actor_id).is_some_and(|n| {
+                        n.fork_kind == ExoForkKind::Speculative
+                            && n.fork_batch_id == first_batch_group
+                    })
             })
             && {
                 let first = &prepared_batch[0];
@@ -3939,8 +4275,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 })
             };
 
-        let mut needs_deflated_kv_sync = false;
-        let raw_outputs = if eligible_turn0_speculative {
+        if eligible_turn0_speculative {
             let mut base_turn = prepared_batch[0].turn_spec.clone();
             base_turn.save_pre_turn_snapshot = None;
             base_turn.save_post_turn_snapshot = None;
@@ -3955,58 +4290,175 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 k_siblings: prepared_batch.len(),
                 stem_tokens: DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
                 gamma: DEFAULT_DEFLATED_SIBLING_GAMMA,
+                arm: InklingDiscoveryArm::Deflated,
                 whitener_spec,
                 basis_safetensors_out: None,
                 emit_basis_blob: false,
                 seed_base,
+                target_kv_slots: batch_slots.clone(),
+                baseline_turn_spans: Vec::new(),
             };
             worker.select_kv_slot(prepared_batch[0].kv_slot.as_str());
-            match worker.generate_deflated_siblings(deflated_req) {
-                Ok(reply) => {
-                    needs_deflated_kv_sync = true;
-                    if !reply.basis_vectors.is_empty() {
-                        let def_spec = if let Some(ref vault_dir) = self.deflation_vault_dir {
-                            build_deflation_wire_spec_safetensors(vault_dir, &reply.basis_vectors)?
+            let reply = worker.generate_deflated_siblings(deflated_req)?;
+            if reply.siblings.len() != prepared_batch.len() {
+                return Err(SchedulerError::Harness(
+                    HarnessInternalError::InvalidStateTransition {
+                        detail: format!(
+                            "batched deflated sibling generation returned {} outputs for {} sibling requests",
+                            reply.siblings.len(),
+                            prepared_batch.len()
+                        ),
+                    },
+                ));
+            }
+
+            let pooled_template = if !reply.basis_vectors.is_empty() {
+                Some(if let Some(ref vault_dir) = self.deflation_vault_dir {
+                    build_deflation_wire_spec_safetensors_with_gamma(
+                        vault_dir,
+                        &reply.basis_vectors,
+                        DEFAULT_DEFLATED_SIBLING_GAMMA,
+                    )?
+                } else {
+                    Visit41DeflationWireSpec {
+                        gamma: DEFAULT_DEFLATED_SIBLING_GAMMA,
+                        prior_whitened_vectors: reply.basis_vectors,
+                        rut_cosine_threshold: Some(0.98),
+                        spec_sha16: None,
+                        safetensors_path: None,
+                        safetensors_blob_sha256: reply.basis_blob_sha256,
+                        max_rut_lag: DEFAULT_MAX_RUT_LAG,
+                    }
+                })
+            } else {
+                None
+            };
+
+            let mut outcomes = Vec::with_capacity(prepared_batch.len());
+            for (mut prepared, raw_out) in prepared_batch.into_iter().zip(reply.siblings) {
+                if self
+                    .nodes
+                    .get(&prepared.actor_id)
+                    .is_some_and(|n| n.status == ActorRunStatus::Cancelled)
+                {
+                    continue;
+                }
+
+                // B1: Stamp this lane's exact Stage-A basis & seed onto `prepared.turn_spec`
+                // (never attributing the final pooled basis to earlier lanes!).
+                if let Some(ref interv) = raw_out.deflated_intervention {
+                    prepared.turn_spec.sampling.seed = Some(interv.effective_seed);
+                    if !interv.lane_basis_vectors.is_empty() {
+                        let lane_spec = if let Some(ref vault_dir) = self.deflation_vault_dir {
+                            build_deflation_wire_spec_safetensors_with_gamma(
+                                vault_dir,
+                                &interv.lane_basis_vectors,
+                                interv.gamma,
+                            )?
                         } else {
                             Visit41DeflationWireSpec {
-                                gamma: DEFAULT_DEFLATED_SIBLING_GAMMA,
-                                prior_whitened_vectors: reply.basis_vectors,
+                                gamma: interv.gamma,
+                                prior_whitened_vectors: interv.lane_basis_vectors.clone(),
                                 rut_cosine_threshold: Some(0.98),
-                                spec_sha16: None,
+                                spec_sha16: Some(
+                                    interv.lane_basis_sha256.chars().take(16).collect(),
+                                ),
                                 safetensors_path: None,
-                                safetensors_blob_sha256: reply.basis_blob_sha256,
+                                safetensors_blob_sha256: None,
                                 max_rut_lag: DEFAULT_MAX_RUT_LAG,
                             }
                         };
-                        for p in &mut prepared_batch {
-                            p.turn_spec.visit41_deflator = Some(def_spec.clone());
-                            if let Some(node) = self.nodes.get_mut(&p.actor_id) {
-                                node.episode.visit41_deflator_template = Some(def_spec.clone());
-                                node.episode.force_visit41_deflator = true;
-                            }
-                        }
+                        prepared.turn_spec.visit41_deflator = Some(lane_spec);
+                    } else {
+                        prepared.turn_spec.visit41_deflator = None;
                     }
-                    reply.siblings
+                } else if let Some(eff_seed) = raw_out.effective_seed {
+                    prepared.turn_spec.sampling.seed = Some(eff_seed);
                 }
-                Err(RuntimeError::WorkerFatal(WorkerFatalError::UnknownOp { .. })) => {
-                    let specs: Vec<ExoIsaTurnRequestSpec> =
-                        prepared_batch.iter().map(|p| p.turn_spec.clone()).collect();
-                    worker.generate_span_batch(specs, &capture)?
-                }
-                Err(other_err) => return Err(other_err.into()),
-            }
-        } else {
-            let specs: Vec<ExoIsaTurnRequestSpec> =
-                prepared_batch.iter().map(|p| p.turn_spec.clone()).collect();
-            worker.generate_span_batch(specs, &capture)?
-        };
 
-        if raw_outputs.len() != prepared_batch.len() {
+                if let Some(ref tmpl) = pooled_template {
+                    if let Some(node) = self.nodes.get_mut(&prepared.actor_id) {
+                        node.episode.visit41_deflator_template = Some(tmpl.clone());
+                        node.episode.force_visit41_deflator = true;
+                    }
+                }
+
+                // B1: Preserve the live deflated KV cache materialized into `prepared.kv_slot`
+                // by the worker; if the transport did not materialize `committed_kv_slot`, replay
+                // with `replay_deflated_turn` so numerical state is NEVER rebuilt without Visit-41 intervention!
+                let slot_already_committed =
+                    raw_out.committed_kv_slot.as_ref() == Some(&prepared.kv_slot);
+                if !slot_already_committed {
+                    let prefix_len = flatten_token_tape(&prepared.pre_turn_episode_state.context_tree)
+                        .total_tokens;
+                    let action_replay_spans = pen_spans_to_replay_spans(&raw_out.spans);
+                    worker.select_kv_slot(prepared.kv_slot.as_str());
+                    worker.splice_kv_slot(
+                        Collar4SpliceWireSpec {
+                            regime: ExoSpliceRegime::TipOfPhaseExact,
+                            prefix_unchanged_tokens: prefix_len,
+                            old_suffix_start_token: prefix_len,
+                            new_suffix_start_token: prefix_len,
+                            collar_tokens: 0,
+                        },
+                        Vec::new(),
+                        prepared.pre_snap.clone(),
+                    )?;
+                    if let Some(ref ps) = prepared.pre_snap {
+                        let expected_sha = compute_token_tape_prefix_sha256(
+                            &prepared.pre_turn_episode_state.context_tree,
+                            prefix_len,
+                        );
+                        if let Some(ref interv) = raw_out.deflated_intervention {
+                            worker.replay_from_snapshot_with_sha(
+                                ps.clone(),
+                                prefix_len,
+                                Some(expected_sha),
+                                Vec::new(),
+                                None,
+                            )?;
+                            worker.replay_deflated_turn(
+                                action_replay_spans,
+                                interv.clone(),
+                                prepared.post_snap.clone(),
+                            )?;
+                        } else {
+                            worker.replay_from_snapshot_with_sha(
+                                ps.clone(),
+                                prefix_len,
+                                Some(expected_sha),
+                                action_replay_spans,
+                                None,
+                            )?;
+                        }
+                    } else if let Some(ref interv) = raw_out.deflated_intervention {
+                        worker.replay_deflated_turn(
+                            action_replay_spans,
+                            interv.clone(),
+                            prepared.post_snap.clone(),
+                        )?;
+                    }
+                }
+
+                let out = self
+                    .finish_actor_turn_output(worker, prepared, raw_out)
+                    .await?;
+                outcomes.push(out);
+            }
+
+            let _ = self.sandbox.select_actor(self.root_id.actor_id());
+            return Ok(outcomes);
+        }
+
+        let specs: Vec<ExoIsaTurnRequestSpec> =
+            prepared_batch.iter().map(|p| p.turn_spec.clone()).collect();
+        let settled = worker.generate_span_batch_settled(specs, &capture)?;
+        if settled.len() != prepared_batch.len() {
             return Err(SchedulerError::Harness(
                 HarnessInternalError::InvalidStateTransition {
                     detail: format!(
-                        "batched sibling generation returned {} outputs for {} sibling requests",
-                        raw_outputs.len(),
+                        "batched sibling generation returned {} outcomes for {} sibling requests",
+                        settled.len(),
                         prepared_batch.len()
                     ),
                 },
@@ -4014,51 +4466,40 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         }
 
         let mut outcomes = Vec::with_capacity(prepared_batch.len());
-        for (prepared, raw_out) in prepared_batch.into_iter().zip(raw_outputs) {
-            if self
-                .nodes
-                .get(&prepared.actor_id)
-                .is_some_and(|n| n.status == ActorRunStatus::Cancelled)
-            {
-                continue;
-            }
-            if needs_deflated_kv_sync {
-                let prefix_len =
-                    flatten_token_tape(&prepared.pre_turn_episode_state.context_tree).total_tokens;
-                let action_replay_spans = pen_spans_to_replay_spans(&raw_out.spans);
-                worker.select_kv_slot(prepared.kv_slot.as_str());
-                worker.splice_kv_slot(
-                    Collar4SpliceWireSpec {
-                        regime: ExoSpliceRegime::TipOfPhaseExact,
-                        prefix_unchanged_tokens: prefix_len,
-                        old_suffix_start_token: prefix_len,
-                        new_suffix_start_token: prefix_len,
-                        collar_tokens: 0,
-                    },
-                    Vec::new(),
-                    prepared.pre_snap.clone(),
-                )?;
-                if let Some(ref ps) = prepared.pre_snap {
-                    let expected_sha = compute_token_tape_prefix_sha256(
-                        &prepared.pre_turn_episode_state.context_tree,
-                        prefix_len,
-                    );
-                    worker.replay_from_snapshot_with_sha(
-                        ps.clone(),
-                        prefix_len,
-                        Some(expected_sha),
-                        action_replay_spans,
-                        None,
-                    )?;
+        let mut first_failed_member: Option<(String, String)> = None;
+        for (prepared, member_outcome) in prepared_batch.into_iter().zip(settled) {
+            match member_outcome {
+                SpanBatchMemberOutcome::Committed { output, .. } => {
+                    if self
+                        .nodes
+                        .get(&prepared.actor_id)
+                        .is_some_and(|n| n.status == ActorRunStatus::Cancelled)
+                    {
+                        continue;
+                    }
+                    let out = self
+                        .finish_actor_turn_output(worker, prepared, *output)
+                        .await?;
+                    outcomes.push(out);
+                }
+                SpanBatchMemberOutcome::Failed { slot_id, error } => {
+                    if first_failed_member.is_none() {
+                        first_failed_member = Some((slot_id, error));
+                    }
                 }
             }
-            let out = self
-                .finish_actor_turn_output(worker, prepared, raw_out)
-                .await?;
-            outcomes.push(out);
         }
 
         let _ = self.sandbox.select_actor(self.root_id.actor_id());
+        if let Some((slot_id, error)) = first_failed_member {
+            return Err(RuntimeError::WorkerFatal(WorkerFatalError::RemoteWorkerError {
+                message: format!(
+                    "partial span batch failure on slot `{slot_id}` ({} committed lane(s) applied): {error}",
+                    outcomes.len()
+                ),
+            })
+            .into());
+        }
         Ok(outcomes)
     }
 
@@ -4189,6 +4630,7 @@ mod tests {
     struct ResumeProbeWorker {
         active_slot: String,
         slot_tokens: BTreeMap<String, Vec<u32>>,
+        slot_spans: BTreeMap<String, Vec<ReplaySuffixSpan>>,
         reset_calls: usize,
         fail_clone_probe: bool,
         scripted_turns: Vec<ExoIsaTurnOutput>,
@@ -4202,6 +4644,10 @@ mod tests {
         fn reset_session(&mut self) -> portia_runtime::Result<()> {
             self.reset_calls += 1;
             self.slot_tokens
+                .entry(self.active_slot.clone())
+                .or_default()
+                .clear();
+            self.slot_spans
                 .entry(self.active_slot.clone())
                 .or_default()
                 .clear();
@@ -4231,9 +4677,15 @@ mod tests {
             }
             let seq_len = self.slot_tokens.get(src).map_or(0, Vec::len);
             let existed = self.slot_tokens.contains_key(src);
+            let prefix_sha256 = existed.then(|| {
+                let spans = self.slot_spans.get(src).map(Vec::as_slice).unwrap_or(&[]);
+                crate::dom::compute_spans_prefix_sha256(spans, seq_len)
+            });
             if existed && src != dst {
                 let cloned = self.slot_tokens.get(src).cloned().unwrap_or_default();
                 self.slot_tokens.insert(dst.to_string(), cloned);
+                let cloned_sp = self.slot_spans.get(src).cloned().unwrap_or_default();
+                self.slot_spans.insert(dst.to_string(), cloned_sp);
             }
             Ok(ClonedKvSlotOutcome {
                 src_kv_slot: src.to_string(),
@@ -4241,23 +4693,31 @@ mod tests {
                 existed,
                 reprefilled: false,
                 seq_len,
+                prefix_sha256,
             })
         }
 
         fn prefill(
             &mut self,
-            _bank: CartridgeBank,
-            _pen: PenOwner,
+            bank: CartridgeBank,
+            pen: PenOwner,
             chunk: LotlNormalizedWireChunk,
             kv_disposition: KvPrefillDisposition,
             _capture: &CaptureRequest,
         ) -> portia_runtime::Result<PrefillOutcome> {
             let slot = self.slot_tokens.entry(self.active_slot.clone()).or_default();
+            let sp_slot = self.slot_spans.entry(self.active_slot.clone()).or_default();
             if matches!(kv_disposition, KvPrefillDisposition::ResetSessionKv) {
                 slot.clear();
+                sp_slot.clear();
             }
             let fake: Vec<u32> = chunk.as_str().bytes().map(|b| u32::from(b) + 1).collect();
             slot.extend_from_slice(&fake);
+            sp_slot.push(ReplaySuffixSpan {
+                bank,
+                pen,
+                token_ids: fake.clone(),
+            });
             Ok(PrefillOutcome {
                 token_ids: fake,
                 ..PrefillOutcome::default()
@@ -4266,17 +4726,24 @@ mod tests {
 
         fn prefill_token_batches(
             &mut self,
-            _bank: CartridgeBank,
-            _pen: PenOwner,
+            bank: CartridgeBank,
+            pen: PenOwner,
             batches: &[Vec<u32>],
             kv_disposition: KvPrefillDisposition,
         ) -> portia_runtime::Result<()> {
             let slot = self.slot_tokens.entry(self.active_slot.clone()).or_default();
+            let sp_slot = self.slot_spans.entry(self.active_slot.clone()).or_default();
             if matches!(kv_disposition, KvPrefillDisposition::ResetSessionKv) {
                 slot.clear();
+                sp_slot.clear();
             }
             for batch in batches {
                 slot.extend_from_slice(batch);
+                sp_slot.push(ReplaySuffixSpan {
+                    bank,
+                    pen,
+                    token_ids: batch.clone(),
+                });
             }
             Ok(())
         }
@@ -4316,11 +4783,15 @@ mod tests {
                 .as_ref()
                 .map_or("root", |s| s.as_str())
                 .to_string();
-            let slot = self.slot_tokens.entry(slot_name).or_default();
+            let slot = self.slot_tokens.entry(slot_name.clone()).or_default();
             for sp in &out.spans {
                 slot.extend_from_slice(&sp.token_ids);
             }
             out.seq_len_after = slot.len();
+            self.slot_spans
+                .entry(slot_name)
+                .or_default()
+                .extend(pen_spans_to_replay_spans(&out.spans));
             Ok(out)
         }
     }
@@ -4432,6 +4903,7 @@ mod tests {
             v41_whitened_max_lag4_cos: None,
             states_blob_sha256: None,
             opcode_logits_13: BTreeMap::new(),
+            ..ExoIsaTurnOutput::default()
         }
     }
 

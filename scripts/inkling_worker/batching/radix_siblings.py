@@ -506,6 +506,59 @@ class SharedPrefixRadixBranchCache:
     def sibling_delta_len(self, k_idx: int) -> int:
         return self._delta_lens_py[int(k_idx)]
 
+    def materialize_sibling_cache(self, k_idx: int) -> Any:
+        """Materialize sibling `k_idx`'s exact post-turn `48`-visit `DynamicCache` (`Global` prefix+delta KV,
+        `SWA` ring tail, and `192` `4`-tap `ShortConv` states) with independent tensor storage (`B1`)."""
+        k = int(k_idx)
+        if not 0 <= k < self.k_siblings:
+            raise ValueError(f"k_idx {k} out of range 0..{self.k_siblings}")
+        cache = prepare_sync_free_inkling_cache(self.text_config, device=self.device)
+        delta_len = self._delta_lens_py[k]
+        total_seq = self.prefix_len + delta_len
+        for layer in getattr(cache, "layers", ()):
+            if hasattr(layer, "record_past"):
+                layer.record_past = False
+        if total_seq <= 0:
+            return cache
+
+        max_swa_ring = max(1, self.sliding_window - 1)
+        for c_idx in range(self.total_visits):
+            layer = cache.layers[c_idx]
+            layer.device = self.device
+            layer.dtype = self.kv_dtype
+            layer.is_initialized = True
+            if c_idx in self.swa_slots:
+                swa = self.swa_slots[c_idx]
+                used = swa.prefix_ring_len + delta_len
+                keep = min(used, max_swa_ring)
+                lo = max(0, used - keep)
+                layer.keys = swa.ring_k[k : k + 1, :, lo:used, :].detach().clone()
+                layer.values = swa.ring_v[k : k + 1, :, lo:used, :].detach().clone()
+                layer.cumulative_length = total_seq
+            else:
+                gslot = self.global_slots[c_idx]
+                dk = gslot.delta_k[k : k + 1, :, :delta_len, :]
+                dv = gslot.delta_v[k : k + 1, :, :delta_len, :]
+                if self.prefix_len > 0:
+                    pk = gslot.prefix_k[:, :, : self.prefix_len, :]
+                    pv = gslot.prefix_v[:, :, : self.prefix_len, :]
+                    layer.keys = torch.cat([pk, dk], dim=2).contiguous()
+                    layer.values = torch.cat([pv, dv], dim=2).contiguous()
+                else:
+                    layer.keys = dk.detach().clone()
+                    layer.values = dv.detach().clone()
+                if hasattr(layer, "cumulative_length"):
+                    layer.cumulative_length = total_seq
+
+            slot_convs = self.conv_states[c_idx]
+            for s_idx in range(4):
+                c_st = slot_convs[s_idx][k : k + 1].detach().clone()
+                layer.conv_states[s_idx] = c_st
+                layer.is_conv_states_initialized[s_idx] = True
+                layer.has_previous_state[s_idx] = True
+                layer.conv_kernel_size[s_idx] = self.conv_kernel_size
+        return cache
+
     def set_single_sibling_mode(self, k_idx: int) -> None:
         """Select Single-Sibling Mode (`bsz = 1`) for Stage A sequential stem generation."""
         k = int(k_idx)

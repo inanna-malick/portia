@@ -154,9 +154,32 @@ fn tokenize_tml_v0_wire(wire: &str, enc: &dyn PlainBpeEncoder) -> Vec<u32> {
     out
 }
 
+fn truncate_replay_spans_in_place(spans: &mut Vec<ReplaySuffixSpan>, max_tokens: usize) {
+    let mut rem = max_tokens;
+    let mut kept = Vec::with_capacity(spans.len());
+    for sp in spans.drain(..) {
+        if rem == 0 {
+            break;
+        }
+        if sp.token_ids.len() <= rem {
+            rem -= sp.token_ids.len();
+            kept.push(sp);
+        } else {
+            kept.push(ReplaySuffixSpan {
+                bank: sp.bank,
+                pen: sp.pen,
+                token_ids: sp.token_ids[..rem].to_vec(),
+            });
+            rem = 0;
+        }
+    }
+    *spans = kept;
+}
+
 #[derive(Debug, Clone, Default)]
 struct ShadowSlotState {
     tokens: Vec<u32>,
+    spans: Vec<ReplaySuffixSpan>,
     snapshots: BTreeMap<SnapshotId, Vec<u32>>,
     prefill_chunks: Vec<String>,
 }
@@ -181,6 +204,12 @@ struct ExactPythonModelShadowWorker {
     page_call_count: usize,
     max_observed_resident_gpu_slots: usize,
     support_deflated_siblings: bool,
+    commit_deflated_target_slots: bool,
+    replayed_deflated_turns: Vec<(
+        String,
+        portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec,
+    )>,
+    fail_batch_slots: BTreeMap<String, String>,
 }
 
 impl ExactPythonModelShadowWorker {
@@ -202,6 +231,9 @@ impl ExactPythonModelShadowWorker {
             page_call_count: 0,
             max_observed_resident_gpu_slots: 0,
             support_deflated_siblings: true,
+            commit_deflated_target_slots: true,
+            replayed_deflated_turns: Vec::new(),
+            fail_batch_slots: BTreeMap::new(),
         }
     }
 
@@ -390,6 +422,7 @@ impl ExactPythonModelShadowWorker {
                 visit41_anchor_id: None,
                 states_blob_sha256: None,
                 opcode_logits_13: std::collections::BTreeMap::new(),
+                ..ExoIsaTurnOutput::default()
             },
             appended,
         )
@@ -433,31 +466,39 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         if src_slot == dst_slot && reprefill_spans.is_empty() && dst_role_bank.is_none() {
             let existed = self.slots.contains_key(src_slot);
             let seq_len = self.slots.get(src_slot).map_or(0, |s| s.tokens.len());
+            let prefix_sha256 = existed.then(|| {
+                let spans = self.slots.get(src_slot).map_or(&[][..], |s| s.spans.as_slice());
+                portia_exo::compute_spans_prefix_sha256(spans, seq_len)
+            });
             return Ok(ClonedKvSlotOutcome {
                 src_kv_slot: src_slot.to_string(),
                 dst_kv_slot: dst_slot.to_string(),
                 existed,
                 reprefilled: false,
                 seq_len,
+                prefix_sha256,
             });
         }
         let existed = self.slots.contains_key(src_slot) || !reprefill_spans.is_empty();
-        let tokens: Vec<u32> = if !reprefill_spans.is_empty() {
-            reprefill_spans
+        let (tokens, spans): (Vec<u32>, Vec<ReplaySuffixSpan>) = if !reprefill_spans.is_empty() {
+            let toks = reprefill_spans
                 .iter()
                 .flat_map(|s| s.token_ids.iter().copied())
-                .collect()
+                .collect();
+            (toks, reprefill_spans.clone())
         } else {
             self.slots
                 .get(src_slot)
-                .map(|s| s.tokens.clone())
+                .map(|s| (s.tokens.clone(), s.spans.clone()))
                 .unwrap_or_default()
         };
         let seq_len = tokens.len();
+        let prefix_sha256 = existed.then(|| portia_exo::compute_spans_prefix_sha256(&spans, seq_len));
         self.slots.insert(
             dst_slot.to_string(),
             ShadowSlotState {
                 tokens,
+                spans,
                 snapshots: BTreeMap::new(),
                 prefill_chunks: Vec::new(),
             },
@@ -474,6 +515,7 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
             existed,
             reprefilled: dst_role_bank.is_some() && seq_len > 0,
             seq_len,
+            prefix_sha256,
         })
     }
 
@@ -504,8 +546,8 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
 
     fn prefill(
         &mut self,
-        _bank: CartridgeBank,
-        _pen: PenOwner,
+        bank: CartridgeBank,
+        pen: PenOwner,
         chunk: LotlNormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
@@ -516,6 +558,11 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         let toks = tokenize_tml_v0_wire(chunk.as_str(), self.enc.as_ref());
         let slot = self.slots.entry(self.active_slot.clone()).or_default();
         slot.tokens.extend_from_slice(&toks);
+        slot.spans.push(ReplaySuffixSpan {
+            bank,
+            pen,
+            token_ids: toks.clone(),
+        });
         slot.prefill_chunks.push(chunk.into_inner());
         Ok(PrefillOutcome {
             token_ids: toks,
@@ -525,8 +572,8 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
 
     fn prefill_token_batches(
         &mut self,
-        _bank: CartridgeBank,
-        _pen: PenOwner,
+        bank: CartridgeBank,
+        pen: PenOwner,
         token_batches: &[Vec<u32>],
         kv_disposition: KvPrefillDisposition,
     ) -> RuntimeResult<()> {
@@ -536,6 +583,11 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         let slot = self.slots.entry(self.active_slot.clone()).or_default();
         for batch in token_batches {
             slot.tokens.extend_from_slice(batch);
+            slot.spans.push(ReplaySuffixSpan {
+                bank,
+                pen,
+                token_ids: batch.clone(),
+            });
             let mut diag = String::new();
             let mut raw_bytes = Vec::new();
             let flush_bytes = |raw: &mut Vec<u8>, out: &mut String| {
@@ -642,19 +694,19 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         }
 
         let (out, appended) = self.synthesize_turn_output(&spec, scripted, base_len);
-        self.slots
-            .entry(slot_key)
-            .or_default()
-            .tokens
-            .extend_from_slice(&appended);
+        let slot_entry = self.slots.entry(slot_key).or_default();
+        slot_entry.tokens.extend_from_slice(&appended);
+        slot_entry
+            .spans
+            .extend(portia_exo::pen_spans_to_replay_spans(&out.spans));
         Ok(out)
     }
 
-    fn generate_span_batch(
+    fn generate_span_batch_settled(
         &mut self,
         specs: Vec<ExoIsaTurnRequestSpec>,
         capture: &CaptureRequest,
-    ) -> RuntimeResult<Vec<GeneratedSpanOutcome>> {
+    ) -> RuntimeResult<Vec<portia_runtime::stdio_client::SpanBatchMemberOutcome>> {
         let slots: Vec<String> = specs
             .iter()
             .map(|s| {
@@ -668,7 +720,25 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         self.batched_span_slots.push(slots);
         specs
             .into_iter()
-            .map(|spec| self.generate_span(spec, capture))
+            .map(|spec| {
+                let slot_id = spec
+                    .kv_slot
+                    .as_ref()
+                    .expect("batched sibling spec MUST carry explicit spec.kv_slot")
+                    .as_str()
+                    .to_string();
+                if let Some(err_msg) = self.fail_batch_slots.remove(&slot_id) {
+                    return Ok(portia_runtime::stdio_client::SpanBatchMemberOutcome::Failed {
+                        slot_id,
+                        error: err_msg,
+                    });
+                }
+                let out = self.generate_span(spec, capture)?;
+                Ok(portia_runtime::stdio_client::SpanBatchMemberOutcome::Committed {
+                    slot_id,
+                    output: Box::new(out),
+                })
+            })
             .collect()
     }
 
@@ -695,25 +765,30 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
             request.whitener_spec.clone(),
         ));
 
-        // Pop each sibling's Turn-0 script in slot order without mutating `self.slots` (mirroring
-        // Python's ephemeral `SharedPrefixRadixBranchCache`!).
-        let prefix = base_slot
-            .rsplit_once('+')
-            .map(|(p, _)| format!("{p}+"))
-            .unwrap_or_default();
-        let mut sib_slots: Vec<String> = self
-            .slots
-            .keys()
-            .filter(|k| {
-                if prefix.is_empty() {
-                    !self.scripts_by_slot.get(*k).is_none_or(VecDeque::is_empty)
-                } else {
-                    k.starts_with(&prefix)
-                        && !self.scripts_by_slot.get(*k).is_none_or(VecDeque::is_empty)
-                }
-            })
-            .cloned()
-            .collect();
+        let mut sib_slots: Vec<String> = if !request.target_kv_slots.is_empty() {
+            request
+                .target_kv_slots
+                .iter()
+                .map(|s| s.as_str().to_string())
+                .collect()
+        } else {
+            let prefix = base_slot
+                .rsplit_once('+')
+                .map(|(p, _)| format!("{p}+"))
+                .unwrap_or_default();
+            self.slots
+                .keys()
+                .filter(|k| {
+                    if prefix.is_empty() {
+                        !self.scripts_by_slot.get(*k).is_none_or(VecDeque::is_empty)
+                    } else {
+                        k.starts_with(&prefix)
+                            && !self.scripts_by_slot.get(*k).is_none_or(VecDeque::is_empty)
+                    }
+                })
+                .cloned()
+                .collect()
+        };
         if sib_slots.len() != request.k_siblings {
             sib_slots = self
                 .scripts_by_slot
@@ -725,12 +800,14 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         }
         assert_eq!(sib_slots.len(), request.k_siblings);
 
+        let seed_base = request.seed_base.unwrap_or(0);
+        let base_prefix_tokens = self.slot_tokens(&base_slot).to_vec();
         let mut siblings = Vec::with_capacity(request.k_siblings);
         let mut basis_vectors = Vec::with_capacity(request.k_siblings);
         for (idx, s_slot) in sib_slots.iter().enumerate() {
             assert_eq!(
                 self.slot_tokens(s_slot),
-                self.slot_tokens(&base_slot),
+                base_prefix_tokens.as_slice(),
                 "Speculative sibling `{s_slot}` prefix diverged from `{base_slot}`!"
             );
             let scripted = self
@@ -738,8 +815,45 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
                 .get_mut(s_slot)
                 .and_then(VecDeque::pop_front)
                 .unwrap_or_else(|| panic!("missing Turn-0 speculative script for `{s_slot}`"));
-            let (out, _) =
+            let (mut out, appended) =
                 self.synthesize_turn_output(&request.base_turn, scripted, shared_prefix_seq_len);
+            let lane_basis = basis_vectors.clone();
+            let lane_sha =
+                portia_core::relay::protocol::inkling_exo_isa::compute_lane_basis_sha256(&lane_basis);
+            let eff_seed = seed_base.wrapping_add(idx as u64);
+            out.effective_seed = Some(eff_seed);
+            out.discovery_arm = Some(request.arm);
+            out.deflated_intervention = Some(
+                portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec {
+                    arm: request.arm,
+                    lane_index: idx,
+                    effective_seed: eff_seed,
+                    gamma: request.gamma,
+                    active_token_windows: vec![(2, 6)],
+                    lane_basis_vectors: lane_basis,
+                    lane_basis_sha256: lane_sha,
+                    whitener_spec: request.whitener_spec.clone(),
+                },
+            );
+            if self.commit_deflated_target_slots && !request.target_kv_slots.is_empty() {
+                let target_slot = &request.target_kv_slots[idx];
+                let slot_entry = self.slots.entry(target_slot.as_str().to_string()).or_default();
+                let pre_snap = SnapshotId::new(format!("{target_slot}_pre_t0"));
+                let cur_prefix = slot_entry.tokens.clone();
+                slot_entry.snapshots.insert(pre_snap, cur_prefix);
+                slot_entry.tokens.extend_from_slice(&appended);
+                slot_entry
+                    .spans
+                    .extend(portia_exo::pen_spans_to_replay_spans(&out.spans));
+                out.committed_kv_slot = Some(target_slot.clone());
+            } else {
+                for target_slot in &request.target_kv_slots {
+                    let slot_entry = self.slots.entry(target_slot.as_str().to_string()).or_default();
+                    let pre_snap = SnapshotId::new(format!("{target_slot}_pre_t0"));
+                    let cur_prefix = slot_entry.tokens.clone();
+                    slot_entry.snapshots.insert(pre_snap, cur_prefix);
+                }
+            }
             siblings.push(out);
             let mut row = vec![0.0_f32; 8];
             row[idx % 8] = 1.0;
@@ -752,9 +866,34 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
             basis_rank: request.k_siblings,
             shared_prefix_seq_len,
             max_pairwise_whitened_abs_cos: 0.0,
+            discovery_arm: request.arm,
             basis_safetensors_path: None,
             basis_vectors,
             basis_blob_sha256: None,
+            baseline_k_div_cursors: Vec::new(),
+        })
+    }
+
+    fn replay_deflated_turn(
+        &mut self,
+        spans: Vec<ReplaySuffixSpan>,
+        intervention: portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec,
+        save_post_turn_snapshot: Option<SnapshotId>,
+    ) -> RuntimeResult<portia_runtime::stdio_client::ReplayedDeflatedTurnOutcome> {
+        intervention.validate("shadow.replay_deflated_turn")?;
+        self.replayed_deflated_turns
+            .push((self.active_slot.clone(), intervention));
+        let slot = self.slots.entry(self.active_slot.clone()).or_default();
+        for sp in &spans {
+            slot.tokens.extend_from_slice(&sp.token_ids);
+            slot.spans.push(sp.clone());
+        }
+        if let Some(post_snap) = save_post_turn_snapshot {
+            let cur = slot.tokens.clone();
+            slot.snapshots.insert(post_snap, cur);
+        }
+        Ok(portia_runtime::stdio_client::ReplayedDeflatedTurnOutcome {
+            seq_len_after: slot.tokens.len(),
         })
     }
 
@@ -816,10 +955,12 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
             self.active_slot
         );
         slot.tokens = saved;
+        truncate_replay_spans_in_place(&mut slot.spans, prefix_unchanged_tokens);
         let mut replayed = 0usize;
         for sp in &suffix_spans {
             replayed += sp.token_ids.len();
             slot.tokens.extend_from_slice(&sp.token_ids);
+            slot.spans.push(sp.clone());
         }
         let seq_len_after = slot.tokens.len();
         if let Some(post_snap) = save_post_replay_snapshot {
@@ -858,8 +999,10 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
             .prefix_unchanged_tokens
             .saturating_sub(splice.collar_tokens);
         slot.tokens.truncate(recompute_from);
+        truncate_replay_spans_in_place(&mut slot.spans, recompute_from);
         for span in &replacement_spans {
             slot.tokens.extend_from_slice(&span.token_ids);
+            slot.spans.push(span.clone());
         }
         let seq_len_after = slot.tokens.len();
         if let Some(post_snap) = save_post_splice_snapshot {
@@ -2977,4 +3120,441 @@ async fn persisted_scheduler_tree_resumes_cleanly_across_fork_pause_with_live_ch
         .expect("replay_root_on_cpu");
     assert_eq!(replayed_state.epistemic, final_receipt.final_root_epistemic);
     assert_eq!(summary.turns_executed, 3);
+}
+
+#[tokio::test]
+async fn b1_b6_b7_b8_deflated_lane_provenance_cold_replay_partial_batch_prefix_hash_and_speculative_scoping()
+{
+    let owned_set = |paths: &[&str]| -> OwnedPathSet {
+        OwnedPathSet::Prefixes(
+            paths
+                .iter()
+                .map(|p| WorkspaceRelPath::new(*p).unwrap())
+                .collect(),
+        )
+    };
+
+    // ── Part 1 (B1 + B8): Fail-closed UnknownOp, per-lane basis/seed provenance, `!committed_kv_slot`
+    //    + cold `resume_persisted_tree` `replay_deflated_turn`, writable Speculative `Respond` gate,
+    //    and `fork_batch_id`-scoped cancellation preserving concurrent `Subtasks` unmerged work! ──
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("b1_b8_repo");
+    init_git_repo_with_checks(
+        &repo,
+        &[("src/sol.py", "ANS = 0\n"), ("docs/notes.md", "NOTE = 0\n")],
+        &[("solution", "import src.sol; assert src.sol.ANS == 42")],
+    );
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init jj");
+
+    let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
+    worker.commit_deflated_target_slots = false;
+
+    // Root spawns a `Subtasks` child (`impl/notes` on `docs/notes.md`) AND a `Speculative` group
+    // (`cand/a`, `cand/b`, `cand/c` on `src/sol.py`)!
+    // First fork `Subtasks` (`impl/notes` + `impl/helper` so we also test `MsgSubagent` grant disjointness):
+    worker.push_json(
+        "root",
+        ExoChannel::Fork,
+        &ForkRequest {
+            kind: ExoForkKind::Subtasks,
+            subtasks: NonEmptyVec::singleton(subtask(
+                "impl/notes",
+                ExoRoleStance::Implementer,
+                ForkBootMode::DoorwayFresh,
+                owned_set(&["docs/notes.md"]),
+                "Update docs/notes.md.",
+            )),
+        },
+    );
+    worker.push_json(
+        "impl/notes",
+        ExoChannel::MsgParent,
+        &msg_parent_req("Wake root so root can fork speculative group too.", false),
+    );
+    worker.push_json(
+        "root",
+        ExoChannel::Fork,
+        &ForkRequest {
+            kind: ExoForkKind::Speculative,
+            subtasks: NonEmptyVec::from_head_tail(
+                subtask(
+                    "cand/a",
+                    ExoRoleStance::Implementer,
+                    ForkBootMode::DoorwayFresh,
+                    owned_set(&["src/sol.py"]),
+                    "Try sol.",
+                ),
+                [
+                    subtask(
+                        "cand/b",
+                        ExoRoleStance::Implementer,
+                        ForkBootMode::DoorwayFresh,
+                        owned_set(&["src/sol.py"]),
+                        "Try sol.",
+                    ),
+                    subtask(
+                        "cand/c",
+                        ExoRoleStance::Implementer,
+                        ForkBootMode::DoorwayFresh,
+                        owned_set(&["src/sol.py"]),
+                        "Try sol.",
+                    ),
+                ],
+            ),
+        },
+    );
+
+    let cfg = ActorSchedulerConfig {
+        max_tree_depth: 3,
+        max_concurrent_gpu_slots: 5,
+        max_children_per_fork: 4,
+        max_sibling_batch_size: 3,
+        max_total_turns: 32,
+        ..ActorSchedulerConfig::default()
+    };
+    let mut sched = ActorScheduler::boot_root(
+        &mut worker,
+        sandbox,
+        "Solve src/sol.py and update docs/notes.md.",
+        TmlReasoningEffort::XHigh099,
+        cfg.clone(),
+        500,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot_root");
+
+    // Step root Fork(`impl/notes`), `impl/notes` MsgParent(non-blocking), and root Fork(`Speculative`):
+    sched.step_next_turn(&mut worker).await.expect("root fork subtasks");
+    sched.step_next_turn(&mut worker).await.expect("impl/notes msg_parent");
+    sched.step_next_turn(&mut worker).await.expect("root fork speculative");
+
+    // B8: Before editing/committing, writable Speculative child `cand/a` is `Clean` -> `Respond` MUST be sealed!
+    let cand_a_ep = &sched
+        .node(&ActorNodeId(ActorId::new("cand/a").unwrap()))
+        .unwrap()
+        .episode
+        .epistemic;
+    assert_eq!(cand_a_ep.posture, WorktreePosture::Clean);
+    assert!(
+        !legal_channels(cand_a_ep).contains(ExoChannel::Respond),
+        "writable Speculative child must NOT allow Respond before VerifiedDiff (B8)"
+    );
+
+    // Have `impl/notes` edit, commit, and finish into `completed_unmerged_children` BEFORE `cand/a` wins:
+    worker.push_json(
+        "impl/notes",
+        ExoChannel::Edit,
+        &single_edit("docs/notes.md", "NOTE = 0", "NOTE = 9"),
+    );
+    worker.push_json(
+        "impl/notes",
+        ExoChannel::Commit,
+        &commit_check("notes", "source_syntax"),
+    );
+    worker.push_json(
+        "impl/notes",
+        ExoChannel::Respond,
+        &respond_ok("notes ready", &["docs/notes.md"]),
+    );
+
+    // B1: Verify `support_deflated_siblings = false` fails closed instead of silently falling back!
+    for cand in ["cand/a", "cand/b", "cand/c"] {
+        worker.push_json(
+            cand,
+            ExoChannel::Edit,
+            &single_edit("src/sol.py", "ANS = 0", "ANS = 42"),
+        );
+    }
+    worker.support_deflated_siblings = false;
+    let unsup_err = sched
+        .step_runnable_siblings_batched(&mut worker)
+        .await
+        .expect_err("unsupported generate_deflated_siblings must fail closed (B1)");
+    assert!(
+        unsup_err.to_string().contains("generate_deflated_siblings"),
+        "unexpected error: {unsup_err}"
+    );
+    worker.support_deflated_siblings = true;
+
+    // Now run the 3 speculative siblings batched with `commit_deflated_target_slots = false`:
+    let spec_t0 = sched
+        .step_runnable_siblings_batched(&mut worker)
+        .await
+        .expect("speculative batched turn 0");
+    assert_eq!(spec_t0.len(), 3);
+    assert_eq!(
+        worker.replayed_deflated_turns.len(),
+        3,
+        "scheduler must invoke replay_deflated_turn when committed_kv_slot is absent (B1)"
+    );
+    assert_eq!(worker.replayed_deflated_turns[0].1.lane_basis_vectors.len(), 0);
+    assert_eq!(worker.replayed_deflated_turns[1].1.lane_basis_vectors.len(), 1);
+    assert_eq!(worker.replayed_deflated_turns[2].1.lane_basis_vectors.len(), 2);
+
+    // Verify per-lane `rng_seed` and `deflation_spec_sha16` on `turn_records`:
+    let cand_t0_recs: Vec<_> = sched
+        .turn_records()
+        .iter()
+        .filter(|r| r.actor_id.as_str().starts_with("cand/"))
+        .collect();
+    assert_eq!(cand_t0_recs.len(), 3);
+    assert_eq!(cand_t0_recs[0].deflation_spec_sha16, None);
+    assert!(cand_t0_recs[1].deflation_spec_sha16.is_some());
+    assert!(cand_t0_recs[2].deflation_spec_sha16.is_some());
+    assert_ne!(
+        cand_t0_recs[1].deflation_spec_sha16,
+        cand_t0_recs[2].deflation_spec_sha16,
+        "lane 1 and lane 2 must record distinct per-lane basis digests, not the pooled digest (B1)"
+    );
+    assert_eq!(
+        cand_t0_recs[1].rng_seed,
+        cand_t0_recs[0].rng_seed.wrapping_add(1)
+    );
+    assert_eq!(
+        cand_t0_recs[2].rng_seed,
+        cand_t0_recs[0].rng_seed.wrapping_add(2)
+    );
+
+    // Step `impl/notes` to completion so it sits in `root.completed_unmerged_children`:
+    while sched
+        .node(&ActorNodeId(ActorId::new("impl/notes").unwrap()))
+        .unwrap()
+        .status
+        == ActorRunStatus::Runnable
+    {
+        sched.step_next_turn(&mut worker).await.expect("step impl/notes");
+    }
+
+    // Export persisted scheduler tree and cold-resume on a brand-new worker (`warm_kv_already_live = false`):
+    // `cold_replay_context_tree_on_selected_slot` MUST invoke `replay_deflated_turn` for all 3 speculative children!
+    let saved_tree = sched.export_persisted_state();
+    drop(sched);
+    let fresh_sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::open_existing(&repo).expect("open sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("reattach sb");
+    let mut cold_worker = ExactPythonModelShadowWorker::new_byte_bpe();
+    cold_worker.push_json("cand/a", ExoChannel::Commit, &commit_check("solution", "solution"));
+    cold_worker.push_json("cand/b", ExoChannel::Read, &read_span("src/sol.py", 1, 1));
+    cold_worker.push_json("cand/c", ExoChannel::Read, &read_span("src/sol.py", 1, 1));
+    cold_worker.push_json(
+        "cand/a",
+        ExoChannel::Respond,
+        &respond_ok("cand/a verified winner", &["src/sol.py"]),
+    );
+    cold_worker.push_json("cand/b", ExoChannel::Read, &read_span("src/sol.py", 1, 1));
+    cold_worker.push_json("cand/c", ExoChannel::Read, &read_span("src/sol.py", 1, 1));
+    cold_worker.push_json("root", ExoChannel::Commit, &commit_check("solution", "solution"));
+    cold_worker.push_json(
+        "root",
+        ExoChannel::Respond,
+        &respond_ok("both sol and notes merged", &["src/sol.py", "docs/notes.md"]),
+    );
+
+    let mut resumed_sched = ActorScheduler::resume_persisted_tree(
+        &mut cold_worker,
+        fresh_sb,
+        saved_tree,
+        cfg.clone(),
+        500,
+        Arc::new(BytePlusOneBpeEncoder),
+        false,
+    )
+    .await
+    .expect("cold resume_persisted_tree");
+    assert_eq!(
+        cold_worker.replayed_deflated_turns.len(),
+        3,
+        "cold replay of persisted tree must replay deflated turns with exact intervention (B1)"
+    );
+
+    let final_rec = resumed_sched
+        .run_until_root_done(&mut cold_worker)
+        .await
+        .expect("finish resumed episode");
+    assert!(matches!(
+        final_rec.root_status,
+        ActorRunStatus::Completed { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/sol.py")).unwrap(),
+        "ANS = 42\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("docs/notes.md")).unwrap(),
+        "NOTE = 9\n",
+        "Speculative winner cand/a MUST NOT wipe completed_unmerged_children from independent Subtasks (B8)!"
+    );
+
+    // ── Part 2 (B6): Partial batch failure applies committed lane before returning failed lane error ──
+    let repo_b6 = tmp.path().join("b6_repo");
+    init_git_repo(&repo_b6, &[("src/a.py", "A = 0\n"), ("src/b.py", "B = 0\n")]);
+    let sb_b6 = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_b6).expect("sb_b6"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init sb_b6");
+    let mut worker_b6 = ExactPythonModelShadowWorker::new_byte_bpe();
+    worker_b6.push_json(
+        "root",
+        ExoChannel::Fork,
+        &ForkRequest {
+            kind: ExoForkKind::Subtasks,
+            subtasks: NonEmptyVec::from_head_tail(
+                subtask(
+                    "sub/a",
+                    ExoRoleStance::Implementer,
+                    ForkBootMode::DoorwayFresh,
+                    owned_set(&["src/a.py"]),
+                    "Set A = 5.",
+                ),
+                [subtask(
+                    "sub/b",
+                    ExoRoleStance::Implementer,
+                    ForkBootMode::DoorwayFresh,
+                    owned_set(&["src/b.py"]),
+                    "Set B = 6.",
+                )],
+            ),
+        },
+    );
+    worker_b6.push_json(
+        "sub/a",
+        ExoChannel::Edit,
+        &single_edit("src/a.py", "A = 0", "A = 5"),
+    );
+    worker_b6
+        .fail_batch_slots
+        .insert("sub+b".to_string(), "simulated lane OOM".to_string());
+
+    let mut sched_b6 = ActorScheduler::boot_root(
+        &mut worker_b6,
+        sb_b6,
+        "Test partial batch settlement.",
+        TmlReasoningEffort::XHigh099,
+        cfg.clone(),
+        606,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot sched_b6");
+    sched_b6.step_next_turn(&mut worker_b6).await.expect("fork sub/a + sub/b");
+    let partial_err = sched_b6
+        .step_runnable_siblings_batched(&mut worker_b6)
+        .await
+        .expect_err("partial batch failure must return error for failed lane");
+    assert!(partial_err.to_string().contains("sub+b"));
+    assert_eq!(
+        sched_b6.turn_records().len(),
+        2,
+        "committed sibling sub/a MUST be applied before returning partial batch error (B6)"
+    );
+
+    // ── Part 3 (B7): Warm slot prefix_sha256 mismatch falls back to cold replay; corrupted spans rejected ──
+    let mut persisted_b6 = sched_b6
+        .node(&ActorNodeId(ActorId::new("sub/a").unwrap()))
+        .unwrap()
+        .episode
+        .clone();
+    let expected_sub_a_len = flatten_token_tape(&persisted_b6.context_tree).total_tokens;
+    // Corrupt the cached token in `worker_b6` for `"root"` while keeping `seq_len <= total_tokens`:
+    let repo_b7 = tmp.path().join("b7_repo");
+    init_git_repo(&repo_b7, &[("src/a.py", "A = 5\n")]);
+    let sb_b7 = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_b7).expect("sb_b7"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init sb_b7");
+    worker_b6.slots.insert(
+        "root".to_string(),
+        ShadowSlotState {
+            tokens: vec![999; 4],
+            spans: vec![ReplaySuffixSpan {
+                bank: CartridgeBank::Base,
+                pen: PenOwner::HarnessPen,
+                token_ids: vec![999; 4],
+            }],
+            snapshots: BTreeMap::new(),
+            prefill_chunks: Vec::new(),
+        },
+    );
+    persisted_b6.epistemic.actor_role = portia_exo::ExoActorRole::RootSupervisor;
+    persisted_b6.epistemic.child_fork_kind = None;
+    let _sched_b7 = ActorScheduler::resume_persisted_root(
+        &mut worker_b6,
+        sb_b7,
+        persisted_b6.clone(),
+        1,
+        ActorSchedulerConfig::default(),
+        707,
+        Arc::new(BytePlusOneBpeEncoder),
+        true,
+    )
+    .await
+    .expect("mismatched warm prefix_sha256 must fall back cleanly to cold replay (B7)");
+    assert_eq!(
+        worker_b6.slot_tokens("root").len(),
+        expected_sub_a_len,
+        "shortened/corrupted warm slot must be cold-replayed to full expected length (B7)"
+    );
+
+    // Corrupt `action_spans` so it disagrees with `action_tokens` -> must reject fail-closed:
+    let mut bad_state = persisted_b6;
+    for child in &mut bad_state.context_tree.children {
+        if let portia_exo::ContextNode::TurnRecord(ref mut rec) = child.label {
+            rec.action_spans.clear();
+            rec.action_spans.push(ReplaySuffixSpan {
+                bank: CartridgeBank::Base,
+                pen: PenOwner::HarnessPen,
+                token_ids: vec![1, 2, 3],
+            });
+        }
+    }
+    let repo_b7_bad = tmp.path().join("b7_bad_repo");
+    init_git_repo(&repo_b7_bad, &[("src/a.py", "A = 5\n")]);
+    let sb_b7_bad = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_b7_bad).expect("sb_b7_bad"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init sb_b7_bad");
+    let span_err = match ActorScheduler::resume_persisted_root(
+        &mut worker_b6,
+        sb_b7_bad,
+        bad_state,
+        1,
+        ActorSchedulerConfig::default(),
+        707,
+        Arc::new(BytePlusOneBpeEncoder),
+        false,
+    )
+    .await
+    {
+        Ok(_) => panic!("corrupted action_spans != action_tokens must fail closed"),
+        Err(e) => e,
+    };
+    assert!(
+        span_err.to_string().contains("action_spans"),
+        "expected action_spans error, got: {span_err}"
+    );
 }

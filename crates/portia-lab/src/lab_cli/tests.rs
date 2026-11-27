@@ -701,6 +701,7 @@ pq.write_table(attn, os.path.join(d, "attn_spans.parquet"))
         v41_whitened_max_lag4_cos: Some(0.995),
         l23_clause_attn_mass: vec![0.01, 0.25],
         opcode_logits_13: Default::default(),
+        anchor_telemetry: None,
     };
     std::fs::write(&jsonl_file, format!("{sample_rec}\n")).expect("write jsonl");
 
@@ -761,7 +762,35 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
     let tmp = tempfile::tempdir().expect("tempdir");
     let d1_dir = tmp.path().join("d1_canonical");
 
-    // 1. Canonical 4-file D1 bundle via `write_episode_anchors_parquet` + `backfill_episode_h0_pass_parquet`:
+    // 1. Canonical 4-file D1 bundle via `write_episode_anchors_parquet` + `backfill_episode_h0_pass_parquet`
+    //    using real worker-measured per-head `ExoWireAttnSpanRow` telemetry (`B4`: `0` fabricated Visit-47/head-0 rows!):
+    let mk_attn_tel = |aid: i64, mass: f32| {
+        portia_exo::scheduler::ExoTurnAnchorTelemetry {
+            discovery_arm: None,
+            lane_basis_sha256: None,
+            opcode_margin_logits: None,
+            visit41_valid: Some(true),
+            captured_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
+            anchor_valid_mask: vec![true],
+            anchor_mask: std::collections::BTreeMap::from([(ExoAnchorKind::CotEndHandoff, true)]),
+            anchor_ids_by_kind: std::collections::BTreeMap::from([(
+                ExoAnchorKind::CotEndHandoff,
+                aid,
+            )]),
+            anchor_token_indices: std::collections::BTreeMap::new(),
+            anchor_emitted_token_ids: std::collections::BTreeMap::new(),
+            anchor_opcode_margins: std::collections::BTreeMap::new(),
+            top8_expert_fires: Vec::new(),
+            attn_spans: vec![portia_core::relay::protocol::inkling_exo_isa::ExoWireAttnSpanRow {
+                anchor_id: aid,
+                anchor_kind: ExoAnchorKind::CotEndHandoff,
+                visit_idx: 47,
+                head_id: 3,
+                span_kind: "goal_clause_0".to_string(),
+                attn_mass: mass,
+            }],
+        }
+    };
     let turn0 = ActorTurnStreamRecord {
         global_step: 0,
         actor_id: ActorId::new("root<script>alert(1)</script>").unwrap_or_else(|_| ActorId::root()),
@@ -777,10 +806,11 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         posture_after: WorktreePosture::Clean,
         outcome_ok: true,
         deflation_spec_sha16: None,
-        visit41_anchor_id: None,
+        visit41_anchor_id: Some(0),
         v41_whitened_max_lag4_cos: Some(0.32),
         l23_clause_attn_mass: vec![0.40],
         opcode_logits_13: Default::default(),
+        anchor_telemetry: Some(mk_attn_tel(0, 0.40)),
     };
     let turn1 = ActorTurnStreamRecord {
         global_step: 1,
@@ -799,10 +829,11 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         posture_after: WorktreePosture::Clean,
         outcome_ok: true,
         deflation_spec_sha16: None,
-        visit41_anchor_id: None,
+        visit41_anchor_id: Some(1),
         v41_whitened_max_lag4_cos: Some(0.991),
         l23_clause_attn_mass: vec![0.16],
         opcode_logits_13: Default::default(),
+        anchor_telemetry: Some(mk_attn_tel(1, 0.16)),
     };
 
     let anchors_pq = write_episode_anchors_parquet(
@@ -1071,6 +1102,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
                 v41_whitened_max_lag4_cos: None,
                 l23_clause_attn_mass: Vec::new(),
                 opcode_logits_13: Default::default(),
+                anchor_telemetry: None,
             });
         }
         let lines: String = recs
@@ -1161,6 +1193,7 @@ fn trace_cli_resolves_and_queries_multiple_jsonl_files_inside_colon_paths() {
         v41_whitened_max_lag4_cos: Some(0.21),
         l23_clause_attn_mass: vec![0.45],
         opcode_logits_13: Default::default(),
+        anchor_telemetry: None,
     };
     let stream_line = serde_json::json!({
         "episode_id": "ep-colon-1",

@@ -794,6 +794,7 @@ pub fn arb_exo_isa_turn_output() -> BoxedStrategy<ExoIsaTurnOutput> {
                     visit41_anchor_id,
                     states_blob_sha256,
                     opcode_logits_13: BTreeMap::new(),
+                    ..ExoIsaTurnOutput::default()
                 }
             },
         )
@@ -801,14 +802,19 @@ pub fn arb_exo_isa_turn_output() -> BoxedStrategy<ExoIsaTurnOutput> {
 }
 
 /// Strategy generating validated `ExoDeflatedSiblingsRequest` instances (`k_siblings` in `1..=8`,
-/// `stem_tokens` in `1..=256`, `gamma` in `(0.0, 2.0]`).
+/// `stem_tokens` in `1..=256`, `gamma` in `(0.0, 2.0]` or `0.0` on control arms).
 pub fn arb_exo_deflated_siblings_request() -> BoxedStrategy<ExoDeflatedSiblingsRequest> {
-    let gamma = (1u32..=256u32).prop_map(|k| f64::from(k) / 128.0);
+    use crate::relay::protocol::inkling_exo_isa::InklingDiscoveryArm;
+    let arm_and_gamma = prop_oneof![
+        (1u32..=256u32).prop_map(|k| (InklingDiscoveryArm::Deflated, f64::from(k) / 128.0)),
+        (0u32..=256u32).prop_map(|k| (InklingDiscoveryArm::Random, f64::from(k) / 128.0)),
+        (0u32..=256u32).prop_map(|k| (InklingDiscoveryArm::ShamDeflate, f64::from(k) / 128.0)),
+    ];
     (
         arb_exo_isa_turn_request_spec(),
         1usize..=MAX_DEFLATED_SIBLINGS,
         1usize..=MAX_DEFLATED_SIBLING_STEM_TOKENS,
-        gamma,
+        arm_and_gamma,
         prop::option::of(arb_visit41_deflation_wire_spec()),
         prop::option::of(arb_nonempty_rel_path()),
         any::<bool>(),
@@ -819,7 +825,7 @@ pub fn arb_exo_deflated_siblings_request() -> BoxedStrategy<ExoDeflatedSiblingsR
                 base_turn,
                 k_siblings,
                 stem_tokens,
-                gamma,
+                (arm, gamma),
                 whitener_spec,
                 basis_safetensors_out,
                 emit_basis_blob,
@@ -829,10 +835,13 @@ pub fn arb_exo_deflated_siblings_request() -> BoxedStrategy<ExoDeflatedSiblingsR
                 k_siblings,
                 stem_tokens,
                 gamma,
+                arm,
                 whitener_spec,
                 basis_safetensors_out,
                 emit_basis_blob,
                 seed_base,
+                target_kv_slots: Vec::new(),
+                baseline_turn_spans: Vec::new(),
             },
         )
         .boxed()
@@ -876,9 +885,11 @@ pub fn arb_exo_deflated_siblings_reply() -> BoxedStrategy<ExoDeflatedSiblingsRep
                     basis_rank,
                     shared_prefix_seq_len,
                     max_pairwise_whitened_abs_cos,
+                    discovery_arm: Default::default(),
                     basis_safetensors_path: basis_safetensors_path.clone(),
                     basis_vectors,
                     basis_blob_sha256: basis_blob_sha256.clone(),
+                    baseline_k_div_cursors: Vec::new(),
                 })
             },
         )

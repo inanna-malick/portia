@@ -1442,6 +1442,66 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     for fut in futs:
                         fut.result(timeout=20.0)
                 self.assertEqual(churn_errors, [])
+
+                # 5. B6 + B10: exact `/cancel-slots` isolation, `generated_span_batch_partial` per-member
+                #    settlement, and `states.safetensors` metadata/h_final preservation!
+                for sid in ("grp_x_0", "grp_x_1"):
+                    http_post_json(
+                        daemon.url,
+                        {"op": "prefill", "kv_slot": sid, "bank": "Base", "token_batches": [[41, 42]], "reset_kv": True},
+                    )
+                c_exact = httpx.post(
+                    f"http://127.0.0.1:{daemon.port}/cancel-slots",
+                    json={"slot_ids": ["grp_x_0"]},
+                    timeout=10.0,
+                ).json()
+                self.assertEqual(c_exact["cancelled_slots"], ["grp_x_0"])
+                self.assertNotIn("grp_x_0", engine._kv_slots)
+                self.assertIn("grp_x_1", engine._kv_slots)
+
+                # Partial batch failure (`grp_x_1` succeeds while `grp_bad` has empty branches -> `Failed`):
+                part = http_post_json(
+                    daemon.url,
+                    {
+                        "op": "generate_span_batch",
+                        "specs": [
+                            {
+                                "kv_slot": "grp_x_1",
+                                "max_orient_thinking_tokens": 1,
+                                "sampling": {"temperature": 0.0, "seed": 3},
+                                "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"q\":\"ok\"}"'}}],
+                            },
+                            {
+                                "kv_slot": "grp_bad",
+                                "branches": [],
+                            },
+                        ],
+                    },
+                )
+                self.assertEqual(part["status"], "generated_span_batch_partial")
+                self.assertEqual(part["outcomes"][0]["outcome"], "committed")
+                self.assertEqual(part["outcomes"][0]["slot_id"], "grp_x_1")
+                self.assertEqual(part["outcomes"][1]["outcome"], "failed")
+                self.assertEqual(part["outcomes"][1]["slot_id"], "grp_bad")
+
+                # `B10`: metadata-backed `site_visits` respected & existing `h_final` protected from silent drop:
+                meta_st = tmp_path / "meta_states.safetensors"
+                save_file(
+                    {
+                        "mlp_in": torch.zeros((1, 2, 64), dtype=torch.bfloat16),
+                        "resid_post": torch.zeros((1, 2, 64), dtype=torch.bfloat16),
+                        "h_final": torch.ones((1, 64), dtype=torch.bfloat16),
+                    },
+                    str(meta_st),
+                    metadata={"site_visits": "[41, 47]"},
+                )
+                with self.assertRaisesRegex(ValueError, "h_final"):
+                    append_turn_anchor_states_safetensors(
+                        meta_st,
+                        [torch.zeros((2, 64), dtype=torch.bfloat16)],
+                        [torch.zeros((2, 64), dtype=torch.bfloat16)],
+                        [41, 47],
+                    )
             finally:
                 daemon.close()
 

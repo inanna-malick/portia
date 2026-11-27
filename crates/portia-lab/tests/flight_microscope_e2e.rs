@@ -105,6 +105,8 @@ struct SurgicalMockWorker {
     cloned_slots: Vec<(String, String)>,
     replayed_snapshots: Vec<(SnapshotId, usize)>,
     prefills_by_slot: BTreeMap<String, usize>,
+    spans_by_slot: BTreeMap<String, Vec<ReplaySuffixSpan>>,
+    snapshots_by_slot: BTreeMap<String, BTreeMap<SnapshotId, Vec<ReplaySuffixSpan>>>,
     sidecar_captures: Vec<(String, usize, usize)>,
     turns: VecDeque<PlannedTurn>,
     planned_siblings: Vec<(ExoChannel, String, String)>,
@@ -113,6 +115,112 @@ struct SurgicalMockWorker {
 }
 
 impl SurgicalMockWorker {
+    fn truncate_spans_to_tokens(spans: &[ReplaySuffixSpan], target_tokens: usize) -> Vec<ReplaySuffixSpan> {
+        let mut out = Vec::new();
+        let mut rem = target_tokens;
+        for sp in spans {
+            if rem == 0 {
+                break;
+            }
+            if sp.token_ids.len() <= rem {
+                out.push(sp.clone());
+                rem -= sp.token_ids.len();
+            } else {
+                out.push(ReplaySuffixSpan {
+                    bank: sp.bank,
+                    pen: sp.pen,
+                    token_ids: sp.token_ids[..rem].to_vec(),
+                });
+                rem = 0;
+            }
+        }
+        out
+    }
+
+    fn tokenize_tml_v0_wire(wire: &str) -> Vec<u32> {
+        use portia_core::exo::{
+            ExoRoleEnvelope, TOK_CONTENT_TEXT, TOK_CONTENT_TOOL_ERROR, TOK_CONTENT_XML,
+            TOK_MESSAGE_SYSTEM, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
+        };
+        let role_openers: &[(&str, u32)] = &[
+            ("<|message_system|>", TOK_MESSAGE_SYSTEM),
+            ("<|message_user|>", TOK_MESSAGE_USER),
+            ("<|message_tool|>", TOK_MESSAGE_TOOL),
+            (
+                ExoRoleEnvelope::Parent.token_str(),
+                ExoRoleEnvelope::Parent.token_id(),
+            ),
+            (
+                ExoRoleEnvelope::Child.token_str(),
+                ExoRoleEnvelope::Child.token_id(),
+            ),
+        ];
+        let content_openers: &[(&str, u32)] = &[
+            ("<|content_xml|>", TOK_CONTENT_XML),
+            ("<|content_text|>", TOK_CONTENT_TEXT),
+            ("<|content_tool_error|>", TOK_CONTENT_TOOL_ERROR),
+        ];
+        let end_tag = "<|end_message|>";
+        let enc = BytePlusOneBpeEncoder;
+        let mut pos = 0usize;
+        let mut out = Vec::new();
+        while pos < wire.len() {
+            let rest = &wire[pos..];
+            let Some((role_str, role_tok)) = role_openers
+                .iter()
+                .copied()
+                .find(|(tag, _)| rest.starts_with(tag))
+            else {
+                out.extend_from_slice(&byte_bpe(rest));
+                break;
+            };
+            pos += role_str.len();
+            let after_role = &wire[pos..];
+            let (c_rel, c_str, c_tok) = content_openers
+                .iter()
+                .filter_map(|&(ctag, cid)| after_role.find(ctag).map(|idx| (idx, ctag, cid)))
+                .min_by_key(|(idx, _, _)| *idx)
+                .expect("content opener");
+            let hdr = &after_role[..c_rel];
+            out.push(role_tok);
+            out.extend_from_slice(enc.encode_plain(hdr).expect("hdr bpe").as_slice());
+            out.push(c_tok);
+            pos += c_rel + c_str.len();
+            let after_c = &wire[pos..];
+            let end_rel = after_c.find(end_tag).expect("end_message tag");
+            let body = &after_c[..end_rel];
+            out.extend_from_slice(enc.encode_plain(body).expect("body bpe").as_slice());
+            out.push(TOK_END_MESSAGE);
+            pos += end_rel + end_tag.len();
+        }
+        out
+    }
+
+    fn build_sites_map(
+        requested_sites: &[portia_core::coords::LoopSiteCoord],
+        seed_val: f64,
+    ) -> BTreeMap<portia_core::coords::LoopSiteCoord, CapturedLayerState> {
+        let mut captured_sites = BTreeMap::new();
+        let eff_sites: Vec<portia_core::coords::LoopSiteCoord> = if requested_sites.is_empty() {
+            vec![visit41_site_coord()]
+        } else {
+            requested_sites.to_vec()
+        };
+        for (s_i, &coord) in eff_sites.iter().enumerate() {
+            let v64: Vec<f64> = (0..64)
+                .map(|c| seed_val + (s_i as f64) * 0.002 + (c as f64) * 0.001)
+                .collect();
+            captured_sites.insert(
+                coord,
+                CapturedLayerState {
+                    pre_mlp: v64.clone(),
+                    residual: Some(v64.iter().map(|&x| -x).collect()),
+                },
+            );
+        }
+        captured_sites
+    }
+
     fn build_turn_output(
         spec: &ExoIsaTurnRequestSpec,
         channel: ExoChannel,
@@ -181,15 +289,7 @@ impl SurgicalMockWorker {
                 token_ids: vec![TOK_MODEL_END_SAMPLING],
             },
         ];
-        let mut captured_sites = BTreeMap::new();
-        let v64 = vec![0.12_f64; 64];
-        captured_sites.insert(
-            visit41_site_coord(),
-            CapturedLayerState {
-                pre_mlp: v64.clone(),
-                residual: Some(v64),
-            },
-        );
+        let captured_sites = Self::build_sites_map(&spec.capture_sites, f64::from(v41_cos));
         let seq_len_after = spans.iter().map(|s| s.token_ids.len()).sum();
         ExoIsaTurnOutput {
             channel,
@@ -208,6 +308,8 @@ impl SurgicalMockWorker {
             visit41_anchor_id: anchor_id,
             states_blob_sha256: None,
             opcode_logits_13: std::collections::BTreeMap::new(),
+            effective_seed: spec.sampling.seed,
+            ..ExoIsaTurnOutput::default()
         }
     }
 }
@@ -230,6 +332,8 @@ impl WorkerTransport for SurgicalMockWorker {
         if existed && src_slot != dst_slot {
             let seq_len = self.prefills_by_slot.get(src_slot).copied().unwrap_or(0);
             self.prefills_by_slot.insert(dst_slot.to_string(), seq_len);
+            let spans = self.spans_by_slot.get(src_slot).cloned().unwrap_or_default();
+            self.spans_by_slot.insert(dst_slot.to_string(), spans);
         }
         Ok(existed)
     }
@@ -238,29 +342,43 @@ impl WorkerTransport for SurgicalMockWorker {
         &mut self,
         src_slot: &str,
         dst_slot: &str,
-        _dst_role_bank: Option<CartridgeBank>,
-        _reprefill_spans: Vec<ReplaySuffixSpan>,
+        dst_role_bank: Option<CartridgeBank>,
+        reprefill_spans: Vec<ReplaySuffixSpan>,
     ) -> RuntimeResult<ClonedKvSlotOutcome> {
-        let existed = self.clone_kv_slot(src_slot, dst_slot)?;
-        let seq_len = self.prefills_by_slot.get(src_slot).copied().unwrap_or(0);
+        let existed = self.clone_kv_slot(src_slot, dst_slot)? || !reprefill_spans.is_empty();
+        if !reprefill_spans.is_empty() {
+            let seq_len: usize = reprefill_spans.iter().map(|s| s.token_ids.len()).sum();
+            self.prefills_by_slot.insert(dst_slot.to_string(), seq_len);
+            self.spans_by_slot
+                .insert(dst_slot.to_string(), reprefill_spans.clone());
+        }
+        let seq_len = self.prefills_by_slot.get(dst_slot).copied().unwrap_or(0);
+        let spans = self.spans_by_slot.get(dst_slot).cloned().unwrap_or_default();
+        let prefix_sha256 =
+            existed.then(|| portia_exo::compute_spans_prefix_sha256(&spans, seq_len));
         Ok(ClonedKvSlotOutcome {
             src_kv_slot: src_slot.to_string(),
             dst_kv_slot: dst_slot.to_string(),
             existed,
-            reprefilled: false,
+            reprefilled: dst_role_bank.is_some() && !reprefill_spans.is_empty(),
             seq_len,
+            prefix_sha256,
         })
     }
 
     fn drop_kv_slot(&mut self, slot_id: &str) -> RuntimeResult<bool> {
         self.slot_events.push(format!("drop:{slot_id}"));
         self.prefills_by_slot.remove(slot_id);
+        self.spans_by_slot.remove(slot_id);
+        self.snapshots_by_slot.remove(slot_id);
         Ok(true)
     }
 
     fn reset_session(&mut self) -> RuntimeResult<()> {
         self.slot_events.push(format!("reset:{}", self.active_slot));
         self.prefills_by_slot.insert(self.active_slot.clone(), 0);
+        self.spans_by_slot.insert(self.active_slot.clone(), Vec::new());
+        self.snapshots_by_slot.remove(&self.active_slot);
         Ok(())
     }
 
@@ -270,18 +388,27 @@ impl WorkerTransport for SurgicalMockWorker {
 
     fn prefill(
         &mut self,
-        _bank: CartridgeBank,
-        _pen: PenOwner,
+        bank: CartridgeBank,
+        pen: PenOwner,
         chunk: LotlNormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
     ) -> RuntimeResult<PrefillOutcome> {
-        let toks = byte_bpe(chunk.as_str());
+        let toks = Self::tokenize_tml_v0_wire(chunk.as_str());
         let entry = self.prefills_by_slot.entry(self.active_slot.clone()).or_insert(0);
         if matches!(kv_disposition, KvPrefillDisposition::ResetSessionKv) {
             *entry = 0;
+            self.spans_by_slot.insert(self.active_slot.clone(), Vec::new());
         }
         *entry += toks.len();
+        self.spans_by_slot
+            .entry(self.active_slot.clone())
+            .or_default()
+            .push(ReplaySuffixSpan {
+                bank,
+                pen,
+                token_ids: toks.clone(),
+            });
         Ok(PrefillOutcome {
             token_ids: toks,
             ..PrefillOutcome::default()
@@ -290,8 +417,8 @@ impl WorkerTransport for SurgicalMockWorker {
 
     fn prefill_token_batches(
         &mut self,
-        _bank: CartridgeBank,
-        _pen: PenOwner,
+        bank: CartridgeBank,
+        pen: PenOwner,
         batches: &[Vec<u32>],
         kv_disposition: KvPrefillDisposition,
     ) -> RuntimeResult<()> {
@@ -299,8 +426,19 @@ impl WorkerTransport for SurgicalMockWorker {
         let entry = self.prefills_by_slot.entry(self.active_slot.clone()).or_insert(0);
         if matches!(kv_disposition, KvPrefillDisposition::ResetSessionKv) {
             *entry = 0;
+            self.spans_by_slot.insert(self.active_slot.clone(), Vec::new());
         }
         *entry += count;
+        let slot_spans = self.spans_by_slot.entry(self.active_slot.clone()).or_default();
+        for batch in batches {
+            if !batch.is_empty() {
+                slot_spans.push(ReplaySuffixSpan {
+                    bank,
+                    pen,
+                    token_ids: batch.clone(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -330,6 +468,17 @@ impl WorkerTransport for SurgicalMockWorker {
         spec: ExoIsaTurnRequestSpec,
         _capture: &CaptureRequest,
     ) -> RuntimeResult<GeneratedSpanOutcome> {
+        let slot_key = spec
+            .kv_slot
+            .as_ref()
+            .map_or_else(|| self.active_slot.clone(), |s| s.as_str().to_string());
+        if let Some(ref pre_snap) = spec.save_pre_turn_snapshot {
+            let cur_spans = self.spans_by_slot.get(&slot_key).cloned().unwrap_or_default();
+            self.snapshots_by_slot
+                .entry(slot_key.clone())
+                .or_default()
+                .insert(pre_snap.clone(), cur_spans);
+        }
         let planned = self.turns.pop_front().expect("queued mock turn");
         let streamed_aid = match spec.states_safetensors_out.as_deref() {
             Some(st_path) if !spec.capture_anchor_kinds.is_empty() => {
@@ -337,15 +486,6 @@ impl WorkerTransport for SurgicalMockWorker {
                 use portia_compiler::inkling::{resolve_d1_bundle_read_paths, D1StatesTensors};
                 let d = 64usize;
                 let n_kinds = spec.capture_anchor_kinds.len();
-                let mut mlp_add = Vec::with_capacity(n_kinds * d);
-                let mut res_add = Vec::with_capacity(n_kinds * d);
-                for k_i in 0..n_kinds {
-                    for c in 0..d {
-                        let v = planned.v41_cos + ((k_i * 7 + c) as f32) * 0.01;
-                        mlp_add.push(v);
-                        res_add.push(-v);
-                    }
-                }
                 let bdir = st_path.parent().unwrap_or_else(|| Path::new("."));
                 let read_st = resolve_d1_bundle_read_paths(bdir).states_safetensors;
                 let existing_st = if st_path.is_file()
@@ -359,14 +499,34 @@ impl WorkerTransport for SurgicalMockWorker {
                 } else {
                     None
                 };
+                // B2: Mirror the real Inkling worker's default 48-visit expansion when `spec.capture_sites`
+                // is empty so every flight session exercises the 48-visit vault geometry!
+                let default_48: Vec<i16> = (0_i16..48).collect();
+                let build_rows = |visits: &[i16]| -> (Vec<f32>, Vec<f32>) {
+                    let n_s = visits.len();
+                    let mut mlp_add = Vec::with_capacity(n_kinds * n_s * d);
+                    let mut res_add = Vec::with_capacity(n_kinds * n_s * d);
+                    for k_i in 0..n_kinds {
+                        for s_i in 0..n_s {
+                            for c in 0..d {
+                                let v = planned.v41_cos
+                                    + ((k_i * 7 + s_i * 3 + c) as f32) * 0.005;
+                                mlp_add.push(v);
+                                res_add.push(-v);
+                            }
+                        }
+                    }
+                    (mlp_add, res_add)
+                };
                 let (base_aid, next_states) = if let Some(ref ex_p) = existing_st {
                     let mut prev =
                         D1StatesTensors::read_from_safetensors_path(ex_p).expect("read prev st");
                     if prev.site_visits.is_empty() {
+                        let (mlp_add, res_add) = build_rows(&default_48);
                         (
                             0_i64,
                             D1StatesTensors::from_f32_slices(
-                                vec![41_i16],
+                                default_48,
                                 n_kinds,
                                 d,
                                 &mlp_add,
@@ -377,8 +537,10 @@ impl WorkerTransport for SurgicalMockWorker {
                         )
                     } else {
                         let base = prev.n_anchors as i64;
+                        let visits = prev.site_visits.clone();
+                        let (mlp_add, res_add) = build_rows(&visits);
                         let appended_st = D1StatesTensors::from_f32_slices(
-                            vec![41_i16],
+                            visits,
                             n_kinds,
                             d,
                             &mlp_add,
@@ -392,10 +554,11 @@ impl WorkerTransport for SurgicalMockWorker {
                         (base, prev)
                     }
                 } else {
+                    let (mlp_add, res_add) = build_rows(&default_48);
                     (
                         0_i64,
                         D1StatesTensors::from_f32_slices(
-                            vec![41_i16],
+                            default_48,
                             n_kinds,
                             d,
                             &mlp_add,
@@ -424,8 +587,12 @@ impl WorkerTransport for SurgicalMockWorker {
         }
         *self
             .prefills_by_slot
-            .entry(self.active_slot.clone())
+            .entry(slot_key.clone())
             .or_insert(0) += out.seq_len_after;
+        self.spans_by_slot
+            .entry(slot_key)
+            .or_default()
+            .extend(portia_exo::pen_spans_to_replay_spans(&out.spans));
         Ok(out)
     }
 
@@ -434,7 +601,7 @@ impl WorkerTransport for SurgicalMockWorker {
         snapshot_id: SnapshotId,
         prefix_unchanged_tokens: usize,
         suffix_spans: Vec<ReplaySuffixSpan>,
-        _save_post_replay_snapshot: Option<SnapshotId>,
+        save_post_replay_snapshot: Option<SnapshotId>,
     ) -> RuntimeResult<ReplayedSnapshotOutcome> {
         if self.fail_next_replay_from_snapshot {
             self.fail_next_replay_from_snapshot = false;
@@ -446,6 +613,30 @@ impl WorkerTransport for SurgicalMockWorker {
             ));
         }
         let suffix_len: usize = suffix_spans.iter().map(|s| s.token_ids.len()).sum();
+        let mut rewound = self
+            .snapshots_by_slot
+            .get(&self.active_slot)
+            .and_then(|m| m.get(&snapshot_id))
+            .cloned()
+            .unwrap_or_else(|| {
+                let cur = self
+                    .spans_by_slot
+                    .get(&self.active_slot)
+                    .cloned()
+                    .unwrap_or_default();
+                Self::truncate_spans_to_tokens(&cur, prefix_unchanged_tokens)
+            });
+        rewound.extend(suffix_spans);
+        let seq_after: usize = rewound.iter().map(|s| s.token_ids.len()).sum();
+        self.prefills_by_slot
+            .insert(self.active_slot.clone(), seq_after);
+        if let Some(post_snap) = save_post_replay_snapshot {
+            self.snapshots_by_slot
+                .entry(self.active_slot.clone())
+                .or_default()
+                .insert(post_snap, rewound.clone());
+        }
+        self.spans_by_slot.insert(self.active_slot.clone(), rewound);
         self.replayed_snapshots
             .push((snapshot_id.clone(), prefix_unchanged_tokens));
         Ok(ReplayedSnapshotOutcome {
@@ -460,15 +651,18 @@ impl WorkerTransport for SurgicalMockWorker {
         &mut self,
         request: ExoDeflatedSiblingsRequest,
     ) -> RuntimeResult<ExoDeflatedSiblingsReply> {
+        use portia_core::relay::protocol::inkling_exo_isa::{
+            compute_lane_basis_sha256, ExoCursorSiteCapture, ExoDeflatedTurnInterventionSpec,
+        };
         request.validate()?;
+        let basis_rows: Vec<Vec<f32>> = (0..request.k_siblings)
+            .map(|i| {
+                let mut row = vec![0.0_f32; 64];
+                row[i % 64] = 1.0;
+                row
+            })
+            .collect();
         if let Some(ref out_path) = request.basis_safetensors_out {
-            let basis_rows: Vec<Vec<f32>> = (0..request.k_siblings)
-                .map(|i| {
-                    let mut row = vec![0.0_f32; 64];
-                    row[i % 64] = 1.0;
-                    row
-                })
-                .collect();
             let tmp = tempfile::tempdir().expect("tmp basis");
             let (_sha, written) =
                 persist_deflation_basis_safetensors(tmp.path(), &basis_rows).expect("write basis");
@@ -477,6 +671,13 @@ impl WorkerTransport for SurgicalMockWorker {
             }
             std::fs::copy(&written, out_path).expect("copy basis");
         }
+        let base_tokens: Vec<u32> = request
+            .baseline_turn_spans
+            .iter()
+            .flat_map(|s| s.token_ids.iter().copied())
+            .collect();
+        let seed_base = request.seed_base.or(request.base_turn.sampling.seed).unwrap_or(0);
+        let mut needed_base_offsets = std::collections::BTreeSet::new();
         let siblings: Vec<ExoIsaTurnOutput> = self
             .planned_siblings
             .iter()
@@ -484,19 +685,77 @@ impl WorkerTransport for SurgicalMockWorker {
             .cloned()
             .enumerate()
             .map(|(idx, (ch, think, payload))| {
-                Self::build_turn_output(
+                let mut out = Self::build_turn_output(
                     &request.base_turn,
                     ch,
                     think,
                     payload,
-                    0.12,
+                    0.12 + (idx as f32) * 0.05,
                     vec![0.42, 0.39],
                     Some(idx as i64),
-                )
+                );
+                let eff_seed = seed_base.wrapping_add(idx as u64);
+                out.discovery_arm = Some(request.arm);
+                out.effective_seed = Some(eff_seed);
+                out.deflated_intervention = Some(ExoDeflatedTurnInterventionSpec {
+                    arm: request.arm,
+                    lane_index: idx,
+                    effective_seed: eff_seed,
+                    gamma: request.gamma,
+                    active_token_windows: vec![(0, request.stem_tokens)],
+                    lane_basis_vectors: basis_rows[..idx].to_vec(),
+                    lane_basis_sha256: compute_lane_basis_sha256(&basis_rows[..idx]),
+                    whitener_spec: request.whitener_spec.clone(),
+                });
+                if !base_tokens.is_empty() {
+                    let sib_toks: Vec<u32> = out
+                        .spans
+                        .iter()
+                        .flat_map(|s| s.token_ids.iter().copied())
+                        .collect();
+                    if let Some(kd) = portia_lab::compute_k_div_first_diff(&base_tokens, &sib_toks)
+                    {
+                        if kd < base_tokens.len() && kd < sib_toks.len() {
+                            needed_base_offsets.insert(kd);
+                            out.k_div_post_cursor = Some(ExoCursorSiteCapture {
+                                turn_token_offset: kd,
+                                token_id: sib_toks[kd],
+                                captured_sites: Self::build_sites_map(
+                                    &request.base_turn.capture_sites,
+                                    0.25 + (idx as f64) * 0.1,
+                                ),
+                            });
+                            if kd > 0 {
+                                needed_base_offsets.insert(kd - 1);
+                                out.k_div_pre_cursor = Some(ExoCursorSiteCapture {
+                                    turn_token_offset: kd - 1,
+                                    token_id: sib_toks[kd - 1],
+                                    captured_sites: Self::build_sites_map(
+                                        &request.base_turn.capture_sites,
+                                        -0.15 + (idx as f64) * 0.1,
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        let baseline_k_div_cursors: Vec<ExoCursorSiteCapture> = needed_base_offsets
+            .into_iter()
+            .map(|off| ExoCursorSiteCapture {
+                turn_token_offset: off,
+                token_id: base_tokens[off],
+                captured_sites: Self::build_sites_map(
+                    &request.base_turn.capture_sites,
+                    -0.35 - (off as f64) * 0.005,
+                ),
             })
             .collect();
         let k = siblings.len();
         Ok(ExoDeflatedSiblingsReply {
+            discovery_arm: request.arm,
             siblings,
             stem_token_counts: vec![32; k],
             basis_rank: k,
@@ -505,6 +764,7 @@ impl WorkerTransport for SurgicalMockWorker {
             basis_safetensors_path: request.basis_safetensors_out,
             basis_vectors: Vec::new(),
             basis_blob_sha256: None,
+            baseline_k_div_cursors,
         })
     }
 
@@ -894,7 +1154,13 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     );
 
     // 5. `deflate --at bisect --k 4` against workspace `sh test.sh` (`0` held-out test.patch peeking!)
-    //    appending `k_div` contrast rows into `--vault-dir`:
+    //    appending measured `k_div_pre_cursor` + `k_div` contrast rows into BOTH `--vault-dir` AND
+    //    the default 48-visit flight vault (`B2` + `B3`):
+    let pre_deflate_root_slot_toks = worker
+        .prefills_by_slot
+        .get(&expected_parent_root_slot)
+        .copied()
+        .unwrap_or(0);
     let vault_dir = tmp.path().join("phenomenon_vault");
     let deflate_rec = deflate_flight_at_turn_or_bisect(
         &mut session.state,
@@ -973,20 +1239,31 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     );
     assert_eq!(worker.sidecar_captures.len(), 1);
     let (cap_slot_name, cap_prefix_toks, cap_turn_toks) = &worker.sidecar_captures[0];
-    let root_slot_toks = worker
-        .prefills_by_slot
-        .get(&expected_parent_root_slot)
-        .copied()
-        .unwrap_or(0);
     assert_eq!(cap_slot_name, &expected_cap_slot);
     assert!(*cap_prefix_toks > 0 && *cap_turn_toks > 0);
     assert!(
-        *cap_prefix_toks < root_slot_toks,
-        "clean capture slot must hold strictly 1x `0..L_pre` ({cap_prefix_toks}) < full root slot ({root_slot_toks}), never duplicated `[Episode]+[Episode]`"
+        *cap_prefix_toks < pre_deflate_root_slot_toks,
+        "clean capture slot must hold strictly 1x `0..L_pre` ({cap_prefix_toks}) < full 2-turn root slot ({pre_deflate_root_slot_toks}), never duplicated `[Episode]+[Episode]`"
     );
 
-    // Restore `src/calc.txt` to `"42\n"` in working copy so `stop --verify` records `h0_pass == true`
-    // AND exports a clean `model.patch` + `replay_tape`:
+    // Exercise default 48-visit flight vault `deflate` (`vault_dir_override == None`, `B2` & Acceptance 1):
+    let default_vault_deflate = deflate_flight_at_turn_or_bisect(
+        &mut session.state,
+        session.scheduler.sandbox_mut(),
+        &mut worker,
+        &DeflateSelector::ExplicitTurn(sel_t1.clone()),
+        4,
+        Some("sh test.sh"),
+        None,
+        Some("mech:copy_head_overwrite"),
+        None,
+    )
+    .await
+    .expect("deflate --at t1 into default 48-visit flight vault");
+    assert_eq!(default_vault_deflate.mining.siblings.len(), 4);
+
+    // Restore `src/calc.txt` to `"42\n"` in working copy so `stop --verify` records local
+    // `verifier_receipt.verdict == Passed` while keeping D1 `h0_pass == None` (`B3`!):
     std::fs::write(ws.join("src/calc.txt"), "42\n").expect("restore 42");
     std::fs::write(ws.join("src/notes.txt"), "verified surgical fix\n").expect("add notes.txt");
     run_git(&ws, &["add", "src/notes.txt"]);
@@ -1023,7 +1300,8 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     );
     assert!(report_json.is_file());
 
-    // Verify `bundle_io.validate_unified_bundle` AND `h0_pass == True` backfill + Phenomenon Vault schema via Python:
+    // Verify `bundle_io.validate_unified_bundle`, 48-visit geometry + `k_div_pre_cursor`/`k_div`
+    // cursor alignment (`B2`), AND honest `h0_pass == None` on local flight/siblings (`B3`) via Python:
     let py_bin = portia_compiler::model_identity::resolve_default_worker_python(None);
     let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
     let py_check = r#"
@@ -1031,6 +1309,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
 import pyarrow.parquet as pq
+from safetensors.torch import load_file
 from inkling_lab.bundle_io import validate_unified_bundle
 
 flight_bundle = Path(sys.argv[2])
@@ -1038,19 +1317,29 @@ vault_bundle = Path(sys.argv[3])
 validate_unified_bundle(flight_bundle)
 validate_unified_bundle(vault_bundle)
 
+f_st = load_file(str(flight_bundle / "states.safetensors"))
+assert list(f_st["site_visits"].tolist()) == list(range(48)), f_st["site_visits"].tolist()
+
 f_tbl = pq.read_table(flight_bundle / "anchors.parquet")
-assert all(v is True for v in f_tbl.column("h0_pass").to_pylist()), f_tbl.column("h0_pass").to_pylist()
+assert all(v is None for v in f_tbl.column("h0_pass").to_pylist()), f_tbl.column("h0_pass").to_pylist()
+f_roles = f_tbl.column("trajectory_role").to_pylist()
+f_kinds = f_tbl.column("anchor_kind").to_pylist()
+f_pids = f_tbl.column("parent_anchor_id").to_pylist()
+assert f_roles[:2] == ["primary", "primary"], f_roles[:2]
+assert "cf_baseline" in f_roles and "cf_sibling:0" in f_roles, f_roles
+assert "k_div_pre_cursor" in f_kinds and "k_div" in f_kinds, f_kinds
+# First counterfactual baseline chain in existing flight vault must bind to Turn-1 anchor_id == 1 (B2):
+first_base_idx = f_roles.index("cf_baseline")
+assert f_pids[first_base_idx] == 1, f_pids
 
 v_tbl = pq.read_table(vault_bundle / "anchors.parquet")
-assert v_tbl.num_rows == 4, v_tbl.num_rows
-kinds = v_tbl.column("anchor_kind").to_pylist()
-pids = v_tbl.column("parent_anchor_id").to_pylist()
-roles = v_tbl.column("trajectory_role").to_pylist()
-assert kinds == ["k_div"] * 4, kinds
-assert pids == [None, None, None, None], pids
-assert roles == ["cf_sibling:0", "cf_sibling:1", "cf_sibling:2", "cf_sibling:3"], roles
-assert set(v_tbl.column("phenomenon_tag").to_pylist()) == {"mech:copy_head_overwrite"}
-assert set(v_tbl.column("h0_pass").to_pylist()) == {True, False}
+v_kinds = v_tbl.column("anchor_kind").to_pylist()
+v_roles = v_tbl.column("trajectory_role").to_pylist()
+assert "k_div_pre_cursor" in v_kinds and "k_div" in v_kinds, v_kinds
+assert "cf_baseline" in v_roles, v_roles
+for s_i in range(4):
+    assert f"cf_sibling:{s_i}" in v_roles, v_roles
+assert all(v is None for v in v_tbl.column("h0_pass").to_pylist()), v_tbl.column("h0_pass").to_pylist()
 "#;
     let py_out = Command::new(&py_bin)
         .args([
@@ -2822,4 +3111,440 @@ async fn flight_start_and_fork_over_linked_git_worktree_preserve_host_worktree_i
     );
     assert!(!linked_wt.join(".jj").exists());
     assert!(!linked_wt.join(EXO_SANDBOX_SENTINEL_FILENAME).exists());
+}
+
+#[tokio::test]
+async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval_binding_and_patched_xray()
+{
+    use portia_exo::flatten_token_tape;
+    use portia_lab::flight_cmd::PATCH_EVAL_ARM_BINDING_FILENAME;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("b7_repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/x.txt"), "1\n").unwrap();
+    run_git(&ws, &["init", "-q"]);
+    run_git(&ws, &["add", "."]);
+    run_git(&ws, &["commit", "-q", "-m", "base"]);
+    let base_rev = GitCommitSha::try_new(run_git(&ws, &["rev-parse", "HEAD"])).unwrap();
+
+    // ── B9 (Flight boot arm identity): conflict rejection + explicit arm written to SQLite from Turn 0 ──
+    let dummy_cart = tmp.path().join("dummy_cartridge.json");
+    std::fs::write(&dummy_cart, "{\"schema_version\":\"test-v1\",\"slots\":[]}\n").unwrap();
+    let bad_sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &ws).unwrap(),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+    let mut dummy_worker = SurgicalMockWorker::default();
+    let bpe_enc: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
+    let conflict_res = FlightSession::boot_with_arm(
+        tmp.path().join("bad_stock_flight"),
+        "bad-stock",
+        FlightTargetSpec::LocalWorkspace {
+            workspace_root: ws.clone(),
+            prompt: "test".to_string(),
+            base_git_rev: base_rev.clone(),
+            test_cmd: Some("true".to_string()),
+        },
+        "test",
+        "thinkingmachines/Inkling-2-Mini",
+        Some(dummy_cart.clone()),
+        None,
+        TmlReasoningEffort::XHigh099,
+        Some(1),
+        RunResourceProfile::from_preset(HardwareProfilePreset::DeterministicTest),
+        true,
+        Some(D1ExperimentArm::Stock),
+        &mut dummy_worker,
+        bad_sb,
+        bpe_enc.clone(),
+    )
+    .await;
+    assert!(
+        conflict_res.is_err(),
+        "B9: `--arm stock` with an explicit cartridge file must fail closed"
+    );
+
+    // Boot a flight with `explicit_arm = Some(D1ExperimentArm::Sham)` and `cartridge = Some(dummy_cart)`
+    // so SQLite `exo_episodes.suite` records `"sham"` from Turn 0 (`B9`) and we can also test `B7` + `B11`:
+    let sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &ws).unwrap(),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+    let bash_cat = serde_json::to_string(&BashRequest {
+        cmd: "cat src/x.txt".to_string(),
+        timeout_ms: Some(5_000),
+    })
+    .unwrap();
+    let mut worker = SurgicalMockWorker::default();
+    for step_idx in 0..3 {
+        worker.turns.push_back(PlannedTurn {
+            channel: ExoChannel::Bash,
+            thinking_md: format!("Inspect turn {step_idx}."),
+            raw_payload: bash_cat.clone(),
+            v41_cos: 0.15,
+            clause_masses: vec![0.45],
+        });
+    }
+    worker.planned_siblings = vec![
+        (ExoChannel::Bash, "Sib 0.".to_string(), bash_cat.clone()),
+        (
+            ExoChannel::Bash,
+            "Sib 1.".to_string(),
+            serde_json::to_string(&BashRequest {
+                cmd: "head -n 1 src/x.txt".to_string(),
+                timeout_ms: Some(5_000),
+            })
+            .unwrap(),
+        ),
+    ];
+
+    let mut profile = RunResourceProfile::from_preset(HardwareProfilePreset::DeterministicTest);
+    profile.breakpoints.pause_every_turns = 0;
+    let run_dir = tmp.path().join("flight_b7_b9_b11");
+    let mut session = FlightSession::boot_with_arm(
+        &run_dir,
+        "f-b7",
+        FlightTargetSpec::LocalWorkspace {
+            workspace_root: ws.clone(),
+            prompt: "Inspect src/x.txt.".to_string(),
+            base_git_rev: base_rev,
+            test_cmd: Some("true".to_string()),
+        },
+        "Inspect src/x.txt.",
+        "thinkingmachines/Inkling-2-Mini",
+        Some(dummy_cart.clone()),
+        None,
+        TmlReasoningEffort::XHigh099,
+        Some(42),
+        profile,
+        true,
+        Some(D1ExperimentArm::Sham),
+        &mut worker,
+        sb,
+        bpe_enc.clone(),
+    )
+    .await
+    .expect("boot_with_arm sham");
+
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite:{}?mode=ro",
+        session.state.sqlite_db_path().display()
+    ))
+    .await
+    .unwrap();
+    let (suite_db,): (String,) =
+        sqlx::query_as("SELECT suite FROM exo_episodes WHERE episode_id = 'f-b7'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        suite_db, "sham",
+        "B9: boot_with_arm must record explicit arm in SQLite exo_episodes from Turn 0"
+    );
+
+    session
+        .step_until_pause(&mut worker, Some(2))
+        .await
+        .expect("step 2 turns");
+    assert_eq!(session.state.turn_records.len(), 2);
+
+    // ── B11: Patched flight (`state.cartridge = Some(dummy_cart)`) X-ray without `--include-gate1`
+    //    must preserve all 4 valid `.png` cards even when mid-flight D1 lacks Gate-1 labels! ──
+    let sel_t0: FlightTurnSelector = "t0".parse().unwrap();
+    let patched_xray = xray_flight_at_turn(
+        &session.state,
+        Some(&mut worker),
+        &sel_t0,
+        None,
+        false,
+        None,
+    )
+    .expect("B11: patched flight xray without --include-gate1 must preserve Cards 1..4");
+    assert_eq!(patched_xray.cards.len(), 4);
+
+    // ── B7 (Shortened warm slot + `--directive`): Rewind `root_slot` to `pre_t0` via historical
+    //    `deflate --at t0`, then warm-resume with `--directive` (`warm_kv_already_live = true`)! ──
+    let root_slot = session.state.root_kv_slot().as_str().to_owned();
+    let full_two_turn_toks = worker.prefills_by_slot.get(&root_slot).copied().unwrap_or(0);
+    let _ = deflate_flight_at_turn_or_bisect(
+        &mut session.state,
+        session.scheduler.sandbox_mut(),
+        &mut worker,
+        &DeflateSelector::ExplicitTurn(sel_t0.clone()),
+        2,
+        Some("true"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("deflate at t0 rewinds live root_slot");
+    let shortened_toks = worker.prefills_by_slot.get(&root_slot).copied().unwrap_or(0);
+    assert!(
+        shortened_toks < full_two_turn_toks,
+        "historical deflate at t0 shortens live root_slot ({shortened_toks} < {full_two_turn_toks})"
+    );
+
+    let resets_before_resume = worker
+        .slot_events
+        .iter()
+        .filter(|e| *e == &format!("reset:{root_slot}"))
+        .count();
+    let mut persisted = portia_lab::FlightSessionState::load(&run_dir).unwrap();
+    persisted.pending_operator_directive = Some("Apply directive exactly once.".to_string());
+    let attach_sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(portia_exo::DisposableSandboxDir::open_existing(&ws).unwrap()),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+    let resumed = FlightSession::resume(
+        persisted,
+        attach_sb,
+        &mut worker,
+        bpe_enc,
+        true, // warm_kv_already_live == true on a shortened slot!
+    )
+    .await
+    .expect("FlightSession::resume on shortened warm slot");
+    let resets_after_resume = worker
+        .slot_events
+        .iter()
+        .filter(|e| *e == &format!("reset:{root_slot}"))
+        .count();
+    assert!(
+        resets_after_resume > resets_before_resume,
+        "B7: shortened warm root_slot MUST be rejected before directive prefill and cold-replayed cleanly!"
+    );
+    let expected_post_resume_toks =
+        flatten_token_tape(&resumed.state.root_context_tree).total_tokens;
+    assert_eq!(
+        worker.prefills_by_slot.get(&root_slot).copied(),
+        Some(expected_post_resume_toks),
+        "B7: cold replay after shortened slot must prefill exact ContextTree + 1x directive (`0` double directive!)"
+    );
+
+    // ── B7 (Historical `fork --at` with live child subagents): must reject BEFORE creating branch dir ──
+    let mut live_child_state = resumed.state.clone();
+    if let Some(ref mut ckpt0) = live_child_state.turn_checkpoints.first_mut() {
+        if let Some(ref mut pre_ep) = ckpt0.pre_turn_episode_state {
+            pre_ep.epistemic.active_children = 1;
+        }
+    }
+    let bad_fork_err = fork_flight_branch_at_turn::<SurgicalMockWorker>(
+        &mut live_child_state,
+        &sel_t0,
+        Some("dangling-child-branch"),
+        None,
+        None,
+    )
+    .await
+    .expect_err("B7: fork at boundary with live child subagents must fail closed");
+    assert!(
+        bad_fork_err.to_string().contains("active_children=1"),
+        "expected active_children error, got {bad_fork_err}"
+    );
+    assert!(
+        !live_child_state
+            .run_dir
+            .join("branches/dangling-child-branch")
+            .exists(),
+        "B7: rejected fork must NOT create an orphan branch directory"
+    );
+
+    // ── B9 (`patch_eval_ab`): `"none"` stock sentinel, unique stock arm check, and `--resume` cartridge binding ──
+    let base_gym_cfg = GymRunConfig {
+        out_json: Some(tmp.path().join("ab_out/cmp.json")),
+        resume: true,
+        ..GymRunConfig::default()
+    };
+    let stock_derived = portia_lab::derive_patch_eval_arm_config(
+        &base_gym_cfg,
+        &GymPatchEvalArmSpec {
+            name: "stock".to_string(),
+            arm: D1ExperimentArm::Stock,
+            cartridge: None,
+        },
+        "thinkingmachines/Inkling-2-Mini",
+        &GymSuiteFilter::Canary5,
+        None,
+    )
+    .expect("derive stock arm");
+    assert_eq!(
+        stock_derived.cartridge,
+        Some(PathBuf::from("none")),
+        "B9: omitted stock cartridge MUST resolve to explicit `\"none\"` (`UnpatchedBase`), not `AutoDefaultForModel`!"
+    );
+    assert!(
+        portia_lab::derive_patch_eval_arm_config(
+            &base_gym_cfg,
+            &GymPatchEvalArmSpec {
+                name: "bad-stock".to_string(),
+                arm: D1ExperimentArm::Stock,
+                cartridge: Some(dummy_cart.clone()),
+            },
+            "thinkingmachines/Inkling-2-Mini",
+            &GymSuiteFilter::Canary5,
+            None,
+        )
+        .is_err(),
+        "B9: stock arm with explicit file cartridge must fail closed"
+    );
+    assert!(
+        portia_lab::derive_patch_eval_arm_config(
+            &base_gym_cfg,
+            &GymPatchEvalArmSpec {
+                name: "bad-patch".to_string(),
+                arm: D1ExperimentArm::Patch,
+                cartridge: None,
+            },
+            "thinkingmachines/Inkling-2-Mini",
+            &GymSuiteFilter::Canary5,
+            None,
+        )
+        .is_err(),
+        "B9: patch arm without explicit cartridge file must fail closed"
+    );
+
+    let manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: frozen_deepswe_dev30_sha256().to_string(),
+        tasks: vec![DeepSweTaskSpec {
+            task_id: "bandit-incremental-cache-control".to_string(),
+            task_image: "deepswe:test".to_string(),
+            verifier_image: Some("deepswe-verifier:test".to_string()),
+            workdir: "/app".to_string(),
+            base_git_rev: None,
+            instruction_markdown: "Fix cache.".to_string(),
+            agent_timeout_secs: 300,
+            verifier_timeout_secs: 120,
+            cpus: 2,
+            memory_mb: 2048,
+        }],
+    };
+    let manifest_p = tmp.path().join("b9_manifest.json");
+    std::fs::write(&manifest_p, serde_json::to_string(&manifest).unwrap()).unwrap();
+
+    // Missing `stock` arm must fail closed:
+    let no_stock_spec_p = tmp.path().join("no_stock_spec.json");
+    std::fs::write(
+        &no_stock_spec_p,
+        serde_json::to_string(&GymPatchEvalSpec {
+            schema_version: "portia-gym-patch-eval-v1".to_string(),
+            manifest_json: Some(manifest_p.clone()),
+            suite: Some(GymSuiteFilter::SingleTask(
+                "bandit-incremental-cache-control".to_string(),
+            )),
+            model: Some("thinkingmachines/Inkling-2-Mini".to_string()),
+            arms: vec![GymPatchEvalArmSpec {
+                name: "patch-only".to_string(),
+                arm: D1ExperimentArm::Patch,
+                cartridge: Some(dummy_cart.clone()),
+            }],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        run_gym_patch_eval_spec(&no_stock_spec_p, &base_gym_cfg).is_err(),
+        "B9: patch-eval-spec without a unique stock reference arm must fail closed"
+    );
+
+    // Preload completed ledgers for `stock` + `patch`, run once to write `arm_run_binding.json`,
+    // then mutate `dummy_cart` bytes and verify `--resume` fails closed on cartridge digest drift!
+    for arm_name in ["stock", "patch"] {
+        let arm_dir = tmp.path().join("ab_out/arms").join(arm_name);
+        std::fs::create_dir_all(&arm_dir).unwrap();
+        let pkt = portia_lab::build_gym_forensic_packet(
+            "bandit-incremental-cache-control",
+            1,
+            portia_exo::ExoEpistemicState::default(),
+            portia_lab::FinalizedPatchReceipt {
+                task_id: "bandit-incremental-cache-control".to_string(),
+                container_id: "c".to_string(),
+                patch_path: arm_dir.join("model.patch"),
+                patch_bytes: 0,
+                salvaged_via_fallback: false,
+                container_removed: true,
+                jj_replay_archive_path: None,
+                jj_replay_archive_warning: None,
+            },
+            Some(portia_lab::GymVerifierReceipt {
+                task_id: "bandit-incremental-cache-control".to_string(),
+                verdict: GymVerifierVerdict::Passed,
+                reward: 1.0,
+                exit_code: Some(0),
+                duration_ms: 1,
+                verifier_stdout_tail: String::new(),
+                verifier_stderr_tail: String::new(),
+            }),
+            None,
+        );
+        let rec = portia_lab::GymEpisodeLedgerRecord::Completed {
+            task_id: "bandit-incremental-cache-control".to_string(),
+            episode: Box::new(pkt),
+        };
+        std::fs::write(
+            arm_dir.join("report.json.episodes.jsonl"),
+            format!("{}\n", serde_json::to_string(&rec).unwrap()),
+        )
+        .unwrap();
+    }
+    let valid_spec_p = tmp.path().join("valid_b9_spec.json");
+    std::fs::write(
+        &valid_spec_p,
+        serde_json::to_string(&GymPatchEvalSpec {
+            schema_version: "portia-gym-patch-eval-v1".to_string(),
+            manifest_json: Some(manifest_p),
+            suite: Some(GymSuiteFilter::SingleTask(
+                "bandit-incremental-cache-control".to_string(),
+            )),
+            model: Some("thinkingmachines/Inkling-2-Mini".to_string()),
+            arms: vec![
+                GymPatchEvalArmSpec {
+                    name: "stock".to_string(),
+                    arm: D1ExperimentArm::Stock,
+                    cartridge: None,
+                },
+                GymPatchEvalArmSpec {
+                    name: "patch".to_string(),
+                    arm: D1ExperimentArm::Patch,
+                    cartridge: Some(dummy_cart.clone()),
+                },
+            ],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let first_cmp =
+        run_gym_patch_eval_spec(&valid_spec_p, &base_gym_cfg).expect("initial patch-eval run");
+    assert!(
+        tmp.path()
+            .join("ab_out/arms/patch")
+            .join(PATCH_EVAL_ARM_BINDING_FILENAME)
+            .is_file()
+    );
+    assert!(first_cmp["arms"][1]["cartridge_sha256"].is_string());
+
+    // Mutate `dummy_cart` bytes in place and re-run with `resume: true`: MUST fail closed!
+    std::fs::write(
+        &dummy_cart,
+        "{\"schema_version\":\"test-v1\",\"slots\":[\"changed\"]}\n",
+    )
+    .unwrap();
+    let drift_err = run_gym_patch_eval_spec(&valid_spec_p, &base_gym_cfg)
+        .expect_err("B9: `--resume` after cartridge SHA-256 change must fail closed");
+    assert!(
+        drift_err.to_string().contains("cartridge"),
+        "expected cartridge drift error, got {drift_err}"
+    );
 }

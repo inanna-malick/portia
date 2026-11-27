@@ -568,10 +568,21 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
             patch_sha, _ = engine.blob_store.put_bytes(json.dumps(patch_cart).encode("utf-8"))
 
             prompt = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, TOK_END_MESSAGE]
-            for s_name in ("slot_stock", "slot_sham", "slot_patch"):
+            for s_name, ov_val in (
+                ("slot_stock", "stock"),
+                ("slot_sham", sham_sha),
+                ("slot_patch", patch_sha),
+            ):
                 handle_inkling_worker_request(
                     engine,
-                    {"op": "prefill", "kv_slot": s_name, "bank": "Base", "token_batches": [prompt], "reset_kv": True},
+                    {
+                        "op": "prefill",
+                        "kv_slot": s_name,
+                        "bank": "Base",
+                        "cartridge_overlay": ov_val,
+                        "token_batches": [prompt],
+                        "reset_kv": True,
+                    },
                 )
 
             # 3. Run `Stock`, `Sham`, and `Patch` side-by-side in ONE `generate_span_batch` call + `effort=0` + D1 anchors:
@@ -1185,6 +1196,89 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
                     torch.allclose(sf_ov.get_tensor("dla_visit_48"), sf_st.get_tensor("dla_visit_48")),
                     "capture_visit48_sidecar ignored per-slot cartridge_overlay / use_stock_overlay!",
                 )
+
+            # 4. B5 regression: ordinary `prefill`/`consume_token` rebind without `reset_kv` marks warm cache
+            #    `__mixed__` (or retains original `compiled_overlay_sha` on empty-batch rebind) and is rejected
+            #    before warm diagnostic reads; failed `reload_cartridge_bundle` bind restores previous arm!
+            handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "prefill",
+                    "kv_slot": "b5_mixed",
+                    "bank": "OrientTrunk",
+                    "cartridge_overlay": ov_sha,
+                    "token_batches": [[41, 42]],
+                    "reset_kv": True,
+                },
+            )
+            self.assertEqual(engine._kv_slots["b5_mixed"].compiled_overlay_sha, ov_sha)
+            # Rebind pointer via empty-batch prefill (`reset_kv=False`) under stock:
+            handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "prefill",
+                    "kv_slot": "b5_mixed",
+                    "bank": "Base",
+                    "use_stock_overlay": True,
+                    "token_batches": [],
+                    "reset_kv": False,
+                },
+            )
+            with self.assertRaisesRegex(ValueError, "compiled_overlay_sha"):
+                engine.capture_visit48_sidecar(
+                    {
+                        "use_stock_overlay": True,
+                        "spans": [{"bank": "Base", "token_ids": [43]}],
+                        "output_safetensors_path": str(tmp_path / "b5_rebind.safetensors"),
+                    },
+                    kv_slot="b5_mixed",
+                )
+            with self.assertRaisesRegex(ValueError, "compiled_overlay_sha"):
+                engine.probe_patchscopes_passes(
+                    {"use_stock_overlay": True, "source_cursor": -1, "max_new_tokens": 2},
+                    kv_slot="b5_mixed",
+                )
+            # Forward additional token under stock (`reset_kv=False`) -> `__mixed__` rejected under BOTH stock & ov_sha:
+            handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "consume_token",
+                    "kv_slot": "b5_mixed",
+                    "bank": "Base",
+                    "token_id": 44,
+                    "use_stock_overlay": True,
+                },
+            )
+            self.assertEqual(engine._kv_slots["b5_mixed"].compiled_overlay_sha, "__mixed__")
+            for probe_ov in ({"use_stock_overlay": True}, {"cartridge_overlay": ov_sha}):
+                with self.assertRaisesRegex(ValueError, "__mixed__"):
+                    engine.probe_patchscopes_passes(
+                        {**probe_ov, "source_cursor": -1, "max_new_tokens": 2},
+                        kv_slot="b5_mixed",
+                    )
+
+            # Transactional `reload_cartridge_bundle` on `bind_model` failure:
+            engine.drop_kv_slot("b5_mixed")
+            prev_bank = engine.sidecar_bank
+            prev_sha = engine.runtime_provenance["cartridge_sha256"]
+            alt_cart = sample_cartridge_manifest(64)
+            first_site_entries = next(iter(alt_cart["banks"]["OrientTrunk"].values()))
+            first_site_entries[0]["slot_lo"] = int(first_site_entries[0]["slot_lo"])
+            alt_cart["_test_nonce"] = "b5_alt_bundle"
+            alt_sha, _ = tight_store.put_bytes(json.dumps(alt_cart).encode("utf-8"))
+            orig_bind = prev_bank.__class__.bind_model
+
+            def _fail_new_bind(self_sb: object, *args: object, **kwargs: object) -> object:
+                if self_sb is not prev_bank:
+                    raise RuntimeError("simulated bind_model failure")
+                return orig_bind(self_sb, *args, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch.object(prev_bank.__class__, "bind_model", new=_fail_new_bind):
+                with self.assertRaisesRegex(RuntimeError, "simulated bind_model failure"):
+                    engine.reload_cartridge_bundle(alt_sha)
+            self.assertIs(engine.sidecar_bank, prev_bank)
+            self.assertEqual(engine.runtime_provenance["cartridge_sha256"], prev_sha)
+            self.assertTrue(tight_store.is_pinned(ov_sha))
 
 
 if __name__ == "__main__":

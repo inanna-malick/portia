@@ -501,6 +501,7 @@ fn build_synthetic_option_c_turns(
         visit41_anchor_id: None,
         states_blob_sha256: None,
         opcode_logits_13: std::collections::BTreeMap::new(),
+        ..ExoIsaTurnOutput::default()
     };
 
     let t1 = ExoIsaTurnOutput {
@@ -575,6 +576,7 @@ fn build_synthetic_option_c_turns(
         visit41_anchor_id: None,
         states_blob_sha256: None,
         opcode_logits_13: std::collections::BTreeMap::new(),
+        ..ExoIsaTurnOutput::default()
     };
 
     VecDeque::from([t0, t1])
@@ -1006,6 +1008,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
         basis_safetensors_out: Some(basis_path.clone()),
         emit_basis_blob: false,
         seed_base: Some(101),
+        ..ExoDeflatedSiblingsRequest::default()
     };
     let deflated_reply = worker
         .generate_deflated_siblings(deflated_req)
@@ -1271,6 +1274,7 @@ fn live_docker_ghcr_inkling_worker_image_http_e2e() {
             basis_safetensors_out: None,
             emit_basis_blob: false,
             seed_base: Some(77),
+            ..ExoDeflatedSiblingsRequest::default()
         })
         .expect("HTTP container 1-RTT GenerateDeflatedSiblings");
     assert_eq!(deflated_reply.siblings.len(), 3);

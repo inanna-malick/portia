@@ -6,17 +6,19 @@ use crate::coords::{CapturedLayerState, LoopSiteCoord, SiteMap};
 pub use crate::exo::tml_v0::DEFAULT_DEFLATED_SIBLING_STEM_TOKENS;
 use crate::exo::{
     decode_strict_json_object, is_valid_lowercase_sha256_hex, validate_framed_wire, ExoAnchorKind,
-    ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams, KvSlotId, SnapshotId,
-    TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS,
-    INKLING_NATURAL_VOCAB_LIMIT, INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT,
-    TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_MESSAGE_MODEL,
-    TOK_MODEL_END_SAMPLING,
+    ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams, KvSlotId,
+    ReplaySuffixSpan, SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec,
+    DEFAULT_EXO_MAX_TURN_TOKENS, INKLING_NATURAL_VOCAB_LIMIT, INKLING_UNPADDED_VOCAB_SIZE,
+    TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER,
+    TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
 };
 use crate::machine::{GenerateSpanReply, TurnCoalgebraStep, TurnSpanCont};
 use crate::relay::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use crate::{CartridgeBank, CoreProtocolError, ExoRoleStance, PenOwner, RouteTag};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 
 const fn default_orient_bank() -> CartridgeBank {
@@ -100,6 +102,192 @@ impl Default for ExoIsaTurnRequestSpec {
     }
 }
 
+/// Stage-A counterfactual sibling discovery arm (`"deflated" | "random" | "sham_deflate"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InklingDiscoveryArm {
+    #[default]
+    #[serde(alias = "active")]
+    Deflated,
+    Random,
+    #[serde(alias = "sham")]
+    ShamDeflate,
+}
+
+impl InklingDiscoveryArm {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deflated => "deflated",
+            Self::Random => "random",
+            Self::ShamDeflate => "sham_deflate",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn allows_zero_gamma(self) -> bool {
+        matches!(self, Self::Random | Self::ShamDeflate)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Deflated)
+    }
+}
+
+impl fmt::Display for InklingDiscoveryArm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for InklingDiscoveryArm {
+    type Err = CoreProtocolError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "deflated" | "active" => Ok(Self::Deflated),
+            "random" => Ok(Self::Random),
+            "sham_deflate" | "sham" => Ok(Self::ShamDeflate),
+            _ => Err(CoreProtocolError::BoundaryViolation(format!(
+                "invalid InklingDiscoveryArm {raw:?}; expected deflated/active, random, or sham_deflate/sham"
+            ))),
+        }
+    }
+}
+
+/// Compute a canonical lowercase 64-character SHA-256 hex digest over row-major `f32` basis vectors
+/// (normalizing `-0.0` to `+0.0` for bit-identical Rust/Python agreement).
+#[must_use]
+pub fn compute_lane_basis_sha256(rows: &[Vec<f32>]) -> String {
+    let n_rows = rows.len() as u64;
+    let width = rows.first().map_or(0usize, Vec::len) as u64;
+    let mut hasher = Sha256::new();
+    hasher.update(n_rows.to_le_bytes());
+    hasher.update(width.to_le_bytes());
+    for row in rows {
+        for &val in row {
+            let clean = if val == 0.0 { 0.0_f32 } else { val };
+            hasher.update(clean.to_le_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Per-visit top-8 MoE router telemetry row emitted by the Inkling worker for a captured `ExoAnchorKind`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExoWireExpertFireRow {
+    pub anchor_id: i64,
+    pub anchor_kind: ExoAnchorKind,
+    pub visit_idx: u8,
+    pub layer: u8,
+    pub top8_ids: [u8; 8],
+    pub top8_weights: [f32; 8],
+}
+
+/// Per-head `Global-GQA` post-sink attention mass row emitted by the Inkling worker for a captured `ExoAnchorKind`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExoWireAttnSpanRow {
+    pub anchor_id: i64,
+    pub anchor_kind: ExoAnchorKind,
+    pub visit_idx: u8,
+    pub head_id: u8,
+    pub span_kind: String,
+    pub attn_mass: f32,
+}
+
+/// Exact token-coordinate `[n_sites]` `mlp_in` + `resid_post` capture at a measured turn offset
+/// (`k_div - 1` for `k_div_pre_cursor` and `k_div` for `k_div`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExoCursorSiteCapture {
+    pub turn_token_offset: usize,
+    pub token_id: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::coords::keyed_by_site"
+    )]
+    pub captured_sites: SiteMap<CapturedLayerState>,
+}
+
+/// Exact per-lane `Visit-41` (`17@2` `resid_post`) Stage-A intervention witness persisted with a
+/// deflated turn so cold replay reproduces identical post-turn KV, `ShortConv`, and next-token logits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExoDeflatedTurnInterventionSpec {
+    #[serde(default)]
+    pub arm: InklingDiscoveryArm,
+    pub lane_index: usize,
+    pub effective_seed: u64,
+    pub gamma: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_token_windows: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lane_basis_vectors: Vec<Vec<f32>>,
+    pub lane_basis_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whitener_spec: Option<Visit41DeflationWireSpec>,
+}
+
+impl ExoDeflatedTurnInterventionSpec {
+    pub fn validate(&self, context: &str) -> Result<(), CoreProtocolError> {
+        if !self.gamma.is_finite()
+            || (self.arm.allows_zero_gamma() && self.gamma < 0.0)
+            || (!self.arm.allows_zero_gamma() && self.gamma <= 0.0)
+        {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "{context}.gamma ({}) invalid for arm {:?}",
+                self.gamma, self.arm
+            )));
+        }
+        let width = self.lane_basis_vectors.first().map_or(0, Vec::len);
+        for (idx, row) in self.lane_basis_vectors.iter().enumerate() {
+            if row.len() != width {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "{context}.lane_basis_vectors[{idx}] len ({}) != {width}",
+                    row.len()
+                )));
+            }
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "{context}.lane_basis_vectors[{idx}] contains non-finite float"
+                )));
+            }
+        }
+        if !is_valid_lowercase_sha256_hex(&self.lane_basis_sha256) {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "{context}.lane_basis_sha256 ({:?}) must be a 64-char lowercase hex SHA-256 digest",
+                self.lane_basis_sha256
+            )));
+        }
+        let expected_sha = compute_lane_basis_sha256(&self.lane_basis_vectors);
+        if self.lane_basis_sha256 != expected_sha {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "{context}.lane_basis_sha256 ({}) != computed lane_basis_vectors SHA-256 ({expected_sha})",
+                self.lane_basis_sha256
+            )));
+        }
+        for &(lo, hi) in &self.active_token_windows {
+            if hi <= lo {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "{context}.active_token_windows invalid empty/reversed window ({lo}, {hi})"
+                )));
+            }
+        }
+        if let Some(ref ws) = self.whitener_spec {
+            ws.validate(&format!("{context}.whitener_spec"))?;
+        }
+        Ok(())
+    }
+}
+
 /// Worker reply payload returned on completion of an `InklingExoIsaProtocol` Option C turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExoIsaTurnOutput {
@@ -137,6 +325,83 @@ pub struct ExoIsaTurnOutput {
     pub states_blob_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub opcode_logits_13: BTreeMap<ExoChannel, f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opcode_margin_logits: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit41_valid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captured_anchor_kinds: Vec<ExoAnchorKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchor_valid_mask: Vec<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anchor_mask: BTreeMap<ExoAnchorKind, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anchor_ids_by_kind: BTreeMap<ExoAnchorKind, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anchor_token_indices: BTreeMap<ExoAnchorKind, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anchor_emitted_token_ids: BTreeMap<ExoAnchorKind, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anchor_opcode_margins: BTreeMap<ExoAnchorKind, Option<f32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top8_expert_fires: Vec<ExoWireExpertFireRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attn_spans: Vec<ExoWireAttnSpanRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_arm: Option<InklingDiscoveryArm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_kv_slot: Option<KvSlotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deflated_intervention: Option<ExoDeflatedTurnInterventionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_div_offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_div_pre_cursor: Option<ExoCursorSiteCapture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_div_post_cursor: Option<ExoCursorSiteCapture>,
+}
+
+impl Default for ExoIsaTurnOutput {
+    fn default() -> Self {
+        Self {
+            channel: ExoChannel::Read,
+            pre_plan_channel: None,
+            orient_thinking_md: String::new(),
+            plan_section_md: None,
+            raw_payload: String::new(),
+            injected_hud: None,
+            thinking_truncated: false,
+            payload_truncated: false,
+            spans: Vec::new(),
+            seq_len_after: 0,
+            captured_sites: BTreeMap::new(),
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
+            visit41_anchor_id: None,
+            states_blob_sha256: None,
+            opcode_logits_13: BTreeMap::new(),
+            opcode_margin_logits: None,
+            visit41_valid: None,
+            captured_anchor_kinds: Vec::new(),
+            anchor_valid_mask: Vec::new(),
+            anchor_mask: BTreeMap::new(),
+            anchor_ids_by_kind: BTreeMap::new(),
+            anchor_token_indices: BTreeMap::new(),
+            anchor_emitted_token_ids: BTreeMap::new(),
+            anchor_opcode_margins: BTreeMap::new(),
+            top8_expert_fires: Vec::new(),
+            attn_spans: Vec::new(),
+            effective_seed: None,
+            discovery_arm: None,
+            committed_kv_slot: None,
+            deflated_intervention: None,
+            k_div_offset: None,
+            k_div_pre_cursor: None,
+            k_div_post_cursor: None,
+        }
+    }
 }
 
 /// Hard upper bound (`1..=8`) on deflated sibling branches generated per `GenerateDeflatedSiblings` call.
@@ -166,6 +431,8 @@ pub struct ExoDeflatedSiblingsRequest {
     pub stem_tokens: usize,
     #[serde(default = "default_deflated_sibling_gamma")]
     pub gamma: f64,
+    #[serde(default, skip_serializing_if = "InklingDiscoveryArm::is_default")]
+    pub arm: InklingDiscoveryArm,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whitener_spec: Option<Visit41DeflationWireSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,11 +441,33 @@ pub struct ExoDeflatedSiblingsRequest {
     pub emit_basis_blob: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_base: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_kv_slots: Vec<KvSlotId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_turn_spans: Vec<ReplaySuffixSpan>,
+}
+
+impl Default for ExoDeflatedSiblingsRequest {
+    fn default() -> Self {
+        Self {
+            base_turn: ExoIsaTurnRequestSpec::default(),
+            k_siblings: 1,
+            stem_tokens: DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
+            gamma: DEFAULT_DEFLATED_SIBLING_GAMMA,
+            arm: InklingDiscoveryArm::Deflated,
+            whitener_spec: None,
+            basis_safetensors_out: None,
+            emit_basis_blob: false,
+            seed_base: None,
+            target_kv_slots: Vec::new(),
+            baseline_turn_spans: Vec::new(),
+        }
+    }
 }
 
 impl ExoDeflatedSiblingsRequest {
-    /// Validate `k_siblings` (`1..=8`), `stem_tokens` (`1..=256`), finite positive `gamma`,
-    /// `base_turn` branch/sampling invariants, and optional `whitener_spec`.
+    /// Validate `k_siblings` (`1..=8`), `stem_tokens` (`1..=256`), arm-appropriate `gamma`,
+    /// `target_kv_slots` uniqueness, `base_turn` branch/sampling invariants, and optional `whitener_spec`.
     pub fn validate(&self) -> Result<(), CoreProtocolError> {
         if !(1..=MAX_DEFLATED_SIBLINGS).contains(&self.k_siblings) {
             return Err(CoreProtocolError::BoundaryViolation(format!(
@@ -192,11 +481,47 @@ impl ExoDeflatedSiblingsRequest {
                 self.stem_tokens
             )));
         }
-        if !self.gamma.is_finite() || self.gamma <= 0.0 {
+        if !self.gamma.is_finite() {
             return Err(CoreProtocolError::BoundaryViolation(format!(
-                "ExoDeflatedSiblingsRequest.gamma ({}) must be finite and > 0.0",
+                "ExoDeflatedSiblingsRequest.gamma ({}) must be finite",
                 self.gamma
             )));
+        }
+        if self.arm.allows_zero_gamma() {
+            if self.gamma < 0.0 {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "ExoDeflatedSiblingsRequest.gamma ({}) for control arm {:?} must be >= 0.0",
+                    self.gamma, self.arm
+                )));
+            }
+        } else if self.gamma <= 0.0 {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "ExoDeflatedSiblingsRequest.gamma ({}) for active arm {:?} must be > 0.0",
+                self.gamma, self.arm
+            )));
+        }
+        if !self.target_kv_slots.is_empty() {
+            if self.target_kv_slots.len() != self.k_siblings {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "ExoDeflatedSiblingsRequest.target_kv_slots.len() ({}) != k_siblings ({})",
+                    self.target_kv_slots.len(),
+                    self.k_siblings
+                )));
+            }
+            let mut seen_slots = BTreeSet::new();
+            for (idx, sid) in self.target_kv_slots.iter().enumerate() {
+                let clean = sid.as_str().trim();
+                if clean.is_empty() {
+                    return Err(CoreProtocolError::BoundaryViolation(format!(
+                        "ExoDeflatedSiblingsRequest.target_kv_slots[{idx}] must be non-empty"
+                    )));
+                }
+                if !seen_slots.insert(clean.to_owned()) {
+                    return Err(CoreProtocolError::BoundaryViolation(format!(
+                        "duplicate target_kv_slot {clean:?} in ExoDeflatedSiblingsRequest"
+                    )));
+                }
+            }
         }
         if !self.base_turn.sampling.temperature.is_finite()
             || self.base_turn.sampling.temperature < 0.0
@@ -235,25 +560,29 @@ impl ExoDeflatedSiblingsRequest {
 
 /// Two-stage `GenerateDeflatedSiblings` worker reply carrying `k_siblings` completed Option C turns,
 /// realized stem token counts, orthonormal QR basis rank, and pairwise whitened cosine diagnostics.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExoDeflatedSiblingsReply {
     pub siblings: Vec<ExoIsaTurnOutput>,
     pub stem_token_counts: Vec<usize>,
     pub basis_rank: usize,
     pub shared_prefix_seq_len: usize,
     pub max_pairwise_whitened_abs_cos: f32,
+    #[serde(default, skip_serializing_if = "InklingDiscoveryArm::is_default")]
+    pub discovery_arm: InklingDiscoveryArm,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis_safetensors_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub basis_vectors: Vec<Vec<f32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis_blob_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_k_div_cursors: Vec<ExoCursorSiteCapture>,
 }
 
 impl ExoDeflatedSiblingsReply {
     /// Validate reply cardinalities, `basis_rank <= req.k_siblings`, finite whitened cosine bound,
-    /// inline `basis_vectors` invariants when present, and every populated sibling's Option C
-    /// single-pen schedule against `req`.
+    /// inline `basis_vectors` invariants when present, per-lane intervention witnesses, and every
+    /// populated sibling's Option C single-pen schedule against `req`.
     pub fn validate_against(
         &self,
         req: &ExoDeflatedSiblingsRequest,
@@ -311,13 +640,16 @@ impl ExoDeflatedSiblingsReply {
                 )));
             }
         }
-        for sibling in &self.siblings {
+        for (idx, sibling) in self.siblings.iter().enumerate() {
             if let Some(ref sha) = sibling.states_blob_sha256 {
                 if !is_valid_lowercase_sha256_hex(sha) {
                     return Err(CoreProtocolError::BoundaryViolation(format!(
                         "ExoIsaTurnOutput.states_blob_sha256 ({sha:?}) must be a 64-char lowercase hex SHA-256 digest"
                     )));
                 }
+            }
+            if let Some(ref interv) = sibling.deflated_intervention {
+                interv.validate(&format!("ExoDeflatedSiblingsReply.siblings[{idx}].deflated_intervention"))?;
             }
             if !sibling.spans.is_empty() {
                 InklingExoIsaProtocol::verify_pen_schedule(&sibling.spans)?;

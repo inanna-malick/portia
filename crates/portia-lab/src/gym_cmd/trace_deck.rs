@@ -9,24 +9,26 @@ use portia_compiler::inkling::d1_bundle::{
 };
 use portia_compiler::inkling::{
     append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, empirical_outlier_coords_for_dim,
-    read_visit41_basis_safetensors, D1AppendBundleRequest, D1IncomingAnchor, D1IncomingAttnSpan,
+    read_d1_anchors_parquet, read_visit41_basis_safetensors, resolve_d1_bundle_read_paths,
+    D1AppendBundleRequest, D1IncomingAnchor, D1IncomingAttnSpan, D1IncomingExpertFire,
     InklingCompilerError, OutlierMaskPolicy,
 };
 use portia_core::coords::{LoopSiteCoord, VisitIndex, VisitStepIndex};
 use portia_core::exo::{
     D1ExperimentArm, ExoAnchorKind, ExoChannel, ExoDeflatedSiblingsRequest, ExoIsaBranchSpec,
-    ParquetSafetensorsBundlePaths, SnapshotId, Visit41DeflationWireSpec,
+    ParquetSafetensorsBundlePaths, ReplaySuffixSpan, SnapshotId, Visit41DeflationWireSpec,
     DEFAULT_DEFLATED_SIBLING_GAMMA, DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
     INKLING_NATURAL_VOCAB_LIMIT, MAX_DEFLATED_SIBLINGS, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
     TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
 };
+use portia_core::relay::protocol::inkling_exo_isa::{ExoCursorSiteCapture, InklingDiscoveryArm};
 use portia_core::relay::protocol::{
     ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
 };
 use portia_core::relay::RelayPhase;
-use portia_core::{AnchorId, CoalgebraDomainEnv, GrammarCartridgeSpec, LayerIndex};
+use portia_core::{AnchorId, CoalgebraDomainEnv, ExpertIndex, GrammarCartridgeSpec, LayerIndex};
 use portia_exo::sandbox::{execute_exo_tool_call, GuestExecPort, JjSandbox};
-use portia_exo::scheduler::{ActorTurnStreamRecord, PenSpanWindow};
+use portia_exo::scheduler::{ActorTurnStreamRecord, ExoTurnAnchorTelemetry, PenSpanWindow};
 use portia_exo::{
     parse_channel_payload, ActorId, ExoEpisodeState, ExoToolCall, ExoToolOutcome, TurnId,
     WorktreePosture,
@@ -194,6 +196,8 @@ impl GymTraceDeck {
                         visit41_anchor_id INTEGER,
                         v41_whitened_max_lag4_cos REAL,
                         l23_clause_attn_mass_json TEXT NOT NULL DEFAULT '[]',
+                        opcode_logits_13_json TEXT NOT NULL DEFAULT '{}',
+                        anchor_telemetry_json TEXT,
                         PRIMARY KEY (episode_id, global_step),
                         FOREIGN KEY (episode_id) REFERENCES exo_episodes(episode_id)
                     );
@@ -208,6 +212,8 @@ impl GymTraceDeck {
                     "ALTER TABLE exo_turns ADD COLUMN visit41_anchor_id INTEGER;",
                     "ALTER TABLE exo_turns ADD COLUMN v41_whitened_max_lag4_cos REAL;",
                     "ALTER TABLE exo_turns ADD COLUMN l23_clause_attn_mass_json TEXT NOT NULL DEFAULT '[]';",
+                    "ALTER TABLE exo_turns ADD COLUMN opcode_logits_13_json TEXT NOT NULL DEFAULT '{}';",
+                    "ALTER TABLE exo_turns ADD COLUMN anchor_telemetry_json TEXT;",
                 ] {
                     let _ = sqlx::query(alter_sql).execute(&pool).await;
                 }
@@ -291,6 +297,12 @@ impl GymTraceDeck {
         if let Some(pool) = &self.sqlite_pool {
             let spans_json = serde_json::to_string(&rec.bank_spans)?;
             let clause_mass_json = serde_json::to_string(&rec.l23_clause_attn_mass)?;
+            let opcode_logits_13_json = serde_json::to_string(&rec.opcode_logits_13)?;
+            let anchor_telemetry_json = rec
+                .anchor_telemetry
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
             let role_txt = serde_json::to_value(rec.role_stance)?
                 .as_str()
                 .unwrap_or("implementer")
@@ -308,8 +320,9 @@ impl GymTraceDeck {
                     episode_id, global_step, actor_id, parent_actor_id, turn_id, role_stance,
                     channel, bank_spans_json, pre_turn_jj_op_id, jj_op_id, jj_commit_id,
                     rng_seed, posture_after, outcome_ok, deflation_spec_sha16,
-                    visit41_anchor_id, v41_whitened_max_lag4_cos, l23_clause_attn_mass_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                    visit41_anchor_id, v41_whitened_max_lag4_cos, l23_clause_attn_mass_json,
+                    opcode_logits_13_json, anchor_telemetry_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                 "#,
             )
             .bind(episode_id)
@@ -330,6 +343,8 @@ impl GymTraceDeck {
             .bind(rec.visit41_anchor_id)
             .bind(rec.v41_whitened_max_lag4_cos.map(f64::from))
             .bind(clause_mass_json)
+            .bind(opcode_logits_13_json)
+            .bind(anchor_telemetry_json)
             .execute(pool)
             .await?;
         }
@@ -383,26 +398,56 @@ impl GymTraceDeck {
         if id_remap.is_empty() {
             return Ok(());
         }
+        let i64_remap: std::collections::BTreeMap<i64, i64> = id_remap
+            .iter()
+            .map(|(&loc, &glob)| (loc, glob.as_i64()))
+            .collect();
         let rows = sqlx::query(
             r#"
-            SELECT global_step, visit41_anchor_id
+            SELECT global_step, visit41_anchor_id, anchor_telemetry_json
             FROM exo_turns
-            WHERE episode_id = ?1 AND visit41_anchor_id IS NOT NULL
+            WHERE episode_id = ?1 AND (visit41_anchor_id IS NOT NULL OR anchor_telemetry_json IS NOT NULL)
             "#,
         )
         .bind(episode_id)
         .fetch_all(pool)
         .await?;
 
-        let mut updates: Vec<(i64, i64)> = Vec::new();
+        let mut updates: Vec<(i64, Option<i64>, Option<String>)> = Vec::new();
         for row in rows {
             let step: i64 = row.get("global_step");
-            let local_aid: i64 = row.get("visit41_anchor_id");
-            if let Some(&mapped) = id_remap.get(&local_aid) {
-                let mapped_i64 = mapped.as_i64();
-                if mapped_i64 != local_aid {
-                    updates.push((step, mapped_i64));
+            let local_aid: Option<i64> = row.get("visit41_anchor_id");
+            let tel_raw: Option<String> = row.try_get("anchor_telemetry_json").ok().flatten();
+            let mut changed = false;
+            let next_aid = match local_aid {
+                Some(aid) => match id_remap.get(&aid) {
+                    Some(&mapped) if mapped.as_i64() != aid => {
+                        changed = true;
+                        Some(mapped.as_i64())
+                    }
+                    _ => Some(aid),
+                },
+                None => None,
+            };
+            let next_tel = match tel_raw {
+                Some(ref raw) if !raw.trim().is_empty() => {
+                    if let Ok(mut tel) = serde_json::from_str::<ExoTurnAnchorTelemetry>(raw) {
+                        let before = tel.clone();
+                        tel.rebase_anchor_ids(&i64_remap);
+                        if tel != before {
+                            changed = true;
+                            Some(serde_json::to_string(&tel)?)
+                        } else {
+                            Some(raw.clone())
+                        }
+                    } else {
+                        Some(raw.clone())
+                    }
                 }
+                other => other,
+            };
+            if changed {
+                updates.push((step, next_aid, next_tel));
             }
         }
         if updates.is_empty() {
@@ -410,17 +455,18 @@ impl GymTraceDeck {
         }
 
         let mut tx = pool.begin().await?;
-        for (step, new_aid) in updates {
+        for (step, new_aid, new_tel) in updates {
             sqlx::query(
                 r#"
                 UPDATE exo_turns
-                SET visit41_anchor_id = ?3
+                SET visit41_anchor_id = ?3, anchor_telemetry_json = ?4
                 WHERE episode_id = ?1 AND global_step = ?2
                 "#,
             )
             .bind(episode_id)
             .bind(step)
             .bind(new_aid)
+            .bind(new_tel)
             .execute(&mut *tx)
             .await?;
         }
@@ -441,7 +487,8 @@ impl GymTraceDeck {
             SELECT global_step, actor_id, parent_actor_id, turn_id, role_stance, channel,
                    bank_spans_json, pre_turn_jj_op_id, jj_op_id, jj_commit_id,
                    rng_seed, posture_after, outcome_ok, deflation_spec_sha16,
-                   visit41_anchor_id, v41_whitened_max_lag4_cos, l23_clause_attn_mass_json
+                   visit41_anchor_id, v41_whitened_max_lag4_cos, l23_clause_attn_mass_json,
+                   opcode_logits_13_json, anchor_telemetry_json
             FROM exo_turns
             WHERE episode_id = ?1
             ORDER BY global_step ASC
@@ -492,6 +539,17 @@ impl GymTraceDeck {
                 .unwrap_or_else(|_| "[]".to_string());
             let l23_clause_attn_mass: Vec<f32> =
                 serde_json::from_str(&clause_mass_raw).unwrap_or_default();
+            let opcode_logits_raw: String = row
+                .try_get("opcode_logits_13_json")
+                .unwrap_or_else(|_| "{}".to_string());
+            let opcode_logits_13: std::collections::BTreeMap<ExoChannel, f32> =
+                serde_json::from_str(&opcode_logits_raw).unwrap_or_default();
+            let anchor_telemetry: Option<ExoTurnAnchorTelemetry> = row
+                .try_get::<Option<String>, _>("anchor_telemetry_json")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| serde_json::from_str(&s).ok());
 
             out.push(ActorTurnStreamRecord {
                 global_step,
@@ -511,7 +569,8 @@ impl GymTraceDeck {
                 visit41_anchor_id,
                 v41_whitened_max_lag4_cos,
                 l23_clause_attn_mass,
-                opcode_logits_13: Default::default(),
+                opcode_logits_13,
+                anchor_telemetry,
             });
         }
         Ok(out)
@@ -960,13 +1019,25 @@ pub fn detect_turn_first_unforced_locus(
 pub struct MinedSiblingRollout {
     pub sibling_index: usize,
     pub seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_arm: Option<InklingDiscoveryArm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_basis_sha16: Option<String>,
     pub channel: ExoChannel,
     pub raw_payload: String,
     pub turn_tokens: Vec<u32>,
+    /// Local workspace check / `VerifiedDiff` posture outcome (`NOT` a held-out verifier verdict; see [`Self::held_out_h0_pass`]).
     pub passed: bool,
+    /// Independent `HeldOutVerifierSpec` verdict on this branch's exported root patch (`None` when only local check ran, `B3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_out_h0_pass: Option<bool>,
     pub k_div_vs_baseline_fail: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_unforced_locus: Option<FirstUnforcedLocus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_div_pre_cursor: Option<ExoCursorSiteCapture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_div_post_cursor: Option<ExoCursorSiteCapture>,
     #[serde(
         default,
         skip_serializing_if = "std::collections::BTreeMap::is_empty",
@@ -983,6 +1054,12 @@ pub struct SiblingMiningReceipt {
     pub restored_pre_turn_snapshot_id: SnapshotId,
     pub prefix_unchanged_tokens: usize,
     pub baseline_fail_tokens: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_arm: Option<InklingDiscoveryArm>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deflation_unavailable_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_held_out_h0_pass: Option<bool>,
     pub siblings: Vec<MinedSiblingRollout>,
     /// Earliest `k_div = first_diff(Pass, Fail)` across passing siblings (`None` if 0 passed).
     pub best_k_div: Option<usize>,
@@ -998,6 +1075,8 @@ pub struct SiblingMiningReceipt {
     pub basis_safetensors_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis_spec_sha16: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_k_div_cursors: Vec<ExoCursorSiteCapture>,
     #[serde(
         default,
         skip_serializing_if = "std::collections::BTreeMap::is_empty",
@@ -1036,6 +1115,20 @@ where
 {
     sandbox.rewind_to_op(pre_turn_jj_op_id).await?;
 
+    let eff_seed = span_out
+        .effective_seed
+        .or_else(|| span_out.deflated_intervention.as_ref().map(|iv| iv.effective_seed))
+        .unwrap_or(sib_seed);
+    let discovery_arm = span_out
+        .discovery_arm
+        .or_else(|| span_out.deflated_intervention.as_ref().map(|iv| iv.arm));
+    let lane_basis_sha16 = span_out
+        .deflated_intervention
+        .as_ref()
+        .filter(|iv| !iv.lane_basis_vectors.is_empty())
+        .map(|iv| iv.lane_basis_sha256.chars().take(16).collect());
+    let k_div_pre_cursor = span_out.k_div_pre_cursor.clone();
+    let k_div_post_cursor = span_out.k_div_post_cursor.clone();
     let captured_sites = span_out.captured_sites.clone();
     let completed = match InklingExoIsaProtocol::finalize_span_output(bank_policy, spec, span_out) {
         Ok(c) => c,
@@ -1113,13 +1206,18 @@ where
 
     Ok(MinedSiblingRollout {
         sibling_index: sib_idx,
-        seed: sib_seed,
+        seed: eff_seed,
+        discovery_arm,
+        lane_basis_sha16,
         channel: completed.mode,
         raw_payload: completed.action.raw_payload,
         turn_tokens,
         passed,
+        held_out_h0_pass: None,
         k_div_vs_baseline_fail,
         first_unforced_locus,
+        k_div_pre_cursor,
+        k_div_post_cursor,
         captured_sites,
     })
 }
@@ -1193,6 +1291,67 @@ pub async fn mine_visit41_siblings_at_turn_with_vault<P, W, F>(
     whitening: &Visit41WhiteningSpec,
     tokenizer_harness: Option<&TokenizerHarness>,
     deflation_vault_dir: Option<&Path>,
+    evaluate_sibling: F,
+) -> Result<SiblingMiningReceipt, GymError>
+where
+    P: GuestExecPort,
+    W: WorkerTransport + ?Sized,
+    F: AsyncFnMut(
+        &mut JjSandbox<P>,
+        usize,
+        ExoChannel,
+        Option<ExoToolCall>,
+        String,
+        Option<ExoToolOutcome>,
+    ) -> Result<bool, GymError>,
+{
+    mine_visit41_siblings_at_turn_with_arm(
+        sandbox,
+        worker,
+        state_at_t_minus_1,
+        turn_id,
+        pre_turn_jj_op_id,
+        pre_turn_snapshot_id,
+        prefix_unchanged_tokens,
+        baseline_fail_tokens,
+        Vec::new(),
+        k_siblings,
+        base_seed,
+        InklingDiscoveryArm::Deflated,
+        false,
+        whitening,
+        tokenizer_harness,
+        deflation_vault_dir,
+        evaluate_sibling,
+    )
+    .await
+}
+
+/// Full Stage-A discovery arm (`deflated | random | sham_deflate`) sibling miner (`B1`, `B2`):
+/// - Matches `base_turn.capture_sites` to all `site_visits` of `deflation_vault_dir`'s existing
+///   `states.safetensors` (e.g. all `48` visits of a flight vault!),
+/// - Sends `baseline_turn_spans` so the worker measures exact physical `[n_sites, D]`
+///   `k_div_pre_cursor` (`k_div - 1`) and `k_div_post_cursor` (`k_div`) on both siblings and baseline,
+/// - Fails closed on `WorkerFatalError::UnknownOp` when `fail_closed_on_unknown_op` is `true`
+///   (and explicitly marks `deflation_unavailable_fallback = true` otherwise).
+#[allow(clippy::too_many_arguments)]
+pub async fn mine_visit41_siblings_at_turn_with_arm<P, W, F>(
+    sandbox: &mut JjSandbox<P>,
+    worker: &mut W,
+    state_at_t_minus_1: &ExoEpisodeState,
+    turn_id: TurnId,
+    pre_turn_jj_op_id: &str,
+    pre_turn_snapshot_id: &SnapshotId,
+    prefix_unchanged_tokens: usize,
+    baseline_fail_tokens: &[u32],
+    baseline_turn_spans: Vec<ReplaySuffixSpan>,
+    k_siblings: usize,
+    base_seed: u64,
+    discovery_arm: InklingDiscoveryArm,
+    fail_closed_on_unknown_op: bool,
+    whitening: &Visit41WhiteningSpec,
+    tokenizer_harness: Option<&TokenizerHarness>,
+    deflation_vault_dir: Option<&Path>,
     mut evaluate_sibling: F,
 ) -> Result<SiblingMiningReceipt, GymError>
 where
@@ -1214,6 +1373,9 @@ where
             restored_pre_turn_snapshot_id: pre_turn_snapshot_id.clone(),
             prefix_unchanged_tokens,
             baseline_fail_tokens: baseline_fail_tokens.to_vec(),
+            discovery_arm: Some(discovery_arm),
+            deflation_unavailable_fallback: false,
+            baseline_held_out_h0_pass: None,
             siblings: Vec::new(),
             best_k_div: None,
             best_unforced_locus: None,
@@ -1222,6 +1384,7 @@ where
             max_pairwise_whitened_abs_cos: None,
             basis_safetensors_path: None,
             basis_spec_sha16: None,
+            baseline_k_div_cursors: Vec::new(),
             baseline_captured_sites: std::collections::BTreeMap::new(),
         });
     }
@@ -1266,6 +1429,33 @@ where
 
     let mut base_turn = base_spec.clone();
     base_turn.sampling.seed = Some(base_seed);
+    // B2: When targeting an existing `D1` vault (such as a `48`-visit flight bundle), capture ALL
+    // `site_visits` present in `states.safetensors` so appending divergent siblings never aborts on missing visits!
+    if let Some(vault_dir) = deflation_vault_dir {
+        let vault_paths = resolve_d1_bundle_read_paths(vault_dir);
+        if vault_paths.states_safetensors.is_file()
+            && std::fs::metadata(&vault_paths.states_safetensors).is_ok_and(|m| m.len() > 0)
+        {
+            let existing_st = portia_compiler::inkling::D1StatesTensors::read_from_safetensors_path(
+                &vault_paths.states_safetensors,
+            )
+            .map_err(|e| GymError::ParquetBundleWrite {
+                path: vault_paths.states_safetensors.display().to_string(),
+                detail: e.to_string(),
+            })?;
+            for &vs_i16 in &existing_st.site_visits {
+                if let Ok(vs_u) = usize::try_from(vs_i16) {
+                    if let Some(coord) = portia_core::coords::RecurrentLoopTopology::INKLING_2_MINI_3PASS
+                        .step_to_site(VisitStepIndex::new(vs_u))
+                    {
+                        if !base_turn.capture_sites.contains(&coord) {
+                            base_turn.capture_sites.push(coord);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !base_turn.capture_sites.contains(&v41_site) {
         base_turn.capture_sites.push(v41_site);
     }
@@ -1303,23 +1493,33 @@ where
             .map(|td| td.path().join("mined_siblings_basis.safetensors"))
     };
 
+    let eff_gamma = if discovery_arm == InklingDiscoveryArm::Random {
+        0.0
+    } else {
+        DEFAULT_DEFLATED_SIBLING_GAMMA
+    };
     let one_rtt_outcome = if k_siblings <= MAX_DEFLATED_SIBLINGS {
         let deflated_req = ExoDeflatedSiblingsRequest {
             base_turn: base_turn.clone(),
             k_siblings,
             stem_tokens: DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
-            gamma: DEFAULT_DEFLATED_SIBLING_GAMMA,
+            gamma: eff_gamma,
+            arm: discovery_arm,
             whitener_spec,
             basis_safetensors_out: requested_basis_out.clone(),
             emit_basis_blob: false,
             seed_base: Some(base_seed),
+            target_kv_slots: Vec::new(),
+            baseline_turn_spans,
         };
         match worker.generate_deflated_siblings(deflated_req) {
             Ok(reply) => Some(reply),
             Err(err)
-                if err
-                    .downcast_ref::<WorkerFatalError>()
-                    .is_some_and(|wfe| matches!(wfe, WorkerFatalError::UnknownOp { .. })) =>
+                if !fail_closed_on_unknown_op
+                    && discovery_arm == InklingDiscoveryArm::Deflated
+                    && err
+                        .downcast_ref::<WorkerFatalError>()
+                        .is_some_and(|wfe| matches!(wfe, WorkerFatalError::UnknownOp { .. })) =>
             {
                 None
             }
@@ -1331,6 +1531,17 @@ where
                 return Err(other_err.into());
             }
         }
+    } else if fail_closed_on_unknown_op {
+        if let Some(ref tmp_out) = requested_basis_out {
+            let _ = std::fs::remove_file(tmp_out);
+        }
+        let _ = sandbox.rewind_to_op(&tip_digest.jj_op_id).await;
+        return Err(portia_runtime::RuntimeError::from(
+            portia_core::CoreProtocolError::BoundaryViolation(format!(
+                "k_siblings ({k_siblings}) exceeds MAX_DEFLATED_SIBLINGS ({MAX_DEFLATED_SIBLINGS})"
+            )),
+        )
+        .into());
     } else {
         None
     };
@@ -1430,6 +1641,9 @@ where
             restored_pre_turn_snapshot_id: pre_turn_snapshot_id.clone(),
             prefix_unchanged_tokens,
             baseline_fail_tokens: baseline_fail_tokens.to_vec(),
+            discovery_arm: Some(reply.discovery_arm),
+            deflation_unavailable_fallback: false,
+            baseline_held_out_h0_pass: None,
             siblings,
             best_k_div,
             best_unforced_locus,
@@ -1438,6 +1652,7 @@ where
             max_pairwise_whitened_abs_cos: Some(reply.max_pairwise_whitened_abs_cos),
             basis_safetensors_path: persisted_basis_path.or(reply.basis_safetensors_path),
             basis_spec_sha16: persisted_spec_sha16,
+            baseline_k_div_cursors: reply.baseline_k_div_cursors,
             baseline_captured_sites,
         });
     }
@@ -1597,6 +1812,9 @@ where
         restored_pre_turn_snapshot_id: pre_turn_snapshot_id.clone(),
         prefix_unchanged_tokens,
         baseline_fail_tokens: baseline_fail_tokens.to_vec(),
+        discovery_arm: None,
+        deflation_unavailable_fallback: true,
+        baseline_held_out_h0_pass: None,
         siblings,
         best_k_div,
         best_unforced_locus,
@@ -1605,6 +1823,7 @@ where
         max_pairwise_whitened_abs_cos: None,
         basis_safetensors_path,
         basis_spec_sha16,
+        baseline_k_div_cursors: Vec::new(),
         baseline_captured_sites,
     })
 }
@@ -1701,11 +1920,95 @@ pub fn finalize_and_merge_staged_episode_d1_bundle(
     turn_records: &mut [ActorTurnStreamRecord],
     episode_passed: Option<bool>,
 ) -> Result<(ParquetSafetensorsBundlePaths, std::collections::BTreeMap<i64, AnchorId>), GymError> {
-    let eff_kinds_len = anchor_kinds.len().max(1);
+    let eff_kinds = if anchor_kinds.is_empty() {
+        &[ExoAnchorKind::CotEndHandoff][..]
+    } else {
+        anchor_kinds
+    };
+    let eff_kinds_len = eff_kinds.len().max(1);
+
+    // B12: If `root_bundle_dir`'s active generation ALREADY contains published `PrimaryEpisode`
+    // rows for `episode_id` (e.g. retry after `current` switched before compatibility-copy refresh
+    // or SQLite remap completed), reconcile `id_remap` idempotently without duplicating rows!
+    let existing_root_read = resolve_d1_bundle_read_paths(root_bundle_dir);
+    if existing_root_read.anchors_parquet.is_file() {
+        if let Ok(existing_rows) = read_d1_anchors_parquet(&existing_root_read.anchors_parquet) {
+            let mut ep_rows: Vec<_> = existing_rows
+                .into_iter()
+                .filter(|r| {
+                    r.run_id == episode_id
+                        && r.trajectory_role == portia_core::exo::TrajectoryRole::PrimaryEpisode
+                })
+                .collect();
+            if !ep_rows.is_empty() {
+                ep_rows.sort_by_key(|r| r.anchor_id);
+                let mut local_ids: Vec<i64> = Vec::new();
+                for (idx, rec) in turn_records.iter().enumerate() {
+                    if let Some(tel) = rec
+                        .anchor_telemetry
+                        .as_ref()
+                        .filter(|t| !t.captured_anchor_kinds.is_empty())
+                    {
+                        for (k_off, kind) in tel.captured_anchor_kinds.iter().enumerate() {
+                            if let Some(&aid) = tel.anchor_ids_by_kind.get(kind) {
+                                local_ids.push(aid);
+                            } else if let Some(base) = rec.visit41_anchor_id {
+                                local_ids.push(base.saturating_add(i64::try_from(k_off).unwrap_or(0)));
+                            }
+                        }
+                    } else if let Some(base) = rec.visit41_anchor_id {
+                        for k_off in 0..eff_kinds_len {
+                            local_ids.push(base.saturating_add(i64::try_from(k_off).unwrap_or(0)));
+                        }
+                    } else if let Ok(aid) = i64::try_from(idx) {
+                        local_ids.push(aid);
+                    }
+                }
+                let mut id_remap = std::collections::BTreeMap::new();
+                for (loc, row) in local_ids.into_iter().zip(ep_rows.iter()) {
+                    id_remap.insert(loc, row.anchor_id);
+                }
+                if let Some(passed) = episode_passed {
+                    let _ = backfill_episode_h0_pass_parquet(
+                        root_bundle_dir,
+                        Some(task_id),
+                        Some(episode_id),
+                        passed,
+                    )?;
+                }
+                let i64_remap: std::collections::BTreeMap<i64, i64> = id_remap
+                    .iter()
+                    .map(|(&l, &g)| (l, g.as_i64()))
+                    .collect();
+                for rec in turn_records.iter_mut() {
+                    if let Some(local_aid) = rec.visit41_anchor_id {
+                        if let Some(&global_aid) = id_remap.get(&local_aid) {
+                            rec.visit41_anchor_id = Some(global_aid.as_i64());
+                        }
+                    }
+                    if let Some(ref mut tel) = rec.anchor_telemetry {
+                        tel.rebase_anchor_ids(&i64_remap);
+                    }
+                }
+                cleanup_episode_staging_bundle_dir(staging_dir);
+                return Ok((
+                    ParquetSafetensorsBundlePaths::from_bundle_dir(root_bundle_dir),
+                    id_remap,
+                ));
+            }
+        }
+    }
+
     let expected_staged_anchors: usize = turn_records
         .iter()
         .map(|rec| {
-            if rec.visit41_anchor_id.is_some() {
+            if let Some(tel) = rec
+                .anchor_telemetry
+                .as_ref()
+                .filter(|t| !t.captured_anchor_kinds.is_empty())
+            {
+                tel.captured_anchor_kinds.len()
+            } else if rec.visit41_anchor_id.is_some() {
                 eff_kinds_len
             } else {
                 1
@@ -1749,15 +2052,22 @@ pub fn finalize_and_merge_staged_episode_d1_bundle(
                 detail: format!("{e}; retained episode capture at {}", staging_dir.display()),
             }
         })?;
-    cleanup_episode_staging_bundle_dir(staging_dir);
 
+    let i64_remap: std::collections::BTreeMap<i64, i64> = id_remap
+        .iter()
+        .map(|(&l, &g)| (l, g.as_i64()))
+        .collect();
     for rec in turn_records.iter_mut() {
         if let Some(local_aid) = rec.visit41_anchor_id {
             if let Some(&global_aid) = id_remap.get(&local_aid) {
                 rec.visit41_anchor_id = Some(global_aid.as_i64());
             }
         }
+        if let Some(ref mut tel) = rec.anchor_telemetry {
+            tel.rebase_anchor_ids(&i64_remap);
+        }
     }
+    cleanup_episode_staging_bundle_dir(staging_dir);
 
     Ok((merged_paths, id_remap))
 }
@@ -1813,6 +2123,7 @@ pub fn write_episode_anchors_parquet(
     };
 
     let mut anchors = Vec::with_capacity(turn_records.len() * effective_kinds.len());
+    let mut expert_fires = Vec::new();
     let mut attn_spans = Vec::new();
     for (idx, rec) in turn_records.iter().enumerate() {
         let posture = serde_json::to_value(rec.posture_after)?;
@@ -1863,36 +2174,51 @@ pub fn write_episode_anchors_parquet(
             None
         };
 
-        let kinds = if rec.visit41_anchor_id.is_some() {
+        let tel_opt = rec.anchor_telemetry.as_ref();
+        let kinds: &[ExoAnchorKind] = if let Some(tel) =
+            tel_opt.filter(|t| !t.captured_anchor_kinds.is_empty())
+        {
+            &tel.captured_anchor_kinds
+        } else if rec.visit41_anchor_id.is_some() {
             effective_kinds
         } else {
             &effective_kinds[..1]
         };
+
+        let mut emitted_anchor_ids = std::collections::BTreeSet::new();
         for (k_offset, kind) in kinds.iter().enumerate() {
-            let aid = match rec.visit41_anchor_id {
-                Some(base) => i64::try_from(k_offset)
-                    .ok()
-                    .and_then(|offset| base.checked_add(offset)),
-                None => i64::try_from(idx).ok(),
-            }
-            .ok_or_else(|| GymError::ParquetBundleWrite {
-                path: bundle_dir.display().to_string(),
-                detail: "episode anchor ID exceeds the D1 Int64 column range".to_owned(),
-            })?;
-            for (clause_i, &mass) in rec.l23_clause_attn_mass.iter().enumerate() {
-                if mass.is_finite() {
-                    attn_spans.push(D1IncomingAttnSpan {
-                        anchor_id: aid,
-                        visit_idx: VisitStepIndex::new(47),
-                        head_id: 0,
-                        span_kind: format!("goal_clause_{clause_i}"),
-                        attn_mass: mass,
-                    });
-                }
-            }
-            let emitted_token_id = matches!(kind, ExoAnchorKind::CotEndHandoff)
-                .then(|| d1_int32(bundle_dir, "emitted_token_id", rec.channel.token_id()))
-                .transpose()?;
+            let aid = tel_opt
+                .and_then(|t| t.anchor_ids_by_kind.get(kind).copied())
+                .or_else(|| match rec.visit41_anchor_id {
+                    Some(base) => i64::try_from(k_offset)
+                        .ok()
+                        .and_then(|offset| base.checked_add(offset)),
+                    None => i64::try_from(idx).ok(),
+                })
+                .ok_or_else(|| GymError::ParquetBundleWrite {
+                    path: bundle_dir.display().to_string(),
+                    detail: "episode anchor ID exceeds the D1 Int64 column range".to_owned(),
+                })?;
+            emitted_anchor_ids.insert(aid);
+
+            let measured_tok_idx = tel_opt
+                .and_then(|t| t.anchor_token_indices.get(kind).copied())
+                .unwrap_or(handoff_tok_idx);
+            let emitted_token_id = match tel_opt.and_then(|t| t.anchor_emitted_token_ids.get(kind).copied()) {
+                Some(tid) => Some(d1_int32(bundle_dir, "emitted_token_id", tid)?),
+                None => matches!(kind, ExoAnchorKind::CotEndHandoff)
+                    .then(|| d1_int32(bundle_dir, "emitted_token_id", rec.channel.token_id()))
+                    .transpose()?,
+            };
+            let opcode_margin_logits = tel_opt
+                .and_then(|t| t.anchor_opcode_margins.get(kind).copied().flatten())
+                .or_else(|| {
+                    matches!(kind, ExoAnchorKind::CotEndHandoff)
+                        .then(|| tel_opt.and_then(|t| t.opcode_margin_logits))
+                        .flatten()
+                })
+                .filter(|m| m.is_finite());
+
             anchors.push(D1IncomingAnchor {
                 requested_anchor_id: Some(aid),
                 run_id: Some(episode_id.to_owned()),
@@ -1908,12 +2234,13 @@ pub fn write_episode_anchors_parquet(
                 role_stance: Some(rec.role_stance.as_str().to_owned()),
                 turn_seq: Some(d1_int32(bundle_dir, "turn_seq", rec.global_step)?),
                 anchor_kind: Some(kind.as_str().to_owned()),
-                tok_idx: Some(d1_int32(bundle_dir, "tok_idx", handoff_tok_idx)?),
+                tok_idx: Some(d1_int32(bundle_dir, "tok_idx", measured_tok_idx)?),
                 channel: Some(rec.channel.as_str().to_owned()),
                 mutated: Some(mutated),
                 bounced: Some(bounced),
                 kv_tokens: Some(d1_int32(bundle_dir, "kv_tokens", kv_tokens)?),
                 h0_pass: episode_passed,
+                opcode_margin_logits,
                 emitted_token_id,
                 v41_whitened_max_lag4_cos: rec.v41_whitened_max_lag4_cos,
                 obs_preview: Some(obs_preview.clone()),
@@ -1923,11 +2250,51 @@ pub fn write_episode_anchors_parquet(
                 ..D1IncomingAnchor::default()
             });
         }
+
+        // B4: Forward ONLY real worker-measured MoE router choices (`expert_fires`) and per-head
+        // attention rows (`attn_spans`) — `0` fabricated Visit-47/head-0 projections!
+        if let Some(tel) = tel_opt {
+            for ef in &tel.top8_expert_fires {
+                if emitted_anchor_ids.contains(&ef.anchor_id)
+                    && ef.top8_ids.len() == ef.top8_weights.len()
+                    && ef.top8_weights.iter().all(|w| w.is_finite())
+                {
+                    let parsed_ids: Result<Vec<ExpertIndex>, _> = ef
+                        .top8_ids
+                        .iter()
+                        .map(|&id| ExpertIndex::try_new(id))
+                        .collect();
+                    let top8_ids = parsed_ids.map_err(|e| GymError::ParquetBundleWrite {
+                        path: bundle_dir.display().to_string(),
+                        detail: format!("invalid ExpertIndex in top8_expert_fires: {e}"),
+                    })?;
+                    expert_fires.push(D1IncomingExpertFire {
+                        anchor_id: ef.anchor_id,
+                        visit_idx: VisitStepIndex::new(usize::from(ef.visit_idx)),
+                        layer: LayerIndex::new(usize::from(ef.layer)),
+                        top8_ids,
+                        top8_weights: ef.top8_weights.to_vec(),
+                    });
+                }
+            }
+            for sp in &tel.attn_spans {
+                if emitted_anchor_ids.contains(&sp.anchor_id) && sp.attn_mass.is_finite() {
+                    attn_spans.push(D1IncomingAttnSpan {
+                        anchor_id: sp.anchor_id,
+                        visit_idx: VisitStepIndex::new(usize::from(sp.visit_idx)),
+                        head_id: sp.head_id,
+                        span_kind: sp.span_kind.clone(),
+                        attn_mass: sp.attn_mass,
+                    });
+                }
+            }
+        }
     }
 
     let existing = portia_compiler::inkling::resolve_d1_bundle_read_paths(bundle_dir);
     let req = D1AppendBundleRequest {
         anchors,
+        expert_fires,
         attn_spans,
         site_visits: (!existing.states_safetensors.is_file()).then(Vec::new),
         ..D1AppendBundleRequest::default()
@@ -2063,10 +2430,19 @@ pub fn append_mined_siblings_to_phenomenon_vault(
         None
     };
 
+    let has_measured_cursors = !mining.baseline_k_div_cursors.is_empty()
+        || divergent_siblings
+            .iter()
+            .any(|(sib, _)| sib.k_div_post_cursor.is_some() || sib.k_div_pre_cursor.is_some());
+
     let (site_visits, hidden_size) = if let Some(ref st) = existing_states {
         (st.site_visits.clone(), st.hidden_size)
     } else {
-        let sample_map = if !mining.baseline_captured_sites.is_empty() {
+        let sample_map = if let Some(cur) = mining.baseline_k_div_cursors.first() {
+            &cur.captured_sites
+        } else if let Some(cur) = divergent_siblings[0].0.k_div_post_cursor.as_ref() {
+            &cur.captured_sites
+        } else if !mining.baseline_captured_sites.is_empty() {
             &mining.baseline_captured_sites
         } else {
             &divergent_siblings[0].0.captured_sites
@@ -2100,57 +2476,32 @@ pub fn append_mined_siblings_to_phenomenon_vault(
         (sv, d)
     };
 
-    let stride = site_visits.len() * hidden_size;
-    let parent_exists_in_vault = parent_anchor_id.is_some_and(|pid| {
-        existing_states
-            .as_ref()
-            .is_some_and(|st| usize::try_from(pid).is_ok_and(|u| u < st.n_anchors))
-    });
-
-    let baseline_rows_opt = if !mining.baseline_captured_sites.is_empty() {
-        Some(extract_captured_sites_row_f32(
-            &mining.baseline_captured_sites,
-            &site_visits,
-            hidden_size,
-            &read_paths.states_safetensors,
-            "baseline_captured_sites",
-        )?)
-    } else if let (Some(pid), Some(st)) = (parent_anchor_id, existing_states.as_ref()) {
+    // B2: When appending to an existing flight/episode vault (`existing_states.is_some()`), require
+    // an exact in-bounds `parent_anchor_id` rather than substituting `global_step` or leaving `None`!
+    let existing_parent = if let Some(ref st) = existing_states {
+        let Some(pid) = parent_anchor_id else {
+            return Err(GymError::ParquetBundleWrite {
+                path: read_paths.states_safetensors.display().to_string(),
+                detail: "missing parent_anchor_id when appending counterfactual siblings into an existing vault (B2)"
+                    .to_string(),
+            });
+        };
         let pid_u = usize::try_from(pid).map_err(|_| GymError::ParquetBundleWrite {
             path: read_paths.states_safetensors.display().to_string(),
-            detail: format!(
-                "parent_anchor_id={pid} must index an existing row in states.safetensors when baseline_captured_sites is empty"
-            ),
+            detail: format!("negative parent_anchor_id={pid} for existing vault"),
         })?;
         if pid_u >= st.n_anchors {
             return Err(GymError::ParquetBundleWrite {
                 path: read_paths.states_safetensors.display().to_string(),
                 detail: format!(
-                    "parent_anchor_id={pid_u} >= existing states.n_anchors={} (missing baseline state vector)",
+                    "parent_anchor_id={pid_u} >= existing states.n_anchors={} (missing parent anchor in vault)",
                     st.n_anchors
                 ),
             });
         }
-        let lo = pid_u * stride;
-        let hi = lo + stride;
-        Some((
-            st.mlp_in_bf16[lo..hi].iter().map(|v| v.to_f32()).collect::<Vec<f32>>(),
-            st.resid_post_bf16[lo..hi]
-                .iter()
-                .map(|v| v.to_f32())
-                .collect::<Vec<f32>>(),
-        ))
-    } else if existing_states.is_none()
-        && divergent_siblings.iter().any(|(s, _)| s.passed)
-        && divergent_siblings.iter().any(|(s, _)| !s.passed)
-    {
-        None
+        Some(pid)
     } else {
-        return Err(GymError::ParquetBundleWrite {
-            path: read_paths.states_safetensors.display().to_string(),
-            detail: "cannot append counterfactual baseline without captured states (provide mining.baseline_captured_sites, an existing parent_anchor_id in vault states.safetensors, or both passing and failing siblings for a fresh vault)"
-                .to_string(),
-        });
+        None
     };
 
     let shared = D1IncomingAnchor {
@@ -2163,7 +2514,6 @@ pub fn append_mined_siblings_to_phenomenon_vault(
         actor_path: Some("/root".to_owned()),
         role_stance: Some("implementer".to_owned()),
         turn_seq: Some(d1_int32(vault_dir, "turn_seq", mining.target_turn_id.0)?),
-        anchor_kind: Some("k_div".to_owned()),
         route_score_domain: Some("exo_isa_13".to_owned()),
         phenomenon_tag: phenomenon_tag.map(str::to_owned),
         ..D1IncomingAnchor::default()
@@ -2175,106 +2525,204 @@ pub fn append_mined_siblings_to_phenomenon_vault(
             mining.prefix_unchanged_tokens.saturating_add(offset),
         )
     };
-    let baseline = |k_div: usize, requested_anchor_id, parent_anchor_id, payload_preview| {
-        Ok::<_, GymError>(D1IncomingAnchor {
-            requested_anchor_id,
-            parent_anchor_id,
-            trajectory_role: Some(TrajectoryRole::CounterfactualBaseline.to_wire_string()),
-            tok_idx: Some(token_position("tok_idx", k_div)?),
-            channel: Some("content_text".to_owned()),
-            mutated: Some(false),
-            bounced: Some(true),
-            kv_tokens: Some(token_position(
-                "kv_tokens",
-                mining.baseline_fail_tokens.len(),
-            )?),
-            h0_pass: Some(false),
-            emitted_token_id: Some(d1_int32(
-                vault_dir,
-                "emitted_token_id",
-                mining.baseline_fail_tokens[k_div],
-            )?),
-            payload_preview: Some(payload_preview),
-            obs_preview: Some("baseline_fail_k_div".to_owned()),
-            ..shared.clone()
-        })
-    };
 
-    let base_k_div = divergent_siblings[0].1;
     let mut anchors = Vec::new();
     let mut batch_mlp_f32 = Vec::new();
     let mut batch_res_f32 = Vec::new();
-    let branch_parent = if let Some((base_mlp, base_res)) = &baseline_rows_opt {
-        let existing_parent = parent_anchor_id.filter(|_| parent_exists_in_vault);
-        let requested_anchor_id = existing_parent.is_none().then_some(-1);
-        anchors.push(baseline(
-            base_k_div,
-            requested_anchor_id,
-            existing_parent,
-            format!(
-                "baseline_fail k_div={base_k_div} turn_id={}",
-                mining.target_turn_id.0
-            ),
-        )?);
-        batch_mlp_f32.extend_from_slice(base_mlp);
-        batch_res_f32.extend_from_slice(base_res);
-        existing_parent.or(requested_anchor_id)
-    } else {
-        None
-    };
 
-    for (sib_ord, (sib, k_div)) in divergent_siblings.into_iter().enumerate() {
-        let (sib_mlp_row, sib_res_row) = extract_captured_sites_row_f32(
-            &sib.captured_sites,
-            &site_visits,
-            hidden_size,
-            &read_paths.states_safetensors,
-            &format!("sibling#{}", sib.sibling_index),
-        )?;
-        let role = TrajectoryRole::CounterfactualSibling {
-            sibling_idx: u32::try_from(sib.sibling_index).map_err(|_| {
-                GymError::ParquetBundleWrite {
-                    path: vault_dir.display().to_string(),
-                    detail: format!("sibling index {} exceeds u32", sib.sibling_index),
-                }
-            })?,
+    if has_measured_cursors {
+        // B2 + B3: True measured pre-divergence (`k_div - 1` -> `k_div_pre_cursor`) and post-divergence
+        // (`k_div` -> `k_div`) cursor coordinates for BOTH baseline and divergent siblings, with
+        // `h0_pass` restricted strictly to verified `HeldOutVerifierSpec` root-patch verdicts!
+        let base_map: std::collections::BTreeMap<usize, &ExoCursorSiteCapture> = mining
+            .baseline_k_div_cursors
+            .iter()
+            .map(|c| (c.turn_token_offset, c))
+            .collect();
+
+        let mut next_temp_aid: i64 = -1;
+        let mut alloc_temp_aid = || -> i64 {
+            let cur = next_temp_aid;
+            next_temp_aid -= 1;
+            cur
         };
-        let mut parent = branch_parent;
-        if let Some((base_mlp, base_res)) =
-            baseline_rows_opt.as_ref().filter(|_| k_div != base_k_div)
-        {
-            let sentinel = i64::try_from(sib_ord)
-                .ok()
-                .and_then(|ord| (-100_i64).checked_sub(ord))
-                .ok_or_else(|| GymError::ParquetBundleWrite {
-                    path: vault_dir.display().to_string(),
-                    detail: "sibling ordinal exceeds the D1 temporary anchor ID range".to_owned(),
+
+        let mut base_post_aid_by_kdiv: std::collections::BTreeMap<usize, i64> =
+            std::collections::BTreeMap::new();
+
+        for (sib, k_div) in divergent_siblings {
+            let role = TrajectoryRole::CounterfactualSibling {
+                sibling_idx: u32::try_from(sib.sibling_index).map_err(|_| {
+                    GymError::ParquetBundleWrite {
+                        path: vault_dir.display().to_string(),
+                        detail: format!("sibling index {} exceeds u32", sib.sibling_index),
+                    }
+                })?,
+            };
+            let sib_post = sib.k_div_post_cursor.as_ref().ok_or_else(|| {
+                GymError::ParquetBundleWrite {
+                    path: read_paths.states_safetensors.display().to_string(),
+                    detail: format!(
+                        "sibling#{} missing measured k_div_post_cursor at k_div={k_div} (B2)",
+                        sib.sibling_index
+                    ),
+                }
+            })?;
+            if sib_post.turn_token_offset != k_div || sib_post.token_id != sib.turn_tokens[k_div] {
+                return Err(GymError::ParquetBundleWrite {
+                    path: read_paths.states_safetensors.display().to_string(),
+                    detail: format!(
+                        "sibling#{} k_div_post_cursor coordinate mismatch: got (offset={}, token={}), expected ({k_div}, {})",
+                        sib.sibling_index,
+                        sib_post.turn_token_offset,
+                        sib_post.token_id,
+                        sib.turn_tokens[k_div]
+                    ),
+                });
+            }
+            let sib_pre_opt = if k_div > 0 {
+                let pre = sib.k_div_pre_cursor.as_ref().ok_or_else(|| {
+                    GymError::ParquetBundleWrite {
+                        path: read_paths.states_safetensors.display().to_string(),
+                        detail: format!(
+                            "sibling#{} missing measured k_div_pre_cursor at k_div - 1 = {} (B2)",
+                            sib.sibling_index,
+                            k_div - 1
+                        ),
+                    }
                 })?;
-            parent = Some(sentinel);
-            anchors.push(baseline(
-                k_div,
-                parent,
-                None,
-                format!("baseline_fail k_div={k_div}"),
-            )?);
-            batch_mlp_f32.extend_from_slice(base_mlp);
-            batch_res_f32.extend_from_slice(base_res);
-        }
-        anchors.push(D1IncomingAnchor {
-            parent_anchor_id: parent,
-            trajectory_role: Some(role.to_wire_string()),
-            tok_idx: Some(token_position("tok_idx", k_div)?),
-            channel: Some(sib.channel.as_str().to_owned()),
-            mutated: Some(sib.passed),
-            bounced: Some(!sib.passed),
-            kv_tokens: Some(token_position("kv_tokens", sib.turn_tokens.len())?),
-            h0_pass: Some(sib.passed),
-            emitted_token_id: Some(d1_int32(
-                vault_dir,
-                "emitted_token_id",
-                sib.turn_tokens[k_div],
-            )?),
-            phenomenon_tag: Some(
+                if pre.turn_token_offset != k_div - 1 || pre.token_id != sib.turn_tokens[k_div - 1]
+                {
+                    return Err(GymError::ParquetBundleWrite {
+                        path: read_paths.states_safetensors.display().to_string(),
+                        detail: format!(
+                            "sibling#{} k_div_pre_cursor coordinate mismatch at offset {}",
+                            sib.sibling_index,
+                            k_div - 1
+                        ),
+                    });
+                }
+                Some(pre)
+            } else {
+                None
+            };
+
+            let sib_pre_aid_for_distinct_base = alloc_temp_aid();
+            let base_post_aid = if let Some(&cached_aid) = base_post_aid_by_kdiv.get(&k_div) {
+                cached_aid
+            } else {
+                let base_post_cap = base_map.get(&k_div).copied().ok_or_else(|| {
+                    GymError::ParquetBundleWrite {
+                        path: read_paths.states_safetensors.display().to_string(),
+                        detail: format!(
+                            "missing baseline_k_div_cursors entry at k_div={k_div} (refusing to substitute handoff vector, B2)"
+                        ),
+                    }
+                })?;
+                if base_post_cap.token_id != mining.baseline_fail_tokens[k_div] {
+                    return Err(GymError::ParquetBundleWrite {
+                        path: read_paths.states_safetensors.display().to_string(),
+                        detail: format!(
+                            "baseline k_div={k_div} token mismatch ({} != {})",
+                            base_post_cap.token_id, mining.baseline_fail_tokens[k_div]
+                        ),
+                    });
+                }
+                let is_first_kdiv = base_post_aid_by_kdiv.is_empty();
+                let base_chain_parent = if is_first_kdiv {
+                    existing_parent
+                } else {
+                    Some(sib_pre_aid_for_distinct_base)
+                };
+                if k_div > 0 {
+                    let base_pre_cap = base_map.get(&(k_div - 1)).copied().ok_or_else(|| {
+                        GymError::ParquetBundleWrite {
+                            path: read_paths.states_safetensors.display().to_string(),
+                            detail: format!(
+                                "missing baseline_k_div_cursors entry at k_div - 1 = {} (B2)",
+                                k_div - 1
+                            ),
+                        }
+                    })?;
+                    let (b_pre_mlp, b_pre_res) = extract_captured_sites_row_f32(
+                        &base_pre_cap.captured_sites,
+                        &site_visits,
+                        hidden_size,
+                        &read_paths.states_safetensors,
+                        &format!("baseline_pre_cursor@{}", k_div - 1),
+                    )?;
+                    let b_pre_aid = alloc_temp_aid();
+                    anchors.push(D1IncomingAnchor {
+                        requested_anchor_id: Some(b_pre_aid),
+                        parent_anchor_id: base_chain_parent,
+                        trajectory_role: Some(TrajectoryRole::CounterfactualBaseline.to_wire_string()),
+                        anchor_kind: Some("k_div_pre_cursor".to_owned()),
+                        tok_idx: Some(token_position("tok_idx", k_div - 1)?),
+                        channel: Some("content_text".to_owned()),
+                        mutated: Some(false),
+                        bounced: Some(true),
+                        kv_tokens: Some(token_position(
+                            "kv_tokens",
+                            mining.baseline_fail_tokens.len(),
+                        )?),
+                        h0_pass: mining.baseline_held_out_h0_pass,
+                        emitted_token_id: Some(d1_int32(
+                            vault_dir,
+                            "emitted_token_id",
+                            base_pre_cap.token_id,
+                        )?),
+                        payload_preview: Some(format!(
+                            "baseline pre_cursor k_div={k_div} turn_id={}",
+                            mining.target_turn_id.0
+                        )),
+                        obs_preview: Some("baseline_pre_cursor".to_owned()),
+                        ..shared.clone()
+                    });
+                    batch_mlp_f32.extend_from_slice(&b_pre_mlp);
+                    batch_res_f32.extend_from_slice(&b_pre_res);
+                }
+
+                let (b_post_mlp, b_post_res) = extract_captured_sites_row_f32(
+                    &base_post_cap.captured_sites,
+                    &site_visits,
+                    hidden_size,
+                    &read_paths.states_safetensors,
+                    &format!("baseline_k_div@{k_div}"),
+                )?;
+                let b_post_aid = alloc_temp_aid();
+                anchors.push(D1IncomingAnchor {
+                    requested_anchor_id: Some(b_post_aid),
+                    parent_anchor_id: base_chain_parent,
+                    trajectory_role: Some(TrajectoryRole::CounterfactualBaseline.to_wire_string()),
+                    anchor_kind: Some("k_div".to_owned()),
+                    tok_idx: Some(token_position("tok_idx", k_div)?),
+                    channel: Some("content_text".to_owned()),
+                    mutated: Some(false),
+                    bounced: Some(true),
+                    kv_tokens: Some(token_position(
+                        "kv_tokens",
+                        mining.baseline_fail_tokens.len(),
+                    )?),
+                    h0_pass: mining.baseline_held_out_h0_pass,
+                    emitted_token_id: Some(d1_int32(
+                        vault_dir,
+                        "emitted_token_id",
+                        base_post_cap.token_id,
+                    )?),
+                    payload_preview: Some(format!(
+                        "baseline k_div={k_div} turn_id={}",
+                        mining.target_turn_id.0
+                    )),
+                    obs_preview: Some("baseline_k_div".to_owned()),
+                    ..shared.clone()
+                });
+                batch_mlp_f32.extend_from_slice(&b_post_mlp);
+                batch_res_f32.extend_from_slice(&b_post_res);
+                base_post_aid_by_kdiv.insert(k_div, b_post_aid);
+                b_post_aid
+            };
+
+            let sib_phenom = Some(
                 phenomenon_tag
                     .unwrap_or(if sib.passed {
                         "mech:k_div_sibling_pass"
@@ -2282,16 +2730,209 @@ pub fn append_mined_siblings_to_phenomenon_vault(
                         "mech:k_div_sibling_fail"
                     })
                     .to_owned(),
-            ),
-            payload_preview: Some(sib.raw_payload.chars().take(120).collect()),
-            obs_preview: Some(format!(
-                "sib#{} pass={} k_div={k_div}",
+            );
+            let sib_obs = Some(format!(
+                "sib#{} local_check={} k_div={k_div}",
                 sib.sibling_index, sib.passed
-            )),
-            ..shared.clone()
-        });
-        batch_mlp_f32.extend_from_slice(&sib_mlp_row);
-        batch_res_f32.extend_from_slice(&sib_res_row);
+            ));
+
+            if let Some(sib_pre) = sib_pre_opt {
+                let (s_pre_mlp, s_pre_res) = extract_captured_sites_row_f32(
+                    &sib_pre.captured_sites,
+                    &site_visits,
+                    hidden_size,
+                    &read_paths.states_safetensors,
+                    &format!("sibling#{}_pre_cursor", sib.sibling_index),
+                )?;
+                anchors.push(D1IncomingAnchor {
+                    requested_anchor_id: Some(sib_pre_aid_for_distinct_base),
+                    parent_anchor_id: Some(base_post_aid),
+                    trajectory_role: Some(role.to_wire_string()),
+                    anchor_kind: Some("k_div_pre_cursor".to_owned()),
+                    tok_idx: Some(token_position("tok_idx", k_div - 1)?),
+                    channel: Some(sib.channel.as_str().to_owned()),
+                    mutated: Some(sib.passed),
+                    bounced: Some(!sib.passed),
+                    kv_tokens: Some(token_position("kv_tokens", sib.turn_tokens.len())?),
+                    h0_pass: sib.held_out_h0_pass,
+                    emitted_token_id: Some(d1_int32(
+                        vault_dir,
+                        "emitted_token_id",
+                        sib_pre.token_id,
+                    )?),
+                    phenomenon_tag: sib_phenom.clone(),
+                    payload_preview: Some(sib.raw_payload.chars().take(120).collect()),
+                    obs_preview: sib_obs.clone(),
+                    ..shared.clone()
+                });
+                batch_mlp_f32.extend_from_slice(&s_pre_mlp);
+                batch_res_f32.extend_from_slice(&s_pre_res);
+            }
+
+            let (s_post_mlp, s_post_res) = extract_captured_sites_row_f32(
+                &sib_post.captured_sites,
+                &site_visits,
+                hidden_size,
+                &read_paths.states_safetensors,
+                &format!("sibling#{}_k_div", sib.sibling_index),
+            )?;
+            let s_post_req_aid = sib_pre_opt
+                .is_none()
+                .then_some(sib_pre_aid_for_distinct_base);
+            anchors.push(D1IncomingAnchor {
+                requested_anchor_id: s_post_req_aid,
+                parent_anchor_id: Some(base_post_aid),
+                trajectory_role: Some(role.to_wire_string()),
+                anchor_kind: Some("k_div".to_owned()),
+                tok_idx: Some(token_position("tok_idx", k_div)?),
+                channel: Some(sib.channel.as_str().to_owned()),
+                mutated: Some(sib.passed),
+                bounced: Some(!sib.passed),
+                kv_tokens: Some(token_position("kv_tokens", sib.turn_tokens.len())?),
+                h0_pass: sib.held_out_h0_pass,
+                emitted_token_id: Some(d1_int32(
+                    vault_dir,
+                    "emitted_token_id",
+                    sib_post.token_id,
+                )?),
+                phenomenon_tag: sib_phenom,
+                payload_preview: Some(sib.raw_payload.chars().take(120).collect()),
+                obs_preview: sib_obs,
+                ..shared.clone()
+            });
+            batch_mlp_f32.extend_from_slice(&s_post_mlp);
+            batch_res_f32.extend_from_slice(&s_post_res);
+        }
+    } else {
+        // Legacy mock fallback (`0` measured `k_div` cursor maps, allowed ONLY when all divergent
+        // siblings share a single `k_div` offset rather than duplicating one vector across positions):
+        let distinct_k_divs: std::collections::BTreeSet<usize> =
+            divergent_siblings.iter().map(|(_, kd)| *kd).collect();
+        if distinct_k_divs.len() > 1 {
+            return Err(GymError::ParquetBundleWrite {
+                path: read_paths.states_safetensors.display().to_string(),
+                detail: format!(
+                    "refusing to duplicate unmeasured handoff vector across {} distinct k_div offsets {:?} (provide measured baseline_k_div_cursors & k_div_post_cursor, B2)",
+                    distinct_k_divs.len(),
+                    distinct_k_divs
+                ),
+            });
+        }
+        if existing_states.is_some() && mining.baseline_captured_sites.is_empty() {
+            return Err(GymError::ParquetBundleWrite {
+                path: read_paths.states_safetensors.display().to_string(),
+                detail: "refusing to substitute parent handoff vector for unmeasured k_div cursor in existing vault (B2)"
+                    .to_string(),
+            });
+        }
+
+        let baseline_rows_opt = if !mining.baseline_captured_sites.is_empty() {
+            Some(extract_captured_sites_row_f32(
+                &mining.baseline_captured_sites,
+                &site_visits,
+                hidden_size,
+                &read_paths.states_safetensors,
+                "baseline_captured_sites",
+            )?)
+        } else if existing_states.is_none()
+            && divergent_siblings.iter().any(|(s, _)| s.passed)
+            && divergent_siblings.iter().any(|(s, _)| !s.passed)
+        {
+            None
+        } else {
+            return Err(GymError::ParquetBundleWrite {
+                path: read_paths.states_safetensors.display().to_string(),
+                detail: "cannot append counterfactual baseline without measured cursor states (B2)"
+                    .to_string(),
+            });
+        };
+
+        let base_k_div = divergent_siblings[0].1;
+        let branch_parent = if let Some((base_mlp, base_res)) = &baseline_rows_opt {
+            let requested_anchor_id = Some(-1_i64);
+            anchors.push(D1IncomingAnchor {
+                requested_anchor_id,
+                parent_anchor_id: existing_parent,
+                trajectory_role: Some(TrajectoryRole::CounterfactualBaseline.to_wire_string()),
+                anchor_kind: Some("k_div".to_owned()),
+                tok_idx: Some(token_position("tok_idx", base_k_div)?),
+                channel: Some("content_text".to_owned()),
+                mutated: Some(false),
+                bounced: Some(true),
+                kv_tokens: Some(token_position(
+                    "kv_tokens",
+                    mining.baseline_fail_tokens.len(),
+                )?),
+                h0_pass: mining.baseline_held_out_h0_pass,
+                emitted_token_id: Some(d1_int32(
+                    vault_dir,
+                    "emitted_token_id",
+                    mining.baseline_fail_tokens[base_k_div],
+                )?),
+                payload_preview: Some(format!(
+                    "baseline k_div={base_k_div} turn_id={}",
+                    mining.target_turn_id.0
+                )),
+                obs_preview: Some("baseline_k_div".to_owned()),
+                ..shared.clone()
+            });
+            batch_mlp_f32.extend_from_slice(base_mlp);
+            batch_res_f32.extend_from_slice(base_res);
+            requested_anchor_id
+        } else {
+            existing_parent
+        };
+
+        for (sib, k_div) in divergent_siblings {
+            let (sib_mlp_row, sib_res_row) = extract_captured_sites_row_f32(
+                &sib.captured_sites,
+                &site_visits,
+                hidden_size,
+                &read_paths.states_safetensors,
+                &format!("sibling#{}", sib.sibling_index),
+            )?;
+            let role = TrajectoryRole::CounterfactualSibling {
+                sibling_idx: u32::try_from(sib.sibling_index).map_err(|_| {
+                    GymError::ParquetBundleWrite {
+                        path: vault_dir.display().to_string(),
+                        detail: format!("sibling index {} exceeds u32", sib.sibling_index),
+                    }
+                })?,
+            };
+            anchors.push(D1IncomingAnchor {
+                parent_anchor_id: branch_parent,
+                trajectory_role: Some(role.to_wire_string()),
+                anchor_kind: Some("k_div".to_owned()),
+                tok_idx: Some(token_position("tok_idx", k_div)?),
+                channel: Some(sib.channel.as_str().to_owned()),
+                mutated: Some(sib.passed),
+                bounced: Some(!sib.passed),
+                kv_tokens: Some(token_position("kv_tokens", sib.turn_tokens.len())?),
+                h0_pass: sib.held_out_h0_pass,
+                emitted_token_id: Some(d1_int32(
+                    vault_dir,
+                    "emitted_token_id",
+                    sib.turn_tokens[k_div],
+                )?),
+                phenomenon_tag: Some(
+                    phenomenon_tag
+                        .unwrap_or(if sib.passed {
+                            "mech:k_div_sibling_pass"
+                        } else {
+                            "mech:k_div_sibling_fail"
+                        })
+                        .to_owned(),
+                ),
+                payload_preview: Some(sib.raw_payload.chars().take(120).collect()),
+                obs_preview: Some(format!(
+                    "sib#{} local_check={} k_div={k_div}",
+                    sib.sibling_index, sib.passed
+                )),
+                ..shared.clone()
+            });
+            batch_mlp_f32.extend_from_slice(&sib_mlp_row);
+            batch_res_f32.extend_from_slice(&sib_res_row);
+        }
     }
 
     let incoming_states = D1StatesTensors::from_f32_slices(
@@ -2329,6 +2970,7 @@ pub fn load_turn_records_from_jsonl_file(
     let file = std::fs::File::open(jsonl_path)?;
     let reader = std::io::BufReader::new(file);
     let mut out = Vec::new();
+    let mut matched_episodes = std::collections::BTreeSet::new();
     for line_res in reader.lines() {
         let line = line_res?;
         let trimmed = line.trim();
@@ -2343,7 +2985,18 @@ pub fn load_turn_records_from_jsonl_file(
                 .and_then(serde_json::Value::as_str)
                 .or_else(|| val.get("task_id").and_then(serde_json::Value::as_str))
                 .unwrap_or("");
-            if episode_or_task_filter.is_none_or(|f| f.is_empty() || f == tid) {
+            let eid = ep_obj
+                .get("episode_id")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| val.get("episode_id").and_then(serde_json::Value::as_str))
+                .unwrap_or("");
+            if episode_or_task_filter
+                .is_none_or(|f| f.is_empty() || f == eid || f == tid)
+            {
+                let attempt_key = if eid.is_empty() { tid } else { eid };
+                if !attempt_key.is_empty() {
+                    matched_episodes.insert(attempt_key.to_owned());
+                }
                 if let Some(arr) = ep_obj.get("actor_turn_records").and_then(serde_json::Value::as_array) {
                     for item in arr {
                         out.push(serde_json::from_value(item.clone())?);
@@ -2355,7 +3008,14 @@ pub fn load_turn_records_from_jsonl_file(
         // Shape B: `GymEpisodeForensicPacket` (`failures.jsonl`)
         if let Some(arr) = val.get("actor_turn_records").and_then(serde_json::Value::as_array) {
             let tid = val.get("task_id").and_then(serde_json::Value::as_str).unwrap_or("");
-            if episode_or_task_filter.is_none_or(|f| f.is_empty() || f == tid) {
+            let eid = val.get("episode_id").and_then(serde_json::Value::as_str).unwrap_or("");
+            if episode_or_task_filter
+                .is_none_or(|f| f.is_empty() || f == eid || f == tid)
+            {
+                let attempt_key = if eid.is_empty() { tid } else { eid };
+                if !attempt_key.is_empty() {
+                    matched_episodes.insert(attempt_key.to_owned());
+                }
                 for item in arr {
                     out.push(serde_json::from_value(item.clone())?);
                 }
@@ -2366,13 +3026,35 @@ pub fn load_turn_records_from_jsonl_file(
         let eid = val
             .get("episode_id")
             .and_then(serde_json::Value::as_str)
-            .or_else(|| val.get("task_id").and_then(serde_json::Value::as_str))
             .unwrap_or("");
-        if episode_or_task_filter.is_none_or(|f| f.is_empty() || f == eid) {
+        let tid = val
+            .get("task_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if episode_or_task_filter
+            .is_none_or(|f| f.is_empty() || f == eid || f == tid)
+        {
+            let attempt_key = if eid.is_empty() {
+                tid.to_owned()
+            } else {
+                eid.to_owned()
+            };
             if let Ok(rec) = serde_json::from_value::<ActorTurnStreamRecord>(val) {
+                if !attempt_key.is_empty() {
+                    matched_episodes.insert(attempt_key);
+                }
                 out.push(rec);
             }
         }
+    }
+    if matched_episodes.len() > 1 {
+        return Err(GymError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "ambiguous JSONL episode filter {:?} matched multiple attempts {:?}",
+                episode_or_task_filter, matched_episodes
+            ),
+        )));
     }
     out.sort_by_key(|r| r.global_step);
     Ok(out)

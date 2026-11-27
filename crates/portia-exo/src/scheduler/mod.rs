@@ -11,7 +11,8 @@ pub use boot::{
     build_cross_role_reprefill_spans, build_subagent_charter, build_subagent_charter_for_fork,
     build_subagent_charter_with_bpe, count_turn_records_in_tree, estimate_charter_tokens,
     extract_clause_token_spans, find_overlapping_owned_path, max_next_turn_id_in_tree,
-    resolve_fold_pin_cache, validate_disjoint_fork_leases, validate_disjoint_sibling_leases,
+    resolve_fold_pin_cache, validate_disjoint_fork_leases,
+    validate_disjoint_grouped_sibling_leases, validate_disjoint_sibling_leases,
     AttenuatedChildLease, BuiltSubagentCharter, ChildCloneBootOutcome, ClonedKvLineage,
     DoorwayCharter, EXO_DOORWAY_CHARTER_MAX_TOKENS,
 };
@@ -23,7 +24,8 @@ pub use engine::{
     build_deflation_wire_spec_safetensors, derive_turn_rng_seed,
     persist_deflation_basis_safetensors, replay_episode_tape_on_cpu, top5_opcode_logits_from_map,
     ActorNodeState, ActorRunStatus, ActorScheduler, ActorTurnStreamRecord, CheckpointPauseReason,
-    PenSpanWindow, PersistedActorNodeState, PersistedSchedulerState, SchedulerRunReceipt,
+    ExoTurnAnchorTelemetry, PenSpanWindow, PersistedActorNodeState, PersistedSchedulerState,
+    SchedulerRunReceipt,
 };
 
 use crate::automaton::WorktreePosture;

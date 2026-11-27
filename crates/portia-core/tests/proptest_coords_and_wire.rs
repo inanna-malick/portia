@@ -690,6 +690,7 @@ proptest! {
             visit41_anchor_id: None,
             states_blob_sha256: None,
             opcode_logits_13: BTreeMap::new(),
+            ..ExoIsaTurnOutput::default()
         };
         prop_assert!(
             InklingExoIsaProtocol::finalize_span_output(
@@ -718,6 +719,7 @@ proptest! {
             visit41_anchor_id: None,
             states_blob_sha256: None,
             opcode_logits_13: BTreeMap::new(),
+            ..ExoIsaTurnOutput::default()
         };
 
         let TurnCoalgebraStep::Complete(completed) = cont.resume(reply).expect("valid span turn") else {
@@ -778,6 +780,7 @@ proptest! {
             visit41_anchor_id: None,
             states_blob_sha256: None,
             opcode_logits_13: BTreeMap::new(),
+            ..ExoIsaTurnOutput::default()
         };
         let finalized_built = InklingExoIsaProtocol::finalize_span_output(
             &BankResolutionPolicy::AllRequestedMounted,
@@ -952,6 +955,7 @@ proptest! {
             basis_safetensors_out: Some("basis_v41.safetensors".into()),
             emit_basis_blob: false,
             seed_base,
+            ..ExoDeflatedSiblingsRequest::default()
         };
         prop_assert!(req.validate().is_ok());
 
@@ -989,6 +993,18 @@ proptest! {
             let mut bad = req.clone();
             bad.gamma = bad_gamma;
             prop_assert!(bad.validate().is_err());
+        }
+        // Control arms (`random`, `sham_deflate`) permit `gamma >= 0.0` (`B1`).
+        for ctrl_arm in [
+            portia_core::relay::protocol::inkling_exo_isa::InklingDiscoveryArm::Random,
+            portia_core::relay::protocol::inkling_exo_isa::InklingDiscoveryArm::ShamDeflate,
+        ] {
+            let mut ctrl_req = req.clone();
+            ctrl_req.arm = ctrl_arm;
+            ctrl_req.gamma = 0.0;
+            prop_assert!(ctrl_req.validate().is_ok());
+            ctrl_req.gamma = -0.1;
+            prop_assert!(ctrl_req.validate().is_err());
         }
         let mut dup_branch_req = req.clone();
         dup_branch_req.base_turn.branches.push(ExoIsaBranchSpec {
@@ -1041,7 +1057,8 @@ proptest! {
                 v41_whitened_max_lag4_cos: Some(max_cos),
                 visit41_anchor_id: Some(idx as i64),
                 states_blob_sha256: None,
-            opcode_logits_13: BTreeMap::new(),
+                opcode_logits_13: BTreeMap::new(),
+                ..ExoIsaTurnOutput::default()
             });
             stem_counts.push(stem_tokens.min(16));
         }
@@ -1055,6 +1072,7 @@ proptest! {
             basis_safetensors_path: Some("basis_v41.safetensors".into()),
             basis_vectors: Vec::new(),
             basis_blob_sha256: None,
+            ..ExoDeflatedSiblingsReply::default()
         };
         prop_assert!(reply.validate_against(&req).is_ok());
 
@@ -1267,6 +1285,7 @@ fn finalize_span_output_preserves_edit_to_read_pivot_and_accepts_truncated_paylo
         visit41_anchor_id: None,
         states_blob_sha256: None,
         opcode_logits_13: BTreeMap::new(),
+        ..ExoIsaTurnOutput::default()
     };
     assert!(
         InklingExoIsaProtocol::finalize_span_output(
@@ -1298,6 +1317,7 @@ fn finalize_span_output_preserves_edit_to_read_pivot_and_accepts_truncated_paylo
             visit41_anchor_id: None,
             states_blob_sha256: None,
             opcode_logits_13: BTreeMap::new(),
+            ..ExoIsaTurnOutput::default()
         }
     };
     let done_pivot = InklingExoIsaProtocol::finalize_span_output(
@@ -1350,6 +1370,7 @@ fn finalize_span_output_preserves_edit_to_read_pivot_and_accepts_truncated_paylo
         visit41_anchor_id: None,
         states_blob_sha256: None,
         opcode_logits_13: BTreeMap::new(),
+        ..ExoIsaTurnOutput::default()
     };
     assert!(
         InklingExoIsaProtocol::finalize_span_output(
@@ -1381,6 +1402,7 @@ fn finalize_span_output_preserves_edit_to_read_pivot_and_accepts_truncated_paylo
             visit41_anchor_id: None,
             states_blob_sha256: None,
             opcode_logits_13: BTreeMap::new(),
+            ..ExoIsaTurnOutput::default()
         }
     };
     let done_trunc = InklingExoIsaProtocol::finalize_span_output(

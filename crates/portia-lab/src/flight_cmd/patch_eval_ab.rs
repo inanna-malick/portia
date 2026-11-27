@@ -5,13 +5,38 @@ use crate::gym_cmd::{
 };
 use crate::lab_cli::write_json_atomic_persist;
 use portia_compiler::model_identity::resolve_default_worker_python;
-use portia_core::exo::D1ExperimentArm;
+use portia_core::exo::{CartridgeRequestSpec, D1ExperimentArm};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 pub const GYM_PATCH_EVAL_SCHEMA_VERSION: &str = "portia-gym-patch-eval-v1";
+pub const PATCH_EVAL_ARM_BINDING_FILENAME: &str = "arm_run_binding.json";
+
+/// Persisted per-arm configuration & artifact digest binding (`<arm_dir>/arm_run_binding.json`, `B9`)
+/// verified before `--resume` reuses completed rows under an arm directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchEvalArmBinding {
+    pub model: String,
+    pub suite: GymSuiteFilter,
+    pub arm_name: String,
+    pub canonical_bundle_arm: D1ExperimentArm,
+    pub cartridge_spec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cartridge_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+}
+
+fn sha256_file_if_exists(path: &Path) -> Result<Option<String>, GymError> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path)?;
+    Ok(Some(hex::encode(Sha256::digest(&bytes))))
+}
 
 /// Single arm inside a containerized `DeepSWE` [`GymPatchEvalSpec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,8 +73,12 @@ fn default_spec_schema() -> String {
 pub struct GymPatchEvalArmSummary {
     pub arm: String,
     pub canonical_bundle_arm: D1ExperimentArm,
+    pub cartridge_spec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cartridge_sha256: Option<String>,
     pub total_tasks: usize,
     pub passed_tasks: usize,
+    pub errored_tasks: usize,
     pub pass_rate: f64,
     pub delta_vs_stock: f64,
     pub report: GymSweepReport,
@@ -61,8 +90,12 @@ pub struct GymPatchEvalComparisonReport {
     pub schema_version: String,
     pub model: String,
     pub suite: GymSuiteFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
     pub arms: Vec<GymPatchEvalArmSummary>,
     pub per_task_verdicts: BTreeMap<String, BTreeMap<String, bool>>,
+    #[serde(default)]
+    pub per_task_outcomes: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// Sanitize an arm display name into a filesystem-safe per-arm directory slug (`rejecting empty`,
@@ -120,11 +153,45 @@ pub fn derive_patch_eval_arm_config(
     eff_manifest: Option<&Path>,
 ) -> Result<GymRunConfig, GymError> {
     let sanitized = sanitize_patch_eval_arm_dir_name(&arm_spec.name)?;
+    let cart_spec = CartridgeRequestSpec::from_optional_cli_path(arm_spec.cartridge.as_deref());
+    // B9: Bind `Stock` strictly to unpatched `Base W_0` (`"none"`, never `AutoDefaultForModel`
+    // which honors `PORTIA_CARTRIDGE_MANIFEST`!), and reject conflicting arm/cartridge declarations.
+    let resolved_cartridge = match (arm_spec.arm, &cart_spec) {
+        (D1ExperimentArm::Stock, CartridgeRequestSpec::ExplicitFile(p)) => {
+            return Err(GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "conflicting patch-eval-spec arm {:?}: `stock` arm cannot specify an explicit cartridge file {} (B9)",
+                    arm_spec.name,
+                    p.display()
+                ),
+            )));
+        }
+        (
+            D1ExperimentArm::Stock,
+            CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase,
+        ) => Some(PathBuf::from("none")),
+        (
+            D1ExperimentArm::Sham | D1ExperimentArm::Patch,
+            CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase,
+        ) => {
+            return Err(GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "patch-eval-spec `{}` arm {:?} requires an explicit cartridge file path (B9)",
+                    arm_spec.arm.as_str(),
+                    arm_spec.name
+                ),
+            )));
+        }
+        (_, _) => arm_spec.cartridge.clone(),
+    };
+
     let mut arm_cfg = base_cfg.clone();
     arm_cfg.model = eff_model.to_string();
     arm_cfg.suite = eff_suite.clone();
     arm_cfg.manifest_json = eff_manifest.map(Path::to_path_buf);
-    arm_cfg.cartridge.clone_from(&arm_spec.cartridge);
+    arm_cfg.cartridge = resolved_cartridge;
     arm_cfg.arm = arm_spec.arm;
 
     if let Some(ref root_out) = base_cfg.out_json {
@@ -168,10 +235,18 @@ pub fn run_gym_patch_eval_spec(
     let raw_txt = std::fs::read_to_string(spec_path)?;
     let raw_val: serde_json::Value = serde_json::from_str(&raw_txt)?;
 
-    // Delegate prompt-level Ticket-2 `PatchEvalSpecManifest` JSONs cleanly to `python -m inkling_lab eval-patch`:
-    if raw_val.get("arms").is_none()
-        && (raw_val.get("overlays").is_some() || raw_val.get("prompts").is_some())
-    {
+    // Delegate prompt-level `inkling_lab` `PatchEvalSpecManifest` JSONs (`arms` mapping + `tasks_or_prompts`,
+    // or legacy `overlays`/`prompts` without `arms`) cleanly to `python -m inkling_lab eval-patch`:
+    let raw_schema_ver = raw_val
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let is_python_prompt_manifest = (raw_schema_ver != GYM_PATCH_EVAL_SCHEMA_VERSION
+        && (raw_val.get("tasks_or_prompts").is_some()
+            || raw_val.get("arms").is_some_and(serde_json::Value::is_object)))
+        || (raw_val.get("arms").is_none()
+            && (raw_val.get("overlays").is_some() || raw_val.get("prompts").is_some()));
+    if is_python_prompt_manifest {
         let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
         let py_bin = resolve_default_worker_python(Some(&scripts_dir.join("inkling_lab/__main__.py")));
         let out_dir = base_cfg
@@ -225,16 +300,43 @@ pub fn run_gym_patch_eval_spec(
     }
 
     let spec: GymPatchEvalSpec = serde_json::from_value(raw_val)?;
+    if spec.schema_version != GYM_PATCH_EVAL_SCHEMA_VERSION {
+        return Err(GymError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "unsupported GymPatchEvalSpec schema_version {:?} (expected {:?})",
+                spec.schema_version, GYM_PATCH_EVAL_SCHEMA_VERSION
+            ),
+        )));
+    }
     if spec.arms.is_empty() {
         return Err(GymError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "patch-eval-spec `arms` array must contain at least 1 arm",
         )));
     }
+    // B9: Require a unique `stock` reference arm so `delta_vs_stock` never silently substitutes a non-stock arm.
+    let stock_arm_count = spec
+        .arms
+        .iter()
+        .filter(|a| a.arm == D1ExperimentArm::Stock)
+        .count();
+    if stock_arm_count != 1 {
+        return Err(GymError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "patch-eval-spec requires exactly 1 `stock` reference arm, got {stock_arm_count} (B9)"
+            ),
+        )));
+    }
 
     let eff_model = spec.model.unwrap_or_else(|| base_cfg.model.clone());
     let eff_suite = spec.suite.unwrap_or_else(|| base_cfg.suite.clone());
     let eff_manifest = spec.manifest_json.or_else(|| base_cfg.manifest_json.clone());
+    let manifest_sha256 = match eff_manifest.as_deref() {
+        Some(mp) => sha256_file_if_exists(mp)?,
+        None => None,
+    };
 
     let mut seen_arm_dirs = BTreeSet::new();
     for arm_spec in &spec.arms {
@@ -250,10 +352,15 @@ pub fn run_gym_patch_eval_spec(
         }
     }
 
-    let mut raw_arm_reports: Vec<(GymPatchEvalArmSpec, GymSweepReport)> =
-        Vec::with_capacity(spec.arms.len());
+    let mut raw_arm_reports: Vec<(
+        GymPatchEvalArmSpec,
+        String,
+        Option<String>,
+        GymSweepReport,
+    )> = Vec::with_capacity(spec.arms.len());
     let mut stock_rate_opt: Option<f64> = None;
     let mut per_task_verdicts: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
+    let mut per_task_outcomes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
     for arm_spec in spec.arms {
         let arm_cfg = derive_patch_eval_arm_config(
@@ -263,6 +370,44 @@ pub fn run_gym_patch_eval_spec(
             &eff_suite,
             eff_manifest.as_deref(),
         )?;
+        let cart_spec_label = match CartridgeRequestSpec::from_optional_cli_path(
+            arm_cfg.cartridge.as_deref(),
+        ) {
+            CartridgeRequestSpec::UnpatchedBase => "none".to_string(),
+            CartridgeRequestSpec::AutoDefaultForModel => "auto_default".to_string(),
+            CartridgeRequestSpec::ExplicitFile(ref p) => p.to_string_lossy().to_string(),
+        };
+        let cart_sha256 = match arm_cfg.cartridge.as_deref() {
+            Some(p) if p != Path::new("none") => sha256_file_if_exists(p)?,
+            _ => None,
+        };
+        let binding = PatchEvalArmBinding {
+            model: eff_model.clone(),
+            suite: eff_suite.clone(),
+            arm_name: arm_spec.name.clone(),
+            canonical_bundle_arm: arm_spec.arm,
+            cartridge_spec: cart_spec_label.clone(),
+            cartridge_sha256: cart_sha256.clone(),
+            manifest_sha256: manifest_sha256.clone(),
+        };
+        if let Some(ref arm_out_p) = arm_cfg.out_json {
+            let binding_path = arm_out_p.with_file_name(PATCH_EVAL_ARM_BINDING_FILENAME);
+            if arm_cfg.resume && binding_path.is_file() {
+                let prev_txt = std::fs::read_to_string(&binding_path)?;
+                let prev_binding: PatchEvalArmBinding = serde_json::from_str(&prev_txt)?;
+                if prev_binding != binding {
+                    return Err(GymError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "cannot `--resume` patch-eval arm {:?} after changing arm configuration or cartridge digest (previous={prev_binding:?}, current={binding:?}, B9)",
+                            arm_spec.name
+                        ),
+                    )));
+                }
+            }
+            write_json_atomic_persist(&binding_path, &binding)
+                .map_err(|e| GymError::Io(std::io::Error::other(e.to_string())))?;
+        }
 
         let rep = run_gym_command(&arm_cfg)?;
         if arm_spec.arm == D1ExperimentArm::Stock && stock_rate_opt.is_none() {
@@ -277,21 +422,47 @@ pub fn run_gym_patch_eval_spec(
                 .entry(ep.task_id.clone())
                 .or_default()
                 .insert(arm_spec.name.clone(), passed);
+            per_task_outcomes
+                .entry(ep.task_id.clone())
+                .or_default()
+                .insert(
+                    arm_spec.name.clone(),
+                    if passed {
+                        "passed".to_string()
+                    } else {
+                        "failed".to_string()
+                    },
+                );
         }
-        raw_arm_reports.push((arm_spec, rep));
+        for err_rec in &rep.errored_tasks {
+            per_task_outcomes
+                .entry(err_rec.task_id.clone())
+                .or_default()
+                .insert(
+                    arm_spec.name.clone(),
+                    format!("infra_error:{}", err_rec.error),
+                );
+        }
+        raw_arm_reports.push((arm_spec, cart_spec_label, cart_sha256, rep));
     }
 
-    let baseline_rate = stock_rate_opt
-        .or_else(|| raw_arm_reports.first().map(|(_, r)| r.pass_rate))
-        .unwrap_or(0.0);
+    let baseline_rate = stock_rate_opt.ok_or_else(|| {
+        GymError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing `stock` baseline arm report (B9)",
+        ))
+    })?;
 
     let arm_summaries = raw_arm_reports
         .into_iter()
-        .map(|(arm_spec, rep)| GymPatchEvalArmSummary {
+        .map(|(arm_spec, cartridge_spec, cartridge_sha256, rep)| GymPatchEvalArmSummary {
             arm: arm_spec.name,
             canonical_bundle_arm: arm_spec.arm,
+            cartridge_spec,
+            cartridge_sha256,
             total_tasks: rep.total_tasks,
             passed_tasks: rep.passed_tasks,
+            errored_tasks: rep.errored_tasks.len(),
             pass_rate: rep.pass_rate,
             delta_vs_stock: rep.pass_rate - baseline_rate,
             report: rep,
@@ -302,8 +473,10 @@ pub fn run_gym_patch_eval_spec(
         schema_version: GYM_PATCH_EVAL_SCHEMA_VERSION.to_string(),
         model: eff_model,
         suite: eff_suite,
+        manifest_sha256,
         arms: arm_summaries,
         per_task_verdicts,
+        per_task_outcomes,
     };
     let val = serde_json::to_value(&comp)?;
     if let Some(ref out_p) = base_cfg.out_json {
