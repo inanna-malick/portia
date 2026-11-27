@@ -42,6 +42,7 @@ from worker_common.deflation import (
     whiten_retained_vector,
 )
 from worker_common.sampling import sample_next_token
+from worker_common.tensor_vm import TorchTensorVm
 
 MAX_QWEN_DEFLATED_SIBLINGS: int = 8
 MAX_QWEN_STEM_TOKENS: int = 256
@@ -1556,10 +1557,202 @@ def _refresh_logits(eng: Any, slot: Any, bank: str, mux: _Mux | None = None) -> 
     )
 
 
+def _resolve_tensor_vm_weights(engine: Any) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    model = getattr(engine, "model", None)
+    backbone = unwrap_text_backbone(model)
+    norm_mod = getattr(backbone, "norm", None)
+    raw_norm_w = getattr(norm_mod, "weight", None)
+    norm_w = raw_norm_w if isinstance(raw_norm_w, torch.Tensor) else None
+
+    lm_head_mod = getattr(model, "lm_head", None)
+    if lm_head_mod is None and model is not None:
+        lm_head_mod = getattr(getattr(model, "language_model", None), "lm_head", None)
+    raw_lm_w = getattr(lm_head_mod, "weight", None)
+    if not isinstance(raw_lm_w, torch.Tensor):
+        embed_mod = getattr(backbone, "embed_tokens", None)
+        raw_lm_w = getattr(embed_mod, "weight", None)
+    lm_head_w = raw_lm_w if isinstance(raw_lm_w, torch.Tensor) else None
+    return norm_w, lm_head_w
+
+
+def _acquire_tensor_vm(engine: Any, raw_bundle_dir: Any) -> TorchTensorVm:
+    if not isinstance(raw_bundle_dir, (str, Path)) or not str(raw_bundle_dir).strip():
+        raise ValueError("tensor_vm_bundle_dir must be a non-empty directory path")
+    resolved_dir = Path(str(raw_bundle_dir).strip()).expanduser().resolve()
+    if not resolved_dir.is_dir():
+        raise ValueError(f"tensor_vm_bundle_dir does not exist or is not a directory: {resolved_dir}")
+    mf_path = resolved_dir / "manifest.json"
+    st_path = resolved_dir / "tables.safetensors"
+    if not mf_path.is_file():
+        raise ValueError(f"tensor_vm_bundle_dir missing manifest.json: {mf_path}")
+    if not st_path.is_file():
+        raise ValueError(f"tensor_vm_bundle_dir missing tables.safetensors: {st_path}")
+
+    tables_safetensors_sha256 = hashlib.sha256(st_path.read_bytes()).hexdigest()
+    mf_obj = json.loads(mf_path.read_text(encoding="utf-8"))
+    if not isinstance(mf_obj, dict):
+        raise ValueError(f"tensor_vm manifest.json must be a JSON object: {mf_path}")
+    exp_st_sha = mf_obj.get("tables_safetensors_sha256")
+    if isinstance(exp_st_sha, str) and exp_st_sha and exp_st_sha.lower() != tables_safetensors_sha256:
+        raise ValueError(
+            f"tensor_vm tables.safetensors SHA-256 mismatch: expected {exp_st_sha}, got {tables_safetensors_sha256}"
+        )
+
+    dev = getattr(engine, "device", torch.device("cpu"))
+    norm_w, lm_head_w = _resolve_tensor_vm_weights(engine)
+    cache_key = (
+        str(resolved_dir),
+        tables_safetensors_sha256,
+        str(dev),
+        id(norm_w),
+        id(lm_head_w),
+    )
+    cache = getattr(engine, "_tensor_vm_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        setattr(engine, "_tensor_vm_cache", cache)
+    vm = cache.get(cache_key)
+    if vm is None or getattr(vm, "B", 0) != 1:
+        if len(cache) >= 16:
+            cache.pop(next(iter(cache)))
+        vm = TorchTensorVm(
+            resolved_dir,
+            batch_size=1,
+            device=dev,
+            norm_weight=norm_w,
+            lm_head_weight=lm_head_w,
+        )
+        cache[cache_key] = vm
+    vm.reset()
+    return vm
+
+
+def _eval_tensor_vm_state_mask(
+    vm: TorchTensorVm,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute `(emit_act, cmask, emit_logit_delta)` on `vm`'s current state without mutating counters."""
+    emit_act = torch.zeros((vm.B,), device=vm.dev, dtype=torch.bool)
+    emit_l = torch.zeros((vm.B, vm.V), device=vm.dev, dtype=torch.float32)
+    init_fn = getattr(vm, "initial_step_mask", None)
+    if (
+        callable(init_fn)
+        and not bool((vm.counters != 0).any())
+        and not bool((vm.layout_state != 0).any())
+        and not bool((vm.kw_counters != 0).any())
+    ):
+        raw_init = init_fn()
+        if isinstance(raw_init, torch.Tensor):
+            cmask = raw_init.to(device=vm.dev, dtype=torch.bool).reshape(vm.B, vm.V)
+            return emit_act, cmask, emit_l
+        if hasattr(raw_init, "constraint_mask"):
+            return (
+                raw_init.emit_active.to(device=vm.dev, dtype=torch.bool),
+                raw_init.constraint_mask.to(device=vm.dev, dtype=torch.bool),
+                raw_init.emit_logit_delta.to(device=vm.dev, dtype=torch.float32),
+            )
+
+    z_b = torch.zeros((vm.B,), device=vm.dev, dtype=torch.bool)
+    blk = (
+        (((vm.counters[:, 5] & 1) != 0) if vm.c_spec.get("require_closed_quotes_on_stop", False) else z_b)
+        | ((vm.counters[:, 6] <= 0) if vm.c_spec.get("require_postscript_before_stop", False) else z_b)
+        | (vm.counters[:, 0] < vm.min_w)
+        | ((vm.counters[:, 1] + vm.tbl["layout_stop_sentence_bonus"][vm.layout_state]) < vm.min_s)
+        | (
+            (vm.kw_counters[:, : vm.min_kw.numel()] < vm.min_kw[None, :]).any(-1)
+            if vm.min_kw.numel() > 0
+            else z_b
+        )
+    )
+    forbid_bits = torch.where(
+        blk,
+        torch.full((vm.B,), vm.static_fb | 4, device=vm.dev, dtype=torch.long),
+        torch.full((vm.B,), vm.static_fb, device=vm.dev, dtype=torch.long),
+    )
+    cmask = (vm.tbl["tok_constraint_bits"][None, :] & forbid_bits[:, None]) == 0
+    if vm.c_spec.get("max_words") is not None:
+        cmask = cmask & (
+            (vm.counters[:, 0:1] + vm.tbl["layout_deltas"][vm.layout_state, :, 0])[
+                :, vm.tbl["lexer_table"][:, 22]
+            ]
+            <= int(vm.c_spec["max_words"])
+        )
+    return emit_act, cmask, emit_l
+
+
+def _step_tensor_vm_token(
+    vm: TorchTensorVm,
+    tid: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    idx = int(tid)
+    if 0 <= idx < vm.V:
+        out = vm.step_batch(torch.tensor([idx], device=vm.dev, dtype=torch.long))
+        return out.emit_active, out.constraint_mask, out.emit_logit_delta
+    if bool((vm.draining != 0).any()):
+        vm.draining.zero_()
+        vm.emit_pos.zero_()
+        vm.emit_len.zero_()
+        vm.last_emit.fill_(-1)
+        vm._reset_lanes(torch.ones((vm.B,), device=vm.dev, dtype=torch.bool))
+    return _eval_tensor_vm_state_mask(vm)
+
+
+def _prepare_tensor_vm_for_decode(
+    vm: TorchTensorVm,
+    prompt_history_ids: Sequence[int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    vm.reset()
+    vm_cfg = vm.manifest.get("config") if isinstance(vm.manifest.get("config"), dict) else {}
+    step_prompt = bool(vm_cfg.get("step_prompt_tokens", False))
+    if step_prompt and prompt_history_ids:
+        cur_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        for p_tid in prompt_history_ids:
+            cur_state = _step_tensor_vm_token(vm, int(p_tid))
+        assert cur_state is not None
+        return cur_state
+    return _eval_tensor_vm_state_mask(vm)
+
+
+def _apply_tensor_vm_to_logits(
+    raw_logits: torch.Tensor,
+    vm: TorchTensorVm,
+    cur_emit_act: torch.Tensor,
+    cur_cmask: torch.Tensor,
+    cur_emit_logit_delta: torch.Tensor,
+    *,
+    constraint_penalty: float,
+) -> tuple[torch.Tensor, bool]:
+    """Apply `TorchTensorVm` emit bias & constraint penalty onto `raw_logits` when active.
+    Leaves `raw_logits` untouched (`0.0` float perturbation) when completely idle."""
+    is_emit = bool(cur_emit_act.any())
+    all_allowed = bool(cur_cmask.all())
+    if not is_emit and all_allowed:
+        return raw_logits, False
+
+    step_logits = raw_logits.detach().to(dtype=torch.float32).clone()
+    dev_l = step_logits.device
+    v_logits = int(step_logits.shape[-1])
+    v_vm = int(vm.V)
+    v_common = min(v_logits, v_vm)
+    if is_emit and v_common > 0:
+        step_logits[:v_common] = step_logits[:v_common] + cur_emit_logit_delta[0, :v_common].to(
+            device=dev_l, dtype=torch.float32
+        )
+    if not all_allowed and v_common > 0:
+        disallowed = ~cur_cmask[0, :v_common].to(device=dev_l, dtype=torch.bool)
+        step_logits[:v_common] = torch.where(
+            disallowed,
+            step_logits[:v_common] - constraint_penalty,
+            step_logits[:v_common],
+        )
+    if v_logits > v_vm:
+        step_logits[v_vm:] = step_logits[v_vm:] - constraint_penalty
+    return step_logits, True
+
+
 def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]:
     """Unframed raw BPE token generation (`0` `<think>\\n[MODE:` SQL framing, `0` `.lark` mask)
     supporting either fresh `prompt_token_ids` or incremental `prefix_slot_id` + `append_token_ids`,
-    with optional `Row A2` `BranchlessBankMuxWireSpec` (`register_mux`)."""
+    with optional `Row A2` `BranchlessBankMuxWireSpec` (`register_mux`) and/or `TorchTensorVm` (`tensor_vm_bundle_dir`)."""
     raw_slot = req.get("slot_id")
     if raw_slot is None or not str(raw_slot).strip():
         raw_slot = req.get("kv_slot")
@@ -1602,6 +1795,13 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
         if raw_mux is not None
         else None
     )
+    raw_vm_dir = req.get("tensor_vm_bundle_dir")
+    vm = _acquire_tensor_vm(engine, raw_vm_dir) if raw_vm_dir is not None else None
+    vm_constraint_penalty = (
+        float((vm.manifest.get("config") or {}).get("constraint_logit_penalty", 1e4))
+        if vm is not None
+        else 1e4
+    )
     cur_banks_sha = getattr(engine, "_mounted_banks_sha256", None)
 
     gen = torch.Generator(device="cpu")
@@ -1610,6 +1810,7 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     raw_stop: int | None = None
 
     mux_ever_active = False
+    vm_ever_active = False
     if mux is not None:
         mux_init_state = int(raw_mux.get("initial_state", 0)) if isinstance(raw_mux, dict) else 0
         non_base_cols = [bi for bi, bname in enumerate(mux.bank_names) if bname != "Base"]
@@ -1703,10 +1904,26 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                 slot.last_logits_bank = _mux_effective_bank_label(mux)
 
             slot = engine._current_slot()
+            if vm is not None:
+                cur_emit_act, cur_cmask, cur_emit_logit_delta = _prepare_tensor_vm_for_decode(
+                    vm, slot.session_token_ids
+                )
             for step_i in range(max_new_tokens):
                 assert slot.last_logits is not None
+                step_logits = slot.last_logits
+                if vm is not None:
+                    step_logits, did_act = _apply_tensor_vm_to_logits(
+                        step_logits,
+                        vm,
+                        cur_emit_act,
+                        cur_cmask,
+                        cur_emit_logit_delta,
+                        constraint_penalty=vm_constraint_penalty,
+                    )
+                    if did_act:
+                        vm_ever_active = True
                 nxt_tid = _sample_with_generator(
-                    slot.last_logits,
+                    step_logits,
                     temperature=temperature,
                     top_p=top_p,
                     min_p=min_p,
@@ -1716,6 +1933,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                 if nxt_tid in stop_set:
                     raw_stop = nxt_tid
                     if bool(req.get("consume_stop_token", False)):
+                        if vm is not None:
+                            cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_token(vm, nxt_tid)
                         if _step_mux(mux, [nxt_tid], initial_state=mux_init_state):
                             mux_ever_active = True
                         engine.consume_token("Base", nxt_tid)
@@ -1725,6 +1944,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                         slot.last_logits_bank = _mux_effective_bank_label(mux)
                     break
                 if step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
+                    if vm is not None:
+                        cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_token(vm, nxt_tid)
                     if _step_mux(mux, [nxt_tid], initial_state=mux_init_state):
                         mux_ever_active = True
                     engine.consume_token("Base", nxt_tid)
@@ -1791,10 +2012,26 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
 
         slot = engine._current_slot()
         engine._mount_bank(bank)
+        if vm is not None:
+            cur_emit_act, cur_cmask, cur_emit_logit_delta = _prepare_tensor_vm_for_decode(
+                vm, slot.session_token_ids
+            )
         for step_i in range(max_new_tokens):
             assert slot.last_logits is not None
+            step_logits = slot.last_logits
+            if vm is not None:
+                step_logits, did_act = _apply_tensor_vm_to_logits(
+                    step_logits,
+                    vm,
+                    cur_emit_act,
+                    cur_cmask,
+                    cur_emit_logit_delta,
+                    constraint_penalty=vm_constraint_penalty,
+                )
+                if did_act:
+                    vm_ever_active = True
             nxt_tid = _sample_with_generator(
-                slot.last_logits,
+                step_logits,
                 temperature=temperature,
                 top_p=top_p,
                 min_p=min_p,
@@ -1804,9 +2041,13 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
             if nxt_tid in stop_set:
                 raw_stop = nxt_tid
                 if bool(req.get("consume_stop_token", False)):
+                    if vm is not None:
+                        cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_token(vm, nxt_tid)
                     engine.consume_token(bank, nxt_tid)
                 break
             if step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
+                if vm is not None:
+                    cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_token(vm, nxt_tid)
                 engine.consume_token(bank, nxt_tid)
 
     content_ids = emitted[:-1] if raw_stop is not None and emitted else emitted
@@ -1823,6 +2064,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     if mux is not None:
         reply["final_mux_state"] = int(mux.state.item())
         reply["mux_any_active"] = bool(mux_ever_active)
+    if vm is not None:
+        reply["tensor_vm_any_active"] = bool(vm_ever_active)
     return reply
 
 
