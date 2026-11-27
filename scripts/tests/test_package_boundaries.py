@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 
-SCRIPTS = Path(__file__).resolve().parents[2]
+SCRIPTS = Path(__file__).resolve().parents[1]
 
 
 class Intercepted(Exception):
@@ -15,6 +15,72 @@ class Intercepted(Exception):
 
 
 class PackageBoundaryTests(unittest.TestCase):
+    def test_a4_package_sizes(self):
+        for name in (
+            'inkling_lab/bundle_io', 'inkling_lab/capture_runner', 'inkling_lab/patch_eval',
+            'inkling_lab/trace_queries', 'inkling_worker/batching/http_daemon',
+            'mech_interp/scopes/attribution_patching', 'mech_interp/scopes/head_and_patchscope',
+            'qwen_worker/engine', 'worker_common/inkling_loop_pass', 'wsm_cavalry/bench_driver',
+        ):
+            directory = SCRIPTS / name
+            with self.subTest(package=name):
+                self.assertTrue((directory / '__init__.py').is_file())
+            for leaf in directory.rglob('*.py'):
+                with self.subTest(leaf=leaf.relative_to(SCRIPTS)):
+                    self.assertLessEqual(len(leaf.read_bytes().splitlines()), 650)
+
+    def test_rebound_lab_configuration(self):
+        from inkling_lab import bundle_io, capture_runner, patch_eval
+
+        with patch('inkling_lab.bundle_io.ANCHORS_FILENAME', 'test.parquet'):
+            paths = bundle_io.BundlePaths.from_bundle_dir('bundle')
+            self.assertEqual(paths.anchors_parquet, Path('bundle/test.parquet'))
+        with patch('inkling_lab.capture_runner._EFFORT_PRESETS', {'test': 0.25}):
+            self.assertEqual(capture_runner.parse_tml_effort('test'), 0.25)
+        with patch('inkling_lab.patch_eval.VALID_ARMS', ('canary',)):
+            self.assertEqual(patch_eval._canonical_bundle_arm('CANARY', ''), 'canary')
+
+    def test_trace_mount_uses_patched_generation_resolver(self):
+        from inkling_lab.trace_queries import mount_trace_views
+
+        with patch('inkling_lab.trace_queries._pin_trace_parquet_paths', side_effect=Intercepted) as pin:
+            with self.assertRaises(Intercepted):
+                mount_trace_views(None, bundle_dir='bundle')
+            pin.assert_called_once_with(None, None, None, bundle_dir='bundle')
+
+    def test_patchscopes_use_package_analyzer_and_glosses(self):
+        from mech_interp.scopes.attribution_patching import _clean_plot_token
+        from mech_interp.scopes.head_and_patchscope import probe_gqa_source_span_competition
+
+        with patch('mech_interp.scopes.attribution_patching._CJK_GLOSS_MAP', {'猫': 'cat'}):
+            self.assertEqual(_clean_plot_token('猫'), 'cat')
+        with patch('mech_interp.scopes.head_and_patchscope.HeadAndPatchscopeAnalyzer', side_effect=Intercepted) as make:
+            with self.assertRaises(Intercepted):
+                probe_gqa_source_span_competition(None, None, '', 1, 2, {})
+            make.assert_called_once_with(model=None, tokenizer=None)
+
+    def test_worker_leaves_use_package_resolvers(self):
+        from inkling_worker.batching.http_daemon import _resolve_deflated_siblings_slot
+        from qwen_worker.engine import LiveQwen35Engine
+        from worker_common.inkling_loop_pass import unwrap_inkling_text_backbone
+
+        with patch('inkling_worker.batching.http_daemon._resolve_deflated_siblings_slots', return_value=['probe']):
+            self.assertEqual(_resolve_deflated_siblings_slot({}), 'probe')
+        with patch('qwen_worker.engine.try_resolve_cached_snapshot_dir', return_value='/cache/model') as resolve:
+            self.assertEqual(LiveQwen35Engine._resolve_model_path('model'), '/cache/model')
+            resolve.assert_called_once_with('model')
+        with patch('worker_common.inkling_loop_pass.unwrap_text_backbone', side_effect=Intercepted) as unwrap:
+            model = object()
+            with self.assertRaises(Intercepted):
+                unwrap_inkling_text_backbone(model)
+            unwrap.assert_called_once_with(model)
+
+    def test_benchmark_jobs_use_package_suite_catalog(self):
+        from wsm_cavalry.bench_driver import normalize_suite_name
+
+        with patch('wsm_cavalry.bench_driver.WSM_SUITES', ('canary',)):
+            self.assertEqual(normalize_suite_name('canary'), 'canary')
+
     def test_source_budgets(self):
         for directory in {path.parent for path in SCRIPTS.rglob('*.py')}:
             with self.subTest(directory=directory.relative_to(SCRIPTS)):

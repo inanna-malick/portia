@@ -1,0 +1,406 @@
+from __future__ import annotations
+
+from .. import engine as _pkg
+from . import Any, PinnedGpuBitmaskBuffer, _KvSlotState
+
+
+class _TokenGeneration:
+    def _coalesce_bank_token_runs(
+        self,
+        token_ids: list[int],
+        raw_banks: list[str],
+        *,
+        default_bank: str,
+    ) -> list[tuple[str, list[int]]]:
+        if not token_ids:
+            return []
+        carts = getattr(self, "cartridges", {})
+        eff_banks = (
+            [_pkg.resolve_fallback_bank_key(b_raw, carts) for b_raw in raw_banks]
+            if len(raw_banks) == len(token_ids)
+            else [_pkg.resolve_fallback_bank_key(default_bank, carts)] * len(token_ids)
+        )
+        coalesced: list[tuple[str, list[int]]] = []
+        for eff_b, tid in zip(eff_banks, token_ids):
+            if coalesced and coalesced[-1][0] == eff_b:
+                coalesced[-1][1].append(int(tid))
+            else:
+                coalesced.append((eff_b, [int(tid)]))
+        return coalesced
+
+    def _replay_coalesced_bank_runs(
+        self,
+        runs: list[tuple[str, list[int]]],
+        *,
+        past_key_values: Any = None,
+    ) -> tuple[Any, Any]:
+        pkv_acc = past_key_values
+        last_logits: Any = None
+        for eff_b, chunk_ids in runs:
+            if not chunk_ids:
+                continue
+            self._mount_bank(eff_b)
+            with self.torch.no_grad():
+                out = self.model(
+                    input_ids=self.torch.tensor([chunk_ids], dtype=self.torch.long, device=self.device),
+                    past_key_values=pkv_acc,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+            pkv_acc = out.past_key_values
+            last_logits = out.logits[0, -1, :]
+        return pkv_acc, last_logits
+
+    def _forward_tokens(self, bank: Any, ids: list[int]) -> None:
+        self._mount_bank(bank)
+        target_bank = self.active_bank
+        slot = self._current_slot()
+        if not getattr(self, "_in_mux_scope", False):
+            slot.mux_state = None
+            slot.mux_spec_sha256 = None
+        saved_prev_ids: list[int] | None = None
+        saved_prev_banks: list[str] | None = None
+        has_banks_attr = hasattr(slot, "session_token_banks")
+        try:
+            forward_ids = [int(t) for t in ids]
+            pkv_base = slot.past_key_values
+            replayed_prefix_runs: list[tuple[str, list[int]]] = []
+            if pkv_base is None and slot.session_token_ids:
+                prev_ids = [int(t) for t in slot.session_token_ids]
+                raw_prev_banks = list(getattr(slot, "session_token_banks", []))
+                saved_prev_ids = list(prev_ids)
+                if has_banks_attr:
+                    saved_prev_banks = list(raw_prev_banks)
+                runs = self._coalesce_bank_token_runs(
+                    prev_ids,
+                    raw_prev_banks,
+                    default_bank=target_bank,
+                )
+                slot.session_token_ids.clear()
+                if has_banks_attr:
+                    slot.session_token_banks.clear()
+                self._clear_model_rope_on_reset(slot)
+                if len(runs) == 1 and runs[0][0] == target_bank:
+                    forward_ids = prev_ids + forward_ids
+                else:
+                    if runs and runs[-1][0] == target_bank:
+                        replayed_prefix_runs = runs[:-1]
+                        forward_ids = runs[-1][1] + forward_ids
+                    else:
+                        replayed_prefix_runs = runs
+                    if replayed_prefix_runs:
+                        pkv_base, last_pre_logits = self._replay_coalesced_bank_runs(replayed_prefix_runs)
+                        if not forward_ids:
+                            slot.past_key_values = pkv_base
+                            slot.last_logits = last_pre_logits
+                            slot.last_logits_bank = self.active_bank
+                            slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
+                            slot.rope_deltas = self._read_model_rope_deltas()
+                            for eff_b, chunk_ids in replayed_prefix_runs:
+                                self._record_forwarded_tokens(slot, chunk_ids, eff_b)
+                            self._mount_bank(target_bank)
+                            return
+                    self._mount_bank(target_bank)
+            if not forward_ids:
+                return
+            with self.torch.no_grad():
+                out = self.model(
+                    input_ids=self.torch.tensor([forward_ids], dtype=self.torch.long, device=self.device),
+                    past_key_values=pkv_base,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+            slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
+            slot.last_logits_bank = self.active_bank
+            slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
+            slot.rope_deltas = self._read_model_rope_deltas()
+            for eff_b, chunk_ids in replayed_prefix_runs:
+                self._record_forwarded_tokens(slot, chunk_ids, eff_b)
+            self._record_forwarded_tokens(slot, forward_ids, self.active_bank)
+        except BaseException as exc:
+            if saved_prev_ids is not None:
+                slot.session_token_ids.clear()
+                slot.session_token_ids.extend(saved_prev_ids)
+                if saved_prev_banks is not None and has_banks_attr:
+                    slot.session_token_banks.clear()
+                    slot.session_token_banks.extend(saved_prev_banks)
+            self._poison_slot(slot, f"_forward_tokens failed: {exc}")
+            raise
+
+    def prefill(
+        self,
+        bank: Any,
+        _pen: str = "HarnessPen",
+        text: str = "",
+        *,
+        reset_kv: bool = False,
+        token_batches: list[list[int]] | None = None,
+    ) -> list[int]:
+        del _pen
+        _, active_id = self._ensure_kv_slot_table()
+        slot = self._current_slot()
+        do_reset = bool(reset_kv)
+        if not do_reset:
+            self._assert_slot_not_poisoned(slot, active_id)
+        batches = token_batches if token_batches is not None else [
+            self.tokenizer.encode(text, add_special_tokens=False)
+        ]
+        self._mount_bank(bank)
+        slot.phase = _pkg._QWEN_PHASE_LEASED  # type: ignore[attr-defined]
+        try:
+            self.active_ll_matcher, self._active_grammar_span_key = None, None
+            self._utf8_incremental_decoder().reset()
+            if do_reset:
+                slot.past_key_values, slot.last_logits = None, None
+                slot.mux_state = None
+                slot.mux_spec_sha256 = None
+                slot.kv_banks_sha256 = None
+                slot.poison_reason = None  # type: ignore[attr-defined]
+                slot.session_token_ids.clear()
+                if hasattr(slot, "session_token_banks"):
+                    slot.session_token_banks.clear()
+                slot.last_step_token_ids.clear()
+                slot.last_captured_layers.clear()
+                self._clear_model_rope_on_reset(slot)
+            forwarded: list[int] = []
+            for batch in batches:
+                ids = [int(t) for t in batch]
+                if ids:
+                    self._forward_tokens(bank, ids)
+                    forwarded.extend(ids)
+            slot.phase = _pkg._QWEN_PHASE_IDLE  # type: ignore[attr-defined]
+            slot.poison_reason = None  # type: ignore[attr-defined]
+            return forwarded
+        except BaseException as exc:
+            self._poison_slot(slot, f"prefill failed: {exc}")
+            raise
+
+    def _clear_model_rope_on_reset(self, slot: _KvSlotState) -> None:
+        self._write_model_rope_deltas(None)
+        slot.rope_deltas = None
+
+    def _ensure_bitmask_buffer(self, vocab_sz: int, dev: Any, natural_limit: int | None = None) -> PinnedGpuBitmaskBuffer:
+        eff_limit = max(int(vocab_sz), int(natural_limit or vocab_sz))
+        buf = self.__dict__.get("_bitmask_buffer")
+        if (
+            not isinstance(buf, _pkg.PinnedGpuBitmaskBuffer)
+            or buf.vocab_size != int(vocab_sz)
+            or buf.natural_vocab_limit < eff_limit
+        ):
+            buf = _pkg.PinnedGpuBitmaskBuffer(
+                vocab_size=int(vocab_sz),
+                device=dev,
+                natural_vocab_limit=eff_limit,
+            )
+            self.__dict__["_bitmask_buffer"] = buf
+        return buf
+
+    def _get_ll_bitmask_buffers(self, vocab_sz: int, dev: Any) -> tuple[Any, Any | None]:
+        buf = self._ensure_bitmask_buffer(int(vocab_sz), dev)
+        cpu_mask, gpu_mask = buf._ensure_buffers(int(vocab_sz), dev)
+        return cpu_mask[0:1], (gpu_mask[0:1] if gpu_mask is not None else None)
+
+    def _apply_ll_bitmask(self, matcher: Any, logits: Any) -> Any:
+        if _pkg.llguidance is None:
+            raise RuntimeError("llguidance is required when active_ll_matcher is mounted")
+        ll_tok = self._ensure_ll_tokenizer()
+        vocab_sz = int(getattr(ll_tok, "vocab_size", logits.shape[-1]))
+        buf = self._ensure_bitmask_buffer(vocab_sz, logits.device, natural_limit=max(vocab_sz, int(logits.shape[-1])))
+        dev_type = getattr(logits.device, "type", "cpu")
+        if dev_type == "cuda":
+            try:
+                return buf.apply_matcher_mask_inplace(matcher, logits, legal_stop_token_ids=())
+            except (NotImplementedError, RuntimeError):
+                pass
+        logits_cpu = logits.detach().to("cpu", dtype=self.torch.float32).clone()
+        return buf.apply_matcher_mask_inplace(matcher, logits_cpu, legal_stop_token_ids=())
+
+    def refresh_slot_last_logits(
+        self,
+        bank: Any,
+        *,
+        effective_logits_bank: str | None = None,
+        before_final_token_fn: Any = None,
+    ) -> None:
+        """Recompute `slot.last_logits` on `(kv_len - 1)` prefix + final token for the active slot."""
+        _, active_id = self._ensure_kv_slot_table()
+        slot = self._current_slot()
+        self._assert_slot_not_poisoned(slot, active_id)
+        kv_len = len(slot.session_token_ids)
+        if kv_len < 1:
+            raise ValueError(f"Slot {active_id!r} has no session_token_ids to refresh last_logits")
+        prefix_ids = list(slot.session_token_ids[:-1])
+        final_tid = int(slot.session_token_ids[-1])
+        pkv = slot.past_key_values
+        can_crop_pure_gqa = (
+            kv_len == 1
+            or (
+                pkv is not None
+                and hasattr(pkv, "layers")
+                and len(pkv.layers) > 0
+                and all(
+                    not hasattr(lyr, "conv_states")
+                    and not hasattr(lyr, "recurrent_states")
+                    and isinstance(getattr(lyr, "keys", None), self.torch.Tensor)
+                    and isinstance(getattr(lyr, "values", None), self.torch.Tensor)
+                    and lyr.keys.ndim == 4
+                    and int(lyr.keys.shape[-2]) == kv_len
+                    and int(lyr.values.shape[-2]) == kv_len
+                    for lyr in pkv.layers
+                )
+            )
+        )
+        has_recorded_banks = len(getattr(slot, "session_token_banks", ())) == kv_len
+        target_bank = _pkg.resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}))
+        try:
+            if (
+                pkv is None
+                and has_recorded_banks
+                and before_final_token_fn is None
+                and effective_logits_bank is None
+            ):
+                replay_banks = list(slot.session_token_banks[:-1]) + [target_bank]
+                coalesced_all = self._coalesce_bank_token_runs(
+                    list(slot.session_token_ids),
+                    replay_banks,
+                    default_bank=target_bank,
+                )
+                self._write_model_rope_deltas(None)
+                pkv_full, last_logits = self._replay_coalesced_bank_runs(coalesced_all)
+                slot.past_key_values = pkv_full
+                slot.last_logits = last_logits
+                slot.last_logits_bank = self.active_bank
+                slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
+                slot.rope_deltas = self._read_model_rope_deltas()
+                slot.session_token_banks[-1] = self.active_bank
+                return
+
+            if kv_len == 1:
+                pkv_prefix: Any = None
+                self._write_model_rope_deltas(None)
+            elif can_crop_pure_gqa:
+                pkv_prefix = _pkg._clone_past_key_values(pkv)
+                for lyr in pkv_prefix.layers:
+                    lyr.keys = lyr.keys[:, :, : kv_len - 1, :].contiguous()
+                    lyr.values = lyr.values[:, :, : kv_len - 1, :].contiguous()
+                if hasattr(pkv_prefix, "_seen_tokens"):
+                    pkv_prefix._seen_tokens = kv_len - 1
+                self._write_model_rope_deltas(slot.rope_deltas)
+            else:
+                raw_prefix_banks = list(slot.session_token_banks[:-1]) if has_recorded_banks else []
+                coalesced = self._coalesce_bank_token_runs(
+                    prefix_ids,
+                    raw_prefix_banks,
+                    default_bank="Base",
+                )
+                self._write_model_rope_deltas(None)
+                pkv_prefix, _ = self._replay_coalesced_bank_runs(coalesced)
+
+            self._mount_bank(bank)
+            if callable(before_final_token_fn):
+                before_final_token_fn()
+            with self.torch.no_grad():
+                out = self.model(
+                    input_ids=self.torch.tensor([[final_tid]], dtype=self.torch.long, device=self.device),
+                    past_key_values=pkv_prefix,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+            slot.past_key_values = out.past_key_values
+            slot.last_logits = out.logits[0, -1, :]
+            eff_label = effective_logits_bank if effective_logits_bank is not None else self.active_bank
+            slot.last_logits_bank = eff_label
+            slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
+            slot.rope_deltas = self._read_model_rope_deltas()
+            if has_recorded_banks:
+                slot.session_token_banks[-1] = eff_label
+        except BaseException as exc:
+            self._poison_slot(slot, f"refresh_slot_last_logits failed: {exc}")
+            raise
+
+    def sample_token(
+        self,
+        bank: Any,
+        _pen: str = "PayloadPen",
+        phase: str = "PayloadBody",
+        allowed_token_ids: list[int] | None = None,
+        grammar_spec: dict[str, Any] | str | None = None,
+        *,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        min_p: float | None = None,
+    ) -> tuple[int, str]:
+        del _pen
+        _, active_id = self._ensure_kv_slot_table()
+        slot = self._current_slot()
+        self._assert_slot_not_poisoned(slot, active_id)
+        resolved_bank = _pkg.resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}))
+        if (
+            slot.last_logits is None
+            or getattr(slot, "last_logits_bank", "Base") != resolved_bank
+        ) and slot.session_token_ids:
+            self.refresh_slot_last_logits(resolved_bank)
+        if slot.last_logits is None:
+            raise RuntimeError("sample_token called before any prefill")
+        bank_key = _pkg.normalize_bank_key(bank)
+        is_new_span = (cur_span_key := (bank_key, str(phase))) != slot.active_grammar_span_key
+        slot.active_grammar_span_key = cur_span_key
+        if is_new_span:
+            slot.active_ll_matcher = None
+        if grammar_spec is not None and not _pkg._is_unconstrained_grammar_spec(grammar_spec):
+            self.mount_grammar_cartridge(grammar_spec)
+        elif str(phase) == "PayloadBody" and is_new_span and (mg := self.resolve_manifest_grammar(bank_key)) is not None:
+            self.mount_grammar_cartridge(mg)
+        elif grammar_spec is not None:
+            self.mount_grammar_cartridge(grammar_spec)
+        self._mount_bank(bank)
+        logits = (
+            slot.last_logits.detach().float().clone()
+            if getattr(slot.last_logits.device, "type", "cpu") == "cuda"
+            else slot.last_logits.detach().to("cpu", dtype=self.torch.float32).clone()
+        )
+        matcher = slot.active_ll_matcher
+        if matcher is not None:
+            logits = self._apply_ll_bitmask(matcher, logits)
+        elif allowed_token_ids is not None:
+            if not (valid_tids := [int(t) for t in allowed_token_ids if 0 <= int(t) < int(logits.shape[-1])]):
+                raise ValueError("Empty allowed token set after applying generation constraints")
+            masked = logits.clone().fill_(float("-inf"))
+            for t in valid_tids:
+                masked[t] = logits[t]
+            logits = masked
+
+        next_tid = _pkg.sample_next_token(
+            logits,
+            temperature=temperature,
+            top_p=top_p,
+            min_p=min_p,
+        )
+
+        if matcher is not None:
+            if not matcher.consume_token(next_tid):
+                err, slot.active_ll_matcher = matcher.get_error(), None
+                slot.utf8_decoder.reset()
+                raise RuntimeError(
+                    f"llguidance matcher rejected token {next_tid} ({self._decode_token_ids([next_tid])!r}): {err}"
+                )
+            if matcher.is_stopped():
+                slot.active_ll_matcher = None
+        piece = self._decode_incremental_utf8_step(next_tid)
+        slot.last_step_token_ids = [next_tid]
+        return next_tid, piece
+
+    def consume_token(self, bank: Any, token_id: int) -> None:
+        _, active_id = self._ensure_kv_slot_table()
+        slot = self._current_slot()
+        self._assert_slot_not_poisoned(slot, active_id)
+        tid = int(token_id)
+        self._mount_bank(bank)
+        slot.phase = _pkg._QWEN_PHASE_LEASED  # type: ignore[attr-defined]
+        try:
+            self._forward_tokens(bank, [tid])
+            slot.phase = _pkg._QWEN_PHASE_IDLE  # type: ignore[attr-defined]
+            slot.poison_reason = None  # type: ignore[attr-defined]
+        except BaseException as exc:
+            self._poison_slot(slot, f"consume_token failed: {exc}")
+            raise
