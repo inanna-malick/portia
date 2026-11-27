@@ -93,15 +93,16 @@ pub use provenance::{
 pub use relay::{
     partition_qwen_sibling_tokens, Bf16LayerForwardInspection, DeflatedSiblingsWireReply,
     DeflatedSiblingsWireRequest, EmptyLiteralSet, ExoIsaTurnAction, ExoIsaTurnOutput,
-    ExoIsaTurnRequestSpec, GenerateRawTokensReply, GenerateRawTokensRequest, GrammarCartridgeSpec,
-    InklingExoIsaProtocol, InspectBf16ForwardReply, InspectBf16ForwardRequest,
-    KvPrefillDisposition, LayerHookPoint, LegalModeSet, LotlNormalizedWireChunk, NonEmptyLiterals,
-    PayloadGrammarAutomaton, PlannedTrunkStep, PostDivergenceBranchSpan, PreDivergenceCursor,
-    PreDivergenceCursorSource, QwenChatMlProtocol, QwenDeflatedSiblingsReply,
-    QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
-    QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec, QwenStopReason,
-    SiblingDivergenceVerdict, SiblingPairVerdictKind, SpanCartridge, SpanGrammarSource,
-    TopTokenLogit, UnconstrainedGrammarCartridge, WhitenerArtifactRef, WireModeLabel, WireProtocol,
+    ExoIsaTurnRequestSpec, GenerateRawTokensBatchReply, GenerateRawTokensBatchRequest,
+    GenerateRawTokensReply, GenerateRawTokensRequest, GrammarCartridgeSpec, InklingExoIsaProtocol,
+    InspectBf16ForwardReply, InspectBf16ForwardRequest, KvPrefillDisposition, LayerHookPoint,
+    LegalModeSet, LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton,
+    PlannedTrunkStep, PostDivergenceBranchSpan, PreDivergenceCursor, PreDivergenceCursorSource,
+    QwenChatMlProtocol, QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
+    QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec,
+    QwenStopReason, SiblingDivergenceVerdict, SiblingPairVerdictKind, SpanCartridge,
+    SpanGrammarSource, TopTokenLogit, UnconstrainedGrammarCartridge, WhitenerArtifactRef,
+    WireModeLabel, WireProtocol,
 };
 
 /// The canonical 6-mode epistemic action vocabulary (`PROBE, READ, ASK, WRITE, RESULT, ABSTAIN`).

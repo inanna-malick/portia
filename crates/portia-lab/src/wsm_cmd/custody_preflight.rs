@@ -31,6 +31,7 @@ pub enum WsmSuiteKind {
 #[serde(rename_all = "snake_case")]
 pub enum WsmEvalRowKind {
     RowA1StaticCheckpoint,
+    #[serde(alias = "row_a2_register_mux", alias = "row_a2_fixed_tensor_mux")]
     RowA2BranchlessRuntimeMux,
     RowBLarkSpanCartridge,
 }
@@ -280,6 +281,7 @@ pub(crate) fn parse_wsm_eval_row_kind(raw: &str) -> Result<WsmEvalRowKind> {
     match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "row_a1_static_checkpoint" | "row_a1" | "a1" => Ok(WsmEvalRowKind::RowA1StaticCheckpoint),
         "row_a2_branchless_runtime_mux"
+        | "row_a2_register_mux"
         | "row_a2_fixed_tensor_mux"
         | "fixed_tensor_mux"
         | "row_a2"

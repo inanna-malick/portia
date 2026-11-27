@@ -7,10 +7,11 @@ use crate::stdio_client::mount_state::RuntimeProvenance;
 use crate::stdio_client::pipes::SharedStdioWorkerHandle;
 use crate::stdio_client::protocol::{
     CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome, GeneratedDeflatedSiblingsOutcome,
-    GeneratedQwenDeflatedSiblingsOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
-    InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
-    ReplayedDeflatedTurnOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
-    SpanBatchMemberOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerTransport,
+    GeneratedQwenDeflatedSiblingsOutcome, GeneratedRawTokensBatchOutcome,
+    GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
+    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedDeflatedTurnOutcome,
+    ReplayedSnapshotOutcome, SampledTokenOutcome, SpanBatchMemberOutcome, SplicedKvSlotOutcome,
+    Visit48SidecarOutcome, WorkerTransport,
 };
 use crate::stdio_client::StdioQwenWorkerClient;
 use portia_core::coords::VisitStepIndex;
@@ -19,8 +20,8 @@ use portia_core::exo::{
 };
 use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::{
-    ExoIsaTurnRequestSpec, GenerateRawTokensRequest, InspectBf16ForwardRequest,
-    QwenDeflatedSiblingsRequest,
+    ExoIsaTurnRequestSpec, GenerateRawTokensBatchRequest, GenerateRawTokensRequest,
+    InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest,
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -109,6 +110,13 @@ impl ConfiguredWorkerClient {
         request: GenerateRawTokensRequest,
     ) -> Result<GeneratedRawTokensOutcome> {
         <Self as WorkerTransport>::generate_raw_tokens(self, request)
+    }
+
+    pub fn generate_raw_tokens_batch(
+        &mut self,
+        request: GenerateRawTokensBatchRequest,
+    ) -> Result<GeneratedRawTokensBatchOutcome> {
+        <Self as WorkerTransport>::generate_raw_tokens_batch(self, request)
     }
 
     pub fn inspect_bf16_forward(
@@ -397,6 +405,17 @@ impl WorkerTransport for ConfiguredWorkerClient {
             Self::Stdio(w) => WorkerTransport::generate_raw_tokens(w, request),
             Self::SharedStdio(w) => WorkerTransport::generate_raw_tokens(w, request),
             Self::Http(w) => WorkerTransport::generate_raw_tokens(w, request),
+        }
+    }
+
+    fn generate_raw_tokens_batch(
+        &mut self,
+        request: GenerateRawTokensBatchRequest,
+    ) -> Result<GeneratedRawTokensBatchOutcome> {
+        match self {
+            Self::Stdio(w) => WorkerTransport::generate_raw_tokens_batch(w, request),
+            Self::SharedStdio(w) => WorkerTransport::generate_raw_tokens_batch(w, request),
+            Self::Http(w) => WorkerTransport::generate_raw_tokens_batch(w, request),
         }
     }
 

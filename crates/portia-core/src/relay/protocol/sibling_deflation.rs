@@ -934,6 +934,170 @@ pub struct GenerateRawTokensReply {
     pub tensor_vm_any_active: Option<bool>,
 }
 
+/// Batched `[B, ...]` unframed raw generation request (`"op": "generate_raw_tokens_batch"` —
+/// left-padded RoPE-exact prefill, lockstep `[B]` `TorchTensorVm`, and `[B, T, num_banks]` `register_mux`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GenerateRawTokensBatchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts_token_ids: Option<Vec<Vec<u32>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts_text: Option<Vec<String>>,
+    pub max_new_tokens: usize,
+    #[serde(default)]
+    pub temperature: f64,
+    #[serde(default = "default_one_f64")]
+    pub top_p: f64,
+    #[serde(default)]
+    pub min_p: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub stop_token_ids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_text_delimiters: Vec<String>,
+    #[serde(default = "default_base_bank")]
+    pub bank: CartridgeBank,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_mux: Option<BranchlessBankMuxWireSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tensor_vm_bundle_dir: Option<PathBuf>,
+}
+
+impl Default for GenerateRawTokensBatchRequest {
+    fn default() -> Self {
+        Self {
+            prompts_token_ids: None,
+            prompts_text: None,
+            max_new_tokens: 1,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: None,
+            stop_token_ids: Vec::new(),
+            stop_text_delimiters: Vec::new(),
+            bank: CartridgeBank::Base,
+            register_mux: None,
+            tensor_vm_bundle_dir: None,
+        }
+    }
+}
+
+impl GenerateRawTokensBatchRequest {
+    /// Return the validated batch cardinality `B >= 1` (`prompts_token_ids` XOR `prompts_text`).
+    pub fn expected_batch_len(&self) -> Result<usize, CoreProtocolError> {
+        match (&self.prompts_token_ids, &self.prompts_text) {
+            (Some(_), Some(_)) => Err(CoreProtocolError::BoundaryViolation(
+                "GenerateRawTokensBatchRequest cannot specify both prompts_token_ids and prompts_text"
+                    .to_string(),
+            )),
+            (None, None) => Err(CoreProtocolError::BoundaryViolation(
+                "GenerateRawTokensBatchRequest requires non-empty prompts_token_ids or prompts_text"
+                    .to_string(),
+            )),
+            (Some(rows), None) => {
+                if rows.is_empty() {
+                    return Err(CoreProtocolError::BoundaryViolation(
+                        "GenerateRawTokensBatchRequest.prompts_token_ids must not be empty"
+                            .to_string(),
+                    ));
+                }
+                for (idx, row) in rows.iter().enumerate() {
+                    if row.is_empty() {
+                        return Err(CoreProtocolError::BoundaryViolation(format!(
+                            "GenerateRawTokensBatchRequest.prompts_token_ids[{idx}] must not be empty"
+                        )));
+                    }
+                }
+                Ok(rows.len())
+            }
+            (None, Some(texts)) => {
+                if texts.is_empty() {
+                    return Err(CoreProtocolError::BoundaryViolation(
+                        "GenerateRawTokensBatchRequest.prompts_text must not be empty".to_string(),
+                    ));
+                }
+                for (idx, text) in texts.iter().enumerate() {
+                    if text.is_empty() {
+                        return Err(CoreProtocolError::BoundaryViolation(format!(
+                            "GenerateRawTokensBatchRequest.prompts_text[{idx}] must not be empty"
+                        )));
+                    }
+                }
+                Ok(texts.len())
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CoreProtocolError> {
+        let _ = self.expected_batch_len()?;
+        if self.max_new_tokens == 0 {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "GenerateRawTokensBatchRequest.max_new_tokens must be >= 1".to_string(),
+            ));
+        }
+        if !self.temperature.is_finite() || self.temperature < 0.0 {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "GenerateRawTokensBatchRequest.temperature ({}) must be finite and >= 0.0",
+                self.temperature
+            )));
+        }
+        if !self.top_p.is_finite() || !(0.0..=1.0).contains(&self.top_p) || self.top_p == 0.0 {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "GenerateRawTokensBatchRequest.top_p ({}) must be finite and in (0.0, 1.0]",
+                self.top_p
+            )));
+        }
+        if !self.min_p.is_finite() || !(0.0..=1.0).contains(&self.min_p) {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "GenerateRawTokensBatchRequest.min_p ({}) must be finite and in 0.0..=1.0",
+                self.min_p
+            )));
+        }
+        for (idx, delim) in self.stop_text_delimiters.iter().enumerate() {
+            if delim.is_empty() {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "GenerateRawTokensBatchRequest.stop_text_delimiters[{idx}] must not be empty"
+                )));
+            }
+        }
+        if let Some(ref mux) = self.register_mux {
+            mux.validate()?;
+        }
+        if let Some(ref p) = self.tensor_vm_bundle_dir {
+            if p.to_string_lossy().trim().is_empty() {
+                return Err(CoreProtocolError::BoundaryViolation(
+                    "GenerateRawTokensBatchRequest.tensor_vm_bundle_dir must not be empty or whitespace-only"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reply payload for `"op": "generate_raw_tokens_batch"` (`"status": "generated_raw_tokens_batch"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerateRawTokensBatchReply {
+    pub items: Vec<GenerateRawTokensReply>,
+}
+
+impl GenerateRawTokensBatchReply {
+    pub fn validate_against(
+        &self,
+        req: &GenerateRawTokensBatchRequest,
+    ) -> Result<(), CoreProtocolError> {
+        let expected_len = req.expected_batch_len()?;
+        req.validate()?;
+        if self.items.len() != expected_len {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "GenerateRawTokensBatchReply.items.len() ({}) != expected batch size ({expected_len})",
+                self.items.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Teacher-forced real-kernel `bf16` forward inspection request (`"op": "inspect_bf16_forward"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InspectBf16ForwardRequest {
@@ -1218,6 +1382,60 @@ mod tests {
         let json = serde_json::to_string(&inspect).unwrap();
         let back: InspectBf16ForwardRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, inspect);
+
+        let mut batch_req = GenerateRawTokensBatchRequest {
+            prompts_token_ids: Some(vec![vec![1, 2, 3], vec![4, 5]]),
+            prompts_text: None,
+            max_new_tokens: 320,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: Some(20261126),
+            stop_token_ids: vec![11],
+            stop_text_delimiters: Vec::new(),
+            bank: CartridgeBank::Base,
+            register_mux: None,
+            tensor_vm_bundle_dir: None,
+        };
+        batch_req.validate().unwrap();
+        assert_eq!(batch_req.expected_batch_len().unwrap(), 2);
+        let batch_tok_json = serde_json::to_string(&batch_req).unwrap();
+        assert!(batch_tok_json.contains("\"prompts_token_ids\""));
+        assert!(!batch_tok_json.contains("\"prompts_text\""));
+        assert!(!batch_tok_json.contains("\"stop_text_delimiters\""));
+        let batch_tok_back: GenerateRawTokensBatchRequest =
+            serde_json::from_str(&batch_tok_json).unwrap();
+        assert_eq!(batch_tok_back, batch_req);
+
+        // Mutual exclusion & non-empty validation on `prompts_token_ids` XOR `prompts_text`:
+        batch_req.prompts_text = Some(vec!["Q: 2+2?\nA:".to_owned()]);
+        assert!(batch_req.validate().is_err());
+        batch_req.prompts_token_ids = None;
+        batch_req.stop_text_delimiters = vec!["\n\nQ".to_owned()];
+        batch_req.validate().unwrap();
+        let batch_txt_json = serde_json::to_string(&batch_req).unwrap();
+        assert!(batch_txt_json.contains("\"prompts_text\""));
+        assert!(!batch_txt_json.contains("\"prompts_token_ids\""));
+        assert!(batch_txt_json.contains("\"stop_text_delimiters\":[\"\\n\\nQ\"]"));
+        let batch_txt_back: GenerateRawTokensBatchRequest =
+            serde_json::from_str(&batch_txt_json).unwrap();
+        assert_eq!(batch_txt_back, batch_req);
+
+        batch_req.stop_text_delimiters = vec![String::new()];
+        assert!(batch_req.validate().is_err());
+        batch_req.stop_text_delimiters.clear();
+
+        let batch_reply = GenerateRawTokensBatchReply {
+            items: vec![raw_reply],
+        };
+        batch_reply.validate_against(&batch_req).unwrap();
+        let batch_reply_json = serde_json::to_string(&batch_reply).unwrap();
+        let batch_reply_back: GenerateRawTokensBatchReply =
+            serde_json::from_str(&batch_reply_json).unwrap();
+        assert_eq!(batch_reply_back, batch_reply);
+        assert!(GenerateRawTokensBatchReply::default()
+            .validate_against(&batch_req)
+            .is_err());
     }
 
     #[test]
