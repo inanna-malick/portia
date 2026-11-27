@@ -41,11 +41,11 @@ use portia_core::relay::protocol::inkling_exo_isa::{
 };
 use portia_core::relay::protocol::{
     Bf16LayerForwardInspection, DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest,
-    GenerateRawTokensReply, GenerateRawTokensRequest, InspectBf16ForwardReply,
-    InspectBf16ForwardRequest, LayerHookPoint, QwenDeflatedSiblingsReply,
-    QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
-    QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec, QwenStopReason,
-    SiblingPairVerdictKind, TopTokenLogit, WhitenerArtifactRef,
+    GenerateRawTokensBatchReply, GenerateRawTokensBatchRequest, GenerateRawTokensReply,
+    GenerateRawTokensRequest, InspectBf16ForwardReply, InspectBf16ForwardRequest, LayerHookPoint,
+    QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
+    QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec,
+    QwenStopReason, SiblingPairVerdictKind, TopTokenLogit, WhitenerArtifactRef,
 };
 use portia_core::relay::{GrammarCartridgeSpec, NonEmptyLiterals, RelayPhase};
 use portia_core::{
@@ -1083,6 +1083,40 @@ class ReqGenerateRawTokens(StrictBase):
         return out
 
 
+class ReqGenerateRawTokensBatch(StrictBase):
+    op: Literal["generate_raw_tokens_batch"]
+    prompts_token_ids: list[list[StrictInt]] | None = None
+    prompts_text: list[StrictStr] | None = None
+    max_new_tokens: StrictInt
+    temperature: JsonNum = 0.0
+    top_p: JsonNum = 1.0
+    min_p: JsonNum = 0.0
+    seed: StrictInt | None = None
+    stop_token_ids: list[StrictInt] = Field(default_factory=list)
+    stop_text_delimiters: list[StrictStr] = Field(default_factory=list)
+    bank: StrictStr = "Base"
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "op": "generate_raw_tokens_batch",
+            "max_new_tokens": int(self.max_new_tokens),
+            "temperature": float(self.temperature),
+            "top_p": float(self.top_p),
+            "min_p": float(self.min_p),
+            "stop_token_ids": [int(t) for t in self.stop_token_ids],
+            "bank": _parse_and_reemit_bank(self.bank),
+        }
+        if self.prompts_token_ids is not None:
+            out["prompts_token_ids"] = [[int(t) for t in row] for row in self.prompts_token_ids]
+        if self.prompts_text is not None:
+            out["prompts_text"] = [str(s) for s in self.prompts_text]
+        if self.seed is not None:
+            out["seed"] = int(self.seed)
+        if self.stop_text_delimiters:
+            out["stop_text_delimiters"] = [str(d) for d in self.stop_text_delimiters]
+        return out
+
+
 class ReqInspectBf16Forward(StrictBase):
     op: Literal["inspect_bf16_forward"]
     kv_slot: StrictStr | None = None
@@ -1325,6 +1359,7 @@ WorkerRequestAdapter = TypeAdapter(
             ReqGenerateSpanBatch,
             ReqGenerateDeflatedSiblings,
             ReqGenerateRawTokens,
+            ReqGenerateRawTokensBatch,
             ReqInspectBf16Forward,
             ReqReplayFromSnapshot,
             ReqReplayDeflatedTurn,
@@ -2010,6 +2045,42 @@ class RespGeneratedRawTokens(StrictBase):
         return out
 
 
+class RawTokensBatchItemModel(StrictBase):
+    emitted_token_ids: list[StrictInt]
+    text: StrictStr = ""
+    stop_reason: Literal[
+        "im_end_151645",
+        "endoftext_151643",
+        "im_start_151644",
+        "other_stop_token",
+        "length_cap_censored",
+    ]
+    raw_stop_token_id: StrictInt | None = None
+    seq_len_after: StrictInt = 0
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "emitted_token_ids": [int(t) for t in self.emitted_token_ids],
+            "text": str(self.text),
+            "stop_reason": str(self.stop_reason),
+            "seq_len_after": int(self.seq_len_after),
+        }
+        if self.raw_stop_token_id is not None:
+            out["raw_stop_token_id"] = int(self.raw_stop_token_id)
+        return out
+
+
+class RespGeneratedRawTokensBatch(StrictBase):
+    status: Literal["generated_raw_tokens_batch"]
+    items: list[RawTokensBatchItemModel]
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "status": "generated_raw_tokens_batch",
+            "items": [item.to_wire() for item in self.items],
+        }
+
+
 class Bf16LayerForwardInspectionModel(StrictBase):
     gate_max: JsonNum
     gate_min: JsonNum
@@ -2235,6 +2306,7 @@ WorkerResponseAdapter = TypeAdapter(
             RespGeneratedSpanBatchPartial,
             RespGeneratedDeflatedSiblings,
             RespGeneratedRawTokens,
+            RespGeneratedRawTokensBatch,
             RespInspectedBf16Forward,
             RespReplayedFromSnapshot,
             RespReplayedDeflatedTurn,
@@ -3029,6 +3101,26 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
             },
         }
     });
+    let gen_raw_batch = proptest::collection::vec(
+        proptest::collection::vec(0u32..151_936, 1..=4),
+        1..=3,
+    )
+    .prop_map(|prompts_token_ids| WorkerRequest::GenerateRawTokensBatch {
+        request: GenerateRawTokensBatchRequest {
+            prompts_token_ids: Some(prompts_token_ids),
+            prompts_text: None,
+            max_new_tokens: 16,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: Some(11),
+            stop_token_ids: vec![11],
+            stop_text_delimiters: vec!["\n\n".to_owned()],
+            bank: CartridgeBank::Base,
+            register_mux: None,
+            tensor_vm_bundle_dir: None,
+        },
+    });
     let inspect_bf16 = proptest::collection::vec(0u32..151_936, 1..=4).prop_map(|token_ids| {
         WorkerRequest::InspectBf16Forward {
             request: InspectBf16ForwardRequest {
@@ -3185,6 +3277,7 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
         gen_sibs,
         gen_qwen_sibs,
         gen_raw,
+        gen_raw_batch,
         inspect_bf16,
         replay,
         replay_deflated,
@@ -3503,6 +3596,21 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
             },
         }
     });
+    let gen_raw_batch_resp = proptest::collection::vec(1u32..151_600, 1..=4).prop_map(|toks| {
+        WorkerResponse::GeneratedRawTokensBatch {
+            reply: GenerateRawTokensBatchReply {
+                items: vec![GenerateRawTokensReply {
+                    emitted_token_ids: toks,
+                    text: "batch".to_string(),
+                    stop_reason: QwenStopReason::OtherStopToken,
+                    raw_stop_token_id: None,
+                    seq_len_after: 8,
+                    final_mux_state: None,
+                    tensor_vm_any_active: None,
+                }],
+            },
+        }
+    });
     let inspected_bf16_resp = arb_sha256_hex().prop_map(|sha| {
         let mut layers = LayerMap::new();
         layers.insert(
@@ -3661,6 +3769,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         gen_sibs,
         gen_qwen_sibs,
         gen_raw_resp,
+        gen_raw_batch_resp,
         inspected_bf16_resp,
         replayed,
         replayed_deflated,

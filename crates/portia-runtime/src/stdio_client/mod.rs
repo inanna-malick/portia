@@ -36,10 +36,11 @@ pub use pipes::{
 pub use protocol::{
     CaptureRequest, CaptureValues, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
-    GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
-    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedDeflatedTurnOutcome,
-    ReplayedSnapshotOutcome, SampledTokenOutcome, SpanBatchMemberOutcome, SplicedKvSlotOutcome,
-    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
+    InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
+    ReplayedDeflatedTurnOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
+    SpanBatchMemberOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest,
+    WorkerResponse, WorkerTransport,
 };
 
 use crate::error::{Result, RuntimeError, WorkerLaunchError};
@@ -60,8 +61,8 @@ use portia_core::exo::{
 use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::{
     DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
-    GenerateRawTokensRequest, InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest,
-    ReloadCartridgeReply, ReloadCartridgeRequest,
+    GenerateRawTokensBatchRequest, GenerateRawTokensRequest, InspectBf16ForwardRequest,
+    QwenDeflatedSiblingsRequest, ReloadCartridgeReply, ReloadCartridgeRequest,
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -586,6 +587,11 @@ impl StdioQwenWorkerClient {
         self.executable_ready
     }
 
+    #[must_use]
+    pub const fn measured_hello(&self) -> Option<&portia_core::MeasuredWorkerHello> {
+        self.provenance.measured_hello.as_ref()
+    }
+
     pub fn generate_qwen_deflated_siblings(
         &mut self,
         request: QwenDeflatedSiblingsRequest,
@@ -598,6 +604,13 @@ impl StdioQwenWorkerClient {
         request: GenerateRawTokensRequest,
     ) -> Result<GeneratedRawTokensOutcome> {
         <Self as WorkerTransport>::generate_raw_tokens(self, request)
+    }
+
+    pub fn generate_raw_tokens_batch(
+        &mut self,
+        request: GenerateRawTokensBatchRequest,
+    ) -> Result<GeneratedRawTokensBatchOutcome> {
+        <Self as WorkerTransport>::generate_raw_tokens_batch(self, request)
     }
 
     pub fn inspect_bf16_forward(
@@ -1112,6 +1125,26 @@ impl WorkerTransport for StdioQwenWorkerClient {
             WorkerResponse::GeneratedRawTokens { reply } => Ok(reply),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedRawTokens response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn generate_raw_tokens_batch(
+        &mut self,
+        request: GenerateRawTokensBatchRequest,
+    ) -> Result<GeneratedRawTokensBatchOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::GenerateRawTokensBatch {
+            request: request.clone(),
+        };
+        match self.query_stdio_worker_on_slot(None, &req)? {
+            WorkerResponse::GeneratedRawTokensBatch { reply } => {
+                reply.validate_against(&request)?;
+                Ok(reply)
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedRawTokensBatch response, got {other:?}"
             ))
             .into()),
         }

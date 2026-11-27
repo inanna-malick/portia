@@ -21,10 +21,11 @@ use super::pipes::{
 use super::protocol::{
     CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
-    GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
-    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedDeflatedTurnOutcome,
-    ReplayedSnapshotOutcome, SampledTokenOutcome, SpanBatchMemberOutcome, SplicedKvSlotOutcome,
-    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
+    InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
+    ReplayedDeflatedTurnOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
+    SpanBatchMemberOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest,
+    WorkerResponse, WorkerTransport,
 };
 use crate::error::{Result, RuntimeError, WorkerFatalError, WorkerLaunchError};
 use backon::Retryable;
@@ -48,7 +49,8 @@ use portia_core::relay::protocol::inkling_exo_isa::{
 };
 use portia_core::relay::protocol::{
     DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
-    GenerateRawTokensRequest, InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest,
+    GenerateRawTokensBatchRequest, GenerateRawTokensRequest, InspectBf16ForwardRequest,
+    QwenDeflatedSiblingsRequest,
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -351,6 +353,7 @@ fn infer_cancel_target_for_request(
         | WorkerRequest::ReloadCartridge { .. }
         | WorkerRequest::PageInactiveSlots { .. }
         | WorkerRequest::DropKvSlot { .. }
+        | WorkerRequest::GenerateRawTokensBatch { .. }
         | WorkerRequest::InspectBf16Forward { .. } => None,
         WorkerRequest::DropKvSlotsPrefix { prefix } => {
             let p = prefix.trim();
@@ -2059,6 +2062,26 @@ impl WorkerTransport for HttpInklingWorkerClient {
             WorkerResponse::GeneratedRawTokens { reply } => Ok(reply),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedRawTokens response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn generate_raw_tokens_batch(
+        &mut self,
+        request: GenerateRawTokensBatchRequest,
+    ) -> Result<GeneratedRawTokensBatchOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::GenerateRawTokensBatch {
+            request: request.clone(),
+        };
+        match self.query_http_worker_on_slot(None, &req)? {
+            WorkerResponse::GeneratedRawTokensBatch { reply } => {
+                reply.validate_against(&request)?;
+                Ok(reply)
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedRawTokensBatch response, got {other:?}"
             ))
             .into()),
         }
