@@ -19,7 +19,11 @@ use crate::wsm_cmd::custody_runner::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
-use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
+use half::bf16;
+use portia_compiler::cartridge_compile::category_v2::{
+    CategorySlotObligationSpec, CategoryV2CompileInputSpec,
+};
+use portia_compiler::cartridge_compile::MountTarget;
 use portia_compiler::discovery::sibling_cov::{SiblingObservationSplit, SiblingPairObservation};
 use portia_compiler::ir::lowered_plan::{
     bind_and_verify_activation_sidecar, CircuitDomainSpec, CircuitPlacementKind,
@@ -33,13 +37,17 @@ use portia_compiler::{
     load_exact_safetensor_f64, read_activation_sidecar, resolve_checkpoint_layout,
     write_f64_row_matrices_sidecar, Qwen35CheckpointConfig,
 };
+use portia_core::bpe::QWEN3_IM_START;
 use portia_core::relay::protocol::sibling_deflation::{
     partition_qwen_sibling_tokens, BranchlessBankMuxWireSpec, GenerateRawTokensRequest,
-    LayerHookPoint, QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
-    QwenSiblingTurnSpec, SiblingDivergenceVerdict, SiblingPairVerdictKind,
+    InspectBf16ForwardRequest, LayerHookPoint, QwenDeflatedSiblingsRequest, QwenDeflationArm,
+    QwenInterventionSiteSpec, QwenSiblingTurnSpec, SiblingDivergenceVerdict,
+    SiblingPairVerdictKind,
 };
 use portia_core::relay::QwenStopReason;
-use portia_core::{CartridgeBank, ComputeDtype, LayerIndex, LotlNormalizedWireChunk, PenOwner};
+use portia_core::{
+    CartridgeBank, ComputeDtype, LayerIndex, LotlNormalizedWireChunk, MountPolicy, PenOwner,
+};
 use portia_exo::{HfPlainBpeEncoder, PlainBpeEncoder};
 use portia_nursery::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, grade_continuation_after_cue,
@@ -52,7 +60,9 @@ use portia_nursery::category::{
 };
 use portia_runtime::{
     is_unpatched_base_or_stock_sentinel, StdioQwenWorkerClient, WorkerRequest, WorkerResponse,
+    WorkerTransport,
 };
+use safetensors::tensor::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -133,6 +143,12 @@ pub enum WsmSubcommand {
         out_sidecar_safetensors: PathBuf,
         #[arg(long, default_value_t = 20261126)]
         seed: u64,
+        /// Capture live `bf16` background prefixes into `"background_activations"` and require exact `bf16` zero (`z_neg <= -100.0`).
+        #[arg(long, default_value_t = false)]
+        exact_bf16_zero: bool,
+        /// Number of natural-vocabulary background prefixes (`>= 16` when `--exact-bf16-zero`) to capture at `inspect_layer`.
+        #[arg(long, default_value_t = MIN_LIVE_BF16_SILENCE_PREFIXES)]
+        num_background_prefixes: usize,
     },
     /// Run preflight + untouched external WSM scorer inside a `0700` sealed custody directory (`aggregate-only` output).
     CustodyEval {
@@ -999,6 +1015,12 @@ pub struct WsmHarvestMetadata {
     pub measured_capture_dtype: String,
     #[serde(default)]
     pub supervision_source: String,
+    #[serde(default)]
+    pub exact_bf16_zero: bool,
+    #[serde(default)]
+    pub background_prefixes_captured: usize,
+    #[serde(default)]
+    pub background_activation_rows: usize,
 }
 
 fn parse_dtype(raw: &str) -> Option<ComputeDtype> {
@@ -1072,6 +1094,184 @@ fn rows_l2_distinct(a: &[f64], b: &[f64]) -> bool {
             .sum::<f64>()
             .sqrt()
             > 1e-6
+}
+
+#[inline]
+fn rows_bf16_separable(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut diff_sq = 0.0_f64;
+    let mut norm_a_sq = 0.0_f64;
+    let mut norm_b_sq = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xb = bf16::from_f64(x).to_f64();
+        let yb = bf16::from_f64(y).to_f64();
+        diff_sq += (xb - yb).powi(2);
+        norm_a_sq += xb * xb;
+        norm_b_sq += yb * yb;
+    }
+    let scale = norm_a_sq.sqrt().max(norm_b_sq.sqrt()).max(1.0);
+    diff_sq.sqrt() > 2e-2 * scale
+}
+
+fn build_static_silent_background_prefixes(vocab_rows: u32) -> Vec<Vec<u32>> {
+    let usable = vocab_rows.max(1) as usize;
+    let mut prefixes: Vec<Vec<u32>> = (0..4usize)
+        .map(|p| {
+            (0..4usize)
+                .map(|t| ((p * 7 + t * 3 + 1) % usable) as u32)
+                .collect()
+        })
+        .collect();
+    if vocab_rows > QWEN3_IM_START && !prefixes.is_empty() && !prefixes[0].is_empty() {
+        prefixes[0][0] = QWEN3_IM_START;
+    }
+    prefixes
+}
+
+fn read_bf16_mlp_input_sidecar_rows(
+    sidecar_path: &Path,
+    inspect_layer: usize,
+    expected_cols: usize,
+) -> Result<Option<Vec<Vec<f64>>>> {
+    if !sidecar_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(sidecar_path).with_context(|| {
+        format!(
+            "failed reading harvest bf16 background sidecar {}",
+            sidecar_path.display()
+        )
+    })?;
+    let st = SafeTensors::deserialize(&bytes).map_err(|e| {
+        anyhow::anyhow!(
+            "corrupt harvest bf16 background sidecar {}: {e}",
+            sidecar_path.display()
+        )
+    })?;
+    let tensor_key = format!("mlp_input.{inspect_layer}");
+    let Ok(view) = st.tensor(&tensor_key) else {
+        return Ok(None);
+    };
+    ensure!(
+        view.dtype() == Dtype::BF16 && view.shape().len() == 2 && view.shape()[1] == expected_cols,
+        "harvest bf16 background tensor `{tensor_key}` in {} has unexpected dtype/shape ({:?}, {:?}; expected BF16 [T, {expected_cols}])",
+        sidecar_path.display(),
+        view.dtype(),
+        view.shape()
+    );
+    let n_rows = view.shape()[0];
+    let row_bytes = expected_cols
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("row byte overflow for cols={expected_cols}"))?;
+    ensure!(
+        view.data().len() == n_rows.saturating_mul(row_bytes),
+        "harvest bf16 background tensor `{tensor_key}` byte length mismatch in {}",
+        sidecar_path.display()
+    );
+    let mut rows = Vec::with_capacity(n_rows);
+    for raw_row in view.data().chunks_exact(row_bytes) {
+        let mut row = Vec::with_capacity(expected_cols);
+        for pair in raw_row.chunks_exact(2) {
+            let v = bf16::from_le_bytes([pair[0], pair[1]]).to_f64();
+            ensure!(
+                v.is_finite(),
+                "non-finite bf16 activation in `{tensor_key}` from {}",
+                sidecar_path.display()
+            );
+            row.push(v);
+        }
+        rows.push(row);
+    }
+    Ok(Some(rows))
+}
+
+fn capture_harvest_bf16_background_rows(
+    worker: &mut StdioQwenWorkerClient,
+    ckpt_dir: &Path,
+    inspect_layer: usize,
+    hidden_dim: usize,
+    num_background_prefixes: usize,
+    tmp_dir: &Path,
+) -> Result<(usize, Vec<Vec<f64>>)> {
+    ensure!(
+        num_background_prefixes >= MIN_LIVE_BF16_SILENCE_PREFIXES,
+        "--num-background-prefixes must be >= {} when --exact-bf16-zero is enabled, got {num_background_prefixes}",
+        MIN_LIVE_BF16_SILENCE_PREFIXES
+    );
+    let vocab_rows = worker
+        .provenance
+        .measured_hello
+        .as_ref()
+        .map(|h| h.vocab_size as u32)
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            Qwen35CheckpointConfig::from_checkpoint_dir(ckpt_dir)
+                .ok()
+                .and_then(|c| c.vocab_size)
+                .map(|v| v as u32)
+                .filter(|&v| v > 0)
+        })
+        .unwrap_or(151_936_u32);
+    let mut batches = default_live_bf16_background_prefixes(num_background_prefixes, vocab_rows);
+    batches.extend(build_static_silent_background_prefixes(vocab_rows));
+
+    let lk = LayerIndex::new(inspect_layer);
+    let mut bg_rows = Vec::new();
+    for (idx, batch) in batches.iter().enumerate() {
+        let sc_path = tmp_dir.join(format!("bg_prefix_{idx:04}.safetensors"));
+        let reply = WorkerTransport::inspect_bf16_forward(
+            worker,
+            InspectBf16ForwardRequest {
+                token_ids: batch.clone(),
+                inspect_layers: vec![inspect_layer],
+                bank: CartridgeBank::Base,
+                restore_layer_inputs: BTreeMap::new(),
+                restore_sidecar_path: None,
+                record_sidecar_out: Some(sc_path.clone()),
+                return_layer_inputs_inline: true,
+                top_k_logits: 1,
+            },
+        )
+        .with_context(|| {
+            format!("wsm harvest --exact-bf16-zero inspect_bf16_forward failed on background prefix {idx}")
+        })?;
+
+        let batch_rows = if let Some(rows) =
+            read_bf16_mlp_input_sidecar_rows(&sc_path, inspect_layer, hidden_dim)?
+        {
+            rows
+        } else if let Some(inline_rows) = reply
+            .layers
+            .get(&lk)
+            .filter(|l| !l.layer_inputs_f32.is_empty())
+            .map(|l| &l.layer_inputs_f32)
+        {
+            let mut conv = Vec::with_capacity(inline_rows.len());
+            for (r_idx, r) in inline_rows.iter().enumerate() {
+                ensure!(
+                    r.len() == hidden_dim && r.iter().all(|v| v.is_finite()),
+                    "inline layer_inputs_f32[{r_idx}] dimension/finiteness mismatch on background prefix {idx}: len={} (expected {hidden_dim})",
+                    r.len()
+                );
+                conv.push(r.iter().map(|&v| bf16::from_f32(v).to_f64()).collect());
+            }
+            conv
+        } else {
+            bail!(
+                "worker inspect_bf16_forward on background prefix {idx} emitted neither `mlp_input.{inspect_layer}` sidecar nor inline `layer_inputs_f32`"
+            );
+        };
+        ensure!(
+            batch_rows.len() == batch.len(),
+            "background prefix {idx} captured {} rows, expected {}",
+            batch_rows.len(),
+            batch.len()
+        );
+        bg_rows.extend(batch_rows);
+    }
+    Ok((batches.len(), bg_rows))
 }
 
 fn verify_and_load_world_sidecar(
@@ -1192,11 +1392,47 @@ pub fn run_wsm_harvest_with_worker(
     out_spec_json: &Path,
     out_sidecar_safetensors: &Path,
 ) -> Result<WsmHarvestMetadata> {
+    run_wsm_harvest_with_worker_and_options(
+        worker,
+        model,
+        model_family,
+        roots,
+        lanes,
+        inspect_layer,
+        seed,
+        false,
+        MIN_LIVE_BF16_SILENCE_PREFIXES,
+        out_spec_json,
+        out_sidecar_safetensors,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_wsm_harvest_with_worker_and_options(
+    worker: &mut StdioQwenWorkerClient,
+    model: &str,
+    model_family: Option<&str>,
+    roots: usize,
+    lanes: usize,
+    inspect_layer: usize,
+    seed: u64,
+    exact_bf16_zero: bool,
+    num_background_prefixes: usize,
+    out_spec_json: &Path,
+    out_sidecar_safetensors: &Path,
+) -> Result<WsmHarvestMetadata> {
     ensure!(roots >= 1, "--roots must be >= 1, got {roots}");
     ensure!(
         lanes >= 2,
         "--lanes must be >= 2 to pair same-world PASS vs FAIL continuations, got {lanes}"
     );
+    if exact_bf16_zero {
+        ensure!(
+            num_background_prefixes >= MIN_LIVE_BF16_SILENCE_PREFIXES,
+            "--num-background-prefixes must be >= {} when --exact-bf16-zero is enabled, got {num_background_prefixes}",
+            MIN_LIVE_BF16_SILENCE_PREFIXES
+        );
+    }
 
     let effective_dtype = worker
         .provenance
@@ -1634,7 +1870,13 @@ pub fn run_wsm_harvest_with_worker(
             for mut wp in world_pairs {
                 wp.world_weight = w_inv;
                 let pre_distinct = match (&wp.pre_divergence_pos_row, &wp.pre_divergence_neg_row) {
-                    (Some(a), Some(b)) => rows_l2_distinct(a, b),
+                    (Some(a), Some(b)) => {
+                        if exact_bf16_zero {
+                            rows_bf16_separable(a, b)
+                        } else {
+                            rows_l2_distinct(a, b)
+                        }
+                    }
                     _ => false,
                 };
                 if pre_distinct {
@@ -1857,10 +2099,23 @@ pub fn run_wsm_harvest_with_worker(
         "wsm harvest found no distinct pre-decision (positive, negative) activation pairs across {roots} root(s)"
     );
     let d = norm_vec.len();
+    let (background_prefixes_captured, bg_rows) = if exact_bf16_zero {
+        capture_harvest_bf16_background_rows(
+            worker,
+            ckpt_dir,
+            inspect_layer,
+            d,
+            num_background_prefixes,
+            tmp_sc_dir.path(),
+        )?
+    } else {
+        (0usize, Vec::new())
+    };
     for (label, rows) in [
         ("positive_activations", &pos_rows),
         ("negative_activations", &neg_rows),
         ("prompt_end_activations", &prompt_end_rows),
+        ("background_activations", &bg_rows),
     ] {
         for (idx, row) in rows.iter().enumerate() {
             ensure!(
@@ -1895,6 +2150,9 @@ pub fn run_wsm_harvest_with_worker(
     sidecar_map.insert("negative_activations".to_string(), neg_rows.as_slice());
     if !prompt_end_rows.is_empty() {
         sidecar_map.insert("prompt_end_activations".to_string(), prompt_end_rows.as_slice());
+    }
+    if !bg_rows.is_empty() {
+        sidecar_map.insert("background_activations".to_string(), bg_rows.as_slice());
     }
 
     write_sidecar_atomic(out_sidecar_safetensors, &sidecar_map)?;
@@ -1942,6 +2200,17 @@ pub fn run_wsm_harvest_with_worker(
         "supervision_source".to_string(),
         supervision_source.to_string(),
     );
+    if exact_bf16_zero {
+        domain_meta.insert("exact_bf16_zero".to_string(), "true".to_string());
+        domain_meta.insert(
+            "background_prefixes_captured".to_string(),
+            background_prefixes_captured.to_string(),
+        );
+        domain_meta.insert(
+            "background_activation_rows".to_string(),
+            bg_rows.len().to_string(),
+        );
+    }
 
     let plan = LoweredCircuitPlan {
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
@@ -1990,9 +2259,36 @@ pub fn run_wsm_harvest_with_worker(
         && sibling_pairs
             .iter()
             .all(|p| match (&p.pre_divergence_pos_row, &p.pre_divergence_neg_row) {
-                (Some(a), Some(b)) => rows_l2_distinct(a, b),
+                (Some(a), Some(b)) => {
+                    if exact_bf16_zero {
+                        rows_bf16_separable(a, b)
+                    } else {
+                        rows_l2_distinct(a, b)
+                    }
+                }
                 _ => false,
             });
+
+    let slot_obligations = if exact_bf16_zero {
+        vec![CategorySlotObligationSpec {
+            obligation_id: "category_v2_slot_0".to_string(),
+            layer_idx: inspect_layer,
+            mount: Some(MountTarget::resolved(MountPolicy::PermanentStatic)),
+            stratum: None,
+            pos0_activations: Vec::new(),
+            positive_activations: Vec::new(),
+            negative_activations: Vec::new(),
+            background_activations: Vec::new(),
+            target_readout_vector: readout.clone(),
+            promote_unembed: None,
+            suppress_unembed: None,
+            write_scale: 0.25,
+            require_exact_bf16_zero: Some(true),
+            explicit_native_slot_index: None,
+        }]
+    } else {
+        Vec::new()
+    };
 
     let spec = CategoryV2CompileInputSpec {
         lowered_circuit_plan_v2: Some(plan),
@@ -2011,6 +2307,7 @@ pub fn run_wsm_harvest_with_worker(
         target_readout_vector: readout,
         norm_weight: inline_norm_weight,
         write_scale: 0.25,
+        slot_obligations,
         rmsnorm_convention: Some(topo.rmsnorm_convention),
         ..Default::default()
     };
@@ -2026,6 +2323,9 @@ pub fn run_wsm_harvest_with_worker(
         divergent_pairs_count: sibling_pairs.len(),
         measured_capture_dtype: effective_dtype.as_str().to_string(),
         supervision_source: supervision_source.to_string(),
+        exact_bf16_zero,
+        background_prefixes_captured,
+        background_activation_rows: bg_rows.len(),
     };
 
     let mut spec_doc = serde_json::to_value(&spec)?;
@@ -2063,9 +2363,18 @@ fn run_wsm_harvest_cmd(
     lanes: usize,
     inspect_layer: usize,
     seed: u64,
+    exact_bf16_zero: bool,
+    num_background_prefixes: usize,
     out_spec_json: &Path,
     out_sidecar_safetensors: &Path,
 ) -> Result<()> {
+    if exact_bf16_zero {
+        ensure!(
+            num_background_prefixes >= MIN_LIVE_BF16_SILENCE_PREFIXES,
+            "--num-background-prefixes must be >= {} when --exact-bf16-zero is enabled, got {num_background_prefixes}",
+            MIN_LIVE_BF16_SILENCE_PREFIXES
+        );
+    }
     let launch_opts = WorkerLaunchOptions {
         model_family: model_family.map(|s| s.trim().to_string()),
         ..Default::default()
@@ -2076,7 +2385,7 @@ fn run_wsm_harvest_cmd(
         &launch_opts,
     )
     .with_context(|| format!("failed spawning Qwen worker for wsm harvest on {model:?}"))?;
-    let meta = run_wsm_harvest_with_worker(
+    let meta = run_wsm_harvest_with_worker_and_options(
         &mut worker,
         model,
         model_family,
@@ -2084,6 +2393,8 @@ fn run_wsm_harvest_cmd(
         lanes,
         inspect_layer,
         seed,
+        exact_bf16_zero,
+        num_background_prefixes,
         out_spec_json,
         out_sidecar_safetensors,
     )?;
@@ -2406,6 +2717,8 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             out_spec_json,
             out_sidecar_safetensors,
             seed,
+            exact_bf16_zero,
+            num_background_prefixes,
         } => run_wsm_harvest_cmd(
             &model,
             model_family.as_deref(),
@@ -2413,6 +2726,8 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             lanes,
             inspect_layer,
             seed,
+            exact_bf16_zero,
+            num_background_prefixes,
             &out_spec_json,
             &out_sidecar_safetensors,
         ),
@@ -2718,5 +3033,63 @@ for line in sys.stdin:
         assert_eq!(cue_rep.target_onset_vs_stock.cue_only_correct, 0);
         assert_eq!(cue_rep.lookalike_onset_vs_stock.both_correct, 0);
         assert_eq!(cue_rep.lookalike_onset_vs_stock.cue_only_correct, 0);
+    }
+
+    #[test]
+    fn harvest_exact_bf16_zero_cli_and_separability_guards() {
+        let cli = TestCli::try_parse_from([
+            "test",
+            "harvest",
+            "--inspect-layer",
+            "18",
+            "--exact-bf16-zero",
+            "--out-spec-json",
+            "/tmp/spec.json",
+            "--out-sidecar-safetensors",
+            "/tmp/sc.safetensors",
+        ])
+        .unwrap();
+        let WsmSubcommand::Harvest {
+            exact_bf16_zero,
+            num_background_prefixes,
+            inspect_layer,
+            ..
+        } = cli.sub
+        else {
+            panic!("expected Harvest subcommand");
+        };
+        assert!(exact_bf16_zero);
+        assert_eq!(num_background_prefixes, MIN_LIVE_BF16_SILENCE_PREFIXES);
+        assert_eq!(inspect_layer, 18);
+
+        let too_few = TestCli::try_parse_from([
+            "test",
+            "harvest",
+            "--inspect-layer",
+            "18",
+            "--exact-bf16-zero",
+            "--num-background-prefixes",
+            "4",
+            "--out-spec-json",
+            "/tmp/spec.json",
+            "--out-sidecar-safetensors",
+            "/tmp/sc.safetensors",
+        ])
+        .unwrap();
+        let err = execute_wsm_subcommand(too_few.sub).unwrap_err();
+        assert!(
+            err.to_string().contains("--num-background-prefixes must be >="),
+            "{err}"
+        );
+
+        let base = vec![1.0_f64; 16];
+        let mut jitter = base.clone();
+        jitter[0] += 1e-4;
+        assert!(rows_l2_distinct(&base, &jitter));
+        assert!(!rows_bf16_separable(&base, &jitter));
+
+        let mut real_sep = base.clone();
+        real_sep[0] = -1.0;
+        assert!(rows_bf16_separable(&base, &real_sep));
     }
 }
