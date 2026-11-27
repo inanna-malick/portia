@@ -3,8 +3,8 @@
 
 use super::native_replace::HydratedNativeLayerBlock;
 use super::slot_fit::{
-    compile_one_category_slot, mean_firing_l2, stack_state_matrices, CompiledObligationRecord,
-    NativeSlotDeltaNorm,
+    compile_one_category_slot_with_options, mean_firing_l2, stack_state_matrices,
+    CategorySlotSolverOptions, CompiledObligationRecord, NativeSlotDeltaNorm,
 };
 use super::spec::{write_json_atomic, CategoryV2CompileInputSpec};
 use crate::cartridge_compile::MountTarget;
@@ -73,6 +73,7 @@ pub(super) struct LabelPermutedEvalContext<'a> {
     pub write_scale: f64,
     pub req_exact_zero: bool,
     pub q_protected: Option<&'a OrthonormalSubspace>,
+    pub solver_opts: Option<&'a CategorySlotSolverOptions>,
     pub native_slot_base: Option<NativeSlotDeltaNorm<'a>>,
     pub real_edit_frob: f64,
     pub real_pos_firing_mean: f64,
@@ -102,6 +103,7 @@ pub fn compile_label_permuted_control(
         write_scale,
         req_exact_zero,
         q_protected,
+        solver_opts: None,
         native_slot_base: None,
         real_edit_frob,
         real_pos_firing_mean,
@@ -179,7 +181,9 @@ pub(super) fn compile_label_permuted_control_with_context(
         )?,
         None => perm_pos.clone(),
     };
-    let attempt = compile_one_category_slot(
+    let default_opts = CategorySlotSolverOptions::default();
+    let eff_opts = ctx.solver_opts.unwrap_or(&default_opts);
+    let attempt = compile_one_category_slot_with_options(
         "label_permuted_control",
         0,
         ctx.pos0_mat,
@@ -190,6 +194,7 @@ pub(super) fn compile_label_permuted_control_with_context(
         ctx.write_scale,
         ctx.req_exact_zero,
         ctx.q_protected,
+        eff_opts,
     );
     match attempt {
         Ok((slot, ..)) => {
@@ -418,6 +423,7 @@ pub(super) fn emit_label_permuted_control_bundle(
             write_scale: rec.write_scale,
             req_exact_zero: rec.req_exact_zero,
             q_protected: params.q_protected,
+            solver_opts: Some(&rec.solver_opts),
             native_slot_base,
             real_edit_frob: ob_real_frob,
             real_pos_firing_mean: rec.mean_pos_firing.max(params.real_mean_pos_firing * 1e-6),

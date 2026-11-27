@@ -5,6 +5,7 @@ use super::spec::{
     default_write_scale, CategorySlotObligationSpec, CategoryV2CompileInputSpec,
     HydratedTopLevelGeometry,
 };
+use crate::concolic::label_permuted::TwinFamilyFitGroup;
 use crate::discovery::sibling_cov::{
     extract_strict_pre_divergence_cursors, fit_weighted_sibling_midpoint_covariance,
     SiblingMidpointCovarianceReceipt, SiblingObservationSplit, SiblingPairObservation,
@@ -14,7 +15,10 @@ use crate::error::V2CompilerError;
 use crate::ir::lowered_plan::SidecarRowMatrices;
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
-use crate::phase_mmu::dc_slots::{compile_bf16_zero_slot, compile_strict_dc_slot};
+use crate::phase_mmu::dc_slots::{
+    compile_bf16_zero_slot, compile_bf16_zero_slot_with_options, compile_strict_dc_slot,
+    Bf16ZeroSlotOptions,
+};
 use crate::solvers::conic::carrier::{
     eval_bf16_silu, eval_deployed_bf16_swiglu_column, ExactBf16ZeroConfig,
 };
@@ -144,6 +148,15 @@ pub(super) struct SlotPostBf16Audit {
     pub exact_zero_ok: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct CategorySlotSolverOptions {
+    pub unnormalized_residual_norm: Option<f64>,
+    pub min_positive_gate_margin: Option<f64>,
+    pub q_protected_gate: Option<OrthonormalSubspace>,
+    pub gate_nuisance_cov_rows: Vec<Vec<f64>>,
+    pub gate_gamma_nuisance: f64,
+}
+
 /// Named per-obligation compilation record replacing positional tuple indexing across
 /// native-replacement, widened-manifest, and label-permuted control stages.
 pub(super) struct CompiledObligationRecord {
@@ -158,6 +171,7 @@ pub(super) struct CompiledObligationRecord {
     pub audit: SlotPostBf16Audit,
     pub req_exact_zero: bool,
     pub write_scale: f64,
+    pub solver_opts: CategorySlotSolverOptions,
     pub mean_pos_firing: f64,
 }
 
@@ -296,7 +310,7 @@ pub(super) fn stack_state_matrices(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn compile_one_category_slot(
+pub(super) fn compile_one_category_slot_with_options(
     rule_id: &str,
     slot_offset: usize,
     pos0_mat: Option<&StateMatrix>,
@@ -307,8 +321,17 @@ pub(super) fn compile_one_category_slot(
     write_scale: f64,
     req_exact_zero: bool,
     q_protected: Option<&OrthonormalSubspace>,
+    solver_opts: &CategorySlotSolverOptions,
 ) -> Result<(CompiledSlotBf16, SlotPostBf16Audit), V2CompilerError> {
     let d = fit_mat.hidden_dim();
+    if let Some(unnorm) = solver_opts.unnormalized_residual_norm {
+        if !unnorm.is_finite() || unnorm <= 0.0 {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "compile_one_category_slot(unnormalized_residual_norm)",
+                reason: format!("unnormalized_residual_norm must be finite and > 0.0, got {unnorm}"),
+            });
+        }
+    }
     let mut dir_proj = unit_dir.to_vec();
     if let Some(qp) = q_protected.filter(|q| q.rank() > 0) {
         dir_proj = qp.project_out(&qp.project_out(&dir_proj));
@@ -324,25 +347,53 @@ pub(super) fn compile_one_category_slot(
         Some(p0) => stack_state_matrices("compile_one_category_slot(pos0_union_fit)", p0, fit_mat)?,
         None => fit_mat.clone(),
     };
-    let mean_res_norm = (0..on_mat.nrows())
+    let mean_on_norm = (0..on_mat.nrows())
         .map(|r| l2_norm(on_mat.row(r)))
         .sum::<f64>()
         / (on_mat.nrows().max(1) as f64);
+    let effective_res_norm = solver_opts
+        .unnormalized_residual_norm
+        .unwrap_or(mean_on_norm)
+        .max(1.0);
+    let gate_q_protected = solver_opts.q_protected_gate.as_ref().or(q_protected);
 
     let solve_bf16_diode =
         |on_states: &StateMatrix, off_states: &StateMatrix, z_cfg: ExactBf16ZeroConfig| {
             let mut base_cfg =
                 V2SolverConfig::for_hidden_dim(d, on_states.nrows(), off_states.nrows());
             base_cfg.g_pos_band = base_cfg.g_pos_band.max(1.25);
+            if !solver_opts.gate_nuisance_cov_rows.is_empty()
+                && solver_opts.gate_gamma_nuisance > 0.0
+            {
+                base_cfg.nuisance_cov_rows = solver_opts.gate_nuisance_cov_rows.clone();
+                base_cfg.gamma_nuisance = solver_opts.gate_gamma_nuisance;
+            }
+            if let Some(g_pos_min) = solver_opts.min_positive_gate_margin {
+                return compile_bf16_zero_slot_with_options(
+                    rule_id,
+                    slot_offset,
+                    on_states,
+                    off_states,
+                    effective_res_norm,
+                    &clean_dir,
+                    write_scale,
+                    gate_q_protected,
+                    &base_cfg,
+                    z_cfg,
+                    Bf16ZeroSlotOptions {
+                        min_positive_gate_margin: Some(g_pos_min),
+                    },
+                );
+            }
             match compile_bf16_zero_slot(
                 rule_id,
                 slot_offset,
                 on_states,
                 off_states,
-                mean_res_norm.max(1.0),
+                effective_res_norm,
                 &clean_dir,
                 write_scale,
-                q_protected,
+                gate_q_protected,
                 &base_cfg,
                 z_cfg,
             ) {
@@ -357,10 +408,10 @@ pub(super) fn compile_one_category_slot(
                         slot_offset,
                         on_states,
                         off_states,
-                        mean_res_norm.max(1.0),
+                        effective_res_norm,
                         &clean_dir,
                         write_scale,
-                        q_protected,
+                        gate_q_protected,
                         &wide_cone_cfg,
                         z_cfg,
                     )
@@ -391,8 +442,8 @@ pub(super) fn compile_one_category_slot(
             pos0_mat.unwrap_or(fit_mat),
             fit_mat,
             guard_mat,
-            q_protected,
-            mean_res_norm.max(1.0),
+            gate_q_protected,
+            effective_res_norm,
             &clean_dir,
             4.0,
             write_scale,
@@ -503,6 +554,175 @@ pub(super) fn build_bisimulation_receipt(
         deltanet_controls: Vec::new(),
         reflex_clamps: Vec::new(),
     }
+}
+
+fn build_obligation_solver_options(
+    spec: &CategoryV2CompileInputSpec,
+    ob: &CategorySlotObligationSpec,
+    d: usize,
+    fit_mat: &StateMatrix,
+    ob_fit_pairs: &[SiblingPairObservation],
+    base_q_protected: Option<&OrthonormalSubspace>,
+) -> Result<CategorySlotSolverOptions> {
+    let unnormalized_residual_norm = ob
+        .unnormalized_residual_norm
+        .or(spec.unnormalized_residual_norm);
+    let min_positive_gate_margin = ob
+        .min_positive_gate_margin
+        .or(spec.min_positive_gate_margin);
+    let use_midpoint_deflation = ob
+        .pair_midpoint_gate_deflation
+        .or(spec.pair_midpoint_gate_deflation)
+        .unwrap_or(false);
+
+    if !use_midpoint_deflation {
+        return Ok(CategorySlotSolverOptions {
+            unnormalized_residual_norm,
+            min_positive_gate_margin,
+            q_protected_gate: None,
+            gate_nuisance_cov_rows: Vec::new(),
+            gate_gamma_nuisance: 0.0,
+        });
+    }
+
+    let mut midpoints: Vec<Vec<f64>> = Vec::new();
+    if !ob.paired_lookalike_activations.is_empty() {
+        if ob.paired_lookalike_activations.len() != fit_mat.nrows() {
+            bail!(
+                "obligation `{}` sets `paired_lookalike_activations` len ({}) != `positive_activations` len ({})",
+                ob.obligation_id,
+                ob.paired_lookalike_activations.len(),
+                fit_mat.nrows()
+            );
+        }
+        for (r, lk_row) in ob.paired_lookalike_activations.iter().enumerate() {
+            if lk_row.len() != d {
+                bail!(
+                    "obligation `{}` `paired_lookalike_activations[{r}]` len ({}) != hidden_dim ({d})",
+                    ob.obligation_id,
+                    lk_row.len()
+                );
+            }
+            let pos_row = fit_mat.row(r);
+            midpoints.push(
+                pos_row
+                    .iter()
+                    .zip(lk_row.iter())
+                    .map(|(&a, &b)| 0.5 * (a + b))
+                    .collect(),
+            );
+        }
+    } else if !spec.twin_family_groups.is_empty() {
+        let scoped_groups: Vec<&TwinFamilyFitGroup> = if let Some(ref ob_s) = ob.stratum {
+            let matching: Vec<&TwinFamilyFitGroup> = spec
+                .twin_family_groups
+                .iter()
+                .filter(|g| &g.stratum_key == ob_s)
+                .collect();
+            if matching.len() >= 2 {
+                matching
+            } else {
+                spec.twin_family_groups.iter().collect()
+            }
+        } else {
+            spec.twin_family_groups.iter().collect()
+        };
+        for g in scoped_groups {
+            if g.target_arm_states.hidden_dim() != d || g.lookalike_arm_states.hidden_dim() != d {
+                bail!(
+                    "twin_family_group `{}` hidden_dim mismatch for obligation `{}`",
+                    g.family_id,
+                    ob.obligation_id
+                );
+            }
+            let mu_t = g.target_arm_states.mean_row();
+            let mu_l = g.lookalike_arm_states.mean_row();
+            midpoints.push(
+                mu_t.iter()
+                    .zip(mu_l.iter())
+                    .map(|(&a, &b)| 0.5 * (a + b))
+                    .collect(),
+            );
+        }
+    } else {
+        for sp in ob_fit_pairs {
+            if let (Some(ref rp), Some(ref rn)) =
+                (&sp.pre_divergence_pos_row, &sp.pre_divergence_neg_row)
+            {
+                if rp.len() == d && rn.len() == d {
+                    midpoints.push(
+                        rp.iter()
+                            .zip(rn.iter())
+                            .map(|(&a, &b)| 0.5 * (a + b))
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+
+    if midpoints.is_empty() {
+        bail!(
+            "obligation `{}` sets `pair_midpoint_gate_deflation=true`, but no twin midpoints (`paired_lookalike_activations`, `twin_family_groups`, or `sibling_pairs`) were supplied",
+            ob.obligation_id
+        );
+    }
+
+    let null_rank = ob
+        .pair_midpoint_nullspace_rank
+        .or(spec.pair_midpoint_nullspace_rank)
+        .unwrap_or(1);
+    let q_protected_gate = if null_rank > 0 {
+        let mid_mat = StateMatrix::from_rows("pair_midpoint_uncentered", &midpoints)?;
+        let mid_sub = OrthonormalSubspace::from_row_space_svd(
+            "pair_midpoint_uncentered",
+            &mid_mat,
+            1e-7,
+            null_rank.min((d / 4).max(1)),
+        )?;
+        let mut combined_rows: Vec<Vec<f64>> = Vec::new();
+        if let Some(qp) = base_q_protected {
+            for k in 0..qp.rank() {
+                combined_rows.push(qp.basis_col(k).to_vec());
+            }
+        }
+        for k in 0..mid_sub.rank() {
+            combined_rows.push(mid_sub.basis_col(k).to_vec());
+        }
+        if combined_rows.is_empty() {
+            None
+        } else {
+            let cm = StateMatrix::from_rows("q_prot_gate_merged", &combined_rows)?;
+            Some(OrthonormalSubspace::from_row_space_svd(
+                "q_prot_gate_merged",
+                &cm,
+                1e-7,
+                combined_rows.len().min(d.saturating_sub(2).max(1)),
+            )?)
+        }
+    } else {
+        None
+    };
+
+    let (gate_nuisance_cov_rows, gate_gamma_nuisance) = if midpoints.len() >= 2 {
+        let mid_mat = StateMatrix::from_rows("pair_midpoint_centered", &midpoints)?;
+        let mu = mid_mat.mean_row();
+        let centered: Vec<Vec<f64>> = midpoints
+            .iter()
+            .map(|r| r.iter().zip(mu.iter()).map(|(&v, &m)| v - m).collect())
+            .collect();
+        (centered, 20.0)
+    } else {
+        (Vec::new(), 0.0)
+    };
+
+    Ok(CategorySlotSolverOptions {
+        unnormalized_residual_norm,
+        min_positive_gate_margin,
+        q_protected_gate,
+        gate_nuisance_cov_rows,
+        gate_gamma_nuisance,
+    })
 }
 
 pub(super) fn compile_obligation_records(
@@ -690,7 +910,15 @@ pub(super) fn compile_obligation_records(
         } else {
             default_write_scale()
         };
-        let (slot, audit) = compile_one_category_slot(
+        let solver_opts = build_obligation_solver_options(
+            spec,
+            ob,
+            d,
+            &fit_mat,
+            &ob_fit_pairs,
+            geom.q_protected.as_ref(),
+        )?;
+        let (slot, audit) = compile_one_category_slot_with_options(
             &ob.obligation_id,
             ord,
             pos0_opt_mat.as_ref(),
@@ -701,6 +929,7 @@ pub(super) fn compile_obligation_records(
             write_scale,
             req_exact_zero,
             geom.q_protected.as_ref(),
+            &solver_opts,
         )?;
         if !req_exact_zero || !audit.exact_zero_ok {
             exact_zero_all = false;
@@ -722,9 +951,164 @@ pub(super) fn compile_obligation_records(
             audit,
             req_exact_zero,
             write_scale,
+            solver_opts,
             mean_pos_firing,
         });
     }
 
     Ok((compiled, exact_zero_all))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cartridge_compile::category_v2::compile_category_v2_bundle;
+    use crate::ir::lowered_plan::{
+        CircuitDomainSpec, CircuitPlacementKind, LoweredCircuitPlan, StaticPlacementMode,
+        CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+    };
+
+    #[test]
+    fn unnormalized_residual_norm_and_midpoint_deflated_onesided_margin_rescue_template_shift() {
+        let d = 16;
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Construct W4A fit pairs sharing a large common-mode wrapper offset (+60 along e_0),
+        // while the true causal twin contrast is +20 vs -20 along e_1, and background sits along e_2 = +30.
+        // Unseen W4B guard rows omit the +60 e_0 wrapper offset (`e_0 = 0, e_1 = +20`).
+        let mut pos_rows = Vec::new();
+        let mut lk_rows = Vec::new();
+        for k in 0..6 {
+            let mut p = vec![0.0_f64; d];
+            p[0] = 60.0; // W4A shared template offset
+            p[1] = 20.0; // Causal positive signal
+            p[3 + (k % 4)] = 2.0;
+            let mut l = vec![0.0_f64; d];
+            l[0] = 60.0; // W4A shared template offset (identical in lookalike!)
+            l[1] = -20.0; // Causal lookalike signal
+            l[3 + (k % 4)] = 2.0;
+            pos_rows.push(p);
+            lk_rows.push(l);
+        }
+        // Additional non-Discourse negatives at e_0 = -30, e_2 = +30 (tempts legacy solver to use +e_0!):
+        let mut bg_rows = Vec::new();
+        for k in 0..6 {
+            let mut b = vec![0.0_f64; d];
+            b[0] = -30.0;
+            b[2] = 30.0 + (k as f64);
+            bg_rows.push(b);
+        }
+        // W4B template-shifted positive guard row: e_0 = -15.0 (different renderer wrapper!), e_1 = +20.0:
+        let mut w4b_guard = vec![0.0_f64; d];
+        w4b_guard[0] = -15.0;
+        w4b_guard[1] = 20.0;
+
+        let mut readout = vec![0.0_f64; d];
+        readout[10] = 1.0;
+        let norm_weight = vec![1.0_f64; d];
+
+        let base_plan = LoweredCircuitPlan {
+            schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
+            placement: CircuitPlacementKind::StaticHfSafetensors {
+                static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
+            },
+            topology: None,
+            domain_spec: CircuitDomainSpec::CategoryDiscourse {
+                stratum_filter: None,
+                require_exact_bf16_zero: true,
+            },
+            circuit: None,
+            capture_stages: Vec::new(),
+            sidecar_bindings: Vec::new(),
+        };
+
+        let mk_spec = |unnorm: Option<f64>, g_min: Option<f64>, deflate: bool| {
+            let mut neg_all = lk_rows.clone();
+            neg_all.extend(bg_rows.clone());
+            CategoryV2CompileInputSpec {
+                lowered_circuit_plan_v2: Some(base_plan.clone()),
+                model_family: Some("Qwen/Qwen3-0.6B".to_string()),
+                base_intermediate_size: Some(3072),
+                widened_slots: Some(1),
+                allow_synthetic_fixture_targets: true,
+                norm_weight: norm_weight.clone(),
+                guard_activations: vec![w4b_guard.clone()],
+                slot_obligations: vec![CategorySlotObligationSpec {
+                    obligation_id: "test_ob".to_string(),
+                    layer_idx: 25,
+                    positive_activations: pos_rows.clone(),
+                    negative_activations: neg_all,
+                    paired_lookalike_activations: if deflate {
+                        lk_rows.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    target_readout_vector: readout.clone(),
+                    write_scale: 0.25,
+                    unnormalized_residual_norm: unnorm,
+                    min_positive_gate_margin: g_min,
+                    pair_midpoint_gate_deflation: Some(deflate),
+                    require_exact_bf16_zero: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        };
+
+        // [control]: Legacy pinched band without midpoint deflation latches onto +e_0 and fails W4B guard!
+        let ctrl_in = tmp.path().join("ctrl_in.json");
+        std::fs::write(
+            &ctrl_in,
+            serde_json::to_vec_pretty(&mk_spec(None, None, false)).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            compile_category_v2_bundle(&ctrl_in, true, &tmp.path().join("ctrl_out.json")).is_err(),
+            "legacy pinched gate without midpoint deflation should fail W4B shifted guard"
+        );
+
+        // [witness A vs B]: With one-sided margin >= 35.0 + midpoint deflation, W4B guard passes
+        // AND unnormalized_residual_norm = Some(420.0) scales firing L2 cleanly over default (~63.3)!
+        let wit_default_norm_in = tmp.path().join("wit_def_in.json");
+        std::fs::write(
+            &wit_default_norm_in,
+            serde_json::to_vec_pretty(&mk_spec(None, Some(35.0), true)).unwrap(),
+        )
+        .unwrap();
+        let out_def = compile_category_v2_bundle(
+            &wit_default_norm_in,
+            true,
+            &tmp.path().join("wit_def_out.json"),
+        )
+        .expect("midpoint-deflated one-sided compile succeeds on W4B guard");
+        assert!(out_def.bisimulation_holds && out_def.exact_bf16_zero_verified);
+
+        let wit_420_in = tmp.path().join("wit_420_in.json");
+        std::fs::write(
+            &wit_420_in,
+            serde_json::to_vec_pretty(&mk_spec(Some(420.0), Some(35.0), true)).unwrap(),
+        )
+        .unwrap();
+        let out_420 =
+            compile_category_v2_bundle(&wit_420_in, true, &tmp.path().join("wit_420_out.json"))
+                .expect("unnormalized_residual_norm=420 compile succeeds");
+        assert!(out_420.bisimulation_holds && out_420.exact_bf16_zero_verified);
+
+        let entry_def = &out_def.manifest.permanent_static[&portia_core::LayerIndex::new(25)][0];
+        let entry_420 = &out_420.manifest.permanent_static[&portia_core::LayerIndex::new(25)][0];
+        let ev_def = entry_def.eval_gates_acts_and_delta_h(&w4b_guard).unwrap();
+        let ev_420 = entry_420.eval_gates_acts_and_delta_h(&w4b_guard).unwrap();
+        assert!(
+            ev_420.pre_silu_gates[0] >= 30.0,
+            "expected W4B guard gate >= 30.0, got {}",
+            ev_420.pre_silu_gates[0]
+        );
+        let ratio = ev_420.post_swiglu_acts[0].abs() / ev_def.post_swiglu_acts[0].abs().max(1e-9);
+        assert!(
+            (ratio - (420.0 / 63.3)).abs() < 1.2,
+            "expected ~6.6x residual bus gain scaling, got ratio={ratio:.2} (act_def={}, act_420={})",
+            ev_def.post_swiglu_acts[0],
+            ev_420.post_swiglu_acts[0]
+        );
+    }
 }
