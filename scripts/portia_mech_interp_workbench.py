@@ -2073,6 +2073,11 @@ def main() -> None:
         bx.add_argument("--turn-idx", type=int, default=None, help="Explicit turn index override on fail_node (e.g. 0 for Turn-0 Probe vs Read)")
         bx.add_argument("--pos-mode", default="", help="Explicit target Mode override (Probe|Read|Write|Ask|Result|Abstain)")
         bx.add_argument("--neg-mode", default="", help="Explicit competitor Mode override")
+        bx.add_argument(
+            "--atlas-pt",
+            default="",
+            help="Optional Plato's Key Dark-Space Atlas bundle (.pt/.safetensors) attaching dark_atlas_profile per failure",
+        )
         bx.add_argument("--spot-check-only", action="store_true", help="Run fast CPU context-window & lineage audit only")
         parsed_bx = bx.parse_args(sys.argv[2:])
         if not parsed_bx.eval_json and not (parsed_bx.db and parsed_bx.where):
