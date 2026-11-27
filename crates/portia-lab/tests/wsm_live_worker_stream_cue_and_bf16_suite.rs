@@ -1002,14 +1002,22 @@ fn test_2_wsm_cue_falsifier_rejects_zero_token_immediate_eos_and_counts_unique_r
         String::from_utf8_lossy(&imend_out.stderr),
     );
 
-    let report: CueFalsifierReport = serde_json::from_str(
-        &fs::read_to_string(&imend_out_json).expect("read cue_step0_imend.json"),
-    )
-    .expect("parse CueFalsifierReport");
+    let raw_report = fs::read_to_string(&imend_out_json).expect("read cue_step0_imend.json");
+    let raw_json: serde_json::Value =
+        serde_json::from_str(&raw_report).expect("parse cue_step0_imend JSON");
+    let report: CueFalsifierReport =
+        serde_json::from_str(&raw_report).expect("parse CueFalsifierReport");
+    let skipped_equal = raw_json["skipped_equal_route_twins"]
+        .as_u64()
+        .expect("skipped_equal_route_twins present") as usize;
 
     assert_eq!(
         report.completed_roots, 4,
         "completed_roots must count unique roots (4), not per-side :left/:right observations (8)"
+    );
+    assert_eq!(
+        skipped_equal, 1,
+        "root index 3 (GenreFlipInvariant) is an equal-route invariance twin and must be skipped from target/lookalike 2x2 tables"
     );
     assert!(
         !report.budget_exhausted_inconclusive,
@@ -1021,7 +1029,8 @@ fn test_2_wsm_cue_falsifier_rejects_zero_token_immediate_eos_and_counts_unique_r
         "0-token immediate <|im_end|> after supplied cue must never score valid_onset_pass: {:?}",
         report.target_onset_vs_stock
     );
-    assert_eq!(report.target_onset_vs_stock.both_fail, 4);
+    assert_eq!(report.target_onset_vs_stock.both_fail + skipped_equal, 4);
+    assert_eq!(report.target_onset_vs_stock.both_fail, 3);
     assert_eq!(
         report.lookalike_onset_vs_stock.both_correct
             + report.lookalike_onset_vs_stock.cue_only_correct,
@@ -1029,7 +1038,8 @@ fn test_2_wsm_cue_falsifier_rejects_zero_token_immediate_eos_and_counts_unique_r
         "0-token immediate <|im_end|> on lookalike arm must never score valid_onset_pass: {:?}",
         report.lookalike_onset_vs_stock
     );
-    assert_eq!(report.lookalike_onset_vs_stock.both_fail, 4);
+    assert_eq!(report.lookalike_onset_vs_stock.both_fail + skipped_equal, 4);
+    assert_eq!(report.lookalike_onset_vs_stock.both_fail, 3);
 
     // 2b. Unbounded shift loop hitting `64`-token cap (`LengthCapCensored`) MUST mark
     //     `budget_exhausted_inconclusive = true`.
