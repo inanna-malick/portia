@@ -1,0 +1,468 @@
+use super::*;
+
+impl<
+        P: WireProtocol,
+        Obs: EpisodeObservation<P>,
+        EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>,
+    > IndexedContinuation<PrefillReply> for EpisodePrefillCont<P, Obs, EnvState>
+{
+    type Step = EpisodeStep<P, Obs, EnvState>;
+    type Error = RuntimeError;
+
+    fn resume(mut self, reply: PrefillReply) -> Result<Self::Step, Self::Error> {
+        match self.turn_cont {
+            Some(turn_cont) => {
+                let phase = P::current_phase(&turn_cont.state);
+                let inferred_mode = P::current_qwen_inferred_mode(&turn_cont.state, phase);
+                let text = self.pending_req.chunk.as_str().to_string();
+                let token_ids = reply.token_ids.clone();
+                let captured_layers = reply.captured_layers.clone();
+                let captured_sites = reply.captured_sites.clone();
+                let next_turn_step = turn_cont.resume(reply)?;
+                self.ledger.spans.push(EpisodeWireSpan {
+                    kind: self.span_kind,
+                    pen: self.pending_req.pen,
+                    requested_bank: self.pending_req.requested_bank,
+                    resolved_bank: self.pending_req.resolved_bank,
+                    producer_bank: None,
+                    inferred_mode,
+                    text,
+                    token_ids,
+                    captured_layers,
+                    captured_sites,
+                });
+                lift_turn_step(self.env_state, self.ledger, next_turn_step)
+            }
+            None => {
+                let inferred_mode = match &self.span_kind {
+                    EpisodeSpanKind::ToolObservation { .. } => self
+                        .ledger
+                        .events
+                        .last()
+                        .and_then(|ev| P::mode_as_qwen_mode(ev.observation.mode())),
+                    EpisodeSpanKind::UserPromptSegment { .. }
+                    | EpisodeSpanKind::AssistantRelaySpan { .. }
+                    | EpisodeSpanKind::AssistantCollapsedSpan { .. } => None,
+                };
+                self.ledger.spans.push(EpisodeWireSpan {
+                    kind: self.span_kind,
+                    pen: self.pending_req.pen,
+                    requested_bank: self.pending_req.requested_bank,
+                    resolved_bank: self.pending_req.resolved_bank,
+                    producer_bank: None,
+                    inferred_mode,
+                    text: self.pending_req.chunk.as_str().to_string(),
+                    token_ids: reply.token_ids,
+                    captured_layers: reply.captured_layers,
+                    captured_sites: reply.captured_sites,
+                });
+                open_next_turn_or_complete(self.env_state, self.ledger)
+            }
+        }
+    }
+}
+
+impl<
+        P: WireProtocol,
+        Obs: EpisodeObservation<P>,
+        EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>,
+    > IndexedContinuation<SampleTokenReply> for EpisodeSampleCont<P, Obs, EnvState>
+{
+    type Step = EpisodeStep<P, Obs, EnvState>;
+    type Error = RuntimeError;
+
+    fn resume(self, reply: SampleTokenReply) -> Result<Self::Step, Self::Error> {
+        let next_turn_step = self.turn_cont.resume(reply)?;
+        lift_turn_step(self.env_state, self.ledger, next_turn_step)
+    }
+}
+
+impl<
+        P: WireProtocol,
+        Obs: EpisodeObservation<P>,
+        EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>,
+    > IndexedContinuation<ConsumeTokenReply> for EpisodeConsumeCont<P, Obs, EnvState>
+{
+    type Step = EpisodeStep<P, Obs, EnvState>;
+    type Error = RuntimeError;
+
+    fn resume(mut self, reply: ConsumeTokenReply) -> Result<Self::Step, Self::Error> {
+        let ui_turn_idx = self.ledger.config.base_ui_turn_index + self.ledger.turn_index;
+        if let Some(span) = P::last_recorded_span(&self.turn_cont.state).cloned() {
+            let requested_bank =
+                P::last_requested_consume_bank(&self.turn_cont.state).unwrap_or(span.consumer_bank);
+            let inferred_mode = P::current_qwen_inferred_mode(&self.turn_cont.state, span.phase);
+            self.ledger.spans.push(EpisodeWireSpan {
+                kind: EpisodeSpanKind::AssistantRelaySpan {
+                    turn_index: ui_turn_idx,
+                    span_index: span.step_index,
+                    phase: span.phase,
+                },
+                pen: span.pen,
+                requested_bank,
+                resolved_bank: span.consumer_bank,
+                producer_bank: span.producer_bank,
+                inferred_mode,
+                text: span.text,
+                token_ids: span.token_ids,
+                captured_layers: reply.captured_layers.clone(),
+                captured_sites: reply.captured_sites.clone(),
+            });
+        }
+        let next_turn_step = self.turn_cont.resume(reply)?;
+        lift_turn_step(self.env_state, self.ledger, next_turn_step)
+    }
+}
+
+impl<
+        P: WireProtocol,
+        Obs: EpisodeObservation<P>,
+        EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>,
+    > IndexedContinuation<GenerateSpanReply> for EpisodeSpanCont<P, Obs, EnvState>
+{
+    type Step = EpisodeStep<P, Obs, EnvState>;
+    type Error = RuntimeError;
+
+    fn resume(mut self, reply: GenerateSpanReply) -> Result<Self::Step, Self::Error> {
+        let total_generated: usize = reply
+            .spans
+            .iter()
+            .filter(|s| s.pen != PenOwner::HarnessPen)
+            .map(|s| s.token_ids.len())
+            .sum();
+        if total_generated > self.ledger.config.max_tokens_per_turn {
+            return Err(SessionRunError::TokenBudgetExceeded {
+                tokens_generated: total_generated,
+                token_budget: self.ledger.config.max_tokens_per_turn,
+                phase_at_exhaustion: "GenerateSpan".to_string(),
+                partial_text: reply.raw_payload.clone(),
+            }
+            .into());
+        }
+        self.ledger.turn_tokens_generated = total_generated;
+
+        let ui_turn_idx = self.ledger.config.base_ui_turn_index + self.ledger.turn_index;
+        let selected_channel = reply.channel;
+        let captured_sites = reply.captured_sites.clone();
+        let exo_spec = (&self.turn_cont.spec as &dyn Any)
+            .downcast_ref::<ExoIsaTurnRequestSpec>()
+            .cloned();
+
+        let next_turn_step = self.turn_cont.resume(reply)?;
+        if let TurnCoalgebraStep::Complete(ref completed) = next_turn_step {
+            let has_retained_thinking = completed.spans.iter().any(|s| {
+                matches!(
+                    s.phase,
+                    RelayPhase::ThinkingBody
+                        | RelayPhase::PostModePrefill
+                        | RelayPhase::PlanBody
+                        | RelayPhase::PostThinkingPrefill
+                )
+            });
+            let last_mode_label_idx = completed
+                .spans
+                .iter()
+                .rposition(|s| s.phase == RelayPhase::ModeLabel);
+            let matched_branch = exo_spec
+                .as_ref()
+                .and_then(|s| s.branches.iter().find(|b| b.channel == selected_channel));
+            let branch_plan_bank =
+                matched_branch.and_then(|b| b.plan_gear_shift.as_ref().map(|g| g.plan_bank));
+            let branch_payload_bank = matched_branch.map(|b| b.payload_bank);
+            let orient_req = exo_spec
+                .as_ref()
+                .map_or(CartridgeBank::OrientTrunk, |s| s.orient_bank);
+            let role_req = exo_spec.as_ref().map_or(orient_req, |s| s.role_stance_bank);
+
+            for (idx, span) in completed.spans.iter().enumerate() {
+                let requested_bank = match span.phase {
+                    RelayPhase::TurnOpenPrefill => {
+                        if has_retained_thinking {
+                            role_req
+                        } else {
+                            orient_req
+                        }
+                    }
+                    RelayPhase::ThinkingBody => {
+                        if span.token_ids.last() == Some(&TOK_END_MESSAGE) {
+                            span.consumer_bank
+                        } else {
+                            role_req
+                        }
+                    }
+                    RelayPhase::PostModePrefill => branch_plan_bank.unwrap_or(span.consumer_bank),
+                    RelayPhase::PlanBody => {
+                        if span.token_ids.last() == Some(&TOK_END_MESSAGE) {
+                            span.consumer_bank
+                        } else {
+                            branch_plan_bank.unwrap_or(span.consumer_bank)
+                        }
+                    }
+                    RelayPhase::PostThinkingPrefill | RelayPhase::ModeLabel => orient_req,
+                    RelayPhase::PostPlanPrefill => {
+                        branch_payload_bank.unwrap_or(span.consumer_bank)
+                    }
+                    RelayPhase::PayloadBody => {
+                        if span.consumer_bank == CartridgeBank::Base
+                            && span.token_ids.last() == Some(&TOK_END_MESSAGE)
+                        {
+                            CartridgeBank::Base
+                        } else {
+                            branch_payload_bank.unwrap_or(span.consumer_bank)
+                        }
+                    }
+                    RelayPhase::TurnComplete => CartridgeBank::Base,
+                };
+                let span_sites = if Some(idx) == last_mode_label_idx {
+                    captured_sites.clone()
+                } else {
+                    SiteMap::new()
+                };
+                self.ledger.spans.push(EpisodeWireSpan {
+                    kind: EpisodeSpanKind::AssistantRelaySpan {
+                        turn_index: ui_turn_idx,
+                        span_index: idx,
+                        phase: span.phase,
+                    },
+                    pen: span.pen,
+                    requested_bank,
+                    resolved_bank: span.consumer_bank,
+                    producer_bank: span.producer_bank,
+                    inferred_mode: None,
+                    text: span.text.clone(),
+                    token_ids: span.token_ids.clone(),
+                    captured_layers: LayerMap::new(),
+                    captured_sites: span_sites,
+                });
+            }
+        }
+        lift_turn_step(self.env_state, self.ledger, next_turn_step)
+    }
+}
+
+impl<
+        P: WireProtocol,
+        Obs: EpisodeObservation<P>,
+        EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>,
+    > IndexedContinuation<ReplayFromSnapshotReply> for EpisodeReplayCont<P, Obs, EnvState>
+{
+    type Step = EpisodeStep<P, Obs, EnvState>;
+    type Error = RuntimeError;
+
+    fn resume(self, _reply: ReplayFromSnapshotReply) -> Result<Self::Step, Self::Error> {
+        open_next_turn_or_complete(self.env_state, self.ledger)
+    }
+}
+
+impl<
+        P: WireProtocol,
+        Obs: EpisodeObservation<P>,
+        EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>,
+    > IndexedContinuation<SpliceKvSlotReply> for EpisodeSpliceCont<P, Obs, EnvState>
+{
+    type Step = EpisodeStep<P, Obs, EnvState>;
+    type Error = RuntimeError;
+
+    fn resume(self, _reply: SpliceKvSlotReply) -> Result<Self::Step, Self::Error> {
+        open_next_turn_or_complete(self.env_state, self.ledger)
+    }
+}
+
+impl<
+        P: WireProtocol,
+        Obs: EpisodeObservation<P>,
+        EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>,
+    > IndexedContinuation<ExecActionReply<Obs, EnvState>> for EpisodeExecCont<P, Obs, EnvState>
+{
+    type Step = EpisodeStep<P, Obs, EnvState>;
+    type Error = RuntimeError;
+
+    fn resume(self, reply: ExecActionReply<Obs, EnvState>) -> Result<Self::Step, Self::Error> {
+        let ExecActionReply {
+            mut env_state,
+            observation: obs,
+        } = reply;
+        let mut ledger = self.ledger;
+        let completed = self.completed_turn;
+        let turn_idx = ledger.turn_index;
+        let ui_turn_idx = ledger.config.base_ui_turn_index + turn_idx;
+        let qwen_mode = P::mode_as_qwen_mode(completed.mode);
+
+        if self.ask_widget.is_some() && qwen_mode == Some(Mode::Ask) && !obs.is_ok() {
+            return Err(RuntimeError::action_rejected(
+                obs.error_message()
+                    .unwrap_or("Interactive [MODE: ASK] reply rejected"),
+            ));
+        }
+
+        if qwen_mode == Some(Mode::Write) && obs.write_committed() {
+            ledger.cycles.allow_post_write_verification_reads();
+        }
+        if obs.has_ask_reply() {
+            ledger.cycles.new_input();
+        }
+
+        let yield_after_exec = match self.yield_policy {
+            PostExecYieldPolicy::ClassifyFromEnv => matches!(
+                env_state.classify_completed_turn(&completed, &ledger),
+                TurnStepDisposition::YieldToPrompt
+            ),
+            PostExecYieldPolicy::ForceYield => true,
+            PostExecYieldPolicy::ForceContinue => false,
+        };
+        let is_terminal = yield_after_exec || obs.is_chat_continuation();
+
+        ledger.events.push(SessionEvent {
+            mode: completed.mode,
+            route: completed.route,
+            plan: completed.plan,
+            payload: completed.payload,
+            action: completed.action,
+            observation: obs.clone(),
+            ask_widget: self.ask_widget,
+        });
+
+        if qwen_mode == Some(Mode::Result) && !obs.is_ok() {
+            return Err(RuntimeError::action_rejected(
+                obs.error_message()
+                    .unwrap_or("[MODE: RESULT] verification failed"),
+            ));
+        }
+
+        ledger.turn_index = turn_idx + 1;
+
+        if is_terminal {
+            let receipt = build_coalgebra_receipt(&ledger, &env_state, RunCompletionState::Clean);
+            return Ok(EpisodeStep::Complete {
+                env_state,
+                receipt: Box::new(receipt),
+                spans: ledger.spans,
+            });
+        }
+
+        if let Some(splice_req) = env_state.pending_kv_splice(&obs) {
+            return Ok(EpisodeStep::SpliceKvSlot {
+                req: splice_req,
+                cont: EpisodeSpliceCont { env_state, ledger },
+            });
+        }
+
+        if let Some(replay_req) = env_state.pending_snapshot_replay(&obs) {
+            return Ok(EpisodeStep::ReplayFromSnapshot {
+                req: replay_req,
+                cont: EpisodeReplayCont { env_state, ledger },
+            });
+        }
+
+        let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
+        let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+        let res_bank = ledger.bank_resolution.resolve(raw_req);
+        let req_bank = if res_bank == raw_req {
+            raw_req
+        } else {
+            CartridgeBank::Base
+        };
+        let prefill_req = PrefillDemand {
+            requested_bank: req_bank,
+            resolved_bank: res_bank,
+            pen: PenOwner::HarnessPen,
+            chunk: obs_chunk.into_normalized(),
+            token_batches: Vec::new(),
+            kv_disposition: KvPrefillDisposition::AppendIntraTurnKv,
+        };
+        let span_kind = EpisodeSpanKind::ToolObservation {
+            turn_index: ui_turn_idx,
+            event_id: obs.event_id().to_string(),
+            route: P::route_as_span_route(completed.route),
+        };
+        Ok(EpisodeStep::Prefill {
+            req: prefill_req.clone(),
+            cont: EpisodePrefillCont {
+                env_state,
+                ledger,
+                pending_req: prefill_req,
+                span_kind,
+                turn_cont: None,
+            },
+        })
+    }
+}
+
+impl<
+        P: WireProtocol,
+        Obs: EpisodeObservation<P>,
+        EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>,
+    > IndexedContinuation<SessionInterruptReply> for EpisodeSuspendedAskCont<P, Obs, EnvState>
+{
+    type Step = EpisodeStep<P, Obs, EnvState>;
+    type Error = RuntimeError;
+
+    fn resume(self, reply: SessionInterruptReply) -> Result<Self::Step, Self::Error> {
+        if let Some(qwen_mode) = P::mode_as_qwen_mode(self.completed_turn.mode) {
+            match (qwen_mode, &reply) {
+                (
+                    Mode::Write,
+                    SessionInterruptReply::ApproveWrite | SessionInterruptReply::VetoWrite,
+                )
+                | (Mode::Ask, SessionInterruptReply::YieldTerminalAsk) => {}
+                (Mode::Write, SessionInterruptReply::ReviseWrite { operator_note })
+                    if !operator_note.trim().is_empty() => {}
+                (
+                    Mode::Ask,
+                    SessionInterruptReply::ClarifyAnswer(text)
+                    | SessionInterruptReply::PrematureAskNudge(text),
+                ) if !text.trim().is_empty() => {}
+                (mode, _) => {
+                    return Err(RuntimeError::invalid_transition(format!(
+                        "Invalid or empty reply for {mode:?}"
+                    )));
+                }
+            }
+        } else {
+            match &reply {
+                SessionInterruptReply::ReviseWrite { operator_note }
+                    if operator_note.trim().is_empty() =>
+                {
+                    return Err(RuntimeError::invalid_transition(
+                        "ReviseWrite operator_note must not be empty",
+                    ));
+                }
+                SessionInterruptReply::ClarifyAnswer(text)
+                | SessionInterruptReply::PrematureAskNudge(text)
+                    if text.trim().is_empty() =>
+                {
+                    return Err(RuntimeError::invalid_transition(
+                        "ClarifyAnswer / PrematureAskNudge text must not be empty",
+                    ));
+                }
+                SessionInterruptReply::ApproveWrite
+                | SessionInterruptReply::VetoWrite
+                | SessionInterruptReply::ReviseWrite { .. }
+                | SessionInterruptReply::ClarifyAnswer(_)
+                | SessionInterruptReply::PrematureAskNudge(_)
+                | SessionInterruptReply::YieldTerminalAsk => {}
+            }
+        }
+
+        let yield_policy = if matches!(reply, SessionInterruptReply::YieldTerminalAsk) {
+            PostExecYieldPolicy::ForceYield
+        } else {
+            PostExecYieldPolicy::ForceContinue
+        };
+        Ok(EpisodeStep::ExecAction {
+            req: ExecActionDemand {
+                turn_index: self.turn_index,
+                ui_turn_index: self.ui_turn_index,
+                completed_turn: self.completed_turn.clone(),
+                interrupt_reply: Some(reply),
+            },
+            env_state: self.env_state,
+            cont: EpisodeExecCont::with_yield_policy(
+                self.ledger,
+                self.completed_turn,
+                Some(self.widget),
+                yield_policy,
+            ),
+        })
+    }
+}

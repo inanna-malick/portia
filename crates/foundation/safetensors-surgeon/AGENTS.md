@@ -8,7 +8,7 @@
 
 - **Declarative Patch Plans & Streaming Tensor Edits:**
   - `CheckpointPatchPlan` (`insert_edit` fails closed with `SurgeonError::DuplicateTensorTarget` on duplicate tensor names), `OutputStrategy` (`CopyUnmodifiedShards`, `HardlinkUnmodifiedShards`), `ConfigIntermediateSizeUpdate`, and `ConfigNumExpertsUpdate`.
-  - `TensorEdit` supports dense or projected updates (including low-rank factors), sparse row/column/vector/expert replacements, raw matrix replacement, and zero/deterministic widening. See `tensor::validate` and `tensor::write` for edit-specific shape and dtype constraints.
+  - `TensorEdit` supports dense or projected updates (including low-rank factors), sparse row/column/vector/expert replacements, raw matrix replacement, and zero/deterministic widening. `tensor/validation.rs` checks shapes and dtypes before `tensor/stream.rs` applies bounded writes; `tensor.rs` owns shared scalar conversion.
 - **2D SwiGLU MLP Widening & Native Slot Replacement (`MlpWidenPlan`, `NativeMlpSlotReplacePlan`):**
   - `MlpWidenPlan` (including `MlpWidenPlan::zero_widen_identity` for `+64` / `+128` uniform zero-padded controls), `LayerMlpAppendSpec`, and `MlpWideningScope` (`UniformAllLayers` vs. `TargetLayersOnly`), lowered via `MlpWidenPlan::into_patch_plan()` (`src/plan.rs`).
   - `NativeMlpSlotReplacePlan` and `LayerNativeMlpReplaceSpec` (`tensor_byte_delta == 0` paired `gate_proj`/`up_proj` `ReplaceRows2D` + `down_proj` `ReplaceCols2D`), lowered via `NativeMlpSlotReplacePlan::into_patch_plan()` (`src/plan.rs`).

@@ -6,6 +6,7 @@
 
 ## Module Map (`<= 8` `.rs` Files per Directory)
 
+- `provenance/model_source.rs` owns model identity and source parsing; `attestation.rs` owns compatibility keys and artifact records. Both expose their types through `provenance`.
 - `coords` owns the canonical layer/site map serde. `provenance` owns `WireCartridgeHeader` and `TOTAL_RESERVED_SLOTS`, also exported at the crate root.
 
 - `src/lib.rs` — `Mode` (`Mode::ALL`: `Probe`, `Read`, `Ask`, `Write`, `Result`, `Abstain`), `RouteTag` (`ToDatabase` = `<sql>..</sql>`, `ToInquirer` = `<to_user>..</to_user>`, `Result` = `<result>..</result>`), Qwen3.5 `[MODE:` BPE token IDs, `RouterSlotPair`, `CoreProtocolError`, and crate-root re-exports.

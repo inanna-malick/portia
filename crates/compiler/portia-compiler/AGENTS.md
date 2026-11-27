@@ -9,6 +9,7 @@
 
 ## Module Map (`Define -> Measure -> Solve -> Link -> Verify`)
 
+- `phase_mmu/dc_slots/{one_sided_gate,seven_bank}.rs` separate conic solving from bank assembly. `numerics/checkpoint/io/layer_weights.rs` loads layer weights against the resolved checkpoint layout.
 - `model_identity`, manifest serde/receipt validation, and the shared error types are re-exported from `portia-arch`. Preserve these API paths. `inkling::d1_bundle::{states_io,lock}` likewise re-export the single slab/lock implementation used by runtime.
 
 - `src/ir/` — Declarative circuit DSL:
