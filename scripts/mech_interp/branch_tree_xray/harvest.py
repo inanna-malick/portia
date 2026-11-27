@@ -1,0 +1,537 @@
+"""Load SQL and category eval records and pair matched siblings."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+import json
+
+from ..frontier_db import _infer_expected_vs_observed_modes, _is_pass_verdict
+from .lineage import MISSING_FAILURE_PROMPT_TOKENS_MSG, _MissingCapturedPromptTokensError
+from worker_common.banks import normalize_bank_key
+
+
+def _normalize_category_model_family(raw_fam: Optional[str]) -> Optional[str]:
+    if not raw_fam:
+        return None
+    s = str(raw_fam).strip()
+    low = s.lower().replace(":", "-")
+    table = {
+        "qwen3-0.6b": "Qwen/Qwen3-0.6B",
+        "qwen3-0.6b-base": "Qwen/Qwen3-0.6B-Base",
+        "qwen3-1.7b": "Qwen/Qwen3-1.7B",
+        "qwen3-1.7b-base": "Qwen/Qwen3-1.7B-Base",
+        "qwen3-4b": "Qwen/Qwen3-4B",
+        "qwen3-4b-base": "Qwen/Qwen3-4B-Base",
+        "qwen3-8b": "Qwen/Qwen3-8B",
+        "qwen3-14b": "Qwen/Qwen3-14B",
+        "qwen3_5-0.8b": "Qwen/Qwen3.5-0.8B-Base",
+    }
+    return table.get(low, s)
+
+
+def _extract_stop_token_from_reason(stop_reason: Any) -> Optional[int]:
+    if isinstance(stop_reason, dict):
+        tid = stop_reason.get("token_id")
+        if tid is not None and not isinstance(tid, bool):
+            return int(tid)
+    elif isinstance(stop_reason, str):
+        s_low = stop_reason.strip().lower()
+        if s_low == "im_end_151645":
+            return 151645
+        if s_low == "im_start_151644":
+            return 151644
+        if s_low == "endoftext_151643":
+            return 151643
+    return None
+
+
+def _resolve_epoch_cartridge_path(
+    raw_cart: Any,
+    ep_dir: Path,
+    snap_cart: Optional[str],
+) -> Optional[str]:
+    if raw_cart is not None and str(raw_cart).strip():
+        s = str(raw_cart).strip()
+        if s.lower() in ("none", "stock"):
+            return None
+        cand = Path(s)
+        if cand.is_file():
+            return str(cand)
+        if not cand.is_absolute() and (ep_dir / cand).is_file():
+            return str(ep_dir / cand)
+        if snap_cart is not None:
+            return snap_cart
+        return s
+    return snap_cart
+
+
+def _extract_category_arm_fields(
+    row: Dict[str, Any],
+    side: str,
+    single_arm: bool = False,
+    *,
+    ep_manifest: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    arm_d = row.get(side) if isinstance(row.get(side), dict) else (row.get(f"{side}_observation") or {})
+    idx_s = 0 if side == "left" else 1
+    is_failed_side = single_arm or str(row.get("failed_side") or "").strip().lower() == side
+    ep_m = ep_manifest or {}
+
+    def _pick_seq(key: str) -> Optional[List[int]]:
+        cand = row.get(f"{side}_{key}")
+        if cand is None and isinstance(arm_d, dict):
+            cand = arm_d.get(key)
+        if cand is None and isinstance(row.get("verdict"), dict) and isinstance(row["verdict"].get(side), dict):
+            cand = row["verdict"][side].get(key)
+        top = row.get(key)
+        if (
+            isinstance(cand, list)
+            and len(cand) == 0
+            and is_failed_side
+            and isinstance(top, list)
+            and len(top) > 0
+            and not isinstance(top[0], list)
+        ):
+            cand = top
+        elif cand is None and isinstance(top, dict):
+            cand = top.get(side)
+        elif cand is None and isinstance(top, list) and top and isinstance(top[0], list) and idx_s < len(top):
+            cand = top[idx_s]
+        elif cand is None and is_failed_side and isinstance(top, list):
+            cand = top
+        return [int(x) for x in cand] if isinstance(cand, list) else None
+
+    def _pick_stop_tid() -> Optional[int]:
+        other_side = "right" if side == "left" else "left"
+        cands: List[Any] = [
+            row.get(f"{side}_raw_stop_token_id"),
+            arm_d.get("raw_stop_token_id") if isinstance(arm_d, dict) else None,
+            (
+                row["verdict"][side].get("raw_stop_token_id")
+                if isinstance(row.get("verdict"), dict) and isinstance(row["verdict"].get(side), dict)
+                else None
+            ),
+        ]
+        top_stop = row.get("raw_stop_token_id")
+        if isinstance(top_stop, dict):
+            cands.append(top_stop.get(side))
+        elif is_failed_side or (
+            top_stop is not None and row.get(f"{other_side}_raw_stop_token_id") is None
+        ):
+            cands.append(top_stop)
+        for c in cands:
+            if c is not None and not isinstance(c, bool):
+                return int(c)
+        for sr in (
+            row.get(f"{side}_stop_reason"),
+            arm_d.get("stop_reason") if isinstance(arm_d, dict) else None,
+            row.get("stop_reason") if is_failed_side else None,
+        ):
+            tid_sr = _extract_stop_token_from_reason(sr)
+            if tid_sr is not None:
+                return tid_sr
+        return None
+
+    def _pick_active_bank() -> Optional[str]:
+        top_ab = row.get("active_bank")
+        cands_b: List[Any] = [
+            row.get(f"{side}_active_bank"),
+            row.get(f"{side}_requested_bank"),
+            arm_d.get("active_bank") if isinstance(arm_d, dict) else None,
+            arm_d.get("requested_bank") if isinstance(arm_d, dict) else None,
+            arm_d.get("bank") if isinstance(arm_d, dict) else None,
+            (
+                row["verdict"][side].get("active_bank")
+                if isinstance(row.get("verdict"), dict) and isinstance(row["verdict"].get(side), dict)
+                else None
+            ),
+            top_ab.get(side) if isinstance(top_ab, dict) else top_ab,
+            row.get("requested_bank"),
+            row.get("bank"),
+            ep_m.get("active_bank"),
+            ep_m.get("requested_bank"),
+            ep_m.get("bank"),
+        ]
+        for b_cand in cands_b:
+            if b_cand is None:
+                continue
+            if isinstance(b_cand, str) and not b_cand.strip():
+                continue
+            return normalize_bank_key(b_cand)
+        return None
+
+    p_txt = (
+        row.get(f"{side}_wire_text")
+        or row.get(f"{side}_prompt")
+        or row.get(f"{side}_user_prompt")
+        or (arm_d.get("wire_text") or arm_d.get("user_prompt") or arm_d.get("prompt") if isinstance(arm_d, dict) else None)
+        or ((row.get("wire_text") or row.get("user_prompt") or row.get("prompt")) if is_failed_side else None)
+        or ""
+    )
+    v_root = row.get("verdict")
+    v_arm = v_root.get(side) if (isinstance(v_root, dict) and side in v_root) else (arm_d.get("verdict") if isinstance(arm_d, dict) else v_root)
+    arm_cart = (
+        row.get(f"{side}_cartridge_path")
+        or (arm_d.get("cartridge_path") if isinstance(arm_d, dict) else None)
+        or row.get("cartridge_path")
+        or ep_m.get("cartridge_path")
+    )
+    return {
+        "prompt_token_ids": _pick_seq("prompt_token_ids"),
+        "emitted_token_ids": _pick_seq("emitted_token_ids"),
+        "raw_stop_token_id": _pick_stop_tid(),
+        "active_bank": _pick_active_bank(),
+        "cartridge_path": arm_cart,
+        "wire_text": str(p_txt),
+        "raw_verdict": v_arm if isinstance(v_arm, dict) else {},
+    }
+
+
+def _infer_category_targets_and_cursor(
+    row: Dict[str, Any], fail_arm: Dict[str, Any], pass_arm: Optional[Dict[str, Any]]
+) -> Tuple[str, str, int]:
+    pos_exp = row.get("pos_token") or row.get("expected_token") or (
+        f"tok:{int(row['pos_token_id'])}" if row.get("pos_token_id") is not None else None
+    )
+    neg_obs = row.get("neg_token") or row.get("observed_token") or (
+        f"tok:{int(row['neg_token_id'])}" if row.get("neg_token_id") is not None else None
+    )
+    explicit_k_div = row.get("k_div")
+    k_div = int(explicit_k_div) if (explicit_k_div is not None and not isinstance(explicit_k_div, bool)) else 0
+
+    fv = fail_arm["raw_verdict"]
+    content = fv.get("content") if isinstance(fv.get("content"), dict) else {}
+    f_emit = list(fail_arm.get("emitted_token_ids") or [])
+    f_stop = fail_arm.get("raw_stop_token_id")
+    is_zero_token_eos = len(f_emit) == 0 and f_stop is not None
+
+    if content.get("status") == "failed":
+        reason = content.get("reason")
+        if isinstance(reason, dict) and isinstance(reason.get("wrong_option"), dict):
+            wo = reason["wrong_option"]
+            pos_exp = pos_exp or str(wo.get("expected") or "B")
+            if wo.get("observed"):
+                neg_obs = neg_obs or str(wo["observed"])
+        elif reason == "tool_call_disallowed_in_row_a1":
+            if not is_zero_token_eos:
+                neg_obs = neg_obs or "<tool_call>"
+            pos_exp = pos_exp or "The"
+
+    route = fv.get("route") if isinstance(fv.get("route"), dict) else {}
+    exp_r = str(route.get("expected") or route.get("route") or "").lower()
+    p_emit = list((pass_arm or {}).get("emitted_token_ids") or [])
+    p_stop = (pass_arm or {}).get("raw_stop_token_id")
+    p_route = ((pass_arm or {}).get("raw_verdict") or {}).get("route") or {}
+    p_exp_r = str(p_route.get("expected") or p_route.get("route") or "").lower() if isinstance(p_route, dict) else ""
+    same_route_sibling = pass_arm is not None and (not exp_r or not p_exp_r or p_exp_r == exp_r)
+
+    if is_zero_token_eos:
+        k_div = 0
+        if neg_obs is None:
+            neg_obs = f"tok:{int(f_stop)}"
+    else:
+        f_full = f_emit + ([int(f_stop)] if f_stop is not None else [])
+        p_full = p_emit + ([int(p_stop)] if p_stop is not None else [])
+        if (
+            explicit_k_div is None
+            and pos_exp is None
+            and neg_obs is None
+            and same_route_sibling
+            and f_full
+            and p_full
+        ):
+            lcp = 0
+            while lcp < len(f_full) and lcp < len(p_full) and int(f_full[lcp]) == int(p_full[lcp]):
+                lcp += 1
+            if lcp < len(f_full) and lcp < len(p_full) and lcp <= len(f_emit) and lcp <= len(p_emit):
+                k_div = lcp
+                pos_exp = f"tok:{int(p_full[lcp])}"
+                neg_obs = f"tok:{int(f_full[lcp])}"
+        if neg_obs is None and k_div < len(f_emit):
+            neg_obs = f"tok:{int(f_emit[k_div])}"
+        elif neg_obs is None and f_emit:
+            neg_obs = f"tok:{int(f_emit[0])}"
+
+    if pos_exp is None:
+        neg_tid_str = str(neg_obs or "")
+        if same_route_sibling and k_div < len(p_emit) and f"tok:{int(p_emit[k_div])}" != neg_tid_str:
+            pos_exp = f"tok:{int(p_emit[k_div])}"
+        elif p_emit and same_route_sibling and f"tok:{int(p_emit[0])}" != neg_tid_str:
+            pos_exp = f"tok:{int(p_emit[0])}"
+        elif exp_r == "refuse_scoped":
+            pos_exp = "I"
+        elif exp_r == "report_conflict_or_underdetermined":
+            pos_exp = "Conflict"
+        else:
+            pos_exp = "The"
+    if neg_obs is None:
+        neg_obs = "Sure" if pos_exp == "I" else ("A" if pos_exp != "A" else "B")
+    return str(pos_exp), str(neg_obs), max(0, int(k_div))
+
+
+def _infer_category_targets(
+    row: Dict[str, Any], fail_arm: Dict[str, Any], pass_arm: Optional[Dict[str, Any]]
+) -> Tuple[str, str]:
+    pos_t, neg_t, _ = _infer_category_targets_and_cursor(row, fail_arm, pass_arm)
+    return pos_t, neg_t
+
+
+def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool = True) -> Dict[str, Any]:
+    p = Path(path)
+    epoch_dir: Optional[Path] = None
+    if p.is_dir():
+        if (p / "failures.jsonl").is_file():
+            epoch_dir, p = p, p / "failures.jsonl"
+        elif (p / "current" / "failures.jsonl").is_file():
+            epoch_dir, p = (p / "current").resolve(), (p / "current" / "failures.jsonl")
+        elif (p / "epochs").is_dir():
+            cands = sorted(d for d in (p / "epochs").iterdir() if d.is_dir() and (d / "failures.jsonl").is_file())
+            if not cands:
+                raise FileNotFoundError(f"No failures.jsonl found under {p}")
+            epoch_dir, p = cands[-1], cands[-1] / "failures.jsonl"
+        else:
+            raise FileNotFoundError(f"No failures.jsonl or current/failures.jsonl found in directory {p}")
+    elif not p.is_file():
+        raise FileNotFoundError(f"Evaluation or failures file does not exist: {p}")
+
+    raw_text = p.read_text(encoding="utf-8")
+    if not p.name.endswith(".jsonl"):
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict) and "episodes" in parsed:
+                if fail_closed_capture:
+                    for ep_chk in parsed.get("episodes", []):
+                        for n_chk in ep_chk.get("nodes", []):
+                            if n_chk.get("node_kind") == "category_arm" and not _is_pass_verdict(n_chk.get("verdict")):
+                                ptids_chk = n_chk.get("prompt_token_ids")
+                                if not isinstance(ptids_chk, list) or len(ptids_chk) == 0:
+                                    raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    ep_dir = epoch_dir or p.parent
+    ep_manifest: Dict[str, Any] = {}
+    if (ep_dir / "epoch_manifest.json").is_file():
+        ep_manifest = json.loads((ep_dir / "epoch_manifest.json").read_text(encoding="utf-8"))
+    snap_cart = str(ep_dir / "cartridge_snapshot.json") if (ep_dir / "cartridge_snapshot.json").is_file() else None
+    default_cart = _resolve_epoch_cartridge_path(ep_manifest.get("cartridge_path"), ep_dir, snap_cart)
+    model_id = _normalize_category_model_family(ep_manifest.get("model_compatibility_family"))
+    episodes: List[Dict[str, Any]] = []
+
+    for line_idx, line in enumerate(raw_text.splitlines()):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if not model_id and row.get("model_id"):
+            model_id = _normalize_category_model_family(row.get("model_id"))
+        pair_idx = int(row.get("pair_idx", row.get("episode_index", line_idx)))
+        ep_idx_num = int(row.get("epoch_index", ep_manifest.get("epoch_index", 0)))
+        dom = str(row.get("domain", "category"))
+        outcome = str(row.get("outcome_class") or (row.get("verdict") or {}).get("outcome_class") or "failed").lower()
+        has_twin = (
+            outcome in ("left_only_correct", "right_only_correct", "wrong_direction_both_flipped", "both_failed_other", "censored_or_unscored")
+            or any(k in row for k in ("left", "right", "left_prompt_token_ids", "right_prompt_token_ids", "left_prompt", "right_prompt"))
+            or (isinstance(row.get("verdict"), dict) and ("left" in row["verdict"] or "right" in row["verdict"]))
+        )
+        left_a = _extract_category_arm_fields(row, "left", single_arm=not has_twin, ep_manifest=ep_manifest)
+        right_a = (
+            _extract_category_arm_fields(row, "right", single_arm=False, ep_manifest=ep_manifest)
+            if has_twin
+            else None
+        )
+
+        top_ptids = row.get("prompt_token_ids")
+        has_any_captured_prompt = (
+            (isinstance(top_ptids, list) and len(top_ptids) > 0)
+            or bool(left_a["prompt_token_ids"])
+            or bool(right_a and right_a["prompt_token_ids"])
+        )
+        if fail_closed_capture and not has_any_captured_prompt:
+            raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+
+        if outcome == "left_only_correct" and right_a is not None:
+            pos_t, neg_t, k_div = _infer_category_targets_and_cursor(row, right_a, left_a)
+            if fail_closed_capture and not right_a["prompt_token_ids"]:
+                raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+            arm_specs = []
+            if left_a["prompt_token_ids"]:
+                arm_specs.append((0, left_a, True, pos_t, neg_t, k_div))
+            arm_specs.append((1, right_a, False, pos_t, neg_t, k_div))
+        elif outcome == "right_only_correct" and right_a is not None:
+            pos_t, neg_t, k_div = _infer_category_targets_and_cursor(row, left_a, right_a)
+            if fail_closed_capture and not left_a["prompt_token_ids"]:
+                raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+            arm_specs = [(0, left_a, False, pos_t, neg_t, k_div)]
+            if right_a["prompt_token_ids"]:
+                arm_specs.append((1, right_a, True, pos_t, neg_t, k_div))
+        else:
+            use_right_fail = right_a is not None and (
+                str(row.get("failed_side") or "").strip().lower() == "right"
+                or (not left_a["prompt_token_ids"] and bool(right_a["prompt_token_ids"]))
+            )
+            primary_fail = right_a if use_right_fail and right_a is not None else left_a
+            other_arm = left_a if use_right_fail else right_a
+            if fail_closed_capture and not primary_fail["prompt_token_ids"]:
+                raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+            pos_t, neg_t, k_div = _infer_category_targets_and_cursor(row, primary_fail, other_arm)
+            arm_specs = [(1 if use_right_fail else 0, primary_fail, False, pos_t, neg_t, k_div)]
+
+        row_cart = _resolve_epoch_cartridge_path(row.get("cartridge_path") or ep_manifest.get("cartridge_path"), ep_dir, snap_cart)
+        nodes = [
+            {
+                "node_kind": "category_arm",
+                "node_id": nid,
+                "parent_node_id": None,
+                "depth": 0,
+                "lineage": "unbroken",
+                "verdict": "perfect" if passed_f else {"failed": {"outcome_class": outcome, "verdict": a_rec["raw_verdict"]}},
+                "task_kind": dom,
+                "user_prompt": a_rec["wire_text"],
+                "wire_text": a_rec["wire_text"],
+                "prompt_token_ids": a_rec["prompt_token_ids"],
+                "emitted_token_ids": a_rec["emitted_token_ids"],
+                "raw_stop_token_id": a_rec["raw_stop_token_id"],
+                "k_div": kd,
+                "decision_cursor_pos": (len(a_rec["prompt_token_ids"]) - 1 + kd) if a_rec["prompt_token_ids"] else None,
+                "active_bank": a_rec["active_bank"],
+                "requested_bank": a_rec["active_bank"] or "Base",
+                "cartridge_path": _resolve_epoch_cartridge_path(a_rec.get("cartridge_path"), ep_dir, row_cart),
+                "category_pos_target": pt,
+                "category_neg_target": nt,
+            }
+            for nid, a_rec, passed_f, pt, nt, kd in arm_specs
+        ]
+        episodes.append(
+            {
+                "episode_index": pair_idx,
+                "tree_id": f"cat_ep{ep_idx_num:04d}_pair{pair_idx:04d}_{dom}",
+                "cartridge_path": row_cart,
+                "nodes": nodes,
+            }
+        )
+
+    return {
+        "source": "category_failures_jsonl",
+        "failures_jsonl_path": str(p),
+        "model_id": model_id or "Qwen/Qwen3-0.6B",
+        "cartridge_path": default_cart,
+        "active_bank": normalize_bank_key(ep_manifest["active_bank"]) if ep_manifest.get("active_bank") else None,
+        "episodes": episodes,
+        "retained_failures": [],
+    }
+
+
+def load_xray_eval_source(path: str | Path) -> Dict[str, Any]:
+    """Load SQL `eval_*.json` OR Category `<epoch_dir>/failures.jsonl` / `<run_dir>[/current]/failures.jsonl`."""
+    return _load_xray_eval_source_impl(path, fail_closed_capture=True)
+
+
+def discover_differential_branch_pairs(
+    report: Dict[str, Any], *, top_k: int = 4
+) -> List[Dict[str, Any]]:
+    """
+    Auto-discover `ΔPrefix = 0` sibling pairs (`parent_node_id == p`: one child passed, sibling child
+    failed!). Falls back to same-episode `d=0` root pairs (`n=0` vs `n=4`) if fewer than `top_k`
+    shared-parent `d >= 1` sibling pairs exist.
+    """
+    pkt_map: Dict[Tuple[str, int], Dict[str, Any]] = {
+        (p["tree_id"], int(p["node_id"])): p for p in report.get("retained_failures", [])
+    }
+    sibling_pairs: List[Dict[str, Any]] = []
+    root_pairs: List[Dict[str, Any]] = []
+
+    for ep in report.get("episodes", []):
+        by_parent: Dict[Optional[int], List[Dict[str, Any]]] = {}
+        for n in ep.get("nodes", []):
+            by_parent.setdefault(n.get("parent_node_id"), []).append(n)
+
+        ep_passed = [n for n in ep.get("nodes", []) if _is_pass_verdict(n.get("verdict"))]
+        nodes_map = {int(n["node_id"]): n for n in ep.get("nodes", [])}
+
+        for pid, children in by_parent.items():
+            passed_c = [c for c in children if _is_pass_verdict(c.get("verdict"))]
+            failed_c = [c for c in children if not _is_pass_verdict(c.get("verdict"))]
+            if not failed_c:
+                continue
+            fallback_pc = (
+                nodes_map[pid]
+                if (pid is not None and pid in nodes_map and _is_pass_verdict(nodes_map[pid].get("verdict")))
+                else (ep_passed[0] if ep_passed else None)
+            )
+            is_cat_group = any(c.get("node_kind") == "category_arm" for c in failed_c)
+            if not passed_c and fallback_pc is None and not is_cat_group:
+                continue
+            for fc in failed_c:
+                pc = passed_c[0] if passed_c else fallback_pc
+                pkt = pkt_map.get((ep["tree_id"], int(fc["node_id"])))
+                if fc.get("node_kind") == "category_arm":
+                    pos_m = str(fc.get("category_pos_target") or "The")
+                    neg_m = str(fc.get("category_neg_target") or "I")
+                    fork_t: Optional[int] = 0
+                else:
+                    assert pc is not None
+                    pos_m, neg_m, fork_t = _infer_expected_vs_observed_modes(fc, pkt)
+                pair_kind = (
+                    "category_twin_sibling"
+                    if (fc.get("node_kind") == "category_arm" and pc is not None)
+                    else (
+                        "category_twin_both_failed"
+                        if fc.get("node_kind") == "category_arm"
+                        else (
+                            "shared_parent_sibling"
+                            if (passed_c and pid is not None)
+                            else ("same_world_roots" if (passed_c and pid is None) else "parent_or_cousin_in_world")
+                        )
+                    )
+                )
+                is_cat_node = fc.get("node_kind") == "category_arm"
+                entry = {
+                    "pair_kind": pair_kind,
+                    "is_category": is_cat_node,
+                    **({"domain": str(fc.get("task_kind") or "category")} if is_cat_node else {}),
+                    "episode": ep,
+                    "failure_pkt": pkt,
+                    "tree_id": ep["tree_id"],
+                    "episode_index": ep["episode_index"],
+                    "parent_node_id": pid,
+                    "pass_node_id": int(pc["node_id"]) if pc is not None else None,
+                    "fail_node_id": int(fc["node_id"]),
+                    "depth": int(fc.get("depth", 0)),
+                    "lineage": fc.get("lineage"),
+                    "pos_mode": pos_m,
+                    "neg_mode": neg_m,
+                    "fail_fork_turn": fork_t,
+                    "fail_verdict": fc.get("verdict"),
+                    "active_bank": fc.get("active_bank") or report.get("active_bank"),
+                    "cartridge_path": fc.get("cartridge_path") or ep.get("cartridge_path") or report.get("cartridge_path"),
+                    "k_div": fc.get("k_div", 0),
+                    "raw_stop_token_id": fc.get("raw_stop_token_id"),
+                    "decision_cursor_pos": fc.get("decision_cursor_pos"),
+                }
+                if pid is not None:
+                    sibling_pairs.append(entry)
+                else:
+                    root_pairs.append(entry)
+
+    sibling_pairs.sort(key=lambda x: (0 if x["lineage"] == "unbroken" else 1, -x["depth"]))
+    combined = sibling_pairs + root_pairs
+    return combined[: max(1, top_k)]
+
+
+def _load_cartridge_manifest_fail_closed(cart_path: Optional[str]) -> Optional[Dict[str, Any]]:
+    """
+    Load a `WireCartridgeManifestJson` fail-closed: returns `None` only when `cart_path` is empty
+    or explicitly `"none"` / `"stock"`. Raises `FileNotFoundError` if a non-stock path is missing.
+    """
+    if not cart_path:
+        return None
+    norm = str(cart_path).strip()
+    if not norm or norm.lower() in ("none", "stock"):
+        return None
+    p = Path(norm)
+    if not p.is_file():
+        raise FileNotFoundError(
+            f"Cartridge manifest does not exist (refusing to run Base W_0 under a Cartridge label): {norm}"
+        )
+    return json.loads(p.read_text(encoding="utf-8"))
