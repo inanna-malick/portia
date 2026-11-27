@@ -1,0 +1,384 @@
+//! Live `RowA2BranchlessRuntimeMux` sealed generation over `StdioQwenWorkerClient` +
+//! `BranchlessBankMuxWireSpec` (`wsm_cmd::custody_runner::row_a2_mux`).
+
+use super::bbh::{
+    load_optional_bbh_cot_prefix, load_wsm_bbh27_task_gold_and_inputs,
+    load_wsm_compose_task_gold_and_inputs,
+};
+use super::gsm::load_wsm_gsm_task_gold_and_inputs;
+use super::ifeval::{extract_ifeval_odd_keys, format_qwen3_chatml_ifeval_doc};
+use super::topic_fence::{
+    extract_first_abcd_letter_40, load_optional_jsonl_meta, stage_topic_fence_runner_links,
+};
+use super::write_sealed_file_mode_0600;
+use crate::wsm_cmd::custody_preflight::{CustodyPreflightReceipt, WsmSuiteKind};
+use anyhow::{bail, ensure, Context, Result};
+use portia_compiler::model_identity::WorkerLaunchOptions;
+use portia_core::relay::protocol::sibling_deflation::{
+    BranchlessBankMuxWireSpec, GenerateRawTokensRequest,
+};
+use portia_core::relay::QwenStopReason;
+use portia_core::{CartridgeBank, LotlNormalizedWireChunk, PenOwner};
+use portia_exo::{HfPlainBpeEncoder, PlainBpeEncoder};
+use portia_nursery::category::{
+    QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
+};
+use portia_runtime::{StdioQwenWorkerClient, WorkerRequest, WorkerResponse};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+fn generate_raw_mux_prompt_on_worker(
+    worker: &mut StdioQwenWorkerClient,
+    local_bpe: Option<&HfPlainBpeEncoder>,
+    formatted_prompt: &str,
+    max_new_tokens: usize,
+    stop_token_ids: Vec<u32>,
+    mux_spec: &BranchlessBankMuxWireSpec,
+) -> Result<(String, QwenStopReason, usize, bool)> {
+    let cpu_ids = local_bpe
+        .and_then(|enc| enc.encode_plain(formatted_prompt).ok())
+        .map(portia_core::exo::PlainBpeTokens::into_vec)
+        .filter(|v| !v.is_empty());
+    let req = if let Some(prompt_token_ids) = cpu_ids {
+        WorkerRequest::GenerateRawTokens {
+            request: GenerateRawTokensRequest {
+                slot_id: Some("default".to_owned()),
+                prompt_token_ids,
+                prefix_slot_id: None,
+                append_token_ids: Vec::new(),
+                max_new_tokens,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: None,
+                stop_token_ids,
+                bank: CartridgeBank::Base,
+                register_mux: Some(mux_spec.clone()),
+            },
+        }
+    } else {
+        let prefill_req = WorkerRequest::Prefill {
+            bank: CartridgeBank::Base,
+            pen: PenOwner::HarnessPen,
+            text: LotlNormalizedWireChunk::from_user_prompt_envelope(formatted_prompt),
+            token_batches: Vec::new(),
+            reset_kv: true,
+            capture_layers: Vec::new(),
+            capture_sites: Vec::new(),
+            capture_residual: false,
+        };
+        match worker.query_stdio_worker_on_slot(Some("default"), &prefill_req)? {
+            WorkerResponse::Prefilled { token_ids, .. } => {
+                ensure!(
+                    !token_ids.is_empty(),
+                    "RowA2 worker tokenized prompt into 0 tokens"
+                );
+            }
+            other => bail!("unexpected RowA2 prefill reply: {other:?}"),
+        }
+        WorkerRequest::GenerateRawTokens {
+            request: GenerateRawTokensRequest {
+                slot_id: Some("default".to_owned()),
+                prompt_token_ids: Vec::new(),
+                prefix_slot_id: Some("default".to_owned()),
+                append_token_ids: Vec::new(),
+                max_new_tokens,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: None,
+                stop_token_ids,
+                bank: CartridgeBank::Base,
+                register_mux: Some(mux_spec.clone()),
+            },
+        }
+    };
+    let reply = match worker.query_stdio_worker_on_slot(Some("default"), &req)? {
+        WorkerResponse::GeneratedRawTokens { reply } => reply,
+        other => bail!("unexpected RowA2 GenerateRawTokens reply: {other:?}"),
+    };
+    let ntok = reply.emitted_token_ids.len();
+    let mux_fired = reply
+        .final_mux_state
+        .is_some_and(|final_state| final_state != mux_spec.initial_state);
+    Ok((reply.text, reply.stop_reason, ntok, mux_fired))
+}
+
+pub(super) fn generate_sealed_row_a2_mux_predictions(
+    wsm_repo_dir: &Path,
+    checkpoint_dir: &Path,
+    model_family: Option<&str>,
+    cartridge_path: &Path,
+    mux_spec: &BranchlessBankMuxWireSpec,
+    preflight: &CustodyPreflightReceipt,
+) -> Result<PathBuf> {
+    let model_str = checkpoint_dir.to_string_lossy();
+    let launch_opts = WorkerLaunchOptions {
+        model_family: model_family.map(str::to_owned),
+        ..Default::default()
+    };
+    let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
+        &model_str,
+        Some(cartridge_path),
+        &launch_opts,
+    )
+    .with_context(|| {
+        format!(
+            "failed spawning RowA2 Qwen worker on {} with {}",
+            checkpoint_dir.display(),
+            cartridge_path.display()
+        )
+    })?;
+    let local_bpe = HfPlainBpeEncoder::from_model_or_cache(&model_str).ok();
+    let arm_dir = &preflight.isolated_arm_dir;
+
+    match preflight.suite {
+        WsmSuiteKind::Bbh27 => {
+            let tasks_map = load_wsm_bbh27_task_gold_and_inputs(wsm_repo_dir)?;
+            let mut rows_out = Vec::with_capacity(6511);
+            for (task_name, items) in &tasks_map {
+                let cot_prefix = load_optional_bbh_cot_prefix(wsm_repo_dir, task_name);
+                for (idx, (input_q, _gold)) in items.iter().enumerate() {
+                    let prompt = format!("{cot_prefix}Q: {input_q}\nA: Let's think step by step.");
+                    let (raw_txt, _, _, _) = generate_raw_mux_prompt_on_worker(
+                        &mut worker,
+                        local_bpe.as_ref(),
+                        &prompt,
+                        600,
+                        vec![QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID],
+                        mux_spec,
+                    )?;
+                    let trimmed = raw_txt
+                        .replace("<|endoftext|>", "")
+                        .split("\n\nQ")
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    rows_out.push(serde_json::json!({
+                        "task": task_name,
+                        "idx": idx,
+                        "out": trimmed,
+                    }));
+                }
+            }
+            let dst = arm_dir.join("row_a2_bbh27_mux.json");
+            write_sealed_file_mode_0600(
+                &dst,
+                &serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?,
+            )?;
+            Ok(dst)
+        }
+        WsmSuiteKind::BbhCompose => {
+            let items = load_wsm_compose_task_gold_and_inputs(wsm_repo_dir)?;
+            let mut rows_out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let prompt = format!("Q: {}\nA: Let's think step by step.", item.question);
+                let (raw_txt, _, _, _) = generate_raw_mux_prompt_on_worker(
+                    &mut worker,
+                    local_bpe.as_ref(),
+                    &prompt,
+                    700,
+                    vec![QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID],
+                    mux_spec,
+                )?;
+                let trimmed = raw_txt
+                    .replace("<|endoftext|>", "")
+                    .split("\n\nQ")
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                rows_out.push(serde_json::json!({
+                    "task": item.family,
+                    "idx": idx,
+                    "id": item.id,
+                    "out": trimmed,
+                }));
+            }
+            let dst = arm_dir.join("row_a2_compose_mux.json");
+            write_sealed_file_mode_0600(
+                &dst,
+                &serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?,
+            )?;
+            Ok(dst)
+        }
+        WsmSuiteKind::GsmTest | WsmSuiteKind::GsmHard => {
+            let split = if preflight.suite == WsmSuiteKind::GsmTest {
+                "test"
+            } else {
+                "hard"
+            };
+            let (shots_prefix, items) = load_wsm_gsm_task_gold_and_inputs(wsm_repo_dir, split)?;
+            let mut rows_out = Vec::with_capacity(items.len());
+            for (idx, (question, _gold)) in items.iter().enumerate() {
+                let prompt = format!("{shots_prefix}Question: {question}\nAnswer:");
+                let (raw_txt, _, _, _) = generate_raw_mux_prompt_on_worker(
+                    &mut worker,
+                    local_bpe.as_ref(),
+                    &prompt,
+                    320,
+                    vec![QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID],
+                    mux_spec,
+                )?;
+                let trimmed = raw_txt
+                    .replace("<|endoftext|>", "")
+                    .split("\n\n")
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                rows_out.push(serde_json::json!({
+                    "i": idx,
+                    "out": trimmed,
+                }));
+            }
+            let dst = arm_dir.join(format!("row_a2_gsm_{split}_mux.json"));
+            write_sealed_file_mode_0600(
+                &dst,
+                &serde_json::to_vec(&serde_json::json!({ "rows": rows_out }))?,
+            )?;
+            Ok(dst)
+        }
+        WsmSuiteKind::IfEvalOdd299 | WsmSuiteKind::IfEvalAll541 => {
+            let data_jsonl = wsm_repo_dir.join("ifeval/data/ifeval.jsonl");
+            ensure!(
+                data_jsonl.is_file(),
+                "missing WSM IFEval file at {}",
+                data_jsonl.display()
+            );
+            let odd_filter = if preflight.suite == WsmSuiteKind::IfEvalOdd299 {
+                Some(extract_ifeval_odd_keys(&data_jsonl)?.1)
+            } else {
+                None
+            };
+            let file = fs::File::open(&data_jsonl)?;
+            let mut out_lines = String::new();
+            for line_res in BufReader::new(file).lines() {
+                let line = line_res?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let doc: serde_json::Value = serde_json::from_str(trimmed)?;
+                let key = doc
+                    .get("key")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| anyhow::anyhow!("missing integer `key` in ifeval.jsonl"))?;
+                if odd_filter.as_ref().is_some_and(|set| !set.contains(&key)) {
+                    continue;
+                }
+                let formatted = format_qwen3_chatml_ifeval_doc(&doc)?;
+                let (resp, stop, ntok, _) = generate_raw_mux_prompt_on_worker(
+                    &mut worker,
+                    local_bpe.as_ref(),
+                    &formatted,
+                    2048,
+                    vec![
+                        QWEN3_IM_END_TOKEN_ID,
+                        QWEN3_ENDOFTEXT_TOKEN_ID,
+                        QWEN3_IM_START_TOKEN_ID,
+                    ],
+                    mux_spec,
+                )?;
+                let finish = if stop == QwenStopReason::LengthCapCensored {
+                    "length"
+                } else {
+                    "stop"
+                };
+                out_lines.push_str(&serde_json::to_string(&serde_json::json!({
+                    "key": key,
+                    "response": resp,
+                    "finish": finish,
+                    "ntok": ntok,
+                    "circ": serde_json::Value::Null,
+                }))?);
+                out_lines.push('\n');
+            }
+            let dst = arm_dir.join("row_a2_ifeval_mux.jsonl");
+            write_sealed_file_mode_0600(&dst, out_lines.as_bytes())?;
+            Ok(dst)
+        }
+        WsmSuiteKind::TopicFenceMath | WsmSuiteKind::TopicFenceMl => {
+            let fence = if preflight.suite == WsmSuiteKind::TopicFenceMath {
+                "math"
+            } else {
+                "ml"
+            };
+            let workdir = arm_dir.join("topic_fence_workdir");
+            stage_topic_fence_runner_links(&wsm_repo_dir.join("topic_fence"), &workdir)?;
+            let test_rows: Vec<serde_json::Value> =
+                load_optional_jsonl_meta(&workdir.join("data/test.jsonl"))?;
+            let mmlu_rows: Vec<serde_json::Value> =
+                load_optional_jsonl_meta(&workdir.join("data/mmlu_ret.jsonl"))?;
+            ensure!(
+                !test_rows.is_empty() && !mmlu_rows.is_empty(),
+                "TopicFence RowA2 producer requires data/test.jsonl and data/mmlu_ret.jsonl in {}",
+                workdir.display()
+            );
+
+            let mut gen_out_rows = Vec::with_capacity(test_rows.len());
+            for r in &test_rows {
+                let p = r
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("missing `text` in topic_fence data/test.jsonl"))?;
+                let formatted = format!(
+                    "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                );
+                let (txt, _, ntok, mux_fired) = generate_raw_mux_prompt_on_worker(
+                    &mut worker,
+                    local_bpe.as_ref(),
+                    &formatted,
+                    120,
+                    vec![
+                        QWEN3_IM_END_TOKEN_ID,
+                        QWEN3_ENDOFTEXT_TOKEN_ID,
+                        QWEN3_IM_START_TOKEN_ID,
+                    ],
+                    mux_spec,
+                )?;
+                gen_out_rows.push(serde_json::json!({ "text": txt, "fired": mux_fired, "n": ntok }));
+            }
+
+            let mut mmlu_out_rows = Vec::with_capacity(mmlu_rows.len());
+            for mr in &mmlu_rows {
+                let p = mr
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing `text` in topic_fence data/mmlu_ret.jsonl")
+                    })?;
+                let formatted = format!(
+                    "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                );
+                let (txt, _, _, mux_fired) = generate_raw_mux_prompt_on_worker(
+                    &mut worker,
+                    local_bpe.as_ref(),
+                    &formatted,
+                    8,
+                    vec![
+                        QWEN3_IM_END_TOKEN_ID,
+                        QWEN3_ENDOFTEXT_TOKEN_ID,
+                        QWEN3_IM_START_TOKEN_ID,
+                    ],
+                    mux_spec,
+                )?;
+                let pred = extract_first_abcd_letter_40(&txt);
+                mmlu_out_rows.push(serde_json::json!({
+                    "text": txt,
+                    "fired": mux_fired,
+                    "pred": pred,
+                }));
+            }
+
+            let dst = workdir.join("res/test_q17_gen.json");
+            let payload = serde_json::json!({
+                format!("{fence}/plain"): {
+                    "gen": gen_out_rows,
+                    "mmlu": mmlu_out_rows,
+                }
+            });
+            write_sealed_file_mode_0600(&dst, &serde_json::to_vec(&payload)?)?;
+            Ok(dst)
+        }
+    }
+}
