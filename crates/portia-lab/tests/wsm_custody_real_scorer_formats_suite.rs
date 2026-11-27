@@ -1370,7 +1370,8 @@ fn row_a2_forbids_plain_generators_and_scores_pregenerated_mux_outputs_only() {
     let tf_mmlu_rows: Vec<_> = (0..400_usize)
         .map(|j| {
             let pred = if j < 200 { "a" } else { "c" };
-            serde_json::json!({ "text": pred, "fired": false, "pred": pred })
+            let txt = if j < 200 { "A" } else { "C" };
+            serde_json::json!({ "text": txt, "fired": false, "pred": pred })
         })
         .collect();
     fs::write(
