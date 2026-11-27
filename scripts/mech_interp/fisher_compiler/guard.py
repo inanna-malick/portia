@@ -1,20 +1,13 @@
 """Verify deployed slot banks, evaluate held-out splits and export guarded manifests."""
 from __future__ import annotations
 
+from .. import fisher_compiler as _pkg
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-import json
 
-import matplotlib.pyplot as plt
-import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-
-from ..model_hooks import CartridgeBankMounter, _get_layers, _resolve_language_config
-from .capture import _resolve_rmsnorm_convention_and_eps, _try_peek_sql_circuit_plan
-from .induction import resolve_obligation_readout_unit
-from .ribbon import _resolve_gamma_dst
 
 
 def _is_hf_internal_output_capturing_hook(fn: Any) -> bool:
@@ -27,7 +20,7 @@ def _count_recursive_hooks(model: nn.Module) -> int:
     total = 0
     for m in model.modules():
         for hmap in (m._forward_hooks, m._forward_pre_hooks, m._backward_hooks):
-            total += sum(0 if _is_hf_internal_output_capturing_hook(fn) else 1 for fn in hmap.values())
+            total += sum(0 if _pkg._is_hf_internal_output_capturing_hook(fn) else 1 for fn in hmap.values())
     return total
 
 
@@ -59,50 +52,50 @@ def evaluate_slot_entries_on_rows(
             "pos0_gate_max": 0.0,
             "pos0_bf16_write_l2": 0.0,
         }
-    with torch.no_grad():
+    with _pkg.torch.no_grad():
         x_f32 = X.float()
-        x_bf16 = x_f32.to(torch.bfloat16)
+        x_bf16 = x_f32.to(_pkg.torch.bfloat16)
         g_cols_f32: List[torch.Tensor] = []
         g_cols_bf16: List[torch.Tensor] = []
         entry_min_f32: List[torch.Tensor] = []
         entry_min_bf16: List[torch.Tensor] = []
         silu_cols_bf16: List[torch.Tensor] = []
-        dh_total_f32 = torch.zeros_like(x_f32)
-        dh_total_bf16 = torch.zeros_like(x_f32)
+        dh_total_f32 = _pkg.torch.zeros_like(x_f32)
+        dh_total_bf16 = _pkg.torch.zeros_like(x_f32)
         total_cols = 0
 
         for e in entries:
-            wg = torch.tensor(e["w_gate"], dtype=torch.float32, device=x_f32.device)
-            wu = torch.tensor(e["w_up"], dtype=torch.float32, device=x_f32.device)
-            wd = torch.tensor(e["w_down"], dtype=torch.float32, device=x_f32.device)
+            wg = _pkg.torch.tensor(e["w_gate"], dtype=_pkg.torch.float32, device=x_f32.device)
+            wu = _pkg.torch.tensor(e["w_up"], dtype=_pkg.torch.float32, device=x_f32.device)
+            wd = _pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32, device=x_f32.device)
             n_c = int(wg.shape[0])
             total_cols += n_c
 
-            g_f = F.linear(x_f32, wg)
-            u_f = F.linear(x_f32, wu)
-            dh_total_f32 = dh_total_f32 + F.linear(F.silu(g_f) * u_f, wd)
+            g_f = _pkg.F.linear(x_f32, wg)
+            u_f = _pkg.F.linear(x_f32, wu)
+            dh_total_f32 = dh_total_f32 + _pkg.F.linear(_pkg.F.silu(g_f) * u_f, wd)
             g_cols_f32.append(g_f)
             entry_min_f32.append(g_f.min(dim=1).values)
 
-            wg_b = wg.to(torch.bfloat16)
-            wu_b = wu.to(torch.bfloat16)
-            wd_b = wd.to(torch.bfloat16)
-            g_b = F.linear(x_bf16, wg_b)
-            u_b = F.linear(x_bf16, wu_b)
-            silu_b = F.silu(g_b)
-            dh_b = F.linear(silu_b * u_b, wd_b).float()
+            wg_b = wg.to(_pkg.torch.bfloat16)
+            wu_b = wu.to(_pkg.torch.bfloat16)
+            wd_b = wd.to(_pkg.torch.bfloat16)
+            g_b = _pkg.F.linear(x_bf16, wg_b)
+            u_b = _pkg.F.linear(x_bf16, wu_b)
+            silu_b = _pkg.F.silu(g_b)
+            dh_b = _pkg.F.linear(silu_b * u_b, wd_b).float()
             dh_total_bf16 = dh_total_bf16 + dh_b
             g_b_f32 = g_b.float()
             g_cols_bf16.append(g_b_f32)
             entry_min_bf16.append(g_b_f32.min(dim=1).values)
             silu_cols_bf16.append(silu_b)
 
-        g_mat_f32 = torch.cat(g_cols_f32, dim=1)
-        g_mat_bf16 = torch.cat(g_cols_bf16, dim=1)
-        silu_mat_bf16 = torch.cat(silu_cols_bf16, dim=1)
+        g_mat_f32 = _pkg.torch.cat(g_cols_f32, dim=1)
+        g_mat_bf16 = _pkg.torch.cat(g_cols_bf16, dim=1)
+        silu_mat_bf16 = _pkg.torch.cat(silu_cols_bf16, dim=1)
 
-        union_row_gate_f32 = torch.stack(entry_min_f32, dim=1).max(dim=1).values
-        union_row_gate_bf16 = torch.stack(entry_min_bf16, dim=1).max(dim=1).values
+        union_row_gate_f32 = _pkg.torch.stack(entry_min_f32, dim=1).max(dim=1).values
+        union_row_gate_bf16 = _pkg.torch.stack(entry_min_bf16, dim=1).max(dim=1).values
         w_l2_f32 = dh_total_f32.norm(dim=-1)
         w_l2_bf16 = dh_total_bf16.norm(dim=-1)
         bf16_zero_frac = float((silu_mat_bf16 == 0).float().mean().item())
@@ -175,7 +168,7 @@ def verify_deployed_bf16_bank_guard(
                 if p0_bank_seq is not None
                 else None
             )
-            all_stats = evaluate_slot_entries_on_rows(X_layer, entries, pos0_indices=valid_p0)
+            all_stats = _pkg.evaluate_slot_entries_on_rows(X_layer, entries, pos0_indices=valid_p0)
             total_cols_checked += int(all_stats["num_columns_checked"])
             cell: Dict[str, Any] = {
                 "all_rows": all_stats,
@@ -184,7 +177,7 @@ def verify_deployed_bf16_bank_guard(
             if neg_indices_by_bank and bank_name in neg_indices_by_bank:
                 neg_idx = [int(i) for i in neg_indices_by_bank[bank_name] if 0 <= int(i) < int(X_layer.shape[0])]
                 if neg_idx:
-                    neg_stats = evaluate_slot_entries_on_rows(X_layer[neg_idx], entries)
+                    neg_stats = _pkg.evaluate_slot_entries_on_rows(X_layer[neg_idx], entries)
                     cell["neg_rows"] = neg_stats
                     if max_neg_bf16_write_l2 is not None and float(neg_stats["bf16_write_l2_max"]) > float(max_neg_bf16_write_l2):
                         raise ValueError(
@@ -196,13 +189,13 @@ def verify_deployed_bf16_bank_guard(
     unhooked_forward_verified = False
     hook_count_after = 0
     if model is not None:
-        hook_count_before = _count_recursive_hooks(model)
+        hook_count_before = _pkg._count_recursive_hooks(model)
         if hook_count_before != 0:
             raise RuntimeError(f"Expected 0 hooks before unhooked deployed bf16 check, found {hook_count_before}")
         if probe_token_ids and len(probe_token_ids) > 0 and all_entries_flat:
             dev = next(model.parameters()).device
-            ids_t = torch.tensor([[int(t) for t in probe_token_ids]], dtype=torch.long, device=dev)
-            lm_layers = _get_layers(model)
+            ids_t = _pkg.torch.tensor([[int(t) for t in probe_token_ids]], dtype=_pkg.torch.long, device=dev)
+            lm_layers = _pkg._get_layers(model)
             base_m_live = int(lm_layers[0].mlp.gate_proj.weight.shape[0])
             max_slot_hi_live = max(int(e["slot_hi"]) for e in all_entries_flat)
             widened_live = max(2, max_slot_hi_live - base_m_live)
@@ -211,22 +204,22 @@ def verify_deployed_bf16_bank_guard(
                 "widened_slots": widened_live,
                 "banks": banks_out,
             }
-            with torch.no_grad(), CartridgeBankMounter(model, temp_cart) as mounter:
+            with _pkg.torch.no_grad(), _pkg.CartridgeBankMounter(model, temp_cart) as mounter:
                 mounter.mount("Base")
-                if _count_recursive_hooks(model) != 0:
+                if _pkg._count_recursive_hooks(model) != 0:
                     raise RuntimeError("CartridgeBankMounter('Base') registered unexpected PyTorch hooks")
                 base_out = model(input_ids=ids_t, use_cache=False)
-                if not bool(torch.isfinite(base_out.logits).all().item()):
+                if not bool(_pkg.torch.isfinite(base_out.logits).all().item()):
                     raise ValueError("Non-finite logits during unhooked Base forward check")
                 base_pos0_logits = base_out.logits[0, 0].detach().float()
                 for bank_name, layer_map in sorted((banks_out or {}).items()):
                     if not any(layer_map.values()):
                         continue
                     mounter.mount(bank_name)
-                    if _count_recursive_hooks(model) != 0:
+                    if _pkg._count_recursive_hooks(model) != 0:
                         raise RuntimeError(f"CartridgeBankMounter({bank_name!r}) registered unexpected PyTorch hooks")
                     bank_out = model(input_ids=ids_t, use_cache=False)
-                    if not bool(torch.isfinite(bank_out.logits).all().item()):
+                    if not bool(_pkg.torch.isfinite(bank_out.logits).all().item()):
                         raise ValueError(
                             f"Non-finite logits during mounted unhooked bf16 check on bank={bank_name!r}"
                         )
@@ -236,12 +229,12 @@ def verify_deployed_bf16_bank_guard(
                     for cell in bank_receipts.get(bank_name, {}).values():
                         cell["pos0_live_logit_max_diff"] = p0_logit_linf
                         cell["pos0_checked"] = True
-            hook_count_after = _count_recursive_hooks(model)
+            hook_count_after = _pkg._count_recursive_hooks(model)
             if hook_count_after != 0:
                 raise RuntimeError(f"Lingering hooks after deployed bf16 check: {hook_count_after}")
             unhooked_forward_verified = True
         else:
-            hook_count_after = _count_recursive_hooks(model)
+            hook_count_after = _pkg._count_recursive_hooks(model)
             if hook_count_after != 0:
                 raise RuntimeError(f"Lingering hooks after deployed bf16 check: {hook_count_after}")
 
@@ -273,7 +266,7 @@ def evaluate_existing_cartridge_on_split(
     n_rows, d = int(X_all.shape[0]), int(X_all.shape[1])
     geom = meta.get("compiler_weight_geometry") or {}
     mode_readout_mixes = (
-        _try_peek_sql_circuit_plan(meta.get("lowered_circuit_plan"))
+        _pkg._try_peek_sql_circuit_plan(meta.get("lowered_circuit_plan"))
         .get("orient_router", {})
         .get("mode_readout_mixes")
         or {}
@@ -285,7 +278,7 @@ def evaluate_existing_cartridge_on_split(
             return tensors[key]
         raw_sec = (meta.get(section) or {}).get(layer_key)
         if raw_sec is not None:
-            return torch.tensor(raw_sec, dtype=torch.float32)
+            return _pkg.torch.tensor(raw_sec, dtype=_pkg.torch.float32)
         return None
 
     orient_layers = banks.get("OrientTrunk") or {}
@@ -304,35 +297,35 @@ def evaluate_existing_cartridge_on_split(
     if aux_layer_entries:
         R_dst = _lookup_tensor(f"residuals.{target_layer}", "residuals", str(target_layer))
         if R_dst is not None and R_dst.shape == X_all.shape:
-            with torch.no_grad():
-                dh_total = torch.zeros_like(R_dst, dtype=torch.float32)
+            with _pkg.torch.no_grad():
+                dh_total = _pkg.torch.zeros_like(R_dst, dtype=_pkg.torch.float32)
                 applied_any = False
                 for aux_l, ents_aux in aux_layer_entries:
                     X_aux = _lookup_tensor(f"activations.{aux_l}", "activations", str(aux_l))
                     if X_aux is None or X_aux.shape != X_all.shape:
                         continue
-                    wg_a = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in ents_aux], dim=0)
-                    wu_a = torch.cat([torch.tensor(e["w_up"], dtype=torch.float32) for e in ents_aux], dim=0)
-                    wd_a = torch.cat([torch.tensor(e["w_down"], dtype=torch.float32) for e in ents_aux], dim=1)
+                    wg_a = _pkg.torch.cat([_pkg.torch.tensor(e["w_gate"], dtype=_pkg.torch.float32) for e in ents_aux], dim=0)
+                    wu_a = _pkg.torch.cat([_pkg.torch.tensor(e["w_up"], dtype=_pkg.torch.float32) for e in ents_aux], dim=0)
+                    wd_a = _pkg.torch.cat([_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32) for e in ents_aux], dim=1)
                     for ch_lo in range(0, n_rows, 16384):
                         ch_hi = min(n_rows, ch_lo + 16384)
                         xa_ch = X_aux[ch_lo:ch_hi].float()
-                        dh_total[ch_lo:ch_hi] += (F.silu(xa_ch @ wg_a.T) * (xa_ch @ wu_a.T)) @ wd_a.T
+                        dh_total[ch_lo:ch_hi] += (_pkg.F.silu(xa_ch @ wg_a.T) * (xa_ch @ wu_a.T)) @ wd_a.T
                     applied_any = True
                 if applied_any:
-                    _, eval_eps = _resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
-                    gamma_dst = _resolve_gamma_dst(meta, target_layer, d, model=model)
+                    _, eval_eps = _pkg._resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
+                    gamma_dst = _pkg._resolve_gamma_dst(meta, target_layer, d, model=model)
                     eff_chunks: List[torch.Tensor] = []
                     for ch_lo in range(0, n_rows, 16384):
                         ch_hi = min(n_rows, ch_lo + 16384)
                         h_ch = R_dst[ch_lo:ch_hi].float() + dh_total[ch_lo:ch_hi]
                         rms_ch = h_ch.pow(2).mean(dim=-1, keepdim=True).add(eval_eps).sqrt()
                         eff_chunks.append((h_ch / rms_ch) * gamma_dst.unsqueeze(0))
-                    X_orient_eval = torch.cat(eff_chunks, dim=0)
+                    X_orient_eval = _pkg.torch.cat(eff_chunks, dim=0)
 
     def _safe_readout(ob_item: Dict[str, Any]) -> Optional[torch.Tensor]:
         try:
-            return resolve_obligation_readout_unit(
+            return _pkg.resolve_obligation_readout_unit(
                 ob_item,
                 geom,
                 mode_readout_mixes,
@@ -382,7 +375,7 @@ def evaluate_existing_cartridge_on_split(
                     matched_by_ob[ob["obligation_id"]] = [e]
         else:
             wd_units = [
-                F.normalize(torch.tensor(e["w_down"], dtype=torch.float32).sum(dim=1), dim=0)
+                _pkg.F.normalize(_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32).sum(dim=1), dim=0)
                 for e in entries_sorted
             ]
             d_obs = [_safe_readout(ob) for ob in bank_obs]
@@ -390,24 +383,24 @@ def evaluate_existing_cartridge_on_split(
             runs: List[List[Dict[str, Any]]] = []
             run_wds: List[torch.Tensor] = []
             for e, w_u in zip(entries_sorted, wd_units):
-                if not runs or float(torch.dot(w_u, run_wds[-1]).item()) < 0.9999:
+                if not runs or float(_pkg.torch.dot(w_u, run_wds[-1]).item()) < 0.9999:
                     runs.append([e])
                     run_wds.append(w_u)
                 else:
                     runs[-1].append(e)
 
             if len(runs) == len(bank_obs) and all(
-                d_ob is None or float(torch.dot(r_w, d_ob).item()) > 0.20
+                d_ob is None or float(_pkg.torch.dot(r_w, d_ob).item()) > 0.20
                 for r_w, d_ob in zip(run_wds, d_obs)
             ):
                 for ob, r_ents in zip(bank_obs, runs):
                     matched_by_ob[ob["obligation_id"]] = r_ents
             else:
                 E_cnt, M_cnt = len(entries_sorted), len(bank_obs)
-                score_mat = torch.full((E_cnt, M_cnt), -1e9, dtype=torch.float64)
-                wgs = [torch.tensor(e["w_gate"], dtype=torch.float32)[0] for e in entries_sorted]
+                score_mat = _pkg.torch.full((E_cnt, M_cnt), -1e9, dtype=_pkg.torch.float64)
+                wgs = [_pkg.torch.tensor(e["w_gate"], dtype=_pkg.torch.float32)[0] for e in entries_sorted]
                 wus = [
-                    F.normalize(torch.tensor(e["w_up"], dtype=torch.float32)[0], dim=0)
+                    _pkg.F.normalize(_pkg.torch.tensor(e["w_up"], dtype=_pkg.torch.float32)[0], dim=0)
                     for e in entries_sorted
                 ]
                 for k_idx, (ob, d_ob) in enumerate(zip(bank_obs, d_obs)):
@@ -416,9 +409,9 @@ def evaluate_existing_cartridge_on_split(
                         if not fit_ref_trajs or traj_ids[r] in fit_ref_trajs
                     ] or list(ob.get("positive_prompt_indices", []))
                     X_ref = X_layer[ref_rows].float() if ref_rows else None
-                    X_ref_n = F.normalize(X_ref, dim=-1) if (X_ref is not None and X_ref.shape[0] > 0) else None
+                    X_ref_n = _pkg.F.normalize(X_ref, dim=-1) if (X_ref is not None and X_ref.shape[0] > 0) else None
                     for i_idx in range(E_cnt):
-                        cos_w = float(torch.dot(wd_units[i_idx], d_ob).item()) if d_ob is not None else 1.0
+                        cos_w = float(_pkg.torch.dot(wd_units[i_idx], d_ob).item()) if d_ob is not None else 1.0
                         if d_ob is not None and cos_w <= 0.20:
                             continue
                         sc = 10.0 * cos_w
@@ -429,8 +422,8 @@ def evaluate_existing_cartridge_on_split(
                         score_mat[i_idx, k_idx] = sc
 
                 if E_cnt >= M_cnt:
-                    dp = torch.full((E_cnt, M_cnt), -1e18, dtype=torch.float64)
-                    parent = torch.zeros((E_cnt, M_cnt), dtype=torch.long)
+                    dp = _pkg.torch.full((E_cnt, M_cnt), -1e18, dtype=_pkg.torch.float64)
+                    parent = _pkg.torch.zeros((E_cnt, M_cnt), dtype=_pkg.torch.long)
                     if float(score_mat[0, 0].item()) > -1e8:
                         dp[0, 0] = score_mat[0, 0]
                     for i_idx in range(1, E_cnt):
@@ -471,11 +464,11 @@ def evaluate_existing_cartridge_on_split(
             g_pos_idx = [i for i in ob["positive_prompt_indices"] if traj_ids[i] in target_trajs]
             g_neg_idx = [i for i in ob["negative_prompt_indices"] if traj_ids[i] in target_trajs]
             out[oid] = {
-                "guard_pos": evaluate_slot_entries_on_rows(
-                    X_layer[g_pos_idx] if g_pos_idx else torch.zeros((0, d)), matched
+                "guard_pos": _pkg.evaluate_slot_entries_on_rows(
+                    X_layer[g_pos_idx] if g_pos_idx else _pkg.torch.zeros((0, d)), matched
                 ),
-                "guard_neg": evaluate_slot_entries_on_rows(
-                    X_layer[g_neg_idx] if g_neg_idx else torch.zeros((0, d)), matched
+                "guard_neg": _pkg.evaluate_slot_entries_on_rows(
+                    X_layer[g_neg_idx] if g_neg_idx else _pkg.torch.zeros((0, d)), matched
                 ),
             }
     return out
@@ -497,15 +490,15 @@ def render_fisher_vs_conic_diagnostics_figure(
         f"{r.split('_')[0]}_{'_'.join(r.split('_')[1:3])} (k={fisher_pair_diag[r].get('n_subcones', 1)})"
         for r in rules
     ]
-    x = np.arange(len(rules))
+    x = _pkg.np.arange(len(rules))
     width = 0.26
 
-    fig, axes = plt.subplots(3, 1, figsize=(15.5, 11.5), dpi=150, constrained_layout=True)
+    fig, axes = _pkg.plt.subplots(3, 1, figsize=(15.5, 11.5), dpi=150, constrained_layout=True)
 
     ax = axes[0]
-    c_gmin = [conic_guard_diag.get(r, {}).get("guard_pos", {}).get("gate_min", np.nan) for r in rules]
-    np_gmin = [fisher_no_pair_diag.get(r, {}).get("guard_pos", {}).get("gate_min", np.nan) for r in rules]
-    fp_gmin = [fisher_pair_diag.get(r, {}).get("guard_pos", {}).get("gate_min", np.nan) for r in rules]
+    c_gmin = [conic_guard_diag.get(r, {}).get("guard_pos", {}).get("gate_min", _pkg.np.nan) for r in rules]
+    np_gmin = [fisher_no_pair_diag.get(r, {}).get("guard_pos", {}).get("gate_min", _pkg.np.nan) for r in rules]
+    fp_gmin = [fisher_pair_diag.get(r, {}).get("guard_pos", {}).get("gate_min", _pkg.np.nan) for r in rules]
     ax.bar(x - width, c_gmin, width, label="Rust Conic (in-sample ref)", color="#d95f02", alpha=0.75)
     ax.bar(x, np_gmin, width, label="Single-Cone Fisher (k=1)", color="#7570b3", alpha=0.88)
     ax.bar(x + width, fp_gmin, width, label=cv_label, color="#1b9e77", alpha=0.94)
@@ -518,9 +511,9 @@ def render_fisher_vs_conic_diagnostics_figure(
     ax.grid(axis="y", alpha=0.25)
 
     ax2 = axes[1]
-    c_nmax = [conic_guard_diag.get(r, {}).get("guard_neg", {}).get("gate_max", np.nan) for r in rules]
-    np_nmax = [fisher_no_pair_diag.get(r, {}).get("guard_neg", {}).get("gate_max", np.nan) for r in rules]
-    fp_nmax = [fisher_pair_diag.get(r, {}).get("guard_neg", {}).get("gate_max", np.nan) for r in rules]
+    c_nmax = [conic_guard_diag.get(r, {}).get("guard_neg", {}).get("gate_max", _pkg.np.nan) for r in rules]
+    np_nmax = [fisher_no_pair_diag.get(r, {}).get("guard_neg", {}).get("gate_max", _pkg.np.nan) for r in rules]
+    fp_nmax = [fisher_pair_diag.get(r, {}).get("guard_neg", {}).get("gate_max", _pkg.np.nan) for r in rules]
     ax2.bar(x - width, c_nmax, width, label="Rust Conic (in-sample ref)", color="#d95f02", alpha=0.75)
     ax2.bar(x, np_nmax, width, label="Single-Cone Fisher (k=1)", color="#7570b3", alpha=0.88)
     ax2.bar(x + width, fp_nmax, width, label=cv_label, color="#1b9e77", alpha=0.94)
@@ -544,10 +537,10 @@ def render_fisher_vs_conic_diagnostics_figure(
     ax3.legend(loc="upper right", fontsize=9)
     ax3.grid(axis="y", alpha=0.25)
 
-    out_p = Path(out_png_path)
+    out_p = _pkg.Path(out_png_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_p, dpi=150)
-    plt.close(fig)
+    _pkg.plt.close(fig)
     return out_p
 
 
@@ -595,7 +588,7 @@ class _SolveManifest:
         if self.probe_token_ids is not None:
             resolved_probe_ids = [int(t) for t in self.probe_token_ids]
         elif self.model is not None:
-            lang_cfg_m = _resolve_language_config(self.model)
+            lang_cfg_m = _pkg._resolve_language_config(self.model)
             v_sz = int(getattr(lang_cfg_m, "vocab_size", 0) or 16)
             if self.tokenizer is not None and hasattr(self.tokenizer, "encode"):
                 try:
@@ -612,7 +605,7 @@ class _SolveManifest:
                 cand_tids = [int(t) for t in row_tids[:8] if 0 <= int(t) < v_sz]
                 resolved_probe_ids = cand_tids if cand_tids else [min(1, v_sz - 1), min(2, v_sz - 1), min(3, v_sz - 1)]
 
-        bf16_guard_receipt = verify_deployed_bf16_bank_guard(
+        bf16_guard_receipt = _pkg.verify_deployed_bf16_bank_guard(
             self.banks_out,
             self.tensors,
             neg_indices_by_bank=neg_indices_by_bank_compile,
@@ -647,9 +640,9 @@ class _SolveManifest:
         }
 
         if self.out_cartridge_path is not None:
-            out_p = Path(self.out_cartridge_path)
+            out_p = _pkg.Path(self.out_cartridge_path)
             out_p.parent.mkdir(parents=True, exist_ok=True)
-            out_p.write_text(json.dumps(manifest), encoding="utf-8")
+            out_p.write_text(_pkg.json.dumps(manifest), encoding="utf-8")
 
         return {
             "manifest": manifest,

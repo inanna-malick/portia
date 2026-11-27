@@ -1,6 +1,8 @@
 """Render phase portraits from measured four-track reports."""
 from __future__ import annotations
 
+from .. import latent_scope as _pkg
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -75,9 +77,9 @@ def render_phase_portrait_figures(
         return s
 
     def _clean_annot_grid(grid_obj: Any) -> np.ndarray:
-        arr = np.asarray(grid_obj, dtype=object)
-        out = np.empty_like(arr, dtype=object)
-        for idx, v in np.ndenumerate(arr):
+        arr = _pkg.np.asarray(grid_obj, dtype=object)
+        out = _pkg.np.empty_like(arr, dtype=object)
+        for idx, v in _pkg.np.ndenumerate(arr):
             out[idx] = _clean_plot_token(v)
         return out
 
@@ -112,8 +114,8 @@ def render_phase_portrait_figures(
     )
 
     # Panel A: Standard `seaborn.heatmap(..., annot=top1_annot_grid, fmt="", cmap="RdBu_r")`
-    ldiff_win = np.clip(
-        np.asarray(patchscopes_window_data["logit_diff_grid"], dtype=np.float64),
+    ldiff_win = _pkg.np.clip(
+        _pkg.np.asarray(patchscopes_window_data["logit_diff_grid"], dtype=_pkg.np.float64),
         -12.0,
         12.0,
     )
@@ -178,7 +180,7 @@ def render_phase_portrait_figures(
         "#d62728" if v > 0 else "#1f77b4" if v < 0 else "#adb5bd" for v in bar_vals
     ]
 
-    y_pos = np.arange(len(combined_dla_bars))
+    y_pos = _pkg.np.arange(len(combined_dla_bars))
     bars = axes[1].barh(y_pos, bar_vals, color=bar_colors, alpha=0.88, edgecolor="#343a40", height=0.72)
     axes[1].axvline(0.0, color="#212529", linewidth=1.2)
     axes[1].set_yticks(y_pos)
@@ -229,7 +231,7 @@ def render_phase_portrait_figures(
         1, 3, figsize=(20.0, 7.2), dpi=220, gridspec_kw={"width_ratios": [1.15, 1.25, 0.90]}
     )
 
-    ld_flow = np.clip(np.asarray(flow_grid_data["logit_diff_grid"], dtype=np.float64), -12.0, 12.0)
+    ld_flow = _pkg.np.clip(_pkg.np.asarray(flow_grid_data["logit_diff_grid"], dtype=_pkg.np.float64), -12.0, 12.0)
     annot_flow = _clean_annot_grid(flow_grid_data["top1_token_grid"])
     sns.heatmap(
         ld_flow,
@@ -256,7 +258,7 @@ def render_phase_portrait_figures(
     axes[0].set_ylabel("Decoder Layer ($L00 \\to L23$)")
     axes[0].tick_params(axis="x", rotation=25, labelsize=7.5)
 
-    ld_flinch = np.clip(np.asarray(flinch_grid_data["logit_diff_grid"], dtype=np.float64), -12.0, 12.0)
+    ld_flinch = _pkg.np.clip(_pkg.np.asarray(flinch_grid_data["logit_diff_grid"], dtype=_pkg.np.float64), -12.0, 12.0)
     annot_flinch = _clean_annot_grid(flinch_grid_data["top1_token_grid"])
     sns.heatmap(
         ld_flinch,
@@ -301,7 +303,7 @@ def render_phase_portrait_figures(
         aurocs_06 = [cv_metrics_06b[l].get("cv_deconfounded_auroc", cv_metrics_06b[l]["cv_auroc"]) for l in layers_06]
         axes[2].plot(
             aurocs_06,
-            np.linspace(0, max(layers_08), len(layers_06)),
+            _pkg.np.linspace(0, max(layers_08), len(layers_06)),
             marker="^",
             markersize=4.0,
             linewidth=1.8,
@@ -340,7 +342,7 @@ def render_phase_portrait_figures(
     ax_p = axes[0]
     if flow_trajectories:
         kt_f = flow_trajectories[0]
-        pts_f = np.array(kt_f.pca_coords_2d, dtype=np.float64)
+        pts_f = _pkg.np.array(kt_f.pca_coords_2d, dtype=_pkg.np.float64)
         xs_f, ys_f = pts_f[:, 0], pts_f[:, 1]
         ax_p.plot(
             xs_f,
@@ -372,7 +374,7 @@ def render_phase_portrait_figures(
 
     if flinch_trajectories:
         kt_fl = flinch_trajectories[0]
-        pts_fl = np.array(kt_fl.pca_coords_2d, dtype=np.float64)
+        pts_fl = _pkg.np.array(kt_fl.pca_coords_2d, dtype=_pkg.np.float64)
         xs_fl, ys_fl = pts_fl[:, 0], pts_fl[:, 1]
         ax_p.plot(
             xs_fl,
@@ -417,7 +419,7 @@ def render_phase_portrait_figures(
 
     # Panel B: Clean Rollout `sklearn` cosine_similarity Recurrence Heatmap
     rep_flow = flow_trajectories[0]
-    rec_flow = np.asarray(rep_flow.recurrence_matrix, dtype=np.float64)
+    rec_flow = _pkg.np.asarray(rep_flow.recurrence_matrix, dtype=_pkg.np.float64)
     sns.heatmap(
         rec_flow,
         ax=axes[1],
@@ -440,7 +442,7 @@ def render_phase_portrait_figures(
 
     # Panel C: Looping Rollout `sklearn` cosine_similarity Recurrence Heatmap
     rep_flinch = flinch_trajectories[0] if flinch_trajectories else flow_trajectories[0]
-    rec_flinch = np.asarray(rep_flinch.recurrence_matrix, dtype=np.float64)
+    rec_flinch = _pkg.np.asarray(rep_flinch.recurrence_matrix, dtype=_pkg.np.float64)
     sns.heatmap(
         rec_flinch,
         ax=axes[2],
@@ -497,7 +499,7 @@ def render_phase_portrait_figures(
             for c in top25
         ]
 
-        y_pos = np.arange(len(top25))
+        y_pos = _pkg.np.arange(len(top25))
         bars = ax.barh(y_pos, scores, color=colors, alpha=0.88, edgecolor="#343a40", height=0.72)
         ax.set_yticks(y_pos)
         ax.set_yticklabels(labels, fontsize=8.2, family="monospace")

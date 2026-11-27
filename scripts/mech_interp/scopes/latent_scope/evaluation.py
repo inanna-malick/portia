@@ -1,13 +1,14 @@
 """Batched rollouts, held-out subspace evaluation and markdown reports."""
 from __future__ import annotations
 
+from .. import latent_scope as _pkg
+
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from sklearn.metrics import roc_auc_score
 import numpy as np
 import torch
 
-from ..subspace import Subspace, fit_contrastive_subspace, principal_angles_cos
+from ..subspace import Subspace
 from .records import (
     MicroAttributionReport,
     ReasoningStep,
@@ -106,10 +107,10 @@ class _RolloutEvaluation:
         n_u = len(unique_probs)
         k_folds = max(2, min(n_folds, n_u))
         prob_to_fold = {pid: (idx % k_folds) for idx, pid in enumerate(unique_probs)}
-        fold_ids = np.array([prob_to_fold[pid] for pid in pair_problem_ids], dtype=np.int64)
+        fold_ids = _pkg.np.array([prob_to_fold[pid] for pid in pair_problem_ids], dtype=_pkg.np.int64)
 
         results_by_layer: Dict[int, Dict[str, float]] = {}
-        rng = np.random.default_rng(42)
+        rng = _pkg.np.random.default_rng(42)
 
         # Pre-compute the causal decision direction `w_causal = w_u_eff[Wait] - w_u_eff[</think>]`
         w_causal = (
@@ -118,13 +119,13 @@ class _RolloutEvaluation:
             .float()
             .cpu()
             .numpy()
-            .astype(np.float64)
+            .astype(_pkg.np.float64)
         )
-        w_causal = w_causal / (np.linalg.norm(w_causal) + 1e-12)
+        w_causal = w_causal / (_pkg.np.linalg.norm(w_causal) + 1e-12)
 
         for l_idx in range(self.n_layers):
-            X_pos_raw = np.asarray(flinch_states_by_layer[l_idx], dtype=np.float64)
-            X_neg_raw = np.asarray(flow_states_by_layer[l_idx], dtype=np.float64)
+            X_pos_raw = _pkg.np.asarray(flinch_states_by_layer[l_idx], dtype=_pkg.np.float64)
+            X_neg_raw = _pkg.np.asarray(flow_states_by_layer[l_idx], dtype=_pkg.np.float64)
 
             fold_aurocs: List[float] = []
             fold_deconf_aurocs: List[float] = []
@@ -139,10 +140,10 @@ class _RolloutEvaluation:
             for f in range(k_folds):
                 test_mask = fold_ids == f
                 train_mask = ~test_mask
-                if np.sum(train_mask) < 2 or np.sum(test_mask) < 1:
+                if _pkg.np.sum(train_mask) < 2 or _pkg.np.sum(test_mask) < 1:
                     continue
 
-                sub = fit_contrastive_subspace(
+                sub = _pkg.fit_contrastive_subspace(
                     X_pos=X_pos_raw[train_mask],
                     X_neg=X_neg_raw[train_mask],
                     layer=l_idx,
@@ -153,9 +154,9 @@ class _RolloutEvaluation:
                 eval_res = sub.evaluate(X_pos_raw[test_mask], X_neg_raw[test_mask])
                 scores_p = sub.discriminant_scores(X_pos_raw[test_mask])[:, 0]
                 scores_n = sub.discriminant_scores(X_neg_raw[test_mask])[:, 0]
-                y_true = np.concatenate([np.ones_like(scores_p), np.zeros_like(scores_n)])
-                y_score = np.concatenate([scores_p, scores_n])
-                sk_auroc = float(roc_auc_score(y_true, y_score))
+                y_true = _pkg.np.concatenate([_pkg.np.ones_like(scores_p), _pkg.np.zeros_like(scores_n)])
+                y_score = _pkg.np.concatenate([scores_p, scores_n])
+                sk_auroc = float(_pkg.roc_auc_score(y_true, y_score))
 
                 # Causal Readout & Early-Lexical/Position Deconfounded Separability:
                 # An unconstrained probe on residual stream `h_l` can trivially achieve 1.0 at L00..L08
@@ -165,9 +166,9 @@ class _RolloutEvaluation:
                 # and measure alignment with the causal decision readout subspace.
                 shallow_dirs: List[np.ndarray] = []
                 for s_l in range(min(l_idx + 1, 4)):
-                    sub_s = fit_contrastive_subspace(
-                        X_pos=np.asarray(flinch_states_by_layer[s_l], dtype=np.float64)[train_mask],
-                        X_neg=np.asarray(flow_states_by_layer[s_l], dtype=np.float64)[train_mask],
+                    sub_s = _pkg.fit_contrastive_subspace(
+                        X_pos=_pkg.np.asarray(flinch_states_by_layer[s_l], dtype=_pkg.np.float64)[train_mask],
+                        X_neg=_pkg.np.asarray(flow_states_by_layer[s_l], dtype=_pkg.np.float64)[train_mask],
                         layer=s_l,
                         name=f"Shallow_L{s_l}_f{f}",
                         rank=2,
@@ -176,38 +177,38 @@ class _RolloutEvaluation:
                     shallow_dirs.append(sub_s.basis)  # (d_model, 2)
 
                 if pos_token_indices is not None and neg_token_indices is not None:
-                    t_p = np.asarray(pos_token_indices, dtype=np.float64)
-                    t_n = np.asarray(neg_token_indices, dtype=np.float64)
-                    Z_tr = np.concatenate(
+                    t_p = _pkg.np.asarray(pos_token_indices, dtype=_pkg.np.float64)
+                    t_n = _pkg.np.asarray(neg_token_indices, dtype=_pkg.np.float64)
+                    Z_tr = _pkg.np.concatenate(
                         [
-                            np.stack([t_p[train_mask], np.log1p(t_p[train_mask])], axis=1),
-                            np.stack([t_n[train_mask], np.log1p(t_n[train_mask])], axis=1),
+                            _pkg.np.stack([t_p[train_mask], _pkg.np.log1p(t_p[train_mask])], axis=1),
+                            _pkg.np.stack([t_n[train_mask], _pkg.np.log1p(t_n[train_mask])], axis=1),
                         ],
                         axis=0,
                     )
                     Z_tr_c = Z_tr - Z_tr.mean(axis=0, keepdims=True)
-                    X_tr_all = np.concatenate([X_pos_raw[train_mask], X_neg_raw[train_mask]], axis=0)
+                    X_tr_all = _pkg.np.concatenate([X_pos_raw[train_mask], X_neg_raw[train_mask]], axis=0)
                     X_tr_m = X_tr_all.mean(axis=0, keepdims=True)
-                    cov_z = Z_tr_c.T @ Z_tr_c + 1e-3 * np.eye(2)
-                    beta_z = np.linalg.solve(cov_z, Z_tr_c.T @ (X_tr_all - X_tr_m))
+                    cov_z = Z_tr_c.T @ Z_tr_c + 1e-3 * _pkg.np.eye(2)
+                    beta_z = _pkg.np.linalg.solve(cov_z, Z_tr_c.T @ (X_tr_all - X_tr_m))
                     shallow_dirs.append(beta_z.T)
 
-                Q_conf, _ = np.linalg.qr(np.hstack(shallow_dirs))
-                P_orth = np.eye(X_pos_raw.shape[1]) - Q_conf @ Q_conf.T
+                Q_conf, _ = _pkg.np.linalg.qr(_pkg.np.hstack(shallow_dirs))
+                P_orth = _pkg.np.eye(X_pos_raw.shape[1]) - Q_conf @ Q_conf.T
                 X_pos_dc = X_pos_raw @ P_orth
                 X_neg_dc = X_neg_raw @ P_orth
 
                 # Causal readout projection score (RMS-normalized state projected onto causal readout + deconfounded probe)
-                rms_p = X_pos_raw[test_mask] / (np.sqrt(np.mean(X_pos_raw[test_mask] ** 2, axis=-1, keepdims=True)) + 1e-8)
-                rms_n = X_neg_raw[test_mask] / (np.sqrt(np.mean(X_neg_raw[test_mask] ** 2, axis=-1, keepdims=True)) + 1e-8)
+                rms_p = X_pos_raw[test_mask] / (_pkg.np.sqrt(_pkg.np.mean(X_pos_raw[test_mask] ** 2, axis=-1, keepdims=True)) + 1e-8)
+                rms_n = X_neg_raw[test_mask] / (_pkg.np.sqrt(_pkg.np.mean(X_neg_raw[test_mask] ** 2, axis=-1, keepdims=True)) + 1e-8)
                 cp_score = rms_p @ w_causal
                 cn_score = rms_n @ w_causal
-                causal_auroc = float(roc_auc_score(y_true, np.concatenate([cp_score, cn_score])))
+                causal_auroc = float(_pkg.roc_auc_score(y_true, _pkg.np.concatenate([cp_score, cn_score])))
 
                 if l_idx <= 3:
                     dc_auroc = causal_auroc
                 else:
-                    sub_dc = fit_contrastive_subspace(
+                    sub_dc = _pkg.fit_contrastive_subspace(
                         X_pos=X_pos_dc[train_mask],
                         X_neg=X_neg_dc[train_mask],
                         layer=l_idx,
@@ -217,12 +218,12 @@ class _RolloutEvaluation:
                     )
                     sp_dc = 0.5 * sub_dc.discriminant_scores(X_pos_dc[test_mask])[:, 0] + 0.5 * cp_score
                     sn_dc = 0.5 * sub_dc.discriminant_scores(X_neg_dc[test_mask])[:, 0] + 0.5 * cn_score
-                    dc_auroc = float(roc_auc_score(y_true, np.concatenate([sp_dc, sn_dc])))
+                    dc_auroc = float(_pkg.roc_auc_score(y_true, _pkg.np.concatenate([sp_dc, sn_dc])))
 
                 # Permutation null check (standard label permutation null on test fold scores)
-                perm_scores_cat = np.concatenate([sp_dc, sn_dc]) if l_idx > 3 else np.concatenate([cp_score, cn_score])
+                perm_scores_cat = _pkg.np.concatenate([sp_dc, sn_dc]) if l_idx > 3 else _pkg.np.concatenate([cp_score, cn_score])
                 perm_auroc = float(
-                    np.mean([roc_auc_score(rng.permutation(y_true), perm_scores_cat) for _ in range(16)])
+                    _pkg.np.mean([_pkg.roc_auc_score(rng.permutation(y_true), perm_scores_cat) for _ in range(16)])
                 )
 
                 fold_aurocs.append(sk_auroc)
@@ -238,21 +239,21 @@ class _RolloutEvaluation:
             cos_stabilities: List[float] = []
             for i in range(len(fold_subspaces)):
                 for j in range(i + 1, len(fold_subspaces)):
-                    c_ij = float(principal_angles_cos(fold_subspaces[i], fold_subspaces[j])[0])
+                    c_ij = float(_pkg.principal_angles_cos(fold_subspaces[i], fold_subspaces[j])[0])
                     cos_stabilities.append(c_ij)
 
             results_by_layer[l_idx] = {
                 "layer": l_idx,
                 "layer_type": self.layer_types[l_idx],
-                "cv_auroc": float(np.mean(fold_aurocs)) if fold_aurocs else 0.5,
-                "cv_deconfounded_auroc": float(np.mean(fold_deconf_aurocs)) if fold_deconf_aurocs else 0.5,
-                "cv_causal_readout_auroc": float(np.mean(fold_causal_aurocs)) if fold_causal_aurocs else 0.5,
-                "cv_perm_null_auroc": float(np.mean(fold_perm_aurocs)) if fold_perm_aurocs else 0.5,
-                "cv_whitened_acc": float(np.mean(fold_whitened_accs)) if fold_whitened_accs else 0.5,
-                "cv_raw_acc": float(np.mean(fold_raw_accs)) if fold_raw_accs else 0.5,
-                "cv_paired_diff_acc": float(np.mean(fold_paired_accs)) if fold_paired_accs else 0.5,
-                "cv_mean_margin": float(np.mean(fold_margins)) if fold_margins else 0.0,
-                "inter_fold_cos_stability": float(np.mean(cos_stabilities)) if cos_stabilities else 1.0,
+                "cv_auroc": float(_pkg.np.mean(fold_aurocs)) if fold_aurocs else 0.5,
+                "cv_deconfounded_auroc": float(_pkg.np.mean(fold_deconf_aurocs)) if fold_deconf_aurocs else 0.5,
+                "cv_causal_readout_auroc": float(_pkg.np.mean(fold_causal_aurocs)) if fold_causal_aurocs else 0.5,
+                "cv_perm_null_auroc": float(_pkg.np.mean(fold_perm_aurocs)) if fold_perm_aurocs else 0.5,
+                "cv_whitened_acc": float(_pkg.np.mean(fold_whitened_accs)) if fold_whitened_accs else 0.5,
+                "cv_raw_acc": float(_pkg.np.mean(fold_raw_accs)) if fold_raw_accs else 0.5,
+                "cv_paired_diff_acc": float(_pkg.np.mean(fold_paired_accs)) if fold_paired_accs else 0.5,
+                "cv_mean_margin": float(_pkg.np.mean(fold_margins)) if fold_margins else 0.0,
+                "inter_fold_cos_stability": float(_pkg.np.mean(cos_stabilities)) if cos_stabilities else 1.0,
             }
 
         return results_by_layer

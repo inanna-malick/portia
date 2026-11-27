@@ -1,9 +1,9 @@
 """Render paired Householder key-erasure cards."""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from .. import deltanet_state_scope as _pkg
 
-import numpy as np
+from typing import Any, Dict, List, Tuple
 
 
 def render_deltanet_householder_erasure_vs_gqa_card(
@@ -43,7 +43,7 @@ def render_deltanet_householder_erasure_vs_gqa_card(
                 ax.text(0.5, 0.5, "No layers present", ha="center", va="center")
                 ax.set_title(title, fontweight="bold")
                 return
-            x = np.arange(len(prof))
+            x = _pkg.np.arange(len(prof))
             w = 0.36
             attn_vals = [float(r.get("attn_dla", 0.0)) for r in prof]
             mlp_vals = [float(r.get("mlp_dla", 0.0)) for r in prof]
@@ -64,7 +64,7 @@ def render_deltanet_householder_erasure_vs_gqa_card(
             ax.legend(loc="best", fontsize=7.4)
             ax.grid(axis="y", alpha=0.25)
             return
-        x = np.arange(len(dn_rows))
+        x = _pkg.np.arange(len(dn_rows))
         w = 0.26
         pri = [float(r.get("deltanet_prior_carry_dla", 0.0)) for r in dn_rows]
         era = [float(r.get("deltanet_key_erase_dla", 0.0)) for r in dn_rows]
@@ -122,7 +122,7 @@ def render_deltanet_householder_erasure_vs_gqa_card(
 
     if combined_heads:
         combined_heads = combined_heads[::-1]
-        yc = np.arange(len(combined_heads))
+        yc = _pkg.np.arange(len(combined_heads))
         ax_c.barh(
             yc,
             [v for _, v, _ in combined_heads],
@@ -159,15 +159,15 @@ def render_deltanet_householder_erasure_vs_gqa_card(
         (f"R8a Penult GQA (L{r8a_analysis.get('penult_gqa_layer')})", (r8a_analysis.get("sql_span_attribution") or {}).get("penult_gqa") or {}),
         (f"R8a Final GQA (L{r8a_analysis.get('final_gqa_layer')})", (r8a_analysis.get("sql_span_attribution") or {}).get("final_gqa") or {}),
     ]
-    mat_d = np.zeros((len(row_specs), len(col_order)), dtype=np.float64)
-    annot_d = np.empty(mat_d.shape, dtype=object)
+    mat_d = _pkg.np.zeros((len(row_specs), len(col_order)), dtype=_pkg.np.float64)
+    annot_d = _pkg.np.empty(mat_d.shape, dtype=object)
     for r_i, (_, span_map) in enumerate(row_specs):
         for c_i, (k_col, _) in enumerate(col_order):
             val = float(span_map.get(k_col, 0.0))
             mat_d[r_i, c_i] = val
             annot_d[r_i, c_i] = f"{val:+.2f}"
 
-    vmax_d = max(float(np.max(np.abs(mat_d))), 0.5)
+    vmax_d = max(float(_pkg.np.max(_pkg.np.abs(mat_d))), 0.5)
     sns.heatmap(
         mat_d,
         ax=ax_d,

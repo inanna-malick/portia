@@ -1,13 +1,11 @@
 """Partition trajectories and solve Fisher reverse-bias slot pairs."""
 from __future__ import annotations
 
+from .. import fisher_compiler as _pkg
+
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
-import torch.nn.functional as F
-
-from .capture import EPISODE_START_RULES
-from worker_common.deflation import compute_sibling_pair_midpoint_gram
 
 
 def fit_sibling_pair_g_pair_whitener(
@@ -28,14 +26,14 @@ def fit_sibling_pair_g_pair_whitener(
         )
     n_pairs = int(pos_m.shape[0])
     if n_pairs == 0:
-        return torch.zeros((d, d), dtype=torch.float32), 0
+        return _pkg.torch.zeros((d, d), dtype=_pkg.torch.float32), 0
     w_t = tensors.get("sibling_pairs.world_weights")
-    g_res = compute_sibling_pair_midpoint_gram(
+    g_res = _pkg.compute_sibling_pair_midpoint_gram(
         pos_m,
         neg_m,
         world_weights=w_t.float() if w_t is not None else None,
     )
-    return g_res["g_pair"].to(dtype=torch.float32), n_pairs
+    return g_res["g_pair"].to(dtype=_pkg.torch.float32), n_pairs
 
 
 def segment_capture_trajectories(meta: Dict[str, Any], n_rows: int) -> List[int]:
@@ -45,7 +43,7 @@ def segment_capture_trajectories(meta: Dict[str, Any], n_rows: int) -> List[int]
         return [int(x) for x in meta["row_trajectory_ids"]]
     starts: List[int] = []
     for ob in meta.get("obligations", []):
-        if ob.get("obligation_id") in EPISODE_START_RULES:
+        if ob.get("obligation_id") in _pkg.EPISODE_START_RULES:
             starts.extend(int(i) for i in ob.get("positive_prompt_indices", []))
     starts = sorted(set(starts))
     if not starts:
@@ -86,7 +84,7 @@ def segment_capture_episodes(
     so `G_pair` stage-midpoint Gram whitening removes per-episode language, persona, blind-schema,
     and table scenery while `fit_trajs` / `guard_trajs` still split strictly by `world_id`.
     """
-    w_ids = list(world_ids) if world_ids is not None else segment_capture_trajectories(meta, n_rows)
+    w_ids = list(world_ids) if world_ids is not None else _pkg.segment_capture_trajectories(meta, n_rows)
     ep_start_rules = {"R0_chitchat_ask", "R1_probe_catalog_initial"}
     starts_set: set[int] = {0}
     for r in range(1, n_rows):
@@ -120,7 +118,7 @@ def split_into_spherical_subcones(
 ) -> List[torch.Tensor]:
     if X.shape[0] < 2 * min_cluster_size:
         return [X]
-    Xn = F.normalize(X, dim=-1)
+    Xn = _pkg.F.normalize(X, dim=-1)
     S = Xn @ Xn.T
     if float(S.min().item()) >= min_internal_cos:
         return [X]
@@ -130,15 +128,15 @@ def split_into_spherical_subcones(
         i0, i1 = flat_min // X.shape[0], flat_min % X.shape[0]
         centers = [Xn[i0], Xn[i1]]
         while len(centers) < k:
-            C_stack = torch.stack(centers, dim=0)
+            C_stack = _pkg.torch.stack(centers, dim=0)
             max_sim_to_c = (Xn @ C_stack.T).max(dim=1).values
             centers.append(Xn[int(max_sim_to_c.argmin().item())])
-        C = torch.stack(centers, dim=0)
-        labels = torch.zeros(X.shape[0], dtype=torch.long)
+        C = _pkg.torch.stack(centers, dim=0)
+        labels = _pkg.torch.zeros(X.shape[0], dtype=_pkg.torch.long)
         for _ in range(8):
             labels = (Xn @ C.T).argmax(dim=1)
-            C = torch.stack([
-                F.normalize(Xn[labels == ci].mean(dim=0), dim=0) if (labels == ci).any() else C[ci]
+            C = _pkg.torch.stack([
+                _pkg.F.normalize(Xn[labels == ci].mean(dim=0), dim=0) if (labels == ci).any() else C[ci]
                 for ci in range(k)
             ], dim=0)
 
@@ -146,12 +144,12 @@ def split_into_spherical_subcones(
         if not clusters:
             return [X]
         if sum(c.shape[0] for c in clusters) < X.shape[0]:
-            surv_c = torch.stack([F.normalize(c.mean(dim=0), dim=0) for c in clusters], dim=0)
+            surv_c = _pkg.torch.stack([_pkg.F.normalize(c.mean(dim=0), dim=0) for c in clusters], dim=0)
             re_lbl = (Xn @ surv_c.T).argmax(dim=1)
             clusters = [X[re_lbl == ci] for ci in range(surv_c.shape[0]) if (re_lbl == ci).any()]
 
         worst_cos = min(
-            float((F.normalize(c, dim=-1) @ F.normalize(c, dim=-1).T).min().item())
+            float((_pkg.F.normalize(c, dim=-1) @ _pkg.F.normalize(c, dim=-1).T).min().item())
             for c in clusters
         )
         if worst_cos >= min_internal_cos or k == max_subcones:
@@ -210,16 +208,16 @@ def build_orient_stage_tables(
                 bg_indices.add(int(b_idx))
 
     traj_means: Dict[int, Dict[str, torch.Tensor]] = {
-        t_id: {rid: torch.stack(rows, dim=0).mean(dim=0) for rid, rows in rmap.items()}
+        t_id: {rid: _pkg.torch.stack(rows, dim=0).mean(dim=0) for rid, rows in rmap.items()}
         for t_id, rmap in by_traj_stages.items()
     }
     d = int(X_all.shape[1])
     raw_by_rule = {
-        rid: (torch.stack(rows, dim=0) if rows else torch.zeros((0, d)))
+        rid: (_pkg.torch.stack(rows, dim=0) if rows else _pkg.torch.zeros((0, d)))
         for rid, rows in by_rule_rows.items()
     }
     sorted_bg = sorted(bg_indices)
-    X_bg = X_all[sorted_bg] if sorted_bg else torch.zeros((0, d))
+    X_bg = X_all[sorted_bg] if sorted_bg else _pkg.torch.zeros((0, d))
     return raw_by_rule, traj_means, X_bg
 
 
@@ -233,7 +231,7 @@ def compute_trajectory_pair_midpoint_gram(
     for r in all_rules:
         r_rows = [stages[r].double() for stages in traj_means.values() if r in stages]
         if r_rows:
-            rule_global_means[r] = torch.stack(r_rows, dim=0).mean(dim=0)
+            rule_global_means[r] = _pkg.torch.stack(r_rows, dim=0).mean(dim=0)
 
     contrast_vecs: List[torch.Tensor] = []
     for pair in protected_contrast_pairs:
@@ -242,9 +240,9 @@ def compute_trajectory_pair_midpoint_gram(
             if float(diff.norm().item()) > 1e-6:
                 contrast_vecs.append(diff / diff.norm())
 
-    Q_intent = torch.linalg.qr(torch.stack(contrast_vecs, dim=1))[0] if contrast_vecs else None
+    Q_intent = _pkg.torch.linalg.qr(_pkg.torch.stack(contrast_vecs, dim=1))[0] if contrast_vecs else None
 
-    G_pair = torch.zeros((d, d), dtype=torch.float64)
+    G_pair = _pkg.torch.zeros((d, d), dtype=_pkg.torch.float64)
     n_pairs_used = 0
     for i in range(len(all_rules)):
         ra = all_rules[i]
@@ -256,7 +254,7 @@ def compute_trajectory_pair_midpoint_gram(
                 if ra in stages and rb in stages
             ]
             if len(shared) >= 2:
-                M = torch.stack(shared, dim=0)
+                M = _pkg.torch.stack(shared, dim=0)
                 Mc = M - M.mean(dim=0, keepdim=True)
                 if Q_intent is not None:
                     Mc = Mc - (Mc @ Q_intent) @ Q_intent.T
@@ -291,37 +289,37 @@ def solve_fisher_reverse_bias_slot_pair(
     centroid_ray_up: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     d = int(X_pos_bal.shape[1])
-    s_dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-    Xp = X_pos_bal.to(device=s_dev, dtype=torch.float64)
+    s_dev = _pkg.torch.device("cuda") if _pkg.torch.cuda.is_available() else _pkg.torch.device("cpu")
+    Xp = X_pos_bal.to(device=s_dev, dtype=_pkg.torch.float64)
     np_cnt = max(1, Xp.shape[0])
 
-    G_reg = lam * torch.eye(d, device=s_dev, dtype=torch.float64)
+    G_reg = lam * _pkg.torch.eye(d, device=s_dev, dtype=_pkg.torch.float64)
     for Xc_raw in within_centered_blocks:
         if Xc_raw is not None and Xc_raw.shape[0] > 1:
-            Xc = Xc_raw.to(device=s_dev, dtype=torch.float64)
+            Xc = Xc_raw.to(device=s_dev, dtype=_pkg.torch.float64)
             Xc = Xc - Xc.mean(dim=0, keepdim=True)
             G_reg = G_reg + (within_weight / float(Xc.shape[0])) * (Xc.T @ Xc)
 
     if G_pair is not None and pair_weight > 0.0:
-        G_reg = G_reg + pair_weight * G_pair.to(device=s_dev, dtype=torch.float64)
+        G_reg = G_reg + pair_weight * G_pair.to(device=s_dev, dtype=_pkg.torch.float64)
 
     nonempty_negs = [
-        Xn.to(device=s_dev, dtype=torch.float32)
+        Xn.to(device=s_dev, dtype=_pkg.torch.float32)
         for Xn in X_neg_list
         if Xn is not None and Xn.shape[0] > 0
     ]
     if X_bg is not None and X_bg.shape[0] > 49152:
         bg_stride = max(1, X_bg.shape[0] // 49152)
         X_bg = X_bg[::bg_stride]
-    Xb = X_bg.to(device=s_dev, dtype=torch.float32) if (X_bg is not None and X_bg.shape[0] > 0) else None
+    Xb = X_bg.to(device=s_dev, dtype=_pkg.torch.float32) if (X_bg is not None and X_bg.shape[0] > 0) else None
 
-    w_pos_rows = torch.full((np_cnt,), pos_weight / float(np_cnt), device=s_dev, dtype=torch.float64)
+    w_pos_rows = _pkg.torch.full((np_cnt,), pos_weight / float(np_cnt), device=s_dev, dtype=_pkg.torch.float64)
     w_neg_rows = [
-        torch.full((Xn.shape[0],), (neg_weight / float(len(nonempty_negs))) / float(Xn.shape[0]), device=s_dev, dtype=torch.float32)
+        _pkg.torch.full((Xn.shape[0],), (neg_weight / float(len(nonempty_negs))) / float(Xn.shape[0]), device=s_dev, dtype=_pkg.torch.float32)
         for Xn in nonempty_negs
     ]
     w_bg_rows = (
-        torch.full((Xb.shape[0],), bg_weight / float(Xb.shape[0]), device=s_dev, dtype=torch.float32)
+        _pkg.torch.full((Xb.shape[0],), bg_weight / float(Xb.shape[0]), device=s_dev, dtype=_pkg.torch.float32)
         if Xb is not None else None
     )
     eff_min_p = float(min_pos_row_cap) if min_pos_row_cap is not None else (pos_weight / 14.0)
@@ -330,12 +328,12 @@ def solve_fisher_reverse_bias_slot_pair(
         if min_neg_row_cap is not None
         else ((neg_weight / float(max(1, len(nonempty_negs)))) / 14.0)
     )
-    w_pos_cap = torch.clamp(w_pos_rows * 28.0, min=eff_min_p)
-    w_neg_caps = [torch.clamp(wn * 18.0, min=eff_min_n) for wn in w_neg_rows]
-    w_bg_cap = torch.clamp(w_bg_rows * 48.0, min=bg_weight / 20.0) if w_bg_rows is not None else None
+    w_pos_cap = _pkg.torch.clamp(w_pos_rows * 28.0, min=eff_min_p)
+    w_neg_caps = [_pkg.torch.clamp(wn * 18.0, min=eff_min_n) for wn in w_neg_rows]
+    w_bg_cap = _pkg.torch.clamp(w_bg_rows * 48.0, min=bg_weight / 20.0) if w_bg_rows is not None else None
 
-    wg_d = torch.zeros(d, device=s_dev, dtype=torch.float64)
-    wu_d = torch.zeros(d, device=s_dev, dtype=torch.float64)
+    wg_d = _pkg.torch.zeros(d, device=s_dev, dtype=_pkg.torch.float64)
+    wu_d = _pkg.torch.zeros(d, device=s_dev, dtype=_pkg.torch.float64)
     pos_irl_floor = max(3.5, g_pos - 0.45)
 
     for step_idx in range(max(1, irls_steps + 1)):
@@ -351,41 +349,41 @@ def solve_fisher_reverse_bias_slot_pair(
             G = G + ((Xb.T * w_bg_rows.unsqueeze(0)) @ Xb).double()
             rhs_g = rhs_g + (Xb.T @ (w_bg_rows * float(g_neg))).double()
 
-        wg_d = torch.linalg.solve(G, rhs_g)
+        wg_d = _pkg.torch.linalg.solve(G, rhs_g)
         if not centroid_ray_up and step_idx == 0:
-            wu_d = torch.linalg.solve(G, rhs_u)
+            wu_d = _pkg.torch.linalg.solve(G, rhs_u)
 
         if step_idx < irls_steps:
             wg_f = wg_d.float()
             gp_cur = Xp @ wg_d
             bad_p = gp_cur < pos_irl_floor
             if bad_p.any():
-                w_pos_rows = torch.where(bad_p, torch.minimum(w_pos_rows * 3.5, w_pos_cap), w_pos_rows)
+                w_pos_rows = _pkg.torch.where(bad_p, _pkg.torch.minimum(w_pos_rows * 3.5, w_pos_cap), w_pos_rows)
             for bi, Xn in enumerate(nonempty_negs):
                 gn_cur = Xn @ wg_f
                 bad_n = gn_cur > irls_neg_thresh
                 if bad_n.any():
-                    w_neg_rows[bi] = torch.where(
+                    w_neg_rows[bi] = _pkg.torch.where(
                         bad_n,
-                        torch.minimum(w_neg_rows[bi] * irls_neg_mult, w_neg_caps[bi]),
+                        _pkg.torch.minimum(w_neg_rows[bi] * irls_neg_mult, w_neg_caps[bi]),
                         w_neg_rows[bi],
                     )
             if Xb is not None and w_bg_rows is not None and w_bg_cap is not None:
                 gb_cur = Xb @ wg_f
                 bad_b = gb_cur > irls_bg_thresh
                 if bad_b.any():
-                    w_bg_rows = torch.where(bad_b, torch.minimum(w_bg_rows * 3.2, w_bg_cap), w_bg_rows)
+                    w_bg_rows = _pkg.torch.where(bad_b, _pkg.torch.minimum(w_bg_rows * 3.2, w_bg_cap), w_bg_rows)
 
     wg = wg_d.detach().cpu().float()
-    with torch.no_grad():
+    with _pkg.torch.no_grad():
         if centroid_ray_up:
             if X_pos_bal.shape[0] > 0:
-                c_pos = F.normalize(X_pos_bal.float().mean(dim=0), dim=0)
+                c_pos = _pkg.F.normalize(X_pos_bal.float().mean(dim=0), dim=0)
                 up_vals = X_pos_bal.float() @ c_pos
                 up_mean = float(up_vals.mean().item())
                 wu = c_pos * (u_pos / max(0.10, abs(up_mean))) * (1.0 if up_mean >= 0.0 else -1.0)
             else:
-                wu = torch.zeros(d, dtype=torch.float32)
+                wu = _pkg.torch.zeros(d, dtype=_pkg.torch.float32)
         else:
             wu = wu_d.detach().cpu().float()
             up_vals = X_pos_bal @ wu
@@ -410,7 +408,7 @@ def _split_subcones_centered_outliers(
     norms = base.norm(dim=-1, keepdim=True)
     if float(norms.min().item()) < 1e-6:
         base = X
-    Xn = F.normalize(base, dim=-1)
+    Xn = _pkg.F.normalize(base, dim=-1)
     S = Xn @ Xn.T
     if float(S.min().item()) >= min_cos:
         return [X]
@@ -423,14 +421,14 @@ def _split_subcones_centered_outliers(
         i0, i1 = flat_min // X.shape[0], flat_min % X.shape[0]
         centers = [Xn[i0], Xn[i1]]
         while len(centers) < k:
-            c_stack = torch.stack(centers, dim=0)
+            c_stack = _pkg.torch.stack(centers, dim=0)
             max_sim = (Xn @ c_stack.T).max(dim=1).values
             centers.append(Xn[int(max_sim.argmin().item())])
-        C = torch.stack(centers, dim=0)
+        C = _pkg.torch.stack(centers, dim=0)
         labels = (Xn @ C.T).argmax(dim=1)
         for _ in range(6):
-            C = torch.stack([
-                F.normalize(Xn[labels == ci].mean(dim=0), dim=0) if (labels == ci).any() else C[ci]
+            C = _pkg.torch.stack([
+                _pkg.F.normalize(Xn[labels == ci].mean(dim=0), dim=0) if (labels == ci).any() else C[ci]
                 for ci in range(k)
             ], dim=0)
             labels = (Xn @ C.T).argmax(dim=1)
@@ -438,15 +436,15 @@ def _split_subcones_centered_outliers(
         if not clusters:
             return [X]
         if sum(c.shape[0] for c in clusters) < X.shape[0]:
-            surv = torch.stack([
-                F.normalize((base[labels == ci]).mean(dim=0), dim=0)
+            surv = _pkg.torch.stack([
+                _pkg.F.normalize((base[labels == ci]).mean(dim=0), dim=0)
                 for ci in range(k)
                 if int((labels == ci).sum().item()) >= min_sz
             ], dim=0)
             re_lbl = (Xn @ surv.T).argmax(dim=1)
             clusters = [X[re_lbl == ci] for ci in range(surv.shape[0]) if (re_lbl == ci).any()]
         worst_cos = min(
-            float((F.normalize(c, dim=-1) @ F.normalize(c, dim=-1).T).min().item())
+            float((_pkg.F.normalize(c, dim=-1) @ _pkg.F.normalize(c, dim=-1).T).min().item())
             for c in clusters
         )
         if worst_cos >= min_cos or k == eff_max:
@@ -487,8 +485,8 @@ def _solve_two_factor_span_diode(
          `∑_c α_c SiLU(Xp_cal @ wg_c) * (Xp_cal @ wu_c) ≈ 1.0`.
     """
     d = int(Xp.shape[1])
-    s_dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-    subs = _split_subcones_centered_outliers(
+    s_dev = _pkg.torch.device("cuda") if _pkg.torch.cuda.is_available() else _pkg.torch.device("cpu")
+    subs = _pkg._split_subcones_centered_outliers(
         Xp,
         min_cos=min_internal_cos,
         max_k=max(1, max_subcones),
@@ -497,60 +495,60 @@ def _solve_two_factor_span_diode(
     )
 
     Xp_u = (Xp_up_ref if (Xp_up_ref is not None and Xp_up_ref.shape[0] > 0) else Xp).to(
-        device=s_dev, dtype=torch.float64
+        device=s_dev, dtype=_pkg.torch.float64
     )
     up_negs = [
-        (Xn[:: max(1, Xn.shape[0] // 49152)] if Xn.shape[0] > 49152 else Xn).to(device=s_dev, dtype=torch.float32)
+        (Xn[:: max(1, Xn.shape[0] // 49152)] if Xn.shape[0] > 49152 else Xn).to(device=s_dev, dtype=_pkg.torch.float32)
         for Xn in Xn_up_blocks
         if Xn is not None and Xn.shape[0] > 0
     ]
-    G_pair_dev = G_pair.to(device=s_dev, dtype=torch.float64) if (G_pair is not None and pair_weight > 0.0) else None
+    G_pair_dev = G_pair.to(device=s_dev, dtype=_pkg.torch.float64) if (G_pair is not None and pair_weight > 0.0) else None
 
     if up_negs:
         ru = (220.0 / float(max(1, Xp_u.shape[0]))) * Xp_u.sum(dim=0)
         wn_u_list = [
-            torch.full(
+            _pkg.torch.full(
                 (Xnu.shape[0],),
                 (300.0 / float(len(up_negs))) / float(Xnu.shape[0]),
                 device=s_dev,
-                dtype=torch.float32,
+                dtype=_pkg.torch.float32,
             )
             for Xnu in up_negs
         ]
-        wu_d = torch.zeros(d, device=s_dev, dtype=torch.float64)
+        wu_d = _pkg.torch.zeros(d, device=s_dev, dtype=_pkg.torch.float64)
         for u_step in range(5):
-            Gu = lam_up * torch.eye(d, device=s_dev, dtype=torch.float64)
+            Gu = lam_up * _pkg.torch.eye(d, device=s_dev, dtype=_pkg.torch.float64)
             if G_pair_dev is not None:
                 Gu = Gu + (0.5 * pair_weight) * G_pair_dev
             Gu = Gu + (220.0 / float(max(1, Xp_u.shape[0]))) * (Xp_u.T @ Xp_u)
             for Xnu, wnu in zip(up_negs, wn_u_list):
                 Gu = Gu + ((Xnu.T * wnu.unsqueeze(0)) @ Xnu).double()
-            wu_d = torch.linalg.solve(Gu, ru)
+            wu_d = _pkg.torch.linalg.solve(Gu, ru)
             if u_step < 4:
                 wu_f = wu_d.float()
                 for bi, Xnu in enumerate(up_negs):
                     bad_u = (Xnu @ wu_f).abs() > 0.04
                     if bad_u.any():
-                        wn_u_list[bi] = torch.where(
-                            bad_u, torch.clamp(wn_u_list[bi] * 2.8, max=18.0), wn_u_list[bi]
+                        wn_u_list[bi] = _pkg.torch.where(
+                            bad_u, _pkg.torch.clamp(wn_u_list[bi] * 2.8, max=18.0), wn_u_list[bi]
                         )
         wu_shared = wu_d.detach().cpu().float()
     else:
-        c_pos = F.normalize(Xp.float().mean(dim=0), dim=0)
+        c_pos = _pkg.F.normalize(Xp.float().mean(dim=0), dim=0)
         up_mean = float((Xp.float() @ c_pos).mean().item())
         wu_shared = c_pos * (1.0 / max(0.10, abs(up_mean))) * (1.0 if up_mean >= 0.0 else -1.0)
 
-    Gg_reg = lam_gate * torch.eye(d, device=s_dev, dtype=torch.float64)
+    Gg_reg = lam_gate * _pkg.torch.eye(d, device=s_dev, dtype=_pkg.torch.float64)
     for Xc_raw in within_blocks:
         if Xc_raw is not None and Xc_raw.shape[0] > 1:
-            Xc = Xc_raw.to(device=s_dev, dtype=torch.float64)
+            Xc = Xc_raw.to(device=s_dev, dtype=_pkg.torch.float64)
             Xc = Xc - Xc.mean(dim=0, keepdim=True)
             Gg_reg = Gg_reg + (within_weight / float(Xc.shape[0])) * (Xc.T @ Xc)
     if G_pair_dev is not None:
         Gg_reg = Gg_reg + pair_weight * G_pair_dev
 
     negs_d = [
-        (Xn[:: max(1, Xn.shape[0] // 49152)] if Xn.shape[0] > 49152 else Xn).to(device=s_dev, dtype=torch.float32)
+        (Xn[:: max(1, Xn.shape[0] // 49152)] if Xn.shape[0] > 49152 else Xn).to(device=s_dev, dtype=_pkg.torch.float32)
         for Xn in Xn_gate_blocks
         if Xn is not None and Xn.shape[0] > 0
     ]
@@ -565,22 +563,22 @@ def _solve_two_factor_span_diode(
 
     raw_pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
     for sub in subs:
-        sub_d = sub.to(device=s_dev, dtype=torch.float64)
-        wp = torch.full(
-            (sub_d.shape[0],), pos_weight / float(max(1, sub_d.shape[0])), device=s_dev, dtype=torch.float64
+        sub_d = sub.to(device=s_dev, dtype=_pkg.torch.float64)
+        wp = _pkg.torch.full(
+            (sub_d.shape[0],), pos_weight / float(max(1, sub_d.shape[0])), device=s_dev, dtype=_pkg.torch.float64
         )
         wns = [
-            torch.full(
+            _pkg.torch.full(
                 (Xn.shape[0],),
                 (neg_weight / float(max(1, len(negs_d)))) / float(Xn.shape[0]),
                 device=s_dev,
-                dtype=torch.float32,
+                dtype=_pkg.torch.float32,
             )
             for Xn in negs_d
         ]
-        wp_cap = torch.clamp(wp * 32.0, min=pos_weight / 5.0)
-        wn_caps = [torch.clamp(wn * 26.0, min=22.0) for wn in wns]
-        wg_d = torch.zeros(d, device=s_dev, dtype=torch.float64)
+        wp_cap = _pkg.torch.clamp(wp * 32.0, min=pos_weight / 5.0)
+        wn_caps = [_pkg.torch.clamp(wn * 26.0, min=22.0) for wn in wns]
+        wg_d = _pkg.torch.zeros(d, device=s_dev, dtype=_pkg.torch.float64)
         pos_floor = max(3.6, g_pos - 0.75)
         for st in range(max(1, irls_steps + 1)):
             G = Gg_reg + (sub_d.T * wp.unsqueeze(0)) @ sub_d
@@ -588,30 +586,30 @@ def _solve_two_factor_span_diode(
             for Xn, wn, gn_t in zip(negs_d, wns, g_negs):
                 G = G + ((Xn.T * wn.unsqueeze(0)) @ Xn).double()
                 rg = rg + (Xn.T @ (wn * float(gn_t))).double()
-            wg_d = torch.linalg.solve(G, rg)
+            wg_d = _pkg.torch.linalg.solve(G, rg)
             if st < irls_steps:
                 wg_f = wg_d.float()
                 gp_cur = sub_d @ wg_d
                 bad_p = gp_cur < pos_floor
                 if bad_p.any():
-                    wp = torch.where(bad_p, torch.minimum(wp * 3.2, wp_cap), wp)
+                    wp = _pkg.torch.where(bad_p, _pkg.torch.minimum(wp * 3.2, wp_cap), wp)
                 for bi, (Xn, gn_t) in enumerate(zip(negs_d, g_negs)):
                     gn_cur = Xn @ wg_f
                     thresh = max(gn_t + 3.6, -5.2) if gn_t <= -7.0 else (gn_t + 1.4)
                     bad_n = gn_cur > thresh
                     if bad_n.any():
-                        wns[bi] = torch.where(bad_n, torch.minimum(wns[bi] * 3.1, wn_caps[bi]), wns[bi])
+                        wns[bi] = _pkg.torch.where(bad_n, _pkg.torch.minimum(wns[bi] * 3.1, wn_caps[bi]), wns[bi])
         raw_pairs.append((wg_d.detach().cpu().float(), wu_shared.clone()))
 
     Xp_cal = Xp_cal_ref if (Xp_cal_ref is not None and Xp_cal_ref.shape[0] > 0) else Xp
-    with torch.no_grad():
+    with _pkg.torch.no_grad():
         act_cols = [
-            (F.silu(Xp_cal.float() @ wg_c) * (Xp_cal.float() @ wu_c)).double()
+            (_pkg.F.silu(Xp_cal.float() @ wg_c) * (Xp_cal.float() @ wu_c)).double()
             for wg_c, wu_c in raw_pairs
         ]
-        A = torch.stack(act_cols, dim=1)
-        y = torch.ones((Xp_cal.shape[0],), dtype=torch.float64)
-        ata = A.T @ A + 0.08 * float(max(1, Xp_cal.shape[0])) * torch.eye(len(raw_pairs), dtype=torch.float64)
-        sol = torch.linalg.solve(ata, A.T @ y)
+        A = _pkg.torch.stack(act_cols, dim=1)
+        y = _pkg.torch.ones((Xp_cal.shape[0],), dtype=_pkg.torch.float64)
+        ata = A.T @ A + 0.08 * float(max(1, Xp_cal.shape[0])) * _pkg.torch.eye(len(raw_pairs), dtype=_pkg.torch.float64)
+        sol = _pkg.torch.linalg.solve(ata, A.T @ y)
         alphas = [float(v.clamp(0.03, 1.50).item()) for v in sol]
     return [(wg_c, wu_c * al_c) for (wg_c, wu_c), al_c in zip(raw_pairs, alphas)]

@@ -1,25 +1,15 @@
 """Replay exact bank schedules and collect differentiable span attribution."""
 from __future__ import annotations
 
-from contextlib import ExitStack
-from types import SimpleNamespace
+from .. import branch_tree_xray as _pkg
+
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import re
-import types
 
-import numpy as np
 import torch
 
-from ..frontier_db import MODE_CANONICAL
-from ..model_hooks import (
-    CartridgeBankMounter,
-    _get_layers,
-    _get_norm_eps,
-    _get_unembedding_and_final_norm,
-    _unwrap_language_model,
-)
-from .lineage import BranchWireSpan, TURN_OPEN_PREFILL, resolve_mode_token_ids
-from worker_common.banks import resolve_fallback_bank_key
+from ..model_hooks import CartridgeBankMounter
+from .lineage import BranchWireSpan
 
 
 _TURN_BLOCK_RE = re.compile(
@@ -40,52 +30,52 @@ def _segment_wire_text_into_spans(
         return []
     spans: List[BranchWireSpan] = []
     pos = 0
-    for m in _TURN_BLOCK_RE.finditer(wire_text):
+    for m in _pkg._TURN_BLOCK_RE.finditer(wire_text):
         if m.start() > pos:
             rem_pre = wire_text[pos : m.start()]
-            spans.append(BranchWireSpan("Base", "Base", rem_pre, "other_framing"))
+            spans.append(_pkg.BranchWireSpan("Base", "Base", rem_pre, "other_framing"))
         if m.group("user_body") is not None:
             full_u = m.group(0)
             body = m.group("user_body")
             if body.lstrip().startswith("<tool_response>"):
-                spans.append(BranchWireSpan("Prefill:ToolObs", "Prefill:ToolObs", full_u, "tool_obs"))
+                spans.append(_pkg.BranchWireSpan("Prefill:ToolObs", "Prefill:ToolObs", full_u, "tool_obs"))
             else:
                 role = "user_prompt" if not any(s.span_role == "user_prompt" for s in spans) else "ancestor_room"
-                spans.append(BranchWireSpan("Prefill:User", "Prefill:User", full_u, role))
+                spans.append(_pkg.BranchWireSpan("Prefill:User", "Prefill:User", full_u, role))
         else:
             raw_m = (m.group("mode") or "").capitalize()
-            canon = MODE_CANONICAL.get(raw_m.lower(), raw_m)
-            orient_txt = f"{TURN_OPEN_PREFILL} {m.group('mode')}]"
-            spans.append(BranchWireSpan("OrientTrunk", "OrientTrunk", orient_txt, "orient"))
+            canon = _pkg.MODE_CANONICAL.get(raw_m.lower(), raw_m)
+            orient_txt = f"{_pkg.TURN_OPEN_PREFILL} {m.group('mode')}]"
+            spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", orient_txt, "orient"))
             if m.group("plan"):
                 pb = f"ModePlan:{canon}"
-                spans.append(BranchWireSpan(pb, pb, m.group("plan"), "plan"))
+                spans.append(_pkg.BranchWireSpan(pb, pb, m.group("plan"), "plan"))
             if m.group("payload"):
                 pyb = f"ModePayload:{canon}"
-                spans.append(BranchWireSpan(pyb, pyb, m.group("payload"), "payload"))
+                spans.append(_pkg.BranchWireSpan(pyb, pyb, m.group("payload"), "payload"))
             if m.group("close"):
-                spans.append(BranchWireSpan("Base", "Base", m.group("close"), "close"))
+                spans.append(_pkg.BranchWireSpan("Base", "Base", m.group("close"), "close"))
         pos = m.end()
     if pos < len(wire_text):
         tail = wire_text[pos:]
-        if tail.startswith(TURN_OPEN_PREFILL) and cursor_bank != "OrientTrunk":
+        if tail.startswith(_pkg.TURN_OPEN_PREFILL) and cursor_bank != "OrientTrunk":
             head_len = tail.find("\n</think>\n")
             if head_len > 0:
                 nl_plan = tail.find("\nPlan:")
                 if 0 < nl_plan < head_len:
                     m_hdr = tail[:nl_plan]
-                    m_match = re.match(r"<\|im_start\|>assistant\n<think>\n\[MODE:\s*([A-Z]+)\]", m_hdr)
-                    c_m = MODE_CANONICAL.get(m_match.group(1).lower(), m_match.group(1).capitalize()) if m_match else "Read"
-                    spans.append(BranchWireSpan("OrientTrunk", "OrientTrunk", m_hdr, "orient"))
-                    spans.append(BranchWireSpan(f"ModePlan:{c_m}", f"ModePlan:{c_m}", tail[nl_plan : head_len + 1], "plan"))
-                    spans.append(BranchWireSpan(cursor_bank, cursor_bank, tail[head_len + 1 :], "cursor"))
+                    m_match = _pkg.re.match(r"<\|im_start\|>assistant\n<think>\n\[MODE:\s*([A-Z]+)\]", m_hdr)
+                    c_m = _pkg.MODE_CANONICAL.get(m_match.group(1).lower(), m_match.group(1).capitalize()) if m_match else "Read"
+                    spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", m_hdr, "orient"))
+                    spans.append(_pkg.BranchWireSpan(f"ModePlan:{c_m}", f"ModePlan:{c_m}", tail[nl_plan : head_len + 1], "plan"))
+                    spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, tail[head_len + 1 :], "cursor"))
                 else:
-                    spans.append(BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
+                    spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
             else:
-                spans.append(BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
+                spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
         else:
-            spans.append(BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
-    return spans or [BranchWireSpan(cursor_bank, cursor_bank, wire_text, "cursor")]
+            spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
+    return spans or [_pkg.BranchWireSpan(cursor_bank, cursor_bank, wire_text, "cursor")]
 
 
 def _slice_tail_token_spans(
@@ -117,7 +107,7 @@ def _resolve_token_spans(
     max_tokens: int,
     cursor_bank: str = "OrientTrunk",
 ) -> List[Tuple[str, str, List[int]]]:
-    raw_spans = list(spans) if spans else _segment_wire_text_into_spans(wire_text, cursor_bank=cursor_bank)
+    raw_spans = list(spans) if spans else _pkg._segment_wire_text_into_spans(wire_text, cursor_bank=cursor_bank)
     tok_spans: List[Tuple[str, str, List[int]]] = []
     for sp in raw_spans:
         ids = list(sp.token_ids) if sp.token_ids is not None else tokenizer.encode(sp.text, add_special_tokens=False)
@@ -127,7 +117,7 @@ def _resolve_token_spans(
         rb, rl, rids = tok_spans[-1]
         del rb
         tok_spans[-1] = (cursor_bank, rl, rids)
-    return _slice_tail_token_spans(tok_spans, max_tokens)
+    return _pkg._slice_tail_token_spans(tok_spans, max_tokens)
 
 
 def _upgrade_cache_grad_safe(pkv: Any) -> Any:
@@ -148,7 +138,7 @@ def _upgrade_cache_grad_safe(pkv: Any) -> Any:
                     self_ly.recurrent_states[state_idx] = rec
                 return self_ly.recurrent_states[state_idx]
 
-            ly.update_recurrent_state = types.MethodType(_upd_rec, ly)
+            ly.update_recurrent_state = _pkg.types.MethodType(_upd_rec, ly)
     return pkv
 
 
@@ -158,7 +148,7 @@ def _make_grad_safe_dynamic_cache(model: torch.nn.Module) -> Any:
         from ..scopes.head_and_patchscope import _resolve_language_config
 
         cfg = _resolve_language_config(model)
-        return _upgrade_cache_grad_safe(DynamicCache(config=cfg))
+        return _pkg._upgrade_cache_grad_safe(DynamicCache(config=cfg))
     except Exception:
         return None
 
@@ -169,14 +159,14 @@ def _mount_bank_grad_safe(
     req_bank: str,
     active_bank: Optional[str],
 ) -> str:
-    bank = resolve_fallback_bank_key(req_bank, manifest.get("banks", {})) if manifest else "Base"
+    bank = _pkg.resolve_fallback_bank_key(req_bank, manifest.get("banks", {})) if manifest else "Base"
     if manifest and bank != active_bank:
-        if torch.is_grad_enabled():
+        if _pkg.torch.is_grad_enabled():
             for blk in mounter.layers:
                 mlp = blk.mlp
                 for attr in ("gate_proj", "up_proj", "down_proj"):
                     proj = getattr(mlp, attr)
-                    proj.weight = torch.nn.Parameter(proj.weight.detach().clone(), requires_grad=False)
+                    proj.weight = _pkg.torch.nn.Parameter(proj.weight.detach().clone(), requires_grad=False)
         mounter.mount(bank)
     return bank
 
@@ -195,7 +185,7 @@ def _run_token_sliced_mlp_fallback(
     """Fallback for toy test models whose `forward()` returns `past_key_values=None`."""
     if not manifest or len(token_spans) <= 1:
         if manifest and token_spans:
-            _mount_bank_grad_safe(mounter, manifest, token_spans[-1][0], None)
+            _pkg._mount_bank_grad_safe(mounter, manifest, token_spans[-1][0], None)
         kw: Dict[str, Any] = {"use_cache": False}
         if output_hidden_states:
             kw["output_hidden_states"] = True
@@ -210,10 +200,10 @@ def _run_token_sliced_mlp_fallback(
     banks_map = manifest.get("banks", {})
     for req_b, _rl, s_ids in token_spans:
         nxt = cur + len(s_ids)
-        ranges.append((cur, nxt, resolve_fallback_bank_key(req_b, banks_map)))
+        ranges.append((cur, nxt, _pkg.resolve_fallback_bank_key(req_b, banks_map)))
         cur = nxt
 
-    layers = _get_layers(model)
+    layers = _pkg._get_layers(model)
     orig_forwards = [blk.mlp.forward for blk in layers]
     try:
         for li, blk in enumerate(layers):
@@ -227,9 +217,9 @@ def _run_token_sliced_mlp_fallback(
                     pieces: List[torch.Tensor] = []
                     active_b: Optional[str] = None
                     for lo_s, hi_s, b_s in ranges:
-                        active_b = _mount_bank_grad_safe(mounter, manifest, b_s, active_b)
+                        active_b = _pkg._mount_bank_grad_safe(mounter, manifest, b_s, active_b)
                         pieces.append(fn_orig(x[:, lo_s:hi_s, :]))
-                    return torch.cat(pieces, dim=1)
+                    return _pkg.torch.cat(pieces, dim=1)
 
                 return _sliced_fwd
 
@@ -247,7 +237,7 @@ def _run_token_sliced_mlp_fallback(
     finally:
         for blk, orig_fn in zip(layers, orig_forwards):
             blk.mlp.forward = orig_fn
-        _mount_bank_grad_safe(mounter, manifest, token_spans[-1][0], None)
+        _pkg._mount_bank_grad_safe(mounter, manifest, token_spans[-1][0], None)
     return out
 
 
@@ -280,19 +270,19 @@ class _IncrementalSpanScheduledModelProxy:
         if input_ids is None or not self._manifest or len(self._token_spans) <= 1:
             if self._manifest and self._token_spans:
                 self._mounter.mount(
-                    resolve_fallback_bank_key(self._token_spans[-1][0], self._manifest.get("banks", {}))
+                    _pkg.resolve_fallback_bank_key(self._token_spans[-1][0], self._manifest.get("banks", {}))
                 )
             return self._model(*args, **kwargs)
 
         seq_len = int(input_ids.shape[1])
         span_total = sum(len(ids) for _, _, ids in self._token_spans)
         spans_use = (
-            _slice_tail_token_spans(self._token_spans, seq_len)
+            _pkg._slice_tail_token_spans(self._token_spans, seq_len)
             if span_total >= seq_len
             else list(self._token_spans)
         )
         if sum(len(ids) for _, _, ids in spans_use) != seq_len:
-            return _run_token_sliced_mlp_fallback(
+            return _pkg._run_token_sliced_mlp_fallback(
                 self._model,
                 self._mounter,
                 self._manifest,
@@ -301,7 +291,7 @@ class _IncrementalSpanScheduledModelProxy:
                 output_hidden_states=output_hidden_states,
             )
 
-        layers = _get_layers(self._model)
+        layers = _pkg._get_layers(self._model)
         lm = getattr(getattr(self._model, "model", self._model), "language_model", getattr(self._model, "model", self._model))
         final_norm = getattr(lm, "norm", None) or getattr(self._model, "norm", None)
 
@@ -339,7 +329,7 @@ class _IncrementalSpanScheduledModelProxy:
                         h_in = a[0] if len(a) > 0 else kw["hidden_states"]
                         rec_pre_in[m_id].append(h_in.detach())
                         pe = kw.get("position_embeddings", a[1] if len(a) > 1 else None)
-                        if isinstance(pe, tuple) and len(pe) == 2 and isinstance(pe[0], torch.Tensor):
+                        if isinstance(pe, tuple) and len(pe) == 2 and isinstance(pe[0], _pkg.torch.Tensor):
                             rec_pos_emb.setdefault(m_id, []).append((pe[0].detach(), pe[1].detach()))
 
                     return _pre
@@ -363,7 +353,7 @@ class _IncrementalSpanScheduledModelProxy:
 
             for seg_i, (req_b, _rl, seg_ids) in enumerate(spans_use):
                 seg_len = len(seg_ids)
-                active_b = _mount_bank_grad_safe(self._mounter, self._manifest, req_b, active_b)
+                active_b = _pkg._mount_bank_grad_safe(self._mounter, self._manifest, req_b, active_b)
                 out_s = self._model(
                     input_ids=input_ids[:, offset : offset + seg_len],
                     past_key_values=past,
@@ -388,7 +378,7 @@ class _IncrementalSpanScheduledModelProxy:
                 mod._forward_hooks.update(fwd_h)
 
         if fallback_needed:
-            return _run_token_sliced_mlp_fallback(
+            return _pkg._run_token_sliced_mlp_fallback(
                 self._model,
                 self._mounter,
                 self._manifest,
@@ -398,17 +388,17 @@ class _IncrementalSpanScheduledModelProxy:
             )
 
         # Ensure target cursor span's bank remains mounted for post-forward receptor weight reads:
-        _mount_bank_grad_safe(self._mounter, self._manifest, spans_use[-1][0], active_b)
+        _pkg._mount_bank_grad_safe(self._mounter, self._manifest, spans_use[-1][0], active_b)
 
         for mod, pre_h, pre_kw, fwd_h in stashed:
             mid = id(mod)
             if not rec_pre_in[mid]:
                 continue
-            full_in = torch.cat(rec_pre_in[mid], dim=1)
+            full_in = _pkg.torch.cat(rec_pre_in[mid], dim=1)
             kw_rep: Dict[str, Any] = {}
             if mid in rec_pos_emb and len(rec_pos_emb[mid]) == len(rec_pre_in[mid]):
-                cos_all = torch.cat([p[0] for p in rec_pos_emb[mid]], dim=1)
-                sin_all = torch.cat([p[1] for p in rec_pos_emb[mid]], dim=1)
+                cos_all = _pkg.torch.cat([p[0] for p in rec_pos_emb[mid]], dim=1)
+                sin_all = _pkg.torch.cat([p[1] for p in rec_pos_emb[mid]], dim=1)
                 kw_rep["position_embeddings"] = (cos_all, sin_all)
             for hid, h_fn in pre_h.items():
                 if pre_kw.get(hid, False):
@@ -416,17 +406,17 @@ class _IncrementalSpanScheduledModelProxy:
                 else:
                     h_fn(mod, (full_in,))
             if rec_fwd_out[mid]:
-                full_out = torch.cat(rec_fwd_out[mid], dim=1)
+                full_out = _pkg.torch.cat(rec_fwd_out[mid], dim=1)
                 for _hid, h_fn in fwd_h.items():
                     h_fn(mod, (full_in,), full_out)
 
         full_hs = (
-            tuple(torch.cat([ch[l_i] for ch in hs_chunks], dim=1) for l_i in range(len(hs_chunks[0])))
+            tuple(_pkg.torch.cat([ch[l_i] for ch in hs_chunks], dim=1) for l_i in range(len(hs_chunks[0])))
             if (output_hidden_states and hs_chunks)
             else None
         )
-        full_logits = torch.cat(logits_chunks, dim=1)
-        return SimpleNamespace(logits=full_logits, hidden_states=full_hs, past_key_values=past)
+        full_logits = _pkg.torch.cat(logits_chunks, dim=1)
+        return _pkg.SimpleNamespace(logits=full_logits, hidden_states=full_hs, past_key_values=past)
 
 
 def _compute_branch_forward_and_span_atp(
@@ -447,8 +437,8 @@ def _compute_branch_forward_and_span_atp(
     `Probe Schema`, `<tool_response> Rows`, `Current Plan:`).
     """
     device = next(model.parameters()).device
-    layers = _get_layers(model)
-    w_u, final_norm_w = _get_unembedding_and_final_norm(model)
+    layers = _pkg._get_layers(model)
+    w_u, final_norm_w = _pkg._get_unembedding_and_final_norm(model)
     w_u = w_u.to(device)
     final_norm_w = final_norm_w.to(device)
 
@@ -472,7 +462,7 @@ def _compute_branch_forward_and_span_atp(
         def hook(_mod, _args, output):
             hidden = output[0] if isinstance(output, tuple) else output
             chunk = hidden[0, -tail_tokens:].detach().float()
-            states[li] = (torch.cat([states[li], chunk]) if li in states else chunk)[-tail_tokens:].clone()
+            states[li] = (_pkg.torch.cat([states[li], chunk]) if li in states else chunk)[-tail_tokens:].clone()
         return hook
 
     def capture_final(box: Dict[int, torch.Tensor], li: int):
@@ -480,7 +470,7 @@ def _compute_branch_forward_and_span_atp(
             box[li] = args[0][0, -1:].detach().float().clone()
         return hook
 
-    with torch.no_grad(), CartridgeBankMounter(model, manifest) as mounter, ExitStack() as cleanup:
+    with _pkg.torch.no_grad(), _pkg.CartridgeBankMounter(model, manifest) as mounter, _pkg.ExitStack() as cleanup:
         for li, blk in enumerate(layers):
             cleanup.callback(blk.input_layernorm.register_forward_pre_hook(capture_final(pre_in_box, li)).remove)
             cleanup.callback(blk.post_attention_layernorm.register_forward_pre_hook(capture_final(pre_mlp_box, li)).remove)
@@ -489,12 +479,12 @@ def _compute_branch_forward_and_span_atp(
         past = None
         active = None
         for req_bank, _role, ids in token_spans:
-            bank = resolve_fallback_bank_key(req_bank, banks) if manifest else "Base"
+            bank = _pkg.resolve_fallback_bank_key(req_bank, banks) if manifest else "Base"
             if manifest and bank != active:
                 mounter.mount(bank)
                 active = bank
             out = model(
-                input_ids=torch.tensor([ids], device=device),
+                input_ids=_pkg.torch.tensor([ids], device=device),
                 past_key_values=past,
                 use_cache=True,
                 logits_to_keep=1,
@@ -506,18 +496,18 @@ def _compute_branch_forward_and_span_atp(
     tok_labels = [repr(tokenizer.decode([tid]))[1:-1][:10] for tid in ids_tail]
     n_layers = len(layers)
     n_tail = len(ids_tail)
-    diff_grid = np.zeros((n_layers, n_tail), dtype=np.float32)
+    diff_grid = _pkg.np.zeros((n_layers, n_tail), dtype=_pkg.np.float32)
     top1_grid: List[List[str]] = []
     attn_deltas: List[torch.Tensor] = []
     mlp_deltas: List[torch.Tensor] = []
 
-    lm_inner = _unwrap_language_model(model)
+    lm_inner = _pkg._unwrap_language_model(model)
     final_norm_mod = getattr(lm_inner, "norm", None) or getattr(model, "norm", None)
-    eps_final = _get_norm_eps(final_norm_mod, model=model)
+    eps_final = _pkg._get_norm_eps(final_norm_mod, model=model)
 
     for l_idx in range(n_layers):
         h_seq = states[l_idx]
-        rms = torch.sqrt(h_seq.pow(2).mean(dim=-1, keepdim=True) + eps_final)
+        rms = _pkg.torch.sqrt(h_seq.pow(2).mean(dim=-1, keepdim=True) + eps_final)
         logits_tail = ((h_seq / rms) * final_norm_w.unsqueeze(0)) @ w_u.T
         diff_grid[l_idx] = (logits_tail[:, pos_tok_id] - logits_tail[:, neg_tok_id]).cpu().numpy()
         top1_grid.append(
@@ -527,12 +517,12 @@ def _compute_branch_forward_and_span_atp(
         mlp_deltas.append(h_seq[-1] - pre_mlp_box[l_idx][-1])
 
     h_final = states[n_layers - 1][-1]
-    final_rms = float(torch.sqrt(h_final.pow(2).mean() + eps_final).item())
+    final_rms = float(_pkg.torch.sqrt(h_final.pow(2).mean() + eps_final).item())
     u_dla = ((w_u[pos_tok_id] - w_u[neg_tok_id]) * final_norm_w) / final_rms
-    attn_dla = [float(torch.dot(da, u_dla).item()) for da in attn_deltas]
-    mlp_dla = [float(torch.dot(dm, u_dla).item()) for dm in mlp_deltas]
+    attn_dla = [float(_pkg.torch.dot(da, u_dla).item()) for da in attn_deltas]
+    mlp_dla = [float(_pkg.torch.dot(dm, u_dla).item()) for dm in mlp_deltas]
     vocab_len = int(out_logits.shape[0])
-    resolved_modes = resolve_mode_token_ids(tokenizer, vocab_len)
+    resolved_modes = _pkg.resolve_mode_token_ids(tokenizer, vocab_len)
     mode_logits = {
         m: float(out_logits[tid].item())
         for m, tid in resolved_modes.items()
@@ -550,7 +540,7 @@ def _compute_branch_forward_and_span_atp(
 
     # 2. First-order `AtP*` (`|grad ⊙ embed|`) over upstream context-window spans (bounded to last 2048 tokens):
     max_atp_toks = 2048
-    atp_token_spans = _slice_tail_token_spans(token_spans, max_atp_toks)
+    atp_token_spans = _pkg._slice_tail_token_spans(token_spans, max_atp_toks)
     atp_ids = all_ids[-max_atp_toks:]
     atp_roles = role_by_tok[-max_atp_toks:]
     span_buckets = {
@@ -564,21 +554,21 @@ def _compute_branch_forward_and_span_atp(
     top_atp_tokens: List[Tuple[str, str, float]] = []
     try:
         emb_layer = model.get_input_embeddings()
-        with CartridgeBankMounter(model, manifest) as mounter:
-            inp = torch.tensor([atp_ids], device=device)
+        with _pkg.CartridgeBankMounter(model, manifest) as mounter:
+            inp = _pkg.torch.tensor([atp_ids], device=device)
             embeds = emb_layer(inp).detach().clone().requires_grad_(True)
             if len(atp_token_spans) <= 1 or not manifest:
                 if manifest and atp_token_spans:
-                    _mount_bank_grad_safe(mounter, manifest, atp_token_spans[-1][0], None)
+                    _pkg._mount_bank_grad_safe(mounter, manifest, atp_token_spans[-1][0], None)
                 out_g = model(inputs_embeds=embeds, use_cache=False, logits_to_keep=1)
             else:
-                past_g = _make_grad_safe_dynamic_cache(model)
+                past_g = _pkg._make_grad_safe_dynamic_cache(model)
                 active_g: Optional[str] = None
                 offset_g = 0
                 out_g = None
                 for seg_i, (req_b, _rl, seg_ids) in enumerate(atp_token_spans):
                     seg_len = len(seg_ids)
-                    active_g = _mount_bank_grad_safe(mounter, manifest, req_b, active_g)
+                    active_g = _pkg._mount_bank_grad_safe(mounter, manifest, req_b, active_g)
                     out_step = model(
                         inputs_embeds=embeds[:, offset_g : offset_g + seg_len, :],
                         past_key_values=past_g,
@@ -586,7 +576,7 @@ def _compute_branch_forward_and_span_atp(
                         logits_to_keep=1,
                     )
                     if seg_i == 0 and getattr(out_step, "past_key_values", None) is None:
-                        out_g = _run_token_sliced_mlp_fallback(
+                        out_g = _pkg._run_token_sliced_mlp_fallback(
                             model,
                             mounter,
                             manifest,
@@ -595,7 +585,7 @@ def _compute_branch_forward_and_span_atp(
                             logits_to_keep=1,
                         )
                         break
-                    past_g = _upgrade_cache_grad_safe(out_step.past_key_values)
+                    past_g = _pkg._upgrade_cache_grad_safe(out_step.past_key_values)
                     out_g = out_step
                     offset_g += seg_len
             margin_obj = out_g.logits[0, -1, pos_tok_id].float() - out_g.logits[0, -1, neg_tok_id].float()
@@ -616,7 +606,7 @@ def _compute_branch_forward_and_span_atp(
                 span_buckets["Prior/Current Plan:"] += frac
             else:
                 span_buckets["Other Framing"] += frac
-        top_idx = np.argsort(-tok_scores)[:8]
+        top_idx = _pkg.np.argsort(-tok_scores)[:8]
         for ti in top_idx:
             top_atp_tokens.append(
                 (repr(tokenizer.decode([atp_ids[int(ti)]]))[1:-1], atp_roles[int(ti)], float(tok_scores[int(ti)] / tot_s))

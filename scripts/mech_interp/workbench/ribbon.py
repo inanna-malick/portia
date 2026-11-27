@@ -1,21 +1,12 @@
 """Measure and render post-router ribbon crossfire."""
 from __future__ import annotations
 
+from .. import workbench as _pkg
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import matplotlib.pyplot as plt
-import numpy as np
-import seaborn as sns
 import torch
-import torch.nn.functional as F
-
-from .trace import MODE_TOKEN_IDS_QWEN35
-from mech_interp.model_hooks import (
-    _get_layers,
-    _get_norm_multiplier,
-    _get_unembedding_and_final_norm,
-)
 
 
 def _resolve_probe_token_id(
@@ -86,31 +77,31 @@ def compute_ribbon_crossfire_and_tail_margins(
     )
 
     X_eval = X_all
-    dh_ribbon = torch.zeros((n_rows, d), dtype=torch.float32)
+    dh_ribbon = _pkg.torch.zeros((n_rows, d), dtype=_pkg.torch.float32)
     ribbon_applied = False
     for aux_l, ents_aux in aux_entries:
         X_aux = tensors.get(f"activations.{aux_l}")
         if X_aux is None or X_aux.shape != X_all.shape:
             continue
-        wg_a = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in ents_aux], dim=0)
-        wu_a = torch.cat([torch.tensor(e["w_up"], dtype=torch.float32) for e in ents_aux], dim=0)
-        wd_a = torch.cat([torch.tensor(e["w_down"], dtype=torch.float32) for e in ents_aux], dim=1)
+        wg_a = _pkg.torch.cat([_pkg.torch.tensor(e["w_gate"], dtype=_pkg.torch.float32) for e in ents_aux], dim=0)
+        wu_a = _pkg.torch.cat([_pkg.torch.tensor(e["w_up"], dtype=_pkg.torch.float32) for e in ents_aux], dim=0)
+        wd_a = _pkg.torch.cat([_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32) for e in ents_aux], dim=1)
         xa_f = X_aux.float()
-        dh_ribbon = dh_ribbon + (F.silu(xa_f @ wg_a.T) * (xa_f @ wu_a.T)) @ wd_a.T
+        dh_ribbon = dh_ribbon + (_pkg.F.silu(xa_f @ wg_a.T) * (xa_f @ wu_a.T)) @ wd_a.T
         ribbon_applied = True
 
     if ribbon_applied and R_dst_f is not None:
         geom = meta.get("compiler_weight_geometry") or {}
         if "target_post_attn_norm_weight" in geom:
-            gamma_dst = torch.tensor(geom["target_post_attn_norm_weight"], dtype=torch.float32)
+            gamma_dst = _pkg.torch.tensor(geom["target_post_attn_norm_weight"], dtype=_pkg.torch.float32)
         elif model is not None:
-            layers_m = _get_layers(model)
+            layers_m = _pkg._get_layers(model)
             dev_m = next(model.parameters()).device
-            gamma_dst = _get_norm_multiplier(
+            gamma_dst = _pkg._get_norm_multiplier(
                 layers_m[min(target_layer, len(layers_m) - 1)].post_attention_layernorm, d, dev_m
             ).cpu()
         else:
-            gamma_dst = torch.ones(d, dtype=torch.float32)
+            gamma_dst = _pkg.torch.ones(d, dtype=_pkg.torch.float32)
         h_post_rib = R_dst_f + dh_ribbon
         rms_rib = h_post_rib.pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
         X_eval = (h_post_rib / rms_rib) * gamma_dst.unsqueeze(0)
@@ -140,14 +131,14 @@ def compute_ribbon_crossfire_and_tail_margins(
         rib_pre = dh_ribbon[sorted(set(pre_idx))]
         rib_dat = dh_ribbon[sorted(set(data_idx))]
         dat_norms = rib_dat.norm(dim=-1)
-        ribbon_overlap["data_obs_ribbon_norm_q95"] = float(np.quantile(dat_norms.numpy(), 0.95))
+        ribbon_overlap["data_obs_ribbon_norm_q95"] = float(_pkg.np.quantile(dat_norms.numpy(), 0.95))
         pre_active = rib_pre[rib_pre.norm(dim=-1) > 1e-2]
         dat_active = rib_dat[dat_norms > 1e-2]
         if pre_active.shape[0] > 0 and dat_active.shape[0] > 0:
-            cos_mat = F.normalize(pre_active, dim=-1) @ F.normalize(dat_active, dim=-1).T
+            cos_mat = _pkg.F.normalize(pre_active, dim=-1) @ _pkg.F.normalize(dat_active, dim=-1).T
             flat_cos = cos_mat.reshape(-1).numpy()
-            ribbon_overlap["max_ribbon_cos"] = float(np.max(flat_cos))
-            ribbon_overlap["q95_ribbon_cos"] = float(np.quantile(flat_cos, 0.95))
+            ribbon_overlap["max_ribbon_cos"] = float(_pkg.np.max(flat_cos))
+            ribbon_overlap["q95_ribbon_cos"] = float(_pkg.np.quantile(flat_cos, 0.95))
 
     # Group target_layer OrientTrunk entries per rule
     raw_tgt = sorted(
@@ -164,8 +155,8 @@ def compute_ribbon_crossfire_and_tail_margins(
             runs: List[List[Dict[str, Any]]] = []
             run_wds: List[torch.Tensor] = []
             for e in raw_tgt:
-                w_u_dir = F.normalize(torch.tensor(e["w_down"], dtype=torch.float32).sum(dim=1), dim=0)
-                if not runs or float(torch.dot(w_u_dir, run_wds[-1]).item()) < 0.9999:
+                w_u_dir = _pkg.F.normalize(_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32).sum(dim=1), dim=0)
+                if not runs or float(_pkg.torch.dot(w_u_dir, run_wds[-1]).item()) < 0.9999:
                     runs.append([e])
                     run_wds.append(w_u_dir)
                 else:
@@ -181,7 +172,7 @@ def compute_ribbon_crossfire_and_tail_margins(
     rule_ids = [ob["obligation_id"] for ob in obligations]
     rule_modes = {ob["obligation_id"]: str(ob.get("expected_mode") or "") for ob in obligations}
     R_cnt = len(rule_ids)
-    bleed_q95 = np.zeros((R_cnt, R_cnt), dtype=np.float64)
+    bleed_q95 = _pkg.np.zeros((R_cnt, R_cnt), dtype=_pkg.np.float64)
 
     compiled_tensors: Dict[str, Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
     for rid in rule_ids:
@@ -189,9 +180,9 @@ def compute_ribbon_crossfire_and_tail_margins(
         if not ents:
             compiled_tensors[rid] = None
         else:
-            wg = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in ents], dim=0)
-            wu = torch.cat([torch.tensor(e["w_up"], dtype=torch.float32) for e in ents], dim=0)
-            wd = torch.cat([torch.tensor(e["w_down"], dtype=torch.float32) for e in ents], dim=1)
+            wg = _pkg.torch.cat([_pkg.torch.tensor(e["w_gate"], dtype=_pkg.torch.float32) for e in ents], dim=0)
+            wu = _pkg.torch.cat([_pkg.torch.tensor(e["w_up"], dtype=_pkg.torch.float32) for e in ents], dim=0)
+            wd = _pkg.torch.cat([_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32) for e in ents], dim=1)
             compiled_tensors[rid] = (wg, wu, wd)
 
     max_cross_bleed = 0.0
@@ -206,9 +197,9 @@ def compute_ribbon_crossfire_and_tail_margins(
             if not r_indices:
                 continue
             X_sub = X_eval[r_indices]
-            dh_sub = (F.silu(X_sub @ wg_s.T) * (X_sub @ wu_s.T)) @ wd_s.T
+            dh_sub = (_pkg.F.silu(X_sub @ wg_s.T) * (X_sub @ wu_s.T)) @ wd_s.T
             l2_vals = dh_sub.norm(dim=-1).numpy()
-            q95_val = float(np.quantile(l2_vals, 0.95))
+            q95_val = float(_pkg.np.quantile(l2_vals, 0.95))
             bleed_q95[s_i, e_j] = q95_val
             if s_i != e_j and rule_modes[src_rid] != rule_modes[eval_rid] and q95_val > max_cross_bleed:
                 max_cross_bleed = q95_val
@@ -217,31 +208,31 @@ def compute_ribbon_crossfire_and_tail_margins(
     # Mode readout directions for tail-margin (`mean` vs `q05` vs `min`)
     mode_vecs: Dict[str, torch.Tensor] = {}
     if model is not None:
-        w_u_m, fn_m = _get_unembedding_and_final_norm(model)
+        w_u_m, fn_m = _pkg._get_unembedding_and_final_norm(model)
         w_eff_m = (w_u_m.cpu() * fn_m.cpu().unsqueeze(0)).float()
         v_sz = int(w_eff_m.shape[0])
-        for m_name, tid in MODE_TOKEN_IDS_QWEN35.items():
+        for m_name, tid in _pkg.MODE_TOKEN_IDS_QWEN35.items():
             mode_vecs[m_name] = w_eff_m[min(tid, v_sz - 1)]
     else:
         for rid in rule_ids:
             m_name = rule_modes[rid]
             pack = compiled_tensors[rid]
             if m_name and pack is not None and m_name not in mode_vecs:
-                mode_vecs[m_name] = F.normalize(pack[2].sum(dim=1), dim=0)
+                mode_vecs[m_name] = _pkg.F.normalize(pack[2].sum(dim=1), dim=0)
 
     all_packs = [p for p in compiled_tensors.values() if p is not None]
     rule_margin_tails: Dict[str, Dict[str, float]] = {}
     if all_packs and len(mode_vecs) >= 2:
-        wg_all = torch.cat([p[0] for p in all_packs], dim=0)
-        wu_all = torch.cat([p[1] for p in all_packs], dim=0)
-        wd_all = torch.cat([p[2] for p in all_packs], dim=1)
+        wg_all = _pkg.torch.cat([p[0] for p in all_packs], dim=0)
+        wu_all = _pkg.torch.cat([p[1] for p in all_packs], dim=0)
+        wd_all = _pkg.torch.cat([p[2] for p in all_packs], dim=1)
         for rid in rule_ids:
             r_indices = eval_rows_by_rule[rid]
             exp_m = rule_modes[rid]
             if not r_indices or exp_m not in mode_vecs:
                 continue
             X_sub = X_eval[r_indices]
-            dh_tot = (F.silu(X_sub @ wg_all.T) * (X_sub @ wu_all.T)) @ wd_all.T
+            dh_tot = (_pkg.F.silu(X_sub @ wg_all.T) * (X_sub @ wu_all.T)) @ wd_all.T
             if R_dst_f is not None:
                 h_post = R_dst_f[r_indices] + dh_ribbon[r_indices] + dh_tot
                 rms = h_post.pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
@@ -250,12 +241,12 @@ def compute_ribbon_crossfire_and_tail_margins(
                 h_for_logit = dh_tot
             pos_scores = h_for_logit @ mode_vecs[exp_m]
             other_ms = [v for k, v in mode_vecs.items() if k != exp_m]
-            neg_mat = h_for_logit @ torch.stack(other_ms, dim=1)
+            neg_mat = h_for_logit @ _pkg.torch.stack(other_ms, dim=1)
             margins = (pos_scores - neg_mat.max(dim=1).values).numpy()
             rule_margin_tails[rid] = {
-                "mean": float(np.mean(margins)),
-                "q05": float(np.quantile(margins, 0.05)),
-                "min": float(np.min(margins)),
+                "mean": float(_pkg.np.mean(margins)),
+                "q05": float(_pkg.np.quantile(margins, 0.05)),
+                "min": float(_pkg.np.min(margins)),
             }
 
     return {
@@ -274,24 +265,24 @@ def render_ribbon_crossfire_and_post_router_gqa_card(
     out_png: Path,
 ) -> Path:
     """Render `fig5_ribbon_crossfire_and_post_router_gqa.png`."""
-    fig, axes = plt.subplots(1, 2, figsize=(19.2, 8.6), dpi=160, constrained_layout=True)
+    fig, axes = _pkg.plt.subplots(1, 2, figsize=(19.2, 8.6), dpi=160, constrained_layout=True)
     ax_l, ax_r = axes[0], axes[1]
 
     rids = crossfire_data.get("rule_ids") or []
-    mat = np.asarray(crossfire_data.get("bleed_q95_matrix") or [], dtype=np.float64)
+    mat = _pkg.np.asarray(crossfire_data.get("bleed_q95_matrix") or [], dtype=_pkg.np.float64)
     if rids and mat.ndim == 2 and mat.shape[0] == len(rids):
         short_r = [r.split("_")[0] + ("_" + r.split("_")[1] if "_" in r else "") for r in rids]
-        annot = np.empty(mat.shape, dtype=object)
+        annot = _pkg.np.empty(mat.shape, dtype=object)
         for i in range(mat.shape[0]):
             for j in range(mat.shape[1]):
                 v = float(mat[i, j])
                 annot[i, j] = f"{v:.1f}" if v >= 1.5 else ""
-        sns.heatmap(
+        _pkg.sns.heatmap(
             mat,
             ax=ax_l,
             cmap="YlOrRd",
             vmin=0.0,
-            vmax=max(float(np.max(mat)), 10.0),
+            vmax=max(float(_pkg.np.max(mat)), 10.0),
             annot=annot,
             fmt="",
             annot_kws={"size": 6.4, "weight": "bold"},
@@ -332,7 +323,7 @@ def render_ribbon_crossfire_and_post_router_gqa_card(
         ("logit_margin", "Final Logit\nMargin"),
     ]
     if traces:
-        x = np.arange(len(stage_keys))
+        x = _pkg.np.arange(len(stage_keys))
         series_list = list(traces.items())
         width = 0.80 / max(1, len(series_list))
         palette = ["#8c96c6", "#d95f02", "#74c476", "#1b9e77"]
@@ -377,5 +368,5 @@ def render_ribbon_crossfire_and_post_router_gqa_card(
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=160)
-    plt.close(fig)
+    _pkg.plt.close(fig)
     return out_png

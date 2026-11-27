@@ -1,31 +1,16 @@
 """Orient and latch the tentative opcode for isolated and sibling turns."""
 from __future__ import annotations
 
-from pathlib import Path
+from .. import step_batcher as _pkg
+
 from typing import Any
 
 import torch
 
-from ...deflation import DEFAULT_MAX_RUT_LAG, EMPIRICAL_OUTLIER_COORDS
-from ...kv_snapshots import capture_tip_crop_checkpoint, create_inkling_loop_cache
-from ..gpu_deflator import (
-    DEFAULT_DEFLATOR_STEM_TOKENS,
-    GpuVisit41DeflationStepper,
-    append_cgs2_orthonormal_column,
-)
-from .batch_loop import (
-    BatchStepCursor,
-    BatchStepResult,
-    _sample_branch_from_logits,
-    compute_lane_basis_sha256,
-)
-from .capture import (
-    _CapturedAnchorPayload,
-    _discover_semantic_spans_from_tokens,
-    resolve_anchor_site_steps,
-)
-from worker_common.banks import AnchorKind, BASE_BANK, LoopSiteKey
-from worker_common.inkling_loop_pass import VISIT_41_COMMITMENT_IDX
+from ..gpu_deflator import GpuVisit41DeflationStepper
+from .batch_loop import BatchStepResult
+from .capture import _CapturedAnchorPayload
+from worker_common.banks import LoopSiteKey
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 
@@ -33,9 +18,9 @@ def _make_seeded_generator(seed_u64: int, device: torch.device) -> torch.Generat
     """Create a `torch.Generator` seeded with `(seed_u64 % 2^64)`."""
     masked = int(seed_u64) % (1 << 64)
     try:
-        gen = torch.Generator(device=device)
+        gen = _pkg.torch.Generator(device=device)
     except RuntimeError:
-        gen = torch.Generator(device="cpu")
+        gen = _pkg.torch.Generator(device="cpu")
     gen.manual_seed(masked)
     return gen
 
@@ -44,14 +29,14 @@ def _make_lookahead_generator(seed: Any, device: torch.device) -> torch.Generato
     """Isolate Beat-2 lookahead RNG as `(seed + 503) % 2^64` so lookahead never perturbs main RNG."""
     if seed is None:
         return None
-    return _make_seeded_generator((int(seed) + 503) % (1 << 64), device)
+    return _pkg._make_seeded_generator((int(seed) + 503) % (1 << 64), device)
 
 
 class _OptionCOrient:
     def _pack_step_anchor(self, step_res: BatchStepResult) -> _CapturedAnchorPayload | None:
         if step_res.anchor_mlp_in_bf16 is None or step_res.anchor_resid_post_bf16 is None:
             return None
-        return _CapturedAnchorPayload(
+        return _pkg._CapturedAnchorPayload(
             mlp_in_bf16=step_res.anchor_mlp_in_bf16,
             resid_post_bf16=step_res.anchor_resid_post_bf16,
             router_ids_i32=step_res.anchor_router_ids_i32,
@@ -80,7 +65,7 @@ class _OptionCOrient:
         if chk_fn is not None:
             chk_fn(self.slot_id)
         if len(chunk_ids) == 1:
-            step_res = yield BatchStepCursor(
+            step_res = yield _pkg.BatchStepCursor(
                 slot=self.slot,
                 token_id=chunk_ids[0],
                 resolved_bank=bank_key,
@@ -108,7 +93,7 @@ class _OptionCOrient:
                 clause_token_spans=self.clause_spans,
                 clause_mass_acc=self.clause_mass_acc,
             )
-            step_res_last = yield BatchStepCursor(
+            step_res_last = yield _pkg.BatchStepCursor(
                 slot=self.slot,
                 token_id=chunk_ids[-1],
                 resolved_bank=bank_key,
@@ -147,7 +132,7 @@ class _OptionCOrient:
         from ...engine import TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MESSAGE_TOOL
 
         if self.slot.cache is None:
-            self.slot.cache = create_inkling_loop_cache(self.eng.text_config, device=self.eng.device)
+            self.slot.cache = _pkg.create_inkling_loop_cache(self.eng.text_config, device=self.eng.device)
         self.seq_len_before = int(self.slot.cache.get_seq_length())
         has_prior_tool_msg = any(
             int(t) == TOK_MESSAGE_TOOL for t in self.slot.session_token_ids[:self.seq_len_before]
@@ -162,7 +147,7 @@ class _OptionCOrient:
             self.slot.role_bank = self.resolved_role_bank
 
         self.clause_mass_acc: torch.Tensor | None = (
-            torch.zeros((len(self.clause_spans),), dtype=torch.float64, device=self.eng.device)
+            _pkg.torch.zeros((len(self.clause_spans),), dtype=_pkg.torch.float64, device=self.eng.device)
             if self.clause_spans
             else None
         )
@@ -170,7 +155,7 @@ class _OptionCOrient:
         self.emit_states_blob = bool(self.req.get("emit_states_blob", False))
         raw_states_out = self.req.get("states_safetensors_out")
         self.states_out_path = (
-            Path(str(raw_states_out))
+            _pkg.Path(str(raw_states_out))
             if raw_states_out is not None and str(raw_states_out).strip()
             else None
         )
@@ -184,7 +169,7 @@ class _OptionCOrient:
             [int(s) for s in raw_explicit_anchor_steps]
             if (self.need_anchors and raw_explicit_anchor_steps)
             else (
-                resolve_anchor_site_steps(
+                _pkg.resolve_anchor_site_steps(
                     self.states_out_path,
                     self.capture_sites,
                     self.eng.topology.total_visit_steps,
@@ -195,7 +180,7 @@ class _OptionCOrient:
             )
         )
         self.anchor_named_spans: list[tuple[str, int, int]] | None = (
-            _discover_semantic_spans_from_tokens(self.slot.session_token_ids[:self.seq_len_before], self.clause_spans)
+            _pkg._discover_semantic_spans_from_tokens(self.slot.session_token_ids[:self.seq_len_before], self.clause_spans)
             if self.need_anchors
             else None
         )
@@ -204,12 +189,12 @@ class _OptionCOrient:
 
         self.raw_deflator_spec = self.req.get("visit41_deflator")
         if isinstance(self.raw_deflator_spec, dict):
-            deflator_budget = max(0, int(self.raw_deflator_spec.get("stem_tokens", DEFAULT_DEFLATOR_STEM_TOKENS)))
+            deflator_budget = max(0, int(self.raw_deflator_spec.get("stem_tokens", _pkg.DEFAULT_DEFLATOR_STEM_TOKENS)))
         else:
-            deflator_budget = DEFAULT_DEFLATOR_STEM_TOKENS
+            deflator_budget = _pkg.DEFAULT_DEFLATOR_STEM_TOKENS
         prior_v41_hist = list(self.slot.visit41_turn_history)
         if self.raw_deflator_spec is not None:
-            self.deflator = GpuVisit41DeflationStepper.from_wire_spec(
+            self.deflator = _pkg.GpuVisit41DeflationStepper.from_wire_spec(
                 self.raw_deflator_spec,
                 d_model=self.eng.d_model,
                 device=self.eng.device,
@@ -219,15 +204,15 @@ class _OptionCOrient:
                 blob_store=getattr(self.eng, "blob_store", None),
             )
         else:
-            self.deflator = GpuVisit41DeflationStepper(
-                mu_bg=torch.zeros((self.eng.d_model,), dtype=torch.float64, device=self.eng.device),
-                q_k=torch.empty((self.eng.d_model, 0), dtype=torch.float64, device=self.eng.device),
+            self.deflator = _pkg.GpuVisit41DeflationStepper(
+                mu_bg=_pkg.torch.zeros((self.eng.d_model,), dtype=_pkg.torch.float64, device=self.eng.device),
+                q_k=_pkg.torch.empty((self.eng.d_model, 0), dtype=_pkg.torch.float64, device=self.eng.device),
                 gamma=1.0,
                 max_tokens=deflator_budget,
                 stem_tokens=deflator_budget,
                 rut_cosine_threshold=0.98,
                 auto_deflate_on_rut=True,
-                max_rut_lag=DEFAULT_MAX_RUT_LAG,
+                max_rut_lag=_pkg.DEFAULT_MAX_RUT_LAG,
                 prior_turn_history=prior_v41_hist,
                 device=self.eng.device,
                 armed=False,
@@ -238,13 +223,13 @@ class _OptionCOrient:
         self.plan_hdr_token_ids: list[int] = []
         self.plan_body_token_ids: list[int] = []
         self.plan_section_md: str | None = None
-        self.resolved_plan_bank = BASE_BANK
+        self.resolved_plan_bank = _pkg.BASE_BANK
         self.thinking_truncated = False
 
 
         want_digest_anchor = (
             self.need_anchors
-            and AnchorKind.POST_PROBE_DIGEST.value in self.parsed_anchor_kinds
+            and _pkg.AnchorKind.POST_PROBE_DIGEST.value in self.parsed_anchor_kinds
             and has_prior_tool_msg
         )
         self.handoff_logits_snapshot: torch.Tensor | None = None
@@ -260,11 +245,11 @@ class _OptionCOrient:
                 want_anchor=self.need_anchors,
             )
             if anc_open is not None:
-                self.captured_anchors_by_kind[AnchorKind.TURN_OPEN_THINK.value] = anc_open
+                self.captured_anchors_by_kind[_pkg.AnchorKind.TURN_OPEN_THINK.value] = anc_open
                 if want_digest_anchor:
-                    self.captured_anchors_by_kind[AnchorKind.POST_PROBE_DIGEST.value] = anc_open
+                    self.captured_anchors_by_kind[_pkg.AnchorKind.POST_PROBE_DIGEST.value] = anc_open
 
-            think_utf8 = IncrementalUtf8Decoder()
+            think_utf8 = _pkg.IncrementalUtf8Decoder()
             think_pieces: list[str] = []
             saw_end_orient = self.max_orient_tokens == 0
             want_mid_anchor = self.need_anchors and "cot_mid_realization" in self.parsed_anchor_kinds
@@ -284,7 +269,7 @@ class _OptionCOrient:
                     break
                 self.orient_token_ids.append(t_tid)
                 think_pieces.append(think_utf8.push_token_bytes(self.eng._raw_token_bytes(t_tid), final=False))
-                step_r = yield BatchStepCursor(
+                step_r = yield _pkg.BatchStepCursor(
                     slot=self.slot,
                     token_id=t_tid,
                     resolved_bank=self.resolved_role_bank,
@@ -312,7 +297,7 @@ class _OptionCOrient:
             self.thinking_truncated = self.orient_truncated
 
             # Beat 2 (Lookahead Opcode Latch): checkpoint tip, forward `[200010, 200001]`, sample legal `ExoChannel`
-            self.tip_ckpt = capture_tip_crop_checkpoint(self.slot, max_crop_tokens=2, topology=self.eng.topology)
+            self.tip_ckpt = _pkg.capture_tip_crop_checkpoint(self.slot, max_crop_tokens=2, topology=self.eng.topology)
             self.pre_lookahead_clause_mass = self.clause_mass_acc.clone() if self.clause_mass_acc is not None else None
             post_think = [TOK_END_MESSAGE, TOK_MESSAGE_MODEL]
             cs_orient, anc_handoff = yield from self._forward_chunk_on_slot(
@@ -325,7 +310,7 @@ class _OptionCOrient:
             if cs_orient:
                 self.captured_sites_final.update(cs_orient)
             if anc_handoff is not None:
-                self.captured_anchors_by_kind[AnchorKind.COT_END_HANDOFF.value] = anc_handoff
+                self.captured_anchors_by_kind[_pkg.AnchorKind.COT_END_HANDOFF.value] = anc_handoff
         else:
             self.orient_truncated = False
             self.tip_ckpt = None
@@ -343,12 +328,12 @@ class _OptionCOrient:
             if cs_orient:
                 self.captured_sites_final.update(cs_orient)
             if anc_open is not None:
-                self.captured_anchors_by_kind[AnchorKind.COT_END_HANDOFF.value] = anc_open
+                self.captured_anchors_by_kind[_pkg.AnchorKind.COT_END_HANDOFF.value] = anc_open
                 if want_digest_anchor:
-                    self.captured_anchors_by_kind[AnchorKind.POST_PROBE_DIGEST.value] = anc_open
+                    self.captured_anchors_by_kind[_pkg.AnchorKind.POST_PROBE_DIGEST.value] = anc_open
 
         self.handoff_logits_snapshot = self.slot.last_logits.detach().clone() if self.slot.last_logits is not None else None
-        self.tentative_branch = _sample_branch_from_logits(
+        self.tentative_branch = _pkg._sample_branch_from_logits(
             self.eng,
             self.branches,
             self.slot.last_logits,
@@ -367,7 +352,7 @@ class _SiblingsOrient:
         from worker_common.deflation import sample_sham_orthonormal_basis
 
         q_deflate = self.q_prior.clone()
-        self.q_siblings = torch.empty((self.d_model, 0), dtype=torch.float64, device=self.dev)
+        self.q_siblings = _pkg.torch.empty((self.d_model, 0), dtype=_pkg.torch.float64, device=self.dev)
         self.steppers: list[GpuVisit41DeflationStepper] = []
         self.commitment_vecs: list[torch.Tensor] = []
         self.stem_counts: list[int] = [0 for _ in range(self.k_siblings)]
@@ -377,20 +362,20 @@ class _SiblingsOrient:
 
         def _quantize_lane_basis_f32(q_mat_64: torch.Tensor) -> tuple[torch.Tensor, list[list[float]], str, torch.Tensor]:
             if int(q_mat_64.shape[1]) == 0:
-                empty_f32 = torch.empty((0, self.d_model), dtype=torch.float32)
+                empty_f32 = _pkg.torch.empty((0, self.d_model), dtype=_pkg.torch.float32)
                 return (
                     empty_f32,
                     [],
-                    compute_lane_basis_sha256(empty_f32),
-                    torch.empty((self.d_model, 0), dtype=torch.float64, device=self.dev),
+                    _pkg.compute_lane_basis_sha256(empty_f32),
+                    _pkg.torch.empty((self.d_model, 0), dtype=_pkg.torch.float64, device=self.dev),
                 )
-            rows_f32 = q_mat_64.detach().T.to(device="cpu", dtype=torch.float32).contiguous()
-            rows_f32 = torch.where(rows_f32 == 0.0, torch.zeros_like(rows_f32), rows_f32).contiguous()
-            q_back_64 = rows_f32.T.to(device=self.dev, dtype=torch.float64).contiguous()
-            return rows_f32, rows_f32.tolist(), compute_lane_basis_sha256(rows_f32), q_back_64
+            rows_f32 = q_mat_64.detach().T.to(device="cpu", dtype=_pkg.torch.float32).contiguous()
+            rows_f32 = _pkg.torch.where(rows_f32 == 0.0, _pkg.torch.zeros_like(rows_f32), rows_f32).contiguous()
+            q_back_64 = rows_f32.T.to(device=self.dev, dtype=_pkg.torch.float64).contiguous()
+            return rows_f32, rows_f32.tolist(), _pkg.compute_lane_basis_sha256(rows_f32), q_back_64
 
         self.orient_token_ids: list[list[int]] = [[] for _ in range(self.k_siblings)]
-        think_utf8s: list[IncrementalUtf8Decoder] = [IncrementalUtf8Decoder() for _ in range(self.k_siblings)]
+        think_utf8s: list[IncrementalUtf8Decoder] = [_pkg.IncrementalUtf8Decoder() for _ in range(self.k_siblings)]
         think_pieces: list[list[str]] = [[] for _ in range(self.k_siblings)]
         self.orient_thinking_md: list[str] = ["" for _ in range(self.k_siblings)]
         saw_end_orient: list[bool] = [self.max_orient_tokens == 0 for _ in range(self.k_siblings)]
@@ -410,13 +395,13 @@ class _SiblingsOrient:
 
             for k in range(self.k_siblings):
                 if self.arm_mode == DiscoveryArm.RANDOM.value:
-                    q_lane_basis = torch.empty((self.d_model, 0), dtype=torch.float64, device=self.dev)
+                    q_lane_basis = _pkg.torch.empty((self.d_model, 0), dtype=_pkg.torch.float64, device=self.dev)
                 elif self.arm_mode == DiscoveryArm.SHAM_DEFLATE.value:
-                    keep_m = torch.ones((self.d_model,), dtype=torch.float64, device=self.dev)
+                    keep_m = _pkg.torch.ones((self.d_model,), dtype=_pkg.torch.float64, device=self.dev)
                     for oc in (
                         self.explicit_outlier_coords
                         if self.explicit_outlier_coords is not None
-                        else (() if self.d_model != 2304 else EMPIRICAL_OUTLIER_COORDS)
+                        else (() if self.d_model != 2304 else _pkg.EMPIRICAL_OUTLIER_COORDS)
                     ):
                         if 0 <= int(oc) < self.d_model:
                             keep_m[int(oc)] = 0.0
@@ -434,11 +419,11 @@ class _SiblingsOrient:
                 self.lane_basis_f32_per_sib.append(lb_f32)
                 self.lane_basis_vecs_per_sib.append(lb_vecs)
                 self.lane_basis_sha_per_sib.append(lb_sha)
-                stepper_k = GpuVisit41DeflationStepper(
+                stepper_k = _pkg.GpuVisit41DeflationStepper(
                     mu_bg=self.mu_dev,
                     q_k=q_lane_quant,
                     gamma=self.gamma,
-                    target_visit=VISIT_41_COMMITMENT_IDX,
+                    target_visit=_pkg.VISIT_41_COMMITMENT_IDX,
                     max_tokens=eff_stem + 1,
                     stem_tokens=eff_stem + 1,
                     outlier_coords=self.explicit_outlier_coords,
@@ -461,9 +446,9 @@ class _SiblingsOrient:
                     anchor_mask=[self.need_anchors],
                 )
                 if anc_open_list and anc_open_list[0] is not None:
-                    self.captured_anchors_per_sib[k][AnchorKind.TURN_OPEN_THINK.value] = anc_open_list[0]
+                    self.captured_anchors_per_sib[k][_pkg.AnchorKind.TURN_OPEN_THINK.value] = anc_open_list[0]
                     if self.want_digest_anchor:
-                        self.captured_anchors_per_sib[k][AnchorKind.POST_PROBE_DIGEST.value] = anc_open_list[0]
+                        self.captured_anchors_per_sib[k][_pkg.AnchorKind.POST_PROBE_DIGEST.value] = anc_open_list[0]
 
                 for _ in range(eff_stem):
                     t_logits = self.cur_logits[k].clone()
@@ -500,13 +485,13 @@ class _SiblingsOrient:
                 v_commit_k = stepper_k.harvest_commitment_unit_vector()
                 self.commitment_vecs.append(v_commit_k)
                 prev_deflate_cols = int(q_deflate.shape[1])
-                q_deflate = append_cgs2_orthonormal_column(
+                q_deflate = _pkg.append_cgs2_orthonormal_column(
                     q_deflate,
                     v_commit_k,
                     outlier_keep_mask=stepper_k.outlier_keep_mask,
                 )
                 if int(q_deflate.shape[1]) > prev_deflate_cols:
-                    self.q_siblings = append_cgs2_orthonormal_column(
+                    self.q_siblings = _pkg.append_cgs2_orthonormal_column(
                         self.q_siblings,
                         q_deflate[:, -1],
                         outlier_keep_mask=stepper_k.outlier_keep_mask,
@@ -560,7 +545,7 @@ class _SiblingsOrient:
             for k in range(self.k_siblings):
                 if self.want_mid_anchor and self.orient_mid_snaps_per_sib[k]:
                     snaps_k = self.orient_mid_snaps_per_sib[k]
-                    self.captured_anchors_per_sib[k][AnchorKind.COT_MID_REALIZATION.value] = snaps_k[
+                    self.captured_anchors_per_sib[k][_pkg.AnchorKind.COT_MID_REALIZATION.value] = snaps_k[
                         len(snaps_k) // 2
                     ]
                 self.orient_mid_snaps_per_sib[k].clear()
@@ -590,19 +575,19 @@ class _SiblingsOrient:
                 if cs_b2[k]:
                     self.captured_sites_per_sib[k].update(cs_b2[k])
                 if anc_b2[k] is not None:
-                    self.captured_anchors_per_sib[k][AnchorKind.COT_END_HANDOFF.value] = anc_b2[k]  # type: ignore[assignment]
+                    self.captured_anchors_per_sib[k][_pkg.AnchorKind.COT_END_HANDOFF.value] = anc_b2[k]  # type: ignore[assignment]
         else:
             self.orient_truncated_per_sib = [False for _ in range(self.k_siblings)]
             self.pre_lookahead_clause_mass = None
             for k in range(self.k_siblings):
                 if self.arm_mode == DiscoveryArm.RANDOM.value:
-                    q_lane_basis = torch.empty((self.d_model, 0), dtype=torch.float64, device=self.dev)
+                    q_lane_basis = _pkg.torch.empty((self.d_model, 0), dtype=_pkg.torch.float64, device=self.dev)
                 elif self.arm_mode == DiscoveryArm.SHAM_DEFLATE.value:
-                    keep_m = torch.ones((self.d_model,), dtype=torch.float64, device=self.dev)
+                    keep_m = _pkg.torch.ones((self.d_model,), dtype=_pkg.torch.float64, device=self.dev)
                     for oc in (
                         self.explicit_outlier_coords
                         if self.explicit_outlier_coords is not None
-                        else (() if self.d_model != 2304 else EMPIRICAL_OUTLIER_COORDS)
+                        else (() if self.d_model != 2304 else _pkg.EMPIRICAL_OUTLIER_COORDS)
                     ):
                         if 0 <= int(oc) < self.d_model:
                             keep_m[int(oc)] = 0.0
@@ -620,11 +605,11 @@ class _SiblingsOrient:
                 self.lane_basis_f32_per_sib.append(lb_f32)
                 self.lane_basis_vecs_per_sib.append(lb_vecs)
                 self.lane_basis_sha_per_sib.append(lb_sha)
-                stepper_k = GpuVisit41DeflationStepper(
+                stepper_k = _pkg.GpuVisit41DeflationStepper(
                     mu_bg=self.mu_dev,
                     q_k=q_lane_quant,
                     gamma=self.gamma,
-                    target_visit=VISIT_41_COMMITMENT_IDX,
+                    target_visit=_pkg.VISIT_41_COMMITMENT_IDX,
                     max_tokens=1,
                     stem_tokens=1,
                     outlier_coords=self.explicit_outlier_coords,
@@ -648,20 +633,20 @@ class _SiblingsOrient:
                 if cs_open_k and cs_open_k[0]:
                     self.captured_sites_per_sib[k].update(cs_open_k[0])
                 if anc_open_k and anc_open_k[0] is not None:
-                    self.captured_anchors_per_sib[k][AnchorKind.COT_END_HANDOFF.value] = anc_open_k[0]
+                    self.captured_anchors_per_sib[k][_pkg.AnchorKind.COT_END_HANDOFF.value] = anc_open_k[0]
                     if self.want_digest_anchor:
-                        self.captured_anchors_per_sib[k][AnchorKind.POST_PROBE_DIGEST.value] = anc_open_k[0]
+                        self.captured_anchors_per_sib[k][_pkg.AnchorKind.POST_PROBE_DIGEST.value] = anc_open_k[0]
 
                 v_commit_k = stepper_k.harvest_commitment_unit_vector()
                 self.commitment_vecs.append(v_commit_k)
                 prev_deflate_cols = int(q_deflate.shape[1])
-                q_deflate = append_cgs2_orthonormal_column(
+                q_deflate = _pkg.append_cgs2_orthonormal_column(
                     q_deflate,
                     v_commit_k,
                     outlier_keep_mask=stepper_k.outlier_keep_mask,
                 )
                 if int(q_deflate.shape[1]) > prev_deflate_cols:
-                    self.q_siblings = append_cgs2_orthonormal_column(
+                    self.q_siblings = _pkg.append_cgs2_orthonormal_column(
                         self.q_siblings,
                         q_deflate[:, -1],
                         outlier_keep_mask=stepper_k.outlier_keep_mask,

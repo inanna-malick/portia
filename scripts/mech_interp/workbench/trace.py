@@ -1,27 +1,14 @@
 """Reconstruct turn prefixes and compare three-way Patchscopes and DLA."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from .. import workbench as _pkg
+
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional
-import json
 
-import matplotlib.pyplot as plt
-import numpy as np
-import seaborn as sns
 import torch
 
 from mech_interp import CartridgeBankMounter
-from mech_interp.model_hooks import (
-    _get_layers,
-    _get_unembedding_and_final_norm,
-    _unwrap_language_model,
-)
-from worker_common.banks import (
-    canonical_manifest_bank,
-    normalize_bank_key,
-    resolve_fallback_bank_key,
-)
 
 
 MODE_TOKEN_IDS_QWEN35: Dict[str, int] = {
@@ -46,8 +33,8 @@ def reconstruct_turn_prefixes_from_trace_jsonl(trace_jsonl_path: str | Path) -> 
     Keep the reconstructed text separately for the base-model attribution probe.
     """
     lines = [
-        json.loads(line)
-        for line in Path(trace_jsonl_path).read_text(encoding="utf-8").splitlines()
+        _pkg.json.loads(line)
+        for line in _pkg.Path(trace_jsonl_path).read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     start = next((i for i, ev in enumerate(lines) if ev.get("event") == "task_start"), None)
@@ -75,16 +62,16 @@ def reconstruct_turn_prefixes_from_trace_jsonl(trace_jsonl_path: str | Path) -> 
             unavailable = "Generated span does not identify one consumed token"
             return
         try:
-            resolved = canonical_manifest_bank(normalize_bank_key(span.get(bank_field)))
+            resolved = _pkg.canonical_manifest_bank(_pkg.normalize_bank_key(span.get(bank_field)))
         except ValueError:
             unavailable = "Missing or invalid recorded resolved consumer bank"
             return
         try:
-            requested = canonical_manifest_bank(normalize_bank_key(span.get("requested_bank")))
+            requested = _pkg.canonical_manifest_bank(_pkg.normalize_bank_key(span.get("requested_bank")))
         except ValueError:
             unavailable = "Missing or invalid recorded requested consumer bank"
             return
-        history.append(RecordedForward(requested, resolved, ids))
+        history.append(_pkg.RecordedForward(requested, resolved, ids))
 
     for ev in lines[start + 1:]:
         event = ev.get("event")
@@ -141,8 +128,8 @@ def compute_layer_by_token_patchscope_grid(
 ) -> Dict[str, Any]:
     """Replay each recorded worker forward and retain tail states plus final-token DLA."""
     device = next(model.parameters()).device
-    layers = _get_layers(model)
-    w_u, final_norm_w = _get_unembedding_and_final_norm(model)
+    layers = _pkg._get_layers(model)
+    w_u, final_norm_w = _pkg._get_unembedding_and_final_norm(model)
     w_u = w_u.to(device)
     final_norm_w = final_norm_w.to(device)
 
@@ -166,7 +153,7 @@ def compute_layer_by_token_patchscope_grid(
         def hook(_mod, _args, output):
             hidden = output[0] if isinstance(output, tuple) else output
             chunk = hidden[0, -tail_tokens:].detach().float()
-            states[li] = (torch.cat([states[li], chunk]) if li in states else chunk)[-tail_tokens:].clone()
+            states[li] = (_pkg.torch.cat([states[li], chunk]) if li in states else chunk)[-tail_tokens:].clone()
         return hook
 
     def capture_final(box, li):
@@ -177,7 +164,7 @@ def compute_layer_by_token_patchscope_grid(
     past = None
     active = None
     _clear_rope_deltas(model)
-    with ExitStack() as cleanup:
+    with _pkg.ExitStack() as cleanup:
         cleanup.callback(_clear_rope_deltas, model)
         for li, blk in enumerate(layers):
             cleanup.callback(blk.input_layernorm.register_forward_pre_hook(capture_final(pre_in_box, li)).remove)
@@ -185,11 +172,11 @@ def compute_layer_by_token_patchscope_grid(
             cleanup.callback(blk.register_forward_hook(capture_tail(li)).remove)
         banks = (mounter.cartridge or {}).get("banks", {})
         for requested, _, token_ids in spans:
-            bank = resolve_fallback_bank_key(requested, banks)
+            bank = _pkg.resolve_fallback_bank_key(requested, banks)
             if bank != active:
                 mounter.mount(bank)
                 active = bank
-            out = model(input_ids=torch.tensor([token_ids], device=device), past_key_values=past,
+            out = model(input_ids=_pkg.torch.tensor([token_ids], device=device), past_key_values=past,
                         use_cache=True, logits_to_keep=1)
             past = out.past_key_values
         out_logits = out.logits[0, -1].detach().float()
@@ -198,12 +185,12 @@ def compute_layer_by_token_patchscope_grid(
     layer_out_states = sorted(states.items())
     n_layers = len(layer_out_states)
     n_tail = len(ids_tail)
-    diff_grid = np.zeros((n_layers, n_tail), dtype=np.float32)
+    diff_grid = _pkg.np.zeros((n_layers, n_tail), dtype=_pkg.np.float32)
     top1_grid: List[List[str]] = []
 
     for l_idx, h_seq in layer_out_states:
         h_tail = h_seq  # [n_tail, d]
-        rms = torch.sqrt(h_tail.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        rms = _pkg.torch.sqrt(h_tail.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
         h_normed = (h_tail / rms) * final_norm_w.unsqueeze(0)
         logits_tail = h_normed @ w_u.T  # [n_tail, vocab]
         diffs = (logits_tail[:, pos_tok_id] - logits_tail[:, neg_tok_id]).cpu().numpy()
@@ -222,14 +209,14 @@ def compute_layer_by_token_patchscope_grid(
         mlp_deltas.append(h_out_last - h_mid_last)
 
     h_final_last = layer_out_states[-1][1][-1]
-    final_rms = float(torch.sqrt(h_final_last.pow(2).mean() + 1e-6).item())
+    final_rms = float(_pkg.torch.sqrt(h_final_last.pow(2).mean() + 1e-6).item())
     u_dla = ((w_u[pos_tok_id] - w_u[neg_tok_id]) * final_norm_w) / final_rms
 
-    attn_dla = [float(torch.dot(d_a, u_dla).item()) for d_a in attn_deltas]
-    mlp_dla = [float(torch.dot(d_m, u_dla).item()) for d_m in mlp_deltas]
+    attn_dla = [float(_pkg.torch.dot(d_a, u_dla).item()) for d_a in attn_deltas]
+    mlp_dla = [float(_pkg.torch.dot(d_m, u_dla).item()) for d_m in mlp_deltas]
 
     mode_logits = {
-        m: float(out_logits[tid].item()) for m, tid in MODE_TOKEN_IDS_QWEN35.items()
+        m: float(out_logits[tid].item()) for m, tid in _pkg.MODE_TOKEN_IDS_QWEN35.items()
     }
     return {
         "tok_labels": tok_labels,
@@ -252,16 +239,16 @@ def render_3way_patchscope_and_dla_card(
     bar profiles across `(A) Base W_0`, `(B) Broken Conic Cartridge`, and `(C) wsp_lab Fisher+G_pair`.
     """
     arms = list(grids.keys())
-    fig, axes = plt.subplots(2, len(arms), figsize=(6.4 * len(arms), 11.5), dpi=150,
+    fig, axes = _pkg.plt.subplots(2, len(arms), figsize=(6.4 * len(arms), 11.5), dpi=150,
                              gridspec_kw={"height_ratios": [2.2, 1.0]}, constrained_layout=True)
     if len(arms) == 1:
-        axes = np.array([[axes[0]], [axes[1]]])
+        axes = _pkg.np.array([[axes[0]], [axes[1]]])
 
     for col_i, arm_name in enumerate(arms):
         g = grids[arm_name]
         ax_hm = axes[0, col_i]
-        annot_arr = np.array(g["top1_grid"], dtype=object)
-        sns.heatmap(
+        annot_arr = _pkg.np.array(g["top1_grid"], dtype=object)
+        _pkg.sns.heatmap(
             g["diff_grid"],
             ax=ax_hm,
             cmap="RdBu_r",
@@ -287,7 +274,7 @@ def render_3way_patchscope_and_dla_card(
         ax_hm.tick_params(axis="y", labelsize=7.5)
 
         ax_dla = axes[1, col_i]
-        layers_x = np.arange(len(g["attn_dla"]))
+        layers_x = _pkg.np.arange(len(g["attn_dla"]))
         ax_dla.bar(layers_x - 0.18, g["attn_dla"], 0.35, label="Attn / DeltaNet DLA", color="#2b83ba")
         ax_dla.bar(layers_x + 0.18, g["mlp_dla"], 0.35, label="SwiGLU MLP DLA", color="#d7191c")
         ax_dla.axhline(0.0, color="#333333", linewidth=0.9)
@@ -300,13 +287,13 @@ def render_3way_patchscope_and_dla_card(
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=150)
-    plt.close(fig)
+    _pkg.plt.close(fig)
     return out_png
 
 
 def _resolve_base_intermediate_size(model: torch.nn.Module, fallback_cols: int) -> int:
     """Resolve base MLP intermediate width across CausalLM and VLM-wrapped Qwen3.5 configs."""
-    lm = _unwrap_language_model(model)
+    lm = _pkg._unwrap_language_model(model)
     for cfg in (
         getattr(lm, "config", None),
         getattr(getattr(model, "config", None), "text_config", None),

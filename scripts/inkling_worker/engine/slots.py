@@ -1,24 +1,14 @@
 """Cartridge reload, KV slot lifetime, paging and cloning."""
 from __future__ import annotations
 
+from .. import engine as _pkg
+
 from collections.abc import Iterable
 from typing import Any
-import copy
-import gc
 
-from ..batching.slot_leases import SlotPhase
-from ..batching.step_batcher import BatchStepCursor, flush_turn_anchor_states_safetensors
-from ..kv_snapshots import (
-    TurnBoundarySnapshot,
-    TurnBoundarySnapshotStore,
-    coalesce_bank_token_pairs,
-    compute_token_pair_prefix_sha256,
-    create_inkling_loop_cache,
-    enforce_no_record_past,
-    move_cache_to_device,
-)
-from .wire import TOK_MESSAGE_MODEL, _InklingKvSlotState
-from worker_common.banks import BASE_BANK, _normalize_kv_slot_id, normalize_bank_key
+from ..batching.step_batcher import BatchStepCursor
+from ..kv_snapshots import TurnBoundarySnapshot
+from .wire import _InklingKvSlotState
 
 
 class _SlotOperations:
@@ -39,10 +29,10 @@ class _SlotOperations:
                     sid = f"{pfx}{idx}"
                     self._kv_slots[sid] = self._new_slot_state()
                     cursors.append(
-                        BatchStepCursor(
+                        _pkg.BatchStepCursor(
                             slot=self._kv_slots[sid],
-                            token_id=TOK_MESSAGE_MODEL,
-                            resolved_bank=BASE_BANK,
+                            token_id=_pkg.TOK_MESSAGE_MODEL,
+                            resolved_bank=_pkg.BASE_BANK,
                             record_token=False,
                         )
                     )
@@ -69,14 +59,14 @@ class _SlotOperations:
         max_b = max(1, int(getattr(getattr(self, "bitmask_buffer", None), "max_slots", 32)))
         b_idx = int(getattr(self, "_next_bitmask_slot_idx", 0)) % max_b
         self._next_bitmask_slot_idx = (b_idx + 1) % max_b
-        return _InklingKvSlotState(
-            snapshots=TurnBoundarySnapshotStore(
+        return _pkg._InklingKvSlotState(
+            snapshots=_pkg.TurnBoundarySnapshotStore(
                 max_snapshots=4,
                 topology=self.topology,
                 target_device=self.device,
                 pin_memory=False,
             ),
-            auto_snapshots=TurnBoundarySnapshotStore(
+            auto_snapshots=_pkg.TurnBoundarySnapshotStore(
                 max_snapshots=2,
                 topology=self.topology,
                 target_device=self.device,
@@ -88,7 +78,7 @@ class _SlotOperations:
     def _ensure_slot_resident(self, slot: _InklingKvSlotState) -> None:
         if not slot.is_paged_to_cpu:
             return
-        move_cache_to_device(slot.cache, self.device)
+        _pkg.move_cache_to_device(slot.cache, self.device)
         if slot.last_logits is not None:
             slot.last_logits = slot.last_logits.to(device=self.device)
         slot.snapshots.target_device = self.device
@@ -121,7 +111,7 @@ class _SlotOperations:
     ) -> tuple[str, _InklingKvSlotState]:
         """Resolve `(slot_id, slot)` without mutating `self._active_kv_slot_id` (`S2-2E`)."""
         eff_id = (
-            _normalize_kv_slot_id(slot_id)
+            _pkg._normalize_kv_slot_id(slot_id)
             if slot_id is not None
             else self._active_kv_slot_id
         )
@@ -142,7 +132,7 @@ class _SlotOperations:
         return slot
 
     def select_kv_slot(self, raw_slot: Any = None) -> str:
-        slot_id = _normalize_kv_slot_id(raw_slot)
+        slot_id = _pkg._normalize_kv_slot_id(raw_slot)
         if slot_id not in self._kv_slots:
             self._kv_slots[slot_id] = self._new_slot_state()
         self._active_kv_slot_id = slot_id
@@ -156,7 +146,7 @@ class _SlotOperations:
         if slot.role_bank and slot.role_bank != "Base":
             return eff_sb.resolve_bank_key(slot.role_bank)
         for b_name in reversed(slot.session_token_banks):
-            norm_b = normalize_bank_key(b_name)
+            norm_b = _pkg.normalize_bank_key(b_name)
             if norm_b.startswith("ExoRole:"):
                 return eff_sb.resolve_bank_key(norm_b)
         return "Base"
@@ -171,8 +161,8 @@ class _SlotOperations:
     ) -> dict[str, Any]:
         """Clone `src_slot` into `dst_slot`, executing fast `O(1)` tensor clone when role banks match
         and fresh coalesced batch-prefill (`reprefilled=True`) when switching mounted `ExoRole:*` banks (`D3`)."""
-        src_id = _normalize_kv_slot_id(src_slot)
-        dst_id = _normalize_kv_slot_id(dst_slot)
+        src_id = _pkg._normalize_kv_slot_id(src_slot)
+        dst_id = _pkg._normalize_kv_slot_id(dst_slot)
         self._check_slot_cancelled(src_id)
         self._check_slot_cancelled(dst_id)
         src = self._kv_slots.get(src_id)
@@ -213,8 +203,8 @@ class _SlotOperations:
         prev_dst_override = prev_dst.sidecar_override if (prev_dst is not None and src_id != dst_id) else None
 
         def _slot_prefix_sha(tids: list[int], banks: list[str], n_len: int) -> str:
-            eff_b = banks if len(banks) == len(tids) else [BASE_BANK] * len(tids)
-            return compute_token_pair_prefix_sha256(list(zip(eff_b[:n_len], tids[:n_len])))
+            eff_b = banks if len(banks) == len(tids) else [_pkg.BASE_BANK] * len(tids)
+            return _pkg.compute_token_pair_prefix_sha256(list(zip(eff_b[:n_len], tids[:n_len])))
 
         # S4-1: Check missing `src` slot BEFORE mutating or wiping `dst`!
         if src is None and not reprefill_spans:
@@ -248,9 +238,9 @@ class _SlotOperations:
                 return out_self
             assert src is not None
             self._ensure_slot_resident(src)
-            cloned_cache = copy.deepcopy(src.cache) if src.cache is not None else None
+            cloned_cache = _pkg.copy.deepcopy(src.cache) if src.cache is not None else None
             if cloned_cache is not None:
-                enforce_no_record_past(cloned_cache)
+                _pkg.enforce_no_record_past(cloned_cache)
             seq_len = int(cloned_cache.get_seq_length()) if cloned_cache is not None else 0
             if resolved_dst == resolved_src:
                 cloned_banks = list(src.session_token_banks)
@@ -258,8 +248,8 @@ class _SlotOperations:
                 cloned_banks = [
                     resolved_dst
                     if (
-                        normalize_bank_key(old_b).startswith("ExoRole:")
-                        or (resolved_src != BASE_BANK and old_b == resolved_src)
+                        _pkg.normalize_bank_key(old_b).startswith("ExoRole:")
+                        or (resolved_src != _pkg.BASE_BANK and old_b == resolved_src)
                     )
                     else old_b
                     for old_b in src.session_token_banks
@@ -295,7 +285,7 @@ class _SlotOperations:
                             )
                         ):
                             dst_store._snapshots[sid] = snap
-            cloned_dst = _InklingKvSlotState(
+            cloned_dst = _pkg._InklingKvSlotState(
                 cache=cloned_cache,
                 last_logits=src.last_logits.detach().clone() if src.last_logits is not None else None,
                 session_token_ids=cloned_token_ids,
@@ -303,8 +293,8 @@ class _SlotOperations:
                 role_bank=resolved_dst,
                 visit41_turn_history=[v.detach().clone() for v in src.visit41_turn_history],
                 last_step_token_ids=list(src.last_step_token_ids),
-                last_captured_sites=copy.deepcopy(src.last_captured_sites),
-                last_captured_layers=copy.deepcopy(src.last_captured_layers),
+                last_captured_sites=_pkg.copy.deepcopy(src.last_captured_sites),
+                last_captured_layers=_pkg.copy.deepcopy(src.last_captured_layers),
                 active_ll_matcher=src.active_ll_matcher.deep_copy() if src.active_ll_matcher is not None else None,
                 active_grammar_span_key=src.active_grammar_span_key,
                 utf8_decoder=src.utf8_decoder.clone(),
@@ -316,7 +306,7 @@ class _SlotOperations:
                 sidecar_override=eff_override,
                 use_stock_overlay=src.use_stock_overlay,
                 compiled_overlay_sha=src.compiled_overlay_sha if seq_len > 0 else None,
-                phase=SlotPhase.LEASED,
+                phase=_pkg.SlotPhase.LEASED,
             )
             self._commit_slot_lease(cloned_dst, dst_id)
             self._kv_slots[dst_id] = cloned_dst
@@ -338,7 +328,7 @@ class _SlotOperations:
             for sp in reprefill_spans:
                 raw_b = sp.get("bank", "Base") if isinstance(sp, dict) else getattr(sp, "bank", "Base")
                 raw_tids = sp.get("token_ids") if isinstance(sp, dict) else getattr(sp, "token_ids", ())
-                norm_b = normalize_bank_key(raw_b)
+                norm_b = _pkg.normalize_bank_key(raw_b)
                 eff_b = (
                     resolved_dst
                     if norm_b.startswith("ExoRole:")
@@ -354,7 +344,7 @@ class _SlotOperations:
                 else [resolved_src] * old_len
             )
             for old_b, tid in zip(old_banks, src.session_token_ids):
-                norm_b = normalize_bank_key(old_b)
+                norm_b = _pkg.normalize_bank_key(old_b)
                 eff_b = (
                     resolved_dst
                     if (norm_b.startswith("ExoRole:") or (resolved_src != "Base" and old_b == resolved_src))
@@ -388,13 +378,13 @@ class _SlotOperations:
                 "seq_len": 0,
             }
             if existed:
-                out_empty["prefix_sha256"] = compute_token_pair_prefix_sha256([])
+                out_empty["prefix_sha256"] = _pkg.compute_token_pair_prefix_sha256([])
             return out_empty
 
-        dst.cache = create_inkling_loop_cache(self.text_config, device=self.device)
+        dst.cache = _pkg.create_inkling_loop_cache(self.text_config, device=self.device)
         self._begin_slot_lease(dst, dst_id)
         try:
-            for bank_key, chunk_ids in coalesce_bank_token_pairs(pairs):
+            for bank_key, chunk_ids in _pkg.coalesce_bank_token_pairs(pairs):
                 self._forward_tokens(bank_key, chunk_ids, slot=dst, slot_id=dst_id, sidecar_bank=eff_sb)
             dst.role_bank = resolved_dst
             self._save_auto_boundary_snapshot(dst)
@@ -446,7 +436,7 @@ class _SlotOperations:
         return outcome
 
     def drop_kv_slot(self, raw_slot: Any) -> bool:
-        slot_id = _normalize_kv_slot_id(raw_slot)
+        slot_id = _pkg._normalize_kv_slot_id(raw_slot)
         removed = self._kv_slots.pop(slot_id, None)
         if self._active_kv_slot_id == slot_id:
             self._active_kv_slot_id = "default"
@@ -511,15 +501,15 @@ class _SlotOperations:
     ) -> dict[str, Any]:
         """Page inactive actor `48`-visit `DynamicCache` + `conv_states` to CPU RAM (`ADR-02`, `ADR-09`),
         scoping eviction to the caller's `<job_prefix>_` / `<job_prefix>/` namespace under `--jobs > 1`."""
-        active_set = {_normalize_kv_slot_id(s) for s in active_kv_slots if str(s).strip()}
-        protected_set = {_normalize_kv_slot_id(s) for s in protected_kv_slots if str(s).strip()}
+        active_set = {_pkg._normalize_kv_slot_id(s) for s in active_kv_slots if str(s).strip()}
+        protected_set = {_pkg._normalize_kv_slot_id(s) for s in protected_kv_slots if str(s).strip()}
         job_prefix = self._infer_job_slot_prefix(active_set)
         paged_to_cpu: list[str] = []
         resident_gpu: list[str] = []
 
         for slot_id in sorted(self._kv_slots):
             slot = self._kv_slots[slot_id]
-            if slot.phase == SlotPhase.POISONED:
+            if slot.phase == _pkg.SlotPhase.POISONED:
                 continue
             if slot_id in active_set:
                 self._ensure_slot_resident(slot)
@@ -529,7 +519,7 @@ class _SlotOperations:
                 if not slot.is_paged_to_cpu:
                     resident_gpu.append(slot_id)
                 continue
-            move_cache_to_device(slot.cache, "cpu")
+            _pkg.move_cache_to_device(slot.cache, "cpu")
             if slot.last_logits is not None:
                 slot.last_logits = slot.last_logits.to(device="cpu")
             slot.snapshots.move_to_device("cpu")
@@ -567,14 +557,14 @@ class _SlotOperations:
         eff_slot.last_logits = None
         eff_slot.session_token_ids.clear()
         eff_slot.session_token_banks.clear()
-        eff_slot.role_bank = BASE_BANK
+        eff_slot.role_bank = _pkg.BASE_BANK
         eff_slot.visit41_turn_history.clear()
         eff_slot.last_captured_sites.clear()
         eff_slot.last_captured_layers.clear()
         eff_slot.snapshots.clear()
         eff_slot.auto_snapshots.clear()
         eff_slot.is_paged_to_cpu = False
-        eff_slot.phase = SlotPhase.IDLE_COMMITTED
+        eff_slot.phase = _pkg.SlotPhase.IDLE_COMMITTED
         eff_slot.poison_reason = None
         old_override = eff_slot.sidecar_override
         eff_slot.overlay_key = None
@@ -584,10 +574,10 @@ class _SlotOperations:
         self._unbind_unreferenced_overlay(old_override)
         self._sync_slot_overlay_pins()
         self.reset_task_execution_state(slot=eff_slot, slot_id=eff_id)
-        self.active_bank = BASE_BANK
+        self.active_bank = _pkg.BASE_BANK
 
     def close(self) -> None:
-        flush_turn_anchor_states_safetensors()
+        _pkg.flush_turn_anchor_states_safetensors()
         self.sidecar_bank.unbind_model()
         self._stock_sidecar_bank.unbind_model()
         for ov_bank in self._overlay_banks_by_sha.values():
@@ -604,6 +594,6 @@ class _SlotOperations:
             slot.snapshots.clear()
             slot.auto_snapshots.clear()
         self._kv_slots.clear()
-        gc.collect()
+        _pkg.gc.collect()
         if getattr(self.torch, "cuda", None) is not None and self.torch.cuda.is_available():
             self.torch.cuda.empty_cache()

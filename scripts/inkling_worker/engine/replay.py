@@ -1,24 +1,9 @@
 """Snapshot replay, collared KV splicing and lab probes."""
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
-import itertools
-import math
+from .. import engine as _pkg
 
-from ..batching.blob_store import validate_sha256_hex
-from ..batching.gpu_deflator import GpuVisit41DeflationStepper, VISIT_41_IDX
-from ..batching.slot_leases import SlotPhase, format_poisoned_slot_error
-from ..batching.step_batcher import BatchStepCursor, compute_lane_basis_sha256
-from ..kv_snapshots import (
-    INKLING_COLLAR_TOKENS,
-    coalesce_bank_token_pairs,
-    compute_token_pair_prefix_sha256,
-    create_inkling_loop_cache,
-)
-from ..visit48_capture import capture_visit48_safetensors, run_patchscopes_three_passes
-from .wire import TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL
-from worker_common.banks import BASE_BANK, SpliceRegime, _normalize_kv_slot_id
+from typing import Any
 
 
 class _SnapshotReplay:
@@ -33,14 +18,14 @@ class _SnapshotReplay:
         intact, or verified `expected_prefix_sha256` prefix recompute when evicted) and chunk-prefill
         `suffix_spans` (`ADR-08`). Never falls back on token length alone when a snapshot is missing."""
         norm_slot_id, slot = self._resolve_slot_and_id(slot_id=kv_slot)
-        was_poisoned = slot.phase == SlotPhase.POISONED
+        was_poisoned = slot.phase == _pkg.SlotPhase.POISONED
         snapshot_id = str(req["snapshot_id"])
         raw_expected = req.get("prefix_unchanged_tokens")
         if raw_expected is not None and int(raw_expected) < 0:
             raise ValueError("prefix_unchanged_tokens must be >= 0")
 
         raw_sha = expected_prefix_sha256 if expected_prefix_sha256 is not None else req.get("expected_prefix_sha256")
-        expected_sha: str | None = validate_sha256_hex(str(raw_sha)) if raw_sha is not None else None
+        expected_sha: str | None = _pkg.validate_sha256_hex(str(raw_sha)) if raw_sha is not None else None
 
         stored_snap = slot.snapshots.get(snapshot_id)
         snap_pairs: list[tuple[str, int]] = []
@@ -54,11 +39,11 @@ class _SnapshotReplay:
             snap_banks = (
                 list(stored_snap.session_token_banks)
                 if len(stored_snap.session_token_banks) == len(stored_snap.session_token_ids)
-                else [BASE_BANK] * len(stored_snap.session_token_ids)
+                else [_pkg.BASE_BANK] * len(stored_snap.session_token_ids)
             )
             snap_pairs = list(zip(snap_banks, stored_snap.session_token_ids))
             if expected_sha is not None:
-                actual_sha = compute_token_pair_prefix_sha256(snap_pairs[:expected_prefix])
+                actual_sha = _pkg.compute_token_pair_prefix_sha256(snap_pairs[:expected_prefix])
                 if actual_sha != expected_sha:
                     raise ValueError(
                         f"snapshot_prefix_sha256_mismatch: snapshot {snapshot_id!r} prefix[0:{expected_prefix}] "
@@ -67,7 +52,7 @@ class _SnapshotReplay:
         elif was_poisoned:
             if raw_expected is not None and int(raw_expected) == 0:
                 if expected_sha is not None:
-                    empty_sha = compute_token_pair_prefix_sha256([])
+                    empty_sha = _pkg.compute_token_pair_prefix_sha256([])
                     if empty_sha != expected_sha:
                         raise ValueError(
                             f"snapshot_evicted_or_prefix_diverged: snapshot {snapshot_id!r} evicted/missing and "
@@ -75,13 +60,13 @@ class _SnapshotReplay:
                         )
                 expected_prefix = 0
             else:
-                raise RuntimeError(format_poisoned_slot_error(norm_slot_id, slot.poison_reason))
+                raise RuntimeError(_pkg.format_poisoned_slot_error(norm_slot_id, slot.poison_reason))
         else:
             old_len = len(slot.session_token_ids)
             old_banks = (
                 list(slot.session_token_banks)
                 if len(slot.session_token_banks) == old_len
-                else [BASE_BANK] * old_len
+                else [_pkg.BASE_BANK] * old_len
             )
             old_pairs = list(zip(old_banks, slot.session_token_ids))
             if expected_sha is None or raw_expected is None or not (0 <= int(raw_expected) <= len(old_pairs)):
@@ -91,7 +76,7 @@ class _SnapshotReplay:
                     f"expected_prefix_sha256={'present' if expected_sha is not None else 'missing'})"
                 )
             expected_prefix = int(raw_expected)
-            actual_old_sha = compute_token_pair_prefix_sha256(old_pairs[:expected_prefix])
+            actual_old_sha = _pkg.compute_token_pair_prefix_sha256(old_pairs[:expected_prefix])
             if actual_old_sha != expected_sha:
                 raise ValueError(
                     f"snapshot_evicted_or_prefix_diverged: snapshot {snapshot_id!r} evicted/missing and live "
@@ -122,7 +107,7 @@ class _SnapshotReplay:
                     slot.active_grammar_span_key = None
                     slot.utf8_decoder.reset()
                 else:
-                    slot.cache = create_inkling_loop_cache(self.text_config, device=self.device)
+                    slot.cache = _pkg.create_inkling_loop_cache(self.text_config, device=self.device)
                     slot.last_logits = None
                     slot.session_token_ids.clear()
                     slot.session_token_banks.clear()
@@ -132,11 +117,11 @@ class _SnapshotReplay:
                     slot.active_ll_matcher = None
                     slot.active_grammar_span_key = None
                     slot.utf8_decoder.reset()
-                    for b_key, c_ids in coalesce_bank_token_pairs(snap_pairs[:expected_prefix]):
+                    for b_key, c_ids in _pkg.coalesce_bank_token_pairs(snap_pairs[:expected_prefix]):
                         self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
                     restored_len = expected_prefix
             elif was_poisoned:
-                slot.cache = create_inkling_loop_cache(self.text_config, device=self.device)
+                slot.cache = _pkg.create_inkling_loop_cache(self.text_config, device=self.device)
                 slot.last_logits = None
                 slot.session_token_ids.clear()
                 slot.session_token_banks.clear()
@@ -163,7 +148,7 @@ class _SnapshotReplay:
                         slot.snapshots.restore_snapshot_object(best_snap, slot)
                         start_idx = best_snap.seq_len
                     else:
-                        slot.cache = create_inkling_loop_cache(self.text_config, device=self.device)
+                        slot.cache = _pkg.create_inkling_loop_cache(self.text_config, device=self.device)
                         slot.last_logits = None
                         slot.session_token_ids.clear()
                         slot.session_token_banks.clear()
@@ -175,7 +160,7 @@ class _SnapshotReplay:
                     slot.active_grammar_span_key = None
                     slot.utf8_decoder.reset()
                     if start_idx < expected_prefix:
-                        for b_key, c_ids in coalesce_bank_token_pairs(old_pairs[start_idx:expected_prefix]):
+                        for b_key, c_ids in _pkg.coalesce_bank_token_pairs(old_pairs[start_idx:expected_prefix]):
                             self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
                     restored_len = expected_prefix
 
@@ -223,7 +208,7 @@ class _SnapshotReplay:
             raise ValueError(f"Unsupported intervention.arm {arm_raw!r}")
 
         gamma = float(raw_interv.get("gamma", 1.0))
-        if not math.isfinite(gamma) or gamma > 2.0:
+        if not _pkg.math.isfinite(gamma) or gamma > 2.0:
             raise ValueError(f"intervention.gamma ({gamma}) must be finite and <= 2.0")
         if arm_mode in ("random", "sham_deflate"):
             if gamma < 0.0:
@@ -239,11 +224,11 @@ class _SnapshotReplay:
                 raise ValueError(
                     f"intervention.lane_basis_vectors[{idx_r}] length must equal d_model={self.d_model}"
                 )
-            if any(not math.isfinite(float(v)) for v in row):
+            if any(not _pkg.math.isfinite(float(v)) for v in row):
                 raise ValueError(f"intervention.lane_basis_vectors[{idx_r}] contains non-finite float")
 
         expected_basis_sha = str(raw_interv.get("lane_basis_sha256", "")).strip().lower()
-        computed_basis_sha = compute_lane_basis_sha256(raw_basis_rows)
+        computed_basis_sha = _pkg.compute_lane_basis_sha256(raw_basis_rows)
         if expected_basis_sha != computed_basis_sha:
             raise ValueError(
                 f"intervention.lane_basis_sha256 ({expected_basis_sha!r}) != computed ({computed_basis_sha!r})"
@@ -253,7 +238,7 @@ class _SnapshotReplay:
         raw_spans = req.get("spans") or []
         turn_pairs: list[tuple[str, int]] = []
         for sp in raw_spans:
-            resolved_b = eff_sb.resolve_bank_key(sp.get("bank", BASE_BANK))
+            resolved_b = eff_sb.resolve_bank_key(sp.get("bank", _pkg.BASE_BANK))
             for tid in sp.get("token_ids") or ():
                 turn_pairs.append((resolved_b, int(tid)))
 
@@ -280,7 +265,7 @@ class _SnapshotReplay:
         explicit_outlier_coords: tuple[int, ...] | None = None
         eff_max_rut_lag = 4
         if whitener_spec is not None:
-            tmpl = GpuVisit41DeflationStepper.from_wire_spec(
+            tmpl = _pkg.GpuVisit41DeflationStepper.from_wire_spec(
                 whitener_spec,
                 d_model=self.d_model,
                 device=self.device,
@@ -303,11 +288,11 @@ class _SnapshotReplay:
             q_lane_dev = self.torch.empty((self.d_model, 0), dtype=self.torch.float64, device=self.device)
 
         init_win = max((w_hi - w_lo for w_lo, w_hi in active_windows), default=1)
-        stepper = GpuVisit41DeflationStepper(
+        stepper = _pkg.GpuVisit41DeflationStepper(
             mu_bg=mu_dev,
             q_k=q_lane_dev,
             gamma=gamma,
-            target_visit=VISIT_41_IDX,
+            target_visit=_pkg.VISIT_41_IDX,
             max_tokens=init_win,
             stem_tokens=init_win,
             outlier_coords=explicit_outlier_coords,
@@ -321,9 +306,9 @@ class _SnapshotReplay:
         )
 
         passive_indices: set[int] = set()
-        if len(turn_pairs) >= 2 and turn_pairs[0][1] == TOK_MESSAGE_MODEL and turn_pairs[1][1] == TOK_CONTENT_THINKING:
+        if len(turn_pairs) >= 2 and turn_pairs[0][1] == _pkg.TOK_MESSAGE_MODEL and turn_pairs[1][1] == _pkg.TOK_CONTENT_THINKING:
             first_end = next(
-                (i for i in range(2, len(turn_pairs)) if turn_pairs[i][1] == TOK_END_MESSAGE),
+                (i for i in range(2, len(turn_pairs)) if turn_pairs[i][1] == _pkg.TOK_END_MESSAGE),
                 len(turn_pairs),
             )
             orient_role_b = turn_pairs[0][0]
@@ -356,7 +341,7 @@ class _SnapshotReplay:
                 is_pas = (t_idx in passive_indices) and not is_act
                 self.step_batcher.step_decode_batch(
                     [
-                        BatchStepCursor(
+                        _pkg.BatchStepCursor(
                             slot=slot,
                             token_id=tid,
                             resolved_bank=b_key,
@@ -401,8 +386,8 @@ class _SnapshotReplay:
 
         regime = str(raw_splice.get("regime", "")).strip().lower()
         if regime not in (
-            SpliceRegime.TIP_OF_PHASE_EXACT.value,
-            SpliceRegime.INTERIOR_COLLARED_SPLICE.value,
+            _pkg.SpliceRegime.TIP_OF_PHASE_EXACT.value,
+            _pkg.SpliceRegime.INTERIOR_COLLARED_SPLICE.value,
         ):
             raise ValueError(f"Unsupported ExoSpliceRegime {regime!r}")
 
@@ -417,7 +402,7 @@ class _SnapshotReplay:
         prefix_unchanged = int(raw_splice.get("prefix_unchanged_tokens", 0))
         old_suffix_start = int(raw_splice.get("old_suffix_start_token", prefix_unchanged))
         new_suffix_start = int(raw_splice.get("new_suffix_start_token", prefix_unchanged))
-        collar_req = max(0, int(raw_splice.get("collar_tokens", INKLING_COLLAR_TOKENS)))
+        collar_req = max(0, int(raw_splice.get("collar_tokens", _pkg.INKLING_COLLAR_TOKENS)))
 
         if not 0 <= prefix_unchanged <= old_len:
             raise ValueError(f"prefix_unchanged_tokens ({prefix_unchanged}) out of 0..{old_len}")
@@ -430,7 +415,7 @@ class _SnapshotReplay:
         raw_rep = req.get("replacement_spans") or []
         rep_pairs: list[tuple[str, int]] = []
         for sp in raw_rep:
-            b_k = eff_sb.resolve_bank_key(sp.get("bank", BASE_BANK))
+            b_k = eff_sb.resolve_bank_key(sp.get("bank", _pkg.BASE_BANK))
             for t in sp.get("token_ids") or ():
                 rep_pairs.append((b_k, int(t)))
 
@@ -442,23 +427,23 @@ class _SnapshotReplay:
                 slot.snapshots.restore_snapshot_object(best_snap, slot)
                 start_idx = best_snap.seq_len
             else:
-                slot.cache = create_inkling_loop_cache(self.text_config, device=self.device)
+                slot.cache = _pkg.create_inkling_loop_cache(self.text_config, device=self.device)
                 slot.last_logits = None
                 slot.session_token_ids.clear()
                 slot.session_token_banks.clear()
                 slot.compiled_overlay_sha = None
                 start_idx = 0
             if start_idx < target_len:
-                for b_key, c_ids in coalesce_bank_token_pairs(old_pairs[start_idx:target_len]):
+                for b_key, c_ids in _pkg.coalesce_bank_token_pairs(old_pairs[start_idx:target_len]):
                     self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
             return target_len - start_idx
 
         self._begin_slot_lease(slot, norm_slot_id)
         try:
-            if regime == SpliceRegime.TIP_OF_PHASE_EXACT.value:
+            if regime == _pkg.SpliceRegime.TIP_OF_PHASE_EXACT.value:
                 _restore_prefix(prefix_unchanged)
                 if rep_pairs:
-                    for b_key, c_ids in coalesce_bank_token_pairs(rep_pairs):
+                    for b_key, c_ids in _pkg.coalesce_bank_token_pairs(rep_pairs):
                         self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
                 self._save_auto_boundary_snapshot(slot)
                 post_snap = req.get("save_post_splice_snapshot")
@@ -468,7 +453,7 @@ class _SnapshotReplay:
                 self._commit_slot_lease(slot, norm_slot_id)
                 return {
                     "status": "kv_slot_spliced",
-                    "regime": SpliceRegime.TIP_OF_PHASE_EXACT.value,
+                    "regime": _pkg.SpliceRegime.TIP_OF_PHASE_EXACT.value,
                     "prefix_unchanged_tokens": prefix_unchanged,
                     "old_suffix_start_token": old_suffix_start,
                     "new_suffix_start_token": new_suffix_start,
@@ -495,7 +480,7 @@ class _SnapshotReplay:
                 old_cand_tail = old_pairs[old_suffix_start:]
                 common_tail = sum(
                     1
-                    for _ in itertools.takewhile(
+                    for _ in _pkg.itertools.takewhile(
                         lambda ab: ab[0] == ab[1],
                         zip(reversed(post_prefix_rep), reversed(old_cand_tail)),
                     )
@@ -508,9 +493,9 @@ class _SnapshotReplay:
                     tail_pairs = []
 
             tail_len = len(tail_pairs)
-            collar_eff = collar_req if collar_req > 0 else INKLING_COLLAR_TOKENS
+            collar_eff = collar_req if collar_req > 0 else _pkg.INKLING_COLLAR_TOKENS
             prefix_recomputed = _restore_prefix(prefix_unchanged)
-            for b_key, c_ids in coalesce_bank_token_pairs([*middle_pairs, *tail_pairs]):
+            for b_key, c_ids in _pkg.coalesce_bank_token_pairs([*middle_pairs, *tail_pairs]):
                 self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
 
             self._save_auto_boundary_snapshot(slot)
@@ -540,10 +525,10 @@ class _SnapshotReplay:
         """Patch Pass 1 / Pass 2 / Pass 3 hidden state at any cursor into a target inspection prompt."""
         if kv_slot is not None:
             self._assert_slot_not_poisoned(kv_slot)
-        return run_patchscopes_three_passes(self, req, kv_slot=kv_slot)
+        return _pkg.run_patchscopes_three_passes(self, req, kv_slot=kv_slot)
 
     def capture_visit48_sidecar(self, req: dict[str, Any], *, kv_slot: str = "default") -> dict[str, Any]:
-        norm_slot_id = _normalize_kv_slot_id(kv_slot)
+        norm_slot_id = _pkg._normalize_kv_slot_id(kv_slot)
         self._assert_slot_not_poisoned(norm_slot_id)
         emit_blob = bool(req.get("emit_output_blob", False))
         raw_path = req.get("output_safetensors_path")
@@ -552,10 +537,10 @@ class _SnapshotReplay:
         bank = self.resolve_slot_sidecar_bank(slot_id=norm_slot_id, req=req, mutate_slot=False)
         path = (
             self.blob_store.new_temp_path(prefix=".visit48_", suffix=".safetensors")
-            if emit_blob else Path(raw_path)
+            if emit_blob else _pkg.Path(raw_path)
         )
         try:
-            outcome = capture_visit48_safetensors(
+            outcome = _pkg.capture_visit48_safetensors(
                 self,
                 path,
                 site_steps=req.get("site_steps"),

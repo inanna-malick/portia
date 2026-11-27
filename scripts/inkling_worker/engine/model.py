@@ -1,49 +1,19 @@
 """Load model components and manage immutable overlays and slot leases."""
 from __future__ import annotations
 
+from .. import engine as _pkg
+
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-import hashlib
-import json
-import os
 
-from ..attention_kernels import InklingCompiledDecodeKernels, patch_inkling_experts_sync_free
-from ..batching.blob_store import BlobStore, validate_sha256_hex
-from ..batching.slot_leases import SlotPhase, format_poisoned_slot_error
-from ..batching.step_batcher import ContinuousStepBatcher
+from ..batching.blob_store import BlobStore
 from ..sidecar_banks import VisitStepSidecarBank
 from .decode import _TurnDecode
 from .replay import _SnapshotReplay
 from .slots import _SlotOperations
-from .wire import (
-    PREFILL_CHUNK_TOKENS,
-    _InklingKvSlotState,
-    _resolve_allow_unpatched_exo_isa,
-    _resolve_use_compile,
-    _tokenizer_has_unpatched_exo_isa,
-)
-from worker_common.banks import (
-    BASE_BANK,
-    RecurrentLoopTopology,
-    _load_explicit_cartridge_file,
-    _normalize_kv_slot_id,
-    cartridge_family,
-)
-from worker_common.checkpoint import (
-    _resolve_startup_load_dtype,
-    resolve_local_or_hf_checkpoint,
-    unwrap_inkling_text_model,
-)
-from worker_common.grammar import (
-    GrammarCache,
-    INKLING_NATURAL_VOCAB_LIMIT,
-    PinnedGpuBitmaskBuffer,
-    PlainVocabCodec,
-    build_ll_tokenizer,
-)
-from worker_common.inkling_loop_pass import load_inkling_text_checkpoint
+from .wire import _InklingKvSlotState
 
 
 class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
@@ -62,50 +32,50 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         blob_dir: str | Path | None = None,
         blob_store: BlobStore | None = None,
     ) -> None:
-        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-        os.environ.setdefault("TRANSFORMERS_NO_TORCHVISION", "1")
-        os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
+        _pkg.os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        _pkg.os.environ.setdefault("TRANSFORMERS_NO_TORCHVISION", "1")
+        _pkg.os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
         import torch
 
         self.torch = torch
         requested_model = model_path.strip()
 
-        cpath = _load_explicit_cartridge_file(cartridge_json)
+        cpath = _pkg._load_explicit_cartridge_file(cartridge_json)
         cartridge_bytes = cpath.read_bytes() if cpath is not None else None
-        raw_bundle = json.loads(cartridge_bytes) if cartridge_bytes is not None else None
-        artifact_family = cartridge_family(raw_bundle) if raw_bundle is not None else None
+        raw_bundle = _pkg.json.loads(cartridge_bytes) if cartridge_bytes is not None else None
+        artifact_family = _pkg.cartridge_family(raw_bundle) if raw_bundle is not None else None
 
-        req_dev = (device or os.environ.get("PORTIA_DEVICE", "")).strip().lower()
+        req_dev = (device or _pkg.os.environ.get("PORTIA_DEVICE", "")).strip().lower()
         if req_dev in ("cpu", "mps") or req_dev.startswith("cuda"):
             self.device = torch.device(req_dev)
         else:
             use_cuda = bool(getattr(torch, "cuda", None) and torch.cuda.is_available())
             self.device = torch.device("cuda" if use_cuda else "cpu")
-        self.load_dtype = _resolve_startup_load_dtype(torch)
+        self.load_dtype = _pkg._resolve_startup_load_dtype(torch)
 
-        model, tokenizer, loaded_revision = load_inkling_text_checkpoint(
+        model, tokenizer, loaded_revision = _pkg.load_inkling_text_checkpoint(
             requested_model,
             device=self.device,
             dtype=self.load_dtype,
         )
         try:
-            ckpt_spec = resolve_local_or_hf_checkpoint(requested_model, allow_remote_download=False)
+            ckpt_spec = _pkg.resolve_local_or_hf_checkpoint(requested_model, allow_remote_download=False)
             resolved_path_str = str(ckpt_spec.resolved_dir)
         except FileNotFoundError:
             resolved_path_str = (
-                str(Path(requested_model).resolve())
-                if Path(requested_model).exists()
+                str(_pkg.Path(requested_model).resolve())
+                if _pkg.Path(requested_model).exists()
                 else requested_model
             )
 
         resolved_family = model_family or artifact_family or (
-            requested_model if "/" in requested_model and not Path(requested_model).exists() else None
+            requested_model if "/" in requested_model and not _pkg.Path(requested_model).exists() else None
         )
         provenance = {
             "requested_model": requested_model,
             "resolved_model_family": resolved_family,
             "cartridge_model_family": artifact_family,
-            "cartridge_sha256": hashlib.sha256(cartridge_bytes).hexdigest() if cartridge_bytes is not None else None,
+            "cartridge_sha256": _pkg.hashlib.sha256(cartridge_bytes).hexdigest() if cartridge_bytes is not None else None,
             "cartridge_path": str(cpath.resolve()) if cpath else None,
             "model_mismatch_override": bool(allow_cartridge_model_mismatch),
             "cartridge_mounted": False,
@@ -115,7 +85,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             "device": str(self.device),
             "dtype": str(self.load_dtype),
         }
-        resolved_compile = _resolve_use_compile(use_compile, self.device)
+        resolved_compile = _pkg._resolve_use_compile(use_compile, self.device)
         self._init_from_loaded_components(
             model=model,
             tokenizer=tokenizer,
@@ -123,10 +93,10 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             cartridge_bundle=raw_bundle,
             provenance=provenance,
             explicit_model_family=model_family,
-            natural_vocab_limit=INKLING_NATURAL_VOCAB_LIMIT,
+            natural_vocab_limit=_pkg.INKLING_NATURAL_VOCAB_LIMIT,
             use_compile=resolved_compile,
-            allow_unpatched_exo_isa=_resolve_allow_unpatched_exo_isa(allow_unpatched_exo_isa),
-            blob_store=blob_store if blob_store is not None else BlobStore(blob_dir),
+            allow_unpatched_exo_isa=_pkg._resolve_allow_unpatched_exo_isa(allow_unpatched_exo_isa),
+            blob_store=blob_store if blob_store is not None else _pkg.BlobStore(blob_dir),
         )
 
     @classmethod
@@ -140,7 +110,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         requested_model: str = "thinkingmachines/Inkling-2-Mini",
         model_family: str | None = None,
         allow_cartridge_model_mismatch: bool = False,
-        natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
+        natural_vocab_limit: int | None = None,
         use_compile: bool = True,
         allow_unpatched_exo_isa: bool | None = None,
         blob_dir: str | Path | None = None,
@@ -154,10 +124,10 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         inst.device = param.device
         inst.load_dtype = param.dtype
         model.eval()
-        artifact_family = cartridge_family(cartridge_bundle) if cartridge_bundle is not None else None
+        artifact_family = _pkg.cartridge_family(cartridge_bundle) if cartridge_bundle is not None else None
         bundle_sha = (
-            hashlib.sha256(
-                json.dumps(cartridge_bundle, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+            _pkg.hashlib.sha256(
+                _pkg.json.dumps(cartridge_bundle, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
             ).hexdigest()
             if cartridge_bundle is not None
             else None
@@ -183,10 +153,10 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             cartridge_bundle=cartridge_bundle,
             provenance=provenance,
             explicit_model_family=model_family,
-            natural_vocab_limit=natural_vocab_limit,
+            natural_vocab_limit=_pkg.INKLING_NATURAL_VOCAB_LIMIT if natural_vocab_limit is None else natural_vocab_limit,
             use_compile=use_compile,
-            allow_unpatched_exo_isa=_resolve_allow_unpatched_exo_isa(allow_unpatched_exo_isa),
-            blob_store=blob_store if blob_store is not None else BlobStore(blob_dir),
+            allow_unpatched_exo_isa=_pkg._resolve_allow_unpatched_exo_isa(allow_unpatched_exo_isa),
+            blob_store=blob_store if blob_store is not None else _pkg.BlobStore(blob_dir),
         )
         return inst
 
@@ -205,21 +175,21 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         blob_store: BlobStore | None = None,
     ) -> None:
         self.model = model
-        self.text_model = unwrap_inkling_text_model(model)
-        self._experts_patch_handle = patch_inkling_experts_sync_free(self.text_model)
+        self.text_model = _pkg.unwrap_inkling_text_model(model)
+        self._experts_patch_handle = _pkg.patch_inkling_experts_sync_free(self.text_model)
         self.text_config = self.text_model.config
         self.tokenizer = tokenizer
         self.allow_unpatched_exo_isa = bool(allow_unpatched_exo_isa)
-        self.blob_store: BlobStore = blob_store if blob_store is not None else BlobStore()
+        self.blob_store: BlobStore = blob_store if blob_store is not None else _pkg.BlobStore()
         self._slot_cancel_checker: Callable[[str], bool] | None = None
         self._inter_chunk_yield_hook: Callable[[str], None] | None = None
-        self.prefill_chunk_tokens: int = PREFILL_CHUNK_TOKENS
-        self.topology = RecurrentLoopTopology.from_text_config(self.text_config)
+        self.prefill_chunk_tokens: int = _pkg.PREFILL_CHUNK_TOKENS
+        self.topology = _pkg.RecurrentLoopTopology.from_text_config(self.text_config)
         self.d_model = int(self.text_config.hidden_size)
         if (
             str(getattr(self.device, "type", self.device)) == "cpu"
             and self.d_model <= 256
-            and not os.environ.get("OMP_NUM_THREADS", "").strip()
+            and not _pkg.os.environ.get("OMP_NUM_THREADS", "").strip()
         ):
             self.torch.set_num_threads(min(2, max(1, int(self.torch.get_num_threads()))))
         self.base_intermediate_size = int(self.text_config.moe_intermediate_size)
@@ -231,7 +201,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         gate_cap = float(getattr(self.text_config, "mlp_gate_softcap", 4.0))
         up_cap = float(getattr(self.text_config, "mlp_up_softcap", 25.0))
         if cartridge_bundle is not None:
-            self.sidecar_bank = VisitStepSidecarBank.from_cartridge_manifest(
+            self.sidecar_bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
                 cartridge_bundle,
                 d_model=self.d_model,
                 base_m=self.base_intermediate_size,
@@ -241,30 +211,30 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
                 device=self.device,
             )
         else:
-            self.sidecar_bank = VisitStepSidecarBank(
+            self.sidecar_bank = _pkg.VisitStepSidecarBank(
                 topology=self.topology,
                 gate_cap=gate_cap,
                 up_cap=up_cap,
             )
         self.sidecar_bank.bind_model(self.model, self.text_model)
-        self._stock_sidecar_bank = VisitStepSidecarBank(
+        self._stock_sidecar_bank = _pkg.VisitStepSidecarBank(
             topology=self.topology,
             gate_cap=gate_cap,
             up_cap=up_cap,
         )
         self._stock_sidecar_bank._overlay_sha = "stock"
         self._stock_sidecar_bank.bind_model(self.model, self.text_model)
-        self._overlay_banks_by_sha: OrderedDict[str, VisitStepSidecarBank] = OrderedDict()
+        self._overlay_banks_by_sha: OrderedDict[str, VisitStepSidecarBank] = _pkg.OrderedDict()
 
-        self.decode_kernels = InklingCompiledDecodeKernels(self.text_config, use_compile=use_compile)
-        self.plain_codec = PlainVocabCodec(self.tokenizer, natural_vocab_limit=self.natural_vocab_limit)
-        self.ll_tokenizer = ll_tokenizer if ll_tokenizer is not None else build_ll_tokenizer(self.tokenizer)
-        self.grammar_cache = GrammarCache(
+        self.decode_kernels = _pkg.InklingCompiledDecodeKernels(self.text_config, use_compile=use_compile)
+        self.plain_codec = _pkg.PlainVocabCodec(self.tokenizer, natural_vocab_limit=self.natural_vocab_limit)
+        self.ll_tokenizer = ll_tokenizer if ll_tokenizer is not None else _pkg.build_ll_tokenizer(self.tokenizer)
+        self.grammar_cache = _pkg.GrammarCache(
             max_entries=64,
             ll_tokenizer=self.ll_tokenizer,
             tokenizer=self.tokenizer,
         )
-        self.bitmask_buffer = PinnedGpuBitmaskBuffer(
+        self.bitmask_buffer = _pkg.PinnedGpuBitmaskBuffer(
             vocab_size=self.unpadded_vocab_size,
             device=self.device,
             natural_vocab_limit=self.natural_vocab_limit,
@@ -281,7 +251,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         }
         self._kv_slots: dict[str, _InklingKvSlotState] = {"default": self._new_slot_state()}
         self._active_kv_slot_id = "default"
-        self.step_batcher = ContinuousStepBatcher(self)
+        self.step_batcher = _pkg.ContinuousStepBatcher(self)
         provenance["cartridge_mounted"] = bool(self.sidecar_bank.is_mounted)
         init_sha = provenance.get("cartridge_sha256")
         if isinstance(init_sha, str) and len(init_sha) == 64:
@@ -303,7 +273,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             if isinstance(raw_csha, str) and len(raw_csha) == 64:
                 mounted_sha = raw_csha.lower()
             else:
-                h_sb = hashlib.sha256(b"portia-mounted-inkling-sidecar-v1\0")
+                h_sb = _pkg.hashlib.sha256(b"portia-mounted-inkling-sidecar-v1\0")
                 for b_name in sorted(self.available_banks):
                     h_sb.update(b_name.encode("utf-8") + b"\0")
                 mounted_sha = h_sb.hexdigest()
@@ -337,7 +307,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             allow_mismatch=bool(prov.get("model_mismatch_override", False)),
         )
         prov["resolved_model_family"] = hello["canonical_model_family"]
-        prov["tokenizer_has_exo_isa"] = not _tokenizer_has_unpatched_exo_isa(self.tokenizer)
+        prov["tokenizer_has_exo_isa"] = not _pkg._tokenizer_has_unpatched_exo_isa(self.tokenizer)
         prov["vocab_patches_mounted"] = bool(
             getattr(getattr(self, "sidecar_bank", None), "vocab_patches", None)
         )
@@ -353,7 +323,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         raw_csha = self.runtime_provenance.get("cartridge_sha256")
         if isinstance(raw_csha, str) and len(raw_csha) == 64:
             return raw_csha.lower()
-        h_sb = hashlib.sha256(b"portia-mounted-inkling-sidecar-v1\0")
+        h_sb = _pkg.hashlib.sha256(b"portia-mounted-inkling-sidecar-v1\0")
         for b_name in sorted(self.available_banks):
             h_sb.update(b_name.encode("utf-8") + b"\0")
         return h_sb.hexdigest()
@@ -408,17 +378,17 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         cand.unbind_model()
 
     def _load_or_cache_overlay_sidecar_bank(self, sha256: str) -> VisitStepSidecarBank:
-        valid = validate_sha256_hex(sha256)
+        valid = _pkg.validate_sha256_hex(sha256)
         cached = self._overlay_banks_by_sha.get(valid)
         if cached is not None:
             self._overlay_banks_by_sha.move_to_end(valid)
             self.blob_store.head(valid)
             return cached
         blob_path = self.blob_store.require_path(valid)
-        raw_bundle = json.loads(blob_path.read_bytes())
+        raw_bundle = _pkg.json.loads(blob_path.read_bytes())
         gate_cap = float(getattr(self.text_config, "mlp_gate_softcap", 4.0))
         up_cap = float(getattr(self.text_config, "mlp_up_softcap", 25.0))
-        bank = VisitStepSidecarBank.from_cartridge_manifest(
+        bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
             raw_bundle,
             d_model=self.d_model,
             base_m=self.base_intermediate_size,
@@ -442,13 +412,13 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         for st in self._kv_slots.values():
             if st.overlay_key and st.overlay_key != "stock":
                 try:
-                    active_shas.add(validate_sha256_hex(st.overlay_key))
+                    active_shas.add(_pkg.validate_sha256_hex(st.overlay_key))
                 except ValueError:
                     pass
         self.blob_store.set_category_pins("slot_overlays", active_shas)
 
     def _get_or_create_slot(self, slot_id: str) -> _InklingKvSlotState:
-        norm_id = _normalize_kv_slot_id(slot_id)
+        norm_id = _pkg._normalize_kv_slot_id(slot_id)
         slot = self._kv_slots.get(norm_id)
         if slot is None:
             slot = self._new_slot_state()
@@ -461,20 +431,20 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         *,
         slot_id: str | None = None,
     ) -> None:
-        if isinstance(slot_or_id, _InklingKvSlotState):
+        if isinstance(slot_or_id, _pkg._InklingKvSlotState):
             st: _InklingKvSlotState | None = slot_or_id
-            eff_id = _normalize_kv_slot_id(slot_id) if slot_id is not None else self._active_kv_slot_id
+            eff_id = _pkg._normalize_kv_slot_id(slot_id) if slot_id is not None else self._active_kv_slot_id
         elif slot_or_id is not None:
-            eff_id = _normalize_kv_slot_id(slot_or_id)
+            eff_id = _pkg._normalize_kv_slot_id(slot_or_id)
             st = self._kv_slots.get(eff_id)
         elif slot_id is not None:
-            eff_id = _normalize_kv_slot_id(slot_id)
+            eff_id = _pkg._normalize_kv_slot_id(slot_id)
             st = self._kv_slots.get(eff_id)
         else:
             eff_id = self._active_kv_slot_id
             st = self._kv_slots.get(eff_id)
-        if st is not None and st.phase == SlotPhase.POISONED:
-            raise RuntimeError(format_poisoned_slot_error(eff_id, st.poison_reason))
+        if st is not None and st.phase == _pkg.SlotPhase.POISONED:
+            raise RuntimeError(_pkg.format_poisoned_slot_error(eff_id, st.poison_reason))
 
     def _begin_slot_lease(
         self,
@@ -483,9 +453,9 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         *,
         allow_poisoned_recovery: bool = False,
     ) -> None:
-        if not allow_poisoned_recovery and slot.phase == SlotPhase.POISONED:
-            raise RuntimeError(format_poisoned_slot_error(slot_id, slot.poison_reason))
-        slot.phase = SlotPhase.LEASED
+        if not allow_poisoned_recovery and slot.phase == _pkg.SlotPhase.POISONED:
+            raise RuntimeError(_pkg.format_poisoned_slot_error(slot_id, slot.poison_reason))
+        slot.phase = _pkg.SlotPhase.LEASED
 
     def _commit_slot_lease(self, slot: _InklingKvSlotState, slot_id: str) -> None:
         actual_cache_len = slot.cache_seq_len()
@@ -499,7 +469,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             )
             slot.mark_poisoned(reason)
             raise RuntimeError(reason)
-        slot.phase = SlotPhase.IDLE_COMMITTED
+        slot.phase = _pkg.SlotPhase.IDLE_COMMITTED
         slot.poison_reason = None
 
     def _poison_slot(self, slot: _InklingKvSlotState | None, reason: str) -> None:
@@ -507,7 +477,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             slot.mark_poisoned(reason)
 
     def _poison_slot_by_id(self, slot_id: str, reason: str) -> None:
-        norm_id = _normalize_kv_slot_id(slot_id)
+        norm_id = _pkg._normalize_kv_slot_id(slot_id)
         st = self._kv_slots.get(norm_id)
         if st is not None:
             st.mark_poisoned(reason)
@@ -523,7 +493,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         """Resolve the request's overlay. Diagnostics look up the bank without binding it to a slot."""
         target_slot = slot
         if target_slot is None and slot_id is not None:
-            norm_id = _normalize_kv_slot_id(slot_id)
+            norm_id = _pkg._normalize_kv_slot_id(slot_id)
             target_slot = (
                 self._get_or_create_slot(norm_id)
                 if mutate_slot
@@ -592,7 +562,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         self._kv_slots.clear()
         self._kv_slots["default"] = self._new_slot_state()
         self._active_kv_slot_id = "default"
-        self.active_bank = BASE_BANK
+        self.active_bank = _pkg.BASE_BANK
         for ov in old_overrides:
             self._unbind_unreferenced_overlay(ov)
         self._sync_slot_overlay_pins()
@@ -606,7 +576,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         up_cap = float(getattr(self.text_config, "mlp_up_softcap", 25.0))
 
         if cartridge_blob_sha256 is None:
-            new_bank = VisitStepSidecarBank(
+            new_bank = _pkg.VisitStepSidecarBank(
                 topology=self.topology,
                 gate_cap=gate_cap,
                 up_cap=up_cap,
@@ -637,10 +607,10 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
                 "available_banks": sorted(b for b in self.available_banks if b != "Base"),
             }
 
-        sha = validate_sha256_hex(str(cartridge_blob_sha256).strip())
+        sha = _pkg.validate_sha256_hex(str(cartridge_blob_sha256).strip())
         blob_path = self.blob_store.require_path(sha)
-        raw_bundle = json.loads(blob_path.read_bytes())
-        incoming_family = cartridge_family(raw_bundle)
+        raw_bundle = _pkg.json.loads(blob_path.read_bytes())
+        incoming_family = _pkg.cartridge_family(raw_bundle)
         # Validate incoming cartridge family against measured model BEFORE unbinding or clearing slots (`R2-19`):
         _ = compute_measured_worker_hello(
             model=self.model,
@@ -654,7 +624,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             mounted_banks_sha256=sha,
             allow_mismatch=bool(self.runtime_provenance.get("model_mismatch_override", False)),
         )
-        new_bank = VisitStepSidecarBank.from_cartridge_manifest(
+        new_bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
             raw_bundle,
             d_model=self.d_model,
             base_m=self.base_intermediate_size,

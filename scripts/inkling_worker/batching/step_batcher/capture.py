@@ -1,18 +1,18 @@
 """D1 telemetry, clause attention and the process-wide safetensors buffer."""
 from __future__ import annotations
 
+from .. import step_batcher as _pkg
+
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 import atexit
-import json
-import os
 import threading
 
 import torch
 
-from worker_common.banks import AnchorKind, LoopSiteKey, coord_to_visit_step, visit_step_to_coord
+from worker_common.banks import LoopSiteKey
 
 
 L23_CLAUSE_ATTN_QUERY_CHUNK_TOKENS: int = 16
@@ -66,7 +66,7 @@ def _compute_per_head_global_span_mass_1tok(
     named_spans: list[tuple[str, int, int]],
     out_buf_hs: torch.Tensor,
     *,
-    key_chunk_tokens: int = L23_CLAUSE_ATTN_KEY_CHUNK_TOKENS,
+    key_chunk_tokens: int | None = None,
 ) -> None:
     """Compute `[H_q, n_spans]` causal post-sink per-head `Global-GQA` attention mass on GPU
     with `0` `repeat_interleave` copies and `0` `.item()` / `.tolist()` host syncs."""
@@ -85,7 +85,7 @@ def _compute_per_head_global_span_mass_1tok(
         return
 
     dev = q_in_1tok.device
-    k_step = max(64, int(key_chunk_tokens))
+    k_step = max(64, int(_pkg.L23_CLAUSE_ATTN_KEY_CHUNK_TOKENS if key_chunk_tokens is None else key_chunk_tokens))
     h_kv = int(full_k.shape[1])
     groups = int(getattr(attn_mod, "num_key_value_groups", 1))
     scaling = float(attn_mod.scaling)
@@ -94,9 +94,9 @@ def _compute_per_head_global_span_mass_1tok(
     d_h = int(q_states.shape[3])
     q_grouped = (q_states[0].float() * scaling).reshape(h_kv, groups, d_h)
 
-    lse_den = attn_mod.sink_proj(q_in_1tok).transpose(1, 2)[0, :, 0].float().to(dtype=torch.float64)  # [H_q]
-    span_log_num = torch.full(
-        (len(active_spans), h_q), float("-inf"), dtype=torch.float64, device=dev
+    lse_den = attn_mod.sink_proj(q_in_1tok).transpose(1, 2)[0, :, 0].float().to(dtype=_pkg.torch.float64)  # [H_q]
+    span_log_num = _pkg.torch.full(
+        (len(active_spans), h_q), float("-inf"), dtype=_pkg.torch.float64, device=dev
     )
     rpb = getattr(attn_mod, "relative_position_bias", None)
     can_fast_rpb = (
@@ -113,8 +113,8 @@ def _compute_per_head_global_span_mass_1tok(
         k_hi = min(k_lo + k_step, kv_total)
         k_c = k_hi - k_lo
         k_chunk_t = full_k[0, :, k_lo:k_hi, :].float().transpose(1, 2)
-        scores = torch.bmm(q_grouped, k_chunk_t).reshape(h_q, k_c)
-        kv_pos_chunk = torch.arange(k_lo, k_hi, device=dev, dtype=pos_1tok.dtype)
+        scores = _pkg.torch.bmm(q_grouped, k_chunk_t).reshape(h_q, k_c)
+        kv_pos_chunk = _pkg.torch.arange(k_lo, k_hi, device=dev, dtype=pos_1tok.dtype)
         rel_dist = pos_1tok[0, 0] - kv_pos_chunk  # [k_c]
         if rel_table is not None and rel_ext > 0:
             in_range = (rel_dist >= 0) & (rel_dist < rel_ext)
@@ -122,22 +122,22 @@ def _compute_per_head_global_span_mass_1tok(
         else:
             pos_bias = attn_mod.relative_position_bias(q_in_1tok, rel_dist.unsqueeze(0), pos_1tok)[0, :, 0, :].float()
         scores = (scores + pos_bias).masked_fill((rel_dist < 0).unsqueeze(0), float("-inf"))
-        scores_f64 = scores.to(dtype=torch.float64)
-        lse_den = torch.logaddexp(lse_den, torch.logsumexp(scores_f64, dim=-1))
+        scores_f64 = scores.to(dtype=_pkg.torch.float64)
+        lse_den = _pkg.torch.logaddexp(lse_den, _pkg.torch.logsumexp(scores_f64, dim=-1))
         for s_i, (_, lo, hi) in enumerate(active_spans):
             ov_lo = max(lo, k_lo) - k_lo
             ov_hi = min(hi, k_hi) - k_lo
             if ov_hi > ov_lo:
-                span_log_num[s_i] = torch.logaddexp(
+                span_log_num[s_i] = _pkg.torch.logaddexp(
                     span_log_num[s_i],
-                    torch.logsumexp(scores_f64[:, ov_lo:ov_hi], dim=-1),
+                    _pkg.torch.logsumexp(scores_f64[:, ov_lo:ov_hi], dim=-1),
                 )
 
-    masses = torch.where(
-        torch.isfinite(span_log_num),
-        torch.exp(span_log_num - lse_den.unsqueeze(0)),
+    masses = _pkg.torch.where(
+        _pkg.torch.isfinite(span_log_num),
+        _pkg.torch.exp(span_log_num - lse_den.unsqueeze(0)),
         0.0,
-    ).to(dtype=torch.float32)  # [n_active, H_q]
+    ).to(dtype=_pkg.torch.float32)  # [n_active, H_q]
     for s_i, (orig_idx, _, _) in enumerate(active_spans):
         out_buf_hs[:, orig_idx].copy_(masses[s_i])
 
@@ -199,7 +199,7 @@ def _materialize_anchor_d1_telemetry(
         eff_margin = (
             cap.opcode_margin_logits
             if cap.opcode_margin_logits is not None
-            else (handoff_opcode_margin if kind == AnchorKind.COT_END_HANDOFF.value else None)
+            else (handoff_opcode_margin if kind == _pkg.AnchorKind.COT_END_HANDOFF.value else None)
         )
         margin_by_kind[kind] = eff_margin
 
@@ -207,7 +207,7 @@ def _materialize_anchor_d1_telemetry(
             r_ids_cpu = cap.router_ids_i32.detach().to(device="cpu").tolist()
             r_w_cpu = cap.router_weights_f32.detach().to(device="cpu").tolist()
             for s_pos, v_step in enumerate(anchor_site_steps):
-                coord = visit_step_to_coord(int(v_step), topology)
+                coord = _pkg.visit_step_to_coord(int(v_step), topology)
                 ids_row = [min(255, max(0, int(x))) for x in r_ids_cpu[s_pos][:8]]
                 w_row = [float(w) for w in r_w_cpu[s_pos][:8]]
                 while len(ids_row) < 8:
@@ -272,8 +272,8 @@ def compute_l23_post_sink_clause_mass_step(
     clause_spans: list[tuple[int, int]],
     accum: list[float] | torch.Tensor,
     *,
-    query_chunk_tokens: int = L23_CLAUSE_ATTN_QUERY_CHUNK_TOKENS,
-    key_chunk_tokens: int = L23_CLAUSE_ATTN_KEY_CHUNK_TOKENS,
+    query_chunk_tokens: int | None = None,
+    key_chunk_tokens: int | None = None,
 ) -> None:
     """Accumulate post-sink `L23` (`visit 47`) attention mass summed across heads and query tokens
     onto each `(tok_lo, tok_hi)` span using grouped `[H_kv, groups * q_c, d_h]` `bmm` (`0`
@@ -296,8 +296,8 @@ def compute_l23_post_sink_clause_mass_step(
         return
 
     dev = q_in.device
-    step_sz = max(1, int(query_chunk_tokens))
-    k_step = max(64, int(key_chunk_tokens))
+    step_sz = max(1, int(_pkg.L23_CLAUSE_ATTN_QUERY_CHUNK_TOKENS if query_chunk_tokens is None else query_chunk_tokens))
+    k_step = max(64, int(_pkg.L23_CLAUSE_ATTN_KEY_CHUNK_TOKENS if key_chunk_tokens is None else key_chunk_tokens))
     h_kv = int(full_k.shape[1])
     groups = int(getattr(attn_mod, "num_key_value_groups", 1))
     scaling = float(attn_mod.scaling)
@@ -319,9 +319,9 @@ def compute_l23_post_sink_clause_mass_step(
         d_h = int(q_states.shape[3])
         q_grouped = (q_states[0].float() * scaling).reshape(h_kv, groups * q_c, d_h)
 
-        lse_den = attn_mod.sink_proj(q_chunk).transpose(1, 2)[0].float().to(dtype=torch.float64)
-        span_log_num = torch.full(
-            (len(active_spans), h_q, q_c), float("-inf"), dtype=torch.float64, device=dev
+        lse_den = attn_mod.sink_proj(q_chunk).transpose(1, 2)[0].float().to(dtype=_pkg.torch.float64)
+        span_log_num = _pkg.torch.full(
+            (len(active_spans), h_q, q_c), float("-inf"), dtype=_pkg.torch.float64, device=dev
         )
 
         rel_table: torch.Tensor | None = None
@@ -331,14 +331,14 @@ def compute_l23_post_sink_clause_mass_step(
             rel_states = rpb.norm(rpb.linear(q_chunk).view(1, q_c, h_q, -1), pos_chunk)
             rel_table = (rel_states @ rpb.proj).transpose(1, 2)[0].float()
             rel_ext = int(rel_table.shape[-1])
-            q_row = torch.arange(q_c, device=dev)[:, None]
+            q_row = _pkg.torch.arange(q_c, device=dev)[:, None]
 
         for k_lo in range(0, kv_total, k_step):
             k_hi = min(k_lo + k_step, kv_total)
             k_c = k_hi - k_lo
             k_chunk_t = full_k[0, :, k_lo:k_hi, :].float().transpose(1, 2)  # [H_kv, d_h, k_c]
-            scores = torch.bmm(q_grouped, k_chunk_t).reshape(h_q, q_c, k_c)
-            kv_pos_chunk = torch.arange(k_lo, k_hi, device=dev, dtype=pos_ids.dtype)
+            scores = _pkg.torch.bmm(q_grouped, k_chunk_t).reshape(h_q, q_c, k_c)
+            kv_pos_chunk = _pkg.torch.arange(k_lo, k_hi, device=dev, dtype=pos_ids.dtype)
             rel_dist = pos_chunk[0][:, None] - kv_pos_chunk[None, :]
             if rel_table is not None and q_row is not None and rel_ext > 0:
                 in_range = (rel_dist >= 0) & (rel_dist < rel_ext)
@@ -349,24 +349,24 @@ def compute_l23_post_sink_clause_mass_step(
             else:
                 pos_bias = attn_mod.relative_position_bias(q_chunk, rel_dist, pos_chunk)[0].float()
             scores = (scores + pos_bias).masked_fill((rel_dist < 0)[None, :, :], float("-inf"))
-            scores_f64 = scores.to(dtype=torch.float64)
-            lse_den = torch.logaddexp(lse_den, torch.logsumexp(scores_f64, dim=-1))
+            scores_f64 = scores.to(dtype=_pkg.torch.float64)
+            lse_den = _pkg.torch.logaddexp(lse_den, _pkg.torch.logsumexp(scores_f64, dim=-1))
 
             for s_i, (_, lo, hi) in enumerate(active_spans):
                 ov_lo = max(lo, k_lo) - k_lo
                 ov_hi = min(hi, k_hi) - k_lo
                 if ov_hi > ov_lo:
-                    span_log_num[s_i] = torch.logaddexp(
+                    span_log_num[s_i] = _pkg.torch.logaddexp(
                         span_log_num[s_i],
-                        torch.logsumexp(scores_f64[:, :, ov_lo:ov_hi], dim=-1),
+                        _pkg.torch.logsumexp(scores_f64[:, :, ov_lo:ov_hi], dim=-1),
                     )
 
-        masses = torch.where(
-            torch.isfinite(span_log_num),
-            torch.exp(span_log_num - lse_den.unsqueeze(0)),
+        masses = _pkg.torch.where(
+            _pkg.torch.isfinite(span_log_num),
+            _pkg.torch.exp(span_log_num - lse_den.unsqueeze(0)),
             0.0,
         ).sum(dim=(1, 2))
-        if isinstance(accum, torch.Tensor):
+        if isinstance(accum, _pkg.torch.Tensor):
             for s_i, (orig_idx, _, _) in enumerate(active_spans):
                 accum[orig_idx : orig_idx + 1].add_(masses[s_i : s_i + 1])
         else:
@@ -407,7 +407,7 @@ def _stat_file_sig(path: Path) -> tuple[int, int] | None:
 
 
 def _tensor_raw_bytes(t_cpu: torch.Tensor) -> bytes:
-    return t_cpu.contiguous().view(torch.uint8).numpy().tobytes()
+    return t_cpu.contiguous().view(_pkg.torch.uint8).numpy().tobytes()
 
 
 def _save_turn_state_tensors(
@@ -419,10 +419,10 @@ def _save_turn_state_tensors(
     from safetensors.torch import save_file
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{_pkg.os.getpid()}.{_pkg.threading.get_ident()}")
     try:
         save_file(tensors, str(tmp_path), metadata=metadata if metadata else None)
-        os.replace(tmp_path, out_path)
+        _pkg.os.replace(tmp_path, out_path)
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -432,16 +432,16 @@ def _write_states_buffer_to_disk(out_path: Path, buf: _StatesStreamBuffer) -> No
 
     def tensor_view(raw: bytearray) -> torch.Tensor:
         if not raw:
-            return torch.empty(shape, dtype=torch.bfloat16)
-        return torch.frombuffer(raw, dtype=torch.bfloat16).reshape(shape)
+            return _pkg.torch.empty(shape, dtype=_pkg.torch.bfloat16)
+        return _pkg.torch.frombuffer(raw, dtype=_pkg.torch.bfloat16).reshape(shape)
 
     tensors_out: dict[str, torch.Tensor] = dict(buf.extra_tensors)
     tensors_out["mlp_in"] = tensor_view(buf.z_bytes)
     tensors_out["resid_post"] = tensor_view(buf.h_bytes)
     tensors_out["site_visits"] = buf.site_visits_i16
-    _save_turn_state_tensors(out_path, tensors_out, metadata=buf.metadata)
+    _pkg._save_turn_state_tensors(out_path, tensors_out, metadata=buf.metadata)
     buf.dirty = False
-    buf.file_sig = _stat_file_sig(out_path)
+    buf.file_sig = _pkg._stat_file_sig(out_path)
 
 
 def _parse_metadata_site_visits(raw_meta: dict[str, str]) -> torch.Tensor | None:
@@ -450,9 +450,9 @@ def _parse_metadata_site_visits(raw_meta: dict[str, str]) -> torch.Tensor | None
         if not raw_val:
             continue
         try:
-            parsed = json.loads(raw_val)
+            parsed = _pkg.json.loads(raw_val)
             if isinstance(parsed, list) and parsed:
-                return torch.tensor([int(x) for x in parsed], dtype=torch.int16).contiguous()
+                return _pkg.torch.tensor([int(x) for x in parsed], dtype=_pkg.torch.int16).contiguous()
         except Exception:
             continue
     return None
@@ -466,8 +466,8 @@ def _load_states_buffer_from_disk(out_path: Path, fallback_sv: torch.Tensor) -> 
         raw_meta = dict(reader.metadata() or {})
         if "mlp_in" not in keys or "resid_post" not in keys:
             raise ValueError(f"Existing states.safetensors missing 'mlp_in'/'resid_post': {out_path}")
-        old_z = reader.get_tensor("mlp_in").to(dtype=torch.bfloat16).contiguous()
-        old_h = reader.get_tensor("resid_post").to(dtype=torch.bfloat16).contiguous()
+        old_z = reader.get_tensor("mlp_in").to(dtype=_pkg.torch.bfloat16).contiguous()
+        old_h = reader.get_tensor("resid_post").to(dtype=_pkg.torch.bfloat16).contiguous()
         if old_z.ndim != 3 or old_h.shape != old_z.shape:
             raise ValueError(
                 f"Existing states.safetensors invalid shapes mlp_in={tuple(old_z.shape)} resid_post={tuple(old_h.shape)}"
@@ -485,49 +485,49 @@ def _load_states_buffer_from_disk(out_path: Path, fallback_sv: torch.Tensor) -> 
                 continue
             extra_tensors[k_name] = reader.get_tensor(k_name).contiguous()
         if "site_visits" in keys:
-            sv_t = reader.get_tensor("site_visits").to(dtype=torch.int16).contiguous()
-        elif (meta_sv := _parse_metadata_site_visits(raw_meta)) is not None and int(meta_sv.numel()) == int(old_z.shape[1]):
+            sv_t = reader.get_tensor("site_visits").to(dtype=_pkg.torch.int16).contiguous()
+        elif (meta_sv := _pkg._parse_metadata_site_visits(raw_meta)) is not None and int(meta_sv.numel()) == int(old_z.shape[1]):
             sv_t = meta_sv
         else:
-            sv_t = fallback_sv.to(dtype=torch.int16).contiguous()
-    return _StatesStreamBuffer(
+            sv_t = fallback_sv.to(dtype=_pkg.torch.int16).contiguous()
+    return _pkg._StatesStreamBuffer(
         n_rows=int(old_z.shape[0]),
         n_sites=int(old_z.shape[1]),
         d_model=int(old_z.shape[2]),
         site_visits_i16=sv_t,
-        z_bytes=bytearray(_tensor_raw_bytes(old_z)),
-        h_bytes=bytearray(_tensor_raw_bytes(old_h)),
+        z_bytes=bytearray(_pkg._tensor_raw_bytes(old_z)),
+        h_bytes=bytearray(_pkg._tensor_raw_bytes(old_h)),
         extra_tensors=extra_tensors,
         metadata=raw_meta,
         dirty=False,
-        file_sig=_stat_file_sig(out_path),
+        file_sig=_pkg._stat_file_sig(out_path),
     )
 
 
 def flush_turn_anchor_states_safetensors(out_path: Path | str | None = None) -> None:
     """Flush one or all buffered `states.safetensors` slabs atomically to disk and evict flushed slabs."""
-    with _STATES_SAFETENSORS_LOCK:
+    with _pkg._STATES_SAFETENSORS_LOCK:
         if out_path is not None:
-            key = Path(out_path).resolve()
-            buf = _STATES_SAFETENSORS_CACHE.pop(key, None)
+            key = _pkg.Path(out_path).resolve()
+            buf = _pkg._STATES_SAFETENSORS_CACHE.pop(key, None)
             if buf is not None and buf.dirty:
-                _write_states_buffer_to_disk(key, buf)
+                _pkg._write_states_buffer_to_disk(key, buf)
             return
-        for key, buf in list(_STATES_SAFETENSORS_CACHE.items()):
+        for key, buf in list(_pkg._STATES_SAFETENSORS_CACHE.items()):
             if buf.dirty:
-                _write_states_buffer_to_disk(key, buf)
-        _STATES_SAFETENSORS_CACHE.clear()
+                _pkg._write_states_buffer_to_disk(key, buf)
+        _pkg._STATES_SAFETENSORS_CACHE.clear()
 
 
 def clear_turn_anchor_states_cache(*, flush_dirty: bool = True) -> None:
     """Flush any dirty staging buffers and clear the in-process `states.safetensors` cache."""
     if flush_dirty:
-        flush_turn_anchor_states_safetensors(None)
-    with _STATES_SAFETENSORS_LOCK:
-        _STATES_SAFETENSORS_CACHE.clear()
+        _pkg.flush_turn_anchor_states_safetensors(None)
+    with _pkg._STATES_SAFETENSORS_LOCK:
+        _pkg._STATES_SAFETENSORS_CACHE.clear()
 
 
-atexit.register(flush_turn_anchor_states_safetensors)
+atexit.register(lambda: _pkg.flush_turn_anchor_states_safetensors())
 
 
 def resolve_anchor_site_steps(
@@ -540,17 +540,17 @@ def resolve_anchor_site_steps(
     from safetensors import safe_open
 
     if states_safetensors_out is not None:
-        resolved_p = Path(states_safetensors_out).resolve()
-        with _STATES_SAFETENSORS_LOCK:
-            cached = _STATES_SAFETENSORS_CACHE.get(resolved_p)
-            if cached is not None and (cached.dirty or _stat_file_sig(resolved_p) == cached.file_sig):
+        resolved_p = _pkg.Path(states_safetensors_out).resolve()
+        with _pkg._STATES_SAFETENSORS_LOCK:
+            cached = _pkg._STATES_SAFETENSORS_CACHE.get(resolved_p)
+            if cached is not None and (cached.dirty or _pkg._stat_file_sig(resolved_p) == cached.file_sig):
                 return [int(x) for x in cached.site_visits_i16.tolist()]
         if resolved_p.is_file():
             with safe_open(str(resolved_p), framework="pt", device="cpu") as reader:
                 keys = set(reader.keys())
                 if "site_visits" in keys:
                     return [int(x) for x in reader.get_tensor("site_visits").tolist()]
-                meta_sv = _parse_metadata_site_visits(dict(reader.metadata() or {}))
+                meta_sv = _pkg._parse_metadata_site_visits(dict(reader.metadata() or {}))
                 if meta_sv is not None:
                     return [int(x) for x in meta_sv.tolist()]
                 if "mlp_in" in keys:
@@ -560,7 +560,7 @@ def resolve_anchor_site_steps(
     if capture_sites:
         seen: list[int] = []
         for coord in capture_sites:
-            vs = coord_to_visit_step(coord, topology)
+            vs = _pkg.coord_to_visit_step(coord, topology)
             if vs not in seen:
                 seen.append(vs)
         return seen
@@ -581,30 +581,30 @@ def append_turn_anchor_states_safetensors(
     if not mlp_in_rows or len(mlp_in_rows) != len(resid_post_rows):
         raise ValueError("mlp_in_rows and resid_post_rows must be non-empty and equal length")
 
-    new_z = torch.stack([t.detach().to(device="cpu", dtype=torch.bfloat16) for t in mlp_in_rows], dim=0).contiguous()
-    new_h = torch.stack([t.detach().to(device="cpu", dtype=torch.bfloat16) for t in resid_post_rows], dim=0).contiguous()
+    new_z = _pkg.torch.stack([t.detach().to(device="cpu", dtype=_pkg.torch.bfloat16) for t in mlp_in_rows], dim=0).contiguous()
+    new_h = _pkg.torch.stack([t.detach().to(device="cpu", dtype=_pkg.torch.bfloat16) for t in resid_post_rows], dim=0).contiguous()
     if new_z.ndim != 3 or new_h.shape != new_z.shape:
         raise ValueError(f"Invalid anchor tensor shapes mlp_in={tuple(new_z.shape)} resid_post={tuple(new_h.shape)}")
     k_new, n_sites, d_model = int(new_z.shape[0]), int(new_z.shape[1]), int(new_z.shape[2])
     if n_sites != len(site_steps):
         raise ValueError("site_steps must describe every captured site")
-    site_visits_t = torch.tensor([int(s) for s in site_steps], dtype=torch.int16).contiguous()
-    new_z_bytes = _tensor_raw_bytes(new_z)
-    new_h_bytes = _tensor_raw_bytes(new_h)
+    site_visits_t = _pkg.torch.tensor([int(s) for s in site_steps], dtype=_pkg.torch.int16).contiguous()
+    new_z_bytes = _pkg._tensor_raw_bytes(new_z)
+    new_h_bytes = _pkg._tensor_raw_bytes(new_h)
 
-    resolved_path = Path(out_path).resolve()
-    with _STATES_SAFETENSORS_LOCK:
-        buf = _STATES_SAFETENSORS_CACHE.get(resolved_path)
-        cur_sig = _stat_file_sig(resolved_path)
+    resolved_path = _pkg.Path(out_path).resolve()
+    with _pkg._STATES_SAFETENSORS_LOCK:
+        buf = _pkg._STATES_SAFETENSORS_CACHE.get(resolved_path)
+        cur_sig = _pkg._stat_file_sig(resolved_path)
         if buf is not None and not buf.dirty and cur_sig != buf.file_sig:
-            _STATES_SAFETENSORS_CACHE.pop(resolved_path, None)
+            _pkg._STATES_SAFETENSORS_CACHE.pop(resolved_path, None)
             buf = None
 
         if buf is None:
             if cur_sig is not None and resolved_path.is_file():
-                buf = _load_states_buffer_from_disk(resolved_path, site_visits_t)
+                buf = _pkg._load_states_buffer_from_disk(resolved_path, site_visits_t)
             else:
-                buf = _StatesStreamBuffer(
+                buf = _pkg._StatesStreamBuffer(
                     n_rows=0,
                     n_sites=n_sites,
                     d_model=d_model,
@@ -621,7 +621,7 @@ def append_turn_anchor_states_safetensors(
                 f"incompatible with append {tuple(new_z.shape)}"
             )
 
-        if not torch.equal(site_visits_t, buf.site_visits_i16):
+        if not _pkg.torch.equal(site_visits_t, buf.site_visits_i16):
             raise ValueError("site_visits order differs from existing states.safetensors")
 
         base_id = buf.n_rows
@@ -630,15 +630,15 @@ def append_turn_anchor_states_safetensors(
         buf.n_rows += k_new
         buf.dirty = True
 
-        _STATES_SAFETENSORS_CACHE[resolved_path] = buf
-        _STATES_SAFETENSORS_CACHE.move_to_end(resolved_path)
-        while len(_STATES_SAFETENSORS_CACHE) > STATES_SAFETENSORS_CACHE_CAP:
-            evict_path, evict_buf = _STATES_SAFETENSORS_CACHE.popitem(last=False)
+        _pkg._STATES_SAFETENSORS_CACHE[resolved_path] = buf
+        _pkg._STATES_SAFETENSORS_CACHE.move_to_end(resolved_path)
+        while len(_pkg._STATES_SAFETENSORS_CACHE) > _pkg.STATES_SAFETENSORS_CACHE_CAP:
+            evict_path, evict_buf = _pkg._STATES_SAFETENSORS_CACHE.popitem(last=False)
             if evict_buf.dirty:
-                _write_states_buffer_to_disk(evict_path, evict_buf)
+                _pkg._write_states_buffer_to_disk(evict_path, evict_buf)
 
         if flush:
-            _write_states_buffer_to_disk(resolved_path, buf)
+            _pkg._write_states_buffer_to_disk(resolved_path, buf)
     return base_id
 
 
@@ -652,15 +652,15 @@ def write_turn_anchor_states_blob_file(
     the append-stream `_STATES_SAFETENSORS_CACHE`."""
     if not mlp_in_rows or len(mlp_in_rows) != len(resid_post_rows):
         raise ValueError("mlp_in_rows and resid_post_rows must be non-empty and equal length")
-    new_z = torch.stack([t.detach().to(device="cpu", dtype=torch.bfloat16) for t in mlp_in_rows], dim=0).contiguous()
-    new_h = torch.stack([t.detach().to(device="cpu", dtype=torch.bfloat16) for t in resid_post_rows], dim=0).contiguous()
+    new_z = _pkg.torch.stack([t.detach().to(device="cpu", dtype=_pkg.torch.bfloat16) for t in mlp_in_rows], dim=0).contiguous()
+    new_h = _pkg.torch.stack([t.detach().to(device="cpu", dtype=_pkg.torch.bfloat16) for t in resid_post_rows], dim=0).contiguous()
     if new_z.ndim != 3 or new_h.shape != new_z.shape:
         raise ValueError(f"Invalid anchor tensor shapes mlp_in={tuple(new_z.shape)} resid_post={tuple(new_h.shape)}")
     if new_z.shape[1] != len(site_steps):
         raise ValueError("site_steps must describe every captured site")
-    _save_turn_state_tensors(Path(out_path), {
+    _pkg._save_turn_state_tensors(_pkg.Path(out_path), {
         "mlp_in": new_z,
         "resid_post": new_h,
-        "site_visits": torch.tensor(site_steps, dtype=torch.int16),
+        "site_visits": _pkg.torch.tensor(site_steps, dtype=_pkg.torch.int16),
     })
-    return Path(out_path)
+    return _pkg.Path(out_path)

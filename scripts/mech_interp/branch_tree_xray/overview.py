@@ -1,32 +1,15 @@
 """Cursor dark-atlas measurements and the sibling overview plate."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from .. import branch_tree_xray as _pkg
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-import math
 
-import matplotlib.pyplot as plt
-import numpy as np
-import seaborn as sns
 import torch
 
-from ..model_hooks import (
-    CartridgeBankMounter,
-    _get_layers,
-    _get_norm_eps,
-    _get_norm_multiplier,
-    _unwrap_language_model,
-    apply_exact_rmsnorm,
-)
-from ..scopes.dark_atlas_scope import (
-    DarkAtlasBundle,
-    PlatosKeyMap,
-    decode_vector_against_rotated_atlas,
-    summarize_dark_atlas_scores,
-)
+from ..scopes.dark_atlas_scope import DarkAtlasBundle, PlatosKeyMap
 from .lineage import BranchWireSpan
-from worker_common.banks import resolve_fallback_bank_key
 
 
 @torch.no_grad()
@@ -38,7 +21,7 @@ def _capture_cursor_pre_mlp_states(
 ) -> Tuple[List[torch.Tensor], torch.Tensor]:
     """Capture `[n_layers]` cursor pre-MLP residuals + final-layer post-MLP cursor hidden state."""
     device = next(model.parameters()).device
-    layers = _get_layers(model)
+    layers = _pkg._get_layers(model)
     n_layers = len(layers)
     token_spans: List[Tuple[str, List[int]]] = []
     for sp in spans:
@@ -58,7 +41,7 @@ def _capture_cursor_pre_mlp_states(
         hidden = output[0] if isinstance(output, tuple) else output
         final_box[0] = hidden[0, -1].detach().float().cpu()
 
-    with CartridgeBankMounter(model, manifest) as mounter, ExitStack() as cleanup:
+    with _pkg.CartridgeBankMounter(model, manifest) as mounter, _pkg.ExitStack() as cleanup:
         for li, blk in enumerate(layers):
             cleanup.callback(blk.post_attention_layernorm.register_forward_pre_hook(_cap_pre(li)).remove)
         if n_layers > 0:
@@ -67,12 +50,12 @@ def _capture_cursor_pre_mlp_states(
         past = None
         active = None
         for req_bank, ids in token_spans:
-            bank = resolve_fallback_bank_key(req_bank, banks) if manifest else "Base"
+            bank = _pkg.resolve_fallback_bank_key(req_bank, banks) if manifest else "Base"
             if manifest and bank != active:
                 mounter.mount(bank)
                 active = bank
             out = model(
-                input_ids=torch.tensor([ids], device=device),
+                input_ids=_pkg.torch.tensor([ids], device=device),
                 past_key_values=past,
                 use_cache=True,
                 logits_to_keep=1,
@@ -107,7 +90,7 @@ def _build_pair_dark_atlas_profile(
     input receptor vector against `atlas_bundle` inside `Omega_dark = ker(W_{U,top-k})`.
     """
     device = next(model.parameters()).device
-    layers = _get_layers(model)
+    layers = _pkg._get_layers(model)
     n_layers = len(layers)
     d_recip = int(w_u_cpu.shape[1])
     base_m = int(layers[0].mlp.gate_proj.weight.shape[0]) if n_layers > 0 else 0
@@ -122,15 +105,15 @@ def _build_pair_dark_atlas_profile(
         delta_kind = "fail_cursor_centered"
         if h_fail_base_pre_mlp is not None and manifest is not None:
             cand_probe = h_fail_base_pre_mlp[probe_layer] - h_fail_cart_pre_mlp[probe_layer]
-            if float(torch.linalg.norm(cand_probe).item()) > 1e-7:
+            if float(_pkg.torch.linalg.norm(cand_probe).item()) > 1e-7:
                 delta_vec = cand_probe
                 delta_kind = "base_minus_cartridge"
             else:
                 diffs_by_l = [
                     (li, h_fail_base_pre_mlp[li] - h_fail_cart_pre_mlp[li]) for li in range(n_layers)
                 ]
-                best_l, best_d = max(diffs_by_l, key=lambda kv: float(torch.linalg.norm(kv[1]).item()))
-                if float(torch.linalg.norm(best_d).item()) > 1e-7:
+                best_l, best_d = max(diffs_by_l, key=lambda kv: float(_pkg.torch.linalg.norm(kv[1]).item()))
+                if float(_pkg.torch.linalg.norm(best_d).item()) > 1e-7:
                     delta_layer = best_l
                     delta_vec = best_d
                     delta_kind = "base_minus_cartridge"
@@ -138,12 +121,12 @@ def _build_pair_dark_atlas_profile(
             mu_ref = (
                 key_map.mu_recip.detach().cpu().float()
                 if key_map is not None
-                else torch.zeros(d_recip, dtype=torch.float32)
+                else _pkg.torch.zeros(d_recip, dtype=_pkg.torch.float32)
             )
             delta_vec = h_fail_cart_pre_mlp[probe_layer] - mu_ref
             delta_kind = "fail_cursor_centered"
 
-    delta_scores = decode_vector_against_rotated_atlas(
+    delta_scores = _pkg.decode_vector_against_rotated_atlas(
         delta_vec,
         atlas_bundle.axes,
         key_map=key_map,
@@ -152,21 +135,21 @@ def _build_pair_dark_atlas_profile(
         final_norm_weight=final_norm_w_cpu,
         precomputed_v_top=precomputed_v_top,
     )
-    delta_summary = summarize_dark_atlas_scores(delta_scores)
+    delta_summary = _pkg.summarize_dark_atlas_scores(delta_scores)
     delta_summary["delta_kind"] = delta_kind
     delta_summary["layer"] = int(delta_layer)
 
-    lm_inner = _unwrap_language_model(model)
+    lm_inner = _pkg._unwrap_language_model(model)
     final_norm_mod = getattr(lm_inner, "norm", None) or getattr(model, "norm", None)
-    eps_final = _get_norm_eps(final_norm_mod, model=model)
-    final_rms = float(torch.sqrt(h_fail_final.float().pow(2).mean() + eps_final).item())
+    eps_final = _pkg._get_norm_eps(final_norm_mod, model=model)
+    final_rms = float(_pkg.torch.sqrt(h_fail_final.float().pow(2).mean() + eps_final).item())
     u_dla = ((w_u_cpu[pos_tok_id].float() - w_u_cpu[neg_tok_id].float()) * final_norm_w_cpu.float()) / max(
         final_rms, 1e-6
     )
 
-    with CartridgeBankMounter(model, manifest) as mounter:
+    with _pkg.CartridgeBankMounter(model, manifest) as mounter:
         if manifest:
-            bank_key = resolve_fallback_bank_key(active_bank, manifest.get("banks", {}))
+            bank_key = _pkg.resolve_fallback_bank_key(active_bank, manifest.get("banks", {}))
             mounter.mount(bank_key)
 
         if neuron_atp_res is not None and neuron_atp_res.get("top_atp_neurons"):
@@ -186,21 +169,21 @@ def _build_pair_dark_atlas_profile(
             )
             best_rec: Optional[Tuple[float, float, int, int, str]] = None
             for li in range(n_layers):
-                gamma_li = _get_norm_multiplier(
+                gamma_li = _pkg._get_norm_multiplier(
                     layers[li].post_attention_layernorm, d_recip, device, model=model
                 ).cpu().float()
-                eps_li = _get_norm_eps(layers[li].post_attention_layernorm, model=model)
+                eps_li = _pkg._get_norm_eps(layers[li].post_attention_layernorm, model=model)
                 wg_li = layers[li].mlp.gate_proj.weight.detach().float().cpu()
                 wu_li = layers[li].mlp.up_proj.weight.detach().float().cpu()
                 wd_li = layers[li].mlp.down_proj.weight.detach().float().cpu()
 
-                xf = apply_exact_rmsnorm(h_fail_cart_pre_mlp[li], gamma_li, eps_li)
-                af = torch.nn.functional.silu(wg_li @ xf) * (wu_li @ xf)
+                xf = _pkg.apply_exact_rmsnorm(h_fail_cart_pre_mlp[li], gamma_li, eps_li)
+                af = _pkg.torch.nn.functional.silu(wg_li @ xf) * (wu_li @ xf)
                 if ref_pre_mlp is h_fail_cart_pre_mlp:
                     da = af
                 else:
-                    xr = apply_exact_rmsnorm(ref_pre_mlp[li], gamma_li, eps_li)
-                    ar = torch.nn.functional.silu(wg_li @ xr) * (wu_li @ xr)
+                    xr = _pkg.apply_exact_rmsnorm(ref_pre_mlp[li], gamma_li, eps_li)
+                    ar = _pkg.torch.nn.functional.silu(wg_li @ xr) * (wu_li @ xr)
                     da = af - ar
                 col_dla = da * (wd_li.T @ u_dla)
                 if int(col_dla.numel()) == 0:
@@ -227,29 +210,29 @@ def _build_pair_dark_atlas_profile(
             attr_src = "direct_mlp_dla"
 
         rec_l = min(max(0, rec_l), max(0, n_layers - 1))
-        gamma_rec = _get_norm_multiplier(
+        gamma_rec = _pkg._get_norm_multiplier(
             layers[rec_l].post_attention_layernorm, d_recip, device, model=model
         ).cpu().float()
-        eps_rec = _get_norm_eps(layers[rec_l].post_attention_layernorm, model=model)
-        x_mlp_rec = apply_exact_rmsnorm(h_fail_cart_pre_mlp[rec_l], gamma_rec, eps_rec)
+        eps_rec = _pkg._get_norm_eps(layers[rec_l].post_attention_layernorm, model=model)
+        x_mlp_rec = _pkg.apply_exact_rmsnorm(h_fail_cart_pre_mlp[rec_l], gamma_rec, eps_rec)
         m_width_l = int(layers[rec_l].mlp.gate_proj.weight.shape[0])
         rec_c_safe = min(max(0, rec_c), max(0, m_width_l - 1))
         wg_c = layers[rec_l].mlp.gate_proj.weight[rec_c_safe].detach().float().cpu()
         wu_c = layers[rec_l].mlp.up_proj.weight[rec_c_safe].detach().float().cpu()
 
-        g_val = float(torch.dot(wg_c, x_mlp_rec).item())
-        u_val = float(torch.dot(wu_c, x_mlp_rec).item())
+        g_val = float(_pkg.torch.dot(wg_c, x_mlp_rec).item())
+        u_val = float(_pkg.torch.dot(wu_c, x_mlp_rec).item())
         g_clamped = max(-60.0, min(60.0, g_val))
-        sig_g = 1.0 / (1.0 + math.exp(-g_clamped))
+        sig_g = 1.0 / (1.0 + _pkg.math.exp(-g_clamped))
         silu_g = g_val * sig_g
         dsilu_g = sig_g * (1.0 + g_val * (1.0 - sig_g))
         u_gate = gamma_rec * wg_c
         u_up = gamma_rec * wu_c
         u_receptor = (dsilu_g * u_val) * u_gate + silu_g * u_up
-        if float(torch.linalg.norm(u_receptor).item()) <= 1e-12:
+        if float(_pkg.torch.linalg.norm(u_receptor).item()) <= 1e-12:
             u_receptor = u_gate
 
-    rec_scores = decode_vector_against_rotated_atlas(
+    rec_scores = _pkg.decode_vector_against_rotated_atlas(
         u_receptor,
         atlas_bundle.axes,
         key_map=key_map,
@@ -258,7 +241,7 @@ def _build_pair_dark_atlas_profile(
         final_norm_weight=final_norm_w_cpu,
         precomputed_v_top=precomputed_v_top,
     )
-    rec_summary = summarize_dark_atlas_scores(rec_scores)
+    rec_summary = _pkg.summarize_dark_atlas_scores(rec_scores)
     rec_summary.update(
         {
             "neuron": rec_lbl,
@@ -304,19 +287,19 @@ def render_sibling_branch_xray_card(
             (f"FAIL n={pair_meta['fail_node_id']} (Cartridge)", fail_cart),
         ]
     n_cols = len(arms)
-    fig = plt.figure(figsize=(7.0 * n_cols - 1.0, 14), dpi=150, constrained_layout=True)
+    fig = _pkg.plt.figure(figsize=(7.0 * n_cols - 1.0, 14), dpi=150, constrained_layout=True)
     gs = fig.add_gridspec(3, n_cols, height_ratios=[2.3, 1.0, 0.95])
 
     for col_i, (title, g) in enumerate(arms):
         ax_hm = fig.add_subplot(gs[0, col_i])
-        sns.heatmap(
+        _pkg.sns.heatmap(
             g["diff_grid"],
             ax=ax_hm,
             cmap="RdBu_r",
             center=0.0,
             vmin=-12.0,
             vmax=12.0,
-            annot=np.array(g["top1_grid"], dtype=object),
+            annot=_pkg.np.array(g["top1_grid"], dtype=object),
             fmt="",
             annot_kws={"size": 6.2},
             cbar=(col_i == n_cols - 1),
@@ -332,7 +315,7 @@ def render_sibling_branch_xray_card(
         ax_hm.tick_params(axis="y", labelsize=7.5)
 
         ax_dla = fig.add_subplot(gs[1, col_i])
-        lx = np.arange(len(g["attn_dla"]))
+        lx = _pkg.np.arange(len(g["attn_dla"]))
         ax_dla.bar(lx - 0.18, g["attn_dla"], 0.35, label="Attn / DeltaNet DLA", color="#2b83ba")
         ax_dla.bar(lx + 0.18, g["mlp_dla"], 0.35, label="SwiGLU MLP (+ΔW) DLA", color="#d7191c")
         ax_dla.axhline(0.0, color="#333333", linewidth=0.8)
@@ -371,5 +354,5 @@ def render_sibling_branch_xray_card(
     )
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=150)
-    plt.close(fig)
+    _pkg.plt.close(fig)
     return out_png

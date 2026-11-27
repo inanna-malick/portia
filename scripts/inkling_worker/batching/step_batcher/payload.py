@@ -1,13 +1,11 @@
 """Apply the conditional plan gear shift and generate constrained payload tokens."""
 from __future__ import annotations
 
+from .. import step_batcher as _pkg
+
 from collections import deque
 from typing import Any
-import itertools
 
-from ...kv_snapshots import crop_tip_exact
-from .batch_loop import BatchStepCursor, _sample_branch_from_logits
-from worker_common.banks import AnchorKind, BASE_BANK
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 
@@ -19,7 +17,7 @@ class _OptionCPayload:
         tentative_gear = self.tentative_branch.plan_gear_shift
         if tentative_gear is not None and self.open_thinking_envelope and self.tip_ckpt is not None:
             self.executed_plan_gear = tentative_gear
-            crop_tip_exact(self.slot, 2, self.tip_ckpt, topology=self.eng.topology)
+            _pkg.crop_tip_exact(self.slot, 2, self.tip_ckpt, topology=self.eng.topology)
             if self.clause_mass_acc is not None and self.pre_lookahead_clause_mass is not None:
                 self.clause_mass_acc.copy_(self.pre_lookahead_clause_mass)
             self.resolved_plan_bank = self.eff_sb.resolve_bank_key(self.executed_plan_gear.plan_bank)
@@ -38,7 +36,7 @@ class _OptionCPayload:
                 if anc_plan_hdr is not None and "cot_mid_realization" not in self.captured_anchors_by_kind:
                     self.captured_anchors_by_kind["cot_mid_realization"] = anc_plan_hdr
 
-            plan_utf8 = IncrementalUtf8Decoder()
+            plan_utf8 = _pkg.IncrementalUtf8Decoder()
             plan_pieces: list[str] = []
             saw_end_plan = self.executed_plan_gear.max_plan_tokens == 0
             for _ in range(self.executed_plan_gear.max_plan_tokens):
@@ -57,7 +55,7 @@ class _OptionCPayload:
                     break
                 self.plan_body_token_ids.append(pl_tid)
                 plan_pieces.append(plan_utf8.push_token_bytes(self.eng._raw_token_bytes(pl_tid), final=False))
-                yield BatchStepCursor(
+                yield _pkg.BatchStepCursor(
                     slot=self.slot,
                     token_id=pl_tid,
                     resolved_bank=self.resolved_plan_bank,
@@ -87,10 +85,10 @@ class _OptionCPayload:
             if cs_re_orient:
                 self.captured_sites_final.update(cs_re_orient)
             if anc_re_handoff is not None:
-                self.captured_anchors_by_kind[AnchorKind.COT_END_HANDOFF.value] = anc_re_handoff
+                self.captured_anchors_by_kind[_pkg.AnchorKind.COT_END_HANDOFF.value] = anc_re_handoff
 
             self.handoff_logits_snapshot = self.slot.last_logits.detach().clone() if self.slot.last_logits is not None else None
-            self.chosen_branch = _sample_branch_from_logits(
+            self.chosen_branch = _pkg._sample_branch_from_logits(
                 self.eng,
                 self.branches,
                 self.slot.last_logits,
@@ -101,12 +99,12 @@ class _OptionCPayload:
 
         # Forward single-token `ExoChannel` opcode (`ModeLabel`) under `OrientTrunk`:
         chosen_tok_id = self.chosen_branch.token_id
-        if AnchorKind.COT_END_HANDOFF.value in self.captured_anchors_by_kind:
-            self.captured_anchors_by_kind[AnchorKind.COT_END_HANDOFF.value].emitted_token_id = int(
+        if _pkg.AnchorKind.COT_END_HANDOFF.value in self.captured_anchors_by_kind:
+            self.captured_anchors_by_kind[_pkg.AnchorKind.COT_END_HANDOFF.value].emitted_token_id = int(
                 chosen_tok_id
             )
         want_hinge_anchor = self.need_anchors and "code_fence_hinge" in self.parsed_anchor_kinds
-        mode_step_res = yield BatchStepCursor(
+        mode_step_res = yield _pkg.BatchStepCursor(
             slot=self.slot,
             token_id=chosen_tok_id,
             resolved_bank=self.resolved_orient_bank,
@@ -145,7 +143,7 @@ class _OptionCPayload:
                 self.injected_hud = self.chosen_branch.prefill_hud_text
 
         self.payload_token_ids: list[int] = []
-        payload_utf8 = IncrementalUtf8Decoder()
+        payload_utf8 = _pkg.IncrementalUtf8Decoder()
         payload_pieces: list[str] = []
         self.closed_with_end_msg = False
         require_non_ws = matcher is None
@@ -161,7 +159,7 @@ class _OptionCPayload:
                 rem_budget = self.chosen_branch.max_payload_tokens - len(self.payload_token_ids)
                 ff_raw = [
                     int(t)
-                    for t in itertools.takewhile(
+                    for t in _pkg.itertools.takewhile(
                         lambda tok: 0 <= int(tok) < self.eng.natural_vocab_limit,
                         matcher.compute_ff_tokens(),
                     )
@@ -231,7 +229,7 @@ class _OptionCPayload:
             if piece.strip():
                 has_non_ws_payload = True
             payload_pieces.append(piece)
-            yield BatchStepCursor(
+            yield _pkg.BatchStepCursor(
                 slot=self.slot,
                 token_id=p_tid,
                 resolved_bank=self.resolved_payload_bank,
@@ -254,7 +252,7 @@ class _SiblingsPayload:
         for k in range(self.k_siblings):
             self.handoff_logits_per_sib[k] = self.cur_logits[k].detach().clone()
         self.tentative_branches: list[Any] = [
-            _sample_branch_from_logits(
+            _pkg._sample_branch_from_logits(
                 self.eng,
                 self.branches,
                 self.cur_logits[k],
@@ -271,7 +269,7 @@ class _SiblingsPayload:
         self.plan_hdr_tokens_per_sib: list[list[int]] = [[] for _ in range(self.k_siblings)]
         self.plan_body_tokens_per_sib: list[list[int]] = [[] for _ in range(self.k_siblings)]
         self.plan_section_md_per_sib: list[str | None] = [None for _ in range(self.k_siblings)]
-        self.resolved_plan_bank_per_sib: list[str] = [BASE_BANK for _ in range(self.k_siblings)]
+        self.resolved_plan_bank_per_sib: list[str] = [_pkg.BASE_BANK for _ in range(self.k_siblings)]
 
         gear_sibs = [
             k
@@ -302,7 +300,7 @@ class _SiblingsPayload:
                 hdr_anc_mask = [
                     self.need_anchors
                     and (h_pos == len(self.plan_hdr_tokens_per_sib[k]) - 1)
-                    and (AnchorKind.COT_MID_REALIZATION.value not in self.captured_anchors_per_sib[k])
+                    and (_pkg.AnchorKind.COT_MID_REALIZATION.value not in self.captured_anchors_per_sib[k])
                     for k in hdr_sibs
                 ]
                 _, anc_hdr = self._step_radix_1tok(
@@ -314,13 +312,13 @@ class _SiblingsPayload:
                 for local_i, sib_k in enumerate(hdr_sibs):
                     if (
                         anc_hdr[local_i] is not None
-                        and AnchorKind.COT_MID_REALIZATION.value not in self.captured_anchors_per_sib[sib_k]
+                        and _pkg.AnchorKind.COT_MID_REALIZATION.value not in self.captured_anchors_per_sib[sib_k]
                     ):
-                        self.captured_anchors_per_sib[sib_k][AnchorKind.COT_MID_REALIZATION.value] = (
+                        self.captured_anchors_per_sib[sib_k][_pkg.AnchorKind.COT_MID_REALIZATION.value] = (
                             anc_hdr[local_i]  # type: ignore[assignment]
                         )
 
-            plan_utf8s = {k: IncrementalUtf8Decoder() for k in gear_sibs}
+            plan_utf8s = {k: _pkg.IncrementalUtf8Decoder() for k in gear_sibs}
             plan_pieces_map: dict[int, list[str]] = {k: [] for k in gear_sibs}
             saw_end_plan = {
                 k: (self.executed_plan_gears[k].max_plan_tokens == 0) for k in gear_sibs
@@ -405,11 +403,11 @@ class _SiblingsPayload:
                 if cs_re_b3[local_i]:
                     self.captured_sites_per_sib[sib_k].update(cs_re_b3[local_i])
                 if anc_re_b3[local_i] is not None:
-                    self.captured_anchors_per_sib[sib_k][AnchorKind.COT_END_HANDOFF.value] = (
+                    self.captured_anchors_per_sib[sib_k][_pkg.AnchorKind.COT_END_HANDOFF.value] = (
                         anc_re_b3[local_i]  # type: ignore[assignment]
                     )
                 self.handoff_logits_per_sib[sib_k] = self.cur_logits[sib_k].detach().clone()
-                self.chosen_branches[sib_k] = _sample_branch_from_logits(
+                self.chosen_branches[sib_k] = _pkg._sample_branch_from_logits(
                     self.eng,
                     self.branches,
                     self.cur_logits[sib_k],
@@ -420,8 +418,8 @@ class _SiblingsPayload:
 
         # ── ModeLabel (`[K, 1, D]` Batched across all `K` siblings) ──────────────────────────────────
         for k in range(self.k_siblings):
-            if AnchorKind.COT_END_HANDOFF.value in self.captured_anchors_per_sib[k]:
-                self.captured_anchors_per_sib[k][AnchorKind.COT_END_HANDOFF.value].emitted_token_id = int(
+            if _pkg.AnchorKind.COT_END_HANDOFF.value in self.captured_anchors_per_sib[k]:
+                self.captured_anchors_per_sib[k][_pkg.AnchorKind.COT_END_HANDOFF.value].emitted_token_id = int(
                     self.chosen_branches[k].token_id
                 )
         _, anc_mode = self._step_radix_1tok(
@@ -432,7 +430,7 @@ class _SiblingsPayload:
         )
         for k in range(self.k_siblings):
             if self.want_hinge_anchor and anc_mode[k] is not None:
-                self.captured_anchors_per_sib[k][AnchorKind.CODE_FENCE_HINGE.value] = anc_mode[k]  # type: ignore[assignment]
+                self.captured_anchors_per_sib[k][_pkg.AnchorKind.CODE_FENCE_HINGE.value] = anc_mode[k]  # type: ignore[assignment]
 
         # ── Beat 4 Direct Held-Karp Payload (`[B <= K, 1, D]` Batched across `K` siblings) ───────────
         self.resolved_payload_banks = [
@@ -474,20 +472,20 @@ class _SiblingsPayload:
             )
             for local_i, sib_k in enumerate(h_sibs):
                 if self.want_hinge_anchor and anc_hud_list[local_i] is not None:
-                    self.captured_anchors_per_sib[sib_k][AnchorKind.CODE_FENCE_HINGE.value] = (
+                    self.captured_anchors_per_sib[sib_k][_pkg.AnchorKind.CODE_FENCE_HINGE.value] = (
                         anc_hud_list[local_i]  # type: ignore[assignment]
                     )
 
         self.payload_tokens_per_sib: list[list[int]] = [[] for _ in range(self.k_siblings)]
         payload_utf8s: list[IncrementalUtf8Decoder] = [
-            IncrementalUtf8Decoder() for _ in range(self.k_siblings)
+            _pkg.IncrementalUtf8Decoder() for _ in range(self.k_siblings)
         ]
         payload_pieces_per_sib: list[list[str]] = [[] for _ in range(self.k_siblings)]
         self.closed_with_end_msg: list[bool] = [False for _ in range(self.k_siblings)]
         payload_done: list[bool] = [False for _ in range(self.k_siblings)]
         has_non_ws_payload: list[bool] = [False for _ in range(self.k_siblings)]
         recorded_unforced_hinge: list[bool] = [False for _ in range(self.k_siblings)]
-        pending_ff_queues: list[deque[tuple[int, bool]]] = [deque() for _ in range(self.k_siblings)]
+        pending_ff_queues: list[deque[tuple[int, bool]]] = [_pkg.deque() for _ in range(self.k_siblings)]
 
         while True:
             active_pay: list[int] = [
@@ -524,7 +522,7 @@ class _SiblingsPayload:
                     rem_budget = max_p_toks - len(self.payload_tokens_per_sib[k])
                     ff_raw = [
                         int(t)
-                        for t in itertools.takewhile(
+                        for t in _pkg.itertools.takewhile(
                             lambda tok: 0 <= int(tok) < self.eng.natural_vocab_limit,
                             m_k.compute_ff_tokens(),
                         )
@@ -610,7 +608,7 @@ class _SiblingsPayload:
             )
             for local_i, sib_k in enumerate(fwd_pay_sibs):
                 if fwd_pay_anc[local_i] and anc_pay[local_i] is not None:
-                    self.captured_anchors_per_sib[sib_k][AnchorKind.CODE_FENCE_HINGE.value] = (
+                    self.captured_anchors_per_sib[sib_k][_pkg.AnchorKind.CODE_FENCE_HINGE.value] = (
                         anc_pay[local_i]  # type: ignore[assignment]
                     )
 
@@ -625,5 +623,5 @@ class _SiblingsPayload:
             self._step_radix_1tok(
                 self.all_sibs,
                 [close_token] * self.k_siblings,
-                [BASE_BANK] * self.k_siblings,
+                [_pkg.BASE_BANK] * self.k_siblings,
             )

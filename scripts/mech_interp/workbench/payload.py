@@ -1,18 +1,14 @@
 """Measure and render payload and plan cursor silence."""
 from __future__ import annotations
 
+from .. import workbench as _pkg
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import matplotlib.pyplot as plt
-import numpy as np
 import torch
-import torch.nn.functional as F
 
-from .ribbon import _resolve_probe_token_id
-from mech_interp import CartridgeBankMounter, probe_gqa_source_span_competition
-from mech_interp.model_hooks import _get_unembedding_and_final_norm
-from worker_common.banks import resolve_fallback_bank_key
+from mech_interp import CartridgeBankMounter
 
 
 @torch.no_grad()
@@ -43,9 +39,9 @@ def compute_payload_and_plan_cursor_silence(
     def _eval_pair(pos_idx: List[int], neg_idx: List[int], entries: List[Dict[str, Any]]) -> Tuple[float, float, float, float]:
         if not entries:
             return 0.0, 0.0, 0.0, 0.0
-        wg = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in entries], dim=0)
-        wu = torch.cat([torch.tensor(e["w_up"], dtype=torch.float32) for e in entries], dim=0)
-        wd = torch.cat([torch.tensor(e["w_down"], dtype=torch.float32) for e in entries], dim=1)
+        wg = _pkg.torch.cat([_pkg.torch.tensor(e["w_gate"], dtype=_pkg.torch.float32) for e in entries], dim=0)
+        wu = _pkg.torch.cat([_pkg.torch.tensor(e["w_up"], dtype=_pkg.torch.float32) for e in entries], dim=0)
+        wd = _pkg.torch.cat([_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32) for e in entries], dim=1)
         if pos_idx:
             gp = X_all[pos_idx] @ wg.T
             pos_gmin = float(gp.max(dim=1).values.min().item())
@@ -55,8 +51,8 @@ def compute_payload_and_plan_cursor_silence(
             xn = X_all[neg_idx]
             gn = xn @ wg.T
             un = xn @ wu.T
-            act_n = (F.silu(gn) * un).abs()
-            dh_n = (F.silu(gn) * un) @ wd.T
+            act_n = (_pkg.F.silu(gn) * un).abs()
+            dh_n = (_pkg.F.silu(gn) * un) @ wd.T
             neg_gmax = float(gn.max().item())
             act_max = float(act_n.max().item())
             wl2_max = float(dh_n.norm(dim=-1).max().item())
@@ -91,8 +87,8 @@ def compute_payload_and_plan_cursor_silence(
         grouped: List[List[Dict[str, Any]]] = []
         group_dirs: List[torch.Tensor] = []
         for e in ents:
-            w_dir = F.normalize(torch.tensor(e["w_down"], dtype=torch.float32).sum(dim=1), dim=0)
-            if not grouped or float(torch.dot(w_dir, group_dirs[-1]).item()) < 0.9999:
+            w_dir = _pkg.F.normalize(_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32).sum(dim=1), dim=0)
+            if not grouped or float(_pkg.torch.dot(w_dir, group_dirs[-1]).item()) < 0.9999:
                 grouped.append([e])
                 group_dirs.append(w_dir)
             else:
@@ -257,16 +253,16 @@ def probe_result_and_abstain_cursor_shadowing(
         on an action-promising `Plan:` (`Cannot`/`Abst` vs `I`/` I`).
     """
     device = next(model.parameters()).device
-    w_u_m, _ = _get_unembedding_and_final_norm(model)
+    w_u_m, _ = _pkg._get_unembedding_and_final_norm(model)
     vocab_sz = int(w_u_m.shape[0])
 
-    tid_nonempty = _resolve_probe_token_id(tokenizer, '":[{"', 64331, vocab_sz)
-    tid_empty = _resolve_probe_token_id(tokenizer, '":[', 8631, vocab_sz)
-    tid_colon = _resolve_probe_token_id(tokenizer, '":', 763, vocab_sz)
-    tid_cannot = _resolve_probe_token_id(tokenizer, "Cannot", 16928, vocab_sz)
-    tid_abst = _resolve_probe_token_id(tokenizer, "Abst", 238998, vocab_sz)
-    tid_i = _resolve_probe_token_id(tokenizer, "I", 40, vocab_sz)
-    tid_sp_i = _resolve_probe_token_id(tokenizer, " I", 353, vocab_sz)
+    tid_nonempty = _pkg._resolve_probe_token_id(tokenizer, '":[{"', 64331, vocab_sz)
+    tid_empty = _pkg._resolve_probe_token_id(tokenizer, '":[', 8631, vocab_sz)
+    tid_colon = _pkg._resolve_probe_token_id(tokenizer, '":', 763, vocab_sz)
+    tid_cannot = _pkg._resolve_probe_token_id(tokenizer, "Cannot", 16928, vocab_sz)
+    tid_abst = _pkg._resolve_probe_token_id(tokenizer, "Abst", 238998, vocab_sz)
+    tid_i = _pkg._resolve_probe_token_id(tokenizer, "I", 40, vocab_sz)
+    tid_sp_i = _pkg._resolve_probe_token_id(tokenizer, " I", 353, vocab_sz)
 
     user_head = (
         "<|im_start|>user\nReport artifact ref and rh_permille for unit U10.<|im_end|>\n"
@@ -298,7 +294,7 @@ def probe_result_and_abstain_cursor_shadowing(
         ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
         if mounter is not None:
             banks_map = (mounter.cartridge or {}).get("banks", {})
-            mounter.mount(resolve_fallback_bank_key(bank_req, banks_map))
+            mounter.mount(_pkg.resolve_fallback_bank_key(bank_req, banks_map))
         return model(input_ids=ids, use_cache=False).logits[0, -1].detach().float().cpu()
 
     def _res_margin(lg: torch.Tensor) -> float:
@@ -314,7 +310,7 @@ def probe_result_and_abstain_cursor_shadowing(
     lg_warm_base = _prefill_logits(warm_r4_prompt, None, "Base")
     lg_abs_base = _prefill_logits(abstain_prompt, None, "Base")
 
-    gqa_comp = probe_gqa_source_span_competition(
+    gqa_comp = _pkg.probe_gqa_source_span_competition(
         model=model,
         tokenizer=tokenizer,
         full_text=warm_r4_prompt,
@@ -327,7 +323,7 @@ def probe_result_and_abstain_cursor_shadowing(
         target_layer=target_layer,
     )
 
-    with CartridgeBankMounter(model, cartridge_dict) as mounter:
+    with _pkg.CartridgeBankMounter(model, cartridge_dict) as mounter:
         lg_warm_cart = _prefill_logits(warm_r4_prompt, mounter, "ModePayload:Result")
         lg_abs_cart = _prefill_logits(abstain_prompt, mounter, "ModePayload:Abstain")
 
@@ -357,12 +353,12 @@ def render_payload_cursor_shadowing_and_silence_card(
     out_png: Path,
 ) -> Path:
     """Render `fig6_payload_cursor_shadowing_and_interior_silence.png`."""
-    fig, axes = plt.subplots(1, 2, figsize=(18.8, 8.2), dpi=160, constrained_layout=True)
+    fig, axes = _pkg.plt.subplots(1, 2, figsize=(18.8, 8.2), dpi=160, constrained_layout=True)
     ax_l, ax_r = axes[0], axes[1]
 
     rows = silence_data.get("rows") or []
     if rows:
-        y = np.arange(len(rows))[::-1]
+        y = _pkg.np.arange(len(rows))[::-1]
         lbls = [
             f"{r['id']} {'[GAP!]' if r['status'] == 'uncompiled_gap' else ''}".strip()
             for r in rows
@@ -422,7 +418,7 @@ def render_payload_cursor_shadowing_and_silence_card(
         ("Abstain pos=0\nBase (Cannot-I)", float(abs_m.get("base", 0.0)), "#7570b3"),
         ("Abstain pos=0\nCartridge", float(abs_m.get("cartridge", 0.0)), "#66a61e"),
     ]
-    xb = np.arange(len(bar_items))
+    xb = _pkg.np.arange(len(bar_items))
     vals_b = [v for _, v, _ in bar_items]
     ax_r.bar(xb, vals_b, color=[c for _, _, c in bar_items], edgecolor="#212529", width=0.58)
     ax_r.axhline(0.0, color="#212529", linewidth=1.1)
@@ -466,5 +462,5 @@ def render_payload_cursor_shadowing_and_silence_card(
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=160)
-    plt.close(fig)
+    _pkg.plt.close(fig)
     return out_png

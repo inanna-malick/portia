@@ -1,13 +1,11 @@
 """Counterfactual carryover and fresh-write interventions."""
 from __future__ import annotations
 
+from .. import deltanet_state_scope as _pkg
+
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-import torch.nn.functional as F
-
-from ...model_hooks import _get_norm_eps
-from ..head_and_patchscope import resolve_penultimate_and_final_gqa_layers
 
 
 class _CausalInterventions:
@@ -54,7 +52,7 @@ class _CausalInterventions:
         input_ids_1 = enc.input_ids[:, : t_star + 1]
         t = int(input_ids_1.shape[1]) - 1
 
-        penult_l, final_l = resolve_penultimate_and_final_gqa_layers(self.layers)
+        penult_l, final_l = _pkg.resolve_penultimate_and_final_gqa_layers(self.layers)
         l19_ref = penult_l if penult_l is not None else min(19, self.n_layers - 1)
         l23_ref = final_l if final_l is not None else min(23, self.n_layers - 1)
         if dh_l19_h04 is None:
@@ -260,8 +258,8 @@ class _CausalInterventions:
             margin_c = float(
                 (lg[self.wait_tok_id] - lg[self.think_end_tok_id]).item()
             )
-            pair_probs = F.softmax(
-                torch.stack([lg[self.wait_tok_id], lg[self.think_end_tok_id]]),
+            pair_probs = _pkg.F.softmax(
+                _pkg.torch.stack([lg[self.wait_tok_id], lg[self.think_end_tok_id]]),
                 dim=0,
             )
             p_close = float(pair_probs[1].item())
@@ -276,11 +274,11 @@ class _CausalInterventions:
             return results
 
         # Compute exact L19.H04 counterfactual DLA shift on L20..L22 heads (row 5 vs row 0)
-        eps_final = _get_norm_eps(self.final_norm_mod, model=self.model)
+        eps_final = _pkg._get_norm_eps(self.final_norm_mod, model=self.model)
         h_fin_0 = final_in_batch["h"][0]
         h_fin_5 = final_in_batch["h"][5]
-        rms_0 = float(torch.sqrt(torch.mean(h_fin_0 * h_fin_0) + eps_final).item())
-        rms_5 = float(torch.sqrt(torch.mean(h_fin_5 * h_fin_5) + eps_final).item())
+        rms_0 = float(_pkg.torch.sqrt(_pkg.torch.mean(h_fin_0 * h_fin_0) + eps_final).item())
+        rms_5 = float(_pkg.torch.sqrt(_pkg.torch.mean(h_fin_5 * h_fin_5) + eps_final).item())
         u_dla_0 = (
             self.w_u_eff[self.wait_tok_id] - self.w_u_eff[self.think_end_tok_id]
         ).to(self.device) / rms_0
@@ -299,8 +297,8 @@ class _CausalInterventions:
             d_v = int(dn_mod.head_v_dim)
             for h_k in range(int(dn_mod.num_v_heads)):
                 w_h = w_out[:, h_k * d_v : (h_k + 1) * d_v]
-                dla_0 = float(torch.dot(w_h @ z_0[h_k * d_v : (h_k + 1) * d_v], u_dla_0).item())
-                dla_5 = float(torch.dot(w_h @ z_5[h_k * d_v : (h_k + 1) * d_v], u_dla_5).item())
+                dla_0 = float(_pkg.torch.dot(w_h @ z_0[h_k * d_v : (h_k + 1) * d_v], u_dla_0).item())
+                dla_5 = float(_pkg.torch.dot(w_h @ z_5[h_k * d_v : (h_k + 1) * d_v], u_dla_5).item())
                 cf_shifts[f"L{l_i:02d}.DH{h_k:02d}"] = dla_5 - dla_0
 
         return results, cf_shifts

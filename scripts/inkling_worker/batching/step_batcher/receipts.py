@@ -1,28 +1,13 @@
 """Reconstruct wire spans and publish sibling turn receipts."""
 from __future__ import annotations
 
+from .. import step_batcher as _pkg
+
 from pathlib import Path
 from typing import Any
-import copy
-import math
 
-import torch
 
-from ...kv_snapshots import create_inkling_loop_cache, enforce_no_record_past
-from ..gpu_deflator import (
-    DEFAULT_DEFLATOR_STEM_TOKENS,
-    GpuVisit41DeflationStepper,
-    save_deflation_basis_safetensors,
-)
-from .batch_loop import BatchStepCursor
-from .capture import (
-    _compute_13_opcode_margin_and_map,
-    _materialize_anchor_d1_telemetry,
-    append_turn_anchor_states_safetensors,
-    write_turn_anchor_states_blob_file,
-)
-from worker_common.banks import AnchorKind, BASE_BANK
-from worker_common.inkling_loop_pass import VISIT_41_COMMITMENT_IDX
+from ..gpu_deflator import GpuVisit41DeflationStepper
 
 
 def _build_option_c_span_records(
@@ -158,7 +143,7 @@ def _build_option_c_span_records(
             "PayloadBody",
             "PayloadPen",
             resolved_payload_bank,
-            BASE_BANK,
+            _pkg.BASE_BANK,
             "<|end_message|>",
             [tok_end_message],
         )
@@ -166,7 +151,7 @@ def _build_option_c_span_records(
             "TurnComplete",
             "HarnessPen",
             None,
-            BASE_BANK,
+            _pkg.BASE_BANK,
             "<|content_model_end_sampling|>",
             [tok_model_end_sampling],
         )
@@ -175,7 +160,7 @@ def _build_option_c_span_records(
             "TurnComplete",
             "HarnessPen",
             None,
-            BASE_BANK,
+            _pkg.BASE_BANK,
             "<|end_message|><|content_model_end_sampling|>",
             [tok_end_message, tok_model_end_sampling],
         )
@@ -192,28 +177,28 @@ class _SiblingsReceipts:
             TOK_MODEL_END_SAMPLING,
         )
 
-        commitment_mat = torch.stack(self.commitment_vecs, dim=0)  # [K, D] fp64
+        commitment_mat = _pkg.torch.stack(self.commitment_vecs, dim=0)  # [K, D] fp64
         max_pair_cos = 0.0
         if self.k_siblings >= 2:
             gram = (commitment_mat @ commitment_mat.T).abs()
-            off_diag_mask = ~torch.eye(self.k_siblings, dtype=torch.bool, device=self.dev)
+            off_diag_mask = ~_pkg.torch.eye(self.k_siblings, dtype=_pkg.torch.bool, device=self.dev)
             if bool(off_diag_mask.any().item()):
                 raw_max_cos = float(gram.masked_select(off_diag_mask).amax().item())
-                if math.isfinite(raw_max_cos):
+                if _pkg.math.isfinite(raw_max_cos):
                     max_pair_cos = raw_max_cos
 
         basis_rank = int(self.q_siblings.shape[1])
         basis_vectors: list[list[float]] = (
-            self.q_siblings.detach().T.to(device="cpu", dtype=torch.float32).tolist()
+            self.q_siblings.detach().T.to(device="cpu", dtype=_pkg.torch.float32).tolist()
             if basis_rank > 0
             else []
         )
         raw_basis_out = self.inner.get("basis_safetensors_out")
         saved_basis_path: Path | None = None
         if raw_basis_out is not None and str(raw_basis_out).strip():
-            out_bp = Path(str(raw_basis_out))
+            out_bp = _pkg.Path(str(raw_basis_out))
             out_bp.parent.mkdir(parents=True, exist_ok=True)
-            saved_basis_path = save_deflation_basis_safetensors(
+            saved_basis_path = _pkg.save_deflation_basis_safetensors(
                 out_bp,
                 self.q_siblings,
                 mu_bg=self.mu_dev if self.has_custom_whitener else None,
@@ -227,7 +212,7 @@ class _SiblingsReceipts:
             if blob_store is None:
                 raise RuntimeError("emit_basis_blob requires an active BlobStore on engine")
             tmp_bp = blob_store.new_temp_path(prefix=".sib_basis_", suffix=".safetensors")
-            save_deflation_basis_safetensors(
+            _pkg.save_deflation_basis_safetensors(
                 tmp_bp,
                 self.q_siblings,
                 mu_bg=self.mu_dev if self.has_custom_whitener else None,
@@ -247,11 +232,11 @@ class _SiblingsReceipts:
             max_off = max(wanted_offsets)
             scratch_slot = self.eng._new_slot_state()
             scratch_slot.cache = (
-                copy.deepcopy(self.slot.cache)
+                _pkg.copy.deepcopy(self.slot.cache)
                 if self.slot.cache is not None
-                else create_inkling_loop_cache(self.eng.text_config, device=self.dev)
+                else _pkg.create_inkling_loop_cache(self.eng.text_config, device=self.dev)
             )
-            enforce_no_record_past(scratch_slot.cache)
+            _pkg.enforce_no_record_past(scratch_slot.cache)
             scratch_slot.session_token_ids = list(self.slot.session_token_ids[:self.shared_prefix_seq_len])
             scratch_slot.session_token_banks = (
                 list(self.slot.session_token_banks[:self.shared_prefix_seq_len])
@@ -275,7 +260,7 @@ class _SiblingsReceipts:
                 want_cap = t_off in wanted_offsets
                 step_res = self.batcher.step_decode_batch(
                     [
-                        BatchStepCursor(
+                        _pkg.BatchStepCursor(
                             slot=scratch_slot,
                             token_id=tid_step,
                             resolved_bank=b_k,
@@ -300,7 +285,7 @@ class _SiblingsReceipts:
         for sp_b in self.raw_baseline_spans:
             if not isinstance(sp_b, dict):
                 raise ValueError("ExoDeflatedSiblingsRequest.baseline_turn_spans entries must be objects")
-            b_res = self.eff_sb.resolve_bank_key(sp_b.get("bank", BASE_BANK))
+            b_res = self.eff_sb.resolve_bank_key(sp_b.get("bank", _pkg.BASE_BANK))
             for tid_b in sp_b.get("token_ids") or ():
                 base_pairs.append((b_res, int(tid_b)))
         base_tids = [tid_b for _, tid_b in base_pairs]
@@ -329,7 +314,7 @@ class _SiblingsReceipts:
         sib_pairs_per_sib: list[list[tuple[str, int]]] = []
         k_div_by_sib: dict[int, int] = {}
         for k in range(self.k_siblings):
-            spans_k = _build_option_c_span_records(
+            spans_k = _pkg._build_option_c_span_records(
                 open_thinking_envelope=self.open_thinking_envelope,
                 resolved_role_bank=self.resolved_role_bank,
                 resolved_orient_bank=self.resolved_orient_bank,
@@ -378,8 +363,8 @@ class _SiblingsReceipts:
             base_probe_stepper: GpuVisit41DeflationStepper | None = None
             base_probe_windows: list[tuple[int, int]] = []
             if isinstance(base_defl_spec, dict):
-                b_stem = max(0, int(base_defl_spec.get("stem_tokens", DEFAULT_DEFLATOR_STEM_TOKENS)))
-                base_probe_stepper = GpuVisit41DeflationStepper.from_wire_spec(
+                b_stem = max(0, int(base_defl_spec.get("stem_tokens", _pkg.DEFAULT_DEFLATOR_STEM_TOKENS)))
+                base_probe_stepper = _pkg.GpuVisit41DeflationStepper.from_wire_spec(
                     base_defl_spec,
                     d_model=self.d_model,
                     device=self.dev,
@@ -413,16 +398,16 @@ class _SiblingsReceipts:
                 sib_offs = {k_div_val} if k_div_val == 0 else {k_div_val - 1, k_div_val}
                 lb_f32_k = self.lane_basis_f32_per_sib[k]
                 q_probe_k = (
-                    lb_f32_k.T.to(device=self.dev, dtype=torch.float64).contiguous()
+                    lb_f32_k.T.to(device=self.dev, dtype=_pkg.torch.float64).contiguous()
                     if int(lb_f32_k.shape[0]) > 0
-                    else torch.empty((self.d_model, 0), dtype=torch.float64, device=self.dev)
+                    else _pkg.torch.empty((self.d_model, 0), dtype=_pkg.torch.float64, device=self.dev)
                 )
                 max_w_k = max((w_hi - w_lo for w_lo, w_hi in active_windows_per_sib[k]), default=1)
-                sib_probe_stepper = GpuVisit41DeflationStepper(
+                sib_probe_stepper = _pkg.GpuVisit41DeflationStepper(
                     mu_bg=self.mu_dev,
                     q_k=q_probe_k,
                     gamma=self.gamma,
-                    target_visit=VISIT_41_COMMITMENT_IDX,
+                    target_visit=_pkg.VISIT_41_COMMITMENT_IDX,
                     max_tokens=max_w_k,
                     stem_tokens=max_w_k,
                     outlier_coords=self.explicit_outlier_coords,
@@ -483,7 +468,7 @@ class _SiblingsReceipts:
         siblings_out: list[dict[str, Any]] = []
         for k in range(self.k_siblings):
             summary_k = self.steppers[k].read_turn_summary_cpu()
-            op_margin_k, op_map_k = _compute_13_opcode_margin_and_map(
+            op_margin_k, op_map_k = _pkg._compute_13_opcode_margin_and_map(
                 self.handoff_logits_per_sib[k], EXO_CHANNEL_TOKEN_IDS
             )
             visit41_anchor_id_k: int | None = None
@@ -513,7 +498,7 @@ class _SiblingsReceipts:
                     z_rows_k = [caps_k[kind].mlp_in_bf16 for kind in present_kinds_k]
                     h_rows_k = [caps_k[kind].resid_post_bf16 for kind in present_kinds_k]
                     if self.states_out_path is not None:
-                        base_aid_k = append_turn_anchor_states_safetensors(
+                        base_aid_k = _pkg.append_turn_anchor_states_safetensors(
                             self.states_out_path, z_rows_k, h_rows_k, self.anchor_site_steps
                         )
                     else:
@@ -523,7 +508,7 @@ class _SiblingsReceipts:
                         if blob_store is None:
                             raise RuntimeError("emit_states_blob requires an active BlobStore on engine")
                         tmp_st_k = blob_store.new_temp_path(prefix=".sib_states_", suffix=".safetensors")
-                        write_turn_anchor_states_blob_file(tmp_st_k, z_rows_k, h_rows_k, self.anchor_site_steps)
+                        _pkg.write_turn_anchor_states_blob_file(tmp_st_k, z_rows_k, h_rows_k, self.anchor_site_steps)
                         sib_states_blob_sha, _ = blob_store.commit_local_file(tmp_st_k)
                     for idx_p, kind in enumerate(present_kinds_k):
                         anchor_ids_by_kind_k[kind] = int(base_aid_k + idx_p)
@@ -533,13 +518,13 @@ class _SiblingsReceipts:
                         if cap_item_k.emitted_token_id is not None:
                             anchor_emitted_tids_k[kind] = int(cap_item_k.emitted_token_id)
                         if not visit41_valid_k and kind in (
-                            AnchorKind.TURN_OPEN_THINK.value,
-                            AnchorKind.COT_END_HANDOFF.value,
+                            _pkg.AnchorKind.TURN_OPEN_THINK.value,
+                            _pkg.AnchorKind.COT_END_HANDOFF.value,
                         ):
                             visit41_anchor_id_k = int(base_aid_k + idx_p)
                             visit41_valid_k = True
 
-                    ef_rows_k, as_rows_k, anc_op_margins_k = _materialize_anchor_d1_telemetry(
+                    ef_rows_k, as_rows_k, anc_op_margins_k = _pkg._materialize_anchor_d1_telemetry(
                         present_kinds=present_kinds_k,
                         base_aid=base_aid_k,
                         captured_by_kind=caps_k,

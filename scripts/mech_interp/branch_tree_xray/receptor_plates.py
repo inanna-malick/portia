@@ -1,24 +1,15 @@
 """Neuron, multi-token Patchscopes and head/receptor plates."""
 from __future__ import annotations
 
+from .. import branch_tree_xray as _pkg
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-import re
 
-import matplotlib.pyplot as plt
-import numpy as np
 import torch
 
-from ..model_hooks import CartridgeBankMounter, _get_layers, _get_unembedding_and_final_norm
+from ..model_hooks import CartridgeBankMounter
 from .lineage import BranchWireSpan
-from .span_forward import (
-    _IncrementalSpanScheduledModelProxy,
-    _mount_bank_grad_safe,
-    _resolve_token_spans,
-    _run_token_sliced_mlp_fallback,
-    _upgrade_cache_grad_safe,
-)
-from worker_common.banks import resolve_fallback_bank_key
 
 
 def _truncate_wire_text_by_tokens(tokenizer: Any, full_text: str, max_tokens: int = 1536) -> str:
@@ -54,14 +45,14 @@ def _is_category_pair_meta(pair_meta: Dict[str, Any]) -> bool:
         return True
     for dom_key in ("domain", "task_kind"):
         dom = str(pair_meta.get(dom_key) or "").strip().lower()
-        if dom in _CATEGORY_DOMAINS or dom.startswith("category_"):
+        if dom in _pkg._CATEGORY_DOMAINS or dom.startswith("category_"):
             return True
     if str(pair_meta.get("node_kind") or "").strip().lower() == "category_arm":
         return True
     if str(pair_meta.get("pair_kind") or "").strip().lower().startswith("category"):
         return True
     tid = str(pair_meta.get("tree_id") or "").strip().lower()
-    if re.match(r"^cat_ep\d+_pair\d+_", tid):
+    if _pkg.re.match(r"^cat_ep\d+_pair\d+_", tid):
         return True
     for tag_key in ("phenomenon_tag", "roguelite_tags", "tags_csv"):
         raw_tags = str(pair_meta.get(tag_key) or "").strip()
@@ -72,7 +63,7 @@ def _is_category_pair_meta(pair_meta: Dict[str, Any]) -> bool:
     ep = pair_meta.get("episode")
     if isinstance(ep, dict):
         ep_tid = str(ep.get("tree_id") or "").strip().lower()
-        if re.match(r"^cat_ep\d+_pair\d+_", ep_tid):
+        if _pkg.re.match(r"^cat_ep\d+_pair\d+_", ep_tid):
             return True
         if any(isinstance(n, dict) and n.get("node_kind") == "category_arm" for n in (ep.get("nodes") or ())):
             return True
@@ -105,15 +96,15 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         English readouts across layers (`Next action`, `Observed state`).
     """
     device = next(model.parameters()).device
-    layers = _get_layers(model)
+    layers = _pkg._get_layers(model)
     n_layers = len(layers)
     base_m = int(layers[0].mlp.gate_proj.weight.shape[0]) if n_layers > 0 else 0
     has_pass_sibling = pass_wire_text is not None and pair_meta.get("pass_node_id") is not None
-    fail_tok_spans = _resolve_token_spans(
+    fail_tok_spans = _pkg._resolve_token_spans(
         tokenizer, fail_wire_text, fail_spans, max_tokens=1536, cursor_bank=active_bank
     )
     pass_tok_spans = (
-        _resolve_token_spans(
+        _pkg._resolve_token_spans(
             tokenizer, pass_wire_text, pass_spans, max_tokens=1536, cursor_bank=active_bank
         )
         if has_pass_sibling and pass_wire_text is not None
@@ -129,11 +120,11 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
             return None, True
         past_h = None
         active_h: Optional[str] = None
-        with torch.no_grad():
+        with _pkg.torch.no_grad():
             for seg_i, (req_b, _rl, seg_ids) in enumerate(hist_spans):
-                active_h = _mount_bank_grad_safe(mounter, arm_manifest, req_b, active_h)
+                active_h = _pkg._mount_bank_grad_safe(mounter, arm_manifest, req_b, active_h)
                 out_h = model(
-                    input_ids=torch.tensor([seg_ids], device=device),
+                    input_ids=_pkg.torch.tensor([seg_ids], device=device),
                     past_key_values=past_h,
                     use_cache=True,
                     logits_to_keep=1,
@@ -141,7 +132,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
                 if seg_i == 0 and getattr(out_h, "past_key_values", None) is None:
                     return None, False
                 past_h = out_h.past_key_values
-        return _upgrade_cache_grad_safe(past_h), True
+        return _pkg._upgrade_cache_grad_safe(past_h), True
 
     def _fb_fork(
         mounter: CartridgeBankMounter,
@@ -180,13 +171,13 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
 
             model.zero_grad(set_to_none=True)
             if cache_ok and tok_spans:
-                _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
-                cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
+                _pkg._mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
+                cur_ids = _pkg.torch.tensor([tok_spans[-1][2]], device=device)
                 logits = model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1).logits[0, -1].float()
             else:
                 all_ids_f = [tid for _, _, s_ids in tok_spans for tid in s_ids]
-                full_ids_t = torch.tensor([all_ids_f], device=device)
-                logits = _run_token_sliced_mlp_fallback(
+                full_ids_t = _pkg.torch.tensor([all_ids_f], device=device)
+                logits = _pkg._run_token_sliced_mlp_fallback(
                     model, mounter, arm_manifest, tok_spans, input_ids=full_ids_t, logits_to_keep=1
                 ).logits[0, -1].float()
             metric = logits[pos_tok_id] - logits[neg_tok_id]
@@ -203,15 +194,15 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
             gi = mlp_acts[i].grad[0, -1].detach().float().cpu()
             if int(ai.shape[0]) < target_m_width:
                 pad_n = target_m_width - int(ai.shape[0])
-                ai = torch.cat([ai, torch.zeros(pad_n, dtype=ai.dtype)])
-                gi = torch.cat([gi, torch.zeros(pad_n, dtype=gi.dtype)])
+                ai = _pkg.torch.cat([ai, _pkg.torch.zeros(pad_n, dtype=ai.dtype)])
+                gi = _pkg.torch.cat([gi, _pkg.torch.zeros(pad_n, dtype=gi.dtype)])
             a_m.append(ai)
             g_m.append(gi)
         val = float(metric.detach().item())
         del logits, metric, pre_in, pre_mlp, mlp_acts
         model.zero_grad(set_to_none=True)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if _pkg.torch.cuda.is_available():
+            _pkg.torch.cuda.empty_cache()
         return d_a, g_a, a_m, g_m, val
 
     def _capture_last_hidden(
@@ -230,15 +221,15 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
                         box[i] = t[0, -1].detach().clone()
                     return _fn
                 hks.append(blk.register_forward_hook(_mk(li)))
-            with torch.no_grad():
+            with _pkg.torch.no_grad():
                 if cache_ok and tok_spans:
-                    _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
-                    cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
+                    _pkg._mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
+                    cur_ids = _pkg.torch.tensor([tok_spans[-1][2]], device=device)
                     model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1)
                 else:
                     all_ids_c = [tid for _, _, s_ids in tok_spans for tid in s_ids]
-                    full_ids_c = torch.tensor([all_ids_c], device=device)
-                    _run_token_sliced_mlp_fallback(
+                    full_ids_c = _pkg.torch.tensor([all_ids_c], device=device)
+                    _pkg._run_token_sliced_mlp_fallback(
                         model, mounter, arm_manifest, tok_spans, input_ids=full_ids_c, logits_to_keep=1
                     )
         finally:
@@ -246,7 +237,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
                 h.remove()
         return box
 
-    with CartridgeBankMounter(model, manifest) as mounter:
+    with _pkg.CartridgeBankMounter(model, manifest) as mounter:
         m_tot_width = max((int(blk.mlp.gate_proj.weight.shape[0]) for blk in layers), default=0)
         arm_a_manifest = manifest if has_pass_sibling else None
         if arm_a_manifest is None and manifest is not None:
@@ -254,9 +245,9 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         da_p, ga_p, am_p, gm_p, m_pass = _fb_fork(mounter, arm_a_manifest, pass_tok_spans, m_tot_width)
         da_f, ga_f, am_f, gm_f, m_fail = _fb_fork(mounter, manifest, fail_tok_spans, m_tot_width)
         if manifest and fail_tok_spans:
-            mounter.mount(resolve_fallback_bank_key(fail_tok_spans[-1][0], manifest.get("banks", {})))
+            mounter.mount(_pkg.resolve_fallback_bank_key(fail_tok_spans[-1][0], manifest.get("banks", {})))
 
-        w_u, final_norm_w = _get_unembedding_and_final_norm(model)
+        w_u, final_norm_w = _pkg._get_unembedding_and_final_norm(model)
         w_eff_cpu = w_u.cpu().float() * final_norm_w.cpu().float().unsqueeze(0)
         neuron_records: List[Dict[str, Any]] = []
         for li in range(n_layers):
@@ -264,7 +255,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
             m_tot = min(int(am_f[li].shape[0]), int(wd_raw.shape[1]))
             scores = (am_f[li][:m_tot] - am_p[li][:m_tot]) * (0.5 * (gm_f[li][:m_tot] + gm_p[li][:m_tot]))
             wd_col = wd_raw[:, :m_tot]
-            top_vals, top_cols = torch.topk(scores.abs(), k=min(6, m_tot))
+            top_vals, top_cols = _pkg.torch.topk(scores.abs(), k=min(6, m_tot))
             for v_abs, c_idx in zip(top_vals.tolist(), top_cols.tolist()):
                 is_slot = base_m > 0 and c_idx >= base_m
                 n_lbl = f"L{li:02d}.SLOT#{c_idx - base_m:02d}" if is_slot else f"L{li:02d}.c{c_idx:04d}"
@@ -308,12 +299,12 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     arm_a_tag = "PASS" if has_pass_sibling else "FAIL Base W_0"
     arm_b_tag = "FAIL" if has_pass_sibling else "FAIL Cartridge"
     # Decode Patchscopes on unmounted Base W_0 so inspection prompt generation stays fluent:
-    if _is_category_pair_meta(pair_meta):
-        next_action_prompt = _CATEGORY_NEXT_ACTION_PATCHSCOPE_PROMPT
-        observed_state_prompt = _CATEGORY_OBSERVED_STATE_PATCHSCOPE_PROMPT
+    if _pkg._is_category_pair_meta(pair_meta):
+        next_action_prompt = _pkg._CATEGORY_NEXT_ACTION_PATCHSCOPE_PROMPT
+        observed_state_prompt = _pkg._CATEGORY_OBSERVED_STATE_PATCHSCOPE_PROMPT
     else:
-        next_action_prompt = _SQL_NEXT_ACTION_PATCHSCOPE_PROMPT
-        observed_state_prompt = _SQL_OBSERVED_STATE_PATCHSCOPE_PROMPT
+        next_action_prompt = _pkg._SQL_NEXT_ACTION_PATCHSCOPE_PROMPT
+        observed_state_prompt = _pkg._SQL_OBSERVED_STATE_PATCHSCOPE_PROMPT
     prompts = {
         f"{arm_a_tag} Next Action": (h_pass, next_action_prompt),
         f"{arm_b_tag} Next Action": (h_fail, next_action_prompt),
@@ -329,7 +320,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     )
     ps_analyzer = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tokenizer, model_name=model_name_str)
     ps_table: Dict[str, List[str]] = {k: [] for k in prompts}
-    with torch.no_grad():
+    with _pkg.torch.no_grad():
         for row_k, (src_box, tgt_prompt) in prompts.items():
             for l_src in ps_layers:
                 h_src = src_box[l_src]
@@ -352,13 +343,13 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
                 phrase = tokenizer.decode(cell_res.generated_token_ids).replace("\n", " ").strip()[:30]
                 ps_table[row_k].append(phrase)
 
-    atp_attn = [float(torch.dot(da_f[i] - da_p[i], 0.5 * (ga_f[i] + ga_p[i])).item()) for i in range(n_layers)]
-    atp_mlp = [float(torch.dot(am_f[i] - am_p[i], 0.5 * (gm_f[i] + gm_p[i])).item()) for i in range(n_layers)]
+    atp_attn = [float(_pkg.torch.dot(da_f[i] - da_p[i], 0.5 * (ga_f[i] + ga_p[i])).item()) for i in range(n_layers)]
+    atp_mlp = [float(_pkg.torch.dot(am_f[i] - am_p[i], 0.5 * (gm_f[i] + gm_p[i])).item()) for i in range(n_layers)]
 
-    fig, axes = plt.subplots(
+    fig, axes = _pkg.plt.subplots(
         3, 1, figsize=(16.5, 13.0), dpi=155, gridspec_kw={"height_ratios": [1.1, 1.15, 1.05]}, constrained_layout=True
     )
-    lx = np.arange(n_layers)
+    lx = _pkg.np.arange(n_layers)
     btypes = ["GQA" if not hasattr(layers[i], "linear_attn") else "DN" for i in range(n_layers)]
     axes[0].bar(lx - 0.18, atp_attn, 0.35, label="Attn / Gated-DeltaNet AtP* (FAIL - PASS)", color="#2c7bb6")
     axes[0].bar(lx + 0.18, atp_mlp, 0.35, label="SwiGLU MLP (+Cartridge ΔW) AtP* (FAIL - PASS)", color="#d7191c")
@@ -383,7 +374,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     axes[0].legend(loc="upper left", fontsize=8.2)
     axes[0].grid(axis="y", alpha=0.25)
 
-    nx = np.arange(len(top_neurons))
+    nx = _pkg.np.arange(len(top_neurons))
     n_labels = [f"{r['neuron']}\n({r['top_unembed_tok']!r})" for r in top_neurons]
     n_vals = [r["atp_star"] for r in top_neurons]
     n_cols = ["#7570b3" if r["is_cartridge_slot"] else ("#1b9e77" if r["atp_star"] >= 0 else "#d95f02") for r in top_neurons]
@@ -417,7 +408,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=155)
-    plt.close(fig)
+    _pkg.plt.close(fig)
 
     top0 = top_neurons[0] if top_neurons else {"layer": max(0, n_layers - 2), "col": 0, "neuron": f"L{max(0, n_layers - 2):02d}.c0000"}
     return {
@@ -457,14 +448,14 @@ def render_head_and_receptor_microscope_card(
     """
     from ..scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer, render_head_source_token_heatmap
 
-    fail_tok_spans = _resolve_token_spans(
+    fail_tok_spans = _pkg._resolve_token_spans(
         tokenizer, fail_wire_text, fail_spans, max_tokens=1536, cursor_bank=active_bank
     )
     fail_ids_trunc = [tid for _, _, s_ids in fail_tok_spans for tid in s_ids]
-    fail_txt = tokenizer.decode(fail_ids_trunc) if fail_ids_trunc else _truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1536)
+    fail_txt = tokenizer.decode(fail_ids_trunc) if fail_ids_trunc else _pkg._truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1536)
     override_ids = fail_ids_trunc if fail_ids_trunc else tokenizer.encode(fail_txt, add_special_tokens=False)
-    with torch.no_grad(), CartridgeBankMounter(model, manifest) as mounter:
-        proxy = _IncrementalSpanScheduledModelProxy(model, mounter, manifest, fail_tok_spans)
+    with _pkg.torch.no_grad(), _pkg.CartridgeBankMounter(model, manifest) as mounter:
+        proxy = _pkg._IncrementalSpanScheduledModelProxy(model, mounter, manifest, fail_tok_spans)
         analyzer = HeadAndPatchscopeAnalyzer(model=proxy, tokenizer=tokenizer, model_name=model_id)
         t_last = max(0, len(override_ids) - 1)
         rep_attr = analyzer.compute_full_head_and_source_attribution(

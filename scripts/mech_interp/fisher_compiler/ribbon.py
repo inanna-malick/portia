@@ -1,28 +1,12 @@
 """Compile coaxial ribbon bridges and submerged GQA habit eyelids."""
 from __future__ import annotations
 
+from .. import fisher_compiler as _pkg
+
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-
-from ..model_hooks import _get_layers, _get_norm_multiplier
-from .capture import (
-    _resolve_final_norm_scale,
-    _resolve_rmsnorm_convention_and_eps,
-    _scale_raw_norm_weight,
-    _try_peek_sql_circuit_plan,
-)
-from .subcones import (
-    _fit_residual_median,
-    _orient_fit_indices,
-    build_orient_stage_tables,
-    compute_trajectory_pair_midpoint_gram,
-    segment_capture_episodes,
-    split_into_spherical_subcones,
-)
 
 
 def _resolve_gamma_dst(
@@ -32,15 +16,15 @@ def _resolve_gamma_dst(
     model: Optional[nn.Module] = None,
 ) -> torch.Tensor:
     if model is not None:
-        layers = _get_layers(model)
+        layers = _pkg._get_layers(model)
         dev = next(model.parameters()).device
-        return _get_norm_multiplier(
+        return _pkg._get_norm_multiplier(
             layers[dst_layer].post_attention_layernorm, d, dev, model=model
         ).float().cpu()
     geom = meta.get("compiler_weight_geometry") or {}
-    conv, _ = _resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
+    conv, _ = _pkg._resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
     target_ln_w = geom.get("target_post_attention_layernorm_weight")
-    target_layer = _try_peek_sql_circuit_plan(meta.get("lowered_circuit_plan")).get("target_layer")
+    target_layer = _pkg._try_peek_sql_circuit_plan(meta.get("lowered_circuit_plan")).get("target_layer")
     if target_layer is None and meta.get("obligations"):
         target_layer = meta["obligations"][0].get("layer")
     if (
@@ -48,13 +32,13 @@ def _resolve_gamma_dst(
         and len(target_ln_w) == d
         and (target_layer is None or int(target_layer) == int(dst_layer))
     ):
-        return _scale_raw_norm_weight(target_ln_w, d, conv)
+        return _pkg._scale_raw_norm_weight(target_ln_w, d, conv)
     qk_map = geom.get("qk_layer_vectors") or {}
     for lk in (str(dst_layer), str(dst_layer + 1), str(dst_layer - 1)):
         ln_g = (qk_map.get(lk) or {}).get("ln_gamma")
         if ln_g and len(ln_g) == d:
-            return _scale_raw_norm_weight(ln_g, d, conv)
-    return _resolve_final_norm_scale(geom, d, meta=meta, model=model)
+            return _pkg._scale_raw_norm_weight(ln_g, d, conv)
+    return _pkg._resolve_final_norm_scale(geom, d, meta=meta, model=model)
 
 
 def _extract_top_vocab_basis(
@@ -71,15 +55,15 @@ def _extract_top_vocab_basis(
     geom = meta.get("compiler_weight_geometry") or {}
     inline_v = geom.get("vocab_top_k_eigvecs")
     if inline_v:
-        V = torch.tensor(inline_v, dtype=torch.float32)
+        V = _pkg.torch.tensor(inline_v, dtype=_pkg.torch.float32)
         return V[: min(top_k, V.shape[0])]
     named = geom.get("named_token_unembeddings") or {}
-    norm_w = _resolve_final_norm_scale(geom, d, meta=meta, model=model)
+    norm_w = _pkg._resolve_final_norm_scale(geom, d, meta=meta, model=model)
     if named:
-        mat = torch.stack([torch.tensor(v, dtype=torch.float32) * norm_w for v in named.values()], dim=0)
-        _, _, Vh = torch.linalg.svd(mat, full_matrices=False)
+        mat = _pkg.torch.stack([_pkg.torch.tensor(v, dtype=_pkg.torch.float32) * norm_w for v in named.values()], dim=0)
+        _, _, Vh = _pkg.torch.linalg.svd(mat, full_matrices=False)
         return Vh[: min(top_k, Vh.shape[0])]
-    return torch.zeros((0, d), dtype=torch.float32)
+    return _pkg.torch.zeros((0, d), dtype=_pkg.torch.float32)
 
 
 @torch.no_grad()
@@ -98,8 +82,6 @@ def compile_l15_to_l22_ribbon_from_captures(
     gamma_dst: Optional[torch.Tensor] = None,
     model: Optional[nn.Module] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    from . import solve_fisher_reverse_bias_slot_pair
-
     act_key = f"activations.{src_layer}"
     wires_spec = ribbon_plan.get("wires") or []
     if act_key not in tensors or not wires_spec:
@@ -109,8 +91,8 @@ def compile_l15_to_l22_ribbon_from_captures(
     R_15 = tensors.get(f"residuals.{src_layer}")
     d = int(X_15.shape[1])
     top_k = int(ribbon_plan.get("top_vocab_nullspace_k", 96))
-    V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=top_k, model=model)
-    g_dst = gamma_dst if gamma_dst is not None else _resolve_gamma_dst(meta, dst_layer, d, model=model)
+    V_top = _pkg._extract_top_vocab_basis(meta, tensors, d, top_k=top_k, model=model)
+    g_dst = gamma_dst if gamma_dst is not None else _pkg._resolve_gamma_dst(meta, dst_layer, d, model=model)
 
     seeds = []
     for k_i in range(len(wires_spec)):
@@ -119,28 +101,28 @@ def compile_l15_to_l22_ribbon_from_captures(
         if V_top.shape[0] > 0:
             s = s - V_top.T @ (V_top @ s)
         seeds.append(s)
-    B_dark, _ = torch.linalg.qr(torch.stack(seeds, dim=1))
+    B_dark, _ = _pkg.torch.linalg.qr(_pkg.torch.stack(seeds, dim=1))
 
-    ep_ids_15 = segment_capture_episodes(meta, X_15.shape[0], world_ids=traj_ids)
-    raw_15, traj_means_15, X_bg15 = build_orient_stage_tables(
+    ep_ids_15 = _pkg.segment_capture_episodes(meta, X_15.shape[0], world_ids=traj_ids)
+    raw_15, traj_means_15, X_bg15 = _pkg.build_orient_stage_tables(
         meta, X_15, traj_ids, fit_trajs, episode_ids=ep_ids_15
     )
-    G_pair_15, n_pairs_15 = compute_trajectory_pair_midpoint_gram(traj_means_15, d, protected_contrast_pairs)
+    G_pair_15, n_pairs_15 = _pkg.compute_trajectory_pair_midpoint_gram(traj_means_15, d, protected_contrast_pairs)
 
     all_orient_rules = sorted(raw_15.keys())
     l15_entries: List[Dict[str, Any]] = []
     carrier_by_rule: Dict[str, torch.Tensor] = {}
     metrics: Dict[str, Any] = {"n_stage_pairs_l15": n_pairs_15, "carrier_by_rule": carrier_by_rule}
-    target_act_15 = float(F.silu(torch.tensor(4.3, dtype=torch.float64)).item())
+    target_act_15 = float(_pkg.F.silu(_pkg.torch.tensor(4.3, dtype=_pkg.torch.float64)).item())
     carrier_amp = (float(ribbon_plan.get("base_carrier_amp", 9.2)) * 3.93 / target_act_15) * width_scale
 
-    fit_indices = _orient_fit_indices(meta, traj_ids, fit_trajs)
+    fit_indices = _pkg._orient_fit_indices(meta, traj_ids, fit_trajs)
     orient = {ob["obligation_id"]: ob for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"}
 
     for w_idx, w_spec in enumerate(wires_spec):
         pos_k = w_spec["rule_id"]
         t_rows = [stages[pos_k] for stages in traj_means_15.values() if pos_k in stages]
-        Xp_raw = raw_15.get(pos_k, torch.zeros((0, d)))
+        Xp_raw = raw_15.get(pos_k, _pkg.torch.zeros((0, d)))
         if Xp_raw.shape[0] == 0:
             continue
 
@@ -149,18 +131,18 @@ def compile_l15_to_l22_ribbon_from_captures(
             and "R8a_write_target_row" in raw_15
             and raw_15["R8a_write_target_row"].shape[0] > 0
         ):
-            r8_cent = F.normalize(raw_15["R8a_write_target_row"].mean(dim=0, keepdim=True), dim=-1)
+            r8_cent = _pkg.F.normalize(raw_15["R8a_write_target_row"].mean(dim=0, keepdim=True), dim=-1)
             r1_cent = (
-                F.normalize(raw_15["R1_probe_catalog_initial"].mean(dim=0, keepdim=True), dim=-1)
+                _pkg.F.normalize(raw_15["R1_probe_catalog_initial"].mean(dim=0, keepdim=True), dim=-1)
                 if "R1_probe_catalog_initial" in raw_15 and raw_15["R1_probe_catalog_initial"].shape[0] > 0
                 else None
             )
-            Xn_r7 = F.normalize(Xp_raw, dim=-1)
+            Xn_r7 = _pkg.F.normalize(Xp_raw, dim=-1)
             if r1_cent is not None:
                 post_sel_mask = (Xn_r7 @ r8_cent.T).squeeze(-1) > (Xn_r7 @ r1_cent.T).squeeze(-1)
-                xp_r7 = Xp_raw[post_sel_mask] if int(post_sel_mask.sum().item()) >= 2 else (torch.stack(t_rows, dim=0) if t_rows else Xp_raw)
+                xp_r7 = Xp_raw[post_sel_mask] if int(post_sel_mask.sum().item()) >= 2 else (_pkg.torch.stack(t_rows, dim=0) if t_rows else Xp_raw)
             else:
-                xp_r7 = torch.stack(t_rows, dim=0) if t_rows else Xp_raw
+                xp_r7 = _pkg.torch.stack(t_rows, dim=0) if t_rows else Xp_raw
             subs_15 = [xp_r7]
             Xp_eval_15 = xp_r7
         else:
@@ -168,7 +150,7 @@ def compile_l15_to_l22_ribbon_from_captures(
             min_cos_15 = float(w_spec.get("min_aux_cos", 0.90))
             if d <= 1280:
                 min_cos_15 = min(min_cos_15, 0.89)
-            subs_15 = split_into_spherical_subcones(
+            subs_15 = _pkg.split_into_spherical_subcones(
                 Xp_raw, min_internal_cos=min_cos_15, max_subcones=max_subs_15
             )
             Xp_eval_15 = Xp_raw
@@ -197,7 +179,7 @@ def compile_l15_to_l22_ribbon_from_captures(
         pos_w_15 = 240.0 if (d <= 1280 and len(twin_rules) >= 8) else 165.0
         sub_pairs_15: List[Tuple[torch.Tensor, torch.Tensor]] = []
         for Xp_sub_15 in subs_15:
-            wg, wu = solve_fisher_reverse_bias_slot_pair(
+            wg, wu = _pkg.solve_fisher_reverse_bias_slot_pair(
                 Xp_sub_15,
                 neg_list,
                 X_bg15,
@@ -223,15 +205,15 @@ def compile_l15_to_l22_ribbon_from_captures(
 
         alphas_15 = [1.0] * len(sub_pairs_15)
         if len(sub_pairs_15) > 1 and Xp_eval_15.shape[0] > 0:
-            with torch.no_grad():
+            with _pkg.torch.no_grad():
                 act_cols_15 = [
-                    (F.silu(Xp_eval_15 @ wg_c) * (Xp_eval_15 @ wu_c)).double()
+                    (_pkg.F.silu(Xp_eval_15 @ wg_c) * (Xp_eval_15 @ wu_c)).double()
                     for wg_c, wu_c in sub_pairs_15
                 ]
-                A15 = torch.stack(act_cols_15, dim=1)
-                y15 = torch.full((Xp_eval_15.shape[0],), target_act_15, dtype=torch.float64)
-                ata15 = A15.T @ A15 + 0.12 * float(Xp_eval_15.shape[0]) * (target_act_15 ** 2) * torch.eye(len(sub_pairs_15), dtype=torch.float64)
-                sol15 = torch.linalg.solve(ata15, A15.T @ y15)
+                A15 = _pkg.torch.stack(act_cols_15, dim=1)
+                y15 = _pkg.torch.full((Xp_eval_15.shape[0],), target_act_15, dtype=_pkg.torch.float64)
+                ata15 = A15.T @ A15 + 0.12 * float(Xp_eval_15.shape[0]) * (target_act_15 ** 2) * _pkg.torch.eye(len(sub_pairs_15), dtype=_pkg.torch.float64)
+                sol15 = _pkg.torch.linalg.solve(ata15, A15.T @ y15)
                 alphas_15 = [float(v.clamp(0.20, 1.25).item()) for v in sol15]
 
         wd_net = carrier_amp * B_dark[:, w_idx]
@@ -243,23 +225,23 @@ def compile_l15_to_l22_ribbon_from_captures(
             ent = {
                 "slot_lo": int(cur_lo),
                 "slot_hi": int(cur_lo + 2),
-                "w_gate": torch.stack([wg_c, wg_c], dim=0).tolist(),
-                "w_up": torch.stack([wu_s, wu_s], dim=0).tolist(),
-                "w_down": torch.stack([0.5 * wd_net, 0.5 * wd_net], dim=1).tolist(),
+                "w_gate": _pkg.torch.stack([wg_c, wg_c], dim=0).tolist(),
+                "w_up": _pkg.torch.stack([wu_s, wu_s], dim=0).tolist(),
+                "w_down": _pkg.torch.stack([0.5 * wd_net, 0.5 * wd_net], dim=1).tolist(),
             }
             l15_entries.append(ent)
             wire_entries_15.append(ent)
 
-        gp_union = torch.stack([Xp_eval_15 @ wg_c for wg_c, _ in sub_pairs_15], dim=1).max(dim=1).values
+        gp_union = _pkg.torch.stack([Xp_eval_15 @ wg_c for wg_c, _ in sub_pairs_15], dim=1).max(dim=1).values
         if neg_list:
-            Xn_cat = torch.cat(neg_list, dim=0)
-            gn_union = torch.stack([Xn_cat @ wg_c for wg_c, _ in sub_pairs_15], dim=1).max(dim=1).values
+            Xn_cat = _pkg.torch.cat(neg_list, dim=0)
+            gn_union = _pkg.torch.stack([Xn_cat @ wg_c for wg_c, _ in sub_pairs_15], dim=1).max(dim=1).values
         else:
-            gn_union = torch.zeros(1)
+            gn_union = _pkg.torch.zeros(1)
         bg_leak = 0.0
         if X_bg15.shape[0] > 0:
             bg_tot = sum(
-                (F.silu(X_bg15 @ wg_c) * (X_bg15 @ (wu_c * al_c)))
+                (_pkg.F.silu(X_bg15 @ wg_c) * (X_bg15 @ (wu_c * al_c)))
                 for (wg_c, wu_c), al_c in zip(sub_pairs_15, alphas_15)
             )
             bg_leak = float(bg_tot.abs().max().item())
@@ -298,8 +280,6 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     Jacobian `-∑_i σ(g_i)(1 - σ(g_i)) ||W_O[:, i]||_2 (γ_in ⊙ W_Q_gate[h*, i])` of the penultimate
     `Full-GQA` habit-echo head(s) (`L19` on `0.8B/2B`, `L27` on `4B`, `L31` on `9B`).
     """
-    from . import solve_fisher_reverse_bias_slot_pair
-
     act_key = f"activations.{src_layer}"
     if (
         model is None
@@ -309,7 +289,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     ):
         return [], {}
 
-    layers = _get_layers(model)
+    layers = _pkg._get_layers(model)
     gqa_cands = [li for li in range(src_layer + 1, dst_layer) if hasattr(layers[li], "self_attn")]
     if not gqa_cands:
         return [], {}
@@ -322,7 +302,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     X_src = tensors[act_key]
     d = int(X_src.shape[1])
     dev = next(model.parameters()).device
-    gamma_in = _get_norm_multiplier(
+    gamma_in = _pkg._get_norm_multiplier(
         layers[gqa_layer].input_layernorm, d, dev, model=model
     ).float().cpu()
 
@@ -348,12 +328,12 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     num_kv_heads = int(wv.shape[0]) // hd
     grp = max(1, num_q_heads // max(1, num_kv_heads))
 
-    ep_ids = segment_capture_episodes(meta, X_src.shape[0], world_ids=traj_ids)
-    raw_src, traj_means_src, X_bg_src = build_orient_stage_tables(
+    ep_ids = _pkg.segment_capture_episodes(meta, X_src.shape[0], world_ids=traj_ids)
+    raw_src, traj_means_src, X_bg_src = _pkg.build_orient_stage_tables(
         meta, X_src, traj_ids, fit_trajs, episode_ids=ep_ids
     )
     dispositions = unblend_plan.get("rules_by_disposition") or {}
-    fit_indices = _orient_fit_indices(meta, traj_ids, fit_trajs)
+    fit_indices = _pkg._orient_fit_indices(meta, traj_ids, fit_trajs)
     data_obs_rules = [r for r in dispositions.get("close_habit_heads", []) if fit_indices.get(r)]
     keep_open_rules = [r for r in dispositions.get("keep_open", []) if fit_indices.get(r)]
     close_rows = {i for r in data_obs_rules for i in fit_indices[r]}
@@ -366,20 +346,20 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
 
     geom = meta.get("compiler_weight_geometry") or {}
     named = geom.get("named_token_unembeddings") or {}
-    norm_w = _resolve_final_norm_scale(geom, d, meta=meta, model=model)
+    norm_w = _pkg._resolve_final_norm_scale(geom, d, meta=meta, model=model)
     if not all(m in named for m in ("Probe", "Read", "Write", "Result", "Abstain")):
         return [], {}
 
     def _u(k: str) -> torch.Tensor:
-        return torch.tensor(named[k], dtype=torch.float32) * norm_w
+        return _pkg.torch.tensor(named[k], dtype=_pkg.torch.float32) * norm_w
 
-    u_habit = F.normalize(
+    u_habit = _pkg.F.normalize(
         0.5 * (_u("Read") + _u("Probe")) - (_u("Write") + _u("Abstain") + _u("Result")) / 3.0,
         dim=0,
     )
 
-    probe_unit = F.normalize(torch.cat(Xn_list, dim=0).mean(dim=0), dim=0) * float(np.sqrt(d))
-    data_unit = F.normalize(Xp_cat.mean(dim=0), dim=0) * float(np.sqrt(d))
+    probe_unit = _pkg.F.normalize(_pkg.torch.cat(Xn_list, dim=0).mean(dim=0), dim=0) * float(_pkg.np.sqrt(d))
+    data_unit = _pkg.F.normalize(Xp_cat.mean(dim=0), dim=0) * float(_pkg.np.sqrt(d))
     x_probe_mean = gamma_in * probe_unit
     x_data_mean = gamma_in * data_unit
 
@@ -427,7 +407,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
         attn_t = layers[li_target].self_attn
         if not all(hasattr(attn_t, attr) for attr in ("q_proj", "v_proj", "o_proj")):
             return [], [], {}, []
-        gamma_t = _get_norm_multiplier(
+        gamma_t = _pkg._get_norm_multiplier(
             layers[li_target].input_layernorm, d, dev, model=model
         ).float().cpu()
         wq_t = attn_t.q_proj.weight.detach().float().cpu()
@@ -457,7 +437,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
             Wg_t = wq_t[gr0 : gr0 + hd_t]
             Wv_t = wv_t[kv_gt * hd_t : (kv_gt + 1) * hd_t]
             Wo_t = wo_t[:, h_t * hd_t : (h_t + 1) * hd_t]
-            gs = torch.sigmoid(Wg_t @ xd_m)
+            gs = _pkg.torch.sigmoid(Wg_t @ xd_m)
             if (li_target, h_t) in empirical_head_habit_dla:
                 sc_t = empirical_head_habit_dla[(li_target, h_t)]
             else:
@@ -485,7 +465,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
         return [], {}
     score_map_main = dict(head_habit_scores)
     raw_close = sum(
-        max(0.1, float(score_map_main.get(h, 1.0))) * F.normalize(head_close_grads[h], dim=0)
+        max(0.1, float(score_map_main.get(h, 1.0))) * _pkg.F.normalize(head_close_grads[h], dim=0)
         for h in habit_heads
     )
     if float(raw_close.norm().item()) < 1e-6:
@@ -495,14 +475,14 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
         if post_hab:
             post_raw = sum(post_grads[h] for h in post_hab)
             if float(post_raw.norm().item()) > 1e-6:
-                raw_close = F.normalize(raw_close, dim=0) * float(raw_close.norm().item()) + (
-                    0.55 * float(raw_close.norm().item()) * F.normalize(post_raw, dim=0)
+                raw_close = _pkg.F.normalize(raw_close, dim=0) * float(raw_close.norm().item()) + (
+                    0.55 * float(raw_close.norm().item()) * _pkg.F.normalize(post_raw, dim=0)
                 )
         helpful_grad_vecs.extend(post_help[:2])
 
     # Build orthonormal forbidden subspace `V_top_96 ⊕ B_dark ⊕ helpful_head_gates`:
     forb_vecs: List[torch.Tensor] = []
-    V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model)
+    V_top = _pkg._extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model)
     if V_top.shape[0] > 0:
         forb_vecs.extend([V_top[i] for i in range(V_top.shape[0])])
     if b_dark is not None and b_dark.numel() > 0:
@@ -512,8 +492,8 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
 
     u_close = raw_close.double()
     if forb_vecs:
-        F_mat = torch.stack(forb_vecs, dim=0).double()
-        _, S_f, Vh_f = torch.linalg.svd(F_mat, full_matrices=False)
+        F_mat = _pkg.torch.stack(forb_vecs, dim=0).double()
+        _, S_f, Vh_f = _pkg.torch.linalg.svd(F_mat, full_matrices=False)
         keep_f = S_f > (1e-5 * float(S_f[0].item()) if S_f.numel() > 0 else 1e-5)
         Q_forb = Vh_f[keep_f]
         u_close = u_close - Q_forb.T @ (Q_forb @ u_close)
@@ -523,14 +503,14 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
 
     R_src = tensors.get(f"residuals.{src_layer}")
     R_dst = tensors.get(f"residuals.{dst_layer}")
-    src_median = _fit_residual_median(R_src, traj_ids, fit_trajs)
-    dst_median = _fit_residual_median(R_dst, traj_ids, fit_trajs)
+    src_median = _pkg._fit_residual_median(R_src, traj_ids, fit_trajs)
+    dst_median = _pkg._fit_residual_median(R_dst, traj_ids, fit_trajs)
     r_src_med = max(2.5, src_median) if src_median is not None else 8.0 * eff_aux_scale
     r_dst_med = max(r_src_med, dst_median) if dst_median is not None else 21.55 * eff_aux_scale
 
     # Keep eyelid impulse in the small-signal ~9° (`0.16 * ||R_src||_2` at default `8.5`)
     # linear regime across `L16..L21` while scaling linearly with `base_eyelid_amp`!
-    r_gqa_med = float(np.sqrt(r_src_med * r_dst_med))
+    r_gqa_med = float(_pkg.np.sqrt(r_src_med * r_dst_med))
     raw_eyelid_amp = unblend_plan.get("base_eyelid_amp")
     eyelid_amp_scale = (float(raw_eyelid_amp) / 8.5) if raw_eyelid_amp is not None else 1.0
     target_eyelid_norm = eyelid_amp_scale * 0.16 * r_src_med
@@ -538,30 +518,30 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
 
     # Verify post-nullspace sigmoid gate reduction on target habit heads under exact `1.0` calibrated activation:
     delta_sig_list: List[float] = []
-    r_data_est = (x_data_mean / gamma_in.clamp_min(1e-4)) * (r_gqa_med / float(np.sqrt(d)))
-    x_shifted = gamma_in * F.normalize(r_data_est + wd_eyelid, dim=0) * float(np.sqrt(d))
+    r_data_est = (x_data_mean / gamma_in.clamp_min(1e-4)) * (r_gqa_med / float(_pkg.np.sqrt(d)))
+    x_shifted = gamma_in * _pkg.F.normalize(r_data_est + wd_eyelid, dim=0) * float(_pkg.np.sqrt(d))
     for h in habit_heads:
         gate_r0 = h * 2 * hd + hd
         W_gate_h = wq[gate_r0 : gate_r0 + hd]
-        s0 = torch.sigmoid(W_gate_h @ x_data_mean).mean().item()
-        s1 = torch.sigmoid(W_gate_h @ x_shifted).mean().item()
+        s0 = _pkg.torch.sigmoid(W_gate_h @ x_data_mean).mean().item()
+        s1 = _pkg.torch.sigmoid(W_gate_h @ x_shifted).mean().item()
         delta_sig_list.append(float(s1 - s0))
 
-    G_pair_src, _ = compute_trajectory_pair_midpoint_gram(traj_means_src, d, protected_contrast_pairs)
+    G_pair_src, _ = _pkg.compute_trajectory_pair_midpoint_gram(traj_means_src, d, protected_contrast_pairs)
     within_src = [raw_src[k] for k in sorted(raw_src) if raw_src[k].shape[0] > 1]
-    subs_eyelid = split_into_spherical_subcones(Xp_cat, min_internal_cos=0.89, max_subcones=3)
+    subs_eyelid = _pkg.split_into_spherical_subcones(Xp_cat, min_internal_cos=0.89, max_subcones=3)
     while len(subs_eyelid) > 1 and slot_lo + 2 * len(subs_eyelid) > max_slot_hi:
         subs_eyelid.pop()
 
     entries: List[Dict[str, Any]] = []
     gates_p: List[torch.Tensor] = []
     gates_n: List[torch.Tensor] = []
-    Xn_cat = torch.cat(Xn_list, dim=0)
+    Xn_cat = _pkg.torch.cat(Xn_list, dim=0)
     bg_acts: List[torch.Tensor] = []
     sub_pairs_eyelid: List[Tuple[torch.Tensor, torch.Tensor]] = []
 
     for Xp_sub in subs_eyelid:
-        wg, wu = solve_fisher_reverse_bias_slot_pair(
+        wg, wu = _pkg.solve_fisher_reverse_bias_slot_pair(
             Xp_sub,
             Xn_list,
             X_bg_src,
@@ -588,13 +568,13 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     # Mode-wide Partition-of-Unity ridge calibration so `∑_c α_c silu(Xp wg_c)(Xp wu_c) ≈ 1.0`
     # (instead of `silu(4.0) = 3.93`), making `||Δh_eyelid||_2 == target_eyelid_norm` exact!
     act_cols_eyelid = [
-        (F.silu(Xp_cat @ wg_c) * (Xp_cat @ wu_c)).double()
+        (_pkg.F.silu(Xp_cat @ wg_c) * (Xp_cat @ wu_c)).double()
         for wg_c, wu_c in sub_pairs_eyelid
     ]
-    A_eye = torch.stack(act_cols_eyelid, dim=1)
-    y_eye = torch.ones((Xp_cat.shape[0],), dtype=torch.float64)
-    ata_eye = A_eye.T @ A_eye + 0.12 * float(Xp_cat.shape[0]) * torch.eye(len(sub_pairs_eyelid), dtype=torch.float64)
-    sol_eye = torch.linalg.solve(ata_eye, A_eye.T @ y_eye)
+    A_eye = _pkg.torch.stack(act_cols_eyelid, dim=1)
+    y_eye = _pkg.torch.ones((Xp_cat.shape[0],), dtype=_pkg.torch.float64)
+    ata_eye = A_eye.T @ A_eye + 0.12 * float(Xp_cat.shape[0]) * _pkg.torch.eye(len(sub_pairs_eyelid), dtype=_pkg.torch.float64)
+    sol_eye = _pkg.torch.linalg.solve(ata_eye, A_eye.T @ y_eye)
     alphas_eyelid = [float(v.clamp(0.05, 0.45).item()) for v in sol_eye]
 
     for sub_i, ((wg, wu), al_e) in enumerate(zip(sub_pairs_eyelid, alphas_eyelid)):
@@ -603,19 +583,19 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
         entries.append({
             "slot_lo": int(cur_lo),
             "slot_hi": int(cur_lo + 2),
-            "w_gate": torch.stack([wg, wg], dim=0).tolist(),
-            "w_up": torch.stack([wu_cal, wu_cal], dim=0).tolist(),
-            "w_down": torch.stack([0.5 * wd_eyelid, 0.5 * wd_eyelid], dim=1).tolist(),
+            "w_gate": _pkg.torch.stack([wg, wg], dim=0).tolist(),
+            "w_up": _pkg.torch.stack([wu_cal, wu_cal], dim=0).tolist(),
+            "w_down": _pkg.torch.stack([0.5 * wd_eyelid, 0.5 * wd_eyelid], dim=1).tolist(),
         })
         gates_p.append(Xp_cat @ wg)
         gates_n.append(Xn_cat @ wg)
         if X_bg_src.shape[0] > 0:
-            bg_acts.append(F.silu(X_bg_src @ wg) * (X_bg_src @ wu_cal))
+            bg_acts.append(_pkg.F.silu(X_bg_src @ wg) * (X_bg_src @ wu_cal))
 
     wu_leak = float((V_top @ u_close_unit).norm().item()) if V_top.shape[0] > 0 else 0.0
     bdark_leak = float((b_dark.T.float() @ u_close_unit).norm().item()) if (b_dark is not None and b_dark.numel() > 0) else 0.0
-    gp_u = torch.stack(gates_p, dim=1).max(dim=1).values
-    gn_u = torch.stack(gates_n, dim=1).max(dim=1).values
+    gp_u = _pkg.torch.stack(gates_p, dim=1).max(dim=1).values
+    gn_u = _pkg.torch.stack(gates_n, dim=1).max(dim=1).values
     bg_max = float(sum(bg_acts).abs().max().item()) if bg_acts else 0.0
 
     eyelid_metrics = {

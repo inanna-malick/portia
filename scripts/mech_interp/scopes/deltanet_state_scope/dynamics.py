@@ -1,6 +1,8 @@
 """Render recurrent state dynamics and cross-layer GQA handoffs."""
 from __future__ import annotations
 
+from .. import deltanet_state_scope as _pkg
+
 from typing import Any, Dict, Sequence
 
 import numpy as np
@@ -59,7 +61,7 @@ def render_deltanet_state_dynamics_figure(
     # -------------------------------------------------------------------------
     # PANEL A: 18 Layers x 16 Heads Retention Gate alpha_{l,h} Heatmap
     # -------------------------------------------------------------------------
-    annot_a = np.empty(alpha_grid_18x16.shape, dtype=object)
+    annot_a = _pkg.np.empty(alpha_grid_18x16.shape, dtype=object)
     for r_i in range(alpha_grid_18x16.shape[0]):
         for c_i in range(alpha_grid_18x16.shape[1]):
             a_v = float(alpha_grid_18x16[r_i, c_i])
@@ -99,14 +101,14 @@ def render_deltanet_state_dynamics_figure(
     # PANEL B: Exact 3-Part Recurrent State Decomposition (Carryover vs Fresh Write)
     # -------------------------------------------------------------------------
     rows_b = list(top_heads_decomp)[:16][::-1]
-    y_b = np.arange(len(rows_b))
+    y_b = _pkg.np.arange(len(rows_b))
     lbls_b = [
         f"{r['head_label']} (a={r['mean_alpha']:.2f}, b={r['mean_beta']:.2f}, r={r['mean_eff_rank']:.1f})"
         for r in rows_b
     ]
-    net_carry_vals = np.array([float(r["mean_net_carryover_dla"]) for r in rows_b])
-    fresh_vals = np.array([float(r["mean_fresh_write_dla"]) for r in rows_b])
-    tot_vals = np.array([float(r["mean_total_dla"]) for r in rows_b])
+    net_carry_vals = _pkg.np.array([float(r["mean_net_carryover_dla"]) for r in rows_b])
+    fresh_vals = _pkg.np.array([float(r["mean_fresh_write_dla"]) for r in rows_b])
+    tot_vals = _pkg.np.array([float(r["mean_total_dla"]) for r in rows_b])
 
     bar_h = 0.36
     ax_b.barh(
@@ -137,8 +139,8 @@ def render_deltanet_state_dynamics_figure(
         fontweight="bold",
     )
     max_b = max(
-        float(np.max(np.abs(net_carry_vals))) if len(net_carry_vals) else 0.5,
-        float(np.max(np.abs(tot_vals))) if len(tot_vals) else 0.5,
+        float(_pkg.np.max(_pkg.np.abs(net_carry_vals))) if len(net_carry_vals) else 0.5,
+        float(_pkg.np.max(_pkg.np.abs(tot_vals))) if len(tot_vals) else 0.5,
         0.35,
     )
     for i_r, r_item in enumerate(rows_b):
@@ -162,7 +164,7 @@ def render_deltanet_state_dynamics_figure(
     # -------------------------------------------------------------------------
     # PANEL C: Recurrent State Effective Rank r_eff(S_l(t)) & Spectral Norm Across Regimes
     # -------------------------------------------------------------------------
-    dn_x = np.arange(len(deltanet_layers))
+    dn_x = _pkg.np.arange(len(deltanet_layers))
     flow_ranks = [float(spectral_evolution["flow_rank_by_layer"][str(l)]) for l in deltanet_layers]
     repair_ranks = [float(spectral_evolution["repair_rank_by_layer"][str(l)]) for l in deltanet_layers]
     loop_ranks = [float(spectral_evolution["loop_rank_by_layer"][str(l)]) for l in deltanet_layers]
@@ -245,8 +247,8 @@ def render_deltanet_state_dynamics_figure(
         ("wait_doubt_clause", "Prior 'Wait' Clause"),
         ("newline_t*", "Current Newline t*"),
     ]
-    mat_d = np.zeros((len(clause_origin_rows), len(bucket_Order)), dtype=np.float64)
-    annot_d = np.empty(mat_d.shape, dtype=object)
+    mat_d = _pkg.np.zeros((len(clause_origin_rows), len(bucket_Order)), dtype=_pkg.np.float64)
+    annot_d = _pkg.np.empty(mat_d.shape, dtype=object)
     y_lbls_d = []
     for r_i, row in enumerate(clause_origin_rows):
         y_lbls_d.append(f"{row['head_label']} [{row['target_metric']}]")
@@ -256,7 +258,7 @@ def render_deltanet_state_dynamics_figure(
             annot_d[r_i, c_i] = f"{val:+.3f}"
 
     sns.heatmap(
-        np.clip(mat_d, -0.45, 0.45),
+        _pkg.np.clip(mat_d, -0.45, 0.45),
         ax=ax_d,
         cmap="RdBu_r",
         center=0.0,
@@ -348,7 +350,7 @@ def render_deltanet_vs_gqa_handoff_figure(
     repair_prof = seam_profiles_by_regime["genuine_repair"]
     flow_prof = seam_profiles_by_regime["clean_flow"]
     n_layers = len(loop_prof)
-    layers_x = np.arange(n_layers)
+    layers_x = _pkg.np.arange(n_layers)
 
     loop_cum = [float(r["cumulative_dla_margin"]) for r in loop_prof]
     repair_cum = [float(r["cumulative_dla_margin"]) for r in repair_prof]
@@ -429,7 +431,7 @@ def render_deltanet_vs_gqa_handoff_figure(
     # PANEL B: Regime-Switching Heads Across Clean Flow, Genuine Repair, & Limit Cycle
     # -------------------------------------------------------------------------
     h_lbls_b = [r["head_label"] for r in regime_switch_heads]
-    x_b = np.arange(len(h_lbls_b))
+    x_b = _pkg.np.arange(len(h_lbls_b))
     w_b = 0.26
 
     fl_vals = [float(r["flow_dla"]) for r in regime_switch_heads]
@@ -454,10 +456,10 @@ def render_deltanet_vs_gqa_handoff_figure(
     # PANEL C: L19 -> L20..L22 Seam Cohomology (Pre-Loaded S(t*-1) vs L19.H04 Brake Sensitivity)
     # -------------------------------------------------------------------------
     c_lbls = [r["head_label"] for r in l19_counterfactual_delta_heads]
-    y_c = np.arange(len(c_lbls))
-    carry_c = np.array([float(r["carryover_dla"]) for r in l19_counterfactual_delta_heads])
-    fresh_c = np.array([float(r["fresh_write_dla"]) for r in l19_counterfactual_delta_heads])
-    l19_shift_c = np.array([float(r["dla_shift_when_l19_h04_ablated"]) for r in l19_counterfactual_delta_heads])
+    y_c = _pkg.np.arange(len(c_lbls))
+    carry_c = _pkg.np.array([float(r["carryover_dla"]) for r in l19_counterfactual_delta_heads])
+    fresh_c = _pkg.np.array([float(r["fresh_write_dla"]) for r in l19_counterfactual_delta_heads])
+    l19_shift_c = _pkg.np.array([float(r["dla_shift_when_l19_h04_ablated"]) for r in l19_counterfactual_delta_heads])
 
     bh_c = 0.26
     ax_c.barh(y_c + bh_c, carry_c, height=bh_c, color="#d95f02", edgecolor="#212529", label="Pre-Loaded Recurrent Carryover S(t*-1) (Immune to L19.H04 at t*!)")
@@ -490,7 +492,7 @@ def render_deltanet_vs_gqa_handoff_figure(
         ("transplant_deltanet_plus_l23_coathook", "10. Full DN + L19.H04 + L23 Coat-Hook Transplant"),
     ]
     order_d = [(k, lbl) for k, lbl in base_order_d if k in causal_intervention_summary]
-    y_d = np.arange(len(order_d))[::-1]
+    y_d = _pkg.np.arange(len(order_d))[::-1]
     loop_m = [float(causal_intervention_summary[k]["limit_cycle_margin"]) for k, _ in order_d]
     rep_m = [float(causal_intervention_summary[k]["repair_post_fix_margin"]) for k, _ in order_d]
     err_catch_m = [float(causal_intervention_summary[k]["repair_error_catch_margin"]) for k, _ in order_d]

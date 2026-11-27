@@ -1,51 +1,19 @@
 """Validate sibling requests and execute shared-prefix radix steps."""
 from __future__ import annotations
 
-from pathlib import Path
-import math
+from .. import step_batcher as _pkg
+
 
 import torch
 
-from ...deflation import DEFAULT_MAX_RUT_LAG
-from ...kv_snapshots import create_inkling_loop_cache, enforce_no_record_past
-from ..gpu_deflator import DEFAULT_DEFLATOR_STEM_TOKENS, GpuVisit41DeflationStepper
-from ..radix_siblings import SharedPrefixRadixBranchCache
-from .batch_loop import (
-    DEFAULT_DEFLATED_SIBLING_GAMMA,
-    MAX_DEFLATED_SIBLINGS,
-    MAX_DEFLATED_SIBLING_STEM_TOKENS,
-    _parse_optional_turn_effort,
-    normalize_anchor_kind,
-)
-from .capture import (
-    _CapturedAnchorPayload,
-    _compute_per_head_global_span_mass_1tok,
-    _discover_semantic_spans_from_tokens,
-    compute_l23_post_sink_clause_mass_step,
-    parse_clause_token_spans,
-    resolve_anchor_site_steps,
-)
-from .lookahead import _make_seeded_generator
-from worker_common.banks import (
-    AnchorKind,
-    BASE_BANK,
-    ORIENT_TRUNK_BANK,
-    _normalize_kv_slot_id,
-    coord_to_visit_step,
-    visit_step_to_coord,
-)
-from worker_common.inkling_loop_pass import (
-    LayerVisitResult,
-    VISIT_41_COMMITMENT_IDX,
-    VisitCallContext,
-    run_48_visit_pass,
-    upgrade_inkling_cache_inplace,
-)
+from ..gpu_deflator import GpuVisit41DeflationStepper
+from .capture import _CapturedAnchorPayload
+from worker_common.inkling_loop_pass import LayerVisitResult, VisitCallContext
 
 
 class _SiblingsRequest:
     def _vec_1d(self, t_1d: torch.Tensor) -> list[float]:
-        return [float(x) for x in t_1d.detach().to("cpu", dtype=torch.float32).tolist()]
+        return [float(x) for x in t_1d.detach().to("cpu", dtype=_pkg.torch.float32).tolist()]
 
     def prepare(self):
         from worker_common.deflation import validate_discovery_arm_and_gamma
@@ -69,16 +37,16 @@ class _SiblingsRequest:
         if "k_siblings" not in self.inner or self.inner["k_siblings"] is None:
             raise ValueError("generate_deflated_siblings requires 'k_siblings'")
         self.k_siblings = int(self.inner["k_siblings"])
-        if not 1 <= self.k_siblings <= MAX_DEFLATED_SIBLINGS:
+        if not 1 <= self.k_siblings <= _pkg.MAX_DEFLATED_SIBLINGS:
             raise ValueError(
-                f"ExoDeflatedSiblingsRequest.k_siblings ({self.k_siblings}) must be in 1..={MAX_DEFLATED_SIBLINGS}"
+                f"ExoDeflatedSiblingsRequest.k_siblings ({self.k_siblings}) must be in 1..={_pkg.MAX_DEFLATED_SIBLINGS}"
             )
 
-        stem_raw = self.inner.get("stem_tokens", DEFAULT_DEFLATOR_STEM_TOKENS)
-        self.stem_tokens = int(DEFAULT_DEFLATOR_STEM_TOKENS if stem_raw is None else stem_raw)
-        if not 1 <= self.stem_tokens <= MAX_DEFLATED_SIBLING_STEM_TOKENS:
+        stem_raw = self.inner.get("stem_tokens", _pkg.DEFAULT_DEFLATOR_STEM_TOKENS)
+        self.stem_tokens = int(_pkg.DEFAULT_DEFLATOR_STEM_TOKENS if stem_raw is None else stem_raw)
+        if not 1 <= self.stem_tokens <= _pkg.MAX_DEFLATED_SIBLING_STEM_TOKENS:
             raise ValueError(
-                f"ExoDeflatedSiblingsRequest.stem_tokens ({self.stem_tokens}) must be in 1..={MAX_DEFLATED_SIBLING_STEM_TOKENS}"
+                f"ExoDeflatedSiblingsRequest.stem_tokens ({self.stem_tokens}) must be in 1..={_pkg.MAX_DEFLATED_SIBLING_STEM_TOKENS}"
             )
 
 
@@ -92,11 +60,11 @@ class _SiblingsRequest:
             "gamma",
             0.0
             if arm_alias == DiscoveryArm.RANDOM.value
-            else DEFAULT_DEFLATED_SIBLING_GAMMA,
+            else _pkg.DEFAULT_DEFLATED_SIBLING_GAMMA,
         )
         if arm_alias == DiscoveryArm.SHAM_DEFLATE.value and gamma_raw is not None:
             gamma_f = float(gamma_raw)
-            if not math.isfinite(gamma_f) or not 0.0 <= gamma_f <= 2.0:
+            if not _pkg.math.isfinite(gamma_f) or not 0.0 <= gamma_f <= 2.0:
                 raise ValueError(
                     f"ExoDeflatedSiblingsRequest: gamma ({gamma_raw!r}) for sham_deflate must lie in [0.0, 2.0]"
                 )
@@ -118,16 +86,16 @@ class _SiblingsRequest:
             if not isinstance(self.whitener_spec, dict):
                 raise ValueError("ExoDeflatedSiblingsRequest.whitener_spec must be a JSON object or null")
             ws_gamma = float(self.whitener_spec.get("gamma", 1.0))
-            if not math.isfinite(ws_gamma) or ws_gamma < 0.0:
+            if not _pkg.math.isfinite(ws_gamma) or ws_gamma < 0.0:
                 raise ValueError(f"whitener_spec.gamma ({ws_gamma}) must be finite and >= 0.0")
-            ws_lag = int(self.whitener_spec.get("max_rut_lag", DEFAULT_MAX_RUT_LAG))
+            ws_lag = int(self.whitener_spec.get("max_rut_lag", _pkg.DEFAULT_MAX_RUT_LAG))
             if ws_lag < 1:
                 raise ValueError("whitener_spec.max_rut_lag must be >= 1")
             ws_thresh = self.whitener_spec.get("rut_cosine_threshold")
-            if ws_thresh is not None and not math.isfinite(float(ws_thresh)):
+            if ws_thresh is not None and not _pkg.math.isfinite(float(ws_thresh)):
                 raise ValueError("whitener_spec.rut_cosine_threshold must be finite")
             for row in self.whitener_spec.get("prior_whitened_vectors") or ():
-                if not isinstance(row, (list, tuple)) or any(not math.isfinite(float(v)) for v in row):
+                if not isinstance(row, (list, tuple)) or any(not _pkg.math.isfinite(float(v)) for v in row):
                     raise ValueError("whitener_spec.prior_whitened_vectors contains non-finite value")
 
         raw_branches = self.base_turn.get("branches")
@@ -156,11 +124,11 @@ class _SiblingsRequest:
                 else DEFAULT_EXO_TEMPERATURE
             )
         )
-        if not math.isfinite(self.temperature) or self.temperature < 0.0:
+        if not _pkg.math.isfinite(self.temperature) or self.temperature < 0.0:
             raise ValueError(f"base_turn.sampling.temperature ({self.temperature}) must be finite and >= 0.0")
         min_p_raw = sampling.get("min_p", self.base_turn.get("min_p", DEFAULT_EXO_MIN_P))
         self.min_p: float | None = float(min_p_raw) if min_p_raw is not None else None
-        if self.min_p is not None and (not math.isfinite(self.min_p) or not 0.0 <= self.min_p <= 1.0):
+        if self.min_p is not None and (not _pkg.math.isfinite(self.min_p) or not 0.0 <= self.min_p <= 1.0):
             raise ValueError(f"base_turn.sampling.min_p ({self.min_p}) must be finite and in 0.0..=1.0")
 
         raw_slot = (
@@ -172,7 +140,7 @@ class _SiblingsRequest:
                 else self.req.get("kv_slot", self.default_kv_slot)
             )
         )
-        self.slot_id = _normalize_kv_slot_id(raw_slot)
+        self.slot_id = _pkg._normalize_kv_slot_id(raw_slot)
         if hasattr(self.eng, "_assert_slot_not_poisoned"):
             self.eng._assert_slot_not_poisoned(self.slot_id)
         cancel_fn = getattr(self.eng, "_check_slot_cancelled", None)
@@ -192,7 +160,7 @@ class _SiblingsRequest:
             for idx_ts, raw_ts in enumerate(raw_target_slots):
                 if raw_ts is None or not str(raw_ts).strip():
                     raise ValueError(f"ExoDeflatedSiblingsRequest.target_kv_slots[{idx_ts}] must be non-empty")
-                norm_ts = _normalize_kv_slot_id(raw_ts)
+                norm_ts = _pkg._normalize_kv_slot_id(raw_ts)
                 if norm_ts in seen_targets:
                     raise ValueError(f"Duplicate target_kv_slot {norm_ts!r} in ExoDeflatedSiblingsRequest")
                 seen_targets.add(norm_ts)
@@ -238,12 +206,12 @@ class _SiblingsRequest:
         self.d_model = self.eng.d_model
         self.dtype = next(self.eng.text_model.parameters()).dtype
 
-        self.resolved_role_bank = self.eff_sb.resolve_bank_key(self.base_turn.get("role_stance_bank", BASE_BANK))
+        self.resolved_role_bank = self.eff_sb.resolve_bank_key(self.base_turn.get("role_stance_bank", _pkg.BASE_BANK))
         self.resolved_orient_bank = self.eff_sb.resolve_bank_key(
-            self.base_turn.get("orient_bank", ORIENT_TRUNK_BANK)
+            self.base_turn.get("orient_bank", _pkg.ORIENT_TRUNK_BANK)
         )
 
-        parsed_effort = _parse_optional_turn_effort(
+        parsed_effort = _pkg._parse_optional_turn_effort(
             self.base_turn.get("effort", self.inner.get("effort", self.req.get("effort")))
         )
         raw_open_env = self.base_turn.get("open_thinking_envelope")
@@ -265,19 +233,19 @@ class _SiblingsRequest:
 
         self.capture_sites = [_parse_site_coord_item(x) for x in (self.base_turn.get("capture_sites") or [])]
         self.site_target_map: dict[int, str] = {
-            coord_to_visit_step(coord, self.topo): coord.to_canonical_wire_key() for coord in self.capture_sites
+            _pkg.coord_to_visit_step(coord, self.topo): coord.to_canonical_wire_key() for coord in self.capture_sites
         }
         self.capture_residual = bool(self.base_turn.get("capture_residual", False))
-        self.clause_spans = parse_clause_token_spans(self.base_turn.get("clause_token_spans"))
+        self.clause_spans = _pkg.parse_clause_token_spans(self.base_turn.get("clause_token_spans"))
 
         raw_anchor_kinds = (
             self.base_turn.get("capture_anchor_kinds") or self.base_turn.get("anchor_kinds") or []
         )
-        self.parsed_anchor_kinds = [normalize_anchor_kind(k) for k in raw_anchor_kinds]
+        self.parsed_anchor_kinds = [_pkg.normalize_anchor_kind(k) for k in raw_anchor_kinds]
         self.emit_states_blob = bool(self.base_turn.get("emit_states_blob", False))
         raw_states_out = self.base_turn.get("states_safetensors_out")
         self.states_out_path = (
-            Path(str(raw_states_out))
+            _pkg.Path(str(raw_states_out))
             if raw_states_out is not None and str(raw_states_out).strip()
             else None
         )
@@ -286,16 +254,16 @@ class _SiblingsRequest:
         self.need_anchors = bool(self.parsed_anchor_kinds) or (self.states_out_path is not None) or self.emit_states_blob
         if self.need_anchors and not self.parsed_anchor_kinds:
             self.parsed_anchor_kinds = [
-                AnchorKind.TURN_OPEN_THINK.value
+                _pkg.AnchorKind.TURN_OPEN_THINK.value
                 if self.open_thinking_envelope
-                else AnchorKind.COT_END_HANDOFF.value
+                else _pkg.AnchorKind.COT_END_HANDOFF.value
             ]
         raw_explicit_anchor_steps = self.base_turn.get("anchor_site_steps")
         self.anchor_site_steps: list[int] | None = (
             [int(s) for s in raw_explicit_anchor_steps]
             if (self.need_anchors and raw_explicit_anchor_steps)
             else (
-                resolve_anchor_site_steps(self.states_out_path, self.capture_sites, self.total_steps, self.topo)
+                _pkg.resolve_anchor_site_steps(self.states_out_path, self.capture_sites, self.total_steps, self.topo)
                 if self.need_anchors
                 else None
             )
@@ -303,15 +271,15 @@ class _SiblingsRequest:
         self.anchor_step_pos: dict[int, int] | None = (
             {int(s): i for i, s in enumerate(self.anchor_site_steps)} if self.anchor_site_steps else None
         )
-        self.want_mid_anchor = self.need_anchors and AnchorKind.COT_MID_REALIZATION.value in self.parsed_anchor_kinds
-        self.want_hinge_anchor = self.need_anchors and AnchorKind.CODE_FENCE_HINGE.value in self.parsed_anchor_kinds
+        self.want_mid_anchor = self.need_anchors and _pkg.AnchorKind.COT_MID_REALIZATION.value in self.parsed_anchor_kinds
+        self.want_hinge_anchor = self.need_anchors and _pkg.AnchorKind.CODE_FENCE_HINGE.value in self.parsed_anchor_kinds
         self.want_digest_anchor = (
             self.need_anchors
-            and AnchorKind.POST_PROBE_DIGEST.value in self.parsed_anchor_kinds
+            and _pkg.AnchorKind.POST_PROBE_DIGEST.value in self.parsed_anchor_kinds
             and has_prior_tool_msg
         )
         self.anchor_named_spans = (
-            _discover_semantic_spans_from_tokens(
+            _pkg._discover_semantic_spans_from_tokens(
                 self.slot.session_token_ids[:self.shared_prefix_seq_len], self.clause_spans
             )
             if self.need_anchors
@@ -350,7 +318,7 @@ class _SiblingsRequest:
         raw_seed_base = self.inner.get("seed_base")
         if raw_seed_base is None:
             raw_seed_base = sampling.get("seed", self.base_turn.get("seed"))
-        self.effective_seed_base = int(raw_seed_base) if raw_seed_base is not None else (int(torch.seed()) & 0x7FFF_FFFF)
+        self.effective_seed_base = int(raw_seed_base) if raw_seed_base is not None else (int(_pkg.torch.seed()) & 0x7FFF_FFFF)
 
         self.generators: list[torch.Generator] = []
         self.lookahead_generators: list[torch.Generator] = []
@@ -358,22 +326,22 @@ class _SiblingsRequest:
         for k in range(self.k_siblings):
             lane_seed_k = (self.effective_seed_base + k) % (1 << 64)
             self.lane_seeds.append(lane_seed_k)
-            self.generators.append(_make_seeded_generator(lane_seed_k, self.dev))
+            self.generators.append(_pkg._make_seeded_generator(lane_seed_k, self.dev))
             self.lookahead_generators.append(
-                _make_seeded_generator((lane_seed_k + 503) % (1 << 64), self.dev)
+                _pkg._make_seeded_generator((lane_seed_k + 503) % (1 << 64), self.dev)
             )
 
         self.prior_v41_hist = list(self.slot.visit41_turn_history)
         self.has_custom_whitener = False
-        self.mu_dev = torch.zeros((self.d_model,), dtype=torch.float64, device=self.dev)
+        self.mu_dev = _pkg.torch.zeros((self.d_model,), dtype=_pkg.torch.float64, device=self.dev)
         self.sigma_inv_sqrt_dev: torch.Tensor | None = None
         self.sigma_inv_is_identity = True
         self.explicit_outlier_coords: tuple[int, ...] | None = None
-        self.eff_max_rut_lag = DEFAULT_MAX_RUT_LAG
-        self.q_prior = torch.empty((self.d_model, 0), dtype=torch.float64, device=self.dev)
+        self.eff_max_rut_lag = _pkg.DEFAULT_MAX_RUT_LAG
+        self.q_prior = _pkg.torch.empty((self.d_model, 0), dtype=_pkg.torch.float64, device=self.dev)
 
         if self.whitener_spec is not None:
-            tmpl = GpuVisit41DeflationStepper.from_wire_spec(
+            tmpl = _pkg.GpuVisit41DeflationStepper.from_wire_spec(
                 self.whitener_spec,
                 d_model=self.d_model,
                 device=self.dev,
@@ -410,8 +378,6 @@ class _SiblingsRadixStep:
         list[dict[str, dict[str, list[float]]]],
         list[_CapturedAnchorPayload | None],
     ]:
-        from . import execute_visit_subblocks
-
         b_act = len(active_sibs)
         if b_act == 0:
             return [], []
@@ -428,11 +394,11 @@ class _SiblingsRadixStep:
 
         if b_act == 1:
             self.radix_cache.set_single_sibling_mode(active_sibs[0])
-            inp_batch = torch.full((1, 1), int(token_ids[0]), dtype=torch.long, device=self.dev)
+            inp_batch = _pkg.torch.full((1, 1), int(token_ids[0]), dtype=_pkg.torch.long, device=self.dev)
         else:
             self.radix_cache.set_batched_siblings_mode(active_sibs)
-            inp_batch = torch.cat(
-                [torch.full((1, 1), int(tid), dtype=torch.long, device=self.dev) for tid in token_ids],
+            inp_batch = _pkg.torch.cat(
+                [_pkg.torch.full((1, 1), int(tid), dtype=_pkg.torch.long, device=self.dev) for tid in token_ids],
                 dim=0,
             )
 
@@ -448,14 +414,14 @@ class _SiblingsRadixStep:
             for local_i, want_a in enumerate(anchor_mask):
                 if want_a:
                     any_want_anchor = True
-                    anc_z_list[local_i] = torch.empty((n_anc, self.d_model), dtype=torch.bfloat16, device=self.dev)
-                    anc_h_list[local_i] = torch.empty((n_anc, self.d_model), dtype=torch.bfloat16, device=self.dev)
-                    anc_ri_list[local_i] = torch.full((n_anc, 8), 255, dtype=torch.int32, device=self.dev)
-                    anc_rw_list[local_i] = torch.zeros((n_anc, 8), dtype=torch.float32, device=self.dev)
+                    anc_z_list[local_i] = _pkg.torch.empty((n_anc, self.d_model), dtype=_pkg.torch.bfloat16, device=self.dev)
+                    anc_h_list[local_i] = _pkg.torch.empty((n_anc, self.d_model), dtype=_pkg.torch.bfloat16, device=self.dev)
+                    anc_ri_list[local_i] = _pkg.torch.full((n_anc, 8), 255, dtype=_pkg.torch.int32, device=self.dev)
+                    anc_rw_list[local_i] = _pkg.torch.zeros((n_anc, 8), dtype=_pkg.torch.float32, device=self.dev)
                     if self.anchor_named_spans and self.global_visits_tuple:
-                        anc_ga_list[local_i] = torch.zeros(
+                        anc_ga_list[local_i] = _pkg.torch.zeros(
                             (len(self.global_visits_tuple), self.n_global_heads, len(self.anchor_named_spans)),
-                            dtype=torch.float32,
+                            dtype=_pkg.torch.float32,
                             device=self.dev,
                         )
 
@@ -476,7 +442,7 @@ class _SiblingsRadixStep:
 
         def _exec_radix_visit(ctx: VisitCallContext) -> LayerVisitResult:
             want_r = any_want_anchor and self.anchor_step_pos is not None and ctx.visit_idx in self.anchor_step_pos
-            v_res = execute_visit_subblocks(
+            v_res = _pkg.execute_visit_subblocks(
                 ctx,
                 attn_and_post_conv_fn=self.radix_cache._forward_attn_and_post_conv,
                 post_mlp_conv_fn=self.radix_cache._forward_post_mlp_conv,
@@ -488,7 +454,7 @@ class _SiblingsRadixStep:
             z_pre = v_res.mlp_in
             assert z_pre is not None
 
-            if v_step == VISIT_41_COMMITMENT_IDX:
+            if v_step == _pkg.VISIT_41_COMMITMENT_IDX:
                 if active_steppers is not None:
                     h_cloned: torch.Tensor | None = None
                     for local_i, stp in enumerate(active_steppers):
@@ -523,8 +489,8 @@ class _SiblingsRadixStep:
                     z_b = anc_z_list[local_i]
                     h_b = anc_h_list[local_i]
                     if z_b is not None and h_b is not None:
-                        z_b[anc_pos].copy_(z_pre[local_i, 0].detach().to(dtype=torch.bfloat16))
-                        h_b[anc_pos].copy_(h_out[local_i, 0].detach().to(dtype=torch.bfloat16))
+                        z_b[anc_pos].copy_(z_pre[local_i, 0].detach().to(dtype=_pkg.torch.bfloat16))
+                        h_b[anc_pos].copy_(h_out[local_i, 0].detach().to(dtype=_pkg.torch.bfloat16))
                         ri_buf = anc_ri_list[local_i]
                         rw_buf = anc_rw_list[local_i]
                         if (
@@ -536,8 +502,8 @@ class _SiblingsRadixStep:
                             ri_row = v_res.router_indices.view(b_act, -1)[local_i]
                             rw_row = v_res.router_weights.view(b_act, -1)[local_i]
                             k_cp = min(8, int(ri_row.shape[0]))
-                            ri_buf[anc_pos, :k_cp].copy_(ri_row[:k_cp].to(dtype=torch.int32))
-                            rw_buf[anc_pos, :k_cp].copy_(rw_row[:k_cp].to(dtype=torch.float32))
+                            ri_buf[anc_pos, :k_cp].copy_(ri_row[:k_cp].to(dtype=_pkg.torch.int32))
+                            rw_buf[anc_pos, :k_cp].copy_(rw_row[:k_cp].to(dtype=_pkg.torch.float32))
 
             g_pos = self.global_visit_pos.get(v_step)
             if (
@@ -554,11 +520,11 @@ class _SiblingsRadixStep:
                     d_len = self.radix_cache.sibling_delta_len(sib_k)
                     dk_sib = gslot_a.delta_k[sib_k : sib_k + 1, :, :d_len, :]
                     full_k_sib = (
-                        torch.cat([gslot_a.prefix_k, dk_sib], dim=2)
+                        _pkg.torch.cat([gslot_a.prefix_k, dk_sib], dim=2)
                         if int(gslot_a.prefix_k.shape[2]) > 0
                         else dk_sib
                     )
-                    _compute_per_head_global_span_mass_1tok(
+                    _pkg._compute_per_head_global_span_mass_1tok(
                         ctx.decoder_layer.self_attn,
                         v_res.q_in[local_i : local_i + 1],
                         ctx.position_ids[local_i : local_i + 1],
@@ -578,11 +544,11 @@ class _SiblingsRadixStep:
                     d_len = self.radix_cache.sibling_delta_len(sib_k)
                     dk_sib = gslot.delta_k[sib_k : sib_k + 1, :, :d_len, :]
                     full_k_sib = (
-                        torch.cat([gslot.prefix_k, dk_sib], dim=2)
+                        _pkg.torch.cat([gslot.prefix_k, dk_sib], dim=2)
                         if int(gslot.prefix_k.shape[2]) > 0
                         else dk_sib
                     )
-                    compute_l23_post_sink_clause_mass_step(
+                    _pkg.compute_l23_post_sink_clause_mass_step(
                         ctx.decoder_layer.self_attn,
                         v_res.q_in[local_i : local_i + 1],
                         ctx.position_ids[local_i : local_i + 1],
@@ -593,7 +559,7 @@ class _SiblingsRadixStep:
 
             return v_res
 
-        out_pass = run_48_visit_pass(
+        out_pass = _pkg.run_48_visit_pass(
             self.eng.model,
             inp_batch,
             cache=self.radix_cache,
@@ -616,7 +582,7 @@ class _SiblingsRadixStep:
             h_b = anc_h_list[local_i]
             if z_b is not None and h_b is not None:
                 anc_pairs.append(
-                    _CapturedAnchorPayload(
+                    _pkg._CapturedAnchorPayload(
                         mlp_in_bf16=z_b,
                         resid_post_bf16=h_b,
                         router_ids_i32=anc_ri_list[local_i],
@@ -634,14 +600,14 @@ class _SiblingsRadixStep:
 
     def open_radix(self):
         if self.slot.cache is None:
-            self.slot.cache = create_inkling_loop_cache(self.eng.text_config, device=self.eng.device)
+            self.slot.cache = _pkg.create_inkling_loop_cache(self.eng.text_config, device=self.eng.device)
         else:
-            upgrade_inkling_cache_inplace(self.slot.cache, self.eng.text_config, device=self.eng.device)
-        enforce_no_record_past(self.slot.cache)
+            _pkg.upgrade_inkling_cache_inplace(self.slot.cache, self.eng.text_config, device=self.eng.device)
+        _pkg.enforce_no_record_past(self.slot.cache)
         pre_snap_id = self.base_turn.get("save_pre_turn_snapshot")
         if pre_snap_id is not None and str(pre_snap_id).strip():
             self.slot.snapshots.save_snapshot(str(pre_snap_id), self.slot)
-        self.radix_cache = SharedPrefixRadixBranchCache.from_prefilled_cache(
+        self.radix_cache = _pkg.SharedPrefixRadixBranchCache.from_prefilled_cache(
             self.slot.cache,
             self.eng.text_config,
             k_siblings=self.k_siblings,
@@ -653,14 +619,14 @@ class _SiblingsRadixStep:
         )
 
         self.cur_logits: list[torch.Tensor] = [
-            torch.zeros((self.eng.unpadded_vocab_size,), dtype=torch.float32, device=self.dev)
+            _pkg.torch.zeros((self.eng.unpadded_vocab_size,), dtype=_pkg.torch.float32, device=self.dev)
             for _ in range(self.k_siblings)
         ]
         self.captured_sites_per_sib: list[dict[str, dict[str, list[float]]]] = [
             {} for _ in range(self.k_siblings)
         ]
         self.clause_mass_per_sib: list[torch.Tensor] | None = (
-            [torch.zeros((len(self.clause_spans),), dtype=torch.float64, device=self.dev) for _ in range(self.k_siblings)]
+            [_pkg.torch.zeros((len(self.clause_spans),), dtype=_pkg.torch.float64, device=self.dev) for _ in range(self.k_siblings)]
             if self.clause_spans
             else None
         )
@@ -675,7 +641,7 @@ class _SiblingsRadixStep:
             v_i
             for v_i in range(self.total_steps)
             if not getattr(
-                self.eng.text_model.layers[visit_step_to_coord(v_i, self.topo).layer].self_attn,
+                self.eng.text_model.layers[_pkg.visit_step_to_coord(v_i, self.topo).layer].self_attn,
                 "is_sliding",
                 False,
             )

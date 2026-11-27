@@ -1,21 +1,12 @@
 """Resolve readout vectors and fit induction ledges and payload diodes."""
 from __future__ import annotations
 
-from collections import Counter
+from .. import fisher_compiler as _pkg
+
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-
-from ..model_hooks import _get_layers, _get_norm_multiplier, _get_unembedding_and_final_norm
-from .capture import (
-    MODE_FIRST_BPE_NAME,
-    _resolve_final_norm_scale,
-    _resolve_rmsnorm_convention_and_eps,
-    _scale_raw_norm_weight,
-)
-from .subcones import _solve_two_factor_span_diode
 
 
 def _extract_anti_echo_block(
@@ -26,11 +17,11 @@ def _extract_anti_echo_block(
     model: Optional[nn.Module] = None,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
     if model is not None:
-        layers = _get_layers(model)
+        layers = _pkg._get_layers(model)
         if dst_layer + 1 < len(layers):
             nxt = layers[dst_layer + 1]
             dev = next(model.parameters()).device
-            p_scale = _get_norm_multiplier(
+            p_scale = _pkg._get_norm_multiplier(
                 nxt.post_attention_layernorm, d, dev, model=model
             ).float().cpu()
             wg = nxt.mlp.gate_proj.weight.detach().float().cpu()
@@ -45,16 +36,16 @@ def _extract_anti_echo_block(
     p_raw = ae.get("post_attn_norm_weight")
     if not p_raw or len(p_raw) != d:
         return None
-    conv, _ = _resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
-    p_scale = _scale_raw_norm_weight(p_raw, d, conv)
+    conv, _ = _pkg._resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
+    p_scale = _pkg._scale_raw_norm_weight(p_raw, d, conv)
 
     wg_t = tensors.get("geometry.downstream_mlp_anti_echo.w_gate")
     wu_t = tensors.get("geometry.downstream_mlp_anti_echo.w_up")
     wd_t = tensors.get("geometry.downstream_mlp_anti_echo.w_down")
     if wg_t is None and ae.get("w_gate"):
-        wg_t = torch.tensor(ae["w_gate"], dtype=torch.float32)
-        wu_t = torch.tensor(ae["w_up"], dtype=torch.float32)
-        wd_t = torch.tensor(ae["w_down"], dtype=torch.float32)
+        wg_t = _pkg.torch.tensor(ae["w_gate"], dtype=_pkg.torch.float32)
+        wu_t = _pkg.torch.tensor(ae["w_up"], dtype=_pkg.torch.float32)
+        wd_t = _pkg.torch.tensor(ae["w_down"], dtype=_pkg.torch.float32)
     if wg_t is None or wu_t is None or wd_t is None:
         return None
     wg = wg_t.float()
@@ -90,7 +81,7 @@ def project_out_downstream_anti_echo(
         return (H / rms) * p_scale.unsqueeze(0)
 
     X0 = _rmsnorm(H0)
-    A0 = F.silu(X0 @ wg.T) * (X0 @ wu.T)
+    A0 = _pkg.F.silu(X0 @ wg.T) * (X0 @ wu.T)
     h_rad = H0.norm(dim=-1, keepdim=True).clamp_min(1e-6)
 
     accumulated_rows: List[torch.Tensor] = []
@@ -98,17 +89,17 @@ def project_out_downstream_anti_echo(
         down_dot_u = wd_cols @ u_cur
         H1 = H0 + (step_frac * h_rad) * u_cur.unsqueeze(0)
         X1 = _rmsnorm(H1)
-        A1 = F.silu(X1 @ wg.T) * (X1 @ wu.T)
+        A1 = _pkg.F.silu(X1 @ wg.T) * (X1 @ wu.T)
         secant_scores = ((A1 - A0) * down_dot_u.unsqueeze(0)).mean(dim=0)
         bad_mask = secant_scores < -1e-5
         if not bool(bad_mask.any().item()):
             break
-        _, bad_idx = torch.topk(-secant_scores, k=min(max_suppressors, int(bad_mask.sum().item())))
+        _, bad_idx = _pkg.torch.topk(-secant_scores, k=min(max_suppressors, int(bad_mask.sum().item())))
         for idx_m in bad_idx.tolist():
             accumulated_rows.append(wg[idx_m] * p_scale)
             accumulated_rows.append(wu[idx_m] * p_scale)
-        M_sup = torch.stack(accumulated_rows, dim=0).double()
-        _, S_svd, Vh_svd = torch.linalg.svd(M_sup, full_matrices=False)
+        M_sup = _pkg.torch.stack(accumulated_rows, dim=0).double()
+        _, S_svd, Vh_svd = _pkg.torch.linalg.svd(M_sup, full_matrices=False)
         keep = S_svd > (1e-4 * float(S_svd[0].item()) if S_svd.numel() > 0 else 1e-4)
         Q_anti = Vh_svd[keep].float()
         u_proj = u_cur - Q_anti.T @ (Q_anti @ u_cur)
@@ -131,24 +122,24 @@ def resolve_obligation_readout_unit(
 ) -> torch.Tensor:
     named = geom["named_token_unembeddings"]
     d_dim = len(geom.get("norm_weight") or next(iter(named.values())))
-    norm_w = _resolve_final_norm_scale(geom, d_dim, meta=meta, model=model)
+    norm_w = _pkg._resolve_final_norm_scale(geom, d_dim, meta=meta, model=model)
 
     def _eff_vec(key: str) -> torch.Tensor:
-        return torch.tensor(named[key], dtype=torch.float32) * norm_w
+        return _pkg.torch.tensor(named[key], dtype=_pkg.torch.float32) * norm_w
 
     if ob.get("v_target"):
-        v = torch.tensor(ob["v_target"], dtype=torch.float32)
+        v = _pkg.torch.tensor(ob["v_target"], dtype=_pkg.torch.float32)
         return v / v.norm().clamp_min(1e-8)
 
     rc = ob.get("readout_contrast")
     if rc is not None:
         pos_vecs = [_eff_vec(str(t)) for t in rc["promote_token_ids"] if str(t) in named]
-        v_pos = torch.stack(pos_vecs, dim=0).mean(dim=0)
+        v_pos = _pkg.torch.stack(pos_vecs, dim=0).mean(dim=0)
         comp_by_row = ob.get("competitor_by_row")
         if comp_by_row is None:
             comp_by_row = rc.get("competitor_by_row")
         if comp_by_row:
-            counts = Counter(
+            counts = _pkg.Counter(
                 int(tok)
                 for row_idx, tok in comp_by_row.items()
                 if (
@@ -169,31 +160,31 @@ def resolve_obligation_readout_unit(
                 tot_cnt = float(sum(cnt for cnt, _ in weighted_neg))
                 v_neg = sum((float(cnt) / tot_cnt) * vec for cnt, vec in weighted_neg)
             else:
-                v_neg = torch.zeros_like(v_pos)
+                v_neg = _pkg.torch.zeros_like(v_pos)
         else:
             neg_vecs = [_eff_vec(str(t)) for t in (rc.get("suppress_token_ids") or []) if str(t) in named]
-            v_neg = torch.stack(neg_vecs, dim=0).mean(dim=0) if neg_vecs else torch.zeros_like(v_pos)
+            v_neg = _pkg.torch.stack(neg_vecs, dim=0).mean(dim=0) if neg_vecs else _pkg.torch.zeros_like(v_pos)
         sw = float(rc.get("suppress_weight", 0.6))
         diff = v_pos - sw * v_neg
         return diff / diff.norm().clamp_min(1e-8)
 
     mode = ob.get("expected_mode")
-    if mode in MODE_FIRST_BPE_NAME:
-        v_pos = _eff_vec(MODE_FIRST_BPE_NAME[mode])
+    if mode in _pkg.MODE_FIRST_BPE_NAME:
+        v_pos = _eff_vec(_pkg.MODE_FIRST_BPE_NAME[mode])
         mix_spec = mode_readout_mixes.get(str(mode)) or {}
         explicit_w: Dict[str, float] = mix_spec.get("explicit_neg_weights") or {}
         rest_w = float(mix_spec.get("rest_weight", 1.0))
-        v_neg = torch.zeros_like(v_pos)
+        v_neg = _pkg.torch.zeros_like(v_pos)
         for neg_m, w_val in explicit_w.items():
-            if neg_m in MODE_FIRST_BPE_NAME and MODE_FIRST_BPE_NAME[neg_m] in named:
-                v_neg = v_neg + float(w_val) * _eff_vec(MODE_FIRST_BPE_NAME[neg_m])
+            if neg_m in _pkg.MODE_FIRST_BPE_NAME and _pkg.MODE_FIRST_BPE_NAME[neg_m] in named:
+                v_neg = v_neg + float(w_val) * _eff_vec(_pkg.MODE_FIRST_BPE_NAME[neg_m])
         other_rest = [
             _eff_vec(k)
-            for m, k in MODE_FIRST_BPE_NAME.items()
+            for m, k in _pkg.MODE_FIRST_BPE_NAME.items()
             if m != mode and m not in explicit_w and k in named
         ]
         if other_rest and rest_w > 0.0:
-            v_neg = v_neg + rest_w * torch.stack(other_rest, dim=0).mean(dim=0)
+            v_neg = v_neg + rest_w * _pkg.torch.stack(other_rest, dim=0).mean(dim=0)
         diff = v_pos - v_neg
         return diff / diff.norm().clamp_min(1e-8)
 
@@ -214,7 +205,7 @@ class _SolveInduction:
     def _tok_eff(self, tid_int: int) -> Optional[torch.Tensor]:
         s = str(tid_int)
         if s in self.named_u:
-            return torch.tensor(self.named_u[s], dtype=torch.float32) * self.norm_w_t
+            return _pkg.torch.tensor(self.named_u[s], dtype=_pkg.torch.float32) * self.norm_w_t
         if self.live_w_u is not None and 0 <= tid_int < int(self.live_w_u[0].shape[0]):
             return self.live_w_u[0][tid_int] * self.live_w_u[1]
         return None
@@ -233,13 +224,13 @@ class _SolveInduction:
 
 
         self.named_u = self.geom.get("named_token_unembeddings") or {}
-        self.norm_w_t = _resolve_final_norm_scale(self.geom, self.d, meta=self.meta, model=self.model)
+        self.norm_w_t = _pkg._resolve_final_norm_scale(self.geom, self.d, meta=self.meta, model=self.model)
         self.compiled_pos_rows_by_bank: Dict[str, set[int]] = {}
         self.compiled_neg_rows_by_bank: Dict[str, set[int]] = {}
         self.live_w_u: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         if self.model is not None:
             try:
-                w_u_m, fn_m = _get_unembedding_and_final_norm(self.model)
+                w_u_m, fn_m = _pkg._get_unembedding_and_final_norm(self.model)
                 self.live_w_u = (w_u_m.detach().float().cpu(), fn_m.detach().float().cpu())
             except (AttributeError, RuntimeError):
                 self.live_w_u = None
@@ -296,7 +287,7 @@ class _SolveInduction:
                 Xp_l = self.X_all[pos_l]
                 Xn_l = self.X_all[neg_l]
                 k_ledge = self._cap_subcones_for_bank(bname_l, len(self.non_orient_obs_by_bank.get(bname_l, [])), 2)
-                ledge_pairs = _solve_two_factor_span_diode(
+                ledge_pairs = _pkg._solve_two_factor_span_diode(
                     Xp_l,
                     [Xn_l],
                     [Xn_l],
@@ -313,8 +304,8 @@ class _SolveInduction:
                     lam_up=140.0 if Xp_l.shape[0] >= 8 else 50.0,
                 )
                 sw_l = float(ledge.get("suppress_weight", 0.88))
-                d_raw_l = v_prom - sw_l * torch.stack(supp_vs, dim=0).mean(dim=0)
-                d_l = project_out_downstream_anti_echo(
+                d_raw_l = v_prom - sw_l * _pkg.torch.stack(supp_vs, dim=0).mean(dim=0)
+                d_l = _pkg.project_out_downstream_anti_echo(
                     d_raw_l / d_raw_l.norm().clamp_min(1e-8),
                     self.R_all[pos_l] if self.R_all is not None else None,
                     self.anti_echo_blk,
@@ -328,9 +319,9 @@ class _SolveInduction:
                     self.banks_out.setdefault(bname_l, {}).setdefault(str(self.layer), []).append({
                         "slot_lo": int(cur_lo),
                         "slot_hi": int(cur_lo + 2),
-                        "w_gate": torch.stack([wg_l, wg_l], dim=0).tolist(),
-                        "w_up": torch.stack([wu_l, wu_l], dim=0).tolist(),
-                        "w_down": torch.stack([0.5 * wd_l, 0.5 * wd_l], dim=1).tolist(),
+                        "w_gate": _pkg.torch.stack([wg_l, wg_l], dim=0).tolist(),
+                        "w_up": _pkg.torch.stack([wu_l, wu_l], dim=0).tolist(),
+                        "w_down": _pkg.torch.stack([0.5 * wd_l, 0.5 * wd_l], dim=1).tolist(),
                     })
 
         # `ModePayload:Result` `pos = 2` (`<result>\n{"rows` -> `64331 '":[{"'` vs `8631 '":['`) commitment diode:
@@ -401,11 +392,11 @@ class _SolveInduction:
                 undecided_r10_runs.append((lo_r, hi_r))
 
             if len(undecided_r10_runs) >= 3:
-                U_cand_p3 = F.normalize(
+                U_cand_p3 = _pkg.F.normalize(
                     self.X_all[[lo + 3 for lo, _ in undecided_r10_runs]].float(), dim=1
                 )
                 sim_mat = U_cand_p3 @ U_cand_p3.T
-                medoid_idx = int(torch.median(sim_mat, dim=1).values.argmax().item())
+                medoid_idx = int(_pkg.torch.median(sim_mat, dim=1).values.argmax().item())
                 medoid_sims = sim_mat[medoid_idx]
                 if float(medoid_sims.median().item()) >= 0.80:
                     for idx_u, (lo_u, hi_u) in enumerate(undecided_r10_runs):
@@ -424,7 +415,7 @@ class _SolveInduction:
             # `{"rows":[]}` span whose post-`pos=2` token matches the empty-`rows` `R10` manifold
             # or explicit `empty_result_pos2_indices` into `neg_r10_pos2`):
             U_r10_p3 = (
-                F.normalize(self.X_all[[lo + 3 for lo, _ in r10_runs]].float(), dim=1)
+                _pkg.F.normalize(self.X_all[[lo + 3 for lo, _ in r10_runs]].float(), dim=1)
                 if r10_runs
                 else None
             )
@@ -441,7 +432,7 @@ class _SolveInduction:
                     filtered_pos_res.append(lo_r + 2)
                     continue
                 if U_r10_p3 is not None and U_r10_p3.shape[0] > 0:
-                    v_p3 = F.normalize(self.X_all[lo_r + 3].float().unsqueeze(0), dim=1)
+                    v_p3 = _pkg.F.normalize(self.X_all[lo_r + 3].float().unsqueeze(0), dim=1)
                     if float((v_p3 @ U_r10_p3.T).max().item()) >= 0.86:
                         inferred_empty_r4_pos2.append(lo_r + 2)
                         continue
@@ -482,23 +473,23 @@ class _SolveInduction:
                             )
                             for w_r in fit_worlds_r
                         ]
-                        M_r = torch.stack(sh_mids, dim=0)
+                        M_r = _pkg.torch.stack(sh_mids, dim=0)
                         Mc_r = M_r - M_r.mean(dim=0, keepdim=True)
                         Mc_r = Mc_r - (Mc_r @ q_res) @ q_res.T
                         G_res = (Mc_r.T @ Mc_r) / float(len(sh_mids))
 
                 Xp_res_cursor = Xp_res
                 gate_neg_res = [
-                    self.X_all[blk] if blk else torch.zeros((0, self.d))
+                    self.X_all[blk] if blk else _pkg.torch.zeros((0, self.d))
                     for blk in (neg_r10_pos2, neg_res_pos0, neg_res_pos1, neg_res_int3)
                 ]
                 up_neg_res = [
-                    self.X_all[blk] if blk else torch.zeros((0, self.d))
+                    self.X_all[blk] if blk else _pkg.torch.zeros((0, self.d))
                     for blk in (neg_r10_pos2, neg_res_pos0 + neg_res_pos1, neg_res_int3)
                 ]
                 within_res = [Xp_res] + ([self.X_all[neg_r10_pos2]] if len(neg_r10_pos2) > 1 else [])
                 k_res = self._cap_subcones_for_bank("ModePayload:Result", 0, 2)
-                res_pairs = _solve_two_factor_span_diode(
+                res_pairs = _pkg._solve_two_factor_span_diode(
                     Xp_res_cursor,
                     gate_neg_res,
                     up_neg_res,
@@ -520,8 +511,8 @@ class _SolveInduction:
                     irls_steps=9,
                 )
                 sw_res = float(res_diode.get("suppress_weight", 0.85))
-                d_raw_res = v_prom_res - sw_res * torch.stack(supp_vs_res, dim=0).mean(dim=0)
-                d_res = project_out_downstream_anti_echo(
+                d_raw_res = v_prom_res - sw_res * _pkg.torch.stack(supp_vs_res, dim=0).mean(dim=0)
+                d_res = _pkg.project_out_downstream_anti_echo(
                     d_raw_res / d_raw_res.norm().clamp_min(1e-8),
                     self.R_all[pos_res] if self.R_all is not None else None,
                     self.anti_echo_blk,
@@ -537,9 +528,9 @@ class _SolveInduction:
                     self.banks_out.setdefault("ModePayload:Result", {}).setdefault(str(self.layer), []).append({
                         "slot_lo": int(cur_lo_res),
                         "slot_hi": int(cur_lo_res + 2),
-                        "w_gate": torch.stack([wg_res, wg_res], dim=0).tolist(),
-                        "w_up": torch.stack([wu_res, wu_res], dim=0).tolist(),
-                        "w_down": torch.stack([0.5 * wd_res, 0.5 * wd_res], dim=1).tolist(),
+                        "w_gate": _pkg.torch.stack([wg_res, wg_res], dim=0).tolist(),
+                        "w_up": _pkg.torch.stack([wu_res, wu_res], dim=0).tolist(),
+                        "w_down": _pkg.torch.stack([0.5 * wd_res, 0.5 * wd_res], dim=1).tolist(),
                     })
 
             # `R4 ⊥ R10` `ModePlan:Result` `pos = 0` (`\nPlan:` -> `' Return'` vs `' Confirm'`/`' Verify'`):
@@ -594,19 +585,19 @@ class _SolveInduction:
                                 )
                                 for w_r in fit_worlds_pr
                             ]
-                            M_pr = torch.stack(sh_mids_pr, dim=0)
+                            M_pr = _pkg.torch.stack(sh_mids_pr, dim=0)
                             Mc_pr = M_pr - M_pr.mean(dim=0, keepdim=True)
                             Mc_pr = Mc_pr - (Mc_pr @ q_pr) @ q_pr.T
                             G_pr4 = (Mc_pr.T @ Mc_pr) / float(len(sh_mids_pr))
 
                     gate_neg_pr4 = [
-                        self.X_all[neg_plan_r10_pos0] if neg_plan_r10_pos0 else torch.zeros((0, self.d)),
+                        self.X_all[neg_plan_r10_pos0] if neg_plan_r10_pos0 else _pkg.torch.zeros((0, self.d)),
                         self.X_all[neg_plan_int],
                     ]
                     up_neg_pr4 = gate_neg_pr4
                     within_pr4 = [Xp_pr4_clean] + ([self.X_all[neg_plan_r10_pos0]] if len(neg_plan_r10_pos0) > 1 else [])
                     k_pr4 = self._cap_subcones_for_bank("ModePlan:Result", 1, 2)
-                    pr4_pairs = _solve_two_factor_span_diode(
+                    pr4_pairs = _pkg._solve_two_factor_span_diode(
                         Xp_pr4_cursor,
                         gate_neg_pr4,
                         up_neg_pr4,
@@ -628,8 +619,8 @@ class _SolveInduction:
                         irls_steps=9,
                     )
                     sw_pr4 = float(plan_r4_spec.get("suppress_weight", 0.88))
-                    d_raw_pr4 = v_prom_pr4 - sw_pr4 * torch.stack(supp_vs_pr4, dim=0).mean(dim=0)
-                    d_pr4 = project_out_downstream_anti_echo(
+                    d_raw_pr4 = v_prom_pr4 - sw_pr4 * _pkg.torch.stack(supp_vs_pr4, dim=0).mean(dim=0)
+                    d_pr4 = _pkg.project_out_downstream_anti_echo(
                         d_raw_pr4 / d_raw_pr4.norm().clamp_min(1e-8),
                         self.R_all[pos_plan_r4] if self.R_all is not None else None,
                         self.anti_echo_blk,
@@ -645,7 +636,7 @@ class _SolveInduction:
                         self.banks_out.setdefault("ModePlan:Result", {}).setdefault(str(self.layer), []).append({
                             "slot_lo": int(cur_lo_pr4),
                             "slot_hi": int(cur_lo_pr4 + 2),
-                            "w_gate": torch.stack([wg_pr4, wg_pr4], dim=0).tolist(),
-                            "w_up": torch.stack([wu_pr4, wu_pr4], dim=0).tolist(),
-                            "w_down": torch.stack([0.5 * wd_pr4, 0.5 * wd_pr4], dim=1).tolist(),
+                            "w_gate": _pkg.torch.stack([wg_pr4, wg_pr4], dim=0).tolist(),
+                            "w_up": _pkg.torch.stack([wu_pr4, wu_pr4], dim=0).tolist(),
+                            "w_down": _pkg.torch.stack([0.5 * wd_pr4, 0.5 * wd_pr4], dim=1).tolist(),
                         })

@@ -1,13 +1,10 @@
 """Load SQL and category eval records and pair matched siblings."""
 from __future__ import annotations
 
+from .. import branch_tree_xray as _pkg
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-import json
-
-from ..frontier_db import _infer_expected_vs_observed_modes, _is_pass_verdict
-from .lineage import MISSING_FAILURE_PROMPT_TOKENS_MSG, _MissingCapturedPromptTokensError
-from worker_common.banks import normalize_bank_key
 
 
 def _normalize_category_model_family(raw_fam: Optional[str]) -> Optional[str]:
@@ -54,7 +51,7 @@ def _resolve_epoch_cartridge_path(
         s = str(raw_cart).strip()
         if s.lower() in ("none", "stock"):
             return None
-        cand = Path(s)
+        cand = _pkg.Path(s)
         if cand.is_file():
             return str(cand)
         if not cand.is_absolute() and (ep_dir / cand).is_file():
@@ -127,7 +124,7 @@ def _extract_category_arm_fields(
             arm_d.get("stop_reason") if isinstance(arm_d, dict) else None,
             row.get("stop_reason") if is_failed_side else None,
         ):
-            tid_sr = _extract_stop_token_from_reason(sr)
+            tid_sr = _pkg._extract_stop_token_from_reason(sr)
             if tid_sr is not None:
                 return tid_sr
         return None
@@ -157,7 +154,7 @@ def _extract_category_arm_fields(
                 continue
             if isinstance(b_cand, str) and not b_cand.strip():
                 continue
-            return normalize_bank_key(b_cand)
+            return _pkg.normalize_bank_key(b_cand)
         return None
 
     p_txt = (
@@ -272,12 +269,12 @@ def _infer_category_targets_and_cursor(
 def _infer_category_targets(
     row: Dict[str, Any], fail_arm: Dict[str, Any], pass_arm: Optional[Dict[str, Any]]
 ) -> Tuple[str, str]:
-    pos_t, neg_t, _ = _infer_category_targets_and_cursor(row, fail_arm, pass_arm)
+    pos_t, neg_t, _ = _pkg._infer_category_targets_and_cursor(row, fail_arm, pass_arm)
     return pos_t, neg_t
 
 
 def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool = True) -> Dict[str, Any]:
-    p = Path(path)
+    p = _pkg.Path(path)
     epoch_dir: Optional[Path] = None
     if p.is_dir():
         if (p / "failures.jsonl").is_file():
@@ -297,34 +294,34 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
     raw_text = p.read_text(encoding="utf-8")
     if not p.name.endswith(".jsonl"):
         try:
-            parsed = json.loads(raw_text)
+            parsed = _pkg.json.loads(raw_text)
             if isinstance(parsed, dict) and "episodes" in parsed:
                 if fail_closed_capture:
                     for ep_chk in parsed.get("episodes", []):
                         for n_chk in ep_chk.get("nodes", []):
-                            if n_chk.get("node_kind") == "category_arm" and not _is_pass_verdict(n_chk.get("verdict")):
+                            if n_chk.get("node_kind") == "category_arm" and not _pkg._is_pass_verdict(n_chk.get("verdict")):
                                 ptids_chk = n_chk.get("prompt_token_ids")
                                 if not isinstance(ptids_chk, list) or len(ptids_chk) == 0:
-                                    raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+                                    raise _pkg._MissingCapturedPromptTokensError(_pkg.MISSING_FAILURE_PROMPT_TOKENS_MSG)
                 return parsed
-        except json.JSONDecodeError:
+        except _pkg.json.JSONDecodeError:
             pass
 
     ep_dir = epoch_dir or p.parent
     ep_manifest: Dict[str, Any] = {}
     if (ep_dir / "epoch_manifest.json").is_file():
-        ep_manifest = json.loads((ep_dir / "epoch_manifest.json").read_text(encoding="utf-8"))
+        ep_manifest = _pkg.json.loads((ep_dir / "epoch_manifest.json").read_text(encoding="utf-8"))
     snap_cart = str(ep_dir / "cartridge_snapshot.json") if (ep_dir / "cartridge_snapshot.json").is_file() else None
-    default_cart = _resolve_epoch_cartridge_path(ep_manifest.get("cartridge_path"), ep_dir, snap_cart)
-    model_id = _normalize_category_model_family(ep_manifest.get("model_compatibility_family"))
+    default_cart = _pkg._resolve_epoch_cartridge_path(ep_manifest.get("cartridge_path"), ep_dir, snap_cart)
+    model_id = _pkg._normalize_category_model_family(ep_manifest.get("model_compatibility_family"))
     episodes: List[Dict[str, Any]] = []
 
     for line_idx, line in enumerate(raw_text.splitlines()):
         if not line.strip():
             continue
-        row = json.loads(line)
+        row = _pkg.json.loads(line)
         if not model_id and row.get("model_id"):
-            model_id = _normalize_category_model_family(row.get("model_id"))
+            model_id = _pkg._normalize_category_model_family(row.get("model_id"))
         pair_idx = int(row.get("pair_idx", row.get("episode_index", line_idx)))
         ep_idx_num = int(row.get("epoch_index", ep_manifest.get("epoch_index", 0)))
         dom = str(row.get("domain", "category"))
@@ -334,9 +331,9 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
             or any(k in row for k in ("left", "right", "left_prompt_token_ids", "right_prompt_token_ids", "left_prompt", "right_prompt"))
             or (isinstance(row.get("verdict"), dict) and ("left" in row["verdict"] or "right" in row["verdict"]))
         )
-        left_a = _extract_category_arm_fields(row, "left", single_arm=not has_twin, ep_manifest=ep_manifest)
+        left_a = _pkg._extract_category_arm_fields(row, "left", single_arm=not has_twin, ep_manifest=ep_manifest)
         right_a = (
-            _extract_category_arm_fields(row, "right", single_arm=False, ep_manifest=ep_manifest)
+            _pkg._extract_category_arm_fields(row, "right", single_arm=False, ep_manifest=ep_manifest)
             if has_twin
             else None
         )
@@ -348,20 +345,20 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
             or bool(right_a and right_a["prompt_token_ids"])
         )
         if fail_closed_capture and not has_any_captured_prompt:
-            raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+            raise _pkg._MissingCapturedPromptTokensError(_pkg.MISSING_FAILURE_PROMPT_TOKENS_MSG)
 
         if outcome == "left_only_correct" and right_a is not None:
-            pos_t, neg_t, k_div = _infer_category_targets_and_cursor(row, right_a, left_a)
+            pos_t, neg_t, k_div = _pkg._infer_category_targets_and_cursor(row, right_a, left_a)
             if fail_closed_capture and not right_a["prompt_token_ids"]:
-                raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+                raise _pkg._MissingCapturedPromptTokensError(_pkg.MISSING_FAILURE_PROMPT_TOKENS_MSG)
             arm_specs = []
             if left_a["prompt_token_ids"]:
                 arm_specs.append((0, left_a, True, pos_t, neg_t, k_div))
             arm_specs.append((1, right_a, False, pos_t, neg_t, k_div))
         elif outcome == "right_only_correct" and right_a is not None:
-            pos_t, neg_t, k_div = _infer_category_targets_and_cursor(row, left_a, right_a)
+            pos_t, neg_t, k_div = _pkg._infer_category_targets_and_cursor(row, left_a, right_a)
             if fail_closed_capture and not left_a["prompt_token_ids"]:
-                raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+                raise _pkg._MissingCapturedPromptTokensError(_pkg.MISSING_FAILURE_PROMPT_TOKENS_MSG)
             arm_specs = [(0, left_a, False, pos_t, neg_t, k_div)]
             if right_a["prompt_token_ids"]:
                 arm_specs.append((1, right_a, True, pos_t, neg_t, k_div))
@@ -373,11 +370,11 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
             primary_fail = right_a if use_right_fail and right_a is not None else left_a
             other_arm = left_a if use_right_fail else right_a
             if fail_closed_capture and not primary_fail["prompt_token_ids"]:
-                raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
-            pos_t, neg_t, k_div = _infer_category_targets_and_cursor(row, primary_fail, other_arm)
+                raise _pkg._MissingCapturedPromptTokensError(_pkg.MISSING_FAILURE_PROMPT_TOKENS_MSG)
+            pos_t, neg_t, k_div = _pkg._infer_category_targets_and_cursor(row, primary_fail, other_arm)
             arm_specs = [(1 if use_right_fail else 0, primary_fail, False, pos_t, neg_t, k_div)]
 
-        row_cart = _resolve_epoch_cartridge_path(row.get("cartridge_path") or ep_manifest.get("cartridge_path"), ep_dir, snap_cart)
+        row_cart = _pkg._resolve_epoch_cartridge_path(row.get("cartridge_path") or ep_manifest.get("cartridge_path"), ep_dir, snap_cart)
         nodes = [
             {
                 "node_kind": "category_arm",
@@ -396,7 +393,7 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
                 "decision_cursor_pos": (len(a_rec["prompt_token_ids"]) - 1 + kd) if a_rec["prompt_token_ids"] else None,
                 "active_bank": a_rec["active_bank"],
                 "requested_bank": a_rec["active_bank"] or "Base",
-                "cartridge_path": _resolve_epoch_cartridge_path(a_rec.get("cartridge_path"), ep_dir, row_cart),
+                "cartridge_path": _pkg._resolve_epoch_cartridge_path(a_rec.get("cartridge_path"), ep_dir, row_cart),
                 "category_pos_target": pt,
                 "category_neg_target": nt,
             }
@@ -416,7 +413,7 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
         "failures_jsonl_path": str(p),
         "model_id": model_id or "Qwen/Qwen3-0.6B",
         "cartridge_path": default_cart,
-        "active_bank": normalize_bank_key(ep_manifest["active_bank"]) if ep_manifest.get("active_bank") else None,
+        "active_bank": _pkg.normalize_bank_key(ep_manifest["active_bank"]) if ep_manifest.get("active_bank") else None,
         "episodes": episodes,
         "retained_failures": [],
     }
@@ -424,7 +421,7 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
 
 def load_xray_eval_source(path: str | Path) -> Dict[str, Any]:
     """Load SQL `eval_*.json` OR Category `<epoch_dir>/failures.jsonl` / `<run_dir>[/current]/failures.jsonl`."""
-    return _load_xray_eval_source_impl(path, fail_closed_capture=True)
+    return _pkg._load_xray_eval_source_impl(path, fail_closed_capture=True)
 
 
 def discover_differential_branch_pairs(
@@ -446,17 +443,17 @@ def discover_differential_branch_pairs(
         for n in ep.get("nodes", []):
             by_parent.setdefault(n.get("parent_node_id"), []).append(n)
 
-        ep_passed = [n for n in ep.get("nodes", []) if _is_pass_verdict(n.get("verdict"))]
+        ep_passed = [n for n in ep.get("nodes", []) if _pkg._is_pass_verdict(n.get("verdict"))]
         nodes_map = {int(n["node_id"]): n for n in ep.get("nodes", [])}
 
         for pid, children in by_parent.items():
-            passed_c = [c for c in children if _is_pass_verdict(c.get("verdict"))]
-            failed_c = [c for c in children if not _is_pass_verdict(c.get("verdict"))]
+            passed_c = [c for c in children if _pkg._is_pass_verdict(c.get("verdict"))]
+            failed_c = [c for c in children if not _pkg._is_pass_verdict(c.get("verdict"))]
             if not failed_c:
                 continue
             fallback_pc = (
                 nodes_map[pid]
-                if (pid is not None and pid in nodes_map and _is_pass_verdict(nodes_map[pid].get("verdict")))
+                if (pid is not None and pid in nodes_map and _pkg._is_pass_verdict(nodes_map[pid].get("verdict")))
                 else (ep_passed[0] if ep_passed else None)
             )
             is_cat_group = any(c.get("node_kind") == "category_arm" for c in failed_c)
@@ -471,7 +468,7 @@ def discover_differential_branch_pairs(
                     fork_t: Optional[int] = 0
                 else:
                     assert pc is not None
-                    pos_m, neg_m, fork_t = _infer_expected_vs_observed_modes(fc, pkt)
+                    pos_m, neg_m, fork_t = _pkg._infer_expected_vs_observed_modes(fc, pkt)
                 pair_kind = (
                     "category_twin_sibling"
                     if (fc.get("node_kind") == "category_arm" and pc is not None)
@@ -529,9 +526,9 @@ def _load_cartridge_manifest_fail_closed(cart_path: Optional[str]) -> Optional[D
     norm = str(cart_path).strip()
     if not norm or norm.lower() in ("none", "stock"):
         return None
-    p = Path(norm)
+    p = _pkg.Path(norm)
     if not p.is_file():
         raise FileNotFoundError(
             f"Cartridge manifest does not exist (refusing to run Base W_0 under a Cartridge label): {norm}"
         )
-    return json.loads(p.read_text(encoding="utf-8"))
+    return _pkg.json.loads(p.read_text(encoding="utf-8"))

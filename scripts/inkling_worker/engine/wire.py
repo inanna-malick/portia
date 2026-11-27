@@ -1,15 +1,16 @@
 """Exo token envelopes, parsed branch specifications and per-slot state."""
 from __future__ import annotations
 
+from .. import engine as _pkg
+
 from dataclasses import dataclass
 from typing import Any
 import dataclasses
-import os
 
 from ..batching.slot_leases import SlotPhase
 from ..kv_snapshots import TurnBoundarySnapshotStore
 from ..sidecar_banks import VisitStepSidecarBank
-from worker_common.banks import BASE_BANK, LoopSiteKey, parse_canonical_site_key
+from worker_common.banks import LoopSiteKey
 from worker_common.grammar import PlainVocabCodec
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
@@ -147,7 +148,7 @@ _END_MESSAGE_STR: str = "<|end_message|>"
 def _resolve_use_compile(use_compile: bool | None, device: Any) -> bool:
     if use_compile is not None:
         return bool(use_compile)
-    env_raw = os.environ.get("PORTIA_TORCH_COMPILE", "").strip().lower()
+    env_raw = _pkg.os.environ.get("PORTIA_TORCH_COMPILE", "").strip().lower()
     if env_raw in ("1", "true", "yes", "on"):
         return True
     if env_raw in ("0", "false", "no", "off"):
@@ -163,7 +164,7 @@ def tokenize_tml_v0_wire_text(text: str, plain_codec: PlainVocabCodec) -> list[i
 
     starts_framed = any(
         text.startswith(tag)
-        for group in (_TML_ROLE_OPENERS, _TML_BOUNDARY_CONTINUATION_OPENERS, _TML_BOUNDARY_SEALS)
+        for group in (_pkg._TML_ROLE_OPENERS, _pkg._TML_BOUNDARY_CONTINUATION_OPENERS, _pkg._TML_BOUNDARY_SEALS)
         for tag, _ in group
     )
     if not starts_framed:
@@ -176,14 +177,14 @@ def tokenize_tml_v0_wire_text(text: str, plain_codec: PlainVocabCodec) -> list[i
     def _parse_body_and_rest(body_start: int) -> tuple[list[int], list[int]] | None:
         search_from = body_start
         while True:
-            end_idx = text.find(_END_MESSAGE_STR, search_from)
+            end_idx = text.find(_pkg._END_MESSAGE_STR, search_from)
             if end_idx < 0:
                 return None
-            after_end = end_idx + len(_END_MESSAGE_STR)
+            after_end = end_idx + len(_pkg._END_MESSAGE_STR)
             rest_tokens = _parse_from(after_end)
             if rest_tokens is not None:
                 body_ids = plain_codec.encode_plain(text[body_start:end_idx])
-                return body_ids, [TOK_END_MESSAGE, *rest_tokens]
+                return body_ids, [_pkg.TOK_END_MESSAGE, *rest_tokens]
             search_from = end_idx + 1
 
     def _parse_from(pos: int) -> list[int] | None:
@@ -192,7 +193,7 @@ def tokenize_tml_v0_wire_text(text: str, plain_codec: PlainVocabCodec) -> list[i
         if pos in failed_offsets:
             return None
 
-        for seal_str, seal_tok in _TML_BOUNDARY_SEALS:
+        for seal_str, seal_tok in _pkg._TML_BOUNDARY_SEALS:
             if text.startswith(seal_str, pos):
                 rest = _parse_from(pos + len(seal_str))
                 if rest is not None:
@@ -200,7 +201,7 @@ def tokenize_tml_v0_wire_text(text: str, plain_codec: PlainVocabCodec) -> list[i
                     memo_offsets[pos] = out
                     return out
 
-        for role_str, role_tok in _TML_ROLE_OPENERS:
+        for role_str, role_tok in _pkg._TML_ROLE_OPENERS:
             if text.startswith(role_str, pos):
                 after_role = pos + len(role_str)
                 if after_role == n:
@@ -208,7 +209,7 @@ def tokenize_tml_v0_wire_text(text: str, plain_codec: PlainVocabCodec) -> list[i
                     memo_offsets[pos] = out
                     return out
                 best: tuple[int, str, int] | None = None
-                for c_str, c_tok in _TML_ROLE_CONTENT_OPENERS:
+                for c_str, c_tok in _pkg._TML_ROLE_CONTENT_OPENERS:
                     idx = text.find(c_str, after_role)
                     if idx >= 0 and (best is None or idx < best[0] or (idx == best[0] and len(c_str) > len(best[1]))):
                         best = (idx, c_str, c_tok)
@@ -231,7 +232,7 @@ def tokenize_tml_v0_wire_text(text: str, plain_codec: PlainVocabCodec) -> list[i
                 memo_offsets[pos] = out
                 return out
 
-        for cont_str, cont_tok in _TML_BOUNDARY_CONTINUATION_OPENERS:
+        for cont_str, cont_tok in _pkg._TML_BOUNDARY_CONTINUATION_OPENERS:
             if text.startswith(cont_str, pos):
                 body_start = pos + len(cont_str)
                 if body_start == n:
@@ -282,7 +283,7 @@ class _InklingKvSlotState:
     last_logits: Any = None
     session_token_ids: list[int] = dataclasses.field(default_factory=list)
     session_token_banks: list[str] = dataclasses.field(default_factory=list)
-    role_bank: str = BASE_BANK
+    role_bank: str = dataclasses.field(default_factory=lambda: _pkg.BASE_BANK)
     visit41_turn_history: list[Any] = dataclasses.field(default_factory=list)
     last_step_token_ids: list[int] = dataclasses.field(default_factory=list)
     last_captured_sites: dict[str, dict[str, list[float]]] = dataclasses.field(default_factory=dict)
@@ -315,32 +316,32 @@ class _InklingKvSlotState:
         self.compiled_overlay_sha = None
 
     def mark_poisoned(self, reason: str) -> None:
-        if self.phase != SlotPhase.POISONED or not self.poison_reason:
+        if self.phase != _pkg.SlotPhase.POISONED or not self.poison_reason:
             self.poison_reason = (
                 str(reason).strip()
                 if str(reason).strip()
                 else "failed or cancelled operation"
             )
-        self.phase = SlotPhase.POISONED
+        self.phase = _pkg.SlotPhase.POISONED
         self.reset_corrupted_cache()
 
 
 def _parse_site_coord_item(raw: Any) -> LoopSiteKey:
-    if isinstance(raw, LoopSiteKey):
+    if isinstance(raw, _pkg.LoopSiteKey):
         return raw
     if isinstance(raw, str):
-        return parse_canonical_site_key(raw)
+        return _pkg.parse_canonical_site_key(raw)
     if isinstance(raw, int) and not isinstance(raw, bool):
-        return LoopSiteKey(layer=raw, visit=0)
+        return _pkg.LoopSiteKey(layer=raw, visit=0)
     if isinstance(raw, dict):
-        return LoopSiteKey(layer=int(raw["layer"]), visit=int(raw.get("visit", 0)))
+        return _pkg.LoopSiteKey(layer=int(raw["layer"]), visit=int(raw.get("visit", 0)))
     raise ValueError(f"Unsupported capture_sites coordinate item: {raw!r}")
 
 
 def _resolve_allow_unpatched_exo_isa(explicit: bool | None) -> bool:
     if explicit is not None:
         return bool(explicit)
-    raw = os.environ.get("PORTIA_ALLOW_UNPATCHED_EXO_ISA", "").strip().lower()
+    raw = _pkg.os.environ.get("PORTIA_ALLOW_UNPATCHED_EXO_ISA", "").strip().lower()
     return raw in ("1", "true", "yes")
 
 
@@ -348,14 +349,14 @@ def _tokenizer_has_unpatched_exo_isa(tokenizer: Any) -> bool:
     tok_str: str | None = None
     if hasattr(tokenizer, "convert_ids_to_tokens"):
         try:
-            raw_tok = tokenizer.convert_ids_to_tokens(TOK_INVOKE_READ)
+            raw_tok = tokenizer.convert_ids_to_tokens(_pkg.TOK_INVOKE_READ)
             if isinstance(raw_tok, str):
                 tok_str = raw_tok
         except Exception:
             tok_str = None
     if tok_str is None and hasattr(tokenizer, "decode"):
         try:
-            tok_str = str(tokenizer.decode([TOK_INVOKE_READ], skip_special_tokens=False))
+            tok_str = str(tokenizer.decode([_pkg.TOK_INVOKE_READ], skip_special_tokens=False))
         except Exception:
             tok_str = None
     return tok_str == "<|unused_200050|>"

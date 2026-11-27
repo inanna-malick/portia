@@ -45,6 +45,8 @@
 
 ## Trunk-Grafting Guidance & Invariants
 
+- **Package-level overrides:** In the seven split worker and analysis packages, leaf functions look up shared hooks and tunables through the owning package (`_pkg.name`) at call time. The legacy `portia_mech_interp_workbench` import shares the `mech_interp.workbench` namespace so either name can override CLI dispatch.
+
 - **Downward Dependency DAG:** `worker_common/` sits strictly below `qwen_worker/`, `inkling_worker/`, and `inkling_lab/` (`0` upward imports from `qwen_worker/`, `inkling_worker/`, or `inkling_lab/` into `worker_common/`, and `0` cross-imports between `qwen_worker/` and `inkling_worker/`).
 - **Immutable Base Vocab & Per-Slot Overlays (`inkling_worker/sidecar_banks.py`, `inkling_worker/engine/`):** Base `embed_tokens.weight` and `lm_head.weight` remain immutable in HBM (`max|W - W_0| == 0.0`); `vocab_patches` execute dynamically per slot so `Stock`, `Sham`, and `Patch` branches run concurrently without invalidating warm KV slots.
 - **Worker Capture & Option-C Wire Contracts (`qwen_worker/protocol.py`, `inkling_worker/engine/`, `inkling_worker/batching/step_batcher/` <-> `crates/portia-runtime/src/stdio_client/protocol.rs` & `crates/portia-core/src/relay/protocol/inkling_exo_isa.rs`):** Keep `ExoIsaTurnRequestSpec` / `ExoIsaTurnOutput`, `ExoDeflatedSiblingsRequest` / `ExoDeflatedSiblingsReply`, `SpliceKvSlot`, `PageInactiveSlots`, `probe_patchscopes_passes`, and `capture_visit48_sidecar` synchronized across Python and Rust.

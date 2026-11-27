@@ -1,30 +1,14 @@
 """DeltaNet erasure and BPE payload-divergence plates."""
 from __future__ import annotations
 
+from .. import branch_tree_xray as _pkg
+
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
-import matplotlib.pyplot as plt
-import numpy as np
-import seaborn as sns
 import torch
 
-from ..frontier_db import MODE_CANONICAL, _extract_turn_mode_and_payload
-from ..model_hooks import CartridgeBankMounter, _get_layers
-from .lineage import (
-    BranchWireSpan,
-    MODE_ROUTE_TAGS,
-    PURE_FULL_GQA_ANNOTATION,
-    TURN_OPEN_PREFILL,
-    has_gated_deltanet_layers,
-    reconstruct_node_lineage_spans,
-)
-from .receptor_plates import _truncate_wire_text_by_tokens
-from .span_forward import (
-    _IncrementalSpanScheduledModelProxy,
-    _compute_branch_forward_and_span_atp,
-    _resolve_token_spans,
-)
+from .lineage import BranchWireSpan
 
 
 def render_sibling_deltanet_erasure_card(
@@ -49,28 +33,28 @@ def render_sibling_deltanet_erasure_card(
       `Householder Key-Erasure` vs `Fresh Write`) + `Penult/Final Full-GQA` handoff with incremental
       per-span `CartridgeBankMounter` switching (`use_cache=True` up to cursor)!
     """
-    layers = _get_layers(model)
+    layers = _pkg._get_layers(model)
     tgt_l = max(0, len(layers) - 2)
     has_pass_sibling = pass_wire_text is not None and pair_meta.get("pass_node_id") is not None
-    fail_tok_spans = _resolve_token_spans(
+    fail_tok_spans = _pkg._resolve_token_spans(
         tokenizer, fail_wire_text, fail_spans, max_tokens=1280, cursor_bank=active_bank
     )
-    if not has_gated_deltanet_layers(model):
-        f_spans_obj = [BranchWireSpan(b, b, "", r, tuple(ids)) for b, r, ids in fail_tok_spans]
+    if not _pkg.has_gated_deltanet_layers(model):
+        f_spans_obj = [_pkg.BranchWireSpan(b, b, "", r, tuple(ids)) for b, r, ids in fail_tok_spans]
         if has_pass_sibling and pass_wire_text is not None:
-            p_tok_s = _resolve_token_spans(tokenizer, pass_wire_text, pass_spans, max_tokens=1280, cursor_bank=active_bank)
-            p_spans_obj = [BranchWireSpan(b, b, "", r, tuple(ids)) for b, r, ids in p_tok_s]
-            pass_res = _compute_branch_forward_and_span_atp(model, tokenizer, p_spans_obj, pos_tok_id, neg_tok_id, manifest)
+            p_tok_s = _pkg._resolve_token_spans(tokenizer, pass_wire_text, pass_spans, max_tokens=1280, cursor_bank=active_bank)
+            p_spans_obj = [_pkg.BranchWireSpan(b, b, "", r, tuple(ids)) for b, r, ids in p_tok_s]
+            pass_res = _pkg._compute_branch_forward_and_span_atp(model, tokenizer, p_spans_obj, pos_tok_id, neg_tok_id, manifest)
         else:
-            pass_res = _compute_branch_forward_and_span_atp(model, tokenizer, f_spans_obj, pos_tok_id, neg_tok_id, None)
-        fail_res = _compute_branch_forward_and_span_atp(model, tokenizer, f_spans_obj, pos_tok_id, neg_tok_id, manifest)
+            pass_res = _pkg._compute_branch_forward_and_span_atp(model, tokenizer, f_spans_obj, pos_tok_id, neg_tok_id, None)
+        fail_res = _pkg._compute_branch_forward_and_span_atp(model, tokenizer, f_spans_obj, pos_tok_id, neg_tok_id, manifest)
 
-        fig, (ax_note, ax_gqa) = plt.subplots(1, 2, figsize=(15.5, 5.8), dpi=150, constrained_layout=True)
+        fig, (ax_note, ax_gqa) = _pkg.plt.subplots(1, 2, figsize=(15.5, 5.8), dpi=150, constrained_layout=True)
         ax_note.axis("off")
         ax_note.text(
             0.5,
             0.5,
-            f"{PURE_FULL_GQA_ANNOTATION}\n\n"
+            f"{_pkg.PURE_FULL_GQA_ANNOTATION}\n\n"
             f"Model: {model_id} ({len(layers)} Full-GQA layers)\n"
             "DeltaNet-only 3-term recurrent & Householder erasure panels skipped.\n"
             f"Pass/Base margin={pass_res['final_layer_margin']:+.2f} | Fail margin={fail_res['final_layer_margin']:+.2f}",
@@ -80,29 +64,29 @@ def render_sibling_deltanet_erasure_card(
             fontweight="bold",
             bbox={"boxstyle": "round,pad=0.8", "facecolor": "#f0f4f8", "edgecolor": "#2b83ba"},
         )
-        lx = np.arange(len(fail_res["attn_dla"]))
+        lx = _pkg.np.arange(len(fail_res["attn_dla"]))
         ax_gqa.bar(lx - 0.18, fail_res["attn_dla"], 0.35, label="Full-GQA Attn DLA", color="#2b83ba")
         ax_gqa.bar(lx + 0.18, fail_res["mlp_dla"], 0.35, label="SwiGLU MLP (+ΔW) DLA", color="#d7191c")
         ax_gqa.axhline(0.0, color="#222222", linewidth=0.9)
         ax_gqa.set_xticks(lx[::2])
         ax_gqa.set_xticklabels([f"L{l:02d}" for l in lx[::2]], fontsize=7.5)
         ax_gqa.set_ylabel(f"DLA ({pair_meta['pos_mode']} - {pair_meta['neg_mode']})")
-        ax_gqa.set_title(f"{PURE_FULL_GQA_ANNOTATION} — Sublayer DLA", fontsize=9.5, fontweight="bold")
+        ax_gqa.set_title(f"{_pkg.PURE_FULL_GQA_ANNOTATION} — Sublayer DLA", fontsize=9.5, fontweight="bold")
         ax_gqa.legend(loc="upper left", fontsize=8.0)
         ax_gqa.grid(axis="y", alpha=0.25)
         fig.suptitle(
-            f"Lens 4: {PURE_FULL_GQA_ANNOTATION} | {pair_meta['tree_id']} n={pair_meta['fail_node_id']}",
+            f"Lens 4: {_pkg.PURE_FULL_GQA_ANNOTATION} | {pair_meta['tree_id']} n={pair_meta['fail_node_id']}",
             fontsize=11.0,
             fontweight="bold",
         )
         out_png.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(out_png, dpi=150)
-        plt.close(fig)
+        _pkg.plt.close(fig)
         return {
             "figure": str(out_png),
             "skipped_deltanet_panels": True,
             "architecture_topology": "pure_gqa",
-            "architecture_annotation": PURE_FULL_GQA_ANNOTATION,
+            "architecture_annotation": _pkg.PURE_FULL_GQA_ANNOTATION,
             "deltanet_layer_count": 0,
             "full_gqa_layer_count": len(layers),
             "pass_logit_margin": float(pass_res["final_layer_margin"]),
@@ -112,25 +96,25 @@ def render_sibling_deltanet_erasure_card(
 
     from ..scopes.deltanet_state_scope import DeltaNetStateScope, render_deltanet_householder_erasure_vs_gqa_card
     fail_ids_trunc = [tid for _, _, s_ids in fail_tok_spans for tid in s_ids]
-    fail_txt = tokenizer.decode(fail_ids_trunc) if fail_ids_trunc else _truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1280)
+    fail_txt = tokenizer.decode(fail_ids_trunc) if fail_ids_trunc else _pkg._truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1280)
     if has_pass_sibling and pass_wire_text is not None:
-        pass_tok_spans = _resolve_token_spans(
+        pass_tok_spans = _pkg._resolve_token_spans(
             tokenizer, pass_wire_text, pass_spans, max_tokens=1280, cursor_bank=active_bank
         )
         pass_ids_trunc = [tid for _, _, s_ids in pass_tok_spans for tid in s_ids]
-        pass_txt = tokenizer.decode(pass_ids_trunc) if pass_ids_trunc else _truncate_wire_text_by_tokens(tokenizer, pass_wire_text, max_tokens=1280)
+        pass_txt = tokenizer.decode(pass_ids_trunc) if pass_ids_trunc else _pkg._truncate_wire_text_by_tokens(tokenizer, pass_wire_text, max_tokens=1280)
     else:
         pass_tok_spans = fail_tok_spans
         pass_txt = fail_txt
 
-    with torch.no_grad(), CartridgeBankMounter(model, manifest) as mounter:
+    with _pkg.torch.no_grad(), _pkg.CartridgeBankMounter(model, manifest) as mounter:
         if has_pass_sibling:
-            proxy_pass = _IncrementalSpanScheduledModelProxy(model, mounter, manifest, pass_tok_spans)
+            proxy_pass = _pkg._IncrementalSpanScheduledModelProxy(model, mounter, manifest, pass_tok_spans)
             scope_pass = DeltaNetStateScope(model=proxy_pass, tokenizer=tokenizer, model_name=model_id)
         else:
             if manifest is not None:
                 mounter.mount_stock_w0()
-            proxy_pass = _IncrementalSpanScheduledModelProxy(model, mounter, None, pass_tok_spans)
+            proxy_pass = _pkg._IncrementalSpanScheduledModelProxy(model, mounter, None, pass_tok_spans)
             scope_pass = DeltaNetStateScope(model=proxy_pass, tokenizer=tokenizer, model_name=model_id)
         pass_ana = scope_pass.analyze_trajectory(
             pass_txt,
@@ -139,7 +123,7 @@ def render_sibling_deltanet_erasure_card(
             target_layer=tgt_l,
             skip_coat_hooks=True,
         )
-        proxy_fail = _IncrementalSpanScheduledModelProxy(model, mounter, manifest, fail_tok_spans)
+        proxy_fail = _pkg._IncrementalSpanScheduledModelProxy(model, mounter, manifest, fail_tok_spans)
         scope_fail = DeltaNetStateScope(model=proxy_fail, tokenizer=tokenizer, model_name=model_id)
         fail_ana = scope_fail.analyze_trajectory(
             fail_txt,
@@ -242,10 +226,10 @@ def reconstruct_payload_bpe_divergence_spans(
         if ref_writes:
             cand_ref_w = ref_writes[-1]
             for idx_t in range(len(turns) - 1, -1, -1):
-                m_c, pay = _extract_turn_mode_and_payload(turns[idx_t]["action"])
+                m_c, pay = _pkg._extract_turn_mode_and_payload(turns[idx_t]["action"])
                 if m_c == "Write" and pay.strip():
                     obs_w = pay.strip()
-                    if _align_ref_to_observed_whitespace(obs_w, cand_ref_w) != obs_w:
+                    if _pkg._align_ref_to_observed_whitespace(obs_w, cand_ref_w) != obs_w:
                         chosen_turn_idx = idx_t
                         canon_mode = "Write"
                         plan_txt = turns[idx_t].get("plan", "")
@@ -261,7 +245,7 @@ def reconstruct_payload_bpe_divergence_spans(
             ref_payload = ref_reads[0] if (ref_writes and ref_reads) else str(ref_sql_list[-1]).strip()
             want_write = ref_payload.upper().lstrip().startswith(("INSERT", "UPDATE", "DELETE"))
             for idx_t in range(len(turns) - 1, -1, -1):
-                m_c, pay = _extract_turn_mode_and_payload(turns[idx_t]["action"])
+                m_c, pay = _pkg._extract_turn_mode_and_payload(turns[idx_t]["action"])
                 if (want_write and m_c == "Write") or (not want_write and m_c == "Read"):
                     chosen_turn_idx = idx_t
                     canon_mode = m_c
@@ -270,7 +254,7 @@ def reconstruct_payload_bpe_divergence_spans(
                     break
         if chosen_turn_idx is None and failure_pkt and failure_pkt.get("abort_diagnostic"):
             ab = failure_pkt["abort_diagnostic"]
-            in_m = MODE_CANONICAL.get(str(ab.get("in_flight_mode", "Read")).lower(), "Read")
+            in_m = _pkg.MODE_CANONICAL.get(str(ab.get("in_flight_mode", "Read")).lower(), "Read")
             if in_m in ("Read", "Write") and ab.get("partial_payload"):
                 chosen_turn_idx = len(turns)
                 canon_mode = in_m
@@ -278,7 +262,7 @@ def reconstruct_payload_bpe_divergence_spans(
                 obs_payload = str(ab.get("partial_payload", "")).strip()
 
     if chosen_turn_idx is None and turns:
-        last_m, last_pay = _extract_turn_mode_and_payload(turns[-1]["action"])
+        last_m, last_pay = _pkg._extract_turn_mode_and_payload(turns[-1]["action"])
         if last_m == "Abstain":
             chosen_turn_idx = len(turns) - 1
             canon_mode = "Abstain"
@@ -290,7 +274,7 @@ def reconstruct_payload_bpe_divergence_spans(
         return None
 
     aligned_ref_payload = (
-        _align_ref_to_observed_whitespace(obs_payload, ref_payload)
+        _pkg._align_ref_to_observed_whitespace(obs_payload, ref_payload)
         if canon_mode in ("Read", "Write", "Probe")
         else ref_payload
     )
@@ -309,16 +293,16 @@ def reconstruct_payload_bpe_divergence_spans(
     neg_tid = int(obs_ids[lcp_len])
     lcp_text = tokenizer.decode(obs_ids[:lcp_len]) if lcp_len > 0 else ""
 
-    base_rec = reconstruct_node_lineage_spans(episode, node_id, stop_before_turn=chosen_turn_idx)
+    base_rec = _pkg.reconstruct_node_lineage_spans(episode, node_id, stop_before_turn=chosen_turn_idx)
     spans = list(base_rec["spans"][:-1])  # replace `[MODE:` fork cursor with full Orient + Plan + Payload LCP!
-    open_tag, _ = MODE_ROUTE_TAGS[canon_mode]
+    open_tag, _ = _pkg.MODE_ROUTE_TAGS[canon_mode]
     clean_plan = plan_txt.rstrip("\r\n")
     plan_sep = "" if not clean_plan else " "
     spans.extend(
         [
-            BranchWireSpan("OrientTrunk", "OrientTrunk", f"{TURN_OPEN_PREFILL} {canon_mode.upper()}]", "div_orient"),
-            BranchWireSpan(f"ModePlan:{canon_mode}", f"ModePlan:{canon_mode}", f"\nPlan:{plan_sep}{clean_plan}\n", "div_plan"),
-            BranchWireSpan(
+            _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f"{_pkg.TURN_OPEN_PREFILL} {canon_mode.upper()}]", "div_orient"),
+            _pkg.BranchWireSpan(f"ModePlan:{canon_mode}", f"ModePlan:{canon_mode}", f"\nPlan:{plan_sep}{clean_plan}\n", "div_plan"),
+            _pkg.BranchWireSpan(
                 f"ModePayload:{canon_mode}",
                 f"ModePayload:{canon_mode}",
                 f"</think>\n{open_tag}\n{lcp_text}",
@@ -354,22 +338,22 @@ def render_payload_bpe_divergence_card(
     neg_tid = div_spec["neg_tok_id"]
     pos_lbl = div_spec["pos_tok_str"]
     neg_lbl = div_spec["neg_tok_str"]
-    base_res = _compute_branch_forward_and_span_atp(model, tokenizer, div_spec["spans"], pos_tid, neg_tid, None)
-    cart_res = _compute_branch_forward_and_span_atp(model, tokenizer, div_spec["spans"], pos_tid, neg_tid, manifest)
+    base_res = _pkg._compute_branch_forward_and_span_atp(model, tokenizer, div_spec["spans"], pos_tid, neg_tid, None)
+    cart_res = _pkg._compute_branch_forward_and_span_atp(model, tokenizer, div_spec["spans"], pos_tid, neg_tid, manifest)
 
-    fig = plt.figure(figsize=(18.5, 11.5), dpi=155, constrained_layout=True)
+    fig = _pkg.plt.figure(figsize=(18.5, 11.5), dpi=155, constrained_layout=True)
     gs = fig.add_gridspec(2, 2, height_ratios=[1.85, 1.0])
 
     for col_i, (lbl, g) in enumerate((("Base W_0 at BPE Divergence", base_res), ("Mounted Cartridge at BPE Divergence", cart_res))):
         ax_hm = fig.add_subplot(gs[0, col_i])
-        sns.heatmap(
+        _pkg.sns.heatmap(
             g["diff_grid"],
             ax=ax_hm,
             cmap="RdBu_r",
             center=0.0,
             vmin=-10.0,
             vmax=10.0,
-            annot=np.array(g["top1_grid"], dtype=object),
+            annot=_pkg.np.array(g["top1_grid"], dtype=object),
             fmt="",
             annot_kws={"size": 6.4},
             cbar=(col_i == 1),
@@ -386,7 +370,7 @@ def render_payload_bpe_divergence_card(
         ax_hm.tick_params(axis="x", rotation=35, labelsize=7.5)
 
     ax_dla = fig.add_subplot(gs[1, 0])
-    lx = np.arange(len(cart_res["attn_dla"]))
+    lx = _pkg.np.arange(len(cart_res["attn_dla"]))
     ax_dla.bar(lx - 0.18, cart_res["attn_dla"], 0.35, label="Attn / DeltaNet DLA", color="#2b83ba")
     ax_dla.bar(lx + 0.18, cart_res["mlp_dla"], 0.35, label="SwiGLU MLP (+ΔW) DLA", color="#d7191c")
     ax_dla.axhline(0.0, color="#222222", linewidth=0.9)
@@ -414,7 +398,7 @@ def render_payload_bpe_divergence_card(
     )
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=155)
-    plt.close(fig)
+    _pkg.plt.close(fig)
     return {
         "figure": str(out_png),
         "turn_index": div_spec["turn_index"],

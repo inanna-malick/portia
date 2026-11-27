@@ -1,46 +1,22 @@
 """Token forwarding, prefill, sampling and turn dispatch."""
 from __future__ import annotations
 
+from .. import engine as _pkg
+
 from typing import Any
 
 from ..batching.gpu_deflator import GpuVisit41DeflationStepper
-from ..batching.step_batcher import compute_l23_post_sink_clause_mass_step
-from ..kv_snapshots import create_inkling_loop_cache, enforce_no_record_past
 from ..sidecar_banks import VisitStepSidecarBank
-from .wire import (
-    EXO_CHANNEL_TOKEN_IDS,
-    EXO_CHANNEL_TOKEN_STRINGS,
-    PREFILL_CHUNK_TOKENS,
-    ParsedExoIsaBranchSpec,
-    ParsedPlanGearShiftSpec,
-    TOK_END_MESSAGE,
-    _InklingKvSlotState,
-    _SPECIAL_TOKEN_STRINGS,
-    _tokenizer_has_unpatched_exo_isa,
-    tokenize_tml_v0_wire_text,
-)
-from worker_common.banks import (
-    BASE_BANK,
-    LoopSiteKey,
-    _GPT2_UNICODE_TO_BYTE,
-    coord_to_visit_step,
-    normalize_bank_key,
-)
-from worker_common.inkling_loop_pass import (
-    LayerVisitResult,
-    VisitCallContext,
-    execute_visit_subblocks,
-    run_48_visit_pass,
-    upgrade_inkling_cache_inplace,
-)
-from worker_common.sampling import sample_next_token
+from .wire import ParsedExoIsaBranchSpec, ParsedPlanGearShiftSpec, _InklingKvSlotState
+from worker_common.banks import LoopSiteKey
+from worker_common.inkling_loop_pass import LayerVisitResult, VisitCallContext
 
 
 class _TurnDecode:
     def _raw_token_bytes(self, tid: int) -> bytes:
         idx = int(tid)
-        if idx in _SPECIAL_TOKEN_STRINGS:
-            return _SPECIAL_TOKEN_STRINGS[idx].encode("utf-8")
+        if idx in _pkg._SPECIAL_TOKEN_STRINGS:
+            return _pkg._SPECIAL_TOKEN_STRINGS[idx].encode("utf-8")
         tok = self.tokenizer
         if isinstance(raw_map := getattr(tok, "_map", None), dict) and idx in raw_map:
             m = raw_map[idx]
@@ -56,16 +32,16 @@ class _TurnDecode:
         if hasattr(tok, "convert_ids_to_tokens") and (p := tok.convert_ids_to_tokens(idx)):
             if isinstance(p, (bytes, bytearray)):
                 return bytes(p)
-            if isinstance(p, str) and all(ch in _GPT2_UNICODE_TO_BYTE for ch in p):
-                return bytes(_GPT2_UNICODE_TO_BYTE[ch] for ch in p)
+            if isinstance(p, str) and all(ch in _pkg._GPT2_UNICODE_TO_BYTE for ch in p):
+                return bytes(_pkg._GPT2_UNICODE_TO_BYTE[ch] for ch in p)
         try:
             return str(tok.decode([idx], skip_special_tokens=False, clean_up_tokenization_spaces=False)).encode("utf-8")
         except TypeError:
             return str(tok.decode([idx], skip_special_tokens=False)).encode("utf-8")
 
     def decode_single_token_piece(self, tid: int) -> str:
-        if int(tid) in _SPECIAL_TOKEN_STRINGS:
-            return _SPECIAL_TOKEN_STRINGS[int(tid)]
+        if int(tid) in _pkg._SPECIAL_TOKEN_STRINGS:
+            return _pkg._SPECIAL_TOKEN_STRINGS[int(tid)]
         return self._raw_token_bytes(int(tid)).decode("utf-8", errors="replace")
 
     def top_competitor_token_ids(
@@ -124,7 +100,7 @@ class _TurnDecode:
                 else self._effective_sidecar_bank_for_slot(slot)
             )
             resolved_bank = eff_sb.resolve_bank_key(bank)
-            chunk_sz = max(1, int(getattr(self, "prefill_chunk_tokens", PREFILL_CHUNK_TOKENS)))
+            chunk_sz = max(1, int(getattr(self, "prefill_chunk_tokens", _pkg.PREFILL_CHUNK_TOKENS)))
             if len(ids) > chunk_sz and deflator is None:
                 chunks = [ids[off : off + chunk_sz] for off in range(0, len(ids), chunk_sz)]
                 last_cs: dict[str, dict[str, list[float]]] = {}
@@ -159,22 +135,22 @@ class _TurnDecode:
                 return last_cs, last_cl
 
             if slot.cache is None:
-                slot.cache = create_inkling_loop_cache(self.text_config, device=self.device)
+                slot.cache = _pkg.create_inkling_loop_cache(self.text_config, device=self.device)
             else:
-                upgrade_inkling_cache_inplace(slot.cache, self.text_config, device=self.device)
-            enforce_no_record_past(slot.cache)
+                _pkg.upgrade_inkling_cache_inplace(slot.cache, self.text_config, device=self.device)
+            _pkg.enforce_no_record_past(slot.cache)
 
             self.active_bank = resolved_bank
 
             site_targets: dict[int, str] = {}
             if capture_sites:
                 for coord in capture_sites:
-                    site_targets[coord_to_visit_step(coord, self.topology)] = coord.to_canonical_wire_key()
+                    site_targets[_pkg.coord_to_visit_step(coord, self.topology)] = coord.to_canonical_wire_key()
             layer_targets: dict[int, str] = {}
             if capture_layers:
                 for lid in capture_layers:
                     if 0 <= int(lid) < self.topology.total_physical_layers:
-                        v_s = coord_to_visit_step(LoopSiteKey(layer=int(lid), visit=0), self.topology)
+                        v_s = _pkg.coord_to_visit_step(_pkg.LoopSiteKey(layer=int(lid), visit=0), self.topology)
                         layer_targets[v_s] = str(int(lid))
 
             anc_pos_map: dict[int, int] | None = None
@@ -225,7 +201,7 @@ class _TurnDecode:
                     and not clause_token_spans
                     and anc_pos_map is None
                 ):
-                    out = run_48_visit_pass(
+                    out = _pkg.run_48_visit_pass(
                         self.model,
                         input_ids,
                         cache=slot.cache,
@@ -273,7 +249,7 @@ class _TurnDecode:
 
                 def _execute_engine_visit(ctx: VisitCallContext) -> LayerVisitResult:
                     want_r = anc_pos_map is not None and ctx.visit_idx in anc_pos_map
-                    v_res = execute_visit_subblocks(
+                    v_res = _pkg.execute_visit_subblocks(
                         ctx,
                         attn_and_post_conv_fn=_attn_1tok if s_len == 1 else None,
                         post_mlp_conv_fn=_post_mlp_1tok if s_len == 1 else None,
@@ -291,7 +267,7 @@ class _TurnDecode:
                         and clause_mass_acc is not None
                         and v_res.q_in is not None
                     ):
-                        compute_l23_post_sink_clause_mass_step(
+                        _pkg.compute_l23_post_sink_clause_mass_step(
                             ctx.decoder_layer.self_attn,
                             v_res.q_in,
                             ctx.position_ids,
@@ -344,7 +320,7 @@ class _TurnDecode:
 
                     return v_res
 
-                pass_out = run_48_visit_pass(
+                pass_out = _pkg.run_48_visit_pass(
                     self.model,
                     input_ids,
                     position_ids=pos_ids,
@@ -423,7 +399,7 @@ class _TurnDecode:
         if token_batches is not None and len(token_batches) > 0:
             batches = [[int(t) for t in batch] for batch in token_batches]
         elif text:
-            batches = [tokenize_tml_v0_wire_text(text, self.plain_codec)]
+            batches = [_pkg.tokenize_tml_v0_wire_text(text, self.plain_codec)]
         else:
             batches = []
 
@@ -443,7 +419,7 @@ class _TurnDecode:
                 slot.last_logits = None
                 slot.session_token_ids.clear()
                 slot.session_token_banks.clear()
-                slot.role_bank = BASE_BANK
+                slot.role_bank = _pkg.BASE_BANK
                 slot.visit41_turn_history.clear()
                 slot.last_step_token_ids.clear()
                 slot.last_captured_sites.clear()
@@ -490,7 +466,7 @@ class _TurnDecode:
         generator: Any = None,
         empty_error: str | None = None,
     ) -> int:
-        return sample_next_token(
+        return _pkg.sample_next_token(
             logits_1d,
             temperature=temperature,
             min_p=min_p,
@@ -518,7 +494,7 @@ class _TurnDecode:
         self._assert_slot_not_poisoned(slot, slot_id=cur_slot_id)
         if slot.last_logits is None:
             raise RuntimeError("sample_token called before any prefill")
-        bank_key = normalize_bank_key(bank)
+        bank_key = _pkg.normalize_bank_key(bank)
         cur_span_key = (bank_key, str(phase))
         if cur_span_key != slot.active_grammar_span_key:
             slot.active_ll_matcher = None
@@ -531,7 +507,7 @@ class _TurnDecode:
             self.bitmask_buffer.apply_matcher_mask_inplace(
                 slot.active_ll_matcher,
                 logits,
-                legal_stop_token_ids=(min(TOK_END_MESSAGE, self.unpadded_vocab_size - 1),),
+                legal_stop_token_ids=(min(_pkg.TOK_END_MESSAGE, self.unpadded_vocab_size - 1),),
                 slot_idx=slot.bitmask_slot_idx,
             )
         elif allowed_token_ids is not None:
@@ -619,27 +595,27 @@ class _TurnDecode:
         if not isinstance(raw_b, dict):
             raise ValueError("ExoIsaBranchSpec entry must be a JSON object")
         ch = str(raw_b.get("channel", "")).strip().lower()
-        if ch not in EXO_CHANNEL_TOKEN_IDS:
+        if ch not in _pkg.EXO_CHANNEL_TOKEN_IDS:
             raise ValueError(f"Unsupported ExoChannel {raw_b.get('channel')!r}")
         raw_gear = raw_b.get("plan_gear_shift")
         gear_spec: ParsedPlanGearShiftSpec | None = None
         if raw_gear is not None:
             if not isinstance(raw_gear, dict):
                 raise ValueError("plan_gear_shift must be an object or null")
-            gear_spec = ParsedPlanGearShiftSpec(
-                plan_bank=normalize_bank_key(raw_gear.get("plan_bank", f"ExoPlan:{ch}")),
+            gear_spec = _pkg.ParsedPlanGearShiftSpec(
+                plan_bank=_pkg.normalize_bank_key(raw_gear.get("plan_bank", f"ExoPlan:{ch}")),
                 section_header_markdown=str(raw_gear.get("section_header_markdown", "")),
                 max_plan_tokens=max(0, int(raw_gear.get("max_plan_tokens", 512))),
                 arm_visit41_deflator=bool(raw_gear.get("arm_visit41_deflator", False)),
             )
         hud_raw = raw_b.get("prefill_hud_text")
         hud_text = str(hud_raw) if hud_raw is not None and str(hud_raw) != "" else None
-        return ParsedExoIsaBranchSpec(
+        return _pkg.ParsedExoIsaBranchSpec(
             channel=ch,
-            token_id=EXO_CHANNEL_TOKEN_IDS[ch],
-            token_str=EXO_CHANNEL_TOKEN_STRINGS[ch],
+            token_id=_pkg.EXO_CHANNEL_TOKEN_IDS[ch],
+            token_str=_pkg.EXO_CHANNEL_TOKEN_STRINGS[ch],
             plan_gear_shift=gear_spec,
-            payload_bank=normalize_bank_key(raw_b.get("payload_bank", f"ExoPayload:{ch}")),
+            payload_bank=_pkg.normalize_bank_key(raw_b.get("payload_bank", f"ExoPayload:{ch}")),
             payload_grammar=raw_b.get("payload_grammar", "Unconstrained"),
             max_payload_tokens=max(1, int(raw_b.get("max_payload_tokens", 4096))),
             prefill_hud_text=hud_text,
@@ -661,7 +637,7 @@ class _TurnDecode:
         eff_sb = sidecar_bank if sidecar_bank is not None else self.sidecar_bank
         if bool(getattr(eff_sb, "vocab_patches", None)):
             return
-        if _tokenizer_has_unpatched_exo_isa(self.tokenizer):
+        if _pkg._tokenizer_has_unpatched_exo_isa(self.tokenizer):
             raise RuntimeError(
                 "Refusing to run ExoChannel ISA branches (200_039..200_056) on an unpatched checkpoint "
                 "whose tokenizer still maps 200_050 to '<|unused_200050|>' without mounted vocab_patches "

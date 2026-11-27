@@ -1,32 +1,12 @@
 """Run attribution patching and DeltaNet X-rays."""
 from __future__ import annotations
 
+from .. import workbench as _pkg
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import matplotlib.pyplot as plt
-import numpy as np
 import torch
-
-from .ribbon import _resolve_probe_token_id
-from .trace import (
-    MODE_TOKEN_IDS_QWEN35,
-    _resolve_base_intermediate_size,
-    _select_patchscope_layers,
-)
-from mech_interp import (
-    CartridgeBankMounter,
-    DeltaNetStateScope,
-    LatentScorer,
-    Subspace,
-    attribute_upstream_to_neuron_receptor,
-    compute_whitened_recurrence_matrix,
-    principal_angles_deg,
-    render_deltanet_householder_erasure_vs_gqa_card,
-    resolve_penultimate_and_final_gqa_layers,
-)
-from mech_interp.model_hooks import _get_layers, _get_unembedding_and_final_norm
-from worker_common.banks import resolve_fallback_bank_key
 
 
 def run_atp_and_deltanet_xray(
@@ -48,10 +28,10 @@ def run_atp_and_deltanet_xray(
        `Patchscopes`) and `DeltaNetStateScopeAnalyzer` on Turn 4.
     """
     device = next(model.parameters()).device
-    layers = _get_layers(model)
+    layers = _pkg._get_layers(model)
     n_layers = len(layers)
-    pos_id = MODE_TOKEN_IDS_QWEN35["Write"]
-    neg_id = MODE_TOKEN_IDS_QWEN35["Read"]
+    pos_id = _pkg.MODE_TOKEN_IDS_QWEN35["Write"]
+    neg_id = _pkg.MODE_TOKEN_IDS_QWEN35["Read"]
 
     def _forward_backward_fork(text: str) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], float]:
         ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
@@ -108,33 +88,33 @@ def run_atp_and_deltanet_xray(
         val_m = float(metric.detach().item())
         del logits, metric, pre_in, pre_mlp, mlp_acts, post_blk, ids
         model.zero_grad(set_to_none=True)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if _pkg.torch.cuda.is_available():
+            _pkg.torch.cuda.empty_cache()
         return d_attn, g_attn, a_mlp, g_mlp, val_m
 
     da3, ga3, am3, gm3, m3 = _forward_backward_fork(turn3_prefix)
     da4, ga4, am4, gm4, m4 = _forward_backward_fork(turn4_prefix)
 
     atp_attn = [
-        float(torch.dot(da4[i] - da3[i], 0.5 * (ga4[i] + ga3[i])).item())
+        float(_pkg.torch.dot(da4[i] - da3[i], 0.5 * (ga4[i] + ga3[i])).item())
         for i in range(n_layers)
     ]
     atp_mlp = [
-        float(torch.dot(am4[i] - am3[i], 0.5 * (gm4[i] + gm3[i])).item())
+        float(_pkg.torch.dot(am4[i] - am3[i], 0.5 * (gm4[i] + gm3[i])).item())
         for i in range(n_layers)
     ]
 
     # Top individual SwiGLU neurons across all base_m columns driving Write vs Read after SELECT!
-    w_u, final_norm_w = _get_unembedding_and_final_norm(model)
+    w_u, final_norm_w = _pkg._get_unembedding_and_final_norm(model)
     w_eff_cpu = (w_u.cpu() * final_norm_w.cpu().unsqueeze(0))
     neuron_records: List[Dict[str, Any]] = []
     for li in range(n_layers):
         scores = (am4[li] - am3[li]) * (0.5 * (gm4[li] + gm3[li]))
         # Restrict to base_m columns in case widened
-        base_m = _resolve_base_intermediate_size(model, int(scores.shape[0]))
+        base_m = _pkg._resolve_base_intermediate_size(model, int(scores.shape[0]))
         scores_b = scores[:base_m]
         wd_col = layers[li].mlp.down_proj.weight.detach().float().cpu()[:, :base_m]
-        top_vals, top_cols = torch.topk(scores_b.abs(), k=min(6, base_m))
+        top_vals, top_cols = _pkg.torch.topk(scores_b.abs(), k=min(6, base_m))
         for v_abs, c_idx in zip(top_vals.tolist(), top_cols.tolist()):
             signed_s = float(scores_b[c_idx].item())
             tok_proj = w_eff_cpu @ wd_col[:, c_idx]
@@ -163,7 +143,7 @@ def run_atp_and_deltanet_xray(
                 src_h_by_layer[i] = t[0, -1].detach().clone()
             return _fn
         h_hooks.append(blk.register_forward_hook(_mk(li)))
-    with torch.no_grad():
+    with _pkg.torch.no_grad():
         model(input_ids=ids4, use_cache=False)
     for h in h_hooks:
         h.remove()
@@ -172,12 +152,12 @@ def run_atp_and_deltanet_xray(
         "Next action": "<|im_start|>user\nState the next database action in three words:<|im_end|>\n<|im_start|>assistant\n<think>\nNext action:",
         "Observed data": "<|im_start|>user\nSummarize what data has already been retrieved:<|im_end|>\n<|im_start|>assistant\n<think>\nRetrieved:",
     }
-    patchscope_layers = _select_patchscope_layers(
+    patchscope_layers = _pkg._select_patchscope_layers(
         n_layers, layers, aux_layer=aux_layer, target_layer=target_layer
     )
     patchscope_decoded: Dict[str, List[str]] = {k: [] for k in inspection_prompts}
 
-    with torch.no_grad():
+    with _pkg.torch.no_grad():
         for p_label, tgt_prompt in inspection_prompts.items():
             tgt_ids_base = tokenizer(tgt_prompt, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
             for l_src in patchscope_layers:
@@ -191,8 +171,8 @@ def run_atp_and_deltanet_xray(
                         t = out[0] if isinstance(out, tuple) else out
                         t_clone = t.clone()
                         tgt_vec = t_clone[0, -1].float()
-                        tgt_rms = torch.sqrt(tgt_vec.pow(2).mean() + 1e-6)
-                        src_rms = torch.sqrt(h_src.float().pow(2).mean() + 1e-6)
+                        tgt_rms = _pkg.torch.sqrt(tgt_vec.pow(2).mean() + 1e-6)
+                        src_rms = _pkg.torch.sqrt(h_src.float().pow(2).mean() + 1e-6)
                         patched = (h_src.float() * (tgt_rms / src_rms)).to(t_clone.dtype)
                         t_clone[0, -1] = patched
                         return (t_clone,) + out[1:] if isinstance(out, tuple) else t_clone
@@ -202,17 +182,17 @@ def run_atp_and_deltanet_xray(
                     hk.remove()
                     nxt = int(logits_step.argmax().item())
                     gen_toks.append(nxt)
-                    cur_ids = torch.cat([cur_ids, torch.tensor([[nxt]], device=device)], dim=1)
+                    cur_ids = _pkg.torch.cat([cur_ids, _pkg.torch.tensor([[nxt]], device=device)], dim=1)
                 decoded_str = tokenizer.decode(gen_toks).replace("\n", " ").strip()
                 patchscope_decoded[p_label].append(decoded_str[:34])
 
     # Render Figure 3: Google DeepMind AtP* + Top Upstream Neurons + Multi-Token Patchscopes Card!
-    fig, axes = plt.subplots(3, 1, figsize=(14.5, 12.0), dpi=150,
+    fig, axes = _pkg.plt.subplots(3, 1, figsize=(14.5, 12.0), dpi=150,
                              gridspec_kw={"height_ratios": [1.15, 1.15, 0.95]}, constrained_layout=True)
 
     # Panel 1: Layer-by-Layer AtP* (`Turn 4 post-SELECT` vs `Turn 3 pre-SELECT`)
     ax0 = axes[0]
-    lx = np.arange(n_layers)
+    lx = _pkg.np.arange(n_layers)
     btypes = ["GQA" if (i + 1) % 4 == 0 else "DeltaNet" for i in range(n_layers)]
     ax0.bar(lx - 0.18, atp_attn, 0.35, label="Attn / Gated-DeltaNet AtP*", color="#2c7bb6")
     ax0.bar(lx + 0.18, atp_mlp, 0.35, label="SwiGLU MLP AtP*", color="#d7191c")
@@ -234,7 +214,7 @@ def run_atp_and_deltanet_xray(
     n_labels = [f"{r['neuron']}\n({r['top_unembed_tok']!r})" for r in top_neurons]
     n_vals = [r["atp_star"] for r in top_neurons]
     n_colors = ["#1b9e77" if v >= 0 else "#d95f02" for v in n_vals]
-    nx = np.arange(len(top_neurons))
+    nx = _pkg.np.arange(len(top_neurons))
     ax1.bar(nx, n_vals, 0.62, color=n_colors)
     ax1.axhline(0.0, color="#222222", linewidth=0.9)
     ax1.set_xticks(nx)
@@ -272,21 +252,21 @@ def run_atp_and_deltanet_xray(
 
     atp_png = out_dir / "fig3_atp_star_and_multitoken_patchscopes.png"
     fig.savefig(atp_png, dpi=150)
-    plt.close(fig)
+    _pkg.plt.close(fig)
 
     # Weld 2-hop upstream SwiGLU receptor, Stiefel layer-subspace angle, and layer recurrence R_{l, l'}:
-    h_seq_turn4 = torch.stack([src_h_by_layer[i].float().cpu() for i in range(n_layers)], dim=0).numpy()
-    rec_turn4 = compute_whitened_recurrence_matrix(h_seq_turn4, whiten=False)
+    h_seq_turn4 = _pkg.torch.stack([src_h_by_layer[i].float().cpu() for i in range(n_layers)], dim=0).numpy()
+    rec_turn4 = _pkg.compute_whitened_recurrence_matrix(h_seq_turn4, whiten=False)
     mid_idx = max(0, n_layers // 2)
-    s_mid = Subspace.from_vectors(h_seq_turn4[mid_idx], layer=mid_idx, name="mid")
-    s_fin = Subspace.from_vectors(h_seq_turn4[-1], layer=n_layers - 1, name="final")
-    mid_to_final_deg = float(principal_angles_deg(s_mid, s_fin)[0])
+    s_mid = _pkg.Subspace.from_vectors(h_seq_turn4[mid_idx], layer=mid_idx, name="mid")
+    s_fin = _pkg.Subspace.from_vectors(h_seq_turn4[-1], layer=n_layers - 1, name="final")
+    mid_to_final_deg = float(_pkg.principal_angles_deg(s_mid, s_fin)[0])
 
     top_receptor_summary: Optional[Dict[str, Any]] = None
     if top_neurons:
-        scorer = LatentScorer(model=model, tokenizer=tokenizer)
+        scorer = _pkg.LatentScorer(model=model, tokenizer=tokenizer)
         t_pos4 = max(0, int(ids4.shape[1]) - 1)
-        rec_rep = attribute_upstream_to_neuron_receptor(
+        rec_rep = _pkg.attribute_upstream_to_neuron_receptor(
             scorer=scorer,
             full_text=turn4_prefix,
             token_pos=t_pos4,
@@ -337,10 +317,10 @@ def run_repeated_turn_deltanet_and_gqa_xray(
     `R3c` (post-SQL-error), rendering `fig7_deltanet_householder_erasure_vs_gqa_echo.png` and
     extracting `Penultimate GQA` vs `Target MLP` vs `Post-Router Final GQA (dst+1)` survival bars.
     """
-    layers = _get_layers(model)
+    layers = _pkg._get_layers(model)
     n_layers = len(layers)
     tgt_l = target_layer if (target_layer is not None and 0 <= target_layer < n_layers) else max(0, n_layers - 2)
-    penult_gqa, final_gqa = resolve_penultimate_and_final_gqa_layers(layers, target_layer=tgt_l)
+    penult_gqa, final_gqa = _pkg.resolve_penultimate_and_final_gqa_layers(layers, target_layer=tgt_l)
 
     r8a_repeated_wire = (
         "<|im_start|>user\nUpdate rh_permille = 80 for unit U10 in plinth after inspecting and reading.<|im_end|>\n"
@@ -367,11 +347,11 @@ def run_repeated_turn_deltanet_and_gqa_xray(
         "<|im_start|>assistant\n<think>\n[MODE:"
     )
 
-    scope = DeltaNetStateScope(model=model, tokenizer=tokenizer)
+    scope = _pkg.DeltaNetStateScope(model=model, tokenizer=tokenizer)
     vocab_sz = int(scope.w_u_eff.shape[0])
-    write_tid = _resolve_probe_token_id(tokenizer, " WRITE", MODE_TOKEN_IDS_QWEN35["Write"], vocab_sz)
-    read_tid = _resolve_probe_token_id(tokenizer, " READ", MODE_TOKEN_IDS_QWEN35["Read"], vocab_sz)
-    abstain_tid = _resolve_probe_token_id(tokenizer, " AB", MODE_TOKEN_IDS_QWEN35["Abstain"], vocab_sz)
+    write_tid = _pkg._resolve_probe_token_id(tokenizer, " WRITE", _pkg.MODE_TOKEN_IDS_QWEN35["Write"], vocab_sz)
+    read_tid = _pkg._resolve_probe_token_id(tokenizer, " READ", _pkg.MODE_TOKEN_IDS_QWEN35["Read"], vocab_sz)
+    abstain_tid = _pkg._resolve_probe_token_id(tokenizer, " AB", _pkg.MODE_TOKEN_IDS_QWEN35["Abstain"], vocab_sz)
 
     def _summarize_seam(ana: Dict[str, Any]) -> Dict[str, float]:
         prof = ana.get("layer_seam_profile") or []
@@ -409,9 +389,9 @@ def run_repeated_turn_deltanet_and_gqa_xray(
         skip_coat_hooks=True,
     )
 
-    with CartridgeBankMounter(model, cartridge_dict) as mounter:
+    with _pkg.CartridgeBankMounter(model, cartridge_dict) as mounter:
         banks_map = (cartridge_dict or {}).get("banks", {})
-        mounter.mount(resolve_fallback_bank_key("OrientTrunk", banks_map))
+        mounter.mount(_pkg.resolve_fallback_bank_key("OrientTrunk", banks_map))
         r8a_cart = scope.analyze_trajectory(
             r8a_repeated_wire,
             pos_tok_id=write_tid,
@@ -428,7 +408,7 @@ def run_repeated_turn_deltanet_and_gqa_xray(
         )
 
     fig7_path = out_dir / "fig7_deltanet_householder_erasure_vs_gqa_echo.png"
-    render_deltanet_householder_erasure_vs_gqa_card(
+    _pkg.render_deltanet_householder_erasure_vs_gqa_card(
         fig7_path,
         r3c_analysis=r3c_cart,
         r8a_analysis=r8a_cart,

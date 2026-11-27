@@ -1,12 +1,11 @@
 """Reconstruct wire spans and validate inherited SQL context."""
 from __future__ import annotations
 
+from .. import branch_tree_xray as _pkg
+
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
-
-from ..frontier_db import MODE_CANONICAL, _extract_turn_mode_and_payload, _is_pass_verdict
-from ..model_hooks import _get_layers
 
 
 MISSING_FAILURE_PROMPT_TOKENS_MSG = (
@@ -29,11 +28,11 @@ ALL_XRAY_LENSES: Tuple[str, ...] = (
 def parse_requested_lenses(raw: str) -> List[str]:
     txt = (raw or "overview").strip().lower()
     if txt in ("all", "*"):
-        return list(ALL_XRAY_LENSES)
+        return list(_pkg.ALL_XRAY_LENSES)
     items = [p.strip() for p in txt.split(",") if p.strip()]
-    unknown = [p for p in items if p not in ALL_XRAY_LENSES]
+    unknown = [p for p in items if p not in _pkg.ALL_XRAY_LENSES]
     if unknown:
-        raise ValueError(f"Unknown X-ray lenses {unknown!r}; valid={ALL_XRAY_LENSES} or 'all'")
+        raise ValueError(f"Unknown X-ray lenses {unknown!r}; valid={_pkg.ALL_XRAY_LENSES} or 'all'")
     return items or ["overview"]
 
 TURN_OPEN_PREFILL = "<|im_start|>assistant\n<think>\n[MODE:"
@@ -61,13 +60,11 @@ MODE_TOKEN_IDS_QWEN35: Dict[str, int] = {
 
 def has_gated_deltanet_layers(model: torch.nn.Module) -> bool:
     """Return `True` iff `model` contains at least one `Gated-DeltaNet` (`linear_attn`) decoder block."""
-    return any(hasattr(blk, "linear_attn") for blk in _get_layers(model))
+    return any(hasattr(blk, "linear_attn") for blk in _pkg._get_layers(model))
 
 
 def resolve_mode_token_ids(tokenizer: Any, vocab_len: int) -> Dict[str, int]:
     """Resolve `[MODE: <MODE>]` continuation token IDs dynamically across `Qwen3`, `Qwen3.5`, and mock vocabs."""
-    from . import MODE_TOKEN_IDS_QWEN35
-
     resolved: Dict[str, int] = {}
     canonical_modes = ("Probe", "Read", "Ask", "Write", "Result", "Abstain")
     for mode_name in canonical_modes:
@@ -82,7 +79,7 @@ def resolve_mode_token_ids(tokenizer: Any, vocab_len: int) -> Dict[str, int]:
                 ):
                     tid_cand = int(enc[0])
                     break
-        default_tid = MODE_TOKEN_IDS_QWEN35.get(mode_name)
+        default_tid = _pkg.MODE_TOKEN_IDS_QWEN35.get(mode_name)
         if tid_cand is None and default_tid is not None and 0 <= default_tid < vocab_len and vocab_len <= 1024:
             tid_cand = int(default_tid)
         if tid_cand is None:
@@ -119,9 +116,9 @@ def resolve_target_token_id(
         raise ValueError(f"Explicit token ID {tid_explicit} out of range for vocab_len={vocab_len}")
 
     if cursor_is_mode_fork:
-        canon_m = MODE_CANONICAL.get(stripped.lower())
+        canon_m = _pkg.MODE_CANONICAL.get(stripped.lower())
         if canon_m is not None:
-            modes_map = resolve_mode_token_ids(tokenizer, vocab_len)
+            modes_map = _pkg.resolve_mode_token_ids(tokenizer, vocab_len)
             if canon_m in modes_map:
                 return int(modes_map[canon_m])
 
@@ -140,7 +137,7 @@ def resolve_target_token_id(
         if enc and 0 <= int(enc[0]) < vocab_len:
             return int(enc[0])
 
-    modes_fallback = resolve_mode_token_ids(tokenizer, vocab_len)
+    modes_fallback = _pkg.resolve_mode_token_ids(tokenizer, vocab_len)
     if stripped.capitalize() in modes_fallback:
         return int(modes_fallback[stripped.capitalize()])
     raise ValueError(f"Cannot resolve target token {target!r} within vocab_len={vocab_len}")
@@ -174,30 +171,30 @@ def emit_exact_turn_wire_spans(
     role_prefix: str = "",
 ) -> List[BranchWireSpan]:
     """Mirror `crates/portia-runtime/src/wire/replay.rs:emit_replay_spans_for_turn` byte-for-byte."""
-    open_tag, close_tag = MODE_ROUTE_TAGS[canon_mode]
+    open_tag, close_tag = _pkg.MODE_ROUTE_TAGS[canon_mode]
     clean_plan = plan.rstrip("\r\n")
     plan_sep = "" if not clean_plan else " "
     pfx = f"{role_prefix}:" if role_prefix else ""
     spans = [
-        BranchWireSpan(
+        _pkg.BranchWireSpan(
             "OrientTrunk",
             "OrientTrunk",
-            f"{TURN_OPEN_PREFILL} {canon_mode.upper()}]",
+            f"{_pkg.TURN_OPEN_PREFILL} {canon_mode.upper()}]",
             f"{pfx}orient",
         ),
-        BranchWireSpan(
+        _pkg.BranchWireSpan(
             f"ModePlan:{canon_mode}",
             f"ModePlan:{canon_mode}",
             f"\nPlan:{plan_sep}{clean_plan}\n",
             f"{pfx}plan",
         ),
-        BranchWireSpan(
+        _pkg.BranchWireSpan(
             f"ModePayload:{canon_mode}",
             f"ModePayload:{canon_mode}",
             f"</think>\n{open_tag}\n{payload}\n",
             f"{pfx}payload",
         ),
-        BranchWireSpan(
+        _pkg.BranchWireSpan(
             "Base",
             "Base",
             f"{close_tag}<|im_end|>\n",
@@ -207,7 +204,7 @@ def emit_exact_turn_wire_spans(
     if include_observation and observation:
         obs_role = f"{pfx}{canon_mode.lower()}_obs"
         spans.append(
-            BranchWireSpan(
+            _pkg.BranchWireSpan(
                 "Prefill:ToolObs",
                 "Prefill:ToolObs",
                 observation,
@@ -244,7 +241,7 @@ def reconstruct_node_lineage_spans(
     if target_node.get("node_kind") == "category_arm":
         raw_tids = target_node.get("prompt_token_ids")
         if not isinstance(raw_tids, list) or len(raw_tids) == 0:
-            raise _MissingCapturedPromptTokensError(MISSING_FAILURE_PROMPT_TOKENS_MSG)
+            raise _pkg._MissingCapturedPromptTokensError(_pkg.MISSING_FAILURE_PROMPT_TOKENS_MSG)
         tok_tuple = tuple(int(t) for t in raw_tids)
         k_div = max(0, int(target_node.get("k_div") or 0))
         raw_emit = target_node.get("emitted_token_ids") or []
@@ -252,9 +249,9 @@ def reconstruct_node_lineage_spans(
         wire_txt = str(target_node.get("wire_text") or target_node.get("user_prompt") or "")
         explicit_bank = target_node.get("active_bank")
         req_b = str(explicit_bank or target_node.get("requested_bank") or "Base")
-        spans_cat = [BranchWireSpan(req_b, req_b, wire_txt, "user_prompt", tok_tuple)]
+        spans_cat = [_pkg.BranchWireSpan(req_b, req_b, wire_txt, "user_prompt", tok_tuple)]
         if emit_prefix:
-            spans_cat.append(BranchWireSpan(req_b, req_b, "", "cursor", emit_prefix))
+            spans_cat.append(_pkg.BranchWireSpan(req_b, req_b, "", "cursor", emit_prefix))
         cursor_pos = len(tok_tuple) - 1 + len(emit_prefix)
         return {
             "node_kind": "category_arm",
@@ -281,7 +278,7 @@ def reconstruct_node_lineage_spans(
     if target_node.get("lineage") == "unbroken" and len(chain) > 1:
         for anc in chain[:-1]:
             spans.append(
-                BranchWireSpan(
+                _pkg.BranchWireSpan(
                     "Prefill:User",
                     "Prefill:User",
                     f"<|im_start|>user\n{anc['user_prompt']}<|im_end|>\n",
@@ -291,10 +288,10 @@ def reconstruct_node_lineage_spans(
             anc_turns = anc.get("turns") or []
             for t_i, t_rec in enumerate(anc_turns):
                 act = t_rec["action"]
-                m_c, pay = _extract_turn_mode_and_payload(act)
-                inc_obs = not _is_terminal_yield_turn(m_c, act, t_i + 1 == len(anc_turns))
+                m_c, pay = _pkg._extract_turn_mode_and_payload(act)
+                inc_obs = not _pkg._is_terminal_yield_turn(m_c, act, t_i + 1 == len(anc_turns))
                 spans.extend(
-                    emit_exact_turn_wire_spans(
+                    _pkg.emit_exact_turn_wire_spans(
                         m_c,
                         t_rec.get("plan", ""),
                         pay,
@@ -315,7 +312,7 @@ def reconstruct_node_lineage_spans(
             else:
                 continue
             spans.append(
-                BranchWireSpan(
+                _pkg.BranchWireSpan(
                     "Prefill:User",
                     "Prefill:User",
                     f"<|im_start|>user\n{req_txt}<|im_end|>\n",
@@ -324,10 +321,10 @@ def reconstruct_node_lineage_spans(
             )
             for t_i, t_rec in enumerate(h_turns):
                 act = t_rec["action"]
-                m_c, pay = _extract_turn_mode_and_payload(act)
+                m_c, pay = _pkg._extract_turn_mode_and_payload(act)
                 obs_txt = t_rec.get("observation") or ""
                 spans.extend(
-                    emit_exact_turn_wire_spans(
+                    _pkg.emit_exact_turn_wire_spans(
                         m_c,
                         "Complete prior task step.",
                         pay,
@@ -339,7 +336,7 @@ def reconstruct_node_lineage_spans(
 
     # 2. Current node user prompt + turns up to `fork_turn_idx`:
     spans.append(
-        BranchWireSpan(
+        _pkg.BranchWireSpan(
             "Prefill:User",
             "Prefill:User",
             f"<|im_start|>user\n{target_node['user_prompt']}<|im_end|>\n",
@@ -353,9 +350,9 @@ def reconstruct_node_lineage_spans(
     for t_i in range(min(fork_idx, len(cur_turns))):
         t_rec = cur_turns[t_i]
         act = t_rec["action"]
-        m_c, pay = _extract_turn_mode_and_payload(act)
+        m_c, pay = _pkg._extract_turn_mode_and_payload(act)
         spans.extend(
-            emit_exact_turn_wire_spans(
+            _pkg.emit_exact_turn_wire_spans(
                 m_c,
                 t_rec.get("plan", ""),
                 pay,
@@ -367,17 +364,17 @@ def reconstruct_node_lineage_spans(
 
     # Stop right on `<|im_start|>assistant\n<think>\n[MODE:` (`OrientTrunk` readout cursor!):
     spans.append(
-        BranchWireSpan(
+        _pkg.BranchWireSpan(
             "OrientTrunk",
             "OrientTrunk",
-            TURN_OPEN_PREFILL,
+            _pkg.TURN_OPEN_PREFILL,
             "mode_fork_cursor",
         )
     )
 
     observed_fork_mode = None
     if fork_idx < len(cur_turns):
-        observed_fork_mode, _ = _extract_turn_mode_and_payload(cur_turns[fork_idx]["action"])
+        observed_fork_mode, _ = _pkg._extract_turn_mode_and_payload(cur_turns[fork_idx]["action"])
 
     return {
         "tree_id": episode["tree_id"],
@@ -411,7 +408,7 @@ def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_lim
             d = int(n.get("depth", 0))
             lin = str(n.get("lineage", "unknown"))
             verdict = n.get("verdict")
-            passed = _is_pass_verdict(verdict)
+            passed = _pkg._is_pass_verdict(verdict)
             ungraded = (isinstance(verdict, dict) and "ungraded" in verdict) or str(verdict).lower() == "ungraded"
 
             bucket = by_depth.setdefault(
@@ -431,12 +428,12 @@ def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_lim
                 raw_ptids = n.get("prompt_token_ids")
                 if not isinstance(raw_ptids, list) or len(raw_ptids) == 0:
                     anomalies.append(
-                        f"{ep['tree_id']} n={n['node_id']}: {MISSING_FAILURE_PROMPT_TOKENS_MSG}"
+                        f"{ep['tree_id']} n={n['node_id']}: {_pkg.MISSING_FAILURE_PROMPT_TOKENS_MSG}"
                     )
             if d > 0:
                 pid = n.get("parent_node_id")
                 p_node = nodes_by_id.get(int(pid)) if pid is not None else None
-                if p_node is not None and _is_pass_verdict(p_node.get("verdict")) and lin == "checkpoint_rescued":
+                if p_node is not None and _pkg._is_pass_verdict(p_node.get("verdict")) and lin == "checkpoint_rescued":
                     anomalies.append(
                         f"{ep['tree_id']} n={n['node_id']} d={d} was checkpoint_rescued despite passing parent n={pid}"
                     )
@@ -445,7 +442,7 @@ def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_lim
                         f"{ep['tree_id']} n={n['node_id']} d={d} marked unbroken with empty inherited_history"
                     )
                 if lin == "unbroken" and passed and len(unbroken_samples) < sample_limit:
-                    rec = reconstruct_node_lineage_spans(ep, int(n["node_id"]))
+                    rec = _pkg.reconstruct_node_lineage_spans(ep, int(n["node_id"]))
                     unbroken_samples.append(
                         {
                             "tree_id": ep["tree_id"],

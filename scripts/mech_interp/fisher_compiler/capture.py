@@ -1,25 +1,13 @@
 """Validate circuit plans, hydrate sidecars and bind capture provenance."""
 from __future__ import annotations
 
+from .. import fisher_compiler as _pkg
+
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
-import hashlib
-import json
-import subprocess
-import tempfile
 
-from safetensors.numpy import load as safetensors_load_bytes
-import numpy as np
 import torch
 import torch.nn as nn
-
-from ..model_hooks import (
-    _get_layers,
-    _get_unembedding_and_final_norm,
-    _resolve_language_config,
-    inspect_hf_norm_spec,
-)
-from worker_common.checkpoint import try_resolve_portia_cli_binary
 
 
 MODE_FIRST_BPE_NAME: Dict[str, str] = {
@@ -59,11 +47,11 @@ def _reject_explicit_non_sql_v2_domain(plan: Dict[str, Any]) -> None:
         if isinstance(dom, dict):
             dom_tag = str(dom.get("domain") or "").strip().lower()
             if dom_tag and dom_tag != "sql":
-                raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+                raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
             if dom_tag == "sql" and not isinstance(dom.get("legacy_sql_plan"), dict) and "ribbon_bridge" not in plan:
-                raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+                raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
         elif isinstance(dom, str) and dom.strip().lower() not in ("", "sql"):
-            raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+            raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
 
 
 def _unwrap_sql_circuit_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
@@ -75,15 +63,15 @@ def _unwrap_sql_circuit_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(plan, dict):
         raise ValueError(f"Expected lowered circuit plan dict, got {type(plan).__name__}")
     schema_ver = plan.get("schema_version")
-    if schema_ver is not None and schema_ver not in SUPPORTED_CIRCUIT_PLAN_SCHEMAS:
+    if schema_ver is not None and schema_ver not in _pkg.SUPPORTED_CIRCUIT_PLAN_SCHEMAS:
         raise ValueError(
             f"Unsupported circuit plan schema_version={schema_ver!r}; "
-            f"supported={sorted(SUPPORTED_CIRCUIT_PLAN_SCHEMAS)}"
+            f"supported={sorted(_pkg.SUPPORTED_CIRCUIT_PLAN_SCHEMAS)}"
         )
-    _reject_explicit_non_sql_v2_domain(plan)
+    _pkg._reject_explicit_non_sql_v2_domain(plan)
     if schema_ver != "portia-circuit-plan-v2":
         if "ribbon_bridge" not in plan:
-            raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+            raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
         return plan
 
     legacy_sql: Optional[Dict[str, Any]] = None
@@ -91,15 +79,15 @@ def _unwrap_sql_circuit_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
         dom = plan.get(key)
         if isinstance(dom, dict):
             if str(dom.get("domain") or "").strip().lower() != "sql":
-                raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+                raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
             cand = dom.get("legacy_sql_plan")
             if isinstance(cand, dict):
                 legacy_sql = dict(cand)
                 break
-            raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+            raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
     if legacy_sql is None and isinstance(plan.get("legacy_sql_plan"), dict):
         if str(plan.get("domain") or "sql").strip().lower() != "sql":
-            raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+            raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
         legacy_sql = dict(plan["legacy_sql_plan"])
 
     if legacy_sql is not None:
@@ -112,12 +100,12 @@ def _unwrap_sql_circuit_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
             if outer_sha:
                 legacy_sql["activations_safetensors_sha256"] = outer_sha
         if "ribbon_bridge" not in legacy_sql:
-            raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+            raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
         return legacy_sql
 
     if "ribbon_bridge" in plan and "orient_router" in plan:
         return plan
-    raise ValueError(V2_CATEGORY_PLAN_VALUE_ERROR)
+    raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
 
 
 def _try_peek_sql_circuit_plan(plan: Any) -> Dict[str, Any]:
@@ -149,16 +137,16 @@ def _resolve_rmsnorm_convention_and_eps(
         or prov_hello.get("rms_norm_eps")
     )
     if model is not None:
-        lm_layers = _get_layers(model)
+        lm_layers = _pkg._get_layers(model)
         norm_ref = lm_layers[0].post_attention_layernorm if len(lm_layers) > 0 else None
-        lang_cfg = _resolve_language_config(model)
+        lang_cfg = _pkg._resolve_language_config(model)
         raw_norm_w = getattr(norm_ref, "weight", None)
         d_m = (
             int(raw_norm_w.numel())
-            if isinstance(raw_norm_w, torch.Tensor) and int(raw_norm_w.numel()) > 0
+            if isinstance(raw_norm_w, _pkg.torch.Tensor) and int(raw_norm_w.numel()) > 0
             else int(getattr(lang_cfg, "hidden_size", 0) or 1)
         )
-        conv_m, _, eps_m = inspect_hf_norm_spec(
+        conv_m, _, eps_m = _pkg.inspect_hf_norm_spec(
             norm_ref,
             d_m,
             next(model.parameters()).device,
@@ -200,7 +188,7 @@ def _resolve_rmsnorm_convention_and_eps(
 
 
 def _scale_raw_norm_weight(raw_w: Sequence[float], d: int, convention: str) -> torch.Tensor:
-    t_w = torch.tensor(raw_w, dtype=torch.float32)
+    t_w = _pkg.torch.tensor(raw_w, dtype=_pkg.torch.float32)
     if convention == "direct_weight":
         return t_w
     return (1.0 + t_w).clamp_min(1e-4)
@@ -215,16 +203,16 @@ def _resolve_final_norm_scale(
     """Resolve final RMSNorm scale (`s = w` on `Qwen3` `direct_weight`; `s = 1 + w` on `Qwen3.5` `one_plus_offset`)."""
     nw = geom.get("norm_weight")
     if nw and len(nw) == d:
-        conv, _ = _resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
-        return _scale_raw_norm_weight(nw, d, conv)
+        conv, _ = _pkg._resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
+        return _pkg._scale_raw_norm_weight(nw, d, conv)
     if model is not None:
         try:
-            _, fn_w = _get_unembedding_and_final_norm(model)
+            _, fn_w = _pkg._get_unembedding_and_final_norm(model)
             if int(fn_w.numel()) == d:
                 return fn_w.detach().float().cpu()
         except (AttributeError, RuntimeError):
             pass
-    return torch.ones(d, dtype=torch.float32)
+    return _pkg.torch.ones(d, dtype=_pkg.torch.float32)
 
 
 def resolve_lowered_circuit_plan(
@@ -244,16 +232,16 @@ def resolve_lowered_circuit_plan(
     Zero fallback DSL definitions live in Python.
     """
     if circuit_plan_path is not None:
-        loaded_plan = json.loads(Path(circuit_plan_path).read_text(encoding="utf-8"))
-        _reject_explicit_non_sql_v2_domain(loaded_plan)
+        loaded_plan = _pkg.json.loads(_pkg.Path(circuit_plan_path).read_text(encoding="utf-8"))
+        _pkg._reject_explicit_non_sql_v2_domain(loaded_plan)
         return loaded_plan
 
-    cli_bin = try_resolve_portia_cli_binary()
+    cli_bin = _pkg.try_resolve_portia_cli_binary()
     if prefer_fresh_rust_plan and cli_bin is not None:
-        with tempfile.NamedTemporaryFile(suffix=".plan.json", delete=False) as tf:
-            tmp_out = Path(tf.name)
+        with _pkg.tempfile.NamedTemporaryFile(suffix=".plan.json", delete=False) as tf:
+            tmp_out = _pkg.Path(tf.name)
         try:
-            subprocess.run(
+            _pkg.subprocess.run(
                 [
                     str(cli_bin),
                     "compile",
@@ -264,25 +252,25 @@ def resolve_lowered_circuit_plan(
                     str(tmp_out),
                 ],
                 check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stdout=_pkg.subprocess.DEVNULL,
+                stderr=_pkg.subprocess.PIPE,
             )
-            fresh_plan = json.loads(tmp_out.read_text(encoding="utf-8"))
-            _reject_explicit_non_sql_v2_domain(fresh_plan)
+            fresh_plan = _pkg.json.loads(tmp_out.read_text(encoding="utf-8"))
+            _pkg._reject_explicit_non_sql_v2_domain(fresh_plan)
             return fresh_plan
         finally:
             tmp_out.unlink(missing_ok=True)
 
     embedded = meta.get("lowered_circuit_plan")
-    if isinstance(embedded, dict) and embedded.get("schema_version") in SUPPORTED_CIRCUIT_PLAN_SCHEMAS:
-        _reject_explicit_non_sql_v2_domain(embedded)
+    if isinstance(embedded, dict) and embedded.get("schema_version") in _pkg.SUPPORTED_CIRCUIT_PLAN_SCHEMAS:
+        _pkg._reject_explicit_non_sql_v2_domain(embedded)
         return embedded
 
     if cli_bin is not None:
-        with tempfile.NamedTemporaryFile(suffix=".plan.json", delete=False) as tf:
-            tmp_out = Path(tf.name)
+        with _pkg.tempfile.NamedTemporaryFile(suffix=".plan.json", delete=False) as tf:
+            tmp_out = _pkg.Path(tf.name)
         try:
-            subprocess.run(
+            _pkg.subprocess.run(
                 [
                     str(cli_bin),
                     "compile",
@@ -293,10 +281,10 @@ def resolve_lowered_circuit_plan(
                     str(tmp_out),
                 ],
                 check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stdout=_pkg.subprocess.DEVNULL,
+                stderr=_pkg.subprocess.PIPE,
             )
-            return json.loads(tmp_out.read_text(encoding="utf-8"))
+            return _pkg.json.loads(tmp_out.read_text(encoding="utf-8"))
         finally:
             tmp_out.unlink(missing_ok=True)
 
@@ -309,9 +297,9 @@ def resolve_lowered_circuit_plan(
 
 def _compute_tensors_content_sha256(tensors: Dict[str, torch.Tensor]) -> str:
     """Deterministic SHA-256 over sorted `(key, shape, float32_le_bytes)` entries of `tensors`."""
-    h = hashlib.sha256()
+    h = _pkg.hashlib.sha256()
     for k in sorted(tensors.keys()):
-        t = tensors[k].detach().to(device="cpu", dtype=torch.float32).contiguous()
+        t = tensors[k].detach().to(device="cpu", dtype=_pkg.torch.float32).contiguous()
         h.update(k.encode("utf-8") + b"\x00")
         h.update(str(tuple(t.shape)).encode("utf-8") + b"\x00")
         h.update(t.numpy().tobytes())
@@ -326,8 +314,8 @@ def _is_valid_sha256_hex(val: Any) -> bool:
 
 def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor]]:
     """Load capture metadata + `.safetensors` sidecar (`R2-23` fail-closed on declared sidecar + raw SHA-256 witness)."""
-    cpath = Path(capture_json_path)
-    meta = json.loads(cpath.read_text(encoding="utf-8"))
+    cpath = _pkg.Path(capture_json_path)
+    meta = _pkg.json.loads(cpath.read_text(encoding="utf-8"))
     st_rel = meta.get("activations_safetensors")
     explicit_sidecar_declared = isinstance(st_rel, str) and bool(st_rel.strip())
     expected_sha = (
@@ -338,7 +326,7 @@ def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], 
 
     st_path: Optional[Path] = None
     if explicit_sidecar_declared:
-        rel_p = Path(str(st_rel))
+        rel_p = _pkg.Path(str(st_rel))
         st_path = rel_p if rel_p.is_absolute() else (cpath.parent / rel_p)
         if not st_path.is_file():
             raise FileNotFoundError(
@@ -346,7 +334,7 @@ def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], 
                 f"but sidecar file {st_path} does not exist (refusing silent fallback)."
             )
     else:
-        default_st = Path(str(cpath) + ".activations.safetensors")
+        default_st = _pkg.Path(str(cpath) + ".activations.safetensors")
         if default_st.is_file():
             st_path = default_st
         elif expected_sha:
@@ -358,22 +346,22 @@ def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], 
     tensors: Dict[str, torch.Tensor] = {}
     if st_path is not None:
         raw_st_bytes = st_path.read_bytes()
-        opened_sha256 = hashlib.sha256(raw_st_bytes).hexdigest()
+        opened_sha256 = _pkg.hashlib.sha256(raw_st_bytes).hexdigest()
         if expected_sha and str(expected_sha).strip().lower() != opened_sha256.lower():
             raise ValueError(
                 f"Sidecar SHA-256 mismatch for {st_path}: expected {expected_sha}, got {opened_sha256}"
             )
-        np_map = safetensors_load_bytes(raw_st_bytes)
+        np_map = _pkg.safetensors_load_bytes(raw_st_bytes)
         for k, arr in np_map.items():
-            tensors[k] = torch.from_numpy(np.array(arr, dtype=np.float32))
+            tensors[k] = _pkg.torch.from_numpy(_pkg.np.array(arr, dtype=_pkg.np.float32))
         meta["_opened_sidecar_bytes_sha256"] = opened_sha256
         meta["_opened_sidecar_path"] = str(st_path.resolve())
-        meta["_opened_tensors_content_sha256"] = _compute_tensors_content_sha256(tensors)
+        meta["_opened_tensors_content_sha256"] = _pkg._compute_tensors_content_sha256(tensors)
     else:
         for l_str, rows in (meta.get("activations") or {}).items():
-            tensors[f"activations.{l_str}"] = torch.tensor(rows, dtype=torch.float32)
+            tensors[f"activations.{l_str}"] = _pkg.torch.tensor(rows, dtype=_pkg.torch.float32)
         for l_str, rows in (meta.get("residuals") or {}).items():
-            tensors[f"residuals.{l_str}"] = torch.tensor(rows, dtype=torch.float32)
+            tensors[f"residuals.{l_str}"] = _pkg.torch.tensor(rows, dtype=_pkg.torch.float32)
     return meta, tensors
 
 
@@ -385,7 +373,7 @@ def _verify_preloaded_bundle_provenance(
     """Fail-closed `R2-23` provenance check on `preloaded_bundle=(meta, tensors)`:
     requires a valid `_opened_sidecar_bytes_sha256` AND verifies `tensors` against the raw sidecar."""
     raw_opened_sha = meta.get("_opened_sidecar_bytes_sha256")
-    if not _is_valid_sha256_hex(raw_opened_sha):
+    if not _pkg._is_valid_sha256_hex(raw_opened_sha):
         raise ValueError(
             "preloaded_bundle lacks verified `_opened_sidecar_bytes_sha256`; "
             "load via `load_capture_bundle` from a `.safetensors` sidecar so raw SHA-256 provenance is bound."
@@ -394,17 +382,17 @@ def _verify_preloaded_bundle_provenance(
 
     st_cand: Optional[Path] = None
     if isinstance(meta.get("_opened_sidecar_path"), str) and meta["_opened_sidecar_path"].strip():
-        st_cand = Path(meta["_opened_sidecar_path"])
+        st_cand = _pkg.Path(meta["_opened_sidecar_path"])
     elif isinstance(meta.get("activations_safetensors"), str) and meta["activations_safetensors"].strip():
-        rel_p = Path(str(meta["activations_safetensors"]))
+        rel_p = _pkg.Path(str(meta["activations_safetensors"]))
         st_cand = rel_p if rel_p.is_absolute() else (cpath.parent / rel_p)
     else:
-        default_st = Path(str(cpath) + ".activations.safetensors")
+        default_st = _pkg.Path(str(cpath) + ".activations.safetensors")
         if default_st.is_file():
             st_cand = default_st
 
     if cpath.is_file():
-        disk_meta = json.loads(cpath.read_text(encoding="utf-8"))
+        disk_meta = _pkg.json.loads(cpath.read_text(encoding="utf-8"))
         disk_expected = (
             disk_meta.get("activations_safetensors_sha256")
             or disk_meta.get("sidecar_bytes_sha256")
@@ -416,19 +404,19 @@ def _verify_preloaded_bundle_provenance(
                 f"on-disk capture SHA-256 ({disk_expected})."
             )
         if st_cand is None and isinstance(disk_meta.get("activations_safetensors"), str) and disk_meta["activations_safetensors"].strip():
-            rel_d = Path(str(disk_meta["activations_safetensors"]))
+            rel_d = _pkg.Path(str(disk_meta["activations_safetensors"]))
             st_cand = rel_d if rel_d.is_absolute() else (cpath.parent / rel_d)
 
-    actual_tensors_sha = _compute_tensors_content_sha256(tensors)
+    actual_tensors_sha = _pkg._compute_tensors_content_sha256(tensors)
     recorded_tensors_sha = meta.get("_opened_tensors_content_sha256")
-    if isinstance(recorded_tensors_sha, str) and _is_valid_sha256_hex(recorded_tensors_sha):
+    if isinstance(recorded_tensors_sha, str) and _pkg._is_valid_sha256_hex(recorded_tensors_sha):
         if actual_tensors_sha != recorded_tensors_sha.strip().lower():
             raise ValueError(
                 "preloaded_bundle `tensors` content digest does not match `_opened_tensors_content_sha256` "
                 "from `load_capture_bundle` (in-memory tensor mutation detected)."
             )
         if st_cand is not None and st_cand.is_file():
-            disk_sha = hashlib.sha256(st_cand.read_bytes()).hexdigest().lower()
+            disk_sha = _pkg.hashlib.sha256(st_cand.read_bytes()).hexdigest().lower()
             if disk_sha != opened_sha:
                 raise ValueError(
                     f"preloaded_bundle sidecar SHA-256 mismatch vs {st_cand}: expected {opened_sha}, got {disk_sha}"
@@ -441,14 +429,14 @@ def _verify_preloaded_bundle_provenance(
             "was found to verify `tensors` against `_opened_sidecar_bytes_sha256`."
         )
     raw_st_bytes = st_cand.read_bytes()
-    disk_sha = hashlib.sha256(raw_st_bytes).hexdigest().lower()
+    disk_sha = _pkg.hashlib.sha256(raw_st_bytes).hexdigest().lower()
     if disk_sha != opened_sha:
         raise ValueError(
             f"preloaded_bundle sidecar SHA-256 mismatch vs {st_cand}: expected {opened_sha}, got {disk_sha}"
         )
-    np_map = safetensors_load_bytes(raw_st_bytes)
-    disk_tensors = {k: torch.from_numpy(np.array(arr, dtype=np.float32)) for k, arr in np_map.items()}
-    if actual_tensors_sha != _compute_tensors_content_sha256(disk_tensors):
+    np_map = _pkg.safetensors_load_bytes(raw_st_bytes)
+    disk_tensors = {k: _pkg.torch.from_numpy(_pkg.np.array(arr, dtype=_pkg.np.float32)) for k, arr in np_map.items()}
+    if actual_tensors_sha != _pkg._compute_tensors_content_sha256(disk_tensors):
         raise ValueError(
             f"preloaded_bundle `tensors` do not match deserialized `.safetensors` sidecar {st_cand} (unbound/tampered arrays)."
         )

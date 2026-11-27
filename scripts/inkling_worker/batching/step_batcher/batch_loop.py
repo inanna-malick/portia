@@ -1,36 +1,19 @@
 """Batched recurrent steps, cursor types, slot leases and sampling."""
 from __future__ import annotations
 
+from .. import step_batcher as _pkg
+
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
-import hashlib
-import math
-import struct
 
 import torch
 
-from ...kv_snapshots import create_inkling_loop_cache, enforce_no_record_past
-from ...sidecar_banks import SidecarMoEWrapper, sidecars_share_identical_pack
+from ...sidecar_banks import SidecarMoEWrapper
 from ..gpu_deflator import GpuVisit41DeflationStepper
-from .capture import (
-    _compute_per_head_global_span_mass_1tok,
-    compute_l23_post_sink_clause_mass_step,
-)
-from worker_common.banks import (
-    AnchorKind,
-    BASE_BANK,
-    LoopSiteKey,
-    coord_to_visit_step,
-    visit_step_to_coord,
-)
-from worker_common.inkling_loop_pass import (
-    LayerVisitResult,
-    VisitCallContext,
-    run_48_visit_pass,
-    upgrade_inkling_cache_inplace,
-)
+from worker_common.banks import AnchorKind, LoopSiteKey
+from worker_common.inkling_loop_pass import LayerVisitResult, VisitCallContext
 
 
 MAX_DEFLATED_SIBLINGS: int = 8
@@ -41,23 +24,23 @@ DEFAULT_DEFLATED_SIBLING_GAMMA: float = 1.0
 def compute_lane_basis_sha256(rows: Any) -> str:
     """Compute canonical lowercase SHA-256 hex over `[r, D]` `float32` basis rows (`-0.0 -> +0.0`),
     matching `portia_core::compute_lane_basis_sha256` bit-for-bit (`B1`)."""
-    if isinstance(rows, torch.Tensor):
+    if isinstance(rows, _pkg.torch.Tensor):
         if rows.numel() == 0:
             n_rows = int(rows.shape[0]) if rows.ndim >= 1 else 0
             width = int(rows.shape[1]) if rows.ndim >= 2 and n_rows > 0 else 0
-            return hashlib.sha256(struct.pack("<QQ", n_rows, width)).hexdigest()
-        t_f32 = rows.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            return _pkg.hashlib.sha256(_pkg.struct.pack("<QQ", n_rows, width)).hexdigest()
+        t_f32 = rows.detach().to(device="cpu", dtype=_pkg.torch.float32).contiguous()
     elif not rows:
-        return hashlib.sha256(struct.pack("<QQ", 0, 0)).hexdigest()
+        return _pkg.hashlib.sha256(_pkg.struct.pack("<QQ", 0, 0)).hexdigest()
     else:
-        t_f32 = torch.tensor(rows, dtype=torch.float32)
+        t_f32 = _pkg.torch.tensor(rows, dtype=_pkg.torch.float32)
     if t_f32.ndim != 2 or int(t_f32.shape[0]) == 0:
-        return hashlib.sha256(struct.pack("<QQ", 0, 0)).hexdigest()
+        return _pkg.hashlib.sha256(_pkg.struct.pack("<QQ", 0, 0)).hexdigest()
     n_rows, width = int(t_f32.shape[0]), int(t_f32.shape[1])
-    clean = torch.where(t_f32 == 0.0, torch.zeros_like(t_f32), t_f32).contiguous()
+    clean = _pkg.torch.where(t_f32 == 0.0, _pkg.torch.zeros_like(t_f32), t_f32).contiguous()
     vals = clean.reshape(-1).tolist()
-    payload = struct.pack("<QQ", n_rows, width) + struct.pack(f"<{len(vals)}f", *vals)
-    return hashlib.sha256(payload).hexdigest()
+    payload = _pkg.struct.pack("<QQ", n_rows, width) + _pkg.struct.pack(f"<{len(vals)}f", *vals)
+    return _pkg.hashlib.sha256(payload).hexdigest()
 
 
 _CANONICAL_ANCHOR_KINDS: dict[str, str] = {
@@ -72,9 +55,9 @@ _CANONICAL_ANCHOR_KINDS: dict[str, str] = {
 
 def normalize_anchor_kind(raw_kind: Any) -> str:
     key = str(raw_kind).strip().lower()
-    if key not in _CANONICAL_ANCHOR_KINDS:
+    if key not in _pkg._CANONICAL_ANCHOR_KINDS:
         raise ValueError(f"Unsupported ExoAnchorKind {raw_kind!r}")
-    return _CANONICAL_ANCHOR_KINDS[key]
+    return _pkg._CANONICAL_ANCHOR_KINDS[key]
 
 
 _TURN_EFFORT_PRESETS: dict[str, float] = {
@@ -104,7 +87,7 @@ def _parse_optional_turn_effort(raw_effort: Any) -> float | None:
             return float(raw_effort) / 1000.0
         raise ValueError(f"MilliScalar integer effort {raw_effort} out of 0..999")
     if isinstance(raw_effort, float):
-        if not math.isfinite(raw_effort):
+        if not _pkg.math.isfinite(raw_effort):
             raise ValueError(f"Non-finite effort {raw_effort!r}")
         if 0.0 <= raw_effort < 1.0:
             return float(raw_effort)
@@ -113,14 +96,14 @@ def _parse_optional_turn_effort(raw_effort: Any) -> float | None:
         raise ValueError(f"Float effort {raw_effort} must lie in [0.0, 1.0)")
     if isinstance(raw_effort, str):
         key = raw_effort.strip().lower()
-        if key in _TURN_EFFORT_PRESETS:
-            return _TURN_EFFORT_PRESETS[key]
+        if key in _pkg._TURN_EFFORT_PRESETS:
+            return _pkg._TURN_EFFORT_PRESETS[key]
         if key.isdigit():
             iv = int(key)
             if 0 <= iv <= 999:
                 return float(iv) / 1000.0
         fv = float(key)
-        if not math.isfinite(fv) or not 0.0 <= fv < 1.0:
+        if not _pkg.math.isfinite(fv) or not 0.0 <= fv < 1.0:
             raise ValueError(f"String effort {raw_effort!r} must parse into [0.0, 1.0)")
         return fv
     raise ValueError(f"Unsupported effort value {raw_effort!r}")
@@ -239,7 +222,7 @@ class _BatchLoop:
                 span_sum = 0
                 matched_sc = []
                 for p_i in passes:
-                    vs = coord_to_visit_step(LoopSiteKey(layer=layer_idx, visit=p_i), topo)
+                    vs = _pkg.coord_to_visit_step(_pkg.LoopSiteKey(layer=layer_idx, visit=p_i), topo)
                     if vs in smap:
                         sc = smap[vs]
                         matched_sc.append(sc)
@@ -248,7 +231,7 @@ class _BatchLoop:
                     continue
                 first_sc = matched_sc[0]
                 same_w = len(matched_sc) == len(passes) and all(
-                    sidecars_share_identical_pack(first_sc, sc)
+                    _pkg.sidecars_share_identical_pack(first_sc, sc)
                     for sc in matched_sc[1:]
                 )
                 eff_span = int(first_sc.w_gate.shape[0]) if same_w else span_sum
@@ -282,7 +265,7 @@ class _BatchLoop:
             out_custom: torch.Tensor | None = None
             for idx, (sb_item, b_key) in enumerate(zip(slot_sidecar_banks, resolved_banks)):
                 eff_sb_i = sb_item if sb_item is not None else default_sb
-                if not eff_sb_i.is_mounted or (b_key == BASE_BANK and not eff_sb_i._permanent_static):
+                if not eff_sb_i.is_mounted or (b_key == _pkg.BASE_BANK and not eff_sb_i._permanent_static):
                     continue
                 patched_i = eff_sb_i.apply_visit_step(
                     b_key,
@@ -298,10 +281,10 @@ class _BatchLoop:
         sb = default_sb
         if not sb.is_mounted:
             return post_mlp_batch
-        if all(b == BASE_BANK and not sb._permanent_static for b in resolved_banks):
+        if all(b == _pkg.BASE_BANK and not sb._permanent_static for b in resolved_banks):
             return post_mlp_batch
 
-        coord = visit_step_to_coord(v_step, self.engine.topology)
+        coord = _pkg.visit_step_to_coord(v_step, self.engine.topology)
         wrapper = self._layer_wrappers.get(layer_idx) if self._can_use_layer_wrappers else None
 
         # Group batch indices by `resolved_bank` so identical banks share 1 vectorized sidecar pass:
@@ -311,14 +294,14 @@ class _BatchLoop:
 
         out = post_mlp_batch.clone()
         for b_key, indices in groups.items():
-            if b_key == BASE_BANK and not sb._permanent_static:
+            if b_key == _pkg.BASE_BANK and not sb._permanent_static:
                 continue
             if len(indices) == len(resolved_banks):
                 sub_post = post_mlp_batch
                 sub_z = z_pre_batch
             else:
-                idx_t = torch.cat(
-                    [torch.full((1,), i, dtype=torch.long, device=post_mlp_batch.device) for i in indices],
+                idx_t = _pkg.torch.cat(
+                    [_pkg.torch.full((1,), i, dtype=_pkg.torch.long, device=post_mlp_batch.device) for i in indices],
                     dim=0,
                 )
                 sub_post = post_mlp_batch.index_select(0, idx_t)
@@ -326,7 +309,7 @@ class _BatchLoop:
 
             if wrapper is not None:
                 swapped = wrapper.swap_bank(b_key)
-                if swapped == BASE_BANK or not wrapper.is_pass_active(coord.visit):
+                if swapped == _pkg.BASE_BANK or not wrapper.is_pass_active(coord.visit):
                     patched = sub_post
                 else:
                     delta = wrapper.forward_sidecar_delta(sub_z, pass_idx=coord.visit)
@@ -342,8 +325,6 @@ class _BatchLoop:
 
     def step_decode_batch(self, cursors: list[BatchStepCursor]) -> list[BatchStepResult]:
         """Step `B >= 1` active `q_len = 1` decode cursors in one `[B, 1, D]` trunk/MoE/LM-head pass."""
-        from . import execute_visit_subblocks
-
         if not cursors:
             return []
 
@@ -374,7 +355,7 @@ class _BatchLoop:
             v_i
             for v_i in range(total_steps)
             if not getattr(
-                eng.text_model.layers[visit_step_to_coord(v_i, topo).layer].self_attn,
+                eng.text_model.layers[_pkg.visit_step_to_coord(v_i, topo).layer].self_attn,
                 "is_sliding",
                 False,
             )
@@ -386,13 +367,13 @@ class _BatchLoop:
             for cur in cursors:
                 eng._ensure_slot_resident(cur.slot)
                 if cur.slot.cache is None:
-                    cur.slot.cache = create_inkling_loop_cache(cfg, device=dev)
+                    cur.slot.cache = _pkg.create_inkling_loop_cache(cfg, device=dev)
                 else:
-                    upgrade_inkling_cache_inplace(cur.slot.cache, cfg, device=dev)
-                enforce_no_record_past(cur.slot.cache)
+                    _pkg.upgrade_inkling_cache_inplace(cur.slot.cache, cfg, device=dev)
+                _pkg.enforce_no_record_past(cur.slot.cache)
                 past_seen = int(cur.slot.cache.get_seq_length())
                 prev_seq_lens.append(past_seen)
-                pos_ids_per_slot.append(torch.full((1, 1), past_seen, dtype=torch.long, device=dev))
+                pos_ids_per_slot.append(_pkg.torch.full((1, 1), past_seen, dtype=_pkg.torch.long, device=dev))
                 resolved_banks.append(cur.resolved_bank)
                 cur_sb = (
                     cur.sidecar_bank
@@ -404,29 +385,29 @@ class _BatchLoop:
                 st_map: dict[int, str] = {}
                 if cur.capture_sites:
                     for coord in cur.capture_sites:
-                        st_map[coord_to_visit_step(coord, topo)] = coord.to_canonical_wire_key()
+                        st_map[_pkg.coord_to_visit_step(coord, topo)] = coord.to_canonical_wire_key()
                 site_targets_per_slot.append(st_map)
 
                 lt_map: dict[int, str] = {}
                 if cur.capture_layers:
                     for lid in cur.capture_layers:
                         if 0 <= int(lid) < topo.total_physical_layers:
-                            vs = coord_to_visit_step(LoopSiteKey(layer=int(lid), visit=0), topo)
+                            vs = _pkg.coord_to_visit_step(_pkg.LoopSiteKey(layer=int(lid), visit=0), topo)
                             lt_map[vs] = str(int(lid))
                 layer_targets_per_slot.append(lt_map)
 
                 if cur.anchor_site_steps:
                     n_anc = len(cur.anchor_site_steps)
                     anchor_step_pos_per_slot.append({int(s): i for i, s in enumerate(cur.anchor_site_steps)})
-                    anchor_z_per_slot.append(torch.empty((n_anc, eng.d_model), dtype=torch.bfloat16, device=dev))
-                    anchor_h_per_slot.append(torch.empty((n_anc, eng.d_model), dtype=torch.bfloat16, device=dev))
-                    anchor_r_ids_per_slot.append(torch.full((n_anc, 8), 255, dtype=torch.int32, device=dev))
-                    anchor_r_w_per_slot.append(torch.zeros((n_anc, 8), dtype=torch.float32, device=dev))
+                    anchor_z_per_slot.append(_pkg.torch.empty((n_anc, eng.d_model), dtype=_pkg.torch.bfloat16, device=dev))
+                    anchor_h_per_slot.append(_pkg.torch.empty((n_anc, eng.d_model), dtype=_pkg.torch.bfloat16, device=dev))
+                    anchor_r_ids_per_slot.append(_pkg.torch.full((n_anc, 8), 255, dtype=_pkg.torch.int32, device=dev))
+                    anchor_r_w_per_slot.append(_pkg.torch.zeros((n_anc, 8), dtype=_pkg.torch.float32, device=dev))
                     if cur.anchor_named_spans and global_visits_tuple:
                         anchor_g_attn_per_slot.append(
-                            torch.zeros(
+                            _pkg.torch.zeros(
                                 (len(global_visits_tuple), n_global_heads, len(cur.anchor_named_spans)),
-                                dtype=torch.float32,
+                                dtype=_pkg.torch.float32,
                                 device=dev,
                             )
                         )
@@ -441,10 +422,10 @@ class _BatchLoop:
                     anchor_g_attn_per_slot.append(None)
 
             any_anchor_capture = any(m is not None for m in anchor_step_pos_per_slot)
-            results = [BatchStepResult(logits_1d=torch.empty(0)) for _ in range(b_sz)]
+            results = [_pkg.BatchStepResult(logits_1d=_pkg.torch.empty(0)) for _ in range(b_sz)]
 
             def _vec_1d(t_1d: torch.Tensor) -> list[float]:
-                return [float(x) for x in t_1d.detach().to("cpu", dtype=torch.float32).tolist()]
+                return [float(x) for x in t_1d.detach().to("cpu", dtype=_pkg.torch.float32).tolist()]
 
             def _attn_and_post_conv_batched(
                 ctx: VisitCallContext,
@@ -470,7 +451,7 @@ class _BatchLoop:
                         and cur.clause_mass_acc is not None
                     ):
                         full_k_b = cur.slot.cache.layers[c_idx].keys
-                        compute_l23_post_sink_clause_mass_step(
+                        _pkg.compute_l23_post_sink_clause_mass_step(
                             lyr.self_attn,
                             q_b,
                             pos_ids_per_slot[b_i],
@@ -480,7 +461,7 @@ class _BatchLoop:
                         )
                     g_buf = anchor_g_attn_per_slot[b_i]
                     if g_pos is not None and g_buf is not None and cur.anchor_named_spans:
-                        _compute_per_head_global_span_mass_1tok(
+                        _pkg._compute_per_head_global_span_mass_1tok(
                             lyr.self_attn,
                             q_b,
                             pos_ids_per_slot[b_i],
@@ -489,7 +470,7 @@ class _BatchLoop:
                             g_buf[g_pos],
                         )
                     attn_parts.append(ac_b)
-                return attn_parts[0] if b_sz == 1 else torch.cat(attn_parts, dim=0)
+                return attn_parts[0] if b_sz == 1 else _pkg.torch.cat(attn_parts, dim=0)
 
             def _post_mlp_conv_batched(ctx: VisitCallContext, mlp_out: torch.Tensor) -> torch.Tensor:
                 post_parts = [
@@ -498,7 +479,7 @@ class _BatchLoop:
                     )
                     for b_i in range(b_sz)
                 ]
-                return post_parts[0] if b_sz == 1 else torch.cat(post_parts, dim=0)
+                return post_parts[0] if b_sz == 1 else _pkg.torch.cat(post_parts, dim=0)
 
             def _sidecar_hook(
                 v_step: int,
@@ -519,7 +500,7 @@ class _BatchLoop:
                 want_router_here = any_anchor_capture and any(
                     m is not None and ctx.visit_idx in m for m in anchor_step_pos_per_slot
                 )
-                v_res = execute_visit_subblocks(
+                v_res = _pkg.execute_visit_subblocks(
                     ctx,
                     attn_and_post_conv_fn=_attn_and_post_conv_batched,
                     post_mlp_conv_fn=_post_mlp_conv_batched,
@@ -571,8 +552,8 @@ class _BatchLoop:
                         z_buf = anchor_z_per_slot[b_i]
                         h_buf = anchor_h_per_slot[b_i]
                         assert z_buf is not None and h_buf is not None
-                        z_buf[anc_pos].copy_(z_pre[b_i, 0].detach().to(dtype=torch.bfloat16))
-                        h_buf[anc_pos].copy_(h_out[b_i, 0].detach().to(dtype=torch.bfloat16))
+                        z_buf[anc_pos].copy_(z_pre[b_i, 0].detach().to(dtype=_pkg.torch.bfloat16))
+                        h_buf[anc_pos].copy_(h_out[b_i, 0].detach().to(dtype=_pkg.torch.bfloat16))
                         r_ids_buf = anchor_r_ids_per_slot[b_i]
                         r_w_buf = anchor_r_w_per_slot[b_i]
                         if (
@@ -584,8 +565,8 @@ class _BatchLoop:
                             ri_b = v_res.router_indices.view(b_sz, -1)[b_i]
                             rw_b = v_res.router_weights.view(b_sz, -1)[b_i]
                             k_cp = min(8, int(ri_b.shape[0]))
-                            r_ids_buf[anc_pos, :k_cp].copy_(ri_b[:k_cp].to(dtype=torch.int32))
-                            r_w_buf[anc_pos, :k_cp].copy_(rw_b[:k_cp].to(dtype=torch.float32))
+                            r_ids_buf[anc_pos, :k_cp].copy_(ri_b[:k_cp].to(dtype=_pkg.torch.int32))
+                            r_w_buf[anc_pos, :k_cp].copy_(rw_b[:k_cp].to(dtype=_pkg.torch.float32))
 
                 return v_res
 
@@ -604,7 +585,7 @@ class _BatchLoop:
                     )
                     for i, sb_i in enumerate(slot_sidecar_banks)
                 ]
-                return torch.cat(parts, dim=0)
+                return _pkg.torch.cat(parts, dim=0)
 
             def _batched_unembed_overlay(normed_h: torch.Tensor, raw_l: torch.Tensor) -> torch.Tensor:
                 if same_sb:
@@ -617,19 +598,19 @@ class _BatchLoop:
                     )
                     for i, sb_i in enumerate(slot_sidecar_banks)
                 ]
-                return torch.cat(parts, dim=0)
+                return _pkg.torch.cat(parts, dim=0)
 
-            with torch.no_grad():
+            with _pkg.torch.no_grad():
                 input_ids = (
-                    torch.full((1, 1), int(cursors[0].token_id), dtype=torch.long, device=dev)
+                    _pkg.torch.full((1, 1), int(cursors[0].token_id), dtype=_pkg.torch.long, device=dev)
                     if b_sz == 1
-                    else torch.cat(
-                        [torch.full((1, 1), int(c.token_id), dtype=torch.long, device=dev) for c in cursors],
+                    else _pkg.torch.cat(
+                        [_pkg.torch.full((1, 1), int(c.token_id), dtype=_pkg.torch.long, device=dev) for c in cursors],
                         dim=0,
                     )
                 )
-                position_ids = pos_ids_per_slot[0] if b_sz == 1 else torch.cat(pos_ids_per_slot, dim=0)
-                pass_out = run_48_visit_pass(
+                position_ids = pos_ids_per_slot[0] if b_sz == 1 else _pkg.torch.cat(pos_ids_per_slot, dim=0)
+                pass_out = _pkg.run_48_visit_pass(
                     eng.model,
                     input_ids,
                     position_ids=position_ids,

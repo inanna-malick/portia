@@ -1,19 +1,12 @@
 """Step kinematics and sublayer microcircuit attribution."""
 from __future__ import annotations
 
+from .. import latent_scope as _pkg
+
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from sklearn.decomposition import PCA
-from sklearn.metrics.pairwise import cosine_similarity
-import numpy as np
 import torch
-import torch.nn.functional as F
 
-from ...model_hooks import (
-    _get_norm_eps,
-    _resolve_language_config,
-    reconstruct_gqa_layer_head_writes,
-)
 from .records import (
     AttentionHeadDLARecord,
     MLPNeuronDLARecord,
@@ -89,12 +82,12 @@ class _StepAttribution:
             step_tags = ["prompt"]
             step_top1 = [""]
 
-        mat = torch.stack(step_vecs, dim=0)  # [S, d_model]
-        norms = torch.linalg.norm(mat, dim=-1) + 1e-12
-        mat_np = mat.cpu().numpy().astype(np.float64)
+        mat = _pkg.torch.stack(step_vecs, dim=0)  # [S, d_model]
+        norms = _pkg.torch.linalg.norm(mat, dim=-1) + 1e-12
+        mat_np = mat.cpu().numpy().astype(_pkg.np.float64)
 
         # Off-the-shelf `sklearn.metrics.pairwise.cosine_similarity`
-        rec_mat = cosine_similarity(mat_np)
+        rec_mat = _pkg.cosine_similarity(mat_np)
 
         n_s = len(step_vecs)
         adj_cos: List[float] = []
@@ -109,30 +102,30 @@ class _StepAttribution:
                 jump_deg.append(90.0)
                 dark_fracs.append(float(self.dark_energy_fraction(mat[0]).item()))
             else:
-                c1 = float(np.clip(rec_mat[s_i, s_i - 1], -1.0, 1.0))
+                c1 = float(_pkg.np.clip(rec_mat[s_i, s_i - 1], -1.0, 1.0))
                 adj_cos.append(c1)
-                c2 = float(np.clip(rec_mat[s_i, s_i - 2], -1.0, 1.0)) if s_i >= 2 else c1
+                c2 = float(_pkg.np.clip(rec_mat[s_i, s_i - 2], -1.0, 1.0)) if s_i >= 2 else c1
                 lag2_cos.append(c2)
-                jump_deg.append(float(np.degrees(np.arccos(c1))))
+                jump_deg.append(float(_pkg.np.degrees(_pkg.np.arccos(c1))))
                 delta_h = mat[s_i] - mat[s_i - 1]
                 dark_fracs.append(float(self.dark_energy_fraction(delta_h).item()))
 
         # Off-the-shelf `sklearn.decomposition.PCA` on unit-normalized 1024-D vectors
-        unit_np = mat_np / (np.linalg.norm(mat_np, axis=-1, keepdims=True) + 1e-12)
+        unit_np = mat_np / (_pkg.np.linalg.norm(mat_np, axis=-1, keepdims=True) + 1e-12)
         if n_s >= 2:
             n_comp = min(2, n_s)
-            pca = PCA(n_components=n_comp)
+            pca = _pkg.PCA(n_components=n_comp)
             coords_2d = pca.fit_transform(unit_np)
             if n_comp == 1:
-                coords_2d = np.column_stack([coords_2d[:, 0], np.zeros(n_s)])
+                coords_2d = _pkg.np.column_stack([coords_2d[:, 0], _pkg.np.zeros(n_s)])
             var_ratios = [float(v) for v in pca.explained_variance_ratio_]
             while len(var_ratios) < 2:
                 var_ratios.append(0.0)
 
             centered = unit_np - unit_np.mean(axis=0, keepdims=True)
-            _, s_svd, _ = np.linalg.svd(centered, full_matrices=False)
+            _, s_svd, _ = _pkg.np.linalg.svd(centered, full_matrices=False)
             eigvals = s_svd**2
-            d_eff = float((np.sum(eigvals) ** 2) / (np.sum(eigvals**2) + 1e-12))
+            d_eff = float((_pkg.np.sum(eigvals) ** 2) / (_pkg.np.sum(eigvals**2) + 1e-12))
             pca_2d = [(float(r[0]), float(r[1])) for r in coords_2d]
         else:
             d_eff = 1.0
@@ -146,7 +139,7 @@ class _StepAttribution:
             or sum(1 for t in step_tags if t in ("backtrack_clause", "repeat_orbit")) >= 2
         )
 
-        return UnsupervisedKinematicsReport(
+        return _pkg.UnsupervisedKinematicsReport(
             layer=l_use,
             num_steps=n_s,
             step_labels=step_labels,
@@ -268,13 +261,13 @@ class _StepAttribution:
         all_hs = out.hidden_states
         h_embed = all_hs[0][0, t].float()
         h_final_t = final_in_box.get("h_final", all_hs[-1][0, t].float())
-        eps_final = _get_norm_eps(self.final_norm_mod, model=self.model)
-        rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + eps_final).item())
+        eps_final = _pkg._get_norm_eps(self.final_norm_mod, model=self.model)
+        rms_final = float(_pkg.torch.sqrt(_pkg.torch.mean(h_final_t * h_final_t) + eps_final).item())
 
         # Exact TransformerLens Direct Logit Attribution readout direction:
         # `u_dla = (gamma_final * (W_U[aid] - W_U[bid])) / rms_final`
         u_dla = ((self.w_u_eff[aid] - self.w_u_eff[bid]).to(self.device) / rms_final)
-        embed_dla = float(torch.dot(h_embed, u_dla).item())
+        embed_dla = float(_pkg.torch.dot(h_embed, u_dla).item())
 
         sublayer_rows: List[SublayerDLARow] = []
         all_neuron_records: List[MLPNeuronDLARecord] = []
@@ -287,18 +280,18 @@ class _StepAttribution:
             dh_attn = attn_delta_box[l_idx]
             dh_mlp = mlp_delta_box[l_idx]
 
-            norm_prev = float(torch.linalg.norm(h_prev).item()) + 1e-12
-            norm_cur = float(torch.linalg.norm(h_cur).item()) + 1e-12
-            norm_a = float(torch.linalg.norm(dh_attn).item())
-            norm_m = float(torch.linalg.norm(dh_mlp).item())
+            norm_prev = float(_pkg.torch.linalg.norm(h_prev).item()) + 1e-12
+            norm_cur = float(_pkg.torch.linalg.norm(h_cur).item()) + 1e-12
+            norm_a = float(_pkg.torch.linalg.norm(dh_attn).item())
+            norm_m = float(_pkg.torch.linalg.norm(dh_mlp).item())
 
             cos_layer = float(
-                torch.clamp(torch.dot(h_cur, h_prev) / (norm_cur * norm_prev), -1.0, 1.0).item()
+                _pkg.torch.clamp(_pkg.torch.dot(h_cur, h_prev) / (norm_cur * norm_prev), -1.0, 1.0).item()
             )
-            ang_deg = float(np.degrees(np.arccos(cos_layer))) if l_idx > 0 else 0.0
+            ang_deg = float(_pkg.np.degrees(_pkg.np.arccos(cos_layer))) if l_idx > 0 else 0.0
 
-            dla_a = float(torch.dot(dh_attn, u_dla).item())
-            dla_m = float(torch.dot(dh_mlp, u_dla).item())
+            dla_a = float(_pkg.torch.dot(dh_attn, u_dla).item())
+            dla_m = float(_pkg.torch.dot(dh_mlp, u_dla).item())
             tot_dla = dla_a + dla_m
 
             if l_idx >= 6 and tot_dla > peak_dla_val:
@@ -309,7 +302,7 @@ class _StepAttribution:
             dark_m = float(self.dark_energy_fraction(dh_mlp).item())
 
             sublayer_rows.append(
-                SublayerDLARow(
+                _pkg.SublayerDLARow(
                     layer=l_idx,
                     layer_type=self.layer_types[l_idx],
                     attn_dla=dla_a,
@@ -334,16 +327,16 @@ class _StepAttribution:
 
             gate_pre = w_gate @ x_in
             up_pre = w_up @ x_in
-            act = F.silu(gate_pre) * up_pre  # [d_ff]
-            col_norms = torch.linalg.norm(w_down, dim=0)
-            write_norms_1024d = torch.abs(act) * col_norms
+            act = _pkg.F.silu(gate_pre) * up_pre  # [d_ff]
+            col_norms = _pkg.torch.linalg.norm(w_down, dim=0)
+            write_norms_1024d = _pkg.torch.abs(act) * col_norms
 
             u_mlp_turn = dh_mlp / (norm_m + 1e-12)
             proj_turn = act * (w_down.T @ u_mlp_turn)
             dla_cols = act * (w_down.T @ u_dla)  # exact neuron DLA!
 
-            top_pos_i = torch.topk(dla_cols, k=min(15, dla_cols.shape[0])).indices.tolist()
-            top_neg_i = torch.topk(
+            top_pos_i = _pkg.torch.topk(dla_cols, k=min(15, dla_cols.shape[0])).indices.tolist()
+            top_neg_i = _pkg.torch.topk(
                 dla_cols, k=min(15, dla_cols.shape[0]), largest=False
             ).indices.tolist()
 
@@ -359,7 +352,7 @@ class _StepAttribution:
                 push_toks = self._posthoc_col_token_cache[cache_key]
 
                 all_neuron_records.append(
-                    MLPNeuronDLARecord(
+                    _pkg.MLPNeuronDLARecord(
                         layer=l_idx,
                         layer_type=self.layer_types[l_idx],
                         col_idx=int(c_i),
@@ -392,7 +385,7 @@ class _StepAttribution:
             self.tokenizer.decode([tid]).replace("\n", "\\n") for tid in tok_id_list
         ]
 
-        cfg = _resolve_language_config(self.model)
+        cfg = _pkg._resolve_language_config(self.model)
         n_heads = int(cfg.num_attention_heads)
         n_kv_heads = int(cfg.num_key_value_heads)
         head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // n_heads))
@@ -403,7 +396,7 @@ class _StepAttribution:
                 continue
             sa = self.layers[l_idx].self_attn
             x_sa_in, pos_emb = sa_in_box[l_idx]
-            gqa_layer = reconstruct_gqa_layer_head_writes(
+            gqa_layer = _pkg.reconstruct_gqa_layer_head_writes(
                 sa,
                 x_sa_in,
                 pos_emb,
@@ -422,10 +415,10 @@ class _StepAttribution:
                 probs_h = probs_per_head[h]
                 dh_head = dh_per_head[h]
 
-                h_dla = float(torch.dot(dh_head, u_dla).item())
-                h_write_norm = float(torch.linalg.norm(dh_head).item())
+                h_dla = float(_pkg.torch.dot(dh_head, u_dla).item())
+                h_write_norm = float(_pkg.torch.linalg.norm(dh_head).item())
 
-                top_p, top_pos = torch.topk(probs_h, k=min(4, t + 1))
+                top_p, top_pos = _pkg.torch.topk(probs_h, k=min(4, t + 1))
                 top_toks: List[Dict[str, Any]] = []
                 for p_v, pos_i in zip(top_p.tolist(), top_pos.tolist()):
                     pos_int = int(pos_i)
@@ -439,7 +432,7 @@ class _StepAttribution:
                     )
 
                 head_records.append(
-                    AttentionHeadDLARecord(
+                    _pkg.AttentionHeadDLARecord(
                         layer=l_idx,
                         head_idx=h,
                         kv_head_idx=h_kv,
@@ -454,7 +447,7 @@ class _StepAttribution:
         head_records.sort(key=lambda r: abs(r.dla_score), reverse=True)
         total_summed_dla = embed_dla + sum(r.total_layer_dla for r in sublayer_rows)
 
-        return MicroAttributionReport(
+        return _pkg.MicroAttributionReport(
             token_pos=t,
             cand_a_token=a_str,
             cand_b_token=b_str,
