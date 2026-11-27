@@ -170,6 +170,7 @@ fn write_harvest_qwen3_ckpt(dir: &Path, include_config: bool, include_norm: bool
             "intermediate_size": HARVEST_M,
             "max_position_embeddings": 2048,
             "model_type": "qwen3",
+            "num_hidden_layers": HARVEST_LAYERS,
             "num_attention_heads": HARVEST_Q_HEADS,
             "num_key_value_heads": HARVEST_KV_HEADS,
             "rms_norm_eps": 1e-6,
@@ -532,13 +533,13 @@ for line in sys.stdin:
                 "rms_norm_eps": 1e-6,
                 "query_layout": "plain",
                 "tie_word_embeddings": True,
-                "hidden_size": D,
-                "intermediate_size": 64,
-                "num_hidden_layers": 2,
-                "num_attention_heads": 2,
-                "num_key_value_heads": 1,
-                "head_dim": 8,
-                "vocab_size": 32,
+                "hidden_size": 1024,
+                "intermediate_size": 3072,
+                "num_hidden_layers": 28,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 151936,
             }
         resp = {
             "status": "runtime_metadata",
@@ -1458,7 +1459,7 @@ fn build_full_qwen3_tokenizer_json() -> &'static str {
 fn write_physical_qwen3_ckpt_for_bf16_gate(dir: &Path) -> Vec<f32> {
     fs::create_dir_all(dir).expect("create physical bf16 checkpoint dir");
     let cfg = serde_json::json!({
-        "_name_or_path": "Qwen/Qwen3-0.6B-Base",
+        "_name_or_path": "custom/qwen3-base",
         "architectures": ["Qwen3ForCausalLM"],
         "attention_bias": false,
         "attention_dropout": 0.0,
@@ -1472,6 +1473,7 @@ fn write_physical_qwen3_ckpt_for_bf16_gate(dir: &Path) -> Vec<f32> {
         "max_position_embeddings": 2048,
         "max_window_layers": PHYS_LAYERS,
         "model_type": "qwen3",
+        "num_hidden_layers": PHYS_LAYERS,
         "num_attention_heads": PHYS_Q_HEADS,
         "num_key_value_heads": PHYS_KV_HEADS,
         "rms_norm_eps": 1e-6,
@@ -1616,7 +1618,7 @@ fn test_b3_wsm_bf16_gate_native_only_and_vocab_patches_physical_checkpoint_verif
     //      `down_cols[1] = +8.0`) fails closed (`!status.success()`, `gate_holds == false`).
     let build_native_only_bytes = |active_perturb: bool| -> Vec<u8> {
         let base_manifest = WireCartridgeManifestJson {
-            model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
+            model_id: Some("custom/qwen3-base".into()),
             base_intermediate_size: PHYS_M,
             widened_slots: 0,
             ..Default::default()
@@ -1667,7 +1669,7 @@ fn test_b3_wsm_bf16_gate_native_only_and_vocab_patches_physical_checkpoint_verif
         }
 
         let manifest = WireCartridgeManifestJson {
-            model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
+            model_id: Some("custom/qwen3-base".into()),
             base_intermediate_size: PHYS_M,
             widened_slots: 2,
             permanent_static: BTreeMap::from([(
@@ -1710,7 +1712,7 @@ fn test_b3_wsm_bf16_gate_native_only_and_vocab_patches_physical_checkpoint_verif
                 "--model",
                 ckpt_dir.to_str().expect("utf-8"),
                 "--model-family",
-                "Qwen/Qwen3-0.6B-Base",
+                "custom/qwen3-base",
                 "--cartridge",
                 cart.to_str().expect("utf-8"),
                 "--num-prefixes",
