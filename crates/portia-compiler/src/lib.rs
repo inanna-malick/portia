@@ -25,7 +25,7 @@ pub mod model_identity;
 pub mod numerics;
 pub mod phase_mmu;
 pub mod solvers;
-pub mod tensor_vm;
+pub use portia_tensor_vm as tensor_vm;
 pub mod wire;
 
 pub use lowering::bisimulation;

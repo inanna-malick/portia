@@ -1,4 +1,4 @@
-//! Model-Based Property-Testing & Multi-Tokenizer Differential Suite for `portia_compiler::tensor_vm`.
+//! Model-Based Property-Testing & Multi-Tokenizer Differential Suite for `portia_tensor_vm`.
 //!
 //! Exercises `>= 2,400` randomized cases across `Qwen`-style single-digit, `Falcon`-style space-glued,
 //! and `Phi/SmolLM`-style `1..4`-digit BPE tokenizers against independent reference evaluators:
@@ -9,7 +9,7 @@
 //! 3. `IFEval` synchronous Mealy counters & state-exact constraint masks verified for exact
 //!    BPE-chunk homomorphism (`Qwen == Falcon == Phi == byte reference`) and `< 0.2s` / `< 1 MB` budgets.
 
-use portia_compiler::tensor_vm::{
+use portia_tensor_vm::{
     build_falcon_space_glued_vocab, build_phi_multidigit_vocab, build_qwen_single_digit_vocab,
     compile_bpe_chunk_lexer_from_tokenizer_json, compile_tensor_vm_bundle,
     compile_tensor_vm_from_tokenizer_json, ConstraintSpec, CounterIndex, DivisionMode,

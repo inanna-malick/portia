@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/portia-core",
     "crates/portia-compiler",
+    "crates/portia-tensor-vm",
     "crates/portia-exo",
     "crates/portia-nursery",
     "crates/portia-rust-ast",

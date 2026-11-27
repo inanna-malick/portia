@@ -4,7 +4,7 @@
 //! or explicit `(token_id, piece_bytes)` vocabulary in `< 0.2s` into a fixed `[VocabSize, NUM_LEX_ATTRS]`
 //! `i32` lookup table plus canonical `Base-1000` `digit_emit_table` projections.
 
-use crate::tensor_vm::{
+use crate::{
     automaton::{CompiledMealyTables, MealyTokenClassAssignment},
     TensorVmError,
 };

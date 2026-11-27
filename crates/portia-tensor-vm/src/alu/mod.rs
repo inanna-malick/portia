@@ -6,7 +6,7 @@
 //! modes (`Boolean`, `Dyck`, `SequenceSort`) over a unified `[Batch, STACK_DEPTH, STACK_WIDTH]`
 //! one-hot-indexed register file.
 
-use crate::tensor_vm::{
+use crate::{
     lexer::{
         CompiledLexerTables, DigitEmitTables, MicroOp, MicroOpKind, BOOL_KW_STATE_AND,
         BOOL_KW_STATE_FALSE, BOOL_KW_STATE_NOT, BOOL_KW_STATE_OR, BOOL_KW_STATE_OTHER_WORD,

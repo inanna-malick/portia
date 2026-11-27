@@ -7,7 +7,7 @@
 //! (`<|im_start|>assistant\n`, `</think>\n\n`, `Assistant:`), prompt integer parsing, and
 //! Aho-Corasick prompt rule-latch + multi-keyword automata into compact `.safetensors` tables.
 
-use crate::tensor_vm::lexer::EMIT_ROW_WIDTH;
+use crate::lexer::EMIT_ROW_WIDTH;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 

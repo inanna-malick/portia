@@ -1,6 +1,6 @@
 //! `TensorVmBundle` Compiler, `.safetensors` Serializer, & Verified Loader (`tensor_vm::bundle`).
 
-use crate::tensor_vm::{
+use crate::{
     alu::{
         CompiledAluTables, FRAC_LIMBS, MAX_EMIT_TOKENS, NUM_LIMBS, STACK_DEPTH, STACK_WIDTH,
     },
@@ -578,8 +578,8 @@ impl TensorVmBundle {
         for tid in 0..v {
             let base = tid * NUM_LEX_ATTRS;
             tok_layout_class
-                .push(lexer_table[base + crate::tensor_vm::lexer::COL_LAYOUT_MEALY_CLASS]);
-            tok_kw_class.push(lexer_table[base + crate::tensor_vm::lexer::COL_KW_MEALY_CLASS]);
+                .push(lexer_table[base + crate::lexer::COL_LAYOUT_MEALY_CLASS]);
+            tok_kw_class.push(lexer_table[base + crate::lexer::COL_KW_MEALY_CLASS]);
         }
 
         let mealy = CompiledMealyTables {

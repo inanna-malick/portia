@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Portia Pointer-ISA & Subspace Weight Compiler (faer SIMD/Rayon + Clarabel + GQA ASID + AlphaEdit+ + Concolic MAP-Elites)"
 
 [dependencies]
+portia-tensor-vm = { path = "../portia-tensor-vm" }
 portia-core = { path = "../portia-core" }
 safetensors-surgeon = { path = "../safetensors-surgeon" }
 anyhow.workspace = true

@@ -1,6 +1,6 @@
 //! Batched Rust Reference Tensor-Register VM & Zero-Copy Residual/Logit Writer (`tensor_vm::vm`).
 
-use crate::tensor_vm::{
+use crate::{
     alu::AluLaneState,
     automaton::{
         DynamicLaneConstraints, PromptRuleId, BASE_LAYOUT_COUNTERS, LATCH_BAN_ASCII_LOWER,

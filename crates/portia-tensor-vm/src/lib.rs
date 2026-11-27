@@ -1,10 +1,11 @@
-//! Declarative Tensor-Register Virtual Machine (`portia_compiler::tensor_vm`).
+//! Declarative Tensor-Register Virtual Machine (`portia_tensor_vm`).
 //!
 //! Compiles arbitrary HuggingFace BPE vocabularies, multi-limb `Base-1000` fixed-point arithmetic,
 //! symbolic `BBH` stack evaluators (`Boolean`, `Dyck`, `SequenceSort`), and synchronous `IFEval`
 //! Mealy counter/constraint automata into compact fixed `.safetensors` lookup tables executed
 //! branchlessly on CPU/GPU without runtime host synchronization or string decoding.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub mod alu;
