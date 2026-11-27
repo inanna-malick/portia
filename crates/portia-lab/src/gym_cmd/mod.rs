@@ -543,7 +543,7 @@ pub fn resolve_and_verify_exo_static_bins_dir_with_env(
 
     Err(GymError::InvalidStaticBinsBundle {
         path: default_bundle.display().to_string(),
-        detail: "no verified static-musl /opt/exo/bin bundle found; build the guest binary via `CARGO_BUILD_JOBS=2 cargo build --release --target x86_64-unknown-linux-musl -p portia-exo --bin portia-exo-guest` and stage exo-static-bins via nix/static-bins.nix (or set PORTIA_EXO_BINS_DIR)".to_string(),
+        detail: "no verified static-musl /opt/exo/bin bundle found; build the guest binary via `CARGO_BUILD_JOBS=2 cargo build --release --target x86_64-unknown-linux-musl -p portia-sandbox --bin portia-exo-guest` and stage exo-static-bins via nix/static-bins.nix (or set PORTIA_EXO_BINS_DIR)".to_string(),
     })
 }
 

@@ -1,7 +1,7 @@
 //! Typed end-to-end guest RPC sum types (`0` `serde_json::Value` maps across `GuestExecPort`, `ADR-09`).
 
 use super::jj_dag::{ChildRebaseOutcome, GitTreeSha, TrackedTreeDigest};
-use crate::error::{HarnessInternalError, ModelVisibleToolError};
+use crate::error::{SandboxError, GuestToolError};
 use crate::types::{
     ActorId, EditRequest, FileSpanExcerpt, NonEmptyVec, OwnedPathSet, PythonRequest,
     ReadContinuation, ReadRequest, RgRequest, WorkspaceRelPath,
@@ -333,7 +333,7 @@ pub enum GuestOpReply {
         target_seq: u64,
     },
     ShuttingDown,
-    ModelError(ModelVisibleToolError),
+    ModelError(GuestToolError),
     OsError {
         op: Cow<'static, str>,
         errno: Option<i32>,
@@ -343,12 +343,12 @@ pub enum GuestOpReply {
 }
 
 /// Execution port implemented by [`super::InProcessGuestPort`] (`< 1s` host tests) and
-/// [`super::ContainerGuestClient`] (`docker exec -i <cid> /opt/exo/bin/portia-exo-guest`, `ADR-09`).
+/// [`super::SubprocessGuestClient`] (`docker exec -i <cid> /opt/exo/bin/portia-exo-guest`, `ADR-09`).
 pub trait GuestExecPort: Send + Sync {
     fn workspace_root(&self) -> &Path;
 
     fn exec_guest_op(
         &self,
         op: GuestOp,
-    ) -> impl Future<Output = Result<GuestOpReply, HarnessInternalError>> + Send;
+    ) -> impl Future<Output = Result<GuestOpReply, SandboxError>> + Send;
 }

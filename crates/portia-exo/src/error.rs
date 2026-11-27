@@ -5,27 +5,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Invalid [`crate::types::ActorId`] syntax (`"impl/parser"` <-> `"exo/impl/parser.__exo"` <-> `"impl+parser"`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
-pub enum ActorIdError {
-    #[error("ActorId must not be empty")]
-    Empty,
-    #[error("ActorId {raw:?} contains empty `/`-separated segment")]
-    EmptySegment { raw: String },
-    #[error("ActorId {raw:?} contains forbidden character or sequence ({detail})")]
-    ForbiddenSyntax { raw: String, detail: String },
-}
-
-/// Invalid [`crate::types::WorkspaceRelPath`] syntax.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
-pub enum RelPathError {
-    #[error("workspace path must not be empty")]
-    Empty,
-    #[error("workspace path {raw:?} must be relative to /app (leading `/` forbidden)")]
-    AbsolutePath { raw: String },
-    #[error("workspace path {raw:?} contains parent traversal `..` or NUL byte")]
-    TraversalOrNul { raw: String },
-}
+pub use portia_sandbox::{ActorIdError, GuestToolError, RelPathError, SandboxError};
 
 /// Recoverable tool-invocation or domain-validation failure surfaced back to the model inside
 /// `<|message_tool|><|content_tool_error|>...<|end_message|>` without aborting the episode.
@@ -34,7 +14,9 @@ pub enum RelPathError {
 pub enum ModelVisibleToolError {
     #[error("invalid tool invocation JSON: {detail}")]
     InvalidToolJson { detail: String },
-    #[error("{channel} payload truncated (exhausted max_payload_tokens={max_tokens}) before closing")]
+    #[error(
+        "{channel} payload truncated (exhausted max_payload_tokens={max_tokens}) before closing"
+    )]
     PayloadTruncated { channel: String, max_tokens: usize },
     #[error("unknown or sealed tool {tool:?}: {detail}")]
     IllegalToolCall { tool: String, detail: String },
@@ -85,6 +67,8 @@ pub enum ModelVisibleToolError {
 #[derive(Debug, Error)]
 pub enum HarnessInternalError {
     #[error(transparent)]
+    Sandbox(#[from] SandboxError),
+    #[error(transparent)]
     CoreProtocol(#[from] portia_core::CoreProtocolError),
     #[error(transparent)]
     TokenFraming(#[from] portia_core::exo::TokenFramingError),
@@ -118,4 +102,58 @@ pub enum HarnessInternalError {
     SafetensorsSidecar { path: String, detail: String },
     #[error("JSON serialization failure: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl From<GuestToolError> for ModelVisibleToolError {
+    fn from(err: GuestToolError) -> Self {
+        match err {
+            GuestToolError::IllegalToolCall { tool, detail } => {
+                Self::IllegalToolCall { tool, detail }
+            }
+            GuestToolError::SupervisionRejected { tool, detail } => {
+                Self::SupervisionRejected { tool, detail }
+            }
+            GuestToolError::OutsideWorkspaceLease { path } => Self::OutsideWorkspaceLease { path },
+            GuestToolError::InvalidPath(err) => Self::InvalidPath(err),
+            GuestToolError::PathNotFound { path } => Self::PathNotFound { path },
+            GuestToolError::EditMatchFailed { path, detail } => {
+                Self::EditMatchFailed { path, detail }
+            }
+            GuestToolError::NoOpEdit { path } => Self::NoOpEdit { path },
+            GuestToolError::InvalidRegex { pattern, detail } => {
+                Self::InvalidRegex { pattern, detail }
+            }
+            GuestToolError::CommitVerificationFailed {
+                exit_code,
+                output_preview,
+            } => Self::CommitVerificationFailed {
+                exit_code,
+                output_preview,
+            },
+            GuestToolError::UnknownRewindTarget { target } => Self::UnknownRewindTarget { target },
+            GuestToolError::CommandTimedOut { timeout_ms } => Self::CommandTimedOut { timeout_ms },
+            GuestToolError::ToolExecutionIo {
+                op,
+                path,
+                errno,
+                detail,
+            } => Self::ToolExecutionIo {
+                op,
+                path,
+                errno,
+                detail,
+            },
+        }
+    }
+}
+
+#[test]
+fn payload_truncation_does_not_add_coaching() {
+    // Verify `PayloadTruncated` wire error contains zero prompt-stuffing coaching suffix (`Q-3b`):
+    let trunc_msg = ModelVisibleToolError::PayloadTruncated {
+        channel: "edit".to_string(),
+        max_tokens: 4096,
+    }
+    .to_string();
+    assert!(!trunc_msg.contains("split large edits"));
 }

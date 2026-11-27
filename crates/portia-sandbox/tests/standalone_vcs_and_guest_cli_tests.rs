@@ -4,13 +4,13 @@
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use portia_exo::sandbox::{
+use portia_sandbox::sandbox::{
     archive_vcs_replay_tar_gz, exo_control_root_for_repo, export_clean_workspace_patch,
     list_local_jj_op_log_ids, preinit_reset_workspace, restore_local_jj_op_and_checkout,
     restore_vcs_replay_tar_gz, InProcessGuestPort, JjSandbox, EXIT_CODE_MISSING_JJ_DIR,
     TRACKED_GIT_EXCLUDE_PATTERNS,
 };
-use portia_exo::{
+use portia_sandbox::{
     ActorId, ExportedWorkspacePatch, JjOpId, OwnedPathSet, PatchExportOrigin, WorkspaceLease,
     WorkspaceRelPath,
 };
@@ -58,7 +58,7 @@ fn init_sample_git_repo(root: &Path) -> String {
 fn guest_cli_preinit_reset_preserves_gitignored_caches_and_uses_anchored_excludes() {
     let guest_bin = env!("CARGO_BIN_EXE_portia-exo-guest");
     let tmp = tempfile::tempdir().expect("tempdir");
-    let _sandbox_witness = portia_exo::DisposableSandboxDir::from_tempdir(&tmp).expect("sandbox");
+    let _sandbox_witness = portia_sandbox::DisposableSandboxDir::from_tempdir(&tmp).expect("sandbox");
     let repo = tmp.path();
     let base_sha = init_sample_git_repo(repo);
 
@@ -147,11 +147,11 @@ fn root_file(repo: &Path, rel: &str) -> std::path::PathBuf {
 async fn guest_cli_and_rust_export_a_clean_root_even_with_unmerged_children() {
     let guest_bin = env!("CARGO_BIN_EXE_portia-exo-guest");
     let tmp = tempfile::tempdir().expect("tempdir");
-    let _sandbox_witness = portia_exo::DisposableSandboxDir::from_tempdir(&tmp).expect("sandbox");
+    let _sandbox_witness = portia_sandbox::DisposableSandboxDir::from_tempdir(&tmp).expect("sandbox");
     let repo = tmp.path();
     let base_sha = init_sample_git_repo(repo);
 
-    let repo_sb = portia_exo::DisposableSandboxDir::from_tempdir(&tmp).expect("sandbox");
+    let repo_sb = portia_sandbox::DisposableSandboxDir::from_tempdir(&tmp).expect("sandbox");
     let reset_sha = preinit_reset_workspace(&repo_sb, Some(&base_sha)).expect("preinit_reset");
     assert_eq!(reset_sha.as_str(), base_sha);
 
@@ -280,7 +280,7 @@ async fn guest_cli_archive_replay_roundtrip_exit_44_op_log_restore_and_tar_trave
     // 2. Initialize `.jj`, record two turns of edits, and capture `list_local_jj_op_log_ids`:
     let sb = JjSandbox::init_or_attach_with_base(
         InProcessGuestPort::new(
-            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
         ),
         WorkspaceLease::default(),
         Some(&base_sha),
@@ -392,7 +392,7 @@ async fn guest_cli_archive_replay_roundtrip_exit_44_op_log_restore_and_tar_trave
 #[test]
 fn disposable_sandbox_dir_clones_operator_repo_untouched_rejects_unmarked_dirs_and_anchors_none_base_rev_to_head()
 {
-    use portia_exo::{
+    use portia_sandbox::{
         preinit_reset_workspace, DisposableSandboxDir, FlightWorkspaceSource,
         EXO_SANDBOX_SENTINEL_FILENAME,
     };

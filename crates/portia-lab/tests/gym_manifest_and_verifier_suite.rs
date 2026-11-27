@@ -1408,7 +1408,7 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
     .expect_err("missing static bins must fail");
     assert!(missing_bins_err
         .to_string()
-        .contains("cargo build --release --target x86_64-unknown-linux-musl -p portia-exo --bin portia-exo-guest"));
+        .contains("cargo build --release --target x86_64-unknown-linux-musl -p portia-sandbox --bin portia-exo-guest"));
 
     for seed in [None, Some("sweep_with_underscores_01"), Some("deadbeef")] {
         let lease = SweepLeaseId::from_seed_or_random(seed);

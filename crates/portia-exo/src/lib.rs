@@ -32,7 +32,7 @@ pub use dom::{
     MarkdownSection, RetainedContextSpec, SnapshotReplayPlan, ThinkingLensOp, TurnRecordNode,
     TurnSelector, MAX_FOLD_AST_NODES,
 };
-pub use error::{ActorIdError, HarnessInternalError, ModelVisibleToolError, RelPathError};
+pub use error::{ActorIdError, HarnessInternalError, ModelVisibleToolError, RelPathError, SandboxError};
 pub use portia_core::exo::{
     CaptureSpecItem, CaptureSpecManifest, Collar4SpliceWireSpec, ExoAnchorKind, ExoChannel,
     ExoForkKind, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoRoleEnvelope, ExoSamplingParams,

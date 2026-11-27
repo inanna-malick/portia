@@ -10,7 +10,7 @@ use super::{
     os_error_reply, resolve_existing_in_workspace_with_repo, resolve_program_in_effective_path,
     user_fs_io_error_reply,
 };
-use crate::error::{ModelVisibleToolError, RelPathError};
+use crate::error::{GuestToolError, RelPathError};
 use crate::sandbox::guest_protocol::{
     GuestOpReply, GuestPythonReplRequest, PythonReplOutput, MAX_GUEST_FRAME_BYTES,
 };
@@ -649,7 +649,7 @@ fn resolve_actor_cwd(
     ws_canon: &Path,
     primary_repo_canon: Option<&Path>,
     raw_cwd: &str,
-) -> Result<PathBuf, ModelVisibleToolError> {
+) -> Result<PathBuf, GuestToolError> {
     let trimmed = raw_cwd.trim();
     if trimmed.is_empty()
         || trimmed == "."
@@ -664,7 +664,7 @@ fn resolve_actor_cwd(
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
         {
-            return Err(ModelVisibleToolError::InvalidPath(
+            return Err(GuestToolError::InvalidPath(
                 RelPathError::TraversalOrNul {
                     raw: trimmed.to_string(),
                 },
@@ -672,7 +672,7 @@ fn resolve_actor_cwd(
         }
         let canon = Path::new(trimmed)
             .canonicalize()
-            .map_err(|_| ModelVisibleToolError::PathNotFound {
+            .map_err(|_| GuestToolError::PathNotFound {
                 path: trimmed.to_string(),
             })?;
         let repo_canon = primary_repo_canon.unwrap_or(ws_canon);
@@ -681,7 +681,7 @@ fn resolve_actor_cwd(
             .canonicalize()
             .is_ok_and(|ctl_c| canon.starts_with(&ctl_c));
         if !canon.starts_with(ws_canon) && !in_ctl_ws {
-            return Err(ModelVisibleToolError::OutsideWorkspaceLease {
+            return Err(GuestToolError::OutsideWorkspaceLease {
                 path: trimmed.to_string(),
             });
         }

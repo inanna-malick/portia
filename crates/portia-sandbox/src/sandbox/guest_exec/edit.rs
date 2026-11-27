@@ -6,7 +6,7 @@ use super::{
     format_numbered_slice, resolve_write_target_in_workspace, split_display_lines,
     user_fs_io_error_reply,
 };
-use crate::error::ModelVisibleToolError;
+use crate::error::GuestToolError;
 use crate::sandbox::guest_protocol::GuestOpReply;
 use crate::types::{EditRequest, NonEmptyVec, WorkspaceRelPath};
 use std::borrow::Cow;
@@ -192,7 +192,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
 
     for edit in req.edits.as_slice() {
         if edit.old == edit.new {
-            return GuestOpReply::ModelError(ModelVisibleToolError::NoOpEdit {
+            return GuestOpReply::ModelError(GuestToolError::NoOpEdit {
                 path: edit.path.to_string(),
             });
         }
@@ -205,7 +205,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
             match std::fs::metadata(&target_path) {
                 Ok(meta) => {
                     if meta.is_dir() {
-                        return GuestOpReply::ModelError(ModelVisibleToolError::EditMatchFailed {
+                        return GuestOpReply::ModelError(GuestToolError::EditMatchFailed {
                             path: edit.path.to_string(),
                             detail: "target path is a directory, not a regular file".to_string(),
                         });
@@ -233,7 +233,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     if !edit.old.is_empty() {
-                        return GuestOpReply::ModelError(ModelVisibleToolError::PathNotFound {
+                        return GuestOpReply::ModelError(GuestToolError::PathNotFound {
                             path: edit.path.to_string(),
                         });
                     }
@@ -266,7 +266,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
 
         if edit.old.is_empty() {
             if !entry.current_bytes.is_empty() {
-                return GuestOpReply::ModelError(ModelVisibleToolError::EditMatchFailed {
+                return GuestOpReply::ModelError(GuestToolError::EditMatchFailed {
                     path: edit.path.to_string(),
                     detail: "empty `old` string is only valid when creating a new or 0-byte file"
                         .to_string(),
@@ -292,7 +292,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                 entry.current_bytes = outcome.replaced_bytes;
             }
             Err(ambiguous_count) => {
-                return GuestOpReply::ModelError(ModelVisibleToolError::EditMatchFailed {
+                return GuestOpReply::ModelError(GuestToolError::EditMatchFailed {
                     path: edit.path.to_string(),
                     detail: format!(
                         "ambiguous match: `old` appears {ambiguous_count} times (set replace_all=true to replace all)"
@@ -317,7 +317,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                         }
                         Err(ambiguous_count) => {
                             return GuestOpReply::ModelError(
-                                ModelVisibleToolError::EditMatchFailed {
+                                GuestToolError::EditMatchFailed {
                                     path: edit.path.to_string(),
                                     detail: format!(
                                         "ambiguous CRLF match: `old` appears {ambiguous_count} times (set replace_all=true to replace all)"
@@ -327,7 +327,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                         }
                         Ok(None) => {
                             return GuestOpReply::ModelError(
-                                ModelVisibleToolError::EditMatchFailed {
+                                GuestToolError::EditMatchFailed {
                                     path: edit.path.to_string(),
                                     detail: "`old` text not found in file".to_string(),
                                 },
@@ -335,7 +335,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                         }
                     }
                 } else {
-                    return GuestOpReply::ModelError(ModelVisibleToolError::EditMatchFailed {
+                    return GuestOpReply::ModelError(GuestToolError::EditMatchFailed {
                         path: edit.path.to_string(),
                         detail: "`old` text not found in file".to_string(),
                     });
@@ -350,7 +350,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
             .as_ref()
             .is_some_and(|orig| orig == &entry.current_bytes)
         {
-            return GuestOpReply::ModelError(ModelVisibleToolError::NoOpEdit {
+            return GuestOpReply::ModelError(GuestToolError::NoOpEdit {
                 path: rel_path.to_string(),
             });
         }
