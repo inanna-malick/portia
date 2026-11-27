@@ -15,8 +15,8 @@ use super::router_and_diode::{
     StaticRouterOptions, QUIET_ALCOVE_BG_LOGIT_CEILING,
 };
 use super::{InklingCompilerError, EMPIRICAL_OUTLIER_COORDS, INKLING_MOE_INTERMEDIATE_SIZE};
-use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
-use crate::wire::WireVocabChannelPatchJson;
+use portia_numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
+use portia_arch::wire::WireVocabChannelPatchJson;
 use portia_core::{ExpertIndex, LayerIndex, LoopSiteCoord};
 pub use safetensors_surgeon::inkling::{
     verify_modula_vocab_patch_norms, AlcoveRouterBiasGate, InklingAlcovePatchPlan,

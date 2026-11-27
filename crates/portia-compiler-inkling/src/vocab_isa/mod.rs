@@ -11,8 +11,8 @@ use super::{
     project_rows_onto_basis, row_subspace_basis, solve_linear_mat, solve_linear_vec,
     InklingCompilerError, INKLING_LOGIT_SOFTCAP, INKLING_RMS_EPS,
 };
-use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
-use crate::wire::WireVocabChannelPatchJson;
+use portia_numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
+use portia_arch::wire::WireVocabChannelPatchJson;
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
 use portia_core::exo::{

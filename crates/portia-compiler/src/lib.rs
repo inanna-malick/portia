@@ -18,7 +18,7 @@ pub mod concolic;
 pub mod discovery;
 pub use portia_arch::error;
 pub mod export_safetensors;
-pub mod inkling;
+pub use portia_compiler_inkling as inkling;
 pub mod ir;
 pub mod lowering;
 pub use portia_arch::model_identity;

@@ -6,7 +6,7 @@ use super::{
     sibling_tmp_path, validate_inkling_visit_and_layer, D1AttnSpanRecord, D1ExpertFireRecord,
     D1_TOP_K_EXPERTS_FIXED_WIDTH,
 };
-use crate::inkling::{D1AnchorRecord, InklingCompilerError};
+use crate::{D1AnchorRecord, InklingCompilerError};
 use arrow_array::{
     Array, ArrayRef, BooleanArray, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
     LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt8Array,

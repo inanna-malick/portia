@@ -23,7 +23,7 @@ use super::{
     normalize_d1_anchor_kind, sibling_tmp_path, D1AppendBundleRequest, D1AttnSpanRecord,
     D1ExpertFireRecord,
 };
-use crate::inkling::{D1AnchorRecord, HydratedLabStatesBundle, InklingCompilerError};
+use crate::{D1AnchorRecord, HydratedLabStatesBundle, InklingCompilerError};
 use arrow_array::RecordBatch;
 use portia_core::exo::{D1AnchorKind, ParquetSafetensorsBundlePaths, TrajectoryRole};
 use portia_core::{AnchorId, AnchorParent};

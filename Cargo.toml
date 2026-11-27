@@ -4,6 +4,8 @@ members = [
     "crates/portia-core",
     "crates/portia-arch",
     "crates/portia-compiler",
+    "crates/portia-compiler-inkling",
+    "crates/portia-numerics",
     "crates/portia-tensor-vm",
     "crates/portia-exo",
     "crates/portia-sandbox",

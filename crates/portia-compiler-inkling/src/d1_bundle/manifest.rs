@@ -2,7 +2,7 @@
 //! `generation_manifest.json`, and age+count-gated generation pruning (`[R2-15]`).
 
 use super::bundle_io_err;
-use crate::inkling::InklingCompilerError;
+use crate::InklingCompilerError;
 use portia_core::exo::ParquetSafetensorsBundlePaths;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

@@ -24,8 +24,8 @@ use super::{
     InklingCheckpointConfig, InklingCompilerError, EMPIRICAL_OUTLIER_COORDS,
     INKLING_ROUTED_SCALING_FACTOR, SCONV_KERNEL_SIZE,
 };
-use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
-use crate::wire::WireSiteCartridgeManifestJson;
+use portia_numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
+use portia_arch::wire::WireSiteCartridgeManifestJson;
 use half::{bf16, f16};
 use memmap2::MmapOptions;
 use portia_core::coords::{LayerIndex, LoopSiteCoord, RecurrentLoopTopology, VisitIndex};

@@ -1,7 +1,7 @@
 //! Lossless `F64` writer and multi-dtype (`F64` / `F32` / `BF16` / `F16`) `mmap`-backed reader
 //! for `.safetensors` activation sidecar files (`numerics::activation_sidecar`).
 
-use crate::error::V2CompilerError;
+use portia_arch::error::V2CompilerError;
 use half::{bf16, f16};
 use memmap2::MmapOptions;
 use safetensors::tensor::{Dtype, SafeTensors};

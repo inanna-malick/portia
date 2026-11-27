@@ -36,9 +36,9 @@ use super::{
     InklingWidenedExpertSlot, InklingWidenedExpertSpec, EMPIRICAL_OUTLIER_COORDS,
     INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS,
 };
-use crate::model_identity::INKLING_2_MINI_MODEL_ID;
-use crate::numerics::{dot_f64, l2_norm, StateMatrix};
-use crate::wire::{
+use portia_arch::model_identity::INKLING_2_MINI_MODEL_ID;
+use portia_numerics::{dot_f64, l2_norm, StateMatrix};
+use portia_arch::wire::{
     ManifestCoordKey, SiteMap, WireCartridgeHeader, WireCartridgeManifest,
     WireSiteCartridgeManifestJson, WireSlotEntryJson, WireSoftcapSpec, WireVocabChannelPatchJson,
     DEFAULT_PASS_SCALE, MAX_WIDENED_SLOTS,
@@ -182,7 +182,7 @@ pub fn build_inkling_export_plan_with_shortconv<K: ManifestCoordKey>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_inkling_export_plan_filtered_internal<K: ManifestCoordKey>(
+pub fn build_inkling_export_plan_filtered_internal<K: ManifestCoordKey>(
     manifest: &WireCartridgeManifest<K>,
     sconv_by_layer: Option<&BTreeMap<usize, ShortConvWeights>>,
     protected_queries_by_layer: Option<&BTreeMap<usize, StateMatrix>>,

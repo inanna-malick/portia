@@ -95,8 +95,8 @@ pub use skeleton::{
     DEFAULT_SKELETON_NULLSPACE_TOL, PORTIA_INKLING_SKELETON_SCHEMA_V1,
 };
 
-use crate::numerics::{OrthonormalSubspace, StateMatrix};
-use crate::wire::WireVocabChannelPatchJson;
+use portia_numerics::{OrthonormalSubspace, StateMatrix};
+use portia_arch::wire::WireVocabChannelPatchJson;
 use faer::linalg::matmul::matmul;
 use faer::prelude::Solve;
 use faer::{Accum, Mat, Par};

@@ -1,8 +1,8 @@
 //! `faer`-accelerated SIMD/Rayon Orthonormal Subspaces, Nullspace Projections (`AlphaEdit`),
 //! Tiered Priority Unions, & Streaming Top-SVD (`numerics::subspace`).
 
-use crate::error::V2CompilerError;
-use crate::numerics::{dot_f64, l2_norm, StateMatrix};
+use portia_arch::error::V2CompilerError;
+use crate::{dot_f64, l2_norm, StateMatrix};
 use faer::Mat;
 use serde::{Deserialize, Serialize};
 
@@ -318,7 +318,7 @@ impl OrthonormalSubspace {
         })
     }
 
-    pub(crate) fn from_orthonormal_parts(
+    pub fn from_orthonormal_parts(
         hidden_dim: usize,
         col_major: Vec<f64>,
         singular_values: Vec<f64>,

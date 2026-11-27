@@ -7,9 +7,9 @@
 //! strictly inside $\ker(\mathcal{Q}_{\text{forb}}^\top)$ (`0.0` radial leak!) while preserving
 //! $\|\bar{\mathbf{h}}_0 + \Delta\mathbf{h}_{\text{rad}} + \Delta\mathbf{h}_{\text{tan}}\|_2 == \|\bar{\mathbf{h}}_0\|_2$.
 
-use crate::error::V2CompilerError;
-use crate::numerics::subspace::OrthonormalSubspace;
-use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
+use portia_arch::error::V2CompilerError;
+use crate::subspace::OrthonormalSubspace;
+use crate::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use half::bf16;
 use serde::{Deserialize, Serialize};
 

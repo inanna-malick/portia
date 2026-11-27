@@ -5,7 +5,7 @@ use super::{
     InklingCompilerError, EMPIRICAL_OUTLIER_COORDS, INKLING_GATE_SOFTCAP, INKLING_LOGIT_SOFTCAP,
     INKLING_RMS_EPS, INKLING_UP_SOFTCAP, SCONV_KERNEL_SIZE,
 };
-use crate::numerics::{dot_f64, l2_norm, OrthonormalSubspace, StateMatrix};
+use portia_numerics::{dot_f64, l2_norm, OrthonormalSubspace, StateMatrix};
 use faer::Mat;
 use portia_core::{LoopSiteCoord, RecurrentLoopTopology};
 use std::collections::{BTreeMap, BTreeSet};

@@ -7,7 +7,7 @@ use super::{
     InklingCompilerError, INKLING_GATE_SOFTCAP, INKLING_ROUTED_SCALING_FACTOR,
     INKLING_TOP_K_EXPERTS, INKLING_UP_SOFTCAP,
 };
-use crate::numerics::{dot_f64, normalize_unit_vec, StateMatrix};
+use portia_numerics::{dot_f64, normalize_unit_vec, StateMatrix};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
 use portia_core::{CartridgeBank, LayerIndex, VisitIndex};

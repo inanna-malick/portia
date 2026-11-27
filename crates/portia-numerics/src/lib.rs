@@ -5,21 +5,18 @@
 //! `&[f32]`, or `&[bf16]` slices, keeping internal numerical backends 100% swappable.
 
 pub mod activation_sidecar;
-pub mod checkpoint;
-pub mod eval;
+mod chunked_svd;
+pub mod hf_cache;
 pub mod sod;
-pub mod stratify;
 pub mod subspace;
+pub use chunked_svd::SVD_STREAM_CHUNK_ROWS;
 
-pub use checkpoint::{hf_cache, io as safetensors_io, qwen_config};
-pub use eval::deltanet as deltanet_eval;
-
-use crate::error::V2CompilerError;
-pub use crate::numerics::activation_sidecar::{
+use portia_arch::error::V2CompilerError;
+pub use crate::activation_sidecar::{
     canonicalize_zero_f64, read_activation_sidecar, read_activation_sidecar_with_sha256,
     write_f64_row_matrices_sidecar,
 };
-pub use crate::numerics::subspace::OrthonormalSubspace;
+pub use crate::subspace::OrthonormalSubspace;
 use faer::Mat;
 use half::bf16;
 pub use portia_core::{
