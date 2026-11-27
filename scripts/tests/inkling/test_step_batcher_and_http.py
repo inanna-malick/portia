@@ -228,7 +228,9 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                 fp32_stack.callback(setattr, torch.backends.cudnn, "allow_tf32", prev_cudnn_tf32)
 
             seq_outs = [{k: v for k, v in handle_inkling_worker_request(engine, {"op": "generate_span", **sp}).items() if k != "status"} for sp in _specs("seq")]
-            bat_outs = handle_inkling_worker_request(engine, {"op": "generate_span_batch", "specs": _specs("bat")})["outputs"]
+            with mock.patch.object(sb_mod, "run_48_visit_pass", wraps=sb_mod.run_48_visit_pass) as run_pass:
+                bat_outs = handle_inkling_worker_request(engine, {"op": "generate_span_batch", "specs": _specs("bat")})["outputs"]
+                run_pass.assert_called()
             for idx in range(3):
                 self.assertEqual(seq_outs[idx]["spans"], bat_outs[idx]["spans"])
                 self.assertEqual(seq_outs[idx]["seq_len_after"], bat_outs[idx]["seq_len_after"])
