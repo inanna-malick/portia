@@ -18,7 +18,12 @@ pub use alu::{
     NUM_LIMBS, STACK_DEPTH, STACK_WIDTH,
 };
 pub use automaton::{
-    CompiledMealyTables, ConstraintSpec, CounterIndex, MealyAutomatonSpec, NUM_LAYOUT_COUNTERS,
+    CompiledMealyTables, ConstraintSpec, CounterIndex, DynamicLaneConstraints, MealyAutomatonSpec,
+    PromptRuleId, BASE_LAYOUT_COUNTERS, LATCH_BAN_ASCII_LOWER, LATCH_BAN_ASCII_UPPER,
+    LATCH_BAN_COMMAS, LATCH_JSON_FORMAT, LATCH_REQUIRE_POSTSCRIPT, LATCH_TITLE_DOUBLE_ANGLE,
+    LATCH_TWO_RESPONSES, LATCH_WRAP_DOUBLE_QUOTES, NUM_IFEVAL_TOK_COLS, NUM_LAYOUT_COUNTERS,
+    NUM_PROMPT_RULES, NUM_STRUCT_COUNTERS, TOK_BIT_HAS_ASCII_LOWER, TOK_BIT_HAS_ASCII_UPPER,
+    TOK_BIT_HAS_COMMA, TOK_BIT_HAS_FORBIDDEN, TOK_BIT_IS_STOP,
 };
 pub use bundle::{
     compile_tensor_vm_bundle, compile_tensor_vm_from_tokenizer_json, TensorVmBundle,
@@ -240,6 +245,25 @@ pub struct TensorVmConfig {
     pub constraints: ConstraintSpec,
     /// Additional explicit stop token IDs merged with standard ChatML/EOS stop tokens.
     pub extra_stop_token_ids: Vec<u32>,
+    /// Step prompt tokens during prefill (`in_assistant == 0` until assistant header or `begin_assistant_turn()`).
+    #[serde(default)]
+    pub step_prompt_tokens: bool,
+    /// Compile and run the single-bundle `IFEval` prompt-phrase rule-latch Mealy matcher.
+    #[serde(default)]
+    pub enable_ifeval_prompt_latches: bool,
+}
+
+impl TensorVmConfig {
+    /// Universal single-bundle prompt-latched `IFEval` configuration (`COMPLIANCE.md` exact).
+    #[must_use]
+    pub fn ifeval_universal(norm_kind: NormWeightKind) -> Self {
+        Self {
+            norm_kind,
+            step_prompt_tokens: true,
+            enable_ifeval_prompt_latches: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for TensorVmConfig {
@@ -256,6 +280,8 @@ impl Default for TensorVmConfig {
             mealy: MealyAutomatonSpec::default(),
             constraints: ConstraintSpec::default(),
             extra_stop_token_ids: Vec::new(),
+            step_prompt_tokens: false,
+            enable_ifeval_prompt_latches: false,
         }
     }
 }
@@ -279,6 +305,34 @@ pub struct TensorVmManifest {
     pub num_kw_states: usize,
     pub num_kw_classes: usize,
     pub num_keywords: usize,
+    #[serde(default)]
+    pub num_struct_states: usize,
+    #[serde(default)]
+    pub num_struct_classes: usize,
+    #[serde(default)]
+    pub num_json_states: usize,
+    #[serde(default)]
+    pub num_json_classes: usize,
+    #[serde(default)]
+    pub json_invalid_state: i32,
+    #[serde(default)]
+    pub num_turn_states: usize,
+    #[serde(default)]
+    pub num_turn_classes: usize,
+    #[serde(default)]
+    pub turn_asst_after_imstart_state: i32,
+    #[serde(default)]
+    pub turn_asst_locked_state: i32,
+    #[serde(default)]
+    pub num_prompt_int_states: usize,
+    #[serde(default)]
+    pub num_prompt_int_classes: usize,
+    #[serde(default)]
+    pub num_prompt_latch_states: usize,
+    #[serde(default)]
+    pub num_prompt_latch_classes: usize,
+    #[serde(default)]
+    pub num_prompt_latch_rules: usize,
     pub config: TensorVmConfig,
     pub tables_safetensors_sha256: String,
     pub core_vm_tables_bytes: usize,

@@ -4,7 +4,10 @@ use crate::tensor_vm::{
     alu::{
         CompiledAluTables, FRAC_LIMBS, MAX_EMIT_TOKENS, NUM_LIMBS, STACK_DEPTH, STACK_WIDTH,
     },
-    automaton::{compile_mealy_automaton, CompiledMealyTables, NUM_LAYOUT_COUNTERS},
+    automaton::{
+        compile_mealy_automaton, CompiledMealyTables, BASE_LAYOUT_COUNTERS, NUM_IFEVAL_TOK_COLS,
+        NUM_LAYOUT_COUNTERS, NUM_STRUCT_COUNTERS,
+    },
     lexer::{
         attach_mealy_classes_to_lexer, compile_bpe_chunk_lexer, parse_hf_tokenizer_json_entries,
         CompiledLexerTables, DigitEmitTables, VocabTokenEntry, EMIT_ROW_WIDTH, MICRO_SLOTS,
@@ -152,7 +155,7 @@ fn serialize_bundle_safetensors(
             vec![
                 mealy.num_layout_states,
                 mealy.num_layout_classes,
-                NUM_LAYOUT_COUNTERS,
+                BASE_LAYOUT_COUNTERS,
             ],
             i32_slice_as_le_bytes(&mealy.layout_deltas),
         ),
@@ -172,15 +175,89 @@ fn serialize_bundle_safetensors(
             i32_slice_as_le_bytes(&mealy.kw_deltas),
         ),
         (
+            "struct_next_state",
+            vec![mealy.num_struct_states, mealy.num_struct_classes],
+            i32_slice_as_le_bytes(&mealy.struct_next_state),
+        ),
+        (
+            "struct_deltas",
+            vec![
+                mealy.num_struct_states,
+                mealy.num_struct_classes,
+                NUM_STRUCT_COUNTERS,
+            ],
+            i32_slice_as_le_bytes(&mealy.struct_deltas),
+        ),
+        (
+            "json_next_state",
+            vec![mealy.num_json_states, mealy.num_json_classes],
+            i32_slice_as_le_bytes(&mealy.json_next_state),
+        ),
+        (
+            "json_valid_stop",
+            vec![mealy.num_json_states],
+            i32_slice_as_le_bytes(&mealy.json_valid_stop),
+        ),
+        (
+            "turn_next_state",
+            vec![mealy.num_turn_states, mealy.num_turn_classes],
+            i32_slice_as_le_bytes(&mealy.turn_next_state),
+        ),
+        (
+            "turn_events",
+            vec![mealy.num_turn_states, mealy.num_turn_classes],
+            i32_slice_as_le_bytes(&mealy.turn_events),
+        ),
+        (
+            "turn_state_flags",
+            vec![mealy.num_turn_states],
+            i32_slice_as_le_bytes(&mealy.turn_state_flags),
+        ),
+        (
+            "prompt_int_act",
+            vec![mealy.num_prompt_int_states, mealy.num_prompt_int_classes, 5],
+            i32_slice_as_le_bytes(&mealy.prompt_int_act),
+        ),
+        (
+            "prompt_latch_next_state",
+            vec![
+                mealy.num_prompt_latch_states,
+                mealy.num_prompt_latch_classes,
+            ],
+            i32_slice_as_le_bytes(&mealy.prompt_latch_next_state),
+        ),
+        (
+            "prompt_latch_rule_hits",
+            vec![
+                mealy.num_prompt_latch_states,
+                mealy.num_prompt_latch_classes,
+            ],
+            i32_slice_as_le_bytes(&mealy.prompt_latch_rule_hits),
+        ),
+        (
+            "ifeval_emit_prefixes",
+            vec![2, EMIT_ROW_WIDTH],
+            i32_slice_as_le_bytes(&mealy.ifeval_emit_prefixes),
+        ),
+        (
             "tok_constraint_bits",
             vec![lexer.vocab_size],
             i32_slice_as_le_bytes(&mealy.tok_constraint_bits),
+        ),
+        (
+            "tok_ifeval_cls",
+            vec![lexer.vocab_size, NUM_IFEVAL_TOK_COLS],
+            i32_slice_as_le_bytes(&mealy.tok_ifeval_cls),
         ),
     ];
 
     let core_vm_tables_bytes: usize = named_specs
         .iter()
-        .filter(|(name, _, _)| *name != "lexer_table" && *name != "tok_constraint_bits")
+        .filter(|(name, _, _)| {
+            *name != "lexer_table"
+                && *name != "tok_constraint_bits"
+                && *name != "tok_ifeval_cls"
+        })
         .map(|(_, _, buf)| buf.len())
         .sum();
 
@@ -225,6 +302,7 @@ pub fn compile_tensor_vm_bundle(
         &lexer.is_special_by_id,
         &is_stop_by_id,
         &config.mealy,
+        config.enable_ifeval_prompt_latches,
     );
     attach_mealy_classes_to_lexer(&mut lexer, &mealy)?;
     let alu = CompiledAluTables::new(config.mode);
@@ -252,6 +330,20 @@ pub fn compile_tensor_vm_bundle(
         num_kw_states: mealy.num_kw_states,
         num_kw_classes: mealy.num_kw_classes,
         num_keywords: mealy.num_keywords,
+        num_struct_states: mealy.num_struct_states,
+        num_struct_classes: mealy.num_struct_classes,
+        num_json_states: mealy.num_json_states,
+        num_json_classes: mealy.num_json_classes,
+        json_invalid_state: mealy.json_invalid_state,
+        num_turn_states: mealy.num_turn_states,
+        num_turn_classes: mealy.num_turn_classes,
+        turn_asst_after_imstart_state: mealy.turn_asst_after_imstart_state,
+        turn_asst_locked_state: mealy.turn_asst_locked_state,
+        num_prompt_int_states: mealy.num_prompt_int_states,
+        num_prompt_int_classes: mealy.num_prompt_int_classes,
+        num_prompt_latch_states: mealy.num_prompt_latch_states,
+        num_prompt_latch_classes: mealy.num_prompt_latch_classes,
+        num_prompt_latch_rules: mealy.num_prompt_latch_rules,
         config,
         tables_safetensors_sha256,
         core_vm_tables_bytes,
@@ -400,7 +492,7 @@ impl TensorVmBundle {
             &[
                 manifest.num_layout_states,
                 manifest.num_layout_classes,
-                NUM_LAYOUT_COUNTERS,
+                BASE_LAYOUT_COUNTERS,
             ],
         )?;
         let layout_stop_sentence_bonus = read_i32_tensor(
@@ -418,13 +510,75 @@ impl TensorVmBundle {
             "kw_deltas",
             &[manifest.num_kw_states, manifest.num_kw_classes, k_eff],
         )?;
+        let struct_next_state = read_i32_tensor(
+            &st,
+            "struct_next_state",
+            &[manifest.num_struct_states, manifest.num_struct_classes],
+        )?;
+        let struct_deltas = read_i32_tensor(
+            &st,
+            "struct_deltas",
+            &[
+                manifest.num_struct_states,
+                manifest.num_struct_classes,
+                NUM_STRUCT_COUNTERS,
+            ],
+        )?;
+        let json_next_state = read_i32_tensor(
+            &st,
+            "json_next_state",
+            &[manifest.num_json_states, manifest.num_json_classes],
+        )?;
+        let json_valid_stop = read_i32_tensor(&st, "json_valid_stop", &[manifest.num_json_states])?;
+        let turn_next_state = read_i32_tensor(
+            &st,
+            "turn_next_state",
+            &[manifest.num_turn_states, manifest.num_turn_classes],
+        )?;
+        let turn_events = read_i32_tensor(
+            &st,
+            "turn_events",
+            &[manifest.num_turn_states, manifest.num_turn_classes],
+        )?;
+        let turn_state_flags =
+            read_i32_tensor(&st, "turn_state_flags", &[manifest.num_turn_states])?;
+        let prompt_int_act = read_i32_tensor(
+            &st,
+            "prompt_int_act",
+            &[
+                manifest.num_prompt_int_states,
+                manifest.num_prompt_int_classes,
+                5,
+            ],
+        )?;
+        let prompt_latch_next_state = read_i32_tensor(
+            &st,
+            "prompt_latch_next_state",
+            &[
+                manifest.num_prompt_latch_states,
+                manifest.num_prompt_latch_classes,
+            ],
+        )?;
+        let prompt_latch_rule_hits = read_i32_tensor(
+            &st,
+            "prompt_latch_rule_hits",
+            &[
+                manifest.num_prompt_latch_states,
+                manifest.num_prompt_latch_classes,
+            ],
+        )?;
+        let ifeval_emit_prefixes =
+            read_i32_tensor(&st, "ifeval_emit_prefixes", &[2, EMIT_ROW_WIDTH])?;
         let tok_constraint_bits = read_i32_tensor(&st, "tok_constraint_bits", &[v])?;
+        let tok_ifeval_cls =
+            read_i32_tensor(&st, "tok_ifeval_cls", &[v, NUM_IFEVAL_TOK_COLS])?;
 
         let mut tok_layout_class = Vec::with_capacity(v);
         let mut tok_kw_class = Vec::with_capacity(v);
         for tid in 0..v {
             let base = tid * NUM_LEX_ATTRS;
-            tok_layout_class.push(lexer_table[base + crate::tensor_vm::lexer::COL_LAYOUT_MEALY_CLASS]);
+            tok_layout_class
+                .push(lexer_table[base + crate::tensor_vm::lexer::COL_LAYOUT_MEALY_CLASS]);
             tok_kw_class.push(lexer_table[base + crate::tensor_vm::lexer::COL_KW_MEALY_CLASS]);
         }
 
@@ -439,9 +593,35 @@ impl TensorVmBundle {
             num_keywords: manifest.num_keywords,
             kw_next_state,
             kw_deltas,
+            num_struct_states: manifest.num_struct_states,
+            num_struct_classes: manifest.num_struct_classes,
+            struct_next_state,
+            struct_deltas,
+            num_json_states: manifest.num_json_states,
+            num_json_classes: manifest.num_json_classes,
+            json_invalid_state: manifest.json_invalid_state,
+            json_next_state,
+            json_valid_stop,
+            num_turn_states: manifest.num_turn_states,
+            num_turn_classes: manifest.num_turn_classes,
+            turn_asst_after_imstart_state: manifest.turn_asst_after_imstart_state,
+            turn_asst_locked_state: manifest.turn_asst_locked_state,
+            turn_next_state,
+            turn_events,
+            turn_state_flags,
+            num_prompt_int_states: manifest.num_prompt_int_states,
+            num_prompt_int_classes: manifest.num_prompt_int_classes,
+            prompt_int_act,
+            num_prompt_latch_states: manifest.num_prompt_latch_states,
+            num_prompt_latch_classes: manifest.num_prompt_latch_classes,
+            num_prompt_latch_rules: manifest.num_prompt_latch_rules,
+            prompt_latch_next_state,
+            prompt_latch_rule_hits,
+            ifeval_emit_prefixes,
             tok_constraint_bits,
             tok_layout_class,
             tok_kw_class,
+            tok_ifeval_cls,
         };
 
         let lexer = CompiledLexerTables {
