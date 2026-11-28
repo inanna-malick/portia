@@ -24,39 +24,25 @@ from .alu import (
     FRAC_LIMBS,
     MAX_EMIT,
     NUM_LIMBS,
-    RAT_MAX_DEN,
-    RAT_MAX_NUM,
     STACK_DEPTH,
     _arith_pre_guards_ssa,
     _b1000_to_rat_ssa,
     _carry1000,
     _cmp_ge,
-    _fast_add_b1000,
-    _fast_div_mod_b1000,
-    _fast_mul_b1000,
     _norm_zero,
-    _rat_to_b1000_ssa,
-    _reduce_rat_ssa,
+    _pop_ssa,
+    _pop_val_rat_ssa,
+    _push_ssa,
+    _push_val_rat_ssa,
+    _reduce_arith_bool_ssa,
+    _rst_ssa as _reset_lanes_ssa,
+    _set_cols,
 )
 
 LATCH_SPECS = ((1, 1, 0), (2, 2, 4), (4, 4, 2), (8, 8, 32), (16, 16, 0), (32, 32, 8), (64, 64, 0), (128, 128, 0))
 _COMPILED_PRE_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
 _COMPILED_UOP_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
 _COMPILED_POST_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
-
-
-def _set_cols(regs: torch.Tensor, updates: dict[int, torch.Tensor]) -> torch.Tensor:
-    return torch.stack([updates[i] if i in updates else regs[:, i] for i in range(14)], -1)
-
-
-def _reset_lanes_ssa(
-    m: torch.Tensor, stack_ram: torch.Tensor, acc: torch.Tensor, regs: torch.Tensor, z_acc: torch.Tensor, z_regs: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return (
-        torch.where(m[:, None, None], 0, stack_ram),
-        torch.where(m[:, None], z_acc, acc),
-        torch.where(m[:, None], z_regs, regs),
-    )
 
 
 def _clear_gen_ssa(
@@ -97,64 +83,6 @@ def _clear_gen_ssa(
         torch.where(m, 0, draining),
         torch.where(m, -1, last_emit),
     )
-
-
-def _push_ssa(
-    m: torch.Tensor,
-    stack_ram: torch.Tensor,
-    regs: torch.Tensor,
-    sp_col: int,
-    lo: int,
-    hi: int,
-    val: torch.Tensor,
-    idx16: torch.Tensor,
-    ovf_col: int = 6,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    sp = regs[:, sp_col]
-    ok = m & (sp < STACK_DEPTH)
-    ovf = torch.where(m & (sp >= STACK_DEPTH), 1, regs[:, ovf_col])
-    nsp = torch.where(ok, sp + 1, sp)
-    sel = ok[:, None, None] & (idx16[None, :, None] == sp.clamp(0, STACK_DEPTH - 1)[:, None, None])
-    mid = torch.where(sel, val[:, None, :], stack_ram[:, :, lo:hi])
-    stack_ram = torch.cat([stack_ram[:, :, :lo], mid, stack_ram[:, :, hi:]], -1)
-    return stack_ram, _set_cols(regs, {sp_col: nsp, ovf_col: ovf})
-
-
-def _pop_ssa(
-    m: torch.Tensor, stack_ram: torch.Tensor, regs: torch.Tensor, sp_col: int, lo: int, hi: int, z_val: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    sp = regs[:, sp_col]
-    ok = m & (sp > 0)
-    ovf = torch.where(m & (sp <= 0), 1, regs[:, 6])
-    nsp = torch.where(ok, sp - 1, sp)
-    idx = nsp.clamp(0, STACK_DEPTH - 1)[:, None, None].expand(-1, 1, hi - lo)
-    top = stack_ram[:, :, lo:hi].gather(1, idx).squeeze(1)
-    return torch.where(ok[:, None], top, z_val), _set_cols(regs, {sp_col: nsp, 6: ovf})
-
-
-def _push_val_rat_ssa(
-    m: torch.Tensor, stack_ram: torch.Tensor, regs: torch.Tensor, val: torch.Tensor, rat: torch.Tensor, idx16: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    sp = regs[:, 0]
-    ok = m & (sp < STACK_DEPTH)
-    ovf = torch.where(m & (sp >= STACK_DEPTH), 1, regs[:, 6])
-    sel = ok[:, None, None] & (idx16[None, :, None] == sp.clamp(0, STACK_DEPTH - 1)[:, None, None])
-    v_mid = torch.where(sel, val[:, None, :], stack_ram[:, :, :11])
-    r_mid = torch.where(sel, rat[:, None, :], stack_ram[:, :, 12:14])
-    return torch.cat([v_mid, stack_ram[:, :, 11:12], r_mid], -1), _set_cols(regs, {0: torch.where(ok, sp + 1, sp), 6: ovf})
-
-
-def _pop_val_rat_ssa(
-    m: torch.Tensor, stack_ram: torch.Tensor, regs: torch.Tensor, z_acc: torch.Tensor, z_rat: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    sp = regs[:, 0]
-    ok = m & (sp > 0)
-    ovf = torch.where(m & (sp <= 0), 1, regs[:, 6])
-    nsp = torch.where(ok, sp - 1, sp)
-    c_nsp = nsp.clamp(0, STACK_DEPTH - 1)[:, None, None]
-    top_v = stack_ram[:, :, :11].gather(1, c_nsp.expand(-1, 1, 11)).squeeze(1)
-    top_r = stack_ram[:, :, 12:14].gather(1, c_nsp.expand(-1, 1, 2)).squeeze(1)
-    return torch.where(ok[:, None], top_v, z_acc), torch.where(ok[:, None], top_r, z_rat), _set_cols(regs, {0: nsp, 6: ovf})
 
 
 def _append_emit_ssa(
@@ -396,47 +324,7 @@ def make_uop_fn(mode: int, div_mode: int, dyck_out: int, sort_sep: int) -> Calla
         cands32: torch.Tensor,
         alu_op_prec: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        top_op = torch.where(
-            regs[:, 1] > 0,
-            stack_ram[:, :, 11].gather(1, (regs[:, 1] - 1).clamp(0, STACK_DEPTH - 1)[:, None]).squeeze(1),
-            0,
-        )
-        prec = alu_op_prec[top_op.clamp(0, 8)]
-        do = m & (prec >= min_prec) & (prec > 0) & (regs[:, 0] >= 2)
-        op_t, regs = _pop_ssa(do, stack_ram, regs, 1, 11, 12, z_op)
-        op = op_t.squeeze(-1)
-        if mode == 1:
-            rhs, regs = _pop_ssa(do, stack_ram, regs, 0, 0, 11, z_acc)
-            lhs, regs = _pop_ssa(do, stack_ram, regs, 0, 0, 11, z_acc)
-            b_v = torch.where(op == 3, torch.maximum(lhs[:, 0], rhs[:, 0]), torch.minimum(lhs[:, 0], rhs[:, 0]))
-            return _push_ssa(do, stack_ram, regs, 0, 0, 11, torch.cat([b_v[:, None], lhs[:, 1:]], -1), idx16)
-        rhs, r_rat, regs = _pop_val_rat_ssa(do, stack_ram, regs, z_acc, z_rat)
-        lhs, l_rat, regs = _pop_val_rat_ssa(do, stack_ram, regs, z_acc, z_rat)
-        rhs_s = _norm_zero(torch.cat([torch.where(op == 4, -rhs[:, 0], rhs[:, 0])[:, None], rhs[:, 1:]], -1))
-        (r_add, o_add), (r_mul, o_mul) = _fast_add_b1000(lhs, rhs_s, p6), _fast_mul_b1000(lhs, rhs, p6)
-        r_div, o_div = _fast_div_mod_b1000(lhs, rhs, op, div_mode, p6, cands32) if mode == 0 else (r_add, o_add)
-        is_as, is_m = (op == 3) | (op == 4), op == 5
-        ovf_any = torch.where(is_as, o_add, torch.where(is_m, o_mul, (op >= 6) & o_div))
-        regs = _set_cols(regs, {6: torch.where(do & ovf_any, 1, regs[:, 6])})
-        res_v = torch.where(is_as[:, None], r_add, torch.where(is_m[:, None], r_mul, r_div))
-        l_rn, l_rd, r_rn, r_rd = l_rat[:, 0], l_rat[:, 1], r_rat[:, 0], r_rat[:, 1]
-        rat_ok = (l_rd > 0) & (r_rd > 0) & (l_rn.abs() <= RAT_MAX_NUM) & (r_rn.abs() <= RAT_MAX_NUM) & (l_rd <= RAT_MAX_DEN) & (r_rd <= RAT_MAX_DEN)
-        use_rat = (op == 3) | (op == 4) | (op == 5) | ((op == 6) & (div_mode == 0))
-        sl_rn, sl_rd = torch.where(rat_ok, l_rn, 0), torch.where(rat_ok, l_rd, 1)
-        sr_rn, sr_rd = torch.where(rat_ok, r_rn, 0), torch.where(rat_ok, r_rd, 1)
-        rsgn = torch.where(sr_rn < 0, -torch.ones_like(sr_rn), torch.ones_like(sr_rn))
-        raw_n = torch.where(
-            op == 3, sl_rn * sr_rd + sr_rn * sl_rd,
-            torch.where(op == 4, sl_rn * sr_rd - sr_rn * sl_rd, torch.where(op == 5, sl_rn * sr_rn, sl_rn * sr_rd * rsgn)),
-        )
-        raw_d = torch.where(op == 6, sl_rd * sr_rn.abs().clamp(min=1), sl_rd * sr_rd)
-        rn_op, rd_op = _reduce_rat_ssa(raw_n, raw_d, (~ovf_any) & use_rat & rat_ok & ((op != 6) | (sr_rn != 0)))
-        res_v = torch.where((rd_op > 0)[:, None], _rat_to_b1000_ssa(rn_op, rd_op, p6), res_v)
-        fb_rn, fb_rd = _b1000_to_rat_ssa(res_v, p6)
-        use_fb = (~ovf_any) & (~(use_rat & rat_ok))
-        out_rn = torch.where(ovf_any, 0, torch.where(use_rat & rat_ok, rn_op, torch.where(use_fb, fb_rn, 0)))
-        out_rd = torch.where(ovf_any, 0, torch.where(use_rat & rat_ok, rd_op, torch.where(use_fb, fb_rd, 0)))
-        return _push_val_rat_ssa(do, stack_ram, regs, res_v, torch.stack([out_rn, out_rd], -1), idx16)
+        return _reduce_arith_bool_ssa(mode, div_mode, m, min_prec, stack_ram, regs, z_op, z_acc, z_rat, idx16, p6, cands32, alu_op_prec)
 
     def _uop_fn(
         run_alu: torch.Tensor,
@@ -481,7 +369,8 @@ def make_uop_fn(mode: int, div_mode: int, dyck_out: int, sort_sep: int) -> Calla
         if mode in (0, 1):
             if mode == 0:
                 m, kind, a0, stack_ram, regs, acc, bool_kw = _arith_pre_guards_ssa(
-                    m, kind, a0, a1, stack_ram, regs, acc, bool_kw, z_acc, z_regs, idx16, bool_kw_trans
+                    div_mode, m, kind, a0, a1, stack_ram, regs, acc, bool_kw,
+                    z_acc, z_regs, z_op, z_rat, idx16, p6, cands32, alu_op_prec, bool_kw_trans,
                 )
             else:
                 mw = m & (kind == 17)
@@ -593,11 +482,15 @@ def make_uop_fn(mode: int, div_mode: int, dyck_out: int, sort_sep: int) -> Calla
             ok_r, ok_e = mrp & (sp > 0) & (top == a0), meq & (regs[:, 5] == 1)
             regs = _set_cols(regs, {0: torch.where(ok_r, sp - 1, sp), 3: torch.where(mrp & (~ok_r), 1, regs[:, 3])})
             emit_queue, q_len, sp_e = torch.where(ok_e[:, None], 0, emit_queue), torch.zeros_like(emit_len), regs[:, 0]
-            for idx in range(STACK_DEPTH - 1, -1, -1) if dyck_out == 0 else ():
-                act_d, code, nsp = ok_e & (regs[:, 3] == 0) & (idx < sp_e), stack_ram[:, idx, 0], (idx == (sp_e - 1)) & (a0 == 0)
-                s_idx = torch.where(code == 1, torch.where(nsp, 8, 7), torch.where(code == 2, torch.where(nsp, 10, 9), torch.where(nsp, 12, 11)))
+            for idx in range(STACK_DEPTH - 1, -1, -1) if dyck_out != 1 else ():
+                act_d, code = ok_e & (regs[:, 3] == 0) & (idx < sp_e), stack_ram[:, idx, 0]
+                nsp = ((idx < (sp_e - 1)) | (a0 == 0)) if dyck_out == 2 else ((idx == (sp_e - 1)) & (a0 == 0))
+                s_idx = torch.where(
+                    code == 1, torch.where(nsp, 8, 7),
+                    torch.where(code == 2, torch.where(nsp, 10, 9), torch.where(code == 3, torch.where(nsp, 12, 11), torch.where(nsp, 19, 18))),
+                )
                 emit_queue, q_len = _append_emit_ssa(act_d, emit_queue, sym[s_idx], q_len, idx128)
-            if dyck_out != 0:
+            if dyck_out == 1:
                 s_vi = torch.where((regs[:, 3] == 0) & (sp_e == 0), torch.where(a0 == 0, 14, 13), torch.where(a0 == 0, 16, 15))
                 emit_queue, q_len = _append_emit_ssa(ok_e, emit_queue, sym[s_vi], q_len, idx128)
             stack_ram, acc, regs = _reset_lanes_ssa(

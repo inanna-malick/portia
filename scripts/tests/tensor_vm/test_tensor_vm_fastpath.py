@@ -694,6 +694,13 @@ class TestTensorVmFastPathParityAndThroughput(unittest.TestCase):
             ("Unary guard: -10 = -10 and -(10) = -10. Real: -$50 + $80 =", [" 30"]),
             ("Repeating: 10 / 3 =", [" 3.333333"]),
             ("Repeating round: 20 / 3 =", [" 6.666667"]),
+            ("Postfix pct: $150 * 20% =", [" 30"]),
+            ("Prefix pct + add: 25% * 80 + 5 =", [" 25"]),
+            ("Add + mul pct: 100 + 20% * 50 =", [" 110"]),
+            ("Paren pct: (80 * 25%) + 10 =", [" 30"]),
+            ("Ambiguous pct poison: 100 + 20% = 120, 20% + 100 = 120, 25% of 80 + 10 = 30, 100 + (20%) = 120, rate = 20% = $16. Clean: 80 * 25% =", [" 20"]),
+            ("Modulo intact: 12 % 5 =", [" 2"]),
+            ("Compact modulo intact: 12%5 =", [" 2"]),
         ]
         vm = TorchTensorVm(bdir, batch_size=1, device="cpu")
         for text, expected_spans in cases:

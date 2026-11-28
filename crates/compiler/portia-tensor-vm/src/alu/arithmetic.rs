@@ -143,6 +143,39 @@ impl AluLaneState {
         }
     }
 
+    fn scale_acc_percent(&mut self) {
+        let mut shifted = [0i64; NUM_LIMBS];
+        for k in 0..NUM_LIMBS {
+            let hi = if k + 1 < NUM_LIMBS {
+                self.acc.limbs[k + 1]
+            } else {
+                0
+            };
+            shifted[k] = (hi % 100) * 10 + (self.acc.limbs[k] / 100);
+        }
+        let mut res = Base1000Value {
+            sign: self.acc.sign,
+            limbs: shifted,
+        }
+        .normalized_zero_sign();
+        let [rn, rd] = self.acc_rat;
+        let rat_ok = rd > 0 && rn.abs() <= RAT_MAX_NUM && rd <= RAT_MAX_DEN / 100;
+        self.acc_rat = if rat_ok {
+            let (orn, ord) = reduce_rat_pair(rn, rd * 100, true);
+            if ord > 0 {
+                res = rat_to_base1000(orn, ord);
+                [orn, ord]
+            } else {
+                let (brn, brd) = base1000_to_rat_pair(res);
+                [brn, brd]
+            }
+        } else {
+            let (brn, brd) = base1000_to_rat_pair(res);
+            [brn, brd]
+        };
+        self.acc = res;
+    }
+
     pub(super) fn step_uop_arithmetic(
         &mut self,
         raw_uop: MicroOp,
@@ -213,6 +246,104 @@ impl AluLaneState {
             }
             self.reset_expr(VmMode::Arithmetic);
             return;
+        }
+
+        // 2b. Adjacent `<number>%`: disambiguate compact binary modulo (`12%5`) vs postfix `* 0.01` (`80 * 25% = 20`)
+        //     while poisoning ambiguous additive percentage (`100 + 20% = `, `20% + 100 = `) and `25% of ...`.
+        if self.pct_state != 0 {
+            let ps = self.pct_state;
+            if ps == 1
+                && (uop.kind == MicroOpKind::Digits
+                    || (uop.kind == MicroOpKind::LParen && uop.arg0 == 1))
+            {
+                self.pct_state = 0;
+                self.push_val_with_rat(self.acc, self.acc_rat);
+                self.reduce_one_arith(2, cfg, tables);
+                self.reduce_one_arith(2, cfg, tables);
+                self.push_op(OP_MOD);
+                self.has_op = 1;
+                self.unary_flag = 1;
+                self.prev_was_slash = 0;
+                self.alu_state = ALU_EXPECT_OPERAND;
+            } else {
+                if ps == 1 {
+                    if matches!(
+                        uop.kind,
+                        MicroOpKind::Newline
+                            | MicroOpKind::SentencePeriod
+                            | MicroOpKind::Dot
+                            | MicroOpKind::Colon
+                            | MicroOpKind::Comma
+                            | MicroOpKind::Stop
+                    ) || (uop.kind == MicroOpKind::LParen && uop.arg0 != 1)
+                    {
+                        self.pct_state = 0;
+                    } else if cfg.division_mode != DivisionMode::ExactDecimal {
+                        self.bool_kw_state = if uop.kind == MicroOpKind::OpEq {
+                            BOOL_KW_STATE_START
+                        } else {
+                            BOOL_KW_POISON_CLAUSE
+                        };
+                        self.reset_expr(VmMode::Arithmetic);
+                        return;
+                    } else {
+                        self.scale_acc_percent();
+                        self.pct_state = 2;
+                    }
+                }
+                if self.pct_state == 2 {
+                    let top_op = self.peek_op();
+                    let top_is_add_sub = matches!(top_op, OP_ADD | OP_SUB);
+                    match uop.kind {
+                        MicroOpKind::Space => {
+                            self.prev_was_slash = 0;
+                            if uop.arg0 == 3 {
+                                self.c3_latch = 1;
+                            }
+                            return;
+                        }
+                        MicroOpKind::OpMul | MicroOpKind::OpDiv | MicroOpKind::OpFloorDiv => {
+                            self.pct_state = 0;
+                        }
+                        MicroOpKind::RParen => {
+                            if uop.arg0 == 1
+                                && self.paren_depth > 0
+                                && self.alu_state == ALU_AFTER_VALUE
+                            {
+                                if top_is_add_sub {
+                                    self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
+                                    self.reset_expr(VmMode::Arithmetic);
+                                    return;
+                                }
+                                let still_bare_pct =
+                                    matches!(top_op, OP_LPAREN_POS | OP_LPAREN_NEG);
+                                self.pct_state = if still_bare_pct { 2 } else { 0 };
+                            } else {
+                                self.pct_state = 0;
+                            }
+                        }
+                        MicroOpKind::OpEq => {
+                            if top_is_add_sub {
+                                self.bool_kw_state = BOOL_KW_STATE_START;
+                                self.reset_expr(VmMode::Arithmetic);
+                                return;
+                            }
+                            self.pct_state = 0;
+                        }
+                        MicroOpKind::OpAdd
+                        | MicroOpKind::OpSub
+                        | MicroOpKind::OpMod
+                        | MicroOpKind::WordChunk => {
+                            self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
+                            self.reset_expr(VmMode::Arithmetic);
+                            return;
+                        }
+                        _ => {
+                            self.pct_state = 0;
+                        }
+                    }
+                }
+            }
         }
 
         // 3. Identifier continuity (`x1`, `utf-8`, `v1.2`) and `<ident> <op>` algebraic equation guard.
@@ -530,6 +661,13 @@ impl AluLaneState {
             | MicroOpKind::OpDiv
             | MicroOpKind::OpFloorDiv
             | MicroOpKind::OpMod => {
+                if uop.kind == MicroOpKind::OpMod
+                    && matches!(self.alu_state, ALU_IN_INT | ALU_IN_FRAC)
+                {
+                    self.finish_active_number();
+                    self.pct_state = 1;
+                    return;
+                }
                 self.finish_active_number();
                 if matches!(self.alu_state, ALU_IDLE | ALU_EXPECT_OPERAND) {
                     if uop.kind == MicroOpKind::OpSub {

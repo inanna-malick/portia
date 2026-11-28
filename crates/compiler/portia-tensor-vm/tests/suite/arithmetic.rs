@@ -294,22 +294,32 @@ proptest! {
             fmt_int(a),
             fmt_int(b),
         );
-        // 2. Exact rational `(num / denom) * (denom * mult) = num * mult` (zero `10^-6` truncation drift!):
+        // 2. Exact rational `(num / denom) * (denom * mult) = num * mult` (zero `10^-6` truncation drift!)
+        //    plus postfix percentage (`base_100 * pct% = base * pct`) vs ambiguous additive percentage decoys:
         let scaled_rhs = denom * mult;
+        let pct = (num % 95) + 5;
+        let base_100 = mult * 100;
         let rat_expr = format!(". Next: {num} / {denom} * {} =", fmt_int(scaled_rhs));
+        let pct_expr = format!(
+            ". Ambiguous: 100 + {pct}% = 120, {pct}% + 100 = 120, {pct}% of 80 + 10 = 30, and rate = {pct}% = $16. Sales rose {pct}%. Valid: {cur}{} * {pct}% =",
+            fmt_int(base_100),
+        );
         let exp_sum = format!(" {}", a + b);
         let exp_rat = format!(" {}", num * mult);
+        let exp_pct = format!(" {}", mult * pct);
 
         for (tname, bundle) in cached_arith_bundles() {
             let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
             let (_, spans) = vm
-                .run_lane0_autoregressive_chunks(&[&decoy_alg, &rat_expr])
+                .run_lane0_autoregressive_chunks(&[&decoy_alg, &rat_expr, &pct_expr])
                 .expect("run gsm edge arith");
-            prop_assert_eq!(spans.len(), 2, "tokenizer={} decoy_alg={:?} rat={:?}", tname, decoy_alg, rat_expr);
+            prop_assert_eq!(spans.len(), 3, "tokenizer={} decoy_alg={:?} rat={:?} pct={:?}", tname, decoy_alg, rat_expr, pct_expr);
             let got1 = bundle.lexer.decode_tokens(&spans[0]);
             let got2 = bundle.lexer.decode_tokens(&spans[1]);
+            let got3 = bundle.lexer.decode_tokens(&spans[2]);
             prop_assert_eq!(&got1, &exp_sum, "tokenizer={} decoy_alg={:?}", tname, decoy_alg);
             prop_assert_eq!(&got2, &exp_rat, "tokenizer={} rat_expr={:?}", tname, rat_expr);
+            prop_assert_eq!(&got3, &exp_pct, "tokenizer={} pct_expr={:?}", tname, pct_expr);
         }
     }
 }

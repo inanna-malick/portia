@@ -156,6 +156,8 @@ pub enum DyckOutputKind {
     CompleteClosing,
     /// Emit `" valid"` iff stack is balanced (`sp == 0` and zero mismatches), else `" invalid"`.
     ValidInvalid,
+    /// Emit space-separated closing brackets (`" > ] )"`), matching BBH `dyck_languages` formatting.
+    CompleteClosingSpaced,
 }
 
 impl DyckOutputKind {
@@ -165,6 +167,7 @@ impl DyckOutputKind {
         match self {
             Self::CompleteClosing => 0,
             Self::ValidInvalid => 1,
+            Self::CompleteClosingSpaced => 2,
         }
     }
 
@@ -172,6 +175,7 @@ impl DyckOutputKind {
         match code {
             0 => Ok(Self::CompleteClosing),
             1 => Ok(Self::ValidInvalid),
+            2 => Ok(Self::CompleteClosingSpaced),
             other => Err(TensorVmError::InvalidConfig(format!(
                 "unknown DyckOutputKind code {other}"
             ))),

@@ -216,6 +216,17 @@ fn cached_dyck_close_bundles() -> &'static [(&'static str, TensorVmBundle); 3] {
     })
 }
 
+fn cached_dyck_spaced_bundles() -> &'static [(&'static str, TensorVmBundle); 3] {
+    static B: OnceLock<[(&'static str, TensorVmBundle); 3]> = OnceLock::new();
+    B.get_or_init(|| {
+        three_bundles(&TensorVmConfig {
+            mode: VmMode::Dyck,
+            dyck_output: DyckOutputKind::CompleteClosingSpaced,
+            ..TensorVmConfig::default()
+        })
+    })
+}
+
 fn cached_dyck_valid_bundles() -> &'static [(&'static str, TensorVmBundle); 3] {
     static B: OnceLock<[(&'static str, TensorVmBundle); 3]> = OnceLock::new();
     B.get_or_init(|| {
@@ -347,7 +358,7 @@ fn export_parity_fixtures_when_env_set() {
                 "Where x_1 = 5 and v2.0 = ok, strawberry total: 10 / 8 = 1.25.",
                 "Div zero guard: 12 / 0 = 99. Valid: -(86 + 14) / 4 = -25.",
                 "\"Unclosed quote total: 7.075 + 0.000125 = 7.075125",
-                "Para 1.\n***\n- bullet\nP.S. Total: 2026 + 4 = 2030.<|im_end|>",
+                "Para 1.\n***\n- bullet\nP.S. Total: 100 + 20% = 120. 80 * 25% = 20.<|im_end|>",
             ],
         ),
         (
@@ -376,14 +387,32 @@ fn export_parity_fixtures_when_env_set() {
                 ..TensorVmConfig::default()
             },
             [
-                "([{ =",
-                "(([{}]) =",
-                "([{}]) =",
+                "([<{ =",
+                "(([<{}]) =",
+                "([<{}>]) =",
                 "([)] =",
-                "{[() =",
-                "(( =",
-                "Input: [{( =",
-                ")([] =",
+                "{[<() =",
+                "<< =",
+                "Input: [<{ =",
+                ")(<] =",
+            ],
+        ),
+        (
+            "dyck_spaced",
+            TensorVmConfig {
+                mode: VmMode::Dyck,
+                dyck_output: DyckOutputKind::CompleteClosingSpaced,
+                ..TensorVmConfig::default()
+            },
+            [
+                "[ < ( { =",
+                "[ < ( { } ) =",
+                "< [ > ] =",
+                "{ < ( = ",
+                "([<{}>]) =",
+                "< < < =",
+                "Input: ( [ < =",
+                "> ( [ =",
             ],
         ),
         (

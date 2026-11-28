@@ -250,9 +250,10 @@ fn parse_tensor_vm_division_mode(raw: &str) -> Result<DivisionMode> {
 fn parse_tensor_vm_dyck_output(raw: &str) -> Result<DyckOutputKind> {
     match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "complete_closing" => Ok(DyckOutputKind::CompleteClosing),
+        "complete_closing_spaced" | "spaced" => Ok(DyckOutputKind::CompleteClosingSpaced),
         "valid_invalid" => Ok(DyckOutputKind::ValidInvalid),
         other => bail!(
-            "invalid --dyck-output {other:?}; expected `complete_closing` or `valid_invalid`"
+            "invalid --dyck-output {other:?}; expected `complete_closing`, `complete_closing_spaced`, or `valid_invalid`"
         ),
     }
 }

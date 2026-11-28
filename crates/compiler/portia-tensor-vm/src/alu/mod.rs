@@ -217,6 +217,7 @@ pub struct AluLaneState {
     pub grp_state: i32,
     pub lead_int_digits: i32,
     pub c3_latch: i32,
+    pub pct_state: i32,
     pub acc_rat: [i64; 2],
     pub stack_rat: [[i64; 2]; STACK_DEPTH],
     pub bool_kw_state: i32,
@@ -255,6 +256,7 @@ impl AluLaneState {
             grp_state: 0,
             lead_int_digits: 0,
             c3_latch: 0,
+            pct_state: 0,
             acc_rat: [0, 1],
             stack_rat: [[0, 0]; STACK_DEPTH],
             bool_kw_state: BOOL_KW_STATE_START,
@@ -289,6 +291,7 @@ impl AluLaneState {
         self.grp_state = 0;
         self.lead_int_digits = 0;
         self.c3_latch = 0;
+        self.pct_state = 0;
         self.acc_rat = [0, 1];
     }
 

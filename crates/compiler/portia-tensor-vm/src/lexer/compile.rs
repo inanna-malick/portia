@@ -256,11 +256,12 @@ fn scan_piece_bytes(piece: &[u8], is_special: bool, is_stop: bool) -> RawTokenSc
                     arg1: 0,
                 }));
             }
-            b'(' | b'[' | b'{' => {
+            b'(' | b'[' | b'{' | b'<' => {
                 let code = match b {
                     b'(' => 1,
                     b'[' => 2,
-                    _ => 3,
+                    b'{' => 3,
+                    _ => 4,
                 };
                 i += 1;
                 raw_list.push(RawScanOp::Fixed(MicroOp {
@@ -269,11 +270,12 @@ fn scan_piece_bytes(piece: &[u8], is_special: bool, is_stop: bool) -> RawTokenSc
                     arg1: 0,
                 }));
             }
-            b')' | b']' | b'}' => {
+            b')' | b']' | b'}' | b'>' => {
                 let code = match b {
                     b')' => 1,
                     b']' => 2,
-                    _ => 3,
+                    b'}' => 3,
+                    _ => 4,
                 };
                 i += 1;
                 raw_list.push(RawScanOp::Fixed(MicroOp {
@@ -554,7 +556,7 @@ fn build_digit_emit_tables(
     let required_syms = ["-", " -", "."];
     let optional_syms = [
         "True", " True", "False", " False", ")", " )", "]", " ]", "}", " }", "valid", " valid",
-        "invalid", " invalid", ", ",
+        "invalid", " invalid", ", ", ">", " >",
     ];
     let mut symbols = Vec::with_capacity(NUM_SYMBOL_EMIT_ROWS * EMIT_ROW_WIDTH);
     for s in required_syms {
