@@ -46,6 +46,14 @@ from .observation import (
     compute_sibling_pair_midpoint_gram,
     summarize_discovery_root,
 )
+from .qa_shrinkage_whitener import (
+    GENERIC_QA_DOMAINS_16,
+    ShrinkageSelectionReport,
+    build_generic_qa_background_corpus,
+    build_generic_qa_probe_texts,
+    fit_generic_qa_shrinkage_whitener_from_states,
+    select_group_cv_shrinkage,
+)
 from .retry_register import FixedTensorRetryRegister
 
 __all__ = [
@@ -57,11 +65,15 @@ __all__ = [
     "DiscoveryRootDenominatorRecord",
     "EMPIRICAL_OUTLIER_COORDS",
     "FixedTensorRetryRegister",
+    "GENERIC_QA_DOMAINS_16",
     "LaneTrajectoryCapture",
     "PairwiseDivergenceRecord",
     "PostDivergenceBranchSpan",
     "PreDivergenceCursor",
+    "ShrinkageSelectionReport",
     "WhitenerState",
+    "build_generic_qa_background_corpus",
+    "build_generic_qa_probe_texts",
     "build_retained_keep_mask",
     "cgs2_append_column",
     "clear_deflation_safetensors_cache",
@@ -71,6 +83,7 @@ __all__ = [
     "compute_sigma_sqrt_from_inv_sqrt",
     "deflation_safetensors_cache_keys",
     "derive_lane_seed",
+    "fit_generic_qa_shrinkage_whitener_from_states",
     "fit_ledoit_wolf",
     "load_deflation_safetensors_cached",
     "orthonormalize_rows_cgs2",
@@ -80,6 +93,7 @@ __all__ = [
     "run_single_direction_donor_swap",
     "sample_sham_orthonormal_basis",
     "save_deflation_safetensors_with_metadata",
+    "select_group_cv_shrinkage",
     "summarize_discovery_root",
     "validate_discovery_arm_and_gamma",
     "whiten_retained_vector",
