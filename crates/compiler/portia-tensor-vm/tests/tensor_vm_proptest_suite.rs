@@ -135,6 +135,55 @@ fn canonical_precedence_chained_steps_decimals_24digit_bigints_and_decoys() {
             );
         }
     }
+
+    // 5. UTF-8 `×`, `÷` (both contiguous and Qwen3 ByteLevel split `[0x20, 0xC3]` + `[0xB7]`), `−`, `€`,
+    //    thousands commas (`1,000 * 4 = 4000`), `$` currency, algebraic guards (`2x - 10 =`), and `2 / 3 * 30 = 20`:
+    let mut utf8_vocab = build_qwen_single_digit_vocab();
+    let extra_pieces: &[&[u8]] = &[
+        "×".as_bytes(),
+        " ×".as_bytes(),
+        "÷".as_bytes(),
+        b" \xC3",
+        b"\xB7",
+        "−".as_bytes(),
+        " −".as_bytes(),
+        "€".as_bytes(),
+        " €".as_bytes(),
+        "店".as_bytes(),
+        b"\xE5\xBA",
+        b"\x97",
+    ];
+    for piece in extra_pieces {
+        let tid = utf8_vocab.len() as u32;
+        utf8_vocab.push(portia_tensor_vm::VocabTokenEntry {
+            token_id: tid,
+            piece_bytes: piece.to_vec(),
+            is_special: false,
+            is_stop: false,
+        });
+    }
+    let utf8_bundle =
+        compile_tensor_vm_bundle(&utf8_vocab, TensorVmConfig::default()).expect("utf8 bundle");
+    let mut uvm = ReferenceTensorVm::new(utf8_bundle.clone(), 1);
+    let (_, uspans) = uvm
+        .run_lane0_autoregressive_chunks(&[
+            "2x - 10 = 20, $50 - 20 =",
+            ". Next: 1,000 * 4 =",
+            ". UTF8: 12 × 3 =",
+            ". Split div: 15 ÷ 3 =",
+            ". Minus: €50 − €20 =",
+            ". Rat: 2 / 3 * 30 =",
+            ". CJK safe: 12 店 3 = 99, 10 / 3 =",
+        ])
+        .expect("utf8 gsm run");
+    let decoded_uspans: Vec<String> = uspans
+        .iter()
+        .map(|s| utf8_bundle.lexer.decode_tokens(s))
+        .collect();
+    assert_eq!(
+        decoded_uspans,
+        vec![" 30", " 4000", " 36", " 5", " 30", " 20", " 3.333333"]
+    );
 }
 
 // ── 5. Property Suites (`>= 2,400` Total Randomized Executions Across 3 Tokenizers) ──

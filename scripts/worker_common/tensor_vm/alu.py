@@ -4,8 +4,153 @@ from __future__ import annotations
 import torch
 
 NUM_LIMBS, FRAC_LIMBS, STACK_DEPTH, STACK_WIDTH, MAX_EMIT = 10, 2, 16, 12, 128
+RAT_MAX_NUM, RAT_MAX_DEN = 2_000_000_000, 1_000_000_000
+_RAT_PRIMES = (1000, 100, 10, 2, 2, 2, 3, 3, 5, 5, 7, 11, 13)
 _R18, _R15, _R12, _R9 = 10**18, 10**15, 10**12, 10**9
 _P6_TUPLE = (1, 1000, 1_000_000, 1_000_000_000, 1_000_000_000_000, 1_000_000_000_000_000)
+
+
+def _reduce_rat_ssa(rn: torch.Tensor, rd: torch.Tensor, valid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    v = valid & (rd > 0)
+    z, one = torch.zeros_like(rn), torch.ones_like(rd)
+    is_z = v & (rn == 0)
+    sgn = torch.where(rn < 0, -one, one)
+    an, ad = torch.where(v, rn.abs(), z), torch.where(v, rd, one)
+    ex = (an > 0) & ((an % ad) == 0)
+    an, ad = torch.where(ex, an // ad, an), torch.where(ex, one, ad)
+    for p in _RAT_PRIMES:
+        db = (~ex) & (ad > 1) & ((an % p) == 0) & ((ad % p) == 0)
+        an, ad = torch.where(db, an // p, an), torch.where(db, ad // p, ad)
+    ok = v & (an <= RAT_MAX_NUM) & (ad <= RAT_MAX_DEN)
+    return torch.where(is_z, z, torch.where(ok, sgn * an, z)), torch.where(is_z, one, torch.where(ok, ad, z))
+
+
+def _rat_to_b1000_ssa(rn: torch.Tensor, rd: torch.Tensor, p6: torch.Tensor) -> torch.Tensor:
+    ok = (rd > 0) & (rn != 0)
+    sr = torch.where(rd > 0, rd, torch.ones_like(rd))
+    sc = torch.where(ok, (rn.abs() * 1_000_000 + (sr // 2)) // sr, torch.zeros_like(rn))
+    sgn = torch.where(ok & (sc > 0) & (rn < 0), -torch.ones_like(rn), torch.ones_like(rn))
+    lo6 = (sc[:, None] // p6) % 1000
+    hi4 = torch.zeros((rn.shape[0], 4), device=rn.device, dtype=torch.long)
+    return torch.cat([sgn[:, None], lo6, hi4], -1)
+
+
+def _b1000_to_rat_ssa(v: torch.Tensor, p6: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    small = (v[:, 7:] == 0).all(-1)
+    mag = (v[:, 1:7] * p6).sum(-1)
+    sm = torch.where(mag == 0, torch.zeros_like(mag), v[:, 0] * mag)
+    return _reduce_rat_ssa(sm, torch.full_like(mag, 1_000_000), small)
+
+
+def _set_cols_14(regs: torch.Tensor, updates: dict[int, torch.Tensor]) -> torch.Tensor:
+    return torch.stack([updates[i] if i in updates else regs[:, i] for i in range(14)], -1)
+
+
+def _rst_ssa(
+    m: torch.Tensor, stack_ram: torch.Tensor, acc: torch.Tensor, regs: torch.Tensor, z_acc: torch.Tensor, z_regs: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return torch.where(m[:, None, None], 0, stack_ram), torch.where(m[:, None], z_acc, acc), torch.where(m[:, None], z_regs, regs)
+
+
+def _arith_pre_guards_ssa(
+    m: torch.Tensor,
+    kind: torch.Tensor,
+    a0: torch.Tensor,
+    a1: torch.Tensor,
+    stack_ram: torch.Tensor,
+    regs: torch.Tensor,
+    acc: torch.Tensor,
+    bool_kw: torch.Tensor,
+    z_acc: torch.Tensor,
+    z_regs: torch.Tensor,
+    idx16: torch.Tensor,
+    bool_kw_trans: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    b_sz = stack_ram.shape[0]
+    prev_c3 = m & (regs[:, 11] != 0)
+    regs = _set_cols_14(regs, {11: torch.where(m, 0, regs[:, 11])})
+    split_md = m & ((kind == 8) | (kind == 9)) & (a0 == 2)
+    kind = torch.where(split_md & (~prev_c3), 17, kind)
+    a0 = torch.where(split_md & prev_c3, 0, torch.where(split_md & (~prev_c3), 1, a0))
+    bad_c3 = prev_c3 & (~split_md)
+    bool_kw = torch.where(bad_c3 & (bool_kw < 21), 18, bool_kw)
+    stack_ram, acc, regs = _rst_ssa(bad_c3, stack_ram, acc, regs, z_acc, z_regs)
+    is_cur, is_c3s = (kind == 1) & (a0 == 2), (kind == 1) & (a0 == 3)
+    in_pdot = m & (bool_kw == 22)
+    pdot_clr = in_pdot & ((kind == 1) | (kind == 2) | (kind == 5) | (kind == 12) | (kind == 16) | (kind == 18)) & (~is_cur)
+    bool_kw = torch.where(pdot_clr, 0, torch.where(in_pdot, 21, bool_kw))
+    stack_ram, acc, regs = _rst_ssa(pdot_clr, stack_ram, acc, regs, z_acc, z_regs)
+    regs = _set_cols_14(regs, {11: torch.where(pdot_clr & is_c3s, 1, regs[:, 11])})
+    m = m & (~pdot_clr)
+    in_pcls = m & (bool_kw == 21)
+    pcls_end = in_pcls & ((kind == 2) | (kind == 5) | (kind == 12) | (kind == 16) | (kind == 18))
+    bool_kw = torch.where(in_pcls & (kind == 4), 22, torch.where(pcls_end, 0, bool_kw))
+    stack_ram, acc, regs = _rst_ssa(in_pcls, stack_ram, acc, regs, z_acc, z_regs)
+    m = m & (~in_pcls)
+    mw = m & (kind == 17)
+    b_st = torch.where((bool_kw >= 0) & (bool_kw <= 18), bool_kw, 0)
+    bool_kw = torch.where(mw, bool_kw_trans[b_st, a0.clamp(0, bool_kw_trans.shape[1] - 1)], bool_kw)
+    stack_ram, acc, regs = _rst_ssa(mw, stack_ram, acc, regs, z_acc, z_regs)
+    m = m & (~mw)
+    in_id, in_ws, in_wm = m & (bool_kw >= 1) & (bool_kw <= 18), m & (bool_kw == 19), m & (bool_kw == 20)
+    is_bop_ns = (kind == 6) | ((kind >= 8) & (kind <= 11))
+    id_keep = in_id & ((kind == 3) | (kind == 4) | (kind == 7) | is_cur)
+    id_sp, id_psn = in_id & (kind == 1) & (~is_cur), in_id & is_bop_ns
+    bool_kw = torch.where(id_keep, 18, torch.where(id_sp, 19, torch.where(id_psn, 21, torch.where(in_id, 0, bool_kw))))
+    stack_ram, acc, regs = _rst_ssa(in_id, stack_ram, acc, regs, z_acc, z_regs)
+    regs = _set_cols_14(regs, {11: torch.where(id_sp & is_c3s, 1, regs[:, 11])})
+    m = m & (~(id_keep | id_sp | id_psn))
+    ws_sp, ws_sub, ws_psn = in_ws & (kind == 1), in_ws & (kind == 7), in_ws & is_bop_ns
+    bool_kw = torch.where(
+        ws_sp & is_cur, 0, torch.where(ws_sp, 19, torch.where(ws_sub, 20, torch.where(ws_psn, 21, torch.where(in_ws, 0, bool_kw))))
+    )
+    stack_ram, acc, regs = _rst_ssa(ws_psn, stack_ram, acc, regs, z_acc, z_regs)
+    regs = _set_cols_14(regs, {11: torch.where(ws_sp & is_c3s, 1, regs[:, 11])})
+    m = m & (~(ws_sp | ws_psn))
+    wm_psn = in_wm & (kind == 1) & (~is_cur)
+    bool_kw = torch.where(wm_psn, 21, torch.where(in_wm, 0, bool_kw))
+    stack_ram, acc, regs = _rst_ssa(wm_psn, stack_ram, acc, regs, z_acc, z_regs)
+    m = m & (~wm_psn)
+    top_op0 = torch.where(regs[:, 1] > 0, stack_ram[:, :, 11].gather(1, (regs[:, 1] - 1).clamp(0, STACK_DEPTH - 1)[:, None]).squeeze(1), 0)
+    fdiv_up = m & (kind == 9) & (regs[:, 8] == 1) & (regs[:, 2] == 1) & (regs[:, 3] == 1) & (top_op0 == 6)
+    f_sel = fdiv_up[:, None, None] & (idx16[None, :, None] == (regs[:, 1] - 1).clamp(0, STACK_DEPTH - 1)[:, None, None])
+    op_col = torch.where(f_sel, torch.full((b_sz, 1, 1), 7, device=regs.device, dtype=torch.long), stack_ram[:, :, 11:12])
+    stack_ram = torch.cat([stack_ram[:, :, :11], op_col, stack_ram[:, :, 12:]], -1)
+    regs = _set_cols_14(regs, {8: torch.where(m, 0, regs[:, 8])})
+    m = m & (~fdiv_up)
+    fdot = m & (regs[:, 2] == 3) & (kind != 3)
+    stack_ram, acc, regs = _rst_ssa(fdot, stack_ram, acc, regs, z_acc, z_regs)
+    regs = _set_cols_14(regs, {11: torch.where(fdot & is_c3s, 1, regs[:, 11])})
+    m = m & (~(fdot & ((kind == 1) | (kind == 2) | (kind == 5) | (kind == 16)) & (~is_cur)))
+    gs = regs[:, 9]
+    in_grp = m & (regs[:, 2] == 2) & (gs != 0)
+    gs5 = in_grp & (gs == 5)
+    gs5_ok = gs5 & ((kind == 1) | (kind == 2) | (kind == 5) | (kind == 12) | (kind == 16) | (kind == 18)) & (~is_cur)
+    bool_kw = torch.where(gs5 & (~gs5_ok), 21, bool_kw)
+    stack_ram, acc, regs = _rst_ssa(gs5, stack_ram, acc, regs, z_acc, z_regs)
+    regs = _set_cols_14(regs, {11: torch.where(gs5_ok & is_c3s, 1, regs[:, 11])})
+    m = m & (~gs5)
+    gs13, dc_g = in_grp & (gs >= 1) & (gs <= 3), a1.clamp(1, 4)
+    gs13_dok = gs13 & (kind == 3) & (dc_g <= (4 - gs))
+    gs1_ws = gs13 & (gs == 1) & ((kind == 1) | (kind == 2) | (kind == 5) | (kind == 16)) & (~is_cur)
+    gs13_end = gs13 & (~gs1_ws) & ((kind == 2) | (kind == 5) | (kind == 12) | (kind == 16) | (kind == 18))
+    gs13_psn = gs13 & (~(gs13_dok | gs1_ws | gs13_end))
+    regs = _set_cols_14(regs, {9: torch.where(gs13_dok, gs + dc_g, regs[:, 9])})
+    bool_kw = torch.where(gs13_psn, 21, bool_kw)
+    stack_ram, acc, regs = _rst_ssa(gs1_ws | gs13_end | gs13_psn, stack_ram, acc, regs, z_acc, z_regs)
+    regs = _set_cols_14(regs, {11: torch.where(gs1_ws & is_c3s, 1, regs[:, 11])})
+    m = m & (~(gs1_ws | gs13_end | gs13_psn))
+    gs4 = in_grp & (gs == 4)
+    gs4_cma, gs4_dig = gs4 & (kind == 15), gs4 & (kind == 3)
+    gs4_fin = gs4 & (~(gs4_cma | gs4_dig))
+    bool_kw = torch.where(gs4_dig, 21, bool_kw)
+    stack_ram, acc, regs = _rst_ssa(gs4_dig, stack_ram, acc, regs, z_acc, z_regs)
+    regs = _set_cols_14(regs, {9: torch.where(gs4_cma, 1, torch.where(gs4_fin, 0, regs[:, 9])), 10: torch.where(gs4_fin, 0, regs[:, 10])})
+    m = m & (~(gs4_cma | gs4_dig))
+    cma_int = m & (kind == 15) & (regs[:, 2] == 2)
+    cma_val = cma_int & (regs[:, 10] >= 1) & (regs[:, 10] <= 3) & (acc[:, 1:] != 0).any(-1)
+    regs = _set_cols_14(regs, {9: torch.where(cma_val, 1, torch.where(cma_int, 5, regs[:, 9]))})
+    return m & (~cma_int), kind, a0, stack_ram, regs, acc, bool_kw
 
 
 def _norm_zero(v: torch.Tensor) -> torch.Tensor:

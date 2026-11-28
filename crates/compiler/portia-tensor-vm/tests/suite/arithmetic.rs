@@ -26,10 +26,9 @@ enum ArithAst {
 impl ArithAst {
     fn contains_operator(&self) -> bool {
         match self {
-            Self::Int(v) => *v < 0,
-            Self::QuarterDec(ip, _) => *ip < 0,
-            Self::Neg(_) | Self::Bin(_, _, _) => true,
-            Self::Paren(inner) => inner.contains_operator(),
+            Self::Int(_) | Self::QuarterDec(_, _) => false,
+            Self::Neg(inner) | Self::Paren(inner) => inner.contains_operator(),
+            Self::Bin(_, _, _) => true,
         }
     }
 
@@ -260,6 +259,57 @@ proptest! {
             prop_assert_eq!(&got2, &exp2, "tokenizer={} c1={:?} c2={:?}", tname, c1, c2);
             prop_assert!(!got1.ends_with(".0"), "emitted .0 in {:?}", got1);
             prop_assert!(!got2.ends_with(".0"), "emitted .0 in {:?}", got2);
+        }
+    }
+
+    #[test]
+    fn prop_gsm_commas_currency_algebra_taint_and_repeating_rationals(
+        a in 2i64..=9_999_999i64,
+        b in 2i64..=999_999i64,
+        denom in prop::sample::select(vec![3i64, 6, 7, 9, 11, 12, 13]),
+        mult in 1i64..=200i64,
+        num in 1i64..=50i64,
+        use_dollar in any::<bool>(),
+        use_commas in any::<bool>(),
+        alg_rhs in 10i64..=500i64,
+    ) {
+        let fmt_int = |v: i64| -> String {
+            let s = v.to_string();
+            if !use_commas || s.len() <= 3 {
+                return s;
+            }
+            let mut rev_out = String::new();
+            for (idx, ch) in s.chars().rev().enumerate() {
+                if idx > 0 && idx % 3 == 0 {
+                    rev_out.push(',');
+                }
+                rev_out.push(ch);
+            }
+            rev_out.chars().rev().collect()
+        };
+        let cur = if use_dollar { "$" } else { "" };
+        // 1. Algebraic / unary-minus / decimal-comma decoys MUST NOT emit, then valid comma/currency expression MUST emit!
+        let decoy_alg = format!(
+            "Let x be unknown: 2x - 10 = {alg_rhs}, x + 3 * 4 = {alg_rhs}, 3,5 * 2 + 4 = 11, and -15 = -15. In 2024, {cur}{} + {cur}{} =",
+            fmt_int(a),
+            fmt_int(b),
+        );
+        // 2. Exact rational `(num / denom) * (denom * mult) = num * mult` (zero `10^-6` truncation drift!):
+        let scaled_rhs = denom * mult;
+        let rat_expr = format!(". Next: {num} / {denom} * {} =", fmt_int(scaled_rhs));
+        let exp_sum = format!(" {}", a + b);
+        let exp_rat = format!(" {}", num * mult);
+
+        for (tname, bundle) in cached_arith_bundles() {
+            let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
+            let (_, spans) = vm
+                .run_lane0_autoregressive_chunks(&[&decoy_alg, &rat_expr])
+                .expect("run gsm edge arith");
+            prop_assert_eq!(spans.len(), 2, "tokenizer={} decoy_alg={:?} rat={:?}", tname, decoy_alg, rat_expr);
+            let got1 = bundle.lexer.decode_tokens(&spans[0]);
+            let got2 = bundle.lexer.decode_tokens(&spans[1]);
+            prop_assert_eq!(&got1, &exp_sum, "tokenizer={} decoy_alg={:?}", tname, decoy_alg);
+            prop_assert_eq!(&got2, &exp_rat, "tokenizer={} rat_expr={:?}", tname, rat_expr);
         }
     }
 }

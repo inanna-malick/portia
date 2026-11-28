@@ -73,6 +73,85 @@ impl Base1000Value {
     }
 }
 
+pub const RAT_MAX_NUM: i64 = 2_000_000_000;
+pub const RAT_MAX_DEN: i64 = 1_000_000_000;
+pub const RAT_PRIMES: [i64; 13] = [1000, 100, 10, 2, 2, 2, 3, 3, 5, 5, 7, 11, 13];
+const P6_SCALES: [i64; 6] = [
+    1,
+    1_000,
+    1_000_000,
+    1_000_000_000,
+    1_000_000_000_000,
+    1_000_000_000_000_000,
+];
+
+/// Branchless-equivalent bounded `i64` rational canonicalizer matching `worker_common.tensor_vm.alu`.
+/// Returns `(0, 0)` whenever `!valid`, `rd <= 0`, or the reduced numerator/denominator exceeds bounds.
+#[must_use]
+pub fn reduce_rat_pair(rn: i64, rd: i64, valid: bool) -> (i64, i64) {
+    if !valid || rd <= 0 {
+        return (0, 0);
+    }
+    if rn == 0 {
+        return (0, 1);
+    }
+    let sgn = if rn < 0 { -1i64 } else { 1i64 };
+    let mut an = rn.abs();
+    let mut ad = rd;
+    if an % ad == 0 {
+        an /= ad;
+        ad = 1;
+    } else {
+        for p in RAT_PRIMES {
+            if ad > 1 && (an % p == 0) && (ad % p == 0) {
+                an /= p;
+                ad /= p;
+            }
+        }
+    }
+    if an <= RAT_MAX_NUM && ad <= RAT_MAX_DEN {
+        (sgn * an, ad)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Convert a bounded exact rational `(rn, rd)` (`|rn| <= 2e9`, `1 <= rd <= 1e9`) into a
+/// half-up rounded `10^-6` `Base1000Value`.
+#[must_use]
+pub fn rat_to_base1000(rn: i64, rd: i64) -> Base1000Value {
+    if rd <= 0 || rn == 0 {
+        return Base1000Value::ZERO;
+    }
+    let sign = if rn < 0 { -1 } else { 1 };
+    let an = rn.abs();
+    let scaled = (an * 1_000_000 + (rd / 2)) / rd;
+    if scaled == 0 {
+        return Base1000Value::ZERO;
+    }
+    let mut limbs = [0i64; NUM_LIMBS];
+    let mut cur = scaled;
+    for slot in limbs.iter_mut().take(6) {
+        *slot = cur % 1000;
+        cur /= 1000;
+    }
+    Base1000Value { sign, limbs }
+}
+
+/// Lift an exact `10^-6` `Base1000Value` into a bounded `(rn, rd)` pair when `limbs[6..10] == 0`.
+#[must_use]
+pub fn base1000_to_rat_pair(v: Base1000Value) -> (i64, i64) {
+    if v.limbs[6..NUM_LIMBS].iter().any(|&x| x != 0) {
+        return (0, 0);
+    }
+    let mut mag = 0i64;
+    for k in 0..6 {
+        mag += v.limbs[k] * P6_SCALES[k];
+    }
+    let signed_mag = if mag == 0 { 0 } else { v.sign * mag };
+    reduce_rat_pair(signed_mag, 1_000_000, true)
+}
+
 #[inline]
 pub(super) fn cmp_mag_ge(a: &[i64; NUM_LIMBS], b: &[i64; NUM_LIMBS]) -> bool {
     let mut ge = true;

@@ -11,8 +11,9 @@ mod base1000;
 mod symbolic;
 
 pub use base1000::{
-    format_base1000_into_queue, signed_add_base1000, signed_div_mod_base1000, signed_mul_base1000,
-    Base1000Value,
+    base1000_to_rat_pair, format_base1000_into_queue, rat_to_base1000, reduce_rat_pair,
+    signed_add_base1000, signed_div_mod_base1000, signed_mul_base1000, Base1000Value, RAT_MAX_DEN,
+    RAT_MAX_NUM,
 };
 
 use crate::lexer::{CompiledLexerTables, MicroOp, MicroOpKind, BOOL_KW_STATE_START};
@@ -121,7 +122,11 @@ fn build_uop_fsm_row(mode: VmMode, ctrl_idx: usize, in_idx: usize) -> [i32; 9] {
                 pre_reset = 1;
                 u_neg = 0;
             }
-            let hop_act = if u_neg != 0 { 1 } else { 0 };
+            let hop_act = if mode == VmMode::Boolean && u_neg != 0 {
+                1
+            } else {
+                0
+            };
             [pre_reset, 0, 0, 2, u_neg, 1, 1, 1, hop_act]
         }
         14 => {
@@ -137,7 +142,7 @@ fn build_uop_fsm_row(mode: VmMode, ctrl_idx: usize, in_idx: usize) -> [i32; 9] {
             }
             if st == 0 || st == 1 {
                 if kind == 7 {
-                    [pre_reset, 0, 0, 0, 0, 1, 2, 0, 1]
+                    [pre_reset, 0, 0, 0, 0, 1, 2, 0, 0]
                 } else if kind == 6 {
                     [pre_reset, 0, 0, 0, 0, 1, 0, 0, 0]
                 } else {
@@ -209,6 +214,11 @@ pub struct AluLaneState {
     pub err_flag: i32,
     pub frac_digits: i32,
     pub prev_was_slash: i32,
+    pub grp_state: i32,
+    pub lead_int_digits: i32,
+    pub c3_latch: i32,
+    pub acc_rat: [i64; 2],
+    pub stack_rat: [[i64; 2]; STACK_DEPTH],
     pub bool_kw_state: i32,
     pub emit_queue: Vec<i64>,
     pub emit_len: i32,
@@ -242,6 +252,11 @@ impl AluLaneState {
             err_flag: 0,
             frac_digits: 0,
             prev_was_slash: 0,
+            grp_state: 0,
+            lead_int_digits: 0,
+            c3_latch: 0,
+            acc_rat: [0, 1],
+            stack_rat: [[0, 0]; STACK_DEPTH],
             bool_kw_state: BOOL_KW_STATE_START,
             emit_queue: vec![0; MAX_EMIT_TOKENS],
             emit_len: 0,
@@ -254,6 +269,9 @@ impl AluLaneState {
     pub fn reset_expr(&mut self, mode: VmMode) {
         for slot in &mut self.stack_ram {
             *slot = [0; STACK_WIDTH];
+        }
+        for rslot in &mut self.stack_rat {
+            *rslot = [0, 0];
         }
         self.sp_val = 0;
         self.sp_op = 0;
@@ -268,9 +286,17 @@ impl AluLaneState {
         self.err_flag = 0;
         self.frac_digits = 0;
         self.prev_was_slash = 0;
+        self.grp_state = 0;
+        self.lead_int_digits = 0;
+        self.c3_latch = 0;
+        self.acc_rat = [0, 1];
     }
 
     fn push_val(&mut self, v: Base1000Value) {
+        self.push_val_with_rat(v, [0, 0]);
+    }
+
+    pub(super) fn push_val_with_rat(&mut self, v: Base1000Value, rat: [i64; 2]) {
         if (self.sp_val as usize) >= STACK_DEPTH {
             self.err_flag = 1;
             return;
@@ -278,22 +304,30 @@ impl AluLaneState {
         let s = self.sp_val as usize;
         self.stack_ram[s][0] = v.sign;
         self.stack_ram[s][1..1 + NUM_LIMBS].copy_from_slice(&v.limbs);
+        self.stack_rat[s] = rat;
         self.sp_val += 1;
     }
 
     fn pop_val(&mut self) -> Base1000Value {
+        self.pop_val_with_rat().0
+    }
+
+    pub(super) fn pop_val_with_rat(&mut self) -> (Base1000Value, [i64; 2]) {
         if self.sp_val <= 0 {
             self.err_flag = 1;
-            return Base1000Value::ZERO;
+            return (Base1000Value::ZERO, [0, 0]);
         }
         self.sp_val -= 1;
         let s = self.sp_val as usize;
         let mut limbs = [0i64; NUM_LIMBS];
         limbs.copy_from_slice(&self.stack_ram[s][1..1 + NUM_LIMBS]);
-        Base1000Value {
-            sign: self.stack_ram[s][0],
-            limbs,
-        }
+        (
+            Base1000Value {
+                sign: self.stack_ram[s][0],
+                limbs,
+            },
+            self.stack_rat[s],
+        )
     }
 
     fn push_op(&mut self, op: i64) {

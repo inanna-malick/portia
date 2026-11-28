@@ -112,6 +112,17 @@ impl AluLaneState {
         if uop.kind == MicroOpKind::Nop {
             return;
         }
+        let uop = if (uop.kind == MicroOpKind::Space && uop.arg0 >= 2)
+            || (matches!(uop.kind, MicroOpKind::OpMul | MicroOpKind::OpDiv) && uop.arg0 == 2)
+        {
+            MicroOp {
+                kind: MicroOpKind::WordChunk,
+                arg0: 1,
+                arg1: 0,
+            }
+        } else {
+            uop
+        };
         if uop.kind == MicroOpKind::WordChunk {
             let cls = uop.arg0 as usize;
             self.bool_kw_state = bool_kw_trans[(self.bool_kw_state as usize) * num_bool_cls + cls];
@@ -218,6 +229,12 @@ impl AluLaneState {
         cfg: &TensorVmConfig,
         emit: &DigitEmitTables,
     ) {
+        if (uop.kind == MicroOpKind::Space && uop.arg0 >= 2)
+            || (matches!(uop.kind, MicroOpKind::OpMul | MicroOpKind::OpDiv) && uop.arg0 == 2)
+        {
+            self.reset_expr(VmMode::Dyck);
+            return;
+        }
         match uop.kind {
             MicroOpKind::Nop | MicroOpKind::Space => {}
             MicroOpKind::LParen => {
@@ -366,6 +383,12 @@ impl AluLaneState {
         tables: &CompiledAluTables,
         emit: &DigitEmitTables,
     ) {
+        if (uop.kind == MicroOpKind::Space && uop.arg0 >= 2)
+            || (matches!(uop.kind, MicroOpKind::OpMul | MicroOpKind::OpDiv) && uop.arg0 == 2)
+        {
+            self.reset_expr(VmMode::SequenceSort);
+            return;
+        }
         match uop.kind {
             MicroOpKind::Nop => {}
             MicroOpKind::Space | MicroOpKind::Comma => {

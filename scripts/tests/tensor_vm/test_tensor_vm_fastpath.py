@@ -679,6 +679,39 @@ class TestTensorVmFastPathParityAndThroughput(unittest.TestCase):
                     f"{label} compiled step too slow: {comp_ms:.3f} ms/step (eager={eager_ms:.3f} ms/step)",
                 )
 
+    def test_5_gsm_edge_cases_commas_currency_algebra_and_repeating_rationals(self) -> None:
+        assert self._arith_dir is not None
+        bdir = self._arith_dir / "arith_exact__qwen_1digit"
+        id_to_piece = {v: k for k, v in self._piece_to_id.items()}
+        cases = [
+            ("Let x be cost: 2x - 10 = 20, so $50 - $20 =", [" 30"]),
+            ("In 2024, 1,200 + 300 =", [" 1500"]),
+            ("Thousands zero: 1,000 * 4 =", [" 4000"]),
+            ("Fraction cancel: 2 / 3 * 30 =", [" 20"]),
+            ("Algebra taint: 2x + 3 * 4 = 20. Clean: 15 / 3 =", [" 5"]),
+            ("Decimal comma taint: 3,5 * 2 + 4 = 11; clean: 8 + 9 =", [" 17"]),
+            ("Bad comma: 0,200 + 5 = 99. Clean: 1,234,567 + 3 =", [" 1234570"]),
+            ("Unary guard: -10 = -10 and -(10) = -10. Real: -$50 + $80 =", [" 30"]),
+            ("Repeating: 10 / 3 =", [" 3.333333"]),
+            ("Repeating round: 20 / 3 =", [" 6.666667"]),
+        ]
+        vm = TorchTensorVm(bdir, batch_size=1, device="cpu")
+        for text, expected_spans in cases:
+            vm.reset()
+            spans: list[str] = []
+            for tid in self._enc(text):
+                out = vm.step_batch(torch.tensor([tid], dtype=torch.long))
+                assert out is not None
+                if bool(out.emit_active[0].item()):
+                    emitted: list[str] = []
+                    while bool(out.emit_active[0].item()):
+                        etid = int(out.emitted_tokens[0].item())
+                        emitted.append(id_to_piece[etid])
+                        out = vm.step_batch(torch.tensor([etid], dtype=torch.long))
+                        assert out is not None
+                    spans.append("".join(emitted))
+            self.assertEqual(spans, expected_spans, f"failed on {text!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
