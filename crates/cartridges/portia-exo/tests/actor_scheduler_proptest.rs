@@ -180,15 +180,17 @@ fn truncate_replay_spans_in_place(spans: &mut Vec<ReplaySuffixSpan>, max_tokens:
 struct ShadowSlotState {
     tokens: Vec<u32>,
     spans: Vec<ReplaySuffixSpan>,
-    snapshots: BTreeMap<SnapshotId, Vec<u32>>,
+    snapshots: BTreeMap<SnapshotId, (Vec<u32>, Vec<ReplaySuffixSpan>)>,
     prefill_chunks: Vec<String>,
 }
 
 /// Exact stateful shadow of Python `InklingEngine` (`engine.py` + `step_batcher.py`) enforcing
-/// strict `SnapshotId` existence and `seq_len == prefix_unchanged_tokens` on every `Rewind`,
-/// `Fold`, `CachedClone`, and `Speculative` deflated sibling turn.
+/// strict `SnapshotId` existence, `seq_len == prefix_unchanged_tokens`, and bit-for-bit resolved
+/// `expected_prefix_sha256` parity on every `Rewind`, `Fold`, `CachedClone`, and `Speculative`
+/// deflated sibling turn.
 struct ExactPythonModelShadowWorker {
     enc: Arc<dyn PlainBpeEncoder>,
+    bank_policy: BankResolutionPolicy,
     active_slot: String,
     slots: BTreeMap<String, ShadowSlotState>,
     scripts_by_slot: BTreeMap<String, VecDeque<ScriptedTurn>>,
@@ -216,6 +218,7 @@ impl ExactPythonModelShadowWorker {
     fn new(enc: Arc<dyn PlainBpeEncoder>) -> Self {
         Self {
             enc,
+            bank_policy: BankResolutionPolicy::AllRequestedMounted,
             active_slot: "default".to_string(),
             slots: BTreeMap::new(),
             scripts_by_slot: BTreeMap::new(),
@@ -319,13 +322,19 @@ impl ExactPythonModelShadowWorker {
                 "effort == 0 must set max_orient_thinking_tokens == 0"
             );
         }
+        let role_bank = self.bank_policy.resolve(spec.role_stance_bank);
+        let orient_bank = self.bank_policy.resolve(spec.orient_bank);
+        let payload_bank = self
+            .bank_policy
+            .resolve(CartridgeBank::ExoPayload(scripted.channel));
+
         let mut spans = if no_thinking {
             vec![PenSpanRecord {
                 step_index: 0,
                 phase: RelayPhase::TurnOpenPrefill,
                 pen: PenOwner::HarnessPen,
                 producer_bank: None,
-                consumer_bank: spec.orient_bank,
+                consumer_bank: orient_bank,
                 text: "<|message_model|>".to_string(),
                 token_ids: vec![TOK_MESSAGE_MODEL],
             }]
@@ -336,7 +345,7 @@ impl ExactPythonModelShadowWorker {
                     phase: RelayPhase::TurnOpenPrefill,
                     pen: PenOwner::HarnessPen,
                     producer_bank: None,
-                    consumer_bank: spec.role_stance_bank,
+                    consumer_bank: role_bank,
                     text: "<|message_model|><|content_thinking|>".to_string(),
                     token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
                 },
@@ -344,8 +353,8 @@ impl ExactPythonModelShadowWorker {
                     step_index: 1,
                     phase: RelayPhase::ThinkingBody,
                     pen: PenOwner::PayloadPen,
-                    producer_bank: Some(spec.role_stance_bank),
-                    consumer_bank: spec.role_stance_bank,
+                    producer_bank: Some(role_bank),
+                    consumer_bank: role_bank,
                     text: scripted.thinking_md.clone(),
                     token_ids: think_toks,
                 },
@@ -354,7 +363,7 @@ impl ExactPythonModelShadowWorker {
                     phase: RelayPhase::PostThinkingPrefill,
                     pen: PenOwner::HarnessPen,
                     producer_bank: None,
-                    consumer_bank: spec.orient_bank,
+                    consumer_bank: orient_bank,
                     text: "<|end_message|><|message_model|>".to_string(),
                     token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
                 },
@@ -366,8 +375,8 @@ impl ExactPythonModelShadowWorker {
                 step_index: mode_index,
                 phase: RelayPhase::ModeLabel,
                 pen: PenOwner::RouterPen,
-                producer_bank: Some(spec.orient_bank),
-                consumer_bank: CartridgeBank::ExoPayload(scripted.channel),
+                producer_bank: Some(orient_bank),
+                consumer_bank: payload_bank,
                 text: scripted.channel.token_str().to_string(),
                 token_ids: vec![scripted.channel.token_id()],
             },
@@ -375,9 +384,9 @@ impl ExactPythonModelShadowWorker {
                 step_index: mode_index + 1,
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
-                producer_bank: Some(CartridgeBank::ExoPayload(scripted.channel)),
+                producer_bank: Some(payload_bank),
                 consumer_bank: if scripted.payload_truncated {
-                    CartridgeBank::ExoPayload(scripted.channel)
+                    payload_bank
                 } else {
                     CartridgeBank::Base
                 },
@@ -431,7 +440,7 @@ impl ExactPythonModelShadowWorker {
 
 impl WorkerTransport for ExactPythonModelShadowWorker {
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
-        BankResolutionPolicy::AllRequestedMounted
+        self.bank_policy.clone()
     }
 
     fn reset_session(&mut self) -> RuntimeResult<()> {
@@ -468,7 +477,7 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
             let seq_len = self.slots.get(src_slot).map_or(0, |s| s.tokens.len());
             let prefix_sha256 = existed.then(|| {
                 let spans = self.slots.get(src_slot).map_or(&[][..], |s| s.spans.as_slice());
-                portia_exo::compute_spans_prefix_sha256(spans, seq_len)
+                portia_exo::compute_resolved_spans_prefix_sha256(spans, &self.bank_policy, seq_len)
             });
             return Ok(ClonedKvSlotOutcome {
                 src_kv_slot: src_slot.to_string(),
@@ -493,7 +502,9 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
                 .unwrap_or_default()
         };
         let seq_len = tokens.len();
-        let prefix_sha256 = existed.then(|| portia_exo::compute_spans_prefix_sha256(&spans, seq_len));
+        let prefix_sha256 = existed.then(|| {
+            portia_exo::compute_resolved_spans_prefix_sha256(&spans, &self.bank_policy, seq_len)
+        });
         self.slots.insert(
             dst_slot.to_string(),
             ShadowSlotState {
@@ -689,7 +700,7 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         let base_len = self.slot_tokens(&slot_key).len();
         if let Some(ref pre_snap) = spec.save_pre_turn_snapshot {
             let slot = self.slots.entry(slot_key.clone()).or_default();
-            let cur = slot.tokens.clone();
+            let cur = (slot.tokens.clone(), slot.spans.clone());
             slot.snapshots.insert(pre_snap.clone(), cur);
         }
 
@@ -839,7 +850,7 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
                 let target_slot = &request.target_kv_slots[idx];
                 let slot_entry = self.slots.entry(target_slot.as_str().to_string()).or_default();
                 let pre_snap = SnapshotId::new(format!("{target_slot}_pre_t0"));
-                let cur_prefix = slot_entry.tokens.clone();
+                let cur_prefix = (slot_entry.tokens.clone(), slot_entry.spans.clone());
                 slot_entry.snapshots.insert(pre_snap, cur_prefix);
                 slot_entry.tokens.extend_from_slice(&appended);
                 slot_entry
@@ -850,7 +861,7 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
                 for target_slot in &request.target_kv_slots {
                     let slot_entry = self.slots.entry(target_slot.as_str().to_string()).or_default();
                     let pre_snap = SnapshotId::new(format!("{target_slot}_pre_t0"));
-                    let cur_prefix = slot_entry.tokens.clone();
+                    let cur_prefix = (slot_entry.tokens.clone(), slot_entry.spans.clone());
                     slot_entry.snapshots.insert(pre_snap, cur_prefix);
                 }
             }
@@ -889,7 +900,7 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
             slot.spans.push(sp.clone());
         }
         if let Some(post_snap) = save_post_turn_snapshot {
-            let cur = slot.tokens.clone();
+            let cur = (slot.tokens.clone(), slot.spans.clone());
             slot.snapshots.insert(post_snap, cur);
         }
         Ok(portia_runtime::stdio_client::ReplayedDeflatedTurnOutcome {
@@ -933,10 +944,11 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
             "expected_prefix_sha256 must be lowercase ASCII hex, got {sha:?}"
         );
+        let bank_policy = self.bank_policy.clone();
         let slot = self.slots.get_mut(&self.active_slot).unwrap_or_else(|| {
             panic!("ReplayFromSnapshot on unknown slot `{}`", self.active_slot)
         });
-        let saved = slot
+        let (saved_tokens, saved_spans) = slot
             .snapshots
             .get(&snapshot_id)
             .unwrap_or_else(|| {
@@ -948,13 +960,24 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
             })
             .clone();
         assert_eq!(
-            saved.len(),
+            saved_tokens.len(),
             prefix_unchanged_tokens,
             "ReplayFromSnapshot prefix_unchanged_tokens ({prefix_unchanged_tokens}) != snapshot `{snapshot_id}` seq_len ({}) on slot `{}`",
-            saved.len(),
+            saved_tokens.len(),
             self.active_slot
         );
-        slot.tokens = saved;
+        let actual_resolved_sha = portia_exo::compute_resolved_spans_prefix_sha256(
+            &saved_spans,
+            &bank_policy,
+            prefix_unchanged_tokens,
+        );
+        assert_eq!(
+            sha, actual_resolved_sha,
+            "snapshot_prefix_sha256_mismatch on `{snapshot_id}` (slot `{}` prefix[0:{prefix_unchanged_tokens}]): actual={actual_resolved_sha} != expected={sha}",
+            self.active_slot
+        );
+        slot.tokens = saved_tokens;
+        slot.spans = saved_spans;
         truncate_replay_spans_in_place(&mut slot.spans, prefix_unchanged_tokens);
         let mut replayed = 0usize;
         for sp in &suffix_spans {
@@ -964,7 +987,7 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         }
         let seq_len_after = slot.tokens.len();
         if let Some(post_snap) = save_post_replay_snapshot {
-            let cur = slot.tokens.clone();
+            let cur = (slot.tokens.clone(), slot.spans.clone());
             slot.snapshots.insert(post_snap, cur);
         }
         Ok(ReplayedSnapshotOutcome {
@@ -1006,7 +1029,7 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         }
         let seq_len_after = slot.tokens.len();
         if let Some(post_snap) = save_post_splice_snapshot {
-            let cur = slot.tokens.clone();
+            let cur = (slot.tokens.clone(), slot.spans.clone());
             slot.snapshots.insert(post_snap, cur);
         }
         self.observed_splices
@@ -3557,4 +3580,136 @@ async fn b1_b6_b7_b8_deflated_lane_provenance_cold_replay_partial_batch_prefix_h
         span_err.to_string().contains("action_spans"),
         "expected action_spans error, got: {span_err}"
     );
+}
+
+#[tokio::test]
+async fn fold_rewind_and_cached_clone_verify_resolved_bank_prefix_sha256_for_stock_and_partial_cartridges() {
+    let edit_wire_key = CartridgeBank::ExoPayload(ExoChannel::Edit).wire_key();
+    let policies = [
+        (
+            "stock_base_only",
+            BankResolutionPolicy::from_manifest_wire_keys([] as [&str; 0]),
+        ),
+        (
+            "partial_edit_only",
+            BankResolutionPolicy::from_manifest_wire_keys([edit_wire_key]),
+        ),
+    ];
+
+    for (label, policy) in policies {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let notes_blob = "note line for pressure\n".repeat(300);
+        init_git_repo_with_checks(
+            &repo,
+            &[
+                ("src/shared.py", "X = 0\n"),
+                ("src/child.py", "Y = 1\n"),
+                ("docs/notes.md", &notes_blob),
+            ],
+            &[("solution", "import src.shared; assert src.shared.X == 42")],
+        );
+        let sandbox = JjSandbox::init_or_attach(
+            InProcessGuestPort::new(
+                portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            ),
+            WorkspaceLease::default(),
+        )
+        .await
+        .expect("init jj");
+
+        let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
+        worker.bank_policy = policy.clone();
+
+        worker.push_json("root", ExoChannel::Edit, &single_edit("src/shared.py", "X = 0", "X = 10"));
+        worker.push_json("root", ExoChannel::Commit, &commit_check("checkpoint t1", "source_syntax"));
+        worker.push_json("root", ExoChannel::Read, &read_span("docs/notes.md", 1, 300));
+        worker.push_text(
+            "root",
+            ExoChannel::Fold,
+            "ctx.keep_goal().h2(\"Compacted\", \"sealed t1\").keep_last_turns(0).build()",
+        );
+        worker.push_json("root", ExoChannel::Edit, &single_edit("src/shared.py", "X = 10", "X = 999"));
+        worker.push_json(
+            "root",
+            ExoChannel::Rewind,
+            &RewindRequest {
+                to_turn: TurnId(1),
+                lesson: "discard X = 999 spike".into(),
+            },
+        );
+        // Same-role `Coordinator` CachedClone exercises `boot/slots.rs:323` `DirectSameRole` replay!
+        worker.push_json(
+            "root",
+            ExoChannel::Fork,
+            &ForkRequest {
+                kind: ExoForkKind::Subtasks,
+                subtasks: NonEmptyVec::singleton(subtask(
+                    "coord/ch",
+                    ExoRoleStance::Coordinator,
+                    ForkBootMode::CachedClone {
+                        boot_trim_script: None,
+                    },
+                    owned_prefixes(&["src/shared.py"]),
+                    "Set X = 42.",
+                )),
+            },
+        );
+        worker.push_json("coord/ch", ExoChannel::Edit, &single_edit("src/shared.py", "X = 10", "X = 42"));
+        worker.push_json("coord/ch", ExoChannel::Commit, &commit_check("child X=42", "source_syntax"));
+        worker.push_json("coord/ch", ExoChannel::Respond, &respond_ok("X = 42", &["src/shared.py"]));
+        worker.push_json("root", ExoChannel::Commit, &commit_check("solution", "solution"));
+        worker.push_json("root", ExoChannel::Respond, &respond_ok("done", &["src/shared.py"]));
+
+        let soft_threshold = portia_exo::EXO_TOOL_DECLARE_JSON.len()
+            + portia_core::exo::DEFAULT_EXO_KERNEL_CARD.len()
+            + 200;
+        let mut scheduler = ActorScheduler::boot_root(
+            &mut worker,
+            sandbox,
+            "Set X = 42 cleanly.",
+            TmlReasoningEffort::XHigh099,
+            ActorSchedulerConfig {
+                max_total_turns: 24,
+                soft_fold_context_tokens: soft_threshold,
+                hard_fold_context_tokens: soft_threshold + 4_000,
+                ..ActorSchedulerConfig::default()
+            },
+            91,
+            Arc::new(BytePlusOneBpeEncoder),
+        )
+        .await
+        .expect("boot_root");
+
+        // Step 3 turns (`Edit`, `Commit`, `Read`) and verify unresolved != resolved SHA-256 before `Fold`:
+        for _ in 0..3 {
+            scheduler.step_next_turn(&mut worker).await.expect("pre-fold turn");
+        }
+        let pre_fold_tree = &scheduler.node(scheduler.root_id()).unwrap().episode.context_tree;
+        let pre_fold_toks = flatten_token_tape(pre_fold_tree).total_tokens;
+        let raw_sha = portia_exo::compute_token_tape_prefix_sha256(pre_fold_tree, pre_fold_toks);
+        let resolved_sha = portia_exo::compute_resolved_token_tape_prefix_sha256(
+            pre_fold_tree,
+            &policy,
+            pre_fold_toks,
+        );
+        assert_ne!(
+            raw_sha, resolved_sha,
+            "[{label}] unresolved SHA-256 must differ from resolved SHA-256 once ExoRole/ExoPayload spans exist"
+        );
+
+        let receipt = scheduler
+            .run_until_root_done(&mut worker)
+            .await
+            .unwrap_or_else(|e| panic!("[{label}] Fold + Rewind + CachedClone must succeed: {e}"));
+        assert!(
+            matches!(
+                receipt.root_status,
+                portia_exo::scheduler::ActorRunStatus::Completed { .. }
+            ),
+            "[{label}] expected Completed root status, got {:?}",
+            receipt.root_status
+        );
+        assert_live_slots_match_dom(&scheduler, &worker);
+    }
 }

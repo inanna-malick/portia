@@ -227,8 +227,10 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         prepared.pre_snap.clone(),
                     )?;
                     if let Some(ref ps) = prepared.pre_snap {
-                        let expected_sha = compute_token_tape_prefix_sha256(
+                        let bank_policy = worker.bank_resolution_policy();
+                        let expected_sha = compute_resolved_token_tape_prefix_sha256(
                             &prepared.pre_turn_episode_state.context_tree,
+                            &bank_policy,
                             prefix_len,
                         );
                         if let Some(ref interv) = raw_out.deflated_intervention {

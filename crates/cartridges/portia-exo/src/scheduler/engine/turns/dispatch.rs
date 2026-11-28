@@ -110,10 +110,12 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                     compute_collar4_splice_plan(&before_tree, &after_tree);
                                 let fold_snap =
                                     SnapshotId::new(format!("{kv_slot}_fold_t{turn_idx_u32}"));
+                                let bank_policy = worker.bank_resolution_policy();
                                 worker.select_kv_slot(kv_slot.as_str());
                                 if let Some(ps) = pre_snap {
-                                    let pre_sha = compute_token_tape_prefix_sha256(
+                                    let pre_sha = compute_resolved_token_tape_prefix_sha256(
                                         &before_tree,
+                                        &bank_policy,
                                         splice_plan.old_total_tokens,
                                     );
                                     worker.replay_from_snapshot_with_sha(
@@ -212,10 +214,13 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             label: ContextNode::TurnRecord(Box::new(rec)),
                             children: Vec::new(),
                         });
+                        let bank_policy = worker.bank_resolution_policy();
                         worker.select_kv_slot(kv_slot.as_str());
-                        if let Ok(replay_plan) =
-                            compute_snapshot_replay_plan(&before_tree, &rewound_tree)
-                        {
+                        if let Ok(replay_plan) = compute_resolved_snapshot_replay_plan(
+                            &before_tree,
+                            &rewound_tree,
+                            &bank_policy,
+                        ) {
                             let rep_out = worker.replay_from_snapshot_with_sha(
                                 replay_plan.snapshot_id.clone(),
                                 replay_plan.prefix_unchanged_tokens,
@@ -244,8 +249,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             let splice_plan =
                                 compute_collar4_splice_plan(&before_tree, &rewound_tree);
                             if let Some(ps) = pre_snap {
-                                let pre_sha = compute_token_tape_prefix_sha256(
+                                let pre_sha = compute_resolved_token_tape_prefix_sha256(
                                     &before_tree,
+                                    &bank_policy,
                                     splice_plan.old_total_tokens,
                                 );
                                 worker.replay_from_snapshot_with_sha(
@@ -269,8 +275,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                 .iter()
                                 .map(|s| s.token_ids.len())
                                 .sum();
-                            let expected_sha = compute_token_tape_prefix_sha256(
+                            let expected_sha = compute_resolved_token_tape_prefix_sha256(
                                 &rewound_tree,
+                                &bank_policy,
                                 splice_plan.wire_spec.prefix_unchanged_tokens,
                             );
                             replay_for_tape = Some((

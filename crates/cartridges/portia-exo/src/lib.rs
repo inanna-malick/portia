@@ -23,10 +23,10 @@ pub use automaton::{
     DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 pub use dom::{
-    compute_collar4_splice_plan, compute_resolved_spans_prefix_sha256,
-    compute_resolved_token_tape_prefix_sha256, compute_snapshot_replay_plan,
-    compute_spans_prefix_sha256, compute_token_tape_prefix_sha256, evaluate_fold_program,
-    flatten_token_tape, parse_fold_program, pen_spans_to_replay_spans,
+    compute_collar4_splice_plan, compute_resolved_snapshot_replay_plan,
+    compute_resolved_spans_prefix_sha256, compute_resolved_token_tape_prefix_sha256,
+    compute_snapshot_replay_plan, compute_spans_prefix_sha256, compute_token_tape_prefix_sha256,
+    evaluate_fold_program, flatten_token_tape, parse_fold_program, pen_spans_to_replay_spans,
     validate_tree_turn_span_consistency, BracketKey, Collar4SplicePlan, ContextNode, ContextTree,
     DomEditOutcome, FlattenedTokenTape, FoldExpr, FoldProgram, FoldStmt, MarkdownDoc,
     MarkdownSection, RetainedContextSpec, SnapshotReplayPlan, ThinkingLensOp, TurnRecordNode,

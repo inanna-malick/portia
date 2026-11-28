@@ -319,8 +319,13 @@ where
         worker.select_kv_slot(child_slot.as_str());
         if let Some(snap) = parent_pre_fork_snapshot {
             let prefix_len = flatten_token_tape(parent_tree).total_tokens;
+            let bank_policy = worker.bank_resolution_policy();
             let expected_sha =
-                crate::dom::snapshot_cursor::compute_token_tape_prefix_sha256(parent_tree, prefix_len);
+                crate::dom::snapshot_cursor::compute_resolved_token_tape_prefix_sha256(
+                    parent_tree,
+                    &bank_policy,
+                    prefix_len,
+                );
             worker.replay_from_snapshot_with_sha(
                 snap.clone(),
                 prefix_len,
@@ -340,6 +345,9 @@ where
     );
     let mut cloned_tree = parent_tree.clone();
     crate::dom::snapshot_cursor::clear_all_tree_snapshots(&mut cloned_tree);
+    if role_stance != parent_role_stance {
+        crate::dom::snapshot_cursor::retag_tree_role_stance(&mut cloned_tree, role_stance);
+    }
     cloned_tree.children.push(RoseTree {
         label: ContextNode::UserGoal {
             wire_text: charter.wire_body.clone(),

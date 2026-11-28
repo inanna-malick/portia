@@ -19,10 +19,10 @@ pub use markdown_ast::{
     MarkdownSectionFrame, PyBracketSelector, ThinkingLensOp,
 };
 pub use snapshot_cursor::{
-    compute_collar4_splice_plan, compute_resolved_spans_prefix_sha256,
-    compute_resolved_token_tape_prefix_sha256, compute_snapshot_replay_plan,
-    compute_spans_prefix_sha256, compute_token_tape_prefix_sha256, pen_spans_to_replay_spans,
-    Collar4SplicePlan, SnapshotReplayPlan,
+    compute_collar4_splice_plan, compute_resolved_snapshot_replay_plan,
+    compute_resolved_spans_prefix_sha256, compute_resolved_token_tape_prefix_sha256,
+    compute_snapshot_replay_plan, compute_spans_prefix_sha256, compute_token_tape_prefix_sha256,
+    pen_spans_to_replay_spans, Collar4SplicePlan, SnapshotReplayPlan,
 };
 
 use crate::types::{ExoToolCall, ExoToolOutcome, TurnId, WorkspaceRelPath};

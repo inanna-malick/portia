@@ -288,8 +288,10 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
             .is_ok();
         w.select_kv_slot(&child_root_slot);
         let replay_ok = if cloned_ok {
-            let expected_sha = portia_exo::compute_token_tape_prefix_sha256(
+            let bank_policy = w.bank_resolution_policy();
+            let expected_sha = portia_exo::compute_resolved_token_tape_prefix_sha256(
                 &restored_ep_state.context_tree,
+                &bank_policy,
                 prefix_tokens,
             );
             w.replay_from_snapshot_with_sha(

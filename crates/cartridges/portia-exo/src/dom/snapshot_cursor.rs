@@ -9,7 +9,7 @@ use portia_core::exo::{
 };
 use portia_core::hylo::{CollapsibleExt, RoseFrame};
 use portia_core::relay::{BankResolutionPolicy, PenSpanRecord};
-use portia_core::{CartridgeBank, PenOwner};
+use portia_core::{CartridgeBank, ExoRoleStance, PenOwner};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -579,10 +579,27 @@ pub(crate) fn pending_collar4_splice_from_tree(
 }
 
 /// Locate the deepest unchanged node-aligned [`SnapshotId`] shared between `before_tree` and
-/// `after_tree` and coalesce the compacted suffix into `(CartridgeBank, PenOwner, Vec<u32>)` spans.
+/// `after_tree` and coalesce the compacted suffix into `(CartridgeBank, PenOwner, Vec<u32>)` spans,
+/// computing `expected_prefix_sha256` with un-aliased [`BankResolutionPolicy::AllRequestedMounted`].
 pub fn compute_snapshot_replay_plan(
     before_tree: &ContextTree,
     after_tree: &ContextTree,
+) -> Result<SnapshotReplayPlan, HarnessInternalError> {
+    compute_resolved_snapshot_replay_plan(
+        before_tree,
+        after_tree,
+        &BankResolutionPolicy::AllRequestedMounted,
+    )
+}
+
+/// Locate the deepest unchanged node-aligned [`SnapshotId`] shared between `before_tree` and
+/// `after_tree`, computing `expected_prefix_sha256` over `bank_resolution`-resolved wire keys
+/// (`"Base"` fallback for unmounted `ExoRole`/`ExoPayload`/`ExoPlan` banks, matching Python
+/// `stored_snap.session_token_banks` bit-for-bit).
+pub fn compute_resolved_snapshot_replay_plan(
+    before_tree: &ContextTree,
+    after_tree: &ContextTree,
+    bank_resolution: &BankResolutionPolicy,
 ) -> Result<SnapshotReplayPlan, HarnessInternalError> {
     let before = linearize_dom_tree(before_tree);
     let after = linearize_dom_tree(after_tree);
@@ -630,8 +647,11 @@ pub fn compute_snapshot_replay_plan(
         .iter()
         .map(|s| s.token_ids.len())
         .sum();
-    let expected_prefix_sha256 =
-        compute_spans_prefix_sha256(&after.segments[..best_idx], prefix_unchanged_tokens);
+    let expected_prefix_sha256 = compute_resolved_spans_prefix_sha256(
+        &after.segments[..best_idx],
+        bank_resolution,
+        prefix_unchanged_tokens,
+    );
     let suffix_spans = coalesce_replay_spans(&after.segments[best_idx..]);
 
     Ok(SnapshotReplayPlan {
@@ -726,6 +746,35 @@ pub(crate) fn clear_all_tree_snapshots(tree: &mut ContextTree) {
     }
     for child in &mut tree.children {
         clear_all_tree_snapshots(child);
+    }
+}
+
+/// Retag all [`CartridgeBank::ExoRole`] entries across `tree` to `CartridgeBank::ExoRole(role_stance)`
+/// so a cross-role `CachedClone` child's `ContextTree` matches `build_cross_role_reprefill_spans` (`D3`).
+pub(crate) fn retag_tree_role_stance(tree: &mut ContextTree, role_stance: ExoRoleStance) {
+    let target = CartridgeBank::ExoRole(role_stance);
+    let remap = |bank: &mut CartridgeBank| {
+        if let CartridgeBank::ExoRole(_) = bank {
+            *bank = target;
+        }
+    };
+    match &mut tree.label {
+        ContextNode::Byte0System { bank, .. } | ContextNode::UserGoal { bank, .. } => {
+            remap(bank);
+        }
+        ContextNode::TurnRecord(rec) => {
+            remap(&mut rec.action_bank);
+            for sp in &mut rec.action_spans {
+                remap(&mut sp.bank);
+            }
+            remap(&mut rec.obs_bank);
+        }
+        ContextNode::RootSession
+        | ContextNode::FoldedSection { .. }
+        | ContextNode::PinnedFileExcerpt { .. } => {}
+    }
+    for child in &mut tree.children {
+        retag_tree_role_stance(child, role_stance);
     }
 }
 

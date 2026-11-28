@@ -181,8 +181,9 @@ where
     let mut best_k_div: Option<usize> = None;
     let mut best_unforced_locus: Option<FirstUnforcedLocus> = None;
 
-    let expected_prefix_sha = portia_exo::compute_token_tape_prefix_sha256(
+    let expected_prefix_sha = portia_exo::compute_resolved_token_tape_prefix_sha256(
         &state_at_t_minus_1.context_tree,
+        &bank_policy,
         prefix_unchanged_tokens,
     );
 

@@ -238,10 +238,14 @@ impl<P: GuestExecPort> FlightSession<P> {
         let root_slot = state.root_kv_slot();
         let mut slot_is_warm = warm_kv_already_live;
         if slot_is_warm {
+            let bank_policy = worker.bank_resolution_policy();
             worker.select_kv_slot(root_slot.as_str());
             let pre_dir_toks = flatten_token_tape(&ep_state.context_tree).total_tokens;
-            let raw_pre_dir_sha =
-                portia_exo::compute_token_tape_prefix_sha256(&ep_state.context_tree, pre_dir_toks);
+            let raw_pre_dir_sha = portia_exo::compute_resolved_token_tape_prefix_sha256(
+                &ep_state.context_tree,
+                &bank_policy,
+                pre_dir_toks,
+            );
             if let Some(post_snap) = state
                 .turn_checkpoints
                 .iter()
@@ -269,7 +273,7 @@ impl<P: GuestExecPort> FlightSession<P> {
             if slot_is_warm {
                 let expected_resolved_sha = portia_exo::compute_resolved_token_tape_prefix_sha256(
                     &ep_state.context_tree,
-                    &worker.bank_resolution_policy(),
+                    &bank_policy,
                     pre_dir_toks,
                 );
                 match worker.clone_kv_slot_with_role(
