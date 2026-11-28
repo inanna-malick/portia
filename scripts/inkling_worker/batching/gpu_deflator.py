@@ -298,11 +298,12 @@ class GpuVisit41DeflationStepper:
         else:
             self.prior_turn_mat = torch.empty((0, d_model), dtype=torch.float64, device=dev)
 
-        self._max_dyn_rut_cols: int = min(64, max(8, 2 * max(1, self.max_tokens)))
+        self._max_dyn_rut_cols: int = min(64, max(1, d_model))
         self._dyn_rut_q_buf: torch.Tensor = torch.zeros(
             (d_model, self._max_dyn_rut_cols), dtype=torch.float64, device=dev
         )
-        self._dyn_rut_cols: int = 0
+        self._dyn_rut_write_idx_buf: torch.Tensor = torch.zeros((), dtype=torch.long, device=dev)
+        self._ever_attempted_dyn_rut: bool = False
         self._rut_armed_buf: torch.Tensor = torch.zeros((), dtype=torch.bool, device=dev)
         self._rut_events_buf: torch.Tensor = torch.zeros((), dtype=torch.long, device=dev)
         self._steps_applied_buf: torch.Tensor = torch.zeros((), dtype=torch.long, device=dev)
@@ -491,7 +492,8 @@ class GpuVisit41DeflationStepper:
                 )
 
         self._dyn_rut_q_buf.zero_()
-        self._dyn_rut_cols = 0
+        self._dyn_rut_write_idx_buf.zero_()
+        self._ever_attempted_dyn_rut = False
         self._rut_armed_buf.fill_(False)
         self._rut_events_buf.zero_()
         self._steps_applied_buf.zero_()
@@ -567,27 +569,37 @@ class GpuVisit41DeflationStepper:
     def _deflate_subtensor_gpu(self, h_sub: torch.Tensor) -> torch.Tensor:
         return self._deflate_subtensor_with_basis_gpu(h_sub, self.q_eff)
 
+    @property
+    def dyn_rut_cols_used(self) -> int:
+        return min(self._max_dyn_rut_cols, int(self._dyn_rut_write_idx_buf.detach().cpu().item()))
+
     def _append_dyn_rut_col_sync_free(self, cand_vec: torch.Tensor) -> None:
-        if self._dyn_rut_cols >= self._max_dyn_rut_cols:
+        k_cap = self._max_dyn_rut_cols
+        if k_cap <= 0:
             return
         v = cand_vec * self.outlier_keep_mask
         if int(self.q_eff.shape[1]) > 0:
             v = v - self.q_eff @ (self.q_eff.T @ v)
             v = v - self.q_eff @ (self.q_eff.T @ v)
-        if self._dyn_rut_cols > 0:
-            q_d = self._dyn_rut_q_buf[:, : self._dyn_rut_cols]
-            v = v - q_d @ (q_d.T @ v)
-            v = v - q_d @ (q_d.T @ v)
+        q_d = self._dyn_rut_q_buf
+        v = v - q_d @ (q_d.T @ v)
+        v = v - q_d @ (q_d.T @ v)
         if self.outlier_coords:
             v = v * self.outlier_keep_mask
         res_norm = torch.linalg.vector_norm(v)
+        valid_new = torch.isfinite(res_norm) & (res_norm > 1e-10)
         unit_col = torch.where(
-            torch.isfinite(res_norm) & (res_norm > 1e-10),
+            valid_new,
             v / res_norm.clamp_min(1e-12),
             torch.zeros_like(v),
         )
-        self._dyn_rut_q_buf[:, self._dyn_rut_cols].copy_(unit_col)
-        self._dyn_rut_cols += 1
+        col_slot = torch.remainder(self._dyn_rut_write_idx_buf, k_cap)
+        idx_2d = col_slot.view(1, 1).expand(self.d_model, 1)
+        prev_col = q_d.gather(1, idx_2d)
+        next_col = torch.where(valid_new, unit_col.unsqueeze(1), prev_col)
+        q_d.scatter_(1, idx_2d, next_col)
+        self._dyn_rut_write_idx_buf = self._dyn_rut_write_idx_buf + valid_new.to(torch.long)
+        self._ever_attempted_dyn_rut = True
 
     def _record_whitened_step_gpu(
         self,
@@ -694,14 +706,13 @@ class GpuVisit41DeflationStepper:
         w_post = w_pre
         if in_deflate_window and self.gamma > 0.0:
             r_static = int(self.q_eff.shape[1])
-            if r_static > 0 and self._dyn_rut_cols > 0:
-                q_total: torch.Tensor | None = torch.cat(
-                    [self.q_eff, self._dyn_rut_q_buf[:, : self._dyn_rut_cols]], dim=1
-                )
+            has_dyn = self._ever_attempted_dyn_rut and self._max_dyn_rut_cols > 0
+            if r_static > 0 and has_dyn:
+                q_total: torch.Tensor | None = torch.cat([self.q_eff, self._dyn_rut_q_buf], dim=1)
             elif r_static > 0:
                 q_total = self.q_eff
-            elif self._dyn_rut_cols > 0:
-                q_total = self._dyn_rut_q_buf[:, : self._dyn_rut_cols]
+            elif has_dyn:
+                q_total = self._dyn_rut_q_buf
             else:
                 q_total = None
 

@@ -463,17 +463,18 @@ class _SnapshotReplay:
                 }
 
             pre_collar_len = min(collar_req, prefix_unchanged)
+            expected_mid_len = max(0, new_suffix_start - prefix_unchanged)
             if (
-                old_suffix_start == prefix_unchanged
-                and new_suffix_start == prefix_unchanged
-                and pre_collar_len > 0
-                and rep_pairs[:pre_collar_len] == old_pairs[prefix_unchanged - pre_collar_len : prefix_unchanged]
+                pre_collar_len > 0
+                and len(rep_pairs) >= pre_collar_len + expected_mid_len
+                and [tid for _, tid in rep_pairs[:pre_collar_len]]
+                == slot.session_token_ids[prefix_unchanged - pre_collar_len : prefix_unchanged]
             ):
                 post_prefix_rep = rep_pairs[pre_collar_len:]
             else:
                 post_prefix_rep = rep_pairs
 
-            if new_suffix_start > prefix_unchanged and len(post_prefix_rep) == (new_suffix_start - prefix_unchanged):
+            if new_suffix_start >= prefix_unchanged and len(post_prefix_rep) == expected_mid_len:
                 middle_pairs = post_prefix_rep
                 tail_pairs = old_pairs[old_suffix_start:]
             else:

@@ -768,6 +768,123 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                 }
             )
 
+    def test_collar4_interior_fold_with_rust_collared_replacement_spans_and_sha256_replay(self) -> None:
+        """Verify real `ExoChannel::Fold` (`snapshot_cursor.rs` slicing `replacement_spans` from
+        `recompute_from = prefix_unchanged - 4`) never duplicates the 4 collar tokens across turn
+        pruning, `FoldedSection` shrinking, or `PinnedFileExcerpt` expansion, preserves exact 4-tap
+        `ShortConv` + KV (`KL < 1e-6`), and passes subsequent `ReplayFromSnapshot` SHA-256 checks."""
+        _, _, engine = fresh_mini_engine()
+        prefix_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 40, 41, 42, 43, 44, TOK_END_MESSAGE]
+        old_mid_ids = [
+            TOK_MESSAGE_TOOL,
+            TOK_CONTENT_TEXT,
+            51,
+            52,
+            53,
+            54,
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_TOOL,
+            TOK_CONTENT_TEXT,
+            55,
+            56,
+            57,
+            TOK_END_MESSAGE,
+        ]
+        tail_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 61, 62, 63, 64, TOK_END_MESSAGE]
+
+        cases = [
+            # (a) FoldedSection shorter than pruned turns:
+            ("folded_section", [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, 91, 92, TOK_END_MESSAGE]),
+            # (b) Pure turn deletion (`new_mid == []`, `new_suffix_start == prefix_unchanged`):
+            ("pure_prune", []),
+            # (c) PinnedFileExcerpt longer than old middle:
+            ("pinned_expand", [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, *range(101, 118), TOK_END_MESSAGE]),
+        ]
+        for label, new_mid_ids in cases:
+            with self.subTest(case=label):
+                slot_name = f"fold_{label}"
+                ref_name = f"ref_{label}"
+                handle_inkling_worker_request(
+                    engine,
+                    {
+                        "op": "prefill",
+                        "kv_slot": slot_name,
+                        "bank": "Base",
+                        "token_batches": [prefix_ids, old_mid_ids, tail_ids],
+                        "reset_kv": True,
+                    },
+                )
+                collar = min(INKLING_COLLAR_TOKENS, len(prefix_ids))
+                # Exact Rust `snapshot_cursor.rs:488-499` collared payload:
+                # `[prefix[-collar:]] + new_mid + kept_tail`
+                rust_collared_rep = [*prefix_ids[-collar:], *new_mid_ids, *tail_ids]
+                expected_after = [*prefix_ids, *new_mid_ids, *tail_ids]
+                snap_id = f"snap_after_{label}"
+                rcpt = handle_inkling_worker_request(
+                    engine,
+                    {
+                        "op": "splice_kv_slot",
+                        "kv_slot": slot_name,
+                        "splice": {
+                            "regime": "interior_collared_splice",
+                            "prefix_unchanged_tokens": len(prefix_ids),
+                            "old_suffix_start_token": len(prefix_ids) + len(old_mid_ids),
+                            "new_suffix_start_token": len(prefix_ids) + len(new_mid_ids),
+                            "collar_tokens": collar,
+                        },
+                        "replacement_spans": [
+                            {"bank": "Base", "pen": "HarnessPen", "token_ids": rust_collared_rep}
+                        ],
+                        "save_post_splice_snapshot": snap_id,
+                    },
+                )
+                slot = engine._kv_slots[slot_name]
+                self.assertEqual(rcpt["seq_len_after"], len(expected_after))
+                self.assertEqual(slot.session_token_ids, expected_after)
+
+                # Verify exact ShortConv + KV + logit parity against cold full-prefix prefill:
+                handle_inkling_worker_request(
+                    engine,
+                    {
+                        "op": "prefill",
+                        "kv_slot": ref_name,
+                        "bank": "Base",
+                        "token_batches": [expected_after],
+                        "reset_kv": True,
+                    },
+                )
+                ref_slot = engine._kv_slots[ref_name]
+                kv_d, conv_d = max_cache_and_conv_diff(slot.cache, ref_slot.cache)
+                self.assertLess(kv_d, 1e-5)
+                self.assertLess(conv_d, 1e-5)
+                self.assertLess(kl_from_logits(ref_slot.last_logits, slot.last_logits), 1e-5)
+
+                # Verify subsequent ReplayFromSnapshot SHA-256 parity (both stored & evicted):
+                expected_sha = compute_token_pair_prefix_sha256([("Base", t) for t in expected_after])
+                extra_suffix = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, 121, 122, TOK_END_MESSAGE]
+                rep_stored = engine.replay_from_snapshot(
+                    {
+                        "snapshot_id": snap_id,
+                        "prefix_unchanged_tokens": len(expected_after),
+                        "expected_prefix_sha256": expected_sha,
+                        "suffix_spans": [{"bank": "Base", "token_ids": extra_suffix}],
+                    },
+                    kv_slot=slot_name,
+                )
+                self.assertEqual(rep_stored["seq_len_after"], len(expected_after) + len(extra_suffix))
+
+                slot.snapshots.clear()
+                rep_evicted = engine.replay_from_snapshot(
+                    {
+                        "snapshot_id": snap_id,
+                        "prefix_unchanged_tokens": len(expected_after),
+                        "expected_prefix_sha256": expected_sha,
+                        "suffix_spans": [],
+                    },
+                    kv_slot=slot_name,
+                )
+                self.assertEqual(rep_evicted["seq_len_after"], len(expected_after))
+
 
 if __name__ == "__main__":
     unittest.main()

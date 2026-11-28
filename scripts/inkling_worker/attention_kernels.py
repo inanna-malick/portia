@@ -343,30 +343,11 @@ def _dynamic_short_conv_step_raw(
 
 
 def _swa_proj_and_conv_raw(
-    q_in: Any,
-    k_in: Any,
-    v_in: Any,
-    k_conv_prev: Any,
-    v_conv_prev: Any,
-    q_w: Any,
-    q_scale: Any,
-    k_w: Any,
-    k_conv_w: Any,
-    k_conv_b: Any,
-    v_w: Any,
-    v_conv_w: Any,
-    v_conv_b: Any,
-    rel_w: Any,
-    rel_scale: Any,
-    rel_proj: Any,
-    sink_w: Any,
-    num_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    d_rel: int,
-    qk_thresh: float,
-    rel_thresh: float,
-    rms_eps: float,
+    q_in: Any, k_in: Any, v_in: Any, k_conv_prev: Any, v_conv_prev: Any,
+    q_w: Any, q_scale: Any, k_w: Any, k_conv_w: Any, k_conv_b: Any,
+    v_w: Any, v_conv_w: Any, v_conv_b: Any, rel_w: Any, rel_scale: Any,
+    rel_proj: Any, sink_w: Any, num_heads: int, num_kv_heads: int,
+    head_dim: int, d_rel: int, qk_thresh: float, rel_thresh: float, rms_eps: float,
 ) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
     import torch
     import torch.nn.functional as F
@@ -402,33 +383,11 @@ def _swa_proj_and_conv_raw(
 
 
 def _global_proj_and_dyn_conv_raw(
-    q_in: Any,
-    k_in: Any,
-    v_in: Any,
-    pos_ids: Any,
-    k_conv_prev: Any,
-    v_conv_prev: Any,
-    q_w: Any,
-    q_scale: Any,
-    k_w: Any,
-    k_static_w: Any,
-    k_wproj_w: Any,
-    v_w: Any,
-    v_static_w: Any,
-    v_wproj_w: Any,
-    rel_w: Any,
-    rel_scale: Any,
-    rel_proj: Any,
-    sink_w: Any,
-    num_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    d_rel: int,
-    qk_thresh: float,
-    rel_thresh: float,
-    log_alpha: float,
-    log_n_floor: float,
-    rms_eps: float,
+    q_in: Any, k_in: Any, v_in: Any, pos_ids: Any, k_conv_prev: Any, v_conv_prev: Any,
+    q_w: Any, q_scale: Any, k_w: Any, k_static_w: Any, k_wproj_w: Any,
+    v_w: Any, v_static_w: Any, v_wproj_w: Any, rel_w: Any, rel_scale: Any,
+    rel_proj: Any, sink_w: Any, num_heads: int, num_kv_heads: int, head_dim: int,
+    d_rel: int, qk_thresh: float, rel_thresh: float, log_alpha: float, log_n_floor: float, rms_eps: float,
 ) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
     import torch
     import torch.nn.functional as F
@@ -566,24 +525,23 @@ class SwaRingAttention:
         sink_pad = _normalize_sink_logit(sink_logit, b_pad, h_q)
 
         raw_len = int(k_ring.shape[2])
-        if raw_len == w + 1:
-            eff_len = w if valid_kv_len is None else min(int(valid_kv_len), w)
-            k_buf = _pad_batch_dim(k_ring[:, :, :w, :].float(), b_pad)
-            v_buf = _pad_batch_dim(v_ring[:, :, :w, :].float(), b_pad)
+        eff_len = min(raw_len, w) if valid_kv_len is None else min(max(0, int(valid_kv_len)), raw_len, w)
+        k_tail = (
+            _pad_batch_dim(k_ring[:, :, -eff_len:, :].float(), b_pad)
+            if eff_len > 0
+            else torch.zeros((b_pad, h_kv, 0, d_h), dtype=torch.float32, device=q.device)
+        )
+        v_tail = (
+            _pad_batch_dim(v_ring[:, :, -eff_len:, :].float(), b_pad)
+            if eff_len > 0
+            else torch.zeros((b_pad, h_kv, 0, d_h), dtype=torch.float32, device=q.device)
+        )
+        if eff_len < w:
+            z_kv = torch.zeros((b_pad, h_kv, w - eff_len, d_h), dtype=torch.float32, device=q.device)
+            k_buf = torch.cat([z_kv, k_tail], dim=2)
+            v_buf = torch.cat([z_kv, v_tail], dim=2)
         else:
-            eff_len = min(raw_len, w) if valid_kv_len is None else min(int(valid_kv_len), raw_len, w)
-            k_tail = _pad_batch_dim(k_ring[:, :, -eff_len:, :].float(), b_pad) if eff_len > 0 else torch.zeros(
-                (b_pad, h_kv, 0, d_h), dtype=torch.float32, device=q.device
-            )
-            v_tail = _pad_batch_dim(v_ring[:, :, -eff_len:, :].float(), b_pad) if eff_len > 0 else torch.zeros(
-                (b_pad, h_kv, 0, d_h), dtype=torch.float32, device=q.device
-            )
-            if eff_len < w:
-                z_kv = torch.zeros((b_pad, h_kv, w - eff_len, d_h), dtype=torch.float32, device=q.device)
-                k_buf = torch.cat([z_kv, k_tail], dim=2)
-                v_buf = torch.cat([z_kv, v_tail], dim=2)
-            else:
-                k_buf, v_buf = k_tail, v_tail
+            k_buf, v_buf = k_tail, v_tail
 
         zero_sink_kv = torch.zeros((b_pad, h_kv, 1, d_h), dtype=torch.float32, device=q.device)
         k_with_sink = torch.cat([k_buf, zero_sink_kv], dim=2)
