@@ -476,6 +476,101 @@ fn exhaustive_rg_7_factorial_5040_key_permutations_accept_and_decode() {
 }
 
 #[test]
+fn fold_pins_round_trip_through_mounted_read_grammar_and_parser() {
+    use portia_core::exo::PlainBpeTokens;
+    use portia_exo::{evaluate_fold_program, ContextNode, ContextTree, FileSpanExcerpt, FoldExpr, FoldProgram, FoldStmt};
+
+    let verifier = GrammarVerifier::new(
+        TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
+        GrammarUnderTest::Lark(
+            compile_tool_unordered_lark(&exo_tool_schema(ExoChannel::Read))
+                .unwrap()
+                .lark_source,
+        ),
+    )
+    .unwrap();
+    let root = ContextTree {
+        label: ContextNode::RootSession,
+        children: vec![],
+    };
+    for (input, accepted) in [
+        (".", true),
+        ("./src/a b.rs", true),
+        (".hidden/..foo", true),
+        ("src/a,β:\"b\\c.rs", true),
+        ("src/a\tb", true),
+        ("src/ file.rs", false),
+        ("src/dir /file.rs", false),
+        ("src/. bad", true),
+        ("src/\tbad", false),
+        ("./\u{a0}bad", false),
+    ] {
+        let literal = serde_json::Value::from(input).to_string();
+        let program = parse_fold_program(&format!(
+            "ctx.keep_goal().pin_file({literal}, 2, 3).build()"
+        ));
+        let path = WorkspaceRelPath::new(input).unwrap();
+        let canonical = serde_json::Value::from(path.as_str()).to_string();
+        let invoke = format!(r#"{{"spans":[{{"path":{canonical},"lo":2,"hi":3}}]}}"#);
+        let grammar_ok = verifier
+            .verify_string_greedy(&invoke)
+            .unwrap()
+            .is_accepted();
+        let parsed = parse_channel_payload(ExoChannel::Read, &invoke);
+        assert_eq!(grammar_ok, accepted, "Read grammar: {invoke}");
+        assert_eq!(parsed.is_ok(), accepted, "Read parser: {invoke}");
+        assert_eq!(program.is_ok(), accepted, "Fold parser: {input}");
+        if accepted {
+            let program = program.unwrap();
+            program.validate_pin_paths().unwrap();
+            let mut emitted = Vec::new();
+            evaluate_fold_program(
+                &root,
+                &program,
+                |span| {
+                    Ok(FileSpanExcerpt {
+                        path: span.path.clone(),
+                        lo: 0,
+                        hi: 0,
+                        total_lines: 0,
+                        numbered_text: String::new(),
+                        raw_text: String::new(),
+                        no_final_newline: false,
+                        first_lossy_line: None,
+                        scope_breadcrumb: None,
+                    })
+                },
+                |body| {
+                    emitted.push(body.to_owned());
+                    Ok(PlainBpeTokens::empty())
+                },
+            )
+            .unwrap();
+            assert_eq!(emitted[0], invoke);
+            let ExoToolCall::Read(req) = parsed.unwrap() else {
+                panic!("expected Read")
+            };
+            assert_eq!(req.spans.as_slice()[0].path, path);
+        } else {
+            let persisted = FoldProgram {
+                statements: vec![FoldStmt::RetentionChain {
+                    steps: vec![FoldExpr::PinFile { path, lo: 2, hi: 3 }],
+                }],
+                ast_node_count: 1,
+            };
+            assert!(
+                matches!(
+                    persisted.validate_pin_paths(),
+                    Err(ModelVisibleToolError::InvalidFoldScript { .. }
+                        | ModelVisibleToolError::InvalidToolJson { .. })
+                ),
+                "{input}"
+            );
+        }
+    }
+}
+
+#[test]
 fn negative_rejection_covers_duplicates_missing_unknown_surrogates_and_noop_edits() {
     let tok = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").expect("byte tok");
 

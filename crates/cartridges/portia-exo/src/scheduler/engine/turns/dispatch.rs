@@ -53,6 +53,16 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         let bpe_enc = Arc::clone(&self.bpe_encoder);
         let awake_budget = self.supervisor_awake_budget();
         let (parsed_call_opt, tool_outcome) = match parsed_res {
+            Err(ModelVisibleToolError::InvalidFoldScript { detail }) if channel == ExoChannel::Fork => (
+                None,
+                ExoToolOutcome::ModelError {
+                    channel,
+                    error: ModelVisibleToolError::SupervisionRejected {
+                        tool: channel.as_str().into(),
+                        detail,
+                    },
+                },
+            ),
             Err(model_err) => (
                 None,
                 ExoToolOutcome::ModelError {
@@ -62,7 +72,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             ),
             Ok(ExoToolCall::Fold(fold_req)) => {
                 let call_val = ExoToolCall::Fold(fold_req.clone());
-                match parse_fold_program(&fold_req.script) {
+                match preflight_fold(&fold_req.script) {
                     Err(err) => (
                         Some(call_val),
                         ExoToolOutcome::ModelError {
@@ -169,7 +179,21 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             Ok(ExoToolCall::Rewind(rewind_req)) => {
                 let call_val = ExoToolCall::Rewind(rewind_req.clone());
                 self.sandbox.select_actor(actor_id.actor_id())?;
-                match execute_exo_tool_call(&mut self.sandbox, turn_id, &call_val).await? {
+                let mut before_tree = self
+                    .nodes
+                    .get(actor_id)
+                    .map(|node| node.episode.context_tree.clone())
+                    .ok_or_else(|| SchedulerError::UnknownActor {
+                        actor: actor_id.clone(),
+                    })?;
+                let result = match validate_rewind_refresh_pins(&before_tree) {
+                    Ok(()) => {
+                        self.unfinished_rewind = Some((actor_id.clone(), rewind_req.to_turn));
+                        execute_exo_tool_call(&mut self.sandbox, turn_id, &call_val).await?
+                    }
+                    Err(err) => Err(err),
+                };
+                match result {
                     Err(err) => (
                         Some(call_val),
                         ExoToolOutcome::ModelError {
@@ -177,24 +201,20 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             error: err,
                         },
                     ),
-                    Ok(ok_out) => {
-                        let mut before_tree = self
-                            .nodes
-                            .get(actor_id)
-                            .map(|n| n.episode.context_tree.clone())
-                            .ok_or_else(|| SchedulerError::UnknownActor {
-                                actor: actor_id.clone(),
-                            })?;
+                    Ok(mut ok_out) => {
                         if let Some(ps) = pre_snap {
                             stamp_tail_post_replay_snapshot(&mut before_tree, ps.clone());
                         }
-                        let mut rewound_tree = rewind_tree_to_turn_in_sandbox(
+                        let (mut rewound_tree, pin_notices) = rewind_tree_to_turn_in_sandbox(
                             &self.sandbox,
                             &before_tree,
                             rewind_req.to_turn,
                             bpe_enc.as_ref(),
                         )
                         .await?;
+                        if let ExoToolOutcome::Ok { rendered_wire_body, .. } = &mut ok_out {
+                            rendered_wire_body.push_str(&pin_notices);
+                        }
                         let rewind_snap =
                             SnapshotId::new(format!("{kv_slot}_rewind_t{turn_idx_u32}"));
                         let rewind_kv_seq_len = flatten_token_tape(&rewound_tree).total_tokens
@@ -267,35 +287,14 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                 splice_plan.replacement_spans.clone(),
                                 Some(rewind_snap.clone()),
                             )?;
-                            let fallback_snap = pre_snap
-                                .clone()
-                                .unwrap_or_else(|| SnapshotId::new("rewind_base"));
-                            let replayed_toks: usize = splice_plan
-                                .replacement_spans
-                                .iter()
-                                .map(|s| s.token_ids.len())
-                                .sum();
-                            let expected_sha = compute_resolved_token_tape_prefix_sha256(
-                                &rewound_tree,
-                                &bank_policy,
-                                splice_plan.wire_spec.prefix_unchanged_tokens,
-                            );
-                            replay_for_tape = Some((
-                                ReplayFromSnapshotDemand {
-                                    snapshot_id: fallback_snap.clone(),
-                                    prefix_unchanged_tokens: splice_plan
-                                        .wire_spec
-                                        .prefix_unchanged_tokens,
-                                    expected_prefix_sha256: Some(expected_sha),
-                                    suffix_spans: splice_plan.replacement_spans,
-                                    save_post_replay_snapshot: Some(rewind_snap),
+                            splice_for_tape = Some((
+                                SpliceKvSlotDemand {
+                                    splice: splice_plan.wire_spec,
+                                    replacement_spans: splice_plan.replacement_spans,
+                                    save_post_splice_snapshot: Some(rewind_snap),
                                 },
-                                ReplayFromSnapshotReply {
-                                    snapshot_id: fallback_snap,
-                                    prefix_unchanged_tokens: splice_plan
-                                        .wire_spec
-                                        .prefix_unchanged_tokens,
-                                    replayed_suffix_tokens: replayed_toks,
+                                SpliceKvSlotReply {
+                                    receipt: sp_out.receipt,
                                     seq_len_after: sp_out.seq_len_after,
                                 },
                             ));
@@ -339,6 +338,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     }
                     Err(
                         recoverable_err @ (SchedulerError::OverlappingOwnedPaths { .. }
+                        | SchedulerError::InvalidBootTrim { .. }
                         | SchedulerError::DuplicateActor { .. }
                         | SchedulerError::MaxForkFanoutExceeded { .. }
                         | SchedulerError::MaxTreeDepthExceeded { .. }
@@ -509,5 +509,146 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             parsed_call_opt,
             tool_outcome,
         })
+    }
+}
+
+#[tokio::test]
+async fn rewind_reports_pin_missing_from_restored_checkpoint() {
+    use crate::dom::algebra::build_pinned_file_excerpt;
+    use crate::scheduler::boot::read_pin_excerpt;
+    use crate::scheduler::engine::tests::{attach_test_sandbox, build_span_output, init_tiny_git_repo, ResumeProbeWorker};
+    use crate::scheduler::BytePlusOneBpeEncoder;
+    use crate::types::LineSpanSpec;
+
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    let encoder = BytePlusOneBpeEncoder;
+    let mut worker = ResumeProbeWorker::default();
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker, attach_test_sandbox(&tmp).await, "Inspect", TmlReasoningEffort::HIGH,
+        ActorSchedulerConfig::default(), 42, Arc::new(encoder),
+    ).await.unwrap();
+    std::fs::write(tmp.path().join("test_checkpoint.py"),
+        "import unittest\nfrom pathlib import Path\nclass Check(unittest.TestCase):\n def test_src(self):\n  self.assertTrue(Path('src/lib.rs').is_file())\n").unwrap();
+    worker.scripted_turns.push(build_span_output(&encoder, ExoChannel::Commit,
+        r#"{"message":"seal tests","verify_cmd":["python3","-m","unittest","test_checkpoint"]}"#));
+    scheduler.step_next_turn(&mut worker).await.unwrap();
+    assert!(scheduler.sandbox.checkpoints().contains_key(&TurnId(0)));
+
+    let root = ActorNodeId::root();
+    let transient = "src/after-checkpoint.rs";
+    std::fs::write(tmp.path().join(transient), "new\n").unwrap();
+    let span = LineSpanSpec { path: WorkspaceRelPath::new(transient).unwrap(), lo: Some(1), hi: Some(1) };
+    let excerpt = read_pin_excerpt(&scheduler.sandbox, &span).await.unwrap().unwrap();
+    let pin = build_pinned_file_excerpt(span, excerpt, None, |body| encoder.encode_plain(body)).unwrap();
+    let pin = RoseTree { label: pin, children: vec![] };
+    for span in flatten_token_tape(&pin).spans {
+        worker.prefill_token_batches(span.bank, span.pen, &[span.token_ids], KvPrefillDisposition::AppendIntraTurnKv).unwrap();
+    }
+    scheduler.nodes.get_mut(&root).unwrap().episode.context_tree.children.push(pin);
+    worker.scripted_turns.push(build_span_output(&encoder, ExoChannel::Rewind,
+        r#"{"to_turn":"t0","lesson":"discard transient file"}"#));
+    scheduler.step_next_turn(&mut worker).await.unwrap();
+
+    assert!(!tmp.path().join(transient).exists());
+    let children = &scheduler.node(&root).unwrap().episode.context_tree.children;
+    assert!(!children.iter().any(|child| matches!(&child.label, ContextNode::PinnedFileExcerpt { .. })));
+    let ContextNode::TurnRecord(rec) = &children.last().unwrap().label else { panic!("missing Rewind receipt"); };
+    assert!(matches!(rec.outcome, ExoToolOutcome::Ok { channel: ExoChannel::Rewind, .. }));
+    assert!(rec.obs_wire_text.contains("rewound workspace to t0"));
+    assert!(rec.obs_wire_text.contains(&format!("dropped pin {transient:?}: file or directory not found")));
+    assert_eq!(rec.obs_tokens, FramedWireTokens::frame_role_text(
+        ExoRoleEnvelope::Tool, &encoder.encode_plain(&rec.obs_wire_text).unwrap()));
+}
+
+#[tokio::test]
+async fn cached_child_rewind_refreshes_its_pre_charter_pin_or_fails_closed() {
+    use crate::dom::PinOwner;
+    use crate::sandbox::{DisposableSandboxDir, GuestOp, GuestOpReply, InProcessGuestPort};
+    use crate::scheduler::engine::tests::{build_span_output, init_tiny_git_repo, ResumeProbeWorker};
+    use crate::scheduler::BytePlusOneBpeEncoder;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Guest { inner: InProcessGuestPort, fail_read: Arc<AtomicBool> }
+    impl GuestExecPort for Guest {
+        fn workspace_root(&self) -> &std::path::Path { self.inner.workspace_root() }
+        async fn exec_guest_op(&self, op: GuestOp) -> Result<GuestOpReply, portia_sandbox::SandboxError> {
+            let inner = if let GuestOp::Scoped { op, .. } = &op { op.as_ref() } else { &op };
+            if self.fail_read.load(Ordering::SeqCst) && matches!(inner, GuestOp::Read(_)) {
+                return Ok(GuestOpReply::OsError { op: "read".into(), errno: Some(5), path: Some("data.txt".into()), message: "injected read failure".into() });
+            }
+            self.inner.exec_guest_op(op).await
+        }
+    }
+    for inject_failure in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("data.txt"), "first\nbase\n").unwrap();
+        std::fs::write(tmp.path().join("test_checkpoint.py"), "import unittest\nfrom pathlib import Path\nclass Check(unittest.TestCase):\n def test_file(self):\n  self.assertTrue(Path('data.txt').is_file())\n").unwrap();
+        init_tiny_git_repo(tmp.path());
+        let fail_read = Arc::new(AtomicBool::new(false));
+        let guest = Guest { inner: InProcessGuestPort::new(DisposableSandboxDir::from_tempdir(&tmp).unwrap()), fail_read: fail_read.clone() };
+        let sandbox = JjSandbox::init_or_attach(guest, WorkspaceLease::default()).await.unwrap();
+        let mut worker = ResumeProbeWorker::default();
+        let encoder = BytePlusOneBpeEncoder;
+        let mut scheduler = ActorScheduler::boot_root(&mut worker, sandbox, "Inspect", TmlReasoningEffort::HIGH,
+            ActorSchedulerConfig::default(), 42, Arc::new(encoder)).await.unwrap();
+        let turns = [
+            (ExoChannel::Read, r#"{"path":"data.txt"}"#),
+            (ExoChannel::Fold, r#"ctx.keep_goal().pin_file("data.txt", 1, 1).keep_last_turns(1).build()"#),
+            (ExoChannel::Fork, r#"{"subtasks":[{"name":"child","role_stance":"coordinator","owned_paths":["data.txt"],"contract":"Edit data","boot_mode":{"mode":"cached_clone"}}]}"#),
+            (ExoChannel::Edit, r#"{"path":"data.txt","old":"base","new":"old"}"#),
+            (ExoChannel::Commit, r#"{"message":"seal old","verify_cmd":["python3","-m","unittest","test_checkpoint"]}"#),
+            (ExoChannel::Edit, r#"{"path":"data.txt","old":"old","new":"new"}"#),
+            (ExoChannel::Fold, r#"ctx.keep_goal().pin_file("data.txt", 2, 2).keep_last_turns(4).build()"#),
+        ];
+        let mut child_id = None;
+        let mut initial_child = None;
+        for (channel, payload) in turns {
+            worker.scripted_turns.push(build_span_output(&encoder, channel, payload));
+            scheduler.step_next_turn(&mut worker).await.unwrap();
+            let turn = scheduler.turn_records.last().unwrap();
+            assert!(turn.outcome_ok, "{channel}: {:?}", scheduler.nodes[&ActorNodeId(turn.actor_id.clone())].episode.context_tree.children.last().map(|tail| &tail.label));
+            if channel == ExoChannel::Fork {
+                let child = scheduler.nodes.values().find(|node| node.parent.is_some()).unwrap();
+                assert!(child.episode.context_tree.children.iter().any(|node| matches!(node.label,
+                    ContextNode::PinnedFileExcerpt { owner: Some(PinOwner::Ancestor), .. })));
+                initial_child = Some(child.episode.clone());
+                child_id = Some(child.id.clone());
+            }
+        }
+        let child_id = child_id.unwrap();
+        let before = &scheduler.nodes[&child_id].episode.context_tree;
+        let charter = before.children.iter().rposition(|node| matches!(node.label, ContextNode::UserGoal { .. })).unwrap();
+        assert!(before.children[..charter].iter().any(|node| matches!(&node.label,
+            ContextNode::PinnedFileExcerpt { owner: Some(PinOwner::CurrentActor), numbered_excerpt, .. } if numbered_excerpt.ends_with("\tnew"))));
+        let child_file = std::path::Path::new(scheduler.sandbox.actor_rel_dir(child_id.actor_id()).unwrap()).join("data.txt");
+        assert_eq!(std::fs::read_to_string(&child_file).unwrap(), "first\nnew\n");
+        fail_read.store(inject_failure, Ordering::SeqCst);
+        worker.scripted_turns.push(build_span_output(&encoder, ExoChannel::Rewind, r#"{"to_turn":"t1","lesson":"restore old"}"#));
+        let rewind = scheduler.step_next_turn(&mut worker).await;
+        assert_eq!(std::fs::read_to_string(&child_file).unwrap(), "first\nold\n");
+        if inject_failure {
+            assert!(matches!(rewind, Err(SchedulerError::Harness(HarnessInternalError::GuestOs { .. }))));
+            assert!(scheduler.step_next_turn(&mut worker).await.is_err());
+            assert!(scheduler.step_runnable_siblings_batched(&mut worker).await.is_err());
+            assert!(scheduler.run_receipt().is_err());
+            let persisted = serde_json::from_slice(&serde_json::to_vec(&scheduler.export_persisted_state()).unwrap()).unwrap();
+            let resumed = ActorScheduler::resume_persisted_tree(&mut worker, scheduler.into_sandbox(), persisted,
+                ActorSchedulerConfig::default(), 42, Arc::new(encoder), false).await;
+            assert!(resumed.err().unwrap().to_string().contains("unfinished Rewind(t1)"));
+            continue;
+        }
+        rewind.unwrap();
+        let child = &scheduler.nodes[&child_id];
+        let tree = &child.episode.context_tree;
+        assert!(tree.children[..charter].iter().any(|node| matches!(&node.label,
+            ContextNode::PinnedFileExcerpt { numbered_excerpt, .. } if numbered_excerpt.ends_with("\told"))));
+        assert!(tree.children[..charter].iter().any(|node| matches!(node.label, ContextNode::TurnRecord(_))));
+        assert!(matches!(tree.children[charter].label, ContextNode::UserGoal { .. }));
+        assert!(matches!(child.replay_tape.0.last(), Some(RecordedEffectReply::SpliceKvSlot(reply)) if reply.seq_len_after == flatten_token_tape(tree).total_tokens));
+        let tokens: Vec<_> = flatten_token_tape(tree).spans.into_iter().flat_map(|span| span.token_ids).collect();
+        assert_eq!(worker.slot_tokens[child.kv_slot.as_str()], tokens);
+        let (replayed, ..) = replay_episode_tape_on_cpu(&initial_child.unwrap(), &child.replay_tape, worker.bank_resolution_policy()).unwrap();
+        assert_eq!(flatten_token_tape(&replayed.context_tree), flatten_token_tape(tree));
     }
 }

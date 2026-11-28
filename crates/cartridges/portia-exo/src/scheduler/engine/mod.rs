@@ -31,6 +31,7 @@ use self::cold_replay::{
 use self::turn_and_mailbox::{
     build_pen_span_windows, build_turn_record_for_completed, format_mailbox_envelope,
     format_recoverable_fork_error, revalidate_posture, rewind_tree_to_turn_in_sandbox,
+    validate_rewind_refresh_pins,
 };
 use super::boot::{
     boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot,
@@ -51,7 +52,7 @@ use crate::dom::snapshot_cursor::stamp_tail_post_replay_snapshot;
 use crate::dom::{
     compute_collar4_splice_plan, compute_resolved_snapshot_replay_plan,
     compute_resolved_token_tape_prefix_sha256, evaluate_fold_program, flatten_token_tape,
-    parse_fold_program, pen_spans_to_replay_spans, validate_tree_turn_span_consistency,
+    pen_spans_to_replay_spans, validate_tree_turn_span_consistency,
     ContextNode,
 };
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
@@ -61,7 +62,7 @@ use crate::sandbox::{
 };
 use crate::types::{
     ActorId, EscalateRequest, ExoToolCall, ExoToolOutcome, ForkBootMode, ForkRequest,
-    MsgParentRequest, OwnedPathSet, RespondRequest, SubtaskSpec, TurnId, WorkspaceLease,
+    MsgParentRequest, OwnedPathSet, RespondRequest, TurnId, WorkspaceLease,
     WorkspaceRelPath,
 };
 use portia_core::exo::{
@@ -91,6 +92,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+fn preflight_fold(script: &str) -> Result<crate::dom::FoldProgram, ModelVisibleToolError> {
+    let program = crate::dom::parse_fold_program(script)?;
+    program.validate_pin_paths()?;
+    Ok(program)
+}
+
 /// Coalgebraic Parent-Hub `ActorScheduler` parameterized over any [`GuestExecPort`].
 pub struct ActorScheduler<P: GuestExecPort> {
     config: ActorSchedulerConfig,
@@ -102,6 +109,7 @@ pub struct ActorScheduler<P: GuestExecPort> {
     nodes: BTreeMap<ActorNodeId, ActorRuntimeNode>,
     spawn_order: Vec<ActorNodeId>,
     next_fork_batch_id: u64,
+    unfinished_rewind: Option<(ActorNodeId, TurnId)>,
     lru_gpu_slots: Vec<KvSlotId>,
     turn_records: Vec<ActorTurnStreamRecord>,
     total_turns_executed: u32,
@@ -115,6 +123,15 @@ pub struct ActorScheduler<P: GuestExecPort> {
 }
 
 type ActorRuntimeNode = ActorNodeState;
+
+fn require_finished_rewind(pending: &Option<(ActorNodeId, TurnId)>) -> Result<(), SchedulerError> {
+    if let Some((actor, target)) = pending {
+        return Err(HarnessInternalError::InvalidStateTransition {
+            detail: format!("unfinished Rewind({target}) for {actor}; discard this scheduler and restore a consistent checkpoint"),
+        }.into());
+    }
+    Ok(())
+}
 
 mod persistence;
 mod supervision;

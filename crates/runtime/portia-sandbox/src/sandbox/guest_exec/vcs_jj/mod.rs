@@ -39,6 +39,65 @@ fn vcs_err(ctx: &str, err: impl std::fmt::Display) -> String {
     format!("{ctx}: {err}")
 }
 
+pub(super) fn path_is_tracked(workspace: &Path, relative: &str) -> VcsResult<bool> {
+    let destination = workspace.join(relative);
+    for root in workspace.ancestors() {
+        let relative = destination
+            .strip_prefix(root)
+            .map_err(|err| vcs_err("workspace path", err))?;
+        let has_metadata = |name| match root.join(name).symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(vcs_err("workspace metadata", err)),
+        };
+        if has_metadata(".jj")? {
+            let (workspace, repo) =
+                snapshot::load_workspace_and_repo(&snapshot::build_user_settings()?, root)?;
+            let tree = snapshot::workspace_wc_commit(&repo, workspace.workspace_name())?
+                .tree()
+                .map_err(|err| vcs_err("working copy tree", err))?;
+            let path = jj_lib::repo_path::RepoPath::from_internal_string(
+                relative.to_str().ok_or("non-UTF8 workspace path")?,
+            )
+            .map_err(|err| vcs_err("repo path", err))?;
+            if !tree
+                .path_value(path)
+                .map_err(|err| vcs_err("working copy entry", err))?
+                .is_absent()
+            {
+                return Ok(true);
+            }
+        }
+        if has_metadata(".git")? {
+            let repo = snapshot::open_git_repo_lenient(root)?;
+            let index = repo
+                .index_or_empty()
+                .map_err(|err| vcs_err("git index", err))?;
+            if index
+                .entry_index_by_path(relative.as_os_str().as_encoded_bytes().into())
+                .is_ok()
+            {
+                return Ok(true);
+            }
+            let tree = repo
+                .head_tree_id_or_empty()
+                .map_err(|err| vcs_err("HEAD tree", err))?
+                .object()
+                .map_err(|err| vcs_err("HEAD object", err))?
+                .try_into_tree()
+                .map_err(|err| vcs_err("HEAD tree", err))?;
+            if tree
+                .lookup_entry_by_path(relative)
+                .map_err(|err| vcs_err("HEAD entry", err))?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn exec_vcs_op(repo_root: &Path, op: VcsGuestOp) -> VcsGuestReply {
     let op_label = match &op {
         VcsGuestOp::InitOrAttach { .. } => "init_or_attach",

@@ -30,6 +30,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             effort,
             ExoRoleStance::Coordinator,
             access_mode,
+            config.custom_byte0_tool_legend.as_deref(),
             bpe_encoder.as_ref(),
         )?;
         root_episode.epistemic.has_writable_paths = root_lease.has_writable_paths();
@@ -86,6 +87,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             capture_request: CaptureRequest::none(),
             deflation_vault_dir: None,
             last_turn_pre_state: None,
+            unfinished_rewind: None,
             last_turn_tokens: Vec::new(),
         })
     }
@@ -120,6 +122,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             );
         }
         PersistedSchedulerState {
+            unfinished_rewind: self.unfinished_rewind.clone(),
             root_id: self.root_id.clone(),
             initial_root_episode_state: self.initial_root_episode_state.clone(),
             nodes,

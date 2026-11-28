@@ -112,6 +112,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
             self.remove_workspace_files(&created_untracked).await?;
         }
 
+        let distilled = verify_out.distilled;
         if verify_out.exit_code != Some(0) {
             let combined = if verify_out.stderr.trim().is_empty() {
                 verify_out.stdout
@@ -122,7 +123,11 @@ impl<P: GuestExecPort> JjSandbox<P> {
             };
             return Ok(Err(GuestToolError::CommitVerificationFailed {
                 exit_code: verify_out.exit_code,
-                output_preview: truncate_preview(&combined, 1024),
+                output_preview: if distilled {
+                    combined
+                } else {
+                    truncate_preview(&combined, 1024)
+                },
             }));
         }
 
@@ -133,12 +138,16 @@ impl<P: GuestExecPort> JjSandbox<P> {
             }));
         }
 
-        if !recognized_check.has_execution_evidence(&verify_out.stdout, &verify_out.stderr) {
+        let failure = match verify_out.execution_evidence {
+            Some(true) => None,
+            Some(false) => Some("the runner exited successfully without reporting any executed tests"),
+            None if recognized_check.has_execution_evidence("", "") => None,
+            None => Some("verification inconclusive: no complete runner record confirmed execution; rerun with a shorter test summary"),
+        };
+        if let Some(reason) = failure {
             return Ok(Err(GuestToolError::CommitVerificationFailed {
                 exit_code: verify_out.exit_code,
-                output_preview:
-                    "the runner exited successfully without reporting any executed tests"
-                        .to_string(),
+                output_preview: reason.to_owned(),
             }));
         }
 
@@ -193,7 +202,12 @@ impl<P: GuestExecPort> JjSandbox<P> {
                 argv: verify_cmd.clone(),
                 exit_code: 0,
                 duration_ms: verify_out.duration_ms,
-                stdout_preview: truncate_preview(&verify_out.stdout, 1024),
+                distilled,
+                stdout_preview: if distilled {
+                    verify_out.stdout
+                } else {
+                    truncate_preview(&verify_out.stdout, 1024)
+                },
                 stderr_preview: truncate_preview(&verify_out.stderr, 1024),
             }),
             tree_digest,

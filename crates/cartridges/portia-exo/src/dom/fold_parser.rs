@@ -94,16 +94,6 @@ impl<'a> FoldParser<'a> {
                 }
                 continue;
             }
-            // Strip optional prefilled `[kv=...]` HUD banner lines emitted on `Fold`.
-            if self.rest().starts_with("[kv=") {
-                if let Some(close_rel) = self.rest().find(']') {
-                    let banner_slice = &self.rest()[..=close_rel];
-                    if !banner_slice.contains('\n') {
-                        self.pos += close_rel + 1;
-                        continue;
-                    }
-                }
-            }
             break;
         }
     }
@@ -180,7 +170,9 @@ impl<'a> FoldParser<'a> {
         if self.rest().len() < 4 {
             return Err(self.err("truncated \\uXXXX escape in string literal"));
         }
-        let hex_str = &self.rest()[..4];
+        let hex_str = self.rest()
+            .get(..4)
+            .ok_or_else(|| self.err("expected four ASCII hex digits after \\u"))?;
         if !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(self.err(format!("invalid hex escape `\\u{hex_str}` in string")));
         }
@@ -334,11 +326,8 @@ impl<'a> FoldParser<'a> {
 
     fn parse_rel_path(&mut self) -> Result<WorkspaceRelPath, ModelVisibleToolError> {
         let raw = self.parse_string_lit()?;
-        if raw != raw.trim() {
-            return Err(self.err("workspace path must not have leading/trailing whitespace"));
-        }
-        WorkspaceRelPath::new(raw)
-            .map_err(|e| self.err(format!("invalid workspace path in fold script: {e}")))
+        crate::schema::wire_codec::strict_rel_path(&raw, "Fold")
+            .map_err(|error| self.err(format!("invalid workspace path {raw:?} in fold script: {error}")))
     }
 
     fn parse_turn_slug_str(&self, raw: &str) -> Result<TurnId, ModelVisibleToolError> {
@@ -360,6 +349,17 @@ impl<'a> FoldParser<'a> {
         }
     }
 
+    fn consume_thinking_suffix(&mut self) -> Result<bool, ModelVisibleToolError> {
+        self.skip_inline_ws();
+        if self.rest().starts_with("..=") || !self.consume_str(".") {
+            return Ok(false);
+        }
+        if self.parse_ident()? != "thinking" {
+            return Err(self.err("expected `thinking` after `.`"));
+        }
+        Ok(true)
+    }
+
     fn parse_thinking_del_suffix(&mut self, turn: TurnId) -> Result<TurnSelector, ModelVisibleToolError> {
         self.expect_char('[')?;
         self.skip_all_ws();
@@ -372,21 +372,18 @@ impl<'a> FoldParser<'a> {
             self.bump_node()?;
             return Ok(TurnSelector::ThinkingSection { turn, slug });
         }
-        let start = self.pos;
-        while let Some(ch) = self.peek_char() {
-            if ch == ']' {
-                break;
-            }
-            self.pos += ch.len_utf8();
+        let mut bracket = String::from("[");
+        bracket.push_str(self.take_slice_digits());
+        self.skip_all_ws();
+        if self.consume_str(":") {
+            bracket.push(':');
+            self.skip_all_ws();
+            bracket.push_str(self.take_slice_digits());
         }
-        let raw_inner = &self.src[start..self.pos];
         self.expect_char(']')?;
-        let bracket_expr = format!("[{raw_inner}]");
-        let sel = parse_py_bracket_selector(&bracket_expr).ok_or_else(|| {
-            self.err(format!(
-                "invalid thinking bracket selector `{bracket_expr}` (expected `[\"slug\"]`, `[i]`, or `[lo:hi]`)"
-            ))
-        })?;
+        bracket.push(']');
+        let sel = parse_py_bracket_selector(&bracket)
+            .ok_or_else(|| self.err(format!("invalid thinking index or slice: {bracket}")))?;
         self.bump_node()?;
         match sel {
             PyBracketSelector::Index(idx) => {
@@ -407,6 +404,17 @@ impl<'a> FoldParser<'a> {
             }
             PyBracketSelector::Slice { lo, hi } => Ok(TurnSelector::ThinkingSlice { turn, lo, hi }),
         }
+    }
+
+    fn take_slice_digits(&mut self) -> &'a str {
+        let start = self.pos;
+        self.consume_str("-");
+        if !self.consume_str("0") {
+            while self.peek_char().is_some_and(|ch| ch.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        &self.src[start..self.pos]
     }
 
     fn parse_del_stmt(&mut self) -> Result<FoldStmt, ModelVisibleToolError> {
@@ -436,7 +444,7 @@ impl<'a> FoldParser<'a> {
             } else {
                 let from = self.parse_turn_slug_str(member)?;
                 self.skip_inline_ws();
-                if self.consume_str(".thinking") {
+                if self.consume_thinking_suffix()? {
                     self.parse_thinking_del_suffix(from)?
                 } else if self.consume_str("..=") || self.consume_str(":") {
                     let to_ident = self.parse_ident()?;
@@ -471,14 +479,14 @@ impl<'a> FoldParser<'a> {
                         return Err(self.err(format!("inverted turn range {from}:{to}")));
                     }
                     self.expect_char(']')?;
-                    if self.consume_str(".thinking") {
+                    if self.consume_thinking_suffix()? {
                         return Err(self.err("cannot combine turn range slice with `.thinking`"));
                     }
                     self.bump_node()?;
                     TurnSelector::RangeInclusive { from, to }
                 } else {
                     self.expect_char(']')?;
-                    if self.consume_str(".thinking") {
+                    if self.consume_thinking_suffix()? {
                         self.parse_thinking_del_suffix(from)?
                     } else {
                         self.bump_node()?;
@@ -500,7 +508,7 @@ impl<'a> FoldParser<'a> {
                     TurnSelector::RangeInclusive { from, to }
                 } else {
                     self.expect_char(']')?;
-                    if self.consume_str(".thinking") {
+                    if self.consume_thinking_suffix()? {
                         self.parse_thinking_del_suffix(from)?
                     } else {
                         self.bump_node()?;

@@ -5,17 +5,21 @@ use super::run_cmd::ActiveRunRegistry;
 use super::{lock_unpoisoned, resolve_existing_in_workspace_with_repo, user_fs_io_error_reply};
 use crate::error::GuestToolError;
 use crate::sandbox::guest_protocol::GuestOpReply;
-use crate::types::{FileSpanExcerpt, ReadContinuation, ReadRequest, RgRequest};
+use crate::types::{FileSpanExcerpt, LineSpanSpec, ReadContinuation, ReadRequest, RgRequest};
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{
     BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch,
 };
 use ignore::overrides::OverrideBuilder;
 use ignore::WalkBuilder;
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod page;
+mod scope;
+pub(crate) use page::render_read_page;
 
 const DEFAULT_READ_WINDOW_LINES: usize = 200;
 /// Hard per-observation payload cap (`32 KiB`, `~8k` BPE tokens max per tool turn).
@@ -40,16 +44,17 @@ pub(crate) fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn format_bounded_numbered_slice<S: AsRef<str>>(
-    lines: &[S],
+fn format_bounded_numbered_slice(
+    lines: &[(String, bool)],
     eff_lo: usize,
     requested_hi: usize,
     byte_budget: usize,
-) -> (usize, String) {
+) -> (usize, String, String) {
     let mut out = String::new();
+    let mut raw_text = String::new();
     let mut actual_hi = eff_lo;
     for line_no in eff_lo..=requested_hi {
-        let raw = lines[line_no - 1].as_ref();
+        let raw = lines[line_no - 1].0.as_str();
         let prefix = format!("{line_no:>6}\t");
         let sep = if out.is_empty() { "" } else { "\n" };
         let needed_unclipped = sep.len() + prefix.len() + raw.len();
@@ -57,6 +62,8 @@ fn format_bounded_numbered_slice<S: AsRef<str>>(
             out.push_str(sep);
             out.push_str(&prefix);
             out.push_str(raw);
+            raw_text.push_str(sep);
+            raw_text.push_str(&page::escape_name(raw));
             actual_hi = line_no;
         } else if out.is_empty() {
             let max_line = MAX_SINGLE_READ_LINE_BYTES
@@ -65,43 +72,45 @@ fn format_bounded_numbered_slice<S: AsRef<str>>(
             let clipped = truncate_utf8_prefix(raw, max_line);
             out.push_str(&prefix);
             out.push_str(clipped);
-            out.push_str(&format!(
+            let note = format!(
                 "...[line truncated at {} of {} bytes]",
                 clipped.len(),
                 raw.len()
-            ));
+            );
+            raw_text.push_str(&page::escape_name(clipped));
+            raw_text.push_str(&note);
+            out.push_str(&note);
             actual_hi = line_no;
             break;
         } else {
             break;
         }
     }
-    (actual_hi, out)
+    (actual_hi, out, raw_text)
 }
 
-/// Stream `[eff_lo..=requested_hi]` from `target` in `O(window_bytes)` RAM (`64 KiB` `BufReader`
-/// + `8 KiB` per-line head cap), counting exact `total_lines` without slurping multi-GiB files.
-fn stream_file_numbered_window(
-    target: &Path,
-    eff_lo: usize,
+/// Count every line but retain only the requested window and a bounded head per line.
+fn stream_file_window(
+    mut reader: impl BufRead,
+    excerpt: &mut FileSpanExcerpt,
     requested_hi: usize,
     byte_budget: usize,
-) -> std::io::Result<(usize, usize, String)> {
-    let file = std::fs::File::open(target)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-
+) -> std::io::Result<()> {
     let first_peek = reader.fill_buf()?;
     if first_peek.is_empty() {
-        return Ok((0, 0, String::new()));
+        return Ok(());
     }
 
     let line_capture_cap = MAX_SINGLE_READ_LINE_BYTES.saturating_mul(2);
     let mut line_head: Vec<u8> = Vec::with_capacity(256);
     let mut out = String::new();
+    let mut raw_text = String::new();
+    let eff_lo = excerpt.lo;
     let mut actual_hi = eff_lo;
     let mut window_closed = byte_budget < MIN_SPAN_BUDGET_BYTES;
     let mut line_no = 0usize;
     let mut last_line_ended_with_nl = false;
+    let mut no_final_newline = false;
 
     while !window_closed || line_no < eff_lo {
         let peek = reader.fill_buf()?;
@@ -112,7 +121,7 @@ fn stream_file_numbered_window(
         let capture_this_line = line_no >= eff_lo && line_no <= requested_hi && !window_closed;
         line_head.clear();
         let mut raw_line_bytes = 0usize;
-        let mut prev_byte: Option<u8> = None;
+        let mut last_byte = None;
         let mut ended_with_nl = false;
 
         loop {
@@ -126,10 +135,8 @@ fn stream_file_numbered_window(
                     let room = line_capture_cap - line_head.len();
                     line_head.extend_from_slice(&slice[..slice.len().min(room)]);
                 }
-                if let Some(&last_b) = slice.last() {
-                    prev_byte = Some(last_b);
-                }
                 raw_line_bytes = raw_line_bytes.saturating_add(slice.len());
+                last_byte = slice.last().copied().or(last_byte);
                 reader.consume(nl_pos + 1);
                 ended_with_nl = true;
                 break;
@@ -138,38 +145,44 @@ fn stream_file_numbered_window(
                 let room = line_capture_cap - line_head.len();
                 line_head.extend_from_slice(&buf[..buf.len().min(room)]);
             }
-            prev_byte = buf.last().copied();
             raw_line_bytes = raw_line_bytes.saturating_add(buf.len());
+            last_byte = buf.last().copied();
             let len = buf.len();
             reader.consume(len);
         }
 
         last_line_ended_with_nl = ended_with_nl;
-        if prev_byte == Some(b'\r') {
-            raw_line_bytes = raw_line_bytes.saturating_sub(1);
-            if line_head.len() > raw_line_bytes {
-                line_head.truncate(raw_line_bytes);
-            }
-        }
 
         if capture_this_line {
             let prefix = format!("{line_no:>6}\t");
-            let sep = if out.is_empty() { "" } else { "\n" };
             let head_lossy = String::from_utf8_lossy(&line_head);
-            let is_untruncated = raw_line_bytes <= line_head.len()
-                && head_lossy.len() <= MAX_SINGLE_READ_LINE_BYTES;
-            let reported_total_len = if raw_line_bytes > line_head.len() {
-                raw_line_bytes
+            let complete = raw_line_bytes <= line_head.len();
+            let legacy_line = if complete {
+                head_lossy.strip_suffix('\r').unwrap_or(&head_lossy)
             } else {
-                head_lossy.len()
+                &head_lossy
             };
+            let is_untruncated = complete && legacy_line.len() <= MAX_SINGLE_READ_LINE_BYTES;
+            let reported_total_len = raw_line_bytes - usize::from(last_byte == Some(b'\r'));
 
-            if is_untruncated && out.len() + sep.len() + prefix.len() + head_lossy.len() <= byte_budget
+            if is_untruncated
+                && out.len() + usize::from(!out.is_empty()) + prefix.len() + legacy_line.len()
+                    <= byte_budget
             {
-                out.push_str(sep);
+                if !out.is_empty() {
+                    out.push('\n');
+                }
                 out.push_str(&prefix);
-                out.push_str(&head_lossy);
+                out.push_str(legacy_line);
+                raw_text.push_str(&head_lossy);
+                if matches!(head_lossy, std::borrow::Cow::Owned(_)) {
+                    excerpt.first_lossy_line.get_or_insert(line_no);
+                }
+                if ended_with_nl {
+                    raw_text.push('\n');
+                }
                 actual_hi = line_no;
+                no_final_newline = !ended_with_nl;
                 if line_no >= requested_hi {
                     window_closed = true;
                 }
@@ -177,14 +190,38 @@ fn stream_file_numbered_window(
                 let max_line = MAX_SINGLE_READ_LINE_BYTES
                     .min(byte_budget.saturating_sub(prefix.len() + 64))
                     .max(64);
-                let clipped = truncate_utf8_prefix(&head_lossy, max_line);
+                let clipped = truncate_utf8_prefix(legacy_line, max_line);
                 out.push_str(&prefix);
                 out.push_str(clipped);
-                out.push_str(&format!(
+                let mut display_left = clipped.len();
+                let mut source_bytes = 0;
+                for chunk in line_head.utf8_chunks() {
+                    let copied = display_left.min(chunk.valid().len());
+                    source_bytes += copied;
+                    display_left -= copied;
+                    if display_left < char::REPLACEMENT_CHARACTER.len_utf8()
+                        || chunk.invalid().is_empty()
+                    {
+                        break;
+                    }
+                    source_bytes += chunk.invalid().len();
+                    display_left -= char::REPLACEMENT_CHARACTER.len_utf8();
+                }
+                let note = format!(
                     "...[line truncated at {} of {} bytes]",
-                    clipped.len(),
-                    reported_total_len
+                    source_bytes, reported_total_len
+                );
+                out.push_str(&note);
+                raw_text.push_str(clipped);
+                if std::str::from_utf8(&line_head[..source_bytes]).is_err() {
+                    excerpt.first_lossy_line.get_or_insert(line_no);
+                }
+                let source_len =
+                    raw_line_bytes - usize::from(ended_with_nl && last_byte == Some(b'\r'));
+                raw_text.push_str(&format!(
+                    "...[line truncated at {source_bytes} of {source_len} bytes]"
                 ));
+                no_final_newline = !ended_with_nl;
                 actual_hi = line_no;
                 window_closed = true;
             } else {
@@ -222,7 +259,54 @@ fn stream_file_numbered_window(
         }
     }
 
-    Ok((line_no, actual_hi, out))
+    excerpt.total_lines = line_no;
+    excerpt.hi = actual_hi.min(line_no);
+    excerpt.numbered_text = out;
+    excerpt.raw_text = raw_text;
+    excerpt.no_final_newline = no_final_newline;
+    Ok(())
+}
+
+fn requested_hi(spec: &LineSpanSpec) -> usize {
+    let lo = spec.lo.unwrap_or(1).max(1);
+    spec.hi
+        .unwrap_or_else(|| lo.saturating_add(DEFAULT_READ_WINDOW_LINES - 1))
+        .max(lo)
+}
+
+fn directory_entries(
+    target: &Path,
+    virtual_spill: Option<&Path>,
+) -> std::io::Result<Vec<(String, bool)>> {
+    let mut names = std::collections::BTreeMap::new();
+    for dir in std::iter::once(target).chain(virtual_spill.filter(|path| *path != target)) {
+        let listing = match std::fs::read_dir(dir) {
+            Err(err) if dir != target && err.kind() == std::io::ErrorKind::NotFound => continue,
+            listing => listing?,
+        };
+        for entry in listing {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !matches!(name.to_str(), Some(".git" | ".jj" | ".exo_workspaces")) {
+                names
+                    .entry(name)
+                    .or_insert_with(|| entry.file_type().is_ok_and(|ty| ty.is_dir()));
+            }
+        }
+    }
+    let mut entries: Vec<_> = names
+        .into_iter()
+        .map(|(name, is_dir)| {
+            let lossy = name.to_str().is_none();
+            let mut text = name.to_string_lossy().into_owned();
+            if is_dir {
+                text.push('/');
+            }
+            (text, lossy)
+        })
+        .collect();
+    entries.sort();
+    Ok(entries)
 }
 
 pub(super) fn exec_read_op(
@@ -232,7 +316,9 @@ pub(super) fn exec_read_op(
 ) -> GuestOpReply {
     let mut excerpts = Vec::with_capacity(req.spans.as_slice().len());
     let mut continuation: Option<ReadContinuation> = None;
-    let effective_total_cap = MAX_READ_TOTAL_PAYLOAD_BYTES.saturating_sub(READ_WRAPPER_RESERVE_BYTES);
+    let mut advisory = None;
+    let effective_total_cap =
+        MAX_READ_TOTAL_PAYLOAD_BYTES.saturating_sub(READ_WRAPPER_RESERVE_BYTES);
     let mut total_payload_bytes = 0usize;
 
     for spec in req.spans.as_slice() {
@@ -250,170 +336,80 @@ pub(super) fn exec_read_op(
         };
         let header_cost = 64usize.saturating_add(spec.path.as_str().len());
 
+        let lo = spec.lo.unwrap_or(1).max(1);
+        let requested_hi = requested_hi(spec);
+        let remaining_budget = effective_total_cap
+            .saturating_sub(total_payload_bytes)
+            .saturating_sub(header_cost);
+        let mut excerpt = FileSpanExcerpt {
+            path: spec.path.clone(),
+            lo,
+            hi: 0,
+            total_lines: 0,
+            numbered_text: String::new(),
+            raw_text: String::new(),
+            no_final_newline: false,
+            first_lossy_line: None,
+            scope_breadcrumb: None,
+        };
         if meta.is_dir() {
-            let rd = match std::fs::read_dir(&target) {
-                Ok(r) => r,
+            let virtual_spill = (spec.path.as_str() == ".exo_spill")
+                .then(|| super::infer_actor_spill_dir(ws_canon, primary_repo_canon))
+                .flatten();
+            let entries = match directory_entries(&target, virtual_spill.as_deref()) {
+                Ok(entries) => entries,
                 Err(err) => {
                     return user_fs_io_error_reply("read_dir", Some(spec.path.to_string()), &err)
                 }
             };
-            let mut entries = Vec::new();
-            for entry_res in rd {
-                let entry = match entry_res {
-                    Ok(e) => e,
-                    Err(err) => {
-                        return user_fs_io_error_reply(
-                            "read_dir_entry",
-                            Some(spec.path.to_string()),
-                            &err,
-                        );
-                    }
-                };
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if matches!(name.as_str(), ".git" | ".jj" | ".exo_workspaces") {
-                    continue;
-                }
-                let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-                if is_dir {
-                    entries.push(format!("{name}/"));
-                } else {
-                    entries.push(name);
-                }
+            excerpt.total_lines = entries.len();
+            let target_hi = requested_hi.min(entries.len());
+            excerpt.hi = target_hi;
+            if lo <= target_hi && remaining_budget >= MIN_SPAN_BUDGET_BYTES {
+                (excerpt.hi, excerpt.numbered_text, excerpt.raw_text) =
+                    format_bounded_numbered_slice(&entries, lo, target_hi, remaining_budget);
+                excerpt.first_lossy_line = entries[(lo - 1)..excerpt.hi]
+                    .iter()
+                    .position(|(_, lossy)| *lossy)
+                    .map(|offset| lo + offset);
             }
-            entries.sort();
-            let total_lines = entries.len();
-            if total_lines == 0 {
-                excerpts.push(FileSpanExcerpt {
-                    path: spec.path.clone(),
-                    lo: 0,
-                    hi: 0,
-                    total_lines: 0,
-                    numbered_text: String::new(),
-                });
-                continue;
-            }
-            let eff_lo = spec.lo.unwrap_or(1).max(1);
-            if eff_lo > total_lines {
-                excerpts.push(FileSpanExcerpt {
-                    path: spec.path.clone(),
-                    lo: eff_lo,
-                    hi: total_lines,
-                    total_lines,
-                    numbered_text: String::new(),
-                });
-                continue;
-            }
-            let requested_hi = spec
-                .hi
-                .unwrap_or_else(|| eff_lo.saturating_add(DEFAULT_READ_WINDOW_LINES - 1));
-            let target_hi = requested_hi.max(eff_lo).min(total_lines);
-            let remaining_budget = effective_total_cap
-                .saturating_sub(total_payload_bytes)
-                .saturating_sub(header_cost);
-            if remaining_budget < MIN_SPAN_BUDGET_BYTES {
-                if continuation.is_none() {
-                    continuation = Some(ReadContinuation {
-                        path: spec.path.clone(),
-                        next_lo: eff_lo,
-                        total_lines,
-                    });
-                }
-                break;
-            }
-            let (eff_hi, numbered_text) =
-                format_bounded_numbered_slice(&entries, eff_lo, target_hi, remaining_budget);
-            total_payload_bytes = total_payload_bytes
-                .saturating_add(header_cost)
-                .saturating_add(numbered_text.len());
-            if eff_hi < total_lines && continuation.is_none() {
-                continuation = Some(ReadContinuation {
-                    path: spec.path.clone(),
-                    next_lo: eff_hi + 1,
-                    total_lines,
-                });
-            }
-            excerpts.push(FileSpanExcerpt {
-                path: spec.path.clone(),
-                lo: eff_lo,
-                hi: eff_hi,
-                total_lines,
-                numbered_text,
-            });
         } else {
-            let eff_lo = spec.lo.unwrap_or(1).max(1);
-            let requested_hi = spec
-                .hi
-                .unwrap_or_else(|| eff_lo.saturating_add(DEFAULT_READ_WINDOW_LINES - 1))
-                .max(eff_lo);
-            let remaining_budget = effective_total_cap
-                .saturating_sub(total_payload_bytes)
-                .saturating_sub(header_cost);
-
-            let (total_lines, eff_hi, numbered_text) = match stream_file_numbered_window(
-                &target,
-                eff_lo,
-                requested_hi,
-                remaining_budget,
-            ) {
-                Ok(triple) => triple,
-                Err(err) => {
-                    return user_fs_io_error_reply("read_file", Some(spec.path.to_string()), &err);
-                }
+            let result = scope::open(&target, &meta, lo).and_then(|(reader, scope)| {
+                excerpt.scope_breadcrumb = scope;
+                stream_file_window(reader, &mut excerpt, requested_hi, remaining_budget)
+            });
+            if let Err(err) = result {
+                return user_fs_io_error_reply("read_file", Some(spec.path.to_string()), &err);
+            }
+        }
+        if lo > excerpt.total_lines {
+            if excerpt.total_lines == 0 {
+                excerpt.lo = 0;
+            }
+            excerpt.scope_breadcrumb = None;
+        } else {
+            let next = |next_lo| ReadContinuation {
+                path: spec.path.clone(),
+                next_lo,
+                total_lines: excerpt.total_lines,
             };
-            if total_lines == 0 {
-                excerpts.push(FileSpanExcerpt {
-                    path: spec.path.clone(),
-                    lo: 0,
-                    hi: 0,
-                    total_lines: 0,
-                    numbered_text: String::new(),
-                });
-                continue;
-            }
-            if eff_lo > total_lines {
-                excerpts.push(FileSpanExcerpt {
-                    path: spec.path.clone(),
-                    lo: eff_lo,
-                    hi: total_lines,
-                    total_lines,
-                    numbered_text: String::new(),
-                });
-                continue;
-            }
             if remaining_budget < MIN_SPAN_BUDGET_BYTES {
-                if continuation.is_none() {
-                    continuation = Some(ReadContinuation {
-                        path: spec.path.clone(),
-                        next_lo: eff_lo,
-                        total_lines,
-                    });
-                }
+                continuation.get_or_insert_with(|| next(lo));
                 break;
             }
-            let clamped_hi = eff_hi.min(total_lines);
-            total_payload_bytes = total_payload_bytes
-                .saturating_add(header_cost)
-                .saturating_add(numbered_text.len());
-            if clamped_hi < total_lines && continuation.is_none() {
-                continuation = Some(ReadContinuation {
-                    path: spec.path.clone(),
-                    next_lo: clamped_hi + 1,
-                    total_lines,
-                });
+            total_payload_bytes += header_cost + excerpt.numbered_text.len();
+            if excerpt.hi < requested_hi.min(excerpt.total_lines) {
+                continuation.get_or_insert_with(|| next(excerpt.hi + 1));
+            } else if excerpt.hi < excerpt.total_lines {
+                advisory.get_or_insert_with(|| next(excerpt.hi + 1));
             }
-            excerpts.push(FileSpanExcerpt {
-                path: spec.path.clone(),
-                lo: eff_lo,
-                hi: clamped_hi,
-                total_lines,
-                numbered_text,
-            });
         }
+        excerpts.push(excerpt);
     }
 
     GuestOpReply::ReadDone {
         excerpts,
-        continuation,
+        continuation: continuation.or(advisory),
     }
 }
 

@@ -13,6 +13,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         bpe_encoder: Arc<dyn PlainBpeEncoder>,
         warm_kv_already_live: bool,
     ) -> Result<Self, SchedulerError> {
+        require_finished_rewind(&persisted.unfinished_rewind)?;
         if !persisted.nodes.contains_key(&persisted.root_id) {
             return Err(SchedulerError::UnknownActor {
                 actor: persisted.root_id,
@@ -209,6 +210,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             capture_request: CaptureRequest::none(),
             deflation_vault_dir: None,
             last_turn_pre_state: None,
+            unfinished_rewind: None,
             last_turn_tokens: Vec::new(),
         })
     }

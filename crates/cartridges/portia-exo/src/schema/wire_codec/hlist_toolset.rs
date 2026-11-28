@@ -3,7 +3,7 @@
 
 use super::WireCodecAst;
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
-use crate::schema::{compile_tool_unordered_lark, ExoToolSpec};
+use crate::schema::ExoToolSpec;
 use crate::types::ExoToolCall;
 use frunk_core::hlist::{HCons, HNil};
 use portia_core::exo::{decode_strict_json_object, ExoChannel};
@@ -68,8 +68,7 @@ impl<T: ExoToolSpec + Serialize> WireFormatCodec<T> for JsonObjectCodec<T> {
     }
 
     fn compile_grammar() -> Result<GrammarCartridgeSpec, HarnessInternalError> {
-        let def = T::schema_def();
-        Ok(compile_tool_unordered_lark(&def)?.to_grammar_cartridge_spec())
+        Self::wire_ast().grammar(T::CHANNEL)
     }
 
     fn render_synopsis(channel: ExoChannel, description: &'static str) -> String {
@@ -77,16 +76,20 @@ impl<T: ExoToolSpec + Serialize> WireFormatCodec<T> for JsonObjectCodec<T> {
     }
 
     fn encode_wire(req: &T) -> Result<String, ModelVisibleToolError> {
-        serde_json::to_string(req).map_err(|err| ModelVisibleToolError::InvalidToolJson {
-            detail: err.to_string(),
-        })
+        let wire =
+            serde_json::to_string(req).map_err(|err| ModelVisibleToolError::InvalidToolJson {
+                detail: err.to_string(),
+            })?;
+        Self::decode_wire(&wire)?;
+        Ok(wire)
     }
 
     fn decode_wire(raw: &str) -> Result<T, ModelVisibleToolError> {
-        let map =
-            decode_strict_json_object(raw).map_err(|err| ModelVisibleToolError::InvalidToolJson {
+        let map = decode_strict_json_object(raw).map_err(|err| {
+            ModelVisibleToolError::InvalidToolJson {
                 detail: err.to_string(),
-            })?;
+            }
+        })?;
         T::decode_strict(&map)
     }
 }

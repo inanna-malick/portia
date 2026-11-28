@@ -82,6 +82,22 @@ pub struct FoldProgram {
     pub ast_node_count: usize,
 }
 
+impl FoldProgram {
+    /// Check synthetic Read invokes after Fold parsing and path normalization, before execution.
+    pub fn validate_pin_paths(&self) -> Result<(), crate::error::ModelVisibleToolError> {
+        for stmt in &self.statements {
+            if let FoldStmt::RetentionChain { steps } = stmt {
+                for step in steps {
+                    if let FoldExpr::PinFile { path, .. } = step {
+                        crate::schema::lark_algebra::validate_read_pin_path(path)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Normalized retention spec lowered from a fluent `ctx...build()` chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetainedContextSpec {

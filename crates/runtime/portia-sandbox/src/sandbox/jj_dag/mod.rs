@@ -44,11 +44,47 @@ pub enum VerifiedCheckKind {
 }
 
 impl VerifiedCheckKind {
+    pub(crate) fn unittest_count(line: &str) -> Option<usize> {
+        let mut words = line.split_whitespace();
+        let (Some("Ran"), Some(count), Some("test" | "tests"), Some("in"), Some(duration), None) = (
+            words.next(),
+            words.next(),
+            words.next(),
+            words.next(),
+            words.next(),
+            words.next(),
+        ) else {
+            return None;
+        };
+        let seconds = duration.strip_suffix('s')?;
+        let decimal =
+            |digits: &str| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+        if !seconds.split_once('.').map_or_else(
+            || decimal(seconds),
+            |(whole, fraction)| decimal(whole) && decimal(fraction),
+        ) {
+            return None;
+        }
+        count.parse().ok()
+    }
+
     fn from_argv(
         argv: &NonEmptyVec<String>,
         configured: Option<&NonEmptyVec<String>>,
     ) -> Option<Self> {
         let (program, args) = argv.as_slice().split_first()?;
+        Self::from_command(
+            program,
+            args,
+            (configured == Some(argv)).then_some(Self::Configured),
+        )
+    }
+
+    pub(crate) fn from_command(
+        program: &str,
+        args: &[String],
+        configured_check: Option<Self>,
+    ) -> Option<Self> {
         const NON_EXECUTING_FLAGS: &[&str] = &[
             "--version",
             "-V",
@@ -74,8 +110,7 @@ impl VerifiedCheckKind {
         }) {
             return None;
         }
-        let configured_check = (configured == Some(argv)).then_some(Self::Configured);
-        match (program.as_str(), args) {
+        match (program, args) {
             ("pytest", _) => Some(Self::Pytest),
             ("python" | "python3", [flag, module, ..]) if flag == "-m" => match module.as_str() {
                 "pytest" => Some(Self::Pytest),
@@ -93,19 +128,12 @@ impl VerifiedCheckKind {
 
     /// Some standard runners exit zero for an empty selection. Require their native run
     /// summary before sealing. Each stream may contain summaries for multiple suites.
-    fn has_execution_evidence(self, stdout: &str, stderr: &str) -> bool {
+    pub(crate) fn has_execution_evidence(self, stdout: &str, stderr: &str) -> bool {
         let mut lines = stdout.lines().chain(stderr.lines());
         match self {
-            Self::Unittest => lines.any(|line| {
-                let mut words = line.split_whitespace();
-                words.next() == Some("Ran")
-                    && words
-                        .next()
-                        .and_then(|n| n.parse::<usize>().ok())
-                        .is_some_and(|n| n > 0)
-                    && matches!(words.next(), Some("test" | "tests"))
-                    && words.next() == Some("in")
-            }),
+            Self::Unittest => {
+                lines.any(|line| Self::unittest_count(line).is_some_and(|count| count > 0))
+            }
             Self::CargoTest => lines.any(|line| {
                 line.strip_prefix("test result: ok. ")
                     .and_then(|s| s.split_once(" passed;"))
@@ -136,6 +164,8 @@ pub struct VerificationReceipt {
     pub duration_ms: u64,
     pub stdout_preview: String,
     pub stderr_preview: String,
+    #[serde(default)]
+    pub distilled: bool,
 }
 
 impl VerificationReceipt {

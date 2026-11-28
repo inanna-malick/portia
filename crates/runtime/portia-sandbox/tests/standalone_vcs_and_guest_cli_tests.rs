@@ -54,6 +54,53 @@ fn init_sample_git_repo(root: &Path) -> String {
     run_git(root, &["rev-parse", "HEAD"])
 }
 
+#[tokio::test]
+async fn checkpoint_does_not_verify_go_from_a_clipped_ok_line() {
+    use portia_sandbox::{DisposableSandboxDir, GuestToolError, NonEmptyVec, TurnId};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let base = init_sample_git_repo(repo);
+    let dir = DisposableSandboxDir::from_tempdir(&tmp).unwrap();
+    let mut sandbox = JjSandbox::init_or_attach_with_base(
+        InProcessGuestPort::new(dir),
+        WorkspaceLease::default(),
+        Some(&base),
+    )
+    .await
+    .unwrap();
+    std::fs::write(repo.join("README.md"), "candidate\n").unwrap();
+    let bin = repo.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let go = bin.join("go");
+    std::fs::write(&go, "#!/bin/sh\ncat node_modules/transcript\n").unwrap();
+    std::fs::set_permissions(go, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let transcript = repo.join("node_modules/transcript");
+    let mut text = format!("ok {} 0.01s [no tests to run]\r\n", "x".repeat(70_000));
+    std::fs::write(&transcript, &text).unwrap();
+    let argv = NonEmptyVec::from_head_tail("go".into(), ["test".into()]);
+    let turn = TurnId(1);
+    let result = sandbox
+        .seal_checkpoint(turn, "verify", &argv)
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Err(GuestToolError::CommitVerificationFailed { exit_code: Some(0), ref output_preview }) if output_preview.contains("verification inconclusive")),
+        "{result:?}"
+    );
+    assert!(!sandbox.checkpoints().contains_key(&turn));
+
+    text.push_str("ok other 0.02s\n");
+    std::fs::write(transcript, text).unwrap();
+    let sealed = sandbox
+        .seal_checkpoint(turn, "verify", &argv)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sealed.verifies_current_tree());
+}
+
 #[test]
 fn guest_cli_preinit_reset_preserves_gitignored_caches_and_uses_anchored_excludes() {
     let guest_bin = env!("CARGO_BIN_EXE_portia-exo-guest");

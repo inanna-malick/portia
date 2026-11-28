@@ -205,7 +205,7 @@ fn execute_guest_op_scoped(
                 cwd,
                 env,
                 timeout_ms,
-                spill_limit_bytes,
+                super::run_cmd::CommandOutput::Run(spill_limit_bytes),
             ),
             (Err(reply), _) | (_, Err(reply)) => reply,
         },

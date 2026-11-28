@@ -3,7 +3,8 @@
 
 use super::defs::{TURN_ID_SLUG_PATTERN, WORKSPACE_REL_PATH_PATTERN};
 use super::{JsonSchemaFrame, ToolSchemaDef};
-use crate::error::HarnessInternalError;
+use crate::error::{HarnessInternalError, ModelVisibleToolError};
+use crate::types::WorkspaceRelPath;
 use portia_core::exo::ExoChannel;
 use portia_core::GrammarCartridgeSpec;
 use recursion::CollapsibleExt;
@@ -14,8 +15,13 @@ use std::fmt::Write as _;
 /// Maximum properties per object lowered via Held-Karp $2^N$ subset rules (`2^12 = 4,096`).
 const MAX_HELD_KARP_OBJECT_PROPERTIES: usize = 12;
 
+pub(super) fn fold_hud_pattern() -> String {
+    let atom = format!(r#"(?:[^\x00\r\n\[\]"]|"(?:{JCHAR_CORE}|\\u0000)*")"#);
+    format!(r"\[kv=(?:{atom}|\[{atom}*\])+\]")
+}
+
 /// Single UTF-16 surrogate-safe, NUL-free JSON character unit (no `{0,N}` counter unrolling).
-const JCHAR_CORE: &str = concat!(
+pub(super) const JCHAR_CORE: &str = concat!(
     r#"[^\x00-\x1f"\\]"#,
     r#"|\\(?:["\\\/bfnrt]"#,
     r#"|u(?:000[1-9a-fA-F]|00[1-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
@@ -24,35 +30,33 @@ const JCHAR_CORE: &str = concat!(
     r#"|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]))"#,
 );
 
-/// Path character inside a workspace-relative segment (excludes `/`, `\/`, `\u002f`, NUL, and lone surrogates).
-const PCHAR_ANY: &str = concat!(
-    r#"[^\x00-\x1f"\\\/]"#,
-    r#"|\\(?:["\\bfnrt]"#,
-    r#"|u(?:000[1-9a-fA-F]|00[13-9a-fA-F][0-9a-fA-F]|002[0-9a-eA-E]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
-    r#"|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
-    r#"|[dD][0-7][0-9a-fA-F][0-9a-fA-F]"#,
-    r#"|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]))"#,
-);
+/// Decimal integers from one through `max`. `gap` separates digits in quoted argv words.
+pub(super) fn positive_decimal(max: u64, gap: &str) -> String {
+    let bound = max.to_string();
+    let mut terms = Vec::new();
+    let mut prefix = String::new();
+    for (index, digit) in bound.bytes().enumerate() {
+        let low = if index == 0 { b'1' } else { b'0' };
+        if digit > low {
+            let lo = char::from(low);
+            let hi = char::from(digit - 1);
+            let tail = bound.len() - index - 1;
+            terms.push(format!("{prefix}[{lo}-{hi}](?:{gap}[0-9]){{{tail}}}"));
+        }
+        prefix.push(char::from(digit));
+        if index + 1 < bound.len() {
+            prefix.push_str(gap);
+        }
+    }
+    terms.push(prefix);
+    if bound.len() > 1 {
+        let optional_digits = format!("(?:{gap}[0-9])?").repeat(bound.len() - 2);
+        terms.push(format!("[1-9]{optional_digits}"));
+    }
+    format!("(?:{})", terms.join("|"))
+}
 
-/// Path character excluding ASCII whitespace at segment/path boundaries.
-const PCHAR_NONSPACE: &str = concat!(
-    r#"[^\x00-\x20"\\\/]"#,
-    r#"|\\(?:["\\b]"#,
-    r#"|u(?:000[1-8bcefBCEF]|001[0-9a-fA-F]|002[1-9a-eA-E]|00[3-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
-    r#"|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
-    r#"|[dD][0-7][0-9a-fA-F][0-9a-fA-F]"#,
-    r#"|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]))"#,
-);
-
-/// Path character excluding `.`, `/`, and ASCII whitespace.
-const PCHAR_NO_DOT_NONSPACE: &str = concat!(
-    r#"[^\x00-\x20"\\\/.]"#,
-    r#"|\\(?:["\\b]"#,
-    r#"|u(?:000[1-8bcefBCEF]|001[0-9a-fA-F]|002[1-9a-dA-D]|00[3-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
-    r#"|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
-    r#"|[dD][0-7][0-9a-fA-F][0-9a-fA-F]"#,
-    r#"|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]))"#,
-);
+const WIRE_SPACE: &str = r"(?:\s|\\[fnrt]|\\u(?:000[9a-dA-D]|0020|0085|00[aA]0|1680|200[0-9aA]|202[89fF]|205[fF]|3000))";
 
 /// Compiled Held-Karp powerset-DFA `.lark` grammar for a single `ExoChannel` opcode's direct
 /// `<unordered_args_obj>` JSON payload (`start: ws obj_0`, zero `{"name","args"}` wrapper or trailing `ws`).
@@ -124,32 +128,22 @@ fn json_quoted_lark_literal(val: &str) -> Result<String, HarnessInternalError> {
     Ok(escape_lark_double_quoted_literal(&json_lit))
 }
 
-fn rel_path_lark_regex() -> String {
-    let nd = format!("(?:{PCHAR_NO_DOT_NONSPACE})");
-    let any = format!("(?:{PCHAR_ANY})");
-    let ns = format!("(?:{PCHAR_NONSPACE})");
-    let normal_seg =
-        format!("(?:\\.{nd}(?:{any}*{ns})?|\\.\\.(?:{any}*{ns})|{nd}(?:{any}*{ns})?)");
-    format!("/\"(?:\\.\\/)*(?:\\.\\/?|{normal_seg}(?:\\/{normal_seg})*\\/?)\"/")
+pub(crate) fn validate_read_pin_path(path: &WorkspaceRelPath) -> Result<(), ModelVisibleToolError> {
+    super::wire_codec::strict_rel_path(path.as_str(), "path").map(|_| ())
 }
 
-fn fold_rel_path_lark_regex() -> String {
-    let esc_nd = r#"\\(?:["'\\b]|u(?:000[1-8eEfF]|001[0-9a-fA-F]|002[1-9a-dA-D]|00[3-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[dD][0-7][0-9a-fA-F][0-9a-fA-F]|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]))"#;
-    let esc_any = r#"\\(?:["'\\bfnrt]|u(?:000[1-9a-fA-F]|00[13-9a-fA-F][0-9a-fA-F]|002[0-9a-eA-E]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[dD][0-7][0-9a-fA-F][0-9a-fA-F]|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]))"#;
-    let esc_ns = r#"\\(?:["'\\b]|u(?:000[1-8eEfF]|001[0-9a-fA-F]|002[1-9a-eA-E]|00[3-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[dD][0-7][0-9a-fA-F][0-9a-fA-F]|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]))"#;
-
-    let d_nd = format!(r#"(?:[^\x00-\x20"\\\/.]|{esc_nd})"#);
-    let d_any = format!(r#"(?:[^\x00\n\r"\\\/]|{esc_any})"#);
-    let d_ns = format!(r#"(?:[^\x00-\x20"\\\/]|{esc_ns})"#);
-    let d_seg = format!("(?:\\.{d_nd}(?:{d_any}*{d_ns})?|\\.\\.(?:{d_any}*{d_ns})|{d_nd}(?:{d_any}*{d_ns})?)");
-    let d_full = format!("\"(?:\\.\\/)*(?:\\.\\/?|{d_seg}(?:\\/{d_seg})*\\/?)\"");
-
-    let s_nd = format!(r#"(?:[^\x00-\x20'\\\/.]|{esc_nd})"#);
-    let s_any = format!(r#"(?:[^\x00\n\r'\\\/]|{esc_any})"#);
-    let s_ns = format!(r#"(?:[^\x00-\x20'\\\/]|{esc_ns})"#);
-    let s_seg = format!("(?:\\.{s_nd}(?:{s_any}*{s_ns})?|\\.\\.(?:{s_any}*{s_ns})|{s_nd}(?:{s_any}*{s_ns})?)");
-    let s_full = format!("'(?:\\.\\/)*(?:\\.\\/?|{s_seg}(?:\\/{s_seg})*\\/?)'");
-    format!("/(?:{d_full}|{s_full})/")
+fn write_rel_path_rules(out: &mut String, forms: &[(&str, char, &str)]) {
+    let _ = writeln!(out, r"PATH_SLASH: /(?:\/|\\\/|\\u002[fF])/");
+    let _ = writeln!(out, r"PATH_DOT: /(?:\.|\\u002[eE])/");
+    let _ = writeln!(out, "PATH_SPACE: /{WIRE_SPACE}/");
+    let paths = forms.iter().map(|(name, _, _)| format!("{name}_PATH")).collect::<Vec<_>>();
+    let _ = writeln!(out, "REL_PATH_STR: {}", paths.join(" | "));
+    for (name, quote, chars) in forms {
+        let _ = writeln!(out, "{name}_CHAR: /{chars}/ & ~PATH_SLASH");
+        let _ = writeln!(out, "{name}_EDGE: {name}_CHAR & ~PATH_SPACE");
+        let _ = writeln!(out, "{name}_SEG: ({name}_EDGE ({name}_CHAR* {name}_EDGE)?) & ~(PATH_DOT | PATH_DOT PATH_DOT)");
+        let _ = writeln!(out, "{name}_PATH: /{quote}/ (PATH_DOT PATH_SLASH)* (PATH_DOT | {name}_SEG (PATH_SLASH {name}_SEG)*) PATH_SLASH? /{quote}/");
+    }
 }
 
 /// Compiled Kleene-`*` (`O(1)` cyclic DFA, `0` `{0,N}` counter unrolling) `.lark` grammar for
@@ -172,7 +166,6 @@ impl FoldFluentLark {
 /// chains (with optional Python keyword arguments), and imperative `del ctx...` / `.slice(...)` lenses.
 #[must_use]
 pub fn compile_fold_fluent_lark() -> FoldFluentLark {
-    let rel_path_rx = fold_rel_path_lark_regex();
     let hex_uni = concat!(
         r#"u(?:000[1-9a-fA-F]|00[1-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
         r#"|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
@@ -181,18 +174,7 @@ pub fn compile_fold_fluent_lark() -> FoldFluentLark {
     );
     let fold_dchar = format!(r#"[^\x00\n\r"\\]|\\(?:["'\\\/bfnrt]|{hex_uni})"#);
     let fold_schar = format!(r#"[^\x00\n\r'\\]|\\(?:["'\\\/bfnrt]|{hex_uni})"#);
-    let fold_d_ws = r#"[ \t]|\\[fnrt]|\\u00(?:0[9a-dA-D]|20|a0|A0)"#;
-    let fold_s_ws = fold_d_ws;
-    let nonws_uni = concat!(
-        r#"u(?:000[1-8eEfF]|001[0-9a-fA-F]|002[1-9a-fA-F]|00[3-7][0-9a-fA-F]"#,
-        r#"|008[0-46-9a-fA-F]|009[0-9a-fA-F]|00[b-fB-F][0-9a-fA-F]"#,
-        r#"|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
-        r#"|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
-        r#"|[dD][0-7][0-9a-fA-F][0-9a-fA-F]"#,
-        r#"|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F])"#,
-    );
-    let fold_d_nonws = format!(r#"[^\x00-\x20"\\]|\\(?:["'\\\/b]|{nonws_uni})"#);
-    let fold_s_nonws = format!(r#"[^\x00-\x20'\\]|\\(?:["'\\\/b]|{nonws_uni})"#);
+    let turn = format!("t(?:0|{})", positive_decimal(u64::from(u32::MAX), ""));
 
     let mut out = String::with_capacity(3_072);
     let _ = writeln!(out, "start: ws ( HUD_BANNER ws )? stmt_list");
@@ -223,27 +205,27 @@ pub fn compile_fold_fluent_lark() -> FoldFluentLark {
     let _ = writeln!(out, "step_keep_goal: \"keep_goal\" ws \"(\" ws \")\"");
     let _ = writeln!(
         out,
-        "step_h2: ( \"h2\" | \"section\" ) ws \"(\" ws ( KW_TITLE ws )? FOLD_STR ws \",\" ws ( KW_BODY ws )? FOLD_STR ws \")\""
+        "step_h2: ( \"h2\" | \"section\" ) ws \"(\" ws ( kw_title ws )? FOLD_STR ws \",\" ws ( kw_body ws )? FOLD_STR ws \")\""
     );
     let _ = writeln!(
         out,
-        "step_pin_file: \"pin_file\" ws \"(\" ws ( KW_PATH ws )? REL_PATH_STR ws \",\" ws line_bounds ws \")\""
+        "step_pin_file: \"pin_file\" ws \"(\" ws ( kw_path ws )? REL_PATH_STR ws \",\" ws line_bounds ws \")\""
     );
     let _ = writeln!(
         out,
-        "step_trim_thinking: ( \"trim_thinking\" | \"replace_section\" ) ws \"(\" ws ( KW_TURN ws )? turn_arg ws \",\" ws ( KW_SLUG ws )? FOLD_STR_NONEMPTY ws \",\" ws ( KW_SUMMARY ws )? FOLD_STR ws \")\""
+        "step_trim_thinking: ( \"trim_thinking\" | \"replace_section\" ) ws \"(\" ws ( kw_turn ws )? turn_arg ws \",\" ws ( kw_slug ws )? FOLD_STR_NONEMPTY ws \",\" ws ( kw_summary ws )? FOLD_STR ws \")\""
     );
     let _ = writeln!(
         out,
-        "step_drop_except: \"drop_sections_except\" ws \"(\" ws ( KW_TURN ws )? turn_arg ws \",\" ws ( KW_KEEP ws )? str_list ws \")\""
+        "step_drop_except: \"drop_sections_except\" ws \"(\" ws ( kw_turn ws )? turn_arg ws \",\" ws ( kw_keep ws )? str_list ws \")\""
     );
     let _ = writeln!(
         out,
-        "step_keep_last: \"keep_last_turns\" ws \"(\" ws ( KW_COUNT ws )? INT_NONNEG ws \")\""
+        "step_keep_last: \"keep_last_turns\" ws \"(\" ws ( kw_count ws )? INT_NONNEG ws \")\""
     );
     let _ = writeln!(
         out,
-        "turn_member_op: inline_ws \"[\" ws REL_PATH_STR ws \"]\" ws \".\" ws \"slice\" ws \"(\" ws line_bounds ws \")\" | ws \".\" ws ( \"trim_thinking\" | \"replace_section\" ) ws \"(\" ws ( KW_SLUG ws )? FOLD_STR_NONEMPTY ws \",\" ws ( KW_SUMMARY ws )? FOLD_STR ws \")\" | ws \".\" ws \"drop_sections_except\" ws \"(\" ws ( KW_KEEP ws )? str_list ws \")\""
+        "turn_member_op: inline_ws \"[\" ws REL_PATH_STR ws \"]\" ws \".\" ws \"slice\" ws \"(\" ws line_bounds ws \")\" | ws \".\" ws ( \"trim_thinking\" | \"replace_section\" ) ws \"(\" ws ( kw_slug ws )? FOLD_STR_NONEMPTY ws \",\" ws ( kw_summary ws )? FOLD_STR ws \")\" | ws \".\" ws \"drop_sections_except\" ws \"(\" ws ( kw_keep ws )? str_list ws \")\""
     );
     let _ = writeln!(out, "del_stmt: \"del\" req_inline_ws \"ctx\" del_target");
     let _ = writeln!(
@@ -252,11 +234,11 @@ pub fn compile_fold_fluent_lark() -> FoldFluentLark {
     );
     let _ = writeln!(
         out,
-        "del_dot_member: \"before_last\" ws \"(\" ws ( KW_COUNT ws )? INT_NONNEG ws \")\" | TURN_ID_IDENT del_turn_tail"
+        "del_dot_member: \"before_last\" ws \"(\" ws ( kw_count ws )? INT_NONNEG ws \")\" | TURN_ID_IDENT del_turn_tail"
     );
     let _ = writeln!(
         out,
-        "del_turn_tail: ( \"..=\" | \":\" ) ws TURN_ID_IDENT | inline_ws \".\" ws \"thinking\" ws \"[\" ws thinking_del_key ws \"]\" |"
+        "del_turn_tail: inline_ws ( \"..=\" | \":\" ) ws TURN_ID_IDENT | inline_ws \".\" ws \"thinking\" ws \"[\" ws thinking_del_key ws \"]\" |"
     );
     let _ = writeln!(
         out,
@@ -276,7 +258,7 @@ pub fn compile_fold_fluent_lark() -> FoldFluentLark {
     );
     let _ = writeln!(
         out,
-        "line_bounds: ( KW_LO ws )? INT_POS ws \",\" ws ( KW_HI ws )? INT_POS"
+        "line_bounds: ( kw_lo ws )? INT_POS ws \",\" ws ( kw_hi ws )? INT_POS"
     );
     let _ = writeln!(out, "turn_arg: TURN_ID_STR | TURN_ID_IDENT");
     let _ = writeln!(
@@ -291,32 +273,30 @@ pub fn compile_fold_fluent_lark() -> FoldFluentLark {
     let _ = writeln!(out, "INLINE_WS: /[ \\t\\r]+/");
     let _ = writeln!(out, "SEP_CHAR: /[;\\n]/");
     let _ = writeln!(out, "COMMENT_CH: /[^\\x00\\n]/");
+    let _ = writeln!(out, "HUD_BANNER: /{}/", fold_hud_pattern());
+    for (rule, names) in [
+        ("kw_title", "title|heading"), ("kw_body", "body|markdown_body|summary"),
+        ("kw_path", "path|file"), ("kw_lo", "lo|start"), ("kw_hi", "hi|end"),
+        ("kw_turn", "turn|turn_id"), ("kw_slug", "slug|section"),
+        ("kw_summary", "summary|body"), ("kw_keep", "keep|slugs|keep_slugs"),
+        ("kw_count", "k|count|turns|keep_last"),
+    ] {
+        let _ = writeln!(out, "{rule}: /(?:{names})/ ws \"=\"");
+    }
+    let _ = writeln!(out, "INT_POS: /{}/", positive_decimal(usize::MAX as u64, ""));
+    let _ = writeln!(out, "INT_NONNEG: \"0\" | INT_POS");
+    let _ = writeln!(out, "INT_SIGNED: /(?:-?0|{}|-{})/",
+        positive_decimal(isize::MAX as u64, ""),
+        positive_decimal(isize::MIN.unsigned_abs() as u64, ""));
+    let _ = writeln!(out, "TURN_ID_IDENT: /{turn}/");
     let _ = writeln!(
         out,
-        "HUD_BANNER: /\\[kv=(?:[^\\x00\\r\\n\\[\\]]|\\[[^\\x00\\r\\n\\[\\]]*\\])+\\]/"
+        "TURN_ID_STR: /(?:\"{turn}\"|'{turn}')/"
     );
-    let _ = writeln!(out, "KW_TITLE: /(?:title|heading)[ \\t]*=/");
-    let _ = writeln!(out, "KW_BODY: /(?:body|markdown_body|summary)[ \\t]*=/");
-    let _ = writeln!(out, "KW_PATH: /(?:path|file)[ \\t]*=/");
-    let _ = writeln!(out, "KW_LO: /(?:lo|start)[ \\t]*=/");
-    let _ = writeln!(out, "KW_HI: /(?:hi|end)[ \\t]*=/");
-    let _ = writeln!(out, "KW_TURN: /(?:turn|turn_id)[ \\t]*=/");
-    let _ = writeln!(out, "KW_SLUG: /(?:slug|section)[ \\t]*=/");
-    let _ = writeln!(out, "KW_SUMMARY: /(?:summary|body)[ \\t]*=/");
-    let _ = writeln!(out, "KW_KEEP: /(?:keep|slugs|keep_slugs)[ \\t]*=/");
-    let _ = writeln!(out, "KW_COUNT: /(?:k|count|turns|keep_last)[ \\t]*=/");
-    let _ = writeln!(out, "INT_POS: /[1-9][0-9]*/");
-    let _ = writeln!(out, "INT_NONNEG: /(?:0|[1-9][0-9]*)/");
-    let _ = writeln!(out, "INT_SIGNED: /-?(?:0|[1-9][0-9]*)/");
-    let _ = writeln!(out, "TURN_ID_IDENT: /t(?:0|[1-9][0-9]*)/");
+    write_rel_path_rules(&mut out, &[("DOUBLE", '"', &fold_dchar), ("SINGLE", '\'', &fold_schar)]);
     let _ = writeln!(
         out,
-        "TURN_ID_STR: /(?:\"t(?:0|[1-9][0-9]*)\"|'t(?:0|[1-9][0-9]*)')/"
-    );
-    let _ = writeln!(out, "REL_PATH_STR: {rel_path_rx}");
-    let _ = writeln!(
-        out,
-        "FOLD_STR_NONEMPTY: /(?:\"(?:{fold_d_ws})*(?:{fold_d_nonws})(?:{fold_dchar})*\"|'(?:{fold_s_ws})*(?:{fold_s_nonws})(?:{fold_schar})*')/"
+        "FOLD_STR_NONEMPTY: FOLD_STR & ~/(?:\"{WIRE_SPACE}*\"|'{WIRE_SPACE}*')/"
     );
     let _ = writeln!(
         out,
@@ -680,7 +660,7 @@ pub fn compile_tool_unordered_lark(
         let _ = writeln!(out, "TURN_ID_STR: /\"t(?:0|[1-9][0-9]*)\"/");
     }
     if root.terminals.rel_path_str {
-        let _ = writeln!(out, "REL_PATH_STR: {}", rel_path_lark_regex());
+        write_rel_path_rules(&mut out, &[("JSON", '"', JCHAR_CORE)]);
     }
     if root.terminals.json_str_nonempty {
         let _ = writeln!(out, "JSON_STR_NONEMPTY: /\"(?:{JCHAR_CORE})+\"/");

@@ -12,6 +12,7 @@ pub mod standalone_vcs;
 mod vcs_jj;
 
 pub use self::edit::EDIT_CONTEXT_RADIUS_LINES;
+pub(super) use self::read_rg::render_read_page;
 pub use self::read_rg::{
     MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES,
 };

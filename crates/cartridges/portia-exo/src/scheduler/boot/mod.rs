@@ -7,8 +7,8 @@ use crate::automaton::{
     ExoActorRole, ExoEpisodeState, ExoEpistemicState, SessionAccessMode, WorktreePosture,
 };
 use crate::dom::{
-    compute_collar4_splice_plan, evaluate_fold_program, flatten_token_tape, parse_fold_program, ContextNode,
-    ContextTree, FoldExpr, FoldStmt,
+    compute_collar4_splice_plan, evaluate_fold_program, flatten_token_tape, ContextNode,
+    ContextTree, FoldExpr, FoldProgram, FoldStmt,
 };
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::sandbox::{GuestExecPort, GuestOp, GuestOpReply, JjSandbox};
@@ -452,6 +452,7 @@ pub use charter::{
     BuiltSubagentCharter, DoorwayCharter,
 };
 mod slots;
+pub(super) use slots::read_pin_excerpt;
 pub use slots::{
     boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot, resolve_fold_pin_cache,
     ChildCloneBootOutcome, ClonedKvLineage,

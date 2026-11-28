@@ -67,12 +67,7 @@ pub(super) fn decode_rel_path_value(
     field: &str,
 ) -> Result<WorkspaceRelPath, ModelVisibleToolError> {
     let raw = decode_string_value(val, field, true)?;
-    if raw != raw.trim() {
-        return Err(ModelVisibleToolError::InvalidToolJson {
-            detail: format!("workspace path field {field:?} must not have leading/trailing whitespace"),
-        });
-    }
-    WorkspaceRelPath::new(raw).map_err(ModelVisibleToolError::from)
+    crate::schema::wire_codec::strict_rel_path(&raw, field)
 }
 
 pub(super) fn decode_actor_id_value(val: &Value, field: &str) -> Result<ActorId, ModelVisibleToolError> {
@@ -186,7 +181,7 @@ pub(super) fn decode_single_edit_strict(
     })
 }
 
-fn decode_fork_boot_mode_strict(val: &Value) -> Result<ForkBootMode, ModelVisibleToolError> {
+fn decode_fork_boot_mode_strict(val: &Value, child: &str) -> Result<ForkBootMode, ModelVisibleToolError> {
     let obj = val
         .as_object()
         .ok_or_else(|| ModelVisibleToolError::InvalidToolJson {
@@ -197,6 +192,9 @@ fn decode_fork_boot_mode_strict(val: &Value) -> Result<ForkBootMode, ModelVisibl
         "cached_clone" => {
             ensure_only_allowed_keys(obj, ExoChannel::Fork, &["mode", "boot_trim_script"])?;
             let boot_trim_script = decode_optional_string(obj, "boot_trim_script", true)?;
+            if let Some(script) = &boot_trim_script {
+                crate::schema::wire_codec::validate_boot_trim(child, script)?;
+            }
             Ok(ForkBootMode::CachedClone { boot_trim_script })
         }
         "doorway_fresh" => {
@@ -209,32 +207,21 @@ fn decode_fork_boot_mode_strict(val: &Value) -> Result<ForkBootMode, ModelVisibl
     }
 }
 
-fn decode_owned_path_array(arr: &[Value], field: &str) -> Result<OwnedPathSet, ModelVisibleToolError> {
-    let mut set = BTreeSet::new();
-    let mut has_wildcard = false;
-    for item in arr {
-        if item.as_str() == Some("*") {
-            has_wildcard = true;
-            continue;
-        }
-        let rel = decode_rel_path_value(item, field)?;
-        if rel.as_str() == "." || rel.as_str() == "*" {
-            has_wildcard = true;
-        } else {
-            set.insert(rel);
-        }
-    }
-    if has_wildcard {
-        Ok(OwnedPathSet::Unrestricted)
-    } else {
-        Ok(OwnedPathSet::Prefixes(set))
-    }
+fn decode_owned_path_list(arr: &[Value], field: &str) -> Result<BTreeSet<WorkspaceRelPath>, ModelVisibleToolError> {
+    arr.iter().map(|item| decode_rel_path_value(item, field)).collect()
 }
 
 fn decode_owned_paths_strict(val: &Value) -> Result<OwnedPathSet, ModelVisibleToolError> {
     match val {
         Value::String(s) if s == "*" => Ok(OwnedPathSet::Unrestricted),
-        Value::Array(arr) => decode_owned_path_array(arr, "owned_paths[]"),
+        Value::Array(arr) => {
+            let paths = decode_owned_path_list(arr, "owned_paths[]")?;
+            Ok(if paths.iter().any(|path| matches!(path.as_str(), "." | "*")) {
+                OwnedPathSet::Unrestricted
+            } else {
+                OwnedPathSet::Prefixes(paths)
+            })
+        }
         Value::Object(obj) => {
             let kind = decode_required_string(obj, "kind", true)?;
             match kind.as_str() {
@@ -254,7 +241,13 @@ fn decode_owned_paths_strict(val: &Value) -> Result<OwnedPathSet, ModelVisibleTo
                         .ok_or_else(|| ModelVisibleToolError::InvalidToolJson {
                             detail: "owned_paths \"paths\" must be a JSON array".to_string(),
                         })?;
-                    decode_owned_path_array(arr, "owned_paths.paths[]")
+                    let paths = decode_owned_path_list(arr, "owned_paths.paths[]")?;
+                    if paths.iter().any(|path| path.as_str() == "*") {
+                        return Err(ModelVisibleToolError::InvalidToolJson {
+                            detail: "owned_paths.paths[] cannot contain wildcard `*`; request unrestricted ownership explicitly".into(),
+                        });
+                    }
+                    Ok(OwnedPathSet::Prefixes(paths))
                 }
                 other => Err(ModelVisibleToolError::InvalidToolJson {
                     detail: format!("unknown owned_paths kind {other:?}; expected unrestricted or prefixes"),
@@ -289,7 +282,7 @@ pub(super) fn decode_subtask_strict(args: &Map<String, Value>) -> Result<Subtask
         })?;
     let boot_mode = match args.get("boot_mode") {
         None | Some(Value::Null) => ForkBootMode::DoorwayFresh,
-        Some(v) => decode_fork_boot_mode_strict(v)?,
+        Some(v) => decode_fork_boot_mode_strict(v, actor.as_str())?,
     };
     let owned_paths = match args.get("owned_paths") {
         None | Some(Value::Null) => OwnedPathSet::Unrestricted,

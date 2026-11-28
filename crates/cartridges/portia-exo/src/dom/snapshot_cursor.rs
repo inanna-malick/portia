@@ -724,9 +724,18 @@ pub(crate) fn pending_snapshot_replay_plan(
 /// parent's `ContextTree` onto a new child `KvSlotId` whose snapshot map starts independent of
 /// parent-only post-role/post-fold snapshots).
 pub(crate) fn clear_all_tree_snapshots(tree: &mut ContextTree) {
-    match &mut tree.label {
+    invalidate_node_snapshots(&mut tree.label, false);
+    for child in &mut tree.children {
+        clear_all_tree_snapshots(child);
+    }
+}
+
+pub(crate) fn invalidate_node_snapshots(node: &mut ContextNode, preserve_pre_turn: bool) {
+    match node {
         ContextNode::TurnRecord(rec) => {
-            rec.pre_turn_snapshot = None;
+            if !preserve_pre_turn {
+                rec.pre_turn_snapshot = None;
+            }
             rec.post_turn_snapshot = None;
         }
         ContextNode::UserGoal {
@@ -743,9 +752,6 @@ pub(crate) fn clear_all_tree_snapshots(tree: &mut ContextTree) {
             *post_node_snapshot = None;
         }
         ContextNode::RootSession | ContextNode::Byte0System { .. } => {}
-    }
-    for child in &mut tree.children {
-        clear_all_tree_snapshots(child);
     }
 }
 

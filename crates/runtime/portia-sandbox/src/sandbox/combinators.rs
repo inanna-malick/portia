@@ -2,7 +2,7 @@
 
 use super::guest_exec::{ObservationBudgeter, MAX_OBSERVATION_BYTES, MAX_SINGLE_READ_LINE_BYTES};
 use super::guest_protocol::{
-    GuestBashRequest, GuestExecPort, GuestOp, GuestOpReply, GuestPythonReplRequest,
+    ExecOutput, GuestBashRequest, GuestExecPort, GuestOp, GuestOpReply, GuestPythonReplRequest,
     DEFAULT_BASH_MAX_INLINE_LINES, DEFAULT_BASH_PREVIEW_EDGE_LINES,
 };
 use super::jj_dag::JjSandbox;
@@ -14,7 +14,7 @@ use crate::types::{
 
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 300_000;
 
-fn format_untracked_new_files_note(created_untracked: &[WorkspaceRelPath]) -> String {
+fn format_untracked_new_files_note(created_untracked: &[WorkspaceRelPath], budget: usize) -> String {
     let visible: Vec<&str> = created_untracked
         .iter()
         .map(WorkspaceRelPath::as_str)
@@ -23,14 +23,18 @@ fn format_untracked_new_files_note(created_untracked: &[WorkspaceRelPath]) -> St
     if visible.is_empty() {
         return String::new();
     }
-    let shown: Vec<&str> = visible.iter().copied().take(8).collect();
-    let more = visible.len().saturating_sub(shown.len());
-    let list_str = if more == 0 {
-        shown.join(", ")
-    } else {
-        format!("{} (+{more} more)", shown.join(", "))
-    };
-    format!("\n[untracked new files: {list_str} — use edit or commit to track if part of fix]")
+    for count in (1..=visible.len().min(8)).rev() {
+        let mut list = visible[..count].join(", ");
+        let more = visible.len() - count;
+        if more > 0 {
+            list.push_str(&format!(" (+{more} more)"));
+        }
+        let note = format!("\n[untracked new files: {list} — use edit or commit to track if part of fix]");
+        if note.len() <= budget {
+            return note;
+        }
+    }
+    format!("\n[untracked new files: {}]", visible.len())
 }
 
 #[derive(Debug)]
@@ -90,27 +94,11 @@ pub async fn exec_read<P: GuestExecPort>(
     };
 
     let digest = sandbox.tracked_tree_digest().await?;
-    let mut blocks = Vec::with_capacity(excerpts.len());
-    for ex in &excerpts {
-        blocks.push(format!(
-            "=== {} (lines {}..{} of {}) ===\n{}",
-            ex.path, ex.lo, ex.hi, ex.total_lines, ex.numbered_text
-        ));
-    }
-    let cont_footer = continuation
-        .map(|cont| {
-            format!(
-                "[continuation: path={} next_lo={} total_lines={}]",
-                cont.path, cont.next_lo, cont.total_lines
-            )
-        })
-        .unwrap_or_default();
-    let rendered_wire_body = ObservationBudgeter::budget_with_preserved_footer(
-        &blocks.join("\n"),
-        &cont_footer,
-        MAX_OBSERVATION_BYTES,
-        MAX_SINGLE_READ_LINE_BYTES,
-    );
+    let rendered_wire_body =
+        match super::guest_exec::render_read_page(req, &excerpts, continuation.as_ref()) {
+            Ok(page) => page,
+            Err(error) => return Ok(Err(error)),
+        };
 
     Ok(Ok(WorkspaceObservation {
         rendered_wire_body,
@@ -402,16 +390,23 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
         rendered.push_str("\n[stderr]\n");
         rendered.push_str(&exec_out.stderr);
     }
-    let mut footer = format_untracked_new_files_note(&created_untracked);
-    if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
-        footer.push_str(MUTATING_CHECK_POSTURE_NOTE);
-    }
-    let rendered = ObservationBudgeter::budget_with_preserved_footer(
-        &rendered,
-        &footer,
-        MAX_OBSERVATION_BYTES,
-        MAX_SINGLE_READ_LINE_BYTES,
-    );
+    let posture = if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
+        MUTATING_CHECK_POSTURE_NOTE
+    } else {
+        ""
+    };
+    let rendered = if exec_out.distilled {
+        let remaining = ExecOutput::DISTILLED_BYTES.saturating_sub(rendered.len() + posture.len());
+        rendered.push_str(&format_untracked_new_files_note(&created_untracked, remaining));
+        rendered.push_str(posture);
+        rendered
+    } else {
+        let mut footer = format_untracked_new_files_note(&created_untracked, usize::MAX);
+        footer.push_str(posture);
+        ObservationBudgeter::budget_with_preserved_footer(
+            &rendered, &footer, MAX_OBSERVATION_BYTES, MAX_SINGLE_READ_LINE_BYTES,
+        )
+    };
 
     Ok(Ok(WorkspaceObservation {
         rendered_wire_body: rendered,
@@ -536,7 +531,7 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
         rendered.push_str("\n[stderr]\n");
         rendered.push_str(&py_out.stderr);
     }
-    let mut footer = format_untracked_new_files_note(&created_untracked);
+    let mut footer = format_untracked_new_files_note(&created_untracked, usize::MAX);
     if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
         footer.push_str(MUTATING_CHECK_POSTURE_NOTE);
     }
@@ -575,17 +570,27 @@ pub async fn exec_commit<P: GuestExecPort>(
     {
         Err(model_err) => Ok(Err(model_err)),
         Ok(sealed) => {
-            let rendered = ObservationBudgeter::budget_inline_text(
+            let summary = sealed
+                .verification
+                .as_ref()
+                .filter(|receipt| receipt.distilled);
+            let mut rendered = ObservationBudgeter::budget_inline_text(
                 &format!(
                     "sealed checkpoint {} (change_id={}, op_id={}): {}",
                     sealed.id.turn_id, sealed.id.jj_change_id, sealed.id.jj_op_id, sealed.message
                 ),
-                MAX_OBSERVATION_BYTES,
+                summary.map_or(MAX_OBSERVATION_BYTES, |receipt| {
+                    ExecOutput::DISTILLED_BYTES.saturating_sub(receipt.stdout_preview.len() + 13)
+                }),
                 MAX_SINGLE_READ_LINE_BYTES,
             );
+            if let Some(receipt) = summary {
+                rendered.push_str("\nexit_code=0\n");
+                rendered.push_str(&receipt.stdout_preview);
+            }
             Ok(Ok(WorkspaceObservation {
                 rendered_wire_body: rendered,
-                exit_code: None,
+                exit_code: summary.map(|receipt| receipt.exit_code),
                 tracked_tree_mutated: false,
                 tracked_diff_nonempty_vs_base: sealed.tree_digest.non_empty_vs_base,
                 verification_passed: sealed.verifies_current_tree(),

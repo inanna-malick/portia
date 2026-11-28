@@ -130,6 +130,9 @@ pub struct PersistedActorNodeState {
 /// Complete supervision-tree + `JjSandbox` snapshot persisted across warm `FlightSession` pauses (`R-1`, `R-2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistedSchedulerState {
+    /// A diagnostic snapshot with this marker cannot be resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfinished_rewind: Option<(ActorNodeId, TurnId)>,
     pub root_id: ActorNodeId,
     pub initial_root_episode_state: ExoEpisodeState,
     pub nodes: BTreeMap<ActorNodeId, PersistedActorNodeState>,

@@ -2,6 +2,8 @@
 //! context lines around every applied hunk with atomic same-directory temp-file write+rename
 //! (`Spec 01 §1`, `ADR-09`).
 
+mod hint;
+
 use super::{
     format_numbered_slice, resolve_write_target_in_workspace, split_display_lines,
     user_fs_io_error_reply,
@@ -9,6 +11,7 @@ use super::{
 use crate::error::GuestToolError;
 use crate::sandbox::guest_protocol::GuestOpReply;
 use crate::types::{EditRequest, NonEmptyVec, WorkspaceRelPath};
+use gix::bstr::ByteSlice;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -46,25 +49,7 @@ fn count_and_replace_bytes(
     if needle.is_empty() {
         return Ok(None);
     }
-    let positions: Vec<usize> = match (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
-        (Ok(hay_str), Ok(needle_str)) => hay_str
-            .match_indices(needle_str)
-            .map(|(idx, _)| idx)
-            .collect(),
-        _ => haystack
-            .windows(needle.len())
-            .enumerate()
-            .scan(0usize, |next_allowed, (idx, win)| {
-                if idx >= *next_allowed && win == needle {
-                    *next_allowed = idx + needle.len();
-                    Some(Some(idx))
-                } else {
-                    Some(None)
-                }
-            })
-            .flatten()
-            .collect(),
-    };
+    let positions: Vec<_> = haystack.find_iter(needle).collect();
     if positions.is_empty() {
         return Ok(None);
     }
@@ -326,18 +311,16 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                             );
                         }
                         Ok(None) => {
-                            return GuestOpReply::ModelError(
-                                GuestToolError::EditMatchFailed {
-                                    path: edit.path.to_string(),
-                                    detail: "`old` text not found in file".to_string(),
-                                },
-                            );
+                            return GuestOpReply::ModelError(GuestToolError::EditMatchFailed {
+                                path: edit.path.to_string(),
+                                detail: hint::not_found(&entry.current_bytes, &crlf_old),
+                            });
                         }
                     }
                 } else {
                     return GuestOpReply::ModelError(GuestToolError::EditMatchFailed {
                         path: edit.path.to_string(),
-                        detail: "`old` text not found in file".to_string(),
+                        detail: hint::not_found(&entry.current_bytes, &edit.old),
                     });
                 }
             }

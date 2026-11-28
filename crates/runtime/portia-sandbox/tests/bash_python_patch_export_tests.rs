@@ -57,6 +57,424 @@ fn init_sample_git_repo(root: &Path) -> String {
 }
 
 #[tokio::test]
+async fn escaped_read_pages_return_every_advertised_line_or_a_bounded_error() {
+    use portia_sandbox::{combinators::exec_read, LineSpanSpec, ReadRequest};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("workspace");
+    std::fs::create_dir(&repo).unwrap();
+    let base = init_sample_git_repo(&repo);
+    let dir = portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).unwrap();
+    let sandbox = JjSandbox::init_or_attach_with_base(
+        InProcessGuestPort::new(dir),
+        WorkspaceLease::default(),
+        Some(&base),
+    )
+    .await
+    .unwrap();
+    let request = |name: &str, lo| ReadRequest {
+        spans: NonEmptyVec::singleton(LineSpanSpec {
+            path: WorkspaceRelPath::new(name).unwrap(),
+            lo: Some(lo),
+            hi: None,
+        }),
+    };
+    let path = format!("{}.txt", "\x1b".repeat(200));
+    let lines: Vec<_> = (1..=9)
+        .map(|index| format!("{}-{index:02}", "x".repeat(3997)))
+        .collect();
+    let source = lines.join("\n") + "\n";
+    std::fs::write(repo.join(&path), &source).unwrap();
+    let mut lo = 1;
+    while lo <= lines.len() {
+        let body = exec_read(&sandbox, &request(&path, lo))
+            .await
+            .unwrap()
+            .unwrap()
+            .rendered_wire_body;
+        assert!(body.len() <= 32768);
+        let (header, content) = body.split_once('\n').unwrap();
+        let hi: usize = header
+            .strip_prefix(&format!("# {}:{lo}-", path.escape_debug()))
+            .unwrap()
+            .strip_suffix(" (of 9)")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(hi >= lo);
+        let expected = lines[lo - 1..hi].join("\n") + "\n";
+        if hi < lines.len() {
+            let cursor = content.strip_prefix(&expected).unwrap();
+            let next: usize = cursor
+                .strip_prefix(&format!(
+                    "[continuation: path={} next_lo=",
+                    path.escape_debug()
+                ))
+                .unwrap()
+                .strip_suffix(" total_lines=9]")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(next, hi + 1);
+            lo = next;
+        } else {
+            assert_eq!(content, expected);
+            break;
+        }
+    }
+    let component = "\x1b".repeat(250);
+    let deep = vec![component; 12].join("/");
+    std::fs::create_dir_all(repo.join(&deep)).unwrap();
+    let deep = format!("{deep}/test.txt");
+    std::fs::write(repo.join(&deep), source).unwrap();
+    let error = exec_read(&sandbox, &request(&deep, 1))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(error.len() < 256 && error.contains("32 KiB") && !error.contains("continuation"));
+}
+
+#[tokio::test]
+async fn wire_read_preserves_raw_bytes_and_spilled_tests_do_not_change_git_or_jj() {
+    use portia_sandbox::{combinators::exec_read, GuestToolError, LineSpanSpec, ReadRequest};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("workspace");
+    std::fs::create_dir(&repo).unwrap();
+    let base = init_sample_git_repo(&repo);
+    let sandbox_dir = portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).unwrap();
+    let mut sandbox = JjSandbox::init_or_attach_with_base(
+        InProcessGuestPort::new(sandbox_dir),
+        WorkspaceLease::default(),
+        Some(&base),
+    )
+    .await
+    .unwrap();
+    let tricky_path = "a\n# fake\t\x1b.txt";
+    std::fs::write(
+        repo.join(tricky_path),
+        format!("{}\nsecond\n", "x".repeat(5000)),
+    )
+    .unwrap();
+    let read = exec_read(
+        &sandbox,
+        &ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::new(tricky_path).unwrap(),
+                lo: Some(1),
+                hi: Some(1),
+            }),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .rendered_wire_body;
+    assert_eq!(read, format!("# a\\n# fake\\t\\u{{1b}}.txt:1-1 (of 2)\n{}...[line truncated at 4096 of 5000 bytes]\n[continuation: path=a\\n# fake\\t\\u{{1b}}.txt next_lo=2 total_lines=2]", "x".repeat(4096)));
+    std::fs::remove_file(repo.join(tricky_path)).unwrap();
+    for (path, source, lo, header, expected) in [
+        (
+            "read.py",
+            "class P:\r\n\tdef f(self) -> str:\r\n\t\tvalue = 'α'  \r\n\r\n\t\treturn value",
+            3,
+            " | scope: class P > def f(self) -> str",
+            "\t\tvalue = 'α'  \r\n\r\n\t\treturn value",
+        ),
+        (
+            "read.rs",
+            "impl Foo {\n  fn f(\n    &self,\n  ) {\n    call();\n  }\n}\n",
+            5,
+            " | scope: impl Foo > fn f( &self, )",
+            "    call();\n  }\n}\n",
+        ),
+        (
+            "patch.txt",
+            "<<<<<<< SEARCH\n\tbefore\n=======\n",
+            1,
+            "",
+            "<<<<<<< SEARCH\n\tbefore\n=======\n",
+        ),
+        ("invalid.py", "def (\n  x\n", 2, "", "  x\n"),
+    ] {
+        let total = source.lines().count();
+        std::fs::write(repo.join(path), source).unwrap();
+        let read = exec_read(
+            &sandbox,
+            &ReadRequest {
+                spans: NonEmptyVec::singleton(LineSpanSpec {
+                    path: WorkspaceRelPath::new(path).unwrap(),
+                    lo: Some(lo),
+                    hi: None,
+                }),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            read.rendered_wire_body,
+            format!(
+                "# {path}:{lo}-{total} (of {total}){header}\n{expected}{}",
+                if source.ends_with('\n') {
+                    ""
+                } else {
+                    "\n\\ No newline at end of file"
+                }
+            )
+        );
+        std::fs::remove_file(repo.join(path)).unwrap();
+    }
+
+    let summary = "41 passed, 1 failed";
+    let frames = "  File \"/venv/site-packages/runner.py\", line 45\n    wrap()\n".repeat(90);
+    let stdout = format!("==== test session starts ====\n{} [100%]\n==== FAILURES ====\n____ test_wire ____\n{frames}", ".".repeat(2000));
+    let stderr = format!("  File \"{}/tests/test_wire.py\", line 42\n    assert actual == 5\nE   assert 4 == 5\n==== {summary} ====\n", repo.display());
+    let command = format!(
+        "printf '%s' '{}' ; printf '%s' '{}' >&2; exit 1",
+        stdout, stderr
+    );
+    let before = sandbox.tracked_tree_digest().await.unwrap();
+    let out = exec_bash(
+        &mut sandbox,
+        &BashRequest {
+            cmd: command.clone(),
+            timeout_ms: None,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out.exit_code, Some(1));
+    let text = &out.rendered_wire_body;
+    assert!(text.len() <= 1800, "{} bytes", text.len());
+    for expected in [
+        "exit_code=Some(1)",
+        "FAILURES",
+        "test_wire",
+        "tests/test_wire.py",
+        "assert 4 == 5",
+        "90 std/site-packages frames elided",
+        summary,
+        "[full raw log saved to .exo_spill/last_cmd.log]",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in {text}");
+    }
+    assert!(!text.contains("/venv/") && !text.contains(&repo.display().to_string()));
+    assert_eq!(
+        std::fs::read(repo.join(".exo_spill/last_cmd.log")).unwrap(),
+        [stdout, stderr].concat().as_bytes()
+    );
+    assert_eq!(
+        before.git_tree_sha,
+        sandbox.tracked_tree_digest().await.unwrap().git_tree_sha
+    );
+    assert!(!out.tracked_tree_mutated);
+    assert!(run_git(&repo, &["status", "--porcelain"]).is_empty());
+    assert!(sandbox
+        .list_untracked_workspace_files()
+        .await
+        .unwrap()
+        .is_empty());
+
+    let bulky_paths = (0..8).map(|index| format!("file_{index}_{}", "x".repeat(220))).collect::<Vec<_>>();
+    let summaries: String = (1..=18).map(|count| format!("{count} passed, 1 failed in 0.12s\n")).collect();
+    let evidence = format!("==== test session starts ====\n____ test_{} ____\n  File \"{}/tests/{}.py\", line 1\n  File \"tests/failure.py\", line 21\nE   assert actual == expected\n+ actual value\n- expected value\n+ {}\n- {}\n{}{summaries}==== {summary} ====\n", "header".repeat(38), repo.display(), "x".repeat(190), "a".repeat(230), "b".repeat(230), ".".repeat(1800) + "\n");
+    let bulky = exec_bash(&mut sandbox, &BashRequest {
+        cmd: format!("touch {}; printf '%s' '{evidence}'; exit 1", bulky_paths.join(" ")),
+        timeout_ms: None,
+    }).await.unwrap().unwrap().rendered_wire_body;
+    assert!(bulky.len() <= 1800, "{bulky}");
+    for fragment in ["exit_code=Some(1)", "tests/failure.py", "assert actual == expected", "+ actual value", "- expected value", summary, ".exo_spill/last_cmd.log", "[untracked new files:"] {
+        assert!(bulky.contains(fragment), "missing {fragment}: {bulky}");
+    }
+    for path in bulky_paths {
+        std::fs::remove_file(repo.join(path)).unwrap();
+    }
+
+    std::fs::write(repo.join("README.md"), "candidate\n").unwrap();
+    let verify_cmd = NonEmptyVec::from_head_tail("sh".into(), ["-c".into(), command]);
+    sandbox.set_configured_verification_argv(Some(verify_cmd.clone()));
+    let Err(GuestToolError::CommitVerificationFailed {
+        exit_code,
+        output_preview,
+    }) = exec_commit(
+        &mut sandbox,
+        TurnId(1),
+        &CommitRequest {
+            message: "candidate".into(),
+            verify_cmd,
+        },
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected failed verification")
+    };
+    assert_eq!(exit_code, Some(1));
+    assert!(output_preview.contains(summary) && output_preview.contains(".exo_spill/last_cmd.log"));
+}
+
+#[tokio::test]
+async fn tracked_test_log_is_unchanged_when_passing_check_seals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("workspace");
+    std::fs::create_dir(&repo).unwrap();
+    init_sample_git_repo(&repo);
+    let log = repo.join(".exo_spill/last_cmd.log");
+    std::fs::create_dir(repo.join(".exo_spill")).unwrap();
+    std::fs::write(&log, b"tracked original").unwrap();
+    run_git(&repo, &["add", "-f", ".exo_spill/last_cmd.log"]);
+    run_git(&repo, &["commit", "-m", "track test log"]);
+    let base = run_git(&repo, &["rev-parse", "HEAD"]);
+    let dir = portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).unwrap();
+    let mut sandbox = JjSandbox::init_or_attach_with_base(
+        InProcessGuestPort::new(dir),
+        WorkspaceLease::default(),
+        Some(&base),
+    )
+    .await
+    .unwrap();
+    std::fs::write(repo.join("README.md"), "candidate\n").unwrap();
+    let argv = NonEmptyVec::from_head_tail(
+        "sh".into(),
+        [
+            "-c".into(),
+            "printf '%2000s\\nRan 1 test in 0.02s\\nOK\\n' ''".into(),
+        ],
+    );
+    sandbox.set_configured_verification_argv(Some(argv.clone()));
+    let sealed = exec_commit(
+        &mut sandbox,
+        TurnId(1),
+        &CommitRequest {
+            message: "verified".into(),
+            verify_cmd: argv,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(sealed.verification_passed);
+    assert_eq!(std::fs::read(log).unwrap(), b"tracked original");
+}
+
+#[tokio::test]
+async fn unavailable_test_log_does_not_bypass_bash_lease_or_commit_rollback() {
+    use portia_sandbox::GuestToolError;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("workspace");
+    std::fs::create_dir(&repo).unwrap();
+    let base = init_sample_git_repo(&repo);
+    let sandbox_dir = portia_sandbox::DisposableSandboxDir::in_tempdir(&tmp, &repo).unwrap();
+    let mut sandbox = JjSandbox::init_or_attach_with_base(
+        InProcessGuestPort::new(sandbox_dir),
+        WorkspaceLease {
+            owned_paths: OwnedPathSet::Prefixes(BTreeSet::from([WorkspaceRelPath::new("src").unwrap()])),
+            ..WorkspaceLease::default()
+        },
+        Some(&base),
+    ).await.unwrap();
+    std::fs::write(repo.join(".exo_spill"), "not a directory").unwrap();
+    let noisy = format!("printf '%s\\n' '==== test session starts ====' '{}' '==== 1 passed ===='", ".".repeat(2000));
+    let reply = exec_bash(&mut sandbox, &BashRequest {
+        cmd: format!("echo outside > README.md; {noisy}"), timeout_ms: None,
+    }).await.unwrap();
+    assert!(matches!(reply, Err(GuestToolError::OutsideWorkspaceLease { ref path }) if path == "README.md"), "{reply:?}");
+    assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "# Sample Repo\n");
+
+    std::fs::write(repo.join("src/a.py"), "candidate\n").unwrap();
+    let argv = NonEmptyVec::from_head_tail("sh".into(), ["-c".into(), format!("echo mutated > src/a.py; {noisy}")]);
+    sandbox.set_configured_verification_argv(Some(argv.clone()));
+    let reply = exec_commit(&mut sandbox, TurnId(1), &CommitRequest { message: "candidate".into(), verify_cmd: argv }).await.unwrap();
+    assert!(matches!(reply, Err(GuestToolError::CommitVerificationFailed { exit_code: Some(0), ref output_preview }) if output_preview.contains("modified tracked")), "{reply:?}");
+    assert_eq!(std::fs::read_to_string(repo.join("src/a.py")).unwrap(), "candidate\n");
+
+    let fixture = tmp.path().join("verification");
+    std::fs::create_dir(&fixture).unwrap();
+    std::fs::write(
+        fixture.join("Cargo.toml"),
+        r#"
+[package]
+name = "verification"
+version = "0.1.0"
+edition = "2021"
+
+[[test]]
+name = "a_test"
+path = "first.rs"
+
+[[test]]
+name = "z_trailer"
+path = "last.rs"
+harness = false
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.join("first.rs"),
+        r#"#[test] fn example() { println!("{}", "a".repeat(22_000)); }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.join("last.rs"),
+        r#"fn main() { println!("{}", "z".repeat(22_000)); }"#,
+    )
+    .unwrap();
+    let manifest = fixture.join("Cargo.toml");
+    let verify_cmd = NonEmptyVec::from_head_tail(
+        "cargo".into(),
+        [
+            "test",
+            "--offline",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "--",
+            "--nocapture",
+        ]
+        .map(String::from),
+    );
+    let sealed = exec_commit(
+        &mut sandbox,
+        TurnId(2),
+        &CommitRequest {
+            message: "verified".into(),
+            verify_cmd,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(sealed.verification_passed);
+    assert!(!repo.join(".exo_spill/last_cmd.log").exists());
+
+    let padding = "head -c 20480 /dev/zero | tr '\\000' z; printf '\\n'";
+    let failure = format!("{padding}; printf 'FAIL: broken_case\\nAssertionError: expected violet\\nRan 1 test in 0.1s\\nFAILED (failures=1)\\n'; {padding}; exit 1");
+    let verify_cmd = NonEmptyVec::from_head_tail("sh".into(), ["-c".into(), failure]);
+    sandbox.set_configured_verification_argv(Some(verify_cmd.clone()));
+    let result = exec_commit(
+        &mut sandbox,
+        TurnId(3),
+        &CommitRequest {
+            message: "fail".into(),
+            verify_cmd,
+        },
+    )
+    .await
+    .unwrap();
+    let Err(GuestToolError::CommitVerificationFailed {
+        exit_code: Some(1),
+        output_preview,
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert!(
+        output_preview.contains("AssertionError: expected violet")
+            && output_preview.contains("FAILED (failures=1)")
+    );
+    assert!(!output_preview.contains(".exo_spill/") && output_preview.len() <= 1800);
+}
+
+#[tokio::test]
 async fn bash_and_python_created_files_seal_and_export_while_caches_preserve_verified_diff() {
     let guest_bin = env!("CARGO_BIN_EXE_portia-exo-guest");
     let tmp = tempfile::tempdir().expect("tempdir");

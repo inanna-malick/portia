@@ -405,6 +405,26 @@ pub struct FileSpanExcerpt {
     pub hi: usize,
     pub total_lines: usize,
     pub numbered_text: String,
+    #[serde(default)]
+    pub raw_text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_final_newline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_lossy_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_breadcrumb: Option<String>,
+}
+
+impl FileSpanExcerpt {
+    pub fn raw_text(&self) -> std::borrow::Cow<'_, str> {
+        if !self.raw_text.is_empty() || self.numbered_text.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.raw_text);
+        }
+        self.numbered_text
+            .split_inclusive('\n')
+            .map(|line| line.split_once('\t').map_or(line, |(_, source)| source))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

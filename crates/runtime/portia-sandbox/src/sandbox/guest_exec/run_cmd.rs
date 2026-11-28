@@ -13,7 +13,7 @@ use nix::sys::signal::{killpg, Signal};
 use nix::unistd::Pid;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,6 +26,14 @@ static SPILL_COUNTER: AtomicU64 = AtomicU64::new(1);
 const POST_KILL_PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_UNSPILLED_IN_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SPILL_FILE_BYTES: usize = 256 * 1024 * 1024;
+
+mod log;
+mod test_output;
+
+pub(super) enum CommandOutput<'a> {
+    Run(usize),
+    Bash(&'a GuestBashRequest),
+}
 
 #[derive(Debug)]
 struct ActiveProcessEntry {
@@ -111,38 +119,70 @@ fn trim_incomplete_utf8_prefix(bytes: &[u8]) -> &[u8] {
 }
 
 struct StreamingPipeCapture {
+    evidence: test_output::StreamEvidence,
     ws_canon: PathBuf,
     stream_label: &'static str,
     spill_limit_bytes: usize,
+    disk_quota: usize,
     total_bytes: usize,
     spilled: bool,
     inline_buf: Vec<u8>,
     head_buf: Vec<u8>,
     tail_ring: VecDeque<u8>,
-    spill_writer: Option<BufWriter<std::fs::File>>,
-    spilled_rel_path: Option<String>,
-    disk_written: usize,
+    spool: Option<tempfile::NamedTempFile>,
 }
 
 impl StreamingPipeCapture {
-    fn new(ws_canon: PathBuf, stream_label: &'static str, spill_limit_bytes: usize) -> Self {
+    fn new(
+        ws_canon: PathBuf,
+        stream_label: &'static str,
+        spill_limit_bytes: usize,
+        runner: Option<crate::sandbox::VerifiedCheckKind>,
+    ) -> Self {
         Self {
+            evidence: test_output::StreamEvidence::new(runner, &ws_canon),
             ws_canon,
             stream_label,
             spill_limit_bytes,
+            disk_quota: MAX_SPILL_FILE_BYTES,
             total_bytes: 0,
             spilled: false,
             inline_buf: Vec::new(),
             head_buf: Vec::new(),
             tail_ring: VecDeque::new(),
-            spill_writer: None,
-            spilled_rel_path: None,
-            disk_written: 0,
+            spool: None,
         }
     }
 
     fn half_window(&self) -> usize {
-        (self.spill_limit_bytes / 2).max(64)
+        if self.spill_limit_bytes == 0 {
+            BASH_EDGE_BYTES
+        } else {
+            (self.spill_limit_bytes / 2).max(64)
+        }
+    }
+
+    fn bash_head(&self) -> &[u8] {
+        let bytes = if self.spilled {
+            &self.head_buf
+        } else {
+            &self.inline_buf
+        };
+        &bytes[..BASH_EDGE_BYTES.min(bytes.len())]
+    }
+
+    fn bash_tail(&self) -> Cow<'_, [u8]> {
+        if self.spilled {
+            Cow::Owned(
+                self.tail_ring
+                    .iter()
+                    .skip(self.tail_ring.len().saturating_sub(BASH_EDGE_BYTES))
+                    .copied()
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(&self.inline_buf[self.inline_buf.len().saturating_sub(BASH_EDGE_BYTES)..])
+        }
     }
 
     fn push_spilled_bytes(&mut self, chunk: &[u8]) {
@@ -164,17 +204,12 @@ impl StreamingPipeCapture {
             }
             self.tail_ring.extend(chunk.iter().copied());
         }
-        if let Some(writer) = self.spill_writer.as_mut() {
-            let budget = MAX_SPILL_FILE_BYTES.saturating_sub(self.disk_written);
-            if budget > 0 {
-                let to_write = &chunk[..chunk.len().min(budget)];
-                if writer.write_all(to_write).is_ok() {
-                    self.disk_written += to_write.len();
-                } else {
-                    self.spill_writer = None;
-                    self.spilled_rel_path = None;
-                }
-            }
+        if chunk.len() > self.disk_quota.saturating_sub(self.total_bytes) || self
+            .spool
+            .as_mut()
+            .is_some_and(|file| file.write_all(chunk).is_err())
+        {
+            self.spool = None;
         }
         self.total_bytes = self.total_bytes.saturating_add(chunk.len());
     }
@@ -183,49 +218,62 @@ impl StreamingPipeCapture {
         if chunk.is_empty() {
             return;
         }
-        if self.spill_limit_bytes == 0 {
-            let room = MAX_UNSPILLED_IN_MEMORY_BYTES.saturating_sub(self.inline_buf.len());
-            if room > 0 {
-                let take = room.min(chunk.len());
-                self.inline_buf.extend_from_slice(&chunk[..take]);
-            }
-            self.total_bytes = self.total_bytes.saturating_add(chunk.len());
-            return;
-        }
+        let limit = if self.spill_limit_bytes == 0 {
+            MAX_UNSPILLED_IN_MEMORY_BYTES
+        } else {
+            self.spill_limit_bytes
+        }.min(self.disk_quota);
         if !self.spilled {
-            if self.inline_buf.len().saturating_add(chunk.len()) <= self.spill_limit_bytes {
+            if self.inline_buf.len().saturating_add(chunk.len()) <= limit {
                 self.inline_buf.extend_from_slice(chunk);
                 self.total_bytes = self.inline_buf.len();
                 return;
             }
             self.spilled = true;
-            let id = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let rel_name = format!(".exo_spill_{pid}_{id}_{}.log", self.stream_label);
-            let full_path = self.ws_canon.join(&rel_name);
-            if let Ok(file) = std::fs::File::create(&full_path) {
-                self.spill_writer = Some(BufWriter::new(file));
-                self.spilled_rel_path = Some(rel_name);
-            }
+            self.spool = tempfile::Builder::new()
+                .prefix(".exo_capture_")
+                .tempfile_in(&self.ws_canon)
+                .ok();
             let prior = std::mem::take(&mut self.inline_buf);
+            self.evidence.ingest(&prior);
             self.total_bytes = 0;
             self.push_spilled_bytes(&prior);
+            if self.spill_limit_bytes == 0 {
+                self.inline_buf = prior;
+                let room = limit - self.inline_buf.len();
+                self.inline_buf.extend_from_slice(&chunk[..room]);
+            }
         }
+        self.evidence.ingest(chunk);
         self.push_spilled_bytes(chunk);
     }
 
-    fn flush_spill(&mut self) {
-        if let Some(writer) = self.spill_writer.as_mut() {
-            if writer.flush().is_err() {
-                self.spilled_rel_path = None;
-            }
-        }
-        self.spill_writer = None;
+    fn may_have_diagnostic(&self) -> bool {
+        self.spilled || std::str::from_utf8(&self.inline_buf).map_or(true, |text| {
+            text.contains("test") || text.contains(" in ") || text.contains("%]")
+        })
     }
 
-    fn finalize(&mut self) -> (String, Option<String>) {
-        self.flush_spill();
+    fn finish_evidence(&mut self) {
         if !self.spilled {
+            self.evidence.ingest(&self.inline_buf);
+        }
+        self.evidence.finish_record();
+    }
+
+    fn reader(&self) -> io::Result<Box<dyn Read + '_>> {
+        if !self.spilled {
+            return Ok(Box::new(self.inline_buf.as_slice()));
+        }
+        let file = self
+            .spool
+            .as_ref()
+            .ok_or_else(|| io::Error::other("incomplete command output capture"))?;
+        Ok(Box::new(file.reopen()?))
+    }
+
+    fn finalize(&mut self, eof: bool) -> (String, Option<String>) {
+        if !self.spilled || self.spill_limit_bytes == 0 {
             return (
                 String::from_utf8_lossy(&self.inline_buf).into_owned(),
                 None,
@@ -256,12 +304,22 @@ impl StreamingPipeCapture {
         let omitted = self
             .total_bytes
             .saturating_sub(head_slice.len().saturating_add(tail_slice.len()));
-        let spill_note = match &self.spilled_rel_path {
+        let spilled_rel_path = self.spool.take().filter(|_| eof).and_then(|file| {
+            let id = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let name = format!(
+                ".exo_spill_{}_{id}_{}.log",
+                std::process::id(),
+                self.stream_label
+            );
+            file.persist_noclobber(self.ws_canon.join(&name)).ok()?;
+            Some(name)
+        });
+        let spill_note = match &spilled_rel_path {
             Some(p) => format!("\n...[truncated {omitted} bytes; full output in {p}]...\n"),
             None => format!("\n...[truncated {omitted} bytes]...\n"),
         };
         let preview = format!("{head_str}{spill_note}{tail_str}");
-        (preview, self.spilled_rel_path.take())
+        (preview, spilled_rel_path)
     }
 }
 
@@ -270,11 +328,13 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     ws_canon: PathBuf,
     stream_label: &'static str,
     spill_limit_bytes: usize,
+    runner: Option<crate::sandbox::VerifiedCheckKind>,
 ) -> (Arc<Mutex<StreamingPipeCapture>>, mpsc::Receiver<()>) {
     let capture = Arc::new(Mutex::new(StreamingPipeCapture::new(
         ws_canon,
         stream_label,
         spill_limit_bytes,
+        runner,
     )));
     let capture_thread = Arc::clone(&capture);
     let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -288,10 +348,9 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
                         lock_unpoisoned(&capture_thread).ingest(&chunk[..n]);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(_) => return,
                 }
             }
-            lock_unpoisoned(&capture_thread).flush_spill();
         }
         let _ = done_tx.send(());
     });
@@ -310,8 +369,12 @@ pub(super) fn exec_run_command_op(
     cwd: String,
     env: BTreeMap<String, String>,
     timeout_ms: u64,
-    spill_limit_bytes: usize,
+    output: CommandOutput<'_>,
 ) -> GuestOpReply {
+    let spill_limit_bytes = match output {
+        CommandOutput::Run(limit) => limit,
+        CommandOutput::Bash(_) => 0,
+    };
     let resolved_cwd = {
         let trimmed = cwd.trim();
         if trimmed.is_empty()
@@ -465,18 +528,21 @@ pub(super) fn exec_run_command_op(
 
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
+    let runner = crate::sandbox::VerifiedCheckKind::from_command(&program, &args, None);
 
     let (stdout_capture, stdout_done_rx) = spawn_pipe_reader(
         child_stdout,
         ws_canon.to_path_buf(),
         "stdout",
         spill_limit_bytes,
+        runner,
     );
     let (stderr_capture, stderr_done_rx) = spawn_pipe_reader(
         child_stderr,
         ws_canon.to_path_buf(),
         "stderr",
         spill_limit_bytes,
+        runner,
     );
 
     let notify_waiter = Arc::clone(&notify);
@@ -522,8 +588,12 @@ pub(super) fn exec_run_command_op(
     }
 
     let _ = waiter_handle.join();
-    let _ = stdout_done_rx.recv_timeout(POST_KILL_PIPE_JOIN_TIMEOUT);
-    let _ = stderr_done_rx.recv_timeout(POST_KILL_PIPE_JOIN_TIMEOUT);
+    let stdout_complete = stdout_done_rx
+        .recv_timeout(POST_KILL_PIPE_JOIN_TIMEOUT)
+        .is_ok();
+    let stderr_complete = stderr_done_rx
+        .recv_timeout(POST_KILL_PIPE_JOIN_TIMEOUT)
+        .is_ok();
 
     if let (Some(req_seq), Some(reg)) = (seq, registry) {
         let mut guard = lock_unpoisoned(reg);
@@ -533,25 +603,74 @@ pub(super) fn exec_run_command_op(
 
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let final_state = *lock_unpoisoned(&notify.0);
-    let (stdout, stdout_spilled_path) = lock_unpoisoned(&stdout_capture).finalize();
-    let (stderr, stderr_spilled_path) = lock_unpoisoned(&stderr_capture).finalize();
-
-    GuestOpReply::CommandDone(ExecOutput {
+    let mut stdout_capture = lock_unpoisoned(&stdout_capture);
+    let mut stderr_capture = lock_unpoisoned(&stderr_capture);
+    let complete = !timed_out && !final_state.cancelled && stdout_complete && stderr_complete;
+    let execution_evidence = if complete {
+        if runner.is_some() || stdout_capture.may_have_diagnostic() || stderr_capture.may_have_diagnostic() {
+            stdout_capture.finish_evidence();
+            stderr_capture.finish_evidence();
+        }
+        match (
+            stdout_capture.evidence.executed(),
+            stderr_capture.evidence.executed(),
+        ) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        }
+    } else {
+        runner.map(|_| false)
+    };
+    let distilled = if complete
+        && stdout_capture
+            .total_bytes
+            .saturating_add(stderr_capture.total_bytes)
+            > 1600
+    {
+        test_output::distill(
+            ws_canon,
+            primary_repo_canon,
+            &mut stdout_capture,
+            &stderr_capture,
+        )
+    } else {
+        None
+    };
+    let mut out = ExecOutput {
+        distilled: distilled.is_some(),
+        capture_incomplete: !stdout_complete || !stderr_complete
+            || (stdout_capture.spilled && stdout_capture.spool.is_none())
+            || (stderr_capture.spilled && stderr_capture.spool.is_none()),
+        execution_evidence,
         exit_code: if timed_out || final_state.cancelled {
             None
         } else {
             final_state.exit_code
         },
         timed_out,
-        stdout,
-        stderr,
-        stdout_spilled_path,
-        stderr_spilled_path,
+        stdout: String::new(),
+        stderr: String::new(),
+        stdout_spilled_path: None,
+        stderr_spilled_path: None,
         duration_ms,
-    })
+    };
+    if let Some((preview, saved)) = distilled {
+        out.stdout = preview;
+        out.stdout_spilled_path = saved.then(|| ExecOutput::TEST_LOG.into());
+    } else if let CommandOutput::Bash(req) = output {
+        return render_bash(ws_canon, req, out, &stdout_capture, &stderr_capture);
+    } else {
+        (out.stdout, out.stdout_spilled_path) = stdout_capture.finalize(stdout_complete);
+        (out.stderr, out.stderr_spilled_path) = stderr_capture.finalize(stderr_complete);
+        out.capture_incomplete |= (stdout_capture.spilled && out.stdout_spilled_path.is_none())
+            || (stderr_capture.spilled && out.stderr_spilled_path.is_none());
+    }
+    GuestOpReply::CommandDone(out)
 }
 
 const MAX_BASH_INLINE_BYTES: usize = 30 * 1024;
+const BASH_EDGE_BYTES: usize = 14 * 1024;
 
 pub(super) fn exec_bash_command_op(
     ws_canon: &Path,
@@ -559,12 +678,34 @@ pub(super) fn exec_bash_command_op(
     bins_dir: Option<&Path>,
     seq: Option<u64>,
     registry: Option<&Arc<Mutex<ActiveRunRegistry>>>,
-    req: GuestBashRequest,
+    mut req: GuestBashRequest,
+) -> GuestOpReply {
+    exec_run_command_op(
+        ws_canon,
+        primary_repo_canon,
+        bins_dir,
+        seq,
+        registry,
+        "sh".to_owned(),
+        vec!["-c".to_owned(), std::mem::take(&mut req.cmd)],
+        req.cwd.clone(),
+        req.env.clone(),
+        req.timeout_ms,
+        CommandOutput::Bash(&req),
+    )
+}
+
+fn render_bash(
+    ws_canon: &Path,
+    req: &GuestBashRequest,
+    mut out: ExecOutput,
+    stdout: &StreamingPipeCapture,
+    stderr: &StreamingPipeCapture,
 ) -> GuestOpReply {
     let max_inline_lines = req.max_inline_lines.max(1);
     let edge_lines = req.preview_edge_lines.max(1);
     let turn_index = req.turn_index;
-    let req_cwd = req.cwd.clone();
+    let req_cwd = req.cwd.trim();
     let configured_spill_dir = req
         .env
         .get("EXO_SPILL_DIR")
@@ -573,28 +714,19 @@ pub(super) fn exec_bash_command_op(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
-    let raw_reply = exec_run_command_op(
-        ws_canon,
-        primary_repo_canon,
-        bins_dir,
-        seq,
-        registry,
-        "sh".to_string(),
-        vec!["-c".to_string(), req.cmd],
-        req.cwd,
-        req.env,
-        req.timeout_ms,
-        0,
-    );
-
-    let GuestOpReply::CommandDone(mut out) = raw_reply else {
-        return raw_reply;
+    let sampled = stdout.spilled || stderr.spilled;
+    let (stdout_lines, stderr_lines) = if sampled {
+        (Vec::new(), Vec::new())
+    } else {
+        out.stdout = String::from_utf8_lossy(&stdout.inline_buf).into_owned();
+        out.stderr = String::from_utf8_lossy(&stderr.inline_buf).into_owned();
+        (
+            split_display_lines(out.stdout.as_bytes()),
+            split_display_lines(out.stderr.as_bytes()),
+        )
     };
-
-    let stdout_lines = split_display_lines(out.stdout.as_bytes());
-    let stderr_lines = split_display_lines(out.stderr.as_bytes());
     let total_lines = stdout_lines.len().saturating_add(stderr_lines.len());
-    let total_bytes = out.stdout.len().saturating_add(out.stderr.len());
+    let total_bytes = stdout.total_bytes.saturating_add(stderr.total_bytes);
     let has_oversized_line = stdout_lines
         .iter()
         .chain(stderr_lines.iter())
@@ -608,43 +740,49 @@ pub(super) fn exec_bash_command_op(
     let spill_dir = if let Some(ext_spill) = configured_spill_dir {
         ext_spill
     } else {
-        let base_spill_root = if req_cwd.trim().is_empty() || req_cwd.trim() == "." {
+        let base_spill_root = if req_cwd.is_empty() || req_cwd == "." {
             ws_canon.to_path_buf()
         } else {
-            ws_canon.join(req_cwd.trim())
+            ws_canon.join(req_cwd)
         };
         base_spill_root.join(".exo_spill")
     };
     let _ = std::fs::create_dir_all(&spill_dir);
     let spill_path_str = format!(".exo_spill/cmd_t{turn_index}.log");
     let spill_path = spill_dir.join(format!("cmd_t{turn_index}.log"));
-    let mut combined_full = String::with_capacity(total_bytes + 16);
-    combined_full.push_str(&out.stdout);
-    if !out.stderr.is_empty() {
-        if !combined_full.is_empty() && !combined_full.ends_with('\n') {
-            combined_full.push('\n');
+    let stdout_tail = stdout.bash_tail();
+    let separate_streams =
+        !stdout_tail.is_empty() && !stdout_tail.ends_with(b"\n") && stderr.total_bytes != 0;
+
+    let write_spill = || -> io::Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(&spill_dir)?;
+        io::copy(&mut stdout.reader()?, &mut tmp)?;
+        if stderr.total_bytes != 0 && separate_streams {
+            tmp.write_all(b"\n")?;
         }
-        combined_full.push_str(&out.stderr);
-    }
-
-    let wrote_spill = match tempfile::NamedTempFile::new_in(&spill_dir) {
-        Ok(mut tmp) => tmp
-            .write_all(combined_full.as_bytes())
-            .and_then(|()| tmp.flush())
-            .is_ok()
-            && tmp.persist(&spill_path).is_ok(),
-        Err(_) => std::fs::write(&spill_path, combined_full.as_bytes()).is_ok(),
+        io::copy(&mut stderr.reader()?, &mut tmp)?;
+        tmp.flush()?;
+        tmp.persist(&spill_path)?;
+        Ok(())
     };
+    let wrote_spill = !out.capture_incomplete && write_spill().is_ok();
 
-    let clip_line = |s: &str| -> String {
-        if s.len() <= super::MAX_SINGLE_READ_LINE_BYTES {
-            s.to_string()
-        } else {
-            let clipped = super::read_rg::truncate_utf8_prefix(s, super::MAX_SINGLE_READ_LINE_BYTES);
+    let clip_line = |line: &str, tail: bool| -> String {
+        let limit = super::MAX_SINGLE_READ_LINE_BYTES;
+        if line.len() <= limit {
+            return line.to_string();
+        }
+        let marker = "...[line truncated]...";
+        let room = limit - marker.len();
+        if tail {
             format!(
-                "{clipped}...[line truncated at {} of {} bytes]",
-                clipped.len(),
-                s.len()
+                "{marker}{}",
+                super::ObservationBudgeter::truncate_utf8_suffix(line, room)
+            )
+        } else {
+            format!(
+                "{}{marker}",
+                super::read_rg::truncate_utf8_prefix(line, room)
             )
         }
     };
@@ -653,15 +791,15 @@ pub(super) fn exec_bash_command_op(
     all_lines.extend(stderr_lines);
     let line_total = all_lines.len();
 
-    let raw_preview = if line_total > edge_lines.saturating_mul(2) {
+    let raw_preview = if !sampled && line_total > edge_lines.saturating_mul(2) {
         let header = all_lines[..edge_lines]
             .iter()
-            .map(|s| clip_line(s))
+            .map(|line| clip_line(line, false))
             .collect::<Vec<_>>()
             .join("\n");
         let tail = all_lines[line_total - edge_lines..]
             .iter()
-            .map(|s| clip_line(s))
+            .map(|line| clip_line(line, true))
             .collect::<Vec<_>>()
             .join("\n");
         let omitted = line_total - edge_lines * 2;
@@ -673,13 +811,24 @@ pub(super) fn exec_bash_command_op(
             format!("{header}\n...[truncated {line_total} lines ({omitted} omitted)]...\n{tail}\n")
         }
     } else {
-        let half_bytes = 14 * 1024;
-        let raw_bytes = combined_full.as_bytes();
-        let head_b = trim_incomplete_utf8_suffix(&raw_bytes[..half_bytes.min(raw_bytes.len())]);
-        let tail_start = raw_bytes.len().saturating_sub(half_bytes);
-        let tail_b = trim_incomplete_utf8_prefix(&raw_bytes[tail_start..]);
-        let head_s = String::from_utf8_lossy(head_b);
-        let tail_s = String::from_utf8_lossy(tail_b);
+        let sep = if separate_streams {
+            b"\n".as_slice()
+        } else {
+            b""
+        };
+        let head = [stdout.bash_head(), sep, stderr.bash_head()].concat();
+        let tail = [&*stdout_tail, sep, &stderr.bash_tail()].concat();
+        let head_s = String::from_utf8_lossy(trim_incomplete_utf8_suffix(
+            &head[..BASH_EDGE_BYTES.min(head.len())],
+        ));
+        let tail_s = String::from_utf8_lossy(trim_incomplete_utf8_prefix(
+            &tail[tail.len().saturating_sub(BASH_EDGE_BYTES)..],
+        ));
+        let tail_s = tail_s
+            .split('\n')
+            .map(|line| clip_line(line, true))
+            .collect::<Vec<_>>()
+            .join("\n");
         if wrote_spill {
             format!("{head_s}\n...[spilled {total_bytes} bytes to {spill_path_str}]...\n{tail_s}")
         } else {
@@ -697,4 +846,64 @@ pub(super) fn exec_bash_command_op(
     out.stdout_spilled_path = wrote_spill.then_some(spill_path_str);
     out.stderr_spilled_path = None;
     GuestOpReply::CommandDone(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midstream_evidence_survives_missing_spools_on_both_pipes() {
+        let ws = tempfile::tempdir().unwrap();
+        let runner = Some(crate::sandbox::VerifiedCheckKind::CargoTest);
+        let missing = ws.path().join("no-spool-directory");
+        let mut stdout = StreamingPipeCapture::new(missing.clone(), "stdout", 128, runner);
+        let mut stderr = StreamingPipeCapture::new(missing, "stderr", 128, runner);
+        stdout.ingest(&[b'x'; 20_480]);
+        stdout.ingest(b"\ntest result: ok. 1 passed; 0 failed;\r");
+        stdout.ingest(b"\n");
+        stdout.ingest(&[b'z'; 20_480]);
+        stderr.ingest(&[b'y'; 20_480]);
+        assert!(stdout.reader().is_err() && stderr.reader().is_err());
+        stdout.evidence.finish_record();
+        stderr.evidence.finish_record();
+        assert_eq!(stdout.evidence.executed(), Some(true));
+        assert_eq!(stderr.evidence.executed(), Some(false));
+        let (diagnostic, saved) =
+            test_output::distill(ws.path(), None, &mut stdout, &stderr).unwrap();
+        assert!(!saved && diagnostic.contains("1 passed") && !diagnostic.contains("last_cmd.log"));
+        assert!(!stdout.finalize(true).0.contains("1 passed"));
+    }
+
+    #[test]
+    fn stream_quota_bounds_live_spool_and_keeps_draining_without_a_full_log() {
+        let workspace = tempfile::tempdir().unwrap();
+        for inline_limit in [0, 128] {
+            let mut capture =
+                StreamingPipeCapture::new(workspace.path().into(), "stdout", inline_limit, None);
+            capture.disk_quota = 2048;
+            let mut bytes = [b'.'; 2048];
+            let banner = b"==== test session starts ====\n1 passed in 0.01s\n";
+            bytes[..banner.len()].copy_from_slice(banner);
+            capture.ingest(&bytes);
+            if inline_limit > 0 {
+                assert_eq!(capture.spool.as_ref().unwrap().as_file().metadata().unwrap().len(), 2048);
+            }
+            for _ in 0..4 {
+                capture.ingest(&bytes);
+                assert!(capture.reader().is_err());
+                assert!(workspace.path().read_dir().unwrap().next().is_none());
+            }
+            assert_eq!(capture.total_bytes, 10_240);
+            let empty =
+                StreamingPipeCapture::new(workspace.path().into(), "stderr", inline_limit, None);
+            let (_, saved) =
+                test_output::distill(workspace.path(), None, &mut capture, &empty).unwrap();
+            assert!(!saved);
+            assert!(!workspace.path().join(ExecOutput::TEST_LOG).exists());
+            let (preview, path) = capture.finalize(true);
+            assert!(path.is_none());
+            assert!(!preview.contains("full output in"));
+        }
+    }
 }

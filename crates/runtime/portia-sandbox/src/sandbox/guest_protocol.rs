@@ -13,7 +13,7 @@ use std::future::Future;
 use std::path::Path;
 
 /// Wire version negotiated during `GuestOp::Handshake`.
-pub const GUEST_PROTOCOL_VERSION: u32 = 2;
+pub const GUEST_PROTOCOL_VERSION: u32 = 3;
 
 /// Maximum serialized byte length of a `4`-byte BE length-prefixed guest frame (`8 MiB`).
 pub const MAX_GUEST_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -97,6 +97,12 @@ pub struct GuestBashRequest {
 /// Structured subprocess execution result returned by `GuestOp::RunCommand`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecOutput {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub distilled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capture_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_evidence: Option<bool>,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub stdout: String,
@@ -104,6 +110,11 @@ pub struct ExecOutput {
     pub stdout_spilled_path: Option<String>,
     pub stderr_spilled_path: Option<String>,
     pub duration_ms: u64,
+}
+
+impl ExecOutput {
+    pub(crate) const TEST_LOG: &'static str = ".exo_spill/last_cmd.log";
+    pub(crate) const DISTILLED_BYTES: usize = 1800;
 }
 
 /// Structured execution output returned by `GuestOp::PythonRepl`.

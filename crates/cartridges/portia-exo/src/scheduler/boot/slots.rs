@@ -1,21 +1,16 @@
 use super::*;
 
-/// Construct initial root [`ExoEpisodeState`] and prefill Byte-0 `EXO_TOOL_DECLARE_XML` +
-/// `DEFAULT_EXO_KERNEL_CARD` + `effort` + `<|message_user|>` goal onto `root_slot`.
-pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
-    worker: &mut W,
-    root_slot: &KvSlotId,
-    goal_markdown: &str,
+fn frame_byte0_system(
     effort: TmlReasoningEffort,
-    role_stance: ExoRoleStance,
-    access_mode: SessionAccessMode,
+    custom_legend: Option<&str>,
     bpe_encoder: &dyn PlainBpeEncoder,
-) -> Result<ExoEpisodeState, SchedulerError> {
+) -> Result<(String, FramedWireTokens, String), HarnessInternalError> {
+    let legend = custom_legend.unwrap_or(EXO_TOOL_DECLARE_XML);
     let effort_wire = ExoEpisodeState::format_effort_system_wire(effort);
-    let sys_wire = format!("{EXO_TOOL_DECLARE_XML}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
+    let sys_wire = format!("{legend}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
     let sys_tokens = FramedWireTokens::frame_system_xml(
         &encode_plain_internal(bpe_encoder, "tool_declare")?,
-        &encode_plain_internal(bpe_encoder, EXO_TOOL_DECLARE_XML)?,
+        &encode_plain_internal(bpe_encoder, legend)?,
     )
     .concat_framed(&FramedWireTokens::frame_exo_role_obs(
         ExoRoleEnvelope::System,
@@ -26,6 +21,29 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
         ExoRoleEnvelope::System,
         &encode_plain_internal(bpe_encoder, &ExoEpisodeState::effort_system_body(effort))?,
     ));
+    let fallback_legend = legend.replace("<|", "<\u{200b}|");
+    let fallback = format!(
+        "<|message_system|>tool_declare<|content_xml|>{fallback_legend}<|end_message|>\
+         <|message_system|>exo_kernel<|content_text|>{DEFAULT_EXO_KERNEL_CARD}<|end_message|>\
+         {effort_wire}"
+    );
+    Ok((sys_wire, sys_tokens, fallback))
+}
+
+/// Prefill the Byte-0 declaration, kernel card, effort and root goal onto `root_slot`.
+#[allow(clippy::too_many_arguments)]
+pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    root_slot: &KvSlotId,
+    goal_markdown: &str,
+    effort: TmlReasoningEffort,
+    role_stance: ExoRoleStance,
+    access_mode: SessionAccessMode,
+    custom_legend: Option<&str>,
+    bpe_encoder: &dyn PlainBpeEncoder,
+) -> Result<ExoEpisodeState, SchedulerError> {
+    let (sys_wire, sys_tokens, fallback_system) =
+        frame_byte0_system(effort, custom_legend, bpe_encoder)?;
     let goal_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::User,
         &encode_plain_internal(bpe_encoder, goal_markdown)?,
@@ -70,10 +88,7 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     // worker receives the verbatim goal as sealed natural-vocabulary tokens.
     let fallback_goal = goal_markdown.replace("<|", "<\u{200b}|");
     let initial_wire = format!(
-        "<|message_system|>tool_declare<|content_xml|>{EXO_TOOL_DECLARE_XML}<|end_message|>\
-         <|message_system|>exo_kernel<|content_text|>{DEFAULT_EXO_KERNEL_CARD}<|end_message|>\
-         {effort_wire}\
-         <|message_user|><|content_text|>{fallback_goal}<|end_message|>"
+        "{fallback_system}<|message_user|><|content_text|>{fallback_goal}<|end_message|>"
     );
     worker.select_kv_slot(root_slot.as_str());
     prefill_framed_tokens_or_fallback(
@@ -88,8 +103,9 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     Ok(state)
 }
 
-/// Boot a `DoorwayFresh` child actor from clean Byte-0 `EXO_TOOL_DECLARE_XML` + `effort = 0.99` +
+/// Boot a `DoorwayFresh` child actor from the same Byte-0 declaration + `effort = 0.99` +
 /// `<|message_parent|>` (`200_044`) `Charter`.
+#[allow(clippy::too_many_arguments)]
 pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     child_slot: &KvSlotId,
@@ -97,24 +113,12 @@ pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
     role_stance: ExoRoleStance,
     access_mode: SessionAccessMode,
     initial_posture: WorktreePosture,
+    custom_legend: Option<&str>,
     bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<ExoEpisodeState, SchedulerError> {
     let effort = TmlReasoningEffort::XHigh099;
-    let effort_wire = ExoEpisodeState::format_effort_system_wire(effort);
-    let sys_wire = format!("{EXO_TOOL_DECLARE_XML}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
-    let sys_tokens = FramedWireTokens::frame_system_xml(
-        &encode_plain_internal(bpe_encoder, "tool_declare")?,
-        &encode_plain_internal(bpe_encoder, EXO_TOOL_DECLARE_XML)?,
-    )
-    .concat_framed(&FramedWireTokens::frame_exo_role_obs(
-        ExoRoleEnvelope::System,
-        &encode_plain_internal(bpe_encoder, "exo_kernel")?,
-        &encode_plain_internal(bpe_encoder, DEFAULT_EXO_KERNEL_CARD)?,
-    ))
-    .concat_framed(&FramedWireTokens::frame_role_text(
-        ExoRoleEnvelope::System,
-        &encode_plain_internal(bpe_encoder, &ExoEpisodeState::effort_system_body(effort))?,
-    ));
+    let (sys_wire, sys_tokens, fallback_system) =
+        frame_byte0_system(effort, custom_legend, bpe_encoder)?;
 
     let charter_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::Parent,
@@ -159,10 +163,7 @@ pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
 
     let parent_tok = ExoRoleEnvelope::Parent.token_str();
     let initial_wire = format!(
-        "<|message_system|>tool_declare<|content_xml|>{EXO_TOOL_DECLARE_XML}<|end_message|>\
-         <|message_system|>exo_kernel<|content_text|>{DEFAULT_EXO_KERNEL_CARD}<|end_message|>\
-         {effort_wire}\
-         {parent_tok}<|content_text|>{}<|end_message|>",
+        "{fallback_system}{parent_tok}<|content_text|>{}<|end_message|>",
         charter.wire_body
     );
 
@@ -211,45 +212,36 @@ pub async fn resolve_fold_pin_cache<P: GuestExecPort>(
 
     let mut pin_cache = Vec::with_capacity(requested.len());
     for spec in requested {
-        let reply = sandbox
-            .exec_active_guest_op(GuestOp::Read(ReadRequest {
-                spans: NonEmptyVec::singleton(spec.clone()),
-            }))
-            .await?;
-        match reply {
-            GuestOpReply::ReadDone { excerpts, .. } => {
-                if let Some(first) = excerpts.into_iter().next() {
-                    pin_cache.push((spec, Ok(first)));
-                }
-            }
-            GuestOpReply::ModelError(err) => {
-                pin_cache.push((spec, Err(err.into())));
-            }
-            GuestOpReply::OsError {
-                op,
-                errno,
-                path,
-                message,
-            } => {
-                return Err(HarnessInternalError::GuestOs {
-                    op,
-                    errno,
-                    path,
-                    message,
-                });
-            }
-            GuestOpReply::Handshaken { .. }
-            | GuestOpReply::EchoFrame { .. }
-            | GuestOpReply::RgDone { .. }
-            | GuestOpReply::EditDone { .. }
-            | GuestOpReply::PythonDone(_)
-            | GuestOpReply::CommandDone(_)
-            | GuestOpReply::Vcs(_)
-            | GuestOpReply::Cancelled { .. }
-            | GuestOpReply::ShuttingDown => {}
-        }
+        let excerpt = read_pin_excerpt(sandbox, &spec).await?;
+        pin_cache.push((spec, excerpt));
     }
     Ok(pin_cache)
+}
+
+pub(in crate::scheduler) async fn read_pin_excerpt<P: GuestExecPort>(
+    sandbox: &JjSandbox<P>,
+    span: &LineSpanSpec,
+) -> Result<Result<FileSpanExcerpt, ModelVisibleToolError>, HarnessInternalError> {
+    let reply = sandbox.exec_active_guest_op(GuestOp::Read(ReadRequest {
+        spans: NonEmptyVec::singleton(span.clone()),
+    })).await?;
+    match reply {
+        GuestOpReply::ReadDone { excerpts, .. } => Ok(excerpts.into_iter().next().ok_or_else(|| {
+            ModelVisibleToolError::ToolExecutionIo {
+                op: "read".into(), path: Some(span.path.to_string()), errno: None,
+                detail: "Read returned no excerpt for the requested span".into(),
+            }
+        })),
+        GuestOpReply::ModelError(err) => Ok(Err(err.into())),
+        GuestOpReply::OsError { op, errno, path, message } => {
+            Err(HarnessInternalError::GuestOs { op, errno, path, message })
+        }
+        GuestOpReply::Handshaken { .. } | GuestOpReply::EchoFrame { .. } | GuestOpReply::RgDone { .. }
+        | GuestOpReply::EditDone { .. } | GuestOpReply::PythonDone(_) | GuestOpReply::CommandDone(_)
+        | GuestOpReply::Vcs(_) | GuestOpReply::Cancelled { .. } | GuestOpReply::ShuttingDown => {
+            Err(HarnessInternalError::GuestWireFrame { detail: "unexpected guest reply for pin Read".into() })
+        }
+    }
 }
 
 /// Explicit KV-cache lineage produced when booting a `CachedClone` child actor (`|Type| == |ValidStates|`).
@@ -294,7 +286,7 @@ pub async fn boot_cached_clone_child<W, P>(
     child_slot: &KvSlotId,
     parent_tree: &ContextTree,
     charter: &DoorwayCharter,
-    boot_trim_script: Option<&str>,
+    boot_trim: Option<&FoldProgram>,
     role_stance: ExoRoleStance,
     access_mode: SessionAccessMode,
     initial_posture: WorktreePosture,
@@ -344,6 +336,13 @@ where
         &encode_plain_internal(bpe_encoder, &charter.wire_body)?,
     );
     let mut cloned_tree = parent_tree.clone();
+    fn inherit_pins(tree: &mut ContextTree) {
+        if let ContextNode::PinnedFileExcerpt { owner, .. } = &mut tree.label {
+            *owner = Some(crate::dom::PinOwner::Ancestor);
+        }
+        tree.children.iter_mut().for_each(inherit_pins);
+    }
+    inherit_pins(&mut cloned_tree);
     crate::dom::snapshot_cursor::clear_all_tree_snapshots(&mut cloned_tree);
     if role_stance != parent_role_stance {
         crate::dom::snapshot_cursor::retag_tree_role_stance(&mut cloned_tree, role_stance);
@@ -369,16 +368,12 @@ where
         KvPrefillDisposition::AppendIntraTurnKv,
     )?;
 
-    if let Some(script) = boot_trim_script {
-        let prog =
-            parse_fold_program(script).map_err(|err| HarnessInternalError::InvalidStateTransition {
-                detail: format!("invalid CachedClone boot_trim_script for `{child_id}`: {err}"),
-            })?;
+    if let Some(prog) = boot_trim {
         sandbox.select_actor(child_id.actor_id())?;
         let pin_cache = resolve_fold_pin_cache(sandbox, &prog.statements).await?;
         let mut trimmed_tree = evaluate_fold_program(
             &cloned_tree,
-            &prog,
+            prog,
             |spec| {
                 pin_cache
                     .iter()

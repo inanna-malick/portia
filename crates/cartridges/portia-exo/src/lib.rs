@@ -13,6 +13,9 @@ pub mod scheduler;
 pub mod schema;
 pub mod types;
 
+pub use automaton::exo_isa_wire::{build_exo_isa_branches_for_profile, parse_channel_payload_for_profile, render_byte0_legend_for_profile, ExoWireProfile};
+pub use schema::wire_codec::{LegacyJsonToolset, NativeCodingToolset, ReviewerReadOnlyToolset};
+
 pub use automaton::{
     advance, build_exo_isa_branches, build_exo_isa_branches_with_budgets,
     build_exo_isa_branches_with_hud, classify_context_pressure, detect_neglected_clause_indices,

@@ -20,6 +20,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         &mut self,
         worker: &mut W,
     ) -> Result<Option<ActorTurnOutcome>, SchedulerError> {
+        require_finished_rewind(&self.unfinished_rewind)?;
         if self.total_turns_executed >= self.effective_catastrophe_turn_cap() {
             return Ok(None);
         }
@@ -48,6 +49,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         &mut self,
         worker: &mut W,
     ) -> Result<Vec<ActorTurnOutcome>, SchedulerError> {
+        require_finished_rewind(&self.unfinished_rewind)?;
         if self.total_turns_executed >= self.effective_catastrophe_turn_cap() {
             return Ok(Vec::new());
         }
@@ -339,6 +341,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
     /// Snapshot the current [`SchedulerRunReceipt`] without stepping additional turns (`Beta P2-4b`).
     pub fn run_receipt(&self) -> Result<SchedulerRunReceipt, SchedulerError> {
+        require_finished_rewind(&self.unfinished_rewind)?;
         let Some(root_node) = self.nodes.get(&self.root_id) else {
             return Err(SchedulerError::UnknownActor {
                 actor: self.root_id.clone(),

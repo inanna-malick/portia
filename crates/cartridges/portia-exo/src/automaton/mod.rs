@@ -542,7 +542,9 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
         &mut self,
         observation: &Self::Observation,
     ) -> Option<SpliceKvSlotDemand> {
-        if !observation.is_ok() || observation.channel() != ExoChannel::Fold {
+        let explicit_rewind = observation.channel() == ExoChannel::Rewind
+            && self.epistemic.pending_kv_splice.is_some();
+        if !observation.is_ok() || (observation.channel() != ExoChannel::Fold && !explicit_rewind) {
             return None;
         }
         let force_rollback = std::mem::take(&mut self.epistemic.pending_kv_rollback);

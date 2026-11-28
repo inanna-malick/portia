@@ -4,6 +4,12 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Default context pressure thresholds for warning and requiring a fold, respectively.
+pub const DEFAULT_SOFT_FOLD_CONTEXT_TOKENS: usize = 65_536;
+pub const DEFAULT_HARD_FOLD_CONTEXT_TOKENS: usize = 81_920;
+/// Orientation budget for turns that open a thinking envelope (independent of payload budget).
+pub const DEFAULT_MAX_ORIENT_THINKING_TOKENS: usize = 1_536;
+
 /// Canonical hardware profile presets scaling KV slot residency, context watermarks, batch
 /// buckets, and cross-layer timeouts from one source of truth.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -131,9 +137,9 @@ impl RunResourceProfile {
                 soft_drain_wall_secs: 25_200,
                 hard_pod_ceiling_secs: 28_800,
                 model_max_context_tokens: 131_072,
-                soft_fold_context_tokens: 65_536,
-                hard_fold_context_tokens: 98_304,
-                max_orient_thinking_tokens: 24_576,
+                soft_fold_context_tokens: DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
+                hard_fold_context_tokens: DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
+                max_orient_thinking_tokens: DEFAULT_MAX_ORIENT_THINKING_TOKENS,
                 max_plan_gear_tokens: 2_048,
                 max_tool_payload_tokens: 16_384,
                 doorway_charter_max_tokens: 4_096,
@@ -185,9 +191,9 @@ impl RunResourceProfile {
                 soft_drain_wall_secs: 1_200,
                 hard_pod_ceiling_secs: 1_800,
                 model_max_context_tokens: 131_072,
-                soft_fold_context_tokens: 24_576,
-                hard_fold_context_tokens: 32_768,
-                max_orient_thinking_tokens: 16_384,
+                soft_fold_context_tokens: DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
+                hard_fold_context_tokens: DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
+                max_orient_thinking_tokens: DEFAULT_MAX_ORIENT_THINKING_TOKENS,
                 max_plan_gear_tokens: 512,
                 max_tool_payload_tokens: 4_096,
                 doorway_charter_max_tokens: 2_048,
@@ -316,6 +322,7 @@ mod tests {
         ] {
             let profile = RunResourceProfile::from_preset(preset);
             profile.validate().expect("preset must be valid");
+            assert_eq!(profile.max_orient_thinking_tokens, 1_536);
         }
     }
 

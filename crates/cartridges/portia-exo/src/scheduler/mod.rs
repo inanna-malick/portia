@@ -29,7 +29,7 @@ pub use engine::{
 };
 
 use crate::automaton::WorktreePosture;
-use crate::error::HarnessInternalError;
+use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::types::{
     ActorId, EscalateRequest, ForkRequest, MsgParentRequest, MsgSubagentRequest, RespondRequest,
     WorkspaceRelPath,
@@ -145,11 +145,7 @@ pub enum ActorTurnOutcome {
     },
 }
 
-/// Default soft context high-water mark (`24,576` tokens) injecting a 1-line fold warning.
-pub const DEFAULT_SOFT_FOLD_CONTEXT_TOKENS: usize = 24_576;
-
-/// Default hard context high-water mark (`32,768` tokens) narrowing `legal_channels` to `Fold` at `H = 0`.
-pub const DEFAULT_HARD_FOLD_CONTEXT_TOKENS: usize = 32_768;
+pub use portia_core::exo::{DEFAULT_HARD_FOLD_CONTEXT_TOKENS, DEFAULT_SOFT_FOLD_CONTEXT_TOKENS};
 
 const fn default_soft_fold_context_tokens() -> usize {
     DEFAULT_SOFT_FOLD_CONTEXT_TOKENS
@@ -180,6 +176,10 @@ pub struct ActorSchedulerConfig {
     pub hard_fold_context_tokens: usize,
     #[serde(default)]
     pub resource_profile: RunResourceProfile,
+    /// Optional Byte-0 tool declaration for fresh slots. It must describe the selected
+    /// `ExoWireProfile`; replacing the legend does not change the active Read grammar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_byte0_tool_legend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_slot_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,6 +202,7 @@ impl ActorSchedulerConfig {
             soft_fold_context_tokens: profile.soft_fold_context_tokens,
             hard_fold_context_tokens: profile.hard_fold_context_tokens,
             resource_profile: profile,
+            custom_byte0_tool_legend: None,
             kv_slot_prefix: None,
             capture_bundle_dir: None,
             capture_anchor_kinds: Vec::new(),
@@ -214,8 +215,8 @@ impl ActorSchedulerConfig {
     pub fn resolve_actor_kv_slot(&self, id: &ActorNodeId) -> KvSlotId {
         let base_slot = id.default_kv_slot_id();
         match self.kv_slot_prefix.as_deref().map(str::trim) {
-            Some(prefix) if !prefix.is_empty() => KvSlotId::new(format!("{prefix}_{base_slot}")),
-            _ => base_slot,
+            Some("") | None => base_slot,
+            Some(prefix) => KvSlotId::new(format!("{prefix}_{base_slot}")),
         }
     }
 }
@@ -234,6 +235,7 @@ impl Default for ActorSchedulerConfig {
             soft_fold_context_tokens: DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
             hard_fold_context_tokens: DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
             resource_profile: profile,
+            custom_byte0_tool_legend: None,
             kv_slot_prefix: None,
             capture_bundle_dir: None,
             capture_anchor_kinds: Vec::new(),
@@ -248,6 +250,8 @@ pub enum SchedulerError {
     UnknownActor { actor: ActorNodeId },
     #[error("duplicate actor node `{actor}`")]
     DuplicateActor { actor: ActorNodeId },
+    #[error("invalid boot_trim_script for `{child}`: {source}")]
+    InvalidBootTrim { child: ActorNodeId, source: ModelVisibleToolError },
     #[error("overlapping owned_paths between `{left}` and `{right}` on `{path}`")]
     OverlappingOwnedPaths {
         left: ActorNodeId,
@@ -289,5 +293,39 @@ pub enum SchedulerError {
 impl From<portia_sandbox::SandboxError> for SchedulerError {
     fn from(err: portia_sandbox::SandboxError) -> Self {
         Self::Harness(err.into())
+    }
+}
+
+#[test]
+fn fold_pressure_tracks_default_watermarks() {
+    use crate::automaton::classify_context_pressure;
+    use crate::automaton::ContextPressure::{HardFoldRequired, Normal, SoftHighWater};
+    use portia_core::exo::{HardwareProfilePreset, RunResourceProfile};
+
+    for config in [
+        ActorSchedulerConfig::default(),
+        ActorSchedulerConfig::from_resource_profile(RunResourceProfile::default()),
+        ActorSchedulerConfig::from_resource_profile(RunResourceProfile::from_preset(
+            HardwareProfilePreset::DeterministicTest,
+        )),
+    ] {
+        for (tokens, expected) in [
+            (65_535, Normal),
+            (65_536, SoftHighWater),
+            (81_919, SoftHighWater),
+            (81_920, HardFoldRequired),
+        ] {
+            assert_eq!(
+                classify_context_pressure(
+                    tokens,
+                    3,
+                    3,
+                    0,
+                    config.soft_fold_context_tokens,
+                    config.hard_fold_context_tokens
+                ),
+                expected
+            );
+        }
     }
 }

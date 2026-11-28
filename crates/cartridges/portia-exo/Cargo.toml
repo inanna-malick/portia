@@ -15,10 +15,12 @@ frunk_core.workspace = true
 portia-arch.workspace = true
 portia-sandbox.workspace = true
 hex.workspace = true
+llguidance.workspace = true
 portia-core.workspace = true
 portia-runtime.workspace = true
 proptest = { workspace = true, optional = true }
 recursion.workspace = true
+regex = "1"
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true

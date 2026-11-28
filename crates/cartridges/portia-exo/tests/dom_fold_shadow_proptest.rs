@@ -49,6 +49,10 @@ fn synthetic_pin_resolver(spec: &LineSpanSpec) -> Result<FileSpanExcerpt, ModelV
         hi,
         total_lines: hi + 10,
         numbered_text,
+        raw_text: String::new(),
+        no_final_newline: false,
+        first_lossy_line: None,
+        scope_breadcrumb: None,
     })
 }
 

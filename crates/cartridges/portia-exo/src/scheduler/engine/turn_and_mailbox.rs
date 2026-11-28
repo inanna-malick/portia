@@ -3,17 +3,18 @@
 
 use super::telemetry_and_basis::PenSpanWindow;
 use crate::automaton::WorktreePosture;
+use crate::dom::algebra::{build_pinned_file_excerpt, pinned_read_span};
 use crate::dom::{pen_spans_to_replay_spans, ContextNode, ContextTree, TurnRecordNode};
-use crate::error::HarnessInternalError;
+use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::sandbox::{
-    GuestExecPort, GuestOp, GuestOpReply, JjSandbox, ObservationBudgeter, MAX_OBSERVATION_BYTES,
+    GuestExecPort, JjSandbox, ObservationBudgeter, MAX_OBSERVATION_BYTES,
     MAX_SINGLE_READ_LINE_BYTES,
 };
-use crate::scheduler::boot::encode_plain_internal;
+use crate::scheduler::boot::{encode_plain_internal, read_pin_excerpt};
 use crate::scheduler::bpe_encoder::PlainBpeEncoder;
 use crate::scheduler::{SchedulerError, SupervisorMailboxMsg};
 use crate::types::{
-    normalize_exo_wire_body, ExoToolCall, ExoToolOutcome, LineSpanSpec, NonEmptyVec, ReadRequest,
+    normalize_exo_wire_body, ExoToolCall, ExoToolOutcome,
     TurnId, WorkspaceRelPath,
 };
 use portia_core::exo::{ExoChannel, ExoRoleEnvelope, FramedWireTokens, SnapshotId};
@@ -151,24 +152,47 @@ pub(super) fn build_turn_record_for_completed(
     })
 }
 
+fn rewind_nodes(tree: &ContextTree) -> impl Iterator<Item = (&ContextTree, bool)> {
+    let prefix_len = tree.children.iter()
+        .rposition(|child| matches!(child.label, ContextNode::UserGoal { .. }))
+        .map_or(0, |idx| idx + 1);
+    tree.children.iter().enumerate().map(move |(idx, child)| (child, idx < prefix_len))
+}
+
+fn refresh_pin(owner: Option<crate::dom::PinOwner>, before_charter: bool) -> bool {
+    match owner {
+        Some(crate::dom::PinOwner::CurrentActor) => true,
+        Some(crate::dom::PinOwner::Ancestor) => false,
+        None => !before_charter,
+    }
+}
+
+pub(super) fn validate_rewind_refresh_pins(tree: &ContextTree) -> Result<(), ModelVisibleToolError> {
+    for (child, before_charter) in rewind_nodes(tree) {
+        if let ContextNode::PinnedFileExcerpt { path, owner, .. } = &child.label {
+            if !refresh_pin(*owner, before_charter) { continue; }
+            crate::schema::lark_algebra::validate_read_pin_path(path).map_err(|_| {
+                ModelVisibleToolError::IllegalToolCall {
+                    tool: ExoChannel::Rewind.as_str().into(),
+                    detail: format!("cannot refresh pin {:?} with Read; Fold without re-pinning that path, then retry Rewind", path.as_str()),
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn rewind_tree_to_turn_in_sandbox<P: GuestExecPort>(
     sandbox: &JjSandbox<P>,
     tree: &ContextTree,
     to_turn: TurnId,
     bpe_encoder: &dyn PlainBpeEncoder,
-) -> Result<ContextTree, HarnessInternalError> {
+) -> Result<(ContextTree, String), HarnessInternalError> {
+    let mut pin_notices = String::new();
     let before_children = &tree.children;
-    let last_charter_idx = before_children
-        .iter()
-        .rposition(|c| matches!(c.label, ContextNode::UserGoal { .. }))
-        .unwrap_or(0);
     let mut after_children = Vec::with_capacity(before_children.len());
 
-    for (idx, child) in before_children.iter().enumerate() {
-        if idx <= last_charter_idx {
-            after_children.push(child.clone());
-            continue;
-        }
+    for (child, before_charter) in rewind_nodes(tree) {
         match &child.label {
             ContextNode::RootSession
             | ContextNode::Byte0System { .. }
@@ -177,7 +201,7 @@ pub(super) async fn rewind_tree_to_turn_in_sandbox<P: GuestExecPort>(
                 after_children.push(child.clone());
             }
             ContextNode::TurnRecord(rec) => {
-                if rec.turn_id <= to_turn {
+                if before_charter || rec.turn_id <= to_turn {
                     after_children.push(child.clone());
                 }
             }
@@ -185,74 +209,35 @@ pub(super) async fn rewind_tree_to_turn_in_sandbox<P: GuestExecPort>(
                 path,
                 lo,
                 hi,
-                numbered_excerpt,
+                requested_bounds,
+                owner,
                 post_node_snapshot,
                 ..
             } => {
-                let rd = sandbox
-                    .exec_active_guest_op(GuestOp::Read(ReadRequest {
-                        spans: NonEmptyVec::singleton(LineSpanSpec {
-                            path: path.clone(),
-                            lo: Some(*lo),
-                            hi: Some(*hi),
-                        }),
-                    }))
-                    .await?;
-                if let GuestOpReply::ReadDone { excerpts, .. } = rd {
-                    if let Some(excerpt) = excerpts.into_iter().next() {
-                        let wire_text = normalize_exo_wire_body(&format!(
-                            "[pinned {}:{}-{} (of {})]\n{}",
-                            excerpt.path,
-                            excerpt.lo,
-                            excerpt.hi,
-                            excerpt.total_lines,
-                            excerpt.numbered_text
-                        ));
-                        let unchanged = excerpt.path == *path
-                            && excerpt.lo == *lo
-                            && excerpt.hi == *hi
-                            && excerpt.numbered_text == *numbered_excerpt;
-                        let invoke_bpe = encode_plain_internal(
-                            bpe_encoder,
-                            &format!(
-                                "ctx.pin_file({:?}, {}, {}).build()",
-                                excerpt.path.as_str(),
-                                excerpt.lo,
-                                excerpt.hi
-                            ),
-                        )?;
-                        let obs_bpe = encode_plain_internal(
-                            bpe_encoder,
-                            &format!("[t0 op=read kv=pinned]\n{wire_text}"),
-                        )?;
-                        let tokens = FramedWireTokens::frame_exo_channel_invoke(
-                            true,
-                            ExoChannel::Fold,
-                            &invoke_bpe,
-                        )
-                        .seal_end_sampling()
-                        .concat_framed(&FramedWireTokens::frame_role_text(
-                            ExoRoleEnvelope::Tool,
-                            &obs_bpe,
-                        ));
-                        after_children.push(RoseTree {
-                            label: ContextNode::PinnedFileExcerpt {
-                                path: excerpt.path,
-                                lo: excerpt.lo,
-                                hi: excerpt.hi,
-                                numbered_excerpt: excerpt.numbered_text,
-                                wire_text,
-                                tokens,
-                                post_node_snapshot: if unchanged {
-                                    post_node_snapshot.clone()
-                                } else {
-                                    None
-                                },
-                            },
-                            children: Vec::new(),
-                        });
+                if !refresh_pin(*owner, before_charter) {
+                    if owner.is_none() {
+                        pin_notices.push_str(&format!("\nhistorical pin {:?}: ownership unknown; not refreshed", path.as_str()));
                     }
+                    after_children.push(child.clone());
+                    continue;
                 }
+                let (start, end) = requested_bounds.unwrap_or(((*lo).max(1), (*hi).max(1)));
+                let requested = pinned_read_span(path.clone(), start, end);
+                let excerpt = match read_pin_excerpt(sandbox, &requested).await? {
+                    Ok(excerpt) => excerpt,
+                    Err(reason) => {
+                        pin_notices.push_str(&format!("\ndropped pin {:?}: {reason}", path.as_str()));
+                        continue;
+                    }
+                };
+                after_children.push(RoseTree {
+                    label: build_pinned_file_excerpt(
+                        requested, excerpt, post_node_snapshot.clone(), |body| bpe_encoder.encode_plain(body),
+                    ).map_err(|err| HarnessInternalError::InvalidStateTransition {
+                        detail: format!("could not frame refreshed pin `{path}`: {err}"),
+                    })?,
+                    children: Vec::new(),
+                });
             }
         }
     }
@@ -264,23 +249,7 @@ pub(super) async fn rewind_tree_to_turn_in_sandbox<P: GuestExecPort>(
         .unwrap_or_else(|| before_children.len().min(after_children.len()));
 
     for child in after_children.iter_mut().skip(first_diff) {
-        match &mut child.label {
-            ContextNode::TurnRecord(rec) => {
-                rec.pre_turn_snapshot = None;
-                rec.post_turn_snapshot = None;
-            }
-            ContextNode::FoldedSection {
-                post_node_snapshot, ..
-            }
-            | ContextNode::PinnedFileExcerpt {
-                post_node_snapshot, ..
-            } => {
-                *post_node_snapshot = None;
-            }
-            ContextNode::RootSession
-            | ContextNode::Byte0System { .. }
-            | ContextNode::UserGoal { .. } => {}
-        }
+        crate::dom::snapshot_cursor::invalidate_node_snapshots(&mut child.label, false);
     }
 
     if first_diff == after_children.len() {
@@ -316,10 +285,10 @@ pub(super) async fn rewind_tree_to_turn_in_sandbox<P: GuestExecPort>(
         }
     }
 
-    Ok(RoseTree {
+    Ok((RoseTree {
         label: ContextNode::RootSession,
         children: after_children,
-    })
+    }, pin_notices))
 }
 
 pub(super) fn format_mailbox_envelope(msg: &SupervisorMailboxMsg) -> (ExoRoleEnvelope, String, String, String) {
@@ -456,12 +425,50 @@ pub(super) fn format_recoverable_fork_error(err: &SchedulerError) -> String {
         SchedulerError::MaxForkFanoutExceeded { .. } | SchedulerError::MaxTreeDepthExceeded { .. } => {
             format!("{err}; reduce subtask fanout/depth or execute the remaining steps directly")
         }
-        SchedulerError::DirtyParentWritableFork { .. }
+        SchedulerError::InvalidBootTrim { .. }
+        | SchedulerError::DirtyParentWritableFork { .. }
         | SchedulerError::LeaseAttenuationViolation { .. } => err.to_string(),
         SchedulerError::UnknownActor { .. }
         | SchedulerError::DeadlockedActors { .. }
         | SchedulerError::IntegrationConflict { .. }
         | SchedulerError::Harness(_)
         | SchedulerError::Runtime(_) => err.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn legacy_empty_bounds_do_not_widen_while_explicit_whole_file_does() {
+    use super::tests::{attach_test_sandbox, init_tiny_git_repo};
+    use crate::scheduler::BytePlusOneBpeEncoder;
+    use crate::types::FileSpanExcerpt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    let sandbox = attach_test_sandbox(&tmp).await;
+    let path = WorkspaceRelPath::new("src/lib.rs").unwrap();
+    let encoder = BytePlusOneBpeEncoder;
+    let empty = FileSpanExcerpt {
+        path: path.clone(), lo: 0, hi: 0, total_lines: 0, numbered_text: String::new(),
+        raw_text: String::new(), no_final_newline: false, first_lossy_line: None, scope_breadcrumb: None,
+    };
+    let pin = build_pinned_file_excerpt(pinned_read_span(path.clone(), 0, 0), empty, None, |body| encoder.encode_plain(body)).unwrap();
+    std::fs::write(tmp.path().join(path.as_str()), "first\nsecond\nthird\n").unwrap();
+    for (requested, bounds, text) in [
+        (None, (1, 1), "     1\tfirst"),
+        (Some((0, 0)), (0, 0), "     1\tfirst\n     2\tsecond\n     3\tthird"),
+    ] {
+        let mut saved = serde_json::to_value(&pin).unwrap();
+        if requested.is_none() {
+            saved.as_object_mut().unwrap().remove("owner");
+            saved.as_object_mut().unwrap().remove("requested_bounds");
+        }
+        let tree = ContextTree { label: ContextNode::RootSession, children: vec![RoseTree {
+            label: serde_json::from_value(saved).unwrap(), children: vec![],
+        }] };
+        let (refreshed, notices) = rewind_tree_to_turn_in_sandbox(&sandbox, &tree, TurnId(0), &encoder).await.unwrap();
+        let ContextNode::PinnedFileExcerpt { requested_bounds, numbered_excerpt, .. } = &refreshed.children[0].label else { panic!("expected refreshed pin") };
+        assert_eq!(*requested_bounds, Some(bounds));
+        assert_eq!(numbered_excerpt, text);
+        assert!(notices.is_empty());
     }
 }

@@ -445,6 +445,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         // callers extracting patches from `sandbox` observe root's integrated workspace directly.
         let _ = self.sandbox.select_actor(self.root_id.actor_id());
 
+        self.unfinished_rewind = None;
         Ok(scheduler_turn_outcome)
     }
 }

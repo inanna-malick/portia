@@ -8,11 +8,13 @@ use super::{
     TurnSelector,
 };
 use crate::error::ModelVisibleToolError;
+use crate::schema::{JsonObjectCodec, WireFormatCodec};
 use crate::types::{
-    ExoToolCall, ExoToolOutcome, FileSpanExcerpt, LineSpanSpec, TurnId, WorkspaceRelPath,
+    ExoToolCall, ExoToolOutcome, FileSpanExcerpt, LineSpanSpec, NonEmptyVec, ReadRequest, TurnId,
+    WorkspaceRelPath,
 };
 use portia_core::exo::{
-    ExoChannel, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, ReplaySuffixSpan,
+    ExoChannel, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, ReplaySuffixSpan, SnapshotId,
     TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
 };
 use portia_core::hylo::{CollapsibleExt, RoseFrame, RoseTree};
@@ -434,6 +436,106 @@ fn build_synthetic_fold_section_node(
     })
 }
 
+/// Reconstruct a valid Read request, including from old DOM pins storing clipped bounds.
+pub(crate) fn pinned_read_span(path: WorkspaceRelPath, lo: usize, hi: usize) -> LineSpanSpec {
+    let ranged = lo != 0 || hi != 0;
+    let lo = lo.max(1);
+    LineSpanSpec {
+        path,
+        lo: ranged.then_some(lo),
+        hi: ranged.then_some(hi.max(lo)),
+    }
+}
+
+/// Frame the requested Read as the invoke, and only the resolved lines as the observation.
+pub(crate) fn build_pinned_file_excerpt(
+    requested: LineSpanSpec,
+    excerpt: FileSpanExcerpt,
+    post_node_snapshot: Option<SnapshotId>,
+    mut encode_plain: impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+) -> Result<ContextNode, ModelVisibleToolError> {
+    crate::schema::lark_algebra::validate_read_pin_path(&requested.path)?;
+    let bounds = match (requested.lo, requested.hi) {
+        (None, None) => (0, 0),
+        (Some(lo), Some(hi)) if lo > 0 && lo <= hi => (lo, hi),
+        (Some(_), None) | (None, Some(_)) | (Some(_), Some(_)) => {
+            return Err(ModelVisibleToolError::InvalidFoldScript {
+                detail: "pin requires both positive ordered line bounds or neither".into(),
+            });
+        }
+    };
+    let path = requested.path.as_str();
+    let invoke_text = JsonObjectCodec::encode_wire(&ReadRequest {
+        spans: NonEmptyVec::singleton(requested.clone()),
+    })?;
+    let mut body = if excerpt.total_lines == 0 || excerpt.lo > excerpt.hi {
+        format!("[pinned {path:?}: no lines (of {})]", excerpt.total_lines)
+    } else {
+        format!(
+            "[pinned {path:?}:{}-{} (of {})]\n",
+            excerpt.lo, excerpt.hi, excerpt.total_lines
+        )
+    };
+    body.push_str(&excerpt.numbered_text);
+    let wire_text = crate::types::normalize_exo_wire_body(&body);
+    let invoke = encode_plain(&invoke_text)?;
+    let observation = encode_plain(&format!("[t0 op=read kv=pinned]\n{wire_text}"))?;
+    let tokens = FramedWireTokens::frame_exo_channel_invoke(true, ExoChannel::Read, &invoke)
+        .seal_end_sampling()
+        .concat_framed(&FramedWireTokens::frame_role_text(
+            ExoRoleEnvelope::Tool,
+            &observation,
+        ));
+    Ok(ContextNode::PinnedFileExcerpt {
+        path: requested.path,
+        owner: Some(super::PinOwner::CurrentActor),
+        lo: excerpt.lo,
+        hi: excerpt.hi,
+        requested_bounds: Some(bounds),
+        numbered_excerpt: excerpt.numbered_text,
+        wire_text,
+        tokens,
+        post_node_snapshot,
+    })
+}
+
+#[test]
+fn pin_framer_accepts_only_whole_files_or_positive_paired_bounds() {
+    use crate::scheduler::{BytePlusOneBpeEncoder, PlainBpeEncoder};
+    use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+
+    let path = WorkspaceRelPath::new("src/a\nb].rs").unwrap();
+    let portia_core::GrammarCartridgeSpec::LarkGrammar(grammar) = JsonObjectCodec::<ReadRequest>::compile_grammar().unwrap() else { panic!("expected mounted Read grammar") };
+    let verifier = GrammarVerifier::new(
+        TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
+        GrammarUnderTest::Lark(grammar),
+    ).unwrap();
+    for (lo, hi, valid) in [(None, None, true), (Some(1), Some(2), true),
+        (Some(2), None, false), (None, Some(1), false), (Some(0), Some(2), false),
+        (Some(2), Some(1), false)] {
+        let span = LineSpanSpec { path: path.clone(), lo, hi };
+        let excerpt = FileSpanExcerpt {
+            path: path.clone(), lo: 0, hi: 0, total_lines: 0, numbered_text: String::new(),
+            raw_text: String::new(), no_final_newline: false, first_lossy_line: None, scope_breadcrumb: None,
+        };
+        let mut bodies = Vec::new();
+        let result = build_pinned_file_excerpt(span.clone(), excerpt, None, |body| {
+            bodies.push(body.to_owned());
+            BytePlusOneBpeEncoder.encode_plain(body)
+        });
+        if !valid {
+            assert!(matches!(result, Err(ModelVisibleToolError::InvalidFoldScript { .. })));
+            assert!(bodies.is_empty());
+            continue;
+        }
+        let ContextNode::PinnedFileExcerpt { wire_text, .. } = result.unwrap() else { panic!("expected pin") };
+        assert_eq!(wire_text, r#"[pinned "src/a\nb].rs": no lines (of 0)]"#);
+        assert!(verifier.verify_string_greedy(&bodies[0]).unwrap().is_accepted());
+        let ExoToolCall::Read(decoded) = crate::parse_channel_payload(ExoChannel::Read, &bodies[0]).unwrap() else { panic!("expected Read") };
+        assert_eq!(decoded.spans.as_slice(), &[span]);
+    }
+}
+
 fn prune_matching_turns_preserving_receipts(
     nodes: Vec<ContextNode>,
     mut should_prune: impl FnMut(TurnId) -> bool,
@@ -796,49 +898,14 @@ pub fn evaluate_fold_program(
                 }
 
                 for (path, lo, hi) in spec.pinned_files {
-                    let excerpt = pin_resolver(&LineSpanSpec {
-                        path,
-                        lo: Some(lo),
-                        hi: Some(hi),
-                    })?;
-                    let wire_text = crate::types::normalize_exo_wire_body(&format!(
-                        "[pinned {}:{}-{} (of {})]\n{}",
-                        excerpt.path,
-                        excerpt.lo,
-                        excerpt.hi,
-                        excerpt.total_lines,
-                        excerpt.numbered_text
-                    ));
-                    let read_invoke_json = crate::types::normalize_exo_wire_body(
-                        &serde_json::json!({
-                            "path": excerpt.path.as_str(),
-                            "lo": excerpt.lo,
-                            "hi": excerpt.hi,
-                        })
-                        .to_string(),
-                    );
-                    let invoke_bpe = encode_plain(&read_invoke_json)?;
-                    let obs_bpe =
-                        encode_plain(&format!("[t0 op=read kv=pinned]\n{wire_text}"))?;
-                    let tokens = FramedWireTokens::frame_exo_channel_invoke(
-                        true,
-                        ExoChannel::Read,
-                        &invoke_bpe,
-                    )
-                    .seal_end_sampling()
-                    .concat_framed(&FramedWireTokens::frame_role_text(
-                        ExoRoleEnvelope::Tool,
-                        &obs_bpe,
-                    ));
-                    body_before_tail.push(ContextNode::PinnedFileExcerpt {
-                        path: excerpt.path,
-                        lo: excerpt.lo,
-                        hi: excerpt.hi,
-                        numbered_excerpt: excerpt.numbered_text,
-                        wire_text,
-                        tokens,
-                        post_node_snapshot: None,
-                    });
+                    let requested = pinned_read_span(path, lo, hi);
+                    let excerpt = pin_resolver(&requested)?;
+                    body_before_tail.push(build_pinned_file_excerpt(
+                        requested,
+                        excerpt,
+                        None,
+                        &mut encode_plain,
+                    )?);
                 }
 
                 let mut rebuilt = Vec::with_capacity(
@@ -864,25 +931,7 @@ pub fn evaluate_fold_program(
         let same_pre_boundary = idx == first_diff
             && node_pre_snapshot(node).is_some()
             && before_nodes.get(idx).and_then(node_pre_snapshot) == node_pre_snapshot(node);
-        match node {
-            ContextNode::TurnRecord(rec) => {
-                if !same_pre_boundary {
-                    rec.pre_turn_snapshot = None;
-                }
-                rec.post_turn_snapshot = None;
-            }
-            ContextNode::FoldedSection {
-                post_node_snapshot, ..
-            }
-            | ContextNode::PinnedFileExcerpt {
-                post_node_snapshot, ..
-            } => {
-                *post_node_snapshot = None;
-            }
-            ContextNode::RootSession
-            | ContextNode::Byte0System { .. }
-            | ContextNode::UserGoal { .. } => {}
-        }
+        super::snapshot_cursor::invalidate_node_snapshots(node, same_pre_boundary);
     }
 
     let children = working

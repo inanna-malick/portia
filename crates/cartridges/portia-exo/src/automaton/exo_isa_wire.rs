@@ -5,20 +5,31 @@
 use super::LegalExoChannelSet;
 use crate::dom::{flatten_token_tape, ContextNode, ContextTree};
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
-use crate::schema::{
-    compile_fold_fluent_lark, compile_tool_unordered_lark, exo_tool_schema, ExoToolSpec,
+use crate::schema::wire_codec::{
+    CompiledChannelWire, LegacyJsonToolset, NativeCodingToolset, ToolsetHList,
 };
-use crate::types::{
-    BashRequest, CommitRequest, EditRequest, EscalateRequest, ExoToolCall, FoldRequest,
-    ForkRequest, MsgParentRequest, MsgSubagentRequest, PythonRequest, ReadRequest, RespondRequest,
-    RewindRequest, RgRequest, TurnId, WorkspaceRelPath,
-};
-use portia_core::exo::{
-    decode_strict_json_object, ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec,
-};
+use crate::types::{ExoToolCall, TurnId, WorkspaceRelPath};
+use portia_core::exo::{ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec};
 use portia_core::{CartridgeBank, GrammarCartridgeSpec};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExoWireProfile {
+    #[default]
+    LegacyJson,
+    NativeSympathetic,
+}
+
+pub fn render_byte0_legend_for_profile(profile: ExoWireProfile) -> String {
+    let mut legend = String::new();
+    match profile {
+        ExoWireProfile::LegacyJson => LegacyJsonToolset::append_byte0_legend(&mut legend),
+        ExoWireProfile::NativeSympathetic => NativeCodingToolset::append_byte0_legend(&mut legend),
+    }
+    legend
+}
 
 /// Default per-turn token budget for outbound tool JSON, `fold` eDSL, or Python payload spans.
 pub const DEFAULT_MAX_TOOL_PAYLOAD_TOKENS: usize = 4_096;
@@ -27,37 +38,30 @@ pub const DEFAULT_MAX_TOOL_PAYLOAD_TOKENS: usize = 4_096;
 pub const DEFAULT_MAX_PLAN_GEAR_TOKENS: usize = 512;
 
 fn cached_exo_channel_grammar(
+    profile: ExoWireProfile,
     channel: ExoChannel,
 ) -> Result<GrammarCartridgeSpec, HarnessInternalError> {
-    static EXO_GRAMMARS: OnceLock<BTreeMap<ExoChannel, GrammarCartridgeSpec>> = OnceLock::new();
-    if let Some(spec) = EXO_GRAMMARS.get().and_then(|map| map.get(&channel)) {
-        return Ok(spec.clone());
-    }
-    let mut built = BTreeMap::new();
-    for candidate in ExoChannel::ALL {
-        let spec = match candidate {
-            ExoChannel::Python => GrammarCartridgeSpec::Unconstrained,
-            ExoChannel::Fold => compile_fold_fluent_lark().to_grammar_cartridge_spec(),
-            ExoChannel::Fork
-            | ExoChannel::Bash
-            | ExoChannel::Rewind
-            | ExoChannel::MsgSubagent
-            | ExoChannel::MsgParent
-            | ExoChannel::Respond
-            | ExoChannel::Read
-            | ExoChannel::Rg
-            | ExoChannel::Edit
-            | ExoChannel::Commit
-            | ExoChannel::Escalate => {
-                let def = exo_tool_schema(candidate);
-                compile_tool_unordered_lark(&def)?.to_grammar_cartridge_spec()
+    type Cache = OnceLock<BTreeMap<ExoChannel, CompiledChannelWire>>;
+    static LEGACY: Cache = OnceLock::new();
+    static NATIVE: Cache = OnceLock::new();
+    let cache = match profile {
+        ExoWireProfile::LegacyJson => &LEGACY,
+        ExoWireProfile::NativeSympathetic => &NATIVE,
+    };
+    let map = if let Some(map) = cache.get() {
+        map
+    } else {
+        let mut built = BTreeMap::new();
+        match profile {
+            ExoWireProfile::LegacyJson => LegacyJsonToolset::collect_compiled_wires(&mut built)?,
+            ExoWireProfile::NativeSympathetic => {
+                NativeCodingToolset::collect_compiled_wires(&mut built)?
             }
-        };
-        built.insert(candidate, spec);
-    }
-    let map = EXO_GRAMMARS.get_or_init(|| built);
+        }
+        cache.get_or_init(|| built)
+    };
     map.get(&channel)
-        .cloned()
+        .map(|wire| wire.grammar.clone())
         .ok_or_else(|| HarnessInternalError::SchemaLowering {
             detail: format!("missing cached grammar for channel `{channel}`"),
         })
@@ -135,9 +139,17 @@ pub fn format_fold_kv_hud_with_clauses(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("HEAD");
+        let hud_atom = |value: &str| {
+            if value.contains(['[', ']', ',', '\r', '\n', '\0', '"']) {
+                serde_json::Value::from(value).to_string()
+            } else {
+                value.to_owned()
+            }
+        };
+        let rev = hud_atom(rev);
         let joined = uncommitted_dirty_paths
             .iter()
-            .map(WorkspaceRelPath::as_str)
+            .map(|path| hud_atom(path.as_str()))
             .collect::<Vec<_>>()
             .join(", ");
         format!(" dirty@{rev}=[{joined}]")
@@ -209,6 +221,39 @@ pub fn build_exo_isa_branches_with_budgets(
     max_plan_tokens: usize,
     max_payload_tokens: usize,
 ) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
+    build_profile_branches(
+        ExoWireProfile::default(),
+        legal,
+        arm_visit41_deflator,
+        fold_hud_context,
+        max_plan_tokens,
+        max_payload_tokens,
+    )
+}
+
+pub fn build_exo_isa_branches_for_profile(
+    profile: ExoWireProfile,
+    legal: &LegalExoChannelSet,
+    arm_visit41_deflator: bool,
+) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
+    build_profile_branches(
+        profile,
+        legal,
+        arm_visit41_deflator,
+        None,
+        DEFAULT_MAX_PLAN_GEAR_TOKENS,
+        DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    )
+}
+
+fn build_profile_branches(
+    profile: ExoWireProfile,
+    legal: &LegalExoChannelSet,
+    arm_visit41_deflator: bool,
+    fold_hud_context: Option<FoldHudTelemetry<'_>>,
+    max_plan_tokens: usize,
+    max_payload_tokens: usize,
+) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
     if legal.is_empty() {
         return Err(HarnessInternalError::SchemaLowering {
             detail: "cannot build ExoIsaBranchSpec list for empty LegalExoChannelSet".to_string(),
@@ -219,7 +264,7 @@ pub fn build_exo_isa_branches_with_budgets(
     let eff_payload = max_payload_tokens.max(1);
     let mut branches = Vec::with_capacity(legal.len());
     for channel in legal.iter() {
-        let payload_grammar = cached_exo_channel_grammar(channel)?;
+        let payload_grammar = cached_exo_channel_grammar(profile, channel)?;
         let arm_for_channel = arm_visit41_deflator || channel == ExoChannel::Rewind;
         let plan_gear_shift =
             default_plan_header_for_channel(channel).map(|hdr| ExoPlanGearShiftSpec {
@@ -266,32 +311,6 @@ pub fn build_exo_isa_branches(
     build_exo_isa_branches_with_hud(legal, arm_visit41_deflator, None)
 }
 
-fn strip_leading_fold_hud(raw: &str) -> &str {
-    let mut cur = raw.trim_start();
-    while cur.starts_with("[kv=") {
-        let mut depth = 0usize;
-        let mut close_idx = None;
-        for (idx, ch) in cur.char_indices() {
-            if ch == '\n' {
-                break;
-            } else if ch == '[' {
-                depth += 1;
-            } else if ch == ']' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    close_idx = Some(idx);
-                    break;
-                }
-            }
-        }
-        let Some(end_idx) = close_idx else {
-            break;
-        };
-        cur = cur[end_idx + 1..].trim_start();
-    }
-    cur
-}
-
 /// Parse and validate an [`ExoChannel`] payload into a typed [`ExoToolCall`], rejecting duplicate
 /// JSON keys, unknown fields, and invalid argument ranges while keeping `Fold` permissive for both
 /// fluent builder chains (with optional `[kv=...]` HUD banner) and JSON `{"script":"..."}`.
@@ -299,75 +318,18 @@ pub fn parse_channel_payload(
     channel: ExoChannel,
     raw_payload: &str,
 ) -> Result<ExoToolCall, ModelVisibleToolError> {
-    if channel == ExoChannel::Python {
-        if raw_payload.contains('\0') {
-            return Err(ModelVisibleToolError::InvalidToolJson {
-                detail: "python payload must not contain NUL bytes".to_string(),
-            });
-        }
-        if raw_payload.trim_start().starts_with('{') {
-            if let Ok(args) = decode_strict_json_object(raw_payload) {
-                if args.contains_key("source") {
-                    return PythonRequest::decode_strict(&args).map(ExoToolCall::Python);
-                }
-            }
-        }
-        if raw_payload.trim().is_empty() {
-            return Err(ModelVisibleToolError::InvalidToolJson {
-                detail: "python source payload must be non-empty".to_string(),
-            });
-        }
-        return Ok(ExoToolCall::Python(PythonRequest {
-            source: raw_payload.to_string(),
-            timeout_ms: None,
-        }));
-    }
+    parse_channel_payload_for_profile(ExoWireProfile::default(), channel, raw_payload)
+}
 
-    if channel == ExoChannel::Fold {
-        if raw_payload.contains('\0') {
-            return Err(ModelVisibleToolError::InvalidToolJson {
-                detail: "fold payload must not contain NUL bytes".to_string(),
-            });
+pub fn parse_channel_payload_for_profile(
+    profile: ExoWireProfile,
+    channel: ExoChannel,
+    raw_payload: &str,
+) -> Result<ExoToolCall, ModelVisibleToolError> {
+    match profile {
+        ExoWireProfile::LegacyJson => LegacyJsonToolset::decode_exo_call(channel, raw_payload),
+        ExoWireProfile::NativeSympathetic => {
+            NativeCodingToolset::decode_exo_call(channel, raw_payload)
         }
-        let body = strip_leading_fold_hud(raw_payload);
-        if body.starts_with('{') {
-            let args = decode_strict_json_object(body).map_err(|err| {
-                ModelVisibleToolError::InvalidToolJson {
-                    detail: err.to_string(),
-                }
-            })?;
-            return FoldRequest::decode_strict(&args).map(ExoToolCall::Fold);
-        }
-        if body.trim().is_empty() {
-            return Err(ModelVisibleToolError::InvalidToolJson {
-                detail: "fold script payload must be non-empty".to_string(),
-            });
-        }
-        return Ok(ExoToolCall::Fold(FoldRequest {
-            script: body.to_string(),
-        }));
-    }
-
-    let args = decode_strict_json_object(raw_payload).map_err(|err| {
-        ModelVisibleToolError::InvalidToolJson {
-            detail: err.to_string(),
-        }
-    })?;
-    match channel {
-        ExoChannel::Read => ReadRequest::decode_strict(&args).map(ExoToolCall::Read),
-        ExoChannel::Rg => RgRequest::decode_strict(&args).map(ExoToolCall::Rg),
-        ExoChannel::Edit => EditRequest::decode_strict(&args).map(ExoToolCall::Edit),
-        ExoChannel::Bash => BashRequest::decode_strict(&args).map(ExoToolCall::Bash),
-        ExoChannel::Python => PythonRequest::decode_strict(&args).map(ExoToolCall::Python),
-        ExoChannel::Fold => FoldRequest::decode_strict(&args).map(ExoToolCall::Fold),
-        ExoChannel::Commit => CommitRequest::decode_strict(&args).map(ExoToolCall::Commit),
-        ExoChannel::Rewind => RewindRequest::decode_strict(&args).map(ExoToolCall::Rewind),
-        ExoChannel::Fork => ForkRequest::decode_strict(&args).map(ExoToolCall::Fork),
-        ExoChannel::MsgSubagent => {
-            MsgSubagentRequest::decode_strict(&args).map(ExoToolCall::MsgSubagent)
-        }
-        ExoChannel::MsgParent => MsgParentRequest::decode_strict(&args).map(ExoToolCall::MsgParent),
-        ExoChannel::Escalate => EscalateRequest::decode_strict(&args).map(ExoToolCall::Escalate),
-        ExoChannel::Respond => RespondRequest::decode_strict(&args).map(ExoToolCall::Respond),
     }
 }

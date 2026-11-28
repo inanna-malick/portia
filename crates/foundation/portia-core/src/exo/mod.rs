@@ -23,6 +23,8 @@ pub use lab_bridge::{
 };
 pub use resource_profile::{
     FlightBreakpointPolicy, HardwareProfilePreset, ResourceProfileError, RunResourceProfile,
+    DEFAULT_HARD_FOLD_CONTEXT_TOKENS, DEFAULT_MAX_ORIENT_THINKING_TOKENS,
+    DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
 };
 pub use tml_v0::{
     decode_strict_json_object, is_valid_lowercase_sha256_hex, validate_framed_wire,

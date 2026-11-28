@@ -149,8 +149,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
         // Resolve child IDs & monotonically attenuated leases (`child ⊆ parent.lease`), checking
         // duplicates and pairwise disjointness across existing and newly requested siblings.
-        let mut planned_children: Vec<(ActorNodeId, WorkspaceLease, SubtaskSpec)> =
-            Vec::with_capacity(subtasks.len());
+        let mut planned_children = Vec::with_capacity(subtasks.len());
         let mut existing_lease_list: Vec<(ActorNodeId, WorkspaceLease)> = Vec::new();
         let mut new_lease_list: Vec<(ActorNodeId, WorkspaceLease)> =
             Vec::with_capacity(subtasks.len());
@@ -168,7 +167,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         for sub in subtasks {
             let child_id = Self::resolve_child_actor_id(parent_id, &sub.name)?;
             if self.nodes.contains_key(&child_id)
-                || planned_children.iter().any(|(cid, _, _)| cid == &child_id)
+                || new_lease_list.iter().any(|(cid, _)| cid == &child_id)
             {
                 return Err(SchedulerError::DuplicateActor { actor: child_id });
             }
@@ -182,8 +181,16 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 &sub.owned_paths,
             )?;
             let runtime_lease = attenuated.into_lease();
+            let trim = match &sub.boot_mode {
+                ForkBootMode::CachedClone { boot_trim_script: Some(script) } => {
+                    Some(preflight_fold(script).map_err(|source| SchedulerError::InvalidBootTrim {
+                        child: child_id.clone(), source,
+                    })?)
+                }
+                ForkBootMode::CachedClone { boot_trim_script: None } | ForkBootMode::DoorwayFresh => None,
+            };
             new_lease_list.push((child_id.clone(), runtime_lease.clone()));
-            planned_children.push((child_id, runtime_lease, sub.clone()));
+            planned_children.push((child_id, runtime_lease, sub, trim));
         }
 
         validate_disjoint_fork_leases(fork_req.kind, &existing_lease_list, &new_lease_list)?;
@@ -210,7 +217,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         let mut spawned_labels = Vec::with_capacity(planned_children.len());
         let mut spawned_ids = Vec::with_capacity(planned_children.len());
 
-        for (idx, (child_id, child_lease, subtask)) in planned_children.into_iter().enumerate() {
+        for (idx, (child_id, child_lease, subtask, trim)) in planned_children.into_iter().enumerate() {
             let spawned_ws = self
                 .sandbox
                 .spawn_child_workspace(
@@ -296,11 +303,12 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         subtask.role_stance,
                         access_mode,
                         initial_posture,
+                        self.config.custom_byte0_tool_legend.as_deref(),
                         self.bpe_encoder.as_ref(),
                     )?;
                     (ep, None)
                 }
-                ForkBootMode::CachedClone { boot_trim_script } => {
+                ForkBootMode::CachedClone { .. } => {
                     self.touch_gpu_slots(worker, &[child_slot.clone(), parent_slot.clone()])?;
                     let outcome = boot_cached_clone_child(
                         worker,
@@ -313,7 +321,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         &child_slot,
                         &parent_tree,
                         &charter,
-                        boot_trim_script.as_deref(),
+                        trim.as_ref(),
                         subtask.role_stance,
                         access_mode,
                         initial_posture,

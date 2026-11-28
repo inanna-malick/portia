@@ -105,6 +105,14 @@ pub fn validate_tree_turn_span_consistency(tree: &ContextTree) -> Result<(), Str
     Ok(())
 }
 
+/// Ownership relative to the workspace whose context contains the pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinOwner {
+    CurrentActor,
+    Ancestor,
+}
+
 /// Node payload inside [`ContextTree`] (`RoseTree<ContextNode>`, `0` I/O).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -132,8 +140,14 @@ pub enum ContextNode {
     },
     PinnedFileExcerpt {
         path: WorkspaceRelPath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<PinOwner>,
+        /// Observed (possibly empty or clipped) guest excerpt, used by the Edit HUD.
         lo: usize,
         hi: usize,
+        /// Original Read bounds (0,0 for whole-file). Older pins fall back to their stored lo/hi.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_bounds: Option<(usize, usize)>,
         numbered_excerpt: String,
         wire_text: String,
         tokens: FramedWireTokens,

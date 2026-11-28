@@ -108,7 +108,7 @@ fn lower_tool_parameters_json(def: &ToolSchemaDef) -> Value {
                 Some(vals) if !vals.is_empty() => {
                     DeclareCollapsed::Value(json!({ "enum": vals, "type": "string" }))
                 }
-                _ => DeclareCollapsed::Value(json!({ "type": "string" })),
+                Some(_) | None => DeclareCollapsed::Value(json!({ "type": "string" })),
             },
             JsonSchemaFrame::Boolean { .. } => {
                 DeclareCollapsed::Value(json!({ "type": "boolean" }))
@@ -370,6 +370,15 @@ pub fn sample_permuted_tool_wire_json(
                     for (i, p) in properties.iter().enumerate() {
                         let draw = splitmix_next(rng) % 5;
                         let mut node = (p.schema)(rng, pool);
+                        if matches!(
+                            (def.channel, p.name.as_str()),
+                            (ExoChannel::Fold, "script") | (ExoChannel::Fork, "boot_trim_script")
+                        ) {
+                            if let SampledJsonNode::Str { decoded, wire } = &mut node {
+                                *decoded = format!("ctx.h2('Notes', {wire}).build()");
+                                *wire = Value::String(decoded.clone()).to_string();
+                            }
+                        }
                         if p.required || draw >= 2 {
                             if !p.required && draw == 4 {
                                 node = SampledJsonNode::Null;
