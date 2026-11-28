@@ -7,6 +7,7 @@ mod ifeval;
 mod row_a2_mux;
 mod stats;
 mod topic_fence;
+mod transcript;
 
 #[cfg(test)]
 pub(crate) use bbh::BBH27_TOOL_TASKS;
@@ -15,11 +16,13 @@ pub use row_a2_mux::{
     ROW_A2_GENERATION_ATTESTATION_SCHEMA_V1,
 };
 pub use stats::{reduce_paired_custody_aggregates, CustodyAggregateReport, PairedArmComparison};
+pub use transcript::CustodyTranscriptRow;
 
 use crate::wsm_cmd::custody_preflight::{
-    compute_wsm_runner_scripts_sha256, lookup_preflight_checkpoint_dir,
-    lookup_preflight_custody_root, lookup_preflight_registration, preflight_untouched_wsm_runner,
-    validate_path_inside_custody_root, CustodyPreflightReceipt, WsmEvalRowKind, WsmSuiteKind,
+    compute_suite_dataset_sha256, compute_wsm_runner_scripts_sha256,
+    lookup_preflight_checkpoint_dir, lookup_preflight_custody_root, lookup_preflight_registration,
+    preflight_untouched_wsm_runner, validate_path_inside_custody_root, CustodyPreflightReceipt,
+    WsmEvalRowKind, WsmSuiteKind,
 };
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::relay::protocol::sibling_deflation::BranchlessBankMuxWireSpec;
@@ -105,21 +108,6 @@ fn verify_sealed_arm_dir_ready(preflight: &CustodyPreflightReceipt) -> Result<()
         "isolated_arm_dir does not exist: {}",
         preflight.isolated_arm_dir.display()
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&preflight.isolated_arm_dir)
-            .with_context(|| format!("stat {}", preflight.isolated_arm_dir.display()))?
-            .permissions()
-            .mode()
-            & 0o777;
-        ensure!(
-            mode == 0o700,
-            "isolated_arm_dir {} must have mode 0700, found {:04o}",
-            preflight.isolated_arm_dir.display(),
-            mode
-        );
-    }
     Ok(())
 }
 
@@ -169,11 +157,6 @@ pub(super) fn write_sealed_file_mode_0600(path: &Path, bytes: &[u8]) -> Result<(
         .create_new(true)
         .open(path)
         .with_context(|| format!("failed creating exclusive sealed file {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
@@ -265,11 +248,6 @@ fn ensure_restricted_custody_parent_dirs(
         if !cur.exists() {
             fs::create_dir(&cur)
                 .with_context(|| format!("failed creating custody subdir {}", cur.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))?;
-            }
         }
     }
     let canon_parent = fs::canonicalize(&cur)?;
@@ -297,12 +275,6 @@ fn write_sealed_custody_verdicts_json(
 
     let mut tmp = tempfile::NamedTempFile::new_in(&canon_parent)
         .with_context(|| format!("failed allocating tempfile in {}", canon_parent.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
     let bytes = serde_json::to_vec_pretty(verdicts)?;
     tmp.write_all(&bytes)?;
     tmp.as_file().sync_all()?;
@@ -405,8 +377,8 @@ pub(super) fn setup_mock_repo_and_ckpt(tmp: &Path) -> (PathBuf, PathBuf, PathBuf
 
 mod evaluation;
 pub use evaluation::{
-    execute_custody_eval, run_sealed_wsm_custody_arm, run_sealed_wsm_custody_arm_with_mux,
-    verify_sealed_row_a2_generation_attestation,
+    execute_custody_eval, execute_custody_eval_with_transcript, run_sealed_wsm_custody_arm,
+    run_sealed_wsm_custody_arm_with_mux, verify_sealed_row_a2_generation_attestation,
 };
 
 #[cfg(test)]

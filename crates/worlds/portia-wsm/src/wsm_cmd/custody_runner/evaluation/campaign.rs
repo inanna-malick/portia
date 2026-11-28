@@ -3,6 +3,18 @@ use super::*;
 /// Execute full preflight, sealed external WSM scoring (or standalone `RowA2` / `RowB`
 /// generation + judging), optional `custody_root`-confined verdict export, and paired control reduction.
 pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateReport> {
+    execute_custody_eval_with_transcript(cfg, None)
+}
+
+/// Execute full preflight, external WSM scoring, paired control reduction, and optional
+/// plain-text `--save-transcript-jsonl` export for Cell-1 Random-Seed Spot-Checking.
+pub fn execute_custody_eval_with_transcript(
+    cfg: &CustodyEvalConfig,
+    save_transcript_jsonl: Option<&Path>,
+) -> Result<CustodyAggregateReport> {
+    if let Some(tp) = save_transcript_jsonl {
+        assert_fresh_output_target(tp)?;
+    }
     let mut row_b_cartridge_sha256: Option<String> = None;
     match cfg.row_kind {
         WsmEvalRowKind::RowA1StaticCheckpoint => {
@@ -282,12 +294,26 @@ pub fn execute_custody_eval(cfg: &CustodyEvalConfig) -> Result<CustodyAggregateR
         elapsed,
     )?;
     report.unattested_external_import = cfg.row_a2_mux_generations_path.is_some();
+    report.dataset_sha256 = compute_suite_dataset_sha256(&cfg.wsm_repo_dir, cfg.suite)?;
     for (k, v) in extra_strata {
         report.strata_scores_pct.insert(k, v);
     }
 
     if let Some(save_path) = &validated_save_verdicts {
         write_sealed_custody_verdicts_json(&cfg.custody_root, save_path, &verdicts)?;
+    }
+    if let Some(transcript_path) = save_transcript_jsonl {
+        let tsha = transcript::export_plain_custody_transcript_jsonl(
+            &cfg.wsm_repo_dir,
+            &cfg.checkpoint_dir,
+            cfg.model_family.as_deref(),
+            &cfg.arm_slug,
+            &preflight,
+            effective_mux_path.as_deref(),
+            &verdicts,
+            transcript_path,
+        )?;
+        report.transcript_sha256 = Some(tsha);
     }
     if let Some(out_agg) = &cfg.out_aggregate_json {
         crate::write_json_atomic_persist(out_agg, &report)?;

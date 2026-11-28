@@ -51,6 +51,11 @@ pub struct Bf16ZeroSlotOptions {
     /// L2 matches `impulse_scale * mean_residual_norm` without upper-clamping positive gate margin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_positive_gate_margin: Option<f64>,
+    /// Fit `w_up` as a strictly positive universal conic carrier across `on_states ∪ off_states`
+    /// (`w_up_bf16 · x > 0` everywhere), eliminating `(-SiLU_trough) * (-w_up) > 0` sign-inversion
+    /// false fires when unseen inputs drift into the `[-6, 0)` `SiLU` negative trough.
+    #[serde(default)]
+    pub universal_positive_w_up_carrier: bool,
 }
 
 /// Compile a single Homogeneous DC-Carrier Constant-On SwiGLU slot (`100%` active while its
@@ -292,7 +297,36 @@ pub fn compile_bf16_zero_slot_with_options(
     let wg_bf16 = slice_to_bf16_vec(&wg_f64);
     let target_mag = impulse_scale * mean_residual_norm;
 
-    let wu_f64 = if options.min_positive_gate_margin.is_some() {
+    let wu_f64 = if options.universal_positive_w_up_carrier {
+        let cert = solve_universal_conic_carrier(
+            &format!("{rule_name}:up_universal"),
+            &on_bf16,
+            &off_bf16,
+            None,
+            q_protected_gate,
+        )?;
+        let u_carrier_f64: Vec<f64> = cert
+            .unit_carrier_bf16
+            .iter()
+            .copied()
+            .map(|bits| bf16::from_bits(bits).to_f64())
+            .collect();
+        let mut sum_base_act = 0.0_f64;
+        for r in 0..n_on {
+            let g_sum: f32 = on_states
+                .row(r)
+                .iter()
+                .zip(wg_bf16.iter())
+                .map(|(&xj, &wj)| bf16::from_f64(xj).to_f32() * wj.to_f32())
+                .sum();
+            let s_f = eval_bf16_silu(bf16::from_f32(g_sum)).to_f64().max(0.25);
+            let u_proj = dot_f64(&u_carrier_f64, on_bf16.row(r)).max(1e-6);
+            sum_base_act += s_f * u_proj;
+        }
+        let mean_base_act = (sum_base_act / (n_on.max(1) as f64)).max(1e-6);
+        let up_scale = target_mag / mean_base_act;
+        u_carrier_f64.iter().map(|&u| up_scale * u).collect()
+    } else if options.min_positive_gate_margin.is_some() {
         // Compensate `w_up` against the exact deployed `bf16` post-`SiLU` gate on each positive row
         // so `SiLU(w_gate_bf16 · x_i) * (w_up_bf16 · x_i) ≈ target_mag` without upper-clamping `g_i`.
         let mut row_gates_bf16 = Vec::with_capacity(n_on);
@@ -408,6 +442,27 @@ pub fn compile_bf16_zero_slot_with_options(
         w_up: slice_to_bf16_vec(&wu_f64),
         w_down: slice_to_bf16_vec(unit_submerged_dir),
     };
+
+    if options.universal_positive_w_up_carrier {
+        for (ctx_mat, st) in [("on_states", on_states), ("off_states", off_states)] {
+            for r in 0..st.nrows() {
+                let u_sum: f32 = st
+                    .row(r)
+                    .iter()
+                    .zip(slot.w_up.iter())
+                    .map(|(&xj, &wj)| bf16::from_f64(xj).to_f32() * wj.to_f32())
+                    .sum();
+                let u_b = bf16::from_f32(u_sum).to_f64();
+                if !u_b.is_finite() || u_b <= 0.0 {
+                    return Err(V2CompilerError::CarrierInfeasible {
+                        context: format!("{rule_name}:universal_w_up({ctx_mat}[{r}])"),
+                        hull_residual_l2: 0.0,
+                        min_margin: u_b,
+                    });
+                }
+            }
+        }
+    }
 
     let min_pos_gate = {
         let wg_q: Vec<f64> = slot.w_gate.iter().map(|v| v.to_f64()).collect();

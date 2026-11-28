@@ -256,11 +256,12 @@ fn scan_piece_bytes(piece: &[u8], is_special: bool, is_stop: bool) -> RawTokenSc
                     arg1: 0,
                 }));
             }
-            b'(' | b'[' | b'{' => {
+            b'(' | b'[' | b'{' | b'<' => {
                 let code = match b {
                     b'(' => 1,
                     b'[' => 2,
-                    _ => 3,
+                    b'{' => 3,
+                    _ => 4,
                 };
                 i += 1;
                 raw_list.push(RawScanOp::Fixed(MicroOp {
@@ -269,11 +270,12 @@ fn scan_piece_bytes(piece: &[u8], is_special: bool, is_stop: bool) -> RawTokenSc
                     arg1: 0,
                 }));
             }
-            b')' | b']' | b'}' => {
+            b')' | b']' | b'}' | b'>' => {
                 let code = match b {
                     b')' => 1,
                     b']' => 2,
-                    _ => 3,
+                    b'}' => 3,
+                    _ => 4,
                 };
                 i += 1;
                 raw_list.push(RawScanOp::Fixed(MicroOp {
@@ -308,18 +310,115 @@ fn scan_piece_bytes(piece: &[u8], is_special: bool, is_stop: bool) -> RawTokenSc
                     arg1: 0,
                 }));
             }
+            b'$' => {
+                // Currency prefix/suffix (`$50`, `-$50`, `50$`): `Space(arg0 = 2)` acts as a
+                // transparent currency marker in Arithmetic mode while resetting symbolic modes.
+                i += 1;
+                raw_list.push(RawScanOp::Fixed(MicroOp {
+                    kind: MicroOpKind::Space,
+                    arg0: 2,
+                    arg1: 0,
+                }));
+            }
+            0xC2 if i + 1 < piece.len() && matches!(piece[i + 1], 0xA3 | 0xA5) => {
+                // UTF-8 `'£'` (`[0xC2, 0xA3]`) and `'¥'` (`[0xC2, 0xA5]`).
+                i += 2;
+                raw_list.push(RawScanOp::Fixed(MicroOp {
+                    kind: MicroOpKind::Space,
+                    arg0: 2,
+                    arg1: 0,
+                }));
+            }
+            0xE2 if i + 2 < piece.len() && piece[i + 1] == 0x82 && piece[i + 2] == 0xAC => {
+                // UTF-8 `'€'` (`[0xE2, 0x82, 0xAC]`).
+                i += 3;
+                raw_list.push(RawScanOp::Fixed(MicroOp {
+                    kind: MicroOpKind::Space,
+                    arg0: 2,
+                    arg1: 0,
+                }));
+            }
+            0xE2 if i + 2 < piece.len() && piece[i + 1] == 0x88 && piece[i + 2] == 0x92 => {
+                // UTF-8 minus `'−'` (`U+2212`, `[0xE2, 0x88, 0x92]`).
+                i += 3;
+                raw_list.push(RawScanOp::Fixed(MicroOp {
+                    kind: MicroOpKind::OpSub,
+                    arg0: 0,
+                    arg1: 0,
+                }));
+            }
+            0xC3 if i + 1 < piece.len() && piece[i + 1] == 0x97 => {
+                // UTF-8 multiplication `'×'` (`U+00D7`, `[0xC3, 0x97]`).
+                i += 2;
+                raw_list.push(RawScanOp::Fixed(MicroOp {
+                    kind: MicroOpKind::OpMul,
+                    arg0: 0,
+                    arg1: 0,
+                }));
+            }
+            0xC3 if i + 1 < piece.len() && piece[i + 1] == 0xB7 => {
+                // UTF-8 division `'÷'` (`U+00F7`, `[0xC3, 0xB7]`).
+                i += 2;
+                raw_list.push(RawScanOp::Fixed(MicroOp {
+                    kind: MicroOpKind::OpDiv,
+                    arg0: 0,
+                    arg1: 0,
+                }));
+            }
+            0xC3 if i + 1 == piece.len() => {
+                // Trailing lone `0xC3` byte (e.g. Qwen3 ByteLevel BPE `[0x20, 0xC3]` before `[0xB7]`
+                // on `" ÷"`): `Space(arg0 = 3)` finishes any active number and latches `c3_latch = 1`.
+                i += 1;
+                raw_list.push(RawScanOp::Fixed(MicroOp {
+                    kind: MicroOpKind::Space,
+                    arg0: 3,
+                    arg1: 0,
+                }));
+            }
+            0x97 | 0xB7
+                if i == 0
+                    && (piece.len() == 1 || !(0x80..0xC0).contains(&piece[1])) =>
+            {
+                // Leading UTF-8 continuation byte `0x97` (`'×'`) or `0xB7` (`'÷'`) split across BPE
+                // token boundary: `arg0 = 2` executes `OpMul`/`OpDiv` iff `c3_latch == 1`, else resets.
+                let kind = if b == 0x97 {
+                    MicroOpKind::OpMul
+                } else {
+                    MicroOpKind::OpDiv
+                };
+                i += 1;
+                raw_list.push(RawScanOp::Fixed(MicroOp {
+                    kind,
+                    arg0: 2,
+                    arg1: 0,
+                }));
+            }
             _ if is_word_or_ident_byte(b) => {
                 let start = i;
-                // Consume contiguous identifier run (including attached digits/hyphens like `x1`, `utf-8`).
+                // Consume contiguous identifier run (including attached digits/hyphens like `x1`, `utf-8`),
+                // stopping before inline UTF-8 math/currency sequences (`×`, `÷`, `−`, `€`, `£`, `¥`)
+                // or a trailing lone `0xC3` split prefix.
                 while i < piece.len()
                     && (is_word_or_ident_byte(piece[i]) || piece[i].is_ascii_digit())
                 {
+                    let rem = &piece[i..];
+                    if matches!(rem, [0xC3])
+                        || (rem.len() >= 2
+                            && ((rem[0] == 0xC3 && matches!(rem[1], 0x97 | 0xB7))
+                                || (rem[0] == 0xC2 && matches!(rem[1], 0xA3 | 0xA5))))
+                        || (rem.len() >= 3
+                            && rem[0] == 0xE2
+                            && ((rem[1] == 0x82 && rem[2] == 0xAC)
+                                || (rem[1] == 0x88 && rem[2] == 0x92)))
+                    {
+                        break;
+                    }
                     i += 1;
                 }
                 raw_list.push(RawScanOp::WordBytes(piece[start..i].to_vec()));
             }
             _ => {
-                // Other punctuation (`$`, `#`, `@`, etc.): non-expression symbol -> reset via OtherWord + Space.
+                // Other punctuation (`#`, `@`, etc.): non-expression symbol -> reset via OtherWord.
                 i += 1;
                 raw_list.push(RawScanOp::WordBytes(vec![b'?']));
             }
@@ -457,7 +556,7 @@ fn build_digit_emit_tables(
     let required_syms = ["-", " -", "."];
     let optional_syms = [
         "True", " True", "False", " False", ")", " )", "]", " ]", "}", " }", "valid", " valid",
-        "invalid", " invalid", ", ",
+        "invalid", " invalid", ", ", ">", " >",
     ];
     let mut symbols = Vec::with_capacity(NUM_SYMBOL_EMIT_ROWS * EMIT_ROW_WIDTH);
     for s in required_syms {
@@ -525,14 +624,14 @@ pub fn compile_bpe_chunk_lexer(
         if !is_special_by_id[tid]
             && !is_stop_by_id[tid]
             && !body.is_empty()
-            && is_word_or_ident_byte(body[0])
+            && (body[0].is_ascii_alphabetic() || body[0] == b'_')
             && !matches!(
                 body[0],
                 b'T' | b'r' | b'u' | b'e' | b'F' | b'a' | b'l' | b's' | b'n' | b'd' | b'o' | b't'
             )
             && body
                 .iter()
-                .all(|&b| is_word_or_ident_byte(b) || b.is_ascii_digit())
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
         {
             if ls {
                 lexer_table[base + COL_UOP_KIND_BASE] = MicroOpKind::Space.code();

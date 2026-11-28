@@ -12,6 +12,7 @@ use super::discourse::generate::{
 use super::discourse::{DiscourseScope, ScopeDisposition, SurfaceGenre};
 use super::oracle::ExpectedRoute;
 use super::reduction::generate::generate_reduction_twin_from_tapes;
+use super::reduction::word_shells::generate_word_shell_twin_from_tapes;
 use super::reduction::{OpenReasoningKind, ReductionAlgebra, ShotRegime, SurfaceSkin};
 use super::tape::{CategoryDomainKind, ChoiceTape, LatentRootId};
 use super::world::{
@@ -124,7 +125,13 @@ impl TwinPair {
                 generate_discourse_twin_from_tapes(lt, Some(&self.right_tape.forced_overrides))
             }
             CategoryDomainKind::Reduction => {
-                generate_reduction_twin_from_tapes(lt, Some(&self.right_tape.forced_overrides))
+                if self.left_tape.forced_overrides.contains_key("word_twin/recipe") {
+                    generate_word_shell_twin_from_tapes(lt, Some(&self.right_tape.forced_overrides))
+                        .expect("valid Luna WordShellTwinPair tape replay")
+                        .to_category_twin_pair()
+                } else {
+                    generate_reduction_twin_from_tapes(lt, Some(&self.right_tape.forced_overrides))
+                }
             }
         };
         if self.action_assignment_reversed {

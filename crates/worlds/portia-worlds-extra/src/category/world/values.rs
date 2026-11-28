@@ -7,10 +7,62 @@ use serde::{Deserialize, Serialize};
 use super::{CardinalDir, EntityAtom, EntityId, NumberNotation, QuantityUnit};
 use crate::category::discourse::TopicDomainTag;
 
+mod serde_i128_flex {
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(val: &i128, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Ok(v64) = i64::try_from(*val) {
+            serializer.serialize_i64(v64)
+        } else if let Ok(u64_v) = u64::try_from(*val) {
+            serializer.serialize_u64(u64_v)
+        } else {
+            serializer.serialize_str(&val.to_string())
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i128, D::Error> {
+        struct FlexI128Visitor;
+
+        impl Visitor<'_> for FlexI128Visitor {
+            type Value = i128;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an integer or decimal integer string fitting in i128")
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(i128::from(v))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(i128::from(v))
+            }
+
+            fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+                i128::try_from(v).map_err(|_| E::custom(format!("u128 {v} overflows i128")))
+            }
+
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                s.trim().parse::<i128>().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(FlexI128Visitor)
+    }
+}
+
 /// Reduced exact rational (`den > 0`, `gcd(|num|, den) == 1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RationalValue {
+    #[serde(with = "serde_i128_flex")]
     pub num: i128,
+    #[serde(with = "serde_i128_flex")]
     pub den: i128,
 }
 

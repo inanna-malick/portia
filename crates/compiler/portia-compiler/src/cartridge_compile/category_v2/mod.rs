@@ -11,9 +11,12 @@ mod native_replace;
 mod slot_fit;
 mod spec;
 
-pub use crate::phase_mmu::dc_slots::{compile_bf16_zero_slot, compile_strict_dc_slot};
+pub use crate::phase_mmu::dc_slots::{
+    compile_bf16_zero_slot, compile_bf16_zero_slot_with_options, compile_strict_dc_slot,
+    Bf16ZeroSlotOptions,
+};
 pub use controls::{ablate_manifest_slot, compile_label_permuted_control};
-pub use slot_fit::condition_readout_with_sibling_cov;
+pub use slot_fit::{condition_readout_with_sibling_cov, whiten_readout_against_norm_weight};
 pub use spec::{
     is_category_v2_compile_input, CategoryCompileBundleOutput, CategoryNativeMlpBlockSpec,
     CategorySlotObligationSpec, CategoryV2CompileInputSpec,

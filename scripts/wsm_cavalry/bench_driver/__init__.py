@@ -51,6 +51,7 @@ from .jobs import (
     BenchmarkJobSpec,
     CustodyFirewallViolationError,
     FORBIDDEN_RAW_TEXT_KEYS,
+    OPTIONAL_AGGREGATE_REPORT_KEYS,
     WSM_ARMS,
     WSM_MODEL_HOSTS,
     WSM_SUITES,

@@ -48,6 +48,10 @@ pub struct CustodyAggregateReport {
     pub elapsed_gpu_seconds: f64,
     #[serde(default)]
     pub unattested_external_import: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_sha256: Option<String>,
 }
 
 fn is_valid_lowercase_sha256_hex(s: &str) -> bool {
@@ -606,6 +610,8 @@ pub fn reduce_paired_custody_aggregates(
         paired_comparisons,
         elapsed_gpu_seconds,
         unattested_external_import: false,
+        dataset_sha256: None,
+        transcript_sha256: None,
     })
 }
 

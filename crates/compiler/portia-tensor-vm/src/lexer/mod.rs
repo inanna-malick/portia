@@ -155,12 +155,13 @@ pub struct DigitEmitTables {
     pub full3: Vec<i32>,
     /// `[1000, 5]`: trailing-zero-stripped fractional tail (`"750" -> "75"`, `"075" -> "075"`, `"000" -> ""`).
     pub frac_tail: Vec<i32>,
-    /// `[18, 5]` fixed symbolic & sign/dot rows:
+    /// `[20, 5]` fixed symbolic & sign/dot rows:
     /// `0`: `"-"`, `1`: `" -"`, `2`: `"."`,
     /// `3`: `"True"`, `4`: `" True"`, `5`: `"False"`, `6`: `" False"`,
     /// `7`: `")"`, `8`: `" )"`, `9`: `"]"`, `10`: `" ]"`, `11`: `"}"`, `12`: `" }"`,
     /// `13`: `"valid"`, `14`: `" valid"`, `15`: `"invalid"`, `16`: `" invalid"`,
-    /// `17`: `", "` (comma+space separator for `SequenceSort`).
+    /// `17`: `", "` (comma+space separator for `SequenceSort`),
+    /// `18`: `">"`, `19`: `" >"`.
     pub symbols: Vec<i32>,
 }
 
@@ -182,7 +183,9 @@ pub const SYM_VALID_SPACE: usize = 14;
 pub const SYM_INVALID_NOSPACE: usize = 15;
 pub const SYM_INVALID_SPACE: usize = 16;
 pub const SYM_COMMA_SPACE: usize = 17;
-pub const NUM_SYMBOL_EMIT_ROWS: usize = 18;
+pub const SYM_RANGLE_NOSPACE: usize = 18;
+pub const SYM_RANGLE_SPACE: usize = 19;
+pub const NUM_SYMBOL_EMIT_ROWS: usize = 20;
 
 /// Compiled lexer lookup tables ready for `.safetensors` serialization and VM execution.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -75,7 +75,8 @@ fn eval_dyck_reference(s: &str) -> (bool, Option<String>) {
             '(' => st.push(')'),
             '[' => st.push(']'),
             '{' => st.push('}'),
-            ')' | ']' | '}' => {
+            '<' => st.push('>'),
+            ')' | ']' | '}' | '>' => {
                 if st.pop() != Some(ch) {
                     return (false, None);
                 }
@@ -126,8 +127,8 @@ proptest! {
 
     #[test]
     fn prop_dyck_closing_and_validity_across_3_tokenizers(
-        ops in prop::collection::vec(0u8..6u8, 1..=14),
-        corrupt_close in prop::option::of(0u8..3u8),
+        ops in prop::collection::vec(0u8..8u8, 1..=14),
+        corrupt_close in prop::option::of(0u8..4u8),
     ) {
         let mut stack: Vec<char> = Vec::new();
         let mut s = String::new();
@@ -136,7 +137,8 @@ proptest! {
                 0 if stack.len() < 14 => { stack.push(')'); s.push('('); }
                 1 if stack.len() < 14 => { stack.push(']'); s.push('['); }
                 2 if stack.len() < 14 => { stack.push('}'); s.push('{'); }
-                3..=5 => {
+                3 if stack.len() < 14 => { stack.push('>'); s.push('<'); }
+                4..=7 => {
                     if let Some(c) = stack.pop() {
                         s.push(c);
                     } else {
@@ -148,7 +150,7 @@ proptest! {
             }
         }
         if let Some(bad) = corrupt_close {
-            let ch = [')', ']', '}'][bad as usize];
+            let ch = [')', ']', '}', '>'][bad as usize];
             s.push(ch);
         }
         let (is_balanced, closing_opt) = eval_dyck_reference(&s);
@@ -162,6 +164,22 @@ proptest! {
                 Some(cl) if !cl.is_empty() => {
                     prop_assert_eq!(spans.len(), 1, "t={} q={:?}", tname, query);
                     prop_assert_eq!(bundle.lexer.decode_tokens(&spans[0]), format!(" {cl}"));
+                }
+                _ => {
+                    prop_assert!(spans.is_empty(), "t={} q={:?} unexpected {:?}", tname, query, spans);
+                }
+            }
+        }
+
+        // 1b. CompleteClosingSpaced mode (BBH `dyck_languages`: `" > ] )"`):
+        for (tname, bundle) in cached_dyck_spaced_bundles() {
+            let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
+            let (_, spans) = vm.run_lane0_autoregressive_chunks(&[&query]).expect("dyck spaced");
+            match &closing_opt {
+                Some(cl) if !cl.is_empty() => {
+                    let spaced_cl = cl.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+                    prop_assert_eq!(spans.len(), 1, "t={} q={:?}", tname, query);
+                    prop_assert_eq!(bundle.lexer.decode_tokens(&spans[0]), format!(" {spaced_cl}"));
                 }
                 _ => {
                     prop_assert!(spans.is_empty(), "t={} q={:?} unexpected {:?}", tname, query, spans);

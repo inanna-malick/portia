@@ -14,6 +14,10 @@ fn build_obligation_solver_options(
     let min_positive_gate_margin = ob
         .min_positive_gate_margin
         .or(spec.min_positive_gate_margin);
+    let universal_positive_w_up_carrier = ob
+        .universal_positive_w_up_carrier
+        .or(spec.universal_positive_w_up_carrier)
+        .unwrap_or(false);
     let use_midpoint_deflation = ob
         .pair_midpoint_gate_deflation
         .or(spec.pair_midpoint_gate_deflation)
@@ -23,6 +27,7 @@ fn build_obligation_solver_options(
         return Ok(CategorySlotSolverOptions {
             unnormalized_residual_norm,
             min_positive_gate_margin,
+            universal_positive_w_up_carrier,
             q_protected_gate: None,
             gate_nuisance_cov_rows: Vec::new(),
             gate_gamma_nuisance: 0.0,
@@ -163,6 +168,7 @@ fn build_obligation_solver_options(
     Ok(CategorySlotSolverOptions {
         unnormalized_residual_norm,
         min_positive_gate_margin,
+        universal_positive_w_up_carrier,
         q_protected_gate,
         gate_nuisance_cov_rows,
         gate_gamma_nuisance,
@@ -289,6 +295,16 @@ pub(in super::super) fn compile_obligation_records(
         } else {
             geom.top_bg.clone()
         };
+        let protect_stock = ob
+            .protect_stock_pass_stems
+            .unwrap_or(spec.protect_stock_pass_stems);
+        let stock_off_r = if !ob.stock_pass_off_activations.is_empty() {
+            ob.stock_pass_off_activations.clone()
+        } else if protect_stock || !geom.top_stock_pass_off.is_empty() {
+            geom.top_stock_pass_off.clone()
+        } else {
+            Vec::new()
+        };
         let mut off_r = Vec::new();
         let mut extra_off_r = Vec::new();
         if spec.pos0_is_off_state {
@@ -301,7 +317,9 @@ pub(in super::super) fn compile_obligation_records(
         } else if !geom.top_neg.is_empty() {
             off_r.extend(geom.top_neg.iter().cloned());
         }
+        off_r.extend(stock_off_r.iter().cloned());
         off_r.extend(bg_r.iter().cloned());
+        extra_off_r.extend(stock_off_r);
         extra_off_r.extend(bg_r);
         if spec.pos0_is_off_state {
             extra_off_r.extend(p0_r.iter().cloned());
@@ -338,9 +356,13 @@ pub(in super::super) fn compile_obligation_records(
                 unscaled.len()
             );
         }
-        let scaled: Vec<f64> = match geom.norm_scale.as_ref() {
-            Some(sc) => unscaled.iter().zip(sc).map(|(u, s)| u * s).collect(),
-            None => unscaled,
+        let whiten_lam = ob
+            .norm_gram_whiten_lambda
+            .or(spec.norm_gram_whiten_lambda);
+        let scaled: Vec<f64> = match (geom.norm_scale.as_ref(), whiten_lam) {
+            (Some(sc), Some(lam)) => whiten_readout_against_norm_weight(&unscaled, sc, lam)?,
+            (Some(sc), None) => unscaled.iter().zip(sc).map(|(u, s)| u * s).collect(),
+            (None, _) => unscaled,
         };
         let raw_dir =
             normalize_unit_vec(&scaled).ok_or_else(|| V2CompilerError::DegenerateProjectedTarget {

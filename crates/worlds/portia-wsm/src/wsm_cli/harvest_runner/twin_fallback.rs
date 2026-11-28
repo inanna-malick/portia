@@ -12,25 +12,23 @@ impl HarvestCapture<'_> {
             inspect_layer,
             seed,
             lanes,
+            world_source,
             exact_bf16_zero,
             local_bpe,
             sidecar_dir,
+            ..
         } = *self;
         let renderer = PrimaryCategoryRenderer;
         let lk = LayerIndex::new(inspect_layer);
         let pre_key = format!("pre_divergence.{inspect_layer}");
         let pe_key = format!("prompt_end.{inspect_layer}");
-        let mut capture_side_pe = |side_world: &CategoryWorldSpec,
-                                   mut side_tape: ChoiceTape,
+        let mut capture_side_pe = |side_prompt_text: &str,
                                    side_id: &str,
                                    sc_tag: &str,
                                    call_seed: u64|
          -> Result<Option<Vec<f64>>> {
-            let side_rendered = renderer
-                .render_fit_or_dev_world(side_world, &mut side_tape)
-                .with_context(|| format!("rendering twin fallback world {side_id}"))?;
             let side_formatted =
-                format_qwen3_wsm_prompt_with_family(model, family, &side_rendered.user_prompt, "");
+                format_qwen3_wsm_prompt_with_family(model, family, side_prompt_text, "");
             let cpu_ids = local_bpe
                 .and_then(|enc| enc.encode_plain(&side_formatted).ok())
                 .map(portia_core::exo::PlainBpeTokens::into_vec)
@@ -144,50 +142,54 @@ impl HarvestCapture<'_> {
         for (root_idx, pair, pick_right, target_pe_opt) in
             std::mem::take(&mut rows.twin_fallback_candidates)
         {
-            if !pair.supports_label_permutation() {
+            if world_source == WsmWorldSource::Category && !pair.supports_label_permutation() {
                 continue;
             }
+            let rendered_pair = if world_source == WsmWorldSource::LunaWordShells {
+                let lt = pair.left_tape.reset_for_replay();
+                generate_word_shell_twin_from_tapes(lt, Some(&pair.right_tape.forced_overrides))
+                    .with_context(|| format!("replaying Luna twin fallback {}", pair.pair_id))?
+                    .rendered_prompts()
+            } else {
+                let mut lt = pair.left_tape.reset_for_replay();
+                let mut rt = pair.right_tape.reset_for_replay();
+                renderer.render_twin(&pair, &mut lt, &mut rt)
+            };
             let target_pe = match target_pe_opt {
                 Some(pe) => Some(pe),
                 None => {
-                    let (tw, tt, tid) = if pick_right {
+                    let (t_prompt, tid) = if pick_right {
                         (
-                            &pair.right,
-                            pair.right_tape.reset_for_replay(),
+                            rendered_pair.right.user_prompt.as_str(),
                             format!("{}:right", pair.pair_id),
                         )
                     } else {
                         (
-                            &pair.left,
-                            pair.left_tape.reset_for_replay(),
+                            rendered_pair.left.user_prompt.as_str(),
                             format!("{}:left", pair.pair_id),
                         )
                     };
                     capture_side_pe(
-                        tw,
-                        tt,
+                        t_prompt,
                         &tid,
                         &format!("twin_target_{root_idx:04}"),
                         seed.wrapping_add(10_000 + root_idx as u64),
                     )?
                 }
             };
-            let (look_world, look_tape, look_id) = if pick_right {
+            let (look_prompt, look_id) = if pick_right {
                 (
-                    &pair.left,
-                    pair.left_tape.reset_for_replay(),
+                    rendered_pair.left.user_prompt.as_str(),
                     format!("{}:left", pair.pair_id),
                 )
             } else {
                 (
-                    &pair.right,
-                    pair.right_tape.reset_for_replay(),
+                    rendered_pair.right.user_prompt.as_str(),
                     format!("{}:right", pair.pair_id),
                 )
             };
             let lookalike_pe = capture_side_pe(
-                look_world,
-                look_tape,
+                look_prompt,
                 &look_id,
                 &format!("twin_lookalike_{root_idx:04}"),
                 seed.wrapping_add(20_000 + root_idx as u64),

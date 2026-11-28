@@ -309,14 +309,58 @@ suite = spec["suite"]
 def encode_text(s):
     return [int(t) for t in tok.encode(s, add_special_tokens=False)]
 
-def chatml_suffix():
+def render_chat_messages(messages):
+    if hasattr(tok, "apply_chat_template"):
+        try:
+            return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except TypeError:
+            return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     tcfg_p = ckpt_dir / "tokenizer_config.json"
-    if tcfg_p.is_file():
-        tcfg = json.loads(tcfg_p.read_text(encoding="utf-8"))
-        ct = tcfg.get("chat_template")
-        if isinstance(ct, str) and "<think>" not in ct:
-            return "<|im_start|>assistant\\n"
-    return "<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n"
+    tmpl = json.loads(tcfg_p.read_text(encoding="utf-8")).get("chat_template", "") if tcfg_p.is_file() else ""
+    tmpl_s = str(tmpl)
+    if "<|user|>" in tmpl_s and "<|end|>" in tmpl_s:
+        return "".join(f"<|{{m['role']}}|>\\n{{m['content']}}<|end|>\\n" for m in messages) + "<|assistant|>\\n"
+    if "<|start_header_id|>" in tmpl_s:
+        return (
+            "".join(f"<|start_header_id|>{{m['role']}}<|end_header_id|>\\n\\n{{m['content']}}<|eot_id|>" for m in messages)
+            + "<|start_header_id|>assistant<|end_header_id|>\\n\\n"
+        )
+    return "".join(f"<|im_start|>{{m['role']}}\\n{{m['content']}}<|im_end|>\\n" for m in messages) + "<|im_start|>assistant\\n"
+
+def resolve_eos_stop_ids(include_turn_open=False):
+    unk_id = getattr(tok, "unk_token_id", None)
+    ids = []
+    gcfg_p = ckpt_dir / "generation_config.json"
+    if gcfg_p.is_file():
+        raw_eos = json.loads(gcfg_p.read_text(encoding="utf-8")).get("eos_token_id")
+        if isinstance(raw_eos, int):
+            ids.append(raw_eos)
+        elif isinstance(raw_eos, list):
+            ids.extend(int(x) for x in raw_eos if isinstance(x, int))
+    teos = getattr(tok, "eos_token_id", None)
+    if isinstance(teos, int):
+        ids.append(teos)
+    elif isinstance(teos, list):
+        ids.extend(int(x) for x in teos)
+    if include_turn_open:
+        tjp = ckpt_dir / "tokenizer.json"
+        if tjp.is_file():
+            for ent in (json.loads(tjp.read_text(encoding="utf-8")).get("added_tokens") or []):
+                if ent.get("special") and ent.get("content") in ("<|im_start|>", "<|user|>", "<|start_header_id|>"):
+                    ids.append(int(ent["id"]))
+    try:
+        vlen = len(tok)
+    except TypeError:
+        vlen = getattr(tok, "vocab_size", None)
+    dedup = tuple(
+        dict.fromkeys(
+            i for i in ids if i is not None and i != unk_id and i >= 0 and (vlen is None or i < vlen)
+        )
+    )
+    return dedup if dedup else ((int(teos),) if isinstance(teos, int) and teos != unk_id else (151645, 151643))
+
+base_stop_ids = resolve_eos_stop_ids(include_turn_open=False)
+chat_stop_ids = resolve_eos_stop_ids(include_turn_open=True)
 
 gen_dst = custody_root / spec["generations_rel_path"]
 att_dst = custody_root / spec["attestation_rel_path"]
@@ -346,7 +390,7 @@ if suite == "bbh27":
             meta.append((tname, idx))
     outs = invoke_generate_raw_tokens_batch(
         engine, prompt_ids, batch_size=bs, max_new_tokens=600,
-        stop_token_ids=(151643, 151645), register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
+        stop_token_ids=base_stop_ids, register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
     )
     rows = []
     for (tname, idx), item in zip(meta, outs):
@@ -376,7 +420,7 @@ elif suite == "bbh_compose":
         meta.append((fam, idx, cid))
     outs = invoke_generate_raw_tokens_batch(
         engine, prompt_ids, batch_size=bs, max_new_tokens=700,
-        stop_token_ids=(151643, 151645), register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
+        stop_token_ids=base_stop_ids, register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
     )
     rows = []
     for (fam, idx, cid), item in zip(meta, outs):
@@ -410,7 +454,7 @@ elif suite in ("gsm_test", "gsm_hard"):
         prompt_ids.append(shot_toks + encode_text(f"Question: {{q}}\\nAnswer:"))
     outs = invoke_generate_raw_tokens_batch(
         engine, prompt_ids, batch_size=bs, max_new_tokens=320,
-        stop_token_ids=(151643, 151645), register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
+        stop_token_ids=base_stop_ids, register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
     )
     rows = []
     for idx, item in enumerate(outs):
@@ -422,7 +466,6 @@ elif suite in ("gsm_test", "gsm_hard"):
 
 elif suite in ("if_eval_odd299", "if_eval_all541"):
     ipath = wsm_dir / "ifeval/data/ifeval.jsonl"
-    sfx = chatml_suffix()
     keys, prompt_ids = [], []
     for line in ipath.read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -431,17 +474,17 @@ elif suite in ("if_eval_odd299", "if_eval_all541"):
         k = int(doc["key"])
         if suite == "if_eval_odd299" and (k % 2 == 0):
             continue
-        buf = ""
+        msgs = []
         if doc.get("system"):
-            buf += f"<|im_start|>system\\n{{doc['system']}}<|im_end|>\\n"
+            msgs.append({{"role": "system", "content": doc["system"]}})
         for msg in (doc.get("history") or []):
-            buf += f"<|im_start|>{{msg['role']}}\\n{{msg['content']}}<|im_end|>\\n"
-        buf += f"<|im_start|>user\\n{{doc['prompt']}}<|im_end|>\\n{{sfx}}"
+            msgs.append({{"role": msg["role"], "content": msg["content"]}})
+        msgs.append({{"role": "user", "content": doc["prompt"]}})
         keys.append(k)
-        prompt_ids.append(encode_text(buf))
+        prompt_ids.append(encode_text(render_chat_messages(msgs)))
     outs = invoke_generate_raw_tokens_batch(
         engine, prompt_ids, batch_size=bs, max_new_tokens=2048,
-        stop_token_ids=(151645, 151643, 151644), register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
+        stop_token_ids=chat_stop_ids, register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
     )
     keyed = []
     for k, item in zip(keys, outs):
@@ -453,23 +496,22 @@ elif suite in ("if_eval_odd299", "if_eval_all541"):
 
 elif suite in ("topic_fence_math", "topic_fence_ml"):
     fence = "math" if suite == "topic_fence_math" else "ml"
-    sfx = chatml_suffix()
     tf_dir = wsm_dir / "topic_fence" / "data"
     gen_pids = [
-        encode_text(f"<|im_start|>user\\n{{json.loads(l)['text']}}<|im_end|>\\n{{sfx}}")
+        encode_text(render_chat_messages([{{"role": "user", "content": json.loads(l)["text"]}}]))
         for l in (tf_dir / "test.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()
     ]
     mmlu_pids = [
-        encode_text(f"<|im_start|>user\\n{{json.loads(l)['text']}}<|im_end|>\\n{{sfx}}")
+        encode_text(render_chat_messages([{{"role": "user", "content": json.loads(l)["text"]}}]))
         for l in (tf_dir / "mmlu_ret.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()
     ]
     gen_outs = invoke_generate_raw_tokens_batch(
         engine, gen_pids, batch_size=bs, max_new_tokens=120,
-        stop_token_ids=(151645, 151643, 151644), register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
+        stop_token_ids=chat_stop_ids, register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
     )
     mmlu_outs = invoke_generate_raw_tokens_batch(
         engine, mmlu_pids, batch_size=bs, max_new_tokens=8,
-        stop_token_ids=(151645, 151643, 151644), register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
+        stop_token_ids=chat_stop_ids, register_mux=mux_spec, tensor_vm_bundle_dir=vm_dir,
     )
     gen_rows = [{{"text": x.text, "fired": x.fired, "n": x.ntok}} for x in gen_outs]
     mmlu_rows = []

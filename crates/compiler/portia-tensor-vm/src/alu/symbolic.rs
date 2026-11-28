@@ -10,8 +10,9 @@ use crate::lexer::{
     DigitEmitTables, MicroOp, MicroOpKind, BOOL_KW_STATE_AND, BOOL_KW_STATE_FALSE,
     BOOL_KW_STATE_NOT, BOOL_KW_STATE_OR, BOOL_KW_STATE_START, BOOL_KW_STATE_TRUE, EMIT_ROW_WIDTH,
     SYM_COMMA_SPACE, SYM_FALSE_NOSPACE, SYM_FALSE_SPACE, SYM_INVALID_NOSPACE, SYM_INVALID_SPACE,
-    SYM_RBRACE_NOSPACE, SYM_RBRACE_SPACE, SYM_RBRACK_NOSPACE, SYM_RBRACK_SPACE, SYM_RPAREN_NOSPACE,
-    SYM_RPAREN_SPACE, SYM_TRUE_NOSPACE, SYM_TRUE_SPACE, SYM_VALID_NOSPACE, SYM_VALID_SPACE,
+    SYM_RANGLE_NOSPACE, SYM_RANGLE_SPACE, SYM_RBRACE_NOSPACE, SYM_RBRACE_SPACE, SYM_RBRACK_NOSPACE,
+    SYM_RBRACK_SPACE, SYM_RPAREN_NOSPACE, SYM_RPAREN_SPACE, SYM_TRUE_NOSPACE, SYM_TRUE_SPACE,
+    SYM_VALID_NOSPACE, SYM_VALID_SPACE,
 };
 
 use crate::{DyckOutputKind, SortSeparator, TensorVmConfig, VmMode};
@@ -112,6 +113,17 @@ impl AluLaneState {
         if uop.kind == MicroOpKind::Nop {
             return;
         }
+        let uop = if (uop.kind == MicroOpKind::Space && uop.arg0 >= 2)
+            || (matches!(uop.kind, MicroOpKind::OpMul | MicroOpKind::OpDiv) && uop.arg0 == 2)
+        {
+            MicroOp {
+                kind: MicroOpKind::WordChunk,
+                arg0: 1,
+                arg1: 0,
+            }
+        } else {
+            uop
+        };
         if uop.kind == MicroOpKind::WordChunk {
             let cls = uop.arg0 as usize;
             self.bool_kw_state = bool_kw_trans[(self.bool_kw_state as usize) * num_bool_cls + cls];
@@ -218,6 +230,12 @@ impl AluLaneState {
         cfg: &TensorVmConfig,
         emit: &DigitEmitTables,
     ) {
+        if (uop.kind == MicroOpKind::Space && uop.arg0 >= 2)
+            || (matches!(uop.kind, MicroOpKind::OpMul | MicroOpKind::OpDiv) && uop.arg0 == 2)
+        {
+            self.reset_expr(VmMode::Dyck);
+            return;
+        }
         match uop.kind {
             MicroOpKind::Nop | MicroOpKind::Space => {}
             MicroOpKind::LParen => {
@@ -251,7 +269,8 @@ impl AluLaneState {
                 let mut q_len = 0usize;
                 let mut need_space = uop.arg0 == 0;
                 match cfg.dyck_output {
-                    DyckOutputKind::CompleteClosing => {
+                    DyckOutputKind::CompleteClosing | DyckOutputKind::CompleteClosingSpaced => {
+                        let spaced = cfg.dyck_output == DyckOutputKind::CompleteClosingSpaced;
                         if self.unary_flag == 0 && self.sp_val > 0 {
                             for idx in (0..self.sp_val as usize).rev() {
                                 let code = self.stack_ram[idx][0];
@@ -260,15 +279,17 @@ impl AluLaneState {
                                     (1, false) => SYM_RPAREN_NOSPACE,
                                     (2, true) => SYM_RBRACK_SPACE,
                                     (2, false) => SYM_RBRACK_NOSPACE,
-                                    (_, true) => SYM_RBRACE_SPACE,
-                                    (_, false) => SYM_RBRACE_NOSPACE,
+                                    (3, true) => SYM_RBRACE_SPACE,
+                                    (3, false) => SYM_RBRACE_NOSPACE,
+                                    (_, true) => SYM_RANGLE_SPACE,
+                                    (_, false) => SYM_RANGLE_NOSPACE,
                                 };
                                 append_emit_row(
                                     &mut q,
                                     &mut q_len,
                                     &emit.symbols[sym * EMIT_ROW_WIDTH..(sym + 1) * EMIT_ROW_WIDTH],
                                 );
-                                need_space = false;
+                                need_space = spaced;
                             }
                         }
                     }
@@ -366,6 +387,12 @@ impl AluLaneState {
         tables: &CompiledAluTables,
         emit: &DigitEmitTables,
     ) {
+        if (uop.kind == MicroOpKind::Space && uop.arg0 >= 2)
+            || (matches!(uop.kind, MicroOpKind::OpMul | MicroOpKind::OpDiv) && uop.arg0 == 2)
+        {
+            self.reset_expr(VmMode::SequenceSort);
+            return;
+        }
         match uop.kind {
             MicroOpKind::Nop => {}
             MicroOpKind::Space | MicroOpKind::Comma => {

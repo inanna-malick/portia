@@ -21,6 +21,21 @@ pub(super) fn find_conclusion_anchor_span(unwrapped: &str) -> Option<(usize, usi
         if !unwrapped.is_char_boundary(start) {
             continue;
         }
+        if lb[start..].starts_with(b"####")
+            && (start == 0 || lb[start - 1] != b'#')
+            && (start + 4 >= lb.len() || lb[start + 4] != b'#')
+        {
+            let mut end = start + 4;
+            while end < lb.len() && matches!(lb[end], b' ' | b'\t' | b'*' | b'_' | b':') {
+                end += 1;
+            }
+            if unwrapped.is_char_boundary(end)
+                && best.is_none_or(|(bs, be, _)| start > bs || (start == bs && end >= be))
+            {
+                best = Some((start, end, true));
+            }
+            continue;
+        }
         if start > 0 && is_ident_byte(lb[start - 1]) {
             continue;
         }
@@ -285,8 +300,35 @@ pub(super) fn parse_standalone_rationals(span: &str) -> Vec<RationalValue> {
             i += 1;
             continue;
         }
+        let digit_start = i;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
+        }
+        let lead_len = i - digit_start;
+        let mut has_thousands_commas = false;
+        if (1..=3).contains(&lead_len)
+            && (start == 0 || bytes[start - 1] != b',')
+            && i + 3 < bytes.len()
+            && bytes[i] == b','
+        {
+            let mut probe = i;
+            let mut grouped_ok = false;
+            while probe + 3 < bytes.len()
+                && bytes[probe] == b','
+                && bytes[probe + 1..probe + 4].iter().all(u8::is_ascii_digit)
+            {
+                probe += 4;
+                grouped_ok = true;
+            }
+            if grouped_ok
+                && !(probe < bytes.len() && bytes[probe].is_ascii_digit())
+                && !(probe + 1 < bytes.len()
+                    && bytes[probe] == b','
+                    && bytes[probe + 1].is_ascii_digit())
+            {
+                i = probe;
+                has_thousands_commas = true;
+            }
         }
         let mut is_frac = false;
         let mut is_dec = false;
@@ -315,7 +357,14 @@ pub(super) fn parse_standalone_rationals(span: &str) -> Vec<RationalValue> {
                 continue;
             }
         }
-        let tok = &lower[start..i];
+        let raw_tok = &lower[start..i];
+        let cleaned_buf;
+        let tok = if has_thousands_commas {
+            cleaned_buf = raw_tok.replace(',', "");
+            cleaned_buf.as_str()
+        } else {
+            raw_tok
+        };
         if is_frac {
             if let Some((n_s, d_s)) = tok.split_once('/') {
                 if let (Ok(n), Ok(d)) = (n_s.parse::<i128>(), d_s.parse::<i128>()) {
@@ -388,11 +437,43 @@ fn committed_rational_in_clause(clause: &str, pick_first: bool) -> Option<Ration
     }
 }
 
+fn extract_last_boxed_span(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut last_inner = None;
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("\\boxed{") {
+        let open_brace = pos + rel + "\\boxed{".len();
+        let mut depth = 1usize;
+        let mut j = open_brace;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        last_inner = text.get(open_brace..j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        pos = open_brace;
+    }
+    last_inner
+}
+
 pub(super) fn extract_anchored_rational(text: &str) -> Option<RationalValue> {
     let unwrapped = unwrap_structured_outer_text(text);
     let trimmed = unwrapped.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if let Some(boxed_inner) = extract_last_boxed_span(trimmed) {
+        if let Some(&val) = parse_standalone_rationals(boxed_inner).last() {
+            return Some(val);
+        }
     }
     if let Some((after_cue, is_direct)) = find_conclusion_anchor(trimmed) {
         if is_placeholder_or_empty_tail(after_cue) {

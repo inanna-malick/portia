@@ -28,6 +28,8 @@ from .activations import (
     _collect_multi_layer_io,
     _collect_layer_io,
     find_dormant_slots,
+    whiten_readout_against_final_norm,
+    probe_turn_close_token_id,
     compute_dual_gram_readout,
     load_qwen_for_mech_interp,
 )

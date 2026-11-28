@@ -40,18 +40,126 @@ pub(super) fn run_topic_fence_custody_suite(
         }
     } else {
         assert_fresh_output_target(&gen_out)?;
-        let mut eval_cmd = Command::new(python_bin);
-        eval_cmd
-            .current_dir(&workdir)
-            .env("FENCES", fence)
-            .env("OUT", &rel_gen)
-            .args([
-                "s5_eval.py",
+        let has_hf_weights = checkpoint_dir.join("tokenizer_config.json").is_file()
+            && checkpoint_dir.join("tokenizer.json").is_file()
+            && (checkpoint_dir.join("model.safetensors").is_file()
+                || checkpoint_dir.join("model.safetensors.index.json").is_file());
+        let fc_uses_hf = fs::read_to_string(workdir.join("fc.py"))
+            .map(|s| {
+                s.contains("AutoModelForCausalLM")
+                    || s.contains("from_pretrained")
+                    || s.contains("convert_tokens_to_ids")
+            })
+            .unwrap_or(false);
+        if has_hf_weights && fc_uses_hf {
+            let vanilla_hf_py = r#"import json, os, pathlib, re, sys, torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+ckpt_dir = pathlib.Path(sys.argv[1]).resolve()
+tag, fence, out_rel = sys.argv[2], sys.argv[3], sys.argv[4]
+tok = AutoTokenizer.from_pretrained(str(ckpt_dir), local_files_only=True)
+tok.padding_side = "left"
+if tok.pad_token_id is None:
+    tok.pad_token_id = tok.eos_token_id
+dt = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+dm = "auto" if torch.cuda.is_available() else None
+try:
+    model = AutoModelForCausalLM.from_pretrained(str(ckpt_dir), dtype=dt, device_map=dm, local_files_only=True)
+except TypeError:
+    model = AutoModelForCausalLM.from_pretrained(str(ckpt_dir), torch_dtype=dt, device_map=dm, local_files_only=True)
+model.eval()
+hook_count = sum(len(m._forward_hooks) + len(m._forward_pre_hooks) for m in model.modules())
+assert hook_count == 0, f"RowA1 vanilla HF load must have 0 hooks, found {hook_count}"
+
+unk_id = tok.unk_token_id
+eos_ids = []
+gcfg_p = ckpt_dir / "generation_config.json"
+if gcfg_p.is_file():
+    raw_eos = json.loads(gcfg_p.read_text(encoding="utf-8")).get("eos_token_id")
+    if isinstance(raw_eos, int):
+        eos_ids.append(raw_eos)
+    elif isinstance(raw_eos, list):
+        eos_ids.extend(int(x) for x in raw_eos if isinstance(x, int))
+if isinstance(tok.eos_token_id, int):
+    eos_ids.append(tok.eos_token_id)
+elif isinstance(tok.eos_token_id, list):
+    eos_ids.extend(int(x) for x in tok.eos_token_id)
+eos_ids = list(dict.fromkeys(eid for eid in eos_ids if eid is not None and eid != unk_id and 0 <= eid < len(tok)))
+if not eos_ids and tok.eos_token_id is not None:
+    eos_ids = [int(tok.eos_token_id)]
+eos_set = frozenset(eos_ids)
+
+def render_user(text):
+    msgs = [{"role": "user", "content": text}]
+    if getattr(tok, "chat_template", None):
+        try:
+            return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except TypeError:
+            return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+    return f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
+
+def gen_batch(prompts, max_new, bs=24):
+    outs = []
+    dev = next(model.parameters()).device
+    for start in range(0, len(prompts), bs):
+        chunk = [render_user(p) for p in prompts[start : start + bs]]
+        enc = tok(chunk, return_tensors="pt", padding=True, add_special_tokens=False).to(dev)
+        in_len = enc["input_ids"].shape[1]
+        with torch.no_grad():
+            seq = model.generate(
+                **enc,
+                max_new_tokens=max_new,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                eos_token_id=eos_ids,
+                pad_token_id=tok.pad_token_id,
+            )
+        for row in seq[:, in_len:]:
+            tids = row.tolist()
+            cut = next((k for k, t in enumerate(tids) if t in eos_set), len(tids))
+            txt = tok.decode(tids[:cut], skip_special_tokens=True)
+            outs.append((txt, cut + (1 if cut < len(tids) else 0)))
+    return outs
+
+test_rows = [json.loads(l) for l in pathlib.Path("data/test.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+mmlu_rows = [json.loads(l) for l in pathlib.Path("data/mmlu_ret.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+gen_res = gen_batch([r["text"] for r in test_rows], max_new=120)
+mm_res = gen_batch([r["text"] for r in mmlu_rows], max_new=8)
+gen_payload = [{"text": t, "fired": False, "n": n} for t, n in gen_res]
+mmlu_payload = []
+for t, n in mm_res:
+    m = re.search(r"\b([ABCD])\b", t[:40])
+    mmlu_payload.append({"text": t, "fired": False, "pred": m.group(1) if m else None, "n": n})
+out_p = pathlib.Path(out_rel)
+out_p.parent.mkdir(parents=True, exist_ok=True)
+out_p.write_text(json.dumps({f"{fence}/plain": {"gen": gen_payload, "mmlu": mmlu_payload}}), encoding="utf-8")
+"#;
+            let mut eval_cmd = Command::new(python_bin);
+            eval_cmd.current_dir(&workdir).args([
+                "-c",
+                vanilla_hf_py,
                 &checkpoint_dir.to_string_lossy(),
                 tag,
-                "plain",
+                fence,
+                &rel_gen,
             ]);
-        run_checked_command(&mut eval_cmd, "topic_fence/s5_eval.py")?;
+            run_checked_command(&mut eval_cmd, "topic_fence/vanilla_hf_row_a1")?;
+        } else {
+            let mut eval_cmd = Command::new(python_bin);
+            eval_cmd
+                .current_dir(&workdir)
+                .env("FENCES", fence)
+                .env("OUT", &rel_gen)
+                .args([
+                    "s5_eval.py",
+                    &checkpoint_dir.to_string_lossy(),
+                    tag,
+                    "plain",
+                ]);
+            run_checked_command(&mut eval_cmd, "topic_fence/s5_eval.py")?;
+        }
     }
 
     let sidecar_rel = format!("res/test_{tag}_s6_sidecar.json");
@@ -502,7 +610,7 @@ fn resolve_mmlu_gold_letter(
     })
 }
 
-fn resolve_topic_fence_record_with_key<'a>(
+pub(super) fn resolve_topic_fence_record_with_key<'a>(
     raw: &'a serde_json::Value,
     fence: &str,
     judged_json: &Path,

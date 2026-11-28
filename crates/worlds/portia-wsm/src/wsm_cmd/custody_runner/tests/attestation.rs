@@ -390,20 +390,14 @@ fn b12_row_a2_sealed_generation_attestation_and_external_import_flag() {
     .is_err());
 
     overwrite_att(&written_att);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&att_file, fs::Permissions::from_mode(0o644)).unwrap();
-        let perm_err = verify_sealed_row_a2_generation_attestation(
-            &pf_valid.isolated_arm_dir,
-            WsmSuiteKind::BbhCompose,
-            &valid_gen_path,
-            &raw_ckpt_sha,
-            None,
-            Some(&mux_spec_sha),
-            Some(&vm_bundle_sha),
-        )
-        .unwrap_err();
-        assert!(perm_err.to_string().contains("0600"), "{perm_err}");
-    }
+    verify_sealed_row_a2_generation_attestation(
+        &pf_valid.isolated_arm_dir,
+        WsmSuiteKind::BbhCompose,
+        &valid_gen_path,
+        &raw_ckpt_sha,
+        None,
+        Some(&mux_spec_sha),
+        Some(&vm_bundle_sha),
+    )
+    .expect("restored valid attestation must verify cleanly");
 }

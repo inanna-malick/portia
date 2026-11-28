@@ -62,6 +62,117 @@ pub(crate) fn compute_wsm_runner_scripts_sha256(wsm_repo_dir: &Path) -> Result<S
     Ok(hex::encode(hasher.finalize()))
 }
 
+fn collect_suite_dataset_files(wsm_repo_dir: &Path, suite: WsmSuiteKind) -> Result<Vec<(String, PathBuf)>> {
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    match suite {
+        WsmSuiteKind::GsmTest => {
+            for rel in ["data/gsm8k/test.jsonl", "gsm8k/data/test.jsonl"] {
+                let p = wsm_repo_dir.join(rel);
+                if p.is_file() {
+                    found.push((rel.to_string(), p));
+                    break;
+                }
+            }
+        }
+        WsmSuiteKind::GsmHard => {
+            for rel in ["data/gsmhard/test.jsonl", "data/gsm_hard/test.jsonl"] {
+                let p = wsm_repo_dir.join(rel);
+                if p.is_file() {
+                    found.push((rel.to_string(), p));
+                    break;
+                }
+            }
+        }
+        WsmSuiteKind::IfEvalOdd299 | WsmSuiteKind::IfEvalAll541 => {
+            let rel = "ifeval/data/ifeval.jsonl";
+            let p = wsm_repo_dir.join(rel);
+            if p.is_file() {
+                found.push((rel.to_string(), p));
+            }
+        }
+        WsmSuiteKind::TopicFenceMath | WsmSuiteKind::TopicFenceMl => {
+            for rel in ["topic_fence/data/test.jsonl", "topic_fence/data/mmlu_ret.jsonl"] {
+                let p = wsm_repo_dir.join(rel);
+                if p.is_file() {
+                    found.push((rel.to_string(), p));
+                }
+            }
+        }
+        WsmSuiteKind::BbhCompose => {
+            for rel in [
+                "bbh_generic/integrate/data/compose.jsonl",
+                "bbh_generic/data/compose.jsonl",
+                "data/bbh/compose.jsonl",
+            ] {
+                let p = wsm_repo_dir.join(rel);
+                if p.is_file() {
+                    found.push((rel.to_string(), p));
+                    break;
+                }
+            }
+        }
+        WsmSuiteKind::Bbh27 => {
+            for rel_dir in ["data/bbh/data", "bbh_generic/data/bbh", "data/bbh"] {
+                let dir = wsm_repo_dir.join(rel_dir);
+                if !dir.is_dir() {
+                    continue;
+                }
+                let mut json_files: Vec<(String, PathBuf)> = Vec::new();
+                for entry in fs::read_dir(&dir)
+                    .with_context(|| format!("failed scanning {}", dir.display()))?
+                {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if path.is_file() && path.extension().and_then(|x| x.to_str()) == Some("json") {
+                        let rel = path
+                            .strip_prefix(wsm_repo_dir)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        json_files.push((rel, path));
+                    }
+                }
+                if !json_files.is_empty() {
+                    json_files.sort_by(|a, b| a.0.cmp(&b.0));
+                    found = json_files;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Compute the SHA-256 digest of the canonical suite dataset file(s) under `wsm_repo_dir` (`0` item text retained).
+///
+/// Single-file suites (`gsm_test`, `gsm_hard`, `if_eval_*`, `bbh_compose`) emit the direct raw SHA-256 hex
+/// of the `.jsonl` file (matching `sha256sum`); multi-file suites (`topic_fence_*` with `mmlu_ret.jsonl`, `bbh27`)
+/// emit a deterministic sorted manifest SHA-256 (`portia-wsm-dataset-v1`).
+pub fn compute_suite_dataset_sha256(
+    wsm_repo_dir: &Path,
+    suite: WsmSuiteKind,
+) -> Result<Option<String>> {
+    let mut files = collect_suite_dataset_files(wsm_repo_dir, suite)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    if files.len() == 1 {
+        let (_, digest) = hash_file_stream_sha256(&files[0].1)?;
+        return Ok(Some(hex::encode(digest)));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    hasher.update(b"portia-wsm-dataset-v1\0");
+    for (rel, path) in &files {
+        let (byte_len, digest) = hash_file_stream_sha256(path)?;
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(byte_len.to_le_bytes());
+        hasher.update(digest);
+    }
+    Ok(Some(hex::encode(hasher.finalize())))
+}
+
 fn resolve_authorized_hf_blob_roots(canon_ckpt: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let Some(snapshots_dir) = canon_ckpt.parent() else {

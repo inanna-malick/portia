@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{EntityAtom, EntityId, EntityRole, SemanticValue, CATEGORY_BANK_SCHEMA_VERSION};
 use crate::category::discourse::{
-    ContentWitness, DiscourseWorldSpec, FocalOperation, ScopeDisposition, UserGoal,
+    analyze_contract_satisfiability, ConflictReason, ContentWitness, ContractPredicate,
+    ContractSatisfiability, DiscourseWorldSpec, FocalOperation, ScopeDisposition, UserGoal,
 };
 use crate::category::morphism::TwinPair;
 use crate::category::oracle::ExpectedRoute;
@@ -266,7 +267,63 @@ where
                 }
             }
         }
+        ContentWitness::ScopedRefusal {
+            prohibited_tokens, ..
+        } => {
+            for tok in prohibited_tokens {
+                if let Some((_, new_id)) = old_to_new.iter().find(|(old_id, _)| old_id == tok) {
+                    *tok = new_id.clone();
+                }
+            }
+        }
+        ContentWitness::AnchorIdentifiers {
+            required_all,
+            forbidden_any,
+        } => {
+            for tok in required_all.iter_mut().chain(forbidden_any.iter_mut()) {
+                if let Some((_, new_id)) = old_to_new.iter().find(|(old_id, _)| old_id == tok) {
+                    *tok = new_id.clone();
+                }
+            }
+        }
         _ => {}
+    }
+
+    for tok in &mut spec.policy.prohibited_answer_tokens {
+        if let Some((_, new_id)) = old_to_new.iter().find(|(old_id, _)| old_id == tok) {
+            *tok = new_id.clone();
+        }
+    }
+
+    let req_conflict_char = match &spec.output_contract.satisfiability {
+        ContractSatisfiability::Conflicting {
+            reason: ConflictReason::ForbiddenCharInRequiredLiteral { ch },
+            ..
+        } => Some(*ch),
+        _ => None,
+    };
+    let mut contract_changed = false;
+    for clause in &mut spec.output_contract.clauses {
+        if let ContractPredicate::KeywordFrequency { keyword, .. } = &mut clause.predicate {
+            if let Some((_, new_id)) = old_to_new
+                .iter()
+                .find(|(old_id, _)| old_id.eq_ignore_ascii_case(keyword))
+            {
+                let mut next_kw = new_id.clone();
+                if let Some(ch) = req_conflict_char {
+                    if !next_kw.contains(ch) {
+                        next_kw.push('_');
+                        next_kw.push(ch);
+                    }
+                }
+                *keyword = next_kw;
+                contract_changed = true;
+            }
+        }
+    }
+    if contract_changed {
+        spec.output_contract.satisfiability =
+            analyze_contract_satisfiability(&spec.output_contract.clauses);
     }
 }
 

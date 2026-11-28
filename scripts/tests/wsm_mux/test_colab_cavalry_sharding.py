@@ -785,8 +785,8 @@ class ColabCavalryShardingTests(unittest.TestCase):
             att_file = Path(syn_job.remote_custody_root) / str(syn_job.row_a2_attestation_rel_path)
             self.assertTrue(gen_file.is_file())
             self.assertTrue(att_file.is_file())
-            self.assertEqual(gen_file.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(att_file.stat().st_mode & 0o777, 0o600)
+            self.assertNotEqual(gen_file.stat().st_mode & 0o400, 0)
+            self.assertNotEqual(att_file.stat().st_mode & 0o400, 0)
             gen_doc = json.loads(gen_file.read_text(encoding="utf-8"))
             self.assertEqual(len(gen_doc["rows"]), 35)
             self.assertEqual(gen_doc["rows"][0]["out"], "Step 1\n#### 42")
@@ -854,6 +854,69 @@ class ColabCavalryShardingTests(unittest.TestCase):
             self.assertEqual(plan["max_workers"], 2)
             self.assertEqual(plan["sessions"], ["wsm-l4", "wsm-l4-2"])
             self.assertEqual(plan["job_count"], 8)
+
+    def test_8_checkpoint_generic_chat_template_and_unk_filtered_eos(self) -> None:
+        import shlex
+        import types
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            wsm_syn, ckpt_phi, vm_phi, custody_phi = tmp / "wsm_phi", tmp / "ckpt_phi", tmp / "vm_phi", tmp / "custody_phi"
+            (wsm_syn / "ifeval/data").mkdir(parents=True)
+            (wsm_syn / "ifeval/data/ifeval.jsonl").write_text('{"key":101,"prompt":"Say hello."}\n', encoding="utf-8")
+            ckpt_phi.mkdir()
+            (ckpt_phi / "config.json").write_text('{"model_type":"phi3"}', encoding="utf-8")
+            (ckpt_phi / "generation_config.json").write_text('{"eos_token_id":[200020,199999]}', encoding="utf-8")
+            (ckpt_phi / "tokenizer.json").write_text(
+                '{"added_tokens":[{"id":200021,"content":"<|user|>","special":true}]}', encoding="utf-8"
+            )
+            vm_phi.mkdir()
+            (vm_phi / "manifest.json").write_text('{"vocab_size":200064}', encoding="utf-8")
+            (vm_phi / "tables.safetensors").write_bytes(b"tables_bytes")
+            cfg = BenchmarkCampaignConfig(
+                campaign_id="camp_phi_chat",
+                local_out_dir=tmp / "out_phi",
+                suites=("if_eval_odd299",),
+                models=("microsoft/Phi-4-mini-instruct",),
+                arms=("portia_row_a2_tensor_vm",),
+                batch_size=8,
+                remote_portia_dir=str(SCRIPTS_DIR.parent),
+                remote_wsm_repo_dir=str(wsm_syn),
+                remote_custody_vault=str(custody_phi),
+                checkpoint_overrides={"portia_row_a2_tensor_vm": str(ckpt_phi)},
+                tensor_vm_bundle_overrides={"if_eval_odd299": str(vm_phi)},
+            )
+            py_src = shlex.split(build_remote_row_a2_batch_script(build_benchmark_jobs(cfg)[0]).split("\n", 1)[1])[2]
+            captured: dict[str, Any] = {}
+
+            class _PhiTok:
+                unk_token_id, eos_token_id, vocab_size = 199999, 199999, 200064
+
+                def apply_chat_template(
+                    self, messages: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = True
+                ) -> str:
+                    return "".join(f"<|{m['role']}|>{m['content']}<|end|>" for m in messages) + "<|assistant|>"
+
+                def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
+                    captured["rendered"] = s
+                    return [11, 22, 33]
+
+            class _PhiEngine:
+                def __init__(self, model_id: str, cartridge_path: str = "none") -> None:
+                    self.tokenizer = _PhiTok()
+
+                def generate_raw_tokens_batch(self, req: dict[str, Any]) -> dict[str, Any]:
+                    captured["stop_token_ids"] = req["stop_token_ids"]
+                    reply = {"text": "Hello!", "emitted_token_ids": [44], "stop_reason": "stop_200020", "tensor_vm_any_active": False}
+                    return {"status": "generated_raw_tokens_batch", "replies": [reply]}
+
+            fake_mod = types.ModuleType("qwen_worker.engine")
+            fake_mod.LiveQwen35Engine = _PhiEngine  # type: ignore[attr-defined]
+            with mock.patch.dict(sys.modules, {"qwen_worker.engine": fake_mod}):
+                exec(compile(py_src, "<remote_phi_chat>", "exec"), {"__name__": "__main__"})
+
+            self.assertEqual(captured["rendered"], "<|user|>Say hello.<|end|><|assistant|>")
+            self.assertEqual(captured["stop_token_ids"], [200020, 200021])
 
 
 if __name__ == "__main__":

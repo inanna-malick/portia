@@ -312,8 +312,11 @@ fn validate_safe_slug(label: &str, value: &str) -> Result<()> {
 }
 
 /// Verify checkpoint/bundle provenance, recursive submodule hook count (`== 0` for `RowA1`),
-/// non-resuming `0700` output isolation (`!out.exists()`, `!.partial.exists()`), and `topic_fence`
-/// plain-mode `res/` asset staging without touching any held-out `.json`/`.jsonl` test data!
+/// non-resuming output isolation (`!out.exists()`, `!.partial.exists()`), and `topic_fence`
+/// plain-mode `res/` asset staging without reading held-out item text into memory.
+///
+/// Accepts either a git repository (`resolve_wsm_git_head`) or a data-only WSM directory whose
+/// suite dataset file(s) resolve cleanly (`wsm_repo_git_head = "dataset-sha256:<hex>"`).
 pub fn preflight_untouched_wsm_runner(
     wsm_repo_dir: &Path,
     checkpoint_dir: &Path,
@@ -323,7 +326,14 @@ pub fn preflight_untouched_wsm_runner(
     suite: WsmSuiteKind,
     row_kind: WsmEvalRowKind,
 ) -> Result<CustodyPreflightReceipt> {
-    let wsm_repo_git_head = resolve_wsm_git_head(wsm_repo_dir)?;
+    let dataset_sha256 = compute_suite_dataset_sha256(wsm_repo_dir, suite)?;
+    let wsm_repo_git_head = match resolve_wsm_git_head(wsm_repo_dir) {
+        Ok(head) => head,
+        Err(git_err) => match &dataset_sha256 {
+            Some(dsha) => format!("dataset-sha256:{dsha}"),
+            None => return Err(git_err),
+        },
+    };
     let wsm_scripts_sha256 = compute_wsm_runner_scripts_sha256(wsm_repo_dir)?;
     let checkpoint_or_bundle_sha256 = compute_checkpoint_bundle_sha256(checkpoint_dir)?;
     let (recursive_hook_count, has_custom_logits_processor) =
@@ -375,6 +385,7 @@ pub fn preflight_untouched_wsm_runner(
 mod git_head;
 pub(crate) use git_head::resolve_wsm_git_head;
 mod fingerprint;
+pub use fingerprint::compute_suite_dataset_sha256;
 pub(crate) use fingerprint::compute_wsm_runner_scripts_sha256;
 use fingerprint::{
     compute_checkpoint_bundle_sha256, inspect_checkpoint_hooks,

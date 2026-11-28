@@ -277,7 +277,7 @@ fn score_gsm_completion_upstream_raw(out_txt: &str, gold_txt: &str) -> bool {
     )
 }
 
-fn resolve_wsm_gsm_task_jsonl(wsm_repo_dir: &Path, split: &str) -> Option<PathBuf> {
+pub(super) fn resolve_wsm_gsm_task_jsonl(wsm_repo_dir: &Path, split: &str) -> Option<PathBuf> {
     let candidates = if split == "test" {
         ["data/gsm8k/test.jsonl", "gsm8k/data/test.jsonl"]
     } else {

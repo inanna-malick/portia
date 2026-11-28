@@ -7,7 +7,7 @@ use super::bbh::{
 use super::gsm::load_wsm_gsm_task_gold_and_inputs;
 use super::ifeval::{
     extract_ifeval_odd_keys, format_qwen3_chatml_ifeval_doc_for_checkpoint,
-    resolve_chatml_assistant_generation_suffix,
+    format_single_turn_chat_for_checkpoint, resolve_checkpoint_chat_template_style,
 };
 use super::topic_fence::{
     extract_first_abcd_letter_40, load_optional_jsonl_meta, stage_topic_fence_runner_links,
@@ -254,6 +254,16 @@ pub(super) fn resolve_row_a2_stop_token_ids(
     }
 
     let special_map = read_checkpoint_special_added_tokens(checkpoint_dir);
+    let unk_token_id: Option<u32> = fs::read(checkpoint_dir.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|val| {
+            let unk_val = val.get("unk_token")?;
+            let unk_str = unk_val
+                .as_str()
+                .or_else(|| unk_val.get("content").and_then(serde_json::Value::as_str))?;
+            special_map.get(unk_str).copied()
+        });
     for key in ["<|im_end|>", "<|endoftext|>", "<|end|>", "<|eot_id|>"] {
         if let Some(&tid) = special_map.get(key) {
             push_bounded_stop_id(&mut stop_ids, tid, vocab_size);
@@ -312,6 +322,11 @@ pub(super) fn resolve_row_a2_stop_token_ids(
         }
     }
 
+    if let Some(unk_id) = unk_token_id {
+        if stop_ids.len() > 1 {
+            stop_ids.retain(|&id| id != unk_id);
+        }
+    }
     stop_ids
 }
 

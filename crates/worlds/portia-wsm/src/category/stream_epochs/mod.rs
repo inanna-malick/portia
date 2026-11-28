@@ -5,10 +5,11 @@ use crate::category::IndependentAuthorRenderer;
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::CartridgeBank;
 use portia_worlds_extra::category::{
-    generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind,
-    CategoryPartition, CategoryWorldSpec, ChoiceTape, DiscourseTwinRecipe, LatentRootId,
-    PrimaryCategoryRenderer, ReductionTwinRecipe, RenderedTwinPrompts, TwinOutcomeClass, TwinPair,
-    TwinPairVerdict, WorldRenderer,
+    generate_discourse_twin_pair, generate_reduction_twin_pair, generate_word_shell_twin_from_tapes,
+    generate_word_shell_twin_in_profile, CategoryDomainKind, CategoryPartition, CategoryWorldSpec,
+    ChoiceTape, DiscourseTwinRecipe, LatentRootId, PrimaryCategoryRenderer, ReductionTwinRecipe,
+    RenderedTwinPrompts, TwinOutcomeClass, TwinPair, TwinPairVerdict, WorldRenderer,
+    WordShellMagnitudeProfile, LUNA_WORD_SHELL_RENDERER_ID,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,6 +26,42 @@ const MAX_CACHED_STREAM_PAIRS: usize = 256;
 
 fn default_adaptive_dev_evidence_tier() -> String {
     EVIDENCE_TIER_ADAPTIVE_DEV_STREAM.to_owned()
+}
+
+/// Procedural world generator source for `wsm export-fit-bank`, `wsm harvest`, and `wsm stream`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsmWorldSource {
+    /// Default Category I (`Discourse`) & Category II (`Reduction`) twin generators.
+    #[default]
+    Category,
+    /// Embedded `300`-shell multilingual `Luna` word-problem bank (`CalibrationFit ⊥ InternalDev`).
+    LunaWordShells,
+}
+
+impl WsmWorldSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Category => "category",
+            Self::LunaWordShells => "luna-word-shells",
+        }
+    }
+
+    #[must_use]
+    pub fn from_cli_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "category" | "default" | "all" => Some(Self::Category),
+            "luna-word-shells" | "luna" | "word-shells" => Some(Self::LunaWordShells),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for WsmWorldSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Configuration for open-ended streaming evaluation with live cartridge hot-reload (`0` GPU model reload).
@@ -226,11 +263,27 @@ impl TwinPairStreamCache {
     }
 
     pub fn get_or_generate(&mut self, config: &EpochStreamConfig, pair_idx: usize) -> &TwinPair {
+        self.get_or_generate_with_source(
+            config,
+            WsmWorldSource::Category,
+            WordShellMagnitudeProfile::Mixed,
+            pair_idx,
+        )
+    }
+
+    pub fn get_or_generate_with_source(
+        &mut self,
+        config: &EpochStreamConfig,
+        world_source: WsmWorldSource,
+        magnitude_band: WordShellMagnitudeProfile,
+        pair_idx: usize,
+    ) -> &TwinPair {
         if !self.pairs.contains_key(&pair_idx) {
             if self.pairs.len() >= MAX_CACHED_STREAM_PAIRS {
                 let _ = self.pairs.pop_first();
             }
-            let pair = generate_stream_twin_pair(config, pair_idx);
+            let pair =
+                generate_stream_twin_pair_with_source(config, world_source, magnitude_band, pair_idx);
             self.generated_count += 1;
             self.pairs.insert(pair_idx, pair);
         }
@@ -261,6 +314,8 @@ impl TwinPairStreamCache {
 /// opening `stream_index.jsonl` strictly in non-truncating append mode.
 pub struct EpochStreamDriver {
     config: EpochStreamConfig,
+    world_source: WsmWorldSource,
+    magnitude_band: WordShellMagnitudeProfile,
     git_sha: Option<String>,
     stream_index_file: File,
     next_epoch_index: usize,
@@ -272,6 +327,28 @@ pub struct EpochStreamDriver {
 
 impl EpochStreamDriver {
     pub fn new(config: EpochStreamConfig) -> Result<Self> {
+        Self::new_with_source(
+            config,
+            WsmWorldSource::Category,
+            WordShellMagnitudeProfile::Mixed,
+        )
+    }
+
+    pub fn new_with_source(
+        config: EpochStreamConfig,
+        world_source: WsmWorldSource,
+        magnitude_band: WordShellMagnitudeProfile,
+    ) -> Result<Self> {
+        if world_source == WsmWorldSource::LunaWordShells {
+            ensure!(
+                config.partition != CategoryPartition::InternalFresh,
+                "--world-source luna-word-shells is forbidden on --partition fresh (InternalFresh is sealed; Luna word shells define CalibrationFit and InternalDev only)"
+            );
+            ensure!(
+                !config.use_independent_renderer,
+                "--world-source luna-word-shells cannot be combined with --independent-renderer"
+            );
+        }
         if config.partition == CategoryPartition::InternalFresh {
             ensure!(
                 config.use_independent_renderer,
@@ -285,7 +362,7 @@ impl EpochStreamDriver {
         let epochs_dir = config.run_dir.join("epochs");
         fs::create_dir_all(&epochs_dir)
             .with_context(|| format!("failed to create {}", epochs_dir.display()))?;
-        let resume = scan_existing_epochs(&epochs_dir, &config)?;
+        let resume = scan_existing_epochs(&epochs_dir, &config, world_source)?;
         if config.partition == CategoryPartition::InternalFresh {
             ensure!(
                 resume.next_epoch_index == 0,
@@ -307,6 +384,8 @@ impl EpochStreamDriver {
 
         Ok(Self {
             config,
+            world_source,
+            magnitude_band,
             git_sha,
             stream_index_file,
             next_epoch_index: resume.next_epoch_index,
@@ -338,6 +417,7 @@ impl EpochStreamDriver {
         let mut epoch_index = self.next_epoch_index;
         let mut active = open_epoch(
             &self.config,
+            self.world_source,
             executor,
             epoch_index,
             self.resume_parent_epoch_index,
@@ -346,8 +426,7 @@ impl EpochStreamDriver {
             self.git_sha.clone(),
         )?;
 
-        let use_indep = self.config.effective_use_independent_renderer();
-        let renderer_id = active_renderer_id(use_indep);
+        let renderer_id = active_renderer_id_for_source(&self.config, self.world_source);
         let evidence_tier = self.config.evidence_tier();
         let mut transitions = Vec::new();
 
@@ -373,6 +452,7 @@ impl EpochStreamDriver {
                         epoch_index += 1;
                         active = open_epoch(
                             &self.config,
+                            self.world_source,
                             executor,
                             epoch_index,
                             Some(prev_idx),
@@ -385,7 +465,12 @@ impl EpochStreamDriver {
             }
 
             let (pair_id, domain, held_constant_digest, rendered_for_failure) = {
-                let twin = self.pair_cache.get_or_generate(&self.config, pair_idx);
+                let twin = self.pair_cache.get_or_generate_with_source(
+                    &self.config,
+                    self.world_source,
+                    self.magnitude_band,
+                    pair_idx,
+                );
                 (
                     twin.pair_id.clone(),
                     twin.root_id.domain,
@@ -477,8 +562,11 @@ impl EpochStreamDriver {
                         verdict,
                     }
                 } else {
-                    let rendered =
-                        render_twin_with_active_renderer(&rendered_for_failure, use_indep);
+                    let rendered = render_twin_for_source(
+                        &rendered_for_failure,
+                        &self.config,
+                        self.world_source,
+                    );
                     let (left_toks, right_toks) = captured_tokens.unwrap_or_default();
                     let (
                         user_prompt,
@@ -566,8 +654,11 @@ impl EpochStreamDriver {
 }
 
 mod twins;
-pub use twins::{active_renderer_id, generate_stream_twin_pair};
-use twins::render_twin_with_active_renderer;
+pub use twins::{
+    active_renderer_id, active_renderer_id_for_source, generate_stream_twin_pair,
+    generate_stream_twin_pair_with_source,
+};
+use twins::render_twin_for_source;
 
 /// Stream lazy generated `TwinPair`s (`0, 1, 2, ...` up to optional `max_items`), polling
 /// `watch_cartridge` SHA-256 between items to roll cleanly into `epochs/epoch_NNNN_<sha8>/`
@@ -577,7 +668,24 @@ pub fn run_unbounded_category_epoch_stream<E: LiveTwinEpochExecutor>(
     config: &EpochStreamConfig,
     executor: &mut E,
 ) -> Result<Vec<EpochTransitionRecord>> {
-    let mut driver = EpochStreamDriver::new(config.clone())?;
+    run_unbounded_category_epoch_stream_with_source(
+        config,
+        WsmWorldSource::Category,
+        WordShellMagnitudeProfile::Mixed,
+        executor,
+    )
+}
+
+/// Stream lazy generated `TwinPair`s with explicit [`WsmWorldSource`] (`Category` or `LunaWordShells`)
+/// and [`WordShellMagnitudeProfile`] (`Standard`, `GsmHard`, `Mixed`).
+pub fn run_unbounded_category_epoch_stream_with_source<E: LiveTwinEpochExecutor>(
+    config: &EpochStreamConfig,
+    world_source: WsmWorldSource,
+    magnitude_band: WordShellMagnitudeProfile,
+    executor: &mut E,
+) -> Result<Vec<EpochTransitionRecord>> {
+    let mut driver =
+        EpochStreamDriver::new_with_source(config.clone(), world_source, magnitude_band)?;
     driver.run(executor)
 }
 

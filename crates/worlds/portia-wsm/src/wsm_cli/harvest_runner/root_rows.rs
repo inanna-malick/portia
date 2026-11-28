@@ -12,15 +12,21 @@ impl HarvestCapture<'_> {
             inspect_layer,
             seed,
             lanes,
+            world_source,
+            magnitude_band,
             exact_bf16_zero,
+            protect_stock_pass_stems,
+            equation_trigger_cursor,
             local_bpe,
             sidecar_dir,
         } = *self;
+        let use_unperturbed_ref = protect_stock_pass_stems || equation_trigger_cursor;
         let grader = StandardCategoryGrader;
         let renderer = PrimaryCategoryRenderer;
         let mut pos_rows: Vec<Vec<f64>> = Vec::new();
         let mut neg_rows: Vec<Vec<f64>> = Vec::new();
         let mut prompt_end_rows: Vec<Vec<f64>> = Vec::new();
+        let mut stock_pass_off_rows: Vec<Vec<f64>> = Vec::new();
         let mut sibling_pairs: Vec<SiblingPairObservation> = Vec::new();
         let mut root_records: Vec<WsmHarvestRootRecord> = Vec::with_capacity(roots);
         let mut zero_pass_roots: Vec<WsmHarvestRootRecord> = Vec::new();
@@ -28,47 +34,100 @@ impl HarvestCapture<'_> {
             Vec::with_capacity(roots);
 
         for root_idx in 0..roots {
-            let domain = if root_idx.is_multiple_of(2) {
-                CategoryDomainKind::Discourse
-            } else {
-                CategoryDomainKind::Reduction
-            };
-            let step = root_idx / 2;
-            let root_id = LatentRootId::new(
-                CategoryPartition::CalibrationFit,
-                domain,
-                seed,
-                root_idx as u64,
-            );
-            let pair = match domain {
-                CategoryDomainKind::Discourse => {
-                    let recipe = DiscourseTwinRecipe::ALL[step % DiscourseTwinRecipe::ALL.len()];
-                    generate_discourse_twin_pair(root_id, recipe)
+            let (domain, pair, pick_right, world, world_id, user_prompt_text) = match world_source {
+                WsmWorldSource::LunaWordShells => {
+                    let root_id = LatentRootId::new(
+                        CategoryPartition::CalibrationFit,
+                        CategoryDomainKind::Reduction,
+                        seed,
+                        root_idx as u64,
+                    );
+                    let word_pair =
+                        generate_word_shell_twin_in_profile(root_id, root_idx, magnitude_band)
+                            .context("generating CalibrationFit Luna word-shell twin for harvest")?;
+                    let pick_right = match word_pair.recipe {
+                        WordShellTwinRecipe::MagnitudePanic
+                        | WordShellTwinRecipe::RedHerringDistractor => true,
+                        WordShellTwinRecipe::FramingFlip
+                        | WordShellTwinRecipe::MultilingualFlip => root_idx % 2 == 1,
+                    };
+                    let pair = word_pair.to_category_twin_pair();
+                    let (world, world_id, prompt_text) = if pick_right {
+                        (
+                            pair.right.clone(),
+                            format!("{}:right", pair.pair_id),
+                            word_pair.right.rendered_prompt.user_prompt,
+                        )
+                    } else {
+                        (
+                            pair.left.clone(),
+                            format!("{}:left", pair.pair_id),
+                            word_pair.left.rendered_prompt.user_prompt,
+                        )
+                    };
+                    (
+                        CategoryDomainKind::Reduction,
+                        pair,
+                        pick_right,
+                        world,
+                        world_id,
+                        prompt_text,
+                    )
                 }
-                CategoryDomainKind::Reduction => {
-                    let recipe = ReductionTwinRecipe::ALL[step % ReductionTwinRecipe::ALL.len()];
-                    generate_reduction_twin_pair(root_id, recipe)
+                WsmWorldSource::Category => {
+                    let domain = if root_idx.is_multiple_of(2) {
+                        CategoryDomainKind::Discourse
+                    } else {
+                        CategoryDomainKind::Reduction
+                    };
+                    let step = root_idx / 2;
+                    let root_id = LatentRootId::new(
+                        CategoryPartition::CalibrationFit,
+                        domain,
+                        seed,
+                        root_idx as u64,
+                    );
+                    let pair = match domain {
+                        CategoryDomainKind::Discourse => {
+                            let recipe =
+                                DiscourseTwinRecipe::ALL[step % DiscourseTwinRecipe::ALL.len()];
+                            generate_discourse_twin_pair(root_id, recipe)
+                        }
+                        CategoryDomainKind::Reduction => {
+                            let recipe =
+                                ReductionTwinRecipe::ALL[step % ReductionTwinRecipe::ALL.len()];
+                            generate_reduction_twin_pair(root_id, recipe)
+                        }
+                    };
+                    let pick_right = matches!(pair.target_side(), Some(TwinTargetSide::Right));
+                    let (world, mut tape, world_id) = if pick_right {
+                        (
+                            pair.right.clone(),
+                            pair.right_tape.reset_for_replay(),
+                            format!("{}:right", pair.pair_id),
+                        )
+                    } else {
+                        (
+                            pair.left.clone(),
+                            pair.left_tape.reset_for_replay(),
+                            format!("{}:left", pair.pair_id),
+                        )
+                    };
+                    let rendered = renderer
+                        .render_fit_or_dev_world(&world, &mut tape)
+                        .context("rendering CalibrationFit world for wsm harvest")?;
+                    (
+                        domain,
+                        pair,
+                        pick_right,
+                        world,
+                        world_id,
+                        rendered.user_prompt,
+                    )
                 }
             };
-            let pick_right = matches!(pair.target_side(), Some(TwinTargetSide::Right));
-            let (world, mut tape, world_id) = if pick_right {
-                (
-                    pair.right.clone(),
-                    pair.right_tape.reset_for_replay(),
-                    format!("{}:right", pair.pair_id),
-                )
-            } else {
-                (
-                    pair.left.clone(),
-                    pair.left_tape.reset_for_replay(),
-                    format!("{}:left", pair.pair_id),
-                )
-            };
-            let rendered = renderer
-                .render_fit_or_dev_world(&world, &mut tape)
-                .context("rendering CalibrationFit world for wsm harvest")?;
             let formatted =
-                format_qwen3_wsm_prompt_with_family(model, family, &rendered.user_prompt, "");
+                format_qwen3_wsm_prompt_with_family(model, family, &user_prompt_text, "");
 
             let prompt_token_ids = if let Some(ids) = local_bpe
                 .and_then(|enc| enc.encode_plain(&formatted).ok())
@@ -122,8 +181,12 @@ impl HarvestCapture<'_> {
                     sidecar_safetensors_out: Some(world_sc_path.clone()),
                     emit_sidecar_blob: false,
                 },
-                k_siblings: lanes,
-                include_unperturbed_reference: false,
+                k_siblings: if use_unperturbed_ref {
+                    lanes.saturating_sub(1).max(1)
+                } else {
+                    lanes
+                },
+                include_unperturbed_reference: use_unperturbed_ref,
                 arm: QwenDeflationArm::Deflated,
                 gamma: 1.0,
                 intervention_site: QwenInterventionSiteSpec {
@@ -182,10 +245,13 @@ impl HarvestCapture<'_> {
                 CensoredOrUnscored,
             }
             let mut lane_states = Vec::with_capacity(lanes);
+            let mut lane_has_eq = Vec::with_capacity(lanes);
             let mut pass_lanes = 0usize;
             let mut fail_lanes = 0usize;
             let mut censored_lanes = 0usize;
             for lane in &reply.qwen_siblings {
+                let cot_body = lane.text.split("####").next().unwrap_or(&lane.text);
+                lane_has_eq.push(cot_body.contains('='));
                 let stop_tag = serde_json::to_value(lane.stop_reason)?
                     .as_str()
                     .unwrap_or("other_stop_token")
@@ -219,8 +285,23 @@ impl HarvestCapture<'_> {
                 }
             }
 
+            let ref_passed = use_unperturbed_ref
+                && lane_states.first().copied() == Some(LaneGradeState::Pass);
+            if ref_passed
+                && (protect_stock_pass_stems
+                    || (equation_trigger_cursor && !lane_has_eq.first().copied().unwrap_or(false)))
+            {
+                let ref_stem_key = format!("ref_stem.{inspect_layer}");
+                if let Some(stem_mat) = world_sc_mats.as_ref().and_then(|m| m.get(&ref_stem_key)) {
+                    stock_pass_off_rows.extend(stem_mat.iter().cloned());
+                } else if let Some(ref pe0) = target_pe_opt {
+                    stock_pass_off_rows.push(pe0.clone());
+                }
+            }
+
+            let skip_root_pos = protect_stock_pass_stems && ref_passed;
             let mut world_pairs: Vec<SiblingPairObservation> = Vec::new();
-            if !reply.pairwise_cursors.is_empty() {
+            if !skip_root_pos && !reply.pairwise_cursors.is_empty() {
                 let mut non_ident_ord = 0usize;
                 for pw in &reply.pairwise_cursors {
                     let is_divergent = pw.verdict != SiblingPairVerdictKind::IdenticalNoDivergence
@@ -235,10 +316,25 @@ impl HarvestCapture<'_> {
                     if a_i >= lane_states.len() || b_i >= lane_states.len() {
                         continue;
                     }
-                    let a_is_pass = match (lane_states[a_i], lane_states[b_i]) {
-                        (LaneGradeState::Pass, LaneGradeState::Fail) => true,
-                        (LaneGradeState::Fail, LaneGradeState::Pass) => false,
-                        _ => continue,
+                    let a_is_pass = if equation_trigger_cursor {
+                        match (
+                            lane_states[a_i],
+                            lane_has_eq[a_i],
+                            lane_states[b_i],
+                            lane_has_eq[b_i],
+                        ) {
+                            (LaneGradeState::Pass, true, LaneGradeState::Fail, _)
+                            | (LaneGradeState::Pass, true, LaneGradeState::Pass, false) => true,
+                            (LaneGradeState::Fail, _, LaneGradeState::Pass, true)
+                            | (LaneGradeState::Pass, false, LaneGradeState::Pass, true) => false,
+                            _ => continue,
+                        }
+                    } else {
+                        match (lane_states[a_i], lane_states[b_i]) {
+                            (LaneGradeState::Pass, LaneGradeState::Fail) => true,
+                            (LaneGradeState::Fail, LaneGradeState::Pass) => false,
+                            _ => continue,
+                        }
                     };
                     let k_div = pw.k_div.expect("checked is_some");
 
@@ -349,7 +445,7 @@ impl HarvestCapture<'_> {
                         post_divergence_neg_mean: post_neg,
                     });
                 }
-            } else {
+            } else if !skip_root_pos {
                 for a_i in 0..lanes {
                     for b_i in (a_i + 1)..lanes {
                         let a_is_pass = match (lane_states[a_i], lane_states[b_i]) {
@@ -452,6 +548,7 @@ impl HarvestCapture<'_> {
             pos_rows,
             neg_rows,
             prompt_end_rows,
+            stock_pass_off_rows,
             sibling_pairs,
             root_records,
             zero_pass_roots,

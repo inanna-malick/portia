@@ -16,8 +16,7 @@ use crate::ir::lowered_plan::SidecarRowMatrices;
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use crate::phase_mmu::dc_slots::{
-    compile_bf16_zero_slot, compile_bf16_zero_slot_with_options, compile_strict_dc_slot,
-    Bf16ZeroSlotOptions,
+    compile_bf16_zero_slot_with_options, compile_strict_dc_slot, Bf16ZeroSlotOptions,
 };
 use crate::solvers::conic::carrier::{
     eval_bf16_silu, eval_deployed_bf16_swiglu_column, ExactBf16ZeroConfig,
@@ -271,6 +270,7 @@ pub(super) struct SlotPostBf16Audit {
 pub(super) struct CategorySlotSolverOptions {
     pub unnormalized_residual_norm: Option<f64>,
     pub min_positive_gate_margin: Option<f64>,
+    pub universal_positive_w_up_carrier: bool,
     pub q_protected_gate: Option<OrthonormalSubspace>,
     pub gate_nuisance_cov_rows: Vec<Vec<f64>>,
     pub gate_gamma_nuisance: f64,
@@ -349,6 +349,62 @@ pub fn condition_readout_with_sibling_cov(
             norm: l2_norm(&r_vec),
         })?;
     Ok((unit, receipt))
+}
+
+/// Closed-form ridge Gram whitening of an unscaled token-readout vector against final RMSNorm
+/// `norm_scale` (`δh_j = (s_j / (s_j^2 + λ_eff)) * u_j`, `λ_eff = lambda_rel * median(s^2)`).
+///
+/// Naive `s_j * u_j` pre-multiplication compounds with final RMSNorm's `s_j` into `s_j^2 * u_j`
+/// (`> 1000×` amplification on outlier channels such as `"ElBlocked"`), whereas ridge Gram
+/// whitening yields uniform post-RMSNorm `s_j * δh_j = (s_j^2 / (s_j^2 + λ_eff)) * u_j` across
+/// active channels while attenuating near-zero dead channels (`s_j -> 0`).
+pub fn whiten_readout_against_norm_weight(
+    unscaled: &[f64],
+    norm_scale: &[f64],
+    lambda_rel: f64,
+) -> Result<Vec<f64>, V2CompilerError> {
+    const CTX: &str = "whiten_readout_against_norm_weight";
+    let d = unscaled.len();
+    if d == 0 {
+        return Err(V2CompilerError::EmptyMatrix {
+            context: CTX,
+            nrows: 1,
+            ncols: 0,
+        });
+    }
+    if norm_scale.len() != d {
+        return Err(V2CompilerError::DimensionMismatch {
+            context: CTX,
+            expected: d,
+            actual: norm_scale.len(),
+        });
+    }
+    if unscaled.iter().chain(norm_scale).any(|v| !v.is_finite()) || !lambda_rel.is_finite() {
+        return Err(V2CompilerError::NonFiniteValue { context: CTX });
+    }
+    if lambda_rel <= 0.0 {
+        return Err(V2CompilerError::InvalidConfig {
+            context: CTX,
+            reason: format!("lambda_rel must be > 0.0, got {lambda_rel}"),
+        });
+    }
+    let mut s2_vals: Vec<f64> = norm_scale
+        .iter()
+        .map(|&s| s * s)
+        .filter(|&v| v > 1e-12)
+        .collect();
+    let median_s2 = if s2_vals.is_empty() {
+        1.0
+    } else {
+        s2_vals.sort_by(|a, b| a.total_cmp(b));
+        s2_vals[s2_vals.len() / 2].max(1e-6)
+    };
+    let lam_eff = (lambda_rel * median_s2).max(1e-8);
+    Ok(unscaled
+        .iter()
+        .zip(norm_scale.iter())
+        .map(|(&u, &s)| (s / (s * s + lam_eff)) * u)
+        .collect())
 }
 
 fn eval_deployed_bf16_positive_audit(

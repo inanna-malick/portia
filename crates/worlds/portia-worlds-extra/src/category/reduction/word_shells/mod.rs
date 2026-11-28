@@ -31,8 +31,9 @@ pub use slots::{
     InstantiatedWordProblem,
 };
 pub use twins::{
-    arb_word_shell_twin_pair, generate_word_shell_twin_from_tapes, generate_word_shell_twin_pair,
-    WordShellTwinKind, WordShellTwinPair, WordShellTwinRecipe,
+    arb_word_shell_twin_pair, generate_word_shell_twin_from_tapes,
+    generate_word_shell_twin_in_profile, generate_word_shell_twin_pair, WordShellTwinKind,
+    WordShellTwinPair, WordShellTwinRecipe,
 };
 pub use validate::{validate_word_problem_shell, validate_word_problem_shell_bank};
 
@@ -368,6 +369,47 @@ impl WordProblemMagnitudeBand {
             Self::GsmHardSixDigit => (100_000, 999_999),
             Self::GsmHardSevenDigit => (1_000_000, 9_999_999),
         }
+    }
+}
+
+/// CLI-selectable operand magnitude band profile for `Luna` word-problem exports, harvests, and
+/// `InternalDev` evaluation (`--magnitude-band standard | gsm-hard | mixed`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WordShellMagnitudeProfile {
+    /// 1-2 digit `GSM8K`-scale operands (`Gsm8kOneDigit`, `Gsm8kTwoDigit`).
+    Standard,
+    /// 5-7 digit `GSM-Hard` operands (`GsmHardFiveDigit`, `GsmHardSixDigit`, `GsmHardSevenDigit`).
+    GsmHard,
+    /// Full 1..7 digit span including `MagnitudePanic` twins (`WordProblemMagnitudeBand::ALL`).
+    #[default]
+    Mixed,
+}
+
+impl WordShellMagnitudeProfile {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::GsmHard => "gsm-hard",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    #[must_use]
+    pub fn from_cli_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "standard" | "gsm" | "gsm8k" => Some(Self::Standard),
+            "gsm-hard" | "hard" => Some(Self::GsmHard),
+            "mixed" | "all" => Some(Self::Mixed),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for WordShellMagnitudeProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

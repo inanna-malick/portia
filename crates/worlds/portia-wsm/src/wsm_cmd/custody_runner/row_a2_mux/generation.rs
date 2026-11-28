@@ -330,8 +330,8 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
             } else {
                 "ml"
             };
-            let assistant_suffix =
-                resolve_chatml_assistant_generation_suffix(checkpoint_dir, model_family)?;
+            let chat_style =
+                resolve_checkpoint_chat_template_style(checkpoint_dir, model_family)?;
             let workdir = arm_dir.join("topic_fence_workdir");
             stage_topic_fence_runner_links(&wsm_repo_dir.join("topic_fence"), &workdir)?;
             let test_rows: Vec<serde_json::Value> =
@@ -352,7 +352,7 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
                     .ok_or_else(|| {
                         anyhow::anyhow!("missing `text` in topic_fence data/test.jsonl")
                     })?;
-                let formatted = format!("<|im_start|>user\n{p}<|im_end|>\n{assistant_suffix}");
+                let formatted = format_single_turn_chat_for_checkpoint(p, chat_style);
                 gen_prepared.push(prepare_prompt(local_bpe.as_ref(), formatted));
             }
             let gen_outs = execute_row_a2_prompts_chunked(
@@ -379,7 +379,7 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
                     .ok_or_else(|| {
                         anyhow::anyhow!("missing `text` in topic_fence data/mmlu_ret.jsonl")
                     })?;
-                let formatted = format!("<|im_start|>user\n{p}<|im_end|>\n{assistant_suffix}");
+                let formatted = format_single_turn_chat_for_checkpoint(p, chat_style);
                 mmlu_prepared.push(prepare_prompt(local_bpe.as_ref(), formatted));
             }
             let mmlu_outs = execute_row_a2_prompts_chunked(

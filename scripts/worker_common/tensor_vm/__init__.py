@@ -36,7 +36,7 @@ from .core import (
 
 MODES = {"arithmetic": 0, "boolean": 1, "dyck": 2, "sequence_sort": 3}
 DIVS = {"exact_decimal": 0, "floor_integer": 1}
-DYCKS = {"complete_closing": 0, "valid_invalid": 1}
+DYCKS = {"complete_closing": 0, "valid_invalid": 1, "complete_closing_spaced": 2}
 SEPS = {"space": 0, "comma_space": 1}
 
 TensorVmStepOut = NamedTuple(
@@ -101,8 +101,8 @@ class TorchTensorVm:
         self.idx16 = torch.arange(STACK_DEPTH, device=self.dev, dtype=torch.long)
         self.idx128 = torch.arange(MAX_EMIT, device=self.dev, dtype=torch.long)
         self._z_acc = torch.cat([torch.ones((self.B, 1), device=self.dev, dtype=torch.long), torch.zeros((self.B, NUM_LIMBS), device=self.dev, dtype=torch.long)], -1)
-        self._z_regs = torch.zeros((self.B, 9), device=self.dev, dtype=torch.long)
-        self._z_regs[:, 3] = self.init_u
+        self._z_regs = torch.zeros((self.B, 15), device=self.dev, dtype=torch.long)
+        self._z_regs[:, 3], self._z_regs[:, 13] = self.init_u, 1
         self._z_op = torch.zeros((self.B, 1), device=self.dev, dtype=torch.long)
         self._all_true_b = torch.ones((self.B,), device=self.dev, dtype=torch.bool)
         self._all_true_cmask = torch.ones((self.B, self.V), device=self.dev, dtype=torch.bool)
@@ -133,7 +133,7 @@ class TorchTensorVm:
 
     def reset(self) -> None:
         z = lambda *s: torch.zeros(s, device=self.dev, dtype=torch.long)
-        self.stack_ram, self.regs, self.emit_queue = z(self.B, STACK_DEPTH, STACK_WIDTH), self._z_regs.clone(), z(self.B, MAX_EMIT)
+        self.stack_ram, self.regs, self.emit_queue = z(self.B, STACK_DEPTH, 14), self._z_regs.clone(), z(self.B, MAX_EMIT)
         self.acc = self._z_acc.clone()
         self.bool_kw, self.emit_len, self.emit_pos, self.draining = z(self.B), z(self.B), z(self.B), z(self.B)
         self.last_emit = torch.full((self.B,), -1, device=self.dev, dtype=torch.long)
