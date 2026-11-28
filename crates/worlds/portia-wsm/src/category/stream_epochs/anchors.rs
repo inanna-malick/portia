@@ -123,6 +123,7 @@ fn replay_anchors<E: LiveTwinEpochExecutor>(
     Ok((summary, replayed_outcomes))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
     config: &EpochStreamConfig,
     world_source: WsmWorldSource,

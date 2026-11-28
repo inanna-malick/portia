@@ -5,7 +5,8 @@ use super::CustodyEvalConfig;
 use crate::write_json_atomic_persist;
 use crate::wsm_cmd::custody_preflight::{parse_wsm_eval_row_kind, parse_wsm_suite_kind};
 use crate::wsm_cmd::custody_runner::{
-    execute_custody_eval, CustodyEvalConfig as RunnerCustodyEvalConfig, HashedCustodyItemVerdict,
+    execute_custody_eval_with_transcript, CustodyEvalConfig as RunnerCustodyEvalConfig,
+    HashedCustodyItemVerdict,
 };
 use anyhow::{bail, ensure, Context, Result};
 use portia_compiler::tensor_vm::{
@@ -204,23 +205,26 @@ pub(super) fn run_custody_eval_with_config(cfg: &CustodyEvalConfig) -> Result<()
         }
     });
 
-    let report = execute_custody_eval(&RunnerCustodyEvalConfig {
-        wsm_repo_dir: cfg.wsm_repo_dir.clone(),
-        checkpoint_dir: cfg.checkpoint_dir.clone(),
-        custody_root: cfg.custody_root.clone(),
-        campaign_id: cfg.campaign_id.clone(),
-        arm_slug: cfg.arm_slug.clone(),
-        suite: parsed_suite,
-        row_kind: parsed_row_kind,
-        control_arm_verdict_paths,
-        save_verdicts_json,
-        row_a2_mux_generations_path,
-        model_family: cfg.model_family.clone(),
-        cartridge_path: cfg.cartridge.clone(),
-        register_mux_json_path: cfg.register_mux_json.clone(),
-        tensor_vm_bundle_dir: cfg.tensor_vm_bundle_dir.clone(),
-        out_aggregate_json: Some(cfg.out_aggregate_json.clone()),
-    })?;
+    let report = execute_custody_eval_with_transcript(
+        &RunnerCustodyEvalConfig {
+            wsm_repo_dir: cfg.wsm_repo_dir.clone(),
+            checkpoint_dir: cfg.checkpoint_dir.clone(),
+            custody_root: cfg.custody_root.clone(),
+            campaign_id: cfg.campaign_id.clone(),
+            arm_slug: cfg.arm_slug.clone(),
+            suite: parsed_suite,
+            row_kind: parsed_row_kind,
+            control_arm_verdict_paths,
+            save_verdicts_json,
+            row_a2_mux_generations_path,
+            model_family: cfg.model_family.clone(),
+            cartridge_path: cfg.cartridge.clone(),
+            register_mux_json_path: cfg.register_mux_json.clone(),
+            tensor_vm_bundle_dir: cfg.tensor_vm_bundle_dir.clone(),
+            out_aggregate_json: Some(cfg.out_aggregate_json.clone()),
+        },
+        cfg.save_transcript_jsonl.as_deref(),
+    )?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

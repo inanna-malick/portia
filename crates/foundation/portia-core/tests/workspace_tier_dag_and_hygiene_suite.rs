@@ -271,3 +271,158 @@ fn source_directories_have_at_most_eight_files_per_language() {
     check_directory(&root.join("crates"), "rs", false);
     check_directory(&root.join("scripts"), "py", true);
 }
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    if !dir.is_dir() {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            if !entry.file_name().as_encoded_bytes().starts_with(b".") {
+                collect_files_recursive(&path, out);
+            }
+        } else if entry.file_type().unwrap().is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn extract_markdown_link_targets_outside_code(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut targets = Vec::new();
+    let mut i = 0usize;
+    let mut in_code = false;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if !in_code && bytes[i] == b']' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            let mut end = start;
+            let mut depth = 1usize;
+            while end < bytes.len() && depth > 0 {
+                match bytes[end] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                if depth > 0 {
+                    end += 1;
+                }
+            }
+            if depth == 0 && end > start {
+                targets.push(&line[start..end]);
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    targets
+}
+
+#[test]
+fn docs_and_notebooks_have_valid_relative_links_and_no_local_paths() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let mut md_files = Vec::new();
+    for top in ["README.md", "LLMs.txt"] {
+        let p = root.join(top);
+        if p.is_file() {
+            md_files.push(p);
+        }
+    }
+    let mut docs_all = Vec::new();
+    collect_files_recursive(&root.join("docs"), &mut docs_all);
+    docs_all.sort();
+    for p in &docs_all {
+        if p.extension().and_then(|s| s.to_str()) == Some("md") {
+            md_files.push(p.clone());
+        }
+    }
+
+    let mut broken_links = Vec::new();
+    for md_path in &md_files {
+        let text = std::fs::read_to_string(md_path).unwrap();
+        let parent = md_path.parent().unwrap();
+        let mut in_fence = false;
+        for (line_idx, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            for raw_target in extract_markdown_link_targets_outside_code(line) {
+                let token = raw_target
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c| c == '<' || c == '>');
+                if token.is_empty()
+                    || token.starts_with("http://")
+                    || token.starts_with("https://")
+                    || token.starts_with("mailto:")
+                    || token.starts_with('#')
+                {
+                    continue;
+                }
+                let rel_part = token
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("");
+                if rel_part.is_empty() {
+                    continue;
+                }
+                if !parent.join(rel_part).exists() {
+                    broken_links.push(format!(
+                        "{}:{} -> {}",
+                        md_path.strip_prefix(root).unwrap().display(),
+                        line_idx + 1,
+                        raw_target
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        broken_links.is_empty(),
+        "broken relative markdown links:\n{}",
+        broken_links.join("\n")
+    );
+
+    let mut local_path_files = docs_all;
+    collect_files_recursive(&root.join("notebooks"), &mut local_path_files);
+    local_path_files.sort();
+    let mut local_path_hits = Vec::new();
+    let home_needle = concat!("/", "home", "/");
+    let srv_needle = concat!("/", "srv", "/");
+    for p in &local_path_files {
+        if let Ok(txt) = std::fs::read_to_string(p) {
+            for (line_idx, line) in txt.lines().enumerate() {
+                if line.contains(home_needle) || line.contains(srv_needle) {
+                    local_path_hits.push(format!(
+                        "{}:{}",
+                        p.strip_prefix(root).unwrap().display(),
+                        line_idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        local_path_hits.is_empty(),
+        "forbidden local filesystem paths found in docs/ or notebooks/:\n{}",
+        local_path_hits.join("\n")
+    );
+}

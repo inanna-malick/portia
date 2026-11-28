@@ -40,11 +40,6 @@ fn claim_logical_arm_exclusively(isolated_arm_dir: &Path, arm_slug: &str) -> Res
                 claim_path.display()
             )
         })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
     let init_payload = serde_json::json!({
         "arm_slug": arm_slug,
         "isolated_arm_dir": isolated_arm_dir,

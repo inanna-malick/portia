@@ -184,7 +184,7 @@ pub(super) fn load_bbh_cot_prefix(wsm_repo_dir: &Path, task_name: &str) -> Resul
     Ok(String::new())
 }
 
-fn resolve_bbh27_data_dir(wsm_repo_dir: &Path) -> Option<PathBuf> {
+pub(super) fn resolve_bbh27_data_dir(wsm_repo_dir: &Path) -> Option<PathBuf> {
     for rel in ["data/bbh/data", "bbh_generic/data/bbh", "data/bbh"] {
         let dir = wsm_repo_dir.join(rel);
         if dir.is_dir() {
@@ -266,7 +266,7 @@ pub(super) fn load_wsm_bbh27_task_gold_and_inputs(
     Ok(out)
 }
 
-fn resolve_wsm_compose_jsonl(wsm_repo_dir: &Path) -> Option<PathBuf> {
+pub(super) fn resolve_wsm_compose_jsonl(wsm_repo_dir: &Path) -> Option<PathBuf> {
     for rel in [
         "bbh_generic/integrate/data/compose.jsonl",
         "bbh_generic/data/compose.jsonl",

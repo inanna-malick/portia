@@ -32,7 +32,8 @@ def validate_downloaded_aggregate_report(local_report_path: str | Path) -> dict[
         if not isinstance(doc, dict):
             raise _pkg.CustodyFirewallViolationError(f"Aggregate report {p} must be a JSON object")
 
-        unknown_top = set(doc.keys()) - _pkg.ALLOWED_AGGREGATE_REPORT_KEYS
+        allowed_top = _pkg.ALLOWED_AGGREGATE_REPORT_KEYS | _pkg.OPTIONAL_AGGREGATE_REPORT_KEYS
+        unknown_top = set(doc.keys()) - allowed_top
         if unknown_top:
             raise _pkg.CustodyFirewallViolationError(
                 f"Aggregate report {p} contains non-allowlisted top-level keys: {sorted(unknown_top)}"
@@ -42,6 +43,12 @@ def validate_downloaded_aggregate_report(local_report_path: str | Path) -> dict[
             raise _pkg.CustodyFirewallViolationError(
                 f"Aggregate report {p} missing required CustodyAggregateReport keys: {sorted(missing_top)}"
             )
+        for sha_key in ("dataset_sha256", "transcript_sha256"):
+            sha_val = doc.get(sha_key)
+            if sha_val is not None and (not isinstance(sha_val, str) or not _pkg._SHA256_HEX_RE.match(sha_val)):
+                raise _pkg.CustodyFirewallViolationError(
+                    f"Aggregate report {p} has malformed {sha_key}: {sha_val!r}"
+                )
 
         _pkg._scan_for_forbidden_keys(doc)
 

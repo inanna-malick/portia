@@ -63,7 +63,7 @@ None of `Portia`'s drivers inspect `user_prompt` or rewrite model outputs (enfor
 - `Mode::Probe` narrows from `SHOW TABLES;` on Turn 0 to unprobed `DESCRIBE <table>;` targets on subsequent probe turns across SQLite, PostgreSQL, and MySQL;
 - `RepeatedTurn` halts duplicate `(Mode, SQL)` loops at the same database `state_version`.
 
-The primary evaluation suite below measures matched Base-vs-Patched performance across **`220` branching scenario nodes (`36` unseen worlds across `Early Game`, `Main Game`, and `X-Hard`)**, followed by the earlier **`8`-world historical archive (`120`/`87` nodes)**. Multi-layer `v3` SQL cartridges in [`artifacts/`](../artifacts/) are solved by the Python/PyTorch Fisher/IRLS backend ([`scripts/mech_interp/fisher_compiler.py`](../scripts/mech_interp/fisher_compiler.py)) consuming a Rust-lowered `LoweredSqlCircuitPlan` ([`HOW_IT_WORKS.md`](HOW_IT_WORKS.md)).
+The primary evaluation suite below measures matched Base-vs-Patched performance across **`220` branching scenario nodes (`36` unseen worlds across `Early Game`, `Main Game`, and `X-Hard`)**, followed by the earlier **`8`-world historical archive (`120`/`87` nodes)**. Multi-layer `v3` SQL cartridges in [`artifacts/`](../artifacts/) are solved by the Python/PyTorch Fisher/IRLS backend ([`scripts/mech_interp/fisher_compiler/`](../scripts/mech_interp/fisher_compiler/__init__.py)) consuming a Rust-lowered `LoweredSqlCircuitPlan` ([`HOW_IT_WORKS.md`](HOW_IT_WORKS.md)).
 
 ### 3A. Primary Matched `220`-Node Three-Act `HeldOutEval` (`seed = 254679215116566`, `36` Unseen Worlds)
 

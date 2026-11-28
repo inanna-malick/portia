@@ -171,6 +171,9 @@ pub enum WsmSubcommand {
         /// Optional relative path inside `custody_root` to persist hashed item verdicts (`Vec<HashedCustodyItemVerdict>`).
         #[arg(long)]
         save_verdicts_json: Option<PathBuf>,
+        /// Optional path to emit plain-text `eval_transcript.jsonl` (`CustodyTranscriptRow`) for Cell-1 Spot-Checking.
+        #[arg(long)]
+        save_transcript_jsonl: Option<PathBuf>,
         #[arg(long)]
         model_family: Option<String>,
         #[arg(long)]
@@ -236,6 +239,7 @@ pub struct CustodyEvalConfig {
     pub row_kind: String,
     pub control_arms: Vec<String>,
     pub save_verdicts_json: Option<PathBuf>,
+    pub save_transcript_jsonl: Option<PathBuf>,
     pub model_family: Option<String>,
     pub cartridge: Option<PathBuf>,
     pub register_mux_json: Option<PathBuf>,
@@ -594,6 +598,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             row_kind,
             control_arms,
             save_verdicts_json,
+            save_transcript_jsonl,
             model_family,
             cartridge,
             register_mux_json,
@@ -610,6 +615,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             row_kind,
             control_arms,
             save_verdicts_json,
+            save_transcript_jsonl,
             model_family,
             cartridge,
             register_mux_json,

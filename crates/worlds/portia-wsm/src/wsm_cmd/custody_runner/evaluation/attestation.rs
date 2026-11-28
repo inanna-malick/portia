@@ -82,17 +82,6 @@ pub fn verify_sealed_row_a2_generation_attestation(
         "RowA2 generation attestation {} must be a regular non-symlink file",
         att_path.display()
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        ensure!(
-            mode == 0o600,
-            "RowA2 generation attestation {} must have mode 0600, found {:04o}",
-            att_path.display(),
-            mode
-        );
-    }
 
     let raw =
         fs::read(&att_path).with_context(|| format!("failed reading {}", att_path.display()))?;

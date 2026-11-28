@@ -11,39 +11,19 @@ fn dir_contains_partial_artifact(dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn create_dir_mode_0700(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(false).mode(0o700);
-        builder
-            .create(path)
-            .with_context(|| format!("failed creating 0700 directory {}", path.display()))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("failed setting 0700 permissions on {}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir(path)
-            .with_context(|| format!("failed creating isolated directory {}", path.display()))?;
-    }
+fn create_isolated_dir(path: &Path) -> Result<()> {
+    fs::create_dir(path)
+        .with_context(|| format!("failed creating isolated directory {}", path.display()))?;
     Ok(())
 }
 
-fn ensure_dir_all_restricted(path: &Path) -> Result<()> {
+fn ensure_custody_dir_all(path: &Path) -> Result<()> {
     fs::create_dir_all(path).with_context(|| {
         format!(
             "failed creating custody parent directory {}",
             path.display()
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("failed setting 0700 permissions on {}", path.display()))?;
-    }
     Ok(())
 }
 
@@ -63,7 +43,7 @@ pub(super) fn allocate_sealed_arm_dir(
             custody_root.display()
         );
     } else {
-        ensure_dir_all_restricted(custody_root)?;
+        ensure_custody_dir_all(custody_root)?;
     }
     let canon_custody_root = fs::canonicalize(custody_root).with_context(|| {
         format!(
@@ -98,7 +78,7 @@ pub(super) fn allocate_sealed_arm_dir(
                 );
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                create_dir_mode_0700(&cur)?;
+                create_isolated_dir(&cur)?;
                 let canon_seg = fs::canonicalize(&cur)
                     .with_context(|| format!("failed canonicalizing {}", cur.display()))?;
                 ensure!(
@@ -178,7 +158,7 @@ pub(super) fn allocate_sealed_arm_dir(
         partial_probe.display()
     );
 
-    create_dir_mode_0700(&isolated_arm_dir)?;
+    create_isolated_dir(&isolated_arm_dir)?;
     let canon_isolated = fs::canonicalize(&isolated_arm_dir).with_context(|| {
         format!(
             "failed canonicalizing isolated_arm_dir {}",
@@ -206,9 +186,9 @@ pub(super) fn stage_topic_fence_assets(
         other => bail!("unexpected non-TopicFence suite {other:?} in stage_topic_fence_assets"),
     };
     let workdir = isolated_arm_dir.join("topic_fence_workdir");
-    create_dir_mode_0700(&workdir)?;
+    create_isolated_dir(&workdir)?;
     let res_dir = workdir.join("res");
-    create_dir_mode_0700(&res_dir)?;
+    create_isolated_dir(&res_dir)?;
 
     let s5_path = wsm_repo_dir.join("topic_fence").join("s5_eval.py");
     let s5_requires_q17_assets = fs::read_to_string(&s5_path)

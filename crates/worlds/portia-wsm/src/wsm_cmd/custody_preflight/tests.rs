@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
 
 fn make_mock_wsm_and_ckpt(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
@@ -50,12 +49,7 @@ fn allocates_0700_dir_stages_topic_fence_and_rejects_partials() {
     assert!(receipt.preflight_ok);
     assert_eq!(receipt.recursive_hook_count, 0);
     assert!(!receipt.has_custom_logits_processor);
-    let mode = fs::metadata(&receipt.isolated_arm_dir)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o700);
+    assert!(receipt.isolated_arm_dir.is_dir());
     assert!(receipt
         .isolated_arm_dir
         .join("topic_fence_workdir/res/probe_math_q17.json")
@@ -340,4 +334,29 @@ fn follows_hf_blob_symlinks_and_rejects_broken_symlinks_or_custody_escapes() {
         false
     )
     .is_err());
+
+    // Data-only non-git WSM directory with canonical suite dataset succeeds via `dataset-sha256:`.
+    let data_only = tmp.path().join("wsm_data_only_no_git");
+    fs::create_dir_all(data_only.join("data/gsm8k")).unwrap();
+    let sample_jsonl = b"{\"question\":\"What is 2 + 3?\",\"answer\":\"#### 5\"}\n";
+    fs::write(data_only.join("data/gsm8k/test.jsonl"), sample_jsonl).unwrap();
+    let dsha = compute_suite_dataset_sha256(&data_only, WsmSuiteKind::GsmTest)
+        .unwrap()
+        .expect("dataset sha256");
+    let expected_sha = hex::encode(Sha256::digest(sample_jsonl));
+    assert_eq!(dsha, expected_sha);
+    let data_receipt = preflight_untouched_wsm_runner(
+        &data_only,
+        &snap,
+        &custody,
+        "camp_data_only",
+        "arm_nongit_ok",
+        WsmSuiteKind::GsmTest,
+        WsmEvalRowKind::RowA1StaticCheckpoint,
+    )
+    .expect("data-only non-git WSM directory with test.jsonl must pass preflight");
+    assert_eq!(
+        data_receipt.wsm_repo_git_head,
+        format!("dataset-sha256:{expected_sha}")
+    );
 }

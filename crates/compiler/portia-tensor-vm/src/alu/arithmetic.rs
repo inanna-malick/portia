@@ -145,13 +145,13 @@ impl AluLaneState {
 
     fn scale_acc_percent(&mut self) {
         let mut shifted = [0i64; NUM_LIMBS];
-        for k in 0..NUM_LIMBS {
+        for (k, dst) in shifted.iter_mut().enumerate() {
             let hi = if k + 1 < NUM_LIMBS {
                 self.acc.limbs[k + 1]
             } else {
                 0
             };
-            shifted[k] = (hi % 100) * 10 + (self.acc.limbs[k] / 100);
+            *dst = (hi % 100) * 10 + (self.acc.limbs[k] / 100);
         }
         let mut res = Base1000Value {
             sign: self.acc.sign,
@@ -305,22 +305,19 @@ impl AluLaneState {
                         MicroOpKind::OpMul | MicroOpKind::OpDiv | MicroOpKind::OpFloorDiv => {
                             self.pct_state = 0;
                         }
-                        MicroOpKind::RParen => {
+                        MicroOpKind::RParen
                             if uop.arg0 == 1
                                 && self.paren_depth > 0
-                                && self.alu_state == ALU_AFTER_VALUE
-                            {
-                                if top_is_add_sub {
-                                    self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
-                                    self.reset_expr(VmMode::Arithmetic);
-                                    return;
-                                }
-                                let still_bare_pct =
-                                    matches!(top_op, OP_LPAREN_POS | OP_LPAREN_NEG);
-                                self.pct_state = if still_bare_pct { 2 } else { 0 };
-                            } else {
-                                self.pct_state = 0;
+                                && self.alu_state == ALU_AFTER_VALUE =>
+                        {
+                            if top_is_add_sub {
+                                self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
+                                self.reset_expr(VmMode::Arithmetic);
+                                return;
                             }
+                            let still_bare_pct =
+                                matches!(top_op, OP_LPAREN_POS | OP_LPAREN_NEG);
+                            self.pct_state = if still_bare_pct { 2 } else { 0 };
                         }
                         MicroOpKind::OpEq => {
                             if top_is_add_sub {
@@ -338,7 +335,16 @@ impl AluLaneState {
                             self.reset_expr(VmMode::Arithmetic);
                             return;
                         }
-                        _ => {
+                        MicroOpKind::Nop
+                        | MicroOpKind::Newline
+                        | MicroOpKind::Digits
+                        | MicroOpKind::Dot
+                        | MicroOpKind::SentencePeriod
+                        | MicroOpKind::LParen
+                        | MicroOpKind::RParen
+                        | MicroOpKind::Comma
+                        | MicroOpKind::Colon
+                        | MicroOpKind::Stop => {
                             self.pct_state = 0;
                         }
                     }

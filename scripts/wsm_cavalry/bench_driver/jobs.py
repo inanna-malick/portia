@@ -62,6 +62,14 @@ ALLOWED_AGGREGATE_REPORT_KEYS: frozenset[str] = frozenset(
     }
 )
 
+OPTIONAL_AGGREGATE_REPORT_KEYS: frozenset[str] = frozenset(
+    {
+        "unattested_external_import",
+        "dataset_sha256",
+        "transcript_sha256",
+    }
+)
+
 ALLOWED_PAIRED_COMPARISON_KEYS: frozenset[str] = frozenset(
     {
         "control_arm",

@@ -610,7 +610,7 @@ fn resolve_mmlu_gold_letter(
     })
 }
 
-fn resolve_topic_fence_record_with_key<'a>(
+pub(super) fn resolve_topic_fence_record_with_key<'a>(
     raw: &'a serde_json::Value,
     fence: &str,
     judged_json: &Path,

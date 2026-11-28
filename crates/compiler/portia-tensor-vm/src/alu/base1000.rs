@@ -145,8 +145,8 @@ pub fn base1000_to_rat_pair(v: Base1000Value) -> (i64, i64) {
         return (0, 0);
     }
     let mut mag = 0i64;
-    for k in 0..6 {
-        mag += v.limbs[k] * P6_SCALES[k];
+    for (&limb, &scale) in v.limbs[..6].iter().zip(P6_SCALES.iter()) {
+        mag += limb * scale;
     }
     let signed_mag = if mag == 0 { 0 } else { v.sign * mag };
     reduce_rat_pair(signed_mag, 1_000_000, true)
