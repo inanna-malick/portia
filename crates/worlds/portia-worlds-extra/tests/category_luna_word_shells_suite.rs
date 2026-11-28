@@ -236,6 +236,26 @@ fn fast_cpu_batch_instantiates_thousands_of_1_to_7_digit_problems_with_exact_gra
             inst.slots.d,
         );
         assert_eq!(inst.expected_answer, indep);
+        assert!(
+            !inst.slots.has_duplicate_operands(),
+            "duplicate operand collision in {:?}",
+            inst.slots
+        );
+        if inst.magnitude_band.is_high_magnitude() {
+            assert!(
+                inst.shell_id.starts_with("hm_"),
+                "expected high-magnitude technical shell on {:?}, got {}",
+                inst.magnitude_band,
+                inst.shell_id
+            );
+        } else {
+            assert!(
+                inst.shell_id.starts_with("ws_"),
+                "expected base workshop shell on {:?}, got {}",
+                inst.magnitude_band,
+                inst.shell_id
+            );
+        }
         assert!(inst.world_spec.premise_dag.verify_structure().is_ok());
         for node in &inst.world_spec.premise_dag.nodes {
             if let PremiseRule::RationalLeaf { entity, .. } = node.rule {
@@ -496,6 +516,10 @@ fn magnitude_profiles_and_gsm_hash_thousands_comma_grading_hold() {
         .expect("gsm-hard profile twin");
         assert!(hard_twin.left.magnitude_band.digit_count() >= 5);
         assert!(hard_twin.right.magnitude_band.digit_count() >= 5);
+        assert!(hard_twin.left.shell_id.starts_with("hm_"));
+        assert!(hard_twin.right.shell_id.starts_with("hm_"));
+        assert!(!hard_twin.left.slots.has_duplicate_operands());
+        assert!(!hard_twin.right.slots.has_duplicate_operands());
 
         let comma_ans = format_with_commas(hard_twin.right.expected_answer);
         assert!(comma_ans.contains(','), "expected >= 5-digit comma answer: {comma_ans}");

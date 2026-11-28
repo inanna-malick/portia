@@ -7,6 +7,7 @@
 //! story skin (`{A}`, `{B}`, `{C}`, optional `{D}`, optional red-herring `{U}`), preserving the
 //! prompt-free `StandardCategoryGrader` (`∀prompt` Free Theorem).
 
+pub mod high_mag_shells;
 pub mod instantiate;
 pub mod lexicon_tables;
 pub mod slots;
@@ -21,6 +22,7 @@ use thiserror::Error;
 
 use crate::category::tape::CategoryPartition;
 
+pub use high_mag_shells::embedded_high_magnitude_word_shell_bank;
 pub use instantiate::{
     instantiate_word_problem, instantiate_word_problem_with_shell,
     lower_word_problem_to_reduction_world, synthesize_reference_word_problem_observation,
@@ -344,6 +346,16 @@ impl WordProblemMagnitudeBand {
         Self::GsmHardSevenDigit,
     ];
 
+    /// Whether this band lies in the `5..7`-digit `GSM-Hard` regime (`>= 10^4`) where realistic
+    /// high-magnitude technical/scientific ontologies apply.
+    #[must_use]
+    pub const fn is_high_magnitude(self) -> bool {
+        matches!(
+            self,
+            Self::GsmHardFiveDigit | Self::GsmHardSixDigit | Self::GsmHardSevenDigit
+        )
+    }
+
     #[must_use]
     pub const fn digit_count(self) -> u8 {
         match self {
@@ -424,8 +436,35 @@ pub struct WordProblemSlotValues {
 }
 
 impl WordProblemSlotValues {
-    /// Validate positivity, `{D}` / `{U}` presence, and exact DAG invariants, returning the exact
-    /// integer solution when valid.
+    /// Return `true` if any two populated operand/distractor slots share the exact same integer
+    /// (preventing identical-number inhibition twins such as `"1793815 ... 1793815"`).
+    #[must_use]
+    pub fn has_duplicate_operands(&self) -> bool {
+        let mut active = [0i64; 5];
+        active[0] = self.a;
+        active[1] = self.b;
+        active[2] = self.c;
+        let mut len = 3usize;
+        if let Some(dv) = self.d {
+            active[len] = dv;
+            len += 1;
+        }
+        if let Some(uv) = self.u_distractor {
+            active[len] = uv;
+            len += 1;
+        }
+        for i in 0..len {
+            for j in (i + 1)..len {
+                if active[i] == active[j] {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Validate positivity, pairwise slot distinctness, `{D}` / `{U}` presence, and exact DAG
+    /// invariants, returning the exact integer solution when valid.
     pub fn validate_for(
         &self,
         dag_shape: WordProblemDagShape,
@@ -438,6 +477,16 @@ impl WordProblemSlotValues {
                 detail: format!(
                     "core slots A={}, B={}, C={} must all be >= 2 for plural-safe instantiation",
                     self.a, self.b, self.c
+                ),
+            });
+        }
+        if self.has_duplicate_operands() {
+            return Err(WordShellError::InvalidSlotValues {
+                dag_shape,
+                has_distractor,
+                detail: format!(
+                    "duplicate operand slot values are forbidden: {:?}",
+                    self
                 ),
             });
         }
@@ -554,6 +603,25 @@ impl WordProblemShellBank {
         })
     }
 
+    /// Access the compile-time validated `360`-shell high-magnitude (`GSM-Hard` `10^4..10^7`)
+    /// technical & scientific ontology bank (`datagrams`, `kilobytes`, `nanoseconds`, `microcents`,
+    /// `photoelectrons`, `picoseconds`, `femtojoules`, `millicredits`, `terabits`, `millivolts`).
+    #[must_use]
+    pub fn embedded_high_magnitude() -> &'static Self {
+        embedded_high_magnitude_word_shell_bank()
+    }
+
+    /// Select the scale-matched ontology bank for `band`: realistic technical/scientific telemetry
+    /// shells on `5..7`-digit `GSM-Hard` bands, and physical workshop/ledger shells on `1..4`-digit bands.
+    #[must_use]
+    pub fn for_magnitude_band(band: WordProblemMagnitudeBand) -> &'static Self {
+        if band.is_high_magnitude() {
+            Self::embedded_high_magnitude()
+        } else {
+            Self::embedded()
+        }
+    }
+
     /// Return all shells belonging to `partition`, rejecting `InternalFresh` fail-closed.
     pub fn shells_for_partition(
         &self,
@@ -596,6 +664,14 @@ impl WordProblemShellBank {
 
     #[must_use]
     pub fn shell_by_id(&self, shell_id: &str) -> Option<&WordProblemShell> {
-        self.shells.iter().find(|s| s.shell_id == shell_id)
+        self.shells
+            .iter()
+            .find(|s| s.shell_id == shell_id)
+            .or_else(|| {
+                Self::embedded_high_magnitude()
+                    .shells
+                    .iter()
+                    .find(|s| s.shell_id == shell_id)
+            })
     }
 }

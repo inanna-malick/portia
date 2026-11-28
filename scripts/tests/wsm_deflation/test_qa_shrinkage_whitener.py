@@ -14,9 +14,12 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from worker_common.deflation import (  # noqa: E402
     GENERIC_QA_DOMAINS_16,
+    apply_linear_wdown_deflation,
     build_generic_qa_background_corpus,
     build_generic_qa_probe_texts,
+    build_matched_householder_sham_subspace,
     fit_generic_qa_shrinkage_whitener_from_states,
+    fit_magnitude_shock_subspace,
     project_whitened_deflation,
     select_group_cv_shrinkage,
 )
@@ -93,6 +96,62 @@ class TestGenericQaShrinkageWhitener(unittest.TestCase):
         self.assertEqual(len(texts), len(groups))
         self.assertEqual(len(set(groups)), 8)
         self.assertTrue(all(t.startswith("PREFIX\n\nQ: ") for t in texts))
+
+    def test_linear_magnitude_wdown_deflation_and_householder_sham_invariants(self) -> None:
+        torch.manual_seed(20261129)
+        d_model = 128
+        d_ff = 192
+        vocab = 64
+        lm_head = torch.randn((vocab, d_model), dtype=torch.float32)
+        norm_w = torch.ones((d_model,), dtype=torch.float32) * 1.5
+        prot_tids = list(range(16))  # synthetic digit + operator rows
+
+        x_qa = torch.randn((40, d_model), dtype=torch.float32) + 2.0
+        qa_groups = [i // 4 for i in range(40)]
+        h_small = torch.randn((32, d_model), dtype=torch.float32) + 1.5
+
+        # Inject a genuine rank-3 shock orthogonal to noise:
+        shock_axes = torch.randn((d_model, 3), dtype=torch.float32)
+        shock_coeffs = torch.randn((32, 3), dtype=torch.float32) * 4.0
+        h_large = h_small + shock_coeffs @ shock_axes.T + 0.05 * torch.randn_like(h_small)
+
+        fit = fit_magnitude_shock_subspace(
+            h_large,
+            h_small,
+            lm_head,
+            norm_w,
+            prot_tids,
+            x_qa,
+            qa_groups,
+            layer_idx=24,
+            rank_k=3,
+            wu_max_rank=16,
+            qa_prose_rank=12,
+            small_benign_rank=4,
+        )
+        self.assertEqual(tuple(fit.u_mag.shape), (d_model, 3))
+        eye3 = torch.eye(3, dtype=torch.float64)
+        self.assertTrue(torch.allclose(fit.u_mag.T @ fit.u_mag, eye3, atol=1e-11))
+        self.assertLess(fit.max_wu_digit_abs_dot, 1e-11)
+        self.assertLess(fit.max_qa_protect_abs_dot, 1e-11)
+        self.assertLess(fit.small_mean_abs_cos, 1e-11)
+
+        w_down = torch.randn((d_model, d_ff), dtype=torch.bfloat16)
+        w_defl = apply_linear_wdown_deflation(w_down, fit.u_mag, alpha=1.0)
+        self.assertEqual(w_defl.shape, w_down.shape)
+        self.assertEqual(w_defl.dtype, torch.bfloat16)
+        # At alpha=1.0 in fp64, U_mag^T @ W_defl is bounded strictly by bf16 quantization (~1e-2):
+        w_defl64 = apply_linear_wdown_deflation(w_down.double(), fit.u_mag, alpha=1.0)
+        self.assertLess(float((fit.u_mag.T @ w_defl64).abs().max().item()), 1e-11)
+
+        u_sham, alpha_sham, sham_diag = build_matched_householder_sham_subspace(
+            fit.u_mag, fit.q_protect, w_down, alpha=0.8, seed=77
+        )
+        self.assertEqual(tuple(u_sham.shape), (d_model, 3))
+        self.assertGreater(alpha_sham, 0.0)
+        self.assertLess(sham_diag["max_cos_with_true_u_mag"], 1e-11)
+        self.assertLess(sham_diag["max_cos_with_q_protect"], 1e-11)
+        self.assertAlmostEqual(sham_diag["fro_ratio"], 1.0, places=3)
 
 
 if __name__ == "__main__":

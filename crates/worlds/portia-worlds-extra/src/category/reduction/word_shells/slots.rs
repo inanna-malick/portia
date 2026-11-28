@@ -1,6 +1,8 @@
 //! `ChoiceTape` operand generation across `1`-digit (`GSM8K`) to `7`-digit (`GSM-Hard`) bands
 //! and `proptest` strategies for [`InstantiatedWordProblem`].
 
+use std::sync::OnceLock;
+
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -31,8 +33,75 @@ pub struct InstantiatedWordProblem {
     pub world_spec: ReductionWorldSpec,
 }
 
-/// Draw valid positive integer slot values `(A, B, C, [D], [U])` in `band` (`0` rejection loops)
-/// satisfying positivity and exact-divisibility invariants for `dag_shape`.
+/// Draw a uniform integer in `[lo, hi] \ forbidden` in `O(|forbidden|)` without rejection loops.
+pub(super) fn choose_distinct_in_range(
+    tape: &mut ChoiceTape,
+    label: &str,
+    lo: i64,
+    hi: i64,
+    forbidden: &[i64],
+) -> i64 {
+    debug_assert!(lo <= hi, "invalid range [{lo}, {hi}] for {label}");
+    let mut blocked: Vec<i64> = forbidden.iter().copied().filter(|&v| v >= lo && v <= hi).collect();
+    blocked.sort_unstable();
+    blocked.dedup();
+    assert!(
+        (blocked.len() as i64) < (hi - lo + 1),
+        "exhausted range [{lo}, {hi}] after excluding {blocked:?} on {label}"
+    );
+    let mut val = tape.choose_range(ShrinkStage::Leaf, label, lo, hi - blocked.len() as i64);
+    for &b in &blocked {
+        if val >= b {
+            val += 1;
+        }
+    }
+    val
+}
+
+fn one_digit_mul_add_div_tuples() -> &'static [(i64, i64, i64, i64)] {
+    static TUPLES: OnceLock<Vec<(i64, i64, i64, i64)>> = OnceLock::new();
+    TUPLES.get_or_init(|| {
+        let mut out = Vec::new();
+        for a in 2..=9 {
+            for b in 2..=9 {
+                if b == a {
+                    continue;
+                }
+                for d in 2..=9 {
+                    if d == a || d == b {
+                        continue;
+                    }
+                    for c in 2..=9 {
+                        if c != a && c != b && c != d && (a * b + c) % d == 0 {
+                            out.push((a, b, c, d));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+fn one_digit_chain_sub_tuples() -> &'static [(i64, i64, i64)] {
+    static TUPLES: OnceLock<Vec<(i64, i64, i64)>> = OnceLock::new();
+    TUPLES.get_or_init(|| {
+        let mut out = Vec::new();
+        for a in 2..=9 {
+            for b in 2..=9 {
+                for c in 2..=9 {
+                    if a != b && a != c && b != c && a > b + c {
+                        out.push((a, b, c));
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Draw valid positive, strictly pairwise-distinct integer slot values `(A, B, C, [D], [U])` in
+/// `band` (`0` rejection loops) satisfying positivity and exact-divisibility invariants.
 pub fn draw_slot_values_for_shape(
     tape: &mut ChoiceTape,
     dag_shape: WordProblemDagShape,
@@ -41,192 +110,91 @@ pub fn draw_slot_values_for_shape(
     path_prefix: &str,
 ) -> WordProblemSlotValues {
     let (lo, hi) = band.inclusive_bounds();
-    let u_distractor = if has_distractor {
-        Some(tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_u"), lo, hi))
-    } else {
-        None
-    };
-
-    match dag_shape {
+    let (a, b, c, d) = match dag_shape {
         WordProblemDagShape::MulAdd => {
             let a = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_a"), lo, hi);
-            let b = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_b"), lo, hi);
-            let c = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_c"), lo, hi);
-            WordProblemSlotValues {
-                a,
-                b,
-                c,
-                d: None,
-                u_distractor,
-            }
+            let b = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_b"), lo, hi, &[a]);
+            let c = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_c"), lo, hi, &[a, b]);
+            (a, b, c, None)
         }
         WordProblemDagShape::MulSub => {
-            let a_lo = if band == WordProblemMagnitudeBand::Gsm8kOneDigit {
-                3
-            } else {
-                lo
-            };
-            let a =
-                tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_a"), a_lo, hi);
-            let b =
-                tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_b"), a_lo, hi);
+            let a_lo = if band == WordProblemMagnitudeBand::Gsm8kOneDigit { 3 } else { lo };
+            let a = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_a"), a_lo, hi);
+            let b = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_b"), a_lo, hi, &[a]);
             let max_c = (a.saturating_mul(b) - 1).min(hi).max(lo);
-            let c =
-                tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_c"), lo, max_c);
-            WordProblemSlotValues {
-                a,
-                b,
-                c,
-                d: None,
-                u_distractor,
-            }
+            let c = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_c"), lo, max_c, &[a, b]);
+            (a, b, c, None)
         }
         WordProblemDagShape::TwoTermSum => {
             let a = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_a"), lo, hi);
-            let b = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_b"), lo, hi);
-            let c = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_c"), lo, hi);
-            let d = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_d"), lo, hi);
-            WordProblemSlotValues {
-                a,
-                b,
-                c,
-                d: Some(d),
-                u_distractor,
-            }
+            let b = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_b"), lo, hi, &[a]);
+            let c = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_c"), lo, hi, &[a, b]);
+            let d = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_d"), lo, hi, &[a, b, c]);
+            (a, b, c, Some(d))
         }
         WordProblemDagShape::DiffMul => {
-            let b = tape.choose_range(
-                ShrinkStage::Leaf,
-                &format!("{path_prefix}/slot_b"),
-                lo,
-                hi - 1,
-            );
-            let a = tape.choose_range(
-                ShrinkStage::Leaf,
-                &format!("{path_prefix}/slot_a"),
-                b + 1,
-                hi,
-            );
-            let c = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_c"), lo, hi);
-            WordProblemSlotValues {
-                a,
-                b,
-                c,
-                d: None,
-                u_distractor,
-            }
+            let b = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_b"), lo, hi - 1);
+            let a = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_a"), b + 1, hi);
+            let c = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_c"), lo, hi, &[a, b]);
+            (a, b, c, None)
         }
         WordProblemDagShape::MulAddDiv => {
-            let a = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_a"), lo, hi);
-            let b = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_b"), lo, hi);
             if band == WordProblemMagnitudeBand::Gsm8kOneDigit {
-                let d =
-                    tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_d"), 2, 7);
-                let rem = (a * b) % d;
-                let base_c = d - rem;
-                let mut c = if base_c < 2 { base_c + d } else { base_c };
-                if c + d <= 9
-                    && tape.choose_bool(ShrinkStage::Leaf, &format!("{path_prefix}/slot_c_step"))
-                {
-                    c += d;
-                }
-                WordProblemSlotValues {
-                    a,
-                    b,
-                    c,
-                    d: Some(d),
-                    u_distractor,
-                }
+                let tuples = one_digit_mul_add_div_tuples();
+                let pick = tape.choose_index(ShrinkStage::Leaf, &format!("{path_prefix}/slot_1d_mad"), tuples.len() as u64);
+                let (a, b, c, d) = tuples[pick];
+                (a, b, c, Some(d))
             } else {
-                let d_hi = (4 * lo).min(hi);
-                let d = tape.choose_range(
-                    ShrinkStage::Leaf,
-                    &format!("{path_prefix}/slot_d"),
-                    lo,
-                    d_hi,
-                );
-                let prod = i128::from(a) * i128::from(b);
-                let di = i128::from(d);
+                let a = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_a"), lo, hi);
+                let b = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_b"), lo, hi, &[a]);
+                let d_hi = (2 * lo - 1).max(lo + 4).min(hi);
+                let d = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_d"), lo, d_hi, &[a, b]);
+                let (prod, di, lo_i, hi_i) = (i128::from(a) * i128::from(b), i128::from(d), i128::from(lo), i128::from(hi));
                 let c0 = di - (prod % di);
-                let lo_i = i128::from(lo);
-                let hi_i = i128::from(hi);
-                let min_m = if c0 >= lo_i {
-                    0i64
-                } else {
-                    ((lo_i - c0 + di - 1) / di) as i64
-                };
+                let min_m = if c0 >= lo_i { 0i64 } else { ((lo_i - c0 + di - 1) / di) as i64 };
                 let max_m = ((hi_i - c0) / di).max(i128::from(min_m)) as i64;
-                let m = tape.choose_range(
-                    ShrinkStage::Leaf,
-                    &format!("{path_prefix}/slot_c_mult"),
-                    min_m,
-                    max_m,
-                );
+                let collide_ms: Vec<i64> = [a, b, d]
+                    .into_iter()
+                    .filter_map(|forb| {
+                        let diff = i128::from(forb) - c0;
+                        (diff >= 0 && diff % di == 0).then(|| (diff / di) as i64)
+                    })
+                    .collect();
+                let m = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_c_mult"), min_m, max_m, &collide_ms);
                 let c = (c0 + i128::from(m) * di) as i64;
-                WordProblemSlotValues {
-                    a,
-                    b,
-                    c,
-                    d: Some(d),
-                    u_distractor,
-                }
+                (a, b, c, Some(d))
             }
         }
         WordProblemDagShape::ChainSub => {
             if band == WordProblemMagnitudeBand::Gsm8kOneDigit {
-                let a =
-                    tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_a"), 6, 9);
-                let b = tape.choose_range(
-                    ShrinkStage::Leaf,
-                    &format!("{path_prefix}/slot_b"),
-                    2,
-                    a - 3,
-                );
-                let c = tape.choose_range(
-                    ShrinkStage::Leaf,
-                    &format!("{path_prefix}/slot_c"),
-                    2,
-                    a - b - 1,
-                );
-                WordProblemSlotValues {
-                    a,
-                    b,
-                    c,
-                    d: None,
-                    u_distractor,
-                }
+                let tuples = one_digit_chain_sub_tuples();
+                let pick = tape.choose_index(ShrinkStage::Leaf, &format!("{path_prefix}/slot_1d_csub"), tuples.len() as u64);
+                let (a, b, c) = tuples[pick];
+                (a, b, c, None)
             } else {
-                let a_lo = (3 * lo).min(hi);
-                let a = tape.choose_range(
-                    ShrinkStage::Leaf,
-                    &format!("{path_prefix}/slot_a"),
-                    a_lo,
-                    hi,
-                );
-                let max_b = (a - lo - 1).min(hi).max(lo);
-                let b = tape.choose_range(
-                    ShrinkStage::Leaf,
-                    &format!("{path_prefix}/slot_b"),
-                    lo,
-                    max_b,
-                );
+                let a_lo = (3 * lo + 2).min(hi);
+                let a = tape.choose_range(ShrinkStage::Leaf, &format!("{path_prefix}/slot_a"), a_lo, hi);
+                let max_b = (a - lo - 2).min(hi).max(lo);
+                let b = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_b"), lo, max_b, &[a]);
                 let max_c = (a - b - 1).min(hi).max(lo);
-                let c = tape.choose_range(
-                    ShrinkStage::Leaf,
-                    &format!("{path_prefix}/slot_c"),
-                    lo,
-                    max_c,
-                );
-                WordProblemSlotValues {
-                    a,
-                    b,
-                    c,
-                    d: None,
-                    u_distractor,
-                }
+                let c = choose_distinct_in_range(tape, &format!("{path_prefix}/slot_c"), lo, max_c, &[a, b]);
+                (a, b, c, None)
             }
         }
-    }
+    };
+
+    let u_distractor = if has_distractor {
+        let ans = dag_shape.evaluate_exact(a, b, c, d).unwrap_or(0);
+        let mut forbidden = vec![a, b, c, ans];
+        if let Some(dv) = d {
+            forbidden.push(dv);
+        }
+        Some(choose_distinct_in_range(tape, &format!("{path_prefix}/slot_u"), lo, hi, &forbidden))
+    } else {
+        None
+    };
+
+    WordProblemSlotValues { a, b, c, d, u_distractor }
 }
 
 /// `proptest` strategy spanning all `7` magnitude bands (`1`-digit `GSM8K` to `7`-digit `GSM-Hard`),
@@ -256,15 +224,11 @@ pub fn arb_word_problem_instance_in_band(
         partition.permits_primary_fit_or_dev_render(),
         "arb_word_problem_instance_in_band requires CalibrationFit or InternalDev"
     );
-    let band_idx = WordProblemMagnitudeBand::ALL
-        .iter()
-        .position(|&b| b == band)
-        .unwrap_or(0) as i64;
+    let band_idx = WordProblemMagnitudeBand::ALL.iter().position(|&b| b == band).unwrap_or(0) as i64;
     (any::<u64>(), 0u64..100_000u64).prop_map(move |(seed, idx)| {
         let root_id = LatentRootId::new(partition, CategoryDomainKind::Reduction, seed, idx);
         let mut tape = ChoiceTape::new(root_id);
-        tape.forced_overrides
-            .insert("word_shell/magnitude_band".to_owned(), band_idx);
+        tape.forced_overrides.insert("word_shell/magnitude_band".to_owned(), band_idx);
         let inst = instantiate_word_problem(&mut tape)
             .expect("valid band-pinned word-problem instantiation");
         (inst, tape)

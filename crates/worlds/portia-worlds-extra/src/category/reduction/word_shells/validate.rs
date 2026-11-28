@@ -249,15 +249,21 @@ pub fn validate_word_problem_shell(shell: &WordProblemShell) -> Result<(), WordS
     let padded_lower = format!(" {} ", trimmed_tmpl.to_lowercase());
     let lang_banned: &[&str] = match shell.language {
         WordShellLanguage::En => &[
-            "a {a}", "an {a}", "a {b}", "an {b}", "a {c}", "an {c}", "a {d}", "an {d}", "a {u}",
-            "an {u}", "and {a} ", "and {b} ", "and {c} ", "and {d} ", "another ", "one more",
-            "per week", "per month", "per hour",
+            " a {a}", " an {a}", " a {b}", " an {b}", " a {c}", " an {c}", " a {d}", " an {d}",
+            " a {u}", " an {u}", " and {a} ", " and {b} ", " and {c} ", " and {d} ", " and {u} ",
+            " or {a} ", " or {b} ", " or {c} ", " or {d} ", " or {u} ", "{a} and {", "{b} and {",
+            "{c} and {", "another ", "one more", "per week", "per month", "per hour",
         ],
-        WordShellLanguage::Es => &["por semana", "por mes", "por hora"],
+        WordShellLanguage::Es => &[
+            "por semana", "por mes", "por hora", "{a} y {", "{b} y {", "{c} y {",
+        ],
         WordShellLanguage::Fr => &[
             "tous les deux", "toutes les deux", "par semaine", "par mois", "par heure",
+            "{a} et {", "{b} et {", "{c} et {",
         ],
-        WordShellLanguage::De => &["pro woche", "pro monat", "pro stunde"],
+        WordShellLanguage::De => &[
+            "pro woche", "pro monat", "pro stunde", "{a} und {", "{b} und {", "{c} und {",
+        ],
         WordShellLanguage::Ja => &[
             "倍", "半分", "半数", "ペア", "ダース", "両方", "双", "対", "組", "週間", "時間",
         ],

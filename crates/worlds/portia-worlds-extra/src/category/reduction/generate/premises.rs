@@ -527,7 +527,8 @@ pub(super) fn build_exact_rational_dag(
 ) {
     let entities = draw_distinct_entities(tape, EntityRole::MetricBearer, 3, "world/rat_ent");
     let v1 = tape.choose_range(ShrinkStage::Leaf, "world/leaf/rat_v1", 4, 85);
-    let v2 = tape.choose_range(ShrinkStage::Leaf, "world/leaf/rat_v2", 3, 60);
+    let v2_raw = tape.choose_range(ShrinkStage::Leaf, "world/leaf/rat_v2", 3, 59);
+    let v2 = if v2_raw >= v1 { v2_raw + 1 } else { v2_raw };
     let quadratic = tape.choose_bool(ShrinkStage::Leaf, "world/leaf/rat_quadratic");
     let include_dual = tape.choose_bool(ShrinkStage::Container, "world/container/rat_dual_method");
 

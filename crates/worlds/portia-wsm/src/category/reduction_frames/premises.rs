@@ -180,12 +180,14 @@ fn render_premise_node(
             entity,
             start_tick,
             end_tick,
-        } => format!(
-            "Blackout held by {} forbids any overlap with [{}, {}] (the chosen window must end at or before {start_tick}, or start at or after {end_tick}).",
-            resolve_entity_ident(entities, *entity),
-            format_tick_with_unit(*start_tick, interval_unit, false),
-            format_tick_with_unit(*end_tick, interval_unit, false)
-        ),
+        } => {
+            let s_fmt = format_tick_with_unit(*start_tick, interval_unit, false);
+            let e_fmt = format_tick_with_unit(*end_tick, interval_unit, false);
+            format!(
+                "Blackout held by {} forbids any overlap with [{s_fmt}, {e_fmt}] (the chosen window must end at or before {s_fmt}, or start at or after {e_fmt}).",
+                resolve_entity_ident(entities, *entity),
+            )
+        }
         PremiseRule::IntervalDuration { required_ticks } => format!(
             "The scheduled block requires an exact contiguous length of {required_ticks} integer tick(s)."
         ),

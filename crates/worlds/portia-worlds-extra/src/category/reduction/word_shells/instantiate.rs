@@ -381,11 +381,19 @@ pub fn instantiate_word_problem_with_shell(
     })
 }
 
-/// Deterministically instantiate a word problem from `tape` over the embedded `300`-shell bank.
+/// Deterministically instantiate a word problem from `tape` over the scale-matched `Luna` shell bank
+/// (`embedded_high_magnitude` technical/scientific telemetry shells for `5..7`-digit `GSM-Hard` bands,
+/// and `embedded` `300`-shell physical workshop/ledger shells for `1..4`-digit bands).
 pub fn instantiate_word_problem(
     tape: &mut ChoiceTape,
 ) -> Result<InstantiatedWordProblem, WordShellError> {
-    let bank = WordProblemShellBank::embedded();
+    let band_idx = tape.choose_index(
+        ShrinkStage::Leaf,
+        "word_shell/magnitude_band",
+        WordProblemMagnitudeBand::ALL.len() as u64,
+    );
+    let band = WordProblemMagnitudeBand::ALL[band_idx];
+    let bank = WordProblemShellBank::for_magnitude_band(band);
     let candidates = bank.shells_for_partition(tape.root_id.partition)?;
     if candidates.is_empty() {
         return Err(WordShellError::NoMatchingShell {
@@ -398,12 +406,6 @@ pub fn instantiate_word_problem(
         candidates.len() as u64,
     );
     let shell = candidates[shell_idx];
-    let band_idx = tape.choose_index(
-        ShrinkStage::Leaf,
-        "word_shell/magnitude_band",
-        WordProblemMagnitudeBand::ALL.len() as u64,
-    );
-    let band = WordProblemMagnitudeBand::ALL[band_idx];
     let freeform = tape.choose_bool(ShrinkStage::FixedSemantic, "word_shell/freeform_skin");
     let skin = if freeform {
         SurfaceSkin::DirectValueFreeform

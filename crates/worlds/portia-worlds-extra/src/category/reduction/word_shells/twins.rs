@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::slots::choose_distinct_in_range;
 use super::{
     draw_slot_values_for_shape, instantiate_word_problem_with_shell, InstantiatedWordProblem,
     WordProblemDagShape, WordProblemFraming, WordProblemMagnitudeBand, WordProblemShellBank,
@@ -218,6 +219,14 @@ pub fn generate_word_shell_twin_from_tapes(
 
     match recipe {
         WordShellTwinRecipe::FramingFlip => {
+            let band_idx = left_tape.choose_index(
+                ShrinkStage::Leaf,
+                "word_twin/band",
+                WordProblemMagnitudeBand::ALL.len() as u64,
+            );
+            let band = WordProblemMagnitudeBand::ALL[band_idx];
+            let active_bank = WordProblemShellBank::for_magnitude_band(band);
+
             let f_left_idx = left_tape.choose_index(
                 ShrinkStage::FixedSemantic,
                 "word_twin/framing_left",
@@ -232,10 +241,20 @@ pub fn generate_word_shell_twin_from_tapes(
             let f_right = WordProblemFraming::CLEAN_FRAMINGS
                 [(f_left_idx + 1 + f_right_off) % WordProblemFraming::CLEAN_FRAMINGS.len()];
 
-            let left_pool =
-                bank.shells_matching(partition, None, Some(f_left), Some(dag_shape), Some(false))?;
-            let right_pool =
-                bank.shells_matching(partition, None, Some(f_right), Some(dag_shape), Some(false))?;
+            let left_pool = active_bank.shells_matching(
+                partition,
+                None,
+                Some(f_left),
+                Some(dag_shape),
+                Some(false),
+            )?;
+            let right_pool = active_bank.shells_matching(
+                partition,
+                None,
+                Some(f_right),
+                Some(dag_shape),
+                Some(false),
+            )?;
 
             let l_pick = left_tape.choose_index(
                 ShrinkStage::Leaf,
@@ -262,12 +281,6 @@ pub fn generate_word_shell_twin_from_tapes(
             );
             let right_shell = eff_right_pool[r_pick];
 
-            let band_idx = left_tape.choose_index(
-                ShrinkStage::Leaf,
-                "word_twin/band",
-                WordProblemMagnitudeBand::ALL.len() as u64,
-            );
-            let band = WordProblemMagnitudeBand::ALL[band_idx];
             let slots =
                 draw_slot_values_for_shape(&mut left_tape, dag_shape, band, false, "word_twin/slots");
             let mut right_tape = fork_right_tape(&left_tape, right_overrides);
@@ -317,6 +330,13 @@ pub fn generate_word_shell_twin_from_tapes(
             })
         }
         WordShellTwinRecipe::MultilingualFlip => {
+            let band = WordProblemMagnitudeBand::ALL[left_tape.choose_index(
+                ShrinkStage::Leaf,
+                "word_twin/band",
+                WordProblemMagnitudeBand::ALL.len() as u64,
+            )];
+            let active_bank = WordProblemShellBank::for_magnitude_band(band);
+
             let l_idx = left_tape.choose_index(
                 ShrinkStage::FixedSemantic,
                 "word_twin/lang_left",
@@ -331,14 +351,14 @@ pub fn generate_word_shell_twin_from_tapes(
             let lang_right =
                 WordShellLanguage::ALL[(l_idx + 1 + r_off) % WordShellLanguage::ALL.len()];
 
-            let left_pool = bank.shells_matching(
+            let left_pool = active_bank.shells_matching(
                 partition,
                 Some(lang_left),
                 None,
                 Some(dag_shape),
                 Some(false),
             )?;
-            let right_pool = bank.shells_matching(
+            let right_pool = active_bank.shells_matching(
                 partition,
                 Some(lang_right),
                 None,
@@ -367,11 +387,6 @@ pub fn generate_word_shell_twin_from_tapes(
                 eff_right_pool.len() as u64,
             )];
 
-            let band = WordProblemMagnitudeBand::ALL[left_tape.choose_index(
-                ShrinkStage::Leaf,
-                "word_twin/band",
-                WordProblemMagnitudeBand::ALL.len() as u64,
-            )];
             let slots =
                 draw_slot_values_for_shape(&mut left_tape, dag_shape, band, false, "word_twin/slots");
             let mut right_tape = fork_right_tape(&left_tape, right_overrides);
@@ -501,7 +516,14 @@ pub fn generate_word_shell_twin_from_tapes(
             })
         }
         WordShellTwinRecipe::RedHerringDistractor => {
-            let noisy_pool = bank.shells_matching(
+            let band = WordProblemMagnitudeBand::ALL[left_tape.choose_index(
+                ShrinkStage::Leaf,
+                "word_twin/band",
+                WordProblemMagnitudeBand::ALL.len() as u64,
+            )];
+            let active_bank = WordProblemShellBank::for_magnitude_band(band);
+
+            let noisy_pool = active_bank.shells_matching(
                 partition,
                 None,
                 Some(WordProblemFraming::NoisyNarrativeRedHerring),
@@ -514,7 +536,7 @@ pub fn generate_word_shell_twin_from_tapes(
                 noisy_pool.len() as u64,
             )];
             // Every `(partition, language, dag_shape)` cell is guaranteed >= 1 clean shell!
-            let clean_pool = bank.shells_matching(
+            let clean_pool = active_bank.shells_matching(
                 partition,
                 Some(noisy_shell.language),
                 None,
@@ -527,11 +549,6 @@ pub fn generate_word_shell_twin_from_tapes(
                 clean_pool.len() as u64,
             )];
 
-            let band = WordProblemMagnitudeBand::ALL[left_tape.choose_index(
-                ShrinkStage::Leaf,
-                "word_twin/band",
-                WordProblemMagnitudeBand::ALL.len() as u64,
-            )];
             let clean_slots = draw_slot_values_for_shape(
                 &mut left_tape,
                 dag_shape,
@@ -541,8 +558,20 @@ pub fn generate_word_shell_twin_from_tapes(
             );
             let mut right_tape = fork_right_tape(&left_tape, right_overrides);
             let (u_lo, u_hi) = band.inclusive_bounds();
-            let distractor_u =
-                right_tape.choose_range(ShrinkStage::Leaf, "word_twin/distractor_u", u_lo, u_hi);
+            let ans = dag_shape
+                .evaluate_exact(clean_slots.a, clean_slots.b, clean_slots.c, clean_slots.d)
+                .unwrap_or(0);
+            let mut u_forbidden = vec![clean_slots.a, clean_slots.b, clean_slots.c, ans];
+            if let Some(dv) = clean_slots.d {
+                u_forbidden.push(dv);
+            }
+            let distractor_u = choose_distinct_in_range(
+                &mut right_tape,
+                "word_twin/distractor_u",
+                u_lo,
+                u_hi,
+                &u_forbidden,
+            );
             let mut noisy_slots = clean_slots;
             noisy_slots.u_distractor = Some(distractor_u);
 

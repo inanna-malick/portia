@@ -127,7 +127,13 @@ fn format_unit_var(
     match unit {
         QuantityUnit::Dimensionless => base_tok,
         QuantityUnit::Items => {
-            if convert {
+            if value.num.abs() >= value.den.saturating_mul(10_000) {
+                if convert {
+                    format!("{base_tok} telemetry packets (1 telemetry packet = 1 batch unit)")
+                } else {
+                    format!("{base_tok} batch units")
+                }
+            } else if convert {
                 if let Some(ml) = value.checked_mul(RationalValue::from_int(1000)) {
                     format!(
                         "{} mL ({} L batch units, 1000 mL = 1 L = 1 item)",
