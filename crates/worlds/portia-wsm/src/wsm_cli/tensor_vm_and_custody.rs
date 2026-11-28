@@ -235,8 +235,9 @@ fn parse_tensor_vm_mode(raw: &str) -> Result<VmMode> {
         "boolean" => Ok(VmMode::Boolean),
         "dyck" => Ok(VmMode::Dyck),
         "sequence_sort" => Ok(VmMode::SequenceSort),
+        "auto" => Ok(VmMode::Auto),
         other => bail!(
-            "invalid --mode {other:?}; expected `arithmetic`, `boolean`, `dyck`, or `sequence_sort`"
+            "invalid --mode {other:?}; expected `arithmetic`, `boolean`, `dyck`, `sequence_sort`, or `auto`"
         ),
     }
 }
@@ -344,6 +345,21 @@ pub(super) fn run_compile_tensor_vm_cmd(
             .with_context(|| format!("failed parsing --config-json {}", cfg_path.display()))?
     } else if ifeval_universal {
         TensorVmConfig::ifeval_universal(parsed_norm_kind)
+    } else if parsed_mode == VmMode::Auto {
+        let auto_dyck_out = if dyck_output.trim().eq_ignore_ascii_case("complete_closing") {
+            DyckOutputKind::CompleteClosingSpaced
+        } else {
+            parsed_dyck_output
+        };
+        TensorVmConfig {
+            mode: VmMode::Auto,
+            division_mode: parsed_division_mode,
+            dyck_output: auto_dyck_out,
+            sort_separator: parsed_sort_separator,
+            norm_kind: parsed_norm_kind,
+            step_prompt_tokens: true,
+            ..TensorVmConfig::default()
+        }
     } else {
         TensorVmConfig {
             mode: parsed_mode,
@@ -351,6 +367,7 @@ pub(super) fn run_compile_tensor_vm_cmd(
             dyck_output: parsed_dyck_output,
             sort_separator: parsed_sort_separator,
             norm_kind: parsed_norm_kind,
+            step_prompt_tokens: parsed_mode == VmMode::Dyck,
             ..TensorVmConfig::default()
         }
     };

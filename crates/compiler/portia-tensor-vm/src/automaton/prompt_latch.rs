@@ -15,24 +15,9 @@ const PROMPT_WORD_NUMBERS: &[(&str, i32)] = &[
     ("eight", 8),
     ("nine", 9),
     ("ten", 10),
-    ("eleven", 11),
     ("twelve", 12),
-    ("thirteen", 13),
-    ("fourteen", 14),
     ("fifteen", 15),
-    ("sixteen", 16),
-    ("seventeen", 17),
-    ("eighteen", 18),
-    ("nineteen", 19),
     ("twenty", 20),
-    ("thirty", 30),
-    ("forty", 40),
-    ("fifty", 50),
-    ("sixty", 60),
-    ("seventy", 70),
-    ("eighty", 80),
-    ("ninety", 90),
-    ("hundred", 100),
 ];
 
 pub(super) struct PromptIntAutomaton {
@@ -155,20 +140,25 @@ const fn pattern_char_to_prompt_sym(b: u8) -> usize {
 }
 
 fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
-    const INLINE_NUM_WORDS: &[&str] = &[
-        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-    ];
     let raw_specs: &[(PromptRuleId, &[&str])] = &[
         (
             PromptRuleId::NoComma,
             &[
-                " no commas",
-                " without commas",
-                " without any commas",
-                " using commas",
-                " use commas",
-                " use any commas",
-                " avoid commas",
+                " no comma",
+                " without comma",
+                " without any comma",
+                " using comma",
+                " using any comma",
+                " use comma",
+                " use any comma",
+                " use of comma",
+                " use of any comma",
+                " avoid comma",
+                " avoid any comma",
+                " include comma",
+                " include any comma",
+                " contain comma",
+                " contain any comma",
             ],
         ),
         (
@@ -176,23 +166,43 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
             &[
                 " all lowercase",
                 " in lowercase",
+                " in all lowercase",
                 " lowercase letters only",
                 " only lowercase",
+                " only use lowercase",
                 " no capital letters",
                 " any capital letters",
+                " without capital letters",
+                " without using capital",
+                " letters are lowercase",
+                " letters lowercased",
+                " lower case letters",
+                " in lowercases",
+                " is capitalized whatsoever",
             ],
         ),
         (
             PromptRuleId::UppercaseEnglish,
             &[
-                " all capital letters",
+                " response should be in all capital",
+                " and in all capital",
+                " response in all capital",
+                " in all capital letters and in english",
+                " answer in all capital",
+                " answer in all caps",
+                " reply in all caps",
+                " use all capital letters",
                 " all uppercase",
                 " in uppercase",
-                " in all caps",
                 " capital letters only",
                 " only capital letters",
+                " only use capital letters",
                 " uppercase letters only",
                 " no lowercase letters",
+                " contain lowercase letters",
+                " response should be capitalized",
+                " capitalize all your words",
+                " capitalize every letter",
             ],
         ),
         (
@@ -201,17 +211,23 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
                 " in double quot",
                 " with double quot",
                 " double quotation marks",
+                " double quotes around",
+                " double quotes should",
             ],
         ),
         (
             PromptRuleId::Postscript,
             &[
                 " a postscript",
+                " a post script",
                 " start with p.s",
                 " starting with p.s",
                 " starts with p.s",
+                " p.s at the end",
+                " p.s. at the end",
             ],
         ),
+        (PromptRuleId::PostscriptPps, &[" p.p.s"]),
         (
             PromptRuleId::JsonFormat,
             &[
@@ -220,6 +236,9 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
                 " response in json",
                 " be in json",
                 " valid json",
+                " as a json",
+                " contain a json",
+                " one json block",
             ],
         ),
         (
@@ -231,78 +250,102 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
             &[
                 " two different responses",
                 " two responses",
-                " 6 asterisk",
+                " two critiques",
                 " six asterisk",
                 "******",
             ],
         ),
         (
-            PromptRuleId::MinWords,
+            PromptRuleId::StarParagraphsMarker,
+            &["***", " three asterisk", " markdown divider"],
+        ),
+        (
+            PromptRuleId::ExactNlParagraphsMarker,
+            &[" two new lines", " 2 new lines"],
+        ),
+        (
+            PromptRuleId::CapWordClause,
             &[
-                " at least # word",
-                " minimum of # word",
-                " no fewer than # word",
+                " words with all cap",
+                " words in all cap",
+                " words be in all cap",
+                " words with cap",
+                " all caps words",
+                " capitalized words",
+                " stress words",
             ],
         ),
         (
-            PromptRuleId::GtWords,
-            &[" more than # word", " over # word"],
-        ),
-        (
-            PromptRuleId::LtWords,
-            &[" less than # word", " fewer than # word", " under # word"],
-        ),
-        (
-            PromptRuleId::LeWords,
+            PromptRuleId::ForbidWordCue,
             &[
-                " at most # word",
-                " no more than # word",
-                " maximum of # word",
+                " not say the word",
+                " not use the word",
+                " not include the word",
+                " not include the keyword",
+                " don't include the keyword",
+                " not include keyword",
+                " not mention the word",
+                " without using the word",
+                " without saying the word",
+                " avoid the word",
+                " avoid the keyword",
             ],
         ),
         (
-            PromptRuleId::MinSentences,
+            PromptRuleId::BanLetterCue,
             &[
-                " at least # sentence",
-                " contain # sentence",
-                " write # sentence",
-                " in # sentence",
+                " not include the letter",
+                " not contain the letter",
+                " don't contain the letter",
+                " without using the letter",
+                " not use the letter",
+                " without the letter",
             ],
         ),
-        (PromptRuleId::GtSentences, &[" more than # sentence"]),
-        (PromptRuleId::MinParagraphs, &[" # paragraph"]),
         (
-            PromptRuleId::MinBullets,
-            &[
-                " at least # bullet",
-                " # bullet point",
-                " # bullet list",
-                " contain # bullet",
-                " include # bullet",
-            ],
+            PromptRuleId::CmpGe,
+            &[" at least", " minimum of", " no fewer than"],
         ),
-        (PromptRuleId::ExactBullets, &[" exactly # bullet"]),
+        (PromptRuleId::CmpGt, &[" more than", " over"]),
         (
-            PromptRuleId::MinHighlights,
-            &[
-                " # highlighted",
-                " highlight at least # section",
-                " highlight # section",
-            ],
+            PromptRuleId::CmpLt,
+            &[" less than", " fewer than", " under"],
+        ),
+        (
+            PromptRuleId::CmpLe,
+            &[" at most", " no more than", " maximum of", " longer than"],
+        ),
+        (PromptRuleId::CmpExact, &[" exactly"]),
+        (PromptRuleId::UnitWord, &[" word"]),
+        (PromptRuleId::UnitSentence, &[" sentence"]),
+        (PromptRuleId::UnitParagraph, &[" paragraph"]),
+        (
+            PromptRuleId::UnitSection,
+            &[" section", " part", " stanza", " q and a"],
+        ),
+        (PromptRuleId::UnitBullet, &[" bullet"]),
+        (PromptRuleId::UnitHighlight, &[" highlighted"]),
+        (PromptRuleId::UnitPlaceholder, &[" placeholder"]),
+        (PromptRuleId::UnitTime, &[" time"]),
+        (PromptRuleId::PostGeWord, &[" or more word"]),
+        (
+            PromptRuleId::PostLeWord,
+            &[" words or less", " words or fewer"],
+        ),
+        (
+            PromptRuleId::PostLeSentence,
+            &[" sentences or less", " sentences or fewer"],
+        ),
+        (
+            PromptRuleId::HighlightVerb,
+            &[" highlight ", " italicize "],
         ),
     ];
 
     let mut out = Vec::new();
     for &(rule, templates) in raw_specs {
         for &tmpl in templates {
-            if tmpl.contains('#') {
-                out.push((rule, tmpl.to_string()));
-                for &wnum in INLINE_NUM_WORDS {
-                    out.push((rule, tmpl.replace('#', wnum)));
-                }
-            } else {
-                out.push((rule, tmpl.to_string()));
-            }
+            out.push((rule, tmpl.to_string()));
         }
     }
     out
@@ -314,8 +357,23 @@ type PromptSymMealy = (
     Vec<[i32; NUM_PROMPT_SYMS]>,
 );
 
-pub(super) fn build_minimized_prompt_latch_mealy(enabled: bool) -> PromptSymMealy {
-    if !enabled {
+pub(crate) const BBH_RULE_BOOLEAN_BIT: i32 = 1 << 0;
+pub(crate) const BBH_RULE_DYCK_BIT: i32 = 1 << 1;
+
+fn canonical_bbh_auto_patterns() -> Vec<(i32, String)> {
+    vec![
+        (BBH_RULE_BOOLEAN_BIT, " boolean expression".to_string()),
+        (BBH_RULE_BOOLEAN_BIT, " boolean formula".to_string()),
+        (BBH_RULE_DYCK_BIT, " closed properly".to_string()),
+        (BBH_RULE_DYCK_BIT, " dyck".to_string()),
+    ]
+}
+
+pub(super) fn build_minimized_prompt_latch_mealy(
+    enable_ifeval: bool,
+    enable_bbh_auto: bool,
+) -> PromptSymMealy {
+    if !enable_ifeval && !enable_bbh_auto {
         return (
             1,
             vec![[0usize; NUM_PROMPT_SYMS]],
@@ -323,7 +381,14 @@ pub(super) fn build_minimized_prompt_latch_mealy(enabled: bool) -> PromptSymMeal
         );
     }
 
-    let patterns = canonical_prompt_rule_patterns();
+    let patterns: Vec<(i32, String)> = if enable_ifeval {
+        canonical_prompt_rule_patterns()
+            .into_iter()
+            .map(|(r, s)| (r.bit(), s))
+            .collect()
+    } else {
+        canonical_bbh_auto_patterns()
+    };
     let mut goto: Vec<[Option<usize>; NUM_PROMPT_SYMS]> = vec![[None; NUM_PROMPT_SYMS]];
     let mut node_mask: Vec<i32> = vec![0];
     let mut incoming_sym: Vec<usize> = vec![usize::MAX];
@@ -335,7 +400,7 @@ pub(super) fn build_minimized_prompt_latch_mealy(enabled: bool) -> PromptSymMeal
     goto[0][PSYM_SPACE] = Some(1);
     let init_raw_state = 1usize;
 
-    for (rule, pat) in &patterns {
+    for (rule_bit, pat) in &patterns {
         let mut cur = 0usize;
         let mut prev_sym = usize::MAX;
         for &b in pat.as_bytes() {
@@ -356,7 +421,7 @@ pub(super) fn build_minimized_prompt_latch_mealy(enabled: bool) -> PromptSymMeal
             };
             cur = nxt;
         }
-        node_mask[cur] |= rule.bit();
+        node_mask[cur] |= *rule_bit;
     }
 
     let raw_n = goto.len();

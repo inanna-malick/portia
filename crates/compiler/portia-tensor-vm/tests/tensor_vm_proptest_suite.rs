@@ -23,8 +23,9 @@ use portia_tensor_vm::{
     compile_tensor_vm_bundle, ConstraintSpec, CounterIndex, DivisionMode, DyckOutputKind,
     MealyAutomatonSpec, NormWeightKind, ReferenceTensorVm, SortSeparator, TensorVmBundle,
     TensorVmConfig, TensorVmStepOutput, VmMode, LATCH_BAN_ASCII_LOWER, LATCH_BAN_ASCII_UPPER,
-    LATCH_BAN_COMMAS, LATCH_JSON_FORMAT, LATCH_REQUIRE_POSTSCRIPT, LATCH_TITLE_DOUBLE_ANGLE,
-    LATCH_TWO_RESPONSES, LATCH_WRAP_DOUBLE_QUOTES, NUM_LAYOUT_COUNTERS,
+    LATCH_BAN_COMMAS, LATCH_JSON_FORMAT, LATCH_POSTSCRIPT_PPS, LATCH_REQUIRE_POSTSCRIPT,
+    LATCH_STAR_PARAGRAPHS, LATCH_TITLE_DOUBLE_ANGLE, LATCH_TWO_RESPONSES,
+    LATCH_WRAP_DOUBLE_QUOTES, NUM_LAYOUT_COUNTERS,
 };
 use proptest::prelude::*;
 use serde::Serialize;
@@ -639,4 +640,77 @@ fn export_ifeval_latch_parity_fixtures_when_env_set() {
     let index_json = serde_json::to_vec_pretty(&all_cases).expect("serialize ifeval parity cases");
     std::fs::write(root.join("ifeval_parity_cases.json"), index_json)
         .expect("write ifeval_parity_cases.json");
+
+    // Export Neon-2 v2 parity fixtures (`VmMode::Auto` 8-lane mixed + `IFEval` v2 & EOS rescue):
+    let auto_cfg = TensorVmConfig {
+        mode: VmMode::Auto,
+        dyck_output: DyckOutputKind::CompleteClosingSpaced,
+        step_prompt_tokens: true,
+        ..TensorVmConfig::default()
+    };
+    let auto_lanes: [&str; 8] = [
+        "User: Determine validity.\nAssistant: Premises hold so valid.<|im_end|>",
+        "User: Calculate.\nAssistant: ((12 - 5) * (8 + 3)) - (-4 * 6) = 101.<|im_end|>",
+        "User: Evaluate the boolean expression.\nAssistant: Remember ( not X ) is False and A = True. So not ( True and False ) is True.<|im_end|>",
+        "User: Make sure parentheses are closed properly.\nInput: ( [ { < ( [ { < ( [ { < ( [ { < ( [ { < ( [ { <\nAssistant: Step 1: ( ; stack: [ {\nSo the answer is > } ] ) > } ] ) > } ] ) > } ] ) > } ] ) > } ] )<|im_end|>",
+        "User: Random boolean formula.\nAssistant: ( False or True ) and ( not False ) = True.<|im_end|>",
+        "User: Dyck sequence.\nInput: [ < (\nAssistant: Thought [ ]\nThe answer is ) > ]<|im_end|>",
+        "User: Math.\nAssistant: 2x - 10 = 20, $50 - $20 = 30.<|im_end|>",
+        "User: Division.\nAssistant: 10 / 3 = 3.333333.<|im_end|>",
+    ];
+    let mut auto_cases = Vec::new();
+    for (tok_label, bundle) in three_bundles(&auto_cfg) {
+        let case_name = format!("bbh_auto_mixed__{tok_label}");
+        bundle.save_to_dir(&root.join(&case_name)).expect("save auto bundle");
+        let v = bundle.lexer.vocab_size;
+        let norm_weight: Vec<f32> = (0..hidden_dim).map(|j| 0.4_f32 + 0.05_f32 * (j as f32)).collect();
+        let lm_head_weight: Vec<f32> = (0..v * hidden_dim)
+            .map(|idx| (((idx * 31 + 7) % 89) as f32 - 44.0_f32) * 0.04_f32)
+            .collect();
+        let mut streams: Vec<Vec<u32>> = auto_lanes
+            .iter()
+            .map(|txt| bundle.lexer.encode_text_greedy(txt).unwrap())
+            .collect();
+        let max_t = streams.iter().map(Vec::len).max().unwrap();
+        let pad_id = bundle.lexer.encode_text_greedy(" ").unwrap()[0];
+        for s in &mut streams {
+            while s.len() < max_t {
+                s.push(pad_id);
+            }
+        }
+        let mut vm = ReferenceTensorVm::new(bundle, batch_size);
+        let mut steps = Vec::with_capacity(max_t);
+        for t in 0..max_t {
+            let in_ids: Vec<u32> = streams.iter().map(|s| s[t]).collect();
+            let st = vm.step_batch(&in_ids).unwrap();
+            let rw = vm.compute_residual_writes(&st, &norm_weight, &lm_head_weight, hidden_dim).unwrap();
+            let lw = vm.compute_emit_logit_writes(&st);
+            steps.push(ExportedStepRecord {
+                input_token_ids: in_ids,
+                emit_active: st.emit_active,
+                emitted_tokens: st.emitted_tokens,
+                layout_state: st.layout_state,
+                kw_state: st.kw_state,
+                counters: st.counters,
+                kw_counters: st.kw_counters,
+                constraint_mask: st.constraint_mask,
+                residual_writes: rw,
+                emit_logit_writes: lw,
+            });
+        }
+        auto_cases.push(ExportedCaseManifest {
+            case_name: case_name.clone(),
+            bundle_subdir: case_name,
+            batch_size,
+            hidden_dim,
+            norm_weight,
+            lm_head_weight,
+            steps,
+        });
+    }
+    std::fs::write(
+        root.join("bbh_auto_parity_cases.json"),
+        serde_json::to_vec_pretty(&auto_cases).unwrap(),
+    )
+    .expect("write bbh_auto_parity_cases.json");
 }

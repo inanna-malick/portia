@@ -5,15 +5,15 @@ use crate::{
         CompiledAluTables, FRAC_LIMBS, MAX_EMIT_TOKENS, NUM_LIMBS, STACK_DEPTH, STACK_WIDTH,
     },
     automaton::{
-        compile_mealy_automaton, CompiledMealyTables, BASE_LAYOUT_COUNTERS, NUM_IFEVAL_TOK_COLS,
-        NUM_LAYOUT_COUNTERS, NUM_STRUCT_COUNTERS,
+        compile_mealy_automaton, CompiledMealyTables, BASE_LAYOUT_COUNTERS, NUM_AUX_COUNTERS,
+        NUM_IFEVAL_EMIT_ROWS, NUM_IFEVAL_TOK_COLS, NUM_LAYOUT_COUNTERS, NUM_STRUCT_COUNTERS,
     },
     lexer::{
         attach_mealy_classes_to_lexer, compile_bpe_chunk_lexer, parse_hf_tokenizer_json_entries,
         CompiledLexerTables, DigitEmitTables, VocabTokenEntry, EMIT_ROW_WIDTH, MICRO_SLOTS,
         NUM_BOOL_KW_STATES, NUM_LEX_ATTRS, NUM_SYMBOL_EMIT_ROWS,
     },
-    TensorVmConfig, TensorVmError, TensorVmManifest,
+    TensorVmConfig, TensorVmError, TensorVmManifest, VmMode,
 };
 use safetensors::tensor::{Dtype, SafeTensors, TensorView};
 use sha2::{Digest, Sha256};
@@ -165,6 +165,11 @@ fn serialize_bundle_safetensors(
             i32_slice_as_le_bytes(&mealy.layout_stop_sentence_bonus),
         ),
         (
+            "layout_state_flags",
+            vec![mealy.num_layout_states],
+            i32_slice_as_le_bytes(&mealy.layout_state_flags),
+        ),
+        (
             "kw_next_state",
             vec![mealy.num_kw_states, mealy.num_kw_classes],
             i32_slice_as_le_bytes(&mealy.kw_next_state),
@@ -187,6 +192,30 @@ fn serialize_bundle_safetensors(
                 NUM_STRUCT_COUNTERS,
             ],
             i32_slice_as_le_bytes(&mealy.struct_deltas),
+        ),
+        (
+            "struct_state_flags",
+            vec![mealy.num_struct_states],
+            i32_slice_as_le_bytes(&mealy.struct_state_flags),
+        ),
+        (
+            "aux_next_state",
+            vec![mealy.num_aux_states, mealy.num_aux_classes],
+            i32_slice_as_le_bytes(&mealy.aux_next_state),
+        ),
+        (
+            "aux_deltas",
+            vec![
+                mealy.num_aux_states,
+                mealy.num_aux_classes,
+                NUM_AUX_COUNTERS,
+            ],
+            i32_slice_as_le_bytes(&mealy.aux_deltas),
+        ),
+        (
+            "aux_stop_bonuses",
+            vec![mealy.num_aux_states, 4],
+            i32_slice_as_le_bytes(&mealy.aux_stop_bonuses),
         ),
         (
             "json_next_state",
@@ -236,7 +265,7 @@ fn serialize_bundle_safetensors(
         ),
         (
             "ifeval_emit_prefixes",
-            vec![2, EMIT_ROW_WIDTH],
+            vec![NUM_IFEVAL_EMIT_ROWS, EMIT_ROW_WIDTH],
             i32_slice_as_le_bytes(&mealy.ifeval_emit_prefixes),
         ),
         (
@@ -303,6 +332,7 @@ pub fn compile_tensor_vm_bundle(
         &is_stop_by_id,
         &config.mealy,
         config.enable_ifeval_prompt_latches,
+        config.mode == VmMode::Auto,
     );
     attach_mealy_classes_to_lexer(&mut lexer, &mealy)?;
     let alu = CompiledAluTables::new(config.mode);
@@ -332,6 +362,9 @@ pub fn compile_tensor_vm_bundle(
         num_keywords: mealy.num_keywords,
         num_struct_states: mealy.num_struct_states,
         num_struct_classes: mealy.num_struct_classes,
+        num_aux_states: mealy.num_aux_states,
+        num_aux_classes: mealy.num_aux_classes,
+        num_ifeval_emit_rows: NUM_IFEVAL_EMIT_ROWS,
         num_json_states: mealy.num_json_states,
         num_json_classes: mealy.num_json_classes,
         json_invalid_state: mealy.json_invalid_state,
@@ -500,6 +533,8 @@ impl TensorVmBundle {
             "layout_stop_sentence_bonus",
             &[manifest.num_layout_states],
         )?;
+        let layout_state_flags =
+            read_i32_tensor(&st, "layout_state_flags", &[manifest.num_layout_states])?;
         let kw_next_state = read_i32_tensor(
             &st,
             "kw_next_state",
@@ -524,6 +559,24 @@ impl TensorVmBundle {
                 NUM_STRUCT_COUNTERS,
             ],
         )?;
+        let struct_state_flags =
+            read_i32_tensor(&st, "struct_state_flags", &[manifest.num_struct_states])?;
+        let aux_next_state = read_i32_tensor(
+            &st,
+            "aux_next_state",
+            &[manifest.num_aux_states, manifest.num_aux_classes],
+        )?;
+        let aux_deltas = read_i32_tensor(
+            &st,
+            "aux_deltas",
+            &[
+                manifest.num_aux_states,
+                manifest.num_aux_classes,
+                NUM_AUX_COUNTERS,
+            ],
+        )?;
+        let aux_stop_bonuses =
+            read_i32_tensor(&st, "aux_stop_bonuses", &[manifest.num_aux_states, 4])?;
         let json_next_state = read_i32_tensor(
             &st,
             "json_next_state",
@@ -567,8 +620,13 @@ impl TensorVmBundle {
                 manifest.num_prompt_latch_classes,
             ],
         )?;
+        let emit_rows = if manifest.num_ifeval_emit_rows > 0 {
+            manifest.num_ifeval_emit_rows
+        } else {
+            NUM_IFEVAL_EMIT_ROWS
+        };
         let ifeval_emit_prefixes =
-            read_i32_tensor(&st, "ifeval_emit_prefixes", &[2, EMIT_ROW_WIDTH])?;
+            read_i32_tensor(&st, "ifeval_emit_prefixes", &[emit_rows, EMIT_ROW_WIDTH])?;
         let tok_constraint_bits = read_i32_tensor(&st, "tok_constraint_bits", &[v])?;
         let tok_ifeval_cls =
             read_i32_tensor(&st, "tok_ifeval_cls", &[v, NUM_IFEVAL_TOK_COLS])?;
@@ -588,6 +646,7 @@ impl TensorVmBundle {
             layout_next_state,
             layout_deltas,
             layout_stop_sentence_bonus,
+            layout_state_flags,
             num_kw_states: manifest.num_kw_states,
             num_kw_classes: manifest.num_kw_classes,
             num_keywords: manifest.num_keywords,
@@ -597,6 +656,12 @@ impl TensorVmBundle {
             num_struct_classes: manifest.num_struct_classes,
             struct_next_state,
             struct_deltas,
+            struct_state_flags,
+            num_aux_states: manifest.num_aux_states,
+            num_aux_classes: manifest.num_aux_classes,
+            aux_next_state,
+            aux_deltas,
+            aux_stop_bonuses,
             num_json_states: manifest.num_json_states,
             num_json_classes: manifest.num_json_classes,
             json_invalid_state: manifest.json_invalid_state,

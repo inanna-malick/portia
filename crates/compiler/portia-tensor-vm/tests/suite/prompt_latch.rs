@@ -439,3 +439,127 @@ proptest! {
         prop_assert_eq!(summaries[1], summaries[2], "Falcon != Phi on {:?}", user_body);
     }
 }
+
+#[test]
+fn ifeval_v2_forbid_words_ban_letter_pps_star_dividers_bold_bullets_and_eos_rescue() {
+    for (tname, bundle) in cached_universal_ifeval_bundles() {
+        let stop_id = bundle.lexer.encode_text_greedy("<|im_end|>").unwrap()[0] as usize;
+        let star_id = bundle.lexer.encode_text_greedy("*").unwrap()[0] as usize;
+        let dot_id = bundle.lexer.encode_text_greedy(".").unwrap()[0] as usize;
+        let q_low_id = bundle.lexer.encode_text_greedy("q").unwrap()[0] as usize;
+        let q_up_id = bundle.lexer.encode_text_greedy("Q").unwrap()[0] as usize;
+        let e_low_id = bundle.lexer.encode_text_greedy("e").unwrap()[0] as usize;
+        let o_low_id = bundle.lexer.encode_text_greedy("o").unwrap()[0] as usize;
+
+        // 1. `forbidden_words` LL(1) capture (`key=2084` guard: "die" + "strawberry" banned, "dose" NOT banned)
+        //    + `ban_letter` ("without the letter q"):
+        let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
+        let s0 = step_text(
+            &mut vm,
+            "<|im_start|>user\nPlease do not use the words die or strawberry in your response, without the letter q, but mention the word \"dose\" for at least 2 times.<|im_end|>\n<|im_start|>assistant\n",
+        );
+        assert_eq!(vm.forbid_cnt[0], 2, "{tname}: expected 2 forbidden words (die, strawberry)");
+        assert_ne!(vm.dyn_ban_letter_mask[0] & (1 << (b'q' - b'a')), 0, "{tname}: q bit");
+        assert!(!s0.constraint_mask[0][q_low_id], "{tname}: 'q' must be masked");
+        assert!(!s0.constraint_mask[0][q_up_id], "{tname}: 'Q' must be masked");
+
+        let s_di = step_text(&mut vm, "We check di");
+        assert!(!s_di.constraint_mask[0][e_low_id], "{tname}: 'e' completing 'die' must be masked");
+        assert!(s_di.constraint_mask[0][o_low_id], "{tname}: 'o' must stay allowed");
+        let s_dose = step_text(&mut vm, "et and dose plus straw");
+        // Final subword completing "strawberry" (`"berry"` on Qwen, `"ry"` after `"ber"` on Falcon):
+        let rem_berry = bundle.lexer.encode_text_greedy("berry").unwrap();
+        let mut cur_st = s_dose;
+        for &btid in &rem_berry[..rem_berry.len() - 1] {
+            cur_st = vm.step_batch(&[btid]).unwrap();
+        }
+        let last_berry_tid = *rem_berry.last().unwrap() as usize;
+        assert!(
+            !cur_st.constraint_mask[0][last_berry_tid],
+            "{tname}: final piece of 'strawberry' must be masked"
+        );
+
+        // 2. `* **Bold**` bullet-start guard + `StarDividers` (`***` exact section count) + `< N sentences` premature-period hold:
+        vm.reset();
+        let _ = step_text(
+            &mut vm,
+            "<|im_start|>user\nWrite at least 3 sections, separated using 3 asterisks ***, with less than 3 sentences, at least 10 words, and 1 bullet point.<|im_end|>\n<|im_start|>assistant\n",
+        );
+        assert_ne!(vm.latch_flags[0] & LATCH_STAR_PARAGRAPHS, 0, "{tname}");
+        assert_eq!(vm.dyn_star_paragraphs[0], 3, "{tname}: '3 asterisks' must not clobber section count");
+        assert_eq!(vm.dyn_max_sentences[0], 2, "{tname}");
+        assert_eq!(vm.dyn_min_words[0], 10, "{tname}");
+        assert_eq!(vm.dyn_min_bullets[0], 1, "{tname}");
+        assert_eq!(vm.dyn_max_bullets[0], 1, "{tname}");
+
+        // After `"\n-"`, merged `" *"` is masked; after `"\n- "`, `"*"` and `" *"` are masked:
+        let sp_star_toks = bundle.lexer.encode_text_greedy(" *").unwrap();
+        let s_dash = step_text(&mut vm, "First short sentence.\n-");
+        if sp_star_toks.len() == 1 {
+            assert!(
+                !s_dash.constraint_mask[0][sp_star_toks[0] as usize],
+                "{tname}: merged ' *' right after '-' must be masked"
+            );
+        }
+        let s_bul = step_text(&mut vm, " ");
+        assert!(!s_bul.constraint_mask[0][star_id], "{tname}: '*' right after '- ' must be masked");
+        if sp_star_toks.len() == 1 {
+            assert!(
+                !s_bul.constraint_mask[0][sp_star_toks[0] as usize],
+                "{tname}: merged ' *' right after '- ' must be masked"
+            );
+        }
+        // With 1 completed sentence and < 10 words, '.' on open 2nd sentence is held back:
+        let s_open2 = step_text(&mut vm, "bullet item");
+        assert!(
+            !s_open2.constraint_mask[0][dot_id],
+            "{tname}: premature 2nd sentence '.' must be masked while words < 10"
+        );
+        let s_sec3 = step_text(&mut vm, " grows past ten total words now\n***\nmiddle part\n***\nfinal part.");
+        assert!(s_sec3.constraint_mask[0][stop_id], "{tname}: 3 star sections + >=10 words + <=2 sents + 1 bullet allows stop");
+        let s_two_stars = step_text(&mut vm, "\n**");
+        assert!(!s_two_stars.constraint_mask[0][star_id], "{tname}: 3rd '***' divider must be masked");
+
+        // 3. `P.P.S.` + `arm_eos_rescue_from_logits` deterministic suffix injection:
+        vm.reset();
+        let _ = step_text(
+            &mut vm,
+            "<|im_start|>user\nAt the end of your response, please add a postscript starting with P.P.S<|im_end|>\n<|im_start|>assistant\n",
+        );
+        assert_ne!(vm.latch_flags[0] & LATCH_POSTSCRIPT_PPS, 0, "{tname}");
+        let s_ps_only = step_text(&mut vm, "Main answer.\nP.S. Not enough.");
+        assert!(!s_ps_only.constraint_mask[0][stop_id], "{tname}: plain P.S. must not satisfy P.P.S.");
+
+        let mut raw_logits = vec![vec![-5.0_f32; bundle.lexer.vocab_size]];
+        raw_logits[0][stop_id] = 25.0;
+        let mut rescued = vm.arm_eos_rescue_from_logits(&raw_logits, &[true]);
+        assert!(rescued.emit_active[0], "{tname}: EOS rescue must arm P.P.S. prefix");
+        let mut drained = Vec::new();
+        while rescued.emit_active[0] {
+            let et = rescued.emitted_tokens[0] as u32;
+            drained.push(et);
+            rescued = vm.step_batch(&[et]).unwrap();
+        }
+        let drained_str = bundle.lexer.decode_tokens(&drained);
+        assert!(
+            matches!(drained_str.as_str(), "\n\nP.P.S. " | "\nP.P.S." | "\nP.P.S" | "PPS:"),
+            "{tname}: unexpected P.P.S. rescue prefix {drained_str:?}"
+        );
+        let s_pps_done = step_text(&mut vm, " Final note.");
+        assert!(s_pps_done.constraint_mask[0][stop_id], "{tname}: rescued P.P.S. unblocks stop");
+
+        // 4. `wrap_double_quotes` with odd inner quote count (`q = 5`) ending in `"` must NOT deadlock:
+        vm.reset();
+        let pre_wq = step_text(
+            &mut vm,
+            "<|im_start|>user\nWrap your entire response with double quotation marks.<|im_end|>\n<|im_start|>assistant\n",
+        );
+        let q_tok = pre_wq.emitted_tokens[0] as u32;
+        let _ = vm.step_batch(&[q_tok]).unwrap();
+        let s_odd_q = step_text(&mut vm, "Title \"One\" and \"unclosed\"\"");
+        assert!(
+            s_odd_q.constraint_mask[0][stop_id],
+            "{tname}: wrap_double_quotes ending in '\"' with odd quote count must allow stop"
+        );
+    }
+}

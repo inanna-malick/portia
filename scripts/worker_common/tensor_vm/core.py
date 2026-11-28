@@ -38,15 +38,32 @@ from .alu import (
     _rst_ssa as _reset_lanes_ssa,
     _set_cols,
 )
+from .ifeval import WORD_HASH_MOD, flush_prompt_captures_ssa, step_ifeval_prompt_ssa
+from .symbolic import _append_emit_ssa, _rst_bool_dyck_ssa, _step_bool_uop_ssa, _step_dyck_uop_ssa
 
-LATCH_SPECS = ((1, 1, 0), (2, 2, 4), (4, 4, 2), (8, 8, 32), (16, 16, 0), (32, 32, 8), (64, 64, 0), (128, 128, 0))
 _COMPILED_PRE_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
 _COMPILED_UOP_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
 _COMPILED_POST_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
 
 
+def _reset_lanes_by_mode_ssa(
+    m: torch.Tensor,
+    lane_mode: torch.Tensor,
+    stack_ram: torch.Tensor,
+    acc: torch.Tensor,
+    regs: torch.Tensor,
+    z_acc: torch.Tensor,
+    z_regs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    is_bd = (lane_mode == 1) | (lane_mode == 2)
+    m_ar, m_bd = m & (~is_bd), m & is_bd
+    stack_ram, acc, regs = _reset_lanes_ssa(m_ar, stack_ram, acc, regs, z_acc, z_regs)
+    return _rst_bool_dyck_ssa(m_bd, stack_ram, acc, regs, z_acc, z_regs)
+
+
 def _clear_gen_ssa(
     m: torch.Tensor,
+    lane_mode: torch.Tensor,
     stack_ram: torch.Tensor,
     acc: torch.Tensor,
     regs: torch.Tensor,
@@ -54,7 +71,9 @@ def _clear_gen_ssa(
     layout_state: torch.Tensor,
     kw_state: torch.Tensor,
     struct_state: torch.Tensor,
+    aux_state: torch.Tensor,
     json_state: torch.Tensor,
+    cur_word_hash: torch.Tensor,
     counters: torch.Tensor,
     kw_counters: torch.Tensor,
     emit_queue: torch.Tensor,
@@ -65,7 +84,10 @@ def _clear_gen_ssa(
     z_acc: torch.Tensor,
     z_regs: torch.Tensor,
 ) -> tuple[torch.Tensor, ...]:
-    stack_ram, acc, regs = _reset_lanes_ssa(m, stack_ram, acc, regs, z_acc, z_regs)
+    keep_dyck = m & (lane_mode == 2) & (regs[:, 14] >= 2)
+    full_rst = m & (~keep_dyck)
+    stack_ram, acc, regs = _reset_lanes_by_mode_ssa(full_rst, lane_mode, stack_ram, acc, regs, z_acc, z_regs)
+    regs = _set_cols(regs, {14: torch.where(keep_dyck, 2, regs[:, 14])})
     return (
         stack_ram,
         acc,
@@ -74,25 +96,17 @@ def _clear_gen_ssa(
         torch.where(m, 0, layout_state),
         torch.where(m, 0, kw_state),
         torch.where(m, 0, struct_state),
+        torch.where(m, 0, aux_state),
         torch.where(m, 0, json_state),
+        torch.where(m, 0, cur_word_hash),
         torch.where(m[:, None], 0, counters),
         torch.where(m[:, None], 0, kw_counters),
-        torch.where(m[:, None], 0, emit_queue),
+        torch.where(full_rst[:, None], 0, emit_queue),
         torch.where(m, 0, emit_len),
         torch.where(m, 0, emit_pos),
         torch.where(m, 0, draining),
         torch.where(m, -1, last_emit),
     )
-
-
-def _append_emit_ssa(
-    m: torch.Tensor, emit_queue: torch.Tensor, rows: torch.Tensor, cur_len: torch.Tensor, idx128: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    n = torch.where(m, rows[:, 0].clamp(0, 4), 0)
-    off = idx128[None, :] - cur_len[:, None]
-    sel = m[:, None] & (off >= 0) & (off < n[:, None])
-    picked = rows[:, 1:5].gather(1, off.clamp(0, 3))
-    return torch.where(sel, picked, emit_queue), (cur_len + n).clamp(0, MAX_EMIT)
 
 
 def _queue_num_ssa(
@@ -150,107 +164,178 @@ def _append_int_frac_ssa(
 
 
 def make_pre_fn(vocab_size: int, enable_latches: bool, mode: int = 0) -> Callable[..., tuple[torch.Tensor, ...]]:
+    if not enable_latches:
+        def _pre_slim_fn(
+            tids: torch.Tensor, act_m: torch.Tensor, lane_mode: torch.Tensor, stack_ram: torch.Tensor, regs: torch.Tensor,
+            acc: torch.Tensor, bool_kw: torch.Tensor, emit_queue: torch.Tensor, emit_len: torch.Tensor, emit_pos: torch.Tensor,
+            draining: torch.Tensor, last_emit: torch.Tensor, layout_state: torch.Tensor, kw_state: torch.Tensor,
+            struct_state: torch.Tensor, aux_state: torch.Tensor, json_state: torch.Tensor, cur_word_hash: torch.Tensor,
+            counters: torch.Tensor, kw_counters: torch.Tensor, turn_state: torch.Tensor, in_assistant: torch.Tensor,
+            p_latch_st: torch.Tensor, z_acc: torch.Tensor, z_regs: torch.Tensor, lexer_table: torch.Tensor,
+            tok_constraint_bits: torch.Tensor, tok_ifeval_cls: torch.Tensor, turn_state_flags: torch.Tensor,
+            turn_events: torch.Tensor, turn_next_state: torch.Tensor, layout_deltas: torch.Tensor,
+            layout_next_state: torch.Tensor, struct_deltas: torch.Tensor, struct_next_state: torch.Tensor,
+            aux_deltas: torch.Tensor, aux_next_state: torch.Tensor, json_next_state: torch.Tensor,
+            kw_deltas: torch.Tensor, kw_next_state: torch.Tensor, prompt_latch_rule_hits: torch.Tensor,
+            prompt_latch_next_state: torch.Tensor,
+        ) -> tuple[torch.Tensor, ...]:
+            in_v = act_m & (tids >= 0) & (tids < vocab_size)
+            oob_dr = act_m & (~in_v) & (draining != 0)
+            safe_tids = torch.where(in_v, tids, 0)
+            row = lexer_table[safe_tids]
+            ic = tok_ifeval_cls[safe_tids]
+            tbits_tok = tok_constraint_bits[safe_tids]
+            prev_tf = turn_state_flags[turn_state]
+            tevt = turn_events[turn_state, ic[:, 2]]
+            nxt_ts = turn_next_state[turn_state, ic[:, 2]]
+            turn_state = torch.where(in_v, nxt_ts, turn_state)
+            now_tf = turn_state_flags[turn_state]
+            raw_now_a = (now_tf & 1) != 0
+            in_assistant = torch.where(in_v, raw_now_a.long(), in_assistant)
+            now_a = in_v & raw_now_a
+            in_p = in_v & ((prev_tf & 2) != 0) & ((now_tf & 2) != 0) & (tevt == 0)
+            if mode == 4:
+                pl_cls = (ic[:, 3] >> 15) & 0x7FFF
+                hits = prompt_latch_rule_hits[p_latch_st, pl_cls]
+                p_latch_st = torch.where(in_p, prompt_latch_next_state[p_latch_st, pl_cls], p_latch_st)
+                to_dy = in_p & ((hits & 2) != 0) & (lane_mode != 2)
+                to_bl = in_p & (~to_dy) & ((hits & 1) != 0) & (lane_mode == 0)
+                sw_m = to_dy | to_bl
+                lane_mode = torch.where(to_dy, 2, torch.where(to_bl, 1, lane_mode))
+                stack_ram, acc, regs = _rst_bool_dyck_ssa(sw_m, stack_ram, acc, regs, z_acc, z_regs)
+                bool_kw = torch.where(sw_m, 0, bool_kw)
+                emit_queue = torch.where(sw_m[:, None], 0, emit_queue)
+                emit_len = torch.where(sw_m, 0, emit_len)
+                emit_pos = torch.where(sw_m, 0, emit_pos)
+                draining = torch.where(sw_m, 0, draining)
+                last_emit = torch.where(sw_m, -1, last_emit)
+            ek_or_eth = in_v & ((tevt == 1) | (tevt == 2) | (tevt == 3))
+            ab = now_a & (~ek_or_eth)
+            (
+                stack_ram, acc, regs, bool_kw, layout_state, kw_state, struct_state, aux_state, json_state,
+                cur_word_hash, counters, kw_counters, emit_queue, emit_len, emit_pos, draining, last_emit,
+            ) = _clear_gen_ssa(
+                ek_or_eth, lane_mode, stack_ram, acc, regs, bool_kw, layout_state, kw_state, struct_state, aux_state, json_state,
+                cur_word_hash, counters, kw_counters, emit_queue, emit_len, emit_pos, draining, last_emit, z_acc, z_regs,
+            )
+            st_cls, a_cls = ic[:, 0] & 0x7FFF, (ic[:, 0] >> 15) & 0x7FFF
+            j_cls, thash = ic[:, 1] & 0x7FFF, (ic[:, 1] >> 15) & 0x7FFF
+            lmul, ladd = ic[:, 5] & 0x7FFF, (ic[:, 5] >> 15) & 0x7FFF
+            d_all = torch.cat([layout_deltas[layout_state, row[:, 22]], struct_deltas[struct_state, st_cls], aux_deltas[aux_state, a_cls]], -1)
+            counters = torch.where(ab[:, None], counters + d_all, counters)
+            layout_state = torch.where(ab, layout_next_state[layout_state, row[:, 22]], layout_state)
+            struct_state = torch.where(ab, struct_next_state[struct_state, st_cls], struct_state)
+            aux_state = torch.where(ab, aux_next_state[aux_state, a_cls], aux_state)
+            json_state = torch.where(ab, json_next_state[json_state, j_cls], json_state)
+            kw_counters = torch.where(ab[:, None], kw_counters + kw_deltas[kw_state, row[:, 23]], kw_counters)
+            kw_state = torch.where(ab, kw_next_state[kw_state, row[:, 23]], kw_state)
+            nxt_wh = torch.where((tbits_tok & 512) == 0, 0, torch.where(thash != 0, thash, (cur_word_hash * lmul + ladd) % WORD_HASH_MOD))
+            cur_word_hash = torch.where(ab, nxt_wh, cur_word_hash)
+            act_alu = ab | (in_p & (lane_mode == 2))
+            in_dr = act_alu & (draining != 0)
+            echo = in_dr & (safe_tids == last_emit)
+            echo_more = echo & (emit_pos < emit_len)
+            echo_tok = emit_queue.gather(1, emit_pos.clamp(0, MAX_EMIT - 1)[:, None]).squeeze(1)
+            emit_pos = torch.where(echo_more, emit_pos + 1, emit_pos)
+            last_emit = torch.where(echo_more, echo_tok, torch.where(echo, -1, last_emit))
+            draining = torch.where(echo & (~echo_more), 0, draining)
+            regs = _set_cols(regs, {2: torch.where(echo & (~echo_more) & (lane_mode != 0) & (regs[:, 2] == 6), 5, regs[:, 2])})
+            mis = in_dr & (~echo)
+            draining, emit_pos, emit_len = torch.where(mis, 0, draining), torch.where(mis, 0, emit_pos), torch.where(mis, 0, emit_len)
+            last_emit = torch.where(mis, -1, last_emit)
+            stack_ram, acc, regs = _reset_lanes_by_mode_ssa(mis, lane_mode, stack_ram, acc, regs, z_acc, z_regs)
+            run_alu = act_alu & (~echo)
+            regs = _set_cols(regs, {2: torch.where(run_alu & (lane_mode == 0) & (regs[:, 2] == 6), 5, regs[:, 2])})
+            return (
+                row, run_alu, oob_dr, lane_mode, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining, last_emit,
+                layout_state, kw_state, struct_state, aux_state, json_state, cur_word_hash, counters, kw_counters, turn_state, in_assistant, p_latch_st,
+            )
+
+        return _pre_slim_fn
+
     def _pre_fn(
-        tids: torch.Tensor,
-        act_m: torch.Tensor,
-        stack_ram: torch.Tensor,
-        regs: torch.Tensor,
-        acc: torch.Tensor,
-        bool_kw: torch.Tensor,
-        emit_queue: torch.Tensor,
-        emit_len: torch.Tensor,
-        emit_pos: torch.Tensor,
-        draining: torch.Tensor,
-        last_emit: torch.Tensor,
-        layout_state: torch.Tensor,
-        kw_state: torch.Tensor,
-        struct_state: torch.Tensor,
-        json_state: torch.Tensor,
-        counters: torch.Tensor,
-        kw_counters: torch.Tensor,
-        turn_state: torch.Tensor,
-        in_assistant: torch.Tensor,
-        p_latch_st: torch.Tensor,
-        p_int_st: torch.Tensor,
-        p_dig_acc: torch.Tensor,
-        last_prompt_int: torch.Tensor,
-        latch_flags: torch.Tensor,
-        dyn_min_w: torch.Tensor,
-        dyn_max_w: torch.Tensor,
-        dyn_min_s: torch.Tensor,
-        dyn_min_p: torch.Tensor,
-        dyn_min_b: torch.Tensor,
-        dyn_max_b: torch.Tensor,
-        dyn_min_h: torch.Tensor,
-        z_acc: torch.Tensor,
-        z_regs: torch.Tensor,
-        lexer_table: torch.Tensor,
-        tok_ifeval_cls: torch.Tensor,
-        turn_state_flags: torch.Tensor,
-        turn_events: torch.Tensor,
-        turn_next_state: torch.Tensor,
-        layout_deltas: torch.Tensor,
-        layout_next_state: torch.Tensor,
-        struct_deltas: torch.Tensor,
-        struct_next_state: torch.Tensor,
-        json_next_state: torch.Tensor,
-        kw_deltas: torch.Tensor,
-        kw_next_state: torch.Tensor,
-        alu_pow10: torch.Tensor,
-        prompt_int_act: torch.Tensor,
-        prompt_latch_rule_hits: torch.Tensor,
-        prompt_latch_next_state: torch.Tensor,
-        ifeval_emit_prefixes: torch.Tensor,
+        tids: torch.Tensor, act_m: torch.Tensor, lane_mode: torch.Tensor, stack_ram: torch.Tensor, regs: torch.Tensor,
+        acc: torch.Tensor, bool_kw: torch.Tensor, emit_queue: torch.Tensor, emit_len: torch.Tensor, emit_pos: torch.Tensor,
+        draining: torch.Tensor, last_emit: torch.Tensor, layout_state: torch.Tensor, kw_state: torch.Tensor,
+        struct_state: torch.Tensor, aux_state: torch.Tensor, json_state: torch.Tensor, cur_word_hash: torch.Tensor,
+        counters: torch.Tensor, kw_counters: torch.Tensor, turn_state: torch.Tensor, in_assistant: torch.Tensor,
+        p_latch_st: torch.Tensor, p_int_st: torch.Tensor, p_dig_acc: torch.Tensor, last_prompt_int: torch.Tensor,
+        latch_flags: torch.Tensor, dyn_min_w: torch.Tensor, dyn_max_w: torch.Tensor, dyn_min_s: torch.Tensor,
+        dyn_max_s: torch.Tensor, dyn_min_p: torch.Tensor, dyn_max_p: torch.Tensor, dyn_star_p: torch.Tensor,
+        dyn_cand_sec: torch.Tensor, dyn_min_b: torch.Tensor, dyn_max_b: torch.Tensor, dyn_min_h: torch.Tensor,
+        dyn_min_ph: torch.Tensor, dyn_min_cap: torch.Tensor, dyn_max_cap: torch.Tensor, dyn_ban_let: torch.Tensor,
+        forbid_hashes: torch.Tensor, forbid_cnt: torch.Tensor, p_layout_st: torch.Tensor, p_word_idx: torch.Tensor,
+        p_num_word_idx: torch.Tensor, p_cmp_kind: torch.Tensor, in_cap_cls: torch.Tensor, in_hl_cls: torch.Tensor,
+        p_fm: torch.Tensor, p_cwh: torch.Tensor, p_lm: torch.Tensor, p_lh: torch.Tensor, p_lma: torch.Tensor,
+        z_acc: torch.Tensor, z_regs: torch.Tensor, idx8: torch.Tensor, lexer_table: torch.Tensor,
+        tok_constraint_bits: torch.Tensor, tok_ifeval_cls: torch.Tensor, turn_state_flags: torch.Tensor,
+        turn_events: torch.Tensor, turn_next_state: torch.Tensor, layout_deltas: torch.Tensor,
+        layout_next_state: torch.Tensor, struct_deltas: torch.Tensor, struct_next_state: torch.Tensor,
+        aux_deltas: torch.Tensor, aux_next_state: torch.Tensor, json_next_state: torch.Tensor,
+        kw_deltas: torch.Tensor, kw_next_state: torch.Tensor, alu_pow10: torch.Tensor, prompt_int_act: torch.Tensor,
+        prompt_latch_rule_hits: torch.Tensor, prompt_latch_next_state: torch.Tensor, ifeval_emit_prefixes: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         in_v = act_m & (tids >= 0) & (tids < vocab_size)
         oob_dr = act_m & (~in_v) & (draining != 0)
         safe_tids = torch.where(in_v, tids, 0)
-        row, ic = lexer_table[safe_tids], tok_ifeval_cls[safe_tids]
-        prev_tf, tevt, nxt_ts = turn_state_flags[turn_state], turn_events[turn_state, ic[:, 2]], turn_next_state[turn_state, ic[:, 2]]
+        row = lexer_table[safe_tids]
+        ic = tok_ifeval_cls[safe_tids]
+        tbits_tok = tok_constraint_bits[safe_tids]
+        prev_tf = turn_state_flags[turn_state]
+        tevt = turn_events[turn_state, ic[:, 2]]
+        nxt_ts = turn_next_state[turn_state, ic[:, 2]]
         turn_state = torch.where(in_v, nxt_ts, turn_state)
         now_tf = turn_state_flags[turn_state]
         raw_now_a = (now_tf & 1) != 0
         in_assistant = torch.where(in_v, raw_now_a.long(), in_assistant)
         now_a = in_v & raw_now_a
         in_p = in_v & ((prev_tf & 2) != 0) & ((now_tf & 2) != 0) & (tevt == 0)
+
         if enable_latches:
-            ia, hits = prompt_int_act[p_int_st, ic[:, 3]], prompt_latch_rule_hits[p_latch_st, ic[:, 4]]
-            pd, fd, cd = row[:, 19] > 0, (row[:, 18] != 0) | (p_int_st == 0), (row[:, 18] == 0) & (p_int_st == 1)
-            cv = (p_dig_acc * alu_pow10[row[:, 19].clamp(0, 4)] + row[:, 20]).clamp(0, 99999)
-            nst = torch.where(pd, torch.where(fd | cd, 1, 2), ia[:, 0])
-            last_prompt_int = torch.where(
-                in_p & torch.where(pd, fd | cd, ia[:, 3] >= 0),
-                torch.where(pd, torch.where(fd, row[:, 20], cv), (p_dig_acc * ia[:, 3] + ia[:, 4]).clamp(0, 99999)),
-                last_prompt_int,
+            (
+                p_latch_st, p_int_st, p_dig_acc, last_prompt_int, latch_flags,
+                dyn_min_w, dyn_max_w, dyn_min_s, dyn_max_s, dyn_min_p, dyn_max_p, dyn_star_p, dyn_cand_sec,
+                dyn_min_b, dyn_max_b, dyn_min_h, dyn_min_ph, dyn_min_cap, dyn_max_cap, dyn_ban_let,
+                forbid_hashes, forbid_cnt, p_layout_st, p_word_idx, p_num_word_idx, p_cmp_kind,
+                in_cap_cls, in_hl_cls, p_fm, p_cwh, p_lm, p_lh, p_lma,
+            ) = step_ifeval_prompt_ssa(
+                in_p, row, ic, tbits_tok, p_latch_st, p_int_st, p_dig_acc, last_prompt_int, latch_flags,
+                dyn_min_w, dyn_max_w, dyn_min_s, dyn_max_s, dyn_min_p, dyn_max_p, dyn_star_p, dyn_cand_sec,
+                dyn_min_b, dyn_max_b, dyn_min_h, dyn_min_ph, dyn_min_cap, dyn_max_cap, dyn_ban_let,
+                forbid_hashes, forbid_cnt, p_layout_st, p_word_idx, p_num_word_idx, p_cmp_kind,
+                in_cap_cls, in_hl_cls, p_fm, p_cwh, p_lm, p_lh, p_lma, idx8,
+                layout_deltas, layout_next_state, alu_pow10, prompt_int_act,
+                prompt_latch_rule_hits, prompt_latch_next_state,
             )
-            p_dig_acc = torch.where(
-                in_p,
-                torch.where(pd, torch.where(fd, row[:, 20], torch.where(cd, cv, 0)), (p_dig_acc * ia[:, 1] + ia[:, 2]).clamp(0, 99999)),
-                p_dig_acc,
-            )
-            p_int_st = torch.where(in_p, nst, p_int_st)
-            p_latch_st = torch.where(in_p, prompt_latch_next_state[p_latch_st, ic[:, 4]], p_latch_st)
-            for bit, s_m, c_m in LATCH_SPECS:
-                latch_flags = torch.where(in_p & ((hits & bit) != 0), (latch_flags & (~c_m)) | s_m, latch_flags)
-            n, np = last_prompt_int, in_p & (last_prompt_int > 0)
-            mx = lambda c, f, v: torch.where(f, torch.maximum(c, v), c)
-            mn = lambda c, f, v: torch.where(f, torch.where(c > 0, torch.minimum(c, v), v), c)
-            n1, exb = (n + 1).clamp(max=99999), np & ((hits & 65536) != 0)
-            dyn_min_w = mx(mx(dyn_min_w, np & ((hits & 256) != 0), n), np & ((hits & 512) != 0), n1)
-            dyn_max_w = mn(mn(dyn_max_w, np & ((hits & 1024) != 0), (n - 1).clamp(min=1)), np & ((hits & 2048) != 0), n.clamp(min=1))
-            dyn_min_s = mx(mx(dyn_min_s, np & ((hits & 4096) != 0), n), np & ((hits & 8192) != 0), n1)
-            dyn_min_p = mx(dyn_min_p, np & ((hits & 16384) != 0), n)
-            dyn_min_b = mx(dyn_min_b, exb | (np & ((hits & 32768) != 0)), n)
-            dyn_max_b = mn(dyn_max_b, exb, n)
-            dyn_min_h = mx(dyn_min_h, np & ((hits & 131072) != 0), n)
-        ek, eth = in_v & ((tevt == 1) | (tevt == 2)), in_v & (tevt == 3)
+        elif mode == 4:
+            pl_cls = (ic[:, 3] >> 15) & 0x7FFF
+            hits = prompt_latch_rule_hits[p_latch_st, pl_cls]
+            p_latch_st = torch.where(in_p, prompt_latch_next_state[p_latch_st, pl_cls], p_latch_st)
+            to_dy = in_p & ((hits & 2) != 0) & (lane_mode != 2)
+            to_bl = in_p & (~to_dy) & ((hits & 1) != 0) & (lane_mode == 0)
+            sw_m = to_dy | to_bl
+            lane_mode = torch.where(to_dy, 2, torch.where(to_bl, 1, lane_mode))
+            stack_ram, acc, regs = _rst_bool_dyck_ssa(sw_m, stack_ram, acc, regs, z_acc, z_regs)
+            bool_kw = torch.where(sw_m, 0, bool_kw)
+            emit_queue = torch.where(sw_m[:, None], 0, emit_queue)
+            emit_len = torch.where(sw_m, 0, emit_len)
+            emit_pos = torch.where(sw_m, 0, emit_pos)
+            draining = torch.where(sw_m, 0, draining)
+            last_emit = torch.where(sw_m, -1, last_emit)
+
+        ek = in_v & ((tevt == 1) | (tevt == 2))
+        eth = in_v & (tevt == 3)
         ab = now_a & ~((tevt == 1) | (tevt == 2) | (tevt == 3))
+        if enable_latches:
+            p_fm, p_cwh, forbid_hashes, forbid_cnt, p_lm, p_lh, p_lma, dyn_ban_let = flush_prompt_captures_ssa(
+                ek | eth, p_fm, p_cwh, forbid_hashes, forbid_cnt, p_lm, p_lh, p_lma, dyn_ban_let, idx8
+            )
         (
-            stack_ram, acc, regs, bool_kw, layout_state, kw_state, struct_state, json_state,
-            counters, kw_counters, emit_queue, emit_len, emit_pos, draining, last_emit,
+            stack_ram, acc, regs, bool_kw, layout_state, kw_state, struct_state, aux_state, json_state,
+            cur_word_hash, counters, kw_counters, emit_queue, emit_len, emit_pos, draining, last_emit,
         ) = _clear_gen_ssa(
-            ek, stack_ram, acc, regs, bool_kw, layout_state, kw_state, struct_state, json_state,
-            counters, kw_counters, emit_queue, emit_len, emit_pos, draining, last_emit, z_acc, z_regs,
+            ek, lane_mode, stack_ram, acc, regs, bool_kw, layout_state, kw_state, struct_state, aux_state, json_state,
+            cur_word_hash, counters, kw_counters, emit_queue, emit_len, emit_pos, draining, last_emit, z_acc, z_regs,
         )
         if enable_latches:
             wq = (latch_flags & 8) != 0
@@ -264,73 +349,192 @@ def make_pre_fn(vocab_size: int, enable_latches: bool, mode: int = 0) -> Callabl
             draining = torch.where(ek, act_p.long(), draining)
             last_emit = torch.where(ek, torch.where(act_p, prow[:, 1], -1), last_emit)
         (
-            stack_ram, acc, regs, bool_kw, layout_state, kw_state, struct_state, json_state,
-            counters, kw_counters, emit_queue, emit_len, emit_pos, draining, last_emit,
+            stack_ram, acc, regs, bool_kw, layout_state, kw_state, struct_state, aux_state, json_state,
+            cur_word_hash, counters, kw_counters, emit_queue, emit_len, emit_pos, draining, last_emit,
         ) = _clear_gen_ssa(
-            eth, stack_ram, acc, regs, bool_kw, layout_state, kw_state, struct_state, json_state,
-            counters, kw_counters, emit_queue, emit_len, emit_pos, draining, last_emit, z_acc, z_regs,
+            eth, lane_mode, stack_ram, acc, regs, bool_kw, layout_state, kw_state, struct_state, aux_state, json_state,
+            cur_word_hash, counters, kw_counters, emit_queue, emit_len, emit_pos, draining, last_emit, z_acc, z_regs,
         )
+
+        st_cls = ic[:, 0] & 0x7FFF
+        a_cls = (ic[:, 0] >> 15) & 0x7FFF
+        j_cls = ic[:, 1] & 0x7FFF
+        thash = (ic[:, 1] >> 15) & 0x7FFF
+        lmul = ic[:, 5] & 0x7FFF
+        ladd = (ic[:, 5] >> 15) & 0x7FFF
+
         c_lo = torch.where(ab[:, None], counters[:, :9] + layout_deltas[layout_state, row[:, 22]], counters[:, :9])
-        c_hi = torch.where(ab[:, None], counters[:, 9:] + struct_deltas[struct_state, ic[:, 0]], counters[:, 9:])
-        counters = torch.cat([c_lo, c_hi], -1)
+        c_mid = torch.where(ab[:, None], counters[:, 9:13] + struct_deltas[struct_state, st_cls], counters[:, 9:13])
+        c_hi = torch.where(ab[:, None], counters[:, 13:17] + aux_deltas[aux_state, a_cls], counters[:, 13:17])
+        counters = torch.cat([c_lo, c_mid, c_hi], -1)
         layout_state = torch.where(ab, layout_next_state[layout_state, row[:, 22]], layout_state)
-        struct_state = torch.where(ab, struct_next_state[struct_state, ic[:, 0]], struct_state)
-        json_state = torch.where(ab, json_next_state[json_state, ic[:, 1]], json_state)
+        struct_state = torch.where(ab, struct_next_state[struct_state, st_cls], struct_state)
+        aux_state = torch.where(ab, aux_next_state[aux_state, a_cls], aux_state)
+        json_state = torch.where(ab, json_next_state[json_state, j_cls], json_state)
         kw_counters = torch.where(ab[:, None], kw_counters + kw_deltas[kw_state, row[:, 23]], kw_counters)
         kw_state = torch.where(ab, kw_next_state[kw_state, row[:, 23]], kw_state)
-        in_dr = ab & (draining != 0)
+
+        ends_a_ab = (tbits_tok & 512) != 0
+        nxt_wh = torch.where(~ends_a_ab, 0, torch.where(thash != 0, thash, (cur_word_hash * lmul + ladd) % WORD_HASH_MOD))
+        cur_word_hash = torch.where(ab, nxt_wh, cur_word_hash)
+
+        p_dyck_step = in_p & (not enable_latches) & (lane_mode == 2)
+        act_alu = ab | p_dyck_step
+        in_dr = act_alu & (draining != 0)
         echo = in_dr & (safe_tids == last_emit)
         echo_more = echo & (emit_pos < emit_len)
         echo_tok = emit_queue.gather(1, emit_pos.clamp(0, MAX_EMIT - 1)[:, None]).squeeze(1)
         emit_pos = torch.where(echo_more, emit_pos + 1, emit_pos)
         last_emit = torch.where(echo_more, echo_tok, torch.where(echo, -1, last_emit))
         draining = torch.where(echo & (~echo_more), 0, draining)
-        if mode != 0:
-            regs = _set_cols(regs, {2: torch.where(echo & (~echo_more) & (regs[:, 2] == 6), 5, regs[:, 2])})
+        regs = _set_cols(
+            regs,
+            {2: torch.where(echo & (~echo_more) & (lane_mode != 0) & (regs[:, 2] == 6), 5, regs[:, 2])},
+        )
         mis = in_dr & (~echo)
         draining = torch.where(mis, 0, draining)
         emit_pos = torch.where(mis, 0, emit_pos)
         emit_len = torch.where(mis, 0, emit_len)
         last_emit = torch.where(mis, -1, last_emit)
         if not enable_latches:
-            stack_ram, acc, regs = _reset_lanes_ssa(mis, stack_ram, acc, regs, z_acc, z_regs)
+            stack_ram, acc, regs = _reset_lanes_by_mode_ssa(mis, lane_mode, stack_ram, acc, regs, z_acc, z_regs)
         else:
             draining = torch.where(oob_dr, 0, draining)
             emit_pos = torch.where(oob_dr, 0, emit_pos)
             emit_len = torch.where(oob_dr, 0, emit_len)
             last_emit = torch.where(oob_dr, -1, last_emit)
-            stack_ram, acc, regs = _reset_lanes_ssa(oob_dr, stack_ram, acc, regs, z_acc, z_regs)
-        run_alu = ab & (~echo)
-        if mode == 0:
-            regs = _set_cols(regs, {2: torch.where(run_alu & (regs[:, 2] == 6), 5, regs[:, 2])})
+            stack_ram, acc, regs = _reset_lanes_by_mode_ssa(oob_dr, lane_mode, stack_ram, acc, regs, z_acc, z_regs)
+        run_alu = act_alu & (~echo)
+        regs = _set_cols(regs, {2: torch.where(run_alu & (lane_mode == 0) & (regs[:, 2] == 6), 5, regs[:, 2])})
         return (
-            row, run_alu, oob_dr, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining, last_emit,
-            layout_state, kw_state, struct_state, json_state, counters, kw_counters, turn_state, in_assistant,
+            row, run_alu, oob_dr, lane_mode, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining, last_emit,
+            layout_state, kw_state, struct_state, aux_state, json_state, cur_word_hash, counters, kw_counters, turn_state, in_assistant,
             p_latch_st, p_int_st, p_dig_acc, last_prompt_int, latch_flags,
-            dyn_min_w, dyn_max_w, dyn_min_s, dyn_min_p, dyn_min_b, dyn_max_b, dyn_min_h,
+            dyn_min_w, dyn_max_w, dyn_min_s, dyn_max_s, dyn_min_p, dyn_max_p, dyn_star_p, dyn_cand_sec,
+            dyn_min_b, dyn_max_b, dyn_min_h, dyn_min_ph, dyn_min_cap, dyn_max_cap, dyn_ban_let,
+            forbid_hashes, forbid_cnt, p_layout_st, p_word_idx, p_num_word_idx, p_cmp_kind,
+            in_cap_cls, in_hl_cls, p_fm, p_cwh, p_lm, p_lh, p_lma,
         )
 
     return _pre_fn
 
 
-def make_uop_fn(mode: int, div_mode: int, dyck_out: int, sort_sep: int) -> Callable[..., tuple[torch.Tensor, ...]]:
-    def _reduce_ssa(
-        m: torch.Tensor,
-        min_prec: torch.Tensor | int,
-        stack_ram: torch.Tensor,
-        regs: torch.Tensor,
-        z_op: torch.Tensor,
-        z_acc: torch.Tensor,
-        z_rat: torch.Tensor,
-        idx16: torch.Tensor,
-        p6: torch.Tensor,
-        cands32: torch.Tensor,
-        alu_op_prec: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return _reduce_arith_bool_ssa(mode, div_mode, m, min_prec, stack_ram, regs, z_op, z_acc, z_rat, idx16, p6, cands32, alu_op_prec)
+def _step_arith_uop_ssa(
+    m_in: torch.Tensor,
+    div_mode: int,
+    kind: torch.Tensor,
+    a0: torch.Tensor,
+    a1: torch.Tensor,
+    stack_ram: torch.Tensor,
+    regs: torch.Tensor,
+    acc: torch.Tensor,
+    bool_kw: torch.Tensor,
+    emit_queue: torch.Tensor,
+    emit_len: torch.Tensor,
+    emit_pos: torch.Tensor,
+    draining: torch.Tensor,
+    z_acc: torch.Tensor,
+    z_regs: torch.Tensor,
+    z_op: torch.Tensor,
+    z_rat: torch.Tensor,
+    idx16: torch.Tensor,
+    idx128: torch.Tensor,
+    p6: torch.Tensor,
+    cands32: torch.Tensor,
+    alu_pow10: torch.Tensor,
+    alu_frac_scale: torch.Tensor,
+    alu_op_prec: torch.Tensor,
+    alu_uop_fsm: torch.Tensor,
+    bool_kw_trans: torch.Tensor,
+    sym: torch.Tensor,
+    emit_head_space: torch.Tensor,
+    emit_head_nospace: torch.Tensor,
+    emit_full3: torch.Tensor,
+    emit_frac_tail: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    m = m_in & (kind != 0)
+    m, kind, a0, stack_ram, regs, acc, bool_kw = _arith_pre_guards_ssa(
+        div_mode, m, kind, a0, a1, stack_ram, regs, acc, bool_kw,
+        z_acc, z_regs, z_op, z_rat, idx16, p6, cands32, alu_op_prec, bool_kw_trans,
+    )
+    fin = m & ((kind == 1) | ((kind >= 6) & (kind <= 12)) | (kind == 14)) & ((regs[:, 2] == 2) | (regs[:, 2] == 4))
+    acc = torch.where(fin[:, None], _norm_zero(torch.cat([regs[:, 3:4], acc[:, 1:]], -1)), acc)
+    fin_rn, fin_rd = _b1000_to_rat_ssa(acc, p6)
+    regs = _set_cols(
+        regs,
+        {
+            2: torch.where(fin, 5, regs[:, 2]),
+            3: torch.where(fin, 1, regs[:, 3]),
+            9: torch.where(fin, 0, regs[:, 9]),
+            10: torch.where(fin, 0, regs[:, 10]),
+            12: torch.where(fin, fin_rn, regs[:, 12]),
+            13: torch.where(fin, fin_rd, regs[:, 13]),
+        },
+    )
+    top_op = torch.where(regs[:, 1] > 0, stack_ram[:, :, 11].gather(1, (regs[:, 1] - 1).clamp(0, STACK_DEPTH - 1)[:, None]).squeeze(1), 0)
+    ctrl = ((((regs[:, 2].clamp(0, 6) * 2 + (regs[:, 3] < 0).long()) * 2 + (regs[:, 4] > 0).long()) * 2 + (regs[:, 5] != 0).long()) * 2) + ((regs[:, 8] == 1) & (top_op == 6)).long()
+    act = alu_uop_fsm[ctrl, (kind * 2 + (a0 == 1).long()).clamp(0, 37)]
+    stack_ram, acc, regs = _reset_lanes_ssa(m & (act[:, 0] != 0), stack_ram, acc, regs, z_acc, z_regs)
+    acc = torch.where((m & (act[:, 1] == 1))[:, None], z_acc, acc)
+    d_new = m & (kind == 3) & (act[:, 1] == 1)
+    d_cnt = m & (kind == 3) & (act[:, 1] == 0) & (act[:, 2] == 1) & (regs[:, 9] == 0)
+    dot_c = m & (kind == 4) & (act[:, 1] > 0)
+    regs = _set_cols(
+        regs,
+        {
+            7: torch.where(m & (act[:, 1] > 0), 0, regs[:, 7]),
+            9: torch.where(d_new | dot_c, 0, regs[:, 9]),
+            10: torch.where(d_new, a1.clamp(1, 4), torch.where(d_cnt, (regs[:, 10] + a1.clamp(1, 4)).clamp(max=4), torch.where(dot_c, 0, regs[:, 10]))),
+            12: torch.where(m & (act[:, 1] == 1), 0, regs[:, 12]),
+            13: torch.where(m & (act[:, 1] == 1), 1, regs[:, 13]),
+        },
+    )
+    acc, regs = _append_int_frac_ssa(m & (act[:, 2] == 1), m & (act[:, 2] == 2), a0, a1, acc, regs, alu_pow10, alu_frac_scale)
+    oa, opc = act[:, 3], (kind - 3).clamp(0, 8)
+    mrp, bop, meq = m & (oa == 3), m & (oa == 4), m & (oa == 5)
+    cand, r_prec = meq & (regs[:, 6] == 0), torch.where(bop, alu_op_prec[opc], 1)
+    _, regs = _pop_ssa(m & (oa == 1), stack_ram, regs, 1, 11, 12, z_op)
+    stack_ram, regs = _push_val_rat_ssa(mrp | bop | cand, stack_ram, regs, acc, regs[:, 12:14], idx16)
+    for _ in (0, 1):
+        stack_ram, regs = _reduce_arith_bool_ssa(0, div_mode, mrp | bop | cand, r_prec, stack_ram, regs, z_op, z_acc, z_rat, idx16, p6, cands32, alu_op_prec)
+    pop_v = torch.where(oa == 1, 7, torch.where(oa == 2, torch.where(act[:, 4] != 0, 2, 1), opc))[:, None]
+    stack_ram, regs = _push_ssa(m & ((oa == 1) | (oa == 2) | (oa == 4)), stack_ram, regs, 1, 11, 12, pop_v, idx16)
+    lp_t, regs = _pop_ssa(mrp, stack_ram, regs, 1, 11, 12, z_op)
+    lp_c = lp_t.squeeze(-1)
+    popped_v, popped_r, regs = _pop_val_rat_ssa(mrp | cand, stack_ram, regs, z_acc, z_rat)
+    acc = torch.where(mrp[:, None], _norm_zero(torch.cat([torch.where(lp_c == 2, -popped_v[:, 0], popped_v[:, 0])[:, None], popped_v[:, 1:]], -1)), acc)
+    mrp_rn = torch.where((lp_c == 2) & (popped_r[:, 0] != 0), -popped_r[:, 0], popped_r[:, 0])
+    win = cand & (regs[:, 6] == 0) & (regs[:, 0] == 0) & (regs[:, 1] == 0)
+    emit_queue = torch.where(win[:, None], 0, emit_queue)
+    emit_queue, q_len = _queue_num_ssa(
+        win, emit_queue, popped_v, a0 == 0, torch.zeros_like(emit_len), idx128,
+        sym, emit_head_space, emit_head_nospace, emit_full3, emit_frac_tail,
+    )
+    acc = torch.where(win[:, None], popped_v, acc)
+    win_rn, win_rd = _b1000_to_rat_ssa(popped_v, p6)
+    emit_len, emit_pos, draining = torch.where(win, q_len, emit_len), torch.where(win, 0, emit_pos), torch.where(win, (q_len > 0).long(), draining)
+    stack_ram, acc, regs = _reset_lanes_ssa(meq & (~win), stack_ram, acc, regs, z_acc, z_regs)
+    mp, ns, ua, ha = m & ~(meq & (~win)), act[:, 5], act[:, 6], act[:, 8] & 3
+    regs = _set_cols(
+        regs,
+        {
+            2: torch.where(mp & (ns >= 0), ns, regs[:, 2]),
+            3: torch.where(mp & (ua == 1), 1, torch.where(mp & (ua == 2), -regs[:, 3], regs[:, 3])),
+            4: torch.where(mp, regs[:, 4] + act[:, 7], regs[:, 4]),
+            5: torch.where(mp & (ha == 1), 1, torch.where(mp & (ha == 2), 0, regs[:, 5])),
+            8: torch.where(mp, (act[:, 8] >> 2) & 1, regs[:, 8]),
+            11: torch.where(mp & (kind == 1) & (a0 == 3), 1, regs[:, 11]),
+            12: torch.where(mrp, mrp_rn, torch.where(win, win_rn, regs[:, 12])),
+            13: torch.where(mrp, popped_r[:, 1], torch.where(win, win_rd, regs[:, 13])),
+        },
+    )
+    return stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining
 
+
+def make_uop_fn(mode: int, div_mode: int, dyck_out: int, sort_sep: int) -> Callable[..., tuple[torch.Tensor, ...]]:
     def _uop_fn(
         run_alu: torch.Tensor,
+        lane_mode: torch.Tensor,
         kind: torch.Tensor,
         a0: torch.Tensor,
         a1: torch.Tensor,
@@ -365,186 +569,71 @@ def make_uop_fn(mode: int, div_mode: int, dyck_out: int, sort_sep: int) -> Calla
         m = run_alu & (kind != 0)
         mid_c = m & (draining != 0)
         draining, emit_pos, emit_len = torch.where(mid_c, 0, draining), torch.where(mid_c, 0, emit_pos), torch.where(mid_c, 0, emit_len)
-        stack_ram, acc, regs = _reset_lanes_ssa(mid_c, stack_ram, acc, regs, z_acc, z_regs)
-        if mode != 0:
-            sym_cur = m & (((kind == 1) & (a0 >= 2)) | (((kind == 8) | (kind == 9)) & (a0 == 2)))
-            kind, a0 = torch.where(sym_cur, 17, kind), torch.where(sym_cur, 1, a0)
-        if mode in (0, 1):
-            if mode == 0:
-                m, kind, a0, stack_ram, regs, acc, bool_kw = _arith_pre_guards_ssa(
-                    div_mode, m, kind, a0, a1, stack_ram, regs, acc, bool_kw,
-                    z_acc, z_regs, z_op, z_rat, idx16, p6, cands32, alu_op_prec, bool_kw_trans,
-                )
+        stack_ram, acc, regs = _reset_lanes_by_mode_ssa(mid_c, lane_mode, stack_ram, acc, regs, z_acc, z_regs)
+
+        if mode == 0:
+            return _step_arith_uop_ssa(
+                m, div_mode, kind, a0, a1, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining,
+                z_acc, z_regs, z_op, z_rat, idx16, idx128, p6, cands32, alu_pow10, alu_frac_scale, alu_op_prec,
+                alu_uop_fsm, bool_kw_trans, sym, emit_head_space, emit_head_nospace, emit_full3, emit_frac_tail,
+            )
+        if mode == 1:
+            return _step_bool_uop_ssa(
+                m, kind, a0, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining,
+                z_acc, z_regs, z_op, z_rat, idx16, idx128, p6, cands32, alu_op_prec, bool_kw_trans, sym,
+            )
+        if mode == 2:
+            return _step_dyck_uop_ssa(
+                m, dyck_out, kind, a0, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining,
+                z_acc, z_regs, idx16, idx128, cands32, bool_kw_trans, sym,
+            )
+
+        sym_cur = m & (((kind == 1) & (a0 >= 2)) | (((kind == 8) | (kind == 9)) & (a0 == 2)))
+        kind, a0 = torch.where(sym_cur, 17, kind), torch.where(sym_cur, 1, a0)
+        mc = m & ((kind == 1) | (kind == 14) | (kind == 15) | (kind == 12)) & (regs[:, 2] == 2)
+        ms, md, meq = m & (kind == 7), m & (kind == 3), m & (kind == 12)
+        stack_ram, regs = _push_ssa(mc, stack_ram, regs, 0, 0, 11, _norm_zero(torch.cat([regs[:, 3:4], acc[:, 1:]], -1)), idx16)
+        acc = torch.where(mc[:, None], z_acc, acc)
+        r2_mc, r3_mc = torch.where(mc, 0, regs[:, 2]), torch.where(mc, 1, regs[:, 3])
+        regs = _set_cols(regs, {2: r2_mc, 3: torch.where(ms & (r2_mc == 0), -r3_mc, r3_mc), 5: torch.where(mc, 1, regs[:, 5])})
+        rst_s = (m & (kind == 13) & ~((regs[:, 0] == 0) & (regs[:, 2] == 0))) | (ms & (regs[:, 2] != 0))
+        stack_ram, acc, regs = _reset_lanes_ssa(rst_s, stack_ram, acc, regs, z_acc, z_regs)
+        acc = torch.where((md & (regs[:, 2] != 2))[:, None], z_acc, acc)
+        regs = _set_cols(regs, {2: torch.where(md, 2, regs[:, 2])})
+        acc, regs = _append_int_frac_ssa(md, torch.zeros_like(md), a0, a1, acc, regs, alu_pow10, alu_frac_scale)
+        ok_s, sp_s = meq & (regs[:, 0] > 0) & (regs[:, 6] == 0), regs[:, 0]
+        s11 = stack_ram[:, :, :11]
+        for stage in range(STACK_DEPTH):
+            if (stage & 1) == 0:
+                pairs = s11.reshape(b_sz, 8, 2, 11)
+                ia = idx16[0::2]
             else:
-                mw = m & (kind == 17)
-                b_st = torch.where((bool_kw >= 0) & (bool_kw <= 18), bool_kw, 0)
-                bool_kw = torch.where(mw, bool_kw_trans[b_st, a0.clamp(0, bool_kw_trans.shape[1] - 1)], bool_kw)
-                m = m & (~mw)
-                kw, st = bool_kw, regs[:, 2]
-                fl, st01 = m & (kw != 0), (st == 0) | (st == 1)
-                bool_kw, tf, nt, ao = torch.where(fl, 0, bool_kw), fl & ((kw == 4) | (kw == 9)), fl & (kw == 17), fl & ((kw == 12) | (kw == 14))
-                rst_m = (tf & (~st01)) | (nt & (~st01)) | (ao & (st != 5)) | (fl & (~tf) & (~nt) & (~ao))
-                stack_ram, acc, regs = _reset_lanes_ssa(rst_m, stack_ram, acc, regs, z_acc, z_regs)
-                bsgn, ao_ok, bop_c = torch.where(kw == 4, 1, -1), ao & (st == 5), torch.where(kw == 12, torch.full_like(kw, 5), torch.full_like(kw, 3))
-                tf_acc = torch.cat([torch.where(st01, bsgn * regs[:, 3], bsgn)[:, None], z_acc[:, 1:3], torch.ones_like(z_acc[:, :1]), z_acc[:, 4:]], -1)
-                acc = torch.where(tf[:, None], tf_acc, acc)
-                regs = _set_cols(
-                    regs,
-                    {
-                        2: torch.where(tf, 5, torch.where(nt, 1, regs[:, 2])),
-                        3: torch.where(tf & st01, 1, torch.where(nt & st01, -regs[:, 3], torch.where(nt, -1, regs[:, 3]))),
-                        5: torch.where(nt, 1, regs[:, 5]),
-                    },
-                )
-                stack_ram, regs = _push_ssa(ao_ok, stack_ram, regs, 0, 0, 11, acc, idx16)
-                for _ in (0, 1):
-                    stack_ram, regs = _reduce_ssa(ao_ok, alu_op_prec[bop_c], stack_ram, regs, z_op, z_acc, z_rat, idx16, p6, cands32, alu_op_prec)
-                stack_ram, regs = _push_ssa(ao_ok, stack_ram, regs, 1, 11, 12, bop_c[:, None], idx16)
-                regs = _set_cols(regs, {2: torch.where(ao_ok, 1, regs[:, 2]), 3: torch.where(ao_ok, 1, regs[:, 3]), 5: torch.where(ao_ok, 1, regs[:, 5])})
-            fin = m & (mode == 0) & ((kind == 1) | ((kind >= 6) & (kind <= 12)) | (kind == 14)) & ((regs[:, 2] == 2) | (regs[:, 2] == 4))
-            acc = torch.where(fin[:, None], _norm_zero(torch.cat([regs[:, 3:4], acc[:, 1:]], -1)), acc)
-            fin_rn, fin_rd = _b1000_to_rat_ssa(acc, p6)
-            regs = _set_cols(
-                regs,
-                {
-                    2: torch.where(fin, 5, regs[:, 2]),
-                    3: torch.where(fin, 1, regs[:, 3]),
-                    9: torch.where(fin, 0, regs[:, 9]),
-                    10: torch.where(fin, 0, regs[:, 10]),
-                    12: torch.where(fin, fin_rn, regs[:, 12]),
-                    13: torch.where(fin, fin_rd, regs[:, 13]),
-                },
+                pairs = s11[:, 1:15, :].reshape(b_sz, 7, 2, 11)
+                ia = idx16[1:15:2]
+            va, vb = pairs[:, :, 0, :], pairs[:, :, 1, :]
+            vala, valb = ia[None, :] < sp_s[:, None], (ia + 1)[None, :] < sp_s[:, None]
+            gt_ab = torch.where(
+                va[:, :, 0] != vb[:, :, 0],
+                va[:, :, 0] > vb[:, :, 0],
+                torch.where(va[:, :, 0] > 0, ~_cmp_ge(vb[:, :, 1:], va[:, :, 1:]), ~_cmp_ge(va[:, :, 1:], vb[:, :, 1:])),
             )
-            top_op = torch.where(regs[:, 1] > 0, stack_ram[:, :, 11].gather(1, (regs[:, 1] - 1).clamp(0, STACK_DEPTH - 1)[:, None]).squeeze(1), 0)
-            ctrl = ((((regs[:, 2].clamp(0, 6) * 2 + (regs[:, 3] < 0).long()) * 2 + (regs[:, 4] > 0).long()) * 2 + (regs[:, 5] != 0).long()) * 2) + ((regs[:, 8] == 1) & (top_op == 6)).long()
-            act = alu_uop_fsm[ctrl, (kind * 2 + (a0 == 1).long()).clamp(0, 37)]
-            stack_ram, acc, regs = _reset_lanes_ssa(m & (act[:, 0] != 0), stack_ram, acc, regs, z_acc, z_regs)
-            acc = torch.where((m & (act[:, 1] == 1))[:, None], z_acc, acc)
-            d_new = m & (mode == 0) & (kind == 3) & (act[:, 1] == 1)
-            d_cnt = m & (mode == 0) & (kind == 3) & (act[:, 1] == 0) & (act[:, 2] == 1) & (regs[:, 9] == 0)
-            dot_c = m & (mode == 0) & (kind == 4) & (act[:, 1] > 0)
-            regs = _set_cols(
-                regs,
-                {
-                    7: torch.where(m & (act[:, 1] > 0), 0, regs[:, 7]),
-                    9: torch.where(d_new | dot_c, 0, regs[:, 9]),
-                    10: torch.where(d_new, a1.clamp(1, 4), torch.where(d_cnt, (regs[:, 10] + a1.clamp(1, 4)).clamp(max=4), torch.where(dot_c, 0, regs[:, 10]))),
-                    12: torch.where(m & (mode == 0) & (act[:, 1] == 1), 0, regs[:, 12]),
-                    13: torch.where(m & (mode == 0) & (act[:, 1] == 1), 1, regs[:, 13]),
-                },
+            sw = ok_s[:, None] & ((~vala & valb) | (vala & valb & gt_ab))
+            na, nb = torch.where(sw[:, :, None], vb, va), torch.where(sw[:, :, None], va, vb)
+            merged = torch.stack([na, nb], 2).reshape(b_sz, -1, 11)
+            s11 = merged if (stage & 1) == 0 else torch.cat([s11[:, :1, :], merged, s11[:, 15:, :]], 1)
+        stack_ram = torch.cat([s11, stack_ram[:, :, 11:]], -1)
+        emit_queue, q_len = torch.where(ok_s[:, None], 0, emit_queue), torch.zeros_like(emit_len)
+        for idx in range(STACK_DEPTH):
+            act_s, iv = ok_s & (idx < sp_s), stack_ram[:, idx, :11]
+            if idx > 0 and sort_sep == 1:
+                emit_queue, q_len = _append_emit_ssa(act_s, emit_queue, sym[17].unsqueeze(0).expand(b_sz, -1), q_len, idx128)
+            nsp_s = (a0 == 0) if idx == 0 else (torch.ones_like(act_s) if sort_sep == 0 else torch.zeros_like(act_s))
+            emit_queue, q_len = _queue_num_ssa(
+                act_s, emit_queue, iv, nsp_s, q_len, idx128, sym, emit_head_space, emit_head_nospace, emit_full3, emit_frac_tail
             )
-            acc, regs = _append_int_frac_ssa(m & (act[:, 2] == 1), m & (act[:, 2] == 2), a0, a1, acc, regs, alu_pow10, alu_frac_scale)
-            oa, opc = act[:, 3], (kind - 3).clamp(0, 8)
-            mrp, bop, meq = m & (oa == 3), m & (oa == 4), m & (oa == 5)
-            cand, r_prec = meq & (regs[:, 6] == 0), torch.where(bop, alu_op_prec[opc], 1)
-            _, regs = _pop_ssa(m & (oa == 1), stack_ram, regs, 1, 11, 12, z_op)
-            stack_ram, regs = _push_val_rat_ssa(mrp | bop | cand, stack_ram, regs, acc, regs[:, 12:14], idx16)
-            for _ in (0, 1):
-                stack_ram, regs = _reduce_ssa(mrp | bop | cand, r_prec, stack_ram, regs, z_op, z_acc, z_rat, idx16, p6, cands32, alu_op_prec)
-            pop_v = torch.where(oa == 1, 7, torch.where(oa == 2, torch.where(act[:, 4] != 0, 2, 1), opc))[:, None]
-            stack_ram, regs = _push_ssa(m & ((oa == 1) | (oa == 2) | (oa == 4)), stack_ram, regs, 1, 11, 12, pop_v, idx16)
-            lp_t, regs = _pop_ssa(mrp, stack_ram, regs, 1, 11, 12, z_op)
-            lp_c = lp_t.squeeze(-1)
-            popped_v, popped_r, regs = _pop_val_rat_ssa(mrp | cand, stack_ram, regs, z_acc, z_rat)
-            acc = torch.where(mrp[:, None], _norm_zero(torch.cat([torch.where(lp_c == 2, -popped_v[:, 0], popped_v[:, 0])[:, None], popped_v[:, 1:]], -1)), acc)
-            mrp_rn = torch.where((lp_c == 2) & (popped_r[:, 0] != 0), -popped_r[:, 0], popped_r[:, 0])
-            win = cand & (regs[:, 6] == 0) & (regs[:, 0] == 0) & (regs[:, 1] == 0)
-            emit_queue = torch.where(win[:, None], 0, emit_queue)
-            if mode == 1:
-                b_rows = sym[torch.where(popped_v[:, 0] > 0, torch.where(a0 == 0, 4, 3), torch.where(a0 == 0, 6, 5))]
-                emit_queue, q_len = _append_emit_ssa(win, emit_queue, b_rows, torch.zeros_like(emit_len), idx128)
-            else:
-                emit_queue, q_len = _queue_num_ssa(
-                    win, emit_queue, popped_v, a0 == 0, torch.zeros_like(emit_len), idx128,
-                    sym, emit_head_space, emit_head_nospace, emit_full3, emit_frac_tail,
-                )
-            acc = torch.where(win[:, None], popped_v, acc)
-            win_rn, win_rd = _b1000_to_rat_ssa(popped_v, p6)
-            emit_len, emit_pos, draining = torch.where(win, q_len, emit_len), torch.where(win, 0, emit_pos), torch.where(win, (q_len > 0).long(), draining)
-            stack_ram, acc, regs = _reset_lanes_ssa(meq & (~win), stack_ram, acc, regs, z_acc, z_regs)
-            mp, ns, ua, ha = m & ~(meq & (~win)), act[:, 5], act[:, 6], act[:, 8] & 3
-            regs = _set_cols(
-                regs,
-                {
-                    2: torch.where(mp & (ns >= 0), ns, regs[:, 2]),
-                    3: torch.where(mp & (ua == 1), 1, torch.where(mp & (ua == 2), -regs[:, 3], regs[:, 3])),
-                    4: torch.where(mp, regs[:, 4] + act[:, 7], regs[:, 4]),
-                    5: torch.where(mp & (ha == 1), 1, torch.where(mp & (ha == 2), 0, regs[:, 5])),
-                    8: torch.where(mp, (act[:, 8] >> 2) & 1, regs[:, 8]),
-                    11: torch.where(mp & (mode == 0) & (kind == 1) & (a0 == 3), 1, regs[:, 11]),
-                    12: torch.where(mrp, mrp_rn, torch.where(win, win_rn, regs[:, 12])),
-                    13: torch.where(mrp, popped_r[:, 1], torch.where(win, win_rd, regs[:, 13])),
-                },
-            )
-        elif mode == 2:
-            mlp, mrp, meq = m & (kind == 13), m & (kind == 14), m & (kind == 12)
-            regs = _set_cols(regs, {5: torch.where(mlp | mrp, 1, regs[:, 5])})
-            stack_ram, regs = _push_ssa(mlp, stack_ram, regs, 0, 0, 1, a0[:, None], idx16, ovf_col=3)
-            sp = regs[:, 0]
-            top = stack_ram[:, :, 0].gather(1, (sp - 1).clamp(0, STACK_DEPTH - 1)[:, None]).squeeze(1)
-            ok_r, ok_e = mrp & (sp > 0) & (top == a0), meq & (regs[:, 5] == 1)
-            regs = _set_cols(regs, {0: torch.where(ok_r, sp - 1, sp), 3: torch.where(mrp & (~ok_r), 1, regs[:, 3])})
-            emit_queue, q_len, sp_e = torch.where(ok_e[:, None], 0, emit_queue), torch.zeros_like(emit_len), regs[:, 0]
-            for idx in range(STACK_DEPTH - 1, -1, -1) if dyck_out != 1 else ():
-                act_d, code = ok_e & (regs[:, 3] == 0) & (idx < sp_e), stack_ram[:, idx, 0]
-                nsp = ((idx < (sp_e - 1)) | (a0 == 0)) if dyck_out == 2 else ((idx == (sp_e - 1)) & (a0 == 0))
-                s_idx = torch.where(
-                    code == 1, torch.where(nsp, 8, 7),
-                    torch.where(code == 2, torch.where(nsp, 10, 9), torch.where(code == 3, torch.where(nsp, 12, 11), torch.where(nsp, 19, 18))),
-                )
-                emit_queue, q_len = _append_emit_ssa(act_d, emit_queue, sym[s_idx], q_len, idx128)
-            if dyck_out == 1:
-                s_vi = torch.where((regs[:, 3] == 0) & (sp_e == 0), torch.where(a0 == 0, 14, 13), torch.where(a0 == 0, 16, 15))
-                emit_queue, q_len = _append_emit_ssa(ok_e, emit_queue, sym[s_vi], q_len, idx128)
-            stack_ram, acc, regs = _reset_lanes_ssa(
-                meq | (m & (kind != 1) & (kind != 12) & (kind != 13) & (kind != 14)), stack_ram, acc, regs, z_acc, z_regs
-            )
-            emit_len, emit_pos, draining = torch.where(ok_e, q_len, emit_len), torch.where(ok_e, 0, emit_pos), torch.where(ok_e, (q_len > 0).long(), draining)
-        else:
-            mc = m & ((kind == 1) | (kind == 14) | (kind == 15) | (kind == 12)) & (regs[:, 2] == 2)
-            ms, md, meq = m & (kind == 7), m & (kind == 3), m & (kind == 12)
-            stack_ram, regs = _push_ssa(mc, stack_ram, regs, 0, 0, 11, _norm_zero(torch.cat([regs[:, 3:4], acc[:, 1:]], -1)), idx16)
-            acc = torch.where(mc[:, None], z_acc, acc)
-            r2_mc, r3_mc = torch.where(mc, 0, regs[:, 2]), torch.where(mc, 1, regs[:, 3])
-            regs = _set_cols(regs, {2: r2_mc, 3: torch.where(ms & (r2_mc == 0), -r3_mc, r3_mc), 5: torch.where(mc, 1, regs[:, 5])})
-            rst_s = (m & (kind == 13) & ~((regs[:, 0] == 0) & (regs[:, 2] == 0))) | (ms & (regs[:, 2] != 0))
-            stack_ram, acc, regs = _reset_lanes_ssa(rst_s, stack_ram, acc, regs, z_acc, z_regs)
-            acc = torch.where((md & (regs[:, 2] != 2))[:, None], z_acc, acc)
-            regs = _set_cols(regs, {2: torch.where(md, 2, regs[:, 2])})
-            acc, regs = _append_int_frac_ssa(md, torch.zeros_like(md), a0, a1, acc, regs, alu_pow10, alu_frac_scale)
-            ok_s, sp_s = meq & (regs[:, 0] > 0) & (regs[:, 6] == 0), regs[:, 0]
-            s11 = stack_ram[:, :, :11]
-            for stage in range(STACK_DEPTH):
-                if (stage & 1) == 0:
-                    pairs = s11.reshape(b_sz, 8, 2, 11)
-                    ia = idx16[0::2]
-                else:
-                    pairs = s11[:, 1:15, :].reshape(b_sz, 7, 2, 11)
-                    ia = idx16[1:15:2]
-                va, vb = pairs[:, :, 0, :], pairs[:, :, 1, :]
-                vala, valb = ia[None, :] < sp_s[:, None], (ia + 1)[None, :] < sp_s[:, None]
-                gt_ab = torch.where(
-                    va[:, :, 0] != vb[:, :, 0],
-                    va[:, :, 0] > vb[:, :, 0],
-                    torch.where(va[:, :, 0] > 0, ~_cmp_ge(vb[:, :, 1:], va[:, :, 1:]), ~_cmp_ge(va[:, :, 1:], vb[:, :, 1:])),
-                )
-                sw = ok_s[:, None] & ((~vala & valb) | (vala & valb & gt_ab))
-                na, nb = torch.where(sw[:, :, None], vb, va), torch.where(sw[:, :, None], va, vb)
-                merged = torch.stack([na, nb], 2).reshape(b_sz, -1, 11)
-                s11 = merged if (stage & 1) == 0 else torch.cat([s11[:, :1, :], merged, s11[:, 15:, :]], 1)
-            stack_ram = torch.cat([s11, stack_ram[:, :, 11:]], -1)
-            emit_queue, q_len = torch.where(ok_s[:, None], 0, emit_queue), torch.zeros_like(emit_len)
-            for idx in range(STACK_DEPTH):
-                act_s, iv = ok_s & (idx < sp_s), stack_ram[:, idx, :11]
-                if idx > 0 and sort_sep == 1:
-                    emit_queue, q_len = _append_emit_ssa(act_s, emit_queue, sym[17].unsqueeze(0).expand(b_sz, -1), q_len, idx128)
-                nsp_s = (a0 == 0) if idx == 0 else (torch.ones_like(act_s) if sort_sep == 0 else torch.zeros_like(act_s))
-                emit_queue, q_len = _queue_num_ssa(
-                    act_s, emit_queue, iv, nsp_s, q_len, idx128, sym, emit_head_space, emit_head_nospace, emit_full3, emit_frac_tail
-                )
-            rst_end = meq | (m & (kind != 1) & (kind != 3) & (kind != 7) & (kind != 12) & (kind != 13) & (kind != 14) & (kind != 15))
-            stack_ram, acc, regs = _reset_lanes_ssa(rst_end, stack_ram, acc, regs, z_acc, z_regs)
-            emit_len, emit_pos, draining = torch.where(ok_s, q_len, emit_len), torch.where(ok_s, 0, emit_pos), torch.where(ok_s, (q_len > 0).long(), draining)
+        rst_end = meq | (m & (kind != 1) & (kind != 3) & (kind != 7) & (kind != 12) & (kind != 13) & (kind != 14) & (kind != 15))
+        stack_ram, acc, regs = _reset_lanes_ssa(rst_end, stack_ram, acc, regs, z_acc, z_regs)
+        emit_len, emit_pos, draining = torch.where(ok_s, q_len, emit_len), torch.where(ok_s, 0, emit_pos), torch.where(ok_s, (q_len > 0).long(), draining)
         return stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining
 
     return _uop_fn
@@ -553,6 +642,7 @@ def make_uop_fn(mode: int, div_mode: int, dyck_out: int, sort_sep: int) -> Calla
 def post_uop_ssa(
     run_alu: torch.Tensor,
     oob_dr: torch.Tensor,
+    lane_mode: torch.Tensor,
     stack_ram: torch.Tensor,
     acc: torch.Tensor,
     regs: torch.Tensor,
@@ -573,6 +663,5 @@ def post_uop_ssa(
     emit_pos = torch.where(oob_dr, 0, emit_pos)
     emit_len = torch.where(oob_dr, 0, emit_len)
     last_emit = torch.where(oob_dr, -1, last_emit)
-    stack_ram, acc, regs = _reset_lanes_ssa(oob_dr, stack_ram, acc, regs, z_acc, z_regs)
+    stack_ram, acc, regs = _reset_lanes_by_mode_ssa(oob_dr, lane_mode, stack_ram, acc, regs, z_acc, z_regs)
     return stack_ram, acc, regs, emit_len, emit_pos, draining, last_emit
-

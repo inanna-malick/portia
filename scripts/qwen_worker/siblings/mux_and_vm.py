@@ -421,6 +421,14 @@ def _apply_tensor_vm_to_logits(
     if not is_emit and all_allowed:
         return raw_logits, False
 
+    if getattr(vm, "enable_latches", False) and not is_emit and not all_allowed:
+        r_out = vm.arm_eos_rescue_from_logits(raw_logits.unsqueeze(0))
+        cur_emit_act = r_out.emit_active
+        cur_cmask = r_out.constraint_mask
+        cur_emit_logit_delta = r_out.emit_logit_delta
+        is_emit = bool(cur_emit_act.any())
+        all_allowed = bool(cur_cmask.all())
+
     step_logits = raw_logits.detach().to(dtype=torch.float32).clone()
     dev_l = step_logits.device
     v_logits = int(step_logits.shape[-1])

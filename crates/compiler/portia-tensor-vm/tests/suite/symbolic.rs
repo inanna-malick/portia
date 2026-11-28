@@ -231,3 +231,90 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn bbh_auto_mode_sealed_dyck32_and_boolean_algebra_poison() {
+    let auto_cfg = TensorVmConfig {
+        mode: VmMode::Auto,
+        dyck_output: DyckOutputKind::CompleteClosingSpaced,
+        step_prompt_tokens: true,
+        ..TensorVmConfig::default()
+    };
+    for (tname, bundle) in three_bundles(&auto_cfg) {
+        assert!(
+            bundle.manifest.core_vm_tables_bytes < 1_000_000
+                && bundle.manifest.total_safetensors_bytes < 1_000_000,
+            "{tname}: auto bundle exceeded 1 MB ({} bytes)",
+            bundle.manifest.total_safetensors_bytes
+        );
+
+        let prompts = [
+            "Calculate multistep.\nQ: ((12 - 5) * (8 + 3)) - (-4 * 6) =\nA: Let's think step by step.",
+            "Evaluate the result of a random boolean expression.\nQ: not ( True and False ) is\nA: Let's think step by step.",
+            "Make sure that the parentheses are closed properly.\nInput: ( [ { < ( [ { < ( [ { < ( [ { < ( [ { < ( [ { < ( [\nA: Let's think step by step.",
+            "Determine whether the argument is valid.\nQ: Every whale is a mammal.\nA: Let's think step by step.",
+        ];
+
+        let mut vm = ReferenceTensorVm::new(bundle.clone(), 4);
+        let pad_id = bundle.lexer.encode_text_greedy(" ").unwrap()[0];
+        let p_toks: Vec<Vec<u32>> = prompts
+            .iter()
+            .map(|p| bundle.lexer.encode_text_greedy(p).expect("encode prompt"))
+            .collect();
+        let max_p = p_toks.iter().map(Vec::len).max().unwrap();
+        for t in 0..max_p {
+            let batch_in: Vec<u32> = (0..4)
+                .map(|b| p_toks[b].get(t).copied().unwrap_or(pad_id))
+                .collect();
+            let st = vm.step_batch(&batch_in).expect("step prompt");
+            assert!(st.emit_active.iter().all(|&a| !a), "{tname}: prompt emitted");
+        }
+        assert_eq!(
+            vm.lane_mode,
+            vec![VmMode::Arithmetic, VmMode::Boolean, VmMode::Dyck, VmMode::Arithmetic],
+            "{tname}: prompt mode dispatch"
+        );
+
+        let _ = vm.begin_assistant_turn();
+        let replies = [
+            " ((12 - 5) * (8 + 3)) - (-4 * 6) =",
+            " Remember that ( not X ) is False and ( A or True ) is True. Z = False. So not ( True and False ) is",
+            " Step 1: ( ; stack: [ ( {\nStep 2: } ] ) decoy.\nSo the answer is",
+            " Premises hold so valid.",
+        ];
+        let mut r_queues: Vec<std::collections::VecDeque<u32>> = replies
+            .iter()
+            .map(|r| bundle.lexer.encode_text_greedy(r).unwrap().into())
+            .collect();
+        let mut emitted_by_lane: [Vec<u32>; 4] = Default::default();
+        let mut pending_echo: [Option<u32>; 4] = [None; 4];
+
+        while pending_echo.iter().any(Option::is_some) || r_queues.iter().any(|q| !q.is_empty()) {
+            let mut step_in = [pad_id; 4];
+            for b in 0..4 {
+                if let Some(etok) = pending_echo[b].take() {
+                    step_in[b] = etok;
+                } else if let Some(ntok) = r_queues[b].pop_front() {
+                    step_in[b] = ntok;
+                }
+            }
+            let out = vm.step_batch(&step_in).expect("step decode");
+            for b in 0..4 {
+                if out.emit_active[b] {
+                    let etok = out.emitted_tokens[b] as u32;
+                    emitted_by_lane[b].push(etok);
+                    pending_echo[b] = Some(etok);
+                }
+            }
+        }
+
+        assert_eq!(bundle.lexer.decode_tokens(&emitted_by_lane[0]), " 101", "{tname}");
+        assert_eq!(bundle.lexer.decode_tokens(&emitted_by_lane[1]), " True", "{tname}");
+        assert_eq!(
+            bundle.lexer.decode_tokens(&emitted_by_lane[2]),
+            " ] ) > } ] ) > } ] ) > } ] ) > } ] ) > } ] ) > } ] )",
+            "{tname}"
+        );
+        assert!(emitted_by_lane[3].is_empty(), "{tname}: canary lane must stay idle");
+    }
+}

@@ -1,5 +1,6 @@
 use super::{
-    NUM_STRUCT_COUNTERS, TURN_EVT_ENTER_ASST, TURN_EVT_ENTER_THINK, TURN_EVT_KEEP_START,
+    NUM_AUX_COUNTERS, NUM_STRUCT_COUNTERS, STRUCT_FLAG_HAS_TEXT_SINCE_STAR,
+    STRUCT_FLAG_STAR_RUN_GE3, TURN_EVT_ENTER_ASST, TURN_EVT_ENTER_THINK, TURN_EVT_KEEP_START,
     TURN_EVT_NONE, TURN_FLAG_IN_ASSISTANT, TURN_FLAG_IN_PROMPT,
 };
 
@@ -12,7 +13,7 @@ const TURN_AFTER_END_THINK_NL2: u8 = 93;
 pub(super) const TURN_ASST_LOCKED: u8 = 94;
 pub(super) const NUM_TURN_STATES_RAW: usize = 95;
 
-// ── 2. Structural Automaton (`*...*` Highlights, `<<...>>` Titles, `******` Seps) ──
+// ── 2. Structural Automaton (`*...*` Highlights, `<<...>>` Titles, `******` & `***` Seps) ──
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct StructByteState {
@@ -23,6 +24,8 @@ pub(super) struct StructByteState {
     star_run: u8,
     /// `0`: outside, `1`: `<`, `2`: `<<` waiting content, `3`: `<<...` with content, `4`: `<<...>`.
     angle_phase: u8,
+    /// Non-whitespace, non-`*` content seen since start or last completed `***` divider.
+    has_text_since_star: bool,
 }
 
 impl StructByteState {
@@ -31,7 +34,20 @@ impl StructByteState {
         hl_phase: 0,
         star_run: 0,
         angle_phase: 0,
+        has_text_since_star: false,
     };
+
+    #[inline]
+    pub(super) const fn flags(self) -> i32 {
+        let mut f = 0i32;
+        if self.has_text_since_star {
+            f |= STRUCT_FLAG_HAS_TEXT_SINCE_STAR;
+        }
+        if self.star_run >= 3 {
+            f |= STRUCT_FLAG_STAR_RUN_GE3;
+        }
+        f
+    }
 }
 
 pub(super) fn step_struct_byte(
@@ -40,6 +56,12 @@ pub(super) fn step_struct_byte(
 ) -> (StructByteState, [i32; NUM_STRUCT_COUNTERS]) {
     let mut next = st;
     let mut d = [0i32; NUM_STRUCT_COUNTERS];
+
+    // If previous run was exact `***` (`star_run == 3`) and a non-`*` byte arrives, commit `StarDividers` (`d[3]`):
+    if st.star_run == 3 && b != b'*' && st.has_text_since_star {
+        d[3] += 1;
+        next.has_text_since_star = false;
+    }
 
     // 1. Update `<<...>>` double-angle title tracker:
     match (next.angle_phase, b) {
@@ -64,7 +86,7 @@ pub(super) fn step_struct_byte(
         (_, _) => next.angle_phase = 3,
     }
 
-    // 2. Update `*...*` highlight & `******` separator tracker:
+    // 2. Update `*...*` highlight, `******` separator, & `***` section-divider tracker:
     match b {
         b'*' => {
             if next.star_run == 5 {
@@ -110,6 +132,7 @@ pub(super) fn step_struct_byte(
         _ => {
             next.star_run = 0;
             next.at_line_start = false;
+            next.has_text_since_star = true;
             if next.hl_phase == 1 {
                 next.hl_phase = 2;
             } else if next.hl_phase == 3 {
@@ -119,6 +142,193 @@ pub(super) fn step_struct_byte(
     }
 
     (next, d)
+}
+
+// ── 2b. Auxiliary Structural Automaton (`P.S.`, `P.P.S.`, `[Placeholders]`, `CapWords`) ──
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct AuxStructByteState {
+    /// `0`: outside `[...]`, `1`: saw `[` empty, `2`: inside `[...` with `>= 1` char.
+    brack_phase: u8,
+    /// `0`: outside `[A-Za-z]`, `1`: in `[A-Z]+`, `2`: in mixed/lowercase `[A-Za-z]+`.
+    cap_phase: u8,
+    /// `0`: at word boundary (`\W`), `1`: inside other word (`\w`),
+    /// `2`: `\b[Pp]`, `3`: `\b[Pp](?:\.|\s+)`, `4`: `\b[Pp]\.?\s*[Pp]`,
+    /// `5`: `\b[Pp]\.?\s*[Pp](?:\.|\s+)`, `6`: `\b[Pp]\.?\s*[Ss]`, `7`: `\b[Pp]\.?\s*[Pp]\.?\s*[Ss]`.
+    ps_phase: u8,
+    /// `true` iff the most recent non-whitespace byte was `'"'`.
+    last_nonws_quote: bool,
+}
+
+impl AuxStructByteState {
+    pub(super) const INITIAL: Self = Self {
+        brack_phase: 0,
+        cap_phase: 0,
+        ps_phase: 0,
+        last_nonws_quote: false,
+    };
+
+    #[inline]
+    pub(super) const fn stop_bonuses(self) -> [i32; 4] {
+        [
+            (self.ps_phase == 6) as i32,
+            (self.ps_phase == 7) as i32,
+            (self.cap_phase == 1) as i32,
+            self.last_nonws_quote as i32,
+        ]
+    }
+}
+
+pub(super) fn step_aux_struct_byte(
+    st: AuxStructByteState,
+    b: u8,
+) -> (AuxStructByteState, [i32; NUM_AUX_COUNTERS]) {
+    let mut next = st;
+    let mut d = [0i32; NUM_AUX_COUNTERS]; // [PsCount, PpsCount, Placeholders, CapWords]
+
+    if !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+        next.last_nonws_quote = b == b'"';
+    }
+
+    // 1. `[placeholder]` square-bracket tracker (`re.findall(r"\[[^\[\]\n]+\]", resp)`):
+    match (next.brack_phase, b) {
+        (_, b'[') => next.brack_phase = 1,
+        (0, _) => {}
+        (1, b']' | b'\n' | b'\r') => next.brack_phase = 0,
+        (1, _) => next.brack_phase = 2,
+        (2, b']') => {
+            d[2] += 1; // Placeholders
+            next.brack_phase = 0;
+        }
+        (2, b'\n' | b'\r') => next.brack_phase = 0,
+        (_, _) => next.brack_phase = 2,
+    }
+
+    // 2. `[A-Za-z]+` all-uppercase word frequency tracker:
+    if b.is_ascii_uppercase() {
+        if next.cap_phase == 0 {
+            next.cap_phase = 1;
+        }
+    } else if b.is_ascii_lowercase() {
+        next.cap_phase = 2;
+    } else {
+        if next.cap_phase == 1 {
+            d[3] += 1; // CapWords
+        }
+        next.cap_phase = 0;
+    }
+
+    // 3. Word-boundary `P.S.` (`d[0]`) and `P.P.S.` (`d[1]`) tracker:
+    let is_w = b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let is_sp = matches!(b, b' ' | b'\t');
+    match next.ps_phase {
+        0 => {
+            if matches!(b, b'P' | b'p') {
+                next.ps_phase = 2;
+            } else if is_w {
+                next.ps_phase = 1;
+            }
+        }
+        1 => {
+            if !is_w {
+                next.ps_phase = 0;
+            }
+        }
+        2 => {
+            if b == b'.' || is_sp {
+                next.ps_phase = 3;
+            } else if matches!(b, b'P' | b'p') {
+                next.ps_phase = 4;
+            } else if matches!(b, b'S' | b's') {
+                next.ps_phase = 6;
+            } else if is_w {
+                next.ps_phase = 1;
+            } else {
+                next.ps_phase = 0;
+            }
+        }
+        3 => {
+            if is_sp {
+                next.ps_phase = 3;
+            } else if matches!(b, b'P' | b'p') {
+                next.ps_phase = 4;
+            } else if matches!(b, b'S' | b's') {
+                next.ps_phase = 6;
+            } else if is_w {
+                next.ps_phase = 1;
+            } else {
+                next.ps_phase = 0;
+            }
+        }
+        4 => {
+            if b == b'.' || is_sp {
+                next.ps_phase = 5;
+            } else if matches!(b, b'S' | b's') {
+                next.ps_phase = 7;
+            } else if is_w {
+                next.ps_phase = 1;
+            } else {
+                next.ps_phase = 0;
+            }
+        }
+        5 => {
+            if is_sp {
+                next.ps_phase = 5;
+            } else if matches!(b, b'S' | b's') {
+                next.ps_phase = 7;
+            } else if is_w {
+                next.ps_phase = 1;
+            } else {
+                next.ps_phase = 0;
+            }
+        }
+        6 => {
+            if !is_w {
+                d[0] += 1; // PsCount
+                next.ps_phase = 0;
+            } else {
+                next.ps_phase = 1;
+            }
+        }
+        7 => {
+            if !is_w {
+                d[1] += 1; // PpsCount
+                next.ps_phase = 0;
+            } else {
+                next.ps_phase = 1;
+            }
+        }
+        _ => next.ps_phase = if is_w { 1 } else { 0 },
+    }
+
+    (next, d)
+}
+
+pub(super) fn canonicalize_aux_piece(piece: &[u8]) -> Option<([u8; 16], usize)> {
+    let mut out = [0u8; 16];
+    let mut len = 0usize;
+    let mut prev = 0u8;
+    for &b in piece {
+        let m = match b {
+            b'[' | b']' | b'"' | b'\n' | b'\r' | b'.' | b'P' | b'p' | b'S' | b's' => b,
+            b' ' | b'\t' => b' ',
+            b'A'..=b'Z' => b'A',
+            b'a'..=b'z' => b'a',
+            b'0'..=b'9' | b'_' => b'0',
+            0x80..=0xFF => b'0',
+            _ => b':',
+        };
+        if matches!(m, b'A' | b'a' | b'0' | b' ' | b':') && m == prev {
+            continue;
+        }
+        if len >= 16 {
+            return None;
+        }
+        out[len] = m;
+        len += 1;
+        prev = m;
+    }
+    Some((out, len))
 }
 
 pub(super) fn canonicalize_struct_piece(piece: &[u8]) -> Option<([u8; 16], usize)> {

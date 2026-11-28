@@ -170,6 +170,11 @@ fn build_uop_fsm_row(mode: VmMode, ctrl_idx: usize, in_idx: usize) -> [i32; 9] {
 impl CompiledAluTables {
     #[must_use]
     pub fn new(mode: VmMode) -> Self {
+        let fsm_mode = if mode == VmMode::Auto {
+            VmMode::Arithmetic
+        } else {
+            mode
+        };
         let mut div_mod_3000 = Vec::with_capacity(3000 * 2);
         for x in 0..3000i32 {
             div_mod_3000.push(x / 1000);
@@ -184,7 +189,7 @@ impl CompiledAluTables {
         let mut uop_fsm = Vec::with_capacity(112 * 38 * 9);
         for ctrl_idx in 0..112usize {
             for in_idx in 0..38usize {
-                uop_fsm.extend_from_slice(&build_uop_fsm_row(mode, ctrl_idx, in_idx));
+                uop_fsm.extend_from_slice(&build_uop_fsm_row(fsm_mode, ctrl_idx, in_idx));
             }
         }
         Self {
@@ -238,7 +243,7 @@ impl AluLaneState {
     #[must_use]
     pub fn new(mode: VmMode) -> Self {
         let init_unary = match mode {
-            VmMode::Arithmetic | VmMode::SequenceSort => 1,
+            VmMode::Arithmetic | VmMode::SequenceSort | VmMode::Auto => 1,
             VmMode::Boolean | VmMode::Dyck => 0,
         };
         Self {
@@ -280,7 +285,7 @@ impl AluLaneState {
         self.acc = Base1000Value::ZERO;
         self.alu_state = ALU_IDLE;
         self.unary_flag = match mode {
-            VmMode::Arithmetic | VmMode::SequenceSort => 1,
+            VmMode::Arithmetic | VmMode::SequenceSort | VmMode::Auto => 1,
             VmMode::Boolean | VmMode::Dyck => 0,
         };
         self.paren_depth = 0;
@@ -368,6 +373,24 @@ impl AluLaneState {
         tables: &CompiledAluTables,
         lexer: &CompiledLexerTables,
     ) -> (bool, i64) {
+        self.step_token_uops_with_mode(cfg.mode, token_id, uops, cfg, tables, lexer)
+    }
+
+    /// Step one token's `[MICRO_SLOTS]` micro-operations under an explicit per-lane `eff_mode`.
+    pub fn step_token_uops_with_mode(
+        &mut self,
+        eff_mode: VmMode,
+        token_id: u32,
+        uops: &[MicroOp],
+        cfg: &TensorVmConfig,
+        tables: &CompiledAluTables,
+        lexer: &CompiledLexerTables,
+    ) -> (bool, i64) {
+        let eff_mode = if eff_mode == VmMode::Auto {
+            VmMode::Arithmetic
+        } else {
+            eff_mode
+        };
         let bool_kw_trans = &lexer.bool_kw_trans;
         let num_bool_cls = lexer.num_bool_chunk_classes;
         let emit = &lexer.digit_emit;
@@ -382,7 +405,7 @@ impl AluLaneState {
                 }
                 self.draining_emit = 0;
                 self.last_emitted_tok = -1;
-                if cfg.mode != VmMode::Arithmetic && self.alu_state == ALU_AFTER_EQ_DRAIN {
+                if eff_mode != VmMode::Arithmetic && self.alu_state == ALU_AFTER_EQ_DRAIN {
                     self.alu_state = ALU_AFTER_VALUE;
                 }
                 return (false, 0);
@@ -392,9 +415,9 @@ impl AluLaneState {
             self.emit_pos = 0;
             self.emit_len = 0;
             self.last_emitted_tok = -1;
-            self.reset_expr(cfg.mode);
+            self.reset_expr(eff_mode);
         }
-        if cfg.mode == VmMode::Arithmetic && self.alu_state == ALU_AFTER_EQ_DRAIN {
+        if eff_mode == VmMode::Arithmetic && self.alu_state == ALU_AFTER_EQ_DRAIN {
             self.alu_state = ALU_AFTER_VALUE;
         }
 
@@ -405,17 +428,17 @@ impl AluLaneState {
                 self.draining_emit = 0;
                 self.emit_pos = 0;
                 self.emit_len = 0;
-                self.reset_expr(cfg.mode);
+                self.reset_expr(eff_mode);
             }
-            match cfg.mode {
-                VmMode::Arithmetic => {
+            match eff_mode {
+                VmMode::Arithmetic | VmMode::Auto => {
                     self.step_uop_arithmetic(uop, cfg, tables, bool_kw_trans, num_bool_cls, emit);
                 }
                 VmMode::Boolean => {
                     self.step_uop_boolean(uop, tables, bool_kw_trans, num_bool_cls, emit);
                 }
                 VmMode::Dyck => {
-                    self.step_uop_dyck(uop, cfg, emit);
+                    self.step_uop_dyck(uop, cfg, bool_kw_trans, num_bool_cls, emit);
                 }
                 VmMode::SequenceSort => {
                     self.step_uop_sort(uop, cfg, tables, emit);

@@ -165,7 +165,10 @@ class TestTensorVmFastPathParityAndThroughput(unittest.TestCase):
 
     def test_1_ast_zero_sync_and_branchless_compliance_all_modules(self) -> None:
         py_files = sorted(TENSOR_VM_DIR.glob("*.py"))
-        self.assertEqual([f.name for f in py_files], ["__init__.py", "alu.py", "core.py"])
+        self.assertEqual(
+            [f.name for f in py_files],
+            ["__init__.py", "alu.py", "core.py", "ifeval.py", "symbolic.py"],
+        )
         for py_path in py_files:
             src = py_path.read_text(encoding="utf-8")
             lines = src.splitlines()

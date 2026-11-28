@@ -21,10 +21,12 @@ pub use alu::{
 pub use automaton::{
     CompiledMealyTables, ConstraintSpec, CounterIndex, DynamicLaneConstraints, MealyAutomatonSpec,
     PromptRuleId, BASE_LAYOUT_COUNTERS, LATCH_BAN_ASCII_LOWER, LATCH_BAN_ASCII_UPPER,
-    LATCH_BAN_COMMAS, LATCH_JSON_FORMAT, LATCH_REQUIRE_POSTSCRIPT, LATCH_TITLE_DOUBLE_ANGLE,
-    LATCH_TWO_RESPONSES, LATCH_WRAP_DOUBLE_QUOTES, NUM_IFEVAL_TOK_COLS, NUM_LAYOUT_COUNTERS,
-    NUM_PROMPT_RULES, NUM_STRUCT_COUNTERS, TOK_BIT_HAS_ASCII_LOWER, TOK_BIT_HAS_ASCII_UPPER,
-    TOK_BIT_HAS_COMMA, TOK_BIT_HAS_FORBIDDEN, TOK_BIT_IS_STOP,
+    LATCH_BAN_COMMAS, LATCH_JSON_FORMAT, LATCH_NL_PARAGRAPHS_EXACT, LATCH_POSTSCRIPT_PPS,
+    LATCH_REQUIRE_POSTSCRIPT, LATCH_STAR_PARAGRAPHS, LATCH_TITLE_DOUBLE_ANGLE, LATCH_TWO_RESPONSES,
+    LATCH_WRAP_DOUBLE_QUOTES, MAX_FORBID_WORDS, NUM_AUX_COUNTERS, NUM_IFEVAL_EMIT_ROWS,
+    NUM_IFEVAL_TOK_COLS, NUM_LAYOUT_COUNTERS, NUM_PROMPT_RULES, NUM_STRUCT_COUNTERS,
+    TOK_BIT_HAS_ASCII_LOWER, TOK_BIT_HAS_ASCII_UPPER, TOK_BIT_HAS_COMMA, TOK_BIT_HAS_FORBIDDEN,
+    TOK_BIT_IS_STOP, WORD_HASH_MOD,
 };
 pub use bundle::{
     compile_tensor_vm_bundle, compile_tensor_vm_from_tokenizer_json, TensorVmBundle,
@@ -88,6 +90,8 @@ pub enum VmMode {
     Dyck,
     /// `BBH` bounded signed integer sequence sorter (`odd-even` transposition network on stack RAM).
     SequenceSort,
+    /// Unified single-bundle `BBH-27` mode: defaults to `Arithmetic` and prompt-latches `Boolean` / `Dyck`.
+    Auto,
 }
 
 impl VmMode {
@@ -99,6 +103,7 @@ impl VmMode {
             Self::Boolean => 1,
             Self::Dyck => 2,
             Self::SequenceSort => 3,
+            Self::Auto => 4,
         }
     }
 
@@ -108,6 +113,7 @@ impl VmMode {
             1 => Ok(Self::Boolean),
             2 => Ok(Self::Dyck),
             3 => Ok(Self::SequenceSort),
+            4 => Ok(Self::Auto),
             other => Err(TensorVmError::InvalidConfig(format!(
                 "unknown VmMode code {other}"
             ))),
@@ -269,6 +275,18 @@ impl TensorVmConfig {
             ..Self::default()
         }
     }
+
+    /// Unified single-bundle `BBH-27` (`Arithmetic` + prompt-latched `Boolean` & `Dyck`) configuration.
+    #[must_use]
+    pub fn bbh_auto(norm_kind: NormWeightKind) -> Self {
+        Self {
+            mode: VmMode::Auto,
+            dyck_output: DyckOutputKind::CompleteClosingSpaced,
+            norm_kind,
+            step_prompt_tokens: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for TensorVmConfig {
@@ -314,6 +332,12 @@ pub struct TensorVmManifest {
     pub num_struct_states: usize,
     #[serde(default)]
     pub num_struct_classes: usize,
+    #[serde(default)]
+    pub num_aux_states: usize,
+    #[serde(default)]
+    pub num_aux_classes: usize,
+    #[serde(default)]
+    pub num_ifeval_emit_rows: usize,
     #[serde(default)]
     pub num_json_states: usize,
     #[serde(default)]

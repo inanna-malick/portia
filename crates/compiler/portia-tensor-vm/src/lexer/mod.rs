@@ -36,8 +36,8 @@ pub const COL_WORD_STARTS: usize = MICRO_SLOTS * 3 + 3;
 pub const COL_LAYOUT_MEALY_CLASS: usize = MICRO_SLOTS * 3 + 4;
 pub const COL_KW_MEALY_CLASS: usize = MICRO_SLOTS * 3 + 5;
 
-/// Number of states in the cross-token boolean/identifier keyword DFA (`0..19`).
-pub const NUM_BOOL_KW_STATES: usize = 19;
+/// Number of states in the cross-token boolean/identifier keyword DFA (`0..29`).
+pub const NUM_BOOL_KW_STATES: usize = 29;
 
 pub const BOOL_KW_STATE_START: i32 = 0;
 pub const BOOL_KW_STATE_TRUE: i32 = 4;
@@ -46,6 +46,9 @@ pub const BOOL_KW_STATE_AND: i32 = 12;
 pub const BOOL_KW_STATE_OR: i32 = 14;
 pub const BOOL_KW_STATE_NOT: i32 = 17;
 pub const BOOL_KW_STATE_OTHER_WORD: i32 = 18;
+pub const BOOL_KW_STATE_ANSWER: i32 = 22;
+pub const BOOL_KW_STATE_INPUT: i32 = 27;
+pub const BOOL_KW_STATE_IS: i32 = 28;
 
 const STANDARD_STOP_STRINGS: &[&str] = &[
     "<|im_end|>",

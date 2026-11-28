@@ -1,7 +1,9 @@
 use super::{
-    CounterIndex, MealyAutomatonSpec, BASE_LAYOUT_COUNTERS, TOK_BIT_GLUED_DIGIT,
+    CounterIndex, MealyAutomatonSpec, BASE_LAYOUT_COUNTERS, LAYOUT_FLAG_AFTER_BULLET_SP,
+    LAYOUT_FLAG_AT_BULLET_MARK, LAYOUT_FLAG_OPEN_SENT, TOK_BIT_ENDS_ALPHA, TOK_BIT_GLUED_DIGIT,
     TOK_BIT_HAS_ASCII_LOWER, TOK_BIT_HAS_ASCII_UPPER, TOK_BIT_HAS_COMMA, TOK_BIT_HAS_FORBIDDEN,
-    TOK_BIT_IS_STOP,
+    TOK_BIT_HAS_QUOTE, TOK_BIT_HAS_SENT_PUNCT, TOK_BIT_IS_STOP, TOK_BIT_PROMPT_CLAUSE_END,
+    TOK_BIT_SP_STAR_OR_NL, TOK_BIT_STARTS_ALPHA, TOK_BIT_STARTS_STAR_OR_NL,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -25,17 +27,42 @@ impl LayoutByteState {
         line_phase: 1,
         star_run: 0,
     };
+
+    #[inline]
+    const fn flags(self) -> i32 {
+        let mut f = 0i32;
+        if self.sent_phase != 0 {
+            f |= LAYOUT_FLAG_OPEN_SENT;
+        }
+        if self.line_phase == 7 {
+            f |= LAYOUT_FLAG_AFTER_BULLET_SP;
+        }
+        if self.line_phase == 2 || self.line_phase == 3 {
+            f |= LAYOUT_FLAG_AT_BULLET_MARK;
+        }
+        f
+    }
 }
 
 #[inline]
-const fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+const fn is_word_lead_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || b == b'_'
+        || matches!(b, 0xC2..=0xDF | 0xE0..=0xE1 | 0xE3..=0xEF)
+}
+
+#[inline]
+const fn is_utf8_cont_byte(b: u8) -> bool {
+    (b & 0xC0) == 0x80
 }
 
 fn canonicalize_layout_piece_inline(
     piece: &[u8],
     forbidden_set: &[bool; 256],
 ) -> Option<([u8; 16], usize)> {
+    if piece.iter().any(|&b| b >= 0x80) {
+        return None;
+    }
     let mut out = [0u8; 16];
     let mut len = 0usize;
     let mut run_char = 0u8;
@@ -47,7 +74,7 @@ fn canonicalize_layout_piece_inline(
             b'0'
         } else if matches!(b, b'P' | b'S' | b'p' | b's') {
             b
-        } else if is_word_byte(b) {
+        } else if is_word_lead_byte(b) {
             b'a'
         } else {
             b
@@ -99,7 +126,7 @@ fn step_layout_byte(
             next.in_word = true;
         } else if matches!(b, b'.' | b'!' | b'?') {
             next.sent_phase = 2;
-        } else if is_word_byte(b) {
+        } else if is_word_lead_byte(b) {
             next.sent_phase = 1;
             next.in_word = true;
         } else if matches!(
@@ -119,6 +146,9 @@ fn step_layout_byte(
         b'\r' => {
             next.in_word = false;
             next.star_run = 0;
+            if next.line_phase == 7 {
+                next.line_phase = 0;
+            }
             return (next, d);
         }
         b'\n' => {
@@ -137,8 +167,8 @@ fn step_layout_byte(
                     next.para_open = true;
                     d[CounterIndex::Paragraphs.idx()] += 1;
                 }
-                next.line_phase = 0;
-            } else if next.line_phase != 1 {
+                next.line_phase = 7;
+            } else if next.line_phase != 1 && next.line_phase != 7 {
                 next.line_phase = 0;
             }
             next.in_word = false;
@@ -189,7 +219,7 @@ fn step_layout_byte(
         _ => next.line_phase = 0,
     }
 
-    if is_word_byte(b) {
+    if is_word_lead_byte(b) || (next.in_word && is_utf8_cont_byte(b)) {
         if !next.in_word {
             d[CounterIndex::Words.idx()] += 1;
             next.in_word = true;
@@ -220,7 +250,7 @@ fn step_layout_stop(st: LayoutByteState) -> (LayoutByteState, [i32; BASE_LAYOUT_
         para_open: st.para_open,
         in_word: false,
         sent_phase: 0,
-        line_phase: st.line_phase,
+        line_phase: if st.line_phase == 7 { 0 } else { st.line_phase },
         star_run: 0,
     };
     (next, d)
@@ -232,6 +262,7 @@ pub(super) struct LayoutTables {
     pub(super) layout_next_state: Vec<i32>,
     pub(super) layout_deltas: Vec<i32>,
     pub(super) layout_stop_sentence_bonus: Vec<i32>,
+    pub(super) layout_state_flags: Vec<i32>,
     pub(super) tok_constraint_bits: Vec<i32>,
     pub(super) tok_layout_class: Vec<i32>,
 }
@@ -282,8 +313,10 @@ pub(super) fn compile_layout(
     let mut stop_next = vec![0i32; num_layout_states];
     let mut stop_delta = vec![[0i32; BASE_LAYOUT_COUNTERS]; num_layout_states];
     let mut layout_stop_sentence_bonus = vec![0i32; num_layout_states];
+    let mut layout_state_flags = vec![0i32; num_layout_states];
 
     for (s_idx, &st) in states.iter().enumerate() {
+        layout_state_flags[s_idx] = st.flags();
         for b in 0u16..=255u16 {
             let bu8 = b as u8;
             let (nxt, d) = step_layout_byte(st, bu8, &forbidden_set);
@@ -339,14 +372,55 @@ pub(super) fn compile_layout(
         if piece.iter().any(|&b| forbidden_set[b as usize]) {
             bits |= TOK_BIT_HAS_FORBIDDEN;
         }
-        if piece.iter().any(u8::is_ascii_uppercase) {
+        let (has_uni_upper, has_uni_lower) = if let Ok(s) = std::str::from_utf8(piece) {
+            (
+                s.chars().any(char::is_uppercase),
+                s.chars().any(char::is_lowercase),
+            )
+        } else {
+            (false, false)
+        };
+        if piece.iter().any(u8::is_ascii_uppercase) || has_uni_upper {
             bits |= TOK_BIT_HAS_ASCII_UPPER;
         }
-        if piece.iter().any(u8::is_ascii_lowercase) {
+        if piece.iter().any(u8::is_ascii_lowercase) || has_uni_lower {
             bits |= TOK_BIT_HAS_ASCII_LOWER;
         }
         if piece[0].is_ascii_digit() {
             bits |= TOK_BIT_GLUED_DIGIT;
+        }
+        if let Some(&first_non_sp) = piece.iter().find(|&&b| !matches!(b, b' ' | b'\t')) {
+            if matches!(first_non_sp, b'*' | b'\n' | b'\r') {
+                bits |= TOK_BIT_STARTS_STAR_OR_NL;
+                if matches!(piece[0], b' ' | b'\t') {
+                    bits |= TOK_BIT_SP_STAR_OR_NL;
+                }
+            }
+        }
+        if piece.iter().any(|&b| matches!(b, b'.' | b'!' | b'?')) {
+            bits |= TOK_BIT_HAS_SENT_PUNCT;
+        }
+        if piece[0].is_ascii_alphabetic() {
+            bits |= TOK_BIT_STARTS_ALPHA;
+        }
+        if piece.last().is_some_and(u8::is_ascii_alphabetic) {
+            bits |= TOK_BIT_ENDS_ALPHA;
+        }
+        let mut has_q = false;
+        for (i, &b) in piece.iter().enumerate() {
+            if b == b'"' || (b == b'\'' && (i == 0 || !piece[i - 1].is_ascii_alphabetic())) {
+                has_q = true;
+                break;
+            }
+        }
+        if has_q {
+            bits |= TOK_BIT_HAS_QUOTE;
+        }
+        if piece
+            .iter()
+            .any(|&b| matches!(b, b'.' | b'\n' | b'\r' | b'?' | b'!' | b';'))
+        {
+            bits |= TOK_BIT_PROMPT_CLAUSE_END;
         }
         tok_constraint_bits[tid] = bits;
 
@@ -404,6 +478,7 @@ pub(super) fn compile_layout(
         layout_next_state,
         layout_deltas,
         layout_stop_sentence_bonus,
+        layout_state_flags,
         tok_constraint_bits,
         tok_layout_class,
     }

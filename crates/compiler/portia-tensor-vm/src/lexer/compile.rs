@@ -13,7 +13,7 @@ use crate::{
 
 use std::collections::HashMap;
 
-/// Step the 19-state boolean/identifier keyword DFA on a single ASCII byte.
+/// Step the 29-state boolean/identifier keyword DFA on a single ASCII byte.
 #[inline]
 #[must_use]
 pub const fn step_bool_kw_dfa_byte(state: i32, b: u8) -> i32 {
@@ -30,11 +30,21 @@ pub const fn step_bool_kw_dfa_byte(state: i32, b: u8) -> i32 {
         (0, b'a') => 10,
         (10, b'n') => 11,
         (11, b'd') => 12,
+        (11, b's') => 19,
+        (19, b'w') => 20,
+        (20, b'e') => 21,
+        (21, b'r') => 22,
         (0, b'o') => 13,
         (13, b'r') => 14,
         (0, b'n') => 15,
         (15, b'o') => 16,
         (16, b't') => 17,
+        (0, b'I' | b'i') => 23,
+        (23, b'n') => 24,
+        (24, b'p') => 25,
+        (25, b'u') => 26,
+        (26, b't') => 27,
+        (23, b's') => 28,
         _ => BOOL_KW_STATE_OTHER_WORD,
     }
 }
@@ -348,7 +358,7 @@ fn scan_piece_bytes(piece: &[u8], is_special: bool, is_stop: bool) -> RawTokenSc
                 i += 1;
                 raw_list.push(RawScanOp::Fixed(MicroOp {
                     kind: MicroOpKind::Colon,
-                    arg0: 0,
+                    arg0: i32::from(b == b':'),
                     arg1: 0,
                 }));
             }
@@ -673,14 +683,37 @@ pub fn compile_bpe_chunk_lexer(
         // Fast-path ordinary identifier/word tokens (`" hello"`, `" tok_123"`) without heap Vec allocation:
         let ls = !piece.is_empty() && piece[0] == b' ';
         let body = if ls { &piece[1..] } else { piece };
+        let kw_cand = if body.len() > 6 {
+            false
+        } else if ls {
+            matches!(body.first().copied(), Some(b'T' | b'F' | b'a' | b'o' | b'n' | b'I' | b'i'))
+        } else {
+            matches!(
+                body.first().copied(),
+                Some(
+                    b'T' | b'r'
+                        | b'u'
+                        | b'e'
+                        | b'F'
+                        | b'a'
+                        | b'l'
+                        | b's'
+                        | b'n'
+                        | b'd'
+                        | b'o'
+                        | b't'
+                        | b'I'
+                        | b'i'
+                        | b'p'
+                        | b'w'
+                )
+            )
+        };
         if !is_special_by_id[tid]
             && !is_stop_by_id[tid]
             && !body.is_empty()
             && (body[0].is_ascii_alphabetic() || body[0] == b'_')
-            && !matches!(
-                body[0],
-                b'T' | b'r' | b'u' | b'e' | b'F' | b'a' | b'l' | b's' | b'n' | b'd' | b'o' | b't'
-            )
+            && !kw_cand
             && body
                 .iter()
                 .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
@@ -723,8 +756,12 @@ pub fn compile_bpe_chunk_lexer(
                                 | b'd'
                                 | b'o'
                                 | b't'
+                                | b'I'
+                                | b'i'
+                                | b'p'
+                                | b'w'
                         ) {
-                        1 // `other_profile` (`BOOL_KW_STATE_OTHER_WORD` from all 19 states)
+                        1 // `other_profile` (`BOOL_KW_STATE_OTHER_WORD` from all states)
                     } else {
                         let mut prof = [0i32; NUM_BOOL_KW_STATES];
                         for (s, prof_slot) in prof.iter_mut().enumerate() {

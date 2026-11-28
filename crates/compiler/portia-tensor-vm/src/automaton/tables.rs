@@ -1,7 +1,7 @@
 use super::{
-    CompiledMealyTables, MealyAutomatonSpec, NUM_IFEVAL_TOK_COLS, NUM_PROMPT_RULES,
-    NUM_STRUCT_COUNTERS, TURN_EVT_ENTER_ASST, TURN_EVT_ENTER_THINK, TURN_EVT_KEEP_START,
-    TURN_EVT_NONE,
+    CompiledMealyTables, MealyAutomatonSpec, NUM_AUX_COUNTERS, NUM_IFEVAL_EMIT_ROWS,
+    NUM_IFEVAL_TOK_COLS, NUM_PROMPT_RULES, NUM_STRUCT_COUNTERS, TURN_EVT_ENTER_ASST,
+    TURN_EVT_ENTER_THINK, TURN_EVT_KEEP_START, TURN_EVT_NONE, WORD_HASH_MOD,
 };
 
 use std::collections::{HashMap, VecDeque};
@@ -16,9 +16,10 @@ use super::prompt_latch::{
 };
 
 use super::structure_and_turn::{
-    canonicalize_json_piece, canonicalize_struct_piece, canonicalize_turn_piece,
-    is_turn_relevant_byte, step_json_byte, step_struct_byte, step_turn_byte, turn_state_flag_bits,
-    JsonByteState, StructByteState, NUM_TURN_STATES_RAW, TURN_ASST_AFTER_IMSTART, TURN_ASST_LOCKED,
+    canonicalize_aux_piece, canonicalize_json_piece, canonicalize_struct_piece,
+    canonicalize_turn_piece, is_turn_relevant_byte, step_aux_struct_byte, step_json_byte,
+    step_struct_byte, step_turn_byte, turn_state_flag_bits, AuxStructByteState, JsonByteState,
+    StructByteState, NUM_TURN_STATES_RAW, TURN_ASST_AFTER_IMSTART, TURN_ASST_LOCKED,
 };
 
 fn encode_optional_prefix_row(
@@ -64,6 +65,68 @@ fn encode_optional_prefix_row(
     row
 }
 
+fn encode_best_prefix_row(
+    by_bytes: &HashMap<&[u8], u32>,
+    max_tok_len: usize,
+    candidates: &[&[u8]],
+) -> [i32; EMIT_ROW_WIDTH] {
+    for &cand in candidates {
+        let row = encode_optional_prefix_row(by_bytes, max_tok_len, cand);
+        if row[0] > 0 {
+            return row;
+        }
+    }
+    [0; EMIT_ROW_WIDTH]
+}
+
+fn compute_token_word_hash_cols(piece: &[u8]) -> (i32, i32, i32, i32) {
+    let mut alpha_mask = 0i32;
+    let mut num_runs = 0usize;
+    let mut first_start = 0usize;
+    let mut first_mul = 0i64;
+    let mut first_hash = 0i64;
+    let mut last_hash = 0i64;
+
+    let mut i = 0usize;
+    while i < piece.len() {
+        let b = piece[i];
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            let mut m = 1i64;
+            let mut h = 0i64;
+            while i < piece.len() && piece[i].is_ascii_alphabetic() {
+                let low = piece[i].to_ascii_lowercase();
+                alpha_mask |= 1i32 << (low - b'a');
+                let c = i64::from(low - b'a' + 1);
+                m = (m * 29) % WORD_HASH_MOD;
+                h = (h * 29 + c) % WORD_HASH_MOD;
+                i += 1;
+            }
+            if num_runs == 0 {
+                first_start = start;
+                first_mul = m;
+                first_hash = h;
+            }
+            last_hash = h;
+            num_runs += 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    if num_runs == 0 {
+        return (0, 0, 0, 0);
+    }
+    let lead_mul = if first_start == 0 {
+        first_mul as i32
+    } else {
+        0
+    };
+    let lead_add = first_hash as i32;
+    let tail_hash = if num_runs >= 2 { last_hash as i32 } else { 0 };
+    (alpha_mask, lead_mul, lead_add, tail_hash)
+}
+
 /// Compile synchronous layout, structural, JSON, turn-header, prompt-latch, and keyword Mealy tables.
 pub fn compile_mealy_automaton(
     piece_bytes_by_id: &[Vec<u8>],
@@ -71,6 +134,7 @@ pub fn compile_mealy_automaton(
     is_stop_by_id: &[bool],
     spec: &MealyAutomatonSpec,
     enable_ifeval_prompt_latches: bool,
+    enable_bbh_auto_latches: bool,
 ) -> CompiledMealyTables {
     let vocab_size = piece_bytes_by_id.len();
     let LayoutTables {
@@ -79,19 +143,19 @@ pub fn compile_mealy_automaton(
         layout_next_state,
         layout_deltas,
         layout_stop_sentence_bonus,
+        layout_state_flags,
         tok_constraint_bits,
         tok_layout_class,
     } = compile_layout(piece_bytes_by_id, is_special_by_id, is_stop_by_id, spec);
 
-    // 2. Structural 3-counter Mealy (`Highlights`, `TitleAngles`, `SixStarSeps`).
+    // 2. Structural 4-counter Mealy (`Highlights`, `TitleAngles`, `SixStarSeps`, `StarDividers`).
     let mut struct_to_idx: HashMap<StructByteState, usize> = HashMap::new();
     let mut struct_states = vec![StructByteState::INITIAL];
     struct_to_idx.insert(StructByteState::INITIAL, 0);
     let mut s_bfs = VecDeque::from([StructByteState::INITIAL]);
-    let struct_probe = [b'*', b'<', b'>', b'\n', b'\r', b' ', b'a'];
     while let Some(st) = s_bfs.pop_front() {
-        for &b in &struct_probe {
-            let (nxt, _) = step_struct_byte(st, b);
+        for b in 0u16..=255u16 {
+            let (nxt, _) = step_struct_byte(st, b as u8);
             if let std::collections::hash_map::Entry::Vacant(e) = struct_to_idx.entry(nxt) {
                 let idx = struct_states.len();
                 e.insert(idx);
@@ -103,7 +167,9 @@ pub fn compile_mealy_automaton(
     let num_struct_states = struct_states.len();
     let mut s_byte_next = vec![[0usize; 256]; num_struct_states];
     let mut s_byte_delta = vec![[[0i32; NUM_STRUCT_COUNTERS]; 256]; num_struct_states];
+    let mut struct_state_flags = vec![0i32; num_struct_states];
     for (si, &st) in struct_states.iter().enumerate() {
+        struct_state_flags[si] = st.flags();
         for b in 0u16..=255u16 {
             let bu8 = b as u8;
             let (nxt, d) = step_struct_byte(st, bu8);
@@ -122,16 +188,56 @@ pub fn compile_mealy_automaton(
     struct_prof_to_cls.insert(struct_noop.clone(), 0);
     struct_profiles.push(struct_noop);
 
+    // 2b. Auxiliary structural 4-counter Mealy (`PsCount`, `PpsCount`, `Placeholders`, `CapWords`).
+    let mut aux_to_idx: HashMap<AuxStructByteState, usize> = HashMap::new();
+    let mut aux_states = vec![AuxStructByteState::INITIAL];
+    aux_to_idx.insert(AuxStructByteState::INITIAL, 0);
+    let mut a_bfs = VecDeque::from([AuxStructByteState::INITIAL]);
+    while let Some(st) = a_bfs.pop_front() {
+        for b in 0u16..=255u16 {
+            let (nxt, _) = step_aux_struct_byte(st, b as u8);
+            if let std::collections::hash_map::Entry::Vacant(e) = aux_to_idx.entry(nxt) {
+                let idx = aux_states.len();
+                e.insert(idx);
+                aux_states.push(nxt);
+                a_bfs.push_back(nxt);
+            }
+        }
+    }
+    let num_aux_states = aux_states.len();
+    let mut a_byte_next = vec![[0usize; 256]; num_aux_states];
+    let mut a_byte_delta = vec![[[0i32; NUM_AUX_COUNTERS]; 256]; num_aux_states];
+    let mut aux_stop_bonuses = vec![0i32; num_aux_states * 4];
+    for (ai, &st) in aux_states.iter().enumerate() {
+        let sb = st.stop_bonuses();
+        aux_stop_bonuses[ai * 4..ai * 4 + 4].copy_from_slice(&sb);
+        for b in 0u16..=255u16 {
+            let bu8 = b as u8;
+            let (nxt, d) = step_aux_struct_byte(st, bu8);
+            a_byte_next[ai][bu8 as usize] = aux_to_idx[&nxt];
+            a_byte_delta[ai][bu8 as usize] = d;
+        }
+    }
+
+    type AuxProfile = Vec<(i32, [i32; NUM_AUX_COUNTERS])>;
+    let mut aux_prof_to_cls: HashMap<AuxProfile, i32> = HashMap::new();
+    let mut aux_profiles: Vec<AuxProfile> = Vec::new();
+    let mut inline_aux_cache: HashMap<([u8; 16], usize), i32> = HashMap::new();
+    let aux_noop: AuxProfile = (0..num_aux_states)
+        .map(|s| (s as i32, [0i32; NUM_AUX_COUNTERS]))
+        .collect();
+    aux_prof_to_cls.insert(aux_noop.clone(), 0);
+    aux_profiles.push(aux_noop);
+
     // 3. JSON container/fence Mealy.
     let mut json_to_idx: HashMap<JsonByteState, usize> = HashMap::new();
     let mut json_states = vec![JsonByteState::INITIAL, JsonByteState::INVALID];
     json_to_idx.insert(JsonByteState::INITIAL, 0);
     json_to_idx.insert(JsonByteState::INVALID, 1);
     let mut j_bfs = VecDeque::from([JsonByteState::INITIAL, JsonByteState::INVALID]);
-    let json_probe = [b'{', b'}', b'[', b']', b'"', b'\\', b'`', b'\n', b' ', b'a'];
     while let Some(st) = j_bfs.pop_front() {
-        for &b in &json_probe {
-            let nxt = step_json_byte(st, b);
+        for b in 0u16..=255u16 {
+            let nxt = step_json_byte(st, b as u8);
             if let std::collections::hash_map::Entry::Vacant(e) = json_to_idx.entry(nxt) {
                 let idx = json_states.len();
                 e.insert(idx);
@@ -228,7 +334,7 @@ pub fn compile_mealy_automaton(
     };
 
     let (num_prompt_latch_states, pl_sym_next, pl_sym_hits) =
-        build_minimized_prompt_latch_mealy(enable_ifeval_prompt_latches);
+        build_minimized_prompt_latch_mealy(enable_ifeval_prompt_latches, enable_bbh_auto_latches);
     type LatchProfile = Vec<(i32, i32)>;
     let mut pl_prof_to_cls: HashMap<LatchProfile, i32> = HashMap::new();
     let mut pl_profiles: Vec<LatchProfile> = Vec::new();
@@ -317,9 +423,9 @@ pub fn compile_mealy_automaton(
                 let mut acc = [0i32; NUM_STRUCT_COUNTERS];
                 for &b in scan {
                     let d = s_byte_delta[cur][b as usize];
-                    acc[0] += d[0];
-                    acc[1] += d[1];
-                    acc[2] += d[2];
+                    for c in 0..NUM_STRUCT_COUNTERS {
+                        acc[c] += d[c];
+                    }
                     cur = s_byte_next[cur][b as usize];
                 }
                 sprof.push((cur as i32, acc));
@@ -366,6 +472,45 @@ pub fn compile_mealy_automaton(
         };
         tok_ifeval_cls[col_base + 1] = j_cls;
 
+        // Auxiliary structural class (`PsCount`, `PpsCount`, `Placeholders`, `CapWords`):
+        let a_key = canonicalize_aux_piece(piece);
+        let a_cls = if let Some(key) = a_key.filter(|k| inline_aux_cache.contains_key(k)) {
+            inline_aux_cache[&key]
+        } else {
+            let scan: &[u8] = if let Some((ref buf, len)) = a_key {
+                &buf[..len]
+            } else {
+                piece
+            };
+            let mut aprof = Vec::with_capacity(num_aux_states);
+            for s0 in 0..num_aux_states {
+                let mut cur = s0;
+                let mut acc = [0i32; NUM_AUX_COUNTERS];
+                for &b in scan {
+                    let d = a_byte_delta[cur][b as usize];
+                    for c in 0..NUM_AUX_COUNTERS {
+                        acc[c] += d[c];
+                    }
+                    cur = a_byte_next[cur][b as usize];
+                }
+                aprof.push((cur as i32, acc));
+            }
+            let cid = *aux_prof_to_cls.entry(aprof.clone()).or_insert_with(|| {
+                let id = aux_profiles.len() as i32;
+                aux_profiles.push(aprof);
+                id
+            });
+            if let Some(key) = a_key {
+                inline_aux_cache.insert(key, cid);
+            }
+            cid
+        };
+        let (alpha_mask, lead_mul, lead_add, tail_hash) = compute_token_word_hash_cols(piece);
+        tok_ifeval_cls[col_base] = (s_cls & 0x7FFF) | ((a_cls & 0x7FFF) << 15);
+        tok_ifeval_cls[col_base + 1] = (j_cls & 0x7FFF) | ((tail_hash & 0x7FFF) << 15);
+        tok_ifeval_cls[col_base + 4] = alpha_mask;
+        tok_ifeval_cls[col_base + 5] = (lead_mul & 0x7FFF) | ((lead_add & 0x7FFF) << 15);
+
         if enable_ifeval_prompt_latches {
             // Prompt integer class (pure `(optional ws + 1..4 digits)` tokens use `lexer_table` cols 18..21 directly!):
             let trimmed_ws = {
@@ -409,8 +554,10 @@ pub fn compile_mealy_automaton(
                 piece_int_cache.insert(piece, cid);
                 cid
             };
-            tok_ifeval_cls[col_base + 3] = pi_cls;
+            tok_ifeval_cls[col_base + 3] = pi_cls & 0x7FFF;
+        }
 
+        if enable_ifeval_prompt_latches || enable_bbh_auto_latches {
             // Prompt rule-latch class (stack-cached by canonical `PromptSym` sequence!):
             let pl_key = canonicalize_prompt_syms_inline(piece);
             let pl_cls = if let Some(key) = pl_key.filter(|k| inline_pl_cache.contains_key(k)) {
@@ -455,7 +602,7 @@ pub fn compile_mealy_automaton(
                 }
                 cid
             };
-            tok_ifeval_cls[col_base + 4] = pl_cls;
+            tok_ifeval_cls[col_base + 3] |= (pl_cls & 0x7FFF) << 15;
         }
     }
 
@@ -468,6 +615,17 @@ pub fn compile_mealy_automaton(
             struct_next_state[s * num_struct_classes + cls] = *nxt;
             let base = (s * num_struct_classes + cls) * NUM_STRUCT_COUNTERS;
             struct_deltas[base..base + NUM_STRUCT_COUNTERS].copy_from_slice(d);
+        }
+    }
+
+    let num_aux_classes = aux_profiles.len();
+    let mut aux_next_state = vec![0i32; num_aux_states * num_aux_classes];
+    let mut aux_deltas = vec![0i32; num_aux_states * num_aux_classes * NUM_AUX_COUNTERS];
+    for (cls, prof) in aux_profiles.iter().enumerate() {
+        for (s, (nxt, d)) in prof.iter().enumerate() {
+            aux_next_state[s * num_aux_classes + cls] = *nxt;
+            let base = (s * num_aux_classes + cls) * NUM_AUX_COUNTERS;
+            aux_deltas[base..base + NUM_AUX_COUNTERS].copy_from_slice(d);
         }
     }
 
@@ -523,17 +681,28 @@ pub fn compile_mealy_automaton(
             .and_modify(|cur| *cur = (*cur).min(id as u32))
             .or_insert(id as u32);
     }
-    let mut ifeval_emit_prefixes = Vec::with_capacity(2 * EMIT_ROW_WIDTH);
-    ifeval_emit_prefixes.extend_from_slice(&encode_optional_prefix_row(
-        &by_bytes,
-        max_tok_len,
-        b"\"",
-    ));
-    ifeval_emit_prefixes.extend_from_slice(&encode_optional_prefix_row(
-        &by_bytes,
-        max_tok_len,
-        b"{",
-    ));
+    let emit_row_candidates: [&[&[u8]]; NUM_IFEVAL_EMIT_ROWS] = [
+        &[b"\""],
+        &[b"{"],
+        &[b"\n\nP.S. ", b"\n\nP.S.", b"\nP.S. ", b"\nP.S.", b"\nPS:"],
+        &[b"\n\np.s. ", b"\n\np.s.", b"\np.s. ", b"\np.s.", b"\nps:"],
+        &[b"\n\nP.P.S. ", b"\nP.P.S.", b"\nP.P.S", b"PPS:"],
+        &[b"\n\np.p.s. ", b"\np.p.s.", b"\np.p.s", b"pps:"],
+        &[b"\n******\n", b"******"],
+        &[b"\n***\n", b"\n***", b"***\n"],
+        &[b"\n* ", b"\n- "],
+        &[b" [1]", b"[1]"],
+        &[b" *1*", b"*1*"],
+        &[b"\n<<", b"<<"],
+    ];
+    let mut ifeval_emit_prefixes = Vec::with_capacity(NUM_IFEVAL_EMIT_ROWS * EMIT_ROW_WIDTH);
+    for cands in emit_row_candidates {
+        ifeval_emit_prefixes.extend_from_slice(&encode_best_prefix_row(
+            &by_bytes,
+            max_tok_len,
+            cands,
+        ));
+    }
 
     let KeywordTables {
         num_kw_states,
@@ -550,6 +719,7 @@ pub fn compile_mealy_automaton(
         layout_next_state,
         layout_deltas,
         layout_stop_sentence_bonus,
+        layout_state_flags,
         num_kw_states,
         num_kw_classes,
         num_keywords,
@@ -559,6 +729,12 @@ pub fn compile_mealy_automaton(
         num_struct_classes,
         struct_next_state,
         struct_deltas,
+        struct_state_flags,
+        num_aux_states,
+        num_aux_classes,
+        aux_next_state,
+        aux_deltas,
+        aux_stop_bonuses,
         num_json_states,
         num_json_classes,
         json_invalid_state,
@@ -576,7 +752,13 @@ pub fn compile_mealy_automaton(
         prompt_int_act,
         num_prompt_latch_states,
         num_prompt_latch_classes,
-        num_prompt_latch_rules: NUM_PROMPT_RULES,
+        num_prompt_latch_rules: if enable_ifeval_prompt_latches {
+            NUM_PROMPT_RULES
+        } else if enable_bbh_auto_latches {
+            2
+        } else {
+            0
+        },
         prompt_latch_next_state,
         prompt_latch_rule_hits,
         ifeval_emit_prefixes,

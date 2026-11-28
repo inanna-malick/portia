@@ -9,18 +9,20 @@ use super::{
 
 use crate::lexer::{
     DigitEmitTables, MicroOp, MicroOpKind, BOOL_KW_STATE_OTHER_WORD, BOOL_KW_STATE_START,
+    NUM_BOOL_KW_STATES,
 };
 
 use crate::{DivisionMode, TensorVmConfig, VmMode};
 
-const BOOL_KW_AFTER_WORD_SPACE: i32 = 19;
-const BOOL_KW_AFTER_WORD_SPACE_MINUS: i32 = 20;
-const BOOL_KW_POISON_CLAUSE: i32 = 21;
-const BOOL_KW_POISON_DOT: i32 = 22;
-const BOOL_KW_PENDING_XMUL_WORD: i32 = 23;
-const BOOL_KW_PENDING_XMUL_SPACE: i32 = 24;
-const BOOL_KW_UNIT_W1: i32 = 25;
-const BOOL_KW_UNIT_S4: i32 = 32;
+const MAX_DFA_KW_STATE: i32 = (NUM_BOOL_KW_STATES as i32) - 1;
+const BOOL_KW_AFTER_WORD_SPACE: i32 = 29;
+const BOOL_KW_AFTER_WORD_SPACE_MINUS: i32 = 30;
+const BOOL_KW_POISON_CLAUSE: i32 = 31;
+const BOOL_KW_POISON_DOT: i32 = 32;
+const BOOL_KW_PENDING_XMUL_WORD: i32 = 33;
+const BOOL_KW_PENDING_XMUL_SPACE: i32 = 34;
+const BOOL_KW_UNIT_W1: i32 = 35;
+const BOOL_KW_UNIT_S4: i32 = 42;
 
 impl AluLaneState {
     fn reduce_one_arith(
@@ -539,7 +541,7 @@ impl AluLaneState {
                 }
             }
             let cls = uop.arg0 as usize;
-            let base_st = if (0..=18).contains(&self.bool_kw_state) {
+            let base_st = if (0..=MAX_DFA_KW_STATE).contains(&self.bool_kw_state) {
                 self.bool_kw_state as usize
             } else {
                 0
@@ -548,7 +550,7 @@ impl AluLaneState {
             self.reset_expr(VmMode::Arithmetic);
             return;
         }
-        if (1..=18).contains(&self.bool_kw_state) {
+        if (1..=MAX_DFA_KW_STATE).contains(&self.bool_kw_state) {
             if matches!(
                 uop.kind,
                 MicroOpKind::Digits | MicroOpKind::Dot | MicroOpKind::OpSub

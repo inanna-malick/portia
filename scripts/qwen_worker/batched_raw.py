@@ -27,6 +27,7 @@ from .siblings import (
 )
 
 _VM_STATE_ATTRS: tuple[str, ...] = (
+    "lane_mode",
     "stack_ram",
     "regs",
     "emit_queue",
@@ -39,7 +40,9 @@ _VM_STATE_ATTRS: tuple[str, ...] = (
     "layout_state",
     "kw_state",
     "struct_state",
+    "aux_state",
     "json_state",
+    "cur_word_hash",
     "counters",
     "kw_counters",
     "turn_state",
@@ -52,10 +55,31 @@ _VM_STATE_ATTRS: tuple[str, ...] = (
     "dyn_min_words",
     "dyn_max_words",
     "dyn_min_sentences",
+    "dyn_max_sentences",
     "dyn_min_paragraphs",
+    "dyn_max_paragraphs",
+    "dyn_star_paragraphs",
+    "dyn_cand_sections",
     "dyn_min_bullets",
     "dyn_max_bullets",
     "dyn_min_highlights",
+    "dyn_min_placeholders",
+    "dyn_min_cap_words",
+    "dyn_max_cap_words",
+    "dyn_ban_letter_mask",
+    "forbid_hashes",
+    "forbid_cnt",
+    "p_layout_state",
+    "p_word_idx",
+    "p_num_word_idx",
+    "p_cmp_kind",
+    "in_cap_freq_clause",
+    "in_highlight_clause",
+    "p_forbid_mode",
+    "p_cur_word_hash",
+    "p_ban_letter_mode",
+    "p_letter_hash",
+    "p_letter_mask_acc",
 )
 
 
@@ -202,6 +226,16 @@ def _apply_tensor_vm_to_logits_batch(
     lane_act = alive_dev & (emit_dev | has_disallow)
     if not bool(lane_act.any()):
         return raw_logits, lane_act
+
+    if getattr(vm, "enable_latches", False):
+        rescue_cand = alive_dev & has_disallow & (~emit_dev)
+        if bool(rescue_cand.any()):
+            r_out = vm.arm_eos_rescue_from_logits(raw_logits, rescue_cand)
+            emit_dev = r_out.emit_active.to(device=dev_l, dtype=torch.bool)
+            cmask_dev = r_out.constraint_mask.to(device=dev_l, dtype=torch.bool)
+            cur_emit_logit_delta = r_out.emit_logit_delta
+            has_disallow = ~cmask_dev.all(dim=-1)
+            lane_act = alive_dev & (emit_dev | has_disallow)
 
     base_f32 = raw_logits.detach().to(dtype=torch.float32)
     patched = base_f32.clone()

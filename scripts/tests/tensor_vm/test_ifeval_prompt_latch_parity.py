@@ -197,6 +197,73 @@ class TestIfevalPromptLatchParity(unittest.TestCase):
                         f"{ctx}: emit_logit_delta mismatch",
                     )
 
+            # Verify unified BBH `VmMode::Auto` (`B = 8` mixed Arithmetic + Boolean + 24-deep Dyck + Idle)
+            # AND `arm_eos_rescue_from_logits` under zero-sync trap on CPU & CUDA:
+            auto_cases = json.loads(
+                (export_dir / "bbh_auto_parity_cases.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(auto_cases), 3)
+            devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+            for case in auto_cases:
+                cname = case["case_name"]
+                bdir = export_dir / case["bundle_subdir"]
+                B = int(case["batch_size"])
+                D = int(case["hidden_dim"])
+                V = len(case["lm_head_weight"]) // D
+                for dev in devices:
+                    norm_w = torch.tensor(case["norm_weight"], dtype=torch.float32, device=dev)
+                    lm_head_w = torch.tensor(case["lm_head_weight"], dtype=torch.float32, device=dev).view(V, D)
+                    vm_auto = TorchTensorVm(bdir, batch_size=B, device=dev, norm_weight=norm_w, lm_head_weight=lm_head_w)
+                    with (
+                        patch.object(torch.Tensor, "item", side_effect=AssertionError("Forbidden .item()")),
+                        patch.object(torch.Tensor, "tolist", side_effect=AssertionError("Forbidden .tolist()")),
+                        patch.object(torch.Tensor, "numpy", side_effect=AssertionError("Forbidden .numpy()")),
+                    ):
+                        auto_outs = [
+                            vm_auto.step_batch(torch.tensor(exp["input_token_ids"], dtype=torch.long, device=dev))
+                            for exp in case["steps"]
+                        ]
+                    self.assertEqual(vm_auto.lane_mode.cpu().tolist(), [0, 0, 1, 2, 1, 2, 0, 0], f"{cname} {dev}")
+                    for t_i, (exp, aout) in enumerate(zip(case["steps"], auto_outs)):
+                        assert aout is not None and aout.residual_delta is not None
+                        ctx = f"{cname} dev={dev} step={t_i}"
+                        self.assertEqual(aout.emit_active.cpu().tolist(), exp["emit_active"], ctx)
+                        self.assertEqual(aout.emitted_tokens.cpu().tolist(), exp["emitted_tokens"], ctx)
+                        self.assertEqual(aout.constraint_mask.cpu().tolist(), exp["constraint_mask"], ctx)
+                        self.assertFalse(bool(aout.emit_active[0].cpu()), f"{ctx} canary lane 0 emitted")
+                        self.assertTrue(
+                            torch.allclose(
+                                aout.residual_delta.cpu(),
+                                torch.tensor(exp["residual_writes"], dtype=torch.float32),
+                                atol=1e-4,
+                                rtol=1e-4,
+                            ),
+                            ctx,
+                        )
+
+            # Verify `arm_eos_rescue_from_logits` zero-sync execution across P.P.S., quotes, 2-resp, & idle:
+            qwen_if_dir = export_dir / "ifeval_universal_direct__qwen_1digit"
+            mf_q = json.loads((qwen_if_dir / "manifest.json").read_text(encoding="utf-8"))
+            v_q = int(mf_q["vocab_size"])
+            for dev in devices:
+                vm_r = TorchTensorVm(qwen_if_dir, batch_size=2, device=dev)
+                stop_bits = vm_r.tbl["tok_constraint_bits"] & 4
+                stop_tid = int(torch.argmax(stop_bits.long()).cpu())
+                # Lane 0 stays idle (`in_assistant=1`, 0 latches); Lane 1 latches P.P.S. (`bit 8 | bit 4`):
+                vm_r.begin_assistant_turn()
+                vm_r.latch_flags[1] = 16 | 256
+                logits = torch.full((2, v_q), -5.0, dtype=torch.float32, device=dev)
+                logits[:, stop_tid] = 20.0
+                alive = torch.tensor([True, True], dtype=torch.bool, device=dev)
+                with (
+                    patch.object(torch.Tensor, "item", side_effect=AssertionError("Forbidden .item()")),
+                    patch.object(torch.Tensor, "tolist", side_effect=AssertionError("Forbidden .tolist()")),
+                    patch.object(torch.Tensor, "numpy", side_effect=AssertionError("Forbidden .numpy()")),
+                ):
+                    r_out = vm_r.arm_eos_rescue_from_logits(logits, alive)
+                self.assertEqual(r_out.emit_active.cpu().tolist(), [False, True])
+                self.assertTrue(bool(r_out.constraint_mask[0].cpu().all()))
+
 
 if __name__ == "__main__":
     unittest.main()

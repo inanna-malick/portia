@@ -14,7 +14,8 @@ Keep it independent of weight solvers, checkpoint surgery, and the lab CLI.
   `layout_and_kw.rs` compiles layout and keyword profiles; `structure_and_turn.rs`
   and `prompt_latch.rs` define byte transitions. `tables.rs` assembles the bundle's Mealy tables.
 - `src/bundle.rs`: compile, serialize, and verify the manifest and safetensors payload.
-- `src/vm.rs`: batched reference execution over compiled tables.
+- `src/vm/`: `mod.rs` executes batched reference steps and EOS-rescue drains;
+  `prompt_capture.rs` updates prompt rule-latches and word/letter captures.
 
 Token IDs, class order, tensor names/shapes, and serialized bytes are part of the
 Rust/Python contract. Preserve the compiler's `tensor_vm` re-export for callers.
