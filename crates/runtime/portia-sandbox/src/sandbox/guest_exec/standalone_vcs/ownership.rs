@@ -429,6 +429,73 @@ pub(super) fn verify_standalone_vcs_topology(dst_canon: &Path) -> Result<(), Str
     Ok(())
 }
 
+const HEALED_JJ_REPO_CONFIG_TOML: &[u8] =
+    b"[snapshot]\nauto-track = \"none()\"\nmax-new-file-size = \"64MiB\"\n";
+
+fn is_jj_cli_migrated_config_link_target(target: &Path) -> bool {
+    let comps: Vec<String> = target
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().map(str::to_owned),
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => None,
+        })
+        .collect();
+    if comps.len() < 4 {
+        return false;
+    }
+    let n = comps.len();
+    let hex_id = &comps[n - 2];
+    comps[n - 4] == "jj"
+        && comps[n - 3] == "repos"
+        && comps[n - 1] == "config.toml"
+        && hex_id.len() >= 8
+        && hex_id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn heal_jj_cli_migrated_repo_config_in_owned_sandbox(dst_canon: &Path) -> Result<(), String> {
+    let jj_dir = dst_canon.join(".jj");
+    let Ok(jj_meta) = std::fs::symlink_metadata(&jj_dir) else {
+        return Ok(());
+    };
+    if jj_meta.file_type().is_symlink() || !jj_meta.file_type().is_dir() {
+        return Ok(());
+    }
+    let jj_repo_dir = jj_dir.join("repo");
+    let Ok(repo_meta) = std::fs::symlink_metadata(&jj_repo_dir) else {
+        return Ok(());
+    };
+    if repo_meta.file_type().is_symlink() || !repo_meta.file_type().is_dir() {
+        return Ok(());
+    }
+    let cfg_path = jj_repo_dir.join("config.toml");
+    let Ok(cfg_meta) = std::fs::symlink_metadata(&cfg_path) else {
+        return Ok(());
+    };
+    if !cfg_meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let link_target = std::fs::read_link(&cfg_path)
+        .map_err(|e| format!("reading `.jj/repo/config.toml` symlink in {}: {e}", dst_canon.display()))?;
+    if !is_jj_cli_migrated_config_link_target(&link_target) {
+        return Ok(());
+    }
+    std::fs::remove_file(&cfg_path).map_err(|e| {
+        format!(
+            "removing `jj`-migrated `.jj/repo/config.toml` symlink in {}: {e}",
+            dst_canon.display()
+        )
+    })?;
+    std::fs::write(&cfg_path, HEALED_JJ_REPO_CONFIG_TOML).map_err(|e| {
+        format!(
+            "materializing standalone `.jj/repo/config.toml` in {}: {e}",
+            dst_canon.display()
+        )
+    })
+}
+
 /// Verify both `.exo_sandbox_sentinel` v2 ownership (`canonical_sandbox_root == dst_canon`) AND
 /// standalone `.git` / `.jj` VCS topology before any index, `HEAD`, `.jj`, or working-tree write (`[R2-01]`).
 pub fn verify_sandbox_vcs_ownership(sandbox_dir: &Path) -> Result<(), String> {
@@ -451,6 +518,7 @@ pub fn verify_sandbox_vcs_ownership(sandbox_dir: &Path) -> Result<(), String> {
         )
     })?;
     let _receipt = verify_sentinel_receipt(&dst_canon)?;
+    heal_jj_cli_migrated_repo_config_in_owned_sandbox(&dst_canon)?;
     verify_standalone_vcs_topology(&dst_canon)
 }
 

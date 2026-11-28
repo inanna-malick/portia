@@ -522,4 +522,44 @@ fn disposable_sandbox_dir_clones_operator_repo_untouched_rejects_unmarked_dirs_a
         .expect("guest preinit-reset on linked worktree");
     assert!(!wt_cli.status.success());
     assert_eq!(run_git(&operator_repo, &["rev-parse", "HEAD"]), rev_c2);
+
+    // 6. `jj` v0.35 CLI auto-migrates `.jj/repo/config.toml` -> `~/.config/jj/repos/<hex>/config.toml`:
+    //    verify owned sandboxes heal that exact symlink back to a regular file while still rejecting
+    //    arbitrary `.jj/repo/config.toml -> /etc/passwd` targets!
+    #[cfg(unix)]
+    {
+        use portia_sandbox::{
+            verify_sandbox_vcs_ownership, DisposableSandboxDir, InProcessGuestPort, JjSandbox,
+            WorkspaceLease,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sb_port =
+            InProcessGuestPort::new(DisposableSandboxDir::open_existing(&run_ws).unwrap());
+        let sb = rt
+            .block_on(JjSandbox::init_or_attach(sb_port, WorkspaceLease::default()))
+            .expect("init jj sandbox on run_ws");
+        let cfg_file = run_ws.join(".jj/repo/config.toml");
+        if cfg_file.exists() || std::fs::symlink_metadata(&cfg_file).is_ok() {
+            std::fs::remove_file(&cfg_file).unwrap();
+        }
+        std::os::unix::fs::symlink(
+            "/root/.config/jj/repos/5b421360d0779dff244a/config.toml",
+            &cfg_file,
+        )
+        .unwrap();
+        rt.block_on(sb.tracked_tree_digest())
+            .expect("jj-migrated config.toml symlink must heal cleanly in owned sandbox");
+        let healed_meta = std::fs::symlink_metadata(&cfg_file).unwrap();
+        assert!(healed_meta.file_type().is_file() && !healed_meta.file_type().is_symlink());
+
+        std::fs::remove_file(&cfg_file).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", &cfg_file).unwrap();
+        assert!(
+            verify_sandbox_vcs_ownership(&run_ws).is_err(),
+            "arbitrary /etc/passwd symlink at .jj/repo/config.toml must still fail closed"
+        );
+    }
 }
