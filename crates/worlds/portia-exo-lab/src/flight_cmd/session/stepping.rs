@@ -196,6 +196,13 @@ where
         }
 
         let prev_len = scheduler.turn_records().len();
+        let is_deadline_cancel = |err: &portia_exo::SchedulerError, dl: tokio::time::Instant| -> bool {
+            if tokio::time::Instant::now() + std::time::Duration::from_secs(10) < dl {
+                return false;
+            }
+            let msg = err.to_string();
+            msg.contains("HTTP worker request cancelled") || msg.contains("timed out")
+        };
         let step_progressed: bool = match deadline {
             Some(dl) => {
                 let rem = dl.saturating_duration_since(tokio::time::Instant::now());
@@ -208,7 +215,9 @@ where
                     )
                     .await
                     {
-                        Ok(res) => res?,
+                        Ok(Ok(v)) => v,
+                        Ok(Err(err)) if is_deadline_cancel(&err, dl) => Vec::new(),
+                        Ok(Err(err)) => return Err(err.into()),
                         Err(_) => Vec::new(),
                     };
                     if !batched.is_empty() {
@@ -220,7 +229,9 @@ where
                         } else {
                             match tokio::time::timeout(rem2, scheduler.step_next_turn(worker)).await
                             {
-                                Ok(res) => res?.is_some(),
+                                Ok(Ok(opt)) => opt.is_some(),
+                                Ok(Err(err)) if is_deadline_cancel(&err, dl) => false,
+                                Ok(Err(err)) => return Err(err.into()),
                                 Err(_) => false,
                             }
                         }

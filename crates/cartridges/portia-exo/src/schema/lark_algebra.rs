@@ -291,7 +291,10 @@ pub fn compile_fold_fluent_lark() -> FoldFluentLark {
     let _ = writeln!(out, "INLINE_WS: /[ \\t\\r]+/");
     let _ = writeln!(out, "SEP_CHAR: /[;\\n]/");
     let _ = writeln!(out, "COMMENT_CH: /[^\\x00\\n]/");
-    let _ = writeln!(out, "HUD_BANNER: /\\[kv=[^\\x00\\r\\n\\]]+\\]/");
+    let _ = writeln!(
+        out,
+        "HUD_BANNER: /\\[kv=(?:[^\\x00\\r\\n\\[\\]]|\\[[^\\x00\\r\\n\\[\\]]*\\])+\\]/"
+    );
     let _ = writeln!(out, "KW_TITLE: /(?:title|heading)[ \\t]*=/");
     let _ = writeln!(out, "KW_BODY: /(?:body|markdown_body|summary)[ \\t]*=/");
     let _ = writeln!(out, "KW_PATH: /(?:path|file)[ \\t]*=/");

@@ -132,14 +132,15 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         .unwrap_or(agent_spec.agent_timeout_secs)
         .max(1);
     let timeout_dur = Duration::from_secs(eff_timeout_secs);
-    let episode_deadline = Instant::now() + timeout_dur;
+    let hard_cancel_grace = Duration::from_secs(8);
+    let episode_deadline = Instant::now() + timeout_dur + hard_cancel_grace;
     let episode_cancel_token = CancellationToken::new();
     worker.set_cancellation_token(episode_cancel_token.clone());
     worker.set_episode_deadline(Some(episode_deadline));
 
     let cancel_for_timer = episode_cancel_token.clone();
     let timer_join = tokio::spawn(async move {
-        tokio::time::sleep(timeout_dur).await;
+        tokio::time::sleep(timeout_dur + hard_cancel_grace).await;
         cancel_for_timer.cancel();
     });
     let timer_abort = timer_join.abort_handle();

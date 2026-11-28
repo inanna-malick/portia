@@ -260,6 +260,7 @@ fn fold_fluent_kleene_star_lark_and_first_unforced_locus_hold() {
         "ctx.keep_goal().h2(\"Summary\", \"Fixed parser\").pin_file(\"./src/lib.rs\", 10, 40).trim_thinking(t0, \"explore\", \"isolated bug\").drop_sections_except(\"t1\", [\"plan\",]).keep_last_turns(2).build()".to_string(),
         "(ctx.keep_goal().h2(title='Plan', body='Done\\'s\\b\\f\\t').pin_file(path='pkg/a.py', lo=5, hi=25).keep_last_turns(keep_last=1).build()) # trailing comment".to_string(),
         "[kv=4820 turns=t0..=t4 collapsible=5]\n# comment line\nctx.keep_goal().trim_thinking(turn=t2, slug='dead_end', summary='pruned').keep_last_turns(turns=3).build()".to_string(),
+        "[kv=28766 turns=t0..=t11 collapsible=12 dirty@HEAD=[src/a.rs, src/b.rs] neglected_clauses=[c12, c17, c18, c19, c25, c28, c29, c31]]\ndel ctx.t0..=t8\n".to_string(),
         "del ctx.t0..=t2; ctx.t3['./src/lib.rs'].slice(lo=1, hi=12); ctx.t3.trim_thinking('explore', 'short'); ctx.t4.drop_sections_except(['plan', 'diff',])".to_string(),
         "del ctx.before_last(turns=2)\ndel ctx.t3.thinking['scratch']\ndel ctx.t3.thinking[-2:]\ndel ctx.t4.thinking[:]".to_string(),
     ];
