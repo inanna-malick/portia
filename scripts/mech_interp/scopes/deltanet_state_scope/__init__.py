@@ -73,6 +73,8 @@ from .recurrence import (
     _classify_token_clause_bucket,
     _l2norm_fp32,
     _partition_sql_agent_wire_spans,
+    project_deltanet_qkv_gates,
+    step_deltanet_recurrence_state,
 )
 
 

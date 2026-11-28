@@ -65,6 +65,10 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "project_into_omega_dark": (".scopes.dark_atlas_scope", "project_into_omega_dark"),
     "save_dark_atlas_bundle": (".scopes.dark_atlas_scope", "save_dark_atlas_bundle"),
     "summarize_dark_atlas_scores": (".scopes.dark_atlas_scope", "summarize_dark_atlas_scores"),
+    "profile_episode_wire_friction": (".wire_friction", "profile_episode_wire_friction"),
+    "profile_transcript_wire_friction": (".wire_friction", "profile_transcript_wire_friction"),
+    "render_wire_friction_flamegraph_card": (".wire_friction", "render_wire_friction_flamegraph_card"),
+    "run_wire_friction_cli": (".wire_friction", "run_wire_friction_cli"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

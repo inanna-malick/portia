@@ -171,6 +171,7 @@ class PackageBoundaryTests(unittest.TestCase):
             'mech_interp/fisher_compiler': 8,
             'mech_interp/scopes/latent_scope': 5,
             'mech_interp/scopes/deltanet_state_scope': 5,
+            'mech_interp/wire_friction': 8,
             'mech_interp/workbench': 8,
         }.items():
             directory = SCRIPTS / package

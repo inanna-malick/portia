@@ -48,6 +48,82 @@ def _l2norm_fp32(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Ten
     return x * inv_norm
 
 
+@torch.no_grad()
+def project_deltanet_qkv_gates(
+    dn_mod: nn.Module,
+    x_dn_in: torch.Tensor,
+    t_star: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Project `x_dn_in` (`[1, seq_len, d_model]`) through canonical `Gated-DeltaNet` QKV + Conv1d + gates."""
+    seq_len = int(x_dn_in.shape[1])
+    t_lim = seq_len - 1 if t_star is None else max(0, min(int(t_star), seq_len - 1))
+    x_slice = x_dn_in[:, : t_lim + 1, :].to(dtype=dn_mod.in_proj_qkv.weight.dtype)
+    T = t_lim + 1
+
+    n_v_heads = int(dn_mod.num_v_heads)
+    n_k_heads = int(dn_mod.num_k_heads)
+    d_k = int(dn_mod.head_k_dim)
+    d_v = int(dn_mod.head_v_dim)
+    key_dim = n_k_heads * d_k
+    val_dim = n_v_heads * d_v
+
+    mixed_qkv = dn_mod.in_proj_qkv(x_slice).transpose(1, 2)
+    conv_w = dn_mod.conv1d.weight.squeeze(1)
+    conv_pad = int(conv_w.shape[-1]) - 1
+    conv_out = _pkg.F.conv1d(
+        mixed_qkv.to(conv_w.dtype),
+        weight=conv_w.unsqueeze(1),
+        bias=dn_mod.conv1d.bias,
+        padding=conv_pad,
+        groups=int(dn_mod.conv_dim),
+    )[:, :, :T]
+    conv_out = _pkg.F.silu(conv_out).to(x_slice.dtype).transpose(1, 2)
+
+    q_raw, k_raw, v_raw = _pkg.torch.split(conv_out, [key_dim, key_dim, val_dim], dim=-1)
+    q = q_raw.reshape(1, T, n_k_heads, d_k)
+    k = k_raw.reshape(1, T, n_k_heads, d_k)
+    v = v_raw.reshape(1, T, n_v_heads, d_v)
+    if n_v_heads // n_k_heads > 1:
+        rep = n_v_heads // n_k_heads
+        q = q.repeat_interleave(rep, dim=2)
+        k = k.repeat_interleave(rep, dim=2)
+
+    z = dn_mod.in_proj_z(x_slice).reshape(1, T, n_v_heads, d_v).float()
+    b = dn_mod.in_proj_b(x_slice).float()
+    a = dn_mod.in_proj_a(x_slice).float()
+    beta = _pkg.torch.sigmoid(b)[0]
+    g = (
+        -dn_mod.A_log.float().exp().unsqueeze(0)
+        * _pkg.F.softplus(a[0] + dn_mod.dt_bias.float().unsqueeze(0))
+    )
+    alpha = _pkg.torch.exp(g)
+    q_f = _pkg._l2norm_fp32(q[0].float(), dim=-1, eps=1e-6) / (d_k**0.5)
+    k_f = _pkg._l2norm_fp32(k[0].float(), dim=-1, eps=1e-6)
+    v_f = v[0].float()
+    return {
+        "T": T, "t_lim": t_lim, "n_v_heads": n_v_heads, "d_k": d_k, "d_v": d_v,
+        "q_f": q_f, "k_f": k_f, "v_f": v_f, "z": z, "g": g, "alpha": alpha, "beta": beta,
+    }
+
+
+@torch.no_grad()
+def step_deltanet_recurrence_state(
+    S: torch.Tensor,
+    k_t: torch.Tensor,
+    v_t: torch.Tensor,
+    alpha_t: torch.Tensor,
+    beta_t: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Advance `S` (`[H, d_k, d_v]`) by one step and return `(S_next, beta_t * S_{t-1}^T k_t)`."""
+    raw_kv_prev = _pkg.torch.einsum("hkd,hk->hd", S, k_t)
+    erasure_vec = raw_kv_prev * beta_t[:, None]
+    S_decayed = S * alpha_t[:, None, None]
+    kv_mem = raw_kv_prev * alpha_t[:, None]
+    delta = (v_t - kv_mem) * beta_t[:, None]
+    S_next = S_decayed + _pkg.torch.einsum("hk,hd->hkd", k_t, delta)
+    return S_next, erasure_vec
+
+
 def _classify_token_clause_bucket(
     pos: int,
     t_star: int,
@@ -254,56 +330,19 @@ class _DeltaNetRecurrence:
              at `checkpoint_positions` along the trajectory for tracked heads).
         """
         dn_mod = self.layers[layer_idx].linear_attn
-        seq_len = int(x_dn_in.shape[1])
-        t_lim = max(0, min(int(t_star), seq_len - 1))
-        x_slice = x_dn_in[:, : t_lim + 1, :]  # [1, T, d_model]
-        x_slice = x_slice.to(dtype=dn_mod.in_proj_qkv.weight.dtype)
-        T = t_lim + 1
-
-        n_v_heads = int(dn_mod.num_v_heads)
-        n_k_heads = int(dn_mod.num_k_heads)
-        d_k = int(dn_mod.head_k_dim)
-        d_v = int(dn_mod.head_v_dim)
-        key_dim = n_k_heads * d_k
-        val_dim = n_v_heads * d_v
-
-        # 1. Exact QKV + Conv1d + SiLU projection
-        mixed_qkv = dn_mod.in_proj_qkv(x_slice).transpose(1, 2)  # [1, conv_dim, T]
-        conv_w = dn_mod.conv1d.weight.squeeze(1)  # [conv_dim, kernel_size]
-        conv_pad = int(conv_w.shape[-1]) - 1
-        conv_out = _pkg.F.conv1d(
-            mixed_qkv.to(conv_w.dtype),
-            weight=conv_w.unsqueeze(1),
-            bias=dn_mod.conv1d.bias,
-            padding=conv_pad,
-            groups= int(dn_mod.conv_dim),
-        )[:, :, :T]
-        conv_out = _pkg.F.silu(conv_out).to(x_slice.dtype).transpose(1, 2)  # [1, T, conv_dim]
-
-        q_raw, k_raw, v_raw = _pkg.torch.split(conv_out, [key_dim, key_dim, val_dim], dim=-1)
-        q = q_raw.reshape(1, T, n_k_heads, d_k)
-        k = k_raw.reshape(1, T, n_k_heads, d_k)
-        v = v_raw.reshape(1, T, n_v_heads, d_v)
-        if n_v_heads // n_k_heads > 1:
-            rep = n_v_heads // n_k_heads
-            q = q.repeat_interleave(rep, dim=2)
-            k = k.repeat_interleave(rep, dim=2)
-
-        z = dn_mod.in_proj_z(x_slice).reshape(1, T, n_v_heads, d_v).float()
-        b = dn_mod.in_proj_b(x_slice).float()  # [1, T, H]
-        a = dn_mod.in_proj_a(x_slice).float()  # [1, T, H]
-
-        beta = _pkg.torch.sigmoid(b)[0]  # [T, H]
-        g = (
-            -dn_mod.A_log.float().exp().unsqueeze(0)
-            * _pkg.F.softplus(a[0] + dn_mod.dt_bias.float().unsqueeze(0))
-        )  # [T, H] <= 0
-        alpha = _pkg.torch.exp(g)  # [T, H] in (0, 1]
-
-        # Normalize q, k in fp32 exactly as in torch_recurrent_gated_delta_rule
-        q_f = _pkg._l2norm_fp32(q[0].float(), dim=-1, eps=1e-6) / (d_k**0.5)  # [T, H, d_k]
-        k_f = _pkg._l2norm_fp32(k[0].float(), dim=-1, eps=1e-6)                # [T, H, d_k]
-        v_f = v[0].float()                                                # [T, H, d_v]
+        proj = _pkg.project_deltanet_qkv_gates(dn_mod, x_dn_in, t_star=t_star)
+        T = int(proj["T"])
+        t_lim = int(proj["t_lim"])
+        n_v_heads = int(proj["n_v_heads"])
+        d_k = int(proj["d_k"])
+        d_v = int(proj["d_v"])
+        q_f = proj["q_f"]
+        k_f = proj["k_f"]
+        v_f = proj["v_f"]
+        z = proj["z"]
+        g = proj["g"]
+        alpha = proj["alpha"]
+        beta = proj["beta"]
 
         # 2. Forward recurrent state loop t = 0 .. t_lim
         S = _pkg.torch.zeros((n_v_heads, d_k, d_v), dtype=_pkg.torch.float32, device=self.device)
@@ -317,16 +356,9 @@ class _DeltaNetRecurrence:
             if t_i == t_lim:
                 S_prev_at_t_star.copy_(S)
 
-            alpha_t = alpha[t_i]  # [H]
-            beta_t = beta[t_i]    # [H]
-            k_t = k_f[t_i]        # [H, d_k]
-            v_t = v_f[t_i]        # [H, d_v]
-
-            S_decayed = S * alpha_t[:, None, None]
-            # kv_mem[h, d_v] = sum_{d_k} S_decayed[h, d_k, d_v] * k_t[h, d_k]
-            kv_mem = _pkg.torch.einsum("hkd,hk->hd", S_decayed, k_t)
-            delta = (v_t - kv_mem) * beta_t[:, None]
-            S = S_decayed + _pkg.torch.einsum("hk,hd->hkd", k_t, delta)
+            S, _ = _pkg.step_deltanet_recurrence_state(
+                S, k_f[t_i], v_f[t_i], alpha[t_i], beta[t_i]
+            )
 
             if t_i in ckpt_set:
                 # Compute effective rank & Frobenius norm at this step checkpoint

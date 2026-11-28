@@ -312,7 +312,17 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
 
 
 
+def cmd_wire_friction(args: argparse.Namespace) -> Dict[str, Any]:
+    from mech_interp.wire_friction import run_wire_friction_cli
+    return run_wire_friction_cli(args)
+
+
 def main() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] == "wire-friction":
+        from mech_interp.wire_friction import build_wire_friction_argparser
+        wf_args = build_wire_friction_argparser().parse_args(sys.argv[2:])
+        cmd_wire_friction(wf_args)
+        return
     if len(sys.argv) >= 2 and sys.argv[1] == "index-runs":
         from mech_interp.frontier_db import index_eval_report_into_db
 
