@@ -1,10 +1,12 @@
 """Test the public dataset format and its notebook without a GPU or a Hub account."""
 
 import ast
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
 import yaml
@@ -32,11 +34,12 @@ EXPECTED = {
 
 
 def lines(path):
-    return [json.loads(line) for line in path.read_text().splitlines()]
+    with path.open(encoding='utf-8', newline='\n') as stream:
+        return [json.loads(line) for line in stream]
 
 
 def write_lines(path, rows):
-    path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+    path.write_text(''.join(json.dumps(row, ensure_ascii=False)+'\n' for row in rows), encoding='utf-8')
 
 
 class FixtureTests(unittest.TestCase):
@@ -52,11 +55,12 @@ class FixtureTests(unittest.TestCase):
                             suite='wsm:topic_fence_math', model=self.run.model, source_json='portia.json',
                             stock_source_json='stock.json', sham_source_json='sham.json')
         for arm in ARMS:
-            report = dict(suite=self.run.suite, arm_slug=arm, expected_item_count=2,
+            slug = 'sham_c1' if arm == 'sham' else arm
+            report = dict(suite=self.run.suite, arm_slug=slug, expected_item_count=2,
                           observed_item_count=2, primary_score_pct=50.)
             (self.root/f'{arm}.json').write_text(json.dumps(report))
-            rows = [dict(item_id=item, prompt='β\n'+item, response_text=f'{arm}:{item}',
-                         passed=(item == ('a' if arm == 'stock' else 'b')), arm_slug=arm, suite=self.run.suite)
+            rows = [dict(item_id=item, prompt='β\n\u2028\u0085'+item, response_text=f'{arm}:{item}',
+                         passed=(item == ('a' if arm == 'stock' else 'b')), arm_slug=slug, suite=self.run.suite)
                     for item in ('a', 'b')]
             write_lines(self.root/f'{arm}.jsonl', rows if arm == 'portia' else rows[::-1])
 
@@ -78,7 +82,7 @@ class FixtureTests(unittest.TestCase):
         for row in rows:
             item = row['item_id']
             self.assertEqual(set(row), FIELDS)
-            self.assertEqual(row['prompt'], 'β\n'+item)
+            self.assertEqual(row['prompt'], 'β\n\u2028\u0085'+item)
             for arm in ARMS:
                 self.assertEqual(row[f'{arm}_response'], f'{arm}:{item}')
                 self.assertIs(row[f'{arm}_passed'], item == ('a' if arm == 'stock' else 'b'))
@@ -90,6 +94,29 @@ class FixtureTests(unittest.TestCase):
                 other('stock_only', tier='stock_baseline_only'), other('dev', eval_grade='internal_dev_or_leaky'),
                 other('bench', supersedes=['retired'])]
         self.assertEqual([row['run_id'] for row in exporter.select_receipts(rows)], ['bench'])
+
+    def test_equal_scoring_arms_cannot_be_swapped(self):
+        for left, right in [('stock_source_json', 'sham_source_json'), ('source_json', 'stock_source_json'),
+                            ('sham_source_json', 'source_json')]:
+            swapped = replace(self.run, **{left: getattr(self.run, right), right: getattr(self.run, left)})
+            with self.subTest(left=left, right=right), self.assertRaisesRegex(ValueError, 'arm_slug'):
+                exporter.export(self.root, self.out, [swapped])
+            self.assertFalse(self.out.exists())
+
+    def test_reject_renamed_duplicate_report(self):
+        (self.root/'sham.json').write_bytes((self.root/'stock.json').read_bytes())
+        with self.assertRaisesRegex(ValueError, 'duplicate source SHA-256'):
+            self.export()
+
+    def test_unrecognized_portia_slug_and_markdown_run_id(self):
+        path = self.root/'portia.json'
+        report = json.loads(path.read_bytes())
+        path.write_text(json.dumps({**report, 'arm_slug': 'unidentified'}))
+        with self.assertRaisesRegex(ValueError, 'arm_slug'):
+            self.export()
+        for run_id in ('bad|column', 'bad`code', 'row\n| forged', '<tag>'):
+            with self.subTest(run_id=run_id), self.assertRaisesRegex(ValueError, 'run_id'):
+                exporter.receipt_run({**self.receipt, 'run_id': run_id}, self.root)
 
     def test_bad_transcript_leaves_no_partial_export(self):
         path = self.root/'sham.jsonl'
@@ -113,7 +140,7 @@ class FixtureTests(unittest.TestCase):
         (self.root/stock).write_text(json.dumps(report))
         self.assertEqual(exporter.read_arm(self.root, legacy, 'stock', stock), (None, 2, 50.))
         for arm in ('portia', 'sham'):
-            with self.assertRaisesRegex(ValueError, 'transcript'):
+            with self.assertRaisesRegex(ValueError, 'arm_slug'):
                 exporter.read_arm(self.root, legacy, arm, stock)
 
     def test_changed_text_invalidates_published_hash_even_at_same_score(self):
@@ -167,6 +194,48 @@ class ReleaseTests(unittest.TestCase):
 
 
 class NotebookTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        book = json.loads((ROOT/'notebooks/reproduce_evals.ipynb').read_bytes())
+        cls.cells = {cell['id']: ''.join(cell['source']) for cell in book['cells']}
+
+    def test_gsm_grades_generated_text_like_the_sealed_scorer(self):
+        scope = {'is_gsm': True}
+        exec(self.cells['scoring'], scope)
+        for answer, gold, passed in [
+            ('#### .5', .5, True), ('#### -.5', -.5, True), ('##### 42', 42, False),
+            ('#### no #### ４２', 42, True), ('####### 42', 42, False), ('######## 42', 42, True),
+            ('<|endoftext|><think>#### 0\n\n</think> #### -1,234.٥', -1234.5, True),
+            ('#### 42e+2 then #### 42', 42, False), ('#### 42.0', 'work #### 1 #### 4.2e1', True),
+            ('#### 0 then #### 42', 42, False), ('work\n\n#### 42', 42, False),
+            ('#### 1.0000009', 1, True), ('#### 1.0000011', 1, False),
+        ]:
+            with self.subTest(answer=answer, gold=gold):
+                self.assertIs(scope['grade']({'target': gold}, answer), passed)
+
+    def test_match_the_final_public_question_not_a_demonstration(self):
+        scope = {}
+        exec(self.cells['scoring'], scope)
+        match = scope['matches_question']
+        gsm = 'Question: Example?\nAnswer: 7\n#### 7\n\nQuestion: Actual?\nAnswer:'
+        self.assertTrue(match(gsm, 'Actual?', True))
+        self.assertFalse(match(gsm, 'Example?', True))
+        self.assertFalse(match(gsm, 'tual?', True))
+        chat = '<|im_start|>user\nActual?\nLine 2.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+        self.assertTrue(match(chat, 'Actual?\nLine 2.', False))
+        self.assertFalse(match(chat, 'Actual?', False))
+        self.assertFalse(match(chat.rstrip(), 'Actual?\nLine 2.', False))
+
+    def test_only_chat_adds_the_next_turn_opener_to_model_eos(self):
+        scope = {'LogitsProcessor': object, 'torch': SimpleNamespace(inference_mode=lambda: lambda fn: fn)}
+        exec(self.cells['processor'], scope)
+        tokenizer = SimpleNamespace(eos_token_id=11, get_vocab=lambda: {'<|endoftext|>': 10, '<|im_end|>': 11,
+                                                                        '<|im_start|>': 12})
+        for config_eos, extra in [(None, []), (20, [20]), ([10, 20], [20])]:
+            for chat in (True, False):
+                config = SimpleNamespace(eos_token_id=config_eos)
+                self.assertEqual(scope['qwen_stop_ids'](tokenizer, config, chat), [10, 11]+([12] if chat else [])+extra)
+
     def test_clean_nbformat_and_python(self):
         raw = (ROOT/'notebooks/reproduce_evals.ipynb').read_text()
         self.assertNotIn('/home/', raw)

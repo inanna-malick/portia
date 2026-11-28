@@ -6,11 +6,18 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 
 
 REPORTS = Path('/home/inanna/dev/argon-experiments/scratch/wsm_official_reports')
 ARMS = ('stock', 'sham', 'portia')
+ARM_SLUGS = {
+    'stock': r'stock(?:_[a-z0-9_]+)?',
+    'sham': r'sham_c1(?:_[a-z0-9_]+)?',
+    'portia': (r'portia(?:_row_a1_[a-z0-9_]+)?|row_a1_phi4_mini_(?:math|ml)_v[0-9]+'
+               r'|row_a2_q17b_ifeval_v[0-9]+|(?:f3|q17b)_base_vm_v[0-9]+'),
+}
 MODELS = {'q17b_chat': 'Qwen3-1.7B', 'q17b_base': 'Qwen3-1.7B-Base',
           'f3_base': 'Falcon3-3B-Base', 'phi4_mini': 'Phi-4-mini-instruct'}
 RAW_SUITE = {'gsm8k_test': 'gsm_test', 'ifeval_all541': 'if_eval_all541'}
@@ -29,6 +36,10 @@ class Run:
     source_json: str
     stock_source_json: str
     sham_source_json: str | None
+
+    def __post_init__(self):
+        if not isinstance(self.run_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', self.run_id):
+            raise ValueError(f'invalid release run_id: {self.run_id!r}')
 
     @property
     def split(self):
@@ -92,9 +103,21 @@ def receipt_run(row, root):
                relative_source(row['sham_source_json'], root) if row.get('sham_source_json') else None)
 
 
-def read_arm(root, run, arm, source):
+def claim_source(seen, digest, arm, path):
+    if digest in seen:
+        raise ValueError(f'{path}: duplicate source SHA-256 for {arm} and {seen[digest]}')
+    seen[digest] = arm
+
+
+def read_arm(root, run, arm, source, seen=None):
     path = root / source
-    report = json.loads(path.read_text(encoding='utf-8'))
+    seen = {} if seen is None else seen
+    raw = path.read_bytes()
+    claim_source(seen, hashlib.sha256(raw).digest(), arm, path)
+    report = json.loads(raw)
+    slug = report.get('arm_slug')
+    if not isinstance(slug, str) or not re.fullmatch(ARM_SLUGS[arm], slug):
+        raise ValueError(f'{path}: arm_slug {slug!r} does not identify the requested {arm} arm')
     count, pct = report['observed_item_count'], report['primary_score_pct']
     if (report['suite'] != RAW_SUITE.get(run.suite, run.suite) or count <= 0 or
             count != report['expected_item_count'] or not 0 <= pct <= 100):
@@ -119,6 +142,7 @@ def read_arm(root, run, arm, source):
             rows[item] = row
     if report.get('transcript_sha256') is not None and digest.hexdigest() != report['transcript_sha256']:
         raise ValueError(f'{path}: transcript SHA-256 disagrees with official report')
+    claim_source(seen, digest.digest(), arm, candidates[0])
     passed = sum(row['passed'] for row in rows.values())
     if len(rows) != count or not math.isclose(100 * passed / count, pct, rel_tol=0, abs_tol=1e-10):
         raise ValueError(f'{path}: transcript {passed}/{len(rows)} disagrees with official {pct}% of {count}')
@@ -126,13 +150,13 @@ def read_arm(root, run, arm, source):
 
 
 def write_split(root, destination, run, receipt):
-    arms, scores = {}, {}
+    arms, scores, seen = {}, {}, {}
     for arm, source in zip(ARMS, (run.stock_source_json, run.sham_source_json, run.source_json)):
         if source is None:
             if receipt and receipt.get(arm+'_pct') is not None:
                 raise ValueError(f'{run.run_id}: missing {arm} source')
             continue
-        rows, count, pct = read_arm(root, run, arm, source)
+        rows, count, pct = read_arm(root, run, arm, source, seen)
         if receipt and (receipt['n_items'] != count or receipt[arm+'_pct'] != pct):
             raise ValueError(f'{run.run_id}: {arm} report disagrees with release receipt')
         arms[arm] = rows
