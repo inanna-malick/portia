@@ -409,8 +409,9 @@ fn push_unique_receipts(dst: &mut Vec<String>, incoming: impl IntoIterator<Item 
     }
 }
 
-/// Frame a `Fold` checkpoint section as a valid synthetic `<|message_model|><|content_invoke_tool_fold|>...`
-/// -> `<|message_tool|><|content_text|>...` turn pair (`D-01`, `Plate 24B`).
+/// Frame a `Fold` checkpoint section via `<|message_system|><|content_text|>[fold_checkpoint] ...<|end_message|>`
+/// with zero `<|message_model|><|exo_fold|>` tokens so compacted sections never create induction-head
+/// self-loops onto `ExoChannel::Fold` (`D-01`).
 fn build_synthetic_fold_section_node(
     title: String,
     markdown_body: String,
@@ -421,19 +422,9 @@ fn build_synthetic_fold_section_node(
     } else {
         crate::types::normalize_exo_wire_body(&format!("## {title}\n{markdown_body}"))
     };
-    let invoke_note = crate::types::normalize_exo_wire_body(&format!(
-        "ctx.section({:?}, ...).build()",
-        title
-    ));
-    let invoke_bpe = encode_plain(&invoke_note)?;
-    let obs_body = format!("[t0 op=fold kv=checkpoint]\n{wire_text}");
+    let obs_body = crate::types::normalize_exo_wire_body(&format!("[fold_checkpoint] {wire_text}"));
     let obs_bpe = encode_plain(&obs_body)?;
-    let tokens = FramedWireTokens::frame_exo_channel_invoke(true, ExoChannel::Fold, &invoke_bpe)
-        .seal_end_sampling()
-        .concat_framed(&FramedWireTokens::frame_role_text(
-            ExoRoleEnvelope::Tool,
-            &obs_bpe,
-        ));
+    let tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::System, &obs_bpe);
     Ok(ContextNode::FoldedSection {
         title,
         markdown_body,
@@ -696,6 +687,9 @@ pub fn evaluate_fold_program(
                 let mut body_before_tail = Vec::new();
                 let mut kept_tail_turns = Vec::new();
                 let mut retained_receipts: Vec<String> = Vec::new();
+                let mut retained_prior_notes: Vec<(String, String)> = Vec::new();
+                let retain_prior_notes =
+                    !spec.sections.is_empty() || !spec.pinned_files.is_empty();
                 let mut in_leading_prefix = true;
                 let mut seen_turn_ordinal = 0usize;
 
@@ -721,6 +715,41 @@ pub fn evaluate_fold_program(
                                     &mut retained_receipts,
                                     extract_existing_receipt_lines(&other),
                                 );
+                                if retain_prior_notes {
+                                    if let ContextNode::FoldedSection {
+                                        title,
+                                        markdown_body,
+                                        ..
+                                    } = other
+                                    {
+                                        let pure_note = markdown_body
+                                            .lines()
+                                            .filter(|l| !is_receipt_line(l))
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        let trimmed_note = pure_note.trim();
+                                        let overwritten_by_new =
+                                            spec.sections.iter().any(|(nt, _)| {
+                                                nt.trim().eq_ignore_ascii_case(title.trim())
+                                            });
+                                        if !overwritten_by_new
+                                            && (title.trim() != "Workspace Receipts"
+                                                || !trimmed_note.is_empty())
+                                        {
+                                            if let Some((_, existing_body)) = retained_prior_notes
+                                                .iter_mut()
+                                                .find(|(et, _)| {
+                                                    et.trim().eq_ignore_ascii_case(title.trim())
+                                                })
+                                            {
+                                                *existing_body = trimmed_note.to_string();
+                                            } else {
+                                                retained_prior_notes
+                                                    .push((title, trimmed_note.to_string()));
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         ContextNode::PinnedFileExcerpt { .. } => {
@@ -742,7 +771,8 @@ pub fn evaluate_fold_program(
                     }
                 }
 
-                let mut sections_to_emit = spec.sections;
+                let mut sections_to_emit = retained_prior_notes;
+                sections_to_emit.extend(spec.sections);
                 if !retained_receipts.is_empty() {
                     let receipts_block = retained_receipts.join("\n");
                     if let Some((_, first_body)) = sections_to_emit.first_mut() {
@@ -779,17 +809,20 @@ pub fn evaluate_fold_program(
                         excerpt.total_lines,
                         excerpt.numbered_text
                     ));
-                    let invoke_bpe = encode_plain(&format!(
-                        "ctx.pin_file({:?}, {}, {}).build()",
-                        excerpt.path.as_str(),
-                        excerpt.lo,
-                        excerpt.hi
-                    ))?;
+                    let read_invoke_json = crate::types::normalize_exo_wire_body(
+                        &serde_json::json!({
+                            "path": excerpt.path.as_str(),
+                            "lo": excerpt.lo,
+                            "hi": excerpt.hi,
+                        })
+                        .to_string(),
+                    );
+                    let invoke_bpe = encode_plain(&read_invoke_json)?;
                     let obs_bpe =
                         encode_plain(&format!("[t0 op=read kv=pinned]\n{wire_text}"))?;
                     let tokens = FramedWireTokens::frame_exo_channel_invoke(
                         true,
-                        ExoChannel::Fold,
+                        ExoChannel::Read,
                         &invoke_bpe,
                     )
                     .seal_end_sampling()

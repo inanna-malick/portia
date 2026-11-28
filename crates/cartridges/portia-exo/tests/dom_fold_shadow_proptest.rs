@@ -1264,7 +1264,61 @@ fn anti_self_amnesia_fold_retains_mutating_receipts_across_multi_fold_and_sectio
         final_markdowns.contains("[t0 edit receipt:")
             && final_markdowns.contains("[t2 commit receipt:")
             && final_markdowns.contains("[t3 bash receipt:")
-            && final_markdowns.contains("src/gen.rs"),
-        "All mutating turn receipts (t0, t2, t3) must survive multi-fold chains:\n{final_markdowns}"
+            && final_markdowns.contains("src/gen.rs")
+            && final_markdowns.contains("## Phase 1")
+            && final_markdowns.contains("Parser patched")
+            && final_markdowns.contains("## Phase 2")
+            && final_markdowns.contains("All clean"),
+        "All mutating turn receipts AND prior non-overwritten .h2/.section notes must survive multi-fold chains:\n{final_markdowns}"
     );
+
+    // Fold #4: pin_file + overwriting "Phase 1" in-place -> verify 0 `<|exo_fold|>` tokens in
+    // `FoldedSection` or `PinnedFileExcerpt`, and verify "Phase 1" updates cleanly without duplication!
+    let fold4_pin = parse_fold_program(
+        "ctx.keep_goal().h2(\"Phase 1\", \"Parser + pin updated\").pin_file(\"src/lib.rs\", 1, 5).keep_last_turns(0).build()",
+    )
+    .expect("parse fold 4");
+    let tree_after_fold4 = evaluate_fold_program(
+        &tree_after_fold3,
+        &fold4_pin,
+        synthetic_pin_resolver,
+        synthetic_encode_plain,
+    )
+    .expect("eval fold 4");
+    assert_tree_wire_integrity(&tree_after_fold4);
+
+    let fold_tok = ExoChannel::Fold.token_id();
+    let read_tok = ExoChannel::Read.token_id();
+    let mut phase1_count = 0usize;
+    let mut saw_pinned = false;
+    for child in &tree_after_fold4.children {
+        match &child.label {
+            ContextNode::FoldedSection {
+                title,
+                markdown_body,
+                tokens,
+                ..
+            } => {
+                assert!(
+                    !tokens.as_slice().contains(&fold_tok),
+                    "FoldedSection `{title}` must NEVER contain `<|exo_fold|>` induction bait!"
+                );
+                if title == "Phase 1" {
+                    phase1_count += 1;
+                    assert!(markdown_body.contains("Parser + pin updated"));
+                    assert!(!markdown_body.contains("Parser patched"));
+                }
+            }
+            ContextNode::PinnedFileExcerpt { tokens, .. } => {
+                saw_pinned = true;
+                assert!(
+                    !tokens.as_slice().contains(&fold_tok) && tokens.as_slice().contains(&read_tok),
+                    "PinnedFileExcerpt must frame with ExoChannel::Read and zero `<|exo_fold|>` tokens!"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(phase1_count, 1, "overwritten .h2('Phase 1', ...) must update in place");
+    assert!(saw_pinned, "expected PinnedFileExcerpt in tree_after_fold4");
 }
