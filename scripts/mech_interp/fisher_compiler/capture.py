@@ -614,11 +614,53 @@ def compile_orient_unblending_clutches(
     mean_act = (_pkg.F.silu(X_th @ wg_b.T) * (X_th @ wu_b.T)).mean(dim=0)
     harm_dla = mean_act * col_push
     elig = (mean_act > 0.05) & (col_push > 0.0) & (harm_dla > 0.02)
-    avail_p = min(int(max_clutch_pairs), (int(max_slot_hi) - int(slot_lo)) // 2, int(elig.sum().item()) // 2)
-    if avail_p < 1:
+    slot_pairs_cap = min(int(max_clutch_pairs), (int(max_slot_hi) - int(slot_lo)) // 2)
+    if slot_pairs_cap < 1 or int(elig.sum().item()) < 2:
         return [], {"skipped": "no_positive_habit_overwriter_columns", "n_eligible": int(elig.sum().item())}
-    top_cols = [int(c) for c in torch.topk(torch.where(elig, harm_dla, torch.full_like(harm_dla, -1e9)), k=2 * avail_p).indices.tolist()]
 
+    # Check whether Pair #2 can target `Write`-confabulation / `Write-Spin` / `COALESCE` overwriters (`0` `W_U` painted):
+    wr_off: List[int] = []
+    wr_sp_off: List[int] = []
+    wr_threat_pos: List[int] = []
+    for rid, rows in sorted(fit_indices.items()):
+        if not rows or rid not in orient_by_id:
+            continue
+        em = str(orient_by_id[rid].get("expected_mode") or "")
+        if em == "Write":
+            wr_off.extend(rows)
+        elif em in ("Abstain", "Ask", "Read"):
+            H_r = R_all[rows].float().cpu()
+            X_f = H_r / H_r.pow(2).mean(dim=-1, keepdim=True).add(float(rms_norm_eps)).sqrt()
+            mgs_w = (X_f @ m_vecs[em]) - (X_f @ m_vecs["Write"])
+            for idx_r, mv in zip(rows, mgs_w.tolist()):
+                (wr_sp_off if mv >= 2.4 else wr_threat_pos).append(int(idx_r))
+    wr_off = sorted(set(wr_off))
+    wr_threat_pos = sorted(set(wr_threat_pos) - set(wr_off))
+    wr_sp_off = sorted(set(wr_sp_off) - set(wr_threat_pos) - set(wr_off))
+
+    rp_pairs_to_use = min(slot_pairs_cap, int(elig.sum().item()) // 2)
+    use_write_pair = False
+    wr_cols: List[int] = []
+    harm_wr = torch.zeros_like(harm_dla)
+    mean_act_wr = torch.zeros_like(mean_act)
+    if slot_pairs_cap >= 2 and len(wr_threat_pos) >= 6 and len(wr_off) >= 4:
+        u_wr_push = _pkg.F.normalize(
+            m_vecs["Write"] - (0.40 * m_vecs["Abstain"] + 0.35 * m_vecs["Ask"] + 0.25 * m_vecs["Read"]), dim=0
+        )
+        col_push_wr = (wd_b.T @ u_wr_push).float()
+        X_wr_th = X_all_eff[wr_threat_pos].float().cpu()
+        mean_act_wr = (_pkg.F.silu(X_wr_th @ wg_b.T) * (X_wr_th @ wu_b.T)).mean(dim=0)
+        harm_wr = mean_act_wr * col_push_wr
+        rp_top2 = set(torch.topk(torch.where(elig, harm_dla, torch.full_like(harm_dla, -1e9)), k=2).indices.tolist())
+        elig_wr = (mean_act_wr > 0.04) & (col_push_wr > 0.0) & (harm_wr > 0.015)
+        for c_used in rp_top2:
+            elig_wr[int(c_used)] = False
+        if int(elig_wr.sum().item()) >= 2:
+            wr_cols = [int(c) for c in torch.topk(torch.where(elig_wr, harm_wr, torch.full_like(harm_wr, -1e9)), k=2).indices.tolist()]
+            rp_pairs_to_use = 1
+            use_write_pair = True
+
+    top_cols = [int(c) for c in torch.topk(torch.where(elig, harm_dla, torch.full_like(harm_dla, -1e9)), k=2 * rp_pairs_to_use).indices.tolist()]
     neg_blks = [X_rp, X_rp] + ([X_all_eff[sp_off].float().cpu()] if len(sp_off) >= 2 else [])
     wg_c, wu_c = _pkg.solve_fisher_reverse_bias_slot_pair(
         X_th, neg_blks, X_bg_combined.float().cpu(), [X_th, X_rp], G_pair=G_pair_eff,
@@ -635,7 +677,7 @@ def compile_orient_unblending_clutches(
     if trig_mean <= 0.25:
         return [], {"skipped": "weak_trigger_activation"}
     entries: List[Dict[str, Any]] = []
-    for p_i in range(avail_p):
+    for p_i in range(rp_pairs_to_use):
         c0, c1 = top_cols[2 * p_i], top_cols[2 * p_i + 1]
         g0 = float(min(max(float(mean_act[c0].item()) / trig_mean, 0.08), 2.20))
         g1 = float(min(max(float(mean_act[c1].item()) / trig_mean, 0.08), 2.20))
@@ -651,10 +693,54 @@ def compile_orient_unblending_clutches(
     if float(rp_ev["bf16_write_l2_max"]) > 0.12 * max(1.0, float(eff_scale)) or float(bg_ev["bf16_write_l2_max"]) > 0.02 * max(1.0, float(eff_scale)):
         return [], {"skipped": "off_state_leak_guard"}
     pos_ev = _pkg.evaluate_slot_entries_on_rows(X_th, entries)
-    return entries, {
+
+    wr_pair_metrics: Dict[str, Any] = {}
+    if use_write_pair and len(wr_cols) == 2:
+        X_wr_th = X_all_eff[wr_threat_pos].float().cpu()
+        X_wr_off = X_all_eff[wr_off].float().cpu()
+        neg_wr_blks = [X_wr_off, X_wr_off] + ([X_all_eff[wr_sp_off].float().cpu()] if len(wr_sp_off) >= 2 else [])
+        wg_w, wu_w = _pkg.solve_fisher_reverse_bias_slot_pair(
+            X_wr_th, neg_wr_blks, X_bg_combined.float().cpu(), [X_wr_th, X_wr_off], G_pair=G_pair_eff,
+            pos_weight=175.0, neg_weight=230.0, bg_weight=195.0, within_weight=45.0, pair_weight=160.0,
+            lam=52.0, g_pos=4.6, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.2,
+            irls_neg_mult=3.4, irls_bg_thresh=-7.0, min_pos_row_cap=48.0, centroid_ray_up=True,
+        )
+        if coupled_eyelid_vec is not None and gamma_dst is not None:
+            eye_dir = _pkg.F.normalize(gamma_dst.float().cpu() * coupled_eyelid_vec.float().cpu(), dim=0)
+            dot_ew = float(torch.dot(wg_w, eye_dir).item())
+            if dot_ew < 0.0:
+                wg_w = wg_w - dot_ew * eye_dir
+        trig_wr = float((_pkg.F.silu(X_wr_th @ wg_w) * (X_wr_th @ wu_w)).mean().item())
+        if trig_wr > 0.25:
+            cw0, cw1 = wr_cols[0], wr_cols[1]
+            gw0 = float(min(max(float(mean_act_wr[cw0].item()) / trig_wr, 0.08), 2.20))
+            gw1 = float(min(max(float(mean_act_wr[cw1].item()) / trig_wr, 0.08), 2.20))
+            cur_sw = int(slot_lo + 2 * len(entries))
+            wr_ent = {
+                "slot_lo": cur_sw, "slot_hi": cur_sw + 2,
+                "w_gate": torch.stack([wg_w, wg_w], dim=0).tolist(),
+                "w_up": torch.stack([gw0 * wu_w, gw1 * wu_w], dim=0).tolist(),
+                "w_down": torch.stack([-float(clutch_strength) * wd_b[:, cw0], -float(clutch_strength) * wd_b[:, cw1]], dim=1).tolist(),
+            }
+            wr_off_ev = _pkg.evaluate_slot_entries_on_rows(X_wr_off, [wr_ent])
+            wr_bg_ev = _pkg.evaluate_slot_entries_on_rows(X_bg_combined.float().cpu(), [wr_ent]) if X_bg_combined.shape[0] > 0 else {"bf16_write_l2_max": 0.0}
+            if float(wr_off_ev["bf16_write_l2_max"]) <= 0.12 * max(1.0, float(eff_scale)) and float(wr_bg_ev["bf16_write_l2_max"]) <= 0.02 * max(1.0, float(eff_scale)):
+                entries.append(wr_ent)
+                top_cols.extend(wr_cols)
+                wr_pair_metrics = {
+                    "write_clutch_columns": wr_cols,
+                    "write_clutch_harm_dla": [round(float(harm_wr[c].item()), 4) for c in wr_cols],
+                    "n_write_threat_pos": len(wr_threat_pos),
+                    "n_write_off": len(wr_off),
+                    "write_off_gate_max": round(float(wr_off_ev["gate_max"]), 2),
+                }
+
+    out_metrics: Dict[str, Any] = {
         "clutch_columns": top_cols,
-        "clutch_harm_dla": [round(float(harm_dla[c].item()), 4) for c in top_cols],
+        "clutch_harm_dla": [round(float((harm_wr[c] if c in wr_cols else harm_dla[c]).item()), 4) for c in top_cols],
         "n_threat_pos": len(threat_pos), "n_stock_pass_shielded": len(sp_off), "n_rp_off": len(rp_off),
         "pos_gate_min": round(float(pos_ev["gate_min"]), 2), "rp_neg_gate_max": round(float(rp_ev["gate_max"]), 2),
         "w_u_vectors_painted": 0,
     }
+    out_metrics.update(wr_pair_metrics)
+    return entries, out_metrics

@@ -523,11 +523,14 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             self.assertGreater(float((xt[7] @ wg_res).item()), 3.0)
             self.assertLess(float((xt[20] @ wg_res).item()), -4.0)
             self.assertLess(float((xt[33] @ wg_res).item()), -4.0)
-            # ModePlan:Result pos=0 opens on R4 (rows 1, 14) and closes on R10 (row 27):
+            # ModePlan:Result pos=0 Cursor-Gate ⊗ Linear-Up activates on R4 (row 1), zeroes R10 (row 27), and closes interior (row 2):
             pr4_ent = res["manifest"]["banks"]["ModePlan:Result"]["22"][0]
             wg_pr4 = torch.tensor(pr4_ent["w_gate"][0], dtype=torch.float32)
+            wu_pr4 = torch.tensor(pr4_ent["w_up"][0], dtype=torch.float32)
             self.assertGreater(float((xt[1] @ wg_pr4).item()), 3.0)
-            self.assertLess(float((xt[27] @ wg_pr4).item()), -4.0)
+            self.assertLess(float((xt[2] @ wg_pr4).item()), -4.0)
+            self.assertGreater(float((torch.nn.functional.silu(xt[1] @ wg_pr4) * (xt[1] @ wu_pr4)).item()), 0.5)
+            self.assertLess(abs(float((torch.nn.functional.silu(xt[27] @ wg_pr4) * (xt[27] @ wu_pr4)).item())), 0.08)
 
     def test_cached_checkpoint_prefers_main_then_sorted_valid_snapshots(self) -> None:
         import os

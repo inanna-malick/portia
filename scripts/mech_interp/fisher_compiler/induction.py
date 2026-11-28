@@ -503,7 +503,16 @@ class _SolveInduction:
                     self.X_all[blk] if blk else _pkg.torch.zeros((0, self.d))
                     for blk in (neg_r10_pos2, neg_res_pos0 + neg_res_pos1, neg_res_int3)
                 ]
-                within_res = [Xp_res] + ([self.X_all[neg_r10_pos2]] if len(neg_r10_pos2) > 1 else [])
+                X_int3_sub = (
+                    self.X_all[neg_res_int3][:: max(1, len(neg_res_int3) // 8192)]
+                    if len(neg_res_int3) > 1
+                    else None
+                )
+                within_res = (
+                    [Xp_res]
+                    + ([self.X_all[neg_r10_pos2]] if len(neg_r10_pos2) > 1 else [])
+                    + ([X_int3_sub] if X_int3_sub is not None else [])
+                )
                 k_res = self._cap_subcones_for_bank("ModePayload:Result", 0, 2)
                 res_pairs = _pkg._solve_two_factor_span_diode(
                     Xp_res_cursor,
@@ -512,19 +521,19 @@ class _SolveInduction:
                     within_res,
                     Xp_up_ref=Xp_res,
                     Xp_cal_ref=Xp_res,
-                    G_pair=G_res,
+                    G_pair=None,
                     max_subcones=k_res,
                     min_internal_cos=0.90,
                     min_cluster_size=2,
                     g_pos=6.4,
-                    g_neg_per_block=[-8.0, -9.4, -9.4, -9.8],
+                    g_neg_per_block=[-8.5, -9.6, -9.6, -10.5],
                     pos_weight=300.0,
-                    neg_weight=280.0,
-                    within_weight=70.0,
-                    pair_weight=900.0 if G_res is not None else 0.0,
-                    lam_gate=130.0 if Xp_res.shape[0] >= 8 else 50.0,
-                    lam_up=170.0 if Xp_res.shape[0] >= 8 else 60.0,
-                    irls_steps=9,
+                    neg_weight=380.0,
+                    within_weight=50.0,
+                    pair_weight=0.0,
+                    lam_gate=20.0 if Xp_res.shape[0] >= 8 else 35.0,
+                    lam_up=25.0 if Xp_res.shape[0] >= 8 else 40.0,
+                    irls_steps=11,
                 )
                 sw_res = float(res_diode.get("suppress_weight", 0.85))
                 d_raw_res = v_prom_res - sw_res * _pkg.torch.stack(supp_vs_res, dim=0).mean(dim=0)

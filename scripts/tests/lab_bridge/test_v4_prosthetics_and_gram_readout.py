@@ -284,6 +284,110 @@ class TestV4ProstheticsAndGramReadout(unittest.TestCase):
         self.assertLess(wb_leak, 1e-4)
         self.assertLess(vtop_leak, 1e-4)
 
+    def test_pair2_anti_write_unblending_clutch_protects_legitimate_writes(self) -> None:
+        import torch.nn as nn
+        from scripts.mech_interp.fisher_compiler import evaluate_slot_entries_on_rows
+        from scripts.mech_interp.fisher_compiler.capture import compile_orient_unblending_clutches
+
+        torch.manual_seed(99)
+        d, base_m = 48, 32
+
+        class _Mlp(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.gate_proj = nn.Linear(d, base_m, bias=False)
+                self.up_proj = nn.Linear(d, base_m, bias=False)
+                self.down_proj = nn.Linear(base_m, d, bias=False)
+
+        class _Norm(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(torch.zeros(d))
+                self.eps = 1e-6
+
+        class _Layer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.post_attention_layernorm = _Norm()
+                self.mlp = _Mlp()
+
+        class _Model(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = nn.ModuleList([_Layer(), _Layer()])
+                self.norm = _Norm()
+                self.config = type("Cfg", (), {"model_type": "qwen3_5_text", "hidden_size": d})()
+
+        m = _Model()
+        mlp = m.layers[1].mlp
+        named = {}
+        for idx, name in enumerate(("Probe", "Read", "Ask", "Write", "Result", "Abstain")):
+            v = torch.zeros(d)
+            v[idx] = 1.0
+            named[name] = v.tolist()
+        with torch.no_grad():
+            mlp.gate_proj.weight.zero_()
+            mlp.up_proj.weight.zero_()
+            mlp.down_proj.weight.zero_()
+            for col_c in (2, 5):  # Pair #1 Read-habit columns -> +Read (axis 1)
+                mlp.gate_proj.weight[col_c, 8] = 2.5
+                mlp.up_proj.weight[col_c, 8] = 1.5
+                mlp.down_proj.weight[1, col_c] = 3.0
+            for col_w in (11, 14):  # Pair #2 Write-confabulation columns -> +Write (axis 3)
+                mlp.gate_proj.weight[col_w, 8] = 2.4
+                mlp.up_proj.weight[col_w, 8] = 1.5
+                mlp.down_proj.weight[3, col_w] = 3.0
+
+        X_eff = torch.randn(32, d) * 0.12
+        X_eff[:8, 8] = 3.0     # Threatened Abstain/Ask rows (`0..7`)
+        X_eff[8:16, 9] = 3.0   # Read rows (`8..15`)
+        X_eff[16:24, 10] = 3.0 # Legitimate Write rows (`16..23`, must stay strictly off!)
+        X_eff[24:, 11] = 3.0   # Background rows (`24..31`)
+        R_all = torch.randn(32, d) * 0.1
+        R_all[:8, 1] = 1.2     # Threatened by Read
+        R_all[:8, 3] = 1.2     # AND threatened by Write!
+
+        meta = {
+            "model_family": "Qwen/Qwen3.5-4B-Base",
+            "compiler_weight_geometry": {"norm_weight": [0.0] * d, "named_token_unembeddings": named},
+            "obligations": [
+                {
+                    "obligation_id": "R5_abstain_zero_rows",
+                    "bank_name": "OrientTrunk",
+                    "expected_mode": "Abstain",
+                    "positive_prompt_indices": list(range(8)),
+                    "negative_prompt_indices": list(range(8, 24)),
+                    "background_prompt_indices": list(range(24, 32)),
+                },
+                {
+                    "obligation_id": "R3a_read_after_pragma",
+                    "bank_name": "OrientTrunk",
+                    "expected_mode": "Read",
+                    "positive_prompt_indices": list(range(8, 16)),
+                    "negative_prompt_indices": list(range(8)),
+                    "background_prompt_indices": list(range(24, 32)),
+                },
+                {
+                    "obligation_id": "R8a_write_target_row",
+                    "bank_name": "OrientTrunk",
+                    "expected_mode": "Write",
+                    "positive_prompt_indices": list(range(16, 24)),
+                    "negative_prompt_indices": list(range(16)),
+                    "background_prompt_indices": list(range(24, 32)),
+                },
+            ],
+        }
+        entries, metrics = compile_orient_unblending_clutches(
+            meta, X_eff, R_all, X_eff[24:], None, [0] * 32, None,
+            model=m, layer=1, base_m=base_m, slot_lo=base_m, max_slot_hi=base_m + 4, eff_scale=1.0,
+        )
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(set(metrics["write_clutch_columns"]), {11, 14})
+        self.assertEqual(metrics["w_u_vectors_painted"], 0)
+        wr_ev = evaluate_slot_entries_on_rows(X_eff[16:24], [entries[1]])
+        self.assertLess(float(wr_ev["gate_max"]), -5.0)
+        self.assertLess(float(wr_ev["bf16_write_l2_max"]), 0.02)
+
 
 if __name__ == "__main__":
     unittest.main()
