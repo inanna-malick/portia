@@ -191,6 +191,21 @@ class _TurnDecode:
                     if s_len == 1
                     else self.torch.tensor([ids], dtype=self.torch.long, device=self.device)
                 )
+                need_turn0_prompt_pin = (
+                    past_seen == 0
+                    and s_len >= 2
+                    and getattr(slot, "visit41_prompt_rows_cpu", None) is None
+                )
+
+                def _capture_turn0_v41_rows(h_v41: Any) -> None:
+                    flat = h_v41.detach().reshape(-1, self.d_model)
+                    n_r = int(flat.shape[0])
+                    if n_r >= 2:
+                        step = max(1, n_r // 32)
+                        slot.visit41_prompt_rows_cpu = (
+                            flat[::step][:32].to(device="cpu", dtype=self.torch.float32).contiguous()
+                        )
+
                 if (
                     s_len > 1
                     and not eff_sb.has_active_sidecar(resolved_bank)
@@ -201,6 +216,10 @@ class _TurnDecode:
                     and not clause_token_spans
                     and anc_pos_map is None
                 ):
+                    def _pin_hook(resid_post: Any, _v_idx: int) -> Any:
+                        _capture_turn0_v41_rows(resid_post)
+                        return resid_post
+
                     out = _pkg.run_48_visit_pass(
                         self.model,
                         input_ids,
@@ -211,6 +230,7 @@ class _TurnDecode:
                         return_logits=True,
                         embed_overlay_fn=eff_sb.embed_overlay_fn,
                         unembed_overlay_fn=eff_sb.unembed_overlay_fn,
+                        visit41_resid_post_hook=_pin_hook if need_turn0_prompt_pin else None,
                         topology=self.topology,
                     )
                     assert out.logits is not None
@@ -260,6 +280,8 @@ class _TurnDecode:
                     h_out = v_res.hidden_states
                     z_pre = v_res.mlp_in
                     assert z_pre is not None
+                    if need_turn0_prompt_pin and v_step == _pkg.VISIT_41_COMMITMENT_IDX:
+                        _capture_turn0_v41_rows(h_out)
 
                     if (
                         v_step == total_steps - 1
@@ -426,6 +448,7 @@ class _TurnDecode:
                 slot.role_bank = _pkg.BASE_BANK
                 slot.visit41_turn_history.clear()
                 slot.visit41_pin_basis_cpu = None
+                slot.visit41_prompt_rows_cpu = None
                 slot.last_step_token_ids.clear()
                 slot.last_captured_sites.clear()
                 slot.last_captured_layers.clear()

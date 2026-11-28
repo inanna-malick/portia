@@ -272,8 +272,23 @@ class TestCgs2WhiteningAndArms(unittest.TestCase):
             auto_deflate_on_rut=True,
         )
         fibered.observe_passive_turn_vector(h_prompt)
-        self.assertEqual(tuple(fibered.pin_q.shape), (d, 3))
+        self.assertEqual(int(fibered.pin_q.shape[0]), d)
         self.assertLess(float((fibered.q_eff.T @ fibered.pin_q).abs().max().item()), 1e-13)
+
+        # Also verify `prompt_rows` path (used when Turn-0 prefill precedes whitener_spec arrival)
+        # whitens inside the stepper's non-identity `sigma_inv` chart cleanly:
+        sigma_inv_diag = torch.linspace(0.5, 2.5, d, dtype=torch.float64)
+        fib_from_rows = GpuVisit41DeflationStepper(
+            mu_bg=mu_bg,
+            q_k=q_raw,
+            gamma=1.0,
+            max_tokens=8,
+            sigma_inv=sigma_inv_diag,
+            prompt_rows=h_prompt.to(torch.float32),
+        )
+        out_rows = fib_from_rows.step_visit(41, mu_bg + 4.0 * eye[0] + 1.0 * eye[1]) - mu_bg
+        self.assertAlmostEqual(float(out_rows[0].item()), 4.0, places=5)
+        self.assertAlmostEqual(float(out_rows[1].item()), 1.0, places=5)
 
         # Static + dynamic rut deflation kills e10 -> 0 while keeping (2*e0 + 1.5*e1) at eigenvalue 1.0!
         rut_tok = mu_bg + 1.0 * eye[2] + 2.0 * eye[11]

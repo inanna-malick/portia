@@ -127,6 +127,8 @@ class _SnapshotReplay:
                 slot.session_token_banks.clear()
                 slot.compiled_overlay_sha = None
                 slot.visit41_turn_history.clear()
+                slot.visit41_pin_basis_cpu = None
+                slot.visit41_prompt_rows_cpu = None
                 slot.active_ll_matcher = None
                 slot.active_grammar_span_key = None
                 slot.utf8_decoder.reset()
@@ -155,6 +157,8 @@ class _SnapshotReplay:
                         slot.compiled_overlay_sha = None
                         if expected_prefix == 0:
                             slot.visit41_turn_history.clear()
+                            slot.visit41_pin_basis_cpu = None
+                            slot.visit41_prompt_rows_cpu = None
                         start_idx = 0
                     slot.active_ll_matcher = None
                     slot.active_grammar_span_key = None
@@ -301,6 +305,7 @@ class _SnapshotReplay:
             max_rut_lag=eff_max_rut_lag,
             prior_turn_history=prior_v41_hist,
             pin_q=getattr(slot, "visit41_pin_basis_cpu", None),
+            prompt_rows=getattr(slot, "visit41_prompt_rows_cpu", None),
             device=self.device,
             armed=True,
             assume_orthonormal_q=False,

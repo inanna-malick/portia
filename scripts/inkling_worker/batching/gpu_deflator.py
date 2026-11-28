@@ -192,6 +192,7 @@ class GpuVisit41DeflationStepper:
         max_rut_lag: int = DEFAULT_MAX_RUT_LAG,
         prior_turn_history: Sequence[torch.Tensor] | torch.Tensor = (),
         pin_q: torch.Tensor | None = None,
+        prompt_rows: torch.Tensor | None = None,
         pin_subspace_rank: int = DEFAULT_PIN_SUBSPACE_RANK,
         device: torch.device | str | None = None,
         spec_sha16: str | None = None,
@@ -287,6 +288,15 @@ class GpuVisit41DeflationStepper:
             self.pin_q: torch.Tensor = _orthonormalize_q_columns_sync_free(
                 pq, outlier_keep_mask=self.outlier_keep_mask, eps=1e-10
             )
+        elif prompt_rows is not None and int(prompt_rows.numel()) > 0 and self.pin_subspace_rank > 0:
+            self.pin_q = extract_whitened_pin_subspace(
+                prompt_rows,
+                mu_bg=self.mu_bg,
+                outlier_keep_mask=self.outlier_keep_mask,
+                sigma_inv_sqrt=self.sigma_inv_sqrt,
+                sigma_inv_is_identity=self.sigma_inv_is_identity,
+                max_rank=self.pin_subspace_rank,
+            )
         else:
             self.pin_q = torch.empty((d_model, 0), dtype=torch.float64, device=dev)
 
@@ -358,6 +368,7 @@ class GpuVisit41DeflationStepper:
         stem_tokens: int | None = None,
         prior_turn_history: Sequence[torch.Tensor] | torch.Tensor = (),
         pin_q: torch.Tensor | None = None,
+        prompt_rows: torch.Tensor | None = None,
         blob_store: Any = None,
     ) -> GpuVisit41DeflationStepper | None:
         """Construct an armed `GpuVisit41DeflationStepper` from `Visit41DeflationWireSpec` JSON, CAS blob, or `.safetensors`."""
@@ -462,10 +473,14 @@ class GpuVisit41DeflationStepper:
             max_rut_lag=max_rut_lag,
             prior_turn_history=prior_turn_history,
             pin_q=pin_q,
+            prompt_rows=prompt_rows,
             device=dev,
             spec_sha16=spec_sha16,
             armed=True,
-            assume_orthonormal_q=(pin_q is None or int(pin_q.numel()) == 0),
+            assume_orthonormal_q=(
+                (pin_q is None or int(pin_q.numel()) == 0)
+                and (prompt_rows is None or int(prompt_rows.numel()) == 0)
+            ),
         )
 
     @property

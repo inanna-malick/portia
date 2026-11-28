@@ -194,6 +194,7 @@ class _OptionCOrient:
             deflator_budget = _pkg.DEFAULT_DEFLATOR_STEM_TOKENS
         prior_v41_hist = list(self.slot.visit41_turn_history)
         slot_pin_q = getattr(self.slot, "visit41_pin_basis_cpu", None)
+        slot_prompt_rows = getattr(self.slot, "visit41_prompt_rows_cpu", None)
         if self.raw_deflator_spec is not None:
             self.deflator = _pkg.GpuVisit41DeflationStepper.from_wire_spec(
                 self.raw_deflator_spec,
@@ -203,6 +204,7 @@ class _OptionCOrient:
                 stem_tokens=deflator_budget,
                 prior_turn_history=prior_v41_hist,
                 pin_q=slot_pin_q,
+                prompt_rows=slot_prompt_rows,
                 blob_store=getattr(self.eng, "blob_store", None),
             )
         else:
@@ -217,6 +219,7 @@ class _OptionCOrient:
                 max_rut_lag=_pkg.DEFAULT_MAX_RUT_LAG,
                 prior_turn_history=prior_v41_hist,
                 pin_q=slot_pin_q,
+                prompt_rows=slot_prompt_rows,
                 device=self.eng.device,
                 armed=False,
             )
@@ -435,6 +438,7 @@ class _SiblingsOrient:
                     max_rut_lag=self.eff_max_rut_lag,
                     prior_turn_history=self.prior_v41_hist,
                     pin_q=self.slot_pin_q,
+                    prompt_rows=self.slot_prompt_rows,
                     device=self.dev,
                     armed=True,
                     assume_orthonormal_q=False,
@@ -622,6 +626,7 @@ class _SiblingsOrient:
                     max_rut_lag=self.eff_max_rut_lag,
                     prior_turn_history=self.prior_v41_hist,
                     pin_q=self.slot_pin_q,
+                    prompt_rows=self.slot_prompt_rows,
                     device=self.dev,
                     armed=True,
                     assume_orthonormal_q=False,

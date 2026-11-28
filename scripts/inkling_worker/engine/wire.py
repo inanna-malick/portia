@@ -286,6 +286,7 @@ class _InklingKvSlotState:
     role_bank: str = dataclasses.field(default_factory=lambda: _pkg.BASE_BANK)
     visit41_turn_history: list[Any] = dataclasses.field(default_factory=list)
     visit41_pin_basis_cpu: Any = None
+    visit41_prompt_rows_cpu: Any = None
     last_step_token_ids: list[int] = dataclasses.field(default_factory=list)
     last_captured_sites: dict[str, dict[str, list[float]]] = dataclasses.field(default_factory=dict)
     last_captured_layers: dict[str, dict[str, list[float]]] = dataclasses.field(default_factory=dict)

@@ -297,6 +297,11 @@ class _SlotOperations:
                     if src.visit41_pin_basis_cpu is not None
                     else None
                 ),
+                visit41_prompt_rows_cpu=(
+                    src.visit41_prompt_rows_cpu.detach().clone()
+                    if src.visit41_prompt_rows_cpu is not None
+                    else None
+                ),
                 last_step_token_ids=list(src.last_step_token_ids),
                 last_captured_sites=_pkg.copy.deepcopy(src.last_captured_sites),
                 last_captured_layers=_pkg.copy.deepcopy(src.last_captured_layers),
@@ -363,11 +368,17 @@ class _SlotOperations:
             if (src is not None and src.visit41_pin_basis_cpu is not None)
             else None
         )
+        saved_v41_prompt = (
+            src.visit41_prompt_rows_cpu.detach().clone()
+            if (src is not None and src.visit41_prompt_rows_cpu is not None)
+            else None
+        )
         existed = (src is not None) or bool(reprefill_spans)
         dst = self._new_slot_state()
         dst.role_bank = resolved_dst
         dst.visit41_turn_history = saved_v41_hist
         dst.visit41_pin_basis_cpu = saved_v41_pin
+        dst.visit41_prompt_rows_cpu = saved_v41_prompt
         if src is not None:
             dst.overlay_key = src.overlay_key
             dst.sidecar_override = (
@@ -466,6 +477,7 @@ class _SlotOperations:
             removed.session_token_banks.clear()
             removed.visit41_turn_history.clear()
             removed.visit41_pin_basis_cpu = None
+            removed.visit41_prompt_rows_cpu = None
             self._unbind_unreferenced_overlay(old_override)
             self._sync_slot_overlay_pins()
             return True
@@ -572,6 +584,7 @@ class _SlotOperations:
         eff_slot.role_bank = _pkg.BASE_BANK
         eff_slot.visit41_turn_history.clear()
         eff_slot.visit41_pin_basis_cpu = None
+        eff_slot.visit41_prompt_rows_cpu = None
         eff_slot.last_captured_sites.clear()
         eff_slot.last_captured_layers.clear()
         eff_slot.snapshots.clear()

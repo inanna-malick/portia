@@ -507,15 +507,23 @@ def extract_whitened_pin_subspace(
     if r_cap <= 0:
         return torch.empty((d_model, 0), dtype=torch.float64, device=dev)
     _, s_vals, vh = torch.linalg.svd(whitened, full_matrices=False)
-    s0 = float(s_vals[0].detach().cpu().item()) if int(s_vals.numel()) > 0 else 0.0
-    if not math.isfinite(s0) or s0 <= 1e-12:
+    n_sv = min(r_cap, int(s_vals.shape[0]))
+    if n_sv <= 0:
         return torch.empty((d_model, 0), dtype=torch.float64, device=dev)
-    keep_rows = [
-        vh[i]
-        for i in range(min(r_cap, int(s_vals.shape[0])))
-        if float(s_vals[i].detach().cpu().item()) > 1e-7 * s0
-    ]
-    if not keep_rows:
-        return torch.empty((d_model, 0), dtype=torch.float64, device=dev)
-    q_pin, _ = orthonormalize_rows_cgs2(torch.stack(keep_rows, dim=0), keep_mask=km, rank_tol=1e-10)
-    return q_pin.contiguous()
+    s0 = s_vals[0]
+    s_top = s_vals[:n_sv]
+    keep = torch.isfinite(s_top) & torch.isfinite(s0) & (s0 > 1e-12) & (s_top > 1e-7 * s0)
+    vh_masked = (vh[:n_sv] * keep.to(dtype=torch.float64).unsqueeze(1)) * km.unsqueeze(0)
+    # 2-pass sync-free CGS2 on `[n_sv, D]` (`zero-norm masked rows stay 0.0 without .item()/.cpu()`):
+    cols: list[torch.Tensor] = []
+    for i in range(n_sv):
+        v = vh_masked[i]
+        for u in cols:
+            v = v - u * torch.dot(u, v)
+        for u in cols:
+            v = v - u * torch.dot(u, v)
+        v = v * km
+        v_norm = torch.linalg.vector_norm(v)
+        ok = torch.isfinite(v_norm) & (v_norm > 1e-10)
+        cols.append(torch.where(ok, v / v_norm.clamp_min(1e-12), torch.zeros_like(v)))
+    return torch.stack(cols, dim=1).contiguous()
