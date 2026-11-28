@@ -12,6 +12,6 @@ Transactional jj/git workspaces and guest execution. Depend on `portia-core` for
 - `src/sandbox/jj_dag/{mod,actors,trees,checkpoints,branches}.rs`: port-parametric actor workspaces, sealed checkpoints, rewind floors, and DAG operations.
 - `src/sandbox/combinators.rs`: leased reads, edits, commands, timeout rollback and verification receipts. Exo dispatch and channel tagging belong in `portia-exo`.
 - `src/bin/portia_exo_guest.rs`: the `portia-exo-guest` CLI and framed stdio entrypoint; build with `-p portia-sandbox --bin portia-exo-guest`.
-- `tests/`: wire/process-group, dirty-worktree/op-log and standalone guest CLI suites. Run `cargo test -p portia-sandbox` inside `nix-shell`.
+- `tests/`: wire/process-group, dirty-worktree/op-log, Bash/Python patch-export, and standalone guest CLI suites. Run `cargo test -p portia-sandbox` inside `nix-shell`.
 
 Keep the guest wire and persisted-state formats compatible. Preserve safe Rust and exhaustive error handling; see `docs/EXO_ARCHITECTURE_DECISIONS.md` (ADR-02, 05, 09, 14).

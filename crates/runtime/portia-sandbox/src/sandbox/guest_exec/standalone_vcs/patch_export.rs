@@ -3,7 +3,7 @@
 
 use super::{
     is_preserved_cache_dir_name, load_local_jj_workspace, open_local_gix_repo,
-    snapshot_and_export_local_jj,
+    snapshot_and_export_local_jj, validate_link_target_stays_within_root,
 };
 use crate::sandbox::TRACKED_GIT_EXCLUDE_PATTERNS;
 use jj_lib::backend::TreeValue;
@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt as _;
 
-pub(super) const MAX_PATCH_BLOB_BYTES: usize = 1024 * 1024;
+pub(in crate::sandbox::guest_exec) const MAX_PATCH_BLOB_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GitEntryMode {
@@ -155,7 +155,10 @@ fn is_always_excluded_vcs_or_env_path(rel: &str) -> bool {
 
 /// Exclude VCS/harness/cache paths (`TRACKED_GIT_EXCLUDE_PATTERNS` parity) without ever
 /// blacklisting legitimate `debug*` or `*.out` source/fixture files or nested `pkg/build/` paths.
-fn is_excluded_patch_rel_path(rel: &str, is_tracked_in_base: bool) -> bool {
+pub(in crate::sandbox::guest_exec) fn is_excluded_patch_rel_path(
+    rel: &str,
+    is_tracked_in_base: bool,
+) -> bool {
     if is_always_excluded_vcs_or_env_path(rel) {
         return true;
     }
@@ -501,13 +504,23 @@ fn collect_worktree_changes_vs_base(
                 {
                     continue;
                 }
+                let parent_depth = rel.bytes().filter(|&b| b == b'/').count();
+                let Ok(link_target) = std::fs::read_link(entry.path()) else {
+                    continue;
+                };
+                if validate_link_target_stays_within_root(&link_target, parent_depth).is_err() {
+                    continue;
+                }
                 let Some(bytes) = read_symlink_target_bytes(&entry.path()) else {
                     continue;
                 };
                 out.insert(rel, Some((bytes, GitEntryMode::Symlink)));
             } else if ft.is_dir() {
                 let dir_slash = format!("{rel}/");
-                if local_ignores.matches(&dir_slash) || is_excluded_patch_rel_path(&rel, false) {
+                if local_ignores.matches(&dir_slash)
+                    || local_ignores.matches(&rel)
+                    || is_excluded_patch_rel_path(&rel, false)
+                {
                     continue;
                 }
                 walk_untracked(
@@ -533,6 +546,9 @@ fn collect_worktree_changes_vs_base(
                 let Ok(bytes) = std::fs::read(entry.path()) else {
                     continue;
                 };
+                if bytes.contains(&0u8) || std::str::from_utf8(&bytes).is_err() {
+                    continue;
+                }
                 #[cfg(unix)]
                 let mode = {
                     use std::os::unix::fs::PermissionsExt as _;

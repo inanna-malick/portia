@@ -15,7 +15,8 @@ use tokio::io::AsyncReadExt as _;
 
 use super::branches::{setup_actor_ctl_dirs, symlink_repo_node_modules};
 use super::snapshot::{
-    commit_tx, effective_commit_for_wc, snapshot_workspace, workspace_wc_commit,
+    commit_tx, effective_commit_for_wc, snapshot_workspace, snapshot_workspace_tracking_eligible,
+    workspace_wc_commit,
 };
 fn ensure_tracked_tree_files_materialized_on_disk(
     repo_root: &Path,
@@ -111,7 +112,7 @@ fn ensure_tracked_tree_files_materialized_on_disk(
 
 pub(super) fn op_finalize_to_git_head(repo_root: &Path) -> VcsResult<VcsGuestReply> {
     let (mut ws, repo, wc_commit) =
-        snapshot_workspace(repo_root, repo_root, &NothingMatcher, true)?;
+        snapshot_workspace_tracking_eligible(repo_root, repo_root, true)?;
     if wc_commit.has_conflict() {
         return Err("cannot finalize_to_git_head with conflicted root working copy".to_string());
     }

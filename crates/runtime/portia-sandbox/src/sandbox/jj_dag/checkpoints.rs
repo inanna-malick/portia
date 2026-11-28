@@ -30,6 +30,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
                 output_preview: "verify_cmd must run a supported test runner or the configured check as direct argv".to_string(),
             }));
         };
+        self.track_eligible_untracked_workspace_files().await?;
         let digest_before = self.tracked_tree_digest().await?;
         let Some(candidate_tree) = digest_before
             .git_tree_sha
@@ -229,6 +230,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
                 detail: format!("checkpoint {to_turn} missing sealed_commit_id"),
             });
         }
+        self.track_eligible_untracked_workspace_files().await?;
         let ws_dir = self.active_rel_dir().to_string();
         let bookmark = self.active_actor.to_jj_bookmark();
         self.dispatch_vcs_unit(
