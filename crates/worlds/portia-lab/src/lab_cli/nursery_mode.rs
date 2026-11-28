@@ -103,6 +103,7 @@ pub enum NurseryCommandMode {
         followup_waves: usize,
         jobs: usize,
         effective_self_check: bool,
+        structural_only: bool,
         blind_schema: bool,
         synth_mode: NurserySynthMode,
         openai_model: Option<String>,
@@ -136,6 +137,7 @@ impl NurseryCommandMode {
             canary_trees,
             canary_offset,
             self_check,
+            structural_only,
             seed,
             only_episode,
             only_node,
@@ -186,9 +188,10 @@ impl NurseryCommandMode {
                 || save_bank_json.is_some()
                 || bank_only
                 || build_calibration_bank
+                || structural_only
             {
                 bail!(
-                    "conflicting nursery flags: --from-report-json cannot be combined with --playtest-dir, --oracle-capture-out, --save-bank-json, --bank-only, or --build-calibration-bank"
+                    "conflicting nursery flags: --from-report-json cannot be combined with --playtest-dir, --oracle-capture-out, --save-bank-json, --bank-only, --build-calibration-bank, or --structural-only"
                 );
             }
             return Ok(Self::RenderReport {
@@ -351,6 +354,10 @@ impl NurseryCommandMode {
             bail!("--save-bank-json applies to procedural SQL scenario trees (--app sql)");
         }
 
+        if structural_only && app_filter != NurseryAppFilter::Sql {
+            bail!("--structural-only applies strictly to procedural SQL scenario trees (--app sql)");
+        }
+
         Ok(Self::EvalSweep {
             app_filter,
             channel: parsed_channel,
@@ -373,6 +380,7 @@ impl NurseryCommandMode {
             followup_waves,
             jobs: jobs.max(1),
             effective_self_check,
+            structural_only,
             blind_schema,
             synth_mode,
             openai_model,

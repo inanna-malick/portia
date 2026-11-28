@@ -97,6 +97,9 @@ pub enum LabCommands {
         canary_offset: usize,
         #[arg(long)]
         self_check: bool,
+        /// Grade client-visible sessions with deterministic structural checks during worker sweeps (`0` Codex/Luna credentials required on headless GPU hosts; upgrade locally via `PORTIA_JUDGE_UNGRADED=1 --from-report-json`).
+        #[arg(long)]
+        structural_only: bool,
         #[arg(long)]
         seed: Option<u64>,
         #[arg(long)]

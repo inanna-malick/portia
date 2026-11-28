@@ -341,7 +341,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         .collect::<Result<_>>()?;
     let (verdict, prose_rubric) = super::rubric::grade(
         data_verdict,
-        super::rubric::GradingMode::sweep(cfg.self_check),
+        super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only),
         &tree.world,
         node,
         compact_turns

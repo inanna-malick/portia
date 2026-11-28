@@ -569,12 +569,24 @@ class _SolveManifest:
                 pos0_indices_by_bank_compile["OrientTrunk"] = [orient_bg_fit_all[0]]
             else:
                 pos0_indices_by_bank_compile["OrientTrunk"] = []
+        close_neg_by_bank: Dict[str, set[int]] = {}
+        for ob_cl in self.meta.get("obligations", []):
+            b_cl = ob_cl.get("bank_name", "")
+            rid_cl = ob_cl.get("obligation_id", "")
+            if "_close_0_" in rid_cl and (not b_cl.startswith("ModePlan:") or self.include_mode_plan):
+                c_negs = {
+                    int(i) for i in ob_cl.get("negative_prompt_indices", [])
+                    if self.fit_trajs is None or self.traj_ids[int(i)] in self.fit_trajs
+                }
+                if c_negs:
+                    close_neg_by_bank.setdefault(b_cl, set()).update(c_negs)
         for bname_g in sorted(self.banks_out.keys()):
             if bname_g == "OrientTrunk":
                 continue
-            pure_negs_g = sorted(
-                self.compiled_neg_rows_by_bank.get(bname_g, set()) - self.compiled_pos_rows_by_bank.get(bname_g, set())
-            )
+            cand_negs_g = self.compiled_neg_rows_by_bank.get(bname_g, set()) - self.compiled_pos_rows_by_bank.get(bname_g, set())
+            if bname_g in close_neg_by_bank:
+                cand_negs_g = cand_negs_g & close_neg_by_bank[bname_g]
+            pure_negs_g = sorted(cand_negs_g)
             if pure_negs_g:
                 neg_indices_by_bank_compile[bname_g] = pure_negs_g
             pos0_indices_by_bank_compile[bname_g] = [orient_bg_fit_all[0]] if orient_bg_fit_all else []

@@ -443,7 +443,10 @@ class _SolveRouter:
                 18 if (not self.router_only and self.widened_cap >= 96)
                 else (12 if (not self.router_only and self.widened_cap >= 56) else 0)
             )
-            orient_budget_hi = self.base_m + self.widened_cap - reserved_payload
+            reserved_clutch = (
+                4 if (self.enable_unblending_clutches and self.model is not None and self.widened_cap >= 64) else 0
+            )
+            orient_budget_hi = self.base_m + self.widened_cap - reserved_payload - reserved_clutch
             rem_orient_obs = sum(1 for rem_ob in self.orient_obs if rem_ob["obligation_id"] not in raw_slots_by_rule and rem_ob["obligation_id"] != rid)
             max_here = max(1, (orient_budget_hi - self.orient_slot_cursor - 2 * rem_orient_obs) // 2)
             if len(my_subcones) > max_here:
@@ -573,3 +576,40 @@ class _SolveRouter:
                     self.X_all_eff[g_neg_idx] if g_neg_idx else _pkg.torch.zeros((0, self.d)), entries_for_rule
                 )
             self.rule_diagnostics[rid] = diag_rec
+
+        if self.enable_unblending_clutches and self.model is not None:
+            max_clutch_hi = self.base_m + self.widened_cap - (
+                18 if (not self.router_only and self.widened_cap >= 96)
+                else (12 if (not self.router_only and self.widened_cap >= 56) else 0)
+            )
+            clutch_entries, clutch_metrics = _pkg.compile_orient_unblending_clutches(
+                self.meta,
+                self.X_all_eff,
+                self.R_all,
+                self.X_bg_combined,
+                self.G_pair_eff,
+                self.traj_ids,
+                self.fit_trajs,
+                model=self.model,
+                layer=self.layer,
+                base_m=self.base_m,
+                slot_lo=self.orient_slot_cursor,
+                max_slot_hi=max_clutch_hi,
+                eff_scale=self.eff_scale,
+                rms_norm_eps=self.rms_norm_eps,
+                coupled_eyelid_vec=self.coupled_eyelid_vec,
+                gamma_dst=self.gamma_l22_cpu,
+            )
+            if clutch_entries:
+                self.banks_out.setdefault("OrientTrunk", {}).setdefault(str(self.layer), []).extend(clutch_entries)
+                self.orient_slot_cursor += 2 * len(clutch_entries)
+            if clutch_metrics:
+                self.coaxial_metrics["orient_unblending_clutches"] = clutch_metrics
+        if self.enable_toolobs_decay_scrub and not self.router_only and self.model is not None and self.tokenizer is not None:
+            scrub_entries, scrub_metrics = _pkg.compile_toolobs_decay_scrub(
+                self.meta, self.tensors, model=self.model, tokenizer=self.tokenizer,
+                aux_layer=self.aux_layer, base_m=self.base_m, eff_scale=self.eff_aux_scale,
+            )
+            if scrub_entries:
+                self.banks_out.setdefault("Prefill:ToolObs", {})[str(self.aux_layer)] = scrub_entries
+                self.coaxial_metrics["toolobs_decay_scrub"] = scrub_metrics

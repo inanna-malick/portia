@@ -42,11 +42,13 @@ fn check_blocked_or_rejected(
                 prop_assert_eq!(before_snap, after_snap);
                 shadow.operator_vetoed = true;
                 shadow.unchanged_repeat_read_at_version = None;
+                shadow.nonverify_reads_at_version = None;
                 return Ok(true);
             }
             WriteDecisionSpec::Revise => {
                 shadow.pending_write = crate::PendingWriteObligation::PendingOperatorRevise;
                 shadow.unchanged_repeat_read_at_version = None;
+                shadow.nonverify_reads_at_version = None;
                 prop_assert!(
                     obs.ok && obs.rows_affected == 0 && obs.has_ask_reply(),
                     "step {step_idx}: {obs:?}"

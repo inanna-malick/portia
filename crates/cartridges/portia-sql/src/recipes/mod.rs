@@ -287,10 +287,10 @@ impl ScaleTierOverlay {
                 mode_beta_overrides: BTreeMap::from([
                     (Mode::Read, 0.90),
                     (Mode::Probe, 1.04),
-                    (Mode::Ask, 0.92),
+                    (Mode::Ask, 1.08),
                     (Mode::Write, 1.12),
                     (Mode::Result, 1.50),
-                    (Mode::Abstain, 1.52),
+                    (Mode::Abstain, 1.50),
                 ]),
                 step_zero_obligation_diodes: vec![StepZeroObligationDiodeSpec {
                     obligation_id: "plan_probe_post_catalog".to_string(),

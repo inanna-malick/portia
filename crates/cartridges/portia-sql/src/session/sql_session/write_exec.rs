@@ -102,6 +102,7 @@ impl LiveSqlSessionDriver {
                     SessionInterruptReply::VetoWrite => {
                         self.task.record_operator_veto();
                         self.task.unchanged_repeat_read_at_version = None;
+                        self.task.nonverify_reads_at_version = None;
                         return DriverObservation::ok_write_vetoed(
                             event_id,
                             self.db_version,
@@ -115,6 +116,7 @@ impl LiveSqlSessionDriver {
                         self.task.pending_write = PendingWriteObligation::PendingOperatorRevise;
                         self.task.ask_nudged_since_last_db_step = false;
                         self.task.unchanged_repeat_read_at_version = None;
+                        self.task.nonverify_reads_at_version = None;
                         return DriverObservation::ok_write_revised(
                             event_id,
                             self.db_version,
@@ -254,6 +256,7 @@ impl LiveSqlSessionDriver {
                 };
                 if committed || self.db_version != pre_db_version {
                     self.task.unchanged_repeat_read_at_version = None;
+                    self.task.nonverify_reads_at_version = None;
                 }
                 DriverObservation::ok_write(
                     event_id,

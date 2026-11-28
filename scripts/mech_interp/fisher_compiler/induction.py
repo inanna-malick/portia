@@ -123,6 +123,7 @@ def resolve_obligation_readout_unit(
     named = geom["named_token_unembeddings"]
     d_dim = len(geom.get("norm_weight") or next(iter(named.values())))
     norm_w = _pkg._resolve_final_norm_scale(geom, d_dim, meta=meta, model=model)
+    conv_ro, _ = _pkg._resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
 
     def _eff_vec(key: str) -> torch.Tensor:
         return _pkg.torch.tensor(named[key], dtype=_pkg.torch.float32) * norm_w
@@ -166,7 +167,7 @@ def resolve_obligation_readout_unit(
             v_neg = _pkg.torch.stack(neg_vecs, dim=0).mean(dim=0) if neg_vecs else _pkg.torch.zeros_like(v_pos)
         sw = float(rc.get("suppress_weight", 0.6))
         diff = v_pos - sw * v_neg
-        return diff / diff.norm().clamp_min(1e-8)
+        return _pkg.whiten_readout_vector(diff, model, d_dim, conv_ro)
 
     mode = ob.get("expected_mode")
     if mode in _pkg.MODE_FIRST_BPE_NAME:
@@ -177,7 +178,7 @@ def resolve_obligation_readout_unit(
         v_neg = _pkg.torch.zeros_like(v_pos)
         for neg_m, w_val in explicit_w.items():
             if neg_m in _pkg.MODE_FIRST_BPE_NAME and _pkg.MODE_FIRST_BPE_NAME[neg_m] in named:
-                v_neg = v_neg + float(w_val) * _eff_vec(_pkg.MODE_FIRST_BPE_NAME[neg_m])
+                v_neg = v_neg + float(w_val) * _pkg.F.normalize(_eff_vec(_pkg.MODE_FIRST_BPE_NAME[neg_m]), dim=0) * _eff_vec(_pkg.MODE_FIRST_BPE_NAME[neg_m]).norm()
         other_rest = [
             _eff_vec(k)
             for m, k in _pkg.MODE_FIRST_BPE_NAME.items()
@@ -186,7 +187,7 @@ def resolve_obligation_readout_unit(
         if other_rest and rest_w > 0.0:
             v_neg = v_neg + rest_w * _pkg.torch.stack(other_rest, dim=0).mean(dim=0)
         diff = v_pos - v_neg
-        return diff / diff.norm().clamp_min(1e-8)
+        return _pkg.whiten_readout_vector(diff, model, d_dim, conv_ro)
 
     raise ValueError(f"Cannot resolve readout vector for obligation {ob.get('obligation_id')!r}")
 
@@ -286,12 +287,27 @@ class _SolveInduction:
                     continue
                 Xp_l = self.X_all[pos_l]
                 Xn_l = self.X_all[neg_l]
+                active_pos_l, sp_off_l = _pkg.partition_stock_pass_plan_rows(
+                    pos_l,
+                    self.R_all,
+                    self.norm_w_t,
+                    self.rms_norm_eps,
+                    [v_prom],
+                    supp_vs,
+                    margin_thresh=2.4,
+                    min_active_pos=4,
+                )
+                Xp_l_act = self.X_all[active_pos_l]
+                gate_negs_l = [Xn_l]
+                up_negs_l = [Xn_l] + ([self.X_all[sp_off_l]] if sp_off_l else [])
                 k_ledge = self._cap_subcones_for_bank(bname_l, len(self.non_orient_obs_by_bank.get(bname_l, [])), 2)
                 ledge_pairs = _pkg._solve_two_factor_span_diode(
                     Xp_l,
-                    [Xn_l],
-                    [Xn_l],
-                    [Xp_l, Xn_l],
+                    gate_negs_l,
+                    up_negs_l,
+                    [Xp_l_act, Xn_l],
+                    Xp_up_ref=Xp_l_act,
+                    Xp_cal_ref=Xp_l_act,
                     max_subcones=k_ledge,
                     min_internal_cos=0.80,
                     min_cluster_size=1,
@@ -300,14 +316,14 @@ class _SolveInduction:
                     pos_weight=260.0,
                     neg_weight=260.0,
                     within_weight=30.0,
-                    lam_gate=85.0 if Xp_l.shape[0] >= 8 else 50.0,
-                    lam_up=140.0 if Xp_l.shape[0] >= 8 else 50.0,
+                    lam_gate=85.0 if Xp_l_act.shape[0] >= 8 else 50.0,
+                    lam_up=140.0 if Xp_l_act.shape[0] >= 8 else 50.0,
                 )
                 sw_l = float(ledge.get("suppress_weight", 0.88))
                 d_raw_l = v_prom - sw_l * _pkg.torch.stack(supp_vs, dim=0).mean(dim=0)
                 d_l = _pkg.project_out_downstream_anti_echo(
-                    d_raw_l / d_raw_l.norm().clamp_min(1e-8),
-                    self.R_all[pos_l] if self.R_all is not None else None,
+                    _pkg.whiten_readout_vector(d_raw_l, self.model, self.d, self.rmsnorm_conv),
+                    self.R_all[active_pos_l] if self.R_all is not None else None,
                     self.anti_echo_blk,
                     rms_norm_eps=self.rms_norm_eps,
                 )
@@ -513,7 +529,7 @@ class _SolveInduction:
                 sw_res = float(res_diode.get("suppress_weight", 0.85))
                 d_raw_res = v_prom_res - sw_res * _pkg.torch.stack(supp_vs_res, dim=0).mean(dim=0)
                 d_res = _pkg.project_out_downstream_anti_echo(
-                    d_raw_res / d_raw_res.norm().clamp_min(1e-8),
+                    _pkg.whiten_readout_vector(d_raw_res, self.model, self.d, self.rmsnorm_conv),
                     self.R_all[pos_res] if self.R_all is not None else None,
                     self.anti_echo_blk,
                     rms_norm_eps=self.rms_norm_eps,
@@ -566,11 +582,21 @@ class _SolveInduction:
                     if self._tok_eff(int(t)) is not None
                 ]
                 if pos_plan_r4 and neg_plan_int and v_prom_pr4 is not None and supp_vs_pr4:
-                    Xp_pr4_clean = self.X_all[pos_plan_r4]
-                    Xp_pr4_cursor = Xp_pr4_clean
+                    active_pr4, sp_off_pr4 = _pkg.partition_stock_pass_plan_rows(
+                        pos_plan_r4,
+                        self.R_all,
+                        self.norm_w_t,
+                        self.rms_norm_eps,
+                        [v_prom_pr4],
+                        supp_vs_pr4,
+                        margin_thresh=2.4,
+                        min_active_pos=4,
+                    )
+                    Xp_pr4_clean = self.X_all[active_pr4]
+                    Xp_pr4_cursor = self.X_all[pos_plan_r4 + neg_plan_r10_pos0]
                     G_pr4: Optional[torch.Tensor] = None
                     if neg_plan_r10_pos0:
-                        m_pr4_g = Xp_pr4_clean.double().mean(dim=0)
+                        m_pr4_g = self.X_all[pos_plan_r4].double().mean(dim=0)
                         m_pr10_g = self.X_all[neg_plan_r10_pos0].double().mean(dim=0)
                         diff_pr = m_pr4_g - m_pr10_g
                         q_pr = (diff_pr / diff_pr.norm().clamp_min(1e-8)).unsqueeze(1)
@@ -590,11 +616,12 @@ class _SolveInduction:
                             Mc_pr = Mc_pr - (Mc_pr @ q_pr) @ q_pr.T
                             G_pr4 = (Mc_pr.T @ Mc_pr) / float(len(sh_mids_pr))
 
-                    gate_neg_pr4 = [
+                    gate_neg_pr4 = [self.X_all[neg_plan_int]]
+                    g_negs_pr4 = [-9.6]
+                    up_neg_pr4 = [
                         self.X_all[neg_plan_r10_pos0] if neg_plan_r10_pos0 else _pkg.torch.zeros((0, self.d)),
                         self.X_all[neg_plan_int],
-                    ]
-                    up_neg_pr4 = gate_neg_pr4
+                    ] + ([self.X_all[sp_off_pr4]] if sp_off_pr4 else [])
                     within_pr4 = [Xp_pr4_clean] + ([self.X_all[neg_plan_r10_pos0]] if len(neg_plan_r10_pos0) > 1 else [])
                     k_pr4 = self._cap_subcones_for_bank("ModePlan:Result", 1, 2)
                     pr4_pairs = _pkg._solve_two_factor_span_diode(
@@ -609,7 +636,7 @@ class _SolveInduction:
                         min_internal_cos=0.88,
                         min_cluster_size=2,
                         g_pos=6.2,
-                        g_neg_per_block=[-8.0, -9.6],
+                        g_neg_per_block=g_negs_pr4,
                         pos_weight=280.0,
                         neg_weight=280.0,
                         within_weight=60.0,
@@ -621,16 +648,14 @@ class _SolveInduction:
                     sw_pr4 = float(plan_r4_spec.get("suppress_weight", 0.88))
                     d_raw_pr4 = v_prom_pr4 - sw_pr4 * _pkg.torch.stack(supp_vs_pr4, dim=0).mean(dim=0)
                     d_pr4 = _pkg.project_out_downstream_anti_echo(
-                        d_raw_pr4 / d_raw_pr4.norm().clamp_min(1e-8),
-                        self.R_all[pos_plan_r4] if self.R_all is not None else None,
+                        _pkg.whiten_readout_vector(d_raw_pr4, self.model, self.d, self.rmsnorm_conv),
+                        self.R_all[active_pr4] if self.R_all is not None else None,
                         self.anti_echo_blk,
                         rms_norm_eps=self.rms_norm_eps,
                     )
                     wd_pr4 = float(plan_r4_spec.get("base_amp", 2.35)) * self.wd_pou_gain * self.eff_scale * d_pr4
-                    self.compiled_pos_rows_by_bank.setdefault("ModePlan:Result", set()).update(pos_plan_r4)
-                    self.compiled_neg_rows_by_bank.setdefault("ModePlan:Result", set()).update(
-                        neg_plan_r10_pos0 + neg_plan_int
-                    )
+                    self.compiled_pos_rows_by_bank.setdefault("ModePlan:Result", set()).update(pos_plan_r4 + neg_plan_r10_pos0)
+                    self.compiled_neg_rows_by_bank.setdefault("ModePlan:Result", set()).update(neg_plan_int)
                     for wg_pr4, wu_pr4 in pr4_pairs:
                         cur_lo_pr4 = self._alloc_payload_slot_pair("ModePlan:Result")
                         self.banks_out.setdefault("ModePlan:Result", {}).setdefault(str(self.layer), []).append({

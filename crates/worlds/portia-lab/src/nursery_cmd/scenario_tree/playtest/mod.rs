@@ -199,7 +199,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         rewriter,
         luna_concurrency,
     } = cfg;
-    super::rubric::preflight_verify_official_sweep_judge(self_check)?;
+    super::rubric::preflight_verify_official_sweep_judge(self_check, false)?;
     std::fs::create_dir_all(playtest_dir)?;
     let mut candidate_trees: Vec<ScenarioBranchTree> = if let Some(bank) = loaded_bank {
         ensure!(
@@ -534,10 +534,10 @@ pub fn step_playtest_session_with_options<'a>(
     );
 
     let effective_self_check = state.self_check || self_check;
-    super::rubric::preflight_verify_official_sweep_judge(effective_self_check)?;
+    super::rubric::preflight_verify_official_sweep_judge(effective_self_check, false)?;
     let (verdict, record) = super::rubric::grade(
         verdict,
-        super::rubric::GradingMode::sweep(effective_self_check),
+        super::rubric::GradingMode::sweep(effective_self_check, false),
         &state.tree.world,
         &node,
         state

@@ -210,6 +210,7 @@ impl LiveSqlSessionDriver {
                 let probed_tbl = self.dialect_table_name(schema.table_name.clone());
                 if self.probed_table_names.insert(probed_tbl) {
                     self.task.rejected_writes_at_version = None;
+                    self.task.nonverify_reads_at_version = None;
                 }
                 self.task.task_probes_executed += 1;
                 self.task.ask_nudged_since_last_db_step = false;

@@ -37,6 +37,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                             for has_committed_write in [false, true] {
                                 for ask_answered_in_task in [false, true] {
                                     for unchanged_repeat_read_exhausted in [false, true] {
+                                    for epoch_relations_saturated in [false, true] {
                                     for prior_read in [
                                         portia_core::PriorReadState::Unread,
                                         portia_core::PriorReadState::Read(portia_core::ResultRowPresence::Empty),
@@ -69,6 +70,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                             has_committed_write,
                                             ask_answered_in_task,
                                             unchanged_repeat_read_exhausted,
+                                            epoch_relations_saturated,
                                             prior_read,
                                         },
                                         mutability: if read_only {
@@ -148,7 +150,9 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         || expected_abstain
                                         || expected_ask;
                                     let expected_read = has_probed
-                                        && !(unchanged_repeat_read_exhausted && any_sibling);
+                                        && !((unchanged_repeat_read_exhausted
+                                            || epoch_relations_saturated)
+                                            && any_sibling);
                                     assert_eq!(
                                         modes.contains(&Mode::Read),
                                         expected_read,
@@ -221,6 +225,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                     );
                                     }
                                     }
+                                    }
                                 }
                             }
                         }
@@ -230,9 +235,9 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
         }
     }
 
-    assert_eq!(vetoed_count, 3456);
+    assert_eq!(vetoed_count, 6912);
     assert!(observed_mode_counts.keys().all(|len| *len >= 1));
-    assert_eq!(visited, 6912);
+    assert_eq!(visited, 13824);
 }
 
 #[test]

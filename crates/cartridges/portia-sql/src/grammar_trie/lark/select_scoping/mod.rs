@@ -22,6 +22,7 @@ use super::keywords_and_idents::compile_schema_ident_terminal;
 use super::numeric_exprs::{column_homonym_key, SelectExprColumnPartition};
 
 use epoch_anti_replay::CompiledReadRelationSpec;
+pub(in crate::grammar_trie) use epoch_anti_replay::is_unscoped_wildcard_read;
 pub(super) use epoch_anti_replay::{EpochReadScope, QualifiedColumnRules};
 pub(super) use expr_family::{emit_agg_expr_rules, emit_scoped_expr_family};
 

@@ -134,6 +134,7 @@ pub struct TaskEpistemicState {
     pub ask_clarified_in_task: bool,
     pub ask_nudged_since_last_db_step: bool,
     pub unchanged_repeat_read_at_version: Option<u64>,
+    pub nonverify_reads_at_version: Option<(u64, u32)>,
     pub read_tables: BTreeSet<TableName>,
 }
 
@@ -207,6 +208,11 @@ impl TaskEpistemicState {
             (Some(_), None) => true,
             (None, _) => false,
         };
+        let epoch_relations_saturated = match (self.nonverify_reads_at_version, version) {
+            (Some((sat_v, cnt)), Some(cur_v)) => sat_v == cur_v && cnt >= 2,
+            (Some((_, cnt)), None) => cnt >= 2,
+            (None, _) => false,
+        };
         EpistemicPhaseState {
             discovery,
             pending_write: self.pending_write,
@@ -215,6 +221,7 @@ impl TaskEpistemicState {
             has_committed_write: self.writes_committed > 0,
             ask_answered_in_task: self.ask_clarified_in_task || self.ask_nudged_since_last_db_step,
             unchanged_repeat_read_exhausted,
+            epoch_relations_saturated,
             prior_read: match (self.prior_read, &self.last_read) {
                 (PriorReadState::Unread, Some(snap)) => {
                     PriorReadState::Unread.record_read(snap.completeness)

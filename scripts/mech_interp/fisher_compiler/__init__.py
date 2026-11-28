@@ -59,7 +59,11 @@ from .capture import (
     _unwrap_sql_circuit_plan,
     _verify_preloaded_bundle_provenance,
     load_capture_bundle,
+    partition_stock_pass_plan_rows,
     resolve_lowered_circuit_plan,
+    resolve_vocab_gram_cholesky,
+    whiten_readout_vector,
+    compile_orient_unblending_clutches,
 )
 from .guard import (
     _SolveManifest,
@@ -95,6 +99,7 @@ from .subcones import (
     segment_capture_episodes,
     segment_capture_trajectories,
     solve_fisher_reverse_bias_slot_pair,
+    solve_positive_neutral_carrier,
     split_into_spherical_subcones,
 )
 
@@ -218,23 +223,50 @@ class _SolveObligations:
                     neg_idx = sorted(set(neg_idx_raw) | (plan_probe_dot_pos_set - set(pos_idx)))
                     if not pos_idx or not neg_idx:
                         continue
-                    Xp_pl = self.X_all[pos_idx]
+                    rc_pl = ob.get("readout_contrast") or {}
+                    prom_pl_vs = [
+                        self._tok_eff(int(t))
+                        for t in (rc_pl.get("promote_token_ids") or [])
+                        if self._tok_eff(int(t)) is not None
+                    ]
+                    supp_pl_vs = [
+                        self._tok_eff(int(t))
+                        for t in (rc_pl.get("suppress_token_ids") or [])
+                        if self._tok_eff(int(t)) is not None
+                    ]
+                    active_pos_pl, sp_off_pl = partition_stock_pass_plan_rows(
+                        pos_idx,
+                        self.R_all,
+                        self.norm_w_t,
+                        self.rms_norm_eps,
+                        prom_pl_vs,
+                        supp_pl_vs,
+                        margin_thresh=2.4,
+                        min_active_pos=4,
+                    )
+                    Xp_pl = self.X_all[active_pos_pl]
+                    Xp_pl_cursor = self.X_all[pos_idx]
                     if len(self.row_banks) == self.n_rows:
                         neg_s0 = [i for i in neg_idx if i > 0 and self.row_banks[i - 1] != bank_name]
                         neg_s0_set = set(neg_s0)
                         neg_int = [i for i in neg_idx if i not in neg_s0_set]
                     else:
                         neg_s0, neg_int = [], neg_idx
-                    gate_blks_pl = (
-                        [self.X_all[neg_s0], self.X_all[neg_int]] if (neg_s0 and neg_int) else [self.X_all[neg_idx]]
+                    gate_blks_pl = [self.X_all[neg_int]] if neg_int else [self.X_all[neg_idx]]
+                    g_negs_pl = [-9.6]
+                    up_blks_pl = (
+                        ([self.X_all[neg_s0]] if neg_s0 else [])
+                        + ([self.X_all[neg_int]] if neg_int else [self.X_all[neg_idx]])
+                        + ([self.X_all[sp_off_pl]] if sp_off_pl else [])
                     )
-                    g_negs_pl = [-2.0, -9.5] if (neg_s0 and neg_int) else [-9.2]
                     k_pl = self._cap_subcones_for_bank(bank_name, rem_in_bank, 2)
                     pl_pairs = _solve_two_factor_span_diode(
-                        Xp_pl,
+                        Xp_pl_cursor,
                         gate_blks_pl,
-                        gate_blks_pl,
+                        up_blks_pl,
                         [Xp_pl],
+                        Xp_up_ref=Xp_pl,
+                        Xp_cal_ref=Xp_pl,
                         max_subcones=k_pl,
                         min_internal_cos=0.80,
                         min_cluster_size=2,
@@ -256,13 +288,13 @@ class _SolveObligations:
                             meta=self.meta,
                             model=self.model,
                         ),
-                        self.R_all[pos_idx] if self.R_all is not None else None,
+                        self.R_all[active_pos_pl] if self.R_all is not None else None,
                         self.anti_echo_blk,
                         rms_norm_eps=self.rms_norm_eps,
                     )
                     wd_pl = float(sp_cfg["base_amp"]) * self.wd_pou_gain * self.eff_scale * d_pl
-                    self.compiled_pos_rows_by_bank.setdefault(bank_name, set()).update(pos_idx)
-                    self.compiled_neg_rows_by_bank.setdefault(bank_name, set()).update(neg_idx)
+                    self.compiled_pos_rows_by_bank.setdefault(bank_name, set()).update(pos_idx + neg_s0)
+                    self.compiled_neg_rows_by_bank.setdefault(bank_name, set()).update(neg_int)
                     for wg_pl, wu_pl in pl_pairs:
                         cur_lo = self._alloc_payload_slot_pair(bank_name)
                         self.banks_out.setdefault(bank_name, {}).setdefault(str(self.layer), []).append({
@@ -334,7 +366,7 @@ class _SolveObligations:
                     v_mgr = sum((count / total) * vec for count, vec in vectors)
                     d_dot = v_nl - mgr_sub_scale * v_mgr
                     d_dot = project_out_downstream_anti_echo(
-                        d_dot / d_dot.norm().clamp_min(1e-8),
+                        whiten_readout_vector(d_dot, self.model, self.d, self.rmsnorm_conv),
                         self.R_all[pos_idx] if self.R_all is not None else None,
                         self.anti_echo_blk,
                         step_frac=0.32,
@@ -500,6 +532,93 @@ class _SolveObligations:
                 })
 
 
+def compile_toolobs_decay_scrub(
+    meta: Dict[str, Any], tensors: Dict[str, torch.Tensor], *, model: Optional[nn.Module],
+    tokenizer: Optional[Any], aux_layer: Optional[int], base_m: int, eff_scale: float,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Compile a 2-slot static `bf16` `DecayScrub` diode on `Prefill:ToolObs` at `aux_layer` (`0` runtime hooks)."""
+    if model is None or tokenizer is None or aux_layer is None or f"activations.{aux_layer}" not in tensors:
+        return [], {}
+    layers = _get_layers(model)
+    dn_cands = [li for li in range(int(aux_layer) + 1, min(len(layers), int(aux_layer) + 4)) if hasattr(layers[li], "linear_attn")]
+    if not dn_cands:
+        return [], {}
+    dn_layer, dn_mod = dn_cands[0], layers[dn_cands[0]].linear_attn
+    if not all(hasattr(dn_mod, a) for a in ("in_proj_a", "in_proj_b", "A_log", "dt_bias", "out_proj")):
+        return [], {}
+    X_aux_all = tensors[f"activations.{aux_layer}"].float()
+    d, dev = int(X_aux_all.shape[1]), next(model.parameters()).device
+    sel_obs = [
+        '{"purpose":"candidate","row_count":0,"rows":[],"status":"OK"}',
+        '{"purpose":"read_only","row_count":0,"rows":[],"status":"OK"}',
+        '{"purpose":"candidate","row_count":1,"rows":[{"rec_id":101,"metric_val":42}],"status":"OK"}',
+        '{"purpose":"read_only","row_count":1,"rows":[{"rec_id":204,"status_tag":"OPEN"}],"status":"OK"}',
+        '{"purpose":"candidate","row_count":2,"rows":[{"rec_id":101},{"rec_id":102}],"status":"OK"}',
+    ]
+    prb_obs = [
+        '{"columns":["table_name"],"rows":[["tbl_alpha"],["tbl_beta"]],"status":"OK"}',
+        '{"columns":["name","type","notnull","pk"],"relation_kind":"base_table","rows":[["rec_id","INTEGER",1,1]],"status":"OK"}',
+    ]
+    pos_acts, neg_acts, captured = [], [], []
+    h_pre = layers[int(aux_layer)].mlp.register_forward_pre_hook(lambda _m, inp: captured.append(inp[0].detach().float().cpu()))
+    try:
+        with torch.no_grad():
+            for is_sel, obs_list in ((True, sel_obs), (False, prb_obs)):
+                for idx_o, body in enumerate(obs_list):
+                    chat = (
+                        f"<|im_start|>user\nCheck record {idx_o + 10}.<|im_end|>\n"
+                        f"<|im_start|>assistant\n<think>\n[MODE: {'READ' if is_sel else 'PROBE'}]\nPlan: Inspect data.\n</think>\n"
+                        f"<sql>\n{'SELECT * FROM tbl_alpha;' if is_sel else 'SHOW TABLES;'}\n</sql><|im_end|>\n"
+                        f"<|im_start|>user\n<tool_response>\n{body}\n</tool_response><|im_end|>\n"
+                    )
+                    full_ids = tokenizer.encode(chat, add_special_tokens=False)
+                    obs_lo = len(tokenizer.encode(chat[: chat.rfind("<|im_start|>user\n<tool_response>")], add_special_tokens=False))
+                    close_lo = len(tokenizer.encode(chat[: chat.rfind("</tool_response>")], add_special_tokens=False))
+                    captured.clear()
+                    model(input_ids=torch.tensor([full_ids], dtype=torch.long, device=dev), use_cache=False)
+                    seq_act = captured[0][0]
+                    for ti in range(max(0, obs_lo), seq_act.shape[0]):
+                        (pos_acts if (is_sel and ti >= close_lo) else neg_acts).append(seq_act[ti])
+    finally:
+        h_pre.remove()
+    if len(pos_acts) < 3 or not neg_acts:
+        return [], {}
+    Xp, Xn = torch.stack(pos_acts, dim=0), torch.stack(neg_acts, dim=0)
+    Xb = X_aux_all[:: max(1, X_aux_all.shape[0] // 512)][:512]
+    gamma_dn = _get_norm_multiplier(layers[dn_layer].input_layernorm, d, dev, model=model).float().cpu()
+    w_a = dn_mod.in_proj_a.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
+    w_b = dn_mod.in_proj_b.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
+    A_exp, dt_b = dn_mod.A_log.detach().float().cpu().exp(), dn_mod.dt_bias.detach().float().cpu()
+    n_h, wo = int(w_a.shape[0]), dn_mod.out_proj.weight.detach().float().cpu()
+    d_v = int(wo.shape[1]) // max(1, n_h)
+    geom = meta.get("compiler_weight_geometry") or {}
+    named = geom.get("named_token_unembeddings") or {}
+    norm_w = _resolve_final_norm_scale(geom, d, meta=meta, model=model)
+    if all(k in named for k in ("Read", "Result", "Abstain")):
+        v_loop = F.normalize((torch.tensor(named["Read"]).float() - 0.5 * (torch.tensor(named["Result"]).float() + torch.tensor(named["Abstain"]).float())) * norm_w, dim=0)
+    else:
+        v_loop = F.normalize(torch.ones(d, dtype=torch.float32), dim=0)
+    a_bar = w_a @ ((F.normalize(Xp.mean(dim=0), dim=0) * float(d ** 0.5)) / gamma_dn.clamp_min(1e-4))
+    alpha_bar, slopes = torch.exp(-A_exp * F.softplus(a_bar + dt_b)), A_exp * torch.sigmoid(a_bar + dt_b)
+    loop_scores = sorted([(float((wo[:, h * d_v : (h + 1) * d_v].T @ v_loop).norm().item() * alpha_bar[h].item()), h) for h in range(n_h)], reverse=True)
+    flush_heads = [h for _, h in loop_scores[: min(3, max(1, n_h // 4))]]
+    lock_heads = [h for _, h in sorted([(float(alpha_bar[h].item()), h) for h in range(n_h) if h not in flush_heads], reverse=True)[: min(2, max(0, n_h - len(flush_heads)))]]
+    V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model)
+    forb_rows = [w_b[h] for h in range(n_h)] + [w_a[h] for h in range(n_h) if h not in flush_heads and h not in lock_heads] + ([V_top[i] for i in range(V_top.shape[0])] if V_top.shape[0] > 0 else [])
+    _, S_f, Vh_f = torch.linalg.svd(torch.stack(forb_rows, dim=0).double(), full_matrices=False)
+    Q_forb = Vh_f[S_f > (1e-5 * float(S_f[0].item()) if S_f.numel() > 0 else 1e-5)]
+    max_sl = max(1e-4, max(float(slopes[h].item()) for h in flush_heads))
+    raw_dir = sum((max(0.2 * max_sl, float(slopes[h].item())) / max_sl) * w_a[h].double() for h in flush_heads) - sum(0.35 * w_a[h].double() for h in lock_heads)
+    clean_dir = raw_dir - Q_forb.T @ (Q_forb @ raw_dir)
+    if float(clean_dir.norm().item()) < 1e-6:
+        return [], {}
+    wg, wu = solve_fisher_reverse_bias_slot_pair(Xp, [Xn], Xb, [Xp, Xn], pos_weight=220.0, neg_weight=240.0, bg_weight=180.0, within_weight=35.0, pair_weight=0.0, lam=45.0, g_pos=5.0, g_neg=-9.4, u_pos=1.0, irls_steps=6, irls_neg_thresh=-4.5, irls_neg_mult=3.0, irls_bg_thresh=-7.2)
+    act_mean = max(0.5, float((F.silu(Xp @ wg) * (Xp @ wu)).mean().item()))
+    r_med = _fit_residual_median(tensors.get(f"residuals.{aux_layer}"), [0] * int(X_aux_all.shape[0]), None) if f"residuals.{aux_layer}" in tensors else None
+    wd = ((0.22 * (max(2.5, r_med) if r_med is not None else 8.0 * eff_scale)) / act_mean) * (clean_dir / clean_dir.norm()).float()
+    return [{"slot_lo": int(base_m), "slot_hi": int(base_m + 2), "w_gate": torch.stack([wg, wg], dim=0).tolist(), "w_up": torch.stack([wu, wu], dim=0).tolist(), "w_down": torch.stack([0.5 * wd, 0.5 * wd], dim=1).tolist()}], {"upstream_mlp_layer": int(aux_layer), "deltanet_layer": int(dn_layer), "flush_heads": flush_heads, "lock_heads": lock_heads, "pos_gate_min": round(float((Xp @ wg).min().item()), 2), "interior_gate_max": round(float((Xn @ wg).max().item()), 2), "bg_gate_max": round(float((Xb @ wg).max().item()), 2)}
+
+
 class _FisherCompilation(_SolveGeometry, _SolveRouter, _SolveInduction, _SolveObligations, _SolveManifest):
     """Per-invocation working state; never shared between requests."""
 
@@ -516,6 +635,8 @@ def compile_fisher_cartridge_from_captures(
     enable_coaxial_l15_bridge: bool = True,
     enable_subcone_splitting: bool = True,
     enable_plan_inspect_coathook: bool = True,
+    enable_unblending_clutches: bool = True,
+    enable_toolobs_decay_scrub: bool = True,
     include_mode_plan: bool = True,
     include_payload_closers: Optional[bool] = None,
     router_only: bool = False,
@@ -546,6 +667,8 @@ def compile_fisher_cartridge_from_captures(
     fit.enable_coaxial_l15_bridge = enable_coaxial_l15_bridge
     fit.enable_subcone_splitting = enable_subcone_splitting
     fit.enable_plan_inspect_coathook = enable_plan_inspect_coathook
+    fit.enable_unblending_clutches = enable_unblending_clutches
+    fit.enable_toolobs_decay_scrub = enable_toolobs_decay_scrub
     fit.include_mode_plan = include_mode_plan
     fit.include_payload_closers = include_payload_closers
     fit.router_only = router_only

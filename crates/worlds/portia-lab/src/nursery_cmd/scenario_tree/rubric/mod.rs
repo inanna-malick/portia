@@ -413,8 +413,8 @@ pub(super) enum GradingMode<'a> {
 }
 
 impl GradingMode<'_> {
-    pub(super) fn sweep(self_check: bool) -> Self {
-        if self_check || cfg!(test) {
+    pub(super) fn sweep(self_check: bool, structural_only: bool) -> Self {
+        if self_check || structural_only || cfg!(test) {
             Self::Structural
         } else {
             Self::Official
@@ -424,8 +424,14 @@ impl GradingMode<'_> {
 
 /// Fail-fast preflight verifying that official `Luna` (`codex-cli`) is installed and authenticated
 /// before launching workers or executing scenario-tree rooms.
-pub(super) fn preflight_verify_official_sweep_judge(self_check: bool) -> Result<()> {
-    if matches!(GradingMode::sweep(self_check), GradingMode::Official) {
+pub(super) fn preflight_verify_official_sweep_judge(
+    self_check: bool,
+    structural_only: bool,
+) -> Result<()> {
+    if matches!(
+        GradingMode::sweep(self_check, structural_only),
+        GradingMode::Official
+    ) {
         CodexExecChatTransport::from_luna_env(Some(DEFAULT_CODEX_LUNA_MODEL))
             .preflight_verify_ready()?;
     }

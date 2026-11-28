@@ -139,6 +139,17 @@ impl LiveSqlSessionDriver {
                     seen.insert(sql.trim().to_owned(), signature) == Some(signature)
                 };
                 let repeated = read_purpose != ReadPurpose::Verification && was_seen_unchanged;
+                if limit_hit_obs.is_none() && read_purpose != ReadPurpose::Verification {
+                    let (sat_ep, sat_cnt) = self
+                        .task
+                        .nonverify_reads_at_version
+                        .get_or_insert((version, 0));
+                    if *sat_ep != version {
+                        *sat_ep = version;
+                        *sat_cnt = 0;
+                    }
+                    *sat_cnt = sat_cnt.saturating_add(1);
+                }
                 let exec_limit_msg = limit_hit_obs.as_ref().map(|hit| hit.describe(rows.len()));
                 self.task.last_execution_limit_hit = limit_hit_obs.clone();
                 self.task.db_reads_executed += 1;

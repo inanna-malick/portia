@@ -73,6 +73,7 @@ pub struct EpistemicPhaseState {
     pub has_committed_write: bool,
     pub ask_answered_in_task: bool,
     pub unchanged_repeat_read_exhausted: bool,
+    pub epoch_relations_saturated: bool,
     pub prior_read: PriorReadState,
 }
 
@@ -227,7 +228,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
         if !self.probe_available() || self.rejected_epoch_writes.is_empty() {
             return false;
         }
-        if self.phase.unchanged_repeat_read_exhausted {
+        if self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated {
             return true;
         }
         self.rejected_epoch_writes.iter().any(|sql| {
@@ -240,15 +241,16 @@ impl EpistemicSqlGrammarCartridge<'_> {
         })
     }
 
-    /// `Mode::Read` requires at least one probed relation and seals once an identical
-    /// non-verification `SELECT` was just re-observed unchanged at the current `db_version`
-    /// with zero unread probed relations — provided at least one sibling mode is legal.
+    /// `Mode::Read` requires at least one probed relation and seals once either an identical
+    /// non-verification `SELECT` was re-observed unchanged or `>= 2` complete non-verification
+    /// reads have saturated the probed relations (`epoch_relations_saturated`) at the current
+    /// `db_version` with zero unread probed relations — provided at least one sibling mode is legal.
     #[must_use]
     pub fn read_legal(&self) -> bool {
         if self.probed_schemas().is_empty() {
             return false;
         }
-        if self.phase.unchanged_repeat_read_exhausted
+        if (self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated)
             && self.unread_probed_tables_after_epoch_reads().is_empty()
             && (self.probe_available()
                 || self.write_legal()

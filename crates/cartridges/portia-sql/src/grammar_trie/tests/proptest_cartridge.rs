@@ -98,6 +98,7 @@ proptest! {
         has_committed_write in any::<bool>(),
         ask_answered in any::<bool>(),
         unchanged_repeat_read_exhausted in any::<bool>(),
+        epoch_relations_saturated in any::<bool>(),
         prior_read in prop::sample::select(vec![
             portia_core::PriorReadState::Unread,
             portia_core::PriorReadState::Read(portia_core::ResultRowPresence::Empty),
@@ -149,6 +150,7 @@ proptest! {
                 has_committed_write,
                 ask_answered_in_task: ask_answered,
                 unchanged_repeat_read_exhausted,
+                epoch_relations_saturated,
                 prior_read,
             },
             mutability: if read_only {
@@ -201,7 +203,7 @@ proptest! {
                 && !unverified_committed_write
                 && (pending_write != PendingWriteObligation::UnresolvedRollback
                     || task_phase == DiscoveryPhase::DataObserved);
-            let exp_read = !(unchanged_repeat_read_exhausted
+            let exp_read = !((unchanged_repeat_read_exhausted || epoch_relations_saturated)
                 && (probe_available || exp_write || exp_res || abstain_ok || ask_ok));
             prop_assert_eq!(modes.contains(&Mode::Read), exp_read);
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);

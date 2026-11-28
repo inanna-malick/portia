@@ -65,7 +65,7 @@ pub fn compile_epistemic_span_grammar(
             }
             if mode == Mode::Read && !cart.read_legal() {
                 bail!(
-                    "Mode::Read is sealed: identical SELECT was already re-observed unchanged with zero unread probed tables at the current db_version"
+                    "Mode::Read is sealed: probed relations are already saturated with zero unread probed tables at the current db_version"
                 );
             }
             if mode == Mode::Write && !cart.write_legal() {
@@ -96,7 +96,13 @@ pub fn compile_epistemic_span_grammar(
                 }
             };
             let (epoch_reads, required_unread) = if mode == Mode::Read {
-                let unread = if cart.phase.unchanged_repeat_read_exhausted {
+                let has_scoped_epoch_read = cart.executed_epoch_reads.iter().any(|sql| {
+                    !crate::grammar_trie::lark::is_unscoped_wildcard_read(sql, cart.dialect)
+                });
+                let unread = if cart.phase.unchanged_repeat_read_exhausted
+                    || cart.phase.epoch_relations_saturated
+                    || has_scoped_epoch_read
+                {
                     let set = cart.unread_probed_tables_after_epoch_reads();
                     (!set.is_empty()).then_some(set)
                 } else {

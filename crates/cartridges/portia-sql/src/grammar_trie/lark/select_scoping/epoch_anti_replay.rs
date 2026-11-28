@@ -82,6 +82,13 @@ pub(in crate::grammar_trie::lark) struct QualifiedColumnRules {
     pub has_qual_any: bool,
 }
 
+pub(in crate::grammar_trie) fn is_unscoped_wildcard_read(
+    sql: &str,
+    dialect: SqlDialectKind,
+) -> bool {
+    extract_unscoped_wildcard_read_table(sql, dialect).is_some()
+}
+
 fn extract_unscoped_wildcard_read_table(sql: &str, dialect: SqlDialectKind) -> Option<TableName> {
     use sqlparser::ast::{GroupByExpr, SelectItem, SetExpr, Statement, TableFactor};
     use sqlparser::parser::Parser as SqlParser;

@@ -213,7 +213,10 @@ pub fn run_procedural_nursery_tree_sweep(
     config: &ProceduralTreeRunConfig,
 ) -> Result<ProceduralTreeSweepReport> {
     let started = Instant::now();
-    super::rubric::preflight_verify_official_sweep_judge(config.self_check)?;
+    super::rubric::preflight_verify_official_sweep_judge(
+        config.self_check,
+        config.structural_only,
+    )?;
     let scheduled_trees = build_scheduled_trees(config)?;
     let max_depth = scheduled_trees
         .iter()

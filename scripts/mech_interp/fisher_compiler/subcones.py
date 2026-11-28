@@ -378,10 +378,11 @@ def solve_fisher_reverse_bias_slot_pair(
     with _pkg.torch.no_grad():
         if centroid_ray_up:
             if X_pos_bal.shape[0] > 0:
-                c_pos = _pkg.F.normalize(X_pos_bal.float().mean(dim=0), dim=0)
-                up_vals = X_pos_bal.float() @ c_pos
-                up_mean = float(up_vals.mean().item())
-                wu = c_pos * (u_pos / max(0.10, abs(up_mean))) * (1.0 if up_mean >= 0.0 else -1.0)
+                g_pair_u = G_pair.to(device=s_dev, dtype=_pkg.torch.float64) if (G_pair is not None and pair_weight > 0.0) else None
+                wu = _pkg.solve_positive_neutral_carrier(
+                    Xp if Xp.shape[0] == X_pos_bal.shape[0] else X_pos_bal.to(device=s_dev),
+                    nonempty_negs, Xb, u_pos=float(u_pos), G_pair_dev=g_pair_u, pair_weight=float(pair_weight),
+                )
             else:
                 wu = _pkg.torch.zeros(d, dtype=_pkg.torch.float32)
         else:
@@ -613,3 +614,83 @@ def _solve_two_factor_span_diode(
         sol = _pkg.torch.linalg.solve(ata, A.T @ y)
         alphas = [float(v.clamp(0.03, 1.50).item()) for v in sol]
     return [(wg_c, wu_c * al_c) for (wg_c, wu_c), al_c in zip(raw_pairs, alphas)]
+
+
+@torch.no_grad()
+def solve_positive_neutral_carrier(
+    X_pos_bal: torch.Tensor,
+    nonempty_negs: Sequence[torch.Tensor],
+    Xb: Optional[torch.Tensor],
+    *,
+    u_pos: float = 1.0,
+    G_pair_dev: Optional[torch.Tensor] = None,
+    pair_weight: float = 0.0,
+) -> torch.Tensor:
+    """Solve a strictly-positive neutral `w_up` carrier eliminating `(-SiLU_trough) * (-w_up) > 0`
+    competitor leaks while clamping prefill background `|Xb @ w_up| <= 0.04`."""
+    d = int(X_pos_bal.shape[1])
+    if X_pos_bal.shape[0] == 0:
+        return _pkg.torch.zeros(d, dtype=_pkg.torch.float32)
+    c_pos = _pkg.F.normalize(X_pos_bal.float().cpu().mean(dim=0), dim=0)
+    up_fb = float((X_pos_bal.float().cpu() @ c_pos).mean().item())
+    wu_fb = c_pos * (float(u_pos) / max(0.10, abs(up_fb))) * (1.0 if up_fb >= 0.0 else -1.0)
+    has_bg = Xb is not None and Xb.shape[0] > 0
+    if (not nonempty_negs and not has_bg) or d < 8:
+        return wu_fb
+
+    s_dev = X_pos_bal.device
+    Xp_d = X_pos_bal.to(device=s_dev, dtype=_pkg.torch.float64)
+    np_r = max(1, int(Xp_d.shape[0]))
+    Xp_c = Xp_d - Xp_d.mean(dim=0, keepdim=True)
+    neg_sub = [
+        (Xn[:: max(1, int(Xn.shape[0]) // 16384)] if int(Xn.shape[0]) > 16384 else Xn).to(s_dev, _pkg.torch.float32)
+        for Xn in nonempty_negs if Xn is not None and int(Xn.shape[0]) > 0
+    ]
+    Xb_sub = (
+        (Xb[:: max(1, int(Xb.shape[0]) // 16384)] if int(Xb.shape[0]) > 16384 else Xb).to(s_dev, _pkg.torch.float32)
+        if has_bg and Xb is not None else None
+    )
+    scale_reg = max(1.0, float((Xp_d.pow(2).sum() / float(np_r)).item()) / float(max(1, d)))
+    G_st = (48.0 * scale_reg) * _pkg.torch.eye(d, device=s_dev, dtype=_pkg.torch.float64)
+    if np_r > 1:
+        G_st = G_st + (28.0 / float(np_r)) * (Xp_c.T @ Xp_c)
+    if G_pair_dev is not None and pair_weight > 0.0:
+        G_st = G_st + (0.25 * float(pair_weight)) * G_pair_dev
+    wp_s = 180.0 / float(np_r)
+    G_pos, rhs_pos = wp_s * (Xp_d.T @ Xp_d), (wp_s * float(u_pos)) * Xp_d.sum(dim=0)
+    w_bg = (
+        _pkg.torch.full((int(Xb_sub.shape[0]),), 220.0 / float(max(1, int(Xb_sub.shape[0]))), device=s_dev, dtype=_pkg.torch.float32)
+        if Xb_sub is not None else None
+    )
+    w_bg_cap = _pkg.torch.clamp(w_bg * 48.0, min=28.0) if w_bg is not None else None
+    w_negs = [_pkg.torch.zeros((int(Xn.shape[0]),), device=s_dev, dtype=_pkg.torch.float32) for Xn in neg_sub]
+    neg_step = [max(0.15, (150.0 / float(max(1, len(neg_sub)))) / float(max(1, int(Xn.shape[0])))) for Xn in neg_sub]
+    neg_caps = [max(28.0, b_s * 64.0) for b_s in neg_step]
+
+    wu_d = _pkg.torch.zeros(d, device=s_dev, dtype=_pkg.torch.float64)
+    for step_u in range(6):
+        Gu, ru = G_st + G_pos, rhs_pos.clone()
+        if Xb_sub is not None and w_bg is not None:
+            Gu = Gu + ((Xb_sub.T * w_bg.unsqueeze(0)) @ Xb_sub).double()
+        for Xn, wn in zip(neg_sub, w_negs):
+            if float(wn.max().item()) > 0.0:
+                Gu = Gu + ((Xn.T * wn.unsqueeze(0)) @ Xn).double()
+                ru = ru + (Xn.T @ (wn * (0.22 * float(u_pos)))).double()
+        wu_d = _pkg.torch.linalg.solve(Gu, ru)
+        if step_u < 5:
+            wu_f = wu_d.float()
+            if Xb_sub is not None and w_bg is not None and w_bg_cap is not None:
+                bad_b = (Xb_sub @ wu_f).abs() > 0.018
+                if bool(bad_b.any().item()):
+                    w_bg = _pkg.torch.where(bad_b, _pkg.torch.minimum(w_bg * 3.4, w_bg_cap), w_bg)
+            for bi, Xn in enumerate(neg_sub):
+                bad_n = (Xn @ wu_f) < 0.02
+                if bool(bad_n.any().item()):
+                    w_negs[bi] = _pkg.torch.where(bad_n, _pkg.torch.clamp(w_negs[bi] * 3.8 + neg_step[bi], max=neg_caps[bi]), w_negs[bi])
+
+    wu_cpu = wu_d.detach().cpu().float()
+    pos_mean = float((X_pos_bal.float().cpu() @ wu_cpu).mean().item())
+    if not _pkg.np.isfinite(pos_mean) or pos_mean <= 0.12 * float(u_pos):
+        return wu_fb
+    gain = float(u_pos) / pos_mean
+    return (wu_cpu * gain) if (0.25 <= gain <= 2.8) else wu_fb

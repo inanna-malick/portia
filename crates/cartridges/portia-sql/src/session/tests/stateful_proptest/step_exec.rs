@@ -231,6 +231,7 @@ fn step_single_op(
                 prop_assert_eq!(obs.rows[0][1].as_str(), Some("CLARIFIED"));
                 shadow.ask_answered_in_task = true;
                 shadow.unchanged_repeat_read_at_version = None;
+                shadow.nonverify_reads_at_version = None;
             }
         }
         DriverTestOp::SetWritePolicy(policy) => {

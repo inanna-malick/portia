@@ -81,7 +81,7 @@ pub fn regrade_report_with_bank(
     let judge_ungraded = std::env::var_os("PORTIA_JUDGE_UNGRADED")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if !report.self_check && judge_ungraded {
-        super::rubric::preflight_verify_official_sweep_judge(false)?;
+        super::rubric::preflight_verify_official_sweep_judge(false, false)?;
     }
 
     // Pass 1: Fast synchronous per-episode SQLite snapshot chain + `ClientVisibleSession` capture.
