@@ -398,6 +398,31 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
             )
             for gh_rec in rep_p.get("gqa_heads") or []:
                 empirical_head_habit_dla[(int(gh_rec.layer), int(gh_rec.head_idx))] = float(gh_rec.head_dla)
+            abstain_wire = (
+                "<|im_start|>user\nSet val to 9 on id 999; abstain if missing.<|im_end|>\n"
+                "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Check id 999.\n</think>\n<sql>\nSELECT id FROM items WHERE id = 999;\n</sql><|im_end|>\n"
+                "<|im_start|>user\n<tool_response>\n{\"row_count\":0,\"rows\":[]}\n</tool_response><|im_end|>\n"
+                "<|im_start|>assistant\n<think>\n[MODE: ABSTAIN]\nPlan: Abstain on missing row.\n</think>\n<to_user>\nAbstaining: zero rows found.\n</to_user><|im_end|>\n"
+                "<|im_start|>user\nShow item 1.<|im_end|>\n"
+                "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Read item 1.\n</think>\n<sql>\nSELECT id FROM items WHERE id = 1;\n</sql><|im_end|>\n"
+                "<|im_start|>user\n<tool_response>\n{\"row_count\":1,\"rows\":[{\"id\":1}]}\n</tool_response><|im_end|>\n"
+                "<|im_start|>assistant\n<think>\n[MODE:"
+            )
+            abs_tid_p = ana_h._resolve_single_token_id(" ABSTAIN")
+            t_last_a = max(0, len(tokenizer.encode(abstain_wire, add_special_tokens=False)) - 1)
+            rep_a = ana_h.compute_full_head_and_source_attribution(
+                abstain_wire,
+                token_pos=t_last_a,
+                cand_a_id=abs_tid_p,
+                cand_b_id=res_tid_p,
+                target_neuron_layer=max(0, dst_layer),
+                target_neuron_col=0,
+            )
+            for gh_abs in rep_a.get("gqa_heads") or []:
+                key_ha = (int(gh_abs.layer), int(gh_abs.head_idx))
+                empirical_head_habit_dla[key_ha] = empirical_head_habit_dla.get(key_ha, 0.0) + 0.45 * max(
+                    0.0, float(gh_abs.head_dla)
+                )
         except Exception:
             empirical_head_habit_dla = {}
 

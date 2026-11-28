@@ -428,10 +428,12 @@ fn shared_pk_join_using_and_consistent_case_keywords_prevent_bpe_alias_hijacks()
             "SELECT org_entity_key, licensed_seat_cap, counted_quantity FROM organizations JOIN org_memberships ON organizations.org_entity_key = org_memberships.org_entity_key;".into(),
             // Non-USING homonym `auditor_remark` remains ambiguous unless table-qualified even under `USING (org_entity_key)`:
             "SELECT org_entity_key, auditor_remark FROM organizations JOIN org_memberships USING (org_entity_key);".into(),
-            // SpongeBob table-alias BPE collisions (`" o"` -> `oRDER`, `" INTE"` -> `INTErsect`):
+            // SpongeBob table-alias BPE collisions (`" o"` -> `oRDER`, `" INTE"` -> `INTErsect`, `" c"` -> `cuRrEnt_Date` / `cAse`):
             "SELECT org_entity_key, licensed_seat_cap, COUNT(*) AS count FROM organizations oRDER BY licensed_seat_cap LIMIT 100;".into(),
             "SELECT org_entity_key FROM organizations INTErsect SELECT org_entity_key FROM org_memberships;".into(),
             "SELECT org_entity_key FROM organizations wHERE licensed_seat_cap > 0;".into(),
+            "SELECT organizations.org_entity_key, COUNT(cuRrEnt_Date) FROM organizations LEFT JOIN org_memberships ON organizations.org_entity_key = org_memberships.org_entity_key GROUP BY organizations.org_entity_key;".into(),
+            "SELECT cAse WHEN licensed_seat_cap > 0 THEN 1 ELSE 0 END FROM organizations;".into(),
         ],
     );
 }

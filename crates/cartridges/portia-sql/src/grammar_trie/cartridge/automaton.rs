@@ -217,19 +217,30 @@ impl EpistemicSqlGrammarCartridge<'_> {
         })
     }
 
-    /// True iff `Mode::Write` is sealed because catalog discovery is still incomplete
-    /// (`probe_available()`) and the active epoch recorded a rolled-back `INSERT`/`DELETE`
-    /// on a table with an unprobed outgoing/incoming FK neighbor (or any rolled-back write after
-    /// `unchanged_repeat_read_exhausted`) with no new table probed since the rollback. Preserves
-    /// single-read `UPDATE` `CHECK` self-repair (`R8c`) and non-FK rollback handling even when
-    /// unrelated distractor tables remain unprobed.
+    /// True iff `Mode::Write` is sealed in the active epoch because either:
+    /// 1. Probed relations are already read-saturated (`unchanged_repeat_read_exhausted` or
+    ///    `epoch_relations_saturated` with zero unread probed tables) and at least one `Mode::Write`
+    ///    already failed or affected zero rows at the current `db_version`,
+    /// 2. Two or more distinct `Mode::Write` attempts have already failed or affected zero rows in
+    ///    the current `(db_version, probed_tables)` epoch (preserving single-retry `R8c` `UPDATE`
+    ///    `CHECK` self-repair when reads are not saturated), or
+    /// 3. Catalog discovery is still incomplete (`probe_available()`) and a rolled-back
+    ///    `INSERT`/`DELETE` targeted a table with an unprobed outgoing/incoming FK neighbor.
     #[must_use]
     pub fn has_unprobed_rollback_seal(&self) -> bool {
-        if !self.probe_available() || self.rejected_epoch_writes.is_empty() {
+        if self.rejected_epoch_writes.is_empty() {
             return false;
         }
-        if self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated {
+        if self.rejected_epoch_writes.len() >= 2 {
             return true;
+        }
+        if (self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated)
+            && (self.probe_available() || self.unread_probed_tables_after_epoch_reads().is_empty())
+        {
+            return true;
+        }
+        if !self.probe_available() {
+            return false;
         }
         self.rejected_epoch_writes.iter().any(|sql| {
             matches!(

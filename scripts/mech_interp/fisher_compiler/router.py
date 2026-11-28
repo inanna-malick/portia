@@ -243,6 +243,46 @@ class _SolveRouter:
         wire_specs_by_rule: Dict[str, Dict[str, Any]] = {
             w["rule_id"]: w for w in (self.ribbon_plan.get("wires") or [])
         }
+        orth_rank = max(0, int(self.router_plan.get("prior_turn_carryover_orth_rank", 0)))
+        V_carry = _pkg.torch.zeros((0, self.d), dtype=_pkg.torch.float32)
+        post_mut_delta: Optional[torch.Tensor] = None
+        if orth_rank > 0 and self.d >= 128:
+            first_ep_by_traj: Dict[int, int] = {}
+            for idx_e, (t_id, e_id) in enumerate(zip(self.traj_ids, self.ep_ids)):
+                if self.fit_trajs is not None and t_id not in self.fit_trajs:
+                    continue
+                if t_id not in first_ep_by_traj or e_id < first_ep_by_traj[t_id]:
+                    first_ep_by_traj[t_id] = e_id
+            carry_deltas: List[torch.Tensor] = []
+            mut_shifts: List[torch.Tensor] = []
+            for w_id, stages_w in self.traj_means_eff_fit.items():
+                if "R10_result_after_verify" in stages_w and "R4_result_readonly_answer" in stages_w:
+                    d_m = stages_w["R10_result_after_verify"].float() - stages_w["R4_result_readonly_answer"].float()
+                    carry_deltas.append(d_m)
+                    mut_shifts.append(d_m)
+                if "R5_abstain_zero_rows" in stages_w and "R4_result_readonly_answer" in stages_w:
+                    carry_deltas.append(stages_w["R5_abstain_zero_rows"].float() - stages_w["R4_result_readonly_answer"].float())
+            for ob_c in self.meta["obligations"]:
+                if ob_c.get("bank_name") != "OrientTrunk":
+                    continue
+                pos_c = [
+                    i for i in ob_c["positive_prompt_indices"]
+                    if (self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs) and self.traj_ids[i] in first_ep_by_traj
+                ]
+                cold_c = [i for i in pos_c if self.ep_ids[i] == first_ep_by_traj[self.traj_ids[i]]]
+                warm_c = [i for i in pos_c if self.ep_ids[i] > first_ep_by_traj[self.traj_ids[i]]]
+                if cold_c and warm_c:
+                    mu_cold_c = self.X_all_eff[cold_c].float().mean(dim=0)
+                    for wi in warm_c[:: max(1, len(warm_c) // 16)][:16]:
+                        carry_deltas.append(self.X_all_eff[wi].float() - mu_cold_c)
+            if len(carry_deltas) >= 4:
+                D_carry = _pkg.torch.stack(carry_deltas, dim=0).double()
+                _, S_c, Vh_c = _pkg.torch.linalg.svd(D_carry, full_matrices=False)
+                keep_c = min(orth_rank, int((S_c > 1e-4 * float(S_c[0].item())).sum().item()))
+                if keep_c > 0:
+                    V_carry = Vh_c[:keep_c].float()
+            if mut_shifts:
+                post_mut_delta = _pkg.torch.stack(mut_shifts, dim=0).mean(dim=0)
 
         def _build_rule_subcones_and_arc(
             rid_key: str, direct_src: torch.Tensor
@@ -314,6 +354,11 @@ class _SolveRouter:
                     direct_src = _pkg.torch.cat([eye_r, raw_sub], dim=0)
                 else:
                     direct_src = eff_r if eff_r.shape[0] > 0 else base_bal
+            if rid == "R0_chitchat_ask" and post_mut_delta is not None and direct_src.shape[0] > 0:
+                r0_anchors = direct_src[:: max(1, direct_src.shape[0] // 16)][:16].float()
+                r0_norms = r0_anchors.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                r0_warm_mut = _pkg.F.normalize(r0_anchors + 0.50 * post_mut_delta.unsqueeze(0), dim=-1) * r0_norms
+                direct_src = _pkg.torch.cat([direct_src, r0_warm_mut.to(dtype=direct_src.dtype)], dim=0)
             subs, rib_arc, comb = _build_rule_subcones_and_arc(rid, direct_src)
             if rid in self.coupled_eyelid_rules and rid in self.eff_fit and self.eff_fit[rid].shape[0] > 0:
                 comb = _pkg.torch.cat([comb, self.eff_fit[rid][:: max(1, self.eff_fit[rid].shape[0] // 24)][:24]], dim=0)
@@ -493,6 +538,28 @@ class _SolveRouter:
                     dot_eye = float(_pkg.torch.dot(wg, eye_dir).item())
                     if dot_eye < 0.0:
                         wg = wg - dot_eye * eye_dir
+                if V_carry.shape[0] > 0 and rid in (
+                    "R0_chitchat_ask",
+                    "R3b_read_on_followup_prompt",
+                    "R4_result_readonly_answer",
+                    "R6_ask_ambiguous_candidates",
+                ):
+                    mu_sub_u = _pkg.F.normalize(Xp_sub.float().mean(dim=0), dim=0)
+                    V_perp = V_carry - (V_carry @ mu_sub_u).unsqueeze(1) * mu_sub_u.unsqueeze(0)
+                    Q_perp, _ = _pkg.torch.linalg.qr(V_perp.T)
+                    wg_orth = wg - Q_perp @ (Q_perp.T @ wg)
+                    if float(wg_orth.norm().item()) > 0.35 * float(wg.norm().item()):
+                        pos_before = float((Xp_sub.float() @ wg).mean().item())
+                        pos_after = float((Xp_sub.float() @ wg_orth).mean().item())
+                        if pos_before > 0.5 and pos_after > 0.5:
+                            wg_cand = wg_orth * (pos_before / pos_after)
+                            neg_ok = True
+                            if neg_blocks:
+                                Xn_chk = _pkg.torch.cat([b for b in neg_blocks if b.shape[0] > 0], dim=0).float()
+                                if Xn_chk.shape[0] > 0 and float((Xn_chk @ wg_cand).max().item()) > max(-1.8, float((Xn_chk @ wg).max().item()) + 1.2):
+                                    neg_ok = False
+                            if neg_ok:
+                                wg = wg_cand
                 cur_s = self.orient_slot_cursor
                 self.orient_slot_cursor += 2
                 raw_slots_by_rule[rid].append((cur_s, wg, wu, net_wd))

@@ -61,11 +61,15 @@ impl LiveSqlSessionDriver {
         let bound_write = match bind_sql_for_dialect(sql, dialect, Some(&schemas)) {
             Ok(BoundSqlStatement::Write(w)) => w,
             Ok(BoundSqlStatement::Read(_) | BoundSqlStatement::Probe(_)) => {
+                self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
+                self.task.record_rejected_write(self.db_version, sql);
                 let err =
                     SqlAstError::InvalidWriteSql("only INSERT/UPDATE/DELETE permitted".to_string());
                 return self.fail_obs(event_id, Mode::Write, err.to_string(), None);
             }
             Err(bind_err) => {
+                self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
+                self.task.record_rejected_write(self.db_version, sql);
                 let dom_err = EngineError::GrammarTrieValidationError {
                     sql: sql.to_string(),
                     detail: bind_err.to_string(),

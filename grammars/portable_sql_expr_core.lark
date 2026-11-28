@@ -55,7 +55,11 @@ subq_and_t3	: ( K_AND K_NOT? subq_cmp subq_and_t4 )?
 subq_and_t4	: ( K_AND K_NOT? subq_cmp ( K_AND K_NOT? subq_cmp )? )?
 subq_add	: ( "-" | "+" )? subq_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_atom )*
 subq_flat_cmp	: subq_flat_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_flat_atom )* ( cmp_op subq_flat_atom | IS_PRED )?
-subq_flat_expr	: K_NOT? subq_flat_cmp ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp )*
+subq_flat_expr	: K_NOT? subq_flat_cmp subq_flat_t1
+subq_flat_t1	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp subq_flat_t2 )?
+subq_flat_t2	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp subq_flat_t3 )?
+subq_flat_t3	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp subq_flat_t4 )?
+subq_flat_t4	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp )? )?
 subq_sc_func	: FUNC1_OPEN subq_sc_expr ")" | ROUND_OPEN subq_sc_expr ( "," subq_sc_expr )? ")" | NULLIF_OPEN subq_sc_expr "," subq_sc_expr ")" | SUBSTR_OPEN subq_sc_expr "," subq_sc_expr ( "," subq_sc_expr )? ")" | REPLACE_OPEN subq_sc_expr "," subq_sc_expr "," subq_sc_expr ")" | COALESCE_OPEN subq_sc_expr ( "," subq_sc_expr )+ ")"
 subq_sc_expr	: subq_sc_and ( K_OR subq_sc_and subq_sc_or_t2 )?
 subq_sc_or_t2	: ( K_OR subq_sc_and ( K_OR subq_sc_and )? )?
@@ -66,7 +70,11 @@ subq_sc_and_t3	: ( K_AND K_NOT? subq_sc_cmp subq_sc_and_t4 )?
 subq_sc_and_t4	: ( K_AND K_NOT? subq_sc_cmp ( K_AND K_NOT? subq_sc_cmp )? )?
 subq_sc_add	: ( "-" | "+" )? subq_sc_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_sc_atom )*
 subq_sc_flat_cmp : subq_sc_flat_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_sc_flat_atom )* ( cmp_op subq_sc_flat_atom | IS_PRED )?
-subq_sc_flat_expr : K_NOT? subq_sc_flat_cmp ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp )*
+subq_sc_flat_expr : K_NOT? subq_sc_flat_cmp subq_sc_flat_t1
+subq_sc_flat_t1	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp subq_sc_flat_t2 )?
+subq_sc_flat_t2	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp subq_sc_flat_t3 )?
+subq_sc_flat_t3	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp subq_sc_flat_t4 )?
+subq_sc_flat_t4	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp )? )?
 
 insert_func_call : INSERT_FUNC_OPEN insert_any_val ( "," insert_any_val )* ")"
 insert_num_atom	: non_str_literal | insert_func_call | "(" insert_num_val ")" | CAST_OPEN insert_any_val K_AS type_name ")"
@@ -100,48 +108,48 @@ INSERT_FUNC_OPEN	: /(?-u:(?:round|ROUND|coalesce|COALESCE|nullif|NULLIF|abs|ABS|
 CAST_OPEN		: /(?-u:(?:cast|CAST))\(/
 EXISTS_OPEN		: /(?-u:(?:exists|EXISTS))(?: |\n)?\(/
 
-K_ALL			: /(?i:ALL)[ \n]+/
-K_AND			: /[ \n]+(?i:AND)[ \n]+/
-K_AS			: /[ \n]+(?i:AS)[ \n]+/
-K_ASC			: /[ \n]+(?i:ASC)/
-BETWEEN_OP		: /[ \n]+(?i:(?:NOT[ \n]+)?BETWEEN)[ \n]+/
-K_BY			: /(?i:BY)[ \n]+/
-K_CASE			: /(?i:CASE)[ \n]+/
-K_CURRENT_DATE		: "CURRENT_DATE"i
-K_CURRENT_TIME		: "CURRENT_TIME"i
-K_CURRENT_TIMESTAMP	: "CURRENT_TIMESTAMP"i
-K_DELETE		: "DELETE"i
-K_DESC			: /[ \n]+(?i:DESC)/
-K_DISTINCT		: /(?i:DISTINCT)[ \n]+/
-K_ELSE			: /[ \n]+(?i:ELSE)[ \n]+/
-K_END			: /[ \n]+(?i:END)/
-K_ESCAPE		: /[ \n]+(?i:ESCAPE)[ \n]+/
-K_FALSE			: "FALSE"i
+K_ALL			: /(?-u:(?:all|ALL))[ \n]+/
+K_AND			: /[ \n]+(?-u:(?:and|AND))[ \n]+/
+K_AS			: /[ \n]+(?-u:(?:as|AS))[ \n]+/
+K_ASC			: /[ \n]+(?-u:(?:asc|ASC))/
+BETWEEN_OP		: /[ \n]+(?-u:(?:(?:not[ \n]+)?between|(?:NOT[ \n]+)?BETWEEN))[ \n]+/
+K_BY			: /(?-u:(?:by|BY))[ \n]+/
+K_CASE			: /(?-u:(?:case|CASE))[ \n]+/
+K_CURRENT_DATE		: /(?-u:(?:current_date|CURRENT_DATE))/
+K_CURRENT_TIME		: /(?-u:(?:current_time|CURRENT_TIME))/
+K_CURRENT_TIMESTAMP	: /(?-u:(?:current_timestamp|CURRENT_TIMESTAMP))/
+K_DELETE		: /(?-u:(?:delete|DELETE))/
+K_DESC			: /[ \n]+(?-u:(?:desc|DESC))/
+K_DISTINCT		: /(?-u:(?:distinct|DISTINCT))[ \n]+/
+K_ELSE			: /[ \n]+(?-u:(?:else|ELSE))[ \n]+/
+K_END			: /[ \n]+(?-u:(?:end|END))/
+K_ESCAPE		: /[ \n]+(?-u:(?:escape|ESCAPE))[ \n]+/
+K_FALSE			: /(?-u:(?:false|FALSE))/
 K_FROM			: /[ \n]+(?-u:(?:from|FROM))[ \n]+/
 K_GROUP			: /[ \n]+(?-u:(?:group|GROUP))[ \n]+/
 K_HAVING		: /[ \n]+(?-u:(?:having|HAVING))[ \n]+/
-IN_OP			: /[ \n]+(?i:(?:NOT[ \n]+)?IN)/
-K_INSERT		: "INSERT"i
-K_INTO			: /[ \n]+(?i:INTO)[ \n]+/
-IS_PRED			: /[ \n]+(?i:IS[ \t\r\n]+(?:NOT[ \t\r\n]+)?(?:NULL|TRUE|FALSE))/
+IN_OP			: /[ \n]+(?-u:(?:(?:not[ \n]+)?in|(?:NOT[ \n]+)?IN))/
+K_INSERT		: /(?-u:(?:insert|INSERT))/
+K_INTO			: /[ \n]+(?-u:(?:into|INTO))[ \n]+/
+IS_PRED			: /[ \n]+(?-u:(?:is[ \t\r\n]+(?:not[ \t\r\n]+)?(?:null|true|false)|IS[ \t\r\n]+(?:NOT[ \t\r\n]+)?(?:NULL|TRUE|FALSE)))/
 JOIN_OP			: /[ \n]+(?-u:(?:(?:(?:LEFT|RIGHT)(?:[ \n]+OUTER)?[ \n]+|INNER[ \n]+)?JOIN|(?:(?:left|right)(?:[ \n]+outer)?[ \n]+|inner[ \n]+)?join))[ \n]+/
-LIKE_OP			: /[ \n]+(?i:(?:NOT[ \n]+)?LIKE)[ \n]+/
+LIKE_OP			: /[ \n]+(?-u:(?:(?:not[ \n]+)?like|(?:NOT[ \n]+)?LIKE))[ \n]+/
 K_LIMIT			: /[ \n]+(?-u:(?:limit|LIMIT))[ \n]+/
-K_NOT			: /(?i:NOT)[ \n]+/
-K_NULL			: "NULL"i
+K_NOT			: /(?-u:(?:not|NOT))[ \n]+/
+K_NULL			: /(?-u:(?:null|NULL))/
 K_OFFSET		: /[ \n]+(?-u:(?:offset|OFFSET))[ \n]+/
 K_ON			: /[ \n]+(?-u:(?:on|ON))[ \n]+/
-K_OR			: /[ \n]+(?i:OR)[ \n]+/
+K_OR			: /[ \n]+(?-u:(?:or|OR))[ \n]+/
 K_ORDER			: /[ \n]+(?-u:(?:order|ORDER))[ \n]+/
 K_SELECT		: /(?-u:(?:select|SELECT))[ \n]+/
 K_SET			: /[ \n]+(?-u:(?:set|SET))[ \n]+/
-K_THEN			: /[ \n]+(?i:THEN)[ \n]+/
-K_TRUE			: "TRUE"i
+K_THEN			: /[ \n]+(?-u:(?:then|THEN))[ \n]+/
+K_TRUE			: /(?-u:(?:true|TRUE))/
 K_UPDATE		: /(?-u:(?:update|UPDATE))[ \n]+/
 K_USING			: /[ \n]+(?-u:(?:using|USING))/
-K_VALUES		: /[ \n]+(?i:VALUES)/
-WHEN_HEAD		: /(?i:WHEN)[ \n]+/
-K_WHEN			: /[ \n]+(?i:WHEN)[ \n]+/
+K_VALUES		: /[ \n]+(?-u:(?:values|VALUES))/
+WHEN_HEAD		: /(?-u:(?:when|WHEN))[ \n]+/
+K_WHEN			: /[ \n]+(?-u:(?:when|WHEN))[ \n]+/
 K_WHERE			: /[ \n]+(?-u:(?:where|WHERE))[ \n]+/
 
 COMPOUND_OP		: /[ \n]+(?-u:(?:UNION(?:[ \n]+ALL)?|union(?:[ \n]+all)?|INTERSECT|intersect|EXCEPT|except))[ \n]+/

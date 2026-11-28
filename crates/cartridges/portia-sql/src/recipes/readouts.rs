@@ -23,9 +23,17 @@ pub(super) fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
                 true,
                 3,
                 0.88,
-                2,
-                false,
-                &[Rule::R1ProbeCatalogInitial, Rule::R3bReadOnFollowupPrompt],
+                3,
+                true,
+                &[
+                    Rule::R1ProbeCatalogInitial,
+                    Rule::R3bReadOnFollowupPrompt,
+                    Rule::R2bProbeOnJoinFollowup,
+                    Rule::R8aWriteTargetRow,
+                    Rule::R4ResultReadonlyAnswer,
+                    Rule::R10ResultAfterVerify,
+                    Rule::R5AbstainZeroRows,
+                ],
             ),
             wire(
                 Rule::R2bProbeOnJoinFollowup,
@@ -202,7 +210,8 @@ pub enum EyelidDisposition {
 
 pub const fn eyelid_disposition(rule: EpistemicRuleTag) -> EyelidDisposition {
     match rule {
-        Rule::R3cReadRepairAfterSqlError
+        Rule::R0ChitchatAsk
+        | Rule::R3cReadRepairAfterSqlError
         | Rule::R4ResultReadonlyAnswer
         | Rule::R5AbstainZeroRows
         | Rule::R6AskAmbiguousCandidates
@@ -213,8 +222,7 @@ pub const fn eyelid_disposition(rule: EpistemicRuleTag) -> EyelidDisposition {
         | Rule::R8bWriteAfterOperatorRevise
         | Rule::R8cWriteRepairAfterSqlError
         | Rule::R10ResultAfterVerify => EyelidDisposition::CloseHabitHeads,
-        Rule::R0ChitchatAsk
-        | Rule::R1ProbeCatalogInitial
+        Rule::R1ProbeCatalogInitial
         | Rule::R2aProbeAfterCatalog
         | Rule::R2bProbeOnJoinFollowup
         | Rule::R2cProbeSecondTableColdJoin
@@ -237,7 +245,7 @@ pub(super) fn shared_gqa_habit_unblend_plan(scale_tier: ModelScaleTier) -> GqaHa
             .push(rule);
     }
     let max_habit_heads = match scale_tier {
-        ModelScaleTier::Sub1B | ModelScaleTier::Mid2B => 2,
+        ModelScaleTier::Sub1B | ModelScaleTier::Mid2B => 3,
         ModelScaleTier::Mid4B | ModelScaleTier::Large9BPlus => 3,
     };
     GqaHabitGateUnblendPlan {
@@ -258,6 +266,13 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
         (Rule::R2bProbeOnJoinFollowup, Rule::R4ResultReadonlyAnswer),
         (Rule::R2bProbeOnJoinFollowup, Rule::R5AbstainZeroRows),
         (Rule::R0ChitchatAsk, Rule::R1ProbeCatalogInitial),
+        (Rule::R0ChitchatAsk, Rule::R3bReadOnFollowupPrompt),
+        (Rule::R0ChitchatAsk, Rule::R2bProbeOnJoinFollowup),
+        (Rule::R0ChitchatAsk, Rule::R8aWriteTargetRow),
+        (Rule::R0ChitchatAsk, Rule::R4ResultReadonlyAnswer),
+        (Rule::R0ChitchatAsk, Rule::R10ResultAfterVerify),
+        (Rule::R3bReadOnFollowupPrompt, Rule::R5AbstainZeroRows),
+        (Rule::R3bReadOnFollowupPrompt, Rule::R7aAbstainFkRestrict),
         (Rule::R7cAbstainReadOnlySession, Rule::R1ProbeCatalogInitial),
         (Rule::R7cAbstainReadOnlySession, Rule::R3bReadOnFollowupPrompt),
         (Rule::R7cAbstainReadOnlySession, Rule::R8aWriteTargetRow),
@@ -342,7 +357,7 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
     let mode_prior_betas = BTreeMap::from([
         (Mode::Read, 0.90),
         (Mode::Probe, 1.00),
-        (Mode::Ask, 1.18),
+        (Mode::Ask, 1.24),
         (Mode::Write, 1.08),
         (Mode::Result, 1.48),
         (Mode::Abstain, 1.52),
@@ -352,6 +367,8 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
         mode_readout_mixes,
         mode_prior_betas,
         sharp_boundary_rules: vec![
+            Rule::R0ChitchatAsk,
+            Rule::R3bReadOnFollowupPrompt,
             Rule::R8aWriteTargetRow,
             Rule::R1ProbeCatalogInitial,
             Rule::R2bProbeOnJoinFollowup,
@@ -370,6 +387,7 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
         anti_echo_nullspace: true,
         centroid_ray_up: true,
         base_orient_beta: 3.25,
+        prior_turn_carryover_orth_rank: 2,
     }
 }
 

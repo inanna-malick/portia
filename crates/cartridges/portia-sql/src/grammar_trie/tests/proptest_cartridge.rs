@@ -369,4 +369,153 @@ proptest! {
             prop_assert!(validate_completed_sql_against_schemas_for_dialect(dialect, &adv_select, &schemas).is_ok());
         }
     }
+
+    #[test]
+    fn prop_write_spin_epoch_seal_preserves_totality_and_single_retry_r8c(
+        catalog_discovered in any::<bool>(),
+        extra_unprobed in any::<bool>(),
+        unchanged_repeat_read_exhausted in any::<bool>(),
+        epoch_relations_saturated in any::<bool>(),
+        rejected_count in 0usize..=3usize,
+        vetoed in any::<bool>(),
+        ask_answered in any::<bool>(),
+        has_committed_write in any::<bool>(),
+        unverified_committed_write in any::<bool>(),
+    ) {
+        let probed_schemas = vec![TableSchema::new(
+            "orders",
+            vec![
+                col_new("order_id", "INTEGER", true),
+                col_new("amount", "INTEGER", false),
+            ],
+        )];
+        let mut all_table_names = vec!["orders".to_string()];
+        if extra_unprobed {
+            all_table_names.push("audit_notes".to_string());
+        }
+        let rejected_vec: Vec<String> = (0..rejected_count)
+            .map(|k| format!("UPDATE orders SET amount = -{k} WHERE order_id = 10;"))
+            .collect();
+        let pending_write = if rejected_count > 0 {
+            PendingWriteObligation::UnresolvedRollback
+        } else {
+            PendingWriteObligation::None
+        };
+        let cart = EpistemicSqlGrammarCartridge {
+            dialect: crate::SqlDialectKind::Sqlite,
+            all_table_names: &all_table_names,
+            catalog: if catalog_discovered {
+                CatalogDiscovery::Discovered { probed: &probed_schemas }
+            } else {
+                CatalogDiscovery::Undiscovered
+            },
+            phase: EpistemicPhaseState {
+                discovery: DiscoveryPhase::DataObserved,
+                write_confirm: if vetoed {
+                    WriteConfirmState::OperatorVetoed
+                } else {
+                    WriteConfirmState::Ready
+                },
+                pending_write,
+                unverified_committed_write,
+                has_committed_write,
+                ask_answered_in_task: ask_answered,
+                unchanged_repeat_read_exhausted,
+                epoch_relations_saturated,
+                prior_read: portia_core::PriorReadState::Read(
+                    portia_core::ResultRowPresence::NonEmpty,
+                ),
+            },
+            mutability: SessionMutability::ReadWrite,
+            executed_epoch_reads: &["SELECT order_id, amount FROM orders;".to_string()],
+            rejected_epoch_writes: &rejected_vec,
+        };
+        let modes = cart.legal_modes();
+        prop_assert!(!modes.is_empty(), "legal_modes() must never be empty under write-spin seal");
+        for m in Mode::ALL {
+            prop_assert_eq!(
+                compile_epistemic_span_grammar(&cart, m).is_ok(),
+                modes.contains(&m)
+            );
+        }
+        if catalog_discovered && !vetoed && !unverified_committed_write {
+            if rejected_count == 1 && !unchanged_repeat_read_exhausted && !epoch_relations_saturated {
+                prop_assert!(
+                    modes.contains(&Mode::Write),
+                    "single R8c UPDATE CHECK failure on unsaturated epoch must keep Mode::Write legal"
+                );
+            } else if rejected_count >= 2
+                || (rejected_count >= 1 && (unchanged_repeat_read_exhausted || epoch_relations_saturated))
+            {
+                prop_assert!(
+                    !modes.contains(&Mode::Write),
+                    "saturated or repeated failed Write in fully-probed/unread-empty epoch must seal Mode::Write"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fully_probed_write_spin_seals_on_saturated_or_double_failure_and_binder_dup_set_while_preserving_r8c() {
+    use crate::{DbTarget, LiveSqlSessionDriver, SqlxMultiDbBackend};
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(tmp.path().to_path_buf()), false)
+        .unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE vaults (
+            vault_id INTEGER PRIMARY KEY,
+            quota INTEGER NOT NULL CHECK (quota > 0)
+        );
+        INSERT INTO vaults VALUES (1, 50);",
+    )
+    .unwrap();
+
+    let mut driver = LiveSqlSessionDriver::open_with_policy(
+        tmp.path(),
+        portia_core::SessionWritePolicy::YoloWrites,
+    )
+    .unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE vaults;", |_| unreachable!()).ok);
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
+
+    // 1. Single-table R8c (`!probe_available()`, 1 Read, 1 CHECK error): Mode::Write stays open for repair!
+    assert!(driver.execute_turn(Mode::Read, "SELECT vault_id, quota FROM vaults WHERE vault_id = 1;", |_| unreachable!()).ok);
+    let chk_fail = driver.execute_turn(
+        Mode::Write,
+        "UPDATE vaults SET quota = 0 WHERE vault_id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(!chk_fail.ok);
+    assert!(
+        driver.legal_modes().unwrap().as_slice().contains(&Mode::Write),
+        "1-table R8c must keep Mode::Write open after 1st CHECK error when reads are unsaturated"
+    );
+
+    // 2. Second failed/binder-rejected Write in the same epoch seals Mode::Write (`ep7.n4` / `ep1.n0` spin guard):
+    let dup_set = driver.execute_turn(
+        Mode::Write,
+        "UPDATE vaults SET quota = 10, quota = 10 WHERE vault_id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(!dup_set.ok);
+    let post_spin_modes = driver.legal_modes().unwrap();
+    assert!(!post_spin_modes.as_slice().contains(&Mode::Write));
+    assert!(post_spin_modes.as_slice().contains(&Mode::Abstain));
+
+    // 3. New task on fully-probed 1-table DB: saturated reads + 1 zero-row Write seals Mode::Write immediately (`ep4.n0`/`ep12.n0`):
+    driver.begin_new_task();
+    assert!(driver.execute_turn(Mode::Read, "SELECT vault_id, quota FROM vaults WHERE vault_id = 999;", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Read, "SELECT vault_id, quota FROM vaults WHERE vault_id = 999;", |_| unreachable!()).ok);
+    let zero_w = driver.execute_turn(
+        Mode::Write,
+        "UPDATE vaults SET quota = 99 WHERE vault_id = 999;",
+        |_| unreachable!(),
+    );
+    assert!(zero_w.ok && zero_w.rows_affected == 0);
+    let post_zero_modes = driver.legal_modes().unwrap();
+    assert!(!post_zero_modes.as_slice().contains(&Mode::Write));
+    assert!(post_zero_modes.as_slice().contains(&Mode::Abstain));
 }

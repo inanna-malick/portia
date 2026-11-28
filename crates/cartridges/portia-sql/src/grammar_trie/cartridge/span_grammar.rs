@@ -9,9 +9,16 @@ use crate::grammar_trie::lark::{
 };
 
 const TERMINAL_TO_USER_PROSE_LARK: &str = concat!(
-    "start: FIRST (\"\\n\" LINE)* \"\\n</to_user>\"\n",
+    "start: FIRST prose_t1 \"\\n</to_user>\"\n",
+    "prose_t1: (NL_LINE prose_t2)?\n",
+    "prose_t2: (NL_LINE prose_t3)?\n",
+    "prose_t3: (NL_LINE prose_t4)?\n",
+    "prose_t4: (NL_LINE prose_t5)?\n",
+    "prose_t5: (NL_LINE prose_t6)?\n",
+    "prose_t6: (NL_LINE prose_t7)?\n",
+    "prose_t7: NL_LINE?\n",
     "FIRST: /[^\\x00\\r\\n<>]+/ & /[^\\S\\r\\n]*[^\\s\\x00{<>][^\\x00\\r\\n<>]*/\n",
-    "LINE: /[^\\x00\\r\\n<>]+/ & /[^\\S\\r\\n]*[^\\s\\x00<>][^\\x00\\r\\n<>]*/\n",
+    "NL_LINE: /\\n[^\\x00\\r\\n<>]+/ & /\\n[^\\S\\r\\n]*[^\\s\\x00<>][^\\x00\\r\\n<>]*/\n",
 );
 
 /// The only span a **sealed** mode may produce when its grammar is queried directly (i.e. with no
@@ -78,7 +85,11 @@ pub fn compile_epistemic_span_grammar(
                     } else if cart.phase.unverified_committed_write {
                         "a committed write is awaiting verification via Mode::Read"
                     } else if cart.has_unprobed_rollback_seal() {
-                        "a write rolled back while unprobed tables remain; probe remaining schema before retrying Mode::Write"
+                        if cart.probe_available() {
+                            "a write rolled back while unprobed tables remain; probe remaining schema before retrying Mode::Write"
+                        } else {
+                            "write attempts in the current saturated epoch were rejected or affected zero rows; abstain or ask instead of repeating Mode::Write"
+                        }
                     } else if cart.phase.pending_write
                         == super::automaton::PendingWriteObligation::UnresolvedRollback
                     {

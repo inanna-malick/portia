@@ -189,6 +189,8 @@ pub struct ModeWideRouterPlan {
     pub anti_echo_nullspace: bool,
     pub centroid_ray_up: bool,
     pub base_orient_beta: f64,
+    #[serde(default)]
+    pub prior_turn_carryover_orth_rank: usize,
 }
 
 /// Harvested obligation-backed `ModePlan` step-`0` starter coat-hook (e.g. `' Ins'` `9437` on `Probe`).
@@ -287,10 +289,10 @@ impl ScaleTierOverlay {
                 mode_beta_overrides: BTreeMap::from([
                     (Mode::Read, 0.90),
                     (Mode::Probe, 1.04),
-                    (Mode::Ask, 1.08),
-                    (Mode::Write, 1.12),
-                    (Mode::Result, 1.50),
-                    (Mode::Abstain, 1.50),
+                    (Mode::Ask, 1.16),
+                    (Mode::Write, 1.08),
+                    (Mode::Result, 1.64),
+                    (Mode::Abstain, 1.36),
                 ]),
                 step_zero_obligation_diodes: vec![StepZeroObligationDiodeSpec {
                     obligation_id: "plan_probe_post_catalog".to_string(),
@@ -308,9 +310,10 @@ impl ScaleTierOverlay {
                 mode_beta_overrides: BTreeMap::from([
                     (Mode::Read, 0.89),
                     (Mode::Probe, 1.03),
-                    (Mode::Write, 1.08),
-                    (Mode::Result, 1.52),
-                    (Mode::Abstain, 1.52),
+                    (Mode::Ask, 1.22),
+                    (Mode::Write, 1.06),
+                    (Mode::Result, 1.56),
+                    (Mode::Abstain, 1.44),
                 ]),
                 step_zero_obligation_diodes: vec![StepZeroObligationDiodeSpec {
                     obligation_id: "plan_probe_post_catalog".to_string(),

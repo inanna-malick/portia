@@ -44,6 +44,7 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
         assert!(p.payload_diodes.result_array_open_diode.is_some());
         assert!(p.orient_router.anti_echo_nullspace);
         assert!(p.orient_router.centroid_ray_up);
+        assert_eq!(p.orient_router.prior_turn_carryover_orth_rank, 2);
         assert_eq!(
             p.sentence_period_diode.promote_token_id,
             portia_core::TokenId::new(198)
@@ -53,6 +54,10 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
         assert_eq!(
             eyelid.rules_by_disposition.keys().copied().collect::<Vec<_>>(),
             vec![EyelidDisposition::CloseHabitHeads, EyelidDisposition::KeepOpen]
+        );
+        assert_eq!(
+            eyelid_disposition(Rule::R0ChitchatAsk),
+            EyelidDisposition::CloseHabitHeads
         );
         let dispositions: Vec<_> = eyelid
             .rules_by_disposition
@@ -74,6 +79,24 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
     assert!((p_08b.width_scale - 1.0).abs() < 1e-12);
     assert!((p_2b.width_scale - std::f64::consts::SQRT_2).abs() < 1e-12);
     assert!((p_9b.width_scale - 2.0).abs() < 1e-12);
+
+    // Sub1B / Mid2B reinforce Result over Abstain while keeping Sub1B Ask < Mid2B Ask < Mid4B Ask:
+    assert!(
+        p_08b.orient_router.mode_prior_betas[&Mode::Result]
+            > p_08b.orient_router.mode_prior_betas[&Mode::Abstain]
+    );
+    assert!(
+        p_08b.orient_router.mode_prior_betas[&Mode::Ask]
+            < p_2b.orient_router.mode_prior_betas[&Mode::Ask]
+    );
+    assert!(
+        p_2b.orient_router.mode_prior_betas[&Mode::Ask]
+            < p_4b.orient_router.mode_prior_betas[&Mode::Ask]
+    );
+    assert!(
+        p_2b.orient_router.mode_prior_betas[&Mode::Result]
+            > p_2b.orient_router.mode_prior_betas[&Mode::Abstain]
+    );
 
     // Graduated interior `ModePlan` prosthetics (`Sub1B` & `Mid2B` splinted; `Mid4B+` graduated off):
     assert_eq!(p_08b.step_zero_obligation_diodes.len(), 1);
@@ -180,6 +203,17 @@ fn observation_wires_form_symmetric_twin_repel_clique_and_r8a_repels_ask() {
         .orient_router
         .protected_contrast_pairs
         .contains(&[Rule::R7cAbstainReadOnlySession, Rule::R3bReadOnFollowupPrompt]));
+    assert!(plan
+        .orient_router
+        .protected_contrast_pairs
+        .contains(&[Rule::R0ChitchatAsk, Rule::R8aWriteTargetRow]));
+    assert!(plan
+        .orient_router
+        .protected_contrast_pairs
+        .contains(&[Rule::R0ChitchatAsk, Rule::R10ResultAfterVerify]));
+    assert!(by_rule[&Rule::R0ChitchatAsk]
+        .counterfactual_twin_repel
+        .contains(&Rule::R8aWriteTargetRow));
 }
 
 #[test]
