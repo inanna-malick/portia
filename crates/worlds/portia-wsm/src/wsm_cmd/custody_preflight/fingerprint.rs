@@ -407,6 +407,72 @@ pub(super) fn compute_checkpoint_bundle_sha256(checkpoint_dir: &Path) -> Result<
     Ok(hex::encode(root_hasher.finalize()))
 }
 
+fn checkpoint_dir_contains_code_artifact(dir: &Path) -> Result<bool> {
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("failed reading checkpoint dir {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            if checkpoint_dir_contains_code_artifact(&path)? {
+                return Ok(true);
+            }
+            continue;
+        }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| matches!(ext, "py" | "pyc" | "pyo" | "so" | "dylib" | "dll"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn matches_upstream_target_suffix(val: &serde_json::Value, expected_suffix: &str) -> bool {
+    let Some(s) = val.as_str() else {
+        return false;
+    };
+    let rhs = s.rsplit_once("--").map_or(s, |(_, tail)| tail);
+    rhs == expected_suffix
+}
+
+fn is_inert_upstream_native_auto_map(
+    checkpoint_dir: &Path,
+    cfg_obj: &serde_json::Map<String, serde_json::Value>,
+    auto_map_val: &serde_json::Value,
+) -> Result<bool> {
+    let Some(auto_obj) = auto_map_val.as_object() else {
+        return Ok(false);
+    };
+    if auto_obj.is_empty() || checkpoint_dir_contains_code_artifact(checkpoint_dir)? {
+        return Ok(false);
+    }
+    let Some(model_type) = cfg_obj.get("model_type").and_then(serde_json::Value::as_str) else {
+        return Ok(false);
+    };
+    match model_type {
+        // Upstream `microsoft/Phi-4-mini-instruct` ships legacy `phi3` `auto_map` metadata while
+        // `portia-wsm` loads native `Phi3ForCausalLM` with `trust_remote_code=False` and 0 `.py` files.
+        "phi3" => Ok(auto_obj.iter().all(|(k, v)| match k.as_str() {
+            "AutoConfig" => matches_upstream_target_suffix(v, "configuration_phi3.Phi3Config"),
+            "AutoModelForCausalLM" => {
+                matches_upstream_target_suffix(v, "modeling_phi3.Phi3ForCausalLM")
+            }
+            "AutoTokenizer" => {
+                v.is_string()
+                    || v.as_array().is_some_and(|arr| {
+                        !arr.is_empty() && arr.iter().all(|item| item.is_string() || item.is_null())
+                    })
+            }
+            _ => false,
+        })),
+        _ => Ok(false),
+    }
+}
+
 pub(super) fn inspect_checkpoint_hooks(checkpoint_dir: &Path) -> Result<(usize, bool)> {
     let mut recursive_hook_count = 0usize;
     let mut has_custom_logits_processor = false;
@@ -449,11 +515,13 @@ pub(super) fn inspect_checkpoint_hooks(checkpoint_dir: &Path) -> Result<(usize, 
         let obj = val.as_object().ok_or_else(|| {
             anyhow::anyhow!("{} must contain a JSON object", config_path.display())
         })?;
-        if obj
+        if let Some(auto_map_val) = obj
             .get("auto_map")
-            .is_some_and(|v| !v.is_null() && v != &serde_json::Value::Bool(false))
+            .filter(|v| !v.is_null() && **v != serde_json::Value::Bool(false))
         {
-            has_custom_logits_processor = true;
+            if !is_inert_upstream_native_auto_map(checkpoint_dir, obj, auto_map_val)? {
+                has_custom_logits_processor = true;
+            }
         }
         if obj
             .get("custom_logits_processor")

@@ -179,6 +179,48 @@ fn rejects_row_a1_hooks_and_custom_logits_processor() {
     )
     .is_err());
 
+    // Stock upstream `microsoft/Phi-4-mini-instruct` (`model_type == "phi3"`) ships inert legacy
+    // `auto_map` metadata with zero `.py` files; RowA1 permits it iff no code artifacts exist,
+    // and rejects immediately if any `.py` file is dropped into the checkpoint directory.
+    let ckpt_phi4 = tmp.path().join("ckpt_phi4_stock");
+    fs::create_dir_all(&ckpt_phi4).unwrap();
+    fs::write(
+        ckpt_phi4.join("config.json"),
+        r#"{
+          "model_type": "phi3",
+          "architectures": ["Phi3ForCausalLM"],
+          "auto_map": {
+            "AutoConfig": "configuration_phi3.Phi3Config",
+            "AutoModelForCausalLM": "modeling_phi3.Phi3ForCausalLM",
+            "AutoTokenizer": "Xenova/gpt-4o"
+          }
+        }"#,
+    )
+    .unwrap();
+    fs::write(ckpt_phi4.join("model.safetensors"), b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+    preflight_untouched_wsm_runner(
+        &wsm,
+        &ckpt_phi4,
+        &custody,
+        "camp1",
+        "arm_phi4_clean",
+        WsmSuiteKind::GsmTest,
+        WsmEvalRowKind::RowA1StaticCheckpoint,
+    )
+    .unwrap();
+
+    fs::write(ckpt_phi4.join("modeling_phi3.py"), b"# injected code").unwrap();
+    assert!(preflight_untouched_wsm_runner(
+        &wsm,
+        &ckpt_phi4,
+        &custody,
+        "camp1",
+        "arm_phi4_injected_py",
+        WsmSuiteKind::GsmTest,
+        WsmEvalRowKind::RowA1StaticCheckpoint,
+    )
+    .is_err());
+
     // Direct <suite_dir>/<arm_slug>.json or .jsonl sibling fails closed.
     let suite_dir = custody.join("runs/camp1/gsm_test");
     fs::create_dir_all(&suite_dir).unwrap();
