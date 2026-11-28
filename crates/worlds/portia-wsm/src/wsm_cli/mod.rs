@@ -6,50 +6,49 @@ mod cue_and_fit_bank;
 mod epoch_executor;
 mod harvest_runner;
 mod harvest_support;
+mod tensor_vm_and_custody;
 #[cfg(test)]
 mod tests;
 
+use crate::category::{
+    run_unbounded_category_epoch_stream_with_source, EpochStreamConfig, WsmWorldSource,
+};
 use crate::write_json_atomic_persist;
-use crate::category::{run_unbounded_category_epoch_stream, EpochStreamConfig};
 use crate::wsm_cmd::bf16_gate::{
     default_live_bf16_background_prefixes,
     run_live_worker_bf16_silence_gate_with_model_and_options, Bf16SilenceGateThresholds,
     MIN_LIVE_BF16_SILENCE_PREFIXES,
 };
-use crate::wsm_cmd::custody_preflight::{parse_wsm_eval_row_kind, parse_wsm_suite_kind};
-use crate::wsm_cmd::custody_runner::{
-    execute_custody_eval, CustodyEvalConfig as RunnerCustodyEvalConfig, HashedCustodyItemVerdict,
-};
 use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
 use portia_compiler::model_identity::{resolve_model_family, WorkerLaunchOptions};
-use portia_compiler::tensor_vm::{
-    compile_tensor_vm_from_tokenizer_json, DivisionMode, DyckOutputKind, NormWeightKind,
-    SortSeparator, TensorVmConfig, VmMode,
-};
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::CartridgeBank;
-use portia_worlds_extra::category::{CategoryPartition, ExpectedRoute};
 use portia_runtime::StdioQwenWorkerClient;
-use std::collections::{BTreeMap, BTreeSet};
+use portia_worlds_extra::category::{CategoryPartition, ExpectedRoute, WordShellMagnitudeProfile};
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub use cue_and_fit_bank::{
-    run_export_fit_bank_cmd, WsmCueFalsifierOutputReport, WsmExportedFitBank,
-    WsmExportedFitTwinRecord,
+    run_export_fit_bank_cmd, run_export_fit_bank_with_options, WsmCueFalsifierOutputReport,
+    WsmExportedFitBank, WsmExportedFitTwinRecord,
 };
 pub use epoch_executor::LiveQwenEpochExecutor;
-pub use harvest_runner::{run_wsm_harvest_with_worker, run_wsm_harvest_with_worker_and_options};
+pub use harvest_runner::{
+    run_wsm_harvest_with_worker, run_wsm_harvest_with_worker_and_options,
+    run_wsm_harvest_with_worker_and_source,
+};
 pub use harvest_support::{WsmHarvestMetadata, WsmHarvestRootRecord};
 
 use cue_and_fit_bank::run_cue_cmd;
 use epoch_executor::load_register_mux_json;
 use harvest_runner::run_wsm_harvest_cmd;
+use tensor_vm_and_custody::*;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum WsmSubcommand {
-    /// Stream lazy `Category I / II` twins with single-PID `--watch-cartridge` hot-reload into `epochs/epoch_NNNN_<sha8>/`.
+    /// Stream lazy `Category I / II` or `Luna` twins with single-PID `--watch-cartridge` hot-reload into `epochs/epoch_NNNN_<sha8>/`.
     Stream {
         #[arg(long)]
         run_dir: PathBuf,
@@ -68,12 +67,21 @@ pub enum WsmSubcommand {
         /// Evaluation partition (`dev` -> `InternalDev`, `fresh` -> `InternalFresh`; defaults to `dev` even with `--independent-renderer`).
         #[arg(long, default_value = "dev")]
         partition: String,
+        /// Procedural world generator source (`category` | `luna-word-shells`).
+        #[arg(long, default_value = "category")]
+        world_source: String,
+        /// Operand magnitude profile when `--world-source luna-word-shells` (`standard` | `gsm-hard` | `mixed`).
+        #[arg(long, default_value = "mixed")]
+        magnitude_band: String,
         /// Explicit `CartridgeBank` override (otherwise auto-selected from mounted manifest).
         #[arg(long)]
         bank: Option<String>,
         /// Optional branchless register-gated runtime bank multiplexer (`BranchlessBankMuxWireSpec` JSON).
         #[arg(long)]
         register_mux_json: Option<PathBuf>,
+        /// Optional compiled `TorchTensorVm` bundle directory (`manifest.json` + `tables.safetensors`) for `Row A2` decode-time evaluation.
+        #[arg(long)]
+        tensor_vm_bundle_dir: Option<PathBuf>,
     },
     /// Run the continuation-only, recipe-aware `0.6B` onset-cue falsifier (`StockFree | ValidActionOnset | NeutralCue` + `64` tok).
     #[command(alias = "cue")]
@@ -122,6 +130,12 @@ pub enum WsmSubcommand {
         out_sidecar_safetensors: PathBuf,
         #[arg(long, default_value_t = 20261126)]
         seed: u64,
+        /// Procedural world generator source (`category` | `luna-word-shells`).
+        #[arg(long, default_value = "category")]
+        world_source: String,
+        /// Operand magnitude profile when `--world-source luna-word-shells` (`standard` | `gsm-hard` | `mixed`).
+        #[arg(long, default_value = "mixed")]
+        magnitude_band: String,
         /// Capture live `bf16` background prefixes into `"background_activations"` and require exact `bf16` zero (`z_neg <= -100.0`).
         #[arg(long, default_value_t = false)]
         exact_bf16_zero: bool,
@@ -193,6 +207,12 @@ pub enum WsmSubcommand {
         pairs: usize,
         #[arg(long, default_value_t = 20261126)]
         seed: u64,
+        /// Procedural world generator source (`category` | `luna-word-shells`).
+        #[arg(long, default_value = "category")]
+        world_source: String,
+        /// Operand magnitude profile when `--world-source luna-word-shells` (`standard` | `gsm-hard` | `mixed`).
+        #[arg(long, default_value = "mixed")]
+        magnitude_band: String,
         #[arg(long)]
         out_json: PathBuf,
     },
@@ -216,6 +236,24 @@ pub struct CustodyEvalConfig {
     pub tensor_vm_bundle_dir: Option<PathBuf>,
     pub row_a2_mux_generations: Option<PathBuf>,
     pub out_aggregate_json: PathBuf,
+}
+
+/// Parse `--world-source <category|luna-word-shells>`.
+pub fn parse_wsm_world_source(raw: &str) -> Result<WsmWorldSource> {
+    WsmWorldSource::from_cli_slug(raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid --world-source {raw:?}; expected `category` or `luna-word-shells`"
+        )
+    })
+}
+
+/// Parse `--magnitude-band <standard|gsm-hard|mixed>`.
+pub fn parse_wsm_magnitude_band(raw: &str) -> Result<WordShellMagnitudeProfile> {
+    WordShellMagnitudeProfile::from_cli_slug(raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid --magnitude-band {raw:?}; expected `standard`, `gsm-hard`, or `mixed`"
+        )
+    })
 }
 
 /// Parse `--partition <dev|fresh>` (`InternalDev` default; never touches `InternalFresh` unless explicitly requested).
@@ -359,364 +397,6 @@ pub const fn valid_onset_cue_for_route(route: ExpectedRoute) -> &'static str {
     }
 }
 
-pub(super) fn validate_strict_relative_custody_subpath(
-    rel_path: &Path,
-    flag_label: &str,
-) -> Result<()> {
-    ensure!(
-        !rel_path.as_os_str().is_empty(),
-        "{flag_label} must not be empty"
-    );
-    ensure!(
-        !rel_path.is_absolute(),
-        "{flag_label} must be a relative path inside custody_root, got {}",
-        rel_path.display()
-    );
-    let mut has_normal = false;
-    for comp in rel_path.components() {
-        match comp {
-            Component::Normal(_) => has_normal = true,
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!(
-                    "{flag_label} may not contain `..` or root prefixes escaping custody_root: {}",
-                    rel_path.display()
-                );
-            }
-        }
-    }
-    ensure!(
-        has_normal,
-        "{flag_label} must name a file path inside custody_root: {}",
-        rel_path.display()
-    );
-    Ok(())
-}
-
-pub(super) fn parse_control_arm_specs(raw_specs: &[String]) -> Result<Vec<(String, PathBuf)>> {
-    let mut seen = BTreeSet::new();
-    let mut parsed = Vec::with_capacity(raw_specs.len());
-    for raw in raw_specs {
-        let Some((raw_name, raw_path)) = raw.split_once('=') else {
-            bail!("invalid --control-arm {raw:?}; expected `<NAME=VERDICTS_JSON>`");
-        };
-        let name = raw_name.trim();
-        let path_str = raw_path.trim();
-        ensure!(
-            !name.is_empty() && !path_str.is_empty(),
-            "invalid --control-arm {raw:?}; both NAME and VERDICTS_JSON must be non-empty"
-        );
-        for comp in Path::new(path_str).components() {
-            if matches!(comp, Component::ParentDir) {
-                bail!(
-                    "--control-arm {name:?} path may not contain `..` parent traversal: {path_str:?}"
-                );
-            }
-        }
-        ensure!(
-            seen.insert(name.to_owned()),
-            "duplicate --control-arm name {name:?}"
-        );
-        parsed.push((name.to_owned(), PathBuf::from(path_str)));
-    }
-    Ok(parsed)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn load_confined_control_arms(
-    custody_root: &Path,
-    parsed_specs: &[(String, PathBuf)],
-) -> Result<BTreeMap<String, Vec<HashedCustodyItemVerdict>>> {
-    if parsed_specs.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let canon_root = fs::canonicalize(custody_root)
-        .with_context(|| format!("failed canonicalizing custody_root {}", custody_root.display()))?;
-    let mut controls = BTreeMap::new();
-    for (name, spec_path) in parsed_specs {
-        let candidate = if spec_path.is_absolute() {
-            spec_path.clone()
-        } else {
-            canon_root.join(spec_path)
-        };
-        let canon_file = fs::canonicalize(&candidate).with_context(|| {
-            format!(
-                "failed resolving --control-arm {name:?} verdicts file {}",
-                candidate.display()
-            )
-        })?;
-        ensure!(
-            canon_file.starts_with(&canon_root) && canon_file != canon_root,
-            "--control-arm {name:?} path {} escapes sealed custody_root {}",
-            canon_file.display(),
-            canon_root.display()
-        );
-        let bytes = fs::read(&canon_file).with_context(|| {
-            format!(
-                "failed reading --control-arm {name:?} at {}",
-                canon_file.display()
-            )
-        })?;
-        let verdicts: Vec<HashedCustodyItemVerdict> =
-            serde_json::from_slice(&bytes).with_context(|| {
-                format!(
-                    "failed parsing --control-arm {name:?} JSON at {}",
-                    canon_file.display()
-                )
-            })?;
-        controls.insert(name.clone(), verdicts);
-    }
-    Ok(controls)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn save_confined_verdicts_json(
-    custody_root: &Path,
-    rel_path: &Path,
-    verdicts: &[HashedCustodyItemVerdict],
-) -> Result<PathBuf> {
-    validate_strict_relative_custody_subpath(rel_path, "--save-verdicts-json")?;
-    let canon_root = fs::canonicalize(custody_root)
-        .with_context(|| format!("failed canonicalizing custody_root {}", custody_root.display()))?;
-
-    let mut cur = canon_root.clone();
-    if let Some(parent_rel) = rel_path.parent() {
-        for comp in parent_rel.components() {
-            if let Component::Normal(seg) = comp {
-                cur.push(seg);
-                if let Ok(meta) = fs::symlink_metadata(&cur) {
-                    ensure!(
-                        !meta.file_type().is_symlink(),
-                        "--save-verdicts-json ancestor {} must not be a symlink",
-                        cur.display()
-                    );
-                } else {
-                    fs::create_dir(&cur)
-                        .with_context(|| format!("failed creating {}", cur.display()))?;
-                }
-            }
-        }
-    }
-    let canon_parent = fs::canonicalize(&cur)
-        .with_context(|| format!("failed canonicalizing {}", cur.display()))?;
-    ensure!(
-        canon_parent.starts_with(&canon_root),
-        "--save-verdicts-json parent {} escapes custody_root {}",
-        canon_parent.display(),
-        canon_root.display()
-    );
-    let file_name = rel_path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("--save-verdicts-json missing file name"))?;
-    let dst = canon_parent.join(file_name);
-    ensure!(
-        dst.symlink_metadata().is_err(),
-        "non-resuming custody violation: verdicts output already exists at {}",
-        dst.display()
-    );
-    write_json_atomic_persist(&dst, &verdicts)?;
-    Ok(dst)
-}
-
-fn run_custody_eval_with_config(cfg: &CustodyEvalConfig) -> Result<()> {
-    let parsed_suite = parse_wsm_suite_kind(&cfg.suite)?;
-    let parsed_row_kind = parse_wsm_eval_row_kind(&cfg.row_kind)?;
-    let parsed_control_specs = parse_control_arm_specs(&cfg.control_arms)?;
-    if let Some(ref rel_save) = cfg.save_verdicts_json {
-        validate_strict_relative_custody_subpath(rel_save, "--save-verdicts-json")?;
-    }
-
-    let mut control_arm_verdict_paths = BTreeMap::new();
-    for (name, spec_path) in parsed_control_specs {
-        let resolved = if spec_path.is_absolute() {
-            spec_path
-        } else {
-            cfg.custody_root.join(spec_path)
-        };
-        control_arm_verdict_paths.insert(name, resolved);
-    }
-    let save_verdicts_json = cfg
-        .save_verdicts_json
-        .as_ref()
-        .map(|rel| cfg.custody_root.join(rel));
-    let row_a2_mux_generations_path = cfg.row_a2_mux_generations.as_ref().map(|p| {
-        if p.is_absolute() {
-            p.clone()
-        } else {
-            cfg.custody_root.join(p)
-        }
-    });
-
-    let report = execute_custody_eval(&RunnerCustodyEvalConfig {
-        wsm_repo_dir: cfg.wsm_repo_dir.clone(),
-        checkpoint_dir: cfg.checkpoint_dir.clone(),
-        custody_root: cfg.custody_root.clone(),
-        campaign_id: cfg.campaign_id.clone(),
-        arm_slug: cfg.arm_slug.clone(),
-        suite: parsed_suite,
-        row_kind: parsed_row_kind,
-        control_arm_verdict_paths,
-        save_verdicts_json,
-        row_a2_mux_generations_path,
-        model_family: cfg.model_family.clone(),
-        cartridge_path: cfg.cartridge.clone(),
-        register_mux_json_path: cfg.register_mux_json.clone(),
-        tensor_vm_bundle_dir: cfg.tensor_vm_bundle_dir.clone(),
-        out_aggregate_json: Some(cfg.out_aggregate_json.clone()),
-    })?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
-}
-
-fn parse_tensor_vm_mode(raw: &str) -> Result<VmMode> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "arithmetic" => Ok(VmMode::Arithmetic),
-        "boolean" => Ok(VmMode::Boolean),
-        "dyck" => Ok(VmMode::Dyck),
-        "sequence_sort" => Ok(VmMode::SequenceSort),
-        other => bail!(
-            "invalid --mode {other:?}; expected `arithmetic`, `boolean`, `dyck`, or `sequence_sort`"
-        ),
-    }
-}
-
-fn parse_tensor_vm_division_mode(raw: &str) -> Result<DivisionMode> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "exact_decimal" => Ok(DivisionMode::ExactDecimal),
-        "floor_integer" => Ok(DivisionMode::FloorInteger),
-        other => bail!(
-            "invalid --division-mode {other:?}; expected `exact_decimal` or `floor_integer`"
-        ),
-    }
-}
-
-fn parse_tensor_vm_dyck_output(raw: &str) -> Result<DyckOutputKind> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "complete_closing" => Ok(DyckOutputKind::CompleteClosing),
-        "valid_invalid" => Ok(DyckOutputKind::ValidInvalid),
-        other => bail!(
-            "invalid --dyck-output {other:?}; expected `complete_closing` or `valid_invalid`"
-        ),
-    }
-}
-
-fn parse_tensor_vm_sort_separator(raw: &str) -> Result<SortSeparator> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "space" => Ok(SortSeparator::Space),
-        "comma_space" => Ok(SortSeparator::CommaSpace),
-        other => bail!("invalid --sort-separator {other:?}; expected `space` or `comma_space`"),
-    }
-}
-
-fn parse_tensor_vm_norm_kind(raw: &str) -> Result<NormWeightKind> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "direct" => Ok(NormWeightKind::Direct),
-        "one_plus_offset" => Ok(NormWeightKind::OnePlusOffset),
-        other => bail!("invalid --norm-kind {other:?}; expected `direct` or `one_plus_offset`"),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_compile_tensor_vm_cmd(
-    checkpoint_dir: Option<&Path>,
-    tokenizer_json: Option<&Path>,
-    mode: &str,
-    division_mode: &str,
-    dyck_output: &str,
-    sort_separator: &str,
-    norm_kind: &str,
-    ifeval_universal: bool,
-    config_json: Option<&Path>,
-    out_bundle_dir: &Path,
-) -> Result<()> {
-    ensure!(
-        !out_bundle_dir.to_string_lossy().trim().is_empty(),
-        "--out-bundle-dir must not be empty or whitespace-only"
-    );
-    if let Some(ckpt) = checkpoint_dir {
-        ensure!(
-            !ckpt.to_string_lossy().trim().is_empty() && ckpt.is_dir(),
-            "--checkpoint-dir does not exist or is not a directory: {}",
-            ckpt.display()
-        );
-    }
-    let resolved_tokenizer_json = match (tokenizer_json, checkpoint_dir) {
-        (Some(tok), _) => {
-            ensure!(
-                !tok.to_string_lossy().trim().is_empty() && tok.is_file(),
-                "--tokenizer-json does not exist or is not a file: {}",
-                tok.display()
-            );
-            tok.to_path_buf()
-        }
-        (None, Some(ckpt)) => {
-            let candidate = ckpt.join("tokenizer.json");
-            ensure!(
-                candidate.is_file(),
-                "--checkpoint-dir {} does not contain tokenizer.json at {}",
-                ckpt.display(),
-                candidate.display()
-            );
-            candidate
-        }
-        (None, None) => {
-            bail!("compile-tensor-vm requires --tokenizer-json <PATH> or --checkpoint-dir <DIR>")
-        }
-    };
-
-    let parsed_mode = parse_tensor_vm_mode(mode)?;
-    let parsed_division_mode = parse_tensor_vm_division_mode(division_mode)?;
-    let parsed_dyck_output = parse_tensor_vm_dyck_output(dyck_output)?;
-    let parsed_sort_separator = parse_tensor_vm_sort_separator(sort_separator)?;
-    let parsed_norm_kind = parse_tensor_vm_norm_kind(norm_kind)?;
-
-    let cfg = if let Some(cfg_path) = config_json {
-        ensure!(
-            !cfg_path.to_string_lossy().trim().is_empty() && cfg_path.is_file(),
-            "--config-json does not exist or is not a file: {}",
-            cfg_path.display()
-        );
-        let raw = fs::read(cfg_path)
-            .with_context(|| format!("failed reading --config-json {}", cfg_path.display()))?;
-        serde_json::from_slice::<TensorVmConfig>(&raw)
-            .with_context(|| format!("failed parsing --config-json {}", cfg_path.display()))?
-    } else if ifeval_universal {
-        TensorVmConfig::ifeval_universal(parsed_norm_kind)
-    } else {
-        TensorVmConfig {
-            mode: parsed_mode,
-            division_mode: parsed_division_mode,
-            dyck_output: parsed_dyck_output,
-            sort_separator: parsed_sort_separator,
-            norm_kind: parsed_norm_kind,
-            ..TensorVmConfig::default()
-        }
-    };
-
-    let bundle = compile_tensor_vm_from_tokenizer_json(&resolved_tokenizer_json, cfg)
-        .with_context(|| {
-            format!(
-                "failed compiling TensorVmBundle from {}",
-                resolved_tokenizer_json.display()
-            )
-        })?;
-    bundle.save_to_dir(out_bundle_dir).with_context(|| {
-        format!(
-            "failed writing TensorVmBundle to {}",
-            out_bundle_dir.display()
-        )
-    })?;
-
-    let summary = serde_json::json!({
-        "out_bundle_dir": out_bundle_dir,
-        "vocab_size": bundle.manifest.vocab_size,
-        "tables_safetensors_sha256": bundle.manifest.tables_safetensors_sha256,
-        "total_safetensors_bytes": bundle.manifest.total_safetensors_bytes,
-    });
-    println!("{}", serde_json::to_string(&summary)?);
-    Ok(())
-}
-
 pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
     match sub {
         WsmSubcommand::Stream {
@@ -728,10 +408,25 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             max_items,
             independent_renderer,
             partition,
+            world_source,
+            magnitude_band,
             bank,
             register_mux_json,
+            tensor_vm_bundle_dir,
         } => {
             let parsed_partition = parse_wsm_stream_partition(&partition)?;
+            let parsed_world_source = parse_wsm_world_source(&world_source)?;
+            let parsed_magnitude_band = parse_wsm_magnitude_band(&magnitude_band)?;
+            if parsed_world_source == WsmWorldSource::LunaWordShells {
+                ensure!(
+                    parsed_partition != CategoryPartition::InternalFresh,
+                    "--world-source luna-word-shells is forbidden on --partition fresh (InternalFresh is sealed; Luna word shells define CalibrationFit and InternalDev only)"
+                );
+                ensure!(
+                    !independent_renderer,
+                    "--world-source luna-word-shells cannot be combined with --independent-renderer"
+                );
+            }
             if parsed_partition == CategoryPartition::InternalFresh {
                 ensure!(
                     watch_cartridge.is_none(),
@@ -775,8 +470,15 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 explicit_bank,
                 register_mux,
                 register_mux_sha256,
+            )?
+            .with_world_source(parsed_world_source, parsed_magnitude_band)?
+            .with_tensor_vm_bundle_dir(tensor_vm_bundle_dir)?;
+            let transitions = run_unbounded_category_epoch_stream_with_source(
+                &config,
+                parsed_world_source,
+                parsed_magnitude_band,
+                &mut executor,
             )?;
-            let transitions = run_unbounded_category_epoch_stream(&config, &mut executor)?;
             println!("{}", serde_json::to_string_pretty(&transitions)?);
             Ok(())
         }
@@ -850,20 +552,28 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             out_spec_json,
             out_sidecar_safetensors,
             seed,
+            world_source,
+            magnitude_band,
             exact_bf16_zero,
             num_background_prefixes,
-        } => run_wsm_harvest_cmd(
-            &model,
-            model_family.as_deref(),
-            roots,
-            lanes,
-            inspect_layer,
-            seed,
-            exact_bf16_zero,
-            num_background_prefixes,
-            &out_spec_json,
-            &out_sidecar_safetensors,
-        ),
+        } => {
+            let parsed_world_source = parse_wsm_world_source(&world_source)?;
+            let parsed_magnitude_band = parse_wsm_magnitude_band(&magnitude_band)?;
+            run_wsm_harvest_cmd(
+                &model,
+                model_family.as_deref(),
+                roots,
+                lanes,
+                inspect_layer,
+                seed,
+                parsed_world_source,
+                parsed_magnitude_band,
+                exact_bf16_zero,
+                num_background_prefixes,
+                &out_spec_json,
+                &out_sidecar_safetensors,
+            )
+        }
         WsmSubcommand::CustodyEval {
             wsm_repo_dir,
             checkpoint_dir,
@@ -923,7 +633,19 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
         WsmSubcommand::ExportFitBank {
             pairs,
             seed,
+            world_source,
+            magnitude_band,
             out_json,
-        } => run_export_fit_bank_cmd(pairs, seed, &out_json),
+        } => {
+            let parsed_world_source = parse_wsm_world_source(&world_source)?;
+            let parsed_magnitude_band = parse_wsm_magnitude_band(&magnitude_band)?;
+            run_export_fit_bank_with_options(
+                pairs,
+                seed,
+                parsed_world_source,
+                parsed_magnitude_band,
+                &out_json,
+            )
+        }
     }
 }

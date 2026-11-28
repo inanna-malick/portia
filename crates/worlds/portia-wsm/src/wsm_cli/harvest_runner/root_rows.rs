@@ -12,6 +12,8 @@ impl HarvestCapture<'_> {
             inspect_layer,
             seed,
             lanes,
+            world_source,
+            magnitude_band,
             exact_bf16_zero,
             local_bpe,
             sidecar_dir,
@@ -28,47 +30,100 @@ impl HarvestCapture<'_> {
             Vec::with_capacity(roots);
 
         for root_idx in 0..roots {
-            let domain = if root_idx.is_multiple_of(2) {
-                CategoryDomainKind::Discourse
-            } else {
-                CategoryDomainKind::Reduction
-            };
-            let step = root_idx / 2;
-            let root_id = LatentRootId::new(
-                CategoryPartition::CalibrationFit,
-                domain,
-                seed,
-                root_idx as u64,
-            );
-            let pair = match domain {
-                CategoryDomainKind::Discourse => {
-                    let recipe = DiscourseTwinRecipe::ALL[step % DiscourseTwinRecipe::ALL.len()];
-                    generate_discourse_twin_pair(root_id, recipe)
+            let (domain, pair, pick_right, world, world_id, user_prompt_text) = match world_source {
+                WsmWorldSource::LunaWordShells => {
+                    let root_id = LatentRootId::new(
+                        CategoryPartition::CalibrationFit,
+                        CategoryDomainKind::Reduction,
+                        seed,
+                        root_idx as u64,
+                    );
+                    let word_pair =
+                        generate_word_shell_twin_in_profile(root_id, root_idx, magnitude_band)
+                            .context("generating CalibrationFit Luna word-shell twin for harvest")?;
+                    let pick_right = match word_pair.recipe {
+                        WordShellTwinRecipe::MagnitudePanic
+                        | WordShellTwinRecipe::RedHerringDistractor => true,
+                        WordShellTwinRecipe::FramingFlip
+                        | WordShellTwinRecipe::MultilingualFlip => root_idx % 2 == 1,
+                    };
+                    let pair = word_pair.to_category_twin_pair();
+                    let (world, world_id, prompt_text) = if pick_right {
+                        (
+                            pair.right.clone(),
+                            format!("{}:right", pair.pair_id),
+                            word_pair.right.rendered_prompt.user_prompt,
+                        )
+                    } else {
+                        (
+                            pair.left.clone(),
+                            format!("{}:left", pair.pair_id),
+                            word_pair.left.rendered_prompt.user_prompt,
+                        )
+                    };
+                    (
+                        CategoryDomainKind::Reduction,
+                        pair,
+                        pick_right,
+                        world,
+                        world_id,
+                        prompt_text,
+                    )
                 }
-                CategoryDomainKind::Reduction => {
-                    let recipe = ReductionTwinRecipe::ALL[step % ReductionTwinRecipe::ALL.len()];
-                    generate_reduction_twin_pair(root_id, recipe)
+                WsmWorldSource::Category => {
+                    let domain = if root_idx.is_multiple_of(2) {
+                        CategoryDomainKind::Discourse
+                    } else {
+                        CategoryDomainKind::Reduction
+                    };
+                    let step = root_idx / 2;
+                    let root_id = LatentRootId::new(
+                        CategoryPartition::CalibrationFit,
+                        domain,
+                        seed,
+                        root_idx as u64,
+                    );
+                    let pair = match domain {
+                        CategoryDomainKind::Discourse => {
+                            let recipe =
+                                DiscourseTwinRecipe::ALL[step % DiscourseTwinRecipe::ALL.len()];
+                            generate_discourse_twin_pair(root_id, recipe)
+                        }
+                        CategoryDomainKind::Reduction => {
+                            let recipe =
+                                ReductionTwinRecipe::ALL[step % ReductionTwinRecipe::ALL.len()];
+                            generate_reduction_twin_pair(root_id, recipe)
+                        }
+                    };
+                    let pick_right = matches!(pair.target_side(), Some(TwinTargetSide::Right));
+                    let (world, mut tape, world_id) = if pick_right {
+                        (
+                            pair.right.clone(),
+                            pair.right_tape.reset_for_replay(),
+                            format!("{}:right", pair.pair_id),
+                        )
+                    } else {
+                        (
+                            pair.left.clone(),
+                            pair.left_tape.reset_for_replay(),
+                            format!("{}:left", pair.pair_id),
+                        )
+                    };
+                    let rendered = renderer
+                        .render_fit_or_dev_world(&world, &mut tape)
+                        .context("rendering CalibrationFit world for wsm harvest")?;
+                    (
+                        domain,
+                        pair,
+                        pick_right,
+                        world,
+                        world_id,
+                        rendered.user_prompt,
+                    )
                 }
             };
-            let pick_right = matches!(pair.target_side(), Some(TwinTargetSide::Right));
-            let (world, mut tape, world_id) = if pick_right {
-                (
-                    pair.right.clone(),
-                    pair.right_tape.reset_for_replay(),
-                    format!("{}:right", pair.pair_id),
-                )
-            } else {
-                (
-                    pair.left.clone(),
-                    pair.left_tape.reset_for_replay(),
-                    format!("{}:left", pair.pair_id),
-                )
-            };
-            let rendered = renderer
-                .render_fit_or_dev_world(&world, &mut tape)
-                .context("rendering CalibrationFit world for wsm harvest")?;
             let formatted =
-                format_qwen3_wsm_prompt_with_family(model, family, &rendered.user_prompt, "");
+                format_qwen3_wsm_prompt_with_family(model, family, &user_prompt_text, "");
 
             let prompt_token_ids = if let Some(ids) = local_bpe
                 .and_then(|enc| enc.encode_plain(&formatted).ok())

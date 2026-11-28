@@ -93,18 +93,21 @@ pub(super) fn run_ifeval_custody_suite(
     parse_and_hash_ifeval_reduced(&arm_score)
 }
 
-/// Resolve the ChatML assistant generation prompt suffix matching `tok.apply_chat_template(..., add_generation_prompt=True, enable_thinking=False)`:
-/// - Rejects `-Base` pretrain checkpoints or checkpoints whose `tokenizer_config.json` lacks `chat_template`,
-/// - Emits `<|im_start|>assistant\n<think>\n\n</think>\n\n` for Qwen3 Chat templates containing `<think>`,
-/// - Emits `<|im_start|>assistant\n` when `tokenizer_config.json` provides a `chat_template` string without `<think>`.
-pub(super) fn resolve_chatml_assistant_generation_suffix(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckpointChatTemplateStyle {
+    ChatMl { assistant_suffix: &'static str },
+    AngleRoleEnd,
+    HeaderIdEot,
+}
+
+pub(super) fn resolve_checkpoint_chat_template_style(
     checkpoint_dir: &Path,
     model_family: Option<&str>,
-) -> Result<&'static str> {
+) -> Result<CheckpointChatTemplateStyle> {
     let model_str = checkpoint_dir.to_string_lossy();
     ensure!(
         !is_qwen3_base_model(&model_str, model_family),
-        "ChatML generation template requires a Chat checkpoint with `chat_template`; refusing `-Base` / template-less checkpoint {}",
+        "Chat generation template requires a Chat checkpoint with `chat_template`; refusing `-Base` / template-less checkpoint {}",
         checkpoint_dir.display()
     );
     let tok_cfg_path = checkpoint_dir.join("tokenizer_config.json");
@@ -114,12 +117,61 @@ pub(super) fn resolve_chatml_assistant_generation_suffix(
         let val: serde_json::Value = serde_json::from_slice(&raw)
             .with_context(|| format!("invalid JSON in {}", tok_cfg_path.display()))?;
         if let Some(tmpl_str) = val.get("chat_template").and_then(serde_json::Value::as_str) {
+            if tmpl_str.contains("<|user|>")
+                && tmpl_str.contains("<|end|>")
+                && tmpl_str.contains("<|assistant|>")
+            {
+                return Ok(CheckpointChatTemplateStyle::AngleRoleEnd);
+            }
+            if tmpl_str.contains("<|start_header_id|>")
+                && tmpl_str.contains("<|end_header_id|>")
+                && tmpl_str.contains("<|eot_id|>")
+            {
+                return Ok(CheckpointChatTemplateStyle::HeaderIdEot);
+            }
             if !tmpl_str.contains("<think>") {
-                return Ok("<|im_start|>assistant\n");
+                return Ok(CheckpointChatTemplateStyle::ChatMl {
+                    assistant_suffix: "<|im_start|>assistant\n",
+                });
             }
         }
     }
-    Ok("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    Ok(CheckpointChatTemplateStyle::ChatMl {
+        assistant_suffix: "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    })
+}
+
+/// Resolve the ChatML assistant generation prompt suffix when applicable, or `<|assistant|>` /
+/// `<|start_header_id|>assistant<|end_header_id|>\n\n` from `tokenizer_config.json`.
+#[allow(dead_code)]
+pub(super) fn resolve_chatml_assistant_generation_suffix(
+    checkpoint_dir: &Path,
+    model_family: Option<&str>,
+) -> Result<&'static str> {
+    match resolve_checkpoint_chat_template_style(checkpoint_dir, model_family)? {
+        CheckpointChatTemplateStyle::ChatMl { assistant_suffix } => Ok(assistant_suffix),
+        CheckpointChatTemplateStyle::AngleRoleEnd => Ok("<|assistant|>"),
+        CheckpointChatTemplateStyle::HeaderIdEot => {
+            Ok("<|start_header_id|>assistant<|end_header_id|>\n\n")
+        }
+    }
+}
+
+pub(super) fn format_single_turn_chat_for_checkpoint(
+    user_prompt: &str,
+    style: CheckpointChatTemplateStyle,
+) -> String {
+    match style {
+        CheckpointChatTemplateStyle::ChatMl { assistant_suffix } => {
+            format!("<|im_start|>user\n{user_prompt}<|im_end|>\n{assistant_suffix}")
+        }
+        CheckpointChatTemplateStyle::AngleRoleEnd => {
+            format!("<|user|>{user_prompt}<|end|><|assistant|>")
+        }
+        CheckpointChatTemplateStyle::HeaderIdEot => format!(
+            "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{user_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        ),
+    }
 }
 
 pub(super) fn format_qwen3_chatml_ifeval_doc_for_checkpoint(
@@ -127,22 +179,40 @@ pub(super) fn format_qwen3_chatml_ifeval_doc_for_checkpoint(
     checkpoint_dir: &Path,
     model_family: Option<&str>,
 ) -> Result<String> {
-    let assistant_suffix =
-        resolve_chatml_assistant_generation_suffix(checkpoint_dir, model_family)?;
-    format_ifeval_doc_with_assistant_suffix(doc, assistant_suffix)
+    let style = resolve_checkpoint_chat_template_style(checkpoint_dir, model_family)?;
+    format_ifeval_doc_with_style(doc, style)
 }
 
-fn format_ifeval_doc_with_assistant_suffix(
+fn push_role_turn(out: &mut String, style: CheckpointChatTemplateStyle, role: &str, content: &str) {
+    match style {
+        CheckpointChatTemplateStyle::ChatMl { .. } => {
+            out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+        }
+        CheckpointChatTemplateStyle::AngleRoleEnd => {
+            out.push_str(&format!("<|{role}|>{content}<|end|>"));
+        }
+        CheckpointChatTemplateStyle::HeaderIdEot => {
+            out.push_str(&format!(
+                "<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>"
+            ));
+        }
+    }
+}
+
+fn format_ifeval_doc_with_style(
     doc: &serde_json::Value,
-    assistant_suffix: &str,
+    style: CheckpointChatTemplateStyle,
 ) -> Result<String> {
     let mut out = String::new();
+    if style == CheckpointChatTemplateStyle::HeaderIdEot {
+        out.push_str("<|begin_of_text|>");
+    }
     if let Some(sys_txt) = doc
         .get("system")
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        out.push_str(&format!("<|im_start|>system\n{sys_txt}<|im_end|>\n"));
+        push_role_turn(&mut out, style, "system", sys_txt);
     }
     if let Some(hist_val) = doc.get("history") {
         if !hist_val.is_null() {
@@ -163,7 +233,7 @@ fn format_ifeval_doc_with_assistant_suffix(
                     .ok_or_else(|| {
                         anyhow::anyhow!("missing string `content` in ifeval.jsonl history[{h_idx}]")
                     })?;
-                out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+                push_role_turn(&mut out, style, role, content);
             }
         }
     }
@@ -171,7 +241,14 @@ fn format_ifeval_doc_with_assistant_suffix(
         .get("prompt")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("missing `prompt` in ifeval.jsonl row"))?;
-    out.push_str(&format!("<|im_start|>user\n{user_prompt}<|im_end|>\n{assistant_suffix}"));
+    push_role_turn(&mut out, style, "user", user_prompt);
+    match style {
+        CheckpointChatTemplateStyle::ChatMl { assistant_suffix } => out.push_str(assistant_suffix),
+        CheckpointChatTemplateStyle::AngleRoleEnd => out.push_str("<|assistant|>"),
+        CheckpointChatTemplateStyle::HeaderIdEot => {
+            out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+        }
+    }
     Ok(out)
 }
 

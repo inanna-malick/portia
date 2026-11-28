@@ -125,6 +125,7 @@ fn replay_anchors<E: LiveTwinEpochExecutor>(
 
 pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
     config: &EpochStreamConfig,
+    world_source: WsmWorldSource,
     executor: &mut E,
     epoch_index: usize,
     parent_epoch_index: Option<usize>,
@@ -192,9 +193,7 @@ pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
             epoch_dir_name: epoch_dir_name.clone(),
             seed: Some(config.seed),
             partition: Some(config.partition),
-            renderer_id: Some(
-                active_renderer_id(config.effective_use_independent_renderer()).to_owned(),
-            ),
+            renderer_id: Some(active_renderer_id_for_source(config, world_source).to_owned()),
             evidence_tier: config.evidence_tier().to_owned(),
             cartridge_sha256: cartridge_sha256.clone(),
             lowered_plan_sha256,

@@ -11,6 +11,7 @@ use super::harvest_support::{
     resolve_effective_harvest_ckpt_dir, rows_bf16_separable, rows_l2_distinct,
     verify_and_load_world_sidecar, write_sidecar_atomic, WsmHarvestMetadata, WsmHarvestRootRecord,
 };
+use crate::category::WsmWorldSource;
 use crate::write_json_atomic_persist;
 use crate::wsm_cmd::bf16_gate::MIN_LIVE_BF16_SILENCE_PREFIXES;
 use anyhow::{bail, ensure, Context, Result};
@@ -36,11 +37,12 @@ use portia_core::{
 };
 use portia_runtime::{StdioQwenWorkerClient, WorkerRequest, WorkerResponse};
 use portia_worlds_extra::category::{
-    generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind, CategoryGrader,
-    CategoryPartition, CategoryWorldSpec, ChoiceTape, DiscourseTwinRecipe, LatentRootId,
-    ModelObservation, ObservedStopReason, PrimaryCategoryRenderer, ReductionTwinRecipe,
-    Scoreability, StandardCategoryGrader, ToolCreditPolicy, TwinPair, TwinTargetSide,
-    QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
+    generate_discourse_twin_pair, generate_reduction_twin_pair, generate_word_shell_twin_from_tapes,
+    generate_word_shell_twin_in_profile, CategoryDomainKind, CategoryGrader, CategoryPartition,
+    DiscourseTwinRecipe, LatentRootId, ModelObservation, ObservedStopReason,
+    PrimaryCategoryRenderer, ReductionTwinRecipe, Scoreability, StandardCategoryGrader,
+    ToolCreditPolicy, TwinPair, TwinTargetSide, WordShellMagnitudeProfile, WordShellTwinRecipe,
+    WorldRenderer, QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -52,6 +54,8 @@ struct HarvestCapture<'a> {
     inspect_layer: usize,
     seed: u64,
     lanes: usize,
+    world_source: WsmWorldSource,
+    magnitude_band: WordShellMagnitudeProfile,
     exact_bf16_zero: bool,
     local_bpe: Option<&'a HfPlainBpeEncoder>,
     sidecar_dir: &'a Path,
@@ -103,6 +107,39 @@ pub fn run_wsm_harvest_with_worker_and_options(
     lanes: usize,
     inspect_layer: usize,
     seed: u64,
+    exact_bf16_zero: bool,
+    num_background_prefixes: usize,
+    out_spec_json: &Path,
+    out_sidecar_safetensors: &Path,
+) -> Result<WsmHarvestMetadata> {
+    run_wsm_harvest_with_worker_and_source(
+        worker,
+        model,
+        model_family,
+        roots,
+        lanes,
+        inspect_layer,
+        seed,
+        WsmWorldSource::Category,
+        WordShellMagnitudeProfile::Mixed,
+        exact_bf16_zero,
+        num_background_prefixes,
+        out_spec_json,
+        out_sidecar_safetensors,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_wsm_harvest_with_worker_and_source(
+    worker: &mut StdioQwenWorkerClient,
+    model: &str,
+    model_family: Option<&str>,
+    roots: usize,
+    lanes: usize,
+    inspect_layer: usize,
+    seed: u64,
+    world_source: WsmWorldSource,
+    magnitude_band: WordShellMagnitudeProfile,
     exact_bf16_zero: bool,
     num_background_prefixes: usize,
     out_spec_json: &Path,
@@ -169,6 +206,8 @@ pub fn run_wsm_harvest_with_worker_and_options(
         inspect_layer,
         seed,
         lanes,
+        world_source,
+        magnitude_band,
         exact_bf16_zero,
         local_bpe: local_bpe.as_ref(),
         sidecar_dir: tmp_sc_dir.path(),
@@ -295,6 +334,14 @@ pub fn run_wsm_harvest_with_worker_and_options(
     domain_meta.insert(
         "measured_capture_dtype".to_string(),
         effective_dtype.as_str().to_string(),
+    );
+    domain_meta.insert(
+        "world_source".to_string(),
+        world_source.as_str().to_string(),
+    );
+    domain_meta.insert(
+        "magnitude_band".to_string(),
+        magnitude_band.as_str().to_string(),
     );
     domain_meta.insert(
         "supervision_source".to_string(),
@@ -464,6 +511,8 @@ pub(super) fn run_wsm_harvest_cmd(
     lanes: usize,
     inspect_layer: usize,
     seed: u64,
+    world_source: WsmWorldSource,
+    magnitude_band: WordShellMagnitudeProfile,
     exact_bf16_zero: bool,
     num_background_prefixes: usize,
     out_spec_json: &Path,
@@ -486,7 +535,7 @@ pub(super) fn run_wsm_harvest_cmd(
         &launch_opts,
     )
     .with_context(|| format!("failed spawning Qwen worker for wsm harvest on {model:?}"))?;
-    let meta = run_wsm_harvest_with_worker_and_options(
+    let meta = run_wsm_harvest_with_worker_and_source(
         &mut worker,
         model,
         model_family,
@@ -494,6 +543,8 @@ pub(super) fn run_wsm_harvest_cmd(
         lanes,
         inspect_layer,
         seed,
+        world_source,
+        magnitude_band,
         exact_bf16_zero,
         num_background_prefixes,
         out_spec_json,

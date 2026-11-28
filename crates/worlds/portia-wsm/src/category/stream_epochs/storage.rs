@@ -12,6 +12,7 @@ fn parse_epoch_dir_index(dir_name: &str) -> Option<usize> {
 pub(super) fn scan_existing_epochs(
     epochs_dir: &Path,
     config: &EpochStreamConfig,
+    world_source: WsmWorldSource,
 ) -> Result<ResumeScanState> {
     let mut epoch_dirs: Vec<(usize, PathBuf)> = Vec::new();
     if epochs_dir.is_dir() {
@@ -42,7 +43,7 @@ pub(super) fn scan_existing_epochs(
         });
     };
 
-    let expected_renderer_id = active_renderer_id(config.effective_use_independent_renderer());
+    let expected_renderer_id = active_renderer_id_for_source(config, world_source);
     let mut max_seen_pair_idx: Option<usize> = None;
     for (_, dir_path) in &epoch_dirs {
         let manifest_path = dir_path.join("epoch_manifest.json");

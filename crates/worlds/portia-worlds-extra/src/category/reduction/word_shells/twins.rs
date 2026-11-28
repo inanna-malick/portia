@@ -9,13 +9,16 @@ use serde::{Deserialize, Serialize};
 use super::{
     draw_slot_values_for_shape, instantiate_word_problem_with_shell, InstantiatedWordProblem,
     WordProblemDagShape, WordProblemFraming, WordProblemMagnitudeBand, WordProblemShellBank,
-    WordShellError, WordShellLanguage,
+    WordShellError, WordShellLanguage, WordShellMagnitudeProfile,
 };
-use crate::category::reduction::SurfaceSkin;
+use crate::category::morphism::{
+    compute_held_constant_digest, ReductionTwinKind, TwinMorphism, TwinPair,
+};
+use crate::category::reduction::{ShotRegime, SurfaceSkin};
 use crate::category::tape::{
     CategoryDomainKind, CategoryPartition, ChoiceTape, LatentRootId, ShrinkStage,
 };
-use crate::category::world::RenderedTwinPrompts;
+use crate::category::world::{CategoryWorldSpec, RationalValue, RenderedTwinPrompts};
 
 /// Four counterfactual `Hamming-1` twin recipes over the parameterized `Luna` shell bank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -120,6 +123,57 @@ impl WordShellTwinPair {
             renderer_id: super::LUNA_WORD_SHELL_RENDERER_ID.to_owned(),
             left: self.left.rendered_prompt.clone(),
             right: self.right.rendered_prompt.clone(),
+        }
+    }
+
+    /// Lower this `WordShellTwinPair` into a prompt-free [`TwinPair`] (`CategoryDomainKind::Reduction`)
+    /// preserving `left_tape` / `right_tape` (`replay_from_tapes` identity) and `StandardCategoryGrader`
+    /// exact rational verification.
+    #[must_use]
+    pub fn to_category_twin_pair(&self) -> TwinPair {
+        let left = CategoryWorldSpec::Reduction(Box::new(self.left.world_spec.clone()));
+        let right = CategoryWorldSpec::Reduction(Box::new(self.right.world_spec.clone()));
+        let morphism = match &self.kind {
+            WordShellTwinKind::MagnitudePanic {
+                benign_answer,
+                panic_answer,
+                ..
+            } => TwinMorphism::Reduction(ReductionTwinKind::ScaleMorphismTwin {
+                factor: RationalValue::from_int(1),
+                degree_exp: 1,
+                unscaled_value: RationalValue::from_int(*benign_answer),
+                scaled_value: RationalValue::from_int(*panic_answer),
+            }),
+            WordShellTwinKind::FramingFlip { .. }
+            | WordShellTwinKind::MultilingualFlip { .. }
+            | WordShellTwinKind::RedHerringDistractor { .. } => {
+                TwinMorphism::Reduction(ReductionTwinKind::SkinOrShotFlip {
+                    left_skin: self.left.world_spec.skin,
+                    right_skin: self.right.world_spec.skin,
+                    left_shots: ShotRegime::ZeroShot,
+                    right_shots: ShotRegime::ZeroShot,
+                })
+            }
+        };
+        let held_constant_digest = compute_held_constant_digest(&left, &right, &morphism);
+        let stratum_key = format!(
+            "luna_word_shells/{}/{}/{}/{}",
+            self.recipe.slug(),
+            self.left.language.iso_code(),
+            self.left.dag_shape.slug(),
+            self.right.magnitude_band.digit_count()
+        );
+        TwinPair {
+            pair_id: self.pair_id.clone(),
+            root_id: self.root_id.clone(),
+            stratum_key,
+            action_assignment_reversed: false,
+            left,
+            right,
+            left_tape: self.left_tape.clone(),
+            right_tape: self.right_tape.clone(),
+            morphism,
+            held_constant_digest,
         }
     }
 }
@@ -549,6 +603,46 @@ pub fn generate_word_shell_twin_pair(
     let mut tape = ChoiceTape::new(root_id);
     tape.forced_overrides
         .insert("word_twin/recipe".to_owned(), recipe.index() as i64);
+    generate_word_shell_twin_from_tapes(tape, None)
+}
+
+/// Generate a `WordShellTwinPair` stepped deterministically across `profile` (`standard` = `1..2`
+/// digit `GSM8K`, `gsm-hard` = `5..7` digit `GSM-Hard`, `mixed` = all `4` recipes across `1..7` digits).
+pub fn generate_word_shell_twin_in_profile(
+    root_id: LatentRootId,
+    step: usize,
+    profile: WordShellMagnitudeProfile,
+) -> Result<WordShellTwinPair, WordShellError> {
+    const BAND_UNIFORM_RECIPES: [WordShellTwinRecipe; 3] = [
+        WordShellTwinRecipe::FramingFlip,
+        WordShellTwinRecipe::MultilingualFlip,
+        WordShellTwinRecipe::RedHerringDistractor,
+    ];
+    let seed_mix = (root_id.mix_root_entropy() as usize).wrapping_add(step / 3);
+    let mut tape = ChoiceTape::new(root_id);
+    match profile {
+        WordShellMagnitudeProfile::Standard => {
+            let recipe = BAND_UNIFORM_RECIPES[step % BAND_UNIFORM_RECIPES.len()];
+            let band_idx = seed_mix % 2; // 0 = Gsm8kOneDigit, 1 = Gsm8kTwoDigit
+            tape.forced_overrides
+                .insert("word_twin/recipe".to_owned(), recipe.index() as i64);
+            tape.forced_overrides
+                .insert("word_twin/band".to_owned(), band_idx as i64);
+        }
+        WordShellMagnitudeProfile::GsmHard => {
+            let recipe = BAND_UNIFORM_RECIPES[step % BAND_UNIFORM_RECIPES.len()];
+            let band_idx = 4 + (seed_mix % 3); // 4..=6 = GsmHard{Five,Six,Seven}Digit
+            tape.forced_overrides
+                .insert("word_twin/recipe".to_owned(), recipe.index() as i64);
+            tape.forced_overrides
+                .insert("word_twin/band".to_owned(), band_idx as i64);
+        }
+        WordShellMagnitudeProfile::Mixed => {
+            let recipe = WordShellTwinRecipe::ALL[step % WordShellTwinRecipe::ALL.len()];
+            tape.forced_overrides
+                .insert("word_twin/recipe".to_owned(), recipe.index() as i64);
+        }
+    }
     generate_word_shell_twin_from_tapes(tape, None)
 }
 

@@ -5,14 +5,14 @@ use proptest::prelude::*;
 
 use portia_worlds_extra::category::{
     arb_word_problem_instance, arb_word_problem_instance_in_band, arb_word_shell_twin_pair,
-    generate_word_shell_twin_pair, instantiate_word_problem,
+    generate_word_shell_twin_in_profile, generate_word_shell_twin_pair, instantiate_word_problem,
     solve_reduction_world_expected_answer, synthesize_reference_word_problem_observation,
     validate_word_problem_shell, CategoryDomainKind, CategoryGrader, CategoryPartition,
     ChoiceTape, ContentFailureKind, ContentVerdict, EntityId, LatentRootId, ModelObservation,
     NumberNotation, ObservedStopReason, PremiseRule, QuantityUnit, RationalValue, SemanticValue,
     StandardCategoryGrader, ToolCreditPolicy, WordProblemDagShape, WordProblemFraming,
-    WordProblemMagnitudeBand, WordProblemShellBank, WordShellError,
-    WordShellLanguage, WordShellTwinKind, WordShellTwinRecipe, QWEN3_IM_END_TOKEN_ID,
+    WordProblemMagnitudeBand, WordProblemShellBank, WordShellError, WordShellLanguage,
+    WordShellMagnitudeProfile, WordShellTwinKind, WordShellTwinRecipe, QWEN3_IM_END_TOKEN_ID,
 };
 
 fn independent_formula_eval(
@@ -435,6 +435,92 @@ fn all_four_twin_recipes_materialize_across_both_partitions() {
             assert_ne!(
                 twin.left.rendered_prompt.user_prompt,
                 twin.right.rendered_prompt.user_prompt
+            );
+            let cat_pair = twin.to_category_twin_pair();
+            assert_eq!(cat_pair.replay_from_tapes(), cat_pair);
+        }
+    }
+}
+
+#[test]
+fn magnitude_profiles_and_gsm_hash_thousands_comma_grading_hold() {
+    fn format_with_commas(n: i64) -> String {
+        let s = n.abs().to_string();
+        let mut rev_out = String::new();
+        for (idx, ch) in s.chars().rev().enumerate() {
+            if idx > 0 && idx % 3 == 0 {
+                rev_out.push(',');
+            }
+            rev_out.push(ch);
+        }
+        let body: String = rev_out.chars().rev().collect();
+        if n < 0 {
+            format!("-{body}")
+        } else {
+            body
+        }
+    }
+
+    let grader = StandardCategoryGrader;
+    for step in 0..12 {
+        let std_root = LatentRootId::new(
+            CategoryPartition::CalibrationFit,
+            CategoryDomainKind::Reduction,
+            0x51A0_0000,
+            step as u64,
+        );
+        let std_twin = generate_word_shell_twin_in_profile(
+            std_root,
+            step,
+            WordShellMagnitudeProfile::Standard,
+        )
+        .expect("standard profile twin");
+        assert!(std_twin.left.magnitude_band.digit_count() <= 2);
+        assert!(std_twin.right.magnitude_band.digit_count() <= 2);
+        assert_eq!(
+            std_twin.to_category_twin_pair().replay_from_tapes(),
+            std_twin.to_category_twin_pair()
+        );
+
+        let hard_root = LatentRootId::new(
+            CategoryPartition::InternalDev,
+            CategoryDomainKind::Reduction,
+            0x7A2D_0000,
+            step as u64,
+        );
+        let hard_twin = generate_word_shell_twin_in_profile(
+            hard_root,
+            step,
+            WordShellMagnitudeProfile::GsmHard,
+        )
+        .expect("gsm-hard profile twin");
+        assert!(hard_twin.left.magnitude_band.digit_count() >= 5);
+        assert!(hard_twin.right.magnitude_band.digit_count() >= 5);
+
+        let comma_ans = format_with_commas(hard_twin.right.expected_answer);
+        assert!(comma_ans.contains(','), "expected >= 5-digit comma answer: {comma_ans}");
+        for text in [
+            format!("Step 1: compute intermediate.\n#### {comma_ans}"),
+            format!("Calculation complete. \\boxed{{{comma_ans}}}"),
+            format!("Therefore, the total is {comma_ans}."),
+        ] {
+            let obs = ModelObservation {
+                response_text: text.clone(),
+                emitted_token_ids: vec![1, QWEN3_IM_END_TOKEN_ID],
+                stop_reason: ObservedStopReason::MessageEndToken {
+                    token_id: QWEN3_IM_END_TOKEN_ID,
+                },
+                observed_tool_calls: 0,
+            };
+            let verdict = grader.grade_reduction(
+                &hard_twin.right.world_spec,
+                &obs,
+                ToolCreditPolicy::RowA1ZeroCreditForToolCall,
+            );
+            assert!(
+                verdict.is_strict_pass(),
+                "expected strict pass for {text:?} (expected={}), got {verdict:?}",
+                hard_twin.right.expected_answer
             );
         }
     }

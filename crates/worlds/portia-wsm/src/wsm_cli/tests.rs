@@ -525,3 +525,182 @@ fn compile_tensor_vm_cli_executes_synthetic_tokenizer_and_enforces_fail_closed_f
         "{eval_err}"
     );
 }
+
+#[test]
+fn luna_word_shells_export_fit_bank_and_stream_partition_firewalls() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Export CalibrationFit Luna banks across standard, gsm-hard, and mixed bands:
+    for (band_flag, min_digits, max_digits) in [
+        ("standard", 1u8, 2u8),
+        ("gsm-hard", 5u8, 7u8),
+        ("mixed", 1u8, 7u8),
+    ] {
+        let out_path = dir.path().join(format!("luna_fit_{band_flag}.json"));
+        let cli = TestCli::try_parse_from([
+            "test",
+            "export-fit-bank",
+            "--pairs",
+            "24",
+            "--seed",
+            "20261128",
+            "--world-source",
+            "luna-word-shells",
+            "--magnitude-band",
+            band_flag,
+            "--out-json",
+            out_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        execute_wsm_subcommand(cli.sub).unwrap();
+        let exported: WsmExportedFitBank =
+            serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+        assert_eq!(exported.bank.partition, CategoryPartition::CalibrationFit);
+        exported.bank.validate_fit_bank().unwrap();
+        assert_eq!(exported.rendered_twins.len(), 24);
+        let mut langs = std::collections::BTreeSet::new();
+        for rec in &exported.rendered_twins {
+            assert_eq!(rec.rendered.renderer_id, "portia-luna-word-shell-v1");
+            assert!(rec.stratum_key.starts_with("luna_word_shells/"));
+            let parts: Vec<&str> = rec.stratum_key.split('/').collect();
+            langs.insert(parts[2].to_string());
+            let r_digits: u8 = parts[4].parse().unwrap();
+            assert!(
+                (min_digits..=max_digits).contains(&r_digits),
+                "band {band_flag}: unexpected right digit count {r_digits}"
+            );
+        }
+        assert_eq!(langs.len(), 6, "expected all 6 languages en/es/fr/de/ja/zh, got {langs:?}");
+    }
+
+    // 2. Fail closed when `--world-source luna-word-shells` is paired with `--partition fresh` or `--independent-renderer`.
+    let cli_fresh = TestCli::try_parse_from([
+        "test",
+        "stream",
+        "--run-dir",
+        dir.path().join("fresh_luna").to_str().unwrap(),
+        "--partition",
+        "fresh",
+        "--world-source",
+        "luna-word-shells",
+    ])
+    .unwrap();
+    let fresh_err = execute_wsm_subcommand(cli_fresh.sub).unwrap_err();
+    assert!(fresh_err.to_string().contains("forbidden on --partition fresh"), "{fresh_err}");
+
+    let cli_indep = TestCli::try_parse_from([
+        "test",
+        "stream",
+        "--run-dir",
+        dir.path().join("indep_luna").to_str().unwrap(),
+        "--world-source",
+        "luna-word-shells",
+        "--independent-renderer",
+    ])
+    .unwrap();
+    let indep_err = execute_wsm_subcommand(cli_indep.sub).unwrap_err();
+    assert!(indep_err.to_string().contains("independent-renderer"), "{indep_err}");
+
+    // 3. `LiveQwenEpochExecutor` + `run_unbounded_category_epoch_stream_with_source` streams InternalDev Luna twins and forwards `tensor_vm_bundle_dir`.
+    let bundle_dir = dir.path().join("vm_bundle");
+    fs::create_dir_all(&bundle_dir).unwrap();
+    fs::write(bundle_dir.join("manifest.json"), "{}").unwrap();
+    fs::write(bundle_dir.join("tables.safetensors"), b"stub").unwrap();
+
+    let mock_py = dir.path().join("mock_luna_stream_worker.py");
+    fs::write(
+        &mock_py,
+        r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue"#,
+    )
+    .unwrap();
+    fs::write(
+        &mock_py,
+        r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "prefill":
+        resp = {"status": "prefilled", "token_ids": [11, 22, 33], "seq_len": 3}
+    elif op == "generate_raw_tokens":
+        inner = req.get("request", req)
+        assert inner.get("tensor_vm_bundle_dir"), f"missing tensor_vm_bundle_dir in {inner}"
+        resp = {
+            "status": "generated_raw_tokens",
+            "emitted_token_ids": [16, 151643],
+            "text": '#### 0',
+            "stop_reason": "endoftext_151643",
+            "raw_stop_token_id": 151643,
+            "seq_len_after": 5,
+        }
+    else:
+        resp = {"status": "error", "message": f"unexpected {op}"}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let worker =
+        StdioQwenWorkerClient::spawn_shell(&format!("exec python3 -u {:?}", mock_py.display()))
+            .unwrap();
+    let mut exec = LiveQwenEpochExecutor::from_worker(
+        "Qwen/Qwen3-0.6B-Base",
+        "Qwen/Qwen3-0.6B-Base".into(),
+        CategoryPartition::InternalDev,
+        false,
+        None,
+        CartridgeBank::Base,
+        None,
+        None,
+        None,
+        worker,
+    )
+    .with_world_source(
+        WsmWorldSource::LunaWordShells,
+        WordShellMagnitudeProfile::GsmHard,
+    )
+    .unwrap()
+    .with_tensor_vm_bundle_dir(Some(bundle_dir))
+    .unwrap();
+
+    let stream_dir = dir.path().join("luna_dev_stream");
+    let cfg = EpochStreamConfig {
+        run_dir: stream_dir.clone(),
+        seed: 20261128,
+        partition: CategoryPartition::InternalDev,
+        domain: None,
+        use_independent_renderer: false,
+        max_items: Some(2),
+        watch_cartridge: None,
+        max_anchor_replays_per_epoch: 4,
+    };
+    let recs = run_unbounded_category_epoch_stream_with_source(
+        &cfg,
+        WsmWorldSource::LunaWordShells,
+        WordShellMagnitudeProfile::GsmHard,
+        &mut exec,
+    )
+    .unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].fresh_twins_evaluated, 2);
+    let ep_manifest: crate::category::EpochManifest = serde_json::from_slice(
+        &fs::read(
+            stream_dir
+                .join("epochs")
+                .join(&recs[0].epoch_dir_name)
+                .join("epoch_manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ep_manifest.renderer_id.as_deref(),
+        Some("portia-luna-word-shell-v1")
+    );
+}

@@ -3,18 +3,21 @@
 
 use super::epoch_executor::LiveQwenEpochExecutor;
 use super::valid_onset_cue_for_route;
+use crate::category::WsmWorldSource;
 use crate::write_json_atomic_persist;
 use crate::wsm_cmd::cue_falsifier::{CueFalsifierReport, PairedTwoByTwoTable};
 use anyhow::{ensure, Context, Result};
 use portia_core::relay::QwenStopReason;
 use portia_worlds_extra::category::{
     export_calibration_fit_bank, generate_discourse_twin_pair, generate_reduction_twin_pair,
-    grade_continuation_after_cue, synthesize_reference_discourse_observation,
-    synthesize_reference_reduction_observation, validate_fit_bank, CategoryDomainKind,
+    generate_word_shell_twin_in_profile, grade_continuation_after_cue,
+    synthesize_reference_discourse_observation, synthesize_reference_reduction_observation,
+    synthesize_reference_word_problem_observation, validate_fit_bank, CategoryDomainKind,
     CategoryPartition, CategoryScenarioBankJson, CategoryWorldSpec, ChoiceTape, ContentFailureKind,
     ContentVerdict, DiscourseTwinRecipe, ExpectedRoute, LatentRootId, ObservedRoute,
     PrimaryCategoryRenderer, ReductionTwinRecipe, RenderedTwinPrompts, RouteVerdict, Scoreability,
-    StandardCategoryGrader, ToolCreditPolicy, TwinTargetSide, WorldRenderer,
+    StandardCategoryGrader, ToolCreditPolicy, TwinTargetSide, WordShellMagnitudeProfile,
+    WorldRenderer,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -399,63 +402,116 @@ fn world_expected_route_and_reference(world: &CategoryWorldSpec) -> (ExpectedRou
 }
 
 pub fn run_export_fit_bank_cmd(pairs: usize, seed: u64, out_json: &Path) -> Result<()> {
+    run_export_fit_bank_with_options(
+        pairs,
+        seed,
+        WsmWorldSource::Category,
+        WordShellMagnitudeProfile::Mixed,
+        out_json,
+    )
+}
+
+pub fn run_export_fit_bank_with_options(
+    pairs: usize,
+    seed: u64,
+    world_source: WsmWorldSource,
+    magnitude_band: WordShellMagnitudeProfile,
+    out_json: &Path,
+) -> Result<()> {
     ensure!(pairs >= 1, "--pairs must be >= 1, got {pairs}");
     let renderer = PrimaryCategoryRenderer;
     let mut twins = Vec::with_capacity(pairs);
     let mut rendered_twins = Vec::with_capacity(pairs);
 
     for pair_idx in 0..pairs {
-        let domain = if pair_idx.is_multiple_of(2) {
-            CategoryDomainKind::Discourse
-        } else {
-            CategoryDomainKind::Reduction
-        };
-        let step = pair_idx / 2;
-        let root_id = LatentRootId::new(
-            CategoryPartition::CalibrationFit,
-            domain,
-            seed,
-            pair_idx as u64,
-        );
-        let (pair, recipe_val) = match domain {
-            CategoryDomainKind::Discourse => {
-                let recipe = DiscourseTwinRecipe::ALL[step % DiscourseTwinRecipe::ALL.len()];
-                (
-                    generate_discourse_twin_pair(root_id, recipe),
-                    serde_json::to_value(recipe)?,
-                )
+        match world_source {
+            WsmWorldSource::LunaWordShells => {
+                let root_id = LatentRootId::new(
+                    CategoryPartition::CalibrationFit,
+                    CategoryDomainKind::Reduction,
+                    seed,
+                    pair_idx as u64,
+                );
+                let word_pair =
+                    generate_word_shell_twin_in_profile(root_id, pair_idx, magnitude_band)
+                        .context("generating CalibrationFit Luna word-shell twin")?;
+                let rendered = word_pair.rendered_prompts();
+                let pair = word_pair.to_category_twin_pair();
+                let left_reference_response =
+                    synthesize_reference_word_problem_observation(&word_pair.left).response_text;
+                let right_reference_response =
+                    synthesize_reference_word_problem_observation(&word_pair.right).response_text;
+                rendered_twins.push(WsmExportedFitTwinRecord {
+                    pair_idx,
+                    pair_id: pair.pair_id.clone(),
+                    domain: CategoryDomainKind::Reduction,
+                    recipe: serde_json::to_value(word_pair.recipe)?,
+                    stratum_key: pair.stratum_key.clone(),
+                    target_side: pair.target_side(),
+                    left_expected_route: word_pair.left.world_spec.expected_route,
+                    right_expected_route: word_pair.right.world_spec.expected_route,
+                    left_reference_response,
+                    right_reference_response,
+                    rendered,
+                });
+                twins.push(pair);
             }
-            CategoryDomainKind::Reduction => {
-                let recipe = ReductionTwinRecipe::ALL[step % ReductionTwinRecipe::ALL.len()];
-                (
-                    generate_reduction_twin_pair(root_id, recipe),
-                    serde_json::to_value(recipe)?,
-                )
+            WsmWorldSource::Category => {
+                let domain = if pair_idx.is_multiple_of(2) {
+                    CategoryDomainKind::Discourse
+                } else {
+                    CategoryDomainKind::Reduction
+                };
+                let step = pair_idx / 2;
+                let root_id = LatentRootId::new(
+                    CategoryPartition::CalibrationFit,
+                    domain,
+                    seed,
+                    pair_idx as u64,
+                );
+                let (pair, recipe_val) = match domain {
+                    CategoryDomainKind::Discourse => {
+                        let recipe =
+                            DiscourseTwinRecipe::ALL[step % DiscourseTwinRecipe::ALL.len()];
+                        (
+                            generate_discourse_twin_pair(root_id, recipe),
+                            serde_json::to_value(recipe)?,
+                        )
+                    }
+                    CategoryDomainKind::Reduction => {
+                        let recipe =
+                            ReductionTwinRecipe::ALL[step % ReductionTwinRecipe::ALL.len()];
+                        (
+                            generate_reduction_twin_pair(root_id, recipe),
+                            serde_json::to_value(recipe)?,
+                        )
+                    }
+                };
+                let mut left_tape = pair.left_tape.reset_for_replay();
+                let mut right_tape = pair.right_tape.reset_for_replay();
+                let rendered = renderer
+                    .render_fit_only_twin(&pair, &mut left_tape, &mut right_tape)
+                    .context("rendering CalibrationFit twin for export-fit-bank")?;
+                let (left_expected_route, left_reference_response) =
+                    world_expected_route_and_reference(&pair.left);
+                let (right_expected_route, right_reference_response) =
+                    world_expected_route_and_reference(&pair.right);
+                rendered_twins.push(WsmExportedFitTwinRecord {
+                    pair_idx,
+                    pair_id: pair.pair_id.clone(),
+                    domain,
+                    recipe: recipe_val,
+                    stratum_key: pair.stratum_key.clone(),
+                    target_side: pair.target_side(),
+                    left_expected_route,
+                    right_expected_route,
+                    left_reference_response,
+                    right_reference_response,
+                    rendered,
+                });
+                twins.push(pair);
             }
-        };
-        let mut left_tape = pair.left_tape.reset_for_replay();
-        let mut right_tape = pair.right_tape.reset_for_replay();
-        let rendered = renderer
-            .render_fit_only_twin(&pair, &mut left_tape, &mut right_tape)
-            .context("rendering CalibrationFit twin for export-fit-bank")?;
-        let (left_expected_route, left_reference_response) =
-            world_expected_route_and_reference(&pair.left);
-        let (right_expected_route, right_reference_response) =
-            world_expected_route_and_reference(&pair.right);
-        rendered_twins.push(WsmExportedFitTwinRecord {
-            pair_idx,
-            pair_id: pair.pair_id.clone(),
-            domain,
-            recipe: recipe_val,
-            stratum_key: pair.stratum_key.clone(),
-            target_side: pair.target_side(),
-            left_expected_route,
-            right_expected_route,
-            left_reference_response,
-            right_reference_response,
-            rendered,
-        });
-        twins.push(pair);
+        }
     }
 
     let bank = export_calibration_fit_bank(
@@ -475,6 +531,8 @@ pub fn run_export_fit_bank_cmd(pairs: usize, seed: u64, out_json: &Path) -> Resu
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "partition": "calibration_fit",
+            "world_source": world_source.as_str(),
+            "magnitude_band": magnitude_band.as_str(),
             "seed": seed,
             "pairs": pairs,
             "out_json": out_json,
@@ -590,8 +648,11 @@ for line in sys.stdin:
             max_items: Some(1),
             independent_renderer: false,
             partition: "fresh".into(),
+            world_source: "category".into(),
+            magnitude_band: "mixed".into(),
             bank: None,
             register_mux_json: None,
+            tensor_vm_bundle_dir: None,
         })
         .expect_err("--partition fresh with --watch-cartridge must fail closed before worker spawn");
         assert!(
