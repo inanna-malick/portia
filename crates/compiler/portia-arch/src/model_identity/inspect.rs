@@ -397,6 +397,12 @@ pub fn verify_measured_worker_hello(
             let raw_cfg_val: serde_json::Value = serde_json::from_slice(&raw_cfg_bytes)
                 .with_context(|| format!("R2-19 invalid JSON in {}", cfg_path.display()))?;
             let cfg_model_types = extract_raw_config_model_types(&raw_cfg_val);
+            if cfg_model_types.is_empty() {
+                bail!(
+                    "R2-19 local config.json in {} is missing required `model_type`",
+                    dir.display()
+                );
+            }
             for mt in &cfg_model_types {
                 verify_config_model_type_compatible_with_family(mt, &hello_family_norm)?;
             }
@@ -454,6 +460,9 @@ pub fn verify_measured_worker_hello(
                 if cfg_u64("hidden_size").is_some_and(|d| hello.hidden_size != d)
                     || cfg_u64("num_hidden_layers").is_some_and(|l| hello.num_hidden_layers != l)
                     || cfg_u64("intermediate_size").is_some_and(|ff| hello.intermediate_size != ff)
+                    || cfg_u64("head_dim").is_some_and(|hd| hello.head_dim != hd)
+                    || cfg_u64("num_attention_heads").is_some_and(|hq| hello.num_attention_heads != hq)
+                    || cfg_u64("num_key_value_heads").is_some_and(|hkv| hello.num_key_value_heads != hkv)
                     || cfg_u64("vocab_size").is_some_and(|v| hello.vocab_size != v)
                 {
                     bail!(
