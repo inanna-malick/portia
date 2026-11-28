@@ -342,6 +342,32 @@ pub(super) fn snapshot_workspace(
     Ok((ws, repo, wc_commit))
 }
 
+/// Refresh stale working copy and snapshot both already-tracked edits and any non-ignored,
+/// patch-eligible untracked workspace files (`<= 1 MiB` UTF-8 text without NUL bytes, or valid
+/// in-tree relative symlinks; excluding `TRACKED_GIT_EXCLUDE_PATTERNS`, `.gitignore`, and binary
+/// scratch artifacts).
+pub(super) fn snapshot_workspace_tracking_eligible(
+    repo_root: &Path,
+    ws_path: &Path,
+    allow_permission_fallback: bool,
+) -> VcsResult<(Workspace, Arc<ReadonlyRepo>, Commit)> {
+    let settings = build_user_settings()?;
+    let (ws, repo) = load_workspace_and_repo(&settings, ws_path)?;
+    let wc_commit = workspace_wc_commit(&repo, ws.workspace_name())?;
+    let eligible = match wc_commit.tree() {
+        Ok(wc_tree) => {
+            crate::sandbox::guest_exec::standalone_vcs::collect_patch_eligible_untracked_repo_paths(
+                repo_root,
+                ws_path,
+                &wc_tree,
+            )
+        }
+        Err(_) => Vec::new(),
+    };
+    let matcher = jj_lib::matchers::FilesMatcher::new(&eligible);
+    snapshot_workspace(repo_root, ws_path, &matcher, allow_permission_fallback)
+}
+
 fn parse_commit_id(rev_hex: &str, label: &str) -> VcsResult<CommitId> {
     let trimmed = rev_hex.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {

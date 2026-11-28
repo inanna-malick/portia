@@ -17,7 +17,7 @@ use tokio::io::AsyncReadExt as _;
 
 use super::snapshot::{
     build_user_settings, load_commit_ensuring_imported, load_workspace_and_repo,
-    resolve_ws_dir_path, snapshot_workspace,
+    resolve_ws_dir_path, snapshot_workspace, snapshot_workspace_tracking_eligible,
 };
 async fn read_file_bounded_async(
     store: &Store,
@@ -511,7 +511,7 @@ pub(super) fn op_extract_git_patch_against_base(
     repo_root: &Path,
     base_git_rev: &str,
 ) -> VcsResult<VcsGuestReply> {
-    let (_ws, repo, wc_commit) = snapshot_workspace(repo_root, repo_root, &NothingMatcher, true)?;
+    let (_ws, repo, wc_commit) = snapshot_workspace_tracking_eligible(repo_root, repo_root, true)?;
     let base_commit = load_commit_ensuring_imported(&repo, base_git_rev, "base_git_rev")?;
     let base_tree = base_commit
         .tree()

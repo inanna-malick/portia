@@ -82,9 +82,11 @@ pub(super) fn exec_vcs_op(repo_root: &Path, op: VcsGuestOp) -> VcsGuestReply {
             explicit_base_git_rev.as_deref(),
             &root_slug,
         ),
-        VcsGuestOp::TrackWorkspacePaths { ws_dir, paths } => {
-            op_track_workspace_paths(repo_root, &ws_dir, &paths)
-        }
+        VcsGuestOp::TrackWorkspacePaths {
+            ws_dir,
+            paths,
+            patch_eligible_only,
+        } => op_track_workspace_paths(repo_root, &ws_dir, &paths, patch_eligible_only),
         VcsGuestOp::ListUntrackedWorkspaceFiles { ws_dir } => {
             op_list_untracked_workspace_files(repo_root, &ws_dir)
         }

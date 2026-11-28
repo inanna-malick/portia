@@ -150,6 +150,8 @@ pub enum VcsGuestOp {
     TrackWorkspacePaths {
         ws_dir: String,
         paths: Vec<WorkspaceRelPath>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        patch_eligible_only: bool,
     },
     ListUntrackedWorkspaceFiles {
         ws_dir: String,

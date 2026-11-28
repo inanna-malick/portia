@@ -20,6 +20,34 @@ impl<P: GuestExecPort> JjSandbox<P> {
             VcsGuestOp::TrackWorkspacePaths {
                 ws_dir: self.active_rel_dir().to_string(),
                 paths: filtered,
+                patch_eligible_only: false,
+            },
+        )
+        .await
+    }
+
+    /// Track non-ignored, patch-eligible untracked workspace files (`<= 1 MiB` UTF-8 text without
+    /// NUL bytes, or valid in-tree relative symlinks) permitted by `self.lease.owned_paths`.
+    pub(super) async fn track_eligible_untracked_workspace_files(
+        &self,
+    ) -> Result<(), SandboxError> {
+        if self.lease.read_only {
+            return Ok(());
+        }
+        let untracked = self.list_untracked_workspace_files().await?;
+        let permitted: Vec<WorkspaceRelPath> = untracked
+            .into_iter()
+            .filter(|p| p.as_str() != "." && self.lease.owned_paths.permits_write(p))
+            .collect();
+        if permitted.is_empty() {
+            return Ok(());
+        }
+        self.dispatch_vcs_unit(
+            "track_workspace_paths",
+            VcsGuestOp::TrackWorkspacePaths {
+                ws_dir: self.active_rel_dir().to_string(),
+                paths: permitted,
+                patch_eligible_only: true,
             },
         )
         .await

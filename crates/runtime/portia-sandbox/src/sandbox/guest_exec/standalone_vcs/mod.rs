@@ -18,6 +18,9 @@ pub use self::ownership::{
     verify_sandbox_vcs_ownership, DisposableSandboxDir, ExoSandboxSentinelV2,
     FlightWorkspaceSource, EXO_SANDBOX_SENTINEL_FILENAME, EXO_SANDBOX_SENTINEL_SCHEMA_V2,
 };
+pub(in crate::sandbox::guest_exec) use self::patch_export::{
+    is_excluded_patch_rel_path, MAX_PATCH_BLOB_BYTES,
+};
 pub use self::patch_export::{export_clean_workspace_patch, sanitize_unified_git_patch};
 pub use self::replay_archive::{
     archive_vcs_replay_tar_gz, list_local_jj_op_log_ids, restore_local_jj_op_and_checkout,
@@ -26,18 +29,21 @@ pub use self::replay_archive::{
 pub use self::reset::preinit_reset_workspace;
 
 use crate::sandbox::TRACKED_GIT_EXCLUDE_PATTERNS;
+use crate::types::WorkspaceRelPath;
 use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
 use jj_lib::gitignore::GitIgnoreFile;
-use jj_lib::matchers::{EverythingMatcher, Matcher, NothingMatcher};
+use jj_lib::matchers::{EverythingMatcher, FilesMatcher, Matcher};
+use jj_lib::merged_tree::MergedTree;
 use jj_lib::repo::{ReadonlyRepo, Repo as _, StoreFactories};
+use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::settings::UserSettings;
-use jj_lib::working_copy::SnapshotOptions;
+use jj_lib::working_copy::{SnapshotError, SnapshotOptions};
 use jj_lib::workspace::{
     default_working_copy_factories, DefaultWorkspaceLoaderFactory, Workspace,
     WorkspaceLoaderFactory as _,
 };
 use pollster::FutureExt as _;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -104,6 +110,13 @@ pub(super) fn load_local_jj_workspace(workspace_root: &Path) -> Result<Workspace
 }
 
 pub(super) fn build_workspace_base_ignores(workspace_root: &Path) -> Arc<GitIgnoreFile> {
+    build_workspace_base_ignores_with_unreadable(workspace_root, &[])
+}
+
+fn build_workspace_base_ignores_with_unreadable(
+    workspace_root: &Path,
+    extra_unreadable_dirs: &[String],
+) -> Arc<GitIgnoreFile> {
     let mut ignores = GitIgnoreFile::empty();
     let builtin_text = TRACKED_GIT_EXCLUDE_PATTERNS.join("\n");
     if let Ok(chained) = ignores.chain("", Path::new(".git/info/exclude"), builtin_text.as_bytes())
@@ -119,7 +132,292 @@ pub(super) fn build_workspace_base_ignores(workspace_root: &Path) -> Arc<GitIgno
     if let Ok(chained) = ignores.chain_with_file("", workspace_root.join(".gitignore")) {
         ignores = chained;
     }
+    if !extra_unreadable_dirs.is_empty() {
+        let mut dyn_lines = String::new();
+        for rel in extra_unreadable_dirs {
+            dyn_lines.push('/');
+            dyn_lines.push_str(rel.trim_matches('/'));
+            dyn_lines.push_str("/\n");
+        }
+        if let Ok(chained) = ignores.chain("", Path::new(".exo_unreadable"), dyn_lines.as_bytes()) {
+            ignores = chained;
+        }
+    }
     ignores
+}
+
+fn is_recoverable_snapshot_err(err: &SnapshotError) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            ) {
+                return true;
+            }
+            #[cfg(unix)]
+            if let Some(raw) = io_err.raw_os_error() {
+                if raw == nix::errno::Errno::EACCES as i32 || raw == nix::errno::Errno::EPERM as i32
+                {
+                    return true;
+                }
+            }
+        }
+        cur = e.source();
+    }
+    matches!(
+        err,
+        SnapshotError::InvalidUtf8Path { .. } | SnapshotError::InvalidUtf8SymlinkTarget { .. }
+    )
+}
+
+fn find_unreadable_dirs_in_ws(ws_path: &Path) -> Vec<String> {
+    let mut unreadable = Vec::new();
+    let walker = walkdir::WalkDir::new(ws_path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !matches!(name.as_ref(), ".git" | ".jj")
+        });
+    for item in walker {
+        if let Err(w_err) = item {
+            if let Some(p) = w_err.path() {
+                if let Ok(rel) = p.strip_prefix(ws_path) {
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    if !s.is_empty() {
+                        unreadable.push(s);
+                    }
+                }
+            }
+        }
+    }
+    unreadable
+}
+
+pub(in crate::sandbox::guest_exec) fn normalize_untracked_file_mode_for_jj(disk_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::symlink_metadata(disk_path) {
+            if meta.is_file() {
+                let raw_mode = meta.permissions().mode() & 0o777;
+                if (raw_mode & 0o644) != 0o644 {
+                    let target_mode = if raw_mode & 0o111 != 0 { 0o755 } else { 0o644 };
+                    let _ = std::fs::set_permissions(
+                        disk_path,
+                        std::fs::Permissions::from_mode(target_mode),
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = disk_path;
+    }
+}
+
+fn is_always_pruned_untracked_dir(name: &str, at_workspace_root: bool) -> bool {
+    if matches!(
+        name,
+        ".git"
+            | ".jj"
+            | "node_modules"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".hypothesis"
+            | ".tox"
+            | ".nox"
+            | "htmlcov"
+            | ".gocache"
+            | ".vulture-cache"
+            | ".vitest"
+            | ".turbo"
+    ) || name.starts_with(".exo_")
+        || matches!(name, ".exo_workspaces" | ".exo_spill")
+        || name.ends_with(".egg-info")
+    {
+        return true;
+    }
+    at_workspace_root && matches!(name, "target" | "dist" | "build")
+}
+
+/// Discover non-ignored untracked files/symlinks inside `ws_path`, chaining
+/// [`TRACKED_GIT_EXCLUDE_PATTERNS`], `<primary_repo_root>/.git/info/exclude`, and per-directory
+/// `.gitignore` files while skipping unreadable `0000` directories cleanly (`ADR-07`).
+pub(in crate::sandbox::guest_exec) fn collect_non_ignored_untracked_workspace_paths(
+    primary_repo_root: &Path,
+    ws_path: &Path,
+    tracked_paths: &HashSet<String>,
+) -> Vec<WorkspaceRelPath> {
+    let mut root_ignores = GitIgnoreFile::empty();
+    let builtin_text = TRACKED_GIT_EXCLUDE_PATTERNS.join("\n");
+    if let Ok(chained) =
+        root_ignores.chain("", Path::new(".git/info/exclude"), builtin_text.as_bytes())
+    {
+        root_ignores = chained;
+    }
+    if let Ok(git_repo) = open_local_gix_repo(primary_repo_root) {
+        let exclude_path = git_repo.git_dir().join("info/exclude");
+        if let Ok(chained) = root_ignores.chain_with_file("", exclude_path) {
+            root_ignores = chained;
+        }
+    }
+
+    fn walk_dir(
+        cur_dir: &Path,
+        rel_prefix: &str,
+        tracked_paths: &HashSet<String>,
+        parent_ignores: &Arc<GitIgnoreFile>,
+        out: &mut Vec<WorkspaceRelPath>,
+    ) {
+        let local_ignores = parent_ignores
+            .chain_with_file(rel_prefix, cur_dir.join(".gitignore"))
+            .unwrap_or_else(|_| Arc::clone(parent_ignores));
+        let Ok(entries) = std::fs::read_dir(cur_dir) else {
+            return;
+        };
+        let mut sorted: Vec<std::fs::DirEntry> = entries.filter_map(Result::ok).collect();
+        sorted.sort_by_key(|e| e.file_name());
+        let at_root = rel_prefix.is_empty();
+
+        for entry in sorted {
+            let fname_os = entry.file_name();
+            let Some(name) = fname_os.to_str() else {
+                continue;
+            };
+            if matches!(name, ".git" | ".jj") {
+                continue;
+            }
+            let rel = if at_root {
+                name.to_owned()
+            } else {
+                format!("{rel_prefix}{name}")
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if is_always_pruned_untracked_dir(name, at_root) {
+                    continue;
+                }
+                let dir_slash = format!("{rel}/");
+                if local_ignores.matches(&dir_slash) || local_ignores.matches(&rel) {
+                    continue;
+                }
+                walk_dir(&entry.path(), &dir_slash, tracked_paths, &local_ignores, out);
+            } else if ft.is_file() {
+                if tracked_paths.contains(&rel)
+                    || local_ignores.matches(&rel)
+                    || name.starts_with(".exo_")
+                    || name.starts_with(".coverage")
+                    || name == "coverage.out"
+                    || name.ends_with(".pyc")
+                    || name.ends_with(".pyo")
+                    || name.ends_with(".test")
+                {
+                    continue;
+                }
+                if let Ok(rel_path) = WorkspaceRelPath::new(rel) {
+                    out.push(rel_path);
+                }
+            } else if ft.is_symlink() {
+                let dir_slash = format!("{rel}/");
+                if tracked_paths.contains(&rel)
+                    || local_ignores.matches(&rel)
+                    || local_ignores.matches(&dir_slash)
+                    || is_preserved_cache_dir_name(name)
+                    || name.starts_with(".exo_")
+                {
+                    continue;
+                }
+                if let Ok(rel_path) = WorkspaceRelPath::new(rel) {
+                    out.push(rel_path);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk_dir(ws_path, "", tracked_paths, &root_ignores, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Check whether an untracked workspace entry on disk is eligible for automatic patch/checkpoint
+/// tracking (`!is_excluded_patch_rel_path`, `<= 1 MiB` UTF-8 text without NUL bytes, or a valid
+/// in-tree relative symlink), normalizing `0o600` temp-file modes to `0o644` / `0o755`.
+pub(in crate::sandbox::guest_exec) fn is_patch_eligible_untracked_disk_entry(
+    ws_path: &Path,
+    rel: &WorkspaceRelPath,
+) -> bool {
+    let rel_str = rel.as_str();
+    if rel_str == "." || is_excluded_patch_rel_path(rel_str, false) {
+        return false;
+    }
+    let disk_path = ws_path.join(rel_str);
+    let Ok(meta) = std::fs::symlink_metadata(&disk_path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_file() {
+        if usize::try_from(meta.len()).map_or(true, |len| len > MAX_PATCH_BLOB_BYTES) {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&disk_path) else {
+            return false;
+        };
+        if bytes.len() > MAX_PATCH_BLOB_BYTES
+            || bytes.contains(&0u8)
+            || std::str::from_utf8(&bytes).is_err()
+        {
+            return false;
+        }
+        normalize_untracked_file_mode_for_jj(&disk_path);
+        true
+    } else if ft.is_symlink() {
+        let Ok(link_target) = std::fs::read_link(&disk_path) else {
+            return false;
+        };
+        let Some(target_str) = link_target.to_str() else {
+            return false;
+        };
+        if target_str.len() > MAX_PATCH_BLOB_BYTES || target_str.as_bytes().contains(&0u8) {
+            return false;
+        }
+        let parent_depth = rel_str.bytes().filter(|&b| b == b'/').count();
+        validate_link_target_stays_within_root(&link_target, parent_depth).is_ok()
+    } else {
+        false
+    }
+}
+
+pub(in crate::sandbox::guest_exec) fn collect_patch_eligible_untracked_repo_paths(
+    primary_repo_root: &Path,
+    ws_path: &Path,
+    wc_tree: &MergedTree,
+) -> Vec<RepoPathBuf> {
+    let mut tracked: HashSet<String> = HashSet::new();
+    for (repo_path, val_res) in wc_tree.entries() {
+        if val_res.is_ok() {
+            tracked.insert(repo_path.into_internal_string());
+        }
+    }
+    collect_non_ignored_untracked_workspace_paths(primary_repo_root, ws_path, &tracked)
+        .into_iter()
+        .filter(|rel| is_patch_eligible_untracked_disk_entry(ws_path, rel))
+        .filter_map(|rel| RepoPathBuf::from_internal_string(rel.as_str().to_owned()).ok())
+        .collect()
 }
 
 pub(super) fn snapshot_and_export_local_jj(
@@ -139,11 +437,6 @@ pub(super) fn snapshot_and_export_local_jj(
         .settings()
         .get_string("snapshot.auto-track")
         .is_ok_and(|v| v.trim() == "none()");
-    let matcher: &dyn Matcher = if auto_track_none {
-        &NothingMatcher
-    } else {
-        &EverythingMatcher
-    };
     let base_ignores = build_workspace_base_ignores(&primary_canon);
 
     let ws_name = ws.workspace_name().to_owned();
@@ -151,6 +444,32 @@ pub(super) fn snapshot_and_export_local_jj(
         .repo_loader()
         .load_at_head()
         .map_err(|e| format!("load_at_head: {e}"))?;
+    let wc_id = repo
+        .view()
+        .get_wc_commit_id(&ws_name)
+        .ok_or_else(|| format!("no working-copy commit for {}", ws_name.as_str()))?
+        .clone();
+    let wc = repo
+        .store()
+        .get_commit(&wc_id)
+        .map_err(|e| format!("load working-copy commit: {e}"))?;
+
+    let eligible_repo_paths = if auto_track_none {
+        match wc.tree() {
+            Ok(wc_tree) => {
+                collect_patch_eligible_untracked_repo_paths(&primary_canon, ws_dir, &wc_tree)
+            }
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let files_matcher = FilesMatcher::new(&eligible_repo_paths);
+    let matcher: &dyn Matcher = if auto_track_none {
+        &files_matcher
+    } else {
+        &EverythingMatcher
+    };
 
     let mut locked_ws = ws
         .start_working_copy_mutation()
@@ -161,27 +480,58 @@ pub(super) fn snapshot_and_export_local_jj(
         start_tracking_matcher: matcher,
         max_new_file_size: SNAPSHOT_MAX_NEW_FILE_BYTES,
     };
-    let (new_tree_id, _) = locked_ws
-        .locked_wc()
-        .snapshot(&snap_opts)
-        .block_on()
-        .map_err(|e| format!("snapshot working copy: {e}"))?;
-    let wc_id = repo
-        .view()
-        .get_wc_commit_id(&ws_name)
-        .ok_or_else(|| format!("no working-copy commit for {}", ws_name.as_str()))?;
-    let wc = repo
-        .store()
-        .get_commit(wc_id)
-        .map_err(|e| format!("load working-copy commit: {e}"))?;
+    let snap_outcome = match locked_ws.locked_wc().snapshot(&snap_opts).block_on() {
+        Ok(ok) => Ok(ok),
+        Err(first_err) if is_recoverable_snapshot_err(&first_err) => {
+            let unreadable = find_unreadable_dirs_in_ws(ws_dir);
+            if !unreadable.is_empty() {
+                let retry_ignores =
+                    build_workspace_base_ignores_with_unreadable(&primary_canon, &unreadable);
+                let retry_opts = SnapshotOptions {
+                    base_ignores: retry_ignores,
+                    progress: None,
+                    start_tracking_matcher: matcher,
+                    max_new_file_size: SNAPSHOT_MAX_NEW_FILE_BYTES,
+                };
+                locked_ws.locked_wc().snapshot(&retry_opts).block_on()
+            } else {
+                Err(first_err)
+            }
+        }
+        Err(err) => Err(err),
+    };
+    let new_tree_id = match snap_outcome {
+        Ok((tid, _)) => tid,
+        Err(err) if is_recoverable_snapshot_err(&err) => {
+            drop(locked_ws);
+            return Ok(repo);
+        }
+        Err(err) => return Err(format!("snapshot working copy: {err}")),
+    };
     if &new_tree_id != wc.tree_id() {
         let mut tx = repo.start_transaction();
-        let rewritten = tx
-            .repo_mut()
-            .rewrite_commit(&wc)
-            .set_tree_id(new_tree_id)
-            .write()
-            .map_err(|e| format!("rewrite working-copy commit: {e}"))?;
+        let mut rewritten_opt = None;
+        for sec_bump in 0i64..16 {
+            let mut builder = tx
+                .repo_mut()
+                .rewrite_commit(&wc)
+                .set_tree_id(new_tree_id.clone());
+            if sec_bump > 0 {
+                let mut sig = builder.committer().clone();
+                sig.timestamp.timestamp.0 = sig.timestamp.timestamp.0.saturating_add(sec_bump * 1000);
+                builder = builder.set_committer(sig);
+            }
+            match builder.write() {
+                Ok(c) => {
+                    rewritten_opt = Some(c);
+                    break;
+                }
+                Err(err) if sec_bump < 15 && err.to_string().contains("already exists") => continue,
+                Err(err) => return Err(format!("rewrite working-copy commit: {err}")),
+            }
+        }
+        let rewritten = rewritten_opt
+            .ok_or_else(|| "exhausted committer timestamp collision retries".to_string())?;
         tx.repo_mut()
             .set_wc_commit(ws_name, rewritten.id().clone())
             .map_err(|e| format!("set working-copy commit: {e}"))?;

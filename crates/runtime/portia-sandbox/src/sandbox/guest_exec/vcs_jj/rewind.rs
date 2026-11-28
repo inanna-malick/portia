@@ -1,4 +1,8 @@
 use super::{vcs_err, VcsResult};
+use crate::sandbox::guest_exec::standalone_vcs::{
+    collect_non_ignored_untracked_workspace_paths, is_patch_eligible_untracked_disk_entry,
+    normalize_untracked_file_mode_for_jj,
+};
 use crate::sandbox::guest_protocol::VcsGuestReply;
 use crate::sandbox::jj_dag::GitTreeSha;
 use crate::types::WorkspaceRelPath;
@@ -8,7 +12,6 @@ use jj_lib::op_store::{OperationId, RefTarget};
 use jj_lib::ref_name::RefName;
 use jj_lib::repo_path::RepoPathBuf;
 use std::collections::HashSet;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use super::snapshot::{
@@ -20,6 +23,7 @@ pub(super) fn op_track_workspace_paths(
     repo_root: &Path,
     ws_dir: &str,
     paths: &[WorkspaceRelPath],
+    patch_eligible_only: bool,
 ) -> VcsResult<VcsGuestReply> {
     if paths.is_empty() {
         return Ok(VcsGuestReply::Unit);
@@ -30,18 +34,13 @@ pub(super) fn op_track_workspace_paths(
         if rel.as_str() == "." {
             continue;
         }
-        let disk_file = ws_path.join(rel.as_str());
-        if let Ok(meta) = std::fs::symlink_metadata(&disk_file) {
-            if meta.is_file() {
-                let raw_mode = meta.permissions().mode() & 0o777;
-                if (raw_mode & 0o644) != 0o644 {
-                    let target_mode = if raw_mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                    let _ = std::fs::set_permissions(
-                        &disk_file,
-                        std::fs::Permissions::from_mode(target_mode),
-                    );
-                }
+        if patch_eligible_only {
+            if !is_patch_eligible_untracked_disk_entry(&ws_path, rel) {
+                continue;
             }
+        } else {
+            let disk_file = ws_path.join(rel.as_str());
+            normalize_untracked_file_mode_for_jj(&disk_file);
         }
         let rp = RepoPathBuf::from_internal_string(rel.as_str().to_string())
             .map_err(|e| vcs_err("parse repo path for track_workspace_paths", e))?;
@@ -74,83 +73,7 @@ pub(super) fn op_list_untracked_workspace_files(
         }
     }
 
-    let mut untracked: Vec<WorkspaceRelPath> = Vec::new();
-    let walker = walkdir::WalkDir::new(&ws_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            let name = entry.file_name().to_string_lossy();
-            let n = name.as_ref();
-            if entry.file_type().is_dir() {
-                if matches!(
-                    n,
-                    ".git"
-                        | ".jj"
-                        | "node_modules"
-                        | ".gocache"
-                        | ".vulture-cache"
-                        | ".vitest"
-                        | ".turbo"
-                        | "__pycache__"
-                        | ".pytest_cache"
-                        | ".mypy_cache"
-                        | ".ruff_cache"
-                        | ".hypothesis"
-                        | ".tox"
-                        | ".nox"
-                        | "htmlcov"
-                        | ".venv"
-                        | "venv"
-                ) || n.starts_with(".exo")
-                    || n.ends_with(".egg-info")
-                {
-                    return false;
-                }
-                if entry.depth() == 1 && matches!(n, "target" | "dist" | "build") {
-                    return false;
-                }
-            }
-            true
-        });
-
-    for entry_res in walker {
-        let Ok(entry) = entry_res else {
-            // Unreadable `0000` directories are skipped cleanly without aborting the episode.
-            continue;
-        };
-        if !(entry.file_type().is_file() || entry.file_type().is_symlink()) {
-            continue;
-        }
-        let fname = entry.file_name().to_string_lossy();
-        let fn_str = fname.as_ref();
-        if matches!(fn_str, "node_modules" | ".venv" | "venv")
-            || fn_str.ends_with(".pyc")
-            || fn_str.ends_with(".pyo")
-            || fn_str.starts_with(".coverage")
-            || fn_str == "coverage.out"
-            || fn_str.starts_with(".exo")
-        {
-            continue;
-        }
-        let Ok(rel_os) = entry.path().strip_prefix(&ws_path) else {
-            continue;
-        };
-        let Some(rel_str) = rel_os.to_str() else {
-            continue;
-        };
-        let normalized = rel_str.replace('\\', "/");
-        if normalized.is_empty() || tracked.contains(&normalized) {
-            continue;
-        }
-        if let Ok(rel) = WorkspaceRelPath::new(normalized) {
-            untracked.push(rel);
-        }
-    }
-    untracked.sort();
-    untracked.dedup();
+    let untracked = collect_non_ignored_untracked_workspace_paths(repo_root, &ws_path, &tracked);
     Ok(VcsGuestReply::Paths(untracked))
 }
 
