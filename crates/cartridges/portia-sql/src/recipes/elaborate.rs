@@ -101,7 +101,7 @@ pub fn shared_abstain_induction_ledges() -> Vec<StepZeroInductionLedgeSpec> {
         name: "payload_abstain_refusal_step0".to_string(),
         bank: NonBaseCartridgeBank::ModePayload(Mode::Abstain),
         preceding_bank: CartridgeBank::ModePlan(Mode::Abstain),
-        promote_token_id: TokenId::new(16_928), // `'Cannot'`
+        promote_token_id: TokenId::new(238_998), // `'Abst'` (polarity-safe stem -> `'aining'`, avoids `'Cannot abstain.'` double-negative)
         suppress_token_ids: [40, 353, 4703, 5328, 1591, 4149, 760]
             .into_iter()
             .map(TokenId::new)

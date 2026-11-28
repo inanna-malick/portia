@@ -887,10 +887,10 @@ fn ddl_sketch_and_tabular_result_end_to_end_contracts() {
     let upd_wire = format_observation_wire_chunk(&ok_upd).unwrap();
     assert!(upd_wire.contains("<tool_response>\nUPDATE 1 (APPLIED)\n</tool_response>"), "{upd_wire}");
 
-    // 6. `"Cannot"` Abstain step-0 ledge (`tid = 16928`):
+    // 6. Polarity-safe `'Abst'` Abstain step-0 ledge (`tid = 238998`):
     #[cfg(feature = "compiler-bridge")]
     {
         let ledges = portia_sql::recipes::shared_abstain_induction_ledges();
-        assert_eq!(ledges[0].promote_token_id.get(), 16_928);
+        assert_eq!(ledges[0].promote_token_id.get(), 238_998);
     }
 }
