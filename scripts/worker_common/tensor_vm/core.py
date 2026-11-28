@@ -754,43 +754,85 @@ def make_step_fn(
     )
 
 
+def _compose_ro_step_slim_fn(
+    pre_fn: Callable[..., tuple[torch.Tensor, ...]],
+    uop_fn: Callable[..., tuple[torch.Tensor, ...]],
+    post_fn: Callable[..., tuple[torch.Tensor, ...]],
+) -> Callable[..., tuple[torch.Tensor, ...]]:
+    mark_step = torch.compiler.cudagraph_mark_step_begin
+
+    def _ro_step_slim_fn(*all_args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        (
+            tids, act_m, lane_mode, stack_ram, regs, acc, bool_kw,
+            emit_queue, emit_len, emit_pos, draining, last_emit,
+            layout_state, kw_state, struct_state, aux_state, json_state, cur_word_hash,
+            counters, kw_counters, turn_state, in_assistant, p_latch_st,
+            z_acc, z_regs, z_op, idx16, idx128, p6, cands32,
+            lexer_table, tok_constraint_bits, tok_ifeval_cls, turn_state_flags, turn_events, turn_next_state,
+            layout_deltas, layout_next_state, struct_deltas, struct_next_state, aux_deltas, aux_next_state,
+            json_next_state, kw_deltas, kw_next_state, prompt_latch_rule_hits, prompt_latch_next_state,
+            alu_pow10, alu_frac_scale, alu_op_prec, alu_uop_fsm, bool_kw_trans,
+            emit_symbols, emit_head_space, emit_head_nospace, emit_full3, emit_frac_tail,
+        ) = all_args
+        mark_step()
+        pre_out = pre_fn(
+            tids, act_m, lane_mode, stack_ram, regs, acc, bool_kw,
+            emit_queue, emit_len, emit_pos, draining, last_emit,
+            layout_state, kw_state, struct_state, aux_state, json_state, cur_word_hash,
+            counters, kw_counters, turn_state, in_assistant, p_latch_st,
+            z_acc, z_regs,
+            lexer_table, tok_constraint_bits, tok_ifeval_cls, turn_state_flags, turn_events, turn_next_state,
+            layout_deltas, layout_next_state, struct_deltas, struct_next_state, aux_deltas, aux_next_state,
+            json_next_state, kw_deltas, kw_next_state, prompt_latch_rule_hits, prompt_latch_next_state,
+        )
+        (
+            row, run_alu, oob_dr, lane_mode, stack_ram, regs, acc, bool_kw,
+            emit_queue, emit_len, emit_pos, draining, last_emit,
+            layout_state, kw_state, struct_state, aux_state, json_state, cur_word_hash,
+            counters, kw_counters, turn_state, in_assistant, p_latch_st,
+        ) = tuple(x.clone() for x in pre_out)
+        for s in range(6):
+            ks, a0s, a1s = row[:, s].contiguous(), row[:, 6 + s].contiguous(), row[:, 12 + s].contiguous()
+            mark_step()
+            u_out = uop_fn(
+                run_alu, lane_mode, ks, a0s, a1s,
+                stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining,
+                z_acc, z_regs, z_op, idx16, idx128, p6, cands32,
+                alu_pow10, alu_frac_scale, alu_op_prec, alu_uop_fsm, bool_kw_trans,
+                emit_symbols, emit_head_space, emit_head_nospace, emit_full3, emit_frac_tail,
+            )
+            stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining = tuple(x.clone() for x in u_out)
+        mark_step()
+        p_out = post_fn(
+            run_alu, oob_dr, lane_mode, stack_ram, acc, regs, emit_queue,
+            emit_len, emit_pos, draining, last_emit, z_acc, z_regs,
+        )
+        stack_ram, acc, regs, emit_len, emit_pos, draining, last_emit = tuple(x.clone() for x in p_out)
+        return (
+            lane_mode, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining, last_emit,
+            layout_state, kw_state, struct_state, aux_state, json_state, cur_word_hash,
+            counters, kw_counters, turn_state, in_assistant, p_latch_st,
+        )
+
+    return _ro_step_slim_fn
+
+
 def build_compiled_cuda_step_fn(
     vocab_size: int, mode: int, div_mode: int, dyck_out: int, sort_sep: int,
     step_key: tuple[Any, ...], sample_dyn: tuple[torch.Tensor, ...], const_args: tuple[torch.Tensor, ...],
 ) -> Callable[..., tuple[torch.Tensor, ...]]:
     ensure_triton_cuda_env()
-    pair = _COMPILED_STEP_CACHE.get(step_key)
-    if pair is None:
-        c_pre = torch.compile(make_pre_fn(vocab_size, False, mode), dynamic=False)
-        c_uop = torch.compile(make_uop_fn(mode, div_mode, dyck_out, sort_sep), dynamic=False)
-        c_post = torch.compile(post_uop_ssa, dynamic=False)
-        comp_fn = _compose_step_slim_fn(c_pre, c_uop, c_post)
-        with torch.no_grad():
+    cached = _COMPILED_STEP_CACHE.get(step_key)
+    if cached is not None:
+        return cached
+    is_cuda = sample_dyn[0].device.type == "cuda"
+    comp_mode = "reduce-overhead" if is_cuda else "default"
+    c_pre = torch.compile(make_pre_fn(vocab_size, False, mode), mode=comp_mode, dynamic=False)
+    c_uop = torch.compile(make_uop_fn(mode, div_mode, dyck_out, sort_sep), mode=comp_mode, dynamic=False)
+    c_post = torch.compile(post_uop_ssa, mode=comp_mode, dynamic=False)
+    comp_fn = _compose_ro_step_slim_fn(c_pre, c_uop, c_post) if is_cuda else _compose_step_slim_fn(c_pre, c_uop, c_post)
+    with torch.no_grad():
+        for _ in range(3 if is_cuda else 1):
             _ = comp_fn(*sample_dyn, *const_args)
-        pair = comp_fn
-        _COMPILED_STEP_CACHE[step_key] = pair
-    comp_fn = pair
-    if sample_dyn[0].device.type != "cuda":
-        return comp_fn
-    try:
-        dev = sample_dyn[0].device
-        g_in = tuple(x.clone().contiguous() for x in sample_dyn)
-        s = torch.cuda.Stream(device=dev)
-        s.wait_stream(torch.cuda.current_stream(device=dev))
-        with torch.cuda.stream(s), torch.no_grad():
-            for _ in (0, 1):
-                _ = comp_fn(*g_in, *const_args)
-        torch.cuda.current_stream(device=dev).wait_stream(s)
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=s), torch.no_grad():
-            g_out = comp_fn(*g_in, *const_args)
-
-        def _graph_step(*all_args: torch.Tensor) -> tuple[torch.Tensor, ...]:
-            for dst, src in zip(g_in, all_args[:23]):
-                dst.copy_(src)
-            g.replay()
-            return tuple(o.clone() for o in g_out)
-
-        return _graph_step
-    except Exception:
-        return comp_fn
+    _COMPILED_STEP_CACHE[step_key] = comp_fn
+    return comp_fn
