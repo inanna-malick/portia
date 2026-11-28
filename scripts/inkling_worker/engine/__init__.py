@@ -44,6 +44,7 @@ from worker_common.grammar import (
     build_ll_tokenizer,
 )
 from worker_common.inkling_loop_pass import (
+    VISIT_41_COMMITMENT_IDX,
     LayerVisitResult,
     VisitCallContext,
     execute_visit_subblocks,
