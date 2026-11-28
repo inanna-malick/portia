@@ -4302,6 +4302,7 @@ version = "0.1.0"
 dependencies = [
  "lark-bpe-proptest",
  "proptest",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

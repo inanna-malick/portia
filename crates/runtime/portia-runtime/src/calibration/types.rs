@@ -316,6 +316,24 @@ pub fn classify_payload_capture_boundaries(
                 .entry(body_tokens.len() / 2)
                 .or_insert(CaptureBoundary::Background);
         }
+    } else if full_body.starts_with("RETURN rows\n") || full_body.starts_with("RETURN empty\n") {
+        if body_tokens.len() > 1 {
+            positions.insert(1, CaptureBoundary::Field);
+        }
+        if body_tokens.len() > 2 {
+            let interior_len = body_tokens.len() - 2;
+            let stride = (interior_len / 8).max(1);
+            let mut pos = 2usize;
+            while pos < body_tokens.len() {
+                positions
+                    .entry(pos)
+                    .or_insert(CaptureBoundary::Background);
+                pos += stride;
+            }
+            positions
+                .entry((body_tokens.len() / 2).max(2))
+                .or_insert(CaptureBoundary::Background);
+        }
     } else if body_tokens.len() >= 2 && body_tokens[0].1.trim().eq_ignore_ascii_case("SELECT") {
         let second = body_tokens[1].1.trim_start();
         let starts_ident = second

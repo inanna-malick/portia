@@ -1,7 +1,7 @@
 //! `llguidance` [`portia_core::GrammarCartridgeSpec`] compilation for [`EpistemicSqlGrammarCartridge`].
 
 use anyhow::{bail, Result};
-use portia_core::{GrammarCartridgeSpec, Mode, PriorReadState, ResultRowPresence};
+use portia_core::{GrammarCartridgeSpec, Mode};
 
 use super::automaton::EpistemicSqlGrammarCartridge;
 use crate::grammar_trie::lark::{
@@ -57,10 +57,23 @@ pub fn compile_epistemic_span_grammar(
             let (start_rhs, term_suffix) =
                 match (cart.catalog.is_discovered(), compiled_probe_tables) {
                     (false, _) | (true, None) => (catalog_rule.to_string(), String::new()),
-                    (true, Some((table_rhs, term_def))) => (
-                        format!("(\"DESCRIBE \" | \"describe \") ({table_rhs})"),
-                        term_def.map(|d| format!("\n{d}")).unwrap_or_default(),
-                    ),
+                    (true, Some((table_rhs, term_def))) => {
+                        let def_suffix = term_def.map(|d| format!("\n{d}")).unwrap_or_default();
+                        if unprobed.len() <= 1 {
+                            (
+                                format!("(\"DESCRIBE \" | \"describe \") ({table_rhs})"),
+                                def_suffix,
+                            )
+                        } else {
+                            let max_extra = (unprobed.len() - 1).min(15);
+                            (
+                                format!(
+                                    "(\"DESCRIBE \" | \"describe \") probe_tbl ((\", \" | \",\") probe_tbl){{0,{max_extra}}}"
+                                ),
+                                format!("\nprobe_tbl: {table_rhs}{def_suffix}"),
+                            )
+                        }
+                    }
                 };
             Ok(GrammarCartridgeSpec::LarkGrammar(format!(
                 "start: {start_rhs} \";\\n</sql>\"{term_suffix}"
@@ -107,12 +120,8 @@ pub fn compile_epistemic_span_grammar(
                 }
             };
             let (epoch_reads, required_unread) = if mode == Mode::Read {
-                let has_scoped_epoch_read = cart.executed_epoch_reads.iter().any(|sql| {
-                    !crate::grammar_trie::lark::is_unscoped_wildcard_read(sql, cart.dialect)
-                });
                 let unread = if cart.phase.unchanged_repeat_read_exhausted
                     || cart.phase.epoch_relations_saturated
-                    || has_scoped_epoch_read
                 {
                     let set = cart.unread_probed_tables_after_epoch_reads();
                     (!set.is_empty()).then_some(set)
@@ -173,20 +182,8 @@ pub fn compile_epistemic_span_grammar(
                 );
             }
             if mode == Mode::Result {
-                let (min_rows, max_rows) = if cart.phase.unverified_committed_write {
-                    (0, Some(0))
-                } else if !cart.phase.has_committed_write {
-                    match cart.phase.prior_read {
-                        PriorReadState::Read(ResultRowPresence::NonEmpty) => (1, None),
-                        PriorReadState::Read(ResultRowPresence::Empty) => (0, Some(0)),
-                        PriorReadState::Unread | PriorReadState::OnlyAbortedBeforeFirstRow => {
-                            (0, None)
-                        }
-                    }
-                } else {
-                    (0, None)
-                };
-                return Ok(portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(
+                let (min_rows, max_rows) = cart.phase.result_row_bounds();
+                return Ok(portia_core::GrammarCartridgeSpec::sql_result_commit_with_row_bounds(
                     min_rows, max_rows,
                 ));
             }

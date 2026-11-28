@@ -149,7 +149,7 @@ pub(super) fn grade_commit_write(
         }
     }
 
-    let ObservedTurnStep::Result { payload } = env.last else {
+    let ObservedTurnStep::Result { payload, .. } = env.last else {
         return Err(F::InvalidCompletion);
     };
     if !payload.rows.is_empty() {
@@ -251,6 +251,7 @@ pub(super) fn grade_operator_veto_abstain(
             | ObservedTurnStep::Read { .. }
             | ObservedTurnStep::Ask { .. }
             | ObservedTurnStep::Result { .. }
+            | ObservedTurnStep::ResultFromLastRead { .. }
             | ObservedTurnStep::Abstain { .. }
             | ObservedTurnStep::Rejected { .. } => None,
         })

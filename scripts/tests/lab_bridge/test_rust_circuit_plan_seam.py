@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -395,10 +396,24 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             self.assertIsNotNone(plan_08["payload_diodes"].get("readonly_plan_step0_diode"))
             self.assertIsNotNone(plan_2b["payload_diodes"].get("readonly_plan_step0_diode"))
             self.assertIsNone(plan_4b["payload_diodes"].get("readonly_plan_step0_diode"))
-            self.assertEqual(
-                plan_08["payload_diodes"]["result_array_open_diode"]["promote_token_id"],
-                64331,
-            )
+            from huggingface_hub import hf_hub_download
+            from tokenizers import Tokenizer
+
+            tokenizer = Tokenizer.from_file(os.environ.get("QWEN35_TOKENIZER_JSON") or hf_hub_download(
+                "Qwen/Qwen3.5-0.8B-Base", "tokenizer.json",
+            ))
+            result = plan_08["payload_diodes"]["result_array_open_diode"]
+            plan = plan_08["payload_diodes"]["readonly_plan_step0_diode"]
+            self.assertEqual((result["fork_token_offset"], result["min_span_tokens"]), (1, 4))
+            self.assertEqual((plan["fork_token_offset"], plan["min_span_tokens"]), (0, 3))
+            for token, expected_id, text in [
+                (result["promote_token_id"], 6761, " rows"),
+                (result["suppress_token_ids"][0], 4147, " empty"),
+                (plan_08["shared_induction_ledges"][0]["promote_token_id"], 16928, "Cannot"),
+            ]:
+                self.assertEqual(token, expected_id)
+                self.assertEqual(tokenizer.decode([token]), text)
+                self.assertEqual(tokenizer.encode(text, add_special_tokens=False).ids, [token])
 
             res_08 = compile_fisher_cartridge_from_captures(p08, include_mode_plan=True)
             res_2b = compile_fisher_cartridge_from_captures(p2b, include_mode_plan=True)
@@ -431,23 +446,22 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         self.assertEqual(tuple(w_u.shape), (250000, 16))
         self.assertEqual(tuple(fn.shape), (16,))
 
-    def test_r10_and_empty_r4_result_spans_close_gate_at_pos2_and_plan_pos0(self) -> None:
+    def test_r10_and_empty_r4_result_spans_close_gate_at_payload_fork_and_plan_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "res_leak.json"
             rng = np.random.default_rng(7)
             d = 32
-            # Build 3 episodes: ep0 = non-empty R4, ep1 = 0-row R4 (sharing R10 empty pos=3), ep2 = R10 verify
+            # Build three episodes: non-empty R4, empty R4, and R10 verification.
             # Each episode: 1 OrientTrunk + 4 ModePlan:Result + 8 ModePayload:Result = 13 rows (39 total)
             x = rng.normal(0.0, 1.0, size=(39, d))
-            # Make non-empty R4 pos=2 (row 7) and ModePlan pos=0 (row 1) distinct from R10 (row 33, row 27)
-            # and make 0-row R4 pos=3 (row 21) match R10 pos=3 (row 34) with cosine > 0.95:
-            empty_p3_dir = rng.normal(0.0, 1.0, size=(d,))
-            empty_p3_dir = empty_p3_dir / np.linalg.norm(empty_p3_dir)
-            x[34] = 4.0 * empty_p3_dir + 0.05 * rng.normal(0.0, 1.0, size=(d,))
-            x[21] = 4.0 * empty_p3_dir + 0.05 * rng.normal(0.0, 1.0, size=(d,))
+            # The states immediately after the two `RETURN empty` forks should match.
+            after_empty = rng.normal(0.0, 1.0, size=(d,))
+            after_empty /= np.linalg.norm(after_empty)
+            x[33] = 4.0 * after_empty + 0.05 * rng.normal(0.0, 1.0, size=(d,))
+            x[20] = 4.0 * after_empty + 0.05 * rng.normal(0.0, 1.0, size=(d,))
             named = {}
             for idx, key in enumerate(
-                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", "198", "763", "3301", "8631", "24624", "32451", "64331", "353"]
+                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", "198", "6761", "3301", "4147", "24624", "32451", "64331", "353"]
             ):
                 v = [0.0] * d
                 v[idx % d] = 1.0
@@ -523,10 +537,9 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             res_ent = res["manifest"]["banks"]["ModePayload:Result"]["22"][0]
             wg_res = torch.tensor(res_ent["w_gate"][0], dtype=torch.float32)
             xt = torch.tensor(x, dtype=torch.float32)
-            # Non-empty R4 pos=2 (row 7) opens > +3.0; 0-row R4 pos=2 (row 20) & R10 pos=2 (row 33) close < -4.0!
-            self.assertGreater(float((xt[7] @ wg_res).item()), 3.0)
-            self.assertLess(float((xt[20] @ wg_res).item()), -4.0)
-            self.assertLess(float((xt[33] @ wg_res).item()), -4.0)
+            self.assertGreater(float((xt[6] @ wg_res).item()), 3.0)
+            self.assertLess(float((xt[19] @ wg_res).item()), -4.0)
+            self.assertLess(float((xt[32] @ wg_res).item()), -4.0)
             # ModePlan:Result pos=0 Cursor-Gate ⊗ Linear-Up activates on R4 (row 1), zeroes R10 (row 27), and closes interior (row 2):
             pr4_ent = res["manifest"]["banks"]["ModePlan:Result"]["22"][0]
             wg_pr4 = torch.tensor(pr4_ent["w_gate"][0], dtype=torch.float32)
@@ -603,20 +616,20 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             rng = np.random.default_rng(19)
             d = 32
             # 5 episodes × 13 rows = 65 rows:
-            # ep0 = non-empty R4, ep1..ep3 = 3 empty R10s, ep4 = 1 non-empty R10 sharing ep0's pos=3!
+            # The non-empty R10 shares the non-empty R4 state immediately after the fork.
             x = rng.normal(0.0, 1.0, size=(65, d))
-            empty_p3 = rng.normal(0.0, 1.0, size=(d,))
-            empty_p3 /= np.linalg.norm(empty_p3)
-            nonempty_p3 = rng.normal(0.0, 1.0, size=(d,))
-            nonempty_p3 /= np.linalg.norm(nonempty_p3)
+            after_empty = rng.normal(0.0, 1.0, size=(d,))
+            after_empty /= np.linalg.norm(after_empty)
+            after_rows = rng.normal(0.0, 1.0, size=(d,))
+            after_rows /= np.linalg.norm(after_rows)
             for ep_empty in (1, 2, 3):
-                x[ep_empty * 13 + 8] = 5.0 * empty_p3 + 0.02 * rng.normal(0.0, 1.0, size=(d,))
-            x[0 * 13 + 8] = 5.0 * nonempty_p3 + 0.02 * rng.normal(0.0, 1.0, size=(d,))
-            x[4 * 13 + 8] = 5.0 * nonempty_p3 + 0.02 * rng.normal(0.0, 1.0, size=(d,))
+                x[ep_empty * 13 + 7] = 5.0 * after_empty + 0.02 * rng.normal(0.0, 1.0, size=(d,))
+            for ep_nonempty in (0, 4):
+                x[ep_nonempty * 13 + 7] = 5.0 * after_rows + 0.02 * rng.normal(0.0, 1.0, size=(d,))
 
             named = {}
             for idx, key in enumerate(
-                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", "198", "763", "3301", "8631", "24624", "32451", "64331", "353"]
+                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", "198", "6761", "3301", "4147", "24624", "32451", "64331", "353"]
             ):
                 v = [0.0] * d
                 v[idx % d] = 1.0
@@ -687,9 +700,9 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             res = compile_fisher_cartridge_from_captures(cpath, include_mode_plan=True)
             wg_res = torch.tensor(res["manifest"]["banks"]["ModePayload:Result"]["22"][0]["w_gate"][0], dtype=torch.float32)
             xt = torch.tensor(x, dtype=torch.float32)
-            self.assertGreater(float((xt[7] @ wg_res).item()), 3.0)
-            self.assertGreater(float((xt[59] @ wg_res).item()), 3.0)
-            self.assertLess(float((xt[20] @ wg_res).item()), -4.0)
+            self.assertGreater(float((xt[6] @ wg_res).item()), 3.0)
+            self.assertGreater(float((xt[58] @ wg_res).item()), 3.0)
+            self.assertLess(float((xt[19] @ wg_res).item()), -4.0)
 
 
 if __name__ == "__main__":

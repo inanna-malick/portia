@@ -31,7 +31,6 @@ pub use types::{
     DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };
 use epoch_state::CachedCatalogMetadata;
-use types::MAX_PREVIEW_READ_ROWS;
 
 /// Schema-agnostic multi-database session driver (`SQLite` + `PostgreSQL` + `MySQL`).
 pub struct LiveSqlSessionDriver {

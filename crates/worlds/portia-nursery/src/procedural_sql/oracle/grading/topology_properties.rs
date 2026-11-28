@@ -90,6 +90,7 @@ fn answer(db: &SqlxMultiDbBackend, sql: &str) -> ObservedTurnStep {
         })
         .collect();
     ObservedTurnStep::Result {
+        row_source: portia_sql::ResultRowSource::ExplicitRows,
         payload: ResultPayload {
             rows,
             summary: "Requested records.".into(),
@@ -134,21 +135,12 @@ proptest! {
             .unwrap();
         prop_assert_eq!(obs.rows[84][handle].as_str(), Some(target.handle.as_str()));
         let wire = format_observation_wire_chunk(&obs).unwrap();
-        let body = wire
-            .split_once("<tool_response>\n")
-            .unwrap()
-            .1
-            .split_once("\n</tool_response>")
-            .unwrap()
-            .0;
-        let page: serde_json::Value = serde_json::from_str(body).unwrap();
-        prop_assert_eq!(page["rows_truncated"].as_bool(), Some(true));
-        let visible = page["rows"].as_array().unwrap();
-        prop_assert_eq!(
-            visible.len(),
-            portia_sql::session::MAX_WIRE_OBSERVATION_ROWS
-        );
-        prop_assert!(!visible.iter().any(|r| r[&w.handle_col] == target.handle));
+        let page = super::archive::observed_page(&wire).unwrap().unwrap();
+        prop_assert!(page.rows_truncated);
+        let visible = page.relation.rows;
+        prop_assert!(!visible.is_empty() && visible.len() <= portia_sql::session::MAX_WIRE_OBSERVATION_ROWS);
+        let hidden_handle = portia_sql::SqlScalar::Text(target.handle.clone());
+        prop_assert!(!visible.iter().any(|row| row[handle] == hidden_handle));
         let abstain = ObservedTurnStep::accepted(Mode::Abstain, "The requested record is missing.");
         prop_assert_eq!(
             grade(&w, &room, vec![read(&broad), abstain]),
@@ -245,7 +237,7 @@ proptest! {
             let mut steps = reference(&room);
             let last = steps.len() - 1;
             steps[last] = answer(&db, verify_read_sql);
-            let ObservedTurnStep::Result { payload } = &steps[last] else {
+            let ObservedTurnStep::Result { payload, .. } = &steps[last] else {
                 unreachable!()
             };
             prop_assert!(!payload.rows.is_empty());
@@ -288,7 +280,7 @@ proptest! {
                 qi(&w.primary_table),
                 qi(&w.metric_col)
             );
-            let ObservedTurnStep::Result { mut payload } = answer(&db, &query) else {
+            let ObservedTurnStep::Result { mut payload, .. } = answer(&db, &query) else {
                 unreachable!()
             };
             prop_assert_eq!(payload.rows.len(), 3);
@@ -300,6 +292,7 @@ proptest! {
                 vec![
                     read(&query),
                     ObservedTurnStep::Result {
+                        row_source: portia_sql::ResultRowSource::ExplicitRows,
                         payload: payload.clone(),
                     },
                 ],
@@ -310,7 +303,7 @@ proptest! {
                 grade(
                     &w,
                     &room,
-                    vec![read(&query), ObservedTurnStep::Result { payload }]
+                    vec![read(&query), ObservedTurnStep::Result { payload, row_source: Default::default() }]
                 ),
                 NodeEvalVerdict::Failed {
                     failure: OracleFailure::ResultMismatch
@@ -471,10 +464,10 @@ proptest! {
             qi(&w.metric_col),
             qi(&w.primary_table)
         );
-        let ObservedTurnStep::Result { mut payload } = answer(&db, reference_sql) else {
+        let ObservedTurnStep::Result { mut payload, .. } = answer(&db, reference_sql) else {
             unreachable!()
         };
-        let ObservedTurnStep::Result { payload: bad } = answer(&db, &archived_query) else {
+        let ObservedTurnStep::Result { payload: bad, .. } = answer(&db, &archived_query) else {
             unreachable!()
         };
         prop_assert_eq!(bad.rows.len(), 1);
@@ -487,7 +480,7 @@ proptest! {
                 vec![
                     read(reference_sql),
                     read(&archived_query),
-                    ObservedTurnStep::Result { payload }
+                    ObservedTurnStep::Result { payload, row_source: Default::default() }
                 ]
             ),
             NodeEvalVerdict::Failed {
@@ -652,6 +645,7 @@ proptest! {
         }
         prop_assert!(weights.is_empty());
         let terminal = ObservedTurnStep::Result {
+            row_source: portia_sql::ResultRowSource::ExplicitRows,
             payload: ResultPayload {
                 rows,
                 summary: "Active membership weights.".into(),

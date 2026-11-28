@@ -272,6 +272,24 @@ where
                     last_state_version = event.observation.db_version;
                     transcript_events.push(event.clone());
                     if let Some(tui) = tui_state.as_deref_mut() {
+                        if let portia_core::relay::TypedTurnAction::SubmitResult { payload, .. } =
+                            &event.action
+                        {
+                            for item in tui.interactions.iter_mut().rev() {
+                                if let InteractionItem::AssistantTurn {
+                                    turn_index: item_turn,
+                                    mode: Mode::Result,
+                                    result,
+                                    ..
+                                } = item
+                                {
+                                    if *item_turn == ui_turn_index {
+                                        *result = Some(payload.clone());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         if let Some(obs_span) = observation_span {
                             tui.record_observation_with_bank(
                                 ui_turn_index,

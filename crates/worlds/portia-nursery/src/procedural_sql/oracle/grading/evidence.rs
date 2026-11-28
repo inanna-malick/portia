@@ -112,6 +112,7 @@ pub(super) fn candidates(
             | ObservedTurnStep::Write { .. }
             | ObservedTurnStep::Abstain { .. }
             | ObservedTurnStep::Result { .. }
+            | ObservedTurnStep::ResultFromLastRead { .. }
             | ObservedTurnStep::Rejected { .. } => {}
         }
     }

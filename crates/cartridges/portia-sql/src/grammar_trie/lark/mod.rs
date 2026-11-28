@@ -15,4 +15,3 @@ pub use keywords_and_idents::{
 pub(in crate::grammar_trie) use keywords_and_idents::{
     compile_schema_ident_lark_rule_and_terminal, specialize_portable_lark_for_schemas,
 };
-pub(in crate::grammar_trie) use select_scoping::is_unscoped_wildcard_read;

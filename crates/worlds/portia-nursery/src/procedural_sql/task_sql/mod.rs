@@ -101,13 +101,8 @@ pub(super) fn write_result(lang: ScenarioLanguage) -> String {
         "Änderung gespeichert und geprüft.",
         "Modification enregistrée et vérifiée.",
         "Perubahan disimpan dan diverifikasi.",
-    ][lang.index()]
-    .to_owned();
-    serde_json::to_string(&portia_sql::ResultPayload {
-        rows: Vec::new(),
-        summary,
-    })
-    .expect("serialize result")
+    ][lang.index()];
+    format!("RETURN empty\n{summary}")
 }
 
 pub(super) fn write_result_with_parent(
@@ -130,11 +125,7 @@ pub(super) fn write_result_with_parent(
         format!("Dihapus; induk: {parent_lbl}."),
     ][lang.index()]
     .clone();
-    serde_json::to_string(&portia_sql::ResultPayload {
-        rows: Vec::new(),
-        summary: sanitize_terminal_line(raw),
-    })
-    .expect("serialize result")
+    format!("RETURN empty\n{}", sanitize_terminal_line(raw))
 }
 
 pub(super) fn h_step(rule: EpistemicRuleTag, payload: String) -> ReferenceTurnStep {

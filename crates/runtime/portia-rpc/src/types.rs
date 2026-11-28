@@ -308,7 +308,7 @@ impl SessionTurnTraceEntry {
             plan: ev.plan.trim().to_string(),
             payload: ev.payload.trim().to_string(),
             result: match &ev.action {
-                portia_core::relay::TypedTurnAction::SubmitResult { payload } => {
+                portia_core::relay::TypedTurnAction::SubmitResult { payload, .. } => {
                     Some(payload.clone())
                 }
                 portia_core::relay::TypedTurnAction::ProbeSchema { .. }

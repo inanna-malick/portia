@@ -229,14 +229,21 @@ pub struct SentencePeriodDiodePlan {
     pub base_amp: f64,
 }
 
-/// Single-token commitment diode at `<result>\n{"rows` (`pos = 2`: `64331 '":[{"'` vs `8631 '":['`).
+/// Single-token contrast at a specified position within a captured span.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResultArrayOpenDiodeSpec {
+    #[serde(default = "legacy_fork_token_offset")]
+    pub fork_token_offset: usize,
+    #[serde(default = "legacy_min_span_tokens")]
+    pub min_span_tokens: usize,
     pub promote_token_id: TokenId,
     pub suppress_token_ids: Vec<TokenId>,
     pub suppress_weight: f64,
     pub base_amp: f64,
 }
+
+fn legacy_fork_token_offset() -> usize { 2 }
+fn legacy_min_span_tokens() -> usize { 7 }
 
 /// `ModePayload:*` span closer, `Result` non-empty array commitment, `R4 ⊥ R10` read-only `Plan:` step-0, and DML opener diode specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

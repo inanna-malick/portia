@@ -41,22 +41,26 @@ pub fn collect_read_tables_via_sqlite_authorizer(
         .map_err(|e| e.into_read_or_probe_ast_error().to_string())?
     {
         BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables) => Ok(BTreeSet::new()),
-        BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTable(tbl)) => {
-            let target = TableName::for_dialect(&tbl, dialect);
+        BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTables(tbls)) => {
             let known: BTreeSet<TableName> = db
                 .discover_schemas_metadata()
                 .map_err(|e| format!("{e:#}"))?
                 .into_iter()
                 .map(|s| TableName::for_dialect(s.table_name, dialect))
                 .collect();
-            if !known.contains(&target) {
-                return Err(format!("InvalidProbeSQL: unknown relation `{tbl}`"));
+            let mut out = BTreeSet::new();
+            for tbl in tbls {
+                let target = TableName::for_dialect(&tbl, dialect);
+                if !known.contains(&target) {
+                    return Err(format!("InvalidProbeSQL: unknown relation `{tbl}`"));
+                }
+                let canonical = match dialect {
+                    SqlDialectKind::Sqlite => tbl.to_lowercase(),
+                    SqlDialectKind::Postgres | SqlDialectKind::MySql => target.into_inner(),
+                };
+                out.insert(canonical);
             }
-            let canonical = match dialect {
-                SqlDialectKind::Sqlite => tbl.to_lowercase(),
-                SqlDialectKind::Postgres | SqlDialectKind::MySql => target.into_inner(),
-            };
-            Ok(BTreeSet::from([canonical]))
+            Ok(out)
         }
         BoundSqlStatement::Read(q) => match dialect {
             SqlDialectKind::Sqlite => db.sqlite_vdbe_read_tables(sql).map_err(|e| format!("{e:#}")),

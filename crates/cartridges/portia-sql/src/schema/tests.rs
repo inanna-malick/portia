@@ -28,6 +28,8 @@ fn schema_primitives_roundtrip() {
     let schema = TableSchema::new("alpine_levain_campaigns", vec![live_col, decoy_col])
         .with_foreign_keys(vec![ForeignKeyEdge {
             child_table: "alpine_poster_links".to_string(),
+            constraint_id: None,
+            column_order: 0,
             child_fk_column: "campaign_id".to_string(),
             parent_table: "alpine_levain_campaigns".to_string(),
             parent_pk_column: "campaign_id".to_string(),

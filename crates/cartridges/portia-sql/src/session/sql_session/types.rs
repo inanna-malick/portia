@@ -59,10 +59,8 @@ impl DriverInterruptHandle {
     }
 }
 
-pub(super) const MAX_PREVIEW_READ_ROWS: usize = 64;
-
-/// Bounded snapshot of a `Mode::Read` observation (`<= MAX_PREVIEW_READ_ROWS` rows) paired with
-/// its 4-state [`ReadCompleteness`] witness.
+/// Bounded wire-visible snapshot of a `Mode::Read` observation (`<= MAX_WIRE_OBSERVATION_ROWS` rows)
+/// paired with its 4-state [`ReadCompleteness`] witness.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadPreviewSnapshot {
     pub columns: Vec<String>,

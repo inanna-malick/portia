@@ -12,7 +12,7 @@ use portia_sql::DriverObservation;
 
 fn extract_result_payload(turn: &CompletedRelayTurn) -> Option<ResultPayload> {
     match &turn.action {
-        TypedTurnAction::SubmitResult { payload } => Some(payload.clone()),
+        TypedTurnAction::SubmitResult { payload, .. } => Some(payload.clone()),
         TypedTurnAction::ProbeSchema { .. }
         | TypedTurnAction::ReadQuery { .. }
         | TypedTurnAction::AskUser { .. }

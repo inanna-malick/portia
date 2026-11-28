@@ -163,21 +163,16 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         let grammar =
                                             compile_epistemic_span_grammar(&cart, Mode::Result)
                                                 .unwrap();
-                                        let (exp_min, exp_max) = if unverified_committed_write {
+                                        let (exp_min, exp_max) = if unverified_committed_write || prior_read != portia_core::PriorReadState::Read(portia_core::ResultRowPresence::NonEmpty) {
                                             (0, Some(0))
                                         } else if !has_committed_write {
-                                            match prior_read {
-                                                portia_core::PriorReadState::Read(portia_core::ResultRowPresence::NonEmpty) => (1, None),
-                                                portia_core::PriorReadState::Read(portia_core::ResultRowPresence::Empty) => (0, Some(0)),
-                                                portia_core::PriorReadState::Unread
-                                                | portia_core::PriorReadState::OnlyAbortedBeforeFirstRow => (0, None),
-                                            }
+                                            (1, None)
                                         } else {
                                             (0, None)
                                         };
                                         assert_eq!(
                                             grammar,
-                                            portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(
+                                            portia_core::GrammarCartridgeSpec::sql_result_commit_with_row_bounds(
                                                 exp_min, exp_max
                                             )
                                         );
@@ -403,7 +398,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     );
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(1, None)
+        portia_core::GrammarCartridgeSpec::sql_result_commit_with_row_bounds(1, None)
     );
 
     // Re-emitting `SELECT * FROM items;` or `SELECT items.* FROM items;` at the same db_version is rejected,
@@ -450,7 +445,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     );
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(0, Some(0))
+        portia_core::GrammarCartridgeSpec::sql_result_commit_with_row_bounds(0, Some(0))
     );
 
     // 4. Commit a valid Write (`db_version` advances 0 -> 1):
@@ -489,7 +484,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(0, None)
+        portia_core::GrammarCartridgeSpec::sql_result_commit_with_row_bounds(0, None)
     );
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Abstain));
 
@@ -659,42 +654,21 @@ fn fk_neighbor_insert_rollback_seals_abstain_and_partial_commit_veto_keeps_resul
     let desc_orders = driver.execute_turn(Mode::Probe, "DESCRIBE orders;", |_| unreachable!());
     assert!(desc_orders.ok);
     let wire_str = format_observation_wire_chunk(&desc_orders).unwrap();
-    let probe_json: serde_json::Value = serde_json::from_str(
-        wire_str
-            .split("<tool_response>\n")
-            .nth(1)
-            .unwrap()
-            .split("\n</tool_response>")
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(probe_json["referenced_by"][0]["child_table"], "line_items");
-    assert_eq!(
-        probe_json["unique_constraints"],
-        serde_json::json!([["slug"]])
+    assert!(wire_str.contains("CREATE TABLE orders ("), "{wire_str}");
+    assert!(wire_str.contains("UNIQUE (slug)"), "{wire_str}");
+    assert!(
+        wire_str.contains("-- referenced_by: line_items.order_id -> order_id"),
+        "{wire_str}"
     );
-    assert!(probe_json["triggers"][0]
-        .as_str()
-        .unwrap()
-        .contains("trg_orders_note"));
+    assert!(wire_str.contains("trg_orders_note"), "{wire_str}");
 
     let desc_view = driver.execute_turn(Mode::Probe, "DESCRIBE v_order_slugs;", |_| unreachable!());
     let view_wire = format_observation_wire_chunk(&desc_view).unwrap();
-    let view_json: serde_json::Value = serde_json::from_str(
-        view_wire
-            .split("<tool_response>\n")
-            .nth(1)
-            .unwrap()
-            .split("\n</tool_response>")
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(view_json["view_definition"]
-        .as_str()
-        .unwrap()
-        .contains("SELECT order_id, slug FROM orders"));
+    assert!(view_wire.contains("-- view: v_order_slugs"), "{view_wire}");
+    assert!(
+        view_wire.contains("SELECT order_id, slug FROM orders"),
+        "{view_wire}"
+    );
 
     // 1. Read `orders`, then trigger a UNIQUE rollback on `INSERT INTO orders` while `line_items`
     //    (incoming FK neighbor) is still unprobed: BOTH `Write` and `Abstain` seal so the agent

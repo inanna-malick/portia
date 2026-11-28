@@ -510,20 +510,6 @@ impl LiveWorldState {
             outcome.limit_hit.is_none() && outcome.rows.len() <= 10,
             "unbounded reference read {sql}"
         );
-        let keys = portia_runtime::allocate_unique_json_column_keys(&outcome.columns);
-        let rows = outcome
-            .rows
-            .into_iter()
-            .map(|row| {
-                let cells = keys
-                    .iter()
-                    .cloned()
-                    .zip(row)
-                    .map(|(k, v)| (k, SqlScalar::try_from(v).expect("flat SQL cell")))
-                    .collect::<Vec<_>>();
-                portia_sql::ResultRowObject::try_from(cells).expect("unique result columns")
-            })
-            .collect();
         let summary = [
             "Requested rows returned.",
             "已返回请求的记录。",
@@ -533,9 +519,11 @@ impl LiveWorldState {
             "Die angeforderten Zeilen wurden abgerufen.",
             "Les lignes demandées ont été récupérées.",
             "Baris yang diminta telah diambil.",
-        ][lang.index()]
-        .to_owned();
-        serde_json::to_string(&portia_sql::ResultPayload { rows, summary })
-            .expect("serialize result")
+        ][lang.index()];
+        if outcome.rows.is_empty() {
+            format!("RETURN empty\n{summary}")
+        } else {
+            format!("RETURN rows\n{summary}")
+        }
     }
 }

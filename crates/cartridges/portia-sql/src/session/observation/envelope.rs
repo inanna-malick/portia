@@ -48,6 +48,8 @@ pub struct ProbeTableConstraints {
     pub triggers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_definition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_wire_sql: Option<Box<str>>,
 }
 
 /// A repeated read at the same database epoch whose complete result was observed earlier.
@@ -109,6 +111,10 @@ struct DriverObservationWire {
     triggers: Vec<String>,
     #[serde(default)]
     view_definition: Option<String>,
+    #[serde(default)]
+    probe_wire_sql: Option<Box<str>>,
+    #[serde(default)]
+    resolved_result: Option<Box<portia_sql_types::ResultPayload>>,
 }
 
 impl TryFrom<DriverObservationWire> for DriverObservation {
@@ -162,7 +168,8 @@ impl TryFrom<DriverObservationWire> for DriverObservation {
                 || !wire.check_constraints.is_empty()
                 || !wire.unique_constraints.is_empty()
                 || !wire.triggers.is_empty()
-                || wire.view_definition.is_some())
+                || wire.view_definition.is_some()
+                || wire.probe_wire_sql.is_some())
             .then(|| {
                 Box::new(ProbeTableConstraints {
                     relation_kind: wire.relation_kind.unwrap_or_default(),
@@ -172,8 +179,10 @@ impl TryFrom<DriverObservationWire> for DriverObservation {
                     unique_constraints: wire.unique_constraints,
                     triggers: wire.triggers,
                     view_definition: wire.view_definition,
+                    probe_wire_sql: wire.probe_wire_sql,
                 })
             }),
+            resolved_result: wire.resolved_result,
         })
     }
 }
@@ -213,6 +222,8 @@ pub struct DriverObservation {
     pub write_commit_receipt: Option<Box<WriteCommitReceipt>>,
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     pub probe_constraints: Option<Box<ProbeTableConstraints>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_result: Option<Box<portia_sql_types::ResultPayload>>,
 }
 
 impl DriverObservation {
@@ -243,6 +254,7 @@ impl DriverObservation {
             repeated_read: None,
             write_commit_receipt: None,
             probe_constraints: None,
+            resolved_result: None,
         }
     }
 
@@ -454,6 +466,10 @@ impl DriverObservation {
         foreign_keys: Vec<crate::schema::ForeignKeyEdge>,
         check_constraints: Vec<String>,
     ) -> Self {
+        let prev_wire = self
+            .probe_constraints
+            .as_ref()
+            .and_then(|c| c.probe_wire_sql.clone());
         self.probe_constraints = Some(Box::new(ProbeTableConstraints {
             relation_kind,
             foreign_keys,
@@ -462,6 +478,7 @@ impl DriverObservation {
             unique_constraints: Vec::new(),
             triggers: Vec::new(),
             view_definition: None,
+            probe_wire_sql: prev_wire,
         }));
         self
     }
@@ -478,6 +495,10 @@ impl DriverObservation {
 
     #[must_use]
     pub fn with_probed_schema_metadata(mut self, schema: &crate::schema::TableSchema) -> Self {
+        let prev_wire = self
+            .probe_constraints
+            .as_ref()
+            .and_then(|c| c.probe_wire_sql.clone());
         self.probe_constraints = Some(Box::new(ProbeTableConstraints {
             relation_kind: schema.relation_kind,
             foreign_keys: schema.foreign_keys.clone(),
@@ -486,7 +507,38 @@ impl DriverObservation {
             unique_constraints: schema.unique_constraints.clone(),
             triggers: schema.triggers.clone(),
             view_definition: schema.view_definition.clone(),
+            probe_wire_sql: prev_wire,
         }));
+        self
+    }
+
+    #[must_use]
+    pub fn with_probe_wire_sql(mut self, sql: Option<String>) -> Self {
+        let boxed = sql.map(String::into_boxed_str);
+        if let Some(pc) = self.probe_constraints.as_mut() {
+            pc.probe_wire_sql = boxed;
+        } else if boxed.is_some() {
+            self.probe_constraints = Some(Box::new(ProbeTableConstraints {
+                probe_wire_sql: boxed,
+                ..ProbeTableConstraints::default()
+            }));
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn probe_wire_sql(&self) -> Option<&str> {
+        self.probe_constraints
+            .as_ref()
+            .and_then(|c| c.probe_wire_sql.as_deref())
+    }
+
+    #[must_use]
+    pub fn with_resolved_result(
+        mut self,
+        resolved_result: Option<portia_sql_types::ResultPayload>,
+    ) -> Self {
+        self.resolved_result = resolved_result.map(Box::new);
         self
     }
 }
@@ -513,5 +565,8 @@ impl EpisodeObservation for DriverObservation {
         &self,
     ) -> std::result::Result<ObservationWireChunk, portia_runtime::BoxedEnvError> {
         format_observation_wire_chunk(self).map_err(Into::into)
+    }
+    fn resolved_result_payload(&self) -> Option<portia_sql_types::ResultPayload> {
+        self.resolved_result.as_deref().cloned()
     }
 }

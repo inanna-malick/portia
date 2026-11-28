@@ -8,8 +8,8 @@ compound_operator : COMPOUND_OP
 
 having_expr	: expr
 
-ordering_term	: expr ( K_ASC | K_DESC )?
-sc_ordering_term : sc_expr ( K_ASC | K_DESC )?
+ordering_term	: ord_expr ( K_ASC | K_DESC )?
+sc_ordering_term : sc_ord_expr ( K_ASC | K_DESC )?
 col_alias_opt	: ( K_AS ( IDENTIFIER | QUOTED_IDENT ) )?
 
 result_column	: "*" | table_name "." "*" | proj_expr col_alias_opt
@@ -51,30 +51,25 @@ subq_or_t2	: ( K_OR subq_and ( K_OR subq_and )? )?
 subq_and	: K_NOT? subq_cmp subq_and_t1
 subq_and_t1	: ( K_AND K_NOT? subq_cmp subq_and_t2 )?
 subq_and_t2	: ( K_AND K_NOT? subq_cmp subq_and_t3 )?
-subq_and_t3	: ( K_AND K_NOT? subq_cmp subq_and_t4 )?
-subq_and_t4	: ( K_AND K_NOT? subq_cmp ( K_AND K_NOT? subq_cmp )? )?
+subq_and_t3	: ( K_AND K_NOT? subq_cmp )?
 subq_add	: ( "-" | "+" )? subq_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_atom )*
 subq_flat_cmp	: subq_flat_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_flat_atom )* ( cmp_op subq_flat_atom | IS_PRED )?
 subq_flat_expr	: K_NOT? subq_flat_cmp subq_flat_t1
 subq_flat_t1	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp subq_flat_t2 )?
 subq_flat_t2	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp subq_flat_t3 )?
-subq_flat_t3	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp subq_flat_t4 )?
-subq_flat_t4	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp )? )?
-subq_sc_func	: FUNC1_OPEN subq_sc_expr ")" | ROUND_OPEN subq_sc_expr ( "," subq_sc_expr )? ")" | NULLIF_OPEN subq_sc_expr "," subq_sc_expr ")" | SUBSTR_OPEN subq_sc_expr "," subq_sc_expr ( "," subq_sc_expr )? ")" | REPLACE_OPEN subq_sc_expr "," subq_sc_expr "," subq_sc_expr ")" | COALESCE_OPEN subq_sc_expr ( "," subq_sc_expr )+ ")"
+subq_flat_t3	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp )?
 subq_sc_expr	: subq_sc_and ( K_OR subq_sc_and subq_sc_or_t2 )?
 subq_sc_or_t2	: ( K_OR subq_sc_and ( K_OR subq_sc_and )? )?
 subq_sc_and	: K_NOT? subq_sc_cmp subq_sc_and_t1
 subq_sc_and_t1	: ( K_AND K_NOT? subq_sc_cmp subq_sc_and_t2 )?
 subq_sc_and_t2	: ( K_AND K_NOT? subq_sc_cmp subq_sc_and_t3 )?
-subq_sc_and_t3	: ( K_AND K_NOT? subq_sc_cmp subq_sc_and_t4 )?
-subq_sc_and_t4	: ( K_AND K_NOT? subq_sc_cmp ( K_AND K_NOT? subq_sc_cmp )? )?
+subq_sc_and_t3	: ( K_AND K_NOT? subq_sc_cmp )?
 subq_sc_add	: ( "-" | "+" )? subq_sc_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_sc_atom )*
 subq_sc_flat_cmp : subq_sc_flat_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_sc_flat_atom )* ( cmp_op subq_sc_flat_atom | IS_PRED )?
 subq_sc_flat_expr : K_NOT? subq_sc_flat_cmp subq_sc_flat_t1
 subq_sc_flat_t1	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp subq_sc_flat_t2 )?
 subq_sc_flat_t2	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp subq_sc_flat_t3 )?
-subq_sc_flat_t3	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp subq_sc_flat_t4 )?
-subq_sc_flat_t4	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp )? )?
+subq_sc_flat_t3	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp )?
 
 insert_func_call : INSERT_FUNC_OPEN insert_any_val ( "," insert_any_val )* ")"
 insert_num_atom	: non_str_literal | insert_func_call | "(" insert_num_val ")" | CAST_OPEN insert_any_val K_AS type_name ")"
@@ -98,7 +93,9 @@ any_name	: IDENTIFIER | QUOTED_IDENT
 
 COUNT_OPEN		: /(?-u:(?:count|COUNT))\(/
 AGG_OPEN		: /(?-u:(?:sum|SUM|avg|AVG|min|MIN|max|MAX))\(/
-FUNC1_OPEN		: /(?-u:(?:abs|ABS|length|LENGTH|lower|LOWER|upper|UPPER|sign|SIGN|trim|TRIM|ltrim|LTRIM|rtrim|RTRIM))\(/
+NUM_FUNC1_OPEN		: /(?-u:(?:abs|ABS|sign|SIGN))\(/
+LENGTH_OPEN		: /(?-u:(?:length|LENGTH))\(/
+STR_FUNC1_OPEN		: /(?-u:(?:lower|LOWER|upper|UPPER|trim|TRIM|ltrim|LTRIM|rtrim|RTRIM))\(/
 ROUND_OPEN		: /(?-u:(?:round|ROUND))\(/
 NULLIF_OPEN		: /(?-u:(?:nullif|NULLIF))\(/
 SUBSTR_OPEN		: /(?-u:(?:substr|SUBSTR|substring|SUBSTRING))\(/

@@ -38,6 +38,93 @@ pub fn escape_json_angle_brackets_for_wire(obs_json: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Neutralize ChatML and route-tag breakout markers inside plain-text `<tool_response>` bodies
+/// (`S2_ddl_sketch` / `R2_psql_regress_out`) without escaping ordinary SQL `<`, `>`, `<=`, `>=`,
+/// `<>`, or `->` operators.
+#[must_use]
+pub fn sanitize_tool_response_text_for_wire(body_text: &str) -> Cow<'_, str> {
+    let lower_needed = body_text.contains(['\0', '\u{200b}'])
+        || body_text.contains("<|")
+        || body_text.contains("|>")
+        || body_text.contains("</")
+        || body_text.contains("<tool_")
+        || body_text.contains("<TOOL_")
+        || body_text.contains("<schema")
+        || body_text.contains("<SCHEMA")
+        || body_text.contains("<think")
+        || body_text.contains("<THINK")
+        || body_text.contains("<sql")
+        || body_text.contains("<SQL")
+        || body_text.contains("<result")
+        || body_text.contains("<RESULT")
+        || body_text.contains("<to_user")
+        || body_text.contains("<TO_USER");
+    if !lower_needed {
+        // Also check mixed-case `<Tool_Response` etc. only if `<` is present at all.
+        if !body_text.contains('<') {
+            return Cow::Borrowed(body_text);
+        }
+        let lower = body_text.to_ascii_lowercase();
+        if ![
+            "<tool_response",
+            "<schema",
+            "<think",
+            "<sql>",
+            "<result>",
+            "<to_user>",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            return Cow::Borrowed(body_text);
+        }
+    }
+    let mut s = body_text
+        .replace('\u{200b}', "\u{200b}z")
+        .replace('\0', "\u{200b}0")
+        .replace("<|", "<\u{200b}|")
+        .replace("|>", "|\u{200b}>")
+        .replace("</", "<\u{200b}/");
+    for tag in [
+        "tool_response",
+        "schema",
+        "think",
+        "sql>",
+        "result>",
+        "to_user>",
+    ] {
+        loop {
+            let lower = s.to_ascii_lowercase();
+            let needle = format!("<{tag}");
+            let Some(pos) = lower.find(&needle) else {
+                break;
+            };
+            s.insert(pos + 1, '\u{200b}');
+        }
+    }
+    Cow::Owned(s)
+}
+
+/// Recover literal text after the observation envelope has been removed.
+#[must_use]
+pub fn decode_tool_response_text(body: &str) -> Cow<'_, str> {
+    if !body.contains('\u{200b}') {
+        return Cow::Borrowed(body);
+    }
+    let mut decoded = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{200b}' {
+            decoded.push(ch);
+        } else if chars.next_if_eq(&'z').is_some() {
+            decoded.push('\u{200b}');
+        } else if chars.next_if_eq(&'0').is_some() {
+            decoded.push('\0');
+        }
+    }
+    Cow::Owned(decoded)
+}
+
 /// Canonicalized `<tool_response>` / tool-observation wire chunk wrapping [`NormalizedWireChunk`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -65,6 +152,26 @@ impl ObservationWireChunk {
         let safe_json = escape_json_angle_brackets_for_wire(obs_json);
         let raw = format!("{}{safe_json}{}", Self::OPEN, Self::CLOSE);
         Self(NormalizedWireChunk::normalize(&raw, Some(mode)))
+    }
+
+    /// Wrap a plain-text `<tool_response>` body (`S2_ddl_sketch` / `R2_psql_regress_out`) while
+    /// preserving SQL `<`/`>`/`<=`/`>=`/`->` operators and neutralizing wire breakout tags.
+    #[must_use]
+    pub fn from_tool_response_text(mode: Mode, body_text: &str) -> Self {
+        let safe_text = sanitize_tool_response_text_for_wire(body_text);
+        let raw = format!("{}{safe_text}{}", Self::OPEN, Self::CLOSE);
+        Self(NormalizedWireChunk::normalize(&raw, Some(mode)))
+    }
+
+    /// Extract the inner `<tool_response>` body slice between [`Self::OPEN`] and [`Self::CLOSE`].
+    pub fn extract_tool_response_body(wire: &str) -> Result<&str, CoreProtocolError> {
+        wire.strip_prefix(Self::OPEN)
+            .and_then(|body| body.strip_suffix(Self::CLOSE))
+            .ok_or_else(|| {
+                CoreProtocolError::BoundaryViolation(
+                    "expected a complete tool-response envelope".to_string(),
+                )
+            })
     }
 
     /// Decode a recorded `<tool_response>` JSON body strictly.
@@ -198,6 +305,11 @@ pub trait EpisodeObservation<P: WireProtocol = QwenChatMlProtocol>:
     fn has_ask_reply(&self) -> bool;
     fn is_chat_continuation(&self) -> bool;
     fn format_wire_chunk(&self) -> Result<ObservationWireChunk, BoxedEnvError>;
+    /// When a cursor-based `Mode::Result` commit (`RETURN rows\n<summary>`) resolves against the
+    /// session's verified `last_read` cursor, returns the materialized [`portia_sql_types::ResultPayload`].
+    fn resolved_result_payload(&self) -> Option<portia_sql_types::ResultPayload> {
+        None
+    }
 }
 
 /// Snapshot-rollback + suffix-prefill demand emitted on `Fold` / `Rewind` (`ADR-08`).

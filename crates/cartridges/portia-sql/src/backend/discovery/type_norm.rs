@@ -202,12 +202,53 @@ pub(crate) fn append_view_schemas(
     }
 }
 
-/// Extract normalized SQL `CHECK (...)` expression strings (column-level followed by table-level)
-/// from a SQLite `CREATE TABLE` DDL statement via `sqlparser`.
+/// Parse SQLite DDL for CHECK expressions and their column collations. When sqlparser
+/// requires a column list for `REFERENCES parent`, supply a syntactic placeholder;
+/// callers must obtain foreign keys from SQLite's catalog, not this AST.
+pub(crate) fn parse_sqlite_ddl_for_checks(
+    ddl: &str,
+) -> Result<Vec<sqlparser::ast::Statement>, sqlparser::parser::ParserError> {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::parser::Parser;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let dialect = sqlparser::dialect::SQLiteDialect {};
+    Parser::parse_sql(&dialect, ddl).or_else(|parse_error| {
+        let tokens = Tokenizer::new(&dialect, ddl).tokenize()?;
+        let mut tokens = tokens.into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .peekable();
+        let mut normalized = Vec::new();
+        let mut changed = false;
+        while let Some(token) = tokens.next() {
+            let references = matches!(&token, Token::Word(word) if word.keyword == Keyword::REFERENCES && word.quote_style.is_none());
+            normalized.push(token);
+            if references
+                && matches!(tokens.peek(), Some(Token::Word(_) | Token::SingleQuotedString(_)))
+            {
+                normalized.extend(tokens.next());
+                if tokens.peek() != Some(&Token::LParen) {
+                    normalized.extend([
+                        Token::LParen,
+                        Token::make_word("implicit_parent_key", None),
+                        Token::RParen,
+                    ]);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            Parser::new(&dialect).with_tokens(normalized).parse_statements()
+        } else {
+            Err(parse_error)
+        }
+    })
+}
+
+/// Extract column-level and then table-level CHECK expressions from SQLite DDL.
 #[must_use]
 pub(crate) fn extract_sqlite_check_exprs_from_ddl(ddl: &str) -> Vec<String> {
-    let dialect = sqlparser::dialect::SQLiteDialect {};
-    let Ok(stmts) = sqlparser::parser::Parser::parse_sql(&dialect, ddl) else {
+    let Ok(stmts) = parse_sqlite_ddl_for_checks(ddl) else {
         return Vec::new();
     };
     let mut checks = Vec::new();

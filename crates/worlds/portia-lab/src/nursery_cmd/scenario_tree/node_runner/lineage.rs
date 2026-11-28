@@ -106,13 +106,15 @@ pub(in crate::nursery_cmd::scenario_tree) fn observed_action(
             question: payload.into(),
             resolution: AskResolution::YieldedToUser,
         },
+        (Mode::Result, _) => {
+            if let Some(resolved) = obs.resolved_result.as_deref() {
+                ObservedTurnStep::resolved_result(payload, resolved.clone())
+            } else {
+                ObservedTurnStep::accepted(mode, payload)
+            }
+        }
         (
-            Mode::Probe
-            | Mode::Read
-            | Mode::Write
-            | Mode::Ask
-            | Mode::Result
-            | Mode::Abstain,
+            Mode::Probe | Mode::Read | Mode::Write | Mode::Ask | Mode::Abstain,
             None
             | Some(
                 AskUserReply::Clarification { .. }

@@ -110,8 +110,10 @@ fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revi
         .unwrap()
         .as_str()
         .to_string();
-    assert!(rev_wire.contains(r#""status":"REJECTED_WITH_FEEDBACK""#), "{rev_wire}");
-    assert!(rev_wire.contains(r#""operator_note":"verify row 101 first""#), "{rev_wire}");
+    assert!(
+        rev_wire.contains("WRITE 0 (REJECTED_WITH_FEEDBACK): verify row 101 first"),
+        "{rev_wire}"
+    );
 
     // 2. Approve commits and emits 100% byte-identical `<tool_response>` wire chunk to `yolo: true`:
     let app_obs = drv_confirm.execute_turn(Mode::Write, sql, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
@@ -146,7 +148,10 @@ fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revi
         .unwrap()
         .as_str()
         .to_string();
-    assert!(veto_wire.contains(r#""status":"REJECTED_BY_OPERATOR""#), "{veto_wire}");
+    assert!(
+        veto_wire.contains("WRITE 0 (REJECTED_BY_OPERATOR)"),
+        "{veto_wire}"
+    );
     // Because Write #1 (`app_obs`) already committed and is awaiting `Mode::Read` verification,
     // `Mode::Abstain` is sealed (`[Mode::Read]`), and once verified `Mode::Result` opens cleanly:
     assert_eq!(
@@ -217,7 +222,10 @@ fn conversational_ask_clarification_parses_and_formats_widget_envelopes() {
         .unwrap()
         .as_str()
         .to_string();
-    assert!(yield_wire.contains(r#"{"status":"OK"}"#), "{yield_wire}");
+    assert!(
+        yield_wire.contains("<tool_response>\nOK\n</tool_response>"),
+        "{yield_wire}"
+    );
 
     let untyped_ask_obs = crate::session::observation::DriverObservation::ok_ask(
         "obs-untyped",
@@ -238,5 +246,8 @@ fn conversational_ask_clarification_parses_and_formats_widget_envelopes() {
         .unwrap()
         .as_str()
         .to_string();
-    assert!(untyped_wire.contains(r#""status":"ERROR""#), "{untyped_wire}");
+    assert!(
+        untyped_wire.contains("<tool_response>\nERROR:"),
+        "{untyped_wire}"
+    );
 }

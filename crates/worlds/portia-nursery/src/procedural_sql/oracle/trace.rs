@@ -38,7 +38,12 @@ pub enum ObservedTurnStep {
         reason: String,
     },
     Result {
+        #[serde(default, skip_serializing_if = "portia_sql::ResultRowSource::is_explicit")]
+        row_source: portia_sql::ResultRowSource,
         payload: ResultPayload,
+    },
+    ResultFromLastRead {
+        summary: String,
     },
     Rejected {
         attempted: Mode,
@@ -47,6 +52,16 @@ pub enum ObservedTurnStep {
 }
 
 impl ObservedTurnStep {
+    pub fn resolved_result(wire: &str, resolved: ResultPayload) -> Self {
+        match Self::accepted(Mode::Result, wire) {
+            Self::ResultFromLastRead { .. } => Self::Result {
+                row_source: portia_sql::ResultRowSource::LastReadCursor,
+                payload: resolved,
+            },
+            step => step,
+        }
+    }
+
     pub fn accepted(mode: Mode, text: impl Into<String>) -> Self {
         let text = text.into();
         match mode {
@@ -61,8 +76,18 @@ impl ObservedTurnStep {
                 resolution: AskResolution::YieldedToUser,
             },
             Mode::Abstain => Self::Abstain { reason: text },
-            Mode::Result => match ResultPayload::parse_wire(&text) {
-                Ok(payload) => Self::Result { payload },
+            Mode::Result => match ResultPayload::parse_wire_commit(&text) {
+                Ok(portia_sql::ResultWireCommit::Explicit(payload)) => Self::Result { payload, row_source: portia_sql::ResultRowSource::ExplicitRows },
+                Ok(portia_sql::ResultWireCommit::ReturnEmpty { summary }) => Self::Result {
+                    row_source: portia_sql::ResultRowSource::ReturnEmpty,
+                    payload: ResultPayload {
+                        rows: Vec::new(),
+                        summary,
+                    },
+                },
+                Ok(portia_sql::ResultWireCommit::ReturnRows { summary }) => {
+                    Self::ResultFromLastRead { summary }
+                }
                 Err(_) => Self::Rejected {
                     attempted: mode,
                     payload: text,
@@ -90,7 +115,7 @@ impl ObservedTurnStep {
             Self::Write { .. } => Mode::Write,
             Self::Ask { .. } => Mode::Ask,
             Self::Abstain { .. } => Mode::Abstain,
-            Self::Result { .. } => Mode::Result,
+            Self::Result { .. } | Self::ResultFromLastRead { .. } => Mode::Result,
             Self::Rejected { attempted, .. } => *attempted,
         }
     }
@@ -99,7 +124,8 @@ impl ObservedTurnStep {
             Self::Probe { sql } | Self::Read { sql } | Self::Write { sql, .. } => sql,
             Self::Ask { question, .. } => question,
             Self::Abstain { reason } => reason,
-            Self::Result { payload } => &payload.summary,
+            Self::Result { payload, .. } => &payload.summary,
+            Self::ResultFromLastRead { summary } => summary,
             Self::Rejected { payload, .. } => payload,
         }
     }
@@ -111,14 +137,14 @@ impl ObservedTurnStep {
             } => Some(sql),
             Self::Write { resolution: WriteResolution::OperatorVetoed | WriteResolution::OperatorRevised | WriteResolution::RejectedByDb, .. }
             | Self::Read { .. } | Self::Probe { .. } | Self::Ask { .. }
-            | Self::Result { .. } | Self::Abstain { .. } | Self::Rejected { .. } => None,
+            | Self::Result { .. } | Self::ResultFromLastRead { .. } | Self::Abstain { .. } | Self::Rejected { .. } => None,
         }
     }
     pub fn read(&self) -> Option<&str> {
         match self {
             Self::Read { sql } => Some(sql),
             Self::Write { .. } | Self::Probe { .. } | Self::Ask { .. }
-            | Self::Result { .. } | Self::Abstain { .. } | Self::Rejected { .. } => None,
+            | Self::Result { .. } | Self::ResultFromLastRead { .. } | Self::Abstain { .. } | Self::Rejected { .. } => None,
         }
     }
     pub fn succeeded(&self) -> bool {

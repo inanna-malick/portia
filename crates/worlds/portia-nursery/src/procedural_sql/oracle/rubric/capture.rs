@@ -153,17 +153,53 @@ fn build_client_visible_room(
             }
             | ObservedTurnStep::Abstain { .. }
             | ObservedTurnStep::Result { .. }
+            | ObservedTurnStep::ResultFromLastRead { .. }
             | ObservedTurnStep::Rejected { .. } => {}
         }
     }
+
+    let last_observed_rows = || -> Vec<portia_sql::ResultRowObject> {
+        turns
+            .iter()
+            .rev()
+            .find_map(|t| {
+                let wire = t.observation.as_deref()?;
+                let portia_sql::session::ParsedSqlToolResponse::ReadOk { relation, .. } =
+                    portia_sql::session::parse_sql_tool_response_wire(wire).ok()?
+                else {
+                    return None;
+                };
+                let keys = portia_runtime::allocate_unique_json_column_keys(&relation.columns);
+                relation
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        portia_sql::ResultRowObject::try_from(
+                            keys
+                                .iter()
+                                .cloned()
+                                .zip(r.iter().cloned())
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .ok()
+            })
+            .unwrap_or_default()
+    };
 
     let assistant_reply = turns
         .iter()
         .rev()
         .find_map(|turn| match &turn.action {
-            ObservedTurnStep::Result { payload } => Some(ClientAssistantReply {
+            ObservedTurnStep::Result { payload, .. } => Some(ClientAssistantReply {
                 displayed_table: format_pipe_table(&payload.rows),
                 message: payload.summary.trim().to_owned(),
+                replied_via_result_envelope: true,
+            }),
+            ObservedTurnStep::ResultFromLastRead { summary } => Some(ClientAssistantReply {
+                displayed_table: format_pipe_table(&last_observed_rows()),
+                message: summary.trim().to_owned(),
                 replied_via_result_envelope: true,
             }),
             ObservedTurnStep::Abstain { reason } => Some(ClientAssistantReply {

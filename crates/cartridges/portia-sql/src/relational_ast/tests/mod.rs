@@ -52,13 +52,13 @@ fn relational_schema_graph_discovers_fk_edges_nullability_and_numeric_types() {
     assert!(graph.tables.contains_key("alpine_poster_links"));
     assert_eq!(
         graph.foreign_keys,
-        vec![ForeignKeyEdge::new(
+        vec![ForeignKeyEdge { constraint_id: Some("0".into()), ..ForeignKeyEdge::new(
             "alpine_poster_links",
             "campaign_id",
             "alpine_levain_campaigns",
             "campaign_id",
             crate::schema::ForeignKeyDeleteRule::Cascade,
-        )]
+        ) }]
     );
     assert_eq!(
         graph.joinable_tables_for("alpine_levain_campaigns"),

@@ -21,6 +21,7 @@ pub(crate) use postgres_mysql::{
 };
 #[cfg(test)]
 pub(crate) use type_norm::append_view_schemas;
+pub(crate) use type_norm::parse_sqlite_ddl_for_checks;
 pub use type_norm::{
     normalize_sea_mysql_type, normalize_sea_postgres_type, normalize_sea_sqlite_type,
     normalize_sql_type_name, CanonicalSqlType,

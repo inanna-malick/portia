@@ -46,6 +46,10 @@ impl ForeignKeyDeleteRule {
 /// Directed foreign-key dependency edge between a child table and a parent table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ForeignKeyEdge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint_id: Option<String>,
+    #[serde(default)]
+    pub column_order: usize,
     pub child_table: String,
     pub child_fk_column: String,
     pub parent_table: String,

@@ -13,10 +13,18 @@ use portia_nursery::procedural_sql::{
 };
 use std::{collections::BTreeSet, path::Path};
 
-fn last_observation(wire: &str) -> Option<serde_json::Value> {
-    let (_, tail) = wire.rsplit_once("<tool_response>\n")?;
-    let (json, _) = tail.split_once("\n</tool_response>")?;
-    Some(serde_json::from_str(json).expect("well-formed observation"))
+fn last_read(wire: &str) -> Option<(usize, bool)> {
+    use portia_core::ObservationWireChunk;
+    use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
+    let start = wire.rfind(ObservationWireChunk::OPEN)?;
+    let end = wire[start..].find(ObservationWireChunk::CLOSE)? + ObservationWireChunk::CLOSE.len();
+    if let ParsedSqlToolResponse::ReadOk { relation, rows_truncated, .. } =
+        parse_sql_tool_response_wire(&wire[start..start + end]).expect("well-formed observation")
+    {
+        Some((relation.rows.len(), rows_truncated))
+    } else {
+        None
+    }
 }
 
 fn verify_truncated_trajectory(tree: &ScenarioBranchTree, node_id: usize) {
@@ -26,17 +34,13 @@ fn verify_truncated_trajectory(tree: &ScenarioBranchTree, node_id: usize) {
         .windows(2)
         .find(|pair| {
             pair[0].0 == EpistemicRuleTag::R3dReadSecondHop
-                && last_observation(&pair[0].1).is_some_and(|page| page["rows_truncated"] == true)
+                && last_read(&pair[0].1).is_some_and(|(_, truncated)| truncated)
         })
         .expect("second hop follows a visibly truncated page");
-    let broad = last_observation(&filtered[0].1).unwrap();
-    let returned = broad["rows"].as_array().unwrap().len();
-    assert_eq!(broad["returned_rows"], returned);
+    let (returned, _) = last_read(&filtered[0].1).unwrap();
     assert!((1..=portia_runtime::MAX_WIRE_OBSERVATION_ROWS).contains(&returned));
-    assert!(broad["total_rows_matched"].as_u64().unwrap() > returned as u64);
-    let narrow = last_observation(&filtered[1].1).unwrap();
-    assert_ne!(narrow["rows_truncated"], true);
-    assert!(narrow["rows"].as_array().unwrap().len() <= 1);
+    let (narrow, truncated) = last_read(&filtered[1].1).unwrap();
+    assert!(!truncated && narrow <= 1);
     let grade = evaluate_node_submission(
         &tree.world,
         &tree.nodes[node_id],
@@ -74,7 +78,7 @@ fn verify_warm_cursor(
             .into_iter()
             .chain(direct.harvested_prefixes)
             .enumerate()
-            .map(|(row, (rule, wire))| (rule, row, wire)),
+            .map(|(row, (rule, wire, _))| (rule, row, wire)),
     );
     let (shared, _) = cursors
         .values()

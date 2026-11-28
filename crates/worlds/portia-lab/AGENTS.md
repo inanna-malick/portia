@@ -7,6 +7,7 @@
 - `portia-lab {flight,gym,trace}`: see `../portia-exo-lab/AGENTS.md`. It also owns the shared worker runtime and pooling code.
 - `src/nursery_cmd/scenario_tree/`: procedural SQL bank I/O, BFS scheduling, shadow-database grading, world/lineage snapshots, playtests and regrading. Extend the existing generator, not fixed prompt lists.
 - `src/nursery_cmd/oracle_capture/`: on-policy, calibration-only activation harvests and positional slot obligations.
+- `src/nursery_cmd/tests/playtest_cases/`: session lineage and archive regressions for the Markov playtest fixture.
 - `src/synth_user/`: deterministic, Luna and OpenAI transports, rewrites and coroner integration.
 - `src/lab_cli/runner.rs`: Rust AST sweeps and combined nursery reports. `tests.rs` exercises the real unified parser and dispatch modes.
 

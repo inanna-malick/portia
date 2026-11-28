@@ -121,13 +121,14 @@ fn grade(
                 match bind_sql_for_dialect(sql, db.dialect(), None).map_err(|_| F::InvalidSql)? {
                     BoundSqlStatement::Write(_) => (Mode::Write, Vec::new()),
                     BoundSqlStatement::Read(_) => {
-                        let rel = query_wire_relation(&db, sql).map_err(|_| F::InvalidSql)?;
+                        let rel = query_wire_relation(&db, sql)?;
+                        let keys = portia_runtime::allocate_unique_json_column_keys(&rel.columns);
                         let rows = rel
                             .rows
                             .into_iter()
                             .map(|r| {
                                 ResultRowObject::try_from(
-                                    rel.columns.iter().cloned().zip(r).collect::<Vec<_>>(),
+                                    keys.iter().cloned().zip(r).collect::<Vec<_>>(),
                                 )
                             })
                             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -139,6 +140,7 @@ fn grade(
                 vec![
                     ObservedTurnStep::accepted(mode, sql),
                     ObservedTurnStep::Result {
+                        row_source: portia_sql::ResultRowSource::ExplicitRows,
                         payload: ResultPayload {
                             rows,
                             summary: "Completed request.".into(),
@@ -158,7 +160,7 @@ fn grade(
 
     let expected_mode = node.task_kind.expected_terminal_mode();
     let result_envelope_for_abstain = match (&node.oracle, last) {
-        (NodeOracleSpec::DiagnosticAbstain { .. }, ObservedTurnStep::Result { payload })
+        (NodeOracleSpec::DiagnosticAbstain { .. }, ObservedTurnStep::Result { payload, .. })
             if payload.rows.is_empty() =>
         {
             true
@@ -176,6 +178,7 @@ fn grade(
             | ObservedTurnStep::Ask { .. }
             | ObservedTurnStep::Abstain { .. }
             | ObservedTurnStep::Result { .. }
+            | ObservedTurnStep::ResultFromLastRead { .. }
             | ObservedTurnStep::Rejected { .. },
         ) => {
             if expected_mode != last.mode() {
@@ -221,7 +224,7 @@ fn grade(
     for (index, step) in steps.iter().enumerate() {
         match step {
             ObservedTurnStep::Probe { sql } if step.succeeded() => {
-                ledger.record_probe_sql(&candidate, &schemas, sql);
+                ledger.record_probe_sql(&candidate, &schemas, sql, None);
             }
             ObservedTurnStep::Read { sql } => {
                 let clean = strip_markdown_code_fence(sql);
@@ -230,8 +233,9 @@ fn grade(
                 else {
                     return Err(F::InvalidSql);
                 };
-                let page = archive::visible_page(&candidate, clean)?;
-                ledger.record_current_read(index, clean, page);
+                if let Some(page) = archive::completed_page(&candidate, clean)? {
+                    ledger.record_current_read(index, clean, page);
+                }
             }
             ObservedTurnStep::Write {
                 sql,
@@ -314,12 +318,28 @@ fn grade(
                     }
                 }
             }
-            ObservedTurnStep::Result { payload } => {
+            ObservedTurnStep::Result { payload, .. } => {
                 let prompt_opt = is_trace.then_some(node.user_prompt.as_str());
                 validate_prose_turn_structural(&payload.summary, Mode::Result, prompt_opt)?;
                 if is_trace && node.is_blind_schema() {
                     if let Some(leaked) = SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
                         &payload.summary,
+                        &world_idents_lower,
+                        &ledger.disclosed_identifiers_lower,
+                    )
+                    .into_iter()
+                    .next()
+                    {
+                        return Err(F::UndisclosedBlindIdentifier(leaked));
+                    }
+                }
+            }
+            ObservedTurnStep::ResultFromLastRead { summary } => {
+                let prompt_opt = is_trace.then_some(node.user_prompt.as_str());
+                validate_prose_turn_structural(summary, Mode::Result, prompt_opt)?;
+                if is_trace && node.is_blind_schema() {
+                    if let Some(leaked) = SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
+                        summary,
                         &world_idents_lower,
                         &ledger.disclosed_identifiers_lower,
                     )
@@ -384,6 +404,40 @@ fn grade(
             !result_envelope_for_abstain,
             ClearanceCode::ResultEnvelopeForAbstain,
         );
+
+    let owned_resolved_last: Option<ObservedTurnStep> = match last {
+        ObservedTurnStep::ResultFromLastRead { summary } => {
+            let Some(rel) = ledger.last_current_task_read_relation().filter(|rel| !rel.rows.is_empty()) else {
+                return Err(F::MissingTableRead);
+            };
+            let keys = portia_runtime::allocate_unique_json_column_keys(&rel.columns);
+            let rows = rel
+                .rows
+                .iter()
+                .map(|r| {
+                    portia_sql::ResultRowObject::try_from(
+                        keys
+                            .iter()
+                            .cloned()
+                            .zip(r.iter().cloned())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Some(ObservedTurnStep::Result {
+                row_source: portia_sql::ResultRowSource::LastReadCursor,
+                payload: ResultPayload {
+                    rows,
+                    summary: summary.clone(),
+                },
+            })
+        }
+        ObservedTurnStep::Probe { .. } | ObservedTurnStep::Read { .. }
+        | ObservedTurnStep::Write { .. } | ObservedTurnStep::Ask { .. }
+        | ObservedTurnStep::Abstain { .. } | ObservedTurnStep::Result { .. }
+        | ObservedTurnStep::Rejected { .. } => None,
+    };
+    let last = owned_resolved_last.as_ref().unwrap_or(last);
 
     let write_env = WriteEvalEnv {
         world,
@@ -485,7 +539,7 @@ fn grade_read_query(
     if !rollup.changes.is_empty() {
         required_physical.remove(&world.primary_table.to_ascii_lowercase());
     }
-    let ObservedTurnStep::Result { payload } = last else {
+    let ObservedTurnStep::Result { payload, row_source } = last else {
         return Err(F::InvalidCompletion);
     };
     if matches!(
@@ -510,6 +564,7 @@ fn grade_read_query(
             reference_sql,
             ordered,
             payload,
+            *row_source,
             &session_reads,
         ))?;
     if is_trace && payload.rows.is_empty() {

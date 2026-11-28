@@ -312,12 +312,30 @@ impl<
         };
         let is_terminal = yield_after_exec || obs.is_chat_continuation();
 
+        let mut resolved_action = completed.action;
+        if let Some(resolved_payload) = obs.resolved_result_payload() {
+            let action_any: &mut dyn std::any::Any = &mut resolved_action;
+            if let Some(qwen_act) =
+                action_any.downcast_mut::<portia_core::relay::TypedTurnAction>()
+            {
+                let preserved_source = match &*qwen_act {
+                    portia_core::relay::TypedTurnAction::SubmitResult { row_source, .. } => {
+                        *row_source
+                    }
+                    _ => portia_core::ResultRowSource::ExplicitRows,
+                };
+                *qwen_act = portia_core::relay::TypedTurnAction::SubmitResult {
+                    payload: resolved_payload,
+                    row_source: preserved_source,
+                };
+            }
+        }
         ledger.events.push(SessionEvent {
             mode: completed.mode,
             route: completed.route,
             plan: completed.plan,
             payload: completed.payload,
-            action: completed.action,
+            action: resolved_action,
             observation: obs.clone(),
             ask_widget: self.ask_widget,
         });

@@ -184,20 +184,15 @@ fn read_authorizer_denies_fk_pragma_and_progress_handler_enforces_zero_row_deadl
         slow_agg.execution_limit_hit,
         Some(SqlExecutionLimitHit::MaxElapsed { limit_ms: 30, .. })
     ));
-    let parse_wire = |chunk: &str| -> serde_json::Value {
-        let inner = chunk
-            .split("<tool_response>\n")
-            .nth(1)
-            .and_then(|s| s.split("\n</tool_response>").next())
-            .unwrap_or(chunk);
-        serde_json::from_str(inner).unwrap()
-    };
     let wire_chunk = format_observation_wire_chunk(&slow_agg).unwrap();
-    let wire_json = parse_wire(&wire_chunk);
-    assert_eq!(wire_json["rows_truncated"], serde_json::json!(true));
-    assert_eq!(wire_json["execution_truncated"], serde_json::json!(true));
-    assert_eq!(wire_json["execution_limit"]["kind"], serde_json::json!("max_elapsed"));
-    assert_eq!(wire_json["execution_limit"]["limit_ms"], serde_json::json!(30));
+    assert!(
+        wire_chunk.contains("-- ABORTED_BEFORE_FIRST_ROW"),
+        "{wire_chunk}"
+    );
+    assert!(matches!(
+        crate::session::parse_sql_tool_response_wire(&wire_chunk).unwrap(),
+        crate::session::ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { .. }
+    ));
 
     driver.set_execution_budget(SqlExecutionBudget::default());
     let cancel_flag = Arc::new(AtomicBool::new(false));

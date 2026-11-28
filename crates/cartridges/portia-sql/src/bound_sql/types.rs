@@ -211,11 +211,11 @@ impl fmt::Display for QualifiedTableRef {
     }
 }
 
-/// Dialect-agnostic normalized `Mode::Probe` command (`SHOW TABLES;` or `DESCRIBE <table>;`).
+/// Dialect-agnostic normalized `Mode::Probe` command (`SHOW TABLES;` or `DESCRIBE <t1>[, <t2> ...];`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum NormalizedProbeCommand {
     ShowTables,
-    DescribeTable(String),
+    DescribeTables(Vec<String>),
 }
 
 /// Strongly-typed SQL `WRITE` DML operation (`INSERT`, `UPDATE`, `DELETE`).

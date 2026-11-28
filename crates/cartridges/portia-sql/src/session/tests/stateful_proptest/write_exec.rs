@@ -171,7 +171,7 @@ pub(super) fn step_write_op(
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
                 shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-                shadow.observe_rejected_write(crate::SqlWriteOp::Update, "notes");
+                shadow.observe_rejected_write(&sql, crate::SqlWriteOp::Update, "notes");
             }
         }
         DriverTestOp::WriteIdempotentPlainNote { decision } => {
@@ -198,7 +198,7 @@ pub(super) fn step_write_op(
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
                 shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-                shadow.observe_rejected_write(crate::SqlWriteOp::Update, "notes");
+                shadow.observe_rejected_write(&sql, crate::SqlWriteOp::Update, "notes");
             }
         }
         DriverTestOp::WriteDeletePlainNote { decision } => {
@@ -225,7 +225,7 @@ pub(super) fn step_write_op(
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
                 shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-                shadow.observe_rejected_write(crate::SqlWriteOp::Delete, "notes");
+                shadow.observe_rejected_write(&sql, crate::SqlWriteOp::Delete, "notes");
             }
         }
         DriverTestOp::WriteMultipleAccounts { decision } => {
@@ -255,11 +255,8 @@ pub(super) fn step_write_op(
         }
         DriverTestOp::WriteForeignKeyViolation { decision } => {
             let reply = reply_for(decision, step_idx);
-            let obs = driver.execute_turn(
-                Mode::Write,
-                "INSERT INTO audit_log (account_id, note) VALUES (999999, 'dangling-fk');",
-                |_| Ok(reply.clone()),
-            );
+            let sql = "INSERT INTO audit_log (account_id, note) VALUES (999999, 'dangling-fk');";
+            let obs = driver.execute_turn(Mode::Write, sql, |_| Ok(reply.clone()));
             let after_snap = driver.database_snapshot().unwrap();
             if check_blocked_or_rejected(
                 step_idx,
@@ -277,7 +274,7 @@ pub(super) fn step_write_op(
             );
             prop_assert_eq!(before_snap, after_snap);
             shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-            shadow.observe_rejected_write(crate::SqlWriteOp::Insert, "audit_log");
+            shadow.observe_rejected_write(sql, crate::SqlWriteOp::Insert, "audit_log");
         }
         DriverTestOp::ProbeCatalog
         | DriverTestOp::ProbeTableAccounts

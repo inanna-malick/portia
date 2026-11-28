@@ -201,7 +201,7 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
                     })
                     .collect();
                 let tail_start = receipt.harvested_prefixes.len() - harvested_payloads.len();
-                for ((rule_a, prefix_wire), (rule_b, payload)) in receipt.harvested_prefixes[tail_start..]
+                for ((rule_a, prefix_wire, _), (rule_b, payload)) in receipt.harvested_prefixes[tail_start..]
                     .iter()
                     .zip(harvested_payloads)
                 {

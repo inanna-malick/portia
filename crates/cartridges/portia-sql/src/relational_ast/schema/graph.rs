@@ -26,6 +26,10 @@ pub struct SkippedCheckConstraintDiagnostic {
 /// discovered live from SQLite `PRAGMA foreign_key_list(<child_table>)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ForeignKeyEdge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint_id: Option<String>,
+    #[serde(default)]
+    pub column_order: usize,
     pub child_table: String,
     pub child_col: String,
     pub parent_table: String,
@@ -46,6 +50,8 @@ impl ForeignKeyEdge {
     ) -> Self {
         Self {
             child_table: child_table.into(),
+            constraint_id: None,
+            column_order: 0,
             child_col: child_col.into(),
             parent_table: parent_table.into(),
             parent_col: parent_col.into(),
@@ -64,6 +70,8 @@ impl From<&ForeignKeyEdge> for crate::schema::ForeignKeyEdge {
     fn from(edge: &ForeignKeyEdge) -> Self {
         Self {
             child_table: edge.child_table.clone(),
+            constraint_id: edge.constraint_id.clone(),
+            column_order: edge.column_order,
             child_fk_column: edge.child_col.clone(),
             parent_table: edge.parent_table.clone(),
             parent_pk_column: edge.parent_col.clone(),
@@ -76,6 +84,8 @@ impl From<crate::schema::ForeignKeyEdge> for ForeignKeyEdge {
     fn from(edge: crate::schema::ForeignKeyEdge) -> Self {
         Self {
             child_table: edge.child_table,
+            constraint_id: edge.constraint_id,
+            column_order: edge.column_order,
             child_col: edge.child_fk_column,
             parent_table: edge.parent_table,
             parent_col: edge.parent_pk_column,

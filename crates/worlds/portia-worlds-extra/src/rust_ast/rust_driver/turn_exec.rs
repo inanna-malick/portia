@@ -28,7 +28,7 @@ impl LiveRustAstDailyDriver {
             TypedTurnAction::AskUser { question } => {
                 self.execute_turn(Mode::Ask, question, ask_callback)
             }
-            TypedTurnAction::SubmitResult { payload } => self.execute_turn(
+            TypedTurnAction::SubmitResult { payload, .. } => self.execute_turn(
                 Mode::Result,
                 &serde_json::json!(payload).to_string(),
                 ask_callback,

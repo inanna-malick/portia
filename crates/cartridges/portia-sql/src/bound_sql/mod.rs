@@ -91,39 +91,50 @@ fn parse_probe_tokens(
             )),
         };
     }
-    match tokens {
-        [Token::Word(k1), Token::Word(tbl)]
-            if k1.quote_style.is_none() && k1.value.eq_ignore_ascii_case("DESCRIBE") =>
-        {
-            if tbl.value.is_empty() {
+    let Some((Token::Word(k1), rest)) = tokens.split_first() else {
+        return Err(SqlAstError::InvalidProbeSql(
+            "expected `DESCRIBE <table>;`".to_string(),
+        ));
+    };
+    if k1.quote_style.is_some() || !k1.value.eq_ignore_ascii_case("DESCRIBE") || rest.is_empty() {
+        return Err(SqlAstError::InvalidProbeSql(
+            "expected `DESCRIBE <table>;`".to_string(),
+        ));
+    }
+    let mut tables = Vec::new();
+    for item in rest.split(|t| matches!(t, Token::Comma)) {
+        match item {
+            [Token::Word(tbl)] => {
+                if tbl.value.is_empty() {
+                    return Err(SqlAstError::InvalidProbeSql(
+                        "empty table identifier in DESCRIBE".to_string(),
+                    ));
+                }
+                if tbl.quote_style.is_none()
+                    && is_reserved_unquoted_for_dialect(&tbl.value, dialect)
+                {
+                    return Err(SqlAstError::InvalidProbeSql(format!(
+                        "reserved SQL keyword `{}` must be quoted in DESCRIBE",
+                        tbl.value
+                    )));
+                }
+                let resolved =
+                    TableName::from_value_and_quote_style(&tbl.value, tbl.quote_style, dialect);
+                tables.push(resolved.into_inner());
+            }
+            [Token::SingleQuotedString(tbl)]
+                if dialect == SqlDialectKind::Sqlite && !tbl.is_empty() =>
+            {
+                tables.push(tbl.clone());
+            }
+            _ => {
                 return Err(SqlAstError::InvalidProbeSql(
-                    "empty table identifier in DESCRIBE".to_string(),
+                    "expected `DESCRIBE <table>[, <table> ...];`".to_string(),
                 ));
             }
-            if tbl.quote_style.is_none() && is_reserved_unquoted_for_dialect(&tbl.value, dialect) {
-                return Err(SqlAstError::InvalidProbeSql(format!(
-                    "reserved SQL keyword `{}` must be quoted in DESCRIBE",
-                    tbl.value
-                )));
-            }
-            let resolved =
-                TableName::from_value_and_quote_style(&tbl.value, tbl.quote_style, dialect);
-            Ok(Some(NormalizedProbeCommand::DescribeTable(
-                resolved.into_inner(),
-            )))
         }
-        [Token::Word(k1), Token::SingleQuotedString(tbl)]
-            if dialect == SqlDialectKind::Sqlite
-                && k1.quote_style.is_none()
-                && k1.value.eq_ignore_ascii_case("DESCRIBE")
-                && !tbl.is_empty() =>
-        {
-            Ok(Some(NormalizedProbeCommand::DescribeTable(tbl.clone())))
-        }
-        _ => Err(SqlAstError::InvalidProbeSql(
-            "expected `DESCRIBE <table>;`".to_string(),
-        )),
     }
+    Ok(Some(NormalizedProbeCommand::DescribeTables(tables)))
 }
 
 /// Returns `true` if `ins` carries a row-mutating or row-deleting conflict clause.
@@ -219,13 +230,15 @@ pub fn inspect_sql_for_dialect(
     if let Some(cmd) = parse_probe_tokens(&non_ws, dialect)
         .map_err(|e| SqlBindError::Probe(e.detail().to_string()))?
     {
-        if let (NormalizedProbeCommand::DescribeTable(tbl), Some(sc_list)) = (&cmd, active_schemas)
+        if let (NormalizedProbeCommand::DescribeTables(tbls), Some(sc_list)) = (&cmd, active_schemas)
         {
-            let target = TableName::for_dialect(tbl, dialect);
-            if find_table_schema(sc_list, &target, dialect).is_none() {
-                return Err(SqlBindError::Schema(format!(
-                    "Unknown table `{tbl}` in DESCRIBE"
-                )));
+            for tbl in tbls {
+                let target = TableName::for_dialect(tbl, dialect);
+                if find_table_schema(sc_list, &target, dialect).is_none() {
+                    return Err(SqlBindError::Schema(format!(
+                        "Unknown table `{tbl}` in DESCRIBE"
+                    )));
+                }
             }
         }
         return Ok(BoundSqlStatement::Probe(cmd));

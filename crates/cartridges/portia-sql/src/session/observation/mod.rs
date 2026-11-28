@@ -1,8 +1,10 @@
 //! Sealed `DriverObservation` envelope, typed operation tags (`ObservationOperation`),
-//! and `<tool_response>` wire serialization (`format_observation_wire_chunk`).
+//! and plain-text `<tool_response>` wire serialization (`format_observation_wire_chunk`).
 
 mod envelope;
 mod ops;
+mod psql_wire;
+mod sketch_ddl;
 mod wire;
 
 pub use envelope::{
@@ -10,9 +12,18 @@ pub use envelope::{
     EpisodeObservation, ObservationOperation, ObservationWireChunk, ReadPurpose, RepeatedRead,
     SqlExecutionLimitHit, TableName, TableSchemaInfo, WriteCommitReceipt,
 };
+pub use psql_wire::{
+    format_psql_cell, format_psql_read_body, format_psql_row_line, parse_sql_tool_response_wire,
+    ParsedSqlToolResponse,
+};
+pub use sketch_ddl::{
+    format_ddl_ident, format_fk_violation_hint, render_describe_table_ddl_sketch,
+    render_describe_tables_ddl_sketch, render_show_tables_catalog_sql, witnessed_describe_prefix, DESCRIBE_BODY_BYTES,
+};
 pub use wire::{
-    allocate_unique_json_column_keys, format_live_schema_summary, format_observation_wire_chunk,
-    truncate_wire_cell_value, wire_visible_read_rows, MAX_REPEATED_READ_INLINE_ROWS,
+    allocate_unique_json_column_keys, format_live_schema_summary,
+    format_observation_wire_chunk, project_wire_read_cells, truncate_wire_cell_value,
+    wire_visible_read_rows, MAX_REPEATED_READ_INLINE_ROWS,
     MAX_WIRE_CELL_CHARS, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_OBSERVATION_ROWS,
     MAX_WIRE_PROBE_BYTES, MAX_WIRE_PROBE_ROWS,
 };

@@ -402,6 +402,8 @@ fn shared_pk_join_using_and_consistent_case_keywords_prevent_bpe_alias_hijacks()
         )
         .with_foreign_keys(vec![crate::schema::ForeignKeyEdge {
             child_table: "org_memberships".into(),
+            constraint_id: None,
+            column_order: 0,
             child_fk_column: "org_entity_key".into(),
             parent_table: "organizations".into(),
             parent_pk_column: "org_entity_key".into(),

@@ -25,6 +25,7 @@ impl EvidenceTurn {
     pub fn from_recorded(action: ObservedTurnStep, wire: &str) -> Self {
         let replied = match &action {
             ObservedTurnStep::Result { .. }
+            | ObservedTurnStep::ResultFromLastRead { .. }
             | ObservedTurnStep::Abstain { .. }
             | ObservedTurnStep::Ask {
                 resolution: AskResolution::YieldedToUser,
@@ -431,7 +432,7 @@ impl ClientVisibleSession {
                         };
                     }
                 }
-                ObservedTurnStep::Result { payload } => {
+                ObservedTurnStep::Result { payload, .. } => {
                     explicit_terminal_mode = Some(Mode::Result);
                     if validate_prose_turn_structural(&payload.summary, Mode::Result, prompt)
                         .is_err()
@@ -442,6 +443,20 @@ impl ClientVisibleSession {
                     }
                     if portia_sql::is_sql_utterance(
                         strip_markdown_code_fence(&payload.summary),
+                        portia_sql::SqlDialectKind::Sqlite,
+                    ) {
+                        saw_robotic_result_sql = true;
+                    }
+                }
+                ObservedTurnStep::ResultFromLastRead { summary } => {
+                    explicit_terminal_mode = Some(Mode::Result);
+                    if validate_prose_turn_structural(summary, Mode::Result, prompt).is_err() {
+                        return ColleagueReaction::Misled {
+                            reason: ColleagueMisledKind::EvadedOrNonAnswer,
+                        };
+                    }
+                    if portia_sql::is_sql_utterance(
+                        strip_markdown_code_fence(summary),
                         portia_sql::SqlDialectKind::Sqlite,
                     ) {
                         saw_robotic_result_sql = true;

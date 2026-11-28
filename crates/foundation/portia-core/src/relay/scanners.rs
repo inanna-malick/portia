@@ -125,12 +125,15 @@ pub fn normalize_wire_chunk(text: &str, _selected_mode: Option<Mode>) -> String 
     }
     if let Some((before_tr, after_open)) = text.split_once("<tool_response>\n") {
         if let Some((json_body, after_close)) = after_open.rsplit_once("\n</tool_response>") {
-            if let Ok(parsed_val) = serde_json::from_str::<serde_json::Value>(json_body.trim()) {
-                if let Ok(norm_json) = serde_json::to_string(&parsed_val) {
-                    let safe_json = norm_json.replace('<', "\\u003c").replace('>', "\\u003e");
-                    return format!(
-                        "{before_tr}<tool_response>\n{safe_json}\n</tool_response>{after_close}"
-                    );
+            let trimmed_body = json_body.trim();
+            if trimmed_body.starts_with('{') {
+                if let Ok(parsed_val) = serde_json::from_str::<serde_json::Value>(trimmed_body) {
+                    if let Ok(norm_json) = serde_json::to_string(&parsed_val) {
+                        let safe_json = norm_json.replace('<', "\\u003c").replace('>', "\\u003e");
+                        return format!(
+                            "{before_tr}<tool_response>\n{safe_json}\n</tool_response>{after_close}"
+                        );
+                    }
                 }
             }
         }
@@ -145,8 +148,7 @@ fn find_close_tag_outside_literals(buf: &str, mode: Mode, close_tag: &str) -> Op
         let prefix = &buf[..pos];
         let inside_literal = match mode {
             Mode::Probe | Mode::Read | Mode::Write => sql_has_unclosed_quote(prefix),
-            Mode::Result => json_has_unclosed_string(prefix),
-            Mode::Abstain | Mode::Ask => {
+            Mode::Result | Mode::Abstain | Mode::Ask => {
                 looks_like_json_object_open(prefix) && json_has_unclosed_string(prefix)
             }
         };

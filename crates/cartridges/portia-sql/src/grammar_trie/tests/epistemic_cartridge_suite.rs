@@ -312,11 +312,10 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         else {
             panic!("expected LarkGrammar for {user_mode:?}");
         };
-        assert!(prose_lark
-            .lines()
-            .next()
-            .unwrap()
-            .ends_with(&format!("\"\\n{}\"", user_mode.route_tag().close_tag())));
+        let body = if user_mode == Mode::Result { "RETURN empty\nNo matching rows." } else { "No matching rows." };
+        let suffix = user_mode.route_tag().close_tag();
+        verify_lark_suite(format!("{user_mode:?} closing tag"), prose_lark,
+            vec![format!("{body}\n{suffix}")], vec![body.to_owned(), format!("{body}\n</sql>")]);
     }
 
     for wc in [WriteConfirmState::Ready, WriteConfirmState::OperatorVetoed] {

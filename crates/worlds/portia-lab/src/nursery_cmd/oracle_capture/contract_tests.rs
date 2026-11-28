@@ -1,6 +1,6 @@
 //! Unit contract tests for procedural [`super::oracle_capture`] structural payload boundaries
 //! (`ModePayload(Mode::Write)` `Opener` contrast), terminal prose, operator `Veto` / `Revise(note)`,
-//! counterfactual `"purpose": "candidate"` symmetry, and ChatML role alternation.
+//! counterfactual candidate-read symmetry, and ChatML role alternation.
 
 use portia_core::EpistemicRuleTag;
 use super::{
@@ -13,6 +13,7 @@ use portia_nursery::procedural_sql::{
     replay_lineage_on_live_driver, BranchTaskKind,
 };
 use portia_runtime::CaptureBoundary;
+use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse, ReadPurpose};
 
 fn calibration_fixture(seed: u64) -> portia_nursery::ScenarioBranchTree {
     use portia_nursery::procedural_sql::{stratified_world_spec, tree, ProceduralSqlWorld, WorldPartition};
@@ -111,19 +112,19 @@ fn procedural_calibration_fanout_covers_all_20_rules_with_counterfactual_candida
     for node in &tree.nodes {
         let receipt = replay_lineage_on_live_driver(&tree, node.node_id())
             .expect("procedural calibration lineage must replay cleanly on LiveSqlSessionDriver");
-        for (rule, prefix_wire) in &receipt.harvested_prefixes {
+        for (rule, prefix_wire, prior_read) in &receipt.harvested_prefixes {
             validate_alternating_chatml_roles(prefix_wire).unwrap();
             rules_seen.insert(*rule);
             if *rule == EpistemicRuleTag::R4ResultReadonlyAnswer
                 && !node.is_read_only()
                 && matches!(node.task_kind, BranchTaskKind::ReadSelect(_))
-                && prefix_wire.contains("\"purpose\":\"candidate\"")
+                && *prior_read == Some(ReadPurpose::Candidate)
             {
                 candidate_before_r4 += 1;
             }
             if *rule == EpistemicRuleTag::R8aWriteTargetRow
                 && !node.is_read_only()
-                && prefix_wire.contains("\"purpose\":\"candidate\"")
+                && *prior_read == Some(ReadPurpose::Candidate)
             {
                 candidate_before_r8a += 1;
             }
@@ -172,7 +173,7 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
         }),
     )
     .unwrap();
-    assert!(revise_wire.contains("\"status\":\"REJECTED_WITH_FEEDBACK\""));
+    assert_eq!(parse_sql_tool_response_wire(&revise_wire).unwrap(), ParsedSqlToolResponse::WriteRejectedWithFeedback { operator_note: "Adjust target metric".into() });
     let (_, veto_wire) = execute_verified_driver_step(
         &mut driver,
         Mode::Write,
@@ -180,7 +181,7 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
         Some(&SessionInterruptReply::VetoWrite),
     )
     .unwrap();
-    assert!(veto_wire.contains("\"status\":\"REJECTED_BY_OPERATOR\""));
+    assert_eq!(parse_sql_tool_response_wire(&veto_wire).unwrap(), ParsedSqlToolResponse::WriteRejectedByOperator);
     assert_eq!(driver.database_snapshot().unwrap(), before);
 
     let status_json = serde_json::to_string(&OracleCaptureHarvestStatus::Ok).unwrap();
@@ -455,7 +456,7 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
         replay
             .harvested_prefixes
             .iter()
-            .any(|(_, p)| p == &expected_target_entry),
+            .any(|(_, prefix, _)| prefix == &expected_target_entry),
         "replay_lineage_on_live_driver target-room entry wire must match checkpoint + user prompt"
     );
 

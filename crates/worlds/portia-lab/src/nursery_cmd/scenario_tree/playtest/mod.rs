@@ -327,6 +327,32 @@ fn copy_last_read(turns: &[RecordedPlaytestTurn], summary: &str) -> Result<Strin
             ObservedTurnStep::Write { resolution: portia_nursery::procedural_sql::WriteResolution::Committed, .. } =>
                 bail!("The database changed after the last read. Read the current rows or submit explicit Result JSON with empty rows."),
             ObservedTurnStep::Read { .. } => {
+                if let Ok(portia_sql::session::ParsedSqlToolResponse::ReadOk {
+                    relation,
+                    rows_truncated,
+                    repeated_unchanged,
+                }) = portia_sql::session::parse_sql_tool_response_wire(&turn.observation)
+                {
+                    ensure!(
+                        !(repeated_unchanged && rows_truncated),
+                        "The last repeated read truncated its rows; submit explicit Result JSON or read a narrower projection."
+                    );
+                    let keys = portia_runtime::allocate_unique_json_column_keys(&relation.columns);
+                    let rows = relation
+                        .rows
+                        .into_iter()
+                        .map(|r| {
+                            portia_sql::ResultRowObject::try_from(
+                                keys.iter().cloned().zip(r).collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let result = portia_sql::ResultPayload {
+                        rows,
+                        summary: summary.to_owned(),
+                    };
+                    return Ok(serde_json::to_string(&result)?);
+                }
                 let mut visible = display::visible_observation(&turn.observation)?;
                 ensure!(
                     !(visible.get("already_observed_unchanged").is_some()
@@ -341,7 +367,8 @@ fn copy_last_read(turns: &[RecordedPlaytestTurn], summary: &str) -> Result<Strin
                 return Ok(serde_json::to_string(&result)?);
             }
             ObservedTurnStep::Write { .. } | ObservedTurnStep::Ask { .. } | ObservedTurnStep::Abstain { .. } |
-            ObservedTurnStep::Result { .. } | ObservedTurnStep::Rejected { .. } | ObservedTurnStep::Probe { .. } => {}
+            ObservedTurnStep::Result { .. } | ObservedTurnStep::ResultFromLastRead { .. } |
+            ObservedTurnStep::Rejected { .. } | ObservedTurnStep::Probe { .. } => {}
         }
     }
     bail!("This room has no successful Read to copy.")

@@ -217,6 +217,16 @@ impl GrammarCartridgeSpec {
         Self::LarkGrammar(portia_sql_types::ResultPayload::lark_grammar_with_row_bounds(min, max))
     }
 
+    pub fn sql_result_commit() -> Self {
+        Self::LarkGrammar(portia_sql_types::ResultPayload::sql_commit_lark_grammar())
+    }
+
+    pub fn sql_result_commit_with_row_bounds(min: usize, max: Option<usize>) -> Self {
+        Self::LarkGrammar(
+            portia_sql_types::ResultPayload::sql_commit_lark_grammar_with_row_bounds(min, max),
+        )
+    }
+
     pub const fn is_constrained(&self) -> bool {
         !matches!(self, Self::Unconstrained)
     }

@@ -80,7 +80,9 @@ impl WireVisiblePage {
     pub fn wire_eq(&self, other: &Self) -> bool {
         self.rows_truncated == other.rows_truncated
             && self.relation.rows == other.relation.rows
-            && (self.relation.rows.is_empty() || self.relation.columns == other.relation.columns)
+            && (self.relation.columns == other.relation.columns
+                || (self.relation.rows.is_empty()
+                    && (self.relation.columns.is_empty() || other.relation.columns.is_empty())))
     }
 }
 
@@ -109,7 +111,7 @@ pub(super) fn wire_relation(result: portia_sql::ReadonlyQueryOutcome) -> Result<
             limit.describe(result.rows.len())
         );
     }
-    let columns = portia_runtime::allocate_unique_json_column_keys(&result.columns);
+    let columns = result.columns;
     let rows = result
         .rows
         .iter()
@@ -122,49 +124,30 @@ fn project_wire_page_from_raw(
     raw_columns: &[String],
     raw_rows: &[Vec<serde_json::Value>],
     has_more_rows: bool,
-) -> Result<WireVisiblePage> {
-    const WIRE_ENVELOPE_OVERHEAD_BYTES: usize = 512;
-    let mut seen_cols = BTreeSet::new();
-    let has_duplicate_columns = raw_columns.iter().any(|c| !seen_cols.insert(c.as_str()));
-    let columns = portia_runtime::allocate_unique_json_column_keys(raw_columns);
-    let budget = portia_sql::session::MAX_WIRE_OBSERVATION_BYTES
-        .saturating_sub(WIRE_ENVELOPE_OVERHEAD_BYTES);
-    let cap = portia_runtime::MAX_WIRE_OBSERVATION_ROWS;
-    let candidate_rows = &raw_rows[..raw_rows.len().min(cap)];
-    let mut used_bytes = if has_duplicate_columns {
-        serde_json::to_string(raw_columns).map_or(0, |s| s.len() + 20)
-    } else {
-        2
-    };
-    let mut rows = Vec::with_capacity(candidate_rows.len());
-    for raw_row in candidate_rows {
-        let cells = wire_row_cells(raw_row);
-        let map: serde_json::Map<String, serde_json::Value> =
-            columns.iter().cloned().zip(cells.iter().cloned()).collect();
-        let row_bytes = serde_json::to_string(&map).map_or(0, |s| s.len() + 1)
-            + if has_duplicate_columns {
-                serde_json::to_string(&cells).map_or(0, |s| s.len() + 1)
-            } else {
-                0
-            };
-        if !rows.is_empty() && used_bytes + row_bytes > budget {
-            break;
-        }
-        used_bytes += row_bytes;
-        rows.push(wire_row_scalars(cells)?);
-    }
+) -> Result<Option<WireVisiblePage>> {
+    let Ok(kept_cells) = portia_sql::session::project_wire_read_cells(
+        raw_columns,
+        raw_rows,
+        portia_runtime::MAX_WIRE_OBSERVATION_ROWS,
+        raw_rows.len(), has_more_rows,
+    ) else { return Ok(None); };
+    let rows = kept_cells
+        .into_iter()
+        .map(wire_row_scalars)
+        .collect::<Result<Vec<_>>>()?;
     let rows_truncated = has_more_rows || raw_rows.len() > rows.len();
-    Ok(WireVisiblePage {
-        relation: TypedRelation { columns, rows },
+    Ok(Some(WireVisiblePage {
+        relation: TypedRelation { columns: raw_columns.to_owned(), rows },
         rows_truncated,
-    })
+    }))
 }
 
 /// Project a `Mode::Read` query result through the exact `<tool_response>` row (`50`), cell, and
 /// byte (`16 KiB`) caps together with its `rows_truncated` wire bit.
 pub(super) fn truncated_wire_page(
     result: portia_sql::ReadonlyQueryOutcome,
-) -> Result<WireVisiblePage> {
+) -> Result<Option<WireVisiblePage>> {
+    if result.completeness().is_aborted_before_first_row() { return Ok(None); }
     project_wire_page_from_raw(
         &result.columns,
         &result.rows,
@@ -198,7 +181,7 @@ pub(super) async fn query_wire_page_in_savepoint(
         }
     }
     let has_more = raw_rows.len() > portia_runtime::MAX_WIRE_OBSERVATION_ROWS;
-    project_wire_page_from_raw(&cols, &raw_rows, has_more)
+    project_wire_page_from_raw(&cols, &raw_rows, has_more)?.ok_or_else(|| anyhow::anyhow!("read aborted before its first wire-visible row"))
 }
 
 /// Read SQLite storage classes without formatting values for display.

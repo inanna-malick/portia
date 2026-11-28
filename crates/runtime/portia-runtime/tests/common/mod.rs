@@ -297,7 +297,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
                 obs.rows_affected = 1;
                 obs
             }
-            TypedTurnAction::SubmitResult { payload } => {
+            TypedTurnAction::SubmitResult { payload, .. } => {
                 if self.write_committed_in_task && !self.verified_after_write {
                     return MockObs::err_msg(
                         id,

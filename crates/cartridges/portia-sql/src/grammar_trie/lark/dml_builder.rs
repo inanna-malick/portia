@@ -50,12 +50,16 @@ impl PositionalSlotKind {
 struct TableColTermPartition {
     num_term: Option<(String, String)>,
     non_num_term: Option<(String, String)>,
+    text_term: Option<(String, String)>,
     bool_term: Option<(String, String)>,
 }
 
 impl TableColTermPartition {
     fn is_empty(&self) -> bool {
-        self.num_term.is_none() && self.non_num_term.is_none() && self.bool_term.is_none()
+        self.num_term.is_none()
+            && self.non_num_term.is_none()
+            && self.text_term.is_none()
+            && self.bool_term.is_none()
     }
 }
 
@@ -136,18 +140,22 @@ fn compile_col_term_partition(
         .chain(col_sets.homonym_mixed);
     let num_term_name = format!("{prefix}_NUM_COL_IDENT");
     let non_num_term_name = format!("{prefix}_NON_NUM_COL_IDENT");
+    let text_term_name = format!("{prefix}_STR_COL_IDENT");
     let bool_term_name = format!("{prefix}_BOOL_COL_IDENT");
     let num_term =
         compile_schema_ident_terminal(col_sets.strictly_numeric, &num_term_name, dialect)
             .map(|def| (num_term_name, def));
     let non_num_term = compile_schema_ident_terminal(non_num_names, &non_num_term_name, dialect)
         .map(|def| (non_num_term_name, def));
+    let text_term = compile_schema_ident_terminal(col_sets.strictly_text, &text_term_name, dialect)
+        .map(|def| (text_term_name, def));
     let bool_term =
         compile_schema_ident_terminal(col_sets.strictly_boolean, &bool_term_name, dialect)
             .map(|def| (bool_term_name, def));
     TableColTermPartition {
         num_term,
         non_num_term,
+        text_term,
         bool_term,
     }
 }
@@ -548,9 +556,11 @@ fn emit_per_table_write_dml_rules(
         let wp = format!("w{i}_");
 
         let dml_typing = if !spec.has_known_columns || spec.expr_cols.is_empty() {
+            let any_col = format!("( {tbl} \".\" )? any_name");
             ScopedColumnTyping {
                 num_col_ref_rhs: None,
-                non_num_col_ref_rhs: Some(format!("( {tbl} \".\" )? any_name")),
+                non_num_col_ref_rhs: Some(any_col.clone()),
+                text_col_ref_rhs: Some(any_col),
                 bool_col_ref_rhs: None,
             }
         } else {
@@ -558,6 +568,9 @@ fn emit_per_table_write_dml_rules(
                 terminal_defs.push(def.clone());
             }
             if let Some((_, ref def)) = spec.expr_cols.non_num_term {
+                terminal_defs.push(def.clone());
+            }
+            if let Some((_, ref def)) = spec.expr_cols.text_term {
                 terminal_defs.push(def.clone());
             }
             if let Some((_, ref def)) = spec.expr_cols.bool_term {
@@ -574,6 +587,11 @@ fn emit_per_table_write_dml_rules(
                     .non_num_term
                     .as_ref()
                     .map(|(nn, _)| format!("( {tbl} \".\" )? {nn}")),
+                text_col_ref_rhs: spec
+                    .expr_cols
+                    .text_term
+                    .as_ref()
+                    .map(|(tx, _)| format!("( {tbl} \".\" )? {tx}")),
                 bool_col_ref_rhs: spec
                     .expr_cols
                     .bool_term

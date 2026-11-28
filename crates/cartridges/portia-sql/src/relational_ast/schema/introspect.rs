@@ -108,9 +108,8 @@ fn import_sqlite_table_checks(
     ddl: &str,
     skipped_out: &mut Vec<SkippedCheckConstraintDiagnostic>,
 ) -> Vec<SqlPredicateAst> {
-    let dialect = sqlparser::dialect::SQLiteDialect {};
     let mut table_checks = Vec::new();
-    match sqlparser::parser::Parser::parse_sql(&dialect, ddl) {
+    match crate::backend::discovery::parse_sqlite_ddl_for_checks(ddl) {
         Ok(stmts) => {
             for parsed_stmt in stmts {
                 if let sqlparser::ast::Statement::CreateTable(create_tbl) = parsed_stmt {

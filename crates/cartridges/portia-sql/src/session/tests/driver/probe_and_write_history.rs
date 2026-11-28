@@ -211,12 +211,7 @@ fn readonly_toggle_restores_yolo_policy_and_reserved_keyword_table_tracks_clean_
 
 #[test]
 fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_changes() {
-    use serde_json::{json, Value};
-    fn wire(obs: &DriverObservation) -> Value {
-        let chunk = format_observation_wire_chunk(obs).unwrap();
-        let (_, body) = chunk.split_once("<tool_response>\n").unwrap();
-        serde_json::from_str(body.split_once("\n</tool_response>").unwrap().0).unwrap()
-    }
+    use crate::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE sites(id INTEGER PRIMARY KEY, capacity INTEGER);
          CREATE TABLE crews(id INTEGER PRIMARY KEY);
@@ -226,28 +221,51 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
     )
     .unwrap();
     let desc = driver.execute_turn(Mode::Probe, "DESCRIBE site_report;", |_| unreachable!());
-    assert_eq!(wire(&desc)["relation_kind"], "view");
+    let desc_wire = format_observation_wire_chunk(&desc).unwrap();
+    assert!(desc_wire.contains("-- view: site_report"), "{desc_wire}");
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Read));
     let base = driver.execute_turn(Mode::Probe, "DESCRIBE sites;", |_| unreachable!());
-    assert_eq!(wire(&base)["relation_kind"], "base_table");
+    let base_wire = format_observation_wire_chunk(&base).unwrap();
+    assert!(base_wire.contains("CREATE TABLE sites ("), "{base_wire}");
     driver.mark_all_tables_probed().unwrap();
     let select = "SELECT id, capacity FROM site_report ORDER BY id;";
-    let first = wire(&driver.execute_turn(Mode::Read, select, |_| unreachable!()));
-    assert_eq!(first["rows"], json!([{"id": 1, "capacity": 12}]));
-    assert!(first.get("already_observed_unchanged").is_none());
-    let repeat = wire(&driver.execute_turn(Mode::Read, select, |_| unreachable!()));
-    assert_eq!(repeat["rows"], json!([{"id": 1, "capacity": 12}]));
-    assert_eq!(repeat["already_observed_unchanged"], true);
-    assert_eq!(repeat["row_count"], 1);
-    assert_eq!(repeat["prior_row_count"], 1);
-    assert!(repeat.get("rows_truncated").is_none());
-    assert_eq!(repeat["unread_probed_tables"], json!(["crews"]));
+    let first_wire =
+        format_observation_wire_chunk(&driver.execute_turn(Mode::Read, select, |_| unreachable!()))
+            .unwrap();
+    let ParsedSqlToolResponse::ReadOk {
+        relation: first_rel,
+        repeated_unchanged: first_rep,
+        ..
+    } = parse_sql_tool_response_wire(&first_wire).unwrap()
+    else {
+        panic!("expected ReadOk");
+    };
+    assert_eq!(
+        first_rel.rows,
+        vec![vec![crate::SqlScalar::Int(1), crate::SqlScalar::Int(12)]]
+    );
+    assert!(!first_rep);
+    let repeat_obs = driver.execute_turn(Mode::Read, select, |_| unreachable!());
+    let repeat_wire = format_observation_wire_chunk(&repeat_obs).unwrap();
+    assert!(
+        repeat_wire.contains("-- repeated unchanged read (1 rows; unread: crews)"),
+        "{repeat_wire}"
+    );
+    let ParsedSqlToolResponse::ReadOk {
+        relation: rep_rel,
+        rows_truncated: rep_trunc,
+        repeated_unchanged: rep_flag,
+    } = parse_sql_tool_response_wire(&repeat_wire).unwrap()
+    else {
+        panic!("expected ReadOk");
+    };
+    assert!(rep_flag && !rep_trunc);
+    assert_eq!(
+        rep_rel.rows,
+        vec![vec![crate::SqlScalar::Int(1), crate::SqlScalar::Int(12)]]
+    );
 
-    // A value-idempotent UPDATE (`SET capacity = 12` when already `12`) still commits (`affected = 1`),
-    // keeps `db_version` unchanged (`0` net DB changes so `TurnCycleDetector` keeps `Mode::Write` armed)
-    // while clearing `seen_reads_at_version` so `SELECT *` verification is unblocked, and places `sites`
-    // in `pending_write_verifications` + `unverified_mutated_tables` for one-shot `ReadPurpose::Verification`:
     let pre_star = driver.execute_turn(Mode::Read, "SELECT * FROM sites;", |_| unreachable!());
     assert!(pre_star.ok, "{pre_star:?}");
     let noop_write = driver.execute_turn(
@@ -274,38 +292,68 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
     assert!(noop_verify.repeated_read.is_none());
-    let noop_verify_wire = wire(&noop_verify);
-    assert_eq!(noop_verify_wire["purpose"], "verification");
-    assert!(noop_verify_wire.get("already_observed_unchanged").is_none());
-    assert_eq!(noop_verify_wire["rows"], json!([{"id": 1, "capacity": 12}]));
+    let noop_verify_wire = format_observation_wire_chunk(&noop_verify).unwrap();
+    let ParsedSqlToolResponse::ReadOk {
+        relation: nv_rel,
+        repeated_unchanged: nv_rep,
+        ..
+    } = parse_sql_tool_response_wire(&noop_verify_wire).unwrap()
+    else {
+        panic!("expected ReadOk");
+    };
+    assert!(!nv_rep);
+    assert_eq!(
+        nv_rel.rows,
+        vec![vec![crate::SqlScalar::Int(1), crate::SqlScalar::Int(12)]]
+    );
 
-    let noop_repeat = wire(&driver.execute_turn(Mode::Read, select, |_| unreachable!()));
-    assert_eq!(noop_repeat["purpose"], "candidate");
-    assert_eq!(noop_repeat["already_observed_unchanged"], true);
+    let noop_repeat_obs = driver.execute_turn(Mode::Read, select, |_| unreachable!());
+    assert_eq!(
+        noop_repeat_obs.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+    );
+    assert!(noop_repeat_obs.repeated_read.is_some());
 
     let write = driver.execute_turn(Mode::Write, "UPDATE sites SET capacity = 15 WHERE id = 1;", |_| unreachable!());
     assert!(write.ok, "{write:?}");
     assert!(driver.task_epistemic_phase().unverified_committed_write);
-    let premature = driver.execute_turn(Mode::Result, r#"{"rows":[{"capacity":12}],"summary":"Done"}"#, |_| unreachable!());
+    let premature = driver.execute_turn(Mode::Result, "RETURN rows\nDone", |_| unreachable!());
     assert!(!premature.ok);
     let verification = driver.execute_turn(Mode::Read, select, |_| unreachable!());
     assert_eq!(verification.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
     assert!(!driver.task_epistemic_phase().unverified_committed_write);
-    assert_eq!(wire(&verification)["rows"], json!([{"id": 1, "capacity": 15}]));
+    let ver_wire = format_observation_wire_chunk(&verification).unwrap();
+    let ParsedSqlToolResponse::ReadOk {
+        relation: ver_rel, ..
+    } = parse_sql_tool_response_wire(&ver_wire).unwrap()
+    else {
+        panic!("expected ReadOk");
+    };
+    assert_eq!(
+        ver_rel.rows,
+        vec![vec![crate::SqlScalar::Int(1), crate::SqlScalar::Int(15)]]
+    );
     driver.begin_new_task();
-    assert_eq!(wire(&driver.execute_turn(Mode::Read, select, |_| unreachable!()))["rows"], json!([{"id": 1, "capacity": 15}]));
+    let fresh_wire =
+        format_observation_wire_chunk(&driver.execute_turn(Mode::Read, select, |_| unreachable!()))
+            .unwrap();
+    let ParsedSqlToolResponse::ReadOk {
+        relation: fresh_rel,
+        ..
+    } = parse_sql_tool_response_wire(&fresh_wire).unwrap()
+    else {
+        panic!("expected ReadOk");
+    };
+    assert_eq!(
+        fresh_rel.rows,
+        vec![vec![crate::SqlScalar::Int(1), crate::SqlScalar::Int(15)]]
+    );
 }
 
 #[test]
 fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_metadata() {
     use crate::session::observation::MAX_REPEATED_READ_INLINE_ROWS;
-    use serde_json::{json, Value};
-
-    fn wire(obs: &DriverObservation) -> Value {
-        let chunk = format_observation_wire_chunk(obs).unwrap();
-        let (_, body) = chunk.split_once("<tool_response>\n").unwrap();
-        serde_json::from_str(body.split_once("\n</tool_response>").unwrap().0).unwrap()
-    }
+    use crate::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
 
     let inserts: String = (1..=25)
         .map(|i| format!("INSERT INTO metrics VALUES({i}, {});", i * 10))
@@ -318,27 +366,90 @@ fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_me
     driver.mark_all_tables_probed().unwrap();
 
     let sql = "SELECT id, val FROM metrics ORDER BY id;";
-    let first = wire(&driver.execute_turn(Mode::Read, sql, |_| unreachable!()));
-    assert_eq!(first["row_count"], json!(25));
-    assert_eq!(first["rows"].as_array().unwrap().len(), 25);
-    assert!(first.get("already_observed_unchanged").is_none());
-    assert!(first.get("rows_truncated").is_none());
+    let first_wire =
+        format_observation_wire_chunk(&driver.execute_turn(Mode::Read, sql, |_| unreachable!()))
+            .unwrap();
+    let ParsedSqlToolResponse::ReadOk {
+        relation: first_rel,
+        rows_truncated: first_trunc,
+        repeated_unchanged: first_rep,
+    } = parse_sql_tool_response_wire(&first_wire).unwrap()
+    else {
+        panic!("expected ReadOk");
+    };
+    assert_eq!(first_rel.rows.len(), 25);
+    assert!(!first_rep && !first_trunc);
 
-    let second = wire(&driver.execute_turn(Mode::Read, sql, |_| unreachable!()));
-    assert_eq!(second["already_observed_unchanged"], json!(true));
-    assert_eq!(second["prior_row_count"], json!(25));
-    assert_eq!(second["row_count"], json!(25));
-    assert_eq!(second["total_rows_matched"], json!(25));
+    let second_wire =
+        format_observation_wire_chunk(&driver.execute_turn(Mode::Read, sql, |_| unreachable!()))
+            .unwrap();
+    assert!(second_wire.contains("-- repeated unchanged read (25 rows)"));
+    assert!(second_wire.contains("(showing 16 of 25 rows, truncated)"));
+    let ParsedSqlToolResponse::ReadOk {
+        relation: sec_rel,
+        rows_truncated: sec_trunc,
+        repeated_unchanged: sec_rep,
+    } = parse_sql_tool_response_wire(&second_wire).unwrap()
+    else {
+        panic!("expected ReadOk");
+    };
+    assert!(sec_rep && sec_trunc);
+    assert_eq!(sec_rel.rows.len(), MAX_REPEATED_READ_INLINE_ROWS);
+    let committed = driver.execute_turn(Mode::Result, "RETURN rows\nObserved metrics.", |_| unreachable!());
+    let committed = crate::TypedRelation::try_from(committed.resolved_result.unwrap().rows.as_slice()).unwrap();
+    assert_eq!(committed, first_rel);
     assert_eq!(
-        second["returned_rows"],
-        json!(MAX_REPEATED_READ_INLINE_ROWS)
+        sec_rel.rows[0],
+        vec![crate::SqlScalar::Int(1), crate::SqlScalar::Int(10)]
     );
-    assert_eq!(second["rows_truncated"], json!(true));
-    assert_eq!(
-        second["rows"].as_array().unwrap().len(),
-        MAX_REPEATED_READ_INLINE_ROWS
-    );
-    assert_eq!(second["rows"][0], json!({"id": 1, "val": 10}));
+}
+
+#[test]
+fn empty_catalog_result_requires_discovery_and_rejects_the_rows_cursor() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("").unwrap();
+    let empty = "RETURN empty\nNo tables.";
+    assert!(driver.payload_grammar_spec(Mode::Result).is_err());
+    assert!(!driver.execute_turn(Mode::Result, empty, |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    assert!(driver.payload_grammar_spec(Mode::Result).is_ok());
+    assert!(driver.execute_turn(Mode::Result, empty, |_| unreachable!()).ok);
+    assert!(!driver.execute_turn(Mode::Result, "RETURN rows\nNo tables.", |_| unreachable!()).ok);
+}
+
+#[test]
+fn describe_only_unlocks_complete_blocks_and_omitted_tables_can_be_retried() {
+    let column = "x".repeat(18_000);
+    let setup = format!("CREATE TABLE first_table({column} TEXT); CREATE TABLE second_table({column} TEXT);");
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    let first = driver.execute_turn(Mode::Probe, "DESCRIBE first_table, second_table;", |_| unreachable!());
+    let wire = format_observation_wire_chunk(&first).unwrap();
+    assert!(first.ok && wire.len() <= MAX_WIRE_PROBE_BYTES);
+    assert!(wire.contains("CREATE TABLE first_table"));
+    assert!(!wire.contains("CREATE TABLE second_table"));
+    assert!(wire.contains("-- (1 DESCRIBE blocks omitted due to wire budget)"));
+    assert_eq!(driver.probed_table_names().len(), 1);
+    assert!(driver.probed_table_names().contains(&TableName::from("first_table")));
+    let retry = driver.execute_turn(Mode::Probe, "DESCRIBE second_table;", |_| unreachable!());
+    assert!(retry.ok && retry.probe_wire_sql().unwrap().contains("CREATE TABLE second_table"));
+    assert_eq!(driver.probed_table_names().len(), 2);
+}
+
+#[test]
+fn describe_reserves_the_omission_notice_at_the_exact_budget_boundary() {
+    let schema = crate::schema::TableSchema::new("test_table", vec![]);
+    let block = render_describe_table_ddl_sketch(None, &schema);
+    let exact_pair = block.len() * 2 + 2;
+    let targets = [&schema; 3];
+    assert_eq!(render_describe_tables_ddl_sketch(None, &targets[..2], exact_pair), ([block.as_str(); 2].join("\n\n"), 2));
+    let (partial, emitted) = render_describe_tables_ddl_sketch(None, &targets, exact_pair);
+    assert_eq!(emitted, 1);
+    assert!(partial.ends_with("-- (2 DESCRIBE blocks omitted due to wire budget)"));
+    assert!(partial.len() <= exact_pair);
+    let setup = format!("CREATE TABLE too_wide({} TEXT);", "x".repeat(DESCRIBE_BODY_BYTES));
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    let obs = driver.execute_turn(Mode::Probe, "DESCRIBE too_wide;", |_| unreachable!());
+    assert!(!obs.ok && obs.error.unwrap().contains("too_wide"));
+    assert!(driver.probed_table_names().is_empty());
 }
 
 #[test]
@@ -438,13 +549,17 @@ fn prior_read_state_transitions_and_session_write_policy_rejects_invalid_combina
         |_| unreachable!(),
     );
     assert!(empty_obs.ok && empty_obs.rows.is_empty());
+    let rows_action = portia_core::relay::TypedTurnAction::parse_for_mode(Mode::Result, "RETURN rows\nObserved rows.").unwrap();
+    let empty_action = portia_core::relay::TypedTurnAction::parse_for_mode(Mode::Result, "RETURN empty\nNo rows.").unwrap();
+    assert!(!driver.execute_typed_action(&rows_action, |_| unreachable!()).ok);
+    assert!(driver.execute_typed_action(&empty_action, |_| unreachable!()).ok);
     assert_eq!(
         driver.task_epistemic_phase().prior_read,
         PriorReadState::Read(ResultRowPresence::Empty)
     );
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(0, Some(0))
+        portia_core::GrammarCartridgeSpec::sql_result_commit_with_row_bounds(0, Some(0))
     );
 
     // 3. Non-empty SELECT transitions `Read(Empty) -> Read(NonEmpty)` and bounds `Result` to `(1, None)`:
@@ -454,13 +569,15 @@ fn prior_read_state_transitions_and_session_write_policy_rejects_invalid_combina
         |_| unreachable!(),
     );
     assert!(nonempty_obs.ok && nonempty_obs.rows.len() == 2);
+    assert!(driver.execute_typed_action(&rows_action, |_| unreachable!()).ok);
+    assert!(!driver.execute_typed_action(&empty_action, |_| unreachable!()).ok);
     assert_eq!(
         driver.task_epistemic_phase().prior_read,
         PriorReadState::Read(ResultRowPresence::NonEmpty)
     );
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(1, None)
+        portia_core::GrammarCartridgeSpec::sql_result_commit_with_row_bounds(1, None)
     );
 
     // 4. `begin_new_task` resets `PriorReadState` cleanly back to `Unread`:

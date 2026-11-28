@@ -287,7 +287,7 @@ pub fn summarize_session_outcome<Obs: EpisodeObservation>(
 
     let final_answer = if reached_terminal {
         last_event.map(|ev| match &ev.action {
-            TypedTurnAction::SubmitResult { payload } => serde_json::json!(payload),
+            TypedTurnAction::SubmitResult { payload, .. } => serde_json::json!(payload),
             TypedTurnAction::AbstainTask { abstain_json } => abstain_json.clone(),
             TypedTurnAction::ProbeSchema { .. }
             | TypedTurnAction::ReadQuery { .. }
@@ -395,7 +395,7 @@ pub(crate) fn summarize_protocol_session_outcome<P: WireProtocol, Obs: EpisodeOb
             let action_any: &dyn Any = &ev.action;
             if let Some(qwen_act) = action_any.downcast_ref::<TypedTurnAction>() {
                 match qwen_act {
-                    TypedTurnAction::SubmitResult { payload } => serde_json::json!(payload),
+                    TypedTurnAction::SubmitResult { payload, .. } => serde_json::json!(payload),
                     TypedTurnAction::AbstainTask { abstain_json } => abstain_json.clone(),
                     TypedTurnAction::ProbeSchema { .. }
                     | TypedTurnAction::ReadQuery { .. }

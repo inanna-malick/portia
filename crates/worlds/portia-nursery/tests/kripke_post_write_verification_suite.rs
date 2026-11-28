@@ -103,7 +103,7 @@ fn post_delete_kripke_verification_rejects_wrong_key_contradiction_and_unfiltere
     else {
         unreachable!()
     };
-    let ObservedTurnStep::Result { ref payload } = *ref_steps.last().unwrap() else {
+    let ObservedTurnStep::Result { ref payload, .. } = *ref_steps.last().unwrap() else {
         unreachable!()
     };
     assert!(

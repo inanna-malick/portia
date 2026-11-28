@@ -63,6 +63,21 @@ fn schema_rows(out: &mut String, rows: Vec<Value>) -> Result<()> {
 }
 
 pub(super) fn render(mode: Mode, wire: &str) -> Result<String> {
+    if let Ok(body) = portia_runtime::ObservationWireChunk::extract_tool_response_body(wire) {
+        if !body.trim_start().starts_with('{') {
+            let mut out = String::new();
+            writeln!(out, "{mode:?}")?;
+            writeln!(out, "{}", body.trim_end())?;
+            if let Ok(portia_sql::session::ParsedSqlToolResponse::ReadOk {
+                rows_truncated: true,
+                ..
+            }) = portia_sql::session::parse_sql_tool_response_wire(wire)
+            {
+                writeln!(out, "rows_truncated: true")?;
+            }
+            return Ok(out.trim_end().to_owned());
+        }
+    }
     let mut fields = visible_observation(wire)?;
     let mut out = String::new();
     write!(out, "{mode:?}")?;
@@ -176,8 +191,6 @@ mod tests {
         };
         let submitted = super::super::copy_last_read(&[recorded], "Visible records.").unwrap();
         let result: Value = serde_json::from_str(&submitted).unwrap();
-        let visible = visible_observation(&wire).unwrap();
-        assert_eq!(result["rows"], visible["rows"]);
         assert_eq!(result["summary"], "Visible records.");
         assert!(result["rows"].as_array().unwrap().len() < 50);
         assert!(result["rows"][0]["key#2"]

@@ -1,15 +1,15 @@
 //! Streaming `Mode::Read` (`SELECT` / `WITH`) execution, single-pass `BoundSqlStatement`
 //! validation (), and bounded read preview capture for [`LiveSqlSessionDriver`].
 
-use super::{LiveSqlSessionDriver, ReadPreviewSnapshot, MAX_PREVIEW_READ_ROWS};
+use super::{LiveSqlSessionDriver, ReadPreviewSnapshot};
 use crate::bound_sql::{bind_sql_for_dialect, BoundSqlStatement, SqlBindError};
 use crate::session::observation::{
-    strip_markdown_code_fence, DriverObservation, ObservationOperation, ReadPurpose, RepeatedRead,
-    TableName, MAX_REPEATED_READ_INLINE_ROWS,
+    project_wire_read_cells, strip_markdown_code_fence, DriverObservation, ObservationOperation,
+    ReadPurpose, RepeatedRead, TableName, MAX_WIRE_OBSERVATION_BYTES,
+    MAX_REPEATED_READ_INLINE_ROWS, MAX_WIRE_OBSERVATION_ROWS,
 };
 use crate::{ReadonlyQueryError, ReadonlyQueryOutcome, SqlDialectKind, SqlQueryBudget};
 use portia_core::Mode;
-use portia_runtime::truncate_wire_cell_value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -79,7 +79,13 @@ impl LiveSqlSessionDriver {
         self.task.ask_nudged_since_last_db_step = false;
 
         match res {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                let cursor_rows = project_wire_read_cells(&outcome.columns, &outcome.rows, MAX_WIRE_OBSERVATION_ROWS,
+                    outcome.rows.len(), outcome.limit_hit.is_some()).unwrap_or_else(|required| {
+                    outcome.rows.clear();
+                    outcome.limit_hit = Some(crate::SqlStreamLimitHit::MaxBytes { limit_bytes: MAX_WIRE_OBSERVATION_BYTES, materialized_bytes: required });
+                    Vec::new()
+                });
                 let completeness = outcome.completeness();
                 let ReadonlyQueryOutcome {
                     columns,
@@ -155,14 +161,9 @@ impl LiveSqlSessionDriver {
                 self.task.db_reads_executed += 1;
                 self.task.prior_read = self.task.prior_read.record_read(completeness);
 
-                let preview_rows: Vec<Vec<serde_json::Value>> = rows
-                    .iter()
-                    .take(MAX_PREVIEW_READ_ROWS)
-                    .map(|r| r.iter().map(truncate_wire_cell_value).collect())
-                    .collect();
                 let snapshot = ReadPreviewSnapshot {
                     columns: columns.clone(),
-                    rows: preview_rows.clone(),
+                    rows: cursor_rows,
                     referenced_tables: referenced_tables.clone(),
                     completeness,
                 };
@@ -175,7 +176,7 @@ impl LiveSqlSessionDriver {
                 {
                     self.task.last_read = Some(snapshot.clone());
                 }
-                if !preview_rows.is_empty() {
+                if !snapshot.rows.is_empty() {
                     self.session_last_read = Some(snapshot);
                 }
 

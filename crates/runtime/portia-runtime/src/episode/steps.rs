@@ -219,12 +219,24 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             None
         };
         let obs_span_recorded = matches!(prefill_res, Some(Ok(())));
+        let resolved_action = if let Some(resolved_payload) = obs.resolved_result_payload() {
+            let preserved_source = match &completed.action {
+                portia_core::relay::TypedTurnAction::SubmitResult { row_source, .. } => *row_source,
+                _ => portia_core::ResultRowSource::ExplicitRows,
+            };
+            portia_core::relay::TypedTurnAction::SubmitResult {
+                payload: resolved_payload,
+                row_source: preserved_source,
+            }
+        } else {
+            completed.action
+        };
         self.events.push(SessionEvent {
             mode: completed.mode,
             route: completed.route,
             plan: completed.plan,
             payload: completed.payload,
-            action: completed.action,
+            action: resolved_action,
             observation: obs.clone(),
             ask_widget,
         });

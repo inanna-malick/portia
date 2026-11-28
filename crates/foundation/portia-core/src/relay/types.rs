@@ -197,7 +197,14 @@ pub enum TypedTurnAction {
     ReadQuery { sql: String },
     AskUser { question: String },
     WriteMutation { sql: String },
-    SubmitResult { payload: portia_sql_types::ResultPayload },
+    SubmitResult {
+        payload: portia_sql_types::ResultPayload,
+        #[serde(
+            default,
+            skip_serializing_if = "portia_sql_types::ResultRowSource::is_explicit"
+        )]
+        row_source: portia_sql_types::ResultRowSource,
+    },
     AbstainTask { abstain_json: serde_json::Value },
 }
 
@@ -224,9 +231,32 @@ impl TypedTurnAction {
                 sql: trimmed.to_string(),
             }),
             Mode::Result => {
-                let payload = portia_sql_types::ResultPayload::parse_wire(trimmed)
-                    .map_err(|error| CoreProtocolError::BoundaryViolation(error.to_string()))?;
-                Ok(TypedTurnAction::SubmitResult { payload })
+                let (payload, row_source) =
+                    match portia_sql_types::ResultPayload::parse_wire_commit(trimmed).map_err(
+                        |error| CoreProtocolError::BoundaryViolation(error.to_string()),
+                    )? {
+                        portia_sql_types::ResultWireCommit::Explicit(payload) => {
+                            (payload, portia_sql_types::ResultRowSource::ExplicitRows)
+                        }
+                        portia_sql_types::ResultWireCommit::ReturnEmpty { summary } => (
+                            portia_sql_types::ResultPayload {
+                                rows: Vec::new(),
+                                summary,
+                            },
+                            portia_sql_types::ResultRowSource::ReturnEmpty,
+                        ),
+                        portia_sql_types::ResultWireCommit::ReturnRows { summary } => (
+                            portia_sql_types::ResultPayload {
+                                rows: Vec::new(),
+                                summary,
+                            },
+                            portia_sql_types::ResultRowSource::LastReadCursor,
+                        ),
+                    };
+                Ok(TypedTurnAction::SubmitResult {
+                    payload,
+                    row_source,
+                })
             }
             Mode::Abstain => {
                 if trimmed.starts_with('{') {

@@ -43,3 +43,6 @@ nix-shell --run "CARGO_BUILD_JOBS=2 PROPTEST_CASES=32 cargo test -p portia-nurse
 ```
 
 SQL worlds use `portia_sql::schema` for catalog metadata and `portia_sql::ResultPayload` for typed result grading.
+`tests/procedural_sql_suite.rs` shares portfolio fixtures with the calibration, portfolio, room-lineage, topology, and pacing suites in `tests/procedural_sql/`.
+
+`tests/veto_and_write_evidence.rs` shares fixtures across the write-receipt, schema-evidence, counterfactual-read and client-rubric cases in `tests/veto_and_write_evidence/`.

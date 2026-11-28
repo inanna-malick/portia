@@ -1,23 +1,13 @@
+pub(super) const FRAGMENT: &str = concat!(
+    r#"(?i:,[ \t\r\n]*"status"[ \t\r\n]*:[ \t\r\n]*"|"status"[ \t\r\n]*:[ \t\r\n]*"(?:ok|error|applied|zero_rows_affected)"[ \t\r\n]*\}|"#,
+    r#""rows"[ \t\r\n]*:[ \t\r\n]*\[|\][ \t\r\n]*,[ \t\r\n]*"summary"[ \t\r\n]*:[ \t\r\n]*"|"purpose"[ \t\r\n]*:[ \t\r\n]*"schema_probe"|"#,
+    r#""(?:row_count|rows_affected)"[ \t\r\n]*:[ \t\r\n]*[0-9])"#,
+);
+
 fn has_leaked_json_wire_fragment(payload: &str) -> bool {
-    let compact: String = payload
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
-    [
-        ",\"status\":\"",
-        "\"status\":\"ok\"}",
-        "\"status\":\"error\"}",
-        "\"status\":\"applied\"}",
-        "\"status\":\"zero_rows_affected\"}",
-        "\"rows\":[",
-        "\"row_count\":",
-        "\"rows_affected\":",
-        "],\"summary\":\"",
-        "\"purpose\":\"schema_probe\"",
-    ]
-    .iter()
-    .any(|frag| compact.contains(frag))
+    static LEAK: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(FRAGMENT).expect("valid wire fragment regex"));
+    LEAK.is_match(payload)
 }
 
 /// Check terminal prose for wire control tags, raw JSON dumps and excessive length.

@@ -279,7 +279,7 @@ impl LiveSqlSessionDriver {
                     SqlDialectKind::Sqlite => "SQLITE_INTERRUPT",
                     SqlDialectKind::Postgres | SqlDialectKind::MySql => "DB_WRITE_INTERRUPTED",
                 };
-                let err_msg = match e {
+                let mut err_msg = match e {
                     GuardedWriteError::OperatorVetoed => {
                         "WriteConfirmationVetoed: operator vetoed [MODE: WRITE] for current task; WRITE blocked"
                             .to_string()
@@ -307,6 +307,21 @@ impl LiveSqlSessionDriver {
                         format!("SQL write error (rolled back): {e}")
                     }
                 };
+                if err_msg.to_ascii_lowercase().contains("foreign key") {
+                    let target_key = self.dialect_table_name(&target_ref.table);
+                    if let Some(target_schema) = schemas
+                        .iter()
+                        .find(|s| self.dialect_table_name(&s.table_name) == target_key)
+                    {
+                        if let Some(hint) = crate::session::observation::format_fk_violation_hint(
+                            target_schema,
+                            Some(sql_write_op),
+                        ) {
+                            err_msg.push(' ');
+                            err_msg.push_str(&hint);
+                        }
+                    }
+                }
                 self.fail_obs(event_id, Mode::Write, err_msg, Some(write_op))
             }
         }

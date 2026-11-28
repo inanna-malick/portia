@@ -14,12 +14,13 @@ fn read_or_probe_for_dialect(
 ) -> Result<BTreeSet<String>, String> {
     match bind_sql_for_dialect(sql, dialect, None) {
         Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)) => Ok(BTreeSet::new()),
-        Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTable(tbl))) => {
-            Ok(match dialect {
-                SqlDialectKind::Sqlite => BTreeSet::from([tbl.to_lowercase()]),
-                SqlDialectKind::Postgres | SqlDialectKind::MySql => BTreeSet::from([tbl]),
+        Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTables(tbls))) => Ok(tbls
+            .into_iter()
+            .map(|tbl| match dialect {
+                SqlDialectKind::Sqlite => tbl.to_lowercase(),
+                SqlDialectKind::Postgres | SqlDialectKind::MySql => tbl,
             })
-        }
+            .collect()),
         Ok(BoundSqlStatement::Read(q)) => Ok(q.referenced_table_strings(dialect)),
         Ok(BoundSqlStatement::Write(w)) => Err(format!("unexpected write {}", w.op)),
         Err(e) => Err(e.into_read_or_probe_ast_error().to_string()),
@@ -65,9 +66,9 @@ fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
     ] {
         assert_eq!(
             parse_normalized_probe_command_typed_for_dialect(sql, SqlDialectKind::Sqlite).unwrap(),
-            Some(NormalizedProbeCommand::DescribeTable(
+            Some(NormalizedProbeCommand::DescribeTables(vec![
                 expected_ident.to_string()
-            )),
+            ])),
             "unexpected command for {sql}"
         );
         assert_eq!(
@@ -181,7 +182,9 @@ fn dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
             SqlDialectKind::Postgres
         )
         .unwrap(),
-        Some(NormalizedProbeCommand::DescribeTable("Items".to_string()))
+        Some(NormalizedProbeCommand::DescribeTables(vec![
+            "Items".to_string()
+        ]))
     );
     assert_eq!(
         parse_normalized_probe_command_typed_for_dialect(
@@ -189,12 +192,27 @@ fn dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
             SqlDialectKind::Postgres
         )
         .unwrap(),
-        Some(NormalizedProbeCommand::DescribeTable("items".to_string()))
+        Some(NormalizedProbeCommand::DescribeTables(vec![
+            "items".to_string()
+        ]))
     );
     assert_eq!(
         parse_normalized_probe_command_typed_for_dialect("DESCRIBE Items;", SqlDialectKind::MySql)
             .unwrap(),
-        Some(NormalizedProbeCommand::DescribeTable("Items".to_string()))
+        Some(NormalizedProbeCommand::DescribeTables(vec![
+            "Items".to_string()
+        ]))
+    );
+    assert_eq!(
+        parse_normalized_probe_command_typed_for_dialect(
+            "DESCRIBE orders, \"OrderItems\";",
+            SqlDialectKind::Postgres
+        )
+        .unwrap(),
+        Some(NormalizedProbeCommand::DescribeTables(vec![
+            "orders".to_string(),
+            "OrderItems".to_string()
+        ]))
     );
     assert_eq!(
         read_or_probe_for_dialect(

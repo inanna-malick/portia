@@ -109,6 +109,21 @@ pub(super) fn emit_homonym_qualified_join_rules(
         None
     };
 
+    let uniq_text_term = if allow_unqualified_unique {
+        let uniq_texts = cross_sets.strictly_text.iter().copied().filter(|c| {
+            key_table_count
+                .get(&column_homonym_key(c, dialect))
+                .copied()
+                == Some(1)
+        });
+        compile_schema_ident_terminal(uniq_texts, "JOIN_UNIQ_STR_COL_IDENT", dialect).map(|def| {
+            terminal_defs.push(def);
+            "JOIN_UNIQ_STR_COL_IDENT"
+        })
+    } else {
+        None
+    };
+
     let uniq_bool_term = if allow_unqualified_unique {
         let uniq_bools = cross_sets.strictly_boolean.iter().copied().filter(|c| {
             key_table_count
@@ -132,6 +147,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
 
     let mut self_num_parts = Vec::new();
     let mut self_non_num_parts = Vec::new();
+    let mut self_text_parts = Vec::new();
     let mut self_bool_parts = Vec::new();
     let mut self_any_parts = Vec::new();
     for rspec in rel_specs.iter().filter(|r| r.has_self_fk) {
@@ -143,10 +159,14 @@ pub(super) fn emit_homonym_qualified_join_rules(
         }
         if rspec.untyped_any {
             self_non_num_parts.push(format!("{self_prefix} any_name"));
+            self_text_parts.push(format!("{self_prefix} any_name"));
             self_any_parts.push(format!("{self_prefix} any_name"));
         } else {
             if let Some(ref nnt) = rspec.non_num_term_name {
                 self_non_num_parts.push(format!("{self_prefix} {nnt}"));
+            }
+            if let Some(ref txt) = rspec.text_term_name {
+                self_text_parts.push(format!("{self_prefix} {txt}"));
             }
             let mut any_t = Vec::with_capacity(3);
             if let Some(ref nt) = rspec.num_term_name {
@@ -179,9 +199,11 @@ pub(super) fn emit_homonym_qualified_join_rules(
             {
                 parts.push("non_num_column_name".to_string());
             }
+            let joined = parts.join(" | ");
             ScopedColumnTyping {
                 num_col_ref_rhs: None,
-                non_num_col_ref_rhs: Some(parts.join(" | ")),
+                non_num_col_ref_rhs: Some(joined.clone()),
+                text_col_ref_rhs: Some(joined),
                 bool_col_ref_rhs: None,
             }
         }
@@ -204,6 +226,15 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 non_num_parts.push(u_nn.to_string());
             }
 
+            let mut text_parts = Vec::new();
+            if multi_table_available && qual_rules.has_qual_text {
+                text_parts.push("qual_text_col".to_string());
+            }
+            text_parts.extend(self_text_parts);
+            if let Some(u_tx) = uniq_text_term {
+                text_parts.push(u_tx.to_string());
+            }
+
             let mut bool_parts = Vec::new();
             if multi_table_available && qual_rules.has_qual_bool {
                 bool_parts.push("qual_bool_col".to_string());
@@ -214,9 +245,11 @@ pub(super) fn emit_homonym_qualified_join_rules(
             }
 
             if num_parts.is_empty() && non_num_parts.is_empty() && bool_parts.is_empty() {
+                let any_rhs = format!("{self_prefix} any_name");
                 ScopedColumnTyping {
                     num_col_ref_rhs: None,
-                    non_num_col_ref_rhs: Some(format!("{self_prefix} any_name")),
+                    non_num_col_ref_rhs: Some(any_rhs.clone()),
+                    text_col_ref_rhs: Some(any_rhs),
                     bool_col_ref_rhs: None,
                 }
             } else {
@@ -224,6 +257,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
                     num_col_ref_rhs: (!num_parts.is_empty()).then(|| num_parts.join(" | ")),
                     non_num_col_ref_rhs: (!non_num_parts.is_empty())
                         .then(|| non_num_parts.join(" | ")),
+                    text_col_ref_rhs: (!text_parts.is_empty()).then(|| text_parts.join(" | ")),
                     bool_col_ref_rhs: (!bool_parts.is_empty()).then(|| bool_parts.join(" | ")),
                 }
             }
@@ -386,8 +420,8 @@ pub(super) fn emit_homonym_qualified_join_rules(
             "jn_sc_res_col\t: \"*\" | {wildcard_qual} | jn_sc_proj_expr col_alias_opt\n",
             "jn_res_col\t: \"*\" | {wildcard_qual} | jn_proj_expr col_alias_opt\n",
             "jn_having_expr\t: jn_expr\n",
-            "jn_sc_ordering_term\t: jn_sc_expr ( K_ASC | K_DESC )?\n",
-            "jn_ordering_term\t: jn_expr ( K_ASC | K_DESC )?"
+            "jn_sc_ordering_term\t: jn_sc_ord_expr ( K_ASC | K_DESC )?\n",
+            "jn_ordering_term\t: jn_ord_expr ( K_ASC | K_DESC )?"
         ),
         join_branches = join_clause_branches.join("\n                  | "),
         jn_constraint = jn_constraint_rhs,

@@ -6,7 +6,10 @@ pub mod bound_sql;
 pub mod engine;
 pub mod grammar_trie;
 pub mod relational_ast;
-pub use portia_sql_types::{CanonicalF64, ProjectionMatch, ResultPayload, ResultPayloadError, ResultRowObject, TypedRelation};
+pub use portia_sql_types::{
+    CanonicalF64, ProjectionMatch, ResultPayload, ResultPayloadError, ResultRowObject,
+    ResultRowSource, ResultWireCommit, TypedRelation,
+};
 #[cfg(feature = "compiler-bridge")]
 pub mod recipes;
 pub mod schema;

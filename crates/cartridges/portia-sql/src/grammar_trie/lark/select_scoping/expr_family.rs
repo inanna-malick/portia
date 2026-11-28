@@ -13,20 +13,28 @@ use super::super::numeric_exprs::{
 use super::ScopedColumnTyping;
 
 /// Extend `base` cross-table typing with coalesced `USING (...)` column terminals `(col_key, term_name)`,
-/// returning `(extended_typing, non_postgres_bool_term_names)`.
+/// returning `(extended_typing, non_postgres_bool_term_names, text_term_names)`.
 pub(super) fn extend_typing_with_using_terms<'a>(
     base: &ScopedColumnTyping,
     partition: &SelectExprColumnPartition,
     involved_schemas: &[&TableSchema],
     using_cols: &[(&str, &'a str)],
     dialect: SqlDialectKind,
-) -> (ScopedColumnTyping, Vec<&'a str>) {
-    let (mut ex_num, mut ex_non, mut ex_bool, mut non_bool) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+) -> (ScopedColumnTyping, Vec<&'a str>, Vec<&'a str>) {
+    let (mut ex_num, mut ex_non, mut ex_text, mut ex_bool, mut non_bool, mut text_terms) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
     for &(col_key, term_name) in using_cols {
         if matches!(partition, SelectExprColumnPartition::AllUntyped) {
             ex_non.push(term_name);
+            ex_text.push(term_name);
             non_bool.push(term_name);
+            text_terms.push(term_name);
             continue;
         }
         let matching: Vec<&ColumnSchema> = involved_schemas
@@ -43,9 +51,17 @@ pub(super) fn extend_typing_with_using_terms<'a>(
         } else {
             ex_non.push(term_name);
             non_bool.push(term_name);
+            if !sets.strictly_text.is_empty() {
+                ex_text.push(term_name);
+                text_terms.push(term_name);
+            }
         }
     }
-    (base.with_extra_terms(&ex_num, &ex_non, &ex_bool), non_bool)
+    (
+        base.with_extra_terms(&ex_num, &ex_non, &ex_text, &ex_bool),
+        non_bool,
+        text_terms,
+    )
 }
 
 /// Resolve the inner value nonterminal fed into `SUM`/`AVG`/`MIN`/`MAX` (`AGG_OPEN`) so strict
@@ -74,7 +90,7 @@ pub(super) fn emit_agg_expr_rules_dual(
         concat!(
             "{p}agg_call\t: COUNT_OPEN ( \"*\" | K_DISTINCT? {cnt_nt} ) \")\"\n",
             "            \t| AGG_OPEN K_DISTINCT? {agg_nt} \")\"\n",
-            "            \t| FUNC1_OPEN {p}agg_inner \")\"\n",
+            "            \t| NUM_FUNC1_OPEN {p}agg_inner \")\"\n",
             "            \t| ROUND_OPEN {p}agg_inner ( \",\" {p}agg_arg )? \")\"\n",
             "            \t| NULLIF_OPEN ( {p}agg_inner \",\" {p}agg_arg | literal_value \",\" {p}agg_inner ) \")\"\n",
             "            \t| COALESCE_OPEN ( {p}agg_inner ( \",\" {p}agg_arg )+ | literal_value \",\" {p}agg_inner ( \",\" {p}agg_arg )* ) \")\"\n",
@@ -82,6 +98,7 @@ pub(super) fn emit_agg_expr_rules_dual(
             "            \t| \"(\" {p}agg_inner \")\"\n",
             "            \t| CAST_OPEN {p}agg_inner K_AS type_name \")\"\n",
             "            \t| K_CASE WHEN_HEAD {p}agg_having_expr K_THEN {p}agg_arg ( K_WHEN {p}agg_having_expr K_THEN {p}agg_arg )* ( K_ELSE {p}agg_arg )? K_END\n",
+            "{p}agg_ord_expr\t: ( \"-\" | \"+\" )? {p}agg_atom ( ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_arg )* IS_PRED?\n",
             "{p}agg_proj_expr\t: ( \"-\" | \"+\" )? {p}agg_atom ( ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_arg )* ( cmp_op {p}agg_arg | IS_PRED )?\n",
             "{p}agg_inner\t: {p}agg_proj_expr\n",
             "            \t| ( \"-\" | \"+\" )? NUMERIC_LITERAL ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_atom ( ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_arg )*\n",
@@ -92,7 +109,7 @@ pub(super) fn emit_agg_expr_rules_dual(
             "{p}agg_ha_t2\t: ( K_AND {p}agg_having_cmp ( K_AND {p}agg_having_cmp )? )?\n",
             "{p}agg_having_expr\t: {p}agg_having_and ( K_OR {p}agg_having_and ( K_OR {p}agg_having_and )? )?\n",
             "{p}agg_res_col\t: {p}agg_proj_expr col_alias_opt\n",
-            "{p}agg_ordering_term\t: {p}agg_proj_expr ( K_ASC | K_DESC )?"
+            "{p}agg_ordering_term\t: {p}agg_ord_expr ( K_ASC | K_DESC )?"
         ),
         p = p,
         cnt_nt = count_inner_nt,
@@ -128,8 +145,8 @@ pub(super) fn emit_full_scoped_select_exprs(
             "{p}res_col\t: \"*\" | {wq} | {p}proj_expr col_alias_opt\n",
             "{p_sc}res_col\t: \"*\" | {wq} | {p_sc}proj_expr col_alias_opt\n",
             "{p}having_expr\t: {p}expr\n",
-            "{p}ordering_term\t: {p}expr ( K_ASC | K_DESC )?\n",
-            "{p_sc}ordering_term\t: {p_sc}expr ( K_ASC | K_DESC )?"
+            "{p}ordering_term\t: {p}ord_expr ( K_ASC | K_DESC )?\n",
+            "{p_sc}ordering_term\t: {p_sc}ord_expr ( K_ASC | K_DESC )?"
         ),
         p = p,
         p_sc = p_sc,
@@ -146,8 +163,14 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
 ) {
     let has_num = typing.num_col_ref_rhs.is_some();
     let has_non_num = typing.non_num_col_ref_rhs.is_some();
+    let has_text = typing.text_col_ref_rhs.is_some();
     let has_bool = typing.bool_col_ref_rhs.is_some();
     let has_arith_col = has_num || has_non_num;
+    let len_branch = if has_text {
+        format!("\n                | LENGTH_OPEN {p}str_arg \")\"")
+    } else {
+        String::new()
+    };
 
     if allow_agg {
         let agg_arg_nt = if has_bool && has_arith_col {
@@ -167,33 +190,36 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
             concat!(
                 "{p}function_call\t: COUNT_OPEN ( \"*\" | K_DISTINCT? {p}sc_expr ) \")\"\n",
                 "                | AGG_OPEN K_DISTINCT? {agg_nt} \")\"\n",
-                "                | FUNC1_OPEN {p}expr \")\"\n",
-                "                | ROUND_OPEN {p}expr ( \",\" {p}expr )? \")\"\n",
+                "                | NUM_FUNC1_OPEN {p}non_str_expr \")\"{len_b}\n",
+                "                | ROUND_OPEN {p}non_str_expr ( \",\" {p}non_str_expr )? \")\"\n",
                 "                | NULLIF_OPEN {p}expr \",\" {p}expr \")\"\n",
-                "                | SUBSTR_OPEN {p}expr \",\" {p}expr ( \",\" {p}expr )? \")\"\n",
-                "                | REPLACE_OPEN {p}expr \",\" {p}expr \",\" {p}expr \")\"\n",
                 "                | COALESCE_OPEN {p}expr ( \",\" {p}expr )+ \")\""
             ),
             p = p,
             agg_nt = agg_arg_nt,
+            len_b = len_branch,
         );
     } else {
         let _ = writeln!(
             out,
             concat!(
-                "{p}function_call\t: FUNC1_OPEN {p}expr \")\"\n",
-                "                | ROUND_OPEN {p}expr ( \",\" {p}expr )? \")\"\n",
+                "{p}function_call\t: NUM_FUNC1_OPEN {p}non_str_expr \")\"{len_b}\n",
+                "                | ROUND_OPEN {p}non_str_expr ( \",\" {p}non_str_expr )? \")\"\n",
                 "                | NULLIF_OPEN {p}expr \",\" {p}expr \")\"\n",
-                "                | SUBSTR_OPEN {p}expr \",\" {p}expr ( \",\" {p}expr )? \")\"\n",
-                "                | REPLACE_OPEN {p}expr \",\" {p}expr \",\" {p}expr \")\"\n",
                 "                | COALESCE_OPEN {p}expr ( \",\" {p}expr )+ \")\""
             ),
-            p = p
+            p = p,
+            len_b = len_branch,
         );
     }
 
     let arith_col_piece = if has_arith_col {
         format!(" | {p}col_ref")
+    } else {
+        String::new()
+    };
+    let str_func_piece = if has_text {
+        format!(" | {p}str_func_call")
     } else {
         String::new()
     };
@@ -208,8 +234,7 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
             "{p}and_expr : {p}not_expr {p}and_t1\n",
             "{p}and_t1 : ( K_AND {p}not_expr {p}and_t2 )?\n",
             "{p}and_t2 : ( K_AND {p}not_expr {p}and_t3 )?\n",
-            "{p}and_t3 : ( K_AND {p}not_expr {p}and_t4 )?\n",
-            "{p}and_t4 : ( K_AND {p}not_expr ( K_AND {p}not_expr )? )?\n",
+            "{p}and_t3 : ( K_AND {p}not_expr )?\n",
             "{p}not_expr : K_NOT? {p}cmp_expr\n",
             "{p}non_str_expr : {p}non_str_or\n",
             "{p}non_str_or : {p}non_str_and {p}or_t1\n",
@@ -232,12 +257,13 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
             "{p}concat_t2 : ( \"||\" {p}concat_lhs {p}concat_t3 )?\n",
             "{p}concat_t1 : ( \"||\" {p}concat_lhs {p}concat_t2 )?\n",
             "{p}concat_expr : {p}concat_lhs \"||\" {p}concat_lhs {p}concat_t1\n",
-            "{p}str_val_expr : STRING_LITERAL | {p}concat_expr\n",
+            "{p}str_val_expr : STRING_LITERAL{str_piece} | {p}concat_expr\n",
             "{p}non_num_add : {p}str_val_expr | {p}gen_non_str\n",
-            "{p}atom_expr : literal_value | {p}function_call{col_piece} | \"(\" {p}expr \")\" | CAST_OPEN {p}expr K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr"
+            "{p}atom_expr : literal_value | {p}function_call{str_piece}{col_piece} | \"(\" {p}expr \")\" | CAST_OPEN {p}expr K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr"
         ),
         p = p,
         col_piece = arith_col_piece,
+        str_piece = str_func_piece,
     );
 
     if include_proj {
@@ -253,9 +279,10 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
                 "                | {p}proj_atom ( \"+\" | \"-\" ) {p}arith_mul ( ( \"+\" | \"-\" ) {p}arith_mul )* {p}concat_t1\n",
                 "                | {p}proj_atom \"||\" {p}concat_lhs {p}concat_t1\n",
                 "{p}proj_gen_add\t: {p}proj_op_add | {p}proj_other_atom\n",
-                "{p}proj_non_col_atom : {p}function_call | \"(\" {p}proj_expr \")\" | CAST_OPEN {p}expr K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr"
+                "{p}proj_non_col_atom : {p}function_call{str_piece} | \"(\" {p}proj_expr \")\" | CAST_OPEN {p}expr K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr"
             ),
-            p = p
+            p = p,
+            str_piece = str_func_piece,
         );
     }
 
@@ -264,6 +291,21 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
     }
     if let Some(ref non_num) = typing.non_num_col_ref_rhs {
         let _ = writeln!(out, "{p}non_num_col_ref : {non_num}");
+    }
+    if let Some(ref text) = typing.text_col_ref_rhs {
+        let _ = writeln!(
+            out,
+            concat!(
+                "{p}text_col_ref : {text}\n",
+                "{p}str_arg : {p}text_col_ref | {p}str_func_call\n",
+                "{p}str_lit_or_arg : STRING_LITERAL | {p}str_arg\n",
+                "{p}str_func_call : STR_FUNC1_OPEN {p}str_arg \")\"\n",
+                "                | SUBSTR_OPEN {p}str_arg \",\" {p}non_str_add ( \",\" {p}non_str_add )? \")\"\n",
+                "                | REPLACE_OPEN {p}str_arg \",\" {p}str_lit_or_arg \",\" {p}str_lit_or_arg \")\""
+            ),
+            p = p,
+            text = text,
+        );
     }
     if let Some(ref b) = typing.bool_col_ref_rhs {
         let _ = writeln!(
@@ -321,12 +363,18 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
     cmp_branches.push(format!("{p}gen_non_str {p}gen_cmp_tail?"));
     non_str_cmp_branches.push(format!("{p}gen_non_str {p}gen_cmp_tail?"));
 
+    let ord_rhs = if has_bool {
+        format!("( {p}bool_col_ref | {p}add_expr ) IS_PRED?")
+    } else {
+        format!("{p}add_expr IS_PRED?")
+    };
     let _ = writeln!(
         out,
         concat!(
             "{p}other_atom : {other}\n",
             "{p}non_str_add : {ns_add}\n",
             "{p}add_expr : {add}\n",
+            "{p}ord_expr : {ord}\n",
             "{p}cmp_expr : {cmp}\n",
             "{p}non_str_cmp : {ns_cmp}"
         ),
@@ -334,6 +382,7 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
         other = other_atom_rhs,
         ns_add = non_str_add_rhs,
         add = add_expr_rhs,
+        ord = ord_rhs,
         cmp = cmp_branches.join(" | "),
         ns_cmp = non_str_cmp_branches.join(" | "),
     );

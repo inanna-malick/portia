@@ -36,10 +36,10 @@ for line in sys.stdin:
         start = wire.find("<tool_response>")
         end = wire.find("</tool_response>", start)
         if start >= 0 and end > start:
-            observation = json.loads(wire[start + len("<tool_response>"):end].strip())
-            if "clarification" in observation:
+            observation = wire[start + len("<tool_response>"):end].strip()
+            if observation.startswith(("NUDGED: ", "CLARIFIED: ")):
                 with (root / "replies.jsonl").open("a") as stream:
-                    print(json.dumps([room, observation["clarification"]]), file=stream)
+                    print(json.dumps([room, observation.split(": ", 1)[1]]), file=stream)
     print(json.dumps(response), flush=True)
 "#;
 

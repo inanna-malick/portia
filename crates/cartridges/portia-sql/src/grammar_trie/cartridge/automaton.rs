@@ -77,6 +77,16 @@ pub struct EpistemicPhaseState {
     pub prior_read: PriorReadState,
 }
 
+impl EpistemicPhaseState {
+    pub(crate) fn result_row_bounds(&self) -> (usize, Option<usize>) {
+        if self.unverified_committed_write || !self.prior_read.is_last_read_non_empty() {
+            (0, Some(0))
+        } else {
+            (usize::from(!self.has_committed_write), None)
+        }
+    }
+}
+
 /// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQL Grammar Cartridge.
 ///
 /// - When `write_confirm` is [`WriteConfirmState::OperatorVetoed`], `Mode::Write` and `Mode::Ask`

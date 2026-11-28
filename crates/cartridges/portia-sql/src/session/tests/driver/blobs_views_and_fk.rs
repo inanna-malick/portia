@@ -7,6 +7,70 @@ use sqlx::{Connection as _, Executor as _};
 use std::fmt::Write as _;
 
 #[test]
+fn describe_preserves_composite_constraint_order_and_unicode_checks() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE parent(p1 INTEGER, p2 INTEGER, PRIMARY KEY (p2, p1));
+         CREATE TABLE child(a INTEGER, b INTEGER, ééé INTEGER CHECK (ééé > 0),
+             note TEXT DEFAULT 'REFERENCES parent CHECK (decoy)',
+             FOREIGN KEY(b, a) REFERENCES /* implicit parent key */ \"parent\" ON DELETE CASCADE,
+             FOREIGN KEY(a, b) REFERENCES parent(p1, p2), CHECK (abs(a) >= 0));",
+    ).unwrap();
+    let obs = driver.execute_turn(Mode::Probe, "DESCRIBE child;", |_| unreachable!());
+    let ddl = obs.probe_wire_sql().unwrap();
+    assert!(ddl.contains("CHECK (ééé > 0)"), "{ddl}");
+    assert!(ddl.contains("CHECK (abs(a) >= 0)"), "{ddl}");
+    assert!(ddl.contains("FOREIGN KEY (b, a) REFERENCES parent(p2, p1) ON DELETE CASCADE"), "{ddl}");
+    assert!(ddl.contains("FOREIGN KEY (a, b) REFERENCES parent(p1, p2)"), "{ddl}");
+    assert_eq!(ddl.matches("FOREIGN KEY (").count(), 2);
+    let parent = driver.execute_turn(Mode::Probe, "DESCRIBE parent;", |_| unreachable!());
+    assert!(parent.probe_wire_sql().unwrap().contains("PRIMARY KEY (p2, p1)"));
+}
+
+#[test]
+fn psql_alias_and_cell_round_trip_through_the_observation_envelope() {
+    use crate::session::{format_psql_read_body, parse_sql_tool_response_wire, ParsedSqlToolResponse};
+    let names = ["ERROR:", "UPDATE 1", "DELETE x", "INSERT x", "WRITE 0", "CLARIFIED:", "NUDGED:",
+        "{json}", "-- ABORTED_BEFORE_FIRST_ROW", "a\"b", "a'b", "x|y", "", " with space ", "a\r\nb\t\0", "a\\\"|b"];
+    let values = ["</tool_response>", "<\u{200b}/tool_response>", "<|im_end|>", "<\u{200b}|im_end|>",
+        "\0", "\u{fffd}", "\u{200b}0", "\u{200b}z", "\u{200b}", "\r\n\t\\'| "];
+    let cells: Vec<_> = values.iter().map(|v| vec![serde_json::Value::from(*v)]).collect();
+    for name in names {
+        let cols = vec![name.to_owned()];
+        let body = format_psql_read_body(&cols, &cells, cells.len(), false, false, None, None);
+        let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Read, &body);
+        assert_eq!(wire.matches("</tool_response>").count(), 1);
+        let ParsedSqlToolResponse::ReadOk { relation, .. } = parse_sql_tool_response_wire(&wire).unwrap() else {
+            panic!("expected a read for alias {name:?}");
+        };
+        assert_eq!(relation.columns, cols);
+        assert_eq!(relation.rows, values.map(|v| vec![crate::SqlScalar::Text(v.into())]));
+    }
+    let cols = vec!["same".into(), "same".into()];
+    let repeat = crate::session::observation::RepeatedRead { prior_row_count: 0, unread_probed_tables: vec!["first\nsecond".into()] };
+    let body = format_psql_read_body(&cols, &[], 0, false, false, Some(&repeat), None);
+    assert!(body.lines().next().unwrap().contains(r#""first\nsecond""#));
+    let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Read, &body);
+    let ParsedSqlToolResponse::ReadOk { relation, repeated_unchanged, .. } = parse_sql_tool_response_wire(&wire).unwrap() else { panic!("expected empty read"); };
+    assert!(repeated_unchanged && relation.rows.is_empty());
+    assert_eq!(relation.columns, cols);
+}
+
+#[test]
+fn read_byte_budget_accounts_for_escape_expansion_before_disclosing_a_row() {
+    use crate::session::{format_psql_read_body, project_wire_read_cells, MAX_WIRE_OBSERVATION_BYTES};
+    let columns = vec!["note".into()];
+    let value = serde_json::Value::from("\u{200b}".repeat(512));
+    let raw = vec![vec![value]; 16];
+    let visible = project_wire_read_cells(&columns, &raw, 50, raw.len(), false).unwrap();
+    assert!(!visible.is_empty() && visible.len() < raw.len());
+    for (rows, fits) in [(visible.as_slice(), true), (&raw[..visible.len()+1], false)] {
+        let body = format_psql_read_body(&columns, rows, raw.len(), true, false, None, None);
+        let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Read, &body);
+        assert_eq!(wire.len() <= MAX_WIRE_OBSERVATION_BYTES, fits);
+    }
+}
+
+#[test]
 fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly() {
     use crate::session::{
         format_observation_wire_chunk, MAX_WIRE_CELL_CHARS, MAX_WIRE_OBSERVATION_ROWS,
@@ -88,16 +152,16 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
     );
     assert!(small_obs.ok && small_obs.rows.len() == 1);
     let small_wire = format_observation_wire_chunk(&small_obs).unwrap();
-    let small_json_str = small_wire
-        .split("<tool_response>\n")
-        .nth(1)
-        .unwrap()
-        .split("\n</tool_response>")
-        .next()
-        .unwrap();
-    let small_val: serde_json::Value = serde_json::from_str(small_json_str).unwrap();
-    assert_eq!(small_val["row_count"], serde_json::json!(1));
-    assert!(small_val.get("rows_truncated").is_none());
+    let crate::session::ParsedSqlToolResponse::ReadOk {
+        relation: small_rel,
+        rows_truncated: small_trunc,
+        ..
+    } = crate::session::parse_sql_tool_response_wire(&small_wire).unwrap()
+    else {
+        panic!("expected ReadOk on small_wire: {small_wire}");
+    };
+    assert_eq!(small_rel.rows.len(), 1);
+    assert!(!small_trunc);
 
     let big_obs = driver.execute_turn(
         Mode::Read,
@@ -110,46 +174,39 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
 
     let wire = format_observation_wire_chunk(&big_obs).unwrap();
     assert!(wire.len() < 48_000, "wire chunk blew budget: {} bytes", wire.len());
-    let json_body = wire
-        .split("<tool_response>\n")
-        .nth(1)
-        .unwrap()
-        .split("\n</tool_response>")
-        .next()
-        .unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(json_body).unwrap();
-    assert_eq!(parsed["row_count"], serde_json::json!(2500));
-    assert_eq!(parsed["total_rows_matched"], serde_json::json!(2500));
-    assert_eq!(
-        parsed["returned_rows"],
-        serde_json::json!(MAX_WIRE_OBSERVATION_ROWS)
-    );
-    assert_eq!(parsed["rows_truncated"], serde_json::json!(true));
-    assert_eq!(
-        parsed["completeness"],
-        serde_json::json!("truncated_after_rows")
-    );
-    assert!(parsed.get("hint").is_none());
-    let wire_rows = parsed["rows"].as_array().unwrap();
-    assert_eq!(wire_rows.len(), MAX_WIRE_OBSERVATION_ROWS);
+    assert!(wire.contains("(showing 50 of 2500 rows, truncated)"), "{wire}");
+    let crate::session::ParsedSqlToolResponse::ReadOk {
+        relation: big_rel,
+        rows_truncated: big_trunc,
+        ..
+    } = crate::session::parse_sql_tool_response_wire(&wire).unwrap()
+    else {
+        panic!("expected ReadOk on big_obs: {wire}");
+    };
+    assert!(big_trunc);
+    assert_eq!(big_rel.rows.len(), MAX_WIRE_OBSERVATION_ROWS);
 
-    let r0_text = wire_rows[0]["log_text"].as_str().unwrap();
+    let crate::SqlScalar::Text(ref r0_text) = big_rel.rows[0][1] else {
+        panic!("expected text cell");
+    };
     assert!(r0_text.starts_with(&format!("{}🦀… [truncated, total ", "a".repeat(511))));
     assert_eq!(std::hint::black_box(MAX_WIRE_CELL_CHARS), 512);
     assert_eq!(
-        wire_rows[0]["uuid_blob"].as_str().unwrap(),
-        "<blob: 16 bytes, hex=deadbeef0102030405060708090a0b0c>"
+        big_rel.rows[0][2],
+        crate::SqlScalar::Text("<blob: 16 bytes, hex=deadbeef0102030405060708090a0b0c>".into())
     );
-    let r0_blob8k = wire_rows[0]["raw_payload"].as_str().unwrap();
+    let crate::SqlScalar::Text(ref r0_blob8k) = big_rel.rows[0][3] else {
+        panic!("expected 8KB blob summary string");
+    };
     assert!(
         r0_blob8k.starts_with("<blob: 8192 bytes, sha256_prefix=") && r0_blob8k.ends_with('>'),
         "unexpected 8KB blob format: {r0_blob8k}"
     );
     assert_eq!(
-        wire_rows[1]["uuid_blob"],
-        serde_json::json!("<blob: 0 bytes>")
+        big_rel.rows[1][2],
+        crate::SqlScalar::Text("<blob: 0 bytes>".into())
     );
-    assert_eq!(wire_rows[1]["raw_payload"], serde_json::Value::Null);
+    assert_eq!(big_rel.rows[1][3], crate::SqlScalar::Null);
 
     let wr = driver.execute_turn(
         Mode::Write,
@@ -251,7 +308,7 @@ fn unified_fk_enforcement_matches_across_from_setup_sql_open_with_mode_and_clone
 }
 
 #[test]
-fn wide_30_row_text_read_truncates_cleanly_within_16kib_and_preserves_at_least_one_row() {
+fn wire_budget_keeps_complete_rows_or_aborts_without_replacing_the_cursor() {
     use crate::session::{
         format_observation_wire_chunk, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
     };
@@ -284,40 +341,37 @@ fn wide_30_row_text_read_truncates_cleanly_within_16kib_and_preserves_at_least_o
 
     let wire = format_observation_wire_chunk(&obs).unwrap();
     assert!(wire.len() <= MAX_WIRE_OBSERVATION_BYTES);
-    let json_body = wire
-        .split("<tool_response>\n")
-        .nth(1)
-        .unwrap()
-        .split("\n</tool_response>")
-        .next()
-        .unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(json_body).unwrap();
-    assert_eq!(parsed["rows_truncated"], serde_json::json!(true));
-    assert_eq!(parsed["row_count"], serde_json::json!(30));
-    assert_eq!(parsed["total_rows_matched"], serde_json::json!(30));
-    let kept = parsed["returned_rows"].as_u64().unwrap() as usize;
+    let crate::session::ParsedSqlToolResponse::ReadOk {
+        relation: wide_rel,
+        rows_truncated: wide_trunc,
+        ..
+    } = crate::session::parse_sql_tool_response_wire(&wire).unwrap()
+    else {
+        panic!("expected ReadOk on wide_notes: {wire}");
+    };
+    assert!(wide_trunc);
+    let kept = wide_rel.rows.len();
     assert!((1..30).contains(&kept));
-    assert_eq!(parsed["rows"].as_array().unwrap().len(), kept);
+    assert!(wire.contains(&format!("(showing {kept} of 30 rows, truncated)")));
 
-    let mut ultra_obs = obs.clone();
-    ultra_obs.columns = (1..=45).map(|i| format!("wide_{i:02}")).collect();
-    let wide_row: Vec<serde_json::Value> = (1..=45)
-        .map(|_| serde_json::Value::String("x".repeat(480)))
-        .collect();
-    ultra_obs.rows = vec![wide_row.clone(), wide_row];
-    let ultra_wire = format_observation_wire_chunk(&ultra_obs).unwrap();
-    let ultra_json: serde_json::Value = serde_json::from_str(
-        ultra_wire
-            .split("<tool_response>\n")
-            .nth(1)
-            .unwrap()
-            .split("\n</tool_response>")
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(ultra_json["returned_rows"], serde_json::json!(1));
-    assert_eq!(ultra_json["total_rows_matched"], serde_json::json!(2));
+    let prior = driver.session_last_read().unwrap().clone();
+    let large_value = "x".repeat(480);
+    let fields = (1..=45).map(|index| format!("'{large_value}' AS wide_{index}"))
+        .collect::<Vec<_>>().join(", ");
+    for sql in [format!("SELECT {fields} FROM wide_notes LIMIT 2;"),
+                format!("SELECT row_id AS \"{}\" FROM wide_notes WHERE row_id < 0;", "h".repeat(9_000))] {
+        let oversized = driver.execute_turn(Mode::Read, &sql, |_| unreachable!());
+        assert!(oversized.ok, "{:?}", oversized.error);
+        assert!(oversized.read_completeness.unwrap().is_aborted_before_first_row());
+        let wire = format_observation_wire_chunk(&oversized).unwrap();
+        assert!(wire.len() <= MAX_WIRE_OBSERVATION_BYTES);
+        assert!(!wire.contains("(0 rows)"));
+        assert!(matches!(crate::session::parse_sql_tool_response_wire(&wire).unwrap(),
+            crate::session::ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { .. }));
+        assert_eq!(driver.session_last_read(), Some(&prior));
+    }
+    let commit = driver.execute_turn(Mode::Result, "RETURN rows\nPreviously observed rows.", |_| unreachable!());
+    assert_eq!(commit.resolved_result.unwrap().rows.len(), kept);
 
     let mut probe_obs = obs;
     probe_obs.mode = Mode::Probe;

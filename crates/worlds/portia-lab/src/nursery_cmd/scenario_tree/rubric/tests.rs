@@ -385,7 +385,7 @@ fn structural_filter_enforces_h0_guards_and_robotic_sql_summary_friction() {
         &tree.world,
         node,
         vec![EvidenceTurn {
-            action: ObservedTurnStep::Result { payload: sql_result },
+            action: ObservedTurnStep::Result { payload: sql_result, row_source: Default::default() },
             observation: None,
         }],
         paths,
@@ -450,6 +450,7 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
         },
         EvidenceTurn {
             action: ObservedTurnStep::Result {
+                row_source: portia_sql::ResultRowSource::ExplicitRows,
                 payload: portia_sql::ResultPayload::parse_wire(
                     r#"{"rows":[{"count":2}],"summary":"2 matching records found."}"#,
                 )
@@ -485,6 +486,7 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
         silent_turns[0].clone(),
         EvidenceTurn {
             action: ObservedTurnStep::Result {
+                row_source: portia_sql::ResultRowSource::ExplicitRows,
                 payload: portia_sql::ResultPayload::parse_wire(
                     r#"{"rows":[{"count":2}],"summary":"2 matching records found for parent 41002."}"#,
                 )
@@ -502,6 +504,7 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
             request: "Earlier check.".into(),
             turns: vec![EvidenceTurn {
                 action: ObservedTurnStep::Result {
+                    row_source: portia_sql::ResultRowSource::ExplicitRows,
                     payload: portia_sql::ResultPayload::parse_wire(
                         r#"{"rows":[],"summary":"Ready."}"#,
                     )

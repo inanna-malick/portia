@@ -22,7 +22,6 @@ use super::keywords_and_idents::compile_schema_ident_terminal;
 use super::numeric_exprs::{column_homonym_key, SelectExprColumnPartition};
 
 use epoch_anti_replay::CompiledReadRelationSpec;
-pub(in crate::grammar_trie) use epoch_anti_replay::is_unscoped_wildcard_read;
 pub(super) use epoch_anti_replay::{EpochReadScope, QualifiedColumnRules};
 pub(super) use expr_family::{emit_agg_expr_rules, emit_scoped_expr_family};
 
@@ -33,11 +32,12 @@ const MAX_USING_GROUPS: usize = 8;
 const MAX_USING_UNDECLARED_RELATIONS: usize = 16;
 
 /// Column-reference typing for a scoped expression family across numeric, general non-numeric,
-/// and (on PostgreSQL) strict `Boolean` columns.
+/// strict `TEXT`-affinity, and (on PostgreSQL) strict `Boolean` columns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ScopedColumnTyping {
     pub num_col_ref_rhs: Option<String>,
     pub non_num_col_ref_rhs: Option<String>,
+    pub text_col_ref_rhs: Option<String>,
     pub bool_col_ref_rhs: Option<String>,
 }
 
@@ -46,6 +46,7 @@ impl ScopedColumnTyping {
         &self,
         extra_num: &[&str],
         extra_non_num: &[&str],
+        extra_text: &[&str],
         extra_bool: &[&str],
     ) -> Self {
         fn append_rhs(base: Option<&str>, extras: &[&str]) -> Option<String> {
@@ -59,6 +60,7 @@ impl ScopedColumnTyping {
         Self {
             num_col_ref_rhs: append_rhs(self.num_col_ref_rhs.as_deref(), extra_num),
             non_num_col_ref_rhs: append_rhs(self.non_num_col_ref_rhs.as_deref(), extra_non_num),
+            text_col_ref_rhs: append_rhs(self.text_col_ref_rhs.as_deref(), extra_text),
             bool_col_ref_rhs: append_rhs(self.bool_col_ref_rhs.as_deref(), extra_bool),
         }
     }

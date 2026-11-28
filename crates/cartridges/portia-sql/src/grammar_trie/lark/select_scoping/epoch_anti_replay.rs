@@ -26,6 +26,7 @@ pub(super) struct CompiledReadRelationSpec {
     pub tbl_term_name: String,
     pub num_term_name: Option<String>,
     pub non_num_term_name: Option<String>,
+    pub text_term_name: Option<String>,
     pub bool_term_name: Option<String>,
     pub col_keys: BTreeSet<String>,
     pub untyped_any: bool,
@@ -42,9 +43,11 @@ impl CompiledReadRelationSpec {
                 && self.non_num_term_name.is_none()
                 && self.bool_term_name.is_none())
         {
+            let rhs = format!("{qual_prefix} any_name");
             return ScopedColumnTyping {
                 num_col_ref_rhs: None,
-                non_num_col_ref_rhs: Some(format!("{qual_prefix} any_name")),
+                non_num_col_ref_rhs: Some(rhs.clone()),
+                text_col_ref_rhs: Some(rhs),
                 bool_col_ref_rhs: None,
             };
         }
@@ -57,6 +60,10 @@ impl CompiledReadRelationSpec {
                 .non_num_term_name
                 .as_ref()
                 .map(|nn| format!("{qual_prefix} {nn}")),
+            text_col_ref_rhs: self
+                .text_term_name
+                .as_ref()
+                .map(|tx| format!("{qual_prefix} {tx}")),
             bool_col_ref_rhs: self
                 .bool_term_name
                 .as_ref()
@@ -78,15 +85,9 @@ impl CompiledReadRelationSpec {
 pub(in crate::grammar_trie::lark) struct QualifiedColumnRules {
     pub has_qual_num: bool,
     pub has_qual_non_num: bool,
+    pub has_qual_text: bool,
     pub has_qual_bool: bool,
     pub has_qual_any: bool,
-}
-
-pub(in crate::grammar_trie) fn is_unscoped_wildcard_read(
-    sql: &str,
-    dialect: SqlDialectKind,
-) -> bool {
-    extract_unscoped_wildcard_read_table(sql, dialect).is_some()
 }
 
 fn extract_unscoped_wildcard_read_table(sql: &str, dialect: SqlDialectKind) -> Option<TableName> {
@@ -170,6 +171,7 @@ pub(super) fn compile_read_relation_specs(
     let mut rel_specs = Vec::with_capacity(dedup_schemas.len());
     let mut qual_num_branches = Vec::new();
     let mut qual_non_num_branches = Vec::new();
+    let mut qual_text_branches = Vec::new();
     let mut qual_bool_branches = Vec::new();
     let mut qual_any_branches = Vec::new();
 
@@ -202,11 +204,13 @@ pub(super) fn compile_read_relation_specs(
         if valid_cols.is_empty() {
             qual_any_branches.push(format!("{tbl_term_name} \".\" any_name"));
             qual_non_num_branches.push(format!("{tbl_term_name} \".\" any_name"));
+            qual_text_branches.push(format!("{tbl_term_name} \".\" any_name"));
             rel_specs.push(CompiledReadRelationSpec {
                 schema_idx: idx,
                 tbl_term_name,
                 num_term_name: None,
                 non_num_term_name: None,
+                text_term_name: None,
                 bool_term_name: None,
                 col_keys: BTreeSet::new(),
                 untyped_any: true,
@@ -243,6 +247,11 @@ pub(super) fn compile_read_relation_specs(
             non_num_names.collect(),
             format!("READ_T{idx}_NON_NUM_COL_IDENT"),
         );
+        let text_term_name = push_col_term(
+            terminal_defs,
+            col_sets.strictly_text,
+            format!("READ_T{idx}_STR_COL_IDENT"),
+        );
         let bool_term_name = push_col_term(
             terminal_defs,
             col_sets.strictly_boolean,
@@ -252,6 +261,7 @@ pub(super) fn compile_read_relation_specs(
         for (opt, branches) in [
             (&num_term_name, &mut qual_num_branches),
             (&non_num_term_name, &mut qual_non_num_branches),
+            (&text_term_name, &mut qual_text_branches),
             (&bool_term_name, &mut qual_bool_branches),
         ] {
             if let Some(ref term) = opt {
@@ -275,6 +285,7 @@ pub(super) fn compile_read_relation_specs(
             tbl_term_name,
             num_term_name,
             non_num_term_name,
+            text_term_name,
             bool_term_name,
             col_keys,
             untyped_any: false,
@@ -287,12 +298,14 @@ pub(super) fn compile_read_relation_specs(
     let qual_rules = QualifiedColumnRules {
         has_qual_num: !qual_num_branches.is_empty(),
         has_qual_non_num: !qual_non_num_branches.is_empty(),
+        has_qual_text: !qual_text_branches.is_empty(),
         has_qual_bool: !qual_bool_branches.is_empty(),
         has_qual_any: !qual_any_branches.is_empty(),
     };
     for (rule, branches) in [
         ("qual_num_col", &qual_num_branches),
         ("qual_non_num_col", &qual_non_num_branches),
+        ("qual_text_col", &qual_text_branches),
         ("qual_bool_col", &qual_bool_branches),
         ("qual_any_col", &qual_any_branches),
     ] {

@@ -1,0 +1,649 @@
+//! Sympathetic `.sql` schema catalog (`SHOW TABLES;`), `S2_ddl_sketch` (`DESCRIBE ...;`),
+//! and foreign-key constraint diagnostic formatters (`sketch_ddl`).
+
+use crate::backend::{SqlDialectKind, SqlQueryBudget, SqlxMultiDbBackend};
+use crate::grammar_trie::is_portable_sql_reserved_keyword;
+use crate::schema::{
+    CanonicalSqlType, ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, ForeignKeyDeleteRule,
+    ForeignKeyEdge, RelationKind, TableSchema,
+};
+use crate::SqlWriteOp;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+const SKETCH_SAMPLE_ROW_LIMIT: usize = 2_000;
+const SKETCH_SAMPLE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const SKETCH_MAX_INLINE_DISTINCT: usize = 6;
+const SKETCH_MAX_SAMPLE_STR_CHARS: usize = 48;
+
+#[must_use]
+pub fn format_ddl_ident(ident: &str) -> String {
+    let is_bare_lower = !ident.is_empty()
+        && ident.bytes().enumerate().all(|(i, b)| {
+            b == b'_' || b.is_ascii_lowercase() || (i > 0 && b.is_ascii_digit())
+        })
+        && !is_portable_sql_reserved_keyword(ident);
+    if is_bare_lower {
+        ident.to_string()
+    } else {
+        SqlDialectKind::quote_ansi_ident(ident)
+    }
+}
+
+fn quote_sql_sketch_str(raw: &str, max_chars: usize) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            '\0' => '\u{fffd}',
+            other => other,
+        })
+        .collect();
+    let char_count = sanitized.chars().count();
+    let clipped = if char_count > max_chars {
+        let keep = max_chars.saturating_sub(3);
+        let prefix: String = sanitized.chars().take(keep).collect();
+        format!("{prefix}...")
+    } else {
+        sanitized
+    };
+    format!("'{}'", clipped.replace('\'', "''"))
+}
+
+fn format_number_compact(n: f64) -> String {
+    if n.is_finite() && n.fract() == 0.0 && n.abs() < (i64::MAX as f64) {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+fn summarize_column_sketch(
+    col: &ColumnSchema,
+    col_idx: usize,
+    sample_rows: &[Vec<serde_json::Value>],
+) -> Option<String> {
+    let gen_prefix = match col.generation {
+        ColumnGenerationPolicy::GeneratedExpression { stored: true } => {
+            Some("generated stored (read-only)")
+        }
+        ColumnGenerationPolicy::GeneratedExpression { stored: false } => {
+            Some("generated virtual (read-only)")
+        }
+        ColumnGenerationPolicy::None
+        | ColumnGenerationPolicy::DefaultExpr
+        | ColumnGenerationPolicy::GeneratedByDefaultIdentity
+        | ColumnGenerationPolicy::GeneratedAlwaysIdentity => None,
+    };
+
+    if sample_rows.is_empty() {
+        return gen_prefix.map(str::to_string);
+    }
+
+    let mut null_count = 0usize;
+    let mut non_null: Vec<&serde_json::Value> = Vec::with_capacity(sample_rows.len());
+    for row in sample_rows {
+        match row.get(col_idx) {
+            None | Some(serde_json::Value::Null) => null_count += 1,
+            Some(v) => non_null.push(v),
+        }
+    }
+
+    let null_suffix = if null_count > 0 {
+        format!(", {null_count} nulls")
+    } else {
+        String::new()
+    };
+
+    let stats = if col.col_type == CanonicalSqlType::Blob {
+        format!("blob{null_suffix}")
+    } else if non_null.is_empty() {
+        format!("all NULL ({null_count} nulls)")
+    } else {
+        match col.col_type {
+            CanonicalSqlType::Integer => {
+                let mut distinct_ints: BTreeSet<i128> = BTreeSet::new();
+                let mut fallback_reals: Vec<f64> = Vec::new();
+                for v in &non_null {
+                    if let Some(i) = v.as_i64() {
+                        distinct_ints.insert(i128::from(i));
+                    } else if let Some(u) = v.as_u64() {
+                        distinct_ints.insert(i128::from(u));
+                    } else if let Some(f) = v.as_f64() {
+                        fallback_reals.push(f);
+                    } else if let Some(s) = v.as_str().and_then(|s| s.parse::<i128>().ok()) {
+                        distinct_ints.insert(s);
+                    }
+                }
+                if !distinct_ints.is_empty() && fallback_reals.is_empty() {
+                    let n_dist = distinct_ints.len();
+                    if n_dist <= SKETCH_MAX_INLINE_DISTINCT {
+                        let vals: Vec<String> =
+                            distinct_ints.iter().map(ToString::to_string).collect();
+                        format!("vals: {}{null_suffix}", vals.join(", "))
+                    } else {
+                        let lo = distinct_ints.first().expect("non-empty");
+                        let hi = distinct_ints.last().expect("non-empty");
+                        format!("range: {lo}..{hi} ({n_dist} distinct{null_suffix})")
+                    }
+                } else {
+                    summarize_real_values(&non_null, &null_suffix)
+                }
+            }
+            CanonicalSqlType::Real => summarize_real_values(&non_null, &null_suffix),
+            CanonicalSqlType::Boolean => {
+                let mut distinct_bools: BTreeSet<bool> = BTreeSet::new();
+                for v in &non_null {
+                    if let Some(b) = v.as_bool() {
+                        distinct_bools.insert(b);
+                    } else if let Some(i) = v.as_i64() {
+                        distinct_bools.insert(i != 0);
+                    }
+                }
+                let vals: Vec<&str> = distinct_bools
+                    .into_iter()
+                    .map(|b| if b { "true" } else { "false" })
+                    .collect();
+                if vals.is_empty() {
+                    summarize_text_values(&non_null, &null_suffix)
+                } else {
+                    format!("vals: {}{null_suffix}", vals.join(", "))
+                }
+            }
+            CanonicalSqlType::Text | CanonicalSqlType::Timestamp | CanonicalSqlType::Json => {
+                summarize_text_values(&non_null, &null_suffix)
+            }
+            CanonicalSqlType::Blob => unreachable!("handled above"),
+        }
+    };
+
+    Some(match gen_prefix {
+        Some(prefix) => format!("{prefix}; {stats}"),
+        None => stats,
+    })
+}
+
+fn summarize_real_values(non_null: &[&serde_json::Value], null_suffix: &str) -> String {
+    let mut nums: Vec<f64> = Vec::with_capacity(non_null.len());
+    let mut distinct_bits: BTreeSet<u64> = BTreeSet::new();
+    for v in non_null {
+        let parsed = v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()));
+        if let Some(f) = parsed.filter(|f| f.is_finite()) {
+            let norm = if f == 0.0 { 0.0 } else { f };
+            if distinct_bits.insert(norm.to_bits()) {
+                nums.push(norm);
+            }
+        }
+    }
+    if nums.is_empty() {
+        return summarize_text_values(non_null, null_suffix);
+    }
+    nums.sort_by(|a, b| a.total_cmp(b));
+    let n_dist = nums.len();
+    if n_dist <= SKETCH_MAX_INLINE_DISTINCT {
+        let vals: Vec<String> = nums.into_iter().map(format_number_compact).collect();
+        format!("vals: {}{null_suffix}", vals.join(", "))
+    } else {
+        let lo = format_number_compact(nums[0]);
+        let hi = format_number_compact(nums[n_dist - 1]);
+        format!("range: {lo}..{hi} ({n_dist} distinct{null_suffix})")
+    }
+}
+
+fn summarize_text_values(non_null: &[&serde_json::Value], null_suffix: &str) -> String {
+    let mut distinct: BTreeSet<String> = BTreeSet::new();
+    let mut first_sample: Option<String> = None;
+    let mut max_char_len = 0usize;
+    for v in non_null {
+        let s = match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_)
+            | serde_json::Value::Array(_) | serde_json::Value::Object(_) => v.to_string(),
+        };
+        let clen = s.chars().count();
+        if clen > max_char_len {
+            max_char_len = clen;
+        }
+        if first_sample.is_none() {
+            first_sample = Some(s.clone());
+        }
+        distinct.insert(s);
+    }
+    let n_dist = distinct.len();
+    if n_dist <= SKETCH_MAX_INLINE_DISTINCT && max_char_len <= SKETCH_MAX_SAMPLE_STR_CHARS {
+        let vals: Vec<String> = distinct
+            .iter()
+            .map(|s| quote_sql_sketch_str(s, SKETCH_MAX_SAMPLE_STR_CHARS))
+            .collect();
+        format!("vals: {}{null_suffix}", vals.join(", "))
+    } else {
+        let sample = first_sample.unwrap_or_default();
+        let quoted = quote_sql_sketch_str(&sample, SKETCH_MAX_SAMPLE_STR_CHARS);
+        format!("e.g. {quoted} ({n_dist} distinct{null_suffix})")
+    }
+}
+
+fn primary_key_names(schema: &TableSchema) -> Vec<String> {
+    let mut key: Vec<_> = schema.columns.iter().filter(|col| col.is_primary_key()).collect();
+    key.sort_by_key(|col| col.primary_key_ordinal.unwrap_or(usize::MAX));
+    key.into_iter().map(|col| format_ddl_ident(&col.name)).collect()
+}
+
+/// Render Turn-0 `SHOW TABLES;` as a compact `.sql` catalog comment block (`1` line per relation).
+#[must_use]
+pub fn render_show_tables_catalog_sql(schemas: &[TableSchema]) -> String {
+    if schemas.is_empty() {
+        return "-- (0 tables)".to_string();
+    }
+    let mut sorted: Vec<&TableSchema> = schemas.iter().collect();
+    sorted.sort_by(|a, b| a.table_name.cmp(&b.table_name));
+
+    let mut lines = Vec::with_capacity(sorted.len());
+    for sc in sorted {
+        let tname = format_ddl_ident(&sc.table_name);
+        if sc.relation_kind == RelationKind::View {
+            lines.push(format!("-- {tname} (view)"));
+            continue;
+        }
+        let pk_cols = primary_key_names(sc);
+        let pk_part = match pk_cols.as_slice() {
+            [] => String::new(),
+            [single] => format!(", pk: {single}"),
+            many => format!(", pk: ({})", many.join(", ")),
+        };
+        let fk_part = if sc.foreign_keys.is_empty() {
+            String::new()
+        } else {
+            let edges: Vec<String> = sc
+                .foreign_keys
+                .iter()
+                .map(|fk| {
+                    format!(
+                        "{} -> {}.{}",
+                        format_ddl_ident(&fk.child_fk_column),
+                        format_ddl_ident(&fk.parent_table),
+                        format_ddl_ident(&fk.parent_pk_column)
+                    )
+                })
+                .collect();
+            format!(", fk: {}", edges.join(", "))
+        };
+        lines.push(format!("-- {tname} ({} rows{pk_part}{fk_part})", sc.row_count));
+    }
+    lines.join("\n")
+}
+
+fn sample_table_for_sketch(
+    backend: &SqlxMultiDbBackend,
+    schema: &TableSchema,
+) -> (usize, Vec<Vec<serde_json::Value>>) {
+    if schema.relation_kind != RelationKind::BaseTable || schema.columns.is_empty() {
+        return (schema.row_count, Vec::new());
+    }
+    let dialect = backend.dialect();
+    let projected: Vec<String> = schema
+        .columns
+        .iter()
+        .map(|c| dialect.quote_ident(&c.name))
+        .collect();
+    let sample_sql = format!(
+        "SELECT {} FROM {} LIMIT {}",
+        projected.join(", "),
+        dialect.quote_ident(&schema.table_name),
+        SKETCH_SAMPLE_ROW_LIMIT
+    );
+    let budget = SqlQueryBudget {
+        max_materialized_rows: SKETCH_SAMPLE_ROW_LIMIT + 1,
+        max_materialized_bytes: SKETCH_SAMPLE_MAX_BYTES,
+        max_elapsed: Duration::from_secs(2),
+    };
+    let Ok(outcome) = backend.query_readonly(&sample_sql, budget, None) else {
+        return (schema.row_count, Vec::new());
+    };
+    let sampled_len = outcome.rows.len();
+    let exact_total = if sampled_len < SKETCH_SAMPLE_ROW_LIMIT && outcome.limit_hit.is_none() {
+        sampled_len
+    } else if schema.row_count >= sampled_len {
+        schema.row_count
+    } else {
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM {}",
+            dialect.quote_ident(&schema.table_name)
+        );
+        backend
+            .query_readonly(&count_sql, budget, None)
+            .ok()
+            .and_then(|c_out| c_out.rows.first()?.first()?.as_u64())
+            .map_or(sampled_len, |n| n as usize)
+    };
+    (exact_total, outcome.rows)
+}
+
+/// Render `DESCRIBE <table>;` as canonical `CREATE TABLE` / `CREATE VIEW` DDL spliced with
+/// `S2_ddl_sketch` inline SQL comments and trailing table-level `UNIQUE`/`CHECK`/`FOREIGN KEY` lines.
+#[must_use]
+pub fn render_describe_table_ddl_sketch(
+    backend: Option<&SqlxMultiDbBackend>,
+    schema: &TableSchema,
+) -> String {
+    let tname = format_ddl_ident(&schema.table_name);
+    if schema.relation_kind == RelationKind::View {
+        let col_summary: Vec<String> = schema
+            .columns
+            .iter()
+            .map(|c| format!("{} {}", format_ddl_ident(&c.name), c.col_type.as_str()))
+            .collect();
+        if let Some(def) = schema
+            .view_definition
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean_def = def.trim_end_matches(';').trim_end();
+            return format!(
+                "-- view: {tname} (columns: {})\n{clean_def};",
+                col_summary.join(", ")
+            );
+        }
+        return format!("-- view: {tname} (columns: {})", col_summary.join(", "));
+    }
+
+    let (total_rows, sample_rows) = match backend {
+        Some(db) => sample_table_for_sketch(db, schema),
+        None => (schema.row_count, Vec::new()),
+    };
+
+    let pk_cols = primary_key_names(schema);
+    let composite_pk = pk_cols.len() > 1;
+
+    let mut items: Vec<(String, Option<String>)> = Vec::with_capacity(
+        schema.columns.len()
+            + usize::from(composite_pk)
+            + schema.unique_constraints.len()
+            + schema.check_constraints.len()
+            + schema.foreign_keys.len(),
+    );
+
+    for (col_idx, col) in schema.columns.iter().enumerate() {
+        let mut decl = format!("{} {}", format_ddl_ident(&col.name), col.col_type.as_str());
+        if col.is_primary_key() && !composite_pk {
+            decl.push_str(" PRIMARY KEY");
+        } else if !col.nullable() {
+            decl.push_str(" NOT NULL");
+        }
+        if matches!(col.generation, ColumnGenerationPolicy::GeneratedAlwaysIdentity) {
+            decl.push_str(" GENERATED ALWAYS AS IDENTITY");
+        }
+        let sketch = summarize_column_sketch(col, col_idx, &sample_rows);
+        items.push((decl, sketch));
+    }
+
+    if composite_pk {
+        items.push((format!("PRIMARY KEY ({})", pk_cols.join(", ")), None));
+    }
+
+    for uq in &schema.unique_constraints {
+        if !uq.is_empty() {
+            let cols: Vec<String> = uq.iter().map(|c| format_ddl_ident(c)).collect();
+            items.push((format!("UNIQUE ({})", cols.join(", ")), None));
+        }
+    }
+
+    for chk in &schema.check_constraints {
+        let trimmed = chk.trim();
+        if !trimmed.is_empty() {
+            let clause = if trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("CHECK"))
+                && trimmed[5..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || c == '(')
+            {
+                trimmed.to_string()
+            } else {
+                format!("CHECK ({trimmed})")
+            };
+            items.push((clause, None));
+        }
+    }
+
+    let mut groups = BTreeMap::new();
+    for (index, fk) in schema.foreign_keys.iter().enumerate() {
+        let key = (fk.constraint_id.as_deref(), fk.constraint_id.is_none().then_some(index));
+        groups.entry(key).or_insert_with(Vec::new).push(fk);
+    }
+    for mut group in groups.into_values() {
+        group.sort_by_key(|edge| edge.column_order);
+        let fk = group[0];
+        let base_fk = format!(
+            "FOREIGN KEY ({}) REFERENCES {}({})",
+            group.iter().map(|edge| format_ddl_ident(&edge.child_fk_column)).collect::<Vec<_>>().join(", "),
+            format_ddl_ident(&fk.parent_table),
+            group.iter().map(|edge| format_ddl_ident(&edge.parent_pk_column)).collect::<Vec<_>>().join(", "),
+        );
+        let clause = match fk.on_delete {
+            ForeignKeyDeleteRule::NoAction => base_fk,
+            ForeignKeyDeleteRule::Cascade | ForeignKeyDeleteRule::Restrict
+            | ForeignKeyDeleteRule::SetNull | ForeignKeyDeleteRule::SetDefault => format!("{base_fk} {}", fk.on_delete.as_sql_str()),
+        };
+        items.push((clause, None));
+    }
+
+    let mut body_lines = Vec::with_capacity(items.len());
+    let total_items = items.len();
+    for (idx, (sql_decl, comment)) in items.into_iter().enumerate() {
+        let comma = if idx + 1 < total_items { "," } else { "" };
+        match comment {
+            Some(c) => body_lines.push(format!("  {sql_decl}{comma}  -- {c}")),
+            None => body_lines.push(format!("  {sql_decl}{comma}")),
+        }
+    }
+
+    let mut out = format!(
+        "-- table: {tname} ({total_rows} rows)\nCREATE TABLE {tname} (\n{}\n);",
+        body_lines.join("\n")
+    );
+
+    if !schema.referenced_by.is_empty() {
+        let incoming: Vec<String> = schema
+            .referenced_by
+            .iter()
+            .map(format_incoming_fk_ref)
+            .collect();
+        out.push_str(&format!("\n-- referenced_by: {}", incoming.join(", ")));
+    }
+    if !schema.triggers.is_empty() {
+        out.push_str(&format!("\n-- triggers: {}", schema.triggers.join(", ")));
+    }
+    out
+}
+
+fn format_incoming_fk_ref(fk: &ForeignKeyEdge) -> String {
+    let base = format!(
+        "{}.{} -> {}",
+        format_ddl_ident(&fk.child_table),
+        format_ddl_ident(&fk.child_fk_column),
+        format_ddl_ident(&fk.parent_pk_column),
+    );
+    match fk.on_delete {
+        ForeignKeyDeleteRule::NoAction => base,
+        ForeignKeyDeleteRule::Cascade | ForeignKeyDeleteRule::Restrict
+        | ForeignKeyDeleteRule::SetNull | ForeignKeyDeleteRule::SetDefault => format!("{base} ({})", fk.on_delete.as_sql_str()),
+    }
+}
+
+/// DDL body budget, leaving room for tool-response framing.
+pub const DESCRIBE_BODY_BYTES: usize = super::MAX_WIRE_PROBE_BYTES - 512;
+
+/// Recover the requested prefix whose DDL headers were actually present in a recorded batch.
+/// Older observations can lack the omission notice even when they contain only a prefix.
+#[must_use]
+pub fn witnessed_describe_prefix(body: &str, targets: &[&TableSchema]) -> usize {
+    let omitted = body.lines().last()
+        .and_then(|line| line.strip_prefix("-- ("))
+        .and_then(|tail| tail.strip_suffix(" DESCRIBE blocks omitted due to wire budget)"))
+        .and_then(|count| count.parse::<usize>().ok()).unwrap_or(0);
+    let mut rest = body;
+    for (index, schema) in targets.iter().take(targets.len().saturating_sub(omitted)).enumerate() {
+        let name = format_ddl_ident(&schema.table_name);
+        let header = match schema.relation_kind {
+            RelationKind::BaseTable => format!("-- table: {name} ("),
+            RelationKind::View => format!("-- view: {name} (columns: "),
+        };
+        let next = if index == 0 { rest.strip_prefix(&header) } else {
+            rest.split_once(&format!("\n\n{header}")).map(|(_, tail)| tail)
+        };
+        let Some(tail) = next else { return index; };
+        if schema.relation_kind == RelationKind::BaseTable {
+            let Some((count, ddl)) = tail.split_once(" rows)\n") else { return index; };
+            let Some(after) = ddl.strip_prefix(&format!("CREATE TABLE {name} (\n")) else { return index; };
+            if count.parse::<usize>().is_err() { return index; }
+            rest = after;
+        } else { rest = tail; }
+    }
+    targets.len().saturating_sub(omitted)
+}
+
+/// Render the longest complete prefix that fits, including a notice for any omitted suffix.
+#[must_use]
+pub fn render_describe_tables_ddl_sketch(
+    backend: Option<&SqlxMultiDbBackend>,
+    schemas: &[&TableSchema],
+    max_bytes: usize,
+) -> (String, usize) {
+    let mut blocks = Vec::with_capacity(schemas.len());
+    let mut used = 0usize;
+    for (idx, sc) in schemas.iter().enumerate() {
+        let block = render_describe_table_ddl_sketch(backend, sc);
+        let sep = if idx == 0 { 0 } else { 2 };
+        let size = portia_core::sanitize_tool_response_text_for_wire(&block).len();
+        if used + sep + size > max_bytes {
+            break;
+        }
+        used += sep + size;
+        blocks.push(block);
+    }
+    while blocks.len() < schemas.len() {
+        let emitted = blocks.len();
+        let notice = format!("-- ({} DESCRIBE blocks omitted due to wire budget)", schemas.len() - emitted);
+        if used + usize::from(emitted > 0) * 2 + notice.len() <= max_bytes {
+            blocks.push(notice);
+            return (blocks.join("\n\n"), emitted);
+        }
+        let Some(last) = blocks.pop() else { return (String::new(), 0); };
+        used -= portia_core::sanitize_tool_response_text_for_wire(&last).len() + usize::from(!blocks.is_empty()) * 2;
+    }
+    (blocks.join("\n\n"), blocks.len())
+}
+
+/// Reconstruct a fallback `TableSchema` from synthetic `DriverObservation::ok_probe` rows when
+/// no live backend rendered `probe_wire_sql`.
+#[must_use]
+pub(super) fn synthesize_fallback_probe_sql(
+    columns: &[String],
+    rows: &[Vec<serde_json::Value>],
+    constraints: Option<&super::envelope::ProbeTableConstraints>,
+) -> String {
+    if columns.len() == 1 && columns[0] == "table_name" {
+        if rows.is_empty() {
+            return "-- (0 tables)".to_string();
+        }
+        return rows
+            .iter()
+            .filter_map(|r| r.first()?.as_str())
+            .map(|name| format!("-- {}", format_ddl_ident(name)))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let mut parsed_cols = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.len() >= 5 {
+            let cid = row[0].as_i64().unwrap_or(0);
+            let name = row[1].as_str().unwrap_or("col").to_string();
+            let col_type = CanonicalSqlType::from(row[2].as_str().unwrap_or("TEXT"));
+            let notnull = row[3].as_i64().unwrap_or(0) != 0;
+            let pk = row[4].as_i64().unwrap_or(0) != 0;
+            let has_default = row.get(5).and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+            let mut col = ColumnSchema::with_cid(
+                cid,
+                name,
+                col_type,
+                ColumnConstraint::from_pk_and_notnull(pk, notnull),
+            );
+            if has_default {
+                col = col.with_generation(ColumnGenerationPolicy::DefaultExpr);
+            }
+            parsed_cols.push(col);
+        }
+    }
+    let table_name = constraints
+        .and_then(|c| {
+            c.foreign_keys
+                .first()
+                .map(|fk| fk.child_table.as_str())
+                .or_else(|| c.referenced_by.first().map(|fk| fk.parent_table.as_str()))
+        })
+        .unwrap_or("probed_table");
+    let mut sc = TableSchema::new(table_name, parsed_cols);
+    if let Some(c) = constraints {
+        sc = sc
+            .with_relation_kind(c.relation_kind)
+            .with_foreign_keys(c.foreign_keys.clone())
+            .with_referenced_by(c.referenced_by.clone())
+            .with_check_constraints(c.check_constraints.clone())
+            .with_unique_constraints(c.unique_constraints.clone())
+            .with_triggers(c.triggers.clone())
+            .with_view_definition(c.view_definition.clone());
+    }
+    render_describe_table_ddl_sketch(None, &sc)
+}
+
+/// Build sympathetic foreign-key constraint diagnostics from cached [`TableSchema`] edges when a
+/// `Mode::Write` statement fails with a foreign-key violation (such as SQLite's mute
+/// `"FOREIGN KEY constraint failed"`).
+#[must_use]
+pub fn format_fk_violation_hint(
+    target_schema: &TableSchema,
+    op: Option<SqlWriteOp>,
+) -> Option<String> {
+    let include_outgoing = matches!(op, None | Some(SqlWriteOp::Insert | SqlWriteOp::Update));
+    let include_incoming = matches!(op, None | Some(SqlWriteOp::Delete | SqlWriteOp::Update));
+
+    let mut parts = Vec::new();
+    if include_incoming && !target_schema.referenced_by.is_empty() {
+        let refs: Vec<String> = target_schema
+            .referenced_by
+            .iter()
+            .map(|fk| {
+                format!(
+                    "{}.{} -> {}",
+                    format_ddl_ident(&fk.child_table),
+                    format_ddl_ident(&fk.child_fk_column),
+                    format_ddl_ident(&fk.parent_pk_column),
+                )
+            })
+            .collect();
+        parts.push(format!("referenced by {}", refs.join(", ")));
+    }
+    if include_outgoing && !target_schema.foreign_keys.is_empty() {
+        let outs: Vec<String> = target_schema
+            .foreign_keys
+            .iter()
+            .map(|fk| {
+                format!(
+                    "outgoing fk {} -> {}.{}",
+                    format_ddl_ident(&fk.child_fk_column),
+                    format_ddl_ident(&fk.parent_table),
+                    format_ddl_ident(&fk.parent_pk_column),
+                )
+            })
+            .collect();
+        parts.push(outs.join(", "));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("({})", parts.join("; ")))
+    }
+}

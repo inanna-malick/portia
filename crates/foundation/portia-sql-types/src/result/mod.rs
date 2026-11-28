@@ -29,6 +29,46 @@ pub enum ResultPayloadError {
     DuplicateColumn { column: String },
     #[error("inconsistent result row columns")]
     InconsistentRowColumns,
+    #[error("RETURN rows commit requires session last_read cursor resolution")]
+    CursorRowsRequired,
+}
+
+/// Provenance of `rows` on a `Mode::Result` turn commit (`|Type| == |ValidStates|`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultRowSource {
+    /// Explicit `rows` carried inline (JSON `ResultPayload` or driver-resolved cursor rows).
+    #[default]
+    ExplicitRows,
+    /// An explicit SQL `RETURN empty` acknowledgment, checked against the session state.
+    ReturnEmpty,
+    /// cursor-based SQL `RETURN rows\n<summary>` referencing the verified `last_read` cursor.
+    LastReadCursor,
+}
+
+impl ResultRowSource {
+    #[inline]
+    #[must_use]
+    pub const fn is_explicit(&self) -> bool {
+        matches!(self, Self::ExplicitRows)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn uses_last_read_cursor(&self) -> bool {
+        matches!(self, Self::LastReadCursor)
+    }
+}
+
+/// Parsed wire commit from a `<result>...</result>` body before session-cursor attachment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResultWireCommit {
+    /// cursor-based `RETURN rows\n<summary>`: driver attaches verified `last_read` rows at `H = 0`.
+    ReturnRows { summary: String },
+    /// cursor-based `RETURN empty\n<summary>`: zero rows (`rows: []`) + prose summary.
+    ReturnEmpty { summary: String },
+    /// Explicit JSON `{"rows":[...],"summary":"..."}` (used by `rust_ast` and explicit fixtures).
+    Explicit(ResultPayload),
 }
 
 /// An ordered JSON object. A duplicate key is an error even when its value
@@ -125,12 +165,90 @@ fn validate_row_keys(rows: &[ResultRowObject]) -> Result<(), ResultPayloadError>
 }
 
 impl ResultPayload {
-    /// Parse a terminal completion using the same JSON and prose framing rules as the relay.
+    /// Parse either a cursor-based SQL commit (`RETURN rows\n<summary>` / `RETURN empty\n<summary>`)
+    /// or an explicit JSON `{"rows":[...],"summary":"..."}` terminal completion.
+    pub fn parse_wire_commit(raw: &str) -> Result<ResultWireCommit, ResultPayloadError> {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("RETURN rows") {
+            let summary_raw = rest
+                .strip_prefix('\n')
+                .or_else(|| rest.strip_prefix("\r\n"))
+                .ok_or_else(|| {
+                    ResultPayloadError::InvalidJson(
+                        "expected newline after `RETURN rows`".to_string(),
+                    )
+                })?;
+            validate_terminal_prose_wire_safety(summary_raw)
+                .map_err(ResultPayloadError::UnsafeSummary)?;
+            return Ok(ResultWireCommit::ReturnRows {
+                summary: summary_raw.to_string(),
+            });
+        }
+        if let Some(rest) = trimmed.strip_prefix("RETURN empty") {
+            let summary_raw = rest
+                .strip_prefix('\n')
+                .or_else(|| rest.strip_prefix("\r\n"))
+                .ok_or_else(|| {
+                    ResultPayloadError::InvalidJson(
+                        "expected newline after `RETURN empty`".to_string(),
+                    )
+                })?;
+            validate_terminal_prose_wire_safety(summary_raw)
+                .map_err(ResultPayloadError::UnsafeSummary)?;
+            return Ok(ResultWireCommit::ReturnEmpty {
+                summary: summary_raw.to_string(),
+            });
+        }
+        let payload: Self = serde_json::from_str(trimmed)
+            .map_err(|err| ResultPayloadError::InvalidJson(err.to_string()))?;
+        validate_terminal_prose_wire_safety(&payload.summary)
+            .map_err(ResultPayloadError::UnsafeSummary)?;
+        Ok(ResultWireCommit::Explicit(payload))
+    }
+
+    /// Parse a self-contained terminal completion (`RETURN empty\n<summary>` or explicit JSON).
+    /// Returns [`ResultPayloadError::CursorRowsRequired`] on `RETURN rows\n<summary>`.
     pub fn parse_wire(raw: &str) -> Result<Self, ResultPayloadError> {
-        let payload: Self = serde_json::from_str(raw.trim()).map_err(|err|
-            ResultPayloadError::InvalidJson(err.to_string()))?;
-        validate_terminal_prose_wire_safety(&payload.summary).map_err(ResultPayloadError::UnsafeSummary)?;
-        Ok(payload)
+        match Self::parse_wire_commit(raw)? {
+            ResultWireCommit::Explicit(payload) => Ok(payload),
+            ResultWireCommit::ReturnEmpty { summary } => Ok(Self {
+                rows: Vec::new(),
+                summary,
+            }),
+            ResultWireCommit::ReturnRows { .. } => Err(ResultPayloadError::CursorRowsRequired),
+        }
+    }
+
+    /// cursor-based SQL `Mode::Result` grammar (`RETURN rows\n...` / `RETURN empty\n...`).
+    pub fn sql_commit_lark_grammar() -> String {
+        Self::sql_commit_lark_grammar_with_row_bounds(0, None)
+    }
+
+    /// cursor-based SQL `Mode::Result` grammar gated by epistemic `(min_items, max_items)` bounds:
+    /// - `(0, Some(0))` -> forces `"RETURN empty\n"`,
+    /// - `(min >= 1, _)` -> forces `"RETURN rows\n"`,
+    /// - `(0, None | Some(>=1))` -> allows `("RETURN empty" | "RETURN rows") "\n"`.
+    pub fn sql_commit_lark_grammar_with_row_bounds(
+        min_items: usize,
+        max_items: Option<usize>,
+    ) -> String {
+        let commit_head = match (min_items, max_items) {
+            (0, Some(0)) => "\"RETURN empty\\n\"",
+            (min, _) if min >= 1 => "\"RETURN rows\\n\"",
+            _ => "(\"RETURN empty\" | \"RETURN rows\") \"\\n\"",
+        };
+        format!(
+            concat!(
+                "start: commit_head SUMMARY\n",
+                "commit_head: {commit_head}\n",
+                "SUMMARY: (FIRST NL_LINE{{0,7}} \"\\n</result>\") & ~(ANY_BYTES /{fragment}/ ANY_BYTES)\n",
+                "ANY_BYTES: ~(\"a\" & \"b\")\n",
+                "FIRST: /[^\\x00\\r\\n<>]{{1,400}}/ & /[^\\S\\r\\n]*[^\\s\\x00{{<>][^\\x00\\r\\n<>]*/\n",
+                "NL_LINE: /\\n[^\\x00\\r\\n<>]{{1,400}}/ & /\\n[^\\S\\r\\n]*[^\\s\\x00<>][^\\x00\\r\\n<>]*/\n",
+            ),
+            commit_head = commit_head,
+            fragment = prose::FRAGMENT,
+        )
     }
 
     /// Payload grammar includes the exact relay detachment suffix.

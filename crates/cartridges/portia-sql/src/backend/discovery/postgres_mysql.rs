@@ -2,7 +2,7 @@
 //! (populating columns, approximate row counts, outgoing/incoming foreign keys, `CHECK`/`UNIQUE`
 //! constraints, triggers, and view definitions).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::Result;
 use crate::schema::ForeignKeyEdge;
@@ -143,7 +143,7 @@ pub(super) async fn discover_postgres_schemas(
             .await?;
     let mut out = Vec::with_capacity(discovered.tables.len());
     for tdef in discovered.tables {
-        let pk_cols: BTreeSet<&str> = tdef
+        let pk_cols: Vec<&str> = tdef
             .primary_key_constraints
             .iter()
             .flat_map(|pk| pk.columns.iter().map(String::as_str))
@@ -153,7 +153,7 @@ pub(super) async fn discover_postgres_schemas(
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let is_pk = pk_cols.contains(c.name.as_str());
+                let ordinal = pk_cols.iter().position(|&name| name == c.name).map(|idx| idx + 1);
                 let generation = match pg_attr_gen.get(&(tdef.info.name.clone(), c.name.clone())) {
                     Some((ident, gen_kind, has_def)) => classify_postgres_column_generation(
                         ident,
@@ -167,21 +167,26 @@ pub(super) async fn discover_postgres_schemas(
                     i as i64,
                     c.name.clone(),
                     normalize_sea_postgres_type(&c.col_type),
-                    ColumnConstraint::from_pk_and_notnull(is_pk, c.not_null.is_some()),
+                    ColumnConstraint::from_pk_and_notnull(ordinal.is_some(), c.not_null.is_some()),
                 )
+                .with_primary_key_ordinal(ordinal)
                 .with_generation(generation)
             })
             .collect();
         let mut fks: Vec<ForeignKeyEdge> = tdef
             .reference_constraints
             .iter()
-            .flat_map(|fk| {
+            .enumerate()
+            .flat_map(|(constraint, fk)| {
                 let rule = map_pg_fk_rule(fk.on_delete.as_ref());
                 let (ct, pt) = (tdef.info.name.clone(), fk.table.clone());
                 fk.columns
                     .iter()
                     .zip(fk.foreign_columns.iter())
-                    .map(move |(cc, pc)| ForeignKeyEdge {
+                    .enumerate()
+                    .map(move |(column_order, (cc, pc))| ForeignKeyEdge {
+                        constraint_id: Some(constraint.to_string()),
+                        column_order,
                         child_table: ct.clone(),
                         child_fk_column: cc.clone(),
                         parent_table: pt.clone(),
@@ -324,15 +329,15 @@ pub(super) async fn discover_mysql_schemas(
         .await?;
     let mut out = Vec::with_capacity(discovered.tables.len());
     for tdef in discovered.tables {
-        let mut pk_cols: BTreeSet<String> = tdef
+        let mut pk_cols: Vec<String> = tdef
             .indexes
             .iter()
             .filter(|idx| idx.name.eq_ignore_ascii_case("PRIMARY"))
             .flat_map(|idx| idx.parts.iter().map(|p| p.column.to_lowercase()))
             .collect();
         for c in &tdef.columns {
-            if c.key == MySqlColumnKey::Primary {
-                pk_cols.insert(c.name.to_lowercase());
+            if c.key == MySqlColumnKey::Primary && !pk_cols.contains(&c.name.to_lowercase()) {
+                pk_cols.push(c.name.to_lowercase());
             }
         }
         let mut uniques: Vec<Vec<String>> = tdef
@@ -350,7 +355,8 @@ pub(super) async fn discover_mysql_schemas(
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let is_pk = pk_cols.contains(&c.name.to_lowercase());
+                let name = c.name.to_lowercase();
+                let ordinal = pk_cols.iter().position(|col| col == &name).map(|idx| idx + 1);
                 let raw_extra = mysql_col_extras
                     .get(&(tdef.info.name.clone(), c.name.to_ascii_lowercase()))
                     .map(String::as_str);
@@ -366,21 +372,26 @@ pub(super) async fn discover_mysql_schemas(
                     i as i64,
                     c.name.clone(),
                     normalize_sea_mysql_type(&c.col_type),
-                    ColumnConstraint::from_pk_and_notnull(is_pk, !c.null),
+                    ColumnConstraint::from_pk_and_notnull(ordinal.is_some(), !c.null),
                 )
+                .with_primary_key_ordinal(ordinal)
                 .with_generation(generation)
             })
             .collect();
         let mut fks: Vec<ForeignKeyEdge> = tdef
             .foreign_keys
             .iter()
-            .flat_map(|fk| {
+            .enumerate()
+            .flat_map(|(constraint, fk)| {
                 let rule = map_mysql_fk_rule(&fk.on_delete);
                 let (ct, pt) = (tdef.info.name.clone(), fk.referenced_table.clone());
                 fk.columns
                     .iter()
                     .zip(fk.referenced_columns.iter())
-                    .map(move |(cc, pc)| ForeignKeyEdge {
+                    .enumerate()
+                    .map(move |(column_order, (cc, pc))| ForeignKeyEdge {
+                        constraint_id: Some(constraint.to_string()),
+                        column_order,
                         child_table: ct.clone(),
                         child_fk_column: cc.clone(),
                         parent_table: pt.clone(),

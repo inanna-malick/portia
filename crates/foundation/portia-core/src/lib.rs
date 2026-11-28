@@ -47,6 +47,7 @@ pub use coords::{
 pub use domain::{
     EpistemicRuleTag, FirstRowAbortReason, PriorReadState, ReadCompleteness, ReadTruncationReason, ResultRowPresence, SessionInterruptReply, SessionPolicyError, SessionResumeAction, SessionWritePolicy, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
 };
+pub use portia_sql_types::{ResultPayload, ResultRowObject, ResultRowSource, ResultWireCommit};
 pub use exo::{
     decode_strict_json_object, validate_framed_wire, AnchorExecVerdict, CaptureSpecItem,
     CaptureSpecManifest, CartridgeRequestSpec, Collar4SpliceWireSpec, D1AnchorKind,
@@ -71,10 +72,10 @@ pub use exo::{
     TOK_MODEL_END_SAMPLING,
 };
 pub use machine::{
-    escape_json_angle_brackets_for_wire, AskWidgetKind, BoxedEnvError, CoalgebraDomainEnv,
-    EpisodeObservation, GenerateSpanDemand, GenerateSpanReply, IndexedContinuation,
-    ObservationWireChunk, ReplayFromSnapshotDemand, ReplayFromSnapshotReply, SpliceKvSlotDemand,
-    SpliceKvSlotReply, TurnCoalgebraStep, TurnStepDisposition,
+    decode_tool_response_text, escape_json_angle_brackets_for_wire, sanitize_tool_response_text_for_wire, AskWidgetKind,
+    BoxedEnvError, CoalgebraDomainEnv, EpisodeObservation, GenerateSpanDemand, GenerateSpanReply,
+    IndexedContinuation, ObservationWireChunk, ReplayFromSnapshotDemand, ReplayFromSnapshotReply,
+    SpliceKvSlotDemand, SpliceKvSlotReply, TurnCoalgebraStep, TurnStepDisposition,
 };
 pub use mount_policy::{
     CartridgeBank, ExoRoleStance, MountPolicy, NonBaseCartridgeBank, PenOwner, PrefillSegmentKind,

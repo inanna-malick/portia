@@ -1,0 +1,552 @@
+//! Pure-Rust `llguidance` + `toktrie` (synthetic BPE + cached `Qwen3.5` HF `tokenizer.json`)
+//! verification of programmatic per-table `UPDATE`/`INSERT` arity & type specialization and
+//! homonym-safe cross-table `SELECT`/`WHERE` column partitioning ().
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use lark_bpe_proptest::{
+    strategies::{arb_adversarial_bpe_merges, arb_token_partition_for_bytes},
+    GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, TokenizerHarness,
+};
+use portia_core::{GrammarCartridgeSpec, Mode};
+use crate::schema::{ColumnConstraint, ColumnSchema, TableSchema};
+use proptest::prelude::*;
+
+use crate::backend::SqlDialectKind;
+use crate::grammar_trie::{
+    compile_portable_lark_grammar_for_schemas,
+    compile_portable_lark_grammar_for_schemas_for_dialect,
+};
+
+fn col_pk(name: &str, sql_type: &str) -> ColumnSchema {
+    ColumnSchema::new(name, sql_type, ColumnConstraint::PrimaryKey)
+}
+
+fn col_nn(name: &str, sql_type: &str) -> ColumnSchema {
+    ColumnSchema::new(name, sql_type, ColumnConstraint::NotNull)
+}
+
+fn synthetic_sql_tokenizer() -> TokenizerHarness {
+    let merges = [
+        b"SELECT ".to_vec(),
+        b"UPDATE ".to_vec(),
+        b"INSERT INTO ".to_vec(),
+        b" VALUES (".to_vec(),
+        b" WHERE ".to_vec(),
+        b" SET ".to_vec(),
+        b"record_id".to_vec(),
+        b"entity_slug".to_vec(),
+        b"balance_credits".to_vec(),
+        b"'levain-rye-01a'".to_vec(),
+        b" = '".to_vec(),
+        b", '".to_vec(),
+    ];
+    TokenizerHarness::synthetic_byte_bpe(&merges, b"<|im_end|>")
+        .expect("build synthetic SQL BPE tokenizer")
+}
+
+fn discover_qwen35_tokenizer_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let hub = PathBuf::from(home).join(".cache/huggingface/hub");
+    for model_dir in [
+        "models--Qwen--Qwen3.5-0.8B-Base",
+        "models--Qwen--Qwen3.5-0.8B",
+    ] {
+        let Ok(entries) = std::fs::read_dir(hub.join(model_dir).join("snapshots")) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|d| d.path().join("tokenizer.json")))
+            .filter(|p| p.is_file())
+            .collect();
+        paths.sort();
+        if let Some(found) = paths.into_iter().next() {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn cached_qwen35_tokenizer() -> Option<TokenizerHarness> {
+    static QWEN_TOK: OnceLock<Option<TokenizerHarness>> = OnceLock::new();
+    QWEN_TOK
+        .get_or_init(|| {
+            let path = discover_qwen35_tokenizer_path()?;
+            Some(
+                TokenizerHarness::from_hf_tokenizer_json(&path)
+                    .expect("load cached Qwen3.5 tokenizer.json into TokTrie"),
+            )
+        })
+        .clone()
+}
+
+fn extract_lark(spec: GrammarCartridgeSpec) -> String {
+    let GrammarCartridgeSpec::LarkGrammar(lark) = spec else {
+        panic!("expected LarkGrammar, got {spec:?}");
+    };
+    lark
+}
+
+fn build_sql_verifier(spec: GrammarCartridgeSpec) -> GrammarVerifier {
+    GrammarVerifier::new(
+        synthetic_sql_tokenizer(),
+        GrammarUnderTest::Lark(extract_lark(spec)),
+    )
+    .expect("compile specialized SQL Lark in llguidance")
+}
+
+fn verify_suite_on_synthetic_and_qwen35(suite: &GrammarAuditSuite) {
+    GrammarVerifier::new(synthetic_sql_tokenizer(), suite.grammar.clone())
+        .expect("compile Lark under synthetic BPE")
+        .verify_batch_suite(suite)
+        .expect("suite must pass under synthetic BPE");
+
+    if let Some(qwen_tok) = cached_qwen35_tokenizer() {
+        let mut qwen_suite = suite.clone();
+        qwen_suite.max_step_micros_budget = 500_000;
+        GrammarVerifier::new(qwen_tok, suite.grammar.clone())
+            .expect("compile Lark under Qwen3.5 TokTrie")
+            .verify_batch_suite(&qwen_suite)
+            .expect("suite must pass under real Qwen3.5 248k TokTrie");
+    }
+}
+
+fn fermentation_schema() -> Vec<TableSchema> {
+    vec![TableSchema::new(
+        "t",
+        vec![
+            col_pk("record_id", "INTEGER"),
+            col_nn("entity_slug", "TEXT"),
+            col_nn("balance_credits", "INTEGER"),
+            col_nn("acidity_ph", "REAL"),
+            col_nn("tier_code", "TEXT"),
+        ],
+    )]
+}
+
+#[test]
+fn typed_numeric_columns_reject_string_literal_and_like_while_preserving_valid_sql() {
+    let schemas = fermentation_schema();
+    for dialect in SqlDialectKind::ALL {
+        let read_lark = extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
+            &schemas,
+            Mode::Read,
+            dialect,
+        ));
+        let read_suite = GrammarAuditSuite {
+            name: format!("typed_numeric_read_{dialect:?}"),
+            grammar: GrammarUnderTest::Lark(read_lark),
+            must_accept: vec![
+                "SELECT * FROM t WHERE entity_slug = 'levain-rye-01a';".into(),
+                "SELECT * FROM t WHERE record_id = 42;".into(),
+                "SELECT * FROM t WHERE t.record_id = 42;".into(),
+                "SELECT * FROM t WHERE record_id = balance_credits;".into(),
+                "SELECT * FROM t WHERE record_id + 10 > 50;".into(),
+                "SELECT * FROM t WHERE tier_code = 1;".into(),
+                "SELECT * FROM t WHERE record_id IS NOT NULL;".into(),
+                "SELECT * FROM t WHERE record_id IN (1, 2, 3);".into(),
+                "SELECT * FROM t WHERE record_id BETWEEN 10 AND 20;".into(),
+                "SELECT * FROM t WHERE entity_slug LIKE 'levain%';".into(),
+                "SELECT COUNT(*), SUM(balance_credits) FROM t;".into(),
+                "SELECT * FROM t WHERE record_id = (SELECT MAX(record_id) FROM t);".into(),
+            ],
+            must_reject: vec![
+                "SELECT * FROM t WHERE record_id = 'levain-rye-01a';".into(),
+                "SELECT * FROM t WHERE t.record_id = 'levain-rye-01a';".into(),
+                "SELECT * FROM t WHERE 'levain-rye-01a' = record_id;".into(),
+                "SELECT * FROM t WHERE record_id != 'x';".into(),
+                "SELECT * FROM t WHERE acidity_ph = '4.2';".into(),
+                "SELECT * FROM t WHERE record_id IN ('a', 'b');".into(),
+                "SELECT * FROM t WHERE record_id BETWEEN '10' AND '20';".into(),
+                "SELECT * FROM t WHERE record_id LIKE '10%';".into(),
+                "SELECT * FROM t WHERE t.record_id NOT LIKE '%a%';".into(),
+                "SELECT record_id = 'levain-rye-01a' FROM t;".into(),
+            ],
+            max_step_micros_budget: 100_000,
+        };
+        GrammarVerifier::new(synthetic_sql_tokenizer(), read_suite.grammar.clone())
+            .unwrap()
+            .verify_batch_suite(&read_suite)
+            .unwrap();
+
+        let write_lark = extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
+            &schemas,
+            Mode::Write,
+            dialect,
+        ));
+        let write_suite = GrammarAuditSuite {
+            name: format!("typed_numeric_write_{dialect:?}"),
+            grammar: GrammarUnderTest::Lark(write_lark),
+            must_accept: vec![
+                "UPDATE t SET balance_credits = 1750 WHERE entity_slug = 'levain-rye-01a';".into(),
+                "UPDATE t SET balance_credits = balance_credits + 50 WHERE record_id = 42;".into(),
+                "UPDATE t SET entity_slug = 'levain-rye-02b' WHERE record_id = 42;".into(),
+                "DELETE FROM t WHERE entity_slug = 'levain-rye-01a';".into(),
+            ],
+            must_reject: vec![
+                "UPDATE t SET record_id = 'abc';".into(),
+                "UPDATE t SET balance_credits = '1750' WHERE entity_slug = 'levain-rye-01a';"
+                    .into(),
+                "UPDATE t SET balance_credits = 1750 WHERE record_id = 'levain-rye-01a';".into(),
+                "DELETE FROM t WHERE record_id = 'levain-rye-01a';".into(),
+            ],
+            max_step_micros_budget: 100_000,
+        };
+        GrammarVerifier::new(synthetic_sql_tokenizer(), write_suite.grammar.clone())
+            .unwrap()
+            .verify_batch_suite(&write_suite)
+            .unwrap();
+    }
+}
+
+#[test]
+fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen35_toktrie() {
+    if discover_qwen35_tokenizer_path().is_some() {
+        assert!(cached_qwen35_tokenizer().is_some());
+    }
+    for dialect in SqlDialectKind::ALL {
+        let c1_gen = if dialect == SqlDialectKind::Sqlite {
+            crate::schema::ColumnGenerationPolicy::GeneratedByDefaultIdentity
+        } else {
+            crate::schema::ColumnGenerationPolicy::None
+        };
+        let schemas = vec![
+            TableSchema::new(
+                "t",
+                vec![
+                    col_pk("c1", "INTEGER").with_generation(c1_gen),
+                    col_nn("c2", "TEXT"),
+                    col_nn("c3", "INTEGER"),
+                ],
+            ),
+            TableSchema::new(
+                "t2",
+                vec![col_pk("col_only_in_t2", "INTEGER"), col_nn("label", "TEXT")],
+            ),
+        ];
+        let write_lark = extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
+            &schemas,
+            Mode::Write,
+            dialect,
+        ));
+        let mut must_accept: Vec<String> = vec![
+            "INSERT INTO t (c1, c2) VALUES (1, 'ok');".into(),
+            "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2, 'fine');".into(),
+            "INSERT INTO t (c1, c2, c3) VALUES (ROUND(1.5, 0), COALESCE('a', 'b'), 3);".into(),
+            "INSERT INTO t VALUES (1, 'ok', 3);".into(),
+            "INSERT INTO t VALUES (1, 'ok', 3), (4, 'next', NULL);".into(),
+            "INSERT INTO t2 VALUES (10, 'alpha');".into(),
+            "UPDATE t2 SET col_only_in_t2 = 9, label = 'beta' WHERE col_only_in_t2 = 10;".into(),
+        ];
+        let mut must_reject: Vec<String> = vec![
+            "INSERT INTO t SELECT c1, c2, c3 FROM t;".into(),
+            "INSERT INTO t (c1) SELECT col_only_in_t2 FROM t2;".into(),
+            "INSERT INTO t (c1, c2) VALUES (1);".into(),
+            "INSERT INTO t (c1, c2) VALUES (1, 'ok', 3);".into(),
+            "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2);".into(),
+            "INSERT INTO t (c1, c2) VALUES (COALESCE(1, 2));".into(),
+            "INSERT INTO t (c1, c2, c3, c1) VALUES (1, 'ok', 3, 4);".into(),
+            "INSERT INTO t VALUES (1, 'ok');".into(),
+            "INSERT INTO t VALUES (1, 'ok', 3, 4);".into(),
+            "INSERT INTO t VALUES ('bad_int', 'ok', 3);".into(),
+            "INSERT INTO t VALUES (1, 'ok', 'bad_int');".into(),
+            "INSERT INTO t (col_only_in_t2) VALUES (1);".into(),
+            "INSERT INTO t (c1, c2, c3) VALUES (1, \"c2\", 3);".into(),
+            "INSERT INTO t (c1, c2, c3) VALUES (1, c2, 3);".into(),
+            "UPDATE t SET col_only_in_t2 = 1;".into(),
+            "UPDATE t2 SET c1 = 1;".into(),
+        ];
+        if dialect == SqlDialectKind::Sqlite {
+            must_accept.push("INSERT INTO t (c2) VALUES ('solo');".into());
+        } else {
+            must_reject.push("INSERT INTO t (c2) VALUES ('solo');".into());
+        }
+        let suite = GrammarAuditSuite {
+            name: format!("per_table_insert_and_update_{dialect:?}"),
+            grammar: GrammarUnderTest::Lark(write_lark),
+            must_accept,
+            must_reject,
+            max_step_micros_budget: 150_000,
+        };
+        if dialect == SqlDialectKind::Sqlite {
+            verify_suite_on_synthetic_and_qwen35(&suite);
+        } else {
+            GrammarVerifier::new(synthetic_sql_tokenizer(), suite.grammar.clone())
+                .unwrap()
+                .verify_batch_suite(&suite)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn cross_table_homonym_preserves_strict_numeric_select_and_per_table_update_typing() {
+    let homonym_schemas = vec![
+        TableSchema::new("t1", vec![col_pk("id", "INTEGER"), col_nn("v", "INTEGER")]),
+        TableSchema::new(
+            "t2",
+            vec![
+                col_pk("id", "INTEGER"),
+                col_nn("v", "TEXT"),
+                col_nn("col_only_in_t2", "INTEGER"),
+            ],
+        ),
+    ];
+
+    let read_suite = GrammarAuditSuite {
+        name: "homonym_read_sqlite".into(),
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+            &homonym_schemas,
+            Mode::Read,
+        ))),
+        must_accept: vec![
+            "SELECT * FROM t1 WHERE id = 42 AND v = 7;".into(),
+            "SELECT * FROM t2 WHERE id = 42 AND v = 'slug';".into(),
+            "SELECT * FROM t2 WHERE v LIKE 'sl%';".into(),
+        ],
+        must_reject: vec![
+            "SELECT * FROM t1 WHERE id = 'slug';".into(),
+            "SELECT * FROM t2 WHERE id = 'slug';".into(),
+            "SELECT * FROM t1 WHERE 'slug' = id;".into(),
+            "SELECT * FROM t1 WHERE id LIKE '1%';".into(),
+        ],
+        max_step_micros_budget: 150_000,
+    };
+    verify_suite_on_synthetic_and_qwen35(&read_suite);
+
+    let write_suite = GrammarAuditSuite {
+        name: "homonym_write_sqlite".into(),
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+            &homonym_schemas,
+            Mode::Write,
+        ))),
+        must_accept: vec![
+            "UPDATE t1 SET v = 99 WHERE id = 1;".into(),
+            "UPDATE t2 SET v = 'slug' WHERE id = 1;".into(),
+            "INSERT INTO t1 VALUES (1, 42);".into(),
+            "INSERT INTO t2 VALUES (1, 'slug', 5);".into(),
+        ],
+        must_reject: vec![
+            "UPDATE t1 SET v = 'slug';".into(),
+            "UPDATE t2 SET id = 'slug';".into(),
+            "UPDATE t1 SET col_only_in_t2 = 1;".into(),
+            "UPDATE t1 SET v = 1 WHERE id = 'slug';".into(),
+            "INSERT INTO t1 VALUES (1, 'slug');".into(),
+            "INSERT INTO t2 VALUES ('bad_id', 'slug', 5);".into(),
+        ],
+        max_step_micros_budget: 150_000,
+    };
+    verify_suite_on_synthetic_and_qwen35(&write_suite);
+
+    let wide_cols: Vec<ColumnSchema> = (0..10)
+        .map(|k| col_nn(&format!("c{k}"), "INTEGER"))
+        .collect();
+    let wide = build_sql_verifier(compile_portable_lark_grammar_for_schemas(
+        &[TableSchema::new("wide", wide_cols)],
+        Mode::Write,
+    ));
+    assert!(wide
+        .verify_string_greedy(
+            "INSERT INTO wide (c0,c1,c2,c3,c4,c5,c6,c7,c8) VALUES (1,2,3,4,5,6,7,8,9);"
+        )
+        .unwrap()
+        .is_accepted());
+    assert!(!wide
+        .verify_string_greedy(
+            "INSERT INTO wide (c0,c1,c2,c3,c4,c5,c6,c7,c8) VALUES (1,2,3,4,5,6,7,8);"
+        )
+        .unwrap()
+        .is_accepted());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn prop_per_table_dml_invariant_across_straddled_bpe_partitions(
+        merges in arb_adversarial_bpe_merges(
+            vec![b") VALUES (".to_vec(), b" = '".to_vec(), b", 'ok');".to_vec()],
+            10,
+        )
+    ) {
+        let schemas = vec![
+            TableSchema::new("t1", vec![col_pk("id", "INTEGER"), col_nn("v", "INTEGER")]),
+            TableSchema::new("t2", vec![col_pk("id", "INTEGER"), col_nn("v", "TEXT")]),
+        ];
+        let lark = extract_lark(compile_portable_lark_grammar_for_schemas(&schemas, Mode::Write));
+        let valid_sql = "INSERT INTO t2 (id, v) VALUES (7, 'ok');";
+        let harness = TokenizerHarness::synthetic_byte_bpe(&merges, b"<eos>").unwrap();
+        let part_strat = arb_token_partition_for_bytes(harness.clone(), valid_sql.as_bytes().to_vec());
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        let partition = part_strat.new_tree(&mut runner).unwrap().current();
+        let verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark)).unwrap();
+        prop_assert!(verifier.verify_string_under_partition(valid_sql, &partition).unwrap().is_accepted());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+    #[test]
+    fn result_json_accepts_qwen_partitions(
+        rows in proptest::collection::vec((-1000i32..1000, proptest::option::of(any::<bool>())), 0..4),
+        seed in any::<u64>(),
+    ) {
+        let body = serde_json::json!({
+            "rows": rows.into_iter().map(|(n,b)|serde_json::json!({"rate": f64::from(n)/10.0, "live":b})).collect::<Vec<_>>(),
+            "summary": "Résumé \"ok\". 检查完毕。"
+        });
+        let text = format!("{body}\n</result>");
+        let harness = cached_qwen35_tokenizer().unwrap_or_else(synthetic_sql_tokenizer);
+        let mut runner = proptest::test_runner::TestRunner::new_with_rng(
+            ProptestConfig::default(), proptest::test_runner::TestRng::from_seed(
+                proptest::test_runner::RngAlgorithm::ChaCha, &seed.to_le_bytes().repeat(4)));
+        let parts = arb_token_partition_for_bytes(harness.clone(), text.as_bytes().to_vec())
+            .new_tree(&mut runner).unwrap().current();
+        let grammar = extract_lark(portia_core::GrammarCartridgeSpec::result_payload());
+        let verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(grammar)).unwrap();
+        let verdict = verifier.verify_string_under_partition(&text, &parts).unwrap();
+        prop_assert!(verdict.is_accepted(), "{verdict:?}");
+        if !cfg!(debug_assertions) {
+            if let lark_bpe_proptest::TraceVerdict::Accepted {max_step_micros, ..} = verdict {
+                prop_assert!(max_step_micros < 2_000, "mask step took {max_step_micros}µs");
+            }
+        }
+    }
+}
+
+#[test]
+fn result_close_suffix_and_unverified_write_row_limit_are_enforced() {
+    let empty = r#"{"rows":[],"summary":"Saved."}"#;
+    let stale = r#"{"rows":[{"value":42}],"summary":"Saved."}"#;
+    for limit in [None, Some(0)] {
+        let grammar = portia_core::GrammarCartridgeSpec::result_payload_with_row_limit(limit);
+        let verifier = GrammarVerifier::new(
+            synthetic_sql_tokenizer(),
+            GrammarUnderTest::Lark(extract_lark(grammar)),
+        )
+        .unwrap();
+        let accepts = |body: &str, suffix: &str| {
+            verifier
+                .verify_string_greedy(&format!("{body}{suffix}"))
+                .unwrap()
+                .is_accepted()
+        };
+        assert!(accepts(empty, "\n</result>"));
+        assert_eq!(accepts(stale, "\n</result>"), limit.is_none());
+        for malformed in [
+            "",
+            "</result>",
+            " \n</result>",
+            "\n\n</result>",
+            "\n</sql>",
+            "\nextra\n</result>",
+            "}\n</result>",
+        ] {
+            assert!(!accepts(empty, malformed), "accepted suffix {malformed:?}");
+        }
+        assert!(
+            !verifier
+                .verify_string_greedy("{\"rows\": [], \"summary\": \"Saved.\"}\n</result>")
+                .unwrap()
+                .is_accepted(),
+            "spaced outer envelope must be rejected"
+        );
+        assert!(
+            !verifier
+                .verify_string_greedy("{\"rows\":[{}],\"summary\":\"Saved.\"}\n</result>")
+                .unwrap()
+                .is_accepted(),
+            "empty row object without columns must be rejected"
+        );
+    }
+}
+
+#[test]
+fn result_span_grammar_preserves_qwen35_bpe_fork_tokens_64331_and_8631_at_pos2() {
+    let grammar = extract_lark(portia_core::GrammarCartridgeSpec::result_payload());
+    let non_empty = "{\"rows\":[{\"id\":1}],\"summary\":\"1 row.\"}\n</result>";
+    let empty = "{\"rows\":[],\"summary\":\"Change committed and verified.\"}\n</result>";
+
+    // Always verify under synthetic BPE, and additionally assert exact Qwen3.5 token IDs when cached.
+    let synth_verifier = GrammarVerifier::new(
+        synthetic_sql_tokenizer(),
+        GrammarUnderTest::Lark(grammar.clone()),
+    )
+    .unwrap();
+    assert!(synth_verifier
+        .verify_string_greedy(non_empty)
+        .unwrap()
+        .is_accepted());
+    assert!(synth_verifier
+        .verify_string_greedy(empty)
+        .unwrap()
+        .is_accepted());
+
+    if let Some(qwen_tok) = cached_qwen35_tokenizer() {
+        let non_empty_ids = qwen_tok.tokenize_str(non_empty);
+        let empty_ids = qwen_tok.tokenize_str(empty);
+        // Pos 0..=2 on Qwen3.5 (vocab = 248,320):
+        //   non-empty: [4754 '{"', 1748 'rows', 64331 '":[{"', ...]
+        //   empty:     [4754 '{"', 1748 'rows', 8631 '":[', 27573 '],"', ...]
+        assert_eq!(&non_empty_ids[..3], &[4754, 1748, 64331]);
+        assert_eq!(&empty_ids[..4], &[4754, 1748, 8631, 27573]);
+
+        let qwen_verifier =
+            GrammarVerifier::new(qwen_tok.clone(), GrammarUnderTest::Lark(grammar)).unwrap();
+        for ids in [&non_empty_ids, &empty_ids] {
+            assert!(
+                qwen_verifier
+                    .verify_token_sequence_canonical(ids)
+                    .unwrap()
+                    .is_accepted(),
+                "canonical Qwen3.5 trace must be accepted across row_obj boundary: {ids:?}"
+            );
+            assert!(
+                qwen_verifier
+                    .verify_token_sequence(ids)
+                    .unwrap()
+                    .is_accepted(),
+                "unforced Qwen3.5 trace must be accepted across row_obj boundary: {ids:?}"
+            );
+        }
+
+        let spin_ids = qwen_tok.tokenize_str(
+            "{\"rows\":[{\"attempt_limit\":1000000000000000000000}],\"summary\":\"Spin.\"}\n</result>",
+        );
+        assert!(!qwen_verifier
+            .verify_token_sequence_canonical(&spin_ids)
+            .unwrap()
+            .is_accepted());
+
+        let min1_lark = extract_lark(portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(
+            1, None,
+        ));
+        let min1_v =
+            GrammarVerifier::new(qwen_tok.clone(), GrammarUnderTest::Lark(min1_lark)).unwrap();
+        assert!(min1_v
+            .verify_token_sequence_canonical(&non_empty_ids)
+            .unwrap()
+            .is_accepted());
+        assert!(!min1_v
+            .verify_token_sequence_canonical(&empty_ids)
+            .unwrap()
+            .is_accepted());
+
+        let max0_lark = extract_lark(portia_core::GrammarCartridgeSpec::result_payload_with_row_bounds(
+            0,
+            Some(0),
+        ));
+        let max0_v = GrammarVerifier::new(qwen_tok, GrammarUnderTest::Lark(max0_lark)).unwrap();
+        assert!(max0_v
+            .verify_token_sequence_canonical(&empty_ids)
+            .unwrap()
+            .is_accepted());
+        assert!(!max0_v
+            .verify_token_sequence_canonical(&non_empty_ids)
+            .unwrap()
+            .is_accepted());
+    }
+}
+
+mod select_scoping;

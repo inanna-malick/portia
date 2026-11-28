@@ -4,7 +4,7 @@ use crate::procedural_sql::oracle::{
     query_wire_relation, BranchTaskKind, ProceduralSqlWorld,
 };
 use crate::procedural_sql::ReadSelectShape;
-use portia_sql::{ResultPayload, SqlScalar, TypedRelation};
+use portia_sql::{ResultPayload, ResultRowSource, SqlScalar, TypedRelation};
 use portia_sql::SqlxMultiDbBackend;
 use std::collections::BTreeSet;
 
@@ -155,10 +155,14 @@ pub(super) fn answer_match(
     sql: &str,
     ordered: bool,
     payload: &ResultPayload,
+    row_source: ResultRowSource,
     reads: &[ReadEvidence<'_>],
 ) -> Check {
     let mut actual = TypedRelation::try_from(payload.rows.as_slice())?;
-    let mut expected = query_wire_relation(db, sql)?;
+    let mut expected = match row_source {
+        ResultRowSource::LastReadCursor => super::archive::visible_page(db, sql)?.relation,
+        ResultRowSource::ExplicitRows | ResultRowSource::ReturnEmpty => query_wire_relation(db, sql)?,
+    };
     if actual.rows.is_empty() || expected.rows.is_empty() {
         return OracleCheck::require(
             actual.rows.is_empty() && expected.rows.is_empty(),
@@ -240,6 +244,7 @@ pub(super) fn answer_match(
                     let selected = query_wire_relation(db, &expanded)?
                         .rows
                         .into_iter()
+                        .take(expected.rows.len())
                         .map(|r| r[reference_width..].to_vec())
                         .collect::<BTreeSet<_>>();
                     selected_keys.push((table, pk, selected));
@@ -282,6 +287,7 @@ pub(super) fn answer_match(
             expand_addressable_columns(db, sql, &tables, &addressable, &actual.columns)
                 .ok_or(F::ResultMismatch)?;
         let mut reference = query_wire_relation(db, &expanded)?;
+        reference.rows.truncate(expected.rows.len());
         let mut selection = matched.column_indices[..reference_width].to_vec();
         selection.extend(&addressable_indices);
         if ordered {
@@ -406,6 +412,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cursor_answers_match_the_full_visible_page_not_the_repeat_preview() {
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        for (width, expected_len) in [(1, Some(50)), (500, None)] {
+            let query = format!("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<70) SELECT n, printf('%0{width}d',n) AS label FROM seq ORDER BY n");
+            let page = super::super::archive::visible_page(&db, &query).unwrap();
+            assert!(page.rows_truncated);
+            let count = page.relation.rows.len();
+            assert!(count > 16 && count <= 50);
+            if let Some(limit) = expected_len { assert_eq!(count, limit); } else { assert!(count < 50); }
+            let rows = page.relation.rows.iter().map(|row| {
+                portia_sql::ResultRowObject::try_from(page.relation.columns.iter().cloned().zip(row.iter().cloned()).collect::<Vec<_>>()).unwrap()
+            }).collect();
+            let mut answer = ResultPayload { rows, summary: "Observed rows.".into() };
+            assert!(answer_match(&db, &query, false, &answer, ResultRowSource::LastReadCursor, &[]).is_ok());
+            assert!(matches!(answer_match(&db, &query, false, &answer, ResultRowSource::ExplicitRows, &[]), Err(F::ResultMismatch)));
+            answer.rows.truncate(16);
+            assert!(matches!(answer_match(&db, &query, false, &answer, ResultRowSource::LastReadCursor, &[]), Err(F::ResultMismatch)));
+        }
+    }
+
+    #[test]
     fn extra_fields_use_the_selected_record_and_observed_computations() {
         let db = SqlxMultiDbBackend::open_in_memory().unwrap();
         db.execute_raw_setup(
@@ -422,7 +449,7 @@ mod tests {
             let payload =
                 serde_json::from_value(serde_json::json!({"rows":[row],"summary":"Done."}))
                     .unwrap();
-            answer_match(&db, reference, false, &payload, &observed)
+            answer_match(&db, reference, false, &payload, ResultRowSource::ExplicitRows, &observed)
         };
         assert!(grade(serde_json::json!({"title":"same","score":4})).is_ok());
         assert!(
@@ -457,7 +484,7 @@ mod tests {
             "summary": "Done."
         }))
         .unwrap();
-        assert!(OracleCheck::verdict(answer_match(&db, reference, true, &good, &[])).is_perfect());
+        assert!(OracleCheck::verdict(answer_match(&db, reference, true, &good, ResultRowSource::ExplicitRows, &[])).is_perfect());
     }
 
     #[test]
@@ -472,7 +499,7 @@ mod tests {
             let payload =
                 serde_json::from_value(serde_json::json!({"rows":rows,"summary":"Done."})).unwrap();
             assert_eq!(
-                answer_match(&db, "SELECT name FROM t ORDER BY name", true, &payload, &[]).is_ok(),
+                answer_match(&db, "SELECT name FROM t ORDER BY name", true, &payload, ResultRowSource::ExplicitRows, &[]).is_ok(),
                 valid
             );
         }
@@ -496,18 +523,18 @@ mod tests {
         let good = payload(
             serde_json::json!([{"title":"second","a":"b","b":2},{"title":"first","a":"a","b":1},{"title":"last","a":"c","b":3}]),
         );
-        assert!(OracleCheck::verdict(answer_match(&db, reference, true, &good, &[])).is_perfect());
+        assert!(OracleCheck::verdict(answer_match(&db, reference, true, &good, ResultRowSource::ExplicitRows, &[])).is_perfect());
         let mut wrong = good.clone();
         wrong.rows.swap(0, 2);
         assert!(matches!(
-            answer_match(&db, reference, true, &wrong, &[]),
+            answer_match(&db, reference, true, &wrong, ResultRowSource::ExplicitRows, &[]),
             Err(F::ResultMismatch)
         ));
         let mixed = payload(
             serde_json::json!([{"title":"second","a":"b","b":1},{"title":"first","a":"a","b":1},{"title":"last","a":"c","b":3}]),
         );
         assert!(matches!(
-            answer_match(&db, reference, true, &mixed, &[]),
+            answer_match(&db, reference, true, &mixed, ResultRowSource::ExplicitRows, &[]),
             Err(F::ResultMismatch)
         ));
     }

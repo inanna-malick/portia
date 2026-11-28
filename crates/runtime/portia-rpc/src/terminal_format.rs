@@ -329,7 +329,7 @@ pub fn format_human_readable_session_events(events: &[SessionEvent<DriverObserva
             }
             Mode::Result => {
                 lines.push("╰─ [OODA: RESULT -> result] Assistant:".to_string());
-                if let portia_core::relay::TypedTurnAction::SubmitResult { payload } = &ev.action {
+                if let portia_core::relay::TypedTurnAction::SubmitResult { payload, .. } = &ev.action {
                     lines.extend(
                         format_result_lines(payload)
                             .into_iter()

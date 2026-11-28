@@ -197,53 +197,79 @@ fn synth_probe_plan(rule: EpistemicRuleTag, sql: &str) -> Option<String> {
         NormalizedProbeCommand::ShowTables => {
             Some("List the available tables in the database.".to_string())
         }
-        NormalizedProbeCommand::DescribeTable(tbl) => {
-            let clean_tbl = clean_ident(&tbl);
-            if clean_tbl.is_empty() {
+        NormalizedProbeCommand::DescribeTables(tbls) => {
+            let cleaned: Vec<String> = tbls
+                .iter()
+                .map(|t| clean_ident(t))
+                .filter(|t| !t.is_empty())
+                .collect();
+            if cleaned.is_empty() {
                 return None;
             }
-            if matches!(
-                rule,
-                EpistemicRuleTag::R2bProbeOnJoinFollowup
-                    | EpistemicRuleTag::R2cProbeSecondTableColdJoin
-            ) {
-                Some(format!("Inspect the schema of {clean_tbl} for the join."))
-            } else {
-                let direct = format!("Inspect the schema of {clean_tbl}.");
-                if plan_ended_complete_sentence(&direct) {
-                    Some(direct)
+            if let [clean_tbl] = cleaned.as_slice() {
+                if matches!(
+                    rule,
+                    EpistemicRuleTag::R2bProbeOnJoinFollowup
+                        | EpistemicRuleTag::R2cProbeSecondTableColdJoin
+                ) {
+                    Some(format!("Inspect the schema of {clean_tbl} for the join."))
                 } else {
-                    Some(format!("Inspect the schema of {clean_tbl} table."))
+                    let direct = format!("Inspect the schema of {clean_tbl}.");
+                    if plan_ended_complete_sentence(&direct) {
+                        Some(direct)
+                    } else {
+                        Some(format!("Inspect the schema of {clean_tbl} table."))
+                    }
                 }
+            } else {
+                let list = format_bounded_list(&cleaned, MAX_LISTED_IDENTIFIERS);
+                Some(format!("Inspect the schemas of {list}."))
             }
         }
     }
 }
 
 fn synth_result_plan(rule: EpistemicRuleTag, payload: &str) -> Option<String> {
-    let parsed = ResultPayload::parse_wire(payload).ok()?;
-    if rule == EpistemicRuleTag::R10ResultAfterVerify && parsed.rows.is_empty() {
-        return Some("Confirm that the committed database change has been verified.".to_string());
-    }
-    if parsed.rows.is_empty() {
-        return Some("Return zero matching rows in the query result to the user.".to_string());
-    }
-    let count = parsed.rows.len();
-    let cols: Vec<String> = parsed.rows[0]
-        .iter()
-        .map(|(k, _)| clean_ident(k))
-        .filter(|k| !k.is_empty())
-        .collect();
-    let row_noun = if count == 1 { "row" } else { "rows" };
-    if cols.is_empty() {
-        Some(format!(
-            "Return {count} matching {row_noun} in the query result to the user."
-        ))
-    } else {
-        let col_phrase = format_bounded_list(&cols, MAX_LISTED_IDENTIFIERS);
-        Some(format!(
-            "Return {count} matching {row_noun} with {col_phrase} to the user."
-        ))
+    match ResultPayload::parse_wire_commit(payload).ok()? {
+        portia_sql_types::ResultWireCommit::ReturnEmpty { .. } => {
+            if rule == EpistemicRuleTag::R10ResultAfterVerify {
+                Some("Confirm that the committed database change has been verified.".to_string())
+            } else {
+                Some("Return zero matching rows in the query result to the user.".to_string())
+            }
+        }
+        portia_sql_types::ResultWireCommit::ReturnRows { .. } => {
+            Some("Return the matching query rows to the user.".to_string())
+        }
+        portia_sql_types::ResultWireCommit::Explicit(parsed) => {
+            if rule == EpistemicRuleTag::R10ResultAfterVerify && parsed.rows.is_empty() {
+                return Some(
+                    "Confirm that the committed database change has been verified.".to_string(),
+                );
+            }
+            if parsed.rows.is_empty() {
+                return Some(
+                    "Return zero matching rows in the query result to the user.".to_string(),
+                );
+            }
+            let count = parsed.rows.len();
+            let cols: Vec<String> = parsed.rows[0]
+                .iter()
+                .map(|(k, _)| clean_ident(k))
+                .filter(|k| !k.is_empty())
+                .collect();
+            let row_noun = if count == 1 { "row" } else { "rows" };
+            if cols.is_empty() {
+                Some(format!(
+                    "Return {count} matching {row_noun} in the query result to the user."
+                ))
+            } else {
+                let col_phrase = format_bounded_list(&cols, MAX_LISTED_IDENTIFIERS);
+                Some(format!(
+                    "Return {count} matching {row_noun} with {col_phrase} to the user."
+                ))
+            }
+        }
     }
 }
 

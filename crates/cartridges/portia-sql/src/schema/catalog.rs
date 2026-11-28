@@ -47,6 +47,12 @@ impl CanonicalSqlType {
     pub const fn is_numeric(self) -> bool {
         matches!(self, Self::Integer | Self::Real)
     }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_text(self) -> bool {
+        matches!(self, Self::Text)
+    }
 }
 
 impl fmt::Display for CanonicalSqlType {
@@ -249,6 +255,9 @@ pub struct ColumnSchema {
     pub col_type: CanonicalSqlType,
     #[serde(default)]
     pub constraint: ColumnConstraint,
+    /// One-based position within the primary key, if provided by the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_key_ordinal: Option<usize>,
     #[serde(default)]
     pub generation: ColumnGenerationPolicy,
 }
@@ -262,6 +271,7 @@ impl ColumnSchema {
     ) -> Self {
         Self {
             cid: 0,
+            primary_key_ordinal: None,
             name: name.into(),
             col_type: col_type.into(),
             constraint,
@@ -278,11 +288,18 @@ impl ColumnSchema {
     ) -> Self {
         Self {
             cid,
+            primary_key_ordinal: None,
             name: name.into(),
             col_type: col_type.into(),
             constraint,
             generation: ColumnGenerationPolicy::None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_primary_key_ordinal(mut self, ordinal: Option<usize>) -> Self {
+        self.primary_key_ordinal = ordinal;
+        self
     }
 
     #[inline]

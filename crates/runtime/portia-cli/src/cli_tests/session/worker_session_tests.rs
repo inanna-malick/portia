@@ -88,7 +88,7 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
     assert_eq!(events[4].observation.rows[0][2], 550);
     assert_eq!(events[5].mode, Mode::Result);
     match &events[5].action {
-        portia_core::relay::TypedTurnAction::SubmitResult { payload } => {
+        portia_core::relay::TypedTurnAction::SubmitResult { payload, .. } => {
             assert_eq!(serde_json::json!(payload.rows[0])["credits"], 550);
         }
         other => panic!("expected SubmitResult, got {other:?}"),
@@ -240,6 +240,7 @@ fn summarize_session_outcome_classifies_all_five_outcome_states_and_extracts_fin
             r#"{"rows":[{"wallet_id":101,"credits":550}],"summary":"Balance verified."}"#,
             TypedTurnAction::SubmitResult {
                 payload: serde_json::from_value(serde_json::json!({"rows":[{"wallet_id":101,"credits":550}],"summary":"Balance verified."})).unwrap(),
+                row_source: portia_core::ResultRowSource::ExplicitRows,
             },
             true,
             0,

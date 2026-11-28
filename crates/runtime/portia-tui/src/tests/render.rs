@@ -118,6 +118,8 @@ pub(super) fn sample_schema() -> Vec<TableSchemaInfo> {
     .with_row_count(42)
     .with_foreign_keys(vec![ForeignKeyEdge {
         child_table: "ledger_entries".to_string(),
+        constraint_id: None,
+        column_order: 0,
         child_fk_column: "campaign_id".to_string(),
         parent_table: "campaigns".to_string(),
         parent_pk_column: "campaign_id".to_string(),

@@ -4,14 +4,19 @@
 use super::LiveSqlSessionDriver;
 use crate::engine::NormalizedProbeCommand;
 use crate::session::ask_protocol::{AskInteractionMode, CoroutineStepEffect};
-use crate::session::observation::{strip_markdown_code_fence, DriverObservation};
+use crate::session::observation::{
+    allocate_unique_json_column_keys, render_describe_tables_ddl_sketch,
+    render_show_tables_catalog_sql, strip_markdown_code_fence, DriverObservation,
+    DESCRIBE_BODY_BYTES, format_ddl_ident,
+};
 use crate::{
     format_describe_table_rows, format_show_tables_rows,
     parse_normalized_probe_command_typed_for_dialect,
 };
 use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
-use portia_core::{Mode, SessionWritePolicy};
+use portia_core::{Mode, ResultWireCommit, SessionWritePolicy};
+use std::collections::BTreeSet;
 
 impl LiveSqlSessionDriver {
     #[must_use]
@@ -61,8 +66,16 @@ impl LiveSqlSessionDriver {
             TypedTurnAction::AskUser { question } => {
                 self.execute_turn(Mode::Ask, question, ask_callback)
             }
-            TypedTurnAction::SubmitResult { payload } => {
-                self.execute_turn(Mode::Result, &serde_json::json!(payload).to_string(), ask_callback)
+            TypedTurnAction::SubmitResult {
+                payload,
+                row_source,
+            } => {
+                let wire = match row_source {
+                    portia_core::ResultRowSource::ReturnEmpty => format!("RETURN empty\n{}", payload.summary),
+                    portia_core::ResultRowSource::LastReadCursor => format!("RETURN rows\n{}", payload.summary),
+                    portia_core::ResultRowSource::ExplicitRows => serde_json::json!(payload).to_string(),
+                };
+                self.execute_turn(Mode::Result, &wire, ask_callback)
             }
             TypedTurnAction::AbstainTask { abstain_json } => {
                 self.execute_turn(Mode::Abstain, &abstain_json.to_string(), ask_callback)
@@ -85,7 +98,12 @@ impl LiveSqlSessionDriver {
             Mode::Ask => self.execute_ask_turn(event_id, payload, &mut ask_callback),
             Mode::Result => {
                 let phase = self.task_epistemic_phase();
-                if phase.write_confirm.is_vetoed() {
+                let commit = portia_sql_types::ResultPayload::parse_wire_commit(payload);
+                if matches!(commit, Ok(ResultWireCommit::ReturnEmpty { .. } | ResultWireCommit::ReturnRows { .. })) {
+                    if let Err(error) = self.payload_grammar_spec(mode) {
+                        return self.fail_obs(event_id, mode, error.to_string(), None);
+                    }
+                } else if phase.write_confirm.is_vetoed() {
                     if !phase.has_committed_write {
                         return self.fail_obs(
                             event_id,
@@ -114,8 +132,72 @@ impl LiveSqlSessionDriver {
                         None,
                     );
                 }
-                let result = match portia_sql_types::ResultPayload::parse_wire(payload) {
-                    Ok(result) => result,
+                let (min_rows, max_rows) = phase.result_row_bounds();
+                let result = match commit {
+                    Ok(ResultWireCommit::Explicit(res)) => res,
+                    Ok(ResultWireCommit::ReturnEmpty { summary }) => {
+                        if min_rows > 0 {
+                            return self.fail_obs(event_id, mode, "Non-empty read requires RETURN rows".into(), None);
+                        }
+                        portia_sql_types::ResultPayload {
+                            rows: Vec::new(),
+                            summary,
+                        }
+                    }
+                    Ok(ResultWireCommit::ReturnRows { summary }) => {
+                        if max_rows == Some(0) {
+                            return self.fail_obs(
+                                event_id,
+                                mode,
+                                "RETURN rows requires a prior completed non-empty Mode::Read and no unverified write".into(),
+                                None,
+                            );
+                        }
+                        let Some(snapshot) = self
+                            .task
+                            .last_read
+                            .as_ref()
+                            .filter(|s| !s.completeness.is_aborted_before_first_row() && !s.rows.is_empty())
+                        else {
+                            return self.fail_obs(
+                                event_id,
+                                mode,
+                                "RETURN rows requires a prior completed Mode::Read in the current task"
+                                    .into(),
+                                None,
+                            );
+                        };
+                        let unique_keys = allocate_unique_json_column_keys(&snapshot.columns);
+                        let mut materialized = Vec::with_capacity(snapshot.rows.len());
+                        for raw_row in &snapshot.rows {
+                            let mut cells = Vec::with_capacity(unique_keys.len());
+                            for (key, val) in unique_keys.iter().zip(raw_row.iter()) {
+                                let scalar =
+                                    match portia_sql_types::SqlScalar::try_from(val.clone()) {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            return self.fail_obs(
+                                                event_id,
+                                                mode,
+                                                e.to_string(),
+                                                None,
+                                            )
+                                        }
+                                    };
+                                cells.push((key.clone(), scalar));
+                            }
+                            match portia_sql_types::ResultRowObject::try_from(cells) {
+                                Ok(obj) => materialized.push(obj),
+                                Err(e) => {
+                                    return self.fail_obs(event_id, mode, e.to_string(), None)
+                                }
+                            }
+                        }
+                        portia_sql_types::ResultPayload {
+                            rows: materialized,
+                            summary,
+                        }
+                    }
                     Err(error) => return self.fail_obs(event_id, mode, error.to_string(), None),
                 };
                 if phase.unverified_committed_write && !result.rows.is_empty() {
@@ -129,6 +211,7 @@ impl LiveSqlSessionDriver {
                     Some(payload.trim().to_string()),
                     self.task.write_confirm,
                 )
+                .with_resolved_result(Some(result))
             }
             Mode::Abstain => DriverObservation::ok_terminal(
                 event_id,
@@ -158,7 +241,7 @@ impl LiveSqlSessionDriver {
                 None,
             ),
             Ok(Some(NormalizedProbeCommand::ShowTables)) => {
-                let schemas = match self.inspect_schema_metadata() {
+                let schemas = match self.inspect_schema() {
                     Ok(s) => s,
                     Err(e) => {
                         return self.fail_obs(
@@ -172,6 +255,7 @@ impl LiveSqlSessionDriver {
                 self.catalog_discovered = true;
                 self.task.task_probes_executed += 1;
                 self.task.ask_nudged_since_last_db_step = false;
+                let catalog_sql = render_show_tables_catalog_sql(&schemas);
                 let (columns, rows) = format_show_tables_rows(&schemas);
                 DriverObservation::ok_probe(
                     event_id,
@@ -181,8 +265,9 @@ impl LiveSqlSessionDriver {
                     rows,
                     self.task.write_confirm,
                 )
+                .with_probe_wire_sql(Some(catalog_sql))
             }
-            Ok(Some(NormalizedProbeCommand::DescribeTable(tbl))) => {
+            Ok(Some(NormalizedProbeCommand::DescribeTables(tbls))) => {
                 let schemas = match self.inspect_schema_metadata() {
                     Ok(s) => s,
                     Err(e) => {
@@ -194,36 +279,103 @@ impl LiveSqlSessionDriver {
                         );
                     }
                 };
-                let target_key = self.dialect_table_name(&tbl);
-                let schema_opt = schemas
-                    .iter()
-                    .find(|s| self.dialect_table_name(&s.table_name) == target_key);
-                let Some(schema) = schema_opt else {
-                    return self.fail_obs(
-                        event_id,
-                        Mode::Probe,
-                        format!("GrammarTrieValidationError: Unknown table `{tbl}` in DESCRIBE"),
-                        None,
-                    );
-                };
+                let mut seen_keys = BTreeSet::new();
+                let mut target_schemas = Vec::with_capacity(tbls.len());
+                for tbl in &tbls {
+                    let target_key = self.dialect_table_name(tbl);
+                    let Some(schema) = schemas
+                        .iter()
+                        .find(|s| self.dialect_table_name(&s.table_name) == target_key)
+                    else {
+                        return self.fail_obs(
+                            event_id,
+                            Mode::Probe,
+                            format!("GrammarTrieValidationError: Unknown table `{tbl}` in DESCRIBE"),
+                            None,
+                        );
+                    };
+                    if seen_keys.insert(target_key) {
+                        target_schemas.push(schema);
+                    }
+                }
+                let (ddl_sql, emitted) = render_describe_tables_ddl_sketch(
+                    Some(&self.backend), &target_schemas, DESCRIBE_BODY_BYTES,
+                );
+                if emitted == 0 {
+                    let name = format_ddl_ident(&target_schemas[0].table_name);
+                    let label: String = name.chars().take(128).collect();
+                    let suffix = if label.len() < name.len() { "…" } else { "" };
+                    return self.fail_obs(event_id, Mode::Probe, format!("DESCRIBE {label}{suffix} exceeds the batch wire byte budget"), None);
+                }
+                target_schemas.truncate(emitted);
                 self.catalog_discovered = true;
-                let probed_tbl = self.dialect_table_name(schema.table_name.clone());
-                if self.probed_table_names.insert(probed_tbl) {
+                let mut any_newly_probed = false;
+                for schema in &target_schemas {
+                    let probed_tbl = self.dialect_table_name(schema.table_name.clone());
+                    if self.probed_table_names.insert(probed_tbl) {
+                        any_newly_probed = true;
+                    }
+                }
+                if any_newly_probed {
                     self.task.rejected_writes_at_version = None;
                     self.task.nonverify_reads_at_version = None;
                 }
                 self.task.task_probes_executed += 1;
                 self.task.ask_nudged_since_last_db_step = false;
-                let (columns, rows) = format_describe_table_rows(schema);
-                DriverObservation::ok_probe(
-                    event_id,
-                    self.db_version,
-                    self.table_versions.clone(),
-                    columns,
-                    rows,
-                    self.task.write_confirm,
-                )
-                .with_probed_schema_metadata(schema)
+                if target_schemas.len() == 1 {
+                    let schema = target_schemas[0];
+                    let (columns, rows) = format_describe_table_rows(schema);
+                    DriverObservation::ok_probe(
+                        event_id,
+                        self.db_version,
+                        self.table_versions.clone(),
+                        columns,
+                        rows,
+                        self.task.write_confirm,
+                    )
+                    .with_probed_schema_metadata(schema)
+                    .with_probe_wire_sql(Some(ddl_sql))
+                } else {
+                    let mut all_rows = Vec::new();
+                    let mut merged = crate::schema::TableSchema::new(
+                        target_schemas[0].table_name.clone(),
+                        Vec::new(),
+                    );
+                    for schema in &target_schemas {
+                        let (_cols, rows) = format_describe_table_rows(schema);
+                        for mut r in rows {
+                            r.insert(
+                                0,
+                                serde_json::Value::String(schema.table_name.clone()),
+                            );
+                            all_rows.push(r);
+                        }
+                        merged.foreign_keys.extend(schema.foreign_keys.iter().cloned());
+                        merged.referenced_by.extend(schema.referenced_by.iter().cloned());
+                        merged.check_constraints.extend(schema.check_constraints.iter().cloned());
+                        merged.unique_constraints.extend(schema.unique_constraints.iter().cloned());
+                        merged.triggers.extend(schema.triggers.iter().cloned());
+                    }
+                    let cols = vec![
+                        "table_name".into(),
+                        "cid".into(),
+                        "name".into(),
+                        "type".into(),
+                        "notnull".into(),
+                        "pk".into(),
+                        "has_default".into(),
+                    ];
+                    DriverObservation::ok_probe(
+                        event_id,
+                        self.db_version,
+                        self.table_versions.clone(),
+                        cols,
+                        all_rows,
+                        self.task.write_confirm,
+                    )
+                    .with_probed_schema_metadata(&merged)
+                    .with_probe_wire_sql(Some(ddl_sql))
+                }
             }
         }
     }

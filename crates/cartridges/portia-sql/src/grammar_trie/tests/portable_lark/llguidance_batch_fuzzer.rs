@@ -291,7 +291,19 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
             panic!("expected terminal grammar for {mode}");
         };
         if mode == Mode::Result {
-            verify_lark_suite("result_json", lark, vec![r#"{"rows":[],"summary":"Done."}"#.to_owned()+"\n</result>"], vec!["Done.\n</result>".into()]);
+            verify_lark_suite(
+                "result_without_completed_read",
+                lark,
+                vec![
+                    "RETURN empty\nDone.\n</result>".into(),
+                ],
+                vec![
+                    "RETURN rows\nMatched 2 rows.\n</result>".into(),
+                    "Done.\n</result>".into(),
+                    "{\"rows\":[],\"summary\":\"Done.\"}\n</result>".into(),
+                    "RETURN empty\n{raw:1}\n</result>".into(),
+                ],
+            );
             verified_suites += 1;
             continue;
         }

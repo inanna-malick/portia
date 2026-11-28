@@ -46,15 +46,8 @@ fn synthetic_tokenizer() -> TokenizerHarness {
     TokenizerHarness::synthetic_byte_bpe(&merges, b"<eos>").expect("synthetic tokenizer")
 }
 
-fn parse_wire_json(wire: &str) -> serde_json::Value {
-    let body = wire
-        .split("<tool_response>\n")
-        .nth(1)
-        .expect("tool_response open tag")
-        .split("\n</tool_response>")
-        .next()
-        .expect("tool_response close tag");
-    serde_json::from_str(body).expect("valid tool_response JSON")
+fn parse_wire_resp(wire: &str) -> portia_sql::session::ParsedSqlToolResponse {
+    portia_sql::session::parse_sql_tool_response_wire(wire).expect("valid SQL tool_response wire")
 }
 
 #[test]
@@ -248,12 +241,10 @@ fn s4a_and_q3a_incomplete_reads_seal_result_preserve_prior_witness_and_emit_clea
     assert!(!forced_result.ok);
 
     let aborted_wire = format_observation_wire_chunk(&aborted).unwrap();
-    let aborted_json = parse_wire_json(&aborted_wire);
-    assert_eq!(
-        aborted_json["completeness"],
-        serde_json::json!("aborted_before_first_row")
-    );
-    assert!(aborted_json.get("hint").is_none());
+    assert!(matches!(
+        parse_wire_resp(&aborted_wire),
+        portia_sql::session::ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { .. }
+    ));
 
     // 2. Retry with a budget permitting 1 row (`TruncatedAfterRows`) -> unseals `Mode::Result` (`NonEmpty`),
     //    and a subsequent `AbortedBeforeFirstRow` does NOT clobber `PriorReadState::Read(NonEmpty)`!
@@ -268,12 +259,13 @@ fn s4a_and_q3a_incomplete_reads_seal_result_preserve_prior_witness_and_emit_clea
         |_| unreachable!(),
     );
     assert_eq!(trunc.rows.len(), 1);
-    let trunc_json = parse_wire_json(&format_observation_wire_chunk(&trunc).unwrap());
-    assert_eq!(
-        trunc_json["completeness"],
-        serde_json::json!("truncated_after_rows")
-    );
-    assert!(trunc_json.get("hint").is_none());
+    assert!(matches!(
+        parse_wire_resp(&format_observation_wire_chunk(&trunc).unwrap()),
+        portia_sql::session::ParsedSqlToolResponse::ReadOk {
+            rows_truncated: true,
+            ..
+        }
+    ));
     assert!(driver.task_epistemic_phase().prior_read.is_last_read_non_empty());
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
 
@@ -299,12 +291,16 @@ fn s4a_and_q3a_incomplete_reads_seal_result_preserve_prior_witness_and_emit_clea
         "AbortedBeforeFirstRow must not overwrite prior non-aborted ReadPreviewSnapshot"
     );
 
-    // 3. Complete reads omit `"completeness"` and `"hint"` for exact calibration wire parity:
+    // 3. Complete reads emit un-truncated `R2_psql` pipe tables:
     driver.set_execution_budget(SqlExecutionBudget::default());
     let complete = driver.execute_turn(Mode::Read, "SELECT id FROM logs;", |_| unreachable!());
-    let complete_json = parse_wire_json(&format_observation_wire_chunk(&complete).unwrap());
-    assert!(complete_json.get("completeness").is_none());
-    assert!(complete_json.get("hint").is_none());
+    assert!(matches!(
+        parse_wire_resp(&format_observation_wire_chunk(&complete).unwrap()),
+        portia_sql::session::ParsedSqlToolResponse::ReadOk {
+            rows_truncated: false,
+            ..
+        }
+    ));
 
     // 4. Vetoed `Ask` and `Result` error messages contain zero `use Mode::Abstain` coaching:
     let veto_obs = driver.execute_turn(
@@ -603,13 +599,28 @@ proptest! {
             prop_assert_eq!(legal.as_slice().contains(&Mode::Result), expect_result_legal);
             prop_assert!(legal.as_slice().contains(&Mode::Abstain));
 
-            let wire_json = parse_wire_json(&format_observation_wire_chunk(&obs).unwrap());
-            prop_assert!(wire_json.get("hint").is_none());
-            if rc.is_complete() {
-                prop_assert!(wire_json.get("completeness").is_none());
-            } else {
-                prop_assert!(wire_json.get("completeness").is_some());
-            }
+            let parsed_wire = parse_wire_resp(&format_observation_wire_chunk(&obs).unwrap());
+            let wire_matches_rc = match rc {
+                ReadCompleteness::AbortedBeforeFirstRow { .. } => matches!(
+                    parsed_wire,
+                    portia_sql::session::ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { .. }
+                ),
+                ReadCompleteness::TruncatedAfterRows { .. } => matches!(
+                    parsed_wire,
+                    portia_sql::session::ParsedSqlToolResponse::ReadOk {
+                        rows_truncated: true,
+                        ..
+                    }
+                ),
+                ReadCompleteness::CompleteEmpty | ReadCompleteness::CompleteRows { .. } => matches!(
+                    parsed_wire,
+                    portia_sql::session::ParsedSqlToolResponse::ReadOk {
+                        rows_truncated: false,
+                        ..
+                    }
+                ),
+            };
+            prop_assert!(wire_matches_rc);
         }
     }
 
@@ -681,5 +692,205 @@ proptest! {
             }
             prop_assert_eq!(driver.db_version(), expected_version);
         }
+    }
+}
+
+#[test]
+fn ddl_sketch_and_tabular_result_end_to_end_contracts() {
+    use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier};
+    use portia_core::GrammarCartridgeSpec;
+
+    let setup = "PRAGMA foreign_keys = ON;
+        CREATE TABLE dive_sites (
+            site_code TEXT PRIMARY KEY,
+            region TEXT NOT NULL
+        );
+        CREATE TABLE dives (
+            dive_id INTEGER PRIMARY KEY,
+            site_code TEXT NOT NULL REFERENCES dive_sites(site_code) ON DELETE RESTRICT,
+            max_depth_m INTEGER NOT NULL CHECK (max_depth_m >= 40),
+            tag_literal TEXT
+        );
+        CREATE TABLE empty_notes (
+            note_id INTEGER PRIMARY KEY,
+            body TEXT NOT NULL
+        );
+        CREATE VIEW v_deep_dives AS SELECT dive_id, site_code, max_depth_m FROM dives WHERE max_depth_m >= 100;
+        INSERT INTO dive_sites VALUES ('KELP-1', 'North'), ('TRENCH-9', 'Abyss');
+        INSERT INTO dives VALUES
+            (101, 'KELP-1', 42, 'NULL'),
+            (102, 'KELP-1', 55, '16361'),
+            (103, 'KELP-1', 68, NULL),
+            (104, 'TRENCH-9', 95, 'ok'),
+            (105, 'TRENCH-9', 120, 'ok'),
+            (106, 'TRENCH-9', 150, 'ok'),
+            (107, 'TRENCH-9', 233, 'ok');";
+
+    let mut driver =
+        LiveSqlSessionDriver::from_setup_sql_with_policy(setup, SessionWritePolicy::YoloWrites)
+            .unwrap();
+    let harness = synthetic_tokenizer();
+
+    // 1. Turn-0 `SHOW TABLES;` renders compact `.sql` catalog skeleton with row counts, PK, FK, and views:
+    let show_obs = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+    assert!(show_obs.ok);
+    let show_wire = format_observation_wire_chunk(&show_obs).unwrap();
+    assert!(!show_wire.contains("{\"columns\""), "{show_wire}");
+    assert!(
+        show_wire.contains("-- dive_sites (2 rows, pk: site_code)"),
+        "{show_wire}"
+    );
+    assert!(
+        show_wire.contains("-- dives (7 rows, pk: dive_id, fk: site_code -> dive_sites.site_code)"),
+        "{show_wire}"
+    );
+    assert!(
+        show_wire.contains("-- empty_notes (0 rows, pk: note_id)"),
+        "{show_wire}"
+    );
+    assert!(show_wire.contains("-- v_deep_dives (view)"), "{show_wire}");
+
+    // 2. Batched `DESCRIBE dive_sites, dives, empty_notes;` is accepted by `.lark` AND executes in 1 turn,
+    //    keeping `PriorReadState::Unread` and `DiscoveryPhase::Probing` unchanged while obeying Rule 1A & 1B:
+    let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
+        driver.payload_grammar_spec(Mode::Probe).unwrap()
+    else {
+        panic!("expected Probe LarkGrammar");
+    };
+    let probe_v = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(probe_lark)).unwrap();
+    assert!(probe_v
+        .verify_string_greedy("DESCRIBE dive_sites, dives, empty_notes;\n</sql>")
+        .unwrap()
+        .is_accepted());
+
+    let batch_obs = driver.execute_turn(
+        Mode::Probe,
+        "DESCRIBE dive_sites, dives, empty_notes;",
+        |_| unreachable!(),
+    );
+    assert!(batch_obs.ok);
+    assert_eq!(driver.task_probes_executed(), 2);
+    assert_eq!(driver.task_epistemic_phase().prior_read, PriorReadState::Unread);
+    let ddl_wire = format_observation_wire_chunk(&batch_obs).unwrap();
+    // Rule 1B: no duplicate `(N rows, pk: ..., fk: ...)` catalog skeleton above `CREATE TABLE`:
+    assert!(!ddl_wire.contains("pk: dive_id, fk:"), "{ddl_wire}");
+    assert!(ddl_wire.contains("-- table: dives (7 rows)\nCREATE TABLE dives ("), "{ddl_wire}");
+    assert!(ddl_wire.contains("-- table: empty_notes (0 rows)"), "{ddl_wire}");
+    // Inline S2_ddl_sketch value/range comments:
+    assert!(ddl_wire.contains("-- vals: 'KELP-1', 'TRENCH-9'"), "{ddl_wire}");
+    assert!(ddl_wire.contains("-- range: 42..233 (7 distinct)"), "{ddl_wire}");
+    // Rule 1A: `CHECK (...)` and `FOREIGN KEY (...)` appear as trailing table-level constraint lines:
+    let col_pos = ddl_wire.find("max_depth_m INTEGER NOT NULL,").expect("max_depth_m column line");
+    let chk_pos = ddl_wire.find("  CHECK (max_depth_m >= 40)").expect("trailing CHECK line");
+    let fk_pos = ddl_wire
+        .find("  FOREIGN KEY (site_code) REFERENCES dive_sites(site_code) ON DELETE RESTRICT")
+        .expect("trailing FOREIGN KEY line");
+    assert!(col_pos < chk_pos && chk_pos <= fk_pos, "{ddl_wire}");
+
+    // 3. Un-gagged Read #2 + TEXT-only string functions:
+    //    After Read #1 on `dives` (while `dive_sites` and `empty_notes` remain unread!), Read #2 on `dives`
+    //    stays legal without forcing a JOIN, while `rtrim(dive_id)` on INTEGER PK is rejected by `.lark`:
+    let r1 = driver.execute_turn(
+        Mode::Read,
+        "SELECT dive_id, max_depth_m, tag_literal FROM dives WHERE dive_id <= 103 ORDER BY dive_id;",
+        |_| unreachable!(),
+    );
+    assert!(r1.ok && r1.rows.len() == 3);
+    let r1_wire = format_observation_wire_chunk(&r1).unwrap();
+    // Lossless `NULL` vs `'NULL'` and `16361` vs `'16361'` in `R2_psql_regress_out`:
+    assert!(r1_wire.contains(" 101 | 42 | 'NULL' "), "{r1_wire}");
+    assert!(r1_wire.contains(" 102 | 55 | '16361' "), "{r1_wire}");
+    assert!(r1_wire.contains(" 103 | 68 | NULL "), "{r1_wire}");
+    assert!(r1_wire.contains("\n(3 rows)\n"), "{r1_wire}");
+    let portia_sql::session::ParsedSqlToolResponse::ReadOk { relation, .. } =
+        parse_wire_resp(&r1_wire)
+    else {
+        panic!("expected ReadOk");
+    };
+    assert_eq!(relation.rows[0][2], portia_sql::SqlScalar::Text("NULL".into()));
+    assert_eq!(relation.rows[1][2], portia_sql::SqlScalar::Text("16361".into()));
+    assert_eq!(relation.rows[2][2], portia_sql::SqlScalar::Null);
+
+    let GrammarCartridgeSpec::LarkGrammar(read2_lark) =
+        driver.payload_grammar_spec(Mode::Read).unwrap()
+    else {
+        panic!("expected Read #2 LarkGrammar");
+    };
+    let read2_v = GrammarVerifier::new(harness, GrammarUnderTest::Lark(read2_lark)).unwrap();
+    assert!(
+        read2_v
+            .verify_string_greedy("SELECT dive_id, site_code FROM dives WHERE max_depth_m >= 100;\n</sql>")
+            .unwrap()
+            .is_accepted(),
+        "Read #2 on primary_table must NOT be prematurely gagged into an unread-table JOIN"
+    );
+    assert!(
+        !read2_v
+            .verify_string_greedy("SELECT rtrim(dive_id) FROM dives;\n</sql>")
+            .unwrap()
+            .is_accepted(),
+        "TEXT-only string functions must reject rtrim(int_pk)"
+    );
+    assert!(
+        read2_v
+            .verify_string_greedy("SELECT rtrim(site_code) FROM dives;\n</sql>")
+            .unwrap()
+            .is_accepted(),
+        "TEXT-only string functions must accept rtrim(text_col)"
+    );
+
+    // 4. cursor-based `Mode::Result` (`RETURN rows\n...`) attaches verified `last_read` rows at H = 0:
+    let res_obs = driver.execute_turn(
+        Mode::Result,
+        "RETURN rows\nReturned 3 shallow dives.",
+        |_| unreachable!(),
+    );
+    assert!(res_obs.ok);
+    let resolved = *res_obs.resolved_result.expect("driver materialized resolved_result");
+    assert_eq!(resolved.rows.len(), 3);
+    assert_eq!(resolved.summary, "Returned 3 shallow dives.");
+    assert_eq!(serde_json::json!(resolved.rows[0])["tag_literal"], "NULL");
+    assert_eq!(serde_json::json!(resolved.rows[2])["tag_literal"], serde_json::Value::Null);
+
+    // 5. Sympathetic FK write diagnostics + crisp `UPDATE N (APPLIED)` wire:
+    driver.begin_new_task();
+    driver.mark_all_tables_probed().unwrap();
+    let fk_del = driver.execute_turn(
+        Mode::Write,
+        "DELETE FROM dive_sites WHERE site_code = 'KELP-1';",
+        |_| unreachable!(),
+    );
+    assert!(!fk_del.ok);
+    let fk_del_wire = format_observation_wire_chunk(&fk_del).unwrap();
+    assert!(
+        fk_del_wire.contains("(referenced by dives.site_code -> site_code)"),
+        "{fk_del_wire}"
+    );
+    let fk_ins = driver.execute_turn(
+        Mode::Write,
+        "INSERT INTO dives VALUES (999, 'MISSING', 60, NULL);",
+        |_| unreachable!(),
+    );
+    assert!(!fk_ins.ok);
+    let fk_ins_wire = format_observation_wire_chunk(&fk_ins).unwrap();
+    assert!(
+        fk_ins_wire.contains("(outgoing fk site_code -> dive_sites.site_code)"),
+        "{fk_ins_wire}"
+    );
+
+    let ok_upd = driver.execute_turn(
+        Mode::Write,
+        "UPDATE dives SET max_depth_m = 60 WHERE dive_id = 102;",
+        |_| unreachable!(),
+    );
+    assert!(ok_upd.ok);
+    let upd_wire = format_observation_wire_chunk(&ok_upd).unwrap();
+    assert!(upd_wire.contains("<tool_response>\nUPDATE 1 (APPLIED)\n</tool_response>"), "{upd_wire}");
+
+    // 6. `"Cannot"` Abstain step-0 ledge (`tid = 16928`):
+    #[cfg(feature = "compiler-bridge")]
+    {
+        let ledges = portia_sql::recipes::shared_abstain_induction_ledges();
+        assert_eq!(ledges[0].promote_token_id.get(), 16_928);
     }
 }

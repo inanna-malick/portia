@@ -57,7 +57,7 @@ pub(crate) fn classify_sqlite_base_column_generation(
 async fn query_pragma_table_info_raw(
     pool: &SqlitePool,
     table_name: &str,
-) -> std::result::Result<(Vec<RawPragmaColumn>, Option<String>), sqlx::Error> {
+) -> std::result::Result<(Vec<RawPragmaColumn>, Vec<String>), sqlx::Error> {
     let q = SqlDialectKind::Sqlite.quote_ident(table_name);
     let rows = sqlx::query(&format!("PRAGMA table_xinfo({q})"))
         .fetch_all(pool)
@@ -95,8 +95,7 @@ async fn query_pragma_table_info_raw(
         });
     }
     pk_cols.sort_by_key(|(idx, _)| *idx);
-    let first_pk = pk_cols.into_iter().next().map(|(_, c)| c);
-    Ok((cols, first_pk))
+    Ok((cols, pk_cols.into_iter().map(|(_, name)| name).collect()))
 }
 
 fn materialize_base_columns(
@@ -122,6 +121,7 @@ fn materialize_base_columns(
                 normalize_sql_type_name(&col.ctype),
                 ColumnConstraint::from_pk_and_notnull(is_pk, col.notnull),
             )
+            .with_primary_key_ordinal(is_pk.then_some(col.pk_idx as usize))
             .with_generation(generation)
         })
         .collect()
@@ -164,22 +164,10 @@ fn materialize_view_columns(
         .collect()
 }
 
-async fn resolve_implicit_parent_pk(
-    pool: &SqlitePool,
-    parent_table: &str,
-    pk_cache: Option<&BTreeMap<String, Option<String>>>,
-) -> Result<String> {
-    if let Some(Some(pk)) = pk_cache.and_then(|m| m.get(&parent_table.to_lowercase())) {
-        return Ok(pk.clone());
-    }
-    let (_, first_pk) = query_pragma_table_info_raw(pool, parent_table).await?;
-    Ok(first_pk.unwrap_or_else(|| "rowid".to_string()))
-}
-
 async fn query_pragma_foreign_keys(
     pool: &SqlitePool,
     table_name: &str,
-    pk_cache: Option<&BTreeMap<String, Option<String>>>,
+    pk_cache: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<ForeignKeyEdge>> {
     let q = SqlDialectKind::Sqlite.quote_ident(table_name);
     let fk_rows = sqlx::query(&format!("PRAGMA foreign_key_list({q})"))
@@ -187,11 +175,15 @@ async fn query_pragma_foreign_keys(
         .await?;
     let mut fks = Vec::with_capacity(fk_rows.len());
     for r in fk_rows {
+        let constraint_id = Some(r.try_get::<i64, _>(0)?.to_string());
+        let column_order = usize::try_from(r.try_get::<i64, _>(1)?)?;
         let parent_table: String = r.try_get(2)?;
         let child_col: String = r.try_get(3)?;
         let parent_col = match r.try_get::<Option<String>, _>(4)?.filter(|s| !s.is_empty()) {
             Some(col) => col,
-            None => resolve_implicit_parent_pk(pool, &parent_table, pk_cache).await?,
+            None => pk_cache.get(&parent_table.to_lowercase())
+                .and_then(|keys| keys.get(column_order)).cloned()
+                .unwrap_or_else(|| "rowid".to_string()),
         };
         let on_delete_raw: String = r.try_get(6)?;
         let on_delete =
@@ -203,6 +195,8 @@ async fn query_pragma_foreign_keys(
                 }
             })?;
         fks.push(ForeignKeyEdge {
+            constraint_id,
+            column_order,
             child_table: table_name.to_string(),
             child_fk_column: child_col,
             parent_table,
@@ -308,7 +302,7 @@ pub(super) async fn discover_sqlite_schemas(
     }
 
     let mut by_name: BTreeMap<String, TableSchema> = BTreeMap::new();
-    let mut pk_map: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut pk_map = BTreeMap::new();
 
     // Pass 1: Discover all base tables (`type = 'table'`) and their foreign-key edges first so
     // views ordered alphabetically before their base tables always see resolved table columns.
@@ -316,7 +310,7 @@ pub(super) async fn discover_sqlite_schemas(
         if !kind.eq_ignore_ascii_case("table") {
             continue;
         }
-        let (raw_cols, first_pk) = query_pragma_table_info_raw(pool, name).await?;
+        let (raw_cols, primary_key) = query_pragma_table_info_raw(pool, name).await?;
         let without_rowid = without_rowid_lower.contains(&name.to_ascii_lowercase());
         let cols = materialize_base_columns(raw_cols, without_rowid);
 
@@ -341,7 +335,7 @@ pub(super) async fn discover_sqlite_schemas(
             .cloned()
             .unwrap_or_default();
 
-        pk_map.insert(name.to_lowercase(), first_pk);
+        pk_map.insert(name.to_lowercase(), primary_key);
         by_name.insert(
             name.clone(),
             TableSchema::new(name.clone(), cols)
@@ -358,7 +352,7 @@ pub(super) async fn discover_sqlite_schemas(
             continue;
         }
         if by_name.contains_key(name) {
-            let fks = query_pragma_foreign_keys(pool, name, Some(&pk_map)).await?;
+            let fks = query_pragma_foreign_keys(pool, name, &pk_map).await?;
             if let Some(s) = by_name.get_mut(name) {
                 s.foreign_keys = fks;
             }

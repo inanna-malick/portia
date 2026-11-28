@@ -258,3 +258,95 @@ proptest::proptest! {
         }
     }
 }
+
+#[test]
+fn sql_cursor_commit_grammar_and_parser_enforce_bounds_and_safety() {
+    use lark_bpe_proptest::{GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+
+    let harness = TokenizerHarness::synthetic_byte_bpe(
+        &[
+            b"RETURN".to_vec(),
+            b" rows".to_vec(),
+            b" empty".to_vec(),
+            b"\n</result>".to_vec(),
+        ],
+        b"<eos>",
+    )
+    .unwrap();
+
+    let both_lark = ResultPayload::sql_commit_lark_grammar_with_row_bounds(0, None);
+    let rows_only_lark = ResultPayload::sql_commit_lark_grammar_with_row_bounds(1, None);
+    let empty_only_lark = ResultPayload::sql_commit_lark_grammar_with_row_bounds(0, Some(0));
+
+    let both_verifier =
+        GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(both_lark.clone())).unwrap();
+    let rows_verifier =
+        GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(rows_only_lark)).unwrap();
+    let empty_verifier =
+        GrammarVerifier::new(harness, GrammarUnderTest::Lark(empty_only_lark)).unwrap();
+
+    let verdict = rows_verifier
+        .verify_string_greedy("RETURN rows\nMatched 3 rows.\n</result>")
+        .unwrap();
+    assert!(verdict.is_accepted(), "{verdict:?}");
+    assert!(!rows_verifier
+        .verify_string_greedy("RETURN empty\nNo matching rows.\n</result>")
+        .unwrap()
+        .is_accepted());
+
+    assert!(empty_verifier
+        .verify_string_greedy("RETURN empty\nUpdated 1 row (5\" pipe).\n</result>")
+        .unwrap()
+        .is_accepted());
+    assert!(!empty_verifier
+        .verify_string_greedy("RETURN rows\nMatched 1 row.\n</result>")
+        .unwrap()
+        .is_accepted());
+
+    let must_accept = [
+        "RETURN rows\nMatched 3 rows.",
+        "RETURN empty\nChange committed and verified.",
+        "RETURN empty\nUpdated 5\" pipe; status is OK.",
+        "RETURN rows\nThe \"row_count\": field is unavailable.",
+        "RETURN rows\nThe \"row_ count\": 0 spelling is nonstandard.",
+        "RETURN rows\nPerubahan disimpan.\nBaris kedua {inline braces ok}.",
+    ];
+    for body in must_accept {
+        let commit = ResultPayload::parse_wire_commit(body).unwrap();
+        match commit {
+            ResultWireCommit::ReturnRows { .. } => {
+                assert_eq!(
+                    ResultPayload::parse_wire(body),
+                    Err(ResultPayloadError::CursorRowsRequired)
+                );
+            }
+            ResultWireCommit::ReturnEmpty { .. } => {
+                assert!(ResultPayload::parse_wire(body).unwrap().rows.is_empty());
+            }
+            ResultWireCommit::Explicit(_) => panic!("expected cursor-based commit"),
+        }
+    }
+
+    let must_reject = [
+        "RETURN rows",
+        "RETURN empty\n",
+        "RETURN rows\n   ",
+        "RETURN empty\n{raw_json:1}",
+        "RETURN rows\n</result>",
+        "RETURN empty\n<|im_end|>",
+        "RETURN rows\na|>b",
+        "RETURN rows\nLeaked \"row_count\": 3",
+        "RETURN empty\nLeaked \"rowS\"\n : [1]",
+        "{\"rows\":[],\"summary\":\"Done.\"}",
+    ];
+    let suite = GrammarAuditSuite {
+        name: "sql_cursor_result_commit".to_string(),
+        grammar: GrammarUnderTest::Lark(both_lark),
+        must_accept: must_accept.iter().map(|b| format!("{b}\n</result>")).collect(),
+        must_reject: must_reject.iter().map(|b| format!("{b}\n</result>")).collect(),
+        max_step_micros_budget: 250_000,
+    };
+    let receipt = both_verifier.verify_batch_suite(&suite).unwrap();
+    assert_eq!(receipt.accepted_verified, must_accept.len());
+    assert_eq!(receipt.rejected_verified, must_reject.len());
+}

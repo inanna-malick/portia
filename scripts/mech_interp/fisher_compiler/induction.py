@@ -340,7 +340,7 @@ class _SolveInduction:
                         "w_down": _pkg.torch.stack([0.5 * wd_l, 0.5 * wd_l], dim=1).tolist(),
                     })
 
-        # `ModePayload:Result` `pos = 2` (`<result>\n{"rows` -> `64331 '":[{"'` vs `8631 '":['`) commitment diode:
+        # Result payload token contrast, positioned by the lowered circuit plan.
         res_diode = self.payload_plan.get("result_array_open_diode")
         if not self.router_only and isinstance(res_diode, dict) and len(self.row_banks) == self.n_rows:
             def _row_bytes(idx_r: int) -> bytes:
@@ -366,8 +366,15 @@ class _SolveInduction:
             neg_res_int3: List[int] = []
             cand_r4_runs: List[Tuple[int, int]] = []
             raw_r10_runs: List[Tuple[int, int]] = []
+            prom_tok_id = int(res_diode["promote_token_id"])
+            supp_tok_set = {int(t) for t in res_diode.get("suppress_token_ids", [])}
+            fork_off = int(res_diode.get("fork_token_offset", 2))
+            min_res_len = int(res_diode.get("min_span_tokens", 7))
+            if not 0 < fork_off < min_res_len - 1:
+                raise ValueError("Result payload fork requires a preceding and a following token")
+
             for r_idx, (bname_r, lo_r, hi_r) in enumerate(runs_r):
-                if bname_r != "ModePayload:Result" or hi_r - lo_r < 7:
+                if bname_r != "ModePayload:Result" or hi_r - lo_r < min_res_len:
                     continue
                 if self.fit_trajs is not None and self.traj_ids[lo_r] not in self.fit_trajs:
                     continue
@@ -377,28 +384,25 @@ class _SolveInduction:
                     and _row_bytes(runs_r[r_idx - 2][1]) in r4_keys
                 )
                 neg_res_pos0.append(lo_r)
-                neg_res_pos1.append(lo_r + 1)
-                neg_res_int3.extend(range(lo_r + 3, hi_r))
+                neg_res_pos1.extend(range(lo_r + 1, lo_r + fork_off))
+                neg_res_int3.extend(range(lo_r + fork_off + 1, hi_r))
                 if is_r4:
                     cand_r4_runs.append((lo_r, hi_r))
                 else:
                     raw_r10_runs.append((lo_r, hi_r))
 
             # Guard `R10_result_after_verify` empty-rows selection so any `R10` span carrying
-            # non-empty `rows` (`[{"...`) never contaminates `U_r10_p3`, `neg_r10_pos2`, or
-            # `neg_plan_r10_pos0`:
+            # non-empty `rows` never contaminates `U_r10_p3`, `neg_r10_pos2`, or `neg_plan_r10_pos0`:
             explicit_empty_pos2 = {int(i) for i in (self.meta.get("empty_result_pos2_indices") or [])}
             explicit_nonempty_pos2 = {int(i) for i in (self.meta.get("nonempty_result_pos2_indices") or [])}
             row_tok_ids = self.meta.get("capture_row_token_ids") or self.meta.get("row_token_ids") or []
             has_row_tok_ids = isinstance(row_tok_ids, list) and len(row_tok_ids) == self.n_rows
-            prom_tok_id = int(res_diode["promote_token_id"])
-            supp_tok_set = {int(t) for t in res_diode.get("suppress_token_ids", [])}
 
             undecided_r10_runs: List[Tuple[int, int]] = []
             r10_runs: List[Tuple[int, int]] = []
             nonempty_r10_starts: set[int] = set()
             for lo_r, hi_r in raw_r10_runs:
-                p2_idx = lo_r + 2
+                p2_idx = lo_r + fork_off
                 if p2_idx in explicit_nonempty_pos2 or (has_row_tok_ids and int(row_tok_ids[p2_idx]) == prom_tok_id):
                     nonempty_r10_starts.add(lo_r)
                     continue
@@ -409,7 +413,7 @@ class _SolveInduction:
 
             if len(undecided_r10_runs) >= 3:
                 U_cand_p3 = _pkg.F.normalize(
-                    self.X_all[[lo + 3 for lo, _ in undecided_r10_runs]].float(), dim=1
+                    self.X_all[[lo + fork_off + 1 for lo, _ in undecided_r10_runs]].float(), dim=1
                 )
                 sim_mat = U_cand_p3 @ U_cand_p3.T
                 medoid_idx = int(_pkg.torch.median(sim_mat, dim=1).values.argmax().item())
@@ -425,43 +429,38 @@ class _SolveInduction:
             else:
                 r10_runs.extend(undecided_r10_runs)
 
-            neg_r10_pos2.extend(lo_r + 2 for lo_r, _ in r10_runs)
+            neg_r10_pos2.extend(lo_r + fork_off for lo_r, _ in r10_runs)
 
-            # Filter `pos_res` strictly to non-empty `<result>` spans (routing any `0`-row `R4`
-            # `{"rows":[]}` span whose post-`pos=2` token matches the empty-`rows` `R10` manifold
-            # or explicit `empty_result_pos2_indices` into `neg_r10_pos2`):
             U_r10_p3 = (
-                _pkg.F.normalize(self.X_all[[lo + 3 for lo, _ in r10_runs]].float(), dim=1)
+                _pkg.F.normalize(self.X_all[[lo + fork_off + 1 for lo, _ in r10_runs]].float(), dim=1)
                 if r10_runs
                 else None
             )
-            filtered_pos_res: List[int] = [lo_r + 2 for lo_r in sorted(nonempty_r10_starts)]
+            filtered_pos_res: List[int] = [lo_r + fork_off for lo_r in sorted(nonempty_r10_starts)]
             inferred_empty_r4_pos2: List[int] = []
             matched_r4_count = 0
             for lo_r, _hi_r in cand_r4_runs:
-                if (lo_r + 2) in explicit_empty_pos2:
-                    neg_r10_pos2.append(lo_r + 2)
+                if (lo_r + fork_off) in explicit_empty_pos2:
+                    neg_r10_pos2.append(lo_r + fork_off)
                     continue
-                if (lo_r + 2) in explicit_nonempty_pos2 or (
-                    has_row_tok_ids and int(row_tok_ids[lo_r + 2]) == prom_tok_id
+                if (lo_r + fork_off) in explicit_nonempty_pos2 or (
+                    has_row_tok_ids and int(row_tok_ids[lo_r + fork_off]) == prom_tok_id
                 ):
-                    filtered_pos_res.append(lo_r + 2)
+                    filtered_pos_res.append(lo_r + fork_off)
                     continue
                 if U_r10_p3 is not None and U_r10_p3.shape[0] > 0:
-                    v_p3 = _pkg.F.normalize(self.X_all[lo_r + 3].float().unsqueeze(0), dim=1)
+                    v_p3 = _pkg.F.normalize(self.X_all[lo_r + fork_off + 1].float().unsqueeze(0), dim=1)
                     if float((v_p3 @ U_r10_p3.T).max().item()) >= 0.86:
-                        inferred_empty_r4_pos2.append(lo_r + 2)
+                        inferred_empty_r4_pos2.append(lo_r + fork_off)
                         continue
-                filtered_pos_res.append(lo_r + 2)
+                filtered_pos_res.append(lo_r + fork_off)
                 matched_r4_count += 1
             if matched_r4_count > 0 or explicit_empty_pos2 or not cand_r4_runs:
                 pos_res = filtered_pos_res
                 neg_r10_pos2.extend(inferred_empty_r4_pos2)
             else:
-                # Every `R4` run collided with `U_r10_p3` without explicit empty tags -> `r10_runs`
-                # was non-empty rather than `{"rows":[]}`; drop tainted `r10_runs` from `neg_r10_pos2`!
-                pos_res = [lo_r + 2 for lo_r, _ in cand_r4_runs] + [
-                    lo_r + 2 for lo_r in sorted(nonempty_r10_starts)
+                pos_res = [lo_r + fork_off for lo_r, _ in cand_r4_runs] + [
+                    lo_r + fork_off for lo_r in sorted(nonempty_r10_starts)
                 ]
                 nonempty_r10_starts.update(lo_r for lo_r, _ in r10_runs)
                 neg_r10_pos2 = [i for i in neg_r10_pos2 if i in explicit_empty_pos2]
@@ -561,11 +560,15 @@ class _SolveInduction:
             # `R4 ⊥ R10` `ModePlan:Result` `pos = 0` (`\nPlan:` -> `' Return'` vs `' Confirm'`/`' Verify'`):
             plan_r4_spec = self.payload_plan.get("readonly_plan_step0_diode")
             if self.include_mode_plan and isinstance(plan_r4_spec, dict):
+                plan_offset = int(plan_r4_spec.get("fork_token_offset", 0))
+                min_plan_len = int(plan_r4_spec.get("min_span_tokens", 3))
+                if not 0 <= plan_offset < min_plan_len:
+                    raise ValueError("Result plan fork must be within its minimum span")
                 pos_plan_r4: List[int] = []
                 neg_plan_r10_pos0: List[int] = []
                 neg_plan_int: List[int] = []
                 for r_idx, (bname_r, lo_r, hi_r) in enumerate(runs_r):
-                    if bname_r != "ModePlan:Result" or hi_r - lo_r < 3:
+                    if bname_r != "ModePlan:Result" or hi_r - lo_r < min_plan_len:
                         continue
                     if self.fit_trajs is not None and self.traj_ids[lo_r] not in self.fit_trajs:
                         continue
@@ -574,16 +577,18 @@ class _SolveInduction:
                         and runs_r[r_idx - 1][0] == "OrientTrunk"
                         and _row_bytes(runs_r[r_idx - 1][1]) in r4_keys
                     )
-                    neg_plan_int.extend(range(lo_r + 1, hi_r))
+                    fork = lo_r + plan_offset
+                    neg_plan_int.extend(range(lo_r, fork))
+                    neg_plan_int.extend(range(fork + 1, hi_r))
                     next_is_nonempty_r10 = (
                         r_idx + 1 < len(runs_r)
                         and runs_r[r_idx + 1][0] == "ModePayload:Result"
                         and runs_r[r_idx + 1][1] in nonempty_r10_starts
                     )
                     if is_r4_plan or next_is_nonempty_r10:
-                        pos_plan_r4.append(lo_r)
+                        pos_plan_r4.append(fork)
                     else:
-                        neg_plan_r10_pos0.append(lo_r)
+                        neg_plan_r10_pos0.append(fork)
                 v_prom_pr4 = self._tok_eff(int(plan_r4_spec["promote_token_id"]))
                 supp_vs_pr4 = [
                     self._tok_eff(int(t))

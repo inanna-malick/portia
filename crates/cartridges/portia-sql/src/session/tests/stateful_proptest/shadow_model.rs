@@ -83,6 +83,8 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
     ]
 }
 
+type RejectedStatements = BTreeMap<String, (crate::SqlWriteOp, &'static str)>;
+
 /// Independent first-principles reference model (`A^⊥` — zero calls to production
 /// `EpistemicSqlGrammarCartridge::legal_modes` or `TaskEpistemicState` helpers).
 #[derive(Debug, Clone)]
@@ -100,8 +102,7 @@ pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) read_tables: BTreeSet<TableName>,
     pub(super) seen_reads_at_version: Option<(u64, BTreeSet<&'static str>)>,
     pub(super) epoch_read_tables_at_version: Option<(u64, BTreeSet<TableName>)>,
-    pub(super) rejected_write_ops_at_version:
-        Option<(u64, BTreeSet<(crate::SqlWriteOp, &'static str)>)>,
+    rejected_write_ops_at_version: Option<(u64, RejectedStatements)>,
     pub(super) unchanged_repeat_read_at_version: Option<u64>,
     pub(super) nonverify_reads_at_version: Option<(u64, u32)>,
     pub(super) ask_answered_in_task: bool,
@@ -153,16 +154,16 @@ impl ShadowSqliteEpistemicModel {
         self.task_probes_executed += 1;
     }
 
-    pub(super) fn observe_rejected_write(&mut self, op: crate::SqlWriteOp, target_table: &'static str) {
+    pub(super) fn observe_rejected_write(&mut self, sql: &str, op: crate::SqlWriteOp, target_table: &'static str) {
         let ver = self.db_version;
         let (ep, ops) = self
             .rejected_write_ops_at_version
-            .get_or_insert_with(|| (ver, BTreeSet::new()));
+            .get_or_insert_with(|| (ver, BTreeMap::new()));
         if *ep != ver {
             ops.clear();
             *ep = ver;
         }
-        ops.insert((op, target_table));
+        ops.insert(sql.trim().to_owned(), (op, target_table));
     }
 
     fn has_unprobed_fk_neighbor(&self, target_table: &str) -> bool {
@@ -294,23 +295,22 @@ impl ShadowSqliteEpistemicModel {
             };
         let unprobed_fk_insert_seal = probe_ok
             && match &self.rejected_write_ops_at_version {
-                Some((ep, ops)) if *ep == self.db_version => ops.iter().any(|(op, tbl)| {
+                Some((ep, ops)) if *ep == self.db_version => ops.values().any(|(op, tbl)| {
                     *op == crate::SqlWriteOp::Insert && self.has_unprobed_fk_neighbor(tbl)
                 }),
                 Some(_) | None => false,
             };
-        let unprobed_rollback_seal = probe_ok
-            && match &self.rejected_write_ops_at_version {
-                Some((ep, ops)) if *ep == self.db_version && !ops.is_empty() => {
-                    repeat_exhausted
-                        || relations_saturated
-                        || ops.iter().any(|(op, tbl)| {
-                            matches!(op, crate::SqlWriteOp::Insert | crate::SqlWriteOp::Delete)
-                                && self.has_unprobed_fk_neighbor(tbl)
-                        })
-                }
-                Some(_) | None => false,
-            };
+        let unprobed_rollback_seal = match &self.rejected_write_ops_at_version {
+            Some((epoch, statements)) if *epoch == self.db_version && !statements.is_empty() => {
+                statements.len() >= 2
+                    || ((repeat_exhausted || relations_saturated) && (probe_ok || !unread_probed_nonempty))
+                    || (probe_ok && statements.values().any(|(op, table)| {
+                        matches!(op, crate::SqlWriteOp::Insert | crate::SqlWriteOp::Delete)
+                            && self.has_unprobed_fk_neighbor(table)
+                    }))
+            }
+            Some(_) | None => false,
+        };
         let blind_rollback =
             self.pending_write == crate::PendingWriteObligation::UnresolvedRollback && !data_observed;
         let write_ok = any_probed

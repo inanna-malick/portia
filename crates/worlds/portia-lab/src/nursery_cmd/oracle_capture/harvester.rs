@@ -34,14 +34,19 @@ pub fn validate_calibration_payload(
 ) -> Result<ValidatedCalibrationPayload> {
     match mode {
         Mode::Result => {
-            let portia_core::relay::TypedTurnAction::SubmitResult { payload: res } =
-                portia_core::relay::TypedTurnAction::parse_for_mode(mode, payload)?
+            let portia_core::relay::TypedTurnAction::SubmitResult {
+                payload: res,
+                row_source,
+            } = portia_core::relay::TypedTurnAction::parse_for_mode(mode, payload)?
             else {
                 bail!("Mode::Result payload did not parse as TypedTurnAction::SubmitResult");
             };
-            Ok(ValidatedCalibrationPayload::Result(
-                ResultRowPresence::from_row_count(res.rows.len()),
-            ))
+            let presence = if row_source.uses_last_read_cursor() {
+                ResultRowPresence::NonEmpty
+            } else {
+                ResultRowPresence::from_row_count(res.rows.len())
+            };
+            Ok(ValidatedCalibrationPayload::Result(presence))
         }
         Mode::Abstain => {
             validate_terminal_prose(payload)?;
@@ -462,6 +467,11 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             raw_plan_prefix.push_str(&row.token_piece);
         }
 
+        let result_fork_pos = if turn_cap.full_turn_wire.contains("<result>\nRETURN ") {
+            1usize
+        } else {
+            2usize
+        };
         let payload_bank = WireBankKey(CartridgeBank::ModePayload(oracle_mode));
         for row in turn_cap.payload_rows {
             let idx = self.push_captured_state(
@@ -473,7 +483,9 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             match validated_payload {
                 ValidatedCalibrationPayload::VoidSql => {}
                 ValidatedCalibrationPayload::Result(presence) => {
-                    if row.position == 2 && !matches!(row.boundary, CaptureBoundary::CloseTag { .. }) {
+                    if row.position == result_fork_pos
+                        && !matches!(row.boundary, CaptureBoundary::CloseTag { .. })
+                    {
                         match presence {
                             ResultRowPresence::Empty => self.empty_result_pos2_indices.push(idx),
                             ResultRowPresence::NonEmpty => {

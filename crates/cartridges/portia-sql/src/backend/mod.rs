@@ -64,22 +64,25 @@ pub enum SqlStreamLimitHit {
 impl SqlStreamLimitHit {
     #[must_use]
     pub fn describe(&self, returned_rows: usize) -> String {
-        match self {
-            Self::MaxRows { limit } => format!(
-                "execution_budget_truncated: max_materialized_rows={limit} reached after {returned_rows} rows"
-            ),
+        let limit = match self {
+            Self::MaxRows { limit } => format!("max_materialized_rows={limit} reached"),
             Self::MaxBytes {
                 limit_bytes,
                 materialized_bytes,
             } => format!(
-                "execution_budget_truncated: max_materialized_bytes={limit_bytes} reached at {materialized_bytes} bytes ({returned_rows} rows)"
+                "max_materialized_bytes={limit_bytes} reached at {materialized_bytes} bytes"
             ),
             Self::MaxElapsed {
                 limit_ms,
                 elapsed_ms,
             } => format!(
-                "execution_budget_truncated: max_elapsed_ms={limit_ms} reached at {elapsed_ms}ms ({returned_rows} rows)"
+                "max_elapsed_ms={limit_ms} reached at {elapsed_ms}ms"
             ),
+        };
+        if returned_rows == 0 {
+            format!("execution_budget_truncated: {limit} before the first row")
+        } else {
+            format!("execution_budget_truncated: {limit} after {returned_rows} rows")
         }
     }
 }

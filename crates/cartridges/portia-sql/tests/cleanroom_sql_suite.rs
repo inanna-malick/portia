@@ -113,9 +113,12 @@ fn test_compositional_sql_predicate_edsl_and_check_constraints() {
     let check_conn = SqlxMultiDbBackend::open_in_memory().unwrap();
     check_conn
         .execute_raw_setup(
-            "CREATE TABLE cryo_ballast_reservoirs (
+            "CREATE TABLE modules (module_id INTEGER PRIMARY KEY);
+             CREATE TABLE cryo_ballast_reservoirs (
                 reservoir_id INTEGER PRIMARY KEY,
+                module_id INTEGER REFERENCES modules ON DELETE CASCADE,
                 cell_code TEXT NOT NULL CHECK (cell_code LIKE 'CELL-%'),
+                label TEXT COLLATE NOCASE CONSTRAINT chk_label CHECK (label != 'unknown'),
                 reserve_liters INTEGER NOT NULL CHECK (reserve_liters >= 0),
                 CONSTRAINT chk_cap CHECK (reserve_liters <= 5000 AND cell_code != 'DECOMMISSIONED')
             );",
@@ -130,7 +133,9 @@ fn test_compositional_sql_predicate_edsl_and_check_constraints() {
         col("reserve_liters").le(5000) & col("cell_code").ne_str("DECOMMISSIONED")
     );
     let skipped = check_graph.skipped_checks_for("cryo_ballast_reservoirs");
-    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped.len(), 2);
     assert_eq!(skipped[0].constraint_name.as_deref(), Some("cell_code"));
     assert!(skipped[0].raw_expr_sql.contains("LIKE"));
+    assert_eq!(skipped[1].constraint_name.as_deref(), Some("chk_label"));
+    assert!(skipped[1].reason.to_ascii_lowercase().contains("collat"));
 }

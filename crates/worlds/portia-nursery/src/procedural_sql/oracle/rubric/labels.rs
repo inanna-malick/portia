@@ -366,6 +366,27 @@ pub(super) fn format_abstain_payload_for_display(payload: &str) -> String {
 }
 
 pub(super) fn decode_wire_string_field(wire: &str, field: &str) -> Option<String> {
+    if let Ok(parsed) = portia_sql::session::parse_sql_tool_response_wire(wire) {
+        match (field, parsed) {
+            (
+                "clarification",
+                portia_sql::session::ParsedSqlToolResponse::AskClarified { clarification },
+            ) => return Some(clarification),
+            ("clarification", portia_sql::session::ParsedSqlToolResponse::AskNudged { message }) => {
+                return Some(message)
+            }
+            (
+                "operator_note",
+                portia_sql::session::ParsedSqlToolResponse::WriteRejectedWithFeedback {
+                    operator_note,
+                },
+            ) => return Some(operator_note),
+            ("error", portia_sql::session::ParsedSqlToolResponse::Error { message }) => {
+                return Some(message)
+            }
+            _ => {}
+        }
+    }
     let val =
         portia_runtime::ObservationWireChunk::decode_tool_response::<serde_json::Value>(wire)
             .ok()?;

@@ -26,6 +26,7 @@ use super::select_scoping::{
 pub(super) struct CrossTableColumnSets<'a> {
     pub strictly_numeric: Vec<&'a str>,
     pub strictly_boolean: Vec<&'a str>,
+    pub strictly_text: Vec<&'a str>,
     pub strictly_non_numeric: Vec<&'a str>,
     pub homonym_mixed: Vec<&'a str>,
 }
@@ -35,10 +36,11 @@ pub(super) struct CrossTableColumnSets<'a> {
 pub(super) enum SelectExprColumnPartition {
     /// Fallback when `schemas` is empty or any table lacks column schemas.
     AllUntyped,
-    /// Schema-typed partition across numeric, Postgres boolean, and general non-numeric columns.
+    /// Schema-typed partition across numeric, strict `TEXT`, Postgres boolean, and general non-numeric columns.
     Typed {
         num_term_def: Option<String>,
         non_num_term_def: Option<String>,
+        text_term_def: Option<String>,
         bool_term_def: Option<String>,
     },
 }
@@ -68,7 +70,8 @@ where
 {
     let mut seen_num_keys = BTreeSet::new();
     let mut seen_bool_keys = BTreeSet::new();
-    let mut seen_other_keys = BTreeSet::new();
+    let mut seen_text_keys = BTreeSet::new();
+    let mut seen_non_text_other_keys = BTreeSet::new();
 
     for col in cols.clone() {
         let trimmed = col.name.trim();
@@ -80,8 +83,10 @@ where
             seen_num_keys.insert(key);
         } else if is_postgres_strict_boolean(col.col_type, dialect) {
             seen_bool_keys.insert(key);
+        } else if col.col_type.is_text() {
+            seen_text_keys.insert(key);
         } else {
-            seen_other_keys.insert(key);
+            seen_non_text_other_keys.insert(key);
         }
     }
 
@@ -92,14 +97,22 @@ where
             continue;
         }
         let key = column_homonym_key(trimmed, dialect);
+        let in_text = seen_text_keys.contains(&key);
+        let in_non_text_other = seen_non_text_other_keys.contains(&key);
+        let in_other = in_text || in_non_text_other;
         match (
             seen_num_keys.contains(&key),
             seen_bool_keys.contains(&key),
-            seen_other_keys.contains(&key),
+            in_other,
         ) {
             (true, false, false) => sets.strictly_numeric.push(trimmed),
             (false, true, false) => sets.strictly_boolean.push(trimmed),
-            (false, false, true) => sets.strictly_non_numeric.push(trimmed),
+            (false, false, true) => {
+                sets.strictly_non_numeric.push(trimmed);
+                if in_text && !in_non_text_other {
+                    sets.strictly_text.push(trimmed);
+                }
+            }
             (true, true, false)
             | (true, false, true)
             | (false, true, true)
@@ -140,6 +153,11 @@ pub(super) fn classify_typed_column_partition(
         .chain(sets.homonym_mixed.iter().copied());
     let non_num_term_def =
         compile_schema_ident_terminal(general_cols, "SCHEMA_NON_NUM_COLUMN_IDENT", dialect);
+    let text_term_def = compile_schema_ident_terminal(
+        sets.strictly_text.iter().copied(),
+        "SCHEMA_STR_COLUMN_IDENT",
+        dialect,
+    );
     let bool_term_def = compile_schema_ident_terminal(
         sets.strictly_boolean.iter().copied(),
         "SCHEMA_BOOL_COLUMN_IDENT",
@@ -152,6 +170,7 @@ pub(super) fn classify_typed_column_partition(
         SelectExprColumnPartition::Typed {
             num_term_def,
             non_num_term_def,
+            text_term_def,
             bool_term_def,
         }
     }
@@ -188,12 +207,14 @@ pub(super) fn emit_typed_expr_rules(
             ScopedColumnTyping {
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(non_num_ref.to_string()),
+                text_col_ref_rhs: Some(non_num_ref.to_string()),
                 bool_col_ref_rhs: None,
             }
         }
         SelectExprColumnPartition::Typed {
             num_term_def,
             non_num_term_def,
+            text_term_def,
             bool_term_def,
         } => {
             if let Some(def) = num_term_def {
@@ -202,6 +223,10 @@ pub(super) fn emit_typed_expr_rules(
             }
             if let Some(def) = non_num_term_def {
                 out.push_str("non_num_column_name\t: SCHEMA_NON_NUM_COLUMN_IDENT\n");
+                terminal_defs.push(def.clone());
+            }
+            if let Some(def) = text_term_def {
+                out.push_str("text_column_name\t: SCHEMA_STR_COLUMN_IDENT\n");
                 terminal_defs.push(def.clone());
             }
             if let Some(def) = bool_term_def {
@@ -221,6 +246,12 @@ pub(super) fn emit_typed_expr_rules(
                     "qual_non_num_col",
                     "non_num_column_name",
                 ),
+                text_col_ref_rhs: compose_top_col_ref_rhs(
+                    text_term_def.is_some(),
+                    qual_rules.has_qual_text,
+                    "qual_text_col",
+                    "text_column_name",
+                ),
                 bool_col_ref_rhs: compose_top_col_ref_rhs(
                     bool_term_def.is_some(),
                     qual_rules.has_qual_bool,
@@ -237,9 +268,16 @@ pub(super) fn emit_typed_expr_rules(
 
     let has_arith_col =
         top_typing.num_col_ref_rhs.is_some() || top_typing.non_num_col_ref_rhs.is_some();
+    let has_text = top_typing.text_col_ref_rhs.is_some();
     let has_bool = top_typing.bool_col_ref_rhs.is_some();
 
     let subq_col_piece = if has_arith_col { " | col_ref" } else { "" };
+    let subq_str_func_piece = if has_text { " | str_func_call" } else { "" };
+    let subq_sc_func_rhs = if has_text {
+        "sc_function_call | sc_str_func_call"
+    } else {
+        "sc_function_call"
+    };
     let subq_bool_head = if has_bool { "bool_cmp_expr | " } else { "" };
     let subq_sc_bool_head = if has_bool { "sc_bool_cmp_expr | " } else { "" };
     let mut subq_grp_parts = Vec::with_capacity(4);
@@ -256,16 +294,19 @@ pub(super) fn emit_typed_expr_rules(
     let _ = writeln!(
         out,
         concat!(
+            "subq_sc_func\t: {subq_sc_func}\n",
             "subq_cmp\t: {b_head}subq_add ( cmp_op subq_add | IS_PRED | LIKE_OP subq_add | BETWEEN_OP subq_add K_AND subq_add | IN_OP \"(\" subq_expr ( \",\" subq_expr )* \")\" )?\n",
-            "subq_flat_atom\t: literal_value | function_call{col_piece} | CAST_OPEN subq_expr K_AS type_name \")\"\n",
-            "subq_atom\t: literal_value | function_call{col_piece} | \"(\" subq_flat_expr \")\" | CAST_OPEN subq_expr K_AS type_name \")\"\n",
+            "subq_flat_atom\t: literal_value | function_call{str_piece}{col_piece} | CAST_OPEN subq_expr K_AS type_name \")\"\n",
+            "subq_atom\t: literal_value | function_call{str_piece}{col_piece} | \"(\" subq_flat_expr \")\" | CAST_OPEN subq_expr K_AS type_name \")\"\n",
             "subq_sc_cmp\t: {sc_b_head}subq_sc_add ( cmp_op subq_sc_add | IS_PRED | LIKE_OP subq_sc_add | BETWEEN_OP subq_sc_add K_AND subq_sc_add | IN_OP \"(\" subq_sc_expr ( \",\" subq_sc_expr )* \")\" )?\n",
             "subq_sc_flat_atom : literal_value | subq_sc_func{col_piece} | CAST_OPEN subq_sc_expr K_AS type_name \")\"\n",
             "subq_sc_atom\t: literal_value | subq_sc_func{col_piece} | \"(\" subq_sc_flat_expr \")\" | CAST_OPEN subq_sc_expr K_AS type_name \")\"\n",
             "subq_sc_grp\t: {grp_rhs}"
         ),
+        subq_sc_func = subq_sc_func_rhs,
         b_head = subq_bool_head,
         sc_b_head = subq_sc_bool_head,
+        str_piece = subq_str_func_piece,
         col_piece = subq_col_piece,
         grp_rhs = subq_grp_parts.join(" | "),
     );

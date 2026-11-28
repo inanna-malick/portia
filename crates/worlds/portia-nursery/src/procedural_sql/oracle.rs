@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use portia_core::Mode;
 use portia_sql::SqlScalar;
-use portia_sql::session::{format_observation_wire_chunk, DriverObservation};
+use portia_sql::session::{format_observation_wire_chunk, DriverObservation, ObservationOperation, ReadPurpose};
 use portia_sql::{collect_read_tables_via_sqlite_authorizer, DbTarget, SqlxMultiDbBackend};
 
 mod rubric;
@@ -296,7 +296,8 @@ fn read_tables<'a>(
 pub struct LineageReplayReceipt {
     pub inherited_history: Vec<PublicRoomEvidence>,
     pub observed_steps: Vec<ObservedTurnStep>,
-    pub harvested_prefixes: Vec<(EpistemicRuleTag, String)>,
+    /// Model-visible prefix and purpose of the latest successful read in the same room.
+    pub harvested_prefixes: Vec<(EpistemicRuleTag, String, Option<ReadPurpose>)>,
 }
 
 /// Replay `tree`'s full root-to-`node_id` lineage through a real `LiveSqlSessionDriver` (`yolo = false`
@@ -359,6 +360,7 @@ pub fn replay_lineage_on_live_driver(
         ));
 
         let mut node_steps = Vec::with_capacity(node.reference_steps.len());
+        let mut prior_read = None;
         for step in &node.reference_steps {
             let legal = driver.legal_modes()?;
             if !legal.as_slice().contains(&step.mode) {
@@ -378,9 +380,12 @@ pub fn replay_lineage_on_live_driver(
                         step.mode
                     );
                 }
-                harvested_prefixes.push((rule, wire.clone()));
+                harvested_prefixes.push((rule, wire.clone(), prior_read));
             }
-            let obs_step = execute_reference_step_on_driver(&mut driver, &mut wire, step)?;
+            let (obs_step, read_purpose) = execute_reference_step_on_driver(&mut driver, &mut wire, step)?;
+            if read_purpose.is_some() {
+                prior_read = read_purpose;
+            }
             node_steps.push(obs_step);
         }
         if wave_idx + 1 == lineage.len() {
@@ -403,7 +408,7 @@ fn execute_reference_step_on_driver(
     driver: &mut portia_sql::session::LiveSqlSessionDriver,
     wire: &mut String,
     step: &ReferenceTurnStep,
-) -> Result<EvidenceTurn> {
+) -> Result<(EvidenceTurn, Option<ReadPurpose>)> {
     let plan_line = step.grounded_plan_line();
     let asst_turn: String = portia_runtime::emit_replay_spans_for_turn(
         0,
@@ -417,6 +422,7 @@ fn execute_reference_step_on_driver(
     .collect();
     wire.push_str(&asst_turn);
     let observation_start = wire.len();
+    let mut read_purpose = None;
     let action = match (&step.harvest_role, &step.driver_effect) {
         (_, StepDriverEffect::ChitchatYield) => {
             ObservedTurnStep::accepted(step.mode, step.payload.clone())
@@ -480,12 +486,17 @@ fn execute_reference_step_on_driver(
             if !matches!(step.mode, Mode::Result | Mode::Abstain) && !obs.is_chat_continuation {
                 wire.push_str(format_observation_wire_chunk(&obs)?.as_str());
             }
+            if let Some(ObservationOperation::SqlRead(purpose)) = obs.operation {
+                read_purpose = Some(purpose);
+            }
             if step.mode == Mode::Ask {
                 observed_ask(&step.payload, &reply_str)
+            } else if let Some(resolved) = obs.resolved_result {
+                ObservedTurnStep::resolved_result(&step.payload, *resolved)
             } else {
                 ObservedTurnStep::accepted(step.mode, step.payload.clone())
             }
         }
     };
-    Ok(EvidenceTurn::from_recorded(action, &wire[observation_start..]))
+    Ok((EvidenceTurn::from_recorded(action, &wire[observation_start..]), read_purpose))
 }

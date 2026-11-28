@@ -23,10 +23,14 @@ pub use ask_protocol::{
     WriteConfirmReply, WriteConfirmState,
 };
 pub use observation::{
-    format_live_schema_summary, format_observation_wire_chunk, strip_markdown_code_fence,
+    format_ddl_ident, format_fk_violation_hint, format_live_schema_summary,
+    format_observation_wire_chunk, format_psql_cell, format_psql_read_body, format_psql_row_line,
+    parse_sql_tool_response_wire, project_wire_read_cells, render_describe_table_ddl_sketch,
+    render_describe_tables_ddl_sketch, render_show_tables_catalog_sql, strip_markdown_code_fence,
     wire_visible_read_rows, ColumnSchemaInfo, DriverObservation, EpistemicDomainEnv,
-    EpisodeObservation, ObservationOperation, ReadPurpose, TableSchemaInfo, WriteCommitReceipt,
-    MAX_REPEATED_READ_INLINE_ROWS, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
+    EpisodeObservation, ObservationOperation, ParsedSqlToolResponse, ReadPurpose, TableSchemaInfo,
+    WriteCommitReceipt, MAX_REPEATED_READ_INLINE_ROWS,
+    witnessed_describe_prefix, DESCRIBE_BODY_BYTES, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
 };
 pub use plan_synth::{synthesize_step_grounded_plan_line, MAX_SYNTHESIZED_PLAN_CHARS};
 pub use portia_core::{PriorReadState, ResultRowPresence, SessionPolicyError, SessionWritePolicy};

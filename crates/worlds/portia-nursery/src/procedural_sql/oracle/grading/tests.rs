@@ -58,6 +58,46 @@ fn make_room(
 }
 
 #[test]
+fn recorded_probe_blocks_override_entering_memory_until_the_omitted_table_is_seen() {
+    let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
+    let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    node.transition.entering.memory.probed_tables = ["first_table".into(), "second_table".into()].into();
+    let setup = format!("CREATE TABLE first_table(first_{} TEXT); CREATE TABLE second_table(hidden_label TEXT, second_{} TEXT);", "x".repeat(18_000), "x".repeat(18_000));
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    let db = driver.backend();
+    let rescued = archive::SessionEpistemicLedger::new(&world, &node, &[], db).unwrap();
+    assert!(rescued.disclosed_identifiers_lower.contains("hidden_label"));
+    let rooms: Vec<_> = ["DESCRIBE first_table, second_table;", "DESCRIBE second_table;"].into_iter().map(|sql| {
+        let obs = driver.execute_turn(Mode::Probe, sql, |_| unreachable!());
+        assert!(obs.ok, "{:?}", obs.error);
+        let wire = portia_sql::session::format_observation_wire_chunk(&obs).unwrap();
+        PublicRoomEvidence::Room { request: String::new(), turns: vec![EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &wire)] }
+    }).collect();
+    for count in [1, 2] {
+        let replay = archive::SessionEpistemicLedger::new(&world, &node, &rooms[..count], driver.backend()).unwrap();
+        assert!(replay.session_probed_tables.contains("first_table"));
+        assert_eq!(replay.session_probed_tables.contains("second_table"), count == 2);
+        assert_eq!(replay.disclosed_identifiers_lower.contains("hidden_label"), count == 2);
+    }
+}
+
+#[test]
+fn replay_keeps_the_prior_cursor_after_an_indivisible_first_row_or_header_overflows() {
+    let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let db = world.open_in_memory().unwrap();
+    let mut ledger = archive::SessionEpistemicLedger::new(&world, &node, &[], &db).unwrap();
+    let sql = "SELECT 7 AS seen";
+    let initial = archive::completed_page(&db, sql).unwrap().unwrap();
+    ledger.record_current_read(0, sql, initial.clone());
+    let columns = vec!["printf('%0480d', 7)"; 45].join(", ");
+    for oversized in [format!("SELECT {columns}"), format!("SELECT 1 AS \"{}\" WHERE 0", "h".repeat(9_000))] {
+        assert!(archive::completed_page(&db, &oversized).unwrap().is_none());
+        assert_eq!(ledger.last_current_task_read_relation(), Some(&initial.relation));
+    }
+}
+
+#[test]
 fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints() {
     let blind_ro = SessionEnvelope {
         access_mode: SessionAccessMode::ReadOnly,
@@ -260,6 +300,7 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
         required_tables: vec![w.primary_table.clone()],
     };
     let empty_res = ObservedTurnStep::Result {
+        row_source: portia_sql::ResultRowSource::ExplicitRows,
         payload: ResultPayload {
             rows: Vec::new(),
             summary: "No matching rows found.".into(),
@@ -519,6 +560,7 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
     let c_cnt = qi(&child.counted_col);
 
     let empty_res = ObservedTurnStep::Result {
+        row_source: portia_sql::ResultRowSource::ExplicitRows,
         payload: ResultPayload {
             rows: Vec::new(),
             summary: "No matching record found.".into(),
