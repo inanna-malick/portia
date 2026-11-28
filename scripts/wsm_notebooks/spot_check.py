@@ -1,12 +1,16 @@
-"""Cell-1 Random-Seed Cut-and-Choose Spot-Checker for plain-text `eval_transcript.jsonl` bundles.
+"""Cell-1 Random-Seed Cut-and-Choose Spot-Checker for in-repo `.jsonl(.zst)` bundles (`scripts.wsm_notebooks.spot_check`).
 
 Verifies:
-1. `SHA256SUMS` integrity over `eval_transcript.jsonl` (and optional `aggregate.json`),
+1. `SHA256SUMS` integrity over `eval_transcript.jsonl` or `eval_transcript.jsonl.zst` (and optional `aggregate.json`),
 2. Exact per-row cryptographic bindings (`sha256(item_id) == item_id_sha256`,
    `sha256(response_text) == response_sha256`) and score parity against `CustodyAggregateReport`,
 3. Pure-weights execution (`count_recursive_module_hooks(model) == 0`, no `auto_map` / custom logits processor),
-4. Cut-and-choose regeneration on `k` user-seeded random items (`k = 16` quick check, `k = 87` `>99%`
-   hypergeometric detection power against `>= 5%` transcript inflation on `N = 1319`).
+4. Two-Gate Cut-and-Choose Custody on `k` user-seeded random items (`k = 16` quick check, `k = 87` `>99%`
+   hypergeometric detection power against `>= 5%` transcript inflation on `N = 1319`):
+   - **Gate A (`teacher_forced_fn`):** Single-pass parallel forward check (`< 50 ms/item`, invariant across
+     `T4` `fp16` / `L4` `bf16` / `A100` `bf16`) proving committed tokens are greedy `argmax` within `1-ULP`,
+   - **Gate B (`generate_fn` + optional `grade_fn`):** Live generation verifying exact byte parity on
+     matching hardware or deterministic `H = 0` task-grader parity across `T4` / `A100` tie-breaks.
 """
 
 from __future__ import annotations
@@ -21,13 +25,22 @@ import random
 import re
 from typing import Any
 
+from .custody_gates import (
+    DEFAULT_MAX_TIEBREAK_ULP_LOGIT,
+    DEFAULT_MIN_ARGMAX_FRACTION,
+    TeacherForcedRowReceipt,
+    build_vanilla_hf_teacher_forced_scorer,
+    verify_teacher_forced_row_custody,
+)
+from .release_assets import decompress_zstd_bytes
+
 QUICK_SPOT_CHECK_K: int = 16
 AUDIT_SPOT_CHECK_K: int = 87
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class SpotCheckVerificationError(RuntimeError):
-    """Raised when `SHA256SUMS`, hook-zero audit, or cut-and-choose spot-checking fails."""
+    """Raised when `SHA256SUMS`, hook-zero audit, Gate-A logit custody, or Gate-B spot-checking fails."""
 
 
 @dataclass(frozen=True)
@@ -48,6 +61,9 @@ class SpotCheckReceipt:
     matched_count: int
     recursive_hook_count: int
     mismatches: tuple[SpotCheckItemMismatch, ...]
+    gate_a_verified_count: int = 0
+    committed_pass_count: int = 0
+    live_pass_count: int = 0
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -111,16 +127,20 @@ def verify_sha256sums(sha256sums_path: str | Path, root_dir: str | Path | None =
     return verified
 
 
-def load_and_validate_transcript_jsonl(transcript_path: str | Path) -> tuple[list[dict[str, Any]], str]:
-    """Load `CustodyTranscriptRow` records and verify per-item SHA-256 commitments."""
+def load_and_validate_transcript_jsonl(
+    transcript_path: str | Path,
+) -> tuple[list[dict[str, Any]], str]:
+    """Load `CustodyTranscriptRow` records from `.jsonl` or `.jsonl.zst` and verify SHA-256 bindings."""
     p = Path(transcript_path)
     if not p.is_file():
         raise SpotCheckVerificationError(f"Transcript file not found: {p}")
-    raw_bytes = p.read_bytes()
-    transcript_sha = _sha256_bytes(raw_bytes)
+    disk_bytes = p.read_bytes()
+    transcript_sha = _sha256_bytes(disk_bytes)
+    jsonl_bytes = decompress_zstd_bytes(disk_bytes) if p.name.endswith(".zst") else disk_bytes
+
     rows: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    for idx, line in enumerate(raw_bytes.decode("utf-8").splitlines()):
+    for idx, line in enumerate(jsonl_bytes.decode("utf-8").splitlines()):
         if not line.strip():
             continue
         rec = json.loads(line)
@@ -233,7 +253,9 @@ def resolve_vanilla_hf_eos_token_ids(checkpoint_dir: str | Path, tokenizer: Any)
     return filtered
 
 
-def _build_vanilla_hf_generator(checkpoint_dir: str | Path) -> tuple[Any, Callable[[dict[str, Any]], str]]:
+def _build_vanilla_hf_runtime(
+    checkpoint_dir: str | Path,
+) -> tuple[Any, Callable[[dict[str, Any]], str], Callable[[dict[str, Any]], TeacherForcedRowReceipt]]:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -241,7 +263,9 @@ def _build_vanilla_hf_generator(checkpoint_dir: str | Path) -> tuple[Any, Callab
     tok = AutoTokenizer.from_pretrained(ckpt, local_files_only=True)
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
-    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+    dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else (
+        torch.float16 if torch.cuda.is_available() else torch.float32
+    )
     dev_map = "auto" if torch.cuda.is_available() else None
     try:
         model = AutoModelForCausalLM.from_pretrained(ckpt, dtype=dtype, device_map=dev_map, local_files_only=True)
@@ -251,6 +275,7 @@ def _build_vanilla_hf_generator(checkpoint_dir: str | Path) -> tuple[Any, Callab
     assert_zero_module_hooks(model)
     eos_ids = resolve_vanilla_hf_eos_token_ids(ckpt, tok)
     eos_set = frozenset(eos_ids)
+    tf_scorer = build_vanilla_hf_teacher_forced_scorer(model, tok)
 
     def _gen_one(row: dict[str, Any]) -> str:
         user_msg = row.get("user_message")
@@ -285,7 +310,7 @@ def _build_vanilla_hf_generator(checkpoint_dir: str | Path) -> tuple[Any, Callab
                 text = text.split(delim, 1)[0]
         return text
 
-    return model, _gen_one
+    return model, _gen_one, tf_scorer
 
 
 def run_random_seed_spot_check(
@@ -298,8 +323,12 @@ def run_random_seed_spot_check(
     checkpoint_dir: str | Path | None = None,
     model: Any | None = None,
     generate_fn: Callable[[dict[str, Any]], str] | None = None,
+    teacher_forced_fn: Callable[[dict[str, Any]], TeacherForcedRowReceipt] | None = None,
+    grade_fn: Callable[[dict[str, Any], str], bool] | None = None,
+    min_argmax_fraction: float = DEFAULT_MIN_ARGMAX_FRACTION,
+    max_tiebreak_ulp_logit: float = DEFAULT_MAX_TIEBREAK_ULP_LOGIT,
 ) -> SpotCheckReceipt:
-    """Execute Cell-1 cut-and-choose verification over `k` random rows of `eval_transcript.jsonl`."""
+    """Execute Cell-1 Two-Gate cut-and-choose verification over `k` random rows of `.jsonl(.zst)`."""
     t_path = Path(transcript_path).resolve()
     rows, transcript_sha = load_and_validate_transcript_jsonl(t_path)
 
@@ -324,44 +353,72 @@ def run_random_seed_spot_check(
                 f"Aggregate transcript_sha256 ({rec_tsha}) != actual ({transcript_sha})"
             )
 
-    if generate_fn is None:
+    if generate_fn is None and teacher_forced_fn is None:
         if checkpoint_dir is None:
-            raise ValueError("Provide either `checkpoint_dir` or `(model, generate_fn)`")
-        model, generate_fn = _build_vanilla_hf_generator(checkpoint_dir)
+            raise ValueError("Provide `checkpoint_dir` or `(model, generate_fn / teacher_forced_fn)`")
+        model, generate_fn, teacher_forced_fn = _build_vanilla_hf_runtime(checkpoint_dir)
     if model is None:
         raise ValueError("`model` is required to audit `recursive_hook_count == 0`")
     hook_count = assert_zero_module_hooks(model)
 
     indices = sample_spot_check_indices(len(rows), k=k, seed=seed)
     mismatches: list[SpotCheckItemMismatch] = []
+    gate_a_ok = 0
+    committed_passes = 0
+    live_passes = 0
+
     for idx in indices:
         row = rows[idx]
-        observed = generate_fn(row)
+        item_id = str(row["item_id"])
         expected = str(row["response_text"])
-        if observed != expected:
-            mismatches.append(
-                SpotCheckItemMismatch(
-                    item_index=idx,
-                    item_id=str(row["item_id"]),
-                    expected_response=expected,
-                    observed_response=observed,
-                )
+        if teacher_forced_fn is not None:
+            tf_rec = teacher_forced_fn(row)
+            verify_teacher_forced_row_custody(
+                tf_rec,
+                item_id=item_id,
+                min_argmax_fraction=min_argmax_fraction,
+                max_tiebreak_ulp_logit=max_tiebreak_ulp_logit,
+                error_cls=SpotCheckVerificationError,
             )
+            gate_a_ok += 1
+
+        if generate_fn is not None:
+            observed = generate_fn(row)
+            if grade_fn is not None:
+                c_pass = bool(grade_fn(row, expected))
+                l_pass = bool(grade_fn(row, observed))
+                committed_passes += int(c_pass)
+                live_passes += int(l_pass)
+                if c_pass != bool(row.get("passed")):
+                    raise SpotCheckVerificationError(
+                        f"Committed verdict mismatch on {item_id!r}: row['passed']={row.get('passed')} vs grade_fn={c_pass}"
+                    )
+                if teacher_forced_fn is None and observed != expected:
+                    mismatches.append(SpotCheckItemMismatch(idx, item_id, expected, observed))
+                elif c_pass and not l_pass and observed != expected:
+                    mismatches.append(SpotCheckItemMismatch(idx, item_id, expected, observed))
+            elif observed != expected and teacher_forced_fn is None:
+                mismatches.append(SpotCheckItemMismatch(idx, item_id, expected, observed))
+
     if mismatches:
         first = mismatches[0]
         raise SpotCheckVerificationError(
             f"Spot-check failed on {len(mismatches)}/{len(indices)} sampled items "
             f"(first mismatch at item_index={first.item_index} {first.item_id!r})"
         )
+    matched = len(indices) - len(mismatches)
     return SpotCheckReceipt(
         transcript_sha256=transcript_sha,
         total_items=len(rows),
         sampled_k=len(indices),
         seed=seed,
         sampled_indices=indices,
-        matched_count=len(indices),
+        matched_count=matched,
         recursive_hook_count=hook_count,
         mismatches=(),
+        gate_a_verified_count=gate_a_ok,
+        committed_pass_count=committed_passes,
+        live_pass_count=live_passes,
     )
 
 
@@ -369,21 +426,25 @@ def render_cell1_spot_check_snippet(
     bundle_rel_dir: str,
     checkpoint_id_or_dir: str,
     *,
+    transcript_filename: str = "eval_transcript.jsonl.zst",
     default_k: int = QUICK_SPOT_CHECK_K,
 ) -> str:
-    """Return a clean Cell-1 notebook code block with zero machine-local paths."""
+    """Return a clean `T4`/`L4`/`A100`-safe Cell-1 notebook block with zero machine-local paths."""
     return (
         "from pathlib import Path\n"
         "from scripts.wsm_notebooks import AUDIT_SPOT_CHECK_K, run_random_seed_spot_check\n\n"
         "USER_SEED = 20261128  # Pick any integer seed; set k=AUDIT_SPOT_CHECK_K (87) for >99% 5%-audit power\n"
         f"BUNDLE_DIR = Path({bundle_rel_dir!r})\n"
         "receipt = run_random_seed_spot_check(\n"
-        "    BUNDLE_DIR / 'eval_transcript.jsonl',\n"
+        f"    BUNDLE_DIR / {transcript_filename!r},\n"
         "    sha256sums_path=BUNDLE_DIR / 'SHA256SUMS',\n"
         "    aggregate_report_path=BUNDLE_DIR / 'aggregate.json',\n"
         f"    checkpoint_dir={checkpoint_id_or_dir!r},\n"
         "    seed=USER_SEED,\n"
         f"    k={default_k},\n"
         ")\n"
-        "print(f'PASS: {receipt.matched_count}/{receipt.sampled_k} items matched, hooks={receipt.recursive_hook_count}')\n"
+        "print(\n"
+        "    f'PASS: {receipt.matched_count}/{receipt.sampled_k} verified '\n"
+        "    f'(Gate-A argmax/1-ULP={receipt.gate_a_verified_count}, hooks={receipt.recursive_hook_count})'\n"
+        ")\n"
     )

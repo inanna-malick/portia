@@ -1,5 +1,23 @@
-"""Notebook verification helpers for plain-text WSM evaluation bundles (`scripts.wsm_notebooks`)."""
+"""Notebook verification helpers for in-repo `.jsonl(.zst)` bundles & GitHub Release cartridges."""
 
+from .custody_gates import (
+    DEFAULT_MAX_FIVE_GRAM_JACCARD,
+    DEFAULT_MAX_TIEBREAK_ULP_LOGIT,
+    DEFAULT_MIN_ARGMAX_FRACTION,
+    FiveGramLeakageReceipt,
+    TeacherForcedRowReceipt,
+    build_vanilla_hf_teacher_forced_scorer,
+    score_token_logit_deltas,
+    verify_calibration_five_gram_disjointness,
+    verify_teacher_forced_row_custody,
+)
+from .release_assets import (
+    ReleaseAssetVerificationError,
+    build_github_release_cartridge_url,
+    compress_zstd_bytes,
+    decompress_zstd_bytes,
+    fetch_verified_github_release_cartridge,
+)
 from .spot_check import (
     AUDIT_SPOT_CHECK_K,
     QUICK_SPOT_CHECK_K,
@@ -17,21 +35,49 @@ from .spot_check import (
     verify_sha256sums,
     write_sha256sums,
 )
+from .spot_check_deepswe import (
+    DeepSweContingencyCounts,
+    DeepSweSpotCheckReceipt,
+    assert_patch_excludes_protected_tests,
+    load_and_validate_deepswe_bundle,
+    run_deepswe_spot_check,
+    sample_stratified_deepswe_indices,
+)
 
 __all__ = [
     "AUDIT_SPOT_CHECK_K",
+    "DEFAULT_MAX_FIVE_GRAM_JACCARD",
+    "DEFAULT_MAX_TIEBREAK_ULP_LOGIT",
+    "DEFAULT_MIN_ARGMAX_FRACTION",
+    "DeepSweContingencyCounts",
+    "DeepSweSpotCheckReceipt",
+    "FiveGramLeakageReceipt",
     "QUICK_SPOT_CHECK_K",
+    "ReleaseAssetVerificationError",
     "SpotCheckItemMismatch",
     "SpotCheckReceipt",
     "SpotCheckVerificationError",
+    "TeacherForcedRowReceipt",
+    "assert_patch_excludes_protected_tests",
     "assert_zero_module_hooks",
+    "build_github_release_cartridge_url",
+    "build_vanilla_hf_teacher_forced_scorer",
+    "compress_zstd_bytes",
     "count_recursive_module_hooks",
+    "decompress_zstd_bytes",
+    "fetch_verified_github_release_cartridge",
+    "load_and_validate_deepswe_bundle",
     "load_and_validate_transcript_jsonl",
     "min_samples_for_inflation_detection",
     "render_cell1_spot_check_snippet",
     "resolve_vanilla_hf_eos_token_ids",
+    "run_deepswe_spot_check",
     "run_random_seed_spot_check",
     "sample_spot_check_indices",
+    "sample_stratified_deepswe_indices",
+    "score_token_logit_deltas",
+    "verify_calibration_five_gram_disjointness",
     "verify_sha256sums",
+    "verify_teacher_forced_row_custody",
     "write_sha256sums",
 ]
