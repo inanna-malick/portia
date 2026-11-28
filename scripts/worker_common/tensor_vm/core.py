@@ -149,7 +149,7 @@ def _append_int_frac_ssa(
     return acc, _set_cols(regs, {6: r6, 7: r7})
 
 
-def make_pre_fn(vocab_size: int, enable_latches: bool) -> Callable[..., tuple[torch.Tensor, ...]]:
+def make_pre_fn(vocab_size: int, enable_latches: bool, mode: int = 0) -> Callable[..., tuple[torch.Tensor, ...]]:
     def _pre_fn(
         tids: torch.Tensor,
         act_m: torch.Tensor,
@@ -285,7 +285,8 @@ def make_pre_fn(vocab_size: int, enable_latches: bool) -> Callable[..., tuple[to
         emit_pos = torch.where(echo_more, emit_pos + 1, emit_pos)
         last_emit = torch.where(echo_more, echo_tok, torch.where(echo, -1, last_emit))
         draining = torch.where(echo & (~echo_more), 0, draining)
-        regs = _set_cols(regs, {2: torch.where(echo & (~echo_more) & (regs[:, 2] == 6), 5, regs[:, 2])})
+        if mode != 0:
+            regs = _set_cols(regs, {2: torch.where(echo & (~echo_more) & (regs[:, 2] == 6), 5, regs[:, 2])})
         mis = in_dr & (~echo)
         draining = torch.where(mis, 0, draining)
         emit_pos = torch.where(mis, 0, emit_pos)
@@ -300,6 +301,8 @@ def make_pre_fn(vocab_size: int, enable_latches: bool) -> Callable[..., tuple[to
             last_emit = torch.where(oob_dr, -1, last_emit)
             stack_ram, acc, regs = _reset_lanes_ssa(oob_dr, stack_ram, acc, regs, z_acc, z_regs)
         run_alu = ab & (~echo)
+        if mode == 0:
+            regs = _set_cols(regs, {2: torch.where(run_alu & (regs[:, 2] == 6), 5, regs[:, 2])})
         return (
             row, run_alu, oob_dr, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining, last_emit,
             layout_state, kw_state, struct_state, json_state, counters, kw_counters, turn_state, in_assistant,

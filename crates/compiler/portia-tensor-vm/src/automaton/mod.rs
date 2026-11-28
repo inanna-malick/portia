@@ -33,6 +33,7 @@ pub const TOK_BIT_HAS_FORBIDDEN: i32 = 1 << 1;
 pub const TOK_BIT_IS_STOP: i32 = 1 << 2;
 pub const TOK_BIT_HAS_ASCII_UPPER: i32 = 1 << 3;
 pub const TOK_BIT_HAS_ASCII_LOWER: i32 = 1 << 4;
+pub const TOK_BIT_GLUED_DIGIT: i32 = 1 << 5;
 
 /// Per-lane boolean rule-latch bitflags set during prompt prefill (`in_assistant == 0`).
 pub const LATCH_BAN_COMMAS: i32 = 1 << 0;
@@ -142,6 +143,7 @@ pub struct ConstraintSpec {
 pub struct DynamicLaneConstraints {
     pub in_assistant: bool,
     pub struct_state: i32,
+    pub block_glued_digit_after_drain: bool,
     pub json_state: i32,
     pub latch_flags: i32,
     pub dyn_min_words: i32,
@@ -158,6 +160,7 @@ impl Default for DynamicLaneConstraints {
         Self {
             in_assistant: true,
             struct_state: 0,
+            block_glued_digit_after_drain: false,
             json_state: 0,
             latch_flags: 0,
             dyn_min_words: 0,
@@ -382,6 +385,9 @@ impl CompiledMealyTables {
         }
         if block_stop {
             active_forbid_bits |= TOK_BIT_IS_STOP;
+        }
+        if dyn_c.block_glued_digit_after_drain {
+            active_forbid_bits |= TOK_BIT_GLUED_DIGIT;
         }
 
         let has_dyn_tok_checks = eff_max_w.is_some()

@@ -1,6 +1,7 @@
 use super::{
-    CounterIndex, MealyAutomatonSpec, BASE_LAYOUT_COUNTERS, TOK_BIT_HAS_ASCII_LOWER,
-    TOK_BIT_HAS_ASCII_UPPER, TOK_BIT_HAS_COMMA, TOK_BIT_HAS_FORBIDDEN, TOK_BIT_IS_STOP,
+    CounterIndex, MealyAutomatonSpec, BASE_LAYOUT_COUNTERS, TOK_BIT_GLUED_DIGIT,
+    TOK_BIT_HAS_ASCII_LOWER, TOK_BIT_HAS_ASCII_UPPER, TOK_BIT_HAS_COMMA, TOK_BIT_HAS_FORBIDDEN,
+    TOK_BIT_IS_STOP,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -343,6 +344,9 @@ pub(super) fn compile_layout(
         }
         if piece.iter().any(u8::is_ascii_lowercase) {
             bits |= TOK_BIT_HAS_ASCII_LOWER;
+        }
+        if piece[0].is_ascii_digit() {
+            bits |= TOK_BIT_GLUED_DIGIT;
         }
         tok_constraint_bits[tid] = bits;
 

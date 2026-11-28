@@ -382,7 +382,7 @@ impl AluLaneState {
                 }
                 self.draining_emit = 0;
                 self.last_emitted_tok = -1;
-                if self.alu_state == ALU_AFTER_EQ_DRAIN {
+                if cfg.mode != VmMode::Arithmetic && self.alu_state == ALU_AFTER_EQ_DRAIN {
                     self.alu_state = ALU_AFTER_VALUE;
                 }
                 return (false, 0);
@@ -393,6 +393,9 @@ impl AluLaneState {
             self.emit_len = 0;
             self.last_emitted_tok = -1;
             self.reset_expr(cfg.mode);
+        }
+        if cfg.mode == VmMode::Arithmetic && self.alu_state == ALU_AFTER_EQ_DRAIN {
+            self.alu_state = ALU_AFTER_VALUE;
         }
 
         for &uop in uops {

@@ -362,6 +362,25 @@ fn export_parity_fixtures_when_env_set() {
             ],
         ),
         (
+            "arith_gsm_hard_v3",
+            TensorVmConfig {
+                mode: VmMode::Arithmetic,
+                division_mode: DivisionMode::ExactDecimal,
+                norm_kind: NormWeightKind::Direct,
+                ..TensorVmConfig::default()
+            },
+            [
+                "Total raspberries: 6 x 7077300 + 67 = 42463867.",
+                "Lemons: $1.5 x 2256855 = 3385282.5 each year.",
+                "Rate: $1616598 / 40 hours = 40414.95 per hour.",
+                "Feed: 6887508 cups of feed / 20 chickens = 344375.4 cups.",
+                "Gumballs: 4x + 22 = 90. Known: 4(9913180) + 22 = 39652742.",
+                "Eggs: 2 x (6134941 - 3) = 12269876 + 9 = 12269885.",
+                "Split: $1422094 / 3 = 474031.333333.\n#### 474031.333333",
+                "Alice has 5 apples and Bob has 15 hours - 8 hours = 7 hours.",
+            ],
+        ),
+        (
             "boolean_qwen35_norm",
             TensorVmConfig {
                 mode: VmMode::Boolean,

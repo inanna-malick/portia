@@ -44,6 +44,58 @@ const fn is_word_or_ident_byte(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
 }
 
+/// Classify a `WordChunk` byte slice for Arithmetic-mode infix `'x'` & unit-word disambiguation:
+/// - `1`: standalone lowercase `'x'` (`"6 x 7 ="` candidate binary multiply when `alu_state == ALU_AFTER_VALUE`),
+/// - `2`: pure ASCII alphabetic unit/preposition word (`"hours"`, `"cups"`, `"of"`, `"per"`, `"a"`),
+/// - `3`: other single ASCII letter (`'y'`, `'n'`, `'s'` — valid glued BPE suffix, rejected as standalone variable),
+/// - `0`: contains digits/`_`/non-ASCII, or clause/equation connector (`"and"`, `"or"`, `"let"`, `"is"`, `"times"`, ...).
+fn classify_arith_word_chunk(wbytes: &[u8]) -> i32 {
+    if wbytes == b"x" {
+        return 1;
+    }
+    if wbytes.is_empty() || !wbytes.iter().all(u8::is_ascii_alphabetic) {
+        return 0;
+    }
+    if wbytes.len() == 1 {
+        return 2;
+    }
+    if wbytes.len() <= 8 {
+        let mut low = [0u8; 8];
+        for (d, &s) in low[..wbytes.len()].iter_mut().zip(wbytes) {
+            *d = s.to_ascii_lowercase();
+        }
+        if matches!(
+            &low[..wbytes.len()],
+            b"and"
+                | b"or"
+                | b"so"
+                | b"then"
+                | b"if"
+                | b"but"
+                | b"when"
+                | b"where"
+                | b"while"
+                | b"since"
+                | b"because"
+                | b"thus"
+                | b"let"
+                | b"is"
+                | b"are"
+                | b"was"
+                | b"were"
+                | b"be"
+                | b"equals"
+                | b"plus"
+                | b"minus"
+                | b"times"
+                | b"divided"
+        ) {
+            return 0;
+        }
+    }
+    2
+}
+
 #[derive(Debug, Clone)]
 struct RawTokenScan {
     ops: [RawScanOp; MICRO_SLOTS],
@@ -633,14 +685,17 @@ pub fn compile_bpe_chunk_lexer(
                 .iter()
                 .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
         {
+            let w_arg1 = classify_arith_word_chunk(body);
             if ls {
                 lexer_table[base + COL_UOP_KIND_BASE] = MicroOpKind::Space.code();
                 lexer_table[base + COL_UOP_KIND_BASE + 1] = MicroOpKind::WordChunk.code();
                 lexer_table[base + COL_UOP_ARG0_BASE + 1] = 1;
+                lexer_table[base + COL_UOP_ARG1_BASE + 1] = w_arg1;
                 lexer_table[base + COL_LEADING_SPACE] = 1;
             } else {
                 lexer_table[base + COL_UOP_KIND_BASE] = MicroOpKind::WordChunk.code();
                 lexer_table[base + COL_UOP_ARG0_BASE] = 1;
+                lexer_table[base + COL_UOP_ARG1_BASE] = w_arg1;
             }
             lexer_table[base + COL_WORD_STARTS] = 1;
             if let Some(mc) = mealy_classes {
@@ -688,7 +743,7 @@ pub fn compile_bpe_chunk_lexer(
                     MicroOp {
                         kind: MicroOpKind::WordChunk,
                         arg0: cls_id,
-                        arg1: 0,
+                        arg1: classify_arith_word_chunk(wbytes),
                     }
                 }
             };

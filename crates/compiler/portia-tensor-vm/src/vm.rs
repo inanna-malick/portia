@@ -298,8 +298,13 @@ impl ReferenceTensorVm {
             emit_active.push(active);
             emitted_tokens.push(etok);
 
+            let post_drain_guard = in_a
+                && self.lanes[b].draining_emit == 0
+                && self.bundle.manifest.config.mode == crate::VmMode::Arithmetic
+                && self.lanes[b].alu_state == crate::alu::ALU_AFTER_EQ_DRAIN;
             let dyn_c = DynamicLaneConstraints {
                 in_assistant: in_a,
+                block_glued_digit_after_drain: post_drain_guard,
                 struct_state: self.struct_state[b],
                 json_state: self.json_state[b],
                 latch_flags: self.latch_flags[b],

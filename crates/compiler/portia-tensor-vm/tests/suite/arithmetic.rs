@@ -323,3 +323,50 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn gsm_hard_v3_infix_x_unit_words_implicit_parens_and_anti_hypnosis() {
+    let cases: &[(&str, &str)] = &[
+        ("6 x 7077300 + 67 =", " 42463867"),
+        ("$1.5 x 2256855 =", " 3385282.5"),
+        ("2 x (6134941 - 3) =", " 12269876"),
+        ("4(9913180) + 22 =", " 39652742"),
+        ("$1616598 / 40 hours =", " 40414.95"),
+        ("6887508 cups of feed / 20 chickens =", " 344375.4"),
+        ("15 hours - 8 hours =", " 7"),
+        ("500 x 24 minutes =", " 12000"),
+        ("Alice has 5 apples and Bob has 2 + 3 =", " 5"),
+        ("Let x = 5. Then 2x - 10 = 0. Finally $700 x 50 + $8369732 =", " 8404732"),
+    ];
+    for (tname, bundle) in cached_arith_bundles() {
+        for &(prompt, expected) in cases {
+            let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
+            let (_, spans) = vm
+                .run_lane0_autoregressive_chunks(&[prompt])
+                .expect("run gsm_hard_v3 case");
+            assert_eq!(
+                spans.len(),
+                1,
+                "tokenizer={tname} prompt={prompt:?} expected 1 emitted span, got {}",
+                spans.len()
+            );
+            let got = bundle.lexer.decode_tokens(&spans[0]);
+            assert_eq!(&got, expected, "tokenizer={tname} prompt={prompt:?}");
+
+            // Immediately after draining `= <answer>`, unspaced leading digits (`"3"`, `"0"`) MUST be masked
+            // (preventing `.333333333...` repetition hypnosis), while `"."`, `"\n"`, `" "` stay allowed!
+            let out = vm.current_step_output();
+            let d3_tid = bundle.lexer.encode_text_greedy("3").unwrap()[0] as usize;
+            let dot_tid = bundle.lexer.encode_text_greedy(".").unwrap()[0] as usize;
+            let sp_tid = bundle.lexer.encode_text_greedy(" ").unwrap()[0] as usize;
+            assert!(
+                !out.constraint_mask[0][d3_tid],
+                "tokenizer={tname} expected unspaced digit '3' blocked right after drain"
+            );
+            assert!(
+                out.constraint_mask[0][dot_tid] && out.constraint_mask[0][sp_tid],
+                "tokenizer={tname} expected '.' and ' ' allowed right after drain"
+            );
+        }
+    }
+}

@@ -168,6 +168,37 @@ def _reduce_arith_bool_ssa(
     return _push_val_rat_ssa(do, stack_ram, regs, res_v, torch.stack([out_rn, out_rd], -1), idx16)
 
 
+def _commit_mul_ssa(
+    div_mode: int,
+    m_cm: torch.Tensor,
+    stack_ram: torch.Tensor,
+    regs: torch.Tensor,
+    acc: torch.Tensor,
+    z_op: torch.Tensor,
+    z_acc: torch.Tensor,
+    z_rat: torch.Tensor,
+    idx16: torch.Tensor,
+    p6: torch.Tensor,
+    cands32: torch.Tensor,
+    alu_op_prec: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    b_sz = stack_ram.shape[0]
+    stack_ram, regs = _push_val_rat_ssa(m_cm, stack_ram, regs, acc, regs[:, 12:14], idx16)
+    for _ in (0, 1):
+        stack_ram, regs = _reduce_arith_bool_ssa(0, div_mode, m_cm, 2, stack_ram, regs, z_op, z_acc, z_rat, idx16, p6, cands32, alu_op_prec)
+    stack_ram, regs = _push_ssa(m_cm, stack_ram, regs, 1, 11, 12, torch.full((b_sz, 1), 5, device=regs.device, dtype=torch.long), idx16)
+    regs = _set_cols(
+        regs,
+        {
+            2: torch.where(m_cm, 1, regs[:, 2]),
+            3: torch.where(m_cm, 1, regs[:, 3]),
+            5: torch.where(m_cm, 1, regs[:, 5]),
+            8: torch.where(m_cm, 0, regs[:, 8]),
+        },
+    )
+    return stack_ram, regs
+
+
 def _arith_pre_guards_ssa(
     div_mode: int,
     m: torch.Tensor,
@@ -194,6 +225,7 @@ def _arith_pre_guards_ssa(
     split_md = m & ((kind == 8) | (kind == 9)) & (a0 == 2)
     kind = torch.where(split_md & (~prev_c3), 17, kind)
     a0 = torch.where(split_md & prev_c3, 0, torch.where(split_md & (~prev_c3), 1, a0))
+    a1 = torch.where(split_md & (~prev_c3), 0, a1)
     bad_c3 = prev_c3 & (~split_md)
     bool_kw = torch.where(bad_c3 & (bool_kw < 21), 18, bool_kw)
     stack_ram, acc, regs = _rst_ssa(bad_c3, stack_ram, acc, regs, z_acc, z_regs)
@@ -272,10 +304,90 @@ def _arith_pre_guards_ssa(
         },
     )
     m = m & (~(p2_sp | rp_psn | eq_psn | p2_bad))
+    bk0 = bool_kw
+    in_23, in_24 = m & (bk0 == 23), m & (bk0 == 24)
+    in_uw = m & (bk0 >= 25) & (bk0 <= 31) & ((bk0 & 1) == 1)
+    in_us = m & (bk0 >= 26) & (bk0 <= 32) & ((bk0 & 1) == 0)
+    lp1, rp1 = (kind == 13) & (a0 == 1), (kind == 14) & (a0 == 1)
+    end_k = (kind == 2) | (kind == 5) | (kind == 12) | (kind == 16) | (kind == 18)
+    x23_sp = in_23 & (kind == 1) & (~is_cur)
+    x23_go = in_23 & (is_cur | lp1)
+    x23_uw = in_23 & (kind == 17) & (a1 >= 1)
+    x23_id = in_23 & (((kind == 17) & (a1 == 0)) | (kind == 3) | (kind == 4))
+    x23_clr = in_23 & end_k
+    x23_psn = in_23 & (~(x23_sp | x23_go | x23_uw | x23_id | x23_clr))
+    x24_sp = in_24 & (kind == 1)
+    x24_go = in_24 & ((kind == 3) | (kind == 4) | (kind == 7) | lp1)
+    x24_clr = in_24 & end_k
+    x24_psn = in_24 & (~(x24_sp | x24_go | x24_clr))
+    uw_cont = in_uw & (((kind == 17) & (a1 >= 1)) | (kind == 7))
+    uw_badw = in_uw & (((kind == 17) & (a1 == 0)) | (kind == 3))
+    uw_sp = in_uw & (kind == 1) & (~is_cur)
+    uw_op = in_uw & ((kind == 6) | (kind == 8) | (kind == 9) | (kind == 10) | (kind == 12) | rp1)
+    uw_oth = in_uw & (~(uw_cont | uw_badw | uw_sp | uw_op))
+    uw_oth_keep = uw_oth & (is_cur | lp1)
+    us_sp = in_us & (kind == 1) & (~is_cur)
+    us_x = in_us & (kind == 17) & (a1 == 1)
+    us_w = in_us & (kind == 17) & (a1 == 2) & (bk0 < 32)
+    us_w_ovf = in_us & (kind == 17) & (~(us_x | us_w))
+    us_op = in_us & ((kind == 6) | (kind == 7) | (kind == 8) | (kind == 9) | (kind == 10) | (kind == 12) | rp1)
+    us_fresh = in_us & ((kind == 3) | (kind == 4) | is_cur | lp1)
+    us_end = in_us & (~(us_sp | us_x | us_w | us_w_ovf | us_op | us_fresh))
+    ovf_b_cls = bool_kw_trans[0, a0.clamp(0, bool_kw_trans.shape[1] - 1)]
+    bool_kw = torch.where(
+        x23_sp | x24_sp,
+        24,
+        torch.where(
+            x23_id | uw_badw,
+            18,
+            torch.where(
+                x23_psn | x24_psn,
+                21,
+                torch.where(
+                    uw_sp | us_w,
+                    bk0 + 1,
+                    torch.where(
+                        us_x,
+                        23,
+                        torch.where(
+                            x23_uw,
+                            25,
+                            torch.where(
+                                us_w_ovf,
+                                ovf_b_cls,
+                                torch.where(
+                                    x23_go | x23_clr | x24_go | x24_clr | uw_op | uw_oth | us_op | us_fresh | us_end,
+                                    0,
+                                    bool_kw,
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    rst_xu = x23_id | x23_clr | x23_psn | x24_clr | x24_psn | uw_badw | uw_oth | us_w_ovf | us_fresh | us_end
+    stack_ram, acc, regs = _rst_ssa(rst_xu, stack_ram, acc, regs, z_acc, z_regs)
+    c3_xu = (x23_sp | x24_sp | uw_sp | us_sp) & is_c3s
+    regs = _set_cols(regs, {11: torch.where(c3_xu, 1, regs[:, 11])})
+    stack_ram, regs = _commit_mul_ssa(div_mode, x23_go | x24_go, stack_ram, regs, acc, z_op, z_acc, z_rat, idx16, p6, cands32, alu_op_prec)
+    cons_xu = (
+        x23_sp | x23_uw | x23_id | x23_clr | x23_psn
+        | x24_sp | x24_clr | x24_psn
+        | uw_cont | uw_badw | uw_sp | (uw_oth & (~uw_oth_keep))
+        | us_sp | us_x | us_w | us_w_ovf | us_end
+    )
+    m = m & (~cons_xu)
     mw = m & (kind == 17)
+    enter_x = mw & (bool_kw == 0) & (regs[:, 2] == 5) & (a1 == 1)
+    enter_u = mw & (bool_kw == 0) & (regs[:, 2] == 5) & (a1 == 2)
+    mw_rst = mw & (~(enter_x | enter_u))
     b_st = torch.where((bool_kw >= 0) & (bool_kw <= 18), bool_kw, 0)
-    bool_kw = torch.where(mw, bool_kw_trans[b_st, a0.clamp(0, bool_kw_trans.shape[1] - 1)], bool_kw)
-    stack_ram, acc, regs = _rst_ssa(mw, stack_ram, acc, regs, z_acc, z_regs)
+    bool_kw = torch.where(
+        enter_x, 23, torch.where(enter_u, 25, torch.where(mw_rst, bool_kw_trans[b_st, a0.clamp(0, bool_kw_trans.shape[1] - 1)], bool_kw))
+    )
+    stack_ram, acc, regs = _rst_ssa(mw_rst, stack_ram, acc, regs, z_acc, z_regs)
     m = m & (~mw)
     in_id, in_ws, in_wm = m & (bool_kw >= 1) & (bool_kw <= 18), m & (bool_kw == 19), m & (bool_kw == 20)
     is_bop_ns = (kind == 6) | ((kind >= 8) & (kind <= 11))
@@ -353,7 +465,24 @@ def _arith_pre_guards_ssa(
             14: torch.where(pct_ent, 1, regs[:, 14]),
         },
     )
-    return m & (~pct_ent), kind, a0, stack_ram, regs, acc, bool_kw
+    m_rem = m & (~pct_ent)
+    imp_lp = m_rem & (kind == 13) & (a0 == 1) & ((regs[:, 2] == 2) | (regs[:, 2] == 4))
+    imp_acc = _norm_zero(torch.cat([regs[:, 3:4], acc[:, 1:]], -1))
+    acc = torch.where(imp_lp[:, None], imp_acc, acc)
+    irn, ird = _b1000_to_rat_ssa(acc, p6)
+    regs = _set_cols(
+        regs,
+        {
+            2: torch.where(imp_lp, 5, regs[:, 2]),
+            3: torch.where(imp_lp, 1, regs[:, 3]),
+            9: torch.where(imp_lp, 0, regs[:, 9]),
+            10: torch.where(imp_lp, 0, regs[:, 10]),
+            12: torch.where(imp_lp, irn, regs[:, 12]),
+            13: torch.where(imp_lp, ird, regs[:, 13]),
+        },
+    )
+    stack_ram, regs = _commit_mul_ssa(div_mode, imp_lp, stack_ram, regs, acc, z_op, z_acc, z_rat, idx16, p6, cands32, alu_op_prec)
+    return m_rem, kind, a0, stack_ram, regs, acc, bool_kw
 
 
 def _norm_zero(v: torch.Tensor) -> torch.Tensor:

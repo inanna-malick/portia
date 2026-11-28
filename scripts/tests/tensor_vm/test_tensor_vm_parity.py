@@ -385,7 +385,7 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
         assert self._export_dir is not None
         export_dir = self._export_dir
         cases = json.loads((export_dir / "parity_cases.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(cases), 15)
+        self.assertEqual(len(cases), 21)
 
         for case in cases:
             cname = case["case_name"]

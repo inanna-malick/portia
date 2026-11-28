@@ -108,13 +108,13 @@ class TorchTensorVm:
         self._all_true_cmask = torch.ones((self.B, self.V), device=self.dev, dtype=torch.bool)
         self._bias_f32 = torch.full((self.B,), self.emit_bias, device=self.dev, dtype=torch.float32)
         self._zero_f32 = torch.zeros((self.B,), device=self.dev, dtype=torch.float32)
-        raw_pre = make_pre_fn(self.V, self.enable_latches)
+        raw_pre = make_pre_fn(self.V, self.enable_latches, self.mode)
         raw_uop = make_uop_fn(self.mode, self.div_mode, self.dyck_out, self.sort_sep)
         self._pre_fn, self._uop_fn, self._post_fn = raw_pre, raw_uop, post_uop_ssa
         self.reset()
         if self.dev.type == "cuda" and os.environ.get("PORTIA_DISABLE_TORCH_COMPILE") != "1":
             ensure_triton_cuda_env()
-            pre_key = (str(self.dev), self.B, self.V, self.enable_latches, tuple((k, tuple(v.shape)) for k, v in sorted(self.tbl.items())))
+            pre_key = (str(self.dev), self.B, self.V, self.enable_latches, self.mode, tuple((k, tuple(v.shape)) for k, v in sorted(self.tbl.items())))
             uop_key = (str(self.dev), self.B, self.mode, self.div_mode, self.dyck_out, self.sort_sep, int(self.tbl["bool_kw_trans"].shape[1]))
             post_key = (str(self.dev), self.B)
             try:
@@ -176,21 +176,16 @@ class TorchTensorVm:
         in_a = self.in_assistant != 0
         emit_act = in_a & (self.draining != 0)
         emit_tok = torch.where(emit_act, self.last_emit.clamp(0, self.V - 1), 0)
+        post_dg = (self.mode == 0) & in_a & (self.draining == 0) & (self.regs[:, 2] == 6)
         if not self._has_cmask_rules:
-            cmask = self._all_true_cmask
+            cmask = ((self.tbl["tok_constraint_bits"][None, :] & torch.where(post_dg, 32, 0)[:, None]) == 0) if self.mode == 0 else self._all_true_cmask
         else:
             lf, q = self.latch_flags, self.counters[:, 5]
             wq, ej, et, e2 = (lf & 8) != 0, (lf & 32) != 0, (lf & 64) != 0, (lf & 128) != 0
             ecq, eps = wq | self.req_cq, ((lf & 16) != 0) | self.req_ps
             min_w, min_s = self.dyn_min_words.clamp(min=self.min_w), self.dyn_min_sentences.clamp(min=self.min_s)
-            blk = (
-                (ecq & ((q & 1) != 0))
-                | (wq & (q <= 0))
-                | (eps & (self.counters[:, 6] <= 0))
-                | ((min_w > 0) & (self.counters[:, 0] < min_w))
-                | ((min_s > 0) & ((self.counters[:, 1] + self.tbl["layout_stop_sentence_bonus"][self.layout_state]) < min_s))
-                | ((self.dyn_min_paragraphs > 0) & (self.counters[:, 2] < self.dyn_min_paragraphs))
-            )
+            blk = (ecq & ((q & 1) != 0)) | (wq & (q <= 0)) | (eps & (self.counters[:, 6] <= 0)) | ((min_w > 0) & (self.counters[:, 0] < min_w))
+            blk = blk | ((min_s > 0) & ((self.counters[:, 1] + self.tbl["layout_stop_sentence_bonus"][self.layout_state]) < min_s)) | ((self.dyn_min_paragraphs > 0) & (self.counters[:, 2] < self.dyn_min_paragraphs))
             kw_blk = (self.kw_counters[:, : self.min_kw.shape[0]] < self.min_kw[None, :]).any(-1) if self.has_min_kw else torch.zeros_like(in_a)
             blk = (
                 blk
@@ -207,6 +202,7 @@ class TorchTensorVm:
                 | torch.where((lf & 2) != 0, 8, 0)
                 | torch.where((lf & 4) != 0, 16, 0)
                 | torch.where(blk, 4, 0)
+                | torch.where(post_dg, 32, 0)
             )
             fb = torch.where(in_a, raw_fb, 0)
             tbits, lcls, icls = self.tbl["tok_constraint_bits"], self.tbl["lexer_table"][:, 22], self.tbl["tok_ifeval_cls"]
