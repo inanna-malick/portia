@@ -6,6 +6,7 @@
 //! modes (`Boolean`, `Dyck`, `SequenceSort`) over a unified `[Batch, STACK_DEPTH, STACK_WIDTH]`
 //! one-hot-indexed register file.
 
+mod arith_guards;
 mod arithmetic;
 mod base1000;
 mod symbolic;
@@ -38,6 +39,10 @@ pub const ALU_IN_FRAC_DOT: i32 = 3;
 pub const ALU_IN_FRAC: i32 = 4;
 pub const ALU_AFTER_VALUE: i32 = 5;
 pub const ALU_AFTER_EQ_DRAIN: i32 = 6;
+
+/// Post-drain `bool_kw_state` markers blocking `<int>.<digits>` / `<int>,<digits>` tail mutation.
+pub const BOOL_KW_JUST_LEFT_DRAIN: i32 = 56;
+pub const BOOL_KW_AFTER_DRAIN_PUNCT: i32 = 57;
 
 /// Operator codes stored in `stack_ram[slot, 11]`.
 pub const OP_NONE: i64 = 0;
@@ -419,6 +424,9 @@ impl AluLaneState {
         }
         if eff_mode == VmMode::Arithmetic && self.alu_state == ALU_AFTER_EQ_DRAIN {
             self.alu_state = ALU_AFTER_VALUE;
+            if self.bool_kw_state == BOOL_KW_STATE_START {
+                self.bool_kw_state = BOOL_KW_JUST_LEFT_DRAIN;
+            }
         }
 
         for &uop in uops {

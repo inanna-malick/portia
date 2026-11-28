@@ -245,7 +245,9 @@ def make_pre_fn(vocab_size: int, enable_latches: bool, mode: int = 0) -> Callabl
             last_emit = torch.where(mis, -1, last_emit)
             stack_ram, acc, regs = _reset_lanes_by_mode_ssa(mis, lane_mode, stack_ram, acc, regs, z_acc, z_regs)
             run_alu = act_alu & (~echo)
-            regs = _set_cols(regs, {2: torch.where(run_alu & (lane_mode == 0) & (regs[:, 2] == 6), 5, regs[:, 2])})
+            from_dr6 = run_alu & (lane_mode == 0) & (regs[:, 2] == 6)
+            regs = _set_cols(regs, {2: torch.where(from_dr6, 5, regs[:, 2])})
+            bool_kw = torch.where(from_dr6 & (bool_kw == 0), 56, bool_kw)
             return (
                 row, run_alu, oob_dr, lane_mode, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining, last_emit,
                 layout_state, kw_state, struct_state, aux_state, json_state, cur_word_hash, counters, kw_counters, turn_state, in_assistant, p_latch_st,
@@ -405,7 +407,9 @@ def make_pre_fn(vocab_size: int, enable_latches: bool, mode: int = 0) -> Callabl
             last_emit = torch.where(oob_dr, -1, last_emit)
             stack_ram, acc, regs = _reset_lanes_by_mode_ssa(oob_dr, lane_mode, stack_ram, acc, regs, z_acc, z_regs)
         run_alu = act_alu & (~echo)
-        regs = _set_cols(regs, {2: torch.where(run_alu & (lane_mode == 0) & (regs[:, 2] == 6), 5, regs[:, 2])})
+        from_dr6 = run_alu & (lane_mode == 0) & (regs[:, 2] == 6)
+        regs = _set_cols(regs, {2: torch.where(from_dr6, 5, regs[:, 2])})
+        bool_kw = torch.where(from_dr6 & (bool_kw == 0), 56, bool_kw)
         return (
             row, run_alu, oob_dr, lane_mode, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining, last_emit,
             layout_state, kw_state, struct_state, aux_state, json_state, cur_word_hash, counters, kw_counters, turn_state, in_assistant,
@@ -472,9 +476,10 @@ def _step_arith_uop_ssa(
         },
     )
     top_op = torch.where(regs[:, 1] > 0, stack_ram[:, :, 11].gather(1, (regs[:, 1] - 1).clamp(0, STACK_DEPTH - 1)[:, None]).squeeze(1), 0)
-    ctrl = ((((regs[:, 2].clamp(0, 6) * 2 + (regs[:, 3] < 0).long()) * 2 + (regs[:, 4] > 0).long()) * 2 + (regs[:, 5] != 0).long()) * 2) + ((regs[:, 8] == 1) & (top_op == 6)).long()
+    ctrl = ((((regs[:, 2].clamp(0, 6) * 2 + (regs[:, 3] < 0).long()) * 2 + (regs[:, 4] > 0).long()) * 2 + (regs[:, 5] != 0).long()) * 2) + ((regs[:, 8] > 0) & (top_op == 6)).long()
     act = alu_uop_fsm[ctrl, (kind * 2 + (a0 == 1).long()).clamp(0, 37)]
     stack_ram, acc, regs = _reset_lanes_ssa(m & (act[:, 0] != 0), stack_ram, acc, regs, z_acc, z_regs)
+    prev_hop_col = (regs[:, 5] != 0).long()
     acc = torch.where((m & (act[:, 1] == 1))[:, None], z_acc, acc)
     d_new = m & (kind == 3) & (act[:, 1] == 1)
     d_cnt = m & (kind == 3) & (act[:, 1] == 0) & (act[:, 2] == 1) & (regs[:, 9] == 0)
@@ -522,7 +527,7 @@ def _step_arith_uop_ssa(
             3: torch.where(mp & (ua == 1), 1, torch.where(mp & (ua == 2), -regs[:, 3], regs[:, 3])),
             4: torch.where(mp, regs[:, 4] + act[:, 7], regs[:, 4]),
             5: torch.where(mp & (ha == 1), 1, torch.where(mp & (ha == 2), 0, regs[:, 5])),
-            8: torch.where(mp, (act[:, 8] >> 2) & 1, regs[:, 8]),
+            8: torch.where(mp, torch.where(((act[:, 8] >> 2) & 1) != 0, 1 + prev_hop_col, 0), regs[:, 8]),
             11: torch.where(mp & (kind == 1) & (a0 == 3), 1, regs[:, 11]),
             12: torch.where(mrp, mrp_rn, torch.where(win, win_rn, regs[:, 12])),
             13: torch.where(mrp, popped_r[:, 1], torch.where(win, win_rd, regs[:, 13])),

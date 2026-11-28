@@ -372,3 +372,133 @@ fn gsm_hard_v3_infix_x_unit_words_implicit_parens_and_anti_hypnosis() {
         }
     }
 }
+
+#[test]
+fn gsm_hard_v3_1_pct_clause_glued_slash_units_and_post_drain_dot_guard() {
+    let valid_cases: &[(&str, &str)] = &[
+        (
+            "40% of 809341 castles is 0.4 x 809341 =",
+            " 323736.4",
+        ),
+        (
+            "With a 20% discount, the total cost is 1250847 * 0.8 =",
+            " 1000677.6",
+        ),
+        (
+            "After 10 years, 30% of the trees die so he has 0.7*50743990 =",
+            " 35520793",
+        ),
+        (
+            "145% of 6317400 bananas, which is 145/100 * 6317400 =",
+            " 9160230",
+        ),
+        (
+            "2.5% of $5,000, which is $5,000 * 0.025 =",
+            " 125",
+        ),
+        ("$100,000 x 20% x 20 years =", " 400000"),
+        ("20% x 500 =", " 100"),
+        ("97995240 students * 50% boys =", " 48997620"),
+        ("12 cars * $1575034/car =", " 18900408"),
+        ("$7013802/pill * 30 pills =", " 210414060"),
+        (
+            "8836508 cups/hour * $0.60/cup * 2 hours =",
+            " 10603809.6",
+        ),
+        ("$1986689.4 / $1000/week =", " 1986.6894"),
+        ("82701ft x 82701ft =", " 6839455401"),
+        (
+            "3.5 pounds of insects per week * 7626869 ducks =",
+            " 26694041.5",
+        ),
+    ];
+    let decoy_cases: &[&str] = &[
+        "25% of 80 + 10 = 30",
+        "25% of 80 apples + 10 = 30",
+        "100 + 20% = 120",
+        "$18/bag = $18",
+        "2x - 10 = 20",
+        "So 2A + 8 = 10",
+        "6032452 - 2y + 4y = 6032454",
+        "Combining like terms: 6032452 + 2y = 6032454",
+        "12/y + 4 = 16",
+        "3600km / 6000km * 100% = 60%",
+        "5 * 9% = 45%",
+        "3 * 7% = 21%",
+        "3,5 * 2 + 4 = 11",
+    ];
+
+    for (tname, bundle) in cached_arith_bundles() {
+        for &(prompt, expected) in valid_cases {
+            let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
+            let (_, spans) = vm
+                .run_lane0_autoregressive_chunks(&[prompt])
+                .expect("run gsm_hard_v3_1 valid case");
+            assert_eq!(
+                spans.len(),
+                1,
+                "tokenizer={tname} prompt={prompt:?} expected 1 emitted span, got {}",
+                spans.len()
+            );
+            let got = bundle.lexer.decode_tokens(&spans[0]);
+            assert_eq!(&got, expected, "tokenizer={tname} prompt={prompt:?}");
+        }
+
+        for &decoy in decoy_cases {
+            let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
+            let (_, spans) = vm
+                .run_lane0_autoregressive_chunks(&[decoy])
+                .expect("run gsm_hard_v3_1 decoy case");
+            assert_eq!(
+                spans.len(),
+                0,
+                "tokenizer={tname} decoy={decoy:?} must NOT emit, got {:?}",
+                spans
+            );
+        }
+
+        // Verify post-drain `.50` / `,000` guard across both 1-token (`.50` in falcon_glued)
+        // and 2-token (`.` then `5` / `50`) splits while keeping `. Next: 7 + 8 =` live:
+        let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
+        let (_, spans) = vm
+            .run_lane0_autoregressive_chunks(&["$3.50 + $7.50 + $7.50 + $8.50 ="])
+            .expect("run cents drain");
+        assert_eq!(bundle.lexer.decode_tokens(&spans[0]), " 27", "tokenizer={tname}");
+
+        let out_after_drain = vm.current_step_output();
+        for blocked_piece in [".50", ".00", ",000", "5", "0"] {
+            let toks = bundle.lexer.encode_text_greedy(blocked_piece).unwrap();
+            if toks.len() == 1 {
+                assert!(
+                    !out_after_drain.constraint_mask[0][toks[0] as usize],
+                    "tokenizer={tname} piece={blocked_piece:?} must be masked right after drain"
+                );
+            }
+        }
+
+        // Step a bare `.` (sentence period) and verify digits are now masked (`27.50` blocked!)
+        // while `\n` and ` ` remain allowed and downstream arithmetic still works:
+        let dot_tid = bundle.lexer.encode_text_greedy(".").unwrap()[0];
+        let after_dot = vm.step_batch(&[dot_tid]).expect("step bare dot");
+        for dig_piece in ["5", "0", "50", "000"] {
+            let toks = bundle.lexer.encode_text_greedy(dig_piece).unwrap();
+            if toks.len() == 1 {
+                assert!(
+                    !after_dot.constraint_mask[0][toks[0] as usize],
+                    "tokenizer={tname} digit piece={dig_piece:?} must be masked right after post-drain '.'"
+                );
+            }
+        }
+        let nl_tid = bundle.lexer.encode_text_greedy("\n").unwrap()[0] as usize;
+        let sp_tid = bundle.lexer.encode_text_greedy(" ").unwrap()[0] as usize;
+        assert!(
+            after_dot.constraint_mask[0][nl_tid] && after_dot.constraint_mask[0][sp_tid],
+            "tokenizer={tname} expected newline and space allowed after post-drain '.'"
+        );
+        let (_, follow_spans) = vm
+            .run_lane0_autoregressive_chunks(&[" Next: 7 + 8 ="])
+            .expect("follow-up after dot");
+        assert_eq!(follow_spans.len(), 1, "tokenizer={tname}");
+        assert_eq!(bundle.lexer.decode_tokens(&follow_spans[0]), " 15", "tokenizer={tname}");
+    }
+}

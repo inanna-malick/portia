@@ -1,3 +1,4 @@
+use super::arith_guards::BOOL_KW_POISON_CLAUSE;
 use super::{
     base1000_to_rat_pair, format_base1000_into_queue, rat_to_base1000, reduce_rat_pair,
     signed_add_base1000, signed_div_mod_base1000, signed_mul_base1000, AluLaneState, Base1000Value,
@@ -7,25 +8,12 @@ use super::{
     RAT_MAX_DEN, RAT_MAX_NUM,
 };
 
-use crate::lexer::{
-    DigitEmitTables, MicroOp, MicroOpKind, BOOL_KW_STATE_OTHER_WORD, BOOL_KW_STATE_START,
-    NUM_BOOL_KW_STATES,
-};
+use crate::lexer::{DigitEmitTables, MicroOp, MicroOpKind};
 
 use crate::{DivisionMode, TensorVmConfig, VmMode};
 
-const MAX_DFA_KW_STATE: i32 = (NUM_BOOL_KW_STATES as i32) - 1;
-const BOOL_KW_AFTER_WORD_SPACE: i32 = 29;
-const BOOL_KW_AFTER_WORD_SPACE_MINUS: i32 = 30;
-const BOOL_KW_POISON_CLAUSE: i32 = 31;
-const BOOL_KW_POISON_DOT: i32 = 32;
-const BOOL_KW_PENDING_XMUL_WORD: i32 = 33;
-const BOOL_KW_PENDING_XMUL_SPACE: i32 = 34;
-const BOOL_KW_UNIT_W1: i32 = 35;
-const BOOL_KW_UNIT_S4: i32 = 42;
-
 impl AluLaneState {
-    fn reduce_one_arith(
+    pub(super) fn reduce_one_arith(
         &mut self,
         min_prec: i32,
         cfg: &TensorVmConfig,
@@ -136,7 +124,7 @@ impl AluLaneState {
         self.frac_digits += used;
     }
 
-    fn finish_active_number(&mut self) {
+    pub(super) fn finish_active_number(&mut self) {
         if matches!(self.alu_state, ALU_IN_INT | ALU_IN_FRAC) {
             self.acc.sign = self.unary_flag;
             self.acc = self.acc.normalized_zero_sign();
@@ -149,7 +137,7 @@ impl AluLaneState {
         }
     }
 
-    fn commit_implicit_mul(&mut self, cfg: &TensorVmConfig, tables: &CompiledAluTables) {
+    pub(super) fn commit_implicit_mul(&mut self, cfg: &TensorVmConfig, tables: &CompiledAluTables) {
         self.push_val_with_rat(self.acc, self.acc_rat);
         self.reduce_one_arith(2, cfg, tables);
         self.reduce_one_arith(2, cfg, tables);
@@ -160,7 +148,7 @@ impl AluLaneState {
         self.alu_state = ALU_EXPECT_OPERAND;
     }
 
-    fn scale_acc_percent(&mut self) {
+    pub(super) fn scale_acc_percent(&mut self) {
         let mut shifted = [0i64; NUM_LIMBS];
         for (k, dst) in shifted.iter_mut().enumerate() {
             let hi = if k + 1 < NUM_LIMBS {
@@ -205,420 +193,15 @@ impl AluLaneState {
         if raw_uop.kind == MicroOpKind::Nop {
             return;
         }
-
-        // 1. Resolve cross-token UTF-8 `[..., 0xC3]` + `[0x97 | 0xB7]` (`'×'` / `'÷'`) split.
-        let prev_c3 = self.c3_latch != 0;
-        self.c3_latch = 0;
-        let mut uop = raw_uop;
-        if matches!(uop.kind, MicroOpKind::OpMul | MicroOpKind::OpDiv) && uop.arg0 == 2 {
-            if prev_c3 {
-                uop.arg0 = 0;
-            } else {
-                uop = MicroOp {
-                    kind: MicroOpKind::WordChunk,
-                    arg0: 1,
-                    arg1: 0,
-                };
-            }
-        } else if prev_c3 {
-            if self.bool_kw_state < BOOL_KW_POISON_CLAUSE {
-                self.bool_kw_state = BOOL_KW_STATE_OTHER_WORD;
-            }
-            self.reset_expr(VmMode::Arithmetic);
-        }
-
-        // 2. Clause-level poison (`2x + 3 * 4 = 20`, `3,5 * 2 + 4 = 11`): ignore until clause end.
-        if self.bool_kw_state == BOOL_KW_POISON_DOT {
-            if matches!(
-                uop.kind,
-                MicroOpKind::Space
-                    | MicroOpKind::Newline
-                    | MicroOpKind::SentencePeriod
-                    | MicroOpKind::Colon
-                    | MicroOpKind::OpEq
-                    | MicroOpKind::Stop
-            ) && !(uop.kind == MicroOpKind::Space && uop.arg0 == 2)
-            {
-                self.bool_kw_state = BOOL_KW_STATE_START;
-                self.reset_expr(VmMode::Arithmetic);
-                if uop.kind == MicroOpKind::Space && uop.arg0 == 3 {
-                    self.c3_latch = 1;
-                }
-                return;
-            }
-            self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
-        }
-        if self.bool_kw_state == BOOL_KW_POISON_CLAUSE {
-            if uop.kind == MicroOpKind::Dot {
-                self.bool_kw_state = BOOL_KW_POISON_DOT;
-            } else if matches!(
-                uop.kind,
-                MicroOpKind::Newline
-                    | MicroOpKind::SentencePeriod
-                    | MicroOpKind::Colon
-                    | MicroOpKind::OpEq
-                    | MicroOpKind::Stop
-            ) {
-                self.bool_kw_state = BOOL_KW_STATE_START;
-            }
-            self.reset_expr(VmMode::Arithmetic);
+        let Some(uop) =
+            self.step_arith_pre_guards(raw_uop, cfg, tables, bool_kw_trans, num_bool_cls)
+        else {
             return;
-        }
-
-        // 2b. Adjacent `<number>%`: disambiguate compact binary modulo (`12%5`) vs postfix `* 0.01` (`80 * 25% = 20`)
-        //     while poisoning ambiguous additive percentage (`100 + 20% = `, `20% + 100 = `) and `25% of ...`.
-        if self.pct_state != 0 {
-            let ps = self.pct_state;
-            if ps == 1
-                && (uop.kind == MicroOpKind::Digits
-                    || (uop.kind == MicroOpKind::LParen && uop.arg0 == 1))
-            {
-                self.pct_state = 0;
-                self.push_val_with_rat(self.acc, self.acc_rat);
-                self.reduce_one_arith(2, cfg, tables);
-                self.reduce_one_arith(2, cfg, tables);
-                self.push_op(OP_MOD);
-                self.has_op = 1;
-                self.unary_flag = 1;
-                self.prev_was_slash = 0;
-                self.alu_state = ALU_EXPECT_OPERAND;
-            } else {
-                if ps == 1 {
-                    if matches!(
-                        uop.kind,
-                        MicroOpKind::Newline
-                            | MicroOpKind::SentencePeriod
-                            | MicroOpKind::Dot
-                            | MicroOpKind::Colon
-                            | MicroOpKind::Comma
-                            | MicroOpKind::Stop
-                    ) || (uop.kind == MicroOpKind::LParen && uop.arg0 != 1)
-                    {
-                        self.pct_state = 0;
-                    } else if cfg.division_mode != DivisionMode::ExactDecimal {
-                        self.bool_kw_state = if uop.kind == MicroOpKind::OpEq {
-                            BOOL_KW_STATE_START
-                        } else {
-                            BOOL_KW_POISON_CLAUSE
-                        };
-                        self.reset_expr(VmMode::Arithmetic);
-                        return;
-                    } else {
-                        self.scale_acc_percent();
-                        self.pct_state = 2;
-                    }
-                }
-                if self.pct_state == 2 {
-                    let top_op = self.peek_op();
-                    let top_is_add_sub = matches!(top_op, OP_ADD | OP_SUB);
-                    match uop.kind {
-                        MicroOpKind::Space => {
-                            self.prev_was_slash = 0;
-                            if uop.arg0 == 3 {
-                                self.c3_latch = 1;
-                            }
-                            return;
-                        }
-                        MicroOpKind::OpMul | MicroOpKind::OpDiv | MicroOpKind::OpFloorDiv => {
-                            self.pct_state = 0;
-                        }
-                        MicroOpKind::RParen
-                            if uop.arg0 == 1
-                                && self.paren_depth > 0
-                                && self.alu_state == ALU_AFTER_VALUE =>
-                        {
-                            if top_is_add_sub {
-                                self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
-                                self.reset_expr(VmMode::Arithmetic);
-                                return;
-                            }
-                            let still_bare_pct =
-                                matches!(top_op, OP_LPAREN_POS | OP_LPAREN_NEG);
-                            self.pct_state = if still_bare_pct { 2 } else { 0 };
-                        }
-                        MicroOpKind::OpEq => {
-                            if top_is_add_sub {
-                                self.bool_kw_state = BOOL_KW_STATE_START;
-                                self.reset_expr(VmMode::Arithmetic);
-                                return;
-                            }
-                            self.pct_state = 0;
-                        }
-                        MicroOpKind::OpAdd
-                        | MicroOpKind::OpSub
-                        | MicroOpKind::OpMod
-                        | MicroOpKind::WordChunk => {
-                            self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
-                            self.reset_expr(VmMode::Arithmetic);
-                            return;
-                        }
-                        MicroOpKind::Nop
-                        | MicroOpKind::Newline
-                        | MicroOpKind::Digits
-                        | MicroOpKind::Dot
-                        | MicroOpKind::SentencePeriod
-                        | MicroOpKind::LParen
-                        | MicroOpKind::RParen
-                        | MicroOpKind::Comma
-                        | MicroOpKind::Colon
-                        | MicroOpKind::Stop => {
-                            self.pct_state = 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Post-value infix `'x'` (`"6 x 7077300 + 67 ="`) & unit words (`"$1616598 / 40 hours ="`),
-        //    plus identifier continuity (`x1`, `utf-8`, `v1.2`) and `<ident> <op>` algebraic equation guard.
-        if self.bool_kw_state == BOOL_KW_PENDING_XMUL_WORD {
-            let is_cur = uop.kind == MicroOpKind::Space && uop.arg0 == 2;
-            if uop.kind == MicroOpKind::Space && !is_cur {
-                self.bool_kw_state = BOOL_KW_PENDING_XMUL_SPACE;
-                if uop.arg0 == 3 {
-                    self.c3_latch = 1;
-                }
-                return;
-            }
-            if is_cur || (uop.kind == MicroOpKind::LParen && uop.arg0 == 1) {
-                self.bool_kw_state = BOOL_KW_STATE_START;
-                self.commit_implicit_mul(cfg, tables);
-            } else if uop.kind == MicroOpKind::WordChunk && uop.arg1 >= 1 {
-                // Glued alphabetic continuation onto `'x'` (`"x" + "tra"` -> `"xtra"` unit word, BPE-homomorphic!).
-                self.bool_kw_state = BOOL_KW_UNIT_W1;
-                return;
-            } else if matches!(
-                uop.kind,
-                MicroOpKind::WordChunk | MicroOpKind::Digits | MicroOpKind::Dot
-            ) {
-                self.bool_kw_state = BOOL_KW_STATE_OTHER_WORD;
-                self.reset_expr(VmMode::Arithmetic);
-                return;
-            } else if matches!(
-                uop.kind,
-                MicroOpKind::Newline
-                    | MicroOpKind::SentencePeriod
-                    | MicroOpKind::Colon
-                    | MicroOpKind::OpEq
-                    | MicroOpKind::Stop
-            ) {
-                self.bool_kw_state = BOOL_KW_STATE_START;
-                self.reset_expr(VmMode::Arithmetic);
-                return;
-            } else {
-                self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
-                self.reset_expr(VmMode::Arithmetic);
-                return;
-            }
-        } else if self.bool_kw_state == BOOL_KW_PENDING_XMUL_SPACE {
-            if uop.kind == MicroOpKind::Space {
-                if uop.arg0 == 3 {
-                    self.c3_latch = 1;
-                }
-                return;
-            }
-            if matches!(
-                uop.kind,
-                MicroOpKind::Digits | MicroOpKind::Dot | MicroOpKind::OpSub
-            ) || (uop.kind == MicroOpKind::LParen && uop.arg0 == 1)
-            {
-                self.bool_kw_state = BOOL_KW_STATE_START;
-                self.commit_implicit_mul(cfg, tables);
-            } else if matches!(
-                uop.kind,
-                MicroOpKind::Newline
-                    | MicroOpKind::SentencePeriod
-                    | MicroOpKind::Colon
-                    | MicroOpKind::OpEq
-                    | MicroOpKind::Stop
-            ) {
-                self.bool_kw_state = BOOL_KW_STATE_START;
-                self.reset_expr(VmMode::Arithmetic);
-                return;
-            } else {
-                self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
-                self.reset_expr(VmMode::Arithmetic);
-                return;
-            }
-        } else if (BOOL_KW_UNIT_W1..=BOOL_KW_UNIT_S4).contains(&self.bool_kw_state) {
-            let bk = self.bool_kw_state;
-            let is_cur = uop.kind == MicroOpKind::Space && uop.arg0 == 2;
-            if (bk & 1) == 1 {
-                // Odd `25, 27, 29, 31` (`UNIT_Wk`, inside word `k` before trailing space;
-                // inline `-` / `/` handles compound rate units like `"six-packs"` and `"days/week"`):
-                if (uop.kind == MicroOpKind::WordChunk && uop.arg1 >= 1)
-                    || matches!(uop.kind, MicroOpKind::OpSub | MicroOpKind::OpDiv)
-                {
-                    return;
-                }
-                if (uop.kind == MicroOpKind::WordChunk && uop.arg1 == 0)
-                    || uop.kind == MicroOpKind::Digits
-                {
-                    self.bool_kw_state = BOOL_KW_STATE_OTHER_WORD;
-                    self.reset_expr(VmMode::Arithmetic);
-                    return;
-                }
-                if uop.kind == MicroOpKind::Space && !is_cur {
-                    self.bool_kw_state = bk + 1;
-                    if uop.arg0 == 3 {
-                        self.c3_latch = 1;
-                    }
-                    return;
-                }
-                if matches!(
-                    uop.kind,
-                    MicroOpKind::OpAdd
-                        | MicroOpKind::OpMul
-                        | MicroOpKind::OpDiv
-                        | MicroOpKind::OpFloorDiv
-                        | MicroOpKind::OpEq
-                ) || (uop.kind == MicroOpKind::RParen && uop.arg0 == 1)
-                {
-                    self.bool_kw_state = BOOL_KW_STATE_START;
-                } else {
-                    self.bool_kw_state = BOOL_KW_STATE_START;
-                    self.reset_expr(VmMode::Arithmetic);
-                    if !(is_cur || (uop.kind == MicroOpKind::LParen && uop.arg0 == 1)) {
-                        return;
-                    }
-                }
-            } else {
-                // Even `26, 28, 30, 32` (`UNIT_Sk`, after word `k` + space):
-                if uop.kind == MicroOpKind::Space && !is_cur {
-                    if uop.arg0 == 3 {
-                        self.c3_latch = 1;
-                    }
-                    return;
-                }
-                if uop.kind == MicroOpKind::WordChunk {
-                    if uop.arg1 == 1 {
-                        self.bool_kw_state = BOOL_KW_PENDING_XMUL_WORD;
-                        return;
-                    }
-                    if uop.arg1 == 2 && bk < BOOL_KW_UNIT_S4 {
-                        self.bool_kw_state = bk + 1;
-                        return;
-                    }
-                    let cls = uop.arg0 as usize;
-                    self.bool_kw_state = bool_kw_trans[cls];
-                    self.reset_expr(VmMode::Arithmetic);
-                    return;
-                }
-                if matches!(
-                    uop.kind,
-                    MicroOpKind::OpAdd
-                        | MicroOpKind::OpSub
-                        | MicroOpKind::OpMul
-                        | MicroOpKind::OpDiv
-                        | MicroOpKind::OpFloorDiv
-                        | MicroOpKind::OpEq
-                ) || (uop.kind == MicroOpKind::RParen && uop.arg0 == 1)
-                {
-                    self.bool_kw_state = BOOL_KW_STATE_START;
-                } else if matches!(uop.kind, MicroOpKind::Digits | MicroOpKind::Dot)
-                    || is_cur
-                    || (uop.kind == MicroOpKind::LParen && uop.arg0 == 1)
-                {
-                    self.bool_kw_state = BOOL_KW_STATE_START;
-                    self.reset_expr(VmMode::Arithmetic);
-                } else {
-                    self.bool_kw_state = BOOL_KW_STATE_START;
-                    self.reset_expr(VmMode::Arithmetic);
-                    return;
-                }
-            }
-        }
-
-        if uop.kind == MicroOpKind::WordChunk {
-            if self.bool_kw_state == BOOL_KW_STATE_START && self.alu_state == ALU_AFTER_VALUE {
-                if uop.arg1 == 1 {
-                    self.bool_kw_state = BOOL_KW_PENDING_XMUL_WORD;
-                    return;
-                }
-                if uop.arg1 == 2 {
-                    self.bool_kw_state = BOOL_KW_UNIT_W1;
-                    return;
-                }
-            }
-            let cls = uop.arg0 as usize;
-            let base_st = if (0..=MAX_DFA_KW_STATE).contains(&self.bool_kw_state) {
-                self.bool_kw_state as usize
-            } else {
-                0
-            };
-            self.bool_kw_state = bool_kw_trans[base_st * num_bool_cls + cls];
-            self.reset_expr(VmMode::Arithmetic);
-            return;
-        }
-        if (1..=MAX_DFA_KW_STATE).contains(&self.bool_kw_state) {
-            if matches!(
-                uop.kind,
-                MicroOpKind::Digits | MicroOpKind::Dot | MicroOpKind::OpSub
-            ) || (uop.kind == MicroOpKind::Space && uop.arg0 == 2)
-            {
-                self.bool_kw_state = BOOL_KW_STATE_OTHER_WORD;
-                self.reset_expr(VmMode::Arithmetic);
-                return;
-            }
-            if uop.kind == MicroOpKind::Space {
-                self.bool_kw_state = BOOL_KW_AFTER_WORD_SPACE;
-                self.reset_expr(VmMode::Arithmetic);
-                if uop.arg0 == 3 {
-                    self.c3_latch = 1;
-                }
-                return;
-            }
-            if matches!(
-                uop.kind,
-                MicroOpKind::OpAdd
-                    | MicroOpKind::OpMul
-                    | MicroOpKind::OpDiv
-                    | MicroOpKind::OpFloorDiv
-                    | MicroOpKind::OpMod
-            ) {
-                self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
-                self.reset_expr(VmMode::Arithmetic);
-                return;
-            }
-            self.bool_kw_state = BOOL_KW_STATE_START;
-            self.reset_expr(VmMode::Arithmetic);
-        } else if self.bool_kw_state == BOOL_KW_AFTER_WORD_SPACE {
-            if uop.kind == MicroOpKind::Space {
-                if uop.arg0 == 2 {
-                    self.bool_kw_state = BOOL_KW_STATE_START;
-                } else if uop.arg0 == 3 {
-                    self.c3_latch = 1;
-                }
-                return;
-            }
-            if uop.kind == MicroOpKind::OpSub {
-                self.bool_kw_state = BOOL_KW_AFTER_WORD_SPACE_MINUS;
-            } else if matches!(
-                uop.kind,
-                MicroOpKind::OpAdd
-                    | MicroOpKind::OpMul
-                    | MicroOpKind::OpDiv
-                    | MicroOpKind::OpFloorDiv
-                    | MicroOpKind::OpMod
-            ) {
-                self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
-                self.reset_expr(VmMode::Arithmetic);
-                return;
-            } else {
-                self.bool_kw_state = BOOL_KW_STATE_START;
-            }
-        } else if self.bool_kw_state == BOOL_KW_AFTER_WORD_SPACE_MINUS {
-            if uop.kind == MicroOpKind::Space && uop.arg0 != 2 {
-                self.bool_kw_state = BOOL_KW_POISON_CLAUSE;
-                self.reset_expr(VmMode::Arithmetic);
-                return;
-            }
-            self.bool_kw_state = BOOL_KW_STATE_START;
-        }
+        };
 
         // 4. Two-token `"/"` + `"/"` -> `OP_FLOORDIV` upgrade.
         if uop.kind == MicroOpKind::OpDiv
-            && self.prev_was_slash == 1
+            && self.prev_was_slash > 0
             && self.alu_state == ALU_EXPECT_OPERAND
             && self.unary_flag == 1
             && self.peek_op() == OP_DIV
@@ -739,14 +322,9 @@ impl AluLaneState {
         match uop.kind {
             MicroOpKind::Nop | MicroOpKind::WordChunk => {}
             MicroOpKind::Space => {
-                if uop.arg0 == 2 {
-                    // Currency (`$`, `€`, `£`, `¥`): finishes active number (`50$`), no-op before operand (`$50`, `-$50`).
-                    self.finish_active_number();
-                } else {
-                    self.finish_active_number();
-                    if uop.arg0 == 3 {
-                        self.c3_latch = 1;
-                    }
+                self.finish_active_number();
+                if uop.arg0 == 3 {
+                    self.c3_latch = 1;
                 }
             }
             MicroOpKind::Comma => {
@@ -906,6 +484,7 @@ impl AluLaneState {
                     | MicroOpKind::WordChunk
                     | MicroOpKind::Stop => OP_NONE,
                 };
+                let prev_hop = self.has_op;
                 let min_prec = tables.op_prec[op_code as usize];
                 self.push_val_with_rat(self.acc, self.acc_rat);
                 self.reduce_one_arith(min_prec, cfg, tables);
@@ -915,7 +494,7 @@ impl AluLaneState {
                 self.unary_flag = 1;
                 self.alu_state = ALU_EXPECT_OPERAND;
                 if uop.kind == MicroOpKind::OpDiv {
-                    self.prev_was_slash = 1;
+                    self.prev_was_slash = 1 + prev_hop;
                 }
             }
             MicroOpKind::OpEq => {

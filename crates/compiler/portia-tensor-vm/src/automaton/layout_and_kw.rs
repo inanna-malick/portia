@@ -386,7 +386,9 @@ pub(super) fn compile_layout(
         if piece.iter().any(u8::is_ascii_lowercase) || has_uni_lower {
             bits |= TOK_BIT_HAS_ASCII_LOWER;
         }
-        if piece[0].is_ascii_digit() {
+        if piece[0].is_ascii_digit()
+            || (piece.len() >= 2 && matches!(piece[0], b'.' | b',') && piece[1].is_ascii_digit())
+        {
             bits |= TOK_BIT_GLUED_DIGIT;
         }
         if let Some(&first_non_sp) = piece.iter().find(|&&b| !matches!(b, b' ' | b'\t')) {

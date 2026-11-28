@@ -305,7 +305,8 @@ impl ReferenceTensorVm {
         let post_drain_guard = in_a
             && self.lanes[b].draining_emit == 0
             && self.lane_mode[b] == VmMode::Arithmetic
-            && self.lanes[b].alu_state == crate::alu::ALU_AFTER_EQ_DRAIN;
+            && (self.lanes[b].alu_state == crate::alu::ALU_AFTER_EQ_DRAIN
+                || self.lanes[b].bool_kw_state == crate::alu::BOOL_KW_AFTER_DRAIN_PUNCT);
         DynamicLaneConstraints {
             in_assistant: in_a,
             block_glued_digit_after_drain: post_drain_guard,

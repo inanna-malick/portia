@@ -289,10 +289,10 @@ pub fn build_falcon_space_glued_vocab() -> Vec<VocabTokenEntry> {
     let mut merges: Vec<String> = (0..=9).map(|d| format!(" {d}")).collect();
     merges.extend(
         [
-            " +", "+ ", " -", "- ", " *", "* ", " /", "/ ", " //", " %", " =", "= ", " (", " )",
-            ", ", ". ", "\n\n", "***", "P.", "S.", " Tr", "Tr", "ue", " Fa", "Fa", "lse", " an",
-            " not", " or", " valid", " invalid", " Item", " Step", " Total:", " st", "raw", "ber",
-            "ry",
+            " +", "+ ", " -", "- ", " *", "* ", " /", "/ ", " //", " %", "% ", " =", "= ", " (",
+            " )", ", ", ". ", ".50", ".00", ",000", "/car", "ft", "\n\n", "***", "P.", "S.",
+            " Tr", "Tr", "ue", " Fa", "Fa", "lse", " an", " not", " or", " valid", " invalid",
+            " Item", " Step", " Total:", " st", "raw", "ber", "ry",
         ]
         .into_iter()
         .map(str::to_string),

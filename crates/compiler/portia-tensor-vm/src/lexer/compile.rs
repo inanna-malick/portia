@@ -67,7 +67,7 @@ fn classify_arith_word_chunk(wbytes: &[u8]) -> i32 {
         return 0;
     }
     if wbytes.len() == 1 {
-        return 2;
+        return 3;
     }
     if wbytes.len() <= 8 {
         let mut low = [0u8; 8];

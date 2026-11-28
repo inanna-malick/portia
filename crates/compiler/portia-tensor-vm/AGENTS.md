@@ -8,8 +8,8 @@ Keep it independent of weight solvers, checkpoint surgery, and the lab CLI.
 - `src/lexer/`: `mod.rs` defines token rows; `vocabulary.rs` decodes tokenizer
   JSON and builds example vocabularies; `compile.rs` maps bytes to micro-ops and emission rows.
 - `src/alu/`: `mod.rs` owns shared lane state, stack RAM, and dispatch;
-  `base1000.rs` owns fixed-point operations and formatting. `arithmetic.rs` and
-  `symbolic.rs` execute the arithmetic and Boolean/Dyck/sort instructions.
+  `base1000.rs` owns fixed-point operations and formatting. `arith_guards.rs`, `arithmetic.rs`, and
+  `symbolic.rs` execute lexical/unit/percentage pre-guards and the arithmetic and Boolean/Dyck/sort instructions.
 - `src/automaton/`: `mod.rs` defines the table schema and constraint masks.
   `layout_and_kw.rs` compiles layout and keyword profiles; `structure_and_turn.rs`
   and `prompt_latch.rs` define byte transitions. `tables.rs` assembles the bundle's Mealy tables.

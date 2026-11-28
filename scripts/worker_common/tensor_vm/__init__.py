@@ -168,7 +168,7 @@ class TorchTensorVm:
         in_a = self.in_assistant != 0
         emit_act = in_a & (self.draining != 0)
         emit_tok = torch.where(emit_act, self.last_emit.clamp(0, self.V - 1), 0)
-        post_dg = (self.lane_mode == 0) & in_a & (self.draining == 0) & (self.regs[:, 2] == 6)
+        post_dg = (self.lane_mode == 0) & in_a & (self.draining == 0) & ((self.regs[:, 2] == 6) | (self.bool_kw == 57))
         if not self._has_cmask_rules:
             cmask = torch.where(post_dg[:, None], self._post_dg_allow, self._all_true_cmask) if self.mode in (0, 4) else self._all_true_cmask
         else:

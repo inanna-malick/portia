@@ -382,6 +382,25 @@ fn export_parity_fixtures_when_env_set() {
             ],
         ),
         (
+            "arith_gsm_hard_v3_1",
+            TensorVmConfig {
+                mode: VmMode::Arithmetic,
+                division_mode: DivisionMode::ExactDecimal,
+                norm_kind: NormWeightKind::Direct,
+                ..TensorVmConfig::default()
+            },
+            [
+                "40% of 809341 castles is 0.4 x 809341 = 323736.4.",
+                "With a 20% discount, cost is 1250847 * 0.8 = 1000677.6\n",
+                "30% of the trees die so he has 0.7*50743990 = 35520793.",
+                "12 cars * $1575034/car = 18900408. Decoy: $18/bag = $18. 12/y + 4 = 16.",
+                "$7013802/pill * 30 pills = 210414060, Next: 7 + 8 = 15. So 2A + 8 = 10.",
+                "$100,000 x 20% x 20 years = 400000. 97995240 students * 50% boys = 48997620.",
+                "Area: 82701ft x 82701ft = 6839455401. Decoy: 3600km / 6000km * 100% = 60%.",
+                "3.5 pounds of insects per week * 7626869 ducks = 26694041.5.",
+            ],
+        ),
+        (
             "boolean_qwen35_norm",
             TensorVmConfig {
                 mode: VmMode::Boolean,

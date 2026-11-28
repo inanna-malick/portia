@@ -360,32 +360,42 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             300,
             f"{TENSOR_VM_INIT_PY} has {line_count} lines (must be <= 300 LOC)",
         )
-        tree = ast.parse(src, filename=str(TENSOR_VM_INIT_PY))
-        for top_node in tree.body:
-            if isinstance(top_node, ast.FunctionDef):
-                for node in ast.walk(top_node):
-                    if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_SYNC_ATTRS:
-                        self.fail(
-                            f"Forbidden host-sync attribute `.{node.attr}` inside {top_node.name}"
-                        )
-            elif isinstance(top_node, ast.ClassDef) and top_node.name == "TorchTensorVm":
-                for method in top_node.body:
-                    if not isinstance(method, ast.FunctionDef) or method.name in (
-                        "__init__",
-                        "reset",
-                    ):
-                        continue
-                    for node in ast.walk(method):
+        tensor_vm_dir = TENSOR_VM_INIT_PY.parent
+        for py_path in sorted(tensor_vm_dir.glob("*.py")):
+            mod_src = py_path.read_text(encoding="utf-8")
+            mod_lines = len(mod_src.splitlines())
+            max_loc = 300 if py_path.name == "__init__.py" else 999
+            self.assertLessEqual(
+                mod_lines,
+                max_loc,
+                f"{py_path} has {mod_lines} lines (must be <= {max_loc} LOC)",
+            )
+            tree = ast.parse(mod_src, filename=str(py_path))
+            for top_node in tree.body:
+                if isinstance(top_node, ast.FunctionDef):
+                    for node in ast.walk(top_node):
                         if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_SYNC_ATTRS:
                             self.fail(
-                                f"Forbidden host-sync attribute `.{node.attr}` inside TorchTensorVm.{method.name}"
+                                f"Forbidden host-sync attribute `.{node.attr}` inside {py_path.name}:{top_node.name}"
                             )
+                elif isinstance(top_node, ast.ClassDef):
+                    for method in top_node.body:
+                        if not isinstance(method, ast.FunctionDef) or method.name in (
+                            "__init__",
+                            "reset",
+                        ):
+                            continue
+                        for node in ast.walk(method):
+                            if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_SYNC_ATTRS:
+                                self.fail(
+                                    f"Forbidden host-sync attribute `.{node.attr}` inside {py_path.name}:{top_node.name}.{method.name}"
+                                )
 
     def test_batched_b8_bit_exact_parity_across_modes_and_tokenizers(self) -> None:
         assert self._export_dir is not None
         export_dir = self._export_dir
         cases = json.loads((export_dir / "parity_cases.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(cases), 21)
+        self.assertEqual(len(cases), 24)
 
         for case in cases:
             cname = case["case_name"]
@@ -777,33 +787,20 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             # Prefill warm prefix slot first to verify active VM cloning never mutates cached `last_logits`:
             handle_worker_request(
                 eng,
-                {
-                    "op": "generate_raw_tokens",
-                    "slot_id": "ifeval_pfx",
-                    "prompt_token_ids": [tok.tid("Q"), tok.tid("\n")],
-                    "max_new_tokens": 0,
-                },
+                {"op": "generate_raw_tokens", "slot_id": "ifeval_pfx", "prompt_token_ids": [tok.tid("Q"), tok.tid("\n")], "max_new_tokens": 0},
             )
             snap_pfx_logits = eng._kv_slots["ifeval_pfx"].last_logits.detach().clone()
 
             ifeval_out = handle_worker_request(
                 eng,
                 {
-                    "op": "generate_raw_tokens",
-                    "slot_id": "ifeval_run",
-                    "prefix_slot_id": "ifeval_pfx",
-                    "append_token_ids": [],
-                    "max_new_tokens": 8,
-                    "temperature": 0.0,
-                    "stop_token_ids": [tok.eos_token_id],
-                    "tensor_vm_bundle_dir": str(ifeval_bdir),
+                    "op": "generate_raw_tokens", "slot_id": "ifeval_run", "prefix_slot_id": "ifeval_pfx",
+                    "append_token_ids": [], "max_new_tokens": 8, "temperature": 0.0,
+                    "stop_token_ids": [tok.eos_token_id], "tensor_vm_bundle_dir": str(ifeval_bdir),
                 },
             )
             self.assertEqual(ifeval_out["text"], " Step Item Total")
-            self.assertEqual(
-                ifeval_out["emitted_token_ids"],
-                [tok.tid(" Step"), tok.tid(" Item"), tok.tid(" Total")],
-            )
+            self.assertEqual(ifeval_out["emitted_token_ids"], [tok.tid(" Step"), tok.tid(" Item"), tok.tid(" Total")])
             self.assertEqual(ifeval_out["raw_stop_token_id"], tok.eos_token_id)
             self.assertTrue(ifeval_out["tensor_vm_any_active"])
             self.assertTrue(torch.equal(eng._kv_slots["ifeval_pfx"].last_logits, snap_pfx_logits))
@@ -812,14 +809,12 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             kw_latch_dir = td / "v64_kw_latch_true"
             kw_nolatch_dir = td / "v64_kw_latch_false"
             _build_compact_v64_bundle(
-                src_bdir,
-                kw_latch_dir,
+                src_bdir, kw_latch_dir,
                 config_overrides={"step_prompt_tokens": True},
                 constraints_overrides={"min_keyword_counts_before_stop": [1, 0]},
             )
             _build_compact_v64_bundle(
-                src_bdir,
-                kw_nolatch_dir,
+                src_bdir, kw_nolatch_dir,
                 config_overrides={"step_prompt_tokens": False},
                 constraints_overrides={"min_keyword_counts_before_stop": [1, 0]},
             )
@@ -833,37 +828,22 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             )
             handle_worker_request(
                 eng,
-                {
-                    "op": "generate_raw_tokens",
-                    "slot_id": "kw_pfx",
-                    "prompt_token_ids": [tok.tid(" straw")],
-                    "max_new_tokens": 0,
-                },
+                {"op": "generate_raw_tokens", "slot_id": "kw_pfx", "prompt_token_ids": [tok.tid(" straw")], "max_new_tokens": 0},
             )
             latched_resp = handle_worker_request(
                 eng,
                 {
-                    "op": "generate_raw_tokens",
-                    "slot_id": "kw_latched",
-                    "prefix_slot_id": "kw_pfx",
-                    "append_token_ids": [tok.tid("berry"), tok.tid("\n")],
-                    "max_new_tokens": 6,
-                    "temperature": 0.0,
-                    "stop_token_ids": [tok.eos_token_id],
-                    "tensor_vm_bundle_dir": str(kw_latch_dir),
+                    "op": "generate_raw_tokens", "slot_id": "kw_latched", "prefix_slot_id": "kw_pfx",
+                    "append_token_ids": [tok.tid("berry"), tok.tid("\n")], "max_new_tokens": 6,
+                    "temperature": 0.0, "stop_token_ids": [tok.eos_token_id], "tensor_vm_bundle_dir": str(kw_latch_dir),
                 },
             )
             unlatched_resp = handle_worker_request(
                 eng,
                 {
-                    "op": "generate_raw_tokens",
-                    "slot_id": "kw_unlatched",
-                    "prefix_slot_id": "kw_pfx",
-                    "append_token_ids": [tok.tid("berry"), tok.tid("\n")],
-                    "max_new_tokens": 6,
-                    "temperature": 0.0,
-                    "stop_token_ids": [tok.eos_token_id],
-                    "tensor_vm_bundle_dir": str(kw_nolatch_dir),
+                    "op": "generate_raw_tokens", "slot_id": "kw_unlatched", "prefix_slot_id": "kw_pfx",
+                    "append_token_ids": [tok.tid("berry"), tok.tid("\n")], "max_new_tokens": 6,
+                    "temperature": 0.0, "stop_token_ids": [tok.eos_token_id], "tensor_vm_bundle_dir": str(kw_nolatch_dir),
                 },
             )
             # With `step_prompt_tokens=True`, `" strawberry"` in prompt already satisfies keyword 0 -> immediate stop:
@@ -944,72 +924,18 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
                 "bank_names": ["OrientTrunk"],
                 "vocab_size": 64,
                 "num_token_classes": 3,
-                "sparse_token_classes": {
-                    str(tok.tid("\n")): 1,
-                    str(tok.tid("2")): 2,
-                },
-                "transition_table": [
-                    0, 1, 0,
-                    1, 1, 2,
-                    2, 2, 2,
-                ],
-                "state_bank_enable": [
-                    [0],
-                    [1],
-                    [0],
-                ],
+                "sparse_token_classes": {str(tok.tid("\n")): 1, str(tok.tid("2")): 2},
+                "transition_table": [0, 1, 0, 1, 1, 2, 2, 2, 2],
+                "state_bank_enable": [[0], [1], [0]],
                 "initial_state": 0,
             }
             prompt_ids = tok.encode("Q: 99 + 1 = 888\nA:\n")
+            base_req = {"op": "generate_raw_tokens", "prompt_token_ids": prompt_ids, "max_new_tokens": 16, "temperature": 0.0, "stop_token_ids": [tok.eos_token_id]}
 
-            arm_none = handle_worker_request(
-                eng,
-                {
-                    "op": "generate_raw_tokens",
-                    "slot_id": "arm_none",
-                    "prompt_token_ids": prompt_ids,
-                    "max_new_tokens": 16,
-                    "temperature": 0.0,
-                    "stop_token_ids": [tok.eos_token_id],
-                },
-            )
-            arm_mux = handle_worker_request(
-                eng,
-                {
-                    "op": "generate_raw_tokens",
-                    "slot_id": "arm_mux",
-                    "prompt_token_ids": prompt_ids,
-                    "max_new_tokens": 16,
-                    "temperature": 0.0,
-                    "stop_token_ids": [tok.eos_token_id],
-                    "register_mux": mux_spec,
-                },
-            )
-            arm_vm = handle_worker_request(
-                eng,
-                {
-                    "op": "generate_raw_tokens",
-                    "slot_id": "arm_vm",
-                    "prompt_token_ids": prompt_ids,
-                    "max_new_tokens": 16,
-                    "temperature": 0.0,
-                    "stop_token_ids": [tok.eos_token_id],
-                    "tensor_vm_bundle_dir": str(arith_bdir),
-                },
-            )
-            arm_both = handle_worker_request(
-                eng,
-                {
-                    "op": "generate_raw_tokens",
-                    "slot_id": "arm_both",
-                    "prompt_token_ids": prompt_ids,
-                    "max_new_tokens": 16,
-                    "temperature": 0.0,
-                    "stop_token_ids": [tok.eos_token_id],
-                    "register_mux": mux_spec,
-                    "tensor_vm_bundle_dir": str(arith_bdir),
-                },
-            )
+            arm_none = handle_worker_request(eng, {**base_req, "slot_id": "arm_none"})
+            arm_mux = handle_worker_request(eng, {**base_req, "slot_id": "arm_mux", "register_mux": mux_spec})
+            arm_vm = handle_worker_request(eng, {**base_req, "slot_id": "arm_vm", "tensor_vm_bundle_dir": str(arith_bdir)})
+            arm_both = handle_worker_request(eng, {**base_req, "slot_id": "arm_both", "register_mux": mux_spec, "tensor_vm_bundle_dir": str(arith_bdir)})
 
             self.assertEqual(arm_none["text"], "53 * 7 =9")
             self.assertEqual(arm_mux["text"], "23 * 7 =9")
@@ -1029,26 +955,14 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             # Also verify `prefix_slot_id` continuation with co-mounted `register_mux` + `tensor_vm_bundle_dir`:
             handle_worker_request(
                 eng,
-                {
-                    "op": "generate_raw_tokens",
-                    "slot_id": "both_pfx",
-                    "prompt_token_ids": prompt_ids[:-1],
-                    "register_mux": mux_spec,
-                    "max_new_tokens": 0,
-                },
+                {"op": "generate_raw_tokens", "slot_id": "both_pfx", "prompt_token_ids": prompt_ids[:-1], "register_mux": mux_spec, "max_new_tokens": 0},
             )
             arm_both_pfx = handle_worker_request(
                 eng,
                 {
-                    "op": "generate_raw_tokens",
-                    "slot_id": "both_cont",
-                    "prefix_slot_id": "both_pfx",
-                    "append_token_ids": prompt_ids[-1:],
-                    "max_new_tokens": 16,
-                    "temperature": 0.0,
-                    "stop_token_ids": [tok.eos_token_id],
-                    "register_mux": mux_spec,
-                    "tensor_vm_bundle_dir": str(arith_bdir),
+                    "op": "generate_raw_tokens", "slot_id": "both_cont", "prefix_slot_id": "both_pfx",
+                    "append_token_ids": prompt_ids[-1:], "max_new_tokens": 16, "temperature": 0.0,
+                    "stop_token_ids": [tok.eos_token_id], "register_mux": mux_spec, "tensor_vm_bundle_dir": str(arith_bdir),
                 },
             )
             self.assertEqual(arm_both_pfx["text"], "23 * 7 = 161")
