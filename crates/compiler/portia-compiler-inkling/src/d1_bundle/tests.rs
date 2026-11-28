@@ -1185,9 +1185,9 @@ fn r2_30c_zero_leak_lock_table_evacuation_and_reentrancy() {
         "all 100 transient D1 bundle locks under tmp must evacuate synchronously on Drop"
     );
 
-    // Wait briefly if a parallel test thread in the same process is mid-`write_d1_bundle`, then
-    // assert global process-wide `inproc_d1_lock_table_live_len() == 0` and `total_entries == 0`:
-    for _ in 0..400 {
+    // Wait briefly if a parallel test thread in the same process is mid-`write_d1_bundle` (`r2_15`
+    // 20-generation stress takes ~2.4s under CPU load), then assert global `live_len == 0`:
+    for _ in 0..2000 {
         if inproc_d1_lock_table_live_len() == 0 && inproc_d1_lock_table_total_entries() == 0 {
             break;
         }
