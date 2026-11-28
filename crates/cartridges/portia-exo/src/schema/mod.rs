@@ -7,6 +7,7 @@ pub mod defs;
 pub mod lark_algebra;
 #[cfg(any(test, feature = "proptest-support"))]
 pub mod proptest_support;
+pub mod wire_codec;
 
 pub use declare_algebra::{
     render_exo_tool_declare_json, sample_permuted_tool_wire_json, EXO_TOOL_DECLARE_JSON,
@@ -14,6 +15,11 @@ pub use declare_algebra::{
 pub use defs::{all_exo_tool_schemas, exo_tool_schema, is_trivial_verify_cmd};
 pub use lark_algebra::{
     compile_fold_fluent_lark, compile_tool_unordered_lark, FoldFluentLark, UnorderedJsonObjectLark,
+};
+pub use wire_codec::{
+    CliFlagArity, CliFlagSpec, CliFlagsSpec, CompiledChannelWire, ConflictPatchSpec, FileLocusSpec,
+    FluentChainSpec, JsonObjectCodec, JsonTool, RawCommandSpec, SectionHeaderSpec, ToolsetHList,
+    TrailerBlockSpec, TypedChannelTool, UnescapedBodySpec, WireCodecAst, WireFormatCodec,
 };
 
 use crate::error::ModelVisibleToolError;
