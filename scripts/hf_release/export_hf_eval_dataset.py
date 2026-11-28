@@ -12,11 +12,13 @@ from tempfile import TemporaryDirectory
 
 REPORTS = Path('/home/inanna/dev/argon-experiments/scratch/wsm_official_reports')
 ARMS = ('stock', 'sham', 'portia')
-ARM_SLUGS = {
-    'stock': r'stock(?:_[a-z0-9_]+)?',
-    'sham': r'sham_c1(?:_[a-z0-9_]+)?',
-    'portia': (r'portia(?:_row_a1_[a-z0-9_]+)?|row_a1_phi4_mini_(?:math|ml)_v[0-9]+'
-               r'|row_a2_q17b_ifeval_v[0-9]+|(?:f3|q17b)_base_vm_v[0-9]+'),
+GENERIC_SLUGS = {'stock': r'stock', 'sham': r'sham_c1', 'portia': r'portia(?:_row_a1_v[0-9_]+_sorry)?'}
+MODEL_SLUGS = {
+    'Qwen3-1.7B': {'stock': r'stock_q17b_chat', 'portia': r'row_a2_q17b_ifeval_v[0-9]+'},
+    'Qwen3-1.7B-Base': {'stock': r'stock_q17b_base', 'portia': r'q17b_base_vm_v[0-9]+'},
+    'Falcon3-3B-Base': {'stock': r'stock_f3_base', 'portia': r'f3_base_vm_v[0-9]+'},
+    'Phi-4-mini-instruct': {'stock': r'stock_phi4_mini(?:_math)?', 'sham': r'sham_c1_phi4_mini_(?:math|ml)_v[0-9]+',
+                            'portia': r'row_a1_phi4_mini_(?:math|ml)_v[0-9]+'},
 }
 MODELS = {'q17b_chat': 'Qwen3-1.7B', 'q17b_base': 'Qwen3-1.7B-Base',
           'f3_base': 'Falcon3-3B-Base', 'phi4_mini': 'Phi-4-mini-instruct'}
@@ -70,7 +72,7 @@ def select_receipts(receipts):
     retired = {old for row in receipts for old in (row.get('supersedes') or [])}
     winners = {}
     for row in receipts:
-        if (row['eval_grade'] != 'sealed_official' or row.get('superseded_by') or
+        if (row['eval_grade'] != 'sealed_official' or row['superseded_by'] is not None or
                 row['run_id'] in retired or row['tier'] == 'stock_baseline_only' or row['portia_pct'] is None):
             continue
         key = tuple(row[field] for field in ('suite', 'model', 'tier', 'n_items', 'metric_name'))
@@ -116,8 +118,10 @@ def read_arm(root, run, arm, source, seen=None):
     claim_source(seen, hashlib.sha256(raw).digest(), arm, path)
     report = json.loads(raw)
     slug = report.get('arm_slug')
-    if not isinstance(slug, str) or not re.fullmatch(ARM_SLUGS[arm], slug):
-        raise ValueError(f'{path}: arm_slug {slug!r} does not identify the requested {arm} arm')
+    model_pattern = MODEL_SLUGS[run.model].get(arm)
+    if not isinstance(slug, str) or not any(re.fullmatch(pattern, slug)
+                                            for pattern in (GENERIC_SLUGS[arm], model_pattern) if pattern):
+        raise ValueError(f'{path}: arm_slug {slug!r} is not a {run.model} {arm} arm')
     count, pct = report['observed_item_count'], report['primary_score_pct']
     if (report['suite'] != RAW_SUITE.get(run.suite, run.suite) or count <= 0 or
             count != report['expected_item_count'] or not 0 <= pct <= 100):

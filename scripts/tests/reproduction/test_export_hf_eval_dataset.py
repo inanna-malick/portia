@@ -5,6 +5,7 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import random
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -102,6 +103,22 @@ class FixtureTests(unittest.TestCase):
             with self.subTest(left=left, right=right), self.assertRaisesRegex(ValueError, 'arm_slug'):
                 exporter.export(self.root, self.out, [swapped])
             self.assertFalse(self.out.exists())
+
+    def test_only_null_superseded_by_is_active(self):
+        for status in ('', False, 0, 'replacement'):
+            with self.subTest(status=status):
+                self.assertEqual(exporter.select_receipts([{**self.receipt, 'superseded_by': status}]), [])
+        self.assertEqual(exporter.select_receipts([self.receipt]), [self.receipt])
+
+    def test_reject_same_role_from_another_model_even_at_the_same_score(self):
+        for arm, slug in [('stock', 'stock_f3_base'), ('stock', 'stock_q17b_base'),
+                          ('portia', 'f3_base_vm_v3'), ('sham', 'sham_c1_phi4_mini_math_v41')]:
+            path = self.root/f'{arm}.json'
+            path.write_text(json.dumps({**json.loads(path.read_bytes()), 'arm_slug': slug}))
+            transcript = path.with_suffix('.jsonl')
+            write_lines(transcript, [{**row, 'arm_slug': slug} for row in lines(transcript)])
+            with self.subTest(slug=slug), self.assertRaisesRegex(ValueError, 'Qwen3-1.7B'):
+                exporter.read_arm(self.root, self.run, arm, path.name)
 
     def test_reject_renamed_duplicate_report(self):
         (self.root/'sham.json').write_bytes((self.root/'stock.json').read_bytes())
@@ -235,6 +252,62 @@ class NotebookTests(unittest.TestCase):
             for chat in (True, False):
                 config = SimpleNamespace(eos_token_id=config_eos)
                 self.assertEqual(scope['qwen_stop_ids'](tokenizer, config, chat), [10, 11]+([12] if chat else [])+extra)
+
+    def test_ifeval_resets_both_random_sources_for_every_grade(self):
+        detector = SimpleNamespace(seed=None)
+        observed = []
+
+        def strict(sample, answers):
+            observed.append((random.random(), detector.seed))
+            return SimpleNamespace(follow_all_instructions=True)
+
+        scope = dict(is_gsm=False, DetectorFactory=detector, InputExample=lambda *args: SimpleNamespace(prompt=args[2]),
+                     test_instruction_following_strict=strict)
+        exec(self.cells['scoring'], scope)
+        self.addCleanup(random.setstate, random.getstate())
+        for external_seed in (0, 13, 42):
+            random.seed(external_seed)
+            detector.seed = external_seed
+            scope['grade']({'key': 1129, 'prompt': 'Fixed prompt', 'instruction_id_list': [], 'kwargs': []}, 'Fixed answer')
+        self.assertEqual(observed, [(random.Random(0).random(), 0)] * 3)
+
+    def test_gsm_detokenization_preserves_interior_tokens_for_grading(self):
+        import torch
+        from unittest.mock import Mock
+
+        pieces = ['prompt', '#### 4', '<|im_start|>', '2', '<|im_end|>', '<|endoftext|>']
+        tokenizer = Mock(eos_token_id=5)
+        tokenizer.get_vocab.return_value = {piece: index for index, piece in enumerate(pieces)}
+        inputs = {'input_ids': torch.tensor([[0]])}
+        tokenizer.return_value.to.return_value = type('Inputs', (dict,), inputs)(inputs)
+        tokenizer.decode.side_effect = lambda ids, **kwargs: ''.join(pieces[index] for index in ids)
+        model = Mock(generation_config=SimpleNamespace(eos_token_id=5))
+        scope = dict(is_gsm=True, torch=torch, tok=tokenizer, lm=model, LogitsProcessor=object)
+        exec(self.cells['processor'], scope)
+        exec(self.cells['scoring'], scope)
+        for tail in ([], [4], [5]):
+            model.generate.return_value = torch.tensor([[0, 1, 2, 3, *tail]])
+            answer = scope['generate']('prompt', enabled=False)
+            tokenizer.decode.assert_called_with([1, 2, 3], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+            self.assertTrue(scope['grade']({'target': 4}, answer))
+            self.assertFalse(scope['grade']({'target': 42}, answer))
+
+    def test_bundle_vocabulary_rejects_wrong_rows_or_token_ids(self):
+        import torch
+
+        validate = next(node for node in ast.parse(self.cells['tables']).body
+                        if isinstance(node, ast.FunctionDef) and node.name == 'validate_bundle_vocab')
+        scope = {}
+        exec(compile(ast.Module(body=[validate], type_ignores=[]), 'tables', 'exec'), scope)
+        tokenizer = SimpleNamespace(name_or_path='test', get_vocab=lambda: {str(num): num for num in range(10)},
+                                    batch_decode=lambda rows, **kwargs: [''.join(map(str, row)) for row in rows])
+        def check(width, lexer_rows, digits):
+            tables = {'lexer_table': torch.empty(lexer_rows, 1), 'emit_head_nospace': torch.tensor([[1, num] for num in digits])}
+            scope['validate_bundle_vocab'](tokenizer, SimpleNamespace(V=width, tbl=tables))
+        check(10, 10, range(10))
+        for invalid in [(8, 8, range(10)), (10, 9, range(10)), (10, 10, reversed(range(10)))]:
+            with self.assertRaisesRegex(ValueError, 'do(es)? not match'):
+                check(*invalid)
 
     def test_clean_nbformat_and_python(self):
         raw = (ROOT/'notebooks/reproduce_evals.ipynb').read_text()
