@@ -54,6 +54,8 @@ from .synth_twins import (
     synthesize_background_prefixes,
     synthesize_topic_fence_twins,
 )
+from .multiturn_v4 import apply_v4_delta_safetensors, compile_topic_fence_v4, make_householder_sham_orthogonal, materialize_widened_checkpoint, solve_v4_multiturn_subcone_diode
+from .v4_banks import build_v4_calibration_banks, build_v4_disjoint_holdout, format_chat_wire, verify_v4_zero_overlap
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -187,4 +189,7 @@ __all__ = [
     "synthesize_background_prefixes",
     "synthesize_topic_fence_twins",
     "write_f64_activation_sidecar",
+    "apply_v4_delta_safetensors", "build_v4_calibration_banks", "build_v4_disjoint_holdout",
+    "compile_topic_fence_v4", "format_chat_wire", "make_householder_sham_orthogonal",
+    "materialize_widened_checkpoint", "solve_v4_multiturn_subcone_diode", "verify_v4_zero_overlap",
 ]

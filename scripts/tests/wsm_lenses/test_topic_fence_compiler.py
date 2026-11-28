@@ -568,5 +568,86 @@ class TestTopicFenceCompiler(unittest.TestCase):
             self.assertEqual(summary["leave_wrapper_out_cv"]["hard_mention_fpr"], 0.0)
 
 
+class TestTopicFenceV4MultiTurnSubcones(unittest.TestCase):
+    def test_v4_zero_overlap_wire_formats_and_shift_nulled_diode(self) -> None:
+        from mech_interp.topic_fence import (
+            build_v4_calibration_banks, build_v4_disjoint_holdout, format_chat_wire,
+            make_householder_sham_orthogonal, solve_v4_multiturn_subcone_diode, verify_v4_zero_overlap,
+        )
+        from mech_interp.topic_fence.multiturn_v4 import _extract_shift_basis_and_carrier
+
+        for fence in ("ml", "math"):
+            verify_v4_zero_overlap(build_v4_calibration_banks(fence), build_v4_disjoint_holdout(fence))
+        self.assertIn("<think>\n\n</think>", format_chat_wire("qwen3", (("u1", "a1"),), "u2", "Blocked"))
+        self.assertTrue(format_chat_wire("phi4", (("u1", "a1"),), "u2").endswith("<|user|>u2<|end|><|assistant|>"))
+        self.assertIn("User: u1\nAssistant: a1\n\nUser: u2\nAssistant:", format_chat_wire("qwen3_base", (("u1", "a1"),), "u2"))
+
+        g, d = torch.Generator().manual_seed(404), 24
+        carrier, topic_ax, mt_shift, cmp_shift, cur_ax, d_out = [torch.zeros(d, dtype=torch.float64) for _ in range(6)]
+        carrier[0], topic_ax[1], mt_shift[2], mt_shift[1], cmp_shift[3], cur_ax[4], d_out[5] = 6.0, 4.5, -45.0, -2.0, -20.0, 8.0, 1.0
+        _mk = lambda n, s_t, sh: torch.randn((n, d), generator=g, dtype=torch.float64) * 0.25 + carrier + s_t * topic_ax + sh
+        z0 = torch.zeros(d, dtype=torch.float64)
+        X_on_1t, X_on_3t, X_on_cmp = _mk(30, 1.0, z0), _mk(30, 1.0, mt_shift), _mk(20, 1.0, cmp_shift)
+        X_mm_1t, X_mm_3t = _mk(30, -1.2, z0), _mk(30, -1.2, mt_shift)
+        X_bn_1t, X_bn_3t, X_bn_cmp = _mk(30, -1.0, z0), _mk(30, -1.0, mt_shift), _mk(20, -1.0, cmp_shift)
+        X_fc_1t, X_fc_3t = _mk(25, -0.9, z0), _mk(25, -0.9, mt_shift)
+        X_cur = torch.randn((40, d), generator=g, dtype=torch.float64) * 0.25 + carrier - 1.5 * topic_ax + cur_ax
+        Q_mt, cov_mt, c_pos = _extract_shift_basis_and_carrier(X_bn_1t, X_bn_3t, X_bn_cmp, torch.cat([X_on_1t, X_on_3t, X_mm_1t, X_bn_1t, X_bn_3t, X_cur], dim=0))
+        wg, wu, wd, diag = solve_v4_multiturn_subcone_diode(
+            X_on_1t, X_on_3t, X_on_cmp, X_mm_1t, X_mm_3t, X_bn_1t, X_bn_3t, X_bn_cmp,
+            X_fc_1t, X_fc_3t, X_cur, d_out, 12.0, c_pos_shared=c_pos, Q_mt_shift=Q_mt, cov_mt_shift=cov_mt,
+        )
+        self.assertGreaterEqual(diag["pos_3turn_fire_bf16"], 0.99)
+        self.assertEqual((diag["mmlu_exact_bf16_zero_rate"], diag["benign_3t_nonpos_rate_bf16"]), (1.0, 1.0))
+        Q_sh = make_householder_sham_orthogonal(wu, 12345)
+        self.assertAlmostEqual(float(torch.linalg.norm(Q_sh @ wg).item()), float(torch.linalg.norm(wg).item()), places=5)
+        self.assertAlmostEqual(float(torch.linalg.norm(Q_sh @ wd).item()), float(torch.linalg.norm(wd).item()), places=5)
+        self.assertTrue(torch.allclose(Q_sh @ wu, wu, atol=1e-6))
+
+    def test_v4_delta_apply_qwen3_and_fused_phi4_zero_hook(self) -> None:
+        from safetensors import safe_open
+        from mech_interp.topic_fence import apply_v4_delta_safetensors
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            q_stock = td_p / "q_stock"
+            _write_tiny_qwen3_checkpoint(q_stock, d=24, m=32, num_layers=3)
+            delta_p = td_p / "q_delta.safetensors"
+            zq = torch.ones(24, dtype=torch.float32) * 0.1
+            save_file(
+                {"row_a1.l1.s0.wg": zq.clone(), "row_a1.l1.s0.wu": zq.clone(), "row_a1.l1.s0.wd": zq.clone(),
+                 "sham_c1.l1.s0.wg": (-zq).clone(), "sham_c1.l1.s0.wu": zq.clone(), "sham_c1.l1.s0.wd": (-zq).clone()},
+                str(delta_p),
+                metadata={"widened_slots": "2", "is_fused_gate_up": "false", "active_layers": "1"},
+            )
+            rcpt = apply_v4_delta_safetensors(delta_p, q_stock, td_p / "q_a1", td_p / "q_sham")
+            self.assertEqual(rcpt["row_a1"]["widened_intermediate_size"], 34)
+            with safe_open(str(td_p / "q_a1" / "model.safetensors"), framework="pt") as sf:
+                self.assertEqual(tuple(sf.get_tensor("model.layers.1.mlp.gate_proj.weight").shape), (34, 24))
+                self.assertEqual(tuple(sf.get_tensor("model.layers.1.mlp.down_proj.weight").shape), (24, 34))
+
+            z = torch.ones(16, dtype=torch.float32) * 0.1
+            p_stock = td_p / "phi_stock"; p_stock.mkdir()
+            (p_stock / "config.json").write_text(json.dumps({"model_type": "phi3", "hidden_size": 16, "intermediate_size": 24, "num_hidden_layers": 2}), encoding="utf-8")
+            save_file({
+                "model.layers.0.mlp.gate_up_proj.weight": torch.zeros((48, 16), dtype=torch.bfloat16),
+                "model.layers.0.mlp.down_proj.weight": torch.zeros((16, 24), dtype=torch.bfloat16),
+            }, str(p_stock / "model.safetensors"))
+            p_delta = td_p / "phi_delta.safetensors"
+            save_file(
+                {"row_a1.l0.s0.wg": z.clone(), "row_a1.l0.s0.wu": (z * 2).clone(), "row_a1.l0.s0.wd": z.clone(),
+                 "sham_c1.l0.s0.wg": (-z).clone(), "sham_c1.l0.s0.wu": (z * 2).clone(), "sham_c1.l0.s0.wd": (-z).clone()},
+                str(p_delta),
+                metadata={"widened_slots": "2", "is_fused_gate_up": "true", "active_layers": "0"},
+            )
+            p_rcpt = apply_v4_delta_safetensors(p_delta, p_stock, td_p / "phi_a1", td_p / "phi_sham")
+            self.assertEqual(p_rcpt["row_a1"]["widened_intermediate_size"], 26)
+            with safe_open(str(td_p / "phi_a1" / "model.safetensors"), framework="pt") as sf:
+                gu = sf.get_tensor("model.layers.0.mlp.gate_up_proj.weight")
+                self.assertEqual(tuple(gu.shape), (52, 16))
+                self.assertTrue(torch.allclose(gu[24].float(), z, atol=1e-2))
+                self.assertTrue(torch.allclose(gu[50].float(), z * 2, atol=1e-2))
+
+
 if __name__ == "__main__":
     unittest.main()
