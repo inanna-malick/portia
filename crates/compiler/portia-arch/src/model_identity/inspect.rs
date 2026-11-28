@@ -415,7 +415,10 @@ pub fn verify_measured_worker_hello(
                         dir.display()
                     );
                 }
-            } else {
+            } else if matches!(
+                parsed_family,
+                ModelFamily::Qwen3 { .. } | ModelFamily::Qwen3_5 { .. }
+            ) {
                 let cfg = Qwen35CheckpointConfig::from_checkpoint_dir(dir).with_context(|| {
                     format!("R2-19 invalid Qwen config.json in {}", dir.display())
                 })?;
@@ -436,6 +439,25 @@ pub fn verify_measured_worker_hello(
                 {
                     bail!(
                         "R2-19 measured_hello disagrees with local config.json in {}",
+                        dir.display()
+                    );
+                }
+            } else {
+                let text_cfg = raw_cfg_val.get("text_config").unwrap_or(&raw_cfg_val);
+                let cfg_u64 = |key: &str| {
+                    text_cfg
+                        .get(key)
+                        .or_else(|| raw_cfg_val.get(key))
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize)
+                };
+                if cfg_u64("hidden_size").is_some_and(|d| hello.hidden_size != d)
+                    || cfg_u64("num_hidden_layers").is_some_and(|l| hello.num_hidden_layers != l)
+                    || cfg_u64("intermediate_size").is_some_and(|ff| hello.intermediate_size != ff)
+                    || cfg_u64("vocab_size").is_some_and(|v| hello.vocab_size != v)
+                {
+                    bail!(
+                        "R2-19 measured_hello disagrees with local CustomRepo config.json in {}",
                         dir.display()
                     );
                 }
