@@ -442,9 +442,10 @@ impl AluLaneState {
             let bk = self.bool_kw_state;
             let is_cur = uop.kind == MicroOpKind::Space && uop.arg0 == 2;
             if (bk & 1) == 1 {
-                // Odd `25, 27, 29, 31` (`UNIT_Wk`, inside word `k` before trailing space):
+                // Odd `25, 27, 29, 31` (`UNIT_Wk`, inside word `k` before trailing space;
+                // inline `-` / `/` handles compound rate units like `"six-packs"` and `"days/week"`):
                 if (uop.kind == MicroOpKind::WordChunk && uop.arg1 >= 1)
-                    || uop.kind == MicroOpKind::OpSub
+                    || matches!(uop.kind, MicroOpKind::OpSub | MicroOpKind::OpDiv)
                 {
                     return;
                 }

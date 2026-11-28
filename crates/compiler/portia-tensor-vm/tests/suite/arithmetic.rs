@@ -334,6 +334,8 @@ fn gsm_hard_v3_infix_x_unit_words_implicit_parens_and_anti_hypnosis() {
         ("$1616598 / 40 hours =", " 40414.95"),
         ("6887508 cups of feed / 20 chickens =", " 344375.4"),
         ("15 hours - 8 hours =", " 7"),
+        ("4 weeks * 7 days/week * 6022727 eggs/day =", " 168636356"),
+        ("168636356 eggs / 12 eggs/dozen =", " 14053029.666667"),
         ("500 x 24 minutes =", " 12000"),
         ("Alice has 5 apples and Bob has 2 + 3 =", " 5"),
         ("Let x = 5. Then 2x - 10 = 0. Finally $700 x 50 + $8369732 =", " 8404732"),

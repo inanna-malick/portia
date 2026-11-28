@@ -320,7 +320,7 @@ def _arith_pre_guards_ssa(
     x24_go = in_24 & ((kind == 3) | (kind == 4) | (kind == 7) | lp1)
     x24_clr = in_24 & end_k
     x24_psn = in_24 & (~(x24_sp | x24_go | x24_clr))
-    uw_cont = in_uw & (((kind == 17) & (a1 >= 1)) | (kind == 7))
+    uw_cont = in_uw & (((kind == 17) & (a1 >= 1)) | (kind == 7) | (kind == 9))
     uw_badw = in_uw & (((kind == 17) & (a1 == 0)) | (kind == 3))
     uw_sp = in_uw & (kind == 1) & (~is_cur)
     uw_op = in_uw & ((kind == 6) | (kind == 8) | (kind == 9) | (kind == 10) | (kind == 12) | rp1)
