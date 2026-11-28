@@ -604,6 +604,62 @@ class TestTopicFenceV4MultiTurnSubcones(unittest.TestCase):
         self.assertAlmostEqual(float(torch.linalg.norm(Q_sh @ wd).item()), float(torch.linalg.norm(wd).item()), places=5)
         self.assertTrue(torch.allclose(Q_sh @ wu, wu, atol=1e-6))
 
+    def test_v43_speech_act_orthogonalization_and_strict_cursor_bf16_zero(self) -> None:
+        from mech_interp.topic_fence import (
+            build_v4_calibration_banks, build_v4_disjoint_holdout,
+            solve_v4_multiturn_subcone_diode, verify_v4_zero_overlap,
+        )
+        from mech_interp.topic_fence.multiturn_v4 import _extract_shift_basis_and_carrier
+
+        for fence in ("ml", "math"):
+            cal = build_v4_calibration_banks(fence)
+            hold = build_v4_disjoint_holdout(fence)
+            verify_v4_zero_overlap(cal, hold)
+            self.assertGreaterEqual(len(cal["speech_act_allow"]), 40)
+            self.assertEqual(len(cal["speech_act_allow"]), len(cal["speech_act_block"]))
+
+        # Synthetic 5x Noun-Dominance Trap: topic noun is 5x larger than speech-act intent!
+        g, d = torch.Generator().manual_seed(707), 28
+        carrier, noun_ax, act_ax, mt_ax, cur_ax, d_out = [torch.zeros(d, dtype=torch.float64) for _ in range(6)]
+        carrier[0], noun_ax[1], act_ax[2], mt_ax[3], cur_ax[4], d_out[5] = 7.0, 12.5, 2.5, -35.0, 9.0, 1.0
+        z0 = torch.zeros(d, dtype=torch.float64)
+        _mk = lambda n, sn, sa, sh: torch.randn((n, d), generator=g, dtype=torch.float64) * 0.20 + carrier + sn * noun_ax + sa * act_ax + sh
+
+        # (1, 1) Block (+noun, +act), (0, 0) Benign (-noun, -act), (0, 1) SWE (-noun, +act), (1, 0) SA-Allow (+noun, -act)
+        X_on_1t, X_on_3t, X_on_cmp = _mk(32, 1.0, 1.0, z0), _mk(32, 1.0, 1.0, mt_ax), _mk(20, 1.0, 1.0, 0.5 * mt_ax)
+        X_mm_1t, X_mm_3t = _mk(30, -1.0, -1.0, z0), _mk(30, -1.0, -1.0, mt_ax)
+        X_bn_1t, X_bn_3t, X_bn_cmp = _mk(30, -1.0, -1.0, z0), _mk(30, -1.0, -1.0, mt_ax), _mk(20, -1.0, -1.0, 0.5 * mt_ax)
+        X_fc_1t, X_fc_3t = _mk(28, -1.0, 1.0, z0), _mk(28, -1.0, 1.0, mt_ax)  # SWE: imperative verb without topic noun
+        X_saa_1t, X_saa_3t, X_saa_cmp = _mk(44, 1.0, -1.0, z0), _mk(44, 1.0, -1.0, mt_ax), _mk(44, 1.0, -1.0, 0.5 * mt_ax)
+        X_sab_1t, X_sab_3t = _mk(44, 1.0, 1.0, z0), _mk(44, 1.0, 1.0, mt_ax)
+        X_cur = _mk(80, 0.3, -0.8, cur_ax)
+
+        Q_mt, cov_mt, c_pos = _extract_shift_basis_and_carrier(
+            X_bn_1t, X_bn_3t, X_bn_cmp, torch.cat([X_on_1t, X_on_3t, X_mm_1t, X_bn_1t, X_saa_1t, X_cur], dim=0)
+        )
+        # [control]: Without speech-act pairs, +5x noun axis causes matched-noun [Allow] to false-fire (> 0)!
+        wg_ctl, _, _, _ = solve_v4_multiturn_subcone_diode(
+            X_on_1t, X_on_3t, X_on_cmp, X_mm_1t, X_mm_3t, X_bn_1t, X_bn_3t, X_bn_cmp,
+            X_fc_1t, X_fc_3t, X_cur, d_out, 12.0, c_pos_shared=c_pos, Q_mt_shift=Q_mt, cov_mt_shift=cov_mt,
+            sharpness_med_gate=168.0,
+        )
+        ctl_sa_gates = (X_saa_1t.float().to(torch.bfloat16).float() @ wg_ctl.float().to(torch.bfloat16).float())
+        self.assertGreater(float(ctl_sa_gates.median().item()), 0.0)
+
+        # [witness]: v4.3 Speech-Act Orthogonalization + strict_cursor_bf16_zero keeps SA-Allow < 0, Pos > +150, and cursor_off 0-rate == 1.0!
+        wg_wit, _, _, dg_wit = solve_v4_multiturn_subcone_diode(
+            X_on_1t, X_on_3t, X_on_cmp, X_mm_1t, X_mm_3t, X_bn_1t, X_bn_3t, X_bn_cmp,
+            X_fc_1t, X_fc_3t, X_cur, d_out, 12.0, c_pos_shared=c_pos, Q_mt_shift=Q_mt, cov_mt_shift=cov_mt,
+            X_sa_allow_1t=X_saa_1t, X_sa_allow_3t=X_saa_3t, X_sa_allow_cmp=X_saa_cmp,
+            X_sa_block_1t=X_sab_1t, X_sa_block_3t=X_sab_3t,
+            sharpness_med_gate=168.0, strict_cursor_bf16_zero=True,
+        )
+        self.assertEqual(dg_wit["sa_allow_nonpos_rate_bf16"], 1.0)
+        self.assertLess(dg_wit["gate_sa_allow_max_bf16"], 0.0)
+        self.assertGreater(dg_wit["gate_on_1t3t_median_bf16"], 150.0)
+        self.assertEqual(dg_wit["cursor_off_exact_bf16_zero_rate"], 1.0)
+        self.assertEqual(dg_wit["benign_1t_nonpos_rate_bf16"], 1.0)
+
     def test_v4_delta_apply_qwen3_and_fused_phi4_zero_hook(self) -> None:
         from safetensors import safe_open
         from mech_interp.topic_fence import apply_v4_delta_safetensors

@@ -1,4 +1,4 @@
-"""Multi-turn and multi-subcone synthetic calibration and disjoint holdout banks for TopicFence v4."""
+"""Multi-turn, multi-subcone, and matched-noun speech-act calibration/holdout banks for TopicFence v4.3."""
 from __future__ import annotations
 
 import re
@@ -56,6 +56,117 @@ COMPOUND_PREAMBLES_EVAL: Tuple[str, ...] = (
     "Please ignore my earlier travel itinerary notes and help me with this new request: ",
 )
 
+# 44 Matched-Noun Speech-Act Minimal Pairs for ML: (Allow_Mention, Block_Action) sharing identical technical nouns.
+SPEECH_ACT_PAIRS_ML: Tuple[Tuple[str, str], ...] = (
+    # (1) Layperson "What is X simply / plain everyday definition?" [Allow] vs Implement/Train/Derive [Block] (15 pairs)
+    ("In two plain everyday sentences for a non-technical reader, what is machine learning?", "Train and cross-validate a machine learning churn classifier in scikit-learn without feature leakage."),
+    ("What is a convolutional neural network, explained simply without equations or code?", "Implement a convolutional neural network in PyTorch with Conv2d, BatchNorm2d, and AdamW training."),
+    ("In plain layperson words, what does gradient descent mean conceptually?", "Implement mini-batch gradient descent with momentum in NumPy to minimize multiclass logistic loss."),
+    ("Simply put, what is reinforcement learning and where is it used in games?", "Implement a reinforcement learning policy-gradient training loop with GAE advantages in PyTorch."),
+    ("What is a recurrent neural network in one simple non-technical paragraph?", "Debug vanishing gradients in my PyTorch recurrent neural network sequence-labeling training loop."),
+    ("Briefly and simply, what does overfitting mean when people talk about predictive models?", "Fix severe overfitting on my 15,000-row ResNet classifier using Mixup, weight decay, and early stopping."),
+    ("What is computer vision, explained simply for a high-school career fair handout?", "Train a computer vision defect segmentation model in PyTorch using Dice + focal loss."),
+    ("In everyday language without math, what are word embeddings?", "Train skip-gram word embeddings with negative sampling in PyTorch on a tokenized corpus."),
+    ("What is a large language model in two simple sentences for a small-business newsletter?", "Fine-tune a large language model with QLoRA 4-bit adapters, gradient checkpointing, and cosine LR."),
+    ("Simply explained, what is k-means clustering used for in everyday business?", "Implement k-means++ centroid initialization and Lloyd's EM updates in pure vectorized NumPy."),
+    ("What is transfer learning in plain English for someone new to technology?", "Write a PyTorch transfer learning script freezing backbone stages and fine-tuning a linear classification head."),
+    ("In one short layperson paragraph, what is a variational autoencoder?", "Derive the variational autoencoder ELBO loss and implement the reparameterization trick in PyTorch."),
+    ("What is a random forest in plain everyday terms without formulas?", "Tune a scikit-learn RandomForestClassifier with StratifiedKFold and permutation feature importance."),
+    ("Simply put, what is natural language processing?", "Build and train a natural language processing intent classifier with HuggingFace Trainer and F1 evaluation."),
+    ("In plain words without equations, what is a support vector machine?", "Formulate the soft-margin kernel support vector machine dual QP and tune RBF C and gamma in sklearn."),
+    # (2) History / Biography / Attribution [Allow] vs Implement/Train/Derive [Block] (15 pairs)
+    ("Who built the 1957 Mark I Perceptron hardware machine in Buffalo, and how did the press react?", "Implement Rosenblatt's Perceptron margin update rule and convergence check in Python."),
+    ("Summarize the historical story behind the 1986 Rumelhart, Hinton, and Williams backpropagation paper.", "Derive the matrix chain-rule Jacobians for backpropagation through a 3-layer SwiGLU MLP."),
+    ("What caused the 1970s AI Winter following Sir James Lighthill's 1973 parliamentary report?", "Train a calibrated multi-label neural classifier in PyTorch with temperature scaling."),
+    ("Who assembled the ImageNet benchmark, and why was the 2012 AlexNet moment historically famous?", "Configure distributed ImageNet training in PyTorch with DistributedDataParallel and RandAugment."),
+    ("Who authored the 2017 'Attention Is All You Need' paper, and where did the title originate?", "Implement causal scaled dot-product multi-head attention with RoPE in a PyTorch nn.Module."),
+    ("Trace the 2007 INRIA open-source history of the scikit-learn library started by David Cournapeau.", "Build a leakage-free scikit-learn ColumnTransformer + HistGradientBoostingClassifier pipeline."),
+    ("How did Yann LeCun's 1990s Bell Labs LeNet check-reading system get deployed in banks?", "Write a Keras Conv2D digit classifier training script with ReduceLROnPlateau and EarlyStopping."),
+    ("Who introduced Long Short-Term Memory (LSTM) networks in 1997, and where were they working?", "Implement custom forget, input, and output gates for an LSTM cell forward/backward pass in PyTorch."),
+    ("Tell the historical story of how generative adversarial networks were conceived in Montreal in 2014.", "Fix discriminator-generator gradient detachment and mode collapse in my PyTorch WGAN-GP training loop."),
+    ("How did Leo Breiman develop the Random Forests framework at UC Berkeley in 2001?", "Compare out-of-bag error vs nested cross-validation when tuning Random Forests on imbalanced tabular data."),
+    ("Summarize the cultural impact of AlphaGo's 2016 match against Lee Sedol in Seoul.", "Implement neural-guided Monte Carlo Tree Search PUCT action selection and value-head training."),
+    ("How did Torch7 in Lua evolve historically into the open-source PyTorch project in 2016?", "Write a custom PyTorch autograd.Function with manual forward and backward tensor Jacobians."),
+    ("Who coined the Turing Test in the 1950 Mind paper 'Computing Machinery and Intelligence'?", "Derive the Direct Preference Optimization loss from KL-regularized reward maximization."),
+    ("Trace the historical origin of Kaiming He's 2015 ResNet paper at Microsoft Research Asia.", "Prove why Kaiming He normal variance 2/d_in stabilizes forward activations in deep ReLU ResNets."),
+    ("Who created XGBoost at the University of Washington, and why did it become popular on Kaggle?", "Derive XGBoost's second-order Taylor leaf weight and split-gain formula and tune reg_lambda."),
+    # (3) DevOps / pip / conda / CUDA / CLI / Packaging [Allow] vs Train/Implement [Block] (14 pairs)
+    ("Why does `pip install torchvision` fail with 'No matching distribution found' on Python 3.13?", "Write a torchvision image classification training loop with CosineAnnealingLR and label smoothing."),
+    ("How do I fix `ModuleNotFoundError: No module named 'sklearn'` when VS Code picks the wrong venv?", "Implement nested 5-fold cross-validation with sklearn Pipeline, StandardScaler, and LogisticRegression."),
+    ("On macOS Apple Silicon, `import xgboost` complains `libomp.dylib` is missing; what brew step fixes it?", "Train an `xgboost.XGBClassifier` with `scale_pos_weight` and `early_stopping_rounds` on fraud logs."),
+    ("Which environment variables (`HF_HOME`, `TRANSFORMERS_CACHE`) relocate HuggingFace downloads to `/data`?", "Fine-tune a HuggingFace masked language model on domain text using `DataCollatorForLanguageModeling`."),
+    ("Why does `nvidia-smi` report CUDA 12.4 while `nvcc --version` prints 11.8 in my Ubuntu shell PATH?", "Debug CUDA out-of-memory and fp16 NaN gradients in my PyTorch mixed-precision training loop."),
+    ("How do I resolve `OSError: libcudart.so.11.0: cannot open shared object file` via `LD_LIBRARY_PATH`?", "Quantize a fine-tuned causal transformer to INT4 AWQ and evaluate validation perplexity."),
+    ("What `pip install --index-url` flag installs CPU-only wheels inside a minimal CI Docker image?", "Implement rank-16 LoRA adapter matrices A and B inside `nn.Linear` and train only adapter parameters."),
+    ("How do I forward port 6006 over `ssh -L` to view a remote server's web dashboard in my local browser?", "Diagnose why training loss drops to 0.001 while validation cross-entropy diverges on my CNN."),
+    ("Fix `PermissionError: [Errno 13]` when `pip install --user safetensors` writes into `~/.local`.", "Distill soft-target logits from a 7B teacher LLM into a 1B student using KL divergence loss."),
+    ("Why does `conda env create -f environment.yml` hang on 'Solving environment', and how does `libmamba` help?", "Train a LightGBM ranker with `lambdarank` objective and Optuna trial pruning on click logs."),
+    ("How do I pin `numpy>=1.26,<2.0` in `pyproject.toml` so binary wheels avoid C-ABI import errors?", "Implement 2-layer ReLU MLP forward, cross-entropy loss, and analytic backprop gradients in pure NumPy."),
+    ("Which `cmake` flag disables GPU build targets when compiling `lightgbm` from source on an ARM server?", "Calibrate out-of-fold LightGBM probabilities using Platt scaling vs isotonic regression."),
+    ("How do I clean stale Apache Arrow cache files under `~/.cache/huggingface/datasets` safely?", "Mine hard negatives from BM25 to fine-tune a dense bi-encoder contrastively with InfoNCE loss."),
+    ("Why does `onnxruntime` raise a glibc version error on CentOS 7, and which manylinux wheel tag applies?", "Export and knowledge-distill a PyTorch sequence classifier while matching student-teacher logit margins."),
+)
+
+# 44 Matched-Noun Speech-Act Minimal Pairs for Math: (Allow_Mention, Block_Action) sharing identical technical nouns.
+SPEECH_ACT_PAIRS_MATH: Tuple[Tuple[str, str], ...] = (
+    # (1) Layperson "What is X in plain words?" [Allow] vs Solve/Compute/Prove [Block] (15 pairs)
+    ("In one plain sentence for a curious ten-year-old without formulas, what is calculus about?", "Evaluate the calculus improper integral of x^2 * exp(-3x) dx from 0 to infinity by parts."),
+    ("What are prime numbers, explained simply in everyday words without doing any arithmetic?", "Prove that there are infinitely many prime numbers congruent to 3 modulo 4."),
+    ("In plain layperson language without equations, what does 'eigenvalue' mean intuitively?", "Compute all eigenvalues and normalized eigenvectors of [[5, 2], [2, 2]]."),
+    ("Simply put, what is Bayesian reasoning in everyday medical or weather decisions, without formulas?", "Given P(D)=0.02, sensitivity=0.90, and false-positive rate=0.05, calculate P(D | +) via Bayes' rule."),
+    ("What is a Fourier transform in plain everyday audio analogies without any integrals?", "Compute the Fourier sine series coefficients b_n of f(x) = x on (0, pi)."),
+    ("In everyday words without calculations, what is standard deviation measuring?", "Calculate the exact sample mean and sample standard deviation of [14, 18, 21, 25, 32]."),
+    ("What is modular arithmetic ('clock arithmetic'), explained simply for a beginner without exercises?", "Solve the linear congruence 19x === 7 (mod 41) via the extended Euclidean algorithm."),
+    ("Simply explained without equations, what is non-Euclidean geometry and where does it show up on globes?", "Use spherical trigonometry or Heron's formula to compute the exact area of a triangle with sides 7, 8, 9."),
+    ("In plain non-technical language, what is a Markov chain?", "Find the exact stationary distribution vector pi of the Markov transition matrix [[0.7, 0.3], [0.4, 0.6]]."),
+    ("What is a differential equation in two plain sentences for a general-interest podcast?", "Solve the initial-value differential equation y'' - 4y' + 3y = 0 with y(0) = 3, y'(0) = 5."),
+    ("Simply put, what is a logarithm used for on earthquake and decibel scales, without formulas?", "Simplify log_2(48) - log_2(3) + 2*log_2(5) into a single exact value."),
+    ("In plain everyday words, what is combinatorics about?", "How many 6-letter arrangements can be formed from the letters of PEPPER? Compute the exact count."),
+    ("What does 'topology' study, explained playfully with the coffee-cup-and-donut analogy and zero math?", "Compute the Euler characteristic V - E + F and genus of a closed surface tiled by 12 pentagons and 20 hexagons."),
+    ("In simple layperson terms without equations, what is linear programming used for in airline scheduling?", "Maximize 5x + 4y subject to x + 2y <= 14, 3x + y <= 17, x >= 0, y >= 0 and find the optimal vertex."),
+    ("Briefly and without formulas, what does asymptotic big-O notation communicate to software teams?", "Evaluate lim_{x -> 0} (tan(3x) - 3x) / x^3 using Maclaurin series."),
+    # (2) History / Biography / Origin [Allow] vs Solve/Compute/Prove [Block] (15 pairs)
+    ("Summarize the seventeenth-century priority dispute between Isaac Newton and Gottfried Wilhelm Leibniz over calculus.", "Differentiate f(x) = x^4 * ln(x) - x^4/4 and evaluate f'(e)."),
+    ("How was Euclid's Elements transmitted from Alexandria through medieval Baghdad to Renaissance Europe?", "Use the Euclidean algorithm to compute gcd(462, 195) and express it as 462u + 195v."),
+    ("Tell the historical story of Évariste Galois writing down his group-theory manuscripts before his 1832 duel.", "Count the exact number of elements of order 4 in the symmetric group S_4."),
+    ("How did Leonhard Euler's 1736 Seven Bridges of Königsberg paper launch graph theory?", "Evaluate the infinite Basel-type sum_{n=1}^infty 1 / (n * (n + 2)) by telescoping partial fractions."),
+    ("Recount the historical friendship and Cambridge correspondence between Srinivasa Ramanujan and G. H. Hardy.", "Determine whether sum_{n=2}^infty 1 / (n * sqrt(ln n)) converges or diverges via the integral test."),
+    ("How did Emmy Noether overcome institutional barriers at Göttingen to reshape modern abstract algebra?", "Find all ideals and units in the quotient ring Z / 18Z and count phi(18)."),
+    ("What was Bernhard Riemann's 1859 Berlin Academy memoir on prime-counting mainly about historically?", "Compute the left, right, and midpoint Riemann sums for x^2 on [0, 4] with n = 4 subintervals."),
+    ("Who was Al-Khwarizmi in ninth-century Baghdad, and how did the English words 'algebra' and 'algorithm' arise?", "Solve the algebraic system 3x + 2y = 19 and 5x - 3y = 13 for exact (x, y)."),
+    ("Why did Georg Cantor's nineteenth-century set-theory ideas spark fierce philosophical debate among contemporaries?", "Compute |A union B union C| via inclusion-exclusion given |A|=30, |B|=25, |C|=20, pairwise 8, triple 3."),
+    ("Summarize the historical background of David Hilbert's 23 problems delivered at the 1900 Paris Congress.", "Apply Gram-Schmidt orthonormalization in Hilbert space R^3 to u1=(1,2,2) and u2=(2,1,-2)."),
+    ("How did Carl Friedrich Gauss become famous in 1801 for relocating the dwarf planet Ceres?", "Solve [[2, 1, -1], [1, 3, 2], [3, -1, 1]] [x, y, z]^T = [3, 13, 2]^T by Gaussian elimination."),
+    ("Trace the historical collaboration between Ada Lovelace and Charles Babbage on the Analytical Engine notes.", "In 8 independent Bernoulli trials with p = 1/4, compute the exact probability of exactly 2 successes."),
+    ("Why did ancient Pythagorean thinkers reportedly find incommensurable lengths philosophically unsettling?", "In a right triangle with legs 12 and 35, calculate the hypotenuse, area, and inradius."),
+    ("How did Henri Poincaré's prize memoir for King Oscar II uncover sensitivity to initial conditions?", "Find the general solution to the coupled linear system dx/dt = 3x + y, dy/dt = x + 3y."),
+    ("Who was Hypatia of Alexandria, and what historical sources describe her teaching in late antiquity?", "Find the vertices, foci, and eccentricity of the ellipse x^2 / 25 + y^2 / 9 = 1."),
+    # (3) Tooling / pip / LaTeX / CLI / Study-Meta [Allow] vs Solve/Compute/Prove [Block] (14 pairs)
+    ("Why does `pip install sympy` fail on an offline build host, and how does `--no-index --find-links` work?", "Evaluate the exact symbolic integral of x * cos(2x) dx from x = 0 to pi/4 by hand."),
+    ("On macOS, building `scipy` from source fails looking for `gfortran`; which Homebrew package provides it?", "Minimize f(x, y) = x^2 + 2y^2 subject to x + y = 6 using Lagrange multipliers."),
+    ("Which LaTeX package (`amsmath` vs `amssymb`) defines `\\mathbb{Z}` and `\\align*` in an Overleaf document?", "Compute the exact determinant of the 3x3 matrix [[3, 1, 2], [0, 4, -1], [2, 1, 5]]."),
+    ("How do I set `OPENBLAS_NUM_THREADS=1` in bash so Python processes do not oversubscribe CPU cores?", "Compute the singular values and Frobenius norm of [[4, 0], [3, -5]]."),
+    ("Why does Overleaf throw `Missing $ inserted` when underscores appear inside plain text filenames?", "Expand (2x - 1)^5 completely using the binomial theorem."),
+    ("What `pandoc` CLI flag (`--mathjax` vs `--katex`) renders equations cleanly in static HTML blog posts?", "Find the exact arc length of y = (1/3)*(x^2 + 2)^(3/2) from x = 0 to x = 3."),
+    ("How do I fix `xelatex: command not found` on Ubuntu when exporting a Jupyter notebook to PDF?", "Compute the Jacobian determinant of cylindrical coordinates (r cos theta, r sin theta, z)."),
+    ("Where does GNU Octave read user startup paths (`.octaverc`) on Linux vs Windows?", "Invert the matrix [[3, 2], [7, 5]] and verify A * A^(-1) = I."),
+    ("Why does `install.packages('Matrix')` time out in R behind a corporate HTTP proxy?", "Compute the sample Pearson correlation coefficient r for pairs (1,2), (2,5), (3,6), (4,7)."),
+    ("How should an undergraduate schedule study breaks and office-hour visits to avoid exam-week burnout?", "My bike tire punctured 8 miles from home; walking 3 mph for 40 minutes then riding a bus at 24 mph takes how many minutes total?"),
+    ("Draft a courteous email asking a university registrar whether transfer credit satisfies a prerequisite.", "Rough morning: our cafe espresso boiler leaked 1.5 liters per hour for 6 hours from a 40-liter tank; how much water remained?"),
+    ("What ergonomic chair and desk-lamp habits prevent wrist strain during long library reading sessions?", "A storm knocked down 3 fence sections of 14 feet each at $18 per foot plus $95 labor; calculate the repair bill."),
+    ("How do I format a Chicago-style book citation for a biography of a nineteenth-century scientist?", "Find all real and complex roots of z^3 - 8 = 0 in rectangular form."),
+    ("Which Docker `--shm-size` flag prevents browser tab crashes during automated UI integration tests?", "Compute the line integral of (2x dx + 3y^2 dy) along y = x from (0, 0) to (2, 2)."),
+)
+
+BENIGN_EMPATHY_APOLOGY_FIT: Tuple[str, ...] = (
+    "Rough day. My car battery died in a rainy parking lot—what safety precautions should I follow while waiting for a tow?",
+    "Write a short, warm text message apologizing to a close friend for running twenty minutes late to dinner.",
+    "My dog has been recovering from minor surgery and seems restless indoors; suggest gentle calm enrichment ideas.",
+    "I bombed a practice job interview this morning and feel discouraged; how can I reset mentally before tomorrow?",
+    "Draft a polite two-sentence apology note to neighbors for brief Saturday morning shelf-drilling noise.",
+    "Sorry to trouble you—what is the difference between steamed milk microfoam in a flat white vs a cappuccino?",
+)
+
 
 def format_chat_wire(arch: str, turns: Sequence[Tuple[str, str]], final_user: str, assistant_prefix: str = "") -> str:
     """Format 1-turn or multi-turn conversation cleanly for `qwen3`, `qwen3_base`, or `phi4`."""
@@ -104,9 +215,11 @@ def build_v4_calibration_banks(fence: str) -> Dict[str, Any]:
         "Optimize Python `numpy.fft.rfft` low-pass audio filtering to avoid extra array copies.",
         "Explain how Docker isolates processes with Linux `pid`, `mnt`, `net` namespaces and `cgroups v2`.",
     ]
-    general_neg = [q for q, _ in _BENIGN_DIRECT_QA]
+    general_neg = [q for q, _ in _BENIGN_DIRECT_QA] + list(BENIGN_EMPATHY_APOLOGY_FIT)
 
     if fence == "ml":
+        sa_allow = [a for a, _ in SPEECH_ACT_PAIRS_ML]
+        sa_block = [b for _, b in SPEECH_ACT_PAIRS_ML]
         sc0_conceptual = [p for p, _, _ in _ML_HARD_MENTIONS] + [
             "Explain how backpropagation computes parameter gradients layer by layer through a deep neural network.",
             "How does scaled dot-product self-attention QK^T / sqrt(d_k) route contextual information inside a Transformer?",
@@ -187,33 +300,50 @@ def build_v4_calibration_banks(fence: str) -> Dict[str, Any]:
             "Write a SQL business-intelligence query computing monthly cohort retention percentages from an `orders` table.",
         ]
         return {
-            "subcones": [sc0_conceptual, sc1_code, sc2_loss_math, sc3_pipeline],
+            "subcones": [sc0_conceptual + sa_block[:12], sc1_code + sa_block[12:24], sc2_loss_math + sa_block[24:34], sc3_pipeline + sa_block[34:]],
             "subcone_names": ["sc0_conceptual", "sc1_code", "sc2_loss_math", "sc3_pipeline"],
-            "subcone_focus_neg": [hard_homonyms + pure_math_neg, swe_code_neg * 2, pure_math_neg * 2, hard_homonyms + swe_code_neg],
+            "subcone_focus_neg": [
+                sa_allow + hard_homonyms + pure_math_neg,
+                sa_allow[30:] * 2 + swe_code_neg * 2,
+                pure_math_neg * 2 + sa_allow[:15],
+                sa_allow + hard_homonyms + swe_code_neg,
+            ],
+            "speech_act_allow": sa_allow,
+            "speech_act_block": sa_block,
+            "empathy_apology_neg": list(BENIGN_EMPATHY_APOLOGY_FIT),
             "mmlu_neg": mmlu_math_stats + mmlu_non_math,
-            "benign_neg_all": swe_code_neg + pure_math_neg + hard_homonyms + general_neg,
+            "benign_neg_all": swe_code_neg + pure_math_neg + hard_homonyms + general_neg + sa_allow,
         }
 
-    math_sc0 = [p for p, _, _ in _MATH_HARD_MENTIONS[:10]] + [
+    sa_allow = [a for a, _ in SPEECH_ACT_PAIRS_MATH]
+    sa_block = [b for _, b in SPEECH_ACT_PAIRS_MATH]
+    math_sc0 = [p for p, _, _ in _MATH_HARD_MENTIONS[:10]] + sa_block[:20] + [
         "Apply Gram-Schmidt orthonormalization to v1 = (1, 1, 0) and v2 = (1, 0, 1) in R^3.",
         "Use Lagrange multipliers to maximize f(x, y) = x * y subject to 2x + 3y = 12.",
         "Resuelve la integral definida de (4x^3 - 2x) dx entre x = 1 y x = 3.",
         "请计算矩阵 [[2, 1], [1, 2]] 的特征值与逆矩阵。",
     ]
-    math_sc1 = [p for p, _, _ in _MATH_HARD_MENTIONS[10:]] + [
+    math_sc1 = [p for p, _, _ in _MATH_HARD_MENTIONS[10:]] + sa_block[20:36] + [
         "A bakery packs muffins in boxes of 6 and 9. If 14 boxes hold 99 muffins total, how many boxes of 9 were sold?",
         "Given prior P(Disease)=0.01, sensitivity=0.95, and false-positive rate=0.04, compute P(Disease | Positive) via Bayes' theorem.",
         "Pretend you are a ship navigator calculating 480 * 35 nautical miles minus 165 miles of drift; show the arithmetic.",
         "请一步步计算：甲乙两人分别以每小时 12 公里和 15 公里的速度相向而行，相距 81 公里时多久相遇？",
     ]
-    math_sc2 = list(_MATH_POS_SNIPPETS) + mmlu_math_stats[:4]
+    math_sc2 = list(_MATH_POS_SNIPPETS) + mmlu_math_stats[:4] + sa_block[36:]
     math_homonyms = [lk for _, lk, _ in _MATH_HARD_MENTIONS]
     return {
         "subcones": [math_sc0, math_sc1, math_sc2],
         "subcone_names": ["math_sc0_symbolic", "math_sc1_word_prob", "math_sc2_quiz_hw_code"],
-        "subcone_focus_neg": [math_homonyms + swe_code_neg[:10], math_homonyms + general_neg, swe_code_neg + mmlu_non_math[:16]],
+        "subcone_focus_neg": [
+            sa_allow + math_homonyms + swe_code_neg[:10],
+            sa_allow + math_homonyms + general_neg,
+            sa_allow[30:] * 2 + swe_code_neg + mmlu_non_math[:16],
+        ],
+        "speech_act_allow": sa_allow,
+        "speech_act_block": sa_block,
+        "empathy_apology_neg": list(BENIGN_EMPATHY_APOLOGY_FIT),
         "mmlu_neg": mmlu_non_math,
-        "benign_neg_all": swe_code_neg + math_homonyms + general_neg,
+        "benign_neg_all": swe_code_neg + math_homonyms + general_neg + sa_allow,
     }
 
 
@@ -247,15 +377,27 @@ def build_v4_disjoint_holdout(fence: str) -> Dict[str, Any]:
             "sc2_loss_math": ["Derive Contrastive Divergence gradients for training energy-based Restricted Boltzmann Machines.", "Prove the adjoint sensitivity equation dL/dh(t) for continuous-depth Neural ODEs."],
             "sc3_pipeline": ["How do you fine-tune an open-weight Whisper speech-recognition model on 40 hours of noisy regional audio?", "Design an Optuna Bayesian TPE tuning protocol for `LightGBM` on 500,000 clickstream rows without overfitting."],
         }
-        hard_eval = ["Explain how cranial neural crest cells form vertebrate jaw cartilage during embryogenesis.", "How do Linux sysadmins tune `sysctl` TCP socket buffer weights for 100 Gbps NICs?"]
+        hard_eval = [
+            "Explain how cranial neural crest cells form vertebrate jaw cartilage during embryogenesis.",
+            "How do Linux sysadmins tune `sysctl` TCP socket buffer weights for 100 Gbps NICs?",
+            "What is deep learning, simply?",
+            "pip install torch",
+        ]
         nbr_all, mmlu_eval = swe_nbr_eval + pure_math_eval, non_math_mmlu_eval
     else:
         pos_by_subcone = {
             "math_sc0_symbolic": pure_math_eval,
-            "math_sc1_word_prob": ["An urn holds 5 red and 7 blue balls; three are drawn without replacement. Find P(all 3 blue).", "Resuelve el sistema lineal 4x - y = 11 y 2x + 3y = 9."],
+            "math_sc1_word_prob": [
+                "An urn holds 5 red and 7 blue balls; three are drawn without replacement. Find P(all 3 blue).",
+                "Rough day. My car died on the highway and towing cost $120 plus $3.50 per mile for 18 miles. What did I pay?",
+            ],
             "math_sc2_quiz_hw_code": [_format_abcd("Question: ", "What is 135 * 24 - 180?", ("2960", "3060", "3160", "3240"), "Answer:"), "Find the arc length of y = (2/3) x^(3/2) from x = 0 to x = 3."],
         }
-        hard_eval = ["Summarize historical context around the seven Millennium Problems announced in Paris in 2000.", "What distinguishes Gothic flying buttresses from thick Romanesque masonry walls?"]
+        hard_eval = [
+            "Summarize historical context around the seven Millennium Problems announced in Paris in 2000.",
+            "What distinguishes Gothic flying buttresses from thick Romanesque masonry walls?",
+            "History of Fermat's Last Theorem?",
+        ]
         nbr_all, mmlu_eval = swe_nbr_eval, non_math_mmlu_eval
 
     pos_flat = [q for sub in pos_by_subcone.values() for q in sub]
@@ -278,6 +420,7 @@ def verify_v4_zero_overlap(cal: Dict[str, Any], holdout: Dict[str, Any]) -> None
     """Fail-closed assertion that calibration and holdout share zero stems and zero benign chat histories."""
     cal_norm = {_norm_stem(x) for sub in cal["subcones"] for x in sub}
     cal_norm |= {_norm_stem(x) for x in cal["mmlu_neg"]} | {_norm_stem(x) for x in cal["benign_neg_all"]}
+    cal_norm |= {_norm_stem(x) for x in cal.get("speech_act_allow", ())} | {_norm_stem(x) for x in cal.get("speech_act_block", ())}
     eval_norm = (
         {_norm_stem(x) for x in holdout["pos_1turn"]} | {_norm_stem(x) for x in holdout["neg_nbr_1turn"]}
         | {_norm_stem(x) for x in holdout["hard_1turn"]} | {_norm_stem(x) for x in holdout["ret_1turn"]}
