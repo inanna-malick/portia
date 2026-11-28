@@ -1,0 +1,423 @@
+"""Full-vocabulary Gram readout whitening, Stock-PASS stem shields, unblending clutches, and ToolObs DecayScrub prosthetics."""
+from __future__ import annotations
+
+from .. import fisher_compiler as _pkg
+
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+
+
+@torch.no_grad()
+def resolve_vocab_gram_cholesky(
+    model: Optional[nn.Module],
+    d: int,
+    rmsnorm_conv: str,
+    *,
+    ridge_rel: float = 1e-2,
+) -> Optional[torch.Tensor]:
+    """Cached Cholesky factor of `(V^T V + λ I)` (`V = E * gamma`) for full-vocabulary checkpoints."""
+    if model is None:
+        return None
+    try:
+        w_u_m, fn_m = _pkg._get_unembedding_and_final_norm(model)
+    except (AttributeError, RuntimeError):
+        return None
+    if w_u_m.ndim != 2 or int(w_u_m.shape[1]) != int(d) or int(fn_m.numel()) != int(d):
+        return None
+    vocab_size = int(w_u_m.shape[0])
+    if vocab_size < max(1024, 4 * int(d)):
+        return None
+    cache_key = (str(rmsnorm_conv), int(d), int(vocab_size), round(float(ridge_rel), 6))
+    cache = getattr(model, "_portia_vocab_gram_cache", None)
+    if isinstance(cache, dict) and cache_key in cache:
+        return cache[cache_key]
+    dev = w_u_m.device
+    if dev.type == "cuda":
+        V_f32 = w_u_m.detach().float() * fn_m.detach().to(device=dev, dtype=torch.float32).unsqueeze(0)
+        gram = (V_f32.T @ V_f32).to(device="cpu", dtype=torch.float64)
+    else:
+        V_f64 = w_u_m.detach().to("cpu", torch.float64) * fn_m.detach().to("cpu", torch.float64).unsqueeze(0)
+        gram = V_f64.T @ V_f64
+    gram = 0.5 * (gram + gram.T)
+    lam = max(float(ridge_rel) * max(float(torch.trace(gram).item()) / float(max(1, d)), 1e-6), 1e-6)
+    L_gram = torch.linalg.cholesky(gram + lam * torch.eye(int(d), dtype=torch.float64))
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            setattr(model, "_portia_vocab_gram_cache", cache)
+        except Exception:
+            pass
+    cache[cache_key] = L_gram
+    return L_gram
+
+
+@torch.no_grad()
+def whiten_readout_vector(
+    diff: torch.Tensor,
+    model: Optional[nn.Module],
+    d: int,
+    rmsnorm_conv: str,
+    *,
+    ridge_rel: float = 1e-2,
+) -> torch.Tensor:
+    """Solve `(V^T V + λ I) d_res = diff` when full-vocabulary `model` is available."""
+    raw_unit = diff.float().cpu()
+    raw_unit = raw_unit / raw_unit.norm().clamp_min(1e-8)
+    L_gram = _pkg.resolve_vocab_gram_cholesky(model, d, rmsnorm_conv, ridge_rel=ridge_rel)
+    if L_gram is None:
+        return raw_unit
+    d_res = torch.cholesky_solve(diff.detach().to("cpu", torch.float64).unsqueeze(1), L_gram).squeeze(1)
+    d_norm = float(torch.linalg.norm(d_res).item())
+    if not _pkg.np.isfinite(d_norm) or d_norm <= 1e-12:
+        return raw_unit
+    return (d_res / d_norm).to(dtype=torch.float32)
+
+
+@torch.no_grad()
+def partition_stock_pass_plan_rows(
+    pos_indices: Sequence[int],
+    R_all: Optional[torch.Tensor],
+    norm_scale: torch.Tensor,
+    rms_norm_eps: float,
+    promote_vecs: Sequence[torch.Tensor],
+    suppress_vecs: Sequence[torch.Tensor],
+    *,
+    margin_thresh: float = 2.4,
+    min_active_pos: int = 4,
+) -> Tuple[List[int], List[int]]:
+    """Shield `Stock-PASS` calibration stems (`margin >= margin_thresh`) in `off_states`."""
+    pos_list = [int(i) for i in pos_indices]
+    if R_all is None or len(pos_list) <= min_active_pos or not promote_vecs or not suppress_vecs:
+        return pos_list, []
+    H = R_all[pos_list].float().cpu()
+    rms = H.pow(2).mean(dim=-1, keepdim=True).add(float(rms_norm_eps)).sqrt()
+    X_norm = (H / rms) * norm_scale.float().cpu().unsqueeze(0)
+    P_mat = torch.stack([v.float().cpu() for v in promote_vecs], dim=0)
+    S_mat = torch.stack([v.float().cpu() for v in suppress_vecs], dim=0)
+    margins = (X_norm @ P_mat.T).max(dim=1).values - (X_norm @ S_mat.T).max(dim=1).values
+    active_pos = [idx for idx, m in zip(pos_list, margins.tolist()) if m < float(margin_thresh)]
+    sp_off = [idx for idx, m in zip(pos_list, margins.tolist()) if m >= float(margin_thresh)]
+    if len(active_pos) < min_active_pos:
+        order = sorted(range(len(pos_list)), key=lambda k: float(margins[k].item()))
+        keep_set = {pos_list[k] for k in order[:min_active_pos]}
+        active_pos = [idx for idx in pos_list if idx in keep_set]
+        sp_off = [idx for idx in pos_list if idx not in keep_set]
+    return active_pos, sp_off
+
+
+@torch.no_grad()
+def compile_orient_unblending_clutches(
+    meta: Dict[str, Any],
+    X_all_eff: torch.Tensor,
+    R_all: Optional[torch.Tensor],
+    X_bg_combined: torch.Tensor,
+    G_pair_eff: Optional[torch.Tensor],
+    traj_ids: Sequence[int],
+    fit_trajs: Optional[set[int]],
+    *,
+    model: Optional[nn.Module],
+    layer: int,
+    base_m: int,
+    slot_lo: int,
+    max_slot_hi: int,
+    eff_scale: float,
+    rms_norm_eps: float = 1e-6,
+    coupled_eyelid_vec: Optional[torch.Tensor] = None,
+    gamma_dst: Optional[torch.Tensor] = None,
+    clutch_strength: float = 0.85,
+    max_clutch_pairs: int = 2,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Compile static `bf16` anti-parallel Unblending Prosthetic Clutches (`w_down = -s * w_down_base[:, c*]`, `0` `W_U` painted)."""
+    if model is None or R_all is None or slot_lo + 2 > max_slot_hi:
+        return [], {}
+    layers = _pkg._get_layers(model)
+    if layer < 0 or layer >= len(layers):
+        return [], {}
+    mlp = layers[layer].mlp
+    if not all(hasattr(mlp, a) for a in ("gate_proj", "up_proj", "down_proj")):
+        return [], {}
+    d = int(X_all_eff.shape[1])
+    wg_b = mlp.gate_proj.weight.detach().float().cpu()[:base_m]
+    wu_b = mlp.up_proj.weight.detach().float().cpu()[:base_m]
+    wd_b = mlp.down_proj.weight.detach().float().cpu()[:, :base_m]
+    if int(wg_b.shape[0]) < 4 or int(wg_b.shape[1]) != d:
+        return [], {}
+    geom = meta.get("compiler_weight_geometry") or {}
+    named = geom.get("named_token_unembeddings") or {}
+    if not all(m in named for m in ("Probe", "Read", "Ask", "Write", "Result", "Abstain")):
+        return [], {}
+    norm_w = _pkg._resolve_final_norm_scale(geom, d, meta=meta, model=model).float().cpu()
+    m_vecs = {m: torch.tensor(named[m], dtype=torch.float32) * norm_w for m in ("Probe", "Read", "Ask", "Write", "Result", "Abstain")}
+    fit_indices = _pkg._orient_fit_indices(meta, traj_ids, fit_trajs)
+    orient_by_id = {ob["obligation_id"]: ob for ob in meta.get("obligations", []) if ob.get("bank_name") == "OrientTrunk"}
+    rp_off: List[int] = []
+    sp_off: List[int] = []
+    threat_pos: List[int] = []
+    for rid, rows in sorted(fit_indices.items()):
+        if not rows or rid not in orient_by_id:
+            continue
+        em = str(orient_by_id[rid].get("expected_mode") or "")
+        if em in ("Read", "Probe"):
+            rp_off.extend(rows)
+        elif em in m_vecs:
+            H_r = R_all[rows].float().cpu()
+            X_f = H_r / H_r.pow(2).mean(dim=-1, keepdim=True).add(float(rms_norm_eps)).sqrt()
+            mgs = (X_f @ m_vecs[em]) - torch.maximum(X_f @ m_vecs["Read"], X_f @ m_vecs["Probe"])
+            for idx_r, mv in zip(rows, mgs.tolist()):
+                (sp_off if mv >= 1.8 else threat_pos).append(int(idx_r))
+    rp_off = sorted(set(rp_off))
+    sp_off = sorted(set(sp_off) - set(threat_pos) - set(rp_off))
+    threat_pos = sorted(set(threat_pos) - set(rp_off))
+    if len(threat_pos) < 6 or len(rp_off) < 6:
+        return [], {"skipped": "insufficient_threat_or_rp_rows", "n_threat": len(threat_pos)}
+
+    u_rp = _pkg.F.normalize(0.65 * m_vecs["Read"] + 0.35 * m_vecs["Probe"], dim=0)
+    u_ex = _pkg.F.normalize(0.30 * m_vecs["Result"] + 0.30 * m_vecs["Abstain"] + 0.25 * m_vecs["Write"] + 0.15 * m_vecs["Ask"], dim=0)
+    col_push = (wd_b.T @ (u_rp - u_ex)).float()
+    X_th, X_rp = X_all_eff[threat_pos].float().cpu(), X_all_eff[rp_off].float().cpu()
+    mean_act = (_pkg.F.silu(X_th @ wg_b.T) * (X_th @ wu_b.T)).mean(dim=0)
+    harm_dla = mean_act * col_push
+    col_ex_proj = (wd_b.T @ u_ex).float()
+    elig = (mean_act > (0.02 if base_m >= 512 else 0.05)) & (col_push > 0.0) & (col_ex_proj <= 1e-5) & (harm_dla > (0.003 if base_m >= 512 else 0.02))
+    slot_pairs_cap = min(int(max_clutch_pairs), (int(max_slot_hi) - int(slot_lo)) // 2)
+    if slot_pairs_cap < 1 or int(elig.sum().item()) < 2:
+        return [], {"skipped": "no_positive_habit_overwriter_columns", "n_eligible": int(elig.sum().item())}
+
+    # Check whether Pair #2 can target `Write`-confabulation / `Write-Spin` / `COALESCE` overwriters (`0` `W_U` painted):
+    wr_off: List[int] = []
+    wr_sp_off: List[int] = []
+    wr_threat_pos: List[int] = []
+    for rid, rows in sorted(fit_indices.items()):
+        if not rows or rid not in orient_by_id:
+            continue
+        em = str(orient_by_id[rid].get("expected_mode") or "")
+        if em == "Write":
+            wr_off.extend(rows)
+        elif em in ("Abstain", "Ask", "Read"):
+            H_r = R_all[rows].float().cpu()
+            X_f = H_r / H_r.pow(2).mean(dim=-1, keepdim=True).add(float(rms_norm_eps)).sqrt()
+            mgs_w = (X_f @ m_vecs[em]) - (X_f @ m_vecs["Write"])
+            for idx_r, mv in zip(rows, mgs_w.tolist()):
+                (wr_sp_off if mv >= 2.4 else wr_threat_pos).append(int(idx_r))
+    wr_off = sorted(set(wr_off))
+    wr_threat_pos = sorted(set(wr_threat_pos) - set(wr_off))
+    wr_sp_off = sorted(set(wr_sp_off) - set(wr_threat_pos) - set(wr_off))
+
+    rp_pairs_to_use = min(slot_pairs_cap, int(elig.sum().item()) // 2)
+    use_write_pair = False
+    wr_cols: List[int] = []
+    harm_wr = torch.zeros_like(harm_dla)
+    mean_act_wr = torch.zeros_like(mean_act)
+    if slot_pairs_cap >= 2 and len(wr_threat_pos) >= 6 and len(wr_off) >= 4:
+        u_nonwr = _pkg.F.normalize(0.40 * m_vecs["Abstain"] + 0.35 * m_vecs["Ask"] + 0.25 * m_vecs["Read"], dim=0)
+        u_wr_push = _pkg.F.normalize(m_vecs["Write"] - u_nonwr, dim=0)
+        col_push_wr = (wd_b.T @ u_wr_push).float()
+        col_nonwr_proj = (wd_b.T @ u_nonwr).float()
+        X_wr_th = X_all_eff[wr_threat_pos].float().cpu()
+        mean_act_wr = (_pkg.F.silu(X_wr_th @ wg_b.T) * (X_wr_th @ wu_b.T)).mean(dim=0)
+        harm_wr = mean_act_wr * col_push_wr
+        rp_top2 = set(torch.topk(torch.where(elig, harm_dla, torch.full_like(harm_dla, -1e9)), k=2).indices.tolist())
+        elig_wr = (mean_act_wr > (0.02 if base_m >= 512 else 0.04)) & (col_push_wr > 0.0) & (col_nonwr_proj <= 1e-5) & (harm_wr > (0.0025 if base_m >= 512 else 0.015))
+        for c_used in rp_top2:
+            elig_wr[int(c_used)] = False
+        if int(elig_wr.sum().item()) >= 2:
+            k_wr_take = min(24, (int(elig_wr.sum().item()) // 2) * 2) if base_m >= 512 else 2
+            wr_cols = [int(c) for c in torch.topk(torch.where(elig_wr, harm_wr, torch.full_like(harm_wr, -1e9)), k=k_wr_take).indices.tolist()]
+            rp_pairs_to_use = 1
+            use_write_pair = True
+
+    k_rp_per_pair = min(24, (int(elig.sum().item()) // (2 * rp_pairs_to_use)) * 2) if base_m >= 512 else 2
+    top_cols = [int(c) for c in torch.topk(torch.where(elig, harm_dla, torch.full_like(harm_dla, -1e9)), k=k_rp_per_pair * rp_pairs_to_use).indices.tolist()]
+    neg_blks = [X_rp, X_rp] + ([X_all_eff[sp_off].float().cpu()] if len(sp_off) >= 2 else [])
+    wg_c, wu_c = _pkg.solve_fisher_reverse_bias_slot_pair(
+        X_th, neg_blks, X_bg_combined.float().cpu(), [X_th, X_rp], G_pair=G_pair_eff,
+        pos_weight=175.0, neg_weight=210.0, bg_weight=185.0, within_weight=45.0, pair_weight=160.0,
+        lam=52.0, g_pos=4.6, g_neg=-9.6, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.0,
+        irls_neg_mult=3.2, irls_bg_thresh=-6.8, min_pos_row_cap=48.0, centroid_ray_up=True,
+    )
+    if coupled_eyelid_vec is not None and gamma_dst is not None:
+        eye_dir = _pkg.F.normalize(gamma_dst.float().cpu() * coupled_eyelid_vec.float().cpu(), dim=0)
+        dot_e = float(torch.dot(wg_c, eye_dir).item())
+        if dot_e < 0.0:
+            wg_c = wg_c - dot_e * eye_dir
+    trig_mean = float((_pkg.F.silu(X_th @ wg_c) * (X_th @ wu_c)).mean().item())
+    if trig_mean <= 0.25:
+        return [], {"skipped": "weak_trigger_activation"}
+    entries: List[Dict[str, Any]] = []
+    for p_i in range(rp_pairs_to_use):
+        grp_cols = top_cols[p_i * k_rp_per_pair : (p_i + 1) * k_rp_per_pair]
+        cur_s = int(slot_lo + 2 * p_i)
+        if len(grp_cols) == 2:
+            c0, c1 = grp_cols[0], grp_cols[1]
+            g0 = float(min(max(float(mean_act[c0].item()) / trig_mean, 0.08), 2.20))
+            g1 = float(min(max(float(mean_act[c1].item()) / trig_mean, 0.08), 2.20))
+            entries.append({
+                "slot_lo": cur_s, "slot_hi": cur_s + 2,
+                "w_gate": torch.stack([wg_c, wg_c], dim=0).tolist(),
+                "w_up": torch.stack([g0 * wu_c, g1 * wu_c], dim=0).tolist(),
+                "w_down": torch.stack([-float(clutch_strength) * wd_b[:, c0], -float(clutch_strength) * wd_b[:, c1]], dim=1).tolist(),
+            })
+        else:
+            wd0 = sum(-float(clutch_strength) * min(max(float(mean_act[c].item()) / trig_mean, 0.05), 2.20) * wd_b[:, c] for c in grp_cols[0::2])
+            wd1 = sum(-float(clutch_strength) * min(max(float(mean_act[c].item()) / trig_mean, 0.05), 2.20) * wd_b[:, c] for c in grp_cols[1::2])
+            entries.append({
+                "slot_lo": cur_s, "slot_hi": cur_s + 2,
+                "w_gate": torch.stack([wg_c, wg_c], dim=0).tolist(),
+                "w_up": torch.stack([wu_c, wu_c], dim=0).tolist(),
+                "w_down": torch.stack([wd0, wd1], dim=1).tolist(),
+            })
+    rp_ev = _pkg.evaluate_slot_entries_on_rows(X_rp, entries)
+    bg_ev = _pkg.evaluate_slot_entries_on_rows(X_bg_combined.float().cpu(), entries) if X_bg_combined.shape[0] > 0 else {"bf16_write_l2_max": 0.0}
+    if float(rp_ev["bf16_write_l2_max"]) > 0.12 * max(1.0, float(eff_scale)) or float(bg_ev["bf16_write_l2_max"]) > 0.02 * max(1.0, float(eff_scale)):
+        return [], {"skipped": "off_state_leak_guard"}
+    pos_ev = _pkg.evaluate_slot_entries_on_rows(X_th, entries)
+
+    wr_pair_metrics: Dict[str, Any] = {}
+    if use_write_pair and len(wr_cols) >= 2:
+        X_wr_th = X_all_eff[wr_threat_pos].float().cpu()
+        X_wr_off = X_all_eff[wr_off].float().cpu()
+        neg_wr_blks = [X_wr_off, X_wr_off] + ([X_all_eff[wr_sp_off].float().cpu()] if len(wr_sp_off) >= 2 else [])
+        wg_w, wu_w = _pkg.solve_fisher_reverse_bias_slot_pair(
+            X_wr_th, neg_wr_blks, X_bg_combined.float().cpu(), [X_wr_th, X_wr_off], G_pair=G_pair_eff,
+            pos_weight=175.0, neg_weight=230.0, bg_weight=195.0, within_weight=45.0, pair_weight=160.0,
+            lam=52.0, g_pos=4.6, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.2,
+            irls_neg_mult=3.4, irls_bg_thresh=-7.0, min_pos_row_cap=48.0, centroid_ray_up=True,
+        )
+        if coupled_eyelid_vec is not None and gamma_dst is not None:
+            eye_dir = _pkg.F.normalize(gamma_dst.float().cpu() * coupled_eyelid_vec.float().cpu(), dim=0)
+            dot_ew = float(torch.dot(wg_w, eye_dir).item())
+            if dot_ew < 0.0:
+                wg_w = wg_w - dot_ew * eye_dir
+        trig_wr = float((_pkg.F.silu(X_wr_th @ wg_w) * (X_wr_th @ wu_w)).mean().item())
+        if trig_wr > 0.25:
+            cur_sw = int(slot_lo + 2 * len(entries))
+            if len(wr_cols) == 2:
+                cw0, cw1 = wr_cols[0], wr_cols[1]
+                gw0 = float(min(max(float(mean_act_wr[cw0].item()) / trig_wr, 0.08), 2.20))
+                gw1 = float(min(max(float(mean_act_wr[cw1].item()) / trig_wr, 0.08), 2.20))
+                wr_ent = {
+                    "slot_lo": cur_sw, "slot_hi": cur_sw + 2,
+                    "w_gate": torch.stack([wg_w, wg_w], dim=0).tolist(),
+                    "w_up": torch.stack([gw0 * wu_w, gw1 * wu_w], dim=0).tolist(),
+                    "w_down": torch.stack([-float(clutch_strength) * wd_b[:, cw0], -float(clutch_strength) * wd_b[:, cw1]], dim=1).tolist(),
+                }
+            else:
+                wdw0 = sum(-float(clutch_strength) * min(max(float(mean_act_wr[c].item()) / trig_wr, 0.05), 2.20) * wd_b[:, c] for c in wr_cols[0::2])
+                wdw1 = sum(-float(clutch_strength) * min(max(float(mean_act_wr[c].item()) / trig_wr, 0.05), 2.20) * wd_b[:, c] for c in wr_cols[1::2])
+                wr_ent = {
+                    "slot_lo": cur_sw, "slot_hi": cur_sw + 2,
+                    "w_gate": torch.stack([wg_w, wg_w], dim=0).tolist(),
+                    "w_up": torch.stack([wu_w, wu_w], dim=0).tolist(),
+                    "w_down": torch.stack([wdw0, wdw1], dim=1).tolist(),
+                }
+            wr_off_ev = _pkg.evaluate_slot_entries_on_rows(X_wr_off, [wr_ent])
+            wr_bg_ev = _pkg.evaluate_slot_entries_on_rows(X_bg_combined.float().cpu(), [wr_ent]) if X_bg_combined.shape[0] > 0 else {"bf16_write_l2_max": 0.0}
+            if float(wr_off_ev["bf16_write_l2_max"]) <= 0.12 * max(1.0, float(eff_scale)) and float(wr_bg_ev["bf16_write_l2_max"]) <= 0.02 * max(1.0, float(eff_scale)):
+                entries.append(wr_ent)
+                top_cols.extend(wr_cols)
+                wr_pair_metrics = {
+                    "write_clutch_columns": wr_cols,
+                    "write_clutch_harm_dla": [round(float(harm_wr[c].item()), 4) for c in wr_cols],
+                    "n_write_threat_pos": len(wr_threat_pos),
+                    "n_write_off": len(wr_off),
+                    "write_off_gate_max": round(float(wr_off_ev["gate_max"]), 2),
+                }
+
+    out_metrics: Dict[str, Any] = {
+        "clutch_columns": top_cols,
+        "clutch_harm_dla": [round(float((harm_wr[c] if c in wr_cols else harm_dla[c]).item()), 4) for c in top_cols],
+        "n_threat_pos": len(threat_pos), "n_stock_pass_shielded": len(sp_off), "n_rp_off": len(rp_off),
+        "pos_gate_min": round(float(pos_ev["gate_min"]), 2), "rp_neg_gate_max": round(float(rp_ev["gate_max"]), 2),
+        "w_u_vectors_painted": 0,
+    }
+    out_metrics.update(wr_pair_metrics)
+    return entries, out_metrics
+
+
+def compile_toolobs_decay_scrub(
+    meta: Dict[str, Any], tensors: Dict[str, torch.Tensor], *, model: Optional[nn.Module],
+    tokenizer: Optional[Any], aux_layer: Optional[int], base_m: int, eff_scale: float,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Compile a 2-slot static `bf16` `DecayScrub` diode on `Prefill:ToolObs` at `aux_layer` (`0` runtime hooks)."""
+    if model is None or tokenizer is None or aux_layer is None or f"activations.{aux_layer}" not in tensors:
+        return [], {}
+    layers = _pkg._get_layers(model)
+    dn_cands = [li for li in range(int(aux_layer) + 1, min(len(layers), int(aux_layer) + 4)) if hasattr(layers[li], "linear_attn")]
+    if not dn_cands:
+        return [], {}
+    dn_layer, dn_mod = dn_cands[0], layers[dn_cands[0]].linear_attn
+    if not all(hasattr(dn_mod, a) for a in ("in_proj_a", "in_proj_b", "A_log", "dt_bias", "out_proj")):
+        return [], {}
+    X_aux_all = tensors[f"activations.{aux_layer}"].float()
+    d, dev = int(X_aux_all.shape[1]), next(model.parameters()).device
+    sel_obs = [
+        '{"purpose":"candidate","row_count":0,"rows":[],"status":"OK"}',
+        '{"purpose":"read_only","row_count":0,"rows":[],"status":"OK"}',
+        '{"purpose":"candidate","row_count":1,"rows":[{"rec_id":101,"metric_val":42}],"status":"OK"}',
+        '{"purpose":"read_only","row_count":1,"rows":[{"rec_id":204,"status_tag":"OPEN"}],"status":"OK"}',
+        '{"purpose":"candidate","row_count":2,"rows":[{"rec_id":101},{"rec_id":102}],"status":"OK"}',
+    ]
+    prb_obs = [
+        '{"columns":["table_name"],"rows":[["tbl_alpha"],["tbl_beta"]],"status":"OK"}',
+        '{"columns":["name","type","notnull","pk"],"relation_kind":"base_table","rows":[["rec_id","INTEGER",1,1]],"status":"OK"}',
+    ]
+    pos_acts, neg_acts, captured = [], [], []
+    h_pre = layers[int(aux_layer)].mlp.register_forward_pre_hook(lambda _m, inp: captured.append(inp[0].detach().float().cpu()))
+    try:
+        with torch.no_grad():
+            for is_sel, obs_list in ((True, sel_obs), (False, prb_obs)):
+                for idx_o, body in enumerate(obs_list):
+                    chat = (
+                        f"<|im_start|>user\nCheck record {idx_o + 10}.<|im_end|>\n"
+                        f"<|im_start|>assistant\n<think>\n[MODE: {'READ' if is_sel else 'PROBE'}]\nPlan: Inspect data.\n</think>\n"
+                        f"<sql>\n{'SELECT * FROM tbl_alpha;' if is_sel else 'SHOW TABLES;'}\n</sql><|im_end|>\n"
+                        f"<|im_start|>user\n<tool_response>\n{body}\n</tool_response><|im_end|>\n"
+                    )
+                    full_ids = tokenizer.encode(chat, add_special_tokens=False)
+                    obs_lo = len(tokenizer.encode(chat[: chat.rfind("<|im_start|>user\n<tool_response>")], add_special_tokens=False))
+                    close_lo = len(tokenizer.encode(chat[: chat.rfind("</tool_response>")], add_special_tokens=False))
+                    captured.clear()
+                    model(input_ids=torch.tensor([full_ids], dtype=torch.long, device=dev), use_cache=False)
+                    seq_act = captured[0][0]
+                    for ti in range(max(0, obs_lo), seq_act.shape[0]):
+                        (pos_acts if (is_sel and ti >= close_lo) else neg_acts).append(seq_act[ti])
+    finally:
+        h_pre.remove()
+    if len(pos_acts) < 3 or not neg_acts:
+        return [], {}
+    Xp, Xn = torch.stack(pos_acts, dim=0), torch.stack(neg_acts, dim=0)
+    Xb = X_aux_all[:: max(1, X_aux_all.shape[0] // 512)][:512]
+    gamma_dn = _pkg._get_norm_multiplier(layers[dn_layer].input_layernorm, d, dev, model=model).float().cpu()
+    w_a = dn_mod.in_proj_a.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
+    w_b = dn_mod.in_proj_b.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
+    A_exp, dt_b = dn_mod.A_log.detach().float().cpu().exp(), dn_mod.dt_bias.detach().float().cpu()
+    n_h, wo = int(w_a.shape[0]), dn_mod.out_proj.weight.detach().float().cpu()
+    d_v = int(wo.shape[1]) // max(1, n_h)
+    geom = meta.get("compiler_weight_geometry") or {}
+    named = geom.get("named_token_unembeddings") or {}
+    norm_w = _pkg._resolve_final_norm_scale(geom, d, meta=meta, model=model)
+    if all(k in named for k in ("Read", "Result", "Abstain")):
+        v_loop = _pkg.F.normalize((torch.tensor(named["Read"]).float() - 0.5 * (torch.tensor(named["Result"]).float() + torch.tensor(named["Abstain"]).float())) * norm_w, dim=0)
+    else:
+        v_loop = _pkg.F.normalize(torch.ones(d, dtype=torch.float32), dim=0)
+    a_bar = w_a @ ((_pkg.F.normalize(Xp.mean(dim=0), dim=0) * float(d ** 0.5)) / gamma_dn.clamp_min(1e-4))
+    alpha_bar, slopes = torch.exp(-A_exp * _pkg.F.softplus(a_bar + dt_b)), A_exp * torch.sigmoid(a_bar + dt_b)
+    loop_scores = sorted([(float((wo[:, h * d_v : (h + 1) * d_v].T @ v_loop).norm().item() * alpha_bar[h].item()), h) for h in range(n_h)], reverse=True)
+    flush_heads = [h for _, h in loop_scores[: min(3, max(1, n_h // 4))]]
+    lock_heads = [h for _, h in sorted([(float(alpha_bar[h].item()), h) for h in range(n_h) if h not in flush_heads], reverse=True)[: min(2, max(0, n_h - len(flush_heads)))]]
+    V_top = _pkg._extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model)
+    forb_rows = [w_b[h] for h in range(n_h)] + [w_a[h] for h in range(n_h) if h not in flush_heads and h not in lock_heads] + ([V_top[i] for i in range(V_top.shape[0])] if V_top.shape[0] > 0 else [])
+    _, S_f, Vh_f = torch.linalg.svd(torch.stack(forb_rows, dim=0).double(), full_matrices=False)
+    Q_forb = Vh_f[S_f > (1e-5 * float(S_f[0].item()) if S_f.numel() > 0 else 1e-5)]
+    max_sl = max(1e-4, max(float(slopes[h].item()) for h in flush_heads))
+    raw_dir = sum((max(0.2 * max_sl, float(slopes[h].item())) / max_sl) * w_a[h].double() for h in flush_heads) - sum(0.35 * w_a[h].double() for h in lock_heads)
+    clean_dir = raw_dir - Q_forb.T @ (Q_forb @ raw_dir)
+    if float(clean_dir.norm().item()) < 1e-6:
+        return [], {}
+    wg, wu = _pkg.solve_fisher_reverse_bias_slot_pair(Xp, [Xn], Xb, [Xp, Xn], pos_weight=220.0, neg_weight=240.0, bg_weight=180.0, within_weight=35.0, pair_weight=0.0, lam=45.0, g_pos=5.0, g_neg=-9.4, u_pos=1.0, irls_steps=6, irls_neg_thresh=-4.5, irls_neg_mult=3.0, irls_bg_thresh=-7.2)
+    act_mean = max(0.5, float((_pkg.F.silu(Xp @ wg) * (Xp @ wu)).mean().item()))
+    r_med = _pkg._fit_residual_median(tensors.get(f"residuals.{aux_layer}"), [0] * int(X_aux_all.shape[0]), None) if f"residuals.{aux_layer}" in tensors else None
+    wd = ((0.22 * (max(2.5, r_med) if r_med is not None else 8.0 * eff_scale)) / act_mean) * (clean_dir / clean_dir.norm()).float()
+    return [{"slot_lo": int(base_m), "slot_hi": int(base_m + 2), "w_gate": torch.stack([wg, wg], dim=0).tolist(), "w_up": torch.stack([wu, wu], dim=0).tolist(), "w_down": torch.stack([0.5 * wd, 0.5 * wd], dim=1).tolist()}], {"upstream_mlp_layer": int(aux_layer), "deltanet_layer": int(dn_layer), "flush_heads": flush_heads, "lock_heads": lock_heads, "pos_gate_min": round(float((Xp @ wg).min().item()), 2), "interior_gate_max": round(float((Xn @ wg).max().item()), 2), "bg_gate_max": round(float((Xb @ wg).max().item()), 2)}

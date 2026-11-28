@@ -287,7 +287,7 @@ class TestV4ProstheticsAndGramReadout(unittest.TestCase):
     def test_pair2_anti_write_unblending_clutch_protects_legitimate_writes(self) -> None:
         import torch.nn as nn
         from scripts.mech_interp.fisher_compiler import evaluate_slot_entries_on_rows
-        from scripts.mech_interp.fisher_compiler.capture import compile_orient_unblending_clutches
+        from scripts.mech_interp.fisher_compiler import compile_orient_unblending_clutches
 
         torch.manual_seed(99)
         d, base_m = 48, 32
