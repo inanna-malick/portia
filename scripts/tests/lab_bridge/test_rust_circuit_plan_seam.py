@@ -383,7 +383,11 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 plan_08["orient_router"]["mode_prior_betas"]["Ask"],
                 plan_2b["orient_router"]["mode_prior_betas"]["Ask"],
             )
-            self.assertEqual(len(plan_08.get("shared_induction_ledges") or []), 0)
+            self.assertEqual(len(plan_08.get("shared_induction_ledges") or []), 1)
+            self.assertEqual(
+                plan_08["shared_induction_ledges"][0]["name"],
+                "payload_abstain_refusal_step0",
+            )
             self.assertEqual(len(plan_08["step_zero_induction_ledges"]), 1)
             self.assertEqual(plan_08["step_zero_induction_ledges"][0]["name"], "plan_abstain_refusal_step0")
             self.assertEqual(len(plan_2b["step_zero_induction_ledges"]), 1)

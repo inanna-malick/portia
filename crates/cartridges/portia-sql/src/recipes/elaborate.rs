@@ -97,7 +97,18 @@ pub fn elaborate_sql_scale_circuit_plan(
 }
 
 pub fn shared_abstain_induction_ledges() -> Vec<StepZeroInductionLedgeSpec> {
-    Vec::new()
+    vec![StepZeroInductionLedgeSpec {
+        name: "payload_abstain_refusal_step0".to_string(),
+        bank: NonBaseCartridgeBank::ModePayload(Mode::Abstain),
+        preceding_bank: CartridgeBank::ModePlan(Mode::Abstain),
+        promote_token_id: TokenId::new(238_998), // `'Abst'`
+        suppress_token_ids: [40, 353, 4703, 5328, 1591, 4149, 760]
+            .into_iter()
+            .map(TokenId::new)
+            .collect(), // `'I'`, `' I'`, `'SELECT'`, `'Please'`, `'Set'`, `'Update'`, `'The'`
+        suppress_weight: 0.88,
+        base_amp: 2.85,
+    }]
 }
 
 pub fn shared_payload_span_diode_plan() -> PayloadSpanDiodePlan {

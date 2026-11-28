@@ -40,7 +40,15 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
             "expected 2 causal capture stages (aux >> target)"
         );
         assert_eq!(p.ribbon_bridge.wires.len(), 10);
-        assert!(p.shared_induction_ledges.is_empty());
+        assert_eq!(p.shared_induction_ledges.len(), 1);
+        assert_eq!(
+            p.shared_induction_ledges[0].name,
+            "payload_abstain_refusal_step0"
+        );
+        assert_eq!(
+            p.shared_induction_ledges[0].bank,
+            NonBaseCartridgeBank::ModePayload(Mode::Abstain)
+        );
         assert!(p.payload_diodes.result_array_open_diode.is_some());
         assert!(p.orient_router.anti_echo_nullspace);
         assert!(p.orient_router.centroid_ray_up);
