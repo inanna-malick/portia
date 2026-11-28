@@ -41,9 +41,7 @@ from .alu import (
 from .ifeval import WORD_HASH_MOD, flush_prompt_captures_ssa, step_ifeval_prompt_ssa
 from .symbolic import _append_emit_ssa, _rst_bool_dyck_ssa, _step_bool_uop_ssa, _step_dyck_uop_ssa
 
-_COMPILED_PRE_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
-_COMPILED_UOP_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
-_COMPILED_POST_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
+_COMPILED_STEP_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
 
 
 def _reset_lanes_by_mode_ssa(
@@ -571,11 +569,25 @@ def make_uop_fn(mode: int, div_mode: int, dyck_out: int, sort_sep: int) -> Calla
     ) -> tuple[torch.Tensor, ...]:
         b_sz = stack_ram.shape[0]
         z_rat = z_regs[:, 12:14] * 0
-        m = run_alu & (kind != 0)
+        m = run_alu & (kind != 0) & ((lane_mode <= 2) if mode == 4 else torch.ones_like(run_alu))
         mid_c = m & (draining != 0)
         draining, emit_pos, emit_len = torch.where(mid_c, 0, draining), torch.where(mid_c, 0, emit_pos), torch.where(mid_c, 0, emit_len)
         stack_ram, acc, regs = _reset_lanes_by_mode_ssa(mid_c, lane_mode, stack_ram, acc, regs, z_acc, z_regs)
 
+        if mode == 4:
+            stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining = _step_arith_uop_ssa(
+                m & (lane_mode == 0), div_mode, kind, a0, a1, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining,
+                z_acc, z_regs, z_op, z_rat, idx16, idx128, p6, cands32, alu_pow10, alu_frac_scale, alu_op_prec,
+                alu_uop_fsm, bool_kw_trans, sym, emit_head_space, emit_head_nospace, emit_full3, emit_frac_tail,
+            )
+            stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining = _step_bool_uop_ssa(
+                m & (lane_mode == 1), kind, a0, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining,
+                z_acc, z_regs, z_op, z_rat, idx16, idx128, p6, cands32, alu_op_prec, bool_kw_trans, sym,
+            )
+            return _step_dyck_uop_ssa(
+                m & (lane_mode == 2), dyck_out, kind, a0, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining,
+                z_acc, z_regs, idx16, idx128, cands32, bool_kw_trans, sym,
+            )
         if mode == 0:
             return _step_arith_uop_ssa(
                 m, div_mode, kind, a0, a1, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining,
@@ -670,3 +682,115 @@ def post_uop_ssa(
     last_emit = torch.where(oob_dr, -1, last_emit)
     stack_ram, acc, regs = _reset_lanes_by_mode_ssa(oob_dr, lane_mode, stack_ram, acc, regs, z_acc, z_regs)
     return stack_ram, acc, regs, emit_len, emit_pos, draining, last_emit
+
+
+def _compose_step_slim_fn(
+    pre_fn: Callable[..., tuple[torch.Tensor, ...]],
+    uop_fn: Callable[..., tuple[torch.Tensor, ...]],
+    post_fn: Callable[..., tuple[torch.Tensor, ...]],
+) -> Callable[..., tuple[torch.Tensor, ...]]:
+    def _step_slim_fn(
+        tids: torch.Tensor, act_m: torch.Tensor, lane_mode: torch.Tensor, stack_ram: torch.Tensor, regs: torch.Tensor,
+        acc: torch.Tensor, bool_kw: torch.Tensor, emit_queue: torch.Tensor, emit_len: torch.Tensor, emit_pos: torch.Tensor,
+        draining: torch.Tensor, last_emit: torch.Tensor, layout_state: torch.Tensor, kw_state: torch.Tensor,
+        struct_state: torch.Tensor, aux_state: torch.Tensor, json_state: torch.Tensor, cur_word_hash: torch.Tensor,
+        counters: torch.Tensor, kw_counters: torch.Tensor, turn_state: torch.Tensor, in_assistant: torch.Tensor,
+        p_latch_st: torch.Tensor, z_acc: torch.Tensor, z_regs: torch.Tensor, z_op: torch.Tensor, idx16: torch.Tensor,
+        idx128: torch.Tensor, p6: torch.Tensor, cands32: torch.Tensor, lexer_table: torch.Tensor,
+        tok_constraint_bits: torch.Tensor, tok_ifeval_cls: torch.Tensor, turn_state_flags: torch.Tensor,
+        turn_events: torch.Tensor, turn_next_state: torch.Tensor, layout_deltas: torch.Tensor,
+        layout_next_state: torch.Tensor, struct_deltas: torch.Tensor, struct_next_state: torch.Tensor,
+        aux_deltas: torch.Tensor, aux_next_state: torch.Tensor, json_next_state: torch.Tensor,
+        kw_deltas: torch.Tensor, kw_next_state: torch.Tensor, prompt_latch_rule_hits: torch.Tensor,
+        prompt_latch_next_state: torch.Tensor, alu_pow10: torch.Tensor, alu_frac_scale: torch.Tensor,
+        alu_op_prec: torch.Tensor, alu_uop_fsm: torch.Tensor, bool_kw_trans: torch.Tensor,
+        emit_symbols: torch.Tensor, emit_head_space: torch.Tensor, emit_head_nospace: torch.Tensor,
+        emit_full3: torch.Tensor, emit_frac_tail: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        (
+            row, run_alu, oob_dr, lane_mode, stack_ram, regs, acc, bool_kw,
+            emit_queue, emit_len, emit_pos, draining, last_emit,
+            layout_state, kw_state, struct_state, aux_state, json_state, cur_word_hash,
+            counters, kw_counters, turn_state, in_assistant, p_latch_st,
+        ) = pre_fn(
+            tids, act_m, lane_mode, stack_ram, regs, acc, bool_kw,
+            emit_queue, emit_len, emit_pos, draining, last_emit,
+            layout_state, kw_state, struct_state, aux_state, json_state, cur_word_hash,
+            counters, kw_counters, turn_state, in_assistant, p_latch_st,
+            z_acc, z_regs,
+            lexer_table, tok_constraint_bits, tok_ifeval_cls, turn_state_flags, turn_events, turn_next_state,
+            layout_deltas, layout_next_state, struct_deltas, struct_next_state, aux_deltas, aux_next_state,
+            json_next_state, kw_deltas, kw_next_state, prompt_latch_rule_hits, prompt_latch_next_state,
+        )
+        for s in range(6):
+            ks, a0s, a1s = row[:, s].contiguous(), row[:, 6 + s].contiguous(), row[:, 12 + s].contiguous()
+            stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining = uop_fn(
+                run_alu, lane_mode, ks, a0s, a1s,
+                stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining,
+                z_acc, z_regs, z_op, idx16, idx128, p6, cands32,
+                alu_pow10, alu_frac_scale, alu_op_prec, alu_uop_fsm, bool_kw_trans,
+                emit_symbols, emit_head_space, emit_head_nospace, emit_full3, emit_frac_tail,
+            )
+        stack_ram, acc, regs, emit_len, emit_pos, draining, last_emit = post_fn(
+            run_alu, oob_dr, lane_mode, stack_ram, acc, regs, emit_queue,
+            emit_len, emit_pos, draining, last_emit, z_acc, z_regs,
+        )
+        return (
+            lane_mode, stack_ram, regs, acc, bool_kw, emit_queue, emit_len, emit_pos, draining, last_emit,
+            layout_state, kw_state, struct_state, aux_state, json_state, cur_word_hash,
+            counters, kw_counters, turn_state, in_assistant, p_latch_st,
+        )
+
+    return _step_slim_fn
+
+
+def make_step_fn(
+    vocab_size: int, mode: int, div_mode: int, dyck_out: int, sort_sep: int,
+) -> Callable[..., tuple[torch.Tensor, ...]]:
+    return _compose_step_slim_fn(
+        make_pre_fn(vocab_size, False, mode),
+        make_uop_fn(mode, div_mode, dyck_out, sort_sep),
+        post_uop_ssa,
+    )
+
+
+def build_compiled_cuda_step_fn(
+    vocab_size: int, mode: int, div_mode: int, dyck_out: int, sort_sep: int,
+    step_key: tuple[Any, ...], sample_dyn: tuple[torch.Tensor, ...], const_args: tuple[torch.Tensor, ...],
+) -> Callable[..., tuple[torch.Tensor, ...]]:
+    ensure_triton_cuda_env()
+    pair = _COMPILED_STEP_CACHE.get(step_key)
+    if pair is None:
+        c_pre = torch.compile(make_pre_fn(vocab_size, False, mode), dynamic=False)
+        c_uop = torch.compile(make_uop_fn(mode, div_mode, dyck_out, sort_sep), dynamic=False)
+        c_post = torch.compile(post_uop_ssa, dynamic=False)
+        comp_fn = _compose_step_slim_fn(c_pre, c_uop, c_post)
+        with torch.no_grad():
+            _ = comp_fn(*sample_dyn, *const_args)
+        pair = comp_fn
+        _COMPILED_STEP_CACHE[step_key] = pair
+    comp_fn = pair
+    if sample_dyn[0].device.type != "cuda":
+        return comp_fn
+    try:
+        dev = sample_dyn[0].device
+        g_in = tuple(x.clone().contiguous() for x in sample_dyn)
+        s = torch.cuda.Stream(device=dev)
+        s.wait_stream(torch.cuda.current_stream(device=dev))
+        with torch.cuda.stream(s), torch.no_grad():
+            for _ in (0, 1):
+                _ = comp_fn(*g_in, *const_args)
+        torch.cuda.current_stream(device=dev).wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s), torch.no_grad():
+            g_out = comp_fn(*g_in, *const_args)
+
+        def _graph_step(*all_args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            for dst, src in zip(g_in, all_args[:23]):
+                dst.copy_(src)
+            g.replay()
+            return tuple(o.clone() for o in g_out)
+
+        return _graph_step
+    except Exception:
+        return comp_fn

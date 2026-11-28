@@ -10,7 +10,7 @@ from safetensors.torch import load_file
 import torch
 
 from .alu import FRAC_LIMBS, MAX_EMIT, NUM_LIMBS, STACK_DEPTH, STACK_WIDTH, _P6_TUPLE, _borrow1000, _carry1000, _cmp_ge, _norm_zero
-from .core import _COMPILED_POST_CACHE, _COMPILED_PRE_CACHE, _COMPILED_UOP_CACHE, _clear_gen_ssa, _reset_lanes_by_mode_ssa, ensure_triton_cuda_env, make_pre_fn, make_uop_fn, post_uop_ssa
+from .core import _clear_gen_ssa, _reset_lanes_by_mode_ssa, build_compiled_cuda_step_fn, make_pre_fn, make_step_fn
 from .ifeval import MAX_FORBID_WORDS, arm_eos_rescue_ssa, eval_ifeval_cmask_ssa, flush_prompt_captures_ssa
 
 MODES = {"arithmetic": 0, "boolean": 1, "dyck": 2, "sequence_sort": 3, "auto": 4}
@@ -77,31 +77,39 @@ class TorchTensorVm:
         self._post_dg_allow = ((self.tbl["tok_constraint_bits"] & 32) == 0).unsqueeze(0).expand(self.B, self.V)
         self._bias_f32 = torch.full((self.B,), self.emit_bias, device=self.dev, dtype=torch.float32)
         self._zero_f32 = torch.zeros((self.B,), device=self.dev, dtype=torch.float32)
-        raw_pre = make_pre_fn(self.V, self.enable_latches, self.mode)
-        sub_modes = (0, 1, 2) if self.mode == 4 else (self.mode,)
-        raw_uops = tuple((sm, make_uop_fn(sm, self.div_mode, self.dyck_out, self.sort_sep)) for sm in sub_modes)
-        self._pre_fn, self._uop_fns, self._post_fn = raw_pre, raw_uops, post_uop_ssa
+        t = self.tbl
+        self._const_slim = () if self.enable_latches else (
+            self._z_acc, self._z_regs, self._z_op, self.idx16, self.idx128, self.p6, self.cands32,
+            t["lexer_table"], t["tok_constraint_bits"], t["tok_ifeval_cls"], t["turn_state_flags"], t["turn_events"], t["turn_next_state"],
+            t["layout_deltas"], t["layout_next_state"], t["struct_deltas"], t["struct_next_state"], t["aux_deltas"], t["aux_next_state"],
+            t["json_next_state"], t["kw_deltas"], t["kw_next_state"], t["prompt_latch_rule_hits"], t["prompt_latch_next_state"],
+            t["alu_pow10"], t["alu_frac_scale"], t["alu_op_prec"], t["alu_uop_fsm"], t["bool_kw_trans"],
+            t["emit_symbols"], t["emit_head_space"], t["emit_head_nospace"], t["emit_full3"], t["emit_frac_tail"],
+        )
+        raw_step = (
+            make_pre_fn(self.V, True, self.mode)
+            if self.enable_latches
+            else make_step_fn(self.V, self.mode, self.div_mode, self.dyck_out, self.sort_sep)
+        )
+        self._step_fn = raw_step
         self.reset()
         if self.dev.type == "cuda" and not self.enable_latches and os.environ.get("PORTIA_DISABLE_TORCH_COMPILE") != "1":
-            ensure_triton_cuda_env()
-            pre_key = (str(self.dev), self.B, self.V, self.mode, tuple((k, tuple(v.shape)) for k, v in sorted(self.tbl.items())))
-            nbk = int(self.tbl["bool_kw_trans"].shape[1])
-            post_key = (str(self.dev), self.B)
+            step_key = (
+                str(self.dev), self.B, self.V, self.mode, self.div_mode, self.dyck_out, self.sort_sep,
+                tuple((k, tuple(v.shape)) for k, v in sorted(t.items())),
+            )
+            sample_dyn = (
+                self._z_op[:, 0].contiguous(), self._all_true_b, self.lane_mode, self.stack_ram, self.regs, self.acc, self.bool_kw,
+                self.emit_queue, self.emit_len, self.emit_pos, self.draining, self.last_emit,
+                self.layout_state, self.kw_state, self.struct_state, self.aux_state, self.json_state, self.cur_word_hash,
+                self.counters, self.kw_counters, self.turn_state, self.in_assistant, self.p_latch_st,
+            )
             try:
-                with torch.no_grad():
-                    c_pre = _COMPILED_PRE_CACHE.get(pre_key) or torch.compile(raw_pre, dynamic=False)
-                    c_uops = tuple(
-                        (sm, _COMPILED_UOP_CACHE.get((str(self.dev), self.B, sm, self.div_mode, self.dyck_out, self.sort_sep, nbk)) or torch.compile(fn, dynamic=False))
-                        for sm, fn in raw_uops
-                    )
-                    c_post = _COMPILED_POST_CACHE.get(post_key) or torch.compile(post_uop_ssa, dynamic=False)
-                    self._pre_fn, self._uop_fns, self._post_fn = c_pre, c_uops, c_post
-                    self._run_step_core(self._z_op[:, 0].contiguous(), self._all_true_b)
-                    _COMPILED_PRE_CACHE[pre_key], _COMPILED_POST_CACHE[post_key] = c_pre, c_post
-                    for sm, cfn in c_uops:
-                        _COMPILED_UOP_CACHE[(str(self.dev), self.B, sm, self.div_mode, self.dyck_out, self.sort_sep, nbk)] = cfn
+                self._step_fn = build_compiled_cuda_step_fn(
+                    self.V, self.mode, self.div_mode, self.dyck_out, self.sort_sep, step_key, sample_dyn, self._const_slim
+                )
             except Exception:
-                self._pre_fn, self._uop_fns, self._post_fn = raw_pre, raw_uops, post_uop_ssa
+                self._step_fn = raw_step
             self.reset()
 
     def reset(self) -> None:
@@ -228,7 +236,7 @@ class TorchTensorVm:
                 self.forbid_hashes, self.forbid_cnt, self.p_layout_state, self.p_word_idx, self.p_num_word_idx,
                 self.p_cmp_kind, self.in_cap_freq_clause, self.in_highlight_clause,
                 self.p_forbid_mode, self.p_cur_word_hash, self.p_ban_letter_mode, self.p_letter_hash, self.p_letter_mask_acc,
-            ) = self._pre_fn(
+            ) = self._step_fn(
                 tids, act_m, self.lane_mode, self.stack_ram, self.regs, self.acc, self.bool_kw,
                 self.emit_queue, self.emit_len, self.emit_pos, self.draining, self.last_emit,
                 self.layout_state, self.kw_state, self.struct_state, self.aux_state, self.json_state, self.cur_word_hash,
@@ -249,39 +257,16 @@ class TorchTensorVm:
             )
             return
         (
-            row, run_alu, oob_dr, self.lane_mode, self.stack_ram, self.regs, self.acc, self.bool_kw,
+            self.lane_mode, self.stack_ram, self.regs, self.acc, self.bool_kw,
             self.emit_queue, self.emit_len, self.emit_pos, self.draining, self.last_emit,
             self.layout_state, self.kw_state, self.struct_state, self.aux_state, self.json_state, self.cur_word_hash,
             self.counters, self.kw_counters, self.turn_state, self.in_assistant, self.p_latch_st,
-        ) = self._pre_fn(
+        ) = self._step_fn(
             tids, act_m, self.lane_mode, self.stack_ram, self.regs, self.acc, self.bool_kw,
             self.emit_queue, self.emit_len, self.emit_pos, self.draining, self.last_emit,
             self.layout_state, self.kw_state, self.struct_state, self.aux_state, self.json_state, self.cur_word_hash,
             self.counters, self.kw_counters, self.turn_state, self.in_assistant, self.p_latch_st,
-            self._z_acc, self._z_regs,
-            t["lexer_table"], t["tok_constraint_bits"], t["tok_ifeval_cls"], t["turn_state_flags"], t["turn_events"], t["turn_next_state"],
-            t["layout_deltas"], t["layout_next_state"], t["struct_deltas"], t["struct_next_state"], t["aux_deltas"], t["aux_next_state"],
-            t["json_next_state"], t["kw_deltas"], t["kw_next_state"], t["prompt_latch_rule_hits"], t["prompt_latch_next_state"],
-        )
-        for s in range(6):
-            for sm, ufn in self._uop_fns:
-                m_uop = (run_alu & (self.lane_mode == sm)) if self.mode == 4 else run_alu
-                (
-                    self.stack_ram, self.regs, self.acc, self.bool_kw,
-                    self.emit_queue, self.emit_len, self.emit_pos, self.draining,
-                ) = ufn(
-                    m_uop, self.lane_mode, row[:, s], row[:, 6 + s], row[:, 12 + s],
-                    self.stack_ram, self.regs, self.acc, self.bool_kw,
-                    self.emit_queue, self.emit_len, self.emit_pos, self.draining,
-                    self._z_acc, vm_z_regs := self._z_regs, self._z_op, self.idx16, self.idx128, self.p6, self.cands32,
-                    t["alu_pow10"], t["alu_frac_scale"], t["alu_op_prec"], t["alu_uop_fsm"], t["bool_kw_trans"],
-                    t["emit_symbols"], t["emit_head_space"], t["emit_head_nospace"], t["emit_full3"], t["emit_frac_tail"],
-                )
-        (
-            self.stack_ram, self.acc, self.regs, self.emit_len, self.emit_pos, self.draining, self.last_emit,
-        ) = self._post_fn(
-            run_alu, oob_dr, self.lane_mode, self.stack_ram, self.acc, self.regs, self.emit_queue,
-            self.emit_len, self.emit_pos, self.draining, self.last_emit, self._z_acc, vm_z_regs,
+            *self._const_slim,
         )
 
     def step_batch(
