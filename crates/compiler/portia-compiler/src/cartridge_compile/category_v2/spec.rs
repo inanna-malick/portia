@@ -127,6 +127,14 @@ pub struct CategorySlotObligationSpec {
     pub require_exact_bf16_zero: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_native_slot_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stock_pass_off_activations: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universal_positive_w_up_carrier: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protect_stock_pass_stems: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub norm_gram_whiten_lambda: Option<f64>,
 }
 
 impl Default for CategorySlotObligationSpec {
@@ -152,6 +160,10 @@ impl Default for CategorySlotObligationSpec {
             pair_midpoint_nullspace_rank: None,
             require_exact_bf16_zero: None,
             explicit_native_slot_index: None,
+            stock_pass_off_activations: Vec::new(),
+            universal_positive_w_up_carrier: None,
+            protect_stock_pass_stems: None,
+            norm_gram_whiten_lambda: None,
         }
     }
 }
@@ -243,6 +255,14 @@ pub struct CategoryV2CompileInputSpec {
     pub pair_midpoint_gate_deflation: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_midpoint_nullspace_rank: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stock_pass_off_activations: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universal_positive_w_up_carrier: Option<bool>,
+    #[serde(default)]
+    pub protect_stock_pass_stems: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub norm_gram_whiten_lambda: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slot_obligations: Vec<CategorySlotObligationSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -590,6 +610,9 @@ pub(super) fn resolve_filtered_obligations(
             min_positive_gate_margin: spec.min_positive_gate_margin,
             pair_midpoint_gate_deflation: spec.pair_midpoint_gate_deflation,
             pair_midpoint_nullspace_rank: spec.pair_midpoint_nullspace_rank,
+            universal_positive_w_up_carrier: spec.universal_positive_w_up_carrier,
+            protect_stock_pass_stems: Some(spec.protect_stock_pass_stems),
+            norm_gram_whiten_lambda: spec.norm_gram_whiten_lambda,
             ..Default::default()
         }]
     };
@@ -611,6 +634,7 @@ pub(super) struct HydratedTopLevelGeometry {
     pub top_neg: Vec<Vec<f64>>,
     pub top_bg: Vec<Vec<f64>>,
     pub top_pos0: Vec<Vec<f64>>,
+    pub top_stock_pass_off: Vec<Vec<f64>>,
     pub base_guard_rows: Vec<Vec<f64>>,
     pub base_guard_neg_rows: Vec<Vec<f64>>,
 }
@@ -674,6 +698,11 @@ pub(super) fn hydrate_top_level_geometry(
         sc_mats,
         &spec.pos0_activations,
         &["pos0_activations".into()],
+    );
+    let top_stock_pass_off = lookup_rows(
+        sc_mats,
+        &spec.stock_pass_off_activations,
+        &["stock_pass_off_activations".into()],
     );
     let base_guard_rows = lookup_rows(
         sc_mats,
@@ -829,6 +858,7 @@ pub(super) fn hydrate_top_level_geometry(
         top_neg,
         top_bg,
         top_pos0,
+        top_stock_pass_off,
         base_guard_rows,
         base_guard_neg_rows,
     })

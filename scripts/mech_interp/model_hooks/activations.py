@@ -225,17 +225,72 @@ def find_dormant_slots(
     return [(int(idx), float(score[idx].item())) for idx in top_idx]
 
 
+def whiten_readout_against_final_norm(
+    unscaled: torch.Tensor,
+    final_norm_w: torch.Tensor,
+    lam_rel: float = 0.10,
+) -> torch.Tensor:
+    """Closed-form ridge Gram whitening `δh_j = (s_j / (s_j^2 + λ_eff)) * u_j` against final RMSNorm
+    scale `s_j`, eliminating `s_j^2` (`6400×`) outlier-channel hijacking (`"ElBlocked"`).
+    """
+    s = final_norm_w.to(device=unscaled.device, dtype=_pkg.torch.float32)
+    u = unscaled.to(dtype=_pkg.torch.float32)
+    s2 = s * s
+    active_s2 = s2[s2 > 1e-12]
+    med_s2 = float(active_s2.median().item()) if int(active_s2.numel()) > 0 else 1.0
+    lam_eff = max(float(lam_rel) * max(med_s2, 1e-6), 1e-8)
+    w = (s / (s2 + lam_eff)) * u
+    wn = _pkg.torch.linalg.norm(w, dim=-1, keepdim=True)
+    return _pkg.torch.where(wn > 1e-8, w / wn, w)
+
+
+def probe_turn_close_token_id(tokenizer: Any) -> Optional[int]:
+    """Derive the checkpoint's turn-close readout token (`Cold-Seam-3`: `151645` Qwen, `200020` Phi-4,
+    `128009` Llama-3) with zero hardcoded family strings by formatting a 1-turn dummy `[user, assistant='y']`
+    chat template and locating the token immediately following `'y'`.
+    """
+    if not hasattr(tokenizer, "apply_chat_template"):
+        return getattr(tokenizer, "eos_token_id", None)
+    msgs = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]
+    marker = "PORTIA_TURN_CLOSE_PROBE_Y_987654"
+    msgs_m = [{"role": "user", "content": "x"}, {"role": "assistant", "content": marker}]
+    try:
+        rendered = tokenizer.apply_chat_template(msgs_m, tokenize=False, add_generation_prompt=False, enable_thinking=False)
+    except TypeError:
+        rendered = tokenizer.apply_chat_template(msgs_m, tokenize=False, add_generation_prompt=False)
+    idx = rendered.find(marker)
+    if idx < 0:
+        _ = msgs
+        return getattr(tokenizer, "eos_token_id", None)
+    tail = rendered[idx + len(marker) :]
+    tail_ids = tokenizer.encode(tail, add_special_tokens=False)
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    for tid in tail_ids:
+        if tid is not None and tid != unk_id:
+            return int(tid)
+    return getattr(tokenizer, "eos_token_id", None)
+
+
 def compute_dual_gram_readout(
     w_u: torch.Tensor,
     final_norm_w: torch.Tensor,
     pos_token_ids: List[int],
     neg_token_ids: List[int],
     lam: float = 0.10,
+    whiten_norm_outliers: bool = False,
 ) -> torch.Tensor:
     """Dual Gram unembedding readout `v = normalize(V^T (V V^T + lam I)^{-1} 1)`."""
     device = w_u.device
     d_model = w_u.shape[1]
-    w_eff = w_u * final_norm_w.unsqueeze(0)
+    if whiten_norm_outliers:
+        s = final_norm_w.to(device=device, dtype=_pkg.torch.float32)
+        s2 = s * s
+        act_s2 = s2[s2 > 1e-12]
+        med_s2 = float(act_s2.median().item()) if int(act_s2.numel()) > 0 else 1.0
+        lam_eff = max(float(lam) * max(med_s2, 1e-6), 1e-8)
+        w_eff = w_u.to(dtype=_pkg.torch.float32) * (s / (s2 + lam_eff)).unsqueeze(0)
+    else:
+        w_eff = w_u * final_norm_w.unsqueeze(0)
 
     fibers: List[torch.Tensor] = []
     if pos_token_ids and neg_token_ids:

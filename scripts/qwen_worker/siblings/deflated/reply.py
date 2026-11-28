@@ -295,6 +295,14 @@ def _siblings_reply(
                 [t.prompt_end_state for t in lane_trajs], dim=0
             ).to(dtype=_pkg.torch.float32).contiguous(),
         }
+        ref_indices = [idx for idx, is_r in enumerate(plan.lane_is_ref) if is_r]
+        if ref_indices:
+            r0 = ref_indices[0]
+            ref_stem_rows = [
+                lane_trajs[r0].prompt_end_state,
+                *lanes.lane_consumed_states[r0][: lanes.stem_token_counts[r0]],
+            ]
+            sc_tensors[f"ref_stem.{plan.site_layer}"] = _pack_rows_f32(ref_stem_rows)
         if pre_rows:
             sc_tensors[f"pre_divergence.{plan.site_layer}"] = _pack_rows_f32(pre_rows)
         if post_mean_rows:
@@ -312,6 +320,17 @@ def _siblings_reply(
             ]
             if pe_extra:
                 sc_tensors[f"prompt_end.{lid}"] = _pack_rows_f32(pe_extra)
+            if ref_indices and lk in lanes.lane_prompt_end_layers[ref_indices[0]]:
+                r0 = ref_indices[0]
+                ref_extra = [
+                    _pkg.torch.tensor(lanes.lane_prompt_end_layers[r0][lk]["pre_mlp"], dtype=_pkg.torch.float32),
+                    *[
+                        _pkg.torch.tensor(st[lk]["pre_mlp"], dtype=_pkg.torch.float32)
+                        for st in lanes.lane_consumed_layers[r0][: lanes.stem_token_counts[r0]]
+                        if lk in st
+                    ],
+                ]
+                sc_tensors[f"ref_stem.{lid}"] = _pack_rows_f32(ref_extra)
             if extra_pre_rows[lid]:
                 sc_tensors[f"pre_divergence.{lid}"] = _pack_rows_f32(extra_pre_rows[lid])
             if extra_post_mean_rows[lid]:

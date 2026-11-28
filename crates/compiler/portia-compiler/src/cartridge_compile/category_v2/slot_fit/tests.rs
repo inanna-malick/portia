@@ -491,3 +491,109 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
         "canonical Qwen3.5 with topology=None MUST reject DirectWeight"
     );
 }
+
+#[test]
+fn stock_pass_stem_protection_and_norm_gram_whitening_eliminate_elblocked_outlier_hijack() {
+    use portia_core::{LayerIndex, RmsNormWeightConvention};
+
+    // Channel 0 is an 80x `model.norm.weight` outlier (`"ElBlocked"` channel), channels 1..4 are 1.0:
+    let norm_scale = vec![80.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let unscaled = vec![0.25, 0.50, 0.50, 0.50, 0.50, 0.0, 0.0, 0.0];
+
+    // [control]: naive `s_j * u_j` followed by final RMSNorm `s_j` amplifies channel 0 by `6400x`!
+    let ctrl_raw: Vec<f64> = unscaled.iter().zip(&norm_scale).map(|(u, s)| u * s).collect();
+    let ctrl_dir = normalize_unit_vec(&ctrl_raw).unwrap();
+    let ctrl_post_norm: Vec<f64> = ctrl_dir.iter().zip(&norm_scale).map(|(h, s)| h * s).collect();
+    let ctrl_outlier_energy_frac =
+        ctrl_post_norm[0].powi(2) / ctrl_post_norm.iter().map(|v| v * v).sum::<f64>();
+    assert!(
+        ctrl_outlier_energy_frac > 0.99,
+        "control naive readout must show >99% outlier hijacking, got {ctrl_outlier_energy_frac}"
+    );
+
+    // [witness]: Gram-whitened readout `s_j / (s_j^2 + lam_eff) * u_j` keeps post-RMSNorm faithful to `unscaled`!
+    let wit_raw = whiten_readout_against_norm_weight(&unscaled, &norm_scale, 0.10).unwrap();
+    let wit_dir = normalize_unit_vec(&wit_raw).unwrap();
+    let wit_post_norm: Vec<f64> = wit_dir.iter().zip(&norm_scale).map(|(h, s)| h * s).collect();
+    let wit_post_unit = normalize_unit_vec(&wit_post_norm).unwrap();
+    let true_u_unit = normalize_unit_vec(&unscaled).unwrap();
+    let cos_to_true = dot_f64(&wit_post_unit, &true_u_unit);
+    assert!(
+        cos_to_true > 0.995,
+        "Gram-whitened readout post-RMSNorm cosine to unscaled target must exceed 0.995, got {cos_to_true}"
+    );
+
+    // Verify end-to-end `compile_category_v2_bundle` with `stock_pass_off_activations`,
+    // `universal_positive_w_up_carrier`, and `norm_gram_whiten_lambda`:
+    let tmp = tempfile::tempdir().unwrap();
+    let stock_pass_rows = vec![
+        vec![-15.0, 25.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![-12.0, 25.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+    ];
+    let spec = CategoryV2CompileInputSpec {
+        schema_version: Some("portia-circuit-plan-v2".into()),
+        placement: Some(CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
+        }),
+        domain_spec: Some(CircuitDomainSpec::Custom {
+            domain_name: "wave_b_test".into(),
+            metadata: std::collections::BTreeMap::new(),
+        }),
+        model_family: Some("Qwen/Qwen3-1.7B-Base".into()),
+        rmsnorm_convention: Some(RmsNormWeightConvention::DirectWeight),
+        base_intermediate_size: Some(64),
+        widened_slots: Some(1),
+        positive_activations: vec![
+            vec![15.0, 25.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![15.0, 25.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        negative_activations: vec![vec![-20.0, 25.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+        stock_pass_off_activations: stock_pass_rows.clone(),
+        protect_stock_pass_stems: true,
+        universal_positive_w_up_carrier: Some(true),
+        norm_gram_whiten_lambda: Some(0.10),
+        norm_weight: norm_scale,
+        target_layer: Some(2),
+        target_readout_vector: unscaled,
+        slot_obligations: vec![CategorySlotObligationSpec {
+            obligation_id: "wave_b_slot".into(),
+            layer_idx: 2,
+            require_exact_bf16_zero: Some(true),
+            min_positive_gate_margin: Some(10.0),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let in_path = tmp.path().join("wave_b_in.json");
+    let out_path = tmp.path().join("wave_b_out.json");
+    std::fs::write(&in_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+    let out = compile_category_v2_bundle(&in_path, true, &out_path).unwrap();
+    assert!(out.bisimulation_holds && out.exact_bf16_zero_verified);
+    let entry = &out.manifest.permanent_static[&LayerIndex::new(2)][0];
+    for s_row in &stock_pass_rows {
+        let ev = entry.eval_gates_acts_and_delta_h(s_row).unwrap();
+        assert!(ev.pre_silu_gates[0] <= -100.0);
+        assert!(
+            ev.post_swiglu_acts[0] <= 0.0 && ev.post_swiglu_acts[0].abs() < 1e-40,
+            "f64 act must be non-positive (w_up*x > 0) and below bf16 2^-133 subnormal floor, got {}",
+            ev.post_swiglu_acts[0]
+        );
+    }
+    let deployed_slot = CompiledSlotBf16 {
+        slot_offset: entry.slot_lo,
+        w_gate: entry.w_gate[0].iter().map(|&v| bf16::from_f32(v)).collect(),
+        w_up: entry.w_up[0].iter().map(|&v| bf16::from_f32(v)).collect(),
+        w_down: entry.w_down.iter().map(|r| bf16::from_f32(r[0])).collect(),
+    };
+    let stock_mat = StateMatrix::from_rows("stock_pass", &stock_pass_rows).unwrap();
+    let (stock_l2, stock_zf, stock_mg) = eval_deployed_bf16_swiglu_column(
+        &stock_mat,
+        &deployed_slot.w_gate,
+        &deployed_slot.w_up,
+        &deployed_slot.w_down,
+    )
+    .unwrap();
+    assert_eq!(stock_l2, 0.0, "deployed bf16 write on Stock-PASS stems must be exact 0.0");
+    assert_eq!(stock_zf, 1.0);
+    assert!(stock_mg <= -100.0);
+}

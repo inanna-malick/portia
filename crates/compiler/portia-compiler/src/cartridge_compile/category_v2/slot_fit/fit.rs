@@ -83,7 +83,11 @@ pub(in super::super) fn compile_one_category_slot_with_options(
                 base_cfg.nuisance_cov_rows = solver_opts.gate_nuisance_cov_rows.clone();
                 base_cfg.gamma_nuisance = solver_opts.gate_gamma_nuisance;
             }
-            if let Some(g_pos_min) = solver_opts.min_positive_gate_margin {
+            let slot_opts = Bf16ZeroSlotOptions {
+                min_positive_gate_margin: solver_opts.min_positive_gate_margin,
+                universal_positive_w_up_carrier: solver_opts.universal_positive_w_up_carrier,
+            };
+            if slot_opts.min_positive_gate_margin.is_some() {
                 return compile_bf16_zero_slot_with_options(
                     rule_id,
                     slot_offset,
@@ -95,12 +99,10 @@ pub(in super::super) fn compile_one_category_slot_with_options(
                     gate_q_protected,
                     &base_cfg,
                     z_cfg,
-                    Bf16ZeroSlotOptions {
-                        min_positive_gate_margin: Some(g_pos_min),
-                    },
+                    slot_opts,
                 );
             }
-            match compile_bf16_zero_slot(
+            match compile_bf16_zero_slot_with_options(
                 rule_id,
                 slot_offset,
                 on_states,
@@ -111,6 +113,7 @@ pub(in super::super) fn compile_one_category_slot_with_options(
                 gate_q_protected,
                 &base_cfg,
                 z_cfg,
+                slot_opts,
             ) {
                 Ok(s) => Ok(s),
                 Err(_) => {
@@ -118,7 +121,7 @@ pub(in super::super) fn compile_one_category_slot_with_options(
                     wide_cone_cfg.g_pos_target = 12.0;
                     wide_cone_cfg.g_pos_band = 10.5;
                     wide_cone_cfg.trust_radius = wide_cone_cfg.trust_radius.max(128.0);
-                    compile_bf16_zero_slot(
+                    compile_bf16_zero_slot_with_options(
                         rule_id,
                         slot_offset,
                         on_states,
@@ -129,6 +132,7 @@ pub(in super::super) fn compile_one_category_slot_with_options(
                         gate_q_protected,
                         &wide_cone_cfg,
                         z_cfg,
+                        slot_opts,
                     )
                 }
             }

@@ -15,14 +15,18 @@ impl HarvestCapture<'_> {
             world_source,
             magnitude_band,
             exact_bf16_zero,
+            protect_stock_pass_stems,
+            equation_trigger_cursor,
             local_bpe,
             sidecar_dir,
         } = *self;
+        let use_unperturbed_ref = protect_stock_pass_stems || equation_trigger_cursor;
         let grader = StandardCategoryGrader;
         let renderer = PrimaryCategoryRenderer;
         let mut pos_rows: Vec<Vec<f64>> = Vec::new();
         let mut neg_rows: Vec<Vec<f64>> = Vec::new();
         let mut prompt_end_rows: Vec<Vec<f64>> = Vec::new();
+        let mut stock_pass_off_rows: Vec<Vec<f64>> = Vec::new();
         let mut sibling_pairs: Vec<SiblingPairObservation> = Vec::new();
         let mut root_records: Vec<WsmHarvestRootRecord> = Vec::with_capacity(roots);
         let mut zero_pass_roots: Vec<WsmHarvestRootRecord> = Vec::new();
@@ -177,8 +181,12 @@ impl HarvestCapture<'_> {
                     sidecar_safetensors_out: Some(world_sc_path.clone()),
                     emit_sidecar_blob: false,
                 },
-                k_siblings: lanes,
-                include_unperturbed_reference: false,
+                k_siblings: if use_unperturbed_ref {
+                    lanes.saturating_sub(1).max(1)
+                } else {
+                    lanes
+                },
+                include_unperturbed_reference: use_unperturbed_ref,
                 arm: QwenDeflationArm::Deflated,
                 gamma: 1.0,
                 intervention_site: QwenInterventionSiteSpec {
@@ -237,10 +245,13 @@ impl HarvestCapture<'_> {
                 CensoredOrUnscored,
             }
             let mut lane_states = Vec::with_capacity(lanes);
+            let mut lane_has_eq = Vec::with_capacity(lanes);
             let mut pass_lanes = 0usize;
             let mut fail_lanes = 0usize;
             let mut censored_lanes = 0usize;
             for lane in &reply.qwen_siblings {
+                let cot_body = lane.text.split("####").next().unwrap_or(&lane.text);
+                lane_has_eq.push(cot_body.contains('='));
                 let stop_tag = serde_json::to_value(lane.stop_reason)?
                     .as_str()
                     .unwrap_or("other_stop_token")
@@ -274,8 +285,23 @@ impl HarvestCapture<'_> {
                 }
             }
 
+            let ref_passed = use_unperturbed_ref
+                && lane_states.first().copied() == Some(LaneGradeState::Pass);
+            if ref_passed
+                && (protect_stock_pass_stems
+                    || (equation_trigger_cursor && !lane_has_eq.first().copied().unwrap_or(false)))
+            {
+                let ref_stem_key = format!("ref_stem.{inspect_layer}");
+                if let Some(stem_mat) = world_sc_mats.as_ref().and_then(|m| m.get(&ref_stem_key)) {
+                    stock_pass_off_rows.extend(stem_mat.iter().cloned());
+                } else if let Some(ref pe0) = target_pe_opt {
+                    stock_pass_off_rows.push(pe0.clone());
+                }
+            }
+
+            let skip_root_pos = protect_stock_pass_stems && ref_passed;
             let mut world_pairs: Vec<SiblingPairObservation> = Vec::new();
-            if !reply.pairwise_cursors.is_empty() {
+            if !skip_root_pos && !reply.pairwise_cursors.is_empty() {
                 let mut non_ident_ord = 0usize;
                 for pw in &reply.pairwise_cursors {
                     let is_divergent = pw.verdict != SiblingPairVerdictKind::IdenticalNoDivergence
@@ -290,10 +316,25 @@ impl HarvestCapture<'_> {
                     if a_i >= lane_states.len() || b_i >= lane_states.len() {
                         continue;
                     }
-                    let a_is_pass = match (lane_states[a_i], lane_states[b_i]) {
-                        (LaneGradeState::Pass, LaneGradeState::Fail) => true,
-                        (LaneGradeState::Fail, LaneGradeState::Pass) => false,
-                        _ => continue,
+                    let a_is_pass = if equation_trigger_cursor {
+                        match (
+                            lane_states[a_i],
+                            lane_has_eq[a_i],
+                            lane_states[b_i],
+                            lane_has_eq[b_i],
+                        ) {
+                            (LaneGradeState::Pass, true, LaneGradeState::Fail, _)
+                            | (LaneGradeState::Pass, true, LaneGradeState::Pass, false) => true,
+                            (LaneGradeState::Fail, _, LaneGradeState::Pass, true)
+                            | (LaneGradeState::Pass, false, LaneGradeState::Pass, true) => false,
+                            _ => continue,
+                        }
+                    } else {
+                        match (lane_states[a_i], lane_states[b_i]) {
+                            (LaneGradeState::Pass, LaneGradeState::Fail) => true,
+                            (LaneGradeState::Fail, LaneGradeState::Pass) => false,
+                            _ => continue,
+                        }
                     };
                     let k_div = pw.k_div.expect("checked is_some");
 
@@ -404,7 +445,7 @@ impl HarvestCapture<'_> {
                         post_divergence_neg_mean: post_neg,
                     });
                 }
-            } else {
+            } else if !skip_root_pos {
                 for a_i in 0..lanes {
                     for b_i in (a_i + 1)..lanes {
                         let a_is_pass = match (lane_states[a_i], lane_states[b_i]) {
@@ -507,6 +548,7 @@ impl HarvestCapture<'_> {
             pos_rows,
             neg_rows,
             prompt_end_rows,
+            stock_pass_off_rows,
             sibling_pairs,
             root_records,
             zero_pass_roots,

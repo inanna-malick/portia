@@ -57,6 +57,8 @@ struct HarvestCapture<'a> {
     world_source: WsmWorldSource,
     magnitude_band: WordShellMagnitudeProfile,
     exact_bf16_zero: bool,
+    protect_stock_pass_stems: bool,
+    equation_trigger_cursor: bool,
     local_bpe: Option<&'a HfPlainBpeEncoder>,
     sidecar_dir: &'a Path,
 }
@@ -65,6 +67,7 @@ struct HarvestRows {
     pos_rows: Vec<Vec<f64>>,
     neg_rows: Vec<Vec<f64>>,
     prompt_end_rows: Vec<Vec<f64>>,
+    stock_pass_off_rows: Vec<Vec<f64>>,
     sibling_pairs: Vec<SiblingPairObservation>,
     root_records: Vec<WsmHarvestRootRecord>,
     zero_pass_roots: Vec<WsmHarvestRootRecord>,
@@ -145,6 +148,43 @@ pub fn run_wsm_harvest_with_worker_and_source(
     out_spec_json: &Path,
     out_sidecar_safetensors: &Path,
 ) -> Result<WsmHarvestMetadata> {
+    run_wsm_harvest_with_worker_and_harvest_flags(
+        worker,
+        model,
+        model_family,
+        roots,
+        lanes,
+        inspect_layer,
+        seed,
+        world_source,
+        magnitude_band,
+        exact_bf16_zero,
+        num_background_prefixes,
+        false,
+        false,
+        out_spec_json,
+        out_sidecar_safetensors,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_wsm_harvest_with_worker_and_harvest_flags(
+    worker: &mut StdioQwenWorkerClient,
+    model: &str,
+    model_family: Option<&str>,
+    roots: usize,
+    lanes: usize,
+    inspect_layer: usize,
+    seed: u64,
+    world_source: WsmWorldSource,
+    magnitude_band: WordShellMagnitudeProfile,
+    exact_bf16_zero: bool,
+    num_background_prefixes: usize,
+    protect_stock_pass_stems: bool,
+    equation_trigger_cursor: bool,
+    out_spec_json: &Path,
+    out_sidecar_safetensors: &Path,
+) -> Result<WsmHarvestMetadata> {
     ensure!(roots >= 1, "--roots must be >= 1, got {roots}");
     ensure!(
         lanes >= 2,
@@ -209,6 +249,8 @@ pub fn run_wsm_harvest_with_worker_and_source(
         world_source,
         magnitude_band,
         exact_bf16_zero,
+        protect_stock_pass_stems,
+        equation_trigger_cursor,
         local_bpe: local_bpe.as_ref(),
         sidecar_dir: tmp_sc_dir.path(),
     };
@@ -223,6 +265,7 @@ pub fn run_wsm_harvest_with_worker_and_source(
         pos_rows,
         neg_rows,
         prompt_end_rows,
+        stock_pass_off_rows,
         sibling_pairs,
         root_records,
         zero_pass_roots,
@@ -251,6 +294,7 @@ pub fn run_wsm_harvest_with_worker_and_source(
         ("positive_activations", &pos_rows),
         ("negative_activations", &neg_rows),
         ("prompt_end_activations", &prompt_end_rows),
+        ("stock_pass_off_activations", &stock_pass_off_rows),
         ("background_activations", &bg_rows),
     ] {
         for (idx, row) in rows.iter().enumerate() {
@@ -288,6 +332,12 @@ pub fn run_wsm_harvest_with_worker_and_source(
         sidecar_map.insert(
             "prompt_end_activations".to_string(),
             prompt_end_rows.as_slice(),
+        );
+    }
+    if !stock_pass_off_rows.is_empty() {
+        sidecar_map.insert(
+            "stock_pass_off_activations".to_string(),
+            stock_pass_off_rows.as_slice(),
         );
     }
     if !bg_rows.is_empty() {
@@ -416,6 +466,7 @@ pub fn run_wsm_harvest_with_worker_and_source(
             }
         });
 
+    let protect_stems = protect_stock_pass_stems || equation_trigger_cursor;
     let slot_obligations = if exact_bf16_zero {
         vec![CategorySlotObligationSpec {
             obligation_id: "category_v2_slot_0".to_string(),
@@ -431,6 +482,7 @@ pub fn run_wsm_harvest_with_worker_and_source(
             suppress_unembed: None,
             write_scale: 0.25,
             require_exact_bf16_zero: Some(true),
+            protect_stock_pass_stems: protect_stems.then_some(true),
             explicit_native_slot_index: None,
             ..Default::default()
         }]
@@ -455,6 +507,7 @@ pub fn run_wsm_harvest_with_worker_and_source(
         target_readout_vector: readout,
         norm_weight: inline_norm_weight,
         write_scale: 0.25,
+        protect_stock_pass_stems: protect_stems,
         slot_obligations,
         rmsnorm_convention: Some(topo.rmsnorm_convention),
         ..Default::default()
@@ -515,6 +568,8 @@ pub(super) fn run_wsm_harvest_cmd(
     magnitude_band: WordShellMagnitudeProfile,
     exact_bf16_zero: bool,
     num_background_prefixes: usize,
+    protect_stock_pass_stems: bool,
+    equation_trigger_cursor: bool,
     out_spec_json: &Path,
     out_sidecar_safetensors: &Path,
 ) -> Result<()> {
@@ -535,7 +590,7 @@ pub(super) fn run_wsm_harvest_cmd(
         &launch_opts,
     )
     .with_context(|| format!("failed spawning Qwen worker for wsm harvest on {model:?}"))?;
-    let meta = run_wsm_harvest_with_worker_and_source(
+    let meta = run_wsm_harvest_with_worker_and_harvest_flags(
         &mut worker,
         model,
         model_family,
@@ -547,6 +602,8 @@ pub(super) fn run_wsm_harvest_cmd(
         magnitude_band,
         exact_bf16_zero,
         num_background_prefixes,
+        protect_stock_pass_stems,
+        equation_trigger_cursor,
         out_spec_json,
         out_sidecar_safetensors,
     )?;

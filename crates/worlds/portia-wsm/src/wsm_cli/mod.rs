@@ -142,6 +142,12 @@ pub enum WsmSubcommand {
         /// Number of natural-vocabulary background prefixes (`>= 16` when `--exact-bf16-zero`) to capture at `inspect_layer`.
         #[arg(long, default_value_t = MIN_LIVE_BF16_SILENCE_PREFIXES)]
         num_background_prefixes: usize,
+        /// Include unperturbed Stock (`lane 0`) reference and place `Stock-PASS` stems into `stock_pass_off_activations` (`X_off`).
+        #[arg(long, default_value_t = false)]
+        protect_stock_pass_stems: bool,
+        /// Unblend `<num> ... <num> -> '='` equation triggers from prose-only computations (`3 packs of 12 is 36` -> `X_off`).
+        #[arg(long, default_value_t = false)]
+        equation_trigger_cursor: bool,
     },
     /// Run preflight + untouched external WSM scorer inside a `0700` sealed custody directory (`aggregate-only` output).
     CustodyEval {
@@ -556,6 +562,8 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             magnitude_band,
             exact_bf16_zero,
             num_background_prefixes,
+            protect_stock_pass_stems,
+            equation_trigger_cursor,
         } => {
             let parsed_world_source = parse_wsm_world_source(&world_source)?;
             let parsed_magnitude_band = parse_wsm_magnitude_band(&magnitude_band)?;
@@ -570,6 +578,8 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 parsed_magnitude_band,
                 exact_bf16_zero,
                 num_background_prefixes,
+                protect_stock_pass_stems,
+                equation_trigger_cursor,
                 &out_spec_json,
                 &out_sidecar_safetensors,
             )
