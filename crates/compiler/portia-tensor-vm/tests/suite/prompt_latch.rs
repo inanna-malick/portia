@@ -563,3 +563,111 @@ fn ifeval_v2_forbid_words_ban_letter_pps_star_dividers_bold_bullets_and_eos_resc
         );
     }
 }
+
+#[test]
+fn ifeval_v4_letter_freq_kw_freq_think_cap_ranges_and_star_para_guards() {
+    for (tname, bundle) in cached_universal_ifeval_bundles() {
+        let stop_id = bundle.lexer.encode_text_greedy("<|im_end|>").unwrap()[0] as usize;
+        let star_id = bundle.lexer.encode_text_greedy("*").unwrap()[0] as usize;
+        let i_low_id = bundle.lexer.encode_text_greedy("i").unwrap()[0] as usize;
+        let i_up_id = bundle.lexer.encode_text_greedy("I").unwrap()[0] as usize;
+        let e_low_id = bundle.lexer.encode_text_greedy("e").unwrap()[0] as usize;
+        let n_low_id = bundle.lexer.encode_text_greedy("n").unwrap()[0] as usize;
+
+        // 1. Non-zero `letter_frequency` (`"Avoid using the letter i more than twice"` -> `max = 2`)
+        //    + case-folded `forbidden_words` (`"heute"` blocks `"Heute"`), unquoted colon list, & single-quoted list:
+        let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
+        let _ = step_text(
+            &mut vm,
+            "<|im_start|>user\nAvoid using the letter i more than twice. Do not use \"heute\". Do not include the following keywords: field, thanks. Do not include 'can' and 'ride' in your response. The words alpha and beta cannot appear.<|im_end|>\n<|im_start|>assistant\n",
+        );
+        assert_eq!(vm.dyn_let_idx[0], (b'i' - b'a') as i32, "{tname}");
+        assert_eq!(vm.dyn_let_max[0], 2, "{tname}");
+        assert_eq!(vm.forbid_cnt[0], 7, "{tname}: heute + field + thanks + can + ride + alpha + beta");
+        let s_2i = step_text(&mut vm, "Big ink ");
+        assert!(!s_2i.constraint_mask[0][i_low_id], "{tname}: 3rd 'i' must be masked");
+        assert!(!s_2i.constraint_mask[0][i_up_id], "{tname}: 3rd 'I' must be masked");
+        let s_heut = step_text(&mut vm, "Heut");
+        assert!(!s_heut.constraint_mask[0][e_low_id], "{tname}: 'e' completing 'Heute' must be masked");
+
+        // 2. `letter_frequency` `min`/`max` + `keywords:frequency` (`cat` 2..=3) + EOS keyword-replay rescue:
+        vm.reset();
+        let _ = step_text(
+            &mut vm,
+            "<|im_start|>user\nMake sure the letter n appears at least 2 times and less than 4 times, and the word 'cat' appears at least 2 times and at most 3 times.<|im_end|>\n<|im_start|>assistant\n",
+        );
+        assert_eq!(vm.dyn_let_idx[0], (b'n' - b'a') as i32, "{tname}");
+        assert_eq!(vm.dyn_let_min[0], 2, "{tname}");
+        assert_eq!(vm.dyn_let_max[0], 3, "{tname}");
+        assert_eq!(vm.dyn_kw_min[0], 2, "{tname}");
+        assert_eq!(vm.dyn_kw_max[0], 3, "{tname}");
+
+        let s_1cat = step_text(&mut vm, "One fine cat.");
+        assert!(!s_1cat.constraint_mask[0][stop_id], "{tname}: only 1 'cat' blocks stop");
+        let mut raw_logits = vec![vec![-5.0_f32; bundle.lexer.vocab_size]];
+        raw_logits[0][stop_id] = 25.0;
+        let mut rescued = vm.arm_eos_rescue_from_logits(&raw_logits, &[true]);
+        assert!(rescued.emit_active[0], "{tname}: EOS rescue must replay ' cat'");
+        let mut drained = Vec::new();
+        while rescued.emit_active[0] {
+            let et = rescued.emitted_tokens[0] as u32;
+            drained.push(et);
+            rescued = vm.step_batch(&[et]).unwrap();
+        }
+        assert_eq!(bundle.lexer.decode_tokens(&drained), " cat", "{tname}");
+        assert!(rescued.constraint_mask[0][stop_id], "{tname}: 2 'n's + 2 'cat's allows stop");
+        let s_3n = step_text(&mut vm, " sun");
+        assert!(!s_3n.constraint_mask[0][n_low_id], "{tname}: 4th 'n' must be masked (`< 4`)");
+
+        // 3. Byte-0 `***` empty-chunk guard, `"stanzas"`, `"300+ word"` / `"between N and M words"`, & `CapWordClause` rollback:
+        vm.reset();
+        let s_p0 = step_text(
+            &mut vm,
+            "<|im_start|>user\nWrite 2 stanzas separated by ***, between 6 and 15 words, and at least 2 words in all capital letters.<|im_end|>\n<|im_start|>assistant\n",
+        );
+        assert_eq!(vm.dyn_star_paragraphs[0], 2, "{tname}");
+        assert_eq!(vm.dyn_min_words[0], 6, "{tname}: CapWordClause must roll back only last UnitWord");
+        assert_eq!(vm.dyn_max_words[0], 15, "{tname}");
+        assert_eq!(vm.dyn_min_cap_words[0], 2, "{tname}");
+        let s_2stars = step_text(&mut vm, "**");
+        assert!(s_p0.constraint_mask[0][star_id], "{tname}: '**Bold**' opening stars stay allowed");
+        assert!(!s_2stars.constraint_mask[0][star_id], "{tname}: 3rd '*' at byte 0 (`***` empty chunk) must be masked");
+        let s_ok_stanza = step_text(&mut vm, "Bold** FIRST stanza\n***\nSECOND stanza ends.");
+        assert!(s_ok_stanza.constraint_mask[0][stop_id], "{tname}");
+    }
+
+    // 4. `300+ word` latch + `<think>` 512-token budget cap on Qwen3-style `<think>` / `</think>` special tokens:
+    let mut th_vocab = build_qwen_single_digit_vocab();
+    for piece in ["<think>", "</think>"] {
+        let tid = th_vocab.len() as u32;
+        th_vocab.push(portia_tensor_vm::VocabTokenEntry {
+            token_id: tid,
+            piece_bytes: piece.as_bytes().to_vec(),
+            is_special: true,
+            is_stop: false,
+        });
+    }
+    let th_bundle = compile_tensor_vm_bundle(
+        &th_vocab,
+        TensorVmConfig::ifeval_universal(NormWeightKind::Direct),
+    )
+    .expect("compile think bundle");
+    let mut th_vm = ReferenceTensorVm::new(th_bundle.clone(), 1);
+    let _ = step_text(
+        &mut th_vm,
+        "<|im_start|>user\nWrite a 300+ word essay.<|im_end|>\n<|im_start|>assistant\n<think>",
+    );
+    assert_eq!(th_vm.dyn_min_words[0], 300);
+    let sp_tid = th_bundle.lexer.encode_text_greedy(" ").unwrap()[0];
+    let mut last_th = th_vm.current_step_output();
+    for step_i in 0..512 {
+        assert!(!last_th.emit_active[0], "premature emit at step {step_i}");
+        last_th = th_vm.step_batch(&[sp_tid]).unwrap();
+    }
+    assert!(last_th.emit_active[0], "<think> budget 512 must force </think>");
+    let end_th_tid = last_th.emitted_tokens[0] as u32;
+    assert_eq!(th_bundle.lexer.decode_tokens(&[end_th_tid]), "</think>");
+    let after_th = th_vm.step_batch(&[end_th_tid]).unwrap();
+    assert!(!after_th.emit_active[0]);
+    assert_eq!(th_vm.in_assistant[0], 1, "draining </think> enters assistant");
+}

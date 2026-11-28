@@ -11,7 +11,7 @@ import torch
 
 from .alu import FRAC_LIMBS, MAX_EMIT, NUM_LIMBS, STACK_DEPTH, STACK_WIDTH, _P6_TUPLE, _borrow1000, _carry1000, _cmp_ge, _norm_zero
 from .core import _clear_gen_ssa, _reset_lanes_by_mode_ssa, build_compiled_cuda_step_fn, make_pre_fn, make_step_fn
-from .ifeval import MAX_FORBID_WORDS, arm_eos_rescue_ssa, eval_ifeval_cmask_ssa, flush_prompt_captures_ssa
+from .ifeval import MAX_FORBID_WORDS, _load_vm_tables, _set_v4, arm_eos_rescue_ssa, eval_ifeval_cmask_ssa, flush_prompt_captures_ssa
 
 MODES = {"arithmetic": 0, "boolean": 1, "dyck": 2, "sequence_sort": 3, "auto": 4}
 DIVS = {"exact_decimal": 0, "floor_integer": 1}
@@ -48,26 +48,18 @@ class TorchTensorVm:
         self.asst_imstart_st = int(self.manifest.get("turn_asst_after_imstart_state", 75))
         self.asst_locked_st = int(self.manifest.get("turn_asst_locked_state", 94))
         self.json_inv_st = int(self.manifest.get("json_invalid_state", 1))
-        self.tbl = {k: v.to(device=self.dev, dtype=torch.long) for k, v in load_file(str(bdir / "tables.safetensors"), device="cpu").items()}
+        self.tbl = _load_vm_tables(load_file(str(bdir / "tables.safetensors"), device="cpu"), self.dev, self.V)
         self.min_kw = torch.tensor(self.c_spec["min_keyword_counts_before_stop"], device=self.dev, dtype=torch.long)
         self.has_min_kw = int(self.min_kw.numel()) > 0
-        self.cands10 = torch.arange(10, device=self.dev, dtype=torch.long)
+        self.cands10, self.cands32 = torch.arange(10, device=self.dev, dtype=torch.long), torch.arange(32, device=self.dev, dtype=torch.long)
         self.static_fb = (1 if self.c_spec["ban_commas"] else 0) | (2 if self.c_spec["ban_forbidden_chars"] else 0)
-        self.min_w = int(self.c_spec["min_words_before_stop"] or 0)
-        self.min_s = int(self.c_spec["min_sentences_before_stop"] or 0)
-        self.req_cq = bool(self.c_spec["require_closed_quotes_on_stop"])
-        self.req_ps = bool(self.c_spec["require_postscript_before_stop"])
-        self._has_cmask_rules = bool(
-            self.enable_latches or self.has_static_mw or self.static_fb != 0
-            or self.req_cq or self.req_ps or self.min_w > 0 or self.min_s > 0 or self.has_min_kw
-        )
+        self.min_w, self.min_s = int(self.c_spec["min_words_before_stop"] or 0), int(self.c_spec["min_sentences_before_stop"] or 0)
+        self.req_cq, self.req_ps = bool(self.c_spec["require_closed_quotes_on_stop"]), bool(self.c_spec["require_postscript_before_stop"])
+        self._has_cmask_rules = bool(self.enable_latches or self.has_static_mw or self.static_fb != 0 or self.req_cq or self.req_ps or self.min_w > 0 or self.min_s > 0 or self.has_min_kw)
         self.init_lane_mode = 0 if self.mode == 4 else self.mode
         self.init_u = 0 if self.init_lane_mode in (1, 2) else 1
         self.p6 = torch.tensor(_P6_TUPLE, device=self.dev, dtype=torch.long)
-        self.cands32 = torch.arange(32, device=self.dev, dtype=torch.long)
-        self.idx8 = torch.arange(MAX_FORBID_WORDS, device=self.dev, dtype=torch.long)
-        self.idx16 = torch.arange(STACK_DEPTH, device=self.dev, dtype=torch.long)
-        self.idx128 = torch.arange(MAX_EMIT, device=self.dev, dtype=torch.long)
+        self.idx8, self.idx16, self.idx128 = torch.arange(MAX_FORBID_WORDS, device=self.dev, dtype=torch.long), torch.arange(STACK_DEPTH, device=self.dev, dtype=torch.long), torch.arange(MAX_EMIT, device=self.dev, dtype=torch.long)
         self._z_acc = torch.cat([torch.ones((self.B, 1), device=self.dev, dtype=torch.long), torch.zeros((self.B, NUM_LIMBS), device=self.dev, dtype=torch.long)], -1)
         self._z_regs = torch.zeros((self.B, 15), device=self.dev, dtype=torch.long)
         self._z_regs[:, 3], self._z_regs[:, 13] = 1, 1
@@ -139,6 +131,7 @@ class TorchTensorVm:
         self.p_cmp_kind, self.in_cap_freq_clause, self.in_highlight_clause = z(self.B), z(self.B), z(self.B)
         self.p_forbid_mode, self.p_cur_word_hash = z(self.B), z(self.B)
         self.p_ban_letter_mode, self.p_letter_hash, self.p_letter_mask_acc = z(self.B), z(self.B), z(self.B)
+        self.v4_regs, self.dyn_kw_toks = z(self.B, 22), z(self.B, 8)
 
     def _reset_lanes(self, m: torch.Tensor) -> None:
         self.stack_ram, self.acc, self.regs = _reset_lanes_by_mode_ssa(m, self.lane_mode, self.stack_ram, self.acc, self.regs, self._z_acc, self._z_regs)
@@ -146,11 +139,11 @@ class TorchTensorVm:
     def _enter_asst(self, m: torch.Tensor) -> None:
         if self.enable_latches:
             (
-                self.p_forbid_mode, self.p_cur_word_hash, self.forbid_hashes, self.forbid_cnt,
-                self.p_ban_letter_mode, self.p_letter_hash, self.p_letter_mask_acc, self.dyn_ban_letter_mask,
+                self.dyn_star_paragraphs, self.p_forbid_mode, self.p_cur_word_hash, self.forbid_hashes, self.forbid_cnt,
+                self.p_ban_letter_mode, self.p_letter_hash, self.p_letter_mask_acc, self.dyn_ban_letter_mask, self.v4_regs,
             ) = flush_prompt_captures_ssa(
-                m, self.p_forbid_mode, self.p_cur_word_hash, self.forbid_hashes, self.forbid_cnt,
-                self.p_ban_letter_mode, self.p_letter_hash, self.p_letter_mask_acc, self.dyn_ban_letter_mask, self.idx8,
+                m, self.latch_flags, self.dyn_star_paragraphs, self.p_forbid_mode, self.p_cur_word_hash, self.forbid_hashes, self.forbid_cnt,
+                self.p_ban_letter_mode, self.p_letter_hash, self.p_letter_mask_acc, self.dyn_ban_letter_mask, self.v4_regs, self.idx8,
             )
         (
             self.stack_ram, self.acc, self.regs, self.bool_kw, self.layout_state, self.kw_state,
@@ -161,6 +154,7 @@ class TorchTensorVm:
             self.struct_state, self.aux_state, self.json_state, self.cur_word_hash, self.counters, self.kw_counters,
             self.emit_queue, self.emit_len, self.emit_pos, self.draining, self.last_emit, self._z_acc, self._z_regs,
         )
+        self.v4_regs = _set_v4(self.v4_regs, {c: torch.where(m, 0, self.v4_regs[:, c]) for c in (0, 4, 8, 9)})
         if self.enable_latches:
             wq = (self.latch_flags & 8) != 0
             prow = self.tbl["ifeval_emit_prefixes"][torch.where(wq, 0, 1)]
@@ -174,7 +168,8 @@ class TorchTensorVm:
     @torch.no_grad()
     def current_step_output(self) -> TensorVmStepOut:
         in_a = self.in_assistant != 0
-        emit_act = in_a & (self.draining != 0)
+        in_th = (self.tbl["turn_state_flags"][self.turn_state] & 4) != 0
+        emit_act = (in_a | in_th) & (self.draining != 0)
         emit_tok = torch.where(emit_act, self.last_emit.clamp(0, self.V - 1), 0)
         post_dg = (self.lane_mode == 0) & in_a & (self.draining == 0) & ((self.regs[:, 2] == 6) | (self.bool_kw == 57))
         if not self._has_cmask_rules:
@@ -186,8 +181,8 @@ class TorchTensorVm:
                 self.dyn_min_sentences, self.dyn_max_sentences, self.dyn_min_paragraphs, self.dyn_max_paragraphs,
                 self.dyn_star_paragraphs, self.dyn_min_bullets, self.dyn_max_bullets, self.dyn_min_highlights,
                 self.dyn_min_placeholders, self.dyn_min_cap_words, self.dyn_max_cap_words, self.dyn_ban_letter_mask,
-                self.cur_word_hash, self.forbid_hashes, self.static_fb, self.min_w, self.has_static_mw, self.static_mw,
-                self.min_s, self.req_cq, self.req_ps, self.has_min_kw, self.min_kw, self.json_inv_st, self.tbl,
+                self.cur_word_hash, self.forbid_hashes, self.v4_regs, self.enable_latches, self.static_fb, self.min_w, self.has_static_mw,
+                self.static_mw, self.min_s, self.req_cq, self.req_ps, self.has_min_kw, self.min_kw, self.json_inv_st, self.tbl,
             )
         res_delta = None
         if self.norm_weight is not None and self.lm_head_weight is not None:
@@ -203,12 +198,14 @@ class TorchTensorVm:
     def arm_eos_rescue_from_logits(self, raw_logits: torch.Tensor, alive_mask: torch.Tensor | None = None) -> TensorVmStepOut:
         if self.enable_latches:
             am = self._all_true_b if alive_mask is None else alive_mask
-            self.emit_queue, self.emit_len, self.emit_pos, self.draining, self.last_emit = arm_eos_rescue_ssa(
+            self.emit_queue, self.emit_len, self.emit_pos, self.draining, self.last_emit, self.v4_regs = arm_eos_rescue_ssa(
                 raw_logits, am, self.in_assistant, self.draining, self.layout_state, self.struct_state, self.aux_state,
-                self.counters, self.kw_counters, self.latch_flags, self.dyn_min_words, self.dyn_min_sentences,
-                self.dyn_min_paragraphs, self.dyn_star_paragraphs, self.dyn_min_bullets, self.dyn_min_highlights,
-                self.dyn_min_placeholders, self.dyn_min_cap_words, self.emit_queue, self.emit_len, self.emit_pos,
-                self.last_emit, self.V, self.min_w, self.min_s, self.req_cq, self.req_ps, self.has_min_kw, self.min_kw, self.tbl,
+                self.counters, self.kw_counters, self.latch_flags, self.dyn_min_words, self.dyn_max_words,
+                self.dyn_min_sentences, self.dyn_max_sentences, self.dyn_min_paragraphs, self.dyn_star_paragraphs,
+                self.dyn_min_bullets, self.dyn_min_highlights, self.dyn_min_placeholders,
+                self.dyn_min_cap_words, self.dyn_ban_letter_mask, self.cur_word_hash, self.v4_regs, self.dyn_kw_toks,
+                self.emit_queue, self.emit_len, self.emit_pos, self.last_emit, self.V, self.static_fb, self.min_w,
+                self.has_static_mw, self.static_mw, self.min_s, self.req_cq, self.req_ps, self.has_min_kw, self.min_kw, self.tbl,
             )
         return self.current_step_output()
 
@@ -236,6 +233,7 @@ class TorchTensorVm:
                 self.forbid_hashes, self.forbid_cnt, self.p_layout_state, self.p_word_idx, self.p_num_word_idx,
                 self.p_cmp_kind, self.in_cap_freq_clause, self.in_highlight_clause,
                 self.p_forbid_mode, self.p_cur_word_hash, self.p_ban_letter_mode, self.p_letter_hash, self.p_letter_mask_acc,
+                self.v4_regs, self.dyn_kw_toks,
             ) = self._step_fn(
                 tids, act_m, self.lane_mode, self.stack_ram, self.regs, self.acc, self.bool_kw,
                 self.emit_queue, self.emit_len, self.emit_pos, self.draining, self.last_emit,
@@ -249,11 +247,11 @@ class TorchTensorVm:
                 self.forbid_hashes, self.forbid_cnt, self.p_layout_state, self.p_word_idx, self.p_num_word_idx,
                 self.p_cmp_kind, self.in_cap_freq_clause, self.in_highlight_clause,
                 self.p_forbid_mode, self.p_cur_word_hash, self.p_ban_letter_mode, self.p_letter_hash, self.p_letter_mask_acc,
-                self._z_acc, self._z_regs, self.idx8,
+                self.v4_regs, self.dyn_kw_toks, self._z_acc, self._z_regs, self.idx8,
                 t["lexer_table"], t["tok_constraint_bits"], t["tok_ifeval_cls"], t["turn_state_flags"], t["turn_events"], t["turn_next_state"],
                 t["layout_deltas"], t["layout_next_state"], t["struct_deltas"], t["struct_next_state"], t["aux_deltas"], t["aux_next_state"],
                 t["json_next_state"], t["kw_deltas"], t["kw_next_state"], t["alu_pow10"], t["prompt_int_act"],
-                t["prompt_latch_rule_hits"], t["prompt_latch_next_state"], t["ifeval_emit_prefixes"],
+                t["prompt_latch_rule_hits"], t["prompt_latch_next_state"], t["ifeval_emit_prefixes"], t["token_letter_counts"],
             )
             return
         (
@@ -270,15 +268,9 @@ class TorchTensorVm:
         )
 
     def step_batch(
-        self,
-        token_ids: torch.Tensor,
-        *,
-        lane_mask: torch.Tensor | None = None,
-        compute_output: bool = True,
+        self, token_ids: torch.Tensor, *, lane_mask: torch.Tensor | None = None, compute_output: bool = True,
     ) -> TensorVmStepOut | None:
         tids = token_ids.to(device=self.dev, dtype=torch.long).contiguous()
         act_m = self._all_true_b if lane_mask is None else lane_mask.to(device=self.dev, dtype=torch.bool).contiguous()
         self._run_step_core(tids, act_m)
-        if not compute_output:
-            return None
-        return self.current_step_output()
+        return self.current_step_output() if compute_output else None

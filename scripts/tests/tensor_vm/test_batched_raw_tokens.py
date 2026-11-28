@@ -101,6 +101,8 @@ def _project_ifeval_universal_to_v64(
     for k, ten in st_tensors.items():
         if k in ("lexer_table", "tok_constraint_bits", "tok_ifeval_cls"):
             new_st[k] = ten.index_select(0, keep_idx_t).to(dtype=torch.int32).contiguous()
+        elif k == "token_letter_counts":
+            new_st[k] = ten.index_select(1, keep_idx_t).to(dtype=torch.uint8).contiguous()
         elif k in emit_keys:
             remapped = torch.zeros_like(ten, dtype=torch.int32)
             for r in range(int(ten.shape[0])):
@@ -111,6 +113,8 @@ def _project_ifeval_universal_to_v64(
                     for c, ot in enumerate(old_row):
                         remapped[r, 1 + c] = old_to_new[ot]
             new_st[k] = remapped.contiguous()
+        elif ten.dtype == torch.int16:
+            new_st[k] = ten.to(dtype=torch.int16).contiguous()
         else:
             new_st[k] = ten.to(dtype=torch.int32).contiguous()
 
@@ -942,7 +946,7 @@ class TestBatchedRawTokens(unittest.TestCase):
         self.assertTrue((SCRIPTS_DIR / "qwen_worker" / "engine" / "__init__.py").is_file())
         self.assertEqual(len(list((SCRIPTS_DIR / "qwen_worker" / "siblings").glob("*.py"))), 5)
         self.assertTrue((SCRIPTS_DIR / "qwen_worker" / "siblings" / "deflated" / "__init__.py").is_file())
-        self.assertEqual(len(list((SCRIPTS_DIR / "worker_common" / "tensor_vm").glob("*.py"))), 5)
+        self.assertEqual(len(list((SCRIPTS_DIR / "worker_common" / "tensor_vm").glob("*.py"))), 7)
         self.assertEqual(len(list((SCRIPTS_DIR / "tests" / "tensor_vm").glob("*.py"))), 5)
 
 

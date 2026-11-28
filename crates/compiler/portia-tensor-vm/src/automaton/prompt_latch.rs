@@ -15,9 +15,19 @@ const PROMPT_WORD_NUMBERS: &[(&str, i32)] = &[
     ("eight", 8),
     ("nine", 9),
     ("ten", 10),
+    ("eleven", 11),
     ("twelve", 12),
+    ("thirteen", 13),
+    ("fourteen", 14),
     ("fifteen", 15),
+    ("sixteen", 16),
+    ("seventeen", 17),
+    ("eighteen", 18),
+    ("nineteen", 19),
     ("twenty", 20),
+    ("thirty", 30),
+    ("forty", 40),
+    ("fifty", 50),
 ];
 
 pub(super) struct PromptIntAutomaton {
@@ -110,7 +120,7 @@ impl PromptIntAutomaton {
 
 // ── 6. Minimized Prompt Rule-Latch Aho-Corasick Mealy Automaton ───────────────
 
-const NUM_PROMPT_SYMS: usize = 34;
+const NUM_PROMPT_SYMS: usize = 37;
 pub(super) const PSYM_SPACE: usize = 0;
 pub(super) const PSYM_NUM: usize = 27;
 
@@ -126,6 +136,9 @@ pub(super) const fn byte_to_prompt_sym(b: u8) -> usize {
         b'.' => 31,
         b',' => 32,
         b'\'' => 33,
+        b'"' => 34,
+        b'+' => 35,
+        b'-' => 36,
         _ => PSYM_SPACE,
     }
 }
@@ -190,7 +203,9 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
                 " in all capital letters and in english",
                 " answer in all capital",
                 " answer in all caps",
+                " answer in all-caps",
                 " reply in all caps",
+                " reply in all-caps",
                 " use all capital letters",
                 " all uppercase",
                 " in uppercase",
@@ -220,6 +235,7 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
             &[
                 " a postscript",
                 " a post script",
+                " a post-script",
                 " start with p.s",
                 " starting with p.s",
                 " starts with p.s",
@@ -243,7 +259,12 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
         ),
         (
             PromptRuleId::TitleDoubleAngle,
-            &[" double angular brackets", " double angle brackets", "<<"],
+            &[
+                " double angular brackets",
+                " double angle brackets",
+                " double-angle brackets",
+                "<<",
+            ],
         ),
         (
             PromptRuleId::TwoResponses,
@@ -257,20 +278,29 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
         ),
         (
             PromptRuleId::StarParagraphsMarker,
-            &["***", " three asterisk", " markdown divider"],
+            &[
+                "***",
+                " three asterisk",
+                " # asterisk",
+                " # aterisk",
+                " markdown divider",
+            ],
         ),
         (
             PromptRuleId::ExactNlParagraphsMarker,
-            &[" two new lines", " 2 new lines"],
+            &[" two new lines", " # new lines"],
         ),
         (
             PromptRuleId::CapWordClause,
             &[
                 " words with all cap",
                 " words in all cap",
+                " words or phrases in all cap",
                 " words be in all cap",
+                " be in all cap",
                 " words with cap",
                 " all caps words",
+                " all-caps words",
                 " capitalized words",
                 " stress words",
             ],
@@ -280,15 +310,43 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
             &[
                 " not say the word",
                 " not use the word",
+                " not use words",
                 " not include the word",
+                " not include words",
                 " not include the keyword",
+                " not include the following keyword",
                 " don't include the keyword",
+                " doesn't include the keyword",
+                " don't include the word",
+                " doesn't include the word",
+                " don't use the word",
+                " doesn't use the word",
                 " not include keyword",
+                " not contain the word",
+                " don't contain the word",
+                " doesn't contain the word",
                 " not mention the word",
+                " not mention the keyword",
+                " do not mention",
                 " without using the word",
+                " without using the keyword",
                 " without saying the word",
+                " without mentioning the word",
+                " avoid using the word",
+                " avoid using the keyword",
+                " avoid using the following keyword",
+                " avoid the following keyword",
                 " avoid the word",
                 " avoid the keyword",
+                " exclude the word",
+                " exclude the keyword",
+                " not to include negative words such as",
+                " do not include \"",
+                " do not include '",
+                " do not use \"",
+                " do not use '",
+                " do not say \"",
+                " do not say '",
             ],
         ),
         (
@@ -297,9 +355,14 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
                 " not include the letter",
                 " not contain the letter",
                 " don't contain the letter",
+                " doesn't contain the letter",
                 " without using the letter",
                 " not use the letter",
+                " don't use the letter",
+                " doesn't use the letter",
                 " without the letter",
+                " avoid using the letter",
+                " avoid the letter",
             ],
         ),
         (
@@ -318,28 +381,80 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
         (PromptRuleId::CmpExact, &[" exactly"]),
         (PromptRuleId::UnitWord, &[" word"]),
         (PromptRuleId::UnitSentence, &[" sentence"]),
-        (PromptRuleId::UnitParagraph, &[" paragraph"]),
+        (PromptRuleId::UnitParagraph, &[" paragraph", " stanza"]),
         (
             PromptRuleId::UnitSection,
-            &[" section", " part", " stanza", " q and a"],
+            &[" section", " part", " q and a"],
         ),
         (PromptRuleId::UnitBullet, &[" bullet"]),
         (PromptRuleId::UnitHighlight, &[" highlighted"]),
         (PromptRuleId::UnitPlaceholder, &[" placeholder"]),
         (PromptRuleId::UnitTime, &[" time"]),
-        (PromptRuleId::PostGeWord, &[" or more word"]),
+        (
+            PromptRuleId::PostGeWord,
+            &[" or more word", "#+ word", "#-word"],
+        ),
         (
             PromptRuleId::PostLeWord,
-            &[" words or less", " words or fewer"],
+            &[
+                " words or less",
+                " words or fewer",
+                " or less word",
+                " or fewer word",
+            ],
         ),
         (
             PromptRuleId::PostLeSentence,
-            &[" sentences or less", " sentences or fewer"],
+            &[
+                " sentences or less",
+                " sentences or fewer",
+                " or less sentence",
+                " or fewer sentence",
+            ],
         ),
         (
             PromptRuleId::HighlightVerb,
             &[" highlight ", " italicize "],
         ),
+        (PromptRuleId::PosLetterCue, &[" the letter"]),
+        (
+            PromptRuleId::SubjWordCue,
+            &[" the word", " the keyword", " the name"],
+        ),
+        (
+            PromptRuleId::SubjNegPred,
+            &[
+                " should not appear",
+                " must not appear",
+                " cannot appear",
+                " cannot be in",
+                " doesn't appear",
+                " does not appear",
+                " not appear in",
+            ],
+        ),
+        (PromptRuleId::QuantAtLeastOnce, &[" at least once"]),
+        (PromptRuleId::QuantAtLeastTwice, &[" at least twice"]),
+        (
+            PromptRuleId::QuantAtMostOnce,
+            &[" at most once", " once or less", " less than twice"],
+        ),
+        (PromptRuleId::QuantOnlyOnce, &[" only once"]),
+        (
+            PromptRuleId::QuantAtMostTwice,
+            &[" at most twice", " twice or less"],
+        ),
+        (PromptRuleId::QuantMoreThanOnce, &[" more than once"]),
+        (PromptRuleId::QuantMoreThanTwice, &[" more than twice"]),
+        (PromptRuleId::RangeConn, &[" to ", " and ", " or "]),
+        (PromptRuleId::WordCountClause, &[" number of words"]),
+        (PromptRuleId::SentCountClause, &[" number of sentences"]),
+        (
+            PromptRuleId::PerItemClause,
+            &[" each line", " every line", " per line"],
+        ),
+        (PromptRuleId::PostOrMore, &[" or more"]),
+        (PromptRuleId::SeparateVerb, &[" separate "]),
     ];
 
     let mut out = Vec::new();
@@ -354,13 +469,13 @@ fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
 type PromptSymMealy = (
     usize,
     Vec<[usize; NUM_PROMPT_SYMS]>,
-    Vec<[i32; NUM_PROMPT_SYMS]>,
+    Vec<[u64; NUM_PROMPT_SYMS]>,
 );
 
-pub(crate) const BBH_RULE_BOOLEAN_BIT: i32 = 1 << 0;
-pub(crate) const BBH_RULE_DYCK_BIT: i32 = 1 << 1;
+pub(crate) const BBH_RULE_BOOLEAN_BIT: u64 = 1 << 0;
+pub(crate) const BBH_RULE_DYCK_BIT: u64 = 1 << 1;
 
-fn canonical_bbh_auto_patterns() -> Vec<(i32, String)> {
+fn canonical_bbh_auto_patterns() -> Vec<(u64, String)> {
     vec![
         (BBH_RULE_BOOLEAN_BIT, " boolean expression".to_string()),
         (BBH_RULE_BOOLEAN_BIT, " boolean formula".to_string()),
@@ -377,11 +492,11 @@ pub(super) fn build_minimized_prompt_latch_mealy(
         return (
             1,
             vec![[0usize; NUM_PROMPT_SYMS]],
-            vec![[0i32; NUM_PROMPT_SYMS]],
+            vec![[0u64; NUM_PROMPT_SYMS]],
         );
     }
 
-    let patterns: Vec<(i32, String)> = if enable_ifeval {
+    let patterns: Vec<(u64, String)> = if enable_ifeval {
         canonical_prompt_rule_patterns()
             .into_iter()
             .map(|(r, s)| (r.bit(), s))
@@ -390,7 +505,7 @@ pub(super) fn build_minimized_prompt_latch_mealy(
         canonical_bbh_auto_patterns()
     };
     let mut goto: Vec<[Option<usize>; NUM_PROMPT_SYMS]> = vec![[None; NUM_PROMPT_SYMS]];
-    let mut node_mask: Vec<i32> = vec![0];
+    let mut node_mask: Vec<u64> = vec![0];
     let mut incoming_sym: Vec<usize> = vec![usize::MAX];
 
     // Ensure `goto[0][PSYM_SPACE]` exists as the initial word-boundary state!
@@ -453,7 +568,7 @@ pub(super) fn build_minimized_prompt_latch_mealy(
         }
     }
 
-    let mut hits_tbl = vec![[0i32; NUM_PROMPT_SYMS]; raw_n];
+    let mut hits_tbl = vec![[0u64; NUM_PROMPT_SYMS]; raw_n];
     for s in 0..raw_n {
         for sym in 0..NUM_PROMPT_SYMS {
             let dst = next_tbl[s][sym];
@@ -490,7 +605,7 @@ pub(super) fn build_minimized_prompt_latch_mealy(
 
     let r_n = reach_states.len();
     let mut r_next = vec![[0usize; NUM_PROMPT_SYMS]; r_n];
-    let mut r_hits = vec![[0i32; NUM_PROMPT_SYMS]; r_n];
+    let mut r_hits = vec![[0u64; NUM_PROMPT_SYMS]; r_n];
     for (ri, &orig) in reach_states.iter().enumerate() {
         for sym in 0..NUM_PROMPT_SYMS {
             r_next[ri][sym] = old_to_reach[&next_tbl[orig][sym]];
@@ -500,7 +615,7 @@ pub(super) fn build_minimized_prompt_latch_mealy(
 
     // 2. Moore Mealy partition refinement (`0` remains `init_state` because `ri = 0` is visited first).
     let mut block_of = vec![0usize; r_n];
-    let mut init_sig_map: HashMap<[i32; NUM_PROMPT_SYMS], usize> = HashMap::new();
+    let mut init_sig_map: HashMap<[u64; NUM_PROMPT_SYMS], usize> = HashMap::new();
     for ri in 0..r_n {
         let next_b = init_sig_map.len();
         block_of[ri] = *init_sig_map.entry(r_hits[ri]).or_insert(next_b);
@@ -527,7 +642,7 @@ pub(super) fn build_minimized_prompt_latch_mealy(
     }
 
     let mut min_next = vec![[0usize; NUM_PROMPT_SYMS]; num_blocks];
-    let mut min_hits = vec![[0i32; NUM_PROMPT_SYMS]; num_blocks];
+    let mut min_hits = vec![[0u64; NUM_PROMPT_SYMS]; num_blocks];
     let mut rep_seen = vec![false; num_blocks];
     for ri in 0..r_n {
         let b = block_of[ri];

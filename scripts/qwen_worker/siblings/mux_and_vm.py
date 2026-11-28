@@ -398,9 +398,9 @@ def _prepare_tensor_vm_for_decode(
         for p_tid in prompt_history_ids:
             _step_tensor_vm_token(vm, int(p_tid), compute_output=False)
         if hasattr(vm, "in_assistant") and hasattr(vm, "begin_assistant_turn"):
-            not_in_asst = ~(vm.in_assistant != 0)
-            if bool(not_in_asst.any()):
-                b_out = vm.begin_assistant_turn(not_in_asst)
+            still_in_prompt = (vm.tbl["turn_state_flags"][vm.turn_state] & 2) != 0
+            if bool(still_in_prompt.any()):
+                b_out = vm.begin_assistant_turn(still_in_prompt)
                 return b_out.emit_active, b_out.constraint_mask, b_out.emit_logit_delta
     return _eval_tensor_vm_state_mask(vm)
 

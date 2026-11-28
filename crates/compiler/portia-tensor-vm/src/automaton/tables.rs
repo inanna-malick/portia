@@ -335,17 +335,18 @@ pub fn compile_mealy_automaton(
 
     let (num_prompt_latch_states, pl_sym_next, pl_sym_hits) =
         build_minimized_prompt_latch_mealy(enable_ifeval_prompt_latches, enable_bbh_auto_latches);
-    type LatchProfile = Vec<(i32, i32)>;
+    type LatchProfile = Vec<(i32, u64)>;
     let mut pl_prof_to_cls: HashMap<LatchProfile, i32> = HashMap::new();
     let mut pl_profiles: Vec<LatchProfile> = Vec::new();
     let mut inline_pl_cache: HashMap<([u8; 16], usize), i32> = HashMap::new();
     let pl_noop: LatchProfile = (0..num_prompt_latch_states)
-        .map(|s| (s as i32, 0))
+        .map(|s| (s as i32, 0u64))
         .collect();
     pl_prof_to_cls.insert(pl_noop.clone(), 0);
     pl_profiles.push(pl_noop);
 
     let mut tok_ifeval_cls = vec![0i32; vocab_size * NUM_IFEVAL_TOK_COLS];
+    let mut token_letter_counts = vec![0u8; 26 * vocab_size];
 
     for tid in 0..vocab_size {
         let piece = piece_bytes_by_id[tid].as_slice();
@@ -405,6 +406,14 @@ pub fn compile_mealy_automaton(
 
         if is_stop_by_id[tid] || is_special_by_id[tid] || piece.is_empty() {
             continue;
+        }
+
+        for &b in piece {
+            if b.is_ascii_alphabetic() {
+                let ch = (b.to_ascii_lowercase() - b'a') as usize;
+                let cell = &mut token_letter_counts[ch * vocab_size + tid];
+                *cell = cell.saturating_add(1);
+            }
         }
 
         // Structural class:
@@ -567,7 +576,7 @@ pub fn compile_mealy_automaton(
                 if let Some((ref sym_buf, sym_len)) = pl_key {
                     for s0 in 0..num_prompt_latch_states {
                         let mut cur = s0;
-                        let mut mask = 0i32;
+                        let mut mask = 0u64;
                         for &sym in &sym_buf[..sym_len] {
                             let si = sym as usize;
                             mask |= pl_sym_hits[cur][si];
@@ -578,7 +587,7 @@ pub fn compile_mealy_automaton(
                 } else {
                     for s0 in 0..num_prompt_latch_states {
                         let mut cur = s0;
-                        let mut mask = 0i32;
+                        let mut mask = 0u64;
                         let mut prev = usize::MAX;
                         for &b in piece {
                             let si = byte_to_prompt_sym(b);
@@ -659,19 +668,26 @@ pub fn compile_mealy_automaton(
     let num_prompt_latch_classes = pl_profiles.len();
     let mut prompt_latch_next_state =
         vec![0i32; num_prompt_latch_states * num_prompt_latch_classes];
-    let mut prompt_latch_rule_hits = vec![0i32; num_prompt_latch_states * num_prompt_latch_classes];
+    let mut prompt_latch_rule_hits =
+        vec![0i32; num_prompt_latch_states * num_prompt_latch_classes * 2];
     for (cls, prof) in pl_profiles.iter().enumerate() {
         for (s, &(nxt, m)) in prof.iter().enumerate() {
             let idx = s * num_prompt_latch_classes + cls;
             prompt_latch_next_state[idx] = nxt;
-            prompt_latch_rule_hits[idx] = m;
+            prompt_latch_rule_hits[idx * 2] = (m & 0x7FFF_FFFF) as i32;
+            prompt_latch_rule_hits[idx * 2 + 1] = ((m >> 31) & 0x7FFF_FFFF) as i32;
         }
     }
 
-    // 6. Forced step-0 prefix tokenizations (`"` and `{`):
+    // 6. Forced step-0 / `<think>`-cap / EOS-rescue prefix tokenizations:
     let mut by_bytes: HashMap<&[u8], u32> = HashMap::new();
     let mut max_tok_len = 1usize;
+    let mut special_end_think_tid: Option<u32> = None;
     for (id, piece) in piece_bytes_by_id.iter().enumerate() {
+        if !is_stop_by_id[id] && piece.as_slice() == b"</think>" {
+            special_end_think_tid =
+                Some(special_end_think_tid.map_or(id as u32, |cur| cur.min(id as u32)));
+        }
         if is_special_by_id[id] || is_stop_by_id[id] || piece.is_empty() || piece.len() > 8 {
             continue;
         }
@@ -681,7 +697,7 @@ pub fn compile_mealy_automaton(
             .and_modify(|cur| *cur = (*cur).min(id as u32))
             .or_insert(id as u32);
     }
-    let emit_row_candidates: [&[&[u8]]; NUM_IFEVAL_EMIT_ROWS] = [
+    let emit_row_candidates_base: [&[&[u8]]; 12] = [
         &[b"\""],
         &[b"{"],
         &[b"\n\nP.S. ", b"\n\nP.S.", b"\nP.S. ", b"\nP.S.", b"\nPS:"],
@@ -696,13 +712,27 @@ pub fn compile_mealy_automaton(
         &[b"\n<<", b"<<"],
     ];
     let mut ifeval_emit_prefixes = Vec::with_capacity(NUM_IFEVAL_EMIT_ROWS * EMIT_ROW_WIDTH);
-    for cands in emit_row_candidates {
+    for cands in emit_row_candidates_base {
         ifeval_emit_prefixes.extend_from_slice(&encode_best_prefix_row(
             &by_bytes,
             max_tok_len,
             cands,
         ));
     }
+    let end_think_row = if let Some(tid) = special_end_think_tid {
+        let mut r = [0i32; EMIT_ROW_WIDTH];
+        r[0] = 1;
+        r[1] = tid as i32;
+        r
+    } else {
+        encode_best_prefix_row(&by_bytes, max_tok_len, &[b"</think>"])
+    };
+    ifeval_emit_prefixes.extend_from_slice(&end_think_row);
+    ifeval_emit_prefixes.extend_from_slice(&encode_best_prefix_row(
+        &by_bytes,
+        max_tok_len,
+        &[b" "],
+    ));
 
     let KeywordTables {
         num_kw_states,
@@ -762,6 +792,7 @@ pub fn compile_mealy_automaton(
         prompt_latch_next_state,
         prompt_latch_rule_hits,
         ifeval_emit_prefixes,
+        token_letter_counts,
         tok_constraint_bits,
         tok_layout_class,
         tok_kw_class,

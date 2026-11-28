@@ -80,6 +80,8 @@ _VM_STATE_ATTRS: tuple[str, ...] = (
     "p_ban_letter_mode",
     "p_letter_hash",
     "p_letter_mask_acc",
+    "v4_regs",
+    "dyn_kw_toks",
 )
 
 
@@ -185,9 +187,9 @@ def _prepare_tensor_vm_for_decode_batch(
                 _step_tensor_vm_batch_masked(
                     vm, prompt_dev[col], valid_dev[col], compute_output=False
                 )
-        not_in_asst = ~(vm.in_assistant != 0)
-        if bool(not_in_asst.any()):
-            b_out = vm.begin_assistant_turn(not_in_asst)
+        still_in_prompt = (vm.tbl["turn_state_flags"][vm.turn_state] & 2) != 0
+        if bool(still_in_prompt.any()):
+            b_out = vm.begin_assistant_turn(still_in_prompt)
             return (
                 b_out.emit_active.to(device=vm.dev, dtype=torch.bool),
                 b_out.constraint_mask.to(device=vm.dev, dtype=torch.bool),

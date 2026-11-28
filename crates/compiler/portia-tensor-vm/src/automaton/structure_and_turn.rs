@@ -1,7 +1,8 @@
 use super::{
     NUM_AUX_COUNTERS, NUM_STRUCT_COUNTERS, STRUCT_FLAG_HAS_TEXT_SINCE_STAR,
-    STRUCT_FLAG_STAR_RUN_GE3, TURN_EVT_ENTER_ASST, TURN_EVT_ENTER_THINK, TURN_EVT_KEEP_START,
-    TURN_EVT_NONE, TURN_FLAG_IN_ASSISTANT, TURN_FLAG_IN_PROMPT,
+    STRUCT_FLAG_STAR_RUN_EQ1, STRUCT_FLAG_STAR_RUN_EQ2, STRUCT_FLAG_STAR_RUN_GE3,
+    TURN_EVT_ENTER_ASST, TURN_EVT_ENTER_THINK, TURN_EVT_KEEP_START, TURN_EVT_NONE,
+    TURN_FLAG_IN_ASSISTANT, TURN_FLAG_IN_PROMPT, TURN_FLAG_IN_THINK,
 };
 
 pub(super) const TURN_ASST_AFTER_IMSTART: u8 = 75;
@@ -45,6 +46,10 @@ impl StructByteState {
         }
         if self.star_run >= 3 {
             f |= STRUCT_FLAG_STAR_RUN_GE3;
+        } else if self.star_run == 1 {
+            f |= STRUCT_FLAG_STAR_RUN_EQ1;
+        } else if self.star_run == 2 {
+            f |= STRUCT_FLAG_STAR_RUN_EQ2;
         }
         f
     }
@@ -57,8 +62,8 @@ pub(super) fn step_struct_byte(
     let mut next = st;
     let mut d = [0i32; NUM_STRUCT_COUNTERS];
 
-    // If previous run was exact `***` (`star_run == 3`) and a non-`*` byte arrives, commit `StarDividers` (`d[3]`):
-    if st.star_run == 3 && b != b'*' && st.has_text_since_star {
+    // If previous run was `3..=5` stars (`***`, `****`, `*****`) and a non-`*` byte arrives, commit `StarDividers` (`d[3]`):
+    if (3..=5).contains(&st.star_run) && b != b'*' && st.has_text_since_star {
         d[3] += 1;
         next.has_text_since_star = false;
     }
@@ -670,7 +675,7 @@ pub(super) const fn turn_state_flag_bits(st: u8) -> i32 {
     if st <= 74 {
         TURN_FLAG_IN_PROMPT
     } else if st >= TURN_IN_THINK && st <= 90 {
-        0
+        TURN_FLAG_IN_THINK
     } else {
         TURN_FLAG_IN_ASSISTANT
     }

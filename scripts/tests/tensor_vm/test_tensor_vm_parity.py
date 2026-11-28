@@ -174,6 +174,8 @@ def _build_compact_v64_bundle(
     for k, ten in st_tensors.items():
         if k in ("lexer_table", "tok_constraint_bits", "tok_ifeval_cls"):
             new_st[k] = ten.index_select(0, keep_idx_t).to(dtype=torch.int32).contiguous()
+        elif k == "token_letter_counts":
+            new_st[k] = ten.index_select(1, keep_idx_t).to(dtype=torch.uint8).contiguous()
         elif k in emit_keys:
             remapped = ten.clone().to(dtype=torch.int32)
             for r in range(int(remapped.shape[0])):
@@ -192,6 +194,8 @@ def _build_compact_v64_bundle(
                     for c, ot in enumerate(old_row):
                         remapped[r, 1 + c] = old_to_new[ot]
             new_st[k] = remapped.contiguous()
+        elif ten.dtype == torch.int16:
+            new_st[k] = ten.to(dtype=torch.int16).contiguous()
         else:
             new_st[k] = ten.to(dtype=torch.int32).contiguous()
 

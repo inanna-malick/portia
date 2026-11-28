@@ -92,6 +92,9 @@ def _pad_bundle_to_vocab(src_dir: Path, dst_dir: Path, target_v: int) -> None:
         if k in ("lexer_table", "tok_constraint_bits", "tok_ifeval_cls") and target_v > old_v:
             pad_shape = (target_v - old_v,) + tuple(t.shape[1:])
             new_st[k] = torch.cat([t, torch.zeros(pad_shape, dtype=t.dtype)], dim=0).contiguous()
+        elif k == "token_letter_counts" and target_v > old_v:
+            pad_shape = (t.shape[0], target_v - old_v)
+            new_st[k] = torch.cat([t, torch.zeros(pad_shape, dtype=t.dtype)], dim=1).contiguous()
         else:
             new_st[k] = t.contiguous()
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -167,7 +170,15 @@ class TestTensorVmFastPathParityAndThroughput(unittest.TestCase):
         py_files = sorted(TENSOR_VM_DIR.glob("*.py"))
         self.assertEqual(
             [f.name for f in py_files],
-            ["__init__.py", "alu.py", "core.py", "ifeval.py", "symbolic.py"],
+            [
+                "__init__.py",
+                "alu.py",
+                "core.py",
+                "ifeval.py",
+                "ifeval_prompt.py",
+                "ifeval_rules.py",
+                "symbolic.py",
+            ],
         )
         for py_path in py_files:
             src = py_path.read_text(encoding="utf-8")

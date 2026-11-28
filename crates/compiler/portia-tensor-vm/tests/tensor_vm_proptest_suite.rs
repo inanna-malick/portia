@@ -580,12 +580,12 @@ fn export_ifeval_latch_parity_fixtures_when_env_set() {
         "User: Entire output should be in JSON format and in all capital letters.\nAssistant: {\"STATUS\": \"OK } FINE\"}<|im_end|>",
         // Lane 4: `title_double_angle` + `two_responses` (`******`):
         "<|im_start|>user\nAdd a title wrapped in double angular brackets <<title>> and give two different responses separated by 6 asterisk symbols.<|im_end|>\n<|im_start|>assistant\n<<OCEAN>>\nFirst reply.\n******\nSecond reply.<|im_end|>",
-        // Lane 5: Numeric multi-digit & number-word rules (`at least 10 words`, `less than 25 words`, `two sentences`, `exactly two bullet`, `at least 2 highlighted`):
-        "<|im_start|>user\nWrite at least 10 words, less than 25 words, at least two sentences, exactly two bullet points, and highlight at least 2 sections.<|im_end|>\n<|im_start|>assistant\nIntro *alpha* sentence.\n- first *beta* item\n- second item ends here.<|im_end|>",
-        // Lane 6: Fenced JSON block (` ```json\n...\n``` `) + `3 paragraphs` rule on another lane:
+        // Lane 5: Numeric + v4 `letter_frequency` (`max=2`), unquoted colon `forbidden_words`, & `keywords:frequency` (`cat >= 2`):
+        "<|im_start|>user\nWrite at least 10 words, less than 25 words, at least two sentences, exactly two bullet points, highlight at least 2 sections, avoid using the letter z more than twice, do not include the following keywords: field, thanks, and mention the word 'cat' at least 2 times.<|im_end|>\n<|im_start|>assistant\nOne *cat* purrs.\n- first *zy* cat\n- second zed ends here.<|im_end|>",
+        // Lane 6: Fenced JSON block (` ```json\n...\n``` `):
         "<|im_start|>user\nWrap the entire output in JSON.<|im_end|>\n<|im_start|>assistant\n```json\n{\"k\": [1, 2]}\n```<|im_end|>",
-        // Lane 7: `3 paragraphs` via `***` and `\n\n`:
-        "<|im_start|>user\nYour response must contain three paragraphs and avoid commas.<|im_end|>\n<|im_start|>assistant\nPara one.\n\nPara two.\n***\nPara three.<|im_end|>",
+        // Lane 7: v4 `stanzas` + `***` empty-chunk guard + `between N and M words` + `words in all capital letters` rollback:
+        "<|im_start|>user\nYour response must contain three stanzas separated by ***, between 6 and 20 words, at least 2 words in all capital letters, and avoid commas.<|im_end|>\n<|im_start|>assistant\nFIRST stanza.\n***\nSECOND stanza.\n***\nThird stanza.<|im_end|>",
     ];
 
     let mut all_cases = Vec::new();

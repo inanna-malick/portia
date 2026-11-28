@@ -264,6 +264,24 @@ class TestIfevalPromptLatchParity(unittest.TestCase):
                 self.assertEqual(r_out.emit_active.cpu().tolist(), [False, True])
                 self.assertTrue(bool(r_out.constraint_mask[0].cpu().all()))
 
+                # Also verify v4 `EOS_RESCUE_DYN_KW_ROW` (Lane 0) & `eos_nudged` letter steering (Lane 1):
+                vm_v4 = TorchTensorVm(qwen_if_dir, batch_size=2, device=dev)
+                vm_v4.begin_assistant_turn()
+                sp_tid = int(vm_v4.tbl["ifeval_emit_prefixes"][13, 1].cpu())
+                vm_v4.v4_regs[0, 5] = 453  # "or"
+                vm_v4.v4_regs[0, 6] = 2
+                vm_v4.dyn_kw_toks[0, :5] = torch.tensor([1, sp_tid, 0, 0, 0], dtype=torch.long, device=dev)
+                vm_v4.v4_regs[1, 1] = 4
+                vm_v4.v4_regs[1, 2] = 3
+                with (
+                    patch.object(torch.Tensor, "item", side_effect=AssertionError("Forbidden .item()")),
+                    patch.object(torch.Tensor, "tolist", side_effect=AssertionError("Forbidden .tolist()")),
+                    patch.object(torch.Tensor, "numpy", side_effect=AssertionError("Forbidden .numpy()")),
+                ):
+                    r_v4 = vm_v4.arm_eos_rescue_from_logits(logits, alive)
+                self.assertEqual(r_v4.emit_active.cpu().tolist(), [True, False])
+                self.assertEqual(int(vm_v4.v4_regs[1, 9].cpu()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,7 @@ use crate::{
 };
 use safetensors::tensor::{Dtype, SafeTensors, TensorView};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 pub const TENSOR_VM_SCHEMA_VERSION: &str = "portia-tensor-vm-v1";
@@ -40,6 +40,54 @@ fn i32_slice_as_le_bytes(data: &[i32]) -> Vec<u8> {
         dst.copy_from_slice(&v.to_le_bytes());
     }
     bytes
+}
+
+fn i32_slice_as_i16_le_bytes(data: &[i32], name: &str) -> Result<Vec<u8>, TensorVmError> {
+    let mut bytes = vec![0u8; data.len() * 2];
+    for (dst, &v) in bytes.chunks_exact_mut(2).zip(data) {
+        let sv = i16::try_from(v).map_err(|_| TensorVmError::BundleIntegrity {
+            tensor: name.to_string(),
+            detail: format!("entry {v} exceeds i16 range"),
+        })?;
+        dst.copy_from_slice(&sv.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+fn read_i16_or_i32_tensor(
+    st: &SafeTensors<'_>,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<Vec<i32>, TensorVmError> {
+    let view = st
+        .tensor(name)
+        .map_err(|e| TensorVmError::Safetensors {
+            context: format!("missing tensor {name:?}"),
+            detail: e.to_string(),
+        })?;
+    if view.shape() != expected_shape {
+        return Err(TensorVmError::BundleIntegrity {
+            tensor: name.to_string(),
+            detail: format!("expected shape {expected_shape:?}, found {:?}", view.shape()),
+        });
+    }
+    let raw = view.data();
+    if view.dtype() == Dtype::I16 {
+        Ok(raw
+            .chunks_exact(2)
+            .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])))
+            .collect())
+    } else if view.dtype() == Dtype::I32 {
+        Ok(raw
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    } else {
+        Err(TensorVmError::BundleIntegrity {
+            tensor: name.to_string(),
+            detail: format!("expected Dtype::I16 or Dtype::I32, found {:?}", view.dtype()),
+        })
+    }
 }
 
 fn read_i32_tensor(
@@ -71,6 +119,32 @@ fn read_i32_tensor(
         out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     Ok(out)
+}
+
+fn read_u8_tensor(
+    st: &SafeTensors<'_>,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<Vec<u8>, TensorVmError> {
+    let view = st
+        .tensor(name)
+        .map_err(|e| TensorVmError::Safetensors {
+            context: format!("missing tensor {name:?}"),
+            detail: e.to_string(),
+        })?;
+    if view.dtype() != Dtype::U8 {
+        return Err(TensorVmError::BundleIntegrity {
+            tensor: name.to_string(),
+            detail: format!("expected Dtype::U8, found {:?}", view.dtype()),
+        });
+    }
+    if view.shape() != expected_shape {
+        return Err(TensorVmError::BundleIntegrity {
+            tensor: name.to_string(),
+            detail: format!("expected shape {expected_shape:?}, found {:?}", view.shape()),
+        });
+    }
+    Ok(view.data().to_vec())
 }
 
 fn serialize_bundle_safetensors(
@@ -248,22 +322,6 @@ fn serialize_bundle_safetensors(
             i32_slice_as_le_bytes(&mealy.prompt_int_act),
         ),
         (
-            "prompt_latch_next_state",
-            vec![
-                mealy.num_prompt_latch_states,
-                mealy.num_prompt_latch_classes,
-            ],
-            i32_slice_as_le_bytes(&mealy.prompt_latch_next_state),
-        ),
-        (
-            "prompt_latch_rule_hits",
-            vec![
-                mealy.num_prompt_latch_states,
-                mealy.num_prompt_latch_classes,
-            ],
-            i32_slice_as_le_bytes(&mealy.prompt_latch_rule_hits),
-        ),
-        (
             "ifeval_emit_prefixes",
             vec![NUM_IFEVAL_EMIT_ROWS, EMIT_ROW_WIDTH],
             i32_slice_as_le_bytes(&mealy.ifeval_emit_prefixes),
@@ -280,6 +338,27 @@ fn serialize_bundle_safetensors(
         ),
     ];
 
+    let pl_next_bytes =
+        i32_slice_as_i16_le_bytes(&mealy.prompt_latch_next_state, "prompt_latch_next_state")?;
+    let mut hit_palette_map: HashMap<[i32; 2], i32> = HashMap::new();
+    let mut hit_palette: Vec<i32> = vec![0, 0];
+    hit_palette_map.insert([0, 0], 0);
+    let mut hit_indices: Vec<i32> =
+        Vec::with_capacity(mealy.num_prompt_latch_states * mealy.num_prompt_latch_classes);
+    for pair in mealy.prompt_latch_rule_hits.chunks_exact(2) {
+        let key = [pair[0], pair[1]];
+        let idx = *hit_palette_map.entry(key).or_insert_with(|| {
+            let id = (hit_palette.len() / 2) as i32;
+            hit_palette.push(key[0]);
+            hit_palette.push(key[1]);
+            id
+        });
+        hit_indices.push(idx);
+    }
+    let pl_hit_idx_bytes = i32_slice_as_i16_le_bytes(&hit_indices, "prompt_latch_hit_idx")?;
+    let pl_hit_pal_bytes = i32_slice_as_le_bytes(&hit_palette);
+    let num_hit_pal = hit_palette.len() / 2;
+
     let core_vm_tables_bytes: usize = named_specs
         .iter()
         .filter(|(name, _, _)| {
@@ -288,18 +367,46 @@ fn serialize_bundle_safetensors(
                 && *name != "tok_ifeval_cls"
         })
         .map(|(_, _, buf)| buf.len())
-        .sum();
+        .sum::<usize>()
+        + pl_next_bytes.len()
+        + pl_hit_idx_bytes.len()
+        + pl_hit_pal_bytes.len();
 
+    fn mk_view<'a>(
+        dt: Dtype,
+        sh: Vec<usize>,
+        b: &'a [u8],
+        n: &str,
+    ) -> Result<TensorView<'a>, TensorVmError> {
+        TensorView::new(dt, sh, b).map_err(|e| TensorVmError::Safetensors {
+            context: format!("TensorView::new({n})"),
+            detail: e.to_string(),
+        })
+    }
     let mut views: BTreeMap<&str, TensorView<'_>> = BTreeMap::new();
     for (name, shape, buf) in &named_specs {
-        let view = TensorView::new(Dtype::I32, shape.clone(), buf).map_err(|e| {
-            TensorVmError::Safetensors {
-                context: format!("TensorView::new({name})"),
-                detail: e.to_string(),
-            }
-        })?;
-        views.insert(*name, view);
+        views.insert(*name, mk_view(Dtype::I32, shape.clone(), buf, name)?);
     }
+    let pl_shape = vec![
+        mealy.num_prompt_latch_states,
+        mealy.num_prompt_latch_classes,
+    ];
+    views.insert(
+        "prompt_latch_next_state",
+        mk_view(Dtype::I16, pl_shape.clone(), &pl_next_bytes, "prompt_latch_next_state")?,
+    );
+    views.insert(
+        "prompt_latch_hit_idx",
+        mk_view(Dtype::I16, pl_shape, &pl_hit_idx_bytes, "prompt_latch_hit_idx")?,
+    );
+    views.insert(
+        "prompt_latch_hit_palette",
+        mk_view(Dtype::I32, vec![num_hit_pal, 2], &pl_hit_pal_bytes, "prompt_latch_hit_palette")?,
+    );
+    views.insert(
+        "token_letter_counts",
+        mk_view(Dtype::U8, vec![26, lexer.vocab_size], &mealy.token_letter_counts, "token_letter_counts")?,
+    );
 
     let bytes = safetensors::tensor::serialize(views, None).map_err(|e| {
         TensorVmError::Safetensors {
@@ -604,7 +711,7 @@ impl TensorVmBundle {
                 5,
             ],
         )?;
-        let prompt_latch_next_state = read_i32_tensor(
+        let prompt_latch_next_state = read_i16_or_i32_tensor(
             &st,
             "prompt_latch_next_state",
             &[
@@ -612,14 +719,35 @@ impl TensorVmBundle {
                 manifest.num_prompt_latch_classes,
             ],
         )?;
-        let prompt_latch_rule_hits = read_i32_tensor(
+        let hit_idx_flat = read_i16_or_i32_tensor(
             &st,
-            "prompt_latch_rule_hits",
+            "prompt_latch_hit_idx",
             &[
                 manifest.num_prompt_latch_states,
                 manifest.num_prompt_latch_classes,
             ],
         )?;
+        let pal_view = st
+            .tensor("prompt_latch_hit_palette")
+            .map_err(|e| TensorVmError::Safetensors {
+                context: "prompt_latch_hit_palette".to_string(),
+                detail: e.to_string(),
+            })?;
+        let pal_rows = pal_view.shape().first().copied().unwrap_or(0);
+        let hit_pal =
+            read_i32_tensor(&st, "prompt_latch_hit_palette", &[pal_rows, 2])?;
+        let mut prompt_latch_rule_hits = Vec::with_capacity(hit_idx_flat.len() * 2);
+        for &pidx in &hit_idx_flat {
+            let u = pidx as usize;
+            if pidx < 0 || u >= pal_rows {
+                return Err(TensorVmError::BundleIntegrity {
+                    tensor: "prompt_latch_hit_idx".to_string(),
+                    detail: format!("palette index {pidx} out of range 0..{pal_rows}"),
+                });
+            }
+            prompt_latch_rule_hits.push(hit_pal[u * 2]);
+            prompt_latch_rule_hits.push(hit_pal[u * 2 + 1]);
+        }
         let emit_rows = if manifest.num_ifeval_emit_rows > 0 {
             manifest.num_ifeval_emit_rows
         } else {
@@ -627,6 +755,7 @@ impl TensorVmBundle {
         };
         let ifeval_emit_prefixes =
             read_i32_tensor(&st, "ifeval_emit_prefixes", &[emit_rows, EMIT_ROW_WIDTH])?;
+        let token_letter_counts = read_u8_tensor(&st, "token_letter_counts", &[26, v])?;
         let tok_constraint_bits = read_i32_tensor(&st, "tok_constraint_bits", &[v])?;
         let tok_ifeval_cls =
             read_i32_tensor(&st, "tok_ifeval_cls", &[v, NUM_IFEVAL_TOK_COLS])?;
@@ -683,6 +812,7 @@ impl TensorVmBundle {
             prompt_latch_next_state,
             prompt_latch_rule_hits,
             ifeval_emit_prefixes,
+            token_letter_counts,
             tok_constraint_bits,
             tok_layout_class,
             tok_kw_class,

@@ -1,15 +1,18 @@
 //! Batched Rust Reference Tensor-Register VM & Zero-Copy Residual/Logit Writer (`tensor_vm::vm`).
 
+mod decode_guards;
 mod prompt_capture;
+mod prompt_rules;
 
 use crate::{
     alu::AluLaneState,
     automaton::{
-        DynamicLaneConstraints, BASE_LAYOUT_COUNTERS, BBH_RULE_BOOLEAN_BIT, BBH_RULE_DYCK_BIT,
-        LATCH_JSON_FORMAT, LATCH_WRAP_DOUBLE_QUOTES, MAX_FORBID_WORDS, NUM_AUX_COUNTERS,
+        BASE_LAYOUT_COUNTERS, BBH_RULE_BOOLEAN_BIT, BBH_RULE_DYCK_BIT, LATCH_JSON_FORMAT,
+        LATCH_WRAP_DOUBLE_QUOTES, MAX_FORBID_WORDS, MAX_THINK_BUDGET_TOKENS, NUM_AUX_COUNTERS,
         NUM_IFEVAL_TOK_COLS, NUM_LAYOUT_COUNTERS, NUM_STRUCT_COUNTERS, TOK_BIT_ENDS_ALPHA,
-        TOK_BIT_IS_STOP, TURN_EVT_ENTER_ASST, TURN_EVT_ENTER_THINK, TURN_EVT_KEEP_START,
-        TURN_EVT_NONE, TURN_FLAG_IN_ASSISTANT, TURN_FLAG_IN_PROMPT, WORD_HASH_MOD,
+        TOK_BIT_STARTS_ALPHA, TURN_EVT_ENTER_ASST, TURN_EVT_ENTER_THINK, TURN_EVT_KEEP_START,
+        TURN_EVT_NONE, TURN_FLAG_IN_ASSISTANT, TURN_FLAG_IN_PROMPT, TURN_FLAG_IN_THINK,
+        WORD_HASH_MOD,
     },
     bundle::TensorVmBundle,
     lexer::{
@@ -69,6 +72,17 @@ pub struct ReferenceTensorVm {
     pub cur_word_hash: Vec<i32>,
     pub forbid_hashes: Vec<[i32; MAX_FORBID_WORDS]>,
     pub forbid_cnt: Vec<usize>,
+    pub c_letter: Vec<i32>,
+    pub dyn_let_idx: Vec<i32>,
+    pub dyn_let_min: Vec<i32>,
+    pub dyn_let_max: Vec<i32>,
+    pub kw_word_cnt: Vec<i32>,
+    pub dyn_kw_hash: Vec<i32>,
+    pub dyn_kw_min: Vec<i32>,
+    pub dyn_kw_max: Vec<i32>,
+    pub think_steps: Vec<i32>,
+    pub eos_nudged: Vec<i32>,
+    pub dyn_kw_toks: Vec<[i32; 8]>,
     pub(super) p_layout_state: Vec<i32>,
     pub(super) p_word_idx: Vec<i32>,
     pub(super) p_num_word_idx: Vec<i32>,
@@ -80,6 +94,18 @@ pub struct ReferenceTensorVm {
     pub(super) p_ban_letter_mode: Vec<i32>,
     pub(super) p_letter_hash: Vec<i32>,
     pub(super) p_letter_mask_acc: Vec<i32>,
+    pub(super) p_let_neg: Vec<i32>,
+    pub(super) p_let_active_ch: Vec<i32>,
+    pub(super) p_subj_mode: Vec<i32>,
+    pub(super) p_subj_w1: Vec<i32>,
+    pub(super) p_subj_w2: Vec<i32>,
+    pub(super) p_subj_tlen: Vec<i32>,
+    pub(super) p_range_lo: Vec<i32>,
+    pub(super) p_range_armed: Vec<i32>,
+    pub(super) p_clause_flags: Vec<i32>,
+    pub(super) p_star_div_cnt: Vec<i32>,
+    pub(super) p_last_w_bound: Vec<i32>,
+    pub(super) p_prev_w_bounds: Vec<i32>,
     pub counters: Vec<[i32; NUM_LAYOUT_COUNTERS]>,
     pub kw_counters: Vec<Vec<i32>>,
 }
@@ -140,6 +166,17 @@ impl ReferenceTensorVm {
             cur_word_hash: vec![0; b],
             forbid_hashes: vec![[0; MAX_FORBID_WORDS]; b],
             forbid_cnt: vec![0; b],
+            c_letter: vec![0; b],
+            dyn_let_idx: vec![0; b],
+            dyn_let_min: vec![0; b],
+            dyn_let_max: vec![0; b],
+            kw_word_cnt: vec![0; b],
+            dyn_kw_hash: vec![0; b],
+            dyn_kw_min: vec![0; b],
+            dyn_kw_max: vec![0; b],
+            think_steps: vec![0; b],
+            eos_nudged: vec![0; b],
+            dyn_kw_toks: vec![[0; 8]; b],
             p_layout_state: vec![0; b],
             p_word_idx: vec![0; b],
             p_num_word_idx: vec![-100; b],
@@ -151,6 +188,18 @@ impl ReferenceTensorVm {
             p_ban_letter_mode: vec![0; b],
             p_letter_hash: vec![0; b],
             p_letter_mask_acc: vec![0; b],
+            p_let_neg: vec![0; b],
+            p_let_active_ch: vec![0; b],
+            p_subj_mode: vec![0; b],
+            p_subj_w1: vec![0; b],
+            p_subj_w2: vec![0; b],
+            p_subj_tlen: vec![0; b],
+            p_range_lo: vec![0; b],
+            p_range_armed: vec![0; b],
+            p_clause_flags: vec![0; b],
+            p_star_div_cnt: vec![0; b],
+            p_last_w_bound: vec![0; b],
+            p_prev_w_bounds: vec![0; b],
             counters: vec![[0; NUM_LAYOUT_COUNTERS]; b],
             kw_counters: vec![vec![0; k_eff]; b],
         }
@@ -208,6 +257,17 @@ impl ReferenceTensorVm {
         self.cur_word_hash.fill(0);
         self.forbid_hashes.fill([0; MAX_FORBID_WORDS]);
         self.forbid_cnt.fill(0);
+        self.c_letter.fill(0);
+        self.dyn_let_idx.fill(0);
+        self.dyn_let_min.fill(0);
+        self.dyn_let_max.fill(0);
+        self.kw_word_cnt.fill(0);
+        self.dyn_kw_hash.fill(0);
+        self.dyn_kw_min.fill(0);
+        self.dyn_kw_max.fill(0);
+        self.think_steps.fill(0);
+        self.eos_nudged.fill(0);
+        self.dyn_kw_toks.fill([0; 8]);
         self.p_layout_state.fill(0);
         self.p_word_idx.fill(0);
         self.p_num_word_idx.fill(-100);
@@ -219,13 +279,25 @@ impl ReferenceTensorVm {
         self.p_ban_letter_mode.fill(0);
         self.p_letter_hash.fill(0);
         self.p_letter_mask_acc.fill(0);
+        self.p_let_neg.fill(0);
+        self.p_let_active_ch.fill(0);
+        self.p_subj_mode.fill(0);
+        self.p_subj_w1.fill(0);
+        self.p_subj_w2.fill(0);
+        self.p_subj_tlen.fill(0);
+        self.p_range_lo.fill(0);
+        self.p_range_armed.fill(0);
+        self.p_clause_flags.fill(0);
+        self.p_star_div_cnt.fill(0);
+        self.p_last_w_bound.fill(0);
+        self.p_prev_w_bounds.fill(0);
         self.counters.fill([0; NUM_LAYOUT_COUNTERS]);
         for kwc in &mut self.kw_counters {
             *kwc = vec![0; k_eff];
         }
     }
 
-    fn clear_generation_lane(&mut self, b: usize) {
+    pub(super) fn clear_generation_lane(&mut self, b: usize) {
         let eff_mode = self.lane_mode[b];
         if eff_mode == VmMode::Dyck && self.lanes[b].pct_state >= 2 {
             self.lanes[b].pct_state = 2;
@@ -243,17 +315,37 @@ impl ReferenceTensorVm {
         self.aux_state[b] = 0;
         self.json_state[b] = 0;
         self.cur_word_hash[b] = 0;
+        self.c_letter[b] = 0;
+        self.kw_word_cnt[b] = 0;
+        self.think_steps[b] = 0;
+        self.eos_nudged[b] = 0;
         self.counters[b] = [0; NUM_LAYOUT_COUNTERS];
         self.kw_counters[b].fill(0);
     }
 
-    fn load_emit_prefix_row(&mut self, b: usize, row_idx: usize) {
-        let total_rows = self.bundle.mealy.ifeval_emit_prefixes.len() / EMIT_ROW_WIDTH;
-        if row_idx >= total_rows {
-            return;
-        }
-        let prow = &self.bundle.mealy.ifeval_emit_prefixes
-            [row_idx * EMIT_ROW_WIDTH..(row_idx + 1) * EMIT_ROW_WIDTH];
+    pub(super) fn has_any_prompt_latch(&self, b: usize) -> bool {
+        self.latch_flags[b] != 0
+            || self.dyn_min_words[b] > 0
+            || self.dyn_max_words[b] > 0
+            || self.dyn_min_sentences[b] > 0
+            || self.dyn_max_sentences[b] > 0
+            || self.dyn_min_paragraphs[b] > 0
+            || self.dyn_max_paragraphs[b] > 0
+            || self.dyn_star_paragraphs[b] > 0
+            || self.dyn_min_bullets[b] > 0
+            || self.dyn_max_bullets[b] > 0
+            || self.dyn_min_highlights[b] > 0
+            || self.dyn_min_placeholders[b] > 0
+            || self.dyn_min_cap_words[b] > 0
+            || self.dyn_max_cap_words[b] > 0
+            || self.dyn_ban_letter_mask[b] != 0
+            || self.forbid_cnt[b] > 0
+            || self.dyn_let_min[b] > 0
+            || self.dyn_let_max[b] > 0
+            || self.dyn_kw_hash[b] > 0
+    }
+
+    pub(super) fn load_custom_prefix_slice(&mut self, b: usize, prow: &[i32]) {
         let plen = prow[0].clamp(0, 4) as usize;
         if plen > 0 {
             for k in 0..plen {
@@ -266,7 +358,18 @@ impl ReferenceTensorVm {
         }
     }
 
-    fn enter_assistant_lane(&mut self, b: usize) {
+    pub(super) fn load_emit_prefix_row(&mut self, b: usize, row_idx: usize) {
+        let total_rows = self.bundle.mealy.ifeval_emit_prefixes.len() / EMIT_ROW_WIDTH;
+        if row_idx >= total_rows {
+            return;
+        }
+        let prow = self.bundle.mealy.ifeval_emit_prefixes
+            [row_idx * EMIT_ROW_WIDTH..(row_idx + 1) * EMIT_ROW_WIDTH]
+            .to_vec();
+        self.load_custom_prefix_slice(b, &prow);
+    }
+
+    pub(super) fn enter_assistant_lane(&mut self, b: usize) {
         self.flush_pending_prompt_captures(b);
         self.clear_generation_lane(b);
         if !self.bundle.manifest.config.enable_ifeval_prompt_latches {
@@ -280,7 +383,7 @@ impl ReferenceTensorVm {
         }
     }
 
-    fn step_ifeval_prefix_drain(lane: &mut AluLaneState, token_id: u32) {
+    pub(super) fn step_ifeval_prefix_drain(lane: &mut AluLaneState, token_id: u32) {
         if lane.draining_emit != 0 {
             if i64::from(token_id) == lane.last_emitted_tok {
                 if lane.emit_pos < lane.emit_len {
@@ -298,125 +401,6 @@ impl ReferenceTensorVm {
                 lane.last_emitted_tok = -1;
             }
         }
-    }
-
-    fn lane_dyn_constraints(&self, b: usize) -> DynamicLaneConstraints {
-        let in_a = self.in_assistant[b] != 0;
-        let post_drain_guard = in_a
-            && self.lanes[b].draining_emit == 0
-            && self.lane_mode[b] == VmMode::Arithmetic
-            && (self.lanes[b].alu_state == crate::alu::ALU_AFTER_EQ_DRAIN
-                || self.lanes[b].bool_kw_state == crate::alu::BOOL_KW_AFTER_DRAIN_PUNCT);
-        DynamicLaneConstraints {
-            in_assistant: in_a,
-            block_glued_digit_after_drain: post_drain_guard,
-            struct_state: self.struct_state[b],
-            aux_state: self.aux_state[b],
-            json_state: self.json_state[b],
-            latch_flags: self.latch_flags[b],
-            dyn_min_words: self.dyn_min_words[b],
-            dyn_max_words: self.dyn_max_words[b],
-            dyn_min_sentences: self.dyn_min_sentences[b],
-            dyn_max_sentences: self.dyn_max_sentences[b],
-            dyn_min_paragraphs: self.dyn_min_paragraphs[b],
-            dyn_max_paragraphs: self.dyn_max_paragraphs[b],
-            dyn_star_paragraphs: self.dyn_star_paragraphs[b],
-            dyn_min_bullets: self.dyn_min_bullets[b],
-            dyn_max_bullets: self.dyn_max_bullets[b],
-            dyn_min_highlights: self.dyn_min_highlights[b],
-            dyn_min_placeholders: self.dyn_min_placeholders[b],
-            dyn_min_cap_words: self.dyn_min_cap_words[b],
-            dyn_max_cap_words: self.dyn_max_cap_words[b],
-            dyn_ban_letter_mask: self.dyn_ban_letter_mask[b],
-            cur_word_hash: self.cur_word_hash[b],
-            forbid_hashes: self.forbid_hashes[b],
-        }
-    }
-
-    #[must_use]
-    pub fn current_step_output(&self) -> TensorVmStepOutput {
-        let mut emit_active = Vec::with_capacity(self.batch_size);
-        let mut emitted_tokens = Vec::with_capacity(self.batch_size);
-        let mut constraint_mask = Vec::with_capacity(self.batch_size);
-
-        for b in 0..self.batch_size {
-            let in_a = self.in_assistant[b] != 0;
-            let active = in_a && self.lanes[b].draining_emit != 0;
-            let etok = if active {
-                self.lanes[b].last_emitted_tok.max(0)
-            } else {
-                0
-            };
-            emit_active.push(active);
-            emitted_tokens.push(etok);
-
-            let dyn_c = self.lane_dyn_constraints(b);
-            let mut mask = self.bundle.mealy.evaluate_lane_constraint_mask_with_latches(
-                self.layout_state[b],
-                &self.counters[b],
-                &self.kw_counters[b],
-                &self.bundle.manifest.config.constraints,
-                &dyn_c,
-            );
-            if active && (etok as usize) < mask.len() {
-                mask[etok as usize] = true;
-            }
-            constraint_mask.push(mask);
-        }
-
-        TensorVmStepOutput {
-            emit_active,
-            emitted_tokens,
-            layout_state: self.layout_state.clone(),
-            kw_state: self.kw_state.clone(),
-            counters: self.counters.clone(),
-            kw_counters: self.kw_counters.clone(),
-            constraint_mask,
-        }
-    }
-
-    pub fn arm_eos_rescue_from_logits(
-        &mut self,
-        raw_logits: &[Vec<f32>],
-        alive_mask: &[bool],
-    ) -> TensorVmStepOutput {
-        if !self.bundle.manifest.config.enable_ifeval_prompt_latches {
-            return self.current_step_output();
-        }
-        let v = self.bundle.lexer.vocab_size;
-        for b in 0..self.batch_size.min(raw_logits.len()).min(alive_mask.len()) {
-            if !alive_mask[b] || self.in_assistant[b] == 0 || self.lanes[b].draining_emit != 0 {
-                continue;
-            }
-            let row = &raw_logits[b];
-            let lim = row.len().min(v);
-            if lim == 0 {
-                continue;
-            }
-            let mut best_tid = 0usize;
-            let mut best_val = f32::NEG_INFINITY;
-            for (tid, &val) in row[..lim].iter().enumerate() {
-                if val > best_val {
-                    best_val = val;
-                    best_tid = tid;
-                }
-            }
-            if (self.bundle.mealy.tok_constraint_bits[best_tid] & TOK_BIT_IS_STOP) == 0 {
-                continue;
-            }
-            let dyn_c = self.lane_dyn_constraints(b);
-            let rescue_row = self.bundle.mealy.evaluate_lane_eos_rescue_row(
-                self.layout_state[b],
-                &self.counters[b],
-                &self.kw_counters[b],
-                &self.bundle.manifest.config.constraints,
-                &dyn_c,
-            );
-            if rescue_row >= 0 {
-                self.load_emit_prefix_row(b, rescue_row as usize);
-            }
-        }
-        self.current_step_output()
     }
 
     pub fn begin_assistant_turn(&mut self) -> TensorVmStepOutput {
@@ -460,15 +444,15 @@ impl ReferenceTensorVm {
             )));
         }
 
+        let v = self.bundle.lexer.vocab_size;
         let k_eff = self.bundle.manifest.num_keywords.max(1);
         let enable_latches = self.bundle.manifest.config.enable_ifeval_prompt_latches;
         let is_auto_mode = self.bundle.manifest.config.mode == VmMode::Auto;
 
         for (b, &tid) in token_ids.iter().enumerate() {
-            if (tid as usize) >= self.bundle.lexer.vocab_size {
+            if (tid as usize) >= v {
                 return Err(TensorVmError::InvalidVocabulary(format!(
-                    "token_id {tid} out of bounds for vocab_size {}",
-                    self.bundle.lexer.vocab_size
+                    "token_id {tid} out of bounds for vocab_size {v}"
                 )));
             }
             let ic_base = (tid as usize) * NUM_IFEVAL_TOK_COLS;
@@ -493,7 +477,7 @@ impl ReferenceTensorVm {
                     let pl_idx = (self.prompt_latch_state[b] as usize)
                         * self.bundle.mealy.num_prompt_latch_classes
                         + pl_cls;
-                    let hits = self.bundle.mealy.prompt_latch_rule_hits[pl_idx];
+                    let hits = self.bundle.mealy.prompt_rule_hits_u64(pl_idx);
                     self.prompt_latch_state[b] = self.bundle.mealy.prompt_latch_next_state[pl_idx];
                     if (hits & BBH_RULE_DYCK_BIT) != 0 && self.lane_mode[b] != VmMode::Dyck {
                         self.lane_mode[b] = VmMode::Dyck;
@@ -531,6 +515,17 @@ impl ReferenceTensorVm {
             } else if t_evt == TURN_EVT_ENTER_THINK {
                 self.flush_pending_prompt_captures(b);
                 self.clear_generation_lane(b);
+            } else if (now_tflags & TURN_FLAG_IN_THINK) != 0 {
+                if enable_latches {
+                    Self::step_ifeval_prefix_drain(&mut self.lanes[b], tid);
+                    self.think_steps[b] += 1;
+                    if self.lanes[b].draining_emit == 0
+                        && self.think_steps[b] == MAX_THINK_BUDGET_TOKENS
+                        && self.has_any_prompt_latch(b)
+                    {
+                        self.load_emit_prefix_row(b, 12);
+                    }
+                }
             } else if self.in_assistant[b] != 0 {
                 let row = self.bundle.lexer.row(tid);
 
@@ -576,21 +571,39 @@ impl ReferenceTensorVm {
                 }
                 self.kw_state[b] = self.bundle.mealy.kw_next_state[k_idx];
 
+                let let_idx = self.dyn_let_idx[b].clamp(0, 25) as usize;
+                self.c_letter[b] +=
+                    i32::from(self.bundle.mealy.token_letter_counts[let_idx * v + (tid as usize)]);
+
                 let tbits = self.bundle.mealy.tok_constraint_bits[tid as usize];
-                if (tbits & TOK_BIT_ENDS_ALPHA) == 0 {
-                    self.cur_word_hash[b] = 0;
-                } else {
-                    let thash = (self.bundle.mealy.tok_ifeval_cls[ic_base + 1] >> 15) & 0x7FFF;
-                    if thash != 0 {
-                        self.cur_word_hash[b] = thash;
-                    } else {
-                        let packed_la = self.bundle.mealy.tok_ifeval_cls[ic_base + 5];
-                        let lmul = i64::from(packed_la & 0x7FFF);
-                        let ladd = i64::from((packed_la >> 15) & 0x7FFF);
-                        self.cur_word_hash[b] =
-                            ((i64::from(self.cur_word_hash[b]) * lmul + ladd) % WORD_HASH_MOD)
-                                as i32;
+                let starts_a = (tbits & TOK_BIT_STARTS_ALPHA) != 0;
+                let ends_a = (tbits & TOK_BIT_ENDS_ALPHA) != 0;
+                let thash = (self.bundle.mealy.tok_ifeval_cls[ic_base + 1] >> 15) & 0x7FFF;
+                let packed_la = self.bundle.mealy.tok_ifeval_cls[ic_base + 5];
+                let lmul = i64::from(packed_la & 0x7FFF);
+                let ladd = i64::from((packed_la >> 15) & 0x7FFF);
+                let prev_wh = self.cur_word_hash[b];
+                let h1 = ((i64::from(prev_wh) * lmul + ladd) % WORD_HASH_MOD) as i32;
+                let kw_h = self.dyn_kw_hash[b];
+                if kw_h > 0 {
+                    let mut kw_d = 0i32;
+                    if !starts_a && prev_wh == kw_h {
+                        kw_d += 1;
                     }
+                    if ladd != 0 && (thash > 0 || !ends_a) && h1 == kw_h {
+                        kw_d += 1;
+                    }
+                    if thash > 0 && !ends_a && thash == kw_h {
+                        kw_d += 1;
+                    }
+                    self.kw_word_cnt[b] += kw_d;
+                }
+                if !ends_a {
+                    self.cur_word_hash[b] = 0;
+                } else if thash != 0 {
+                    self.cur_word_hash[b] = thash;
+                } else {
+                    self.cur_word_hash[b] = h1;
                 }
 
                 if enable_latches {
@@ -617,81 +630,6 @@ impl ReferenceTensorVm {
         }
 
         Ok(self.current_step_output())
-    }
-
-    pub fn compute_residual_writes(
-        &self,
-        step: &TensorVmStepOutput,
-        norm_weight: &[f32],
-        lm_head_weight: &[f32],
-        hidden_dim: usize,
-    ) -> Result<Vec<Vec<f32>>, TensorVmError> {
-        if norm_weight.len() != hidden_dim {
-            return Err(TensorVmError::InvalidConfig(format!(
-                "norm_weight len {} != hidden_dim {hidden_dim}",
-                norm_weight.len()
-            )));
-        }
-        if lm_head_weight.len() != self.bundle.lexer.vocab_size * hidden_dim {
-            return Err(TensorVmError::InvalidConfig(format!(
-                "lm_head_weight len {} != vocab_size * hidden_dim ({})",
-                lm_head_weight.len(),
-                self.bundle.lexer.vocab_size * hidden_dim
-            )));
-        }
-        let one_plus = self.bundle.manifest.config.norm_kind.is_one_plus_offset();
-        let scale = self.bundle.manifest.config.residual_write_scale;
-
-        let mut out = Vec::with_capacity(self.batch_size);
-        for b in 0..self.batch_size {
-            if !step.emit_active[b] {
-                out.push(vec![0.0_f32; hidden_dim]);
-                continue;
-            }
-            let tok = step.emitted_tokens[b] as usize;
-            let row = &lm_head_weight[tok * hidden_dim..(tok + 1) * hidden_dim];
-            let mut raw = vec![0.0_f32; hidden_dim];
-            let mut sq_sum = 0.0_f32;
-            for j in 0..hidden_dim {
-                let s = if one_plus {
-                    1.0_f32 + norm_weight[j]
-                } else {
-                    norm_weight[j]
-                };
-                let inv_s = if s.abs() > 1e-6_f32 {
-                    1.0_f32 / s
-                } else {
-                    0.0_f32
-                };
-                let v = row[j] * inv_s;
-                raw[j] = v;
-                sq_sum += v * v;
-            }
-            let inv_norm = scale / (sq_sum + 1e-12_f32).sqrt();
-            for v in &mut raw {
-                *v *= inv_norm;
-            }
-            out.push(raw);
-        }
-        Ok(out)
-    }
-
-    #[must_use]
-    pub fn compute_emit_logit_writes(&self, step: &TensorVmStepOutput) -> Vec<Vec<f32>> {
-        let v = self.bundle.lexer.vocab_size;
-        let bias = self.bundle.manifest.config.emit_logit_bias;
-        let mut out = Vec::with_capacity(self.batch_size);
-        for b in 0..self.batch_size {
-            let mut row = vec![0.0_f32; v];
-            if step.emit_active[b] {
-                let tok = step.emitted_tokens[b] as usize;
-                if tok < v {
-                    row[tok] = bias;
-                }
-            }
-            out.push(row);
-        }
-        out
     }
 
     pub fn run_lane0_autoregressive_chunks(

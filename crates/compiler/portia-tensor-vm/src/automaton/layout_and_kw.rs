@@ -1,9 +1,11 @@
 use super::{
     CounterIndex, MealyAutomatonSpec, BASE_LAYOUT_COUNTERS, LAYOUT_FLAG_AFTER_BULLET_SP,
-    LAYOUT_FLAG_AT_BULLET_MARK, LAYOUT_FLAG_OPEN_SENT, TOK_BIT_ENDS_ALPHA, TOK_BIT_GLUED_DIGIT,
+    LAYOUT_FLAG_AT_BULLET_MARK, LAYOUT_FLAG_IN_WORD, LAYOUT_FLAG_OPEN_SENT,
+    TOK_BIT_EMOJI_OR_SUPERSCRIPT, TOK_BIT_ENDS_ALPHA, TOK_BIT_GLUED_DIGIT, TOK_BIT_HAS_3STARS,
     TOK_BIT_HAS_ASCII_LOWER, TOK_BIT_HAS_ASCII_UPPER, TOK_BIT_HAS_COMMA, TOK_BIT_HAS_FORBIDDEN,
-    TOK_BIT_HAS_QUOTE, TOK_BIT_HAS_SENT_PUNCT, TOK_BIT_IS_STOP, TOK_BIT_PROMPT_CLAUSE_END,
-    TOK_BIT_SP_STAR_OR_NL, TOK_BIT_STARTS_ALPHA, TOK_BIT_STARTS_STAR_OR_NL,
+    TOK_BIT_HAS_QUOTE, TOK_BIT_HAS_SENT_PUNCT, TOK_BIT_IS_STOP, TOK_BIT_LEADING_SPACE_PIECE,
+    TOK_BIT_LEAD_1STAR, TOK_BIT_LEAD_2STARS, TOK_BIT_NON_WS_CONTENT, TOK_BIT_PROMPT_CLAUSE_END,
+    TOK_BIT_SP_STAR_OR_NL, TOK_BIT_STARTS_ALPHA, TOK_BIT_STARTS_STAR_OR_NL, TOK_BIT_SYM_SPAM,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,8 +42,45 @@ impl LayoutByteState {
         if self.line_phase == 2 || self.line_phase == 3 {
             f |= LAYOUT_FLAG_AT_BULLET_MARK;
         }
+        if self.in_word {
+            f |= LAYOUT_FLAG_IN_WORD;
+        }
         f
     }
+}
+
+fn piece_has_emoji_or_superscript(piece: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < piece.len() {
+        let b = piece[i];
+        if (0xF0..=0xF4).contains(&b) {
+            return true;
+        }
+        if b == 0xE2 && i + 1 < piece.len() && (0x81..=0xBF).contains(&piece[i + 1]) {
+            return true;
+        }
+        if b == 0xC2 && i + 1 < piece.len() && matches!(piece[i + 1], 0xB2 | 0xB3 | 0xB9) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn piece_is_sym_spam(piece: &[u8]) -> bool {
+    if piece.is_empty() {
+        return false;
+    }
+    if piece
+        .iter()
+        .any(|&b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        return false;
+    }
+    !matches!(
+        piece,
+        b"," | b";" | b":" | b"\"" | b"'" | b"(" | b")" | b"[" | b"]" | b"-"
+    )
 }
 
 #[inline]
@@ -423,6 +462,30 @@ pub(super) fn compile_layout(
             .any(|&b| matches!(b, b'.' | b'\n' | b'\r' | b'?' | b'!' | b';'))
         {
             bits |= TOK_BIT_PROMPT_CLAUSE_END;
+        }
+        if piece_has_emoji_or_superscript(piece) {
+            bits |= TOK_BIT_EMOJI_OR_SUPERSCRIPT;
+        }
+        if piece[0] == b'*' {
+            bits |= TOK_BIT_LEAD_1STAR;
+            if piece.len() >= 2 && piece[1] == b'*' {
+                bits |= TOK_BIT_LEAD_2STARS;
+            }
+        }
+        if piece.windows(3).any(|w| w == b"***") {
+            bits |= TOK_BIT_HAS_3STARS;
+        }
+        if piece
+            .iter()
+            .any(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            bits |= TOK_BIT_NON_WS_CONTENT;
+        }
+        if piece_is_sym_spam(piece) {
+            bits |= TOK_BIT_SYM_SPAM;
+        }
+        if piece[0] == b' ' {
+            bits |= TOK_BIT_LEADING_SPACE_PIECE;
         }
         tok_constraint_bits[tid] = bits;
 

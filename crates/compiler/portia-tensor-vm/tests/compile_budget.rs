@@ -151,3 +151,20 @@ fn universal_ifeval_64k_hf_bundle_budget_and_roundtrip() {
     assert_eq!(reloaded.manifest, bundle.manifest);
     assert_eq!(reloaded.mealy, bundle.mealy);
 }
+
+#[test]
+fn export_universal_ifeval_bundle_when_env_set() {
+    let Ok(tok_path) = std::env::var("PORTIA_EXPORT_IFEVAL_TOK_JSON") else {
+        return;
+    };
+    let out_dir = std::env::var("PORTIA_EXPORT_IFEVAL_OUT_DIR")
+        .expect("PORTIA_EXPORT_IFEVAL_OUT_DIR must be set with PORTIA_EXPORT_IFEVAL_TOK_JSON");
+    let bundle = compile_tensor_vm_from_tokenizer_json(
+        std::path::Path::new(&tok_path),
+        TensorVmConfig::ifeval_universal(NormWeightKind::Direct),
+    )
+    .expect("compile universal IFEval bundle");
+    bundle
+        .save_to_dir(std::path::Path::new(&out_dir))
+        .expect("save universal IFEval bundle");
+}

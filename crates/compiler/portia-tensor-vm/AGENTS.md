@@ -10,12 +10,14 @@ Keep it independent of weight solvers, checkpoint surgery, and the lab CLI.
 - `src/alu/`: `mod.rs` owns shared lane state, stack RAM, and dispatch;
   `base1000.rs` owns fixed-point operations and formatting. `arith_guards.rs`, `arithmetic.rs`, and
   `symbolic.rs` execute lexical/unit/percentage pre-guards and the arithmetic and Boolean/Dyck/sort instructions.
-- `src/automaton/`: `mod.rs` defines the table schema and constraint masks.
+- `src/automaton/`: `mod.rs` defines the table schema and constraint constants;
+  `mask_and_rescue.rs` evaluates state-exact `[vocab_size]` masks and EOS-rescue drains.
   `layout_and_kw.rs` compiles layout and keyword profiles; `structure_and_turn.rs`
   and `prompt_latch.rs` define byte transitions. `tables.rs` assembles the bundle's Mealy tables.
 - `src/bundle.rs`: compile, serialize, and verify the manifest and safetensors payload.
-- `src/vm/`: `mod.rs` executes batched reference steps and EOS-rescue drains;
-  `prompt_capture.rs` updates prompt rule-latches and word/letter captures.
+- `src/vm/`: `mod.rs` executes batched reference steps; `decode_guards.rs` builds
+  decode masks, EOS-rescue drains, and residual/logit writes; `prompt_capture.rs`
+  and `prompt_rules.rs` update prompt word/letter captures and rule-latch hits.
 
 Token IDs, class order, tensor names/shapes, and serialized bytes are part of the
 Rust/Python contract. Preserve the compiler's `tensor_vm` re-export for callers.
