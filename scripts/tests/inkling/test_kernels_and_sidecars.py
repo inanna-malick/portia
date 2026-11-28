@@ -981,6 +981,46 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
         )
         eng.close()
 
+    def test_swa_ring_attention_retains_most_recent_w_tail_when_exceeding_window(self) -> None:
+        """Verify `SwaRingAttention.forward_decode_step` slices `-w:` (retaining the most recent `w`
+        KV positions and dropping expired prefix positions) across `raw_len == w + 1` and `raw_len > w + 1`."""
+        from inkling_worker.attention_kernels import SwaRingAttention
+
+        g = torch.Generator(device="cpu").manual_seed(20261128)
+        w = 4
+        swa = SwaRingAttention(window_tokens=w, use_compile=False)
+        q = torch.randn((2, 4, 1, 16), generator=g, dtype=torch.float32)
+        sink_logit = torch.full((2, 4, 1, 1), -8.0, dtype=torch.float32)
+        near_bias = torch.linspace(-0.3, 0.4, steps=w, dtype=torch.float32).view(1, 1, 1, w).expand(2, 4, 1, w)
+
+        for raw_len in (w + 1, w + 2, w + 5):
+            with self.subTest(raw_len=raw_len):
+                k_full = torch.randn((2, 2, raw_len, 16), generator=g, dtype=torch.float32)
+                v_full = torch.randn((2, 2, raw_len, 16), generator=g, dtype=torch.float32)
+                out_full = swa.forward_decode_step(
+                    q, k_full, v_full, sink_logit, near_bias, valid_kv_len=raw_len
+                )
+                out_tail_ref = swa.forward_decode_step(
+                    q, k_full[:, :, -w:, :], v_full[:, :, -w:, :], sink_logit, near_bias, valid_kv_len=w
+                )
+                self.assertTrue(torch.allclose(out_full, out_tail_ref, atol=1e-6))
+
+                # Evicted prefix positions `[0 : raw_len - w]` MUST have exact 0.0 influence:
+                v_mut_prefix = v_full.clone()
+                v_mut_prefix[:, :, : raw_len - w, :] += 500.0
+                out_mut_prefix = swa.forward_decode_step(
+                    q, k_full, v_mut_prefix, sink_logit, near_bias, valid_kv_len=raw_len
+                )
+                self.assertEqual(float((out_full - out_mut_prefix).abs().max().item()), 0.0)
+
+                # Newest tail position `[-1]` MUST actively contribute:
+                v_mut_newest = v_full.clone()
+                v_mut_newest[:, :, -1:, :] += 25.0
+                out_mut_newest = swa.forward_decode_step(
+                    q, k_full, v_mut_newest, sink_logit, near_bias, valid_kv_len=raw_len
+                )
+                self.assertGreater(float((out_full - out_mut_newest).abs().max().item()), 1e-2)
+
 
 if __name__ == "__main__":
     unittest.main()

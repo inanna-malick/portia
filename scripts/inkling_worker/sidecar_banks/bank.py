@@ -9,6 +9,16 @@ from .. import sidecar_banks as _pkg
 from .manifest import _ManifestLoader
 
 
+_CANONICAL_EXO_ROLES: frozenset[str] = frozenset(
+    {
+        "ExoRole:coordinator",
+        "ExoRole:spec_tester",
+        "ExoRole:implementer",
+        "ExoRole:reviewer",
+    }
+)
+
+
 class VisitStepSidecarBank(_ManifestLoader):
     """`48`-step sidecar table + non-mutating dynamic `vocab_patches` overlay (`0.0` `conv_states[3]` bleed,
     `max|W - W_0| == 0.0`, `ADR-10`)."""
@@ -73,12 +83,8 @@ class VisitStepSidecarBank(_ManifestLoader):
         if key in self._by_bank:
             return key
         if key.startswith("ExoRole:"):
-            if self._has_role_banks:
-                avail_roles = sorted(k for k in self._by_bank if k.startswith("ExoRole:"))
-                raise ValueError(
-                    f"Requested role bank {key!r} is missing from role-bearing cartridge manifest "
-                    f"(available roles: {avail_roles})"
-                )
+            if key not in _CANONICAL_EXO_ROLES:
+                raise ValueError(f"Unknown ExoRoleStance bank {key!r}")
             return "Base"
         if key == "OrientTrunk" or key.startswith("ModePayload:"):
             return key

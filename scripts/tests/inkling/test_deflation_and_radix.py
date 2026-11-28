@@ -859,6 +859,111 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
                         self.assertIn(k_div - 1, base_offs)
                         self.assertIn(k_div, base_offs)
 
+    def test_visit41_dynamic_rut_breaker_sparse_hits_past_step_80_and_100_without_zero_col_saturation(self) -> None:
+        """Verify `GpuVisit41DeflationStepper` never consumes `_dyn_rut_q_buf` columns on non-rut
+        tokens, so sparse rut hits at step 80 and step 105 (across `> 100` steps) still deflate
+        cleanly without zero-column saturation, and `> 64` distinct rut hits wrap while preserving `Q_d^T Q_d == I`."""
+        d_model = 160
+        prior_rut = torch.zeros((d_model,), dtype=torch.float64)
+        prior_rut[140] = 1.0
+
+        def _basis_tok(coord: int) -> torch.Tensor:
+            t = torch.zeros((1, 1, d_model), dtype=torch.float32)
+            t[0, 0, coord] = 4.0
+            return t
+
+        # 1. `armed=True`: both intra-turn (step 80) and prior-turn (step 105) sparse ruts deflate cleanly:
+        stepper = GpuVisit41DeflationStepper(
+            mu_bg=torch.zeros((d_model,), dtype=torch.float64),
+            q_k=torch.empty((d_model, 0), dtype=torch.float64),
+            gamma=1.0,
+            max_tokens=128,
+            stem_tokens=128,
+            rut_cosine_threshold=0.98,
+            auto_deflate_on_rut=True,
+            max_rut_lag=4,
+            prior_turn_history=[prior_rut],
+            device="cpu",
+            armed=True,
+        )
+
+        # Steps 0..79: 80 distinct orthogonal coordinates -> 0 rut hits, 0 dynamic columns used!
+        for step_i in range(80):
+            out_i = stepper.step_visit(41, _basis_tok(step_i))
+            self.assertAlmostEqual(float(out_i[0, 0, step_i].item()), 4.0, places=5)
+        self.assertEqual(stepper.rut_events, 0)
+        self.assertEqual(stepper.dyn_rut_cols_used, 0)
+
+        # Step 80: repeat coordinate 78 (intra-turn lag-2 rut hit!) -> must deflate cleanly!
+        out_80 = stepper.step_visit(41, _basis_tok(78))
+        self.assertEqual(stepper.rut_events, 1)
+        self.assertEqual(stepper.dyn_rut_cols_used, 1)
+        self.assertLess(abs(float(out_80[0, 0, 78].item())), 1e-4)
+
+        # Steps 81..104: 24 more distinct non-rut steps -> column count stays at 1!
+        for step_i in range(81, 105):
+            _ = stepper.step_visit(41, _basis_tok(step_i))
+        self.assertEqual(stepper.dyn_rut_cols_used, 1)
+
+        # Step 105: trigger prior-turn rut (`coord = 140`) -> 2nd dynamic basis column appended & deflated!
+        out_105 = stepper.step_visit(41, _basis_tok(140))
+        self.assertEqual(stepper.rut_events, 2)
+        self.assertEqual(stepper.dyn_rut_cols_used, 2)
+        self.assertLess(abs(float(out_105[0, 0, 140].item())), 1e-4)
+
+        # Steps 106..119: finish > 100-step window cleanly:
+        for step_i in range(106, 120):
+            _ = stepper.step_visit(41, _basis_tok(step_i))
+        self.assertEqual(stepper.dyn_rut_cols_used, 2)
+        q_used = stepper._dyn_rut_q_buf[:, :2]
+        self.assertLess(float((q_used.T @ q_used - torch.eye(2, dtype=torch.float64)).abs().max().item()), 1e-12)
+
+        # 2. `armed=False`: 90 non-rut steps consume 0 columns, and cross-turn `prior_rut` hit at step 90 wakes & deflates:
+        cross_stepper = GpuVisit41DeflationStepper(
+            mu_bg=torch.zeros((d_model,), dtype=torch.float64),
+            q_k=torch.empty((d_model, 0), dtype=torch.float64),
+            gamma=1.0,
+            max_tokens=128,
+            stem_tokens=128,
+            rut_cosine_threshold=0.98,
+            auto_deflate_on_rut=True,
+            max_rut_lag=4,
+            prior_turn_history=[prior_rut],
+            device="cpu",
+            armed=False,
+        )
+        for step_i in range(90):
+            _ = cross_stepper.step_visit(41, _basis_tok(step_i))
+        self.assertEqual(cross_stepper.dyn_rut_cols_used, 0)
+        self.assertEqual(cross_stepper.steps_applied, 0)
+        out_cross_90 = cross_stepper.step_visit(41, _basis_tok(140))
+        self.assertEqual(cross_stepper.dyn_rut_cols_used, 1)
+        self.assertEqual(cross_stepper.steps_applied, 1)
+        self.assertLess(abs(float(out_cross_90[0, 0, 140].item())), 1e-4)
+
+        # 3. Ring wrap-around check: > 64 distinct orthogonal intra-turn rut hits maintain `Q_d^T Q_d == I_64`:
+        ring_stepper = GpuVisit41DeflationStepper(
+            mu_bg=torch.zeros((d_model,), dtype=torch.float64),
+            q_k=torch.empty((d_model, 0), dtype=torch.float64),
+            gamma=1.0,
+            max_tokens=200,
+            stem_tokens=200,
+            rut_cosine_threshold=0.98,
+            auto_deflate_on_rut=True,
+            max_rut_lag=4,
+            device="cpu",
+            armed=True,
+        )
+        for k_idx in range(68):
+            tok = torch.zeros((1, 1, d_model), dtype=torch.float32)
+            tok[0, 0, k_idx] = 3.0
+            _ = ring_stepper.step_visit(41, tok)
+            out_rep = ring_stepper.step_visit(41, tok)
+            self.assertLess(abs(float(out_rep[0, 0, k_idx].item())), 1e-4)
+        self.assertEqual(ring_stepper.dyn_rut_cols_used, 64)
+        q_full = ring_stepper._dyn_rut_q_buf
+        self.assertLess(float((q_full.T @ q_full - torch.eye(64, dtype=torch.float64)).abs().max().item()), 1e-11)
+
 
 if __name__ == "__main__":
     unittest.main()

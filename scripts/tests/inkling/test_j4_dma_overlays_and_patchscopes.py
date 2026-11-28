@@ -5,7 +5,7 @@
 - `S3 P0-4` exact `Sigma_bg^-1`-orthogonal projector idempotence (`P^2 == P`), `d == 2304` pre-masking, & unified `lag4` cos
 - `O(1)` `omit_kv=True` `.narrow` Global KV snapshots, pinned `Commit` checkpoints, & `D-05` `KL_H == 0.0` interior splice
 - `S2-2E` explicit slot isolation, UTF-8 reset on rejection, `/lease/heartbeat`, soft-drain, `409` active-slot guard, & `BlobStore` pins
-- Non-mutating per-slot `Stock`/`Sham`/`Patch` overlays, `D-07` `ExoRole:*` fail-closed, `B_pad=(1,2,4,8,16)`, `effort=0`, D1 anchor telemetry, exact `sech^2(z/30)` DLA Jacobian, `< 1s` `probe_patchscopes_passes`, `0` upward `qwen_worker` imports, & `<= 8` `.py`/dir.
+- Non-mutating per-slot `Stock`/`Sham`/`Patch` overlays, partial `ExoRole:*` `"Base"` fallback, `B_pad=(1,2,4,8,16)`, `effort=0`, D1 anchor telemetry, exact `sech^2(z/30)` DLA Jacobian, `< 1s` `probe_patchscopes_passes`, `0` upward `qwen_worker` imports, & `<= 8` `.py`/dir.
 """
 from __future__ import annotations
 
@@ -525,13 +525,34 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
         # 1. `pad_batch_bucket` `(1, 2, 4, 8, 16)`:
         self.assertEqual([pad_batch_bucket(n) for n in (1, 2, 3, 4, 5, 8, 9, 16)], [1, 2, 4, 4, 8, 8, 16, 16])
 
-        # 2. `D-07`: `VisitStepSidecarBank` fails closed on missing `ExoRole:*` when role banks are mounted:
+        # 2. Partial `ExoRole:*` manifest falls back cleanly to `"Base"` for unpopulated `ExoRoleStance`s
+        #    (`recipe/compile.rs:331-353`) while rejecting bogus role typos:
         role_manifest = sample_cartridge_manifest(64)
         role_manifest["banks"]["ExoRole:implementer"] = role_manifest["banks"]["OrientTrunk"]
         sb_role = VisitStepSidecarBank.from_cartridge_manifest(role_manifest, d_model=64, base_m=32)
         self.assertEqual(sb_role.resolve_bank_key("ExoRole:implementer"), "ExoRole:implementer")
-        with self.assertRaisesRegex(ValueError, "ExoRole:reviewer"):
-            sb_role.resolve_bank_key("ExoRole:reviewer")
+        self.assertEqual(sb_role.resolve_bank_key("ExoRole:reviewer"), "Base")
+        self.assertEqual(sb_role.resolve_bank_key("ExoRole:spec_tester"), "Base")
+        self.assertEqual(sb_role.resolve_bank_key("ExoRole:coordinator"), "Base")
+        with self.assertRaisesRegex(ValueError, "Unknown ExoRoleStance"):
+            sb_role.resolve_bank_key("ExoRole:not_a_real_role")
+        _, _, partial_role_eng = fresh_mini_engine(cartridge_bundle=role_manifest)
+        p_fork = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, TOK_END_MESSAGE]
+        partial_role_eng.prefill("ExoRole:implementer", token_batches=[p_fork], slot_id="src_impl", reset_kv=True)
+        fork_rep = partial_role_eng.clone_kv_slot_with_role(
+            "src_impl", "dst_unpop_rev", dst_role_bank="ExoRole:reviewer"
+        )
+        self.assertTrue(fork_rep["reprefilled"])
+        self.assertEqual(partial_role_eng._kv_slots["dst_unpop_rev"].role_bank, "Base")
+        partial_role_eng.prefill("Base", token_batches=[p_fork], slot_id="ref_base_rev", reset_kv=True)
+        self.assertTrue(
+            torch.allclose(
+                partial_role_eng._kv_slots["dst_unpop_rev"].last_logits,
+                partial_role_eng._kv_slots["ref_base_rev"].last_logits,
+                atol=1e-6,
+            )
+        )
+        partial_role_eng.close()
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
