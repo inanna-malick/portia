@@ -241,6 +241,54 @@ class TestCgs2WhiteningAndArms(unittest.TestCase):
             torch.allclose(gram_dict["inkling_diff_gram_2_over_n"], torch.outer(d0, d0) + torch.outer(d1, d1), atol=1e-12)
         )
 
+    def test_fibered_v_pin_preserves_issue_spec_eigenvalue_one_across_static_and_dynamic_ruts(self) -> None:
+        from inkling_worker.batching.gpu_deflator import GpuVisit41DeflationStepper
+
+        d = 64
+        mu_bg = torch.linspace(-0.2, 0.2, d, dtype=torch.float64)
+        # 3-entity issue spec (e.g. 3 named files/types) spanning basis coords 0..2 above mu_bg:
+        eye = torch.eye(d, dtype=torch.float64)
+        h_prompt = mu_bg.unsqueeze(0) + torch.stack(
+            [4.0 * eye[0] + 1.0 * eye[1], 3.0 * eye[1] - 0.5 * eye[2], 2.5 * eye[2] + 0.8 * eye[0]],
+            dim=0,
+        )
+        # Dead hunch mixes the issue spec (2*e0 + 1.5*e1) with wrong guess direction 3*e10:
+        dead_mix = 2.0 * eye[0] + 1.5 * eye[1] + 3.0 * eye[10]
+        q_raw = (dead_mix / torch.linalg.vector_norm(dead_mix)).unsqueeze(1)
+
+        # Un-fibered stepper bleeds energy out of the issue spec:
+        unfibered = GpuVisit41DeflationStepper(mu_bg=mu_bg, q_k=q_raw, gamma=1.0, max_tokens=8)
+        probe_state = (mu_bg + 2.0 * eye[0] + 1.5 * eye[1] + 3.0 * eye[10]).to(torch.float64)
+        out_unfib = unfibered.step_visit(41, probe_state) - mu_bg
+        self.assertLess(float(out_unfib[0].item()), 1.0)  # spec component e0 was damaged!
+
+        # Fibered stepper anchors V_pin (rank 3) on Turn-0 prompt prefill, then preserves 100% of V_pin:
+        fibered = GpuVisit41DeflationStepper(
+            mu_bg=mu_bg,
+            q_k=q_raw,
+            gamma=1.0,
+            max_tokens=8,
+            rut_cosine_threshold=0.95,
+            auto_deflate_on_rut=True,
+        )
+        fibered.observe_passive_turn_vector(h_prompt)
+        self.assertEqual(tuple(fibered.pin_q.shape), (d, 3))
+        self.assertLess(float((fibered.q_eff.T @ fibered.pin_q).abs().max().item()), 1e-13)
+
+        # Static + dynamic rut deflation kills e10 -> 0 while keeping (2*e0 + 1.5*e1) at eigenvalue 1.0!
+        rut_tok = mu_bg + 1.0 * eye[2] + 2.0 * eye[11]
+        _ = fibered.step_visit(41, rut_tok)
+        out_rut = fibered.step_visit(41, rut_tok) - mu_bg
+        self.assertAlmostEqual(float(out_rut[2].item()), 1.0, places=12)
+        self.assertAlmostEqual(float(out_rut[11].item()), 0.0, places=12)
+
+        out_fib = fibered.step_visit(41, probe_state) - mu_bg
+        self.assertAlmostEqual(float(out_fib[0].item()), 2.0, places=12)
+        self.assertAlmostEqual(float(out_fib[1].item()), 1.5, places=12)
+        self.assertAlmostEqual(float(out_fib[10].item()), 0.0, places=12)
+        c_vec = fibered.harvest_commitment_unit_vector()
+        self.assertLess(float((fibered.pin_q.T @ c_vec).abs().max().item()), 1e-13)
+
 
 if __name__ == "__main__":
     unittest.main()

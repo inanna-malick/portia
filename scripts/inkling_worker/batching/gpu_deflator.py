@@ -64,7 +64,12 @@ def _build_outlier_keep_mask_sync_free(
     return mask
 
 
-from worker_common.deflation import cgs2_append_column
+from worker_common.deflation import (
+    DEFAULT_PIN_SUBSPACE_RANK,
+    cgs2_append_column,
+    extract_whitened_pin_subspace,
+    project_columns_orthogonal_to_pin,
+)
 
 
 def append_cgs2_orthonormal_column(
@@ -186,6 +191,8 @@ class GpuVisit41DeflationStepper:
         sigma_inv_is_identity: bool | None = None,
         max_rut_lag: int = DEFAULT_MAX_RUT_LAG,
         prior_turn_history: Sequence[torch.Tensor] | torch.Tensor = (),
+        pin_q: torch.Tensor | None = None,
+        pin_subspace_rank: int = DEFAULT_PIN_SUBSPACE_RANK,
         device: torch.device | str | None = None,
         spec_sha16: str | None = None,
         armed: bool = True,
@@ -272,16 +279,30 @@ class GpuVisit41DeflationStepper:
         self.outlier_keep_mask: torch.Tensor = _build_outlier_keep_mask_sync_free(
             d_model, self.outlier_coords, dev
         )
+        self.pin_subspace_rank: int = max(0, index(pin_subspace_rank))
+        if pin_q is not None and int(pin_q.numel()) > 0:
+            pq = pin_q.detach().to(device=dev, dtype=torch.float64)
+            if pq.ndim != 2 or int(pq.shape[0]) != d_model:
+                raise ValueError(f"pin_q shape {tuple(pq.shape)} must be [D={d_model}, r_pin]")
+            self.pin_q: torch.Tensor = _orthonormalize_q_columns_sync_free(
+                pq, outlier_keep_mask=self.outlier_keep_mask, eps=1e-10
+            )
+        else:
+            self.pin_q = torch.empty((d_model, 0), dtype=torch.float64, device=dev)
 
         q_dev = q_k.detach().to(device=dev, dtype=torch.float64)
         if int(q_dev.shape[1]) == 0:
             self.q_eff: torch.Tensor = q_dev.contiguous()
-        elif assume_orthonormal_q and not self.outlier_coords:
+        elif assume_orthonormal_q and not self.outlier_coords and int(self.pin_q.shape[1]) == 0:
             self.q_eff = q_dev.contiguous()
         else:
+            if int(self.pin_q.shape[1]) > 0:
+                q_dev = project_columns_orthogonal_to_pin(
+                    q_dev, self.pin_q, keep_mask=self.outlier_keep_mask
+                )
             self.q_eff = _orthonormalize_q_columns_sync_free(
                 q_dev,
-                outlier_keep_mask=self.outlier_keep_mask if self.outlier_coords else None,
+                outlier_keep_mask=self.outlier_keep_mask if (self.outlier_coords or int(self.pin_q.shape[1]) > 0) else None,
                 eps=1e-10,
             )
 
@@ -336,6 +357,7 @@ class GpuVisit41DeflationStepper:
         max_tokens: int = DEFAULT_DEFLATOR_STEM_TOKENS,
         stem_tokens: int | None = None,
         prior_turn_history: Sequence[torch.Tensor] | torch.Tensor = (),
+        pin_q: torch.Tensor | None = None,
         blob_store: Any = None,
     ) -> GpuVisit41DeflationStepper | None:
         """Construct an armed `GpuVisit41DeflationStepper` from `Visit41DeflationWireSpec` JSON, CAS blob, or `.safetensors`."""
@@ -439,10 +461,11 @@ class GpuVisit41DeflationStepper:
             sigma_inv_is_identity=sigma_inv_is_identity,
             max_rut_lag=max_rut_lag,
             prior_turn_history=prior_turn_history,
+            pin_q=pin_q,
             device=dev,
             spec_sha16=spec_sha16,
             armed=True,
-            assume_orthonormal_q=True,
+            assume_orthonormal_q=(pin_q is None or int(pin_q.numel()) == 0),
         )
 
     @property
@@ -578,6 +601,9 @@ class GpuVisit41DeflationStepper:
         if k_cap <= 0:
             return
         v = cand_vec * self.outlier_keep_mask
+        if int(self.pin_q.shape[1]) > 0:
+            v = v - self.pin_q @ (self.pin_q.T @ v)
+            v = v - self.pin_q @ (self.pin_q.T @ v)
         if int(self.q_eff.shape[1]) > 0:
             v = v - self.q_eff @ (self.q_eff.T @ v)
             v = v - self.q_eff @ (self.q_eff.T @ v)
@@ -736,14 +762,41 @@ class GpuVisit41DeflationStepper:
         self._turn_steps += 1
         return row_out
 
+    def pin_prompt_subspace_if_unset(self, h_prompt: torch.Tensor) -> torch.Tensor:
+        """Anchor `V_pin` (`top r <= pin_subspace_rank` SVD columns of Turn-0 prompt tokens) once per slot."""
+        if self.pin_subspace_rank <= 0 or int(self.pin_q.shape[1]) > 0:
+            return self.pin_q
+        rows = h_prompt.reshape(-1, self.d_model)
+        if int(rows.shape[0]) < 2:
+            return self.pin_q
+        self.pin_q = extract_whitened_pin_subspace(
+            rows,
+            mu_bg=self.mu_bg,
+            outlier_keep_mask=self.outlier_keep_mask,
+            sigma_inv_sqrt=self.sigma_inv_sqrt,
+            sigma_inv_is_identity=self.sigma_inv_is_identity,
+            max_rank=self.pin_subspace_rank,
+        )
+        if int(self.pin_q.shape[1]) > 0 and int(self.q_eff.shape[1]) > 0:
+            q_proj = project_columns_orthogonal_to_pin(
+                self.q_eff, self.pin_q, keep_mask=self.outlier_keep_mask
+            )
+            self.q_eff = _orthonormalize_q_columns_sync_free(
+                q_proj, outlier_keep_mask=self.outlier_keep_mask, eps=1e-10
+            )
+        return self.pin_q
+
     def observe_passive_turn_vector(
         self,
         h: torch.Tensor,
         *,
         track_intra_step: bool = True,
     ) -> None:
-        """Observe `Visit-41` `resid_post` passively on GPU (Stage B / post-stem) with `0` host syncs."""
-        last_row = h.reshape(-1, self.d_model)[-1]
+        """Observe `Visit-41` `resid_post` passively on GPU (pinning `V_pin` on Turn-0 prompt prefill)."""
+        flat = h.reshape(-1, self.d_model)
+        if int(flat.shape[0]) >= 2:
+            self.pin_prompt_subspace_if_unset(flat)
+        last_row = flat[-1]
         self._record_whitened_step_gpu(
             last_row,
             in_commitment_window=False,
@@ -841,10 +894,14 @@ class GpuVisit41DeflationStepper:
         return self.step_visit(visit_idx, resid_post, active_thinking=True, track_intra_step=True)
 
     def harvest_commitment_unit_vector(self) -> torch.Tensor:
-        """Return unit `[D]` `fp64` commitment vector on GPU from `commitment_v_sum` (`0..stem_tokens`, `0` syncs)."""
+        """Return unit `[D]` `fp64` commitment vector inside `V_pin^perp` from `commitment_v_sum` (`0` syncs)."""
         if self._commitment_steps <= 0:
             return torch.zeros_like(self.commitment_v_sum)
         avg = self.commitment_v_sum / float(self._commitment_steps)
+        if int(self.pin_q.shape[1]) > 0:
+            avg = project_columns_orthogonal_to_pin(
+                avg, self.pin_q, keep_mask=self.outlier_keep_mask
+            )
         norm = torch.linalg.vector_norm(avg)
         return torch.where(
             torch.isfinite(norm) & (norm > 1e-12),

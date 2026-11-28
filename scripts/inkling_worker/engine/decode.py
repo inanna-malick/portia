@@ -296,7 +296,11 @@ class _TurnDecode:
                             )
                         v_res.hidden_states = h_out
                     elif has_passive_v41 and deflator is not None and v_step == deflator.target_visit:
-                        deflator.observe_passive_turn_vector(h_out[:, -1:, :])
+                        deflator.observe_passive_turn_vector(h_out)
+                        if slot.visit41_pin_basis_cpu is None and int(deflator.pin_q.shape[1]) > 0:
+                            slot.visit41_pin_basis_cpu = (
+                                deflator.pin_q.detach().to(device="cpu", dtype=self.torch.float64).contiguous()
+                            )
 
                     if v_step in site_targets or v_step in layer_targets:
                         rec: dict[str, list[float]] = {"pre_mlp": _vec_last(z_pre)}
@@ -421,6 +425,7 @@ class _TurnDecode:
                 slot.session_token_banks.clear()
                 slot.role_bank = _pkg.BASE_BANK
                 slot.visit41_turn_history.clear()
+                slot.visit41_pin_basis_cpu = None
                 slot.last_step_token_ids.clear()
                 slot.last_captured_sites.clear()
                 slot.last_captured_layers.clear()

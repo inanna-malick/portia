@@ -300,6 +300,7 @@ class _SnapshotReplay:
             sigma_inv_is_identity=sigma_inv_is_identity,
             max_rut_lag=eff_max_rut_lag,
             prior_turn_history=prior_v41_hist,
+            pin_q=getattr(slot, "visit41_pin_basis_cpu", None),
             device=self.device,
             armed=True,
             assume_orthonormal_q=False,

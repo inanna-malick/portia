@@ -221,6 +221,10 @@ class _OptionCReceipt:
                 self.slot.visit41_turn_history.append(summary.turn_vector_cpu)
                 if len(self.slot.visit41_turn_history) > 16:
                     del self.slot.visit41_turn_history[: len(self.slot.visit41_turn_history) - 16]
+            if getattr(self.slot, "visit41_pin_basis_cpu", None) is None and int(self.deflator.pin_q.shape[1]) > 0:
+                self.slot.visit41_pin_basis_cpu = (
+                    self.deflator.pin_q.detach().to(device="cpu", dtype=self.eng.torch.float64).contiguous()
+                )
             self.eng.last_visit41_telemetry = {
                 "steps_applied": summary.steps_applied,
                 "rut_events": summary.rut_events,

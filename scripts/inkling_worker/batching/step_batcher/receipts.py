@@ -579,6 +579,8 @@ class _SiblingsReceipts:
                     if len(v41_hist_k) > 16:
                         del v41_hist_k[: len(v41_hist_k) - 16]
                 child_slot.visit41_turn_history = v41_hist_k
+                if self.slot_pin_q is not None:
+                    child_slot.visit41_pin_basis_cpu = self.slot_pin_q.detach().clone()
                 self.eng._save_auto_boundary_snapshot(child_slot)
                 post_snap_id = self.base_turn.get("save_post_turn_snapshot")
                 if post_snap_id is not None and str(post_snap_id).strip():

@@ -13,6 +13,7 @@ import torch
 from ..banks import INKLING_2_MINI_HIDDEN_SIZE, DiscoveryArm
 
 DEFAULT_CARRIER_SPIKE_RMS_CLIP: float = 6.0
+DEFAULT_PIN_SUBSPACE_RANK: int = 4
 EMPIRICAL_OUTLIER_COORDS: tuple[int, ...] = (
     2027,
     1943,
@@ -455,3 +456,66 @@ def validate_discovery_arm_and_gamma(raw_arm: str | None, gamma: float | None) -
     if not math.isfinite(eff_gamma) or eff_gamma <= 0.0:
         raise ValueError(f"gamma ({gamma}) for arm={arm_str!r} must be finite and > 0.0")
     return arm_str, eff_gamma
+
+
+def project_columns_orthogonal_to_pin(
+    v_or_q: torch.Tensor,
+    pin_q: torch.Tensor | None,
+    *,
+    keep_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply 2-pass `CGS2` `(I - pin_q @ pin_q.T)` to `[D]` or `[D, r]` in the whitened chart."""
+    if pin_q is None or int(pin_q.numel()) == 0 or int(v_or_q.numel()) == 0:
+        return v_or_q
+    p = pin_q.to(device=v_or_q.device, dtype=torch.float64)
+    w = v_or_q.to(dtype=torch.float64)
+    if keep_mask is not None:
+        km = keep_mask.to(device=v_or_q.device, dtype=torch.float64)
+        w = (w * km) if w.ndim == 1 else (w * km.unsqueeze(1))
+    w = w - p @ (p.T @ w)
+    w = w - p @ (p.T @ w)
+    if keep_mask is not None:
+        w = (w * km) if w.ndim == 1 else (w * km.unsqueeze(1))
+    return w.to(dtype=v_or_q.dtype)
+
+
+def extract_whitened_pin_subspace(
+    h_prompt: torch.Tensor,
+    *,
+    mu_bg: torch.Tensor,
+    outlier_keep_mask: torch.Tensor,
+    sigma_inv_sqrt: torch.Tensor | None = None,
+    sigma_inv_is_identity: bool = True,
+    max_rank: int = DEFAULT_PIN_SUBSPACE_RANK,
+) -> torch.Tensor:
+    """Extract top `r <= max_rank` orthonormal `[D, r]` right-singular columns (`V_pin`) across Turn-0
+    issue tokens inside the exact `(h - mu_bg) * outlier_keep_mask` whitened coordinate chart."""
+    d_model = int(mu_bg.shape[0])
+    dev = mu_bg.device
+    if max_rank <= 0 or int(h_prompt.numel()) == 0:
+        return torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+    rows = h_prompt.detach().reshape(-1, d_model).to(device=dev, dtype=torch.float64)
+    km = outlier_keep_mask.to(device=dev, dtype=torch.float64)
+    centered = (rows - mu_bg.to(device=dev, dtype=torch.float64)) * km
+    if not sigma_inv_is_identity and sigma_inv_sqrt is not None:
+        inv_sq = sigma_inv_sqrt.to(device=dev, dtype=torch.float64)
+        whitened = (centered * inv_sq) if inv_sq.ndim == 1 else (centered @ inv_sq.T)
+        whitened = whitened * km
+    else:
+        whitened = centered
+    r_cap = min(int(max_rank), int(whitened.shape[0]), d_model)
+    if r_cap <= 0:
+        return torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+    _, s_vals, vh = torch.linalg.svd(whitened, full_matrices=False)
+    s0 = float(s_vals[0].detach().cpu().item()) if int(s_vals.numel()) > 0 else 0.0
+    if not math.isfinite(s0) or s0 <= 1e-12:
+        return torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+    keep_rows = [
+        vh[i]
+        for i in range(min(r_cap, int(s_vals.shape[0])))
+        if float(s_vals[i].detach().cpu().item()) > 1e-7 * s0
+    ]
+    if not keep_rows:
+        return torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+    q_pin, _ = orthonormalize_rows_cgs2(torch.stack(keep_rows, dim=0), keep_mask=km, rank_tol=1e-10)
+    return q_pin.contiguous()

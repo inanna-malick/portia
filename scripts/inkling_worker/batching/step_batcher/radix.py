@@ -332,6 +332,7 @@ class _SiblingsRequest:
             )
 
         self.prior_v41_hist = list(self.slot.visit41_turn_history)
+        self.slot_pin_q = getattr(self.slot, "visit41_pin_basis_cpu", None)
         self.has_custom_whitener = False
         self.mu_dev = _pkg.torch.zeros((self.d_model,), dtype=_pkg.torch.float64, device=self.dev)
         self.sigma_inv_sqrt_dev: torch.Tensor | None = None

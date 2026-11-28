@@ -18,6 +18,7 @@ from .causal_swap import (
 )
 from .cgs2 import (
     DEFAULT_CARRIER_SPIKE_RMS_CLIP,
+    DEFAULT_PIN_SUBSPACE_RANK,
     EMPIRICAL_OUTLIER_COORDS,
     WhitenerState,
     build_retained_keep_mask,
@@ -25,8 +26,10 @@ from .cgs2 import (
     compute_sigma_factors,
     compute_sigma_sqrt_from_inv_sqrt,
     derive_lane_seed,
+    extract_whitened_pin_subspace,
     fit_ledoit_wolf,
     orthonormalize_rows_cgs2,
+    project_columns_orthogonal_to_pin,
     project_whitened_deflation,
     resolve_outlier_coords_for_dim,
     sample_sham_orthonormal_basis,

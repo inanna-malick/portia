@@ -559,6 +559,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             slot.session_token_ids.clear()
             slot.session_token_banks.clear()
             slot.visit41_turn_history.clear()
+            slot.visit41_pin_basis_cpu = None
         self._kv_slots.clear()
         self._kv_slots["default"] = self._new_slot_state()
         self._active_kv_slot_id = "default"
