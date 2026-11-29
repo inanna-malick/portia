@@ -48,8 +48,7 @@ impl StructuralScores {
             .iter()
             .filter(|r| {
                 tree.lineage_to(r.node_id)
-                    .iter()
-                    .all(|n| !ungraded.contains(&n.node_id()))
+                    .is_ok_and(|lineage| lineage.iter().all(|n| !ungraded.contains(&n.node_id())))
             })
             .map(|r| (r.node_id, r.verdict.is_pass() && r.lineage.unbroken()))
             .collect();

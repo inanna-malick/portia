@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn forest_topology_is_checked_on_load_and_on_lineage_traversal() {
+    let mut forest = shared_eval_portfolio()[0].clone();
+    forest.nodes.truncate(3);
+    for (index, node) in forest.nodes.iter_mut().enumerate() {
+        node.coord.node_id = index;
+        node.coord.depth = usize::from(index == 2);
+        node.coord.parent_node_id = (index == 2).then_some(1);
+    }
+    let load = |tree: &ScenarioBranchTree| serde_json::from_value::<ScenarioBranchTree>(serde_json::to_value(tree).unwrap());
+    assert!(load(&forest).unwrap().validate_topology().is_ok());
+    assert_eq!(forest.lineage_to(2).unwrap(), vec![&forest.nodes[1], &forest.nodes[2]]);
+    assert!(forest.lineage_to(forest.nodes.len()).is_err());
+    for (id, parent, depth) in [
+        (0, None, 0), (1, Some(1), 1), (1, Some(2), 1), (1, Some(99), 1),
+        (1, None, 1), (1, Some(0), 0), (1, Some(0), 2),
+    ] {
+        let mut broken = forest.clone();
+        broken.nodes[1].coord = BranchNodeCoord {
+            node_id: id, parent_node_id: parent, depth, ..broken.nodes[1].coord
+        };
+        assert!(broken.validate_topology().is_err());
+        assert!(load(&broken).is_err());
+        assert!(broken.lineage_to(2).is_err());
+    }
+}
+
+#[test]
 fn topology_floor_and_xhard_overrides_apply_to_intrinsic_tasks() {
     use portia_nursery::EvalDifficultyTier::{Easy, Hard, Medium, XHard};
 

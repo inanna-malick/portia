@@ -225,7 +225,7 @@ impl NurseryCommandMode {
                 "--save-subagent-twin-json conflicts with --save-bank-json: overlapping destinations"
             );
             for (flag, path) in [("--out-json", &out_json), ("--out-md", &out_md), ("--failures-jsonl", &failures_jsonl),
-                ("--progress-file", &progress_file), ("--trace-jsonl", &trace_jsonl), ("--cartridge", &cartridge)] {
+                ("--trace-jsonl", &trace_jsonl), ("--cartridge", &cartridge)] {
                 if let Some(path) = path {
                     let dest = output_destination(path)?;
                     ensure!(dest != twin_dest && dest != human_dest, "{flag} conflicts with a twinned bank destination");
@@ -239,13 +239,15 @@ impl NurseryCommandMode {
             ensure!(beam_width.is_none_or(|width| width == 0), "--beam-width would prune rooms selected by --difficulty-tier");
         }
         if let Some(path) = &progress_file {
-            let destination = std::path::absolute(path)?;
+            let destination = output_destination(path)?;
             for (flag, other) in [
                 ("--out-json", &out_json),
                 ("--out-md", &out_md),
                 ("--failures-jsonl", &failures_jsonl),
                 ("--load-bank-json", &load_bank_json),
                 ("--save-bank-json", &save_bank_json),
+                ("--save-subagent-twin-json", &save_subagent_twin_json),
+                ("--playtest-dir", &playtest_dir),
                 ("--oracle-capture-out", &oracle_capture_out),
                 ("--from-report-json", &from_report_json),
                 ("--canary-bank-json", &canary_bank_json),
@@ -254,7 +256,7 @@ impl NurseryCommandMode {
             ] {
                 if let Some(other) = other {
                     ensure!(
-                        destination != std::path::absolute(other)?,
+                        destination != output_destination(other)?,
                         "--progress-file {} conflicts with {flag}",
                         path.display()
                     );

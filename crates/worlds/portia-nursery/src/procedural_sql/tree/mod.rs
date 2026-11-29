@@ -230,10 +230,39 @@ pub struct ScenarioBranchTree {
     pub world: ProceduralSqlWorld,
     pub branch_factor: usize,
     pub max_depth: usize,
+    #[serde(deserialize_with = "deserialize_nodes")]
     pub nodes: Vec<ScenarioBranchNode>,
 }
 
+fn deserialize_nodes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<ScenarioBranchNode>, D::Error> {
+    let nodes = Vec::deserialize(deserializer)?;
+    validate_nodes(&nodes).map_err(serde::de::Error::custom)?;
+    Ok(nodes)
+}
+
+fn validate_coord(nodes: &[ScenarioBranchNode], index: usize) -> anyhow::Result<()> {
+    let coord = nodes[index].coord;
+    anyhow::ensure!(coord.node_id == index, "node {index} has non-dense id {}", coord.node_id);
+    match coord.parent_node_id {
+        None => anyhow::ensure!(coord.depth == 0, "root {index} has depth {}", coord.depth),
+        Some(parent) => {
+            anyhow::ensure!(parent < index, "node {index} has non-preceding parent {parent}");
+            anyhow::ensure!(coord.depth.checked_sub(1) == Some(nodes[parent].depth()),
+                "node {index} depth {} inconsistent with parent {parent}", coord.depth);
+        }
+    }
+    Ok(())
+}
+
+fn validate_nodes(nodes: &[ScenarioBranchNode]) -> anyhow::Result<()> {
+    (0..nodes.len()).try_for_each(|index| validate_coord(nodes, index))
+}
+
 impl ScenarioBranchTree {
+    pub fn validate_topology(&self) -> anyhow::Result<()> {
+        validate_nodes(&self.nodes)
+    }
+
     /// Materialize named rooms again with blind domain nouns and the discovery history
     /// produced by each newly synthesized parent. Existing blind sessions retain their prose.
     pub fn regenerate_sessions_as_blind(&mut self, root_ids: &std::collections::BTreeSet<usize>) {
@@ -306,16 +335,18 @@ impl ScenarioBranchTree {
             .collect()
     }
 
-    #[must_use]
-    pub fn lineage_to(&self, node_id: usize) -> Vec<&ScenarioBranchNode> {
+    pub fn lineage_to(&self, node_id: usize) -> anyhow::Result<Vec<&ScenarioBranchNode>> {
+        anyhow::ensure!(node_id < self.nodes.len(), "node {node_id} not found in tree {}", self.tree_id);
         let mut chain = Vec::new();
-        let mut cur = self.nodes.get(node_id);
-        while let Some(node) = cur {
+        let mut current = Some(node_id);
+        while let Some(index) = current {
+            validate_coord(&self.nodes, index)?;
+            let node = &self.nodes[index];
             chain.push(node);
-            cur = node.coord.parent_node_id.and_then(|pid| self.nodes.get(pid));
+            current = node.parent_node_id();
         }
         chain.reverse();
-        chain
+        Ok(chain)
     }
 
     /// Project a `HumanColleague` [`ScenarioBranchTree`] onto its `1:1` [`InteractionChannel::SubagentIpc`]

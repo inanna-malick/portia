@@ -264,7 +264,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
     target_nid: usize,
     bank_policy: &BankResolutionPolicy,
 ) -> Result<NodeParentFrontier> {
-    let lineage = tree.lineage_to(target_nid);
+    let lineage = tree.lineage_to(target_nid)?;
     let ancestor_count = lineage.len().saturating_sub(1);
     if ancestor_count == 0 {
         return Ok(NodeParentFrontier::root());

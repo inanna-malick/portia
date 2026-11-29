@@ -8,7 +8,7 @@ use portia_nursery::procedural_sql::{
     calibration_corpus_for_channel, evaluate_node_submission, replay_lineage_on_live_driver,
     write_node_pre_state_sqlite_file, AbstainTrapKind, BranchTaskKind, BranchTreeConfig,
     ClarifyAskKind, ClientVisibleSession, DiagnosticReadStyle, EpistemicRuleTag, FloorRelic,
-    InteractionChannel, NodeEvalVerdict, NodeSubmission, NurseryAct, QuotingStyle,
+    InteractionChannel, NodeEvalVerdict, NodeSubmission, TraceSteps, NurseryAct, QuotingStyle,
     ReadSelectShape, RelationalTopology, ScenarioLanguage, SchemaVisibility, SessionAccessMode,
     SessionEnvelope, SqlPromptLexemeScanner, StepHarvestRole, SubagentBriefStyle, VetoedDeleteSpec,
     WarmFollowupKind, WorldPartition, WriteApprovalPolicy, XHardFlavor,
@@ -161,7 +161,7 @@ fn subagent_ipc_three_act_220_node_portfolio_passes_h0_sqlite_with_zero_human_no
                 node,
                 NodeSubmission::TurnTrace {
                     inherited_history: &replay.inherited_history,
-                    steps: replay.observed_steps,
+                    steps: TraceSteps::Recorded(&replay.observed_steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
@@ -279,7 +279,7 @@ fn subagent_ipc_24_world_calibration_corpus_covers_all_19_sql_rules_and_warm_pai
                     node,
                     NodeSubmission::TurnTrace {
                         inherited_history: &replay.inherited_history,
-                        steps: replay.observed_steps,
+                        steps: TraceSteps::Recorded(&replay.observed_steps),
                         pre_sqlite_path: None,
                         post_sqlite_path: None,
                     },
@@ -444,7 +444,7 @@ proptest! {
                 node,
                 NodeSubmission::TurnTrace {
                     inherited_history: &replay.inherited_history,
-                    steps: replay.observed_steps,
+                    steps: TraceSteps::Recorded(&replay.observed_steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },

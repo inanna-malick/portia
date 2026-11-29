@@ -135,15 +135,15 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
     let mut scheduled = Vec::new();
     for base_tree in candidate_trees(cfg)? {
         if let Some(id) = cfg.only_node {
-            ensure!(!base_tree.lineage_to(id).is_empty(),
+            ensure!(id < base_tree.nodes.len(),
                 "--only-node {id} does not exist in episode {} ({}, {} nodes)",
                 base_tree.episode_index, base_tree.tree_id, base_tree.nodes.len());
         }
         let allowed_nodes = if cfg.only_node.is_some() || !cfg.difficulty_tiers.is_empty() {
-            let ids: BTreeSet<_> = base_tree.nodes.iter()
-                .filter(|node| is_selected(cfg, node.node_id(), node.difficulty_tier(&base_tree.world)))
-                .flat_map(|node| base_tree.lineage_to(node.node_id()))
-                .map(|ancestor| ancestor.node_id()).collect();
+            let mut ids = BTreeSet::new();
+            for node in base_tree.nodes.iter().filter(|node| is_selected(cfg, node.node_id(), node.difficulty_tier(&base_tree.world))) {
+                ids.extend(base_tree.lineage_to(node.node_id())?.iter().map(|ancestor| ancestor.node_id()));
+            }
             if ids.is_empty() { continue; }
             Some(ids)
         } else {

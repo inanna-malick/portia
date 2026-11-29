@@ -22,7 +22,7 @@ pub use procedural_sql::{
     stratified_world_spec, stratified_world_spec_for_band,
     write_node_pre_state_sqlite_file, AbstainTrapKind, BranchStance, BranchTaskKind,
     BranchTreeConfig, ClarifyAskKind, DmlOperationKind, EnglishPromptOpening, EpistemicRuleTag,
-    EvalDifficultyTier, LineageReplayReceipt, ModifierCard, NodeEvalVerdict, NodeOracleSpec, NodeSubmission,
+    EvalDifficultyTier, LineageReplayReceipt, ModifierCard, NodeEvalVerdict, NodeOracleSpec, NodeSubmission, TraceSteps,
     NurseryAct, ObservedTurnStep, OutcomeFact, PersonaCard, PkStorageKind, PrimaryKeyColumns, PrimaryKeyValue,
     ProceduralSqlWorld, ProceduralWorldSpec, PromptContract, QuotingStyle, ReadSelectShape, ReferenceTurnStep,
     RelationalTopology, RequiredIdent, ScenarioBranchNode, ScenarioBranchTree, ScenarioOutcomeStatus,

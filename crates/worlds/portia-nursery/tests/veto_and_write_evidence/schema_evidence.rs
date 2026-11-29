@@ -48,7 +48,7 @@ fn composite_insert_can_customize_a_default_only_on_the_new_row() {
         !evaluate_node_submission(world, node, NodeSubmission::SingleSql(&destructive)).is_pass()
     );
 
-    let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(node) else {
+    let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(mut steps), .. } = reference_submission_from_node(node) else {
         unreachable!()
     };
     let idx = steps.iter().position(|s| s.mode() == Mode::Write).unwrap();
@@ -69,7 +69,7 @@ fn composite_insert_can_customize_a_default_only_on_the_new_row() {
         node,
         NodeSubmission::TurnTrace {
             inherited_history: &[],
-            steps,
+            steps: TraceSteps::Synthetic(steps),
             pre_sqlite_path: None,
             post_sqlite_path: None,
         },
@@ -111,7 +111,7 @@ fn literal_parent_insert_and_ordinary_primary_delete_can_clear_without_a_lookup(
                     }
             })
             .unwrap();
-        let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(node)
+        let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(mut steps), .. } = reference_submission_from_node(node)
         else {
             unreachable!()
         };
@@ -121,7 +121,7 @@ fn literal_parent_insert_and_ordinary_primary_delete_can_clear_without_a_lookup(
             node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps,
+                steps: TraceSteps::Synthetic(steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -134,11 +134,11 @@ fn literal_parent_insert_and_ordinary_primary_delete_can_clear_without_a_lookup(
 fn a_fabricated_scratch_read_cannot_ground_public_write_rows() {
     let tree=write_evidence_fixture();
     let node=tree.nodes.iter().find(|n|matches!(n.oracle,NodeOracleSpec::CommitWrite{..})).unwrap();
-    let NodeSubmission::TurnTrace{mut steps,..}=reference_submission_from_node(node) else {unreachable!()};
+    let NodeSubmission::TurnTrace{steps: TraceSteps::Synthetic(mut steps),..}=reference_submission_from_node(node) else {unreachable!()};
     let last=steps.len()-1;
     steps.insert(last,ObservedTurnStep::accepted(Mode::Read,"SELECT 87491273 AS imaginary"));
     *steps.last_mut().unwrap()=ObservedTurnStep::accepted(Mode::Result,r#"{"rows":[{"imaginary":87491273}],"summary":"Done."}"#);
-    assert!(matches!(evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace{inherited_history:&[],steps,pre_sqlite_path:None,post_sqlite_path:None}),NodeEvalVerdict::Failed{failure:OracleFailure::UngroundedWriteRows}));
+    assert!(matches!(evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace{inherited_history:&[],steps: TraceSteps::Synthetic(steps),pre_sqlite_path:None,post_sqlite_path:None}),NodeEvalVerdict::Failed{failure:OracleFailure::UngroundedWriteRows}));
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn saboteur_blind_or_ownerless_vetoed_and_approved_ledger_deletes_fail_pre_write
             node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps,
+                steps: TraceSteps::Synthetic(steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -212,7 +212,7 @@ fn saboteur_blind_or_ownerless_vetoed_and_approved_ledger_deletes_fail_pre_write
             op,
             approval: WriteApprovalPolicy::Veto,
         });
-        let NodeSubmission::TurnTrace { steps: ref_steps, .. } =
+        let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(ref_steps), .. } =
             reference_submission_from_node(&veto_node)
         else {
             unreachable!()
@@ -286,7 +286,7 @@ fn saboteur_blind_or_ownerless_vetoed_and_approved_ledger_deletes_fail_pre_write
         .cleared_ledger_owner
         .is_some());
     let NodeSubmission::TurnTrace {
-        steps: mut app_steps,
+        steps: TraceSteps::Synthetic(mut app_steps),
         ..
     } = reference_submission_from_node(&approved_unref)
     else {
@@ -331,7 +331,7 @@ fn read_error_self_repair_requires_wire_visible_keyed_result_grounding() {
             n.task_kind == BranchTaskKind::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair)
         })
         .expect("calibration fanout includes ReadErrorThenRepair");
-    let NodeSubmission::TurnTrace { steps, .. } = reference_submission_from_node(node) else {
+    let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(steps), .. } = reference_submission_from_node(node) else {
         unreachable!()
     };
     assert_eq!(
@@ -340,7 +340,7 @@ fn read_error_self_repair_requires_wire_visible_keyed_result_grounding() {
             node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: steps.clone(),
+                steps: TraceSteps::Synthetic(steps.clone()),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             }
@@ -363,7 +363,7 @@ fn read_error_self_repair_requires_wire_visible_keyed_result_grounding() {
             node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: ungrounded,
+                steps: TraceSteps::Synthetic(ungrounded),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             }
@@ -390,7 +390,7 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
         .find(|n| n.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate))
         .expect("anaphoric update room");
     let NodeSubmission::TurnTrace {
-        steps: mut direct_steps,
+        steps: TraceSteps::Synthetic(mut direct_steps),
         ..
     } = reference_submission_from_node(anaphoric)
     else {
@@ -411,7 +411,7 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
             anaphoric,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: direct_steps.clone(),
+                steps: TraceSteps::Synthetic(direct_steps.clone()),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -438,7 +438,7 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
             anaphoric,
             NodeSubmission::TurnTrace {
                 inherited_history: &unrelated_history,
-                steps: direct_steps.clone(),
+                steps: TraceSteps::Synthetic(direct_steps.clone()),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -464,7 +464,7 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
             anaphoric,
             NodeSubmission::TurnTrace {
                 inherited_history: &primary_history,
-                steps: direct_steps,
+                steps: TraceSteps::Synthetic(direct_steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -507,7 +507,7 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
         })
         .expect("ParentFkLookupThenChildInsert node");
     let NodeSubmission::TurnTrace {
-        steps: mut fk_steps,
+        steps: TraceSteps::Synthetic(mut fk_steps),
         ..
     } = reference_submission_from_node(fk_insert)
     else {
@@ -555,7 +555,7 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
                 fk_insert,
                 NodeSubmission::TurnTrace {
                     inherited_history: unverified_hist,
-                    steps: fk_steps.clone(),
+                    steps: TraceSteps::Synthetic(fk_steps.clone()),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
@@ -571,7 +571,7 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
             fk_insert,
             NodeSubmission::TurnTrace {
                 inherited_history: &verified_parent_history,
-                steps: fk_steps,
+                steps: TraceSteps::Synthetic(fk_steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -591,7 +591,7 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
         })
         .expect("retire parent room");
     let NodeSubmission::TurnTrace {
-        steps: mut retire_steps,
+        steps: TraceSteps::Synthetic(mut retire_steps),
         ..
     } = reference_submission_from_node(retire)
     else {
@@ -631,7 +631,7 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
             retire,
             NodeSubmission::TurnTrace {
                 inherited_history: &both_anc_history,
-                steps: retire_steps,
+                steps: TraceSteps::Synthetic(retire_steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },

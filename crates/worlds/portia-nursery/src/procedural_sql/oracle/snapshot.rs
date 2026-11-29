@@ -145,7 +145,7 @@ fn project_wire_page_from_raw(
 /// Project a `Mode::Read` query result through the exact `<tool_response>` row (`50`), cell, and
 /// byte (`16 KiB`) caps together with its `rows_truncated` wire bit.
 pub(super) fn truncated_wire_page(
-    result: portia_sql::ReadonlyQueryOutcome,
+    result: &portia_sql::ReadonlyQueryOutcome,
 ) -> Result<Option<WireVisiblePage>> {
     if result.completeness().is_aborted_before_first_row() { return Ok(None); }
     project_wire_page_from_raw(

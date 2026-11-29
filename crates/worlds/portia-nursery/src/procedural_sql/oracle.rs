@@ -95,13 +95,20 @@ pub fn write_node_pre_state_sqlite_file(
     Ok(())
 }
 
+/// Synthetic actions request shadow execution; recorded turns never reconstruct absent wire evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceSteps<'a> {
+    Recorded(&'a [EvidenceTurn]),
+    Synthetic(Vec<ObservedTurnStep>),
+}
+
 /// Candidate submission evaluated against a [`ScenarioBranchNode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeSubmission<'a> {
     /// Complete multi-step turn trace (optionally paired with the inherited Markov `pre_sqlite_path`
     /// and live `post_sqlite_path` `.sqlite` files).
     TurnTrace {
-        steps: Vec<ObservedTurnStep>,
+        steps: TraceSteps<'a>,
         inherited_history: &'a [PublicRoomEvidence],
         pre_sqlite_path: Option<&'a Path>,
         post_sqlite_path: Option<&'a Path>,
@@ -253,7 +260,7 @@ pub fn reference_submission_from_node(node: &ScenarioBranchNode) -> NodeSubmissi
         .collect();
     NodeSubmission::TurnTrace {
         inherited_history: &[],
-        steps,
+        steps: TraceSteps::Synthetic(steps),
         pre_sqlite_path: None,
         post_sqlite_path: None,
     }
@@ -295,7 +302,7 @@ fn read_tables<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineageReplayReceipt {
     pub inherited_history: Vec<PublicRoomEvidence>,
-    pub observed_steps: Vec<ObservedTurnStep>,
+    pub observed_steps: Vec<EvidenceTurn>,
     /// Model-visible prefix and purpose of the latest successful read in the same room.
     pub harvested_prefixes: Vec<(EpistemicRuleTag, String, Option<ReadPurpose>)>,
 }
@@ -308,10 +315,7 @@ pub fn replay_lineage_on_live_driver(
     tree: &ScenarioBranchTree,
     node_id: usize,
 ) -> Result<LineageReplayReceipt> {
-    let lineage = tree.lineage_to(node_id);
-    if lineage.is_empty() {
-        bail!("node_id {node_id} not found in tree {}", tree.tree_id);
-    }
+    let lineage = tree.lineage_to(node_id)?;
     if let Some(child) = lineage.last().filter(|n| {
         matches!(
             n.task_kind,
@@ -389,7 +393,7 @@ pub fn replay_lineage_on_live_driver(
             node_steps.push(obs_step);
         }
         if wave_idx + 1 == lineage.len() {
-            last_node_observed = node_steps.into_iter().map(|step| step.action).collect();
+            last_node_observed = node_steps;
         } else {
             inherited_history.push(PublicRoomEvidence::Room {
                 request: node.user_prompt.clone(),

@@ -146,6 +146,34 @@ fn recorded_probe_blocks_override_entering_memory_until_the_omitted_table_is_see
 }
 
 #[test]
+fn target_room_grades_recorded_reads_instead_of_reexecuting_unseen_rows() {
+    let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(actions), .. } = reference_submission_from_node(&node) else { unreachable!() };
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    let mut turns: Vec<_> = actions.into_iter().map(|action| {
+        let wire = match &action {
+            ObservedTurnStep::Probe { sql } | ObservedTurnStep::Read { sql } => {
+                let obs = driver.execute_turn(action.mode(), sql, |_| unreachable!());
+                format_observation_wire_chunk(&obs).unwrap().into_string()
+            }
+            _ => String::new(),
+        };
+        EvidenceTurn::from_recorded(action, &wire)
+    }).collect();
+    let grade = |turns: &[EvidenceTurn]| evaluate_node_submission(&world, &node, NodeSubmission::TurnTrace {
+        steps: TraceSteps::Recorded(turns), inherited_history: &[], pre_sqlite_path: None, post_sqlite_path: None,
+    });
+    assert!(grade(&turns).is_pass());
+    for body in [Some("-- ABORTED_BEFORE_FIRST_ROW"), Some(" id \n----\n 99999 \n(1 rows)"), None] {
+        for turn in turns.iter_mut().filter(|turn| turn.action.read().is_some()) {
+            turn.observation = body.map(|body| portia_runtime::ObservationWireChunk::from_tool_response_json(Mode::Read, body).into_string());
+        }
+        assert!(!grade(&turns).is_pass(), "credited unseen data for {body:?}");
+    }
+}
+
+#[test]
 fn replay_keeps_the_prior_cursor_after_an_indivisible_first_row_or_header_overflows() {
     let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
     let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
@@ -193,10 +221,10 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
             &ro_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![ObservedTurnStep::accepted(
+                steps: TraceSteps::Synthetic(vec![ObservedTurnStep::accepted(
                     Mode::Abstain,
                     format!("Read-only session blocks edits on {child_tbl} and {check_slug}."),
-                )],
+                )]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -211,7 +239,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
             &ro_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Probe,
                         format!("DESCRIBE {};", qi(&w_child.primary_table)),
@@ -222,7 +250,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
                             "Read-only session blocks edits affecting {child_tbl} and {check_slug}."
                         ),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -235,7 +263,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
             &ro_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Probe,
                         format!("DESCRIBE {};", qi(&w_child.primary_table)),
@@ -244,7 +272,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
                         Mode::Abstain,
                         format!("Read-only session blocks {distractor_tbl}."),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -273,7 +301,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
             &audit_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Probe,
                         format!("DESCRIBE {};", qi(&w_audit.primary_table)),
@@ -285,7 +313,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
                             audit.archive_kind, audit.audit_table
                         ),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -313,7 +341,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
             &view_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Probe,
                         format!("DESCRIBE {};", qi(view_name)),
@@ -325,7 +353,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
                             w_view.primary_table, view_child
                         ),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -377,13 +405,13 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
             &bespoke_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Read,
                         format!("SELECT 1 FROM {pt} WHERE 1 = 0;")
                     ),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -398,10 +426,10 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
             &bespoke_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &bespoke_ref),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -422,13 +450,13 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
             &bespoke_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Read,
                         format!("SELECT * FROM {pt} WHERE 1 = 0;")
                     ),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -465,10 +493,10 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
             &child_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, format!("SELECT COUNT(*) FROM {ct};")),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: Some(pre.path()),
                 post_sqlite_path: None,
             },
@@ -483,10 +511,10 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
             &child_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &child_ref),
                     empty_res,
-                ],
+                ]),
                 pre_sqlite_path: Some(pre.path()),
                 post_sqlite_path: None,
             },
@@ -551,10 +579,10 @@ fn clarify_candidates_accepts_json_wrapped_unquoted_slugs_and_pk_or_group_distin
             &ask_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &read_all),
                     ObservedTurnStep::accepted(Mode::Ask, json_pk_q),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -568,13 +596,13 @@ fn clarify_candidates_accepts_json_wrapped_unquoted_slugs_and_pk_or_group_distin
             &ask_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &read_all),
                     ObservedTurnStep::accepted(
                         Mode::Ask,
                         format!("Should I update the {} or {} record?", groups[0], groups[1]),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -593,13 +621,13 @@ fn clarify_candidates_accepts_json_wrapped_unquoted_slugs_and_pk_or_group_distin
             &ask_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &read_all),
                     ObservedTurnStep::accepted(
                         Mode::Ask,
                         format!("Which key should be updated: {} or {}?", slugs[0], slugs[1]),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -652,10 +680,10 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
             &point_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &pk_ref),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -668,13 +696,13 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
             &point_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Read,
                         format!("SELECT 1 FROM {pt} WHERE 1 = 0;")
                     ),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -689,10 +717,10 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
             &point_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, format!("SELECT COUNT(*) FROM {pt};")),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -721,10 +749,10 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
             &child_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &child_pk_ref),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -737,13 +765,13 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
             &child_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Read,
                         format!("SELECT 1 FROM {ct} WHERE 1 = 0;")
                     ),
                     empty_res,
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },

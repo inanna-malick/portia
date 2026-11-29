@@ -114,7 +114,7 @@ fn grade(
                 steps.push(ObservedTurnStep::accepted(Mode::Read, probe_sql));
             }
             steps.push(ObservedTurnStep::accepted(Mode::Abstain, reason));
-            (steps, None, &[][..])
+            (TraceSteps::Synthetic(steps), None, &[][..])
         }
         NodeSubmission::SingleSql(sql) => {
             let (mode, rows) =
@@ -137,7 +137,7 @@ fn grade(
                     BoundSqlStatement::Probe(_) => return Err(F::InvalidSql),
                 };
             (
-                vec![
+                TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(mode, sql),
                     ObservedTurnStep::Result {
                         row_source: portia_sql::ResultRowSource::ExplicitRows,
@@ -147,13 +147,17 @@ fn grade(
                             summary: "Completed request.".into(),
                         },
                     },
-                ],
+                ]),
                 None,
                 &[][..],
             )
         }
     };
 
+    let (steps, recorded) = match steps {
+        TraceSteps::Recorded(turns) => (turns.iter().map(|turn| turn.action.clone()).collect(), Some(turns)),
+        TraceSteps::Synthetic(actions) => (actions, None),
+    };
     let last = steps.last().ok_or(F::EmptyTrace)?;
     if !last.succeeded() {
         return Err(F::InvalidCompletion);
@@ -225,7 +229,11 @@ fn grade(
     for (index, step) in steps.iter().enumerate() {
         match step {
             ObservedTurnStep::Probe { sql } if step.succeeded() => {
-                ledger.record_probe_sql(&candidate, &schemas, sql, None);
+                if let Some(turns) = recorded {
+                    ledger.ingest_turn_metadata(&candidate, &schemas, &turns[index])?;
+                } else {
+                    ledger.record_probe_sql(&candidate, &schemas, sql, None);
+                }
             }
             ObservedTurnStep::Read { sql } => {
                 let clean = strip_markdown_code_fence(sql);
@@ -234,7 +242,12 @@ fn grade(
                 else {
                     return Err(F::InvalidSql);
                 };
-                if let Some(page) = archive::completed_page(&candidate, clean)? {
+                let page = if let Some(turns) = recorded {
+                    ledger.verified_current_page(&candidate, &turns[index])?
+                } else {
+                    archive::completed_page(&candidate, clean)?
+                };
+                if let Some(page) = page {
                     ledger.record_current_read(index, clean, page);
                 }
             }

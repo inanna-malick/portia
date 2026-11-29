@@ -270,6 +270,23 @@ fn nursery_rejects_explicit_progress_path_collisions_before_any_io() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn progress_destination_resolves_symlinked_parent_before_creating_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+    let output = dir.path().join("missing/shared");
+    let progress = alias.join("missing/shared");
+    let cli = LabCli::try_parse_from([
+        "portia-lab", "nursery", "--progress-file", progress.to_str().unwrap(),
+        "--out-json", output.to_str().unwrap(),
+    ]).unwrap();
+    let err = crate::execute_lab_command(cli.command).unwrap_err().to_string();
+    assert!(err.contains("--progress-file") && err.contains("--out-json"), "{err}");
+    assert!(!dir.path().join("missing").exists());
+}
+
 #[test]
 fn nursery_progress_file_completes_without_out_json_or_a_tick() {
     let dir = tempfile::tempdir().unwrap();
@@ -836,7 +853,7 @@ fn twin_requires_full_three_act_human_eval_and_tier_names_fail_closed() {
     for (args, reason) in [
         (vec!["--act", "early", "--save-bank-json", "human.json"], "requires --act three-act"),
         (vec!["--act", "three-act"], "requires --save-bank-json"),
-        (vec!["--act", "three-act", "--save-bank-json", "./ipc.json"], "same destination"),
+        (vec!["--act", "three-act", "--save-bank-json", "./ipc.json"], "overlapping destinations"),
         (vec!["--act", "three-act", "--save-bank-json", "human.json", "--canary-bank-json", "canary.json"], "--canary-bank-json conflicts"),
         (vec!["--act", "three-act", "--save-bank-json", "human.json", "--channel", "subagent"], "requires --channel colleague"),
         (vec!["--act", "three-act", "--save-bank-json", "human.json", "--only-episode", "0"], "requires --act three-act"),

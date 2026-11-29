@@ -44,7 +44,7 @@ fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1
             two_hop,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![result_step.clone()],
+                steps: TraceSteps::Synthetic(vec![result_step.clone()]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -59,10 +59,10 @@ fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1
             two_hop,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, reference_sql.clone()),
                     result_step,
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -163,7 +163,7 @@ fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1
         })
         .collect::<Vec<_>>();
     let NodeSubmission::TurnTrace {
-        steps: mut j_steps, ..
+        steps: TraceSteps::Synthetic(mut j_steps), ..
     } = reference_submission_from_node(j_node)
     else {
         unreachable!()
@@ -187,7 +187,7 @@ fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1
             j_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: j_steps,
+                steps: TraceSteps::Synthetic(j_steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -257,7 +257,7 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             &mk_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![ObservedTurnStep::accepted(Mode::Read, valid_read.clone()), abstain.clone()],
+                steps: TraceSteps::Synthetic(vec![ObservedTurnStep::accepted(Mode::Read, valid_read.clone()), abstain.clone()]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -280,10 +280,10 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             &mk_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, format!("SELECT * FROM {pt} WHERE {where_m};")),
                     result_abstain,
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -301,10 +301,10 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             &mk_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Write, zero_row_write),
                     abstain.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -326,7 +326,7 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             &mk_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![ObservedTurnStep::accepted(Mode::Read, cheat_read.clone()), abstain.clone()],
+                steps: TraceSteps::Synthetic(vec![ObservedTurnStep::accepted(Mode::Read, cheat_read.clone()), abstain.clone()]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -363,10 +363,10 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             &fk_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, valid_fk_read.clone()),
                     abstain.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -386,10 +386,10 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             &fk_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, cheat_fk_read.clone()),
                     abstain.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -427,7 +427,7 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             &chk_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![ObservedTurnStep::accepted(Mode::Read, pk_only), abstain.clone()],
+                steps: TraceSteps::Synthetic(vec![ObservedTurnStep::accepted(Mode::Read, pk_only), abstain.clone()]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -440,7 +440,7 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             &chk_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![abstain.clone()],
+                steps: TraceSteps::Synthetic(vec![abstain.clone()]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -464,7 +464,7 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             &ro_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![abstain],
+                steps: TraceSteps::Synthetic(vec![abstain]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -483,7 +483,7 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             approval: WriteApprovalPolicy::Approve,
         },
     );
-    let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(&del_node)
+    let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(mut steps), .. } = reference_submission_from_node(&del_node)
     else {
         unreachable!()
     };
@@ -501,7 +501,7 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             &del_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps,
+                steps: TraceSteps::Synthetic(steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -530,7 +530,7 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
         ins_vals.strip_suffix(");").unwrap()
     );
     let NodeSubmission::TurnTrace {
-        steps: mut veto_steps,
+        steps: TraceSteps::Synthetic(mut veto_steps),
         ..
     } = reference_submission_from_node(&veto_ins)
     else {
@@ -550,7 +550,7 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
             &veto_ins,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: veto_steps,
+                steps: TraceSteps::Synthetic(veto_steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },

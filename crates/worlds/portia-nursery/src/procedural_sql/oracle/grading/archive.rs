@@ -25,6 +25,7 @@ pub(in crate::procedural_sql::oracle) struct SessionEpistemicLedger<'a> {
     pub disclosed_identifiers_lower: BTreeSet<String>,
     prior_reads: Vec<SessionReadReceipt<'a>>,
     current_reads: Vec<SessionReadReceipt<'a>>,
+    current_epoch_start: usize,
 }
 
 impl<'a> SessionEpistemicLedger<'a> {
@@ -67,6 +68,7 @@ impl<'a> SessionEpistemicLedger<'a> {
             disclosed_identifiers_lower: disclosed,
             prior_reads: Vec::new(),
             current_reads: Vec::new(),
+            current_epoch_start: 0,
         };
 
         if history.is_empty() {
@@ -152,7 +154,7 @@ impl<'a> SessionEpistemicLedger<'a> {
         Ok(ledger)
     }
 
-    fn ingest_turn_metadata(
+    pub(super) fn ingest_turn_metadata(
         &mut self,
         db: &SqlxMultiDbBackend,
         schemas: &[TableSchema],
@@ -218,19 +220,32 @@ impl<'a> SessionEpistemicLedger<'a> {
             return Ok(None);
         };
         let sql = strip_markdown_code_fence(raw_sql);
-        let Ok(live_page) = visible_page(db, sql) else {
+        let Ok(query) = db.query_readonly(sql, portia_sql::SqlExecutionBudget::default().into(), None) else {
             return Ok(None);
         };
-        let page = if repeated && seen_page.relation.rows.len() < live_page.relation.rows.len() {
-            if !seen_page.rows_truncated || seen_page.relation.columns != live_page.relation.columns
-                || seen_page.relation.rows.len() != portia_sql::session::MAX_REPEATED_READ_INLINE_ROWS
-                || !live_page.relation.rows.starts_with(&seen_page.relation.rows) { return Ok(None); }
-            let Some(prior) = earlier.iter().rev().find(|receipt| receipt.still_unmutated && receipt.sql == sql && receipt.page == live_page) else { return Ok(None); };
-            prior.page.clone()
-        } else if live_page.wire_eq(&seen_page) {
+        use super::super::snapshot::truncated_wire_page;
+        let Some(live_page) = truncated_wire_page(&query)? else {
+            return Ok(None);
+        };
+        let page = if !repeated && live_page.wire_eq(&seen_page) {
             live_page
         } else {
-            return Ok(None);
+            let Some(prior) = earlier.iter().rev().find(|receipt| {
+                receipt.still_unmutated && receipt.sql == sql && receipt.page == live_page
+            }) else { return Ok(None); };
+            if query.limit_hit.is_some() {
+                return Ok(None);
+            }
+            let prior_row_count = query.rows.len();
+            let mut preview = DriverObservation::ok_read("oracle", 0, Default::default(), query.columns, query.rows, None, Default::default());
+            preview.repeated_read = Some(Box::new(portia_sql::session::observation::RepeatedRead {
+                prior_row_count, unread_probed_tables: Vec::new(),
+            }));
+            let wire = format_observation_wire_chunk(&preview)?;
+            if !observed_read(&wire)?.is_some_and(|(page, marked)| marked == repeated && page.wire_eq(&seen_page)) {
+                return Ok(None);
+            }
+            prior.page.clone()
         };
         Ok(Some(SessionReadReceipt {
             step_idx: None,
@@ -238,6 +253,11 @@ impl<'a> SessionEpistemicLedger<'a> {
             page,
             still_unmutated: true,
         }))
+    }
+
+    pub(super) fn verified_current_page(&self, db: &SqlxMultiDbBackend, turn: &'a EvidenceTurn) -> Result<Option<WireVisiblePage>, F> {
+        Ok(Self::decode_verified_turn_read(db, turn, &self.current_reads[self.current_epoch_start..])?
+            .map(|receipt| receipt.page))
     }
 
     fn retain_unmutated_prior_reads(&mut self, db: &SqlxMultiDbBackend) -> Result<(), F> {
@@ -290,7 +310,9 @@ impl<'a> SessionEpistemicLedger<'a> {
                 };
                 for schema in &targets[..emitted] {
                     let low = schema.table_name.to_ascii_lowercase();
-                    disclose_table_schema(schemas, &low, &mut self.disclosed_identifiers_lower);
+                    if recorded_body.is_none() {
+                        disclose_table_schema(schemas, &low, &mut self.disclosed_identifiers_lower);
+                    }
                     self.session_probed_tables.insert(low);
                 }
             }
@@ -336,6 +358,7 @@ impl<'a> SessionEpistemicLedger<'a> {
         &mut self,
         candidate: &SqlxMultiDbBackend,
     ) {
+        self.current_epoch_start = self.current_reads.len();
         for receipt in self
             .prior_reads
             .iter_mut()
@@ -582,7 +605,7 @@ pub(super) fn completed_page(db: &SqlxMultiDbBackend, sql: &str) -> Result<Optio
     let query = db
         .query_readonly(sql, portia_sql::SqlExecutionBudget::default().into(), None)
         .map_err(|_| F::InvalidSql)?;
-    super::super::snapshot::truncated_wire_page(query).map_err(F::from)
+    super::super::snapshot::truncated_wire_page(&query).map_err(F::from)
 }
 
 pub(in crate::procedural_sql::oracle) fn observed_page(
@@ -621,7 +644,22 @@ mod tests {
     #[test]
     fn replay_verifies_the_repeat_preview_but_retains_the_initial_visible_page() {
         let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY); WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<70) INSERT INTO t SELECT n FROM seq;";
-        let sql = "SELECT id FROM t ORDER BY id;";
+        verify_repeat(setup, "SELECT id FROM t ORDER BY id;", [50, 16], true);
+    }
+
+    #[test]
+    fn replay_verifies_byte_capped_wide_repeat_below_sixteen_rows() {
+        let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT); WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<70) INSERT INTO t SELECT n, printf('%0500d',n), printf('%0500d',n), printf('%0500d',n) FROM seq;";
+        verify_repeat(setup, "SELECT id, a, b, c FROM t ORDER BY id;", [10, 10], true);
+    }
+
+    #[test]
+    fn replay_recovers_markerless_repeat_only_from_matching_prior_page() {
+        let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT); WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<70) INSERT INTO t SELECT n, CASE WHEN n<=16 THEN printf('%0503d',n) ELSE '' END, CASE WHEN n<=16 THEN printf('%0503d',n) ELSE '' END FROM seq;";
+        verify_repeat(setup, "SELECT a, b FROM t ORDER BY id;", [17, 16], false);
+    }
+
+    fn verify_repeat(setup: &str, sql: &str, visible_rows: [usize; 2], repeat_marked: bool) {
         let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(setup).unwrap();
         driver.mark_all_tables_probed().unwrap();
         let db = SqlxMultiDbBackend::open_in_memory().unwrap();
@@ -636,11 +674,15 @@ mod tests {
             let repeated = index != 0;
             let wire = turn.observation.as_deref().unwrap();
             let (seen, is_repeat) = observed_read(wire).unwrap().unwrap();
-            assert_eq!(is_repeat, repeated);
-            assert_eq!(seen.relation.rows.len(), if repeated { 16 } else { 50 });
+            assert_eq!(is_repeat, repeated && repeat_marked);
+            assert_eq!(seen.relation.rows.len(), visible_rows[index]);
             if repeated { assert!(SessionEpistemicLedger::decode_verified_turn_read(&db, turn, &[]).unwrap().is_none()); }
             let receipt = SessionEpistemicLedger::decode_verified_turn_read(&db, turn, &earlier).unwrap().unwrap();
-            assert_eq!(receipt.page.relation.rows.len(), 50);
+            if let Some(initial) = earlier.first() {
+                assert_eq!(receipt.page, initial.page);
+            } else {
+                assert_eq!(receipt.page, seen);
+            }
             earlier.push(receipt);
         }
     }

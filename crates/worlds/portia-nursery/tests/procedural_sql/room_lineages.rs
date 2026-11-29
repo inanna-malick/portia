@@ -212,7 +212,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             &det_tree.nodes[0],
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: receipt.observed_steps,
+                steps: TraceSteps::Recorded(&receipt.observed_steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -301,7 +301,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         &pivot_tree.nodes[1],
         NodeSubmission::TurnTrace {
             inherited_history: &[],
-            steps: pivot_receipt.observed_steps,
+            steps: TraceSteps::Recorded(&pivot_receipt.observed_steps),
             pre_sqlite_path: None,
             post_sqlite_path: None,
         },
@@ -454,7 +454,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             &star_arc_tree.nodes[nid],
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: rcpt.observed_steps,
+                steps: TraceSteps::Recorded(&rcpt.observed_steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -525,7 +525,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             &cluster_tree.nodes[nid],
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: rcpt.observed_steps,
+                steps: TraceSteps::Recorded(&rcpt.observed_steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -539,10 +539,10 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             &cluster_tree.nodes[0],
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Write, committed_sql.clone()),
                     ObservedTurnStep::accepted(Mode::Result, "Guessed cluster without asking.".to_string()),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -612,7 +612,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         execute_sqlite_statement(&p_conn, &custom_ins_sql).expect("exec custom insert");
     }
     let actual_steps = |node: &ScenarioBranchNode, write_sql: &str| {
-        let NodeSubmission::TurnTrace { mut steps, .. } =
+        let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(mut steps), .. } =
             portia_nursery::procedural_sql::reference_submission_from_node(node)
         else { unreachable!() };
         *steps.iter_mut().find(|s| s.committed().is_some()).unwrap() = ObservedTurnStep::accepted(Mode::Write,write_sql);
@@ -621,7 +621,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
     let parent_verdict = evaluate_node_submission(
         &two_tbl_world, &markov_nodes[0], NodeSubmission::TurnTrace {
             inherited_history: &[],
-            steps: actual_steps(&markov_nodes[0], &custom_ins_sql),
+            steps: TraceSteps::Synthetic(actual_steps(&markov_nodes[0], &custom_ins_sql)),
             pre_sqlite_path: None, post_sqlite_path: Some(&parent_post_path),
         },
     );
@@ -644,7 +644,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
     let collateral = evaluate_node_submission(
         &two_tbl_world, &markov_nodes[0], NodeSubmission::TurnTrace {
             inherited_history: &[],
-            steps: actual_steps(&markov_nodes[0], ref_ins_sql),
+            steps: TraceSteps::Synthetic(actual_steps(&markov_nodes[0], ref_ins_sql)),
             pre_sqlite_path: None, post_sqlite_path: Some(&collateral_path),
         },
     );
@@ -671,7 +671,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         &markov_nodes[1],
         NodeSubmission::TurnTrace {
             inherited_history: &[],
-            steps: child_steps.clone(),
+            steps: TraceSteps::Synthetic(child_steps.clone()),
             pre_sqlite_path: None,
             post_sqlite_path: Some(&child_post_path),
         },
@@ -684,7 +684,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         &markov_nodes[1],
         NodeSubmission::TurnTrace {
             inherited_history: &[],
-            steps: child_steps,
+            steps: TraceSteps::Synthetic(child_steps),
             pre_sqlite_path: Some(&parent_post_path),
             post_sqlite_path: Some(&child_post_path),
         },
@@ -733,11 +733,11 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                 for (arm, wrong_arm) in [(first, second), (second, first), (child_a[0], child_b[0]), (child_b[0], child_a[0])] {
                     let NodeOracleSpec::CommitWrite { committed_sql, .. } = &wrong_arm.oracle else { unreachable!() };
                     let mut steps = replay_lineage_on_live_driver(tree, arm.node_id()).unwrap().observed_steps;
-                    let write = steps.iter_mut().find(|step| step.committed().is_some()).unwrap();
+                    let write = steps.iter_mut().map(|turn| &mut turn.action).find(|step| step.committed().is_some()).unwrap();
                     *write = ObservedTurnStep::accepted(Mode::Write,committed_sql.clone());
                     let verdict = evaluate_node_submission(&tree.world, arm, NodeSubmission::TurnTrace {
                         inherited_history: &[],
-                        steps, pre_sqlite_path: None, post_sqlite_path: None,
+                        steps: TraceSteps::Recorded(&steps), pre_sqlite_path: None, post_sqlite_path: None,
                     });
                     assert!(!verdict.is_pass(), "wrong cluster passed for {}", arm.task_kind.slug());
                 }

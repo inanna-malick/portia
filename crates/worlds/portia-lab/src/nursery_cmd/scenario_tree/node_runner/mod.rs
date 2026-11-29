@@ -35,7 +35,7 @@ use anyhow::{Context, Result};
 use portia_core::relay::{BankResolutionPolicy, RelayStreamEvent};
 use portia_core::KvPrefillDisposition;
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission, write_node_pre_state_sqlite_file, NodeEvalVerdict, NodeSubmission,
+    evaluate_node_submission, write_node_pre_state_sqlite_file, NodeEvalVerdict, NodeSubmission, TraceSteps,
     ObservedTurnStep, OracleFailure, ProceduralSqlWorld, PublicRoomEvidence, ScenarioBranchNode,
     ScenarioBranchTree,
 };
@@ -312,24 +312,6 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let observed_status =
         derive_observed_status(&observed_steps, abort_diag.is_some(), awaiting_clarification);
 
-    let raw_verdict = evaluate_node_submission(
-        &tree.world,
-        node,
-        NodeSubmission::TurnTrace {
-            inherited_history: &inherited_history,
-            steps: observed_steps.clone(),
-            pre_sqlite_path: Some(&pre_sqlite_path),
-            post_sqlite_path: Some(&child_sqlite_path),
-        },
-    );
-    let data_verdict = if let Some(abort) = &abort_diag {
-        NodeEvalVerdict::Failed {
-            failure: OracleFailure::Aborted(abort.message.clone()),
-        }
-    } else {
-        raw_verdict
-    };
-
     let compact_turns: Vec<_> = events
         .iter()
         .zip(&observed_steps)
@@ -342,15 +324,31 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             })
         })
         .collect::<Result<_>>()?;
+    let evidence: Vec<_> = compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect();
+    let raw_verdict = evaluate_node_submission(
+        &tree.world,
+        node,
+        NodeSubmission::TurnTrace {
+            inherited_history: &inherited_history,
+            steps: TraceSteps::Recorded(&evidence),
+            pre_sqlite_path: Some(&pre_sqlite_path),
+            post_sqlite_path: Some(&child_sqlite_path),
+        },
+    );
+    let data_verdict = if let Some(abort) = &abort_diag {
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::Aborted(abort.message.clone()),
+        }
+    } else {
+        raw_verdict
+    };
+
     let (verdict, prose_rubric) = super::rubric::grade(
         data_verdict,
         super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only),
         &tree.world,
         node,
-        compact_turns
-            .iter()
-            .map(CompactNodeTranscriptTurn::evidence)
-            .collect(),
+        evidence,
         (&pre_sqlite_path, &child_sqlite_path),
         &inherited_history,
     )?

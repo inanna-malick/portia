@@ -79,7 +79,7 @@ fn grade_trace(
         node,
         NodeSubmission::TurnTrace {
             inherited_history: &[],
-            steps,
+            steps: TraceSteps::Synthetic(steps),
             pre_sqlite_path: None,
             post_sqlite_path: None,
         },
@@ -98,7 +98,7 @@ fn post_delete_kripke_verification_rejects_wrong_key_contradiction_and_unfiltere
         },
     );
     let NodeSubmission::TurnTrace {
-        steps: ref_steps, ..
+        steps: TraceSteps::Synthetic(ref_steps), ..
     } = reference_submission_from_node(&node)
     else {
         unreachable!()
@@ -150,7 +150,7 @@ fn post_update_and_insert_kripke_verification_require_target_row_and_mutated_col
         },
     );
     let NodeSubmission::TurnTrace {
-        steps: upd_steps, ..
+        steps: TraceSteps::Synthetic(upd_steps), ..
     } = reference_submission_from_node(&upd_node)
     else {
         unreachable!()
@@ -201,7 +201,7 @@ fn post_update_and_insert_kripke_verification_require_target_row_and_mutated_col
         },
     );
     let NodeSubmission::TurnTrace {
-        steps: mut ins_steps,
+        steps: TraceSteps::Synthetic(mut ins_steps),
         ..
     } = reference_submission_from_node(&ins_node)
     else {
@@ -240,7 +240,7 @@ fn grounded_rows_rejects_unobserved_db_and_trigger_columns_while_allowing_wire_a
     };
 
     let NodeSubmission::TurnTrace {
-        steps: ref_steps, ..
+        steps: TraceSteps::Synthetic(ref_steps), ..
     } = reference_submission_from_node(&node)
     else {
         unreachable!()
@@ -353,7 +353,7 @@ proptest! {
                 approval: WriteApprovalPolicy::Approve,
             },
         );
-        let NodeSubmission::TurnTrace { steps, .. } = reference_submission_from_node(&node) else {
+        let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(steps), .. } = reference_submission_from_node(&node) else {
             unreachable!()
         };
         prop_assert_eq!(grade_trace(&world, &node, steps.clone()), NodeEvalVerdict::Perfect);
