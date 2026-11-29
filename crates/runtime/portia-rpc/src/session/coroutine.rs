@@ -100,6 +100,12 @@ impl ManagedSqlSession {
         self.ledger.next_turn_index = base_ui_turn_index + 1;
 
         let config = EpisodeConfig {
+            prior_kv_has_tool_obs: self.ledger.spans.iter().any(|span| {
+                matches!(
+                    span.kind,
+                    crate::SessionSpanKind::ToolResponseEnvelope { .. }
+                )
+            }),
             max_turns,
             max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
             reset_policy: if reset_kv {

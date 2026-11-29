@@ -78,6 +78,9 @@ where
         portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN
     };
     let config = EpisodeConfig {
+        prior_kv_has_tool_obs: events
+            .iter()
+            .any(|event| event.continues_with_tool_observation()),
         max_turns: params.max_turns,
         max_tokens_per_turn,
         reset_policy: if params.reset_model_session {

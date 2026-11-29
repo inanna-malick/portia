@@ -158,6 +158,7 @@ impl PayloadGrammarAutomaton for QwenTurnGrammarSpec {
 /// Internal turn state owned by `RelayMachine<QwenChatMlProtocol>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QwenRelayState {
+    pub(crate) thinking_tokens: crate::bpe::QwenThinkingTokens,
     pub(crate) wire_style: QwenTurnWireStyle,
     pub(crate) phase: RelayPhase,
     pub(crate) selected_mode: Option<Mode>,
@@ -186,6 +187,7 @@ impl QwenRelayState {
         Self {
             wire_style,
             phase: RelayPhase::TurnOpenPrefill,
+            thinking_tokens: crate::bpe::QwenThinkingTokens::for_family(None),
             selected_mode: None,
             grammar_mounted_for_phase: None,
             mode_buf: String::new(),

@@ -53,6 +53,7 @@ pub struct EpisodeConfig {
     pub max_tokens_per_turn: usize,
     pub base_ui_turn_index: usize,
     pub reset_policy: SessionResetPolicy,
+    pub prior_kv_has_tool_obs: bool,
     pub ask_chitchat_policy: AskChitchatPolicy,
     pub capture: CaptureRequest,
 }
@@ -64,6 +65,7 @@ impl Default for EpisodeConfig {
             max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
             base_ui_turn_index: 0,
             reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
+            prior_kv_has_tool_obs: false,
             ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
             capture: CaptureRequest::none(),
         }

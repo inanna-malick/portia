@@ -11,7 +11,7 @@ use crate::stdio_client::WorkerTransport;
 use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{
-    BankResolutionPolicy, CompletedRelayTurn, QwenTurnWireStyle, RelayPhase, TypedTurnAction,
+    BankResolutionPolicy, CompletedRelayTurn, QwenTurnWireStyle, TypedTurnAction,
     POST_THINK_MODE_OPEN_FRAMING, POST_THINK_TURN_OPEN_PREFILL, TURN_OPEN_PREFILL,
 };
 use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner, PrefillSegmentKind};
@@ -165,15 +165,11 @@ pub fn emit_replay_spans_for_completed_turn(
     turn: &CompletedRelayTurn,
     bank_policy: &BankResolutionPolicy,
 ) -> [EpisodeWireSpan; 4] {
-    let wire_style = if turn
+    let wire_style = turn
         .spans
-        .get(1)
-        .is_some_and(|s| s.phase == RelayPhase::ThinkingBody)
-    {
-        QwenTurnWireStyle::PostThinkDirect
-    } else {
-        QwenTurnWireStyle::PreThinkWithPlan
-    };
+        .first()
+        .and_then(|span| QwenTurnWireStyle::from_turn_open_prefill(&span.text))
+        .unwrap_or_default();
     emit_replay_spans_for_completed_turn_with_style(turn_index, turn, bank_policy, wire_style)
 }
 
@@ -320,8 +316,7 @@ pub fn emit_replay_spans_for_episode_with_policy_and_style<Obs: EpisodeObservati
             wire_style,
         ));
         let yielded_without_obs = is_last
-            && (matches!(ev.mode, Mode::Result | Mode::Abstain)
-                || chat_continuation
+            && (!ev.continues_with_tool_observation()
                 || (ev.mode == Mode::Ask
                     && final_ask == FinalAskReplayPolicy::OmitCompletedRoomReply));
         if !yielded_without_obs {

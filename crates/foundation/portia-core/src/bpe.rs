@@ -46,6 +46,44 @@ pub const QWEN3_TOOL_TOKEN_IDS: [u32; 4] = [
 pub const QWEN3_THINK_OPEN: u32 = 151_667; // "<think>"
 pub const QWEN3_THINK_CLOSE: u32 = 151_668; // "</think>"
 
+pub const QWEN35_EOS_ENDOFTEXT: u32 = 248_044;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QwenThinkingTokens {
+    pub think_close: u32,
+    pub im_end: u32,
+    pub endoftext: u32,
+    pub im_start: u32,
+}
+
+impl QwenThinkingTokens {
+    pub fn for_family(family: Option<&crate::ModelFamily>) -> Self {
+        if family.is_some_and(crate::ModelFamily::is_qwen3) {
+            Self {
+                think_close: QWEN3_THINK_CLOSE,
+                im_end: QWEN3_IM_END,
+                endoftext: QWEN3_EOS_ENDOFTEXT,
+                im_start: QWEN3_IM_START,
+            }
+        } else {
+            Self {
+                think_close: TOKEN_THINK_CLOSE,
+                im_end: TOKEN_IM_END,
+                endoftext: QWEN35_EOS_ENDOFTEXT,
+                im_start: TOKEN_IM_START,
+            }
+        }
+    }
+
+    pub fn stop_ids(self) -> Vec<u32> {
+        vec![self.think_close, self.im_end, self.endoftext]
+    }
+
+    pub fn forbidden_in_body(self, id: u32) -> bool {
+        id == self.im_end || id == self.endoftext || id == self.im_start
+    }
+}
+
 /// Return `true` iff `token_id` lies in the protected Qwen3 FIM/repo-separator span (`151659..=151664`).
 #[inline]
 #[must_use]

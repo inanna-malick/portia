@@ -32,6 +32,13 @@ pub struct SessionEvent<Obs, P: WireProtocol = QwenChatMlProtocol> {
     pub ask_widget: Option<AskWidgetKind>,
 }
 
+impl<Obs: EpisodeObservation> SessionEvent<Obs> {
+    pub fn continues_with_tool_observation(&self) -> bool {
+        !matches!(self.mode, Mode::Result | Mode::Abstain)
+            && !self.observation.is_chat_continuation()
+    }
+}
+
 /// First-class completion status for a multi-turn Portia episode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -132,7 +132,9 @@ impl PenSpanRecord {
     pub fn requested_consumer_bank(&self, turn_mode: Mode) -> CartridgeBank {
         match self.phase {
             RelayPhase::TurnOpenPrefill => {
-                if self.text == super::POST_THINK_TURN_OPEN_PREFILL {
+                if super::QwenTurnWireStyle::from_turn_open_prefill(&self.text)
+                    == Some(super::QwenTurnWireStyle::PostThinkDirect)
+                {
                     CartridgeBank::Base
                 } else {
                     CartridgeBank::OrientTrunk

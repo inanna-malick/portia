@@ -266,6 +266,19 @@ fn post_think_direct_recipe_and_export_omit_mode_plan_and_rewire_abstain_ledge()
         .expect("4B PostThinkDirect plan");
     let p_08b_post = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-0.8B"), 1024, Some(15), 22, None)
         .expect("0.8B PostThinkDirect plan");
+    let mut overlay = ScaleTierOverlay::for_tier(ModelScaleTier::Sub1B);
+    let mut invalid_ledge = p_08b_post.shared_induction_ledges[0].clone();
+    invalid_ledge.preceding_bank = CartridgeBank::ModePlan(portia_core::Mode::Abstain);
+    overlay.step_zero_induction_ledges.push(invalid_ledge);
+    let err = elaborate_sql_scale_circuit_plan(
+        Some("Qwen/Qwen3.5-0.8B"),
+        1024,
+        Some(15),
+        22,
+        Some(overlay),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("omitted preceding bank"));
     for p in [&p_4b_post, &p_08b_post] {
         assert_eq!(p.wire_style, QwenTurnWireStyle::PostThinkDirect);
         assert!(p.step_zero_obligation_diodes.is_empty());

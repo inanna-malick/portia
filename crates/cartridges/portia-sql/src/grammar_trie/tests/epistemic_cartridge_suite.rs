@@ -8,6 +8,46 @@ use crate::SqlDialectKind;
 use super::{cart_probed, cart_probing_unobserved, cart_undiscovered, col_new, *};
 
 #[test]
+fn oversized_first_entry_unlocks_pagination_but_not_describe() {
+    use crate::session::{LiveSqlSessionDriver, MAX_WIRE_PROBE_BYTES};
+    let oversized = "a".repeat(MAX_WIRE_PROBE_BYTES);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(&format!(
+        "CREATE TABLE {oversized}(id INTEGER); CREATE TABLE visible(id INTEGER);"
+    ))
+    .unwrap();
+    let failure = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+    assert!(!failure.ok);
+    assert!(driver.probed_table_names().is_empty());
+    let GrammarCartridgeSpec::LarkGrammar(grammar) =
+        driver.payload_grammar_spec(Mode::Probe).unwrap()
+    else {
+        panic!("expected probe grammar")
+    };
+    verify_lark_suite(
+        "catalog budget recovery",
+        grammar,
+        vec![
+            "SHOW TABLES LIKE 'v%' LIMIT 1;\n</sql>".into(),
+            "SHOW TABLES OFFSET 1;\n</sql>".into(),
+        ],
+        vec!["DESCRIBE visible;\n</sql>".into()],
+    );
+    let page = driver.execute_turn(Mode::Probe, "SHOW TABLES OFFSET 1;", |_| unreachable!());
+    assert_eq!(page.rows, vec![vec![serde_json::json!("visible")]]);
+    let GrammarCartridgeSpec::LarkGrammar(grammar) =
+        driver.payload_grammar_spec(Mode::Probe).unwrap()
+    else {
+        panic!("expected probe grammar")
+    };
+    verify_lark_suite(
+        "only recovered name is surfaced",
+        grammar,
+        vec!["DESCRIBE visible;\n</sql>".into()],
+        vec![format!("DESCRIBE {oversized};\n</sql>")],
+    );
+}
+
+#[test]
 fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     use crate::session::{format_observation_wire_chunk, parse_sql_tool_response_wire, LiveSqlSessionDriver, ParsedSqlToolResponse};
     let setup: String = (0..45).map(|index| format!("CREATE TABLE log_{index:02}(id INTEGER);")).collect();

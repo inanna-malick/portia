@@ -311,9 +311,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
                 } else if !ev.plan.is_empty() && !ev.plan.ends_with('\n') {
                     ev.plan.push('\n');
                 }
-                if !matches!(ev.mode, Mode::Result | Mode::Abstain)
-                    && !ev.observation.is_chat_continuation
-                {
+                if ev.continues_with_tool_observation() {
                     has_obs = true;
                 }
             }

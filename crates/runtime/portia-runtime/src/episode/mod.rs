@@ -98,6 +98,7 @@ enum EpisodePhase<P: WireProtocol = QwenChatMlProtocol> {
 #[derive(Debug, Clone)]
 pub struct EpisodeMachine<Obs, P: WireProtocol = QwenChatMlProtocol> {
     config: EpisodeConfig,
+    kv_has_tool_obs: bool,
     phase: EpisodePhase<P>,
     cycles: TurnCycleDetector,
     events: Vec<SessionEvent<Obs, P>>,
@@ -109,6 +110,7 @@ impl<Obs: EpisodeObservation<P>, P: WireProtocol> EpisodeMachine<Obs, P> {
     #[must_use]
     pub fn new_for_protocol(user_prompt: impl Into<String>, config: EpisodeConfig) -> Self {
         Self {
+            kv_has_tool_obs: !config.reset_policy.resets_kv() && config.prior_kv_has_tool_obs,
             config,
             phase: EpisodePhase::NeedsInitialPrefill {
                 user_prompt: user_prompt.into(),
@@ -127,6 +129,10 @@ impl<Obs: EpisodeObservation<P>, P: WireProtocol> EpisodeMachine<Obs, P> {
     #[must_use]
     pub fn spans(&self) -> &[EpisodeWireSpan] {
         &self.spans
+    }
+
+    pub fn kv_has_tool_obs(&self) -> bool {
+        self.kv_has_tool_obs
     }
     #[must_use]
     pub const fn max_turns(&self) -> usize {
@@ -434,20 +440,21 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         receipt
     }
 
-    pub fn turn_replay_spans(&self, bank_policy: &BankResolutionPolicy) -> Result<Vec<[EpisodeWireSpan; 4]>> {
-        let wire_style = if self.spans.iter().any(|s| {
-            matches!(
-                s.kind,
+    pub fn turn_replay_spans(
+        &self,
+        bank_policy: &BankResolutionPolicy,
+    ) -> Result<Vec<[EpisodeWireSpan; 4]>> {
+        let wire_style = self
+            .spans
+            .iter()
+            .find_map(|span| match span.kind {
                 EpisodeSpanKind::AssistantRelaySpan {
-                    phase: RelayPhase::ThinkingBody,
+                    phase: RelayPhase::TurnOpenPrefill,
                     ..
-                }
-            )
-        }) {
-            QwenTurnWireStyle::PostThinkDirect
-        } else {
-            QwenTurnWireStyle::PreThinkWithPlan
-        };
+                } => QwenTurnWireStyle::from_turn_open_prefill(&span.text),
+                _ => None,
+            })
+            .unwrap_or_default();
         self.turn_replay_spans_with_style(bank_policy, wire_style)
     }
 

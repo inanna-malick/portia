@@ -85,6 +85,21 @@ impl RelayMachine<QwenChatMlProtocol> {
         }
     }
 
+    pub fn for_qwen_turn(
+        bank_resolution: BankResolutionPolicy,
+        wire_style: QwenTurnWireStyle,
+        thinking_tokens: crate::bpe::QwenThinkingTokens,
+        enable_thinking: bool,
+    ) -> Self {
+        let mut relay = Self::with_wire_style(bank_resolution, wire_style);
+        relay.state.thinking_tokens = thinking_tokens;
+        if wire_style.is_post_think() && !enable_thinking {
+            relay.state.pending_harness_prefill =
+                super::POST_THINK_COLD_EMPTY_OPEN_PREFILL.to_owned();
+        }
+        relay
+    }
+
     /// Return the active [`QwenTurnWireStyle`] bound onto this turn relay.
     #[must_use]
     pub const fn wire_style(&self) -> QwenTurnWireStyle {
@@ -283,7 +298,12 @@ impl RelayMachine<QwenChatMlProtocol> {
 
         self.state.phase = match self.state.phase {
             RelayPhase::TurnOpenPrefill => {
-                if self.state.wire_style.is_post_think() {
+                if text == super::POST_THINK_COLD_EMPTY_OPEN_PREFILL {
+                    self.state.plan_buf.push('\n');
+                    self.state.pending_harness_prefill =
+                        super::POST_THINK_MODE_OPEN_FRAMING.to_owned();
+                    RelayPhase::PostThinkingPrefill
+                } else if self.state.wire_style.is_post_think() {
                     RelayPhase::ThinkingBody
                 } else {
                     RelayPhase::ModeLabel

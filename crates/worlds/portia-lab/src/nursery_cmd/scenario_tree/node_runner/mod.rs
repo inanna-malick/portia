@@ -85,6 +85,18 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN
     };
     let ep_cfg = EpisodeConfig {
+        prior_kv_has_tool_obs: !reset_model_session
+            && effective_wire_history.iter().any(|span| {
+                matches!(
+                    span.kind,
+                    portia_runtime::EpisodeSpanKind::ToolObservation { .. }
+                ) || matches!(
+                    span.requested_bank,
+                    portia_core::CartridgeBank::PrefillSegment(
+                        portia_core::PrefillSegmentKind::ToolObs
+                    )
+                ) || span.text.contains("<tool_response>")
+            }),
         max_turns: turn_budget,
         max_tokens_per_turn,
         base_ui_turn_index: node.depth(),

@@ -4,8 +4,8 @@
 #[cfg(test)]
 use super::{CompletedRelayTurn, RelayMachine};
 use super::{
-    PenSpanRecord, RelayPhase, POST_MODE_FRAMING, POST_THINK_MODE_OPEN_FRAMING,
-    POST_THINK_TURN_OPEN_PREFILL,
+    PenSpanRecord, QwenTurnWireStyle, RelayPhase, POST_MODE_FRAMING,
+    POST_THINK_COLD_EMPTY_OPEN_PREFILL, POST_THINK_MODE_OPEN_FRAMING,
 };
 use crate::bpe::{heal_delimiter_crossing, heal_mode_label_buffer};
 use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner};
@@ -201,10 +201,9 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
         return Err(violation(0, "empty span schedule"));
     }
 
-    let is_post_think = spans
-        .get(1)
-        .is_some_and(|s| s.phase == RelayPhase::ThinkingBody)
-        || spans[0].text == POST_THINK_TURN_OPEN_PREFILL;
+    let is_post_think = QwenTurnWireStyle::from_turn_open_prefill(&spans[0].text)
+        == Some(QwenTurnWireStyle::PostThinkDirect);
+    let cold_empty = spans[0].text == POST_THINK_COLD_EMPTY_OPEN_PREFILL;
 
     let mut prev_phase: Option<RelayPhase> = None;
     let mut turn_mode: Option<Mode> = None;
@@ -220,11 +219,17 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
             return Err(violation(idx, format!("non-contiguous step_index {}", span.step_index)));
         }
 
-        let legal_transition = if is_post_think {
+        let legal_transition = if is_post_think && prev_phase == Some(RelayPhase::TurnOpenPrefill) {
+            span.phase
+                == if cold_empty {
+                    RelayPhase::PostThinkingPrefill
+                } else {
+                    RelayPhase::ThinkingBody
+                }
+        } else if is_post_think {
             matches!(
                 (prev_phase, span.phase),
                 (None, RelayPhase::TurnOpenPrefill)
-                    | (Some(RelayPhase::TurnOpenPrefill), RelayPhase::ThinkingBody)
                     | (
                         Some(RelayPhase::ThinkingBody),
                         RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill
@@ -396,7 +401,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
             format!("incomplete schedule terminating in {prev_phase:?}"),
         ));
     }
-    if is_post_think {
+    if is_post_think && !cold_empty {
         let closed_think =
             heal_delimiter_crossing(&thinking_text, "</think>", POST_THINK_MODE_OPEN_FRAMING)
                 .map_err(|e| violation(1, e.to_string()))?

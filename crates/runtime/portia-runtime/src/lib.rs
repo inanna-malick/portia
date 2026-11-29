@@ -16,7 +16,6 @@ pub use calibration::{
     CalibrationHistoryEntry, CalibrationPlanMode, CalibrationPrefixSlotCache,
     CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow, CapturedPlanStepRow,
     ForcedPayloadSpec, RouterBackgroundStep, MAX_CALIBRATION_PREFIX_SLOTS,
-    POST_THINK_CALIBRATION_MAX_THINK_TOKENS,
 };
 pub use env::{
     sealed_mode_empty_payload_spec, AskChitchatPolicy, AskWidgetKind, CachedTurnGrammar,

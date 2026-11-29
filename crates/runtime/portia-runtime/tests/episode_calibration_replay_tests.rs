@@ -478,6 +478,7 @@ proptest! {
         let cfg = EpisodeConfig {
             max_turns: 8,
             max_tokens_per_turn: 128,
+            prior_kv_has_tool_obs: false,
             base_ui_turn_index: 0,
             reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
             ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
@@ -604,6 +605,7 @@ fn write_confirm_cycle_detector_double_newline_and_wire_seam_regressions() {
         EpisodeConfig {
             max_turns: 10,
             max_tokens_per_turn: 128,
+            prior_kv_has_tool_obs: false,
             base_ui_turn_index: 0,
             reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
             ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,

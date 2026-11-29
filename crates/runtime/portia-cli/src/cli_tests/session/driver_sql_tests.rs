@@ -92,6 +92,7 @@ fn headless_worker_reset_preserves_unverified_writes() {
         "Continue after resetting the worker.",
         1,
         portia_runtime::SessionResetPolicy::ResetKvPreserveDbSession,
+        &mut false,
         &mut Vec::new(),
         |_, _| unreachable!("worker has no scripted turns"),
     );

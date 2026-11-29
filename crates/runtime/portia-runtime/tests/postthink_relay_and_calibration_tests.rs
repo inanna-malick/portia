@@ -2,6 +2,8 @@
 //! `drive_single_relay_turn` (1-RTT `generate_raw_tokens` fast path + `UnknownOp` token-stepped
 //! fallback), 4-span replay parity, and `drive_calibration_turn_with_prefix_cache`.
 
+mod common;
+
 use portia_core::bpe::{
     QWEN3_IM_END, QWEN3_THINK_CLOSE, TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_NEWLINE,
     TOKEN_SPACE_PRO, TOKEN_THINK_CLOSE,
@@ -10,7 +12,8 @@ use portia_core::coords::LayerMap;
 use portia_core::relay::{
     verify_single_pen_schedule, BankResolutionPolicy, GenerateRawTokensReply,
     GenerateRawTokensRequest, QwenStopReason, QwenTurnWireStyle, RelayMachine, RelayPhase,
-    UnconstrainedGrammarCartridge, POST_THINK_MODE_OPEN_FRAMING, POST_THINK_TURN_OPEN_PREFILL,
+    UnconstrainedGrammarCartridge, POST_THINK_COLD_EMPTY_OPEN_PREFILL,
+    POST_THINK_MODE_OPEN_FRAMING, POST_THINK_TURN_OPEN_PREFILL,
 };
 use portia_core::{
     CartridgeBank, CoreProtocolError, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, Mode,
@@ -22,10 +25,10 @@ use portia_runtime::{
     emit_replay_spans_for_episode_with_style, emit_replay_spans_for_turn_with_style,
     format_user_prompt_envelope, validate_alternating_chatml_roles, CalibrationHistoryEntry,
     CalibrationPlanMode, CalibrationPrefixSlotCache, CaptureRequest, CaptureValues,
-    CapturedLayerState, ConsumeTokenOutcome, EpisodeObservation, ForcedPayloadSpec,
-    ObservationWireChunk, PrefillOutcome, Result, RuntimeProvenance, SampledTokenOutcome,
-    SessionEvent, SessionRunError, WorkerFatalError, WorkerRequest, WorkerTransport,
-    POST_THINK_CALIBRATION_MAX_THINK_TOKENS,
+    CapturedLayerState, ConsumeTokenOutcome, EpisodeConfig, EpisodeMachine, EpisodeObservation,
+    ForcedPayloadSpec, ObservationWireChunk, PrefillOutcome, Result, RuntimeProvenance,
+    SampledTokenOutcome, SessionEvent, SessionResetPolicy, SessionRunError, WorkerFatalError,
+    WorkerRequest, WorkerTransport,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, VecDeque};
@@ -272,7 +275,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     let mut fast_worker = PostThinkMockWorker::new_post_think(
         BankResolutionPolicy::AllRequestedMounted,
         RawMode::Reply(GenerateRawTokensReply {
-            emitted_token_ids: vec![301, 302, 303],
+            emitted_token_ids: vec![QWEN3_THINK_CLOSE, QWEN3_IM_END, 303],
             text: "Inspect tables first.\nVerify column types.\n".to_string(),
             stop_reason: QwenStopReason::OtherStopToken,
             raw_stop_token_id: Some(TOKEN_THINK_CLOSE),
@@ -309,7 +312,10 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     assert_eq!(raw_req.prefix_slot_id.as_deref(), Some("branch_node_7"));
     assert_eq!(raw_req.bank, CartridgeBank::Base);
     assert!(raw_req.stop_token_ids.contains(&TOKEN_THINK_CLOSE));
-    assert!(raw_req.stop_token_ids.contains(&QWEN3_THINK_CLOSE));
+    assert_eq!(
+        raw_req.stop_token_ids,
+        [TOKEN_THINK_CLOSE, TOKEN_IM_END, 248_044]
+    );
     // Closing </think> token must be consumed under Base before \n[MODE: is prefilled!
     assert_eq!(
         fast_worker.consumes[0],
@@ -326,12 +332,12 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     fallback_worker.sampled_queue = VecDeque::from([
         (
             RelayPhase::ThinkingBody,
-            301,
+            QWEN3_THINK_CLOSE,
             "Inspect tables first.\n".to_string(),
         ),
         (
             RelayPhase::ThinkingBody,
-            302,
+            QWEN3_IM_END,
             "Verify column types.\n".to_string(),
         ),
         (
@@ -438,7 +444,7 @@ fn drive_single_relay_turn_post_think_enforces_budget_and_unclosed_think_eos_err
 }
 
 #[test]
-fn drive_calibration_turn_post_think_captures_router_after_think_and_heals_4096_overflow() {
+fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
     let capture_req = CaptureRequest {
         layers: vec![22],
         sites: Vec::new(),
@@ -481,10 +487,9 @@ fn drive_calibration_turn_post_think_captures_router_after_think_and_heals_4096_
     .expect("PostThinkDirect calibration turn 0");
 
     assert_eq!(
-        worker.last_raw_req.as_ref().unwrap().max_new_tokens,
-        POST_THINK_CALIBRATION_MAX_THINK_TOKENS
+        cap0.generated_plan_line,
+        "Need table list before querying.\n"
     );
-    assert_eq!(POST_THINK_CALIBRATION_MAX_THINK_TOKENS, 4_096);
     assert!(cap0.plan_rows.is_empty());
     assert_eq!(cap0.generated_plan_line, "Need table list before querying.\n");
     // router_decision_layers was captured specifically at POST_THINK_MODE_OPEN_FRAMING ("\n[MODE:" -> tag 100.0)!
@@ -507,7 +512,6 @@ fn drive_calibration_turn_post_think_captures_router_after_think_and_heals_4096_
             && *tid == TOKEN_THINK_CLOSE
             && !*traced));
 
-    // Turn 1: multi-turn history replay + >4,096 verbose <think> truncation fallback (prefilling "\n</think>" untraced).
     worker.raw_mode = RawMode::Reply(GenerateRawTokensReply {
         emitted_token_ids: vec![501; 8],
         text: "Verbose multi-table analysis without closing tag".to_string(),
@@ -565,6 +569,7 @@ fn drive_calibration_turn_post_think_captures_router_after_think_and_heals_4096_
         BankResolutionPolicy::AllRequestedMounted,
         RawMode::Unsupported,
     );
+    mock_fallback.provenance.resolved_model_family = Some("Qwen/Qwen3-4B".into());
     mock_fallback.sampled_queue = VecDeque::from([
         (
             RelayPhase::ThinkingBody,
@@ -595,6 +600,229 @@ fn drive_calibration_turn_post_think_captures_router_after_think_and_heals_4096_
     .expect("mock fallback calibration");
     assert_eq!(cap_fb.generated_plan_line, "Fallback thought.\n");
     assert!(cap_fb.plan_rows.is_empty());
+    assert_eq!(
+        mock_fallback.last_raw_req.unwrap().stop_token_ids,
+        [QWEN3_THINK_CLOSE, QWEN3_IM_END, 151_643]
+    );
+}
+
+#[test]
+fn first_relay_turn_tracks_tool_evidence_in_preserved_kv_only() {
+    let policy = BankResolutionPolicy::AllRequestedMounted;
+    for (reset_policy, prior_obs, warm) in [
+        (SessionResetPolicy::ResetModelAndEnvSession, false, false),
+        (SessionResetPolicy::ResetKvPreserveDbSession, true, false),
+        (SessionResetPolicy::PreserveWarmSessionKv, false, false),
+        (SessionResetPolicy::PreserveWarmSessionKv, true, true),
+    ] {
+        let mut worker = PostThinkMockWorker::new_post_think(policy.clone(), RawMode::Unsupported);
+        if warm {
+            worker.sampled_queue.push_back((
+                RelayPhase::ThinkingBody,
+                QWEN3_THINK_CLOSE,
+                "خبار".into(),
+            ));
+            worker.sampled_queue.push_back((
+                RelayPhase::ThinkingBody,
+                TOKEN_THINK_CLOSE,
+                "</think>".into(),
+            ));
+        }
+        worker.sampled_queue.extend([
+            (RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".into()),
+            (RelayPhase::ModeLabel, 11261, "BE".into()),
+            (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".into()),
+            (RelayPhase::PayloadBody, 601, "SHOW TABLES;".into()),
+            (RelayPhase::PayloadBody, 602, "\n</sql>".into()),
+        ]);
+        let mut machine = EpisodeMachine::new(
+            "Inspect.",
+            EpisodeConfig {
+                prior_kv_has_tool_obs: prior_obs,
+                reset_policy,
+                max_turns: 1,
+                max_tokens_per_turn: if warm { 7 } else { 5 },
+                ..Default::default()
+            },
+        );
+        machine
+            .poll_step(&mut common::MockDomainEnv::default(), &mut worker)
+            .unwrap();
+        assert!(machine.kv_has_tool_obs());
+        assert_eq!(worker.last_raw_req.is_some(), warm);
+        assert_eq!(machine.events()[0].plan, if warm { "خبار" } else { "\n" });
+        if !warm {
+            let open = (
+                CartridgeBank::Base,
+                PenOwner::HarnessPen,
+                POST_THINK_COLD_EMPTY_OPEN_PREFILL.to_owned(),
+                false,
+            );
+            assert_eq!(worker.prefills[1], open);
+            assert_eq!(worker.prefills[2].2, POST_THINK_MODE_OPEN_FRAMING);
+            assert_eq!(
+                machine.turn_replay_spans(&policy).unwrap()[0][0].text,
+                open.2
+            );
+        }
+    }
+}
+
+#[test]
+fn cold_framing_leaves_first_token_for_router() {
+    let mut worker = PostThinkMockWorker::new_post_think(
+        BankResolutionPolicy::AllRequestedMounted,
+        RawMode::Unsupported,
+    );
+    worker
+        .sampled_queue
+        .push_back((RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".into()));
+    let mut machine = EpisodeMachine::new(
+        "Inspect.",
+        EpisodeConfig {
+            max_tokens_per_turn: 1,
+            ..Default::default()
+        },
+    );
+    let err = machine
+        .poll_step(&mut common::MockDomainEnv::default(), &mut worker)
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SessionRunError>(),
+        Some(SessionRunError::TokenBudgetExceeded {
+            tokens_generated: 1,
+            ..
+        })
+    ));
+    assert_eq!(
+        worker.consumes,
+        [(
+            CartridgeBank::OrientTrunk,
+            PenOwner::RouterPen,
+            TOKEN_SPACE_PRO,
+            false
+        )]
+    );
+}
+
+#[test]
+fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
+    let history = [CalibrationHistoryEntry::UserPrompt("Inspect.".into())];
+    for max_plan_tokens in [0, 3] {
+        let mut worker = PostThinkMockWorker::new_post_think(
+            BankResolutionPolicy::AllRequestedMounted,
+            RawMode::Unsupported,
+        );
+        let capture = drive_teacher_forced_or_on_policy_capture_turn(
+            &mut worker,
+            0,
+            &history,
+            Mode::Probe,
+            CalibrationPlanMode::OnPolicy { max_plan_tokens },
+            probe_payload(),
+            &CaptureRequest::none(),
+        )
+        .unwrap();
+        assert_eq!(
+            capture.generated_plan_line,
+            format!("{}\n", " step".repeat(max_plan_tokens.max(1)))
+        );
+    }
+    let mut worker = PostThinkMockWorker::new_post_think(
+        BankResolutionPolicy::AllRequestedMounted,
+        RawMode::Unsupported,
+    );
+    let capture = drive_teacher_forced_or_on_policy_capture_turn(
+        &mut worker,
+        0,
+        &history,
+        Mode::Probe,
+        CalibrationPlanMode::TeacherForced {
+            plan_line: "\n".into(),
+            plan_tokens: vec![],
+        },
+        probe_payload(),
+        &CaptureRequest::none(),
+    )
+    .unwrap();
+    assert_eq!(capture.spans[0].text, POST_THINK_COLD_EMPTY_OPEN_PREFILL);
+    assert_eq!(
+        worker.prefills[1],
+        (
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            capture.spans[0].text.clone(),
+            false
+        )
+    );
+    assert_eq!(worker.prefills[2].2, POST_THINK_MODE_OPEN_FRAMING);
+}
+
+fn probe_payload() -> ForcedPayloadSpec {
+    ForcedPayloadSpec::PreTokenized {
+        body_tokens: vec![(601, "SHOW TABLES;".into())],
+        close_tag_tokens: vec![(602, "\n</sql>".into())],
+    }
+}
+
+#[test]
+fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
+    for suffix in ["", "\n", "\n[MODE:", "x", "</think>"] {
+        let reply = GenerateRawTokensReply {
+            emitted_token_ids: vec![151_668, 101],
+            text: format!("خبار</think>{suffix}"),
+            stop_reason: QwenStopReason::OtherStopToken,
+            raw_stop_token_id: Some(TOKEN_IM_END),
+            seq_len_after: 10,
+            final_mux_state: None,
+            tensor_vm_any_active: None,
+        };
+        let mut worker = PostThinkMockWorker::new_post_think(
+            BankResolutionPolicy::AllRequestedMounted,
+            RawMode::Reply(reply),
+        );
+        let result = drive_teacher_forced_or_on_policy_capture_turn(
+            &mut worker,
+            0,
+            &[CalibrationHistoryEntry::UserPrompt("Inspect.".into())],
+            Mode::Probe,
+            CalibrationPlanMode::OnPolicy { max_plan_tokens: 8 },
+            probe_payload(),
+            &CaptureRequest::none(),
+        );
+        worker.sampled_queue.extend([
+            (RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".into()),
+            (RelayPhase::ModeLabel, 11261, "BE".into()),
+            (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".into()),
+            (RelayPhase::PayloadBody, 601, "SHOW TABLES;".into()),
+            (RelayPhase::PayloadBody, 602, "\n</sql>".into()),
+        ]);
+        let live = drive_single_relay_turn(
+            &mut worker,
+            0,
+            32,
+            &UnconstrainedGrammarCartridge,
+            &CaptureRequest::none(),
+            None,
+            |_| {},
+        );
+        if suffix.is_empty() {
+            assert_eq!(result.unwrap().generated_plan_line, "خبار");
+            assert_eq!(live.unwrap().0.plan, "خبار");
+            assert!(worker.consumes.iter().all(|entry| entry.2 != TOKEN_IM_END));
+        } else {
+            for err in [result.unwrap_err(), live.unwrap_err()] {
+                assert!(matches!(
+                    err.downcast_ref::<CoreProtocolError>(),
+                    Some(CoreProtocolError::BoundaryViolation(_))
+                ));
+            }
+            assert!(!worker
+                .prefills
+                .iter()
+                .any(|entry| entry.2 == POST_THINK_MODE_OPEN_FRAMING));
+        }
+    }
 }
 
 proptest! {

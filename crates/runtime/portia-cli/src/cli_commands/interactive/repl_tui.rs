@@ -76,6 +76,7 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
         session.max_turns
     );
     let mut reset_policy = SessionResetPolicy::ResetKvPreserveDbSession;
+    let mut kv_has_tool_obs = false;
     let mut frontend = LineInputFrontend::new_repl_stdio();
     while let Some(line) = frontend.read_command_line("portia> ")? {
         match parse_repl_command(&line) {
@@ -121,6 +122,7 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
                     &task_prompt,
                     session.max_turns,
                     reset_policy,
+                    &mut kv_has_tool_obs,
                     &mut events,
                     |widget, q| {
                         fe_cell

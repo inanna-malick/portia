@@ -411,7 +411,11 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             }
         } else {
             CalibrationPlanMode::OnPolicy {
-                max_plan_tokens: self.max_plan_tokens,
+                max_plan_tokens: if self.wire_style.is_post_think() {
+                    self.max_plan_tokens.max(512)
+                } else {
+                    self.max_plan_tokens
+                },
             }
         };
         let worker_ref = self

@@ -23,10 +23,7 @@ use crate::wire::{
 };
 use forced::resolve_forced_payload_tokens;
 use plan::step_calibration_plan;
-use portia_core::bpe::{
-    heal_delimiter_crossing, QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END, QWEN3_THINK_CLOSE,
-    TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_THINK_CLOSE,
-};
+use portia_core::bpe::{heal_delimiter_crossing, QwenThinkingTokens, TOKEN_CLOSE_BRACKET};
 use portia_core::relay::{
     GenerateRawTokensRequest, QwenTurnWireStyle, RelayPhase, POST_THINK_MODE_OPEN_FRAMING,
     POST_THINK_TURN_OPEN_PREFILL, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL,
@@ -35,9 +32,6 @@ use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, Mode, NormalizedWireChunk,
     PenOwner, PrefillSegmentKind,
 };
-
-const QWEN35_EOS_ENDOFTEXT: u32 = 248_044;
-pub const POST_THINK_CALIBRATION_MAX_THINK_TOKENS: usize = 4_096;
 
 /// Drive a single calibration capture turn without cross-turn KV slot caching
 /// (delegates to [`drive_calibration_turn_with_prefix_cache`] with `prefix_cache = None`).
@@ -338,17 +332,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     policy: &portia_core::relay::BankResolutionPolicy,
 ) -> Result<CalibrationTurnCapture> {
     let base_res = policy.resolve(CartridgeBank::Base);
-    let open_think_out = worker.prefill_untraced(
-        base_res,
-        PenOwner::HarnessPen,
-        NormalizedWireChunk::normalize(POST_THINK_TURN_OPEN_PREFILL, None),
-        KvPrefillDisposition::AppendIntraTurnKv,
-    )?;
-    let mut span0_tids = open_think_out.token_ids;
-
-    // 2. Generate or force `<think>...</think>` untraced under `Base` (1-RTT `generate_raw_tokens`
-    //    up to 4,096 tokens, falling back to `sample_token` + `consume_token` on mock workers, or
-    //    closing via `"\n</think>"` untraced if the 4,096-token budget expires without `</think>`).
+    let mut span0_tids = Vec::new();
     let (generated_plan_line, remaining_mode_open_framing) = step_post_think_untraced_thinking(
         worker,
         base_res,
@@ -491,22 +475,45 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
     span0_tids: &mut Vec<u32>,
 ) -> Result<(String, String)> {
     let untraced = CaptureRequest::none();
+    if let CalibrationPlanMode::TeacherForced {
+        plan_line,
+        plan_tokens,
+    } = &plan_mode
+    {
+        if plan_tokens.is_empty() {
+            let split =
+                heal_delimiter_crossing(plan_line, "</think>", POST_THINK_MODE_OPEN_FRAMING)?;
+            let suffix = if split.is_some() { "" } else { "</think>" };
+            let out = worker.prefill_untraced(
+                base_res,
+                PenOwner::HarnessPen,
+                NormalizedWireChunk::from_user_prompt_envelope(format!(
+                    "{POST_THINK_TURN_OPEN_PREFILL}{plan_line}{suffix}"
+                )),
+                KvPrefillDisposition::AppendIntraTurnKv,
+            )?;
+            span0_tids.extend(out.token_ids);
+            return Ok(match split {
+                Some(split) => (
+                    split.head_before_delimiter,
+                    split.remaining_framing_to_prefill,
+                ),
+                None => (plan_line.clone(), POST_THINK_MODE_OPEN_FRAMING.to_owned()),
+            });
+        }
+    }
+    span0_tids.extend(
+        worker
+            .prefill_untraced(
+                base_res,
+                PenOwner::HarnessPen,
+                NormalizedWireChunk::normalize(POST_THINK_TURN_OPEN_PREFILL, None),
+                KvPrefillDisposition::AppendIntraTurnKv,
+            )?
+            .token_ids,
+    );
     match plan_mode {
-        CalibrationPlanMode::TeacherForced {
-            plan_line,
-            plan_tokens,
-        } => {
-            if plan_tokens.is_empty() {
-                let think_wire = format!("{plan_line}</think>");
-                let out = worker.prefill_untraced(
-                    base_res,
-                    PenOwner::PayloadPen,
-                    NormalizedWireChunk::from_user_prompt_envelope(&think_wire),
-                    KvPrefillDisposition::AppendIntraTurnKv,
-                )?;
-                span0_tids.extend(out.token_ids);
-                return Ok((plan_line, POST_THINK_MODE_OPEN_FRAMING.to_string()));
-            }
+        CalibrationPlanMode::TeacherForced { plan_tokens, .. } => {
             let mut acc = String::new();
             for (tid, piece) in plan_tokens {
                 let _ = worker.consume_token(base_res, PenOwner::PayloadPen, tid, &untraced)?;
@@ -530,26 +537,22 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             span0_tids.extend(close_out.token_ids);
             Ok((acc, POST_THINK_MODE_OPEN_FRAMING.to_string()))
         }
-        CalibrationPlanMode::OnPolicy { .. } => {
+        CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
+            let max_plan_tokens = max_plan_tokens.max(1);
+            let thinking_tokens =
+                QwenThinkingTokens::for_family(worker.provenance().model_family().as_ref());
             let active_slot = worker.active_kv_slot_id().to_string();
             let raw_req = GenerateRawTokensRequest {
                 slot_id: None,
                 prompt_token_ids: Vec::new(),
                 prefix_slot_id: Some(active_slot),
                 append_token_ids: Vec::new(),
-                max_new_tokens: POST_THINK_CALIBRATION_MAX_THINK_TOKENS,
+                max_new_tokens: max_plan_tokens,
                 temperature: 0.0,
                 top_p: 1.0,
                 min_p: 0.0,
                 seed: None,
-                stop_token_ids: vec![
-                    TOKEN_THINK_CLOSE,
-                    QWEN3_THINK_CLOSE,
-                    TOKEN_IM_END,
-                    QWEN35_EOS_ENDOFTEXT,
-                    QWEN3_IM_END,
-                    QWEN3_EOS_ENDOFTEXT,
-                ],
+                stop_token_ids: thinking_tokens.stop_ids(),
                 bank: base_res,
                 register_mux: None,
                 tensor_vm_bundle_dir: None,
@@ -557,8 +560,12 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             match worker.generate_raw_tokens(raw_req) {
                 Ok(reply) => {
                     span0_tids.extend_from_slice(&reply.emitted_token_ids);
-                    if let Some(stop_tid @ (TOKEN_THINK_CLOSE | QWEN3_THINK_CLOSE)) =
-                        reply.raw_stop_token_id
+                    if let Some(body) = reply.exact_thinking_body()? {
+                        return Ok((body.to_owned(), POST_THINK_MODE_OPEN_FRAMING.to_owned()));
+                    }
+                    if let Some(stop_tid) = reply
+                        .raw_stop_token_id
+                        .filter(|id| *id == thinking_tokens.think_close)
                     {
                         let _ = worker.consume_token(
                             base_res,
@@ -589,7 +596,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             }
 
             let mut raw_think = String::new();
-            for step_i in 0..POST_THINK_CALIBRATION_MAX_THINK_TOKENS {
+            for step_i in 0..max_plan_tokens {
                 let gspec = (step_i == 0).then_some(GrammarCartridgeSpec::Unconstrained);
                 let sampled = worker.sample_token(
                     base_res,
@@ -598,10 +605,8 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                     None,
                     gspec,
                 )?;
-                if matches!(
-                    sampled.token_id,
-                    TOKEN_IM_END | QWEN35_EOS_ENDOFTEXT | QWEN3_IM_END | QWEN3_EOS_ENDOFTEXT
-                ) || sampled.token_piece.contains("<|im_end|>")
+                if thinking_tokens.forbidden_in_body(sampled.token_id)
+                    || sampled.token_piece.contains("<|im_end|>")
                     || sampled.token_piece.contains("<|endoftext|>")
                 {
                     break;

@@ -33,11 +33,13 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         match self.config.reset_policy {
             SessionResetPolicy::ResetModelAndEnvSession => {
                 worker.reset_session()?;
+                self.kv_has_tool_obs = false;
                 env.begin_new_task();
                 env.reset_epistemic_session();
             }
             SessionResetPolicy::ResetKvPreserveDbSession => {
                 worker.reset_session()?;
+                self.kv_has_tool_obs = false;
                 env.begin_new_task();
             }
             SessionResetPolicy::PreserveWarmSessionKv => {
@@ -114,11 +116,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         });
         let grammar = CachedTurnGrammar::new(env)?;
         let wire_style = worker.provenance().qwen_turn_wire_style();
-        let has_prior_tool_obs = self
-            .spans
-            .iter()
-            .any(|s| matches!(s.kind, EpisodeSpanKind::ToolObservation { .. }));
-        let enable_thinking = !wire_style.is_post_think() || has_prior_tool_obs;
+        let enable_thinking = !wire_style.is_post_think() || self.kv_has_tool_obs;
         let (completed, relay_spans) = match drive_single_relay_turn_with_options(
             worker,
             ui_turn_idx,
@@ -331,6 +329,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             captured_layers: out.captured_layers,
             captured_sites: out.captured_sites,
         });
+        self.kv_has_tool_obs = true;
         Ok(())
     }
 

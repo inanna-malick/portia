@@ -199,6 +199,7 @@ proptest! {
         };
 
         let cfg = EpisodeConfig {
+            prior_kv_has_tool_obs: false,
             max_turns: 10,
             max_tokens_per_turn: 128,
             base_ui_turn_index: 0,

@@ -140,11 +140,9 @@ pub struct RuntimeProvenance {
 }
 
 impl RuntimeProvenance {
-    /// Resolve the active [`portia_core::QwenTurnWireStyle`] from `resolved_model_family`
-    /// (falling back to `requested_model` / `resolved_model_path`), defaulting to
-    /// [`portia_core::QwenTurnWireStyle::PreThinkWithPlan`] when unknown or `-Base`.
+    /// Resolve the first known family from runtime identity, measured hello, or launch hints.
     #[must_use]
-    pub fn qwen_turn_wire_style(&self) -> portia_core::QwenTurnWireStyle {
+    pub fn model_family(&self) -> Option<ModelFamily> {
         for cand in [
             self.resolved_model_family.as_deref(),
             self.measured_hello
@@ -160,12 +158,18 @@ impl RuntimeProvenance {
             if !trimmed.is_empty() {
                 if let Ok(fam) = ModelFamily::parse_flexible(trimmed) {
                     if !matches!(fam, ModelFamily::CustomRepo(_)) {
-                        return fam.default_qwen_wire_style();
+                        return Some(fam);
                     }
                 }
             }
         }
-        portia_core::QwenTurnWireStyle::PreThinkWithPlan
+        None
+    }
+
+    #[must_use]
+    pub fn qwen_turn_wire_style(&self) -> portia_core::QwenTurnWireStyle {
+        self.model_family()
+            .map_or_else(Default::default, |family| family.default_qwen_wire_style())
     }
 }
 

@@ -25,6 +25,7 @@ mod tests;
 
 pub const TURN_OPEN_PREFILL: &str = "<|im_start|>assistant\n<think>\n[MODE:";
 pub const POST_THINK_TURN_OPEN_PREFILL: &str = "<|im_start|>assistant\n<think>\n";
+pub const POST_THINK_COLD_EMPTY_OPEN_PREFILL: &str = "<|im_start|>assistant\n<think>\n\n</think>";
 pub const POST_THINK_MODE_OPEN_FRAMING: &str = "\n[MODE:";
 pub const POST_MODE_FRAMING: &str = "\nPlan:";
 pub const TURN_CLOSE_SUFFIX: &str = "<|im_end|>\n";
@@ -62,6 +63,16 @@ impl QwenTurnWireStyle {
         match self {
             Self::PreThinkWithPlan => TURN_OPEN_PREFILL,
             Self::PostThinkDirect => POST_THINK_TURN_OPEN_PREFILL,
+        }
+    }
+
+    pub fn from_turn_open_prefill(text: &str) -> Option<Self> {
+        match text {
+            POST_THINK_TURN_OPEN_PREFILL | POST_THINK_COLD_EMPTY_OPEN_PREFILL => {
+                Some(Self::PostThinkDirect)
+            }
+            TURN_OPEN_PREFILL => Some(Self::PreThinkWithPlan),
+            _ => None,
         }
     }
 }

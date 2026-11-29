@@ -137,6 +137,21 @@ where
     }))?;
 
     let config = EpisodeConfig {
+        prior_kv_has_tool_obs: tui_state.as_ref().map_or_else(
+            || {
+                transcript_events
+                    .iter()
+                    .any(|event| event.continues_with_tool_observation())
+            },
+            |state| {
+                state.context_spans.iter().any(|span| {
+                    matches!(
+                        span.kind,
+                        crate::state::ContextSpanKind::ToolResponseEnvelope { .. }
+                    )
+                })
+            },
+        ),
         max_turns,
         max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
         reset_policy,

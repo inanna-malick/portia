@@ -9,23 +9,8 @@ use super::{
 };
 use crate::bpe::{
     heal_delimiter_crossing, heal_mode_label_buffer, is_valid_mode_label_prefix,
-    QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END, QWEN3_IM_START, TOKEN_IM_END, TOKEN_IM_START,
 };
 use crate::{CartridgeBank, CoreProtocolError, PenOwner};
-
-const QWEN35_EOS_ENDOFTEXT: u32 = 248_044;
-
-fn is_forbidden_thinking_stop_id(token_id: u32) -> bool {
-    matches!(
-        token_id,
-        TOKEN_IM_END
-            | QWEN35_EOS_ENDOFTEXT
-            | TOKEN_IM_START
-            | QWEN3_IM_END
-            | QWEN3_EOS_ENDOFTEXT
-            | QWEN3_IM_START
-    )
-}
 
 fn contains_forbidden_thinking_stop_text(text: &str) -> bool {
     text.contains("<|im_end|>") || text.contains("<|endoftext|>") || text.contains("<|im_start|>")
@@ -37,7 +22,9 @@ impl RelayMachine<QwenChatMlProtocol> {
         token_id: u32,
         token_piece: &str,
     ) -> Result<PenSpanRecord, CoreProtocolError> {
-        if is_forbidden_thinking_stop_id(token_id) || contains_forbidden_thinking_stop_text(token_piece) {
+        if self.state.thinking_tokens.forbidden_in_body(token_id)
+            || contains_forbidden_thinking_stop_text(token_piece)
+        {
             return Err(CoreProtocolError::BoundaryViolation(format!(
                 "unclosed <think> in ThinkingBody: stop token ({token_id}, {token_piece:?}) emitted before </think>"
             )));
@@ -104,8 +91,11 @@ impl RelayMachine<QwenChatMlProtocol> {
                 ),
             });
         }
-        if token_ids.iter().copied().any(is_forbidden_thinking_stop_id)
-            || close_token_id.is_some_and(is_forbidden_thinking_stop_id)
+        if token_ids
+            .iter()
+            .copied()
+            .chain(close_token_id)
+            .any(|id| self.state.thinking_tokens.forbidden_in_body(id))
             || contains_forbidden_thinking_stop_text(text_before_close)
             || contains_forbidden_thinking_stop_text(close_piece)
         {

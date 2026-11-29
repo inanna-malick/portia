@@ -112,6 +112,20 @@ pub fn elaborate_sql_scale_circuit_plan_with_wire_style(
         };
     let mut all_ledges = shared_induction_ledges.clone();
     all_ledges.extend(step_zero_induction_ledges.iter().cloned());
+    if wire_style.is_post_think() {
+        if let Some(ledge) = all_ledges
+            .iter()
+            .find(|ledge| matches!(ledge.preceding_bank, CartridgeBank::ModePlan(_)))
+        {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "elaborate_sql_scale_circuit_plan",
+                reason: format!(
+                    "PostThinkDirect ledge {} references omitted preceding bank {:?}",
+                    ledge.name, ledge.preceding_bank
+                ),
+            });
+        }
+    }
 
     let (circuit, causal_stage_count) = build_sql_scale_circuit(
         scale_tier,

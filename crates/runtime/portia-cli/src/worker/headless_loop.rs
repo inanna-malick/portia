@@ -109,17 +109,29 @@ where
     } else {
         SessionResetPolicy::PreserveWarmSessionKv
     };
+    let mut kv_has_tool_obs = transcript_events
+        .iter()
+        .any(|event| event.continues_with_tool_observation());
     run_headless_turn_sequence_with_policy_into(
-        env, worker, user_prompt, max_turns, reset_policy, transcript_events, ask_callback,
+        env,
+        worker,
+        user_prompt,
+        max_turns,
+        reset_policy,
+        &mut kv_has_tool_obs,
+        transcript_events,
+        ask_callback,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_headless_turn_sequence_with_policy_into<E>(
     env: &mut E,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
     reset_policy: SessionResetPolicy,
+    kv_has_tool_obs: &mut bool,
     transcript_events: &mut Vec<SessionEvent>,
     mut ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<()>
@@ -138,6 +150,7 @@ where
     }))?;
 
     let config = EpisodeConfig {
+        prior_kv_has_tool_obs: *kv_has_tool_obs,
         max_turns,
         max_tokens_per_turn: portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN,
         reset_policy,
@@ -300,6 +313,7 @@ where
         "error": inner_res.as_ref().err().map(|e| format!("{e:#}")),
     }));
     emit_session_outcome_stderr(&receipt);
+    *kv_has_tool_obs = machine.kv_has_tool_obs();
     match (inner_res, trace_result) {
         (Err(error), Err(trace_error)) => {
             Err(error.context(format!("also failed writing task-end trace: {trace_error:#}")))
