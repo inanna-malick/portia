@@ -128,6 +128,7 @@ def compile_machine2_nope_relational_join_bus(
                 mounter.mount("Prefill:ToolObs")
                 chat_join, ddl_span = machine2_wire(schema)
                 ids, offsets = encoded_offsets(tokenizer, chat_join)
+                fixture = f'{schema[0]}/{schema[1]} JOIN'
                 obs2_lo, obs2_hi = contained_tokens(offsets, *ddl_span)
                 captured.clear()
                 model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)
@@ -137,14 +138,14 @@ def compile_machine2_nope_relational_join_bus(
                     raise ValueError("Machine2 activation/token count mismatch")
                 ddl_col_pos.extend(seq_act[obs2_lo:obs2_hi])
                 ddl_other_neg.extend(seq_act[:obs2_lo])
-                ddl_other_neg.extend(seq_act[obs2_hi:at_char(offsets, chat_join.rindex("</tool_response>")) + 1])
+                ddl_other_neg.extend(seq_act[obs2_hi:at_char(offsets, chat_join.rindex("</tool_response>"), 'DDL close', fixture) + 1])
                 mounter.mount("ModePayload:Read")
                 captured.clear()
                 model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)
                 seq_act = captured[0][0]
-                sql_open_pos = at_char(offsets, chat_join.rindex("SELECT "))
-                join_kw_pos = at_char(offsets, chat_join.rindex(" JOIN ") + 1)
-                semi_close_pos = at_char(offsets, chat_join.rindex(";\n</sql>"))
+                sql_open_pos = at_char(offsets, chat_join.rindex("SELECT "), 'SELECT', fixture)
+                join_kw_pos = at_char(offsets, chat_join.rindex(" JOIN ") + 1, 'JOIN', fixture)
+                semi_close_pos = at_char(offsets, chat_join.rindex(";\n</sql>"), 'SQL terminator', fixture)
                 join_qry_pos.extend(seq_act[join_kw_pos:semi_close_pos])
                 sql_close_and_other_neg.extend(seq_act[sql_open_pos:join_kw_pos])
                 sql_close_and_other_neg.extend(seq_act[semi_close_pos:])
@@ -152,7 +153,8 @@ def compile_machine2_nope_relational_join_bus(
                 ids, offsets = encoded_offsets(tokenizer, nonjoin)
                 captured.clear()
                 model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)
-                nonjoin_read_rows.append(captured[0][0][at_char(offsets, nonjoin.rindex('SELECT ')):])
+                start = at_char(offsets, nonjoin.rindex('SELECT '), 'SELECT', f'{schema[0]} non-JOIN')
+                nonjoin_read_rows.append(captured[0][0][start:])
     finally:
         h_pre.remove()
 

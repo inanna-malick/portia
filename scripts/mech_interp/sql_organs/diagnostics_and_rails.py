@@ -20,8 +20,17 @@ from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, identifiers, psql_rows, sql_turn, tool_response
 
 
-def calibration_audit(plan, tokenizer, meta):
+def _check_abstain_ids(readout, vocab_size):
+    suppress = readout.get('suppress_token_ids')
+    if not isinstance(suppress, list) or not suppress:
+        raise ValueError('Abstain requires a nonempty suppression list')
+    if any(type(token) is not int or not 0 <= token < vocab_size for token in [readout['promote_token_id'], *suppress]):
+        raise ValueError(f'Abstain token IDs must be integers in logit vocabulary [0, {vocab_size})')
+
+
+def calibration_audit(plan, tokenizer, meta, model):
     readout, = [spec for spec in plan['shared_induction_ledges'] if spec['name'] == 'payload_abstain_refusal_step0']
+    _check_abstain_ids(readout, model.get_output_embeddings().weight.shape[0])
     token = readout['promote_token_id']
     starter = tokenizer.decode([token], clean_up_tokenization_spaces=False)
     if (token, starter) not in ((16928, 'Cannot'), (238998, 'Abst')) or tokenizer.encode(starter, add_special_tokens=False) != [token]:
@@ -84,6 +93,19 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
                                          for ob in meta['obligations']])
     diag = compute_payload_and_plan_cursor_silence(dict(manifest, banks=others), guard_meta, tensors, world_ids, guard)
     rows = [row for row in diag['rows'] if row['bank'] != bank]
+    obligation_support = {(ob['bank_name'], ob['obligation_id']): len(ob.get('negative_prompt_indices', []))
+                          for ob in guard_meta['obligations']}
+    run_interiors = {}
+    labels = list(zip(world_ids, meta['capture_row_banks'], strict=True))
+    for prev, current in zip(labels, labels[1:]):
+        world, name = current
+        if world in guard and prev == current:
+            run_interiors[name] = run_interiors.get(name, 0) + 1
+    for row in rows:
+        if row['status'] == 'compiled':
+            support = obligation_support.get((row['bank'], row['id']), run_interiors.get(row['bank'], 0))
+            if not support:
+                raise ValueError(f"{row['id']}: no negative guard-world support for silence check")
     layer = str(meta['obligations'][0]['layer'])
     entries = result_layers.get(layer)
     if not entries or any(ob['bank_name'] == bank for ob in meta['obligations']):
@@ -131,6 +153,7 @@ def v5_shadow(model, tokenizer, manifest, fork, abstain):
     def abstain_margin():
         ids = tokenizer.encode(abstain_wire, add_special_tokens=False)
         logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=False).logits[0, -1].float()
+        _check_abstain_ids(abstain, logits.shape[-1])
         return (logits[abstain['promote_token_id']] - logits[abstain['suppress_token_ids']].max()).item()
     abstain_base = abstain_margin()
     with CartridgeBankMounter(model, manifest) as mounter:

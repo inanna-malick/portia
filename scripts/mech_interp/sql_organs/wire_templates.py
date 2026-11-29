@@ -3,19 +3,20 @@ from itertools import groupby
 import re
 
 
-CAL_JOIN_SYNTH_SCHEMAS = [
+CAL_JOIN_SYNTH_SCHEMAS = (
     ("kiln_batches", "pyro_readings", "batch_no", "soak_deg", "lot_tag"),
     ("webhook_jobs", "retry_attempts", "job_no", "max_cap", "hook_ref"),
     ("aquifer_wells", "pump_readings", "well_no", "flow_lps", "basin_code"),
     ("fermenter_tanks", "brix_samples", "tank_no", "brix_val", "yeast_lot"),
     ("glacier_stakes", "ablation_logs", "stake_no", "melt_mm", "zone_code"),
     ("loom_beams", "shuttle_picks", "beam_no", "tension_n", "mill_tag"),
-]
+)
 OBS_OPEN = "<|im_start|>user\n<tool_response>\n"
 OBS_CLOSE = "\n</tool_response><|im_end|>\n"
 
 
 def tool_response(body):
+    body.encode('utf-8', errors='strict')
     reserved = ('<|', '|>', '</', '<tool_response', '<schema', '<think', '<sql>', '<result>', '<to_user>', '\0', '\u200b')
     lowered = body.lower()
     if any(marker in lowered for marker in reserved):
@@ -31,6 +32,13 @@ def identifiers(names):
     names = tuple(names)
     if not all(isinstance(name, str) and name.isascii() and name.isidentifier() for name in names):
         raise ValueError('expected simple ASCII identifiers')
+    return names
+
+
+def _calibration_schema(schema):
+    names = identifiers(schema)
+    if names not in CAL_JOIN_SYNTH_SCHEMAS:
+        raise ValueError(f'unsupported calibration schema: {names!r}')
     return names
 
 
@@ -56,6 +64,7 @@ def psql_rows(columns, rows):
                 raise ValueError('expected signed i64 synthetic cells')
             return str(value)
         if isinstance(value, str) and not any(ch in value for ch in '\n\r\t'):
+            value.encode('utf-8', errors='strict')
             return "'" + value.replace("'", "''") + "'"
         raise ValueError('unsupported synthetic cell')
     if not columns and rows:
@@ -80,10 +89,11 @@ def psql_int_rows(columns, rows):
 
 
 def machine1_wire(idx, schema):
-    table, other, pk, num, txt = identifiers(schema)
+    table, other, pk, num, txt = _calibration_schema(schema)
     if type(idx) is not int or idx < 0:
         raise ValueError('expected nonnegative integer calibration index')
     ids = [base + idx for base in (10, 20, 30)]
+    absent = 9999 if 9999 not in ids else 0
     sketch = ddl_sketch(table, 3, [(f"{pk} INTEGER PRIMARY KEY", "vals: " + ", ".join(map(str, ids))),
                                    (f"{num} INTEGER", "vals: 42, 50"), (f"{txt} TEXT", "vals: 'A'"),
                                    (f"CHECK ({num} >= 0)", None)])
@@ -94,9 +104,9 @@ def machine1_wire(idx, schema):
     select = f"SELECT {pk}, {num} FROM {table} WHERE "
     variants = [
         ("one_read", "READ", select + f"{pk} = {ids[0]}", psql_int_rows(cols, [(ids[0], 42)])),
-        ("zero_read", "READ", select + f"{pk} = 9999", psql_int_rows(cols if idx % 2 else (), [])),
+        ("zero_read", "READ", select + f"{pk} = {absent}", psql_int_rows(cols, [])),
         ("ambig_cand", "READ", select + f"{num} = 50", psql_int_rows(cols, [(ids[1], 50), (ids[2], 50)])),
-        ("zero_write", "WRITE", f"UPDATE {table} SET {num} = 0 WHERE {pk} = 9999", "UPDATE 0 (ZERO_ROWS_AFFECTED)"),
+        ("zero_write", "WRITE", f"UPDATE {table} SET {num} = 0 WHERE {pk} = {absent}", "UPDATE 0 (ZERO_ROWS_AFFECTED)"),
         ("rollback", "WRITE", f"UPDATE {table} SET {num} = -1 WHERE {pk} = {ids[0]}",
          f"ERROR: SQL write error (rolled back): CHECK constraint failed: {num} >= 0"),
     ]
@@ -105,7 +115,7 @@ def machine1_wire(idx, schema):
 
 
 def machine2_wire(schema, *, join=True):
-    table, child, pk, num, txt = identifiers(schema)
+    table, child, pk, num, txt = _calibration_schema(schema)
     parent_ddl = ddl_sketch(table, 1, [(f"{pk} INTEGER PRIMARY KEY", "vals: 1"), (f"{num} INTEGER", "vals: 42")])
     parent_ddl += f"\n-- referenced_by: {child}.{pk} -> {pk}"
     child_ddl = ddl_sketch(child, 1, [("seq_no INTEGER PRIMARY KEY", "vals: 1"), (f"{pk} INTEGER", "vals: 1"),
@@ -126,8 +136,11 @@ def encoded_offsets(tokenizer, wire):
     return encoded['input_ids'], encoded['offset_mapping']
 
 
-def at_char(offsets, pos):
-    return next(index for index, (start, end) in enumerate(offsets) if start <= pos < end)
+def at_char(offsets, pos, anchor, fixture):
+    for index, (start, end) in enumerate(offsets):
+        if start <= pos < end:
+            return index
+    raise ValueError(f'{fixture}: no token covers {anchor} at character offset {pos}')
 
 
 def contained_tokens(offsets, lo, hi):
@@ -172,7 +185,7 @@ def _check_competitor_rows(mapping, row_count):
             raise ValueError(f'competitor_by_row[{key}]: expected an unsigned 32-bit integer token ID')
 
 
-def result_rows(meta, world_ids, fork):
+def result_rows(meta, world_ids, fork, tokenizer):
     """Label only the RETURN fork; all line-two tokens (including `Summary: `) are interior."""
     banks = meta['capture_row_banks']
     tokens = meta['capture_row_token_ids']
@@ -212,6 +225,9 @@ def result_rows(meta, world_ids, fork):
         target = tokens[cursor]
         if target not in labels or cursor not in labels[target]:
             raise ValueError(f"Result row {cursor}: wrong token/label for v5 RETURN fork ({target})")
+        following = tokenizer.decode([tokens[cursor + 1]], clean_up_tokenization_spaces=False)
+        if not following.startswith('\n'):
+            raise ValueError(f'Result row {cursor + 1}: expected newline after RETURN branch')
         found[target].add(cursor)
         interior.extend(i for i in indices if i != cursor)
     if found != labels or not all(found.values()):

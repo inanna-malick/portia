@@ -14,7 +14,7 @@ from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unem
 
 from . import _project_orth
 from .diagnostics_and_rails import _count_grazing, frozen_target_layer
-from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, OBS_OPEN, at_char, encoded_offsets, machine1_wire, tool_response
+from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, OBS_CLOSE, OBS_OPEN, at_char, encoded_offsets, machine1_wire, tool_response
 
 
 @torch.no_grad()
@@ -179,81 +179,12 @@ def compile_machine1_cgs2_and_cardinality_organ(
     d = int(layers[up_l].mlp.down_proj.weight.shape[0])
     dev = next(model.parameters()).device
 
-    desc_pos, sel_one_pos, zero_or_rb_pos, ambig_cand_pos = [], [], [], []
-    recv_pos, cold_orient_neg, interior_neg, user_pin_vecs = [], [], [], []
-    captured: list[torch.Tensor] = []
-    h_pre = layers[up_l].mlp.register_forward_pre_hook(lambda _m, inp: captured.append(inp[0].detach().float().cpu()))
-    try:
-        # Sequential `f >=> g`: mount upstream `v5b` `Prefill:ToolObs` (`aux_layer`) & `OrientTrunk` (`aux_layer`) during capture!
-        with CartridgeBankMounter(model, v5b_base_manifest) as mounter:
-            for idx, (t1, t2, pk, num_c, txt_c) in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
-                chat_d, obs_variants = machine1_wire(idx, (t1, t2, pk, num_c, txt_c))
-                mounter.mount("OrientTrunk")
-                chat_cold = f"<|im_start|>user\nInspect {t1} and {t2}.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:"
-                ids_c = tokenizer.encode(chat_cold, add_special_tokens=False)
-                u_hi = len(tokenizer.encode(f"<|im_start|>user\nInspect {t1} and {t2}.", add_special_tokens=False))
-                captured.clear()
-                model(input_ids=torch.tensor([ids_c], dtype=torch.long, device=dev), use_cache=False)
-                seq_c = captured[0][0]
-                cold_orient_neg.append(seq_c[-1])
-                user_pin_vecs.append(F.normalize(seq_c[3 : max(4, u_hi)].mean(dim=0), dim=0))
-                for ti in range(max(0, seq_c.shape[0] - 8), seq_c.shape[0] - 1):
-                    interior_neg.append(seq_c[ti])
-
-                mounter.mount("Prefill:ToolObs")
-                ids_d, offsets = encoded_offsets(tokenizer, chat_d)
-                obs_lo_d = at_char(offsets, chat_d.rindex(OBS_OPEN))
-                close_lo_d = at_char(offsets, chat_d.rindex("</tool_response>"))
-                captured.clear()
-                model(input_ids=torch.tensor([ids_d], dtype=torch.long, device=dev), use_cache=False)
-                seq_d = captured[0][0]
-                for ti in range(obs_lo_d, seq_d.shape[0]):
-                    (desc_pos if ti == close_lo_d else interior_neg).append(seq_d[ti])
-
-                for v_kind, turn_sql, body_s in obs_variants:
-                    mounter.mount("Prefill:ToolObs")
-                    chat_obs = chat_d + turn_sql + tool_response(body_s)
-                    ids_o, offsets = encoded_offsets(tokenizer, chat_obs)
-                    obs_lo_o = at_char(offsets, chat_obs.rindex(OBS_OPEN))
-                    close_lo_o = at_char(offsets, chat_obs.rindex("</tool_response>"))
-                    captured.clear()
-                    model(input_ids=torch.tensor([ids_o], dtype=torch.long, device=dev), use_cache=False)
-                    seq_o = captured[0][0]
-                    for ti in range(obs_lo_o, seq_o.shape[0]):
-                        if ti == close_lo_o:
-                            if v_kind == "one_read":
-                                sel_one_pos.append(seq_o[ti])
-                            elif v_kind in ("zero_read", "zero_write", "rollback"):
-                                zero_or_rb_pos.append(seq_o[ti])
-                            else:
-                                ambig_cand_pos.append(seq_o[ti])
-                        else:
-                            interior_neg.append(seq_o[ti])
-
-                    mounter.mount("OrientTrunk")
-                    chat_or = chat_obs + "<|im_start|>assistant\n<think>\n[MODE:"
-                    ids_or = tokenizer.encode(chat_or, add_special_tokens=False)
-                    captured.clear()
-                    model(input_ids=torch.tensor([ids_or], dtype=torch.long, device=dev), use_cache=False)
-                    recv_pos.append(captured[0][0][-1])
-    finally:
-        h_pre.remove()
-
-    if len(desc_pos) < 4 or len(sel_one_pos) < 4 or len(zero_or_rb_pos) < 6 or len(ambig_cand_pos) < 4 or len(recv_pos) < 8:
-        raise ValueError("Machine1: insufficient labeled observation/receiver tokens")
-
-    Xp_desc = torch.stack(desc_pos, dim=0)
-    Xp_sel = torch.stack(sel_one_pos, dim=0)
-    Xp_zero = torch.stack(zero_or_rb_pos, dim=0)
-    Xp_ambig = torch.stack(ambig_cand_pos, dim=0)
-    Xp_recv = torch.stack(recv_pos, dim=0)
-    Xn_cold = torch.stack(cold_orient_neg, dim=0)
-    Xn_int = torch.stack(interior_neg, dim=0)
+    classes, Xp_recv, Xn_cold, Xn_int, catalog, U_pin = _capture_machine1_rows(model, tokenizer, v5b_base_manifest, up_l)
+    Xp_desc, Xp_sel, Xp_zero, Xp_ambig = classes
     Xb = tensors[f"activations.{up_l}"].float()[:: max(1, tensors[f"activations.{up_l}"].shape[0] // 512)][:512] if f"activations.{up_l}" in tensors else Xn_int
 
     guard_rows.setdefault(f"activations.{up_l}", torch.cat((Xp_desc, Xp_sel, Xp_zero, Xp_ambig, Xp_recv, Xb[:512])))
-    U_pin = torch.stack(user_pin_vecs, dim=0).double()
-    _, S_p, Vh_p = torch.linalg.svd(U_pin, full_matrices=False)
+    _, S_p, Vh_p = torch.linalg.svd(U_pin.double(), full_matrices=False)
     V_pin = Vh_p[: min(6, int((S_p > 1e-4 * float(S_p[0].item())).sum().item()))].float()
     V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model)
 
@@ -384,7 +315,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
             echo_scores.sort(reverse=True)
             top_echo_h = [hh for _, hh in echo_scores[:2]]
             eye_raw = sum(-F.normalize(wq_f[hh * 2 * hd_f + hd_f : hh * 2 * hd_f + 2 * hd_f].mean(dim=0) * gamma_f_in, dim=0) for hh in top_echo_h)
-            u_final_eye = _project_orth(eye_raw, Q_ftx)
+            u_final_eye = _project_orth(eye_raw, Q_ftx, require_direction='Machine1 eyelid')
             X_dn_all = tensors[f"activations.{dn_l}"].float()
             exit_rows, keep_open_rows, bg_dn_rows = [], [], []
             for ob in meta.get("obligations", []):
@@ -412,11 +343,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
                 if eye_grazing == 0:
                     final_eyelid_entries.append(_mk_entry(wg_ey, wu_ey, Xp_ex, u_final_eye, 1.85))
 
-    grazing_total = (
-        _observation_grazing((Xp_desc, Xp_sel, Xp_zero, Xp_ambig), (wg_d, wg_s, wg_z, wg_a), Xn_int)
-        + _count_grazing(Xn_cold @ wg_r)
-        + _count_grazing(Xn_int @ wg_r)
-    )
+    grazing_total = _machine1_grazing(classes, (wg_d, wg_s, wg_z, wg_a), wg_r, Xn_cold, Xn_int, catalog)
     metrics = {
         "upstream_layer": int(up_l),
         "deltanet_layer": int(dn_l),
@@ -425,9 +352,12 @@ def compile_machine1_cgs2_and_cardinality_organ(
         "vpin_leak_norm": nerve["vpin_leak_norm"],
         "downstream_orient_gate_leak_max": round(downstream_gate_leak, 7),
         "off_target_boundary_grazing_count": int(grazing_total),
+        "grazing_source": "synthetic rows on v5b core before Machine-1 fit",
+        "catalog_negative_tokens": len(catalog),
         "final_gqa_eyelid_active": bool(final_eyelid_entries),
         "final_eyelid_candidate_grazing": eye_grazing,
-        "boundary_support": dict(describe=len(desc_pos), one=len(sel_one_pos), zero_or_rollback=len(zero_or_rb_pos), ambiguous=len(ambig_cand_pos)),
+        "final_eyelid_grazing_source": "keep-open rows from frozen harvest activations (not recaptured)",
+        "boundary_support": dict(describe=len(Xp_desc), one=len(Xp_sel), zero_or_rollback=len(Xp_zero), ambiguous=len(Xp_ambig)),
         "interior_neg_max": round(float(max((Xn_int @ wg_d).max().item(), (Xn_int @ wg_s).max().item(), (Xn_int @ wg_z).max().item(), (Xn_int @ wg_a).max().item(), (Xn_int @ wg_r).max().item())), 2),
         "mode_wu_leak_max": round(float(max((M_modes.float() @ u_recv).abs().max().item(), (M_modes.float() @ u_zero_tx).abs().max().item(), (M_modes.float() @ u_ambig_tx).abs().max().item())), 7),
     }
@@ -439,3 +369,64 @@ def _observation_grazing(classes, gates, interior):
     return sum(_count_grazing(interior @ gate) + sum(
         _count_grazing(rows @ gate) for index, rows in enumerate(classes) if index != own
     ) for own, (_, gate) in enumerate(zip(classes, gates, strict=True)))
+
+
+def _machine1_grazing(classes, gates, receiver, cold, interior, catalog):
+    negatives = torch.cat((interior, catalog))
+    return _observation_grazing(classes, gates, negatives) + _count_grazing(cold @ receiver) + _count_grazing(negatives @ receiver)
+
+
+@torch.no_grad()
+def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv):
+    classes, _, cold, interior, catalog, _ = _capture_machine1_rows(model, tokenizer, manifest, layer)
+    gates = [torch.tensor(entry['w_gate'][0]) for entry in obs]
+    receiver = torch.tensor(recv[0]['w_gate'][0])
+    return dict(off_target_boundary_grazing_count=_machine1_grazing(classes, gates, receiver, cold, interior, catalog),
+                catalog_negative_tokens=len(catalog), grazing_source='synthetic rows recaptured on assembled v5c manifest')
+
+
+def _capture_machine1_rows(model, tokenizer, manifest, layer):
+    classes = {name: [] for name in ('describe', 'one_read', 'zero', 'ambig_cand')}
+    recv, cold, interior, catalog, pins = [], [], [], [], []
+    captured = []
+    device = next(model.parameters()).device
+    def forward(ids):
+        captured.clear()
+        model(input_ids=torch.tensor([ids], device=device), use_cache=False)
+        seq = captured[0][0]
+        if len(seq) != len(ids):
+            raise ValueError('Machine1 activation/token count mismatch')
+        return seq
+    hook = _get_layers(model)[layer].mlp.register_forward_pre_hook(lambda _, inp: captured.append(inp[0].detach().float().cpu()))
+    try:
+        with CartridgeBankMounter(model, manifest) as mounter:
+            for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
+                desc, variants = machine1_wire(idx, schema)
+                user = f'<|im_start|>user\nInspect {schema[0]} and {schema[1]}.'
+                orient = '<|im_start|>assistant\n<think>\n[MODE:'
+                mounter.mount('OrientTrunk')
+                seq = forward(tokenizer.encode(user + '<|im_end|>\n' + orient, add_special_tokens=False))
+                cold.append(seq[-1]); interior.extend(seq[-8:-1])
+                pins.append(F.normalize(seq[3:max(4, len(tokenizer.encode(user, add_special_tokens=False)))].mean(dim=0), dim=0))
+                for kind, turn, body in [('describe', '', None), *variants]:
+                    chat = desc if body is None else desc + turn + tool_response(body)
+                    mounter.mount('Prefill:ToolObs')
+                    ids, offsets = encoded_offsets(tokenizer, chat)
+                    seq = forward(ids)
+                    fixture = f'{schema[0]}/{schema[1]} {kind}'
+                    start = at_char(offsets, chat.rindex(OBS_OPEN), 'observation open', fixture)
+                    close = at_char(offsets, chat.rindex('</tool_response>'), 'observation close', fixture)
+                    classes[kind if kind in classes else 'zero'].append(seq[close])
+                    interior.extend(seq[start:close]); interior.extend(seq[close + 1:])
+                    if kind == 'describe':
+                        lo = at_char(offsets, chat.index(OBS_OPEN), 'catalog open', fixture)
+                        hi = at_char(offsets, chat.index(OBS_CLOSE) + len(OBS_CLOSE) - 1, 'catalog end', fixture)
+                        catalog.extend(seq[lo:hi + 1])
+                    else:
+                        mounter.mount('OrientTrunk')
+                        recv.append(forward(tokenizer.encode(chat + orient, add_special_tokens=False))[-1])
+    finally:
+        hook.remove()
+    if any(len(rows) < minimum for rows, minimum in zip(classes.values(), (4, 4, 6, 4))) or len(recv) < 8:
+        raise ValueError('Machine1: insufficient labeled observation/receiver tokens')
+    return tuple(map(torch.stack, classes.values())), *map(torch.stack, (recv, cold, interior, catalog, pins))

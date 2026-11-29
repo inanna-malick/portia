@@ -43,12 +43,12 @@ from .diagnostics_and_rails import (
     _sync_manifest_guard_header, assess_rails, calibration_audit, freeze_plan,
     render_v5_card, v5_shadow, v5_silence,
 )
-from .machine1_deltanet_eyelid import compile_machine1_cgs2_and_cardinality_organ
+from .machine1_deltanet_eyelid import compile_machine1_cgs2_and_cardinality_organ, recapture_machine1_grazing
 from .machine2_nope_join_bus import compile_machine2_nope_relational_join_bus
 from .wire_templates import result_contract, result_rows
 
 
-MODELS = {tag: f"Qwen/Qwen3.5-{size}B-Base" for tag, size in (("4b", "4"), ("2b", "2"), ("08b", "0.8"))}
+MODELS = {tag: f"Qwen/Qwen3.5-{size}B-Base" for tag, size in (("9b", "9"), ("4b", "4"), ("2b", "2"), ("08b", "0.8"))}
 
 
 def add_machine_entries(manifest, bank, layer, additions):
@@ -150,8 +150,8 @@ def _compile_rungs(args, rungs):
         raise ValueError(f'cannot verify capture checkpoint revision against {snapshot}')
     model, tokenizer, resolved_path = load_qwen_for_mech_interp(str(snapshot), device='cuda' if torch.cuda.is_available() else 'cpu')
     fork = result_contract(plan, tokenizer)
-    fork_rows = result_rows(meta, traj_ids, fork)
-    abstain, starter_audit = calibration_audit(plan, tokenizer, meta)
+    fork_rows = result_rows(meta, traj_ids, fork, tokenizer)
+    abstain, starter_audit = calibration_audit(plan, tokenizer, meta, model)
     print(f"[{args.tag}] {args.plan_source} plan {plan_path}; RETURN fork {fork['fork_token_offset']}; "
           f"Abstain {abstain['promote_token_id']} = {starter_audit[abstain['name']]['decoded_starter']!r}", flush=True)
     ids = tokenizer.encode('<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:', add_special_tokens=False)
@@ -192,13 +192,16 @@ def _compile_rungs(args, rungs):
             render_fisher_vs_conic_diagnostics_figure(baseline_diag, cv_diags[0], cv_diags[-1],
                 out / 'fig1_core_router_margins.png', cv_label=f'{rung} core, even/odd worlds (prior to machine additions)')
         else:
-            ml, obs, read, metrics = compile_machine2_nope_relational_join_bus(meta, tensors, manifest,
+            ml, join_obs, read, metrics = compile_machine2_nope_relational_join_bus(meta, tensors, manifest,
                 circuit_plan_path=plan_path, model=model, tokenizer=tokenizer, guard_rows=synthetic)
-            add_machine_entries(manifest, 'Prefill:ToolObs', ml, obs)
+            add_machine_entries(manifest, 'Prefill:ToolObs', ml, join_obs)
             add_machine_entries(manifest, 'ModePayload:Read', ml, read)
             machines['machine2'] = metrics
         deployed_guard = (_sync_manifest_guard_header(manifest, {**synthetic, **tensors}, model, ids)
                           if stage else full['bf16_guard_receipt'])
+        if rung == 'v5c':
+            machines['machine1'].update(recapture_machine1_grazing(model, tokenizer, manifest,
+                                        machines['machine1']['upstream_layer'], obs, recv))
         diag_manifest = manifest if stage else core_cv['manifest']
         cf = compute_ribbon_crossfire_and_tail_margins(diag_manifest, meta, tensors, traj_ids, guard, model=model)
         sil = v5_silence(manifest, meta, tensors, traj_ids, guard, fork, fork_rows)

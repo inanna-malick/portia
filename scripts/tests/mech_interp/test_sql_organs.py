@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ if str(SCRIPTS) not in sys.path:
 
 from mech_interp.sql_organs import diagnostics_and_rails as rails
 from mech_interp.sql_organs import compile_sql_cartridge as compiler
+from mech_interp.sql_organs import machine1_deltanet_eyelid as machine1
 from mech_interp.sql_organs.machine1_deltanet_eyelid import _observation_grazing
 from mech_interp.sql_organs import wire_templates as wire
 
@@ -32,6 +34,16 @@ def fixture_tokenizer():
 
 
 class WireTests(unittest.TestCase):
+    def test_observation_strings_round_trip_utf8(self):
+        for invalid in ('\ud800', '\udfff'):
+            with self.assertRaises(UnicodeEncodeError):
+                wire.psql_rows(('name',), [(invalid,)])
+            with self.assertRaises(UnicodeEncodeError):
+                wire.tool_response(invalid)
+        body = wire.psql_rows(('name',), [("雪|L'été",)])
+        self.assertEqual(wire.tool_response(body).encode().decode(),
+                         wire.OBS_OPEN + " name \n------\n '雪|L''été' \n(1 rows)" + wire.OBS_CLOSE)
+
     def test_no_reserved_tokens_inside_observation(self):
         for token in ('<tool_response>', '</Tool_Response>', '<|im_start|>', '<|endoftext|>', '<THINK>', '\0', '\u200b'):
             with self.subTest(token=token), self.assertRaisesRegex(ValueError, 'reserved framing'):
@@ -57,6 +69,11 @@ class WireTests(unittest.TestCase):
             for make in (lambda: wire.machine1_wire(0, schema), lambda: wire.machine2_wire(schema)):
                 with self.subTest(index=index), self.assertRaisesRegex(ValueError, 'ASCII'):
                     make()
+        parent, child, *fields = wire.CAL_JOIN_SYNTH_SCHEMAS[0]
+        for schema in [('select', child, *fields), (parent, parent, *fields), ('new_table', child, *fields)]:
+            for make in (lambda: wire.machine1_wire(0, schema), lambda: wire.machine2_wire(schema)):
+                with self.subTest(schema=schema), self.assertRaisesRegex(ValueError, 'unsupported calibration schema'):
+                    make()
 
     def assert_catalog_first(self, chat, schema, rows):
         parent, child, key, _, _ = schema
@@ -79,8 +96,9 @@ class WireTests(unittest.TestCase):
             wire.psql_rows(('name',), [('two\nlines',)])
 
     def test_machine1_read_rows_and_write_outcomes(self):
-        for index, schema in enumerate(wire.CAL_JOIN_SYNTH_SCHEMAS):
-            table, _, key, number, _ = schema
+        collisions = [(index, wire.CAL_JOIN_SYNTH_SCHEMAS[0]) for index in (9969, 9979, 9989)]
+        for index, schema in [*enumerate(wire.CAL_JOIN_SYNTH_SCHEMAS), *collisions]:
+            table = schema[0]
             desc, variants = wire.machine1_wire(index, schema)
             self.assert_catalog_first(desc, schema, 3)
             ddl = desc.rsplit(wire.OBS_OPEN, 1)[1].removesuffix(wire.OBS_CLOSE)
@@ -100,8 +118,9 @@ class WireTests(unittest.TestCase):
                         self.assertEqual(database.execute(query).rowcount, 0)
                         self.assertEqual(observation, 'UPDATE 0 (ZERO_ROWS_AFFECTED)')
                     else:
-                        rows = database.execute(query).fetchall()
-                        columns = (key, number) if rows or index % 2 else ()
+                        cursor = database.execute(query)
+                        columns = [col[0] for col in cursor.description]
+                        rows = cursor.fetchall()
                         self.assertEqual(observation, wire.psql_int_rows(columns, rows))
 
     def test_machine2_ddl_and_join_boundaries(self):
@@ -134,6 +153,8 @@ class WireTests(unittest.TestCase):
                 self.assertEqual(database.execute(control_sql).fetchall(), [(42,)])
 
     def test_contained_tokens_excludes_straddling_and_empty_offsets(self):
+        with self.assertRaisesRegex(ValueError, 'kiln_batches zero_read: no token covers close at character offset 6'):
+            wire.at_char([(0, 4), (7, 8)], 6, 'close', 'kiln_batches zero_read')
         offsets = [(0, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 8)]
         self.assertEqual(wire.contained_tokens(offsets, 1, 7), (1, 5))
         for bad in (offsets[:4], offsets[:3] + [(4, 4)] + offsets[3:]):
@@ -157,7 +178,7 @@ class WireTests(unittest.TestCase):
                 meta = dict(capture_row_token_ids=tokens, capture_row_banks=['ModePayload:Result'] * len(tokens),
                             nonempty_result_pos2_indices=[1], empty_result_pos2_indices=[span + 1])
                 worlds = [12] * span + [13] * len(empty)
-                labels, interior = wire.result_rows(meta, worlds, fork)
+                labels, interior = wire.result_rows(meta, worlds, fork, tokenizer)
                 self.assertEqual(labels, {rows[1]: {1}, empty[1]: {span + 1}})
                 self.assertEqual(interior, [index for index in range(len(tokens)) if index not in (1, span + 1)])
                 for change in (dict(fork_token_offset=2), dict(min_span_tokens=2), dict(promote_token_id=0),
@@ -171,16 +192,37 @@ class WireTests(unittest.TestCase):
                         (dict(capture_row_token_ids=rows + [0] + empty[1:]), worlds, fork),
                         (dict(capture_row_token_ids=empty + rows), worlds, fork)]:
                     with self.assertRaises(ValueError):
-                        wire.result_rows(meta | changes, world_ids, spec)
+                        wire.result_rows(meta | changes, world_ids, spec, tokenizer)
+                for cursor in (1, span + 1):
+                    malformed = tokens.copy()
+                    malformed[cursor + 1] = tokens[-1]
+                    with self.assertRaisesRegex(ValueError, 'expected newline'):
+                        wire.result_rows(dict(meta, capture_row_token_ids=malformed), worlds, fork, tokenizer)
                 for field, valid in [('empty_result_pos2_indices', span + 1), ('nonempty_result_pos2_indices', 1),
                                      ('positive_prompt_indices', 1), ('negative_prompt_indices', 1), ('background_prompt_indices', 1)]:
                     for invalid in (True, float(valid), str(valid), -1, len(tokens)):
                         record = {field: [invalid]}
                         changes = dict(obligations=[record]) if 'prompt' in field else record
                         with self.subTest(field=field, invalid=invalid), self.assertRaisesRegex(ValueError, field):
-                            wire.result_rows(meta | changes, worlds, fork)
+                            wire.result_rows(meta | changes, worlds, fork, tokenizer)
+
+    def test_newline_can_share_a_summary_token(self):
+        for summary, first_piece in [('OK', '\nO'), ('Summary: OK', '\nSummary')]:
+            tokenizer = fixture_tokenizer()
+            tokenizer.add_tokens([first_piece, 'K'])
+            rows, empty = [tokenizer.encode(f'RETURN {branch}\n{summary}', add_special_tokens=False)
+                           for branch in ('rows', 'empty')]
+            self.assertEqual(tokenizer.decode([rows[2]]), first_piece)
+            size = len(rows)
+            fork = dict(promote_token_id=rows[1], suppress_token_ids=[empty[1]], fork_token_offset=1,
+                        min_span_tokens=size, return_prefix_token_ids=rows[:1])
+            meta = dict(capture_row_token_ids=rows + empty, capture_row_banks=['ModePayload:Result'] * (2 * size),
+                        empty_result_pos2_indices=[size + 1], nonempty_result_pos2_indices=[1])
+            found, _ = wire.result_rows(meta, [0] * size + [1] * size, fork, tokenizer)
+            self.assertEqual(found, {rows[1]: {1}, empty[1]: {size + 1}})
 
     def test_competitor_map_uses_json_row_keys_and_integer_token_ids(self):
+        tokenizer = fixture_tokenizer()
         fork = dict(promote_token_id=2, suppress_token_ids=[3], fork_token_offset=1, min_span_tokens=4,
                     return_prefix_token_ids=[1])
         worlds = [0] * 4 + [1] * 4 + [2] * 4
@@ -189,7 +231,7 @@ class WireTests(unittest.TestCase):
                     nonempty_result_pos2_indices=[1], empty_result_pos2_indices=[5])
 
         def validate(obligation):
-            return wire.result_rows(dict(meta, obligations=[obligation]), worlds, fork)
+            return wire.result_rows(dict(meta, obligations=[obligation]), worlds, fork, tokenizer)
 
         expected = validate({})
         valid = {'0': 0, '11': (1 << 32) - 1}
@@ -212,6 +254,68 @@ class WireTests(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
+    def test_abstain_ids_checked_before_indexing(self):
+        readout = dict(name='payload_abstain_refusal_step0', promote_token_id=16928, suppress_token_ids=[0])
+        model = SimpleNamespace(get_output_embeddings=lambda: SimpleNamespace(weight=torch.empty(16929, 1)))
+        tokenizer = SimpleNamespace(decode=lambda *args, **kwargs: 'Cannot', encode=lambda *args, **kwargs: [16928])
+        plan = dict(shared_induction_ledges=[readout], step_zero_obligation_diodes=[])
+        self.assertEqual(rails.calibration_audit(plan, tokenizer, dict(obligations=[]), model)[0], readout)
+        for invalid in ([], -1, [-1], [16929], [1.0], [True], ['2']):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'Abstain'):
+                rails.calibration_audit(plan | dict(shared_induction_ledges=[readout | dict(suppress_token_ids=invalid)]),
+                                        tokenizer, dict(obligations=[]), model)
+
+    def test_silence_requires_guard_negative_rows(self):
+        read, result = 'ModePayload:Read', 'ModePayload:Result'
+        entry = dict(slot_lo=10, slot_hi=11, w_gate=[[0.0]], w_up=[[0.0]], w_down=[[1.0]])
+        manifest = dict(banks={name: {'0': [entry]} for name in (read, result)})
+        worlds = [0, 1, 1] + [1] * 4 + [3] * 4
+        obligation = dict(obligation_id='read-close', bank_name=read, layer=0, positive_prompt_indices=[1], negative_prompt_indices=[0])
+        meta = dict(obligations=[obligation], capture_row_banks=[read] * 3 + [result] * 8)
+        def measure():
+            return rails.v5_silence(manifest, meta, {'activations.0': torch.ones(len(worlds), 1)}, worlds, {1, 3},
+                                    dict(promote_token_id=2, suppress_token_ids=[3], fork_token_offset=1),
+                                    ({2: {4}, 3: {8}}, [3, 5, 6, 7, 9, 10]))
+        with self.assertRaisesRegex(ValueError, 'read-close: no negative guard-world support'):
+            measure()
+        obligation['negative_prompt_indices'].append(2)
+        self.assertEqual(measure()['max_compiled_interior_act'], 0.0)
+
+    def test_prohibited_eyelid_direction_cannot_be_published(self):
+        basis = torch.tensor([[1., 0.]], dtype=torch.float64)
+        with self.assertRaisesRegex(ValueError, 'eyelid write direction collapsed'):
+            machine1._project_orth(torch.tensor([1., 0.]), basis, require_direction='Machine1 eyelid')
+
+    def test_recapture_counts_catalog_grazing_only_on_assembled_manifest(self):
+        tokenizer = fixture_tokenizer()
+        tokenizer.add_tokens(['List tables.', '-- kiln_batches (3 rows'])
+        catalog_token = tokenizer.convert_tokens_to_ids('-- kiln_batches (3 rows')
+        class TinyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = torch.nn.Parameter(torch.tensor(1.))
+                self.mlp = torch.nn.Identity()
+            def forward(self, input_ids, use_cache):
+                active = self.assembled and self.bank == 'Prefill:ToolObs'
+                values = ((input_ids != catalog_token) if active else torch.ones_like(input_ids)).float()
+                return self.mlp(values.unsqueeze(-1) * self.scale)
+        class Mount:
+            def __init__(self, model, manifest):
+                self.model = model
+                model.assembled = bool(manifest['banks'])
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def mount(self, bank): self.model.bank = bank
+        model = TinyModel()
+        entry = dict(w_gate=[[-4.]])
+        with patch.object(machine1, 'CartridgeBankMounter', Mount), patch.object(machine1, '_get_layers', return_value=[model]):
+            def measure(banks):
+                return machine1.recapture_machine1_grazing(model, tokenizer, dict(banks=banks), 0, [entry] * 4, [entry])
+            self.assertEqual(measure({})['off_target_boundary_grazing_count'], 0)
+            receipt = measure({'Prefill:ToolObs': {'0': [entry]}})
+            self.assertGreater(receipt['catalog_negative_tokens'], 0)
+            self.assertEqual(receipt['off_target_boundary_grazing_count'], 5)
+
     def test_observation_grazing_checks_every_competing_class(self):
         classes = torch.eye(4).split(1)
         gates = (-4 * torch.ones(4, 4)).fill_diagonal_(0.0)
@@ -224,20 +328,22 @@ class GateTests(unittest.TestCase):
                     self.assertEqual(_observation_grazing(classes, gates, interior), 1)
                     gates[own, other] = -4.0
 
-    def test_v5a_publication_gate_and_optional_legacy_control(self):
+    def test_publication_gates_and_optional_legacy_control(self):
         tokenizer = fixture_tokenizer()
         spec = dict(promote_token_id=2, suppress_token_ids=[3], fork_token_offset=1, min_span_tokens=4)
         plan = dict(schema_version='portia-sql-circuit-plan-v1', ribbon_bridge={}, target_layer=1, aux_layer=0,
                     scale_tier='2b', payload_diodes=dict(result_array_open_diode=spec))
         meta = dict(model_family=compiler.MODELS['2b'], checkpoint_revision='test-rev', lowered_circuit_plan=plan,
-                    _opened_sidecar_bytes_sha256='test-sidecar', obligations=[dict(layer=1)],
+                    _opened_sidecar_bytes_sha256='test-sidecar', obligations=[dict(layer=1)], widened_slots=8,
                     row_trajectory_ids=[world for world in range(12) for _ in range(4)],
                     capture_row_token_ids=[1, 2, 4, 5, 1, 3, 4, 5] * 6, capture_row_banks=['ModePayload:Result'] * 48,
                     nonempty_result_pos2_indices=list(range(1, 48, 8)), empty_result_pos2_indices=list(range(5, 48, 8)))
         tensors = {f'{name}.{layer}': torch.zeros(48, 2) for name in ('activations', 'residuals') for layer in (0, 1)}
-        full = dict(banks={'OrientTrunk': {'1': [dict(slot_lo=4, slot_hi=6)]}})
         guard = dict(dtype='bfloat16', total_columns_checked=2, unhooked_forward_verified=True, recursive_hook_count_after=0)
-        for legacy, failure in ((False, 'interior activation nonfinite'), (False, 'nonfinite bf16 guard metric'), (True, None)):
+        for legacy, failure in ((False, 'interior activation nonfinite'), (False, 'nonfinite bf16 guard metric'),
+                                (True, None), (False, 'nonzero off-target boundary grazing')):
+            final_rung = 'v5c' if failure == 'nonzero off-target boundary grazing' else 'v5a'
+            full = dict(base_intermediate_size=4, banks={'OrientTrunk': {'1': [dict(slot_lo=4, slot_hi=6)]}})
             interior = float('nan') if failure == 'interior activation nonfinite' else 0
             bank_max = float('inf') if failure == 'nonfinite bf16 guard metric' else 0
             guard['banks'] = {'OrientTrunk': {'1': dict(all_rows=dict(bf16_write_l2_max=bank_max))}}
@@ -245,7 +351,7 @@ class GateTests(unittest.TestCase):
                 output = Path(directory)
                 capture = output / 'capture.json'
                 capture.write_text('{}')
-                argv = ['compile', '--tag', '2b', '--out-root', directory, '--captures', str(capture), '--only-rungs', 'v5a']
+                argv = ['compile', '--tag', '2b', '--out-root', directory, '--captures', str(capture), '--only-rungs', final_rung]
                 stack.enter_context(patch.object(sys, 'argv', argv + (['--include-legacy-json-controls'] if legacy else [])))
                 stack.enter_context(patch('transformers.utils.cached_file', return_value=output / 'test-rev/config.json'))
                 def stub(name, **kwargs):
@@ -256,7 +362,21 @@ class GateTests(unittest.TestCase):
                 stub('calibration_audit', return_value=(dict(name='abstain', promote_token_id=7), {'abstain': dict(decoded_starter='x')}))
                 stub('evaluate_existing_cartridge_on_split')
                 stub('compile_fisher_cartridge_from_captures', side_effect=[dict(manifest={}, diagnostics={}), dict(
-                    manifest=full, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))])
+                    manifest=full, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))] * 2)
+                if final_rung == 'v5c':
+                    obs, recv, eye, key, read = ([dict(w_gate=[[value]])] for value in range(5))
+                    stub('compile_machine1_cgs2_and_cardinality_organ', return_value=('0', obs, recv, eye,
+                         dict(upstream_layer=0, final_gqa_eyelid_active=True, off_target_boundary_grazing_count=0)))
+                    stub('compile_machine2_nope_relational_join_bus', return_value=('0', key, read,
+                         dict(off_target_boundary_grazing_count=0, off_target_read_act_max=0.0)))
+                    stub('_sync_manifest_guard_header', side_effect=[guard | dict(total_columns_checked=n) for n in (5, 7)])
+                    def recapture(model, tokenizer, manifest, layer, obs_gates, receiver):
+                        self.assertIs(obs_gates, obs)
+                        self.assertIs(receiver, recv)
+                        self.assertEqual(manifest['banks']['Prefill:ToolObs']['0'][-1]['w_gate'], key[0]['w_gate'])
+                        self.assertIn('ModePayload:Read', manifest['banks'])
+                        return dict(off_target_boundary_grazing_count=1)
+                    stub('recapture_machine1_grazing', side_effect=recapture)
                 stub('render_fisher_vs_conic_diagnostics_figure')
                 stub('compute_ribbon_crossfire_and_tail_margins', return_value={})
                 silence = stub('v5_silence', return_value=dict(max_compiled_interior_act=interior))
@@ -271,10 +391,14 @@ class GateTests(unittest.TestCase):
                         compiler.main()
                 self.assertIs(silence.call_args.args[0], full)
                 self.assertEqual((xray.call_count, fig5.call_count), (int(legacy), int(legacy)))
-                report = json.loads((output / 'gate1_v5a_2b/xray_summary.json').read_text())
+                report = json.loads((output / f'gate1_{final_rung}_2b/xray_summary.json').read_text())
+                if final_rung == 'v5c':
+                    self.assertEqual(report['rails']['grazing_by_machine'], dict(machine1=1, machine2=0))
+                    self.assertTrue((output / 'cartridges_v5b/portia_v5b_unified_cartridge_2b_base.json').is_file())
                 self.assertEqual(report['shadowing']['probes'], ['Inf', '-Inf'])
                 self.assertEqual(report['rails']['max_compiled_interior_act'], 'NaN' if interior != 0 else 0)
-                self.assertEqual((output / 'cartridges_v5a/portia_v5a_unified_cartridge_2b_base.json').exists(), failure is None)
+                published = output / f'cartridges_{final_rung}/portia_{final_rung}_unified_cartridge_2b_base.json'
+                self.assertEqual(published.exists(), failure is None)
 
     def test_deployment_rails(self):
         manifest = {'banks': {'OrientTrunk': {'22': [dict(slot_lo=10, slot_hi=12)]}}}
