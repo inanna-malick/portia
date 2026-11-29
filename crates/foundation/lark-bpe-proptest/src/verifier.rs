@@ -181,10 +181,12 @@ impl GrammarVerifier {
                     });
                 }
                 let before = parser.parser_stats().clone();
+                let fuel_before = parser.parser.lexer_stats().total_fuel_spent;
                 let start = Instant::now();
                 let mask = parser.compute_mask();
-                let elapsed_micros =
-                    duration(start.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                let elapsed = start.elapsed();
+                let fuel_after = parser.parser.lexer_stats().total_fuel_spent;
+                let elapsed_micros = duration(elapsed.as_micros().min(u64::MAX as u128) as u64);
                 let step = parser.parser_stats().delta(&before);
                 let bias = parser.last_step_stats();
                 let items = step.all_items.max(bias.all_items);
@@ -192,10 +194,7 @@ impl GrammarVerifier {
                     stats.peak_item_locus = Some((step_index, token_id));
                     stats.max_step_items = items;
                 }
-                stats.max_lexer_cost = stats
-                    .max_lexer_cost
-                    .max(step.lexer_cost)
-                    .max(bias.lexer_cost);
+                stats.max_lexer_cost = stats.max_lexer_cost.max((fuel_after - fuel_before) as u64);
                 if let Some((input, max_allowed_items)) = ceiling {
                     if items > max_allowed_items {
                         return Err(GrammarHarnessError::StepItemCeilingExceeded {
@@ -428,6 +427,30 @@ fn automatic_stop_does_not_time_a_synthetic_eos_mask() {
             assert_eq!((trace.stats.calls, trace.stats.total), (1, 7));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn singleton_forced_mask_reports_live_lexer_fuel() {
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"EOS").unwrap();
+    let verifier = GrammarVerifier::new(
+        tokenizer,
+        GrammarUnderTest::Lark("start: prefix (\"x\" | \"y\")\nprefix[capture]: \"abcdef\"".into()),
+    )
+    .unwrap();
+    let mut parser = verifier.canonical.deep_clone();
+    parser.start_without_prompt();
+    let before = parser.parser.lexer_stats().total_fuel_spent;
+    let mask = parser.compute_mask().unwrap();
+    assert!(mask.is_allowed(u32::from(b'a')));
+    assert_eq!(mask.num_set(), 1);
+    assert_eq!(parser.last_step_stats().lexer_cost, 0);
+    let fuel = parser.parser.lexer_stats().total_fuel_spent - before;
+    assert!(fuel > 0);
+    let trace = verifier
+        .trace(&[u32::from(b'a')], true, &mut |_| 0)
+        .unwrap();
+    assert_eq!(trace.stats.max_lexer_cost, fuel as u64);
 }
 
 #[cfg(test)]

@@ -89,7 +89,7 @@ pkgs.mkShell {
       [[ "$pool" != *:* ]] || { echo "PORTIA: venv cache path cannot contain ':' ($pool)" >&2; exit 1; }
       venv="$pool/$generation"
       valid_venv() {
-        [[ "$1" != *:* && "$1" == */portia-venvs/"$generation" ]] &&
+        [[ "$1" != *:* ]] &&
           [ -x "$1/bin/python" ] && [ -f "$1/.portia_uv_lock_stamp" ] &&
           [ "$(cat "$1/.portia_uv_lock_stamp")" = "$LOCK_HASH" ]
       }

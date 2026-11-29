@@ -40,10 +40,70 @@ fn declaration_name(line: &str) -> Option<&str> {
     (!name.is_empty() && (tail.starts_with(':') || has_attributes)).then_some(name)
 }
 
+fn after_json(source: &str) -> Option<&str> {
+    let mut values = serde_json::Deserializer::from_str(source).into_iter::<serde_json::Value>();
+    values.next()?.ok()?;
+    Some(&source[values.byte_offset()..])
+}
+
+fn single_directive(line: &str) -> bool {
+    if let Some(options) = line.strip_prefix("%llguidance") {
+        return after_json(options).is_some_and(|tail| {
+            let tail = tail.trim_start();
+            tail.is_empty() || tail.starts_with('#') || tail.starts_with("//")
+        });
+    }
+    let Some(mut body) = line
+        .strip_prefix("%import")
+        .or_else(|| line.strip_prefix("%ignore"))
+    else {
+        return false;
+    };
+    while let Some(index) = body.find([':', '%', '/', '"', '#']) {
+        let tail = &body[index..];
+        if tail.starts_with('#') || tail.starts_with("//") {
+            return true;
+        }
+        if let Some(regex) = tail.strip_prefix("%regex") {
+            let Some(rest) = after_json(regex) else {
+                return false;
+            };
+            body = rest;
+        } else if tail.starts_with(['"', '/']) {
+            let mut chars = tail.char_indices();
+            let delimiter = chars.next().unwrap().1;
+            loop {
+                match chars.next() {
+                    Some((end, ch)) if ch == delimiter => {
+                        body = &tail[end + 1..];
+                        break;
+                    }
+                    Some((_, '\\')) => {
+                        chars.next();
+                    }
+                    Some(_) => (),
+                    None => return false,
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 fn verify_core(core: &str) {
     let mut full_lark = format!("{core}\n{SCHEMA_STUBS}\nstart: select_stmt");
     for (index, line) in core.lines().map(str::trim).enumerate() {
-        if line.is_empty() || line.starts_with(['%', '|', '#']) || line.starts_with("//") {
+        if line.is_empty() || line.starts_with(['|', '#']) || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('%') {
+            assert!(
+                single_directive(line),
+                "{CORE}:{}: expected a single directive",
+                index + 1
+            );
             continue;
         }
         let name = declaration_name(line).unwrap_or_else(|| {
@@ -87,6 +147,24 @@ fn verify_unreachable_declarations_with_attributes() {
             )))
             .is_err(),
             "accepted {invalid}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn directive_must_end_before_another_top_level_item() {
+    let core = include_str!("../../../grammars/portable_sql_expr_core.lark");
+    verify_core(&format!("{core}\n%llguidance {{\"no_forcing\": false}} // comment: ok\n%import common.DIGIT\n%ignore /[:%]/"));
+    for combined in [
+        "%llguidance {} orphan: missing_symbol",
+        "%import common.DIGIT tb1_orphan: missing_symbol",
+        "%ignore \"%:\" -> unused orphan: missing_symbol",
+        "%import common.DIGIT %llguidance {}",
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| verify_core(&format!("{core}\n{combined}"))).is_err(),
+            "accepted {combined}"
         );
     }
 }

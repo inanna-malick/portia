@@ -37,6 +37,7 @@ recursion.workspace = true
 
 [build-dependencies]
 llguidance = { workspace = true }
+serde_json.workspace = true
 
 [dev-dependencies]
 llguidance.workspace = true
