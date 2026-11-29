@@ -91,7 +91,6 @@ impl LiveSqlSessionDriver {
         payload: &str,
         mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
-        let prior_read_version = self.task.last_read.as_ref().map(|read| read.db_version);
         self.sync_external_mutations();
         let event_id = self.next_event_id();
         match mode {
@@ -105,12 +104,12 @@ impl LiveSqlSessionDriver {
                     payload,
                     || self.with_epistemic_cartridge(|cart| cart.cursor_result_bounds())?,
                 );
-                let version = self.db_version();
+                let epoch = self.read_cursor_epoch();
                 let current_read = self
                     .task
                     .last_read
                     .as_ref()
-                    .filter(|read| read.db_version == version);
+                    .filter(|read| Some(read.db_version) == epoch);
                 let result = match commit {
                     Ok(ResultWireCommit::Explicit(res)) => res,
                     Ok(ResultWireCommit::ReturnEmpty { summary }) => {
@@ -127,7 +126,7 @@ impl LiveSqlSessionDriver {
                             return self.fail_obs(
                                 event_id,
                                 mode,
-                                format!("RETURN rows requires a completed, non-empty read at database version {version}. Rows from an older version are stale; run Mode::Read again."),
+                                "RETURN rows requires a completed, non-empty read at a verified database version; rerun the SELECT in Mode::Read.".into(),
                                 None,
                             );
                         };
@@ -164,9 +163,19 @@ impl LiveSqlSessionDriver {
                         }
                     }
                     Err(error) => {
-                        let message = match prior_read_version {
-                            Some(previous) if previous != version => format!("{error}. The read at database version {previous} is stale (current version {version}); run Mode::Read again."),
-                            _ => error.to_string(),
+                        let previous = self
+                            .task
+                            .last_read
+                            .as_ref()
+                            .map(|read| read.db_version)
+                            .or(self.task.invalidated_read_version);
+                        let message = match epoch {
+                            Some(version) => match previous {
+                                Some(previous) if previous != version => format!("{error}. The read at database version {previous} is stale (current version {version}); rerun the SELECT in Mode::Read."),
+                                Some(_) | None => error.to_string(),
+                            },
+                            None if previous.is_some() => format!("{error}. Cannot verify the read while the database version probe is unavailable; rerun the SELECT in Mode::Read after recovery."),
+                            None => error.to_string(),
                         };
                         return self.fail_obs(event_id, mode, message, None);
                     }

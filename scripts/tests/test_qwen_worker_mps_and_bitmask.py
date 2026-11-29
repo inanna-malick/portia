@@ -246,7 +246,11 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
 
         self.assertEqual("".join(sampled_pieces), target)
         self.assertEqual(eng.device, mps_dev)
-        self.assertIsNone(eng.active_ll_matcher)
+        self.assertTrue(eng.active_ll_matcher.is_stopped())
+        self.assertFalse(eng.active_ll_matcher.is_error())
+        with patch('qwen_worker.engine.sample_next_token') as sample, self.assertRaisesRegex(RuntimeError, 'no finite legal token'):
+            eng.sample_token('ModePayload:Read', phase='PayloadBody', grammar_spec=None)
+        sample.assert_not_called()
 
         # 4. CPU `float32` `last_logits` is also cloned before `apply_token_bitmask_inplace` (zero storage aliasing):
         eng.device = torch.device("cpu")

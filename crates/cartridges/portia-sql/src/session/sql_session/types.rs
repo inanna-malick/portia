@@ -220,6 +220,7 @@ pub struct TaskEpistemicState {
     pub write_confirm: WriteConfirmState,
     pub prior_read: PriorReadState,
     pub last_read: Option<ReadPreviewSnapshot>,
+    pub invalidated_read_version: Option<u64>,
     pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
     pub observations: EpochObservationWindow,
     pub ask_latch: TaskAskLatch,

@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::expr_family::emit_full_scoped_select_exprs;
+use super::expr_family::{emit_full_scoped_select_exprs, emit_scoped_expr_family};
 use super::mealy_heads::emit_single_head_mealy_select;
 use super::ScopedColumnTyping;
 
@@ -18,6 +18,13 @@ pub(super) fn emit_analytical_select(out: &mut String) {
         };
         emit_full_scoped_select_exprs(out, family, scalar, &typing, "any_name \".\" \"*\"");
     }
+    let order_typing = ScopedColumnTyping {
+        non_num_col_ref_rhs: Some("output_name".into()),
+        text_col_ref_rhs: Some("output_name".into()),
+        ..Default::default()
+    };
+    emit_scoped_expr_family(out, "output_", &order_typing, true, true);
+    emit_scoped_expr_family(out, "output_sc_", &order_typing, true, false);
     out.push_str(concat!(
         "analytical_select: anal_base_stmt | /(?-u:WITH|with)[ \\n]+/ IDENTIFIER CTE_AS_OPEN anal_first_stmt \")\" ( \",\" anal_cte ){0,2} anal_body_stmt\n",
         "anal_cte: IDENTIFIER CTE_AS_OPEN anal_def_stmt \")\"\n",
@@ -32,7 +39,8 @@ pub(super) fn emit_analytical_select(out: &mut String) {
         "anal_end: ( K_ORDER K_BY anal_ordering_term ( \",\" anal_ordering_term )* )? limit_tail?\n",
         "physical_group_key: physical_sc_proj_expr | any_name\n",
         "physical_groups: K_GROUP K_BY physical_group_key ( \",\" physical_group_key )* ( K_HAVING physical_expr )?\n",
-        "physical_order_key: physical_ordering_term | any_name ( K_ASC | K_DESC )?\n",
+        "output_name: any_name ( \".\" column_name )?\n",
+        "physical_order_key: output_ord_expr ( K_ASC | K_DESC )?\n",
         "physical_end: ( K_ORDER K_BY physical_order_key ( \",\" physical_order_key )* )? limit_tail?\n",
     ));
     let keywords = sqlparser::keywords::RESERVED_FOR_TABLE_ALIAS

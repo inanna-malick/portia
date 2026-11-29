@@ -322,7 +322,7 @@ impl LiveSqlSessionDriver {
     pub fn session_last_read(&self) -> Option<&ReadPreviewSnapshot> {
         self.session_last_read
             .as_ref()
-            .filter(|snapshot| snapshot.db_version == self.db_version())
+            .filter(|snapshot| Some(snapshot.db_version) == self.read_cursor_epoch())
     }
 
     #[must_use]

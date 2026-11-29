@@ -24,7 +24,7 @@ use super::numeric_exprs::{column_homonym_key, SelectExprColumnPartition};
 
 use epoch_anti_replay::CompiledReadRelationSpec;
 pub(super) use epoch_anti_replay::{EpochReadScope, QualifiedColumnRules};
-pub(super) use expr_family::{emit_agg_expr_rules, emit_scoped_expr_family};
+pub(super) use expr_family::{emit_agg_expr_rules, emit_scoped_expr_family, emit_window};
 
 pub(super) const MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS: usize = 4;
 pub(super) const MAX_SELECT_PROJECTION_COLS: usize = 12;
@@ -383,19 +383,10 @@ pub(super) fn emit_select_scoping_rules(
         any_self_fk,
         dialect,
     );
-    let typed_shared = match &all_schemas_using {
-        Some(AllSchemasUsing::EmptySchemaFallback(u_clause)) => {
-            let _ = writeln!(out, "join_constraint\t: K_ON sc_expr | {u_clause}");
-            None
-        }
-        Some(AllSchemasUsing::TypedShared(shared)) => {
-            out.push_str("join_constraint\t: K_ON sc_expr\n");
-            Some(shared)
-        }
-        None => {
-            out.push_str("join_constraint\t: K_ON sc_expr\n");
-            None
-        }
+    let (typed_shared, fallback) = match &all_schemas_using {
+        Some(AllSchemasUsing::EmptySchemaFallback(clause)) => (None, format!(" | {clause}")),
+        Some(AllSchemasUsing::TypedShared(shared)) => (Some(shared), String::new()),
+        None => (None, String::new()),
     };
 
     let discovered_pairs = discover_using_pairs(
@@ -405,7 +396,59 @@ pub(super) fn emit_select_scoping_rules(
         dialect,
         typed_shared.map(|s| &s.col_keys),
     );
-    using_pairs::emit_subquery_join_clause(out, &rel_specs, &discovered_pairs, typed_shared);
+    for (prefix, predicate) in [
+        ("", "sc_expr"),
+        ("d0_", "sc_arg0_value"),
+        ("d1_", "sc_arg1_value"),
+    ] {
+        let _ = writeln!(out, "{prefix}join_constraint\t: K_ON {predicate}{fallback}");
+        using_pairs::emit_subquery_join_clause(
+            out,
+            prefix,
+            &rel_specs,
+            &discovered_pairs,
+            typed_shared,
+        );
+    }
+    mealy_heads::emit_subquery(
+        out,
+        "",
+        ["sc_result_column", "agg_res_col", "result_column"],
+        [
+            "subq_sc_expr",
+            "subq_sc_grp",
+            "subq_expr",
+            "agg_having_expr",
+        ],
+        ["sc_ordering_term", "agg_ordering_term", "ordering_term"],
+    );
+    for depth in 0..=1 {
+        let prefix = format!("d{depth}_");
+        let scalar = format!("sc_arg{depth}_");
+        let aggregate = format!("{prefix}agg_");
+        let _ = writeln!(out, "{prefix}sc_col: \"*\" | table_name \".\" \"*\" | ( {scalar}projection | {scalar}window ) col_alias_opt\n{prefix}agg_col: {aggregate}inner col_alias_opt\n{prefix}any_col: {prefix}sc_col | {prefix}agg_col");
+        let _ = writeln!(out, "{prefix}sc_order: {scalar}arith ( K_ASC | K_DESC )?\n{prefix}agg_order: {aggregate}measure ( K_ASC | K_DESC )?\n{prefix}any_order: arg{depth}_arith ( K_ASC | K_DESC )?");
+        mealy_heads::emit_subquery(
+            out,
+            &prefix,
+            [
+                &format!("{prefix}sc_col"),
+                &format!("{prefix}agg_col"),
+                &format!("{prefix}any_col"),
+            ],
+            [
+                &format!("{scalar}value"),
+                &format!("{scalar}projection"),
+                &format!("arg{depth}_value"),
+                &format!("{aggregate}predicate"),
+            ],
+            [
+                &format!("{prefix}sc_order"),
+                &format!("{prefix}agg_order"),
+                &format!("{prefix}any_order"),
+            ],
+        );
+    }
 
     if !emit_full_select_scoping || rel_specs.is_empty() {
         if emit_full_select_scoping {

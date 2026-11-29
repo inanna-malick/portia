@@ -108,14 +108,16 @@ fn external_sync_discards_all_epoch_observations_before_the_next_turn() {
     assert!(driver.session_last_read().is_none());
     assert!(driver.sync_external_mutations());
     assert!(driver.task().last_read.is_none());
+    let stale = driver.execute_turn(
+        Mode::Result,
+        "RETURN rows\nSummary: Old rows.",
+        |_| unreachable!(),
+    );
+    let message = stale.error.unwrap();
     assert!(
-        !driver
-            .execute_turn(
-                Mode::Result,
-                "RETURN rows\nSummary: Old rows.",
-                |_| unreachable!()
-            )
-            .ok
+        message.contains(&format!("version {old_version} is stale"))
+            && message.contains("rerun the SELECT"),
+        "{message}"
     );
     let new_version = driver.db_version();
     assert!(new_version > old_version);
@@ -188,6 +190,100 @@ fn recovering_data_version_preserves_read_after_file_counter_detects_commit() {
         .unwrap()
         .contains(&format!("version {observed} is stale")));
     assert!(driver.session_last_read().is_none());
+}
+
+#[test]
+fn wal_commit_with_failed_probe_cannot_reuse_old_read() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let external =
+        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(file.path().to_owned()), false)
+            .unwrap();
+    external.execute_raw_setup("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE entries(id INTEGER); INSERT INTO entries VALUES(1);").unwrap();
+    let mut driver = LiveSqlSessionDriver::open_with_policy(
+        file.path(),
+        portia_core::SessionWritePolicy::YoloWrites,
+    )
+    .unwrap();
+    let read = "SELECT id FROM entries ORDER BY id;";
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!())
+            .ok
+    );
+    assert!(driver.execute_turn(Mode::Read, read, |_| unreachable!()).ok);
+    let counter = driver.backend.sqlite_file_change_counter().unwrap();
+    driver.backend.fail_data_version_probe = true;
+    external
+        .execute_raw_setup("INSERT INTO entries VALUES(2);")
+        .unwrap();
+    assert_eq!(driver.backend.sqlite_file_change_counter(), Some(counter));
+    assert!(!driver.sync_external_mutations());
+    assert!(driver.session_last_read().is_none());
+    assert_eq!(
+        driver.task_epistemic_phase().prior_read,
+        crate::PriorReadState::Unread
+    );
+    let result = driver.execute_turn(
+        Mode::Result,
+        "RETURN rows\nSummary: Old rows.",
+        |_| unreachable!(),
+    );
+    assert!(!result.ok && result.resolved_result.is_none());
+    assert!(result.error.unwrap().contains("probe is unavailable"));
+    driver.backend.fail_data_version_probe = false;
+    assert!(driver.sync_external_mutations());
+    assert!(driver.session_last_read().is_none());
+    assert_eq!(
+        driver
+            .execute_turn(Mode::Read, read, |_| unreachable!())
+            .rows
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn external_commit_during_approval_invalidates_cursor_even_for_zero_row_write() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let external =
+        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(file.path().to_owned()), false)
+            .unwrap();
+    external
+        .execute_raw_setup("CREATE TABLE entries(id INTEGER); INSERT INTO entries VALUES(1);")
+        .unwrap();
+    let mut driver = LiveSqlSessionDriver::open_with_policy(
+        file.path(),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    )
+    .unwrap();
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!())
+            .ok
+    );
+    assert!(
+        driver
+            .execute_turn(Mode::Read, "SELECT id FROM entries;", |_| unreachable!())
+            .ok
+    );
+    let observed = driver.db_version();
+    let write = driver.execute_turn(Mode::Write, "DELETE FROM entries WHERE id = 3;", |_| {
+        external.execute_raw_setup("INSERT INTO entries VALUES(2);")?;
+        Ok(portia_core::SessionInterruptReply::ApproveWrite)
+    });
+    assert!(write.ok && write.rows_affected == 0, "{write:?}");
+    assert_eq!(driver.db_version(), observed + 1);
+    assert!(!driver.sync_external_mutations());
+    assert!(driver.session_last_read().is_none());
+    let result = driver.execute_turn(
+        Mode::Result,
+        "RETURN rows\nSummary: Old rows.",
+        |_| unreachable!(),
+    );
+    assert!(result
+        .error
+        .unwrap()
+        .contains(&format!("version {observed} is stale")));
 }
 
 #[test]

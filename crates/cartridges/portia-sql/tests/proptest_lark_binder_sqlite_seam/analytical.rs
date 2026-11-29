@@ -196,6 +196,8 @@ fn analytical_read_projections_bind_and_execute() {
             "SELECT delta FROM events GROUP BY delta HAVING COUNT(*) OVER () > 0;",
             "SELECT COUNT(ROW_NUMBER() OVER (ORDER BY ev_id)) OVER () FROM events;",
             "SELECT x.delta AS a FROM events AS x WHERE x.invented = 1;",
+            "SELECT a.delta + 1 AS adjusted FROM events AS a ORDER BY a.adjusted + 1;",
+            "SELECT a.invented + 1 AS adjusted FROM events AS a ORDER BY adjusted + 1;",
             "WITH q AS (SELECT SUM(delta) FROM events) SELECT * FROM q;",
             "WITH q AS (UPDATE events SET delta = 0) SELECT * FROM q;",
             "WITH q AS (SELECT delta FROM events) DELETE FROM events;",
@@ -205,6 +207,7 @@ fn analytical_read_projections_bind_and_execute() {
         }
         for sql in [
             "SELECT x.delta AS a FROM events AS x WHERE x.ev_id > 0;",
+            "SELECT a.delta + 1 AS adjusted FROM events AS a ORDER BY adjusted + 1;",
             "WITH q AS(SELECT delta AS fresh FROM events) SELECT q.fresh FROM q;",
             ctes,
         ] {

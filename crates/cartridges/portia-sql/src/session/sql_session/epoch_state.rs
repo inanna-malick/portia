@@ -64,9 +64,13 @@ impl LiveSqlSessionDriver {
     }
 
     pub fn sync_external_mutations(&mut self) -> bool {
+        self.reconcile_external_epochs(false)
+    }
+
+    pub(super) fn reconcile_external_epochs(&mut self, local_file_commit: bool) -> bool {
         let current_dv = self.backend.sqlite_data_version();
         let current_fc = self.backend.sqlite_file_change_counter();
-        let delta = self.external_epoch_delta(current_dv, current_fc);
+        let delta = self.external_epoch_delta(current_dv, current_fc, local_file_commit);
         if current_dv != SqliteEpochProbe::ProbeError {
             self.last_sqlite_data_version = current_dv;
             self.file_epochs_since_data_probe = 0;
@@ -80,7 +84,9 @@ impl LiveSqlSessionDriver {
         if delta > 0 {
             self.db_version += delta;
             self.task.observations.roll_to(self.db_version);
-            self.task.last_read = None;
+            if let Some(read) = self.task.last_read.take() {
+                self.task.invalidated_read_version = Some(read.db_version);
+            }
             self.task.prior_read = portia_core::PriorReadState::Unread;
             self.session_last_read = None;
             if let Ok(schemas) = self.backend.discover_schemas_metadata() {
@@ -182,8 +188,21 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn task_epistemic_phase(&self) -> crate::EpistemicPhaseState {
-        self.task
-            .epistemic_phase_with_ledger(Some(self.db_version()), &self.write_ledger, self.probed_table_names.len())
+        self.phase_at_observed_epoch(self.active_epoch(), self.probed_table_names.len())
+    }
+
+    fn phase_at_observed_epoch(
+        &self,
+        (version, data): (u64, SqliteEpochProbe),
+        probed_table_count: usize,
+    ) -> crate::EpistemicPhaseState {
+        let mut phase = self.task.epistemic_phase_with_ledger(
+            Some(version), &self.write_ledger, probed_table_count,
+        );
+        if data == SqliteEpochProbe::ProbeError {
+            phase.prior_read = portia_core::PriorReadState::Unread;
+        }
+        phase
     }
 
     #[must_use]
@@ -208,9 +227,9 @@ impl LiveSqlSessionDriver {
         } else {
             CatalogDiscovery::Undiscovered
         };
-        let active_version = self.db_version();
-        let executed_epoch_reads = self.task.executed_reads_for_version(active_version);
-        let rejected_epoch_writes = self.task.rejected_writes_for_version(active_version);
+        let epoch = self.active_epoch();
+        let executed_epoch_reads = self.task.executed_reads_for_version(epoch.0);
+        let rejected_epoch_writes = self.task.rejected_writes_for_version(epoch.0);
         let total = all_table_names.len();
         let surfaced: Vec<_> = all_table_names.into_iter().filter(|name|
             self.surfaced_table_names.contains(&self.dialect_table_name(name))).collect();
@@ -219,9 +238,7 @@ impl LiveSqlSessionDriver {
             surfaced_table_names: &surfaced,
             has_unsurfaced_tables: surfaced.len() < total,
             catalog,
-            phase: self
-                .task
-                .epistemic_phase_with_ledger(Some(active_version), &self.write_ledger, probed_schemas.len()),
+            phase: self.phase_at_observed_epoch(epoch, probed_schemas.len()),
             mutability: if self.is_read_only() {
                 SessionMutability::ReadOnly
             } else {
@@ -265,14 +282,30 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn db_version(&self) -> u64 {
-        self.db_version
-            + self.external_epoch_delta(
-                self.backend.sqlite_data_version(),
-                self.backend.sqlite_file_change_counter(),
-            )
+        self.active_epoch().0
     }
 
-    fn external_epoch_delta(&self, data: SqliteEpochProbe, counter: Option<u32>) -> u64 {
+    fn active_epoch(&self) -> (u64, SqliteEpochProbe) {
+        let data = self.backend.sqlite_data_version();
+        (self.observed_version(data), data)
+    }
+
+    pub(super) fn read_cursor_epoch(&self) -> Option<u64> {
+        let (version, data) = self.active_epoch();
+        (data != SqliteEpochProbe::ProbeError).then_some(version)
+    }
+
+    fn observed_version(&self, data: SqliteEpochProbe) -> u64 {
+        self.db_version
+            + self.external_epoch_delta(data, self.backend.sqlite_file_change_counter(), false)
+    }
+
+    fn external_epoch_delta(
+        &self,
+        data: SqliteEpochProbe,
+        counter: Option<u32>,
+        local_file_commit: bool,
+    ) -> u64 {
         use SqliteEpochProbe::{ProbeError, Unsupported, Valid};
         let dv_pending = match (self.last_sqlite_data_version, data) {
             (Valid(prev), Valid(now)) if now != prev => now.saturating_sub(prev).max(1),
@@ -287,7 +320,7 @@ impl LiveSqlSessionDriver {
         };
         dv_pending
             .saturating_sub(self.file_epochs_since_data_probe)
-            .max(fc_pending)
+            .max(fc_pending.saturating_sub(u64::from(local_file_commit)))
     }
 
     /// Inspect rows across all user tables without changing epistemic state.
@@ -335,8 +368,7 @@ impl LiveSqlSessionDriver {
     /// served from the `(db_version, PRAGMA schema_version)` turn cache when unchanged.
     pub fn inspect_schema_metadata(&self) -> Result<Vec<TableSchemaInfo>> {
         let data = self.backend.sqlite_data_version();
-        let active_ver = self.db_version
-            + self.external_epoch_delta(data, self.backend.sqlite_file_change_counter());
+        let active_ver = self.observed_version(data);
         let schema_ver = self.backend.sqlite_schema_version();
         let cacheable =
             data != SqliteEpochProbe::ProbeError && schema_ver != SqliteEpochProbe::ProbeError;

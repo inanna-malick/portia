@@ -139,7 +139,7 @@ def run_self_test() -> dict[str, Any]:
             w, {"op": "consume_token", "bank": next_bank, "token_id": tid, "capture_layers": [2]}
         )
         assert cons["captured_layers"]["2"] == {"pre_mlp": [6.0] * 8}
-    assert "".join(pieces) == sql_target and w.active_ll_matcher is None and w.model.calls[-1]["bank"] == "Base"
+    assert "".join(pieces) == sql_target and w.active_ll_matcher.is_stopped() and w.model.calls[-1]["bank"] == "Base"
 
     saved_tok, saved_ll = w.tokenizer, w.ll_tokenizer
     try:

@@ -33,31 +33,79 @@ pub(super) fn emit_single_head_mealy_select(
     from_agg_nt: &str,
     from_grp_nt: &str,
 ) {
+    emit_capped_projection(
+        out,
+        stmt_rule,
+        p,
+        MAX_SELECT_PROJECTION_COLS,
+        [sc_col, agg_col, any_col],
+        [from_sc_nt, from_agg_nt, from_grp_nt],
+    );
+}
+
+fn emit_capped_projection(
+    out: &mut String,
+    stmt_rule: &str,
+    prefix: &str,
+    cap: usize,
+    [sc_col, agg_col, any_col]: [&str; 3],
+    [from_sc_nt, from_agg_nt, from_grp_nt]: [&str; 3],
+) {
     let _ = writeln!(
         out,
-        "{stmt_rule}\t: K_SELECT ( K_DISTINCT | K_ALL )? ( {sc_col} {p}ms_1 | {agg_col} {p}ma_1 )"
+        "{stmt_rule}\t: K_SELECT ( K_DISTINCT | K_ALL )? ( {sc_col} {prefix}ms_1 | {agg_col} {prefix}ma_1 )"
     );
-    for k in 1..MAX_SELECT_PROJECTION_COLS {
+    for k in 1..cap {
         let next = k + 1;
         let _ = writeln!(
             out,
-            "{p}ms_{k}\t: \",\" {sc_col} {p}ms_{next} | \",\" {agg_col} {p}mm_{next} | {from_sc_nt}"
+            "{prefix}ms_{k}\t: \",\" {sc_col} {prefix}ms_{next} | \",\" {agg_col} {prefix}mm_{next} | {from_sc_nt}"
         );
         let _ = writeln!(
             out,
-            "{p}ma_{k}\t: \",\" {agg_col} {p}ma_{next} | \",\" {sc_col} {p}mm_{next} | {from_agg_nt}"
+            "{prefix}ma_{k}\t: \",\" {agg_col} {prefix}ma_{next} | \",\" {sc_col} {prefix}mm_{next} | {from_agg_nt}"
         );
         if k >= 2 {
             let _ = writeln!(
                 out,
-                "{p}mm_{k}\t: \",\" {any_col} {p}mm_{next} | {from_grp_nt}"
+                "{prefix}mm_{k}\t: \",\" {any_col} {prefix}mm_{next} | {from_grp_nt}"
             );
         }
     }
-    let cap = MAX_SELECT_PROJECTION_COLS;
-    let _ = writeln!(out, "{p}ms_{cap}\t: {from_sc_nt}");
-    let _ = writeln!(out, "{p}ma_{cap}\t: {from_agg_nt}");
-    let _ = writeln!(out, "{p}mm_{cap}\t: {from_grp_nt}");
+    let _ = writeln!(out, "{prefix}ms_{cap}\t: {from_sc_nt}");
+    let _ = writeln!(out, "{prefix}ma_{cap}\t: {from_agg_nt}");
+    let _ = writeln!(out, "{prefix}mm_{cap}\t: {from_grp_nt}");
+}
+
+pub(super) fn emit_subquery(
+    out: &mut String,
+    prefix: &str,
+    projections: [&str; 3],
+    [predicate, group, having, agg_having]: [&str; 4],
+    ordering: [&str; 3],
+) {
+    let query = format!("{prefix}subquery_stmt");
+    let sub = format!("{prefix}subq_");
+    let from = ["sc", "agg", "grp"].map(|kind| format!("{sub}from_{kind}"));
+    emit_capped_projection(
+        out,
+        &query,
+        &sub,
+        6,
+        projections,
+        from.each_ref().map(String::as_str),
+    );
+    if !prefix.is_empty() {
+        let _ = writeln!(out, "{prefix}exists_subquery_stmt: {query} | K_SELECT ( K_DISTINCT | K_ALL )? \"1\" {sub}from_sc");
+    }
+    let _ = writeln!(out, "{sub}source: K_FROM {prefix}join_clause ( K_WHERE {predicate} )?\n{sub}group: K_GROUP K_BY {group} ( \",\" {group} ){{0,4}} ( K_HAVING {having} )?");
+    for (kind, term) in ["sc", "agg", "any"].into_iter().zip(ordering) {
+        let _ = writeln!(
+            out,
+            "{sub}ord_{kind}: ( K_ORDER K_BY {term} ( \",\" {term} )? )? subq_limit_opt"
+        );
+    }
+    let _ = writeln!(out, "{sub}from_sc: {sub}source ( {sub}group {sub}ord_any | {sub}ord_sc )\n{sub}from_agg: {sub}source ( {sub}group {sub}ord_any | ( K_HAVING {agg_having} )? {sub}ord_agg )\n{sub}from_grp: {sub}source {sub}group {sub}ord_any");
 }
 
 #[allow(clippy::too_many_arguments)]

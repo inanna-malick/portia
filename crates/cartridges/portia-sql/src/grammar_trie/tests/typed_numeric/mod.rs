@@ -217,11 +217,24 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
 
 #[test]
 fn scalar_depth_is_shared_by_string_calls_cast_and_dml() {
-    let schemas = fermentation_schema();
+    let mut schemas = fermentation_schema();
+    schemas.push(TableSchema::new("notes", vec![col_pk("note_id", "INTEGER")]));
     for (mode, expressions) in [
         (Mode::Read, vec![
+            ("SELECT COALESCE(CASE WHEN SUM(balance_credits) > 1 AND COUNT(*) > 0 THEN SUM(balance_credits) ELSE 0 END, 0) FROM t;", true),
+            ("SELECT COALESCE(CASE WHEN COUNT(*) > 1 AND COUNT(*) < 5 THEN SUM(balance_credits) ELSE 0 END, 0) FROM t;", true),
+            ("SELECT COALESCE(CASE WHEN COUNT(*) > 1 OR COUNT(*) < 5 THEN ABS(ABS(SUM(balance_credits))) ELSE 0 END, 0) FROM t;", false),
             ("SELECT COALESCE(CASE WHEN balance_credits > 1 AND record_id > 0 THEN balance_credits ELSE 0 END, 0) FROM t;", true),
             ("SELECT CAST(balance_credits BETWEEN 1 AND 5 AS INTEGER) FROM t;", true),
+            ("SELECT CAST(record_id IN (SELECT record_id FROM t) AS INTEGER) FROM t;", true),
+            ("SELECT CAST(EXISTS(SELECT 1 FROM t) AS INTEGER) FROM t;", true),
+            ("SELECT CAST(record_id IN (SELECT ABS(record_id) FROM t) AS INTEGER) FROM t;", true),
+            ("SELECT CAST(record_id IN (SELECT ABS(ABS(record_id)) FROM t) AS INTEGER) FROM t;", false),
+            ("SELECT CAST(CAST(EXISTS(SELECT 1 FROM t WHERE record_id > 0) AS INTEGER) AS INTEGER) FROM t;", true),
+            ("SELECT CAST(CAST(EXISTS(SELECT 1 FROM t WHERE ABS(record_id) > 0) AS INTEGER) AS INTEGER) FROM t;", false),
+            ("SELECT CAST(EXISTS(SELECT 1 FROM t JOIN notes ON ABS(record_id) = note_id) AS INTEGER) FROM t;", true),
+            ("SELECT CAST(EXISTS(SELECT 1 FROM t JOIN notes ON ABS(ABS(record_id)) = note_id) AS INTEGER) FROM t;", false),
+            ("SELECT CAST(record_id IN (SELECT 1 FROM t) AS INTEGER) FROM t;", false),
             ("SELECT COALESCE(CASE WHEN record_id < 1 OR ABS(balance_credits) > 5 THEN 1 ELSE 0 END, 0) FROM t;", true),
             ("SELECT COALESCE(CASE WHEN record_id < 1 OR ABS(ABS(balance_credits)) > 5 THEN 1 ELSE 0 END, 0) FROM t;", false),
             ("SELECT LENGTH(TRIM(entity_slug)) FROM t;", true),

@@ -102,7 +102,9 @@ impl LiveSqlSessionDriver {
                     }
                 };
                 match raw_reply {
-                    SessionInterruptReply::ApproveWrite => {}
+                    SessionInterruptReply::ApproveWrite => {
+                        self.sync_external_mutations();
+                    }
                     SessionInterruptReply::VetoWrite => {
                         self.task.record_operator_veto();
                         self.task.observations.reset_read_saturation();
@@ -160,13 +162,6 @@ impl LiveSqlSessionDriver {
         match write_res {
             Ok(outcome) => {
                 let affected = outcome.rows_affected;
-                if let probe @ crate::backend::SqliteEpochProbe::Valid(_) =
-                    self.backend.sqlite_data_version()
-                {
-                    self.last_sqlite_data_version = probe;
-                    self.file_epochs_since_data_probe = 0;
-                }
-                self.last_sqlite_file_change_counter = self.backend.sqlite_file_change_counter();
                 let target_in_active_schema = target_ref.schema.as_deref().is_none_or(|s| {
                     dialect == SqlDialectKind::Sqlite && s.eq_ignore_ascii_case("main")
                 });
@@ -186,6 +181,9 @@ impl LiveSqlSessionDriver {
                     None => (BTreeSet::new(), false),
                 };
                 let has_mutated_tables = !outcome.mutated_tables.is_empty();
+                self.reconcile_external_epochs(
+                    affected > 0 || sqlite_epoch_changed || has_mutated_tables,
+                );
                 let active_mutated: BTreeSet<_> = outcome
                     .mutated_tables
                     .into_iter()

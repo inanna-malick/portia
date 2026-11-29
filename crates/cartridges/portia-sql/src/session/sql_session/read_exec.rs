@@ -197,6 +197,7 @@ impl LiveSqlSessionDriver {
                         .is_none_or(|prev| prev.completeness.is_aborted_before_first_row())
                 {
                     self.task.last_read = Some(snapshot.clone());
+                    self.task.invalidated_read_version = None;
                 }
                 if !snapshot.rows.is_empty() {
                     self.session_last_read = Some(snapshot);

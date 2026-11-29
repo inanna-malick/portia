@@ -146,6 +146,16 @@ pub(super) fn emit_full_scoped_select_exprs(
     );
 }
 
+pub(in crate::grammar_trie::lark) fn emit_window(
+    out: &mut String,
+    prefix: &str,
+    expr: &str,
+    measure: &str,
+    order: &str,
+) {
+    let _ = writeln!(out, "{prefix}window: RANKING_CALL K_OVER {prefix}win_rank_order \")\" | {prefix}win_call K_OVER ( {prefix}win_rank_order | {prefix}win_part )? \")\"\n{prefix}win_rank_order: ORDER_HEAD K_BY {prefix}win_order | {prefix}win_part K_ORDER K_BY {prefix}win_order\n{prefix}win_part: PARTITION_HEAD K_BY {expr} ( \",\" {expr} )*\n{prefix}win_order: {prefix}win_key ( \",\" {prefix}win_key )*\n{prefix}win_key: {order} ( K_ASC | K_DESC )?\n{prefix}win_call: COUNT_OPEN ( \"*\" | {expr} ) \")\" | AGG_OPEN {measure} \")\" | LAG_LEAD_OPEN {expr} ( \",\" WINDOW_OFFSET ( \",\" {expr} )? )? \")\"");
+}
+
 pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
     out: &mut String,
     p: &str,
@@ -207,15 +217,14 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
         }
     }
     if include_proj && !allow_agg {
-        let _ = writeln!(out, concat!(
-            "{p}select_value: {p}proj_expr | {p}window\n",
-            "{p}window: RANKING_CALL K_OVER {p}win_rank_order \")\" | {p}win_call K_OVER ( {p}win_rank_order | {p}win_part )? \")\"\n",
-            "{p}win_rank_order: ORDER_HEAD K_BY {p}win_order | {p}win_part K_ORDER K_BY {p}win_order\n",
-            "{p}win_part: PARTITION_HEAD K_BY {p}expr ( \",\" {p}expr )*\n",
-            "{p}win_order: {p}win_key ( \",\" {p}win_key )*\n",
-            "{p}win_key: {p}ord_expr ( K_ASC | K_DESC )?\n",
-            "{p}win_call: COUNT_OPEN ( \"*\" | {p}expr ) \")\" | AGG_OPEN {measure} \")\" | LAG_LEAD_OPEN {p}expr ( \",\" WINDOW_OFFSET ( \",\" {p}expr )? )? \")\""
-        ), p = p, measure = measure);
+        let _ = writeln!(out, "{p}select_value: {p}proj_expr | {p}window");
+        emit_window(
+            out,
+            p,
+            &format!("{p}expr"),
+            &measure,
+            &format!("{p}ord_expr"),
+        );
     }
     let len_branch = if has_text {
         format!("\n                | LENGTH_OPEN {p}arg1_text \")\"")

@@ -86,25 +86,25 @@ fn collect_pair_extra_hop_branches(
 
 pub(super) fn emit_subquery_join_clause(
     out: &mut String,
+    prefix: &str,
     rel_specs: &[CompiledReadRelationSpec],
     pairs: &[DiscoveredUsingPair],
     typed_shared: Option<&AllSharedUsingSpec>,
 ) {
-    out.push_str("subq_jhop\t: join_operator table_or_subquery join_constraint\nsubq_jhop_opt1\t: ( subq_jhop )?\nsubq_jhop_opt2\t: ( subq_jhop subq_jhop_opt1 )?\n");
-    let mut branches = vec!["table_or_subquery ( subq_jhop subq_jhop_opt2 )?".to_string()];
+    let sub = format!("{prefix}subq_");
+    let constraint = format!("{prefix}join_constraint");
+    let _ = writeln!(out, "{sub}jhop: join_operator table_or_subquery {constraint}\n{sub}jhop_opt1: ( {sub}jhop )?\n{sub}jhop_opt2: ( {sub}jhop {sub}jhop_opt1 )?");
+    let mut branches = vec![format!("table_or_subquery ( {sub}jhop {sub}jhop_opt2 )?")];
     if let Some(shared) = typed_shared {
         let _ = writeln!(
             out,
-            "subq_all_uhop\t: join_operator table_or_subquery {}",
+            "{sub}all_uhop\t: join_operator table_or_subquery {}",
             shared.using_clause
         );
         if shared.cols.len() == 1 {
-            branches.push(
-                "table_or_subquery subq_all_uhop ( subq_jhop_opt2 | subq_all_uhop ( subq_jhop_opt1 | subq_all_uhop ) )"
-                    .to_string(),
-            );
+            branches.push(format!("table_or_subquery {sub}all_uhop ( {sub}jhop_opt2 | {sub}all_uhop ( {sub}jhop_opt1 | {sub}all_uhop ) )"));
         } else {
-            branches.push("table_or_subquery subq_all_uhop subq_jhop_opt2".to_string());
+            branches.push(format!("table_or_subquery {sub}all_uhop {sub}jhop_opt2"));
         }
     }
     for (p_idx, pair) in pairs.iter().enumerate() {
@@ -112,14 +112,14 @@ pub(super) fn emit_subquery_join_clause(
             &rel_specs[pair.i].tbl_term_name,
             &rel_specs[pair.j].tbl_term_name,
         );
-        let hops = collect_pair_extra_hop_branches(pair, rel_specs, "join_constraint", false);
+        let hops = collect_pair_extra_hop_branches(pair, rel_specs, &constraint, false);
         let opt1 = if !hops.is_empty() {
-            let _ = writeln!(out, "subq_uhop_{p_idx}\t: {}\nsubq_uhop_{p_idx}_opt1\t: ( subq_uhop_{p_idx} )?\nsubq_uhop_{p_idx}_opt2\t: ( subq_uhop_{p_idx} subq_uhop_{p_idx}_opt1 )?", hops.join(" | "));
+            let _ = writeln!(out, "{sub}uhop_{p_idx}\t: {}\n{sub}uhop_{p_idx}_opt1\t: ( {sub}uhop_{p_idx} )?\n{sub}uhop_{p_idx}_opt2\t: ( {sub}uhop_{p_idx} {sub}uhop_{p_idx}_opt1 )?", hops.join(" | "));
             branches.push(format!(
-                "( {ti} join_operator {tj} | {tj} join_operator {ti} ) {} subq_uhop_{p_idx}_opt2",
+                "( {ti} join_operator {tj} | {tj} join_operator {ti} ) {} {sub}uhop_{p_idx}_opt2",
                 pair.using_clause
             ));
-            format!(" subq_uhop_{p_idx}_opt1")
+            format!(" {sub}uhop_{p_idx}_opt1")
         } else {
             branches.push(format!(
                 "( {ti} join_operator {tj} | {tj} join_operator {ti} ) {}",
@@ -129,8 +129,8 @@ pub(super) fn emit_subquery_join_clause(
         };
         let leads = non_colliding_lead_tables(rel_specs, pair.i, pair.j, &pair.col_keys, false);
         if !leads.is_empty() {
-            let _ = writeln!(out, "subq_ulead_{p_idx}\t: {}", leads.join(" | "));
-            branches.push(format!("subq_ulead_{p_idx} join_operator ( {ti} join_constraint join_operator {tj} | {tj} join_constraint join_operator {ti} ) {}{opt1}", pair.using_clause));
+            let _ = writeln!(out, "{sub}ulead_{p_idx}\t: {}", leads.join(" | "));
+            branches.push(format!("{sub}ulead_{p_idx} join_operator ( {ti} {constraint} join_operator {tj} | {tj} {constraint} join_operator {ti} ) {}{opt1}", pair.using_clause));
         }
     }
     let mut subq_chain_branches: BTreeMap<(usize, usize, usize), Vec<String>> = BTreeMap::new();
@@ -176,7 +176,11 @@ pub(super) fn emit_subquery_join_clause(
     for (_, list) in subq_chain_branches {
         branches.extend(list);
     }
-    let _ = writeln!(out, "join_clause\t: {}", branches.join("\n           \t| "));
+    let _ = writeln!(
+        out,
+        "{prefix}join_clause\t: {}",
+        branches.join("\n           \t| ")
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

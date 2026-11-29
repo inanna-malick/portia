@@ -418,8 +418,6 @@ class _TokenGeneration:
                 raise slot.fail_span(
                     f"llguidance matcher rejected token {next_tid} ({self._decode_token_ids([next_tid])!r}): {matcher.get_error()}"
                 )
-            if matcher.is_stopped():
-                slot.active_ll_matcher = None
         piece = self._decode_incremental_utf8_step(next_tid)
         slot.last_step_token_ids = [next_tid]
         return next_tid, piece
