@@ -50,6 +50,7 @@ from .capture import (
     SUPPORTED_CIRCUIT_PLAN_SCHEMAS,
     V2_CATEGORY_PLAN_VALUE_ERROR,
     _compute_tensors_content_sha256,
+    _is_post_think_capture,
     _is_valid_sha256_hex,
     _reject_explicit_non_sql_v2_domain,
     _resolve_final_norm_scale,
@@ -115,17 +116,19 @@ from .subcones import (
 class _SolveObligations:
     def solve_payload(self):
         newline_family_set = {int(t) for t in self.period_plan.get("newline_family_token_ids", [198, 271, 695])}
-        promote_period_tid = int(self.period_plan["promote_token_id"])
+        promote_period_raw = self.period_plan.get("promote_token_id")
+        promote_period_tid = int(promote_period_raw) if promote_period_raw is not None else None
         mgr_sub_scale = float(self.period_plan.get("manager_subtract_scale", 0.92))
         period_base_amp = float(self.period_plan.get("base_amp", 3.40))
 
         # Pre-solve shared sentence-period (`ModePlan:*`) and SQL/prose closer (`ModePayload:*`)
         # cursor gates strictly over `fit_trajs` so sparse modes (`Ask`, `Abstain`) inherit full
         # multilingual punctuation coverage while keeping mode-specific `w_down` readouts!
-        plan_close_suffix = f"_close_0_{promote_period_tid}"
+        plan_close_suffix = f"_close_0_{promote_period_tid}" if promote_period_tid is not None else None
         plan_close_obs = [
             ob_c for ob_c in self.meta["obligations"]
-            if ob_c.get("bank_name", "").startswith("ModePlan:")
+            if plan_close_suffix is not None
+            and ob_c.get("bank_name", "").startswith("ModePlan:")
             and ob_c.get("obligation_id", "").endswith(plan_close_suffix)
         ]
         plan_probe_dot_pos_set = {
@@ -225,6 +228,8 @@ class _SolveObligations:
             rid = ob["obligation_id"]
 
             if bank_name.startswith("ModePlan:"):
+                if not any(self.fit_trajs is None or self.traj_ids[idx] in self.fit_trajs for idx in ob.get("positive_prompt_indices", ())):
+                    continue
                 if rid in self.step0_ob_specs:
                     if not self.enable_plan_inspect_coathook:
                         continue
@@ -320,7 +325,7 @@ class _SolveObligations:
                         })
                     continue
 
-                if rid.endswith(plan_close_suffix) and self.include_mode_plan:
+                if plan_close_suffix is not None and rid.endswith(plan_close_suffix) and self.include_mode_plan:
                     processed_by_bank[bank_name] = processed_by_bank.get(bank_name, 0) + 1
                     rem_in_bank = len(self.non_orient_obs_by_bank.get(bank_name, [])) - processed_by_bank[bank_name]
                     pos_idx = positive_fit_rows(ob)

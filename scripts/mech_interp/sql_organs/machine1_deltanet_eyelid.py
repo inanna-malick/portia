@@ -11,14 +11,29 @@ import torch.nn.functional as F
 from scipy.optimize import LinearConstraint, linprog, minimize
 
 from mech_interp import CartridgeBankMounter
-from mech_interp.branch_tree_xray.lineage import TURN_OPEN_PREFILL, resolve_qwen35_header
+from mech_interp.branch_tree_xray.lineage import (
+    POST_THINK_MODE_OPEN_FRAMING,
+    POST_THINK_TURN_OPEN_PREFILL,
+    TURN_OPEN_PREFILL,
+    resolve_qwen35_header,
+)
 from mech_interp.branch_tree_xray.span_forward import _IncrementalSpanScheduledModelProxy, _segment_wire_text_into_spans
 from mech_interp.fisher_compiler import _extract_top_vocab_basis, solve_fisher_reverse_bias_slot_pair
 from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unembedding_and_final_norm
 
 from . import _project_orth
 from .diagnostics_and_rails import _count_grazing
-from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, OBS_CLOSE, OBS_OPEN, at_char, encoded_offsets, machine1_paths
+from .wire_templates import (
+    CAL_JOIN_SYNTH_SCHEMAS,
+    OBS_CLOSE,
+    OBS_OPEN,
+    PRE_THINK_WIRE_STYLE,
+    at_char,
+    encoded_offsets,
+    machine1_paths,
+    resolve_qwen_wire_style,
+    router_turn_open_prefill,
+)
 
 
 class Machine1ReplayError(ValueError):
@@ -277,8 +292,10 @@ def compile_machine1_cgs2_and_cardinality_organ(
     model: nn.Module,
     tokenizer: Any,
     guard_rows: dict,
+    wire_style: str | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Fit ToolObs transmitters, the OrientTrunk receiver, and the final W_Q_gate eyelid in order."""
+    eff_style = resolve_qwen_wire_style(wire_style=wire_style, meta=meta)
     layers = _get_layers(model)
     n_layers = len(layers)
     dn_layers = [li for li in range(n_layers) if hasattr(layers[li], "linear_attn")]
@@ -289,7 +306,9 @@ def compile_machine1_cgs2_and_cardinality_organ(
     d = int(layers[up_l].mlp.down_proj.weight.shape[0])
     dev = next(model.parameters()).device
 
-    classes, Xp_recv, Xn_cold, Xn_int, catalog, U_pin = _capture_machine1_rows(model, tokenizer, v5b_base_manifest, up_l)
+    classes, Xp_recv, Xn_cold, Xn_int, catalog, U_pin = _capture_machine1_rows(
+        model, tokenizer, v5b_base_manifest, up_l, wire_style=eff_style
+    )
     Xp_desc, Xp_sel, Xp_zero, Xp_ambig = classes
     Xb = tensors[f"activations.{up_l}"].float()[:: max(1, tensors[f"activations.{up_l}"].shape[0] // 512)][:512] if f"activations.{up_l}" in tensors else Xn_int
 
@@ -422,7 +441,9 @@ def compile_machine1_cgs2_and_cardinality_organ(
                     "chitchat_keep_open_cursor": [],
                     "orient_non_cursor": [],
                 }
-                _capture_machine1_rows(model, tokenizer, probe_manifest, up_l, locations={}, eye_rows=live_eye_rows)
+                _capture_machine1_rows(
+                    model, tokenizer, probe_manifest, up_l, locations={}, eye_rows=live_eye_rows, wire_style=eff_style
+                )
                 live_eye_neg = [torch.stack(r) for r in live_eye_rows.values() if r]
                 neg_ey_list = [Xn_op, Xn_op, *live_eye_neg]
                 wg_ey, wu_ey = solve_fisher_reverse_bias_slot_pair(
@@ -493,7 +514,9 @@ def _token_schedule(tokenizer, chat, *, fixture):
         schedule.append(_Span(span.requested_bank, span.span_role, start, len(ids), None if marker is None else start + marker))
 
     headers = {f'{TURN_OPEN_PREFILL} {mode.upper()}]': mode for mode in ('Probe', 'Read', 'Write')}
-    sql_open, sql_close, suffix = '</think>\n<sql>\n', '\n</sql>', '<|im_end|>\n'
+    post_headers = {f'{POST_THINK_MODE_OPEN_FRAMING} {mode.upper()}]': mode for mode in ('Probe', 'Read', 'Write')}
+    sql_open, post_sql_open, sql_close, suffix = '</think>\n<sql>\n', '\n<sql>\n', '\n</sql>', '<|im_end|>\n'
+    mode_verbs = {'Probe': ('SHOW TABLES;', 'DESCRIBE '), 'Read': ('SELECT ', 'WITH '), 'Write': ('INSERT ', 'UPDATE ', 'DELETE ')}
     cursor_tokens = encode(TURN_OPEN_PREFILL)
     index = char = 0
     previous_user = False
@@ -513,7 +536,6 @@ def _token_schedule(tokenizer, chat, *, fixture):
             _, plan, payload, close = turn
             plan_body = plan.text.removeprefix('\nPlan:')
             body = payload.text.removeprefix(sql_open).removesuffix('\n')
-            mode_verbs = {'Probe': ('SHOW TABLES;', 'DESCRIBE '), 'Read': ('SELECT ', 'WITH '), 'Write': ('INSERT ', 'UPDATE ', 'DELETE ')}
             body_up = body.lstrip().upper()
             if (plan_body == plan.text or not plan_body.startswith(' ') or not plan_body.strip() or
                     not plan_body.endswith('\n') or '<|im_end|>' in plan_body or '</think>' in plan_body or
@@ -534,6 +556,46 @@ def _token_schedule(tokenizer, chat, *, fixture):
             index += len(turn)
             char += sum(len(part.text) for part in turn)
             continue
+        if span.span_role == 'think':
+            inner = span.text.removeprefix(POST_THINK_TURN_OPEN_PREFILL).removesuffix('</think>')
+            if (not span.text.startswith(POST_THINK_TURN_OPEN_PREFILL) or not span.text.endswith('</think>') or
+                    not inner.strip() or any(tag in inner.lower() for tag in ('<|im_end|>', '<think', '</think'))):
+                raise Machine1ReplayError(f'{fixture}: invalid post-think span at {char}')
+            think_body, think_tail = (inner[:-1], '\n</think>') if inner.endswith('\n') else (inner, '</think>')
+            think_ids = encode(POST_THINK_TURN_OPEN_PREFILL) + (encode(think_body) if think_body else []) + encode(think_tail)
+            post_cursor_ids = encode(POST_THINK_MODE_OPEN_FRAMING)
+            if index + 2 == len(spans) and spans[index + 1].span_role == 'cursor' and spans[index + 1].text == POST_THINK_MODE_OPEN_FRAMING:
+                append(span, think_ids)
+                append(spans[index + 1], post_cursor_ids, len(post_cursor_ids) - 1)
+                char += len(span.text) + len(spans[index + 1].text)
+                index += 2
+                continue
+            turn = spans[index:index + 4]
+            if [part.span_role for part in turn] != ['think', 'orient', 'payload', 'close']:
+                raise Machine1ReplayError(f'{fixture}: expected think, mode header and single-line SQL payload followed by its matching close at {char}')
+            _, orient_sp, payload, close = turn
+            mode = post_headers.get(orient_sp.text)
+            if mode is None:
+                raise Machine1ReplayError(f'{fixture}: SQL turn requires PROBE, READ or WRITE header at {char + len(span.text)}')
+            body = payload.text.removeprefix(post_sql_open).removesuffix('\n')
+            body_up = body.lstrip().upper()
+            if (not payload.text.startswith(post_sql_open) or not payload.text.endswith('\n') or not body.strip() or
+                    '\n' in body or not body.rstrip().endswith(';') or not body_up.startswith(mode_verbs[mode]) or
+                    close.text != sql_close[1:] + suffix):
+                raise Machine1ReplayError(f'{fixture}: expected think, mode header and single-line SQL payload followed by its matching close at {char}')
+            _validate_sql_close(body, fixture)
+            try:
+                header_ids = resolve_qwen35_header(tokenizer, mode)
+            except ValueError as error:
+                raise Machine1ReplayError(f'{fixture}: {error}') from error
+            append(span, think_ids)
+            append(orient_sp, post_cursor_ids + header_ids, len(post_cursor_ids) - 1)
+            close_ids = encode(sql_close)
+            append(payload, encode(post_sql_open) + encode(body) + close_ids[:-1])
+            append(close, close_ids[-1:] + encode(suffix))
+            index += len(turn)
+            char += sum(len(part.text) for part in turn)
+            continue
         if span.span_role == 'cursor' and span.text == TURN_OPEN_PREFILL and index == len(spans) - 1:
             append(span, cursor_tokens, len(cursor_tokens) - 1)
         elif span.span_role in ('user_prompt', 'ancestor_room'):
@@ -541,7 +603,8 @@ def _token_schedule(tokenizer, chat, *, fixture):
         elif span.span_role == 'tool_obs' and span.text.startswith(OBS_OPEN) and span.text.endswith(OBS_CLOSE):
             size = len(span.text)
             if index + 1 < len(spans):
-                joint, edges = encoded_offsets(tokenizer, span.text + TURN_OPEN_PREFILL)
+                next_open = POST_THINK_TURN_OPEN_PREFILL if spans[index + 1].span_role == 'think' else TURN_OPEN_PREFILL
+                joint, edges = encoded_offsets(tokenizer, span.text + next_open)
                 hit = next((offset for offset, (_, hi) in enumerate(edges) if hi >= size), None)
                 if hit is None or edges[hit][1] != size or hit + 1 == len(edges) or edges[hit + 1][0] != size:
                     detail = (f'token_id={joint[hit]} offsets={tuple(char + pos for pos in edges[hit])}'
@@ -593,7 +656,9 @@ def _eyelid_cursor_negative(intent, observations):
 
 
 @torch.no_grad()
-def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None, eye_rows=None):
+def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None, eye_rows=None, wire_style=PRE_THINK_WIRE_STYLE):
+    eff_style = resolve_qwen_wire_style(wire_style=wire_style)
+    open_prefill = router_turn_open_prefill(eff_style)
     names = ('describe', 'one_read', 'zero', 'ambig_cand')
     groups = {name: [] for name in (*names, 'recv', 'cold', 'interior', 'catalog')}
     pins = []
@@ -606,9 +671,9 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None,
                 lambda _, inp, samples=samples: samples.append(inp[0].detach().float().cpu())))
         for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
             seen, eye_seen = set(), set()
-            for path, labels, intent in machine1_paths(idx, schema, audit_eyelid=eye_rows is not None):
+            for path, labels, intent in machine1_paths(idx, schema, audit_eyelid=eye_rows is not None, wire_style=eff_style):
                 fixture = f'{schema[0]}/{"/".join(labels) or intent}'
-                ids, spans = _token_schedule(tokenizer, path + TURN_OPEN_PREFILL, fixture=fixture)
+                ids, spans = _token_schedule(tokenizer, path + open_prefill, fixture=fixture)
                 if locations is not None:
                     locations['_max_fixture_tokens'] = max(int(locations.get('_max_fixture_tokens', 0)), len(ids))
                 for samples in captured.values():
@@ -724,8 +789,9 @@ def _retained_fraction(parent, child, log_decay):
     return value.item()
 
 
-def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot):
+def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot, *, wire_style=PRE_THINK_WIRE_STYLE):
     """Read actual parent/child recurrent caches in deployed and parent-only slot-ablation arms."""
+    eff_style = resolve_qwen_wire_style(wire_style=wire_style)
     bank = 'Prefill:ToolObs'
     layers = manifest['banks'][bank]
     entries = layers[str(layer)]
@@ -736,7 +802,7 @@ def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot)
     dn = _get_layers(model)[layer + 1].linear_attn
     trials = {}
     for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
-        for path, labels, _ in machine1_paths(idx, schema):
+        for path, labels, _ in machine1_paths(idx, schema, wire_style=eff_style):
             if labels[-2:] not in (('ambig_cand', 'one_read'), ('ambig_cand', 'zero_read')):
                 continue
             fixture = f'{schema[0]}/{labels[-1]}'
@@ -784,15 +850,19 @@ def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot)
 
 
 @torch.no_grad()
-def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, eye, heads):
+def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, eye, heads, *, wire_style=None):
+    eff_style = resolve_qwen_wire_style(
+        wire_style=wire_style, model_id=manifest.get('model_id'), meta=manifest.get('header')
+    )
     if not {'OrientTrunk', 'Prefill:ToolObs'} <= manifest['banks'].keys():
         raise ValueError('Machine1 recapture requires both deployed banks')
     placed = manifest['banks']['OrientTrunk'].get(str(layer + 1), [])
     if len(eye) != 1 or 'slot_lo' not in eye[0] or eye[0] not in placed:
         raise Machine1ReplayError(f'Machine1 requires the placed final eyelid at OrientTrunk L{layer + 1}')
     locations, eye_rows = {}, {'keep_open_cursor': [], 'chitchat_keep_open_cursor': [], 'orient_non_cursor': []}
-    classes, _, cold, interior, catalog, _ = _capture_machine1_rows(model, tokenizer, manifest, layer,
-                                                                    locations=locations, eye_rows=eye_rows)
+    classes, _, cold, interior, catalog, _ = _capture_machine1_rows(
+        model, tokenizer, manifest, layer, locations=locations, eye_rows=eye_rows, wire_style=eff_style
+    )
     if not all(eye_rows.values()):
         raise Machine1ReplayError('Machine1 eyelid replay lacks keep-open cursors or OrientTrunk non-cursors')
     def dtype(target):
@@ -801,6 +871,13 @@ def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, eye
     eye_check = eye[0], {label: torch.stack(rows) for label, rows in eye_rows.items()}, dtype(layer + 1)
     max_fixture_tokens = int(locations.pop('_max_fixture_tokens', 0))
     scores = _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype(layer), eye_check=eye_check)
-    return dict(**scores, catalog_negative_tokens=len(catalog), max_fixture_tokens=max_fixture_tokens,
-                grazing_source='cached replay on assembled manifest',
-                witness_retained_fractions=_witness_retention(model, tokenizer, manifest, layer, heads, obs[3]['slot_lo']))
+    return dict(
+        **scores,
+        catalog_negative_tokens=len(catalog),
+        max_fixture_tokens=max_fixture_tokens,
+        grazing_source='cached replay on assembled manifest',
+        wire_style=eff_style,
+        witness_retained_fractions=_witness_retention(
+            model, tokenizer, manifest, layer, heads, obs[3]['slot_lo'], wire_style=eff_style
+        ),
+    )

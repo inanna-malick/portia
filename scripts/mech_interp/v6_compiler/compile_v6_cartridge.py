@@ -34,7 +34,16 @@ from mech_interp.fisher_compiler import (
     load_capture_bundle,
 )
 from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, load_qwen_for_mech_interp
-from mech_interp.sql_organs.compile_sql_cartridge import MODELS, _report_values, _reserve_tag, add_machine_entries, write_json
+from mech_interp.sql_organs.compile_sql_cartridge import (
+    MODELS,
+    POST_MODELS,
+    _SCALE_CONFIGS,
+    _report_values,
+    _reserve_tag,
+    add_machine_entries,
+    resolve_scale_config,
+    write_json,
+)
 from mech_interp.sql_organs.diagnostics_and_rails import (
     _count_grazing,
     _sync_manifest_guard_header,
@@ -51,13 +60,17 @@ from mech_interp.sql_organs.machine1_deltanet_eyelid import (
 )
 from mech_interp.sql_organs.wire_templates import (
     CAL_JOIN_SYNTH_SCHEMAS,
+    POST_THINK_WIRE_STYLE,
+    PRE_THINK_WIRE_STYLE,
     at_char,
     contained_tokens,
     encoded_offsets,
     machine1_paths,
     machine2_wire,
+    resolve_qwen_wire_style,
     result_contract,
     result_rows,
+    router_turn_open_prefill,
 )
 from mech_interp.workbench.ribbon import compute_ribbon_crossfire_and_tail_margins
 
@@ -100,8 +113,10 @@ def harvest_and_compile_full_select_relational_bridge(
     model: nn.Module,
     tokenizer: Any,
     guard_rows: dict[str, torch.Tensor],
+    wire_style: str | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], RelationalBridgeReceipt]:
     """Harvest `up_l = gqa_l - 1` states across single-table and `JOIN` `SELECT`s and fit Station S2."""
+    eff_style = resolve_qwen_wire_style(wire_style=wire_style, meta=meta)
     layers = _get_layers(model)
     gqa_layers = [li for li in range(len(layers)) if hasattr(layers[li], "self_attn")]
     gqa_l = gqa_layers[-2] if len(gqa_layers) >= 2 else gqa_layers[-1]
@@ -143,7 +158,7 @@ def harvest_and_compile_full_select_relational_bridge(
             for schema in CAL_JOIN_SYNTH_SCHEMAS:
                 table, child, pk, num, txt = schema
                 mounter.mount("Prefill:ToolObs")
-                chat_join, child_ddl_span = machine2_wire(schema, join=True)
+                chat_join, child_ddl_span = machine2_wire(schema, join=True, wire_style=eff_style)
                 ids_j, offs_j = encoded_offsets(tokenizer, chat_join)
                 fix_j = f"{table}/{child} v6_join"
                 captured.clear()
@@ -202,7 +217,7 @@ def harvest_and_compile_full_select_relational_bridge(
                     qry_off_rows.extend(act_read_j[semi_j:])
 
                 # Single-table `SELECT {num} FROM {table}` projection alignment at `pos = 0` (`SELECT `):
-                chat_s, _ = machine2_wire(schema, join=False)
+                chat_s, _ = machine2_wire(schema, join=False, wire_style=eff_style)
                 ids_s, offs_s = encoded_offsets(tokenizer, chat_s)
                 fix_s = f"{table} v6_single"
                 captured.clear()
@@ -381,11 +396,20 @@ def fuse_v6_manifest_two_tier(
 
 @torch.no_grad()
 def _capture_supplemental_bank_rows(
-    model: nn.Module, tokenizer: Any, manifest: dict[str, Any], supp_layers: Sequence[int]
+    model: nn.Module,
+    tokenizer: Any,
+    manifest: dict[str, Any],
+    supp_layers: Sequence[int],
+    *,
+    wire_style: str | None = None,
 ) -> dict[str, tuple[list[str], torch.Tensor]]:
     """Capture labeled multi-bank activations at supplemental layers (`Machine-1` / `Station S2`) for static fusion."""
     if not supp_layers:
         return {}
+    eff_style = resolve_qwen_wire_style(
+        wire_style=wire_style, model_id=manifest.get("model_id"), meta=manifest.get("header")
+    )
+    open_prefill = router_turn_open_prefill(eff_style)
     layers = _get_layers(model)
     dev = next(model.parameters()).device
     rows_by_layer: dict[int, list[torch.Tensor]] = {li: [] for li in supp_layers}
@@ -400,19 +424,34 @@ def _capture_supplemental_bank_rows(
     try:
         with CartridgeBankMounter(model, manifest) as mounter:
             for schema in CAL_JOIN_SYNTH_SCHEMAS[:3]:
-                chat_j, _ = machine2_wire(schema, join=True)
+                chat_j, _ = machine2_wire(schema, join=True, wire_style=eff_style)
                 ids, offs = encoded_offsets(tokenizer, chat_j)
                 obs_lo = at_char(offs, chat_j.index("<tool_response>"), "obs", "supp")
                 obs_hi = at_char(offs, chat_j.rindex("</tool_response>"), "obs end", "supp")
-                orient_lo = at_char(offs, chat_j.rindex("[MODE:"), "orient", "supp")
-                plan_lo = at_char(offs, chat_j.rindex("Plan: "), "plan", "supp")
                 sql_lo = at_char(offs, chat_j.rindex("SELECT "), "sql", "supp")
-                spans = [
-                    ("Prefill:ToolObs", range(obs_lo, min(obs_lo + 24, obs_hi))),
-                    ("OrientTrunk", range(orient_lo, min(orient_lo + 4, plan_lo))),
-                    ("ModePlan:Read", range(plan_lo, min(plan_lo + 6, sql_lo))),
-                    ("ModePayload:Read", range(sql_lo, len(ids))),
-                ]
+                if eff_style == POST_THINK_WIRE_STYLE:
+                    think_lo = at_char(offs, chat_j.rindex("<|im_start|>assistant\n<think>\n"), "think", "supp")
+                    orient_lo = at_char(offs, chat_j.rindex("\n[MODE:"), "orient", "supp")
+                    sql_open_lo = at_char(offs, chat_j.rindex("<sql>\n"), "sql open", "supp")
+                    spans = [
+                        ("Prefill:ToolObs", range(obs_lo, min(obs_lo + 24, obs_hi))),
+                        ("Base", range(think_lo, min(think_lo + 8, orient_lo))),
+                        ("OrientTrunk", range(orient_lo, sql_open_lo)),
+                        ("ModePayload:Read", range(sql_lo, len(ids))),
+                    ]
+                else:
+                    orient_lo = at_char(offs, chat_j.rindex("[MODE:"), "orient", "supp")
+                    plan_lo = at_char(offs, chat_j.rindex("Plan: "), "plan", "supp")
+                    spans = [
+                        ("Prefill:ToolObs", range(obs_lo, min(obs_lo + 24, obs_hi))),
+                        ("OrientTrunk", range(orient_lo, min(orient_lo + 4, plan_lo))),
+                        *(
+                            [("ModePlan:Read", range(plan_lo, min(plan_lo + 6, sql_lo)))]
+                            if "ModePlan:Read" in (manifest.get("banks") or {})
+                            else []
+                        ),
+                        ("ModePayload:Read", range(sql_lo, len(ids))),
+                    ]
                 for b_name, tok_rng in spans:
                     idx_l = list(tok_rng)
                     if not idx_l:
@@ -424,10 +463,10 @@ def _capture_supplemental_bank_rows(
                     for li in supp_layers:
                         rows_by_layer[li].append(boxes[li][0][0][idx_l])
                     bank_labels.extend([b_name] * len(idx_l))
-            for idx_m, (wire, _, _) in enumerate(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0])):
+            for idx_m, (wire, _, _) in enumerate(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=eff_style)):
                 if idx_m >= 4:
                     break
-                ids_m = tokenizer.encode(wire + "<|im_start|>assistant\n<think>\n[MODE:", add_special_tokens=False)
+                ids_m = tokenizer.encode(wire + open_prefill, add_special_tokens=False)
                 mounter.mount("OrientTrunk")
                 for b in boxes.values():
                     b.clear()
@@ -445,22 +484,30 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Compile Portia v6 dynamic & static SQL cartridges (`S1 + S2 + S3 + S4`).")
     ap.add_argument("--captures", required=True, type=Path)
     ap.add_argument("--plan-source", choices=("fresh", "embedded"), default="fresh")
-    ap.add_argument("--tag", required=True)
+    ap.add_argument("--tag", required=True, choices=tuple(_SCALE_CONFIGS))
     ap.add_argument("--model", default=None, help="Canonical HF model ID (defaults to MODELS[tag])")
     ap.add_argument("--out-root", required=True, type=Path)
     ap.add_argument("--pair-weight", type=float, default=350.0)
     ap.add_argument("--skip-static-fusion", action="store_true")
     args = ap.parse_args()
+    try:
+        resolve_scale_config(args.tag, args.model)
+    except ValueError as err:
+        ap.error(str(err))
 
     with _reserve_tag(args.out_root, args.tag):
         _run_v6_pipeline(args)
 
 
 def _run_v6_pipeline(args: argparse.Namespace) -> None:
-    model_id = args.model or MODELS[args.tag]
+    _, model_id = resolve_scale_config(args.tag, args.model)
+    cart_suffix = f"{args.tag}_base" if model_id.lower().endswith("-base") else args.tag
     meta, tensors = load_capture_bundle(args.captures)
     if meta["model_family"] != model_id or not meta.get("_opened_sidecar_bytes_sha256"):
         raise ValueError(f"Expected {model_id} capture with verified safetensors, got {meta.get('model_family')!r}")
+    wire_style = resolve_qwen_wire_style(model_id=model_id, meta=meta)
+    style_kw = {"wire_style": wire_style} if wire_style != PRE_THINK_WIRE_STYLE else {}
+    open_prefill = router_turn_open_prefill(wire_style)
     target_layer = int(meta["obligations"][0]["layer"])
     traj_ids = meta["row_trajectory_ids"]
     worlds = set(traj_ids)
@@ -480,14 +527,14 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     fork = result_contract(plan, tokenizer)
     fork_rows = result_rows(meta, traj_ids, fork, tokenizer)
     abstain, starter_audit = calibration_audit(plan, tokenizer, meta, model)
-    probe_ids = tokenizer.encode("<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:", add_special_tokens=False)
+    probe_ids = tokenizer.encode("<|im_start|>user\nInspect schema.<|im_end|>\n" + open_prefill, add_special_tokens=False)
 
     # Station S1: Measure actual `aux_layer -> target_layer` laminar Jacobian transport on live SQL prefixes
     d_model = int(plan["d_model"])
     v_top = _extract_top_vocab_basis(meta, tensors, d_model, top_k=96, model=model)
     probe_seqs = [
-        tokenizer.encode(w + "<|im_start|>assistant\n<think>\n[MODE:", add_special_tokens=False)[-256:]
-        for w, _, _ in list(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0]))[:4]
+        tokenizer.encode(w + open_prefill, add_special_tokens=False)[-256:]
+        for w, _, _ in list(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=wire_style))[:4]
     ]
     transport_rec = fit_laminar_transport_basis(
         model, aux_layer, target_layer, probe_seqs, v_top, num_carriers=min(8, max(2, d_model // 256)), probe_subspace_rank=24
@@ -531,7 +578,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     full_from_pos0 = bool(bridge_cfg.get("full_select_span_from_pos0", True))
     ml2, s2_key, s2_qry, s2_metrics, _s2_rec = harvest_and_compile_full_select_relational_bridge(
         meta, tensors, pruned_manifest, target_layer=target_layer, rank_r=rank_r, full_select_from_pos0=full_from_pos0,
-        model=model, tokenizer=tokenizer, guard_rows=synthetic,
+        model=model, tokenizer=tokenizer, guard_rows=synthetic, **style_kw,
     )
     add_machine_entries(pruned_manifest, "Prefill:ToolObs", ml2, s2_key)
     add_machine_entries(pruned_manifest, "ModePayload:Read", ml2, s2_qry)
@@ -546,7 +593,8 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
 
     # Causal Stage C (`ml1` = L21/L29 + `target_layer` = L22/L30): Fit Machine-1 with pruned `aux_layer` & `S2` mounted!
     ml1, obs, recv, eye, m1_metrics = compile_machine1_cgs2_and_cardinality_organ(
-        meta, tensors, pruned_manifest, target_layer=target_layer, model=model, tokenizer=tokenizer, guard_rows=synthetic
+        meta, tensors, pruned_manifest, target_layer=target_layer, model=model, tokenizer=tokenizer,
+        guard_rows=synthetic, **style_kw,
     )
     obs = add_machine_entries(pruned_manifest, "Prefill:ToolObs", ml1, obs)
     recv = add_machine_entries(pruned_manifest, "OrientTrunk", ml1, recv)
@@ -554,7 +602,9 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
 
     deployed_guard = _sync_manifest_guard_header(pruned_manifest, {**synthetic, **tensors}, model, probe_ids)
     m1_metrics.update(
-        recapture_machine1_grazing(model, tokenizer, pruned_manifest, int(ml1), obs, recv, eye, m1_metrics["mem_heads"])
+        recapture_machine1_grazing(
+            model, tokenizer, pruned_manifest, int(ml1), obs, recv, eye, m1_metrics["mem_heads"], **style_kw
+        )
     )
     machines = {"machine1": m1_metrics, "machine2": s2_metrics}
 
@@ -562,14 +612,14 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     out_gate.mkdir(parents=True, exist_ok=True)
     cf = compute_ribbon_crossfire_and_tail_margins(pruned_manifest, meta, tensors, traj_ids, guard, model=model)
     sil = v5_silence(pruned_manifest, meta, tensors, traj_ids, guard, fork, fork_rows)
-    shd = v5_shadow(model, tokenizer, pruned_manifest, fork, abstain)
+    shd = v5_shadow(model, tokenizer, pruned_manifest, fork, abstain, **style_kw)
     render_v5_card(sil, shd, out_gate / "fig6_payload_cursor_shadowing_and_interior_silence.png")
     rails = assess_rails(pruned_manifest, deployed_guard, full["coaxial_l15_metrics"], sil, machines)
     if rails["failures"]:
         write_json(out_gate / "xray_summary.json", _report_values({"rails": rails}))
         raise RuntimeError(f"v6 {args.tag} Gate-1 failed: {rails['failures']}")
 
-    dyn_path = args.out_root / "cartridges_v6" / f"portia_v6_dynamic_cartridge_{args.tag}_base.json"
+    dyn_path = args.out_root / "cartridges_v6" / f"portia_v6_dynamic_cartridge_{cart_suffix}.json"
     write_json(dyn_path, pruned_manifest, compact=True)
 
     static_summary: dict[str, Any] | None = None
@@ -578,9 +628,11 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
             cap_layers = {int(k.split(".", 1)[1]) for k in tensors if k.startswith("activations.")}
             all_manifest_layers = sorted({int(l_s) for lm in pruned_manifest["banks"].values() for l_s in lm})
             supp_layers = [li for li in all_manifest_layers if li not in cap_layers]
-            extra_rows = _capture_supplemental_bank_rows(model, tokenizer, pruned_manifest, supp_layers)
+            extra_rows = _capture_supplemental_bank_rows(model, tokenizer, pruned_manifest, supp_layers, **style_kw)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             fused = fuse_v6_manifest_two_tier(pruned_manifest, tensors, meta["capture_row_banks"], extra_rows)
-            stat_path = args.out_root / "cartridges_v6" / f"portia_v6_static_cartridge_{args.tag}_base.json"
+            stat_path = args.out_root / "cartridges_v6" / f"portia_v6_static_cartridge_{cart_suffix}.json"
             write_json(stat_path, fused["static_manifest"], compact=True)
             static_summary = {k: v for k, v in fused.items() if k != "static_manifest"}
             static_summary["status"] = "passed"
@@ -605,6 +657,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     summary = {
         "tag": args.tag,
         "model": model_id,
+        "wire_style": wire_style,
         "checkpoint_path": str(resolved_path),
         "plan_source": args.plan_source,
         "plan_sha256": hashlib.sha256(plan_path.read_bytes()).hexdigest(),

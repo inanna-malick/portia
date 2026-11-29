@@ -2,10 +2,20 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
-from mech_interp.v6_compiler import build_orient_ablation_slices, fuse_v6_manifest_two_tier
+from mech_interp.v6_compiler import (
+    _SCALE_CONFIGS,
+    _capture_supplemental_bank_rows,
+    build_orient_ablation_slices,
+    fuse_v6_manifest_two_tier,
+    resolve_scale_config,
+)
+from mech_interp.v6_compiler.propagator import _build_model_forward_caller
+from tests.mech_interp.test_sql_organs import fixture_tokenizer
 
 
 def _make_diode_entry(lo: int, d: int, dir_idx: int, amp: float = 0.25) -> dict:
@@ -92,6 +102,81 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         # Verify disjoint slot packing on layer 18 and layer 22
         l18 = stat["banks"]["Base"]["18"]
         self.assertEqual([(e["slot_lo"], e["slot_hi"]) for e in l18], [(16, 18), (18, 20)])
+
+    def test_v6_9b_scale_config_and_postthink_supplemental_capture_without_modeplan(self) -> None:
+        self.assertIn("9b", _SCALE_CONFIGS)
+        cfg_base, mid_base = resolve_scale_config("9b")
+        self.assertEqual(mid_base, "Qwen/Qwen3.5-9B-Base")
+        self.assertEqual(
+            (cfg_base["aux_layer"], cfg_base["nope_layer"], cfg_base["eyelid_layer"], cfg_base["target_layer"]),
+            (23, 26, 27, 30),
+        )
+        cfg_post, mid_post = resolve_scale_config("9b", "Qwen/Qwen3.5-9B")
+        self.assertEqual(mid_post, "Qwen/Qwen3.5-9B")
+        self.assertEqual(cfg_post["d_model"], 4096)
+
+        tokenizer = fixture_tokenizer()
+        d = 8
+
+        class _SuppMlp(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.gate_proj = nn.Linear(d, 16, bias=False)
+                self.up_proj = nn.Linear(d, 16, bias=False)
+                self.down_proj = nn.Linear(16, d, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+        class _SuppBlock(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.mlp = _SuppMlp()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.mlp(x)
+
+        class _SuppModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.seen_ltk: list[int | None] = []
+                self.emb = nn.Embedding(512, d)
+                self.layers = nn.ModuleList([_SuppBlock() for _ in range(32)])
+                self.model = SimpleNamespace(layers=self.layers)
+
+            def forward(self, input_ids: torch.Tensor, use_cache: bool = False, logits_to_keep: int | None = None):
+                _ = use_cache
+                self.seen_ltk.append(logits_to_keep)
+                h = self.emb(input_ids % 512)
+                for blk in self.layers:
+                    h = blk(h)
+                out_h = h[:, -logits_to_keep:, :] if logits_to_keep is not None else h
+                return SimpleNamespace(logits=out_h)
+
+        model = _SuppModel()
+        # Verify propagator forward caller passes logits_to_keep=1 when model.forward declares it
+        caller = _build_model_forward_caller(model)
+        out = caller(torch.tensor([[1, 2, 3, 4]]))
+        self.assertEqual(model.seen_ltk, [1])
+        self.assertEqual(tuple(out.logits.shape), (1, 1, d))
+
+        manifest = {
+            "model_id": "Qwen/Qwen3.5-9B",
+            "header": {"model_family": "Qwen/Qwen3.5-9B", "wire_style": "post_think_direct"},
+            "base_intermediate_size": 16,
+            "widened_slots": 4,
+            "banks": {
+                "Prefill:ToolObs": {"26": [_make_diode_entry(16, d, 0)], "29": [_make_diode_entry(16, d, 1)]},
+                "OrientTrunk": {"29": [_make_diode_entry(18, d, 2)]},
+                "ModePayload:Read": {"26": [_make_diode_entry(18, d, 3)]},
+            },
+        }
+        supp = _capture_supplemental_bank_rows(model, tokenizer, manifest, [26, 29])
+        self.assertEqual(sorted(supp.keys()), ["26", "29"])
+        labels_26, act_26 = supp["26"]
+        self.assertEqual(len(labels_26), int(act_26.shape[0]))
+        self.assertFalse(any(lbl.startswith("ModePlan:") for lbl in labels_26))
+        self.assertTrue({"Prefill:ToolObs", "Base", "OrientTrunk", "ModePayload:Read"} <= set(labels_26))
 
 
 if __name__ == "__main__":

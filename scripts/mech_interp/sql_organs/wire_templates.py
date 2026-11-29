@@ -2,6 +2,12 @@
 from itertools import groupby
 import re
 
+from mech_interp.fisher_compiler.capture import _is_post_think_capture
+
+
+PRE_THINK_WIRE_STYLE = "pre_think_with_plan"
+POST_THINK_WIRE_STYLE = "post_think_direct"
+POST_THINK_SHORT_THOUGHT = "Check current state."
 
 CAL_JOIN_SYNTH_SCHEMAS = (
     ("kiln_batches", "pyro_readings", "batch_no", "soak_deg", "lot_tag"),
@@ -15,6 +21,36 @@ OBS_OPEN = "<|im_start|>user\n<tool_response>\n"
 OBS_CLOSE = "\n</tool_response><|im_end|>\n"
 
 
+def resolve_qwen_wire_style(*, wire_style=None, model_id=None, meta=None):
+    if wire_style is not None:
+        norm = str(wire_style).strip().lower()
+        if norm in (PRE_THINK_WIRE_STYLE, POST_THINK_WIRE_STYLE):
+            return norm
+        raise ValueError(f"unsupported Qwen wire_style: {wire_style!r}")
+    if _is_post_think_capture(meta, model_id=model_id):
+        return POST_THINK_WIRE_STYLE
+    return PRE_THINK_WIRE_STYLE
+
+
+def router_turn_open_prefill(wire_style=PRE_THINK_WIRE_STYLE, *, short_thought=POST_THINK_SHORT_THOUGHT):
+    style = resolve_qwen_wire_style(wire_style=wire_style)
+    if style == PRE_THINK_WIRE_STYLE:
+        return "<|im_start|>assistant\n<think>\n[MODE:"
+    if not isinstance(short_thought, str) or not short_thought.strip() or any(
+        bad in short_thought.lower() for bad in ("<|im_end|>", "<think", "</think", "\0")
+    ):
+        raise ValueError("invalid synthetic short_thought for PostThinkDirect router prefill")
+    body = short_thought if short_thought.endswith("\n") else short_thought + "\n"
+    return f"<|im_start|>assistant\n<think>\n{body}</think>\n[MODE:"
+
+
+def assistant_turn(mode, plan, tag, payload, *, wire_style=PRE_THINK_WIRE_STYLE):
+    style = resolve_qwen_wire_style(wire_style=wire_style)
+    if style == POST_THINK_WIRE_STYLE:
+        return f"<|im_start|>assistant\n<think>\n{plan}\n</think>\n[MODE: {mode}]\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
+    return f"<|im_start|>assistant\n<think>\n[MODE: {mode}]\nPlan: {plan}\n</think>\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
+
+
 def tool_response(body):
     body.encode('utf-8', errors='strict')
     reserved = ('<|', '|>', '</', '<tool_response', '<schema', '<think', '<sql>', '<result>', '<to_user>', '\0', '\u200b')
@@ -24,8 +60,8 @@ def tool_response(body):
     return OBS_OPEN + body + OBS_CLOSE
 
 
-def sql_turn(mode, plan, sql):
-    return f"<|im_start|>assistant\n<think>\n[MODE: {mode}]\nPlan: {plan}\n</think>\n<sql>\n{sql};\n</sql><|im_end|>\n"
+def sql_turn(mode, plan, sql, *, wire_style=PRE_THINK_WIRE_STYLE):
+    return assistant_turn(mode, plan, 'sql', f'{sql};', wire_style=wire_style)
 
 
 def identifiers(names):
@@ -42,11 +78,11 @@ def _calibration_schema(schema):
     return names
 
 
-def _catalog_turn(table, child, pk, parent_rows):
+def _catalog_turn(table, child, pk, parent_rows, *, wire_style=PRE_THINK_WIRE_STYLE):
     lines = [(table, f'-- {table} ({parent_rows} rows, pk: {pk})'),
              (child, f'-- {child} (1 rows, pk: seq_no, fk: {pk} -> {table}.{pk})')]
     catalog = '\n'.join(line for _, line in sorted(lines))
-    return sql_turn('PROBE', 'List tables.', 'SHOW TABLES') + tool_response(catalog)
+    return sql_turn('PROBE', 'List tables.', 'SHOW TABLES', wire_style=wire_style) + tool_response(catalog)
 
 
 def ddl_sketch(table, rows, declarations):
@@ -94,7 +130,8 @@ def psql_int_rows(columns, rows):
     return psql_rows(columns, rows)
 
 
-def machine1_wire(idx, schema):
+def machine1_wire(idx, schema, *, wire_style=PRE_THINK_WIRE_STYLE):
+    style = resolve_qwen_wire_style(wire_style=wire_style)
     table, other, pk, num, txt = _calibration_schema(schema)
     if type(idx) is not int or idx < 0:
         raise ValueError('expected nonnegative integer calibration index')
@@ -110,8 +147,8 @@ def machine1_wire(idx, schema):
     ])
     sketch += f"\n-- referenced_by: {other}.{pk} -> {pk}"
     request = (f"Update {num} in {table} using {other}." if idx % 2 else f"Inspect {table} and {other}.")
-    desc = (f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, other, pk, len(ids)) +
-            sql_turn("PROBE", f"Inspect {table}.", f"DESCRIBE {table}") + tool_response(sketch))
+    desc = (f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, other, pk, len(ids), wire_style=style) +
+            sql_turn("PROBE", f"Inspect {table}.", f"DESCRIBE {table}", wire_style=style) + tool_response(sketch))
     cols = (pk, num)
     select = f"SELECT {pk}, {num} FROM {table} WHERE "
     if idx % len(CAL_JOIN_SYNTH_SCHEMAS) == 0:
@@ -138,7 +175,7 @@ def machine1_wire(idx, schema):
     ]
     turns = []
     for kind, mode, sql, body in variants:
-        turn = sql_turn(mode, f"{'Read' if mode == 'READ' else 'Update'} {table}.", sql)
+        turn = sql_turn(mode, f"{'Read' if mode == 'READ' else 'Update'} {table}.", sql, wire_style=style)
         if kind == 'ambig_cand' and idx % 3 == 2:
             turn = turn + tool_response(body) + turn
             body = f'-- repeated unchanged read ({count} rows)\n' + body
@@ -146,12 +183,12 @@ def machine1_wire(idx, schema):
     children = []
     for kind, key in [('one_read', ids[1]), ('zero_read', ids[0])]:
         sql, body = candidate_read(key)
-        children.append((kind, sql_turn('READ', f'Read {table}.', sql) + tool_response(body)))
+        children.append((kind, sql_turn('READ', f'Read {table}.', sql, wire_style=style) + tool_response(body)))
     return desc, turns, children
 
 
-def machine1_paths(idx, schema, *, audit_eyelid=False):
-    desc, variants, children = machine1_wire(idx, schema)
+def machine1_paths(idx, schema, *, audit_eyelid=False, wire_style=PRE_THINK_WIRE_STYLE):
+    desc, variants, children = machine1_wire(idx, schema, wire_style=wire_style)
     if audit_eyelid and idx == 0:
         yield '<|im_start|>user\nHello! Are you available for a quick database question?<|im_end|>\n', (), 'R0_chitchat_ask'
     intent = 'update' if idx % 2 else 'inspect'
@@ -170,19 +207,20 @@ def machine1_paths(idx, schema, *, audit_eyelid=False):
         yield parent + child, discovery + ('ambig_cand', kind), intent
 
 
-def machine2_wire(schema, *, join=True):
+def machine2_wire(schema, *, join=True, wire_style=PRE_THINK_WIRE_STYLE):
+    style = resolve_qwen_wire_style(wire_style=wire_style)
     table, child, pk, num, txt = _calibration_schema(schema)
     parent_ddl = ddl_sketch(table, 1, [(f"{pk} INTEGER PRIMARY KEY", "vals: 1"), (f"{num} INTEGER", "vals: 42")])
     parent_ddl += f"\n-- referenced_by: {child}.{pk} -> {pk}"
     child_ddl = ddl_sketch(child, 1, [("seq_no INTEGER PRIMARY KEY", "vals: 1"), (f"{pk} INTEGER", "vals: 1"),
                                       (f"{txt} TEXT", "vals: 'A'"), (f"FOREIGN KEY ({pk}) REFERENCES {table}({pk})", None)])
     request = f"Join {table} and {child} on {pk}." if join else f"Read {num} from {table}."
-    wire = f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, child, pk, 1)
+    wire = f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, child, pk, 1, wire_style=style)
     for name, ddl in ((table, parent_ddl), (child, child_ddl)):
-        wire += sql_turn("PROBE", f"Inspect {name}.", f"DESCRIBE {name}") + tool_response(ddl)
+        wire += sql_turn("PROBE", f"Inspect {name}.", f"DESCRIBE {name}", wire_style=style) + tool_response(ddl)
     sql = (f"SELECT {table}.{pk}, {child}.{txt} FROM {table} JOIN {child} ON {table}.{pk} = {child}.{pk}"
            if join else f"SELECT {num} FROM {table} WHERE {pk} = 1")
-    wire += sql_turn("READ", request, sql)
+    wire += sql_turn("READ", request, sql, wire_style=style)
     start = wire.index(f"CREATE TABLE {child} (\n") + len(f"CREATE TABLE {child} (\n")
     return wire, (start, wire.index("\n);", start))
 

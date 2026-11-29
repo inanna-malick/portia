@@ -50,10 +50,13 @@ def _build_model_forward_caller(model: nn.Module) -> Callable[[torch.Tensor], An
     params = inspect.signature(model.forward).parameters
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     pass_use_cache = has_var_kw or ("use_cache" in params)
+    pass_logits_to_keep = "logits_to_keep" in params
     kw_only_ids = "input_ids" in params and params["input_ids"].kind == inspect.Parameter.KEYWORD_ONLY
 
     def _call(input_ids: torch.Tensor) -> Any:
         kwargs: dict[str, Any] = {"use_cache": False} if pass_use_cache else {}
+        if pass_logits_to_keep:
+            kwargs["logits_to_keep"] = 1
         return model(input_ids=input_ids, **kwargs) if kw_only_ids else model(input_ids, **kwargs)
 
     return _call
@@ -191,8 +194,9 @@ def fit_laminar_transport_basis(
     for idx, seq in enumerate(sequences):
         length_groups.setdefault(len(seq), []).append(idx)
 
+    eff_fd_batch = min(_MAX_FD_BATCH_SIZE, max(16, (_MAX_FD_BATCH_SIZE * 1024) // max(1024, d)))
     sub_batches: list[tuple[list[int], torch.Tensor]] = []
-    max_seq_sub = max(1, _MAX_FD_BATCH_SIZE // 2)
+    max_seq_sub = max(1, eff_fd_batch // 2)
     for group_indices in length_groups.values():
         for start in range(0, len(group_indices), max_seq_sub):
             chunk_idx = group_indices[start : start + max_seq_sub]
@@ -262,7 +266,7 @@ def fit_laminar_transport_basis(
         q_cand_t = q_cand.T.contiguous()
         for _chunk_idx, ids_t in sub_batches:
             b_sub = int(ids_t.shape[0])
-            dirs_per_call = max(1, _MAX_FD_BATCH_SIZE // max(1, 2 * b_sub))
+            dirs_per_call = max(1, eff_fd_batch // max(1, 2 * b_sub))
             for j_lo in range(0, r, dirs_per_call):
                 j_hi = min(r, j_lo + dirs_per_call)
                 c_step = j_hi - j_lo

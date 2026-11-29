@@ -272,6 +272,8 @@ class _SolveInduction:
                 continue
             rid_cnt = ob_cnt["obligation_id"]
             if b_cnt.startswith("ModePlan:"):
+                if not any(self.fit_trajs is None or self.traj_ids[idx] in self.fit_trajs for idx in ob_cnt.get("positive_prompt_indices", ())):
+                    continue
                 if rid_cnt in self.step0_ob_specs and self.enable_plan_inspect_coathook:
                     self.non_orient_obs_by_bank.setdefault(b_cnt, []).append(rid_cnt)
                 elif rid_cnt.startswith("plan_result_readonly_step0_") and self.include_mode_plan:
@@ -283,13 +285,19 @@ class _SolveInduction:
 
 
         if not self.router_only and self.enable_plan_inspect_coathook and len(self.row_banks) == self.n_rows:
+            row_bank_set = set(self.row_banks)
             for ledge in all_ledges:
                 bname_l = ledge["bank_name"]
                 prec_b = ledge["preceding_bank_name"]
+                allowed_prec = (
+                    {prec_b}
+                    if (prec_b in row_bank_set or not str(prec_b).startswith("ModePlan:"))
+                    else ({prec_b, "OrientTrunk", "Base"} - {bname_l})
+                )
                 pos_l = [
                     i for i in range(1, self.n_rows)
                     if self.ep_ids[i] == self.ep_ids[i - 1]
-                    and self.row_banks[i] == bname_l and self.row_banks[i - 1] == prec_b
+                    and self.row_banks[i] == bname_l and self.row_banks[i - 1] in allowed_prec
                     and (self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs)
                 ]
                 neg_l = [
@@ -395,11 +403,17 @@ class _SolveInduction:
                     continue
                 if self.fit_trajs is not None and self.traj_ids[lo_r] not in self.fit_trajs:
                     continue
-                is_r4 = (
+                orient_start: Optional[int] = None
+                if r_idx >= 1 and runs_r[r_idx - 1][0] == "OrientTrunk" and self.ep_ids[runs_r[r_idx - 1][1]] == self.ep_ids[lo_r]:
+                    orient_start = runs_r[r_idx - 1][1]
+                elif (
                     r_idx >= 2
+                    and runs_r[r_idx - 1][0] in ("ModePlan:Result", "Base")
                     and runs_r[r_idx - 2][0] == "OrientTrunk"
-                    and _row_bytes(runs_r[r_idx - 2][1]) in r4_keys
-                )
+                    and self.ep_ids[runs_r[r_idx - 2][1]] == self.ep_ids[lo_r]
+                ):
+                    orient_start = runs_r[r_idx - 2][1]
+                is_r4 = orient_start is not None and _row_bytes(orient_start) in r4_keys
                 neg_res_pos0.append(lo_r)
                 neg_res_pos1.extend(range(lo_r + 1, lo_r + fork_off))
                 neg_res_int3.extend(range(lo_r + fork_off + 1, hi_r))

@@ -34,12 +34,17 @@ def resolve_vocab_gram_cholesky(
     if isinstance(cache, dict) and cache_key in cache:
         return cache[cache_key]
     dev = w_u_m.device
+    gram = torch.zeros((int(d), int(d)), dtype=torch.float64)
     if dev.type == "cuda":
-        V_f32 = w_u_m.detach().float() * fn_m.detach().to(device=dev, dtype=torch.float32).unsqueeze(0)
-        gram = (V_f32.T @ V_f32).to(device="cpu", dtype=torch.float64)
+        scale_dev = fn_m.detach().to(device=dev, dtype=torch.float32).unsqueeze(0)
+        for v_lo in range(0, vocab_size, 32768):
+            v_ch = w_u_m[v_lo : min(vocab_size, v_lo + 32768)].detach().float() * scale_dev
+            gram = gram + (v_ch.T @ v_ch).to(device="cpu", dtype=torch.float64)
     else:
-        V_f64 = w_u_m.detach().to("cpu", torch.float64) * fn_m.detach().to("cpu", torch.float64).unsqueeze(0)
-        gram = V_f64.T @ V_f64
+        scale_cpu = fn_m.detach().to("cpu", torch.float64).unsqueeze(0)
+        for v_lo in range(0, vocab_size, 32768):
+            v_ch = w_u_m[v_lo : min(vocab_size, v_lo + 32768)].detach().to("cpu", torch.float64) * scale_cpu
+            gram = gram + (v_ch.T @ v_ch)
     gram = 0.5 * (gram + gram.T)
     lam = max(float(ridge_rel) * max(float(torch.trace(gram).item()) / float(max(1, d)), 1e-6), 1e-6)
     L_gram = torch.linalg.cholesky(gram + lam * torch.eye(int(d), dtype=torch.float64))
@@ -367,13 +372,19 @@ def compile_toolobs_decay_scrub(
     h_pre = layers[int(aux_layer)].mlp.register_forward_pre_hook(lambda _m, inp: captured.append(inp[0].detach().float().cpu()))
     try:
         with torch.no_grad():
+            post_think = _pkg._is_post_think_capture(meta)
             for is_sel, obs_list in ((True, sel_obs), (False, prb_obs)):
                 for idx_o, body in enumerate(obs_list):
                     sql = "SELECT * FROM tbl_alpha;" if is_sel else ("SHOW TABLES;", "DESCRIBE tbl_alpha;")[idx_o]
+                    mode_lbl = "READ" if is_sel else "PROBE"
+                    asst_head = (
+                        f"<|im_start|>assistant\n<think>\nInspect data.\n</think>\n[MODE: {mode_lbl}]\n"
+                        if post_think
+                        else f"<|im_start|>assistant\n<think>\n[MODE: {mode_lbl}]\nPlan: Inspect data.\n</think>\n"
+                    )
                     chat = (
                         f"<|im_start|>user\nCheck record {idx_o + 10}.<|im_end|>\n"
-                        f"<|im_start|>assistant\n<think>\n[MODE: {'READ' if is_sel else 'PROBE'}]\nPlan: Inspect data.\n</think>\n"
-                        f"<sql>\n{sql}\n</sql><|im_end|>\n"
+                        f"{asst_head}<sql>\n{sql}\n</sql><|im_end|>\n"
                         f"<|im_start|>user\n<tool_response>\n{body}\n</tool_response><|im_end|>\n"
                     )
                     full_ids = tokenizer.encode(chat, add_special_tokens=False)

@@ -508,7 +508,7 @@ def render_fisher_vs_conic_diagnostics_figure(
         f"{r.split('_')[0]}_{'_'.join(r.split('_')[1:3])} (k={fisher_pair_diag[r].get('n_subcones', 1)})"
         for r in rules
     ]
-    x = _pkg.np.arange(len(rules))
+    x = _pkg.np.arange(len(rules), dtype=float)
     width = 0.26
 
     fig, axes = _pkg.plt.subplots(3, 1, figsize=(15.5, 11.5), dpi=150, constrained_layout=True)
@@ -597,10 +597,12 @@ class _SolveManifest:
             v_sz = int(getattr(lang_cfg_m, "vocab_size", 0) or 16)
             if self.tokenizer is not None and hasattr(self.tokenizer, "encode"):
                 try:
-                    enc_p = self.tokenizer.encode(
-                        "<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:",
-                        add_special_tokens=False,
+                    probe_txt = (
+                        "<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\nCheck schema.\n</think>\n[MODE:"
+                        if _pkg._is_post_think_capture(self.meta)
+                        else "<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:"
                     )
+                    enc_p = self.tokenizer.encode(probe_txt, add_special_tokens=False)
                     if enc_p:
                         resolved_probe_ids = [int(t) % max(1, v_sz) for t in enc_p[:16]]
                 except Exception:
