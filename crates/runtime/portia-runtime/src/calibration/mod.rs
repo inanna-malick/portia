@@ -23,7 +23,7 @@ use crate::wire::{
 };
 use forced::resolve_forced_payload_tokens;
 use plan::step_calibration_plan;
-use portia_core::bpe::{heal_delimiter_crossing, QwenThinkingTokens, TOKEN_CLOSE_BRACKET};
+use portia_core::bpe::{QwenThinkingTokens, TOKEN_CLOSE_BRACKET};
 use portia_core::relay::{
     GenerateRawTokensRequest, QwenTurnWireStyle, RelayPhase, POST_THINK_MODE_OPEN_FRAMING,
     POST_THINK_TURN_OPEN_PREFILL, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL,
@@ -333,7 +333,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
 ) -> Result<CalibrationTurnCapture> {
     let base_res = policy.resolve(CartridgeBank::Base);
     let mut span0_tids = Vec::new();
-    let (generated_plan_line, remaining_mode_open_framing) = step_post_think_untraced_thinking(
+    let generated_plan_line = step_post_think_untraced_thinking(
         worker,
         base_res,
         plan_mode,
@@ -345,7 +345,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     let mode_open_out = worker.prefill(
         orient_res,
         PenOwner::HarnessPen,
-        NormalizedWireChunk::normalize(&remaining_mode_open_framing, None),
+        NormalizedWireChunk::normalize(POST_THINK_MODE_OPEN_FRAMING, None),
         KvPrefillDisposition::AppendIntraTurnKv,
         capture,
     )?;
@@ -473,17 +473,17 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
     base_res: CartridgeBank,
     plan_mode: CalibrationPlanMode,
     span0_tids: &mut Vec<u32>,
-) -> Result<(String, String)> {
+) -> Result<String> {
     let untraced = CaptureRequest::none();
+    let thinking_tokens = QwenThinkingTokens::for_family(worker.provenance().model_family().as_ref());
     if let CalibrationPlanMode::TeacherForced {
         plan_line,
         plan_tokens,
     } = &plan_mode
     {
+        let body = thinking_tokens.checked_body(plan_line, &[])?;
         if plan_tokens.is_empty() {
-            let split =
-                heal_delimiter_crossing(plan_line, "</think>", POST_THINK_MODE_OPEN_FRAMING)?;
-            let suffix = if split.is_some() { "" } else { "</think>" };
+            let suffix = if body.is_some() { "" } else { "</think>" };
             let out = worker.prefill_untraced(
                 base_res,
                 PenOwner::HarnessPen,
@@ -493,13 +493,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                 KvPrefillDisposition::AppendIntraTurnKv,
             )?;
             span0_tids.extend(out.token_ids);
-            return Ok(match split {
-                Some(split) => (
-                    split.head_before_delimiter,
-                    split.remaining_framing_to_prefill,
-                ),
-                None => (plan_line.clone(), POST_THINK_MODE_OPEN_FRAMING.to_owned()),
-            });
+            return Ok(body.unwrap_or(plan_line).to_owned());
         }
     }
     span0_tids.extend(
@@ -514,19 +508,15 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
     );
     match plan_mode {
         CalibrationPlanMode::TeacherForced { plan_tokens, .. } => {
-            let mut acc = String::new();
-            for (tid, piece) in plan_tokens {
+            let acc: String = plan_tokens.iter().map(|(_, piece)| piece.as_str()).collect();
+            let ids: Vec<_> = plan_tokens.iter().map(|(tid, _)| *tid).collect();
+            let body = thinking_tokens.checked_body(&acc, &ids)?;
+            for tid in ids {
                 let _ = worker.consume_token(base_res, PenOwner::PayloadPen, tid, &untraced)?;
                 span0_tids.push(tid);
-                acc.push_str(&piece);
             }
-            if let Some(split) =
-                heal_delimiter_crossing(&acc, "</think>", POST_THINK_MODE_OPEN_FRAMING)?
-            {
-                return Ok((
-                    split.head_before_delimiter,
-                    split.remaining_framing_to_prefill,
-                ));
+            if let Some(body) = body {
+                return Ok(body.to_owned());
             }
             let close_out = worker.prefill_untraced(
                 base_res,
@@ -535,12 +525,10 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                 KvPrefillDisposition::AppendIntraTurnKv,
             )?;
             span0_tids.extend(close_out.token_ids);
-            Ok((acc, POST_THINK_MODE_OPEN_FRAMING.to_string()))
+            Ok(acc)
         }
         CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
             let max_plan_tokens = max_plan_tokens.max(1);
-            let thinking_tokens =
-                QwenThinkingTokens::for_family(worker.provenance().model_family().as_ref());
             let active_slot = worker.active_kv_slot_id().to_string();
             let raw_req = GenerateRawTokensRequest {
                 slot_id: None,
@@ -557,11 +545,13 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                 register_mux: None,
                 tensor_vm_bundle_dir: None,
             };
-            match worker.generate_raw_tokens(raw_req) {
+            let mut raw_think = match worker.generate_raw_tokens(raw_req) {
                 Ok(reply) => {
                     span0_tids.extend_from_slice(&reply.emitted_token_ids);
-                    if let Some(body) = reply.exact_thinking_body()? {
-                        return Ok((body.to_owned(), POST_THINK_MODE_OPEN_FRAMING.to_owned()));
+                    if let Some(body) =
+                        thinking_tokens.checked_body(&reply.text, &reply.emitted_token_ids)?
+                    {
+                        return Ok(body.to_owned());
                     }
                     if let Some(stop_tid) = reply
                         .raw_stop_token_id
@@ -574,79 +564,58 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                             &untraced,
                         )?;
                         span0_tids.push(stop_tid);
-                        return Ok((reply.text, POST_THINK_MODE_OPEN_FRAMING.to_string()));
+                        return Ok(reply.text);
                     }
-                    let close_out = worker.prefill_untraced(
-                        base_res,
-                        PenOwner::HarnessPen,
-                        NormalizedWireChunk::from_user_prompt_envelope("\n</think>"),
-                        KvPrefillDisposition::AppendIntraTurnKv,
-                    )?;
-                    span0_tids.extend(close_out.token_ids);
-                    return Ok((
-                        format!("{}\n", reply.text),
-                        POST_THINK_MODE_OPEN_FRAMING.to_string(),
-                    ));
+                    reply.text
                 }
                 Err(err)
                     if err.downcast_ref::<WorkerFatalError>().is_some_and(|wf| {
                         matches!(wf, WorkerFatalError::UnknownOp { .. })
-                    }) => {}
+                    }) =>
+                {
+                    let mut text = String::new();
+                    for step in 0..max_plan_tokens {
+                        let sampled = worker.sample_token(
+                            base_res, PenOwner::PayloadPen, RelayPhase::ThinkingBody, None,
+                            (step == 0).then_some(GrammarCartridgeSpec::Unconstrained),
+                        )?;
+                        if sampled.token_id == thinking_tokens.im_end || sampled.token_id == thinking_tokens.endoftext {
+                            let candidate = format!("{text}{}", sampled.token_piece);
+                            portia_core::bpe::exact_thinking_body(&candidate)?;
+                            break;
+                        }
+                        text.push_str(&sampled.token_piece);
+                        let body = thinking_tokens.checked_body(&text, &[sampled.token_id])?;
+                        worker.consume_token(
+                            base_res,
+                            PenOwner::PayloadPen,
+                            sampled.token_id,
+                            &untraced,
+                        )?;
+                        span0_tids.push(sampled.token_id);
+                        if let Some(body) = body {
+                            return Ok(body.to_owned());
+                        }
+                    }
+                    text
+                }
                 Err(err) => return Err(err),
-            }
+            };
 
-            let mut raw_think = String::new();
-            for step_i in 0..max_plan_tokens {
-                let gspec = (step_i == 0).then_some(GrammarCartridgeSpec::Unconstrained);
-                let sampled = worker.sample_token(
-                    base_res,
-                    PenOwner::PayloadPen,
-                    RelayPhase::ThinkingBody,
-                    None,
-                    gspec,
-                )?;
-                if thinking_tokens.forbidden_in_body(sampled.token_id)
-                    || sampled.token_piece.contains("<|im_end|>")
-                    || sampled.token_piece.contains("<|endoftext|>")
-                {
-                    break;
-                }
-                let mut candidate = raw_think.clone();
-                candidate.push_str(&sampled.token_piece);
-                if let Some(split) =
-                    heal_delimiter_crossing(&candidate, "</think>", POST_THINK_MODE_OPEN_FRAMING)?
-                {
-                    let _ = worker.consume_token(
-                        base_res,
-                        PenOwner::PayloadPen,
-                        sampled.token_id,
-                        &untraced,
-                    )?;
-                    span0_tids.push(sampled.token_id);
-                    return Ok((
-                        split.head_before_delimiter,
-                        split.remaining_framing_to_prefill,
-                    ));
-                }
-                let _ = worker.consume_token(
-                    base_res,
-                    PenOwner::PayloadPen,
-                    sampled.token_id,
-                    &untraced,
-                )?;
-                span0_tids.push(sampled.token_id);
-                raw_think = candidate;
-            }
-
+            let close = if raw_think.is_empty() {
+                "</think>"
+            } else {
+                raw_think.push('\n');
+                "\n</think>"
+            };
             let close_out = worker.prefill_untraced(
                 base_res,
                 PenOwner::HarnessPen,
-                NormalizedWireChunk::from_user_prompt_envelope("\n</think>"),
+                NormalizedWireChunk::from_user_prompt_envelope(close),
                 KvPrefillDisposition::AppendIntraTurnKv,
             )?;
             span0_tids.extend(close_out.token_ids);
-            raw_think.push('\n');
-            Ok((raw_think, POST_THINK_MODE_OPEN_FRAMING.to_string()))
+            Ok(raw_think)
         }
     }
 }

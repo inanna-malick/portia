@@ -47,6 +47,7 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
             r#"{"rows": [{"wallet_id": 101, "holder": "Inanna", "credits": 500}], "summary": "Verified."}"#,
         ),
     ]);
+    let mut kv_has_tool_obs = false;
     let mut needs_reset = true;
 
     let scripted_stdin = b"tokens\nInspect wallets.\nreset\nquit\n";
@@ -61,6 +62,7 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
             &mut worker,
             &mut tui_state,
             &mut needs_reset,
+            &mut kv_has_tool_obs,
             4,
             None,
             SessionRenderMode::JsonStdout,
@@ -163,6 +165,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
             r#"{"rows": [], "summary": "Wallet 101 (Inanna) holds 500 credits on 4B-Base."}"#,
         ),
     ]);
+    let mut kv_has_tool_obs = false;
     let mut needs_reset = true;
     let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
 
@@ -173,6 +176,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
             &mut worker,
             &mut tui_state,
             &mut needs_reset,
+            &mut kv_has_tool_obs,
             4,
             None,
             SessionRenderMode::JsonStdout,
@@ -192,6 +196,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
         &mut worker,
         &mut tui_state,
         &mut needs_reset,
+        &mut kv_has_tool_obs,
         4,
         None,
         SessionRenderMode::JsonStdout,
@@ -216,6 +221,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
         &mut worker,
         &mut tui_state,
         &mut needs_reset,
+        &mut kv_has_tool_obs,
         4,
         None,
         SessionRenderMode::JsonStdout,
@@ -232,6 +238,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
         &mut worker,
         &mut tui_state,
         &mut needs_reset,
+        &mut kv_has_tool_obs,
         4,
         None,
         SessionRenderMode::JsonStdout,

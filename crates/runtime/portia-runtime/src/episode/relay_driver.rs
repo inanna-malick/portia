@@ -193,7 +193,8 @@ where
                 };
                 match worker.generate_raw_tokens(raw_req) {
                     Ok(reply) => {
-                        let close_id = match (reply.exact_thinking_body()?, reply.raw_stop_token_id)
+                        let body = thinking_tokens.checked_body(&reply.text, &reply.emitted_token_ids)?;
+                        let close_id = match (body, reply.raw_stop_token_id)
                         {
                             (Some(_), _) => None,
                             (None, Some(id)) if id == thinking_tokens.think_close => Some(id),
@@ -212,7 +213,7 @@ where
                                 .into())
                             }
                         };
-                        let total = reply.emitted_token_ids.len() + usize::from(close_id.is_some());
+                        let total = reply.emitted_token_ids.len() + usize::from(reply.raw_stop_token_id.is_some());
                         if total > raw_budget {
                             return Err(SessionRunError::TokenBudgetExceeded {
                                 tokens_generated: steps + total,

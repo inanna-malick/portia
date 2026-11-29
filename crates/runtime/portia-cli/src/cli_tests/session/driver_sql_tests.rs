@@ -73,6 +73,60 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
 }
 
 #[test]
+fn headless_kv_witness_does_not_survive_a_chat_only_reset_task() {
+    for use_tui_runner in [
+        false,
+        #[cfg(feature = "tui")]
+        true,
+    ] {
+        let mut worker = super::spawn_test_stdio_worker_for_turns(&[
+            (Mode::Probe, "Inspect.", "SHOW TABLES;"),
+            (Mode::Result, "Report.", "RETURN empty\nNo tables."),
+            (Mode::Ask, "Clarify.", "What topic?"),
+            (Mode::Ask, "Clarify.", "What next?"),
+        ]);
+        let mut driver = LiveSqlSessionDriver::from_setup_sql("").unwrap();
+        let mut events = Vec::new();
+        let mut witness = false;
+        for (prompt, reset, expected) in
+            [("Inspect.", true, true), ("Start over.", true, false), ("Continue.", false, false)]
+        {
+            #[cfg(feature = "tui")]
+            if use_tui_runner {
+                crate::tui::run_live_worker_turn_sequence_into(
+                    &mut driver,
+                    &mut worker,
+                    prompt,
+                    2,
+                    reset,
+                    &mut witness,
+                    None,
+                    &mut events,
+                    |_| unreachable!(),
+                )
+                .unwrap();
+            }
+            if !use_tui_runner {
+                crate::worker::run_headless_epistemic_turn_sequence_into(
+                    &mut driver,
+                    &mut worker,
+                    prompt,
+                    2,
+                    reset,
+                    &mut witness,
+                    &mut events,
+                    |_| unreachable!(),
+                )
+                .unwrap();
+            }
+            assert_eq!(events[0].mode, Mode::Probe);
+            assert_eq!(witness, expected, "{prompt}");
+        }
+        assert_eq!(events.last().unwrap().mode, Mode::Ask);
+    }
+}
+
+#[test]
 fn headless_worker_reset_preserves_unverified_writes() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE stock (id INTEGER PRIMARY KEY, qty INTEGER);

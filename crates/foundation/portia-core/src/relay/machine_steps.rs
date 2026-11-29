@@ -12,52 +12,23 @@ use crate::bpe::{
 };
 use crate::{CartridgeBank, CoreProtocolError, PenOwner};
 
-fn contains_forbidden_thinking_stop_text(text: &str) -> bool {
-    text.contains("<|im_end|>") || text.contains("<|endoftext|>") || text.contains("<|im_start|>")
-}
-
 impl RelayMachine<QwenChatMlProtocol> {
     pub(super) fn step_thinking_body_token(
         &mut self,
         token_id: u32,
         token_piece: &str,
     ) -> Result<PenSpanRecord, CoreProtocolError> {
-        if self.state.thinking_tokens.forbidden_in_body(token_id)
-            || contains_forbidden_thinking_stop_text(token_piece)
-        {
-            return Err(CoreProtocolError::BoundaryViolation(format!(
-                "unclosed <think> in ThinkingBody: stop token ({token_id}, {token_piece:?}) emitted before </think>"
-            )));
-        }
         let base_bank = self.resolve_bank(CartridgeBank::Base);
         let mut candidate = self.state.plan_buf.clone();
         candidate.push_str(token_piece);
 
-        if let Some(split) =
-            heal_delimiter_crossing(&candidate, "</think>", POST_THINK_MODE_OPEN_FRAMING)?
-        {
-            self.state.plan_buf = split.head_before_delimiter;
-            let record = PenSpanRecord {
-                step_index: self.state.spans.len(),
-                phase: RelayPhase::ThinkingBody,
-                pen: PenOwner::PayloadPen,
-                producer_bank: Some(base_bank),
-                consumer_bank: base_bank,
-                text: token_piece.to_string(),
-                token_ids: vec![token_id],
-            };
-            self.state.full_wire_text.push_str(token_piece);
-            self.state.spans.push(record.clone());
-            self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
-            self.state.phase = if self.state.pending_harness_prefill.is_empty() {
-                RelayPhase::ModeLabel
-            } else {
-                RelayPhase::PostThinkingPrefill
-            };
-            return Ok(record);
+        if let Some(body) = self.state.thinking_tokens.checked_body(&candidate, &[token_id])? {
+            self.state.plan_buf = body.to_owned();
+            self.state.pending_harness_prefill = POST_THINK_MODE_OPEN_FRAMING.to_owned();
+            self.state.phase = RelayPhase::PostThinkingPrefill;
+        } else {
+            self.state.plan_buf = candidate;
         }
-
-        self.state.plan_buf = candidate;
         let record = PenSpanRecord {
             step_index: self.state.spans.len(),
             phase: RelayPhase::ThinkingBody,
@@ -74,7 +45,7 @@ impl RelayMachine<QwenChatMlProtocol> {
 
     /// Record a batched 1-RTT `ThinkingBody` span (`<think>` body + closing `"</think>"`) under
     /// [`CartridgeBank::Base`] and advance directly to [`RelayPhase::PostThinkingPrefill`]
-    /// (or [`RelayPhase::ModeLabel`] if `POST_THINK_MODE_OPEN_FRAMING` was fully straddled).
+    /// without consuming any of the router opener.
     pub fn step_thinking_body_span(
         &mut self,
         mut token_ids: Vec<u32>,
@@ -91,26 +62,13 @@ impl RelayMachine<QwenChatMlProtocol> {
                 ),
             });
         }
-        if token_ids
-            .iter()
-            .copied()
-            .chain(close_token_id)
-            .any(|id| self.state.thinking_tokens.forbidden_in_body(id))
-            || contains_forbidden_thinking_stop_text(text_before_close)
-            || contains_forbidden_thinking_stop_text(close_piece)
-        {
-            return Err(CoreProtocolError::BoundaryViolation(
-                "unclosed <think> in ThinkingBody: stop token emitted before </think>".to_string(),
-            ));
-        }
         if let Some(close_tid) = close_token_id {
             token_ids.push(close_tid);
         }
         let span_text = format!("{text_before_close}{close_piece}");
         let mut candidate = self.state.plan_buf.clone();
         candidate.push_str(&span_text);
-        let Some(split) =
-            heal_delimiter_crossing(&candidate, "</think>", POST_THINK_MODE_OPEN_FRAMING)?
+        let Some(body) = self.state.thinking_tokens.checked_body(&candidate, &token_ids)?
         else {
             return Err(CoreProtocolError::BoundaryViolation(
                 "step_thinking_body_span requires closing </think> delimiter".to_string(),
@@ -118,7 +76,7 @@ impl RelayMachine<QwenChatMlProtocol> {
         };
 
         let base_bank = self.resolve_bank(CartridgeBank::Base);
-        self.state.plan_buf = split.head_before_delimiter;
+        self.state.plan_buf = body.to_owned();
         let record = PenSpanRecord {
             step_index: self.state.spans.len(),
             phase: RelayPhase::ThinkingBody,
@@ -130,12 +88,8 @@ impl RelayMachine<QwenChatMlProtocol> {
         };
         self.state.full_wire_text.push_str(&span_text);
         self.state.spans.push(record.clone());
-        self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
-        self.state.phase = if self.state.pending_harness_prefill.is_empty() {
-            RelayPhase::ModeLabel
-        } else {
-            RelayPhase::PostThinkingPrefill
-        };
+        self.state.pending_harness_prefill = POST_THINK_MODE_OPEN_FRAMING.to_owned();
+        self.state.phase = RelayPhase::PostThinkingPrefill;
         Ok(record)
     }
 

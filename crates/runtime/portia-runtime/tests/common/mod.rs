@@ -27,7 +27,7 @@ pub struct MockObs {
 }
 
 impl MockObs {
-    fn ok_json(id: String, mode: Mode, body: serde_json::Value) -> Self {
+    pub fn ok_json(id: String, mode: Mode, body: serde_json::Value) -> Self {
         Self {
             id,
             mode,

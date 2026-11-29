@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 use portia_core::{GrammarCartridgeSpec, Mode};
 
-use super::automaton::EpistemicSqlGrammarCartridge;
+use super::automaton::{CatalogDiscovery, EpistemicSqlGrammarCartridge};
 use crate::grammar_trie::lark::{
     compile_schema_ident_lark_rule_and_terminal, specialize_portable_lark_for_schemas_with_tier,
     ReadGrammarTier,
@@ -64,9 +64,14 @@ pub fn compile_epistemic_span_grammar_with_tier(
                 "PROBE_TABLE_IDENT",
                 cart.dialect,
             );
-            let paged = cart.catalog.is_discovered()
-                && (cart.has_unsurfaced_tables
-                    || cart.surfaced_table_names.len() > crate::session::MAX_SHOW_TABLES_PAGE_ROWS);
+            let paged = match cart.catalog {
+                CatalogDiscovery::Undiscovered => false,
+                CatalogDiscovery::PaginationEligible => true,
+                CatalogDiscovery::Discovered { .. } => {
+                    cart.has_unsurfaced_tables
+                        || cart.surfaced_table_names.len() > crate::session::MAX_SHOW_TABLES_PAGE_ROWS
+                }
+            };
             let catalog_rule = if paged { "catalog_page" } else { "(\"SHOW TABLES\" | \"show tables\")" };
             let (start_rhs, term_suffix) =
                 match (cart.catalog.is_discovered(), compiled_probe_tables) {

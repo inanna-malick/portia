@@ -63,6 +63,16 @@ pub struct EpisodeWireSpan {
 }
 
 impl EpisodeWireSpan {
+    pub(crate) fn retain_thinking_ids<'a>(
+        &mut self,
+        records: impl Iterator<Item = (RelayPhase, &'a [u32])>,
+    ) {
+        self.token_ids = records
+            .filter(|(phase, _)| matches!(phase, RelayPhase::TurnOpenPrefill | RelayPhase::ThinkingBody))
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+    }
+
     /// Normalize `self.text` into a [`NormalizedWireChunk`] using `self.inferred_mode`.
     #[must_use]
     pub fn to_wire_chunk(&self) -> NormalizedWireChunk {

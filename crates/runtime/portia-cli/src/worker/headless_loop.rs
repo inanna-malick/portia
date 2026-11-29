@@ -68,12 +68,14 @@ fn format_diagnostic_trace<E: EpistemicDomainEnv<Observation = DriverObservation
 }
 
 /// Drive a prompt-blind (`∀prompt`) OODA turn sequence without allocating any TUI state.
+#[allow(clippy::too_many_arguments)]
 pub fn run_headless_epistemic_turn_sequence_into<E>(
     env: &mut E,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
     transcript_events: &mut Vec<SessionEvent>,
     mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<()>
@@ -86,18 +88,21 @@ where
         user_prompt,
         max_turns,
         reset_model_session,
+        kv_has_tool_obs,
         transcript_events,
         |_widget, q| ask_callback(q),
     )
 }
 
 /// Drive a headless turn sequence. An explicit reset starts a fresh model and domain session.
+#[allow(clippy::too_many_arguments)]
 pub fn run_headless_epistemic_turn_sequence_with_widget_into<E>(
     env: &mut E,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
     transcript_events: &mut Vec<SessionEvent>,
     ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<()>
@@ -109,16 +114,13 @@ where
     } else {
         SessionResetPolicy::PreserveWarmSessionKv
     };
-    let mut kv_has_tool_obs = transcript_events
-        .iter()
-        .any(|event| event.continues_with_tool_observation());
     run_headless_turn_sequence_with_policy_into(
         env,
         worker,
         user_prompt,
         max_turns,
         reset_policy,
-        &mut kv_has_tool_obs,
+        kv_has_tool_obs,
         transcript_events,
         ask_callback,
     )
@@ -339,6 +341,7 @@ pub fn run_headless_worker_session_with_widget_into(
         user_prompt,
         max_turns,
         true,
+        &mut false,
         transcript_events,
         ask_callback,
     )

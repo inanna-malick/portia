@@ -56,7 +56,7 @@ for line in sys.stdin:
     if not line.strip():
         continue
     req = json.loads(line)
-    op, blob = req.get("op"), json.dumps(req)
+    op = req.get("op")
     slot_id = req.get("kv_slot") or "default"
     if op == "runtime_metadata":
         import hashlib, pathlib
@@ -75,7 +75,8 @@ for line in sys.stdin:
         sys.stdout.flush()
         continue
     st = slot_state(slot_id)
-    if op == "prefill":
+    if op == "prefill" and req.get("bank") == "Prefill:User":
+        blob = req["text"]
         if "inventory" in blob:
             st["script"] = INVENTORY_TASK
         elif "wallets_write" in blob:
@@ -320,6 +321,7 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
     let s1_done = client.call_ok("session.resume", json!({ "session_id": "s-1", "decision": "ALLOW" }));
     assert_eq!(s1_done["status"], json!("completed"));
     assert_eq!(s1_done["writes_committed"], json!(1));
+    assert_eq!(s1_done["turns"][2]["mode"], json!("RESULT"));
 
     let ext_db = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wallets_db), false).unwrap();
     let live_credits = ext_db
@@ -356,7 +358,7 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
         "ModePayload:Result",
         "Base",
     ] {
-        assert!(mounted_banks.contains(bank), "missing CartridgeBank {bank}");
+        assert!(mounted_banks.contains(bank), "missing CartridgeBank {bank}: {mounted_banks:?}");
     }
     assert_eq!(dump["spans"][0]["captured_pre_mlp_l2_norms"], json!([5.0]));
     assert_eq!(dump["spans"][0]["token_ids"], json!([101, 102, 103]));

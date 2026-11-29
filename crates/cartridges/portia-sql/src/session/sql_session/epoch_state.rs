@@ -121,6 +121,7 @@ impl LiveSqlSessionDriver {
         self.begin_new_task();
         self.session_last_read = None;
         self.catalog_discovered = false;
+        self.catalog_page_blocked_by_budget = false;
         self.surfaced_table_names.clear();
         self.probed_table_names.clear();
         self.invalidate_catalog_metadata_cache();
@@ -224,6 +225,8 @@ impl LiveSqlSessionDriver {
             CatalogDiscovery::Discovered {
                 probed: &probed_schemas,
             }
+        } else if self.catalog_page_blocked_by_budget {
+            CatalogDiscovery::PaginationEligible
         } else {
             CatalogDiscovery::Undiscovered
         };

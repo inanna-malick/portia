@@ -232,11 +232,15 @@ impl LiveSqlSessionDriver {
                         );
                     }
                 };
-                self.catalog_discovered = true;
                 let (catalog_sql, names, _) = match render_show_tables_catalog_sql_paged(&schemas, like_pattern.as_deref(), limit, offset) {
                     Ok(page) => page,
-                    Err(message) => return self.fail_obs(event_id, Mode::Probe, message.into(), None),
+                    Err(message) => {
+                        self.catalog_page_blocked_by_budget = true;
+                        return self.fail_obs(event_id, Mode::Probe, message.into(), None);
+                    }
                 };
+                self.catalog_discovered = true;
+                self.catalog_page_blocked_by_budget = false;
                 self.task.task_probes_executed += 1;
                 self.task.ask_latch.on_db_step();
                 self.surfaced_table_names.extend(names.iter().map(|name| crate::TableName::for_dialect(name, dialect)));

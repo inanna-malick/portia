@@ -158,6 +158,7 @@ fn explicit_cartridge_validation_and_stdio_worker_rpc_timeout_fail_cleanly() {
 #[cfg(feature = "tui")]
 #[test]
 fn generate_turn_records_multi_token_ids_and_followup_turn_indices_increase_monotonically() {
+    let mut kv_has_tool_obs = false;
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
@@ -243,6 +244,7 @@ for line in sys.stdin:
         "Inspect wallet 101.",
         4,
         true,
+        &mut kv_has_tool_obs,
         Some(&mut tui_state),
         &mut events_p1,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
@@ -256,6 +258,7 @@ for line in sys.stdin:
         "Who holds wallet 101?",
         4,
         false,
+        &mut kv_has_tool_obs,
         Some(&mut tui_state),
         &mut events_p2,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),

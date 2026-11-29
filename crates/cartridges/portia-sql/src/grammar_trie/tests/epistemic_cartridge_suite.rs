@@ -48,6 +48,22 @@ fn oversized_first_entry_unlocks_pagination_but_not_describe() {
 }
 
 #[test]
+fn failed_catalog_page_is_not_an_empty_catalog_witness() {
+    use crate::session::{LiveSqlSessionDriver, MAX_WIRE_PROBE_BYTES};
+    let oversized = "a".repeat(MAX_WIRE_PROBE_BYTES);
+    let mut driver =
+        LiveSqlSessionDriver::from_setup_sql(&format!("CREATE TABLE {oversized}(id INTEGER);")).unwrap();
+    assert!(!driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    driver.backend().execute_raw_setup(&format!("DROP TABLE {oversized};")).unwrap();
+    let cursor = "RETURN empty\nNo tables.";
+    assert!(driver.payload_grammar_spec(Mode::Result).is_err());
+    assert!(!driver.execute_turn(Mode::Result, cursor, |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    assert!(driver.payload_grammar_spec(Mode::Result).is_ok());
+    assert!(driver.execute_turn(Mode::Result, cursor, |_| unreachable!()).ok);
+}
+
+#[test]
 fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     use crate::session::{format_observation_wire_chunk, parse_sql_tool_response_wire, LiveSqlSessionDriver, ParsedSqlToolResponse};
     let setup: String = (0..45).map(|index| format!("CREATE TABLE log_{index:02}(id INTEGER);")).collect();

@@ -79,8 +79,33 @@ impl QwenThinkingTokens {
         vec![self.think_close, self.im_end, self.endoftext]
     }
 
-    pub fn forbidden_in_body(self, id: u32) -> bool {
+    fn forbidden_in_body(self, id: u32) -> bool {
         id == self.im_end || id == self.endoftext || id == self.im_start
+    }
+
+    pub fn checked_body<'a>(
+        self,
+        text: &'a str,
+        ids: &[u32],
+    ) -> Result<Option<&'a str>, CoreProtocolError> {
+        if ids.iter().any(|&id| self.forbidden_in_body(id))
+            || ["<|im_end|>", "<|endoftext|>", "<|im_start|>"].iter().any(|marker| text.contains(marker))
+        {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "unclosed <think> in ThinkingBody: stop token emitted before </think>".into(),
+            ));
+        }
+        exact_thinking_body(text)
+    }
+}
+
+pub fn exact_thinking_body(text: &str) -> Result<Option<&str>, CoreProtocolError> {
+    match text.split_once("</think>") {
+        Some((body, "")) => Ok(Some(body)),
+        Some(_) => Err(CoreProtocolError::BoundaryViolation(
+            "Base thinking span contains bytes after </think>".into(),
+        )),
+        None => Ok(None),
     }
 }
 

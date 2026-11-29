@@ -3,6 +3,7 @@ use portia_core::Mode;
 
 #[test]
 fn stateful_multi_prompt_turn_sequence_preserves_model_context_until_explicit_reset() {
+    let mut kv_has_tool_obs = false;
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
@@ -111,6 +112,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         "Inspect wallet 101.",
         4,
         true,
+        &mut kv_has_tool_obs,
         Some(&mut tui_state),
         &mut events_p1,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
@@ -126,6 +128,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         "Who was the holder on that wallet?",
         4,
         false,
+        &mut kv_has_tool_obs,
         Some(&mut tui_state),
         &mut events_p2,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
@@ -146,6 +149,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         "Fresh question after reset.",
         4,
         true,
+        &mut kv_has_tool_obs,
         Some(&mut tui_state),
         &mut events_p3,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),

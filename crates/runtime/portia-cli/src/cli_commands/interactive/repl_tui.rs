@@ -101,6 +101,7 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
                 reset_policy = SessionResetPolicy::ResetKvPreserveDbSession;
                 session.driver.clear_session_candidate_rows();
                 session.worker.reset_session()?;
+                kv_has_tool_obs = false;
                 eprintln!(
                     "[portia-cli] status=session_reset (model context cleared; DB state preserved)"
                 );
@@ -132,6 +133,7 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
                 );
                 reset_policy = if res.is_err() {
                     let _ = session.worker.reset_session();
+                    kv_has_tool_obs = false;
                     SessionResetPolicy::ResetKvPreserveDbSession
                 } else {
                     SessionResetPolicy::PreserveWarmSessionKv
@@ -195,6 +197,7 @@ pub fn tui_subcommand(
             &initial_p,
             max_turns,
             true,
+            &mut false,
             None,
             Some(&mut tui_state),
             &mut events,
@@ -271,6 +274,7 @@ fn drive_stdio_repl_loop(
     use super::repl_controller::execute_session_command;
 
     let mut needs_session_reset = true;
+    let mut kv_has_tool_obs = false;
     let mut input_frontend = LineInputFrontend::new_repl_stdio();
     while let Some(line) = input_frontend.read_command_line("portia> ")? {
         if !execute_session_command(
@@ -279,6 +283,7 @@ fn drive_stdio_repl_loop(
             worker,
             tui_state,
             &mut needs_session_reset,
+            &mut kv_has_tool_obs,
             max_turns,
             ask_reply_str,
             render_mode,

@@ -53,6 +53,7 @@ for line in sys.stdin:
         "Inspect wallet 101.",
         4,
         true,
+        &mut false,
         &mut events,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )

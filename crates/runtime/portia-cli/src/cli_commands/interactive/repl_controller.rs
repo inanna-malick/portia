@@ -26,6 +26,7 @@ pub fn execute_session_command(
     worker: &mut StdioQwenWorkerClient,
     tui_state: &mut TwoPaneTuiState,
     needs_session_reset: &mut bool,
+    kv_has_tool_obs: &mut bool,
     max_turns: usize,
     canned_ask_reply: Option<&str>,
     render_mode: SessionRenderMode,
@@ -66,7 +67,7 @@ pub fn execute_session_command(
             Ok(true)
         }
         ReplCommand::Reset => {
-            reset_interactive_sql_session(driver, worker, tui_state, needs_session_reset)?;
+            reset_interactive_sql_session(driver, worker, tui_state, needs_session_reset, kv_has_tool_obs)?;
             eprintln!("[portia-cli] status=session_reset (model conversation context cleared; database state preserved)");
             emit_snapshot_if_needed(tui_state);
             Ok(true)
@@ -82,6 +83,7 @@ pub fn execute_session_command(
                 worker,
                 tui_state,
                 needs_session_reset,
+                kv_has_tool_obs,
                 max_turns,
                 canned_ask_reply,
                 render_mode,
@@ -141,6 +143,7 @@ fn run_repl_task_prompt(
     worker: &mut StdioQwenWorkerClient,
     tui_state: &mut TwoPaneTuiState,
     needs_session_reset: &mut bool,
+    kv_has_tool_obs: &mut bool,
     max_turns: usize,
     canned_ask_reply: Option<&str>,
     render_mode: SessionRenderMode,
@@ -160,6 +163,7 @@ fn run_repl_task_prompt(
         task_prompt,
         max_turns,
         reset_policy,
+        kv_has_tool_obs,
         None,
         Some(tui_state),
         &mut events,
@@ -202,6 +206,7 @@ fn run_repl_task_prompt(
     };
     if let Err(ref err) = res {
         let _ = worker.reset_session();
+        *kv_has_tool_obs = false;
         if writes_committed == 0 && !has_unverified_writes {
             driver.clear_session_candidate_rows();
         }
@@ -293,6 +298,7 @@ mod tests {
             "none",
             driver.inspect_schema().unwrap(),
         );
+        let mut kv_has_tool_obs = false;
         let mut needs_reset = true;
         let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
 
@@ -302,6 +308,7 @@ mod tests {
             &mut worker,
             &mut state,
             &mut needs_reset,
+            &mut kv_has_tool_obs,
             1,
             None,
             SessionRenderMode::SnapshotTui {
@@ -349,6 +356,7 @@ mod tests {
                 "UPDATE wallets SET credits = 750 WHERE wallet_id = 101;",
             ),
         ]);
+        let mut kv_has_tool_obs = false;
         let mut needs_reset = true;
         let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
 
@@ -358,6 +366,7 @@ mod tests {
             &mut worker,
             &mut tui_state,
             &mut needs_reset,
+            &mut kv_has_tool_obs,
             5,
             None,
             SessionRenderMode::JsonStdout,
@@ -402,6 +411,7 @@ mod tests {
             &mut followup_worker,
             &mut tui_state,
             &mut needs_reset,
+            &mut kv_has_tool_obs,
             4,
             None,
             SessionRenderMode::JsonStdout,
@@ -436,6 +446,7 @@ mod tests {
         // 1. Concurrent external SQLite writer inserts row 2 while Portia's turn fails with 0 Portia writes:
         let ext_db = crate::driver::LiveSqlSessionDriver::open(tmp.path()).unwrap();
         let mut fail_worker = spawn_test_stdio_worker_for_turns(&[]);
+        let mut kv_has_tool_obs = false;
         let mut needs_reset = true;
         let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
         ext_db
@@ -449,6 +460,7 @@ mod tests {
             &mut fail_worker,
             &mut tui_state,
             &mut needs_reset,
+            &mut kv_has_tool_obs,
             4,
             None,
             SessionRenderMode::JsonStdout,
@@ -481,6 +493,7 @@ mod tests {
             &mut write_worker,
             &mut tui_state,
             &mut needs_reset,
+            &mut kv_has_tool_obs,
             5,
             None,
             SessionRenderMode::JsonStdout,
@@ -496,6 +509,7 @@ mod tests {
             &mut reset_worker,
             &mut tui_state,
             &mut needs_reset,
+            &mut kv_has_tool_obs,
             5,
             None,
             SessionRenderMode::JsonStdout,
@@ -525,6 +539,7 @@ mod tests {
             driver.inspect_schema().unwrap(),
         );
         let mut worker = spawn_test_stdio_worker_for_turns(&[]);
+        let mut kv_has_tool_obs = false;
         let mut needs_reset = false;
         let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
 
@@ -534,6 +549,7 @@ mod tests {
             &mut worker,
             &mut tui_state,
             &mut needs_reset,
+            &mut kv_has_tool_obs,
             4,
             None,
             SessionRenderMode::JsonStdout,

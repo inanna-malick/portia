@@ -68,11 +68,13 @@ pub fn reset_interactive_sql_session(
     worker: &mut StdioQwenWorkerClient,
     tui_state: &mut TwoPaneTuiState,
     needs_session_reset: &mut bool,
+    kv_has_tool_obs: &mut bool,
 ) -> Result<()> {
     *needs_session_reset = true;
     tui_state.reset_conversation_context();
     driver.clear_session_candidate_rows();
     worker.reset_session()?;
+    *kv_has_tool_obs = false;
     if let Ok(fresh_tables) = driver.inspect_schema() {
         tui_state.tables = fresh_tables;
     }
@@ -128,6 +130,7 @@ pub fn run_live_worker_session_into(
         user_prompt,
         max_turns,
         true,
+        &mut false,
         tui_state,
         transcript_events,
         ask_callback,
@@ -135,12 +138,14 @@ pub fn run_live_worker_session_into(
 }
 
 /// Run a multi-turn sequence for `user_prompt` returning the collected [`SessionEvent`] vector.
+#[allow(clippy::too_many_arguments)]
 pub fn run_live_worker_turn_sequence(
     driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
     tui_state: Option<&mut TwoPaneTuiState>,
     ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<Vec<SessionEvent>> {
@@ -151,6 +156,7 @@ pub fn run_live_worker_turn_sequence(
         user_prompt,
         max_turns,
         reset_model_session,
+        kv_has_tool_obs,
         tui_state,
         &mut transcript_events,
         ask_callback,
@@ -166,6 +172,7 @@ pub fn run_live_worker_turn_sequence_into(
     user_prompt: &str,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
     ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
@@ -176,6 +183,7 @@ pub fn run_live_worker_turn_sequence_into(
         user_prompt,
         max_turns,
         reset_model_session,
+        kv_has_tool_obs,
         tui_state,
         transcript_events,
         ask_callback,
@@ -192,6 +200,7 @@ pub fn run_live_worker_turn_sequence_streaming_into(
     user_prompt: &str,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
     ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
@@ -203,6 +212,7 @@ pub fn run_live_worker_turn_sequence_streaming_into(
         user_prompt,
         max_turns,
         reset_model_session,
+        kv_has_tool_obs,
         None,
         tui_state,
         transcript_events,
@@ -219,6 +229,7 @@ pub fn run_live_worker_turn_sequence_streaming_cancellable_into(
     user_prompt: &str,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
     cancel_requested: Option<&AtomicBool>,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
@@ -231,6 +242,7 @@ pub fn run_live_worker_turn_sequence_streaming_cancellable_into(
         user_prompt,
         max_turns,
         reset_model_session,
+        kv_has_tool_obs,
         cancel_requested,
         tui_state,
         transcript_events,
@@ -247,6 +259,7 @@ pub fn run_live_worker_turn_sequence_with_widget_cancellable_into(
     user_prompt: &str,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
     cancel_requested: Option<&AtomicBool>,
     mut tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
@@ -262,6 +275,7 @@ pub fn run_live_worker_turn_sequence_with_widget_cancellable_into(
         user_prompt,
         max_turns,
         reset_model_session,
+        kv_has_tool_obs,
         cancel_requested,
         tui_state,
         transcript_events,
@@ -280,6 +294,7 @@ pub fn run_live_worker_turn_sequence_with_reset_policy_into(
     user_prompt: &str,
     max_turns: usize,
     reset_policy: SessionResetPolicy,
+    kv_has_tool_obs: &mut bool,
     cancel_requested: Option<&AtomicBool>,
     mut tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
@@ -295,6 +310,7 @@ pub fn run_live_worker_turn_sequence_with_reset_policy_into(
         user_prompt,
         max_turns,
         reset_policy,
+        kv_has_tool_obs,
         cancel_requested,
         tui_state,
         transcript_events,
@@ -313,6 +329,7 @@ pub fn run_epistemic_env_turn_sequence_streaming_into<E>(
     user_prompt: &str,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
     ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
@@ -327,6 +344,7 @@ where
         user_prompt,
         max_turns,
         reset_model_session,
+        kv_has_tool_obs,
         None,
         tui_state,
         transcript_events,
@@ -343,6 +361,7 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<E>(
     user_prompt: &str,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
     cancel_requested: Option<&AtomicBool>,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
@@ -358,6 +377,7 @@ where
         user_prompt,
         max_turns,
         reset_model_session,
+        kv_has_tool_obs,
         cancel_requested,
         tui_state,
         transcript_events,

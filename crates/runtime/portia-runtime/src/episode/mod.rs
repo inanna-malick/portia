@@ -447,13 +447,11 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         let wire_style = self
             .spans
             .iter()
-            .find_map(|span| match span.kind {
-                EpisodeSpanKind::AssistantRelaySpan {
+            .find(|span| matches!(span.kind, EpisodeSpanKind::AssistantRelaySpan {
                     phase: RelayPhase::TurnOpenPrefill,
                     ..
-                } => QwenTurnWireStyle::from_turn_open_prefill(&span.text),
-                _ => None,
-            })
+                }))
+            .and_then(|span| QwenTurnWireStyle::from_turn_open_prefill(&span.text))
             .unwrap_or_default();
         self.turn_replay_spans_with_style(bank_policy, wire_style)
     }
@@ -467,14 +465,34 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             .iter()
             .enumerate()
             .map(|(idx, ev)| {
-                Ok(emit_replay_spans_for_turn_with_style(
-                    checked_ui_turn_index(self.config.base_ui_turn_index, idx)?,
+                let turn_index = checked_ui_turn_index(self.config.base_ui_turn_index, idx)?;
+                let mut replay = emit_replay_spans_for_turn_with_style(
+                    turn_index,
                     ev.mode,
                     &ev.plan,
                     &ev.payload,
                     bank_policy,
                     wire_style,
-                ))
+                );
+                if wire_style.is_post_think() {
+                    let records = self.spans.iter().filter_map(|span| {
+                        if let EpisodeSpanKind::AssistantRelaySpan { turn_index: index, phase, .. } =
+                            span.kind
+                        {
+                            (index == turn_index).then_some((phase, span))
+                        } else {
+                            None
+                        }
+                    });
+                    if records.clone().next().is_some_and(|(_, span)| {
+                        QwenTurnWireStyle::from_turn_open_prefill(&span.text) == Some(wire_style)
+                    }) {
+                        replay[0].retain_thinking_ids(
+                            records.map(|(phase, span)| (phase, span.token_ids.as_slice())),
+                        );
+                    }
+                }
+                Ok(replay)
             })
             .collect()
     }

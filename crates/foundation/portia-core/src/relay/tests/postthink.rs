@@ -436,12 +436,16 @@ proptest! {
             relay.step_trunk_token(100 + i as u32, &ch).unwrap();
             prop_assert_eq!(relay.phase(), RelayPhase::ThinkingBody);
         }
-        let close_think_piece = if straddle_think_nl { "</think>\n" } else { "</think>" };
-        relay.step_trunk_token(TOKEN_THINK_CLOSE, close_think_piece).unwrap();
+        if straddle_think_nl {
+            for crossing in ["</think>\n", "</think>\n[MODE:"] {
+                prop_assert!(relay.step_trunk_token(TOKEN_THINK_CLOSE, crossing).is_err());
+                prop_assert_eq!(relay.phase(), RelayPhase::ThinkingBody);
+            }
+        }
+        relay.step_trunk_token(TOKEN_THINK_CLOSE, "</think>").unwrap();
         prop_assert_eq!(relay.phase(), RelayPhase::PostThinkingPrefill);
         let post_think = relay.flush_harness_prefill(|_| vec![2]).unwrap().unwrap();
-        let expected_post_think = if straddle_think_nl { "[MODE:" } else { "\n[MODE:" };
-        prop_assert_eq!(post_think.text.as_str(), expected_post_think);
+        prop_assert_eq!(post_think.text.as_str(), POST_THINK_MODE_OPEN_FRAMING);
 
         let header_ids = canonical_mode_header_tokens_under_orient(mode);
         let lead = if use_leading_space { " " } else { "" };

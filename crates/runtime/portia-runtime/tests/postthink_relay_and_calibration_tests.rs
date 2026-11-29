@@ -25,51 +25,13 @@ use portia_runtime::{
     emit_replay_spans_for_episode_with_style, emit_replay_spans_for_turn_with_style,
     format_user_prompt_envelope, validate_alternating_chatml_roles, CalibrationHistoryEntry,
     CalibrationPlanMode, CalibrationPrefixSlotCache, CaptureRequest, CaptureValues,
-    CapturedLayerState, ConsumeTokenOutcome, EpisodeConfig, EpisodeMachine, EpisodeObservation,
+    CapturedLayerState, ConsumeTokenOutcome, EpisodeConfig, EpisodeMachine,
     ForcedPayloadSpec, ObservationWireChunk, PrefillOutcome, Result, RuntimeProvenance,
     SampledTokenOutcome, SessionEvent, SessionResetPolicy, SessionRunError, WorkerFatalError,
     WorkerRequest, WorkerTransport,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, VecDeque};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MockObs {
-    id: String,
-    mode: Mode,
-    json: String,
-}
-
-impl EpisodeObservation for MockObs {
-    fn event_id(&self) -> &str {
-        &self.id
-    }
-    fn mode(&self) -> Mode {
-        self.mode
-    }
-    fn is_ok(&self) -> bool {
-        true
-    }
-    fn error_message(&self) -> Option<&str> {
-        None
-    }
-    fn rows_affected(&self) -> usize {
-        0
-    }
-    fn has_ask_reply(&self) -> bool {
-        false
-    }
-    fn is_chat_continuation(&self) -> bool {
-        false
-    }
-    fn format_wire_chunk(
-        &self,
-    ) -> std::result::Result<ObservationWireChunk, portia_runtime::BoxedEnvError> {
-        Ok(ObservationWireChunk::from_tool_response_json(
-            self.mode, &self.json,
-        ))
-    }
-}
 
 enum RawMode {
     Unsupported,
@@ -84,6 +46,7 @@ struct PostThinkMockWorker {
     last_raw_req: Option<GenerateRawTokensRequest>,
     sampled_queue: VecDeque<(RelayPhase, u32, String)>,
     prefills: Vec<(CartridgeBank, PenOwner, String, bool)>,
+    prefill_ids: Vec<Vec<u32>>,
     consumes: Vec<(CartridgeBank, PenOwner, u32, bool)>,
     cloned_slots: BTreeMap<String, Vec<(CartridgeBank, String)>>,
     step_counter: u32,
@@ -103,6 +66,7 @@ impl PostThinkMockWorker {
             last_raw_req: None,
             sampled_queue: VecDeque::new(),
             prefills: Vec::new(),
+            prefill_ids: Vec::new(),
             consumes: Vec::new(),
             cloned_slots: BTreeMap::new(),
             step_counter: 0,
@@ -178,6 +142,7 @@ impl WorkerTransport for PostThinkMockWorker {
     }
     fn reset_session(&mut self) -> Result<()> {
         self.prefills.clear();
+        self.prefill_ids.clear();
         self.consumes.clear();
         Ok(())
     }
@@ -205,8 +170,17 @@ impl WorkerTransport for PostThinkMockWorker {
         } else {
             LayerMap::new()
         };
+        let token_ids = match text.as_str() {
+            POST_THINK_TURN_OPEN_PREFILL => vec![100, TOKEN_NEWLINE],
+            POST_THINK_COLD_EMPTY_OPEN_PREFILL => vec![100, 271, TOKEN_THINK_CLOSE],
+            "<|im_start|>assistant\n<think>\n</think>" => vec![100, TOKEN_NEWLINE, TOKEN_THINK_CLOSE],
+            "</think>" => vec![TOKEN_THINK_CLOSE],
+            "\n</think>" => vec![TOKEN_NEWLINE, TOKEN_THINK_CLOSE],
+            _ => vec![text.len() as u32],
+        };
+        self.prefill_ids.push(token_ids.clone());
         Ok(PrefillOutcome {
-            token_ids: vec![text.len() as u32],
+            token_ids,
             captured_layers,
             top_token_ids: vec![77, 88],
             ..PrefillOutcome::default()
@@ -766,10 +740,47 @@ fn probe_payload() -> ForcedPayloadSpec {
 }
 
 #[test]
+fn calibration_rejects_crossing_before_prefill_or_consume() {
+    for tail in ["\n", "\n[MODE:"] {
+        let crossing = format!("note</think>{tail}");
+        for plan_mode in [
+            CalibrationPlanMode::TeacherForced { plan_line: crossing.clone(), plan_tokens: vec![] },
+            CalibrationPlanMode::TeacherForced { plan_line: "note".into(), plan_tokens: vec![(301, crossing.clone())] },
+            CalibrationPlanMode::OnPolicy { max_plan_tokens: 1 },
+        ] {
+            let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::AllRequestedMounted, RawMode::Unsupported);
+            worker.sampled_queue.push_back((RelayPhase::ThinkingBody, 301, crossing.clone()));
+            let err = drive_teacher_forced_or_on_policy_capture_turn(&mut worker, 0,
+                &[CalibrationHistoryEntry::UserPrompt("Inspect".into())], Mode::Probe, plan_mode, probe_payload(), &CaptureRequest::none()).unwrap_err();
+            assert!(matches!(err.downcast_ref::<CoreProtocolError>(), Some(CoreProtocolError::BoundaryViolation(_))));
+            assert!(worker.consumes.is_empty());
+            assert!(worker.prefills.iter().all(|(bank, _, text, _)| *bank != CartridgeBank::OrientTrunk && !text.contains("note")));
+        }
+    }
+}
+
+#[test]
+fn empty_eos_capture_and_next_prefix_have_identical_thinking_ids() {
+    let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::AllRequestedMounted, RawMode::Reply(GenerateRawTokensReply {
+        emitted_token_ids: vec![], text: String::new(), stop_reason: QwenStopReason::OtherStopToken,
+        raw_stop_token_id: Some(TOKEN_IM_END), seq_len_after: 3, final_mux_state: None, tensor_vm_any_active: None,
+    }));
+    let mut history = vec![CalibrationHistoryEntry::UserPrompt("Inspect".into())];
+    let capture = |worker: &mut PostThinkMockWorker, history: &[CalibrationHistoryEntry]| drive_teacher_forced_or_on_policy_capture_turn(worker,
+        history.len() / 2, history, Mode::Probe, CalibrationPlanMode::OnPolicy { max_plan_tokens: 1 }, probe_payload(), &CaptureRequest::none()).unwrap();
+    let first = capture(&mut worker, &history);
+    history.extend([CalibrationHistoryEntry::AssistantTurn { mode: Mode::Probe, plan: first.generated_plan_line, payload: "SHOW TABLES;".into() },
+        CalibrationHistoryEntry::ToolObs(ObservationWireChunk::from_tool_response_json(Mode::Probe, "{}"))]);
+    capture(&mut worker, &history);
+    let index = worker.prefills.iter().position(|(_, _, text, _)| *text == first.spans[0].text).unwrap();
+    assert_eq!(first.spans[0].token_ids, worker.prefill_ids[index]);
+}
+
+#[test]
 fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
-    for suffix in ["", "\n", "\n[MODE:", "x", "</think>"] {
+    for (first_id, suffix) in [(151_668, ""), (151_668, "\n"), (151_668, "\n[MODE:"), (151_668, "x"), (151_668, "</think>"), (portia_core::bpe::TOKEN_IM_START, "")] {
         let reply = GenerateRawTokensReply {
-            emitted_token_ids: vec![151_668, 101],
+            emitted_token_ids: vec![first_id, 101],
             text: format!("خبار</think>{suffix}"),
             stop_reason: QwenStopReason::OtherStopToken,
             raw_stop_token_id: Some(TOKEN_IM_END),
@@ -806,9 +817,18 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
             None,
             |_| {},
         );
-        if suffix.is_empty() {
+        if suffix.is_empty() && first_id == 151_668 {
             assert_eq!(result.unwrap().generated_plan_line, "خبار");
-            assert_eq!(live.unwrap().0.plan, "خبار");
+            let (turn, _) = live.unwrap();
+            assert_eq!(turn.plan, "خبار");
+            let replay = emit_replay_spans_for_completed_turn(0, &turn, &worker.policy);
+            let mut target = common::ScriptedWorker::new(worker.policy.clone());
+            portia_runtime::replay_wire_spans_into_worker(&mut target, &replay, KvPrefillDisposition::ResetSessionKv).unwrap();
+            assert!(matches!(&target.ops[0], common::RecordedOp::ReplayBatches { bank: CartridgeBank::Base, batches, .. }
+                if batches == &[vec![100, TOKEN_NEWLINE, first_id, 101]]));
+            let err = drive_single_relay_turn(&mut worker, 0, 3, &UnconstrainedGrammarCartridge,
+                &CaptureRequest::none(), None, |_| {}).unwrap_err();
+            assert!(matches!(err.downcast_ref::<SessionRunError>(), Some(SessionRunError::TokenBudgetExceeded { tokens_generated: 3, .. })));
             assert!(worker.consumes.iter().all(|entry| entry.2 != TOKEN_IM_END));
         } else {
             for err in [result.unwrap_err(), live.unwrap_err()] {
@@ -873,7 +893,9 @@ proptest! {
         );
         let concat: String = spans.iter().map(|s| s.text.as_str()).collect();
         prop_assert_eq!(&concat, &completed.full_wire_text);
-        prop_assert_eq!(&spans, &emit_replay_spans_for_completed_turn(0, &completed, &policy));
+        let mut recorded = emit_replay_spans_for_completed_turn(0, &completed, &policy);
+        prop_assert_eq!(std::mem::take(&mut recorded[0].token_ids), vec![1, 2, TOKEN_THINK_CLOSE]);
+        prop_assert_eq!(&spans, &recorded);
 
         // Verify JSON-RPC WorkerRequest::Prefill round-trip preserves every PostThinkDirect span verbatim!
         for s in &spans {
@@ -902,11 +924,7 @@ proptest! {
             plan: completed.plan.clone(),
             payload: completed.payload.clone(),
             action: completed.action.clone(),
-            observation: MockObs {
-                id: "ev-0".to_string(),
-                mode: completed.mode,
-                json: "{\"ok\":true}".to_string(),
-            },
+            observation: common::MockObs::ok_json("ev-0".into(), completed.mode, serde_json::json!({"ok":true})),
             ask_widget: None,
         }];
         if !matches!(mode, Mode::Result | Mode::Abstain) {
@@ -917,11 +935,7 @@ proptest! {
                 plan: "All verified.\n".to_string(),
                 payload: res_payload.clone(),
                 action: portia_core::relay::TypedTurnAction::parse_for_mode(Mode::Result, &res_payload).unwrap(),
-                observation: MockObs {
-                    id: "ev-1".to_string(),
-                    mode: Mode::Result,
-                    json: "{}".to_string(),
-                },
+                observation: common::MockObs::ok_json("ev-1".into(), Mode::Result, serde_json::json!({})),
                 ask_widget: None,
             });
         }

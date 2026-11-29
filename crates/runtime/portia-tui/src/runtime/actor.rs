@@ -142,6 +142,7 @@ pub fn spawn_session_actor(
                 .build()
                 .expect("build portia-tui-worker tokio wait runtime");
             let mut needs_session_reset = true;
+            let mut kv_has_tool_obs = false;
             let push_snap = |state: &TwoPaneTuiState| {
                 let _ = event_tx.send(WorkerToUiEvent::StateSnapshot(Box::new(
                     state.session.clone(),
@@ -171,6 +172,7 @@ pub fn spawn_session_actor(
                                     &mut worker,
                                     &mut tui_state,
                                     &mut needs_session_reset,
+                                    &mut kv_has_tool_obs,
                                 ) {
                                     let (title, detail) = format_surfaced_error_note(&err);
                                     tui_state
@@ -186,6 +188,7 @@ pub fn spawn_session_actor(
                                     &mut worker,
                                     &mut tui_state,
                                     &mut needs_session_reset,
+                                    &mut kv_has_tool_obs,
                                     &task_prompt,
                                     max_turns,
                                     canned_ask_reply.as_deref(),
@@ -217,6 +220,7 @@ fn run_actor_task_turn(
     worker: &mut StdioQwenWorkerClient,
     tui_state: &mut TwoPaneTuiState,
     needs_session_reset: &mut bool,
+    kv_has_tool_obs: &mut bool,
     task_prompt: &str,
     max_turns: usize,
     canned_ask_reply: Option<&str>,
@@ -242,6 +246,7 @@ fn run_actor_task_turn(
         task_prompt,
         max_turns,
         reset_policy,
+        kv_has_tool_obs,
         Some(cancel_worker.atomic_flag().as_ref()),
         Some(tui_state),
         &mut events,
@@ -280,6 +285,7 @@ fn run_actor_task_turn(
 
     if was_cancelled {
         let _ = worker.reset_session();
+        *kv_has_tool_obs = false;
         if !durable_writes_occurred && !has_unverified_writes {
             driver.clear_session_candidate_rows();
         }
@@ -322,6 +328,7 @@ fn run_actor_task_turn(
         *needs_session_reset = res.is_err();
         if *needs_session_reset {
             let _ = worker.reset_session();
+            *kv_has_tool_obs = false;
             if !durable_writes_occurred && !has_unverified_writes {
                 driver.clear_session_candidate_rows();
             }

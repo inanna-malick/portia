@@ -308,6 +308,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
             }
             RelayPhase::PostThinkingPrefill => {
                 if span.pen != PenOwner::HarnessPen
+                    || span.text != POST_THINK_MODE_OPEN_FRAMING
                     || span.producer_bank.is_some()
                     || !matches!(span.consumer_bank, CartridgeBank::OrientTrunk | CartridgeBank::Base)
                 {
@@ -403,7 +404,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
     }
     if is_post_think && !cold_empty {
         let closed_think =
-            heal_delimiter_crossing(&thinking_text, "</think>", POST_THINK_MODE_OPEN_FRAMING)
+            crate::bpe::exact_thinking_body(&thinking_text)
                 .map_err(|e| violation(1, e.to_string()))?
                 .is_some();
         if !closed_think {

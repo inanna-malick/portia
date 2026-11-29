@@ -124,18 +124,6 @@ pub struct GenerateRawTokensReply {
     pub tensor_vm_any_active: Option<bool>,
 }
 
-impl GenerateRawTokensReply {
-    pub fn exact_thinking_body(&self) -> Result<Option<&str>, crate::CoreProtocolError> {
-        match self.text.split_once("</think>") {
-            Some((body, "")) => Ok(Some(body)),
-            Some(_) => Err(crate::CoreProtocolError::BoundaryViolation(
-                "raw Base batch consumed bytes after </think>".into(),
-            )),
-            None => Ok(None),
-        }
-    }
-}
-
 /// Batched `[B, ...]` unframed raw generation request (`"op": "generate_raw_tokens_batch"` —
 /// left-padded RoPE-exact prefill, lockstep `[B]` `TorchTensorVm`, and `[B, T, num_banks]` `register_mux`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

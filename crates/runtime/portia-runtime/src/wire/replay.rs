@@ -181,14 +181,23 @@ pub fn emit_replay_spans_for_completed_turn_with_style(
     bank_policy: &BankResolutionPolicy,
     wire_style: QwenTurnWireStyle,
 ) -> [EpisodeWireSpan; 4] {
-    emit_replay_spans_for_turn_with_style(
+    let mut spans = emit_replay_spans_for_turn_with_style(
         turn_index,
         turn.mode,
         &turn.plan,
         &turn.payload,
         bank_policy,
         wire_style,
-    )
+    );
+    if wire_style.is_post_think()
+        && turn
+            .spans
+            .first()
+            .is_some_and(|span| QwenTurnWireStyle::from_turn_open_prefill(&span.text) == Some(wire_style))
+    {
+        spans[0].retain_thinking_ids(turn.spans.iter().map(|span| (span.phase, span.token_ids.as_slice())));
+    }
+    spans
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

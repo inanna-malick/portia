@@ -77,6 +77,7 @@ pub(super) fn run_epistemic_env_turn_sequence_with_hooks<E>(
     user_prompt: &str,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
     cancel_requested: Option<&AtomicBool>,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
@@ -98,6 +99,7 @@ where
         user_prompt,
         max_turns,
         reset_policy,
+        kv_has_tool_obs,
         cancel_requested,
         tui_state,
         transcript_events,
@@ -114,6 +116,7 @@ pub(super) fn run_epistemic_env_turn_sequence_with_policy_and_hooks<E>(
     user_prompt: &str,
     max_turns: usize,
     reset_policy: SessionResetPolicy,
+    kv_has_tool_obs: &mut bool,
     cancel_requested: Option<&AtomicBool>,
     mut tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
@@ -137,21 +140,7 @@ where
     }))?;
 
     let config = EpisodeConfig {
-        prior_kv_has_tool_obs: tui_state.as_ref().map_or_else(
-            || {
-                transcript_events
-                    .iter()
-                    .any(|event| event.continues_with_tool_observation())
-            },
-            |state| {
-                state.context_spans.iter().any(|span| {
-                    matches!(
-                        span.kind,
-                        crate::state::ContextSpanKind::ToolResponseEnvelope { .. }
-                    )
-                })
-            },
-        ),
+        prior_kv_has_tool_obs: *kv_has_tool_obs,
         max_turns,
         max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
         reset_policy,
@@ -424,6 +413,7 @@ where
         }
     })();
 
+    *kv_has_tool_obs = machine.kv_has_tool_obs();
     let (receipt, error) = match inner_res {
         Ok(receipt) => (receipt, None),
         Err(error) => {

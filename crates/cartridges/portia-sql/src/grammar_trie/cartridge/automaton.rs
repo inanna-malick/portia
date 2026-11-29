@@ -18,6 +18,7 @@ pub use super::span_grammar::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogDiscovery<'a> {
     Undiscovered,
+    PaginationEligible,
     Discovered { probed: &'a [TableSchema] },
 }
 
@@ -30,7 +31,7 @@ impl<'a> CatalogDiscovery<'a> {
     #[must_use]
     pub const fn probed(self) -> &'a [TableSchema] {
         match self {
-            Self::Undiscovered => &[],
+            Self::Undiscovered | Self::PaginationEligible => &[],
             Self::Discovered { probed } => probed,
         }
     }
@@ -215,7 +216,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
     pub fn probe_available(&self) -> bool {
         if self.phase.write_confirm.is_vetoed() { return false; }
         match self.catalog {
-            CatalogDiscovery::Undiscovered => true,
+            CatalogDiscovery::Undiscovered | CatalogDiscovery::PaginationEligible => true,
             CatalogDiscovery::Discovered { .. } => self.has_unsurfaced_tables || !self.unprobed_tables().is_empty(),
         }
     }

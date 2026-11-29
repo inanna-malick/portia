@@ -3,6 +3,7 @@ use crate::driver::LiveSqlSessionDriver;
 
 #[test]
 fn live_turn_sequence_emits_normalized_wire_chunks_and_explicit_kv_disposition() {
+    let mut kv_has_tool_obs = false;
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
@@ -120,6 +121,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         "Inspect wallet 101.",
         4,
         true,
+        &mut kv_has_tool_obs,
         &mut events,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
@@ -134,6 +136,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         "Who was on it?",
         4,
         false,
+        &mut kv_has_tool_obs,
         &mut events,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
@@ -146,6 +149,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         "Delete wallet 101.",
         4,
         false,
+        &mut kv_has_tool_obs,
         &mut events,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
@@ -160,6 +164,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         "Start fresh.",
         4,
         true,
+        &mut kv_has_tool_obs,
         &mut events,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
