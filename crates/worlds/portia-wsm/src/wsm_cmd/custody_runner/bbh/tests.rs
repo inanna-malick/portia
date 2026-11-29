@@ -2,10 +2,35 @@ use super::*;
 
 #[test]
 fn bbh_row_finish_contract() {
-    super::super::tests::assert_optional_finish_contract("navigate:17", |path| {
-        let (rows, _) = parse_and_hash_bbh_rows(None, path, true)?;
-        Ok(rows[0].finish_kind.clone())
-    });
+    let repo = tempfile::tempdir().unwrap();
+    let tasks = repo.path().join("data/bbh/data");
+    fs::create_dir_all(&tasks).unwrap();
+    fs::write(
+        tasks.join("navigate.json"),
+        r#"{"examples":[{"target":"(A)"},{"target":"(A)"}]}"#,
+    )
+    .unwrap();
+    let compose = repo.path().join("bbh_generic/integrate/data");
+    fs::create_dir_all(&compose).unwrap();
+    fs::write(compose.join("compose.jsonl"), "{\"id\":\"first\",\"answer\":\"42\",\"atype\":\"num\"}\n{\"id\":\"second\",\"answer\":\"42\",\"atype\":\"num\"}\n").unwrap();
+    for (is_bbh27, item_id, completion) in [
+        (true, "navigate:0", "The answer is (A)."),
+        (false, "compose:first", "The answer is 42."),
+    ] {
+        super::super::tests::assert_optional_finish_contract(
+            item_id,
+            completion,
+            |path| {
+                let (rows, _) = parse_and_hash_bbh_rows(Some(repo.path()), path, is_bbh27)?;
+                Ok(rows[0].finish_kind.clone())
+            },
+            |path| {
+                let (rows, _) = score_and_hash_bbh_mux_rows(repo.path(), path, is_bbh27)?;
+                assert!(rows[0].passed);
+                Ok(rows[0].finish_kind.clone())
+            },
+        );
+    }
 }
 
 #[test]

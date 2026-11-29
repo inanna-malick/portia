@@ -7,7 +7,7 @@ use super::bbh::{
 use super::gsm::load_wsm_gsm_task_gold_and_inputs;
 use super::ifeval::{
     format_qwen3_chatml_ifeval_doc_for_checkpoint, format_single_turn_chat_for_checkpoint,
-    load_ifeval_instruction_counts, resolve_checkpoint_chat_template_style,
+    resolve_checkpoint_chat_template_style, visit_ifeval_dataset,
 };
 use super::topic_fence::{
     extract_first_abcd_letter_40, load_optional_jsonl_meta, stage_topic_fence_runner_links,
@@ -37,7 +37,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 pub const ROW_A2_GENERATION_ATTESTATION_FILENAME: &str = "row_a2_generation_attestation.json";

@@ -1,5 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use serde::de::{Error, MapAccess, Visitor};
+use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{value::RawValue, Map, Value};
 use std::{
@@ -11,6 +11,10 @@ use std::{
 struct AuditedRow(Value);
 
 struct RowVisitor;
+
+fn is_audited_field(name: &str) -> bool {
+    matches!(name, "finish" | "strict" | "loose" | "key" | "response")
+}
 
 impl<'de> Visitor<'de> for RowVisitor {
     type Value = AuditedRow;
@@ -25,9 +29,7 @@ impl<'de> Visitor<'de> for RowVisitor {
     ) -> Result<AuditedRow, Fields::Error> {
         let mut row = Map::new();
         while let Some(name) = fields.next_key::<String>()? {
-            if matches!(name.as_str(), "finish" | "strict" | "loose" | "key")
-                && row.contains_key(&name)
-            {
+            if is_audited_field(&name) && row.contains_key(&name) {
                 return Err(Fields::Error::custom(format!(
                     "duplicate audited field `{name}`"
                 )));
@@ -44,10 +46,49 @@ impl<'de> Deserialize<'de> for AuditedRow {
     }
 }
 
-#[derive(Deserialize)]
-struct RowsEnvelope<'a> {
-    #[serde(borrow)]
-    rows: Option<&'a RawValue>,
+struct EnvelopeVisitor;
+
+impl<'de> Visitor<'de> for EnvelopeVisitor {
+    type Value = Option<&'de RawValue>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a custody row or a rows envelope")
+    }
+
+    fn visit_map<Fields: MapAccess<'de>>(
+        self,
+        mut fields: Fields,
+    ) -> Result<Self::Value, Fields::Error> {
+        let mut rows = None;
+        let mut has_row_fields = false;
+        while let Some(name) = fields.next_key::<String>()? {
+            if name == "rows" {
+                if rows.is_some() {
+                    return Err(Fields::Error::duplicate_field("rows"));
+                }
+                rows = Some(fields.next_value::<&RawValue>()?);
+            } else {
+                has_row_fields |=
+                    is_audited_field(&name) || matches!(name.as_str(), "out" | "text");
+                fields.next_value::<IgnoredAny>()?;
+            }
+        }
+        if has_row_fields && rows.is_some_and(|raw| raw.get().starts_with('[')) {
+            return Err(Fields::Error::custom("mixed custody row and rows envelope"));
+        }
+        Ok(rows)
+    }
+}
+
+fn envelope_rows<'a>(text: &'a str, path: &Path) -> Result<Option<&'a RawValue>> {
+    let mut reader = serde_json::Deserializer::from_str(text);
+    let rows = (&mut reader)
+        .deserialize_map(EnvelopeVisitor)
+        .with_context(|| format!("invalid custody object in {}", path.display()))?;
+    reader
+        .end()
+        .with_context(|| format!("invalid custody JSON in {}", path.display()))?;
+    Ok(rows)
 }
 
 fn parse_array(array: &str, path: &Path) -> Result<Vec<Value>> {
@@ -71,10 +112,7 @@ pub(super) fn load_scorer_rows(path: &Path) -> Result<Vec<Value>> {
         "expected scorer envelope in {}",
         path.display()
     );
-    let envelope: RowsEnvelope = serde_json::from_str(&text)
-        .with_context(|| format!("invalid scorer envelope in {}", path.display()))?;
-    let array = envelope
-        .rows
+    let array = envelope_rows(&text, path)?
         .with_context(|| format!("missing `rows` array in {}", path.display()))?;
     parse_array(array.get(), path)
 }
@@ -86,9 +124,9 @@ pub(super) fn load_json_rows_flexible(path: &Path) -> Result<Vec<Value>> {
         return parse_array(&text, path);
     }
     if let Ok(root) = serde_json::from_str::<&RawValue>(&text) {
-        let envelope: RowsEnvelope = serde_json::from_str(root.get())
-            .with_context(|| format!("invalid custody object in {}", path.display()))?;
-        if let Some(array) = envelope.rows.filter(|rows| rows.get().starts_with('[')) {
+        if let Some(array) =
+            envelope_rows(root.get(), path)?.filter(|rows| rows.get().starts_with('['))
+        {
             return parse_array(array.get(), path);
         }
     }

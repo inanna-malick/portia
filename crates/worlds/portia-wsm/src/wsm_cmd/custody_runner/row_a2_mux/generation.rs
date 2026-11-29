@@ -253,31 +253,11 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
                 "missing WSM IFEval file at {}",
                 data_jsonl.display()
             );
-            let odd_filter = if preflight.suite == WsmSuiteKind::IfEvalOdd299 {
-                Some(load_ifeval_instruction_counts(&data_jsonl, true)?)
-            } else {
-                None
-            };
-            let file = fs::File::open(&data_jsonl)?;
+            let odd_only = preflight.suite == WsmSuiteKind::IfEvalOdd299;
             let mut keys = Vec::new();
             let mut prepared = Vec::new();
-            for line_res in BufReader::new(file).lines() {
-                let line = line_res?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
+            visit_ifeval_dataset(&data_jsonl, odd_only, |key, trimmed| {
                 let doc: serde_json::Value = serde_json::from_str(trimmed)?;
-                let key = doc
-                    .get("key")
-                    .and_then(serde_json::Value::as_i64)
-                    .ok_or_else(|| anyhow::anyhow!("missing integer `key` in ifeval.jsonl"))?;
-                if odd_filter
-                    .as_ref()
-                    .is_some_and(|counts| !counts.contains_key(&key))
-                {
-                    continue;
-                }
                 let formatted = format_qwen3_chatml_ifeval_doc_for_checkpoint(
                     &doc,
                     checkpoint_dir,
@@ -285,7 +265,8 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
                 )?;
                 keys.push(key);
                 prepared.push(prepare_prompt(local_bpe.as_ref(), formatted));
-            }
+                Ok(())
+            })?;
             let gens = execute_row_a2_prompts_chunked(
                 &mut worker,
                 &prepared,

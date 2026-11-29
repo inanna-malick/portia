@@ -32,7 +32,7 @@ pub(super) fn run_ifeval_custody_suite(
     );
 
     let odd_only = suite == WsmSuiteKind::IfEvalOdd299;
-    let instruction_counts = load_ifeval_instruction_counts(&data_jsonl, odd_only)?;
+    let instruction_counts = visit_ifeval_dataset(&data_jsonl, odd_only, |_, _| Ok(()))?;
     let odd_selection = if odd_only {
         let csv_keys = instruction_counts
             .keys()
@@ -260,9 +260,10 @@ struct IfEvalInstructionHeader {
     instruction_id_list: Vec<String>,
 }
 
-pub(super) fn load_ifeval_instruction_counts(
+pub(super) fn visit_ifeval_dataset(
     data_jsonl: &Path,
     odd_only: bool,
+    mut visit_selected: impl FnMut(i64, &str) -> Result<()>,
 ) -> Result<BTreeMap<i64, usize>> {
     let file = fs::File::open(data_jsonl)
         .with_context(|| format!("failed opening {}", data_jsonl.display()))?;
@@ -291,6 +292,9 @@ pub(super) fn load_ifeval_instruction_counts(
             hdr.key,
             data_jsonl.display()
         );
+        if !odd_only || hdr.key.rem_euclid(2) == 1 {
+            visit_selected(hdr.key, trimmed)?;
+        }
     }
 
     if odd_only {
@@ -431,9 +435,13 @@ fn parse_and_hash_ifeval_reduced(
             .get("resp_sha256")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("missing `resp_sha256` in reduced IFEval row key={key}"))?;
-        let finish = row.get("finish").with_context(|| format!("missing `finish` in reduced IFEval row key={key}"))?;
-        let finish_kind = super::normalize_known_finish_kind(finish)
-            .with_context(|| format!("invalid `finish` in reduced IFEval row key={key}"))?;
+        let finish_kind = row
+            .get("finish")
+            .context(super::FINISH_GUIDANCE)
+            .and_then(super::normalize_known_finish_kind)
+            .with_context(|| {
+                format!("invalid `finish` in reduced IFEval row key={key} in {}", score_json.display())
+            })?;
         let raw_ntok = row
             .get("ntok")
             .and_then(serde_json::Value::as_u64)
@@ -502,6 +510,26 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn staging_rejects_duplicate_response_without_writing_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("import.jsonl");
+        let output = dir.path().join("staged.jsonl");
+        fs::write(&input, r#"{"key":11,"response":"first","response":"second","finish":"stop","ntok":1}"#).unwrap();
+        let err = stage_ifeval_mux_generations(&input, &output, None, 1).unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate audited field `response`"));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn all541_rejects_duplicate_header_before_preparing_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("ifeval.jsonl");
+        fs::write(&data, r#"{"key":1,"key":2,"instruction_id_list":["a"],"prompt":"x"}"#).unwrap();
+        let err = visit_ifeval_dataset(&data, false, |_, _| panic!("invalid prompt prepared")).unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate field `key`"));
+    }
+
+    #[test]
     fn odd_import_audits_unselected_rows_before_staging() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("import.jsonl");
@@ -554,7 +582,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let counts = load_ifeval_instruction_counts(&data, false).unwrap();
+        let counts = visit_ifeval_dataset(&data, false, |_, _| Ok(())).unwrap();
         let score = dir.path().join("score.json");
         let parse = |row| {
             fs::write(&score, serde_json::to_vec(&json!({"rows": [row]})).unwrap()).unwrap();
@@ -563,6 +591,13 @@ mod tests {
         let valid = json!({"key": 11, "strict": [true, false], "finish": "stop",
                            "ntok": 5, "resp_sha256": "a".repeat(64)});
         assert!(parse(valid.clone()).is_ok());
+        let mut bad_finish = valid.clone();
+        bad_finish["finish"] = json!("private-scorer-value");
+        let diagnostic = format!("{:#}", parse(bad_finish).unwrap_err());
+        for required in ["key=11", score.to_str().unwrap(), super::super::FINISH_GUIDANCE] {
+            assert!(diagnostic.contains(required), "{diagnostic}");
+        }
+        assert!(!diagnostic.contains("private-scorer-value"));
         for field in ["strict", "loose"] {
             for observed_len in [0, 1, 3] {
                 let mut row = valid.clone();

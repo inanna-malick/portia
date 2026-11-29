@@ -25,22 +25,18 @@ fn build_bbh_verdicts_from_rows(
     require_wsm_task_file_gold: bool,
     src_path: &Path,
 ) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
-    let bbh27_gold = match (is_bbh27, wsm_repo_dir) {
-        (true, Some(repo))
-            if require_wsm_task_file_gold || resolve_bbh27_data_dir(repo).is_some() =>
-        {
-            Some(load_wsm_bbh27_task_gold_and_inputs(repo)?)
-        }
-        _ => None,
-    };
-    let compose_gold = match (!is_bbh27, wsm_repo_dir) {
-        (true, Some(repo))
-            if require_wsm_task_file_gold || resolve_wsm_compose_jsonl(repo).is_some() =>
-        {
-            Some(load_wsm_compose_task_gold_and_inputs(repo)?)
-        }
-        _ => None,
-    };
+    let bbh27_gold = wsm_repo_dir
+        .filter(|repo| {
+            is_bbh27 && (require_wsm_task_file_gold || resolve_bbh27_data_dir(repo).is_some())
+        })
+        .map(load_wsm_bbh27_task_gold_and_inputs)
+        .transpose()?;
+    let compose_gold = wsm_repo_dir
+        .filter(|repo| {
+            !is_bbh27 && (require_wsm_task_file_gold || resolve_wsm_compose_jsonl(repo).is_some())
+        })
+        .map(load_wsm_compose_task_gold_and_inputs)
+        .transpose()?;
 
     let mut verdicts = Vec::with_capacity(rows.len());
     let mut per_task_counts: HashMap<String, usize> = HashMap::new();
@@ -220,7 +216,12 @@ fn build_bbh_verdicts_from_rows(
             .and_then(serde_json::Value::as_u64)
             .map_or_else(|| out_txt.split_whitespace().count(), |n| n as usize);
         let finish_kind = super::super::optional_scorer_finish_kind(row.get("finish"))
-            .with_context(|| format!("invalid `finish` for BBH item {item_id}"))?;
+            .with_context(|| {
+                format!(
+                    "invalid `finish` for BBH item {item_id} in {}",
+                    src_path.display()
+                )
+            })?;
 
         verdicts.push(HashedCustodyItemVerdict {
             item_id_sha256: sha256_hex_str(&item_id),

@@ -191,7 +191,7 @@ fn scan_leading_gsm_number(raw: &str) -> LeadingNumberOutcome {
     }
     match normalized.parse::<f64>() {
         Ok(v) if v.is_finite() => LeadingNumberOutcome::Matched(v),
-        _ => LeadingNumberOutcome::NoMatch,
+        Ok(_) | Err(_) => LeadingNumberOutcome::NoMatch,
     }
 }
 
@@ -259,7 +259,7 @@ fn extract_gsm_gold_number_str(gold_txt: &str) -> Option<f64> {
 fn gsm_numbers_agree(pred: Option<f64>, gold: Option<f64>) -> bool {
     match (pred, gold) {
         (Some(p), Some(g)) => (p - g).abs() <= 1e-6 * 1.0_f64.max(g.abs()),
-        _ => false,
+        (None, _) | (Some(_), None) => false,
     }
 }
 
@@ -484,14 +484,10 @@ fn build_gsm_verdicts_from_rows(
     require_wsm_task_file_gold: bool,
     src_path: &Path,
 ) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
-    let gsm_task_gold = match wsm_repo_dir {
-        Some(repo)
-            if require_wsm_task_file_gold || resolve_wsm_gsm_task_jsonl(repo, split).is_some() =>
-        {
-            Some(load_wsm_gsm_task_gold_and_inputs(repo, split)?.items)
-        }
-        _ => None,
-    };
+    let gsm_task_gold = wsm_repo_dir
+        .filter(|repo| require_wsm_task_file_gold || resolve_wsm_gsm_task_jsonl(repo, split).is_some())
+        .map(|repo| load_wsm_gsm_task_gold_and_inputs(repo, split).map(|loaded| loaded.items))
+        .transpose()?;
 
     let mut verdicts = Vec::with_capacity(rows.len());
     let mut saw_leading_think = false;
@@ -575,7 +571,7 @@ fn build_gsm_verdicts_from_rows(
             })
             .unwrap_or_else(|| out_txt.split_whitespace().count());
         let finish_kind = super::optional_scorer_finish_kind(row.get("finish"))
-            .with_context(|| format!("invalid `finish` for GSM item gsm:{split}:{idx}"))?;
+            .with_context(|| format!("invalid `finish` for GSM item gsm:{split}:{idx} in {}", src_path.display()))?;
 
         verdicts.push(HashedCustodyItemVerdict {
             item_id_sha256: sha256_hex_str(&format!("gsm:{split}:{idx}")),
@@ -603,10 +599,20 @@ mod tests {
 
     #[test]
     fn gsm_row_finish_contract() {
-        super::super::tests::assert_optional_finish_contract("gsm:test:17", |path| {
-            let (rows, _) = parse_and_hash_gsm_rows(None, path, "test")?;
-            Ok(rows[0].finish_kind.clone())
-        });
+        let repo = tempfile::tempdir().unwrap();
+        for (split, subdir) in [("test", "gsm8k"), ("hard", "gsmhard")] {
+            let data = repo.path().join("data").join(subdir);
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("test.jsonl"), "{\"input\":\"q1\",\"target\":42}\n{\"input\":\"q2\",\"target\":42}\n").unwrap();
+            super::super::tests::assert_optional_finish_contract(&format!("gsm:{split}:0"), "#### 42", |path| {
+                let (rows, _) = parse_and_hash_gsm_rows(Some(repo.path()), path, split)?;
+                Ok(rows[0].finish_kind.clone())
+            }, |path| {
+                let (rows, _) = score_and_hash_gsm_mux_rows(repo.path(), path, split)?;
+                assert!(rows[0].passed);
+                Ok(rows[0].finish_kind.clone())
+            });
+        }
     }
 
     #[test]

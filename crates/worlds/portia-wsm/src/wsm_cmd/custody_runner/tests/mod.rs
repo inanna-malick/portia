@@ -2,45 +2,89 @@ use super::*;
 
 pub(super) fn assert_optional_finish_contract(
     item_id: &str,
-    read_finish: impl Fn(&Path) -> Result<String>,
+    completion: &str,
+    scorer: impl Fn(&Path) -> Result<String>,
+    mux: impl Fn(&Path) -> Result<String>,
 ) {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rows.json");
-    let read = |finish| {
-        let mut row = json!({"task": "navigate", "idx": 17, "ok": true, "out": "(A)"});
-        if let Some(value) = finish {
-            row["finish"] = value;
+    let base = json!({"task": "navigate", "idx": 0, "ok": true, "out": completion});
+    let mut control = base.clone();
+    control["idx"] = json!(1);
+    let check = |wrap: &dyn Fn(&str) -> String, read_finish: &dyn Fn(&Path) -> Result<String>| {
+        let read = |finish| {
+            let mut row = base.clone();
+            if let Some(value) = finish {
+                row["finish"] = value;
+            }
+            fs::write(&path, wrap(&row.to_string())).unwrap();
+            read_finish(&path)
+        };
+        for (finish, expected) in [
+            (None, "unknown"),
+            (Some(json!("stop")), "stop"),
+            (Some(json!("eos")), "stop"),
+            (Some(json!("length")), "length"),
+            (Some(json!("max_tokens")), "length"),
+            (Some(json!(" EOS ")), "stop"),
+            (Some(json!("\tMaX_ToKeNs\n")), "length"),
+        ] {
+            assert_eq!(read(finish).unwrap(), expected);
         }
-        fs::write(&path, serde_json::to_vec(&json!({"rows": [row]})).unwrap()).unwrap();
-        read_finish(&path)
+        for invalid in [
+            json!(null),
+            json!("unknown"),
+            json!(123),
+            json!(true),
+            json!([]),
+            json!({}),
+            json!("private-scorer-value"),
+        ] {
+            let err = format!("{:#}", read(Some(invalid)).unwrap_err());
+            for required in [
+                "finish",
+                item_id,
+                path.to_str().unwrap(),
+                "stop/eos",
+                "length/max_tokens",
+                "only BBH/GSM may omit",
+                "explicit unknown is invalid",
+            ] {
+                assert!(err.contains(required), "{err}");
+            }
+            assert!(!err.contains("private-scorer-value"), "{err}");
+        }
+        let duplicate = r#"{"idx":0,"out":"answer","finish":null,"f\u0069nish":"stop"}"#;
+        fs::write(&path, wrap(duplicate)).unwrap();
+        let err = read_finish(&path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("duplicate audited field `finish`"),
+            "{err:#}"
+        );
     };
-    for (finish, expected) in [
-        (None, "unknown"),
-        (Some(json!("stop")), "stop"),
-        (Some(json!("eos")), "stop"),
-        (Some(json!("length")), "length"),
-        (Some(json!("max_tokens")), "length"),
-        (Some(json!(" EOS ")), "stop"),
-        (Some(json!("\tMaX_ToKeNs\n")), "length"),
+    let envelope = |row: &str| format!(r#"{{"model":"synthetic","rows":[{row}]}}"#);
+    check(&envelope, &scorer);
+    check(&envelope, &mux);
+    check(&|row| format!("[{row}]"), &mux);
+    check(&str::to_owned, &mux);
+    check(&|row| format!("{row}\n{control}\n"), &mux);
+}
+
+#[test]
+fn row_payload_cannot_disguise_itself_as_an_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mux.json");
+    for mixed in [
+        r#####"{"i":0,"out":"#### 99","finish":null,"finish":"stop","rows":[{"i":0,"out":"#### 42"}]}"#####,
+        r#"{"rows":[],"response":null}"#,
     ] {
-        assert_eq!(read(finish).unwrap(), expected);
+        fs::write(&path, mixed).unwrap();
+        for read in [load_scorer_rows, load_json_rows_flexible] {
+            let diagnostic = format!("{:#}", read(&path).unwrap_err());
+            assert!(diagnostic.contains("mixed custody row"), "{diagnostic}");
+        }
     }
-    for invalid in [
-        json!(null),
-        json!("unknown"),
-        json!(123),
-        json!(true),
-        json!([]),
-        json!({}),
-        json!("timeout"),
-    ] {
-        let err = read(Some(invalid)).unwrap_err().to_string();
-        assert!(err.contains("finish") && err.contains(item_id), "{err}");
-    }
-    fs::write(&path, r#"{"rows":[{"task":"navigate","idx":17,"ok":true,"out":"(A)","finish":null,"f\u0069nish":"stop"}]}"#).unwrap();
-    let err = read_finish(&path).unwrap_err();
-    assert!(format!("{err:#}").contains("duplicate audited field `finish`"), "{err:#}");
 }
 
 #[test]
@@ -56,11 +100,21 @@ fn raw_mux_rows_check_duplicate_fields_in_every_supported_format() {
     ] {
         fs::write(&path, text).unwrap();
         let err = load_json_rows_flexible(&path).unwrap_err();
-        assert!(format!("{err:#}").contains("duplicate audited field `finish`"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("duplicate audited field `finish`"),
+            "{err:#}"
+        );
     }
     let err = audited_rows::visit_generation_jsonl(&path, |_, _| Ok(())).unwrap_err();
-    assert!(format!("{err:#}").contains("duplicate audited field `finish`"), "{err:#}");
-    fs::write(&path, r#"{"rows":[{"finish":"stop","meta":{"finish":1,"finish":2}},{"finish":"length"}]}"#).unwrap();
+    assert!(
+        format!("{err:#}").contains("duplicate audited field `finish`"),
+        "{err:#}"
+    );
+    fs::write(
+        &path,
+        r#"{"rows":[{"finish":"stop","meta":{"finish":1,"finish":2}},{"finish":"length"}]}"#,
+    )
+    .unwrap();
     assert_eq!(load_json_rows_flexible(&path).unwrap().len(), 2);
 }
 
@@ -68,10 +122,14 @@ fn raw_mux_rows_check_duplicate_fields_in_every_supported_format() {
 fn envelope_diagnostics_identify_the_failing_array_row() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("scorer.json");
-    fs::write(&path, r#"{
+    fs::write(
+        &path,
+        r#"{
         "metadata": {},
         "rows": [{}, {}, {"finish":null,"finish":"stop"}]
-    }"#).unwrap();
+    }"#,
+    )
+    .unwrap();
     for read in [load_scorer_rows, load_json_rows_flexible] {
         let diagnostic = format!("{:#}", read(&path).unwrap_err());
         for detail in ["scorer.json", "rows[2]", "duplicate audited field `finish`"] {

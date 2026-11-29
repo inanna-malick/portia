@@ -86,12 +86,14 @@ pub struct HashedCustodyItemVerdict {
     pub emitted_tokens: usize,
 }
 
+const FINISH_GUIDANCE: &str = "expected `finish` of stop/eos or length/max_tokens; only BBH/GSM may omit it; explicit unknown is invalid";
+
 fn normalize_known_finish_kind(value: &serde_json::Value) -> Result<String> {
-    let raw = value.as_str().context("expected a string for `finish`")?;
+    let raw = value.as_str().context(FINISH_GUIDANCE)?;
     match raw.trim().to_ascii_lowercase().as_str() {
         "stop" | "eos" => Ok("stop".to_string()),
         "length" | "max_tokens" => Ok("length".to_string()),
-        _other => bail!("unrecognized `finish` string"),
+        _other => bail!(FINISH_GUIDANCE),
     }
 }
 
