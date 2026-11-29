@@ -333,6 +333,7 @@ fn sql_cursor_commit_grammar_and_parser_enforce_bounds_and_safety() {
 
     let must_accept = [
         "RETURN rows\nSummary: Matched 3 rows.",
+        "RETURN rows\nSummary: Returned 3 rows where val > 0 and drift < -2.0.",
         "RETURN empty\nSummary: Change committed and verified.",
         "RETURN empty\nSummary: Updated 5\" pipe; status is OK.",
         "RETURN rows\nSummary: The \"row_count\": field is unavailable.",
@@ -359,6 +360,11 @@ fn sql_cursor_commit_grammar_and_parser_enforce_bounds_and_safety() {
         "RETURN rows",
         "RETURN empty\nSummary: ",
         "RETURN rows\nSummary:    ",
+        "RETURN rows\nSummary: 1",
+        "RETURN rows\nSummary: RETURN",
+        "RETURN rows\nSummary: RETURN summary",
+        "RETURN rows\nSummary: [MODE: RESULT]",
+        "RETURN rows\nSummary: [\n  {\"id\": 1}\n]",
         "RETURN empty\nSummary: {raw_json:1}",
         "RETURN rows\nSummary: </result>",
         "RETURN empty\nSummary: <|im_end|>",

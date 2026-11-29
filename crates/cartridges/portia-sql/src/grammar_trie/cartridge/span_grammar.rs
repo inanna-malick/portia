@@ -18,8 +18,8 @@ const TERMINAL_TO_USER_PROSE_LARK: &str = concat!(
     "prose_t5: (NL_LINE prose_t6)?\n",
     "prose_t6: (NL_LINE prose_t7)?\n",
     "prose_t7: NL_LINE?\n",
-    "FIRST: /[^\\x00\\r\\n<>]+/ & /[^\\S\\r\\n]*[^\\s\\x00{<>][^\\x00\\r\\n<>]*/\n",
-    "NL_LINE: /\\n[^\\x00\\r\\n<>]+/ & /\\n[^\\S\\r\\n]*[^\\s\\x00<>][^\\x00\\r\\n<>]*/\n",
+    "FIRST: /[^\\x00\\r\\n]+/ & /[^\\S\\r\\n]*[^\\s\\x00{<][^\\x00\\r\\n]*/ & ~/(?:[^\\x00\\r\\n]*(?:<[a-zA-Z\\/|]|\\|>)[^\\x00\\r\\n]*)/ & ~/(?:[^\\S\\r\\n]*\\[(?:MODE:[^\\x00\\r\\n]*|[ \\t{\\[][^\\x00\\r\\n]*)?)/ & ~/(?i:[ \\t]*(?:SELECT|INSERT|UPDATE|DELETE|SHOW|DESCRIBE|WITH)[ \\t]+[^\\x00\\r\\n]*;[ \\t]*)/\n",
+    "NL_LINE: /\\n[^\\x00\\r\\n]+/ & /\\n[^\\S\\r\\n]*[^\\s\\x00{<][^\\x00\\r\\n]*/ & ~/(?:\\n[^\\x00\\r\\n]*(?:<[a-zA-Z\\/|]|\\|>)[^\\x00\\r\\n]*)/\n",
 );
 
 /// The only span a **sealed** mode may produce when its grammar is queried directly (i.e. with no

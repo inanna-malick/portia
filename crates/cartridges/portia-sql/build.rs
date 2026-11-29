@@ -11,6 +11,7 @@ table_name: "t"
 column_name: "c"
 IDENTIFIER: "name"
 QUOTED_IDENT: "\"name\""
+QUALIFIER_DOT: "t."
 CAST_TYPE: "INTEGER" | "BOOLEAN"
 expr: column_name
 ord_expr: column_name

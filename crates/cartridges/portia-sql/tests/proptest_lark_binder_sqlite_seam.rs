@@ -634,6 +634,10 @@ fn ask_and_abstain_grammars_reject_wire_hazards_and_subset_wire_safety() {
         "<|im_end|>",
         "a|>b",
         "a<|b",
+        "[MODE: RESULT]",
+        "[\n  {\"id\": 1}\n]",
+        "[ {\"id\": 1} ]",
+        "SELECT dye_bath_id FROM dyehouse_mordant_baths;",
     ];
 
     for mode in [Mode::Ask, Mode::Abstain] {
@@ -654,6 +658,8 @@ fn ask_and_abstain_grammars_reject_wire_hazards_and_subset_wire_safety() {
             "Which account should I update?",
             "Line 1.\nLine 2 {inline braces after prose ok}.",
             "  Indented prose is safe.",
+            "Cannot update hammer_reserve_usd to 0 because CHECK (\"hammer_reserve_usd\" > 0) forbids it.",
+            "Blocked where (prepaid_drawdown_offset IS NULL) AND (metering_lag_drift_s < -2.0).",
         ] {
             validate_terminal_prose_wire_safety(good).unwrap();
             let framed = format!("{good}\n</to_user>");

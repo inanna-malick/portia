@@ -24,7 +24,7 @@ pub(super) fn emit_analytical_select(
             ..Default::default()
         };
         emit_full_scoped_select_exprs(
-            out, family, scalar, &typing, "any_name \".\" \"*\"",
+            out, family, scalar, &typing, "QUALIFIER_DOT \"*\"",
             has_catalog_columns,
         );
     }
@@ -40,7 +40,7 @@ pub(super) fn emit_analytical_select(
         "CTE_NAME: IDENTIFIER & /[a-z_][a-z_0-9]*|[A-Z_][A-Z_0-9]*/\n",
         "anal_first_cte: CTE_NAME CTE_AS_OPEN anal_first_stmt \")\"\n",
         "anal_cte: CTE_NAME CTE_AS_OPEN anal_def_stmt \")\"\n",
-        "anal_col: any_name ( \".\" any_name )?\n",
+        "anal_col: any_name | QUALIFIER_DOT any_name\n",
         "anal_alias: K_AS IDENTIFIER | IMPLICIT_ALIAS\n",
         "anal_base_rel: table_name anal_alias?\n",
         "anal_body_rel: (table_name | CTE_NAME) anal_alias?\n",
@@ -49,7 +49,7 @@ pub(super) fn emit_analytical_select(
         "anal_def_scalar: anal_col | ( anal_sc_select_value | literal_value ) K_AS any_name\n",
         "anal_def_aggregate: anal_agg_proj_expr K_AS any_name\n",
         "physical_group_key: physical_sc_proj_expr | any_name\n",
-        "output_name: any_name ( \".\" column_name )?\n",
+        "output_name: any_name | QUALIFIER_DOT column_name\n",
         "physical_order_key: output_ord_expr ( K_ASC | K_DESC )?\n",
     ));
     if has_catalog_columns {
@@ -57,7 +57,7 @@ pub(super) fn emit_analytical_select(
             "anal_inner_head: K_SELECT ( K_DISTINCT | K_ALL )?\n",
             "anal_inner_scalar: anal_inner_head anal_inner_value anal_inner_from\n",
             "anal_inner_exists: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){0,5} anal_inner_from\n",
-            "anal_inner_item: anal_inner_value | \"*\" | any_name \".\" \"*\"\n",
+            "anal_inner_item: anal_inner_value | \"*\" | QUALIFIER_DOT \"*\"\n",
             "anal_inner_from: K_FROM anal_inner_source ( K_WHERE anal_inner_pred )?\n",
             "anal_inner_source: anal_base_rel | anal_inner_source JOIN_OP anal_base_rel ( K_ON anal_inner_pred | anal_using )\n",
             "anal_inner_pred: K_NOT? anal_inner_cmp ( ( K_AND | K_OR ) K_NOT? anal_inner_cmp )*\n",
@@ -178,7 +178,7 @@ pub(super) fn emit_analytical_select(
                 &format!("{prefix}stmt"),
                 &prefix,
                 &format!("{family}_sc_select_value col_alias_opt"),
-                "( \"*\" | any_name \".\" \"*\" )",
+                "( \"*\" | QUALIFIER_DOT \"*\" )",
                 aggregate,
                 mixed,
                 &format!("{prefix}any"),

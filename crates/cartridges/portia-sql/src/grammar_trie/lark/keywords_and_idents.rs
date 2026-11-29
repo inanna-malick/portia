@@ -343,8 +343,17 @@ pub(super) const fn cast_type_rule_for_dialect(dialect: SqlDialectKind) -> &'sta
 pub(super) fn compile_non_reserved_identifier_terminal(_dialect: SqlDialectKind) -> String {
     let kw_union = PORTABLE_SQL_RESERVED_KEYWORDS.join("|");
     const IDENT_UPPER_KW_GLUE: &str = "CROSSJOIN|DELETE|DENSE_RANK|EXCEPT|GROUPBY|HAVING|INNERJOIN|INSERT|INTERSECT|JOIN|LEFTJOIN|LIMIT|NATURALJOIN|OFFSET|ORDERBY|RIGHTJOIN|ROW_NUMBER|SELECT|SET|UNION|UPDATE|VALUES|WHERE";
+    let kw_excl = format!(
+        "(?i-u:(?:{kw_union}|tables|columns|updat|inser|delet|selec|orderby|groupby|leftjoin|rightjoin|innerjoin|crossjoin|naturaljoin))"
+    );
     format!(
-        "IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]*/ & ~/(?i:(?:{kw_union}|tables|columns|updat|inser|delet|selec|orderby|groupby|leftjoin|rightjoin|innerjoin|crossjoin|naturaljoin))/ & ~/(?:{IDENT_UPPER_KW_GLUE})[a-zA-Z0-9_]*/\nQUOTED_IDENT: /\"(?:[^\"\\r\\n]|\"\")+\"/"
+        concat!(
+            "IDENTIFIER\t\t: /(?-u:[a-zA-Z_][a-zA-Z0-9_]*)/ & ~/{kw_excl}/ & ~/(?-u:(?:{glue})[a-zA-Z0-9_]*)/\n",
+            "QUOTED_IDENT: /\"(?:[^\"\\r\\n]|\"\")+\"/\n",
+            "QUALIFIER_DOT: (/(?-u:[a-zA-Z_][a-zA-Z0-9_]*\\.)/ & ~/{kw_excl}\\./ & ~/(?-u:(?:{glue})[a-zA-Z0-9_]*\\.)/) | /\"(?:[^\"\\r\\n]|\"\")+\"\\./",
+        ),
+        kw_excl = kw_excl,
+        glue = IDENT_UPPER_KW_GLUE,
     )
 }
 

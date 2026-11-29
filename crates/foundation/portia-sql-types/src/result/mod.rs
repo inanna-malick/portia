@@ -266,10 +266,10 @@ impl ResultPayload {
             concat!(
                 "start: commit_head SUMMARY\n",
                 "commit_head: {commit_head}\n",
-                "SUMMARY: (FIRST NL_LINE{{0,7}} \"\\n</result>\") & ~(ANY_BYTES /{fragment}/ ANY_BYTES)\n",
+                "SUMMARY: (FIRST NL_LINE{{0,3}} \"\\n</result>\") & ~(ANY_BYTES /{fragment}/ ANY_BYTES)\n",
                 "ANY_BYTES: ~(\"a\" & \"b\")\n",
-                "FIRST: /[^\\x00\\r\\n<>]{{1,400}}/ & /[^\\S\\r\\n]*[^\\s\\x00{{<>][^\\x00\\r\\n<>]*/\n",
-                "NL_LINE: /\\n[^\\x00\\r\\n<>]{{1,400}}/ & /\\n[^\\S\\r\\n]*[^\\s\\x00<>][^\\x00\\r\\n<>]*/\n",
+                "FIRST: /[^\\x00\\r\\n]+/ & /[^\\S\\r\\n]*[^\\s\\x00{{\\[<][^\\x00\\r\\n]*/ & ~/[^\\S\\r\\n]*[0-9.,:;+\\-*\\/=<>()% \\t]+/ & ~/(?:[^\\x00\\r\\n]*(?:<[a-zA-Z\\/|]|\\|>)[^\\x00\\r\\n]*)/ & ~/(?i:[ \\t]*return(?:[ \\t][^\\x00\\r\\n]*)?)/\n",
+                "NL_LINE: /\\n[^\\x00\\r\\n]+/ & /\\n[^\\S\\r\\n]*[^\\s\\x00{{\\[<][^\\x00\\r\\n]*/ & ~/(?:\\n[^\\x00\\r\\n]*(?:<[a-zA-Z\\/|]|\\|>)[^\\x00\\r\\n]*)/\n",
             ),
             commit_head = commit_head,
             fragment = prose::FRAGMENT,
