@@ -364,6 +364,31 @@ def _build_postthink_9b_capture_bundle(
 
 
 class PostThinkScheduleAndCompilerTests(unittest.TestCase):
+    def test_gate_reports_required_opener_identities_not_weight_group_positions(self):
+        write, result, abstain = 'ModePayload:Write', 'ModePayload:Result', 'ModePayload:Abstain'
+        first, second, absent = ('payload_write_opener_' + verb for verb in ('insert', 'update', 'delete'))
+        closer, ledge = 'payload_write_close_0_198', 'payload_abstain_refusal_step0'
+        def entry(offset, oid, direction):
+            return dict(slot_lo=offset, slot_hi=offset + 1, obligation_id=oid,
+                        w_gate=[[0., 0.]], w_up=[[0., 0.]], w_down=[[direction], [1.]])
+        def obligation(oid):
+            return dict(bank_name=write, obligation_id=oid, layer=0, positive_prompt_indices=[0], negative_prompt_indices=[1])
+        plan = dict(shared_induction_ledges=[dict(bank_name=abstain, name=ledge)],
+                    required_payload_opener_ids=[first, second, absent])
+        meta = dict(obligations=list(map(obligation, (first, second, closer))), capture_row_banks=[write] * 2 + [result] * 3)
+        for other in (second, 'unrelated'):
+            manifest = dict(banks={write: {'0': [entry(0, other, -1.), entry(1, closer, 1.)]},
+                                   result: {'0': [entry(0, 'fork', 1.)]}})
+            silence = rails.v5_silence(manifest, meta, {'activations.0': torch.zeros(5, 2)}, [0] * 5, {0},
+                dict(promote_token_id=1, suppress_token_ids=[2], fork_token_offset=1), ({1: [2], 2: [3]}, [4]), plan=plan)
+            missing = {row['id'] for row in silence['rows'] if row['status'] != 'compiled'}
+            self.assertTrue({first, absent, ledge, abstain + '[pos=0_MISSING]'} <= missing)
+            self.assertEqual(second in missing, other != second)
+            guard = dict(dtype='bfloat16', total_columns_checked=3, banks=manifest['banks'],
+                         unhooked_forward_verified=True, recursive_hook_count_after=0)
+            failures = rails.assess_rails(manifest, guard, {'aux': dict(bg_max_act=0.)}, silence, {})['failures']
+            self.assertTrue(all(any(oid in failure and 'recapture' in failure for failure in failures) for oid in missing))
+
     def test_cold_turn_is_one_base_chunk_until_first_observation(self):
         tokenizer = fixture_tokenizer(postthink_tokens=True)
         style = wire.POST_THINK_WIRE_STYLE

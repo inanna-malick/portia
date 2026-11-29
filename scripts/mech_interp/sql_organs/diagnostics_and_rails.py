@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 from mech_interp import CartridgeBankMounter
 from mech_interp.fisher_compiler import _unwrap_sql_circuit_plan, verify_deployed_bf16_bank_guard
+from mech_interp.fisher_compiler.router import project_auxiliary_rows
 from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
 from portia_schemas._json import read_json_object
 from portia_schemas.capture_and_plan import resolved_sidecar_sha256
@@ -107,7 +108,7 @@ def freeze_plan(source, capture, meta, path):
     return selected
 
 
-def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
+def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, plan=None):
     bank = 'ModePayload:Result'
     others = dict(manifest['banks'])
     result_layers = others.pop(bank, {})
@@ -116,11 +117,20 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
                                          for ob in meta['obligations']])
     diag = compute_payload_and_plan_cursor_silence(dict(manifest, banks=others), guard_meta, tensors, world_ids, guard)
     rows = [row for row in diag['rows'] if row['bank'] != bank]
-    reported = {(row['bank'], row['id']) for row in rows}
-    for obligation in guard_meta['obligations']:
-        name, oid = obligation['bank_name'], obligation['obligation_id']
-        if name.startswith('ModePayload:') and oid.startswith('payload_write_opener_') and (name, oid) not in reported:
-            rows.append(dict(bank=name, id=oid, status='uncompiled_gap'))
+    plan = plan or {}
+    required = {(ob['bank_name'], ob['obligation_id']) for ob in guard_meta['obligations']
+                if ob['bank_name'].startswith('ModePayload:') and '_opener_' in ob['obligation_id']}
+    required.update((ledge['bank_name'], ledge['name']) for ledge in plan.get('shared_induction_ledges', ())
+                    if ledge['bank_name'].startswith('ModePayload:'))
+    reported = {(row['bank'], row['id']) for row in rows if row['status'] == 'compiled'}
+    known_ids = {oid for _, oid in required}
+    documented_banks = {ob['obligation_id']: ob['bank_name'] for ob in guard_meta['obligations']
+                        if ob['bank_name'].startswith('ModePayload:')}
+    for oid in plan.get('required_payload_opener_ids', ()):
+        if oid not in known_ids:
+            required.add((documented_banks.get(oid, 'ModePayload:*'), oid))
+    for name, oid in sorted(required - reported):
+        rows.append(dict(bank=name, id=oid, status='uncompiled_gap'))
     obligation_support = {(ob['bank_name'], ob['obligation_id']): len(ob.get('negative_prompt_indices', []))
                           for ob in guard_meta['obligations']}
     run_interiors = {}
@@ -241,11 +251,20 @@ def _sync_manifest_guard_header(
                     e["slot_hi"] = cur + w
                     cur += w
                 lmap[lyr] = ents_sorted
+    guard_inputs = dict(guard_inputs)
+    aux, target, gamma, epsilon = guard_inputs.pop('auxiliary_projection')
+    surviving = manifest['banks'].get('OrientTrunk', {}).get(aux, [])
+    if surviving:
+        estimate = project_auxiliary_rows(surviving, tensors[f'activations.{aux}'], tensors[f'residuals.{target}'],
+                                          gamma, epsilon, weight_dtype=torch.bfloat16)
+        guard_inputs['effective_activations_by_bank'] = {'OrientTrunk': {target: estimate}}
     gr = verify_deployed_bf16_bank_guard(manifest["banks"], tensors, model=model, probe_token_ids=probe_ids, **guard_inputs)
+    gr['negative_guard_scope'] = 'captured_sidecar_bf16_aux_estimate'
     manifest["header"]["bf16_guard_receipt"] = {
         "dtype": gr["dtype"],
         "total_columns_checked": gr["total_columns_checked"],
         "total_negative_rows_checked": gr["total_negative_rows_checked"],
+        'negative_guard_scope': gr['negative_guard_scope'],
         "unhooked_forward_verified": gr["unhooked_forward_verified"],
         "recursive_hook_count_after": gr["recursive_hook_count_after"],
     }
@@ -272,7 +291,7 @@ def assess_rails(manifest, guard, coaxial, silence, machines):
     failures = []
     for row in silence.get('rows', []):
         if row['bank'].startswith('ModePayload:') and row['status'] != 'compiled':
-            failures.append(f"Missing payload obligation: {row['id']} ({row['status']})")
+            failures.append(f"Missing payload obligation: {row['id']} ({row['status']}); recapture opener support and recompile")
     if not aux or any(not math.isfinite(x) or x >= .02 for x in aux):
         failures.append('auxiliary fit background activation missing, nonfinite or >= 0.02')
     if not math.isfinite(interior) or interior >= .02:

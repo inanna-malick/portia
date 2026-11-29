@@ -28,7 +28,6 @@ if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
 from mech_interp import CartridgeBankMounter
-from mech_interp.branch_tree_xray.span_forward import _segment_wire_text_into_spans
 from mech_interp.fisher_compiler import (
     _extract_top_vocab_basis,
     compile_fisher_cartridge_from_captures,
@@ -57,6 +56,8 @@ from mech_interp.sql_organs.diagnostics_and_rails import (
     v5_silence,
 )
 from mech_interp.sql_organs.machine1_deltanet_eyelid import (
+    _cached_replay,
+    _token_schedule,
     compile_machine1_cgs2_and_cardinality_organ,
     recapture_machine1_grazing,
 )
@@ -74,6 +75,7 @@ from mech_interp.sql_organs.wire_templates import (
     router_turn_open_prefill,
 )
 from mech_interp.workbench.ribbon import compute_ribbon_crossfire_and_tail_margins
+from worker_common.banks import validate_mlp_bundle_tensors
 
 from .ablation import evaluate_and_prune_organ_slices
 from .propagator import fit_laminar_transport_basis
@@ -244,6 +246,8 @@ def harvest_and_compile_full_select_relational_bridge(
 
     X_ddl_off = torch.stack(ddl_off_rows, dim=0)
     X_qry_off = torch.stack(qry_off_rows, dim=0)
+    guard_rows[f'negative_rows.Prefill:ToolObs.{up_l}'] = X_ddl_off
+    guard_rows[f'negative_rows.ModePayload:Read.{up_l}'] = X_qry_off
     if f"activations.{up_l}" in tensors:
         x_cap = tensors[f"activations.{up_l}"].float()
         X_bg = x_cap[:: max(1, int(x_cap.shape[0]) // 512)][:512]
@@ -389,12 +393,17 @@ def fuse_v6_manifest_two_tier(
             max_bisim = max(max_bisim, float(sub_rec.max_bisimulation_error_l2_bf16))
 
     static_manifest["widened_slots"] = max_slots
+    validate_mlp_bundle_tensors(static_manifest, base_m=manifest['base_intermediate_size'], d_model=first_act.shape[1],
+                                num_layers=len(_get_layers(model)) if model is not None else max(map(int, static_manifest['permanent_static'])) + 1)
     guard = verify_deployed_bf16_bank_guard({}, guard_tensors, permanent_static=static_manifest['permanent_static'],
                                             model=model, probe_token_ids=probe_token_ids)
     if guard['total_columns_checked'] != total_cols:
         raise ValueError('Fused bf16 guard did not verify every static column')
-    static_manifest.setdefault('header', {})['bf16_guard_receipt'] = {key: val for key, val in guard.items() if key != 'banks'}
+    receipt = {key: val for key, val in guard.items() if key != 'banks'}
+    if static_manifest.get('header') is not None:
+        static_manifest['header']['bf16_guard_receipt'] = receipt
     return {
+        'bf16_guard_receipt': receipt,
         "total_static_slots": max_slots,
         "total_static_columns": total_cols,
         "max_cross_bank_leak_l2_f32": round(max_leak, 6),
@@ -419,7 +428,6 @@ def _capture_supplemental_bank_rows(
         wire_style=wire_style, model_id=manifest.get("model_id"), meta=manifest.get("header")
     )
     layers = _get_layers(model)
-    dev = next(model.parameters()).device
     rows_by_layer: dict[int, list[torch.Tensor]] = {li: [] for li in supp_layers}
     bank_labels: list[str] = []
     boxes: dict[int, list[torch.Tensor]] = {li: [] for li in supp_layers}
@@ -431,43 +439,32 @@ def _capture_supplemental_bank_rows(
     ]
     try:
         with CartridgeBankMounter(model, manifest) as mounter:
-            for schema in CAL_JOIN_SYNTH_SCHEMAS[:3]:
-                chat_j, _ = machine2_wire(schema, join=True, wire_style=eff_style)
-                ids, selected = [], {}
-                parts = _segment_wire_text_into_spans(chat_j)
-                last_obs = max(index for index, part in enumerate(parts) if part.span_role == 'tool_obs')
-                for index, part in enumerate(parts):
-                    text = part.text
-                    if eff_style == PRE_THINK_WIRE_STYLE and part.span_role in ('orient', 'payload'):
-                        anchor = '\n[MODE:' if part.span_role == 'orient' else '\n<sql>\n'
-                        boundary = text.index(anchor)
-                        ids.extend(tokenizer.encode(text[:boundary], add_special_tokens=False))
-                        text = text[boundary:]
-                    start = len(ids)
-                    ids.extend(tokenizer.encode(text, add_special_tokens=False))
-                    read_span = part.span_role in ('think', 'orient', 'payload') or (
-                        part.span_role == 'plan' and part.requested_bank in manifest['banks'])
-                    if part.span_role == 'tool_obs' or (index > last_obs and read_span):
-                        selected.setdefault(part.requested_bank, []).extend(range(start, len(ids)))
-                for b_name, idx_l in selected.items():
-                    mounter.mount(b_name)
-                    for b in boxes.values():
-                        b.clear()
-                    model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)
+            def capture(chat, fixture, *, cursor_only):
+                ids, spans = _token_schedule(tokenizer, chat, fixture=fixture, allow_completed_turn=not cursor_only)
+                for box in boxes.values():
+                    box.clear()
+                _cached_replay(model, mounter, manifest, ids, spans, fixture=fixture)
+                if any(len(box) != 1 or box[0].shape[1] != len(ids) for box in boxes.values()):
+                    raise ValueError(f'{fixture}: supplemental activation/token count mismatch')
+                last_obs = max((span.stop for span in spans if span.role == 'tool_obs'), default=0)
+                for span in spans:
+                    if cursor_only:
+                        if span.role != 'cursor':
+                            continue
+                    elif span.role != 'tool_obs' and not (span.start >= last_obs and (
+                        span.role in ('think', 'orient', 'payload') or span.role == 'plan' and span.bank in manifest['banks']
+                    )):
+                        continue
                     for li in supp_layers:
-                        rows_by_layer[li].append(boxes[li][0][0][idx_l])
-                    bank_labels.extend([b_name] * len(idx_l))
+                        rows_by_layer[li].append(boxes[li][0][0, span.sample_start:span.sample_stop])
+                    bank_labels.extend([span.bank] * (span.sample_stop - span.sample_start))
+            for schema in CAL_JOIN_SYNTH_SCHEMAS[:3]:
+                chat, _ = machine2_wire(schema, join=True, wire_style=eff_style)
+                capture(chat, str(schema[0]), cursor_only=False)
             for idx_m, (wire, labels, _) in enumerate(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=eff_style)):
                 if idx_m >= 4:
                     break
-                ids_m = tokenizer.encode(wire + router_turn_open_prefill(eff_style, cold=not labels), add_special_tokens=False)
-                mounter.mount("OrientTrunk")
-                for b in boxes.values():
-                    b.clear()
-                model(input_ids=torch.tensor([ids_m], dtype=torch.long, device=dev), use_cache=False)
-                for li in supp_layers:
-                    rows_by_layer[li].append(boxes[li][0][0][-2:])
-                bank_labels.extend(["OrientTrunk"] * 2)
+                capture(wire + router_turn_open_prefill(eff_style, cold=not labels), f'cursor {idx_m}', cursor_only=True)
     finally:
         for h in handles:
             h.remove()
@@ -604,7 +601,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     out_gate = args.out_root / f"gate1_v6_{args.tag}"
     out_gate.mkdir(parents=True, exist_ok=True)
     cf = compute_ribbon_crossfire_and_tail_margins(pruned_manifest, meta, tensors, traj_ids, guard, model=model)
-    sil = v5_silence(pruned_manifest, meta, tensors, traj_ids, guard, fork, fork_rows)
+    sil = v5_silence(pruned_manifest, meta, tensors, traj_ids, guard, fork, fork_rows, plan=plan)
     shd = v5_shadow(model, tokenizer, pruned_manifest, fork, abstain, **style_kw)
     render_v5_card(sil, shd, out_gate / "fig6_payload_cursor_shadowing_and_interior_silence.png")
     rails = assess_rails(pruned_manifest, deployed_guard, full["coaxial_l15_metrics"], sil, machines)

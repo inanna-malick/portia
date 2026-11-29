@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from .types import StaticFusionReceipt
+from worker_common.banks import validate_mlp_bundle_tensors
 
 _MAX_WIRE_LAYER_INDEX: int = 1024
 _ACTIVE_WRITE_L2_FLOOR: float = 1e-3
@@ -400,7 +401,14 @@ def fuse_banks_into_static_manifest(
     widened_slots = max(2, max_slots_used + (max_slots_used % 2)) if max_slots_used > 0 else 0
     static_manifest = copy.deepcopy(manifest)
     static_manifest.update(widened_slots=widened_slots, banks={}, permanent_static=static_base_layers)
-    static_manifest.get('header', {}).pop('bf16_guard_receipt', None)
+    header = static_manifest.get('header')
+    if header is not None:
+        if not isinstance(header, dict) or not isinstance(header.get('model_family'), str) or not all(
+            header.get(key) is None or isinstance(header[key], str) for key in ('checkpoint_revision', 'capture_sha256')
+        ):
+            raise ValueError('Invalid cartridge header: expected model_family and optional string provenance')
+        header.pop('bf16_guard_receipt', None)
+    validate_mlp_bundle_tensors(static_manifest, base_m=base_m, d_model=d_model, num_layers=max(map(int, all_layers)) + 1)
     return StaticFusionReceipt(
         total_static_slots=widened_slots, total_static_columns=total_static_columns,
         banks_fused=tuple(sorted(banks_fused_set)), layers_fused=tuple(layers_fused_list),

@@ -311,7 +311,7 @@ def _compile_rungs(args, rungs):
                                             machines['machine1']['upstream_layer'], obs, recv, eye, machines['machine1']['mem_heads'], **style_kw))
         diag_manifest = manifest if stage else core_cv['manifest']
         cf = compute_ribbon_crossfire_and_tail_margins(diag_manifest, meta, tensors, traj_ids, guard, model=model)
-        sil = v5_silence(manifest, meta, tensors, traj_ids, guard, fork, fork_rows)
+        sil = v5_silence(manifest, meta, tensors, traj_ids, guard, fork, fork_rows, plan=plan)
         shd = v5_shadow(model, tokenizer, manifest, fork, abstain, **style_kw)
         render_v5_card(sil, shd, out / 'fig6_payload_cursor_shadowing_and_interior_silence.png')
         legacy_control = stage == 0 and args.include_legacy_json_controls

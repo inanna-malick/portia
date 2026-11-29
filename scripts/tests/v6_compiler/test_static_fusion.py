@@ -128,6 +128,18 @@ def _build_contaminated_layer_fixture(
 
 
 class StaticFusionTests(unittest.TestCase):
+    def test_packed_capacity_uses_worker_limit_not_dynamic_bank_maximum(self):
+        for width in (64, 65, 66):
+            entry = dict(slot_lo=8, slot_hi=8 + width, w_gate=[[0.]] * width, w_up=[[0.]] * width, w_down=[[0.] * width])
+            labels = ['OrientTrunk', 'ModePayload:Read']
+            manifest = dict(base_intermediate_size=8, widened_slots=width, banks={name: {'0': [entry]} for name in labels})
+            args = manifest, {'activations.0': torch.ones(2, 1)}, labels
+            if width == 64:
+                self.assertEqual(fuse_banks_into_static_manifest(*args).total_static_slots, 128)
+            else:
+                with self.assertRaisesRegex(ValueError, 'widened_slots'):
+                    fuse_banks_into_static_manifest(*args)
+
     def test_four_bank_cross_contaminated_refit_passes_bf16_bisimulation(self) -> None:
         d, n_rows, base_m = 48, 64, 128
         x18, row_banks, ents18, pos_by_bank = _build_contaminated_layer_fixture(1801, d=d, base_m=base_m)

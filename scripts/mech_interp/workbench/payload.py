@@ -88,7 +88,8 @@ def compute_payload_and_plan_cursor_silence(
         group_dirs: List[torch.Tensor] = []
         for e in ents:
             w_dir = _pkg.F.normalize(_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32).sum(dim=1), dim=0)
-            if not grouped or float(_pkg.torch.dot(w_dir, group_dirs[-1]).item()) < 0.9999:
+            if (not grouped or e.get('obligation_id') != grouped[-1][0].get('obligation_id')
+                    or float(_pkg.torch.dot(w_dir, group_dirs[-1]).item()) < 0.9999):
                 grouped.append([e])
                 group_dirs.append(w_dir)
             else:
@@ -112,17 +113,14 @@ def compute_payload_and_plan_cursor_silence(
         )
         if not raw_ents:
             continue
-        ent_groups = _group_wdown_runs(raw_ents)
-        # Match contiguous `w_down` sub-cone groups from tail when step-0 ledges precede obligation closers
-        offset = max(0, len(ent_groups) - len(b_obs))
-        for ob_i, ob in enumerate(b_obs):
-            if offset + ob_i >= len(ent_groups):
-                break
-            grp_ents = ent_groups[offset + ob_i]
+        for ob in b_obs:
+            oid_str = str(ob['obligation_id'])
+            grp_ents = [entry for entry in raw_ents if entry.get('obligation_id') == oid_str]
+            if not grp_ents:
+                continue
             for ent in grp_ents:
                 key_s = (int(ent["slot_lo"]), int(ent["slot_hi"]))
                 claimed_slots_by_bank.setdefault(bname, set()).add(key_s)
-            oid_str = str(ob["obligation_id"])
             p_rows = [r for r in ob.get("positive_prompt_indices", []) if not target_trajs or traj_ids[r] in target_trajs] or list(ob.get("positive_prompt_indices", []))
             n_rows_ob = [r for r in ob.get("negative_prompt_indices", []) if not target_trajs or traj_ids[r] in target_trajs] or list(ob.get("negative_prompt_indices", []))
             if oid_str.startswith("payload_write_opener_") or oid_str == "plan_probe_post_catalog":
@@ -191,7 +189,7 @@ def compute_payload_and_plan_cursor_silence(
                     "interior_write_l2_max": wm,
                 })
             else:
-                if bname == "ModePayload:Abstain":
+                if bname == "ModePayload:Abstain" and grp_ents[0].get('cursor_offset') == 0:
                     has_abstain_step0 = True
                 p_s0 = [
                     lo_r for rb, lo_r, hi_r in runs
@@ -204,7 +202,7 @@ def compute_payload_and_plan_cursor_silence(
                 ]
                 pg, ng, am, wm = _eval_pair(p_s0, n_s0, grp_ents)
                 audit_rows.append({
-                    "id": f"{bname}[pos=0#{u_idx}]",
+                    "id": grp_ents[0].get('obligation_id', f"{bname}[pos=0#{u_idx}]"),
                     "bank": bname,
                     "status": "compiled",
                     "pos_gate_min": pg,

@@ -39,17 +39,31 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
 
         cuda = SimpleNamespace(chunk_gated_delta_rule=Mock(), fused_recurrent_gated_delta_rule=Mock())
         original_conv = hf.causal_conv1d_update
-        chunk, recurrent = Mock(), Mock()
+        from inspect import unwrap
+        chunk, recurrent = map(unwrap, (hf.torch_chunk_gated_delta_rule, hf.torch_recurrent_gated_delta_rule))
+        package = SimpleNamespace(ops=SimpleNamespace(gated_delta_rule=cuda))
+        with patch.dict(sys.modules, {'fla': package, 'fla.ops.gated_delta_rule': cuda}):
+            def dispatched(name, reference):
+                return hf.use_kernel_func_from_hub_with_fallback(name, 'fla')(reference)
+            wrapped_chunk = dispatched('chunk_gated_delta_rule', chunk)
+            wrapped_recurrent = dispatched('fused_recurrent_gated_delta_rule', recurrent)
+            self.assertIs(wrapped_chunk(torch.zeros(1)), cuda.chunk_gated_delta_rule.return_value)
+            self.assertIs(wrapped_recurrent(torch.zeros(1)), cuda.fused_recurrent_gated_delta_rule.return_value)
+            cuda.chunk_gated_delta_rule.reset_mock()
+            cuda.fused_recurrent_gated_delta_rule.reset_mock()
         with patch.dict(sys.modules, {'fla.ops.gated_delta_rule': cuda}), patch.multiple(
-            hf, create=True, _portia_fast_kernels_bound=False, torch_chunk_gated_delta_rule=chunk,
-            torch_recurrent_gated_delta_rule=recurrent, causal_conv1d_update=original_conv,
+            hf, create=True, _portia_fast_kernels_bound=False, torch_chunk_gated_delta_rule=wrapped_chunk,
+            torch_recurrent_gated_delta_rule=wrapped_recurrent, causal_conv1d_update=original_conv,
         ):
             _install_fast_qwen35_kernels_if_available()
             for bound, fallback, fast in [(hf.torch_chunk_gated_delta_rule, chunk, cuda.chunk_gated_delta_rule),
                                           (hf.torch_recurrent_gated_delta_rule, recurrent, cuda.fused_recurrent_gated_delta_rule)]:
-                query = torch.zeros(1)
-                self.assertIs(bound(query, initial_state=None), fallback.return_value)
-                fallback.assert_called_once_with(query, initial_state=None)
+                query = torch.ones(1, 2, 1, 2)
+                params = dict(g=torch.zeros(1, 2, 1), beta=torch.ones(1, 2, 1), output_final_state=True)
+                expected = fallback(query, query, query, **params)
+                actual = bound(query, query, query, **params)
+                for tensor, reference in zip(actual, expected, strict=True):
+                    torch.testing.assert_close(tensor, reference)
                 fast.assert_not_called()
                 self.assertIs(bound(SimpleNamespace(is_cuda=True)), fast.return_value)
             for dtype in (torch.bfloat16, torch.float16):

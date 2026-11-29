@@ -196,18 +196,22 @@ def verify_deployed_bf16_bank_guard(
                 "pos0_checked": bool(valid_p0),
                 "negative_rows_checked": 0,
             }
+            negative_batches = {}
             if neg_indices_by_bank and bank_name in neg_indices_by_bank and (indexed_layers is None or l_str in indexed_layers):
                 neg_idx = [int(i) for i in neg_indices_by_bank[bank_name] if 0 <= int(i) < int(X_layer.shape[0])]
                 if neg_idx:
-                    neg_stats = _pkg.evaluate_slot_entries_on_rows(X_layer[neg_idx], entries)
-                    check_stats(neg_stats, context)
-                    cell["neg_rows"] = neg_stats
-                    cell["negative_rows_checked"] = int(neg_stats["count"])
-                    if ceiling is not None and neg_stats["bf16_write_l2_max"] > ceiling:
-                        raise ValueError(
-                            f"Deployed bf16 guard leak on bank={bank_name!r} layer={l_str}: "
-                            f"bf16_write_l2_max={neg_stats['bf16_write_l2_max']:.6f} > {ceiling:.6f}"
-                        )
+                    negative_batches['neg_rows'] = X_layer[neg_idx]
+            synthetic_negatives = tensors.get(f'negative_rows.{bank_name}.{l_str}')
+            if synthetic_negatives is not None:
+                negative_batches['synthetic_neg_rows'] = synthetic_negatives
+            for source, negatives in negative_batches.items():
+                neg_stats = _pkg.evaluate_slot_entries_on_rows(negatives, entries)
+                check_stats(neg_stats, context)
+                cell[source] = neg_stats
+                cell['negative_rows_checked'] += int(neg_stats['count'])
+                if ceiling is not None and neg_stats['bf16_write_l2_max'] > ceiling:
+                    raise ValueError(f"Deployed bf16 guard leak on {context} ({source}): "
+                                     f"bf16_write_l2_max={neg_stats['bf16_write_l2_max']:.6f} > {ceiling:.6f}")
             bank_receipts[bank_name][l_str] = cell
 
     unhooked_forward_verified = False
@@ -623,12 +627,12 @@ class _SolveManifest:
         guard_inputs = dict(
             neg_indices_by_bank=neg_indices_by_bank_compile,
             max_neg_bf16_write_l2=eff_neg_ceiling,
-            effective_activations_by_bank={"OrientTrunk": {str(self.layer): self.X_all_eff}},
             pos0_indices_by_bank=pos0_indices_by_bank_compile,
             indexed_layers={key.split('.', 1)[1] for key in self.tensors if key.startswith('activations.')},
         )
         bf16_guard_receipt = _pkg.verify_deployed_bf16_bank_guard(
-            self.banks_out, self.tensors, model=self.model, probe_token_ids=resolved_probe_ids, **guard_inputs,
+            self.banks_out, self.tensors, model=self.model, probe_token_ids=resolved_probe_ids,
+            effective_activations_by_bank={'OrientTrunk': {str(self.layer): self.X_all_eff}}, **guard_inputs,
         )
 
         manifest_header: Dict[str, Any] = {
@@ -662,7 +666,8 @@ class _SolveManifest:
 
         return {
             "manifest": manifest,
-            **({'guard_inputs': guard_inputs} if retain_guard_inputs else {}),
+            **({'guard_inputs': dict(guard_inputs, auxiliary_projection=(str(self.aux_layer), str(self.layer),
+                                      self.gamma_l22_cpu, self.rms_norm_eps))} if retain_guard_inputs else {}),
             "bf16_guard_receipt": bf16_guard_receipt,
             "sidecar_bytes_sha256": self.opened_sidecar_sha,
             "scale_tier": self.plan.get("scale_tier"),

@@ -198,10 +198,12 @@ def _install_fast_qwen35_kernels_if_available() -> None:
         return
     try:
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
+        from inspect import unwrap
 
         def dispatch(cuda_kernel, fallback):
+            torch_reference = unwrap(fallback)
             def gated_delta_rule(query, *args, **kwargs):
-                return (cuda_kernel if query.is_cuda else fallback)(query, *args, **kwargs)
+                return (cuda_kernel if query.is_cuda else torch_reference)(query, *args, **kwargs)
             return gated_delta_rule
 
         m.torch_recurrent_gated_delta_rule = dispatch(fused_recurrent_gated_delta_rule, m.torch_recurrent_gated_delta_rule)

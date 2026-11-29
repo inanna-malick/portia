@@ -171,6 +171,8 @@ def compile_machine2_nope_relational_join_bus(
     Xp_ddl, Xn_ddl = torch.stack(ddl_col_pos, dim=0), torch.stack(ddl_other_neg, dim=0)
     Xp_jq, Xn_jq = torch.stack(join_qry_pos, dim=0), torch.stack(sql_close_and_other_neg, dim=0)
     X_nonjoin = torch.cat(nonjoin_read_rows, dim=0) if nonjoin_read_rows else Xn_jq[:0]
+    guard_rows[f'negative_rows.Prefill:ToolObs.{up_l}'] = Xn_ddl
+    guard_rows[f'negative_rows.ModePayload:Read.{up_l}'] = torch.cat((Xn_jq, X_nonjoin))
     if f"activations.{up_l}" in tensors:
         X_cap_up = tensors[f"activations.{up_l}"].float()
         Xb_all = X_cap_up[:: max(1, X_cap_up.shape[0] // 768)][:768]

@@ -310,6 +310,8 @@ def compile_machine1_cgs2_and_cardinality_organ(
         model, tokenizer, v5b_base_manifest, up_l, wire_style=eff_style
     )
     Xp_desc, Xp_sel, Xp_zero, Xp_ambig = classes
+    guard_rows[f'negative_rows.Prefill:ToolObs.{up_l}'] = torch.cat((Xn_int, catalog))
+    guard_rows[f'negative_rows.OrientTrunk.{up_l}'] = Xn_cold
     Xb = tensors[f"activations.{up_l}"].float()[:: max(1, tensors[f"activations.{up_l}"].shape[0] // 512)][:512] if f"activations.{up_l}" in tensors else Xn_int
 
     guard_rows.setdefault(f"activations.{up_l}", torch.cat((Xp_desc, Xp_sel, Xp_zero, Xp_ambig, Xp_recv, Xb[:512])))
@@ -480,6 +482,8 @@ class _Span(NamedTuple):
     start: int
     stop: int
     marker: int | None
+    sample_start: int
+    sample_stop: int
 
 
 def _validate_sql_close(body, fixture):
@@ -492,7 +496,7 @@ def _validate_sql_close(body, fixture):
         raise Machine1ReplayError(f'{fixture}: SQL close missing outside literals or premature route delimiter')
 
 
-def _token_schedule(tokenizer, chat, *, fixture):
+def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False):
     """Encode each Rust calibration literal separately; collapse only same-bank steps."""
     spans = _segment_wire_text_into_spans(chat)
     if not spans or spans[0].span_role != 'user_prompt':
@@ -506,18 +510,32 @@ def _token_schedule(tokenizer, chat, *, fixture):
         return tokens
     def encode(literal):
         return exact(literal, tokenizer.encode(literal, add_special_tokens=False))
-    def append(span, tokens, marker=None):
+    def append(span, tokens, marker=None, *, sample_start=0, sample_stop=None):
         start = len(ids)
         if not tokens or marker is not None and not 0 <= marker < len(tokens):
             raise Machine1ReplayError(f'{fixture}: incomplete {span.span_role} at token {start}')
         ids.extend(tokens)
-        schedule.append(_Span(span.requested_bank, span.span_role, start, len(ids), None if marker is None else start + marker))
+        schedule.append(_Span(span.requested_bank, span.span_role, start, len(ids), None if marker is None else start + marker,
+                              start + sample_start, len(ids) if sample_stop is None else start + sample_stop))
 
     headers = {f'{TURN_OPEN_PREFILL} {mode.upper()}]': mode for mode in ('Probe', 'Read', 'Write')}
     post_headers = {f'{POST_THINK_MODE_OPEN_FRAMING} {mode.upper()}]': mode for mode in ('Probe', 'Read', 'Write')}
     sql_open, post_sql_open, sql_close, suffix = '</think>\n<sql>\n', '\n<sql>\n', '\n</sql>', '<|im_end|>\n'
     mode_verbs = {'Probe': ('SHOW TABLES;', 'DESCRIBE '), 'Read': ('SELECT ', 'WITH '), 'Write': ('INSERT ', 'UPDATE ', 'DELETE ')}
     cursor_tokens = encode(TURN_OPEN_PREFILL)
+    def suffix_start(literal, suffix):
+        _, offsets = encoded_offsets(tokenizer, literal)
+        return sum(lo < len(literal) - len(suffix) for lo, _ in offsets)
+
+    def append_sql(payload, close, opener, body):
+        open_body = encode(opener) + encode(body)
+        close_ids, edges = encoded_offsets(tokenizer, sql_close)
+        exact(sql_close, close_ids)
+        append(payload, open_body + close_ids[:-1], sample_start=suffix_start(opener, post_sql_open),
+               sample_stop=len(open_body) + sum(hi <= 1 for _, hi in edges[:-1]))
+        append(close, close_ids[-1:] + encode(suffix))
+
+    cursor_start = suffix_start(TURN_OPEN_PREFILL, POST_THINK_MODE_OPEN_FRAMING)
     index = char = 0
     previous_user = False
     while index < len(spans):
@@ -548,11 +566,9 @@ def _token_schedule(tokenizer, chat, *, fixture):
                 header_ids = resolve_qwen35_header(tokenizer, mode)
             except ValueError as error:
                 raise Machine1ReplayError(f'{fixture}: {error}') from error
-            append(span, cursor_tokens + header_ids, len(cursor_tokens) - 1)
+            append(span, cursor_tokens + header_ids, len(cursor_tokens) - 1, sample_start=cursor_start)
             append(plan, encode('\nPlan:') + encode(plan_body))
-            close_ids = encode(sql_close)
-            append(payload, encode(sql_open) + encode(body) + close_ids[:-1])
-            append(close, close_ids[-1:] + encode(suffix))
+            append_sql(payload, close, sql_open, body)
             index += len(turn)
             char += sum(len(part.text) for part in turn)
             continue
@@ -591,14 +607,12 @@ def _token_schedule(tokenizer, chat, *, fixture):
                 raise Machine1ReplayError(f'{fixture}: {error}') from error
             append(span, think_ids)
             append(orient_sp, post_cursor_ids + header_ids, len(post_cursor_ids) - 1)
-            close_ids = encode(sql_close)
-            append(payload, encode(post_sql_open) + encode(body) + close_ids[:-1])
-            append(close, close_ids[-1:] + encode(suffix))
+            append_sql(payload, close, post_sql_open, body)
             index += len(turn)
             char += sum(len(part.text) for part in turn)
             continue
         if span.span_role == 'cursor' and span.text == TURN_OPEN_PREFILL and index == len(spans) - 1:
-            append(span, cursor_tokens, len(cursor_tokens) - 1)
+            append(span, cursor_tokens, len(cursor_tokens) - 1, sample_start=cursor_start)
         elif span.span_role in ('user_prompt', 'ancestor_room'):
             append(span, encode(span.text))
         elif span.span_role == 'tool_obs' and span.text.startswith(OBS_OPEN) and span.text.endswith(OBS_CLOSE):
@@ -622,7 +636,7 @@ def _token_schedule(tokenizer, chat, *, fixture):
             raise Machine1ReplayError(f'{fixture}: unsupported or truncated {span.span_role} at {char}')
         char += len(span.text)
         index += 1
-    if not previous_user and spans[-1].span_role != 'cursor':
+    if not previous_user and spans[-1].span_role != 'cursor' and not allow_completed_turn:
         raise Machine1ReplayError(f'{fixture}: calibration history must end on a user role before the cursor')
     return ids, schedule
 

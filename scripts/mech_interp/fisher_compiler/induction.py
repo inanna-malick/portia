@@ -361,6 +361,8 @@ class _SolveInduction:
                         "slot_lo": int(cur_lo),
                         "slot_hi": int(cur_lo + 2),
                         "w_gate": _pkg.torch.stack([wg_l, wg_l], dim=0).tolist(),
+                        "obligation_id": ledge['name'],
+                        "cursor_offset": 0,
                         "w_up": _pkg.torch.stack([wu_l, wu_l], dim=0).tolist(),
                         "w_down": _pkg.torch.stack([0.5 * wd_l, 0.5 * wd_l], dim=1).tolist(),
                     })
