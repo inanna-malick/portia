@@ -16,7 +16,9 @@ use portia_nursery::procedural_sql::{
     ScenarioBranchNode, ScenarioBranchTree, ScenarioOutcomeStatus, StepDriverEffect,
     StepHarvestRole, WriteResolution,
 };
-use portia_runtime::wire::{emit_replay_spans_for_episode_with_policy, FinalAskReplayPolicy};
+use portia_runtime::wire::{
+    emit_replay_spans_for_episode_with_policy_and_style, FinalAskReplayPolicy,
+};
 use portia_runtime::{EpisodeWireSpan, SessionEvent};
 use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
 use std::path::PathBuf;
@@ -240,14 +242,16 @@ pub(super) fn emit_completed_room_replay_spans(
     disp: KvPrefillDisposition,
     events: &[SessionEvent<DriverObservation>],
     bank_policy: &BankResolutionPolicy,
+    wire_style: portia_core::QwenTurnWireStyle,
 ) -> Result<Vec<EpisodeWireSpan>> {
-    Ok(emit_replay_spans_for_episode_with_policy(
+    Ok(emit_replay_spans_for_episode_with_policy_and_style(
         wave_index,
         user_prompt,
         disp,
         events,
         bank_policy,
         FinalAskReplayPolicy::OmitCompletedRoomReply,
+        wire_style,
     )?)
 }
 
@@ -255,10 +259,25 @@ pub(super) fn emit_completed_room_replay_spans(
 /// through an isolated in-memory `LiveSqlSessionDriver` and synthesize the exact warm
 /// `Vec<EpisodeWireSpan>` and `ancestor_probes` for checkpoint rescue (`!parent.parent_passed` or
 /// direct `depth > 0` `--only-node` entry without live parent wire spans).
+#[cfg(test)]
 pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
     tree: &ScenarioBranchTree,
     target_nid: usize,
     bank_policy: &BankResolutionPolicy,
+) -> Result<NodeParentFrontier> {
+    synthesize_checkpoint_lineage_with_style(
+        tree,
+        target_nid,
+        bank_policy,
+        portia_core::QwenTurnWireStyle::PreThinkWithPlan,
+    )
+}
+
+pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
+    tree: &ScenarioBranchTree,
+    target_nid: usize,
+    bank_policy: &BankResolutionPolicy,
+    wire_style: portia_core::QwenTurnWireStyle,
 ) -> Result<NodeParentFrontier> {
     let lineage = tree.lineage_to(target_nid)?;
     let ancestor_count = lineage.len().saturating_sub(1);
@@ -275,12 +294,19 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
             temp_driver.begin_new_task();
         }
         temp_driver.set_read_only(anc_node.is_read_only())?;
-        let (anc_events, _awaiting_ask) = run_self_check_reference_steps(
+        let (mut anc_events, _awaiting_ask) = run_self_check_reference_steps(
             &tree.world,
             &mut temp_driver,
             anc_node,
             &frontier.inherited_history,
         )?;
+        if wire_style.is_post_think() {
+            for ev in &mut anc_events {
+                if !ev.plan.is_empty() && !ev.plan.ends_with('\n') {
+                    ev.plan.push('\n');
+                }
+            }
+        }
         for ev in &anc_events {
             if ev.mode == Mode::Probe && ev.observation.ok {
                 frontier.ancestor_probes.push(ev.payload.clone());
@@ -297,6 +323,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
             disp,
             &anc_events,
             bank_policy,
+            wire_style,
         )?;
         frontier.wire_history.extend(spans);
         let turns = anc_events

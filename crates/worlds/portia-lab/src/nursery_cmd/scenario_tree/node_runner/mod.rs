@@ -12,8 +12,11 @@ pub(in crate::nursery_cmd) use self::interrupts::{
     expected_colleague_clarify_answer, localized_fallback_clarify_answer,
     localized_premature_ask_nudge, ClarifyDecision,
 };
+#[cfg(test)]
+pub(in crate::nursery_cmd) use self::lineage::synthesize_checkpoint_lineage;
 pub(in crate::nursery_cmd) use self::lineage::{
-    synthesize_checkpoint_lineage, ExecutedNodeOutcome, LiveRoomRunOutcome, NodeParentFrontier,
+    synthesize_checkpoint_lineage_with_style, ExecutedNodeOutcome, LiveRoomRunOutcome,
+    NodeParentFrontier,
 };
 pub(in crate::nursery_cmd::scenario_tree) use self::lineage::{
     observed_action, warm_driver_for_node,
@@ -267,9 +270,18 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         .as_deref()
         .map(WorkerTransport::bank_resolution_policy)
         .unwrap_or(BankResolutionPolicy::UnpatchedBaseTrunk);
+    let wire_style = worker
+        .as_deref()
+        .map(|w| w.provenance().qwen_turn_wire_style())
+        .or_else(|| {
+            portia_core::ModelFamily::parse_flexible(&cfg.model)
+                .ok()
+                .map(|f| f.default_qwen_wire_style())
+        })
+        .unwrap_or(portia_core::QwenTurnWireStyle::PreThinkWithPlan);
 
     let inherited = if needs_checkpoint_rescue {
-        synthesize_checkpoint_lineage(tree, nid, &bank_policy)?
+        synthesize_checkpoint_lineage_with_style(tree, nid, &bank_policy, wire_style)?
     } else {
         parent.clone()
     };
@@ -433,6 +445,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             disp,
             &events,
             &bank_policy,
+            wire_style,
         )?);
     }
 
