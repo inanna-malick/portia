@@ -220,7 +220,10 @@ impl NurseryCommandMode {
             ensure!(canary_bank_json.is_none(), "--canary-bank-json conflicts with --save-subagent-twin-json");
             let twin_dest = output_destination(twin)?;
             let human_dest = output_destination(human)?;
-            ensure!(twin_dest != human_dest, "--save-subagent-twin-json conflicts with --save-bank-json: same destination");
+            ensure!(
+                !twin_dest.starts_with(&human_dest) && !human_dest.starts_with(&twin_dest),
+                "--save-subagent-twin-json conflicts with --save-bank-json: overlapping destinations"
+            );
             for (flag, path) in [("--out-json", &out_json), ("--out-md", &out_md), ("--failures-jsonl", &failures_jsonl),
                 ("--progress-file", &progress_file), ("--trace-jsonl", &trace_jsonl), ("--cartridge", &cartridge)] {
                 if let Some(path) = path {
