@@ -639,3 +639,46 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
         "coupled_eyelid_rules": list(data_obs_rules),
     }
     return entries, eyelid_metrics
+
+
+def _stage_carry_deltas(stages):
+    for stage, reference in (
+        ("R10_result_after_verify", "R4_result_readonly_answer"),
+        ("R5_abstain_zero_rows", "R4_result_readonly_answer"),
+        ("R7a_abstain_fk_restrict", "R4_result_readonly_answer"),
+        ("R7c_abstain_readonly_session", "R4_result_readonly_answer"),
+        ("R8b_write_after_operator_revise", "R8a_write_target_row"),
+    ):
+        if stage in stages and reference in stages:
+            yield stage, stages[stage].float() - stages[reference].float()
+
+
+def _guarded_carry_gate(rule, gate, positives, negatives, carry, *, eye_dir=None):
+    if not carry.numel() or rule not in (
+        'R0_chitchat_ask', 'R3b_read_on_followup_prompt', 'R4_result_readonly_answer',
+        'R6_ask_ambiguous_candidates', 'R5_abstain_zero_rows', 'R7a_abstain_fk_restrict',
+        'R7c_abstain_readonly_session', 'R8b_write_after_operator_revise',
+    ):
+        return gate
+    centroid = _pkg.F.normalize(positives.double().mean(dim=0), dim=0)
+    rows = carry.double()
+    perp = rows - (rows @ centroid).unsqueeze(1) * centroid
+    _, singular, right = torch.linalg.svd(perp, full_matrices=False)
+    cutoff = max(1e-3 * singular[0].item(), torch.finfo(carry.dtype).eps * max(perp.shape) * rows.norm().item())
+    basis = right[singular > cutoff]
+    if not basis.numel():
+        return gate
+    orth = (gate.double() - basis.T @ (basis @ gate.double())).to(gate.dtype)
+    before, after = (positives.float() @ gate).mean(), (positives.float() @ orth).mean()
+    if not (orth.norm() > 0.35 * gate.norm() and before > 0.5 and after > 0.5):
+        return gate
+    candidate = orth * (before / after)
+    if eye_dir is not None and not torch.dot(candidate, eye_dir) >= 0:
+        return gate
+    blocks = [block for block in negatives if block.shape[0]]
+    if blocks:
+        check = torch.cat(blocks).float()
+        if (check @ candidate).max().item() > max(-1.8, (check @ gate).max().item() + 1.2):
+            return gate
+    return candidate
+

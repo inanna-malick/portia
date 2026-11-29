@@ -78,6 +78,7 @@ def build_cgs2_deltanet_nerve_vectors(
     *,
     v_pin_basis: torch.Tensor | None = None,
     forb_basis: torch.Tensor | None = None,
+    extra_recv_forb_basis: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Target native CGS2 deflation (`S_t = S_{t-1}(I - d_j d_j^T)`) in the ideal zero-value limit:
       - `u_desc`: stamps key `k = d_j`, positive-orthant `v = v_unread` (`pro-READ`), `α_t -> 1` (`-w_a`),
@@ -239,7 +240,12 @@ def build_cgs2_deltanet_nerve_vectors(
     u_desc = isolated_key(desc_raw, Q_base, 0, 'describe')
     u_sel = isolated_key(sel_raw, Q_sel, 0, 'one row')
     selected_z = torch.cat(z_rows)
-    u_recv = _open_receiver(recv_raw, selected_z, Q_base)
+    Q_recv = (
+        torch.cat((Q_base, extra_recv_forb_basis.double()), dim=0)
+        if (extra_recv_forb_basis is not None and extra_recv_forb_basis.numel() > 0)
+        else Q_base
+    )
+    u_recv = _open_receiver(recv_raw, selected_z, Q_recv)
     Q_tx = Q_base[:max(0, d - 64)]
     vt_cgs2_leak = float((wv_mem_rows.float() @ u_sel).norm().item())
     vpin_leak = float((v_pin_basis.float() @ u_sel).norm().item()) if (v_pin_basis is not None and v_pin_basis.numel() > 0) else 0.0
@@ -247,7 +253,7 @@ def build_cgs2_deltanet_nerve_vectors(
         "u_desc": u_desc,
         "u_sel": u_sel,
         "u_recv": u_recv,
-        "receiver_constraints": (recv_raw, selected_z, Q_base),
+        "selected_z": selected_z,
         "u_ambig_tx": isolated_key(ambig_raw, Q_tx, 1, 'ambiguity'),
         "u_zero_tx": isolated_key(zero_raw, Q_tx, 2, 'zero rows'),
         "tx_forbidden_basis": Q_tx,
@@ -292,23 +298,23 @@ def compile_machine1_cgs2_and_cardinality_organ(
     V_pin = Vh_p[: min(6, int((S_p > 1e-4 * float(S_p[0].item())).sum().item()))].float()
     V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model)
 
-    nerve = build_cgs2_deltanet_nerve_vectors(model, tokenizer, dn_l, v_pin_basis=V_pin, forb_basis=V_top)
-    u_desc, u_sel = nerve["u_desc"], nerve["u_sel"]
-    M_modes, mode_rows = nerve["M_modes"], nerve["mode_rows"]
-    u_zero_tx, u_ambig_tx = nerve["u_zero_tx"], nerve["u_ambig_tx"]
-
     gamma_post_dn = _get_norm_multiplier(layers[dn_l].post_attention_layernorm, d, dev, model=model).float().cpu()
     orient_dn_ents = (v5b_base_manifest.get("banks") or {}).get("OrientTrunk", {}).get(str(dn_l), [])
+    wg_dn_mat: torch.Tensor | None = None
+    Q_frecv: torch.Tensor | None = None
     if orient_dn_ents:
         wg_dn_mat = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in orient_dn_ents], dim=0) * gamma_post_dn.unsqueeze(0)
-        F_recv = torch.cat([M_modes, V_top.double(), wg_dn_mat.double()], dim=0)
-    else:
-        F_recv = torch.cat([M_modes, V_top.double()], dim=0)
-    _, S_fr, Vh_fr = torch.linalg.svd(F_recv, full_matrices=False)
-    Q_frecv = Vh_fr[: min(int((S_fr > 1e-5 * float(S_fr[0].item())).sum().item()), d - 64)]
-    query, selected_z, base_basis = nerve['receiver_constraints']
-    u_recv = _open_receiver(query, selected_z, torch.cat((base_basis, Q_frecv)))
-    downstream_gate_leak = float((wg_dn_mat @ u_recv).abs().max().item()) if orient_dn_ents else 0.0
+        _, S_fr, Vh_fr = torch.linalg.svd(wg_dn_mat.double(), full_matrices=False)
+        Q_frecv = Vh_fr[: min(int((S_fr > 1e-5 * float(S_fr[0].item())).sum().item()), d - 64)]
+
+    nerve = build_cgs2_deltanet_nerve_vectors(
+        model, tokenizer, dn_l, v_pin_basis=V_pin, forb_basis=V_top, extra_recv_forb_basis=Q_frecv
+    )
+    u_desc, u_sel, u_recv = nerve["u_desc"], nerve["u_sel"], nerve["u_recv"]
+    M_modes, mode_rows = nerve["M_modes"], nerve["mode_rows"]
+    u_zero_tx, u_ambig_tx = nerve["u_zero_tx"], nerve["u_ambig_tx"]
+    selected_z = nerve["selected_z"]
+    downstream_gate_leak = float((wg_dn_mat @ u_recv).abs().max().item()) if wg_dn_mat is not None else 0.0
 
     def _fit_obs_diode(Xp: torch.Tensor, Xn_list: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         return solve_fisher_reverse_bias_slot_pair(
@@ -481,9 +487,13 @@ def _token_schedule(tokenizer, chat, *, fixture):
             _, plan, payload, close = turn
             plan_body = plan.text.removeprefix('\nPlan:')
             body = payload.text.removeprefix(sql_open).removesuffix('\n')
-            if (plan_body == plan.text or not plan_body.strip() or not plan_body.endswith('\n') or
+            mode_verbs = {'Probe': ('SHOW TABLES;', 'DESCRIBE '), 'Read': ('SELECT ', 'WITH '), 'Write': ('INSERT ', 'UPDATE ', 'DELETE ')}
+            body_up = body.lstrip().upper()
+            if (plan_body == plan.text or not plan_body.startswith(' ') or not plan_body.strip() or
+                    not plan_body.endswith('\n') or '<|im_end|>' in plan_body or '</think>' in plan_body or
                     not payload.text.startswith(sql_open) or not payload.text.endswith('\n') or not body.strip() or
-                    '\n' in body or close.text != sql_close[1:] + suffix):
+                    '\n' in body or not body.rstrip().endswith(';') or not body_up.startswith(mode_verbs[mode]) or
+                    close.text != sql_close[1:] + suffix):
                 raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
             _validate_sql_close(body, fixture)
             try:
@@ -573,6 +583,8 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None,
             for path, labels, intent in machine1_paths(idx, schema, audit_eyelid=eye_rows is not None):
                 fixture = f'{schema[0]}/{"/".join(labels) or intent}'
                 ids, spans = _token_schedule(tokenizer, path + TURN_OPEN_PREFILL, fixture=fixture)
+                if locations is not None:
+                    locations['_max_fixture_tokens'] = max(int(locations.get('_max_fixture_tokens', 0)), len(ids))
                 for samples in captured.values():
                     samples.clear()
                 _cached_replay(model, mounter, manifest, ids, spans, fixture=fixture)
@@ -761,6 +773,8 @@ def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, eye
         mlp = _get_layers(model)[target].mlp
         return mlp.gate_proj.weight.dtype if hasattr(mlp, 'gate_proj') else next(model.parameters()).dtype
     eye_check = eye[0], {label: torch.stack(rows) for label, rows in eye_rows.items()}, dtype(layer + 1)
+    max_fixture_tokens = int(locations.pop('_max_fixture_tokens', 0))
     scores = _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype(layer), eye_check=eye_check)
-    return dict(**scores, catalog_negative_tokens=len(catalog), grazing_source='cached replay on assembled manifest',
+    return dict(**scores, catalog_negative_tokens=len(catalog), max_fixture_tokens=max_fixture_tokens,
+                grazing_source='cached replay on assembled manifest',
                 witness_retained_fractions=_witness_retention(model, tokenizer, manifest, layer, heads, obs[3]['slot_lo']))
