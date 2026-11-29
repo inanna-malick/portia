@@ -21,9 +21,10 @@
 ## Trunk-Grafting Guidance & Invariants
 
 - **Adding an RPC Method Requires 4 Coordinated Edits:** Enum variant (`src/server/dispatch.rs`) -> `parse_wire` arm (`dispatch.rs`) -> `execute_method` arm (`src/server/mod.rs`) -> `#[serde(deny_unknown_fields)]` arg struct (`src/types.rs`).
-- **Adding a Server/Session Default Flag Requires 4 Mirrors:** `RpcServerCliArgs` (`src/types.rs`) -> `DaemonSpawnConfig` & spawn argv (`src/transport/client.rs`) -> `portia-cli` `rpc` / `session open` clap flags (`crates/runtime/portia-cli/src/cli_commands/`) -> `effective_defaults` merge (`src/session/mod.rs`).
+- **Worker defaults:** `DaemonSpawnConfig` (`src/transport/client.rs`) projects the client's worker selection onto spawn argv, `RpcServerCliArgs` (direct server launch), or `OpenSessionArgs` (`to_open_session_args`). Preserve missing overrides on session requests so `src/session/mod.rs` can inherit daemon defaults. Keep `OpenSessionArgs` flat with `deny_unknown_fields`; use typed conversions rather than serde flattening.
 - **Non-Blocking `session.list` Cache (`src/server/mod.rs:149`, `src/server/dispatch.rs:151-182`):** `SessionSlotEntry.cached_summary` must be refreshed after every session mutation so `session.list` can serve live status via `try_lock` fallback while another client holds `session.prompt`.
 - **Close Ordering (`src/server/mod.rs:268-292`):** `close_session_slot` must call `shutdown()` *before* checking `!working_path.exists()` to report `isolated_sandbox_removed` accurately.
+- `src/server/tests/write_recovery.rs` exercises post-approval failure, cancellation, and reset against a live mock worker. Trigger synthetic failures on the plain-text SQL write receipt (`UPDATE 1 (APPLIED)`), not legacy JSON.
 - **Sync/Async Framing Parity (`src/protocol.rs`):** Any frame-limit or UTF-8 recovery edit must update both the sync (`stdio`) and async (`UnixStream`) read/write functions in `protocol.rs`.
 
 - `session.resume` translates human decisions into `SessionInterruptReply` at the RPC boundary. Result traces expose the typed row objects and summary.

@@ -6,6 +6,43 @@ use serde_json::json;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[test]
+fn worker_defaults_lower_to_flat_open_params_without_inventing_overrides() {
+    let defaults = crate::DaemonSpawnConfig::default();
+    let open = defaults.to_open_session_args(":memory:".into());
+    assert_eq!(
+        serde_json::to_value(open).unwrap(),
+        json!({"db": ":memory:"})
+    );
+    assert_eq!(
+        RpcServerCliArgs::from(defaults).default_model,
+        RpcServerCliArgs::DEFAULT_MODEL
+    );
+
+    let overrides = crate::DaemonSpawnConfig {
+        default_model: Some("/client/checkpoint".into()),
+        default_cartridge: Some("none".into()),
+        worker_cmd: Some("worker --stdio".into()),
+        model_family: Some("2b-base".into()),
+        allow_cartridge_model_mismatch: true,
+    };
+    let open = overrides.to_open_session_args(":memory:".into());
+    let server = RpcServerCliArgs::from(overrides);
+    assert_eq!(
+        serde_json::to_value(open).unwrap(),
+        json!({
+            "db": ":memory:", "model": server.default_model, "cartridge": server.default_cartridge,
+            "worker_cmd": server.worker_cmd, "model_family": server.model_family,
+            "allow_cartridge_model_mismatch": true
+        })
+    );
+    assert!(server.allow_cartridge_model_mismatch);
+    assert!(serde_json::from_value::<crate::OpenSessionArgs>(json!({
+        "db": ":memory:", "isolate_copy": true
+    }))
+    .is_err());
+}
+
 fn short_tmp_socket_path(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);

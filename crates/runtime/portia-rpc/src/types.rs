@@ -63,6 +63,10 @@ pub struct RpcServerCliArgs {
     pub allow_cartridge_model_mismatch: bool,
 }
 
+impl RpcServerCliArgs {
+    pub const DEFAULT_MODEL: &'static str = "Qwen/Qwen3.5-0.8B-Base";
+}
+
 /// Active multi-turn OODA task state backed by [`EpisodeMachine<DriverObservation>`].
 #[derive(Debug)]
 pub struct PendingOodaTask {

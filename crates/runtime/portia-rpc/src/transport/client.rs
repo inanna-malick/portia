@@ -11,6 +11,7 @@ use super::flock::{
     socket_sidecar_lock_path, validate_unix_socket_path_len, AdvisoryFlockGuard,
 };
 use crate::protocol::{read_jsonl_rpc_message, JsonRpcOutcome, JsonRpcResponse};
+use crate::types::{OpenSessionArgs, RpcServerCliArgs};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
@@ -38,6 +39,38 @@ pub struct DaemonSpawnConfig {
     pub worker_cmd: Option<String>,
     pub model_family: Option<String>,
     pub allow_cartridge_model_mismatch: bool,
+}
+
+impl DaemonSpawnConfig {
+    /// Project the same worker selection onto a session request to an already-running daemon.
+    pub fn to_open_session_args(&self, db: String) -> OpenSessionArgs {
+        OpenSessionArgs {
+            db,
+            model: self.default_model.clone(),
+            cartridge: self
+                .default_cartridge
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            worker_cmd: self.worker_cmd.clone(),
+            model_family: self.model_family.clone(),
+            allow_cartridge_model_mismatch: self.allow_cartridge_model_mismatch.then_some(true),
+            ..OpenSessionArgs::default()
+        }
+    }
+}
+
+impl From<DaemonSpawnConfig> for RpcServerCliArgs {
+    fn from(config: DaemonSpawnConfig) -> Self {
+        Self {
+            default_model: config
+                .default_model
+                .unwrap_or_else(|| Self::DEFAULT_MODEL.to_owned()),
+            default_cartridge: config.default_cartridge,
+            worker_cmd: config.worker_cmd,
+            model_family: config.model_family,
+            allow_cartridge_model_mismatch: config.allow_cartridge_model_mismatch,
+        }
+    }
 }
 
 /// Return the effective POSIX UID of the current process (`0` subprocesses, immune to `$UID`).

@@ -7,13 +7,14 @@
 //! `BLOB`s, reserved/hyphen/space identifiers, `WITHOUT ROWID`, untyped columns, `VIEW`s, `0`-table
 //! files, and concurrent WAL writer locks cleared via `busy_timeout(5000ms)`).
 
-use portia_core::{GrammarCartridgeSpec, Mode};
+use portia_core::{GrammarCartridgeSpec, Mode, ObservationWireChunk};
 use portia_sql::backend::SqlQueryBudget;
 use portia_sql::schema_normalizer::render_canonical_table_ddl;
+use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
 use portia_sql::{
     compile_sqlite_lark_grammar_for_schemas, parse_read_or_probe_tables,
     parse_single_write_target_table, validate_completed_sql_against_schemas, DbTarget,
-    SqlxMultiDbBackend,
+    SqlScalar, SqlxMultiDbBackend,
 };
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -156,11 +157,17 @@ impl Drop for RpcHarness {
     }
 }
 
-fn extract_tool_response_jsons(raw_ctx: &str) -> Vec<Value> {
+fn tool_responses(raw_ctx: &str) -> Vec<ParsedSqlToolResponse> {
     raw_ctx
-        .split("<tool_response>\n")
-        .skip(1)
-        .map(|seg| serde_json::from_str(seg.split("\n</tool_response>").next().unwrap()).unwrap())
+        .match_indices(ObservationWireChunk::OPEN)
+        .map(|(start, _)| {
+            let rest = &raw_ctx[start..];
+            let end = rest
+                .find(ObservationWireChunk::CLOSE)
+                .expect("complete tool response")
+                + ObservationWireChunk::CLOSE.len();
+            parse_sql_tool_response_wire(&rest[..end]).expect("valid SQL tool response")
+        })
         .collect()
 }
 
@@ -218,24 +225,29 @@ fn big_2500_rows_32kb_utf8_and_8kb_blob_stay_bounded_in_rpc_context_window() {
     let raw_ctx = dump["concatenated_raw_context"].as_str().unwrap();
     assert!(raw_ctx.len() < 48_000, "context window exploded: {} bytes", raw_ctx.len());
 
-    let tool_jsons = extract_tool_response_jsons(raw_ctx);
-    assert_eq!(tool_jsons.len(), 2);
-    let read_obs = &tool_jsons[1];
-    assert_eq!(read_obs["row_count"], json!(2500));
-    assert_eq!(read_obs["total_rows_matched"], json!(2500));
-    assert_eq!(read_obs["returned_rows"], json!(50));
-    assert_eq!(read_obs["rows_truncated"], json!(true));
-    assert_eq!(read_obs["completeness"], json!("truncated_after_rows"));
-    assert!(read_obs.get("hint").is_none());
-
-    let rows = read_obs["rows"].as_array().unwrap();
+    let observations = tool_responses(raw_ctx);
+    let [ParsedSqlToolResponse::ProbeOk { .. }, ParsedSqlToolResponse::ReadOk {
+        relation,
+        rows_truncated: true,
+        repeated_unchanged: false,
+    }] = observations.as_slice()
+    else {
+        panic!("expected a probe followed by a truncated read");
+    };
+    assert!(raw_ctx.lines().any(|line| line == "(showing 50 of 2500 rows, truncated)"));
+    assert_eq!(relation.columns, ["event_id", "note_utf8", "uuid_blob", "raw_blob"]);
+    let rows = &relation.rows;
     assert_eq!(rows.len(), 50);
-    let cell_text = rows[0]["note_utf8"].as_str().unwrap();
+    let SqlScalar::Text(cell_text) = &rows[0][1] else {
+        panic!("expected a text note");
+    };
     assert!(cell_text.starts_with(&format!("{}🦀… [truncated, total ", "x".repeat(511))));
-    assert_eq!(rows[0]["uuid_blob"], json!("<blob: 16 bytes, hex=cafebabe000102030405060708090a0b>"));
-    let blob8k = rows[0]["raw_blob"].as_str().unwrap();
+    assert_eq!(rows[0][2], SqlScalar::Text("<blob: 16 bytes, hex=cafebabe000102030405060708090a0b>".into()));
+    let SqlScalar::Text(blob8k) = &rows[0][3] else {
+        panic!("expected a blob summary");
+    };
     assert!(blob8k.starts_with("<blob: 8192 bytes, sha256_prefix=") && blob8k.ends_with('>'));
-    assert_eq!(rows[1]["raw_blob"], json!("<blob: 0 bytes>"));
+    assert_eq!(rows[1][3], SqlScalar::Text("<blob: 0 bytes>".into()));
 }
 
 #[test]
@@ -305,9 +317,8 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
     assert_eq!(g_res["status"], json!("completed"));
     assert_eq!(g_res["writes_committed"], json!(1));
     let g_dump = rpc.call_ok("session.inspect", json!({ "session_id": g_open["session_id"] }));
-    let g_jsons = extract_tool_response_jsons(g_dump["concatenated_raw_context"].as_str().unwrap());
-    assert_eq!(g_jsons[1]["status"], json!("ERROR"));
-    assert!(g_jsons[1]["error"].as_str().unwrap().starts_with("InvalidProbeSQL:"));
+    let observations = tool_responses(g_dump["concatenated_raw_context"].as_str().unwrap());
+    assert!(matches!(&observations[1], ParsedSqlToolResponse::Error { message } if message.starts_with("InvalidProbeSQL:")));
     let _ = rpc.call_ok("session.close", json!({ "session_id": g_open["session_id"] }));
     let tx_state = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(gnarly_db.clone()), true)
         .unwrap()

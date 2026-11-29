@@ -1,12 +1,13 @@
 //! Ergonomic Bash/script client subcommand (`portia-cli session <SUBCOMMAND>`) speaking
 //! newline-delimited `JSON-RPC 2.0` over a local Unix domain socket to `portia-cli rpc`.
 
+use super::{SqlSessionPolicyFlags, WorkerOverrideFlags};
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use portia_rpc::{
     ensure_daemon_listening_or_spawn, resolve_default_session_socket_path, rpc_call_unix_socket,
-    DaemonSpawnConfig, InspectSessionArgs, OpenSessionArgs, PromptSessionArgs, QuerySessionArgs,
-    ResumeSessionArgs, SessionId, SessionIdArgs,
+    InspectSessionArgs, OpenSessionArgs, PromptSessionArgs, QuerySessionArgs, ResumeSessionArgs,
+    SessionId, SessionIdArgs,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -22,13 +23,8 @@ pub enum SessionSubcommand {
         db: String,
         #[arg(long)]
         model: Option<String>,
-        #[arg(long = "isolate-copy")]
-        isolate_copy: bool,
-        #[arg(long)]
-        read_only: bool,
-        /// Execute `[MODE: WRITE]` statements directly without out-of-context operator confirmation.
-        #[arg(long, conflicts_with = "read_only")]
-        yolo: bool,
+        #[command(flatten)]
+        policy: SqlSessionPolicyFlags,
         #[arg(long, help_heading = "Builder & Runtime Overrides")]
         label: Option<String>,
         #[arg(long, help_heading = "Builder & Runtime Overrides")]
@@ -37,12 +33,8 @@ pub enum SessionSubcommand {
         max_turns: Option<usize>,
         #[arg(long, help_heading = "Builder & Runtime Overrides")]
         capture_layer: Option<portia_core::LayerIndex>,
-        #[arg(long, help_heading = "Builder & Runtime Overrides")]
-        worker_cmd: Option<String>,
-        #[arg(long, help_heading = "Builder & Runtime Overrides")]
-        model_family: Option<String>,
-        #[arg(long, help_heading = "Builder & Runtime Overrides")]
-        allow_cartridge_model_mismatch: bool,
+        #[command(flatten)]
+        worker: WorkerOverrideFlags,
     },
     /// Send a prompt on an idle warm session (`session.prompt`).
     #[command(name = "prompt")]
@@ -130,58 +122,27 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
         SessionSubcommand::Open {
             db,
             model,
-            isolate_copy,
-            read_only,
-            yolo,
+            policy,
             label,
             cartridge,
             max_turns,
             capture_layer,
-            worker_cmd,
-            model_family,
-            allow_cartridge_model_mismatch,
+            worker,
         } => {
             let cwd = std::env::current_dir()
                 .context("failed resolving client current working directory")?;
             let canonical_db = portia_rpc::canonicalize_client_db_target_with_base(&db, &cwd)?;
-            let anchored_cart_spec =
-                portia_core::CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref())
-                    .anchor_client_path(&cwd)?;
-            let anchored_cart_path = anchored_cart_spec.as_sentinel_or_path().map(PathBuf::from);
-            let anchored_model = match model {
-                Some(ref m) => Some(
-                    portia_core::ModelSourceSpec::parse_with_base_dir(
-                        m,
-                        &cwd,
-                        std::path::Path::new(m.trim()).exists(),
-                    )?
-                    .worker_model_id(),
-                ),
-                None => None,
-            };
+            let write_policy = policy.write_policy()?;
+            let spawn_cfg =
+                worker.into_daemon_spawn_config(model.as_deref(), cartridge.as_deref(), &cwd)?;
             let open_args = OpenSessionArgs {
-                db: canonical_db,
                 label,
-                model: anchored_model.clone(),
-                cartridge: anchored_cart_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned()),
-                read_only: read_only.then_some(true),
-                yolo: yolo.then_some(true),
-                isolate_db_copy: isolate_copy.then_some(true),
+                read_only: write_policy.is_read_only().then_some(true),
+                yolo: write_policy.is_yolo().then_some(true),
+                isolate_db_copy: policy.isolate_copy.then_some(true),
                 max_turns,
                 capture_layer,
-                worker_cmd: worker_cmd.clone(),
-                model_family: model_family.clone(),
-                allow_cartridge_model_mismatch: allow_cartridge_model_mismatch.then_some(true),
-            };
-            open_args.parse_write_policy()?;
-            let spawn_cfg = DaemonSpawnConfig {
-                default_model: anchored_model,
-                default_cartridge: anchored_cart_path,
-                worker_cmd,
-                model_family,
-                allow_cartridge_model_mismatch,
+                ..spawn_cfg.to_open_session_args(canonical_db)
             };
             ensure_daemon_listening_or_spawn(&sock_path, &spawn_cfg)?;
             let params = serde_json::to_value(open_args)?;

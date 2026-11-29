@@ -54,7 +54,7 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
             summary_only,
             ..
         } => {
-            assert!(runtime.read_only);
+            assert!(runtime.policy.read_only);
             assert!(summary_only);
             assert_eq!(runtime.max_turns, 8);
         }
@@ -150,17 +150,15 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
             action:
                 SessionSubcommand::Open {
                     db,
-                    read_only,
-                    yolo,
-                    isolate_copy,
+                    policy,
                     ..
                 },
         } => {
             assert_eq!(socket, Some(PathBuf::from("/tmp/portia-test.sock")));
             assert_eq!(db, "examples/alpine_levain.sqlite");
-            assert!(!read_only);
-            assert!(yolo);
-            assert!(isolate_copy);
+            assert!(!policy.read_only);
+            assert!(policy.yolo);
+            assert!(policy.isolate_copy);
         }
         other => panic!("expected Session Open, got {other:?}"),
     }
