@@ -57,6 +57,15 @@ impl QwenTurnWireStyle {
         matches!(self, Self::PostThinkDirect)
     }
 
+    #[must_use]
+    pub fn synthetic_plan(self, plan: &str, has_observation: bool) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::PostThinkDirect if !has_observation => "\n".into(),
+            Self::PostThinkDirect if !plan.is_empty() && !plan.ends_with('\n') => format!("{plan}\n").into(),
+            Self::PreThinkWithPlan | Self::PostThinkDirect => plan.into(),
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn turn_open_prefill(self) -> &'static str {
@@ -118,11 +127,7 @@ pub fn format_assistant_turn_payload_framing_with_style(
             )
         }
         QwenTurnWireStyle::PostThinkDirect => {
-            let think_body = if plan_or_thinking.is_empty() || plan_or_thinking.ends_with('\n') {
-                plan_or_thinking.to_string()
-            } else {
-                format!("{plan_or_thinking}\n")
-            };
+            let think_body = wire_style.synthetic_plan(plan_or_thinking, true);
             format!(
                 "{prefix_wire}{POST_THINK_TURN_OPEN_PREFILL}{think_body}</think>{POST_THINK_MODE_OPEN_FRAMING} {}]\n{}\n",
                 mode.as_str(),

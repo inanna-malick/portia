@@ -33,6 +33,13 @@ use portia_core::{
     PenOwner, PrefillSegmentKind,
 };
 
+fn recorded_prefill_ids(ids: Vec<u32>) -> Result<Vec<u32>> {
+    if ids.is_empty() {
+        return Err(CalibrationError::MissingPrefillIds.into());
+    }
+    Ok(ids)
+}
+
 /// Drive a single calibration capture turn without cross-turn KV slot caching
 /// (delegates to [`drive_calibration_turn_with_prefix_cache`] with `prefix_cache = None`).
 pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Sized>(
@@ -133,6 +140,16 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
                     cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
                 }
             }
+            CalibrationHistoryEntry::RecordedAssistantTurn(spans) => {
+                for span in spans.iter() {
+                    prefix_wire.push_str(&span.text);
+                }
+                if !is_cached_prefix {
+                    crate::wire::replay_wire_spans_into_worker(worker, spans.as_slice(), cur_disp)?;
+                }
+                hist_turn_idx += 1;
+                cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
+            }
             CalibrationHistoryEntry::ToolObs(obs_chunk) => {
                 prefix_wire.push_str(obs_chunk.as_str());
                 if !is_cached_prefix {
@@ -177,7 +194,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         capture,
     )?;
     let router_decision_layers = open_out.captured_layers;
-    let mut span0_tids = open_out.token_ids;
+    let mut span0_tids = recorded_prefill_ids(open_out.token_ids)?;
 
     // 2. Consume `<space><MODE>]` INCLUDING closing `]` (`tid = 60`) under `OrientTrunk`!
     let mode_header = canonical_mode_header_tokens_with_pieces(oracle_mode);
@@ -202,7 +219,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         KvPrefillDisposition::AppendIntraTurnKv,
         capture,
     )?;
-    let mut span1_tids = plan_open.token_ids;
+    let mut span1_tids = recorded_prefill_ids(plan_open.token_ids)?;
     let plan_outcome = step_calibration_plan(
         worker,
         oracle_mode,
@@ -233,7 +250,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
                 capture,
             )?;
             (
-                post_plan_out.token_ids,
+                recorded_prefill_ids(post_plan_out.token_ids)?,
                 post_plan_out.captured_layers,
                 post_plan_out.top_token_ids,
             )
@@ -280,7 +297,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         .ok_or(CalibrationError::EmptyForcedRouteSuffix)?;
     span2_tids.extend(body_tokens.tokens.iter().chain(preceding).map(|(id, _)| id));
     let mut span3_tids = vec![*last_id];
-    span3_tids.extend(close_out.token_ids);
+    span3_tids.extend(recorded_prefill_ids(close_out.token_ids)?);
 
     let payload_body_str: String = body_tokens.tokens.iter().map(|(_, p)| p.as_str()).collect();
     let mut spans = emit_replay_spans_for_turn_with_style(
@@ -350,7 +367,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         capture,
     )?;
     let router_decision_layers = mode_open_out.captured_layers;
-    let mut span1_tids = mode_open_out.token_ids;
+    let mut span1_tids = recorded_prefill_ids(mode_open_out.token_ids)?;
 
     // 4. Consume `<space><MODE>]` INCLUDING closing `]` (`tid = 60`) under `OrientTrunk` WITH `capture`!
     let mode_header = canonical_mode_header_tokens_with_pieces(oracle_mode);
@@ -379,7 +396,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         KvPrefillDisposition::AppendIntraTurnKv,
         capture,
     )?;
-    let mut span2_tids = post_plan_out.token_ids;
+    let mut span2_tids = recorded_prefill_ids(post_plan_out.token_ids)?;
     let mut prev_layers = post_plan_out.captured_layers;
     let mut prev_top_ids = post_plan_out.top_token_ids;
 
@@ -424,7 +441,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         .ok_or(CalibrationError::EmptyForcedRouteSuffix)?;
     span2_tids.extend(body_tokens.tokens.iter().chain(preceding).map(|(id, _)| id));
     let mut span3_tids = vec![*last_id];
-    span3_tids.extend(close_out.token_ids);
+    span3_tids.extend(recorded_prefill_ids(close_out.token_ids)?);
 
     let payload_body_str: String = body_tokens.tokens.iter().map(|(_, p)| p.as_str()).collect();
     let mut spans = emit_replay_spans_for_turn_with_style(
@@ -476,41 +493,36 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
 ) -> Result<String> {
     let untraced = CaptureRequest::none();
     let thinking_tokens = QwenThinkingTokens::for_family(worker.provenance().model_family().as_ref());
-    if let CalibrationPlanMode::TeacherForced {
-        plan_line,
-        plan_tokens,
-    } = &plan_mode
-    {
-        let body = thinking_tokens.checked_body(plan_line, &[])?;
-        if plan_tokens.is_empty() {
-            let suffix = if body.is_some() { "" } else { "</think>" };
-            let out = worker.prefill_untraced(
-                base_res,
-                PenOwner::HarnessPen,
-                NormalizedWireChunk::from_user_prompt_envelope(format!(
-                    "{POST_THINK_TURN_OPEN_PREFILL}{plan_line}{suffix}"
-                )),
-                KvPrefillDisposition::AppendIntraTurnKv,
-            )?;
-            span0_tids.extend(out.token_ids);
-            return Ok(body.unwrap_or(plan_line).to_owned());
-        }
-    }
-    span0_tids.extend(
-        worker
-            .prefill_untraced(
-                base_res,
-                PenOwner::HarnessPen,
-                NormalizedWireChunk::normalize(POST_THINK_TURN_OPEN_PREFILL, None),
-                KvPrefillDisposition::AppendIntraTurnKv,
-            )?
-            .token_ids,
-    );
+    let prefill = |worker: &mut W, text: &str| {
+        let out = worker.prefill_untraced(
+            base_res, PenOwner::HarnessPen,
+            NormalizedWireChunk::from_user_prompt_envelope(text),
+            KvPrefillDisposition::AppendIntraTurnKv,
+        )?;
+        recorded_prefill_ids(out.token_ids)
+    };
     match plan_mode {
-        CalibrationPlanMode::TeacherForced { plan_tokens, .. } => {
+        CalibrationPlanMode::TeacherForced { plan_line, plan_tokens } => {
+            let line_body = thinking_tokens.checked_body(&plan_line, &[])?;
+            if plan_tokens.is_empty() {
+                let suffix = if line_body.is_some() { "" } else { "</think>" };
+                span0_tids.extend(prefill(worker, &format!("{POST_THINK_TURN_OPEN_PREFILL}{plan_line}{suffix}"))?);
+                return Ok(line_body.unwrap_or(&plan_line).to_owned());
+            }
             let acc: String = plan_tokens.iter().map(|(_, piece)| piece.as_str()).collect();
             let ids: Vec<_> = plan_tokens.iter().map(|(tid, _)| *tid).collect();
             let body = thinking_tokens.checked_body(&acc, &ids)?;
+            for (index, (tid, piece)) in plan_tokens.iter().enumerate() {
+                thinking_tokens.validate_close_piece(*tid, piece)?;
+                if (*tid == thinking_tokens.think_close && index + 1 != ids.len())
+                    || (body.is_some() && index + 1 == ids.len() && piece.is_empty())
+                {
+                    return Err(portia_core::CoreProtocolError::BoundaryViolation(
+                        "teacher-forced token after </think>".into(),
+                    ).into());
+                }
+            }
+            span0_tids.extend(prefill(worker, POST_THINK_TURN_OPEN_PREFILL)?);
             for tid in ids {
                 let _ = worker.consume_token(base_res, PenOwner::PayloadPen, tid, &untraced)?;
                 span0_tids.push(tid);
@@ -518,16 +530,11 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             if let Some(body) = body {
                 return Ok(body.to_owned());
             }
-            let close_out = worker.prefill_untraced(
-                base_res,
-                PenOwner::HarnessPen,
-                NormalizedWireChunk::from_user_prompt_envelope("</think>"),
-                KvPrefillDisposition::AppendIntraTurnKv,
-            )?;
-            span0_tids.extend(close_out.token_ids);
+            span0_tids.extend(prefill(worker, "</think>")?);
             Ok(acc)
         }
         CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
+            span0_tids.extend(prefill(worker, POST_THINK_TURN_OPEN_PREFILL)?);
             let max_plan_tokens = max_plan_tokens.max(1);
             let active_slot = worker.active_kv_slot_id().to_string();
             let raw_req = GenerateRawTokensRequest {
@@ -549,7 +556,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                 Ok(reply) => {
                     span0_tids.extend_from_slice(&reply.emitted_token_ids);
                     if let Some(body) =
-                        thinking_tokens.checked_body(&reply.text, &reply.emitted_token_ids)?
+                        thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids)?
                     {
                         return Ok(body.to_owned());
                     }
@@ -584,6 +591,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                             portia_core::bpe::exact_thinking_body(&candidate)?;
                             break;
                         }
+                        thinking_tokens.validate_close_piece(sampled.token_id, &sampled.token_piece)?;
                         text.push_str(&sampled.token_piece);
                         let body = thinking_tokens.checked_body(&text, &[sampled.token_id])?;
                         worker.consume_token(
@@ -608,13 +616,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                 raw_think.push('\n');
                 "\n</think>"
             };
-            let close_out = worker.prefill_untraced(
-                base_res,
-                PenOwner::HarnessPen,
-                NormalizedWireChunk::from_user_prompt_envelope(close),
-                KvPrefillDisposition::AppendIntraTurnKv,
-            )?;
-            span0_tids.extend(close_out.token_ids);
+            span0_tids.extend(prefill(worker, close)?);
             Ok(raw_think)
         }
     }

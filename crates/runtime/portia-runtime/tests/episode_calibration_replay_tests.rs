@@ -3,6 +3,48 @@
 
 mod common;
 
+#[test]
+fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_keys() {
+    use portia_core::bpe::TOKEN_THINK_CLOSE;
+    use portia_runtime::{drive_calibration_turn_with_prefix_cache, CalibrationPrefixSlotCache};
+
+    let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+    worker.provenance.resolved_model_family = Some("Qwen/Qwen3.5-4B".into());
+    let mut cache = CalibrationPrefixSlotCache::new();
+    let obs = CalibrationHistoryEntry::ToolObs(ObservationWireChunk::from_tool_response_json(Mode::Probe, "{}"));
+    let prefix = vec![CalibrationHistoryEntry::UserPrompt("Inspect".into()), CalibrationHistoryEntry::AssistantTurn {
+        mode: Mode::Probe, plan: "\n".into(), payload: "SHOW TABLES;".into(),
+    }, obs.clone()];
+    let capture = |worker: &mut ScriptedWorker, cache: &mut CalibrationPrefixSlotCache, history: &[CalibrationHistoryEntry], plan_mode| {
+        drive_calibration_turn_with_prefix_cache(worker, Some(cache), history.len() / 2, history, Mode::Probe, plan_mode,
+            ForcedPayloadSpec::PreTokenized { body_tokens: vec![(601, "SHOW TABLES;".into())], close_tag_tokens: vec![(602, "\n</sql>".into())] },
+            &CaptureRequest::none()).unwrap()
+    };
+
+    let mut branches = Vec::new();
+    for close_id in [TOKEN_THINK_CLOSE, 991] {
+        worker.samples.extend([(TOKEN_NEWLINE, "\n".into(), vec![]), (close_id, "</think>".into(), vec![])]);
+        let turn = capture(&mut worker, &mut cache, &prefix, CalibrationPlanMode::OnPolicy { max_plan_tokens: 2 });
+        assert_eq!(turn.spans[0].token_ids, [100, TOKEN_NEWLINE, TOKEN_NEWLINE, close_id]);
+        let expected: Vec<_> = turn.spans.iter().map(|span| (span.resolved_bank, span.token_ids.clone())).collect();
+        let mut history = prefix.clone();
+        let text = turn.full_turn_wire.clone();
+        history.extend([turn.into_history_entry(), obs.clone()]);
+        branches.push((text, history, expected));
+    }
+    assert_eq!(branches[0].0, branches[1].0);
+    for (_, history, expected) in &branches {
+        worker.ops.clear();
+        let followup = CalibrationPlanMode::TeacherForced { plan_line: "verify".into(), plan_tokens: vec![] };
+        capture(&mut worker, &mut cache, history, followup);
+        let replayed: Vec<_> = worker.ops.iter().filter_map(|op| {
+            if let RecordedOp::ReplayBatches { bank, batches, .. } = op { Some(batches.iter().map(|ids| (*bank, ids.clone()))) } else { None }
+        }).flatten().collect();
+        assert_eq!(&replayed, expected);
+    }
+    assert_eq!(cache.len(), 3);
+}
+
 use common::{MockDomainEnv, RecordedOp, ScriptedWorker};
 use portia_core::bpe::{
     TOKEN_CLOSE_BRACKET, TOKEN_CONT_K, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE, TOKEN_SPACE_AS,

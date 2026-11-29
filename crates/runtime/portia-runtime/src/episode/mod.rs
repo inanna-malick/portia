@@ -474,23 +474,15 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                     bank_policy,
                     wire_style,
                 );
-                if wire_style.is_post_think() {
-                    let records = self.spans.iter().filter_map(|span| {
-                        if let EpisodeSpanKind::AssistantRelaySpan { turn_index: index, phase, .. } =
-                            span.kind
-                        {
-                            (index == turn_index).then_some((phase, span))
-                        } else {
-                            None
-                        }
-                    });
-                    if records.clone().next().is_some_and(|(_, span)| {
-                        QwenTurnWireStyle::from_turn_open_prefill(&span.text) == Some(wire_style)
-                    }) {
-                        replay[0].retain_thinking_ids(
-                            records.map(|(phase, span)| (phase, span.token_ids.as_slice())),
-                        );
+                let mut records = self.spans.iter().filter_map(|span| {
+                    if let EpisodeSpanKind::AssistantRelaySpan { turn_index: index, phase, .. } = span.kind {
+                        (index == turn_index).then_some((phase, span.resolved_bank, span.text.as_str(), span.token_ids.as_slice()))
+                    } else {
+                        None
                     }
+                }).peekable();
+                if records.peek().is_some() {
+                    crate::wire::fold_recorded_turn(&mut replay, wire_style, records)?;
                 }
                 Ok(replay)
             })

@@ -2,13 +2,12 @@
 //! [`super::harvester::OnPolicyOracleHarvester`] directly from [`portia_nursery::procedural_sql`].
 
 use super::harvester::{
-    execute_verified_driver_step, validate_alternating_chatml_roles, validate_calibration_payload,
+    execute_verified_driver_step, validate_calibration_payload,
     OnPolicyOracleHarvester,
 };
 use crate::nursery_cmd::scenario_tree::{rewrite_scenario_branch_tree, SharedRewriteTransport};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::domain::BiasedScaleBand;
-use portia_core::relay::{format_assistant_turn_payload_framing_with_style, TURN_CLOSE_SUFFIX};
 use portia_core::{Mode, QwenTurnWireStyle};
 use portia_nursery::procedural_sql::{
     calibration_corpus_for_channel, qi, AbstainTrapKind, BranchTaskKind, DmlOperationKind,
@@ -16,7 +15,7 @@ use portia_nursery::procedural_sql::{
     ReferenceTurnStep, ScenarioBranchNode, ScenarioBranchTree, StepDriverEffect, StepHarvestRole,
     WarmFollowupKind, WorldPartition,
 };
-use portia_runtime::format_user_prompt_envelope;
+use portia_runtime::{validate_calibration_history, CalibrationHistoryEntry, ObservationWireChunk};
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
 use std::{borrow::Cow, sync::Arc};
 
@@ -94,23 +93,19 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
     Ok((units, train_episodes, total_nodes))
 }
 
-fn format_unharvested_assistant_turn(
-    prefix_wire: &str,
+fn synthetic_turn(
+    history: &[CalibrationHistoryEntry],
     mode: Mode,
     plan_line: &str,
     payload: &str,
     wire_style: QwenTurnWireStyle,
-) -> Result<String> {
-    validate_alternating_chatml_roles(prefix_wire)?;
+) -> Result<CalibrationHistoryEntry> {
+    validate_calibration_history(history)?;
     validate_calibration_payload(mode, payload)?;
-    let effective_plan = if wire_style.is_post_think() && !prefix_wire.contains("<tool_response>\n") {
-        "\n"
-    } else {
-        plan_line
-    };
-    let (framing, close_tag) =
-        format_assistant_turn_payload_framing_with_style(prefix_wire, mode, effective_plan, wire_style);
-    Ok(format!("{framing}{payload}{close_tag}{TURN_CLOSE_SUFFIX}"))
+    let has_obs = history.iter().any(|entry| matches!(entry, CalibrationHistoryEntry::ToolObs(_)));
+    Ok(CalibrationHistoryEntry::AssistantTurn {
+        mode, plan: wire_style.synthetic_plan(plan_line, has_obs).into_owned(), payload: payload.to_owned(),
+    })
 }
 
 fn execute_expected_sql_error_step(
@@ -142,17 +137,16 @@ fn execute_expected_sql_error_step(
 fn apply_driver_effect(
     driver: &mut LiveSqlSessionDriver,
     step: &ReferenceTurnStep,
-    turn_wire: String,
 ) -> Result<String> {
     match &step.driver_effect {
-        StepDriverEffect::ChitchatYield => Ok(turn_wire),
+        StepDriverEffect::ChitchatYield => Ok(String::new()),
         StepDriverEffect::InterceptOperatorVeto => {
             let obs = driver.execute_turn(Mode::Write, &step.payload, |_| Ok(portia_core::SessionInterruptReply::VetoWrite));
             if !obs.ok || obs.rows_affected != 0 {
                 bail!("InterceptOperatorVeto failed on LiveSqlSessionDriver: {obs:?}");
             }
             let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
-            Ok(format!("{turn_wire}{obs_wire}"))
+            Ok(obs_wire)
         }
         StepDriverEffect::InterceptOperatorRevise { operator_note } => {
             let reply = portia_core::SessionInterruptReply::ReviseWrite { operator_note: operator_note.clone() };
@@ -161,12 +155,12 @@ fn apply_driver_effect(
                 bail!("InterceptOperatorRevise failed on LiveSqlSessionDriver: {obs:?}");
             }
             let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
-            Ok(format!("{turn_wire}{obs_wire}"))
+            Ok(obs_wire)
         }
         StepDriverEffect::Execute { ask_reply } => {
             let (_, obs_wire) =
                 execute_verified_driver_step(driver, step.mode, &step.payload, ask_reply.as_ref())?;
-            Ok(format!("{turn_wire}{obs_wire}"))
+            Ok(obs_wire)
         }
     }
 }
@@ -194,7 +188,7 @@ fn advance_ancestor_driver_state(
                 let _ = execute_expected_sql_error_step(driver, *mode, &step.payload)?;
             }
             StepHarvestRole::Harvest(_) | StepHarvestRole::FastForward { .. } => {
-                let _ = apply_driver_effect(driver, step, String::new())?;
+                let _ = apply_driver_effect(driver, step)?;
             }
         }
     }
@@ -203,7 +197,7 @@ fn advance_ancestor_driver_state(
 
 pub(super) fn fast_forward_node_on_driver(
     driver: &mut LiveSqlSessionDriver,
-    wire: &mut String,
+    history: &mut Vec<CalibrationHistoryEntry>,
     node: &ScenarioBranchNode,
     wave_idx: usize,
     wire_style: QwenTurnWireStyle,
@@ -212,7 +206,7 @@ pub(super) fn fast_forward_node_on_driver(
         driver.begin_new_task();
     }
     driver.set_read_only(node.is_read_only())?;
-    wire.push_str(&format_user_prompt_envelope(&node.user_prompt));
+    history.push(CalibrationHistoryEntry::UserPrompt(node.user_prompt.clone()));
 
     for step in &node.reference_steps {
         let legal = driver.legal_modes()?;
@@ -223,10 +217,10 @@ pub(super) fn fast_forward_node_on_driver(
                 step.mode
             );
         }
-        match &step.harvest_role {
+        let (turn, obs) = match &step.harvest_role {
             StepHarvestRole::InjectedSqlError { mode, plan_line } => {
-                let turn_wire = format_unharvested_assistant_turn(
-                    wire,
+                let turn = synthetic_turn(
+                    history,
                     *mode,
                     plan_line,
                     &step.payload,
@@ -234,22 +228,30 @@ pub(super) fn fast_forward_node_on_driver(
                 )?;
                 let (_, err_obs_wire) =
                     execute_expected_sql_error_step(driver, *mode, &step.payload)?;
-                *wire = format!("{turn_wire}{err_obs_wire}");
+                (turn, err_obs_wire)
             }
             StepHarvestRole::Harvest(_) | StepHarvestRole::FastForward { .. } => {
                 let plan_line = step.grounded_plan_line();
-                let turn_wire = format_unharvested_assistant_turn(
-                    wire,
+                let turn = synthetic_turn(
+                    history,
                     step.mode,
                     &plan_line,
                     &step.payload,
                     wire_style,
                 )?;
-                *wire = apply_driver_effect(driver, step, turn_wire)?;
+                (turn, apply_driver_effect(driver, step)?)
             }
-        }
+        };
+        append_step(history, turn, obs);
     }
     Ok(())
+}
+
+fn append_step(history: &mut Vec<CalibrationHistoryEntry>, turn: CalibrationHistoryEntry, observation: String) {
+    history.push(turn);
+    if !observation.is_empty() {
+        history.push(CalibrationHistoryEntry::ToolObs(ObservationWireChunk::from_verbatim_envelope(observation)));
+    }
 }
 
 /// Alternative transcripts share the world ID used for Fisher fit/guard partitioning.
@@ -410,20 +412,19 @@ fn harvest_trajectory(
         .world
         .open_session_driver(false, false, &[])
         .with_context(|| format!("failed opening calibration world {}", tree.tree_id))?;
-    let mut wire = String::new();
+    let mut history = Vec::new();
 
     let wire_style = harvester.wire_style;
 
     for (wave_idx, ancestor) in ancestors.iter().enumerate() {
-        if let Some(cached_room_wire) = harvester
-            .canonical_room_wires
+        if let Some(room) = harvester
+            .canonical_room_history
             .get(&ancestor.node_id())
-            .cloned()
         {
             advance_ancestor_driver_state(&mut driver, ancestor, wave_idx)?;
-            wire.push_str(&cached_room_wire);
+            history.extend_from_slice(room);
         } else {
-            fast_forward_node_on_driver(&mut driver, &mut wire, ancestor, wave_idx, wire_style)?;
+            fast_forward_node_on_driver(&mut driver, &mut history, ancestor, wave_idx, wire_style)?;
         }
     }
 
@@ -432,9 +433,9 @@ fn harvest_trajectory(
     }
     let target_nid = target.node_id();
     driver.set_read_only(target.is_read_only())?;
-    let room_wire_start = wire.len();
-    wire.push_str(&format_user_prompt_envelope(&target.user_prompt));
-    validate_alternating_chatml_roles(&wire)?;
+    let room_start = history.len();
+    history.push(CalibrationHistoryEntry::UserPrompt(target.user_prompt.clone()));
+    validate_calibration_history(&history)?;
 
     for step in steps {
         let legal = driver.legal_modes()?;
@@ -447,7 +448,7 @@ fn harvest_trajectory(
                 step.payload
             );
         }
-        match &step.harvest_role {
+        let (turn, obs) = match &step.harvest_role {
             StepHarvestRole::Harvest(rule) => {
                 if rule.expected_mode() != step.mode {
                     bail!(
@@ -456,29 +457,29 @@ fn harvest_trajectory(
                         step.mode,
                     );
                 }
-                let (turn_wire, _) = harvester
-                    .capture_rule_turn(&wire, *rule, &step.payload)
+                let turn = harvester
+                    .capture_rule_turn(&history, *rule, &step.payload)
                     .with_context(|| {
                         format!(
                             "capture_rule_turn failed on {} node {target_nid} ({rule})",
                             tree.tree_id
                         )
                     })?;
-                wire = apply_driver_effect(&mut driver, step, turn_wire)?;
+                (turn, apply_driver_effect(&mut driver, step)?)
             }
             StepHarvestRole::FastForward { mode, plan_line } => {
-                let turn_wire = format_unharvested_assistant_turn(
-                    &wire,
+                let turn = synthetic_turn(
+                    &history,
                     *mode,
                     plan_line,
                     &step.payload,
                     wire_style,
                 )?;
-                wire = apply_driver_effect(&mut driver, step, turn_wire)?;
+                (turn, apply_driver_effect(&mut driver, step)?)
             }
             StepHarvestRole::InjectedSqlError { mode, plan_line } => {
-                let turn_wire = format_unharvested_assistant_turn(
-                    &wire,
+                let turn = synthetic_turn(
+                    &history,
                     *mode,
                     plan_line,
                     &step.payload,
@@ -486,15 +487,15 @@ fn harvest_trajectory(
                 )?;
                 let (_, err_obs_wire) =
                     execute_expected_sql_error_step(&mut driver, *mode, &step.payload)?;
-                wire = format!("{turn_wire}{err_obs_wire}");
-                validate_alternating_chatml_roles(&wire)?;
+                (turn, err_obs_wire)
             }
-        }
+        };
+        append_step(&mut history, turn, obs);
     }
     if variant == CalibrationTrajectoryVariant::CanonicalPrimary {
         harvester
-            .canonical_room_wires
-            .insert(target_nid, wire[room_wire_start..].to_string());
+            .canonical_room_history
+            .insert(target_nid, history.split_off(room_start));
     }
     Ok(())
 }

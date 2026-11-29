@@ -84,7 +84,7 @@ impl<'de> Deserialize<'de> for CaptureBoundary {
 }
 
 /// Typed multi-turn calibration history entry replacing flatten-then-rescan ChatML prefix splitting.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CalibrationHistoryEntry {
     UserPrompt(String),
     AssistantTurn {
@@ -92,6 +92,7 @@ pub enum CalibrationHistoryEntry {
         plan: String,
         payload: String,
     },
+    RecordedAssistantTurn(std::sync::Arc<[EpisodeWireSpan; 4]>),
     ToolObs(ObservationWireChunk),
 }
 
@@ -113,6 +114,11 @@ pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Resu
     }
     let mut prev_user = false;
     for (idx, entry) in history.iter().enumerate() {
+        if let CalibrationHistoryEntry::RecordedAssistantTurn(spans) = entry {
+            if spans.iter().any(|span| !span.text.is_empty() && span.token_ids.is_empty()) {
+                return Err(CalibrationError::MissingPrefillIds.into());
+            }
+        }
         let is_user = entry.is_user_role();
         if idx > 0 && is_user == prev_user {
             let role = if is_user { "user" } else { "assistant" };
@@ -273,6 +279,19 @@ pub struct CalibrationTurnCapture {
     pub payload_rows: Vec<CapturedPayloadBoundaryRow>,
     pub full_turn_wire: String,
     pub spans: [EpisodeWireSpan; 4],
+}
+
+impl CalibrationTurnCapture {
+    #[must_use]
+    pub fn into_history_entry(self) -> CalibrationHistoryEntry {
+        let mut spans = self.spans;
+        for (collapsed_index, span) in spans.iter_mut().enumerate() {
+            span.kind = crate::wire::EpisodeSpanKind::AssistantCollapsedSpan { turn_index: 0, collapsed_index };
+            span.captured_layers.clear();
+            span.captured_sites.clear();
+        }
+        CalibrationHistoryEntry::RecordedAssistantTurn(spans.into())
+    }
 }
 
 /// Classify structural payload boundary positions across `body_tokens ++ close_tag_tokens`

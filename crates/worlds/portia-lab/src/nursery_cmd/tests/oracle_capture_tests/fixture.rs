@@ -183,6 +183,7 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
     std::fs::create_dir_all(dir).expect("create mock worker dir");
     let trees = calibration_corpus_for_channel(channel, None, max_episodes, seed, None);
     let mut route_map: BTreeMap<String, (std::collections::BTreeSet<usize>, usize)> = BTreeMap::new();
+    let mut payloads = std::collections::BTreeSet::new();
 
     for tree in &trees {
         for node in &tree.nodes {
@@ -206,6 +207,7 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
                     .zip(harvested_payloads)
                 {
                     assert_eq!(rule_a, &rule_b);
+                    payloads.insert((rule_b.expected_mode().as_str(), payload.trim_end_matches('\n').to_owned()));
                     let rule_idx = EpistemicRuleTag::ALL
                         .iter()
                         .position(|r| r == rule_a)
@@ -230,14 +232,22 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
 
     let map_path = dir.join("procedural_route_map.json");
     let py_path = dir.join("procedural_oracle_mock_worker.py");
-    std::fs::write(&map_path, serde_json::to_vec(&route_map).unwrap()).unwrap();
+    let header_pieces: BTreeMap<_, _> = Mode::ALL.into_iter()
+        .flat_map(portia_runtime::canonical_mode_header_tokens_with_pieces).collect();
+    std::fs::write(&map_path, serde_json::to_vec(&(route_map, payloads, header_pieces)).unwrap()).unwrap();
     std::fs::write(&py_path, PROCEDURAL_MOCK_WORKER_PY).unwrap();
     format!("python3 {:?} {:?}", py_path, map_path)
 }
 
 const PROCEDURAL_MOCK_WORKER_PY: &str = r####"import hashlib, json, sys
 
-ROUTE_MAP = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+ROUTE_MAP, payloads, header_pieces = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+payload_indices = {tuple(key): index for index, key in enumerate(payloads)}
+pieces = {int(tid): piece.encode() for tid, piece in header_pieces.items()}
+pieces.update({198: b"\n", 201: b" Extra sentence."})
+byte_base = 37000
+pieces.update({byte_base + byte: bytes([byte]) for byte in range(256)})
+payload_ids = [tid for tid in range(1000, byte_base) if tid not in pieces]
 D = 80
 RULE_DIMS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27]
 OPEN_CURSOR = "<|im_start|>assistant\n<think>\n[MODE:"
@@ -316,6 +326,11 @@ for raw_line in sys.stdin:
         if req.get("reset_kv"):
             kv_slots[active_slot] = ""
         txt = req.get("text", "")
+        if req.get("token_batches"):
+            tids = [tid for batch in req["token_batches"] for tid in batch]
+            txt = b"".join(pieces[tid] for tid in tids).decode()
+        else:
+            tids = [byte_base + byte for byte in txt.encode()]
         kv_slots[active_slot] += txt
         session_text = kv_slots[active_slot]
         cap_layers = req.get("capture_layers") or []
@@ -342,13 +357,15 @@ for raw_line in sys.stdin:
                     top_ids = [200, 220, 221, 222]
                 else:
                     captured[lk], top_ids = payload_layer_state(35 + mode_idx), [200]
-        resp = {"status": "prefilled", "token_ids": [1, 2], "captured_layers": captured, "top_token_ids": top_ids}
+        resp = {"status": "prefilled", "token_ids": tids, "captured_layers": captured, "top_token_ids": top_ids}
     elif op == "sample_token":
         phase = req.get("phase")
         if phase == "PlanBody":
             if plan_step == 0:
                 plan_step, cur_next_idx, cur_next_top = 1, 66, [201]
-                resp = {"status": "sampled_token", "token_id": 301, "token_piece": f" Execute on-policy {cur_mode} step.", "token_ids": [301], "top_token_ids": [301, 200]}
+                tid, piece = 310 + MODES.index(cur_mode), f" Execute on-policy {cur_mode} step."
+                pieces[tid] = piece.encode()
+                resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": [tid], "top_token_ids": [tid, 200]}
             else:
                 cur_next_idx, cur_next_top = 67, [200]
                 resp = {"status": "sampled_token", "token_id": 201, "token_piece": " Extra sentence.", "token_ids": [201], "top_token_ids": [201, 198]}
@@ -376,12 +393,18 @@ for raw_line in sys.stdin:
                         lit_queue = [(217, target[:6], 49, comp), (218, rest_sel[:sp_end], 69, [200]), (101, rest_sel[sp_end:], 28 + mode_idx, [200])]
                 else:
                     lit_queue = [(100 + mode_idx, target, 28 + mode_idx, [200])]
+                if not target.startswith("\n</"):
+                    base = 4 * payload_indices[cur_mode, target]
+                    lit_queue = [(tid if tid in (220, 221, 222) else payload_ids[base + pos], piece, dim, top)
+                                 for pos, (tid, piece, dim, top) in enumerate(lit_queue)]
             tid, piece, cur_next_idx, cur_next_top = lit_queue.pop(0)
+            assert pieces.setdefault(tid, piece.encode()) == piece.encode()
             resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": [tid], "top_token_ids": [200]}
         else:
             resp = {"status": "error", "message": f"unexpected phase {phase!r}"}
     elif op == "consume_token":
         tid, pen, cap_layers = int(req["token_id"]), req.get("pen"), req.get("capture_layers") or []
+        kv_slots[active_slot] += pieces[tid].decode()
         captured, top_ids = {}, []
         if pen == "RouterPen":
             cur_mode = FIRST_TIDS.get(tid, cur_mode)

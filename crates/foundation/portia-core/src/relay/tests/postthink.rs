@@ -238,6 +238,14 @@ fn verify_single_pen_schedule_rejects_hybrid_and_malformed_post_think_mixtures()
         .unwrap();
     let post_done = post_relay.into_completed_turn(|_| vec![6]).unwrap();
     verify_single_pen_schedule(&post_done.spans).unwrap();
+    let mut extra = post_done.spans.clone();
+    extra.insert(2, extra[1].clone());
+    extra[2].text.clear();
+    extra[2].token_ids = vec![77];
+    for (index, span) in extra.iter_mut().enumerate() {
+        span.step_index = index;
+    }
+    assert!(verify_single_pen_schedule(&extra).unwrap_err().to_string().contains("after exact </think>"));
 
     // 1. Hybrid: TurnOpenPrefill under OrientTrunk followed by ThinkingBody must fail.
     let mut bad_open_bank = post_done.spans.clone();
@@ -353,7 +361,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
     let step2 = c1
         .resume(SampleTokenReply {
             token_id: TOKEN_THINK_CLOSE,
-            token_piece: "Quick check.\n</think>".to_string(),
+            token_piece: "</think>".to_string(),
             token_ids: vec![TOKEN_THINK_CLOSE],
         })
         .unwrap();

@@ -433,31 +433,38 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
     )
     .expect("checkpoint lineage");
     let checkpoint_wire: String = frontier.wire_history.iter().map(|s| s.text.as_str()).collect();
+    let post = crate::nursery_cmd::scenario_tree::node_runner::synthesize_checkpoint_lineage_with_style(
+        &tree, deep_node.node_id(), &BankResolutionPolicy::default(), portia_core::QwenTurnWireStyle::PostThinkDirect,
+    ).unwrap();
+    let openers: Vec<_> = post.wire_history.iter().filter(|span| matches!(
+        span.kind, portia_runtime::EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index: 0, .. }
+    )).collect();
+    assert_eq!(openers[0].text, portia_core::relay::POST_THINK_COLD_EMPTY_OPEN_PREFILL);
+    assert!(openers.iter().skip(1).any(|span| span.text != openers[0].text));
+    assert!(openers.iter().all(|span| span.requested_bank == portia_core::CartridgeBank::Base && span.token_ids.is_empty()));
 
     let lineage = tree.lineage_to(deep_node.node_id()).unwrap();
     let ancestors = &lineage[..lineage.len() - 1];
     let mut ff_driver = tree.world.open_session_driver(false, false, &[]).unwrap();
-    let mut ff_wire = String::new();
+    let mut ff_history = Vec::new();
     for (wave_idx, anc) in ancestors.iter().enumerate() {
         super::procedural::fast_forward_node_on_driver(
             &mut ff_driver,
-            &mut ff_wire,
+            &mut ff_history,
             anc,
             wave_idx,
             portia_core::QwenTurnWireStyle::PreThinkWithPlan,
         )
         .expect("fast_forward_node_on_driver");
     }
-    assert_eq!(
-        ff_wire, checkpoint_wire,
-        "fast_forward_node_on_driver must match synthesize_checkpoint_lineage byte-for-byte"
-    );
+    ff_history.push(portia_runtime::CalibrationHistoryEntry::UserPrompt(deep_node.user_prompt.clone()));
 
     let replay = replay_lineage_on_live_driver(&tree, deep_node.node_id()).expect("live replay");
     let expected_target_entry = format!(
         "{checkpoint_wire}{}",
         portia_runtime::format_user_prompt_envelope(&deep_node.user_prompt)
     );
+    assert_eq!(ff_history, super::harvester::parse_chatml_history_entries(&expected_target_entry).unwrap());
     assert!(
         replay
             .harvested_prefixes
@@ -483,7 +490,7 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
 fn harvester_records_row_token_ids_and_explicit_result_pos2_empty_vs_nonempty_indices() {
     use super::harvester::OnPolicyOracleHarvester;
     use portia_core::bpe::TOKEN_SPACE_RESULT;
-    use portia_runtime::{format_user_prompt_envelope, StdioQwenWorkerClient};
+    use portia_runtime::{CalibrationHistoryEntry, StdioQwenWorkerClient};
 
     let tmp = tempfile::tempdir().unwrap();
     let py = tmp.path().join("result_pos2_mock.py");
@@ -549,7 +556,7 @@ for line in sys.stdin:
     let mut worker =
         StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {:?}", py)).expect("spawn worker");
     let mut h = OnPolicyOracleHarvester::new_with_aux_layer(&mut worker, None, 22, 8, 8);
-    let prefix = format_user_prompt_envelope("Summarize query result.");
+    let prefix = [CalibrationHistoryEntry::UserPrompt("Summarize query result.".into())];
 
     h.capture_rule_turn(
         &prefix,

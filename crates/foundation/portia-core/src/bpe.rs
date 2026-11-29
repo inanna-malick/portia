@@ -83,6 +83,21 @@ impl QwenThinkingTokens {
         id == self.im_end || id == self.endoftext || id == self.im_start
     }
 
+    pub fn validate_close_piece(self, id: u32, piece: &str) -> Result<(), CoreProtocolError> {
+        if id == self.think_close && piece != "</think>" {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "thinking close token {id} must decode to </think>, got {piece:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn checked_raw_body<'a>(self, text: &'a str, ids: &[u32]) -> Result<Option<&'a str>, CoreProtocolError> {
+        self.checked_body(text, ids).map_err(|err| CoreProtocolError::BoundaryViolation(format!(
+            "{err}; raw batch already advanced KV: restore the pre-turn prefix or reset KV before retrying"
+        )))
+    }
+
     pub fn checked_body<'a>(
         self,
         text: &'a str,

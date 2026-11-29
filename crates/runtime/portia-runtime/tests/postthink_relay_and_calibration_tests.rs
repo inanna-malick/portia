@@ -346,7 +346,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     verify_single_pen_schedule(&fallback_turn.spans).unwrap();
 
     // Replay parity check:
-    let replay = emit_replay_spans_for_completed_turn(0, &fast_turn, &BankResolutionPolicy::AllRequestedMounted);
+    let replay = emit_replay_spans_for_completed_turn(0, &fast_turn, &BankResolutionPolicy::AllRequestedMounted).unwrap();
     let replay_concat: String = replay.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(replay_concat, fast_turn.full_wire_text);
     assert_eq!(replay[0].requested_bank, CartridgeBank::Base);
@@ -625,6 +625,7 @@ fn first_relay_turn_tracks_tool_evidence_in_preserved_kv_only() {
         assert!(machine.kv_has_tool_obs());
         assert_eq!(worker.last_raw_req.is_some(), warm);
         assert_eq!(machine.events()[0].plan, if warm { "خبار" } else { "\n" });
+        assert!(machine.turn_replay_spans_with_style(&policy, QwenTurnWireStyle::PreThinkWithPlan).is_err());
         if !warm {
             let open = (
                 CartridgeBank::Base,
@@ -741,6 +742,14 @@ fn probe_payload() -> ForcedPayloadSpec {
 
 #[test]
 fn calibration_rejects_crossing_before_prefill_or_consume() {
+    for tokens in [vec![(TOKEN_THINK_CLOSE, "note")], vec![(TOKEN_THINK_CLOSE, "</think>"), (301, "")], vec![(302, "</think>"), (301, "")]] {
+        let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::AllRequestedMounted, RawMode::Unsupported);
+        let plan = CalibrationPlanMode::TeacherForced { plan_line: "note".into(), plan_tokens: tokens.into_iter().map(|(id, piece)| (id, piece.into())).collect() };
+        let err = drive_teacher_forced_or_on_policy_capture_turn(&mut worker, 0, &[CalibrationHistoryEntry::UserPrompt("Inspect".into())],
+            Mode::Probe, plan, probe_payload(), &CaptureRequest::none()).unwrap_err();
+        assert!(matches!(err.downcast_ref::<CoreProtocolError>(), Some(CoreProtocolError::BoundaryViolation(_))));
+        assert!(worker.consumes.is_empty());
+    }
     for tail in ["\n", "\n[MODE:"] {
         let crossing = format!("note</think>{tail}");
         for plan_mode in [
@@ -821,7 +830,7 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
             assert_eq!(result.unwrap().generated_plan_line, "خبار");
             let (turn, _) = live.unwrap();
             assert_eq!(turn.plan, "خبار");
-            let replay = emit_replay_spans_for_completed_turn(0, &turn, &worker.policy);
+            let replay = emit_replay_spans_for_completed_turn(0, &turn, &worker.policy).unwrap();
             let mut target = common::ScriptedWorker::new(worker.policy.clone());
             portia_runtime::replay_wire_spans_into_worker(&mut target, &replay, KvPrefillDisposition::ResetSessionKv).unwrap();
             assert!(matches!(&target.ops[0], common::RecordedOp::ReplayBatches { bank: CartridgeBank::Base, batches, .. }
@@ -832,6 +841,7 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
             assert!(worker.consumes.iter().all(|entry| entry.2 != TOKEN_IM_END));
         } else {
             for err in [result.unwrap_err(), live.unwrap_err()] {
+                assert!(err.to_string().contains("restore the pre-turn prefix or reset KV"));
                 assert!(matches!(
                     err.downcast_ref::<CoreProtocolError>(),
                     Some(CoreProtocolError::BoundaryViolation(_))
@@ -893,9 +903,17 @@ proptest! {
         );
         let concat: String = spans.iter().map(|s| s.text.as_str()).collect();
         prop_assert_eq!(&concat, &completed.full_wire_text);
-        let mut recorded = emit_replay_spans_for_completed_turn(0, &completed, &policy);
-        prop_assert_eq!(std::mem::take(&mut recorded[0].token_ids), vec![1, 2, TOKEN_THINK_CLOSE]);
-        prop_assert_eq!(&spans, &recorded);
+        let recorded = emit_replay_spans_for_completed_turn(0, &completed, &policy).unwrap();
+        let live_ids: Vec<_> = completed.spans.iter().flat_map(|span| span.token_ids.iter().map(|id| (span.consumer_bank, id))).collect();
+        let replay_ids: Vec<_> = recorded.iter().flat_map(|span| span.token_ids.iter().map(|id| (span.resolved_bank, id))).collect();
+        prop_assert_eq!(live_ids, replay_ids);
+        prop_assert_eq!(recorded.iter().map(|span| span.text.as_str()).collect::<String>(), &completed.full_wire_text[..]);
+        prop_assert!(portia_runtime::wire::emit_replay_spans_for_completed_turn_with_style(0, &completed, &policy, QwenTurnWireStyle::PreThinkWithPlan).is_err());
+        let mut partial = completed.clone();
+        partial.spans[0].token_ids.clear();
+        let fallback = emit_replay_spans_for_completed_turn(0, &partial, &policy).unwrap();
+        prop_assert!(fallback[0].token_ids.is_empty());
+        prop_assert_eq!(&fallback[0].text, &spans[0].text);
 
         // Verify JSON-RPC WorkerRequest::Prefill round-trip preserves every PostThinkDirect span verbatim!
         for s in &spans {

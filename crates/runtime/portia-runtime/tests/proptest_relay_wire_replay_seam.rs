@@ -208,7 +208,7 @@ proptest! {
 
         // 2. Single-turn 4-span replay byte-exactness + JSON-RPC serde round-trip invariance!
         let policy = BankResolutionPolicy::AllRequestedMounted;
-        let turn_spans = emit_replay_spans_for_completed_turn(0, &fine, &policy);
+        let turn_spans = emit_replay_spans_for_completed_turn(0, &fine, &policy).unwrap();
         let replay_turn_wire: String = turn_spans.iter().map(|s| s.text.as_str()).collect();
         prop_assert_eq!(&fine.full_wire_text, &replay_turn_wire);
 

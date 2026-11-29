@@ -149,6 +149,8 @@ pub enum CalibrationError {
     EmptyGeneratedPlan,
     #[error("empty forced route suffix")]
     EmptyForcedRouteSuffix,
+    #[error("worker returned no token IDs for a nonempty calibration prefill; cannot record exact replay")]
+    MissingPrefillIds,
     #[error("{0}")]
     BpeBoundary(#[from] CoreProtocolError),
 }

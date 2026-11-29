@@ -306,11 +306,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
                 .iter()
                 .any(|s| matches!(s.kind, portia_runtime::EpisodeSpanKind::ToolObservation { .. }));
             for ev in &mut anc_events {
-                if !has_obs {
-                    ev.plan = "\n".to_string();
-                } else if !ev.plan.is_empty() && !ev.plan.ends_with('\n') {
-                    ev.plan.push('\n');
-                }
+                ev.plan = wire_style.synthetic_plan(&ev.plan, has_obs).into_owned();
                 if ev.continues_with_tool_observation() {
                     has_obs = true;
                 }

@@ -193,14 +193,14 @@ where
                 };
                 match worker.generate_raw_tokens(raw_req) {
                     Ok(reply) => {
-                        let body = thinking_tokens.checked_body(&reply.text, &reply.emitted_token_ids)?;
+                        let body = thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids)?;
                         let close_id = match (body, reply.raw_stop_token_id)
                         {
                             (Some(_), _) => None,
                             (None, Some(id)) if id == thinking_tokens.think_close => Some(id),
                             (None, Some(other_stop)) => {
                                 return Err(CoreProtocolError::BoundaryViolation(format!(
-                                    "unclosed <think> in ThinkingBody: stop token {other_stop} emitted before </think>"
+                                    "unclosed <think> in ThinkingBody: stop token {other_stop} emitted before </think>; restore the pre-turn prefix or reset KV before retrying"
                                 )).into());
                             }
                             (None, None) => {

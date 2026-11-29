@@ -17,7 +17,7 @@ const CALIBRATION_PREFIX_SLOT_NAMES: [&str; MAX_CALIBRATION_PREFIX_SLOTS] = [
     "cal_pfx_5",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct CachedPrefixSlotEntry {
     slot_id: String,
     entries: Vec<CalibrationHistoryEntry>,

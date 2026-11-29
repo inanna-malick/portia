@@ -298,6 +298,9 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
                 }
             }
             RelayPhase::ThinkingBody => {
+                if thinking_text.ends_with("</think>") {
+                    return Err(violation(idx, "ThinkingBody after exact </think> close"));
+                }
                 if span.pen != PenOwner::PayloadPen
                     || span.producer_bank != Some(CartridgeBank::Base)
                     || span.consumer_bank != CartridgeBank::Base

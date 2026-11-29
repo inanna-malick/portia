@@ -2,6 +2,7 @@
 //! veto/revise breakpoint envelopes, and [`OnPolicyOracleHarvester`] recorder.
 
 use portia_core::EpistemicRuleTag;
+#[cfg(test)]
 pub use portia_runtime::validate_alternating_chatml_roles;
 
 use super::is_compiled_structural_payload_boundary;
@@ -17,7 +18,7 @@ use portia_runtime::{
     CaptureRequest, CapturedLayerState, ForcedPayloadSpec, StdioQwenWorkerClient,
 };
 use portia_sql::session::{
-    format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver, ObservationWireChunk,
+    format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -153,6 +154,7 @@ fn extract_layer_pair(
     Ok((state.pre_mlp.clone(), residual))
 }
 
+#[cfg(test)]
 pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
     prefix_wire: &str,
 ) -> Result<Vec<CalibrationHistoryEntry>> {
@@ -168,7 +170,7 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
             {
                 let full_obs = format!("{raw_block}<|im_end|>\n");
                 entries.push(CalibrationHistoryEntry::ToolObs(
-                    ObservationWireChunk::normalize(&full_obs, Mode::Read),
+                    portia_runtime::ObservationWireChunk::normalize(&full_obs, Mode::Read),
                 ));
             } else {
                 entries.push(CalibrationHistoryEntry::UserPrompt(user_body.to_string()));
@@ -223,7 +225,7 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) worker: Option<&'a mut StdioQwenWorkerClient>,
     pub(in crate::nursery_cmd) wire_style: QwenTurnWireStyle,
     pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
-    pub(super) canonical_room_wires: BTreeMap<usize, String>,
+    pub(super) canonical_room_history: BTreeMap<usize, Vec<CalibrationHistoryEntry>>,
     pub(in crate::nursery_cmd) aux_layer: Option<usize>,
     pub(in crate::nursery_cmd) target_layer: usize,
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,
@@ -310,7 +312,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             worker,
             wire_style,
             prefix_cache: CalibrationPrefixSlotCache::new(),
-            canonical_room_wires: BTreeMap::new(),
+            canonical_room_history: BTreeMap::new(),
             aux_layer: aux_clean,
             target_layer,
             expected_hidden_dim,
@@ -377,7 +379,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
     }
 
     pub(in crate::nursery_cmd) fn reset_world_prefix_cache(&mut self) -> Result<()> {
-        self.canonical_room_wires.clear();
+        self.canonical_room_history.clear();
         let Some(w) = self.worker.as_deref_mut() else {
             return Ok(());
         };
@@ -386,12 +388,10 @@ impl<'a> OnPolicyOracleHarvester<'a> {
 
     pub(in crate::nursery_cmd) fn capture_rule_turn(
         &mut self,
-        prefix_wire: &str,
+        history: &[CalibrationHistoryEntry],
         rule: EpistemicRuleTag,
         payload_body: &str,
-    ) -> Result<(String, String)> {
-        let history = parse_chatml_history_entries(prefix_wire)
-            .with_context(|| format!("invalid ChatML role alternation before {rule}"))?;
+    ) -> Result<CalibrationHistoryEntry> {
         let oracle_mode = rule.expected_mode();
         let validated_payload = validate_calibration_payload(oracle_mode, payload_body)?;
         let turn_idx = self.turn_counter;
@@ -426,7 +426,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             worker_ref,
             Some(&mut self.prefix_cache),
             turn_idx,
-            &history,
+            history,
             oracle_mode,
             plan_mode,
             ForcedPayloadSpec::WireText {
@@ -435,10 +435,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             &capture_req,
         )
         .with_context(|| format!("failed dumb-tensor calibration capture for {rule}"))?;
-        anyhow::ensure!(
-            turn_cap.full_turn_wire.starts_with(prefix_wire),
-            "reconstructed CalibrationHistoryEntry prefix drifted from caller prefix_wire on {rule}"
-        );
 
         let decision_tok_id = turn_cap
             .router_background
@@ -464,7 +460,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
 
         let plan_bank = WireBankKey(CartridgeBank::ModePlan(oracle_mode));
         let mut raw_plan_prefix = String::new();
-        for row in turn_cap.plan_rows {
+        for row in &turn_cap.plan_rows {
             let idx = self.push_captured_state(
                 &row.preceding_layers,
                 plan_bank,
@@ -514,7 +510,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             2usize
         };
         let payload_bank = WireBankKey(CartridgeBank::ModePayload(oracle_mode));
-        for row in turn_cap.payload_rows {
+        for row in &turn_cap.payload_rows {
             let idx = self.push_captured_state(
                 &row.captured_layers,
                 payload_bank,
@@ -542,12 +538,12 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                 .insert(idx);
             if is_compiled_structural_payload_boundary(oracle_mode, &row.boundary) {
                 self.payload_groups
-                    .entry((oracle_mode, row.boundary, row.target_token_id))
+                    .entry((oracle_mode, row.boundary.clone(), row.target_token_id))
                     .or_default()
                     .push((idx, row.competitor_token_id));
             }
         }
 
-        Ok((turn_cap.full_turn_wire, turn_cap.generated_plan_line))
+        Ok(turn_cap.into_history_entry())
     }
 }

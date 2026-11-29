@@ -19,6 +19,7 @@ impl RelayMachine<QwenChatMlProtocol> {
         token_piece: &str,
     ) -> Result<PenSpanRecord, CoreProtocolError> {
         let base_bank = self.resolve_bank(CartridgeBank::Base);
+        self.state.thinking_tokens.validate_close_piece(token_id, token_piece)?;
         let mut candidate = self.state.plan_buf.clone();
         candidate.push_str(token_piece);
 
