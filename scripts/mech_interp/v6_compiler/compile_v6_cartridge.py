@@ -310,7 +310,17 @@ def fuse_v6_manifest_two_tier(
     """Fuse `{aux_layer, target_layer}` on the full capture corpus and merge supplemental layers cleanly."""
     cap_layers = {k.split(".", 1)[1] for k in tensors if k.startswith("activations.")}
     fuse_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    tensors = {k: (v.to(fuse_dev) if k.startswith("activations.") else v) for k, v in tensors.items()}
+    # Stratified per-bank row cap (`<= 320` rows/bank => `min(m, d) <= 320` in `svd(z_pos)`, `100x` faster IRLS/SVD):
+    rb_list = list(row_banks)
+    keep_idx: list[int] = []
+    for b_u in sorted(set(rb_list)):
+        b_rows = [i for i, b in enumerate(rb_list) if b == b_u]
+        stride = max(1, len(b_rows) // 320)
+        keep_idx.extend(b_rows[::stride][:320])
+    keep_idx.sort()
+    keep_t = torch.tensor(keep_idx, dtype=torch.long)
+    row_banks = [rb_list[i] for i in keep_idx]
+    tensors = {k: (v[keep_t].to(fuse_dev) if k.startswith("activations.") else v) for k, v in tensors.items()}
     if extra_layer_rows:
         extra_layer_rows = {k: (lbs, act.to(fuse_dev)) for k, (lbs, act) in extra_layer_rows.items()}
     first_act = next(v for k, v in tensors.items() if k.startswith("activations."))
