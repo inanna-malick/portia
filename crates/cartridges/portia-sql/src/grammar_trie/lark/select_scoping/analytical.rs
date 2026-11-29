@@ -14,11 +14,10 @@ pub(super) fn emit_analytical_select(out: &mut String) {
     };
     emit_full_scoped_select_exprs(out, "anal_", "anal_sc_", &typing, "any_name \".\" \"*\"");
     out.push_str(concat!(
-        "analytical_select: anal_base_stmt | /(?-u:WITH|with)[ \\n]+/ anal_cte ( \",\" anal_cte ){0,2} anal_body_stmt\n",
+        "analytical_select: anal_base_stmt | /(?-u:WITH|with)[ \\n]+/ IDENTIFIER K_AS \"(\" anal_first_stmt \")\" ( \",\" anal_cte ){0,2} anal_body_stmt\n",
         "anal_cte: IDENTIFIER K_AS \"(\" anal_def_stmt \")\"\n",
         "anal_col: any_name ( \".\" any_name )?\n",
         "anal_alias: K_AS IDENTIFIER | IMPLICIT_ALIAS\n",
-        "IMPLICIT_ALIAS: /[ \\n]+/ IDENTIFIER\n",
         "anal_base_rel: table_name anal_alias?\n",
         "anal_body_rel: (table_name | IDENTIFIER) anal_alias?\n",
         "anal_def_scalar: anal_col | ( anal_sc_select_value | literal_value ) K_AS any_name\n",
@@ -26,15 +25,25 @@ pub(super) fn emit_analytical_select(out: &mut String) {
         "anal_groups: K_GROUP K_BY anal_sc_proj_expr ( \",\" anal_sc_proj_expr )* ( K_HAVING anal_expr )?\n",
         "anal_end: ( K_ORDER K_BY anal_ordering_term ( \",\" anal_ordering_term )* )? limit_tail?\n",
     ));
+    let keywords = sqlparser::keywords::RESERVED_FOR_TABLE_ALIAS
+        .iter()
+        .map(|keyword| format!("{keyword:?}"))
+        .collect::<Vec<_>>()
+        .join("|");
+    let _ = writeln!(
+        out,
+        "IMPLICIT_ALIAS: /[ \\n]+/ (IDENTIFIER & ~/(?i-u:{keywords})/)"
+    );
     for (scope, relation) in [
         ("base", "anal_base_rel"),
         ("body", "anal_body_rel"),
+        ("first", "anal_base_rel"),
         ("def", "anal_body_rel"),
     ] {
         let prefix = format!("anal_{scope}_");
         let _ = writeln!(out, "{prefix}from: K_FROM {relation} ( JOIN_OP {relation} K_ON anal_sc_expr )* ( K_WHERE anal_sc_expr )?");
         let _ = writeln!(out, "{prefix}any: {prefix}from anal_groups? anal_end\n{prefix}grouped: {prefix}from anal_groups anal_end");
-        let (scalar, aggregate, mixed) = if scope == "def" {
+        let (scalar, aggregate, mixed) = if matches!(scope, "first" | "def") {
             (
                 "anal_def_scalar",
                 "anal_def_aggregate",

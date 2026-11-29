@@ -17,7 +17,7 @@ use super::expr_binder::{
 use super::query_binder::{QueryBinder, QueryScopeAcc};
 use super::{QualifiedTableRef, SqlBindError};
 
-use super::scope_cols::ColumnFrame;
+use super::scope_cols::{check_identifier_widths, ColumnFrame};
 
 pub(super) struct SelectBoundScope<'a> {
     pub(super) combined_scope: Vec<ColumnFrame<'a>>,
@@ -56,6 +56,9 @@ impl<'a> QueryBinder<'a> {
             for col in &a.columns {
                 ensure_ident_not_unquoted_reserved(col, self.dialect, "derived column alias")?;
             }
+        } else {
+            check_identifier_widths(std::slice::from_ref(&a.name), self.dialect, "table alias")?;
+            check_identifier_widths(&a.columns, self.dialect, "derived column alias")?;
         }
         let explicit_cols = (!a.columns.is_empty()).then(|| {
             a.columns
@@ -125,18 +128,17 @@ impl<'a> QueryBinder<'a> {
                     )?;
                 }
                 Some(JoinConstraint::Using(idents)) if check_cols => {
-                    for ident in idents {
-                        ensure_ident_not_unquoted_reserved(ident, self.dialect, "JOIN USING")?;
-                        acc.column_refs.extend(in_scope.merge_using(
-                            ident,
-                            start,
-                            right_start,
-                            self.dialect,
-                        )?);
-                    }
+                    acc.column_refs.extend(in_scope.merge_using(
+                        idents,
+                        start,
+                        right_start,
+                        self.dialect,
+                    )?);
                 }
-                Some(JoinConstraint::Using(_) | JoinConstraint::Natural | JoinConstraint::None)
-                | None => {}
+                Some(JoinConstraint::Using(idents)) => {
+                    check_identifier_widths(idents, self.dialect, "JOIN USING")?
+                }
+                Some(JoinConstraint::Natural | JoinConstraint::None) | None => {}
             }
         }
         Ok(())
@@ -160,6 +162,7 @@ impl<'a> QueryBinder<'a> {
                 ..
             } => {
                 let qref = QualifiedTableRef::from_object_name_for_read(name, self.dialect)?;
+                check_identifier_widths(&name.0, dialect, "FROM")?;
                 let resolved_tbl = TableName::from_object_name_leaf(name, self.dialect);
                 if let Some(a) = args {
                     self.bind_aux(a, env, acc)?;
@@ -315,33 +318,17 @@ impl<'a> QueryBinder<'a> {
                         },
                     ));
                 }
-                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
-                    let qualifier = match item {
-                        SelectItem::QualifiedWildcard(name, _) => {
-                            Some(TableName::from_object_name_leaf(name, self.dialect))
-                        }
-                        _ => None,
-                    };
-                    for (index, (name, rel)) in combined_scope[0].relations.iter().enumerate() {
-                        if qualifier.as_ref().is_none_or(|q| q == name) {
-                            for (col, mut output) in rel.outputs(self.dialect) {
-                                if qualifier.is_none() {
-                                    if !combined_scope[0].visible(&col, index) {
-                                        continue;
-                                    }
-                                    if let Ok(merged) = resolve_column(
-                                        None,
-                                        &sqlparser::ast::Ident::with_quote('"', &col),
-                                        self.dialect,
-                                        &combined_scope,
-                                        "SELECT *",
-                                    ) {
-                                        output = merged;
-                                    }
-                                }
-                                output_origins.push((col, output));
-                            }
-                        }
+                SelectItem::Wildcard(_) => {
+                    output_origins.extend(combined_scope[0].wildcard_outputs(self.dialect))
+                }
+                SelectItem::QualifiedWildcard(name, _) => {
+                    let qualifier = TableName::from_object_name_leaf(name, self.dialect);
+                    if let Some((_, rel)) = combined_scope[0]
+                        .relations
+                        .iter()
+                        .find(|(alias, _)| *alias == qualifier)
+                    {
+                        output_origins.extend(rel.outputs(self.dialect));
                     }
                 }
             }
@@ -367,6 +354,12 @@ impl<'a> QueryBinder<'a> {
                     out_arity = out_arity.and_then(|n| n.checked_add(1));
                     if check_cols {
                         ensure_ident_not_unquoted_reserved(alias, self.dialect, "SELECT alias")?;
+                    } else {
+                        check_identifier_widths(
+                            std::slice::from_ref(alias),
+                            self.dialect,
+                            "SELECT alias",
+                        )?;
                     }
                     let norm_alias = normalize_column_ident(alias, self.dialect);
                     select_aliases.insert(norm_alias.clone());
@@ -397,6 +390,7 @@ impl<'a> QueryBinder<'a> {
                             &mut out_arity,
                         );
                     } else {
+                        check_identifier_widths(&obj_name.0, self.dialect, "SELECT")?;
                         derived_out_cols = None;
                         out_arity = None;
                     }

@@ -335,14 +335,19 @@ pub(super) const fn cast_type_rule_for_dialect(dialect: SqlDialectKind) -> &'sta
     }
 }
 
-/// Emit bounded `IDENTIFIER` (`<= 64` chars) for `SELECT ... AS <column_alias>` and 0-column
+/// Emit bounded ASCII `IDENTIFIER` (63 bytes on PostgreSQL, 64 otherwise) for aliases and 0-column
 /// untyped table fallbacks, excluding every unquoted keyword in [`PORTABLE_SQL_RESERVED_KEYWORDS`]
 /// plus glued clause keywords (`ORDERBY`, `GROUPBY`, `LEFTJOIN`, etc.).
-pub(super) fn compile_non_reserved_identifier_terminal() -> String {
+pub(super) fn compile_non_reserved_identifier_terminal(dialect: SqlDialectKind) -> String {
+    let tail = if dialect == SqlDialectKind::Postgres {
+        62
+    } else {
+        63
+    };
     let kw_union = PORTABLE_SQL_RESERVED_KEYWORDS.join("|");
     const IDENT_UPPER_KW_GLUE: &str = "CROSSJOIN|DELETE|DENSE_RANK|EXCEPT|GROUPBY|HAVING|INNERJOIN|INSERT|INTERSECT|JOIN|LEFTJOIN|LIMIT|NATURALJOIN|OFFSET|ORDERBY|RIGHTJOIN|ROW_NUMBER|SELECT|SET|UNION|UPDATE|VALUES|WHERE";
     format!(
-        "IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]{{0,63}}/ & ~/(?i:(?:{kw_union}|tables|columns|updat|inser|delet|selec|orderby|groupby|leftjoin|rightjoin|innerjoin|crossjoin|naturaljoin))/ & ~/(?:{IDENT_UPPER_KW_GLUE})[a-zA-Z0-9_]*/"
+        "IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]{{0,{tail}}}/ & ~/(?i:(?:{kw_union}|tables|columns|updat|inser|delet|selec|orderby|groupby|leftjoin|rightjoin|innerjoin|crossjoin|naturaljoin))/ & ~/(?:{IDENT_UPPER_KW_GLUE})[a-zA-Z0-9_]*/"
     )
 }
 

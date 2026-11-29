@@ -164,11 +164,25 @@ pub(super) fn is_reserved_unquoted_for_dialect(value: &str, dialect: SqlDialectK
     }
 }
 
+pub(super) fn check_identifier_widths(
+    idents: &[Ident],
+    dialect: SqlDialectKind,
+    ctx: &str,
+) -> Result<(), SqlBindError> {
+    if dialect == SqlDialectKind::Postgres && idents.iter().any(|ident| ident.value.len() > 63) {
+        return Err(SqlBindError::Schema(format!(
+            "PostgreSQL identifier in {ctx} exceeds 63 bytes"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_ident_not_unquoted_reserved(
     ident: &Ident,
     dialect: SqlDialectKind,
     ctx: &str,
 ) -> Result<(), SqlBindError> {
+    check_identifier_widths(std::slice::from_ref(ident), dialect, ctx)?;
     if ident.quote_style.is_none() && is_reserved_unquoted_for_dialect(&ident.value, dialect) {
         return Err(SqlBindError::Schema(format!(
             "Reserved SQL keyword `{}` must be quoted in {ctx}",
@@ -211,9 +225,58 @@ pub(super) fn is_ignored_sqlite_system_table(name: &str, dialect: SqlDialectKind
 pub(super) struct ColumnFrame<'a> {
     pub(super) relations: Vec<(TableName, BoundRelationCols<'a>)>,
     merged: BTreeMap<String, BTreeMap<usize, usize>>,
+    using_order: Vec<(std::ops::Range<usize>, Vec<String>)>,
 }
 
 impl ColumnFrame<'_> {
+    pub(super) fn wildcard_outputs(&self, dialect: SqlDialectKind) -> OutputOrigins {
+        if self.merged.is_empty() {
+            return self
+                .relations
+                .iter()
+                .flat_map(|(_, relation)| relation.outputs(dialect))
+                .collect();
+        }
+        let mut rows = Vec::<(usize, String, ColumnOutput)>::new();
+        let mut positions = BTreeMap::<(usize, String), usize>::new();
+        for (index, (_, relation)) in self.relations.iter().enumerate() {
+            for (name, output) in relation.outputs(dialect) {
+                let root = self.representative(&name, index);
+                if root != index {
+                    if let Some(&slot) = positions.get(&(root, name.clone())) {
+                        rows[slot].2.origins.extend(output.origins);
+                        continue;
+                    }
+                }
+                positions.insert((root, name.clone()), rows.len());
+                rows.push((index, name, output));
+            }
+        }
+        if dialect != SqlDialectKind::Sqlite {
+            for (range, keys) in &self.using_order {
+                let start = rows.partition_point(|(index, ..)| *index < range.start);
+                let end = rows.partition_point(|(index, ..)| *index < range.end);
+                rows[start..end].sort_by_key(|(_, name, _)| {
+                    keys.iter()
+                        .position(|key| key == name)
+                        .unwrap_or(keys.len())
+                });
+            }
+        }
+        rows.into_iter()
+            .map(|(_, name, output)| (name, output))
+            .collect()
+    }
+
+    fn representative(&self, name: &str, mut index: usize) -> usize {
+        if let Some(edges) = self.merged.get(name) {
+            while let Some(parent) = edges.get(&index) {
+                index = *parent;
+            }
+        }
+        index
+    }
+
     pub(super) fn visible(&self, column: &str, index: usize) -> bool {
         !self
             .merged
@@ -238,20 +301,40 @@ impl ColumnFrame<'_> {
             }
             if !relation.matches_column(column, dialect) {
                 if qualifier.is_some() {
+                    let cols: Vec<_> = match relation {
+                        BoundRelationCols::DerivedCols(cols, _) => {
+                            cols.iter().take(3).map(String::as_str).collect()
+                        }
+                        BoundRelationCols::Physical(schema) => schema
+                            .columns
+                            .iter()
+                            .take(3)
+                            .map(|col| col.name.as_str())
+                            .collect(),
+                        BoundRelationCols::OpaqueDerived => Vec::new(),
+                    };
+                    let hint = if cols.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "; available: {}",
+                            cols.iter()
+                                .map(|col| format!("{alias}.{col}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
                     return Err(SqlBindError::Schema(format!(
-                        "Hallucinated column `{name}` in {clause} clause for `{alias}`"
+                        "Hallucinated column `{name}` in {clause} clause for `{alias}`{hint}"
                     )));
                 }
                 continue;
             }
-            let mut representative = index;
-            if qualifier.is_none() {
-                if let Some(edges) = self.merged.get(&name) {
-                    while let Some(&left) = edges.get(&representative) {
-                        representative = left;
-                    }
-                }
-            }
+            let representative = if qualifier.is_none() {
+                self.representative(&name, index)
+            } else {
+                index
+            };
             let mut output = relation.column_output(&name, dialect, clause)?;
             if let Some((first, previous)) = &mut result {
                 if *first != representative {
@@ -268,6 +351,28 @@ impl ColumnFrame<'_> {
     }
 
     pub(super) fn merge_using(
+        &mut self,
+        columns: &[Ident],
+        start: usize,
+        right_start: usize,
+        dialect: SqlDialectKind,
+    ) -> Result<BTreeSet<ColumnOrigin>, SqlBindError> {
+        let mut origins = BTreeSet::new();
+        for column in columns {
+            ensure_ident_not_unquoted_reserved(column, dialect, "JOIN USING")?;
+            origins.extend(self.merge_using_key(column, start, right_start, dialect)?);
+        }
+        self.using_order.push((
+            start..self.relations.len(),
+            columns
+                .iter()
+                .map(|col| normalize_column_ident(col, dialect))
+                .collect(),
+        ));
+        Ok(origins)
+    }
+
+    fn merge_using_key(
         &mut self,
         column: &Ident,
         start: usize,

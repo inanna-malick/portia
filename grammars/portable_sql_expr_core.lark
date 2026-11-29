@@ -12,7 +12,7 @@ ordering_term	: ord_expr ( K_ASC | K_DESC )?
 sc_ordering_term : sc_ord_expr ( K_ASC | K_DESC )?
 col_alias_opt	: ( K_AS ( IDENTIFIER | QUOTED_IDENT ) )?
 
-result_column	: "*" | table_name "." "*" | proj_expr col_alias_opt
+result_column	: "*" | table_name "." "*" | (proj_expr | sc_window) col_alias_opt
 sc_result_column : "*" | table_name "." "*" | sc_select_value col_alias_opt
 
 subquery_stmt	: K_SELECT ( K_DISTINCT | K_ALL )? ( sc_result_column subq_s_1 | agg_res_col subq_a_1 )
@@ -99,6 +99,7 @@ any_name	: IDENTIFIER | QUOTED_IDENT
 COUNT_OPEN		: /(?-u:(?:count|COUNT))\(/
 RANKING_CALL : /(?-u:(?:ROW_NUMBER|row_number|RANK|rank|DENSE_RANK|dense_rank))\([ \n]*\)/
 LAG_LEAD_OPEN : /(?-u:(?:LAG|lag|LEAD|lead))\(/
+WINDOW_OFFSET : /[0-9]+/
 JSON_FIELD_PATH : /'\$(?:\.[a-zA-Z_][a-zA-Z_0-9]*)+'/
 K_OVER : /[ \n]+(?-u:(?:OVER|over))[ \n]*\(/
 PARTITION_HEAD : /(?-u:(?:PARTITION|partition))[ \n]+/

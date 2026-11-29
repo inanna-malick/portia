@@ -72,7 +72,8 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
 ) {
     let count_inner_nt = format!("{scalar}expr");
     let (agg_inner_nt, wrapper, precision) = if typing.strict_pg_operands {
-        let _ = writeln!(out, "{p}agg_measure: COUNT_OPEN ( \"*\" | K_DISTINCT? {scalar}expr ) \")\" | AGG_OPEN K_DISTINCT? {scalar}non_bool_val \")\" | \"(\" {p}agg_measure \")\" | CAST_OPEN {p}agg_inner K_AS PG_NON_BOOL_CAST \")\" | NUM_FUNC1_OPEN {p}agg_measure \")\" | ROUND_OPEN {p}agg_measure ( \",\" {scalar}non_bool_val )? \")\"");
+        let _ = writeln!(out, "{p}agg_measure: COUNT_OPEN ( \"*\" | K_DISTINCT? {scalar}expr ) \")\" | AGG_OPEN K_DISTINCT? {scalar}non_bool_val \")\" | \"(\" {p}agg_measure \")\" | CAST_OPEN {p}agg_inner K_AS PG_NON_BOOL_CAST \")\" | NUM_FUNC1_OPEN {p}agg_measure \")\" | ROUND_OPEN {p}agg_measure ( \",\" {scalar}non_bool_val )? \")\" | K_CASE WHEN_HEAD {p}agg_having_expr K_THEN {p}agg_case_val ( K_WHEN {p}agg_having_expr K_THEN {p}agg_case_val )* ( K_ELSE {p}agg_case_val )? K_END");
+        let _ = writeln!(out, "{p}agg_case_val: pg_non_bool_literal | {p}agg_measure");
         (
             format!("{scalar}non_bool_val"),
             format!("{p}agg_measure"),
@@ -132,7 +133,7 @@ pub(super) fn emit_full_scoped_select_exprs(
     let _ = writeln!(
         out,
         concat!(
-            "{p}res_col\t: \"*\" | {wq} | {p}proj_expr col_alias_opt\n",
+            "{p}res_col\t: \"*\" | {wq} | ( {p}proj_expr | {p_sc}window ) col_alias_opt\n",
             "{p_sc}res_col\t: \"*\" | {wq} | {p_sc}select_value col_alias_opt\n",
             "{p}having_expr\t: {p}expr\n",
             "{p}ordering_term\t: {p}ord_expr ( K_ASC | K_DESC )?\n",
@@ -213,7 +214,7 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
             "{p}win_part: PARTITION_HEAD K_BY {p}expr ( \",\" {p}expr )*\n",
             "{p}win_order: {p}win_key ( \",\" {p}win_key )*\n",
             "{p}win_key: {p}ord_expr ( K_ASC | K_DESC )?\n",
-            "{p}win_call: COUNT_OPEN ( \"*\" | {p}expr ) \")\" | AGG_OPEN {measure} \")\" | LAG_LEAD_OPEN {p}expr ( \",\" NUMERIC_LITERAL ( \",\" {p}expr )? )? \")\""
+            "{p}win_call: COUNT_OPEN ( \"*\" | {p}expr ) \")\" | AGG_OPEN {measure} \")\" | LAG_LEAD_OPEN {p}expr ( \",\" WINDOW_OFFSET ( \",\" {p}expr )? )? \")\""
         ), p = p, measure = measure);
     }
     let len_branch = if has_text {

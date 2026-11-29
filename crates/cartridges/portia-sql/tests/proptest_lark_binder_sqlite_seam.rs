@@ -133,6 +133,8 @@ fn analytical_read_projections_bind_and_execute() {
             "SELECT acct_id, RANK() OVER (ORDER BY ev_id), DENSE_RANK() OVER (ORDER BY ev_id DESC) FROM events;",
             "SELECT COUNT(*) OVER (), SUM(delta) OVER (PARTITION BY acct_id), ROW_NUMBER() OVER (PARTITION BY acct_id ORDER BY ev_id) FROM events;",
             "SELECT LAG(delta) OVER (ORDER BY ev_id), LEAD(delta, 1, 0) OVER (ORDER BY ev_id) FROM events;",
+            "SELECT acct_id, COUNT(*), ROW_NUMBER() OVER (ORDER BY acct_id) FROM events GROUP BY acct_id;",
+            "SELECT acct_id, ROW_NUMBER() OVER (ORDER BY acct_id), SUM(delta) FROM events GROUP BY acct_id;",
             "SELECT DATE('2024-02-29'), DATETIME('2024-02-29'), STRFTIME('%Y', '2024-02-29'), JSON_EXTRACT('{\"k\":7}', '$.k') FROM events;",
         ] {
             assert!(accepts(sql), "{tier:?}: {sql}");
@@ -240,6 +242,7 @@ fn analytical_read_sqlite_reachable_ctes_and_lexical_names() {
     let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
     let bind = |sql| bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas));
     for sql in [
+        "WITH a AS (SELECT acct_id FROM b JOIN events AS e ON b.event_id = e.ev_id), b AS (SELECT ev_id AS event_id FROM events) SELECT acct_id FROM a ORDER BY acct_id;",
         "WITH a AS (WITH unused AS (SELECT b.acct_id FROM b) SELECT acct_id FROM accounts), b AS (SELECT acct_id FROM a) SELECT acct_id FROM b ORDER BY acct_id;",
         "WITH a AS (WITH used AS (SELECT b.acct_id FROM b) SELECT used.acct_id FROM used), b AS (SELECT acct_id FROM accounts) SELECT a.acct_id FROM a ORDER BY a.acct_id;",
         "WITH q AS (SELECT ev_id FROM events), r AS (WITH q AS (SELECT acct_id FROM accounts) SELECT acct_id FROM q) SELECT acct_id FROM r ORDER BY acct_id;",
@@ -249,6 +252,8 @@ fn analytical_read_sqlite_reachable_ctes_and_lexical_names() {
         assert_eq!(serde_json::json!(rows), serde_json::json!([[1], [2]]), "{sql}");
     }
     for (sql, detail) in [
+        ("WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM a;", "a -> b -> a; remove a dependency"),
+        ("WITH q AS (SELECT COUNT(*) AS cnt FROM events) SELECT q.count FROM q;", "available: q.cnt"),
         ("WITH q AS (SELECT acct_id FROM accounts), \"Q\" AS (SELECT ev_id FROM events) SELECT * FROM q;", "Duplicate CTE"),
         ("WITH a AS (WITH used AS (SELECT b.missing FROM b) SELECT * FROM used), b AS (SELECT acct_id FROM accounts) SELECT * FROM a;", "missing"),
     ] {
@@ -312,6 +317,7 @@ fn analytical_read_strict_pg_operand_positions() {
             "SELECT EXTRACT(YEAR FROM acct_id) FROM accounts;",
             "SELECT DATE_TRUNC('day', (123)) FROM accounts;",
             "SELECT ABS(COUNT(*) > 0) FROM accounts;",
+            "SELECT ABS(CASE WHEN COUNT(*) > 0 THEN TRUE ELSE FALSE END) FROM accounts;",
         ] {
             assert!(
                 !strict.verify_string_greedy(sql).unwrap().is_accepted(),
@@ -322,6 +328,8 @@ fn analytical_read_strict_pg_operand_positions() {
             "SELECT SUM(CASE WHEN is_active THEN 1 ELSE 0 END) FROM accounts;",
             "SELECT SUM(CASE acct_id WHEN 1 THEN 2 ELSE 0 END) OVER () FROM accounts;",
             "SELECT ROUND(ABS((acct_id)), 2) FROM accounts;",
+            "SELECT ABS(CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END) FROM accounts;",
+            "SELECT ROUND(CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END, 0) FROM accounts;",
             "SELECT DATE_TRUNC('day', CURRENT_TIMESTAMP) FROM accounts;",
         ] {
             assert!(
@@ -347,6 +355,73 @@ fn analytical_read_strict_pg_operand_positions() {
         excerpt.ends_with('…') && excerpt.chars().count() <= 120,
         "{err}"
     );
+}
+
+#[test]
+fn analytical_names_and_window_offsets_match_the_binder() {
+    use portia_sql::ReadGrammarTier::AnalyticalWithCteAndAliases;
+    let (_, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    for dialect in SqlDialectKind::ALL {
+        let verifier = analytical_read_verifier(&schemas, dialect, AnalyticalWithCteAndAliases);
+        let accepts = |sql: &str| verifier.verify_string_greedy(sql).unwrap().is_accepted();
+        for separator in [" ", "\n"] {
+            for name in ["SORT", "sort", "PREWHERE"] {
+                let sql = format!("SELECT acct_id FROM events{separator}{name};");
+                assert!(!accepts(&sql), "{dialect}: {sql}");
+            }
+            let sql = format!("SELECT sort.ev_id FROM events{separator}AS sort;");
+            assert!(accepts(&sql), "{dialect}: {sql}");
+            bind_sql_for_dialect(&sql, dialect, Some(&schemas)).unwrap();
+        }
+        for (offset, expected) in [
+            ("0", true),
+            ("12", true),
+            ("1.5", false),
+            ("1e2", false),
+            ("-1", false),
+            ("delta", false),
+        ] {
+            for function in ["LAG", "LEAD"] {
+                let sql = format!(
+                    "SELECT {function}(delta, {offset}) OVER (ORDER BY ev_id) FROM events;"
+                );
+                assert_eq!(accepts(&sql), expected, "{dialect}: {sql}");
+                assert_eq!(
+                    bind_sql_for_dialect(&sql, dialect, Some(&schemas)).is_ok(),
+                    expected,
+                    "{dialect}: {sql}"
+                );
+            }
+        }
+        let name = "q".repeat(63);
+        let sql = format!("WITH {name} AS (SELECT ev_id FROM events) SELECT * FROM {name};");
+        assert!(accepts(&sql), "{dialect}: {sql}");
+        bind_sql_for_dialect(&sql, dialect, Some(&schemas)).unwrap();
+        let collision = format!("WITH {name} AS (SELECT ev_id FROM events), {name}x AS (SELECT ev_id FROM {name}) SELECT * FROM {name}x;");
+        let expect_distinct = dialect != SqlDialectKind::Postgres;
+        assert_eq!(accepts(&collision), expect_distinct, "{dialect}");
+        assert_eq!(
+            bind_sql_for_dialect(&collision, dialect, Some(&schemas)).is_ok(),
+            expect_distinct,
+            "{dialect}"
+        );
+        let wide = "é".repeat(32);
+        for sql in [
+            format!("SELECT 1 AS \"{wide}\" FROM events;"),
+            format!("SELECT ev_id FROM events AS \"{wide}\";"),
+        ] {
+            for snapshot in [None, Some(schemas.as_slice())] {
+                assert_eq!(
+                    bind_sql_for_dialect(&sql, dialect, snapshot).is_ok(),
+                    expect_distinct,
+                    "{dialect}: {sql}"
+                );
+            }
+        }
+        assert!(!accepts(
+            "WITH q AS (SELECT id FROM unprobed) SELECT * FROM q;"
+        ));
+    }
 }
 
 #[test]
@@ -606,10 +681,9 @@ proptest! {
     fn analytical_read_straddles_real_window_cte_and_alias_boundaries(
         merges in arb_adversarial_bpe_merges(vec![], 6),
         threshold in 1..5i32,
-        mysql in any::<bool>(),
+        dialect in prop::sample::select(SqlDialectKind::ALL.to_vec()),
     ) {
         let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
-        let dialect = if mysql { SqlDialectKind::MySql } else { SqlDialectKind::Sqlite };
         let crossings = [") OVER (", "),", "a\nJOIN"];
         let vocab: Vec<_> = crossings.iter().map(|piece| piece.as_bytes().to_vec()).chain(merges).collect();
         let harness = TokenizerHarness::synthetic_byte_bpe(&vocab, b"<eos>").unwrap();

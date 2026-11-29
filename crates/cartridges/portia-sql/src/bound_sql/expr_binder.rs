@@ -285,17 +285,34 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
         if self.nested_query_depth > 0 {
             return ControlFlow::Continue(());
         }
-        if is_scalar_only_clause(self.clause_label) {
-            if let Expr::Function(func) = expr {
-                if is_disallowed_aggregate_or_window_in_scalar_clause(func) {
-                    return ControlFlow::Break(SqlBindError::Schema(format!(
-                        "Aggregate or window function `{}` is not permitted in {}",
-                        func.name, self.clause_label
-                    )));
-                }
+        if let Expr::Function(func) = expr {
+            if let Err(error) = validate_function_call(func, self.binder.dialect) {
+                return ControlFlow::Break(error);
+            }
+            if is_scalar_only_clause(self.clause_label)
+                && is_disallowed_aggregate_or_window_in_scalar_clause(func)
+            {
+                return ControlFlow::Break(SqlBindError::Schema(format!(
+                    "Aggregate or window function `{}` is not permitted in {}",
+                    func.name, self.clause_label
+                )));
             }
         }
         let Some((scope, select_aliases)) = self.col_check else {
+            let ids = if let Expr::Identifier(ident) = expr {
+                std::slice::from_ref(ident)
+            } else if let Expr::CompoundIdentifier(ids) = expr {
+                ids.as_slice()
+            } else {
+                &[]
+            };
+            if let Err(error) = super::scope_cols::check_identifier_widths(
+                ids,
+                self.binder.dialect,
+                self.clause_label,
+            ) {
+                return ControlFlow::Break(error);
+            }
             return ControlFlow::Continue(());
         };
         let dialect = self.binder.dialect;
@@ -508,6 +525,25 @@ fn builtin_name(func: &Function, dialect: SqlDialectKind) -> Option<String> {
         }
     }
     Some(name.value.to_ascii_uppercase())
+}
+
+fn validate_function_call(func: &Function, dialect: SqlDialectKind) -> Result<(), SqlBindError> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, Value};
+    super::scope_cols::check_identifier_widths(&func.name.0, dialect, "function name")?;
+    let FunctionArguments::List(list) = &func.args else {
+        return Ok(());
+    };
+    if let Some(offset) = list.args.get(1) {
+        if matches!(builtin_name(func, dialect).as_deref(), Some("LAG" | "LEAD"))
+            && !matches!(offset, FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(Value::Number(number, false)))) if number.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return Err(SqlBindError::Schema(format!(
+                "{} offset must be a non-negative integer literal",
+                func.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn function_operands(func: &Function) -> Vec<&Expr> {

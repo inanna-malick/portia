@@ -899,7 +899,7 @@ pub(super) fn assemble_specialized_portable_lark(
         ),
     });
     out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);
-    let _ = writeln!(out, "{}", compile_non_reserved_identifier_terminal());
+    let _ = writeln!(out, "{}", compile_non_reserved_identifier_terminal(dialect));
     for term_def in terminal_defs {
         let _ = writeln!(out, "{term_def}");
     }

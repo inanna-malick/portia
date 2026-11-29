@@ -158,6 +158,7 @@ impl<'a> QueryBinder<'a> {
                     None => ObjectName(vec![Ident::new(tbl_name.clone())]),
                 };
                 let qref = QualifiedTableRef::from_object_name_for_read(&obj, self.dialect)?;
+                super::scope_cols::check_identifier_widths(&obj.0, self.dialect, "TABLE")?;
                 let resolved = TableName::from_object_name_leaf(&obj, self.dialect);
                 if tbl.schema_name.is_none() {
                     if let Some(&cte_id) = env.ctes.get(&resolved) {
@@ -221,117 +222,155 @@ impl<'a> QueryBinder<'a> {
         with: Option<&sqlparser::ast::With>,
         outer_env: ScopeEnv<'a, '_>,
     ) -> Result<BTreeMap<TableName, usize>, SqlBindError> {
-        let mut body_ctes = outer_env.ctes.clone();
-        if let Some(with) = with {
-            let base_id = self.cte_defs.len();
-            let mut cte_meta = Vec::with_capacity(with.cte_tables.len());
-            let mut local_names = BTreeSet::new();
-            for (offset, cte) in with.cte_tables.iter().enumerate() {
-                let name = TableName::from_ast_ident(&cte.alias.name, self.dialect);
-                if !local_names.insert(name.clone()) {
-                    return Err(SqlBindError::Schema(format!(
-                        "Duplicate CTE name `{name}` in WITH list"
-                    )));
+        let mut scope = outer_env.ctes.clone();
+        let Some(with) = with else { return Ok(scope) };
+        let base = self.cte_defs.len();
+        let end = base + with.cte_tables.len();
+        let mut names = Vec::with_capacity(with.cte_tables.len());
+        let mut siblings = BTreeMap::new();
+        for (offset, cte) in with.cte_tables.iter().enumerate() {
+            let name = TableName::from_ast_ident(&cte.alias.name, self.dialect);
+            if siblings.insert(name.clone(), base + offset).is_some() {
+                return Err(SqlBindError::Schema(format!(
+                    "Duplicate CTE name `{name}` in WITH list"
+                )));
+            }
+            if self.schemas.is_some() {
+                ensure_ident_not_unquoted_reserved(&cte.alias.name, self.dialect, "WITH CTE")?;
+                for column in &cte.alias.columns {
+                    ensure_ident_not_unquoted_reserved(
+                        column,
+                        self.dialect,
+                        "WITH CTE column alias",
+                    )?;
                 }
-                if self.schemas.is_some() {
-                    ensure_ident_not_unquoted_reserved(&cte.alias.name, self.dialect, "WITH CTE")?;
-                    for col in &cte.alias.columns {
-                        ensure_ident_not_unquoted_reserved(
-                            col,
-                            self.dialect,
-                            "WITH CTE column alias",
-                        )?;
-                    }
-                }
-                let explicit_cols = (!cte.alias.columns.is_empty()).then(|| {
+            } else {
+                super::scope_cols::check_identifier_widths(
+                    std::slice::from_ref(&cte.alias.name),
+                    self.dialect,
+                    "WITH CTE",
+                )?;
+                super::scope_cols::check_identifier_widths(
+                    &cte.alias.columns,
+                    self.dialect,
+                    "WITH CTE column alias",
+                )?;
+            }
+            names.push(name);
+            self.cte_defs.push(QueryScopeAcc::default());
+            self.cte_output_cols
+                .push((!cte.alias.columns.is_empty()).then(|| {
                     cte.alias
                         .columns
                         .iter()
-                        .map(|c| normalize_column_ident(c, self.dialect))
-                        .collect::<BTreeSet<String>>()
-                });
-                cte_meta.push((
-                    base_id + offset,
-                    name,
-                    cte.query.as_ref(),
-                    explicit_cols,
-                    &cte.alias.columns,
-                ));
-            }
-            self.cte_defs
-                .resize_with(base_id + cte_meta.len(), QueryScopeAcc::default);
-            self.cte_output_cols
-                .resize_with(base_id + cte_meta.len(), || None);
-            for (cte_id, _, _, explicit_cols, _) in &cte_meta {
-                self.cte_output_cols[*cte_id] = explicit_cols.clone();
-            }
-
-            let mut all_scoped = outer_env.ctes.clone();
-            for (cte_id, cte_name, _, _, _) in &cte_meta {
-                all_scoped.insert(cte_name.clone(), *cte_id);
-            }
-            let mut prefix_scoped = outer_env.ctes.clone();
-            let sibling_end = base_id + cte_meta.len();
-            let mut pending = BTreeMap::new();
-            for (cte_id, cte_name, cte_query, _, names) in cte_meta {
-                let inner_ctes = match self.dialect {
-                    SqlDialectKind::Sqlite => all_scoped.clone(),
-                    SqlDialectKind::Postgres | SqlDialectKind::MySql => {
-                        let mut env = prefix_scoped.clone();
-                        if with.recursive {
-                            env.insert(cte_name.clone(), cte_id);
-                        }
-                        env
-                    }
-                };
-                let cte_env = ScopeEnv {
-                    ctes: &inner_ctes,
-                    outer_scope: outer_env.outer_scope,
-                };
-                let nested_start = self.cte_defs.len();
-                self.bind_cte_body(cte_id, cte_query, cte_env, names)?;
-                if self.dialect == SqlDialectKind::Sqlite {
-                    let mut dependencies = BTreeSet::new();
-                    let mut stack: Vec<_> = self.cte_defs[cte_id]
-                        .referenced_cte_ids
-                        .iter()
-                        .copied()
-                        .collect();
-                    let mut visited = BTreeSet::new();
-                    while let Some(id) = stack.pop() {
-                        if id >= nested_start && visited.insert(id) {
-                            stack.extend(&self.cte_defs[id].referenced_cte_ids);
-                        } else if id == cte_id && !with.recursive {
-                            return Err(SqlBindError::Schema(format!(
-                                "Circular non-recursive CTE reference: {cte_name}"
-                            )));
-                        } else if self.schemas.is_some()
-                            && (base_id..sibling_end).contains(&id)
-                            && (id > cte_id || pending.contains_key(&id))
-                        {
-                            dependencies.insert(id);
-                        }
-                    }
-                    if !dependencies.is_empty() {
-                        pending.insert(cte_id, (dependencies, inner_ctes));
-                    }
+                        .map(|column| normalize_column_ident(column, self.dialect))
+                        .collect()
+                }));
+        }
+        if self.dialect != SqlDialectKind::Sqlite {
+            for (offset, cte) in with.cte_tables.iter().enumerate() {
+                let id = base + offset;
+                if with.recursive {
+                    scope.insert(names[offset].clone(), id);
                 }
-                prefix_scoped.insert(cte_name, cte_id);
+                self.bind_cte_body(
+                    id,
+                    &cte.query,
+                    ScopeEnv {
+                        ctes: &scope,
+                        ..outer_env
+                    },
+                    &cte.alias.columns,
+                )?;
+                scope.insert(names[offset].clone(), id);
             }
-            while !pending.is_empty() {
-                let ready = pending.iter().find_map(|(&id, (deps, _))| {
-                    deps.iter().all(|dep| !pending.contains_key(dep)).then_some(id)
-                });
-                let Some((id, (_, scope))) = ready.and_then(|id| pending.remove_entry(&id)) else {
-                    return Err(SqlBindError::Schema("Circular sibling CTE references".into()));
-                };
-                let cte = &with.cte_tables[id - base_id];
-                self.bind_cte_body(id, &cte.query, ScopeEnv { ctes: &scope, ..outer_env }, &cte.alias.columns)?;
-            }
-            body_ctes = all_scoped;
+            return Ok(scope);
         }
 
-        Ok(body_ctes)
+        scope.extend(siblings);
+        let env = ScopeEnv {
+            ctes: &scope,
+            ..outer_env
+        };
+        let schemas = self.schemas.take();
+        let discovery = with
+            .cte_tables
+            .iter()
+            .enumerate()
+            .try_for_each(|(offset, cte)| {
+                self.bind_cte_body(base + offset, &cte.query, env, &cte.alias.columns)
+            });
+        self.schemas = schemas;
+        discovery?;
+        let mut pending = BTreeMap::new();
+        for (offset, name) in names.iter().enumerate() {
+            let id = base + offset;
+            let mut dependencies = BTreeSet::new();
+            let mut visited = BTreeSet::new();
+            let mut stack: Vec<_> = self.cte_defs[id]
+                .referenced_cte_ids
+                .iter()
+                .copied()
+                .collect();
+            while let Some(dep) = stack.pop() {
+                if !visited.insert(dep) {
+                    continue;
+                }
+                if dep >= end {
+                    stack.extend(&self.cte_defs[dep].referenced_cte_ids);
+                } else if dep == id {
+                    if !with.recursive {
+                        return Err(SqlBindError::Schema(format!("Circular non-recursive CTE reference: {name} -> {name}; rename the CTE or qualify the physical table.")));
+                    }
+                } else if dep >= base {
+                    dependencies.insert(dep - base);
+                }
+            }
+            pending.insert(offset, dependencies);
+        }
+        if schemas.is_some() {
+            self.cte_defs.truncate(end);
+            self.cte_output_cols.truncate(end);
+            for (offset, cte) in with.cte_tables.iter().enumerate() {
+                self.cte_defs[base + offset] = QueryScopeAcc::default();
+                if cte.alias.columns.is_empty() {
+                    self.cte_output_cols[base + offset] = None;
+                }
+            }
+        }
+        while let Some((&first, _)) = pending.first_key_value() {
+            let ready = pending.iter().find_map(|(&id, deps)| {
+                deps.iter()
+                    .all(|dep| !pending.contains_key(dep))
+                    .then_some(id)
+            });
+            let Some(offset) = ready else {
+                let mut path = Vec::new();
+                let mut id = first;
+                loop {
+                    if let Some(start) = path.iter().position(|node| *node == id) {
+                        path.push(id);
+                        let cycle = path[start..]
+                            .iter()
+                            .map(|&node| names[node].as_str())
+                            .collect::<Vec<_>>()
+                            .join(" -> ");
+                        return Err(SqlBindError::Schema(format!("Circular sibling CTE references: {cycle}; remove a dependency so each CTE can be resolved.")));
+                    }
+                    path.push(id);
+                    id = *pending[&id]
+                        .iter()
+                        .find(|dep| pending.contains_key(dep))
+                        .expect("each unresolved CTE depends on an unresolved sibling");
+                }
+            };
+            pending.remove(&offset);
+            if schemas.is_some() {
+                let cte = &with.cte_tables[offset];
+                self.bind_cte_body(base + offset, &cte.query, env, &cte.alias.columns)?;
+            }
+        }
+        Ok(scope)
     }
 
     fn bind_cte_body(
