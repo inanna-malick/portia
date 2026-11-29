@@ -338,10 +338,61 @@ impl ChatCompletionTransport for SubagentDelegationMock {
             .lock()
             .unwrap()
             .push(req.messages[1].content.clone());
-        let intent = extract_subagent_commission(req);
-        let rewritten = format!("Delegated objective: {intent}");
+        let rewritten = if let Some((_, tail)) = req.messages[1].content.split_once("Semantic intent to express naturally:\n") {
+            format!("Please help: {}", tail.split_once("\n\nReturn JSON").unwrap().0)
+        } else {
+            format!("Delegated objective: {}", extract_subagent_commission(req))
+        };
         Ok(serde_json::json!({ "utterance": rewritten }).to_string())
     }
+}
+
+#[test]
+fn twinned_main_game_checks_both_banks_before_publishing_and_routes_both_rewrites() {
+    use crate::nursery_cmd::scenario_tree::twinned_bank::{same_twin_task, save_twinned_eval_banks};
+    let seed = 0x50BA_10AA;
+    let tree = build_act_trees_for_filter(NurseryActFilter::Main, seed, true).into_iter()
+        .find(|tree| tree.nodes.iter().all(|node| !node.task_kind.is_chitchat())
+            && tree.nodes.iter().any(|node| !node.session.actor.actor_traits.is_empty())
+            && tree.nodes.iter().any(|node| !node.turn_hazards.is_empty())).unwrap();
+    let twin = tree.project_subagent_twin();
+    let dir = tempfile::tempdir().unwrap();
+    let human_path = dir.path().join("human.json");
+    let ipc_path = dir.path().join("ipc.json");
+    let (mock, _, user_prompts) = SubagentDelegationMock::new();
+    let rewriter = SharedRewriteTransport::new(mock, "mock-luna");
+    for rw in [None, Some(&rewriter)] {
+        save_twinned_eval_banks((vec![tree.clone()], vec![twin.clone()]), seed, rw, 2, &human_path, &ipc_path).unwrap();
+        let human = load_scenario_bank_json(&human_path).unwrap();
+        let ipc = load_scenario_bank_json(&ipc_path).unwrap();
+        assert_eq!(human.channel, InteractionChannel::HumanColleague);
+        assert_eq!(ipc.channel, InteractionChannel::SubagentIpc);
+        assert_eq!(human.rewriter_model.is_some(), rw.is_some());
+        assert_eq!(ipc.rewriter_model, human.rewriter_model);
+        let (left, right) = (&human.trees[0], &ipc.trees[0]);
+        assert_eq!(serde_json::to_vec(&left.world).unwrap(), serde_json::to_vec(&right.world).unwrap());
+        for (node, peer) in left.nodes.iter().zip(&right.nodes) {
+            assert_eq!(node.coord, peer.coord);
+            assert!(same_twin_task(&node.task_kind, &peer.task_kind));
+            assert_eq!(node.difficulty_tier(&left.world), peer.difficulty_tier(&right.world));
+            assert!(peer.session.actor.actor_traits.is_empty() && peer.turn_hazards.is_empty());
+        }
+    }
+    let prompts = user_prompts.lock().unwrap();
+    let (ipc, human): (Vec<_>, Vec<_>) = prompts.iter().partition(|msg| msg.contains("Channel: LLM-to-LLM Subagent IPC"));
+    assert!(!human.is_empty() && !ipc.is_empty());
+    assert!(human.iter().all(|msg| msg.contains("Conversational persona:")));
+    for directive in tree.nodes.iter().flat_map(|node| node.luna_directives()) {
+        assert!(human.iter().any(|msg| msg.contains(directive)));
+        assert!(ipc.iter().all(|msg| !msg.contains(directive)));
+    }
+    assert!(ipc.iter().all(|msg| msg.contains("SubagentBriefStyle:") && !msg.contains("Active Roguelite Modifiers")));
+
+    let before = (std::fs::read(&human_path).unwrap(), std::fs::read(&ipc_path).unwrap());
+    let mut invalid_twin = twin;
+    invalid_twin.nodes[0].subagent_brief_style = None;
+    assert!(save_twinned_eval_banks((vec![tree], vec![invalid_twin]), seed, None, 1, &human_path, &ipc_path).is_err());
+    assert_eq!(before, (std::fs::read(&human_path).unwrap(), std::fs::read(&ipc_path).unwrap()));
 }
 
 #[test]

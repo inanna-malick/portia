@@ -31,6 +31,13 @@ use crate::nursery_cmd::{
 };
 use anyhow::{bail, ensure, Result};
 use clap::{Parser, Subcommand};
+use portia_nursery::EvalDifficultyTier;
+
+fn parse_difficulty_tier(raw: &str) -> Result<EvalDifficultyTier, String> {
+    EvalDifficultyTier::from_slug(raw).ok_or_else(|| {
+        format!("unknown difficulty tier `{raw}`; expected easy, medium, hard, or xhard")
+    })
+}
 use portia_compiler::model_identity::{
     normalize_model_identifier, resolve_model_family, WorkerLaunchOptions,
 };
@@ -74,12 +81,18 @@ pub enum LabCommands {
         /// Optional 3-Act Roguelite curriculum filter (`early`, `main`, `xhard`, `xhard-enterprise`, `xhard-dungeon`, `three-act` / `all-acts`).
         #[arg(long)]
         act: Option<String>,
+        /// Run matching SQL rooms, replaying their ancestors for context only.
+        #[arg(long, value_name = "TIER", value_delimiter = ',', value_parser = parse_difficulty_tier)]
+        difficulty_tier: Vec<EvalDifficultyTier>,
         /// Build a `WorldPartition::CalibrationTrain` scenario bank (`v2` weighted 24-world calibration corpus when `--scale-band` is stratified) for `--save-bank-json`.
         #[arg(long)]
         build_calibration_bank: bool,
         /// Verify every generated node against live SQLite (`H = 0`) and save `NurseryScenarioBankJson` to `<PATH>`.
         #[arg(long)]
         save_bank_json: Option<PathBuf>,
+        /// Save the verified IPC twin of a three-act human evaluation bank.
+        #[arg(long, value_name = "PATH")]
+        save_subagent_twin_json: Option<PathBuf>,
         /// Exit `0` immediately after verifying and writing `--save-bank-json` without spawning Qwen GPU workers.
         #[arg(long)]
         bank_only: bool,

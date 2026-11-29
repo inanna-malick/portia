@@ -11,7 +11,7 @@ use super::{
 use crate::worker_pool::{
     prewarm_workers, run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use portia_nursery::procedural_sql::{
     BranchTreeConfig, ScenarioBranchTree, WorldPartition,
@@ -25,20 +25,11 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[derive(Clone)]
 struct ScheduledTreeEntry {
     tree: Arc<ScenarioBranchTree>,
     allowed_nodes: Option<BTreeSet<usize>>,
     canonical_intents: Arc<BTreeMap<usize, String>>,
-}
-
-impl Clone for ScheduledTreeEntry {
-    fn clone(&self) -> Self {
-        Self {
-            tree: Arc::clone(&self.tree),
-            allowed_nodes: self.allowed_nodes.clone(),
-            canonical_intents: Arc::clone(&self.canonical_intents),
-        }
-    }
 }
 
 fn spawn_tree_worker_slot(
@@ -72,26 +63,7 @@ fn spawn_tree_worker_slot(
     .context("failed spawning scenario-tree worker slot")
 }
 
-fn resolve_allowed_lineage_nodes(
-    tree: &ScenarioBranchTree,
-    only_node: Option<usize>,
-) -> Result<Option<BTreeSet<usize>>> {
-    let Some(target_nid) = only_node else {
-        return Ok(None);
-    };
-    let lineage = tree.lineage_to(target_nid);
-    if lineage.is_empty() {
-        bail!(
-            "--only-node {target_nid} does not exist in episode {} ({}, {} nodes)",
-            tree.episode_index,
-            tree.tree_id,
-            tree.nodes.len()
-        );
-    }
-    Ok(Some(lineage.into_iter().map(|n| n.node_id()).collect()))
-}
-
-fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledTreeEntry>> {
+fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTree>> {
     if let Some(ref bank) = cfg.loaded_bank {
         ensure!(
             bank.partition == WorldPartition::HeldOutEval,
@@ -119,21 +91,8 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
             cfg.act_filter,
             cfg.only_episode
         );
-        let mut out = Vec::with_capacity(candidate_trees.len());
-        for base_tree in candidate_trees {
-            let allowed_nodes = resolve_allowed_lineage_nodes(&base_tree, cfg.only_node)?;
-            let (final_tree, canonical_map) = bank.prepare_tree(
-                base_tree, allowed_nodes.as_ref(), cfg.blind_schema, cfg.rewriter.as_ref(), cfg.luna_concurrency, cfg.load_bank_path.as_deref(),
-            )?;
-            out.push(ScheduledTreeEntry {
-                tree: Arc::new(final_tree),
-                allowed_nodes,
-                canonical_intents: Arc::new(canonical_map),
-            });
-        }
-        return Ok(out);
+        return Ok(candidate_trees);
     }
-
     if let Some(act_filter) = cfg.act_filter {
         let mut candidate_trees = build_act_trees_for_filter_and_channel(
             cfg.channel,
@@ -148,28 +107,8 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
                 "--only-episode {ep_idx} does not exist in --act {act_filter} suite"
             );
         }
-        let mut out = Vec::with_capacity(candidate_trees.len());
-        for base_tree in candidate_trees {
-            let allowed_nodes = resolve_allowed_lineage_nodes(&base_tree, cfg.only_node)?;
-            let (final_tree, canonical_map) = if let Some(ref rw) = cfg.rewriter {
-                rewrite_scenario_branch_tree(
-                    &base_tree,
-                    allowed_nodes.as_ref(),
-                    rw,
-                    cfg.luna_concurrency,
-                )?
-            } else {
-                (base_tree, BTreeMap::new())
-            };
-            out.push(ScheduledTreeEntry {
-                tree: Arc::new(final_tree),
-                allowed_nodes,
-                canonical_intents: Arc::new(canonical_map),
-            });
-        }
-        return Ok(out);
+        return Ok(candidate_trees);
     }
-
     let indices: Vec<usize> = match cfg.only_episode {
         Some(ep_idx) => vec![ep_idx],
         None => (0..cfg.episodes.max(1)).collect(),
@@ -187,24 +126,47 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
             max_total_nodes: cfg.max_total_nodes.max(1),
             blind_schema: cfg.blind_schema,
         }.materialize();
-        let allowed_nodes = resolve_allowed_lineage_nodes(&base_tree, cfg.only_node)?;
-        let (final_tree, canonical_map) = if let Some(ref rw) = cfg.rewriter {
-            rewrite_scenario_branch_tree(
-                &base_tree,
-                allowed_nodes.as_ref(),
-                rw,
-                cfg.luna_concurrency,
-            )?
+        out.push(base_tree);
+    }
+    Ok(out)
+}
+
+fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledTreeEntry>> {
+    let mut scheduled = Vec::new();
+    for base_tree in candidate_trees(cfg)? {
+        if let Some(id) = cfg.only_node {
+            ensure!(!base_tree.lineage_to(id).is_empty(),
+                "--only-node {id} does not exist in episode {} ({}, {} nodes)",
+                base_tree.episode_index, base_tree.tree_id, base_tree.nodes.len());
+        }
+        let allowed_nodes = if cfg.only_node.is_some() || !cfg.difficulty_tiers.is_empty() {
+            let ids: BTreeSet<_> = base_tree.nodes.iter()
+                .filter(|node| is_selected(cfg, node.node_id(), node.difficulty_tier(&base_tree.world)))
+                .flat_map(|node| base_tree.lineage_to(node.node_id()))
+                .map(|ancestor| ancestor.node_id()).collect();
+            if ids.is_empty() { continue; }
+            Some(ids)
+        } else {
+            None
+        };
+        let (tree, canonical) = if let Some(bank) = &cfg.loaded_bank {
+            bank.prepare_tree(base_tree, allowed_nodes.as_ref(), cfg.blind_schema,
+                cfg.rewriter.as_ref(), cfg.luna_concurrency, cfg.load_bank_path.as_deref())?
+        } else if let Some(rewriter) = &cfg.rewriter {
+            rewrite_scenario_branch_tree(&base_tree, allowed_nodes.as_ref(), rewriter, cfg.luna_concurrency)?
         } else {
             (base_tree, BTreeMap::new())
         };
-        out.push(ScheduledTreeEntry {
-            tree: Arc::new(final_tree),
-            allowed_nodes,
-            canonical_intents: Arc::new(canonical_map),
+        scheduled.push(ScheduledTreeEntry {
+            tree: Arc::new(tree), allowed_nodes, canonical_intents: Arc::new(canonical),
         });
     }
-    Ok(out)
+    Ok(scheduled)
+}
+
+fn is_selected(cfg: &ProceduralTreeRunConfig, id: usize, tier: portia_nursery::EvalDifficultyTier) -> bool {
+    cfg.only_node.is_none_or(|target| target == id)
+        && (cfg.difficulty_tiers.is_empty() || cfg.difficulty_tiers.contains(&tier))
 }
 
 /// Execute the procedural $O(b^d)$ branching scenario-tree sweep across `--jobs` prewarmed
@@ -233,7 +195,7 @@ pub fn run_procedural_nursery_tree_sweep(
         .context("failed allocating temporary directory for scenario-tree SQLite snapshots")?;
     let snapshot_root = temp_dir.path().to_path_buf();
 
-    let resolved_cartridge = if config.self_check {
+    let resolved_cartridge = if config.self_check || scheduled_trees.is_empty() {
         None
     } else {
         let normalized_model = normalize_model_identifier(&config.model);
@@ -347,12 +309,16 @@ pub fn run_procedural_nursery_tree_sweep(
                     let nid = outcome.receipt.node_id;
                     let ok = outcome.receipt.verdict.is_pass();
                     let happy = outcome.receipt.is_colleague_satisfied();
-                    depth_total += 1;
-                    depth_pass += usize::from(ok);
-                    depth_happy += usize::from(happy);
-                    depth_ungraded += usize::from(outcome.receipt.verdict.is_ungraded());
-                    if let Some(pkt) = outcome.failure_packet {
-                        all_failures.push(pkt);
+                    let scored = exec_cfg.difficulty_tiers.is_empty()
+                        || is_selected(&exec_cfg, nid, outcome.receipt.difficulty_tier);
+                    if scored {
+                        depth_total += 1;
+                        depth_pass += usize::from(ok);
+                        depth_happy += usize::from(happy);
+                        depth_ungraded += usize::from(outcome.receipt.verdict.is_ungraded());
+                        if let Some(pkt) = outcome.failure_packet {
+                            all_failures.push(pkt);
+                        }
                     }
                     node_receipts_by_tree[t_pos].push(outcome.receipt);
                     next_by_tree[t_pos].push((ok, nid, outcome.next_frontier));
@@ -422,6 +388,8 @@ pub fn run_procedural_nursery_tree_sweep(
 
     for (entry, node_receipts) in scheduled_trees.into_iter().zip(per_tree_receipts) {
         let tree = entry.tree;
+        let (node_receipts, lineage_setup): (Vec<_>, Vec<_>) = node_receipts.into_iter()
+            .partition(|rec| config.difficulty_tiers.is_empty() || is_selected(config, rec.node_id, rec.difficulty_tier));
         let mut ep_passed = 0usize;
         let mut ep_happy = 0usize;
         for rec in &node_receipts {
@@ -445,6 +413,7 @@ pub fn run_procedural_nursery_tree_sweep(
             failed_nodes: explored.saturating_sub(ep_passed + ungraded_nodes),
             ungraded_nodes,
             nodes: node_receipts,
+            lineage_setup,
         });
     }
 
@@ -502,6 +471,7 @@ pub fn run_procedural_nursery_tree_sweep(
         self_check: config.self_check,
         elapsed_sec: started.elapsed().as_secs(),
         total_episodes: episodes.len(),
+        by_difficulty_tier: buckets.difficulty_buckets(),
         overall: buckets.overall,
         structural_scores: Some(structural_scores),
         by_act: buckets.by_act,

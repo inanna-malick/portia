@@ -1,12 +1,15 @@
 use super::*;
+use crate::nursery_cmd::scenario_tree::twinned_bank::save_twinned_eval_banks;
+use portia_nursery::build_twinned_eval_portfolio;
 
 fn emit_saved_bank_receipt(
     bank: &NurseryScenarioBankJson,
     save_path: &std::path::Path,
+    twin_path: Option<&std::path::Path>,
     out_json: Option<&std::path::Path>,
 ) -> Result<()> {
     let total_nodes: usize = bank.trees.iter().map(|t| t.nodes.len()).sum();
-    let summary = serde_json::json!({
+    let mut summary = serde_json::json!({
         "status": "NURSERY_BANK_SAVED",
         "schema_version": bank.schema_version,
         "partition": bank.partition,
@@ -17,6 +20,9 @@ fn emit_saved_bank_receipt(
         "total_nodes": total_nodes,
         "output_path": save_path,
     });
+    if let Some(path) = twin_path {
+        summary["subagent_twin_path"] = serde_json::json!(path);
+    }
     let json_txt = serde_json::to_string_pretty(&summary)?;
     if let Some(path) = out_json {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -105,6 +111,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             progress_file
         }
         NurseryCommandMode::BuildBankOnly {
+            save_subagent_twin_json,
             progress_file,
             save_bank_json,
             build_calibration_bank,
@@ -128,7 +135,11 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         } => {
             let rewriter =
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
-            let bank = if build_calibration_bank {
+            let bank = if let Some(twin_path) = save_subagent_twin_json.as_deref() {
+                let seed = seed.unwrap_or(DEFAULT_NURSERY_TREE_SEED);
+                save_twinned_eval_banks(build_twinned_eval_portfolio(seed, blind_schema), seed,
+                    rewriter.as_ref(), luna_concurrency, &save_bank_json, twin_path)?
+            } else if build_calibration_bank {
                 build_calibration_scenario_bank_for_channel(
                     channel,
                     scale_band,
@@ -174,8 +185,10 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     canary_slice,
                 )?
             };
-            save_verified_scenario_bank_json(&bank, &save_bank_json)?;
-            emit_saved_bank_receipt(&bank, &save_bank_json, out_json.as_deref())?;
+            if save_subagent_twin_json.is_none() {
+                save_verified_scenario_bank_json(&bank, &save_bank_json)?;
+            }
+            emit_saved_bank_receipt(&bank, &save_bank_json, save_subagent_twin_json.as_deref(), out_json.as_deref())?;
             progress_file
         }
         NurseryCommandMode::HarvestOracleCapture {
@@ -361,6 +374,8 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             progress_file
         }
         NurseryCommandMode::EvalSweep {
+            save_subagent_twin_json,
+            difficulty_tiers,
             progress_file,
             app_filter,
             channel,
@@ -406,7 +421,10 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 .unwrap_or(DEFAULT_NURSERY_TREE_SEED);
 
             let mut active_eval_bank = loaded_bank;
-            if let Some(ref save_path) = save_bank_json {
+            if let (Some(save_path), Some(twin_path)) = (&save_bank_json, &save_subagent_twin_json) {
+                active_eval_bank = Some(save_twinned_eval_banks(build_twinned_eval_portfolio(eval_seed, blind_schema), eval_seed,
+                    rewriter.as_ref(), luna_concurrency, save_path, twin_path)?);
+            } else if let Some(ref save_path) = save_bank_json {
                 let loaded_canary_bank = match canary_bank_json.as_deref() {
                     Some(c_path) => {
                         let cb = load_scenario_bank_json(c_path)?;
@@ -454,6 +472,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             }
 
             let build_sql_tree_cfg = || ProceduralTreeRunConfig {
+                difficulty_tiers: difficulty_tiers.clone(),
                 model: model.clone(),
                 cartridge: cartridge.clone(),
                 worker_cmd: worker_cmd.clone(),

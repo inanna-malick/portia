@@ -383,15 +383,7 @@ pub fn save_verified_scenario_bank_json(
     path: &Path,
 ) -> Result<()> {
     verify_scenario_bank_sqlite_h0(bank)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed creating parent directory for {path:?}"))?;
-    }
-    let json_txt =
-        serde_json::to_string_pretty(bank).context("failed serializing NurseryScenarioBankJson")?;
-    std::fs::write(path, json_txt)
-        .with_context(|| format!("failed writing NurseryScenarioBankJson to {path:?}"))?;
-    Ok(())
+    crate::write_json_atomic_persist(path, bank)
 }
 
 /// Load a [`NurseryScenarioBankJson`] from `path` and verify its schema version and partition tags.
@@ -450,7 +442,7 @@ pub fn load_scenario_bank_json(path: &Path) -> Result<NurseryScenarioBankJson> {
     Ok(bank)
 }
 
-fn rewrite_trees_into_bank(
+pub(super) fn rewrite_trees_into_bank(
     partition: WorldPartition,
     channel: InteractionChannel,
     seed: u64,

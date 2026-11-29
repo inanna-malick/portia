@@ -13,6 +13,71 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[test]
+fn tier_selection_scores_only_matching_rooms_and_regrades_with_setup_evidence() {
+    use crate::{execute_lab_command, LabCli};
+    use clap::Parser;
+    use portia_nursery::EvalDifficultyTier;
+
+    let seed = 7;
+    let mut bank = build_eval_scenario_bank(Some(NurseryActFilter::Main), None, 1, Some(0),
+        seed, 2, 3, 10, false, None, 1, None).unwrap();
+    let mut early = build_act_trees_for_filter(NurseryActFilter::Early, seed, false).remove(0);
+    early.episode_index = 1;
+    bank.trees.push(early);
+    let main = &bank.trees[0];
+    let leaf = main.nodes.iter().find(|node| node.depth() > 0).unwrap();
+    let tier = leaf.difficulty_tier(&main.world);
+    let config = ProceduralTreeRunConfig {
+        self_check: true, difficulty_tiers: vec![tier], loaded_bank: Some(bank.clone()),
+        ..Default::default()
+    };
+    let sweep = run_procedural_nursery_tree_sweep(&config).unwrap();
+    let expected: usize = bank.trees.iter().map(|tree| tree.nodes.iter().filter(|node| node.difficulty_tier(&tree.world) == tier).count()).sum();
+    assert_eq!(sweep.overall.nodes, expected);
+    assert!(expected < bank.trees.iter().map(|tree| tree.nodes.len()).sum::<usize>());
+    assert!(sweep.episodes.iter().flat_map(|ep| &ep.nodes).all(|node| node.difficulty_tier == tier));
+
+    let focused = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        only_episode: Some(main.episode_index), only_node: Some(leaf.node_id()), ..config
+    }).unwrap();
+    assert_eq!(focused.episodes[0].lineage_setup.len(), leaf.depth());
+    assert_eq!(focused.episodes[0].nodes[0].node_id, leaf.node_id());
+    assert!(!focused.episodes[0].nodes[0].inherited_history.is_empty());
+    assert_eq!(focused.overall.nodes, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("archive.json");
+    let bank_path = dir.path().join("bank.json");
+    let out = dir.path().join("eval_regraded.json");
+    let md = dir.path().join("eval_regraded.md");
+    let mut legacy = serde_json::to_value(&focused).unwrap();
+    legacy.as_object_mut().unwrap().remove("by_difficulty_tier");
+    legacy["episodes"][0]["nodes"][0].as_object_mut().unwrap().remove("difficulty_tier");
+    std::fs::write(&archive, legacy.to_string()).unwrap();
+    save_verified_scenario_bank_json(&bank, &bank_path).unwrap();
+    let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--from-report-json", archive.to_str().unwrap(),
+        "--load-bank-json", bank_path.to_str().unwrap(), "--out-json", out.to_str().unwrap(), "--out-md", md.to_str().unwrap()]).unwrap();
+    execute_lab_command(cli.command).unwrap();
+    let json = std::fs::read_to_string(out).unwrap();
+    let regraded: ProceduralTreeSweepReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(regraded.episodes[0].nodes[0].difficulty_tier, tier);
+    assert_eq!(regraded.overall, focused.overall);
+    assert_eq!(regraded.by_difficulty_tier, focused.by_difficulty_tier);
+    for (report, appendix) in [(&focused, focused.render_markdown_appendix()), (&regraded, std::fs::read_to_string(md).unwrap())] {
+        let mut markdown = appendix.split_once("By Difficulty Tier (easy / medium / hard / xhard)").unwrap().1;
+        let raw = report.to_json_pretty().unwrap();
+        let mut buckets = raw.split_once("\"by_difficulty_tier\":").unwrap().1;
+        let mut nodes = 0;
+        for tier in EvalDifficultyTier::ALL {
+            let count = report.by_difficulty_tier[tier.slug()].nodes;
+            nodes += count;
+            markdown = markdown.split_once(&format!("| {tier} | {count} |" )).unwrap().1;
+            buckets = buckets.split_once(&format!("\"{tier}\":")).unwrap().1;
+        }
+        assert_eq!(nodes, report.overall.nodes);
+    }
+}
+
+#[test]
 fn calibration_train_held_out_eval_and_examples_sqlite_lexicons_are_strictly_disjoint() {
     let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
     let mut fixture_paths: Vec<PathBuf> = std::fs::read_dir(&examples_dir)

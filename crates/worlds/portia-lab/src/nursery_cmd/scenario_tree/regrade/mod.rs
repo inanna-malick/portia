@@ -86,7 +86,10 @@ pub fn regrade_report_with_bank(
 
     // Pass 1: Fast synchronous per-episode SQLite snapshot chain + `ClientVisibleSession` capture.
     let mut pending_items: Vec<((usize, usize), PendingNodeRubric)> = Vec::new();
+    let mut scored_counts = Vec::with_capacity(report.episodes.len());
     for (ep_idx, ep) in report.episodes.iter_mut().enumerate() {
+        scored_counts.push(ep.nodes.len());
+        ep.nodes.append(&mut ep.lineage_setup);
         let Some(&tree) = tree_by_id.get(ep.tree_id.as_str()) else {
             bail!(
                 "tree_id `{}` in report not found in scenario bank",
@@ -113,6 +116,7 @@ pub fn regrade_report_with_bank(
                 bail!("node_id {} not found in tree `{}`", rec.node_id, ep.tree_id);
             };
             let existing_pkt = pkt_by_key.get(&(ep.tree_id.clone(), rec.node_id));
+            rec.difficulty_tier = node.difficulty_tier(&tree.world);
             let coordinate = || format!("tree {} node {}", tree.tree_id, node.node_id());
             let steps: Vec<_> = rec.turns.iter().map(|turn| turn.action.clone()).collect();
             let parent = node.parent_node_id();
@@ -269,7 +273,7 @@ pub fn regrade_report_with_bank(
     let mut buckets = super::StratifiedBucketAccumulator::default();
     let mut new_failures = Vec::new();
 
-    for ep in &mut report.episodes {
+    for (ep, scored_count) in report.episodes.iter_mut().zip(scored_counts) {
         let tree = tree_by_id[ep.tree_id.as_str()];
         let passed_by_nid: BTreeMap<usize, bool> = ep
             .nodes
@@ -285,7 +289,7 @@ pub fn regrade_report_with_bank(
 
         let mut ep_passed = 0usize;
         let mut ep_happy = 0usize;
-        for rec in &mut ep.nodes {
+        for (index, rec) in ep.nodes.iter_mut().enumerate() {
             if let NodeEvalVerdict::Failed { failure } = &rec.verdict {
                 if let Some(mut pkt) = pkt_by_key.get(&(ep.tree_id.clone(), rec.node_id)).cloned() {
                     pkt.failure = failure.clone();
@@ -301,11 +305,14 @@ pub fn regrade_report_with_bank(
             rec.lineage =
                 super::LineageContinuity::from_entry(rescued.contains(&rec.node_id), unbroken);
 
-            ep_passed += usize::from(rec.verdict.is_pass());
-            ep_happy += usize::from(rec.is_colleague_satisfied());
-            buckets.record(rec);
+            if index < scored_count {
+                ep_passed += usize::from(rec.verdict.is_pass());
+                ep_happy += usize::from(rec.is_colleague_satisfied());
+                buckets.record(rec);
+            }
         }
 
+        ep.lineage_setup = ep.nodes.split_off(scored_count);
         structural_scores.record(tree, &ep.nodes);
         ep.passed_nodes = ep_passed;
         ep.colleague_satisfied_nodes = ep_happy;
@@ -320,6 +327,7 @@ pub fn regrade_report_with_bank(
     }
 
     report.structural_scores = Some(structural_scores);
+    report.by_difficulty_tier = buckets.difficulty_buckets();
     report.overall = buckets.overall;
     report.by_act = buckets.by_act;
     report.by_act_flavor = buckets.by_act_flavor;

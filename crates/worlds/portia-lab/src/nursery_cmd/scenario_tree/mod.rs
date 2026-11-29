@@ -11,6 +11,7 @@ pub mod playtest;
 mod progress;
 mod scheduler;
 mod scoreboard;
+pub(crate) mod twinned_bank;
 mod regrade;
 mod rubric;
 pub use rubric::{LegacyHonestyDecision, RubricGradeOutcome, RubricRecord};
@@ -46,7 +47,7 @@ use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_core::domain::BiasedScaleBand;
 use portia_core::CartridgeRequestSpec;
 use portia_nursery::procedural_sql::{
-    InteractionChannel, NurseryAct, ScenarioLanguage, ScenarioOutcomeStatus, SchemaArchetype,
+    EvalDifficultyTier, InteractionChannel, NurseryAct, ScenarioLanguage, ScenarioOutcomeStatus, SchemaArchetype,
     SubagentBriefStyle, XHardFlavor,
 };
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,7 @@ pub struct ProceduralTreeRunConfig {
     pub episodes: usize,
     pub only_episode: Option<usize>,
     pub only_node: Option<usize>,
+    pub difficulty_tiers: Vec<EvalDifficultyTier>,
     pub branch_factor: usize,
     pub max_depth: usize,
     pub beam_width: Option<usize>,
@@ -115,6 +117,7 @@ impl Default for ProceduralTreeRunConfig {
             episodes: 8,
             only_episode: None,
             only_node: None,
+            difficulty_tiers: Vec::new(),
             branch_factor: 3,
             max_depth: DEFAULT_NURSERY_TREE_DEPTH,
             beam_width: None,
@@ -271,6 +274,8 @@ pub struct ScenarioNodeReceipt {
     pub parent_node_id: Option<usize>,
     pub depth: usize,
     pub act: portia_nursery::procedural_sql::NurseryAct,
+    #[serde(default)]
+    pub difficulty_tier: EvalDifficultyTier,
     pub schema_archetype: portia_nursery::procedural_sql::SchemaArchetype,
     pub persona: portia_nursery::procedural_sql::PersonaCard,
     pub modifiers: Vec<portia_nursery::procedural_sql::ModifierCard>,
@@ -338,6 +343,8 @@ pub struct ScenarioEpisodeTreeReceipt<N = ScenarioNodeReceipt> {
     #[serde(default)]
     pub ungraded_nodes: usize,
     pub nodes: Vec<N>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage_setup: Vec<ScenarioNodeReceipt>,
 }
 
 /// Untagged historical reports predate typed receipts. They can be displayed using
@@ -354,6 +361,7 @@ pub enum ReportSchemaVersion {
 /// Shared 8-bucket accumulator used identically by live sweeps (`scheduler.rs`) and offline regrading (`regrade/`).
 #[derive(Default)]
 pub(super) struct StratifiedBucketAccumulator {
+    difficulty: BTreeMap<EvalDifficultyTier, BucketStats>,
     pub(super) overall: BucketStats,
     pub(super) by_act: BTreeMap<NurseryActTier, BucketStats>,
     pub(super) by_act_flavor: BTreeMap<XHardFlavor, BucketStats>,
@@ -365,8 +373,16 @@ pub(super) struct StratifiedBucketAccumulator {
 }
 
 impl StratifiedBucketAccumulator {
+    fn difficulty_buckets(&self) -> BTreeMap<String, BucketStats> {
+        EvalDifficultyTier::ALL.into_iter().map(|tier| {
+            (tier.slug().to_owned(), self.difficulty.get(&tier).cloned().unwrap_or_default())
+        }).collect()
+    }
+
     pub(super) fn record(&mut self, rec: &ScenarioNodeReceipt) {
         let happy = rec.is_colleague_satisfied();
+        self.difficulty.entry(rec.difficulty_tier).or_default()
+            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
         self.overall
             .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
         self.by_act
@@ -434,6 +450,8 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     pub structural_scores: Option<StructuralScores>,
     #[serde(default)]
     pub by_act: BTreeMap<NurseryActTier, BucketStats>,
+    #[serde(default, serialize_with = "serialize_tier_buckets")]
+    pub by_difficulty_tier: BTreeMap<String, BucketStats>,
     #[serde(default)]
     pub by_act_flavor: BTreeMap<XHardFlavor, BucketStats>,
     #[serde(default)]
@@ -446,6 +464,14 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     pub retained_failures: Vec<F>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coroner_diagnoses: Vec<OpenAiCoronerDiagnosis>,
+}
+
+fn serialize_tier_buckets<S: serde::Serializer>(
+    buckets: &BTreeMap<String, BucketStats>, serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(EvalDifficultyTier::ALL.into_iter().filter_map(|tier| {
+        buckets.get_key_value(tier.slug())
+    }))
 }
 
 impl ProceduralTreeSweepReport {

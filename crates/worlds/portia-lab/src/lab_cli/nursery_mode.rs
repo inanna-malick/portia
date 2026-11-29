@@ -1,5 +1,25 @@
 use super::*;
 
+fn output_destination(path: &std::path::Path) -> Result<PathBuf> {
+    use std::path::Component;
+    let mut dest = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::ParentDir => { dest.pop(); }
+            Component::CurDir => {}
+            Component::RootDir | Component::Normal(_) | Component::Prefix(_) => {
+                dest.push(component);
+                match dest.canonicalize() {
+                    Ok(real) => dest = real,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+    }
+    Ok(dest)
+}
+
 /// Parsed sub-mode for interactive `portia-lab nursery --playtest-dir <DIR>` sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaytestCommand {
@@ -43,6 +63,7 @@ pub enum NurseryCommandMode {
     BuildBankOnly {
         progress_file: Option<PathBuf>,
         save_bank_json: PathBuf,
+        save_subagent_twin_json: Option<PathBuf>,
         build_calibration_bank: bool,
         channel: InteractionChannel,
         act_filter: Option<NurseryActFilter>,
@@ -88,6 +109,8 @@ pub enum NurseryCommandMode {
         progress_file: Option<PathBuf>,
     },
     EvalSweep {
+        difficulty_tiers: Vec<EvalDifficultyTier>,
+        save_subagent_twin_json: Option<PathBuf>,
         progress_file: Option<PathBuf>,
         app_filter: NurseryAppFilter,
         channel: InteractionChannel,
@@ -136,8 +159,10 @@ impl NurseryCommandMode {
             synth_user,
             scale_band,
             act,
+            difficulty_tier,
             build_calibration_bank,
             save_bank_json,
+            save_subagent_twin_json,
             bank_only,
             load_bank_json,
             canary_bank_json,
@@ -182,6 +207,34 @@ impl NurseryCommandMode {
             bail!("expected `portia-lab nursery` command");
         };
 
+        let act_filter = parse_nursery_act_filter(act.as_deref())?;
+        let parsed_channel: InteractionChannel = channel.parse()?;
+        let app_filter: NurseryAppFilter = app.parse()?;
+        if let Some(twin) = &save_subagent_twin_json {
+            ensure!(act_filter == Some(NurseryActFilter::ThreeAct) && only_episode.is_none()
+                && !build_calibration_bank && oracle_capture_out.is_none(),
+                "--save-subagent-twin-json requires --act three-act; use --difficulty-tier {{easy,medium,hard,xhard}} to run individual tiers");
+            let human = save_bank_json.as_ref().ok_or_else(|| anyhow::anyhow!("--save-subagent-twin-json requires --save-bank-json"))?;
+            ensure!(parsed_channel == InteractionChannel::HumanColleague && app_filter == NurseryAppFilter::Sql,
+                "--save-subagent-twin-json requires --channel colleague and --app sql");
+            ensure!(canary_bank_json.is_none(), "--canary-bank-json conflicts with --save-subagent-twin-json");
+            let twin_dest = output_destination(twin)?;
+            let human_dest = output_destination(human)?;
+            ensure!(twin_dest != human_dest, "--save-subagent-twin-json conflicts with --save-bank-json: same destination");
+            for (flag, path) in [("--out-json", &out_json), ("--out-md", &out_md), ("--failures-jsonl", &failures_jsonl),
+                ("--progress-file", &progress_file), ("--trace-jsonl", &trace_jsonl), ("--cartridge", &cartridge)] {
+                if let Some(path) = path {
+                    let dest = output_destination(path)?;
+                    ensure!(dest != twin_dest && dest != human_dest, "{flag} conflicts with a twinned bank destination");
+                }
+            }
+        }
+        if !difficulty_tier.is_empty() {
+            ensure!(app_filter == NurseryAppFilter::Sql && !bank_only && !build_calibration_bank
+                && playtest_dir.is_none() && oracle_capture_out.is_none() && from_report_json.is_none(),
+                "--difficulty-tier requires a SQL evaluation sweep");
+            ensure!(beam_width.is_none_or(|width| width == 0), "--beam-width would prune rooms selected by --difficulty-tier");
+        }
         if let Some(path) = &progress_file {
             let destination = std::path::absolute(path)?;
             for (flag, other) in [
@@ -244,7 +297,6 @@ impl NurseryCommandMode {
         if save_bank_json.is_some() && load_bank_json.is_some() {
             bail!("--save-bank-json and --load-bank-json cannot be used together");
         }
-        let act_filter = parse_nursery_act_filter(act.as_deref())?;
         if build_calibration_bank && act_filter.is_some() {
             bail!(
                 "--build-calibration-bank builds CalibrationTrain worlds and cannot be combined with --act"
@@ -256,7 +308,6 @@ impl NurseryCommandMode {
             );
         }
 
-        let parsed_channel: InteractionChannel = channel.parse()?;
         let parsed_scale_band = parse_nursery_scale_band(&scale_band)?;
         let synth_mode: NurserySynthMode = synth_user.parse()?;
         let effective_self_check = self_check || synth_mode == NurserySynthMode::Oracle;
@@ -318,7 +369,6 @@ impl NurseryCommandMode {
             })
             .clamp(1, 7);
 
-        let app_filter: NurseryAppFilter = app.parse()?;
         let normalized_model = normalize_model_identifier(&model);
         let launch_options = WorkerLaunchOptions {
             model_family,
@@ -364,6 +414,7 @@ impl NurseryCommandMode {
             return Ok(Self::BuildBankOnly {
                 progress_file,
                 save_bank_json: save_path,
+                save_subagent_twin_json,
                 build_calibration_bank,
                 channel: parsed_channel,
                 act_filter,
@@ -397,6 +448,8 @@ impl NurseryCommandMode {
         }
 
         Ok(Self::EvalSweep {
+            save_subagent_twin_json,
+            difficulty_tiers: difficulty_tier,
             progress_file,
             app_filter,
             channel: parsed_channel,
