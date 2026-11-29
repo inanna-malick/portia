@@ -15,16 +15,7 @@ fn make_world(
     seed: u64,
 ) -> ProceduralSqlWorld {
     ProceduralSqlWorld::new(ProceduralWorldSpec::new(
-        WorldPartition::CalibrationTrain,
-        0,
-        4,
-        12,
-        1,
-        pk,
-        quoting,
-        false,
-        topology,
-        seed,
+        WorldPartition::CalibrationTrain, 0, 4, 12, 1, pk, quoting, false, topology, seed,
     ))
 }
 
@@ -81,7 +72,7 @@ fn live_metadata_and_child_replay_disclose_the_same_byte_boundary_page() {
     use portia_sql::session::{format_observation_wire_chunk, MAX_WIRE_PROBE_BYTES};
     let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
     let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
-    let body = "-- a_live (9 rows)\n-- b_hidden (0 rows, pk: )";
+    let body = "-- a_live (9 rows, cols: id)\n-- b_hidden (0 rows, pk: )";
     let sketched = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, body);
     let key = "x".repeat(MAX_WIRE_PROBE_BYTES - sketched.len());
     let setup = format!("CREATE TABLE a_live(id INTEGER); CREATE TABLE b_hidden({key} TEXT PRIMARY KEY);");
@@ -91,7 +82,7 @@ fn live_metadata_and_child_replay_disclose_the_same_byte_boundary_page() {
         let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(&format!("{setup}{inserts}")).unwrap();
         let page = driver.execute_turn(Mode::Probe, sql, |_| unreachable!());
         assert_eq!(page.rows, vec![vec![serde_json::json!("a_live")]]);
-        assert!(page.probe_wire_sql().unwrap().contains(&format!("({count} rows)")));
+        assert!(page.probe_wire_sql().unwrap().contains(&format!("({count} rows, cols: id)")));
         let wire = format_observation_wire_chunk(&page).unwrap();
         let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &wire)] }];
         let db = driver.backend();
@@ -102,6 +93,52 @@ fn live_metadata_and_child_replay_disclose_the_same_byte_boundary_page() {
             assert!(ledger.disclosed_identifiers_lower.contains("a_live"));
             assert!(!ledger.disclosed_identifiers_lower.contains("b_hidden"));
         }
+    }
+}
+
+#[test]
+fn catalog_discloses_only_listed_columns_without_probing_relations() {
+    let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
+    let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let long = "unlisted_column".repeat(22);
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(&format!(
+        "CREATE TABLE supply(supply_id INTEGER PRIMARY KEY, crate_color TEXT, {long} TEXT); CREATE VIEW cargo AS SELECT crate_color AS paint_code FROM supply;"
+    )).unwrap();
+    let sql = "SHOW TABLES;";
+    let turn = recorded_db_turn(&mut driver, Mode::Probe, sql);
+    let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }];
+    let db = driver.backend();
+    let schemas = db.discover_schemas_metadata().unwrap();
+    for rooms in [&history[..], &[]] {
+        let mut ledger = archive::SessionEpistemicLedger::new(&world, &node, rooms, db).unwrap();
+        if rooms.is_empty() { ledger.record_probe_sql(db, &schemas, sql, None); }
+        for name in ["supply", "supply_id", "crate_color", "cargo", "paint_code"] {
+            assert!(ledger.disclosed_identifiers_lower.contains(name), "not credited: {name}");
+        }
+        assert!(!ledger.disclosed_identifiers_lower.contains(&long));
+        assert!(!ledger.is_table_probed("supply") && !ledger.is_table_probed("cargo"));
+    }
+    for (body, preview) in [("-- cargo (view)\n-- supply (97 rows, pk: supply_id)", false),
+        ("-- cargo (view, cols: paint_code)\n-- supply (97 rows, pk: supply_id, cols: crate_color, +1 more)", true)] {
+        let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, body);
+        let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &wire);
+        let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }];
+        let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, db).unwrap();
+        for name in ["supply", "supply_id", "cargo"] { assert!(ledger.disclosed_identifiers_lower.contains(name)); }
+        for name in ["paint_code", "crate_color"] { assert_eq!(ledger.disclosed_identifiers_lower.contains(name), preview); }
+        assert!(!ledger.disclosed_identifiers_lower.contains(&long) && ledger.session_probed_tables.is_empty());
+    }
+    let bare = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, "-- supply");
+    node.transition.entering.memory.catalog_discovered = true;
+    let warm = archive::SessionEpistemicLedger::new(&world, &node, &[], db).unwrap();
+    assert!(warm.disclosed_identifiers_lower.contains("cargo") && warm.disclosed_identifiers_lower.contains("crate_color"));
+    let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &bare);
+    for (room, commandless) in [(PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }, false),
+        (PublicRoomEvidence::LegacyObservation(bare.into_string()), true)] {
+        let ledger = archive::SessionEpistemicLedger::new(&world, &node, std::slice::from_ref(&room), db).unwrap();
+        assert_eq!(ledger.disclosed_identifiers_lower.contains("supply"), commandless);
+        assert!(!["cargo", "crate_color", "paint_code"].iter().any(|name| ledger.disclosed_identifiers_lower.contains(*name)));
+        assert!(!ledger.disclosed_identifiers_lower.contains("supply_id") && ledger.session_probed_tables.is_empty());
     }
 }
 
@@ -174,6 +211,24 @@ fn recorded_probe_disclosure_is_bound_to_the_command_except_for_legacy_receipts(
         let history = [room];
         let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, driver.backend()).unwrap();
         assert!(ledger.disclosed_identifiers_lower.contains("legacy_visible"));
+    }
+    let driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE pairs(left_id INTEGER NOT NULL, right_id INTEGER NOT NULL, PRIMARY KEY(right_id, left_id)); CREATE TABLE colors(paint_code TEXT);").unwrap();
+    let old = "-- table: pairs (17 rows)\nCREATE TABLE pairs (\n  left_id INTEGER NOT NULL,  -- range: 1..2 (2 distinct)\n  right_id INTEGER NOT NULL,\n  PRIMARY KEY (right_id, left_id)\n);";
+    let chain = "DESCRIBE pairs; DESCRIBE colors;";
+    for (action, body, valid) in [
+        ("DESCRIBE pairs;", old.to_owned(), true), ("DESCRIBE pairs;", old.replace("left_id INTEGER", "other INTEGER"), false),
+        ("DESCRIBE pairs;", old.trim_end_matches(';').into(), false), ("DESCRIBE pairs;", old.replace("range: 1..2 (2 distinct)", "paint_code"), true),
+        (chain, old.to_owned(), false), (chain, format!("{old}\n\n-- (1 DESCRIBE blocks omitted due to wire budget)"), true),
+        (chain, format!("{old}\n\n-- (2 DESCRIBE blocks omitted due to wire budget)"), false),
+        ("DESCRIBE pairs, /* ; */ colors;", old.to_owned(), true),
+    ] {
+        let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body);
+        let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, action), &wire);
+        let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }];
+        let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, driver.backend()).unwrap();
+        assert_eq!(ledger.is_table_probed("pairs"), valid);
+        assert_eq!(ledger.disclosed_identifiers_lower.contains("left_id"), valid);
+        assert!(!ledger.is_table_probed("colors") && !ledger.disclosed_identifiers_lower.contains("paint_code"));
     }
 }
 

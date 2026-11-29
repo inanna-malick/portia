@@ -23,6 +23,7 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
         "WITH pop_facilities AS (SELECT facility_id, pop_code FROM main.pop_facilities) SELECT * FROM pop_facilities;",
         "SHOW TABLES;",
         "DESCRIBE bgp_incidents;",
+        "DESCRIBE bgp_incidents; DESCRIBE pop_facilities;",
         "SELECT COUNT(*) FROM bgp_incidents WHERE drop_rate_bps >= 500;",
         "SELECT incident_id FROM bgp_incidents WHERE EXISTS (SELECT facility_id FROM pop_facilities WHERE pop_facilities.pop_code = bgp_incidents.pop_code);",
         "SELECT bgp_incidents.incident_id, pop_facilities.region_name FROM bgp_incidents JOIN pop_facilities ON bgp_incidents.pop_code = pop_facilities.pop_code WHERE pop_facilities.capacity_gbps >= 100 AND bgp_incidents.lifecycle_state LIKE 'ACT%';",
@@ -115,6 +116,8 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
 
     for invalid_subq in [
         "DESCRIBE missing_table;",
+        "DESCRIBE bgp_incidents; DESCRIBE missing_table;",
+        "DESCRIBE bgp_incidents; DROP TABLE pop_facilities;",
         "DESCRIBE order;",
         "PRAGMA table_info(BGP_INCIDENTS);",
         "PRAGMA table_info(missing_table);",

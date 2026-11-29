@@ -53,11 +53,7 @@ impl<'a> SessionEpistemicLedger<'a> {
 
         let mut disclosed =
             SqlPromptLexemeScanner::extract_identifier_candidates_lower(&node.user_prompt);
-        if !has_ancestor_probes && node.transition.entering.memory.catalog_discovered {
-            if let Ok((page, _, _)) = portia_sql::session::render_show_tables_catalog_sql_paged(&schemas, None, None, None) {
-                disclose_catalog_names(&page, &schemas, &mut disclosed);
-            }
-        }
+        let mut synthesize_catalog = !has_ancestor_probes && node.transition.entering.memory.catalog_discovered;
         for probed_tbl in &session_probed_tables {
             disclose_table_schema(&schemas, probed_tbl, &mut disclosed);
         }
@@ -70,10 +66,6 @@ impl<'a> SessionEpistemicLedger<'a> {
             cursor: None,
             current_epoch_start: 0,
         };
-
-        if history.is_empty() {
-            return Ok(ledger);
-        }
 
         let last_barrier = history.iter().enumerate().filter_map(|(room, evidence)| match evidence {
             PublicRoomEvidence::LegacyObservation(_) => Some((room, usize::MAX)),
@@ -91,7 +83,8 @@ impl<'a> SessionEpistemicLedger<'a> {
                             && !ddl_or_catalog.starts_with("-- table:")
                             && !ddl_or_catalog.starts_with("-- view:")
                         {
-                            disclose_catalog_names(&ddl_or_catalog, &schemas, &mut ledger.disclosed_identifiers_lower);
+                            synthesize_catalog = false;
+                            disclose_catalog_names(portia_sql::session::legacy_catalog_entries(&ddl_or_catalog, &schemas, db.dialect()), &mut ledger.disclosed_identifiers_lower);
                             continue;
                         }
                     }
@@ -125,6 +118,11 @@ impl<'a> SessionEpistemicLedger<'a> {
             }
         }
 
+        if synthesize_catalog {
+            if let Ok((page, _, _)) = portia_sql::session::render_show_tables_catalog_sql_paged(&schemas, None, None, None) {
+                disclose_catalog_names(portia_sql::session::witnessed_catalog_entries(&page, &schemas), &mut ledger.disclosed_identifiers_lower);
+            }
+        }
         // Final consistency gate against `db` (handles Markov `pre_sqlite_path` divergence cleanly).
         if past.is_some() { ledger.retain_unmutated_prior_reads(db)?; }
         Ok(ledger)
@@ -269,11 +267,15 @@ impl<'a> SessionEpistemicLedger<'a> {
         let clean = strip_markdown_code_fence(raw_sql);
         match bind_sql_for_dialect(clean, db.dialect(), None) {
             Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables { like_pattern, limit, offset })) => {
+                if let Some(recorded) = recorded_body {
+                    if let Some(entries) = portia_sql::session::witnessed_catalog_page(recorded, schemas, like_pattern.as_deref(), limit, offset, db.dialect()) {
+                        disclose_catalog_names(entries, &mut self.disclosed_identifiers_lower);
+                    }
+                    return;
+                }
                 let Ok(catalog) = db.discover_schemas() else { return; };
                 let Ok((body, _, _)) = portia_sql::session::render_show_tables_catalog_sql_paged(&catalog, like_pattern.as_deref(), limit, offset) else { return; };
-                if recorded_body.is_none_or(|recorded| recorded == body) {
-                    disclose_catalog_names(&body, &catalog, &mut self.disclosed_identifiers_lower);
-                }
+                disclose_catalog_names(portia_sql::session::witnessed_catalog_entries(&body, &catalog), &mut self.disclosed_identifiers_lower);
             }
             Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTables(tbls))) => {
                 let mut seen = BTreeSet::new();
@@ -282,11 +284,14 @@ impl<'a> SessionEpistemicLedger<'a> {
                     let Some(schema) = schemas.iter().find(|sc| sc.table_name.eq_ignore_ascii_case(&name)) else { return; };
                     if seen.insert(&schema.table_name) { targets.push(schema); }
                 }
-                let (body, emitted) = portia_sql::session::render_describe_tables_ddl_sketch(Some(db), &targets, portia_sql::session::DESCRIBE_BODY_BYTES);
-                if emitted == 0 || recorded_body.is_some_and(|recorded| recorded != body) { return; }
-                self.disclosed_identifiers_lower.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(&body));
+                let emitted = if let Some(recorded) = recorded_body {
+                    portia_sql::session::witnessed_describe_prefix(recorded, &targets, clean, db.dialect())
+                } else {
+                    portia_sql::session::render_describe_tables_ddl_sketch(Some(db), &targets, portia_sql::session::DESCRIBE_BODY_BYTES).1
+                };
                 for schema in &targets[..emitted] {
                     let low = schema.table_name.to_ascii_lowercase();
+                    disclose_table_schema(schemas, &low, &mut self.disclosed_identifiers_lower);
                     self.session_probed_tables.insert(low);
                 }
             }
@@ -480,19 +485,12 @@ fn same_repeat_preview(wire: &str, preview: &str, marked: bool) -> bool {
     actual == expected || actual.strip_prefix(expected).is_some_and(|tail| tail.starts_with('\n'))
 }
 
-fn disclose_catalog_names(body: &str, schemas: &[TableSchema], out: &mut BTreeSet<String>) {
-    for (schema, full) in portia_sql::session::witnessed_catalog_entries(body, schemas) {
-        disclose_ident_or_expr(&schema.table_name, out);
-        if full && schema.relation_kind == portia_sql::schema::RelationKind::BaseTable {
-            for col in schema.columns.iter().filter(|c| c.is_primary_key()) {
-                disclose_ident_or_expr(&col.name, out);
-            }
-            for fk in &schema.foreign_keys {
-                disclose_ident_or_expr(&fk.child_fk_column, out);
-                disclose_ident_or_expr(&fk.parent_table, out);
-                disclose_ident_or_expr(&fk.parent_pk_column, out);
-            }
-        }
+fn disclose_catalog_names(entries: Vec<portia_sql::session::WitnessedCatalogEntry<'_>>, out: &mut BTreeSet<String>) {
+    for entry in entries {
+        let schema = entry.schema;
+        out.insert(schema.table_name.to_lowercase());
+        out.extend(entry.preview_columns.into_iter().map(str::to_lowercase));
+        out.extend(entry.key_identifiers.into_iter().map(str::to_lowercase));
     }
 }
 

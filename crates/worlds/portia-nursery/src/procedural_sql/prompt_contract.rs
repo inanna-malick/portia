@@ -105,6 +105,76 @@ pub struct ColleagueInterruptSpec {
 /// Script-aware lexical & numeric token scanner for multilingual SQL prompts and replies.
 pub struct SqlPromptLexemeScanner;
 
+struct QuotedSpans {
+    outside: String,
+    values: Vec<(char, String)>,
+}
+
+impl QuotedSpans {
+    fn scan(text: &str, prose: bool) -> Self {
+        let mut outside = String::new();
+        let mut values = Vec::new();
+        let mut chars = text.char_indices().peekable();
+        while let Some((start, ch)) = chars.next() {
+            let close = match ch {
+                '\'' if !prose || !text[..start].ends_with(SqlPromptLexemeScanner::is_word_script_char) => '\'',
+                '"' => '"',
+                '‘' if prose => '’',
+                '“' if prose => '”',
+                '«' if prose => '»',
+                '»' if prose => '«',
+                '‹' if prose => '›',
+                '›' if prose => '‹',
+                '„' if prose => '“',
+                '‚' if prose => '‘',
+                '「' if prose => '」',
+                '『' if prose => '』',
+                '`' if prose => '`',
+                _ => { outside.push(ch); continue; }
+            };
+            let mut value = String::new();
+            loop {
+                match chars.next() {
+                    Some((_, next)) if next != close => value.push(next),
+                    Some(_) if chars.next_if(|(_, next)| *next == close).is_some() => value.push(close),
+                    Some(_) => {
+                        let value = if matches!(ch, '«' | '»' | '‹' | '›') { value.trim().to_owned() } else { value };
+                        values.push((ch, value)); outside.push(' '); break;
+                    }
+                    None => { if prose { outside.push_str(&text[start..]); } break; }
+                }
+            }
+        }
+        Self { outside, values }
+    }
+}
+
+pub(crate) struct PromptStrings {
+    outside_lower: String,
+    quoted_lower: BTreeSet<String>,
+}
+
+impl PromptStrings {
+    pub(crate) fn new(prompt: &str) -> Self {
+        let spans = QuotedSpans::scan(prompt, true);
+        Self { outside_lower: spans.outside.to_lowercase(),
+            quoted_lower: spans.values.into_iter().map(|(_, value)| value.to_lowercase()).collect() }
+    }
+
+    pub(crate) fn contains(&self, value: &str) -> bool {
+        let lower = value.to_lowercase();
+        self.quoted_lower.contains(&lower) || self.outside_lower.contains(&lower)
+    }
+
+    fn numbers(&self) -> BTreeSet<String> {
+        let mut numbers = SqlPromptLexemeScanner::scan_numbers(&self.outside_lower, false);
+        for quoted in &self.quoted_lower {
+            numbers.extend(SqlPromptLexemeScanner::scan_numbers(quoted.trim(), true));
+        }
+        numbers
+    }
+}
+
 impl SqlPromptLexemeScanner {
     /// True for bicameral/alphabetic script characters (Latin + Cyrillic) that form word tokens,
     /// excluding CJK Unified Ideographs, Hiragana, Katakana, and Hangul so identifiers embedded
@@ -181,38 +251,36 @@ impl SqlPromptLexemeScanner {
     /// true unquoted SQL numeric literals.
     #[must_use]
     pub fn strip_sql_quoted_spans(sql: &str) -> String {
-        let chars: Vec<char> = sql.chars().collect();
-        let mut out = String::with_capacity(sql.len());
-        let mut i = 0;
-        while i < chars.len() {
-            let quote = chars[i];
-            if quote == '\'' || quote == '"' {
-                out.push(' ');
-                i += 1;
-                while i < chars.len() {
-                    if chars[i] == quote {
-                        if i + 1 < chars.len() && chars[i + 1] == quote {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push(' ');
-            } else {
-                out.push(chars[i]);
-                i += 1;
-            }
+        QuotedSpans::scan(sql, false).outside
+    }
+
+    pub(crate) fn sql_text_literals(sql: &str) -> impl Iterator<Item = String> {
+        QuotedSpans::scan(sql, false).values.into_iter()
+            .filter_map(|(quote, value)| (quote == '\'').then_some(value))
+    }
+
+    #[must_use]
+    pub fn explicit_prompt_literals(prompt: &str) -> BTreeSet<SqlLiteralToken> {
+        let strings = PromptStrings::new(prompt);
+        let numbers = strings.numbers();
+        strings.quoted_lower.into_iter().map(SqlLiteralToken::Text).chain(
+            numbers.into_iter().map(SqlLiteralToken::SignedNumber)
+        ).collect()
+    }
+
+    #[must_use]
+    pub fn normalized_literal(literal: &SqlLiteralToken) -> Vec<SqlLiteralToken> {
+        match literal {
+            SqlLiteralToken::Text(value) => vec![SqlLiteralToken::text(value.to_lowercase())],
+            SqlLiteralToken::SignedNumber(value) => Self::normalize_number_interpretations(value)
+                .into_iter().map(SqlLiteralToken::SignedNumber).collect(),
         }
-        out
     }
 
     /// Extract normalized signed numeric literals from unquoted SQL spans (`'...'` and `"..."` stripped).
     #[must_use]
     pub fn extract_unquoted_sql_numbers(sql: &str) -> BTreeSet<String> {
-        Self::extract_normalized_numbers(&Self::strip_sql_quoted_spans(sql))
+        Self::scan_numbers(&Self::strip_sql_quoted_spans(sql), false)
     }
 
     /// Extract normalized signed numeric literals from multilingual prose, normalizing European
@@ -222,7 +290,13 @@ impl SqlPromptLexemeScanner {
     /// `CLN-VIS-70-U22-01`).
     #[must_use]
     pub fn extract_normalized_numbers(text: &str) -> BTreeSet<String> {
+        PromptStrings::new(text).numbers()
+    }
+
+    fn scan_numbers(text: &str, whole: bool) -> BTreeSet<String> {
         let chars: Vec<char> = text.chars().collect();
+        let starts_number = |index| chars.get(index).is_some_and(char::is_ascii_digit) ||
+            (chars.get(index) == Some(&'.') && chars.get(index + 1).is_some_and(char::is_ascii_digit));
         let mut out = BTreeSet::new();
         let mut i = 0;
         while i < chars.len() {
@@ -231,22 +305,19 @@ impl SqlPromptLexemeScanner {
                     || (chars[i - 1] == '-'
                         && i >= 2
                         && Self::is_word_script_char(chars[i - 2])));
-            let neg = (chars[i] == '-' || chars[i] == '\u{2212}')
-                && i + 1 < chars.len()
-                && chars[i + 1].is_ascii_digit()
+            let signed = matches!(chars[i], '+' | '-' | '\u{2212}')
+                && starts_number(i + 1)
                 && (i == 0 || !Self::is_word_script_char(chars[i - 1]));
-            if !neg && !chars[i].is_ascii_digit() {
+            if !signed && !starts_number(i) {
                 i += 1;
                 continue;
             }
-            let prev_attached = !neg && prev_is_slug_char;
+            let prev_attached = !signed && prev_is_slug_char;
             let start = i;
-            if neg {
-                i += 1;
-            }
             let mut raw = String::new();
-            if neg {
-                raw.push('-');
+            if signed {
+                raw.push(chars[i]);
+                i += 1;
             }
             while i < chars.len() {
                 let c = chars[i];
@@ -265,7 +336,7 @@ impl SqlPromptLexemeScanner {
                     || (chars[i] == '-'
                         && i + 1 < chars.len()
                         && chars[i + 1].is_ascii_alphanumeric()));
-            if !prev_attached && !next_attached {
+            if !prev_attached && !next_attached && (!whole || (start == 0 && i == chars.len())) {
                 for norm in Self::normalize_number_interpretations(&raw) {
                     out.insert(norm);
                 }
@@ -277,35 +348,26 @@ impl SqlPromptLexemeScanner {
     }
 
     fn normalize_number_interpretations(raw: &str) -> Vec<String> {
-        let (sign, body) = raw
-            .strip_prefix('-')
-            .map_or(("", raw), |rest| ("-", rest));
-        let clean_spaces: String = body
-            .chars()
-            .filter(|&c| c != '\u{00a0}' && c != '\u{202f}')
-            .collect();
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        let integer = |part: &str| -> Option<String> {
+            if digits(part) { return Some(part.to_owned()); }
+            let separator = part.chars().find(|ch| !ch.is_ascii_digit())?;
+            if !matches!(separator, '.' | ',' | '\u{00a0}' | '\u{202f}') { return None; }
+            let mut groups = part.split(separator);
+            let first = groups.next()?;
+            (digits(first) && first.len() <= 3 && groups.all(|group| group.len() == 3 && digits(group)))
+                .then(|| part.replace(separator, ""))
+        };
+        let (sign, body) = raw.strip_prefix(['-', '−']).map_or(("", raw.strip_prefix('+').unwrap_or(raw)), |rest| ("-", rest));
         let mut forms = Vec::new();
-
-        // Form 1: grouping stripped when `,` or `.` separates 3-digit groups (`1,000,017`).
-        let comma_parts: Vec<&str> = clean_spaces.split(',').collect();
-        if comma_parts.len() > 1
-            && comma_parts[1..]
-                .iter()
-                .all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit()))
-        {
-            forms.push(Self::canonical_num(sign, &comma_parts.join("")));
+        if body.matches('.').count() != 1 {
+            if let Some(value) = integer(body) { forms.push(Self::canonical_num(sign, &value)); }
         }
-        // Form 2: single `,` or `.` treated as decimal separator (`-3,0` or `-3.0`).
-        if clean_spaces.matches([',', '.']).count() <= 1 {
-            let dot_form = clean_spaces.replace(',', ".");
-            forms.push(Self::canonical_num(sign, &dot_form));
-        } else if !clean_spaces.contains('.') && clean_spaces.matches(',').count() == 1 {
-            forms.push(Self::canonical_num(sign, &clean_spaces.replace(',', ".")));
-        }
-        if forms.is_empty() {
-            let digits_only: String = clean_spaces.chars().filter(char::is_ascii_digit).collect();
-            if !digits_only.is_empty() {
-                forms.push(Self::canonical_num(sign, &digits_only));
+        if let Some((index, decimal)) = body.rmatch_indices([',', '.']).next() {
+            let (whole, fraction) = (&body[..index], &body[index + decimal.len()..]);
+            if !whole.contains(decimal) && digits(fraction) {
+                let whole = if whole.is_empty() { Some("0".into()) } else { integer(whole) };
+                if let Some(whole) = whole { forms.push(Self::canonical_num(sign, &format!("{whole}.{fraction}"))); }
             }
         }
         forms
@@ -338,8 +400,9 @@ impl SqlPromptLexemeScanner {
     /// Verify that `utterance` satisfies all required/forbidden identifier and literal constraints.
     pub fn verify_prompt_contract(contract: &PromptContract, utterance: &str) -> Result<(), String> {
         let lower_text = utterance.to_lowercase();
+        let strings = PromptStrings::new(utterance);
         let word_tokens = Self::extract_identifier_candidates_lower(utterance);
-        let num_tokens = Self::extract_normalized_numbers(utterance);
+        let num_tokens = strings.numbers();
 
         for req in &contract.required_identifiers {
             let target = req.ident.trim_matches(['"', '`', '[', ']']).to_lowercase();
@@ -359,8 +422,7 @@ impl SqlPromptLexemeScanner {
         for lit in &contract.required_literals {
             match lit {
                 SqlLiteralToken::Text(s) => {
-                    let s_low = s.to_lowercase();
-                    if !lower_text.contains(&s_low) {
+                    if !strings.contains(s) {
                         return Err(format!(
                             "rewritten prompt dropped required string literal `{s}`"
                         ));
@@ -380,8 +442,7 @@ impl SqlPromptLexemeScanner {
         for lit in &contract.forbidden_literals {
             match lit {
                 SqlLiteralToken::Text(s) => {
-                    let s_low = s.to_lowercase();
-                    if !s_low.is_empty() && lower_text.contains(&s_low) {
+                    if !s.is_empty() && strings.contains(s) {
                         return Err(format!(
                             "rewritten prompt leaked withheld string literal `{s}`"
                         ));
@@ -411,8 +472,18 @@ impl SqlPromptLexemeScanner {
         world_idents_lower: &BTreeSet<String>,
         disclosed_idents_lower: &BTreeSet<String>,
     ) -> Vec<String> {
-        let candidates = Self::extract_identifier_candidates_lower(prose);
-        let lower_prose = prose.to_lowercase();
+        let spans = QuotedSpans::scan(prose, true);
+        let mut candidates = Self::extract_identifier_candidates_lower(&spans.outside);
+        let mut exact = BTreeSet::new();
+        for (opener, value) in spans.values {
+            let name = value.to_lowercase();
+            if world_idents_lower.contains(&name) {
+                if opener != '\'' { exact.insert(name.clone()); }
+                candidates.insert(name);
+            } else {
+                candidates.extend(Self::extract_identifier_candidates_lower(&value));
+            }
+        }
         let mut leaked = Vec::new();
         for cand in candidates {
             if !world_idents_lower.contains(&cand) || disclosed_idents_lower.contains(&cand) {
@@ -423,8 +494,7 @@ impl SqlPromptLexemeScanner {
                 || cand.starts_with("cx")
                 || cand.starts_with("tk")
                 || cand.starts_with("ck")
-                || lower_prose.contains(&format!("\"{cand}\""))
-                || lower_prose.contains(&format!("`{cand}`"));
+                || exact.contains(&cand);
             if is_structured_ident {
                 leaked.push(cand);
             }
@@ -445,6 +515,37 @@ mod tests {
         assert!(tokens.contains("tx_jwzpnr"));
         assert!(tokens.contains("références"));
         assert!(tokens.contains("cx_gbkspg"));
+    }
+
+    #[test]
+    fn synthesis_and_validation_decode_complete_quoted_values() {
+        let sql = "SELECT \"O'Brien\" FROM t WHERE surname = 'O''Brien' AND region = 'north-east'";
+        let literals: Vec<_> = SqlPromptLexemeScanner::sql_text_literals(sql).map(SqlLiteralToken::text).collect();
+        assert_eq!(literals, [SqlLiteralToken::text("O'Brien"), SqlLiteralToken::text("north-east")]);
+        let contract = PromptContract { required_literals: literals, forbidden_literals: vec![SqlLiteralToken::text("north")], ..Default::default() };
+        for (text, valid) in [("Don't omit 'O''Brien' in 'north-east'.", true),
+            ("Use 'O''Brien Jr.' in 'north-east'.", false), ("Use 'O''Brien' in 'north-east' or 'north'.", false)] {
+            assert_eq!(SqlPromptLexemeScanner::verify_prompt_contract(&contract, text).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn exact_quoted_identifiers_do_not_disclose_or_accuse_their_aliases() {
+        let inventory = BTreeSet::from(["region-code".into(), "region_code".into()]);
+        let visible = BTreeSet::from(["region-code".into()]);
+        for (text, expected) in [("I checked \"region-code\".", vec![]), ("I checked 'region-code'.", vec![]), ("I checked `region-code` and region_code.", vec!["region_code"]),
+            ("I checked \"region_code\".", vec!["region_code"])] {
+            assert_eq!(SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(text, &inventory, &visible), expected);
+        }
+    }
+
+    #[test]
+    fn numeric_contracts_require_a_whole_numeric_quoted_value() {
+        let contract = PromptContract { required_literals: vec![SqlLiteralToken::int(42)], ..Default::default() };
+        for (text, valid) in [("Use 'Ward 42'.", false), ("Use \"42\".", true), ("Use '+42'.", true),
+            ("Use '0.4.2'.", false), ("Use 'Desk 42' in group 42.", true)] {
+            assert_eq!(SqlPromptLexemeScanner::verify_prompt_contract(&contract, text).is_ok(), valid);
+        }
     }
 
     #[test]

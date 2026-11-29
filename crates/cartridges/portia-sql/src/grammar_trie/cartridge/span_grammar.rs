@@ -71,20 +71,11 @@ pub fn compile_epistemic_span_grammar_with_tier(
                     (false, _) | (true, None) => (catalog_rule.to_string(), String::new()),
                     (true, Some((table_rhs, term_def))) => {
                         let def_suffix = term_def.map(|d| format!("\n{d}")).unwrap_or_default();
-                        if unprobed.len() <= 1 {
-                            (
-                                format!("(\"DESCRIBE \" | \"describe \") ({table_rhs})"),
-                                def_suffix,
-                            )
-                        } else {
-                            let max_extra = (unprobed.len() - 1).min(3);
-                            (
-                                format!(
-                                    "(\"DESCRIBE \" | \"describe \") probe_tbl ((\", \" | \",\") probe_tbl){{0,{max_extra}}}"
-                                ),
-                                format!("\nprobe_tbl: {table_rhs}{def_suffix}"),
-                            )
-                        }
+                        let max_extra = crate::bound_sql::MAX_DESCRIBE_TABLES - 1;
+                        (
+                            format!("(\"DESCRIBE\" | \"describe\") /[ \\t\\r\\n]+/ probe_tbl (probe_next probe_tbl){{0,{max_extra}}}"),
+                            format!("\nprobe_next: \", \" | \",\" | /;[ \\t\\r\\n]*(DESCRIBE|describe)[ \\t\\r\\n]+/\nprobe_tbl: {table_rhs}{def_suffix}"),
+                        )
                     }
                 };
             let start_rhs = if paged && start_rhs != catalog_rule { format!("({catalog_rule} | ({start_rhs}))") } else { start_rhs };

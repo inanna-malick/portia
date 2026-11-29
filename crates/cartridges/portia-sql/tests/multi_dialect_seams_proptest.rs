@@ -750,18 +750,18 @@ fn ddl_sketch_and_tabular_result_end_to_end_contracts() {
     let show_wire = format_observation_wire_chunk(&show_obs).unwrap();
     assert!(!show_wire.contains("{\"columns\""), "{show_wire}");
     assert!(
-        show_wire.contains("-- dive_sites (2 rows, pk: site_code)"),
+        show_wire.contains("-- dive_sites (2 rows, pk: site_code, cols: region)"),
         "{show_wire}"
     );
     assert!(
-        show_wire.contains("-- dives (7 rows, pk: dive_id, fk: site_code -> dive_sites.site_code)"),
+        show_wire.contains("-- dives (7 rows, pk: dive_id, fk: site_code -> dive_sites.site_code, cols: max_depth_m, tag_literal)"),
         "{show_wire}"
     );
     assert!(
-        show_wire.contains("-- empty_notes (0 rows, pk: note_id)"),
+        show_wire.contains("-- empty_notes (0 rows, pk: note_id, cols: body)"),
         "{show_wire}"
     );
-    assert!(show_wire.contains("-- v_deep_dives (view)"), "{show_wire}");
+    assert!(show_wire.contains("-- v_deep_dives (view, cols: dive_id, site_code, max_depth_m)"), "{show_wire}");
 
     // 2. Batched `DESCRIBE dive_sites, dives, empty_notes;` is accepted by `.lark` AND executes in 1 turn,
     //    keeping `PriorReadState::Unread` and `DiscoveryPhase::Probing` unchanged while obeying Rule 1A & 1B:

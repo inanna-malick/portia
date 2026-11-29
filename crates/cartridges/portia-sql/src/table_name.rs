@@ -39,10 +39,12 @@ pub struct TableName {
 
 impl TableName {
     pub(crate) fn escaped_probe_ident(raw: &str) -> Option<String> {
-        raw.contains(['\r', '\n']).then(|| {
-            let escaped = raw.replace('\\', "\\\\").replace('\r', "\\r").replace('\n', "\\n");
-            format!("E{}", SqlDialectKind::quote_ansi_ident(&escaped))
-        })
+        raw.contains(['\r', '\n']).then(|| Self::escape_wire_ident(raw))
+    }
+
+    pub(crate) fn escape_wire_ident(raw: &str) -> String {
+        let escaped = raw.replace('\\', "\\\\").replace('\r', "\\r").replace('\n', "\\n");
+        format!("E{}", SqlDialectKind::quote_ansi_ident(&escaped))
     }
 
     pub(crate) fn decode_escaped_probe_ident(quoted_value: &str) -> Option<String> {

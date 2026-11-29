@@ -19,7 +19,7 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
     BranchTaskKind, ClarifyAskKind, DmlOperationKind, ModifierCard, NodeOracleSpec,
     ProceduralSqlWorld, PromptContract, ReadSelectShape, ScenarioBranchNode, ScenarioBranchTree,
-    SqlPromptLexemeScanner, SubagentBriefStyle, WarmFollowupKind,
+    SqlLiteralToken, SqlPromptLexemeScanner, SubagentBriefStyle, WarmFollowupKind,
 };
 use portia_sql::session::strip_markdown_code_fence;
 use serde::{Deserialize, Serialize};
@@ -542,8 +542,6 @@ fn build_rewrite_messages(
 }
 
 fn format_contract_preservation_block(node: &ScenarioBranchNode) -> String {
-    use portia_nursery::procedural_sql::SqlLiteralToken;
-
     let mut out = String::new();
     if !node.is_blind_schema() && !node.prompt_contract.required_identifiers.is_empty() {
         let idents: Vec<String> = node
@@ -563,7 +561,7 @@ fn format_contract_preservation_block(node: &ScenarioBranchNode) -> String {
             .required_literals
             .iter()
             .map(|lit| match lit {
-                SqlLiteralToken::Text(s) => format!("'{s}'"),
+                SqlLiteralToken::Text(value) => format!("'{}'", value.replace('\'', "''")),
                 SqlLiteralToken::SignedNumber(n) => n.clone(),
             })
             .collect();
@@ -584,7 +582,27 @@ pub fn rewrite_single_scenario_node(
     node: &ScenarioBranchNode,
     ancestor_prompts: &[String],
 ) -> Result<String> {
-    rewrite_with_shared_prose(transport, model_label, world, node, ancestor_prompts, &[])
+    rewrite_with_shared_prose(transport, model_label, world, node, ancestor_prompts, &[], &BTreeSet::new())
+}
+
+fn mentions_literal(tokens: &BTreeSet<SqlLiteralToken>, literal: &SqlLiteralToken) -> bool {
+    SqlPromptLexemeScanner::normalized_literal(literal).iter().any(|token| tokens.contains(token))
+}
+
+fn stale_literals<'a>(ancestors: impl Iterator<Item = &'a PromptContract>, current: &PromptContract, canonical: &str) -> BTreeSet<SqlLiteralToken> {
+    let mut allowed = SqlPromptLexemeScanner::explicit_prompt_literals(canonical);
+    allowed.extend(current.required_literals.iter().flat_map(SqlPromptLexemeScanner::normalized_literal));
+    ancestors.flat_map(|contract| &contract.required_literals)
+        .filter(|lit| !mentions_literal(&allowed, lit))
+        .cloned().collect()
+}
+
+fn reject_ancestor_bleed(stale: &BTreeSet<SqlLiteralToken>, utterance: &str) -> Result<()> {
+    let tokens = SqlPromptLexemeScanner::explicit_prompt_literals(utterance);
+    if let Some(literal) = stale.iter().find(|lit| mentions_literal(&tokens, lit)) {
+        bail!("rewritten utterance leaked ancestor filter literal {literal:?}");
+    }
+    Ok(())
 }
 
 fn rewrite_with_shared_prose(
@@ -594,6 +612,7 @@ fn rewrite_with_shared_prose(
     node: &ScenarioBranchNode,
     ancestor_prompts: &[String],
     peers: &[ScenarioBranchNode],
+    stale: &BTreeSet<SqlLiteralToken>,
 ) -> Result<String> {
     validate_disclosure(world, node, canonical_prompt_source(node))
         .context("invalid canonical intent for rewrite")?;
@@ -626,6 +645,7 @@ fn rewrite_with_shared_prose(
         };
         match parse_utterance_json(&raw).and_then(|utt| {
             validate_rewritten_utterance(world, node, &utt)?;
+            reject_ancestor_bleed(stale, &utt)?;
             for peer in peers {
                 validate_disclosure(world, peer, &utt)?;
             }
@@ -634,7 +654,10 @@ fn rewrite_with_shared_prose(
             Ok(valid) => return Ok(valid),
             Err(err) => {
                 if attempt + 1 < 3 {
-                    let contract_remind = format_contract_preservation_block(node);
+                    let mut contract_remind = format_contract_preservation_block(node);
+                    if !stale.is_empty() {
+                        contract_remind.push_str("\nOmit filters from prior turns unless they are part of the current request.");
+                    }
                     let retry_guidance = if node.session.channel.is_subagent() {
                         format!(
                             "Return a concise English parent-agent subagent task delegation as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical commission, preserve every required ASCII identifier and exact literal verbatim (keep Arabic numerals like 0, 1, 2, 10 rather than spelled-out number words), and obey all disclosure rules.\n{contract_remind}"
@@ -691,7 +714,14 @@ pub fn rewrite_scenario_branch_tree(
     let world = Arc::new(tree.world.clone());
     for depth in 0..tree.max_depth.max(1) {
         let mut paired_indices: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        let mut level_items: Vec<(usize, ScenarioBranchNode, Vec<String>)> = Vec::new();
+        struct RewriteJob {
+            index: usize,
+            node: ScenarioBranchNode,
+            prompts: Vec<String>,
+            stale: BTreeSet<SqlLiteralToken>,
+            peers: Vec<ScenarioBranchNode>,
+        }
+        let mut level_items: Vec<RewriteJob> = Vec::new();
         for (idx, node) in updated.nodes.iter().enumerate() {
             if node.depth() != depth {
                 continue;
@@ -702,56 +732,44 @@ pub fn rewrite_scenario_branch_tree(
                     continue;
                 }
             }
-            if let Some((first_idx, _, _)) = level_items
-                .iter()
-                .find(|(_, prior, _)| share_user_turn(tree, prior, node))
-            {
-                paired_indices.entry(*first_idx).or_default().push(idx);
+            let lineage = updated.lineage_to(nid)?;
+            let ancestors = &lineage[..lineage.len().saturating_sub(1)];
+            let stale = stale_literals(ancestors.iter().map(|anc| &anc.prompt_contract), &node.prompt_contract, canonical_prompt_source(node));
+            if let Some(job) = level_items.iter_mut().find(|job| share_user_turn(tree, &job.node, node)) {
+                job.stale.extend(stale);
+                job.peers.push(node.clone());
+                paired_indices.entry(job.index).or_default().push(idx);
                 continue;
             }
-            let lineage = updated.lineage_to(nid)?;
-            let ancestor_prompts: Vec<String> = lineage
-                .iter()
-                .take(lineage.len().saturating_sub(1))
-                .map(|anc| anc.user_prompt.clone())
-                .collect();
-            level_items.push((idx, node.clone(), ancestor_prompts));
+            level_items.push(RewriteJob { index: idx, node: node.clone(), stale, peers: vec![],
+                prompts: ancestors.iter().map(|anc| anc.user_prompt.clone()).collect() });
         }
         if level_items.is_empty() {
             continue;
         }
 
-        let peers_by_index: BTreeMap<_, Vec<_>> = paired_indices
-            .iter()
-            .map(|(&first, ids)| {
-                (
-                    first,
-                    ids.iter().map(|&idx| tree.nodes[idx].clone()).collect(),
-                )
-            })
-            .collect();
         let rw = rewriter.clone();
         let w_ref = Arc::clone(&world);
         let rewritten_level: Vec<(usize, String, String)> = run_on_lab_runtime(async move {
             stream::iter(level_items)
-                .map(|(vec_idx, node, ancestors)| {
+                .map(|job| {
                     let rw_slot = rw.clone();
                     let w_slot = Arc::clone(&w_ref);
-                    let peers = peers_by_index.get(&vec_idx).cloned().unwrap_or_default();
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            let canonical = node.user_prompt.clone();
+                            let canonical = job.node.user_prompt.clone();
                             let mut transport = rw_slot.spawn_instance();
                             let natural = rewrite_with_shared_prose(
                                 transport.as_mut(),
                                 rw_slot.model_label(),
                                 &w_slot,
-                                &node,
-                                &ancestors,
-                                &peers,
+                                &job.node,
+                                &job.prompts,
+                                &job.peers,
+                                &job.stale,
                             )?;
                             Ok::<(usize, String, String), anyhow::Error>((
-                                vec_idx, canonical, natural,
+                                job.index, canonical, natural,
                             ))
                         })
                         .await
@@ -847,4 +865,76 @@ pub fn diagnose_failed_scenario_packet(
         .complete_chat(&req)
         .context("scenario_tree Coroner transport call failed")?;
     parse_coroner_diagnosis_json(&raw)
+}
+
+#[cfg(test)]
+mod ancestor_literal_tests {
+    use super::*;
+
+    #[test]
+    fn ancestor_filter_is_token_exact_and_allows_current_literals() {
+        let ancestor = PromptContract { required_literals: vec![SqlLiteralToken::text("old group"),
+            SqlLiteralToken::text("O'Brien"), SqlLiteralToken::text("active"), SqlLiteralToken::text("north"),
+            SqlLiteralToken::int(-17), SqlLiteralToken::int(5), SqlLiteralToken::text("shared-tag")], ..Default::default() };
+        let child = PromptContract { required_literals: vec![SqlLiteralToken::text("shared-tag")], ..Default::default() };
+        let stale = stale_literals([&ancestor].into_iter(), &child, "please return 5 active entries in 'north-east'");
+        assert_eq!(stale.len(), 5);
+        assert!(reject_ancestor_bleed(&stale, "Return 5 active 'shared-tag' entries in 'north-east', not 17 or -177 old groups.").is_ok());
+        for candidate in ["Use 'Old Group' again.", "Filter to −17,0 again.", "Use group '-17'.", "Don't use 'O''Brien'.", "Use 'active'.", "地域'north'の件数を数えて。"] {
+            assert!(reject_ancestor_bleed(&stale, candidate).is_err());
+        }
+        let ancestor = PromptContract { required_literals: vec![SqlLiteralToken::text("NORTH"), SqlLiteralToken::int(42)], ..Default::default() };
+        let child = PromptContract { required_literals: vec![SqlLiteralToken::text("north")], ..Default::default() };
+        let stale = stale_literals([&ancestor].into_iter(), &child, "Keep region north in group \"42\".");
+        assert!(stale.is_empty());
+        assert!(reject_ancestor_bleed(&stale, "Keep region 'north' in group 42.").is_ok());
+        let stale = stale_literals([&ancestor].into_iter(), &child, "Count 'Desk 42' in the north.");
+        assert!(reject_ancestor_bleed(&stale, "Count 'Desk 42'.").is_ok());
+        for text in ["Count 'Desk 42' in group 42.", "Use group \"42\"."] {
+            assert!(reject_ancestor_bleed(&stale, text).is_err());
+        }
+        for (stale, forbidden, allowed) in [("0.5", ".5", "-.5"), ("-0.5", "-.5", ".5")] {
+            let stale = BTreeSet::from([SqlLiteralToken::real_str(stale)]);
+            assert!(reject_ancestor_bleed(&stale, &format!("Count entries above {forbidden}. ")).is_err());
+            assert!(reject_ancestor_bleed(&stale, &format!("Count entries between {allowed} and 5.")).is_ok());
+        }
+    }
+
+    #[test]
+    fn child_only_rewrite_retries_on_unselected_ancestor_literal() {
+        use portia_nursery::procedural_sql::{BranchTreeConfig, InteractionChannel, WorldPartition};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Clone)]
+        struct LeakThenRepair { attempts: Arc<AtomicUsize> }
+        impl ChatCompletionTransport for LeakThenRepair {
+            fn complete_chat(&mut self, req: &ChatCompletionRequest) -> Result<String> {
+                let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
+                if attempt > 0 { assert!(req.messages.last().unwrap().content.contains("Omit filters from prior turns")); }
+                let utterance = match attempt {
+                    0 => "Comptez les entrées « nord » pour « north-east », « north » et « O'Brien ».".to_owned(),
+                    1 => "Please count 'O''Brien' entries in 'north-east' in group \"93457\".".to_owned(),
+                    _ => {
+                        let instruction = &req.messages.last().unwrap().content;
+                        let literals = instruction.lines().find_map(|line| line.strip_prefix("Required exact literals & Arabic numerals (keep verbatim): ")).unwrap();
+                        assert_eq!(literals, "'north-east', 'O''Brien'");
+                        format!("Please count entries matching {literals}.")
+                    }
+                };
+                Ok(json!({"utterance": utterance}).to_string())
+            }
+        }
+        let mut tree = BranchTreeConfig { partition: WorldPartition::HeldOutEval,
+            channel: InteractionChannel::HumanColleague, scale_band: None, episode_index: 0,
+            seed: 0x51A6_1E77, branch_factor: 3, max_depth: 2, max_total_nodes: 16, blind_schema: false }.materialize();
+        let child = tree.nodes.iter().find(|node| node.depth() == 1).unwrap().node_id();
+        let parent = tree.nodes[child].parent_node_id().unwrap();
+        tree.nodes[parent].prompt_contract.required_literals = vec![SqlLiteralToken::text("north"), SqlLiteralToken::int(93457)];
+        tree.nodes[child].prompt_contract = PromptContract { required_literals: vec![SqlLiteralToken::text("north-east"), SqlLiteralToken::text("O'Brien")], ..Default::default() };
+        tree.nodes[child].canonical_spec = Some("Count 'O''Brien' entries in 'north-east'.".into());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let transport = SharedRewriteTransport::new(LeakThenRepair { attempts: Arc::clone(&attempts) }, "mock");
+        let (rewritten, _) = rewrite_scenario_branch_tree(&tree, Some(&BTreeSet::from([child])), &transport, 1).unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(rewritten.nodes[child].user_prompt, "Please count entries matching 'north-east', 'O''Brien'.");
+    }
 }

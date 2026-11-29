@@ -3,6 +3,7 @@ use portia_core::relay::{
     SpanCartridge, PLAN_BODY_SINGLE_LINE_LARK,
 };
 use portia_core::{CartridgeBank, Mode, WriteConfirmState};
+use crate::SqlDialectKind;
 
 use super::{cart_probed, cart_probing_unobserved, cart_undiscovered, col_new, *};
 
@@ -23,8 +24,8 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
     let payloads = |sql: &[&str]| sql.iter().map(|sql| format!("{sql};\n</sql>")).collect();
     verify_lark_suite("partial catalog", grammar,
-        payloads(&["SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1", r"SHOW TABLES LIKE 'Bob''s\'", "SHOW TABLES OFFSET 40", "DESCRIBE log_00,log_01,log_02,log_03"]),
-        payloads(&["DESCRIBE log_44", "DESCRIBE log_00,log_01,log_02,log_03,log_04", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001"]));
+        payloads(&["SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1", r"SHOW TABLES LIKE 'Bob''s\'", "SHOW TABLES OFFSET 40", "DESCRIBE log_00,log_01,log_02,log_03", "DESCRIBE log_00; DESCRIBE log_01;\ndescribe log_02, log_03"]),
+        payloads(&["DESCRIBE log_44", "DESCRIBE log_00,log_01,log_02,log_03,log_04", "DESCRIBE log_00; DESCRIBE log_01, log_02, log_03, log_04", "DESCRIBE log_00; DROP TABLE x", "DESCRIBE log_00; SELECT 1", "SHOW TABLES; DESCRIBE log_00", "DESCRIBE log_00; DESCRIBE log_44", "DESCRIBE order", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001"]));
     let page = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1;", |_| unreachable!());
     assert_eq!(page.rows, vec![vec![serde_json::json!("log_41")], vec![serde_json::json!("log_42")]]);
     assert!(page.probe_wire_sql().unwrap().contains("showing 2..3 of 5 tables"));
@@ -68,7 +69,7 @@ fn catalog_identifiers_copy_into_describe_without_backslash_collisions() {
     let setup: String = names.iter().map(|name| format!("CREATE TABLE {} (id INTEGER);", SqlDialectKind::quote_ansi_ident(name))).collect();
     let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
     let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
-    let tokens: Vec<_> = show.probe_wire_sql().unwrap().lines().map(|line| line.strip_prefix("-- ").unwrap().strip_suffix(" (0 rows)").unwrap()).collect();
+    let tokens: Vec<_> = show.probe_wire_sql().unwrap().lines().map(|line| line.strip_prefix("-- ").unwrap().strip_suffix(" (0 rows, cols: id)").unwrap()).collect();
     assert_eq!(tokens, [r#"E"a\r\nhub""#, r#""a\r\nhub""#, r#"E"z""\\\n""#]);
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
     verify_lark_suite("copy catalog identifiers", grammar,
@@ -93,6 +94,9 @@ fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
     let (body, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), None).unwrap();
     assert_eq!(names, ["a\r\nhub"]);
     assert!(more && body.contains("fk/pk metadata omitted due to wire budget"));
+    let witness = crate::session::witnessed_catalog_entries(&body, &schemas);
+    assert_eq!(witness.len(), 1);
+    assert!(witness[0].key_identifiers.is_empty() && witness[0].preview_columns.is_empty());
     assert!(body.contains(r"a\r\nhub") && body.contains("SHOW TABLES LIMIT 1 OFFSET 1;"));
     assert_eq!(body.lines().count(), 2);
     assert!(portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body).len() <= MAX_WIRE_PROBE_BYTES);
@@ -115,6 +119,164 @@ fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
             Err(message) => assert!(message.contains("narrow LIKE")),
         }
     }
+}
+
+#[test]
+fn catalog_count_rollover_preserves_preview_page_and_witness() {
+    use crate::session::{render_show_tables_catalog_sql_paged, witnessed_catalog_page};
+    let next = "b".repeat(32_500);
+    for width in [216, 217, 235] {
+        let col = "x".repeat(width);
+        let mut previous = None;
+        for count in [9, 10] {
+            let mut first = TableSchema::new("a", vec![col_new(&col, "TEXT", false)]);
+            first.row_count = count;
+            let schemas = [first, TableSchema::new(&next, vec![])];
+            let (page, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
+            let entries = witnessed_catalog_page(&page, &schemas, None, None, None, SqlDialectKind::Sqlite).unwrap();
+            if width == 235 && count == 10 {
+                let saved = format!("-- a (9 rows, cols: {col})\n-- (showing 1..1 of 2 tables; SHOW TABLES OFFSET 1;)");
+                assert_eq!(witnessed_catalog_page(&saved, &schemas, None, None, None, SqlDialectKind::Sqlite).unwrap()[0].preview_columns, [col.as_str()]);
+            }
+            assert!(entries[0].preview_columns.is_empty());
+            let (alone, _, _) = render_show_tables_catalog_sql_paged(&schemas[..1], None, None, None).unwrap();
+            assert_eq!(alone.contains(", cols: "), width == 216);
+            assert_eq!(entries.iter().map(|entry| &entry.schema.table_name).collect::<Vec<_>>(), names.iter().collect::<Vec<_>>());
+            assert!(!more);
+            assert_eq!(entries.len(), 2);
+            let normalized = page.replace(&format!("({count} rows"), "(? rows");
+            if let Some(prior) = previous.replace(normalized.clone()) { assert_eq!(normalized, prior); }
+        }
+    }
+}
+
+#[test]
+fn catalog_keys_round_trip_and_preview_excludes_multiline_columns() {
+    use crate::session::{render_show_tables_catalog_sql_paged, witnessed_catalog_page, LiveSqlSessionDriver};
+    let driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE parent(\"x\ny\" INTEGER PRIMARY KEY);
+        CREATE TABLE items(\"a\nb\" INTEGER PRIMARY KEY, \"a\\nb\" TEXT, \"not\rcopyable\" TEXT,
+            \"child\nkey\" INTEGER REFERENCES parent(\"x\ny\"));").unwrap();
+    let schemas = driver.backend().discover_schemas().unwrap();
+    let (page, _, _) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
+    assert_eq!(page.lines().next().unwrap(), r#"-- items (0 rows, pk: E"a\nb", fk: E"child\nkey" -> parent.E"x\ny", cols: "a\nb", +1 more)"#);
+    let entries = witnessed_catalog_page(&page, &schemas, None, None, None, SqlDialectKind::Sqlite).unwrap();
+    assert_eq!(entries[0].key_identifiers, ["a\nb", "child\nkey", "parent", "x\ny"]);
+    assert_eq!(entries[0].preview_columns, [r"a\nb"]);
+    assert!(witnessed_catalog_page(&page.replace("pk: E", "pk: "), &schemas, None, None, None, SqlDialectKind::Sqlite).is_none());
+    let historical = r#"-- items (9 rows, pk: "a\nb", fk: "child\nkey" -> parent."x\ny", cols: "a\nb", E"not\rcopyable")
+-- parent (2 rows, pk: "x\ny")"#;
+    let old = witnessed_catalog_page(historical, &schemas, None, None, None, SqlDialectKind::Sqlite).unwrap();
+    assert_eq!(old.len(), 2);
+    assert_eq!(old[0].schema.table_name, "items");
+    assert_eq!(old[0].key_identifiers, ["child\nkey", "parent", "x\ny"]);
+    assert_eq!(old[0].preview_columns, [r"a\nb", "not\rcopyable"]);
+    assert_eq!(old[1].schema.table_name, "parent");
+    assert_eq!(old[1].key_identifiers, ["x\ny"]);
+    assert!(crate::session::witnessed_catalog_entries(historical, &schemas).is_empty());
+    let mut schemas = schemas;
+    schemas.iter_mut().find(|table| table.table_name == "parent").unwrap().columns.push(col_new(r"x\ny", "TEXT", false));
+    let v52 = r#"-- items (9 rows, pk: "a\nb", fk: "child\nkey" -> parent."x\ny")
+-- parent (2 rows, pk: "x\ny")"#;
+    let old = witnessed_catalog_page(v52, &schemas, None, None, None, SqlDialectKind::Sqlite).unwrap();
+    assert_eq!(old[0].key_identifiers, ["child\nkey", "parent"]);
+    assert!(old[1].key_identifiers.is_empty() && old[0].preview_columns.is_empty());
+}
+
+#[test]
+fn small_catalog_describe_occurrences_match_the_parser() {
+    use crate::session::LiveSqlSessionDriver;
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE a(id INT); CREATE TABLE b(id INT);").unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
+    let allowed = "DESCRIBE a; DESCRIBE a; DESCRIBE b, a;";
+    let rejected = "DESCRIBE a; DESCRIBE a; DESCRIBE b, a, b;";
+    verify_lark_suite("duplicate DESCRIBE targets", grammar, vec![format!("{allowed}\n</sql>")], vec![format!("{rejected}\n</sql>")]);
+    assert_eq!(crate::bind_sql_for_dialect(allowed, SqlDialectKind::Sqlite, None).unwrap(),
+        crate::BoundSqlStatement::Probe(crate::NormalizedProbeCommand::DescribeTables(vec!["a".into(), "b".into()])));
+    assert!(crate::bind_sql_for_dialect(rejected, SqlDialectKind::Sqlite, None).is_err());
+}
+
+#[test]
+fn live_keys_and_case_folded_legacy_fk_owners_replay_separately() {
+    use crate::session::{LiveSqlSessionDriver, render_show_tables_catalog_sql_paged, witnessed_catalog_page};
+    let driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE parent(\"x\\ny\" INTEGER PRIMARY KEY, \"x\ny\" TEXT);
+        CREATE TABLE child(ref INTEGER REFERENCES PARENT(\"x\\ny\"));").unwrap();
+    let schemas = driver.backend().discover_schemas().unwrap();
+    let (page, _, _) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
+    let live = witnessed_catalog_page(&page, &schemas, None, None, None, SqlDialectKind::Sqlite).unwrap();
+    assert_eq!(live[0].key_identifiers, ["ref", "PARENT", r"x\ny"]);
+    assert_eq!(live[1].key_identifiers, [r"x\ny"]);
+    let old = page.replace(r#"E"x\\ny""#, r#""x\ny""#);
+    assert_ne!(old, page);
+    let replay = witnessed_catalog_page(&old, &schemas, None, None, None, SqlDialectKind::Sqlite).unwrap();
+    assert_eq!(replay[0].key_identifiers, ["ref", "PARENT"]);
+    assert!(replay[1].key_identifiers.is_empty());
+}
+
+#[test]
+fn framed_catalog_counts_uncopyable_columns_without_disclosing_them() {
+    use crate::session::{format_observation_wire_chunk, witnessed_catalog_page, LiveSqlSessionDriver};
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE items(\"rate<schema\" REAL, name TEXT, \" \" TEXT, \"a\nb\" TEXT);
+        CREATE VIEW v AS SELECT name, \"rate<schema\" FROM items;").unwrap();
+    let obs = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+    let wire = format_observation_wire_chunk(&obs).unwrap();
+    let body = portia_core::ObservationWireChunk::extract_tool_response_body(&wire).unwrap().trim();
+    assert_eq!(body, "-- items (0 rows, cols: name, +3 more)\n-- v (view)");
+    let schemas = driver.backend().discover_schemas().unwrap();
+    let entries = witnessed_catalog_page(body, &schemas, None, None, None, SqlDialectKind::Sqlite).unwrap();
+    assert_eq!(entries[0].preview_columns, ["name"]);
+    assert!(entries[1].preview_columns.is_empty());
+}
+
+#[test]
+fn catalog_witness_matches_view_and_base_previews_at_both_budgets() {
+    use crate::schema::RelationKind;
+    use crate::session::{render_show_tables_catalog_sql_paged, witnessed_catalog_entries, MAX_WIRE_PROBE_BYTES};
+    let tail = "hidden_col".repeat(28);
+    for kind in [RelationKind::BaseTable, RelationKind::View] {
+        let schema = TableSchema::new("items", vec![col_new("id", "INTEGER", true),
+            col_new("first_col", "TEXT", false), col_new(&tail, "TEXT", false)]).with_relation_kind(kind);
+        let (page, _, _) = render_show_tables_catalog_sql_paged(std::slice::from_ref(&schema), None, None, None).unwrap();
+        let entries = witnessed_catalog_entries(&page, std::slice::from_ref(&schema));
+        assert!(witnessed_catalog_entries("-- items", std::slice::from_ref(&schema)).is_empty());
+        assert_eq!(entries.len(), 1);
+        if kind == RelationKind::View {
+            assert_eq!(page, "-- items (view)");
+            assert!(entries[0].preview_columns.is_empty());
+        } else {
+            assert_eq!(page, "-- items (0 rows, pk: id, cols: first_col, +1 more)");
+            assert_eq!(entries[0].preview_columns, ["first_col"]);
+        }
+        let filler = TableSchema::new("a", vec![col_new("x".repeat(MAX_WIRE_PROBE_BYTES - 150), "TEXT", true)]);
+        let last = TableSchema::new("b", vec![col_new("id", "INTEGER", true), col_new("y".repeat(160), "TEXT", false)]).with_relation_kind(kind);
+        let schemas = [filler, last];
+        let (page, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
+        assert!(!more && names == ["a", "b"]);
+        let expected = if kind == RelationKind::View { "-- b (view)" } else { "-- b (0 rows, pk: id)" };
+        assert_eq!(page.lines().last().unwrap(), expected);
+        let entries = witnessed_catalog_entries(&page, &schemas);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].key_identifiers.contains(&"id"), kind == RelationKind::BaseTable);
+        assert!(entries[1].preview_columns.is_empty());
+    }
+}
+
+#[test]
+fn batch_describe_marks_composite_pk_order_with_and_without_stats() {
+    use crate::session::LiveSqlSessionDriver;
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE pairs(left_id INTEGER NOT NULL, right_id INTEGER NOT NULL, PRIMARY KEY(right_id, left_id));
+         INSERT INTO pairs VALUES(5, 7); CREATE TABLE empty_pairs AS SELECT * FROM pairs WHERE 0;").unwrap();
+    let schemas = driver.backend().discover_schemas().unwrap();
+    let pairs = schemas.iter().find(|schema| schema.table_name == "pairs").unwrap();
+    let empty = crate::session::render_describe_table_ddl_sketch(None, pairs);
+    assert!(empty.contains("left_id INTEGER NOT NULL,  -- pk 2/2\n"), "{empty}");
+    assert!(empty.contains("right_id INTEGER NOT NULL,  -- pk 1/2\n"), "{empty}");
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    let result = driver.execute_turn(Mode::Probe, "DESCRIBE pairs; DESCRIBE empty_pairs;", |_| unreachable!());
+    let body = result.probe_wire_sql().unwrap();
+    assert!(body.contains("left_id INTEGER NOT NULL,  -- pk 2/2, ") && body.contains("right_id INTEGER NOT NULL,  -- pk 1/2, "), "{body}");
+    assert!(body.contains("PRIMARY KEY (right_id, left_id)") && body.contains("CREATE TABLE empty_pairs"));
 }
 
 #[test]
@@ -338,13 +500,11 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
             Mode::Abstain,
         ]
     );
-    assert_eq!(
-        compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe).unwrap(),
-        GrammarCartridgeSpec::LarkGrammar(
-            "start: (\"DESCRIBE \" | \"describe \") (PROBE_TABLE_IDENT) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?-u:(?:(?:bgp_incidents_audit_log|BGP_INCIDENTS_AUDIT_LOG)|\\\"(?:bgp_incidents_audit_log)\\\"))/"
-                .to_string()
-        )
-    );
+    let GrammarCartridgeSpec::LarkGrammar(grammar) = compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe).unwrap()
+        else { panic!("expected probe grammar") };
+    verify_lark_suite("one remaining target", grammar,
+        vec!["DESCRIBE bgp_incidents_audit_log; DESCRIBE bgp_incidents_audit_log;\n</sql>".into()],
+        vec!["DESCRIBE bgp_incidents;\n</sql>".into()]);
 
     let GrammarCartridgeSpec::LarkGrammar(read_lark) =
         compile_epistemic_span_grammar(&partial_probed_cart, Mode::Read).unwrap()

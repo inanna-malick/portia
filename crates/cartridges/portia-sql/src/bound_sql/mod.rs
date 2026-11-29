@@ -56,6 +56,17 @@ fn is_probe_verb_word(tok: Option<&Token>) -> bool {
     )
 }
 
+pub(crate) const MAX_DESCRIBE_TABLES: usize = 4;
+
+pub(crate) fn is_single_probe_statement(sql: &str, dialect: SqlDialectKind) -> bool {
+    tokenize_non_ws(dialect.sqlparser_dialect(), sql).is_ok_and(|tokens|
+        !probe_body_tokens(&tokens).contains(&Token::SemiColon))
+}
+
+fn probe_body_tokens(tokens: &[Token]) -> &[Token] {
+    tokens.strip_suffix(&[Token::SemiColon]).unwrap_or(tokens)
+}
+
 fn parse_probe_tokens(
     non_ws: &[Token],
     dialect: SqlDialectKind,
@@ -69,15 +80,7 @@ fn parse_probe_tokens(
     {
         return Ok(None);
     }
-    if non_ws
-        .split_last()
-        .is_some_and(|(_, init)| init.iter().any(|t| matches!(t, Token::SemiColon)))
-    {
-        return Err(SqlAstError::InvalidProbeSql(
-            "multi-statement probe command is not permitted".to_string(),
-        ));
-    }
-    let tokens = non_ws.strip_suffix(&[Token::SemiColon]).unwrap_or(non_ws);
+    let tokens = probe_body_tokens(non_ws);
     if first.value.eq_ignore_ascii_case("SHOW") {
         let mut args = tokens[1..].iter().peekable();
         let keyword = |token: &Token, expected: &str| matches!(token, Token::Word(word)
@@ -102,55 +105,59 @@ fn parse_probe_tokens(
         if args.next().is_some() { return Err(invalid()); }
         return Ok(Some(NormalizedProbeCommand::ShowTables { like_pattern, limit, offset }));
     }
-    let Some((Token::Word(k1), rest)) = tokens.split_first() else {
-        return Err(SqlAstError::InvalidProbeSql(
-            "expected `DESCRIBE <table>;`".to_string(),
-        ));
-    };
-    if k1.quote_style.is_some() || !k1.value.eq_ignore_ascii_case("DESCRIBE") || rest.is_empty() {
-        return Err(SqlAstError::InvalidProbeSql(
-            "expected `DESCRIBE <table>;`".to_string(),
-        ));
-    }
     let mut tables = Vec::new();
-    for item in rest.split(|t| matches!(t, Token::Comma)) {
-        match item {
-            [Token::Word(prefix), Token::Word(ident)] if prefix.quote_style.is_none()
-                && prefix.value == "E" && ident.quote_style == Some('"') => {
-                tables.push(TableName::decode_escaped_probe_ident(&ident.value).ok_or_else(||
-                    SqlAstError::InvalidProbeSql("invalid escaped multiline DESCRIBE identifier".into()))?);
+    let mut count = 0;
+    for statement in tokens.split(|token| *token == Token::SemiColon) {
+        let [Token::Word(verb), rest @ ..] = statement else { return Err(invalid_describe()); };
+        if verb.quote_style.is_some() || !verb.value.eq_ignore_ascii_case("DESCRIBE") {
+            return Err(invalid_describe());
+        }
+        for item in rest.split(|token| *token == Token::Comma) {
+            count += 1;
+            if count > MAX_DESCRIBE_TABLES {
+                return Err(SqlAstError::InvalidProbeSql(format!("DESCRIBE accepts at most {MAX_DESCRIBE_TABLES} tables")));
             }
-            [Token::Word(tbl)] => {
-                if tbl.value.is_empty() {
-                    return Err(SqlAstError::InvalidProbeSql(
-                        "empty table identifier in DESCRIBE".to_string(),
-                    ));
-                }
-                if tbl.quote_style.is_none()
-                    && is_reserved_unquoted_for_dialect(&tbl.value, dialect)
-                {
-                    return Err(SqlAstError::InvalidProbeSql(format!(
-                        "reserved SQL keyword `{}` must be quoted in DESCRIBE",
-                        tbl.value
-                    )));
-                }
-                let resolved =
-                    TableName::from_value_and_quote_style(&tbl.value, tbl.quote_style, dialect);
-                tables.push(resolved.into_inner());
-            }
-            [Token::SingleQuotedString(tbl)]
-                if dialect == SqlDialectKind::Sqlite && !tbl.is_empty() =>
-            {
-                tables.push(tbl.clone());
-            }
-            _ => {
-                return Err(SqlAstError::InvalidProbeSql(
-                    "expected `DESCRIBE <table>[, <table> ...];`".to_string(),
-                ));
-            }
+            let table = parse_describe_ident(item, dialect)?;
+            if !tables.contains(&table) { tables.push(table); }
         }
     }
-    Ok(Some(NormalizedProbeCommand::DescribeTables(tables)))
+    Ok(Some(NormalizedProbeCommand::DescribeTables(tables.into_iter().map(TableName::into_inner).collect())))
+}
+
+fn invalid_describe() -> SqlAstError {
+    SqlAstError::InvalidProbeSql("expected DESCRIBE <table>[, <table> ...]; statements only".into())
+}
+
+fn parse_describe_ident(item: &[Token], dialect: SqlDialectKind) -> Result<TableName, SqlAstError> {
+    match item {
+        [Token::Word(prefix), Token::Word(ident)] if prefix.quote_style.is_none()
+            && prefix.value == "E" && ident.quote_style == Some('"') => {
+            TableName::decode_escaped_probe_ident(&ident.value).map(|raw| TableName::for_dialect(raw, dialect))
+                .ok_or_else(|| SqlAstError::InvalidProbeSql("invalid escaped multiline DESCRIBE identifier".into()))
+        }
+        [Token::Word(tbl)] => {
+            if tbl.value.is_empty() {
+                return Err(SqlAstError::InvalidProbeSql(
+                    "empty table identifier in DESCRIBE".to_string(),
+                ));
+            }
+            if tbl.quote_style.is_none()
+                && is_reserved_unquoted_for_dialect(&tbl.value, dialect)
+            {
+                return Err(SqlAstError::InvalidProbeSql(format!(
+                    "reserved SQL keyword `{}` must be quoted in DESCRIBE",
+                    tbl.value
+                )));
+            }
+            Ok(TableName::from_value_and_quote_style(&tbl.value, tbl.quote_style, dialect))
+        }
+        [Token::SingleQuotedString(tbl)]
+            if dialect == SqlDialectKind::Sqlite && !tbl.is_empty() =>
+        {
+            Ok(TableName::for_dialect(tbl.clone(), dialect))
+        }
+        _ => Err(invalid_describe()),
+    }
 }
 
 /// Returns `true` if `ins` carries a row-mutating or row-deleting conflict clause.
@@ -166,7 +173,7 @@ pub fn insert_has_destructive_conflict_clause(ins: &Insert) -> bool {
         }
 }
 
-/// Parse a normalized `Mode::Probe` statement (`SHOW TABLES;` or `DESCRIBE <table>;`) under `dialect`.
+/// Parse a catalog page or an ordered batch of up to four DESCRIBE targets under `dialect`.
 pub fn parse_normalized_probe_command_typed_for_dialect(
     sql: &str,
     dialect: SqlDialectKind,
