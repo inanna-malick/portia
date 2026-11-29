@@ -5,12 +5,13 @@ from contextlib import ExitStack
 from typing import Any, NamedTuple
 
 import torch
+import duckdb
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.optimize import LinearConstraint, linprog, minimize
 
 from mech_interp import CartridgeBankMounter
-from mech_interp.branch_tree_xray.lineage import TURN_OPEN_PREFILL
+from mech_interp.branch_tree_xray.lineage import TURN_OPEN_PREFILL, resolve_qwen35_header
 from mech_interp.branch_tree_xray.span_forward import _IncrementalSpanScheduledModelProxy, _segment_wire_text_into_spans
 from mech_interp.fisher_compiler import _extract_top_vocab_basis, solve_fisher_reverse_bias_slot_pair
 from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unembedding_and_final_norm
@@ -92,10 +93,11 @@ def build_cgs2_deltanet_nerve_vectors(
     d = int(layers[dn_l - 1].mlp.down_proj.weight.shape[0])
 
     w_u, gamma_f = _get_unembedding_and_final_norm(model)
-    mode_tids = {
-        m: tokenizer.encode(f" {m}", add_special_tokens=False)[0]
-        for m in ("READ", "RESULT", "ABSTAIN", "WRITE", "ASK", "PROBE")
-    }
+    try:
+        mode_tids = {mode: resolve_qwen35_header(tokenizer, mode.title())[0]
+                     for mode in ('READ', 'RESULT', 'ABSTAIN', 'WRITE', 'ASK', 'PROBE')}
+    except ValueError as error:
+        raise Machine1ReplayError(f'Machine1 mode readouts: {error}') from error
     mode_rows = {mode: w_u[tid].float().cpu() * gamma_f.float().cpu() for mode, tid in mode_tids.items()}
     exits = sum(mode_rows[mode] for mode in ('RESULT', 'ABSTAIN', 'WRITE', 'ASK')) / 4.0
     v_read_vs_exit = F.normalize(mode_rows['READ'] - exits, dim=0)
@@ -427,14 +429,30 @@ class _Span(NamedTuple):
     marker: int | None
 
 
+def _validate_sql_close(body, fixture):
+    """Only an unquoted route delimiter may complete a single-line synthetic SQL turn."""
+    candidate = body + '\n</sql>'
+    wire = candidate.encode('utf-8')
+    tags = (b'</sql>', b'</to_database>', b'</tool_call>', b'</to_sql>')
+    starts = [offset for offset, kind in duckdb.tokenize(candidate) if kind == duckdb.token_type.operator]
+    if [offset for offset in starts if wire.startswith(tags, offset)] != [len(wire) - len(tags[0])]:
+        raise Machine1ReplayError(f'{fixture}: SQL close missing outside literals or premature route delimiter')
+
+
 def _token_schedule(tokenizer, chat, *, fixture):
     """Encode each Rust calibration literal separately; collapse only same-bank steps."""
     spans = _segment_wire_text_into_spans(chat)
+    if not spans or spans[0].span_role != 'user_prompt':
+        raise Machine1ReplayError(f'{fixture}: calibration history must start with user_prompt')
     if ''.join(span.text for span in spans) != chat:
         raise Machine1ReplayError(f'{fixture}: span segmentation changed the wire')
     ids, schedule = [], []
+    def exact(literal, tokens):
+        if not tokens or tokenizer.decode(tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False) != literal:
+            raise Machine1ReplayError(f'{fixture}: empty or lossy replay encoding for {literal[:80]!r}')
+        return tokens
     def encode(literal):
-        return tokenizer.encode(literal, add_special_tokens=False)
+        return exact(literal, tokenizer.encode(literal, add_special_tokens=False))
     def append(span, tokens, marker=None):
         start = len(ids)
         if not tokens or marker is not None and not 0 <= marker < len(tokens):
@@ -442,15 +460,20 @@ def _token_schedule(tokenizer, chat, *, fixture):
         ids.extend(tokens)
         schedule.append(_Span(span.requested_bank, span.span_role, start, len(ids), None if marker is None else start + marker))
 
-    headers = {' PROBE]': (' PRO', 'BE', ']'), ' READ]': (' READ', ']'), ' WRITE]': (' WRITE', ']')}
+    headers = {f'{TURN_OPEN_PREFILL} {mode.upper()}]': mode for mode in ('Probe', 'Read', 'Write')}
     sql_open, sql_close, suffix = '</think>\n<sql>\n', '\n</sql>', '<|im_end|>\n'
     cursor_tokens = encode(TURN_OPEN_PREFILL)
     index = char = 0
+    previous_user = False
     while index < len(spans):
         span = spans[index]
+        user_role = span.span_role in ('user_prompt', 'ancestor_room', 'tool_obs')
+        if user_role == previous_user:
+            raise Machine1ReplayError(f'{fixture}: consecutive {"user" if user_role else "assistant"} roles at span {index}')
+        previous_user = user_role
         if span.span_role == 'orient':
-            header = headers.get(span.text.removeprefix(TURN_OPEN_PREFILL))
-            if header is None or not span.text.startswith(TURN_OPEN_PREFILL):
+            mode = headers.get(span.text)
+            if mode is None:
                 raise Machine1ReplayError(f'{fixture}: SQL turn requires PROBE, READ or WRITE header at {char}')
             turn = spans[index:index + 4]
             if [part.span_role for part in turn] != ['orient', 'plan', 'payload', 'close']:
@@ -462,17 +485,14 @@ def _token_schedule(tokenizer, chat, *, fixture):
                     not payload.text.startswith(sql_open) or not payload.text.endswith('\n') or not body.strip() or
                     '\n' in body or close.text != sql_close[1:] + suffix):
                 raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
-            header_ids = []
-            for piece in header:
-                tokens = encode(piece)
-                if len(tokens) != 1 or tokenizer.decode(tokens) != piece:
-                    raise Machine1ReplayError(f'{fixture}: cannot encode forced mode piece {piece!r}: {tokens}')
-                header_ids.extend(tokens)
+            _validate_sql_close(body, fixture)
+            try:
+                header_ids = resolve_qwen35_header(tokenizer, mode)
+            except ValueError as error:
+                raise Machine1ReplayError(f'{fixture}: {error}') from error
             append(span, cursor_tokens + header_ids, len(cursor_tokens) - 1)
             append(plan, encode('\nPlan:') + encode(plan_body))
             close_ids = encode(sql_close)
-            if not close_ids:
-                raise Machine1ReplayError(f'{fixture}: empty SQL close literal')
             append(payload, encode(sql_open) + encode(body) + close_ids[:-1])
             append(close, close_ids[-1:] + encode(suffix))
             index += len(turn)
@@ -493,11 +513,17 @@ def _token_schedule(tokenizer, chat, *, fixture):
                     raise Machine1ReplayError(f'{fixture}: {span.requested_bank} tool_obs[{index}] '
                                               f'observation-to-assistant boundary at {char + size}: {detail}')
             tokens, edges = encoded_offsets(tokenizer, span.text)
-            append(span, tokens, at_char(edges, size - len(OBS_CLOSE) + 1, 'observation close', fixture))
+            try:
+                marker = at_char(edges, size - len(OBS_CLOSE) + 1, f'observation close at tool_obs[{index}]', fixture)
+            except ValueError as error:
+                raise Machine1ReplayError(str(error)) from error
+            append(span, exact(span.text, tokens), marker)
         else:
             raise Machine1ReplayError(f'{fixture}: unsupported or truncated {span.span_role} at {char}')
         char += len(span.text)
         index += 1
+    if not previous_user and spans[-1].span_role != 'cursor':
+        raise Machine1ReplayError(f'{fixture}: calibration history must end on a user role before the cursor')
     return ids, schedule
 
 
@@ -516,7 +542,18 @@ def _cached_replay(model, mounter, manifest, ids, spans, *, fixture, observe=Non
     with model.register_forward_hook(after_span):
         proxy(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=True)
     if next(pending, None) is not None:
-        raise ValueError('Machine1 incomplete cached replay')
+        raise Machine1ReplayError(f'{fixture}: incomplete cached replay')
+
+
+def _eyelid_cursor_negative(intent, observations):
+    """Label from the causal prefix, never from a counterfactually forced next header."""
+    if intent == 'R0_chitchat_ask' and not observations:
+        return 'chitchat_keep_open_cursor'
+    if observations in ((), ('catalog',), ('catalog', 'describe')):
+        return 'keep_open_cursor'
+    if intent == 'update' and observations == ('catalog', 'describe', 'one_read'):
+        return 'keep_open_cursor'
+    return None
 
 
 @torch.no_grad()
@@ -533,8 +570,8 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None,
                 lambda _, inp, samples=samples: samples.append(inp[0].detach().float().cpu())))
         for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
             seen, eye_seen = set(), set()
-            for path, labels in machine1_paths(idx, schema):
-                fixture = f'{schema[0]}/{"/".join(labels) or "user"}'
+            for path, labels, intent in machine1_paths(idx, schema, audit_eyelid=eye_rows is not None):
+                fixture = f'{schema[0]}/{"/".join(labels) or intent}'
                 ids, spans = _token_schedule(tokenizer, path + TURN_OPEN_PREFILL, fixture=fixture)
                 for samples in captured.values():
                     samples.clear()
@@ -561,10 +598,10 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None,
                             label = 'recv' if count > 2 and token == span.marker else 'cold'
                         prefix = tuple(ids[:token + 1])
                         if eye_rows is not None and span.bank == 'OrientTrunk' and prefix not in eye_seen:
-                            is_cursor = token == span.marker
-                            if not is_cursor or span.role == 'orient':
+                            eye_label = (_eyelid_cursor_negative(intent, labels[:count]) if token == span.marker
+                                         else 'orient_non_cursor')
+                            if eye_label is not None:
                                 eye_seen.add(prefix)
-                                eye_label = 'keep_open_cursor' if is_cursor else 'orient_non_cursor'
                                 eye_rows[eye_label].append(captured[layer + 1][0][0, token])
                                 locations.setdefault(eye_label, []).append(f'{fixture} {span.role}[{span_index}] token {token}')
                         if (span.bank, prefix) in seen:
@@ -661,7 +698,7 @@ def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot)
     dn = _get_layers(model)[layer + 1].linear_attn
     trials = {}
     for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
-        for path, labels in machine1_paths(idx, schema):
+        for path, labels, _ in machine1_paths(idx, schema):
             if labels[-2:] not in (('ambig_cand', 'one_read'), ('ambig_cand', 'zero_read')):
                 continue
             fixture = f'{schema[0]}/{labels[-1]}'
@@ -670,7 +707,7 @@ def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot)
             parent, child = observations[-2:]
             parent_ids, parent_spans = _token_schedule(tokenizer, path.rsplit('<|im_start|>assistant', 1)[0], fixture=fixture + '/parent')
             if parent_ids != ids[:parent.stop] or parent_spans != spans[:spans.index(parent) + 1]:
-                raise ValueError(f'Machine1 {schema[0]}/{labels[-1]} changed standalone parent token prefix')
+                raise Machine1ReplayError(f'Machine1 {fixture} changed standalone parent token prefix')
             trials[schema[0], labels[-1]] = ids, spans, parent, child
     snapshots = {}
     for arm in ('deployed', 'ablated', 'native'):
@@ -692,11 +729,11 @@ def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot)
                 if arm == 'native':
                     logs = torch.cat(decay)
                     if len(logs) != len(ids):
-                        raise ValueError(f'Machine1 native decay/token mismatch: {trial}')
+                        raise Machine1ReplayError(f'Machine1 native decay/token mismatch: {trial}')
                     snapshots[arm, trial] = logs[parent.stop:child.stop].sum(dim=0)
                 else:
                     if len(states) != 2 or arm == 'ablated' and mounted.observations != 4:
-                        raise ValueError(f'Machine1 incomplete witness capture: {trial}')
+                        raise Machine1ReplayError(f'Machine1 incomplete witness capture: {trial}')
                     snapshots[arm, trial] = torch.stack(states)
     fractions = {}
     for trial in trials:
@@ -704,7 +741,7 @@ def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot)
         try:
             fractions['/'.join(trial)] = _retained_fraction(parent, child, snapshots['native', trial])
         except ValueError as err:
-            raise ValueError(f'Machine1 {trial}: {err}') from err
+            raise Machine1ReplayError(f'Machine1 {"/".join(trial)}: {err}') from err
     return fractions
 
 
@@ -715,7 +752,7 @@ def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, eye
     placed = manifest['banks']['OrientTrunk'].get(str(layer + 1), [])
     if len(eye) != 1 or 'slot_lo' not in eye[0] or eye[0] not in placed:
         raise Machine1ReplayError(f'Machine1 requires the placed final eyelid at OrientTrunk L{layer + 1}')
-    locations, eye_rows = {}, {'keep_open_cursor': [], 'orient_non_cursor': []}
+    locations, eye_rows = {}, {'keep_open_cursor': [], 'chitchat_keep_open_cursor': [], 'orient_non_cursor': []}
     classes, _, cold, interior, catalog, _ = _capture_machine1_rows(model, tokenizer, manifest, layer,
                                                                     locations=locations, eye_rows=eye_rows)
     if not all(eye_rows.values()):

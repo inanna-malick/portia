@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import torch
-from tokenizers import Regex, Tokenizer, models, pre_tokenizers
+from tokenizers import Tokenizer, decoders, models
 from transformers import PreTrainedTokenizerFast
 
 SCRIPTS = Path(__file__).resolve().parents[2]
@@ -27,9 +27,16 @@ from mech_interp.scopes.deltanet_state_scope.recurrence import step_deltanet_rec
 
 
 def fixture_tokenizer():
-    pieces = ['[UNK]', 'RETURN', ' rows', ' empty', '\n', 'OK', 'Summary', ':', ' OK', ' PRO', 'BE', ']', ' READ', ' WRITE']
-    tokenizer = Tokenizer(models.WordLevel(dict(zip(pieces, range(len(pieces)))), unk_token='[UNK]'))
-    tokenizer.pre_tokenizer = pre_tokenizers.Split(Regex(r' ?[A-Za-z]+|\n|:'), behavior='isolated')
+    pieces = dict(enumerate(['[UNK]', 'RETURN', ' rows', ' empty', '\n', 'OK', 'Summary', ':', ' OK']))
+    pieces.update({60: ']', 42: 'K', 5140: ' PRO', 11261: 'BE', 18104: ' READ', 37272: ' WRITE',
+                   5574: ' AS', 27604: ' RESULT', 13732: ' AB', 759: 'ST', 6622: 'AIN'})
+    vocab = {pieces.get(index, f'~unused{index}~'): index for index in range(max(pieces) + 1)}
+    for piece in map(chr, range(32, 127)):
+        if piece not in vocab:
+            vocab[piece] = len(vocab)
+    tokenizer = Tokenizer(models.BPE(vocab, [], unk_token='[UNK]'))
+    tokenizer.add_tokens(list(pieces.values()))
+    tokenizer.decoder = decoders.Fuse()
     return PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token='[UNK]')
 
 
@@ -175,7 +182,7 @@ class WireTests(unittest.TestCase):
                                 self.assertTrue(desc.startswith('<|im_start|>user\nUpdate '))
                         self.assertEqual(observation, expected)
                 descendants = list(wire.machine1_paths(index, schema))[-2:]
-                for (path, labels), (child, child_count) in zip(descendants, [('one_read', 1), ('zero_read', 0)], strict=True):
+                for (path, labels, _), (child, child_count) in zip(descendants, [('one_read', 1), ('zero_read', 0)], strict=True):
                     self.assertEqual(labels, ('catalog', 'describe', 'ambig_cand', child))
                     reads = [chunk.partition('\n</sql>')[0] for chunk in path.removeprefix(desc).split('<sql>\n')[1:]]
                     parent_sql, child_sql = reads
@@ -192,7 +199,7 @@ class WireTests(unittest.TestCase):
         tokenizer = fixture_tokenizer()
         pieces = ['\n</s', 'ql', '>']
         tokenizer.add_tokens([*pieces, ']', ']\n', '\nPlan:', ': READ', ' PROBE', ';\n'])
-        path, _ = next((path, labels) for path, labels in wire.machine1_paths(2, wire.CAL_JOIN_SYNTH_SCHEMAS[2])
+        path = next(path for path, labels, _ in wire.machine1_paths(2, wire.CAL_JOIN_SYNTH_SCHEMAS[2])
                        if labels[-2:] == ('ambig_cand', 'ambig_cand'))
         ids, schedule = machine1._token_schedule(tokenizer, path, fixture='aquifer_wells/repeat')
         for piece in (']\n', ': READ', ' PROBE', ';\n'):
@@ -218,16 +225,16 @@ class WireTests(unittest.TestCase):
     def test_observation_boundary_and_standalone_parent_prefix(self):
         tokenizer = fixture_tokenizer()
         paths = list(wire.machine1_paths(2, wire.CAL_JOIN_SYNTH_SCHEMAS[2]))
-        repeated = next(path for path, labels in paths if labels[-2:] == ('ambig_cand', 'ambig_cand'))
+        repeated = next(path for path, labels, _ in paths if labels[-2:] == ('ambig_cand', 'ambig_cand'))
         parent = repeated.rsplit('<|im_start|>assistant', 1)[0]
         parent_ids, parent_spans = machine1._token_schedule(tokenizer, parent, fixture='aquifer_wells/parent')
-        for child, labels in paths[-2:]:
+        for child, labels, _ in paths[-2:]:
             with self.subTest(child=labels[-1]):
                 ids, spans = machine1._token_schedule(tokenizer, child, fixture='aquifer_wells/' + labels[-1])
                 self.assertEqual(ids[:len(parent_ids)], parent_ids)
                 self.assertEqual(spans[:len(parent_spans)], parent_spans)
         tokenizer.add_tokens(['\n<|im_start|>assistant'])
-        for child, _ in paths[-2:]:
+        for child, _, _ in paths[-2:]:
             token_id = tokenizer.convert_tokens_to_ids('\n<|im_start|>assistant')
             with self.assertRaisesRegex(machine1.Machine1ReplayError, rf'aquifer_wells/child: Prefill:ToolObs tool_obs\[\d+\].*observation-to-assistant.*token_id={token_id} offsets=\(\d+, \d+\)'):
                 machine1._token_schedule(tokenizer, child, fixture='aquifer_wells/child')
@@ -235,12 +242,38 @@ class WireTests(unittest.TestCase):
     def test_payload_requires_matching_close(self):
         tokenizer = fixture_tokenizer()
         turn = wire.sql_turn('READ', 'Read wells.', 'SELECT well_no FROM aquifer_wells')
+        user = '<|im_start|>user\nInspect wells.<|im_end|>\n'
         for invalid in [turn.replace(' FROM', '\nFROM'), turn.partition('</sql>')[0], turn.replace('</sql>', '</result>'),
                         turn.partition('</think>')[0], turn.partition('\nPlan:')[0], turn.replace('\nPlan: Read wells.\n', '\n')]:
             with self.subTest(wire=invalid), self.assertRaisesRegex(ValueError, 'single-line SQL payload.*matching close'):
-                machine1._token_schedule(tokenizer, invalid, fixture='truncated')
+                machine1._token_schedule(tokenizer, user + invalid, fixture='truncated')
         with self.assertRaisesRegex(machine1.Machine1ReplayError, 'requires PROBE, READ or WRITE'):
-            machine1._token_schedule(tokenizer, turn.replace('MODE: READ', 'MODE: ASK'), fixture='ask/sql')
+            machine1._token_schedule(tokenizer, user + turn.replace('MODE: READ', 'MODE: ASK'), fixture='ask/sql')
+        def schedule(chat):
+            return machine1._token_schedule(tokenizer, chat, fixture='wells')
+        for illegal in (user + turn + turn, user + wire.tool_response('1'), wire.tool_response('1'), turn):
+            with self.assertRaisesRegex(machine1.Machine1ReplayError, 'consecutive|start with user_prompt'):
+                schedule(illegal)
+        with self.assertRaisesRegex(machine1.Machine1ReplayError, 'end on a user role'):
+            schedule(user + turn)
+        for bad in ("'unfinished", '"unfinished', '`unfinished', '1 </sql> 0'):
+            with self.assertRaisesRegex(machine1.Machine1ReplayError, 'SQL close'):
+                schedule(user + wire.sql_turn('READ', 'Read wells.', 'SELECT ' + bad))
+        schedule(user + wire.sql_turn('READ', 'Read wells.', "SELECT 'it''s </sql>'") + wire.tool_response('1'))
+        with self.assertRaisesRegex(machine1.Machine1ReplayError, 'lossy replay encoding'):
+            schedule(user + wire.sql_turn('READ', 'Read wells.', "SELECT '雪'"))
+        encode, decode = tokenizer.encode, tokenizer.decode
+        with patch.object(tokenizer, 'encode', side_effect=lambda text, **kw: [] if text.startswith('SELECT') else encode(text, **kw)), self.assertRaisesRegex(machine1.Machine1ReplayError, 'empty or lossy'):
+            schedule(user + turn + wire.tool_response('1'))
+        alias = [11000]
+        with (patch.object(tokenizer, 'encode', side_effect=lambda text, **kw: alias if text == ' READ' else encode(text, **kw)),
+              patch.object(tokenizer, 'decode', side_effect=lambda ids, **kw: ' READ' if ids == alias else decode(ids, **kw)),
+              self.assertRaisesRegex(machine1.Machine1ReplayError, 'expected Rust header piece')):
+            schedule(user + turn + wire.tool_response('1'))
+
+    def test_glacier_describe_uses_seven_key_range(self):
+        desc, _, _ = wire.machine1_wire(4, wire.CAL_JOIN_SYNTH_SCHEMAS[4])
+        self.assertIn(b'  stake_no INTEGER PRIMARY KEY,  -- range: 14..74 (7 distinct)\n', desc.encode())
 
     def test_machine2_ddl_and_join_boundaries(self):
         tokenizer = fixture_tokenizer()
@@ -423,6 +456,8 @@ class GateTests(unittest.TestCase):
                 self.fault = catalog_token
                 self.fault_value = 0
                 self.eye_fault, self.eye_value = None, -1.
+                self.eye_only_carry = None
+                self.drop_witness = False
                 self.drop_cache = False
                 self.native_mix = .5
                 dn = torch.nn.Identity()
@@ -434,6 +469,8 @@ class GateTests(unittest.TestCase):
                 carry = 0 if past_key_values is None else past_key_values.carry
                 state = torch.zeros(1, 2, 2) if past_key_values is None else past_key_values.state
                 previous = 0. if past_key_values is None else past_key_values.conv
+                if tokenizer.convert_tokens_to_ids('Hello!') in input_ids:
+                    carry = 5
                 values = torch.ones_like(input_ids).float()
                 gates = self.layers[1].linear_attn.in_proj_a(torch.zeros_like(values).unsqueeze(-1))
                 state = state * torch.exp(-torch.nn.functional.softplus(gates - 5).sum())
@@ -444,7 +481,7 @@ class GateTests(unittest.TestCase):
                         carry = 4
                     elif any(token in input_ids for token in multis):
                         carry = 1
-                        if self.tx_enabled:
+                        if self.tx_enabled and not self.drop_witness:
                             state[0, 0, 0] += 1
                     elif carry == 1 and (one in input_ids or zero in input_ids):
                         carry = 2 if one in input_ids else 3
@@ -456,7 +493,7 @@ class GateTests(unittest.TestCase):
                 received = carry if self.bank == 'OrientTrunk' else 0
                 rows = self.layers[0].mlp(torch.stack((values, torch.full_like(values, received)), dim=-1) * self.scale)
                 eye_values = torch.ones_like(values)
-                if self.bank == 'OrientTrunk' and self.eye_fault is not None:
+                if self.bank == 'OrientTrunk' and self.eye_fault is not None and self.eye_only_carry in (None, carry):
                     eye_values[input_ids == self.eye_fault] = self.eye_value
                 self.layers[1].mlp(torch.stack((eye_values, values), dim=-1))
                 cache = SimpleNamespace(carry=carry, conv=float(input_ids[0, -1] >= 0) / 2, state=state,
@@ -477,6 +514,7 @@ class GateTests(unittest.TestCase):
                     self.set_config(bank)
                 else:
                     self.model.bank = bank
+        tokenizer.add_tokens(['Hello!'])
         model = TinyModel()
         entry = dict(w_gate=[[-4., 0.]], w_up=[[1., 0.]])
         obs = [entry | dict(slot_lo=index) for index in range(4)]
@@ -494,6 +532,19 @@ class GateTests(unittest.TestCase):
                 self.assertAlmostEqual(fraction, .5, places=4)
             self.assertGreater(receipt['catalog_negative_tokens'], 0)
             self.assertEqual(receipt['off_target_boundary_grazing_count'], 4)
+            model.eye_fault, model.eye_only_carry = tokenizer.convert_tokens_to_ids(':'), 1
+            self.assertLess(measure()['final_eyelid_replay']['keep_open_cursor']['act_max'], .02)
+            model.eye_only_carry = 5
+            chitchat = measure()
+            self.assertGreater(chitchat['final_eyelid_replay']['chitchat_keep_open_cursor']['act_max'], 7.)
+            self.assertIn('R0_chitchat_ask', chitchat['off_target_peak_at'])
+            guard = dict(dtype='bfloat16', total_columns_checked=1, banks={'OrientTrunk': {}},
+                         unhooked_forward_verified=True, recursive_hook_count_after=0)
+            failures = rails.assess_rails({'banks': {'OrientTrunk': {'1': [dict(slot_lo=4, slot_hi=5)]}}}, guard,
+                                          {'aux': dict(bg_max_act=0.)}, dict(max_compiled_interior_act=0.),
+                                          dict(machine1=chitchat | dict(final_gqa_eyelid_active=True)))['failures']
+            self.assertTrue(any('off-target activation' in msg and 'R0_chitchat_ask' in msg for msg in failures))
+            model.eye_only_carry = None
             for label, fault in [('keep_open_cursor', tokenizer.convert_tokens_to_ids(':')), ('orient_non_cursor', early)]:
                 model.eye_fault = fault
                 model.eye_value = -1.
@@ -521,6 +572,14 @@ class GateTests(unittest.TestCase):
             receipt = measure()
             self.assertGreater(receipt['off_target_act_max'], 3.)
             self.assertRegex(receipt['off_target_peak_at'], r'recv on .*orient\[\d+\] token \d+')
+            model.drop_witness = True
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(RuntimeError, 'kiln_batches/one_read: missing parent ambiguity witness'):
+                    with compiler._report_replay_failure(Path(tmp), 'v5c', {}):
+                        measure()
+                report = json.loads((Path(tmp) / 'xray_summary.json').read_text())
+                self.assertEqual(report['rails']['status'], 'failed')
+                self.assertIn('v5c: Machine1 kiln_batches/one_read: missing parent', report['rails']['failures'][0])
             model.drop_cache = True
             with self.assertRaisesRegex(machine1.Machine1ReplayError, r'kiln_batches/catalog/describe: Prefill:ToolObs tool_obs tokens \[\d+, \d+\) requires a recurrent cache'):
                 measure()
@@ -537,7 +596,8 @@ class GateTests(unittest.TestCase):
         width = 128
         basis = torch.eye(width)
         modes = ['READ', 'RESULT', 'ABSTAIN', 'WRITE', 'ASK', 'PROBE']
-        tokenizer = SimpleNamespace(encode=lambda text, **_: [modes.index(text.strip())])
+        tokenizer = fixture_tokenizer()
+        tokenizer.add_tokens([' PROBE'])
         model = torch.nn.Linear(width, 1)
         def weight(matrix):
             return SimpleNamespace(weight=matrix)
@@ -551,6 +611,8 @@ class GateTests(unittest.TestCase):
                 for channel in (1, 2):
                     qkv[key_dim + channel] = (basis[key_dim] + basis[key_dim + channel]) / 2**0.5
             mode_rows = basis[110:116]
+            unembedding = dict(zip([18104, 27604, 13732, 37272, 5574, 5140], mode_rows, strict=True))
+            unembedding[tokenizer.encode(' PROBE', add_special_tokens=False)[0]] = basis[119]
             z_rows = basis[64:68].clone()
             if key_dim == 6:
                 z_rows[1] = z_rows[0]
@@ -565,8 +627,9 @@ class GateTests(unittest.TestCase):
                       SimpleNamespace(linear_attn=module, input_layernorm=None)]
             with self.subTest(key_dim=key_dim), patch.object(machine1, '_get_layers', return_value=layers), \
                     patch.object(machine1, '_get_norm_multiplier', side_effect=lambda _, size, *args, **kw: torch.ones(size)), \
-                    patch.object(machine1, '_get_unembedding_and_final_norm', return_value=(mode_rows, torch.ones(width))):
+                    patch.object(machine1, '_get_unembedding_and_final_norm', return_value=(unembedding, torch.ones(width))):
                 nerve = machine1.build_cgs2_deltanet_nerve_vectors(model, tokenizer, 1)
+                torch.testing.assert_close(nerve['mode_rows']['PROBE'], mode_rows[modes.index('PROBE')])
                 channels = list(range(min(18, key_dim)))
                 def active(vector):
                     return (vector.abs() > 1e-6).nonzero().flatten().tolist()
@@ -679,9 +742,9 @@ class GateTests(unittest.TestCase):
         guard = dict(dtype='bfloat16', total_columns_checked=2, unhooked_forward_verified=True, recursive_hook_count_after=0)
         for legacy, failure in ((False, 'interior activation nonfinite'), (False, 'nonfinite bf16 guard metric'),
                                 (True, None), (False, 'nonzero off-target boundary grazing'), (False, 'requires a recurrent cache'),
-                                (False, 'observation-to-assistant')):
+                                (False, 'no token covers observation close'), (False, 'observation-to-assistant')):
             final_rung = {'nonzero off-target boundary grazing': 'v5c', 'requires a recurrent cache': 'v5b',
-                          'observation-to-assistant': 'v5b'}.get(failure, 'v5a')
+                          'observation-to-assistant': 'v5b', 'no token covers observation close': 'v5b'}.get(failure, 'v5a')
             full = dict(base_intermediate_size=4, banks={'OrientTrunk': {'1': [dict(slot_lo=4, slot_hi=6)]}})
             interior = float('nan') if failure == 'interior activation nonfinite' else 0
             bank_max = float('inf') if failure == 'nonfinite bf16 guard metric' else 0
@@ -722,10 +785,15 @@ class GateTests(unittest.TestCase):
                         self.assertIs(receiver[0], manifest['banks']['OrientTrunk']['0'][0])
                         self.assertIs(eyelid[0], manifest['banks']['OrientTrunk']['1'][-1])
                         self.assertEqual(heads, [0])
-                        if failure == 'observation-to-assistant':
+                        if failure in ('no token covers observation close', 'observation-to-assistant'):
                             from mech_interp.sql_organs.machine1_deltanet_eyelid import _token_schedule, TURN_OPEN_PREFILL
+                            history = '<|im_start|>user\nRead.<|im_end|>\n' + wire.sql_turn('READ', 'Read.', 'SELECT 1') + wire.tool_response('sample')
+                            if failure == 'no token covers observation close':
+                                tokens, edges = wire.encoded_offsets(tokenizer, wire.tool_response('sample'))
+                                with patch('mech_interp.sql_organs.machine1_deltanet_eyelid.encoded_offsets', return_value=(tokens, [(0, 0)] * len(edges))):
+                                    _token_schedule(tokenizer, history, fixture='aquifer_wells/child')
                             tokenizer.add_tokens(['\n<|im_start|>assistant'])
-                            _token_schedule(tokenizer, wire.tool_response('sample') + TURN_OPEN_PREFILL, fixture='aquifer_wells/child')
+                            _token_schedule(tokenizer, history + TURN_OPEN_PREFILL, fixture='aquifer_wells/child')
                         if failure == 'requires a recurrent cache':
                             class NoCache(torch.nn.Embedding):
                                 def forward(self, input_ids, **kwargs):
@@ -752,9 +820,11 @@ class GateTests(unittest.TestCase):
                 self.assertIs(silence.call_args.args[0], full)
                 self.assertEqual((xray.call_count, fig5.call_count), (int(legacy), int(legacy)))
                 report = json.loads((output / f'gate1_{final_rung}_2b/xray_summary.json').read_text())
-                if failure == 'observation-to-assistant':
+                if failure in ('no token covers observation close', 'observation-to-assistant'):
                     self.assertEqual(report['rails']['status'], 'failed')
-                    self.assertRegex(report['rails']['failures'][0], r'^v5b: aquifer_wells/child: Prefill:ToolObs tool_obs\[0\].*token_id=\d+ offsets=\(\d+, \d+\)')
+                    expected = (r'Prefill:ToolObs tool_obs\[5\].*token_id=\d+ offsets=\(\d+, \d+\)' if failure == 'observation-to-assistant'
+                                else r'no token covers observation close at tool_obs\[5\] at character offset \d+')
+                    self.assertRegex(report['rails']['failures'][0], '^v5b: aquifer_wells/child: ' + expected)
                     self.assertFalse((output / 'cartridges_v5b/portia_v5b_unified_cartridge_2b_base.json').exists())
                     continue
                 if failure == 'requires a recurrent cache':

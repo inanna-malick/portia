@@ -102,8 +102,10 @@ def machine1_wire(idx, schema):
     ids = [10 * (row + 1) + idx for row in range(count + 1)]
     absent = 9999 if 9999 not in ids else 0
     labels = [None if row % 2 else "O'Brien" for row in range(count)]
+    key_stats = ('vals: ' + ', '.join(map(str, ids)) if len(ids) <= 6 else
+                 f'range: {ids[0]}..{ids[-1]} ({len(ids)} distinct)')
     sketch = ddl_sketch(table, len(ids), [
-        (f"{pk} INTEGER PRIMARY KEY", "vals: " + ", ".join(map(str, ids))),
+        (f"{pk} INTEGER PRIMARY KEY", key_stats),
         (f"{num} INTEGER", "vals: 42, 50"), (f"{txt} TEXT", None), (f"CHECK ({num} >= 0)", None),
     ])
     sketch += f"\n-- referenced_by: {other}.{pk} -> {pk}"
@@ -148,21 +150,24 @@ def machine1_wire(idx, schema):
     return desc, turns, children
 
 
-def machine1_paths(idx, schema):
+def machine1_paths(idx, schema, *, audit_eyelid=False):
     desc, variants, children = machine1_wire(idx, schema)
+    if audit_eyelid and idx == 0:
+        yield '<|im_start|>user\nHello! Are you available for a quick database question?<|im_end|>\n', (), 'R0_chitchat_ask'
+    intent = 'update' if idx % 2 else 'inspect'
     user = desc.partition('<|im_end|>\n')[0] + '<|im_end|>\n'
-    yield user, ()
+    yield user, (), intent
     discovery = ('catalog', 'describe')
-    yield desc, discovery
+    yield desc, discovery, intent
     parent = None
     for kind, turn, body in variants:
         suffix = turn + tool_response(body)
         if kind == 'ambig_cand':
             first, close, _ = suffix.partition(OBS_CLOSE)
             parent = desc + first + close
-        yield desc + suffix, discovery + (kind,) * suffix.count(OBS_OPEN)
+        yield desc + suffix, discovery + (kind,) * suffix.count(OBS_OPEN), intent
     for kind, child in children:
-        yield parent + child, discovery + ('ambig_cand', kind)
+        yield parent + child, discovery + ('ambig_cand', kind), intent
 
 
 def machine2_wire(schema, *, join=True):
