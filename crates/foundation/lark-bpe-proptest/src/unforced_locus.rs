@@ -11,11 +11,10 @@
 //! syntax-token dilution.
 
 use crate::tokenizer::is_eos_token;
-use crate::verifier::{check_parser, consume_allowed};
+use crate::verifier::{check_parser, consume_allowed, guard_trace, TraceContext};
 use crate::{GrammarHarnessError, GrammarVerifier, TraceVerdict};
 use llguidance::TokenParser;
 use serde::{Deserialize, Serialize};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 const ENTROPY_ACTIVE_EPS: f64 = 1e-12;
 const PROB_ZERO_EPS: f64 = 1e-30;
@@ -106,16 +105,19 @@ fn classify_cursor(ff_tokens: &[u32], allowed_token_count: usize) -> TokenLocusK
     }
 }
 
+type ReplayCursor = Result<(Vec<u32>, toktrie::SimpleVob), GrammarHarnessError>;
+
 impl GrammarVerifier {
-    fn replay_cursor(
-        parser: &mut TokenParser,
-    ) -> Result<(Vec<u32>, toktrie::SimpleVob), GrammarHarnessError> {
+    fn replay_cursor(parser: &mut TokenParser, context: &mut TraceContext) -> ReplayCursor {
+        context.phase = "check stopped state";
         check_parser(parser)?;
         if parser.stopped() {
             return Ok((Vec::new(), parser.token_env.tok_trie().eos_token_set()));
         }
+        context.phase = "compute_ff_tokens";
         let ff_tokens = parser.compute_ff_tokens();
         check_parser(parser)?;
+        context.phase = "compute_mask";
         let mask = parser
             .compute_mask()
             .map_err(|err| GrammarHarnessError::InvalidGrammar(err.to_string()))?;
@@ -126,6 +128,8 @@ impl GrammarVerifier {
     fn replay_prefix(
         &self,
         tokens: &[u32],
+        context: &mut TraceContext,
+        mut cursor: impl FnMut(&mut TokenParser, &mut TraceContext) -> ReplayCursor,
         mut visit: impl FnMut(TokenStepLocus),
     ) -> Result<(TokenParser, bool, usize), GrammarHarnessError> {
         let mut parser = self.started_canonical_parser();
@@ -133,13 +137,14 @@ impl GrammarVerifier {
         let mut byte_offset = 0;
         let mut ended = false;
         for (step_index, &token_id) in tokens.iter().enumerate() {
-            let (ff_tokens, mask) = Self::replay_cursor(&mut parser)?;
+            context.locus = Some((step_index, token_id));
+            context.phase = "check ended state";
             let reject = |verdict| GrammarHarnessError::UnexpectedRejection {
                 input: String::from_utf8_lossy(&trie.decode(tokens)).into_owned(),
                 verdict,
             };
-            if ended || token_id as usize >= trie.vocab_size() || !mask.is_allowed(token_id) {
-                return Err(reject(TraceVerdict::MaskRejectedAtStep {
+            let rejected = || {
+                reject(TraceVerdict::MaskRejectedAtStep {
                     step_index,
                     token_id,
                     token_bytes: if (token_id as usize) < trie.vocab_size() {
@@ -147,12 +152,21 @@ impl GrammarVerifier {
                     } else {
                         Vec::new()
                     },
-                }));
+                })
+            };
+            if ended || token_id as usize >= trie.vocab_size() {
+                return Err(rejected());
             }
-            let mut phase = "replay";
-            if let Some(verdict) = consume_allowed(&mut parser, token_id, step_index, &mut phase)? {
+            let (ff_tokens, mask) = cursor(&mut parser, context)?;
+            if !mask.is_allowed(token_id) {
+                return Err(rejected());
+            }
+            if let Some(verdict) =
+                consume_allowed(&mut parser, token_id, step_index, &mut context.phase)?
+            {
                 return Err(reject(verdict));
             }
+            context.phase = "classify token";
             let allowed_token_count = mask.num_set();
             visit(TokenStepLocus {
                 step_index,
@@ -164,7 +178,7 @@ impl GrammarVerifier {
             });
             ended = is_eos_token(trie, token_id);
             if !ended {
-                byte_offset += trie.token(token_id).len();
+                byte_offset += trie.decode(&[token_id]).len();
             }
         }
         Ok((parser, ended, byte_offset))
@@ -177,11 +191,11 @@ impl GrammarVerifier {
         &self,
         tokens: &[u32],
     ) -> Result<UnforcedTracePartition, GrammarHarnessError> {
-        catch_unwind(AssertUnwindSafe(|| {
+        guard_trace("classify_unforced_trace", |context| {
             let mut steps = Vec::with_capacity(tokens.len());
             let mut choice_indices = Vec::new();
             let mut forced_indices = Vec::new();
-            self.replay_prefix(tokens, |step| {
+            self.replay_prefix(tokens, context, Self::replay_cursor, |step| {
                 match step.kind {
                     TokenLocusKind::UnforcedChoice => choice_indices.push(step.step_index),
                     TokenLocusKind::ForcedSyntax => forced_indices.push(step.step_index),
@@ -194,12 +208,7 @@ impl GrammarVerifier {
                 choice_indices,
                 forced_indices,
             })
-        }))
-        .map_err(|_| {
-            GrammarHarnessError::InvalidGrammar(
-                "llguidance matcher panicked during classify_unforced_trace".to_string(),
-            )
-        })?
+        })
     }
 
     /// Tokenize `text` greedily and partition its token stream into forced syntax vs. unforced choice cursors.
@@ -232,24 +241,29 @@ impl GrammarVerifier {
             .take_while(|(a, b)| a == b)
             .count();
 
-        catch_unwind(AssertUnwindSafe(|| {
+        guard_trace("first_unforced_divergence", |context| {
             let shared_prefix = &pass_ids[..raw_div];
 
             let mut prefix_choices: Vec<(usize, usize, usize)> = Vec::new();
-            let (mut parser, ended, byte_offset) = self.replay_prefix(shared_prefix, |step| {
-                if step.kind == TokenLocusKind::UnforcedChoice {
-                    prefix_choices.push((
-                        step.step_index,
-                        step.byte_offset,
-                        step.allowed_token_count,
-                    ));
-                }
-            })?;
+            let (mut parser, ended, byte_offset) =
+                self.replay_prefix(shared_prefix, context, Self::replay_cursor, |step| {
+                    if step.kind == TokenLocusKind::UnforcedChoice {
+                        prefix_choices.push((
+                            step.step_index,
+                            step.byte_offset,
+                            step.allowed_token_count,
+                        ));
+                    }
+                })?;
 
             let (at_raw_kind, at_raw_allowed) = if ended {
                 (TokenLocusKind::ForcedSyntax, 0usize)
             } else {
-                let (ff_tokens, mask) = Self::replay_cursor(&mut parser)?;
+                context.locus = pass_ids
+                    .get(raw_div)
+                    .or_else(|| fail_ids.get(raw_div))
+                    .map(|&token| (raw_div, token));
+                let (ff_tokens, mask) = Self::replay_cursor(&mut parser, context)?;
                 let allowed_count = mask.num_set();
                 (classify_cursor(&ff_tokens, allowed_count), allowed_count)
             };
@@ -295,12 +309,7 @@ impl GrammarVerifier {
                     prefix_choice_indices: Vec::new(),
                 }))
             }
-        }))
-        .map_err(|_| {
-            GrammarHarnessError::InvalidGrammar(
-                "llguidance matcher panicked during first_unforced_divergence".to_string(),
-            )
-        })?
+        })
     }
 
     /// Tokenize `pass_text` and `fail_text` greedily and pinpoint their [`FirstUnforcedLocus`].
@@ -522,6 +531,65 @@ mod tests {
     use super::*;
     use crate::{GrammarUnderTest, TokenizerHarness};
     use proptest::prelude::*;
+
+    #[test]
+    fn replay_skips_the_active_parser_after_an_explicit_eos() {
+        let tok = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+        let eos = tok.tok_env().eos_token();
+        let verifier = GrammarVerifier::new(
+            tok,
+            GrammarUnderTest::Lark("start: word \"!\"?\nword[stop=\"\"]: /[a-z]+/".into()),
+        )
+        .unwrap();
+        let prefix = [u32::from(b'a'), eos];
+        guard_trace("prefix", |context| {
+            let (parser, ended, offset) =
+                verifier.replay_prefix(&prefix, context, GrammarVerifier::replay_cursor, |_| {})?;
+            assert!(ended && !parser.stopped());
+            assert_eq!(offset, 1);
+            Ok(())
+        })
+        .unwrap();
+        let trailing = u32::from(b'!');
+        let mut calls = 0;
+        let result = guard_trace("trailing token", |context| {
+            verifier
+                .replay_prefix(
+                    &[prefix[0], eos, trailing],
+                    context,
+                    |parser, context| {
+                        calls += 1;
+                        GrammarVerifier::replay_cursor(parser, context)
+                    },
+                    |_| {},
+                )
+                .map(|_| ())
+        });
+        assert!(
+            matches!(result, Err(GrammarHarnessError::UnexpectedRejection { verdict: TraceVerdict::MaskRejectedAtStep { step_index: 2, token_id, .. }, .. }) if token_id == trailing)
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn replay_panic_reports_operation_phase_and_token() {
+        let verifier = GrammarVerifier::new(
+            TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
+            GrammarUnderTest::Regex("ab".into()),
+        )
+        .unwrap();
+        let error = guard_trace("classify_unforced_trace", |context| {
+            verifier
+                .replay_prefix(&[97, 98], context, GrammarVerifier::replay_cursor, |step| {
+                    assert_ne!(step.step_index, 1, "replay probe");
+                })
+                .map(|_| ())
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, GrammarHarnessError::InvalidGrammar(message) if message.contains("classify_unforced_trace classify token, step 1, token 98") && message.contains("replay probe"))
+        );
+    }
 
     #[test]
     fn unforced_locus_separates_forced_json_syntax_from_semantic_value_forks() {

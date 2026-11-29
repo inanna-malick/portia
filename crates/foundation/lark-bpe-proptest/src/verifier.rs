@@ -10,6 +10,27 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, GrammarHarnessError>;
+pub(super) struct TraceContext {
+    pub phase: &'static str,
+    pub locus: Option<(usize, u32)>,
+}
+
+pub(super) fn guard_trace<T>(
+    operation: &'static str,
+    run: impl FnOnce(&mut TraceContext) -> Result<T>,
+) -> Result<T> {
+    let mut context = TraceContext {
+        phase: "start_without_prompt",
+        locus: None,
+    };
+    catch_unwind(AssertUnwindSafe(|| run(&mut context))).map_err(|panic| {
+        let location = context.locus.map_or_else(String::new, |(step, token)| {
+            format!(", step {step}, token {token}")
+        });
+        let cause = llguidance::panic_utils::mk_panic_error(&panic);
+        invalid(format!("{operation} {}{location}: {cause}", context.phase))
+    })?
+}
 fn invalid(error: impl std::fmt::Display) -> GrammarHarnessError {
     GrammarHarnessError::InvalidGrammar(error.to_string())
 }
@@ -184,16 +205,14 @@ impl GrammarVerifier {
         ceiling: Option<(&str, usize)>,
         duration: &mut impl FnMut(u64) -> u64,
     ) -> Result<Trace> {
-        let mut phase = "start_without_prompt";
-        let mut locus = None;
-        catch_unwind(AssertUnwindSafe(|| {
+        guard_trace("grammar trace", |context| {
             parser.start_without_prompt();
             let trie = self.harness.tok_env().tok_trie();
             let mut stats = Stats::default();
             let mut ended = false;
             for (step_index, &token_id) in tokens.iter().enumerate() {
-                locus = Some((step_index, token_id));
-                phase = "check stopped state";
+                context.locus = Some((step_index, token_id));
+                context.phase = "check stopped state";
                 let rejected = || TraceVerdict::MaskRejectedAtStep {
                     step_index,
                     token_id,
@@ -206,7 +225,7 @@ impl GrammarVerifier {
                 if ended || parser.stopped() {
                     if !ended && is_eos_token(trie, token_id) {
                         if let Some(verdict) =
-                            consume_allowed(&mut parser, token_id, step_index, &mut phase)?
+                            consume_allowed(&mut parser, token_id, step_index, &mut context.phase)?
                         {
                             return Ok(Trace { verdict, stats });
                         }
@@ -218,7 +237,7 @@ impl GrammarVerifier {
                         stats,
                     });
                 }
-                phase = "compute_mask";
+                context.phase = "compute_mask";
                 let before = parser.parser_stats().clone();
                 let fuel_before = parser.parser.lexer_stats().total_fuel_spent;
                 let start = Instant::now();
@@ -263,13 +282,13 @@ impl GrammarVerifier {
                     });
                 }
                 if let Some(verdict) =
-                    consume_allowed(&mut parser, token_id, step_index, &mut phase)?
+                    consume_allowed(&mut parser, token_id, step_index, &mut context.phase)?
                 {
                     return Ok(Trace { verdict, stats });
                 }
                 ended = is_eos_token(trie, token_id);
             }
-            phase = "is_accepting";
+            context.phase = "is_accepting";
             let accepted = parser.is_accepting();
             if let Some(err) = parser.parser.get_error() {
                 return Err(invalid(err.message()));
@@ -289,14 +308,7 @@ impl GrammarVerifier {
                 }
             };
             Ok(Trace { verdict, stats })
-        }))
-        .map_err(|panic| {
-            let location = locus.map_or_else(String::new, |(step, token)| {
-                format!(", step {step}, token {token}")
-            });
-            let cause = llguidance::panic_utils::mk_panic_error(&panic);
-            invalid(format!("grammar trace {phase}{location}: {cause}"))
-        })?
+        })
     }
     fn check_partition(&self, text: &str, tokens: &[u32]) -> Result<()> {
         let trie = self.harness.tok_env().tok_trie();
