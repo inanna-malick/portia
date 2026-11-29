@@ -44,7 +44,7 @@ use portia_runtime::{
     EpisodeMachine, EpisodeStreamEvent, EpisodeWireSpan, EpisodeYield, SessionEvent,
     SessionResetPolicy, StdioQwenWorkerClient, WorkerTransport,
 };
-use portia_sql::session::{DriverObservation, LiveSqlSessionDriver};
+use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
 use std::path::Path;
 use std::time::Instant;
 
@@ -151,17 +151,23 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                     let reply = confirm_write_with_savepoint_guard(
                         driver.backend(),
                         node,
-                        &mut operator,
+                        &operator,
                         driver.task_epistemic_phase().has_committed_write,
                         &sql,
                     )?;
-                    if let Err(err) = machine.resume_ask_reply(driver, worker, &reply) {
-                        let err = anyhow::Error::from(err);
-                        if is_unavoidable_worker_fatal_error(&err) {
-                            return Err(err);
+                    match machine.resume_ask_reply(driver, worker, &reply) {
+                        Ok(obs) if obs.ok && matches!(obs.ask_reply, Some(AskUserReply::WriteRevised { .. })) => {
+                            operator.confirm();
                         }
-                        model_abort_err = Some(err);
-                        break;
+                        Ok(_) => {}
+                        Err(err) => {
+                            let err = anyhow::Error::from(err);
+                            if is_unavoidable_worker_fatal_error(&err) {
+                                return Err(err);
+                            }
+                            model_abort_err = Some(err);
+                            break;
+                        }
                     }
                 }
                 AskWidgetKind::ConversationalClarify => {

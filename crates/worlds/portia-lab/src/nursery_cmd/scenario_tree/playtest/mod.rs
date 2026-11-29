@@ -477,11 +477,11 @@ pub fn step_playtest_session_with_options<'a>(
             Mode::Write => {
                 let already_revised = state.room_turns.iter().any(|turn| {
                     matches!(
-                        turn.reply_fed,
-                        Some(portia_core::SessionInterruptReply::ReviseWrite { .. })
+                        turn.action,
+                        ObservedTurnStep::Write { resolution: portia_nursery::procedural_sql::WriteResolution::OperatorRevised, .. }
                     )
                 });
-                let mut op_policy = if already_revised {
+                let op_policy = if already_revised {
                     portia_nursery::procedural_sql::WriteApprovalPolicy::Approve
                 } else {
                     node.operator_policy.clone()
@@ -501,7 +501,7 @@ pub fn step_playtest_session_with_options<'a>(
                     Some(confirm_write_with_savepoint_guard(
                         driver.backend(),
                         &node,
-                        &mut op_policy,
+                        &op_policy,
                         driver.task_epistemic_phase().has_committed_write,
                         payload,
                     )?)

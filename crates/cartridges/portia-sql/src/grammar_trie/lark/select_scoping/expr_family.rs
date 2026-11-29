@@ -127,10 +127,10 @@ pub(super) fn emit_full_scoped_select_exprs(
     p_sc: &str,
     typing: &ScopedColumnTyping,
     wildcard_qual: &str,
-    predicate_atom: Option<&str>,
+    correlated: bool,
 ) {
-    emit_expr_family(out, p, typing, true, true, predicate_atom);
-    emit_expr_family(out, p_sc, typing, true, false, predicate_atom);
+    emit_expr_family(out, p, typing, true, true, correlated);
+    emit_expr_family(out, p_sc, typing, true, false, correlated);
     emit_agg_expr_rules(out, p, p_sc, typing);
     let _ = writeln!(
         out,
@@ -164,7 +164,7 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
     include_proj: bool,
     allow_agg: bool,
 ) {
-    emit_expr_family(out, p, typing, include_proj, allow_agg, None);
+    emit_expr_family(out, p, typing, include_proj, allow_agg, false);
 }
 
 fn emit_expr_family(
@@ -173,7 +173,7 @@ fn emit_expr_family(
     typing: &ScopedColumnTyping,
     include_proj: bool,
     allow_agg: bool,
-    predicate_atom: Option<&str>,
+    correlated: bool,
 ) {
     super::super::scalar_args::emit_scalar_args(out, p, typing, allow_agg, include_proj);
     let has_num = typing.num_col_ref_rhs.is_some();
@@ -309,9 +309,9 @@ fn emit_expr_family(
             "{p}non_str_or : {p}non_str_and {p}or_t1\n",
             "{p}non_str_and : {p}non_str_not {p}and_t1\n",
             "{p}non_str_not : K_NOT {p}cmp_expr | {p}non_str_cmp\n",
-            "{p}gen_cmp_tail : cmp_op {p}add_expr | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}add_expr K_AND {p}add_expr | IN_OP \"(\" ( subquery_stmt | {p}expr ( \",\" {p}expr )* ) \")\"\n",
-            "{p}num_cmp_tail : cmp_op {p}non_str_add | IS_PRED | BETWEEN_OP {p}non_str_add K_AND {p}non_str_add | IN_OP \"(\" ( subquery_stmt | {p}non_str_expr ( \",\" {p}non_str_expr )* ) \")\"\n",
-            "{p}str_cmp_tail : cmp_op {p}non_num_add | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}non_num_add K_AND {p}non_num_add | IN_OP \"(\" ( subquery_stmt | {p}expr ( \",\" {p}expr )* ) \")\"\n",
+            "{p}gen_cmp_tail : cmp_op {p}add_expr | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}add_expr K_AND {p}add_expr | IN_OP \"(\" ( {subquery} | {p}expr ( \",\" {p}expr )* ) \")\"\n",
+            "{p}num_cmp_tail : cmp_op {p}non_str_add | IS_PRED | BETWEEN_OP {p}non_str_add K_AND {p}non_str_add | IN_OP \"(\" ( {subquery} | {p}non_str_expr ( \",\" {p}non_str_expr )* ) \")\"\n",
+            "{p}str_cmp_tail : cmp_op {p}non_num_add | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}non_num_add K_AND {p}non_num_add | IN_OP \"(\" ( {subquery} | {p}expr ( \",\" {p}expr )* ) \")\"\n",
             "{p}arith_op_expr : ( \"-\" | \"+\" ) {p}arith_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )* ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
             "              | {p}arith_atom ( \"*\" | \"/\" | \"%\" ) {p}arith_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )* ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
             "              | {p}arith_atom ( \"+\" | \"-\" ) {p}arith_mul ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
@@ -332,7 +332,8 @@ fn emit_expr_family(
         ),
         p = p,
         col_piece = arith_col_piece,
-        extra = predicate_atom.map(|atom| format!(" | {atom}")).unwrap_or_default(),
+        extra = if correlated { " | EXISTS_OPEN anal_inner_exists \")\"" } else { "" },
+        subquery = if correlated { "subquery_stmt | anal_inner_scalar" } else { "subquery_stmt" },
         str_piece = str_func_piece,
     );
 

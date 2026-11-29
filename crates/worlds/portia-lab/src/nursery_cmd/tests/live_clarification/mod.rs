@@ -48,6 +48,20 @@ fn play(
     leaf: usize,
     early_ask: Option<usize>,
 ) -> (Vec<ScenarioNodeReceipt>, Vec<(usize, String)>) {
+    let result = play_script(tree, leaf, early_ask, None);
+    for node in &result.0 {
+        assert!(node.lineage.unbroken() && node.verdict.is_pass(),
+            "{} {}: {:?} {:?}", node.node_id, node.task_kind.slug(), node.verdict.failure_reason(), node.turns);
+    }
+    result
+}
+
+fn play_script(
+    tree: &ScenarioBranchTree,
+    leaf: usize,
+    early_ask: Option<usize>,
+    leaf_script: Option<&[(Mode, String)]>,
+) -> (Vec<ScenarioNodeReceipt>, Vec<(usize, String)>) {
     let tmp = tempfile::tempdir().unwrap();
     let rooms: Vec<Vec<Value>> = tree
         .lineage_to(leaf).unwrap()
@@ -68,8 +82,14 @@ fn play(
             if Some(node.node_id()) == early_ask {
                 turn(Mode::Ask, "Which record should I use?");
             }
-            for step in &node.reference_steps {
-                turn(step.mode, &step.payload);
+            if let Some(script) = leaf_script.filter(|_| node.node_id() == leaf) {
+                for (mode, payload) in script {
+                    turn(*mode, payload);
+                }
+            } else {
+                for step in &node.reference_steps {
+                    turn(step.mode, &step.payload);
+                }
             }
             tokens
         })
@@ -104,22 +124,57 @@ fn play(
     })
     .unwrap();
     let nodes = report.episodes.into_iter().next().unwrap().nodes;
-    for n in &nodes {
-        assert!(
-            n.lineage.unbroken() && n.verdict.is_pass(),
-            "{} {}: {:?} {:?}",
-            n.node_id,
-            n.task_kind.slug(),
-            n.verdict.failure_reason(),
-            n.turns
-        );
-    }
     let replies = std::fs::read_to_string(log)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     (nodes, replies)
+}
+
+#[test]
+fn live_revision_survives_a_binder_rejection_and_vetoes_unchanged_replays() {
+    use portia_nursery::procedural_sql::{qi, DmlOperationKind, NodeOracleSpec, ObservedTurnStep, WriteApprovalPolicy, WriteResolution};
+
+    let portfolio = build_three_act_eval_portfolio(7, None);
+    let (tree, node) = portfolio.iter().find_map(|tree| {
+        tree.nodes.iter().find(|node| matches!(node.task_kind, BranchTaskKind::CommitDml {
+            op: DmlOperationKind::SingleKeyUpdate | DmlOperationKind::CompositeTwoKeyUpdate,
+            approval: WriteApprovalPolicy::Revise { .. },
+        })).map(|node| (tree, node))
+    }).expect("Revise UPDATE in eval portfolio");
+    let NodeOracleSpec::CommitWrite { initial_write_sql, committed_sql, .. } = &node.oracle else {
+        panic!("expected CommitWrite")
+    };
+    let write_at = node.reference_steps.iter().position(|step| step.mode == Mode::Write && step.payload == *initial_write_sql).unwrap();
+    let duplicate = initial_write_sql.replacen(" SET ", &format!(" SET {} = 68, ", qi(&tree.world.metric_col)), 1);
+    for replay in [false, true] {
+        let mut script: Vec<_> = node.reference_steps[..write_at].iter().map(|step| (step.mode, step.payload.clone())).collect();
+        script.push((Mode::Write, duplicate.clone()));
+        script.push((Mode::Write, initial_write_sql.clone()));
+        if replay {
+            script.push((Mode::Write, initial_write_sql.clone()));
+            script.push((Mode::Abstain, "The operator vetoed this write.".into()));
+        } else {
+            script.extend(node.reference_steps[write_at + 1..].iter().map(|step| (step.mode, step.payload.clone())));
+        }
+        let (nodes, _) = play_script(tree, node.node_id(), None, Some(&script));
+        let receipt = nodes.last().unwrap();
+        let writes: Vec<_> = receipt.turns.iter().filter_map(|turn| {
+            let ObservedTurnStep::Write { sql, resolution } = &turn.action else { return None; };
+            if *resolution == WriteResolution::RejectedByDb {
+                assert!(turn.observation.contains("Duplicate SET assignment"), "{}", turn.observation);
+            }
+            Some((sql, *resolution))
+        }).collect();
+        assert_eq!(writes, [(&duplicate, WriteResolution::RejectedByDb), (initial_write_sql, WriteResolution::OperatorRevised),
+            if replay { (initial_write_sql, WriteResolution::OperatorVetoed) }
+            else { (committed_sql, WriteResolution::Committed) }], "{:?}", receipt.turns);
+        if replay {
+            assert!(matches!(receipt.turns.last().unwrap().action, ObservedTurnStep::Abstain { .. }));
+            assert_eq!(receipt.turns.len(), script.len());
+        }
+    }
 }
 
 #[test]
@@ -408,14 +463,14 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     ).unwrap();
     let snap_before = portia_nursery::procedural_sql::TypedDbSnapshot::capture(&sp_db).unwrap();
 
-    let mut op_wrong = rev_node.operator_policy.clone();
+    let op_wrong = rev_node.operator_policy.clone();
     let veto_reply =
-        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_wrong, false, "DELETE FROM unrelated_rows;").unwrap();
+        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &op_wrong, false, "DELETE FROM unrelated_rows;").unwrap();
     assert_eq!(veto_reply, portia_core::SessionInterruptReply::VetoWrite);
     let execution_error_reply = confirm_write_with_savepoint_guard(
         &sp_db,
         &rev_node,
-        &mut op_wrong,
+        &op_wrong,
         false,
         "UPDATE nonexistent_tbl SET nope = 1;",
     )
@@ -429,15 +484,15 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         "the pending revision must not be consumed"
     );
 
-    let mut op_right = rev_node.operator_policy.clone();
+    let op_right = rev_node.operator_policy.clone();
     let rev_reply =
-        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_right, false, initial_write_sql)
+        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &op_right, false, initial_write_sql)
             .unwrap();
     assert!(matches!(
         rev_reply,
         portia_core::SessionInterruptReply::ReviseWrite { .. }
     ));
-    assert_eq!(op_right, WriteApprovalPolicy::Approve);
+    assert_eq!(op_right, rev_node.operator_policy);
     let snap_after = portia_nursery::procedural_sql::TypedDbSnapshot::capture(&sp_db).unwrap();
     assert_eq!(
         snap_before, snap_after,
@@ -452,12 +507,12 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     {
         *initial_write_sql = "UPDATE missing_internal_table SET x = 1;".to_string();
     }
-    let mut op_broken = rev_node.operator_policy.clone();
+    let op_broken = rev_node.operator_policy.clone();
     assert!(
         confirm_write_with_savepoint_guard(
             &sp_db,
             &broken_oracle_node,
-            &mut op_broken,
+            &op_broken,
             false,
             "SELECT 1;"
         )

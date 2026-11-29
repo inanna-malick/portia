@@ -5,12 +5,13 @@ use std::fmt::Write as _;
 use super::super::numeric_exprs::emit_subquery_comparison;
 use super::expr_family::{emit_full_scoped_select_exprs, emit_scoped_expr_family};
 use super::mealy_heads::{emit_single_head_mealy_select, emit_wildcard_gated_mealy_select};
-use super::{CompiledReadRelationSpec, ScopedColumnTyping, TableSchema};
+use super::{CompiledReadRelationSpec, ScopedColumnTyping, SqlDialectKind, TableSchema, MAX_SELECT_PROJECTION_COLS};
 
 pub(super) fn emit_analytical_select(
     out: &mut String,
     relations: &[CompiledReadRelationSpec],
     schemas: &[&TableSchema],
+    dialect: SqlDialectKind,
     has_catalog_columns: bool,
 ) {
     for (family, scalar, column) in [
@@ -24,7 +25,7 @@ pub(super) fn emit_analytical_select(
         };
         emit_full_scoped_select_exprs(
             out, family, scalar, &typing, "any_name \".\" \"*\"",
-            has_catalog_columns.then_some("anal_inner_test"),
+            has_catalog_columns,
         );
     }
     let order_typing = ScopedColumnTyping {
@@ -35,12 +36,16 @@ pub(super) fn emit_analytical_select(
     emit_scoped_expr_family(out, "output_", &order_typing, true, true);
     emit_scoped_expr_family(out, "output_sc_", &order_typing, true, false);
     out.push_str(concat!(
-        "analytical_select: anal_base_stmt | /(?-u:WITH|with)[ \\n]+/ IDENTIFIER CTE_AS_OPEN anal_first_stmt \")\" ( \",\" anal_cte ){0,2} anal_body_stmt\n",
-        "anal_cte: IDENTIFIER CTE_AS_OPEN anal_def_stmt \")\"\n",
+        "analytical_select: anal_base_stmt | /(?-u:WITH|with)[ \\n]+/ anal_with_body\n",
+        "CTE_NAME: IDENTIFIER & /[a-z_][a-z_0-9]*|[A-Z_][A-Z_0-9]*/\n",
+        "anal_first_cte: CTE_NAME CTE_AS_OPEN anal_first_stmt \")\"\n",
+        "anal_cte: CTE_NAME CTE_AS_OPEN anal_def_stmt \")\"\n",
         "anal_col: any_name ( \".\" any_name )?\n",
         "anal_alias: K_AS IDENTIFIER | IMPLICIT_ALIAS\n",
         "anal_base_rel: table_name anal_alias?\n",
-        "anal_body_rel: (table_name | IDENTIFIER) anal_alias?\n",
+        "anal_body_rel: (table_name | CTE_NAME) anal_alias?\n",
+        "anal_first_scalar: physical_col | ( physical_sc_select_value | literal_value ) K_AS any_name\n",
+        "anal_first_aggregate: physical_agg_proj_expr K_AS any_name\n",
         "anal_def_scalar: anal_col | ( anal_sc_select_value | literal_value ) K_AS any_name\n",
         "anal_def_aggregate: anal_agg_proj_expr K_AS any_name\n",
         "physical_group_key: physical_sc_proj_expr | any_name\n",
@@ -49,7 +54,6 @@ pub(super) fn emit_analytical_select(
     ));
     if has_catalog_columns {
         out.push_str(concat!(
-            "anal_inner_test: EXISTS_OPEN anal_inner_exists \")\" | physical_col IN_OP \"(\" anal_inner_scalar \")\"\n",
             "anal_inner_head: K_SELECT ( K_DISTINCT | K_ALL )?\n",
             "anal_inner_scalar: anal_inner_head anal_inner_value anal_inner_from\n",
             "anal_inner_exists: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){0,5} anal_inner_from\n",
@@ -70,19 +74,34 @@ pub(super) fn emit_analytical_select(
         "IMPLICIT_ALIAS: /[ \\n]+/ (IDENTIFIER & ~/(?i-u:{keywords})/)"
     );
     let wildcard_seen = relations.iter().any(|rel| rel.unscoped_wildcard_seen);
+    let mut with_bodies = vec!["anal_first_cte ( \",\" anal_cte ){0,2} anal_body_stmt".to_owned()];
     if wildcard_seen {
-        let seen_names = relations
-            .iter()
-            .filter(|rel| rel.unscoped_wildcard_seen)
-            .map(|rel| schemas[rel.schema_idx].table_name.as_str())
-            .filter(|name| !name.is_empty() && name.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_'))
-            .collect::<Vec<_>>();
-        out.push_str("ANAL_UNSEEN_NAME: IDENTIFIER");
+        let mut seen_names = Vec::new();
+        let case = if dialect == SqlDialectKind::MySql { "-u" } else { "i-u" };
+        let _ = writeln!(out, "anal_shadow_projection: K_SELECT ( K_DISTINCT | K_ALL )? anal_sc_res_col ( \",\" anal_sc_res_col ){{0,{}}} K_FROM", MAX_SELECT_PROJECTION_COLS - 1);
+        for rel in relations.iter().filter(|rel| rel.unscoped_wildcard_seen) {
+            let index = rel.schema_idx;
+            let name = schemas[index].table_name.as_str();
+            if name.is_empty() || !name.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+                || crate::TableName::from_value_and_quote_style(name, None, dialect) != crate::TableName::for_dialect(name, dialect)
+            {
+                continue;
+            }
+            seen_names.push(name);
+            let ident = format!("SHADOW_CTE_{index}");
+            let _ = writeln!(out, "{ident}: CTE_NAME & /(?{case}:{name})/");
+            let first = format!("{ident} CTE_AS_OPEN anal_first_stmt \")\"");
+            let later = format!("{ident} CTE_AS_OPEN anal_def_stmt \")\"");
+            let _ = writeln!(out, "anal_declares_{index}: {first} ( \",\" anal_cte ){{0,2}} | anal_first_cte \",\" ( {later} ( \",\" anal_cte )? | anal_cte \",\" {later} )");
+            with_bodies.push(format!("anal_declares_{index} anal_shadow_projection ({ident} | {}) anal_alias? anal_body_end", rel.tbl_term_name));
+        }
+        out.push_str("ANAL_UNSEEN_NAME: CTE_NAME");
         if !seen_names.is_empty() {
-            let _ = write!(out, " & ~/(?i-u:{})/", seen_names.join("|"));
+            let _ = write!(out, " & ~/(?{case}:{})/", seen_names.join("|"));
         }
         out.push('\n');
     }
+    let _ = writeln!(out, "anal_with_body: {}", with_bodies.join(" | "));
     for (scope, relation) in [
         ("base", "anal_base_rel"),
         ("body", "anal_body_rel"),
@@ -115,7 +134,13 @@ pub(super) fn emit_analytical_select(
             out,
             "{prefix}grouped: K_FROM {relation} (JOIN_OP {prefix}joins)? ({filter})? {group} {prefix}end"
         );
-        let (scalar, aggregate, mixed) = if matches!(scope, "first" | "def") {
+        let (scalar, aggregate, mixed) = if scope == "first" {
+            (
+                "anal_first_scalar",
+                "anal_first_aggregate",
+                "( anal_first_scalar | anal_first_aggregate )",
+            )
+        } else if scope == "def" {
             (
                 "anal_def_scalar",
                 "anal_def_aggregate",

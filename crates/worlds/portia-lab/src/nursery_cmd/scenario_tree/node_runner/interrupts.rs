@@ -215,21 +215,22 @@ fn proposed_write_targets_expected_table_and_rows(
                     wanted.table_name
                 )
             })?;
-        let pk_idxs: Vec<usize> = schema
+        let pk_idxs: Option<Vec<usize>> = schema
             .columns
             .iter()
             .filter(|c| c.is_primary_key())
-            .filter_map(|pk| {
+            .map(|pk| {
                 table_rel
                     .columns
                     .iter()
                     .position(|c| c.eq_ignore_ascii_case(&pk.name))
             })
             .collect();
-        let effective_pk_idxs = if pk_idxs.is_empty() {
-            vec![0]
-        } else {
-            pk_idxs
+        let Some(pk_idxs) = pk_idxs.filter(|keys| !keys.is_empty()) else {
+            if wanted != got {
+                return Ok(false);
+            }
+            continue;
         };
 
         let project_pks =
@@ -237,7 +238,7 @@ fn proposed_write_targets_expected_table_and_rows(
                 let mut keys: Vec<Vec<portia_sql::SqlScalar>> = rows
                     .iter()
                     .map(|r| {
-                        effective_pk_idxs
+                        pk_idxs
                             .iter()
                             .filter_map(|&i| r.get(i).cloned())
                             .collect()
@@ -260,17 +261,17 @@ fn proposed_write_targets_expected_table_and_rows(
 /// (`portia_sql::clone_backend_to_temp`), propagating internal DB/IO failures as `Err` (`0` live
 /// connection `SAVEPOINT` mutations). Candidate execution errors pass through to the live
 /// transaction without consuming the policy. Wrong target rows are vetoed before revision;
-/// replaying the initial effect after revision reissues the original operator note. Until the
+/// replaying the initial effect after a delivered revision is vetoed. Until the
 /// first durable commit, the active reference determines target rows, including trigger effects.
 pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
     conn: &portia_sql::SqlxMultiDbBackend,
     node: &ScenarioBranchNode,
-    operator: &mut WriteApprovalPolicy,
+    operator: &WriteApprovalPolicy,
     has_committed_write: bool,
     proposed_sql: &str,
 ) -> Result<portia_core::SessionInterruptReply> {
     if has_committed_write {
-        return Ok(operator.confirm());
+        return Ok(operator.into());
     }
     let NodeOracleSpec::CommitWrite {
         initial_write_sql,
@@ -278,13 +279,13 @@ pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
         ..
     } = &node.oracle
     else {
-        return Ok(operator.confirm());
+        return Ok(operator.into());
     };
     let after_revision = matches!(operator, WriteApprovalPolicy::Approve)
         && matches!(node.operator_policy, WriteApprovalPolicy::Revise { .. })
         && committed_sql != initial_write_sql;
     if !after_revision && !matches!(operator, WriteApprovalPolicy::Revise { .. }) {
-        return Ok(operator.confirm());
+        return Ok(operator.into());
     }
 
     let before = TypedDbSnapshot::capture(conn)
@@ -312,7 +313,7 @@ pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
 
     let expected_after = if after_revision {
         if proposed_after == initial_after {
-            return Ok((&node.operator_policy).into());
+            return Ok(portia_core::SessionInterruptReply::VetoWrite);
         }
         reference_after(committed_sql, "committed_sql")?
     } else {
@@ -325,7 +326,7 @@ pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
         &expected_after,
         &proposed_after,
     )? {
-        Ok(operator.confirm())
+        Ok(operator.into())
     } else {
         Ok(portia_core::SessionInterruptReply::VetoWrite)
     }
@@ -484,36 +485,38 @@ mod tests {
         db.execute_raw_setup(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL);
             INSERT INTO t VALUES (1, 0), (2, 0);
-            CREATE TABLE audit (id INTEGER PRIMARY KEY);
+            CREATE TABLE audit (bucket INTEGER, item_id INTEGER);
             CREATE TRIGGER threshold AFTER UPDATE ON t WHEN NEW.amount > 75
-            BEGIN INSERT INTO audit VALUES (NEW.id); END;",
+            BEGIN INSERT INTO audit VALUES (0, CASE WHEN NEW.amount = 83 THEN NEW.id ELSE NEW.id + 1 END); END;",
         )
         .unwrap();
         let before = TypedDbSnapshot::capture(&db).unwrap();
         let request_revision = portia_core::SessionInterruptReply::from(&node.operator_policy);
         let mut operator = node.operator_policy.clone();
-        let check = |operator: &mut WriteApprovalPolicy, sql| {
+        let check = |operator: &WriteApprovalPolicy, sql| {
             confirm_write_with_savepoint_guard(&db, &node, operator, false, sql).unwrap()
         };
         assert_eq!(
-            check(&mut operator, "UPDATE t SET amount = NULL WHERE id = 1;"),
+            check(&operator, "UPDATE t SET amount = NULL WHERE id = 1;"),
             ApproveWrite
         );
         assert_eq!(operator, node.operator_policy);
-        assert_eq!(check(&mut operator, "UPDATE t SET amount = 69;"), VetoWrite);
+        assert_eq!(check(&operator, "UPDATE t SET amount = 69;"), VetoWrite);
         assert_eq!(operator, node.operator_policy);
-        assert_eq!(check(&mut operator, initial), request_revision);
+        assert_eq!(check(&operator, initial), request_revision);
+        assert_eq!(operator.confirm(), request_revision);
         assert_eq!(operator, WriteApprovalPolicy::Approve);
         assert_eq!(
-            check(&mut operator, "UPDATE t SET amount = 70 - 1 WHERE id = 1;"),
-            request_revision
+            check(&operator, "UPDATE t SET amount = 70 - 1 WHERE id = 1;"),
+            VetoWrite
         );
-        assert_eq!(check(&mut operator, initial), request_revision);
-        assert_eq!(check(&mut operator, "UPDATE t SET amount = 72 WHERE id = 1;"), VetoWrite);
-        assert_eq!(check(&mut operator, revised), ApproveWrite);
+        assert_eq!(check(&operator, initial), VetoWrite);
+        assert_eq!(check(&operator, "UPDATE t SET amount = 72 WHERE id = 1;"), VetoWrite);
+        assert_eq!(check(&operator, "UPDATE t SET amount = 84 WHERE id = 1;"), VetoWrite);
+        assert_eq!(check(&operator, revised), ApproveWrite);
         assert_eq!(TypedDbSnapshot::capture(&db).unwrap(), before);
         execute_sqlite_statement(&db, revised).unwrap();
-        assert_eq!(confirm_write_with_savepoint_guard(&db, &node, &mut operator, true,
+        assert_eq!(confirm_write_with_savepoint_guard(&db, &node, &operator, true,
             "UPDATE t SET amount = 4 WHERE id = 2;").unwrap(), ApproveWrite);
     }
 }

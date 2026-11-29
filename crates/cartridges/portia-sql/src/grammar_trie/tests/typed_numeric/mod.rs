@@ -152,6 +152,13 @@ fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
         ("WITH cte AS (SELECT p.id FROM parent p) SELECT * FROM cte;", true),
         ("WITH cte AS (SELECT id FROM parent) SELECT p.* FROM junction p;", true),
         ("WITH cte AS (SELECT id FROM junction) SELECT p.* FROM parent p;", false),
+        ("WITH parent AS (SELECT id FROM junction) SELECT * FROM parent;", true),
+        ("WITH PARENT AS (SELECT id FROM junction) SELECT * FROM parent;", true),
+        ("WITH PaReNt AS (SELECT id FROM junction) SELECT * FROM parent;", false),
+        ("WITH parent AS (SELECT j.id FROM junction j) SELECT parent.* FROM parent;", true),
+        ("WITH q AS (SELECT id FROM junction), parent AS (SELECT id FROM q) SELECT * FROM parent;", true),
+        ("WITH q AS (SELECT id FROM junction), r AS (SELECT id FROM q), parent AS (SELECT id FROM r) SELECT parent.* FROM parent;", true),
+        ("WITH other AS (SELECT id FROM junction) SELECT * FROM parent;", false),
         ("WITH cte AS (SELECT id FROM junction) SELECT * FROM PaReNt;", false),
         ("WITH cte AS (SELECT p.* FROM parent p) SELECT id FROM cte;", false),
         ("SELECT p.id FROM parent p JOIN junction j USING (id);", true),
@@ -167,6 +174,9 @@ fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
         ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT junction.* FROM junction);", false),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT id, pid FROM junction);", false),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.id, j.pid FROM junction j);", false),
+        ("SELECT p.id FROM parent p WHERE (p.id) IN (SELECT (j.id), j.pid FROM junction j);", false),
+        ("SELECT p.id FROM parent p WHERE p.id + 0 IN (SELECT (j.*) FROM junction j);", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT (j.pid) FROM junction j WHERE j.id IN (SELECT k.id FROM junction k));", false),
         ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT * FROM junction j);", false),
     ] {
         let verdict = verifier.verify_string_greedy(sql).unwrap();
@@ -312,13 +322,19 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
             let verifier = GrammarVerifier::new(
                 tokenizer.clone(), GrammarUnderTest::Lark(extract_lark(grammar)),
             ).unwrap();
-            let sql = "SELECT p.val_0_0 FROM tab_0 p WHERE NOT EXISTS (SELECT 1 FROM tab_1 j JOIN tab_1 k USING (val_1_0) WHERE j.val_1_0 = p.val_0_0);";
-            let verdict = verifier.verify_str_with_item_ceiling(sql, ITEM_CEILING)
-                .unwrap_or_else(|err| panic!("{tables}x{columns} post-wildcard: {err}"));
-            let lark_bpe_proptest::TraceVerdict::Accepted { max_step_items, .. } = verdict else {
-                panic!("{tables}x{columns}: {verdict:?}");
-            };
-            eprintln!("{tables}x{columns} post-wildcard NOT EXISTS / USING: peak {max_step_items} items");
+            for (case, sql) in [
+                ("NOT EXISTS / USING", "SELECT p.val_0_0 FROM tab_0 p WHERE NOT EXISTS (SELECT 1 FROM tab_1 j JOIN tab_1 k USING (val_1_0) WHERE j.val_1_0 = p.val_0_0);"),
+                ("scalar IN", "SELECT p.val_0_0 FROM tab_0 p WHERE (p.val_0_0 + 0) IN (SELECT (j.val_1_0) FROM tab_1 j WHERE j.val_1_0 = p.val_0_0);"),
+                ("shadowing CTE", "WITH tab_0 AS (SELECT val_1_0 FROM tab_1) SELECT tab_0.* FROM tab_0;"),
+                ("declared CTE column", "WITH q AS (SELECT val_1_0 AS fresh FROM tab_1) SELECT q.fresh FROM q;"),
+            ] {
+                let verdict = verifier.verify_str_with_item_ceiling(sql, ITEM_CEILING)
+                    .unwrap_or_else(|err| panic!("{tables}x{columns} post-wildcard {case}: {err}"));
+                let lark_bpe_proptest::TraceVerdict::Accepted { max_step_items, .. } = verdict else {
+                    panic!("{tables}x{columns} {case}: {verdict:?}");
+                };
+                eprintln!("{tables}x{columns} post-wildcard {case}: peak {max_step_items} items");
+            }
         }
     }
 }

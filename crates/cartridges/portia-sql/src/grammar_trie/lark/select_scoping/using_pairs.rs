@@ -209,7 +209,7 @@ fn emit_lazy_using_scope(
         dialect,
     );
     let up_sc = format!("{up}sc_");
-    emit_full_scoped_select_exprs(out, up, &up_sc, &u_typing, wildcard_qual, None);
+    emit_full_scoped_select_exprs(out, up, &up_sc, &u_typing, wildcard_qual, false);
     if emit_only_heads {
         let u_any = using_cols
             .iter()

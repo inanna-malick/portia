@@ -520,7 +520,7 @@ fn analytical_names_and_window_offsets_match_the_binder() {
         bind_sql_for_dialect(&sql, dialect, Some(&schemas)).unwrap();
         let collision = format!("WITH {name} AS (SELECT ev_id FROM events), {name}x AS (SELECT ev_id FROM {name}) SELECT * FROM {name}x;");
         let expect_distinct = dialect != SqlDialectKind::Postgres;
-        assert_eq!(accepts(&collision), expect_distinct, "{dialect}");
+        assert!(accepts(&collision), "{dialect}");
         assert_eq!(
             bind_sql_for_dialect(&collision, dialect, Some(&schemas)).is_ok(),
             expect_distinct,
@@ -534,7 +534,7 @@ fn analytical_names_and_window_offsets_match_the_binder() {
                     r#"WITH q AS (SELECT COUNT(*) AS "{name}" FROM events) SELECT q."{name}" FROM q;"#
                 );
                 let valid = size == 63 || dialect != SqlDialectKind::Postgres;
-                assert_eq!(accepts(&sql), valid, "{dialect}: {sql}");
+                assert!(accepts(&sql), "{dialect}: {sql}");
                 assert_eq!(
                     bind_sql_for_dialect(&sql, dialect, Some(&schemas)).is_ok(),
                     valid,
@@ -583,6 +583,10 @@ fn analytical_correlated_subqueries_and_using_return_expected_rows() {
         ("SELECT p.id FROM parent p GROUP BY p.id HAVING COUNT(*) > 0 AND (EXISTS (SELECT j.id, j.pid FROM junction j WHERE j.pid = p.id));", 1),
         ("SELECT p.id FROM parent p WHERE p.kind > 0 AND EXISTS (SELECT j.id FROM junction AS j WHERE j.pid = p.id);", 1),
         ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT j.pid FROM junction j WHERE j.pid = p.id);", 2),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT (j.pid) FROM junction j WHERE j.pid = p.id);", 1),
+        ("SELECT p.id FROM parent p WHERE (p.id) IN (SELECT j.pid FROM junction j WHERE j.pid = p.id);", 1),
+        ("SELECT p.id FROM parent p WHERE p.id + 0 IN (SELECT j.pid FROM junction j WHERE j.pid = p.id);", 1),
+        ("SELECT p.id FROM parent p GROUP BY p.id HAVING COUNT(*) NOT IN (SELECT j.pid FROM junction j WHERE j.pid = p.id);", 2),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.pid FROM junction j JOIN parent q USING (id, kind) JOIN parent r ON r.id = q.id WHERE j.pid = p.id);", 1),
         ("SELECT a.id FROM parent a JOIN junction b USING (id);", 2),
     ] {

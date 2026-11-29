@@ -461,7 +461,7 @@ pub(super) fn emit_select_scoping_rules(
     }
 
     let extra = if analytical && epoch_scope.required_unread_tables.is_none() {
-        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, has_catalog_columns);
+        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, has_catalog_columns);
         " | analytical_select"
     } else {
         ""
