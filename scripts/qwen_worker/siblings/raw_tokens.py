@@ -283,7 +283,7 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
             reset_kv = bool(req.get("reset_kv", True))
             engine.select_kv_slot(slot_id)
             slot = engine._current_slot()
-            if not reset_kv and getattr(slot, "mux_spec_sha256", None) is not None:
+            if not reset_kv and getattr(slot, "mux_spec_sha256", None) is not None and not getattr(slot, "poisoned", False):
                 prompt_ids = list(slot.session_token_ids) + prompt_ids
                 reset_kv = True
             engine.prefill(bank, "HarnessPen", "", reset_kv=reset_kv, token_batches=[prompt_ids])
