@@ -251,7 +251,8 @@ where
         setup.resolved_layer,
         setup.expected_hidden_dim,
         config.max_plan_tokens,
-    );
+    )
+    .with_wire_style(setup.wire_style);
     merge_shards_in_canonical_order(&mut combined, ordered_shards);
     super::finalize_oracle_capture_harvest(
         combined,

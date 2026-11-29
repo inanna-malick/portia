@@ -42,12 +42,23 @@ pub fn emit_sql_circuit_plan_from_capture_json(
         .and_then(|obs| obs.first().map(|o| o.layer.get()))
         .or_else(|| spec.activations.keys().next_back().map(|l| l.get()))
         .unwrap_or(22);
-    let plan = super::elaborate_sql_scale_circuit_plan(
+    let mut wire_style = super::resolve_recipe_wire_style(spec.model_family.as_deref());
+    if !wire_style.is_post_think()
+        && !spec.capture_row_banks.is_empty()
+        && !spec
+            .capture_row_banks
+            .iter()
+            .any(|b| matches!(b.0, portia_core::CartridgeBank::ModePlan(_)))
+    {
+        wire_style = portia_core::QwenTurnWireStyle::PostThinkDirect;
+    }
+    let plan = super::elaborate_sql_scale_circuit_plan_with_wire_style(
         spec.model_family.as_deref(),
         d_model,
         None,
         target_layer,
         None,
+        wire_style,
     )?;
     if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)

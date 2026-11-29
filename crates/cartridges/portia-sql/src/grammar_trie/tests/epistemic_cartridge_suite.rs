@@ -13,6 +13,13 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     let setup: String = (0..45).map(|index| format!("CREATE TABLE log_{index:02}(id INTEGER);")).collect();
     let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
     driver.set_write_policy(portia_core::SessionWritePolicy::ReadOnly).unwrap();
+    assert_eq!(
+        driver.payload_grammar_spec(Mode::Probe).unwrap(),
+        GrammarCartridgeSpec::LarkGrammar(
+            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\"".to_string()
+        ),
+        "Turn-0 undiscovered catalog must require full SHOW TABLES; before narrowing with LIKE"
+    );
     let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
     assert_eq!(show.rows.len(), 40);
     let wire = format_observation_wire_chunk(&show).unwrap();

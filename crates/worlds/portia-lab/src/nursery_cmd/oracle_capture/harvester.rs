@@ -8,7 +8,9 @@ use super::is_compiled_structural_payload_boundary;
 use anyhow::{bail, Context, Result};
 use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::domain::ResultRowPresence;
-use portia_core::{CartridgeBank, LayerIndex, Mode, SessionInterruptReply, WireBankKey};
+use portia_core::{
+    CartridgeBank, LayerIndex, Mode, QwenTurnWireStyle, SessionInterruptReply, WireBankKey,
+};
 use portia_runtime::{
     drive_calibration_turn_with_prefix_cache, plan_ended_complete_sentence,
     CalibrationHistoryEntry, CalibrationPlanMode, CalibrationPrefixSlotCache, CaptureBoundary,
@@ -151,7 +153,9 @@ fn extract_layer_pair(
     Ok((state.pre_mlp.clone(), residual))
 }
 
-fn parse_chatml_history_entries(prefix_wire: &str) -> Result<Vec<CalibrationHistoryEntry>> {
+pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
+    prefix_wire: &str,
+) -> Result<Vec<CalibrationHistoryEntry>> {
     validate_alternating_chatml_roles(prefix_wire)?;
     let Some(without_final_end) = prefix_wire.strip_suffix("<|im_end|>\n") else {
         bail!("calibration prefix_wire must end with `<|im_end|>\\n`");
@@ -169,25 +173,32 @@ fn parse_chatml_history_entries(prefix_wire: &str) -> Result<Vec<CalibrationHist
             } else {
                 entries.push(CalibrationHistoryEntry::UserPrompt(user_body.to_string()));
             }
-        } else if let Some(asst_body) = raw_block.strip_prefix("<|im_start|>assistant\n<think>\n[MODE: ") {
-            let (mode_str, after_mode) = asst_body
-                .split_once("]\nPlan:")
-                .ok_or_else(|| anyhow::anyhow!("malformed assistant header in calibration history"))?;
-            let mode = [
-                Mode::Probe,
-                Mode::Read,
-                Mode::Ask,
-                Mode::Write,
-                Mode::Result,
-                Mode::Abstain,
-            ]
-            .into_iter()
-            .find(|m| m.as_str() == mode_str)
-            .ok_or_else(|| anyhow::anyhow!("unknown Mode {mode_str:?} in calibration history"))?;
-            let (plan_raw, after_think) = after_mode
-                .split_once("\n</think>\n")
-                .ok_or_else(|| anyhow::anyhow!("missing `</think>` in calibration history"))?;
-            let plan = plan_raw.strip_prefix(' ').unwrap_or(plan_raw).to_string();
+        } else if let Some(think_and_rest) =
+            raw_block.strip_prefix("<|im_start|>assistant\n<think>\n")
+        {
+            let (mode_str, plan, after_think) = if let Some((thinking, mode_and_payload)) =
+                think_and_rest.split_once("</think>\n[MODE: ")
+            {
+                let (mode_str, after_mode) = mode_and_payload.split_once("]\n").ok_or_else(|| {
+                    anyhow::anyhow!("malformed PostThinkDirect mode header in calibration history")
+                })?;
+                (mode_str, thinking.to_string(), after_mode)
+            } else if let Some(asst_body) = think_and_rest.strip_prefix("[MODE: ") {
+                let (mode_str, after_mode) = asst_body
+                    .split_once("]\nPlan:")
+                    .ok_or_else(|| anyhow::anyhow!("malformed assistant header in calibration history"))?;
+                let (plan_raw, after_think) = after_mode
+                    .split_once("\n</think>\n")
+                    .ok_or_else(|| anyhow::anyhow!("missing `</think>` in calibration history"))?;
+                let plan = plan_raw.strip_prefix(' ').unwrap_or(plan_raw).to_string();
+                (mode_str, plan, after_think)
+            } else {
+                bail!("malformed assistant `<think>` block in calibration history: {raw_block:?}");
+            };
+            let mode = Mode::ALL
+                .into_iter()
+                .find(|m| m.as_str() == mode_str)
+                .ok_or_else(|| anyhow::anyhow!("unknown Mode {mode_str:?} in calibration history"))?;
             let route = mode.route_tag();
             let open_prefix = format!("{}\n", route.open_tag());
             let close_suffix = format!("\n{}", route.close_tag());
@@ -210,6 +221,7 @@ fn parse_chatml_history_entries(prefix_wire: &str) -> Result<Vec<CalibrationHist
 
 pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) worker: Option<&'a mut StdioQwenWorkerClient>,
+    pub(in crate::nursery_cmd) wire_style: QwenTurnWireStyle,
     pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
     pub(super) canonical_room_wires: BTreeMap<usize, String>,
     pub(in crate::nursery_cmd) aux_layer: Option<usize>,
@@ -248,8 +260,10 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         expected_hidden_dim: usize,
         max_plan_tokens: usize,
     ) -> Self {
+        let wire_style = worker.provenance.qwen_turn_wire_style();
         Self::build_internal(
             Some(worker),
+            wire_style,
             aux_layer,
             target_layer,
             expected_hidden_dim,
@@ -265,6 +279,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
     ) -> Self {
         Self::build_internal(
             None,
+            QwenTurnWireStyle::PreThinkWithPlan,
             aux_layer,
             target_layer,
             expected_hidden_dim,
@@ -272,8 +287,18 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         )
     }
 
+    #[must_use]
+    pub(in crate::nursery_cmd) const fn with_wire_style(
+        mut self,
+        wire_style: QwenTurnWireStyle,
+    ) -> Self {
+        self.wire_style = wire_style;
+        self
+    }
+
     fn build_internal(
         worker: Option<&'a mut StdioQwenWorkerClient>,
+        wire_style: QwenTurnWireStyle,
         aux_layer: Option<usize>,
         target_layer: usize,
         expected_hidden_dim: usize,
@@ -283,6 +308,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let groups = EpistemicRuleTag::ALL.into_iter().map(|r| (r, Vec::new())).collect();
         Self {
             worker,
+            wire_style,
             prefix_cache: CalibrationPrefixSlotCache::new(),
             canonical_room_wires: BTreeMap::new(),
             aux_layer: aux_clean,

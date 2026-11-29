@@ -72,9 +72,14 @@ where
     E: EpistemicDomainEnv + ?Sized,
     U: SynthUserEnv<C> + ?Sized,
 {
+    let max_tokens_per_turn = if worker.provenance.qwen_turn_wire_style().is_post_think() {
+        8192
+    } else {
+        portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN
+    };
     let config = EpisodeConfig {
         max_turns: params.max_turns,
-        max_tokens_per_turn: portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN,
+        max_tokens_per_turn,
         reset_policy: if params.reset_model_session {
             SessionResetPolicy::ResetModelAndEnvSession
         } else {

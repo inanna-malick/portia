@@ -439,8 +439,14 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
     let mut ff_driver = tree.world.open_session_driver(false, false, &[]).unwrap();
     let mut ff_wire = String::new();
     for (wave_idx, anc) in ancestors.iter().enumerate() {
-        super::procedural::fast_forward_node_on_driver(&mut ff_driver, &mut ff_wire, anc, wave_idx)
-            .expect("fast_forward_node_on_driver");
+        super::procedural::fast_forward_node_on_driver(
+            &mut ff_driver,
+            &mut ff_wire,
+            anc,
+            wave_idx,
+            portia_core::QwenTurnWireStyle::PreThinkWithPlan,
+        )
+        .expect("fast_forward_node_on_driver");
     }
     assert_eq!(
         ff_wire, checkpoint_wire,
@@ -567,4 +573,114 @@ for line in sys.stdin:
     assert_ne!(empty_idx, nonempty_idx);
     assert_eq!(h.row_token_ids[empty_idx], 8631);
     assert_eq!(h.row_token_ids[nonempty_idx], 64331);
+}
+
+#[test]
+fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations() {
+    use super::harvester::{parse_chatml_history_entries, OnPolicyOracleHarvester};
+    use super::obligations::assemble_oracle_obligations;
+    use super::CalibrationTrajectoryVariant::CanonicalPrimary;
+    use portia_core::bpe::TOKEN_NEWLINE;
+    use portia_core::relay::{format_assistant_turn_payload_framing_with_style, TURN_CLOSE_SUFFIX};
+    use portia_core::{CartridgeBank, QwenTurnWireStyle, WireBankKey};
+    use portia_runtime::{format_user_prompt_envelope, CalibrationHistoryEntry};
+    use portia_sql::recipes::ModelScaleTier;
+
+    let mut wire = format_user_prompt_envelope("Check active orders.");
+    let multiline_think = "First inspect available tables.\nThen query active orders.\n";
+    let (framing, close_tag) = format_assistant_turn_payload_framing_with_style(
+        &wire,
+        Mode::Probe,
+        multiline_think,
+        QwenTurnWireStyle::PostThinkDirect,
+    );
+    wire = format!("{framing}SHOW TABLES;{close_tag}{TURN_CLOSE_SUFFIX}");
+    wire.push_str("<|im_start|>user\n<tool_response>\n-- orders (3 rows, cols: id, status)\n</tool_response><|im_end|>\n");
+    // Also include a PostThinkDirect block whose <thinking> lacks a trailing newline and a PreThinkWithPlan block:
+    wire.push_str("<|im_start|>assistant\n<think>\nInline thought without trailing newline.</think>\n[MODE: READ]\n<sql>\nSELECT id FROM orders;\n</sql><|im_end|>\n");
+    wire.push_str("<|im_start|>user\n<tool_response>\nid\n--\n1\n(1 row)\n</tool_response><|im_end|>\n");
+    let (pre_framing, pre_close) = format_assistant_turn_payload_framing_with_style(
+        "",
+        Mode::Result,
+        "Summarize the single matching row.",
+        QwenTurnWireStyle::PreThinkWithPlan,
+    );
+    wire.push_str(&format!(
+        "{pre_framing}RETURN rows\nSummary: One order found.{pre_close}{TURN_CLOSE_SUFFIX}"
+    ));
+    wire.push_str(&format_user_prompt_envelope("Now count total orders."));
+
+    let parsed = parse_chatml_history_entries(&wire).expect("parse mixed PreThink + PostThink ChatML");
+    assert_eq!(parsed.len(), 7);
+    assert_eq!(
+        parsed[1],
+        CalibrationHistoryEntry::AssistantTurn {
+            mode: Mode::Probe,
+            plan: multiline_think.to_string(),
+            payload: "SHOW TABLES;".to_string(),
+        }
+    );
+    assert_eq!(
+        parsed[3],
+        CalibrationHistoryEntry::AssistantTurn {
+            mode: Mode::Read,
+            plan: "Inline thought without trailing newline.".to_string(),
+            payload: "SELECT id FROM orders;".to_string(),
+        }
+    );
+    assert_eq!(
+        parsed[5],
+        CalibrationHistoryEntry::AssistantTurn {
+            mode: Mode::Result,
+            plan: "Summarize the single matching row.".to_string(),
+            payload: "RETURN rows\nSummary: One order found.".to_string(),
+        }
+    );
+
+    // Verify `assemble_oracle_obligations` succeeds cleanly when `plan_positive_rows` is empty (`PostThinkDirect`):
+    let d = 8usize;
+    let mut h = OnPolicyOracleHarvester::new_merge_sink(None, 30, d, 16)
+        .with_wire_style(QwenTurnWireStyle::PostThinkDirect);
+    let mut push = |vec: Vec<f64>, bank| -> usize {
+        let idx = h.pre_rows.len();
+        h.pre_rows.push(vec.clone());
+        h.res_rows.push(vec);
+        h.row_trajectory_ids.push(0);
+        h.row_trajectory_variants.push(CanonicalPrimary);
+        h.row_banks.push(WireBankKey(bank));
+        h.row_token_ids.push(0);
+        idx
+    };
+    for (i, rule) in EpistemicRuleTag::ALL.into_iter().enumerate() {
+        let mut v = vec![0.0; d];
+        v[i % d] = (i + 1) as f64;
+        v[7] = (100 + i) as f64;
+        let idx = push(v, CartridgeBank::OrientTrunk);
+        h.groups.get_mut(&rule).unwrap().push(idx);
+    }
+    let p_pos = push(vec![1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], CartridgeBank::ModePayload(Mode::Read));
+    let p_neg = push(vec![-1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], CartridgeBank::ModePayload(Mode::Read));
+    h.payload_scope_rows.entry(Mode::Read).or_default().extend([p_pos, p_neg]);
+    h.payload_groups.insert(
+        (Mode::Read, CaptureBoundary::CloseTag { subtoken_index: 0 }, TOKEN_NEWLINE),
+        vec![(p_pos, 501)],
+    );
+
+    let assembled = assemble_oracle_obligations(
+        &h,
+        portia_nursery::InteractionChannel::HumanColleague,
+        30,
+        32,
+        128,
+        ModelScaleTier::Sub1B,
+        std::path::Path::new("unused_when_plan_rows_empty.json"),
+    )
+    .expect("assemble PostThinkDirect obligations without ModePlan rows");
+    assert!(
+        assembled
+            .obligations
+            .iter()
+            .all(|o| !o.obligation_id.starts_with("plan_")),
+        "PostThinkDirect obligations must omit ModePlan entries when plan_positive_rows is empty"
+    );
 }

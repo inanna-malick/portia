@@ -64,7 +64,9 @@ pub fn compile_epistemic_span_grammar_with_tier(
                 "PROBE_TABLE_IDENT",
                 cart.dialect,
             );
-            let paged = cart.has_unsurfaced_tables || cart.surfaced_table_names.len() > crate::session::MAX_SHOW_TABLES_PAGE_ROWS;
+            let paged = cart.catalog.is_discovered()
+                && (cart.has_unsurfaced_tables
+                    || cart.surfaced_table_names.len() > crate::session::MAX_SHOW_TABLES_PAGE_ROWS);
             let catalog_rule = if paged { "catalog_page" } else { "(\"SHOW TABLES\" | \"show tables\")" };
             let (start_rhs, term_suffix) =
                 match (cart.catalog.is_discovered(), compiled_probe_tables) {
