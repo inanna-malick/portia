@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn qwen_literal_constraints_must_not_contain_empty_alternatives() {
+    for (items, valid) in [(vec![""], false), (vec!["x", ""], false), (vec![" "], true)] {
+        let literals = portia_core::NonEmptyLiterals::try_new(items.into_iter().map(str::to_owned).collect()).unwrap();
+        let grammars = BTreeMap::from([(Mode::Read, GrammarCartridgeSpec::LiteralSet(literals))]);
+        let modes = LegalModeSet(vec![Mode::Read]);
+        let wire = serde_json::json!({"legal_modes": modes, "payload_grammars": grammars});
+        assert_eq!(QwenTurnGrammarSpec::try_new(modes, grammars).is_ok(), valid);
+        assert_eq!(serde_json::from_value::<QwenTurnGrammarSpec>(wire).is_ok(), valid);
+    }
+}
+
+#[test]
 fn repeated_payload_grammar_keys_cannot_replace_a_constraint() {
     for second_key in ["Read", "READ"] {
         let wire = format!(r#"{{"legal_modes":["Read"],"payload_grammars":{{"Read":{{"kind":"literal_set","spec":["x"]}},"{second_key}":{{"kind":"unconstrained"}}}}}}"#);

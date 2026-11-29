@@ -161,12 +161,19 @@ pub fn emit_replay_spans_for_episode_with_policy<Obs: EpisodeObservation>(
                 ev.mode, ev.observation.mode()
             )));
         }
+        if ev.route != ev.mode.route_tag() {
+            return Err(RuntimeError::invalid_transition(format!("route mismatch at UI turn {turn_idx}")));
+        }
+        let obs_chunk = ev.observation.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
         let is_last = idx + 1 == events.len();
         let chat_continuation = ev.observation.is_chat_continuation();
         if ev.mode == Mode::Ask && chat_continuation && !is_last {
             return Err(RuntimeError::invalid_transition(format!(
                 "trailing event after yielded Ask at UI turn {turn_idx}"
             )));
+        }
+        if matches!(ev.mode, Mode::Result | Mode::Abstain) && !is_last {
+            return Err(RuntimeError::invalid_transition(format!("trailing event after {:?} at UI turn {turn_idx}", ev.mode)));
         }
         out.extend(emit_replay_spans_for_turn(
             turn_idx,
@@ -181,10 +188,6 @@ pub fn emit_replay_spans_for_episode_with_policy<Obs: EpisodeObservation>(
                 || (ev.mode == Mode::Ask
                     && final_ask == FinalAskReplayPolicy::OmitCompletedRoomReply));
         if !yielded_without_obs {
-            let obs_chunk = ev
-                .observation
-                .format_wire_chunk()
-                .map_err(RuntimeError::DomainEnv)?;
             let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
             let res = bank_policy.resolve(raw_req);
             let req = if res == raw_req {

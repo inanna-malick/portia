@@ -67,6 +67,66 @@ impl portia_core::CoalgebraDomainEnv<portia_core::relay::protocol::QwenChatMlPro
 }
 
 #[test]
+fn nonapproved_write_witness_cannot_publish_a_commit() {
+    use portia_core::relay::{CompletedRelayTurn, TypedTurnAction};
+    use portia_runtime::episode::coalgebra::{EpisodeLedger, EpisodeSuspendedAskCont};
+    use portia_runtime::{replay_episode_from_tape, EpisodeReplayTape, EpisodeStep, EpistemicDomainEnv, ExecActionReply, RecordedEffectReply};
+
+    let sql = "UPDATE accounts SET v = 1;";
+    let widget = AskWidgetKind::WriteSqlConfirm { sql: sql.into() };
+    let turn: CompletedRelayTurn = CompletedRelayTurn {
+        mode: Mode::Write, route: Mode::Write.route_tag(), plan: "Update.".into(), payload: sql.into(),
+        action: TypedTurnAction::parse_for_mode(Mode::Write, sql).unwrap(), full_wire_text: String::new(), spans: vec![],
+    };
+    let env = MockDomainEnv::default();
+    for decision in [SessionInterruptReply::VetoWrite, SessionInterruptReply::ReviseWrite { operator_note: "Use 2".into() }] {
+        let mut after_commit = env.clone();
+        let committed = after_commit.execute_action(&turn.action, &mut |_| Ok(SessionInterruptReply::ApproveWrite));
+        let mut tape = EpisodeReplayTape(vec![RecordedEffectReply::SuspendedAsk {
+            ui_turn_index: 0, widget: widget.clone(), prompt: sql.into(), reply: decision.clone(),
+        }]);
+        let refused_commit = ExecActionReply { env_state: after_commit, observation: committed.clone() };
+        let err = tape.record_exec_action(0, &turn, Some(&decision), refused_commit).unwrap_err();
+        assert!(err.to_string().contains("without operator approval"));
+        assert_eq!(tape.0.len(), 1);
+
+        let mut after_refusal = env.clone();
+        let refused = after_refusal.execute_action(&turn.action, &mut |_| Ok(decision.clone()));
+        tape.record_exec_action(0, &turn, Some(&decision), ExecActionReply { env_state: after_refusal, observation: refused }).unwrap();
+        let RecordedEffectReply::ExecAction { observation, .. } = &mut tape.0[1] else { panic!("expected action") };
+        *observation = committed;
+        let initial = EpisodeStep::SuspendedAsk {
+            widget: widget.clone(), ask_payload: sql.into(), cont: EpisodeSuspendedAskCont {
+                turn_index: 0, ui_turn_index: 0, widget: widget.clone(), env_state: env.clone(),
+                ledger: EpisodeLedger::new(EpisodeConfig::default()), completed_turn: turn.clone(),
+            },
+        };
+        let err = replay_episode_from_tape(initial, &tape).unwrap_err();
+        assert!(err.to_string().contains("without operator approval at UI turn 0"), "{err}");
+    }
+}
+
+#[test]
+fn live_write_mode_mismatch_is_rejected_before_prefill_or_publication() {
+    for yolo in [true, false] {
+        let mut env = MockDomainEnv { catalog_probed: true, row_read: true, yolo, return_read_for_write: true, ..Default::default() };
+        let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+        worker.push_turn(Mode::Write, "Update.", "UPDATE accounts SET v = 1;", false);
+        let mut machine = EpisodeMachine::new("Update.", EpisodeConfig {
+            reset_policy: SessionResetPolicy::PreserveWarmSessionKv, ..Default::default()
+        });
+        let result = machine.poll_step(&mut env, &mut worker);
+        let err = if yolo { result.unwrap_err() } else {
+            assert!(matches!(result.unwrap(), EpisodeYield::AwaitingAsk { .. }));
+            machine.resume_ask_reply(&mut env, &mut worker, &SessionInterruptReply::ApproveWrite).unwrap_err()
+        };
+        assert!(err.to_string().contains("observation mode mismatch"), "{err}");
+        assert!(machine.events().is_empty());
+        assert!(!machine.spans().iter().any(|span| matches!(span.kind, EpisodeSpanKind::ToolObservation { .. })));
+    }
+}
+
+#[test]
 fn swapped_identical_demands_and_wrong_mode_observations_fail_before_resume() {
     use portia_runtime::{
         drive_episode_sync, replay_episode_from_tape, EpisodeReplayTape, EpisodeStep,

@@ -279,7 +279,7 @@ impl<
 
     fn resume(self, reply: ExecActionReply<Obs, EnvState>) -> Result<Self::Step, Self::Error> {
         let ui_turn_idx = self.ledger.ui_turn_index()?;
-        reply.validate_mode(&self.completed_turn, ui_turn_idx)?;
+        crate::episode::validate_action_observation(&self.completed_turn, &reply.observation, self.interrupt_reply.as_ref(), ui_turn_idx)?;
         let ExecActionReply {
             mut env_state,
             observation: obs,
@@ -479,20 +479,19 @@ impl<
         } else {
             PostExecYieldPolicy::ForceContinue
         };
+        let mut cont = EpisodeExecCont::with_yield_policy(
+            self.ledger, self.completed_turn.clone(), Some(self.widget), yield_policy,
+        );
+        cont.interrupt_reply = Some(reply.clone());
         Ok(EpisodeStep::ExecAction {
             req: ExecActionDemand {
                 turn_index: self.turn_index,
                 ui_turn_index: self.ui_turn_index,
-                completed_turn: self.completed_turn.clone(),
+                completed_turn: self.completed_turn,
                 interrupt_reply: Some(reply),
             },
             env_state: self.env_state,
-            cont: EpisodeExecCont::with_yield_policy(
-                self.ledger,
-                self.completed_turn,
-                Some(self.widget),
-                yield_policy,
-            ),
+            cont,
         })
     }
 }

@@ -74,6 +74,7 @@ fn finish_completed_turn<
 
     if matches!(disp, TurnStepDisposition::YieldToPrompt) && is_qwen_ask {
         if let Some(obs) = env_state.chitchat_observation(ui_turn_idx) {
+            crate::episode::validate_action_observation(&completed, &obs, None, ui_turn_idx)?;
             ledger.events.push(SessionEvent {
                 mode: completed.mode,
                 route: completed.route,

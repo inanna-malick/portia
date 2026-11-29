@@ -461,9 +461,6 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
     let serialized = serde_json::to_string(&event).unwrap();
     let mut invalid = event;
     invalid.observation.ask_reply = Some(AskUserReply::Clarification { clarification: "Savings".into() });
-    assert!(emit_replay_spans_for_episode(
-        0, "Help", KvPrefillDisposition::ResetSessionKv, &[invalid], &BankResolutionPolicy::UnpatchedBaseTrunk,
-    ).unwrap_err().to_string().contains("chat continuation"));
     let replayed: portia_runtime::SessionEvent<DriverObservation> =
         serde_json::from_str(&serialized).unwrap();
     let mut mismatched = replayed.clone();
@@ -479,6 +476,29 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
         };
         let mut clarified = replayed.clone();
         clarified.observation = clarified_ask();
+        assert!(encode(3, std::slice::from_ref(&invalid)).unwrap_err().to_string().contains("chat continuation"));
+        for mode in [Mode::Read, Mode::Ask] {
+            let mut wrong_route = clarified.clone();
+            wrong_route.mode = mode;
+            wrong_route.route = Mode::Result.route_tag();
+            if mode == Mode::Read {
+                wrong_route.payload = "SELECT 1;".into();
+                wrong_route.action = portia_core::relay::TypedTurnAction::parse_for_mode(mode, &wrong_route.payload).unwrap();
+                wrong_route.observation = mismatched.observation.clone();
+            }
+            assert!(encode(3, &[wrong_route]).unwrap_err().to_string().contains("route mismatch at UI turn 3"));
+        }
+        for (mode, payload) in [(Mode::Result, r#"{"rows":[],"summary":"done"}"#), (Mode::Abstain, "No evidence.")] {
+            let terminal = portia_runtime::SessionEvent {
+                mode, route: mode.route_tag(), plan: "Finish.".into(), payload: payload.into(),
+                action: portia_core::relay::TypedTurnAction::parse_for_mode(mode, payload).unwrap(),
+                observation: DriverObservation::ok_terminal("final", mode, 0, Default::default(), None, Default::default()),
+                ask_widget: None,
+            };
+            assert!(encode(3, std::slice::from_ref(&terminal)).is_ok());
+            assert!(encode(3, &[terminal, clarified.clone()]).unwrap_err().to_string()
+                .contains(&format!("trailing event after {mode:?} at UI turn 3")));
+        }
         let last = encode(usize::MAX, std::slice::from_ref(&clarified)).unwrap();
         assert_eq!(last.iter().any(|span| matches!(span.kind, portia_runtime::EpisodeSpanKind::ToolObservation { .. })),
             policy == FinalAskReplayPolicy::FollowObservation);
@@ -526,6 +546,19 @@ fn result_row_keys_agree_at_construction_and_both_wire_boundaries() {
     invalid.resolved_result = Some(Box::new(contradictory.clone()));
     assert!(to_value(&invalid).is_err());
     assert!(std::panic::catch_unwind(|| terminal.with_resolved_result(Some(contradictory))).is_err());
+}
+
+#[test]
+fn failed_writes_cannot_claim_affected_rows() {
+    let failed = DriverObservation::domain_err("rollback", Mode::Write, 7, Default::default(), "rolled back", None, Default::default());
+    let mut wire = serde_json::to_value(&failed).unwrap();
+    assert_eq!(serde_json::from_value::<DriverObservation>(wire.clone()).unwrap(), failed);
+    assert!(std::panic::catch_unwind(|| failed.clone().with_rows_affected(1)).is_err());
+    wire["rows_affected"] = 1.into();
+    assert!(serde_json::from_value::<DriverObservation>(wire).is_err());
+    let mut invalid = failed;
+    invalid.rows_affected = 1;
+    assert!(serde_json::to_value(invalid).is_err());
 }
 
 #[test]

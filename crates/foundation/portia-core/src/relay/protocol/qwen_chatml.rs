@@ -67,6 +67,8 @@ pub enum TurnGrammarError {
     DuplicateMode(Mode),
     #[error("turn preparation omitted the payload grammar for legal mode {0:?}")]
     MissingPayloadGrammar(Mode),
+    #[error("turn preparation supplied an empty literal alternative for {0:?}")]
+    EmptyLiteralAlternative(Mode),
     #[error("turn preparation supplied a payload grammar for sealed mode {0:?}")]
     SealedModeGrammar(Mode),
 }
@@ -84,8 +86,9 @@ impl QwenTurnGrammarSpec {
             if modes[..index].contains(&mode) {
                 return Err(TurnGrammarError::DuplicateMode(mode));
             }
-            if !payload_grammars.contains_key(&mode) {
-                return Err(TurnGrammarError::MissingPayloadGrammar(mode));
+            let grammar = payload_grammars.get(&mode).ok_or(TurnGrammarError::MissingPayloadGrammar(mode))?;
+            if matches!(grammar, GrammarCartridgeSpec::LiteralSet(items) if items.as_slice().iter().any(String::is_empty)) {
+                return Err(TurnGrammarError::EmptyLiteralAlternative(mode));
             }
         }
         if let Some(&sealed) = payload_grammars.keys().find(|mode| !modes.contains(mode)) {

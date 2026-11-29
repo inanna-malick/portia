@@ -56,6 +56,30 @@ fn validate_ask_yield(observed: bool, expected: bool, ui_turn_index: usize) -> R
     Ok(())
 }
 
+fn validate_action_observation<P: WireProtocol>(
+    turn: &CompletedRelayTurn<P>, observation: &impl EpisodeObservation<P>,
+    interrupt: Option<&SessionInterruptReply>, ui_turn_index: usize,
+) -> Result<()> {
+    if observation.mode() != turn.mode {
+        return Err(RuntimeError::invalid_transition(format!(
+            "exec_action observation mode mismatch at UI turn {ui_turn_index}"
+        )));
+    }
+    if let Some(reply) = interrupt {
+        if P::mode_as_qwen_mode(turn.mode) == Some(Mode::Write)
+            && !matches!(reply, SessionInterruptReply::ApproveWrite) && observation.write_committed()
+        {
+            return Err(RuntimeError::invalid_transition(format!(
+                "Write committed without operator approval at UI turn {ui_turn_index}"
+            )));
+        }
+        if P::mode_as_qwen_mode(turn.mode) == Some(Mode::Ask) && observation.is_ok() {
+            validate_ask_yield(observation.is_chat_continuation(), matches!(reply, SessionInterruptReply::YieldTerminalAsk), ui_turn_index)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 enum EpisodePhase<P: WireProtocol = QwenChatMlProtocol> {
     NeedsInitialPrefill { user_prompt: String },
@@ -274,14 +298,12 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             }
         }
         let obs = env.execute_action(&completed.action, &mut |_q| Ok(reply.clone()));
+        validate_action_observation(&completed, &obs, Some(reply), ui_turn_idx)?;
         if completed.mode == Mode::Ask && !obs.is_ok() {
             return Err(RuntimeError::action_rejected(
                 obs.error_message()
                     .unwrap_or("Interactive [MODE: ASK] reply rejected"),
             ));
-        }
-        if completed.mode == Mode::Ask {
-            validate_ask_yield(obs.is_chat_continuation(), matches!(reply, SessionInterruptReply::YieldTerminalAsk), ui_turn_idx)?;
         }
         if completed.mode == Mode::Write && obs.write_committed() {
             self.cycles.allow_post_write_verification_reads();

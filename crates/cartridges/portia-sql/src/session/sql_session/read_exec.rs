@@ -1,7 +1,7 @@
 //! Streaming `Mode::Read` (`SELECT` / `WITH`) execution, single-pass `BoundSqlStatement`
 //! validation (), and bounded read preview capture for [`LiveSqlSessionDriver`].
 
-use super::{LiveSqlSessionDriver, OperationCancellation, ReadPreviewSnapshot, SqlCancellation};
+use super::{LiveSqlSessionDriver, ReadPreviewSnapshot, SqlCancellation};
 use crate::bound_sql::{bind_sql_for_dialect, BoundSqlStatement, SqlBindError};
 use crate::session::observation::{
     project_wire_read_cells, strip_markdown_code_fence, DriverObservation, ObservationOperation,
@@ -31,8 +31,10 @@ fn cancellation_after_stream_cleanup_preserves_cursor_and_pending_verification()
     let sql = "SELECT id FROM items ORDER BY id;";
     let outcome = driver.backend.query_readonly(sql, Default::default(), Some(&cancellation)).unwrap();
     assert_eq!(outcome.rows.len(), 2);
-    driver.interrupt_handle().interrupt();
-    let rejected = driver.finish_read("cancelled".into(), sql, Ok(outcome), &cancellation);
+    let handoff = crate::session::tests::InterruptOnSecondPoll::new(&cancellation, driver.interrupt_handle());
+    assert!(!cancellation.is_cancelled());
+    let rejected = driver.finish_read("cancelled".into(), sql, Ok(outcome), &handoff);
+    assert_eq!(handoff.poll_count(), 2);
     assert!(!rejected.ok && rejected.error.unwrap().contains("SQLITE_INTERRUPT"));
     assert!(!external.is_cancelled());
     assert_eq!(driver.task, task);
@@ -62,23 +64,29 @@ impl LiveSqlSessionDriver {
     pub fn execute_read(&mut self, event_id: String, raw_sql: &str) -> DriverObservation {
         let cancellation = self.operation_cancellation();
         self.sync_external_mutations();
-        if self.task.write_confirm.is_vetoed() && !self.with_epistemic_cartridge(|cart| cart.read_legal()).unwrap_or(false) {
-            return self.fail_obs(event_id, Mode::Read, "Mode::Read is sealed by operator veto".into(), None);
-        }
         let sql = strip_markdown_code_fence(raw_sql);
-        let dialect = self.backend.dialect();
+        if let Err(error) = self.validate_read_sql(sql) {
+            return self.reject_read(event_id, error, &cancellation);
+        }
+        let budget: SqlQueryBudget = self.execution_budget.into();
+        let result = self.backend.query_readonly(sql, budget, Some(&cancellation));
+        self.finish_read(event_id, sql, result, &cancellation)
+    }
 
-        let schemas = match self.inspect_schema_metadata() {
-            Ok(s) => s,
-            Err(e) => {
-                return self.fail_obs(
-                    event_id,
-                    Mode::Read,
-                    format!("SchemaDiscoveryError: {e}"),
-                    None,
-                );
-            }
-        };
+    fn reject_read(&mut self, event_id: String, error: String, cancellation: &dyn SqlCancellation) -> DriverObservation {
+        if cancellation.is_cancelled() {
+            return self.read_error(event_id, ReadonlyQueryError::QueryCancelled);
+        }
+        self.task.last_execution_limit_hit = None;
+        self.fail_obs(event_id, Mode::Read, error, None)
+    }
+
+    fn validate_read_sql(&self, sql: &str) -> Result<(), String> {
+        if self.task.write_confirm.is_vetoed() && !self.with_epistemic_cartridge(|cart| cart.read_legal()).unwrap_or(false) {
+            return Err("Mode::Read is sealed by operator veto".into());
+        }
+        let dialect = self.backend.dialect();
+        let schemas = self.inspect_schema_metadata().map_err(|error| format!("SchemaDiscoveryError: {error}"))?;
 
         let probed_only: Vec<_>;
         let bind_schemas: &[crate::schema::TableSchema] =
@@ -92,13 +100,7 @@ impl LiveSqlSessionDriver {
                     .cloned()
                     .collect();
                 if probed_only.is_empty() {
-                    return self.fail_obs(
-                        event_id,
-                        Mode::Read,
-                        "Mode::Read requires at least one probed table schema before analytical queries"
-                            .into(),
-                        None,
-                    );
+                    return Err("Mode::Read requires at least one probed table schema before analytical queries".into());
                 }
                 &probed_only
             } else {
@@ -106,48 +108,16 @@ impl LiveSqlSessionDriver {
             };
 
         match bind_sql_for_dialect(sql, dialect, Some(bind_schemas)) {
-            Ok(BoundSqlStatement::Read(_)) => {}
-            Ok(BoundSqlStatement::Probe(_)) => {
-                return self.fail_obs(
-                    event_id,
-                    Mode::Read,
-                    "InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe".to_string(),
-                    None,
-                );
-            }
-            Err(SqlBindError::Probe(probe_err)) => {
-                return self.fail_obs(
-                    event_id,
-                    Mode::Read,
-                    format!("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe ({probe_err})"),
-                    None,
-                );
-            }
-            Ok(BoundSqlStatement::Write(_)) => {
-                return self.fail_obs(
-                    event_id,
-                    Mode::Read,
-                    "InvalidReadSQL: DML requires Mode::Write".to_string(),
-                    None,
-                );
-            }
-            Err(bind_err) => {
-                return self.fail_obs(
-                    event_id,
-                    Mode::Read,
-                    format!("GrammarTrieValidationError: {bind_err}"),
-                    None,
-                );
-            }
+            Ok(BoundSqlStatement::Read(_)) => Ok(()),
+            Ok(BoundSqlStatement::Probe(_)) => Err("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe".into()),
+            Err(SqlBindError::Probe(probe_err)) => Err(format!("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe ({probe_err})")),
+            Ok(BoundSqlStatement::Write(_)) => Err("InvalidReadSQL: DML requires Mode::Write".into()),
+            Err(bind_err) => Err(format!("GrammarTrieValidationError: {bind_err}")),
         }
-
-        let budget: SqlQueryBudget = self.execution_budget.into();
-        let res = self.backend.query_readonly(sql, budget, Some(&cancellation));
-        self.finish_read(event_id, sql, res, &cancellation)
     }
 
     fn finish_read(&mut self, event_id: String, sql: &str, result: Result<ReadonlyQueryOutcome, ReadonlyQueryError>,
-        cancellation: &OperationCancellation) -> DriverObservation {
+        cancellation: &dyn SqlCancellation) -> DriverObservation {
         if cancellation.is_cancelled() {
             return self.read_error(event_id, ReadonlyQueryError::QueryCancelled);
         }
@@ -181,12 +151,7 @@ impl LiveSqlSessionDriver {
             SqlDialectKind::Sqlite => match self.backend.sqlite_vdbe_read_tables(sql) {
                 Ok(tables) => tables,
                 Err(e) => {
-                    return self.fail_obs(
-                        event_id,
-                        Mode::Read,
-                        format!("ReadProvenanceError: {e}"),
-                        None,
-                    )
+                    return self.reject_read(event_id, format!("ReadProvenanceError: {e}"), cancellation);
                 }
             },
             SqlDialectKind::Postgres | SqlDialectKind::MySql => referenced_tables.clone(),

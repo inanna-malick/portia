@@ -248,6 +248,9 @@ impl DriverObservation {
         } else if self.ok && self.mode == Mode::Write && self.rows_affected > 0 {
             return Err("a successful Write affecting rows requires a commit receipt");
         }
+        if !self.ok && self.mode == Mode::Write && self.rows_affected != 0 {
+            return Err("a failed Write cannot affect rows");
+        }
         if self.ok && self.mode == Mode::Write {
             let vetoed = matches!(self.ask_reply, Some(AskUserReply::WriteVetoed));
             if self.write_confirm.is_vetoed() != vetoed

@@ -41,6 +41,7 @@ impl QwenCoalgebraEnv {
             verified_after_write: self.verified_after_write,
             next_seq: self.next_seq,
             fail_result_before_verify: self.fail_result_before_verify,
+            return_read_for_write: false,
         }
     }
 

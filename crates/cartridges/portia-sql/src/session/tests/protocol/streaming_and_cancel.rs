@@ -5,36 +5,41 @@ use portia_core::Mode;
 #[test]
 fn interrupt_at_write_precommit_rolls_back_the_update() {
     use crate::backend::{GuardedWriteError, SqlCancellation};
-    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
-
-    struct InterruptOnSecondPoll<'a> {
-        view: &'a dyn SqlCancellation,
-        handle: crate::session::DriverInterruptHandle,
-        polls: AtomicUsize,
-    }
-    impl SqlCancellation for InterruptOnSecondPoll<'_> {
-        fn is_cancelled(&self) -> bool {
-            if self.polls.fetch_add(1, Ordering::Relaxed) == 1 {
-                self.handle.interrupt();
-            }
-            self.view.is_cancelled()
-        }
-    }
+    use crate::session::tests::InterruptOnSecondPoll;
+    use std::sync::{Arc, atomic::AtomicBool};
 
     let external = Arc::new(AtomicBool::new(false));
     let driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE seeds(id INTEGER PRIMARY KEY); INSERT INTO seeds VALUES (1);",
     ).unwrap().with_cancel_flag(Some(external.clone()));
     let view = driver.operation_cancellation();
-    let cancel = InterruptOnSecondPoll { view: &view, handle: driver.interrupt_handle(), polls: AtomicUsize::new(0) };
+    let cancel = InterruptOnSecondPoll::new(&view, driver.interrupt_handle());
     assert!(!view.is_cancelled());
     let result = driver.backend.execute_guarded_write("UPDATE seeds SET id = 2 WHERE id = 1;", "seeds",
         crate::SqlWriteOp::Update, portia_core::WriteConfirmState::Ready, Some(&cancel));
     assert!(matches!(result, Err(GuardedWriteError::QueryCancelled)));
-    assert_eq!(cancel.polls.load(Ordering::Relaxed), 2);
+    assert_eq!(cancel.poll_count(), 2);
     assert!(!external.is_cancelled());
     let observed = driver.backend.query_readonly("SELECT id FROM seeds;", Default::default(), None).unwrap();
     assert_eq!(observed.rows, vec![vec![serde_json::json!(1)]]);
+}
+
+#[test]
+fn rejected_read_clears_the_prior_limit_unless_cancelled() {
+    use crate::session::{SqlExecutionBudget, SqlExecutionLimitHit};
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE items(id INTEGER); INSERT INTO items VALUES (1), (2);",
+    ).unwrap().with_execution_budget(SqlExecutionBudget { max_materialized_rows: 1, ..Default::default() });
+    let read = driver.execute_turn(Mode::Read, "SELECT id FROM items ORDER BY id;", |_| unreachable!());
+    assert!(read.ok, "{read:?}");
+    let limit = SqlExecutionLimitHit::MaxRows { limit: 1 };
+    assert_eq!(driver.last_execution_limit_hit(), Some(&limit));
+    driver.interrupt_handle().interrupt();
+    let reject = |driver: &mut LiveSqlSessionDriver| driver.execute_turn(Mode::Read, "DELETE FROM items;", |_| unreachable!());
+    assert!(reject(&mut driver).error.unwrap().contains("SQLITE_INTERRUPT"));
+    assert_eq!(driver.last_execution_limit_hit(), Some(&limit));
+    assert!(reject(&mut driver).error.unwrap().contains("DML requires Mode::Write"));
+    assert_eq!(driver.last_execution_limit_hit(), None);
 }
 
 #[test]

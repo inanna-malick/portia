@@ -98,6 +98,8 @@ pub struct MockDomainEnv {
     pub verified_after_write: bool,
     pub next_seq: usize,
     pub fail_result_before_verify: bool,
+    #[serde(default)]
+    pub return_read_for_write: bool,
 }
 
 impl Default for MockDomainEnv {
@@ -112,6 +114,7 @@ impl Default for MockDomainEnv {
             verified_after_write: false,
             next_seq: 0,
             fail_result_before_verify: false,
+            return_read_for_write: false,
         }
     }
 }
@@ -130,6 +133,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
         *self = Self {
             yolo: self.yolo,
             fail_result_before_verify: self.fail_result_before_verify,
+            return_read_for_write: self.return_read_for_write,
             ..Self::default()
         };
     }
@@ -245,6 +249,9 @@ impl EpistemicDomainEnv for MockDomainEnv {
                 ),
             },
             TypedTurnAction::WriteMutation { sql } => {
+                if self.return_read_for_write {
+                    return MockObs::ok_json(id, Mode::Read, serde_json::json!({"rows": []}));
+                }
                 if !self.yolo {
                     let reply = match ask_callback(sql) {
                         Ok(parsed) => parsed,

@@ -118,13 +118,7 @@ impl<Obs, EnvState> EpisodeReplayTape<Obs, EnvState> {
     where
         Obs: EpisodeObservation<P>,
     {
-        reply.validate_mode(turn, ui_turn_index)?;
-        if let Some(operator_reply) = interrupt {
-            if P::mode_as_qwen_mode(turn.mode) == Some(portia_core::Mode::Ask) && reply.observation.is_ok() {
-                super::validate_ask_yield(reply.observation.is_chat_continuation(),
-                    matches!(operator_reply, SessionInterruptReply::YieldTerminalAsk), ui_turn_index)?;
-            }
-        }
+        super::validate_action_observation(turn, &reply.observation, interrupt, ui_turn_index)?;
         self.0.push(RecordedEffectReply::ExecAction {
             witness: Some(ActionWitness::new(ui_turn_index, turn, interrupt)?),
             env_state: reply.env_state,

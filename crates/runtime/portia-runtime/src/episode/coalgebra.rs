@@ -198,24 +198,6 @@ pub struct ExecActionReply<Obs, EnvState> {
     pub observation: Obs,
 }
 
-impl<Obs, EnvState> ExecActionReply<Obs, EnvState> {
-    pub(super) fn validate_mode<P: WireProtocol>(
-        &self,
-        turn: &CompletedRelayTurn<P>,
-        ui_turn_index: usize,
-    ) -> Result<(), RuntimeError>
-    where
-        Obs: EpisodeObservation<P>,
-    {
-        if self.observation.mode() != turn.mode {
-            return Err(RuntimeError::invalid_transition(format!(
-                "exec_action observation mode mismatch at UI turn {ui_turn_index}"
-            )));
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct EpisodePrefillCont<P: WireProtocol, Obs, EnvState> {
     pub env_state: EnvState,
@@ -265,6 +247,7 @@ pub struct EpisodeExecCont<P: WireProtocol, Obs, EnvState> {
     pub completed_turn: CompletedRelayTurn<P>,
     pub ask_widget: Option<AskWidgetKind>,
     pub yield_policy: PostExecYieldPolicy,
+    interrupt_reply: Option<SessionInterruptReply>,
     _env_marker: std::marker::PhantomData<EnvState>,
 }
 
@@ -275,12 +258,14 @@ impl<P: WireProtocol, Obs: PartialEq, EnvState> PartialEq for EpisodeExecCont<P,
             completed_turn,
             ask_widget,
             yield_policy,
+            interrupt_reply,
             _env_marker: _,
         } = self;
         *ledger == other.ledger
             && *completed_turn == other.completed_turn
             && *ask_widget == other.ask_widget
             && *yield_policy == other.yield_policy
+            && *interrupt_reply == other.interrupt_reply
     }
 }
 
@@ -311,6 +296,7 @@ impl<P: WireProtocol, Obs, EnvState> EpisodeExecCont<P, Obs, EnvState> {
             completed_turn,
             ask_widget,
             yield_policy,
+            interrupt_reply: None,
             _env_marker: std::marker::PhantomData,
         }
     }
