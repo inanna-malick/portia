@@ -587,10 +587,16 @@ class _SolveManifest:
                 pos0_indices_by_bank_compile["OrientTrunk"] = [orient_bg_fit_all[0]]
             else:
                 pos0_indices_by_bank_compile["OrientTrunk"] = []
+        has_row_banks = len(getattr(self, "row_banks", ())) == self.n_rows
         for bname_g in sorted(self.banks_out.keys()):
             if bname_g == "OrientTrunk":
                 continue
-            pos_rows_g = self.compiled_pos_rows_by_bank.get(bname_g, set())
+            enabled_obs_g = set(self.non_orient_obs_by_bank.get(bname_g, []))
+            pos_rows_g = set(self.compiled_pos_rows_by_bank.get(bname_g, set()))
+            for ob_g in self.meta.get("obligations", ()):
+                if ob_g.get("bank_name") == bname_g and ob_g.get("obligation_id") in enabled_obs_g:
+                    pos_rows_g.update(int(p) for p in ob_g.get("positive_prompt_indices", ()))
+            has_closer_g = any("_close_0_" in r_id for r_id in enabled_obs_g)
             pos_keys_g = {
                 self.X_all[int(p)].numpy().tobytes()
                 for p in pos_rows_g
@@ -600,7 +606,18 @@ class _SolveManifest:
             pure_negs_g = [
                 int(i)
                 for i in sorted(cand_negs_g)
-                if 0 <= int(i) < self.n_rows and self.X_all[int(i)].numpy().tobytes() not in pos_keys_g
+                if 0 <= int(i) < self.n_rows
+                and self.X_all[int(i)].numpy().tobytes() not in pos_keys_g
+                and not (
+                    has_closer_g
+                    and has_row_banks
+                    and self.row_banks[int(i)] == bname_g
+                    and (
+                        int(i) + 1 >= self.n_rows
+                        or self.ep_ids[int(i) + 1] != self.ep_ids[int(i)]
+                        or self.row_banks[int(i) + 1] != bname_g
+                    )
+                )
             ]
             if pure_negs_g:
                 neg_indices_by_bank_compile[bname_g] = pure_negs_g

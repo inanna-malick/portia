@@ -362,6 +362,81 @@ class CompilerSeams(unittest.TestCase):
             compiled = compile_fisher_cartridge_from_captures(capture, max_neg_bf16_write_l2=0.9)
             self.assertIn('ModePlan:Abstain', compiled['manifest']['banks'])
 
+            # Cross-world deduplication on ModePlan:Probe (m0_dot in guard world 1, m1_dup in fit world 0)
+            # must also exclude span-end period-closer cursors under CV fit_trajs={0}.
+            probe_s0 = torch.zeros(width); probe_s0[7] = 6.0
+            probe_mid = torch.zeros(width); probe_mid[8] = 6.0
+            probe_dot = torch.zeros(width); probe_dot[9] = 6.0
+            probe_step0_pos, probe_mids = [], []
+            guard_dot = None
+            for world in (1, 0):
+                start = len(rows)
+                span = torch.stack([
+                    torch.randn(width, generator=gen) * 0.1,
+                    probe_s0 + torch.randn(width, generator=gen) * 0.01,
+                    probe_mid + torch.randn(width, generator=gen) * 0.01,
+                    probe_dot + (torch.randn(width, generator=gen) * 1e-4 if world == 0 else 0.0),
+                ])
+                rows = torch.cat([rows, span], dim=0)
+                meta['capture_row_banks'].extend(['OrientTrunk', 'ModePlan:Probe', 'ModePlan:Probe', 'ModePlan:Probe'])
+                meta['row_trajectory_ids'].extend([world] * 4)
+                probe_step0_pos.append(start + 1)
+                probe_mids.append(start + 2)
+                if world == 1:
+                    guard_dot = start + 3
+            meta['obligations'].extend([
+                {
+                    'obligation_id': 'plan_probe_post_catalog',
+                    'bank_name': 'ModePlan:Probe',
+                    'layer': 22,
+                    'positive_prompt_indices': probe_step0_pos,
+                    'negative_prompt_indices': probe_mids + [guard_dot],
+                    'background_prompt_indices': [2, 3],
+                    'expected_mode': 'Probe',
+                    'readout_contrast': {
+                        'promote_token_ids': [198],
+                        'suppress_token_ids': [named_tid],
+                        'competitor_by_row': {},
+                        'suppress_weight': 0.85,
+                    },
+                },
+                {
+                    'obligation_id': 'plan_probe_close_0_198',
+                    'bank_name': 'ModePlan:Probe',
+                    'layer': 22,
+                    'positive_prompt_indices': [guard_dot, probe_step0_pos[1] + 2],
+                    'negative_prompt_indices': probe_mids,
+                    'background_prompt_indices': [2, 3],
+                    'expected_mode': 'Probe',
+                    'readout_contrast': {
+                        'promote_token_ids': [198],
+                        'suppress_token_ids': [named_tid],
+                        'competitor_by_row': {str(guard_dot): named_tid, str(probe_step0_pos[1] + 2): named_tid},
+                        'suppress_weight': 0.6,
+                    },
+                },
+            ])
+            # Drop the fit-world closer index from positive_prompt_indices on a second probe span to mimic cross-world dedup:
+            dup_start = len(rows)
+            dup_span = torch.stack([
+                torch.randn(width, generator=gen) * 0.1,
+                probe_s0 + torch.randn(width, generator=gen) * 0.01,
+                probe_mid + torch.randn(width, generator=gen) * 0.01,
+                probe_dot,
+            ])
+            rows = torch.cat([rows, dup_span], dim=0)
+            meta['capture_row_banks'].extend(['OrientTrunk', 'ModePlan:Probe', 'ModePlan:Probe', 'ModePlan:Probe'])
+            meta['row_trajectory_ids'].extend([0] * 4)
+            meta['obligations'][-2]['positive_prompt_indices'].append(dup_start + 1)
+            meta['obligations'][-2]['negative_prompt_indices'].extend([dup_start + 2, dup_start + 3])
+
+            capture.write_text(json.dumps(meta))
+            save_file({'activations.22': rows, 'residuals.22': rows.clone()}, Path(str(capture) + '.activations.safetensors'))
+            cv_compiled = compile_fisher_cartridge_from_captures(
+                capture, fit_trajs={0}, guard_trajs={1}, max_neg_bf16_write_l2=0.9
+            )
+            self.assertIn('ModePlan:Probe', cv_compiled['manifest']['banks'])
+
             # Appended clutch/eyelid entries after the rule runs must not lump earlier rules into the last rule.
             manifest = compiled['manifest']
             tail_clutch = {
