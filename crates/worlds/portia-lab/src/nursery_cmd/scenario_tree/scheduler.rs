@@ -225,6 +225,15 @@ pub fn run_procedural_nursery_tree_sweep(
         .unwrap_or(1);
     let total_upper_bound: usize = scheduled_trees.iter().map(|e| e.tree.nodes.len()).sum();
     let jobs = config.jobs.max(1).min(total_upper_bound.max(1));
+    let mut sidecar = config.progress_sidecar.as_ref();
+    if let (Some(candidate), Some(trace)) = (sidecar, config.launch_options.trace_jsonl.as_deref()) {
+        for path in (0..jobs).filter_map(|slot| worker_slot_trace_jsonl(Some(trace), slot, jobs)) {
+            if candidate.aliases(&path)? {
+                sidecar = None;
+                break;
+            }
+        }
+    }
 
     let temp_dir = tempfile::Builder::new()
         .prefix("portia_nursery_tree_")
@@ -254,7 +263,7 @@ pub fn run_procedural_nursery_tree_sweep(
     let exec_cfg = Arc::new(config.clone());
     let async_trees = scheduled_trees.clone();
 
-    let (per_tree_receipts, mut retained_failures, (worker_cart_path, worker_cart_sha256)) =
+    let run_sweep = |progress: &super::progress::SweepProgress| {
         run_on_lab_runtime(async move {
             let mut workers = prewarm_workers(jobs, move |slot, total| {
                 spawn_tree_worker_slot(&spawn_cfg, spawn_resolved.as_deref(), slot, total)
@@ -314,13 +323,12 @@ pub fn run_procedural_nursery_tree_sweep(
 
                 let snap_dir = snapshot_root.clone();
                 let cfg_ref = Arc::clone(&exec_cfg);
-                let (progress, observe) =
-                    super::progress::wave(depth, depth_work.len(), exec_cfg.progress_path.as_deref());
-                let run_level = run_with_prewarmed_workers(
+                let slots = progress.wave(depth, depth_work.len());
+                let (level_outcomes, returned_workers) = run_with_prewarmed_workers(
                     workers,
                     depth_work,
                     move |worker_opt, slot, (t_pos, tree, node, canonical, parent_state)| {
-                        progress.started(slot, tree.episode_index, node.node_id());
+                        slots.started(slot, tree.episode_index, node.node_id());
                         let out = execute_single_scenario_node(
                             &tree,
                             &node,
@@ -331,12 +339,10 @@ pub fn run_procedural_nursery_tree_sweep(
                             worker_opt.as_mut(),
                             slot,
                         );
-                        progress.finished(slot, out.as_ref().ok().map(|out| &out.receipt.verdict));
+                        slots.finished(slot, out.as_ref().ok().map(|out| &out.receipt.verdict));
                         out.map(|out| (t_pos, out))
                     },
-                );
-                let ((level_outcomes, returned_workers), ()) =
-                    tokio::try_join!(run_level, observe)?;
+                ).await?;
                 workers = returned_workers;
 
                 let mut next_by_tree: Vec<Vec<(bool, usize, NodeParentFrontier)>> =
@@ -398,7 +404,10 @@ pub fn run_procedural_nursery_tree_sweep(
             }
 
             Ok((node_receipts_by_tree, all_failures, provenance))
-        })?;
+        })
+    };
+    let (per_tree_receipts, mut retained_failures, (worker_cart_path, worker_cart_sha256)) =
+        super::progress::observe(sidecar, run_sweep)?;
 
     let mut coroner_diagnoses = Vec::new();
     if config.run_coroner {

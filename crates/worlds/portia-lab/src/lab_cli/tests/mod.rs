@@ -238,6 +238,26 @@ fn cli_nursery_is_the_single_unified_subcommand_and_parses_branching_scale_band_
 }
 
 #[test]
+fn nursery_rejects_progress_output_collisions_before_touching_either_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("report.json");
+    let explicit = dir.path().join("report.json.progress");
+    let link = dir.path().join("alias");
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    let alias = link.join("./report.json.progress");
+    for (flag, output) in [("--out-md", &explicit), ("--failures-jsonl", &alias)] {
+        std::fs::write(&report, "previous report").unwrap();
+        std::fs::write(&explicit, "explicit artifact").unwrap();
+        let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--self-check", "--out-json",
+            report.to_str().unwrap(), flag, output.to_str().unwrap()]).unwrap();
+        let error = crate::execute_lab_command(cli.command).unwrap_err().to_string();
+        assert!(error.contains(flag) && error.contains("conflicts with progress sidecar"), "{error}");
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "previous report");
+        assert_eq!(std::fs::read_to_string(&explicit).unwrap(), "explicit artifact");
+    }
+}
+
+#[test]
 fn nursery_self_check_emits_markdown_data_appendix_and_roundtrips_from_report_json() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let json_path = tmp.path().join("report.json");
@@ -264,7 +284,7 @@ fn nursery_self_check_emits_markdown_data_appendix_and_roundtrips_from_report_js
     .expect("parse --out-md");
     crate::execute_lab_command(run_cli.command).expect("execute self-check with --out-md");
     assert!(json_path.is_file());
-    assert!(!sidecar.exists(), "clean report write must retire the sidecar");
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "stale progress");
 
     let reemit_cli = LabCli::try_parse_from([
         "portia-lab",
@@ -356,8 +376,8 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     assert!(parse_nursery_act_filter(Some("nonexistent-act")).is_err());
 
     let tmp = tempfile::tempdir().expect("tempdir for bank roundtrip");
-    let eval_bank_path = tmp.path().join("eval_three_act_bank.json");
     let eval_report_path = tmp.path().join("eval_three_act_report.json");
+    let eval_bank_path = eval_report_path.with_added_extension("progress");
     let eval_md_path = tmp.path().join("eval_three_act_report.md");
     let xhard_report_path = tmp.path().join("eval_xhard_slice_report.json");
 

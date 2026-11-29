@@ -9,6 +9,7 @@ mod markdown_appendix;
 pub(in crate::nursery_cmd) mod node_runner;
 pub mod playtest;
 mod progress;
+pub use progress::ProgressSidecar;
 mod scheduler;
 mod scoreboard;
 mod regrade;
@@ -92,7 +93,7 @@ pub struct ProceduralTreeRunConfig {
     pub run_coroner: bool,
     pub failures_jsonl: Option<PathBuf>,
     /// Optional live progress sidecar. The report writer removes it after saving the final JSON.
-    pub progress_path: Option<PathBuf>,
+    pub progress_sidecar: Option<ProgressSidecar>,
 }
 
 impl Default for ProceduralTreeRunConfig {
@@ -128,7 +129,7 @@ impl Default for ProceduralTreeRunConfig {
             luna_concurrency: 8,
             run_coroner: false,
             failures_jsonl: None,
-            progress_path: None,
+            progress_sidecar: None,
         }
     }
 }

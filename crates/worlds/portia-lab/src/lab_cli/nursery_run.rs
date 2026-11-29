@@ -390,6 +390,15 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             out_md,
             rust_isolation,
         } => {
+            let progress_sidecar = out_json.as_deref()
+                .filter(|_| matches!(app_filter, NurseryAppFilter::Sql | NurseryAppFilter::All))
+                .map(|report| crate::nursery_cmd::scenario_tree::ProgressSidecar::prepare(
+                    report,
+                    [("--out-md", out_md.as_deref()), ("--failures-jsonl", failures_jsonl.as_deref())],
+                    [Some(report), load_bank_json.as_deref(), save_bank_json.as_deref(),
+                     canary_bank_json.as_deref(), launch_options.trace_jsonl.as_deref(),
+                     cartridge.as_sentinel_or_path(), Some(std::path::Path::new(&model))].into_iter().flatten(),
+                )).transpose()?.flatten();
             let rewriter =
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
             let loaded_bank = load_verified_channel_bank(load_bank_json.as_deref(), channel)?;
@@ -445,10 +454,6 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 );
             }
 
-            let progress_path = out_json
-                .as_ref()
-                .filter(|_| matches!(app_filter, NurseryAppFilter::Sql | NurseryAppFilter::All))
-                .map(|path| path.with_added_extension("progress"));
             let build_sql_tree_cfg = || ProceduralTreeRunConfig {
                 model: model.clone(),
                 cartridge: cartridge.clone(),
@@ -476,7 +481,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 luna_concurrency,
                 run_coroner: coroner,
                 failures_jsonl: failures_jsonl.clone(),
-                progress_path: progress_path.clone(),
+                progress_sidecar: progress_sidecar.clone(),
             };
 
             let write_md_if_requested =
@@ -551,12 +556,8 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
 
             if let Some(ref path) = out_json {
                 std::fs::write(path, &json_txt)?;
-                if let Some(sidecar) = progress_path {
-                    if let Err(err) = std::fs::remove_file(&sidecar) {
-                        if err.kind() != std::io::ErrorKind::NotFound {
-                            eprintln!("[nursery] could not remove {}: {err}", sidecar.display());
-                        }
-                    }
+                if let Some(sidecar) = progress_sidecar {
+                    sidecar.cleanup();
                 }
             }
             println!("{json_txt}");
