@@ -81,9 +81,9 @@ pub(super) fn run_ifeval_custody_suite(
             gen_cmd.args(["--keys", csv_keys]);
         }
         run_checked_command(&mut gen_cmd, "ifeval/run_t.py")?;
+        super::audited_rows::visit_generation_jsonl(&arm_run, |_, _| Ok(()))?;
     }
 
-    super::audited_rows::validate_generation_jsonl(&arm_run)?;
     let mut red_cmd = Command::new(python_bin);
     red_cmd.current_dir(&cwd).args([
         "reduce_seeded.py",
@@ -318,26 +318,11 @@ fn stage_ifeval_mux_generations(
     odd_filter: Option<&BTreeMap<i64, usize>>,
     expected_count: usize,
 ) -> Result<()> {
-    let file = fs::File::open(mux_path)
-        .with_context(|| format!("failed opening RowA2 IFEval mux file {}", mux_path.display()))?;
-    let reader = BufReader::new(file);
     let mut kept_lines = Vec::with_capacity(expected_count);
     let mut seen_keys = BTreeSet::new();
 
-    for (line_no, line_res) in reader.lines().enumerate() {
-        let line = line_res
-            .with_context(|| format!("failed reading {}:{}", mux_path.display(), line_no + 1))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let hdr: IfEvalGenHeaderOnly = serde_json::from_str(trimmed).with_context(|| {
-            format!(
-                "invalid IFEval mux generation JSONL row at {}:{}",
-                mux_path.display(),
-                line_no + 1
-            )
-        })?;
+    super::audited_rows::visit_generation_jsonl(mux_path, |trimmed, row| {
+        let hdr: IfEvalGenHeaderOnly = serde_json::from_value(row)?;
         let _ = &hdr.response;
         ensure!(
             seen_keys.insert(hdr.key),
@@ -348,7 +333,8 @@ fn stage_ifeval_mux_generations(
         if odd_filter.is_none_or(|counts| counts.contains_key(&hdr.key)) {
             kept_lines.push(trimmed.to_string());
         }
-    }
+        Ok(())
+    })?;
 
     ensure!(
         kept_lines.len() == expected_count,
@@ -514,6 +500,26 @@ mod tests {
         execute_custody_eval, setup_mock_repo_and_ckpt, CustodyEvalConfig,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn odd_import_audits_unselected_rows_before_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("import.jsonl");
+        let output = dir.path().join("staged.jsonl");
+        let odd = BTreeMap::from([(11, 1)]);
+        let selected = r#"{"response": "r", "key":11}"#;
+        let unselected = r#"{"key":12,"response":"r","finish":"stop","finish":"length"}"#;
+        fs::write(&input, format!("{selected}\n\n{unselected}\n")).unwrap();
+        let err = stage_ifeval_mux_generations(&input, &output, Some(&odd), 1).unwrap_err();
+        let diagnostic = format!("{err:#}");
+        assert!(diagnostic.contains("import.jsonl:3"), "{diagnostic}");
+        assert!(diagnostic.contains("duplicate audited field `finish`"), "{diagnostic}");
+        assert!(!output.exists());
+
+        fs::write(&input, format!("\u{2003}{selected}\u{a0}\n{{\"key\":12,\"response\":\"r\"}}\n")).unwrap();
+        stage_ifeval_mux_generations(&input, &output, Some(&odd), 1).unwrap();
+        assert_eq!(fs::read_to_string(output).unwrap(), format!("{selected}\n"));
+    }
 
     #[test]
     fn raw_ifeval_row_rejects_duplicate_fields_before_grading() {

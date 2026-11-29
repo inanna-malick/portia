@@ -51,9 +51,16 @@ struct RowsEnvelope<'a> {
 }
 
 fn parse_array(array: &str, path: &Path) -> Result<Vec<Value>> {
-    let rows: Vec<AuditedRow> = serde_json::from_str(array)
+    let rows: Vec<&RawValue> = serde_json::from_str(array)
         .with_context(|| format!("invalid custody rows in {}", path.display()))?;
-    Ok(rows.into_iter().map(|row| row.0).collect())
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            let row: AuditedRow = serde_json::from_str(raw.get())
+                .with_context(|| format!("invalid custody rows[{index}] in {}", path.display()))?;
+            Ok(row.0)
+        })
+        .collect()
 }
 
 pub(super) fn load_scorer_rows(path: &Path) -> Result<Vec<Value>> {
@@ -86,7 +93,10 @@ pub(super) fn load_json_rows_flexible(path: &Path) -> Result<Vec<Value>> {
         }
     }
     let mut rows = Vec::new();
-    visit_jsonl_rows(path, text.as_bytes(), |row| rows.push(row))?;
+    visit_jsonl_rows(path, text.as_bytes(), |_, row| {
+        rows.push(row);
+        Ok(())
+    })?;
     ensure!(
         !rows.is_empty(),
         "no custody rows found in {}",
@@ -95,20 +105,28 @@ pub(super) fn load_json_rows_flexible(path: &Path) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-pub(super) fn validate_generation_jsonl(path: &Path) -> Result<()> {
+pub(super) fn visit_generation_jsonl(
+    path: &Path,
+    visit: impl FnMut(&str, Value) -> Result<()>,
+) -> Result<()> {
     let file =
         fs::File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
-    visit_jsonl_rows(path, BufReader::new(file), drop)
+    visit_jsonl_rows(path, BufReader::new(file), visit)
 }
 
-fn visit_jsonl_rows(path: &Path, input: impl BufRead, mut visit: impl FnMut(Value)) -> Result<()> {
+fn visit_jsonl_rows(
+    path: &Path,
+    input: impl BufRead,
+    mut visit: impl FnMut(&str, Value) -> Result<()>,
+) -> Result<()> {
     for (idx, line) in input.lines().enumerate() {
         let line =
             line.with_context(|| format!("failed reading {}:{}", path.display(), idx + 1))?;
-        if !line.trim().is_empty() {
-            let row: AuditedRow = serde_json::from_str(&line)
-                .with_context(|| format!("invalid JSONL row at {}:{}", path.display(), idx + 1))?;
-            visit(row.0);
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            let location = || format!("invalid JSONL row at {}:{}", path.display(), idx + 1);
+            let row: AuditedRow = serde_json::from_str(trimmed).with_context(location)?;
+            visit(trimmed, row.0).with_context(location)?;
         }
     }
     Ok(())

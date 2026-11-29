@@ -58,10 +58,26 @@ fn raw_mux_rows_check_duplicate_fields_in_every_supported_format() {
         let err = load_json_rows_flexible(&path).unwrap_err();
         assert!(format!("{err:#}").contains("duplicate audited field `finish`"), "{err:#}");
     }
-    let err = audited_rows::validate_generation_jsonl(&path).unwrap_err();
+    let err = audited_rows::visit_generation_jsonl(&path, |_, _| Ok(())).unwrap_err();
     assert!(format!("{err:#}").contains("duplicate audited field `finish`"), "{err:#}");
     fs::write(&path, r#"{"rows":[{"finish":"stop","meta":{"finish":1,"finish":2}},{"finish":"length"}]}"#).unwrap();
     assert_eq!(load_json_rows_flexible(&path).unwrap().len(), 2);
+}
+
+#[test]
+fn envelope_diagnostics_identify_the_failing_array_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scorer.json");
+    fs::write(&path, r#"{
+        "metadata": {},
+        "rows": [{}, {}, {"finish":null,"finish":"stop"}]
+    }"#).unwrap();
+    for read in [load_scorer_rows, load_json_rows_flexible] {
+        let diagnostic = format!("{:#}", read(&path).unwrap_err());
+        for detail in ["scorer.json", "rows[2]", "duplicate audited field `finish`"] {
+            assert!(diagnostic.contains(detail), "{diagnostic}");
+        }
+    }
 }
 
 #[test]
