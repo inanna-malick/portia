@@ -118,6 +118,16 @@ def harvest_and_compile_full_select_relational_bridge(
         gamma_post_t = _get_norm_multiplier(layers[target_layer].post_attention_layernorm, d, dev, model=model).float().cpu()
         wg_rd = (torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in read_dn_ents], dim=0) * gamma_post_t.unsqueeze(0)).double()
         forb_list.append(wg_rd)
+    # Submerge strictly inside `ker(DeltaNet[L_target].{in_proj_a, in_proj_b})` so multi-token `SELECT`/`DESCRIBE`
+    # spans never perturb downstream `Machine-1` recurrent decay `alpha_t` or Householder erase `beta_t` gates:
+    for li in range(up_l + 1, min(len(layers), target_layer + 1)):
+        dn_blk = getattr(layers[li], "linear_attn", None)
+        if dn_blk is not None:
+            gamma_dn = _get_norm_multiplier(layers[li].input_layernorm, d, dev, model=model).float().cpu().double()
+            for proj_nm in ("in_proj_a", "in_proj_b"):
+                proj = getattr(dn_blk, proj_nm, None)
+                if proj is not None and getattr(proj, "weight", None) is not None:
+                    forb_list.append(proj.weight.detach().float().cpu().double() * gamma_dn.unsqueeze(0))
     v_forb = torch.cat(forb_list, dim=0) if forb_list else None
 
     edge_pairs: list[RelationalMatchPair] = []
@@ -239,23 +249,56 @@ def harvest_and_compile_full_select_relational_bridge(
         v_forb_basis=v_forb,
         rank_r=rank_r,
     )
-    wg_q_cat = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in bridge_rec.query_entries], dim=0)
-    wg_k_cat = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in bridge_rec.key_entries], dim=0)
+
+    # Laminar norm cap (`<= 1.8 * width_scale` mean L2 write across `SELECT` / `DDL` cursors, matching `Machine-2`):
+    # prevents multi-token `SELECT` queries from inflating downstream `RMSNorm` denominators or grazing `L21/L22` diodes.
+    r_t_med = (
+        float(tensors[f"residuals.{target_layer}"].float().norm(dim=-1).median().item())
+        if f"residuals.{target_layer}" in tensors
+        else float(torch.stack(qry_pos_all, dim=0).norm(dim=-1).median().item())
+    )
+    width_scale = max(float((d / 1024.0) ** 0.5), r_t_med / 15.0)
+    Xp_ddl_t = torch.stack(ddl_pos_all, dim=0)
+    Xp_qry_t = torch.stack(qry_pos_all, dim=0)
+
+    def _laminar_scale_entries(entries: Sequence[dict[str, Any]], x_on: torch.Tensor, target_l2: float) -> tuple[list[dict[str, Any]], float]:
+        wg_m = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in entries], dim=0)
+        wu_m = torch.cat([torch.tensor(e["w_up"], dtype=torch.float32) for e in entries], dim=0)
+        wd_m = torch.cat([torch.tensor(e["w_down"], dtype=torch.float32) for e in entries], dim=1)
+        dh_on = (torch.nn.functional.silu(x_on @ wg_m.T) * (x_on @ wu_m.T)) @ wd_m.T
+        cur_l2 = max(1e-6, float(dh_on.norm(dim=-1).mean().item()))
+        scale = min(1.0, float(target_l2) / cur_l2)
+        scaled = [
+            dict(e, w_down=(torch.tensor(e["w_down"], dtype=torch.float32) * scale).tolist())
+            for e in entries
+        ]
+        return scaled, scale
+
+    key_entries_lam, scale_k = _laminar_scale_entries(bridge_rec.key_entries, Xp_ddl_t, 1.8 * width_scale)
+    qry_entries_lam, scale_q = _laminar_scale_entries(bridge_rec.query_entries, Xp_qry_t, 1.6 * width_scale)
+
+    wg_q_cat = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in qry_entries_lam], dim=0)
+    wg_k_cat = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in key_entries_lam], dim=0)
     grazing = int(_count_grazing(X_qry_off @ wg_q_cat.T) + _count_grazing(X_ddl_off @ wg_k_cat.T))
+    eff_after = float(bridge_rec.mean_matched_vs_decoy_margin_before) + (scale_k * scale_q) * (
+        float(bridge_rec.mean_matched_vs_decoy_margin_after) - float(bridge_rec.mean_matched_vs_decoy_margin_before)
+    )
     metrics = {
         "gqa_layer": int(bridge_rec.gqa_layer),
         "upstream_layer": int(bridge_rec.upstream_layer),
         "rank_r": int(bridge_rec.rank_r),
         "full_select_span_from_pos0": bool(full_select_from_pos0),
         "copy_heads": list(bridge_rec.copy_heads),
+        "laminar_scale_key": round(scale_k, 4),
+        "laminar_scale_query": round(scale_q, 4),
         "wv_linear_leakage_max": round(float(bridge_rec.wv_leak_max), 7),
         "forb_leakage_max": round(float(bridge_rec.forb_leak_max), 7),
-        "off_target_read_act_max": float(bridge_rec.off_cursor_act_max),
+        "off_target_read_act_max": float(bridge_rec.off_cursor_act_max) * scale_q,
         "off_target_boundary_grazing_count": grazing,
         "mean_matched_vs_decoy_margin_before": round(float(bridge_rec.mean_matched_vs_decoy_margin_before), 4),
-        "mean_matched_vs_decoy_margin_after": round(float(bridge_rec.mean_matched_vs_decoy_margin_after), 4),
+        "mean_matched_vs_decoy_margin_after": round(eff_after, 4),
     }
-    return str(up_l), list(bridge_rec.key_entries), list(bridge_rec.query_entries), metrics, bridge_rec
+    return str(up_l), key_entries_lam, qry_entries_lam, metrics, bridge_rec
 
 
 def fuse_v6_manifest_two_tier(
@@ -475,6 +518,9 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     )
     add_machine_entries(pruned_manifest, "Prefill:ToolObs", ml2, s2_key)
     add_machine_entries(pruned_manifest, "ModePayload:Read", ml2, s2_qry)
+    # Round upstream (`aux_layer` + `S2`) banks to deployed `bf16` BEFORE Machine-1 captures `L21/L29` rows
+    # so `f32 -> bf16` upstream quantization cannot shift downstream gate boundaries:
+    _sync_manifest_guard_header(pruned_manifest, {**synthetic, **tensors}, model, probe_ids)
     print(
         f"[{args.tag}] S2 Relational Bridge L{ml2}->GQA L{s2_metrics['gqa_layer']} (full_select={full_from_pos0}, r={s2_metrics['rank_r']}): "
         f"margin {s2_metrics['mean_matched_vs_decoy_margin_before']:+.3f} -> {s2_metrics['mean_matched_vs_decoy_margin_after']:+.3f}",

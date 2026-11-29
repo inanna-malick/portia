@@ -319,8 +319,8 @@ def compile_machine1_cgs2_and_cardinality_organ(
     def _fit_obs_diode(Xp: torch.Tensor, Xn_list: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         return solve_fisher_reverse_bias_slot_pair(
             Xp, Xn_list, Xb, [Xp, Xn_int],
-            pos_weight=240.0, neg_weight=280.0, bg_weight=230.0, within_weight=35.0, pair_weight=0.0,
-            lam=48.0, g_pos=4.8, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-7.8,
+            pos_weight=240.0, neg_weight=320.0, bg_weight=250.0, within_weight=35.0, pair_weight=0.0,
+            lam=48.0, g_pos=4.8, g_neg=-10.8, u_pos=1.0, irls_steps=8, irls_neg_thresh=-6.8, irls_neg_mult=4.0, irls_bg_thresh=-8.4,
         )
 
     wg_d, wu_d = _fit_obs_diode(Xp_desc, [Xp_sel, Xp_zero, Xp_ambig, Xn_int, catalog])
@@ -329,8 +329,8 @@ def compile_machine1_cgs2_and_cardinality_organ(
     wg_a, wu_a = _fit_obs_diode(Xp_ambig, [Xp_desc, Xp_sel, Xp_zero, Xn_int, catalog])
     wg_r, wu_r = solve_fisher_reverse_bias_slot_pair(
         Xp_recv, [Xn_cold], Xb, [Xp_recv, Xn_cold],
-        pos_weight=240.0, neg_weight=300.0, bg_weight=250.0, within_weight=35.0, pair_weight=0.0,
-        lam=50.0, g_pos=4.6, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-8.0,
+        pos_weight=240.0, neg_weight=320.0, bg_weight=260.0, within_weight=35.0, pair_weight=0.0,
+        lam=50.0, g_pos=4.6, g_neg=-10.8, u_pos=1.0, irls_steps=8, irls_neg_thresh=-6.8, irls_neg_mult=4.0, irls_bg_thresh=-8.4,
     )
 
     r_dn_med = (
@@ -400,12 +400,38 @@ def compile_machine1_cgs2_and_cardinality_organ(
             if len(exit_rows) >= 8 and len(keep_open_rows) >= 8:
                 Xp_ex, Xn_op = X_dn_all[exit_rows], X_dn_all[keep_open_rows]
                 Xb_dn = X_dn_all[bg_dn_rows] if bg_dn_rows else Xn_op
+                # Capture live `dn_l` (`target_layer`) keep-open & non-cursor rows with `bf16`-rounded `obs` + `recv`
+                # staged upstream so `wg_ey` stays strictly silent (`< 0.02`) under `recapture_machine1_grazing`:
+                import copy as _copy
+                probe_manifest = _copy.deepcopy(v5b_base_manifest)
+                for b_nm, add_ents in (("Prefill:ToolObs", toolobs_entries), ("OrientTrunk", orient_recv_entries)):
+                    dst_l = probe_manifest.setdefault("banks", {}).setdefault(b_nm, {}).setdefault(str(up_l), [])
+                    cur_s = max((int(e["slot_hi"]) for e in dst_l), default=int(probe_manifest.get("base_intermediate_size", 0)))
+                    for e_raw in add_ents:
+                        w_cnt = len(e_raw["w_gate"])
+                        dst_l.append({
+                            "slot_lo": cur_s,
+                            "slot_hi": cur_s + w_cnt,
+                            "w_gate": torch.tensor(e_raw["w_gate"], dtype=torch.bfloat16).float().tolist(),
+                            "w_up": torch.tensor(e_raw["w_up"], dtype=torch.bfloat16).float().tolist(),
+                            "w_down": torch.tensor(e_raw["w_down"], dtype=torch.bfloat16).float().tolist(),
+                        })
+                        cur_s += w_cnt
+                live_eye_rows: dict[str, list[torch.Tensor]] = {
+                    "keep_open_cursor": [],
+                    "chitchat_keep_open_cursor": [],
+                    "orient_non_cursor": [],
+                }
+                _capture_machine1_rows(model, tokenizer, probe_manifest, up_l, locations={}, eye_rows=live_eye_rows)
+                live_eye_neg = [torch.stack(r) for r in live_eye_rows.values() if r]
+                neg_ey_list = [Xn_op, Xn_op, *live_eye_neg]
                 wg_ey, wu_ey = solve_fisher_reverse_bias_slot_pair(
-                    Xp_ex, [Xn_op, Xn_op], Xb_dn, [Xp_ex, Xn_op],
-                    pos_weight=190.0, neg_weight=260.0, bg_weight=240.0, within_weight=40.0, pair_weight=0.0,
-                    lam=52.0, g_pos=4.5, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-7.8,
+                    Xp_ex, neg_ey_list, Xb_dn, [Xp_ex, Xn_op, *live_eye_neg],
+                    pos_weight=190.0, neg_weight=340.0, bg_weight=260.0, within_weight=40.0, pair_weight=0.0,
+                    lam=52.0, g_pos=4.5, g_neg=-10.8, u_pos=1.0, irls_steps=8, irls_neg_thresh=-6.8, irls_neg_mult=4.0, irls_bg_thresh=-8.4,
                 )
-                eye_grazing = _count_grazing(Xn_op @ wg_ey)
+                all_ey_neg = torch.cat([Xn_op, *live_eye_neg], dim=0) if live_eye_neg else Xn_op
+                eye_grazing = _count_grazing(all_ey_neg.to(torch.bfloat16).float() @ wg_ey.to(torch.bfloat16).float())
                 if eye_grazing == 0:
                     final_eyelid_entries.append(_mk_entry(wg_ey, wu_ey, Xp_ex, u_final_eye, 1.85))
 
