@@ -5,12 +5,8 @@ pub(super) fn parse_and_hash_bbh_rows(
     out_json: &Path,
     is_bbh27: bool,
 ) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
-    let raw: serde_json::Value = serde_json::from_slice(&fs::read(out_json)?)?;
-    let rows = raw
-        .get("rows")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("missing `rows` array in {}", out_json.display()))?;
-    build_bbh_verdicts_from_rows(wsm_repo_dir, rows, is_bbh27, false, out_json)
+    let rows = super::super::load_scorer_rows(out_json)?;
+    build_bbh_verdicts_from_rows(wsm_repo_dir, &rows, is_bbh27, false, out_json)
 }
 
 pub(super) fn score_and_hash_bbh_mux_rows(

@@ -17,16 +17,18 @@ pub(super) fn assert_optional_finish_contract(
     };
     for (finish, expected) in [
         (None, "unknown"),
-        (Some(json!(null)), "unknown"),
-        (Some(json!("unknown")), "unknown"),
         (Some(json!("stop")), "stop"),
         (Some(json!("eos")), "stop"),
         (Some(json!("length")), "length"),
         (Some(json!("max_tokens")), "length"),
+        (Some(json!(" EOS ")), "stop"),
+        (Some(json!("\tMaX_ToKeNs\n")), "length"),
     ] {
         assert_eq!(read(finish).unwrap(), expected);
     }
     for invalid in [
+        json!(null),
+        json!("unknown"),
         json!(123),
         json!(true),
         json!([]),
@@ -36,6 +38,30 @@ pub(super) fn assert_optional_finish_contract(
         let err = read(Some(invalid)).unwrap_err().to_string();
         assert!(err.contains("finish") && err.contains(item_id), "{err}");
     }
+    fs::write(&path, r#"{"rows":[{"task":"navigate","idx":17,"ok":true,"out":"(A)","finish":null,"f\u0069nish":"stop"}]}"#).unwrap();
+    let err = read_finish(&path).unwrap_err();
+    assert!(format!("{err:#}").contains("duplicate audited field `finish`"), "{err:#}");
+}
+
+#[test]
+fn raw_mux_rows_check_duplicate_fields_in_every_supported_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mux");
+    let row = r#"{"finish":"length","finish":"stop"}"#;
+    for text in [
+        format!(r#"{{"rows":[{row}]}}"#),
+        format!("[{row}]"),
+        row.to_owned(),
+        format!("{{\"finish\":\"stop\"}}\n{row}\n"),
+    ] {
+        fs::write(&path, text).unwrap();
+        let err = load_json_rows_flexible(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate audited field `finish`"), "{err:#}");
+    }
+    let err = audited_rows::validate_generation_jsonl(&path).unwrap_err();
+    assert!(format!("{err:#}").contains("duplicate audited field `finish`"), "{err:#}");
+    fs::write(&path, r#"{"rows":[{"finish":"stop","meta":{"finish":1,"finish":2}},{"finish":"length"}]}"#).unwrap();
+    assert_eq!(load_json_rows_flexible(&path).unwrap().len(), 2);
 }
 
 #[test]

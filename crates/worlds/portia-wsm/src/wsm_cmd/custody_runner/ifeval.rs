@@ -83,6 +83,7 @@ pub(super) fn run_ifeval_custody_suite(
         run_checked_command(&mut gen_cmd, "ifeval/run_t.py")?;
     }
 
+    super::audited_rows::validate_generation_jsonl(&arm_run)?;
     let mut red_cmd = Command::new(python_bin);
     red_cmd.current_dir(&cwd).args([
         "reduce_seeded.py",
@@ -365,17 +366,6 @@ fn stage_ifeval_mux_generations(
     Ok(())
 }
 
-fn normalize_ifeval_finish_kind(val: Option<&serde_json::Value>) -> Result<String> {
-    let raw = val
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "missing or non-string `finish` in IFEval reduced row (boolean/null forbidden): {val:?}"
-            )
-        })?;
-    super::normalize_known_finish_kind(&raw.trim().to_ascii_lowercase())
-}
-
 fn parse_bool_vec_strict(
     arr: &[serde_json::Value],
     field: &str,
@@ -405,11 +395,7 @@ fn parse_and_hash_ifeval_reduced(
     score_json: &Path,
     instruction_counts: &BTreeMap<i64, usize>,
 ) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
-    let raw: serde_json::Value = serde_json::from_slice(&fs::read(score_json)?)?;
-    let rows = raw
-        .get("rows")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("missing `rows` array in {}", score_json.display()))?;
+    let rows = super::load_scorer_rows(score_json)?;
     let mut verdicts = Vec::with_capacity(rows.len());
     let mut prompt_strict_passed = 0usize;
     let mut inst_strict_passed = 0usize;
@@ -459,7 +445,8 @@ fn parse_and_hash_ifeval_reduced(
             .get("resp_sha256")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("missing `resp_sha256` in reduced IFEval row key={key}"))?;
-        let finish_kind = normalize_ifeval_finish_kind(row.get("finish"))
+        let finish = row.get("finish").with_context(|| format!("missing `finish` in reduced IFEval row key={key}"))?;
+        let finish_kind = super::normalize_known_finish_kind(finish)
             .with_context(|| format!("invalid `finish` in reduced IFEval row key={key}"))?;
         let raw_ntok = row
             .get("ntok")
@@ -527,6 +514,26 @@ mod tests {
         execute_custody_eval, setup_mock_repo_and_ckpt, CustodyEvalConfig,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn raw_ifeval_row_rejects_duplicate_fields_before_grading() {
+        let dir = tempfile::tempdir().unwrap();
+        let score = dir.path().join("score.json");
+        let counts = BTreeMap::from([(11, 1)]);
+        let fields = r#""key":11,"strict":[true],"loose":[true],"finish":" EOS ","ntok":1,"resp_sha256":"test""#;
+        fs::write(&score, format!(r#"{{"rows":[{{{fields}}}]}}"#)).unwrap();
+        assert_eq!(parse_and_hash_ifeval_reduced(&score, &counts).unwrap().0[0].finish_kind, "stop");
+        for (field, duplicate) in [
+            ("finish", r#""finish":null"#),
+            ("key", r#""key":99"#),
+            ("strict", r#""strict":[]"#),
+            ("loose", r#""loose":[false]"#),
+        ] {
+            fs::write(&score, format!(r#"{{"rows":[{{{duplicate},{fields}}}]}}"#)).unwrap();
+            let err = parse_and_hash_ifeval_reduced(&score, &counts).unwrap_err();
+            assert!(format!("{err:#}").contains(&format!("duplicate audited field `{field}`")), "{err:#}");
+        }
+    }
 
     #[test]
     fn reduced_instruction_vectors_must_match_the_pinned_prompt() {
