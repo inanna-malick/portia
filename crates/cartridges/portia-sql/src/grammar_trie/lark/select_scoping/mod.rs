@@ -457,9 +457,8 @@ pub(super) fn emit_select_scoping_rules(
         return qual_rules;
     }
 
-    let extra = if analytical && epoch_scope.required_unread_tables.is_none()
-        && !rel_specs.iter().any(|rel| rel.unscoped_wildcard_seen) {
-        analytical::emit_analytical_select(out);
+    let extra = if analytical && epoch_scope.required_unread_tables.is_none() {
+        analytical::emit_analytical_select(out, &rel_specs);
         " | analytical_select"
     } else {
         ""

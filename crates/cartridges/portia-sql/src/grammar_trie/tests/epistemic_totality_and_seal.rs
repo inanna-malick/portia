@@ -7,6 +7,22 @@ use crate::schema::TableSchema;
 use super::{cart_probed, col_new, *};
 
 #[test]
+fn operator_revision_requires_continuation_not_abstention() {
+    let names = ["parent".into()];
+    let schemas = [TableSchema::new(
+        "parent",
+        vec![col_new("id", "INTEGER", true)],
+    )];
+    let mut cart = cart_probed(&names, &schemas);
+    cart.phase.pending_write = PendingWriteObligation::PendingOperatorRevise;
+    assert!(cart.write_legal());
+    assert!(!cart.legal_modes().contains(&Mode::Abstain));
+    assert!(compile_epistemic_span_grammar(&cart, Mode::Abstain).is_err());
+    cart.phase.write_confirm = WriteConfirmState::OperatorVetoed;
+    assert_eq!(cart.legal_modes(), [Mode::Abstain]);
+}
+
+#[test]
 fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_combination() {
     let one_table = vec!["ledger_rows".to_string()];
     let empty_tables: Vec<String> = Vec::new();
@@ -101,8 +117,9 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         && (write_confirm.is_vetoed()
                                             || read_only
                                             || empty_cat
-                                            || task_phase == DiscoveryPhase::DataObserved
-                                            || pending_write != PendingWriteObligation::None);
+                                            || (pending_write != PendingWriteObligation::PendingOperatorRevise
+                                                && (task_phase == DiscoveryPhase::DataObserved
+                                                    || pending_write == PendingWriteObligation::UnresolvedRollback)));
                                     assert_eq!(
                                         modes.contains(&Mode::Abstain),
                                         expected_abstain,

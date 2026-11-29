@@ -22,6 +22,10 @@ sc_result_column : "*" | table_name "." "*" | sc_select_value col_alias_opt
 subq_limit_opt	: ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
 
 exists_subquery_stmt : subquery_stmt | K_SELECT ( K_DISTINCT | K_ALL )? "1" subq_from_sc
+physical_col : column_name | any_name "." column_name
+anal_using : K_USING "(" column_name ( "," column_name )* ")"
+anal_inner_atom : physical_col | literal_value
+anal_inner_value : ( "-" | "+" )? anal_inner_atom ( arg_arith_op anal_inner_atom )*
 subq_expr	: subq_and ( K_OR subq_and subq_or_t2 )?
 subq_or_t2	: ( K_OR subq_and ( K_OR subq_and )? )?
 subq_and	: K_NOT? subq_cmp subq_and_t1

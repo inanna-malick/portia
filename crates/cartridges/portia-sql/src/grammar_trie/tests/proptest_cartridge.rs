@@ -178,8 +178,9 @@ proptest! {
             && (vetoed
                 || read_only
                 || empty_discovered_cat
-                || task_phase == DiscoveryPhase::DataObserved
-                || pending_write != PendingWriteObligation::None);
+                || (pending_write != PendingWriteObligation::PendingOperatorRevise
+                    && (task_phase == DiscoveryPhase::DataObserved
+                        || pending_write == PendingWriteObligation::UnresolvedRollback)));
         let modes = cart.legal_modes();
         prop_assert!(!modes.is_empty());
 

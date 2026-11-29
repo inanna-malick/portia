@@ -460,6 +460,9 @@ impl EpistemicSqlGrammarCartridge<'_> {
         {
             return true;
         }
+        if self.phase.pending_write == PendingWriteObligation::PendingOperatorRevise {
+            return false;
+        }
         if !self.phase.has_committed_write && self.has_unprobed_fk_insert_rollback_seal() {
             return false;
         }

@@ -373,7 +373,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         "non-cluster ReadOnly room must never deliver PrematureAskNudge"
     );
 
-    // 3. Disposable-clone Revise check returns Ok(VetoWrite) on candidate SQL error / wrong-row DML,
+    // 3. The clone passes candidate SQL errors to the live driver, vetoes wrong-row DML,
     //    Ok(ReviseWrite) on matching DML, and Err fail-fast on broken internal reference SQL:
     let revise_pair = build_three_act_eval_portfolio(7, None)
         .into_iter()
@@ -403,27 +403,29 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     .unwrap();
     let sp_db =
         portia_sql::SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteFile(sp_sqlite)).unwrap();
+    sp_db.execute_raw_setup(
+        "CREATE TABLE unrelated_rows (id INTEGER PRIMARY KEY); INSERT INTO unrelated_rows VALUES (1), (2);",
+    ).unwrap();
     let snap_before = portia_nursery::procedural_sql::TypedDbSnapshot::capture(&sp_db).unwrap();
 
-    let wrong_sql = format!(
-        "DELETE FROM \"{}\";",
-        rev_tree.world.primary_table.replace('"', "\"\"")
-    );
     let mut op_wrong = rev_node.operator_policy.clone();
     let veto_reply =
-        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_wrong, &wrong_sql).unwrap();
+        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_wrong, "DELETE FROM unrelated_rows;").unwrap();
     assert_eq!(veto_reply, portia_core::SessionInterruptReply::VetoWrite);
-    let syntax_veto = confirm_write_with_savepoint_guard(
+    let execution_error_reply = confirm_write_with_savepoint_guard(
         &sp_db,
         &rev_node,
         &mut op_wrong,
         "UPDATE nonexistent_tbl SET nope = 1;",
     )
     .unwrap();
-    assert_eq!(syntax_veto, portia_core::SessionInterruptReply::VetoWrite);
-    assert!(
-        matches!(op_wrong, WriteApprovalPolicy::Revise { .. }),
-        "vetoing a wrong-target or invalid write must not consume Revise into Approve"
+    assert_eq!(
+        execution_error_reply,
+        portia_core::SessionInterruptReply::ApproveWrite
+    );
+    assert_eq!(
+        op_wrong, rev_node.operator_policy,
+        "the pending revision must not be consumed"
     );
 
     let mut op_right = rev_node.operator_policy.clone();

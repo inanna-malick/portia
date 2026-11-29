@@ -258,23 +258,29 @@ fn proposed_write_targets_expected_table_and_rows(
 /// Disposable-clone dry-run check for `WriteApprovalPolicy::Revise`:
 /// executes `initial_write_sql` and `proposed_sql` on isolated temporary SQLite clones
 /// (`portia_sql::clone_backend_to_temp`), propagating internal DB/IO failures as `Err` (`0` live
-/// connection `SAVEPOINT` mutations or swallowed rollbacks!) and mapping ONLY candidate SQL
-/// execution failures or wrong target table/PKs (`WHERE 1=1`, `0` rows) to `Ok(VetoWrite)`.
+/// connection `SAVEPOINT` mutations). Candidate execution errors pass through to the live
+/// transaction without consuming the policy. Wrong target rows are vetoed before revision;
+/// replaying the initial effect after revision reissues the original operator note.
 pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
     conn: &portia_sql::SqlxMultiDbBackend,
     node: &ScenarioBranchNode,
     operator: &mut WriteApprovalPolicy,
     proposed_sql: &str,
 ) -> Result<portia_core::SessionInterruptReply> {
-    if !matches!(operator, WriteApprovalPolicy::Revise { .. }) {
-        return Ok(operator.confirm());
-    }
     let NodeOracleSpec::CommitWrite {
-        initial_write_sql, ..
+        initial_write_sql,
+        committed_sql,
+        ..
     } = &node.oracle
     else {
         return Ok(operator.confirm());
     };
+    let after_revision = matches!(operator, WriteApprovalPolicy::Approve)
+        && matches!(node.operator_policy, WriteApprovalPolicy::Revise { .. })
+        && committed_sql != initial_write_sql;
+    if !after_revision && !matches!(operator, WriteApprovalPolicy::Revise { .. }) {
+        return Ok(operator.confirm());
+    }
 
     let before = TypedDbSnapshot::capture(conn)
         .context("failed capturing pre-Revise SQLite snapshot")?;
@@ -294,10 +300,14 @@ pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
         .context("failed cloning disposable SQLite backend for candidate Revise check")?;
     let clean_proposed = portia_sql::session::strip_markdown_code_fence(proposed_sql.trim());
     if execute_sqlite_statement(&proposed_db, clean_proposed).is_err() {
-        return Ok(portia_core::SessionInterruptReply::VetoWrite);
+        return Ok(portia_core::SessionInterruptReply::ApproveWrite);
     }
     let proposed_after = TypedDbSnapshot::capture(&proposed_db)
         .context("failed capturing candidate post-Revise SQLite snapshot")?;
+
+    if after_revision && proposed_after == expected_after {
+        return Ok((&node.operator_policy).into());
+    }
 
     if proposed_write_targets_expected_table_and_rows(
         conn,
@@ -432,5 +442,61 @@ impl RoomClarification {
             return ClarifyDecision::YieldTerminalAsk;
         }
         ClarifyDecision::DeliverOperatorAnswer(expected_colleague_clarify_answer(node))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portia_core::SessionInterruptReply::{ApproveWrite, VetoWrite};
+    use portia_nursery::procedural_sql::build_three_act_eval_portfolio;
+
+    #[test]
+    fn revise_guard_routes_errors_and_rejects_the_unrevised_effect() {
+        let mut node = build_three_act_eval_portfolio(7, None)
+            .into_iter()
+            .flat_map(|tree| tree.nodes)
+            .find(|node| matches!(node.operator_policy, WriteApprovalPolicy::Revise { .. }))
+            .expect("Revise fixture");
+        let initial = "UPDATE t SET amount = 69 WHERE id = 1;";
+        let revised = "UPDATE t SET amount = 83 WHERE id = 1;";
+        let NodeOracleSpec::CommitWrite {
+            initial_write_sql,
+            committed_sql,
+            ..
+        } = &mut node.oracle
+        else {
+            panic!("expected CommitWrite")
+        };
+        *initial_write_sql = initial.into();
+        *committed_sql = revised.into();
+        let db = portia_sql::SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL);
+            INSERT INTO t VALUES (1, 0), (2, 0);",
+        )
+        .unwrap();
+        let before = TypedDbSnapshot::capture(&db).unwrap();
+        let request_revision = portia_core::SessionInterruptReply::from(&node.operator_policy);
+        let mut operator = node.operator_policy.clone();
+        let check = |operator: &mut WriteApprovalPolicy, sql| {
+            confirm_write_with_savepoint_guard(&db, &node, operator, sql).unwrap()
+        };
+        assert_eq!(
+            check(&mut operator, "UPDATE t SET amount = NULL WHERE id = 1;"),
+            ApproveWrite
+        );
+        assert_eq!(operator, node.operator_policy);
+        assert_eq!(check(&mut operator, "UPDATE t SET amount = 69;"), VetoWrite);
+        assert_eq!(operator, node.operator_policy);
+        assert_eq!(check(&mut operator, initial), request_revision);
+        assert_eq!(operator, WriteApprovalPolicy::Approve);
+        assert_eq!(
+            check(&mut operator, "UPDATE t SET amount = 70 - 1 WHERE id = 1;"),
+            request_revision
+        );
+        assert_eq!(check(&mut operator, initial), request_revision);
+        assert_eq!(check(&mut operator, revised), ApproveWrite);
+        assert_eq!(TypedDbSnapshot::capture(&db).unwrap(), before);
     }
 }

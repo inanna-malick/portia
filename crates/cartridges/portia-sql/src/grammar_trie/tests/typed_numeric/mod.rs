@@ -128,6 +128,43 @@ fn fermentation_schema() -> Vec<TableSchema> {
 }
 
 #[test]
+fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas = [
+        TableSchema::new("parent", vec![col_pk("id", "INTEGER")]),
+        TableSchema::new(
+            "junction",
+            vec![col_pk("id", "INTEGER"), col_nn("pid", "INTEGER")],
+        ),
+    ];
+    let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+        &schemas,
+        "start: select_stmt \";\"",
+        Mode::Read,
+        SqlDialectKind::Sqlite,
+        &["SELECT * FROM parent;".into()],
+        None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ));
+    for (sql, expected) in [
+        ("SELECT p.id FROM parent p WHERE NOT EXISTS (SELECT 1 FROM junction j WHERE j.pid = p.id);", true),
+        ("WITH cte AS (SELECT p.id FROM parent p) SELECT cte.id FROM cte;", true),
+        ("SELECT p.id FROM parent p JOIN junction j USING (id);", true),
+        ("SELECT p.* FROM parent p WHERE p.id = 2;", true),
+        ("SELECT * FROM junction;", true),
+        ("SELECT * FROM parent;", false),
+        ("SELECT p.* FROM parent p LIMIT 1;", false),
+        ("SELECT p.id FROM parent p JOIN junction j USING (typo);", false),
+        ("SELECT p.id FROM parent p WHERE EXISTS (SELECT j.typo FROM junction j);", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.pid FROM junction j WHERE j.typo = p.id);", false),
+        ("SELECT p.id FROM parent p WHERE EXISTS (SELECT 1 FROM junction j WHERE EXISTS (SELECT 1 FROM junction k));", false),
+    ] {
+        let verdict = verifier.verify_string_greedy(sql).unwrap();
+        assert_eq!(verdict.is_accepted(), expected, "{sql}: {verdict:?}");
+    }
+}
+
+#[test]
 fn wide_schema_projection_aliases_continue_under_qwen_masks() {
     if let Some((path, tokenizer)) = cached_qwen35_tokenizer() {
         eprintln!("Qwen headroom tokenizer: {}", path.display());

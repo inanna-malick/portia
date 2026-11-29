@@ -325,7 +325,8 @@ impl ShadowSqliteEpistemicModel {
         let abstain_ok = !post_commit_sealed
             && (self.operator_vetoed
                 || self.write_policy.is_read_only()
-                || ((self.task_write_executed || !unprobed_fk_insert_seal)
+                || (self.pending_write != crate::PendingWriteObligation::PendingOperatorRevise
+                    && (self.task_write_executed || !unprobed_fk_insert_seal)
                     && (data_observed || pending)));
         let read_ok = if self.operator_vetoed { any_probed && self.task_write_executed && unverified_write } else { any_probed
             && !((repeat_exhausted || relations_saturated)

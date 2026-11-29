@@ -556,6 +556,37 @@ fn analytical_names_and_window_offsets_match_the_binder() {
 }
 
 #[test]
+fn analytical_correlated_subqueries_and_using_return_expected_rows() {
+    let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY, kind INTEGER NOT NULL);
+        CREATE TABLE junction (id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, pid INTEGER);
+        INSERT INTO parent VALUES (1, 4), (2, 5);
+        INSERT INTO junction VALUES (2, 5, 1);",
+    )
+    .unwrap();
+    let schemas = db.discover_schemas().unwrap();
+    let verifier = analytical_read_verifier(
+        &schemas,
+        SqlDialectKind::Sqlite,
+        portia_sql::ReadGrammarTier::AnalyticalWithCteAndAliases,
+    );
+    for (sql, id) in [
+        ("SELECT p.id FROM parent p WHERE NOT EXISTS (SELECT 1 FROM junction j WHERE j.pid = p.id);", 2),
+        ("SELECT p.id FROM parent p WHERE p.kind > 0 AND EXISTS (SELECT j.id FROM junction AS j WHERE j.pid = p.id);", 1),
+        ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT j.pid FROM junction j WHERE j.pid = p.id);", 2),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.pid FROM junction j JOIN parent q USING (id, kind) JOIN parent r ON r.id = q.id WHERE j.pid = p.id);", 1),
+        ("SELECT a.id FROM parent a JOIN junction b USING (id);", 2),
+    ] {
+        let verdict = verifier.verify_string_greedy(sql).unwrap();
+        assert!(verdict.is_accepted(), "{sql}: {verdict:?}");
+        assert!(matches!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap(), BoundSqlStatement::Read(_)));
+        let rows = db.query_readonly(sql, SqlQueryBudget::default(), None).unwrap().rows;
+        assert_eq!(serde_json::json!(rows), serde_json::json!([[id]]), "{sql}");
+    }
+}
+
+#[test]
 fn analytical_read_join_frames_and_cte_shadowing() {
     let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
     for dialect in [
