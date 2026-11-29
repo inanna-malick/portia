@@ -80,24 +80,24 @@ fn emit_capped_projection(
 pub(super) fn emit_subquery(
     out: &mut String,
     prefix: &str,
+    single_expr: &str,
     projections: [&str; 3],
     [predicate, group, having, agg_having]: [&str; 4],
     ordering: [&str; 3],
 ) {
-    let query = format!("{prefix}subquery_stmt");
     let sub = format!("{prefix}subq_");
     let from = ["sc", "agg", "grp"].map(|kind| format!("{sub}from_{kind}"));
     emit_capped_projection(
         out,
-        &query,
+        &format!("{sub}exists_list"),
         &sub,
         6,
         projections,
         from.each_ref().map(String::as_str),
     );
-    if !prefix.is_empty() {
-        let _ = writeln!(out, "{prefix}exists_subquery_stmt: {query} | K_SELECT ( K_DISTINCT | K_ALL )? \"1\" {sub}from_sc");
-    }
+    let aggregate = projections[1];
+    let _ = writeln!(out, "{prefix}exists_subquery_stmt: {sub}exists_list | K_SELECT ( K_DISTINCT | K_ALL )? \"1\" {sub}from_sc");
+    let _ = writeln!(out, "{prefix}subquery_stmt: K_SELECT ( K_DISTINCT | K_ALL )? ( {single_expr} {sub}from_sc | {aggregate} {sub}from_agg )");
     let _ = writeln!(out, "{sub}source: K_FROM {prefix}join_clause ( K_WHERE {predicate} )?\n{sub}group: K_GROUP K_BY {group} ( \",\" {group} ){{0,4}} ( K_HAVING {having} )?");
     for (kind, term) in ["sc", "agg", "any"].into_iter().zip(ordering) {
         let _ = writeln!(

@@ -127,9 +127,10 @@ pub(super) fn emit_full_scoped_select_exprs(
     p_sc: &str,
     typing: &ScopedColumnTyping,
     wildcard_qual: &str,
+    correlated: bool,
 ) {
-    emit_scoped_expr_family(out, p, typing, true, true);
-    emit_scoped_expr_family(out, p_sc, typing, true, false);
+    emit_expr_family(out, p, typing, true, true, correlated);
+    emit_expr_family(out, p_sc, typing, true, false, correlated);
     emit_agg_expr_rules(out, p, p_sc, typing);
     let _ = writeln!(
         out,
@@ -162,6 +163,17 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
     typing: &ScopedColumnTyping,
     include_proj: bool,
     allow_agg: bool,
+) {
+    emit_expr_family(out, p, typing, include_proj, allow_agg, false);
+}
+
+fn emit_expr_family(
+    out: &mut String,
+    p: &str,
+    typing: &ScopedColumnTyping,
+    include_proj: bool,
+    allow_agg: bool,
+    correlated: bool,
 ) {
     super::super::scalar_args::emit_scalar_args(out, p, typing, allow_agg, include_proj);
     let has_num = typing.num_col_ref_rhs.is_some();
@@ -292,21 +304,21 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
             "{p}and_t1 : ( K_AND {p}not_expr {p}and_t2 )?\n",
             "{p}and_t2 : ( K_AND {p}not_expr {p}and_t3 )?\n",
             "{p}and_t3 : ( K_AND {p}not_expr )?\n",
-            "{p}not_expr : K_NOT? {p}cmp_expr\n",
+            "{p}not_expr : K_NOT? ( {p}cmp_expr{extra} )\n",
             "{p}non_str_expr : {p}non_str_or\n",
             "{p}non_str_or : {p}non_str_and {p}or_t1\n",
             "{p}non_str_and : {p}non_str_not {p}and_t1\n",
             "{p}non_str_not : K_NOT {p}cmp_expr | {p}non_str_cmp\n",
-            "{p}gen_cmp_tail : cmp_op {p}add_expr | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}add_expr K_AND {p}add_expr | IN_OP \"(\" ( subquery_stmt | {p}expr ( \",\" {p}expr )* ) \")\"\n",
-            "{p}num_cmp_tail : cmp_op {p}non_str_add | IS_PRED | BETWEEN_OP {p}non_str_add K_AND {p}non_str_add | IN_OP \"(\" ( subquery_stmt | {p}non_str_expr ( \",\" {p}non_str_expr )* ) \")\"\n",
-            "{p}str_cmp_tail : cmp_op {p}non_num_add | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}non_num_add K_AND {p}non_num_add | IN_OP \"(\" ( subquery_stmt | {p}expr ( \",\" {p}expr )* ) \")\"\n",
+            "{p}gen_cmp_tail : cmp_op {p}add_expr | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}add_expr K_AND {p}add_expr | IN_OP \"(\" ( {subquery} | {p}expr ( \",\" {p}expr )* ) \")\"\n",
+            "{p}num_cmp_tail : cmp_op {p}non_str_add | IS_PRED | BETWEEN_OP {p}non_str_add K_AND {p}non_str_add | IN_OP \"(\" ( {subquery} | {p}non_str_expr ( \",\" {p}non_str_expr )* ) \")\"\n",
+            "{p}str_cmp_tail : cmp_op {p}non_num_add | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}non_num_add K_AND {p}non_num_add | IN_OP \"(\" ( {subquery} | {p}expr ( \",\" {p}expr )* ) \")\"\n",
             "{p}arith_op_expr : ( \"-\" | \"+\" ) {p}arith_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )* ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
             "              | {p}arith_atom ( \"*\" | \"/\" | \"%\" ) {p}arith_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )* ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
             "              | {p}arith_atom ( \"+\" | \"-\" ) {p}arith_mul ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
             "{p}arith_mul : {p}arith_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )*\n",
             "{p}case_expr : K_CASE ( WHEN_HEAD {p}expr K_THEN {p}expr | {p}expr K_WHEN {p}expr K_THEN {p}expr ) ( K_WHEN {p}expr K_THEN {p}expr )* ( K_ELSE {p}expr )? K_END\n",
-            "{p}arith_atom : non_str_literal | {p}function_call{col_piece} | \"(\" {p}expr \")\" | CAST_OPEN {p}arg1_value K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr\n",
-            "{p}non_col_other_atom : non_str_literal | {p}function_call | \"(\" {p}expr \")\" | CAST_OPEN {p}arg1_value K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr\n",
+            "{p}arith_atom : non_str_literal | {p}function_call{col_piece} | \"(\" {p}expr \")\" | CAST_OPEN {p}arg1_value K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | scalar_subquery | {p}case_expr\n",
+            "{p}non_col_other_atom : non_str_literal | {p}function_call | \"(\" {p}expr \")\" | CAST_OPEN {p}arg1_value K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | scalar_subquery | {p}case_expr\n",
             "{p}gen_non_str : {p}arith_op_expr | {p}other_atom\n",
             "{p}concat_lhs : {p}arith_op_expr | {p}atom_expr\n",
             "{p}concat_t4 : ( \"||\" {p}concat_lhs )?\n",
@@ -316,10 +328,12 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
             "{p}concat_expr : {p}concat_lhs \"||\" {p}concat_lhs {p}concat_t1\n",
             "{p}str_val_expr : STRING_LITERAL{str_piece} | {p}concat_expr\n",
             "{p}non_num_add : {p}str_val_expr | {p}gen_non_str\n",
-            "{p}atom_expr : literal_value | {p}function_call{str_piece}{col_piece} | \"(\" {p}expr \")\" | CAST_OPEN {p}arg1_value K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr"
+            "{p}atom_expr : literal_value | {p}function_call{str_piece}{col_piece} | \"(\" {p}expr \")\" | CAST_OPEN {p}arg1_value K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | scalar_subquery | {p}case_expr"
         ),
         p = p,
         col_piece = arith_col_piece,
+        extra = if correlated { " | EXISTS_OPEN anal_inner_exists \")\"" } else { "" },
+        subquery = if correlated { "subquery_stmt | anal_inner_scalar" } else { "subquery_stmt" },
         str_piece = str_func_piece,
     );
 
@@ -336,7 +350,7 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
                 "                | {p}proj_atom ( \"+\" | \"-\" ) {p}arith_mul ( ( \"+\" | \"-\" ) {p}arith_mul )* {p}concat_t1\n",
                 "                | {p}proj_atom \"||\" {p}concat_lhs {p}concat_t1\n",
                 "{p}proj_gen_add\t: {p}proj_op_add | {p}proj_other_atom\n",
-                "{p}proj_non_col_atom : {p}function_call{str_piece} | \"(\" {p}proj_expr \")\" | CAST_OPEN {p}arg1_value K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr"
+                "{p}proj_non_col_atom : {p}function_call{str_piece} | \"(\" {p}proj_expr \")\" | CAST_OPEN {p}arg1_value K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | scalar_subquery | {p}case_expr"
             ),
             p = p,
             str_piece = str_func_piece,

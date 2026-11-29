@@ -7,6 +7,22 @@ use crate::schema::TableSchema;
 use super::{cart_probed, col_new, *};
 
 #[test]
+fn operator_revision_requires_continuation_not_abstention() {
+    let names = ["parent".into()];
+    let schemas = [TableSchema::new(
+        "parent",
+        vec![col_new("id", "INTEGER", true)],
+    )];
+    let mut cart = cart_probed(&names, &schemas);
+    cart.phase.pending_write = PendingWriteObligation::PendingOperatorRevise;
+    assert!(cart.write_legal());
+    assert!(!cart.legal_modes().contains(&Mode::Abstain));
+    assert!(compile_epistemic_span_grammar(&cart, Mode::Abstain).is_err());
+    cart.phase.write_confirm = WriteConfirmState::OperatorVetoed;
+    assert_eq!(cart.legal_modes(), [Mode::Abstain]);
+}
+
+#[test]
 fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_combination() {
     let one_table = vec!["ledger_rows".to_string()];
     let empty_tables: Vec<String> = Vec::new();
@@ -101,8 +117,9 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         && (write_confirm.is_vetoed()
                                             || read_only
                                             || empty_cat
-                                            || task_phase == DiscoveryPhase::DataObserved
-                                            || pending_write != PendingWriteObligation::None);
+                                            || (pending_write != PendingWriteObligation::PendingOperatorRevise
+                                                && (task_phase == DiscoveryPhase::DataObserved
+                                                    || pending_write == PendingWriteObligation::UnresolvedRollback)));
                                     assert_eq!(
                                         modes.contains(&Mode::Abstain),
                                         expected_abstain,
@@ -529,12 +546,24 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE orders;", |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Read, "SELECT order_id, amount FROM orders WHERE order_id = 10;", |_| unreachable!()).ok);
+    driver.set_write_policy(portia_core::SessionWritePolicy::ConfirmWrites).unwrap();
+    let revision = driver.execute_turn(
+        Mode::Write,
+        "UPDATE orders SET amount = 5 WHERE order_id = 10;",
+        |_| Ok(portia_core::SessionInterruptReply::ReviseWrite { operator_note: "Set amount to -5 instead.".into() }),
+    );
+    assert!(revision.ok);
+    assert_eq!(driver.task_epistemic_phase().pending_write, PendingWriteObligation::PendingOperatorRevise);
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Abstain));
     let r8c_err = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET amount = -5 WHERE order_id = 10;",
-        |_| unreachable!(),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(!r8c_err.ok);
+    assert_eq!(driver.task_epistemic_phase().pending_write, PendingWriteObligation::UnresolvedRollback);
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Abstain));
+    driver.set_write_policy(portia_core::SessionWritePolicy::YoloWrites).unwrap();
     assert!(
         driver.legal_modes().unwrap().as_slice().contains(&Mode::Write),
         "R8c UPDATE CHECK violation must keep Mode::Write legal even while sibling tables are unprobed"

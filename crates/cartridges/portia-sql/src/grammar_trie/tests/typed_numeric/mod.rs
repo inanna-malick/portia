@@ -128,6 +128,80 @@ fn fermentation_schema() -> Vec<TableSchema> {
 }
 
 #[test]
+fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas = [
+        TableSchema::new("parent", vec![col_pk("id", "INTEGER")]),
+        TableSchema::new(
+            "junction",
+            vec![col_pk("id", "INTEGER"), col_nn("pid", "INTEGER")],
+        ),
+    ];
+    let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+        &schemas,
+        "start: select_stmt \";\"",
+        Mode::Read,
+        SqlDialectKind::Sqlite,
+        &["SELECT * FROM parent;".into()],
+        None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ));
+    for (sql, expected) in [
+        ("SELECT p.id FROM parent p WHERE NOT EXISTS (SELECT 1 FROM junction j WHERE j.pid = p.id);", true),
+        ("WITH cte AS (SELECT p.id FROM parent p) SELECT cte.id FROM cte;", true),
+        ("WITH cte AS (SELECT p.id FROM parent p) SELECT * FROM cte;", true),
+        ("WITH cte AS (SELECT id FROM parent) SELECT p.* FROM junction p;", true),
+        ("WITH cte AS (SELECT id FROM junction) SELECT p.* FROM parent p;", false),
+        ("WITH parent AS (SELECT id FROM junction) SELECT * FROM parent;", true),
+        ("WITH PARENT AS (SELECT id FROM junction) SELECT * FROM parent;", true),
+        ("WITH PaReNt AS (SELECT id FROM junction) SELECT * FROM parent;", false),
+        ("WITH parent AS (SELECT j.id FROM junction j) SELECT parent.* FROM parent;", true),
+        ("WITH q AS (SELECT id FROM junction), parent AS (SELECT id FROM q) SELECT * FROM parent;", true),
+        ("WITH q AS (SELECT id FROM junction), r AS (SELECT id FROM q), parent AS (SELECT id FROM r) SELECT parent.* FROM parent;", true),
+        ("WITH other AS (SELECT id FROM junction) SELECT * FROM parent;", false),
+        ("WITH cte AS (SELECT id FROM junction) SELECT * FROM PaReNt;", false),
+        ("WITH cte AS (SELECT p.* FROM parent p) SELECT id FROM cte;", false),
+        ("SELECT p.id FROM parent p JOIN junction j USING (id);", true),
+        ("SELECT p.* FROM parent p WHERE p.id = 2;", true),
+        ("SELECT * FROM junction;", true),
+        ("SELECT * FROM parent;", false),
+        ("SELECT p.* FROM parent p LIMIT 1;", false),
+        ("SELECT p.id FROM parent p JOIN junction j USING (typo);", false),
+        ("SELECT p.id FROM parent p WHERE EXISTS (SELECT j.typo FROM junction j);", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.pid FROM junction j WHERE j.typo = p.id);", false),
+        ("SELECT p.id FROM parent p WHERE EXISTS (SELECT 1 FROM junction j WHERE EXISTS (SELECT 1 FROM junction k));", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT * FROM junction);", false),
+        ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT junction.* FROM junction);", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT id, pid FROM junction);", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.id, j.pid FROM junction j);", false),
+        ("SELECT p.id FROM parent p WHERE (p.id) IN (SELECT (j.id), j.pid FROM junction j);", false),
+        ("SELECT p.id FROM parent p WHERE p.id + 0 IN (SELECT (j.*) FROM junction j);", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT (j.pid) FROM junction j WHERE j.id IN (SELECT k.id FROM junction k));", false),
+        ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT * FROM junction j);", false),
+    ] {
+        let verdict = verifier.verify_string_greedy(sql).unwrap();
+        assert_eq!(verdict.is_accepted(), expected, "{sql}: {verdict:?}");
+    }
+}
+
+#[test]
+fn analytical_inner_columns_require_catalog_metadata() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+        &[TableSchema::new("parent", vec![]), TableSchema::new("junction", vec![])],
+        "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ));
+    for sql in [
+        "SELECT * FROM parent p JOIN junction j USING (made_up);",
+        "SELECT * FROM parent p WHERE EXISTS (SELECT j.made_up FROM junction j);",
+        "SELECT * FROM parent p WHERE p.made_up IN (SELECT j.made_up FROM junction j);",
+    ] {
+        assert!(!verifier.verify_string_greedy(sql).unwrap().is_accepted(), "{sql}");
+    }
+}
+
+#[test]
 fn wide_schema_projection_aliases_continue_under_qwen_masks() {
     if let Some((path, tokenizer)) = cached_qwen35_tokenizer() {
         eprintln!("Qwen headroom tokenizer: {}", path.display());
@@ -226,6 +300,28 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
                 check(&sql, accepted);
             }
             check("SELECTx.val_0_0 FROM tab_0;", false);
+        }
+        if tables >= 16 && !shared {
+            let grammar = specialize_portable_lark_for_schemas_with_tier(
+                &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite,
+                &["SELECT * FROM tab_0;".into()], None, ReadGrammarTier::AnalyticalWithCteAndAliases,
+            );
+            let verifier = GrammarVerifier::new(
+                tokenizer.clone(), GrammarUnderTest::Lark(extract_lark(grammar)),
+            ).unwrap();
+            for (case, sql) in [
+                ("NOT EXISTS / USING", "SELECT p.val_0_0 FROM tab_0 p WHERE NOT EXISTS (SELECT 1 FROM tab_1 j JOIN tab_1 k USING (val_1_0) WHERE j.val_1_0 = p.val_0_0);"),
+                ("scalar IN", "SELECT p.val_0_0 FROM tab_0 p WHERE (p.val_0_0 + 0) IN (SELECT (j.val_1_0) FROM tab_1 j WHERE j.val_1_0 = p.val_0_0);"),
+                ("shadowing CTE", "WITH tab_0 AS (SELECT val_1_0 FROM tab_1) SELECT tab_0.* FROM tab_0;"),
+                ("declared CTE column", "WITH q AS (SELECT val_1_0 AS fresh FROM tab_1) SELECT q.fresh FROM q;"),
+            ] {
+                let verdict = verifier.verify_str_with_item_ceiling(sql, ITEM_CEILING)
+                    .unwrap_or_else(|err| panic!("{tables}x{columns} post-wildcard {case}: {err}"));
+                let lark_bpe_proptest::TraceVerdict::Accepted { max_step_items, .. } = verdict else {
+                    panic!("{tables}x{columns} {case}: {verdict:?}");
+                };
+                eprintln!("{tables}x{columns} post-wildcard {case}: peak {max_step_items} items");
+            }
         }
     }
 }

@@ -335,46 +335,17 @@ pub(super) const fn cast_type_rule_for_dialect(dialect: SqlDialectKind) -> &'sta
     }
 }
 
-/// Emit bounded ASCII `IDENTIFIER` (63 bytes on PostgreSQL, 64 otherwise) for aliases and 0-column
-/// untyped table fallbacks, excluding every unquoted keyword in [`PORTABLE_SQL_RESERVED_KEYWORDS`]
-/// plus glued clause keywords (`ORDERBY`, `GROUPBY`, `LEFTJOIN`, etc.).
-pub(super) fn compile_non_reserved_identifier_terminal(dialect: SqlDialectKind) -> String {
-    use std::fmt::Write as _;
-    let tail = if dialect == SqlDialectKind::Postgres {
-        62
-    } else {
-        63
-    };
+/// Emit cyclic `O(1)` Kleene-`*` ASCII `IDENTIFIER` and `QUOTED_IDENT` terminals for aliases and
+/// 0-column untyped table fallbacks, excluding every unquoted keyword in
+/// [`PORTABLE_SQL_RESERVED_KEYWORDS`] plus glued clause keywords (`ORDERBY`, `GROUPBY`, etc.).
+/// Dialect byte-width limits (such as PostgreSQL `NAMEDATALEN` 63-byte identifiers) are enforced
+/// post-parse in `bound_sql::scope_cols::check_identifier_widths` rather than unrolling DFA states.
+pub(super) fn compile_non_reserved_identifier_terminal(_dialect: SqlDialectKind) -> String {
     let kw_union = PORTABLE_SQL_RESERVED_KEYWORDS.join("|");
     const IDENT_UPPER_KW_GLUE: &str = "CROSSJOIN|DELETE|DENSE_RANK|EXCEPT|GROUPBY|HAVING|INNERJOIN|INSERT|INTERSECT|JOIN|LEFTJOIN|LIMIT|NATURALJOIN|OFFSET|ORDERBY|RIGHTJOIN|ROW_NUMBER|SELECT|SET|UNION|UPDATE|VALUES|WHERE";
-    let mut terminals = format!(
-        "IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]{{0,{tail}}}/ & ~/(?i:(?:{kw_union}|tables|columns|updat|inser|delet|selec|orderby|groupby|leftjoin|rightjoin|innerjoin|crossjoin|naturaljoin))/ & ~/(?:{IDENT_UPPER_KW_GLUE})[a-zA-Z0-9_]*/"
-    );
-    if dialect != SqlDialectKind::Postgres {
-        terminals.push_str("\nQUOTED_IDENT: /\"(?:[^\"\\r\\n]|\"\")+\"/");
-        return terminals;
-    }
-    terminals.push_str(concat!(
-        "\nPG_CHAR1: /[\\x01-\\x09\\x0B-\\x0C\\x0E-\\x21\\x23-\\x7F]|\"\"/\n",
-        "PG_CHAR2: /[\\x{80}-\\x{7FF}]/\n",
-        "PG_CHAR3: /[\\x{800}-\\x{FFFF}]/\n",
-        "PG_CHAR4: /[\\x{10000}-\\x{10FFFF}]/\n",
-    ));
-    for budget in 1usize..=63 {
-        let _ = write!(terminals, "PG_IDENT{budget}: ");
-        for width in 1..=budget.min(4) {
-            if width > 1 {
-                terminals.push_str(" | ");
-            }
-            let _ = write!(terminals, "PG_CHAR{width}");
-            if width < budget {
-                let _ = write!(terminals, " PG_IDENT{}?", budget - width);
-            }
-        }
-        terminals.push('\n');
-    }
-    terminals.push_str(r#"QUOTED_IDENT: /"/ PG_IDENT63 /"/"#);
-    terminals
+    format!(
+        "IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]*/ & ~/(?i:(?:{kw_union}|tables|columns|updat|inser|delet|selec|orderby|groupby|leftjoin|rightjoin|innerjoin|crossjoin|naturaljoin))/ & ~/(?:{IDENT_UPPER_KW_GLUE})[a-zA-Z0-9_]*/\nQUOTED_IDENT: /\"(?:[^\"\\r\\n]|\"\")+\"/"
+    )
 }
 
 /// Compile a deduplicated list of schema identifiers into a terminal definition under `dialect`
