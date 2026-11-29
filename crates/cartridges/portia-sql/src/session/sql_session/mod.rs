@@ -31,6 +31,24 @@ pub use types::{
     DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };
 use epoch_state::CachedCatalogMetadata;
+use crate::backend::SqlCancellation;
+
+struct OperationCancellation<'a> {
+    oneshot: &'a AtomicBool,
+    external: Option<&'a AtomicBool>,
+}
+
+impl SqlCancellation for OperationCancellation<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.oneshot.is_cancelled() || self.external.is_some_and(SqlCancellation::is_cancelled)
+    }
+}
+
+impl Drop for OperationCancellation<'_> {
+    fn drop(&mut self) {
+        self.oneshot.store(false, Ordering::Release);
+    }
+}
 
 /// Schema-agnostic multi-database session driver (`SQLite` + `PostgreSQL` + `MySQL`).
 pub struct LiveSqlSessionDriver {
@@ -356,10 +374,13 @@ impl LiveSqlSessionDriver {
     }
 
     pub fn interrupt_handle(&self) -> DriverInterruptHandle {
-        self.oneshot_interrupt.store(false, Ordering::SeqCst);
         DriverInterruptHandle {
             armed: Arc::clone(&self.oneshot_interrupt),
         }
+    }
+
+    fn operation_cancellation(&self) -> OperationCancellation<'_> {
+        OperationCancellation { oneshot: &self.oneshot_interrupt, external: self.cancel_flag.as_deref() }
     }
 
     pub fn set_read_only(&mut self, read_only: bool) -> Result<()> {

@@ -12,7 +12,6 @@ use crate::{GuardedWriteError, PendingWriteObligation, SqlDialectKind};
 use anyhow::Result;
 use portia_core::{Mode, SessionInterruptReply, SessionWritePolicy};
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
 
 impl LiveSqlSessionDriver {
     pub(super) fn exec_write(
@@ -147,16 +146,15 @@ impl LiveSqlSessionDriver {
 
         let pre_db_version = self.db_version;
         let write_res = {
-            let cancel_ref = self.active_cancel_flag();
+            let cancellation = self.operation_cancellation();
             self.backend.execute_guarded_write_qualified(
                 sql,
                 &target_ref,
                 sql_write_op,
                 self.task.write_confirm,
-                Some(cancel_ref),
+                Some(&cancellation),
             )
         };
-        let _ = self.oneshot_interrupt.swap(false, Ordering::SeqCst);
         self.task.ask_latch.on_db_step();
 
         match write_res {

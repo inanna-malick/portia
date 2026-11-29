@@ -93,8 +93,14 @@ pub fn sealed_mode_empty_payload_spec(mode: Mode) -> GrammarCartridgeSpec {
 /// is sampled, guaranteeing an environment error never falls open to `Unconstrained`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedTurnGrammar {
-    pub legal_modes: LegalModeSet,
+    legal_modes: LegalModeSet,
     specs_by_mode: BTreeMap<Mode, GrammarCartridgeSpec>,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("turn preparation omitted the payload grammar for legal mode {mode:?}")]
+pub struct MissingPayloadGrammar {
+    pub mode: Mode,
 }
 
 impl CachedTurnGrammar {
@@ -105,22 +111,28 @@ impl CachedTurnGrammar {
         let (legal_modes, specs_by_mode) = env
             .prepare_turn_legal_grammars()
             .map_err(RuntimeError::from_env_error)?;
+        Self::from_parts(legal_modes, specs_by_mode)
+    }
+
+    /// Construct directly from an explicit `LegalModeSet` and per-mode grammar map.
+    pub fn from_parts(
+        legal_modes: LegalModeSet,
+        specs_by_mode: BTreeMap<Mode, GrammarCartridgeSpec>,
+    ) -> Result<Self> {
+        for mode in legal_modes.as_slice() {
+            if !specs_by_mode.contains_key(mode) {
+                return Err(RuntimeError::from_env_error(MissingPayloadGrammar { mode: *mode }));
+            }
+        }
         Ok(Self {
             legal_modes,
             specs_by_mode,
         })
     }
 
-    /// Construct directly from an explicit `LegalModeSet` and per-mode grammar map.
     #[must_use]
-    pub fn from_parts(
-        legal_modes: LegalModeSet,
-        specs_by_mode: BTreeMap<Mode, GrammarCartridgeSpec>,
-    ) -> Self {
-        Self {
-            legal_modes,
-            specs_by_mode,
-        }
+    pub fn legal_mode_set(&self) -> &LegalModeSet {
+        &self.legal_modes
     }
 
     #[must_use]
@@ -139,5 +151,21 @@ impl PayloadGrammarAutomaton for CachedTurnGrammar {
             .get(&mode)
             .cloned()
             .unwrap_or_else(|| sealed_mode_empty_payload_spec(mode))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_legal_mode_requires_an_explicit_grammar_even_when_unconstrained() {
+        let modes = LegalModeSet::new([Mode::Ask]);
+        let err = CachedTurnGrammar::from_parts(modes.clone(), BTreeMap::new()).unwrap_err();
+        assert_eq!(err.downcast_ref::<MissingPayloadGrammar>(), Some(&MissingPayloadGrammar { mode: Mode::Ask }));
+        let grammar = CachedTurnGrammar::from_parts(modes, BTreeMap::from([
+            (Mode::Ask, GrammarCartridgeSpec::Unconstrained),
+        ])).unwrap();
+        assert_eq!(grammar.grammar_cartridge_spec(Mode::Ask), GrammarCartridgeSpec::Unconstrained);
     }
 }

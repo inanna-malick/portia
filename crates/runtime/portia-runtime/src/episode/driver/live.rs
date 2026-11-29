@@ -130,7 +130,7 @@ where
                     observation,
                 };
                 if let Some(t) = tape.as_deref_mut() {
-                    t.0.push(RecordedEffectReply::ExecAction(reply.clone()));
+                    t.record_exec_action(&req.completed_turn, req.interrupt_reply.as_ref(), reply.clone())?;
                 }
                 cur = cont.resume(reply)?;
             }
@@ -141,7 +141,7 @@ where
             } => {
                 let reply = ask_handler(&widget, &ask_payload)?;
                 if let Some(t) = tape.as_deref_mut() {
-                    t.0.push(RecordedEffectReply::Interrupt(reply.clone()));
+                    t.0.push(RecordedEffectReply::SuspendedAsk { widget, prompt: ask_payload, reply: reply.clone() });
                 }
                 cur = cont.resume(reply)?;
             }
@@ -289,7 +289,7 @@ where
                     observation,
                 };
                 if let Some(t) = tape.as_deref_mut() {
-                    t.0.push(RecordedEffectReply::ExecAction(reply.clone()));
+                    t.record_exec_action(&req.completed_turn, req.interrupt_reply.as_ref(), reply.clone())?;
                 }
                 cur = cont.resume(reply)?;
             }
@@ -298,10 +298,13 @@ where
                 ask_payload,
                 cont,
             } => {
-                let reply = ask_fn(widget, ask_payload).await?;
-                if let Some(t) = tape.as_deref_mut() {
-                    t.0.push(RecordedEffectReply::Interrupt(reply.clone()));
-                }
+                let reply = if let Some(t) = tape.as_deref_mut() {
+                    let reply = ask_fn(widget.clone(), ask_payload.clone()).await?;
+                    t.0.push(RecordedEffectReply::SuspendedAsk { widget, prompt: ask_payload, reply: reply.clone() });
+                    reply
+                } else {
+                    ask_fn(widget, ask_payload).await?
+                };
                 cur = cont.resume(reply)?;
             }
             EpisodeStep::Complete {

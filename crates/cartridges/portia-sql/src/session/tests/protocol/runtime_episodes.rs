@@ -184,6 +184,37 @@ fn driver_observation_deserialize_enforces_ok_iff_error_is_none() {
 }
 
 #[test]
+fn observation_rejects_cross_mode_fields_and_conflicting_read_witnesses() {
+    use crate::backend::SqlStreamLimitHit;
+    use serde_json::{json, to_value, from_value};
+
+    let read = DriverObservation::ok_read("read", 0, BTreeMap::new(), vec!["id".into()],
+        vec![vec![json!(1)]], None, WriteConfirmState::Ready)
+        .with_read_outcome(Some(SqlStreamLimitHit::MaxRows { limit: 1 }), None);
+    let wire = to_value(&read).unwrap();
+    assert_eq!(from_value::<DriverObservation>(wire.clone()).unwrap(), read);
+    for (field, value) in [
+        ("mode", json!(Mode::Probe)),
+        ("resolved_result", json!({"rows": [], "summary": "done"})),
+        ("rows_affected", json!(2)),
+        ("read_completeness", json!({"status":"complete_rows", "count":1})),
+        ("execution_limit_hit", json!(null)),
+        ("execution_limit_hit", to_value(SqlStreamLimitHit::MaxRows { limit: 2 }).unwrap()),
+    ] {
+        let mut invalid = wire.clone();
+        invalid[field] = value;
+        assert!(from_value::<DriverObservation>(invalid).is_err(), "accepted contradictory {field}");
+    }
+    for reply in [AskUserReply::WriteVetoed, AskUserReply::WriteRevised { operator_note: "revise".into() }] {
+        let ask = DriverObservation::ok_terminal("ask", Mode::Ask, 0, BTreeMap::new(), None, WriteConfirmState::Ready);
+        let mut invalid = to_value(&ask).unwrap();
+        invalid["ask_reply"] = to_value(&reply).unwrap();
+        assert!(from_value::<DriverObservation>(invalid).is_err());
+        assert!(std::panic::catch_unwind(|| ask.with_ask_reply(Some(reply))).is_err());
+    }
+}
+
+#[test]
 fn strip_markdown_code_fence_and_wire_obs_preserve_projection_order_and_schema_summary() {
     assert_eq!(strip_markdown_code_fence("```sqlite\nSELECT 1;\n```"), "SELECT 1;");
     assert_eq!(strip_markdown_code_fence("```sql\nSELECT 1;\n```"), "SELECT 1;");

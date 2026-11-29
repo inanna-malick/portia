@@ -136,10 +136,7 @@ fn format_ask_wire_text(obs: &DriverObservation) -> String {
             format!("NUDGED: {}", message.trim())
         }
         Some(AskUserReply::YieldedToUser) => "OK".to_string(),
-        Some(AskUserReply::WriteVetoed) => "WRITE 0 (REJECTED_BY_OPERATOR)".to_string(),
-        Some(AskUserReply::WriteRevised { operator_note }) => {
-            format!("WRITE 0 (REJECTED_WITH_FEEDBACK): {}", operator_note.trim())
-        }
+        Some(AskUserReply::WriteVetoed | AskUserReply::WriteRevised { .. }) => unreachable!("validated Ask reply"),
         None if obs.is_chat_continuation => "OK".to_string(),
         None => "ERROR: Missing structured AskUserReply on [MODE: ASK] observation".to_string(),
     }
@@ -149,6 +146,7 @@ fn format_ask_wire_text(obs: &DriverObservation) -> String {
 /// using plain-text `S2_ddl_sketch` (`Mode::Probe`), `R2_psql_regress_out` (`Mode::Read`),
 /// and crisp status/error lines (`Mode::Write`, `Mode::Ask`, `Mode::Result`, `Mode::Abstain`).
 pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<ObservationWireChunk> {
+    obs.validate().map_err(anyhow::Error::msg)?;
     let body = if !obs.ok {
         let err_msg = obs.error.as_deref().unwrap_or("unknown error").trim();
         format!("ERROR: {err_msg}")

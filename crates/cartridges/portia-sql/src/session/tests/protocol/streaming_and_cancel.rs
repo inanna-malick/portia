@@ -75,6 +75,7 @@ fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly(
     );
     assert!(w1.ok);
 
+    driver.set_cancel_flag(Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))));
     let interrupt = driver.interrupt_handle();
     let canceller = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -100,6 +101,11 @@ fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly(
             .contains("SQLITE_INTERRUPT"),
         "unexpected interrupt error: {interrupted_obs:?}"
     );
+
+    driver.interrupt_handle().interrupt();
+    let _second_handle = driver.interrupt_handle();
+    let pending_interrupt = driver.execute_turn(Mode::Read, "SELECT id FROM seeds;", |_| unreachable!());
+    assert!(pending_interrupt.error.as_deref().is_some_and(|err| err.contains("SQLITE_INTERRUPT")));
 
     let next_read = driver.execute_turn(
         Mode::Read,

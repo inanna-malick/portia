@@ -102,7 +102,7 @@ fn streaming_budgets_bulk_write_operator_veto_and_wal_backup_clone() {
 
     let cancel = Arc::new(AtomicBool::new(true));
     assert!(matches!(
-        db.query_readonly("SELECT id FROM logs", SqlQueryBudget::default(), Some(&cancel)),
+        db.query_readonly("SELECT id FROM logs", SqlQueryBudget::default(), Some(cancel.as_ref())),
         Err(ReadonlyQueryError::QueryCancelled)
     ));
     assert!(matches!(
@@ -111,7 +111,7 @@ fn streaming_budgets_bulk_write_operator_veto_and_wal_backup_clone() {
             "logs",
             SqlWriteOp::Insert,
             WriteConfirmState::Ready,
-            Some(&cancel),
+            Some(cancel.as_ref()),
         ),
         Err(GuardedWriteError::QueryCancelled)
     ));

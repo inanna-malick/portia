@@ -205,6 +205,23 @@ async fn resume_persisted_root_hardens_cold_fallback_drift_transport_err_danglin
     let (_final_env, _summary, wire_spans) = r_resumed
         .replay_root_on_cpu(BankResolutionPolicy::AllRequestedMounted)
         .expect("replay_root_on_cpu on resumed receipt");
+    let root_tape = &r_resumed.episode_replay_tapes[r_resumed.root_id.actor_id()];
+    let serialized = serde_json::to_value(root_tape).unwrap();
+    let index = root_tape.0.iter().position(|entry| matches!(entry,
+        RecordedEffectReply::ExecAction { witness: Some(_), .. })).expect("witnessed scheduler action");
+    let replay = |value| replay_episode_tape_on_cpu(
+        &r_resumed.initial_root_episode_state,
+        &serde_json::from_value(value).unwrap(),
+        BankResolutionPolicy::AllRequestedMounted,
+    );
+    for field in ["mode", "action"] {
+        let mut changed = serialized.clone();
+        changed[index]["reply"]["witness"][field] = serde_json::json!("different demand");
+        assert!(replay(changed).unwrap_err().to_string().contains("exec_action demand mismatch"));
+    }
+    let mut legacy = serialized;
+    legacy[index]["reply"].as_object_mut().unwrap().remove("witness");
+    assert_eq!(replay(legacy).unwrap().2, wire_spans);
     let assistant_ui_turns: Vec<usize> = wire_spans
         .iter()
         .filter_map(|sp| match sp.kind {

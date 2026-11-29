@@ -418,8 +418,7 @@ fn wire_budget_keeps_complete_rows_or_aborts_without_replacing_the_cursor() {
     let commit = driver.execute_turn(Mode::Result, "RETURN rows\nPreviously observed rows.", |_| unreachable!());
     assert_eq!(commit.resolved_result.unwrap().rows.len(), kept);
 
-    let mut probe_obs = obs;
-    probe_obs.mode = Mode::Probe;
+    let probe_obs = DriverObservation::ok_probe(obs.event_id, obs.db_version, obs.table_versions, obs.columns, obs.rows, obs.write_confirm);
     let probe_wire = format_observation_wire_chunk(&probe_obs).unwrap();
     assert!(probe_wire.len() <= MAX_WIRE_PROBE_BYTES);
 }

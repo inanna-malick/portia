@@ -53,8 +53,19 @@ where
             (EpisodeStep::SpliceKvSlot { cont, .. }, RecordedEffectReply::SpliceKvSlot(r)) => {
                 cont.resume(r.clone())?
             }
-            (EpisodeStep::ExecAction { cont, .. }, RecordedEffectReply::ExecAction(r)) => {
-                cont.resume(r.clone())?
+            (EpisodeStep::ExecAction { req, cont, .. }, RecordedEffectReply::ExecAction { witness, reply }) => {
+                if let Some(expected) = witness {
+                    if *expected != ActionWitness::new(&req.completed_turn, req.interrupt_reply.as_ref())? {
+                        return Err(RuntimeError::invalid_transition(format!("exec_action demand mismatch at effect index {}", idx - 1)));
+                    }
+                }
+                cont.resume(reply.clone())?
+            }
+            (EpisodeStep::SuspendedAsk { widget, ask_payload, cont }, RecordedEffectReply::SuspendedAsk { widget: expected, prompt, reply }) => {
+                if widget != *expected || ask_payload != *prompt {
+                    return Err(RuntimeError::invalid_transition(format!("suspended_ask demand mismatch at effect index {}", idx - 1)));
+                }
+                cont.resume(reply.clone())?
             }
             (EpisodeStep::SuspendedAsk { cont, .. }, RecordedEffectReply::Interrupt(r)) => {
                 cont.resume(r.clone())?
@@ -67,7 +78,8 @@ where
                     RecordedEffectReply::GenerateSpan(_) => "generate_span",
                     RecordedEffectReply::ReplayFromSnapshot(_) => "replay_from_snapshot",
                     RecordedEffectReply::SpliceKvSlot(_) => "splice_kv_slot",
-                    RecordedEffectReply::ExecAction(_) => "exec_action",
+                    RecordedEffectReply::ExecAction { .. } => "exec_action",
+                    RecordedEffectReply::SuspendedAsk { .. } => "suspended_ask",
                     RecordedEffectReply::Interrupt(_) => "interrupt",
                 };
                 return Err(RuntimeError::invalid_transition(format!(

@@ -217,8 +217,7 @@ impl ScenarioBranchNode {
 }
 
 /// Procedural SQL world paired with its `O(b^d)` or counterfactual branching [`ScenarioBranchNode`] tree.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(remote = "Self")]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ScenarioBranchTree {
     pub tree_id: String,
     pub episode_index: usize,
@@ -234,18 +233,39 @@ pub struct ScenarioBranchTree {
     pub nodes: Vec<ScenarioBranchNode>,
 }
 
-impl Serialize for ScenarioBranchTree {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
+#[derive(Deserialize)]
+#[serde(remote = "ScenarioBranchTree")]
+struct RawScenarioBranchTree {
+    tree_id: String,
+    episode_index: usize,
+    #[serde(default)]
+    channel: InteractionChannel,
+    #[serde(default)]
+    act: NurseryAct,
+    #[serde(default)]
+    schema_archetype: SchemaArchetype,
+    world: ProceduralSqlWorld,
+    branch_factor: usize,
+    max_depth: usize,
+    nodes: Vec<ScenarioBranchNode>,
 }
 
 impl<'de> Deserialize<'de> for ScenarioBranchTree {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let tree = Self::deserialize(deserializer)?;
+        let tree = RawScenarioBranchTree::deserialize(deserializer)?;
         tree.validate_topology().map_err(serde::de::Error::custom)?;
         Ok(tree)
     }
+}
+
+#[test]
+fn direct_tree_deserialization_never_bypasses_topology_validation() {
+    let mut tree = calibration_corpus(None, 1, 42, None).pop().unwrap();
+    tree.nodes.truncate(1);
+    tree.nodes[0].coord.parent_node_id = Some(0);
+    let wire = serde_json::to_value(tree).unwrap();
+    let error = ScenarioBranchTree::deserialize(wire).unwrap_err();
+    assert!(error.to_string().contains("non-preceding parent"));
 }
 
 fn validate_coord(nodes: &[ScenarioBranchNode], index: usize, max_depth: usize) -> anyhow::Result<()> {

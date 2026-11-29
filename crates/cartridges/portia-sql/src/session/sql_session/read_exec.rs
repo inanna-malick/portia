@@ -12,7 +12,6 @@ use crate::{ReadonlyQueryError, ReadonlyQueryOutcome, SqlDialectKind, SqlQueryBu
 use portia_core::Mode;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
 
 impl LiveSqlSessionDriver {
     /// Execute a read-only SQL `SELECT` / `WITH` query without mutating `probed_table_names`.
@@ -100,10 +99,9 @@ impl LiveSqlSessionDriver {
 
         let budget: SqlQueryBudget = self.execution_budget.into();
         let res = {
-            let cancel_ref = self.active_cancel_flag();
-            self.backend.query_readonly(sql, budget, Some(cancel_ref))
+            let cancellation = self.operation_cancellation();
+            self.backend.query_readonly(sql, budget, Some(&cancellation))
         };
-        let _ = self.oneshot_interrupt.swap(false, Ordering::SeqCst);
         self.task.ask_latch.on_db_step();
 
         match res {
@@ -222,7 +220,7 @@ impl LiveSqlSessionDriver {
                 } else {
                     rows
                 };
-                let mut observation = DriverObservation::ok_read(
+                let observation = DriverObservation::ok_read(
                     event_id,
                     self.db_version,
                     self.table_versions.clone(),
@@ -231,22 +229,19 @@ impl LiveSqlSessionDriver {
                     read_operation,
                     self.task.write_confirm,
                 )
-                .with_message(exec_limit_msg)
-                .with_execution_limit_hit(limit_hit_obs)
-                .with_read_completeness(Some(completeness))
-                .with_rows_affected(count);
-                if repeated {
+                .with_message(exec_limit_msg);
+                let repeat = repeated.then(|| {
                     let unread_probed_tables: Vec<String> = self
                         .probed_table_names
                         .difference(&self.task.read_tables)
                         .map(ToString::to_string)
                         .collect();
-                    observation.repeated_read = Some(Box::new(RepeatedRead {
+                    Box::new(RepeatedRead {
                         prior_row_count: count,
                         unread_probed_tables,
-                    }));
-                }
-                self.with_session_facts(observation)
+                    })
+                });
+                self.with_session_facts(observation.with_read_outcome(limit_hit_obs, repeat))
             }
             Err(e) => {
                 let interrupt_code = match dialect {

@@ -146,29 +146,7 @@ impl TryFrom<DriverObservationWire> for DriverObservation {
     type Error = String;
 
     fn try_from(wire: DriverObservationWire) -> std::result::Result<Self, Self::Error> {
-        match (wire.ok, &wire.error) {
-            (true, Some(err)) => {
-                return Err(format!(
-                    "invalid DriverObservation wire state: ok=true cannot carry error={err:?}"
-                ));
-            }
-            (false, None) => {
-                return Err(
-                    "invalid DriverObservation wire state: ok=false requires non-None error"
-                        .to_string(),
-                );
-            }
-            (true, None) | (false, Some(_)) => {}
-        }
-        if wire.write_commit_receipt.is_some()
-            && (!wire.ok || wire.mode != Mode::Write || wire.ask_reply.is_some())
-        {
-            return Err(
-                "invalid DriverObservation wire state: write_commit_receipt is only valid on committed ok=true Mode::Write observations"
-                    .to_string(),
-            );
-        }
-        Ok(Self {
+        let observation = Self {
             event_id: wire.event_id,
             mode: wire.mode,
             ok: wire.ok,
@@ -210,7 +188,9 @@ impl TryFrom<DriverObservationWire> for DriverObservation {
                 })
             }),
             resolved_result: wire.resolved_result,
-        })
+        };
+        observation.validate()?;
+        Ok(observation)
     }
 }
 
@@ -258,6 +238,63 @@ pub struct DriverObservation {
 }
 
 impl DriverObservation {
+    pub(super) fn validate(&self) -> Result<(), &'static str> {
+        if self.ok != self.error.is_none() {
+            return Err("ok must be true exactly when error is absent");
+        }
+        if self.resolved_result.is_some() && !(self.ok && self.mode == Mode::Result) {
+            return Err("resolved_result requires a successful Result");
+        }
+        if self.write_commit_receipt.is_some() && !(self.ok && self.mode == Mode::Write && self.ask_reply.is_none()) {
+            return Err("write_commit_receipt requires a committed Write");
+        }
+        if let Some(reply) = &self.ask_reply {
+            let mode = match reply {
+                AskUserReply::WriteVetoed | AskUserReply::WriteRevised { .. } => Mode::Write,
+                AskUserReply::YieldedToUser | AskUserReply::PrematureNudge { .. } | AskUserReply::Clarification { .. } => Mode::Ask,
+            };
+            if !self.ok || self.mode != mode {
+                return Err("ask_reply does not match observation mode or status");
+            }
+        }
+        if self.is_chat_continuation && self.mode != Mode::Ask {
+            return Err("chat continuation requires Ask");
+        }
+        if self.probe_constraints.is_some() && !(self.ok && self.mode == Mode::Probe) {
+            return Err("probe metadata requires a successful Probe");
+        }
+        if self.task_committed_writes.is_some() && self.mode != Mode::Read {
+            return Err("task_committed_writes requires Read");
+        }
+        if self.session_read_only && !matches!(self.mode, Mode::Read | Mode::Probe) {
+            return Err("session_read_only requires Read or Probe");
+        }
+        if matches!(self.operation, Some(ObservationOperation::SqlRead(_))) && self.mode != Mode::Read
+            || matches!(self.operation, Some(ObservationOperation::SqlWrite(_))) && self.mode != Mode::Write {
+            return Err("operation does not match observation mode");
+        }
+        if (self.read_completeness.is_some() || self.execution_limit_hit.is_some() || self.repeated_read.is_some())
+            && !(self.ok && self.mode == Mode::Read) {
+            return Err("read metadata requires a successful Read");
+        }
+        let count = self.repeated_read.as_ref().map_or(self.rows.len(), |repeat| repeat.prior_row_count);
+        if self.repeated_read.is_some() && (count < self.rows.len() || self.execution_limit_hit.is_some()) {
+            return Err("repeated_read requires a complete read and a valid prior row count");
+        }
+        if let Some(completion) = self.read_completeness {
+            if count != self.rows_affected || completion != crate::ReadonlyQueryOutcome::classify_completion(count, self.execution_limit_hit.as_ref()) {
+                return Err("read_completeness contradicts the read row count or execution_limit_hit");
+            }
+        }
+        Ok(())
+    }
+
+    #[track_caller]
+    fn checked(self) -> Self {
+        self.validate().expect("invalid DriverObservation construction");
+        self
+    }
+
     fn base_ok(
         event_id: impl Into<String>,
         mode: Mode,
@@ -399,12 +436,11 @@ impl DriverObservation {
         ask_reply: Option<AskUserReply>,
         write_confirm: WriteConfirmState,
     ) -> Self {
-        let mut obs = Self::base_ok(event_id, Mode::Ask, db_version, table_versions, write_confirm)
+        Self::base_ok(event_id, Mode::Ask, db_version, table_versions, write_confirm)
             .with_columns_and_rows(columns, rows)
             .with_rows_affected(rows_affected)
-            .with_message(message);
-        obs.ask_reply = ask_reply;
-        obs
+            .with_message(message)
+            .with_ask_reply(ask_reply)
     }
 
     #[must_use]
@@ -416,7 +452,7 @@ impl DriverObservation {
         message: Option<String>,
         write_confirm: WriteConfirmState,
     ) -> Self {
-        debug_assert!(matches!(mode, Mode::Ask | Mode::Result | Mode::Abstain));
+        assert!(matches!(mode, Mode::Ask | Mode::Result | Mode::Abstain));
         Self::base_ok(event_id, mode, db_version, table_versions, write_confirm)
             .with_message(message)
     }
@@ -447,7 +483,7 @@ impl DriverObservation {
     #[must_use]
     pub fn with_operation(mut self, operation: Option<ObservationOperation>) -> Self {
         self.operation = operation;
-        self
+        self.checked()
     }
 
     #[must_use]
@@ -458,40 +494,34 @@ impl DriverObservation {
     ) -> Self {
         self.columns = columns;
         self.rows = rows;
-        self
+        self.checked()
     }
 
     #[must_use]
-    pub const fn with_rows_affected(mut self, rows_affected: usize) -> Self {
+    pub fn with_rows_affected(mut self, rows_affected: usize) -> Self {
         self.rows_affected = rows_affected;
-        self
+        self.checked()
     }
 
     #[must_use]
-    pub fn with_execution_limit_hit(mut self, hit: Option<SqlExecutionLimitHit>) -> Self {
+    pub fn with_read_outcome(mut self, hit: Option<SqlExecutionLimitHit>, repeat: Option<Box<RepeatedRead>>) -> Self {
+        self.repeated_read = repeat;
+        self.rows_affected = self.repeated_read.as_ref().map_or(self.rows.len(), |repeat| repeat.prior_row_count);
+        self.read_completeness = Some(crate::ReadonlyQueryOutcome::classify_completion(self.rows_affected, hit.as_ref()));
         self.execution_limit_hit = hit;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_read_completeness(
-        mut self,
-        completeness: Option<portia_core::ReadCompleteness>,
-    ) -> Self {
-        self.read_completeness = completeness;
-        self
+        self.checked()
     }
 
     #[must_use]
     pub fn with_ask_reply(mut self, ask_reply: Option<AskUserReply>) -> Self {
         self.ask_reply = ask_reply;
-        self
+        self.checked()
     }
 
     #[must_use]
-    pub const fn with_chat_continuation(mut self, is_chat_continuation: bool) -> Self {
+    pub fn with_chat_continuation(mut self, is_chat_continuation: bool) -> Self {
         self.is_chat_continuation = is_chat_continuation;
-        self
+        self.checked()
     }
 
     #[must_use]
@@ -515,17 +545,13 @@ impl DriverObservation {
             view_definition: None,
             probe_wire_sql: prev_wire,
         }));
-        self
+        self.checked()
     }
 
     #[must_use]
     pub fn with_write_commit_receipt(mut self, receipt: Option<WriteCommitReceipt>) -> Self {
-        debug_assert!(
-            receipt.is_none() || (self.ok && self.mode == Mode::Write && self.ask_reply.is_none()),
-            "WriteCommitReceipt may only be attached to committed Mode::Write observations"
-        );
         self.write_commit_receipt = receipt.map(Box::new);
-        self
+        self.checked()
     }
 
     #[must_use]
@@ -544,7 +570,7 @@ impl DriverObservation {
             view_definition: schema.view_definition.clone(),
             probe_wire_sql: prev_wire,
         }));
-        self
+        self.checked()
     }
 
     #[must_use]
@@ -558,7 +584,7 @@ impl DriverObservation {
                 ..ProbeTableConstraints::default()
             }));
         }
-        self
+        self.checked()
     }
 
     #[must_use]
@@ -574,7 +600,7 @@ impl DriverObservation {
         resolved_result: Option<portia_sql_types::ResultPayload>,
     ) -> Self {
         self.resolved_result = resolved_result.map(Box::new);
-        self
+        self.checked()
     }
 }
 

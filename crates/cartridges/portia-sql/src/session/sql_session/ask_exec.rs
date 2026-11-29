@@ -6,7 +6,6 @@ use crate::session::ask_protocol::AskUserReply;
 use crate::session::observation::{DriverObservation, ObservationOperation};
 use anyhow::Result;
 use portia_core::{Mode, SessionInterruptReply};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 impl LiveSqlSessionDriver {
     pub(super) fn next_event_id(&mut self) -> String {
@@ -42,13 +41,6 @@ impl LiveSqlSessionDriver {
             obs.task_committed_writes = Some(Box::new(self.task.committed_writes.iter().map(Into::into).collect()));
         }
         obs
-    }
-
-    pub(super) fn active_cancel_flag(&self) -> &AtomicBool {
-        match &self.cancel_flag {
-            Some(cf) if !self.oneshot_interrupt.load(Ordering::Relaxed) => cf.as_ref(),
-            Some(_) | None => self.oneshot_interrupt.as_ref(),
-        }
     }
 
     pub(super) fn execute_ask_turn(

@@ -18,7 +18,7 @@ use portia_core::machine::{
     PrefillReply, SampleTokenReply,
 };
 use portia_core::relay::protocol::{ExoIsaTurnOutput, WireProtocol};
-use portia_core::relay::{PenSpanRecord, RelayPhase};
+use portia_core::relay::{CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use portia_core::{
     CartridgeBank, ExoChannel, GrammarCartridgeSpec, SessionInterruptReply, TOK_END_MESSAGE,
 };
@@ -37,8 +37,36 @@ pub enum RecordedEffectReply<Obs, EnvState> {
     GenerateSpan(GenerateSpanReply),
     ReplayFromSnapshot(ReplayFromSnapshotReply),
     SpliceKvSlot(SpliceKvSlotReply),
-    ExecAction(ExecActionReply<Obs, EnvState>),
+    ExecAction {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        witness: Option<ActionWitness>,
+        #[serde(flatten)]
+        reply: ExecActionReply<Obs, EnvState>,
+    },
+    SuspendedAsk {
+        widget: AskWidgetKind,
+        prompt: String,
+        reply: SessionInterruptReply,
+    },
+    /// Historical tapes stored only the operator's reply.
     Interrupt(SessionInterruptReply),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionWitness {
+    mode: serde_json::Value,
+    action: serde_json::Value,
+    interrupt_reply: Option<SessionInterruptReply>,
+}
+
+impl ActionWitness {
+    fn new<P: WireProtocol>(turn: &CompletedRelayTurn<P>, interrupt: Option<&SessionInterruptReply>) -> Result<Self> {
+        Ok(Self {
+            mode: serde_json::to_value(turn.mode)?,
+            action: serde_json::to_value(&turn.action)?,
+            interrupt_reply: interrupt.cloned(),
+        })
+    }
 }
 
 /// Serializable effect-reply tape allowing any live GPU + Docker episode to replay deterministically
@@ -48,6 +76,19 @@ pub enum RecordedEffectReply<Obs, EnvState> {
 pub struct EpisodeReplayTape<Obs, EnvState>(pub Vec<RecordedEffectReply<Obs, EnvState>>);
 
 impl<Obs, EnvState> EpisodeReplayTape<Obs, EnvState> {
+    pub fn record_exec_action<P: WireProtocol>(
+        &mut self,
+        turn: &CompletedRelayTurn<P>,
+        interrupt: Option<&SessionInterruptReply>,
+        reply: ExecActionReply<Obs, EnvState>,
+    ) -> Result<()> {
+        self.0.push(RecordedEffectReply::ExecAction {
+            witness: Some(ActionWitness::new(turn, interrupt)?),
+            reply,
+        });
+        Ok(())
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         Self(Vec::new())

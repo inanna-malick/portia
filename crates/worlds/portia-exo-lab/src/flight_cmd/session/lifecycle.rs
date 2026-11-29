@@ -336,7 +336,7 @@ impl<P: GuestExecPort> FlightSession<P> {
                             .replay_tape
                             .0
                             .iter()
-                            .any(|e| matches!(e, RecordedEffectReply::ExecAction(_)));
+                            .any(|e| matches!(e, RecordedEffectReply::ExecAction { .. }));
                         if !has_turn_exec {
                             ps.initial_root_episode_state
                                 .context_tree
@@ -361,7 +361,7 @@ impl<P: GuestExecPort> FlightSession<P> {
                                 .iter_mut()
                                 .rev()
                                 .find_map(|e| match e {
-                                    RecordedEffectReply::ExecAction(ex) => Some(ex),
+                                    RecordedEffectReply::ExecAction { reply, .. } => Some(reply),
                                     _ => None,
                                 })
                             {

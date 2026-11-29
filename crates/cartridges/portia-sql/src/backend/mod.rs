@@ -26,6 +26,17 @@ pub(crate) mod execution;
 #[cfg(test)]
 mod tests;
 
+/// Polled during bounded reads and immediately before committing a guarded write.
+pub trait SqlCancellation: Sync {
+    fn is_cancelled(&self) -> bool;
+}
+
+impl SqlCancellation for AtomicBool {
+    fn is_cancelled(&self) -> bool {
+        self.load(Ordering::Acquire)
+    }
+}
+
 /// Streaming resource budget enforced across [`SqlxMultiDbBackend::query_readonly`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlQueryBudget {
@@ -101,8 +112,12 @@ impl ReadonlyQueryOutcome {
     /// a `0`-row deadline or row-byte-budget abort can never masquerade as a verified empty table.
     #[must_use]
     pub fn completeness(&self) -> portia_core::ReadCompleteness {
+        Self::classify_completion(self.rows.len(), self.limit_hit.as_ref())
+    }
+
+    pub(crate) fn classify_completion(count: usize, hit: Option<&SqlStreamLimitHit>) -> portia_core::ReadCompleteness {
         use portia_core::{FirstRowAbortReason, ReadCompleteness, ReadTruncationReason};
-        match (std::num::NonZeroUsize::new(self.rows.len()), &self.limit_hit) {
+        match (std::num::NonZeroUsize::new(count), hit) {
             (None, None) => ReadCompleteness::CompleteEmpty,
             (Some(count), None) => ReadCompleteness::CompleteRows { count },
             (None, Some(hit)) => {
@@ -262,7 +277,7 @@ pub(crate) async fn collect_bounded_stream<S, R, F, T>(
     columns: Vec<String>,
     mut stream: S,
     budget: SqlQueryBudget,
-    cancel_flag: Option<&AtomicBool>,
+    cancel_flag: Option<&dyn SqlCancellation>,
     cancel_vm: Option<&AtomicBool>,
     is_server_timeout: T,
     decode_row: F,
@@ -279,7 +294,7 @@ where
     let (started, deadline) = (Instant::now(), Instant::now() + budget.max_elapsed);
     let (mut rows_out, mut materialized_bytes) = (Vec::new(), 0usize);
     loop {
-        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        if cancel_flag.is_some_and(SqlCancellation::is_cancelled) {
             if let Some(vm) = cancel_vm {
                 vm.store(true, Ordering::SeqCst);
             }
@@ -308,7 +323,7 @@ where
         let Some(row_res) = next_item else { break };
         let row = match row_res {
             Ok(r) => r,
-            Err(_) if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) => {
+            Err(_) if cancel_flag.is_some_and(SqlCancellation::is_cancelled) => {
                 return Err(ReadonlyQueryError::QueryCancelled);
             }
             Err(e) if is_server_timeout(&e) => {
