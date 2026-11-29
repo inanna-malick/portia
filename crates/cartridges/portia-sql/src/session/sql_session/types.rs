@@ -233,11 +233,12 @@ impl TaskEpistemicState {
     }
 
     pub fn record_rejected_write(&mut self, version: u64, sql: &str) {
-        self.observations.roll_to(version);
         let trimmed = sql.trim();
-        if !trimmed.is_empty() {
-            self.observations.rejected_writes.insert(trimmed.to_owned());
+        if trimmed.is_empty() {
+            return;
         }
+        self.observations.roll_to(version);
+        self.observations.rejected_writes.insert(trimmed.to_owned());
     }
 
     #[must_use]

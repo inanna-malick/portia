@@ -199,7 +199,7 @@ impl LiveSqlSessionDriver {
         self.task.writes_committed > 0
     }
 
-    fn with_epistemic_cartridge<T>(
+    pub(super) fn with_epistemic_cartridge<T>(
         &self,
         f: impl FnOnce(&EpistemicSqlGrammarCartridge<'_>) -> T,
     ) -> Result<T> {

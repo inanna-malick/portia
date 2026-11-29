@@ -262,6 +262,68 @@ fn direct_result_forms_preserve_discovery_rules_and_error_precedence() {
 }
 
 #[test]
+fn first_read_aborted_after_commit_allows_explicit_summary_but_seals_cursor_results() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY);",
+        portia_core::SessionWritePolicy::YoloWrites,
+    )
+    .unwrap();
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!())
+            .ok
+    );
+    let write = driver.execute_turn(
+        Mode::Write,
+        "INSERT INTO items VALUES (1);",
+        |_| unreachable!(),
+    );
+    assert!(write.write_commit_receipt.is_some(), "{write:?}");
+    driver.set_execution_budget(SqlExecutionBudget {
+        max_materialized_rows: 0,
+        ..SqlExecutionBudget::default()
+    });
+    assert!(
+        driver
+            .execute_turn(Mode::Read, "SELECT * FROM items;", |_| unreachable!())
+            .ok
+    );
+    assert!(driver
+        .task_epistemic_phase()
+        .prior_read
+        .is_only_aborted_before_first_row());
+
+    let explicit = driver.execute_turn(
+        Mode::Result,
+        r#"{"rows":[],"summary":"Inserted one item."}"#,
+        |_| unreachable!(),
+    );
+    assert!(explicit.ok, "{explicit:?}");
+    assert!(explicit.error.is_none());
+    let expected = "Mode::Result is sealed: prior SELECT read aborted before materializing row 0";
+    assert!(!driver
+        .legal_modes()
+        .unwrap()
+        .as_slice()
+        .contains(&Mode::Result));
+    assert_eq!(
+        driver
+            .payload_grammar_spec(Mode::Result)
+            .unwrap_err()
+            .to_string(),
+        expected
+    );
+    for cursor in [
+        "RETURN empty\nInserted one item.",
+        "RETURN rows\nInserted one item.",
+    ] {
+        let denied = driver.execute_turn(Mode::Result, cursor, |_| unreachable!());
+        assert!(!denied.ok);
+        assert_eq!(denied.error.as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn only_parsed_cursors_consult_the_result_grammar() {
     let phase = crate::EpistemicPhaseState::default();
     let validate = crate::EpistemicSqlGrammarCartridge::validate_result_commit;

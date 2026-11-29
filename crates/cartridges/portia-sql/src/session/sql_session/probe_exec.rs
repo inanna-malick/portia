@@ -100,7 +100,7 @@ impl LiveSqlSessionDriver {
                 let commit = EpistemicSqlGrammarCartridge::validate_result_commit(
                     self.task_epistemic_phase(),
                     payload,
-                    || self.payload_grammar_spec(Mode::Result).map(drop),
+                    || self.with_epistemic_cartridge(|cart| cart.cursor_result_bounds())?,
                 );
                 let result = match commit {
                     Ok(ResultWireCommit::Explicit(res)) => res,

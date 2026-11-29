@@ -158,35 +158,13 @@ pub fn compile_epistemic_span_grammar(
                 TERMINAL_TO_USER_PROSE_LARK.to_string(),
             ))
         }
-        Mode::Result | Mode::Abstain => {
-            if mode == Mode::Result && !cart.result_legal() {
-                bail!(
-                    "Mode::Result is sealed: {}",
-                    if cart.phase.write_confirm.is_vetoed() {
-                        if cart.phase.has_committed_write && cart.phase.unverified_committed_write {
-                            "a committed write must be verified via Mode::Read before submitting partial-commit Result"
-                        } else {
-                            "operator Veto is latched with zero committed writes"
-                        }
-                    } else if cart.phase.pending_write
-                        != super::automaton::PendingWriteObligation::None
-                    {
-                        "a rolled-back or revised write remains unresolved"
-                    } else if cart.probed_schemas().is_empty() {
-                        "no table schema has been probed in this session yet"
-                    } else if cart.phase.prior_read.is_only_aborted_before_first_row() {
-                        "prior SELECT read aborted before materializing row 0"
-                    } else {
-                        "no SELECT read or committed write has observed data in the current task"
-                    }
-                );
-            }
-            if mode == Mode::Result {
-                let (min_rows, max_rows) = cart.phase.result_row_bounds();
-                return Ok(portia_core::GrammarCartridgeSpec::sql_result_commit_with_row_bounds(
-                    min_rows, max_rows,
-                ));
-            }
+        Mode::Result => {
+            let (min_rows, max_rows) = cart.cursor_result_bounds()?;
+            Ok(GrammarCartridgeSpec::sql_result_commit_with_row_bounds(
+                min_rows, max_rows,
+            ))
+        }
+        Mode::Abstain => {
             if !cart.abstain_legal() {
                 bail!(
                     "Mode::Abstain is sealed: {}",
