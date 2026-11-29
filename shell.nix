@@ -86,10 +86,12 @@ for version in (1, 2):
         wheel.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
         wheel.writestr(f"{info}/RECORD", "".join(f"{name},,\n" for name in [*wheel.namelist(), f"{info}/RECORD"]))
 PY
+    mkdir ../wheels
+    mv *.whl ../wheels/
     printf '%s\n' '[project]' 'name="donor-test"' 'version="1"' 'requires-python=">=3.11"' 'dependencies=["version-probe"]' \
-      '[tool.uv.sources]' 'version-probe={path="version_probe-1-py3-none-any.whl"}' > pyproject.toml
+      '[tool.uv.sources]' 'version-probe={path="../wheels/version_probe-1-py3-none-any.whl"}' > pyproject.toml
     uv lock --python "${pkgs.python3}/bin/python3"
-    git add pyproject.toml uv.lock *.whl
+    git add pyproject.toml uv.lock
     git -c user.name=fixture -c user.email=fixture@localhost commit -qm fixture
     git worktree add -q --detach ../borrow
     git worktree add -q --detach ../stay-borrowed
@@ -99,19 +101,24 @@ PY
     pool="$TMPDIR/"$'pool\n'
     mkdir "$pool"
     ln -s "$pool" .git/portia-venvs
-    mkdir -p "$donor/bin"
     hash=$(sha256sum < uv.lock | cut -d' ' -f1)
     cd ../borrow
-    for fixture in valid mismatched directory; do
-      rm -rf "$pool/"* "$donor/bin/python"
+    version() { "$1" -IBc 'import version_probe; print(version_probe.value)'; }
+    digest() { tar -cf - -C "$1" . | sha256sum; }
+    for fixture in valid mismatched empty bare directory; do
+      rm -rf "$pool/"* "$donor"
       stamp="$hash"
-      if [ "$fixture" = directory ]; then
-        mkdir "$donor/bin/python"
-      else
-        ln -s "${pkgs.python3}/bin/python3" "$donor/bin/python"
-        if [ "$fixture" = mismatched ]; then stamp=wrong; fi
-      fi
+      case "$fixture" in
+        valid|mismatched)
+          UV_PROJECT_ENVIRONMENT="$donor" uv sync --locked --python ${pkgs.python3}/bin/python3
+          rm -- "$donor/.lock"
+          if [ "$fixture" = mismatched ]; then stamp=wrong; fi ;;
+        empty) uv venv --python ${pkgs.python3}/bin/python3 "$donor" ;;
+        bare) mkdir -p "$donor/bin"; ln -s ${pkgs.python3}/bin/python3 "$donor/bin/python" ;;
+        directory) mkdir -p "$donor/bin/python" ;;
+      esac
       printf '%s\n' "$stamp" > "$donor/.portia_uv_lock_stamp"
+      original=$(digest "$donor")
       (
         source "$activationPath"
         if [ "$fixture" = valid ]; then
@@ -120,6 +127,7 @@ PY
           [[ "$VIRTUAL_ENV" == "$pool/"* ]]
           test "$(cat "$VIRTUAL_ENV/.portia_uv_lock_stamp")" = "$hash"
         fi
+        test "$(version "$PORTIA_PYTHON")" = 1
         test "$(command -v python)" = "$PORTIA_PYTHON"
         test -f .venv/.portia-launchers
         test ! -e .venv/pyvenv.cfg
@@ -128,6 +136,7 @@ PY
           test "$(env -u PORTIA_PYTHON "$launcher" -c 'import sys;print(sys.executable)')" = "$PORTIA_PYTHON"
         done
       )
+      test "$(digest "$donor")" = "$original"
     done
     generation1="$pool/${builtins.baseNameOf (toString pkgs.python3)}-$hash"
     shared_lib=$("$generation1/bin/python" -c 'import sysconfig;print(sysconfig.get_path("purelib"))')
@@ -135,7 +144,6 @@ PY
     echo 'value = 42' > "$shared_lib/shared_probe/__init__.py"
     printf 'Metadata-Version: 2.1\nName: shared-probe\nVersion: 1\n' > "$shared_lib/shared_probe-1.dist-info/METADATA"
     printf 'shared_probe/__init__.py,,\nshared_probe-1.dist-info/METADATA,,\nshared_probe-1.dist-info/RECORD,,\n' > "$shared_lib/shared_probe-1.dist-info/RECORD"
-    digest() { tar -cf - -C "$1" . | sha256sum; }
     before=$(digest "$generation1")
     (cd ../stay-borrowed; source "$activationPath"; source "$activationPath"; test -f .venv/.portia-launchers)
     .venv/bin/python -Ic 'import shared_probe; assert shared_probe.value == 42'
@@ -150,7 +158,6 @@ PY
     sed -i 's/version_probe-1-/version_probe-2-/' pyproject.toml
     UV_PROJECT_ENVIRONMENT=${pkgs.python3} uv lock --python ${pkgs.python3}/bin/python3
     cp pyproject.toml uv.lock ../stay-borrowed/
-    version() { "$1" -IBc 'import version_probe; print(version_probe.value)'; }
     (
       source "$activationPath"
       test "$(version "$PORTIA_PYTHON")" = 2
@@ -160,7 +167,37 @@ PY
       test "$(version .venv/bin/python)" = "$(version "$PORTIA_PYTHON")"
     )
     (cd ../stay-borrowed; source "$activationPath"; test -f .venv/.portia-launchers; test "$(version .venv/bin/python3)" = 2)
+    (
+      cd ../stay-borrowed
+      git restore pyproject.toml uv.lock
+      (source "$activationPath"; test "$(version .venv/bin/python)" = 1)
+      if (
+        function ${flock}() {
+          (
+            unset -f '${flock}'
+            cp ../borrow/{pyproject.toml,uv.lock} . || exit 1
+            source "$activationPath"
+          ) || exit 1
+          command ${flock} "$@"
+        }
+        source "$activationPath"
+      ) 2>stale.err; then echo 'Stale activation overwrote the new launcher' >&2; exit 1; fi
+      grep -F 'uv.lock changed during validation; not activating' stale.err
+      test "$(version .venv/bin/python)" = 2
+    )
     git restore pyproject.toml uv.lock
+    standalone=$(digest .venv)
+    (source "$activationPath"; test "$VIRTUAL_ENV" = "$generation1"; test "$(version "$PORTIA_PYTHON")" = 1)
+    rm -rf "$pool/"*
+    (
+      cd ../stay-borrowed
+      git restore pyproject.toml uv.lock
+      source "$activationPath"
+      test "$VIRTUAL_ENV" = "$generation1"
+      test "$(version .venv/bin/python)" = 1
+    )
+    test "$(digest .venv)" = "$standalone"
+    test "$(version .venv/bin/python)" = 2
     if (
       cd ../stay-borrowed
       git restore pyproject.toml uv.lock
@@ -236,25 +273,39 @@ PY
       [[ "$pool" != *:* ]] || { echo "PORTIA: venv cache path cannot contain ':' ($pool)" >&2; exit 1; }
       venv="$pool/$generation"
       has_python() { [ -f "$1/bin/python" ] && [ -x "$1/bin/python" ]; }
-      valid_venv() {
-        [[ "$1" != *:* && ! -e "$1/.portia-launchers" ]] && has_python "$1" && [ -f "$1/.portia_uv_lock_stamp" ] &&
-          [ "$(cat "$1/.portia_uv_lock_stamp")" = "$LOCK_HASH" ]
+      is_venv() {
+        [[ -f "$1/pyvenv.cfg" ]] && has_python "$1" && "$1/bin/python" -IBc \
+          'import os, sys; sys.exit(not (sys.prefix != sys.base_prefix and os.path.samefile(sys.prefix, sys.argv[1])))' "$1"
       }
-      if resolve_path candidate .venv && valid_venv "$candidate"; then
+      stamped_venv() {
+        [[ "$1" != *:* && ! -e "$1/.portia-launchers" && -f "$1/.portia_uv_lock_stamp" ]] &&
+          [[ "$(cat "$1/.portia_uv_lock_stamp")" = "$LOCK_HASH" ]] && is_venv "$1"
+      }
+      valid_donor() (
+        stamped_venv "$1" || exit 1
+        local audit="$1"
+        if [[ ! -f "$audit/.lock" || -L "$audit/.lock" ]]; then
+          audit=$(mktemp -d) || exit 1
+          trap 'rm -rf -- "$audit"' EXIT
+          ln -s -- "$1"/{pyvenv.cfg,bin,lib,lib64} "$audit/" || exit 1
+        fi
+        UV_PROJECT_ENVIRONMENT="$audit" uv sync --locked --check --offline --quiet --python "${pkgs.python3}/bin/python3"
+      )
+      if resolve_path candidate .venv && valid_donor "$candidate"; then
         venv="$candidate"
-      elif ! valid_venv "$venv"; then
+      elif ! stamped_venv "$venv"; then
         while IFS= read -r -d "" field; do
           [[ "$field" == 'worktree '* && "$field" != *:* ]] || continue
           resolve_path candidate "''${field#worktree }/.venv" || continue
-          if valid_venv "$candidate"; then
+          if valid_donor "$candidate"; then
             venv="$candidate"
             break
           fi
         done < <(git worktree list --porcelain -z 2>/dev/null)
-        if ! valid_venv "$venv"; then
+        if ! stamped_venv "$venv"; then
           (
             ${flock} -x 9 || exit 1
-            valid_venv "$venv" && exit 0
+            stamped_venv "$venv" && exit 0
             if [ -e "$venv/.portia_uv_lock_stamp" ]; then
               echo "PORTIA: damaged published environment: $venv" >&2; exit 1
             fi
@@ -266,17 +317,17 @@ PY
             if ! has_python "$venv"; then
               echo "PORTIA: not a regular executable after sync: $venv/bin/python" >&2; exit 1
             fi
+            is_venv "$venv" || { echo "PORTIA: not a virtual environment after sync: $venv" >&2; exit 1; }
             printf '%s\n' "$LOCK_HASH" > "$venv/.stamp.tmp" &&
               mv "$venv/.stamp.tmp" "$venv/.portia_uv_lock_stamp"
           ) 9>"$venv.lock" || exit 1
         fi
       fi
-      if [[ "$(lock_hash)" != "$LOCK_HASH" ]]; then
-        echo "PORTIA: uv.lock changed during validation; not activating $venv" >&2; exit 1
-      fi
-      export PORTIA_PYTHON="$venv/bin/python"
       (
         ${flock} -x 9 || exit 1
+        if [[ "$(lock_hash)" != "$LOCK_HASH" ]]; then
+          echo "PORTIA: uv.lock changed during validation; not activating $venv" >&2; exit 1
+        fi
         [[ ! -L .venv ]] || exit 0
         if [[ ! -e .venv ]]; then
           mkdir -p .venv/bin && touch .venv/.portia-launchers || exit 1
@@ -294,9 +345,10 @@ PY
         stub=$(mktemp .venv/bin/.python.XXXXXXXX) || exit 1
         trap 'rm -f -- "$stub"' EXIT
         printf '#!%s\nif [[ -n ''${UV:-} ]]; then exec %s "$0" "$@"; fi\nexec %q -B "$@"\n' \
-          '${pkgs.runtimeShell}' '${materializeBorrower}' "$PORTIA_PYTHON" > "$stub" &&
+          '${pkgs.runtimeShell}' '${materializeBorrower}' "$venv/bin/python" > "$stub" &&
           chmod 755 "$stub" && mv -f -- "$stub" .venv/bin/python && ln -sfn python .venv/bin/python3
       ) 9<. || exit 1
+      export PORTIA_PYTHON="$venv/bin/python"
       export VIRTUAL_ENV="$venv"
       export PATH="$venv/bin:$EXO_TARGET_DIR/release:$EXO_TARGET_DIR/debug:$PATH"
       export PYTHONPATH="$PWD/scripts:''${PYTHONPATH:-}"
