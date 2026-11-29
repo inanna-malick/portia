@@ -25,12 +25,12 @@ pub use self::telemetry_and_basis::{
 pub use self::cold_replay::{cold_replay_context_tree_on_selected_slot, tree_has_any_deflated_turn};
 use self::cold_replay::{
     infer_goal_clause_spans_if_empty, initial_replay_tape_for_episode, prefill_replay_span,
-    slice_replay_spans_from_token_offset, tree_has_deflated_turn_from_offset, PreparedActorTurn,
+    slice_replay_spans_from_token_offset, PreparedActorTurn,
 };
 use self::turn_and_mailbox::{
     build_pen_span_windows, build_turn_record_for_completed, format_mailbox_envelope,
     format_recoverable_fork_error, revalidate_posture, rewind_tree_to_turn_in_sandbox,
-    validate_rewind_refresh_pins,
+    validate_rewind,
 };
 use super::boot::{
     boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot,

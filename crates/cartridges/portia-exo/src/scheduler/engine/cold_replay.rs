@@ -99,20 +99,6 @@ pub fn tree_has_any_deflated_turn(tree: &ContextTree) -> bool {
     tree.children.iter().any(tree_has_any_deflated_turn)
 }
 
-pub(super) fn tree_has_deflated_turn_from_offset(tree: &ContextTree, token_offset: usize) -> bool {
-    if !tree_has_any_deflated_turn(tree) {
-        return false;
-    }
-    let wire = linearize_dom_tree(tree);
-    wire.deflated_actions.last().is_some_and(|last| {
-        wire.segments[..last.segments.end]
-            .iter()
-            .map(|span| span.token_ids.len())
-            .sum::<usize>()
-            > token_offset
-    })
-}
-
 pub(super) fn plan_fold_splice(
     before: &ContextTree,
     after: &ContextTree,
@@ -146,23 +132,64 @@ pub fn cold_replay_context_tree_on_selected_slot<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     tree: &ContextTree,
 ) -> Result<usize, SchedulerError> {
+    crate::dom::validate_tree_turn_span_consistency(tree).map_err(replay_error)?;
     let wire = linearize_dom_tree(tree);
     worker.reset_session()?;
     let mut tokens_replayed = 0;
     let mut cursor = 0;
-    for action in wire.deflated_actions {
+    let first_intervened_boundary = wire.deflated_actions.first().map(|action| action.segments.end);
+    let mut checkpoints = wire
+        .checkpoints
+        .into_iter()
+        .filter(|(end, _)| first_intervened_boundary.is_some_and(|boundary| *end >= boundary))
+        .peekable();
+    let mut actions = wire.deflated_actions.into_iter();
+    loop {
+        let action = actions.next();
+        let boundary = action
+            .as_ref()
+            .map_or(wire.segments.len(), |action| action.segments.start);
+        while let Some((end, snapshot)) = checkpoints.next_if(|(end, _)| *end <= boundary) {
+            prefill_plain_spans(worker, &wire.segments[cursor..end], &mut tokens_replayed)?;
+            cursor = end;
+            let tip = portia_core::exo::Collar4SpliceWireSpec {
+                regime: portia_core::exo::ExoSpliceRegime::TipOfPhaseExact,
+                prefix_unchanged_tokens: tokens_replayed,
+                old_suffix_start_token: tokens_replayed,
+                new_suffix_start_token: tokens_replayed,
+                collar_tokens: 0,
+            };
+            let saved = worker.splice_kv_slot(tip, Vec::new(), Some(snapshot))?;
+            if saved.seq_len_after != tokens_replayed {
+                return Err(replay_error(format!(
+                    "snapshot expected cursor {tokens_replayed}, worker returned {}",
+                    saved.seq_len_after
+                )));
+            }
+        }
         prefill_plain_spans(
             worker,
-            &wire.segments[cursor..action.segments.start],
+            &wire.segments[cursor..boundary],
             &mut tokens_replayed,
         )?;
+        let Some(action) = action else { break };
         cursor = action.segments.end;
         let spans = &wire.segments[action.segments];
-        worker.replay_deflated_turn(spans.to_vec(), action.intervention, action.post_snapshot)?;
+        let reply = worker.replay_deflated_turn(spans.to_vec(), action.intervention, None)?;
         tokens_replayed += spans.iter().map(|span| span.token_ids.len()).sum::<usize>();
+        if reply.seq_len_after != tokens_replayed {
+            return Err(replay_error(format!(
+                "deflated turn {} expected cursor {tokens_replayed}, worker returned {}",
+                action.turn_id.to_slug(),
+                reply.seq_len_after
+            )));
+        }
     }
-    prefill_plain_spans(worker, &wire.segments[cursor..], &mut tokens_replayed)?;
     Ok(tokens_replayed)
+}
+
+fn replay_error(detail: String) -> SchedulerError {
+    SchedulerError::Harness(crate::error::HarnessInternalError::InvalidStateTransition { detail })
 }
 
 fn prefill_plain_spans<W: WorkerTransport + ?Sized>(

@@ -276,8 +276,19 @@ pub trait LiveTwinEpochExecutor {
 /// `side = 1` (`right`), failure prompt rendering, and parent-epoch anchor replays.
 #[derive(Debug, Default)]
 pub struct TwinPairStreamCache {
-    pairs: BTreeMap<usize, StreamTwin>,
+    pairs: BTreeMap<TwinCacheKey, StreamTwin>,
     generated_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TwinCacheKey {
+    pair_idx: usize,
+    seed: u64,
+    partition: CategoryPartition,
+    domain: Option<CategoryDomainKind>,
+    renderer: &'static str,
+    world_source: WsmWorldSource,
+    magnitude_band: WordShellMagnitudeProfile,
 }
 
 impl TwinPairStreamCache {
@@ -304,16 +315,25 @@ impl TwinPairStreamCache {
         magnitude_band: WordShellMagnitudeProfile,
         pair_idx: usize,
     ) -> &StreamTwin {
-        if !self.pairs.contains_key(&pair_idx) {
+        let key = TwinCacheKey {
+            pair_idx,
+            seed: config.seed,
+            partition: config.partition,
+            domain: config.domain,
+            renderer: active_renderer_id_for_source(config, world_source),
+            world_source,
+            magnitude_band,
+        };
+        if !self.pairs.contains_key(&key) {
             if self.pairs.len() >= MAX_CACHED_STREAM_PAIRS {
                 let _ = self.pairs.pop_first();
             }
             let pair =
                 generate_stream_twin_pair_with_source(config, world_source, magnitude_band, pair_idx);
             self.generated_count += 1;
-            self.pairs.insert(pair_idx, pair);
+            self.pairs.insert(key, pair);
         }
-        &self.pairs[&pair_idx]
+        &self.pairs[&key]
     }
 
     pub fn world_and_tape_for_side(
@@ -349,6 +369,7 @@ pub struct EpochStreamDriver {
     resume_parent_anchors: Vec<(usize, TwinOutcomeClass)>,
     start_pair_idx: usize,
     pair_cache: TwinPairStreamCache,
+    needs_rescan: bool,
 }
 
 impl EpochStreamDriver {
@@ -419,6 +440,7 @@ impl EpochStreamDriver {
             resume_parent_anchors: resume.parent_anchors,
             start_pair_idx: resume.next_pair_idx,
             pair_cache: TwinPairStreamCache::new(),
+            needs_rescan: false,
         })
     }
 
@@ -436,6 +458,10 @@ impl EpochStreamDriver {
         &mut self,
         executor: &mut E,
     ) -> Result<Vec<EpochTransitionRecord>> {
+        ensure!(
+            !self.needs_rescan,
+            "epoch run interrupted; reopen the driver to rescan committed evidence"
+        );
         let initial_payload = match self.config.watch_cartridge.as_deref() {
             Some(path) => Some(read_sha256(path)?),
             None => None,
@@ -449,6 +475,13 @@ impl EpochStreamDriver {
             .checked_add(self.config.max_items.unwrap_or(1))
             .context("pair index exhausted")?;
         let parent_anchors = self.resume_parent_anchors.clone();
+        let epochs_dir = self.config.run_dir.join("epochs");
+        let _lock = storage::reserve_epoch_writer(&epochs_dir)?;
+        self.needs_rescan = true;
+        ensure!(
+            storage::list_epoch_dirs(&epochs_dir)?.0 == epoch_index,
+            "stale epoch cursor; reopen the driver to rescan committed evidence"
+        );
         let mut active = open_epoch(
             self,
             executor,
@@ -536,8 +569,8 @@ impl EpochStreamDriver {
                 seed: self.config.seed,
                 partition: self.config.partition,
                 domain,
-                renderer_id,
-                evidence_tier,
+                renderer_id: renderer_id.to_owned(),
+                evidence_tier: evidence_tier.to_owned(),
                 held_constant_digest: held_constant_digest.clone(),
                 outcome_class,
                 verdict: verdict.clone(),
@@ -672,6 +705,7 @@ impl EpochStreamDriver {
         self.resume_parent_epoch_index = Some(final_epoch_index);
         self.resume_parent_anchors = final_anchors;
         self.start_pair_idx = next_pair_idx;
+        self.needs_rescan = false;
 
         Ok(transitions)
     }
@@ -713,10 +747,7 @@ pub fn run_unbounded_category_epoch_stream_with_source<E: LiveTwinEpochExecutor>
 }
 
 mod records;
-use records::{
-    ActiveEpochCapsule, AnchorReplayRecord, ResumeScanState, StoredAnchorMinimal,
-    StoredResultMinimal, StreamedTwinResultRecord,
-};
+use records::{ActiveEpochCapsule, AnchorReplayRecord, ResumeScanState, StreamedTwinResultRecord};
 mod storage;
 use storage::{
     append_jsonl_synced, append_jsonl_unbuffered, extract_lowered_plan_sha256, flip_current,

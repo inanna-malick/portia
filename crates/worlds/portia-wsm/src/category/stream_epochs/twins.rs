@@ -22,6 +22,27 @@ pub fn active_renderer_id_for_source(
     }
 }
 
+pub(super) fn domain_and_recipe_step(
+    config: &EpochStreamConfig,
+    source: WsmWorldSource,
+    pair_idx: usize,
+) -> (CategoryDomainKind, usize) {
+    if source == WsmWorldSource::LunaWordShells {
+        return (CategoryDomainKind::Reduction, pair_idx);
+    }
+    match config.domain {
+        Some(fixed_domain) => (fixed_domain, pair_idx),
+        None => (
+            if pair_idx.is_multiple_of(2) {
+                CategoryDomainKind::Discourse
+            } else {
+                CategoryDomainKind::Reduction
+            },
+            pair_idx / 2,
+        ),
+    }
+}
+
 /// Synthesize a single `TwinPair` for `pair_idx`, stepping `domain = pair_idx % 2` and
 /// `recipe_idx = (pair_idx / 2) % N` when `config.domain` is `None`.
 #[must_use]
@@ -43,10 +64,11 @@ pub fn generate_stream_twin_pair_with_source(
     magnitude_band: WordShellMagnitudeProfile,
     pair_idx: usize,
 ) -> StreamTwin {
+    let (domain, recipe_step) = domain_and_recipe_step(config, world_source, pair_idx);
     if world_source == WsmWorldSource::LunaWordShells {
         let root_id = LatentRootId {
             partition: config.partition,
-            domain: CategoryDomainKind::Reduction,
+            domain,
             root_seed: config.seed,
             root_index: pair_idx as u64,
         };
@@ -57,17 +79,6 @@ pub fn generate_stream_twin_pair_with_source(
             rendered: word_pair.rendered_prompts(),
         };
     }
-    let (domain, recipe_step) = match config.domain {
-        Some(fixed_domain) => (fixed_domain, pair_idx),
-        None => (
-            if pair_idx.is_multiple_of(2) {
-                CategoryDomainKind::Discourse
-            } else {
-                CategoryDomainKind::Reduction
-            },
-            pair_idx / 2,
-        ),
-    };
     let root_id = LatentRootId {
         partition: config.partition,
         domain,

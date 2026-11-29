@@ -67,7 +67,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 }
                 live_slots.push(resolved_slot.clone());
                 worker.select_kv_slot(resolved_slot.as_str());
-                let probe_opt = if warm_kv_already_live {
+                let probe_opt = if warm_kv_already_live
+                    && !tree_has_any_deflated_turn(&pn.episode.context_tree)
+                {
                     Some(worker.clone_kv_slot_with_role(
                         resolved_slot.as_str(),
                         resolved_slot.as_str(),
@@ -81,9 +83,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 let initial_tape_total = flatten_token_tape(&pn.episode.context_tree).total_tokens;
                 let use_warm_kv = probe_opt.as_ref().is_some_and(|probe| {
                     if !probe.existed || probe.seq_len == 0 || probe.seq_len > initial_tape_total {
-                        return false;
-                    }
-                    if tree_has_deflated_turn_from_offset(&pn.episode.context_tree, probe.seq_len) {
                         return false;
                     }
                     let expected_sha = compute_resolved_token_tape_prefix_sha256(

@@ -79,24 +79,22 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         worker.page_inactive_slots(lru_gpu_slots.clone())?;
         worker.select_kv_slot(root_slot.as_str());
 
-        let probe_opt = if warm_kv_already_live {
-            Some(worker.clone_kv_slot_with_role(
-                root_slot.as_str(),
-                root_slot.as_str(),
-                None,
-                Vec::new(),
-            )?)
-        } else {
-            None
-        };
+        let probe_opt =
+            if warm_kv_already_live && !tree_has_any_deflated_turn(&persisted_state.context_tree) {
+                Some(worker.clone_kv_slot_with_role(
+                    root_slot.as_str(),
+                    root_slot.as_str(),
+                    None,
+                    Vec::new(),
+                )?)
+            } else {
+                None
+            };
 
         let bank_resolution = worker.bank_resolution_policy();
         let initial_tape_total = flatten_token_tape(&persisted_state.context_tree).total_tokens;
         let use_warm_kv = probe_opt.as_ref().is_some_and(|probe| {
             if !probe.existed || probe.seq_len == 0 || probe.seq_len > initial_tape_total {
-                return false;
-            }
-            if tree_has_deflated_turn_from_offset(&persisted_state.context_tree, probe.seq_len) {
                 return false;
             }
             let expected_sha = compute_resolved_token_tape_prefix_sha256(

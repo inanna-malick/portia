@@ -120,7 +120,7 @@ pub struct Collar4SplicePlan {
 pub(crate) struct DeflatedAction {
     pub segments: std::ops::Range<usize>,
     pub intervention: ExoDeflatedTurnInterventionSpec,
-    pub post_snapshot: Option<SnapshotId>,
+    pub turn_id: crate::types::TurnId,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -276,7 +276,7 @@ pub(crate) fn linearize_dom_tree(tree: &ContextTree) -> LinearizedDom {
                     cur.deflated_actions.push(DeflatedAction {
                         segments: 0..cur.segments.len(),
                         intervention,
-                        post_snapshot: rec.post_turn_snapshot.clone(),
+                        turn_id: rec.turn_id,
                     });
                 }
                 cur.push_segment(

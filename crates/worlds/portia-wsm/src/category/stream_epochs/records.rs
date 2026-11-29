@@ -8,40 +8,22 @@ pub(super) struct AnchorReplayRecord {
     pub(super) pair_idx: usize,
     pub(super) parent_outcome: TwinOutcomeClass,
     pub(super) new_outcome: TwinOutcomeClass,
-    pub(super) transition: &'static str,
+    pub(super) transition: String,
     pub(super) verdict: TwinPairVerdict,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct StreamedTwinResultRecord<'a> {
+pub(super) struct StreamedTwinResultRecord {
     pub(super) epoch_index: usize,
     pub(super) pair_idx: usize,
     pub(super) seed: u64,
     pub(super) partition: CategoryPartition,
     pub(super) domain: CategoryDomainKind,
-    pub(super) renderer_id: &'a str,
-    pub(super) evidence_tier: &'a str,
+    pub(super) renderer_id: String,
+    pub(super) evidence_tier: String,
     pub(super) held_constant_digest: String,
     pub(super) outcome_class: TwinOutcomeClass,
     pub(super) verdict: TwinPairVerdict,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct StoredResultMinimal {
-    pub(super) pair_idx: usize,
-    pub(super) outcome_class: TwinOutcomeClass,
-    #[serde(default)]
-    pub(super) seed: Option<u64>,
-    #[serde(default)]
-    pub(super) partition: Option<CategoryPartition>,
-    #[serde(default)]
-    pub(super) renderer_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct StoredAnchorMinimal {
-    pub(super) pair_idx: usize,
-    pub(super) new_outcome: TwinOutcomeClass,
 }
 
 pub(super) struct ResumeScanState {

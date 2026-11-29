@@ -64,6 +64,7 @@ struct MockSwapExecutor {
     mounted_epoch: usize,
     mounted_snapshots: Vec<(PathBuf, String)>,
     fail_mount_on_call: Option<usize>,
+    fail_eval_pair: Option<usize>,
     seen_current_during_mount_or_replay: Vec<Option<PathBuf>>,
     fresh_seen: BTreeSet<usize>,
 }
@@ -95,6 +96,10 @@ impl LiveTwinEpochExecutor for MockSwapExecutor {
 
     fn evaluate_twin(&mut self, twin: &StreamTwin) -> Result<TwinEvaluation> {
         let pair_idx = twin.pair.root_id.root_index as usize;
+        ensure!(
+            self.fail_eval_pair != Some(pair_idx),
+            "failed evaluation of pair {pair_idx}"
+        );
         let is_fresh = self.fresh_seen.insert(pair_idx);
         if !is_fresh {
             // Anchor replay: `<run_dir>/current` must still point to parent epoch!
@@ -228,6 +233,7 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
         watch_path: None,
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
+        fail_eval_pair: None,
         fail_mount_on_call: None,
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
@@ -292,6 +298,7 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
         watch_path: Some(watched_path.clone()),
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
+        fail_eval_pair: None,
         fail_mount_on_call: None,
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
@@ -358,6 +365,7 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
         watch_path: Some(watched_path),
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
+        fail_eval_pair: None,
         fail_mount_on_call: Some(0),
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
@@ -449,6 +457,7 @@ fn wsm_astra_a14_internal_fresh_enforces_independent_renderer_blocks_watch_resum
         watch_path: None,
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
+        fail_eval_pair: None,
         fail_mount_on_call: None,
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
@@ -630,6 +639,7 @@ fn resume_fixture(dir: &tempfile::TempDir) -> (EpochStreamConfig, MockSwapExecut
         watch_path: None,
         mounted_epoch: 0,
         mounted_snapshots: vec![],
+        fail_eval_pair: None,
         fail_mount_on_call: None,
         seen_current_during_mount_or_replay: vec![],
         fresh_seen: BTreeSet::new(),
@@ -652,15 +662,13 @@ fn resume_uses_only_committed_rows_and_fails_closed_at_corrupt_coordinates() {
     assert_eq!(recovered.resume_parent_epoch_index, Some(0));
     assert_eq!(recovered.start_pair_idx, 2);
     assert_eq!(recovered.resume_parent_anchors.len(), 2);
+    scan().unwrap().run(&mut exec).unwrap();
     let committed = dir.path().join("current");
     for name in ["results.jsonl", "anchor_replay.jsonl"] {
         let path = committed.join(name);
         let original = fs::read(&path).unwrap();
-        let first = if name == "results.jsonl" {
-            original.split(|byte| *byte == b'\n').next().unwrap()
-        } else {
-            br#"{"pair_idx":7,"new_outcome":"both_correct"}"#
-        };
+        let first = original.split(|byte| *byte == b'\n').next().unwrap();
+        assert!(!first.is_empty());
         for invalid in [b"{".as_slice(), &[0xff], br#"[7,"both_correct"]"#] {
             fs::write(&path, [first, b"\n", invalid, b"\n", first].concat()).unwrap();
             let err = format!("{:#}", scan().err().unwrap());
@@ -774,4 +782,114 @@ fn exhausted_cursors_fail_before_publishing_an_epoch() {
         .to_string()
         .contains("epoch index exhausted"));
     assert_eq!(fs::read_dir(dir.path().join("epochs")).unwrap().count(), 0);
+}
+
+#[test]
+fn cache_distinguishes_renderers_at_the_same_pair_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, _) = resume_fixture(&dir);
+    let mut cache = TwinPairStreamCache::new();
+    let source = WsmWorldSource::Category;
+    let band = WordShellMagnitudeProfile::Mixed;
+    let first = cache
+        .get_or_generate_with_source(&config, source, band, 0)
+        .rendered
+        .clone();
+    config.use_independent_renderer = true;
+    let second = &cache
+        .get_or_generate_with_source(&config, source, band, 0)
+        .rendered;
+    assert_ne!(first.left.user_prompt, second.left.user_prompt);
+    assert_eq!(
+        *second,
+        generate_stream_twin_pair_with_source(&config, source, band, 0).rendered
+    );
+    config.use_independent_renderer = false;
+    assert_eq!(
+        first,
+        cache
+            .get_or_generate_with_source(&config, source, band, 0)
+            .rendered
+    );
+    assert_eq!(cache.generated_pair_count(), 2);
+}
+
+#[test]
+fn partial_epoch_requires_a_rescan_and_never_truncates_synced_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, mut exec) = resume_fixture(&dir);
+    let mut driver = EpochStreamDriver::new(config.clone()).unwrap();
+    let mut stale = EpochStreamDriver::new(config.clone()).unwrap();
+    exec.fail_eval_pair = Some(1);
+    assert!(driver
+        .run(&mut exec)
+        .unwrap_err()
+        .to_string()
+        .contains("failed evaluation"));
+    let results = fs::canonicalize(dir.path().join("current/results.jsonl")).unwrap();
+    let original = fs::read_to_string(&results).unwrap();
+    assert_eq!(original.lines().count(), 1);
+    for existing in [&mut driver, &mut stale] {
+        assert!(existing
+            .run(&mut exec)
+            .unwrap_err()
+            .to_string()
+            .contains("rescan"));
+        assert_eq!(fs::read_to_string(&results).unwrap(), original);
+    }
+    exec.fail_eval_pair = None;
+    let mut resumed = EpochStreamDriver::new(config).unwrap();
+    assert_eq!(resumed.start_pair_idx, 1);
+    resumed.run(&mut exec).unwrap();
+    assert_eq!(fs::read_to_string(results).unwrap(), original);
+}
+
+#[test]
+fn resume_rejects_incomplete_records_and_fabricated_parent_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, mut exec) = resume_fixture(&dir);
+    let mut driver = EpochStreamDriver::new(config.clone()).unwrap();
+    driver.run(&mut exec).unwrap();
+    let current = dir.path().join("current");
+    let check_row = |name, line, extra: serde_json::Value| {
+        let path = current.join(name);
+        let original = fs::read(&path).unwrap();
+        writeln!(
+            OpenOptions::new().append(true).open(&path).unwrap(),
+            "{extra}"
+        )
+        .unwrap();
+        let error = format!(
+            "{:#}",
+            EpochStreamDriver::new(config.clone()).err().unwrap()
+        );
+        assert!(error.contains(&format!("{name}: line {line}")), "{error}");
+        fs::write(&path, original).unwrap();
+        error
+    };
+    assert!(check_row(
+        "results.jsonl",
+        3,
+        serde_json::json!({"pair_idx":2, "outcome_class":"both_correct"})
+    )
+    .contains("missing field"));
+    assert!(check_row(
+        "anchor_replay.jsonl",
+        1,
+        serde_json::json!({"pair_idx":2, "new_outcome":"both_correct"})
+    )
+    .contains("missing field"));
+    driver.run(&mut exec).unwrap();
+    let rows = fs::read_to_string(current.join("anchor_replay.jsonl")).unwrap();
+    let first: serde_json::Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+    for (field, value, why) in [
+        ("seed", 987, "seed"),
+        ("epoch_index", 9, "epoch"),
+        ("parent_epoch_index", 2, "parent"),
+        ("pair_idx", 2, "no matching parent evaluation"),
+    ] {
+        let mut record = first.clone();
+        record[field] = value.into();
+        assert!(check_row("anchor_replay.jsonl", rows.lines().count() + 1, record).contains(why));
+    }
 }

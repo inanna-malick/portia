@@ -223,17 +223,10 @@ async fn resume_persisted_root_hardens_cold_fallback_drift_transport_err_danglin
     let _ = Mode::Read;
 }
 
-async fn warm_intervened_history(
-    second_turn: Option<ExoIsaTurnOutput>,
-) -> (ResumeProbeWorker, crate::dom::ContextTree) {
+pub(in crate::scheduler::engine) fn test_intervention() -> ExoDeflatedTurnInterventionSpec {
     use portia_core::relay::protocol::inkling_exo_isa::compute_lane_basis_sha256;
-    let tmp = tempfile::tempdir().unwrap();
-    init_tiny_git_repo(tmp.path());
-    let encoder: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
-    let mut warm = ResumeProbeWorker::default();
-    let mut turn = build_read_span_output(encoder.as_ref());
     let basis = vec![vec![1.0, 0.0]];
-    turn.deflated_intervention = Some(ExoDeflatedTurnInterventionSpec {
+    ExoDeflatedTurnInterventionSpec {
         arm: InklingDiscoveryArm::Deflated,
         lane_index: 1,
         effective_seed: 43,
@@ -242,7 +235,22 @@ async fn warm_intervened_history(
         lane_basis_sha256: compute_lane_basis_sha256(&basis),
         lane_basis_vectors: basis,
         whitener_spec: None,
-    });
+    }
+}
+
+async fn warm_intervened_history(
+    second_turn: Option<ExoIsaTurnOutput>,
+) -> (
+    ResumeProbeWorker,
+    crate::dom::ContextTree,
+    PersistedSchedulerState,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    let encoder: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
+    let mut warm = ResumeProbeWorker::default();
+    let mut turn = build_read_span_output(encoder.as_ref());
+    turn.deflated_intervention = Some(test_intervention());
     warm.scripted_turns.push(turn);
     warm.scripted_turns.extend(second_turn);
     let mut config = ActorSchedulerConfig::default();
@@ -251,7 +259,7 @@ async fn warm_intervened_history(
     let mut scheduler = ActorScheduler::boot_root(
         &mut warm,
         attach_test_sandbox(&tmp).await,
-        "Inspect src/lib.rs",
+        &"Inspect src/lib.rs. ".repeat(64),
         TmlReasoningEffort::HIGH,
         config,
         42,
@@ -266,12 +274,12 @@ async fn warm_intervened_history(
         .episode
         .context_tree
         .clone();
-    (warm, tree)
+    (warm, tree, scheduler.export_persisted_state())
 }
 
 #[tokio::test]
 async fn cold_rebuild_matches_warm_intervention_at_the_next_turn_boundary() {
-    let (warm, tree) = warm_intervened_history(None).await;
+    let (warm, tree, _) = warm_intervened_history(None).await;
     assert_eq!(warm.interventions.len(), 1);
     let mut cold = ResumeProbeWorker::default();
     cold.select_kv_slot("fork_or_xray");
@@ -299,7 +307,7 @@ async fn cold_rebuild_matches_warm_intervention_at_the_next_turn_boundary() {
 #[tokio::test]
 async fn nested_deflation_replays_at_warm_offset_and_preserves_descendant_observation() {
     let next = build_read_span_output(&BytePlusOneBpeEncoder);
-    let (warm, mut tree) = warm_intervened_history(Some(next)).await;
+    let (warm, mut tree, _) = warm_intervened_history(Some(next)).await;
     let descendant = tree.children.pop().unwrap();
     let mut intervened = tree.children.pop().unwrap();
     let ContextNode::TurnRecord(last) = &descendant.label else {
@@ -336,14 +344,6 @@ async fn nested_deflation_replays_at_warm_offset_and_preserves_descendant_observ
     );
     assert_eq!(warm.interventions.len(), 1);
     assert_eq!(cold.interventions, warm.interventions);
-    assert!(tree_has_deflated_turn_from_offset(
-        &tree,
-        warm.interventions[0].0
-    ));
-    assert!(!tree_has_deflated_turn_from_offset(
-        &tree,
-        count - obs.len()
-    ));
 }
 
 #[tokio::test]
@@ -353,7 +353,7 @@ async fn fold_refuses_retained_interventions_but_allows_their_removal() {
         ExoChannel::Fold,
         r#"ctx.keep_goal().h2("Notes", "retained").keep_last_turns(1).build()"#,
     );
-    let (worker, mut tree) = warm_intervened_history(Some(fold)).await;
+    let (worker, mut tree, _) = warm_intervened_history(Some(fold)).await;
     let rejected = tree.children.pop().unwrap();
     let ContextNode::TurnRecord(record) = rejected.label else {
         panic!("expected Fold outcome")
@@ -366,4 +366,145 @@ async fn fold_refuses_retained_interventions_but_allows_their_removal() {
     let mut pruned = tree.clone();
     pruned.children.pop().unwrap();
     assert!(cold_replay::plan_fold_splice(&tree, &pruned).is_ok());
+}
+
+#[tokio::test]
+async fn persisted_resume_rebuilds_token_identical_plain_kv_at_action_end() {
+    let (warm, tree, persisted) = warm_intervened_history(None).await;
+    let ContextNode::TurnRecord(record) = &tree.children.last().unwrap().label else {
+        panic!("missing turn");
+    };
+    let action_end = flatten_token_tape(&tree).total_tokens - record.obs_tokens.len();
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    for use_tree in [false, true] {
+        let mut worker = ResumeProbeWorker::default();
+        worker.select_kv_slot("root");
+        let mut left = action_end;
+        for mut span in flatten_token_tape(&tree).spans {
+            span.token_ids.truncate(left);
+            left -= span.token_ids.len();
+            prefill_replay_span(&mut worker, &span, KvPrefillDisposition::AppendIntraTurnKv)
+                .unwrap();
+        }
+        let probe = worker
+            .clone_kv_slot_with_role("root", "root", None, vec![])
+            .unwrap();
+        assert_eq!(probe.seq_len, action_end);
+        assert_eq!(
+            probe.prefix_sha256,
+            Some(compute_resolved_token_tape_prefix_sha256(
+                &tree,
+                &worker.bank_resolution_policy(),
+                action_end
+            ))
+        );
+        assert!(worker.interventions.is_empty());
+        worker.fail_clone_probe = true;
+        let sandbox = attach_test_sandbox(&tmp).await;
+        let config = ActorSchedulerConfig::default();
+        let encoder = Arc::new(BytePlusOneBpeEncoder);
+        if use_tree {
+            ActorScheduler::resume_persisted_tree(
+                &mut worker,
+                sandbox,
+                persisted.clone(),
+                config,
+                42,
+                encoder,
+                true,
+            )
+            .await
+            .unwrap();
+        } else {
+            ActorScheduler::resume_persisted_root(
+                &mut worker,
+                sandbox,
+                persisted.nodes[&persisted.root_id].episode.clone(),
+                1,
+                config,
+                42,
+                encoder,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(worker.reset_calls, 1);
+        assert_eq!(worker.interventions, warm.interventions);
+        assert_eq!(
+            worker.slot_tokens["root"],
+            warm.slot_tokens[&warm.active_slot]
+        );
+    }
+}
+
+#[tokio::test]
+async fn replay_validates_sealed_tokens_then_worker_cursor_before_observation() {
+    let (_, mut tree, _) = warm_intervened_history(None).await;
+    let mut worker = ResumeProbeWorker::default();
+    let ContextNode::TurnRecord(record) = &mut tree.children.last_mut().unwrap().label else {
+        panic!("missing turn");
+    };
+    let original = record.action_spans[0].token_ids[0];
+    record.action_spans[0].token_ids[0] ^= 1;
+    let error = cold_replay_context_tree_on_selected_slot(&mut worker, &tree).unwrap_err();
+    assert!(error.to_string().contains("action_spans"));
+    assert_eq!(worker.reset_calls, 0);
+    let ContextNode::TurnRecord(record) = &mut tree.children.last_mut().unwrap().label else {
+        unreachable!()
+    };
+    record.action_spans[0].token_ids[0] = original;
+    let obs_len = record.obs_tokens.len();
+    assert!(obs_len > 0);
+    let boundary = flatten_token_tape(&tree).total_tokens - obs_len;
+    worker.reported_deflated_cursor = Some(1024);
+    assert!(boundary > 1024);
+    let error = cold_replay_context_tree_on_selected_slot(&mut worker, &tree)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("t0") && error.contains(&boundary.to_string()) && error.contains("1024"),
+        "{error}"
+    );
+    assert_eq!(worker.slot_tokens[&worker.active_slot].len(), boundary);
+}
+
+#[tokio::test]
+async fn named_checkpoint_restores_intervened_turn_with_its_observation() {
+    let (warm, mut tree, _) =
+        warm_intervened_history(Some(build_read_span_output(&BytePlusOneBpeEncoder))).await;
+    let next = tree.children.pop().unwrap();
+    let id = SnapshotId::new("post_intervened_with_obs");
+    let ContextNode::TurnRecord(record) = &mut tree.children.last_mut().unwrap().label else {
+        panic!("missing turn");
+    };
+    assert!(!record.obs_tokens.is_empty());
+    record.post_turn_snapshot = Some(id.clone());
+    let prefix = flatten_token_tape(&tree);
+    let cut = prefix.total_tokens.checked_sub(1024).unwrap();
+    let expected_window = warm.slot_tokens[&warm.active_slot][cut..prefix.total_tokens].to_vec();
+    assert!(warm.interventions[0].0 > cut);
+    tree.children.push(next);
+    let mut worker = ResumeProbeWorker::default();
+    let end = cold_replay_context_tree_on_selected_slot(&mut worker, &tree).unwrap();
+    assert!(end > prefix.total_tokens);
+    assert!(worker
+        .snapshots
+        .contains_key(&(worker.active_slot.clone(), id.clone())));
+    let sha = crate::dom::compute_spans_prefix_sha256(&prefix.spans, prefix.total_tokens);
+    worker.interventions.clear();
+    let restored = worker
+        .replay_from_snapshot_with_sha(id, prefix.total_tokens, Some(sha), vec![], None)
+        .unwrap();
+    assert_eq!(restored.seq_len_after, prefix.total_tokens);
+    assert_eq!(
+        coalesce_replay_spans(&worker.slot_spans[&worker.active_slot]),
+        coalesce_replay_spans(&prefix.spans)
+    );
+    assert_eq!(
+        &worker.slot_tokens[&worker.active_slot][cut..],
+        expected_window
+    );
+    assert_eq!(worker.interventions, warm.interventions);
 }
