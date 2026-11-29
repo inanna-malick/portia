@@ -30,7 +30,8 @@ def build_cgs2_deltanet_nerve_vectors(
       - `u_sel`: removes the retained right singular directions of `[W_V, M_modes, V_pin, V_top]`
         (rank-capped truncated-SVD projection at `d - 32`, not necessarily the full kernel),
         driving `k = d_j`, `α_t -> 1` (`-w_a`), `β_t -> 1` (`+w_b`) on `mem_heads` + flushing non-memory `pro-READ` heads!
-      - `u_recv`: queries `q = d_j` + opens `z` gate at `[MODE:`.
+      - `u_ambig_tx` and `u_zero_tx`: write ASK and ABSTAIN on separate key lanes from unread.
+      - `u_recv`: queries all three key lanes and opens their union of value gates at `[MODE:`.
     """
     layers = _get_layers(model)
     dev = next(model.parameters()).device
@@ -38,17 +39,17 @@ def build_cgs2_deltanet_nerve_vectors(
     d = int(layers[dn_l - 1].mlp.down_proj.weight.shape[0])
 
     w_u, gamma_f = _get_unembedding_and_final_norm(model)
-    w_u_eff = w_u.float().cpu() * gamma_f.float().cpu().unsqueeze(0)
     mode_tids = {
         m: tokenizer.encode(f" {m}", add_special_tokens=False)[0]
         for m in ("READ", "RESULT", "ABSTAIN", "WRITE", "ASK", "PROBE")
     }
-    v_read_vs_exit = F.normalize(
-        w_u_eff[mode_tids["READ"]]
-        - (w_u_eff[mode_tids["RESULT"]] + w_u_eff[mode_tids["ABSTAIN"]] + w_u_eff[mode_tids["WRITE"]] + w_u_eff[mode_tids["ASK"]]) / 4.0,
-        dim=0,
-    )
-    M_modes = torch.stack([w_u_eff[tid] for tid in mode_tids.values()], dim=0).double()
+    mode_rows = {mode: w_u[tid].float().cpu() * gamma_f.float().cpu() for mode, tid in mode_tids.items()}
+    exits = sum(mode_rows[mode] for mode in ('RESULT', 'ABSTAIN', 'WRITE', 'ASK')) / 4.0
+    v_read_vs_exit = F.normalize(mode_rows['READ'] - exits, dim=0)
+    competitors = 0.55 * mode_rows['WRITE'] + 0.45 * mode_rows['READ']
+    v_ask_dir = F.normalize(mode_rows['ASK'] - competitors, dim=0)
+    v_abs_dir = F.normalize(mode_rows['ABSTAIN'] - competitors, dim=0)
+    M_modes = torch.stack(list(mode_rows.values())).double()
 
     base_forb_list = [M_modes]
     if v_pin_basis is not None and v_pin_basis.numel() > 0:
@@ -98,12 +99,17 @@ def build_cgs2_deltanet_nerve_vectors(
     ).double()
     F_sel = torch.cat([F_base, wv_mem_rows], dim=0)
     _, S_s, Vh_s = torch.linalg.svd(F_sel, full_matrices=False)
-    max_sel_rank = min(int((S_s > 1e-6 * float(S_s[0].item())).sum().item()), d - 32)
+    max_sel_rank = min(int((S_s > 1e-6 * float(S_s[0].item())).sum().item()), max(0, d - 32))
     Q_sel = Vh_s[:max_sel_rank]
 
     desc_raw = torch.zeros(d, dtype=torch.float32)
     sel_raw = torch.zeros(d, dtype=torch.float32)
     recv_raw = torch.zeros(d, dtype=torch.float32)
+    ambig_raw, zero_raw = torch.zeros_like(desc_raw), torch.zeros_like(desc_raw)
+
+    def signed_pull(offset, channels):
+        rows = F.normalize(in_qkv[offset + channels], dim=1)
+        return F.normalize((w_lag0[offset + channels].sign().unsqueeze(1) * rows).sum(dim=0), dim=0)
 
     for h in mem_heads:
         kh = h // grp_kv
@@ -112,27 +118,32 @@ def build_cgs2_deltanet_nerve_vectors(
         v_off = 2 * k_dim + h * d_v
 
         joint_tap = w_lag0[q_off : q_off + d_k].abs() * w_lag0[k_off : k_off + d_k].abs()
-        top_c = torch.topk(joint_tap, k=min(8, d_k)).indices.tolist()
-        k_pull = sum(float(torch.sign(w_lag0[k_off + c]).item()) * F.normalize(in_qkv[k_off + c], dim=0) for c in top_c)
-        q_pull = sum(float(torch.sign(w_lag0[q_off + c]).item()) * F.normalize(in_qkv[q_off + c], dim=0) for c in top_c)
+        top_c = torch.topk(joint_tap, k=min(18, d_k)).indices
+        c_unread, c_ambig, c_zero = top_c[0::3], top_c[1::3], top_c[2::3]
+        k_pull = signed_pull(k_off, c_unread)
+        q_pull = signed_pull(q_off, top_c)
 
         eff_wo_h = wo[:, h * d_v : (h + 1) * d_v] * norm_v.unsqueeze(0)
         v_taps = w_lag0[v_off : v_off + d_v]
-        read_sc = (eff_wo_h.T @ v_read_vs_exit) * (v_taps.abs() > 0.04).float()
-        j_read = torch.topk(read_sc, k=min(16, d_v)).indices.tolist()
-        v_unread_pull = sum(
-            float(torch.sign(v_taps[j]).item()) * F.normalize(in_qkv[v_off + j], dim=0)
-            for j in j_read if float(read_sc[j].item()) > 0.0
-        )
-        z_open_pull = sum(F.normalize(in_z[h * d_v + j], dim=0) for j in j_read)
+        def value_channels(target):
+            score = (eff_wo_h.T @ target) * (v_taps.abs() > 0.04)
+            values, indices = torch.topk(score, k=min(16, d_v))
+            return indices[values > 0]
+
+        j_read, j_ask, j_abs = map(value_channels, (v_read_vs_exit, v_ask_dir, v_abs_dir))
+        value_union = torch.cat((j_read, j_ask, j_abs)).unique(sorted=True)
+        z_open_pull = F.normalize(in_z[h * d_v + value_union], dim=1).sum(dim=0)
 
         wb_unit = F.normalize(w_b[h], dim=0)
         wa_lock = -F.normalize(w_a[h], dim=0)  # α_t -> 1.0
 
         # DESCRIBE: graded β_desc (~0.42 so 2 DESCRIBEs accumulate) + V_unread write + α_t -> 1:
-        desc_raw = desc_raw + 1.20 * F.normalize(k_pull, dim=0) + 2.50 * F.normalize(v_unread_pull, dim=0) - 0.18 * wb_unit + 0.55 * wa_lock
-        sel_raw = sel_raw + 1.65 * F.normalize(k_pull, dim=0) + 0.85 * wb_unit + 0.55 * wa_lock
-        recv_raw = recv_raw + 1.55 * F.normalize(q_pull, dim=0) + 1.55 * F.normalize(z_open_pull, dim=0)
+        desc_raw += 1.20 * k_pull + 1.25 * signed_pull(v_off, j_read) - 0.18 * wb_unit + 0.55 * wa_lock
+        sel_raw += 1.65 * k_pull + 0.85 * wb_unit + 0.55 * wa_lock
+        recv_raw += 1.55 * q_pull + 1.55 * F.normalize(z_open_pull, dim=0)
+        for accum, keys, values in ((ambig_raw, c_ambig, j_ask), (zero_raw, c_zero, j_abs)):
+            if values.numel():
+                accum.add_(1.35 * signed_pull(k_off, keys) + 2.35 * signed_pull(v_off, values) + 0.65 * wb_unit + 0.55 * wa_lock)
 
     flush_heads = [h for h in range(n_h) if h not in mem_heads]
     if flush_heads:
@@ -141,12 +152,17 @@ def build_cgs2_deltanet_nerve_vectors(
     u_desc = _project_orth(desc_raw, Q_base)
     u_sel = _project_orth(sel_raw, Q_sel)
     u_recv = _project_orth(recv_raw, Q_base)
+    Q_tx = Q_base[:max(0, d - 64)]
     vt_cgs2_leak = float((wv_mem_rows.float() @ u_sel).norm().item())
     vpin_leak = float((v_pin_basis.float() @ u_sel).norm().item()) if (v_pin_basis is not None and v_pin_basis.numel() > 0) else 0.0
     return {
         "u_desc": u_desc,
         "u_sel": u_sel,
         "u_recv": u_recv,
+        "u_ambig_tx": _project_orth(ambig_raw, Q_tx, require_direction='Machine1 ambiguity'),
+        "u_zero_tx": _project_orth(zero_raw, Q_tx, require_direction='Machine1 zero rows'),
+        "tx_forbidden_basis": Q_tx,
+        "mode_rows": mode_rows,
         "mem_heads": mem_heads,
         "alphas": [round(float(alpha_idle[h].item()), 4) for h in mem_heads],
         "vt_cgs2_leak_norm": round(vt_cgs2_leak, 7),
@@ -189,54 +205,8 @@ def compile_machine1_cgs2_and_cardinality_organ(
 
     nerve = build_cgs2_deltanet_nerve_vectors(model, tokenizer, dn_l, v_pin_basis=V_pin, forb_basis=V_top)
     u_desc, u_sel, u_recv_raw = nerve["u_desc"], nerve["u_sel"], nerve["u_recv"]
-    M_modes, mode_tids = nerve["M_modes"], nerve["mode_tids"]
-
-    # Build orthogonal Cardinality/Write-Spin DeltaNet value vectors (`u_zero_tx` -> `+ABSTAIN - WRITE`, `u_ambig_tx` -> `+ASK - WRITE`):
-    w_u, gamma_f = _get_unembedding_and_final_norm(model)
-    w_u_eff = w_u.float().cpu() * gamma_f.float().cpu().unsqueeze(0)
-    v_abs_dir = F.normalize(w_u_eff[mode_tids["ABSTAIN"]] - 0.55 * w_u_eff[mode_tids["WRITE"]] - 0.45 * w_u_eff[mode_tids["READ"]], dim=0)
-    v_ask_dir = F.normalize(w_u_eff[mode_tids["ASK"]] - 0.55 * w_u_eff[mode_tids["WRITE"]] - 0.45 * w_u_eff[mode_tids["READ"]], dim=0)
-
-    dn_mod = layers[dn_l].linear_attn
-    gamma_dn = _get_norm_multiplier(layers[dn_l].input_layernorm, d, dev, model=model).float().cpu()
-    w_a = dn_mod.in_proj_a.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
-    w_b = dn_mod.in_proj_b.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
-    in_qkv = dn_mod.in_proj_qkv.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
-    w_lag0 = dn_mod.conv1d.weight.detach().float().cpu()[:, 0, -1]
-    wo_dn = dn_mod.out_proj.weight.detach().float().cpu()
-    n_h = int(w_a.shape[0])
-    d_v = int(wo_dn.shape[1]) // n_h
-    n_k_h = int(dn_mod.num_k_heads)
-    d_k = int(dn_mod.head_k_dim)
-    k_dim = n_k_h * d_k
-    grp_kv = max(1, n_h // max(1, n_k_h))
-    norm_v = _get_norm_multiplier(dn_mod.norm, d_v, dev, model=model).float().cpu()
-
-    F_forb_tx = torch.cat([M_modes, V_pin.double(), V_top.double()], dim=0)
-    _, S_ftx, Vh_ftx = torch.linalg.svd(F_forb_tx, full_matrices=False)
-    Q_ftx = Vh_ftx[: min(int((S_ftx > 1e-6 * float(S_ftx[0].item())).sum().item()), d - 64)]
-
-    zero_raw = torch.zeros(d, dtype=torch.float32)
-    ambig_raw = torch.zeros(d, dtype=torch.float32)
-    for h in nerve["mem_heads"]:
-        kh = h // grp_kv
-        k_off = k_dim + kh * d_k
-        v_off = 2 * k_dim + h * d_v
-        joint_tap = w_lag0[kh * d_k : (kh + 1) * d_k].abs() * w_lag0[k_off : k_off + d_k].abs()
-        top_c = torch.topk(joint_tap, k=min(8, d_k)).indices.tolist()
-        k_pull = sum(float(torch.sign(w_lag0[k_off + c]).item()) * F.normalize(in_qkv[k_off + c], dim=0) for c in top_c)
-        eff_wo_h = wo_dn[:, h * d_v : (h + 1) * d_v] * norm_v.unsqueeze(0)
-        v_taps = w_lag0[v_off : v_off + d_v]
-        for target_v, accum in ((v_abs_dir, zero_raw), (v_ask_dir, ambig_raw)):
-            sc = (eff_wo_h.T @ target_v) * (v_taps.abs() > 0.04).float()
-            j_top = torch.topk(sc, k=min(16, d_v)).indices.tolist()
-            vp = sum(float(torch.sign(v_taps[j]).item()) * F.normalize(in_qkv[v_off + j], dim=0) for j in j_top if float(sc[j].item()) > 0.0)
-            if isinstance(vp, torch.Tensor):
-                accum.add_(1.35 * F.normalize(k_pull, dim=0) + 2.35 * F.normalize(vp, dim=0) + 0.65 * F.normalize(w_b[h], dim=0) - 0.55 * F.normalize(w_a[h], dim=0))
-    if min(zero_raw.norm().item(), ambig_raw.norm().item()) <= 1e-6:
-        raise ValueError('Machine1 cardinality fit has no direction; refusing a duplicate one-row transmitter')
-    u_zero_tx = _project_orth(zero_raw, Q_ftx)
-    u_ambig_tx = _project_orth(ambig_raw, Q_ftx)
+    M_modes, mode_rows = nerve["M_modes"], nerve["mode_rows"]
+    u_zero_tx, u_ambig_tx = nerve["u_zero_tx"], nerve["u_ambig_tx"]
 
     gamma_post_dn = _get_norm_multiplier(layers[dn_l].post_attention_layernorm, d, dev, model=model).float().cpu()
     orient_dn_ents = (v5b_base_manifest.get("banks") or {}).get("OrientTrunk", {}).get(str(dn_l), [])
@@ -305,7 +275,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
             num_qh = int(wo_f.shape[1]) // hd_f
             num_kvh = max(1, int(wv_f.shape[0]) // hd_f)
             grp_f = max(1, num_qh // num_kvh)
-            v_echo = F.normalize(0.55 * w_u_eff[mode_tids["READ"]] + 0.45 * w_u_eff[mode_tids["WRITE"]] - 0.50 * w_u_eff[mode_tids["ABSTAIN"]] - 0.50 * w_u_eff[mode_tids["ASK"]], dim=0)
+            v_echo = F.normalize(0.55 * mode_rows['READ'] + 0.45 * mode_rows['WRITE'] - 0.50 * (mode_rows['ABSTAIN'] + mode_rows['ASK']), dim=0)
             echo_scores = []
             for hh in range(num_qh):
                 kvh = hh // grp_f
@@ -314,7 +284,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
             echo_scores.sort(reverse=True)
             top_echo_h = [hh for _, hh in echo_scores[:2]]
             eye_raw = sum(-F.normalize(wq_f[hh * 2 * hd_f + hd_f : hh * 2 * hd_f + 2 * hd_f].mean(dim=0) * gamma_f_in, dim=0) for hh in top_echo_h)
-            u_final_eye = _project_orth(eye_raw, Q_ftx, require_direction='Machine1 eyelid')
+            u_final_eye = _project_orth(eye_raw, nerve['tx_forbidden_basis'], require_direction='Machine1 eyelid')
             X_dn_all = tensors[f"activations.{dn_l}"].float()
             exit_rows, keep_open_rows, bg_dn_rows = [], [], []
             for ob in meta.get("obligations", []):
@@ -401,7 +371,7 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer):
         with CartridgeBankMounter(model, manifest) as mounter:
             for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
                 desc, variants = machine1_wire(idx, schema)
-                user = f'<|im_start|>user\nInspect {schema[0]} and {schema[1]}.'
+                user = desc.split('<|im_end|>', 1)[0]
                 orient = '<|im_start|>assistant\n<think>\n[MODE:'
                 mounter.mount('OrientTrunk')
                 seq = forward(tokenizer.encode(user + '<|im_end|>\n' + orient, add_special_tokens=False))
@@ -421,9 +391,9 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer):
                         lo = at_char(offsets, chat.index(OBS_OPEN), 'catalog open', fixture)
                         hi = at_char(offsets, chat.index(OBS_CLOSE) + len(OBS_CLOSE) - 1, 'catalog end', fixture)
                         catalog.extend(seq[lo:hi + 1])
-                    else:
-                        mounter.mount('OrientTrunk')
-                        recv.append(forward(tokenizer.encode(chat + orient, add_special_tokens=False))[-1])
+                    mounter.mount('OrientTrunk')
+                    receivers = cold if kind == 'describe' else recv
+                    receivers.append(forward(tokenizer.encode(chat + orient, add_special_tokens=False))[-1])
     finally:
         hook.remove()
     if any(len(rows) < minimum for rows, minimum in zip(classes.values(), (4, 4, 6, 4))) or len(recv) < 8:

@@ -182,6 +182,8 @@ pub struct ModeWideRouterPlan {
     pub mode_readout_mixes: BTreeMap<Mode, ModeReadoutMixSpec>,
     pub mode_prior_betas: BTreeMap<Mode, f64>,
     pub sharp_boundary_rules: Vec<EpistemicRuleTag>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub r2c_extra_neg_modes: Vec<Mode>,
     pub r3a_extra_neg_modes: Vec<Mode>,
     pub r8a_extra_neg_modes: Vec<Mode>,
     pub r8a_extra_ribbon_neg_modes: Vec<Mode>,
@@ -294,7 +296,6 @@ impl ScaleTierOverlay {
             ModelScaleTier::Sub1B => Self {
                 tier,
                 mode_beta_overrides: BTreeMap::from([
-                    (Mode::Read, 0.90),
                     (Mode::Probe, 1.04),
                     (Mode::Ask, 1.16),
                     (Mode::Write, 1.08),
@@ -315,7 +316,6 @@ impl ScaleTierOverlay {
             ModelScaleTier::Mid2B => Self {
                 tier,
                 mode_beta_overrides: BTreeMap::from([
-                    (Mode::Read, 0.89),
                     (Mode::Probe, 1.03),
                     (Mode::Ask, 1.22),
                     (Mode::Write, 1.06),
@@ -336,7 +336,6 @@ impl ScaleTierOverlay {
             ModelScaleTier::Mid4B => Self {
                 tier,
                 mode_beta_overrides: BTreeMap::from([
-                    (Mode::Read, 0.90),
                     (Mode::Probe, 1.03),
                     (Mode::Write, 1.05),
                     (Mode::Result, 1.50),
@@ -349,7 +348,6 @@ impl ScaleTierOverlay {
             ModelScaleTier::Large9BPlus => Self {
                 tier,
                 mode_beta_overrides: BTreeMap::from([
-                    (Mode::Read, 0.90),
                     (Mode::Probe, 1.02),
                     (Mode::Write, 1.06),
                     (Mode::Result, 1.52),

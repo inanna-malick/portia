@@ -16,6 +16,7 @@ from mech_interp import CartridgeBankMounter
 from mech_interp.fisher_compiler import _unwrap_sql_circuit_plan, verify_deployed_bf16_bank_guard
 from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
 from portia_schemas._json import read_json_object
+from portia_schemas.capture_and_plan import resolved_sidecar_sha256
 from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 
 from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, identifiers, psql_rows, sql_turn, tool_response
@@ -58,6 +59,7 @@ def freeze_plan(source, capture, meta, path):
     opened = meta.get('_opened_sidecar_path')
     sidecar = dict(opened_sidecar=Path(opened), base_dir=Path(capture).parent) if opened else {}
     original = _unwrap_sql_circuit_plan(embedded, **sidecar)
+    selected = original
     raw = embedded
     if source == 'fresh':
         binary = resolve_portia_cli_binary()
@@ -67,9 +69,21 @@ def freeze_plan(source, capture, meta, path):
                             '--out-json', str(emitted)], check=True, stdout=subprocess.DEVNULL)
             raw = read_json_object(emitted)
         fresh = _unwrap_sql_circuit_plan(raw, **sidecar)
-        if fresh != original:
-            changed = sorted(k for k in fresh.keys() | original.keys() if k not in fresh or k not in original or fresh[k] != original[k])
-            raise ValueError(f'fresh Rust plan differs from harvest: {changed}; use --plan-source embedded for 1:1')
+        for key in ('schema_version', 'scale_tier', 'd_model', 'target_layer', 'aux_layer'):
+            expected, actual = original.get(key), fresh.get(key)
+            if (key != 'aux_layer' and expected is None) or type(actual) is not type(expected) or actual != expected:
+                raise ValueError(f'fresh Rust plan {key} differs from harvest: {actual!r} vs {expected!r}')
+        digest = resolved_sidecar_sha256({
+            'sidecar_bytes_sha256': meta.get('_opened_sidecar_bytes_sha256'),
+            'activations_safetensors_sha256': original.get('activations_safetensors_sha256'),
+        })
+        if not digest:
+            raise ValueError('fresh Rust plan requires a verified capture sidecar SHA-256')
+        fresh_digest = (fresh.get('activations_safetensors_sha256') or '').strip()
+        if fresh_digest and fresh_digest != digest:
+            raise ValueError('fresh Rust plan sidecar SHA-256 differs from capture')
+        raw = dict(raw, activations_safetensors_sha256=digest)
+        selected = _unwrap_sql_circuit_plan(raw, **sidecar)
     elif source != 'embedded':
         raise ValueError(f'unknown plan source: {source}')
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -80,7 +94,7 @@ def freeze_plan(source, capture, meta, path):
     except FileExistsError:
         if path.read_bytes() != data:
             raise ValueError(f'frozen plan differs: {path}; use a separate output directory')
-    return original
+    return selected
 
 
 def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):

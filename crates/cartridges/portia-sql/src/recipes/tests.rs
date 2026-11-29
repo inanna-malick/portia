@@ -39,7 +39,10 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
             p.causal_stage_count, 2,
             "expected 2 causal capture stages (aux >> target)"
         );
-        assert_eq!(p.ribbon_bridge.wires.len(), 10);
+        assert_eq!(p.ribbon_bridge.wires.len(), 13);
+        assert_eq!(p.orient_router.mode_prior_betas[&Mode::Read], 0.96);
+        assert_eq!(p.orient_router.r2c_extra_neg_modes, [Mode::Read]);
+        assert_eq!(p.orient_router.r3a_extra_neg_modes, [Mode::Probe]);
         assert_eq!(p.shared_induction_ledges.len(), 1);
         assert_eq!(
             p.shared_induction_ledges[0].name,
@@ -52,7 +55,7 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
         assert!(p.payload_diodes.result_array_open_diode.is_some());
         assert!(p.orient_router.anti_echo_nullspace);
         assert!(p.orient_router.centroid_ray_up);
-        assert_eq!(p.orient_router.prior_turn_carryover_orth_rank, 2);
+        assert_eq!(p.orient_router.prior_turn_carryover_orth_rank, 4);
         assert_eq!(
             p.sentence_period_diode.promote_token_id,
             portia_core::TokenId::new(198)
@@ -189,6 +192,23 @@ fn observation_wires_form_symmetric_twin_repel_clique_and_r8a_repels_ask() {
     ];
     let by_rule: BTreeMap<EpistemicRuleTag, &DarkRibbonWireSpec> =
         plan.ribbon_bridge.wires.iter().map(|w| (w.rule, w)).collect();
+    let revise = Rule::R8bWriteAfterOperatorRevise;
+    let cold = Rule::R2cProbeSecondTableColdJoin;
+    let read = Rule::R3aReadAfterPragma;
+    for rule in [revise, cold, read] {
+        assert!(plan.orient_router.sharp_boundary_rules.contains(&rule));
+    }
+    assert_eq!(by_rule[&cold].counterfactual_twin_repel, [read]);
+    assert_eq!(by_rule[&read].counterfactual_twin_repel, [cold]);
+    for twin in [Rule::R8aWriteTargetRow, Rule::R3dReadSecondHop, Rule::R9ReadVerifyAfterWrite, Rule::R7bAbstainOperatorVeto] {
+        assert!(plan.orient_router.protected_contrast_pairs.contains(&[revise, twin]));
+        assert!(by_rule[&revise].counterfactual_twin_repel.contains(&twin));
+        if matches!(twin, Rule::R8aWriteTargetRow | Rule::R3dReadSecondHop) {
+            assert!(by_rule[&twin].counterfactual_twin_repel.contains(&revise));
+        } else {
+            assert!(!by_rule.contains_key(&twin));
+        }
+    }
     for &src in &obs_clique {
         let wire = by_rule
             .get(&src)

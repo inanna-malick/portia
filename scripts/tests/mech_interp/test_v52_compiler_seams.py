@@ -15,10 +15,26 @@ from mech_interp.fisher_compiler import (
     resolve_lowered_circuit_plan, segment_capture_trajectories,
 )
 from portia_schemas import CaptureMetadata
+from mech_interp.fisher_compiler.router import _stage_carry_deltas
 from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bundle
 
 
 class CompilerSeams(unittest.TestCase):
+    def test_carry_uses_matched_stage_references(self):
+        readonly, write = 'R4_result_readonly_answer', 'R8a_write_target_row'
+        stages = {readonly: torch.tensor([10.]), write: torch.tensor([20.])}
+        abstains = ['R5_abstain_zero_rows', 'R7a_abstain_fk_restrict', 'R7c_abstain_readonly_session']
+        revise = 'R8b_write_after_operator_revise'
+        for stage in [*abstains, revise]:
+            stages[stage] = torch.tensor([22.])
+        shifts = dict(_stage_carry_deltas(stages))
+        self.assertEqual({key: shift.item() for key, shift in shifts.items()},
+                         {**dict.fromkeys(abstains, 12.), revise: 2.})
+        del stages[readonly]
+        self.assertEqual(list(dict(_stage_carry_deltas(stages))), [revise])
+        del stages[write]
+        self.assertEqual(list(_stage_carry_deltas(stages)), [])
+
     def test_rare_interior_outlier_remains_silent_at_08b_width(self):
         positives = torch.zeros(12, 1024)
         positives[:, 0] = 4.0
@@ -470,4 +486,3 @@ class CompilerSeams(unittest.TestCase):
                 manifest, meta, {'activations.22': rows, 'residuals.22': rows}, meta['row_trajectory_ids'], {0, 1}
             )
             self.assertLess(cf['max_cross_mode_bleed_l2'], 5.0)
-

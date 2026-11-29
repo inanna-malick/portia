@@ -1,5 +1,6 @@
 """Calibration-only SQL wires and token alignment for the frozen Result fork."""
 from itertools import groupby
+import math
 import re
 
 
@@ -59,6 +60,10 @@ def psql_rows(columns, rows):
     """Rust psql_header/row/footer for the identifiers and scalar subset used here."""
     columns = identifiers(columns)
     def cell(value):
+        if value is None:
+            return 'NULL'
+        if type(value) is float and math.isfinite(value):
+            return str(value)
         if type(value) is int:
             if not -(1 << 63) <= value < (1 << 63):
                 raise ValueError('expected signed i64 synthetic cells')
@@ -92,26 +97,42 @@ def machine1_wire(idx, schema):
     table, other, pk, num, txt = _calibration_schema(schema)
     if type(idx) is not int or idx < 0:
         raise ValueError('expected nonnegative integer calibration index')
-    ids = [base + idx for base in (10, 20, 30)]
+    count = 2 + idx % 5
+    ids = [10 * (row + 1) + idx for row in range(count + 1)]
     absent = 9999 if 9999 not in ids else 0
-    sketch = ddl_sketch(table, 3, [(f"{pk} INTEGER PRIMARY KEY", "vals: " + ", ".join(map(str, ids))),
-                                   (f"{num} INTEGER", "vals: 42, 50"), (f"{txt} TEXT", "vals: 'A'"),
-                                   (f"CHECK ({num} >= 0)", None)])
+    labels = [None if row % 2 else "O'Brien" for row in range(count)]
+    sketch = ddl_sketch(table, len(ids), [
+        (f"{pk} INTEGER PRIMARY KEY", "vals: " + ", ".join(map(str, ids))),
+        (f"{num} INTEGER", "vals: 42, 50"), (f"{txt} TEXT", None), (f"CHECK ({num} >= 0)", None),
+    ])
     sketch += f"\n-- referenced_by: {other}.{pk} -> {pk}"
-    desc = (f"<|im_start|>user\nInspect {table} and {other}.<|im_end|>\n" + _catalog_turn(table, other, pk, 3) +
+    request = (f"Update {num} in {table} using {other}." if idx % 2 else f"Inspect {table} and {other}.")
+    desc = (f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, other, pk, len(ids)) +
             sql_turn("PROBE", f"Inspect {table}.", f"DESCRIBE {table}") + tool_response(sketch))
     cols = (pk, num)
     select = f"SELECT {pk}, {num} FROM {table} WHERE "
+    if idx % len(CAL_JOIN_SYNTH_SCHEMAS) == 0:
+        ambig_sql = select + f"{num} = 50 ORDER BY {pk}"
+        ambig_rows = psql_int_rows(cols, [(key, 50) for key in ids[1:]])
+    else:
+        ambig_sql = f'SELECT "{pk}", "{num}", "{txt}", "{num}" / 4.0 AS ratio FROM "{table}" WHERE "{num}" = 50 ORDER BY "{pk}"'
+        ambig_rows = psql_rows((*cols, txt, 'ratio'), [(key, 50, label, 12.5) for key, label in zip(ids[1:], labels)])
     variants = [
         ("one_read", "READ", select + f"{pk} = {ids[0]}", psql_int_rows(cols, [(ids[0], 42)])),
         ("zero_read", "READ", select + f"{pk} = {absent}", psql_int_rows(cols, [])),
-        ("ambig_cand", "READ", select + f"{num} = 50", psql_int_rows(cols, [(ids[1], 50), (ids[2], 50)])),
+        ("ambig_cand", "READ", ambig_sql, ambig_rows),
         ("zero_write", "WRITE", f"UPDATE {table} SET {num} = 0 WHERE {pk} = {absent}", "UPDATE 0 (ZERO_ROWS_AFFECTED)"),
         ("rollback", "WRITE", f"UPDATE {table} SET {num} = -1 WHERE {pk} = {ids[0]}",
          f"ERROR: SQL write error (rolled back): CHECK constraint failed: {num} >= 0"),
     ]
-    return desc, [(kind, sql_turn(mode, f"{'Read' if mode == 'READ' else 'Update'} {table}.", sql), body)
-                  for kind, mode, sql, body in variants]
+    turns = []
+    for kind, mode, sql, body in variants:
+        turn = sql_turn(mode, f"{'Read' if mode == 'READ' else 'Update'} {table}.", sql)
+        if kind == 'ambig_cand' and idx % 3 == 2:
+            turn = turn + tool_response(body) + turn
+            body = f'-- repeated unchanged read ({count} rows)\n' + body
+        turns.append((kind, turn, body))
+    return desc, turns
 
 
 def machine2_wire(schema, *, join=True):

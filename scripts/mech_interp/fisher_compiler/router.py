@@ -9,6 +9,18 @@ import torch
 from portia_schemas.capture_and_plan import capture_sidecar_path
 
 
+def _stage_carry_deltas(stages):
+    for stage, reference in (
+        ("R10_result_after_verify", "R4_result_readonly_answer"),
+        ("R5_abstain_zero_rows", "R4_result_readonly_answer"),
+        ("R7a_abstain_fk_restrict", "R4_result_readonly_answer"),
+        ("R7c_abstain_readonly_session", "R4_result_readonly_answer"),
+        ("R8b_write_after_operator_revise", "R8a_write_target_row"),
+    ):
+        if stage in stages and reference in stages:
+            yield stage, stages[stage].float() - stages[reference].float()
+
+
 class _SolveGeometry:
     def prepare(self):
         cpath = _pkg.Path(self.capture_json_path)
@@ -263,13 +275,11 @@ class _SolveRouter:
                     first_ep_by_traj[t_id] = e_id
             carry_deltas: List[torch.Tensor] = []
             mut_shifts: List[torch.Tensor] = []
-            for w_id, stages_w in self.traj_means_eff_fit.items():
-                if "R10_result_after_verify" in stages_w and "R4_result_readonly_answer" in stages_w:
-                    d_m = stages_w["R10_result_after_verify"].float() - stages_w["R4_result_readonly_answer"].float()
-                    carry_deltas.append(d_m)
-                    mut_shifts.append(d_m)
-                if "R5_abstain_zero_rows" in stages_w and "R4_result_readonly_answer" in stages_w:
-                    carry_deltas.append(stages_w["R5_abstain_zero_rows"].float() - stages_w["R4_result_readonly_answer"].float())
+            for stages in self.traj_means_eff_fit.values():
+                for stage, delta in _stage_carry_deltas(stages):
+                    carry_deltas.append(delta)
+                    if stage == "R10_result_after_verify":
+                        mut_shifts.append(delta)
             for ob_c in self.meta["obligations"]:
                 if ob_c.get("bank_name") != "OrientTrunk":
                     continue
@@ -386,7 +396,10 @@ class _SolveRouter:
         mode_prior_betas: Dict[str, float] = self.router_plan.get("mode_prior_betas") or {}
         self.mode_readout_mixes: Dict[str, Any] = self.router_plan.get("mode_readout_mixes") or {}
         sharp_rules = set(self.router_plan.get("sharp_boundary_rules") or [])
-        r3a_extra_modes = set(self.router_plan.get("r3a_extra_neg_modes") or [])
+        probe_read_neg_modes = {
+            "R2c_probe_second_table_cold_join": set(self.router_plan.get("r2c_extra_neg_modes") or []),
+            "R3a_read_after_pragma": set(self.router_plan.get("r3a_extra_neg_modes") or []),
+        }
         r8a_extra_modes = set(self.router_plan.get("r8a_extra_neg_modes") or [])
         r8a_extra_rib_modes = set(self.router_plan.get("r8a_extra_ribbon_neg_modes") or [])
         pure_post_select_rules = set(self.router_plan.get("pure_post_select_ribbon_rules") or [])
@@ -426,6 +439,7 @@ class _SolveRouter:
                 within_blocks.append(self.eff_fit[rid])
 
             my_twins = set((wire_specs_by_rule.get(rid) or {}).get("counterfactual_twin_repel", []))
+            extra_modes = probe_read_neg_modes.get(rid, ())
             negative_indices = set(ob["negative_prompt_indices"])
             for other_ob in self.orient_obs:
                 orid = other_ob["obligation_id"]
@@ -472,7 +486,7 @@ class _SolveRouter:
                             neg_blocks.append(cand_raw)
                             if use_cand_eff:
                                 neg_blocks.append(cand_eff)
-                        if rid == "R3a_read_after_pragma" and other_mode in r3a_extra_modes:
+                        if other_mode in extra_modes:
                             neg_blocks.append(cand_raw)
                             if use_cand_eff:
                                 neg_blocks.append(cand_eff)
@@ -484,7 +498,7 @@ class _SolveRouter:
                         neg_blocks.append(cand_rib_arc)
                         if orid in my_twins:
                             neg_blocks.append(cand_rib_arc)
-                        if rid == "R3a_read_after_pragma" and other_mode in r3a_extra_modes:
+                        if other_mode in extra_modes:
                             neg_blocks.append(cand_rib_arc)
                         if rid == "R8a_write_target_row" and other_mode in r8a_extra_rib_modes:
                             neg_blocks.append(cand_rib_arc)
@@ -551,6 +565,10 @@ class _SolveRouter:
                     "R3b_read_on_followup_prompt",
                     "R4_result_readonly_answer",
                     "R6_ask_ambiguous_candidates",
+                    "R5_abstain_zero_rows",
+                    "R7a_abstain_fk_restrict",
+                    "R7c_abstain_readonly_session",
+                    "R8b_write_after_operator_revise",
                 ):
                     mu_sub_u = _pkg.F.normalize(Xp_sub.float().mean(dim=0), dim=0)
                     V_perp = V_carry - (V_carry @ mu_sub_u).unsqueeze(1) * mu_sub_u.unsqueeze(0)

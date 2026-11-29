@@ -129,14 +129,16 @@ class WireTests(unittest.TestCase):
         for index, schema in [*enumerate(wire.CAL_JOIN_SYNTH_SCHEMAS), *collisions]:
             table = schema[0]
             desc, variants = wire.machine1_wire(index, schema)
-            self.assert_catalog_first(desc, schema, 3)
+            count = 2 + index % 5
+            self.assert_catalog_first(desc, schema, 1 + count)
             ddl = desc.rsplit(wire.OBS_OPEN, 1)[1].removesuffix(wire.OBS_CLOSE)
             self.assertEqual([kind for kind, _, _ in variants],
                              ['one_read', 'zero_read', 'ambig_cand', 'zero_write', 'rollback'])
             with self.subTest(table=table), closing(sqlite3.connect(':memory:')) as database:
                 database.executescript(ddl)
-                database.executemany(f'INSERT INTO {table} VALUES (?, ?, ?)',
-                                     [(10 + index, 42, 'A'), (20 + index, 50, 'A'), (30 + index, 50, 'A')])
+                database.executemany(f'INSERT INTO {table} VALUES (?, ?, ?)', [(10 + index, 42, 'A'), *[
+                    (20 + 10 * row + index, 50, None if row % 2 else "O'Brien") for row in range(count)
+                ]])
                 for kind, turn, observation in variants:
                     query = turn.split('<sql>\n')[1].split('\n</sql>')[0]
                     if kind == 'rollback':
@@ -150,7 +152,21 @@ class WireTests(unittest.TestCase):
                         cursor = database.execute(query)
                         columns = [col[0] for col in cursor.description]
                         rows = cursor.fetchall()
-                        self.assertEqual(observation, wire.psql_int_rows(columns, rows))
+                        expected = wire.psql_rows(columns, rows)
+                        if kind == 'ambig_cand':
+                            self.assertEqual(len(rows), count)
+                            if index % len(wire.CAL_JOIN_SYNTH_SCHEMAS):
+                                self.assertEqual(len(columns), 4)
+                                self.assertIn(f'"{schema[2]}"', query)
+                                self.assertIn("'O''Brien'", observation)
+                                self.assertIn('NULL', observation)
+                                self.assertIn('12.5', observation)
+                            if index % 3 == 2:
+                                self.assertIn(wire.tool_response(expected), turn)
+                                expected = f'-- repeated unchanged read ({count} rows)\n' + expected
+                            if index % 2:
+                                self.assertTrue(desc.startswith('<|im_start|>user\nUpdate '))
+                        self.assertEqual(observation, expected)
 
     def test_machine2_ddl_and_join_boundaries(self):
         tokenizer = fixture_tokenizer()
@@ -341,9 +357,63 @@ class GateTests(unittest.TestCase):
             def measure(banks):
                 return machine1.recapture_machine1_grazing(model, tokenizer, dict(banks=banks), 0, [entry] * 4, [entry])
             self.assertEqual(measure({})['off_target_boundary_grazing_count'], 0)
+            _, _, cold, _, _, _ = machine1._capture_machine1_rows(model, tokenizer, dict(banks={}), 0)
+            self.assertEqual(len(cold), 2 * len(wire.CAL_JOIN_SYNTH_SCHEMAS))
             receipt = measure({'Prefill:ToolObs': {'0': [entry]}})
             self.assertGreater(receipt['catalog_negative_tokens'], 0)
             self.assertEqual(receipt['off_target_boundary_grazing_count'], 5)
+
+    def test_receiver_queries_all_keys_and_opens_only_written_values(self):
+        width = 128
+        basis = torch.eye(width)
+        modes = ['READ', 'RESULT', 'ABSTAIN', 'WRITE', 'ASK', 'PROBE']
+        tokenizer = SimpleNamespace(encode=lambda text, **_: [modes.index(text.strip())])
+        model = torch.nn.Linear(width, 1)
+        def weight(matrix):
+            return SimpleNamespace(weight=matrix)
+        for key_dim in (2, 6, 20):
+            value_dim = 4
+            taps = torch.ones(2 * key_dim + value_dim, 1, 1)
+            taps[:key_dim, 0, 0] = torch.arange(key_dim, 0, -1)
+            mode_rows = basis[110:116]
+            module = SimpleNamespace(num_k_heads=1, head_k_dim=key_dim,
+                in_proj_a=weight(basis[70:71]), in_proj_b=weight(basis[71:72]),
+                in_proj_z=weight(basis[64:68]), conv1d=weight(taps),
+                in_proj_qkv=weight(basis[:2 * key_dim + value_dim]),
+                out_proj=weight(torch.stack([mode_rows[0], mode_rows[4], mode_rows[2], torch.zeros(width)]).T),
+                A_log=torch.zeros(1), dt_bias=torch.tensor([-6.]), norm=None)
+            layers = [SimpleNamespace(mlp=SimpleNamespace(down_proj=weight(basis))),
+                      SimpleNamespace(linear_attn=module, input_layernorm=None)]
+            with self.subTest(key_dim=key_dim), patch.object(machine1, '_get_layers', return_value=layers), \
+                    patch.object(machine1, '_get_norm_multiplier', side_effect=lambda _, size, *args, **kw: torch.ones(size)), \
+                    patch.object(machine1, '_get_unembedding_and_final_norm', return_value=(mode_rows, torch.ones(width))):
+                nerve = machine1.build_cgs2_deltanet_nerve_vectors(model, tokenizer, 1)
+                channels = list(range(min(18, key_dim)))
+                def active(vector):
+                    return (vector.abs() > 1e-6).nonzero().flatten().tolist()
+                for name, lane in [('u_desc', 0), ('u_sel', 0), ('u_ambig_tx', 1), ('u_zero_tx', 2)]:
+                    self.assertEqual(active(nerve[name][key_dim:2 * key_dim]), channels[lane::3])
+                self.assertEqual(active(nerve['u_recv'][:key_dim]), channels)
+                self.assertEqual(active(nerve['u_recv'][64:68]), [0, 1, 2])
+                self.assertTrue((nerve['u_recv'][64:67] > 0).all())
+                if key_dim == 6:
+                    layers[1].post_attention_layernorm = None
+                    layers.append(SimpleNamespace(input_layernorm=None, self_attn=SimpleNamespace(
+                        q_proj=weight(basis[80:84]), v_proj=weight(basis[84:86]),
+                        o_proj=weight(basis[86:88].T), q_norm=weight(torch.ones(2)))))
+                    def samples(axis):
+                        return 20 * basis[axis].repeat(8, 1)
+                    rows = ([samples(axis) for axis in range(4)], samples(4), samples(5), samples(6), samples(7), basis[91:92])
+                    meta = dict(obligations=[dict(expected_mode=mode, bank_name='OrientTrunk',
+                        positive_prompt_indices=list(indices), background_prompt_indices=[16])
+                        for mode, indices in [('Result', range(8)), ('Read', range(8, 16))]])
+                    tensors = {'activations.1': torch.cat([samples(axis) for axis in (8, 9, 10)])}
+                    with patch.object(machine1, '_capture_machine1_rows', return_value=rows), \
+                            patch.object(machine1, '_extract_top_vocab_basis', return_value=basis[92:93]):
+                        _, obs, recv, eyelid, metrics = machine1.compile_machine1_cgs2_and_cardinality_organ(
+                            meta, tensors, {}, target_layer=1, model=model, tokenizer=tokenizer, guard_rows={})
+                    self.assertEqual((len(obs), len(recv), len(eyelid)), (4, 1, 1))
+                    self.assertEqual(metrics['off_target_boundary_grazing_count'], 0)
 
     def test_observation_grazing_checks_every_competing_class(self):
         classes = torch.eye(4).split(1)
@@ -488,6 +558,38 @@ class GateTests(unittest.TestCase):
                 rails.freeze_plan('embedded', None, dict(lowered_circuit_plan=original | dict(target_layer=30)), output)
             self.assertEqual(json.loads(output.read_bytes()), original)
             binary.assert_not_called()
+
+    def test_fresh_plan_freezes_new_recipe_only_on_compatible_capture(self):
+        digest = 'ab' * 32
+        original = dict(schema_version='portia-sql-circuit-plan-v1', scale_tier='mid2b',
+                        d_model=2048, target_layer=22, aux_layer=15, ribbon_bridge={'wires': []})
+        fresh = dict(original, ribbon_bridge={'wires': ['new']})
+        meta = dict(lowered_circuit_plan=original, _opened_sidecar_bytes_sha256=digest)
+        def emit(args, **_):
+            Path(args[-1]).write_text(json.dumps(emitted))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(rails, 'resolve_portia_cli_binary', return_value='cli'), \
+                patch.object(rails.subprocess, 'run', side_effect=emit):
+            root = Path(tmp)
+            for index, (emitted, capture_meta, error) in enumerate([
+                (fresh, meta, None),
+                (dict(fresh, activations_safetensors_sha256=digest.upper()), meta, None),
+                (fresh, dict(lowered_circuit_plan=dict(original, activations_safetensors_sha256=digest)), None),
+                (fresh, dict(lowered_circuit_plan=original), 'verified'),
+                (dict(fresh, activations_safetensors_sha256='00' * 32), meta, 'SHA-256'),
+                (dict(fresh, schema_version='unknown'), meta, 'schema_version'),
+                *((dict(fresh, **{key: val}), meta, key) for key, val in
+                  [('scale_tier', 'sub1b'), ('d_model', 1024), ('target_layer', 30), ('aux_layer', None)]),
+            ]):
+                output = root / f'frozen{index}.json'
+                with self.subTest(case=index):
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            rails.freeze_plan('fresh', root / 'capture.json', capture_meta, output)
+                        self.assertFalse(output.exists())
+                    else:
+                        frozen = rails.freeze_plan('fresh', root / 'capture.json', capture_meta, output)
+                        self.assertEqual(frozen, dict(fresh, activations_safetensors_sha256=digest))
+                        self.assertEqual(rails._unwrap_sql_circuit_plan(json.loads(output.read_bytes())), frozen)
 
     def test_cli_reserves_tag_before_writing_or_loading(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(compiler, '_compile_rungs') as compile_rungs:
