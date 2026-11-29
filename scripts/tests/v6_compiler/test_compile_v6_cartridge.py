@@ -39,8 +39,8 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         }
         slices = build_orient_ablation_slices(manifest, aux_layer=15, target_layer=22, core_target_entry_count=2)
         names = [s.organ_name for s in slices]
-        self.assertEqual(names, ["aux_L15_wire_00", "aux_L15_wire_01", "machine1_orient_recv_L19", "machine1_final_gqa_eyelid"])
-        self.assertEqual(slices[-1].spans, (("OrientTrunk", "22", 36, 38),))
+        self.assertEqual(names, ["aux_L15_wire_00", "aux_L15_wire_01"])
+        self.assertEqual(slices[-1].spans, (("OrientTrunk", "15", 34, 36),))
 
     def test_fuse_v6_manifest_two_tier_merges_capture_and_supplemental_layers_into_single_base_bank(self) -> None:
         d = 8

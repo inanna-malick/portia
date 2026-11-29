@@ -71,28 +71,20 @@ from .types import OrganAblationReport, OrganSliceSpec, RelationalBridgeReceipt,
 def build_orient_ablation_slices(
     manifest: dict[str, Any], aux_layer: int, target_layer: int, core_target_entry_count: int
 ) -> list[OrganSliceSpec]:
-    """Build disjoint `OrganSliceSpec`s for every auxiliary `OrientTrunk` organ above the `target_layer` router."""
+    """Build disjoint `OrganSliceSpec`s for `aux_layer` `OrientTrunk` dark-ribbon and habit-eyelid wires.
+
+    Only `aux_layer` (`activations.{aux_layer}`) is present in the single-token router capture sidecar;
+    multi-turn `Machine-1` (`ml1` + `target_layer` final eyelid) is audited separately via live cached replay
+    in `recapture_machine1_grazing`.
+    """
+    _ = (target_layer, core_target_entry_count)
     slices: list[OrganSliceSpec] = []
     orient = (manifest.get("banks") or {}).get("OrientTrunk") or {}
-    aux_key, tgt_key = str(aux_layer), str(target_layer)
+    aux_key = str(aux_layer)
 
     for idx, ent in enumerate(orient.get(aux_key) or []):
         lo, hi = int(ent["slot_lo"]), int(ent["slot_hi"])
         slices.append(OrganSliceSpec(f"aux_L{aux_key}_wire_{idx:02d}", (("OrientTrunk", aux_key, lo, hi),)))
-
-    for l_key, entries in sorted(orient.items(), key=lambda kv: int(kv[0])):
-        if l_key in (aux_key, tgt_key) or not entries:
-            continue
-        lo = min(int(e["slot_lo"]) for e in entries)
-        hi = max(int(e["slot_hi"]) for e in entries)
-        slices.append(OrganSliceSpec(f"machine1_orient_recv_L{l_key}", (("OrientTrunk", l_key, lo, hi),)))
-
-    tgt_entries = orient.get(tgt_key) or []
-    if len(tgt_entries) > core_target_entry_count:
-        extra = tgt_entries[core_target_entry_count:]
-        lo = min(int(e["slot_lo"]) for e in extra)
-        hi = max(int(e["slot_hi"]) for e in extra)
-        slices.append(OrganSliceSpec("machine1_final_gqa_eyelid", (("OrientTrunk", tgt_key, lo, hi),)))
     return slices
 
 
@@ -494,12 +486,9 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     )
 
     deployed_guard = _sync_manifest_guard_header(pruned_manifest, {**synthetic, **tensors}, model, probe_ids)
-    m1_survives = any(
-        int(e["slot_lo"]) >= int(pruned_manifest["base_intermediate_size"])
-        for e in (pruned_manifest.get("banks") or {}).get("OrientTrunk", {}).get(str(ml1), [])
+    m1_metrics.update(
+        recapture_machine1_grazing(model, tokenizer, pruned_manifest, int(ml1), obs, recv, eye, m1_metrics["mem_heads"])
     )
-    if m1_survives:
-        m1_metrics.update(recapture_machine1_grazing(model, tokenizer, pruned_manifest, int(ml1), obs, recv, eye, m1_metrics["mem_heads"]))
     machines = {"machine1": m1_metrics, "machine2": s2_metrics}
 
     out_gate = args.out_root / f"gate1_v6_{args.tag}"
