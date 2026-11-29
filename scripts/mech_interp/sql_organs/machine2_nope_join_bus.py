@@ -161,20 +161,22 @@ def compile_machine2_nope_relational_join_bus(
 
     Xp_ddl, Xn_ddl = torch.stack(ddl_col_pos, dim=0), torch.stack(ddl_other_neg, dim=0)
     Xp_jq, Xn_jq = torch.stack(join_qry_pos, dim=0), torch.stack(sql_close_and_other_neg, dim=0)
+    X_nonjoin = torch.cat(nonjoin_read_rows, dim=0) if nonjoin_read_rows else Xn_jq[:0]
     if f"activations.{up_l}" in tensors:
         X_cap_up = tensors[f"activations.{up_l}"].float()
         Xb_all = X_cap_up[:: max(1, X_cap_up.shape[0] // 768)][:768]
     else:
         Xb_all = Xn_ddl[::max(1, len(Xn_ddl) // 512)][:512]
 
-    guard_rows.setdefault(f"activations.{up_l}", torch.cat((Xp_ddl, Xp_jq, Xn_jq, Xb_all[:512])))
+    guard_rows.setdefault(f"activations.{up_l}", torch.cat((Xp_ddl, Xp_jq, Xn_jq, X_nonjoin, Xb_all[:512])))
     wg_k, wu_k = solve_fisher_reverse_bias_slot_pair(
         Xp_ddl, [Xn_ddl], Xb_all, [Xp_ddl, Xn_ddl],
         pos_weight=220.0, neg_weight=280.0, bg_weight=240.0, within_weight=35.0, pair_weight=0.0,
         lam=50.0, g_pos=4.6, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-8.0,
     )
+    jq_negs = [Xn_jq, X_nonjoin] if len(X_nonjoin) else [Xn_jq]
     wg_q, wu_q = solve_fisher_reverse_bias_slot_pair(
-        Xp_jq, [Xn_jq], Xb_all, [Xp_jq, Xn_jq],
+        Xp_jq, jq_negs, Xb_all, [Xp_jq, *jq_negs],
         pos_weight=220.0, neg_weight=300.0, bg_weight=270.0, within_weight=35.0, pair_weight=0.0,
         lam=52.0, g_pos=4.5, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-8.2,
     )
