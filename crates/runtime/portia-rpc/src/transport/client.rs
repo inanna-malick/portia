@@ -15,6 +15,7 @@ use crate::types::{OpenSessionArgs, RpcServerCliArgs};
 use anyhow::{anyhow, bail, Context, Result};
 use portia_core::{CartridgeRequestSpec, ModelSourceSpec};
 use serde_json::{json, Value};
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -43,6 +44,25 @@ pub struct DaemonSpawnConfig {
 }
 
 impl DaemonSpawnConfig {
+    fn wire_model_id(&self) -> Result<Option<String>> {
+        self.default_model
+            .as_ref()
+            .map(|model| {
+                let Some(checkpoint) = model.local_checkpoint_dir() else {
+                    return Ok(model.worker_model_id());
+                };
+                let path = checkpoint.as_path();
+                let raw = path
+                    .to_str()
+                    .context("--model must be UTF-8 for session.open")?;
+                if raw.trim() != raw {
+                    bail!("--model {path:?} cannot round-trip through session.open");
+                }
+                Ok(raw.to_owned())
+            })
+            .transpose()
+    }
+
     /// Project the same worker selection onto a session request to an already-running daemon.
     pub fn to_open_session_args(&self, db: String) -> Result<OpenSessionArgs> {
         let cartridge = self
@@ -62,10 +82,7 @@ impl DaemonSpawnConfig {
             .transpose()?;
         Ok(OpenSessionArgs {
             db,
-            model: self
-                .default_model
-                .as_ref()
-                .map(ModelSourceSpec::worker_model_id),
+            model: self.wire_model_id()?,
             cartridge,
             worker_cmd: self.worker_cmd.clone(),
             model_family: self.model_family.clone(),
@@ -73,21 +90,54 @@ impl DaemonSpawnConfig {
             ..OpenSessionArgs::default()
         })
     }
+
+    pub(super) fn daemon_argv(&self, socket_path: &Path) -> Result<Vec<OsString>> {
+        fn option(flag: &str, value: impl AsRef<OsStr>) -> OsString {
+            let mut arg = OsString::from(flag);
+            arg.push("=");
+            arg.push(value);
+            arg
+        }
+
+        let mut args = vec![OsString::from("rpc"), option("--unix-socket", socket_path)];
+        if let Some(model) = self.wire_model_id()? {
+            args.push(option("--resolved-default-model", model));
+        }
+        if let Some(cart) = &self.default_cartridge {
+            let cwd =
+                std::env::current_dir().context("failed resolving client working directory")?;
+            let anchored = CartridgeRequestSpec::from_optional_cli_path(Some(cart))
+                .anchor_client_path(&cwd)?;
+            if let Some(path) = anchored.as_sentinel_or_path() {
+                args.push(option("--default-cartridge", path));
+            }
+        }
+        if let Some(cmd) = &self.worker_cmd {
+            args.push(option("--worker-cmd", cmd));
+        }
+        if let Some(family) = &self.model_family {
+            args.push(option("--model-family", family));
+        }
+        if self.allow_cartridge_model_mismatch {
+            args.push("--allow-cartridge-model-mismatch".into());
+        }
+        Ok(args)
+    }
 }
 
-impl From<DaemonSpawnConfig> for RpcServerCliArgs {
-    fn from(config: DaemonSpawnConfig) -> Self {
-        Self {
+impl TryFrom<DaemonSpawnConfig> for RpcServerCliArgs {
+    type Error = anyhow::Error;
+
+    fn try_from(config: DaemonSpawnConfig) -> Result<Self> {
+        Ok(Self {
             default_model: config
-                .default_model
-                .as_ref()
-                .map(ModelSourceSpec::worker_model_id)
+                .wire_model_id()?
                 .unwrap_or_else(|| Self::DEFAULT_MODEL.to_owned()),
             default_cartridge: config.default_cartridge,
             worker_cmd: config.worker_cmd,
             model_family: config.model_family,
             allow_cartridge_model_mismatch: config.allow_cartridge_model_mismatch,
-        }
+        })
     }
 }
 
@@ -215,6 +265,7 @@ pub fn ensure_daemon_listening_or_spawn(
     cfg: &DaemonSpawnConfig,
 ) -> Result<bool> {
     validate_unix_socket_path_len(socket_path)?;
+    let args = cfg.daemon_argv(socket_path)?;
     if ping_daemon_bounded(socket_path) {
         return Ok(false);
     }
@@ -227,29 +278,7 @@ pub fn ensure_daemon_listening_or_spawn(
 
     let exe = std::env::current_exe().context("failed resolving current portia-cli executable")?;
     let mut cmd = Command::new(&exe);
-    cmd.arg("rpc").arg("--unix-socket").arg(socket_path);
-    if let Some(model) = &cfg.default_model {
-        cmd.arg("--resolved-default-model")
-            .arg(model.worker_model_id());
-    }
-    if let Some(ref cart) = cfg.default_cartridge {
-        let client_cwd =
-            std::env::current_dir().context("failed resolving client working directory")?;
-        let anchored = CartridgeRequestSpec::from_optional_cli_path(Some(cart))
-            .anchor_client_path(&client_cwd)?;
-        if let Some(path) = anchored.as_sentinel_or_path() {
-            cmd.arg("--default-cartridge").arg(path);
-        }
-    }
-    if let Some(ref wcmd) = cfg.worker_cmd {
-        cmd.arg("--worker-cmd").arg(wcmd);
-    }
-    if let Some(ref fam) = cfg.model_family {
-        cmd.arg("--model-family").arg(fam);
-    }
-    if cfg.allow_cartridge_model_mismatch {
-        cmd.arg("--allow-cartridge-model-mismatch");
-    }
+    cmd.args(args);
 
     let (mut stderr_reader, stderr_stdio) = match open_unlinked_stderr_capture(socket_path) {
         Some((rf, st)) => (Some(rf), st),

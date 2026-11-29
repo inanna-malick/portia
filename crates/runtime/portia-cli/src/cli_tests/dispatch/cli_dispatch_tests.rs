@@ -34,6 +34,38 @@ fn resolve_default_worker_command_supports_08b_4b_and_27b_models_and_cartridge_o
 }
 
 #[test]
+fn rpc_accepts_hyphen_leading_daemon_option_values() {
+    let cli = Cli::try_parse_from([
+        "portia-cli",
+        "rpc",
+        "--unix-socket=-socket",
+        "--resolved-default-model=-org/model",
+        "--default-cartridge=-cartridge",
+        "--worker-cmd=--worker --stdio",
+        "--model-family=-org/family",
+    ])
+    .unwrap();
+    let Commands::Rpc {
+        unix_socket,
+        resolved_default_model,
+        default_cartridge,
+        worker,
+        ..
+    } = cli.command
+    else {
+        panic!("expected rpc command");
+    };
+    assert_eq!(unix_socket.as_deref(), Some(Path::new("-socket")));
+    assert_eq!(
+        resolved_default_model.unwrap().worker_model_id(),
+        "-org/model"
+    );
+    assert_eq!(default_cartridge.as_deref(), Some(Path::new("-cartridge")));
+    assert_eq!(worker.worker_cmd.as_deref(), Some("--worker --stdio"));
+    assert_eq!(worker.model_family.as_deref(), Some("-org/family"));
+}
+
+#[test]
 fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
     let c_run = Cli::try_parse_from([
         "portia-cli",

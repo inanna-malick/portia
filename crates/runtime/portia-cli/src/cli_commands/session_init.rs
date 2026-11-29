@@ -32,7 +32,7 @@ impl WorkerOverrideFlags {
         Ok(DaemonSpawnConfig {
             default_model: model,
             default_cartridge: cartridge.as_sentinel_or_path().map(PathBuf::from),
-            worker_cmd: self.worker_cmd,
+            worker_cmd: self.worker_cmd.filter(|cmd| !cmd.trim().is_empty()),
             model_family: self.model_family,
             allow_cartridge_model_mismatch: self.allow_cartridge_model_mismatch,
         })
@@ -168,4 +168,31 @@ pub(in crate::cli_commands) fn init_sql_worker_session(
         max_turns: base.max_turns,
         ask_reply: base.ask_reply,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_worker_commands_are_absent_from_session_and_daemon_defaults() {
+        for (input, expected) in [
+            ("", None),
+            (" \t\n", None),
+            ("  worker -x ", Some("  worker -x ")),
+        ] {
+            let config = WorkerOverrideFlags {
+                worker_cmd: Some(input.into()),
+                model_family: None,
+                allow_cartridge_model_mismatch: false,
+            }
+            .into_daemon_spawn_config(None, None, Path::new("/"))
+            .unwrap();
+            assert_eq!(config.worker_cmd.as_deref(), expected);
+            let open = config.to_open_session_args(":memory:".into()).unwrap();
+            assert_eq!(open.worker_cmd.as_deref(), expected);
+            let server = portia_rpc::RpcServerCliArgs::try_from(config).unwrap();
+            assert_eq!(server.worker_cmd.as_deref(), expected);
+        }
+    }
 }
