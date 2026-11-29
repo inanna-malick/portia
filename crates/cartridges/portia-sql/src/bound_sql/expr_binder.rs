@@ -289,6 +289,12 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
             if let Err(error) = validate_function_call(func, self.binder.dialect) {
                 return ControlFlow::Break(error);
             }
+            if self.clause_label == "HAVING" && func.over.is_some() {
+                return ControlFlow::Break(SqlBindError::Schema(format!(
+                    "Window function `{}` is not permitted in HAVING",
+                    func.name
+                )));
+            }
             if is_scalar_only_clause(self.clause_label)
                 && is_disallowed_aggregate_or_window_in_scalar_clause(func)
             {
@@ -535,10 +541,10 @@ fn validate_function_call(func: &Function, dialect: SqlDialectKind) -> Result<()
     };
     if let Some(offset) = list.args.get(1) {
         if matches!(builtin_name(func, dialect).as_deref(), Some("LAG" | "LEAD"))
-            && !matches!(offset, FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(Value::Number(number, false)))) if number.bytes().all(|byte| byte.is_ascii_digit()))
+            && !matches!(offset, FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(Value::Number(number, false)))) if number.bytes().all(|byte| byte.is_ascii_digit()) && number.parse::<i32>().is_ok())
         {
             return Err(SqlBindError::Schema(format!(
-                "{} offset must be a non-negative integer literal",
+                "{} offset must be a non-negative integer literal in 0..=2147483647",
                 func.name
             )));
         }
@@ -746,6 +752,13 @@ pub(crate) fn infer_result_type(
                 "COUNT" | "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
                 | "INSTR" | "SIGN" | "UNICODE" | "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE"
                 | "RANDOM" => ExprResultType::Known(CanonicalSqlType::Integer),
+                "LAG" | "LEAD" if dialect == SqlDialectKind::Postgres => widen_non_null_types(
+                    arg_exprs
+                        .first()
+                        .into_iter()
+                        .chain(arg_exprs.get(2))
+                        .map(|expr| infer(expr)),
+                ),
                 "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => arg_exprs
                     .first()
                     .map(|expr| infer(expr))

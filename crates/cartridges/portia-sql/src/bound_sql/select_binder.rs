@@ -280,22 +280,25 @@ impl<'a> QueryBinder<'a> {
         for item in &select.projection {
             match item {
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
-                    let (qualifier, column) = match expr {
-                        Expr::Identifier(id) => (None, Some(id)),
-                        Expr::CompoundIdentifier(ids) if ids.len() >= 2 => (
-                            Some(TableName::from_ast_ident(&ids[ids.len() - 2], self.dialect)),
-                            ids.last(),
-                        ),
-                        _ => (None, None),
+                    let (qualifier, column) = if let Expr::Identifier(ident) = expr {
+                        (None, Some(ident))
+                    } else if let Expr::CompoundIdentifier(idents) = expr {
+                        let qualifier = idents
+                            .iter()
+                            .rev()
+                            .nth(1)
+                            .map(|ident| TableName::from_ast_ident(ident, self.dialect));
+                        (qualifier, idents.last())
+                    } else {
+                        (None, None)
                     };
-                    let name = match item {
-                        SelectItem::ExprWithAlias { alias, .. } => {
-                            normalize_column_ident(alias, self.dialect)
-                        }
-                        _ => column.map_or_else(
+                    let name = if let SelectItem::ExprWithAlias { alias, .. } = item {
+                        normalize_column_ident(alias, self.dialect)
+                    } else {
+                        column.map_or_else(
                             || expr.to_string(),
-                            |c| normalize_column_ident(c, self.dialect),
-                        ),
+                            |ident| normalize_column_ident(ident, self.dialect),
+                        )
                     };
                     let origins = if let (Some(column), true) = (column, check_cols) {
                         resolve_column(
@@ -310,6 +313,24 @@ impl<'a> QueryBinder<'a> {
                         BTreeSet::new()
                     };
                     let result_type = self.bind_expr(expr, "SELECT", col_chk, sel_env, acc)?;
+                    let mut output_expr = expr;
+                    while let Expr::Nested(inner) = output_expr {
+                        output_expr = inner;
+                    }
+                    use sqlparser::ast::Value;
+                    let result_type = if self.dialect == crate::SqlDialectKind::Postgres
+                        && matches!(
+                            output_expr,
+                            Expr::Value(
+                                Value::SingleQuotedString(_)
+                                    | Value::EscapedStringLiteral(_)
+                                    | Value::DollarQuotedString(_)
+                            )
+                        ) {
+                        super::ExprResultType::Known(crate::schema::CanonicalSqlType::Text)
+                    } else {
+                        result_type
+                    };
                     output_origins.push((
                         name,
                         super::scope_cols::ColumnOutput {

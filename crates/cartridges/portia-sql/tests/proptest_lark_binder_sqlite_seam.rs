@@ -98,363 +98,104 @@ fn analytical_verifier_with_harness(
     GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark)).unwrap()
 }
 
-#[test]
-fn analytical_read_rust_specialization_budget() {
-    use portia_sql::ReadGrammarTier::{AnalyticalWithCteAndAliases, StrictContextFree};
-    use std::time::{Duration, Instant};
-
-    let (_, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
-    for (tier, budget_ms) in [(StrictContextFree, 5), (AnalyticalWithCteAndAliases, 10)] {
-        let mut samples = [Duration::ZERO; 5];
-        for sample in &mut samples {
-            let started = Instant::now();
-            let grammar = portia_sql::specialize_portable_lark_for_schemas_with_tier(
-                &schemas, "start: select_stmt", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier,
-            );
-            *sample = started.elapsed();
-            assert!(matches!(grammar, GrammarCartridgeSpec::LarkGrammar(_)));
-        }
-        samples.sort_unstable();
-        assert!(samples[2] < Duration::from_millis(budget_ms), "{tier:?}: {samples:?}");
-    }
-}
+#[path = "proptest_lark_binder_sqlite_seam/analytical.rs"]
+mod analytical;
 
 #[test]
-fn analytical_read_projections_bind_and_execute() {
-    use portia_sql::ReadGrammarTier::{AnalyticalWithCteAndAliases, StrictContextFree};
-    let (conn, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
-    let ctes = "WITH scored AS (SELECT e.acct_id, CASE WHEN e.delta > 0 THEN 1 ELSE 0 END AS positive, ROW_NUMBER() OVER (PARTITION BY e.acct_id ORDER BY e.ev_id) AS rn FROM events e), top_rows AS (SELECT s.acct_id, s.positive FROM scored AS s WHERE s.rn = 1) SELECT t.positive FROM top_rows t JOIN accounts a ON t.acct_id = a.acct_id ORDER BY a.acct_id;";
-    for tier in [StrictContextFree, AnalyticalWithCteAndAliases] {
-        let verifier = analytical_read_verifier(&schemas, SqlDialectKind::Sqlite, tier);
-        let accepts = |sql| verifier.verify_string_greedy(sql).unwrap().is_accepted();
-        for sql in [
-            "SELECT SUM(CASE WHEN delta > 0 THEN 1 ELSE 0 END) FROM events;",
-            "SELECT CASE delta WHEN 0 THEN 0 ELSE 1 END FROM events ORDER BY CASE WHEN delta < 0 THEN 2 ELSE 3 END;",
-            "SELECT acct_id, RANK() OVER (ORDER BY ev_id), DENSE_RANK() OVER (ORDER BY ev_id DESC) FROM events;",
-            "SELECT COUNT(*) OVER (), SUM(delta) OVER (PARTITION BY acct_id), ROW_NUMBER() OVER (PARTITION BY acct_id ORDER BY ev_id) FROM events;",
-            "SELECT LAG(delta) OVER (ORDER BY ev_id), LEAD(delta, 1, 0) OVER (ORDER BY ev_id) FROM events;",
-            "SELECT acct_id, COUNT(*), ROW_NUMBER() OVER (ORDER BY acct_id) FROM events GROUP BY acct_id;",
-            "SELECT acct_id, ROW_NUMBER() OVER (ORDER BY acct_id), SUM(delta) FROM events GROUP BY acct_id;",
-            "SELECT DATE('2024-02-29'), DATETIME('2024-02-29'), STRFTIME('%Y', '2024-02-29'), JSON_EXTRACT('{\"k\":7}', '$.k') FROM events;",
-        ] {
-            assert!(accepts(sql), "{tier:?}: {sql}");
-            assert!(matches!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)), Ok(BoundSqlStatement::Read(_))), "{sql}");
-            conn.query_readonly(sql, SqlQueryBudget::default(), None).unwrap();
-        }
-        for sql in [
-            "SELECT ROW_NUMBER() OVER () FROM events;",
-            "SELECT RANK() OVER (PARTITION BY acct_id) FROM events;",
-            "SELECT delta FROM events WHERE RANK() OVER (ORDER BY ev_id) = 1;",
-            "SELECT delta FROM events GROUP BY RANK() OVER (ORDER BY ev_id);",
-            "SELECT delta FROM events GROUP BY delta HAVING COUNT(*) OVER () > 0;",
-            "SELECT COUNT(ROW_NUMBER() OVER (ORDER BY ev_id)) OVER () FROM events;",
-            "WITH q AS (SELECT SUM(delta) FROM events) SELECT * FROM q;",
-            "WITH q AS (UPDATE events SET delta = 0) SELECT * FROM q;",
-            "WITH q AS (SELECT delta FROM events) DELETE FROM events;",
-            "INSERT INTO events (delta) VALUES (0);",
-        ] { assert!(!accepts(sql), "{tier:?}: {sql}"); }
-        let verdict = verifier.verify_string_greedy(ctes).unwrap();
-        assert_eq!(verdict.is_accepted(), tier == AnalyticalWithCteAndAliases, "{verdict:?}: {ctes}");
-    }
-    assert!(bind_sql_for_dialect(ctes, SqlDialectKind::Sqlite, Some(&schemas)).is_ok());
-    let rows = conn.query_readonly(ctes, SqlQueryBudget::default(), None).unwrap().rows;
-    assert_eq!(serde_json::json!(rows), serde_json::json!([[1], [0]]));
-    for sql in [
-        "WITH q AS (SELECT COUNT(*) AS n FROM events) SELECT q.missing FROM q;",
-        "SELECT a.delta FROM events e;",
-        "SELECT ROW_NUMBER() OVER (PARTITION BY missing ORDER BY ev_id) FROM events;",
-    ] { assert!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_err(), "{sql}"); }
-}
-
-#[test]
-fn analytical_read_dialect_functions() {
-    let (_, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
-    for dialect in [SqlDialectKind::Sqlite, SqlDialectKind::MySql, SqlDialectKind::Postgres] {
-        let verifier = analytical_read_verifier(&schemas, dialect, portia_sql::ReadGrammarTier::StrictContextFree);
-        for (sql, valid) in [
-            ("SELECT SUM(CASE WHEN is_active THEN 1 ELSE 0 END) FROM accounts;", true),
-            ("SELECT STRFTIME('%Y', '2024-02-29') FROM events;", dialect == SqlDialectKind::Sqlite),
-            ("SELECT DATETIME('2024-02-29') FROM events;", dialect == SqlDialectKind::Sqlite),
-            ("SELECT JSON_EXTRACT(note, '$.k') FROM events;", dialect != SqlDialectKind::Postgres),
-            ("SELECT DATE_TRUNC('day', CURRENT_TIMESTAMP) FROM events;", dialect == SqlDialectKind::Postgres),
-            ("SELECT EXTRACT(YEAR FROM CURRENT_TIMESTAMP) FROM events;", dialect == SqlDialectKind::Postgres),
-        ] {
-            assert_eq!(verifier.verify_string_greedy(sql).unwrap().is_accepted(), valid, "{dialect:?}: {sql}");
-            if valid { assert!(bind_sql_for_dialect(sql, dialect, Some(&schemas)).is_ok(), "{sql}"); }
-        }
-    }
-}
-
-#[test]
-fn analytical_read_postgres_checks_resolved_alias_and_window_types() {
-    use portia_sql::ReadGrammarTier::{AnalyticalWithCteAndAliases, StrictContextFree};
-    let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
-    let pg = SqlDialectKind::Postgres;
-    let analytical = analytical_read_verifier(&schemas, pg, AnalyticalWithCteAndAliases);
-    let strict = analytical_read_verifier(&schemas, pg, StrictContextFree);
-    for sql in [
-        "SELECT DATE(accounts.is_active) FROM accounts;",
-        "SELECT DATE_TRUNC('day', is_active) FROM accounts;",
-        "SELECT EXTRACT(YEAR FROM is_active) FROM accounts;",
-    ] {
+fn analytical_ctes_cannot_read_beyond_the_probed_snapshot() {
+    use portia_sql::schema::{CanonicalSqlType::Integer, ColumnConstraint::NotNull};
+    let accounts = TableSchema::new(
+        "accounts",
+        vec![ColumnSchema::new("acct_id", Integer, NotNull)],
+    );
+    let sql = "WITH q AS (SELECT ev_id FROM events) SELECT q.ev_id FROM q;";
+    for dialect in SqlDialectKind::ALL {
+        let error =
+            bind_sql_for_dialect(sql, dialect, Some(std::slice::from_ref(&accounts))).unwrap_err();
         assert!(
-            !strict.verify_string_greedy(sql).unwrap().is_accepted(),
-            "{sql}"
+            matches!(error, portia_sql::SqlBindError::Schema(ref detail) if detail.contains("Unknown table `events`")),
+            "{dialect}: {error}"
         );
     }
-    for sql in [
-        "SELECT COUNT(a.is_active) OVER () FROM accounts a WHERE a.is_active;",
-        "WITH q AS (SELECT a.is_active AS flag, a.acct_id FROM accounts AS a) SELECT SUM(q.acct_id) OVER () FROM q WHERE q.flag;",
-        "WITH q AS (SELECT CASE WHEN a.is_active THEN 1 ELSE 0 END AS n FROM accounts a), r AS (SELECT q.n FROM q) SELECT AVG(r.n) OVER () FROM r;",
-        "WITH q AS (SELECT CURRENT_TIMESTAMP AS observed FROM accounts) SELECT DATE_TRUNC('day', q.observed) FROM q;",
-    ] {
-        assert!(analytical.verify_string_greedy(sql).unwrap().is_accepted(), "{sql}");
-        assert!(matches!(bind_sql_for_dialect(sql, pg, Some(&schemas)), Ok(BoundSqlStatement::Read(_))), "{sql}");
-    }
-    for (sql, context) in [
-        ("SELECT SUM(a.is_active) OVER () FROM accounts a;", "SUM"),
-        ("SELECT DATE_TRUNC('day', a.is_active) FROM accounts a;", "DATE_TRUNC"),
-        ("SELECT a.acct_id FROM accounts a WHERE a.acct_id;", "WHERE"),
-        ("WITH q AS (SELECT a.is_active AS flag FROM accounts a) SELECT AVG(q.flag) FROM q;", "AVG"),
-        ("WITH q AS (SELECT CASE WHEN a.acct_id > 0 THEN TRUE ELSE FALSE END AS flag FROM accounts a) SELECT SUM(q.flag) OVER () FROM q;", "SUM"),
-        ("WITH q AS (SELECT LAG(a.is_active) OVER (ORDER BY a.acct_id) AS flag FROM accounts a) SELECT DATE(q.flag) FROM q;", "DATE"),
-        ("WITH q AS (SELECT COUNT(*) AS n FROM accounts) SELECT q.n FROM q WHERE q.n;", "WHERE"),
-        ("SELECT a.acct_id FROM accounts a WHERE a.is_active = a.acct_id;", "="),
-        ("WITH q AS (SELECT CASE WHEN a.acct_id > 0 THEN a.is_active ELSE 0 END AS flag FROM accounts a) SELECT q.flag FROM q;", "CASE result"),
-    ] {
-        assert!(analytical.verify_string_greedy(sql).unwrap().is_accepted(), "{sql}");
-        let err = bind_sql_for_dialect(sql, pg, Some(&schemas)).unwrap_err();
-        assert!(matches!(err, portia_sql::SqlBindError::Schema(ref msg) if msg.contains(context) && msg.contains("BOOLEAN")), "{sql}: {err}");
-    }
-    for sql in [
-        "SELECT SUM(a.is_active) OVER () FROM accounts a;",
-        "WITH q AS (SELECT a.is_active AS flag FROM accounts a) SELECT AVG(q.flag) FROM q;",
-    ] {
-        bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
-        sqlite
-            .query_readonly(sql, SqlQueryBudget::default(), None)
-            .unwrap();
-    }
 }
 
 #[test]
-fn analytical_read_sqlite_reachable_ctes_and_lexical_names() {
-    let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
-    let bind = |sql| bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas));
-    for sql in [
-        "WITH a AS (SELECT acct_id FROM b JOIN events AS e ON b.event_id = e.ev_id), b AS (SELECT ev_id AS event_id FROM events) SELECT acct_id FROM a ORDER BY acct_id;",
-        "WITH a AS (WITH unused AS (SELECT b.acct_id FROM b) SELECT acct_id FROM accounts), b AS (SELECT acct_id FROM a) SELECT acct_id FROM b ORDER BY acct_id;",
-        "WITH a AS (WITH used AS (SELECT b.acct_id FROM b) SELECT used.acct_id FROM used), b AS (SELECT acct_id FROM accounts) SELECT a.acct_id FROM a ORDER BY a.acct_id;",
-        "WITH q AS (SELECT ev_id FROM events), r AS (WITH q AS (SELECT acct_id FROM accounts) SELECT acct_id FROM q) SELECT acct_id FROM r ORDER BY acct_id;",
-    ] {
-        bind(sql).unwrap();
-        let rows = sqlite.query_readonly(sql, SqlQueryBudget::default(), None).unwrap().rows;
-        assert_eq!(serde_json::json!(rows), serde_json::json!([[1], [2]]), "{sql}");
-    }
-    for (sql, detail) in [
-        ("WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM a;", "a -> b -> a; remove a dependency"),
-        ("WITH q AS (SELECT COUNT(*) AS cnt FROM events) SELECT q.count FROM q;", "available: q.cnt"),
-        ("WITH q AS (SELECT acct_id FROM accounts), \"Q\" AS (SELECT ev_id FROM events) SELECT * FROM q;", "Duplicate CTE"),
-        ("WITH a AS (WITH used AS (SELECT b.missing FROM b) SELECT * FROM used), b AS (SELECT acct_id FROM accounts) SELECT * FROM a;", "missing"),
-    ] {
-        assert!(matches!(bind(sql), Err(portia_sql::SqlBindError::Schema(msg)) if msg.contains(detail)), "{sql}");
-        assert!(sqlite.query_readonly(sql, SqlQueryBudget::default(), None).is_err(), "{sql}");
-    }
-}
-
-#[test]
-fn analytical_read_sqlite_view_result_types() {
-    let (sqlite, _) = setup_fixture(SchemaProfile::GuardedMixed);
-    sqlite.execute_raw_setup("CREATE VIEW flags AS SELECT LAG(a.is_active) OVER (ORDER BY a.acct_id) AS previous_flag, CASE WHEN a.acct_id > 0 THEN a.is_active END AS flag, DATE('2025-01-01') AS day_text FROM accounts a;").unwrap();
-    let schemas = sqlite.discover_schemas().unwrap();
-    let view = schemas
-        .iter()
-        .find(|table| table.table_name == "flags")
-        .unwrap();
-    let types: Vec<_> = view.columns.iter().map(|col| col.col_type).collect();
-    assert_eq!(
-        types,
-        [
-            CanonicalSqlType::Boolean,
-            CanonicalSqlType::Boolean,
-            CanonicalSqlType::Text
-        ]
-    );
-}
-
-#[test]
-fn analytical_read_strict_pg_operand_positions() {
-    let (_, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
-    let pg = SqlDialectKind::Postgres;
-    for tables in [schemas.as_slice(), &schemas[..1]] {
-        let strict =
-            analytical_read_verifier(tables, pg, portia_sql::ReadGrammarTier::StrictContextFree);
-        for arg in [
-            "TRUE",
-            "(is_active)",
-            "(acct_id = 1)",
-            "CAST(acct_id AS BOOLEAN)",
-            "CASE WHEN is_active THEN TRUE ELSE FALSE END",
-        ] {
-            for call in [
-                format!("ABS({arg})"),
-                format!("ROUND(acct_id, {arg})"),
-                format!("SUM({arg})"),
-                format!("SUM({arg}) OVER ()"),
-                format!("DATE({arg})"),
-                format!("EXTRACT(YEAR FROM {arg})"),
-                format!("DATE_TRUNC('day', {arg})"),
-                format!("JSON_EXTRACT_PATH_TEXT({arg}, 'key')"),
-            ] {
-                let sql = format!("SELECT {call} FROM accounts;");
-                assert!(
-                    !strict.verify_string_greedy(&sql).unwrap().is_accepted(),
-                    "{sql}"
-                );
-            }
-        }
-        for sql in [
-            "SELECT EXTRACT(YEAR FROM acct_id) FROM accounts;",
-            "SELECT DATE_TRUNC('day', (123)) FROM accounts;",
-            "SELECT ABS(COUNT(*) > 0) FROM accounts;",
-            "SELECT ABS(CASE WHEN COUNT(*) > 0 THEN TRUE ELSE FALSE END) FROM accounts;",
-        ] {
-            assert!(
-                !strict.verify_string_greedy(sql).unwrap().is_accepted(),
-                "{sql}"
-            );
-        }
-        for sql in [
-            "SELECT SUM(CASE WHEN is_active THEN 1 ELSE 0 END) FROM accounts;",
-            "SELECT SUM(CASE acct_id WHEN 1 THEN 2 ELSE 0 END) OVER () FROM accounts;",
-            "SELECT ROUND(ABS((acct_id)), 2) FROM accounts;",
-            "SELECT ABS(CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END) FROM accounts;",
-            "SELECT ROUND(CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END, 0) FROM accounts;",
-            "SELECT DATE_TRUNC('day', CURRENT_TIMESTAMP) FROM accounts;",
-        ] {
-            assert!(
-                strict.verify_string_greedy(sql).unwrap().is_accepted(),
-                "{sql}"
-            );
-            bind_sql_for_dialect(sql, pg, Some(tables)).unwrap();
-        }
-    }
-    let long_case = format!(
-        "CASE {} ELSE FALSE END",
-        "WHEN a.is_active THEN TRUE ".repeat(32)
-    );
-    let err = bind_sql_for_dialect(
-        &format!("SELECT SUM({long_case}) FROM accounts a;"),
-        pg,
-        Some(&schemas),
-    )
-    .unwrap_err()
-    .to_string();
-    let excerpt = err.split('`').nth(1).unwrap();
+fn using_wildcard_assigns_dialect_ordered_cte_output_types() {
+    use portia_sql::schema::{
+        CanonicalSqlType::{Boolean, Integer, Text},
+        ColumnConstraint::NotNull,
+    };
+    let col = |name, ty| ColumnSchema::new(name, ty, NotNull);
+    let schemas = [
+        TableSchema::new("l", vec![col("active", Boolean), col("id", Integer)]),
+        TableSchema::new("r", vec![col("id", Integer), col("payload", Text)]),
+    ];
+    let prefix = "WITH q(k, flag, payload) AS (SELECT * FROM l JOIN r USING (id))";
+    let sql = |column| format!("{prefix} SELECT SUM(q.{column}) FROM q;");
+    bind_sql_for_dialect(&sql("k"), SqlDialectKind::Postgres, Some(&schemas)).unwrap();
+    let err =
+        bind_sql_for_dialect(&sql("flag"), SqlDialectKind::Postgres, Some(&schemas)).unwrap_err();
     assert!(
-        excerpt.ends_with('…') && excerpt.chars().count() <= 120,
+        matches!(err, portia_sql::SqlBindError::Schema(ref detail) if detail.contains("Boolean") || detail.contains("BOOLEAN")),
         "{err}"
     );
-}
-
-#[test]
-fn analytical_names_and_window_offsets_match_the_binder() {
-    use portia_sql::ReadGrammarTier::AnalyticalWithCteAndAliases;
-    let (_, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
     for dialect in SqlDialectKind::ALL {
-        let verifier = analytical_read_verifier(&schemas, dialect, AnalyticalWithCteAndAliases);
-        let accepts = |sql: &str| verifier.verify_string_greedy(sql).unwrap().is_accepted();
-        for separator in [" ", "\n"] {
-            for name in ["SORT", "sort", "PREWHERE"] {
-                let sql = format!("SELECT acct_id FROM events{separator}{name};");
-                assert!(!accepts(&sql), "{dialect}: {sql}");
-            }
-            let sql = format!("SELECT sort.ev_id FROM events{separator}AS sort;");
-            assert!(accepts(&sql), "{dialect}: {sql}");
-            bind_sql_for_dialect(&sql, dialect, Some(&schemas)).unwrap();
+        let mut multi = schemas.clone();
+        for table in &mut multi {
+            table.columns.push(col("batch", Integer));
         }
-        for (offset, expected) in [
-            ("0", true),
-            ("12", true),
-            ("1.5", false),
-            ("1e2", false),
-            ("-1", false),
-            ("delta", false),
-        ] {
-            for function in ["LAG", "LEAD"] {
-                let sql = format!(
-                    "SELECT {function}(delta, {offset}) OVER (ORDER BY ev_id) FROM events;"
-                );
-                assert_eq!(accepts(&sql), expected, "{dialect}: {sql}");
-                assert_eq!(
-                    bind_sql_for_dialect(&sql, dialect, Some(&schemas)).is_ok(),
-                    expected,
-                    "{dialect}: {sql}"
-                );
-            }
+        let projected_refs = |projection: &str, names: &str, position: &str| {
+            let sql = format!("WITH q({names}) AS (SELECT {projection} FROM l JOIN r USING (batch, id)) SELECT q.{position} FROM q;");
+            let BoundSqlStatement::Read(read) =
+                bind_sql_for_dialect(&sql, dialect, Some(&multi)).unwrap()
+            else {
+                panic!("expected read")
+            };
+            read.column_refs
+                .into_iter()
+                .filter_map(|(_, column)| column)
+                .collect::<BTreeSet<_>>()
+        };
+        let flag = if dialect == SqlDialectKind::Sqlite {
+            "one"
+        } else {
+            "three"
+        };
+        let aliases = "one,two,three,four";
+        for position in ["one", "two", "three", "four"] {
+            let refs = projected_refs("*", aliases, position);
+            assert_eq!(
+                refs.contains("active"),
+                position == flag,
+                "{dialect}: {position}"
+            );
+            assert_eq!(
+                refs.contains("payload"),
+                position == "four",
+                "{dialect}: {position}"
+            );
         }
-        let name = "q".repeat(63);
-        let sql = format!("WITH {name} AS (SELECT ev_id FROM events) SELECT * FROM {name};");
-        assert!(accepts(&sql), "{dialect}: {sql}");
-        bind_sql_for_dialect(&sql, dialect, Some(&schemas)).unwrap();
-        let collision = format!("WITH {name} AS (SELECT ev_id FROM events), {name}x AS (SELECT ev_id FROM {name}) SELECT * FROM {name}x;");
-        let expect_distinct = dialect != SqlDialectKind::Postgres;
-        assert_eq!(accepts(&collision), expect_distinct, "{dialect}");
-        assert_eq!(
-            bind_sql_for_dialect(&collision, dialect, Some(&schemas)).is_ok(),
-            expect_distinct,
-            "{dialect}"
-        );
-        let wide = "é".repeat(32);
-        for sql in [
-            format!("SELECT 1 AS \"{wide}\" FROM events;"),
-            format!("SELECT ev_id FROM events AS \"{wide}\";"),
-        ] {
-            for snapshot in [None, Some(schemas.as_slice())] {
-                assert_eq!(
-                    bind_sql_for_dialect(&sql, dialect, snapshot).is_ok(),
-                    expect_distinct,
-                    "{dialect}: {sql}"
-                );
-            }
-        }
-        assert!(!accepts(
-            "WITH q AS (SELECT id FROM unprobed) SELECT * FROM q;"
-        ));
+        assert!(projected_refs("r.*", "one,two,three", "two").contains("payload"));
     }
 }
 
 #[test]
-fn analytical_read_join_frames_and_cte_shadowing() {
-    let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
-    for dialect in [
-        SqlDialectKind::Sqlite,
-        SqlDialectKind::Postgres,
-        SqlDialectKind::MySql,
+fn sqlite_forward_ctes_validate_resolved_output_names() {
+    let (_, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    for dependency in [
+        "SELECT ev_id FROM events",
+        "SELECT * FROM c), c AS (SELECT ev_id FROM events",
     ] {
-        for sql in [
-            "WITH q AS (SELECT ev_id AS n, acct_id AS n FROM events) SELECT q.n FROM q;",
-            "SELECT acct_id FROM events e JOIN accounts a ON e.acct_id = a.acct_id;",
-            "SELECT acct_id FROM events e JOIN accounts a USING (acct_id) JOIN events f ON f.ev_id = e.ev_id;",
-            "SELECT e.ev_id FROM events e JOIN accounts a USING (acct_id) JOIN events f ON acct_id = f.acct_id;",
-            "SELECT acct_id FROM events e, accounts a JOIN events f USING (acct_id);",
-        ] {
-            assert!(matches!(bind_sql_for_dialect(sql, dialect, Some(&schemas)), Err(portia_sql::SqlBindError::Schema(msg)) if msg.contains("Ambiguous")), "{sql}");
+        for (column, valid) in [("ev_id", true), ("missing", false)] {
+            let sql = format!(
+                "WITH a AS (SELECT b.{column} FROM b), b AS ({dependency}) SELECT * FROM a;"
+            );
+            assert_eq!(
+                bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+                valid,
+                "{sql}"
+            );
         }
-        for sql in [
-            "SELECT e.acct_id FROM events e JOIN accounts a ON e.acct_id = a.acct_id;",
-            "SELECT acct_id FROM events e JOIN accounts a USING (acct_id) JOIN events f USING (acct_id);",
-            "WITH q AS (SELECT * FROM events JOIN accounts USING (acct_id)) SELECT q.acct_id FROM q;",
-            "SELECT acct_id FROM accounts a WHERE EXISTS (SELECT acct_id FROM events e WHERE a.acct_id = e.acct_id);",
-            "SELECT a.acct_id FROM accounts a WHERE EXISTS (SELECT e.ev_id FROM events e WHERE label = a.label);",
-        ] {
-            bind_sql_for_dialect(sql, dialect, Some(&schemas)).unwrap();
-            if dialect == SqlDialectKind::Sqlite { sqlite.query_readonly(sql, SqlQueryBudget::default(), None).unwrap(); }
-        }
-    }
-    for (sql, ok) in [("WITH accounts AS (SELECT a.acct_id FROM accounts a) SELECT acct_id FROM accounts;", false), ("WITH accounts AS (SELECT a.acct_id FROM main.accounts a) SELECT acct_id FROM accounts;", true)] {
-        assert_eq!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), ok, "{sql}");
-        assert_eq!(sqlite.query_readonly(sql, SqlQueryBudget::default(), None).is_ok(), ok, "{sql}");
     }
 }
 

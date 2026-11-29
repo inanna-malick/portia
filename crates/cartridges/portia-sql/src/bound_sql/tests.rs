@@ -33,95 +33,6 @@ fn sample_schemas() -> Vec<TableSchema> {
 }
 
 #[test]
-fn analytical_ctes_cannot_read_beyond_the_probed_snapshot() {
-    use crate::schema::{CanonicalSqlType::Integer, ColumnConstraint::NotNull};
-    let accounts = TableSchema::new(
-        "accounts",
-        vec![ColumnSchema::new("acct_id", Integer, NotNull)],
-    );
-    let sql = "WITH q AS (SELECT ev_id FROM events) SELECT q.ev_id FROM q;";
-    for dialect in SqlDialectKind::ALL {
-        let error =
-            bind_sql_for_dialect(sql, dialect, Some(std::slice::from_ref(&accounts))).unwrap_err();
-        assert!(
-            matches!(error, SqlBindError::Schema(ref detail) if detail.contains("Unknown table `events`")),
-            "{dialect}: {error}"
-        );
-    }
-}
-
-#[test]
-fn using_wildcard_assigns_dialect_ordered_cte_output_types() {
-    use crate::schema::{
-        CanonicalSqlType::{Boolean, Integer, Text},
-        ColumnConstraint::NotNull,
-    };
-    let col = |name, ty| ColumnSchema::new(name, ty, NotNull);
-    let schemas = [
-        TableSchema::new("l", vec![col("active", Boolean), col("id", Integer)]),
-        TableSchema::new("r", vec![col("id", Integer), col("payload", Text)]),
-    ];
-    let prefix = "WITH q(k, flag, payload) AS (SELECT * FROM l JOIN r USING (id))";
-    let sql = |column| format!("{prefix} SELECT SUM(q.{column}) FROM q;");
-    bind_sql_for_dialect(&sql("k"), SqlDialectKind::Postgres, Some(&schemas)).unwrap();
-    let err =
-        bind_sql_for_dialect(&sql("flag"), SqlDialectKind::Postgres, Some(&schemas)).unwrap_err();
-    assert!(
-        matches!(err, SqlBindError::Schema(ref detail) if detail.contains("Boolean") || detail.contains("BOOLEAN")),
-        "{err}"
-    );
-    for dialect in SqlDialectKind::ALL {
-        let outputs = |sql: &str, catalog: &[TableSchema]| {
-            let mut binder = super::query_binder::QueryBinder::new(dialect, Some(catalog));
-            let stmt = sqlparser::parser::Parser::parse_sql(dialect.sqlparser_dialect(), sql)
-                .unwrap()
-                .remove(0);
-            let sqlparser::ast::Statement::Query(query) = stmt else {
-                panic!("expected SELECT")
-            };
-            binder
-                .bind_query_scoped(
-                    &query,
-                    super::scope_cols::ScopeEnv {
-                        ctes: &Default::default(),
-                        outer_scope: &[],
-                    },
-                )
-                .unwrap()
-                .output_origins
-        };
-        let columns = outputs(&format!("{prefix} SELECT * FROM q;"), &schemas);
-        let (first, second) = match dialect {
-            SqlDialectKind::Sqlite => (Boolean, Integer),
-            SqlDialectKind::MySql | SqlDialectKind::Postgres => (Integer, Boolean),
-        };
-        let types: Vec<_> = columns.iter().map(|(_, col)| col.result_type).collect();
-        assert_eq!(
-            types,
-            [first, second, Text].map(super::ExprResultType::Known),
-            "{dialect}"
-        );
-        let mut multi = schemas.clone();
-        for table in &mut multi {
-            table.columns.push(col("batch", Integer));
-        }
-        let joined = outputs("SELECT * FROM l JOIN r USING (batch, id);", &multi);
-        let expected = match dialect {
-            SqlDialectKind::Sqlite => ["active", "id", "batch", "payload"],
-            SqlDialectKind::Postgres | SqlDialectKind::MySql => {
-                ["batch", "id", "active", "payload"]
-            }
-        };
-        assert!(joined.iter().map(|(name, _)| name.as_str()).eq(expected));
-        let qualified = outputs("SELECT r.* FROM l JOIN r USING (batch, id);", &multi);
-        assert!(qualified
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .eq(["id", "payload", "batch"]));
-    }
-}
-
-#[test]
 fn single_pass_binder_unifies_probe_read_write_and_cte_reachability() {
     let sc = sample_schemas();
 
@@ -179,12 +90,6 @@ fn single_pass_binder_unifies_probe_read_write_and_cte_reachability() {
     // Forward sibling CTE: legal on SQLite, lexical-error on Postgres & MySQL when `c2` is not a table.
     let fwd_cte = "WITH c1 AS (SELECT id FROM c2), c2 AS (SELECT id FROM orders) SELECT * FROM c1;";
     assert!(bind_sql_for_dialect(fwd_cte, SqlDialectKind::Sqlite, Some(&sc)).is_ok());
-    for sql in [
-        "WITH a AS (SELECT b.missing FROM b), b AS (SELECT id FROM orders) SELECT * FROM a;",
-        "WITH a AS (SELECT b.missing FROM b), b AS (SELECT * FROM c), c AS (SELECT id FROM orders) SELECT * FROM a;",
-    ] {
-        assert!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&sc)).is_err(), "{sql}");
-    }
     assert!(bind_sql_for_dialect(fwd_cte, SqlDialectKind::Postgres, Some(&sc)).is_err());
     assert!(bind_sql_for_dialect(fwd_cte, SqlDialectKind::MySql, Some(&sc)).is_err());
 

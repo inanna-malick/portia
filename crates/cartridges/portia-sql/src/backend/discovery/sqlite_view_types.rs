@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
-use crate::bound_sql::{infer_result_type, widen_non_null_types, ExprResultType};
+use crate::bound_sql::{infer_result_type, widen_non_null_types, ExprResultType, UsingProjection};
 use crate::schema::CanonicalSqlType;
 use crate::schema::TableSchema;
 
@@ -12,6 +12,24 @@ use crate::schema::TableSchema;
 struct ScopedViewRelation {
     qualifier: Option<String>,
     columns: Vec<(String, ExprResultType)>,
+}
+
+#[derive(Default)]
+struct ViewScope {
+    relations: Vec<ScopedViewRelation>,
+    using: UsingProjection,
+}
+
+impl ViewScope {
+    fn wildcard(&self) -> Vec<(String, ExprResultType)> {
+        self.using.expand(
+            crate::SqlDialectKind::Sqlite,
+            self.relations
+                .iter()
+                .map(|relation| relation.columns.clone()),
+            |_, _| {},
+        )
+    }
 }
 
 fn lookup_sqlite_schema<'a>(
@@ -65,6 +83,22 @@ fn collect_table_factor_relations(
     }
 }
 
+fn constraint(operator: &sqlparser::ast::JoinOperator) -> Option<&sqlparser::ast::JoinConstraint> {
+    use sqlparser::ast::JoinOperator;
+    match operator {
+        JoinOperator::Inner(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::LeftSemi(constraint)
+        | JoinOperator::RightSemi(constraint)
+        | JoinOperator::LeftAnti(constraint)
+        | JoinOperator::RightAnti(constraint)
+        | JoinOperator::AsOf { constraint, .. } => Some(constraint),
+        JoinOperator::CrossJoin | JoinOperator::CrossApply | JoinOperator::OuterApply => None,
+    }
+}
+
 fn collect_twj_relations(
     twj: &sqlparser::ast::TableWithJoins,
     local_ctes: &BTreeSet<String>,
@@ -74,34 +108,14 @@ fn collect_twj_relations(
     collect_table_factor_relations(&twj.relation, local_ctes, out);
     for join in &twj.joins {
         collect_table_factor_relations(&join.relation, local_ctes, out);
-        let on_expr = match &join.join_operator {
-            JoinOperator::Inner(c)
-            | JoinOperator::LeftOuter(c)
-            | JoinOperator::RightOuter(c)
-            | JoinOperator::FullOuter(c)
-            | JoinOperator::LeftSemi(c)
-            | JoinOperator::RightSemi(c)
-            | JoinOperator::LeftAnti(c)
-            | JoinOperator::RightAnti(c) => match c {
-                JoinConstraint::On(e) => Some(e),
-                JoinConstraint::Using(_) | JoinConstraint::Natural | JoinConstraint::None => None,
-            },
-            JoinOperator::AsOf {
-                match_condition,
-                constraint,
-            } => {
-                collect_expr_relations(match_condition, local_ctes, out);
-                match constraint {
-                    JoinConstraint::On(e) => Some(e),
-                    JoinConstraint::Using(_) | JoinConstraint::Natural | JoinConstraint::None => {
-                        None
-                    }
-                }
-            }
-            JoinOperator::CrossJoin | JoinOperator::CrossApply | JoinOperator::OuterApply => None,
-        };
-        if let Some(e) = on_expr {
-            collect_expr_relations(e, local_ctes, out);
+        if let JoinOperator::AsOf {
+            match_condition, ..
+        } = &join.join_operator
+        {
+            collect_expr_relations(match_condition, local_ctes, out);
+        }
+        if let Some(JoinConstraint::On(expr)) = constraint(&join.join_operator) {
+            collect_expr_relations(expr, local_ctes, out);
         }
     }
 }
@@ -212,7 +226,7 @@ fn bind_table_factor_scope(
     local_ctes: &BTreeMap<String, Vec<(String, ExprResultType)>>,
     outer_scope: &[ScopedViewRelation],
     known_schemas: &BTreeMap<String, TableSchema>,
-    out: &mut Vec<ScopedViewRelation>,
+    out: &mut ViewScope,
 ) {
     use sqlparser::ast::TableFactor;
     match tf {
@@ -245,7 +259,7 @@ fn bind_table_factor_scope(
             } else {
                 Vec::new()
             };
-            out.push(ScopedViewRelation {
+            out.relations.push(ScopedViewRelation {
                 qualifier,
                 columns: apply_table_alias_renames(base_cols, alias),
             });
@@ -256,7 +270,7 @@ fn bind_table_factor_scope(
             let sub_cols = infer_query_projection(subquery, local_ctes, outer_scope, known_schemas)
                 .unwrap_or_default();
             let qualifier = alias.as_ref().map(|a| a.name.value.to_ascii_lowercase());
-            out.push(ScopedViewRelation {
+            out.relations.push(ScopedViewRelation {
                 qualifier,
                 columns: apply_table_alias_renames(sub_cols, alias),
             });
@@ -265,25 +279,36 @@ fn bind_table_factor_scope(
             table_with_joins,
             alias,
         } => {
-            let mut nested = Vec::new();
-            bind_twj_scope(
-                table_with_joins,
-                local_ctes,
-                outer_scope,
-                known_schemas,
-                &mut nested,
-            );
-            if let Some(a) = alias {
-                let flat: Vec<_> = nested.into_iter().flat_map(|r| r.columns).collect();
-                out.push(ScopedViewRelation {
-                    qualifier: Some(a.name.value.to_ascii_lowercase()),
-                    columns: apply_table_alias_renames(flat, alias),
+            if let Some(table_alias) = alias {
+                let mut nested = ViewScope::default();
+                bind_twj_scope(
+                    table_with_joins,
+                    local_ctes,
+                    outer_scope,
+                    known_schemas,
+                    &mut nested,
+                );
+                out.relations.push(ScopedViewRelation {
+                    qualifier: Some(table_alias.name.value.to_ascii_lowercase()),
+                    columns: apply_table_alias_renames(nested.wildcard(), alias),
                 });
             } else {
-                out.extend(nested);
+                bind_twj_scope(
+                    table_with_joins,
+                    local_ctes,
+                    outer_scope,
+                    known_schemas,
+                    out,
+                );
             }
         }
-        _ => out.push(ScopedViewRelation {
+        TableFactor::TableFunction { .. }
+        | TableFactor::Function { .. }
+        | TableFactor::UNNEST { .. }
+        | TableFactor::JsonTable { .. }
+        | TableFactor::Pivot { .. }
+        | TableFactor::Unpivot { .. }
+        | TableFactor::MatchRecognize { .. } => out.relations.push(ScopedViewRelation {
             qualifier: None,
             columns: Vec::new(),
         }),
@@ -295,11 +320,32 @@ fn bind_twj_scope(
     local_ctes: &BTreeMap<String, Vec<(String, ExprResultType)>>,
     outer_scope: &[ScopedViewRelation],
     known_schemas: &BTreeMap<String, TableSchema>,
-    out: &mut Vec<ScopedViewRelation>,
+    out: &mut ViewScope,
 ) {
+    let start = out.relations.len();
     bind_table_factor_scope(&twj.relation, local_ctes, outer_scope, known_schemas, out);
     for join in &twj.joins {
+        let right_start = out.relations.len();
         bind_table_factor_scope(&join.relation, local_ctes, outer_scope, known_schemas, out);
+        if let Some(sqlparser::ast::JoinConstraint::Using(keys)) = constraint(&join.join_operator) {
+            for key in keys {
+                let find = |mut range: std::ops::Range<usize>| {
+                    range.find(|index| {
+                        out.relations[*index]
+                            .columns
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case(&key.value))
+                    })
+                };
+                if let (Some(left), Some(right)) = (
+                    find(start..right_start),
+                    find(right_start..out.relations.len()),
+                ) {
+                    out.using
+                        .connect(key.value.to_ascii_lowercase(), left, right);
+                }
+            }
+        }
     }
 }
 
@@ -362,28 +408,28 @@ fn infer_set_expr_projection(
     use sqlparser::ast::{Expr, SelectItem, SetExpr};
     match set_expr {
         SetExpr::Select(sel) => {
-            let mut from_scope = Vec::new();
+            let mut from_scope = ViewScope::default();
             for twj in &sel.from {
                 bind_twj_scope(twj, local_ctes, outer_scope, known_schemas, &mut from_scope);
             }
-            let mut combined_scope = from_scope.clone();
+            let mut combined_scope = from_scope.relations.clone();
             combined_scope.extend_from_slice(outer_scope);
 
             let mut projected = Vec::with_capacity(sel.projection.len());
             for item in &sel.projection {
                 match item {
                     SelectItem::Wildcard(_) => {
-                        if from_scope.is_empty() || from_scope.iter().any(|r| r.columns.is_empty())
+                        if from_scope.relations.is_empty()
+                            || from_scope.relations.iter().any(|r| r.columns.is_empty())
                         {
                             return None;
                         }
-                        for rel in &from_scope {
-                            projected.extend(rel.columns.iter().cloned());
-                        }
+                        projected.extend(from_scope.wildcard());
                     }
                     SelectItem::QualifiedWildcard(obj_name, _) => {
                         let qual = obj_name.0.last()?.value.to_ascii_lowercase();
                         let rel = from_scope
+                            .relations
                             .iter()
                             .find(|r| r.qualifier.as_deref() == Some(qual.as_str()))?;
                         if rel.columns.is_empty() {

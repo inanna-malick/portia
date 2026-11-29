@@ -73,7 +73,7 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
     let count_inner_nt = format!("{scalar}expr");
     let (agg_inner_nt, wrapper, precision) = if typing.strict_pg_operands {
         let _ = writeln!(out, "{p}agg_measure: COUNT_OPEN ( \"*\" | K_DISTINCT? {scalar}expr ) \")\" | AGG_OPEN K_DISTINCT? {scalar}non_bool_val \")\" | \"(\" {p}agg_measure \")\" | CAST_OPEN {p}agg_inner K_AS PG_NON_BOOL_CAST \")\" | NUM_FUNC1_OPEN {p}agg_measure \")\" | ROUND_OPEN {p}agg_measure ( \",\" {scalar}non_bool_val )? \")\" | K_CASE WHEN_HEAD {p}agg_having_expr K_THEN {p}agg_case_val ( K_WHEN {p}agg_having_expr K_THEN {p}agg_case_val )* ( K_ELSE {p}agg_case_val )? K_END");
-        let _ = writeln!(out, "{p}agg_case_val: pg_non_bool_literal | {p}agg_measure");
+        let _ = writeln!(out, "{p}agg_case_val: {p}agg_case_atom ( ( \"+\" | \"-\" | \"*\" | \"/\" | \"%\" ) {p}agg_case_atom )*\n{p}agg_case_atom: pg_non_bool_literal | {p}agg_measure | \"(\" {p}agg_case_val \")\"");
         (
             format!("{scalar}non_bool_val"),
             format!("{p}agg_measure"),

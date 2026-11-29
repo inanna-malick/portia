@@ -320,7 +320,7 @@ impl<'a> QueryBinder<'a> {
                     stack.extend(&self.cte_defs[dep].referenced_cte_ids);
                 } else if dep == id {
                     if !with.recursive {
-                        return Err(SqlBindError::Schema(format!("Circular non-recursive CTE reference: {name} -> {name}; rename the CTE or qualify the physical table.")));
+                        return Err(SqlBindError::Schema(format!("Circular non-recursive CTE reference: {name} -> {name}; rename the CTE to avoid shadowing the table.")));
                     }
                 } else if dep >= base {
                     dependencies.insert(dep - base);

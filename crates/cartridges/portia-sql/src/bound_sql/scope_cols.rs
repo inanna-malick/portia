@@ -224,31 +224,46 @@ pub(super) fn is_ignored_sqlite_system_table(name: &str, dialect: SqlDialectKind
 #[derive(Clone, Default)]
 pub(super) struct ColumnFrame<'a> {
     pub(super) relations: Vec<(TableName, BoundRelationCols<'a>)>,
+    using: UsingProjection,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct UsingProjection {
     merged: BTreeMap<String, BTreeMap<usize, usize>>,
     using_order: Vec<(std::ops::Range<usize>, Vec<String>)>,
 }
 
-impl ColumnFrame<'_> {
-    pub(super) fn wildcard_outputs(&self, dialect: SqlDialectKind) -> OutputOrigins {
-        if self.merged.is_empty() {
-            return self
-                .relations
-                .iter()
-                .flat_map(|(_, relation)| relation.outputs(dialect))
-                .collect();
+impl UsingProjection {
+    pub(crate) fn connect(&mut self, name: String, left: usize, right: usize) {
+        let left = self.representative(&name, left);
+        let right = self.representative(&name, right);
+        if left != right {
+            self.merged.entry(name).or_default().insert(right, left);
         }
-        let mut rows = Vec::<(usize, String, ColumnOutput)>::new();
+    }
+
+    pub(crate) fn expand<T>(
+        &self,
+        dialect: SqlDialectKind,
+        relations: impl IntoIterator<Item = Vec<(String, T)>>,
+        merge: impl Fn(&mut T, T),
+    ) -> Vec<(String, T)> {
+        if self.merged.is_empty() {
+            return relations.into_iter().flatten().collect();
+        }
+        let mut rows = Vec::<(usize, String, T)>::new();
         let mut positions = BTreeMap::<(usize, String), usize>::new();
-        for (index, (_, relation)) in self.relations.iter().enumerate() {
-            for (name, output) in relation.outputs(dialect) {
-                let root = self.representative(&name, index);
+        for (index, columns) in relations.into_iter().enumerate() {
+            for (name, output) in columns {
+                let key = normalize_schema_column_name(&name, dialect);
+                let root = self.representative(&key, index);
                 if root != index {
-                    if let Some(&slot) = positions.get(&(root, name.clone())) {
-                        rows[slot].2.origins.extend(output.origins);
+                    if let Some(&slot) = positions.get(&(root, key.clone())) {
+                        merge(&mut rows[slot].2, output);
                         continue;
                     }
                 }
-                positions.insert((root, name.clone()), rows.len());
+                positions.insert((root, key), rows.len());
                 rows.push((index, name, output));
             }
         }
@@ -277,11 +292,24 @@ impl ColumnFrame<'_> {
         index
     }
 
+    fn visible(&self, column: &str, index: usize) -> bool {
+        self.representative(column, index) == index
+    }
+}
+
+impl ColumnFrame<'_> {
+    pub(super) fn wildcard_outputs(&self, dialect: SqlDialectKind) -> OutputOrigins {
+        self.using.expand(
+            dialect,
+            self.relations
+                .iter()
+                .map(|(_, relation)| relation.outputs(dialect)),
+            |left, right| left.origins.extend(right.origins),
+        )
+    }
+
     pub(super) fn visible(&self, column: &str, index: usize) -> bool {
-        !self
-            .merged
-            .get(column)
-            .is_some_and(|edges| edges.contains_key(&index))
+        self.using.visible(column, index)
     }
 
     fn lookup(
@@ -313,25 +341,30 @@ impl ColumnFrame<'_> {
                             .collect(),
                         BoundRelationCols::OpaqueDerived => Vec::new(),
                     };
-                    let hint = if cols.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "; available: {}",
-                            cols.iter()
-                                .map(|col| format!("{alias}.{col}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    };
+                    let mut hint = String::new();
+                    let qualified = dialect.quote_ident(alias.as_str());
+                    for column in cols {
+                        let prefix = if hint.is_empty() {
+                            "; available: "
+                        } else {
+                            ", "
+                        };
+                        let quoted = dialect.quote_ident(column);
+                        if hint.len() + prefix.len() + qualified.len() + 1 + quoted.len() <= 120 {
+                            hint.push_str(prefix);
+                            hint.push_str(&qualified);
+                            hint.push('.');
+                            hint.push_str(&quoted);
+                        }
+                    }
                     return Err(SqlBindError::Schema(format!(
-                        "Hallucinated column `{name}` in {clause} clause for `{alias}`{hint}"
+                        "Unknown column `{name}` in {clause} clause for `{alias}`{hint}"
                     )));
                 }
                 continue;
             }
             let representative = if qualifier.is_none() {
-                self.representative(&name, index)
+                self.using.representative(&name, index)
             } else {
                 index
             };
@@ -362,7 +395,7 @@ impl ColumnFrame<'_> {
             ensure_ident_not_unquoted_reserved(column, dialect, "JOIN USING")?;
             origins.extend(self.merge_using_key(column, start, right_start, dialect)?);
         }
-        self.using_order.push((
+        self.using.using_order.push((
             start..self.relations.len(),
             columns
                 .iter()
@@ -389,12 +422,8 @@ impl ColumnFrame<'_> {
         };
         let (left, mut output) = side(start..right_start)?;
         let (right, other) = side(right_start..self.relations.len())?;
-        if left != right {
-            self.merged
-                .entry(normalize_column_ident(column, dialect))
-                .or_default()
-                .insert(right, left);
-        }
+        self.using
+            .connect(normalize_column_ident(column, dialect), left, right);
         output.origins.extend(other.origins);
         Ok(output.origins)
     }
@@ -456,6 +485,6 @@ pub(super) fn resolve_column(
         Some(qual) => {
             format!("Unknown table or alias qualifier `{qual}` for column `{column}` in {clause}")
         }
-        None => format!("Hallucinated column `{column}` in {clause} clause"),
+        None => format!("Unknown column `{column}` in {clause} clause"),
     }))
 }
